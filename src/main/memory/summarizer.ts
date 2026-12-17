@@ -149,6 +149,7 @@ export interface SummarizeOptions {
   scopeHint?: string
   allowedTypes?: MemoryType[]
   signal?: AbortSignal
+  shouldSave?: () => boolean
   /** Optional scoped owner commits extracted facts using its own version/path rules. */
   apply?: (operations: readonly MemoryOperation[]) => void
 }
@@ -433,6 +434,7 @@ async function summarizeAndSaveInner(options: SummarizeOptions): Promise<void> {
 
     const raw =
       typeof response.content === "string" ? response.content : JSON.stringify(response.content)
+    if (options.shouldSave && !options.shouldSave()) return
     const { operations, memoryMd } = parseResponse(raw)
     if (options.apply) {
       options.signal?.throwIfAborted()

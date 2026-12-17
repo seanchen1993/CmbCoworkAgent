@@ -1,3 +1,8 @@
+import type {
+  DesignRequirementPageRequest, DesignRequirementPageResult,
+  DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
+} from "../shared/requirement-design-source"
+import type { ConversationSubject } from "../shared/conversation-subject"
 import { createFileJobsBridge } from "./file-jobs"
 import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
 import type { CommitPushTarget } from "../shared/dashboard-commit-push"
@@ -3043,7 +3048,8 @@ const api = {
     open: (threadId) => ipcRenderer.invoke("taskCommitBinding:open", threadId),
     choose: (token) => ipcRenderer.invoke("taskCommitBinding:choose", token),
     save: (token, card, roots) => ipcRenderer.invoke("taskCommitBinding:save", token, card, roots),
-    revoke: (token) => ipcRenderer.invoke("taskCommitBinding:revoke", token)
+    revoke: (token) => ipcRenderer.invoke("taskCommitBinding:revoke", token),
+    close: (token) => ipcRenderer.invoke("taskCommitBinding:close", token)
   } satisfies TaskCommitBindingApi,
   autoCommit: {
     getSettings: (): Promise<AgentAutoCommitSettings> =>
@@ -3123,7 +3129,7 @@ const api = {
         "builtinRobot:getRemoteAccess"
       ) as Promise<BuiltinRobotRemoteAccessOverview>,
     setThreadRemoteAccess: (
-      threadId: string,
+      threadId: string | ConversationSubject,
       enabled: boolean
     ): Promise<BuiltinRobotRemoteAccessOverview> =>
       ipcRenderer.invoke("builtinRobot:setThreadRemoteAccess", {
@@ -5133,6 +5139,11 @@ const api = {
       return () => ipcRenderer.removeListener(DESIGN_SYSTEM_EXTRACTION_PROGRESS, listener)
     }) satisfies DesignSystemLibraryApi["onSystemExtractionProgress"],
     sessions: {
+      openCommitReview: (request) => ipcRenderer.invoke("design:session-commit-review-open", request),
+      decideApproval: (request) => ipcRenderer.invoke("design:session-approval-decide", request),
+      patchSettings: (request) => ipcRenderer.invoke("design:session-settings-patch", request),
+      getSystemPromptPreview: (id) => ipcRenderer.invoke("design:session-prompt-preview", id),
+      getSystemConstraints: (id) => ipcRenderer.invoke("design:session-constraints", id),
       inspectEditable: (id) => ipcRenderer.invoke("design:inspect-editable", id),
       edit: (id, command) => ipcRenderer.invoke("design:direct-edit", { id, command }),
       tweak: (id, command) => ipcRenderer.invoke("design:session-tweak", { id, command }),
@@ -5295,6 +5306,10 @@ const api = {
     }> => ipcRenderer.invoke("design:commit-import-package", params),
     importPageAssets: (request: DesignImportPageAssetsRequest) =>
       ipcRenderer.invoke("design:import-page-assets", request) as Promise<DesignImportPageAssetsResult>,
+    readRequirementDesignPage: (request: DesignRequirementPageRequest): Promise<DesignRequirementPageResult> =>
+      ipcRenderer.invoke("design:read-requirement-design-page", request),
+    recoverRequirementBaseline: (request: DesignRequirementBaselineRecoveryRequest): Promise<DesignRequirementBaselineRecoveryResult> =>
+      ipcRenderer.invoke("design:recover-requirement-baseline", request),
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",

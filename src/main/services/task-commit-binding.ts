@@ -1,3 +1,4 @@
+import { normalizeConversationSubject, type ConversationSubject } from "../../shared/conversation-subject"
 import { randomUUID } from "node:crypto"
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { realpath } from "node:fs/promises"
@@ -161,13 +162,29 @@ interface CommitAuthorization extends TaskCommitBinding {
 
 export interface CommitBindingIdentity {
   threadId: string
+  subjectKind?: ConversationSubject["kind"]
   projectId: string | null
   workspacePath: string
   incarnation: string
   version: string
 }
 
-function loadTask(threadId: string) {
+function loadTask(target: string | ConversationSubject) {
+  const subject = normalizeConversationSubject(target)
+  const threadId = subject.id
+  if (subject.kind === "design") {
+    const row = getDb().exec(
+      "SELECT workspace_path, workspace_revision FROM design_sessions WHERE id = ?", [subject.id]
+    )[0]?.values[0]
+    if (typeof row?.[0] !== "string" || !path.isAbsolute(row[0])) return null
+    try {
+      const workspacePath = realpathSync.native(row[0])
+      if (!statSync(workspacePath).isDirectory()) return null
+      return { workspacePath, incarnation: String(row[1]), isIsolated: false, project: null, projectId: null }
+    } catch {
+      return null
+    }
+  }
   const row = getThreadCore(threadId)
   if (!row) return null
   let metadata
@@ -199,18 +216,19 @@ function loadTask(threadId: string) {
   }
 }
 
-function storedVersion(threadId: string, incarnation: string, workspacePath: string) {
+function storedVersion(subject: ConversationSubject, incarnation: string, workspacePath: string) {
   return getDb().exec(
     `SELECT version, card, repositories, dirty_at_selection, guards FROM task_commit_bindings
-     WHERE thread_id = ? AND incarnation = ? AND workspace = ?`,
-    [threadId, incarnation, workspacePath]
+     WHERE subject_kind = ? AND thread_id = ? AND incarnation = ? AND workspace = ?`,
+    [subject.kind, subject.id, incarnation, workspacePath]
   )[0]?.values[0]
 }
 
-function bindingRecord(threadId: string) {
-  const task = loadTask(threadId)
+function bindingRecord(target: string | ConversationSubject) {
+  const subject = normalizeConversationSubject(target)
+  const task = loadTask(subject)
   if (!task) return null
-  const row = storedVersion(threadId, task.incarnation, task.workspacePath)
+  const row = storedVersion(subject, task.incarnation, task.workspacePath)
   if (
     !row ||
     typeof row[1] !== "string" ||
@@ -230,8 +248,8 @@ function bindingRecord(threadId: string) {
   return { guards, binding, projectId: task.projectId }
 }
 
-export function readCurrentTaskCommitBinding(threadId: string): CommitAuthorization | null {
-  const record = bindingRecord(threadId)
+export function readCurrentTaskCommitBinding(target: string | ConversationSubject): CommitAuthorization | null {
+  const record = bindingRecord(target)
   if (!record) return null
   const { binding, guards } = record
   try {
@@ -251,8 +269,8 @@ export function readCurrentTaskCommitBinding(threadId: string): CommitAuthorizat
   }
 }
 
-export async function readTaskCommitBinding(threadId: string): Promise<CommitAuthorization | null> {
-  const record = bindingRecord(threadId)
+export async function readTaskCommitBinding(target: string | ConversationSubject): Promise<CommitAuthorization | null> {
+  const record = bindingRecord(target)
   if (!record) return null
   try {
     if (record.projectId) await requireActiveProject(record.projectId)
@@ -264,16 +282,18 @@ export async function readTaskCommitBinding(threadId: string): Promise<CommitAut
   } catch {
     return null
   }
-  const current = readCurrentTaskCommitBinding(threadId)
+  const current = readCurrentTaskCommitBinding(target)
   return current?.version === record.binding.version ? current : null
 }
 
-export async function beginTaskCommitBindingEdit(threadId: string) {
-  if (threadId.includes("__wf_")) throw new Error("隔离工作流使用已分配的原生 Git 工作树。")
-  const initial = loadTask(threadId)
+export async function beginTaskCommitBindingEdit(target: string | ConversationSubject) {
+  const subject = normalizeConversationSubject(target)
+  const threadId = subject.id
+  if (subject.kind === "thread" && threadId.includes("__wf_")) throw new Error("隔离工作流使用已分配的原生 Git 工作树。")
+  const initial = loadTask(subject)
   if (!initial) throw new Error("请在已选择工作目录的本地对话或项目任务中设置提交授权")
   if (initial.projectId) await requireActiveProject(initial.projectId)
-  const task = initial.projectId ? loadTask(threadId) : initial
+  const task = initial.projectId ? loadTask(subject) : initial
   if (
     !task ||
     task.projectId !== initial.projectId ||
@@ -283,18 +303,19 @@ export async function beginTaskCommitBindingEdit(threadId: string) {
     throw new Error("项目或任务已变更，请重新打开设置")
   }
   getDb().run(
-    `INSERT INTO task_commit_bindings(thread_id, incarnation, workspace, version)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(thread_id) DO UPDATE SET incarnation = excluded.incarnation,
+    `INSERT INTO task_commit_bindings(subject_kind, thread_id, incarnation, workspace, version)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(subject_kind, thread_id) DO UPDATE SET incarnation = excluded.incarnation,
        workspace = excluded.workspace, version = excluded.version, card = NULL,
        repositories = NULL, dirty_at_selection = NULL, guards = NULL
      WHERE incarnation != excluded.incarnation OR workspace != excluded.workspace`,
-    [threadId, task.incarnation, task.workspacePath, randomUUID()]
+    [subject.kind, threadId, task.incarnation, task.workspacePath, randomUUID()]
   )
-  const stored = storedVersion(threadId, task.incarnation, task.workspacePath)!
+  const stored = storedVersion(subject, task.incarnation, task.workspacePath)!
   const version = String(stored[0])
   const identity = {
     threadId,
+    subjectKind: subject.kind,
     projectId: task.projectId,
     incarnation: task.incarnation,
     workspacePath: task.workspacePath,
@@ -308,7 +329,7 @@ export async function beginTaskCommitBindingEdit(threadId: string) {
       task.project?.kind === "featureSession"
         ? { projectId: task.project.projectId, slug: task.project.slug }
         : null,
-    binding: readCurrentTaskCommitBinding(threadId)
+    binding: readCurrentTaskCommitBinding(subject)
   }
 }
 
@@ -351,19 +372,22 @@ function replaceBinding(
   guards: Guards | null
 ) {
   const { threadId, incarnation, workspacePath, version } = identity
-  if (loadTask(threadId)?.projectId !== identity.projectId) {
+  const current = loadTask({ kind: identity.subjectKind ?? "thread", id: threadId })
+  if (!current || current.projectId !== identity.projectId ||
+    current.incarnation !== incarnation || current.workspacePath !== workspacePath) {
     throw new Error("当前任务或提交授权已更改，请重新打开设置")
   }
   const next = randomUUID()
   getDb().run(
     `UPDATE task_commit_bindings SET version = ?, card = ?, repositories = ?, dirty_at_selection = ?, guards = ?
-     WHERE thread_id = ? AND incarnation = ? AND workspace = ? AND version = ?`,
+     WHERE subject_kind = ? AND thread_id = ? AND incarnation = ? AND workspace = ? AND version = ?`,
     [
       next,
       card,
       repos ? JSON.stringify(repos) : null,
       dirtyAtSelection ? JSON.stringify(dirtyAtSelection) : null,
       guards ? JSON.stringify(guards) : null,
+      identity.subjectKind ?? "thread",
       threadId,
       incarnation,
       workspacePath,
@@ -427,10 +451,10 @@ export function invalidateTaskCommitProject(projectId: string): string[] {
   const db = getDb()
   const rows =
     db.exec(
-      `DELETE FROM task_commit_bindings WHERE thread_id IN (
+      `DELETE FROM task_commit_bindings WHERE subject_kind = 'thread' AND thread_id IN (
        SELECT b.thread_id FROM task_commit_bindings b JOIN threads t ON t.thread_id = b.thread_id
-       WHERE trim(json_extract(t.metadata, '$.harnessFeature.projectId')) = ?
-          OR trim(json_extract(t.metadata, '$.harnessProjectSession.projectId')) = ?
+       WHERE b.subject_kind = 'thread' AND (trim(json_extract(t.metadata, '$.harnessFeature.projectId')) = ?
+          OR trim(json_extract(t.metadata, '$.harnessProjectSession.projectId')) = ?)
      ) RETURNING thread_id, version`,
       [projectId, projectId]
     )[0]?.values ?? []
@@ -451,7 +475,7 @@ export function invalidateRemovedTaskCommitMappings(
   const rows =
     db.exec(
       `SELECT thread_id, version, guards FROM task_commit_bindings
-     WHERE json_extract(guards, '$.feature.projectId') = ? AND json_extract(guards, '$.feature.slug') = ?`,
+     WHERE subject_kind = 'thread' AND json_extract(guards, '$.feature.projectId') = ? AND json_extract(guards, '$.feature.slug') = ?`,
       [projectId, slug]
     )[0]?.values ?? []
   for (const [id, version, encoded] of rows) {
@@ -460,7 +484,7 @@ export function invalidateRemovedTaskCommitMappings(
       feature &&
       Object.entries(feature.pathsByMappingId).some(([key, value]) => current.get(key) !== value)
     ) {
-      db.run("DELETE FROM task_commit_bindings WHERE thread_id = ? AND version = ?", [id, version])
+      db.run("DELETE FROM task_commit_bindings WHERE subject_kind = 'thread' AND thread_id = ? AND version = ?", [id, version])
       checkedMappings.delete(String(version))
       invalidated.push(String(id))
     }
@@ -477,12 +501,12 @@ export function invalidateMissingTaskCommitFeatures(
   const rows =
     db.exec(
       `SELECT thread_id, version, json_extract(guards, '$.feature.slug') FROM task_commit_bindings
-     WHERE json_extract(guards, '$.feature.projectId') = ?`,
+     WHERE subject_kind = 'thread' AND json_extract(guards, '$.feature.projectId') = ?`,
       [projectId]
     )[0]?.values ?? []
   for (const [id, version, slug] of rows) {
     if (slugs.has(String(slug))) continue
-    db.run("DELETE FROM task_commit_bindings WHERE thread_id = ? AND version = ?", [id, version])
+    db.run("DELETE FROM task_commit_bindings WHERE subject_kind = 'thread' AND thread_id = ? AND version = ?", [id, version])
     checkedMappings.delete(String(version))
     invalidated.push(String(id))
   }

@@ -126,5 +126,5 @@ export async function createRequirementWithSkills(
   if (!result.success || !result.requirement) {
     throw new Error(result.error || "创建需求失败")
   }
-  return { requirement: result.requirement, installedSkills }
+  return { ...result, requirement: result.requirement, installedSkills }
 }

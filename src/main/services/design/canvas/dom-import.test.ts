@@ -4,6 +4,7 @@ import { join } from "node:path"
 import type { BrowserWindow } from "electron"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { CanvasDomImporter } from "./dom-import"
+import { captureHtmlRequirementBaseline } from "../requirement-baseline"
 import { writeZipFromDirectoryStreaming } from "../streaming-zip"
 import { createDesignState, type DesignSessionSnapshot } from "../../../../shared/managed-design-session"
 
@@ -220,4 +221,44 @@ describe("staged DOM import lifecycle", () => {
     expect(snapshot.state.html).toBe("<h1>Current HTML</h1>")
     expect(await readdir(join(runtime.root, "canvas-dom-import"))).toEqual([])
   })
+  it("compiles the original import and current conversion with the same viewport and keeps delta origin", async () => {
+    const id = "ds_delta_original"
+    const directory = join(runtime.root, ".cmb-design", id + "_design-main")
+    await mkdir(directory, { recursive: true })
+    const entry = join(directory, "index.html")
+    const imported = "<h1>Before</h1><script>window.ready=true</script>"
+    await writeFile(entry, imported)
+    const baseline = await captureHtmlRequirementBaseline({
+      artifactDirectory: directory, root: directory, entryPath: "index.html", files: []
+    })
+    const state = { ...createDesignState(), html: "<h1>After</h1><script>window.ready=true</script>",
+      artifactPath: entry, artifactRevision: 2,
+      requirementOrigin: { kind: "webpage", generationScope: "delta", baseline: baseline.ref } as const }
+    const snapshot: DesignSessionSnapshot = {
+      id, state, workspacePath: runtime.root, seq: 2, lastSeenSeq: 2, activeRunId: null,
+      meta: { id, title: "Imported design", createdAt: 1, updatedAt: 2 }
+    }
+    const inputs: string[] = []
+    runtime.capture.mockImplementation(async ({ directory, entry, viewport }) => {
+      expect(viewport).toEqual({ width: 900, height: 600 })
+      inputs.push(await readFile(join(directory, entry), "utf8"))
+      return { snapshot: { title: "Imported design", bounds, children: [{}] }, assets: {}, diagnostics: [] }
+    })
+    const result = await importer.stage(owner(1), { requestId: "convert_delta", source: {
+      type: "html-session", sessionId: id, variationId: null, expectedArtifactRevision: 2,
+      renderedPreview: { width: 900, height: 600, html: "<h1>After</h1>" }
+    } }, runtime.root, () => {}, snapshot)
+    expect(result).toMatchObject({ status: "ready", diagnostics: expect.arrayContaining([
+      expect.objectContaining({ code: "requirement_interaction_unavailable" })
+    ]) })
+    expect(inputs[0]).toContain("Before")
+    expect(inputs[1]).toContain("After")
+    const create = vi.fn().mockResolvedValue({ status: "created" })
+    await importer.commit(1, { jobId: "convert_delta", commandId: "convert_delta", mode: "new" }, create)
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      comparisonScene: expect.any(String), requirementOrigin: expect.objectContaining({ generationScope: "delta",
+        parent: expect.objectContaining({ baselineId: baseline.ref.id }) })
+    }), expect.any(AbortSignal))
+  })
+
 })

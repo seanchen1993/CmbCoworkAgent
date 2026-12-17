@@ -1,3 +1,6 @@
+import { getDb } from "../../db"
+import { onDesignAuthorizationsChanged } from "../design/conversation-execution"
+import { normalizeConversationSubject, type ConversationSubject } from "../../../shared/conversation-subject"
 import { ImDeliveryOrder } from "./delivery-order"
 import { BotImChannelService } from "./bot-channel-service"
 import type { LocalBotHost } from "../../bots/host"
@@ -272,6 +275,10 @@ export class BuiltinRobotManager {
     return this.getStatus()
   }
 
+  notifyDesignAuthorizationChanged(): void {
+    this.emitStatus()
+  }
+
   getRemoteAccessOverview(): BuiltinRobotRemoteAccessOverview {
     const resolvedPrincipal = this.resolveGrantPrincipal(false)
     const resolvedRoute = this.resolveGrantRoute(false)
@@ -281,9 +288,17 @@ export class BuiltinRobotManager {
       routeAvailable: Boolean(resolvedRoute.route),
       routeReason: resolvedRoute.reason,
       activeRoute: resolvedRoute.status,
+      designConversations: !getDb().exec("SELECT 1 FROM sqlite_schema WHERE name = 'design_sessions'")[0]?.values.length
+        ? [] : (getDb().exec(`SELECT id, workspace_path, json_extract(meta, '$.title')
+        FROM design_sessions WHERE workspace_path IS NOT NULL AND json_valid(meta)
+        ORDER BY json_extract(meta, '$.updatedAt') DESC`)[0]?.values ?? [])
+        .flatMap(([id, workspacePath, title]) => typeof id === "string" && typeof workspacePath === "string"
+          ? [{ id, workspacePath, title: typeof title === "string" ? title : "设计会话" }]
+          : []),
       threadGrants: imRemoteAccessService.listThreadGrants().map((grant) => ({
         kind: "thread",
         grantId: grant.grantId,
+        subjectKind: grant.subjectKind,
         threadId: grant.threadId,
         title: grant.titleSnapshot,
         state: grant.state,
@@ -313,11 +328,15 @@ export class BuiltinRobotManager {
   }
 
   setThreadRemoteAccess(
-    threadId: string,
+    target: string | ConversationSubject,
     enabled: boolean
   ): Promise<BuiltinRobotRemoteAccessOverview> {
     return this.enqueue(async () => {
-      if (enabled) {
+      const subject = normalizeConversationSubject(target)
+      const threadId = subject.id
+      if (subject.kind === "design") {
+        await imRemoteAccessService.setDesignAccess(enabled ? this.requireGrantRoute() : undefined, threadId, enabled)
+      } else if (enabled) {
         await imRemoteAccessService.enableThread({
           route: this.requireGrantRoute(),
           threadId
@@ -676,3 +695,4 @@ export class BuiltinRobotManager {
 }
 
 export const builtinRobotManager = new BuiltinRobotManager()
+onDesignAuthorizationsChanged(() => builtinRobotManager.notifyDesignAuthorizationChanged())

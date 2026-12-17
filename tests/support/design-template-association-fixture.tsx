@@ -30,7 +30,9 @@ function Fixture() {
   const [shown, setShown] = useState(true)
   const [activeTab, setActiveTab] = useState<"requirements" | "design">("design")
   useEffect(() => {
-    useRequirementStore.getState().setSystemList(systems)
+    const { setSystemList, setRequirementSystemOptions } = useRequirementStore.getState()
+    setSystemList(systems)
+    setRequirementSystemOptions(systems.map(({ id, name }) => ({ id, name })))
   }, [systems])
   return (
     <>

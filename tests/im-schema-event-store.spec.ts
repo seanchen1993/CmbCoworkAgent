@@ -1142,6 +1142,36 @@ async function testRetentionKeepsLiveAndUncertainDeliveryState(): Promise<void> 
   }
 }
 
+async function testDesignGrantAndTargetShareAnIdWithThread(): Promise<void> {
+  const { database, conversationStore, eventStore } = await createContext()
+  try {
+    await conversationStore.ensureConversation({ principalId: "principal-1", conversationKey: "conversation-1" })
+    const base = { kind: "thread", threadId: "same-id", workspacePath: "/workspace", title: "Same ID", grantVersion: 1 } as const
+    await conversationStore.registerTarget("conversation-1", { ...base, targetId: "local", grantId: "local-grant" })
+    await conversationStore.registerTarget("conversation-1", {
+      ...base, targetId: "design", grantId: "design-grant", subjectKind: "design", workspaceRevision: 2
+    })
+    assert.equal(conversationStore.listTargets("conversation-1").length, 2)
+    const link = { principalId: "principal-1", conversationKey: "conversation-1", threadId: "same-id", kind: "thread", label: "Same ID" } as const
+    const ordinary = eventStore.sessionLinks.prepare({ ...link, deliveryId: "local-delivery" })
+    database.run(`INSERT INTO im_thread_grants (grant_id, principal_id, conversation_key, thread_id,
+      subject_kind, workspace_revision, title_snapshot, state, grant_version, created_at, updated_at)
+      VALUES ('design-grant', 'principal-1', 'conversation-1', 'same-id', 'design', 2, 'Design', 'active', 1, 0, 0)`)
+    const design = eventStore.sessionLinks.prepare({ ...link, deliveryId: "design-delivery", subjectKind: "design", grantVersion: 1 })
+    database.run("UPDATE im_thread_grants SET grant_version = 2 WHERE grant_id = 'design-grant'")
+    assert.throws(() => eventStore.sessionLinks.prepare({
+      ...link, deliveryId: "outdated-design", subjectKind: "design", grantVersion: 1
+    }), /invalidated/)
+    const newer = eventStore.sessionLinks.prepare({ ...link, deliveryId: "next-design", subjectKind: "design", grantVersion: 2 })
+    assert.equal(new Set([ordinary, design, newer]).size, 3)
+    ensureImServiceSchema(database)
+    assert.equal(eventStore.sessionLinks.get(design)?.subject_kind, "design")
+    assert.equal(eventStore.sessionLinks.get(ordinary)?.subject_kind, "thread")
+  } finally {
+    database.close()
+  }
+}
+
 async function main(): Promise<void> {
   for (const test of [
     testFrozenContractFixtures,
@@ -1158,6 +1188,7 @@ async function main(): Promise<void> {
     testIngressAckBoundariesAndReplay,
     testRestartRecoveryAndConversationQueue,
     testConversationQueueRunsDifferentThreadsInParallel,
+    testDesignGrantAndTargetShareAnIdWithThread,
     testRetentionKeepsLiveAndUncertainDeliveryState,
     testMockGatewayFaultMatrix
   ]) {

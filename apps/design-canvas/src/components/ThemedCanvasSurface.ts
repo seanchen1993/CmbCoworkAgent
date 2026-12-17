@@ -21,6 +21,7 @@ export const ThemedCanvasSurface = defineComponent({
       editor,
       {
         getRenderState,
+        onViewportResize: adapter.importViewport.resize,
         onReady: () => emit("ready"),
         onFailed: (error) => emit("failed", error)
       }

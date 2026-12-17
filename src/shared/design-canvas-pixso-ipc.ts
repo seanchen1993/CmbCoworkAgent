@@ -30,7 +30,9 @@ export function pixsoFallbackData(type: string, reason: string) {
   ]
 }
 
-export type CanvasPixsoImportRequest = { requestId: string } & (
+export type CanvasPixsoImportFile = { name: string; bytes: ArrayBuffer }
+
+export type CanvasPixsoImportRequest = { requestId: string; file?: CanvasPixsoImportFile } & (
   | { mode: "new"; workspacePath?: string }
   | ({ mode: "insert" } & CanvasAttachment)
 )

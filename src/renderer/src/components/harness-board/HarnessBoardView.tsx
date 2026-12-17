@@ -1,3 +1,4 @@
+import { resolveRequirementDevelopmentHandoff } from "@/lib/requirement-development"
 import { type EnterpriseProjectCodeVerification, EnterpriseProjectSearchInput, useEnterpriseProjectCodeVerification, harnessProjectCreateInputClassName, harnessProjectPopoverContentClassName, cleanIpcError, ENTERPRISE_PROJECT_SEARCH_DEBOUNCE_MS } from "./EnterpriseProjectSearchInput"
 import {
   cancelThreadSearchNavigation,
@@ -10380,8 +10381,11 @@ export function HarnessBoardView({
 
       let requirementThreadId: string | null = null
       if (requirementProjectChoice) {
+        const handoff = await resolveRequirementDevelopmentHandoff(requirementProjectChoice)
+        if (handoff.usedSnapshot) toast.info("本次使用已同步快照")
+        if (handoff.warning) toast.warning(handoff.warning)
         requirementThreadId = await completeRequirementDevelopment({
-          intent: requirementProjectChoice,
+          intent: handoff.intent,
           projectId: result.projectId,
           featureSlug: result.slug,
           createThread

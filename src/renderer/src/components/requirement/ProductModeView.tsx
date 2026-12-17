@@ -35,6 +35,7 @@ export function ProductModeView(): React.JSX.Element {
             </div>
           }
         >
+          {/* Entering requirements mounts a fresh list and consumes the navigation intent. */}
           {activeModeTab === "requirements" ? (
             <RequirementEntryView
               key={productEntryKey}

@@ -1,20 +1,39 @@
 import assert from "node:assert/strict"
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
-import { constants, existsSync, readdirSync } from "node:fs"
+import { constants, readdirSync } from "node:fs"
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
-import { basename, join, resolve } from "node:path"
+import { join, resolve } from "node:path"
 import process from "node:process"
 import asar from "@electron/asar"
-import { _electron } from "playwright"
 import canvasManifest from "./design-canvas-manifest.cjs"
+import macBundle from "./verify-macos-bundle.cjs"
 
 const marker = "CMB_MACOS_PTY_OK"
 
-function run(file, args) {
-  return execFileSync(file, args, { encoding: "utf8", timeout: 10_000 }).trim()
+function verifyRipgrep(binary, fixture, home) {
+  const search = (pattern, expectedExit) => {
+    const result = spawnSync(binary, ["--no-config", "--json", "-F", "--", pattern, fixture], {
+      encoding: "utf8",
+      timeout: 10_000,
+      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: home, TMPDIR: tmpdir() }
+    })
+    if (result.error) throw result.error
+    assert.equal(result.status, expectedExit, `ripgrep exited ${result.status}: ${result.stderr}`)
+    return result.stdout
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.type === "match")
+  }
+  const matches = search("ripgrep", 0)
+  assert.equal(matches.length, 1)
+  assert.equal(matches[0].data.lines.text, "packaged ripgrep fixture\n")
+  assert.equal(matches[0].data.line_number, 1)
+  assert.deepEqual(search("missing ripgrep text", 1), [])
 }
 
 async function verifyCodeExecHelper(executable, resources) {
@@ -277,6 +296,7 @@ main().catch((error) => {
 }
 
 async function verifyApp(executable, isolated, workspace, env) {
+  const { _electron } = await import("playwright")
   const application = await _electron.launch({
     executablePath: executable,
     args: [`--user-data-dir=${join(isolated, "electron")}`, "--proxy-server=http://127.0.0.1:9"],
@@ -371,36 +391,16 @@ async function main() {
   )
   const contents = join(resolve(appPath), "Contents")
   const resources = join(contents, "Resources")
-  const plist = join(contents, "Info.plist")
-  assert.equal(
-    run("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleIdentifier", plist]),
-    "com.cmbdevclaw.com"
-  )
-  const executableName = run("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleExecutable", plist])
-  assert.ok(executableName && executableName === basename(executableName))
-  assert.equal(
-    run("/usr/libexec/PlistBuddy", ["-c", "Print :LSMinimumSystemVersion", plist]),
-    "13.0"
-  )
-  const executable = join(contents, "MacOS", executableName)
-  const ripgrep = join(resources, "bin", "darwin", "rg")
-  const ptyRoot = join(resources, "app.asar.unpacked", "node_modules", "node-pty")
-  // node-pty looks for the native module in this order and starts its sibling helper.
-  const ptyDirectory = [
-    join(ptyRoot, "build", "Release"),
-    join(ptyRoot, "build", "Debug"),
-    join(ptyRoot, "prebuilds", "darwin-arm64")
-  ].find((directory) => existsSync(join(directory, "pty.node")))
-  assert.ok(ptyDirectory, `No native PTY module found in ${ptyRoot}`)
-  const ptyModule = join(ptyDirectory, "pty.node")
-  const spawnHelper = join(ptyDirectory, "spawn-helper")
+  const { info, executable, ripgrep, spawnHelper } = macBundle.verifyMacBundle(resolve(appPath))
+  assert.equal(info.CFBundleIdentifier, "com.cmbdevclaw.com")
+  assert.equal(info.LSMinimumSystemVersion, "12.0")
   for (const binary of [executable, ripgrep, spawnHelper]) {
     await access(binary, constants.X_OK)
   }
-  for (const binary of [executable, ripgrep, ptyModule, spawnHelper]) {
-    assert.equal(run("/usr/bin/lipo", ["-archs", binary]), "arm64", `${binary} must be ARM64`)
+  for (const notice of ["COPYING", "LICENSE-MIT", "UNLICENSE"]) {
+    await access(join(resources, "licenses", "ripgrep", notice), constants.R_OK)
   }
-  console.log("PASS bundled ARM64 native PTY and executable spawn-helper")
+  console.log("PASS macOS 12.0 bundle, ARM64 Mach-O minimums, library paths and permissions")
 
   const archive = join(resources, "app.asar")
   const entries = new Set(asar.listPackage(archive).map((entry) => entry.replace(/^\//, "")))
@@ -431,11 +431,8 @@ async function main() {
     await Promise.all([mkdir(workspace), mkdir(dataRoot), mkdir(home), mkdir(bin)])
     const fixture = join(workspace, "sample.txt")
     await writeFile(fixture, "packaged ripgrep fixture\n")
-    assert.equal(
-      run(ripgrep, ["--no-config", "--fixed-strings", "--no-filename", "ripgrep", fixture]),
-      "packaged ripgrep fixture"
-    )
-    console.log("PASS bundled ARM64 ripgrep")
+    verifyRipgrep(ripgrep, fixture, home)
+    console.log("PASS bundled ARM64 ripgrep match and no-match")
 
     // The packaged terminal expects a Claude CLI on PATH. Keep this fixture fully offline.
     const claude = join(bin, "claude")
@@ -466,13 +463,7 @@ async function main() {
       HTTPS_PROXY: "http://127.0.0.1:9",
       NO_PROXY: "127.0.0.1,localhost"
     }
-    const version = run("/usr/libexec/PlistBuddy", [
-      "-c",
-      "Print :CFBundleShortVersionString",
-      plist
-    ])
-      .split(".")
-      .map(Number)
+    const version = info.CFBundleShortVersionString.split(".").map(Number)
     version[2] += 1
     const targetVersion = version.join(".")
     const payload = Buffer.from("macOS updater download fixture")

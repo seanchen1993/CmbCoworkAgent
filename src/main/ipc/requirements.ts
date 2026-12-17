@@ -1,3 +1,20 @@
+import type {
+  BindRequirementDesignPrototypeRequest, CreateRequirementDesignSourceRequest, DesignPendingGeneration,
+  DesignPageSelector, DesignRequirementSourceErrorCode, RequirementDesignSourceStatusResult,
+  DesignTurnReceipt, RefreshRequirementDesignSourceRequest, RequirementDesignSource, RequirementDesignSourcePageStatus,
+  RequirementPrdManifestDesignExtension, RequirementPrdManifestFunctionDesignExtension,
+  SyncBoundRequirementDesignPrototypeRequest
+} from "../../shared/requirement-design-source"
+import {
+  assertDesignPageAvailable, designReviewRoot, fingerprintPrd, formatDesignGenerationPrompt,
+  normalizeDesignPrdFile, readDesignPrdFiles, readOptionalFile, replaceFile, requireDesignId, restorePrdBackup,
+  savePrdBackup, trustedPageRecord, validateDesignSelections, writePreparedDesignGeneration,
+  type DocumentFingerprint, type PrdBackup, type PreparedDesignPage, type RequirementDesignReader
+} from "../services/design/requirement-generation"
+import { RequirementDesignSourceError, requirementDesignPageKey, validateDesignPageSelector } from "../services/design/requirement-source"
+import { designSourceDigest, readDesignSourceBundle } from "../services/design/requirement-baseline"
+import { assertDesignPackagePath } from "../services/design/design-package"
+import { RequirementDiffLimit } from "../services/design/requirement-diff"
 import { BrowserWindow, type IpcMain, dialog, shell } from "electron"
 import * as fs from "fs/promises"
 import path from "path"
@@ -87,6 +104,7 @@ export type RequirementSource = {
   url?: string | null
   initialDescription?: string
   skillInstructions?: string
+  design?: RequirementDesignSource
 }
 
 export type RequirementIndexItem = {
@@ -104,9 +122,12 @@ export type RequirementIndexItem = {
   updatedAt: string
   prdManifest?: IndexedPrdManifest
   needDesign?: NeedDesignChoice
+  designWork?: RequirementDesignWork
+  supersededDesignGenerations?: Array<Pick<DesignPendingGeneration, "generationId" | "threadId"> & { state: "superseded" }>
+  acceptedDesignPrd?: { generationId: string; backup: PrdBackup }
 }
 
-export type IndexedPrdManifest = {
+export type IndexedPrdManifest = RequirementPrdManifestDesignExtension & {
   prd: {
     name: string
     status: "" | "init" | "draft" | "generated" | "published"
@@ -117,7 +138,7 @@ export type IndexedPrdManifest = {
     htmlFile: string
     htmlId: string
   }
-  functions: Array<{
+  functions: Array<RequirementPrdManifestFunctionDesignExtension & {
     id?: string
     fr: string
     name: string
@@ -130,7 +151,9 @@ export type IndexedPrdManifest = {
   }>
 }
 
-export type RequirementRuntimeItem = RequirementIndexItem & {
+export type RequirementRuntimeItem = Omit<RequirementIndexItem, "designWork" | "supersededDesignGenerations" | "acceptedDesignPrd"> & {
+  epicRequirementCode?: string
+  epicRequirementTitle?: string
   requirementPath: string
   workspaceMissing: boolean
   coreFilesMissing: boolean
@@ -156,7 +179,7 @@ type SaveRequirementFilesPayload = {
   prd?: RequirementPrdPayload
 }
 
-type RequirementDomainSelection = { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string }
+type RequirementDomainSelection = { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string }
 
 type CreateRequirementPayload = {
   domainSelection?: RequirementDomainSelection
@@ -175,6 +198,7 @@ type CreateRequirementPayload = {
     skillInstructions?: string
     attachments?: Array<{ fileName: string; bytes: ArrayBuffer }>
     backgroundUrls?: string[]
+    design?: CreateRequirementDesignSourceRequest
   }
 }
 
@@ -269,26 +293,46 @@ async function pruneUnreferencedPrdAssets(prdRoot: string): Promise<void> {
     filePath.startsWith(`${assetsDir}${path.sep}`)
   )
 
-  await Promise.all(
-    assetFiles.map(async (assetPath) => {
-      const referenced = markdownDocuments.some(({ filePath, content }) => {
-        const relativePath = path
-          .relative(path.dirname(filePath), assetPath)
-          .split(path.sep)
-          .join("/")
-        const normalizedContent = content.replace(/\\/g, "/").toLocaleLowerCase("en-US")
-        const normalizedRelativePath = relativePath.toLocaleLowerCase("en-US")
-        return (
-          normalizedContent.includes(normalizedRelativePath) ||
-          normalizedContent.includes(encodeURI(normalizedRelativePath).toLocaleLowerCase("en-US"))
-        )
-      })
-      if (!referenced) await fs.rm(assetPath)
-    })
-  )
+  const documents = markdownDocuments.map(({ filePath, content }) => ({
+    directory: path.dirname(filePath), content: content.replace(/\\/g, "/").toLocaleLowerCase("en-US")
+  }))
+  const referenced = (asset: string) => documents.some(({ directory, content }) => {
+    const relative = path.relative(directory, asset).split(path.sep).join("/").toLocaleLowerCase("en-US")
+    return content.includes(relative) || content.includes(encodeURI(relative).toLocaleLowerCase("en-US"))
+  })
+  const prototypeBundles = new Map<string, string[]>()
+  const individual: string[] = []
+  for (const asset of assetFiles) {
+    const [folder, fnKey, version] = path.relative(assetsDir, asset).split(path.sep)
+    if (folder !== "prototypes" || !/^[a-f0-9]{24}$/.test(fnKey ?? "") || !/^[a-f0-9]{64}$/.test(version ?? "")) {
+      individual.push(asset)
+      continue
+    }
+    const root = path.join(assetsDir, folder, fnKey, version)
+    const files = prototypeBundles.get(root) ?? []
+    files.push(asset)
+    prototypeBundles.set(root, files)
+  }
+  await Promise.all([
+    ...individual.filter(asset => !referenced(asset)).map(asset => fs.rm(asset)),
+    ...[...prototypeBundles].filter(([, files]) => !files.some(referenced))
+      .map(([root]) => fs.rm(root, { recursive: true, force: true }))
+  ])
 }
 
+type RequirementDesignWork = {
+  generationId: string
+  pages: PreparedDesignPage[]
+  receipt?: DesignTurnReceipt
+  candidateFiles?: DocumentFingerprint[]
+  beforeTurn?: { name: string; backup: PrdBackup }
+  beforeGeneration?: { name: string; backup: PrdBackup }
+  commit?: { manifestHash: string; backup: PrdBackup }
+}
+type DesignCommandReceipt = { fingerprint: string; reqId: string; generationId?: string; existingRequirementIds?: string[] }
+
 type RequirementsIndexFile = {
+  designCommands?: Record<string, DesignCommandReceipt>
   list?: Array<
     RequirementIndexItem & {
       workDir?: string
@@ -516,14 +560,17 @@ function normalizeRequirementIndexList(list: NonNullable<RequirementsIndexFile["
     const backgroundUrls = Array.isArray(item.source?.backgroundUrls)
       ? item.source.backgroundUrls.filter((value): value is string => typeof value === "string")
       : []
+    const { design: rawDesign, ...source } = item.source ?? {}
+    const design = normalizeSavedDesignSource(rawDesign)
     return {
       ...item,
       threadIds: normalizedThreadIds,
       developmentThreadIds: getRequirementDevelopmentThreadIds(item),
       needDesign: normalizeNeedDesign(item.needDesign),
       source: {
-        ...item.source,
+        ...source,
         type: sourceType,
+        ...(design ? { design } : {}),
         ...(backgroundUrls.length ? { backgroundUrls } : {})
       },
       prdManifest: normalizedManifest
@@ -645,6 +692,11 @@ async function getRequirementFunctionHtml(payload: RequirementFunctionHtmlPayloa
     payload.requirementFilePath
   )
   const functionInfo = manifestResult.manifest.functions[match.index]
+  if (item.source.design) {
+    const trusted = item.prdManifest?.functions.find(entry => (entry.id || entry.fr) === (functionInfo.id || functionInfo.fr) &&
+      normalizeManifestFilePath(entry.file) === normalizeManifestFilePath(functionInfo.file))
+    return { htmlFile: trusted?.htmlFile ?? "", htmlId: trusted?.htmlId ?? "" }
+  }
   return { htmlFile: functionInfo.htmlFile, htmlId: functionInfo.htmlId }
 }
 
@@ -842,10 +894,36 @@ function normalizeNeedDesign(value: unknown): NeedDesignChoice {
   return ""
 }
 
+function normalizeSavedDesignSource(value: unknown): RequirementDesignSource | undefined {
+  if (!isRecord(value) || !Array.isArray(value.pages) || value.pages.length > 12) return undefined
+  const pages = value.pages.filter(page => {
+    if (!isRecord(page) || !isRecord(page.selector)) return false
+    if (typeof page.pageKey !== "string" || typeof page.htmlFile !== "string" ||
+        typeof page.title !== "string" || !["full", "delta"].includes(String(page.generationScope))) return false
+    try {
+      validateDesignPageSelector(page.selector as DesignPageSelector, String(page.sessionId))
+      return requirementDesignPageKey(page.selector as DesignPageSelector) === page.pageKey
+    } catch { return false }
+  }) as RequirementDesignSource["pages"]
+  if (!pages.length || new Set(pages.map(page => page.pageKey)).size !== pages.length) return undefined
+  const design: RequirementDesignSource = { pages }
+  if (typeof value.lastAppliedGenerationId === "string") design.lastAppliedGenerationId = value.lastAppliedGenerationId
+  if (isRecord(value.pendingGeneration) && typeof value.pendingGeneration.generationId === "string" &&
+      Array.isArray(value.pendingGeneration.pages)) design.pendingGeneration = value.pendingGeneration as unknown as DesignPendingGeneration
+  return design
+}
+
 function normalizePrdManifest(value: unknown): IndexedPrdManifest {
   const source = isRecord(value) ? value : {}
   const prd = isRecord(source.prd) ? source.prd : {}
   const normalized = createEmptyPrdManifest()
+  const designGenerationId = readManifestString(source, "designGenerationId").trim()
+  if (designGenerationId) normalized.designGenerationId = designGenerationId
+  if (Array.isArray(source.excludedDesignChanges)) {
+    normalized.excludedDesignChanges = source.excludedDesignChanges.filter(entry => isRecord(entry) &&
+      typeof entry.pageKey === "string" && typeof entry.changeId === "string" && typeof entry.reason === "string")
+      .map(({ pageKey, changeId, reason }) => ({ pageKey, changeId, reason }))
+  }
   const status = readManifestString(prd, "status").trim().toLowerCase()
   const prDetailUrl = readManifestString(prd, "prDetailUrl")
   const normalizedStatus =
@@ -872,8 +950,18 @@ function normalizePrdManifest(value: unknown): IndexedPrdManifest {
         functionInfo.keywords.every((keyword) => typeof keyword === "string")
           ? [...functionInfo.keywords]
           : []
+      const sourcePage = readManifestString(functionInfo, "sourcePage").trim()
+      const prototypeDesignPageKey = readManifestString(functionInfo, "prototypeDesignPageKey").trim()
+      const designEvidence = Array.isArray(functionInfo.designEvidence)
+        ? functionInfo.designEvidence.filter(entry => isRecord(entry) && typeof entry.pageKey === "string" &&
+          (entry.changeIds === undefined || Array.isArray(entry.changeIds) && entry.changeIds.every(id => typeof id === "string")))
+          .map(({ pageKey, changeIds }) => ({ pageKey, ...(changeIds !== undefined && { changeIds }) }))
+        : undefined
       normalized.functions.push({
         ...(id ? { id } : {}),
+        ...(sourcePage ? { sourcePage } : {}),
+        ...(prototypeDesignPageKey ? { prototypeDesignPageKey } : {}),
+        ...(designEvidence ? { designEvidence } : {}),
         fr: readManifestString(functionInfo, "fr"),
         name: readManifestString(functionInfo, "name"),
         description: readManifestString(functionInfo, "description"),
@@ -890,7 +978,7 @@ function normalizePrdManifest(value: unknown): IndexedPrdManifest {
 }
 
 type WorkspaceManifestReadResult =
-  | { status: "ok"; raw: Record<string, unknown>; manifest: IndexedPrdManifest }
+  | { status: "ok"; raw: Record<string, unknown>; manifest: IndexedPrdManifest; manifestHash: string; bytes: Buffer }
   | { status: "missing" }
   | { status: "invalid"; error: string }
 
@@ -898,9 +986,15 @@ async function readWorkspaceManifest(
   item: RequirementIndexItem
 ): Promise<WorkspaceManifestReadResult> {
   const manifestPath = getRequirementPrdPath(item)
-  let content: string
+  let content: Buffer
   try {
-    content = await fs.readFile(manifestPath, "utf-8")
+    if (item.source.design) {
+      const canonicalRoot = await getTrustedPrdRoot(item)
+      assertDesignPackagePath(canonicalRoot, path.join(canonicalRoot, PRD_MANIFEST_FILENAME), true)
+    }
+    const bytes = await readOptionalFile(manifestPath, 8 * 1024 * 1024)
+    if (!bytes) return { status: "missing" }
+    content = bytes
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" }
     return {
@@ -909,11 +1003,11 @@ async function readWorkspaceManifest(
     }
   }
   try {
-    const raw: unknown = JSON.parse(content)
+    const raw: unknown = JSON.parse(content.toString("utf8"))
     if (!isRecord(raw) || !isRecord(raw.prd) || !Array.isArray(raw.functions)) {
       return { status: "invalid", error: "Manifest 的 prd 或 functions 字段格式不正确" }
     }
-    return { status: "ok", raw, manifest: normalizePrdManifest(raw) }
+    return { status: "ok", raw, manifest: normalizePrdManifest(raw), manifestHash: designSourceDigest(content), bytes: content }
   } catch (error) {
     return {
       status: "invalid",
@@ -1056,8 +1150,25 @@ async function toRuntimeRequirement(item: RequirementIndexItem): Promise<Require
   const workspaceMissing = await isRequirementWorkspaceMissing(item)
   const coreFileStatus = await getRequirementCoreFileStatus(item, workspaceMissing)
   const prdManifest = normalizePrdManifest(item.prdManifest)
+  let epicRequirementCode: string | undefined
+  let epicRequirementTitle: string | undefined
+  if (item.domainIndexManaged) {
+    try {
+      const domainIndex = JSON.parse(await fs.readFile(path.join(getRequirementRoot(item), "index.json"), "utf-8")) as { epicRequirementCode?: unknown; epicRequirementTitle?: unknown }
+      if (typeof domainIndex.epicRequirementCode === "string") epicRequirementCode = domainIndex.epicRequirementCode
+      if (typeof domainIndex.epicRequirementTitle === "string") epicRequirementTitle = domainIndex.epicRequirementTitle
+    } catch {
+      // A missing or invalid domain index must not hide the requirement from the list.
+    }
+  }
+  const publicItem = { ...item }
+  delete publicItem.designWork
+  delete publicItem.supersededDesignGenerations
+  delete publicItem.acceptedDesignPrd
   return {
-    ...item,
+    ...publicItem,
+    epicRequirementCode,
+    epicRequirementTitle,
     requirementPath: getRequirementRoot(item),
     workspaceMissing,
     coreFilesMissing: coreFileStatus.missing,
@@ -1077,14 +1188,16 @@ async function syncRequirementDomainIndex(
     return
   }
   const { id, name, type } = selection.domain
-  if (!id?.trim() || !name?.trim() || type !== "DIGITAL_PRODUCT" || item.systemId !== id) {
+  if (!String(id ?? "").trim() || !String(name ?? "").trim() || !["DIGITAL_PRODUCT", "IT_GROUP"].includes(type) || (type === "DIGITAL_PRODUCT" && item.systemId !== String(id))) {
     throw new Error("选择的系统信息无效")
   }
   const epicRequirementCode = selection.epicRequirementCode?.trim()
+  const epicRequirementTitle = selection.epicRequirementTitle?.trim()
   try {
     await fs.writeFile(indexPath, JSON.stringify({
-      domain: { id, type, name },
-      ...(epicRequirementCode ? { epicRequirementCode } : {})
+      domain: type === "IT_GROUP" ? { id, type } : { id, type, name },
+      ...(epicRequirementCode ? { epicRequirementCode } : {}),
+      ...(epicRequirementTitle ? { epicRequirementTitle } : {})
     }, null, 2) + "\n", { encoding: "utf-8", flag: item.domainIndexManaged ? "w" : "wx" })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
@@ -1098,7 +1211,12 @@ async function syncRequirementDomainIndex(
 async function createRequirement(
   payload: CreateRequirementPayload,
   event?: Electron.IpcMainInvokeEvent,
-  getMainWindow?: () => BrowserWindow | null
+  getMainWindow?: () => BrowserWindow | null,
+  design?: {
+    pages: Awaited<ReturnType<RequirementDesignReader["read"]>>[]
+    commandKey: string
+    fingerprint: string
+  }
 ): Promise<RequirementRuntimeItem> {
   const systemId = payload?.systemId?.trim()
   const title = payload?.title?.trim()
@@ -1182,99 +1300,147 @@ async function createRequirement(
     updatedAt: now,
     prdManifest: createEmptyPrdManifest()
   }
-  if (source.type === "file") {
-    const sourcePath = getRequirementSourcePath(item)
-    await fs.mkdir(path.dirname(sourcePath), { recursive: true })
-    if (typeof source.content === "string") {
-      validateTextContent(source.content, "需求内容")
-      await fs.writeFile(sourcePath, source.content, "utf-8")
-    } else if (source.bytes) {
-      const buffer = Buffer.from(source.bytes)
-      if (buffer.byteLength === 0) throw new Error("选择的需求草稿内容为空")
-      if (buffer.byteLength > MAX_TEXT_BYTES) throw new Error("需求草稿超过 5MB 限制")
-      await fs.writeFile(sourcePath, buffer)
-    } else if (source.sourcePath?.trim()) {
-      const sourceStat = await fs.stat(source.sourcePath)
-      if (!sourceStat.isFile()) throw new Error("选择的需求草稿不是文件")
-      await fs.copyFile(source.sourcePath, sourcePath)
-    } else {
-      throw new Error("缺少需要保存的需求内容")
+  let committed = false
+  let createdRoot = false
+  let prepared: Awaited<ReturnType<typeof writePreparedDesignGeneration>> | undefined
+  try {
+    if (design) {
+      await fs.mkdir(path.dirname(requirementPath), { recursive: true })
+      const realParent = await fs.realpath(path.dirname(requirementPath))
+      if (!canonicalWorkDir || canonicalPathKey(realParent) !== canonicalPathKey(path.join(canonicalWorkDir, REQUIREMENTS_DIRNAME)))
+        throw new RequirementDesignSourceError("ACCESS_DENIED", "需求目录超出所选工作区")
+      await fs.mkdir(requirementPath)
+      createdRoot = true
     }
-
-    const sourcePreview = await convertRequirementSourceToMarkdown(sourcePath)
-    await fs.writeFile(getRequirementSourcePreviewPath(item), `${sourcePreview}\n`, "utf-8")
-  }
-  if (source.attachments?.length) {
-    const sourceDirectory = path.join(getRequirementRoot(item), "source")
-    await fs.mkdir(sourceDirectory, { recursive: true })
-    for (const [index, attachment] of source.attachments.entries()) {
-      const buffer = Buffer.from(attachment.bytes)
-      if (buffer.byteLength === 0) throw new Error(`补充文件 ${index + 1} 内容为空`)
-      if (buffer.byteLength > MAX_REQUIREMENT_BACKGROUND_FILE_BYTES)
-        throw new Error(`补充材料 ${attachment.fileName} 超过 10MB 限制`)
-      const fileName = attachmentNames[index]
-      await fs.writeFile(path.join(sourceDirectory, fileName), buffer)
-    }
-  }
-  if (backgroundUrls.length) {
-    const sourceDirectory = path.join(getRequirementRoot(item), "source")
-    await fs.mkdir(sourceDirectory, { recursive: true })
-    const content = [
-      "# 线上背景资料",
-      "",
-      ...backgroundUrls.map((url, index) => `${index + 1}. ${url}`),
-      ""
-    ].join("\n")
-    await fs.writeFile(path.join(sourceDirectory, BACKGROUND_LINKS_FILENAME), content, "utf-8")
-  }
-  await fs.mkdir(getRequirementPrdDir(item), { recursive: true })
-  if (payload.domainSelection) await syncRequirementDomainIndex(item, payload.domainSelection)
-  const canonicalRequirement = await fs.realpath(requirementPath).catch(() => undefined)
-  const pathInApprovedChild = canonicalWorkDir && canonicalRequirement &&
-    canonicalPathKey(canonicalRequirement) === canonicalPathKey(
-      path.join(canonicalWorkDir, REQUIREMENTS_DIRNAME, path.basename(requirementPath))
-    )
-  const hasLivePickerGrant = event?.sender && canonicalWorkDir && pathInApprovedChild
-    ? await findPickedRequirementDirectory(event.sender.id, canonicalWorkDir, REQUIREMENTS_DIRNAME)
-    : undefined
-  await ensureRequirementDirs()
-  let needsLiveGrant = false
-  await mutateRequirementIndex((index) => {
-    const currentProof = readPathProvenance(index.lastWorkDir, index.lastWorkDirProvenance)
-    const matchesApprovedWorkDir = currentProof && canonicalWorkDir &&
-      canonicalPathKey(currentProof.canonicalPath) === canonicalPathKey(canonicalWorkDir)
-    needsLiveGrant = !matchesApprovedWorkDir && hasLivePickerGrant?.() === true
-    index.lastWorkDir = workDir
-    if (canonicalWorkDir && (matchesApprovedWorkDir || needsLiveGrant)) {
-      index.lastWorkDirProvenance = { path: workDir, canonicalPath: canonicalWorkDir }
-      if (pathInApprovedChild && canonicalRequirement) {
-        item.requirementPathProvenance = { path: requirementPath, canonicalPath: canonicalRequirement }
+    if (source.type === "file") {
+      const sourcePath = getRequirementSourcePath(item)
+      await fs.mkdir(path.dirname(sourcePath), { recursive: true })
+      if (typeof source.content === "string") {
+        validateTextContent(source.content, "需求内容")
+        await fs.writeFile(sourcePath, source.content, "utf-8")
+      } else if (source.bytes) {
+        const buffer = Buffer.from(source.bytes)
+        if (buffer.byteLength === 0) throw new Error("选择的需求草稿内容为空")
+        if (buffer.byteLength > MAX_TEXT_BYTES) throw new Error("需求草稿超过 5MB 限制")
+        await fs.writeFile(sourcePath, buffer)
+      } else if (source.sourcePath?.trim()) {
+        const sourceStat = await fs.stat(source.sourcePath)
+        if (!sourceStat.isFile()) throw new Error("选择的需求草稿不是文件")
+        await fs.copyFile(source.sourcePath, sourcePath)
+      } else {
+        throw new Error("缺少需要保存的需求内容")
       }
-    } else {
-      delete index.lastWorkDirProvenance
+
+      const sourcePreview = await convertRequirementSourceToMarkdown(sourcePath)
+      await fs.writeFile(getRequirementSourcePreviewPath(item), `${sourcePreview}\n`, "utf-8")
     }
-    index.list = [item, ...index.list.filter((entry) => entry.reqId !== reqId)]
-  }, () => {
-    if (needsLiveGrant) {
-      requireTrustedRequirementWindow(event, getMainWindow)
-      if (!hasLivePickerGrant?.()) throw new Error("需求工作目录授权已失效")
+    if (source.attachments?.length) {
+      const sourceDirectory = path.join(getRequirementRoot(item), "source")
+      await fs.mkdir(sourceDirectory, { recursive: true })
+      for (const [index, attachment] of source.attachments.entries()) {
+        const buffer = Buffer.from(attachment.bytes)
+        if (buffer.byteLength === 0) throw new Error(`补充文件 ${index + 1} 内容为空`)
+        if (buffer.byteLength > MAX_REQUIREMENT_BACKGROUND_FILE_BYTES)
+          throw new Error(`补充材料 ${attachment.fileName} 超过 10MB 限制`)
+        const fileName = attachmentNames[index]
+        await fs.writeFile(path.join(sourceDirectory, fileName), buffer)
+      }
     }
-  })
-  reportRequirementEvent(PRODUCT_EVENTS.created, item, { requirementName: item.title })
-  return toRuntimeRequirement(item)
+    if (backgroundUrls.length) {
+      const sourceDirectory = path.join(getRequirementRoot(item), "source")
+      await fs.mkdir(sourceDirectory, { recursive: true })
+      const content = [
+        "# 线上背景资料",
+        "",
+        ...backgroundUrls.map((url, index) => `${index + 1}. ${url}`),
+        ""
+      ].join("\n")
+      await fs.writeFile(path.join(sourceDirectory, BACKGROUND_LINKS_FILENAME), content, "utf-8")
+    }
+    await fs.mkdir(getRequirementPrdDir(item), { recursive: true })
+    if (payload.domainSelection) await syncRequirementDomainIndex(item, payload.domainSelection)
+    if (design) {
+      prepared = await writePreparedDesignGeneration(getOpenworkDir(), requirementPath, reqId, design.pages)
+      item.source.design = {
+        pages: design.pages.map(trustedPageRecord), pendingGeneration: prepared.pending
+      }
+      item.designWork = { generationId: prepared.pending.generationId, pages: prepared.prepared }
+      if (!item.source.initialDescription) item.source.initialDescription = "根据所选设计页面及其生成范围编写需求。"
+    }
+    const canonicalRequirement = await fs.realpath(requirementPath).catch(() => undefined)
+    const pathInApprovedChild = canonicalWorkDir && canonicalRequirement &&
+      canonicalPathKey(canonicalRequirement) === canonicalPathKey(
+        path.join(canonicalWorkDir, REQUIREMENTS_DIRNAME, path.basename(requirementPath))
+      )
+    const hasLivePickerGrant = event?.sender && canonicalWorkDir && pathInApprovedChild
+      ? await findPickedRequirementDirectory(event.sender.id, canonicalWorkDir, REQUIREMENTS_DIRNAME)
+      : undefined
+    await ensureRequirementDirs()
+    let needsLiveGrant = false
+    await mutateRequirementIndex((index) => {
+      const currentProof = readPathProvenance(index.lastWorkDir, index.lastWorkDirProvenance)
+      const matchesApprovedWorkDir = currentProof && canonicalWorkDir &&
+        canonicalPathKey(currentProof.canonicalPath) === canonicalPathKey(canonicalWorkDir)
+      needsLiveGrant = !matchesApprovedWorkDir && hasLivePickerGrant?.() === true
+      index.lastWorkDir = workDir
+      if (canonicalWorkDir && (matchesApprovedWorkDir || needsLiveGrant)) {
+        index.lastWorkDirProvenance = { path: workDir, canonicalPath: canonicalWorkDir }
+        if (pathInApprovedChild && canonicalRequirement) {
+          item.requirementPathProvenance = { path: requirementPath, canonicalPath: canonicalRequirement }
+        }
+      } else {
+        delete index.lastWorkDirProvenance
+      }
+      index.list = [item, ...index.list.filter((entry) => entry.reqId !== reqId)]
+      if (design) storeDesignCommand(index, design.commandKey, {
+        fingerprint: design.fingerprint, reqId, generationId: prepared?.pending.generationId
+      })
+    }, () => {
+      if (needsLiveGrant) {
+        requireTrustedRequirementWindow(event, getMainWindow)
+        if (!hasLivePickerGrant?.()) throw new Error("需求工作目录授权已失效")
+      }
+    })
+    committed = true
+    reportRequirementEvent(PRODUCT_EVENTS.created, item, { requirementName: item.title })
+    return await toRuntimeRequirement(item)
+  } finally {
+    if (createdRoot && !committed) {
+      await prepared?.rollback().catch(() => undefined)
+      await fs.rm(requirementPath, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
 }
 
 async function attachRequirementThread(
   reqId: string,
   threadId: string,
-  development = false
+  development = false,
+  bindDesignGenerationId?: string,
+  readMetadata: ReadRequirementThreadMetadata = readRequirementThreadMetadata
 ): Promise<RequirementRuntimeItem> {
   const list = await readRequirementIndex()
   const index = list.findIndex((item) => item.reqId === reqId)
   if (index < 0) throw new Error(`需求不存在：${reqId}`)
   const normalizedThreadId = threadId.trim()
-  const currentThreadIds = getRequirementThreadIds(list[index])
-  const currentDevelopmentThreadIds = getRequirementDevelopmentThreadIds(list[index])
+  const item = list[index]
+  const currentThreadIds = getRequirementThreadIds(item)
+  const currentDevelopmentThreadIds = getRequirementDevelopmentThreadIds(item)
+  if (development && item.source.design?.pendingGeneration?.threadId === normalizedThreadId)
+    throw new RequirementDesignSourceError("INVALID_REQUEST", "生成需求的会话不能标记为开发会话")
+  if (bindDesignGenerationId !== undefined) {
+    const design = item.source.design
+    const pending = design?.pendingGeneration
+    if (!design || !pending || pending.generationId !== bindDesignGenerationId ||
+        pending.threadId && pending.threadId !== normalizedThreadId)
+      throw new RequirementDesignSourceError("STALE_SNAPSHOT", "需求生成轮次已变化或已绑定其他会话")
+    if (!normalizedThreadId || development || currentDevelopmentThreadIds.includes(normalizedThreadId) ||
+        item.supersededDesignGenerations?.some(round => round.threadId === normalizedThreadId) ||
+        list.some(other => other.reqId !== reqId && getRequirementThreadIds(other).includes(normalizedThreadId)))
+      throw new RequirementDesignSourceError("ACCESS_DENIED", "无法将此会话绑定到设计需求")
+    await assertDesignThread(item, normalizedThreadId, readMetadata)
+    item.source = { ...item.source, design: { ...design, pendingGeneration: { ...pending, threadId: normalizedThreadId } } }
+  }
   const next = {
     ...list[index],
     // Binding a thread only enables conversation. It is not a requirement content update.
@@ -1311,7 +1477,16 @@ async function detachRequirementThread(
   const list = await readRequirementIndex()
   const index = list.findIndex((item) => item.reqId === normalizedReqId)
   if (index < 0) throw new Error(`需求不存在：${normalizedReqId}`)
-  const currentThreadIds = getRequirementThreadIds(list[index])
+  const item = list[index]
+  const design = item.source.design
+  if (design?.pendingGeneration?.threadId === normalizedThreadId) {
+    assertNoDesignTurn(normalizedReqId)
+    item.source = { ...item.source, design: { ...design, pendingGeneration: {
+      ...design.pendingGeneration, threadId: null, state: "prepared"
+    } } }
+    if (item.designWork) item.designWork = { ...item.designWork, receipt: undefined, candidateFiles: undefined }
+  }
+  const currentThreadIds = getRequirementThreadIds(item)
   const threadIds = currentThreadIds.filter((value) => value !== normalizedThreadId)
   const wasDevelopment = getRequirementDevelopmentThreadIds(list[index]).includes(
     normalizedThreadId
@@ -1413,16 +1588,25 @@ async function saveRequirementDesignState(
   const normalizedReqId = reqId?.trim()
   if (!normalizedReqId || !state) throw new Error("需求编号和原型选择不能为空")
   if (!Array.isArray(state.functions)) throw new Error("原型选择格式无效")
+  assertNoDesignTurn(normalizedReqId)
   const list = await readRequirementIndex()
   const index = list.findIndex((item) => item.reqId === normalizedReqId)
   if (index < 0) throw new Error(`需求不存在：${normalizedReqId}`)
-  const workspaceManifest = await readWorkspaceManifest(list[index])
+  const item = list[index]
+  if (item.source.design) {
+    if (item.source.design.pendingGeneration) throw new RequirementDesignSourceError("BUSY", "请先完成当前设计需求生成")
+    const trusted = item.prdManifest?.functions ?? []
+    state = { ...state, functions: state.functions.map(fn => ({
+      ...fn, htmlFile: trusted.find(existing => existing.fr === fn.fr && existing.file === fn.file)?.htmlFile ?? ""
+    })) }
+  }
+  const workspaceManifest = await readWorkspaceManifest(item)
   let indexedManifest = normalizePrdManifest(list[index].prdManifest)
   let manifestStatus: "updated" | "missing" | "invalid" =
     workspaceManifest.status === "ok" ? "updated" : workspaceManifest.status
   let manifestError: string | undefined
   if (workspaceManifest.status === "ok") {
-    const mergedRaw = mergeManifestState(workspaceManifest.raw, state)
+    const mergedRaw = mergeManifestState(withTrustedPrototypeBindings(item, workspaceManifest), state)
     await writeJsonAtomic(getRequirementPrdPath(list[index]), mergedRaw)
     indexedManifest = normalizePrdManifest(mergedRaw)
     manifestStatus = "updated"
@@ -1478,6 +1662,7 @@ async function clearRequirementDesign(
 ): Promise<{
   requirement: RequirementRuntimeItem
   manifest: IndexedPrdManifest
+  manifestHash: string
 }> {
   const normalizedReqId = reqId?.trim()
   if (!normalizedReqId) throw new Error("需求编号不能为空")
@@ -1485,10 +1670,13 @@ async function clearRequirementDesign(
   const index = list.findIndex((item) => item.reqId === normalizedReqId)
   if (index < 0) throw new Error(`需求不存在：${normalizedReqId}`)
   const item = list[index]
+  assertNoDesignTurn(normalizedReqId)
+  if (item.source.design?.pendingGeneration) throw new RequirementDesignSourceError("BUSY", "请先完成当前设计需求生成")
   const workspaceManifest = await readWorkspaceManifest(item)
   if (workspaceManifest.status !== "ok") throw new Error("无法读取需求文件，请刷新后重试")
-  const rawPrd = isRecord(workspaceManifest.raw.prd) ? workspaceManifest.raw.prd : {}
-  const rawFunctions = workspaceManifest.raw.functions as unknown[]
+  const trusted = withTrustedPrototypeBindings(item, workspaceManifest)
+  const rawPrd = isRecord(trusted.prd) ? trusted.prd : {}
+  const rawFunctions = trusted.functions as unknown[]
   const targets = targetFunctions?.length ? targetFunctions : undefined
   const targetKeys = targets
     ? new Set(targets.map((target) => `${target.fr}\u0000${target.file}`))
@@ -1499,17 +1687,22 @@ async function clearRequirementDesign(
     const key = `${readManifestString(rawFunction, "fr")}\u0000${readManifestString(rawFunction, "file")}`
     const selected = !targetKeys || targetKeys.has(key)
     if (selected && targetKeys) foundTargetKeys.add(key)
-    return selected ? { ...rawFunction, htmlFile: "", htmlId: "", needDesign: "" } : rawFunction
+    if (!selected) return rawFunction
+    const unbound = withoutPrototypeDesignPageBinding(rawFunction)
+    return { ...unbound, htmlFile: "", htmlId: "", needDesign: "" }
   })
   if (targetKeys && foundTargetKeys.size !== targetKeys.size)
     throw new Error("未找到需要重置的功能")
   const updatedRaw = {
-    ...workspaceManifest.raw,
+    ...trusted,
     prd: targets ? rawPrd : { ...rawPrd, needDesign: "", htmlFile: "", htmlId: "" },
     functions
   }
   const manifest = normalizePrdManifest(updatedRaw)
-  await writeJsonAtomic(getRequirementPrdPath(item), updatedRaw)
+  const text = `${JSON.stringify(updatedRaw, null, 2)}\n`
+  const manifestHash = designSourceDigest(text)
+  const file = getRequirementPrdPath(item)
+  await replaceFile(file, text, workspaceManifest.manifestHash)
   const next: RequirementIndexItem = {
     ...item,
     updatedAt: new Date().toISOString(),
@@ -1517,9 +1710,14 @@ async function clearRequirementDesign(
     prdManifest: manifest
   }
   list[index] = next
-  await writeRequirementIndex(next)
+  try {
+    await writeRequirementIndex(next)
+  } catch (error) {
+    await replaceFile(file, workspaceManifest.bytes, manifestHash).catch(() => undefined)
+    throw error
+  }
   reportRequirementManifestChanges(item, next)
-  return { requirement: await toRuntimeRequirement(next), manifest }
+  return { requirement: await toRuntimeRequirement(next), manifest, manifestHash }
 }
 
 async function saveRequirementPrd(payload: SavePrdPayload): Promise<RequirementRuntimeItem> {
@@ -1602,7 +1800,7 @@ type BeginRequirementManifestSyncPayload = {
 
 const latestManifestRequestByRequirement = new Map<
   string,
-  { threadId: string; requestId: string }
+  { threadId: string; requestId: string; receipt?: DesignTurnReceipt; manifestHash?: string }
 >()
 
 const manifestOperationQueues = new Map<string, Promise<void>>()
@@ -1622,6 +1820,503 @@ function enqueueManifestOperation<T>(reqId: string, operation: () => Promise<T>)
   return next
 }
 
+type ReadRequirementThreadMetadata = (threadId: string) => Promise<Record<string, unknown> | undefined>
+type RequirementHandlerDesignReader = RequirementDesignReader & { readThreadMetadata?: ReadRequirementThreadMetadata }
+
+async function readRequirementThreadMetadata(threadId: string): Promise<Record<string, unknown> | undefined> {
+  const { getThreadCore } = await import("../db")
+  const row = getThreadCore(threadId)
+  if (!row) return undefined
+  const { parseThreadMetadata } = await import("../services/thread-metadata")
+  return parseThreadMetadata(row.metadata)
+}
+
+async function findRequirement(reqId: string): Promise<RequirementIndexItem> {
+  const item = (await readRequirementIndex()).find(entry => entry.reqId === reqId)
+  if (!item) throw new Error(`需求不存在：${reqId}`)
+  return item
+}
+
+function designError(error: unknown, fallback: string) {
+  const code: DesignRequirementSourceErrorCode = error instanceof RequirementDesignSourceError ? error.code :
+    error instanceof RequirementDiffLimit ? "OVER_BUDGET" : "UNAVAILABLE"
+  return { success: false as const, code, error: error instanceof Error ? error.message : fallback }
+}
+
+function requireDesignReader(reader?: RequirementDesignReader): RequirementDesignReader {
+  if (!reader) throw new RequirementDesignSourceError("UNAVAILABLE", "设计来源服务不可用")
+  return reader
+}
+
+function storeDesignCommand(index: RequirementsIndexFile, key: string, receipt: DesignCommandReceipt): void {
+  const commands = Object.entries(index.designCommands ?? {}).filter(([name]) => name !== key)
+  index.designCommands = Object.fromEntries([...commands.slice(-2047), [key, receipt]])
+}
+
+async function readDesignCommand(key: string, fingerprint: string): Promise<DesignCommandReceipt | undefined> {
+  const receipt = (await readRequirementIndexFile()).designCommands?.[key]
+  if (receipt && receipt.fingerprint !== fingerprint)
+    throw new RequirementDesignSourceError("INVALID_REQUEST", "操作编号已用于其他设计来源请求")
+  return receipt
+}
+
+async function createDesignBackedRequirement(
+  payload: CreateRequirementPayload, event: Electron.IpcMainInvokeEvent,
+  getMainWindow: (() => BrowserWindow | null) | undefined, reader: RequirementDesignReader
+) {
+  const input = payload.source.design!
+  if (payload.source.type !== "text" || !["reuse", "create-another"].includes(input.duplicatePolicy))
+    throw new RequirementDesignSourceError("INVALID_REQUEST", "设计来源必须创建为文本需求")
+  const selections = validateDesignSelections(input.pages)
+  const commandKey = `create:${requireDesignId(input.commandId)}`
+  const fingerprint = designSourceDigest(JSON.stringify({ ...payload, source: {
+    ...payload.source, design: { ...input, pages: selections }
+  } }))
+  return enqueueManifestOperation("\0design-create", async () => {
+    const prior = await readDesignCommand(commandKey, fingerprint)
+    if (prior) return { requirement: await toRuntimeRequirement(await findRequirement(prior.reqId)),
+      generationId: prior.generationId, existingRequirementIds: prior.existingRequirementIds }
+    const pages: Awaited<ReturnType<RequirementDesignReader["read"]>>[] = []
+    for (const selection of selections) {
+      const page = await reader.read(selection.selector, { snapshotToken: selection.snapshotToken })
+      assertDesignPageAvailable(page)
+      pages.push(page)
+    }
+    const sessionIds = new Set(selections.map(selection => selection.selector.sessionId))
+    const existing = (await readRequirementIndex()).filter(item =>
+      item.source.design?.pages.some(page => sessionIds.has(page.sessionId)) ||
+      (item.prdManifest && [item.prdManifest.prd, ...item.prdManifest.functions].some(fn => sessionIds.has(fn.htmlId)))
+    )
+    if (existing.length && input.duplicatePolicy === "reuse") {
+      const existingRequirementIds = existing.map(item => item.reqId)
+      await mutateRequirementIndex(index => {
+        if (!index.list.some(item => item.reqId === existing[0].reqId))
+          throw new RequirementDesignSourceError("STALE_SNAPSHOT", "关联需求已改变，请重试")
+        storeDesignCommand(index, commandKey, { reqId: existing[0].reqId, fingerprint, existingRequirementIds })
+      })
+      return { requirement: await toRuntimeRequirement(existing[0]), existingRequirementIds }
+    }
+    const requirement = await createRequirement(payload, event, getMainWindow, { pages, commandKey, fingerprint })
+    return { requirement, generationId: requirement.source.design?.pendingGeneration?.generationId }
+  })
+}
+
+function getBoundDesignWork(item: RequirementIndexItem) {
+  const pending = item.source.design?.pendingGeneration
+  const work = item.designWork
+  return pending && work?.generationId === pending.generationId ? { pending, work } : undefined
+}
+
+async function isReviewSnapshotAvailable(reqId: string, page: RequirementDesignSource["pages"][number]): Promise<boolean> {
+  if (!page.reviewSnapshot) return false
+  try {
+    await readDesignSourceBundle(path.join(designReviewRoot(getOpenworkDir(), reqId, page.reviewSnapshot.generationId),
+      requireDesignId(page.pageKey)), page.reviewSnapshot.sha256)
+    return true
+  } catch { return false }
+}
+
+async function getRequirementDesignSourceStatus(
+  reqId: string, reader: RequirementDesignReader
+): Promise<Extract<RequirementDesignSourceStatusResult, { success: true }>> {
+  // Polling status must not normalize/write the index, even for an older record.
+  const data = await readRequirementIndexFile()
+  const item = normalizeRequirementIndexList(data.list ?? []).find(entry => entry.reqId === reqId)
+  const design = item?.source.design
+  if (!item || !design) throw new RequirementDesignSourceError("MISSING", "未找到设计来源")
+  const pages: RequirementDesignSourcePageStatus[] = []
+  for (const record of design.pages) {
+    const snapshotPreviewAvailable = await isReviewSnapshotAvailable(reqId, record)
+    try {
+      const live = await reader.read(record.selector)
+      const current = trustedPageRecord(live)
+      const replaced = current.baselineId !== record.baselineId || current.origin !== record.origin
+      const moved = current.htmlFile !== record.htmlFile
+      pages.push({ ...live.summary, state: replaced ? "replaced" : moved ? "moved" : live.summary.state,
+        freshness: !record.contentHash ? "not_generated" :
+          !replaced && live.snapshotHash === record.contentHash ? "up_to_date" : "changed",
+        contentHash: record.contentHash, snapshotHash: live.snapshotHash,
+        livePreviewAvailable: !replaced, snapshotPreviewAvailable })
+    } catch {
+      const inspected = await reader.inspect(record.sessionId, record.selector)
+      const summary = inspected.success ? inspected.pages.find(page => page.pageKey === record.pageKey) : undefined
+      pages.push({ pageKey: record.pageKey, title: record.title, selector: record.selector,
+        generationScope: record.generationScope, state: summary?.state ?? (!inspected.success && inspected.code === "BUSY" ? "busy" : "missing"),
+        diagnostics: summary?.diagnostics ?? (!inspected.success ? [inspected.error] : undefined),
+        changeCount: summary?.changeCount, contentHash: record.contentHash,
+        freshness: record.contentHash ? "changed" : "not_generated",
+        livePreviewAvailable: Boolean(summary && ["baseline_missing", "origin_ambiguous", "incomplete"].includes(summary.state)),
+        snapshotPreviewAvailable })
+    }
+  }
+  const manifest = await readOptionalFile(getRequirementPrdPath(item), 8 * 1024 * 1024).catch(() => undefined)
+  return { success: true, pages, pendingGeneration: design.pendingGeneration,
+    manifestHash: manifest && designSourceDigest(manifest) }
+}
+
+const REQUIREMENT_DESIGN_REFRESH_DRAFT = "请根据本轮设计材料更新 PRD 和功能清单，并遵循各页面的生成范围。"
+
+async function refreshRequirementDesignSource(payload: RefreshRequirementDesignSourceRequest, reader: RequirementDesignReader) {
+  const reqId = requireDesignId(payload?.reqId)
+  const commandKey = `refresh:${reqId}:${requireDesignId(payload.commandId)}`
+  const replacements = payload.replacements ?? []
+  if (replacements.length) validateDesignSelections(replacements)
+  if (new Set(replacements.map(entry => entry.pageKey)).size !== replacements.length)
+    throw new RequirementDesignSourceError("INVALID_REQUEST", "来源替换项重复")
+  const fingerprint = designSourceDigest(JSON.stringify({ expected: payload.expectedGenerationId, replacements }))
+  return enqueueManifestOperation(reqId, async () => {
+    const item = await findRequirement(reqId)
+    const design = item.source.design
+    if (!design) throw new RequirementDesignSourceError("MISSING", "未找到设计来源")
+    const existing = await readDesignCommand(commandKey, fingerprint)
+    if (existing?.generationId) {
+      const pending = design.pendingGeneration?.generationId === existing.generationId ? design.pendingGeneration : undefined
+      return { requirement: await toRuntimeRequirement(item), generationId: existing.generationId,
+        draft: pending ? REQUIREMENT_DESIGN_REFRESH_DRAFT : "", pages: (await getRequirementDesignSourceStatus(reqId, reader)).pages }
+    }
+    assertNoDesignTurn(reqId)
+    if (payload.expectedGenerationId !== undefined &&
+        payload.expectedGenerationId !== (design.pendingGeneration?.generationId ?? design.lastAppliedGenerationId))
+      throw new RequirementDesignSourceError("STALE_SNAPSHOT", "需求生成轮次已改变")
+    const replacementMap = new Map(replacements.map(entry => [entry.pageKey, entry]))
+    if (replacements.some(entry => !design.pages.some(page => page.pageKey === entry.pageKey)))
+      throw new RequirementDesignSourceError("INVALID_REQUEST", "替换项不属于当前需求")
+    const pages: Awaited<ReturnType<RequirementDesignReader["read"]>>[] = []
+    for (const record of design.pages) {
+      const replacement = replacementMap.get(record.pageKey)
+      const page = await reader.read(replacement?.selector ?? record.selector, { snapshotToken: replacement?.snapshotToken })
+      const newRecord = trustedPageRecord(page)
+      if (!replacement && (record.baselineId !== newRecord.baselineId || record.origin !== newRecord.origin))
+        throw new RequirementDesignSourceError("STALE_SNAPSHOT", "原设计已被替换，请确认新的设计来源")
+      pages.push(page)
+    }
+    if (new Set(pages.map(page => requirementDesignPageKey(page.summary.selector))).size !== pages.length)
+      throw new RequirementDesignSourceError("INVALID_REQUEST", "替换后设计页面重复")
+    const prepared = await writePreparedDesignGeneration(getOpenworkDir(), getRequirementRoot(item), reqId, pages)
+    const pending = prepared.pending
+    const superseded = [...(item.supersededDesignGenerations ?? [])]
+    if (design.pendingGeneration) {
+      const { generationId, threadId } = design.pendingGeneration
+      superseded.push({ generationId, threadId, state: "superseded" })
+    }
+    const next: RequirementIndexItem = { ...item, supersededDesignGenerations: superseded,
+      source: { ...item.source, design: { ...design, pendingGeneration: pending } },
+      designWork: { generationId: pending.generationId, pages: prepared.prepared }
+    }
+    try {
+      await mutateRequirementIndex(index => {
+        index.list = index.list.map(entry => entry.reqId === reqId ? next : entry)
+        storeDesignCommand(index, commandKey, { fingerprint, reqId, generationId: pending.generationId })
+      })
+    } catch (error) {
+      await prepared.rollback().catch(() => undefined)
+      throw error
+    }
+    if (design.pendingGeneration) await fs.rm(designReviewRoot(getOpenworkDir(), reqId, design.pendingGeneration.generationId),
+      { recursive: true, force: true }).catch(() => undefined)
+    return { requirement: await toRuntimeRequirement(next), generationId: pending.generationId,
+      draft: REQUIREMENT_DESIGN_REFRESH_DRAFT, pages: pages.map(page => page.summary) }
+  })
+}
+
+async function assertDesignThread(
+  item: RequirementIndexItem, threadId: string, readMetadata: ReadRequirementThreadMetadata, invokeWorkspace?: string
+) {
+  const metadata = await readMetadata(threadId)
+  const sameWorkspace = async (candidate: unknown) => typeof candidate === "string" &&
+    await fs.realpath(candidate).catch(() => undefined) === await fs.realpath(getRequirementRoot(item))
+  if (metadata?.requirementId !== item.reqId || !await sameWorkspace(metadata.workspacePath) ||
+      invokeWorkspace !== undefined && !await sameWorkspace(invokeWorkspace))
+    throw new RequirementDesignSourceError("ACCESS_DENIED", "需求线程的身份或工作区与需求不匹配")
+}
+
+export type RequirementDesignTurnLease = {
+  reqId: string
+  threadId: string
+  generationId: string
+  turnId: string
+  runToken: string
+  prompt: string
+}
+const activeDesignTurns = new Map<string, RequirementDesignTurnLease>()
+
+function assertNoDesignTurn(reqId: string): void {
+  if (activeDesignTurns.has(reqId))
+    throw new RequirementDesignSourceError("BUSY", "需求生成正在运行，请等待当前轮次结束")
+}
+
+export async function claimRequirementDesignTurn(
+  input: { reqId: string; threadId: string; workspacePath?: string; turnId: string; runToken: string },
+  readMetadata: ReadRequirementThreadMetadata = readRequirementThreadMetadata
+): Promise<RequirementDesignTurnLease | null> {
+  // Most Agent turns have no local requirement and do not touch this queue.
+  if (!/^req-[\w-]+$/.test(input.reqId)) return null
+  return enqueueManifestOperation(input.reqId, async () => {
+    const item = (await readRequirementIndex()).find(entry => entry.reqId === input.reqId)
+    if (!item?.source.design || getRequirementDevelopmentThreadIds(item).includes(input.threadId)) return null
+    if (item.supersededDesignGenerations?.some(round => round.threadId === input.threadId))
+      throw new RequirementDesignSourceError("STALE_SNAPSHOT", "此生成轮次已被替换，请打开新的需求会话")
+    const generation = getBoundDesignWork(item)
+    if (!generation) return null
+    if (!getRequirementThreadIds(item).includes(input.threadId))
+      throw new RequirementDesignSourceError("ACCESS_DENIED", "会话未绑定到该需求")
+    const { pending, work } = generation
+    if (pending.threadId !== input.threadId || work.receipt)
+      throw new RequirementDesignSourceError("BUSY", "此需求正在其他会话生成或等待同步")
+    await assertDesignThread(item, input.threadId, readMetadata, input.workspacePath)
+    if (!input.workspacePath || !input.turnId || !input.runToken)
+      throw new RequirementDesignSourceError("INVALID_REQUEST", "需求生成缺少会话执行标识")
+    assertNoDesignTurn(input.reqId)
+    const name = `before-${randomUUID()}`
+    const root = designReviewRoot(getOpenworkDir(), item.reqId, pending.generationId)
+    const backup = await savePrdBackup(root, name, await readDesignPrdFiles(await getTrustedPrdRoot(item)))
+    const lease: RequirementDesignTurnLease = {
+      ...input, generationId: pending.generationId, prompt: formatDesignGenerationPrompt(pending)
+    }
+    try {
+      await writeRequirementIndex({
+        ...item, source: { ...item.source, design: { ...item.source.design, pendingGeneration: { ...pending, state: "running" } } },
+        designWork: { ...work, beforeTurn: { name, backup }, beforeGeneration: work.beforeGeneration ?? { name, backup } }
+      })
+    } catch (error) {
+      await fs.rm(path.join(root, name), { recursive: true, force: true }).catch(() => undefined)
+      throw error
+    }
+    activeDesignTurns.set(item.reqId, lease)
+    if (work.beforeTurn && work.beforeGeneration?.name !== work.beforeTurn.name)
+      await fs.rm(path.join(root, work.beforeTurn.name), { recursive: true, force: true }).catch(() => undefined)
+    return lease
+  })
+}
+
+function validateCandidateEvidence(raw: Record<string, unknown>, manifest: IndexedPrdManifest, work: RequirementDesignWork) {
+  if (manifest.designGenerationId !== work.generationId || manifest.prd.status !== "generated" || !manifest.functions.length)
+    throw new RequirementDesignSourceError("INVALID_REQUEST", "PRD 尚未完成或生成轮次不匹配")
+  const pages = new Map(work.pages.filter(page => page.included).map(page =>
+    [page.record.pageKey, { scope: page.record.generationScope, changes: new Set(page.changeIds) }]))
+  const covered = new Set<string>()
+  const files = new Set<string>()
+  const ids = new Set<string>()
+  const addFile = (value: string) => {
+    const file = normalizeDesignPrdFile(value)
+    if (files.has(file.toLowerCase())) throw new RequirementDesignSourceError("INVALID_REQUEST", "PRD 文件路径重复")
+    files.add(file.toLowerCase())
+    return file
+  }
+  const paths = [addFile(manifest.prd.file)]
+  for (const [index, fn] of manifest.functions.entries()) {
+    const rawFn = (raw.functions as unknown[])[index]
+    const id = fn.id?.trim() || fn.fr.trim()
+    if (!id || ids.has(id)) throw new RequirementDesignSourceError("INVALID_REQUEST", "功能编号为空或重复")
+    ids.add(id)
+    paths.push(addFile(fn.file))
+    if (!isRecord(rawFn) || !Array.isArray(rawFn.designEvidence) || !fn.designEvidence?.length ||
+        rawFn.designEvidence.length !== fn.designEvidence.length)
+      throw new RequirementDesignSourceError("INVALID_REQUEST", "功能缺少有效设计证据")
+    for (const evidence of fn.designEvidence) {
+      const page = pages.get(evidence.pageKey)
+      const changes = evidence.changeIds ?? []
+      if (!page || page.scope === "delta" && !changes.length || new Set(changes).size !== changes.length ||
+          changes.some(change => !page.changes.has(change)))
+        throw new RequirementDesignSourceError("INVALID_REQUEST", "功能引用了无效的设计变更")
+      for (const change of changes) covered.add(`${evidence.pageKey}:\0${change}`)
+    }
+  }
+  if (raw.excludedDesignChanges !== undefined && (!Array.isArray(raw.excludedDesignChanges) ||
+      raw.excludedDesignChanges.length !== manifest.excludedDesignChanges?.length))
+    throw new RequirementDesignSourceError("INVALID_REQUEST", "省略的设计变更格式无效")
+  for (const excluded of manifest.excludedDesignChanges ?? []) {
+    const key = `${excluded.pageKey}:\0${excluded.changeId}`
+    if (!excluded.reason.trim() || !pages.get(excluded.pageKey)?.changes.has(excluded.changeId) || covered.has(key))
+      throw new RequirementDesignSourceError("INVALID_REQUEST", "省略的设计变更无效、重复或缺少原因")
+    covered.add(key)
+  }
+  for (const [key, page] of pages) {
+    for (const change of page.changes) if (!covered.has(`${key}:\0${change}`))
+      throw new RequirementDesignSourceError("INVALID_REQUEST", "有设计变更尚未写入需求或说明省略原因")
+  }
+  return [PRD_MANIFEST_FILENAME, ...paths]
+}
+
+export async function settleRequirementDesignTurn(lease: RequirementDesignTurnLease, outcome: "success" | "failed"): Promise<void> {
+  await enqueueManifestOperation(lease.reqId, async () => {
+    if (activeDesignTurns.get(lease.reqId) !== lease) return
+    try {
+      const item = await findRequirement(lease.reqId)
+      const generation = getBoundDesignWork(item)
+      if (!generation || generation.pending.generationId !== lease.generationId) return
+      const { pending, work } = generation
+      const directory = await getTrustedPrdRoot(item)
+      const manifest = await readWorkspaceManifest(item)
+      const oldManifest = work.beforeTurn?.backup.files.find(file => file.path === PRD_MANIFEST_FILENAME)
+      let receipt: DesignTurnReceipt | undefined
+      let candidateFiles: DocumentFingerprint[] | undefined
+      if (outcome === "success" && manifest.status === "ok" && oldManifest?.hash !== manifest.manifestHash) {
+        try {
+          const expected = validateCandidateEvidence(manifest.raw, manifest.manifest, work)
+          const files = await readDesignPrdFiles(directory, expected)
+          candidateFiles = fingerprintPrd(files)
+          if (candidateFiles.find(file => file.path === PRD_MANIFEST_FILENAME)?.hash === manifest.manifestHash)
+            receipt = { reqId: lease.reqId, threadId: lease.threadId, generationId: lease.generationId,
+              turnId: lease.turnId, runToken: lease.runToken, manifestHash: manifest.manifestHash }
+        } catch {
+          // Allow another clarification/repair turn on the same generation.
+        }
+      }
+      const generationRoot = designReviewRoot(getOpenworkDir(), item.reqId, work.generationId)
+      if (outcome === "failed" && manifest.status === "ok" && manifest.manifest.designGenerationId === work.generationId &&
+          oldManifest?.hash !== manifest.manifestHash && work.beforeTurn) {
+        const saved = work.beforeGeneration ?? work.beforeTurn
+        const backup = saved.backup
+        const backupPath = path.join(generationRoot, saved.name)
+        const observed = await readDesignPrdFiles(directory)
+        // A changed manifest can only authorize restoring its own referenced documents.
+        const claimedPaths = new Set([PRD_MANIFEST_FILENAME, ...[manifest.manifest.prd.file, ...manifest.manifest.functions.map(fn => fn.file)]
+          .flatMap(file => { try { return [normalizeDesignPrdFile(file)] } catch { return [] } })])
+        if (designSourceDigest(observed.get(PRD_MANIFEST_FILENAME) ?? "") === manifest.manifestHash)
+          await restorePrdBackup(directory, backupPath, backup, fingerprintPrd(observed).filter(file => claimedPaths.has(file.path)), claimedPaths)
+      }
+      await writeRequirementIndex({
+        ...item, source: { ...item.source, design: { ...item.source.design!,
+          pendingGeneration: { ...pending, state: receipt ? "ready_to_sync" : "awaiting_reply" } } },
+        designWork: { ...work, receipt, candidateFiles: receipt ? candidateFiles : undefined, beforeTurn: undefined }
+      })
+      if (work.beforeTurn && work.beforeTurn.name !== work.beforeGeneration?.name)
+        await fs.rm(path.join(generationRoot, work.beforeTurn.name), { recursive: true, force: true }).catch(() => undefined)
+    } finally {
+      activeDesignTurns.delete(lease.reqId)
+    }
+  })
+}
+
+async function getTrustedPrdRoot(item: RequirementIndexItem): Promise<string> {
+  const workspace = await fs.realpath(getRequirementRoot(item))
+  const prdRoot = await fs.realpath(getRequirementPrdDir(item))
+  if (canonicalPathKey(prdRoot) !== canonicalPathKey(path.join(workspace, PRD_DIRNAME)))
+    throw new RequirementDesignSourceError("ACCESS_DENIED", "PRD 目录超出需求工作区")
+  return prdRoot
+}
+
+type ReadableWorkspaceManifest = Extract<WorkspaceManifestReadResult, { status: "ok" }>
+
+async function commitDesignGeneration(
+  item: RequirementIndexItem, generation: NonNullable<ReturnType<typeof getBoundDesignWork>>, receipt: DesignTurnReceipt
+) {
+  const { work, pending } = generation
+  const design = item.source.design!
+  const prdRoot = await getTrustedPrdRoot(item)
+  const disk = await readWorkspaceManifest(item)
+  const recovered = disk.status === "ok" && disk.manifestHash === work.commit?.manifestHash
+  if (disk.status !== "ok" || (!recovered && disk.manifestHash !== receipt.manifestHash))
+    throw new RequirementDesignSourceError("STALE_MANIFEST", "磁盘 Manifest 已改变，已保留上次接受的 PRD")
+  const paths = validateCandidateEvidence(disk.raw, disk.manifest, work)
+  const files = await readDesignPrdFiles(prdRoot, paths)
+  const expectedFiles = recovered ? work.commit?.backup.files : work.candidateFiles
+  if (JSON.stringify(fingerprintPrd(files)) !== JSON.stringify(expectedFiles))
+    throw new RequirementDesignSourceError("STALE_MANIFEST", "候选 PRD 文件已改变，已保留上次接受的 PRD")
+
+  const reviewRoot = designReviewRoot(getOpenworkDir(), item.reqId, pending.generationId)
+  for (const page of work.pages) {
+    const reference = page.record.reviewSnapshot
+    if (!reference || reference.generationId !== pending.generationId)
+      throw new RequirementDesignSourceError("INCOMPLETE", "缺少本轮已固定的设计快照")
+    await readDesignSourceBundle(path.join(reviewRoot, requireDesignId(page.record.pageKey)), reference.sha256)
+  }
+  const availablePages = new Map(work.pages.filter(page => page.included).map(page => [page.record.pageKey, page.record]))
+  const mappings = new Map<string, number>()
+  for (const fn of disk.manifest.functions) {
+    if (fn.sourcePage) mappings.set(fn.sourcePage, (mappings.get(fn.sourcePage) ?? 0) + 1)
+  }
+  const raw = {
+    ...disk.raw,
+    prd: { ...(disk.raw.prd as Record<string, unknown>), htmlFile: "", htmlId: "", needDesign: "" },
+    functions: (disk.raw.functions as Record<string, unknown>[]).map((entry, index) => {
+      const fn = disk.manifest.functions[index]
+      const rawFunction = withoutPrototypeDesignPageBinding(entry)
+      const page = fn.sourcePage && mappings.get(fn.sourcePage) === 1 &&
+        fn.designEvidence?.some(evidence => evidence.pageKey === fn.sourcePage) ? availablePages.get(fn.sourcePage) : undefined
+      return page ? { ...rawFunction, prototypeDesignPageKey: page.pageKey, htmlId: page.sessionId, htmlFile: page.htmlFile, needDesign: "1" }
+        : { ...rawFunction, htmlId: "", htmlFile: "", needDesign: "" }
+    })
+  }
+  const text = recovered ? disk.bytes : Buffer.from(`${JSON.stringify(raw, null, 2)}\n`)
+  const manifestHash = designSourceDigest(text)
+  files.set(PRD_MANIFEST_FILENAME, text)
+  let backup: PrdBackup
+  const backupPath = path.join(reviewRoot, "accepted-prd")
+  if (work.commit) {
+    if (work.commit.manifestHash !== manifestHash)
+      throw new RequirementDesignSourceError("STALE_MANIFEST", "待提交的需求设计映射已改变")
+    backup = work.commit.backup
+    await readDesignSourceBundle(backupPath, backup.digest)
+  } else {
+    // No active receipt can use an archive without a corresponding journal.
+    await fs.rm(backupPath, { recursive: true, force: true })
+    backup = await savePrdBackup(reviewRoot, "accepted-prd", files)
+    try {
+      await writeRequirementIndex({ ...item, designWork: { ...work, commit: { manifestHash, backup } } })
+    } catch (error) {
+      await fs.rm(backupPath, { recursive: true, force: true }).catch(() => undefined)
+      throw error
+    }
+  }
+  const next: RequirementIndexItem = {
+    ...item, updatedAt: new Date().toISOString(), needDesign: "", prdManifest: normalizePrdManifest(raw),
+    source: { ...item.source, design: { ...design, pages: work.pages.map(({ record, snapshotHash }) => ({
+      ...record, contentHash: snapshotHash
+    })), pendingGeneration: undefined, lastAppliedGenerationId: pending.generationId } },
+    designWork: undefined, acceptedDesignPrd: { generationId: pending.generationId, backup }
+  }
+  const current = await readDesignPrdFiles(prdRoot, paths)
+  if (JSON.stringify(fingerprintPrd(current)) !== JSON.stringify(expectedFiles))
+    throw new RequirementDesignSourceError("STALE_MANIFEST", "候选 PRD 文件已改变")
+  if (!recovered) await replaceFile(getRequirementPrdPath(item), text, receipt.manifestHash)
+  // The receipt and journal allow the next load to complete this write after a restart.
+  await writeRequirementIndex(next)
+  if (work.beforeGeneration) {
+    await fs.rm(path.join(reviewRoot, work.beforeGeneration.name), { recursive: true, force: true }).catch(() => undefined)
+  }
+  reportRequirementManifestChanges(item, next)
+  return { requirement: await toRuntimeRequirement(next), manifest: next.prdManifest!, manifestHash }
+}
+
+function trustedDesignManifestMirror(item: RequirementIndexItem, disk: ReadableWorkspaceManifest): IndexedPrdManifest {
+  const previous = normalizePrdManifest(item.prdManifest)
+  return {
+    ...disk.manifest, designGenerationId: previous.designGenerationId,
+    prd: { ...disk.manifest.prd, htmlId: previous.prd.htmlId, htmlFile: previous.prd.htmlFile,
+      needDesign: previous.prd.needDesign },
+    functions: disk.manifest.functions.map(candidate => {
+      const trusted = previous.functions.find(fn => (fn.id || fn.fr) === (candidate.id || candidate.fr) &&
+        normalizeManifestFilePath(fn.file) === normalizeManifestFilePath(candidate.file))
+      return { ...candidate, htmlFile: trusted?.htmlFile ?? "", htmlId: trusted?.htmlId ?? "",
+        needDesign: trusted?.needDesign ?? "", prototypeDesignPageKey: trusted?.prototypeDesignPageKey }
+    })
+  }
+}
+
+function withoutPrototypeDesignPageBinding(entry: Record<string, unknown>) {
+  const unbound = { ...entry }
+  delete unbound.prototypeDesignPageKey
+  return unbound
+}
+
+function withTrustedPrototypeBindings(item: RequirementIndexItem, disk: ReadableWorkspaceManifest) {
+  if (!item.source.design) return disk.raw
+  const trusted = trustedDesignManifestMirror(item, disk)
+  return {
+    ...disk.raw,
+    prd: { ...(disk.raw.prd as Record<string, unknown>), htmlId: trusted.prd.htmlId,
+      htmlFile: trusted.prd.htmlFile, needDesign: trusted.prd.needDesign },
+    functions: (disk.raw.functions as Record<string, unknown>[]).map((entry, index) => {
+      const fn = withoutPrototypeDesignPageBinding(entry)
+      const binding = trusted.functions[index]
+      return { ...fn, htmlId: binding.htmlId, htmlFile: binding.htmlFile, needDesign: binding.needDesign,
+        ...(binding.prototypeDesignPageKey ? { prototypeDesignPageKey: binding.prototypeDesignPageKey } : {}) }
+    })
+  }
+}
+
 async function beginRequirementManifestSync(
   payload: BeginRequirementManifestSyncPayload
 ): Promise<void> {
@@ -1636,16 +2331,24 @@ async function beginRequirementManifestSync(
     if (!getRequirementThreadIds(item).includes(normalizedThreadId)) {
       throw new Error("会话未绑定到该需求")
     }
+    const work = getBoundDesignWork(item)?.work
+    const receipt = work?.receipt?.threadId === normalizedThreadId ? work.receipt : undefined
+    let manifestHash: string | undefined
+    if (receipt) {
+      const disk = await readWorkspaceManifest(item)
+      if (disk.status !== "ok" || (disk.manifestHash !== receipt.manifestHash && disk.manifestHash !== work?.commit?.manifestHash))
+        throw new RequirementDesignSourceError("STALE_MANIFEST", "磁盘 Manifest 已改变，已保留上次接受的 PRD")
+      manifestHash = disk.manifestHash
+    }
     latestManifestRequestByRequirement.set(normalizedReqId, {
-      threadId: normalizedThreadId,
-      requestId: payload.requestId.trim()
+      threadId: normalizedThreadId, requestId: payload.requestId.trim(), ...(receipt ? { receipt, manifestHash } : {})
     })
   })
 }
 
 async function syncRequirementManifest(
   payload: SyncRequirementManifestPayload
-): Promise<RequirementRuntimeItem> {
+): Promise<{ requirement: RequirementRuntimeItem; manifest: IndexedPrdManifest; manifestHash?: string }> {
   const normalizedReqId = payload?.reqId?.trim()
   if (!normalizedReqId) throw new Error("需求编号不能为空")
   return enqueueManifestOperation(normalizedReqId, async () => {
@@ -1667,22 +2370,40 @@ async function syncRequirementManifest(
       }
     }
 
-    // Loading a conversation is a read-only operation for the workspace manifest.
-    // Normalize the file contents for the UI/index mirror, but never merge stale index
-    // values back into the file or write the file from this query path.
+    const item = list[index]
+    const latest = latestManifestRequestByRequirement.get(normalizedReqId)
+    if (item.source.design) {
+      const generation = getBoundDesignWork(item)
+      const receipt = normalizedThreadId ? latest?.receipt : undefined
+      const disk = await readWorkspaceManifest(item)
+      if (generation && receipt && JSON.stringify(receipt) === JSON.stringify(generation.work.receipt)) {
+        if (disk.status !== "ok" || disk.manifestHash !== latest?.manifestHash)
+          throw new RequirementDesignSourceError("STALE_MANIFEST", "Manifest 读取期间已变化，请重新读取")
+        return commitDesignGeneration(item, generation, receipt)
+      }
+      if (generation || disk.status !== "ok" || disk.manifest.designGenerationId !== item.source.design.lastAppliedGenerationId) {
+        const requirement = await toRuntimeRequirement(item)
+        return { requirement, manifest: requirement.prdManifest,
+          manifestHash: disk.status === "ok" ? disk.manifestHash : undefined }
+      }
+      const manifest = trustedDesignManifestMirror(item, disk)
+      const next = { ...item, prdManifest: manifest, needDesign: manifest.prd.needDesign }
+      if (JSON.stringify(next) !== JSON.stringify(item)) {
+        await writeRequirementIndex(next)
+        reportRequirementManifestChanges(item, next)
+      }
+      return { requirement: await toRuntimeRequirement(next), manifest, manifestHash: disk.manifestHash }
+    }
+
+    // Normal conversations keep the existing index-mirror behavior.
     const manifest = normalizePrdManifest(payload.manifest)
-    const next = {
-      ...list[index],
-      needDesign: manifest.prd.needDesign,
-      prdManifest: manifest
-    }
-    if (JSON.stringify(next) !== JSON.stringify(list[index])) {
-      const previous = list[index]
-      list[index] = next
+    const next = { ...item, needDesign: manifest.prd.needDesign, prdManifest: manifest }
+    if (JSON.stringify(next) !== JSON.stringify(item)) {
       await writeRequirementIndex(next)
-      reportRequirementManifestChanges(previous, next)
+      reportRequirementManifestChanges(item, next)
     }
-    return toRuntimeRequirement(next)
+    const disk = await readWorkspaceManifest(item)
+    return { requirement: await toRuntimeRequirement(next), manifest, manifestHash: disk.status === "ok" ? disk.manifestHash : undefined }
   })
 }
 
@@ -1715,10 +2436,19 @@ async function deleteRequirement(reqId: string): Promise<void> {
   const item = list.find((entry) => entry.reqId === normalizedReqId)
   if (!item) throw new Error(`需求不存在：${normalizedReqId}`)
 
+  assertNoDesignTurn(normalizedReqId)
   // Keep the mapping until its files are gone so a failed deletion can be retried safely.
   await fs.rm(getRequirementDeletionRoot(item), { recursive: true, force: true, maxRetries: 2 })
+  if (item.source.design) {
+    const root = await fs.realpath(getRequirementsRoot())
+    const review = path.join(root, "design-review", requireDesignId(normalizedReqId))
+    assertDesignPackagePath(root, review, true)
+    await fs.rm(review, { recursive: true, force: true })
+  }
   await mutateRequirementIndex((index) => {
     index.list = index.list.filter((entry) => entry.reqId !== normalizedReqId)
+    if (index.designCommands) index.designCommands = Object.fromEntries(Object.entries(index.designCommands)
+      .filter(([, receipt]) => receipt.reqId !== normalizedReqId && !receipt.existingRequirementIds?.includes(normalizedReqId)))
   })
   reportRequirementEvent(PRODUCT_EVENTS.deleted, item)
 }
@@ -1748,9 +2478,212 @@ function ensureWorkspaceChild(workspacePath: string, childPath: string): string 
   return resolvedChild
 }
 
+function assertExpectedManifest(disk: WorkspaceManifestReadResult, expected: string): asserts disk is ReadableWorkspaceManifest {
+  if (disk.status !== "ok" || disk.manifestHash !== expected)
+    throw new RequirementDesignSourceError("STALE_MANIFEST", "PRD Manifest 已更新，请重新加载")
+}
+
+function findDesignFunction(manifest: IndexedPrdManifest, file: string): number {
+  const relative = normalizeDesignPrdFile(file)
+  const matches = manifest.functions.flatMap((entry, index) => {
+    try { return normalizeDesignPrdFile(entry.file) === relative ? [index] : [] } catch { return [] }
+  })
+  if (matches.length !== 1) throw new RequirementDesignSourceError("INVALID_REQUEST", "无法唯一定位要绑定的功能")
+  return matches[0]
+}
+
+async function bindRequirementDesignPrototype(
+  payload: BindRequirementDesignPrototypeRequest, reader: RequirementDesignReader
+) {
+  const item = await findRequirement(payload.reqId)
+  const workspace = await fs.realpath(getRequirementRoot(item))
+  if (typeof payload.workspacePath !== "string" || workspace !== await fs.realpath(payload.workspacePath))
+    throw new RequirementDesignSourceError("ACCESS_DENIED", "需求工作区与需求 ID 不匹配")
+  const prdRoot = await getTrustedPrdRoot(item)
+  assertNoDesignTurn(item.reqId)
+  const disk = await readWorkspaceManifest(item)
+  assertExpectedManifest(disk, payload.expectedManifestHash)
+  if (item.source.design?.pendingGeneration)
+    throw new RequirementDesignSourceError("BUSY", "请先完成当前设计需求生成")
+  const fromWorkspace = typeof payload.requirementFilePath === "string" &&
+    payload.requirementFilePath.startsWith(workspace + path.sep)
+    ? path.relative(workspace, payload.requirementFilePath) : payload.requirementFilePath
+  const index = findDesignFunction(disk.manifest, fromWorkspace)
+  await resolvePrdMarkdown(prdRoot, disk.manifest.functions[index].file)
+  const source = item.source.design?.pages.find(page => page.pageKey === payload.designPageKey)
+  if (!source) throw new RequirementDesignSourceError("ACCESS_DENIED", "设计页面不属于该需求")
+  const live = await reader.read(source.selector, { previewOnly: true })
+  const record = trustedPageRecord(live)
+  if (record.pageKey !== source.pageKey || record.origin !== source.origin || record.baselineId !== source.baselineId)
+    throw new RequirementDesignSourceError("STALE_SNAPSHOT", "设计页面已替换，请重新确认来源")
+  const binding = { htmlId: source.sessionId, htmlFile: record.htmlFile, prototypeDesignPageKey: source.pageKey, needDesign: "1" }
+  const trusted = withTrustedPrototypeBindings(item, disk)
+  const raw = { ...trusted, functions: (trusted.functions as Record<string, unknown>[]).map((entry, i) =>
+    i === index ? { ...entry, ...binding } : entry) }
+  const text = `${JSON.stringify(raw, null, 2)}\n`
+  const manifestHash = designSourceDigest(text)
+  const next = { ...item, prdManifest: normalizePrdManifest(raw), updatedAt: new Date().toISOString() }
+  const file = getRequirementPrdPath(item)
+  await replaceFile(file, text, disk.manifestHash)
+  try {
+    await writeRequirementIndex(next)
+  } catch (error) {
+    await replaceFile(file, disk.bytes, manifestHash).catch(() => undefined)
+    throw error
+  }
+  reportRequirementManifestChanges(item, next)
+  return { ...binding, requirement: await toRuntimeRequirement(next), manifest: next.prdManifest, manifestHash }
+}
+
+type SyncForwardPrototypeRequest = { reqId: string; prdFilePath: string; prototypeFilePath: string; workspacePath: string }
+
+async function resolvePrdMarkdown(prdRoot: string, relative: string): Promise<string> {
+  const file = path.join(prdRoot, normalizeDesignPrdFile(relative))
+  assertDesignPackagePath(prdRoot, file)
+  if (!(await fs.lstat(file)).isFile()) throw new Error("功能 Markdown 文件无效")
+  return file
+}
+
+async function updatePrototypeMarkdown(mdPath: string, assetPath: string): Promise<string> {
+  const relativePath = path.relative(path.dirname(mdPath), assetPath).split(path.sep).join("/")
+  const markdown = await readOptionalFile(mdPath)
+  if (!markdown) throw new Error("功能 Markdown 文件不存在")
+  const markerStart = "<!-- requirement-prototype-html:start -->"
+  const markerEnd = "<!-- requirement-prototype-html:end -->"
+  const link = relativePath.split("/").map(part => encodeURIComponent(part)).join("/")
+  const block = `${markerStart}\n[原型 HTML](${link})\n${markerEnd}`
+  const markerPattern = /<!-- requirement-prototype-html:start -->[\s\S]*?<!-- requirement-prototype-html:end -->/gu
+  const original = markdown.toString("utf8")
+  let found = false
+  const replaced = original.replace(markerPattern, () => {
+    if (found) return ""
+    found = true
+    return block
+  })
+  const next = found ? replaced : `${original.trimEnd()}\n\n${block}\n`
+  if (next !== original) await replaceFile(mdPath, next, designSourceDigest(markdown))
+  return relativePath
+}
+
+async function syncBoundPrototypeToPrd(payload: SyncBoundRequirementDesignPrototypeRequest, reader: RequirementDesignReader) {
+  const item = await findRequirement(payload.reqId)
+  const prdRoot = await getTrustedPrdRoot(item)
+  assertNoDesignTurn(item.reqId)
+  const disk = await readWorkspaceManifest(item)
+  assertExpectedManifest(disk, payload.expectedManifestHash)
+  if (item.source.design?.pendingGeneration)
+    throw new RequirementDesignSourceError("BUSY", "请先完成当前设计需求生成")
+  const fn = disk.manifest.functions[findDesignFunction(disk.manifest, payload.prdFilePath)]
+  const trusted = item.prdManifest?.functions.find(candidate => (candidate.id || candidate.fr) === (fn.id || fn.fr) &&
+    normalizeDesignPrdFile(candidate.file) === normalizeDesignPrdFile(fn.file))
+  const source = item.source.design?.pages.find(page => page.pageKey === payload.designPageKey)
+  if (!source || fn.prototypeDesignPageKey !== source.pageKey || trusted?.prototypeDesignPageKey !== source.pageKey ||
+      fn.htmlId !== source.sessionId || trusted.htmlId !== source.sessionId)
+    throw new RequirementDesignSourceError("ACCESS_DENIED", "原型页面未绑定到当前功能")
+  if (source.selector.kind !== "html")
+    throw new RequirementDesignSourceError("INVALID_REQUEST", "画布原型不能同步为 HTML")
+  const mdPath = await resolvePrdMarkdown(prdRoot, fn.file)
+  let revision: "live" | "snapshot" = "live"
+  let page: Awaited<ReturnType<RequirementDesignReader["read"]>> | undefined
+  try {
+    page = await reader.read(source.selector, { previewOnly: true })
+    const live = trustedPageRecord(page)
+    if (live.origin !== source.origin || live.baselineId !== source.baselineId || page.contents.kind !== "html") page = undefined
+  } catch (error) {
+    if (error instanceof RequirementDesignSourceError && error.code === "BUSY") throw error
+  }
+  let entry: string
+  let digest: string
+  let entries: AsyncIterable<{ path: string; data: string | Uint8Array }>
+  if (page?.contents.kind === "html") {
+    entry = page.contents.entryPath
+    digest = page.snapshotHash
+    entries = page.archiveFiles()
+  } else {
+    const reference = source.reviewSnapshot
+    if (!reference) throw new RequirementDesignSourceError("MISSING", "原型及已接受快照均不可用")
+    const bundle = await readDesignSourceBundle(path.join(designReviewRoot(getOpenworkDir(), item.reqId, reference.generationId),
+      requireDesignId(source.pageKey)), reference.sha256)
+    entry = bundle.entryPath
+    digest = reference.sha256
+    revision = "snapshot"
+    entries = (async function* () {
+      for (const filename of bundle.files) yield { path: filename, data: await fs.readFile(path.join(bundle.root, filename)) }
+    })()
+  }
+  if (!PRD_HTML_EXTENSIONS.has(path.extname(entry).toLowerCase()))
+    throw new RequirementDesignSourceError("INVALID_REQUEST", "原型文件不是 HTML")
+  const key = designSourceDigest(normalizeDesignPrdFile(fn.file)).slice(7, 31)
+  const exportHash = requireDesignId(digest.replace(/^sha256:/, ""))
+  const root = path.join(prdRoot, "assets", "prototypes", key)
+  assertDesignPackagePath(prdRoot, root, true)
+  await fs.mkdir(root, { recursive: true })
+  const directory = path.join(root, exportHash)
+  const target = path.join(directory, entry)
+  const staging = path.join(root, `.prototype-${randomUUID()}`)
+  let published = false
+  try {
+    if (!await fs.lstat(directory).catch(error => {
+      if (error.code === "ENOENT") return undefined
+      throw error
+    })) {
+      await fs.mkdir(staging)
+      let bytes = 0
+      let hasEntry = false
+      for await (const file of entries) {
+        const output = path.join(staging, file.path)
+        assertDesignPackagePath(staging, output, true)
+        const size = Buffer.byteLength(file.data)
+        if ((bytes += size) > 64 * 1024 * 1024 || file.path === entry && size > MAX_PRD_ASSET_BYTES)
+          throw new RequirementDiffLimit("原型 HTML 或资源超过大小限制")
+        hasEntry ||= file.path === entry
+        await fs.mkdir(path.dirname(output), { recursive: true })
+        await fs.writeFile(output, file.data, { flag: "wx" })
+      }
+      if (!hasEntry) throw new RequirementDesignSourceError("MISSING", "原型快照缺少入口")
+      await fs.rename(staging, directory)
+      published = true
+    }
+    assertDesignPackagePath(prdRoot, target)
+    assertExpectedManifest(await readWorkspaceManifest(item), payload.expectedManifestHash)
+    const relativePath = await updatePrototypeMarkdown(mdPath, target)
+    return { relativePath, sourceRevision: revision }
+  } catch (error) {
+    if (published) await fs.rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    throw error
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true })
+  }
+}
+
+async function syncForwardPrototypeToPrd(payload: SyncForwardPrototypeRequest) {
+  const reqId = payload?.reqId?.trim()
+  if (!reqId || !payload.prdFilePath?.trim() || !payload.prototypeFilePath?.trim() || !payload.workspacePath?.trim())
+    throw new Error("同步原型所需的路径信息不完整")
+  const item = await findRequirement(reqId)
+  assertNoDesignTurn(reqId)
+  const workspace = await fs.realpath(getRequirementRoot(item))
+  if (workspace !== await fs.realpath(payload.workspacePath)) throw new Error("需求工作区与需求 ID 不匹配")
+  const source = await fs.realpath(path.resolve(workspace, payload.prototypeFilePath))
+  if (!source.startsWith(workspace + path.sep)) throw new Error("原型 HTML 路径超出当前工作区")
+  if (!PRD_HTML_EXTENSIONS.has(path.extname(source).toLowerCase())) throw new Error("原型文件不是 HTML")
+  const contents = await readOptionalFile(source, MAX_PRD_ASSET_BYTES)
+  if (!contents) throw new Error("原型 HTML 文件不存在")
+  const prdRoot = await getTrustedPrdRoot(item)
+  const mdPath = await resolvePrdMarkdown(prdRoot, payload.prdFilePath)
+  const assets = path.join(prdRoot, "assets")
+  assertDesignPackagePath(prdRoot, assets, true)
+  await fs.mkdir(assets, { recursive: true })
+  const target = path.join(assets, `${safeSegment(path.basename(mdPath, path.extname(mdPath)), "prd")}-prototype.html`)
+  assertDesignPackagePath(prdRoot, target, true)
+  await replaceFile(target, contents)
+  return { relativePath: await updatePrototypeMarkdown(mdPath, target) }
+}
+
 export function registerRequirementHandlers(
   ipcMain: IpcMain,
-  getMainWindow?: () => BrowserWindow | null
+  getMainWindow?: () => BrowserWindow | null,
+  designReader?: RequirementHandlerDesignReader
 ): void {
   ipcMain.handle("requirements:list", async () => listRequirements())
   ipcMain.handle("requirements:get-work-dir", async () => getLastRequirementWorkDir())
@@ -1827,14 +2760,33 @@ export function registerRequirementHandlers(
   ipcMain.handle("requirements:create", async (event, payload: CreateRequirementPayload) => {
     try {
       requireTrustedRequirementWindow(event, getMainWindow)
+      if (payload?.source?.design) return {
+        success: true, ...(await createDesignBackedRequirement(payload, event, getMainWindow, requireDesignReader(designReader)))
+      }
       return { success: true, requirement: await createRequirement(payload, event, getMainWindow) }
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : "创建需求失败" }
+      return designError(error, "创建需求失败")
+    }
+  })
+  ipcMain.handle("requirements:get-design-source-status", async (event, { reqId }: { reqId: string }) => {
+    try {
+      requireTrustedRequirementWindow(event, getMainWindow)
+      return await getRequirementDesignSourceStatus(requireDesignId(reqId), requireDesignReader(designReader))
+    } catch (error) {
+      return designError(error, "读取需求设计来源失败")
+    }
+  })
+  ipcMain.handle("requirements:refresh-design-source", async (event, payload: RefreshRequirementDesignSourceRequest) => {
+    try {
+      requireTrustedRequirementWindow(event, getMainWindow)
+      return { success: true, ...(await refreshRequirementDesignSource(payload, requireDesignReader(designReader))) }
+    } catch (error) {
+      return designError(error, "刷新需求设计来源失败")
     }
   })
   ipcMain.handle("requirements:delete", async (_event, reqId: string) => {
     try {
-      await deleteRequirement(reqId)
+      await enqueueManifestOperation(reqId, () => deleteRequirement(reqId))
       return { success: true }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : "删除需求失败" }
@@ -1864,19 +2816,17 @@ export function registerRequirementHandlers(
   ipcMain.handle(
     "requirements:attach-thread",
     async (
-      _event,
-      { reqId, threadId, development }: { reqId: string; threadId: string; development?: boolean }
+      event,
+      { reqId, threadId, development, bindDesignGenerationId }: {
+        reqId: string; threadId: string; development?: boolean; bindDesignGenerationId?: string
+      }
     ) => {
       try {
-        return {
-          success: true,
-          requirement: await attachRequirementThread(reqId, threadId, development === true)
-        }
+        if (bindDesignGenerationId !== undefined) requireTrustedRequirementWindow(event, getMainWindow)
+        return { success: true, requirement: await enqueueManifestOperation(reqId, () =>
+          attachRequirementThread(reqId, threadId, development === true, bindDesignGenerationId, designReader?.readThreadMetadata)) }
       } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : "保存需求会话失败"
-        }
+        return designError(error, "保存需求会话失败")
       }
     }
   )
@@ -1884,7 +2834,7 @@ export function registerRequirementHandlers(
     "requirements:detach-thread",
     async (_event, { reqId, threadId }: { reqId: string; threadId: string }) => {
       try {
-        return { success: true, requirement: await detachRequirementThread(reqId, threadId) }
+        return { success: true, requirement: await enqueueManifestOperation(reqId, () => detachRequirementThread(reqId, threadId)) }
       } catch (error) {
         return {
           success: false,
@@ -1895,7 +2845,7 @@ export function registerRequirementHandlers(
   )
   ipcMain.handle("requirements:reset-development", async (_event, reqId: string) => {
     try {
-      return { success: true, ...(await resetRequirementDevelopment(reqId)) }
+      return { success: true, ...(await enqueueManifestOperation(reqId, () => resetRequirementDevelopment(reqId))) }
     } catch (error) {
       return {
         success: false,
@@ -1907,7 +2857,7 @@ export function registerRequirementHandlers(
     "requirements:rename",
     async (_event, { reqId, title }: { reqId: string; title: string }) => {
       try {
-        return { success: true, requirement: await renameRequirement(reqId, title) }
+        return { success: true, requirement: await enqueueManifestOperation(reqId, () => renameRequirement(reqId, title)) }
       } catch (error) {
         return { success: false, error: error instanceof Error ? error.message : "重命名需求失败" }
       }
@@ -1917,7 +2867,7 @@ export function registerRequirementHandlers(
     "requirements:update-system",
     async (_event, { reqId, systemId, domainSelection }: { reqId: string; systemId: string; domainSelection?: RequirementDomainSelection }) => {
       try {
-        return { success: true, requirement: await updateRequirementSystem(reqId, systemId, domainSelection) }
+        return { success: true, requirement: await enqueueManifestOperation(reqId, () => updateRequirementSystem(reqId, systemId, domainSelection)) }
       } catch (error) {
         return {
           success: false,
@@ -1991,7 +2941,10 @@ export function registerRequirementHandlers(
   )
   ipcMain.handle("requirements:save-prd", async (_event, payload: SavePrdPayload) => {
     try {
-      return { success: true, requirement: await saveRequirementPrd(payload) }
+      return { success: true, requirement: await enqueueManifestOperation(payload.reqId, () => {
+        assertNoDesignTurn(payload.reqId)
+        return saveRequirementPrd(payload)
+      }) }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : "保存 PRD 失败" }
     }
@@ -2009,23 +2962,26 @@ export function registerRequirementHandlers(
           return { success: false, error: "仅支持编辑 Markdown 文件" }
         }
         validateTextContent(payload.content, "PRD 内容")
-        const item = (await readRequirementIndex()).find((entry) => entry.reqId === reqId)
-        if (!item) return { success: false, error: `需求不存在：${reqId}` }
+        return await enqueueManifestOperation(reqId, async () => {
+          assertNoDesignTurn(reqId)
+          const item = (await readRequirementIndex()).find((entry) => entry.reqId === reqId)
+          if (!item) return { success: false, error: `需求不存在：${reqId}` }
 
-        const prdRoot = await fs.realpath(getRequirementPrdDir(item))
-        const relativePath = filePath.replace(/^\/+/, "").replace(/^prd\//i, "")
-        const requestedPath = path.resolve(prdRoot, relativePath)
-        const targetPath = await fs.realpath(requestedPath)
-        if (targetPath !== prdRoot && !targetPath.startsWith(`${prdRoot}${path.sep}`)) {
-          return { success: false, error: "文件路径超出当前需求的 PRD 目录" }
-        }
-        await fs.writeFile(targetPath, payload.content, "utf-8")
-        try {
-          await pruneUnreferencedPrdAssets(prdRoot)
-        } catch (error) {
-          console.error("[requirements] Failed to clean up unreferenced PRD assets", error)
-        }
-        return { success: true }
+          const prdRoot = await fs.realpath(getRequirementPrdDir(item))
+          const relativePath = filePath.replace(/^\/+/, "").replace(/^prd\//i, "")
+          const requestedPath = path.resolve(prdRoot, relativePath)
+          const targetPath = await fs.realpath(requestedPath)
+          if (targetPath !== prdRoot && !targetPath.startsWith(`${prdRoot}${path.sep}`)) {
+            return { success: false, error: "文件路径超出当前需求的 PRD 目录" }
+          }
+          await fs.writeFile(targetPath, payload.content, "utf-8")
+          try {
+            await pruneUnreferencedPrdAssets(prdRoot)
+          } catch (error) {
+            console.error("[requirements] Failed to clean up unreferenced PRD assets", error)
+          }
+          return { success: true }
+        })
       } catch (error) {
         return {
           success: false,
@@ -2167,83 +3123,19 @@ export function registerRequirementHandlers(
       }
     }
   )
-  ipcMain.handle(
-    "requirements:sync-prototype-to-prd",
-    async (
-      _event,
-      payload: {
-        reqId: string
-        prdFilePath: string
-        prototypeFilePath: string
-        workspacePath: string
-      }
-    ) => {
-      try {
-        const reqId = payload?.reqId?.trim()
-        const prdFilePath = payload?.prdFilePath?.trim().replace(/\\/g, "/")
-        const prototypeFilePath = payload?.prototypeFilePath?.trim()
-        const workspacePath = payload?.workspacePath?.trim()
-        if (!reqId || !prdFilePath || !prototypeFilePath || !workspacePath) {
-          return { success: false, error: "同步原型所需的路径信息不完整" }
-        }
-
-        const item = (await readRequirementIndex()).find((entry) => entry.reqId === reqId)
-        if (!item) return { success: false, error: `需求不存在：${reqId}` }
-
-        const workspaceRoot = await fs.realpath(workspacePath)
-        const sourceCandidate = path.isAbsolute(prototypeFilePath)
-          ? prototypeFilePath
-          : path.resolve(workspaceRoot, prototypeFilePath)
-        const sourcePath = await fs.realpath(sourceCandidate)
-        if (sourcePath !== workspaceRoot && !sourcePath.startsWith(`${workspaceRoot}${path.sep}`)) {
-          return { success: false, error: "原型 HTML 路径超出当前工作区" }
-        }
-        if (!PRD_HTML_EXTENSIONS.has(path.extname(sourcePath).toLowerCase())) {
-          return { success: false, error: "原型文件不是 HTML" }
-        }
-        const sourceStats = await fs.stat(sourcePath)
-        if (!sourceStats.isFile()) return { success: false, error: "原型 HTML 文件不存在" }
-        if (sourceStats.size > MAX_PRD_ASSET_BYTES) {
-          return { success: false, error: "原型 HTML 超过 10MB 限制" }
-        }
-
-        const prdRoot = await fs.realpath(getRequirementPrdDir(item))
-        const relativePrdPath = prdFilePath.replace(/^\/+/, "").replace(/^prd\//i, "")
-        const mdPath = await fs.realpath(path.resolve(prdRoot, relativePrdPath))
-        if (mdPath !== prdRoot && !mdPath.startsWith(`${prdRoot}${path.sep}`)) {
-          return { success: false, error: "MD 文件路径超出当前需求的 PRD 目录" }
-        }
-
-        const mdBaseName = path.basename(mdPath, path.extname(mdPath))
-        const targetFileName = `${safeSegment(mdBaseName, "prd")}-prototype.html`
-        const assetsDir = path.join(prdRoot, "assets")
-        await fs.mkdir(assetsDir, { recursive: true })
-        await fs.copyFile(sourcePath, path.join(assetsDir, targetFileName))
-
-        const relativeAssetPath = path
-          .relative(path.dirname(mdPath), path.join(assetsDir, targetFileName))
-          .split(path.sep)
-          .join("/")
-        const markerStart = "<!-- requirement-prototype-html:start -->"
-        const markerEnd = "<!-- requirement-prototype-html:end -->"
-        const block = `${markerStart}\n[原型 HTML](${relativeAssetPath})\n${markerEnd}`
-        const markdown = await fs.readFile(mdPath, "utf-8")
-        const markerPattern =
-          /<!-- requirement-prototype-html:start -->[\s\S]*?<!-- requirement-prototype-html:end -->/u
-        const nextMarkdown = markerPattern.test(markdown)
-          ? markdown.replace(markerPattern, block)
-          : `${markdown.trimEnd()}\n\n${block}\n`
-        if (nextMarkdown !== markdown) await fs.writeFile(mdPath, nextMarkdown, "utf-8")
-
-        return { success: true, relativePath: relativeAssetPath }
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : "同步原型到 MD 失败"
-        }
-      }
+  ipcMain.handle("requirements:sync-prototype-to-prd", async (
+    event, payload: SyncForwardPrototypeRequest | SyncBoundRequirementDesignPrototypeRequest
+  ) => {
+    try {
+      const reqId = payload?.reqId?.trim()
+      if (!reqId) throw new Error("需求 ID 无效")
+      if ("designPageKey" in payload) requireTrustedRequirementWindow(event, getMainWindow)
+      return { success: true, ...(await enqueueManifestOperation(reqId, () => "designPageKey" in payload
+        ? syncBoundPrototypeToPrd(payload, requireDesignReader(designReader)) : syncForwardPrototypeToPrd(payload))) }
+    } catch (error) {
+      return designError(error, "同步原型到 MD 失败")
     }
-  )
+  })
   ipcMain.handle(
     "requirements:get-function-html",
     async (_event, payload: RequirementFunctionHtmlPayload) => {
@@ -2259,21 +3151,23 @@ export function registerRequirementHandlers(
   )
   ipcMain.handle(
     "requirements:update-function-html",
-    async (_event, payload: RequirementFunctionHtmlPayload) => {
+    async (event, payload: RequirementFunctionHtmlPayload | BindRequirementDesignPrototypeRequest) => {
       try {
         const reqId = payload.reqId?.trim()
         if (!reqId) throw new Error("需求 ID 无效")
+        if ("designPageKey" in payload) requireTrustedRequirementWindow(event, getMainWindow)
         const updated = await enqueueManifestOperation(reqId, async () => {
+          assertNoDesignTurn(reqId)
+          if ("designPageKey" in payload) return bindRequirementDesignPrototype(payload, requireDesignReader(designReader))
           const requirement = await findRequirementByWorkspace(payload.workspacePath)
           if (requirement.item.reqId !== reqId) throw new Error("需求工作区与需求 ID 不匹配")
+          if (requirement.item.source.design)
+            throw new RequirementDesignSourceError("INVALID_REQUEST", "请使用已登记的设计页面键绑定原型")
           return updateRequirementFunctionHtml(payload, requirement)
         })
         return { success: true, ...updated }
       } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : "更新原型绑定失败"
-        }
+        return designError(error, "更新原型绑定失败")
       }
     }
   )
@@ -2284,10 +3178,7 @@ export function registerRequirementHandlers(
         await beginRequirementManifestSync(payload)
         return { success: true }
       } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : "开始同步 PRD manifest 失败"
-        }
+        return designError(error, "开始同步 PRD manifest 失败")
       }
     }
   )
@@ -2295,17 +3186,9 @@ export function registerRequirementHandlers(
     "requirements:sync-manifest",
     async (_event, payload: SyncRequirementManifestPayload) => {
       try {
-        const requirement = await syncRequirementManifest(payload)
-        return {
-          success: true,
-          requirement,
-          manifest: normalizePrdManifest(payload.manifest)
-        }
+        return { success: true, ...(await syncRequirementManifest(payload)) }
       } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : "同步 PRD manifest 失败"
-        }
+        return designError(error, "同步 PRD manifest 失败")
       }
     }
   )

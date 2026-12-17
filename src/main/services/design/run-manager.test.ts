@@ -1559,7 +1559,7 @@ describe("startup summary loading and bounded LRU cache", () => {
       assistantMessage: "a"
     })
     h.db.run(
-      "INSERT INTO design_sessions VALUES (?, 1, ?, '{broken-json', '/w', NULL, 0)",
+      "INSERT INTO design_sessions(id, seq, meta, state, workspace_path, active_run_id, last_seen_seq) VALUES (?, 1, ?, '{broken-json', '/w', NULL, 0)",
       ["ds_corrupt", JSON.stringify({ id: "ds_corrupt", title: "broken", createdAt: 1, updatedAt: 1 })]
     )
     h.db.run("INSERT INTO design_artifact_outbox VALUES ('ds_corrupt', 1), ('ds_valid', 2)")
@@ -1580,15 +1580,15 @@ describe("startup summary loading and bounded LRU cache", () => {
     const h = harness()
     h.create("ds_healthy")
     h.db.run(
-      "INSERT INTO design_sessions VALUES ('ds_bad_meta', 1, '{bad-meta-json', '{}', '/w', NULL, 0)"
+      "INSERT INTO design_sessions(id, seq, meta, state, workspace_path, active_run_id, last_seen_seq) VALUES ('ds_bad_meta', 1, '{bad-meta-json', '{}', '/w', NULL, 0)"
     )
-    h.db.run("INSERT INTO design_sessions VALUES ('ds_empty_meta', 1, '{}', '{}', '/w', NULL, 0)")
+    h.db.run("INSERT INTO design_sessions(id, seq, meta, state, workspace_path, active_run_id, last_seen_seq) VALUES ('ds_empty_meta', 1, '{}', '{}', '/w', NULL, 0)")
     h.db.run(
-      "INSERT INTO design_sessions VALUES ('ds_obj_submitted', 1, ?, '{}', '/w', NULL, 0)",
+      "INSERT INTO design_sessions(id, seq, meta, state, workspace_path, active_run_id, last_seen_seq) VALUES ('ds_obj_submitted', 1, ?, '{}', '/w', NULL, 0)",
       [JSON.stringify({ id: "ds_obj_submitted", title: "bad", createdAt: 1, updatedAt: 1, lastSubmittedAt: {} })]
     )
     h.db.run(
-      "INSERT INTO design_sessions VALUES (?, 1, ?, ?, '/w', 'run-broken', 0)",
+      "INSERT INTO design_sessions(id, seq, meta, state, workspace_path, active_run_id, last_seen_seq) VALUES (?, 1, ?, ?, '/w', 'run-broken', 0)",
       [
         "ds_bad_active",
         JSON.stringify({ id: "ds_bad_active", title: "broken active", createdAt: 2, updatedAt: 2 }),
@@ -1843,4 +1843,36 @@ describe("managed canvas runs", () => {
     expect(h.manager.get(h.id).state).toMatchObject({ generationState: "error", html: "", canvas: { revision: 1 } })
     expect(h.manager.get(h.id).state.messages.at(-1)?.content).toMatch(/内网模型暂时不可用.*已保留 1 批/)
   })
+})
+
+
+it("applies settings to the next run and retains newer settings when the current run finishes", async () => {
+  const h = harness()
+  h.create()
+  h.create("ds_b")
+  h.manager.patchSettings({ id: "ds_a", expectedRevision: 0, patch: { memoryEnabled: true } })
+  const emit = await h.start()
+  const runtimeSnapshot = (h.deps.execute as unknown as { mock: { calls: [unknown, unknown, unknown, DesignSessionSnapshot][] } }).mock.calls[0][3]
+  expect(runtimeSnapshot.settings).toEqual({ memoryEnabled: true, outputStyle: "default" })
+  h.manager.patchSettings({ id: "ds_a", expectedRevision: 1, patch: { outputStyle: "concise" } })
+  emit({ type: "done", html: "<!DOCTYPE html><html><body>Design</body></html>" })
+  expect(h.store.get("ds_a")?.settings).toEqual({ memoryEnabled: true, outputStyle: "concise" })
+  expect(h.store.get("ds_b")?.settings).toEqual({ memoryEnabled: false, outputStyle: "default" })
+  expect(() => h.manager.patchSettings({ id: "ds_a", expectedRevision: 1, patch: { memoryEnabled: false } })).toThrow("已更新")
+})
+
+it("keeps design approvals ordered and ignores a late resolution for a different request", async () => {
+  const h = harness()
+  h.create()
+  await h.start()
+  const runId = h.manager.get("ds_a").activeRunId!
+  h.manager.approvalForRun("ds_a", runId, { _orchestratorRequestId: "commit", operation: "git_commit" })
+  h.manager.approvalForRun("ds_a", runId, { _orchestratorRequestId: "push", operation: "git_push" })
+  expect(h.manager.get("ds_a").state.pendingApproval?._orchestratorRequestId).toBe("commit")
+  h.manager.approvalRemoved("unrelated-request")
+  expect(h.manager.get("ds_a").state.pendingApproval?._orchestratorRequestId).toBe("commit")
+  h.manager.approvalRemoved("commit")
+  expect(h.manager.get("ds_a").state.pendingApproval?._orchestratorRequestId).toBe("push")
+  h.manager.approvalRemoved("push")
+  expect(h.manager.get("ds_a").state.pendingApproval).toBeNull()
 })

@@ -25,6 +25,7 @@ export type RequirementPersona = "business" | "design" | "development"
 export type RequirementUserSettings = {
   version: 1
   selectedSystemId: string | null
+  lastSelectedDomainSelection?: RequirementDomainSelection
   domainHistory?: RequirementDomainSelection[]
   selectedDeployUnit?: { deployUnit: string; deployUnitName: string } | null
   deployUnits?: { deployUnit: string; deployUnitName: string }[]
@@ -56,9 +57,14 @@ type RequirementProductState = {
   navigation: RequirementNavigation | null
 }
 
+export type RequirementConversationIntent = {
+  bindDesignGenerationId?: string
+  draftPrompt?: string
+}
+
 export type RequirementNavigation =
   | { target: "design"; entries: RequirementDesignEntry[]; sessionId?: string }
-  | { target: "requirement"; requirementId: string; threadId?: string }
+  | ({ target: "requirement"; requirementId: string; threadId?: string } & RequirementConversationIntent)
   | { target: "remote" }
   | { target: "development"; intent: RequirementDevelopmentOnboardingIntent }
 
@@ -109,11 +115,28 @@ function readSettings(storage: Storage): RequirementUserSettings {
   const current = parseObject(storage.getItem(REQUIREMENT_SETTINGS_STORAGE_KEY))
   if (current?.version === 1) {
     const quickStart = parseObject(JSON.stringify(current.quickStart ?? {})) ?? {}
+    const lastSelection = current.lastSelectedDomainSelection as RequirementDomainSelection | undefined
     return {
       version: 1,
       selectedSystemId:
         typeof current.selectedSystemId === "string" ? current.selectedSystemId : null,
-      domainHistory: Array.isArray(current.domainHistory) ? current.domainHistory.filter((item): item is RequirementDomainSelection => !!item && typeof item === "object" && typeof item.domain?.id === "string" && typeof item.domain?.name === "string" && item.domain?.type === "DIGITAL_PRODUCT") : [],
+      lastSelectedDomainSelection:
+        lastSelection?.domain &&
+        typeof lastSelection.domain.id === "string" &&
+        typeof lastSelection.domain.name === "string" &&
+        ["DIGITAL_PRODUCT", "IT_GROUP"].includes(lastSelection.domain.type)
+          ? lastSelection
+          : undefined,
+      domainHistory: Array.isArray(current.domainHistory)
+        ? current.domainHistory.filter(
+            (item): item is RequirementDomainSelection =>
+              !!item &&
+              typeof item === "object" &&
+              typeof item.domain?.id === "string" &&
+              typeof item.domain?.name === "string" &&
+              ["DIGITAL_PRODUCT", "IT_GROUP", "TROOP"].includes(item.domain?.type)
+          )
+        : [],
       selectedDeployUnit: (() => {
         const unit = current.selectedDeployUnit
         return unit &&

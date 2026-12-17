@@ -1,3 +1,5 @@
+import type { DesignImportBaselineRef } from "../../../shared/requirement-design-source"
+import { captureHtmlRequirementBaseline, listDesignSnapshotFiles } from "./requirement-baseline"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
@@ -192,6 +194,7 @@ export class DesignUrlImportService {
       timer: ReturnType<typeof setTimeout>
       preparing?: boolean
       editingDirectory?: string
+      baseline?: DesignImportBaselineRef
     }
   >()
   constructor(
@@ -233,14 +236,15 @@ export class DesignUrlImportService {
   }
 
   adopt<T>(owner: number, requestId: string,
-    commit: (paths: { artifactPath: string; editingPath?: string }) => T
+    commit: (paths: { artifactPath: string; editingPath?: string; baseline?: DesignImportBaselineRef }) => T
   ): T {
     const pending = this.pending.get(requestId)
     if (!pending || pending.owner !== owner || pending.preparing)
       throw new Error("页面还原任务已过期，请重新抓取")
     const result = commit({
       artifactPath: path.join(pending.directory, "index.html"),
-      editingPath: pending.editingDirectory ? path.join(pending.editingDirectory, "index.html") : undefined
+      editingPath: pending.editingDirectory ? path.join(pending.editingDirectory, "index.html") : undefined,
+      baseline: pending.baseline
     })
     clearTimeout(pending.timer)
     this.pending.delete(requestId)
@@ -273,11 +277,17 @@ export class DesignUrlImportService {
           force: false,
           errorOnExist: true
         })
+      const baseline = await captureHtmlRequirementBaseline({
+        artifactDirectory: directory, root: directory, entryPath: "index.html",
+        files: await listDesignSnapshotFiles(directory)
+      })
       if (this.pending.get(requestId) !== pending) throw new Error("页面抓取已取消，请重新抓取")
+      pending.baseline = baseline.ref
       return { success: true, artifactPath: path.join(directory, "index.html") }
     } catch (error) {
       if (created) await removeCaptureDirectory(directory)
       pending.editingDirectory = undefined
+      pending.baseline = undefined
       return { success: false, error: error instanceof Error ? error.message : "准备网页编辑失败" }
     } finally {
       pending.preparing = false

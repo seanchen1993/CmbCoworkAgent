@@ -165,6 +165,8 @@ interface AgentGitCommitDialogProps {
   open: boolean
   threadId: string
   workspacePath?: string | null
+  designReviewId?: string
+  onNoEligibleFiles?: (message: string) => void
   /** Message the agent passed to `git commit -m`, used as the initial message. */
   suggestedMessage?: string
   /** File paths the agent selected via commit pathspecs or existing staged files. */
@@ -195,6 +197,8 @@ export function AgentGitCommitDialog({
   open,
   threadId,
   workspacePath,
+  designReviewId,
+  onNoEligibleFiles,
   suggestedMessage,
   suggestedFilePaths,
   suggestedFileBasePath,
@@ -218,7 +222,7 @@ export function AgentGitCommitDialog({
     if (!commitBindingVersion) return
     let active = true
     void window.api.taskCommitBinding
-      .read(threadId)
+      .read(designReviewId ? { kind: "design", id: threadId } : threadId)
       .then((binding) => {
         if (!active) return
         if (binding?.version === commitBindingVersion) setBoundCard(binding.cardNumber)
@@ -230,7 +234,7 @@ export function AgentGitCommitDialog({
     return () => {
       active = false
     }
-  }, [commitBindingVersion, threadId])
+  }, [commitBindingVersion, designReviewId, threadId])
   const [selectedGitWorktreePath, setSelectedGitWorktreePath] = useState<string | undefined>(() => {
     if (suggestedGitWorktreePath) return suggestedGitWorktreePath
     return suggestedGitRepositories.length === 1 ? suggestedGitRepositories[0].path : undefined
@@ -311,6 +315,7 @@ export function AgentGitCommitDialog({
       // 仅拉取文件列表与统计，diff 正文等用户在右侧查看某文件时再按需加载，
       // 避免一次性为所有变更文件串行计算 diff 导致打开提交弹窗很慢。
       .getGitPanelDiffs(threadId, {
+        designReviewId,
         includeDiffs: false,
         includeChangedFiles: true,
         statusUntrackedMode: "normal",
@@ -361,6 +366,7 @@ export function AgentGitCommitDialog({
     open,
     threadId,
     previewAttempt,
+    designReviewId,
     visibleFileLimit,
     initialSuggestedFilePaths,
     initialSuggestedFileBasePath,
@@ -394,6 +400,7 @@ export function AgentGitCommitDialog({
 
       try {
         const res = await window.api.workspace.getGitPanelFileDiff(threadId, filePath, {
+          designReviewId,
           worktreePath: commitWorktreePath,
           commitBindingVersion,
           commitPreviewRevision: diff?.commitPreviewRevision
@@ -447,7 +454,7 @@ export function AgentGitCommitDialog({
         }
       }
     },
-    [threadId, diff?.files, diff?.commitPreviewRevision, fileDiffLoadingPaths, commitWorktreePath, commitBindingVersion]
+    [threadId, diff?.files, diff?.commitPreviewRevision, fileDiffLoadingPaths, commitWorktreePath, commitBindingVersion, designReviewId]
   )
 
   useEffect(() => {
@@ -517,7 +524,8 @@ export function AgentGitCommitDialog({
       return
     }
     emptySelectionResolvedRef.current = true
-    onCommitted({ success: false, error: AGENT_COMMIT_NO_ELIGIBLE_FILES_MESSAGE })
+    if (onNoEligibleFiles) onNoEligibleFiles(AGENT_COMMIT_NO_ELIGIBLE_FILES_MESSAGE)
+    else onCommitted({ success: false, error: AGENT_COMMIT_NO_ELIGIBLE_FILES_MESSAGE })
   }, [
     diff,
     commitBindingVersion,
@@ -525,6 +533,7 @@ export function AgentGitCommitDialog({
     fileSelectionPending,
     initialFileSelectionSource,
     onCommitted,
+    onNoEligibleFiles,
     repositoryMissing,
     repositorySelectionRequired,
     selectedCommitFilePaths.length,
@@ -548,6 +557,7 @@ export function AgentGitCommitDialog({
         {
           worktreePath: commitWorktreePath,
           agentInitiated: true,
+          designReviewId,
           commitBindingVersion,
           commitPreviewRevision: diff?.commitPreviewRevision
         }
@@ -560,6 +570,7 @@ export function AgentGitCommitDialog({
       if (result.warning) toast.warning(result.warning)
       // Remember the card actually committed with for this workspace.
       if (!commitBindingVersion) workspaceCard.persistNow(cardValue)
+      setRunning(false)
       onCommitted({ success: true, commitMessage: finalMessage })
     } catch (e) {
       setError(e instanceof Error ? e.message : "提交失败")

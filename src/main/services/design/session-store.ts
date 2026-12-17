@@ -1,3 +1,11 @@
+import type { DesignRequirementOrigin } from "../../../shared/requirement-design-source"
+import { realpathSync } from "node:fs"
+import { resolve } from "node:path"
+import { runSchemaMigration } from "../../db/schema-migration"
+import { DEFAULT_DESIGN_SESSION_SETTINGS } from "../../../shared/managed-design-session"
+import { resolveAgentOutputStyle } from "../../../shared/agent-output-style"
+import { invalidateDesignSessionAuthorizations } from "./session-authorizations"
+
 import type { CanvasBatchResult, CanvasSourceKind } from "../../../shared/design-canvas"
 import type { DesignUiPatch } from "../../../shared/design-ui-patch"
 import type { NativeSqliteAdapter } from "../../db/native-sqlite-adapter"
@@ -61,6 +69,13 @@ export interface CanvasSessionHeadItem {
   revision: number
 }
 
+function workspaceIdentity(workspace: string | null): string | null {
+  if (!workspace) return null
+  let canonical = resolve(workspace)
+  try { canonical = realpathSync(canonical) } catch { /* Legacy paths may no longer exist. */ }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical
+}
+
 /** Separate from model checkpoints: this is the durable, user-visible transcript. */
 export class DesignSessionStore {
   constructor(
@@ -105,6 +120,9 @@ export class DesignSessionStore {
         PRIMARY KEY(session_id, seq)
       );
       CREATE TABLE IF NOT EXISTS design_session_tombstones (id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS design_html_cleanup_outbox (
+        session_id TEXT PRIMARY KEY, workspace_path TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS design_draft_previews (
         session_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, revision INTEGER NOT NULL, html TEXT NOT NULL
       );
@@ -119,6 +137,11 @@ export class DesignSessionStore {
         revision INTEGER NOT NULL, PRIMARY KEY(session_id, command_id)
       );
     `)
+    runSchemaMigration(db, "design-session-settings-v1", () => {
+      db.run(`ALTER TABLE design_sessions ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}';
+        ALTER TABLE design_sessions ADD COLUMN settings_revision INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE design_sessions ADD COLUMN workspace_revision INTEGER NOT NULL DEFAULT 0;`)
+    })
     // Persist the old order before interrupted-run recovery or new output updates updatedAt.
     db.run(`UPDATE design_sessions SET meta = json_set(meta, '$.lastSubmittedAt',
       COALESCE(json_extract(meta, '$.updatedAt'), json_extract(meta, '$.createdAt'), 0))
@@ -223,7 +246,11 @@ export class DesignSessionStore {
       [row.id]
     ).map((message) => JSON.parse(String(message.payload)) as Message)
     const ui = this.rows("SELECT payload FROM design_session_ui WHERE session_id = ?", [row.id])[0]
-    const state = { ...JSON.parse(String(row.state)), ...(ui ? JSON.parse(String(ui.payload)) : {}), messages }
+    const durableState = JSON.parse(String(row.state))
+    const state = { ...durableState, ...(ui ? JSON.parse(String(ui.payload)) : {}), messages }
+    // A UI projection never owns import provenance.
+    if (durableState.requirementOrigin) state.requirementOrigin = durableState.requirementOrigin
+    else delete state.requirementOrigin
     state.selectedModelId = normalizeDesignModelId(state.selectedModelId)
     if (state.draftPreview) {
       const draft = this.rows(
@@ -232,11 +259,18 @@ export class DesignSessionStore {
       )[0]
       if (draft) state.draftPreview.html = String(draft.html)
     }
+    const settings = JSON.parse(String(row.settings_json)) as Record<string, unknown>
     return {
       id: String(row.id),
       seq: Number(row.seq),
       meta: JSON.parse(String(row.meta)),
       state,
+      settings: {
+        memoryEnabled: settings.memoryEnabled === true,
+        outputStyle: resolveAgentOutputStyle(settings.outputStyle)
+      },
+      settingsRevision: Number(row.settings_revision),
+      workspaceRevision: Number(row.workspace_revision),
       workspacePath: row.workspace_path == null ? null : String(row.workspace_path),
       activeRunId: row.active_run_id == null ? null : String(row.active_run_id),
       lastSeenSeq: Number(row.last_seen_seq)
@@ -322,7 +356,8 @@ export class DesignSessionStore {
     completedRun?: { id: string; status: string },
     patchJournal?: DesignPatchJournal,
     editReceipt?: DesignEditReceipt,
-    canvasCommit?: CanvasCommit
+    canvasCommit?: CanvasCommit,
+    trustedOrigin?: DesignRequirementOrigin
   ): void {
     const { messages, ...state } = snapshot.state
     this.db.run("BEGIN IMMEDIATE")
@@ -332,9 +367,19 @@ export class DesignSessionStore {
         this.saveCanvas(snapshot.id, snapshot.workspacePath, canvasCommit)
       }
       const previous = this.rows(
-        "SELECT json_extract(state, '$.html') AS html, json_extract(state, '$.artifactPackage.version') AS packageVersion, json_extract(meta, '$.lastSubmittedAt') AS lastSubmittedAt FROM design_sessions WHERE id=?",
+        "SELECT json_extract(state, '$.html') AS html, json_extract(state, '$.artifactPackage.version') AS packageVersion, json_extract(state, '$.requirementOrigin') AS requirementOrigin, json_extract(meta, '$.lastSubmittedAt') AS lastSubmittedAt, workspace_path, workspace_revision FROM design_sessions WHERE id=?",
         [snapshot.id]
       )[0]
+      const origin = trustedOrigin ?? (typeof previous?.requirementOrigin === "string"
+        ? JSON.parse(previous.requirementOrigin) as DesignRequirementOrigin
+        : undefined)
+      if (origin) state.requirementOrigin = origin
+      else delete state.requirementOrigin
+      const workspaceChanged = previous && previous.workspace_path !== snapshot.workspacePath && workspaceIdentity(previous.workspace_path as string | null) !== workspaceIdentity(snapshot.workspacePath)
+      const workspaceRevision = Number(previous?.workspace_revision ?? 0) + Number(Boolean(workspaceChanged))
+      if (workspaceChanged) {
+        invalidateDesignSessionAuthorizations(this.db, { kind: "design", id: snapshot.id }, "workspace-moved")
+      }
       const artifactChanged = previous && (
         previous.html !== snapshot.state.html ||
         (previous.packageVersion ?? null) !== (snapshot.state.artifactPackage?.version ?? null)
@@ -390,10 +435,15 @@ export class DesignSessionStore {
         )
       else this.db.run("DELETE FROM design_draft_previews WHERE session_id = ?", [snapshot.id])
       this.db.run(
-        `INSERT INTO design_sessions VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO design_sessions (
+          id, seq, meta, state, workspace_path, active_run_id, last_seen_seq,
+          settings_json, settings_revision, workspace_revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, meta=excluded.meta,
         state=excluded.state, workspace_path=excluded.workspace_path,
-        active_run_id=excluded.active_run_id, last_seen_seq=excluded.last_seen_seq`,
+        active_run_id=excluded.active_run_id, last_seen_seq=excluded.last_seen_seq,
+        settings_json=excluded.settings_json, settings_revision=excluded.settings_revision,
+        workspace_revision=excluded.workspace_revision`,
         [
           snapshot.id,
           snapshot.seq,
@@ -402,7 +452,10 @@ export class DesignSessionStore {
           JSON.stringify(draft ? { ...state, draftPreview: { ...draft, html: "" } } : state),
           snapshot.workspacePath,
           snapshot.activeRunId,
-          snapshot.lastSeenSeq
+          snapshot.lastSeenSeq,
+          JSON.stringify(snapshot.settings ?? DEFAULT_DESIGN_SESSION_SETTINGS),
+          snapshot.settingsRevision ?? 0,
+          workspaceRevision
         ]
       )
       this.db.run("DELETE FROM design_session_ui WHERE session_id = ?", [snapshot.id])
@@ -452,6 +505,7 @@ export class DesignSessionStore {
           completedRun.id
         ])
       this.db.run("COMMIT")
+      snapshot.workspaceRevision = workspaceRevision
     } catch (error) {
       this.db.run("ROLLBACK")
       throw error
@@ -528,7 +582,17 @@ export class DesignSessionStore {
     return row ? { sessionId: String(row.session_id), runId: String(row.id) } : null
   }
 
-  remove(id: string, canvasWorkspace?: string): void {
+  listHtmlCleanup(): Array<{ id: string; workspacePath: string }> {
+    return this.rows("SELECT * FROM design_html_cleanup_outbox").map((row) => ({
+      id: String(row.session_id), workspacePath: String(row.workspace_path)
+    }))
+  }
+
+  completeHtmlCleanup(id: string): void {
+    this.db.run("DELETE FROM design_html_cleanup_outbox WHERE session_id = ?", [id])
+  }
+
+  remove(id: string, canvasWorkspace?: string, htmlWorkspace?: string): void {
     this.db.run("BEGIN IMMEDIATE")
     try {
       for (const table of [
@@ -549,6 +613,8 @@ export class DesignSessionStore {
       this.db.run("DELETE FROM design_canvas_outbox WHERE session_id=? AND kind='project'", [id])
       if (canvasWorkspace) this.db.run("INSERT OR REPLACE INTO design_canvas_outbox VALUES (?, 'remove', ?, 0)", [id, canvasWorkspace])
       this.pushGrants?.revokeCanvas(id, "canvas-deleted")
+      invalidateDesignSessionAuthorizations(this.db, { kind: "design", id }, "session-deleted")
+      if (htmlWorkspace) this.db.run("INSERT OR IGNORE INTO design_html_cleanup_outbox VALUES (?, ?)", [id, htmlWorkspace])
       this.db.run("DELETE FROM design_sessions WHERE id = ?", [id])
       this.db.run("INSERT OR IGNORE INTO design_session_tombstones VALUES (?)", [id])
       this.db.run("COMMIT")

@@ -137,7 +137,7 @@ export function useRequirementDesignEntry({
         }
         const firstEntry = entries[0]
         onEntryChange({ ...firstEntry, bindingReady: false })
-        if (firstEntry.workspacePath) setWorkspacePath(firstEntry.workspacePath)
+        if (firstEntry.workspacePath && !firstEntry.preserveDesignWorkspace) setWorkspacePath(firstEntry.workspacePath)
         const client = getDesignSessionClient()
         for (const entry of entries) {
           let readyEntry: ActiveRequirementDesignEntry
@@ -153,6 +153,7 @@ export function useRequirementDesignEntry({
             }
           }
           if (!reuseExisting) {
+            if (entry.preserveDesignWorkspace) throw new Error("来源设计已缺失，可返回需求查看已同步快照")
             const requirementAttachments =
               entry.source === "space"
                 ? [createSpaceRequirementAttachment(entry)]
@@ -191,14 +192,20 @@ export function useRequirementDesignEntry({
             }
           } else {
             if (
-              entry.workspacePath &&
+              !entry.preserveDesignWorkspace && entry.workspacePath &&
               client.get(entry.htmlId)?.workspacePath !== entry.workspacePath
             ) {
               await client.setWorkspace(entry.htmlId, entry.workspacePath)
             }
             // 继续已有设计时保留用户当前的草稿状态。需求附件只在首次创建会话时注入；
             // 若用户已经发送或移除了附件，重新进入设计模式不应把它加回来。
-            readyEntry = { ...entry, bindingReady: true }
+            if (entry.preserveDesignWorkspace && entry.variationId !== undefined) {
+              await client.patch(entry.htmlId, { activeVariationId: entry.variationId, rightTab: "design" })
+            }
+            readyEntry = {
+              ...entry, bindingReady: true,
+              ...(entry.preserveDesignWorkspace && { designWorkspacePath: client.get(entry.htmlId)?.workspacePath ?? undefined })
+            }
           }
           readyEntries.push(readyEntry)
         }

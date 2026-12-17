@@ -78,7 +78,9 @@ vi.mock("../agent/runtime", async (original) => {
     closeCheckpointer: vi.fn(),
     getModelInstance: (...args: Parameters<typeof actual.getModelInstance>) =>
       args[0].id === modelConfig.id ? actual.getModelInstance(...args) : {},
-    createRetryingFetch: actual.createRetryingFetch
+    createRetryingFetch: actual.createRetryingFetch,
+    getCapturedSystemPromptPreview: vi.fn(),
+    setCapturedSystemPromptPreview: vi.fn()
   }
 })
 vi.mock("../services/design/model-config", () => ({
@@ -99,6 +101,7 @@ vi.mock("../agent/approval-decision-broker", () => ({
 vi.mock("../services/design/session-store", () => ({
   DesignSessionStore: class {
     canvasOutbox() { return [] }
+    listHtmlCleanup() { return [] }
     canvasHead() {
       return null
     }

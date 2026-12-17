@@ -65,7 +65,6 @@ import {
   Square,
   AlertCircle,
   X,
-  FileText,
   Code2,
   ChevronDown,
   ChevronUp,
@@ -96,7 +95,6 @@ import {
   GripVertical,
   ListEnd,
   Check,
-  SlidersHorizontal
 } from "lucide-react"
 import type { FileAttachment, HarnessRunDetailViewModel, QueuedMessage } from "@/types"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -112,7 +110,9 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { IconPopoverButton } from "@/components/ui/icon-popover-button"
-import { ToggleThumb } from "@/components/ui/toggle-thumb"
+import { ConversationSettingsPopover } from "./ConversationSettingsPopover"
+import { SystemPromptPreviewButton } from "./SystemPromptPreviewButton"
+import { useYoloMode } from "./use-yolo-mode"
 import { isThreadDeletionPending, isThreadRetired, rememberFinishedWorkflowAgents, selectThreadSummary, useAppStore } from "@/lib/store"
 import { GitChangeNotice } from "@/components/git/GitChangeNotice"
 import {
@@ -184,9 +184,9 @@ import { ChatTodos } from "./ChatTodos"
 import { ContextUsageIndicator } from "./ContextUsageIndicator"
 import {
   getSystemConstraintsLoadCounts,
-  hasNoLoadedSystemConstraints,
-  SystemConstraintsPreviewPopover
-} from "@/components/panels/SystemConstraintsPanel"
+  hasNoLoadedSystemConstraints
+} from "@/lib/system-constraints-status"
+import { SystemConstraintsPreviewPopover } from "@/components/panels/SystemConstraintsPanel"
 import type {
   GoalUiState,
   ForkableCheckpoint,
@@ -474,7 +474,6 @@ const CHAT_HISTORY_ANCHOR_STABLE_FRAMES = 12
 const CHAT_SESSION_ANCHOR_STABLE_FRAMES = 2
 const CHAT_LOCAL_SEARCH_HISTORY_LIMIT = 500
 const CHAT_LOCAL_SEARCH_CORPUS_TEXT_LIMIT = 4 * 1024 * 1024
-type YoloModeLoadState = "loading" | "loaded" | "failed"
 function awaitWorkspaceMentionLoad<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
     const error = new Error("Workspace mention load was cancelled")
@@ -1832,87 +1831,6 @@ function ChatErrorCard({
   )
 }
 
-function SystemPromptPreviewButton({
-  threadId
-}: {
-  threadId?: string | null
-}): React.JSX.Element | null {
-  const [open, setOpen] = useState(false)
-  const [loading, setLoading] = useState(false)
-  const [prompt, setPrompt] = useState<string | null>(null)
-  const [updatedAt, setUpdatedAt] = useState<number | null>(null)
-
-  const loadPreview = useCallback(async () => {
-    if (!threadId || loading) return
-    setLoading(true)
-    try {
-      const preview = await window.api.agent.getSystemPromptPreview(threadId)
-      setPrompt(preview.prompt)
-      setUpdatedAt(preview.updatedAt)
-    } catch {
-      setPrompt(null)
-      setUpdatedAt(null)
-    } finally {
-      setLoading(false)
-    }
-  }, [loading, threadId])
-
-  useEffect(() => {
-    setOpen(false)
-    setPrompt(null)
-    setUpdatedAt(null)
-  }, [threadId])
-
-  if (!threadId) return null
-
-  const updatedAtLabel = updatedAt ? new Date(updatedAt).toLocaleString() : "暂无"
-
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(nextOpen) => {
-        setOpen(nextOpen)
-        if (nextOpen) void loadPreview()
-      }}
-    >
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 rounded-sm px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
-          title="系统提示词预览"
-          aria-label="系统提示词预览"
-        >
-          <FileText className="size-3.5" />
-          <span>系统提示词预览</span>
-        </button>
-      </PopoverTrigger>
-      <PopoverContent
-        align="start"
-        side="top"
-        sideOffset={8}
-        className="w-[420px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border-border bg-popover p-0 shadow-xl"
-      >
-        <div className="flex items-center justify-between border-b border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
-          <span>{loading ? "加载中..." : `更新时间：${updatedAtLabel}`}</span>
-          <button
-            type="button"
-            disabled={loading || !prompt}
-            onClick={() => void navigator.clipboard.writeText(prompt || "").catch(() => {})}
-            className="rounded p-1 hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-50"
-            title="复制系统提示词"
-            aria-label="复制系统提示词"
-          >
-            <Copy className="size-3.5" />
-          </button>
-        </div>
-        <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-5 text-popover-foreground">
-          {prompt || "暂无系统提示词；请先运行一次当前会话。"}
-        </pre>
-      </PopoverContent>
-    </Popover>
-  )
-}
-
 function getVisibleBtwPane(): HTMLElement | null {
   const pane = document.querySelector<HTMLElement>("[data-btw-pane]")
   return pane?.offsetParent ? pane : null
@@ -2136,18 +2054,14 @@ export function ChatContainer({
       setSkillRetryContext: s.setSkillRetryContext
     }))
   )
-  const [yoloMode, setYoloMode] = useState(false)
-  const [yoloModeLoadState, setYoloModeLoadState] = useState<YoloModeLoadState>("loading")
-  const yoloModeLoadRequestRef = useRef(0)
-  const [yoloModePending, setYoloModePending] = useState(false)
-  const [yoloEnableConfirmOpen, setYoloEnableConfirmOpen] = useState(false)
+  const yolo = useYoloMode(!historyOnly)
+  const { yoloMode, yoloModeLoadFailed, yoloModeLoaded, yoloModePending,
+    yoloEnableConfirmOpen, setYoloEnableConfirmOpen, handleConfirmEnableYoloMode } = yolo
   const [composerSettingsOpen, setComposerSettingsOpen] = useState(false)
   const [commitSettingsContainer, setCommitSettingsContainer] = useState<HTMLDivElement | null>(null)
   const composerSettingsTriggerRef = useRef<HTMLButtonElement>(null)
   const openingCommitSettingsRef = useRef(false)
   const [composerEnvironmentRailCollapsed, setComposerEnvironmentRailCollapsed] = useState(false)
-  const yoloModeLoaded = yoloModeLoadState === "loaded"
-  const yoloModeLoadFailed = yoloModeLoadState === "failed"
   const remoteAccess = useThreadRemoteAccess(
     visible && !composerReadOnly && surface !== "btw" ? currentThread : null
   )
@@ -3409,72 +3323,6 @@ export function ChatContainer({
     const match = models.find((model) => model.id === currentModel)
     setModelContextLimit(match?.maxTokens)
   }, [currentModel, models])
-
-  const fetchYoloMode = useCallback((): void => {
-    const requestId = ++yoloModeLoadRequestRef.current
-    setYoloModeLoadState("loading")
-    window.api.sandbox
-      .getYoloMode()
-      .then((nextYoloMode) => {
-        if (requestId !== yoloModeLoadRequestRef.current) return
-        setYoloMode(nextYoloMode)
-        setYoloModeLoadState("loaded")
-      })
-      .catch((e) => {
-        if (requestId !== yoloModeLoadRequestRef.current) return
-        setYoloModeLoadState("failed")
-        console.warn("[YoloMode] Failed to fetch:", e)
-      })
-  }, [])
-
-  useEffect(() => {
-    if (historyOnly) return
-    fetchYoloMode()
-    const unsubscribe = window.api.sandbox.onChanged(fetchYoloMode)
-    return () => {
-      yoloModeLoadRequestRef.current += 1
-      unsubscribe()
-    }
-  }, [fetchYoloMode, historyOnly])
-
-  const handleSetYoloMode = useCallback(
-    async (nextYoloMode: boolean): Promise<boolean> => {
-      if (!yoloModeLoaded || yoloModePending) return false
-
-      setYoloModePending(true)
-      try {
-        await window.api.sandbox.setYoloMode(nextYoloMode)
-        yoloModeLoadRequestRef.current += 1
-        setYoloMode(nextYoloMode)
-        setYoloModeLoadState("loaded")
-        toast.success(nextYoloMode ? "YOLO 模式已开启" : "YOLO 模式已关闭，审批已恢复")
-        return true
-      } catch (error) {
-        console.error("[YoloMode] Failed to update:", error)
-        toast.error("YOLO 模式切换失败，请稍后重试")
-        fetchYoloMode()
-        return false
-      } finally {
-        setYoloModePending(false)
-      }
-    },
-    [fetchYoloMode, yoloModeLoaded, yoloModePending]
-  )
-
-  const handleToggleYoloMode = useCallback((): void => {
-    if (!yoloModeLoaded || yoloModePending) return
-    if (yoloMode) {
-      void handleSetYoloMode(false)
-      return
-    }
-    setComposerSettingsOpen(false)
-    setYoloEnableConfirmOpen(true)
-  }, [handleSetYoloMode, yoloMode, yoloModeLoaded, yoloModePending])
-
-  const handleConfirmEnableYoloMode = useCallback(async (): Promise<void> => {
-    const updated = await handleSetYoloMode(true)
-    if (updated) setYoloEnableConfirmOpen(false)
-  }, [handleSetYoloMode])
 
   const handleComposerEnvironmentRailCollapsedChange = useCallback((collapsed: boolean): void => {
     if (collapsed) setComposerSettingsOpen(false)
@@ -12762,126 +12610,13 @@ export function ChatContainer({
                       {remoteAccess?.enabled && !composerEnvironmentRailCollapsed && (
                         <ThreadRemoteAccessBadge />
                       )}
-                      <Popover open={composerSettingsOpen} onOpenChange={setComposerSettingsOpen}>
-                        <TooltipProvider delayDuration={180}>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <PopoverTrigger asChild>
-                                <button
-                                  type="button"
-                                  ref={composerSettingsTriggerRef}
-                                  aria-label="更多会话设置"
-                                  className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
-                                >
-                                  <SlidersHorizontal className="size-3.5" />
-                                </button>
-                              </PopoverTrigger>
-                            </TooltipTrigger>
-                            <TooltipContent side="top" sideOffset={6}>
-                              更多会话设置
-                            </TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
-                        <PopoverContent
-                          align="end"
-                          side="top"
-                          sideOffset={8}
-                          onCloseAutoFocus={(event) => {
-                            if (openingCommitSettingsRef.current) {
-                              openingCommitSettingsRef.current = false
-                              event.preventDefault()
-                            }
-                          }}
-                          className="w-[328px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border-border/60 bg-popover/95 p-1.5 shadow-2xl backdrop-blur-xl"
-                        >
-                          <div className="flex items-center gap-2 px-2 py-1.5">
-                            <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-background-interactive text-muted-foreground">
-                              <SlidersHorizontal className="size-3.5" />
-                            </span>
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-foreground">会话设置</div>
-                              <div className="mt-0.5 text-[10px] leading-4 text-muted-foreground">
-                                运行选项与会话辅助功能
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="space-y-2 p-0.5">
-                            <section aria-labelledby="composer-run-settings-title">
-                              <div
-                                id="composer-run-settings-title"
-                                className="px-2 pb-1 text-[10px] font-medium text-muted-foreground/80"
-                              >
-                                运行控制
-                              </div>
-                              <div className="rounded-xl bg-background-interactive/60 p-2">
-                                <div className="flex items-center gap-2.5">
-                                  <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-status-warning/15 text-status-warning">
-                                    {yoloModePending || yoloModeLoadState === "loading" ? (
-                                      <Loader2 className="size-3.5 animate-spin" />
-                                    ) : yoloModeLoadFailed ? (
-                                      <CircleAlert className="size-3.5" />
-                                    ) : (
-                                      <Zap className="size-3.5" />
-                                    )}
-                                  </span>
-                                  <span className="min-w-0 flex-1">
-                                    <span className="block text-xs font-semibold text-foreground">
-                                      {yoloModeLoadFailed ? "YOLO 状态读取失败" : "YOLO 模式"}
-                                    </span>
-                                    <span className="mt-0.5 block text-[10px] leading-4 text-muted-foreground">
-                                      {yoloModeLoadFailed
-                                        ? "无法确认全局自动审批状态；部分操作仍可能按已保存设置自动批准。"
-                                        : yoloModeLoadState === "loading"
-                                          ? "正在读取全局自动审批状态…"
-                                          : "全局自动审批设置；切换后立即影响后续操作。"}
-                                    </span>
-                                  </span>
-                                  {yoloModeLoadFailed ? (
-                                    <button
-                                      type="button"
-                                      onClick={fetchYoloMode}
-                                      className="h-7 shrink-0 rounded-md px-2 text-[10px] font-medium text-status-warning transition-colors hover:bg-status-warning/10"
-                                    >
-                                      重新读取
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      role="switch"
-                                      aria-checked={yoloMode}
-                                      aria-label={yoloMode ? "关闭 YOLO 模式" : "开启 YOLO 模式"}
-                                      disabled={!yoloModeLoaded || yoloModePending}
-                                      onClick={() => {
-                                        void handleToggleYoloMode()
-                                      }}
-                                      className={cn(
-                                        "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border p-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50",
-                                        yoloMode
-                                          ? "border-status-warning/60 bg-status-warning"
-                                          : "border-border-emphasis bg-muted"
-                                      )}
-                                    >
-                                      <ToggleThumb
-                                        className={cn(
-                                          "size-3.5",
-                                          yoloMode ? "translate-x-4" : "translate-x-0"
-                                        )}
-                                      />
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            </section>
-
-                            <section aria-labelledby="composer-session-settings-title">
-                              <div
-                                id="composer-session-settings-title"
-                                className="px-2 pb-1 text-[10px] font-medium text-muted-foreground/80"
-                              >
-                                会话行为
-                              </div>
-                              <div className="grid gap-0.5 rounded-xl bg-background-interactive/45 p-1 [&_[data-slot=popover-trigger]]:h-9 [&_[data-slot=popover-trigger]]:w-full [&_[data-slot=popover-trigger]]:justify-start [&_[data-slot=popover-trigger]]:rounded-lg">
+                      <ConversationSettingsPopover
+                        composerSettingsOpen={composerSettingsOpen}
+                        setComposerSettingsOpen={setComposerSettingsOpen}
+                        composerSettingsTriggerRef={composerSettingsTriggerRef}
+                        openingCommitSettingsRef={openingCommitSettingsRef}
+                        yolo={yolo}
+                        sessionControls={<>
                                 <MemorySessionSwitcher
                                   threadId={showBotTaskComposerControls ? threadId : undefined}
                                   onOpenSettings={handleOpenMemorySettings}
@@ -12899,18 +12634,8 @@ export function ChatContainer({
                                 {surface === "default" && (
                                   <div className="contents" ref={setCommitSettingsContainer} />
                                 )}
-                              </div>
-                            </section>
-
-                            {showComposerPromptSection && (
-                              <section aria-labelledby="composer-preview-settings-title">
-                                <div
-                                  id="composer-preview-settings-title"
-                                  className="px-2 pb-1 text-[10px] font-medium text-muted-foreground/80"
-                                >
-                                  提示词与约束
-                                </div>
-                                <div className="grid gap-0.5 rounded-xl bg-background-interactive/45 p-1 [&_[data-slot=popover-trigger]]:h-9 [&_[data-slot=popover-trigger]]:w-full [&_[data-slot=popover-trigger]]:justify-start [&_[data-slot=popover-trigger]]:rounded-lg">
+                        </>}
+                        promptControls={showComposerPromptSection && <>
                                   {showSystemPromptPreviewButton && (
                                     <SystemPromptPreviewButton threadId={threadId} />
                                   )}
@@ -12938,12 +12663,8 @@ export function ChatContainer({
                                       </button>
                                     </SystemConstraintsPreviewPopover>
                                   )}
-                                </div>
-                              </section>
-                            )}
-                          </div>
-                        </PopoverContent>
-                      </Popover>
+                        </>}
+                      />
                       <TooltipProvider delayDuration={180}>
                         <Tooltip>
                           <TooltipTrigger asChild>

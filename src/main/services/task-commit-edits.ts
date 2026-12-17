@@ -1,3 +1,4 @@
+import { normalizeConversationSubject, type ConversationSubject } from "../../shared/conversation-subject"
 import { createHash } from "node:crypto"
 import { execFile } from "node:child_process"
 import { readFile, lstat, realpath } from "node:fs/promises"
@@ -23,7 +24,7 @@ const key = (file: string) =>
 
 /** Only keep digests. A break between two agent writes means a third party edited the file. */
 export function recordTaskCommitEdit(
-  threadId: string,
+  threadId: string | ConversationSubject,
   version: string,
   file: string,
   before: Bytes,
@@ -31,19 +32,20 @@ export function recordTaskCommitEdit(
 ) {
   try {
     const db = getDb()
-    const params = [threadId, version, key(file)]
+    const subject = normalizeConversationSubject(threadId)
+    const params = [subject.kind, subject.id, version, key(file)]
     const oversized = [before, after].some(
       (bytes) => bytes !== null && Buffer.byteLength(bytes) > maxBytes
     )
     const preimage = oversized ? "unknown" : hash(before)
     const postimage = oversized ? "unknown" : hash(after)
     db.run(
-      `INSERT INTO task_commit_edits(thread_id, version, path, before_hash, after_hash)
-      SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM task_commit_bindings WHERE thread_id=? AND version=?)
-      ON CONFLICT(thread_id, version, path) DO UPDATE SET
+      `INSERT INTO task_commit_edits(subject_kind, thread_id, version, path, before_hash, after_hash)
+      SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM task_commit_bindings WHERE subject_kind=? AND thread_id=? AND version=?)
+      ON CONFLICT(subject_kind, thread_id, version, path) DO UPDATE SET
       before_hash = CASE WHEN after_hash IS excluded.before_hash THEN before_hash ELSE 'mixed' END,
       after_hash = excluded.after_hash`,
-      [...params, preimage, postimage, threadId, version]
+      [...params, preimage, postimage, subject.kind, subject.id, version]
     )
   } catch (error) {
     console.warn("[TaskCommit] failed to record edit identity", error)
@@ -53,13 +55,14 @@ export function recordTaskCommitEdit(
 /** Compare the complete first preimage with HEAD and the last postimage with the worktree.
  * Unsupported filters, oversized files and unobserved edits fall back to desktop review. */
 export async function verifyTaskCommitEdits(
-  threadId: string,
+  threadId: string | ConversationSubject,
   version: string,
   root: string,
   files: string[],
   verifiedPreimages = new Map<string, string | null>(),
   candidate?: { sha: string; parent: string }
 ) {
+  const subject = normalizeConversationSubject(threadId)
   const executable = await findBackgroundGitExecutable()
   if (!executable) return false
   const env = withoutGitRepositoryOverrides(process.env, "workspace")
@@ -119,8 +122,8 @@ export async function verifyTaskCommitEdits(
   for (const file of files) {
     const absolute = path.resolve(root, file)
     const row = getDb().exec(
-      "SELECT before_hash,after_hash FROM task_commit_edits WHERE thread_id=? AND version=? AND path=?",
-      [threadId, version, key(absolute)]
+      "SELECT before_hash,after_hash FROM task_commit_edits WHERE subject_kind=? AND thread_id=? AND version=? AND path=?",
+      [subject.kind, subject.id, version, key(absolute)]
     )[0]?.values[0]
     if (!row) return false
     try {

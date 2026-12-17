@@ -1,5 +1,7 @@
-import { useId, useState } from "react"
+import { useId, useRef, useState } from "react"
+import { Upload } from "lucide-react"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { cn } from "@/lib/utils"
 import type { CanvasImportStageSummary } from "../../../../shared/design-canvas"
 import type { CanvasPixsoImportStage } from "../../../../shared/design-canvas-pixso-ipc"
 import type { DesignPackageStageResult } from "../../../../shared/design-package"
@@ -403,25 +405,69 @@ export function CanvasFigImportModal({ stage, pendingJob, busy, error, onCancel,
 
 export type CanvasImportChoice = { title?: string; sourcePageId?: string }
 
-export function CanvasPixsoImportModal({ stage, progress, error, inserting, committing, onCancel, onCommit }: {
+export function CanvasPixsoImportModal({ stage, progress, error, inserting, committing, onFiles, onCancel, onCommit }: {
   stage: CanvasPixsoImportStage | null
-  progress: string
+  progress: string | null
   error: string
   inserting: boolean
   committing: boolean
+  onFiles: (files: FileList) => void
   onCancel: () => void
   onCommit: (choice: CanvasImportChoice) => void
 }) {
-  useDesignCanvasOcclusion(Boolean(progress))
+  const open = progress !== null
+  useDesignCanvasOcclusion(open)
   return (
-    <Dialog open={Boolean(progress)} onOpenChange={open => { if (!open && !committing) onCancel() }}>
+    <Dialog open={open} onOpenChange={nextOpen => { if (!nextOpen && !committing) onCancel() }}>
       <DialogContent className="max-h-[82vh] overflow-y-auto">
         <DialogTitle>{inserting ? "插入 Pixso 设计" : "导入 Pixso 到新画布"}</DialogTitle>
-        <DialogDescription>{stage?.fileName ?? progress}</DialogDescription>
-        <CanvasImportConfirmation key={stage?.jobId} stage={stage} inserting={inserting} busy={committing}
-          error={error} onCancel={onCancel} onCommit={onCommit} />
+        <DialogDescription>{stage?.fileName ?? "支持 Pixso 导出的 .zip 压缩包或 .json 文件。"}</DialogDescription>
+        {stage ? (
+          <CanvasImportConfirmation key={stage.jobId} stage={stage} inserting={inserting} busy={committing}
+            error={error} onCancel={onCancel} onCommit={onCommit} />
+        ) : (
+          <>
+            {progress ? <p role="status" className="text-sm text-muted-foreground">{progress}</p> : (
+              <PixsoFilePicker onFiles={onFiles} />
+            )}
+            {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          </>
+        )}
       </DialogContent>
     </Dialog>
+  )
+}
+
+function PixsoFilePicker({ onFiles }: { onFiles: (files: FileList) => void }) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  const [dragging, setDragging] = useState(false)
+
+  return (
+    <>
+      <input ref={inputRef} type="file" accept=".zip,.json" hidden onChange={event => {
+        const input = event.currentTarget
+        if (input.files?.length) onFiles(input.files)
+        input.value = ""
+      }} />
+      <button type="button" onClick={() => inputRef.current?.click()}
+        className={cn(
+          "flex w-full cursor-pointer flex-col items-center gap-3 rounded-lg border-2 border-dashed px-4 py-8 text-center text-sm text-muted-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          dragging ? "border-primary bg-primary/5" : "border-muted-foreground/30 hover:border-muted-foreground/50"
+        )}
+        onDragOver={event => {
+          event.preventDefault()
+          if (event.dataTransfer.types.includes("Files")) setDragging(true)
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={event => {
+          event.preventDefault()
+          setDragging(false)
+          if (event.dataTransfer.files.length) onFiles(event.dataTransfer.files)
+        }}>
+        <Upload aria-hidden="true" className="pointer-events-none size-8" />
+        <span className="pointer-events-none">拖拽文件到此处，或点击选择</span>
+      </button>
+    </>
   )
 }
 

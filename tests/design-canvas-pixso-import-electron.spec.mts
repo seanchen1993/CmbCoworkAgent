@@ -22,12 +22,26 @@ import type { DesignCanvasEditorHost } from "../src/main/services/design/canvas/
 import type { DesignCanvasController } from "../src/main/ipc/design-canvas"
 import { pixsoFixture } from "./support/pixso-fixture"
 
+interface PixsoDecodeReport {
+  csp?: string | null
+  elapsedMs: number
+  pages: number
+  roots: number
+  sceneBytes: number
+  diagnostics: number
+  previewFailed: boolean
+  previewBytes: number
+  previewFormat?: string
+  preview?: number[]
+}
+
 declare global {
   var pixsoHarness: {
     window: BrowserWindow
     controller: DesignCanvasController
     host: DesignCanvasEditorHost
     select: (file: string) => void
+    decode: (file: string, includePreview: boolean) => Promise<PixsoDecodeReport>
   }
 }
 
@@ -41,6 +55,7 @@ const entry = join(bundle, "main.cjs")
 const preload = join(workspace, "preload.cjs")
 const html = join(workspace, "window.html")
 const plain = join(workspace, "纯 JSON.json")
+const strokedText = join(workspace, "描边文字.json")
 const zipPath = join(workspace, "Pixso 画板.zip")
 const imageZipPath = join(workspace, "Pixso 含图画板.zip")
 const embeddedHash = "69b5845008d42c4e738bf8c86a42567401c2c8ae"
@@ -54,6 +69,38 @@ let page: Page
 try {
   const json = JSON.stringify(pixsoFixture)
   await writeFile(plain, json)
+  await writeFile(
+    strokedText,
+    JSON.stringify([
+      {
+        id: "glyph-frame",
+        type: "FRAME",
+        width: 96,
+        height: 64,
+        fills: [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }],
+        children: [
+          {
+            id: "glyph",
+            type: "TEXT",
+            x: 0,
+            y: 0,
+            width: 96,
+            height: 64,
+            characters: "中",
+            fontName: { family: "Noto Sans SC", style: "Regular" },
+            fontSize: 36,
+            textAlignHorizontal: "CENTER",
+            textAlignVertical: "CENTER",
+            textAutoResize: "NONE",
+            fills: [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }],
+            strokes: [{ type: "SOLID", color: { r: 0, g: 0, b: 1 } }],
+            strokeWeight: 1.5,
+            strokeAlign: "CENTER"
+          }
+        ]
+      }
+    ])
+  )
   const archive = new AdmZip()
   archive.addFile("导出/design.json", Buffer.from(json))
   archive.addFile("导出/assets/ignored.svg", Buffer.from("<svg/>"))
@@ -97,12 +144,16 @@ try {
       contents: `
       const { app, BrowserWindow, dialog, protocol } = require("electron");
       const { DatabaseSync } = require("node:sqlite");
+      const sharp = require("sharp");
       const { NativeSqliteAdapter } = require("./src/main/db/native-sqlite-adapter");
       const { DesignSessionStore } = require("./src/main/services/design/session-store");
       const { DesignRunManager } = require("./src/main/services/design/run-manager");
       const { CanvasDocumentService } = require("./src/main/services/design/canvas/document-service");
       const { registerDesignCanvasHandlers } = require("./src/main/ipc/design-canvas");
       const { DesignCanvasEditorHost } = require("./src/main/services/design/canvas/editor-host");
+      const { decodeCanvasInView } = require("./src/main/services/design/canvas/decoder-host");
+      const { readPixsoBundle } = require("./src/main/services/design/canvas/pixso-import");
+      const { PIXSO_LIMITS } = require("./src/shared/design-canvas-pixso-ipc");
       protocol.registerSchemesAsPrivileged([{scheme:"design-canvas", privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true}}]);
       app.setPath("userData", ${JSON.stringify(join(workspace, "profile"))});
       app.whenReady().then(async () => {
@@ -116,10 +167,53 @@ try {
           if (options.filters[0].extensions.join(",") !== "zip,json") throw new Error("Unexpected Pixso picker filters");
           return filePath ? {canceled:false,filePaths:[filePath]} : {canceled:true,filePaths:[]};
         };
-        const controller = registerDesignCanvasHandlers({documents,host,
-          decoderOptions:{resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))}},
+        const decoderOptions = {resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))}};
+        const controller = registerDesignCanvasHandlers({documents,host,decoderOptions,
           workspace:() => ${JSON.stringify(workspace)},canOpen:(id)=>id === window.webContents.id});
-        globalThis.pixsoHarness = {window,controller,host,select:file=>{filePath=file}};
+        async function decode(file, includePreview) {
+          const start = performance.now();
+          const signal = AbortSignal.timeout(PIXSO_LIMITS.timeout);
+          const input = await readPixsoBundle(file, signal);
+          let decoderPolicy;
+          const observeDecoder = (_event, contents) => {
+            contents.on("did-start-navigation", ({isMainFrame, url}) => {
+              if (!isMainFrame || !url.startsWith("design-canvas://editor/decoder.html?")) return;
+              // Read the production decoder response from the session serving this navigation.
+              decoderPolicy = contents.session.fetch(url, {signal}).then(
+                (response) => response.ok ? response.headers.get("content-security-policy") : undefined,
+                () => undefined
+              );
+            });
+          };
+          app.on("web-contents-created", observeDecoder);
+          try {
+            const decoded = await decodeCanvasInView(input, signal, decoderOptions);
+            const csp = await decoderPolicy;
+            signal.throwIfAborted();
+            const elapsedMs = Math.round(performance.now() - start);
+            let previewFormat;
+            if (decoded.preview) {
+              const image = sharp(Buffer.from(decoded.preview));
+              previewFormat = (await image.metadata()).format;
+              await image.stats();
+            }
+            return {
+              csp,
+              elapsedMs,
+              pages: decoded.pages.length,
+              roots: decoded.pages.reduce((count, page) => count + page.frames.length, 0),
+              sceneBytes: Buffer.byteLength(decoded.scene),
+              diagnostics: decoded.diagnostics.length,
+              previewFailed: decoded.diagnostics.some(({code}) => code === "pixso-preview"),
+              previewBytes: decoded.preview?.byteLength ?? 0,
+              previewFormat,
+              preview: includePreview && decoded.preview ? Array.from(decoded.preview) : undefined
+            };
+          } finally {
+            app.off("web-contents-created", observeDecoder);
+          }
+        }
+        globalThis.pixsoHarness = {window,controller,host,select:file=>{filePath=file},decode};
         await window.loadFile(${JSON.stringify(html)});
       }).catch(error=>{console.error(error);app.exit(1)});
     `
@@ -148,6 +242,22 @@ try {
     ] as const)
   const select = (file: string): Promise<void> =>
     app!.evaluate((_electron, input) => globalThis.pixsoHarness.select(input), file)
+  const decode = (file: string, includePreview = false): Promise<PixsoDecodeReport> =>
+    app!.evaluate((_electron, [path, preview]) => globalThis.pixsoHarness.decode(path, preview), [
+      file,
+      includePreview
+    ] as const)
+  function assertDecode(report: PixsoDecodeReport): void {
+    const scriptSrc = report.csp
+      ?.split(";")
+      .map((directive) => directive.trim())
+      .find((directive) => directive.startsWith("script-src "))
+    assert.deepEqual(scriptSrc?.split(/\s+/), ["script-src", "'self'", "'wasm-unsafe-eval'"])
+    assert.ok(report.pages > 0 && report.roots > 0 && report.sceneBytes > 0)
+    assert.equal(report.previewFailed, false, "font preparation and rendering completed")
+    assert.equal(report.previewFormat, "png")
+    assert.ok(report.previewBytes > 0)
+  }
   async function attach(id: string): Promise<{ sessionId: string; attachmentId: string }> {
     const status = await invoke<CanvasAvailabilityStatus>("attach", {
       sessionId: id,
@@ -193,6 +303,47 @@ try {
   })
   assert.equal(stage.pages.length, 1)
   assert.deepEqual(Object.keys(stage).sort(), ["defaultTitle", "fileName", "jobId", "pages"])
+
+  const outlined = await decode(strokedText, true)
+  assertDecode(outlined)
+  assert.ok(outlined.preview)
+  const { data: glyph, info: glyphSize } = await sharp(Buffer.from(outlined.preview))
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true })
+  const strokePixels: Array<[number, number]> = []
+  for (let y = 0; y < glyphSize.height; y++) {
+    for (let x = 0; x < glyphSize.width; x++) {
+      const offset = (y * glyphSize.width + x) * 4
+      if (
+        glyph[offset] < 80 &&
+        glyph[offset + 1] < 80 &&
+        glyph[offset + 2] > 200 &&
+        glyph[offset + 3] > 150
+      )
+        strokePixels.push([x, y])
+    }
+  }
+  const center = glyphSize.width / 2
+  assert.ok(strokePixels.length > 30, "Noto Sans SC glyph has a visible blue outline")
+  assert.ok(
+    strokePixels.every(([x, y]) => Math.abs(x - center) < 24 && y > 2 && y < glyphSize.height - 3)
+  )
+  assert.ok(
+    strokePixels.some(([x]) => Math.abs(x - center) < 3),
+    "the central stroke of 中 is outlined"
+  )
+
+  const smokePath = process.env.CMB_PIXSO_SMOKE_JSON
+  if (smokePath) {
+    const report = await decode(resolve(smokePath))
+    assertDecode(report)
+    console.log(
+      `Pixso JSON decoded in ${report.elapsedMs} ms with ${report.pages} pages, ${report.roots} roots, ` +
+        `${report.diagnostics} diagnostics and a ${report.previewBytes}-byte PNG preview`
+    )
+  }
+
   const command = { mode: "new", jobId: stage.jobId, commandId: "create" }
   const created = await invoke<CanvasDomCommitResult<DesignSessionSnapshot>>(
     "commitPixsoImport",

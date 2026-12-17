@@ -1,3 +1,4 @@
+import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
 import type { CanvasImageRef, CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
 import type { DesignBrief, DesignOutputMode } from "../../../../shared/managed-design-session"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
@@ -338,10 +339,12 @@ export interface DesignExecutionEvent {
 }
 
 export interface DesignApprovalRequest {
+  approvalThreadId?: string
   _orchestratorRequestId?: string
   _approvalTypes?: DesignApprovalDecision[]
   operation?: string
   command?: string
+  suggestedGitWorktreePath?: string
   code?: string
   filePath?: string
   reason?: string
@@ -356,6 +359,8 @@ export interface DesignApprovalRequest {
 }
 
 export interface TabState {
+  /** Captured by the main process at the point of import. */
+  requirementOrigin?: DesignRequirementOrigin
   outputMode?: DesignOutputMode
   brief?: DesignBrief
   canvas?: CanvasSessionMeta

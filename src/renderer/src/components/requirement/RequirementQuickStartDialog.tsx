@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import {
   ArrowRight,
   Check,
@@ -33,6 +33,7 @@ export type RequirementQuickStartSelection = {
   target: "conversation" | "design" | "development" | "space"
 }
 export const REQUIREMENT_QUICK_START_EVENT = "requirement:quick-start"
+export const REQUIREMENT_PERSONA_SELECT_EVENT = "requirement:select-persona"
 
 const personas: Array<{
   value: RequirementPersona
@@ -136,17 +137,40 @@ export function RequirementQuickStartDialog({
   onSelect: (selection: RequirementQuickStartSelection) => void
 }): React.JSX.Element {
   const [step, setStep] = useState<"persona" | "source">(() => initialStep())
-  const [persona, setPersona] = useState<RequirementPersona | null>(() => readStoredRequirementPersona())
-  const [skipPersonaSelection, setSkipPersonaSelection] = useState(() => readSkipRequirementPersonaSelection())
+  const manualPersonaSelectionRef = useRef(false)
+  const [persona, setPersona] = useState<RequirementPersona | null>(() =>
+    readStoredRequirementPersona()
+  )
+  const [skipPersonaSelection, setSkipPersonaSelection] = useState(() =>
+    readSkipRequirementPersonaSelection()
+  )
 
   useEffect(() => {
-    if (!open || !readSkipRequirementPersonaSelection() || readStoredRequirementPersona() !== "business") return
+    const openPersonaSelection = (): void => {
+      manualPersonaSelectionRef.current = true
+      setPersona(readStoredRequirementPersona())
+      setStep("persona")
+      onOpenChange(true)
+    }
+    window.addEventListener(REQUIREMENT_PERSONA_SELECT_EVENT, openPersonaSelection)
+    return () => window.removeEventListener(REQUIREMENT_PERSONA_SELECT_EVENT, openPersonaSelection)
+  }, [onOpenChange])
+
+  useEffect(() => {
+    if (
+      !open ||
+      manualPersonaSelectionRef.current ||
+      !readSkipRequirementPersonaSelection() ||
+      readStoredRequirementPersona() !== "business"
+    )
+      return
     onOpenChange(false)
     onSelect({ source: "text", target: "conversation" })
   }, [onOpenChange, onSelect, open])
 
   const changeOpen = (nextOpen: boolean): void => {
     if (!nextOpen) {
+      manualPersonaSelectionRef.current = false
       const storedPersona = readStoredRequirementPersona()
       setStep(
         readSkipRequirementPersonaSelection() && storedPersona && storedPersona !== "business"

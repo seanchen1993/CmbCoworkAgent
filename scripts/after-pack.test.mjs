@@ -15,13 +15,15 @@ import { dirname, join } from "node:path"
 import builder from "electron-builder"
 import afterPack from "./after-pack.js"
 import canvasManifest from "./design-canvas-manifest.cjs"
+import { makeMachO, writeBundlePlist, writeBundleRuntime } from "./test-helpers/macos.mjs"
 
 const { Arch } = builder
 
 function fixture(t, platform = "darwin") {
   const root = mkdtempSync(join(tmpdir(), "after-pack-"))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  const resources = join(root, "CMBDevClaw.app/Contents/Resources")
+  const bundle = join(root, "CMBDevClaw.app")
+  const resources = join(bundle, "Contents/Resources")
   const pty = join(resources, "app.asar.unpacked/node_modules/node-pty")
   const put = (file, contents = "fixture", mode = 0o644) => {
     mkdirSync(dirname(file), { recursive: true })
@@ -29,10 +31,19 @@ function fixture(t, platform = "darwin") {
     return file
   }
   const native = (directory, helper = true) => {
-    put(join(pty, directory, "pty.node"))
-    return helper ? put(join(pty, directory, "spawn-helper")) : null
+    const header = makeMachO({
+      arch: directory.endsWith("darwin-x64") ? "x64" : "arm64",
+      version: "11.0"
+    })
+    put(join(pty, directory, "pty.node"), header)
+    return helper ? put(join(pty, directory, "spawn-helper"), header) : null
   }
-  const rg = put(join(resources, "bin/darwin/rg"))
+  if (platform === "darwin") {
+    writeBundlePlist(t, bundle)
+    writeBundleRuntime(bundle)
+    put(join(bundle, "Contents/MacOS/CMBDevClaw"), makeMachO(), 0o755)
+  }
+  const rg = put(join(resources, "bin/darwin/rg"), platform === "darwin" ? makeMachO() : "fixture")
   const canvas = join(platform === "darwin" ? resources : join(root, "resources"), "design-canvas")
   const wasm = "assets/canvaskit-test.wasm"
   const files = Object.entries({

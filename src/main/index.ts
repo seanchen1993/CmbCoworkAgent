@@ -1239,8 +1239,9 @@ if (browserNativeMessagingHostLaunch) {
         pathToFileURL(join(__dirname, "../renderer/index.html")).href
     )
     const getChatWindow = () => trustedChatDocumentWindow(mainWindow, chatDocumentUrl)
-    let designCapabilities: DesignCapabilityService | undefined
-    registerAgentHandlers(ipcMain, getChatWindow, () => designCapabilities)
+    const designServices: { capabilities?: DesignCapabilityService } = {}
+    const getDesignCapabilities = () => designServices.capabilities
+    registerAgentHandlers(ipcMain, getChatWindow, getDesignCapabilities)
     // A locally built desktop can load the bundled file without a dev server.
     const bundledRendererUrl = pathToFileURL(join(__dirname, "../renderer/index.html")).href
     const configuredRenderer = isDev && process.env["ELECTRON_RENDERER_URL"]
@@ -1256,7 +1257,7 @@ if (browserNativeMessagingHostLaunch) {
     const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
       trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
     registerWorkflowHandlers(ipcMain, canReadThreadHistory)
-    const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities, canReadThreadHistory, getChatWindow)
+    const deleteThread = registerThreadHandlers(ipcMain, getDesignCapabilities, canReadThreadHistory, getChatWindow)
     registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
     registerThreadSearchHandlers(ipcMain)
     registerTurnFileHandlers(
@@ -1268,7 +1269,7 @@ if (browserNativeMessagingHostLaunch) {
       trustedTaskRenderer
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
-    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, () => designCapabilities)
+    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, getDesignCapabilities)
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
     registerDesignAssetProtocol()
@@ -1291,9 +1292,12 @@ if (browserNativeMessagingHostLaunch) {
     registerRoutingHandlers(ipcMain)
     registerDashboardHandlers(ipcMain, getChatWindow)
     const design = registerDesignHandlers((window) => window === mainWindow, getChatWindow)
-    designCapabilities = design.capabilities
+    designServices.capabilities = design.capabilities
     shutdownDesignCanvas = design.shutdownCanvas
-    registerRequirementHandlers(ipcMain, getChatWindow)
+    registerRequirementHandlers(ipcMain, getChatWindow, {
+      read: design.readRequirementDesignPage,
+      inspect: design.inspectRequirementDesignPage
+    })
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)
     registerNotificationHandlers(ipcMain)
@@ -1326,7 +1330,7 @@ if (browserNativeMessagingHostLaunch) {
     registerManagedLinkHandlers(ipcMain)
     registerPetHandlers(ipcMain)
     registerUserInputHandlers(ipcMain)
-    registerBuiltinRobotHandlers(ipcMain)
+    registerBuiltinRobotHandlers(ipcMain, trustedTaskRenderer)
     browserService = registerBuiltinBrowserIpc(ipcMain, () => mainWindow, browserCdpPort)
 
     ipcMain.on(APP_ATTENTION_CHANNEL, (event, payload: unknown) => {

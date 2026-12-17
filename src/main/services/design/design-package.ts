@@ -1,3 +1,5 @@
+import type { DesignImportBaselineRef } from "../../../shared/requirement-design-source"
+import { readRequirementBaseline } from "./requirement-baseline"
 import { defaultImportTitle } from "../../../shared/design-title"
 import fs from "node:fs"
 import fsp from "node:fs/promises"
@@ -243,7 +245,7 @@ export async function prepareDesignPackageFiles(sourcePath: string, filesDir: st
   signal?.throwIfAborted()
   const pages = rankTemplateEntryPages(prepared.files)
   if (!pages.length) throw new Error("压缩包或文件中未找到 HTML 入口页面")
-  return { ...prepared, pages, defaultEntryPath: isZip ? pages[0] : path.basename(sourcePath) }
+  return { ...prepared, sourceKind: isZip ? "zip" as const : "html" as const, pages, defaultEntryPath: isZip ? pages[0] : path.basename(sourcePath) }
 }
 
 export function assertDesignPackagePath(root: string, target: string, allowMissing = false): void {
@@ -653,6 +655,7 @@ export class DesignPackageService {
     newWorkspacePath: string
     artifactPackage?: DesignArtifactPackageRef | null
     artifactPath?: string | null
+    requirementBaseline?: DesignImportBaselineRef
   }): Promise<{
     newArtifactPath: string | null
     commitCleanup: () => Promise<void>
@@ -714,6 +717,7 @@ export class DesignPackageService {
         )
         rollbacks.push(() => removeDirectoryWithRetry(tempMainDir))
         await fsp.cp(oldMainDir, tempMainDir, { recursive: true })
+        if (input.requirementBaseline) await readRequirementBaseline(tempMainDir, input.requirementBaseline)
 
         if (fs.existsSync(newMainDir)) {
           const backupDir = path.join(
@@ -768,6 +772,8 @@ export class DesignPackageService {
         }
       }
 
+      if (input.requirementBaseline && !fs.existsSync(oldMainDir))
+        throw new Error("无法找到需迁移的设计基线")
       const oldCtxDir = path.join(oldRoot, safeCtx)
       const newCtxDir = path.join(newMeta.artifactsRoot, safeCtx)
       if (fs.existsSync(oldCtxDir) && fs.statSync(oldCtxDir).isDirectory()) {

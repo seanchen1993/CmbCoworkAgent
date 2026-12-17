@@ -3,9 +3,11 @@ import { ArrowUpRight, BookOpen, Check, ChevronDown, Search, Sparkles } from "lu
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { useRequirementStore } from "./requirement-store"
-import { REQUIREMENT_QUICK_START_EVENT } from "./RequirementQuickStartDialog"
 import {
-  getRequirementPersonaWelcome,
+  REQUIREMENT_PERSONA_SELECT_EVENT,
+  REQUIREMENT_QUICK_START_EVENT
+} from "./RequirementQuickStartDialog"
+import {
   readStoredRequirementPersona,
   REQUIREMENT_PERSONA_CHANGED_EVENT
 } from "./requirement-persona"
@@ -25,13 +27,11 @@ export function ProductModeNavigation({
   const setListSystemFilterId = useRequirementStore((state) => state.setListSystemFilterId)
   const [systemSelectOpen, setSystemSelectOpen] = useState(false)
   const [systemQuery, setSystemQuery] = useState("")
-  const [personaWelcome, setPersonaWelcome] = useState(() =>
-    getRequirementPersonaWelcome(readStoredRequirementPersona())
-  )
+  const [persona, setPersona] = useState(readStoredRequirementPersona)
 
   useEffect(() => {
     const updateWelcome = (): void => {
-      setPersonaWelcome(getRequirementPersonaWelcome(readStoredRequirementPersona()))
+      setPersona(readStoredRequirementPersona())
     }
     window.addEventListener(REQUIREMENT_PERSONA_CHANGED_EVENT, updateWelcome)
     return () => window.removeEventListener(REQUIREMENT_PERSONA_CHANGED_EVENT, updateWelcome)
@@ -152,8 +152,23 @@ export function ProductModeNavigation({
       )}
       {activeTab === "requirements" ? (
         <div className="ml-auto flex items-center gap-3">
-          {personaWelcome ? (
-            <span className="text-xs font-medium text-muted-foreground">{personaWelcome}</span>
+          {persona ? (
+            <span className="text-xs font-medium text-muted-foreground">
+              欢迎你，
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new Event(REQUIREMENT_PERSONA_SELECT_EVENT))}
+                className="font-semibold text-primary underline underline-offset-2 hover:text-primary/80 focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label="切换角色"
+              >
+                {persona === "development"
+                  ? "developer"
+                  : persona === "design"
+                    ? "UI设计师"
+                    : "业务老师"}
+              </button>
+              ～
+            </span>
           ) : null}
           <Button
             type="button"

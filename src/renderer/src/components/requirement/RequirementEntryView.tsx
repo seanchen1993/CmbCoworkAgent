@@ -1,3 +1,4 @@
+import type { RequirementConversationIntent } from "@/lib/requirement-product-store"
 import type { RequirementDomainSelection } from "@/api/leanstar-requirements"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
@@ -14,7 +15,10 @@ import {
 } from "./RequirementQuickStartPreparationDialog"
 import { RequirementConversationView } from "./RequirementConversationView"
 import { RequirementHistoryView } from "./RequirementHistoryView"
-import { REQUIREMENT_SPACE_STATUS_LABELS } from "./requirement-space-status-labels"
+import {
+  REQUIREMENT_SPACE_STATUS_GROUPS,
+  REQUIREMENT_SPACE_STATUS_LABELS
+} from "./requirement-space-status-labels"
 import {
   remoteFeatureRelationId,
   type RemoteFeature,
@@ -41,6 +45,7 @@ import {
 import { useAppStore } from "@/lib/store"
 import {
   getRequirementSettings,
+  updateRequirementSettings,
   setRequirementNavigation,
   removeRequirementRelations,
   linkRemoteFeatureToRequirement,
@@ -228,6 +233,9 @@ export function RequirementEntryView({
     null
   )
   const openRequirementRequestRef = useRef(0)
+  const [draftPrefill, setDraftPrefill] = useState<{ threadId: string; prompt: string } | null>(null)
+  const consumeDraftPrefill = useCallback(() => setDraftPrefill(null), [])
+  const ensuringThread = useRef(new Map<string, Promise<{ requirement: RequirementRecord; threadId: string }>>())
   const [autoGeneratePrd, setAutoGeneratePrd] = useState(false)
   const [decideWithoutQuestions, setDecideWithoutQuestions] = useState(false)
   const [requirements, setRequirements] = useState<RequirementRecord[]>([])
@@ -309,7 +317,6 @@ export function RequirementEntryView({
     source: "file" | "link"
     target: "design" | "development"
   } | null>(null)
-  const selectedSystemId = useRequirementStore((state) => state.selectedSystemId)
   const setSelectedSystemId = useRequirementStore((state) => state.setSelectedSystemId)
   const setSystemList = useRequirementStore((state) => state.setSystemList)
   const draftSystem = useRequirementStore(() => getSelectedRequirementSystem(draftSystemId))
@@ -345,10 +352,18 @@ export function RequirementEntryView({
       systemsPromise
     ])
     // 逐项容错：某条数据异常时跳过，避免整列加载失败
+    const domainHistory = getRequirementSettings().domainHistory ?? []
     const validRequirements = Array.isArray(persistedRequirements)
       ? persistedRequirements.flatMap((item) => {
           try {
-            return [fromPersistedRequirement(item, getRequirementSystemName(item.systemId))]
+            const savedDomain = domainHistory.find(
+              (entry) => entry.epicRequirementCode === item.epicRequirementCode &&
+                (entry.domain.id === item.systemId || entry.domain.type === "IT_GROUP" || entry.domain.type === "TROOP")
+            )
+            const systemName = item.epicRequirementCode
+              ? item.epicRequirementTitle || savedDomain?.epicRequirementTitle || item.epicRequirementCode
+              : getRequirementSystemName(item.systemId)
+            return [fromPersistedRequirement(item, systemName)]
           } catch (error) {
             console.error("解析需求项失败，已跳过", item?.reqId, error)
             return []
@@ -374,61 +389,6 @@ export function RequirementEntryView({
       .finally(() => setUserInfoLoaded(true))
   }, [])
 
-  useEffect(() => {
-    let cancelled = false
-    void loadRequirements()
-      .then((nextRequirements) => {
-        if (cancelled) return
-        setRequirements(nextRequirements)
-        const navigation = useRequirementProductStore.getState().navigation
-        if (navigation?.target === "remote") setSourceFilter("local")
-        const returnRequirementId =
-          navigation?.target === "requirement" ? navigation.requirementId : null
-        const returningToSpaceRequirement = returnRequirementId?.startsWith("space:") ?? false
-        if (returnRequirementId) {
-          setRequirementListSelection((current) =>
-            returningToSpaceRequirement
-              ? { ...current, spaceId: returnRequirementId }
-              : { ...current, localId: returnRequirementId }
-          )
-        }
-        if (returningToSpaceRequirement) setSourceFilter("space")
-        else setRequirementNavigation(null)
-        const initialRequirement =
-          returnRequirementId && !returningToSpaceRequirement
-            ? (nextRequirements.find((item) => item.id === returnRequirementId) ?? null)
-            : null
-        if (returnRequirementId && !returningToSpaceRequirement && !initialRequirement) {
-          toast.error("未找到关联的需求会话")
-        }
-        if (initialRequirement) {
-          setSelectedRequirement(initialRequirement)
-          const threadId = getRequirementThreadIds(initialRequirement)[0] ?? null
-          setSelectedRequirementThreadId(threadId)
-          if (threadId) void selectThread(threadId, { preserveView: true })
-          setScreen("conversation")
-        }
-        if (
-          !returnRequirementId &&
-          shouldAutoOpenRequirementQuickStart(
-            nextRequirements.length,
-            readStoredRequirementPersona()
-          )
-        ) {
-          setQuickStartDialogOpen(true)
-        }
-        setRequirementsLoaded(true)
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          toast.error(error instanceof Error ? error.message : "加载需求历史失败")
-          setRequirementsLoaded(true)
-        }
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [loadRequirements, selectThread])
 
   useEffect(() => {
     if (sourceFilter !== "space") requirementSpaceLoadedRef.current = false
@@ -516,7 +476,9 @@ export function RequirementEntryView({
         requirementSpacePage + 1,
         requirementSpacePageSize,
         mineOnly ? currentUserId : requirementSpaceKeywords,
-        requirementSpaceStatus ? [requirementSpaceStatus] : []
+        REQUIREMENT_SPACE_STATUS_GROUPS.find(
+          (group) => group.value === requirementSpaceStatus
+        )?.statuses.slice() ?? []
       )
       .then((page) => {
         if (cancelled) return []
@@ -581,19 +543,18 @@ export function RequirementEntryView({
 
   const startNewRequirement = (source: UploadSource = "file"): void => {
     setNewRequirementSource(source)
-    const selected = getSelectedRequirementSystem(selectedSystemId)
-    const domainSelection =
-      selected?.category === "数字产品"
-        ? getRequirementSettings().domainHistory?.find((item) => item.domain.id === selected.id)
-        : undefined
+    const { selectedSystemId, systemList } = useRequirementStore.getState()
+    const selectedSystem = systemList.find((system) => system.id === selectedSystemId)
+    const settings = getRequirementSettings()
+    const lastSelection = settings.lastSelectedDomainSelection
+    const domainSelection = selectedSystemId === settings.selectedSystemId
+      ? lastSelection
+      : undefined
+    const needsSystemSelection = !selectedSystem
+    setDraftSystemId(selectedSystem?.id ?? null)
     setDraftDomainSelection(domainSelection)
-    if (selected && (selected.category !== "数字产品" || domainSelection)) {
-      setDraftSystemId(selected.id)
-      setRequirementDialogOpen(true)
-      return
-    }
-    setDraftSystemId(null)
-    setSystemDialogOpen(true)
+    setSystemDialogOpen(needsSystemSelection)
+    setRequirementDialogOpen(!needsSystemSelection)
   }
 
   const createRemoteRequirement = async (feature: RemoteFeature): Promise<void> => {
@@ -883,44 +844,62 @@ export function RequirementEntryView({
     []
   )
 
-  const ensureRequirementThread = async (
-    requirement: RequirementRecord
-  ): Promise<{ requirement: RequirementRecord; threadId: string }> => {
-    await ensureRequirementSessionCapabilities()
-    const threadIds = getRequirementConversationThreadIds(requirement)
-    if (threadIds[0]) return { requirement, threadId: threadIds[0] }
-
-    const thread = await createThread(
-      {
-        title: `PRD 沟通 · ${requirement.title}`,
-        requirementId: requirement.id,
-        allowedSkillNames: requirement.allowedSkillNames,
-        requirementTitle: requirement.title,
-        requirementSystem: requirement.system,
-        requirementSourceType: requirement.sourceType,
-        requirementSourceName: requirement.sourceName,
-        ...(requirement.requirementPath ? { workspacePath: requirement.requirementPath } : {})
-      },
-      { preserveView: true }
-    )
-    const result = await window.api.requirements.attachThread({
-      reqId: requirement.id,
-      threadId: thread.thread_id
-    })
-    if (!result.success || !result.requirement) {
-      throw new Error(result.error || "保存需求会话失败")
-    }
-    const systemName =
-      getSelectedRequirementSystem(requirement.systemId)?.name ?? requirement.system
-    return {
-      requirement: fromPersistedRequirement(result.requirement, systemName),
-      threadId: thread.thread_id
-    }
-  }
-
-  const openRequirement = async (
+  const ensureRequirementThread = useCallback(async (
     requirement: RequirementRecord,
-    threadId?: string
+    bindDesignGenerationId?: string
+  ): Promise<{ requirement: RequirementRecord; threadId: string }> => {
+    const pending = requirement.designSource?.pendingGeneration
+    const threadIds = getRequirementConversationThreadIds(requirement)
+    if (bindDesignGenerationId && pending?.generationId !== bindDesignGenerationId) {
+      throw new Error("需求生成轮次已更新，请重新打开需求")
+    }
+    if (pending?.threadId && threadIds.includes(pending.threadId)) {
+      return { requirement, threadId: pending.threadId }
+    }
+    if (!pending && threadIds[0]) return { requirement, threadId: threadIds[0] }
+
+    const key = `${requirement.id}:${pending?.generationId ?? ""}`
+    const existing = ensuringThread.current.get(key)
+    if (existing) return existing
+    const operation = (async () => {
+      await ensureRequirementSessionCapabilities()
+      const thread = await createThread(
+        {
+          title: `PRD 沟通 · ${requirement.title}`,
+          requirementId: requirement.id,
+          allowedSkillNames: requirement.allowedSkillNames,
+          requirementTitle: requirement.title,
+          requirementSystem: requirement.system,
+          requirementSourceType: requirement.sourceType,
+          requirementSourceName: requirement.sourceName,
+          ...(requirement.requirementPath ? { workspacePath: requirement.requirementPath } : {})
+        },
+        { preserveView: true }
+      )
+      const result = await window.api.requirements.attachThread({
+        reqId: requirement.id,
+        threadId: thread.thread_id,
+        ...(pending && { bindDesignGenerationId: pending.generationId })
+      })
+      if (!result.success || !result.requirement) {
+        await useAppStore.getState().deleteThread(thread.thread_id).catch(console.warn)
+        throw new Error(result.error || "保存需求会话失败")
+      }
+      const systemName = requirement.system
+      return { requirement: fromPersistedRequirement(result.requirement, systemName), threadId: thread.thread_id }
+    })()
+    ensuringThread.current.set(key, operation)
+    try {
+      return await operation
+    } finally {
+      ensuringThread.current.delete(key)
+    }
+  }, [createThread])
+
+  const openRequirement = useCallback(async (
+    requirement: RequirementRecord,
+    threadId?: string,
+    intent?: RequirementConversationIntent
   ): Promise<void> => {
     const requestId = ++openRequirementRequestRef.current
     if (requirement.readOnly) {
@@ -930,21 +909,25 @@ export function RequirementEntryView({
       }
       setSelectedRequirement(requirement)
       setSelectedRequirementThreadId(null)
+      setDraftPrefill(null)
       setScreen("space-detail")
       return
     }
     try {
-      const ensured = threadId
+      const useSelectedThread = threadId && !intent?.bindDesignGenerationId &&
+        getRequirementConversationThreadIds(requirement).includes(threadId)
+      const ensured = useSelectedThread
         ? { requirement, threadId }
-        : await ensureRequirementThread(requirement)
+        : await ensureRequirementThread(requirement, intent?.bindDesignGenerationId)
       if (requestId !== openRequirementRequestRef.current) return
       const nextRequirement = ensured.requirement
       const nextThreadId = ensured.threadId
-      if (nextThreadId) await selectThread(nextThreadId, { preserveView: true })
+      await selectThread(nextThreadId, { preserveView: true })
       if (requestId !== openRequirementRequestRef.current) return
       replaceRequirement(nextRequirement)
       setSelectedRequirement(nextRequirement)
       setSelectedRequirementThreadId(nextThreadId)
+      setDraftPrefill(intent?.draftPrompt ? { threadId: nextThreadId, prompt: intent.draftPrompt } : null)
       setAutoGeneratePrd(false)
       setScreen("conversation")
     } catch (error) {
@@ -952,7 +935,62 @@ export function RequirementEntryView({
         toast.error(error instanceof Error ? error.message : "打开需求会话失败")
       }
     }
-  }
+  }, [ensureRequirementThread, replaceRequirement, selectThread])
+
+  useEffect(() => {
+    let cancelled = false
+    void loadRequirements()
+      .then((nextRequirements) => {
+        if (cancelled) return
+        setRequirements(nextRequirements)
+        const navigation = useRequirementProductStore.getState().navigation
+        if (navigation?.target === "remote") setSourceFilter("local")
+        const returnRequirementId =
+          navigation?.target === "requirement" ? navigation.requirementId : null
+        const returningToSpaceRequirement = returnRequirementId?.startsWith("space:") ?? false
+        if (returnRequirementId) {
+          setRequirementListSelection((current) =>
+            returningToSpaceRequirement
+              ? { ...current, spaceId: returnRequirementId }
+              : { ...current, localId: returnRequirementId }
+          )
+        }
+        if (returningToSpaceRequirement) setSourceFilter("space")
+        else setRequirementNavigation(null)
+        const initialRequirement =
+          returnRequirementId && !returningToSpaceRequirement
+            ? (nextRequirements.find((item) => item.id === returnRequirementId) ?? null)
+            : null
+        if (returnRequirementId && !returningToSpaceRequirement && !initialRequirement) {
+          toast.error("未找到关联的需求会话")
+        }
+        if (initialRequirement) {
+          setSourceFilter("local")
+          const target = navigation?.target === "requirement" ? navigation : undefined
+          void openRequirement(initialRequirement, target?.threadId, target)
+        }
+        if (
+          !returnRequirementId &&
+          shouldAutoOpenRequirementQuickStart(
+            nextRequirements.length,
+            readStoredRequirementPersona()
+          )
+        ) {
+          setQuickStartDialogOpen(true)
+        }
+        setRequirementsLoaded(true)
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          toast.error(error instanceof Error ? error.message : "加载需求历史失败")
+          setRequirementsLoaded(true)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [loadRequirements, openRequirement, setSourceFilter])
+
 
   const designSpaceRequirement = useCallback(
     async (requirement: RequirementRecord, suppliedContent?: string): Promise<void> => {
@@ -1115,13 +1153,6 @@ export function RequirementEntryView({
   ): Promise<void> => {
     if (systemChangeSavingRef.current) return
     if (systemId === requirement.systemId && !domainSelection) {
-      const systemName = getRequirementSystemName(systemId)
-      setRequirements((current) =>
-        current.map((item) => (item.systemId === systemId ? { ...item, system: systemName } : item))
-      )
-      setSelectedRequirement((current) =>
-        current?.systemId === systemId ? { ...current, system: systemName } : current
-      )
       setSystemChangeTarget(null)
       return
     }
@@ -1129,7 +1160,7 @@ export function RequirementEntryView({
     try {
       const system = getSelectedRequirementSystem(systemId)
       if (!system) throw new Error("选择的系统不存在")
-      const systemName = getRequirementSystemName(systemId)
+      const systemName = domainSelection?.epicRequirementTitle || domainSelection?.epicRequirementCode || getRequirementSystemName(systemId)
       const result = await window.api.requirements.updateSystem({
         reqId: requirement.id,
         systemId,
@@ -1264,6 +1295,8 @@ export function RequirementEntryView({
           onDeleteRequirement={deleteRequirement}
           onBack={() => setScreen("history")}
           onNew={() => startNewRequirement()}
+          draftPrefill={draftPrefill}
+          onConsumeDraftPrefill={consumeDraftPrefill}
           autoGeneratePrd={autoGeneratePrd}
           decideWithoutQuestions={decideWithoutQuestions}
         />
@@ -1342,6 +1375,10 @@ export function RequirementEntryView({
           onConfirm={(systemId, domainSelection) => {
             setDraftDomainSelection(domainSelection)
             setSelectedSystemId(systemId)
+            updateRequirementSettings((current) => ({
+              ...current,
+              lastSelectedDomainSelection: domainSelection
+            }))
             setDraftSystemId(systemId)
             setSystemDialogOpen(false)
             setRequirementDialogOpen(true)

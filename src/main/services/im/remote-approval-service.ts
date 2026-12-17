@@ -1,3 +1,4 @@
+import { getDesignApprovalOwner, readDesignConversation } from "../design/conversation-execution"
 import { botInteractionRoutes } from "./bot-interaction-route"
 import { randomBytes } from "node:crypto"
 import { existsSync, realpathSync, statSync } from "node:fs"
@@ -47,6 +48,7 @@ interface RemoteApprovalRoute {
   principalId: string
   conversationKey: string
   threadId: string
+  subjectKind?: "design"
   workspacePath: string
   prefix: string
   botEventId?: string
@@ -458,6 +460,7 @@ export class ImRemoteApprovalService {
         requestId: pendingCode.requestId,
         toolCallId: pendingCode.toolCallId,
         threadId: pendingCode.route.threadId,
+        subjectKind: pendingCode.route.subjectKind,
         principalId: input.principalId,
         conversationKey: input.conversationKey,
         operation: pendingCode.operation,
@@ -585,7 +588,7 @@ export class ImRemoteApprovalService {
   private async handlePending(registration: Readonly<ApprovalBrokerRegistration>): Promise<void> {
     const settings = this.dependencies.getSettings()
     if (!settings.enabled || !settings.remoteApprovalEnabled) return
-    const route = this.resolveRoute(registration.threadId)
+    const route = this.resolveRoute(registration.threadId, registration.runtimeThreadId)
     if (!route) return
     const presentation = presentationFor(registration.request, route.workspacePath)
     let code: RemoteApprovalCode | null = null
@@ -822,7 +825,26 @@ export class ImRemoteApprovalService {
     this.drainReplies()
   }
 
-  private resolveRoute(threadId: string): RemoteApprovalRoute | null {
+  private resolveRoute(threadId: string, runtimeThreadId = threadId): RemoteApprovalRoute | null {
+    const owner = getDesignApprovalOwner(runtimeThreadId)
+    if (owner) {
+      const session = readDesignConversation(owner.id)
+      const grant = this.dependencies.access.getThreadGrant(owner.id, "design")
+      if (!session || grant?.state !== "active" || grant.workspaceRevision !== session.workspaceRevision) return null
+      const conversation = this.dependencies.conversations.getConversation(grant.conversationKey)
+      if (conversation?.state !== "active" || conversation.principalId !== grant.principalId) return null
+      return {
+        principalId: grant.principalId, conversationKey: grant.conversationKey,
+        threadId: owner.id, subjectKind: "design",
+        workspacePath: session.workspacePath, prefix: imThreadReplyPrefix(session.title),
+        isCurrent: () => {
+          const latest = this.dependencies.access.getThreadGrant(owner.id, "design")
+          return latest?.state === "active" && latest.grantId === grant.grantId &&
+            latest.grantVersion === grant.grantVersion &&
+            readDesignConversation(owner.id)?.workspaceRevision === session.workspaceRevision
+        }
+      }
+    }
     const bot = botInteractionRoutes.get(threadId)
     const thread = this.dependencies.getThread(bot?.threadId ?? threadId)
     if (!thread) return null
