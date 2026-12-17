@@ -22,6 +22,7 @@ import {
   shiftStreamPanelMessageWindowEnd
 } from "@/lib/stream-panel-message-window"
 import { createWorkflowAgentMessageProjector } from "@/lib/workflow-agent-message-projection"
+import { workflowResultIsString } from "@/lib/workflow-run-view"
 import { useAgentStreamPresentation } from "./useAgentStreamPresentation"
 import { isCompactToolDisplayEnabled, useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { openBtw, useBtwChat, useDesktopBtwViewport } from "@/lib/btw-chat"
@@ -502,10 +503,11 @@ function WorkflowAgentToolStreamPanel({
     liveRun.runId === workflowAgentFocusView?.runId && liveRun.startedAtMs !== expectedStart
   const isFocusedRunLive =
     !!liveRun && !!workflowAgentFocusView && liveRun.runId === workflowAgentFocusView.runId && !differentAttempt
-  const agentView = useMemo(() => {
+  const liveAgent = useMemo(() => {
     if (!isFocusedRunLive || !liveRun || !workflowAgentFocusView) return undefined
     return liveRun.agents.find((agent) => agent.agentIndex === workflowAgentFocusView.agentIndex)
   }, [isFocusedRunLive, liveRun, workflowAgentFocusView])
+  const agentView = liveAgent ?? (compact && !differentAttempt ? workflowAgentFocusView?.finished?.current : undefined)
   const visibleStatus = agentView?.status ?? workflowAgentFocusView?.status
   // The running UI (waiting note + rainbow-spinner) is gated on the focused run being
   // the current, still-running run — never on the frozen click-time status alone, so a
@@ -772,6 +774,8 @@ function WorkflowAgentToolStreamPanel({
   }, [compact, status, agentDurationMs, messageWindow.start, isTailWindow, fullMessages])
   const { compactBubbles, compactProjection, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
     compact, messages, scope: messageWindowFocusKey, threadId: focusThreadId ?? "", workspacePath,
+    resultIsString: compact && (agentView ? workflowResultIsString(agentView) : workflowAgentFocusView?.resultIsString),
+    isCompleted: status === "completed" || isCached, nextMessageRole: fullMessages[messageWindow.end]?.role,
     isRunning, isTailWindow, durationMs: compactDurationMs, openAgentFile, toolResultMessages
   })
 

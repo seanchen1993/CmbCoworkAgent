@@ -15,6 +15,7 @@ export interface OverlayDrawerProps {
   open: boolean
   title: string
   ariaLabel?: string
+  nonModal?: boolean
   onClose: () => void
   children: ReactNode
   defaultWidth?: number | `${number}%`
@@ -33,6 +34,7 @@ export function OverlayDrawer({
   open,
   title,
   ariaLabel,
+  nonModal = false,
   onClose,
   children,
   defaultWidth = DEFAULT_DRAWER_WIDTH,
@@ -165,7 +167,7 @@ export function OverlayDrawer({
       data-thread-preview-split={open && previewSidebarWidth !== undefined ? "" : undefined}
       data-side-chat-drawer={matchesSideChat ? "" : undefined}
       style={previewSidebarWidth === undefined ? undefined : getThreadPreviewWidthStyle(previewSidebarWidth, previewRatio)}
-      role="dialog"
+      role={nonModal ? "region" : "dialog"}
       aria-label={ariaLabel ?? title}
       aria-hidden={!open}
       inert={!open}

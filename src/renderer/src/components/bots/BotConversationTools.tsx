@@ -1,12 +1,12 @@
 import { isBotContinuationReceipt } from "../../../../shared/bots/turn-feedback"
 import { botGroupReceipt } from "@/lib/bot-group-receipt"
-import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
+import { AttachmentReceipt, MessageImageGallery } from "@/components/chat/MessageImageGallery"
 import { BotHistorySources } from "./BotHistorySources"
 import { BotWorkInstruction } from "./BotWorkInstruction"
 import { toast } from "sonner"
 import { parseBotWorkAttachmentHref, parseBotWorkHistoryHref, parseBotWorkHref } from "../../../../shared/bots/work-history"
 import { parseBotThreadHistoryHref } from "../../../../shared/bots/thread-history"
-import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
+import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 import { isThreadDeletionPending, isThreadRetired, useAppStore } from "@/lib/store"
 import {
   ensureBotWorkThreadSummary,
@@ -52,8 +52,9 @@ import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { botBrowserHelpHistory } from "@/lib/bot-browser-help-history"
 import { BotDeliveredFile, BotDeliveredFiles } from "./BotDeliveredFile"
 import { BotFileDeliveryPreview } from "./BotMessageFilePreview"
-import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
-import { botGroupBrowserScope } from "../../../../shared/bots/contracts"
+import { acceptPanelRequest } from "@/lib/document-preview-panel"
+import { reservePreviewIntent, type OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
+import { botGroupBrowserScope, usesBotAttachmentLayout } from "../../../../shared/bots/contracts"
 import { botImBrowserScope } from "../../../../shared/bots/im-channel"
 import { visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import { botProfileEvent } from "@/lib/bot-profile-event"
@@ -65,11 +66,11 @@ import {
   type BotQuestionHistory as QuestionHistory
 } from "@/lib/bot-question-history"
 import { BotQuestionHistory } from "./BotQuestionHistory"
-import { parseBotMessageReply } from "../../../../shared/bots/message-reply"
+import { botAttachmentReceiptStatus, parseBotMessageReply } from "../../../../shared/bots/message-reply"
 import { botDeliveredFileReferences } from "@/lib/bot-delivered-file-references"
 import { useBotViewStore } from "./view-store"
 import { BotActivity } from "./BotActivity"
-import { botConversationState } from "@/lib/bot-task-view"
+import { botAttachmentProgress, botConversationState } from "@/lib/bot-task-view"
 import { botActiveTaskCreatedAt } from "@/lib/bot-avatar-mood"
 import { projectPrivateBotMentions } from "@/lib/bot-private-mentions"
 import type { BotGroupTarget } from "../../../../shared/bots/im-channel"
@@ -135,6 +136,9 @@ export function BotConversationTools({
     Boolean(state.hosts[client.hostId]?.showExecutionDetails)
   )
   const showExecutionDetails = executionDetails ?? savedExecutionDetails
+  const attachmentProgress = !groupId && !imConversationId
+    ? botAttachmentProgress(tasks.find(task => task.threadId === threadId && task.state === "running"))
+    : undefined
   // The window identity is stable during streamed token updates; source lookups need no per-token work.
   const windowKey = useThreadStateSelector(
     threadId,
@@ -148,6 +152,12 @@ export function BotConversationTools({
     return body && BOT_ROUTINE_SILENT.startsWith(body) ? last.id : ""
   })
   const [origins, setOrigins] = useState<BotMessageOrigin[]>([])
+  // A completed router can leave the recent task window while its worker is still delivering.
+  const pendingReceiptRevision = useMemo(() => {
+    const live = new Set(tasks.map(task => task.id))
+    return origins.some(origin => origin.attachmentDeliveryStatus === "pending" && !live.has(origin.id))
+      ? workRevision : undefined
+  }, [origins, tasks, workRevision])
   const originWindow = JSON.stringify([client.hostId, botId, groupId, threadId, windowKey])
   const [loadedOriginWindow, setLoadedOriginWindow] = useState<string | null>(null)
   const [originRetry, setOriginRetry] = useState(0)
@@ -187,7 +197,7 @@ export function BotConversationTools({
     return () => {
       disposed = true
     }
-  }, [client, botId, groupId, threadId, windowKey, context, originWindow, originRetry])
+  }, [client, botId, groupId, threadId, windowKey, context, originWindow, originRetry, pendingReceiptRevision])
   const taskByMessage = useMemo(() => mergeBotMessageOrigins(origins, tasks), [tasks, origins])
   const workTitleScope = JSON.stringify([client.hostId, botId, threadId])
   const [workTitleState, setWorkTitleState] = useState<{ scope: string; titles: Map<string, string> }>()
@@ -223,9 +233,9 @@ export function BotConversationTools({
             },
             quoteFor: (message: Message) => {
               const origin = taskByMessage.get(message.id)?.origin
-              if (origin?.kind !== "user" || !origin.replyTo || typeof message.content !== "string")
-                return undefined
-              const parsed = parseBotMessageReply(message.content)
+              const text = attachmentDisplayText(message.content) ?? message.content
+              if (origin?.kind !== "user" || !origin.replyTo || typeof text !== "string") return undefined
+              const parsed = parseBotMessageReply(text)
               return parsed?.reply.id === origin.replyTo.id &&
                 parsed.reply.ordinal === origin.replyTo.ordinal &&
                 parsed.reply.role === origin.replyTo.role
@@ -235,25 +245,29 @@ export function BotConversationTools({
           },
     [client, botId, groupId, taskByMessage, loadedOriginWindow, originWindow]
   )
-  const presentUserImages = useCallback((message: Message) => {
-    const read = client.readAttachmentImages
+  const presentUserImages = useCallback((message: Message, names?: string[], infoPositions?: number[]) => {
+    const read = client.previewFigures
     if (!read || !threadId || groupId || imConversationId) return null
-    const origin = taskByMessage.get(message.id)?.origin
-    if (origin?.kind !== "user" || origin.imageAdmission === "withdrawn") return null
-    // Older send receipts carry all selected IDs. The reader returns [] for text-only files.
-    const ids = origin.visualInputFileIds ?? origin.inputFileIds
-    return ids?.map(id => {
-      const key = JSON.stringify([client.hostId, botId, desktopWorkId, threadId, message.id, id])
-      return <MessageImageGallery key={key} sourceKey={key}
-        read={() => read.call(client, botId, id, undefined, desktopWorkId, message.id)} />
-    })
+    const task = taskByMessage.get(message.id)
+    if (task?.origin.kind !== "user" || task.origin.imageAdmission === "withdrawn") return null
+    const origin = task.origin
+    const ids = origin.visualInputFileIds?.length ? origin.visualInputFileIds : origin.inputFileIds
+    if (!ids?.length) return null
+    const key = JSON.stringify([client.hostId, botId, desktopWorkId, threadId, message.id, ids])
+    return {
+      receipt: origin.attachmentDelivery && <AttachmentReceipt scope={origin.attachmentDelivery}
+        status={task.attachmentDeliveryStatus ?? botAttachmentReceiptStatus(origin, task.state)} />,
+      gallery: <MessageImageGallery names={names} infoPositions={infoPositions} key={key} sourceKey={key}
+        readDocument={client.previewDocument && (query => client.previewDocument!({ kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query))}
+        read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} />
+    }
   }, [botId, client, desktopWorkId, groupId, imConversationId, taskByMessage, threadId])
   const presentUserText = useCallback(
-    (message: Message, text: string) => {
-      if (groupId || typeof message.content !== "string") return text
+    (message: Message, text: string, cards?: boolean) => {
+      if (groupId) return text
       const origin = taskByMessage.get(message.id)?.origin
       if (origin?.kind !== "user" || !origin.mentions?.length) return text
-      const { mentions, reason } = projectPrivateBotMentions(origin, message.content, text)
+      const { mentions, reason } = projectPrivateBotMentions(origin, message.content, text, cards)
       if (reason && !mentionProjectionWarnings.current.has(message.id)) {
         mentionProjectionWarnings.current.add(message.id)
         console.warn("[Bots] Private mention display unavailable:", reason)
@@ -386,6 +400,7 @@ export function BotConversationTools({
         if (attachment) {
           if (imConversationId || client.hostId !== "local" || !threadId || threadId !== bot?.threadId ||
               !client.works?.resolveSource || !client.authorizeDeliveredFile) throw unavailable()
+          const intentId = reservePreviewIntent()
           const { callId, fileIndex, ...historySource } = attachment
           const target = await client.works.resolveSource(botId, historySource)
           if (!isCurrent()) return
@@ -395,10 +410,11 @@ export function BotConversationTools({
           const authorized = await client.authorizeDeliveredFile(source)
           if (!isCurrent()) return
           if (isThreadDeletionPending(target.threadId) || isThreadRetired(target.threadId)) throw unavailable()
-          // The main chat owns this dialog. Its read-only content keeps the original
+          if (!acceptPanelRequest(intentId)) return
+          // The main chat owns this panel. Its read-only content keeps the original
           // source thread, preserving the previewer's receipt and Markdown checks.
           setAttachmentPreview({ ownerThreadId: threadId, client, botId, request: {
-            threadId: target.threadId, intentId: navigation, filePath: authorized.filePath,
+            threadId: target.threadId, intentId, filePath: authorized.filePath,
             workspacePathKind: "absolute", externalPreviewGrant: authorized.grant,
             externalPreviewGrantExpiresAt: authorized.expiresAt,
             ...(authorized.markdownBasePath ? { markdownBasePath: authorized.markdownBasePath } : {}),
@@ -663,7 +679,8 @@ export function BotConversationTools({
           <BotWorkInstruction
             key={message.id}
             label={task.origin.dispatch === "create" ? "Bot 交办" : "Bot 补充"}
-            text={cleanUserAttachmentContentForDisplay(text)}
+            text={attachmentDisplayText(message.content) ?? (usesBotAttachmentLayout(task.origin)
+              ? text : cleanUserAttachmentContentForDisplay(text))}
           />
         )
       }
@@ -759,11 +776,12 @@ export function BotConversationTools({
                     <ChatFilePresentationContext.Provider value={presentFile}>
                       <ChatActivityPresentationContext.Provider
                         value={
-                          !showExecutionDetails && bot && threadId ? (
+                          (!showExecutionDetails || attachmentProgress) && bot && threadId ? (
                             <BotActivity
                               bot={bot}
                               threadId={threadId}
                               taskCreatedAt={botActiveTaskCreatedAt(tasks, threadId)}
+                              attachmentProgress={attachmentProgress}
                               waiting={botConversationState(tasks) === "waiting_user"}
                             />
                           ) : null

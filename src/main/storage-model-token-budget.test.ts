@@ -75,10 +75,95 @@ describe("stored model token budgets", () => {
       maxOutputTokens: 27_799
     })
   })
+
+  it("retains the distinction between a legacy text default, declared text, and a failed catalog read", async () => {
+    const storage = await import("./storage")
+    const path = join(storage.getOpenworkDir(), "custom-models.json")
+    const legacy = { id: "old", name: "old", baseUrl: "https://example.test/v1", model: "old", inputModalities: ["text"] }
+    await writeFile(path, JSON.stringify([legacy]))
+    expect(storage.getCustomModelConfigs(true)[0].inputModalitiesDeclared).toBe(false)
+    storage.upsertCustomModelConfig({ ...legacy, inputModalities: ["text"] })
+    expect(storage.getCustomModelConfigs(true)[0].inputModalitiesDeclared).toBe(true)
+    await writeFile(path, "{")
+    expect(() => storage.getCustomModelConfigs(true)).toThrow()
+    await writeFile(path, JSON.stringify([legacy]))
+    expect(storage.getCustomModelConfigs(true)[0].inputModalitiesDeclared).toBe(false)
+  })
+
+  it("keeps malformed modality fields undeclared without hiding other models", async () => {
+    const storage = await import("./storage")
+    const configs = [{}, false, "image", ["image"]].map((inputModalities, index) => ({
+      id: "model-" + index, name: "Model " + index, model: "model-" + index,
+      baseUrl: "https://example.test/v1", inputModalities, inputModalitiesDeclared: index < 3
+    }))
+    await writeFile(join(storage.getOpenworkDir(), "custom-models.json"), JSON.stringify(configs))
+    const models = storage.getCustomModelConfigs(true)
+    expect(models).toHaveLength(4)
+    for (const { id } of configs) {
+      const expected = id === "model-3"
+        ? { inputModalitiesDeclared: true, inputModalities: ["text", "image"] }
+        : { inputModalitiesDeclared: false, inputModalities: ["text"] }
+      expect(models.find(model => model.id === id)).toMatchObject(expected)
+      expect(storage.getCustomModelPublicConfigById(id)).toMatchObject(expected)
+    }
+  })
+
+  it("round trips optional image limits through persisted and public model projections", async () => {
+    const storage = await import("./storage")
+    const imageInputLimits = {
+      maxImages: 8,
+      maxImageBytes: 1024,
+      maxRequestBytes: 8192,
+      estimatedTokensPerImage: 2048
+    }
+    const config = {
+      name: "Vision",
+      baseUrl: "https://example.com/v1",
+      model: "vision",
+      inputModalities: ["text", "image"] as ("text" | "image")[],
+      imageInputLimits
+    }
+    const id = storage.upsertCustomModelConfig(config)
+    vi.resetModules()
+    const reloaded = await import("./storage")
+    expect(
+      reloaded.getCustomModelConfigs().find((item) => item.id === id)?.imageInputLimits
+    ).toEqual(imageInputLimits)
+    expect(reloaded.getCustomModelConfigById(id)?.imageInputLimits).toEqual(imageInputLimits)
+    expect(reloaded.getCustomModelPublicConfigById(id)?.imageInputLimits).toEqual(imageInputLimits)
+    reloaded.upsertCustomModelConfig({ ...config, id, imageInputLimits: undefined })
+    expect(reloaded.getCustomModelConfigById(id)?.imageInputLimits).toBeUndefined()
+  })
+
+  it("normalizes invalid persisted image limits independently", async () => {
+    const storage = await import("./storage")
+    const id = storage.upsertCustomModelConfig({
+      name: "Malformed vision",
+      baseUrl: "https://example.com/v1",
+      model: "vision",
+      imageInputLimits: {
+        maxImages: -3,
+        maxImageBytes: 1.5,
+        maxRequestBytes: Infinity,
+        estimatedTokensPerImage: 8192
+      }
+    })
+    expect(storage.getCustomModelConfigById(id)?.imageInputLimits).toEqual({
+      estimatedTokensPerImage: 8192
+    })
+    expect(storage.getCustomModelPublicConfigById(id)?.imageInputLimits).toEqual({
+      estimatedTokensPerImage: 8192
+    })
+  })
+
   it("resets all legacy sampling values, then preserves explicit settings across restart", async () => {
     const storage = await import("./storage")
     const root = storage.getOpenworkDir()
-    const model = { id: "legacy", name: "Legacy", baseUrl: "https://example.test/v1", model: "qwen" }
+    const model = {
+      id: "legacy", name: "Legacy", baseUrl: "https://example.test/v1", model: "qwen",
+      inputModalities: ["text", "image"] as ("text" | "image")[],
+      imageInputLimits: { maxImages: 3 }
+    }
     const legacy = { temperature: 0.7, topP: 0.8, topK: 100, enableThinking: true }
     await writeFile(join(root, "custom-models.json"), JSON.stringify([{ ...model, ...legacy }]))
     await writeFile(join(root, "settings.json"), JSON.stringify({ builtinModelOverrides: { pro: legacy } }))
@@ -95,7 +180,8 @@ describe("stored model token budgets", () => {
     const restarted = await import("./storage")
     expect(restarted.getBuiltinModelOverrides().pro.temperature).toBe(0.1)
     expect(restarted.getCustomModelPublicConfigById(model.id)).toMatchObject({
-      temperature: undefined, topP: 0.95, topK: 0
+      temperature: undefined, topP: 0.95, topK: 0, imageInputLimits: { maxImages: 3 },
+      inputModalities: ["text", "image"], inputModalitiesDeclared: true
     })
     restarted.upsertCustomModelConfig(model)
     expect(restarted.getCustomModelConfigById(model.id)?.topP).toBeUndefined()

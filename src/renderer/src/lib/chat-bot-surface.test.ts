@@ -1,3 +1,7 @@
+import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
+import { appendBtwReferences } from "../../../shared/btw-references"
+import { attachmentSourceBudgetError } from "../../../shared/file-attachment"
+import { botSubmissionParts, clearBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
@@ -78,7 +82,7 @@ describe("retained Bot handoff editing after unlink", () => {
   it("keeps editing an unsent ordinary draft available", async () => {
     const updateQueuedMessage = vi.fn()
     const save = compile<() => Promise<void>>(callback("saveEditingQueuedMessage"), chat, {
-      editingQueueId: "draft", editingQueueText: "updated",
+      editingQueueId: "draft", editingQueueText: "updated", sideComposer: false, appendBtwReferences,
       getQueuedMessage: () => ({ id: "draft", text: "original" }), managedTurn: undefined,
       guidingQueuedMessageIdsRef: { current: new Set() }, MAX_INPUT_CHARS: 1000,
       setEditingQueueId: vi.fn(), setEditingQueueText: vi.fn(), updateQueuedMessage
@@ -106,7 +110,7 @@ describe("replacing a text-only Bot draft attachment", () => {
       replacement: FileAttachment) => Promise<void>>(callback("addManagedAttachments"), chat, {
       managedAttachmentPendingRef: { current: false }, attachmentLoading: false, threadId: "thread",
       threadContext: { getThreadState: () => draft }, attachmentsRef: { current: draft.draftAttachments },
-      mentionedFilesRef: { current: draft.draftMentionedWorkspaceFiles }, MAX_ATTACHMENTS: 3, MAX_TOTAL_CHARS: 24_000,
+      attachmentSourceBudgetError, mentionedFilesRef: { current: draft.draftMentionedWorkspaceFiles }, MAX_ATTACHMENTS: 3, MAX_TOTAL_CHARS: 24_000,
       setError, setAttachmentLoading: vi.fn(), clearError: vi.fn(), chatViewMountedRef: { current: true },
       workspacePathRef: { current: "/work" }, normalizeWorkspacePathKey: (path: string) => path,
       currentThreadIdRef, managedTurnRef: { current: { attachFiles: vi.fn() } }, setAttachments
@@ -121,6 +125,27 @@ describe("replacing a text-only Bot draft attachment", () => {
     await f.add(pick, original)
     expect(pick).toHaveBeenCalledExactlyOnceWith(1, 23_987)
     expect(f.setAttachments).toHaveBeenCalledExactlyOnceWith([replacement, selected])
+  })
+
+  it("reuses only the linked excerpt position and submits the newly selected receipt there", async () => {
+    const f = fixture()
+    const key = "private:reselected"
+    const attachmentId = "bf984ce5-b422-4cd4-965d-991eb5d79481"
+    const excerpt = { ...original, attachmentId }
+    f.draft.draftAttachments = [excerpt]
+    const left = { type: "text", text: "left" } as const
+    const right = { type: "text", text: "right" } as const
+    saveBotEditorLayout(key, { doc: { type: "doc" }, text: "leftright", mentions: [], from: 1, to: 1,
+      parts: [left, { type: "attachment", attachmentId }, right] })
+    try {
+      await f.add(async () => [selected], excerpt)
+      expect(f.setAttachments).toHaveBeenCalledExactlyOnceWith([{ ...selected, attachmentId }])
+      expect(botSubmissionParts(key, "leftright", f.setAttachments.mock.calls[0][0])).toEqual([
+        left, { type: "attachment", attachmentId: selected.botInputId }, right
+      ])
+    } finally {
+      clearBotEditorLayout(key)
+    }
   })
 
   it("retains the original on cancellation, failure, concurrent draft edits or conversation switch", async () => {
@@ -141,6 +166,35 @@ describe("replacing a text-only Bot draft attachment", () => {
 })
 
 describe("Bot and Harness chat surface boundaries", () => {
+  it.each(["default", "requirement-session", "harness-project", "harness-feature-session", "btw", "bot"])(
+    "routes %s through the appropriate attachment preflight", async surface => {
+      const declaration = find(chat, node =>
+        ts.isVariableDeclaration(node) && node.name.getText(chat) === "desktopImageSurface") as ts.VariableDeclaration
+      const desktopImageSurface = compile<boolean>(declaration.initializer!, chat, { surface, THREAD_ATTACHMENT_SURFACES })
+      const preflightAttachmentDelivery = vi.fn(async () => ({ mode: "images", fileSummaries: [] }))
+      const botPreflight = surface === "bot" ? vi.fn(async () => []) : undefined
+      const preflight = compile<(files: unknown[], text: string, allow: boolean) => Promise<unknown>>(
+        callback("preflightFiles"), chat, {
+          desktopImageSurface, managedUpload: !!botPreflight, botPreflight,
+          botPreflightFiles: (files: unknown[]) => files, anchorOrder: "[]",
+          threadId: "thread", workspacePath: "/work", currentModel: "vision",
+          ordinarySubmissionFile: (file: unknown) => file, deliveryScope: (result: unknown) => result,
+          threadContext: { getThreadState: () => ({ tokenUsage: { inputTokens: 1234 } }) },
+          window: { api: { file: { preflightAttachmentDelivery } } }
+        })
+      const files = [{ filename: "image.png", mimeType: "image/png" }]
+      const result = preflight(files, "what", false)
+      if (surface === "btw") await expect(result).rejects.toThrow("当前会话无法核对")
+      else await result
+      if (botPreflight) expect(botPreflight).toHaveBeenCalledOnce()
+      if (surface === "btw" || botPreflight) expect(preflightAttachmentDelivery).not.toHaveBeenCalled()
+      else expect(preflightAttachmentDelivery).toHaveBeenCalledExactlyOnceWith({
+        threadId: "thread", workspacePath: "/work", modelId: "vision", files, userText: "what", allowTextOnly: false,
+        usedInputTokens: 1234
+      })
+    }
+  )
+
   it.each([
     ["default", false, ["bound", "other", "shared"]],
     ["bot", false, ["bound", "other", "shared"]],
@@ -178,6 +232,7 @@ describe("Bot and Harness chat surface boundaries", () => {
       const preferredPlugin = bound ? { id: "bound", name: "Bound" } : null
       const bindings = {
         historyOnly: false,
+        selectThreadSummary: () => undefined,
         useAppStore: { getState: () => ({ threads: [], pluginVersion: 1 }) },
         getHarnessFeatureBinding: () => binding,
         getCachedHarnessPreferredPlugin: () => preferredPlugin,
@@ -244,6 +299,7 @@ describe("Bot and Harness chat surface boundaries", () => {
         {
           window: { api: { threads: { fork: forkApi } } },
           markThreadDirectoryMutation: vi.fn(),
+          inspectorAfterThreadSelection: () => null,
           adoptThreadDirectorySnapshot: (threads: unknown) => threads,
           set: (update: (previous: typeof state) => Partial<typeof state>) => {
             state = { ...state, ...update(state) }

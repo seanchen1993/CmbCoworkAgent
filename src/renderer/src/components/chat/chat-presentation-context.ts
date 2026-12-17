@@ -47,12 +47,12 @@ export const ChatMessagePresentationContext = createContext<
 >(null)
 
 export const ChatUserImagePresentationContext = createContext<
-  ((message: Message) => ReactNode) | null
+  ((message: Message, names?: string[], infoPositions?: number[]) => { gallery: ReactNode; receipt: ReactNode } | null | undefined) | null
 >(null)
 
 /** Host-verified Bot mention presentation; ordinary user text remains plain. */
 export const ChatUserTextPresentationContext = createContext<
-  ((message: Message, text: string) => ReactNode) | null
+  ((message: Message, text: string, cards?: boolean) => ReactNode) | null
 >(null)
 
 /** Optional file card after the existing Markdown workspace-path resolver succeeds. */

@@ -1,102 +1,52 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react"
-import { ChevronDown, ChevronRight, Loader2, MessageSquareText } from "lucide-react"
-import { toast } from "sonner"
+import { useState, type JSX } from "react"
+import { ChevronDown, ChevronRight, ChevronUp, Loader2, MessageSquareText } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
-import {
-  botWorkRemoteAccessBlockedReason,
-  isBuiltinRobotThreadRemoteAccessEligible
-} from "@/lib/builtin-robot-remote-access"
-import { useAppStore } from "@/lib/store"
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+import type { useThreadRemoteAccess } from "@/lib/builtin-robot-remote-access"
 import { cn } from "@/lib/utils"
-import type { BuiltinRobotRemoteAccessOverview } from "@/types"
 
 interface ThreadRemoteAccessSwitcherProps {
-  threadId?: string | null
+  access: NonNullable<ReturnType<typeof useThreadRemoteAccess>>
   onOpenSettings?: () => void
-  designWorkspace?: boolean
 }
 
-export const ThreadRemoteAccessSwitcher = memo(ThreadRemoteAccessSwitcherImpl)
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-function ThreadRemoteAccessSwitcherImpl({
-  threadId,
-  designWorkspace,
-  onOpenSettings
-}: ThreadRemoteAccessSwitcherProps): JSX.Element | null {
-  const threads = useAppStore((state) => state.threads)
-  const currentThread = useMemo(
-    () => threads.find((thread) => thread.thread_id === threadId) ?? null,
-    [threadId, threads]
+export function ThreadRemoteAccessBadge({
+  collapsed = false
+}: {
+  collapsed?: boolean
+}): JSX.Element {
+  const badge = (
+    <span
+      role={collapsed ? undefined : "status"}
+      aria-label={collapsed ? undefined : "当前会话已接入招乎"}
+      className="inline-flex h-[18px] shrink-0 items-center gap-0.5 rounded-full bg-status-nominal/15 px-1 text-[10px] font-normal leading-none text-status-nominal"
+    >
+      <MessageSquareText className="size-2.5" />
+      招乎
+      {collapsed && <ChevronUp className="size-2.5" />}
+    </span>
   )
-  const eligible = designWorkspace ?? isBuiltinRobotThreadRemoteAccessEligible(currentThread)
+  if (collapsed) return badge
+  return (
+    <TooltipProvider delayDuration={180}>
+      <Tooltip>
+        <TooltipTrigger asChild>{badge}</TooltipTrigger>
+        <TooltipContent side="top" sideOffset={6}>
+          当前会话已接入招乎
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  )
+}
+
+export function ThreadRemoteAccessSwitcher({
+  access,
+  onOpenSettings
+}: ThreadRemoteAccessSwitcherProps): JSX.Element {
   const [open, setOpen] = useState(false)
-  const [overview, setOverview] = useState<BuiltinRobotRemoteAccessOverview | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [pending, setPending] = useState(false)
-  const [loadError, setLoadError] = useState<string | null>(null)
-  const mountedRef = useRef(false)
-  const requestVersionRef = useRef(0)
-
-  const refresh = useCallback(async (): Promise<void> => {
-    const requestVersion = ++requestVersionRef.current
-    if (!threadId || !eligible) {
-      if (mountedRef.current) {
-        setOverview(null)
-        setLoadError(null)
-        setLoading(false)
-      }
-      return
-    }
-
-    setLoading(true)
-    try {
-      const next = await window.api.builtinRobot.getRemoteAccess()
-      if (mountedRef.current && requestVersion === requestVersionRef.current) {
-        setOverview(next)
-        setLoadError(null)
-      }
-    } catch (error) {
-      if (mountedRef.current && requestVersion === requestVersionRef.current) {
-        setOverview(null)
-        setLoadError(errorMessage(error))
-      }
-    } finally {
-      if (mountedRef.current && requestVersion === requestVersionRef.current) {
-        setLoading(false)
-      }
-    }
-  }, [eligible, threadId])
-
-  useEffect(() => {
-    mountedRef.current = true
-    void refresh()
-    const unsubscribe = window.api.builtinRobot.onStatus(() => {
-      void refresh()
-    })
-    return () => {
-      mountedRef.current = false
-      requestVersionRef.current += 1
-      unsubscribe()
-    }
-  }, [refresh])
-
-  useEffect(() => {
-    setOpen(false)
-  }, [threadId])
-
-  if (!threadId || !eligible) return null
-
-  const grant = overview?.threadGrants.find((candidate) => candidate.threadId === threadId && (candidate.subjectKind === "design") === (designWorkspace !== undefined))
-  const enabled = grant?.state === "active"
-  const routeAvailable = overview?.routeAvailable === true
-  const botWorkBlocked = designWorkspace === undefined && botWorkRemoteAccessBlockedReason(currentThread)
-  const toggleDisabled = pending || loading || (!enabled && (!routeAvailable || Boolean(botWorkBlocked)))
+  const { enabled, grant, loading, pending, loadError } = access
   const triggerLabel = enabled ? "已接入招乎" : "接入招乎"
   const triggerValue = pending
     ? "处理中"
@@ -107,24 +57,6 @@ function ThreadRemoteAccessSwitcherImpl({
         : enabled
           ? "已接入"
           : "未接入"
-
-  const setRemoteAccess = async (nextEnabled: boolean): Promise<void> => {
-    if (pending || toggleDisabled) return
-    setPending(true)
-    try {
-      const next = await window.api.builtinRobot.setThreadRemoteAccess(designWorkspace === undefined ? threadId : { kind: "design", id: threadId }, nextEnabled)
-      if (!mountedRef.current) return
-      setOverview(next)
-      setLoadError(null)
-      toast.success(nextEnabled ? "当前会话已接入招乎" : "当前会话已停止接入招乎")
-    } catch (error) {
-      if (mountedRef.current) {
-        toast.error(`更新招乎接入失败：${errorMessage(error)}`)
-      }
-    } finally {
-      if (mountedRef.current) setPending(false)
-    }
-  }
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -169,22 +101,22 @@ function ThreadRemoteAccessSwitcherImpl({
           <div className="min-w-0 flex-1">
             <div className="text-xs font-medium text-foreground">接入当前会话</div>
             <div className="mt-0.5 text-[10px] leading-4 text-muted-foreground">
-              {botWorkBlocked ?? "开启后，可从招乎查看并继续此会话"}
+              {access.botWorkBlocked ?? "开启后，可从招乎查看并继续此会话"}
             </div>
           </div>
           <Switch
             aria-label="允许招乎访问当前会话"
             checked={enabled}
-            disabled={toggleDisabled}
-            onCheckedChange={(checked) => void setRemoteAccess(checked)}
+            disabled={access.toggleDisabled}
+            onCheckedChange={(checked) => void access.setRemoteAccess(checked)}
             className="disabled:opacity-100"
           />
         </div>
 
         <div className="space-y-1.5 pt-1.5">
-          {!enabled && !routeAvailable && (
+          {!enabled && !access.routeAvailable && (
             <div className="rounded-lg border border-status-warning/30 bg-status-warning/5 px-3 py-2 text-[10px] leading-4 text-muted-foreground">
-              {loadError ?? overview?.routeReason ?? "正在读取招乎连接状态…"}
+              {loadError ?? access.routeReason ?? "正在读取招乎连接状态…"}
             </div>
           )}
 

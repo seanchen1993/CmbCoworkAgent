@@ -1,3 +1,4 @@
+import type { checkpointDisplayContent } from "../../shared/user-attachment-display"
 import type { BrowserWindow } from "electron"
 import type { AgentRunDelivery } from "./agent-run-service"
 import { broadcastToRenderers, mirrorStandardTurnStreamToRenderer } from "./renderer-stream-mirror"
@@ -159,12 +160,14 @@ function explainUnsupportedWindowMembers<T extends object>(shim: T): T {
  */
 export function announceManagedTurnUserMessage(
   threadId: string,
-  message: { id: string; content: string },
+  message: { id: string; content: ReturnType<typeof checkpointDisplayContent> },
   mirror: typeof mirrorStandardTurnStreamToRenderer = mirrorStandardTurnStreamToRenderer
 ): void {
-  if (!message.content.trim()) return
+  const text = typeof message.content === "string" ? message.content : message.content[0]?.text
+  if (!text?.trim()) return
   mirror(threadId, {
     type: "turn-messages",
+    userPreview: true,
     messages: [{ id: message.id, role: "user", content: message.content }]
   })
 }
@@ -172,6 +175,7 @@ export function announceManagedTurnUserMessage(
 export interface ManagedTransportDeliveryDependencies {
   mirror: typeof mirrorStandardTurnStreamToRenderer
   broadcast: typeof broadcastToRenderers
+  internalNotificationTurn?: boolean
 }
 
 /**
@@ -204,7 +208,8 @@ export function createManagedTransportAgentRunDelivery(
       startedThreads.add(threadId)
       // Opens the renderer's loading state before the runtime exists, matching
       // what the transport used to emit for itself.
-      mirror(threadId, { type: "started" })
+      const internal = dependencies.internalNotificationTurn || channel.endsWith(COORDINATOR_INTERNAL_SUFFIX)
+      mirror(threadId, internal ? { type: "started", internalNotificationTurn: true } : { type: "started" })
     }
     for (const event of toRendererEvents(converter, payload)) {
       if (event.type === "custom" && event.data.type === "error_detail") {

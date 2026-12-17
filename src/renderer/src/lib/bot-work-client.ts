@@ -24,6 +24,12 @@ export function botWorkClient(client: BotClient, work: BotWorkItem): BotClient {
       if (receipt.threadId !== work.threadId) throw new BotError("CONFLICT", "工作会话回执不一致")
       return receipt
     },
+    preflightAttachments: (input) => {
+      owner(input.botId ?? "", input.groupId)
+      if (input.workId !== undefined && input.workId !== work.id)
+        throw new BotError("INVALID_INPUT", "工作会话目标不一致")
+      return client.preflightAttachments({ ...input, workId: work.id })
+    },
     send: async (input) => {
       owner(input.botId)
       if (input.workId && input.workId !== work.id)
@@ -86,12 +92,38 @@ export function botWorkClient(client: BotClient, work: BotWorkItem): BotClient {
       owner(botId, groupId)
       return client.attachFileBytes(botId, files, maxChars, undefined, work.id)
     },
+    ...(client.previewDocument ? {
+      previewDocument: (scope: import("../../../shared/attachment-preview").BotPreviewScope,
+        query: import("../../../shared/attachment-preview").SentDocumentQuery) => {
+        if (scope.kind !== "message" || (scope.workId !== undefined && scope.workId !== work.id))
+          throw new BotError("INVALID_INPUT", "工作会话目标不一致")
+        owner(scope.botId)
+        return client.previewDocument!({ ...scope, workId: work.id }, query)
+      }
+    } : {}),
+    ...(client.previewFigures ? {
+      previewFigures: (scope: import("../../../shared/attachment-preview").BotPreviewScope,
+        query: import("../../../shared/attachment-preview").PreviewQuery) => {
+        if (scope.kind === "group-message" || (scope.workId !== undefined && scope.workId !== work.id))
+          throw new BotError("INVALID_INPUT", "工作会话目标不一致")
+        owner(scope.botId, scope.kind === "draft" ? scope.groupId : undefined)
+        return client.previewFigures!({ ...scope, workId: work.id }, query)
+      }
+    } : {}),
     ...(client.readAttachmentImages ? {
       readAttachmentImages: (botId: string, inputId: string, groupId?: string, requestedWorkId?: string, messageId?: string) => {
         owner(botId, groupId)
         if (requestedWorkId !== undefined && requestedWorkId !== work.id)
           throw new BotError("INVALID_INPUT", "工作会话目标不一致")
         return client.readAttachmentImages!(botId, inputId, undefined, work.id, messageId)
+      }
+    } : {}),
+    ...(client.inspectWorkspaceMention ? {
+      inspectWorkspaceMention: (botId: string, threadId: string, fileId: string, maxChars: number,
+        _workId?: string, existingBytes?: number) => {
+        owner(botId)
+        if (threadId !== work.threadId) throw new BotError("INVALID_INPUT", "工作会话目标不一致")
+        return client.inspectWorkspaceMention!(botId, threadId, fileId, maxChars, work.id, existingBytes)
       }
     } : {}),
     ...(client.attachWorkspaceFile ? {

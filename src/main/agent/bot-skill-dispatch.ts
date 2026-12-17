@@ -15,6 +15,8 @@ export interface BotSkillDispatch {
 export function selectedMainBotSkill(task: Pick<BotTask, "workId" | "mockSource" | "origin" | "message">): BotSkillDispatch | undefined {
   if (task.workId || task.mockSource || task.origin.kind !== "user") return
   if (task.origin.explicitSkill) return { ...task.origin.explicitSkill, block: "" }
+  // V2 carries the selection separately. A trailing example is authored text.
+  if (task.origin.attachmentSubmission?.parts) return
   const selected = parseSkillUseBlock(task.message)
   return selected ? { name: selected.skillName, path: selected.skillPath, block: selected.block } : undefined
 }

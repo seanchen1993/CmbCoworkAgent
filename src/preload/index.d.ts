@@ -3,6 +3,9 @@ import type {
   DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
 } from "../shared/requirement-design-source"
 import type { ConversationSubject } from "../shared/conversation-subject"
+import type { ImageInputLimits } from "../shared/chat-image-budget"
+import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
+import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
@@ -47,10 +50,12 @@ import type {
   ProjectAnalysisAgentResponse
 } from "../shared/project-analysis-agent"
 import type {
+  RunAnalysisExportRequest,
+  RunAnalysisExportResult
+} from "../shared/project-run-analysis-metrics"
+import type {
   RunAnalysisData,
   RunAnalysisOptions,
-  RunAnalysisStageExportRequest,
-  RunAnalysisPluginStages,
   RunAnalysisRange,
   RunAnalysisSessionRequest,
   RunAnalysisStages,
@@ -202,6 +207,8 @@ import type {
   HarnessKnowledgePreviewResult,
   HarnessProjectReviewInput,
   HarnessProjectReviewResult,
+  HarnessProjectRequirementCandidatesInput,
+  HarnessProjectRequirementCandidatesResult,
   HarnessFeatureCreateInput,
   HarnessFeatureCreateResult,
   HarnessFeatureDeployUnitBinding,
@@ -1133,6 +1140,8 @@ interface DashboardPluginAggregate {
 }
 
 interface CustomAPI {
+  disabledAttachmentV2Writes?: string
+  disabledAttachmentD41?: boolean
   bots: import("../shared/bots/contracts").BotClient
   uiGuides: {
     getState(config: UiGuideConfig): Promise<UiGuideState>
@@ -1159,6 +1168,9 @@ interface CustomAPI {
       coordinatorInternalNotification?: boolean,
       userMessageId?: string,
       chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
+      attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
+      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs,
+      legacyFrozenImageReplay?: true,
       referencedDesignSnapshotIds?: string[]
     ) => () => void
     interrupt: (
@@ -1281,8 +1293,8 @@ interface CustomAPI {
   threads: import("../shared/design-capability").DesignAttachmentThreadApi & {
     onChatProjectChanged: (callback: (change: ChatProjectChange) => void) => () => void
     workspaceProjects: () => Promise<Record<string, ChatProject>>
-    setWorkspaceProject: (path: string, project: ChatProject | null) => Promise<void>
-    setChatProject: (id: string, project: ChatProject | null) => Promise<void>
+    setWorkspaceProject: (path: string, project: ChatProject | null, guard?: SidebarGuard) => Promise<void>
+    setChatProject: (id: string, project: ChatProject | null, guard?: SidebarGuard) => Promise<void>
     searchEnabled: boolean
     searchStart: (request: ThreadSearchStartRequest) => Promise<ThreadSearchPage>
     searchContinue: (cursor: string) => Promise<ThreadSearchPage>
@@ -1293,19 +1305,25 @@ interface CustomAPI {
     onSearchProjectCatalogChanged: (callback: (sessionId: string) => void) => () => void
     searchTargetWindow: (request: ThreadSearchOpenRequest) => Promise<ThreadSearchWindow>
     list: () => Promise<Thread[]>
+    onSidebarInvalidated: (callback: () => void) => () => void
+    sidebarPreferences: (includeLastChat?: boolean) => Promise<SidebarPreferences>
+    rememberSidebarChat: (target: SidebarIdentity, session: string) => Promise<void>
+    sidebarChange: (request: SidebarWrite) => Promise<SidebarPreferences>
+    sidebarPage: (request: SidebarQuery, session: string) => Promise<ThreadSummaryPage>
+    sidebarEnabled: boolean
     listPage: (options?: ThreadSummaryPageOptions) => Promise<ThreadSummaryPage>
     listGroupIds: (options: ThreadGroupIdsOptions) => Promise<ThreadGroupIdsResult>
     get: (
       threadId: string,
       options?: { requestScope?: "foreground-hydration" }
     ) => Promise<Thread | null>
-    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject) => Promise<Thread>
+    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject, guard?: SidebarGuard) => Promise<Thread>
     fork: (params: ThreadForkParams) => Promise<ThreadForkResponse>
-    listForkableCheckpoints: (threadId: string) => Promise<ForkableCheckpoint[]>
+    listForkableCheckpoints: (threadId: string, guard?: SidebarGuard) => Promise<ForkableCheckpoint[]>
     resolveForkCheckpointForMessage: (
       params: ThreadForkCheckpointForMessageParams
     ) => Promise<ForkableCheckpoint | null>
-    update: (threadId: string, updates: Partial<Thread>) => Promise<Thread>
+    update: (threadId: string, updates: Partial<Thread>, guard?: SidebarGuard) => Promise<Thread>
     patchMetadata: (threadId: string, patch: ThreadMetadataPatch) => Promise<Thread>
     mergeThreadValues: (threadId: string, patch: Record<string, unknown>) => Promise<Thread>
     getSubagentTranscripts: (
@@ -1350,7 +1368,7 @@ interface CustomAPI {
       target: SubagentExportTarget
     ) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
     exportSession: (
-      threadId: string
+      threadId: string, guard?: SidebarGuard
     ) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
     getHistory: (threadId: string) => Promise<unknown[]>
     getLatestCheckpoint: (threadId: string) => Promise<unknown | null>
@@ -1458,6 +1476,9 @@ interface CustomAPI {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
+        imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1476,6 +1497,9 @@ interface CustomAPI {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
+      imageInputLimits?: ImageInputLimits
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
@@ -1497,6 +1521,9 @@ interface CustomAPI {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
+        imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1536,6 +1563,9 @@ interface CustomAPI {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
+      imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1550,11 +1580,13 @@ interface CustomAPI {
     }) => Promise<void>
     // Backward-compatible alias, prefer upsertCustomConfig in new code.
     upsertCustomConfig: (config: {
-      inputModalities?: ("text" | "image")[]
       id?: string
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
+      imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1880,9 +1912,14 @@ interface CustomAPI {
     uploadCustomFolder: () => Promise<{ success: boolean; pet?: PetManifest; error?: string }>
     deleteCustom: (directoryId: string) => Promise<{ success: boolean; error?: string }>
   }
-  file: {
+  file: import("../shared/file-jobs").FileJobsApi & {
     readDraftChatImage: (request: DraftChatImageRequest) => Promise<string>
+    previewMessageDocument: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").SentDocumentQuery) => Promise<import("../shared/attachment-preview").SentDocument | null>
+    previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) => Promise<import("../shared/attachment-preview").PreviewFigure[]>
+    preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) => Promise<import("../shared/ordinary-attachment-delivery").AttachmentPreflightResult>
+    previewDraftFigures: (request: Omit<DraftChatImageRequest, "imageId">, query: import("../shared/attachment-preview").PreviewPixels) => Promise<import("../shared/attachment-preview").PreviewFigure[]>
     readMessageChatImages: (request: ChatImageStatusRequest) => Promise<DraftAttachmentImage[]>
+    inspectMentionAttachment: (request: WorkspaceChatImageRequest, modelId?: string) => Promise<import("../shared/file-attachment").WorkspaceMentionInspection>
     attachWorkspaceImage: (request: WorkspaceChatImageRequest) => Promise<ParsedAttachment>
     updateImageOwners: (request: ChatImageOwnerRequest) => Promise<void>
     chatImageSubmissionStatus: (request: ChatImageStatusRequest) => Promise<ChatImageSubmissionStatus>
@@ -1906,7 +1943,7 @@ interface CustomAPI {
       attachment?: ParsedAttachment
       error?: string
     }>
-    select: (kind?: AttachmentPickerKind) => Promise<AttachmentFileSelectionResult>
+    select: (scope?: AttachmentPickerKind | import("../shared/file-jobs").FileJobScope) => Promise<AttachmentFileSelectionResult>
     selectDirectory: (options?: {
       title?: string
     }) => Promise<{ canceled: boolean; filePaths: string[] }>
@@ -2294,7 +2331,7 @@ interface CustomAPI {
       callback: (event: { type: string; [key: string]: unknown }) => void
     ) => () => void
     listenToThreadActivity: (
-      callback: (activity: { threadId: string; type: string }) => void
+      callback: (activity: { threadId: string; type: string; internalNotificationTurn?: boolean }) => void
     ) => () => void
   }
   heartbeat: {
@@ -2953,20 +2990,20 @@ interface CustomAPI {
     orgFilterDefaults: () => Promise<string[]>
     isTraceEvolverReviewAdmin: () => Promise<boolean>
     isUncommittedAnalysisAllowed: () => Promise<boolean>
+    isCommitPushAdmin: CommitPushAdminApi["isCommitPushAdmin"]
+    previewCommitPush: CommitPushAdminApi["previewCommitPush"]
+    markCommitPushed: CommitPushAdminApi["markCommitPushed"]
     isAwardsAdmin: () => Promise<boolean>
     isSkillEvalAllowed: () => Promise<boolean>
-    awardsSkillContributions: (
-      range: { from: string; to: string },
-      skillNames: string[]
-    ) => Promise<{ success: boolean; data?: unknown; error?: string }>
-    awardsUserApplications: (range: {
-      from: string
-      to: string
-    }) => Promise<{ success: boolean; data?: unknown; error?: string }>
-    awardsTeamBenchmark: (range: {
-      from: string
-      to: string
-    }) => Promise<{ success: boolean; data?: unknown; error?: string }>
+    awardsReport: (
+      range: import("../shared/dashboard-awards").AwardRange,
+      skillNames: string[],
+      rooms: string[]
+    ) => Promise<{
+      success: boolean
+      data?: import("../shared/dashboard-awards").AwardReport
+      error?: string
+    }>
     awardsTeamSkillCoverage: (
       range: { from: string; to: string },
       groups: Array<{ shi: string; skillNames: string[] }>
@@ -3115,11 +3152,11 @@ interface CustomAPI {
       range: RunAnalysisRange,
       options?: RunAnalysisOptions
     ) => Promise<{ success: boolean; data?: RunAnalysisData; error?: string }>
-    projectModeRunAnalysisExportStages: (
+    projectModeRunAnalysisExport: (
       range: RunAnalysisRange,
       options: RunAnalysisOptions,
-      request: RunAnalysisStageExportRequest
-    ) => Promise<{ success: boolean; data?: RunAnalysisPluginStages[]; error?: string }>
+      request: RunAnalysisExportRequest
+    ) => Promise<RunAnalysisExportResult>
     projectModeRunAnalysisStages: (
       request: RunAnalysisSessionRequest
     ) => Promise<{ success: boolean; data?: RunAnalysisStages; error?: string }>
@@ -3302,7 +3339,7 @@ interface CustomAPI {
     userProfiles: (
       sapIds: string[],
       options?: {
-        family?: "dashboard-market" | "project-mode-market" | "harness-market" | "customize-market"
+        family?: "dashboard-market" | "project-mode-market" | "awards-market" | "harness-market" | "customize-market"
       }
     ) => Promise<{ success: boolean; data?: DashboardAllUserItem[]; error?: string }>
     queryAllUser: () => Promise<{
@@ -3406,12 +3443,7 @@ interface CustomAPI {
       traces: DashboardTraceDetail[]
     }) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
     exportExcel: (
-      sheets: Array<{
-        name: string
-        header: string[]
-        rows: (string | number)[][]
-        summaryRows?: (string | number)[][]
-      }>,
+      sheets: import("../shared/dashboard-excel").DashboardExcelSheet[],
       options?: { fileName?: string }
     ) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
   }
@@ -3474,6 +3506,9 @@ interface CustomAPI {
       input: HarnessEnterpriseProjectDetailInput
     ) => Promise<HarnessEnterpriseProjectDetailResult>
     getProjectReviews: (input: HarnessProjectReviewInput) => Promise<HarnessProjectReviewResult>
+    getProjectRequirementCandidates: (
+      input: HarnessProjectRequirementCandidatesInput
+    ) => Promise<HarnessProjectRequirementCandidatesResult>
     cancelEnterpriseRequests: (
       requestScope: "board-batch" | "selected-project" | "reviews"
     ) => Promise<void>

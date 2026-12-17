@@ -1,3 +1,4 @@
+import { postCommitPushBatch, registerCommitPushAdmin } from "./dashboard-commit-push"
 import { fetchUserGenerationSplit } from "./user-generation-split"
 import {
   aggregateProductOperations,
@@ -24,19 +25,16 @@ import {
   partitionRunAnalysisStageAggs,
   type StagePartition
 } from "./project-run-analysis-stages"
+import type { RunAnalysisExportRequest } from "../../shared/project-run-analysis-metrics"
 import type {
   RunAnalysisData,
   RunAnalysisOptions,
-  RunAnalysisStageExportRequest,
-  RunAnalysisPluginStages,
   RunAnalysisRange,
   RunAnalysisSessionRequest
 } from "../../shared/project-run-analysis"
 import {
   fetchRunAnalysis,
   fetchRunAnalysisStages,
-  fetchRunAnalysisPluginStages,
-  groupRunAnalysisExportTargets,
   fetchRunAnalysisSessions,
   emptyRunAnalysisMetrics,
   fetchRunAnalysisThread,
@@ -45,7 +43,6 @@ import {
 import {
   makeMockRunAnalysis,
   makeMockRunAnalysisStages,
-  makeMockRunAnalysisPluginStages,
   mockRunAnalysisSessionIndexes,
   mockStageNames
 } from "./project-run-analysis-mock"
@@ -194,6 +191,11 @@ import {
   demoKnowledgePeople,
   demoOverviewGroups
 } from "./dashboard-knowledge-demo"
+import { isAwardRequest, readForAward } from "./dashboard-awards-request"
+import { awardAccountId, invalidAwardSapIds } from "./dashboard-awards-users"
+import { assembleAwardReport } from "./dashboard-awards-details"
+import { fetchAwardDetails } from "./dashboard-awards-query"
+import { makeAwardPreview } from "./dashboard-awards-preview"
 import { fetchKnowledgeUserDetailList } from "./dashboard-knowledge-user-details"
 import {
   fetchKnowledgeFileReaders,
@@ -391,6 +393,7 @@ import {
 } from "./dashboard-feature-delivery"
 import { makeMockFeatureDeliveryFacts } from "./feature-delivery-mock-data"
 import {
+  fetchPersonalEfficiencyProjectContext,
   fetchProjectMetricTelemetryScope,
   fetchProjectMetricOverview,
   fetchProjectMetricIndicatorExport,
@@ -501,15 +504,28 @@ function makeEsUnavailableError(
   return new Error("请检查网络连接后重试", { cause: lastError })
 }
 
+interface DashboardEsOptions {
+  timeoutMs?: number
+  outputByteLimit?: number
+  projection?: DashboardEsProjection
+  operation?: "search" | "field_caps"
+}
+
 async function esQuery(
   index: string,
   body: Record<string, unknown>,
-  options?: {
-    timeoutMs?: number
-    outputByteLimit?: number
-    projection?: DashboardEsProjection
-    operation?: "search" | "field_caps"
-  }
+  options?: DashboardEsOptions
+): Promise<unknown> {
+  // Keep the cancellation signal, but don't impose the interactive 15s timer on a report.
+  if (isAwardRequest())
+    return readForAward(() => esQueryOnce(index, body, { ...options, timeoutMs: 0 }))
+  return esQueryOnce(index, body, options)
+}
+
+async function esQueryOnce(
+  index: string,
+  body: Record<string, unknown>,
+  options?: DashboardEsOptions
 ): Promise<unknown> {
   if (options?.operation !== "field_caps") body = excludeTestProjectsFromQuery(index, body)
   const nodes = getEsNodes()
@@ -650,11 +666,11 @@ async function esQuerySmallFallback(
     const controller = new AbortController()
     const abort = (): void => controller.abort(new DashboardRequestCancelledError())
     signal?.addEventListener("abort", abort, { once: true })
-    const timeout = setTimeout(
+    const timeout = timeoutMs === 0 ? undefined : setTimeout(
       () => controller.abort(new Error("Dashboard ES request timed out")),
       timeoutMs
     )
-    timeout.unref()
+    timeout?.unref()
     try {
       const response = await fetch(`${node.replace(/\/+$/, "")}${path}`, {
         method,
@@ -2011,7 +2027,13 @@ async function saveDashboardWorkbook(
   sheets: DashboardExcelSheet[],
   options?: { fileName?: string; includeExportDate?: boolean }
 ): Promise<{ success: boolean; canceled?: boolean; filePath?: string }> {
-  const buffer = await buildDashboardExcelBuffer(sheets)
+  return saveDashboardExcelBuffer(await buildDashboardExcelBuffer(sheets), options)
+}
+
+async function saveDashboardExcelBuffer(
+  buffer: Buffer,
+  options?: { fileName?: string; includeExportDate?: boolean }
+): Promise<{ success: boolean; canceled?: boolean; filePath?: string }> {
   if (getDashboardRequestSignal()?.aborted) throw new DashboardRequestCancelledError()
   const win = BrowserWindow.getFocusedWindow()
   const exportName = safeExportFileName(options?.fileName || "运营面板数据")
@@ -7436,6 +7458,89 @@ async function fetchSkillDetail(
   }
 }
 
+async function fetchAwardsReport(range: TimeRange, names: string[], selectedRooms: string[]) {
+  const access = requireDashboardAwardsAccess()
+  const length = Date.parse(range.to) - Date.parse(range.from)
+  if (!Number.isFinite(length) || length < 0 || length > 366 * 86400000)
+    throw new Error("请选择有效的评奖日期")
+  let rooms = normalizeUpperOrgLv1List(selectedRooms)
+  if (!isDashboardProjectModeAdmin(access)) {
+    if (!access.upperOrgLv1 || (rooms.length && !rooms.includes(access.upperOrgLv1)))
+      throw new Error("无该室项目明细查看权限")
+    rooms = [access.upperOrgLv1]
+  }
+  const opts = { upperOrgLv1: rooms }
+  if (import.meta.env.DEV)
+    return makeAwardPreview(
+      range,
+      rooms,
+      makeMockAwardSkillContributions(names),
+      makeMockAwardUserApplications(),
+      makeMockAwardTeamBenchmark()
+    )
+  const scope: Record<string, unknown>[] = []
+  appendOptionalFilter(scope, buildDashboardOrgFilter(opts))
+  const warnings: string[] = []
+  // Independent reads share the dashboard worker's four dispatch slots. Avoid
+  // waiting for the slowest skill batch before starting the other datasets.
+  const [skills, users, teams, details, facts, knowledge] = await Promise.all([
+    fetchAwardSkillContributions(range, names, scope),
+    fetchAwardUserApplications(range, scope),
+    fetchAwardTeamBenchmark(range, scope),
+    fetchAwardDetails(
+      (index, body) => esQuery(getEsIndex(index), body),
+      range,
+      scope,
+      buildProjectModeCodeAggs(null, range),
+      botOverviewFilters(range, "custom", opts)
+    ),
+    fetchPersonalEfficiencyProjectContext(
+      { range, upperOrgLv1: rooms, factRefreshKey: Date.now() },
+      projectMetricDependencies(access)
+    ),
+    fetchKnowledgeUserDetails(opts)
+  ])
+  if (knowledge.unavailableReason) warnings.push("当前室范围无可用知识沉淀数据，相关列留空。")
+  if (!access.unrestricted) warnings.push("Bot 数据限当前账号的可访问范围。")
+  const lean = facts.projects.map(
+    ({
+      prjCode,
+      prjName,
+      roomName,
+      groupName,
+      developmentMode,
+      notAdjustFuns,
+      bugNum,
+      createDate,
+      firstStStartDate,
+      testLeadDays
+    }) => ({
+      prjCode,
+      prjName,
+      roomName,
+      groupName,
+      developmentMode,
+      notAdjustFuns,
+      bugNum,
+      createDate,
+      firstStStartDate,
+      testLeadDays,
+      creatorIds: []
+    })
+  )
+  return assembleAwardReport({
+    ...details,
+    range,
+    skills,
+    users,
+    teams,
+    lean,
+    knowledge: knowledge.items,
+    botRoom: access.unrestricted ? undefined : access.upperOrgLv1,
+    warnings
+  })
+}
+
 async function fetchAwardComposite(
   index: "trace" | "event",
   body: Record<string, unknown>,
@@ -7450,6 +7555,18 @@ async function fetchAwardComposite(
 // 限制单次请求大小，全部候选分批查询。
 const AWARD_QUERY_BATCH_SIZE = 100
 const AWARD_COMPOSITE_PAGE_SIZE = 500
+const AWARD_KEY_PAGE_SIZE = 2000
+
+// As in the dashboard user list, the indexed SAP ID is the employee key.
+// Exclude legacy placeholder values only in user metrics, never from overall activity.
+function awardUserFilter() {
+  return {
+    bool: {
+      filter: [buildNonEmptySapIdFilter()],
+      must_not: [{ terms: { sapId: invalidAwardSapIds } }]
+    }
+  }
+}
 
 /**
  * 技能贡献奖：对给定「个人构建」技能名集，按技能聚合跨室数 / 使用人数 / 调用数（trace 侧）
@@ -7457,14 +7574,15 @@ const AWARD_COMPOSITE_PAGE_SIZE = 500
  */
 async function fetchAwardSkillContributions(
   range: TimeRange,
-  skillNames: string[]
+  skillNames: string[],
+  scope: Record<string, unknown>[] = []
 ): Promise<DashboardAwardSkillContribution[]> {
   requireDashboardAwardsAccess()
   const entries = groupAwardSkillCandidates(skillNames)
   const { codeGenFilters, codeAdoptFilters, perBucketAggs } = buildProjectModeCodeAggs(
     null,
     range,
-    []
+    scope
   )
   const batches = await mapAwardBatches(entries, AWARD_QUERY_BATCH_SIZE, async (batch) => {
     const traceFilters = Object.fromEntries(
@@ -7485,7 +7603,7 @@ async function fetchAwardSkillContributions(
     const [traceRaw, eventRaw] = await Promise.all([
       esQuery(getEsIndex("trace"), {
         size: 0,
-        query: { bool: { filter: [timeRangeFilter("startedAt", range)] } },
+        query: { bool: { filter: [timeRangeFilter("startedAt", range), ...scope] } },
         aggs: {
           by_skill: {
             filters: { filters: traceFilters },
@@ -7495,13 +7613,8 @@ async function fetchAwardSkillContributions(
                 aggs: { cross_org: { cardinality: { field: "upperOrgLv1" } } }
               },
               real_users: {
-                filter: {
-                  bool: {
-                    filter: [{ exists: { field: "ystId" } }],
-                    must_not: [{ term: { ystId: "" } }]
-                  }
-                },
-                aggs: { users: { cardinality: { field: "ystId" } } }
+                filter: awardUserFilter(),
+                aggs: { users: { cardinality: { field: "sapId" } } }
               }
             }
           }
@@ -7537,11 +7650,11 @@ async function fetchAwardSkillContributions(
 }
 
 /**
- * 技能应用奖榜：按个人（ystId）聚合深度使用指标（trace 侧）+ 个人入库统计（code 事件侧）。
- * 分页读取全部用户，code 入库按 ystId join；技能种类按基础名去重。
+ * 技能应用奖按 sapId 分页聚合对话、去重会话、技能与代码。ystId 仅作为用户资料返回。
  */
 async function fetchAwardUserApplications(
-  range: TimeRange
+  range: TimeRange,
+  scope: Record<string, unknown>[] = []
 ): Promise<DashboardAwardUserApplication[]> {
   requireDashboardAwardsAccess()
 
@@ -7549,18 +7662,14 @@ async function fetchAwardUserApplications(
     size: 0,
     query: {
       bool: {
-        filter: [
-          timeRangeFilter("startedAt", range),
-          { exists: { field: "ystId" } },
-          { bool: { must_not: { term: { ystId: "" } } } }
-        ]
+        filter: [timeRangeFilter("startedAt", range), ...scope, awardUserFilter()]
       }
     },
     aggs: {
       users: {
         composite: {
           size: AWARD_COMPOSITE_PAGE_SIZE,
-          sources: [{ user: { terms: { field: "ystId" } } }]
+          sources: [{ user: { terms: { field: "sapId" } } }]
         },
         aggs: {
           latest_user_info: {
@@ -7584,12 +7693,13 @@ async function fetchAwardUserApplications(
   const { codeGenFilters, codeAdoptFilters, perBucketAggs } = buildProjectModeCodeAggs(
     null,
     range,
-    []
+    scope
   )
   const eventBody = {
     size: 0,
     query: {
       bool: {
+        filter: [awardUserFilter()],
         should: [{ bool: { filter: codeGenFilters } }, { bool: { filter: codeAdoptFilters } }],
         minimum_should_match: 1
       }
@@ -7598,9 +7708,18 @@ async function fetchAwardUserApplications(
       users: {
         composite: {
           size: AWARD_COMPOSITE_PAGE_SIZE,
-          sources: [{ user: { terms: { field: "ystId" } } }]
+          sources: [{ user: { terms: { field: "sapId" } } }]
         },
-        aggs: perBucketAggs
+        aggs: {
+          ...perBucketAggs,
+          latest_user_info: {
+            top_hits: {
+              size: 1,
+              sort: [{ eventTime: "desc" }],
+              _source: ["sapId", "ystId", "userName", "orgName", "upperOrgLv0", "upperOrgLv1"]
+            }
+          }
+        }
       }
     }
   }
@@ -7611,9 +7730,9 @@ async function fetchAwardUserApplications(
     aggs: {
       users: {
         composite: {
-          size: AWARD_COMPOSITE_PAGE_SIZE,
+          size: AWARD_KEY_PAGE_SIZE,
           sources: [
-            { user: { terms: { field: "ystId" } } },
+            { user: { terms: { field: "sapId" } } },
             { skill: { terms: { field: "usedSkills" } } }
           ]
         }
@@ -7625,38 +7744,42 @@ async function fetchAwardUserApplications(
     fetchAwardComposite("event", eventBody, "users"),
     fetchAwardComposite("trace", skillBody, "users")
   ])
+  const sapKey = (bucket: Record<string, unknown>) => asString(asRecord(bucket.key).user)
   const skillCounts = countAwardDistinctSkills(skillList, (key) => asString(key.user))
-  const codeByYst = new Map<string, DashboardCodeStats>()
-  for (const bucket of eventList) {
-    const yst = asString(asRecord(bucket.key).user)
-    if (yst) codeByYst.set(yst, normalizeCodeStatsFromContainer(bucket))
+  const events = new Map(eventList.map((bucket) => [sapKey(bucket), bucket]))
+  const traces = new Map(traceList.map((bucket) => [sapKey(bucket), bucket]))
+  function latestProfile(bucket?: Record<string, unknown>) {
+    const hits = asRecord(asRecord(bucket?.latest_user_info).hits).hits
+    return asRecord(asRecord(Array.isArray(hits) ? hits[0] : undefined)._source)
   }
 
-  return traceList
-    .map((b): DashboardAwardUserApplication | null => {
-      const bucket = asRecord(b)
-      const yst = asString(asRecord(bucket.key).user)
-      if (!yst) return null
-      const hits = asRecord(asRecord(bucket.latest_user_info).hits).hits
-      const firstHit = asRecord(Array.isArray(hits) ? hits[0] : undefined)
-      const src = asRecord(firstHit._source)
-      return {
-        sapId: asString(src.sapId),
-        ystId: yst,
-        userName: asString(src.userName),
-        orgName: readOrgText(src.orgName),
-        upperOrgLv0: readOrgText(src.upperOrgLv0),
-        upperOrgLv1: readOrgText(src.upperOrgLv1),
-        callCount: asNumber(bucket.doc_count),
-        skillCount: skillCounts.get(yst) ?? 0,
-        skillUsageCount: asNumber(asRecord(bucket.skill_usage_total).value),
-        toolCallCount: asNumber(asRecord(bucket.tool_calls).value),
-        threadCount: asNumber(asRecord(bucket.thread_count).value),
-        featureCount: asNumber(asRecord(bucket.feature_count).value),
-        codeStats: codeByYst.get(yst) ?? null
-      }
+  const rows: DashboardAwardUserApplication[] = []
+  // A code event may exist without a trace in this period.
+  for (const key of new Set([...traces.keys(), ...events.keys()])) {
+    const sapId = awardAccountId(key)
+    if (!sapId) continue
+    const trace = traces.get(key)
+    const event = events.get(key)
+    const src = latestProfile(trace)
+    const fallback = latestProfile(event)
+    rows.push({
+      sapId,
+      ystId:
+        awardAccountId(asString(src.ystId)) || awardAccountId(asString(fallback.ystId)) || undefined,
+      userName: readOrgText(src.userName) || readOrgText(fallback.userName) || "",
+      orgName: readOrgText(src.orgName) || readOrgText(fallback.orgName),
+      upperOrgLv0: readOrgText(src.upperOrgLv0) || readOrgText(fallback.upperOrgLv0),
+      upperOrgLv1: readOrgText(src.upperOrgLv1) || readOrgText(fallback.upperOrgLv1),
+      callCount: asNumber(trace?.doc_count),
+      skillCount: skillCounts.get(key) ?? 0,
+      skillUsageCount: asNumber(asRecord(trace?.skill_usage_total).value),
+      toolCallCount: asNumber(asRecord(trace?.tool_calls).value),
+      threadCount: asNumber(asRecord(trace?.thread_count).value),
+      featureCount: asNumber(asRecord(trace?.feature_count).value),
+      codeStats: event ? normalizeCodeStatsFromContainer(event) : null
     })
-    .filter((x): x is DashboardAwardUserApplication => x !== null)
+  }
+  return rows
 }
 
 /** 团队标杆奖：单个组织桶的 trace 侧指标聚合（室级与组级共用）。 */
@@ -7707,19 +7830,24 @@ function teamOrgKey(shi: string, group?: string): string {
  * 「使用超过人均次数的人数」在服务端用各用户桶就地算出；贡献技能数/覆盖室数为市场口径，前端补。
  */
 async function fetchAwardTeamBenchmark(
-  range: TimeRange
+  range: TimeRange,
+  scope: Record<string, unknown>[] = []
 ): Promise<DashboardAwardTeamBenchmarkRow[]> {
   requireDashboardAwardsAccess()
 
   const traceQuery = {
     bool: {
-      filter: [timeRangeFilter("startedAt", range), buildNonEmptyOrgLevelFilter("upperOrgLv1")]
+      filter: [
+        timeRangeFilter("startedAt", range),
+        buildNonEmptyOrgLevelFilter("upperOrgLv1"),
+        ...scope
+      ]
     }
   }
   const { codeGenFilters, codeAdoptFilters, perBucketAggs } = buildProjectModeCodeAggs(
     null,
     range,
-    []
+    scope
   )
   const eventQuery = {
     bool: {
@@ -7729,7 +7857,8 @@ async function fetchAwardTeamBenchmark(
   }
   const roomSources = [{ shi: { terms: { field: "upperOrgLv1" } } }]
   const groupSources = [...roomSources, { group: { terms: { field: "upperOrgLv0" } } }]
-  const userSource = { user: { terms: { field: "ystId" } } }
+  const userSource = { user: { terms: { field: "sapId" } } }
+  const userQuery = { bool: { filter: [traceQuery, awardUserFilter()] } }
   const skillSource = { skill: { terms: { field: "usedSkills" } } }
   const compositeBody = (
     sources: Record<string, unknown>[],
@@ -7739,7 +7868,7 @@ async function fetchAwardTeamBenchmark(
     size: 0,
     query,
     aggs: {
-      items: { composite: { size: AWARD_COMPOSITE_PAGE_SIZE, sources }, ...(aggs ? { aggs } : {}) }
+      items: { composite: { size: aggs ? AWARD_COMPOSITE_PAGE_SIZE : AWARD_KEY_PAGE_SIZE, sources }, ...(aggs ? { aggs } : {}) }
     }
   })
   // 分别分页读取室、组、用户、技能，避免嵌套 terms 的容量截断与桶数膨胀。
@@ -7752,8 +7881,8 @@ async function fetchAwardTeamBenchmark(
       index: "trace",
       body: compositeBody(groupSources, traceQuery, teamBenchmarkTraceMetricAggs())
     },
-    { index: "trace", body: compositeBody([...roomSources, userSource], traceQuery) },
-    { index: "trace", body: compositeBody([...groupSources, userSource], traceQuery) },
+    { index: "trace", body: compositeBody([...roomSources, userSource], userQuery) },
+    { index: "trace", body: compositeBody([...groupSources, userSource], userQuery) },
     { index: "trace", body: compositeBody([...roomSources, skillSource], traceQuery) },
     { index: "trace", body: compositeBody([...groupSources, skillSource], traceQuery) },
     { index: "event", body: compositeBody(roomSources, eventQuery, perBucketAggs) },
@@ -7770,10 +7899,8 @@ async function fetchAwardTeamBenchmark(
     aggs: {
       total_usage: { value_count: { field: "traceId" } },
       real_users: {
-        filter: {
-          bool: { filter: [{ exists: { field: "ystId" } }], must_not: [{ term: { ystId: "" } }] }
-        },
-        aggs: { total_users: { cardinality: { field: "ystId" } } }
+        filter: awardUserFilter(),
+        aggs: { total_users: { cardinality: { field: "sapId" } } }
       }
     }
   })
@@ -7791,7 +7918,7 @@ async function fetchAwardTeamBenchmark(
   const userCountsByOrg = new Map<string, number[]>()
   for (const bucket of [...roomUsers, ...groupUsers]) {
     const key = asRecord(bucket.key)
-    if (!asString(key.user)) continue
+    if (!awardAccountId(asString(key.user))) continue
     const owner = ownerKey(key)
     const counts = userCountsByOrg.get(owner) ?? []
     counts.push(asNumber(bucket.doc_count))
@@ -7814,6 +7941,15 @@ async function fetchAwardTeamBenchmark(
       totalPerCapitaUsage,
       codeStats: codeByOrg.get(owner) ?? null
     }
+  }
+  // Preserve organizations with code activity but no trace in the selected period.
+  for (const [rows, events] of [
+    [rooms, eventRooms],
+    [groups, eventGroups]
+  ]) {
+    const seen = new Set(rows.map((row) => ownerKey(asRecord(row.key))))
+    for (const e of events)
+      if (!seen.has(ownerKey(asRecord(e.key)))) rows.push({ key: e.key, doc_count: 0 })
   }
   const childrenByShi = new Map<string, DashboardAwardTeamBenchmarkRow[]>()
   for (const bucket of groups) {
@@ -7868,7 +8004,7 @@ async function fetchAwardTeamSkillCoverage(
       aggs: {
         items: {
           composite: {
-            size: AWARD_COMPOSITE_PAGE_SIZE,
+            size: AWARD_KEY_PAGE_SIZE,
             sources: [
               { shi: { terms: { field: "upperOrgLv1" } } },
               { skill: { terms: { field: "usedSkills" } } }
@@ -14604,7 +14740,8 @@ function runAnalysisSnapshotFilters(
 
 async function fetchProjectRunAnalysis(
   range: RunAnalysisRange,
-  options: RunAnalysisOptions = {}
+  options: RunAnalysisOptions = {},
+  includeStages = false
 ): Promise<RunAnalysisData> {
   const access = requireDashboardProjectModeAccess()
   if (
@@ -14645,6 +14782,8 @@ async function fetchProjectRunAnalysis(
     range,
     membership
   }
+  // Full exports use a fresh stage breakdown and never read or replace a list cache entry.
+  if (includeStages) return fetchRunAnalysis({ ...scope, includeStages }, esQuery)
   const key = JSON.stringify([scope, projectModeTestScopeCacheKey()])
   const cached = runAnalysisCache.get(key)
   if (cached && !options.refresh) return cached
@@ -15527,9 +15666,11 @@ async function fetchKnowledgePeopleForScope(
     return { items: demoKnowledgePeople(getDemoKnowledgeRoomIds(), orgIds) }
   }
   const url = (import.meta.env.VITE_KNOWLEDGE_OVERVIEW_BASE_URL as string | undefined)?.trim() ?? ""
-  return {
-    items: await fetchKnowledgeUserDetailList(url, orgIds, getDashboardRequestSignal())
-  }
+  const signal = getDashboardRequestSignal()
+  const items = isAwardRequest()
+    ? await readForAward(() => fetchKnowledgeUserDetailList(url, orgIds, signal, fetch, 0))
+    : await fetchKnowledgeUserDetailList(url, orgIds, signal)
+  return { items }
 }
 
 function requireKnowledgeDrilldownRoom(roomId: string, opts: OrgFilterOptions | undefined): void {
@@ -16583,6 +16724,20 @@ async function runDashboardHandlerInProjectScope<T>(
     ) {
       requireDashboardProjectAnalysisAgentAccess()
     }
+    if (channel === "dashboard:awardsReport" || channel === "dashboard:awardsTeamSkillCoverage") {
+      requireDashboardAwardsAccess()
+      if (import.meta.env.DEV) return operation()
+      // Exclude by project ID even when the creator and the person using it belong to different rooms.
+      return await withProjectModeTestExclusion(
+        {
+          eventIndex: getEsIndex("event"),
+          traceIndex: getEsIndex("trace"),
+          accessFilters: [],
+          query: esQuery
+        },
+        operation
+      )
+    }
     if (import.meta.env.DEV || !excludesTestProjects(channel, args)) return operation()
     const access = requireDashboardProjectModeAccess()
     const scope = testProjectLookupScope(channel, args)
@@ -16662,6 +16817,7 @@ function getSkillEvalRequestFamily(options?: DashboardSkillEvalOptions): string 
 type DashboardUserProfilesFamily =
   | "dashboard-market"
   | "project-mode-market"
+  | "awards-market"
   | "harness-market"
   | "customize-market"
 
@@ -16672,6 +16828,7 @@ interface DashboardUserProfilesOptions {
 const DASHBOARD_USER_PROFILES_FAMILIES = new Set<DashboardUserProfilesFamily>([
   "dashboard-market",
   "project-mode-market",
+  "awards-market",
   "harness-market",
   "customize-market"
 ])
@@ -16821,7 +16978,31 @@ function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions
   return aggregateProductOperations(events, range)
 }
 
-export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
+// Manual corrections must target only the user's documents selected at preview time.
+async function writeCommitPushMark(ndjson: string): Promise<unknown> {
+  const index = getEsIndex("event")
+  const node = getEsNodes()[0]?.replace(/\/+$/, "")
+  if (!node || !/^[a-z0-9][a-z0-9._-]*$/.test(index)) throw new Error("请检查事件索引配置")
+  const auth = getEsAuth()
+  const headers: Record<string, string> = {}
+  if (auth) {
+    headers.Authorization =
+      "Basic " + Buffer.from(auth.username + ":" + auth.password).toString("base64")
+  }
+  return postCommitPushBatch(`${node}/${index}`, headers, ndjson, readBoundedFallbackBytes)
+}
+
+export function registerDashboardHandlers(
+  _ipcMain: typeof ipcMain,
+  getMainWindow: () => BrowserWindow | null = () => null
+): void {
+  registerCommitPushAdmin(
+    _ipcMain,
+    import.meta.env.DEV ? () => null : getMainWindow,
+    (body) => esQuery(getEsIndex("event"), body, { outputByteLimit: 4 * 1024 * 1024 }),
+    writeCommitPushMark
+  )
+
   registerProjectReportHandlers({
     register: (channel, handler, latest) => {
       if (latest) registerLatestDashboardHandler(_ipcMain, channel, handler)
@@ -17567,35 +17748,49 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
   )
   registerLatestDashboardHandler(
     _ipcMain,
-    "dashboard:projectModeRunAnalysisExportStages",
+    "dashboard:projectModeRunAnalysisExport",
     async (
       _,
       range: RunAnalysisRange,
       options: RunAnalysisOptions,
-      request: RunAnalysisStageExportRequest
+      request: RunAnalysisExportRequest
     ) => {
+      const started = Date.now()
+      const label = "projectModeRunAnalysisExport"
       try {
-        const inventory = import.meta.env.DEV
-          ? makeMockRunAnalysis(range, options)
-          : await fetchProjectRunAnalysis(range, { ...options, refresh: false })
-        const groups = groupRunAnalysisExportTargets(inventory.rows, request.targets)
-        const plugins: RunAnalysisPluginStages[] = []
-        const filters = import.meta.env.DEV
-          ? []
-          : projectModeTraceFilters(
-              null,
-              buildProjectModeOrgFilter(options, requireDashboardProjectModeAccess())
-            )
-        for (const [adapterName, features] of groups) {
-          const stages = import.meta.env.DEV
-            ? makeMockRunAnalysisPluginStages(features)
-            : await fetchRunAnalysisPluginStages(esQuery, getEsIndex("trace"), filters, features, request.asOf)
-          plugins.push({ adapterName, stages })
-        }
-        return { success: true, data: plugins }
+        console.info(`[Dashboard] ${label} started`, {
+          membership: options.membership,
+          mode: request.mode
+        })
+        const data = import.meta.env.DEV
+          ? makeMockRunAnalysis(range, options, true)
+          : await fetchProjectRunAnalysis(range, options, true)
+        if (getDashboardRequestSignal()?.aborted) throw new DashboardRequestCancelledError()
+        const { buildRunAnalysisWorkbook } = await import("./project-run-analysis-workbook")
+        const { buffer, fileName, matchedCount, pluginCount } = buildRunAnalysisWorkbook(
+          data,
+          request
+        )
+        console.info(`[Dashboard] ${label} workbook ready`, {
+          matchedCount,
+          pluginCount,
+          durationMs: Date.now() - started
+        })
+        const result = await saveDashboardExcelBuffer(buffer, { fileName, includeExportDate: false })
+        console.info(`[Dashboard] ${label} ${result.canceled ? "canceled" : "saved"}`, {
+          durationMs: Date.now() - started
+        })
+        return { ...result, matchedCount, pluginCount }
       } catch (e) {
-        logDashboardRequestError("projectModeRunAnalysisExportStages", e)
-        return { success: false, error: e instanceof Error ? e.message : String(e) }
+        if (isDashboardRequestCancelled(e) || isDashboardEsRequestCancelled(e)) throw e
+        logDashboardRequestError(label, e)
+        const error =
+          (e as NodeJS.ErrnoException)?.code === "EBUSY"
+            ? "文件被占用，请关闭已打开的 Excel 文件或另存为其他文件名"
+            : e instanceof Error
+              ? e.message
+              : String(e)
+        return { success: false, error }
       }
     }
   )
@@ -18245,47 +18440,12 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
 
   registerLatestDashboardHandler(
     _ipcMain,
-    "dashboard:awardsSkillContributions",
-    async (_, range: TimeRange, skillNames: string[]) => {
-      if (import.meta.env.DEV) {
-        return { success: true, data: makeMockAwardSkillContributions(skillNames) }
-      }
+    "dashboard:awardsReport",
+    async (_, range: TimeRange, skillNames: string[], rooms: string[]) => {
       try {
-        return { success: true, data: await fetchAwardSkillContributions(range, skillNames) }
+        return { success: true, data: await fetchAwardsReport(range, skillNames, rooms) }
       } catch (e) {
-        logDashboardRequestError("awardsSkillContributions", e)
-        return { success: false, error: e instanceof Error ? e.message : String(e) }
-      }
-    }
-  )
-
-  registerLatestDashboardHandler(
-    _ipcMain,
-    "dashboard:awardsUserApplications",
-    async (_, range: TimeRange) => {
-      if (import.meta.env.DEV) {
-        return { success: true, data: makeMockAwardUserApplications() }
-      }
-      try {
-        return { success: true, data: await fetchAwardUserApplications(range) }
-      } catch (e) {
-        logDashboardRequestError("awardsUserApplications", e)
-        return { success: false, error: e instanceof Error ? e.message : String(e) }
-      }
-    }
-  )
-
-  registerLatestDashboardHandler(
-    _ipcMain,
-    "dashboard:awardsTeamBenchmark",
-    async (_, range: TimeRange) => {
-      if (import.meta.env.DEV) {
-        return { success: true, data: makeMockAwardTeamBenchmark() }
-      }
-      try {
-        return { success: true, data: await fetchAwardTeamBenchmark(range) }
-      } catch (e) {
-        logDashboardRequestError("awardsTeamBenchmark", e)
+        logDashboardRequestError("awardsReport", e)
         return { success: false, error: e instanceof Error ? e.message : String(e) }
       }
     }
@@ -18654,12 +18814,7 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
     "dashboard:exportExcel",
     async (
       _,
-      sheets: Array<{
-        name: string
-        header: string[]
-        rows: (string | number)[][]
-        summaryRows?: (string | number)[][]
-      }>,
+      sheets: DashboardExcelSheet[],
       options?: { fileName?: string }
     ) => {
       try {

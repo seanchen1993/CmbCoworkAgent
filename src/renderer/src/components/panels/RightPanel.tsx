@@ -1,3 +1,4 @@
+import { DocumentPreviewSlot } from "./DocumentPreviewSlot"
 import { ProjectPluginDevelopmentGuide } from "@/components/customize/ProjectPluginDevelopmentGuide"
 import {
   createContext,
@@ -365,6 +366,7 @@ function ResizeHandle({ onDrag }: ResizeHandleProps): React.JSX.Element {
 }
 
 interface RightPanelProps {
+  showDocument?: boolean
   threadId?: string | null
   moduleMode: RightModule
   sideFileReading?: OrdinaryPreviewSession["reading"]
@@ -568,6 +570,7 @@ const RightPanelStreamEffects = memo(function RightPanelStreamEffects({
 })
 
 export function RightPanel({
+  showDocument = false,
   threadId,
   moduleMode,
   previewOnly = false,
@@ -2296,7 +2299,8 @@ export function RightPanel({
         </div>
       )}
 
-      {moduleMode === "preview" && inlinePreview && (
+      {moduleMode === "preview" && showDocument && <DocumentPreviewSlot header />}
+      {moduleMode === "preview" && !showDocument && inlinePreview && (
         <div className="flex min-h-0 flex-1 flex-col rounded-2xl bg-background-elevated">
           <div className="flex min-h-0 flex-1 flex-col bg-background-elevated">
             <div className="flex h-9 shrink-0 items-center border-b border-border/70 px-3">
@@ -2326,7 +2330,7 @@ export function RightPanel({
         </div>
       )}
 
-      {moduleMode === "preview" && !inlinePreview && (
+      {moduleMode === "preview" && !showDocument && !inlinePreview && (
         <div className="flex min-h-0 flex-1 flex-col rounded-2xl bg-background-elevated">
           <div
             data-testid="resource-preview-surface"

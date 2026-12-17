@@ -279,6 +279,7 @@ async function executeRequest(
     }
     const { recordPublishedTaskCommit } = await import("../ipc/models")
     if (subject.kind === "thread") await recordPublishedTaskCommit({
+      gitRoot,
       threadId,
       workspacePath: binding.workspacePath,
       worktreePath: target,

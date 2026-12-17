@@ -1,4 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { AsyncLocalStorage } from "node:async_hooks"
+import { createHash } from "node:crypto"
 import { ContextOverflowError } from "@langchain/core/errors"
 import type { BaseLanguageModel } from "@langchain/core/language_models/base"
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models"
@@ -35,7 +37,11 @@ import {
   summaryRetryByteBudget
 } from "./context-compaction-recovery"
 import { BOT_PREPARED_USER_REQUEST_KEY } from "./agent-run-service"
-import { isDesktopChatImageScope } from "./chat-image-middleware"
+import {
+  CHAT_IMAGE_REQUEST_CONTEXT,
+  isDesktopChatImageScope,
+  type ChatImageRequestContext
+} from "./chat-image-middleware"
 
 export interface ContextSize {
   type: "messages" | "tokens" | "fraction"
@@ -51,6 +57,10 @@ export interface TruncateArgsSettings {
 
 export interface CmbSummarizationMiddlewareOptions {
   chatImageMessageScope?: import("./chat-image-middleware").ChatImageMessageScope
+  projectSummaryHistory?: (messages: BaseMessage[]) => BaseMessage[]
+  projectArchiveHistory?: (messages: BaseMessage[]) => BaseMessage[]
+  /** Application estimates for the selected outbound images, indexed by message. */
+  getImageTokenEstimates?: (messages: BaseMessage[], context?: ChatImageRequestContext) => number[]
   projectMessages?: (messages: BaseMessage[]) => BaseMessage[]
   projectedImageTokens?: (messages: BaseMessage[]) => number
   model: string | BaseChatModel | BaseLanguageModel
@@ -167,7 +177,6 @@ const CONTEXT_OVERFLOW_MESSAGE_PATTERNS = [
   /context window exceeds limit/i,
   /exceeded model token limit/i,
   /context[_ ]length[_ ]exceeded/i,
-  /request entity too large/i,
   /model_context_window_exceeded/i,
   /current message.*exceeds budget/i
 ]
@@ -233,11 +242,6 @@ export function isCmbContextOverflow(error: unknown): boolean {
     if (ContextOverflowError.isInstance(current)) return true
     if (isGatewayContextOverflow(current)) return true
 
-    if (typeof current === "object") {
-      const record = current as Record<string, unknown>
-      if (record.status === 413 || record.statusCode === 413) return true
-    }
-
     const candidates = overflowCandidateStrings(current)
     if (
       candidates.some((candidate) => {
@@ -285,7 +289,8 @@ export const SummarizationEventSchema = z.object({
   // Imported responses may describe a different prompt or model. Use provider
   // usage only from responses at or after this raw message index in a fork.
   usageStartIndex: z.number().int().nonnegative().optional(),
-  archiveIncomplete: z.boolean().optional()
+  archiveIncomplete: z.boolean().optional(),
+  attachmentProjection: z.string().optional()
 })
 
 export type SummarizationEvent = z.infer<typeof SummarizationEventSchema>
@@ -861,7 +866,7 @@ export function renderConversationHistoryMessages(
   return renderMessagesAsSummaryXml(prepareHistoryArchiveMessages(archived))
 }
 
-function renderSummaryTranscript(messages: BaseMessage[]): string {
+function renderSummaryRequest(messages: BaseMessage[]): string {
   return renderMessagesAsSummaryXml(
     prepareSummaryModelRequest(prepareStructuredSummaryMessages(messages))
   )
@@ -1079,6 +1084,33 @@ function computeSummarizationDefaults(resolvedModel: BaseChatModel): {
  * compaction), bounded invalid-handoff retries, and a no-text fallback model.
  */
 export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddlewareOptions) {
+  // Recovery selection belongs to one invocation, including nested asynchronous
+  // compaction attempts. Concurrent and subsequent turns must not inherit it.
+  const imageRequestContexts = new AsyncLocalStorage<ChatImageRequestContext>()
+  const projectHistory = (messages: BaseMessage[]) => options.projectSummaryHistory?.(messages) ?? messages
+
+  const archiveHistory = options.projectArchiveHistory ?? projectHistory
+
+  // An inherited handoff can include paraphrases of an input that is now excluded. Rebuild
+  // from the checkpoint if its summarized prefix no longer has the same provider view.
+  function attachmentProjection(messages: BaseMessage[], cutoff: number) {
+    if ((!options.projectSummaryHistory && !options.projectArchiveHistory) || !cutoff) return undefined
+    const prefix = messages.slice(0, cutoff)
+    const projected = archiveHistory(prefix)
+    if (prefix.length === projected.length && prefix.every((message, i) => message === projected[i]))
+      return undefined
+    const original = new Set(prefix)
+    const retained = new Set(projected)
+    const hash = createHash("sha256")
+    for (const [i, message] of prefix.entries()) {
+      if (!retained.has(message)) hash.update(JSON.stringify([i, message.id]))
+    }
+    for (const message of projected) {
+      if (!original.has(message))
+        hash.update(JSON.stringify([message.id, message.content, userRequestText(message)]))
+    }
+    return hash.digest("hex")
+  }
   const {
     model,
     fallbackModel,
@@ -1356,16 +1388,33 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     return Array.isArray(images) ? images.length : 0
   }
 
-  function imageBudgetCutoff(messages: BaseMessage[]): number {
-    let count = 0
-    let nextUser = messages.length
-    for (let index = messages.length - 1; index >= 0; index--) {
-      if (!isRealUserMessage(messages[index])) continue
-      count += outboundImageCount(messages[index])
-      if (count > 3) return nextUser
-      nextUser = index
+  function imageTokenEstimates(
+    messages: BaseMessage[],
+    context = imageRequestContexts.getStore()
+  ): number[] {
+    return options.getImageTokenEstimates?.(messages, context) ?? messages.map(() => 0)
+  }
+
+  function calibrateTextEstimateAfterOverflow(
+    messages: BaseMessage[],
+    estimatedTokens: number,
+    contextWindow: number | undefined
+  ): void {
+    // A rejected image request cannot reveal the text/token ratio: its pixel
+    // cost is provider-specific. Scaling the entire prompt from that rejection
+    // can block the bounded recovery attempt and poison subsequent turns.
+    const hasImages = imageTokenEstimates(messages).some((tokens) => tokens > 0)
+    const imageContext = imageRequestContexts.getStore()
+    if (imageContext) imageContext.omitHistoryImages = true
+    if (
+      !contextWindow ||
+      estimatedTokens <= 0 ||
+      hasImages
+    ) return
+    const observedRatio = contextWindow / estimatedTokens
+    if (observedRatio > tokenEstimationMultiplier) {
+      tokenEstimationMultiplier = observedRatio * 1.1
     }
-    return 0
   }
 
   function countTotalTokens(
@@ -1381,8 +1430,12 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       tools && Array.isArray(tools) && tools.length > 0
         ? (tools as Array<Record<string, unknown>>)
         : null
-    // Reserve context for normalized pixels before the final request materializes them.
-    const imageTokens = messages.reduce((sum, message) => sum + outboundImageCount(message) * 4096, 0)
+    // Reserve only pixels selected for this request; omitted history consumes no image tokens.
+    const imageTokens = imageTokenEstimates(messages, {
+      systemMessage,
+      tools: Array.isArray(tools) ? tools : undefined,
+      omitHistoryImages: imageRequestContexts.getStore()?.omitHistoryImages
+    }).reduce((sum, tokens) => sum + tokens, 0)
     return countTokensApproximately(countedMessages, toolsArray) + imageTokens +
       (systemMessage ? options.projectedImageTokens?.(messages) ?? 0 : 0)
   }
@@ -1445,7 +1498,12 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       if (!AIMessage.isInstance(message)) continue
       const reportedTokens = reportedUsageTokens(message)
       if (reportedTokens == null) continue
-      const appendedTokens = countTokensApproximately(messages.slice(index + 1))
+      // Select against the complete request so an omitted older image cannot reappear
+      // merely because the usage tail was evaluated in isolation.
+      const appendedImageTokens = imageTokenEstimates(messages)
+        .slice(index + 1)
+        .reduce((sum, tokens) => sum + tokens, 0)
+      const appendedTokens = countTokensApproximately(messages.slice(index + 1)) + appendedImageTokens
       return {
         tokens: Math.max(approximateTotal, Math.ceil(reportedTokens.total + appendedTokens)),
         reportedTotalTokens: reportedTokens.total,
@@ -1624,15 +1682,27 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     messages: BaseMessage[],
     state: Record<string, unknown>,
     owner?: string,
-    initialOwnerSessionId?: string
+    initialOwnerSessionId?: string,
+    replace = false
   ): Promise<string | null> {
     const filePath = getHistoryPath(state, owner, initialOwnerSessionId)
     const legacyFilePath = getLegacyHistoryPath(state, owner, initialOwnerSessionId)
-    const newSection = `## Summarized at ${new Date().toISOString()}\n\n${renderConversationHistoryMessages(messages)}\n\n`
+    const archived = archiveHistory(messages)
+    const newSection = `## Summarized at ${new Date().toISOString()}\n\n${renderConversationHistoryMessages(archived)}\n\n`
     const sectionBytes = new TextEncoder().encode(newSection)
 
     try {
       const internalBackend = resolvedBackend as InternalArtifactBackend
+      if (replace) {
+        // Never append a newly authorized section to bytes produced under the old scope.
+        const result = internalBackend.writeInternalArtifact
+          ? await internalBackend.writeInternalArtifact(filePath, newSection)
+          : resolvedBackend.uploadFiles
+            ? (await resolvedBackend.uploadFiles([[filePath, sectionBytes]]))[0]
+            : await resolvedBackend.write(filePath, newSection)
+        if (result?.error) throw new Error(result.error)
+        return filePath
+      }
       const supportsInternalAppend = Boolean(
         internalBackend.appendInternalArtifact && internalBackend.writeInternalArtifact
       )
@@ -1656,7 +1726,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
           // A missing history file is expected on first compaction.
         }
       }
-      if (managedArtifactExists !== true && !existingBytes && legacyFilePath) {
+      const projected = archived.length !== messages.length || archived.some((message, i) => message !== messages[i])
+      if (managedArtifactExists !== true && !existingBytes && legacyFilePath && !projected) {
         if (resolvedBackend.downloadFiles) {
           try {
             const responses = await resolvedBackend.downloadFiles([legacyFilePath])
@@ -1721,6 +1792,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     maxAdditionalAttempts?: number,
     fitInheritedHandoff = false
   ): Promise<string> {
+    messages = projectHistory(messages)
     let attemptMessages = fitInheritedHandoff ? messages.map(sanitizeSummaryMedia) : messages
     let attemptInitialRequest = initialUserRequest
     let attemptLatestRequest = latestUserRequest
@@ -1781,7 +1853,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       buildRequest: (transcript: string, compactInstructions?: boolean) => BaseMessage[]
     ): boolean => {
       const compactRequestBytes = (): number =>
-        summaryRequestBytes(buildRequest(renderSummaryTranscript(attemptMessages), true))
+        summaryRequestBytes(buildRequest(renderSummaryRequest(attemptMessages), true))
       if (fitInheritedHandoff) {
         const contentBudget = Math.min(byteBudget, inputTarget ?? Infinity)
         if (preferCompleteTranscript && compactRequestBytes() <= byteBudget) return false
@@ -1827,7 +1899,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       const withHandoff = (remaining: BaseMessage[]): BaseMessage[] =>
         handoff ? [handoff, ...remaining] : remaining
       const fitsRequest = (messages: BaseMessage[]): boolean => {
-        const transcript = renderSummaryTranscript(withHandoff(messages))
+        const transcript = renderSummaryRequest(withHandoff(messages))
         return summaryRequestBytes(buildRequest(transcript)) <= byteBudget ||
           (preferCompleteTranscript && summaryRequestBytes(buildRequest(transcript, true)) <= byteBudget)
       }
@@ -1901,11 +1973,11 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
           }
         })
       ]
-      let conversationTranscript = renderSummaryTranscript(attemptMessages)
+      let conversationTranscript = renderSummaryRequest(attemptMessages)
       if (!preflightChecked && retryByteBudget !== undefined &&
           summaryRequestBytes(buildRequest(conversationTranscript)) > retryByteBudget) {
         trimMessagesForRetry(retryByteBudget, inputTarget, buildRequest)
-        conversationTranscript = renderSummaryTranscript(attemptMessages)
+        conversationTranscript = renderSummaryRequest(attemptMessages)
       }
       const summaryMessages =
         retryByteBudget === undefined
@@ -2007,7 +2079,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
         let nextRequest: BaseMessage[]
         try {
           nextRequest = fitSummaryRequestToBytes(
-            renderSummaryTranscript(attemptMessages),
+            renderSummaryRequest(attemptMessages),
             retryByteBudget,
             buildRequest,
             preferCompleteTranscript
@@ -2053,7 +2125,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     owner?: string,
     initialOwnerSessionId?: string,
     historyMessages: BaseMessage[] = messagesToSummarize,
-    fitInheritedHandoff = false
+    fitInheritedHandoff = false,
+    replaceArchive = false
   ): Promise<{
     summary: string
     filePath: string | null
@@ -2081,7 +2154,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       historyMessages,
       state,
       owner,
-      initialOwnerSessionId
+      initialOwnerSessionId,
+      replaceArchive
     )
     // Local archival writes are intentionally allowed to finish once started,
     // but a cancellation that arrives during that short window must prevent
@@ -2117,7 +2191,9 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     owner?: string,
     historySourceMessages: BaseMessage[] = truncatedMessages,
     diagnostics?: CompactionDiagnostics,
-    rejectedRequest?: { error: unknown }
+    rejectedRequest?: { error: unknown },
+    previousEvent?: SummarizationEvent,
+    replaceArchive = false
   ): Promise<any> {
     const invokeShortHandoff = async (
       summaryMessage: HumanMessage,
@@ -2143,7 +2219,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
         !request.state._summarizationSessionId)
         ? `session_${crypto.randomUUID().substring(0, 8)}`
         : undefined
-    const previousEvent = getValidSummarizationEvent(request.state, owner)
+    const initialUserRequest = findInitialUserRequest(truncatedMessages, archiveHistory(request.messages))
     const nextUsageStartIndex =
       previousEvent?.usageStartIndex === undefined
         ? undefined
@@ -2157,8 +2233,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     const summaryAttemptBudget: SummaryAttemptBudget = {
       used: 0, limit: MAX_SUMMARY_MODEL_ATTEMPTS, diagnostics
     }
-    let cutoffIndex = Math.max(determineCutoffIndex(truncatedMessages, maxInputTokens),
-      imageBudgetCutoff(truncatedMessages))
+    let cutoffIndex = determineCutoffIndex(truncatedMessages, maxInputTokens)
     // DeepAgents Python refuses token-based compaction when it cannot preserve
     // any message. CmbCowork intentionally still supports summarizing one
     // oversized raw user/tool message, but a chained cutoff of 1 is different:
@@ -2180,7 +2255,6 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     }
     if (noProgress && rejectedRequest && previousEvent?.usageStartIndex !== undefined) {
       const tail = truncatedMessages.slice(1)
-      const initialUserRequest = findInitialUserRequest(truncatedMessages, request.messages)
       const lastPromptAnchor = readSummaryPromptInitialRequest(previousEvent.summaryMessage, initialUserRequest)
       const inputBudget = postCompactionInputBudgetTokens ?? maxInputTokens
       const count = (messages: BaseMessage[]): number =>
@@ -2280,28 +2354,45 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     if (noProgress) {
       request.runtime?.signal?.throwIfAborted()
       cutoffIndex = truncatedMessages.length
-      diagnostics?.record("force_whole_conversation", {
-        reason: "provider_overflow_within_keep_budget",
-        cutoffIndex
-      })
     }
 
-    const latestUserIndex = truncatedMessages.map(isRealUserMessage).lastIndexOf(true)
-    const currentHasImages = outboundImageCount(truncatedMessages[latestUserIndex]) > 0
-    if (currentHasImages && latestUserIndex < cutoffIndex) {
-      if (noProgress || latestUserIndex === 0) throw new Error("当前图片轮次超出模型上下文，请减少图片后重试")
-      cutoffIndex = latestUserIndex
+    const scope = options.chatImageMessageScope
+    const exactMessageId = scope && scope !== "desktop" ? scope.messageId : undefined
+    const exactUserIndex = exactMessageId
+      ? truncatedMessages.findIndex(message => message.id === exactMessageId && isRealUserMessage(message))
+      : -1
+    const currentUserIndex = exactUserIndex >= 0
+      ? exactUserIndex
+      : truncatedMessages.map(isRealUserMessage).lastIndexOf(true)
+    const pendingAttachment = exactUserIndex >= 0 && options.projectArchiveHistory &&
+      !options.projectArchiveHistory([truncatedMessages[exactUserIndex]]).length
+    const currentHasImages = (imageTokenEstimates(truncatedMessages)[currentUserIndex] ?? 0) > 0 ||
+      outboundImageCount(truncatedMessages[currentUserIndex]) > 0
+    if ((currentHasImages || pendingAttachment) && currentUserIndex < cutoffIndex) {
+      // A provider rejection may expose a local underestimate inside the keep
+      // budget. Evict real history before the image when that advances raw state;
+      // rewriting only an existing synthetic summary would make no progress.
+      if (currentUserIndex === 0 || (previousEvent != null && currentUserIndex <= 1))
+        throw new Error(pendingAttachment && !currentHasImages ? "当前附件轮次超出模型上下文，请减少附件后重试" : "当前图片轮次超出模型上下文，请减少图片后重试")
+      cutoffIndex = currentUserIndex
+    }
+    if (noProgress) {
+      diagnostics?.record(
+        cutoffIndex === truncatedMessages.length
+          ? "force_whole_conversation"
+          : "force_history_before_current_image",
+        { reason: "provider_overflow_within_keep_budget", cutoffIndex }
+      )
     }
 
     const messagesToSummarize = truncatedMessages.slice(0, cutoffIndex)
     const preservedMessages = truncatedMessages.slice(cutoffIndex)
     const historyMessagesToSummarize = historySourceMessages.slice(0, cutoffIndex)
     const preservedHistoryMessages = historySourceMessages.slice(cutoffIndex)
-    const initialUserRequest = findInitialUserRequest(truncatedMessages, request.messages)
     const forceWholeFork = noProgress && hasInheritedHandoff
-    const latestUserRequest = preservedMessages.some(isRealUserMessage)
+    const latestUserRequest = projectHistory(preservedMessages).some(isRealUserMessage)
       ? null
-      : findLatestUserRequest(messagesToSummarize)
+      : findLatestUserRequest(projectHistory(messagesToSummarize))
     const outerInputBudget =
       typeof postCompactionInputBudgetTokens === "number" && postCompactionInputBudgetTokens > 0
         ? postCompactionInputBudgetTokens
@@ -2330,6 +2421,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     const lastPromptAnchor = previousEvent
       ? readSummaryPromptInitialRequest(previousEvent.summaryMessage, initialUserRequest)
       : initialUserRequest
+    const prefixCutoff = previousEvent ? previousEvent.cutoffIndex + cutoffIndex - 1 : cutoffIndex
+    let projectedPrefix = attachmentProjection(request.messages, prefixCutoff)
     const summaryResult = await summarizeMessages(
       messagesToSummarize,
       resolvedModel,
@@ -2344,7 +2437,8 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       owner,
       initialOwnerSessionId,
       historyMessagesToSummarize,
-      hasInheritedHandoff
+      hasInheritedHandoff,
+      replaceArchive
     )
 
     let finalFilePath = summaryResult.filePath
@@ -2369,12 +2463,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       } catch (error) {
         if (!isCmbContextOverflow(error)) throw error
         needsWholeConversationRetry = true
-        if (maxInputTokens && modifiedTokens > 0) {
-          const observedRatio = maxInputTokens / modifiedTokens
-          if (observedRatio > tokenEstimationMultiplier) {
-            tokenEstimationMultiplier = observedRatio * 1.1
-          }
-        }
+        calibrateTextEstimateAfterOverflow(modifiedMessages, modifiedTokens, maxInputTokens)
       }
     } else {
       console.warn(
@@ -2382,14 +2471,14 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       )
     }
 
-    if (needsWholeConversationRetry && currentHasImages) {
-      throw new Error("当前图片轮次超出模型上下文，请减少图片后重试")
+    if (needsWholeConversationRetry && (currentHasImages || pendingAttachment)) {
+      throw new Error(pendingAttachment && !currentHasImages ? "当前附件轮次超出模型上下文，请减少附件后重试" : "当前图片轮次超出模型上下文，请减少图片后重试")
     }
     if (needsWholeConversationRetry) {
       // Keep the active request available even when tool results follow it
       // and the byte fitter keeps only the edges of the transcript.
       const wholeLatestUserRequest = hasInheritedHandoff
-        ? forceWholeFork ? latestUserRequest : findLatestUserRequest(truncatedMessages)
+        ? forceWholeFork ? latestUserRequest : findLatestUserRequest(projectHistory(truncatedMessages))
         : null
       let wholeSummary = summaryResult.summary
       let retryEstimatedTokens = estimatedModifiedTokens
@@ -2398,6 +2487,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       // A forced fork compaction already summarized the complete effective
       // input. Use its remaining attempt to shorten that handoff if needed.
       if (!forceWholeFork) {
+        projectedPrefix = attachmentProjection(request.messages, request.messages.length)
         const retryResult = await summarizeMessages(
           truncatedMessages,
           resolvedModel,
@@ -2520,6 +2610,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       update: {
         _summarizationEvent: {
           cutoffIndex: finalStateCutoffIndex,
+          ...(projectedPrefix && { attachmentProjection: projectedPrefix }),
           summaryMessage: finalSummaryMessage,
           filePath: finalFilePath,
           ...(nextUsageStartIndex !== undefined && { usageStartIndex: nextUsageStartIndex }),
@@ -2537,135 +2628,181 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
   return createMiddleware({
     name: "SummarizationMiddleware",
     stateSchema: SummarizationStateSchema,
-    async wrapModelCall(request, handler) {
-      const owner = getStateOwner(request)
-      const event = getValidSummarizationEvent(request.state, owner)
-      const messages = request.messages ?? []
-      const rawEffectiveMessages = event
-        ? [event.summaryMessage, ...messages.slice(event.cutoffIndex)]
-        : messages
-      const effectiveMessages = options.projectMessages?.(rawEffectiveMessages) ?? rawEffectiveMessages
-      if (effectiveMessages.length === 0) return handler(request)
-
-      const resolvedModel = await getChatModel()
-      const resolvedFallbackModel = await getFallbackChatModel()
-      const maxInputTokens = getMaxInputTokens(resolvedModel)
-      applyModelDefaults(resolvedModel)
-      const initialTokens = countTotalTokens(
-        effectiveMessages,
-        request.systemMessage,
-        request.tools
-      )
-      const { messages: truncatedMessages, modified: truncateModified } = truncateArgs(
-        effectiveMessages,
-        initialTokens,
-        maxInputTokens
-      )
-      // Match DeepAgents Python's count-once behavior: tool schema conversion
-      // is comparatively expensive, so share the initial count across argument
-      // truncation and trigger checks. Recount only when truncation changed the
-      // actual outbound messages.
-      const totalTokens = truncateModified
-        ? countTotalTokens(truncatedMessages, request.systemMessage, request.tools)
-        : initialTokens
-      const triggerTokens = countTokensForTrigger(truncatedMessages, totalTokens, event)
-
-      let rejectedRequest: { error: unknown } | undefined
-      if (!imageBudgetCutoff(truncatedMessages) &&
-        !shouldSummarize(truncatedMessages, triggerTokens.tokens, maxInputTokens)) {
-        try {
-          return await handler({ ...request, messages: truncatedMessages })
-        } catch (error) {
-          if (!isCmbContextOverflow(error)) throw error
-          rejectedRequest = { error }
-          if (maxInputTokens && totalTokens > 0) {
-            const observedRatio = maxInputTokens / totalTokens
-            if (observedRatio > tokenEstimationMultiplier) {
-              tokenEstimationMultiplier = observedRatio * 1.1
-            }
+    async wrapModelCall(request, outerHandler) {
+      const imageContext: ChatImageRequestContext = {
+        systemMessage: request.systemMessage,
+        tools: request.tools
+      }
+      return imageRequestContexts.run(imageContext, async () => {
+        const handler: typeof outerHandler = async next => {
+          const send = () => outerHandler({
+            ...next,
+            [CHAT_IMAGE_REQUEST_CONTEXT]: { omitHistoryImages: imageContext.omitHistoryImages }
+          } as typeof next)
+          try {
+            return await send()
+          } catch (error) {
+            if (!isCmbContextOverflow(error) || imageContext.omitHistoryImages) throw error
+            const scope = options.chatImageMessageScope
+            const currentId = scope && scope !== "desktop" ? scope.messageId : undefined
+            const currentIndex = currentId
+              ? next.messages.findIndex(message => message.id === currentId)
+              : next.messages.findLastIndex(message => HumanMessage.isInstance(message))
+            const estimates = imageTokenEstimates(next.messages, {
+              ...imageContext, systemMessage: next.systemMessage, tools: next.tools
+            })
+            if (!estimates.some((tokens, index) => tokens > 0 && index !== currentIndex)) throw error
+            // Every provider invocation, including proactive-compaction and no-progress
+            // paths, gets one attempt without historical pixels before blaming current input.
+            imageContext.omitHistoryImages = true
+            next.runtime?.signal?.throwIfAborted()
+            return send()
           }
         }
-      }
+        const owner = getStateOwner(request)
+        const saved = getValidSummarizationEvent(request.state, owner)
+        const messages = request.messages ?? []
+        const event = saved && saved.attachmentProjection === attachmentProjection(messages, saved.cutoffIndex)
+          ? saved : undefined
+        if (saved?.filePath && !event) {
+          // Rewrite only the session-owned managed archive; a checkpoint cannot name another file.
+          const session = request.state._summarizationSessionId
+          if (typeof session === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(session)) {
+            const ownedPath = getHistoryPath(request.state, owner).replaceAll("\\", "/")
+            if (saved.filePath.replaceAll("\\", "/") === ownedPath &&
+                !await offloadToBackend(getBackend(request.state), messages.slice(0, saved.cutoffIndex),
+                  request.state, owner, undefined, true))
+              throw new Error("无法更新当前会话的附件历史档案，请重试")
+          }
+        }
+        const rawEffectiveMessages = event
+          ? [event.summaryMessage, ...messages.slice(event.cutoffIndex)]
+          : messages
+        const effectiveMessages = options.projectMessages?.(rawEffectiveMessages) ?? rawEffectiveMessages
+        if (effectiveMessages.length === 0) return handler(request)
 
-      const previousEvent = getValidSummarizationEvent(request.state, owner)
-      const largestMessages = effectiveMessages
-        .map((message, index) => ({
-          index,
-          id: message.id,
-          type: message.getType(),
-          contentChars:
-            typeof message.content === "string"
-              ? message.content.length
-              : JSON.stringify(message.content).length,
-          estimatedTokens: countTokensApproximately([message])
-        }))
-        .sort((a, b) => b.estimatedTokens - a.estimatedTokens)
-        .slice(0, 10)
-      const diagnostics = new CompactionDiagnostics({
-        reason: rejectedRequest ? "provider_overflow" : "threshold",
-        tokenEstimator: "characters_divided_by_4_with_provider_usage_floor",
-        retryBudgetUnit: "utf8_bytes_of_serialized_summary_messages",
-        owner,
-        trigger,
-        keep,
-        contextWindowTokens: maxInputTokens,
-        summaryMaxOutputTokens,
-        postCompactionInputBudgetTokens,
-        rawMessageCount: request.messages.length,
-        effectiveMessageCount: effectiveMessages.length,
-        previousCutoffIndex: previousEvent?.cutoffIndex,
-        previousSummaryChars: previousEvent
-          ? String(previousEvent.summaryMessage.content).length
-          : 0,
-        initialEstimatedTokens: initialTokens,
-        systemAndToolsEstimatedTokens: countTotalTokens([], request.systemMessage, request.tools),
-        estimatedTokensAfterArgumentTrimming: totalTokens,
-        argumentTrimmingApplied: truncateModified,
-        proactiveProjectionApplied: effectiveMessages !== rawEffectiveMessages,
-        ...triggerTokens,
-        tokenEstimationMultiplier,
-        adjustedTriggerTokens: Math.ceil(triggerTokens.tokens * tokenEstimationMultiplier),
-        largestMessages,
-        ...(rejectedRequest ? { error: compactionErrorDetails(rejectedRequest.error) } : {})
-      })
-      const observedHandler = async (next: typeof request) => {
-        diagnostics.record("agent_attempt", {
-          messageCount: next.messages.length,
-          estimatedInputTokens: countTotalTokens(next.messages, next.systemMessage, next.tools)
+        const resolvedModel = await getChatModel()
+        const resolvedFallbackModel = await getFallbackChatModel()
+        const maxInputTokens = getMaxInputTokens(resolvedModel)
+        applyModelDefaults(resolvedModel)
+        const initialTokens = countTotalTokens(
+          effectiveMessages,
+          request.systemMessage,
+          request.tools
+        )
+        const { messages: truncatedMessages, modified: truncateModified } = truncateArgs(
+          effectiveMessages,
+          initialTokens,
+          maxInputTokens
+        )
+        // Match DeepAgents Python's count-once behavior: tool schema conversion
+        // is comparatively expensive, so share the initial count across argument
+        // truncation and trigger checks. Recount only when truncation changed the
+        // actual outbound messages.
+        const totalTokens = truncateModified
+          ? countTotalTokens(truncatedMessages, request.systemMessage, request.tools)
+          : initialTokens
+        const triggerTokens = countTokensForTrigger(truncatedMessages, totalTokens, event)
+
+        let rejectedRequest: { error: unknown } | undefined
+        if (!shouldSummarize(truncatedMessages, triggerTokens.tokens, maxInputTokens)) {
+          try {
+            return await handler({ ...request, messages: truncatedMessages })
+          } catch (error) {
+            if (!isCmbContextOverflow(error)) throw error
+            rejectedRequest = { error }
+            calibrateTextEstimateAfterOverflow(truncatedMessages, totalTokens, maxInputTokens)
+          }
+        }
+
+        const previousEvent = event
+        const estimatedImageTokens = imageTokenEstimates(truncatedMessages)
+          .reduce((sum, tokens) => sum + tokens, 0)
+        const largestMessages = effectiveMessages
+          .map((message, index) => ({
+            index,
+            id: message.id,
+            type: message.getType(),
+            contentChars:
+              typeof message.content === "string"
+                ? message.content.length
+                : JSON.stringify(message.content).length,
+            estimatedTokens: countTokensApproximately([message])
+          }))
+          .sort((a, b) => b.estimatedTokens - a.estimatedTokens)
+          .slice(0, 10)
+        const diagnostics = new CompactionDiagnostics({
+          reason: rejectedRequest ? "provider_overflow" : "threshold",
+          tokenEstimator: "characters_divided_by_4_with_provider_usage_floor",
+          retryBudgetUnit: "utf8_bytes_of_serialized_summary_messages",
+          owner,
+          trigger,
+          keep,
+          contextWindowTokens: maxInputTokens,
+          summaryMaxOutputTokens,
+          postCompactionInputBudgetTokens,
+          rawMessageCount: request.messages.length,
+          effectiveMessageCount: effectiveMessages.length,
+          previousCutoffIndex: previousEvent?.cutoffIndex,
+          previousSummaryChars: previousEvent
+            ? String(previousEvent.summaryMessage.content).length
+            : 0,
+          initialEstimatedTokens: initialTokens,
+          selectedImageMessageCount: imageTokenEstimates(truncatedMessages)
+            .filter(tokens => tokens > 0).length,
+          estimatedImageTokens,
+          imageTokenEstimator: "configured_or_fallback_estimate_per_selected_image",
+          systemAndToolsEstimatedTokens: countTotalTokens([], request.systemMessage, request.tools),
+          estimatedTokensAfterArgumentTrimming: totalTokens,
+          proactiveProjectionApplied: effectiveMessages !== rawEffectiveMessages,
+          argumentTrimmingApplied: truncateModified,
+          ...triggerTokens,
+          tokenEstimationMultiplier,
+          adjustedTriggerTokens: Math.ceil(triggerTokens.tokens * tokenEstimationMultiplier),
+          largestMessages,
+          ...(rejectedRequest ? { error: compactionErrorDetails(rejectedRequest.error) } : {})
         })
-        try {
-          return await handler(next)
-        } catch (error) {
-          diagnostics.record("agent_error", {
-            overflow: isCmbContextOverflow(error),
-            error: compactionErrorDetails(error)
+        const observedHandler = async (next: typeof request) => {
+          diagnostics.record("agent_attempt", {
+            messageCount: next.messages.length,
+            estimatedInputTokens: countTotalTokens(next.messages, next.systemMessage, next.tools)
           })
+          try {
+            return await handler(next)
+          } catch (error) {
+            diagnostics.record("agent_error", {
+              overflow: isCmbContextOverflow(error),
+              error: compactionErrorDetails(error)
+            })
+            throw error
+          }
+        }
+        try {
+          const result = await performSummarization(
+            request as any,
+            observedHandler,
+            truncatedMessages,
+            resolvedModel,
+            resolvedFallbackModel,
+            maxInputTokens,
+            owner,
+            rawEffectiveMessages,
+            diagnostics,
+            rejectedRequest,
+            event,
+            Boolean(saved && !event)
+          )
+          await diagnostics.finish("completed", options.onDiagnostic)
+          return result
+        } catch (error) {
+          diagnostics.record("error", { error: compactionErrorDetails(error) })
+          await diagnostics.finish(
+            request.runtime?.signal?.aborted ? "cancelled" : "failed",
+            options.onDiagnostic
+          )
           throw error
         }
-      }
-      try {
-        const result = await performSummarization(
-          request as any,
-          observedHandler,
-          truncatedMessages,
-          resolvedModel,
-          resolvedFallbackModel,
-          maxInputTokens,
-          owner,
-          rawEffectiveMessages,
-          diagnostics,
-          rejectedRequest
-        )
-        await diagnostics.finish("completed", options.onDiagnostic)
-        return result
-      } catch (error) {
-        diagnostics.record("error", { error: compactionErrorDetails(error) })
-        await diagnostics.finish(
-          request.runtime?.signal?.aborted ? "cancelled" : "failed",
-          options.onDiagnostic
-        )
-        throw error
-      }
+      })
     }
   })
 }

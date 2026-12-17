@@ -51,6 +51,7 @@ export interface ThreadForkOverrides {
 }
 
 export interface ThreadForkParams {
+  sidebarGuard?: import("./chat-sidebar").SidebarGuard
   sourceThreadId: string
   checkpointId?: string
   messageId?: string

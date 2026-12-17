@@ -18,6 +18,14 @@ const bundle = await build({
 
     let globalMemory = false;
     let yolo = false;
+    let designEnabled = false;
+    const remoteAccess = () => ({
+      routeAvailable: true,
+      threadGrants: [
+        { threadId: "one", state: "active" },
+        ...(designEnabled ? [{ threadId: "one", subjectKind: "design", state: "active" }] : [])
+      ]
+    });
     const listeners = new Set();
     const snapshots = new Map(["one", "two"].map((id) => [id, {
       id, seq: 1, meta: { id, title: id, createdAt: 1, updatedAt: 1 },
@@ -36,7 +44,12 @@ const bundle = await build({
         setEnabled: async (value) => { globalMemory = value; }, onChanged: () => () => {}
       },
       builtinRobot: {
-        getRemoteAccess: async () => ({ threadGrants: [], routeAvailable: false }),
+        getRemoteAccess: async () => remoteAccess(),
+        setThreadRemoteAccess: async (subject, enabled) => {
+          if (subject.kind !== "design" || subject.id !== "one") throw new Error("wrong subject");
+          designEnabled = enabled;
+          return remoteAccess();
+        },
         onStatus: () => () => {}
       },
       design: { sessions: {
@@ -125,11 +138,22 @@ try {
   await page.getByRole("button", { name: /开启当前会话/ }).click()
   await page.getByRole("button", { name: "当前会话记忆：记忆开" }).waitFor()
   const commitSettings = page.getByRole("button", { name: "任务提交设置" })
+  const accessSettings = page.getByRole("button", { name: "当前会话：接入招乎" })
   assert.equal(await commitSettings.count(), 0)
+  assert.equal(await accessSettings.count(), 0)
   await page.evaluate(() =>
     window.dispatchEvent(new CustomEvent("fixture:workspace", { detail: "/workspace" }))
   )
   await commitSettings.waitFor()
+  // An active chat grant with the same ID must not enable the design session.
+  await accessSettings.getByText("未接入").waitFor()
+  await accessSettings.click()
+  const accessSwitch = page.getByRole("switch", { name: "允许招乎访问当前会话" })
+  assert.equal(await accessSwitch.getAttribute("aria-checked"), "false")
+  await accessSwitch.click()
+  await page.getByRole("button", { name: "当前会话：已接入招乎" }).waitFor()
+  await page.keyboard.press("Escape")
+  await accessSwitch.waitFor({ state: "hidden" })
   await page.keyboard.press("Escape")
   await page.getByRole("button", { name: "切到第二个会话" }).click()
   await settings.click()

@@ -50,10 +50,21 @@ export function canonicalBotMessageInput(
   message: string,
   mentions?: readonly BotMessageMention[],
   inputFileIds?: readonly string[],
-  explicitSkill?: import("./skill-selection").BotSkillSelection
+  explicitSkill?: import("./skill-selection").BotSkillSelection,
+  submission?: import("./contracts").BotAttachmentSubmission
 ): string {
   const selected = parseBotMessageMentions(message, mentions)
   const files = parseBotInputFileIds(inputFileIds)
+  if (submission) return "\0bot-delivery-v1:" + JSON.stringify([
+    canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill),
+      submission.userText, !!submission.allowTextOnly,
+      ...(submission.parts ? [["parts-v2", submission.parts]] : []),
+    [...submission.recipients].sort((a, b) => a.botId.localeCompare(b.botId)).map(({ botId, scope }) =>
+      [botId, scope.version, scope.mode, scope.modelId, scope.capability, scope.omittedImages,
+        ...(scope.textPlan ? [scope.textPlan.chars, scope.textPlan.digest, scope.textPlan.partial] : [])]),
+    ...(submission.excerpts?.length ? [submission.excerpts.map(e =>
+      [e.position, e.filename, e.mimeType, e.size, e.truncated, e.content, !!e.literalXml])] : [])
+  ])
   if (explicitSkill) return "\0bot-skill-v1:" + JSON.stringify([message, selected, files, explicitSkill.name, explicitSkill.path])
   // NUL is forbidden in a real message, so literal JSON prose cannot alias a
   // structured attachment request. Preserve the pre-existing no-file bytes.

@@ -39,7 +39,10 @@ export function KnowledgeBaseSelector({
       item.visibility === "visible" &&
       item.knowledgeType === knowledgeType &&
       item.workspaces.some(
-        (entry) => entry.role === "read" && entry.status === "success" && entry.localValid
+        (entry) =>
+          entry.role === "read" &&
+          entry.localValid &&
+          (knowledgeType === 0 || entry.status === "success")
       )
   )
   const selected = selectedIds.flatMap((id) => selectable.filter((item) => item.idKey === id))

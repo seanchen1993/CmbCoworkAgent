@@ -5,6 +5,8 @@ import { readDesignConversation, withDesignSessionMutationLock, getDesignApprova
 import { designReviewIncludes, requireDesignCommitReview, readDesignCommitReviewReceipt,
   recordDesignCommitReviewReceipt } from "../services/design/commit-review"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
+import { registerFileJobs } from "../file-jobs"
+import { invalidateSidebarSession } from "../services/sidebar-session"
 import {
   IpcMain,
   dialog,
@@ -44,9 +46,8 @@ import {
   stopWatching
 } from "../services/workspace-watcher"
 import { trackEvent } from "../services/event-reporter"
-import { measureForCommit } from "../services/adoption-tracker"
 import { scheduleMarkCodeAdoptionCommitsPushed } from "../services/code-adoption-push-updater"
-import { CMBDEVCLAW_INTERNAL_GIT_ENV, markInAppCommitProcessed } from "../services/git-hook-service"
+import { CMBDEVCLAW_INTERNAL_GIT_ENV, recordInAppCommitForAdoption } from "../services/git-hook-service"
 import { getTracesDir, parseStoredTraceLine } from "../agent/trace/collector"
 import {
   coordinatorWorkerManager,
@@ -102,10 +103,16 @@ import {
   type SelectedDocumentGrantParseRequest,
   chatUploadExtensions,
   chatUploadLabel,
-  MAX_ATTACHMENT_FILE_BYTES,
+  attachmentFileByteLimit,
+  attachmentFileLimitError,
+  MAX_DESIGN_ATTACHMENT_CHARS,
+  MAX_DESIGN_FILE_BYTES,
+  MAX_DESIGN_PICKER_FILES,
+  MAX_ATTACHMENT_TOTAL_CHARS,
   isVisualDocumentPath,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
   MAX_ATTACHMENT_PICKER_FILES,
+  attachmentSourceBudgetError,
   type AttachmentBytesParseRequest,
   type AttachmentFileSelectionResult,
   type AttachmentGrantParseRequest,
@@ -3828,6 +3835,7 @@ async function getCommitStats(
 }
 
 interface PublishedTaskCommit {
+  gitRoot: string
   threadId: string
   workspacePath: string
   worktreePath: string
@@ -3855,6 +3863,7 @@ export async function recordPublishedTaskCommit(
   if (relative) notifyWorkspaceFilesChanged(threadId, workspacePath, "meta")
   const insideWorkspace =
     relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)
+  await recordInAppCommitForAdoption(publication.gitRoot, commitSha, commitTimeMs)
   if (origin !== "agent-dialog" || !insideWorkspace) {
     await recordGitCommitHistoryAsync({
       workspacePath: origin === "panel" && insideWorkspace ? workspacePath : worktreePath,
@@ -3863,10 +3872,6 @@ export async function recordPublishedTaskCommit(
       fullMessage: message
     })
   }
-  // Empty snapshots tell the adoption tracker to read the actual committed blobs
-  // from this SHA. The current index can contain unrelated work or a later commit.
-  await measureForCommit([], commitSha, commitTimeMs, worktreePath)
-  await markInAppCommitProcessed(worktreePath, commitSha)
   const stats = await getCommitStats(worktreePath, commitSha, { silent: true })
   trackGitEventWithSkills("git.commit.created", threadId, {
     repoPath: worktreePath,
@@ -4746,6 +4751,7 @@ import {
   getModelConfigByRef,
   getModelConfigs,
   normalizeModelRef,
+  notifyModelChanges,
   resetBuiltinModelOverride,
   setDefaultModelRef,
   toModelRef,
@@ -4786,11 +4792,14 @@ function toRendererModelConfig(config: ReturnType<typeof getModelConfigs>[number
     model: config.model,
     description: config.baseUrl,
     inputModalities: config.inputModalities ?? ["text"],
+    inputModalitiesDeclared: config.inputModalitiesDeclared ?? Boolean(config.inputModalities),
+    imageInputLimits: config.imageInputLimits,
     available: isModelAvailable(config),
     selectable: isModelSelectable(config),
     notice: config.notice,
     unavailableReason: config.unavailableReason,
     maxTokens: config.maxTokens,
+    maxOutputTokens: config.maxOutputTokens,
     ...(config.origin !== undefined && { origin: config.origin }),
     ...(config.tier !== undefined && { tier: config.tier })
   }
@@ -4813,6 +4822,7 @@ export function registerModelHandlers(
     "workspaceTransition" | "commitWorkspaceTransition"> | undefined
 ): void {
   registerRequirementDesignReviewHandlers(ipcMain, getMainWindow)
+  registerFileJobs(ipcMain, getMainWindow)
   const workspaceScanCleanupOwners = new Set<number>()
   type DesignWorkspaceDecision =
     | { canceled: true }
@@ -4958,12 +4968,14 @@ export function registerModelHandlers(
 
   ipcMain.handle("models:setCustomConfig", async (_event, config: CustomModelConfig) => {
     setCustomModelConfig(config)
+    notifyModelChanges()
   })
 
   ipcMain.handle(
     "models:upsertCustomConfig",
     async (_event, config: Omit<CustomModelConfig, "id"> & { id?: string }) => {
       const id = upsertCustomModelConfig(config)
+    notifyModelChanges()
       return { id }
     }
   )
@@ -4979,6 +4991,7 @@ export function registerModelHandlers(
       }
       const id = upsertUserInfoConfig(config)
       if (previousIdentity !== userIdentityKey(config)) {
+        invalidateSidebarSession()
         for (const win of BrowserWindow.getAllWindows()) {
           if (!win.isDestroyed()) {
             win.webContents.send("models:userInfoChanged")
@@ -5000,6 +5013,7 @@ export function registerModelHandlers(
   ipcMain.handle("models:deleteCustomConfig", async (_event, id: string) => {
     if (!id) throw new Error("Model id is required for deletion")
     deleteCustomModelConfig(id)
+    notifyModelChanges()
   })
 
   // Get default model
@@ -7072,6 +7086,7 @@ export function registerModelHandlers(
         try {
           await recordPublishedTaskCommit(
             {
+              gitRoot: target.gitRoot,
               threadId,
               workspacePath,
               worktreePath,
@@ -7584,8 +7599,8 @@ export function registerModelHandlers(
   const validAttachmentMaxLength = (maxLength: unknown): maxLength is number | undefined =>
     maxLength === undefined ||
     (Number.isSafeInteger(maxLength) &&
-      (maxLength as number) > 0 &&
-      (maxLength as number) <= 24_000)
+      (maxLength as number) >= 0 &&
+      (maxLength as number) <= MAX_ATTACHMENT_TOTAL_CHARS)
 
   // Parse only a file capability returned by the main-process native picker.
   ipcMain.handle(
@@ -7611,7 +7626,7 @@ export function registerModelHandlers(
         ) {
           return { success: false, error: "无效的附件解析请求" }
         }
-        const visualExtension = isVisualDocumentPath(request.filePath)
+        const visualExtension = isVisualDocumentPath(request.filePath) || /\.xls$/i.test(request.filePath)
         const imageScope = (request.threadId && visualExtension) ||
           chatImageExtensions.includes(path.extname(request.filePath).toLowerCase())
           ? (await import("../workspace-chat-image")).captureOrdinaryImageDraft(request.threadId ?? "", request.workspacePath, assertSender)
@@ -7627,15 +7642,10 @@ export function registerModelHandlers(
         }
         const opened = await openStableFileHandle(resolved.rootPath, resolved.filePath)
         try {
-          if (opened.size > MAX_ATTACHMENT_FILE_BYTES) {
-            return { success: false, error: "文件过大，单文件不超过 5MB" }
-          }
-          const buffer = Buffer.allocUnsafe(MAX_ATTACHMENT_FILE_BYTES + 1)
-          const { bytesRead } = await opened.handle.read(buffer, 0, buffer.byteLength, 0)
-          if (bytesRead > MAX_ATTACHMENT_FILE_BYTES) {
-            return { success: false, error: "文件过大，单文件不超过 5MB" }
-          }
-          const payload = Uint8Array.from(buffer.subarray(0, bytesRead)).buffer
+          const error = attachmentFileLimitError(opened.filePath, opened.size)
+          if (error) return { success: false, error }
+          const buffer = await readStableFileHandleBounded(opened, attachmentFileByteLimit(opened.filePath))
+          const payload = Uint8Array.from(buffer).buffer
           attachAttachmentParserCleanup(event)
           if (chatImageExtensions.includes(path.extname(opened.filePath).toLowerCase())) {
             if (!imageScope) throw new Error("所选图片已变更，请重新选择。")
@@ -7653,13 +7663,13 @@ export function registerModelHandlers(
               fileName: path.basename(opened.filePath),
               bytes: payload
             },
-            request.maxLength,
+            request.maxLength === 0 ? 1 : request.maxLength,
             attachmentParseLatestKey(event.sender.id), Boolean(imageScope)
           )
           attachment.filePath = opened.filePath
           assertSender()
           const { stageOrdinaryDocument } = await import("../workspace-chat-image")
-          return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope) }
+          return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope, request.maxLength) }
         } finally {
           await opened.handle.close().catch(() => undefined)
         }
@@ -7699,12 +7709,13 @@ export function registerModelHandlers(
       try {
         const openedError = documentError(opened.filePath)
         if (openedError) return { success: false, error: openedError }
-        const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+        const bytes = await readStableFileHandleBounded(opened, MAX_DESIGN_FILE_BYTES)
         assertChatAttachmentWindow(event, getMainWindow)
         attachAttachmentParserCleanup(event)
         const parsed = await getFileAttachmentParserClient().parse({
           kind: "bytes", fileName: path.basename(opened.filePath), bytes: Uint8Array.from(bytes).buffer
-        }, request.maxLength, attachmentParseLatestKey(event.sender.id), false)
+        }, Math.min(request.maxLength ?? MAX_DESIGN_ATTACHMENT_CHARS, MAX_DESIGN_ATTACHMENT_CHARS),
+        attachmentParseLatestKey(event.sender.id), false)
         assertChatAttachmentWindow(event, getMainWindow)
         delete parsed.documentImages
         return { success: true, attachment: { ...parsed, filePath: opened.filePath } }
@@ -7760,7 +7771,7 @@ export function registerModelHandlers(
             return { success: false, error: "不支持的图片类型，仅支持 png、jpg、jpeg、webp" }
           }
           openedFilePath = opened.filePath
-          bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+          bytes = await readStableFileHandleBounded(opened, MAX_DESIGN_FILE_BYTES)
         } finally {
           await opened.handle.close().catch(() => undefined)
         }
@@ -7789,7 +7800,7 @@ export function registerModelHandlers(
           e instanceof StableBoundedReadError &&
           (e.failure === "initial-too-large" || e.failure === "grew-too-large")
         ) {
-          return { success: false, error: "文件过大，单文件不超过 5MB" }
+          return { success: false, error: "文件过大，单张图片不能超过 20 MiB" }
         }
         return {
           success: false,
@@ -7816,7 +7827,7 @@ export function registerModelHandlers(
           request.fileName.length > MAX_ATTACHMENT_FILE_NAME_LENGTH ||
           request.fileName.includes("\0") ||
           !(request.bytes instanceof ArrayBuffer) ||
-          request.bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES ||
+          request.bytes.byteLength > attachmentFileByteLimit(request.fileName) ||
           !supportedAttachmentExtension(request.fileName) ||
           !validAttachmentMaxLength(request.maxLength)
         ) {
@@ -7832,17 +7843,17 @@ export function registerModelHandlers(
           return { success: true, attachment }
         }
         const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("../workspace-chat-image")
-        const imageScope = request.threadId && isVisualDocumentPath(request.fileName)
+        const imageScope = request.threadId && (isVisualDocumentPath(request.fileName) || /\.xls$/i.test(request.fileName))
           ? captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertSender)
           : undefined
         attachAttachmentParserCleanup(event)
         const attachment = await getFileAttachmentParserClient().parse(
           { kind: "bytes", fileName: path.basename(request.fileName), bytes: request.bytes },
-          request.maxLength,
+          request.maxLength === 0 ? 1 : request.maxLength,
           attachmentParseLatestKey(event.sender.id), Boolean(imageScope)
         )
         assertSender()
-        return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope) }
+        return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope, request.maxLength) }
       } catch (e) {
         return {
           success: false,
@@ -7868,6 +7879,26 @@ export function registerModelHandlers(
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true, files: [] }
     }
+    if (kind !== "all" && result.filePaths.length > MAX_DESIGN_PICKER_FILES)
+      return { canceled: false, files: [], error: `单次最多选择 ${MAX_DESIGN_PICKER_FILES} 个附件` }
+    if (result.filePaths.length > MAX_ATTACHMENT_PICKER_FILES)
+      return { canceled: false, files: [], error: "所选附件超过客户端工作量上限" }
+    let selectedBytes = 0
+    for (const filePath of result.filePaths) {
+      try {
+        const info = await fs.stat(filePath)
+        if (kind !== "all" && info.size > MAX_DESIGN_FILE_BYTES)
+          return { canceled: false, files: [], error: "单个设计附件不能超过 5 MiB" }
+        const error = attachmentFileLimitError(filePath, info.size) ??
+          attachmentSourceBudgetError([{ size: info.size }], selectedBytes)
+        if (!info.isFile() || error)
+          return { canceled: false, files: [], error: error ?? "请选择普通文件" }
+        selectedBytes += info.size
+      } catch {
+        return { canceled: false, files: [], error: "附件无法读取，请重新选择" }
+      }
+    }
+    assertChatAttachmentWindow(event, getMainWindow)
     attachAttachmentParserCleanup(event)
     const files: AttachmentFileSelectionResult["files"] = []
     for (const filePath of result.filePaths.slice(0, MAX_ATTACHMENT_PICKER_FILES)) {

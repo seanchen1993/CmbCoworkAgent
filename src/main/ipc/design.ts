@@ -25,7 +25,7 @@ import { isDesignMemoryEnabled, maintainDesignMemory, readDesignMemory } from ".
 import { registerDesignSessionSettingsHandler } from "./design-session-settings"
 import { defaultImportTitle, validateDesignTitle } from "../../shared/design-title"
 import type { DesignSessionRenameRequest } from "../../shared/managed-design-session"
-import { attachmentExtensions, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../shared/file-attachment"
+import { attachmentExtensions, MAX_DESIGN_FILE_BYTES, MAX_DESIGN_PICKER_FILES, MAX_DESIGN_ATTACHMENT_CHARS } from "../../shared/file-attachment"
 import { checkCanvasImagePixels } from "../../shared/design-canvas-image"
 import { CanvasExecutionHost } from "../services/design/canvas/execution-host"
 import { executeCanvasAgent } from "../services/design/canvas/agent-run"
@@ -456,12 +456,12 @@ Your response must end with: </html>
 
 function validateCanvasReferences(patch: Partial<Pick<TabState, "attachedFiles" | "attachedImage">>) {
   const files = patch.attachedFiles
-  if (files != null && (!Array.isArray(files) || files.length > MAX_ATTACHMENT_PICKER_FILES ||
+  if (files != null && (!Array.isArray(files) || files.length > MAX_DESIGN_PICKER_FILES ||
       files.some((file) => !file || typeof file.filename !== "string" || file.filename.length > 512 ||
         !attachmentExtensions.includes(path.extname(file.filename).toLowerCase()) ||
-        !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_ATTACHMENT_FILE_BYTES ||
-        typeof file.content !== "string" || !file.content.trim() || file.content.length > MAX_ATTACHMENT_TOTAL_CHARS) ||
-      files.reduce((sum, file) => sum + file.content.length, 0) > MAX_ATTACHMENT_TOTAL_CHARS))
+        !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_DESIGN_FILE_BYTES ||
+        typeof file.content !== "string" || !file.content.trim() || file.content.length > MAX_DESIGN_ATTACHMENT_CHARS) ||
+      files.reduce((sum, file) => sum + file.content.length, 0) > MAX_DESIGN_ATTACHMENT_CHARS))
     throw new DesignContextError("entry_validation", "画布文档附件无效或超限")
   const image = patch.attachedImage
   if (image != null) {
@@ -488,13 +488,13 @@ async function normalizeBriefImage(image?: DesignBrief["image"]) {
   if (
     !extension ||
     typeof image.base64 !== "string" ||
-    image.base64.length > Math.ceil(MAX_ATTACHMENT_FILE_BYTES / 3) * 4
+    image.base64.length > Math.ceil(MAX_DESIGN_FILE_BYTES / 3) * 4
   )
     throw new Error("请选择符合大小限制的 PNG、JPEG 或 WebP 参考图")
   const bytes = Buffer.from(image.base64, "base64")
   if (
     !bytes.length ||
-    bytes.length > MAX_ATTACHMENT_FILE_BYTES ||
+    bytes.length > MAX_DESIGN_FILE_BYTES ||
     bytes.toString("base64") !== image.base64
   )
     throw new Error("参考图编码无效或大小超限，请重新上传")
@@ -3427,7 +3427,7 @@ export function registerDesignHandlers(
         (sum, doc) => sum + doc.text.length,
         brief.requirementSummary.length
       )
-      if (combinedLength > MAX_ATTACHMENT_TOTAL_CHARS) throw new Error("画布需求参考正文超限")
+      if (combinedLength > MAX_DESIGN_ATTACHMENT_CHARS) throw new Error("画布需求参考正文超限")
       references.documents = [
         ...documents,
         { filename: "需求摘要.md", text: brief.requirementSummary }
@@ -3569,7 +3569,7 @@ export function registerDesignHandlers(
       modelId: request.modelId,
       files: (uploaded && !includesUpload ? [...files, uploaded] : files).map((file) => {
         if (!file.sourceUrl) return file
-        const content = file.content.slice(0, MAX_ATTACHMENT_TOTAL_CHARS)
+        const content = file.content.slice(0, MAX_DESIGN_ATTACHMENT_CHARS)
         return {
           ...file,
           content,
@@ -3600,7 +3600,7 @@ export function registerDesignHandlers(
         ? brief.files.map(({ filename, content }) => `### ${filename}\n${content}`).join("\n\n")
         : ""
     const prompt = references
-      ? `${request.prompt}\n\n[需求参考]\n${canvasTextPrefix(references, MAX_ATTACHMENT_TOTAL_CHARS)}`
+      ? `${request.prompt}\n\n[需求参考]\n${canvasTextPrefix(references, MAX_DESIGN_ATTACHMENT_CHARS)}`
       : request.prompt
     return manager.start({ ...request, kind: "questions", prompt }, true, { brief })
   }

@@ -46,17 +46,18 @@ export async function fetchKnowledgeUserDetailList(
   baseUrl: string,
   orgIds: string[] | null,
   signal?: AbortSignal,
-  request: typeof fetch = fetch
+  request: typeof fetch = fetch,
+  timeoutMs = 10_000
 ): Promise<KnowledgeUserDetail[]> {
   if (signal?.aborted) throw new DashboardRequestCancelledError()
   if (!baseUrl) throw new Error("未配置知识沉淀接口地址（VITE_KNOWLEDGE_OVERVIEW_BASE_URL）")
-  const timeout = AbortSignal.timeout(10_000)
+  const timeout = timeoutMs === 0 ? undefined : AbortSignal.timeout(timeoutMs)
   try {
     const response = await request(`${baseUrl.replace(/\/+$/, "")}/knowledge/user-detail-list`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ orgIds }),
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+      signal: signal && timeout ? AbortSignal.any([signal, timeout]) : (signal ?? timeout)
     })
     if (!response.ok) throw new Error(`用户知识沉淀明细接口返回 HTTP ${response.status}`)
     const raw: unknown = await response.json()
@@ -64,7 +65,7 @@ export async function fetchKnowledgeUserDetailList(
     return parseKnowledgeUserDetails(raw)
   } catch (error) {
     if (signal?.aborted) throw new DashboardRequestCancelledError()
-    if (timeout.aborted) throw new Error("用户知识沉淀明细接口响应超时")
+    if (timeout?.aborted) throw new Error("用户知识沉淀明细接口响应超时")
     throw error
   }
 }

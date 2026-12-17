@@ -18,6 +18,7 @@ interface ImportMetaEnv {
   readonly VITE_LEANSTAR_PROJECT_REVIEW_URL_TEMPLATE?: string
   readonly VITE_LEANSTAR_PERSONAL_TOKEN_URL?: string
   readonly VITE_ENTERPRISE_PROJECT_QUERY_MOCK?: string
+  readonly VITE_PROJECT_REQUIREMENT_CANDIDATES_MOCK?: string
   readonly VITE_ES_INDEX_SKILL_EVAL?: string
   readonly VITE_ES_INDEX_FEATURE_IMPL?: string
   readonly VITE_ES_INDEX_GITEE_PUSH_INFO?: string

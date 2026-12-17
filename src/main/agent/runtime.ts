@@ -1,7 +1,24 @@
 import type { ConversationSubject } from "../../shared/conversation-subject"
+import {
+  attachmentArchiveHistory,
+  createChatImageMiddleware,
+  estimateChatImageTokens,
+  textOnlyHistory,
+  providerAttachmentHistory,
+  isDesktopChatImageScope,
+  type ChatImageMessageScope,
+  type ChatImageBudgetOptions,
+  type ChatImageRequestContext
+} from "./chat-image-middleware"
+import { attachmentRequestImageMode } from "./chat-image-plan"
+import type { ImageInputLimits } from "../../shared/chat-image-budget"
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
+import {
+  LAILAS_INPUT_ERROR_RETURN_CODE,
+  parseLailasErrorDetail,
+  readLailasFailure
+} from "../models/lailas-error"
 import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
-import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
 import type { DesignHttpObservation } from "../services/design/context-meter"
@@ -2660,6 +2677,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     openingReplyReminder = false,
     onBotDispatchFeedback,
     chatImageMessageScope,
+    chatImageBudget,
     turnCompletionTodoGateEnabled = true,
     outputStyle,
     toolStrategy = "standard",
@@ -2675,6 +2693,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onTurnCompletionRecovery?: TurnCompletionRecoveryCallback
     checkFinalDelivery?: TurnFinalDeliveryCheck
     chatImageMessageScope?: ChatImageMessageScope
+    chatImageBudget?: ChatImageBudgetOptions
     onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
     openingReplyReminder?: boolean
     botResultReport?: boolean
@@ -2789,7 +2808,16 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     })
   }
   const mainSummarizationOptions = {
+    ...(threadId && { projectSummaryHistory: (messages: BaseMessage[]) =>
+      textOnlyHistory(threadId, providerAttachmentHistory(threadId, messages, chatImageBudget)),
+      projectArchiveHistory: (messages: BaseMessage[]) =>
+        attachmentArchiveHistory(threadId, messages, chatImageBudget?.botHistory?.projections,
+          chatImageMessageScope && !isDesktopChatImageScope(chatImageMessageScope) ? chatImageMessageScope.messageId : undefined) }),
     chatImageMessageScope,
+    ...(threadId && {
+      getImageTokenEstimates: (messages: BaseMessage[], context?: ChatImageRequestContext) =>
+        estimateChatImageTokens(threadId, messages, chatImageMessageScope, chatImageBudget, context)
+    }),
     ...(canvasContext && { projectMessages: projectCanvasHistory, projectedImageTokens: canvasContext.imageTokens }),
     ...summarizationBaseOptions,
     model: configureContextCompactionModel(summarizationModel, onContextCompaction),
@@ -3532,7 +3560,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       ),
       ...(onBotDispatchFeedback ? [createBotDispatchFeedbackMiddleware(onBotDispatchFeedback)] : []),
       createCmbSummarizationMiddleware(mainSummarizationOptions),
-      ...(threadId ? [createChatImageMiddleware(threadId, chatImageMessageScope)] : []),
+      ...(threadId ? [createChatImageMiddleware(threadId, chatImageMessageScope, chatImageBudget)] : []),
       anthropicPromptCachingMiddleware({ unsupportedModelBehavior: "ignore" }),
       // Recover from malformed/truncated tool-call JSON (deepseek et al.): promote
       // invalid_tool_calls into normalized tool_calls (the guard middleware above
@@ -4427,37 +4455,6 @@ function publishModelRetry(hooks: ModelRetryHooks, info: ModelRetryInfo): void {
   else hooks.onRetry?.(info)
 }
 
-const LAILAS_INPUT_ERROR_RETURN_CODE = "LAILAS1485"
-const LAILGW_RATE_LIMIT_RETURN_CODE = "LAILGW0429"
-
-/** LAILAS embeds the provider error as JSON text after a human-readable prefix. */
-function parseLailasErrorDetail(message: string): {
-  returnCode?: unknown
-  error?: { code?: unknown; param?: unknown; message?: unknown }
-} | undefined {
-  const start = message.indexOf("{")
-  return start >= 0 ? JSON.parse(message.slice(start)) : undefined
-}
-
-function isLailasRateLimitError(rawBody: string | undefined): boolean {
-  if (!rawBody) return false
-  try {
-    const body = rawBody.trimStart()
-    if (body.startsWith("输入参数异常.")) {
-      return parseLailasErrorDetail(body)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
-    }
-    const envelope = JSON.parse(body)
-    if (envelope?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE) return true
-    return (
-      envelope?.returnCode === LAILAS_INPUT_ERROR_RETURN_CODE &&
-      typeof envelope.errorMsg === "string" &&
-      parseLailasErrorDetail(envelope.errorMsg)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
-    )
-  } catch {
-    return false
-  }
-}
-
 function normalizeLailasInputOverflow(response: Response, rawBody: string): Response {
   try {
     const envelope = JSON.parse(rawBody)
@@ -4515,24 +4512,38 @@ async function readModelErrorBody(response: Response): Promise<string | undefine
  * does not poison the next one (avoids the "stuck signal" pitfall that
  * happens when SDK-level timeout aborts the shared signal).
  */
+interface FrozenDeliveryObserver {
+  previouslyConfirmed?: boolean
+  mode?: ReturnType<typeof attachmentRequestImageMode>
+  attempt?: () => void
+  confirmed?: () => void
+  rejected?: (status: number) => void
+}
+
 export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
-  capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void; purpose?: string },
+  capture?: { threadId?: string; allowImages?: boolean; imageInputLimits?: ImageInputLimits
+    validateImageAccess?: () => void; purpose?: string; delivery?: FrozenDeliveryObserver },
   beforeAttempt?: () => Response | undefined
 ): typeof fetch {
+  let deliveryConfirmed = capture?.delivery?.previouslyConfirmed === true
+  let deliveryInFlight = false
   return async (input, init) => {
+    const delivery = deliveryConfirmed ? undefined : capture?.delivery
+    if (delivery && deliveryInFlight)
+      throw new Error("先前的附件投递结果待核对，请检查原提交")
     const body = typeof init?.body === "string" ? init.body : undefined
     const observe = (observation: Omit<DesignHttpObservation, "body" | "purpose">) => {
       try { hooks?.onHttpAttempt?.({ body, purpose: capture?.purpose, ...observation }) }
       catch { /* Diagnostic hooks must never interfere with the request. */ }
     }
-    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true)
+    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true, capture?.imageInputLimits)
     if (imageRequest?.rejection) {
       observe({ attempt: 0, status: 400, elapsedMs: 0, code: "image_request" })
       return imageRequest.rejection
     }
-    const validateAccess = imageRequest ? capture?.validateImageAccess : undefined
+    const validateAccess = imageRequest || capture?.delivery ? capture?.validateImageAccess : undefined
     const parentSignal = init?.signal === undefined && input instanceof Request
       ? input.signal
       : init?.signal ?? undefined
@@ -4541,6 +4552,9 @@ export function createRetryingFetch(
       count === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null ? undefined : count ?? undefined
     const defaultMaxRetries = retryCount(settings.maxRetries) ?? Math.max(0, maxAttempts - 1)
     const retryPolicy = (status?: number) => {
+      // A frozen attachment has its own receipt and retry identity. Never send
+      // it twice while the first delivery is unresolved, even in managed mode.
+      if (delivery) return { managed: false, maxRetries: 0, timeoutMinutes: null, override: false }
       if (hooks?.isManagedSession?.()) {
         return {
           managed: true,
@@ -4763,6 +4777,10 @@ export function createRetryingFetch(
         }
         parentSignal?.throwIfAborted()
         if (retryTimeExpired()) return retryTimeoutResponse()
+        if (delivery) {
+          delivery.attempt?.()
+          deliveryInFlight = true
+        }
         const res = await sendFetch(input, { ...init, signal: attemptCtrl.signal })
         observed = true
         observe({ attempt, status: res.status, elapsedMs: Date.now() - attemptStartedAt })
@@ -4776,6 +4794,12 @@ export function createRetryingFetch(
         if (retryTimeExpired()) {
           void res.body?.cancel().catch(() => {})
           return retryTimeoutResponse()
+        }
+        if (delivery && res.ok) {
+          delivery.confirmed?.()
+          deliveryConfirmed = true
+        } else if (delivery && res.status >= 400 && res.status < 500 && res.status !== 408) {
+          delivery.rejected?.(res.status)
         }
 
         // Ground truth for the streaming path: an SSE response announces itself as
@@ -4814,7 +4838,7 @@ export function createRetryingFetch(
           capturedBody = readModelErrorBody(res)
           const rawBody = await capturedBody
           const failure = { status: res.status, responseBody: rawBody }
-          retryable = (res.status !== 485 || isLailasRateLimitError(rawBody)) &&
+          retryable = (res.status !== 485 || readLailasFailure(rawBody)?.rateLimited === true) &&
             !isCmbContextOverflow(failure) &&
             !getMaodouQuotaStatus(failure, { status: res.status, rawBody })
         }
@@ -4842,7 +4866,7 @@ export function createRetryingFetch(
 
         const retry = await waitBeforeRetry(attempt, policy, `HTTP ${res.status}`, {
           status: res.status,
-          requestId: res.headers.get("x-request-id") ?? undefined
+          requestId: imageRequest ? undefined : res.headers.get("x-request-id") ?? undefined
         })
         if (!retry) {
           clearRetry()
@@ -5079,6 +5103,7 @@ function configureLocalCompactionTokenEstimation(model: ChatOpenAI): ChatOpenAI 
 export function getModelInstance(
   customConfig: {
     inputModalities?: ("text" | "image")[]
+    imageInputLimits?: ImageInputLimits
     id: string
     model: string
     baseUrl: string
@@ -5098,7 +5123,8 @@ export function getModelInstance(
   maxRetryAttempts?: number,
   purpose: ModelInstancePurpose = "agent",
   captureThreadId?: string,
-  validateImageAccess?: () => void
+  validateImageAccess?: () => void,
+  delivery?: FrozenDeliveryObserver
 ): ChatOpenAI {
   const apiKey = customConfig.apiKey
   if (!apiKey) {
@@ -5126,7 +5152,8 @@ export function getModelInstance(
   const modelFetch = createRetryingFetch(
     retryHooks,
     maxRetryAttempts,
-    { threadId: captureThreadId, validateImageAccess, purpose, allowImages: purpose === "agent" &&
+    { threadId: captureThreadId, validateImageAccess, purpose, delivery, imageInputLimits: customConfig.imageInputLimits,
+      allowImages: delivery?.mode !== "text" && purpose === "agent" &&
       customConfig.inputModalities?.includes("image") === true },
     customConfig.transport === "idle-gateway"
       ? () => getIdleModelServiceHoursRejection(customConfig)
@@ -5263,6 +5290,13 @@ export interface CreateAgentRuntimeOptions {
   checkFinalDelivery?: TurnFinalDeliveryCheck
   /** Host opt-in for a user-facing main turn; never inherited by workers or subagents. */
   chatImageMessageScope?: ChatImageMessageScope
+  attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
+  onAttachmentDeliveryAttempt?: () => void
+  onAttachmentDeliveryConfirmed?: () => void
+  botHistory?: ChatImageBudgetOptions["botHistory"]
+  desktopHistory?: ChatImageBudgetOptions["desktopHistory"]
+  attachmentDeliveryPreviouslyConfirmed?: boolean
+  onAttachmentDeliveryRejected?: (status: number) => void
   onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
   openingReplyReminder?: boolean
   /** Ordinary-path todo completion gate. Defaults to enabled. */
@@ -5710,7 +5744,12 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // DeepSeek thinking mode rejects named tool_choice; workers keep their configured thinking.
   const modelPurpose = options.botCommunication && options.botSkillDispatch && !options.botResultReport
     ? "bot-skill-dispatch" : "agent"
+  if (options.attachmentDelivery && customConfig.ref !== options.attachmentDelivery.modelId)
+    throw new Error("冻结的投递模型已改变，请核对原提交")
+  if (options.attachmentDelivery?.mode === "images" && !customConfig.inputModalities?.includes("image"))
+    throw new Error("冻结投递需要原视觉模型，请核对原提交")
   const activeImageScope = options.chatImageMessageScope
+  const requestImageMode = attachmentRequestImageMode(activeImageScope, options.attachmentDelivery)
   const desktopImageScope = isDesktopChatImageScope(activeImageScope)
   const validateMediaScope = desktopImageScope
     ? threadId ? captureDesktopImageAccess(threadId) : undefined
@@ -5719,7 +5758,14 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   const validateImageAccess = desktopImageScope && validateDocument
     ? () => { validateDocument(); validateMediaScope?.() }
     : validateMediaScope
-  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId, validateImageAccess)
+  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId,
+    validateImageAccess, options.attachmentDelivery ? {
+      mode: requestImageMode,
+      previouslyConfirmed: options.attachmentDeliveryPreviouslyConfirmed,
+      attempt: options.onAttachmentDeliveryAttempt,
+      confirmed: options.onAttachmentDeliveryConfirmed,
+      rejected: options.onAttachmentDeliveryRejected
+    } : undefined)
   const contextCompactionModel = getModelInstance(
     customConfig,
     retryHooks,
@@ -7938,6 +7984,12 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
     chatImageMessageScope: options.chatImageMessageScope,
+    chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
+      botHistory: options.botHistory,
+      desktopHistory: options.desktopHistory,
+      historyOnly: requestImageMode === "history",
+      textOnly: modelPurpose === "bot-skill-dispatch" || requestImageMode === "text" ||
+        !customConfig.inputModalities?.includes("image") },
     turnCompletionTodoGateEnabled: options.turnCompletionTodoGateEnabled,
     soloTaskTraceManager,
     actionStationarityTurnId,

@@ -12,13 +12,12 @@
  * asynchronous `git diff-tree` per commit.
  */
 
-import { backgroundGitExecutable } from "./background-git"
+import { ADOPTION_GIT_TIMEOUT_MS, backgroundGitExecutable } from "./background-git"
 import { execFile } from "child_process"
 import { promisify } from "util"
 
 const execFileAsync = promisify(execFile)
 
-const DIFF_TIMEOUT_MS = 5_000
 const DIFF_MAX_BUFFER_BYTES = 8 * 1024 * 1024
 // Beyond this many files the command line gets long (Windows caps it near 32K
 // characters); diffing the whole commit and ignoring the extra files is cheaper.
@@ -261,7 +260,7 @@ export async function readCommitFileDiffs(args: {
     const { stdout } = await execFileAsync(executable, [...base, ...revisions, ...pathspecs], {
       cwd: args.cwd,
       encoding: "utf-8",
-      timeout: DIFF_TIMEOUT_MS,
+      timeout: ADOPTION_GIT_TIMEOUT_MS,
       maxBuffer: DIFF_MAX_BUFFER_BYTES,
       windowsHide: true
     })

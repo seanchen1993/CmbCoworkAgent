@@ -31,6 +31,7 @@ import type { TurnFileItem, TurnFileToolReview } from "../../shared/turn-file-ch
 import { INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX } from "../../shared/graph-transcript-boundary"
 import { buildMessageSameRoleDuplicateId } from "../../shared/message-role-collision"
 import { getWorkerToolUiKey, resolveToolResultOwnership } from "../../shared/tool-result-ownership"
+import { beginGitCheckoutWrite } from "../services/git-worktree-write-gate"
 import { withFileOperation } from "../agent/file-operation-lock"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { runGitProcessTree } from "../services/git-graph-process"
@@ -41,10 +42,8 @@ import { THREAD_INCARNATION_METADATA_KEY } from "../services/thread-incarnation"
 import { findArchivedToolFiles, type ArchivedToolOccurrence } from "../services/turn-file-tool-history"
 import { resolveTrustedToolFilePreviewSource } from "../services/trusted-tool-file-preview"
 import {
-  captureForWrite,
   fileGuard,
   filePathGuard,
-  findFileGitRoot,
   historicalReplacementCounts,
   readCompactWriteTargets,
   savedPatch,
@@ -146,15 +145,13 @@ async function record(
   if (before !== null && (await readFile(target, "utf8").catch(() => null)) !== before) {
     await writeFile(target, before)
   }
-  const baseline = await fileGuard(root, name, { allowMissing: true })
+  const physicalRoot = await realpath(root)
   const event = randomUUID()
   db.prepare("INSERT INTO turn_file_capture_events(thread,turn,event,state) VALUES ('session', ?, ?, 'pending')").run(
     turn,
     event
   )
   await writeFile(target, after, { mode })
-  const written = await fileGuard(root, name)
-  const identity = written.file!
 
   await storeObservation(db, {
     thread: "session",
@@ -165,11 +162,7 @@ async function record(
     before: before === null ? null : Buffer.from(before),
     after: Buffer.from(after),
     event,
-    target: written,
-    baseline,
-    beforeIdentity: baseline.file ?? undefined,
-    identity,
-    checkoutVerified: true,
+    physicalRoot,
     edit
   })
 }
@@ -792,7 +785,7 @@ it("leaves history capture available while two workspace Git status queries stal
   try {
     await entered.promise
     await expect(verifyTurnFileCapture(healthy, (verification) =>
-      filePathGuard(healthy, "capture.txt", false, { verification, deferMarketCheck: true })
+      filePathGuard(healthy, "capture.txt", false, { verification })
     )).resolves.toMatchObject({ file: expect.any(Array) })
     // A Git child may still be in a native filesystem call after cancellation.
     await expect(statuses).resolves.toEqual([null, null])
@@ -910,6 +903,19 @@ it("keeps a one-sided historical diff readable when the worker loses its time sl
   }
 })
 
+it.skipIf(process.platform === "win32" || process.geteuid?.() === 0)("does not overwrite an existing file made read-only after editing", async () => {
+  await record("note", "old", "new")
+  const file = path.join(root, "note")
+  await chmod(file, 0o444)
+  try {
+    expect(await invoke("preview", "one")).toMatchObject({ canApply: false })
+    await expect(invoke("rewind", "one")).rejects.toThrow()
+    expect(await readFile(file, "utf8")).toBe("new")
+  } finally {
+    await chmod(file, 0o644)
+  }
+})
+
 it.skipIf(process.platform === "win32")("can remove a newly created read-only file in a writable directory", async () => {
   await record("read-only.txt", null, "created", "one", 0o444)
   const file = path.join(root, "read-only.txt")
@@ -1009,7 +1015,7 @@ it.each(["two", "three"])(
   }
 )
 
-it("blocks an earlier rewind after an external same-byte save following a net-zero turn", async () => {
+it("rewinds matching content after an atomic save following a net-zero turn", async () => {
   await record("a", "original", "first", "one")
   await record("a", "first", "interim", "two")
   await record("a", "interim", "first", "two")
@@ -1017,11 +1023,11 @@ it("blocks an earlier rewind after an external same-byte save following a net-ze
   const replacement = path.join(root, "external")
   await writeFile(replacement, "first")
   await rename(replacement, file)
-  expect(await invoke("preview", "one")).toMatchObject({ canApply: false })
-  expect(await readFile(file, "utf8")).toBe("first")
+  await invoke("rewind", "one")
+  expect(await readFile(file, "utf8")).toBe("original")
 })
 
-it("does not link successive turns across a same-byte external replacement", async () => {
+it("rewinds successive turns across a same-byte external replacement", async () => {
   const file = path.join(root, "a")
   await record("a", "original", "first", "one")
   const replacement = path.join(root, "external")
@@ -1030,8 +1036,49 @@ it("does not link successive turns across a same-byte external replacement", asy
   await record("a", "first", "second", "two")
   await invoke("rewind", "two")
   expect(await readFile(file, "utf8")).toBe("first")
-  expect(await invoke("preview", "one")).toMatchObject({ canApply: false })
-  await expect(invoke("rewind", "one")).rejects.toThrow("a（文件在本轮之后已被修改或替换）")
+  await invoke("rewind", "one")
+  expect(await readFile(file, "utf8")).toBe("original")
+})
+
+it("does not start a rewind with a stale list while the last edit is being saved", async () => {
+  await record("a", "old", "new")
+  await record("b", "old", "old")
+  db.exec("INSERT INTO turn_file_capture_events VALUES ('session','one','saving','pending',NULL)")
+  const a = path.join(root, "a")
+  const b = path.join(root, "b")
+  await writeFile(b, "last edit")
+  let request: Promise<unknown>
+  await withFileOperation(root, a, "write", async () => {
+    request = invoke("rewind", "one").catch(error => error)
+    await new Promise(resolve => setImmediate(resolve))
+    // The save finishes while the workspace is locked. The directory didn't change.
+    db.exec(`UPDATE turn_file_changes SET result=CAST('last edit' AS BLOB) WHERE path='b';
+      UPDATE turn_file_capture_events SET state='recorded' WHERE event='saving'`)
+  })
+  expect(await request!).toMatchObject({ message: expect.stringContaining("不完整") })
+  expect(await readFile(a, "utf8")).toBe("new")
+  await invoke("rewind", "one")
+  expect(await readFile(a, "utf8")).toBe("old")
+  expect(await readFile(b, "utf8")).toBe("old")
+})
+
+it("rejects a stale rewind if a net-zero file changes while waiting for the workspace lock", async () => {
+  await record("a", "old", "new")
+  await record("b", "old", "old")
+  const a = path.join(root, "a")
+  const b = path.join(root, "b")
+  let request: Promise<unknown>
+  await withFileOperation(root, b, "write", async () => {
+    request = invoke("rewind", "one").catch(error => error)
+    await new Promise(resolve => setImmediate(resolve))
+    await record("b", "old", "end")
+  })
+  expect(await request!).toMatchObject({ message: "本轮文件记录已变化" })
+  expect(await readFile(a, "utf8")).toBe("new")
+  expect(await readFile(b, "utf8")).toBe("end")
+  await invoke("rewind", "one")
+  expect(await readFile(a, "utf8")).toBe("old")
+  expect(await readFile(b, "utf8")).toBe("old")
 })
 
 it("records rewind intent without blocking the main thread on a SQLite writer", async () => {
@@ -1342,6 +1389,11 @@ describe("saved tool file review", () => {
     await record("actual.txt", "start\n", "middle\n", "one", undefined, {
       call: "edit-first", capturedAt: reviewTime + 2_250
     })
+    // A concurrent writer can take the lock immediately after COMMIT.
+    // The first committed version of the event must already include its counts.
+    db.exec(`CREATE TEMP TRIGGER check_edit_counts AFTER UPDATE OF state ON turn_file_capture_events
+      WHEN NEW.state='recorded' AND NEW.edit_counts IS NULL
+      BEGIN SELECT RAISE(ABORT, 'missing counts at publication'); END`)
     await record("actual.txt", "middle\n", "final\nextra\n", "one", undefined, {
       call: "edit-second", capturedAt: reviewTime + 4_250
     })
@@ -1421,6 +1473,28 @@ describe("saved tool file review", () => {
         ]
       })
     }
+  })
+
+  it("shows single creation counts after switching from detailed to compact without attributing later edits to creation", async () => {
+    await record("check.yaml", "before\n", "during\n")
+    await record("demo_a.py", null, "value = 17\n")
+    await record("demo_c.md", null, "# D17\n")
+    addMessage("create", "assistant", 2, "write", "requested.txt", "write_file")
+    addMessage("written", "tool", 3, "write")
+    vi.mocked(resolveTrustedToolFilePreviewSource).mockReturnValue({
+      id: "source-write", threadId: "session", toolCallId: "write", toolName: "write_file",
+      operation: "write", filePath: path.join(root, "demo_c.md"), updatedAt: reviewTime + 2_500
+    })
+    const review = (expanded?: true) => invoke("reviewForTool", "create", "write", expanded)
+    for (const expanded of [undefined, true] as const) {
+      expect(await review(expanded)).toMatchObject({
+        file: { path: "demo_c.md" }, editCounts: { added: 1, removed: 0 }
+      })
+    }
+    await record("demo_c.md", "# D17\n", "# D17\nsecond\n")
+    const changed = await review()
+    expect(changed).toMatchObject({ file: { added: 2, removed: 0 } })
+    expect(changed).not.toHaveProperty("editCounts")
   })
 
   it.each([false, true])("returns the edit and turn diff, with the creation preview retained when it fits (%s)", async (large) => {
@@ -2338,7 +2412,7 @@ it("rejects lookalike paths, other threads, and busy sessions", async () => {
   await expect(invoke("rewind", "one")).rejects.toThrow()
 })
 
-it("rejects a same-SHA checkout switch and preserves the staged version when rewinding", async () => {
+it("rewinds matching contents on a different branch and preserves the staged version", async () => {
   git("init", "-q", "-b", "original")
   await writeFile(path.join(root, "a"), "base")
   git("add", "a")
@@ -2356,12 +2430,7 @@ it("rejects a same-SHA checkout switch and preserves the staged version when rew
   await record("a", "base", "new")
   expect(await invoke("preview", "one")).toMatchObject({ canApply: true })
   git("switch", "-qc", "other")
-  expect(await invoke("preview", "one")).toMatchObject({
-    canApply: false,
-    files: [{ path: "a", state: "blocked", reason: expect.stringContaining("分支或提交") }]
-  })
-  await expect(invoke("rewind", "one")).rejects.toThrow()
-  git("switch", "-q", "original")
+  expect(await invoke("preview", "one")).toMatchObject({ canApply: true })
   git("add", "a")
   const index = path.join(root, ".git", "index")
   const staged = await readFile(index)
@@ -2436,40 +2505,14 @@ it("shares same-directory checkout evidence but rechecks it before preview retur
   expect(git("show", ":b")).toBe("second")
 })
 
-it("rewinds an unborn branch when staging finishes before checkout evidence is recorded", async () => {
+it("rewinds a new file staged on an unborn branch without changing the index", async () => {
   git("init", "-q", "-b", "original")
   const name = "new.txt"
   const target = path.join(root, name)
-  const context = await filePathGuard(root, name, true)
-  const repository = (await findFileGitRoot(root, name))!
-  // Capture distinguishes Git metadata changes in the write's starting millisecond.
-  await new Promise((resolve) => setTimeout(resolve, 15))
-  const startedAt = Date.now()
-  const bytes = Buffer.from("new\n")
-  await writeFile(target, bytes)
-  const written = await filePathGuard(root, name)
+  await record(name, null, "new\n")
   git("add", "--", name)
   const index = path.join(root, ".git", "index")
   const staged = await readFile(index)
-  const checkout = await captureForWrite(context, name, startedAt, repository)
-  expect(checkout).toMatchObject({ verified: true, context: { head: ["refs/heads/original", ""] } })
-  const event = randomUUID()
-  db.prepare("INSERT INTO turn_file_capture_events(thread,turn,event,state) VALUES ('session','one',?,'pending')").run(event)
-  await storeObservation(db, {
-    thread: "session",
-    turn: "one",
-    incarnation: "1",
-    root,
-    path: name,
-    before: null,
-    after: bytes,
-    event,
-    target: written,
-    baseline: checkout.context,
-    identity: written.file!,
-    checkoutVerified: checkout.verified
-  })
-
   await expect(invoke("rewind", "one")).resolves.toMatchObject({ paths: [name] })
   await expect(lstat(target)).rejects.toMatchObject({ code: "ENOENT" })
   expect(await readFile(index)).toEqual(staged)
@@ -2495,8 +2538,7 @@ it.each(["separate Git directory", "submodule"])("rewinds a worktree with a %s",
   await record(name, "base", "new")
   git("-C", workspace, "add", "--", "a")
   git("-C", workspace, "switch", "-qc", "other")
-  expect(await invoke("preview", "one")).toMatchObject({ canApply: false })
-  git("-C", workspace, "switch", "-q", "original")
+  expect(await invoke("preview", "one")).toMatchObject({ canApply: true })
   const admin = git("-C", workspace, "rev-parse", "--absolute-git-dir")
   const index = path.join(admin, "index")
   const staged = await readFile(index)
@@ -2532,9 +2574,6 @@ it("rewinds a linked worktree with a large packed refs file while preserving its
   git("-C", "linked", "-c", "user.name=Tester", "-c", "user.email=t@example.invalid",
     "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "advance linked branch")
   git("pack-refs", "--all")
-  expect(await invoke("preview", "one")).toMatchObject({ canApply: false })
-  git("-C", "linked", "reset", "--soft", initialTip)
-  git("pack-refs", "--all")
   git("-C", "linked", "add", "a")
   const staged = await readFile(path.join(admin, "index"))
   expect(await invoke("preview", "one")).toMatchObject({ canApply: true })
@@ -2546,29 +2585,23 @@ it("rewinds a linked worktree with a large packed refs file while preserving its
   expect(git("-C", "linked", "show", ":a")).toBe("new")
 })
 
-it("does not attribute a write to a replacement Git directory with older metadata", async () => {
+it("reserves the current worktree even when the saved change has no Git metadata", async () => {
   git("init", "-q", "-b", "original")
-  git("init", "-q", "-b", "incoming", "replacement")
-  git("-C", "replacement", "-c", "user.name=Tester", "-c", "user.email=t@example.invalid",
-    "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "replacement")
-  const context = await filePathGuard(root, "a", true)
-  const repository = (await findFileGitRoot(root, "a"))!
-  const startedAt = Date.now()
-  await writeFile(path.join(root, "a"), "written")
-  await rename(path.join(root, ".git"), path.join(root, ".original-git"))
-  await rename(path.join(root, "replacement", ".git"), path.join(root, ".git"))
-
-  expect(git("symbolic-ref", "--short", "HEAD")).toBe("incoming")
-  await expect(captureForWrite(context, "a", startedAt, repository)).resolves.toEqual({
-    context,
-    verified: false
-  })
+  await record("a", null, "written")
+  const release = beginGitCheckoutWrite(path.join(root, ".git"))
+  try {
+    await expect(invoke("rewind", "one")).rejects.toThrow(/Git 写入/)
+    expect(await readFile(path.join(root, "a"), "utf8")).toBe("written")
+  } finally {
+    release(false)
+  }
+  await invoke("rewind", "one")
+  await expect(lstat(path.join(root, "a"))).rejects.toMatchObject({ code: "ENOENT" })
 })
 
-it.each([false, true])("restores an existing file after an in-place resave (legacy card: %s)", async (legacy) => {
+it("rechecks all contents after an in-place save", async () => {
   await record("a", "original", "model result")
   await record("b", null, "created")
-  if (legacy) db.exec("UPDATE turn_file_changes SET guard=json_remove(guard, '$.fileBirthNs')")
   const file = path.join(root, "a")
   await writeFile(file, "manual edit")
   expect(await invoke("preview", "one")).toMatchObject({ canApply: false })
@@ -2579,16 +2612,65 @@ it.each([false, true])("restores an existing file after an in-place resave (lega
   await expect(lstat(path.join(root, "b"))).rejects.toMatchObject({ code: "ENOENT" })
 })
 
-it("keeps a file whose creation postdates the recorded inode", async () => {
+it("ignores obsolete file identity and Git data in legacy history", async () => {
   await record("a", "original", "model result")
   const file = path.join(root, "a")
   const guard = await fileGuard(root, "a")
-  const { birthtimeNs } = await lstat(file, { bigint: true })
-  guard.file![2] = String(birthtimeNs - 1n)
+  guard.file![2] = "1"
+  guard.head = ["refs/heads/old", "old-commit"]
   db.prepare("UPDATE turn_file_changes SET guard=? WHERE path='a'").run(JSON.stringify(guard))
-  expect(await invoke("preview", "one")).toMatchObject({ canApply: false })
-  await expect(invoke("rewind", "one")).rejects.toThrow()
-  expect(await readFile(file, "utf8")).toBe("model result")
+  await invoke("rewind", "one")
+  expect(await readFile(file, "utf8")).toBe("original")
+})
+
+it.each([true, false])("rewinds matching content in a rebuilt directory only for new records (legacy=%s)", async legacy => {
+  await mkdir(path.join(root, "lib"))
+  const name = path.join("lib", "a")
+  await record(name, null, "same")
+  if (legacy) db.prepare("UPDATE turn_file_changes SET guard=?").run(JSON.stringify(await fileGuard(root, name)))
+  await rename(path.join(root, "lib"), path.join(root, "old"))
+  await mkdir(path.join(root, "lib"))
+  await writeFile(path.join(root, name), "same")
+  if (legacy) {
+    await expect(invoke("rewind", "one")).rejects.toThrow(/目录已变化/)
+    expect(await readFile(path.join(root, name), "utf8")).toBe("same")
+  } else {
+    await expect(invoke("rewind", "one")).resolves.toMatchObject({ paths: [name] })
+    await expect(lstat(path.join(root, name))).rejects.toMatchObject({ code: "ENOENT" })
+  }
+  expect(await readFile(path.join(root, "old", "a"), "utf8")).toBe("same")
+})
+
+it("blocks a redirected workspace alias and refreshes the real workspace after rewind", async () => {
+  const folder = root
+  const first = path.join(folder, "first")
+  const second = path.join(folder, "second")
+  const alias = path.join(folder, "alias")
+  await mkdir(first)
+  await mkdir(second)
+  await symlink(first, alias, "junction")
+  try {
+    root = alias
+    threadMetadata = { workspacePath: alias }
+    await record("a", "original", "same")
+    await record("b", "original", "same", "two")
+    await writeFile(path.join(second, "a"), "same")
+    await unlink(alias)
+    await symlink(second, alias, "junction")
+    await expect(invoke("rewind", "one")).rejects.toThrow(/工作区/)
+    expect(await readFile(path.join(second, "a"), "utf8")).toBe("same")
+    // A matching intermediate value must not join two workspaces into one diff.
+    await record("b", "same", "updated", "two")
+    await expect(invoke("files", "two")).resolves.toMatchObject([
+      { reviewable: false, note: expect.stringContaining("工作区") }
+    ])
+    await unlink(alias)
+    await symlink(first, alias, "junction")
+    await expect(invoke("rewind", "one")).resolves.toMatchObject({ canonicalWorkspaceRoot: first })
+    expect(await readFile(path.join(first, "a"), "utf8")).toBe("original")
+  } finally {
+    root = folder
+  }
 })
 
 it.each(["one", "two"])("keeps rewind history after an in-place resave and another edit in turn %s", async turn => {
@@ -2605,14 +2687,14 @@ it.each(["one", "two"])("keeps rewind history after an in-place resave and anoth
   expect(await readFile(file, "utf8")).toBe("original")
 })
 
-it("blocks rewind after a same-byte replacement and preserves the replacement", async () => {
-  await record("a", "old", "new")
+it("rewinds an atomic save of a newly created file with the exact recorded content", async () => {
+  await record("a", null, "new")
   expect(await invoke("preview", "one")).toMatchObject({ canApply: true })
   const replacement = path.join(root, "replacement")
   await writeFile(replacement, "new")
   await rename(replacement, path.join(root, "a"))
-  await expect(invoke("rewind", "one")).rejects.toThrow("a（文件在本轮之后已被修改或替换）")
-  expect(await readFile(path.join(root, "a"), "utf8")).toBe("new")
+  await invoke("rewind", "one")
+  await expect(lstat(path.join(root, "a"))).rejects.toMatchObject({ code: "ENOENT" })
 })
 
 itWithBackup("preserves both file identities when a mixed rewind cannot create hard links", async () => {
@@ -2659,7 +2741,9 @@ it.each([{ paths: ["a"] }, { paths: ["a", "b"] }])(
         await expect(invoke("rewind", "one")).resolves.toMatchObject({ paths })
       })
     })
-    expect(vi.mocked(unlink).mock.calls.slice(unlinkCalls)).toEqual(
+    expect(vi.mocked(unlink).mock.calls.slice(unlinkCalls).filter(([file]) =>
+      !path.basename(String(file)).startsWith(".cmb-rewind-original-")
+    )).toEqual(
       paths.map((name) => [path.join(root, name)])
     )
     expect(await readdir(root)).toEqual([".git"])
@@ -2668,6 +2752,37 @@ it.each([{ paths: ["a"] }, { paths: ["a", "b"] }])(
     expect(await invoke("summaries", ["one"])).toMatchObject([{ reverted: true }])
   }
 )
+
+it("keeps a reviewable snapshot without directory evidence but refuses to rewind the batch", async () => {
+  await record("a", null, "created\n")
+  await record("b", "old\n", "new\n")
+  db.prepare("UPDATE turn_file_changes SET guard=NULL WHERE path='b'").run()
+  const files = await invoke("files", "one") as TurnFileItem[]
+  expect(files[1]).toMatchObject({ path: "b", added: 1, removed: 1, reviewable: true })
+  await expect(invoke("patch", "one", files[1].id)).resolves.toContain("+new")
+  expect(await invoke("preview", "one")).toMatchObject({
+    canApply: false, files: [{ state: "delete" }, { state: "blocked", reason: expect.stringContaining("目录") }]
+  })
+  await expect(invoke("rewind", "one")).rejects.toThrow(/目录/)
+  expect(await readFile(path.join(root, "a"), "utf8")).toBe("created\n")
+  expect(await readFile(path.join(root, "b"), "utf8")).toBe("new\n")
+})
+
+it("keeps a new file replaced during the actual rewind even with matching bytes", async () => {
+  await record("a", null, "written")
+  const target = path.join(root, "a")
+  const replacement = path.join(root, "replacement")
+  await writeFile(replacement, "written")
+  db.function("replace_during_apply", () => {
+    renameSync(replacement, target)
+    return 1
+  })
+  db.exec(`CREATE TRIGGER replace_file AFTER UPDATE OF state ON turn_file_changes
+    WHEN new.state='applying' BEGIN SELECT replace_during_apply(); END`)
+  await expect(invoke("rewind", "one")).rejects.toThrow(/已变化/)
+  expect(await readFile(target, "utf8")).toBe("written")
+  expect(await invoke("preview", "one")).toMatchObject({ canApply: true })
+})
 
 it.each([false, true])("preserves a manual save before deleting a new file (replacement: %s)", async (replace) => {
   await record("a", null, "new", "one", 0o644)
@@ -2686,7 +2801,8 @@ it.each([false, true])("preserves a manual save before deleting a new file (repl
   expect(await invoke("preview", "one")).toMatchObject({ canApply: false })
 })
 
-it("retains the historical snapshot when compensation cannot recreate a deleted file", async () => {
+it("retains the historical snapshot when compensation cannot recreate a deleted file on an unlink-only volume", async () => {
+  vi.mocked(link).mockRejectedValueOnce(Object.assign(new Error("no hard links"), { code: "ENOTSUP" }))
   await record("a", null, "new")
   db.exec(`CREATE TRIGGER fail_rewind BEFORE UPDATE OF state ON turn_file_changes
     WHEN new.state='reverted' BEGIN SELECT RAISE(ABORT, 'simulated database failure'); END`)
@@ -2706,8 +2822,8 @@ it("retains the historical snapshot when compensation cannot recreate a deleted 
   expect(await invoke("preview", "one")).toMatchObject({ canApply: false })
 })
 
-itWithBackup("preserves a replacement between checking and moving an existing file", async () => {
-  await record("a", "old", "new")
+itWithBackup.each(["old", null])("preserves a replacement between checking and moving a file (original: %s)", async (before) => {
+  await record("a", before, "new")
   const target = path.join(root, "a")
   const replacement = path.join(root, "external")
   await writeFile(replacement, "saved by the user")
@@ -2842,6 +2958,7 @@ describe("Windows existing-file rewind", () => {
     await record("b", null, "created")
     const target = path.join(root, "a")
     const { ino } = await lstat(target, { bigint: true })
+    const created = await lstat(path.join(root, "b"), { bigint: true })
     db.exec(`CREATE TRIGGER fail_rewind BEFORE UPDATE OF state ON turn_file_changes
       WHEN new.state='reverted' BEGIN SELECT RAISE(ABORT, 'simulated database failure'); END`)
 
@@ -2849,6 +2966,7 @@ describe("Windows existing-file rewind", () => {
     expect(await readFile(target, "utf8")).toBe("edited")
     expect(await lstat(target, { bigint: true })).toMatchObject({ ino })
     expect(await readFile(path.join(root, "b"), "utf8")).toBe("created")
+    expect(await lstat(path.join(root, "b"), { bigint: true })).toMatchObject({ ino: created.ino, nlink: 1n })
     expect(await invoke("preview", "one")).toMatchObject({ canApply: true })
   })
 
@@ -2981,12 +3099,12 @@ itWithBackup("preserves an edit through an open descriptor after the first file 
   const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")
   const editor = await open(target, "r+")
   try {
-    await vi.mocked(unlink).withImplementation(async (file) => {
+    await vi.mocked(rename).withImplementation(async (file, destination) => {
       if (file === path.join(root, "b")) {
         await editor.truncate(0)
         await editor.writeFile("late edit through the original inode")
       }
-      await actual.unlink(file)
+      await actual.rename(file, destination)
     }, async () => {
       await expect(invoke("rewind", "one")).rejects.toThrow(/撤销时被修改/)
     })
@@ -3251,7 +3369,7 @@ it("preserves a user replacement during compensation and leaves the interrupted 
   expect(await readFile(path.join(root, "b"), "utf8")).toBe("the user's replacement")
   const [restored, interrupted] = await invoke("files", "one") as TurnFileItem[]
   expect(restored.recoveryPath).toBeUndefined()
-  expect(interrupted.recoveryPath).toBeUndefined()
+  expect(await readFile(interrupted.recoveryPath!, "utf8")).toBe("created")
   await expect(invoke("patch", "one", interrupted.id)).resolves.toContain("+created")
   expect(await invoke("preview", "one")).toMatchObject({
     canApply: false,
@@ -3418,7 +3536,7 @@ it("rewinds a card saved by an older build and preserves the staged contents", a
   git("init", "-q")
   const target = path.join(root, "new.txt")
   await record("new.txt", null, "from the agent\n")
-  db.prepare("UPDATE turn_file_changes SET guard=json_insert(guard,'$.index','')").run()
+  db.prepare("UPDATE turn_file_changes SET guard=?").run(JSON.stringify({ ...await fileGuard(root, "new.txt"), index: "" }))
   git("add", "--", "new.txt")
   const stagedIndex = path.join(root, ".git", "index")
   const staged = await readFile(stagedIndex)
@@ -3433,7 +3551,9 @@ it("preserves a manual save after staging and lets a new turn link to an older c
   git("init", "-q")
   const target = path.join(root, "notes.txt")
   await record("notes.txt", "user draft\n", "first edit\n", "one")
-  db.prepare("UPDATE turn_file_changes SET guard=json_insert(guard,'$.index','legacy entry')").run()
+  db.prepare("UPDATE turn_file_changes SET guard=?").run(
+    JSON.stringify({ ...await fileGuard(root, "notes.txt"), index: "legacy entry" })
+  )
   git("add", "--", "notes.txt")
   await record("notes.txt", "first edit\n", "second edit\n", "two")
   await expect(invoke("rewind", "two")).resolves.toMatchObject({ paths: ["notes.txt"] })
@@ -3550,21 +3670,19 @@ describe("history filesystem isolation", () => {
     }
   })
 
-  it.each(["background", "preview"])("previews another workspace while a %s Git probe is stalled", async (source) => {
+  it("previews another workspace while a Git probe is stalled", async () => {
     await record("notes.txt", "before", "after")
     const slow = path.join(root, "slow-workspace")
     await mkdir(slow)
     const healthy = root
-    if (source === "preview") {
-      root = slow
-      try {
-        await record("notes.txt", "before", "after", "slow-turn")
-      } finally {
-        root = healthy
-      }
-      db.prepare("INSERT INTO threads VALUES ('slow-session',1,'{}')").run()
-      db.prepare("UPDATE turn_file_changes SET thread='slow-session' WHERE turn='slow-turn'").run()
+    root = slow
+    try {
+      await record("notes.txt", "before", "after", "slow-turn")
+    } finally {
+      root = healthy
     }
+    db.prepare("INSERT INTO threads VALUES ('slow-session',1,'{}')").run()
+    db.prepare("UPDATE turn_file_changes SET thread='slow-session' WHERE turn='slow-turn'").run()
     const sessions = new Map<string, Handler>()
     registerTurnFileHandlers(
       { handle: (channel: string, handler: Handler) => { sessions.set(channel, handler) } } as IpcMain,
@@ -3591,9 +3709,7 @@ describe("history filesystem isolation", () => {
       }
       return actual.lstat(file, options)
     }) as typeof lstat)
-    const stalled = source === "background"
-      ? findFileGitRoot(slow, "notes.txt")
-      : previewIn("slow-session", "slow-turn")
+    const stalled = previewIn("slow-session", "slow-turn")
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([entered.promise, stalled.then(() => {
@@ -3694,8 +3810,7 @@ it.runIf(process.platform === "darwin").each([false, true])(
       db.exec(`CREATE TRIGGER fail_rewind BEFORE UPDATE OF state ON turn_file_changes
         WHEN new.state='reverted' BEGIN SELECT RAISE(ABORT, 'simulated database failure'); END`)
     }
-    const user = execFileSync("id", ["-un"], { encoding: "utf8" }).trim()
-    execFileSync("/bin/chmod", ["+a", `user:${user} deny add_file`, folder])
+    execFileSync("/bin/chmod", ["+a", "everyone deny add_file", folder])
     try {
       // An atomic replacement by the same user needs the same add-file permission.
       await expect(rename(replacement, target)).rejects.toMatchObject({ code: "EACCES" })
@@ -3720,6 +3835,20 @@ it.runIf(process.platform === "darwin").each([false, true])(
   }
 )
 
+
+it("can remove a created file when only the backup path is too long", async () => {
+  await record("a", null, "created")
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")
+  await vi.mocked(open).withImplementation(async (file, flags, mode) => {
+    if (path.basename(String(file)).startsWith(".cmb-rewind-original-")) {
+      throw Object.assign(new Error("backup path too long"), { code: "ENAMETOOLONG" })
+    }
+    return actual.open(file, flags, mode)
+  }, async () => {
+    await invoke("rewind", "one")
+  })
+  await expect(lstat(path.join(root, "a"))).rejects.toMatchObject({ code: "ENOENT" })
+})
 
 itWithBackup("preserves an existing file when its backup cannot be created", async () => {
   await record("a", "old", "new")
@@ -3749,8 +3878,7 @@ it.runIf(process.platform === "darwin").each([false, true])(
     const relativePaths = paths.map((name) => `restricted/${name}`)
     git("add", "--", ...relativePaths)
     const index = await readFile(path.join(root, ".git", "index"))
-    const user = execFileSync("id", ["-un"], { encoding: "utf8" }).trim()
-    execFileSync("/bin/chmod", ["+a", `user:${user} deny add_file`, folder])
+    execFileSync("/bin/chmod", ["+a", "everyone deny add_file", folder])
     try {
       if (restore) {
         await expect(invoke("preview", "one")).resolves.toMatchObject({
@@ -3770,6 +3898,32 @@ it.runIf(process.platform === "darwin").each([false, true])(
     }
   }
 )
+
+it("restores the original directory entry when a later deletion fails", async () => {
+  await record("a", null, "first")
+  await record("b", null, "second")
+  const first = path.join(root, "a")
+  const replacement = path.join(root, "replacement")
+  await writeFile(replacement, "first")
+  await rename(replacement, first)
+  const attribute = "com.example.turn-rewind"
+  if (process.platform === "darwin") execFileSync("/usr/bin/xattr", ["-w", attribute, "keep", first])
+  const original = await lstat(first, { bigint: true })
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")
+  await vi.mocked(rename).withImplementation(async (file, destination) => {
+    if (file === path.join(root, "b")) throw Object.assign(new Error("busy"), { code: "EBUSY" })
+    await actual.rename(file, destination)
+  }, async () => {
+    await expect(invoke("rewind", "one")).rejects.toThrow("busy")
+  })
+  expect((await readdir(root)).sort()).toEqual(["a", "b"])
+  expect(await readFile(first, "utf8")).toBe("first")
+  expect(await lstat(first, { bigint: true })).toMatchObject({ ino: original.ino, nlink: 1n })
+  if (process.platform === "darwin") {
+    expect(execFileSync("/usr/bin/xattr", ["-p", attribute, first], { encoding: "utf8" }).trim()).toBe("keep")
+  }
+  expect(await invoke("preview", "one")).toMatchObject({ canApply: true })
+})
 
 it("compensates the first deletion when a later one fails on a volume without hard links", async () => {
   git("init", "-q", "-b", "initial")
@@ -3802,7 +3956,8 @@ it("compensates the first deletion when a later one fails on a volume without ha
   await expect(invoke("rewind", "one")).resolves.toMatchObject({ paths: ["a", "b"] })
 })
 
-it("keeps a manual save that occupies the target just before compensating a deletion", async () => {
+it("keeps a manual save that occupies the target just before compensating a deletion on an unlink-only volume", async () => {
+  vi.mocked(link).mockRejectedValueOnce(Object.assign(new Error("no hard links"), { code: "ENOTSUP" }))
   await record("a", null, "new")
   db.exec(`CREATE TRIGGER fail_rewind BEFORE UPDATE OF state ON turn_file_changes
     WHEN new.state='reverted' BEGIN SELECT RAISE(ABORT, 'simulated database failure'); END`)
@@ -3821,7 +3976,8 @@ it("keeps a manual save that occupies the target just before compensating a dele
   await expect(invoke("patch", "one", 1)).resolves.toContain("+new")
 })
 
-it("keeps a partial compensation readable and the complete content in history", async () => {
+it("keeps a partial compensation readable and the complete content in history on an unlink-only volume", async () => {
+  vi.mocked(link).mockRejectedValueOnce(Object.assign(new Error("no hard links"), { code: "ENOTSUP" }))
   await record("a", null, "complete content", "one", 0o640)
   db.exec(`CREATE TRIGGER fail_rewind BEFORE UPDATE OF state ON turn_file_changes
     WHEN new.state='reverted' BEGIN SELECT RAISE(ABORT, 'simulated database failure'); END`)
@@ -3877,7 +4033,7 @@ itWithBackup.each(["volume", "file", "after cleanup"])("keeps valid recovery pat
     const unresolved = scope === "volume" || file === "d.txt"
     const recovery = rows[index].recovery_path
     expect(rows[index]).toMatchObject({ path: file, state: unresolved ? "applying" : "active" })
-    if (unresolved && file !== "a.txt" && scope !== "after cleanup") {
+    if (unresolved && scope !== "after cleanup") {
       expect(typeof recovery).toBe("string")
       expect(await readFile(String(recovery), "utf8")).toBe("changed")
     } else expect(recovery).toBeNull()

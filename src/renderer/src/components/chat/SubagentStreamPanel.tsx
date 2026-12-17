@@ -293,6 +293,7 @@ export function SubagentStreamPanel({
   const workspacePath = useThreadStateSelector(focusedParentThreadId, state => state.workspacePath)
   const { compactProjection, compactBubbles, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
     compact, messages: reconciledMessages, threadId: focusedThreadId, scope: focusedSubagentKey, workspacePath, isRunning, isTailWindow,
+    isCompleted: effectiveStatus === "completed",
     transcriptFilePreview: "tool", useRecordedDuration: hiddenMessageCount === 0, nextMessageRole: fullMessages[messageWindow.end]?.role,
     toolResultMessages: resultWindow === messageWindow ? undefined : resultMessages
   })

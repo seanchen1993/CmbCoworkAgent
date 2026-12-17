@@ -1,5 +1,8 @@
 import { z } from "zod"
+import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../shared/file-attachment"
+import { pruneBotEditorLayouts } from "./bot-editor-layout"
 import {
+  FILE_JOB_DRAFT_PREFIX,
   botDraftContentSchema,
   loadBotDraftRecord,
   saveBotDraftRecord,
@@ -37,7 +40,26 @@ const savedDraft = botDraftContentSchema.extend({
       id: identifier,
       text: z.string().max(30_000),
       targets: z.string().max(4096),
-      inputImageIds: z.array(identifier).max(3).optional(),
+      literalAttachments: z.literal(true).optional(),
+      attachmentSubmission: z.object({
+        userText: z.string().max(30_000),
+        parts: z.array(z.discriminatedUnion("type", [
+          z.object({ type: z.literal("text"), text: z.string().max(30_000) }),
+          z.object({ type: z.literal("attachment"), attachmentId: identifier })
+        ])).max(2 * MAX_ATTACHMENT_PICKER_FILES + 1).optional(),
+        allowTextOnly: z.boolean().optional(),
+        recipients: z.array(z.object({ botId: identifier, scope: z.object({
+          version: z.literal(1), mode: z.enum(["images", "text"]), modelId: z.string().min(1),
+          capability: z.enum(["vision", "text", "undeclared", "catalog-unavailable"]),
+          omittedImages: z.number().int().nonnegative(),
+          textPlan: z.object({
+            chars: z.number().int().min(0).max(MAX_ATTACHMENT_TOTAL_CHARS),
+            digest: z.string().regex(/^[a-f0-9]{64}$/),
+            partial: z.boolean()
+          }).optional()
+        }) })).max(8)
+      }).optional(),
+      inputImageIds: z.array(identifier).max(MAX_ATTACHMENT_PICKER_FILES).optional(),
       mentions: z.string().max(64_000).optional(),
       replyToId: identifier.optional(),
       revision: z.number().int().nonnegative()
@@ -68,5 +90,7 @@ export function loadGroupDraft(key: string): { draft?: SavedGroupDraft; error?: 
 }
 
 export function pruneSavedGroupDrafts(hostId: string, groupIds: readonly string[]): void {
+  pruneBotEditorLayouts(hostId, groupIds)
   pruneBotDraftRecords(prefix, hostId, groupIds)
+  pruneBotDraftRecords(FILE_JOB_DRAFT_PREFIX + "bot-group:", hostId, groupIds)
 }

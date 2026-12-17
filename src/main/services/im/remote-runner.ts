@@ -49,7 +49,7 @@ import {
   mirrorStandardTurnStreamToRenderer,
   notifyRemoteThreadChanged
 } from "../../agent/renderer-stream-mirror"
-import { isRetryableApiError } from "../../agent/failover"
+import { extractErrorDetail, isRetryableApiError } from "../../agent/failover"
 import { runCompletionHooksWithRevision } from "../../agent/skill-lifecycle/completion-hooks"
 import { createSkillUseTracker } from "../../agent/skill-lifecycle/tracker"
 import { TurnAttributionRecorder } from "../../agent/turn-attribution"
@@ -75,6 +75,7 @@ import {
 } from "./capability-guard"
 import { imConversationStateStore, type ImConversationStateStore } from "./conversation-state"
 import { imEventStore, type ImEventRecord, type ImEventStore } from "./event-store"
+import { formatImExecutionFailure } from "./execution-failure-reply"
 import {
   unavailableImGatewayClient,
   type ImExecutionPermitResult,
@@ -253,27 +254,21 @@ function abortLike(error: unknown, signal: AbortSignal): boolean {
   )
 }
 
-function failureReply(
-  reasonCode: string,
-  retryable: boolean,
-  eventId: string,
-  detail?: string
-): string {
-  const code = eventShortCode(eventId)
+// /重试 only accepts outcome_unknown events. A failed turn needs a fresh message.
+function failureReply(reasonCode: string, retryable: boolean, error: unknown): string {
   if (reasonCode === "REMOTE_PROMPT_BLOCKED") return "这条消息被本机 Hook 策略拦截，未执行。"
   if (reasonCode === "REMOTE_COMPLETION_HOOK_BLOCKED") {
-    return `本机 Hook 未允许本轮结果完成。事件短码：${code}。请在桌面查看详情。`
+    return "本机 Hook 未允许本轮结果完成。请在桌面查看详情。"
   }
-  // An incomplete turn that wrote nothing gets the reason itself: it is the
-  // only thing the user has to go on, it is already written for them
-  // (describeTurnCompletionFailure), and a bare short code would hide that the
-  // model never produced a valid answer.
+  // The completion gate has already prepared a user-facing explanation.
   if (reasonCode === "REMOTE_TURN_INCOMPLETE") {
-    return `${detail ?? "本轮未完成。"}\n事件短码：${code}。请在桌面查看详情。`
+    const detail = error instanceof ImTurnIncompleteError ? error.message : undefined
+    return `${detail ?? "本轮未完成。"}\n请在桌面查看详情。`
   }
-  return retryable
-    ? `处理失败，可稍后重试。事件短码：${code}。`
-    : `处理失败。事件短码：${code}，请在桌面查看详情。`
+  return formatImExecutionFailure(
+    extractErrorDetail(error),
+    retryable ? "可稍后重新发送消息。" : undefined
+  )
 }
 
 export async function setRemoteThreadLifecycle(
@@ -459,7 +454,7 @@ export async function executePreparedRemoteStandardTurn(
   let terminalError: unknown = null
   updateThread(threadId, { status: "busy" })
   notifyRemoteThreadChanged()
-  mirrorStandardTurnStreamToRenderer(threadId, { type: "started" })
+  mirrorStandardTurnStreamToRenderer(threadId, { type: "started", internalNotificationTurn })
   if (coordinatorNotificationMessages) {
     mirrorStandardTurnStreamToRenderer(threadId, {
       type: "custom",
@@ -1247,12 +1242,7 @@ export class ImRemoteRunner {
       const reply =
         error instanceof ImSkillCommandError
           ? error.publicReply
-          : failureReply(
-              reasonCode,
-              retryable,
-              event.eventId,
-              error instanceof ImTurnIncompleteError ? error.message : undefined
-            )
+          : failureReply(reasonCode, retryable, error)
       const terminal = await this.dependencies.eventStore.finalizeEventWithReplies({
         eventId: event.eventId,
         state: "failed",

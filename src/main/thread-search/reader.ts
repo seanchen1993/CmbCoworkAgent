@@ -181,10 +181,7 @@ const candidateSql = (goalPresence: string, scope = "", physical = false) => `
   ORDER BY updated_at DESC, thread_id DESC`
 
 const compactMetadata = `COALESCE(${THREAD_SUMMARY_METADATA_SQL}, '{}')`
-const essentialKeys = JSON.stringify([
-  ...THREAD_LIST_PRIORITY_KEYS,
-  THREAD_INCARNATION_METADATA_KEY
-])
+const essentialKeys = JSON.stringify(THREAD_LIST_PRIORITY_KEYS)
 const essentialMetadata = `(
   SELECT json_group_object(field, json(raw))
   FROM (SELECT value AS field, ${metadata} -> ('$.' || value) AS raw

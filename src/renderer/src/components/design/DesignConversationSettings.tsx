@@ -3,6 +3,7 @@ import { ThreadRemoteAccessSwitcher } from "../chat/ThreadRemoteAccessSwitcher"
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react"
 import { ShieldCheck } from "lucide-react"
 import { useAppStore } from "@/lib/store"
+import { useDesignRemoteAccess } from "@/lib/builtin-robot-remote-access"
 import { YoloEnableConfirmDialog } from "@/components/YoloEnableConfirmDialog"
 import { ConversationSettingsPopover } from "../chat/ConversationSettingsPopover"
 import { MemorySessionSwitcher } from "../chat/MemorySessionSwitcher"
@@ -36,6 +37,7 @@ export function DesignConversationSettings({
   const snapshot = useSyncExternalStore(subscribe, getSnapshot)
   const settings = snapshot?.settings ?? DEFAULT_DESIGN_SESSION_SETTINGS
   const workspacePath = snapshot?.workspacePath ?? null
+  const remoteAccess = useDesignRemoteAccess(open && workspacePath ? sessionId : undefined)
 
   useEffect(() => {
     let current = true
@@ -85,14 +87,16 @@ export function DesignConversationSettings({
                 update: (outputStyle) => client.patchSettings(sessionId, { outputStyle })
               }}
             />
-            <ThreadRemoteAccessSwitcher
-              threadId={sessionId}
-              designWorkspace={Boolean(workspacePath)}
-              onOpenSettings={() => {
-                setOpen(false)
-                openSettings(true, "robot")
-              }}
-            />
+            {remoteAccess && (
+              <ThreadRemoteAccessSwitcher
+                key={sessionId}
+                access={remoteAccess}
+                onOpenSettings={() => {
+                  setOpen(false)
+                  openSettings(true, "robot")
+                }}
+              />
+            )}
             <div className="contents" ref={setCommitContainer} />
           </>
         }

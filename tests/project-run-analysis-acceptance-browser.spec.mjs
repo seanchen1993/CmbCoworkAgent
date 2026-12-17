@@ -32,8 +32,8 @@ const bundle = await build({
       import {getDefaultRange,navigateRange} from './components/dashboard/use-dashboard';
       import {ProjectModePanel} from './components/dashboard/panels/ProjectModePanel';
       import {TooltipProvider} from './components/ui/tooltip';
-      import {groupRunAnalysisExportTargets} from '../../main/ipc/project-run-analysis';
-      import {makeMockRunAnalysis, makeMockRunAnalysisStages, makeMockRunAnalysisPluginStages} from '../../main/ipc/project-run-analysis-mock';
+      import {buildRunAnalysisWorkbook} from '../../main/ipc/project-run-analysis-workbook';
+      import {makeMockRunAnalysis, makeMockRunAnalysisStages} from '../../main/ipc/project-run-analysis-mock';
       import {resolveOperationsPeriod} from '../../shared/project-operations-period';
       import {RECOMMENDED_REPORT_TEMPLATE_ID,RECOMMENDED_REPORT_TEMPLATE_NAME} from '../../shared/project-analysis-report';
       const range = {from:'2020-01-01T00:00:00Z', to:'2030-01-01T00:00:00Z'};
@@ -99,9 +99,20 @@ const bundle = await build({
         },
         cancelRequests: async families => {calls.push({type:'cancel',families});return {cancelled:1}},
         projectModeRunAnalysis: async (range,options) => ({success:true,data:await qa.load(range,options)}),
-        projectModeRunAnalysisExportStages: async (range, options, request) => {
-          const groups=groupRunAnalysisExportTargets(qa.loadedRows, request.targets);
-          return {success:true,data:[...groups].map(([adapterName,features])=>({adapterName,stages:makeMockRunAnalysisPluginStages(features)}))};
+        projectModeRunAnalysisExport: async (range, options, request) => {
+          qa.exportRequest={range,options,request};
+          if (qa.exportResult) return qa.exportResult;
+          const data=makeMockRunAnalysis(range,options,true);
+          data.rows.forEach(row=>{row.projectName=options.upperOrgLv1[0]+' · '+row.projectName});
+          if (qa.changedExport) {
+            data.rows.shift();
+            data.rows[0].projectName="已更新项目";
+          }
+          const {buffer, fileName,matchedCount,pluginCount}=buildRunAnalysisWorkbook(data,request);
+          const url=URL.createObjectURL(new Blob([buffer]));
+          const link=document.createElement('a');link.href=url;link.download=fileName+'.xlsx';
+          link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+          return {success:true,matchedCount,pluginCount};
         },
         projectModeRunAnalysisStages: async request => {
           calls.push({type:'stages',request});
@@ -215,6 +226,9 @@ try {
     acceptDownloads: true,
     timezoneId: "Asia/Shanghai"
   })
+  // The rolling mock inventory must cover the fixed November 1–7 date-filter scenario.
+  const fixtureNow = new Date("2026-11-18T06:00:00Z")
+  await page.clock.setFixedTime(fixtureNow)
   const errors = []
   page.on("pageerror", (e) => {
     errors.push(e.message)
@@ -370,6 +384,37 @@ try {
   for (const text of await tableRows.locator("td:nth-child(6) button").allTextContents())
     assert.ok(parseFloat(text) < 15)
   await page.getByRole("button", { name: "清除全部筛选", exact: true }).click()
+  const exportButton = page.getByRole("button", { name: "导出Excel", exact: true })
+  await page.evaluate(() => {
+    window.runQA.exportResult = { success: false, error: "文件被占用" }
+  })
+  await exportButton.click()
+  const exportAlert = page.getByRole("alert").filter({ hasText: "文件被占用" })
+  await exportAlert.waitFor()
+  assert.ok((await exportAlert.boundingBox()).y < page.viewportSize().height)
+  await page.evaluate(() => {
+    window.runQA.exportResult = { success: false, canceled: true }
+  })
+  await exportButton.click()
+  await page.getByText("已取消导出").waitFor()
+  assert.equal(await exportAlert.count(), 0)
+  await page.evaluate(() => {
+    window.runQA.exportResult = null
+    window.runQA.changedExport = true
+  })
+  const updatedDownload = page.waitForEvent("download")
+  await exportButton.click()
+  const updatedBook = XLSX.readFile(await (await updatedDownload).path())
+  const updatedRows = XLSX.utils.sheet_to_json(updatedBook.Sheets["匹配特性"])
+  assert.equal(updatedRows.length, 35)
+  assert.ok(updatedRows.some((row) => row.项目名称 === "已更新项目"))
+  await page.getByText(/已导出 35 条匹配记录/).waitFor()
+  const exportedRequest = await page.evaluate(() => window.runQA.exportRequest)
+  assert.deepEqual(Object.keys(exportedRequest.request).sort(), ["desc", "filters", "mode", "sort"])
+  assert.equal(exportedRequest.options.membership, "all")
+  await page.evaluate(() => {
+    window.runQA.changedExport = false
+  })
   const downloadPromise = page.waitForEvent("download")
   await page.getByRole("button", { name: "导出Excel", exact: true }).click()
   const download = await downloadPromise
@@ -1216,8 +1261,11 @@ try {
   const defaultWeek = await page.getByLabel("报告周内日期", { exact: true }).inputValue()
   const defaultStart = Date.parse(defaultWeek + "T00:00:00+08:00")
   assert.equal(new Date(defaultWeek + "T00:00:00Z").getUTCDay(), 1, "Default week starts on Monday")
-  assert.ok(defaultStart + 7 * 86400000 <= Date.now(), "Default is a complete past week")
-  assert.ok(defaultStart + 14 * 86400000 > Date.now(), "Default is the most recent complete week")
+  assert.ok(defaultStart + 7 * 86400000 <= fixtureNow.getTime(), "Default is a complete past week")
+  assert.ok(
+    defaultStart + 14 * 86400000 > fixtureNow.getTime(),
+    "Default is the most recent complete week"
+  )
   await page.getByLabel("报告周内日期", { exact: true }).fill("2026-11-02")
   await page
     .getByRole("textbox", { name: "报告生成要求", exact: true })

@@ -191,7 +191,7 @@ function unescapeSkillXml(value: string): string {
     .replace(/&amp;/g, "&")
 }
 
-function parseTrailingSkillUseBlock(message: string): {
+function parseTrailingSkillUseBlock(message: string, composerSkillBlock?: string | null): {
   skillName: string
   skillPath: string
   description?: string
@@ -208,6 +208,9 @@ function parseTrailingSkillUseBlock(message: string): {
   if (message.slice(closeAt + closeTag.length).trim() !== "") return null
 
   const block = message.slice(openAt, closeAt + closeTag.length)
+  // Ordered files can end in a complete skill example. Only a verified outer
+  // suffix can delegate, and it must survive any prompt hook unchanged.
+  if (composerSkillBlock !== undefined && block !== composerSkillBlock) return null
   const tagText = (tag: string): string | undefined => {
     const match = block.match(new RegExp(`<${tag}>\\s*([^<]*)\\s*<\\/${tag}>`))
     const value = match ? unescapeSkillXml(match[1]).trim() : ""
@@ -227,8 +230,8 @@ function parseTrailingSkillUseBlock(message: string): {
   }
 }
 
-export function adaptCoordinatorSkillUseForWorkerDelegation(message: string): string {
-  const parsed = parseTrailingSkillUseBlock(message)
+export function adaptCoordinatorSkillUseForWorkerDelegation(message: string, composerSkillBlock?: string | null): string {
+  const parsed = parseTrailingSkillUseBlock(message, composerSkillBlock)
   if (!parsed) return message
 
   const userRequest = parsed.rest.trim()
@@ -254,8 +257,8 @@ export function adaptCoordinatorSkillUseForWorkerDelegation(message: string): st
   )
 }
 
-export function extractCoordinatorSelectedSkill(message: string): CoordinatorSelectedSkill | null {
-  const parsed = parseTrailingSkillUseBlock(message)
+export function extractCoordinatorSelectedSkill(message: string, composerSkillBlock?: string | null): CoordinatorSelectedSkill | null {
+  const parsed = parseTrailingSkillUseBlock(message, composerSkillBlock)
   if (!parsed) return null
   return {
     skillName: parsed.skillName,

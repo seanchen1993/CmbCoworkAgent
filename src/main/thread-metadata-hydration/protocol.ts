@@ -43,6 +43,7 @@ export interface ThreadMetadataHydrationReadThreadRequest extends ThreadMetadata
 
 export interface ThreadMetadataHydrationReadListPageRequest extends ThreadMetadataHydrationRequestBase {
   type: "read-list-page"
+  sidebar?: import("../../shared/chat-sidebar").SidebarQuery
   beforeUpdatedAt?: number
   beforeThreadId?: string
   limit: number
@@ -96,6 +97,7 @@ export interface ThreadMetadataHydrationReadThreadSuccess {
 
 export interface ThreadMetadataHydrationReadListPageSuccess {
   type: "read-list-page-result"
+  sidebar?: import("../types").ThreadSummaryPage["sidebar"]
   requestId: number
   ok: true
   threads: Thread[]

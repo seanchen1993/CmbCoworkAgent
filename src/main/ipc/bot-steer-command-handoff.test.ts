@@ -18,12 +18,14 @@ import {
   releaseLocalThreadRunLease
 } from "../agent/thread-run-lease"
 import { canDeliverBotFeedback, canSteerBotTask } from "../bots/continuation"
+import { botFrozenScope } from "../bots/attachment-delivery"
 import { LocalBotHost, type BotRunLease } from "../bots/host"
 import { BotStore } from "../bots/store"
 import { tracksBotInputPreparation } from "../bots/history-input-projection"
 import { botWorkInputPrompt, workRoutingMessage } from "../bots/work-input"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
+import { chatAttachmentBudgetError } from "../../shared/attachment-message-parts"
 import { AsyncKeyedLock } from "./async-keyed-lock"
 
 function deferred<T>() {
@@ -69,7 +71,7 @@ function steeringFixture() {
   }>()
   const steer = evaluate<(request: AgentRunSteerRequest) => Promise<AgentRunSteerResult>>(
     sharedSteerSource, "queueIntoOwnedRun", {
-      ...queue, getLocalThreadRunLease, activeRuns, currentRunMessagePreparers, LocalSandbox,
+      ...queue, chatAttachmentBudgetError, getLocalThreadRunLease, activeRuns, currentRunMessagePreparers, LocalSandbox,
       goalManager: new Map(), currentRunMessagePreparationKey: (threadId: string) => threadId,
       trackCurrentRunMessagePreparation: () => {}, currentRunMessagePreparationLocks: new AsyncKeyedLock(),
       neutralizeWorkflowPlumbingUserText: (content: string) => content
@@ -177,7 +179,7 @@ async function workFixture(holdPreparation = false, preparation: "accept" | "rej
       const run = steering.start(task.threadId, task.id, "bot", holdPreparation, preparation)
       const steer = evaluate<NonNullable<BotRunLease["steer"]>>(
         "const runtime = {" + botSteerSource + "}", "runtime.steer", {
-          task, canSteerBotTask, canDeliverBotFeedback, steerAgentRun, tracksBotInputPreparation,
+          task, botFrozenScope, canSteerBotTask, canDeliverBotFeedback, steerAgentRun, tracksBotInputPreparation,
           reviewInputVersion: 0, botWorkInputPrompt, workRoutingMessage,
           superseded: false, dismissedQuestion: false, interactionWaits: 0,
           reviewOwned: false, interruptModel: undefined, supplementalMessages: new Map(),
