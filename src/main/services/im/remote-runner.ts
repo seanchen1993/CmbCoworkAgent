@@ -450,7 +450,7 @@ export async function executePreparedRemoteStandardTurn(
   let terminalError: unknown = null
   updateThread(threadId, { status: "busy" })
   notifyRemoteThreadChanged()
-  mirrorStandardTurnStreamToRenderer(threadId, { type: "started" })
+  mirrorStandardTurnStreamToRenderer(threadId, { type: "started", internalNotificationTurn })
   if (coordinatorNotificationMessages) {
     mirrorStandardTurnStreamToRenderer(threadId, {
       type: "custom",

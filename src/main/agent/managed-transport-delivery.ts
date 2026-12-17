@@ -175,6 +175,7 @@ export function announceManagedTurnUserMessage(
 export interface ManagedTransportDeliveryDependencies {
   mirror: typeof mirrorStandardTurnStreamToRenderer
   broadcast: typeof broadcastToRenderers
+  internalNotificationTurn?: boolean
 }
 
 /**
@@ -207,7 +208,8 @@ export function createManagedTransportAgentRunDelivery(
       startedThreads.add(threadId)
       // Opens the renderer's loading state before the runtime exists, matching
       // what the transport used to emit for itself.
-      mirror(threadId, { type: "started" })
+      const internal = dependencies.internalNotificationTurn || channel.endsWith(COORDINATOR_INTERNAL_SUFFIX)
+      mirror(threadId, internal ? { type: "started", internalNotificationTurn: true } : { type: "started" })
     }
     for (const event of toRendererEvents(converter, payload)) {
       if (event.type === "custom" && event.data.type === "error_detail") {

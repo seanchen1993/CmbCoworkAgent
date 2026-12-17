@@ -1834,6 +1834,7 @@ interface CustomEventData {
 
 interface ThreadStreamHolderProps {
   threadId: string
+  onTurnStart: () => void
   managedAutoSendRun?: ManagedAutoSendStreamStartEvent
   onManagedAutoSendRunTerminal: (threadId: string, runId: string) => void
   messages: readonly Message[]
@@ -1857,6 +1858,7 @@ type ManagedAutoSendRunState = {
 // to thread A from re-running useStream for every previously opened thread.
 const ThreadStreamHolder = memo(function ThreadStreamHolder({
   threadId,
+  onTurnStart,
   managedAutoSendRun,
   onManagedAutoSendRunTerminal,
   messages,
@@ -1916,6 +1918,7 @@ const ThreadStreamHolder = memo(function ThreadStreamHolder({
   const stream = useElectronStream({
     transport,
     threadId,
+    onTurnStart,
     compactOutcomeEnabled: isCompactToolDisplayEnabled,
     onCustomEvent: (data) => {
       onCustomEventRef.current(threadId, data as CustomEventData)
@@ -4198,7 +4201,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       // emitted just BEFORE this error event (the error event terminates the
       // stream in useStream, so a later custom event would be dropped). Clearing
       // here would wipe the detail that was just set. Any stale detail from a
-      // previous turn is reset at the next turn start (ChatContainer submit) and
+      // previous turn is reset when the next submission starts and
       // is gated by `threadError`, so it never shows on its own.
       updateThreadState(threadId, () => ({ error: userFriendlyMessage, modelRetry: null }))
       if (userMessageId) recordCompactTurnOutcome(threadId, userMessageId, "failed")
@@ -7584,7 +7587,13 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       // is opened when the scheduled task's user message lands via appendMessage.
       if (event.type === "started") {
         clearSchedulerStreamingForThread(threadId)
-        updateThreadState(threadId, () => ({ scheduledTaskLoading: true }))
+        // A background summary may only clear its own earlier error. For a new
+        // conversation turn, drop both fields before the first response frame.
+        // Cleanup can send a final done after an error, so never reset on done.
+        updateThreadState(threadId, () => ({
+          scheduledTaskLoading: true,
+          ...(event.internalNotificationTurn ? {} : { error: null, errorDetail: null })
+        }))
         return
       }
 
@@ -8922,13 +8931,13 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
   // Lightweight turn lifecycle for lazy (unopened) threads: the sidebar renders
   // its loading indicator from thread-state summary flags, but per-thread
   // streams and history hydration only start once the thread is opened. This
-  // global listener flips only the flag, so IM-driven turns surface the spinner
-  // immediately without paying for the full stream or early hydration.
+  // global listener handles the same turn start without hydrating the transcript.
   useEffect(() => {
-    const offActivity = window.api.scheduledTasks.listenToThreadActivity(({ threadId, type }) => {
+    const offActivity = window.api.scheduledTasks.listenToThreadActivity((activity) => {
+      const { threadId, type } = activity
       if (initializedThreadsRef.current.has(threadId)) return
       if (type === "started") {
-        updateThreadState(threadId, () => ({ scheduledTaskLoading: true }))
+        processSchedulerEvent(threadId, activity)
         return
       }
       if (type === "done" || type === "error") {
@@ -8937,7 +8946,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       }
     })
     return offActivity
-  }, [updateThreadState])
+  }, [processSchedulerEvent, updateThreadState])
   const contextValue = useMemo<ThreadContextValue>(
     () => ({
       getThreadState,
@@ -8994,6 +9003,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           <ThreadStreamHolder
             key={`${threadId}:${managedAutoSendRunState?.start.runId ?? "standard"}`}
             threadId={threadId}
+            onTurnStart={getThreadActions(threadId).clearError}
             managedAutoSendRun={managedAutoSendRun}
             onManagedAutoSendRunTerminal={handleManagedAutoSendRunTerminal}
             messages={state.messages}

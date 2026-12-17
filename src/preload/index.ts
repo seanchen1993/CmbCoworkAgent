@@ -2863,10 +2863,10 @@ const api = {
       }
     },
     listenToThreadActivity: (
-      callback: (activity: { threadId: string; type: string }) => void
+      callback: (activity: { threadId: string; type: string; internalNotificationTurn?: boolean }) => void
     ): (() => void) => {
       const channel = "scheduler:thread-activity"
-      const handler = (_: unknown, activity: { threadId: string; type: string }): void => {
+      const handler = (_: unknown, activity: Parameters<typeof callback>[0]): void => {
         callback(activity)
       }
       ipcRenderer.on(channel, handler)

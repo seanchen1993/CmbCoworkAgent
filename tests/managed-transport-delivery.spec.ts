@@ -214,7 +214,7 @@ function testTheCoordinatorInternalChannelReachesTheThreadStream(): void {
   assert.deepEqual(
     mirrored.map((entry) => entry.event),
     [
-      { type: "started" },
+      { type: "started", internalNotificationTurn: true },
       { type: "custom", data: { type: "token_usage", total: 12 } },
       { type: "done" }
     ],

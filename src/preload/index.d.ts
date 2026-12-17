@@ -2325,7 +2325,7 @@ interface CustomAPI {
       callback: (event: { type: string; [key: string]: unknown }) => void
     ) => () => void
     listenToThreadActivity: (
-      callback: (activity: { threadId: string; type: string }) => void
+      callback: (activity: { threadId: string; type: string; internalNotificationTurn?: boolean }) => void
     ) => () => void
   }
   heartbeat: {

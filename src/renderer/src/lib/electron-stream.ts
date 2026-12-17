@@ -27,6 +27,7 @@ type AssistantSnapshot = Extract<Message, { type: "ai" }> & { id: string }
 export interface ElectronStreamOptions {
   transport: UseStreamTransport
   threadId: string
+  onTurnStart?: () => void
   compactOutcomeEnabled?: () => boolean
   onCustomEvent?: (data: unknown) => void
   onError?: (error: unknown, userMessageId?: string) => void
@@ -234,12 +235,14 @@ class SnapshotMessageTupleManager extends MessageTupleManager {
   }
 }
 
+type StreamCallbacks = Pick<ElectronStreamOptions, "onTurnStart" | "onCustomEvent" | "onError">
+
 /** The app uses a fixed thread and custom IPC transport, not the SDK's HTTP
  * history/branch hook. Keep its streaming engine and callbacks, while owning
  * the snapshot boundary through public SDK APIs (no node_modules patch).
  */
 export function createElectronStream(options: ElectronStreamOptions) {
-  let callbacks: Pick<ElectronStreamOptions, "onCustomEvent" | "onError"> = options
+  let callbacks: StreamCallbacks = options
   const tuples = new SnapshotMessageTupleManager()
   const manager = new StreamManager<StreamValues>(tuples, { throttle: false })
   let authoritativeOrder: Array<string | undefined> = []
@@ -293,6 +296,9 @@ export function createElectronStream(options: ElectronStreamOptions) {
       trackCompactOutcome || options.compactOutcomeEnabled?.() ? getVisibleWorkUserMessageId() : undefined
     const settled = manager.start(
       async (signal) => {
+        // Reset prior errors when this queued submission actually starts. A
+        // loading-state effect can run after a fast failure from this turn.
+        callbacks.onTurnStart?.()
         // StreamManager queues submissions. Stop must refer to the one that actually started.
         activeSubmission = initialUserMessageId || trackCompactOutcome ? submission : undefined
         tuples.clear()
@@ -515,7 +521,7 @@ export function createElectronStream(options: ElectronStreamOptions) {
 
   return {
     subscribe: manager.subscribe,
-    setCallbacks(next: Pick<ElectronStreamOptions, "onCustomEvent" | "onError">) {
+    setCallbacks(next: StreamCallbacks) {
       callbacks = next
     },
     getSnapshot: manager.getSnapshot,
