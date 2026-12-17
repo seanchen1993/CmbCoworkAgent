@@ -108,6 +108,7 @@ export function BrowserPlaybackControl({
   }, [playbackState.endedAt, playbackState.error, playbackState.startedAt, playbackState.status])
   const playbackErrorMessage =
     playbackState.status === "error" ? (playbackState.error?.trim() ?? "") : ""
+  const playbackErrorSummary = playbackErrorMessage.split(/\r?\n/u).slice(0, 2)
   const showPlaybackError =
     playbackModeActive &&
     Boolean(playbackErrorKey) &&
@@ -154,13 +155,15 @@ export function BrowserPlaybackControl({
       <div className={"w-full"}>
         {showPlaybackError ? (
           <div
-            className="flex min-w-0 items-center gap-1 overflow-hidden text-[10px] leading-none text-destructive"
+            className="flex min-w-0 items-center gap-1 overflow-hidden text-[11px] leading-tight text-destructive"
             role="alert"
             aria-live="polite"
           >
             <AlertTriangle className="size-3 shrink-0" strokeWidth={1.8} />
-            <span className="min-w-0 flex-1 truncate" title={playbackErrorMessage}>
-              {playbackErrorMessage}
+            <span className="min-w-0 flex-1" title={playbackErrorMessage}>
+              {playbackErrorSummary.map((line, index) => (
+                <span key={index} className="block truncate">{line}</span>
+              ))}
             </span>
             <Button
               type="button"

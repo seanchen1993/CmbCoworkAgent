@@ -29,12 +29,12 @@ import { setGlobalBrowserService } from "../browser/core/browser-service-registr
 import { registerBrowserProfileImportHandlers } from "./browser-profile-import"
 import {
   cancelRecordingScriptExecutionInBuiltinBrowser,
-  disposeSharedBrowserScriptExecutionConnection,
   executeRecordingScriptInBuiltinBrowser,
   getBrowserScriptExecutionState,
   isBrowserScriptExecutionCancelledError,
   onBrowserScriptExecutionStateChange
 } from "../browser/record/common/browser-script-execution-service"
+import { disposeSharedBrowserScriptExecutionConnection } from "../browser/record/common/browser-connection-service"
 import {
   deleteBrowserScriptLibraryEntry,
   listBrowserScriptLibraryEntries,
@@ -56,6 +56,16 @@ import { invalidateGlobalMcpCapabilityService } from "../mcp/capability-service"
 import { getBrowserCdpConfigAsync, saveBrowserCdpConfigAsync } from "../storage"
 
 const BROWSER_SERVICE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[BrowserService]`
+let rendererUnloadCleanup: Promise<void> = Promise.resolve()
+
+async function stopBrowserAutomation(): Promise<void> {
+  await cancelRecordingScriptExecutionInBuiltinBrowser()
+  try {
+    await stopScriptRecording()
+  } finally {
+    await disposeSharedBrowserScriptExecutionConnection()
+  }
+}
 
 export type GetMainWindow = () => BrowserWindow | null
 
@@ -92,24 +102,22 @@ function registerBrowserRendererLifecycleIpc({
       return
     }
 
-    browserService.disposeAll()
+    rendererUnloadCleanup = stopBrowserAutomation()
+      .catch((error) => console.warn(`${BROWSER_SERVICE_LOG_PREFIX} Renderer unload cleanup failed`, error))
+      .then(() => { browserService.disposeAll() })
+      .catch((error) => console.warn(`${BROWSER_SERVICE_LOG_PREFIX} Browser view disposal failed`, error))
   })
 }
 
 function registerBrowserControlIpc({ browserService, ipcMain }: BrowserIpcContext): void {
-  ipcMain.handle("browser:attach", (_event, options?: BrowserAttachOptions) => {
+  ipcMain.handle("browser:attach", async (_event, options?: BrowserAttachOptions) => {
+    await rendererUnloadCleanup
     return browserService.attach(options)
   })
 
   ipcMain.handle("browser:detach", async () => {
-    // Stop automation before disposing its BrowserView. The recorder and the
-    // shared CDP connection otherwise keep the old page/context alive.
-    await cancelRecordingScriptExecutionInBuiltinBrowser()
-    try {
-      await stopScriptRecording()
-    } finally {
-      await disposeSharedBrowserScriptExecutionConnection()
-    }
+    await rendererUnloadCleanup
+    await stopBrowserAutomation()
     return browserService.detach()
   })
 

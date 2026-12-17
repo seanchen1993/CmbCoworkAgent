@@ -1,4 +1,4 @@
-import { basename, isAbsolute, win32 } from "node:path"
+import { isAbsolute, win32 } from "node:path"
 import type {
   BrowserDeviceSize,
   BrowserRecordedAction,
@@ -59,9 +59,8 @@ function generateUpstreamTest(actions: ActionInContext[]) {
 }
 
 function filePathForRecordedUpload(value: string): string {
-  if (isAbsolute(value) || win32.isAbsolute(value) && !/^[a-z]:\\fakepath\\/iu.test(value)) return value
-  const fileName = basename(win32.basename(value))
-  return `/请填写文件的完整路径/${fileName}`
+  if (!/^[a-z]:\\fakepath\\/iu.test(value) && (isAbsolute(value) || win32.isAbsolute(value))) return value
+  return `/请填写文件的完整路径/${win32.basename(value)}`
 }
 
 function normalizeRecordedAction(action: Action): Action {

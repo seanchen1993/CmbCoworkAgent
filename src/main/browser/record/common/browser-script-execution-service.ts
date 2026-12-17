@@ -5,12 +5,12 @@ import path from "node:path"
 import { createRequire } from "node:module"
 import { getCurrentBrowserCdpPort } from "../../cdp/browser-cdp"
 import { BrowserScriptExecutionCancelledError, connectInAppBrowser } from "./browser-connection-service"
-export { disposeSharedBrowserScriptExecutionConnection } from "./browser-connection-service"
 import { applyScriptRecordingVariableValues, extractScriptRecordingDeviceViewport, normalizeScriptForPlaywrightTest } from "../../../../shared/browser-script-recording"
 import { adaptRecordedScriptForPlayback } from "./recording-compatibility-adapter"
 import type { BrowserScriptExecutionInput, BrowserScriptExecutionState } from "../../../../shared/browser-types"
 
 const require = createRequire(import.meta.url)
+const MAX_PLAYBACK_ERROR_CHARS = 16_000
 const listeners = new Set<(state: BrowserScriptExecutionState) => void>()
 let state: BrowserScriptExecutionState = { status: "idle" }
 type ActiveExecution = { cancelled: boolean; child?: ChildProcess }
@@ -64,22 +64,27 @@ function makeTestSource(script: string, fixturePath: string): string {
   if (/\btest\s*\(/u.test(script)) throw new Error("测试脚本需要从 @playwright/test 导入 test")
   return `import { test, expect } ${replacement};\ntest("recorded script flow", async ({ page }) => {\n${script}\n});\n`
 }
-function failureFromReport(report: unknown): string | undefined {
-  const visit = (item: unknown): string | undefined => {
-    if (!item || typeof item !== "object") return undefined
-    const node = item as { errors?: Array<{ message?: string }>; suites?: unknown[]; specs?: Array<{ tests?: Array<{ results?: Array<{ errors?: Array<{ message?: string }> }> }> }> }
-    const own = node.errors?.find((error) => error.message)?.message
-    if (own) return own
-    for (const spec of node.specs ?? []) for (const test of spec.tests ?? []) for (const result of test.results ?? []) {
-      const message = result.errors?.find((error) => error.message)?.message
-      if (message) return message
+function failureFromReport(report: unknown, testSource: string): string | undefined {
+  const lines = testSource.split(/\r?\n/u)
+  type ReportError = { message?: string; location?: { file?: string; line?: number } }
+  type ReportNode = { errors?: ReportError[]; suites?: ReportNode[]; specs?: Array<{ tests?: Array<{ results?: ReportNode[] }> }> }
+  const visit = (node: ReportNode): string | undefined => {
+    const message = node.errors?.find((error) => error.message)?.message
+    if (message) {
+      const line = node.errors?.find((error) => error.location?.file?.endsWith("recorded.spec.ts"))?.location?.line
+      const location = line ? `第 ${line} 行失败：${lines[line - 1]?.trim() ?? ""}\n` : ""
+      return location + message.replace(/\x1b\[[0-9;]*m/gu, "")
     }
-    for (const suite of node.suites ?? []) { const message = visit(suite); if (message) return message }
+    for (const suite of node.suites ?? []) { const failure = visit(suite); if (failure) return failure }
+    for (const spec of node.specs ?? []) for (const test of spec.tests ?? []) for (const result of test.results ?? []) {
+      const failure = visit(result)
+      if (failure) return failure
+    }
     return undefined
   }
-  return visit(report)
+  return report && typeof report === "object" ? visit(report as ReportNode) : undefined
 }
-async function runTestRunner(directory: string, cdpPort: number, targetId: string, workspacePath: string | null | undefined, execution: ActiveExecution): Promise<void> {
+async function runTestRunner(directory: string, cdpPort: number, targetId: string, workspacePath: string | null | undefined, execution: ActiveExecution, testSource: string): Promise<void> {
   const cli = path.join(path.dirname(require.resolve("playwright/package.json")), "cli.js")
   const child = spawn(process.execPath, [cli, "test", "--config", path.join(directory, "playwright.config.cjs")], {
     cwd: workspacePath?.trim() || directory,
@@ -100,8 +105,8 @@ async function runTestRunner(directory: string, cdpPort: number, targetId: strin
   if (execution.cancelled) throw new BrowserScriptExecutionCancelledError()
   if (exitCode === 0) return
   let message: string | undefined
-  try { message = failureFromReport(JSON.parse(await fs.readFile(path.join(directory, "report.json"), "utf8"))) } catch { /* No report on startup failure. */ }
-  throw new Error(message || output.trim() || `Playwright Test 退出码 ${exitCode}`)
+  try { message = failureFromReport(JSON.parse(await fs.readFile(path.join(directory, "report.json"), "utf8")), testSource) } catch { /* No report on startup failure. */ }
+  throw new Error((message || output.trim() || `Playwright Test 退出码 ${exitCode}`).slice(0, MAX_PLAYBACK_ERROR_CHARS))
 }
 export async function executeRecordingScriptInBuiltinBrowser(input: BrowserScriptExecutionInput): Promise<void> {
   const script = input.script?.trim()
@@ -151,17 +156,18 @@ const test = base.extend({ page: async ({}, use) => {
 module.exports = { test, expect };
 `)
     const normalizedScript = normalizeScriptForPlaywrightTest(applyScriptRecordingVariableValues(script, input.variableValues))
-    await fs.writeFile(path.join(directory, "recorded.spec.ts"), makeTestSource(adaptRecordedScriptForPlayback(normalizedScript), fixturePath))
+    const testSource = makeTestSource(adaptRecordedScriptForPlayback(normalizedScript), fixturePath)
+    await fs.writeFile(path.join(directory, "recorded.spec.ts"), testSource)
     await fs.writeFile(path.join(directory, "playwright.config.cjs"), `module.exports = { testDir: __dirname, testMatch: 'recorded.spec.ts', outputDir: ${JSON.stringify(path.join(directory, "test-results"))}, workers: 1, reporter: [['json', { outputFile: ${JSON.stringify(path.join(directory, "report.json"))} }]], use: { trace: 'off', screenshot: 'off', video: 'off' } };\n`)
     if (execution.cancelled) throw new BrowserScriptExecutionCancelledError()
-    await runTestRunner(directory, cdpPort, targetId, input.workspacePath, execution)
+    await runTestRunner(directory, cdpPort, targetId, input.workspacePath, execution, testSource)
     emit({ ...base, status: "completed", endedAt: new Date().toISOString(), progressPercent: 100 })
   } catch (error) {
     if (execution.cancelled || isBrowserScriptExecutionCancelledError(error)) {
       emit({ ...base, status: "cancelled", endedAt: new Date().toISOString() })
       throw new BrowserScriptExecutionCancelledError()
     }
-    const message = error instanceof Error ? error.message : String(error)
+    const message = (error instanceof Error ? error.message : String(error)).slice(0, MAX_PLAYBACK_ERROR_CHARS)
     emit({ ...base, status: "error", error: message, endedAt: new Date().toISOString() })
     throw error
   } finally {

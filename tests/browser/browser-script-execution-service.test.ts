@@ -97,8 +97,20 @@ describe("Playwright Test playback on the in-app CDP page", () => {
       test('failure', async ({ page }) => { await expect(page).toHaveURL('https://wrong.example/', { timeout: 1000 }); });` }))
       .rejects.toThrow()
     expect(getBrowserScriptExecutionState()).toMatchObject({ status: "error" })
+    expect(getBrowserScriptExecutionState().error).toContain("第 2 行失败")
+    expect(getBrowserScriptExecutionState().error).toContain("await expect(page).toHaveURL")
     expect(page.isClosed()).toBe(false)
     await expect(fs.access(path.join(fixtureDirectory, "test-results"))).rejects.toThrow()
+  }, 30_000)
+
+  it("reports the active action when the entire test times out", async () => {
+    await expect(executeRecordingScriptInBuiltinBrowser({ script: `import { test } from '@playwright/test';
+      test('timeout', async ({ page }) => {
+        test.setTimeout(1000);
+        await page.locator('#missing').click();
+      });` })).rejects.toThrow()
+    expect(getBrowserScriptExecutionState().error).toContain("第 4 行失败：await page.locator('#missing').click()")
+    expect(getBrowserScriptExecutionState().error).toContain("Test timeout of 1000ms exceeded")
   }, 30_000)
 
   it("terminates the runner while leaving the browser page open", async () => {

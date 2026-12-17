@@ -238,44 +238,6 @@ test("recorded script flow", async ({ page }) => {
     )
   })
 
-  it("migrates legacy fakepath fills on choose-file buttons into file uploads", () => {
-    const script = `import { test } from "@playwright/test";
-
-test("recorded script flow", async ({ page }) => {
-  await page.getByRole("button", { name: "Choose File" }).click();
-  await page.getByRole("button", { name: "Choose File" }).fill("C:\\\\fakepath\\\\think.webp");
-});
-`
-
-    const parsed = parseScriptRecordingScript(script, "script")
-
-    expect(parsed.actions).toEqual([
-      expect.objectContaining({
-        kind: "click",
-        target: "Choose File"
-      }),
-      expect.objectContaining({
-        kind: "fileUpload",
-        paths: ["think.webp"]
-      })
-    ])
-
-    const regenerated = generateScriptRecording(parsed.actions, {
-      source: "script",
-      variableActionIds: parsed.variableActionIds,
-      variableActionNames: parsed.variableActionNames
-    })
-
-    expect(regenerated).toContain(
-      "await page.getByRole('button', { name: 'Choose File' }).click();"
-    )
-    expect(regenerated).toContain(
-      "await page.locator('input[type=file]').setInputFiles('think.webp');"
-    )
-    expect(regenerated).not.toContain("fakepath")
-    expect(regenerated).not.toContain(".fill('")
-  })
-
   it("preserves file-input locators when round-tripping setInputFiles scripts", () => {
     const script = `import { test } from "@playwright/test";
 

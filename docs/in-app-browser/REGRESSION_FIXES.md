@@ -8,6 +8,23 @@
 
 ## 历史修复记录
 
+### 2026-12-17：检视录制回放接入并清理旧上传解析
+
+- 问题表现：上传已由新录制动作统一生成 `setInputFiles()`，但脚本解析器仍保留仅服务旧版 `fakepath fill` 和 `fileChooser.setFiles` 的分支；IPC 释放 CDP 连接还通过回放执行模块转导。
+- 根因：迁移到上游 recorder 与 Test Runner 后，旧格式解析和转导入口未一并清理。
+- 修复方式：保留当前脚本编辑界面与 `setInputFiles()` 解析，删除旧上传格式专属分支和测试；IPC 直接引用共享连接模块，复用同一清理函数处理 detach 和 renderer 卸载，并让下一次 attach 等待卸载清理完成；简化录制上传占位路径处理。失败位置仅在 Runner 结束且失败时解析，错误文本上限为 16,000 字符，避免回放历史反复保存超大错误；不增加常驻监听或主进程回放工作。
+- 回归测试：录制、脚本解析、浏览器 detach 和上传提示相关 Vitest 测试；Node 与 Web 类型检查；真实 Runner 的成功、失败、超时和取消回归。
+- 相关文件：`src/shared/browser-script-recording.ts`、`src/main/ipc/browser.ts`、`src/main/browser/record/script-record/script-recording-service.ts`。
+
+### 2026-12-16：回放失败时显示脚本行和动作
+
+- 问题表现：切换 Playwright Test Runner 后，回放失败仅在窄状态栏截断显示长错误信息，难以看出失败的步骤。
+- 根因：Runner JSON 报告中的失败位置没有传给回放状态，界面只显示错误字符串。
+- 修复方式：从报告读取 `recorded.spec.ts` 的失败行号，把“第 N 行失败：代码”加到现有错误文本开头；状态栏显示前两行，完整错误仍可复制，无需新增回放状态字段。
+- 回归测试：`tests/browser/browser-script-execution-service.test.ts` 验证真实 Runner 断言失败的行号和代码；`npm run typecheck:node`、`npm run typecheck:web`。
+- 相关文件：`src/main/browser/record/common/browser-script-execution-service.ts`、`src/renderer/src/components/browser/BrowserPlaybackControl.tsx`。
+- 当前状态：测试整体超时时，Runner 可能先返回没有位置的超时消息，再返回带位置的动作错误；已保留首条超时说明，并从同一结果的后续错误提取失败行与动作。真实 Runner 超时测试已覆盖。
+
 ### 2026-12-16：保存上传脚本时提示填写真实路径
 
 - 问题表现：录制结果页的常驻提示不易被用户看到；脚本仍含上传路径占位符时，可以保存为任务，直到回放才报文件不存在。

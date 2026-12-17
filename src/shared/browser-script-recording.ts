@@ -137,7 +137,6 @@ const ROLE_PATTERNS: Array<{ pattern: RegExp; role: LocatorRole }> = [
   { pattern: /\bmenu item\b|\bmenuitem\b|\b菜单项\b/iu, role: "menuitem" },
   { pattern: /\boption\b|\b选项\b/iu, role: "option" }
 ]
-const WINDOWS_FAKEPATH_PATTERN = /^[a-z]:\\fakepath\\(.+)$/iu
 
 function quote(value: unknown): string {
   return JSON.stringify(value)
@@ -764,57 +763,6 @@ function parseScriptActionValue(expression: string): {
   }
 }
 
-function extractFakePathFileName(value: string | undefined): string | undefined {
-  if (!value) return undefined
-  return value.match(WINDOWS_FAKEPATH_PATTERN)?.[1]
-}
-
-function normalizeLegacyFileUploadPaths(value: string): string[] {
-  return [extractFakePathFileName(value) ?? value]
-}
-
-function shouldTreatFillAsLegacyFileUpload(
-  locator: BrowserLocatorMetadata,
-  target: string | undefined,
-  value: string | undefined
-): boolean {
-  if (!extractFakePathFileName(value)) return false
-
-  if (
-    isFileInputLocatorSource({
-      tagName: locator.tagName,
-      inputType: locator.inputType,
-      selector: locator.selector
-    })
-  ) {
-    return true
-  }
-
-  const targetText = [
-    locator.accessibleName,
-    locator.label,
-    locator.target,
-    locator.textContent,
-    target
-  ]
-    .filter((item): item is string => Boolean(item))
-    .join(" ")
-
-  return locator.role === "button" || /choose file|upload|文件|上传/iu.test(targetText)
-}
-
-function preservedFileUploadLocator(
-  locator: BrowserLocatorMetadata
-): BrowserLocatorMetadata | undefined {
-  return isFileInputLocatorSource({
-    tagName: locator.tagName,
-    inputType: locator.inputType,
-    selector: locator.selector
-  })
-    ? locator
-    : undefined
-}
-
 function extractVariableIdentifierFromExpression(expression: string): string | undefined {
   return expression.match(/变量_[\p{L}\p{N}_]+/u)?.[0]
 }
@@ -1036,37 +984,6 @@ function parseRecordedScriptActions(
       continue
     }
 
-    if (/^const\s+fileChooserPromise\d+\s*=\s*page\.waitForEvent\("filechooser"\);$/u.test(line)) {
-      continue
-    }
-
-    const fileChooserSetFilesMatch = /^await\s+fileChooser\d+\.setFiles\(\s*(.+)\s*\);$/u.exec(line)
-    if (fileChooserSetFilesMatch) {
-      const value = parseScriptActionValue(fileChooserSetFilesMatch[1]!)
-      const declaredDefault = value.identifier
-        ? variableDeclarations.get(value.identifier)?.defaultValue
-        : undefined
-      const paths =
-        value.values ??
-        (value.value
-          ? [value.value]
-          : Array.isArray(declaredDefault)
-            ? declaredDefault
-            : declaredDefault
-              ? [declaredDefault]
-              : [])
-      if (paths.length > 0 || value.identifier) {
-        pushAction(
-          {
-            kind: "fileUpload",
-            paths: paths.length > 0 ? paths : value.identifier ? [value.identifier] : []
-          },
-          value.identifier
-        )
-      }
-      continue
-    }
-
     const setInputFilesMatch = /^await\s+(.+)\.setInputFiles\(\s*(.+)\s*\);$/u.exec(line)
     if (setInputFilesMatch) {
       const locator = parseLocatorExpression(setInputFilesMatch[1]!)
@@ -1157,14 +1074,6 @@ function parseRecordedScriptActions(
         const declaredDefault = value.identifier
           ? variableDeclarations.get(value.identifier)?.defaultValue
           : undefined
-        if (shouldTreatFillAsLegacyFileUpload(locator, actionTarget, value.value)) {
-          pushAction({
-            kind: "fileUpload",
-            paths: normalizeLegacyFileUploadPaths(value.value!),
-            locator: preservedFileUploadLocator(locator)
-          })
-          break
-        }
         pushAction(
           {
             kind: "fill",
