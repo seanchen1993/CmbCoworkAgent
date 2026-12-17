@@ -1,3 +1,4 @@
+import type { ImageInputLimits } from "../shared/chat-image-budget"
 import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
 import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
 import type { DesignCanvasApi } from "../shared/design-canvas"
@@ -1134,6 +1135,8 @@ interface DashboardPluginAggregate {
 }
 
 interface CustomAPI {
+  disabledAttachmentV2Writes?: string
+  disabledAttachmentD41?: boolean
   bots: import("../shared/bots/contracts").BotClient
   uiGuides: {
     getState(config: UiGuideConfig): Promise<UiGuideState>
@@ -1160,6 +1163,9 @@ interface CustomAPI {
       coordinatorInternalNotification?: boolean,
       userMessageId?: string,
       chatImages?: import("../shared/file-attachment").SubmittedChatImage[],
+      attachmentDelivery?: import("../shared/attachment-delivery").AttachmentDeliveryScope,
+      attachmentInputs?: import("../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs,
+      legacyFrozenImageReplay?: true,
       referencedDesignSnapshotIds?: string[]
     ) => () => void
     interrupt: (
@@ -1465,6 +1471,9 @@ interface CustomAPI {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
+        imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1483,6 +1492,9 @@ interface CustomAPI {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
+      imageInputLimits?: ImageInputLimits
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
@@ -1504,6 +1516,9 @@ interface CustomAPI {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        inputModalitiesDeclared?: boolean
+        imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1543,6 +1558,9 @@ interface CustomAPI {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
+      imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1557,11 +1575,13 @@ interface CustomAPI {
     }) => Promise<void>
     // Backward-compatible alias, prefer upsertCustomConfig in new code.
     upsertCustomConfig: (config: {
-      inputModalities?: ("text" | "image")[]
       id?: string
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      inputModalitiesDeclared?: boolean
+      imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1887,9 +1907,14 @@ interface CustomAPI {
     uploadCustomFolder: () => Promise<{ success: boolean; pet?: PetManifest; error?: string }>
     deleteCustom: (directoryId: string) => Promise<{ success: boolean; error?: string }>
   }
-  file: {
+  file: import("../shared/file-jobs").FileJobsApi & {
     readDraftChatImage: (request: DraftChatImageRequest) => Promise<string>
+    previewMessageDocument: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").SentDocumentQuery) => Promise<import("../shared/attachment-preview").SentDocument | null>
+    previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) => Promise<import("../shared/attachment-preview").PreviewFigure[]>
+    preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) => Promise<import("../shared/ordinary-attachment-delivery").AttachmentPreflightResult>
+    previewDraftFigures: (request: Omit<DraftChatImageRequest, "imageId">, query: import("../shared/attachment-preview").PreviewPixels) => Promise<import("../shared/attachment-preview").PreviewFigure[]>
     readMessageChatImages: (request: ChatImageStatusRequest) => Promise<DraftAttachmentImage[]>
+    inspectMentionAttachment: (request: WorkspaceChatImageRequest, modelId?: string) => Promise<import("../shared/file-attachment").WorkspaceMentionInspection>
     attachWorkspaceImage: (request: WorkspaceChatImageRequest) => Promise<ParsedAttachment>
     updateImageOwners: (request: ChatImageOwnerRequest) => Promise<void>
     chatImageSubmissionStatus: (request: ChatImageStatusRequest) => Promise<ChatImageSubmissionStatus>
@@ -1913,7 +1938,7 @@ interface CustomAPI {
       attachment?: ParsedAttachment
       error?: string
     }>
-    select: (kind?: AttachmentPickerKind) => Promise<AttachmentFileSelectionResult>
+    select: (scope?: AttachmentPickerKind | import("../shared/file-jobs").FileJobScope) => Promise<AttachmentFileSelectionResult>
     selectDirectory: (options?: {
       title?: string
     }) => Promise<{ canceled: boolean; filePaths: string[] }>

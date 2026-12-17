@@ -102,6 +102,7 @@
     "predist:mac": "npm run clean:win-code-exe",
     "dist": "npm run build && electron-builder",
     "dist:win": "npm run build && electron-builder --win",
+    "dist:win:local": "node scripts/build-win-local.mjs",
     "dist:mac": "npm run build && npm run package:mac",
     "package:mac": "electron-builder --mac --arm64 --publish=never --config.mac.identity=- --config.mac.notarize=false",
     "test:packaging": "node --test scripts/after-pack.test.mjs",
@@ -210,6 +211,7 @@
   "dependencies": {
     "@fontsource/inter": "^5.2.8",
     "@fontsource/rajdhani": "^5.2.7",
+    "@hyzyla/pdfium": "3.0.1",
     "@langchain/core": "^1.1.29",
     "@langchain/google-genai": "^2.1.22",
     "@langchain/langgraph": "^1.2.0",

@@ -102,7 +102,8 @@ vi.mock("../services/user-input", async (original) => ({
   summarizePendingUserInputForRuntimeThread: io.pending
 }))
 vi.mock("../agent/runtime", () => ({ hasPendingApprovalForRuntimeThread: io.approval }))
-vi.mock("../agent/agent-run-service", () => ({
+vi.mock("../agent/agent-run-service", async (original) => ({
+  ...(await original<typeof import("../agent/agent-run-service")>()),
   startAgentRun: io.start,
   hasActiveTopLevelAgentRun: io.active
 }))

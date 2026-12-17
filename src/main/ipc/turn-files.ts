@@ -24,7 +24,7 @@ import {
   evidenceIdentity,
   MAX_IMAGE_BYTES,
   MAX_TURN_FILES,
-  parseFileGuard,
+  parseRecordedLocation,
   safeRelativePath,
   type FileGuard
 } from "../services/turn-file-schema"
@@ -737,10 +737,8 @@ async function recordedGuard(
   if (root !== row.root || !safeRelativePath(row.path))
     throw new Error("工作区或文件身份无法确认")
   const guard = await fileGuard(root, row.path, { verification, checkoutChecks })
-  const recorded = parseFileGuard(row.guard)
-  // Older records may also carry the former inode and Git checkout. Only
-  // the location is historical. Verify the current bytes before any change.
-  if (!recorded.identity || !recorded.parent || !sameParent(guard, recorded)) {
+  const { physicalRoot, legacy } = parseRecordedLocation(row.guard)
+  if (guard.identity[0] !== physicalRoot || (legacy && (!legacy.parent || !sameParent(guard, legacy)))) {
     throw new Error("工作区或文件所在目录已变化")
   }
   return guard
@@ -1633,6 +1631,7 @@ async function applyFiles(
       }
     }).catch((error) => console.warn("[TurnFiles] Could not clear discarded recovery paths", error))
   }
+  return plan.canonicalWorkspaceRoot
 }
 
 export function registerTurnFileHandlers(
@@ -2355,7 +2354,7 @@ export function registerTurnFileHandlers(
             const paths = targets
               .filter((r) => safeRelativePath(r.path))
               .map((r) => path.join(root, r.path))
-            await withWorkspaceFileWrites(
+            const canonicalWorkspaceRoot = await withWorkspaceFileWrites(
               root, paths, () => {
                 if (captureCount() !== plannedCaptures) throw new Error("本轮文件记录已变化")
                 return applyFiles(thread, turn, rows, root, authorize, async gitDir => {
@@ -2363,8 +2362,6 @@ export function registerTurnFileHandlers(
                 })
               }, withHistoryEvidenceDisk
             )
-            const firstGuard = targets[0]?.guard
-            const canonicalWorkspaceRoot = firstGuard ? parseFileGuard(firstGuard).identity[0] : undefined
             return {
               workspacePath: root,
               ...(canonicalWorkspaceRoot && canonicalWorkspaceRoot !== root ? { canonicalWorkspaceRoot } : {}),

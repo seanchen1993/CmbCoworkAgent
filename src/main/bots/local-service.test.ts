@@ -24,6 +24,7 @@ const fixture = vi.hoisted(() => ({
   databaseClose: vi.fn(),
   getThread: vi.fn(),
   getMessages: vi.fn(),
+  nativeHistoryRows: vi.fn<(_sql: string) => unknown[]>(() => []),
   getFollowingMessages: vi.fn(),
   readReply: undefined as ((...args: unknown[]) => unknown) | undefined,
   readReactions: undefined as ((...args: unknown[]) => unknown) | undefined,
@@ -35,6 +36,7 @@ const fixture = vi.hoisted(() => ({
   trace: [] as string[]
 }))
 vi.mock("../db", () => ({
+  getDb: () => ({ exec: fixture.nativeHistoryRows }),
   getThreadCore: fixture.getThread,
   getThreadMessagesByIds: fixture.getMessages,
   getThreadMessagesAfterAnyId: fixture.getFollowingMessages
@@ -209,6 +211,9 @@ describe("Bot local service shutdown", () => {
     expect(fixture.readReply!("owned-thread", "source")).toBeNull()
     fixture.getThread.mockReturnValue({ created_at: 20, metadata: JSON.stringify({ cmb_thread_incarnation: "replacement" }) })
     expect(fixture.readReply!("owned-thread", "source")).toMatchObject({ text: "PRIVATE-OLD" })
+    fixture.nativeHistoryRows.mockImplementation(sql => sql.includes("FROM chat_image_messages")
+      ? [{ values: [["source", "v4:test", JSON.stringify({ phase: "failed", images: [], deliveryStatus: "rejected" })]] }] : [])
+    expect(fixture.readReply!("owned-thread", "source")).toBeNull()
     await service.stopLocalBotHost()
   })
 

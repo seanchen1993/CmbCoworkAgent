@@ -1,5 +1,5 @@
 import { BotError } from "./contracts"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGES, type FileAttachment } from "../file-attachment"
+import { MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "../file-attachment"
 
 export const BOT_INPUT_FILE_ID_PATTERN = /^input-[a-f0-9-]{36}$/
 
@@ -16,7 +16,7 @@ export interface BotInputFile {
 }
 
 export function botImageMime(name: string, size: number): string | undefined {
-  if (size <= 0 || size > MAX_ATTACHMENT_FILE_BYTES) return
+  if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_ATTACHMENT_IMAGE_BYTES) return
   switch (name.slice(name.lastIndexOf(".")).toLowerCase()) {
     case ".png": return "image/png"
     case ".jpg":
@@ -34,8 +34,26 @@ export function isBotImageInput(file: BotInputFile): boolean {
 export function botInputImageCount(file: BotInputFile): number {
   if (isBotImageInput(file)) return 1
   const count = file.attachment?.embeddedImageCount
-  return file.blockHash && count && Number.isInteger(count) && count > 0 && count <= MAX_CHAT_IMAGES
+  return file.blockHash && count && Number.isInteger(count) && count > 0 && count <= MAX_CHAT_IMAGE_REFERENCES
     ? count : 0
+}
+
+export function storedBotFigureSizes(file: BotInputFile) {
+  const count = botInputImageCount(file)
+  if (!Number.isSafeInteger(count) || count < 0 || count > MAX_CHAT_IMAGE_REFERENCES)
+    throw new Error("草稿图片数量超过上限")
+  const sizes = file.attachment?.previewImageBytes
+  if (!sizes || sizes.length !== count || Array.from(sizes).some(size =>
+    typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || size > 2 * 1024 * 1024)) return undefined
+  return sizes as number[]
+}
+
+/** Unknown legacy renditions have a 2 MiB per-figure upper bound. */
+export function botPreviewBudget(files: readonly BotInputFile[]) {
+  return files.reduce((sum, file) => {
+    const sizes = storedBotFigureSizes(file)
+    return sum + (sizes ? sizes.reduce((bytes, size) => bytes + size, 0) : botInputImageCount(file) * 2 * 1024 * 1024)
+  }, 0)
 }
 
 export function hasBotInputImages(file: BotInputFile): boolean {

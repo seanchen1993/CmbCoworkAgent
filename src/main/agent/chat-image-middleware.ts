@@ -1,72 +1,233 @@
+import { getMessageProviderSourceId, getMessageProviderTupleFromMetadata } from "../../shared/message-role-collision"
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages"
-import { createMiddleware } from "langchain"
-import { MAX_CHAT_IMAGES } from "../../shared/file-attachment"
+import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
+import { countTokensApproximately, createMiddleware, SystemMessage } from "langchain"
+import type { ProviderInputProjection } from "../bots/provider-input-projection"
+import { BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY, botAttachmentOrigin } from "./agent-run-service"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
-import type { SubmittedChatImage } from "../../shared/file-attachment"
-import { boundChatImageReceipt, readChatImage } from "../chat-images"
+import { resolveImageInputLimits, type ImageInputLimits } from "../../shared/chat-image-budget"
+import { boundChatImageReceipt, getChatImageSize, getUnconfirmedDesktopAttachmentMessageIds, readChatImage } from "../chat-images"
+import {
+  isDesktopChatImageScope,
+  planChatImages,
+  type ChatImageMessageScope
+} from "./chat-image-plan"
 
-type DesktopChatImageScope = "desktop" | { source: "desktop"; messageId?: string }
-export type ChatImageMessageScope =
-  | DesktopChatImageScope
-  | { source?: "bot"; messageId?: string; validateAccess?: () => void }
+export { isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-plan"
 
-export function isDesktopChatImageScope(
-  scope: ChatImageMessageScope | undefined
-): scope is DesktopChatImageScope {
-  return scope === "desktop" || scope?.source === "desktop"
+export interface ChatImageBudgetOptions {
+  textOnly?: boolean
+  historyOnly?: boolean
+  desktopHistory?: { currentId?: string }
+  botHistory?: {
+    currentId?: string
+    projections: ProviderInputProjection
+  }
+  inputBudgetTokens?: number
+  limits?: ImageInputLimits
 }
 
-function unavailableHistory(text: string) {
-  const replacement = text.replace(
-    /<attachment filename="([^"]*)" media="image" slot="\d+" \/>/g,
-    (_marker, filename: string) => filename + "（历史图片不可用）"
-  )
-  return replacement === text ? text + "\n（历史图片不可用）" : replacement
+export interface ChatImageRequestContext {
+  systemMessage?: unknown
+  tools?: unknown[]
+  omitHistoryImages?: boolean
+}
+
+/** Transient request metadata, never stored in checkpoint messages or receipts. */
+export const CHAT_IMAGE_REQUEST_CONTEXT = Symbol("chatImageRequestContext")
+
+function requestPlan(
+  threadId: string,
+  messages: BaseMessage[],
+  scope: ChatImageMessageScope | undefined,
+  options: ChatImageBudgetOptions,
+  context: ChatImageRequestContext,
+  strict: boolean
+) {
+  if (!scope || (!isDesktopChatImageScope(scope) && !scope.messageId)) return []
+  const counted = SystemMessage.isInstance(context.systemMessage)
+    ? [context.systemMessage, ...messages]
+    : messages
+  const tools = context.tools?.length ? (context.tools as Record<string, unknown>[]) : null
+  const sizes = new Map<string, number | undefined>()
+  return planChatImages(messages, scope, (id) => boundChatImageReceipt(threadId, id), {
+    ...options,
+    strict,
+    omitHistoryImages: context.omitHistoryImages,
+    textTokens: countTokensApproximately(counted, tools),
+    // Message dictionaries include tool calls and text escaping. Reserve framing and
+    // provider fields as well; the fetch guard verifies the final serialized body.
+    requestBytes:
+      Buffer.byteLength(
+        JSON.stringify({
+          messages: counted.map((message) => message.toDict()),
+          tools: tools?.map((tool) => convertToOpenAITool(tool))
+        })
+      ) + 4096,
+    imageSize: (ref) => {
+      if (!sizes.has(ref.id)) sizes.set(ref.id, getChatImageSize(threadId, ref.id))
+      return sizes.get(ref.id)
+    }
+  })
+}
+
+export function estimateChatImageTokens(
+  threadId: string,
+  messages: BaseMessage[],
+  scope?: ChatImageMessageScope,
+  options: ChatImageBudgetOptions = {},
+  context: ChatImageRequestContext = {}
+): number[] {
+  const estimates = messages.map(() => 0)
+  if (!scope || options.textOnly) return estimates
+  const visible = providerAttachmentHistory(threadId, messages, options)
+  const visibleSet = visible === messages ? undefined : new Set(visible)
+  const originalIndices = visibleSet && messages.flatMap((message, index) => visibleSet.has(message) ? [index] : [])
+  const plan = requestPlan(threadId, visible, scope, options, context, false)
+  for (const entry of plan) {
+    if (entry.action !== "send") continue
+    const message = visible[entry.index]
+    const text = typeof message.content === "string" ? message.content : message.text
+    estimates[originalIndices?.[entry.index] ?? entry.index] =
+      entry.refs.filter((ref) => text.includes(chatImageMarker(ref))).length *
+      resolveImageInputLimits(options.limits).estimatedTokensPerImage
+  }
+  return estimates
+}
+
+function projectRecordedMarkers(text: string, refs: unknown, notice: string) {
+  if (!Array.isArray(refs)) return text
+  for (const ref of refs) {
+    if (typeof ref?.filename !== "string" || !Number.isSafeInteger(ref.slot)) continue
+    text = text.replace(chatImageMarker(ref), () => ref.filename + notice)
+  }
+  return text
+}
+
+const anchorKeys = ["cmb_visible_user_message", BOT_PREPARED_USER_REQUEST_KEY]
+
+function hasInternalImageMarker(message: BaseMessage) {
+  if (!HumanMessage.isInstance(message)) return false
+  const text = typeof message.content === "string" ? message.content : message.text
+  return text.includes("\uFFF9image:") || anchorKeys.some(key => {
+    const anchor = message.additional_kwargs[key]
+    return typeof anchor === "string" && anchor.includes("\uFFF9image:")
+  })
+}
+
+/** Only a recorded sidecar identifies a generated marker. Other XML is ordinary user content. */
+export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
+  return original.map(message => {
+    const parts = message.content
+    const isPixel = (part: unknown) => typeof part === "object" && part !== null && "type" in part &&
+      ["image_url", "input_image", "image"].includes(String(part.type))
+    const hasPixels = Array.isArray(parts) && parts.some(isPixel)
+    if (!HumanMessage.isInstance(message)) {
+      if (!hasPixels || !Array.isArray(parts)) return message
+      // Tool results may contain MCP image blocks. Preserve the role and tool_call_id for replay.
+      const fields = { ...message.toDict().data,
+        content: parts.map(part => isPixel(part) ? { type: "text" as const, text: "（历史图片未随本次请求发送）" } : part) }
+      const MessageClass = message.constructor as new (input: typeof fields) => BaseMessage
+      return new MessageClass(fields)
+    }
+    const declared = message.additional_kwargs.cmb_chat_images
+    const text = typeof parts === "string" ? parts : message.text
+    const hasAnchorMarker = anchorKeys.some(key => {
+      const anchor = message.additional_kwargs[key]
+      return typeof anchor === "string" && (anchor.includes('media="image"') || anchor.includes("\uFFF9image:"))
+    })
+    if (!hasPixels && !Array.isArray(declared) && !text.includes('media="image"') && !text.includes("\uFFF9image:") && !hasAnchorMarker) return message
+    const receipt = message.id ? boundChatImageReceipt(threadId, message.id) : undefined
+    // Old checkpoints may retain only a declaration after the original was removed.
+    const refs = receipt?.images ?? (Array.isArray(declared) ? declared : [])
+    const notice = receipt ? "（历史图片未随本次请求发送）" : "（历史图片不可用）"
+    const projected = projectRecordedMarkers(text, refs, notice)
+    const additional = { ...message.additional_kwargs }
+    let anchorChanged = false
+    for (const key of anchorKeys) {
+      const anchor = additional[key]
+      if (typeof anchor !== "string") continue
+      const value = projectRecordedMarkers(anchor, refs, notice)
+      if (value !== anchor) {
+        additional[key] = value
+        anchorChanged = true
+      }
+    }
+    if (!hasPixels && projected === text && !Array.isArray(declared) && !anchorChanged) return message
+    delete additional.cmb_chat_images
+    if (additional.cmb_chat_images_source === "bot") additional[BOT_ATTACHMENT_INPUT_KEY] = true
+    delete additional.cmb_chat_images_source
+    return new HumanMessage({ content: projected, id: message.id, name: message.name, additional_kwargs: additional })
+  })
+}
+
+/** A rejected attempt may already be checkpointed under its physical task ID. */
+export function providerAttachmentHistory(threadId: string, messages: BaseMessage[], options?: ChatImageBudgetOptions) {
+  if (!options?.desktopHistory && !options?.botHistory) return messages
+  const inputs = messages.flatMap(message => {
+    if (!HumanMessage.isInstance(message) || !message.id) return []
+    const sourceId = getMessageProviderSourceId({ role: "user", id: message.id,
+      ...getMessageProviderTupleFromMetadata(message.additional_kwargs) })
+    return [{ message, id: message.id, sourceId }]
+  })
+  if (!inputs.length) return messages
+  const ids = [...new Set(inputs.flatMap(input => [input.id, input.sourceId]))]
+  const desktop = options.desktopHistory &&
+    getUnconfirmedDesktopAttachmentMessageIds(threadId, ids, options.desktopHistory.currentId)
+  const bot = options.botHistory
+  const history = bot ? inputs.filter(input => input.id !== bot.currentId) : []
+  const botIds = [...new Set(history.flatMap(input => [input.id, input.sourceId]))]
+  const known: string[] = [], ambiguous: string[] = []
+  for (const input of history) {
+    const origin = botAttachmentOrigin(input.message.additional_kwargs)
+    if (origin) (origin === "attachment" ? known : ambiguous).push(input.id, input.sourceId)
+  }
+  const decisions = botIds.length ? bot?.projections(botIds, known, ambiguous) : undefined
+  const blocked = new Set<BaseMessage>()
+  for (const { message, id, sourceId } of inputs) {
+    if (desktop?.has(id) || desktop?.has(sourceId) ||
+        (id !== bot?.currentId && (decisions?.get(id) === null || decisions?.get(sourceId) === null))) blocked.add(message)
+  }
+  return blocked.size ? messages.filter(message => !blocked.has(message)) : messages
+}
+
+/** A readable archive can outlive the active request. Only confirmed deliveries can enter it. */
+export function attachmentArchiveHistory(threadId: string, messages: BaseMessage[],
+  botProjections?: NonNullable<ChatImageBudgetOptions["botHistory"]>["projections"], activeBotAttachmentId?: string) {
+  const archived = activeBotAttachmentId
+    ? messages.filter(message => !HumanMessage.isInstance(message) || message.id !== activeBotAttachmentId) : messages
+  return textOnlyHistory(threadId, providerAttachmentHistory(threadId, archived, {
+    desktopHistory: {}, botHistory: botProjections ? { projections: botProjections } : undefined
+  }))
 }
 
 export async function materializeChatImages(
   threadId: string,
   original: BaseMessage[],
-  scope?: ChatImageMessageScope
+  scope?: ChatImageMessageScope,
+  options: ChatImageBudgetOptions = {},
+  context: ChatImageRequestContext = {}
 ) {
-  if (!scope) return original
+  original = providerAttachmentHistory(threadId, original, options)
+  if (options.textOnly) return textOnlyHistory(threadId, original)
   const desktop = isDesktopChatImageScope(scope)
-  if (!desktop && !scope.messageId) return original
-  const expectedSource = desktop ? undefined : "bot"
   const messages = [...original]
-  let count = 0
-  for (let index = messages.length - 1; index >= 0; index--) {
+  const plan = requestPlan(threadId, original, scope, options, context, true)
+  for (const { index, refs, required, action } of plan) {
     const message = messages[index]
-    if (!HumanMessage.isInstance(message)) continue
-    if (desktop && message.additional_kwargs.cmb_chat_images_source === "bot") continue
-    if (!desktop && message.id !== scope.messageId) continue
-    const declared = message.additional_kwargs.cmb_chat_images as SubmittedChatImage[] | undefined
-    const exact = scope !== "desktop" && Boolean(scope.messageId && message.id === scope.messageId)
-    if (
-      !exact &&
-      !declared?.length &&
-      !(typeof message.content === "string" && message.content.includes('media="image"'))
-    )
-      continue
-    const receipt = message.id ? boundChatImageReceipt(threadId, message.id) : undefined
-    const refs = receipt?.source === expectedSource ? (receipt?.images ?? []) : []
-    const required = !desktop || scope === "desktop" || exact
     let text = typeof message.content === "string" ? message.content : message.text
-    if (!refs.length) {
-      if (exact || declared?.length) {
-        if (required) throw new Error("本会话无法读取该图片，请重新添加")
-        messages[index] = new HumanMessage({
-          id: message.id,
-          content: unavailableHistory(text),
-          name: message.name
-        })
-      }
+    if (action === "unavailable") {
+      // A receipt owned by another source can label a marker, but cannot grant pixels.
+      if (!refs.length && hasInternalImageMarker(message)) continue
+      messages[index] = new HumanMessage({
+        id: message.id,
+        content: projectRecordedMarkers(text, refs.length ? refs : message.additional_kwargs.cmb_chat_images, "（历史图片不可用）"),
+        name: message.name
+      })
       continue
     }
-    if (!desktop) scope.validateAccess?.()
-    if (count + refs.length > MAX_CHAT_IMAGES) {
-      if (required && (scope !== "desktop" || refs.length > MAX_CHAT_IMAGES))
-        throw new Error("图片数量超限")
+    if (!desktop) scope?.validateAccess?.()
+    if (action === "omit") {
       // Keep the document text and labels when older pixels no longer fit this request.
       for (const ref of refs)
         text = text.replace(
@@ -74,7 +235,6 @@ export async function materializeChatImages(
           () => ref.filename + "（历史图片未随本次请求发送）"
         )
       messages[index] = new HumanMessage({ id: message.id, content: text, name: message.name })
-      count = MAX_CHAT_IMAGES
       continue
     }
     const parts: Array<string | Awaited<ReturnType<typeof readChatImage>>> = []
@@ -89,20 +249,20 @@ export async function materializeChatImages(
         parts.push("\n" + ref.filename + "（历史图片标记不可用）\n")
         continue
       }
-      const title = text.slice(0, position) + ref.filename
+      const title = text.slice(0, position) + (ref.layoutVersion === 2 ? "" : ref.filename)
       try {
         const image = await readChatImage(threadId, ref.id)
-        parts.push(title, image)
+        if (title) parts.push(title)
+        parts.push(image)
         imageCount++
       } catch (error) {
         if (required) throw new Error("本会话无法读取该图片，请重新添加", { cause: error })
-        parts.push(title + "（历史图片不可用）")
+        parts.push(title + (ref.layoutVersion === 2 ? ref.filename : "") + "（历史图片不可用）")
       }
       text = text.slice(position + marker.length)
     }
     if (text) parts.push(text)
-    if (!desktop) scope.validateAccess?.()
-    count += imageCount
+    if (!desktop) scope?.validateAccess?.()
     const content = imageCount
       ? parts.map((part) =>
           typeof part === "string" ? { type: "text" as const, text: part } : part
@@ -110,16 +270,32 @@ export async function materializeChatImages(
       : parts.join("")
     messages[index] = new HumanMessage({ id: message.id, content, name: message.name })
   }
+  // The pixel plan skips other owners and non-current Bot turns, including unscoped
+  // follow-ups. Project only untouched V2 inputs, leaving legacy XML and tool images alone.
+  for (const [index, message] of messages.entries()) {
+    if (message === original[index] && hasInternalImageMarker(message))
+      messages[index] = textOnlyHistory(threadId, [message])[0]
+  }
   return messages
 }
 
-export function createChatImageMiddleware(threadId: string, scope?: ChatImageMessageScope) {
+export function createChatImageMiddleware(
+  threadId: string,
+  scope?: ChatImageMessageScope,
+  options: ChatImageBudgetOptions = {}
+) {
   return createMiddleware({
     name: "chatImageInput",
     wrapModelCall: async (request, handler) =>
       handler({
         ...request,
-        messages: await materializeChatImages(threadId, request.messages, scope)
+        messages: await materializeChatImages(threadId, request.messages, scope, options, {
+          ...(request as { [CHAT_IMAGE_REQUEST_CONTEXT]?: ChatImageRequestContext })[
+            CHAT_IMAGE_REQUEST_CONTEXT
+          ],
+          systemMessage: request.systemMessage,
+          tools: request.tools
+        })
       })
   })
 }

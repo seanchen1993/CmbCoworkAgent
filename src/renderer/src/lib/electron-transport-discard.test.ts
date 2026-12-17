@@ -1,7 +1,55 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { IPCEvent, StreamEvent } from "../../../types"
 import { buildMessageSameRoleDuplicateId } from "../../../shared/message-role-collision"
 import { ElectronIPCTransport } from "./electron-transport"
+
+it("passes the original legacy turn ID and model without adding a new attachment scope", async () => {
+  const images = [{ id: "preview", filename: "photo.png", slot: 0 }]
+  const streamAgent = vi.fn((...args: unknown[]) => {
+    ;(args[3] as (event: unknown) => void)({ type: "done", data: {} })
+    return () => {}
+  })
+  vi.stubGlobal("window", { api: { agent: { streamAgent } } })
+  try {
+    const output = await new ElectronIPCTransport().stream({
+      input: { messages: [{ type: "human", content: "original" }] },
+      config: { configurable: { thread_id: "thread", model_id: "old-A", hook_turn_id: "original-ID",
+        chat_images: images, legacy_frozen_image_replay: true } }, context: undefined, command: undefined,
+      signal: new AbortController().signal
+    })
+    for await (const event of output) if (event.event === "done") break
+    expect(streamAgent.mock.calls[0][4]).toBe("old-A")
+    expect(streamAgent.mock.calls[0].slice(7)).toEqual(["original-ID", images, undefined, undefined, true])
+  } finally { vi.unstubAllGlobals() }
+})
+
+it.each([false, true])("sends the preview manifest and zero-image scope with design references %s", async design => {
+  const ids = design ? ["da802b90-28e1-4450-9f97-79451405f563"] : undefined
+  const scope = { version: 1, modelId: "text", capability: "text", mode: "text", omittedImages: 1 }
+  const images = [{ id: "preview", filename: "photo.png", slot: 0 }]
+  const inputs = { files: [], userText: "review", allowTextOnly: true }
+  const streamAgent = vi.fn((...args: unknown[]) => {
+    ;(args[3] as (event: unknown) => void)({ type: "done", data: {} })
+    return () => {}
+  })
+  vi.stubGlobal("window", { api: { agent: { streamAgent } } })
+  try {
+    const transport = new ElectronIPCTransport()
+    const result = await transport.stream({
+      input: { messages: [{ type: "human", content: "review" }] },
+      config: { configurable: { thread_id: "thread", model_id: "text", hook_turn_id: "submission",
+        chat_images: images, attachment_delivery: scope, attachment_inputs: inputs,
+        referenced_design_snapshot_ids: ids } },
+      context: undefined, command: undefined, signal: new AbortController().signal
+    })
+    for await (const event of result) {
+      if (event.event === "done") break
+    }
+    expect(streamAgent.mock.calls[0].slice(7)).toEqual([
+      "submission", images, scope, inputs, ...(ids ? [undefined, ids] : [])
+    ])
+  } finally { vi.unstubAllGlobals() }
+})
 
 function createTransport() {
   const transport = new ElectronIPCTransport()

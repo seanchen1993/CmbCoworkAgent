@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto"
 import { basename, dirname, isAbsolute } from "node:path"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
-import { MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 
+// Work evidence reads have a separate, unchanged limit from desktop chat imports.
+const MAX_EVIDENCE_SNAPSHOT_BYTES = 5 * 1024 * 1024
 const PAGE_SIZE = 8
 const TEXT_PAGE_SIZE = 6_000
 
@@ -78,7 +79,7 @@ async function readSnapshotBytes(root: string, file: BotDeliveredFile, signal: A
   const opened = await openStableFileHandle(root, path)
   try {
     if (opened.size !== file.size) return null
-    const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+    const bytes = await readStableFileHandleBounded(opened, MAX_EVIDENCE_SNAPSHOT_BYTES)
     signal.throwIfAborted()
     return createHash("sha256").update(bytes).digest("hex") === digest ? bytes : null
   } finally {
@@ -151,7 +152,7 @@ export function createBotResultEvidenceReader(
       const unavailable = (reason: "missing_version" | "too_large" | "unreadable") =>
         ({ status: "unavailable" as const, evidence, reason })
       if (!file.attachmentPath) return unavailable("missing_version")
-      if (file.size > MAX_ATTACHMENT_FILE_BYTES) return unavailable("too_large")
+      if (file.size > MAX_EVIDENCE_SNAPSHOT_BYTES) return unavailable("too_large")
       if (!parseSnapshot) return unavailable("unreadable")
       let bytes: Uint8Array | null
       try {

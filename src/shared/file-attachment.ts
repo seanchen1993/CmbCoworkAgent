@@ -30,11 +30,38 @@ export function isChatImagePath(filePath: string): boolean {
   return chatImageExtensions.includes(filename.slice(filename.lastIndexOf(".")).toLowerCase())
 }
 
+/** Chat-only readers. Never extend the generic file/preview allowlist with these. */
+export function isPagedChatDocument(filename: string): boolean {
+  return /\.(?:pdf|pptx)$/i.test(filename)
+}
+
+export const presentationImageNotice = "幻灯片使用嵌入原图，可能包含裁剪区域之外的内容。"
+export const presentationMime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+/** Legacy Bot receipts can have an opaque original of the same name. */
+export function isParsedPagedDocument(file?: FileAttachment) {
+  return !!file && isPagedChatDocument(file.filename) &&
+    (file.mimeType === "application/pdf" || file.mimeType === presentationMime)
+}
+
 export function isVisualDocumentPath(filename: string): boolean {
-  return /\.(?:docx|xlsx|html?)$/i.test(filename)
+  return /\.(?:docx|xlsx|html?)$/i.test(filename) || isPagedChatDocument(filename)
+}
+
+/** Display-only inspection of an authorized reference. No staged image IDs or file grants. */
+export interface WorkspaceMentionInspection {
+  fileInfoOnly?: true
+  filename: string
+  mimeType: string
+  size: number
+  chars: number
+  firstAuthorOffset: number | null
+  imageCount: number
+  endpoint: import("./attachment-delivery").AttachmentEndpoint
 }
 
 export interface WorkspaceChatImageRequest {
+  existingBytes?: number
   maxLength?: number
   threadId: string
   workspacePath: string
@@ -66,9 +93,14 @@ export const chatUploadExtensions = [...attachmentExtensions, ...chatImageExtens
 export const chatUploadLabel = chatUploadExtensions.map(ext => ext.slice(1)).join("、")
 
 export interface SubmittedChatImage {
+  layoutVersion?: 2
   id: string
   filename: string
   slot: number
+  parentAttachmentId?: string
+  figureIndex?: number
+  /** Parent document filename for images extracted from a document attachment. */
+  group?: string
 }
 
 export interface ChatImageRef {
@@ -82,6 +114,8 @@ export interface ChatImageRef {
 export interface DraftAttachmentImage {
   filename: string
   url: string
+  /** Parent document filename for images extracted from a document attachment. */
+  group?: string
 }
 
 export interface DraftChatImageRequest {
@@ -90,10 +124,36 @@ export interface DraftChatImageRequest {
   imageId: string
 }
 
-export const MAX_CHAT_IMAGES = 3
-export const MAX_ATTACHMENT_FILE_BYTES = 5 * 1024 * 1024
-export const MAX_ATTACHMENT_TOTAL_CHARS = 24_000
-export const MAX_ATTACHMENT_PICKER_FILES = 3
+/** Client metadata/decoding work guard, independent of model image capabilities. */
+export const MAX_CHAT_IMAGE_REFERENCES = 256
+// Source bytes, extracted image bytes and the final model request have separate budgets.
+const MIB = 1024 * 1024
+export const MAX_ATTACHMENT_DOCUMENT_BYTES = 50 * MIB
+export const MAX_ATTACHMENT_IMAGE_BYTES = 20 * MIB
+export const MAX_ATTACHMENT_EMBEDDED_BYTES = 24 * MIB
+export const MAX_ATTACHMENT_TOTAL_BYTES = 100 * MIB
+export const MAX_REQUIREMENT_DRAFT_BYTES = 5 * MIB
+// Design canvas requests embed the references directly, outside the chat job pipeline.
+export const MAX_DESIGN_FILE_BYTES = 5 * MIB
+export const MAX_DESIGN_PICKER_FILES = 3
+export const MAX_DESIGN_ATTACHMENT_CHARS = 24_000
+export const DEFAULT_ATTACHMENT_TOTAL_CHARS = 24_000
+export const MAX_ATTACHMENT_TOTAL_CHARS = 96_000
+
+export function attachmentFileByteLimit(filename: string) {
+  return isChatImagePath(filename) ? MAX_ATTACHMENT_IMAGE_BYTES : MAX_ATTACHMENT_DOCUMENT_BYTES
+}
+
+export function attachmentFileLimitError(filename: string, size: number): string | undefined {
+  if (!Number.isSafeInteger(size) || size < 0) return "附件大小无效"
+  const limit = attachmentFileByteLimit(filename)
+  if (size > limit)
+    return (isChatImagePath(filename) ? "单张图片" : "单个文档") + "不能超过 " + limit / MIB + " MiB"
+  return undefined
+}
+
+/** Client attachment work guard; model admission uses the actual request budget. */
+export const MAX_ATTACHMENT_PICKER_FILES = 256
 export const MAX_ATTACHMENT_FILE_NAME_LENGTH = 512
 export const MAX_REQUIREMENT_BACKGROUND_FILE_BYTES = 10 * 1024 * 1024
 export const MAX_REQUIREMENT_BACKGROUND_FILES = 10
@@ -160,11 +220,43 @@ export interface ParsedInlineImage {
   size: number
 }
 
-/** Text extraction plus the retained original file's identity. */
+export function attachmentDisplayName(file: FileAttachment): string {
+  return file.fileInfoOnly ? "仅文件信息 · " + file.filename : file.filename
+}
+
+export function fileInfoDescription(size: number): string {
+  return "仅文件信息（" + size + " 字节），未提取正文。"
+}
+
+/** Text extraction plus the retained original file identity. */
 export interface FileAttachment {
+  /** Parser-owned candidate. Only the main process can issue a new delivery projection. */
+  fairText?: true
+  /** Temporary lookup key for an ordinary draft, never a filesystem grant. */
+  draftTextToken?: string
+  /** One final desktop allocation. Bound by sourceSeal, never a file read grant. */
+  previewTextKey?: string
+  /** D2 chat receipt. Generated descriptions never establish authored content or a tool grant. */
+  fileInfoOnly?: true
+  /** Local selection identity, independent of display name and retained bytes. */
+  attachmentId?: string
   image?: ChatImageRef
   embeddedImages?: ChatImageRef[]
   embeddedImageCount?: number
+  /** Source ordinals in the immutable Bot original, recorded by the main-process parser. */
+  embeddedImageSources?: number[]
+  /** UTF-16 ranges of parser-generated figure labels in content. */
+  figureAnchors?: Array<{ index: number; start: number; end: number }>
+  /** Signed [figure index, UTF-16 offset] pairs after desktop text-only delivery strips figure labels. */
+  previewFigureOffsets?: [number, number][]
+  /** Normalized byte lengths measured by the decoder for this retained Bot original. */
+  previewImageBytes?: (number | null)[]
+  /** First non-whitespace author character in the parser output. Null means only generated content survived. */
+  textSource?: { firstAuthorOffset: number | null }
+  /** An immutable Bot receipt written before length-delimited attachment text. */
+  legacyBotEnvelope?: true
+  /** Opaque desktop proof binding parser evidence and figure order to the selected thread. */
+  sourceSeal?: string
   visualNotice?: string
   /** Bot picker receipt; ordinary attachments and message text cannot mint this identity. */
   botInputId?: string
@@ -183,13 +275,31 @@ export function attachmentImages(file: FileAttachment): readonly ChatImageRef[] 
 }
 
 export function submittedAttachmentImages(files: readonly FileAttachment[]): SubmittedChatImage[] {
-  return files.flatMap(file => attachmentImages(file))
-    .map(({ id, filename }, slot) => ({ id, filename, slot }))
+  return files.flatMap(file => {
+    const group = file.embeddedImages?.length ? file.filename : undefined
+    // The first staged figure uniquely identifies this selection across queue and reload.
+    return attachmentImages(file).map(({ id, filename }, figureIndex) => ({ id, filename, group,
+      ...(group ? { parentAttachmentId: file.embeddedImages![0].id, figureIndex } : {})
+    }))
+  }).map((image, slot) => ({ ...image, slot }))
 }
 
 /** A pure visual turn already has a payload; the UI must preserve the user's empty text. */
 export function attachmentFallbackText(files: readonly FileAttachment[]): string {
-  const hasDocument = files.some(file => !file.image &&
+  const hasDocument = files.some(file => !file.fileInfoOnly && !file.image &&
     !(file.botInputId && ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType)))
   return hasDocument ? "请分析以下文件内容。" : ""
+}
+
+/** Check the entire selection before allocating its ArrayBuffers. */
+export function attachmentSourceBudgetError(files: readonly { size: number }[], existingBytes = 0): string | undefined {
+  if (!Number.isSafeInteger(existingBytes) || existingBytes < 0) return "附件大小无效"
+  let total = existingBytes
+  if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 100 MiB"
+  for (const file of files) {
+    if (!Number.isSafeInteger(file.size) || file.size < 0) return "附件大小无效"
+    total += file.size
+    if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 100 MiB"
+  }
+  return undefined
 }

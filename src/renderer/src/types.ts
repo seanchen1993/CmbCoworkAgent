@@ -1,3 +1,4 @@
+import type { ImageInputLimits } from "../../shared/chat-image-budget"
 // Re-export types from electron for use in renderer
 
 import type {
@@ -53,7 +54,9 @@ export interface Provider {
 }
 
 export interface ModelConfig {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
+  inputModalitiesDeclared?: boolean
   id: string
   name: string
   provider: ProviderId
@@ -67,6 +70,7 @@ export interface ModelConfig {
   notice?: string
   unavailableReason?: string
   maxTokens?: number
+  maxOutputTokens?: number
   /** Routing tier — absent means premium */
   tier?: "premium" | "economy"
 }
@@ -282,6 +286,8 @@ export type StreamEvent =
 export interface Message {
   id: string
   hasChatImages?: true
+  attachmentDeliveryStatus?: import("../../shared/attachment-delivery").AttachmentReceiptStatus
+  attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   /** Verified display/edit metadata from native history, not execution authority. */
   botHistoryInputOrigin?: import("../../shared/bots/message-reply").BotHistoryInputOrigin
   botHistoryDeliveryScope?: import("../../shared/bots/file-delivery").BotHistoryDeliveryScope
@@ -389,7 +395,8 @@ export interface QueuedMessage {
     incarnation: string
     source: string
     immediate?: true
-    frozen?: { message: string; mode: "normal" | "coordinator" | "workflow"; modelId: string }
+    frozen?: { message: string; mode: "normal" | "coordinator" | "workflow"; modelId: string;
+      attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope }
   }
   chatImages?: import("../../shared/file-attachment").SubmittedChatImage[]
   id: string
@@ -402,7 +409,13 @@ export interface QueuedMessage {
   attachmentModelBlocks?: string
   /** Main-issued Bot attachment receipts; kept separately from user-editable text. */
   botInputFileIds?: string[]
+  botAttachmentLabels?: Record<string, string>
+  attachmentConsent?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
+  attachmentInputs?: import("../../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
+  botAttachmentSubmission?: import("../../shared/bots/contracts").SendBotMessageInput["attachmentSubmission"]
   attachmentDisplayPrefix?: string
+  /** Side-conversation references surround the compiled body and do not count as authored input. */
+  attachmentSideReferences?: { text: string }[]
   skillBlock?: string
   skillName?: string
   skillDescription?: string

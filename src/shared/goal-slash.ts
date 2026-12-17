@@ -1,3 +1,5 @@
+import { maskFramedAttachmentBodies } from "./user-attachment-display"
+
 export const GOAL_CLEAR_ALIASES = [
   "clear",
   "stop",
@@ -74,8 +76,9 @@ export function splitGoalTransportPayload(input: string): {
 } {
   let text = input.trim()
   const payloadParts: string[] = []
-  const skillOpen = text.lastIndexOf(GOAL_SKILL_OPEN_TAG)
-  const skillClose = text.lastIndexOf(GOAL_SKILL_CLOSE_TAG)
+  const transport = maskFramedAttachmentBodies(text)
+  const skillOpen = transport.lastIndexOf(GOAL_SKILL_OPEN_TAG)
+  const skillClose = transport.lastIndexOf(GOAL_SKILL_CLOSE_TAG)
   if (
     skillOpen >= 0 &&
     skillClose > skillOpen &&
@@ -85,7 +88,7 @@ export function splitGoalTransportPayload(input: string): {
     text = text.slice(0, skillOpen).trimEnd()
   }
 
-  const attachmentStart = findAttachmentTransportStart(text)
+  const attachmentStart = findAttachmentTransportStart(transport.slice(0, text.length))
   if (attachmentStart >= 0) {
     payloadParts.unshift(text.slice(attachmentStart).trim())
     text = text.slice(0, attachmentStart).trimEnd()
