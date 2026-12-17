@@ -18,6 +18,15 @@ export const REQUIREMENT_DESIGN_LIMITS = {
 
 export class RequirementDiffLimit extends Error {}
 
+export function requirementDiffTimeout() {
+  return new RequirementDiffLimit(`设计差异计算超过 ${REQUIREMENT_DESIGN_LIMITS.timeMs / 1000} 秒`)
+}
+
+export function assertRequirementInputSize(bytes: number) {
+  if (bytes > REQUIREMENT_DESIGN_LIMITS.inputBytes)
+    throw new RequirementDiffLimit(`单个设计版本的分析内容超过 ${REQUIREMENT_DESIGN_LIMITS.inputBytes / 1024 / 1024} MiB`)
+}
+
 export function createRequirementDiffBudget(signal?: AbortSignal) {
   const deadline = Date.now() + REQUIREMENT_DESIGN_LIMITS.timeMs
   let nodes = 0
@@ -27,8 +36,10 @@ export function createRequirementDiffBudget(signal?: AbortSignal) {
       signal?.throwIfAborted()
       nodes += nodeCount
       bytes += byteCount
-      if (nodes > REQUIREMENT_DESIGN_LIMITS.nodes || bytes > REQUIREMENT_DESIGN_LIMITS.inputBytes ||
-          Date.now() > deadline) throw new RequirementDiffLimit("设计页面超过差异计算的节点、大小或时间限制")
+      if (nodes > REQUIREMENT_DESIGN_LIMITS.nodes)
+        throw new RequirementDiffLimit(`单个设计版本的节点数超过 ${REQUIREMENT_DESIGN_LIMITS.nodes} 个`)
+      assertRequirementInputSize(bytes)
+      if (Date.now() > deadline) throw requirementDiffTimeout()
     }
   }
 }
@@ -87,16 +98,37 @@ export function summarizeRequirementInlineResources(source: string): string {
       `inline-resource:${mimeType.toLowerCase()};${designSourceDigest(payload)}`)
 }
 
+const CSS_BATCH_CHARS = 256 * 1024
+
 function canonicalCss(text: string, context: "stylesheet" | "declarationList", budget: Budget): string {
-  budget.check(0, Buffer.byteLength(text))
-  try {
-    const tree = css.parse(text, { context })
-    css.walk(tree, () => budget.check(1))
-    return summarizeRequirementInlineResources(css.generate(tree))
-  } catch (error) {
-    if (error instanceof RequirementDiffLimit || (error instanceof Error && error.name === "AbortError")) throw error
-    return summarizeRequirementInlineResources(text.trim())
+  // A stylesheet is one diff node. Keep the transient parser tree small by
+  // splitting at complete top-level rules, never inside strings or @media.
+  function normalize(source: string): string {
+    budget.check()
+    let value: string
+    try {
+      value = css.generate(css.parse(source, { context }))
+    } catch {
+      value = source.trim()
+    }
+    budget.check()
+    return summarizeRequirementInlineResources(value)
   }
+  if (context === "declarationList" || text.length <= CSS_BATCH_CHARS) return normalize(text)
+  const parts: string[] = []
+  let start = 0
+  let depth = 0
+  css.tokenize(text, (type, _offset, end) => {
+    if (type === css.tokenTypes.LeftCurlyBracket) depth++
+    if (type !== css.tokenTypes.RightCurlyBracket || depth === 0) return
+    depth--
+    if (depth === 0 && end - start >= CSS_BATCH_CHARS) {
+      parts.push(normalize(text.slice(start, end)))
+      start = end
+    }
+  })
+  if (start < text.length) parts.push(normalize(text.slice(start)))
+  return parts.join("")
 }
 
 function finishDocument(nodes: SemanticNode[]): RequirementDesignDocument {
@@ -193,11 +225,12 @@ export function indexRequirementHtml(input: HtmlRequirementInput, budget = creat
   indexDocument(input.html, "document")
   for (const [id, html] of input.frames ?? []) indexDocument(html, `frame:${id}`)
   for (const [file, stylesheet] of input.styleSheets ?? []) {
+    budget.check(1, Buffer.byteLength(stylesheet))
     const key = `stylesheet:${file}`
     nodes.push({ key, path: key, kind: "css", value: canonicalCss(stylesheet, "stylesheet", budget) })
   }
   for (const [file, hash] of input.assets ?? []) {
-    budget.check(1)
+    budget.check(1, Buffer.byteLength(hash))
     const key = `asset:${file}`
     nodes.push({ key, path: key, kind: /\.(?:js|mjs|cjs|jsx)$/i.test(file) ? "script" : "asset", value: hash })
   }
@@ -233,7 +266,8 @@ export function indexRequirementCanvas(input: CanvasRequirementInput, budget = c
       if (typeof item === "string" && /(?:image|hash)/i.test(key) && assets.has(item)) return assets.get(item)
       return item
     })
-    budget.check(1, Buffer.byteLength(value))
+    // The graph entry count above already includes this layer.
+    budget.check(0, Buffer.byteLength(value))
     nodes.push({ key: `node:${id}`, path, kind: "canvas", value: canonicalJson(JSON.parse(value)) })
     for (const [index, child] of (childIds ?? []).entries()) queue.push({ id: child, path: `${path}/${index}` })
   }
@@ -290,6 +324,7 @@ export function compareRequirementDocuments(
   after: RequirementDesignDocument,
   budget = createRequirementDiffBudget()
 ): DesignRequirementChange[] {
+  budget.check()
   if (before.contentHash === after.contentHash) return []
   const previous = documentStructure(before.nodes, budget)
   const current = documentStructure(after.nodes, budget)

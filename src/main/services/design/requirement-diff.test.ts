@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   compareRequirementDocuments, createRequirementDiffBudget, indexRequirementCanvas, indexRequirementHtml,
   REQUIREMENT_DESIGN_LIMITS, RequirementDiffLimit, type HtmlRequirementInput
@@ -33,6 +33,25 @@ describe("design requirement changes", () => {
     expect(diff(source, { html, styleSheets: new Map([["page.css", ".cards{color:red}"]]) })).toEqual([])
     expect(diff(source, { html, styleSheets: new Map([["page.css", "@media (min-width:600px){.cards{color:blue}}"]]) }))
       .toEqual([expect.objectContaining({ type: "modify", kind: "css", path: "stylesheet:page.css" })])
+  })
+
+  it("counts inline styles within the HTML bytes and charges external styles separately", () => {
+    const html = '<style>p { color: red }</style><p style="margin: 0">text</p>'
+    const budget = createRequirementDiffBudget()
+    budget.check(0, REQUIREMENT_DESIGN_LIMITS.inputBytes - Buffer.byteLength(html))
+    expect(indexRequirementHtml({ html }, budget).nodes.some(node => node.kind === "css")).toBe(true)
+    expect(() => indexRequirementHtml({ html: "", styleSheets: new Map([["app.css", "p{}"]]) }, budget))
+      .toThrow(RequirementDiffLimit)
+  })
+
+  it("keeps nested rules intact and detects edits after a large stylesheet batch", () => {
+    const common = `@media print { .label::before { content: "}${"x".repeat(270_000)}" } .label { color: red } }`
+    const sheet = (rule: string) => ({ html: "", styleSheets: new Map([["app.css", common + rule]]) })
+    const original = sheet(".button { color: red; }")
+    expect(diff(original, sheet(".button{color:red}"))).toEqual([])
+    const changes = diff(original, sheet(".button{color:blue}"))
+    expect(changes).toHaveLength(1)
+    expect(changes[0].after).toContain(".label{color:red}}.button{color:blue}")
   })
 
   it("compares a frame by logical identity and reports changed images and deleted content", () => {
@@ -95,14 +114,24 @@ describe("design requirement changes", () => {
       expect.objectContaining({ type: "modify", kind: "canvas", path: "page/0" })
     ])
     expect(compareRequirementDocuments(before, index("Title", 12, 19, "a"))).toEqual([])
+    const budget = createRequirementDiffBudget()
+    budget.check(REQUIREMENT_DESIGN_LIMITS.nodes - 2)
+    expect(indexRequirementCanvas({ scene: scene("Title", 12, 0), pageId: "p" }, budget).nodes).toHaveLength(2)
   })
 
-  it("fails on exhausted byte/node budgets instead of returning an empty diff", () => {
+  it("distinguishes actual node, input size and time limits and respects cancellation", () => {
     const budget = createRequirementDiffBudget()
     budget.check(REQUIREMENT_DESIGN_LIMITS.nodes)
-    expect(() => indexRequirementHtml({ html: "<p>text</p>" }, budget)).toThrow(RequirementDiffLimit)
+    expect(() => indexRequirementHtml({ html: "<p>text</p>" }, budget)).toThrow(/节点数/)
     expect(() => indexRequirementHtml({ html: " ".repeat(REQUIREMENT_DESIGN_LIMITS.inputBytes + 1) }))
-      .toThrow(RequirementDiffLimit)
+      .toThrow(/32 MiB/)
+    const expired = createRequirementDiffBudget()
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + REQUIREMENT_DESIGN_LIMITS.timeMs + 1)
+    try {
+      expect(() => expired.check()).toThrow(/20 秒/)
+    } finally {
+      clock.mockRestore()
+    }
     const abort = AbortSignal.abort()
     expect(() => indexRequirementHtml({ html: "<p>abort</p>" }, createRequirementDiffBudget(abort))).toThrow()
   })

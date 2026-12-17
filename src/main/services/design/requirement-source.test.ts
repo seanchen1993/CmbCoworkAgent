@@ -14,6 +14,8 @@ import { createRequirementComparisonWorker } from "./requirement-worker-client"
 import { CanvasDocumentService } from "./canvas/document-service"
 import { DesignPackageService } from "./design-package"
 import { captureHtmlRequirementBaseline, readRequirementBaseline, readDesignSourceBundle } from "./requirement-baseline"
+import { writePreparedDesignGeneration } from "./requirement-generation"
+import { REQUIREMENT_DESIGN_LIMITS } from "./requirement-diff"
 import {
   archiveRequirementDesignPage, canvasRequirementOrigin, classifyRequirementOrigin,
   createRequirementDesignReader, inheritRequirementOrigin, writeRequirementDesignMaterials
@@ -42,14 +44,14 @@ function snapshot(id = "ds_page"): DesignSessionSnapshot {
 
 const selector: DesignPageSelector = { sessionId: "ds_page", kind: "html", variationId: null }
 
-async function fixture() {
+async function fixture(html = "<main><p>之前</p></main>", files: Record<string, Buffer> = {}) {
   const workspace = await directory()
   const root = path.join(workspace, ".cmb-design", "ds_page_design-main")
   await mkdir(root, { recursive: true })
-  const html = "<main><p>之前</p></main>"
   const entry = path.join(root, "index.html")
   await writeFile(entry, html)
-  const baseline = await captureHtmlRequirementBaseline({ artifactDirectory: root, root, entryPath: "index.html", files: [] })
+  for (const [file, bytes] of Object.entries(files)) await writeFile(path.join(root, file), bytes)
+  const baseline = await captureHtmlRequirementBaseline({ artifactDirectory: root, root, entryPath: "index.html", files: Object.keys(files) })
   let current = snapshot()
   current.workspacePath = workspace
   current.state = { ...current.state, artifactPath: entry, html, artifactRevision: 1, generationState: "done",
@@ -122,6 +124,62 @@ describe("trusted design requirement source", () => {
     expect(await readFile(path.join(sealed.root, "index.html"), "utf8")).toBe(f.html)
     f.change(f.html)
     expect((await f.reader.read(selector)).summary.state).toBe("unchanged")
+  })
+
+  it("extracts just the edited text from an imported page with a large captured stylesheet", async () => {
+    const css = Array.from({ length: 9_000 }, (_, i) =>
+      `.item-${i} { color: #335577; margin: 0 4px; padding: 3px; display: flex; }`).join("\n")
+    const f = await fixture(`<style>${css}</style><main>之前</main>`)
+    f.change(f.html.replace("之前", "之后"))
+    const inspected = await f.reader.inspect(selector.sessionId, selector)
+    if (!inspected.success) throw new Error(inspected.error)
+    expect(inspected.pages[0]).toMatchObject({ generationScope: "delta", state: "ready", changeCount: 1 })
+    const page = await f.reader.read(selector, { snapshotToken: inspected.pages[0].snapshotToken })
+    expect(page.changes).toEqual([expect.objectContaining({ kind: "dom", before: "之前", after: "之后" })])
+    const requirementRoot = await directory()
+    const { pending } = await writePreparedDesignGeneration(await directory(), requirementRoot, "req", [page])
+    const delta = path.join(requirementRoot, path.dirname(pending.contextPath), "pages", page.summary.pageKey, "delta")
+    expect(JSON.parse(await readFile(path.join(delta, "part-0001.json"), "utf8"))).toEqual(page.changes)
+  })
+
+  it("compares an imported page with large local assets and still detects a changed asset", async () => {
+    const image = Buffer.alloc(17 * 1024 * 1024)
+    const f = await fixture('<main>之前</main><img src="large.png"><img src="cover.png"><img src="icon.png">', {
+      "large.png": image, "cover.png": image, "icon.png": Buffer.from("original")
+    })
+    f.change(f.html.replace("之前", "之后"))
+    await writeFile(path.join(f.root, "icon.png"), "edited")
+    const page = await f.reader.read(selector)
+    expect(page.summary).toMatchObject({ state: "ready", changeCount: 2 })
+    expect(page.changes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "modify", kind: "asset", path: "asset:icon.png" }),
+      expect.objectContaining({ type: "modify", kind: "dom", before: "之前", after: "之后" })
+    ]))
+  })
+
+  it("applies the node limit to each version and reports a real overflow during inspection", async () => {
+    const markers = "<!--row-->".repeat(REQUIREMENT_DESIGN_LIMITS.nodes / 2)
+    const f = await fixture(`<main>${markers}之前</main>`)
+    f.change(f.html.replace("之前", "之后"))
+    expect((await f.reader.read(selector)).changes).toEqual([expect.objectContaining({ before: "之前", after: "之后" })])
+    f.change(`<main>${markers}${markers}之后</main>`)
+    await expect(f.reader.inspect(selector.sessionId, selector)).resolves.toMatchObject({
+      success: true, pages: [{ state: "over_budget", diagnostics: [expect.stringContaining("节点数")] }]
+    })
+  })
+
+  it("reports the reader timeout in Chinese and preserves caller cancellation", async () => {
+    const f = await fixture()
+    const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(AbortSignal.abort(new DOMException("Timeout", "TimeoutError")))
+    try {
+      await expect(f.reader.inspect(selector.sessionId, selector)).resolves.toMatchObject({
+        success: true, pages: [{ state: "over_budget", diagnostics: [expect.stringContaining("20 秒")] }]
+      })
+    } finally {
+      timer.mockRestore()
+    }
+    const reason = new Error("cancel inspection")
+    await expect(f.reader.read(selector, { signal: AbortSignal.abort(reason) })).rejects.toBe(reason)
   })
 
   it("verifies copied baseline contents during workspace migration and supports rollback", async () => {
