@@ -385,6 +385,59 @@ describe("private work result settlement", () => {
 
   const ready = { kind: "ready" as const, summary: "核验完成。", evidenceIds: [] as string[] }
 
+  it.each(["business", "user_input", "browser", "interrupted", "outcome_unknown", "execution_failed"] as const)(
+    "补修不能清除其他阻塞或较新轮次的失败：%s", kind => {
+      const { store, work, task } = dispatched({})
+      store.settle(task.id, "failed", "连接失败")
+      const review = privateReview(store)
+      const blocked = { kind, reason: "新的阻塞", sinceAt: store.boardTimestamp() }
+      store.transitionBoardStatusWithCas(work.id, task.claimedBoardEpoch!, "in_progress", "blocked",
+        { blocked, bumpEpoch: kind === "execution_failed" })
+      const previous = store.getBoardWork(work.id)
+      store.commitWorkResultReview(review.id, { kind: "repair", gap: "无结果", instruction: "重新核查", evidenceIds: [] })
+      expect(store.getBoardWork(work.id)).toMatchObject({
+        boardStatus: "blocked", blockedInfo: blocked, boardEpoch: previous.boardEpoch
+      })
+    })
+
+  it.each(["ready", "reported", "blocked", "unpublished", "newer"] as const)(
+    "升级仅解除原轮次已成功回传的旧补修阻塞：%s", kind => {
+      const { db, store, work, task } = dispatched({})
+      store.settle(task.id, "failed", "连接失败")
+      const sinceAt = store.boardTimestamp()
+      const review = privateReview(store)
+      const repair = store.commitWorkResultReview(review.id, { kind: "repair", gap: "无结果", instruction: "重新核查", evidenceIds: [] })
+      if (repair.state !== "repair") throw new Error("Expected a repair")
+      store.settle(review.id, "completed", null)
+      // Recreate the old on-disk binding without running the new repair admission path.
+      store.transitionBoardStatusWithCas(work.id, task.claimedBoardEpoch!, "in_progress", "blocked",
+        { blocked: { kind: "execution_failed", reason: "连接失败", sinceAt } })
+      db.run("UPDATE bot_tasks SET bound_board_status='blocked' WHERE id=?", [repair.task.id])
+      settle(store, repair.task)
+      const report = privateReview(store)
+      if (kind === "reported") store.commitWorkResultReview(report.id, null, [], [], undefined, { messageId: "final", finalText: "已回传" })
+      else store.commitWorkResultReview(report.id, kind === "blocked" ? { ...ready, kind } : ready)
+      store.settle(report.id, "completed", null)
+      store.flushReplies()
+      const publication = notices(store).find(t => t.state === "queued")!
+      if (kind !== "unpublished") {
+        store.transition(publication.id, "running")
+        expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
+        store.settle(publication.id, "completed", null)
+      }
+      if (kind === "newer") db.run("UPDATE bot_work_items SET board_epoch=board_epoch+1 WHERE id=?", [work.id])
+      expect(store.getBoardWork(work.id).boardStatus).toBe("blocked")
+      db.run("DELETE FROM bot_work_commands WHERE command_id='migration:repaired-work-board'")
+      const reopened = new BotStore(db)
+      const restored = reopened.getBoardWork(work.id)
+      if (kind === "ready" || kind === "reported") {
+        expect(restored).toMatchObject({ boardStatus: "in_progress", blockedInfo: null, resultConclusion: { kind } })
+        expect(restored.unreadEventId).toBeUndefined()
+        expect(reopened.boardTimeline(work.id).items.map(e => e.toStatus)).toEqual(["blocked", "in_progress"])
+      } else expect(restored.boardStatus).toBe("blocked")
+      expect(new BotStore(db).getBoardWork(work.id).version).toBe(restored.version)
+    })
+
   it("retains a verified command that exits while another tool waits for the user", () => {
     const f = fixture()
     beginVerifiedWork(f)

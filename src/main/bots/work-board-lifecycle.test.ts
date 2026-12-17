@@ -51,7 +51,7 @@ const op = (work: { id: string; version: number }, operationId: string) =>
 
 function fixture(options: {
   acquire?: boolean; publication?: boolean; pending?: boolean; gitApproval?: boolean; steer?: boolean
-  reviewKind?: "ready" | "blocked"
+  reviewKind?: "ready" | "blocked"; repairFirstFailure?: boolean
 } = {}) {
   const database = new DatabaseSync(":memory:")
   const db = new NativeSqliteAdapter(database)
@@ -114,7 +114,10 @@ function fixture(options: {
             if (task.origin.review?.phase === "publish") {
               await publishWorkResult(host, target, task, signal, () => {})
             } else if (task.origin.review?.phase === "review") {
-              host.commitWorkResultReview(task.id, {
+              const review = options.repairFirstFailure && host.workResultReview(task.id)
+              host.commitWorkResultReview(task.id, review && review.outcome.state === "failed" && review.executionTaskId === review.requestTaskId ? {
+                kind: "repair", gap: "首次执行失败", instruction: "按原要求重新核查", evidenceIds: []
+              } : {
                 kind: options.reviewKind ?? "ready",
                 summary: "已核对项目交付和审批号 A-19",
                 evidenceIds: []
@@ -128,7 +131,10 @@ function fixture(options: {
             store.initializeWorkThread(target.id, work.id)
             if (options.publication) {
               host.recordPreparedInput(task.id, task.id, task.message)
-              expect(host.armWorkResultReview(task.id, verifiedWorkResultThread(work).incarnation, true)).toBe(work.taskOriginKind === "chat" && work.boardStatus !== "in_review")
+              if (task.origin.kind === "work" && task.origin.dispatch === "repair")
+                expect(host.workResultReviewActiveForExecution(task.id)).toBe(true)
+              else
+                expect(host.armWorkResultReview(task.id, verifiedWorkResultThread(work).incarnation, true)).toBe(work.taskOriginKind === "chat" && work.boardStatus !== "in_review")
             }
           }
           return new Promise<LeaseResult>(resolve => {
@@ -507,6 +513,36 @@ describe("M1a 任务看板生命周期", () => {
       typeof(json_extract(last_check_json,'$.checkedAt')) AS checked FROM bot_work_items WHERE id=?`).get(work.id)
     expect(data).toEqual({ due: "integer", closed: "integer", checked: "integer" })
     expect(f.errors).not.toHaveBeenCalled()
+  })
+
+  it.each(["提交验收", "仅回传", "再次失败"])("主 Bot 补修执行失败的任务后按新一轮结算：%s", async outcome => {
+    const f = fixture({ publication: true, repairFirstFailure: true })
+    const { work } = await f.host.createWork({ botId: f.bot.id, operationId: "retry", title: "核查", goal: "核查报告" })
+    const first = await f.ready(work)
+    first.resolve({ state: "failed", error: "首次连接失败" })
+    await vi.waitFor(() => expect(f.store.getTask(first.task.id).state).toBe("failed"))
+    const retry = await f.ready(work)
+    expect(retry.task.origin).toMatchObject({ kind: "work", dispatch: "repair" })
+    const resumed = f.store.getBoardWork(work.id)
+    expect(resumed).toMatchObject({ boardStatus: "in_progress", blockedInfo: null, boardEpoch: first.task.claimedBoardEpoch! + 1 })
+    expect(retry.task).toMatchObject({ boundBoardStatus: "in_progress", claimedBoardEpoch: resumed.boardEpoch })
+    expect(new BotWorkBoardLifecycle(f.store).workForSettlement(first.task)).toBeUndefined()
+    if (outcome === "再次失败") {
+      retry.resolve({ state: "failed", error: "二次连接超时" })
+      await vi.waitFor(() => expect(f.store.getBoardWork(work.id)).toMatchObject({
+        boardStatus: "blocked", blockedInfo: { kind: "execution_failed", reason: "二次连接超时" }
+      }))
+    } else {
+      await f.settle(retry, outcome === "提交验收" ? delivery : undefined)
+      await vi.waitFor(() => expect(f.store.getBoardWork(work.id)).toMatchObject({
+        boardStatus: outcome === "提交验收" ? "in_review" : "in_progress", blockedInfo: null,
+        resultConclusion: { kind: "ready" }
+      }))
+    }
+    expect(f.host.boardTimeline(work.id).items.slice(0, 2)).toMatchObject([
+      { toStatus: "blocked", body: "首次连接失败" },
+      { fromStatus: "blocked", toStatus: "in_progress", actor: "bot" }
+    ])
   })
 
   it.each([true, false])("主 Bot 发布后只提交显式验收申请 %s", async requested => {

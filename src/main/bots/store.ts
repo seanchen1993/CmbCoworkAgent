@@ -1134,6 +1134,7 @@ export class BotStore {
     this.workInvalidations = new BotWorkInvalidations(db, sql => this.rows(sql))
     this.transaction(() => {
       this.upgradeWorkBoard()
+      this.workCommand("migration:repaired-work-board", "v1", () => this.restorePublishedRepairs())
       this.workCommand("migration:m3-feature-board-cutover", "m3", () => {
         const cleanedCount = Number(this.rows("SELECT count(*) AS total FROM bot_feature_follows")[0].total)
         this.db.run(`DELETE FROM bot_feature_ops WHERE substr(follow_id,1,5)<>'work:';
@@ -1510,6 +1511,30 @@ export class BotStore {
       ON bot_work_items(entity_type,entity_id,feature_slug)
       WHERE entity_type IS NOT NULL AND entity_id IS NOT NULL AND feature_slug IS NOT NULL
         AND board_status IN ('todo','in_progress','in_review','blocked') AND detached=0 AND deleting=0`)
+  }
+
+  private restorePublishedRepairs(): number {
+    // Older repairs inherited "blocked" and could publish but never submit a board outcome.
+    // Reuse the current, acknowledged result projection. A reply alone is not a review request.
+    const rows = this.rows(`SELECT w.*, t.id AS repair_id, ${this.workActivityProjection()}
+      FROM bot_work_items w JOIN bot_tasks t ON t.id=json_extract(w.work_review_json,'$.repairTaskId')
+      WHERE w.board_status='blocked' AND w.state='active' AND w.detached=0 AND w.deleting=0
+        AND w.feature_slug IS NULL AND json_extract(w.blocked_info_json,'$.kind')='execution_failed'
+        AND json_extract(w.work_review_json,'$.executionTaskId')=t.id
+        AND json_extract(w.work_review_json,'$.boardOutcome') IS NULL
+        AND t.work_id=w.id AND t.bot_id=w.bot_id AND t.thread_id=w.thread_id AND t.state='completed'
+        AND t.bound_board_status='blocked' AND t.claimed_board_epoch=w.board_epoch
+        AND t.created_at>=json_extract(w.blocked_info_json,'$.sinceAt')
+        AND json_extract(t.origin_json,'$.kind')='work' AND json_extract(t.origin_json,'$.dispatch')='repair'`)
+    let restored = 0
+    for (const row of rows) {
+      const work = this.work(row)
+      if (work.lastExecution?.taskId !== row.repair_id || work.executionState !== "completed" ||
+          work.userControl || (work.resultConclusion?.kind !== "ready" && work.resultConclusion?.kind !== "reported")) continue
+      if (this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress",
+        { bumpEpoch: true, silent: true })) restored++
+    }
+    return restored
   }
 
   private backfillWorkBoard(): void {
@@ -11518,6 +11543,15 @@ export class BotStore {
               `无法继续自动补齐：${decision.gap}。已有成果待核验，请查看原任务。`)
             this.saveWorkResultReview(work.id, { ...review, phase: "settled" })
             return { state: "publish", publication }
+          }
+          // Bind the repair to a fresh, writable board epoch before enqueue snapshots it.
+          // Only the failed execution under review can release its own block.
+          if (work.boardStatus === "blocked" && work.blockedInfo?.kind === "execution_failed" &&
+              work.boardEpoch != null && !work.userControl && work.executionState === "failed" &&
+              work.lastExecution?.taskId === review.executionTaskId && context.outcome.state === "failed") {
+            const failed = this.getTask(review.executionTaskId)
+            if (failed.state === "failed" && failed.boundBoardStatus === "in_progress" && failed.claimedBoardEpoch === work.boardEpoch)
+              this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress", { actor: "bot", bumpEpoch: true })
           }
           const repair = this.enqueue({
             botId: task.botId, workId: work.id, requestId: `work-result-repair-${review.requestTaskId}-${review.repairs + 1}`,

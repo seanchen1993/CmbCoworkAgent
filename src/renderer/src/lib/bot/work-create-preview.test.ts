@@ -253,11 +253,13 @@ describe("task creation and skill assignment keep the main Bot chat", () => {
       document: doc, restoreBotWorkPreviewPosition: restore, detailTriggerRef: { current: null },
       dismissWorkPreview: workspace("dismissWorkPreview"), requestAnimationFrame: nextFrame
     })
-    close()
+    close(false)
+    expect(nextFrame).not.toHaveBeenCalled()
+    close(true)
     doc.activeElement = { tagName: "TEXTAREA" }
     nextFrame.mock.calls[0][0]()
     expect(restore).not.toHaveBeenCalled()
-    close()
+    close(true)
     doc.activeElement = doc.body
     nextFrame.mock.calls[1][0]()
     expect(restore).toHaveBeenCalledOnce()

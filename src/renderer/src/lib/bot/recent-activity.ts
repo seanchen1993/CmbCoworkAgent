@@ -154,16 +154,32 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
       (work.conversation && work.conversation.state !== "bound")) return []
   const events: WorkEvent[] = []
   const parent = new Map<string, BotTask>()
+  const failures = new Map<string, number>()
+  const failedReviews = new Map<string, string>()
   for (const task of tasks) {
-    if (belongs(task, work.botId, work.parentThreadId, work.audienceKey) && task.origin.kind === "user" && !task.injectedInto)
-      parent.set(task.id, task)
+    if (task.workId === work.id && task.state === "failed" && belongs(task, work.botId, work.threadId, work.audienceKey))
+      failures.set(task.id, task.updatedAt)
+    if (!belongs(task, work.botId, work.parentThreadId, work.audienceKey)) continue
+    const origin = task.origin
+    if (origin.kind === "user" && !task.injectedInto) parent.set(task.id, task)
+    if (origin.kind === "work_result" && origin.review?.phase === "review" && origin.workId === work.id &&
+        origin.workThreadId === work.threadId && origin.executionState === "failed")
+      failedReviews.set(task.id, origin.executionTaskId)
   }
+  const progress = progressFor(work)
   const dispatched = new Set<string>()
   let initial: BotTask | undefined
   for (const task of tasks) {
     if (task.workId !== work.id || !belongs(task, work.botId, work.threadId, work.audienceKey)) continue
     const origin = task.origin
-    if (origin.kind === "work" && origin.dispatch !== "repair") {
+    if (origin.kind === "work" && origin.dispatch === "repair") {
+      // Link the three turns by ID. Never render private review or repair instructions.
+      const source = failedReviews.get(origin.sourceTaskId)
+      const time = source ? failures.get(source) : undefined
+      if (time != null && !["queued", "cancelled", "superseded"].includes(task.state) &&
+          !(progress?.status === "failed" && progress.checkedAt >= time && progress.checkedAt <= task.createdAt))
+        events.push({ id: task.id, time, label: "执行失败，已重试" })
+    } else if (origin.kind === "work") {
       const source = parent.get(origin.sourceTaskId)
       if (source) dispatched.add(source.id)
       if (origin.dispatch === "create") { initial = source; continue }
@@ -185,7 +201,6 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
   const startText = goal && visible(goal.slice(0, 600))
   events.push({ id: "start", time: work.createdAt, label: work.conversation?.origin === "existing" ? "关联会话" : "创建任务",
     text: startText, messageId: initial?.requestId })
-  const progress = progressFor(work)
   const latest = activityFor(work)
   const status = latest.status
   const publishedText = work.resultPublicationId && visible(work.resultNeedsUser || work.resultConclusion?.summary || "")
@@ -211,7 +226,10 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
     ? distinctDetail || (!update && !publishedText)
     : !publishedText && distinctDetail && latest.detail !== startText
   if (showStatus || showDetail) {
-    events.push({ id: "state", time: latest.time, label: status.label, tone: status.icon === "review" ? "review" : status.tone,
+    // A later parent reply updates work activity, not the time the execution failed.
+    const time = work.boardStatus === "blocked" && work.blockedInfo?.kind === "execution_failed"
+      ? work.blockedInfo.sinceAt : latest.time
+    events.push({ id: "state", time, label: status.label, tone: status.icon === "review" ? "review" : status.tone,
       text: distinctDetail ? latest.detail : undefined })
   }
   return events.sort((a, b) => b.time - a.time || Number(a.id === "start") - Number(b.id === "start"))

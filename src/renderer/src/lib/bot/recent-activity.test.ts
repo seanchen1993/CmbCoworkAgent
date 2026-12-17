@@ -91,6 +91,31 @@ it("验收和业务阻塞展示不同图标，保留有效摘要和已有状态�
   expect(recentWorkEvents(blocked, [], "").filter(event => event.text === "缺少清单")).toHaveLength(1)
 })
 
+it("主对话回传不会把原执行失败的时间推迟到回传时间", () => {
+  const failed: BotWorkItem = { ...work, boardStatus: "blocked", executionState: "failed",
+    blockedInfo: { kind: "execution_failed", reason: "连接超时", sinceAt: 8 },
+    resultConclusion: { kind: "blocked", summary: "本轮未取得结果" } }
+  expect(recentWorkEvents(failed, [result], "")).toMatchObject([
+    { id: "result", time: 16 }, { id: "state", text: "连接超时", time: 8 }, { id: "start", time: 1 }
+  ])
+})
+
+it("补修成功仅保留真实失败时间，隐藏内部指令并隔离其他会话", () => {
+  const failed: BotTask = { ...result, id: "first", threadId: work.threadId, workId: work.id, updatedAt: 8,
+    origin: { kind: "work", dispatch: "create", sourceTaskId: "start" }, state: "failed", error: "INTERNAL" }
+  const review: BotTask = { ...result, id: "review", message: "INTERNAL",
+    origin: { kind: "work_result", workId: work.id, workThreadId: work.threadId, workTitle: work.title,
+      review: { phase: "review", requestTaskId: failed.id }, executionTaskId: failed.id, executionState: "failed" } }
+  const repair: BotTask = { ...failed, id: "retry", createdAt: 9, updatedAt: 14, message: "INTERNAL", state: "completed",
+    origin: { kind: "work", dispatch: "repair", sourceTaskId: review.id, reviewRequestTaskId: failed.id } }
+  const history = recentWorkEvents(work, [repair, failed, review, result], "")
+  expect(history).toMatchObject([
+    { id: "result", time: 16 }, { label: "执行失败，已重试", time: 8 }, { id: "start", time: 1 }
+  ])
+  expect(JSON.stringify(history)).not.toContain("INTERNAL")
+  expect(recentWorkEvents(work, [repair, failed, { ...review, threadId: "other" }], "")).toHaveLength(2)
+})
+
 it("shows one follow-up per actual dispatch, using the parent user's wording and no review prompts", () => {
   const followup: BotTask = { ...question, requestId: "followup", id: "c", threadId: work.threadId, workId: work.id,
     message: "INTERNAL", createdAt: 26, origin: { kind: "work", sourceTaskId: question.id, dispatch: "follow_up" } }
