@@ -63,6 +63,32 @@ afterAll(() => {
 })
 
 describe("requirement domain index", () => {
+  it("writes the current IT group for a 2.0 troop selection", async () => {
+    const workDir = join(tempHome, "it-group-index-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const remove = handlers.get("requirements:delete")!
+    const domain = { id: "current-group-id", type: "IT_GROUP", name: "当前技改组" }
+    const created = (await create(null, {
+      systemId: "100024",
+      domainSelection: { domain, epicRequirementCode: "IT992391-E27" },
+      title: "2.0技改专题索引",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as {
+      success: boolean
+      error?: string
+      requirement?: { reqId: string; requirementPath: string }
+    }
+    expect(created.success, created.error).toBe(true)
+    expect(
+      JSON.parse(readFileSync(join(created.requirement!.requirementPath, "index.json"), "utf-8"))
+    ).toEqual({
+      domain: { id: "current-group-id", type: "IT_GROUP" },
+      epicRequirementCode: "IT992391-E27"
+    })
+    await remove(null, created.requirement!.reqId)
+  })
   it("updates the workspace index when the system or topic changes", async () => {
     const workDir = join(tempHome, "domain-index-workspace")
     mkdirSync(workDir)

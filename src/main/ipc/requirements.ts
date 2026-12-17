@@ -156,7 +156,7 @@ type SaveRequirementFilesPayload = {
   prd?: RequirementPrdPayload
 }
 
-type RequirementDomainSelection = { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string }
+type RequirementDomainSelection = { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string }
 
 type CreateRequirementPayload = {
   domainSelection?: RequirementDomainSelection
@@ -1076,13 +1076,13 @@ async function syncRequirementDomainIndex(
     return
   }
   const { id, name, type } = selection.domain
-  if (!id?.trim() || !name?.trim() || type !== "DIGITAL_PRODUCT" || item.systemId !== id) {
+  if (!id?.trim() || !name?.trim() || !["DIGITAL_PRODUCT", "IT_GROUP"].includes(type) || (type === "DIGITAL_PRODUCT" && item.systemId !== id)) {
     throw new Error("选择的系统信息无效")
   }
   const epicRequirementCode = selection.epicRequirementCode?.trim()
   try {
     await fs.writeFile(indexPath, JSON.stringify({
-      domain: { id, type, name },
+      domain: type === "IT_GROUP" ? { id, type } : { id, type, name },
       ...(epicRequirementCode ? { epicRequirementCode } : {})
     }, null, 2) + "\n", { encoding: "utf-8", flag: item.domainIndexManaged ? "w" : "wx" })
   } catch (error) {

@@ -490,6 +490,7 @@ export function NewRequirementDialog({
                 disabled={saving}
               />
 
+              <h3 className="text-sm font-semibold text-foreground">添加需求草稿（核心）</h3>
               <div className="flex w-full rounded-lg border border-border bg-background-interactive p-1">
                 {[
                   { id: "file" as const, label: "文件", icon: FileText },

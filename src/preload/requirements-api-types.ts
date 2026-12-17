@@ -14,7 +14,7 @@ export interface RequirementsApi {
   list: () => Promise<RequirementRuntimeItem[]>
   create: (payload: {
     systemId: string
-    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string }
+    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string }
     title: string
     workDir: string
     allowedSkillNames?: string[]
@@ -68,7 +68,7 @@ export interface RequirementsApi {
     error?: string
   }>
   rename: (payload: { reqId: string; title: string }) => Promise<RequirementResult>
-  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string } }) => Promise<RequirementResult>
+  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string } }) => Promise<RequirementResult>
   saveDesignState: (payload: {
     reqId: string
     needDesign: "" | "0" | "1"

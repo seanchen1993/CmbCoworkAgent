@@ -113,7 +113,16 @@ function readSettings(storage: Storage): RequirementUserSettings {
       version: 1,
       selectedSystemId:
         typeof current.selectedSystemId === "string" ? current.selectedSystemId : null,
-      domainHistory: Array.isArray(current.domainHistory) ? current.domainHistory.filter((item): item is RequirementDomainSelection => !!item && typeof item === "object" && typeof item.domain?.id === "string" && typeof item.domain?.name === "string" && item.domain?.type === "DIGITAL_PRODUCT") : [],
+      domainHistory: Array.isArray(current.domainHistory)
+        ? current.domainHistory.filter(
+            (item): item is RequirementDomainSelection =>
+              !!item &&
+              typeof item === "object" &&
+              typeof item.domain?.id === "string" &&
+              typeof item.domain?.name === "string" &&
+              ["DIGITAL_PRODUCT", "IT_GROUP", "TROOP"].includes(item.domain?.type)
+          )
+        : [],
       selectedDeployUnit: (() => {
         const unit = current.selectedDeployUnit
         return unit &&

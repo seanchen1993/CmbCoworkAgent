@@ -500,7 +500,11 @@ export const leanstarRequirementsApi = {
   }
 }
 
-export type RequirementDomain = { id: string; type: "DIGITAL_PRODUCT"; name: string }
+export type RequirementDomain = {
+  id: string
+  type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"
+  name: string
+}
 export type RequirementDomainSelection = {
   domain: RequirementDomain
   epicRequirementCode?: string
@@ -526,6 +530,90 @@ export async function listRequirementDigitalProducts(): Promise<RequirementDomai
   return (result.body?.content ?? []).map(({ id, name }) => ({ id, name, type: "DIGITAL_PRODUCT" }))
 }
 
+async function loadRequirementItGroups(): Promise<{
+  groups: RequirementDomain[]
+  current?: RequirementDomain
+}> {
+  const userInfo = await window.api.models.getUserInfo()
+  if (import.meta.env.DEV) {
+    const groups: RequirementDomain[] = [
+      { id: "mock-namespace-001", type: "IT_GROUP", name: "示例开发组" },
+      { id: "mock-namespace-002", type: "IT_GROUP", name: "示例测试组" }
+    ]
+    return { groups, current: groups[userInfo?.originOrgId === "mock-org-002" ? 1 : 0] }
+  }
+  const tree = await leanstarRequirementsApi.getNamespaceTree(
+    userInfo?.sapId?.trim() || userInfo?.ystId?.trim() || ""
+  )
+  const groups: RequirementDomain[] = []
+  let current: RequirementDomain | undefined
+  const visit = (nodes: NamespaceTreeNode[]): void => {
+    for (const node of nodes) {
+      if (node.namespaceType === "IT_GROUP" && node.namespaceId && node.accessible !== false) {
+        const group: RequirementDomain = {
+          id: node.namespaceId,
+          type: "IT_GROUP",
+          name: node.pathName
+        }
+        groups.push(group)
+        if (userInfo?.originOrgId?.trim() && node.originOrgId === userInfo.originOrgId.trim())
+          current = group
+      }
+      visit(node.children ?? [])
+    }
+  }
+  visit(tree.namespaceTreeList ?? [])
+  return { groups, current }
+}
+
+export async function listRequirementItGroups(): Promise<RequirementDomain[]> {
+  const { groups, current } = await loadRequirementItGroups()
+  return current ? [current, ...groups.filter((group) => group.id !== current.id)] : groups
+}
+
+export async function getCurrentRequirementItGroup(): Promise<RequirementDomain> {
+  const { current } = await loadRequirementItGroups()
+  if (!current) throw new Error("当前用户机构没有对应的技改组")
+  return current
+}
+
+export async function listRequirement2gTroops(): Promise<RequirementDomain[]> {
+  if (import.meta.env.DEV)
+    return [
+      { id: "100024", type: "TROOP", name: "示例技术团队" },
+      { id: "100025", type: "TROOP", name: "示例研发团队" }
+    ]
+  const result = await request<{
+    returnCode?: string
+    errorMsg?: string
+    body?: Array<{ troopId: string; name: string }>
+  }>("https://leanstar-ai-gateway.paasuat.cmbchina.cn/api/requirement-2g/spaces")
+  if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取机构失败")
+  return (result.body ?? [])
+    .filter((item) => item.troopId)
+    .map((item) => ({ id: item.troopId, type: "TROOP", name: item.name || item.troopId }))
+}
+
+export async function listRequirement2gEpics(
+  troopId: string
+): Promise<Array<{ code: string; title: string }>> {
+  if (import.meta.env.DEV)
+    return [{ code: `IT${troopId}-E27`, title: "团体金融工作台2026云转型应用优化" }]
+  const result = await request<{ result?: Array<{ key: string; title: string }> }>(
+    "https://leanstar-ai-gateway.paasuat.cmbchina.cn/api/requirement-2g/requirement-planing/epics-in-paging-by-conditions?pageNum=1&pageSize=200",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        troopId,
+        condition: {
+          epicStatus: ["CREATED", "CHECKING", "CHECKED_SUCCESS", "CHECKED_FAILURE", "IN_OPERATION"]
+        }
+      })
+    }
+  )
+  return (result.result ?? []).map((item) => ({ code: item.key, title: item.title }))
+}
+
 export async function listRequirementEpics(
   domain: RequirementDomain
 ): Promise<Array<{ code: string; title: string }>> {
@@ -533,7 +621,9 @@ export async function listRequirementEpics(
     const mock: Record<string, Array<{ code: string; title: string }>> = {
       DP202212210012: [{ code: "E2604-0058", title: "市场W+优化2026" }],
       DP202212210013: [{ code: "E2604-0059", title: "客户服务体验提升" }],
-      DP202212210014: [{ code: "E2604-0060", title: "数字运营能力升级" }]
+      DP202212210014: [{ code: "E2604-0060", title: "数字运营能力升级" }],
+      "mock-namespace-001": [{ code: "IT2604-001", title: "示例开发组技改专题" }],
+      "mock-namespace-002": [{ code: "IT2604-002", title: "示例测试组技改专题" }]
     }
     return mock[domain.id] ?? []
   }

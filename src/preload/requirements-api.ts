@@ -7,7 +7,7 @@ export const requirementsApi = {
   list: (): Promise<RequirementRuntimeItem[]> => ipcRenderer.invoke("requirements:list"),
   create: (payload: {
     systemId: string
-    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string }
+    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string }
     title: string
     workDir: string
     source: {
@@ -88,7 +88,7 @@ export const requirementsApi = {
       requirement?: RequirementRuntimeItem
       error?: string
     }>,
-  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string } }) =>
+  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string } }) =>
     ipcRenderer.invoke("requirements:update-system", payload) as Promise<{
       success: boolean
       requirement?: RequirementRuntimeItem
