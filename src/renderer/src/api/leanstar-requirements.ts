@@ -587,7 +587,7 @@ export async function listRequirement2gTroops(): Promise<RequirementDomain[]> {
     returnCode?: string
     errorMsg?: string
     body?: Array<{ troopId: string; name: string }>
-  }>("https://leanstar-ai-gateway.paasuat.cmbchina.cn/api/requirement-2g/spaces")
+  }>("/api/requirement-2g/spaces")
   if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取机构失败")
   return (result.body ?? [])
     .filter((item) => item.troopId)
@@ -600,7 +600,7 @@ export async function listRequirement2gEpics(
   if (import.meta.env.DEV)
     return [{ code: `IT${troopId}-E27`, title: "团体金融工作台2026云转型应用优化" }]
   const result = await request<{ result?: Array<{ key: string; title: string }> }>(
-    "https://leanstar-ai-gateway.paasuat.cmbchina.cn/api/requirement-2g/requirement-planing/epics-in-paging-by-conditions?pageNum=1&pageSize=200",
+    "/api/requirement-2g/requirement-planing/epics-in-paging-by-conditions?pageNum=1&pageSize=200",
     {
       method: "POST",
       body: JSON.stringify({
