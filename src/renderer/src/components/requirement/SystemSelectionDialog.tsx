@@ -1,4 +1,4 @@
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { ArrowRight, Check } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
@@ -22,20 +22,22 @@ import { getRequirementSettings, updateRequirementSettings } from "@/lib/require
 import {
   listRequirementDigitalProducts,
   listRequirementEpics,
-  listRequirementItGroups,
   listRequirement2gTroops,
   listRequirement2gEpics,
   getCurrentRequirementItGroup,
+  leanstarRequirementsApi,
+  type KanbanTroopNode,
   type RequirementDomain,
   type RequirementDomainSelection
 } from "@/api/leanstar-requirements"
 import { useRequirementStore } from "./requirement-store"
+import { RequirementSpaceTreeSelect } from "./RequirementSpaceTreeSelect"
 
 export function SystemSelectionDialog({
   initialSystemId,
   onCancel,
   onConfirm,
-  title = "选择系统",
+  title = "选择机构",
   description = "选择需求空间专题，或手动输入系统名称。",
   confirmLabel = "确认并开始需求沟通"
 }: {
@@ -55,6 +57,7 @@ export function SystemSelectionDialog({
     persona === "design" ? "custom" : persona === "development" ? "it3" : "business"
   const [mode, setMode] = useState<"business" | "it3" | "it2" | "custom">(recommendedMode)
   const [domains, setDomains] = useState<RequirementDomain[]>([])
+  const [organizationTree, setOrganizationTree] = useState<KanbanTroopNode[]>([])
   const [domain, setDomain] = useState<RequirementDomain | null>(null)
   const [epics, setEpics] = useState<Array<{ code: string; title: string }>>([])
   const [epicCode, setEpicCode] = useState("")
@@ -79,6 +82,30 @@ export function SystemSelectionDialog({
   const upsertDomainSystem = useRequirementStore((state) => state.upsertDomainSystem)
   const systemList = useRequirementStore((state) => state.systemList)
   const customHistory = systemList.filter((system) => system.category === "自定义")
+  const organizationLeaves = organizationTree.flatMap(function leaves(node): KanbanTroopNode[] {
+    const children = node.subOrganizationWithSpaces ?? []
+    return children.length ? children.flatMap(leaves) : node.deptCode ? [node] : []
+  })
+  useEffect(() => {
+    if (mode !== "it3") return
+    const requestId = ++domainsRequestId.current
+    setDomainLoading(true)
+    setDomainError("")
+    void window.api.models.getUserInfo().then((user) => leanstarRequirementsApi.getKanbanTroops(user?.sapId || user?.ystId || ""))
+      .then((tree) => {
+        if (domainsRequestId.current !== requestId) return
+        setOrganizationTree(tree.kanbanUserOrgList ?? [])
+        setDomainsLoaded(true)
+      })
+      .catch((error) => {
+        if (domainsRequestId.current === requestId)
+          setDomainError(error instanceof Error ? error.message : "获取机构失败")
+      })
+      .finally(() => {
+        if (domainsRequestId.current === requestId) setDomainLoading(false)
+      })
+    return () => { ++domainsRequestId.current }
+  }, [mode])
   const selectDomain = (next: RequirementDomain | null): void => {
     setDomain(next)
     setEpicCode("")
@@ -175,8 +202,10 @@ export function SystemSelectionDialog({
                     setEpics([])
                     setEpicCode("")
                     setDomains([])
+                    setOrganizationTree([])
                     setDomainsLoaded(false)
                     setDomainLoading(false)
+                    setDomainError("")
                   }}
                   className={cn(
                     "relative shrink-0 whitespace-nowrap border-b-2 px-1 pb-3 pt-1 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -241,8 +270,20 @@ export function SystemSelectionDialog({
                 <div role="separator" className="border-t border-border" />
               )}
               <div>
-                <label className="mb-2 block text-sm font-semibold">选择机构或系统和专题</label>
-                <Select
+                <label className="mb-2 block text-sm font-semibold">选择机构</label>
+                {mode === "it3" ? (
+                  <RequirementSpaceTreeSelect
+                    fullWidth
+                    namespaces={organizationLeaves}
+                    organizationTree={organizationTree}
+                    selectedOrgId={domain?.id ?? ""}
+                    loading={domainLoading}
+                    onSelect={(id) => {
+                      const selected = organizationLeaves.find((node) => node.deptCode === id)
+                      if (selected) selectDomain({ id, name: selected.pathName || selected.name, type: "IT_GROUP" })
+                    }}
+                  />
+                ) : <Select
                   value={domain?.id ?? ""}
                   onOpenChange={(open) => {
                     if (!open || domainsLoaded || domainsRequestInFlight.current) return
@@ -253,9 +294,7 @@ export function SystemSelectionDialog({
                     void (
                       mode === "business"
                         ? listRequirementDigitalProducts()
-                        : mode === "it3"
-                          ? listRequirementItGroups()
-                          : listRequirement2gTroops()
+                        : listRequirement2gTroops()
                     )
                       .then((items) => {
                         if (domainsRequestId.current !== requestId) return
@@ -296,7 +335,7 @@ export function SystemSelectionDialog({
                       </div>
                     )}
                   </SelectContent>
-                </Select>
+                </Select>}
                 {domainsLoaded && domains.length === 0 && !domainError && (
                   <p role="status" className="mt-2 text-sm text-muted-foreground">
                     暂无可选择的机构或系统，请联系负责人为你新增相关权限。

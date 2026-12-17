@@ -309,7 +309,6 @@ export function RequirementEntryView({
     source: "file" | "link"
     target: "design" | "development"
   } | null>(null)
-  const selectedSystemId = useRequirementStore((state) => state.selectedSystemId)
   const setSelectedSystemId = useRequirementStore((state) => state.setSelectedSystemId)
   const setSystemList = useRequirementStore((state) => state.setSystemList)
   const draftSystem = useRequirementStore(() => getSelectedRequirementSystem(draftSystemId))
@@ -345,10 +344,12 @@ export function RequirementEntryView({
       systemsPromise
     ])
     // 逐项容错：某条数据异常时跳过，避免整列加载失败
+    const domainHistory = getRequirementSettings().domainHistory ?? []
     const validRequirements = Array.isArray(persistedRequirements)
       ? persistedRequirements.flatMap((item) => {
           try {
-            return [fromPersistedRequirement(item, getRequirementSystemName(item.systemId))]
+            const savedDomain = domainHistory.find((entry) => entry.domain.id === item.systemId)
+            return [fromPersistedRequirement(item, savedDomain?.domain.type === "IT_GROUP" && savedDomain.epicRequirementTitle ? savedDomain.epicRequirementTitle : getRequirementSystemName(item.systemId))]
           } catch (error) {
             console.error("解析需求项失败，已跳过", item?.reqId, error)
             return []
@@ -581,18 +582,9 @@ export function RequirementEntryView({
 
   const startNewRequirement = (source: UploadSource = "file"): void => {
     setNewRequirementSource(source)
-    const selected = getSelectedRequirementSystem(selectedSystemId)
-    const domainSelection =
-      selected?.category === "数字产品"
-        ? getRequirementSettings().domainHistory?.find((item) => item.domain.id === selected.id)
-        : undefined
-    setDraftDomainSelection(domainSelection)
-    if (selected && (selected.category !== "数字产品" || domainSelection)) {
-      setDraftSystemId(selected.id)
-      setRequirementDialogOpen(true)
-      return
-    }
+    setDraftDomainSelection(undefined)
     setDraftSystemId(null)
+    setRequirementDialogOpen(false)
     setSystemDialogOpen(true)
   }
 

@@ -537,8 +537,8 @@ async function loadRequirementItGroups(): Promise<{
   const userInfo = await window.api.models.getUserInfo()
   if (import.meta.env.DEV) {
     const groups: RequirementDomain[] = [
-      { id: "mock-namespace-001", type: "IT_GROUP", name: "示例开发组" },
-      { id: "mock-namespace-002", type: "IT_GROUP", name: "示例测试组" }
+      { id: "mock-org-001", type: "IT_GROUP", name: "甲一组" },
+      { id: "mock-org-002", type: "IT_GROUP", name: "甲二组" }
     ]
     return { groups, current: groups[userInfo?.originOrgId === "mock-org-002" ? 1 : 0] }
   }
@@ -551,12 +551,12 @@ async function loadRequirementItGroups(): Promise<{
     for (const node of nodes) {
       if (node.namespaceType === "IT_GROUP" && node.namespaceId && node.accessible !== false) {
         const group: RequirementDomain = {
-          id: node.namespaceId,
+          id: String(node.originOrgId || node.namespaceId),
           type: "IT_GROUP",
           name: node.pathName
         }
         groups.push(group)
-        if (userInfo?.originOrgId?.trim() && node.originOrgId === userInfo.originOrgId.trim())
+        if (userInfo?.originOrgId?.trim() && String(node.originOrgId) === userInfo.originOrgId.trim())
           current = group
       }
       visit(node.children ?? [])
@@ -622,8 +622,8 @@ export async function listRequirementEpics(
       DP202212210012: [{ code: "E2604-0058", title: "市场W+优化2026" }],
       DP202212210013: [{ code: "E2604-0059", title: "客户服务体验提升" }],
       DP202212210014: [{ code: "E2604-0060", title: "数字运营能力升级" }],
-      "mock-namespace-001": [{ code: "IT2604-001", title: "示例开发组技改专题" }],
-      "mock-namespace-002": [{ code: "IT2604-002", title: "示例测试组技改专题" }]
+      "mock-org-001": [{ code: "IT2604-001", title: "示例开发组技改专题" }],
+      "mock-org-002": [{ code: "IT2604-002", title: "示例测试组技改专题" }]
     }
     return mock[domain.id] ?? []
   }

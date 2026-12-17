@@ -1076,7 +1076,7 @@ async function syncRequirementDomainIndex(
     return
   }
   const { id, name, type } = selection.domain
-  if (!id?.trim() || !name?.trim() || !["DIGITAL_PRODUCT", "IT_GROUP"].includes(type) || (type === "DIGITAL_PRODUCT" && item.systemId !== id)) {
+  if (!String(id ?? "").trim() || !String(name ?? "").trim() || !["DIGITAL_PRODUCT", "IT_GROUP"].includes(type) || (type === "DIGITAL_PRODUCT" && item.systemId !== String(id))) {
     throw new Error("选择的系统信息无效")
   }
   const epicRequirementCode = selection.epicRequirementCode?.trim()
