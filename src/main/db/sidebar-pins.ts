@@ -18,6 +18,9 @@ export function initializeSidebar(db: NativeSqliteAdapter) {
       position INTEGER NOT NULL, PRIMARY KEY(scope, thread_id)
     );
     CREATE INDEX IF NOT EXISTS idx_sidebar_pins_thread ON sidebar_pins(thread_id);
+    CREATE TABLE IF NOT EXISTS sidebar_last_chat (
+      scope TEXT PRIMARY KEY, thread_id TEXT NOT NULL, token TEXT, created_at INTEGER NOT NULL
+    );
   `)
 }
 
@@ -29,6 +32,31 @@ export function forgetThreadPins(db: NativeSqliteAdapter, id: string) {
     [id]
   )
   db.run("DELETE FROM sidebar_pins WHERE thread_id=?", [id])
+  db.run("DELETE FROM sidebar_last_chat WHERE thread_id=?", [id])
+}
+
+// Selection is local to this account and independent of the pin/sort revision.
+export function readLastChat(db: NativeSqliteAdapter, scope: string): SidebarIdentity | undefined {
+  const row = db.exec("SELECT thread_id, token, created_at FROM sidebar_last_chat WHERE scope=?", [
+    scope
+  ])[0]?.values[0]
+  if (!row) return
+  const [id, token, createdAt] = row
+  if (
+    typeof id !== "string" ||
+    (token !== null && typeof token !== "string") ||
+    typeof createdAt !== "number" ||
+    !Number.isSafeInteger(createdAt)
+  )
+    return
+  return { id, incarnation: { token, legacyCreatedAt: createdAt } }
+}
+
+export function saveLastChat(db: NativeSqliteAdapter, scope: string, target: SidebarIdentity) {
+  db.run(
+    "INSERT OR REPLACE INTO sidebar_last_chat(scope,thread_id,token,created_at) VALUES (?,?,?,?)",
+    [scope, target.id, target.incarnation.token, target.incarnation.legacyCreatedAt]
+  )
 }
 
 export interface PinState {

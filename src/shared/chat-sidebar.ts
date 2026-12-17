@@ -16,6 +16,22 @@ export interface SidebarIdentity {
   id: string
   incarnation: ThreadIncarnationSnapshot
 }
+
+export function sidebarIdentity(thread: {
+  thread_id: string
+  created_at: Date
+  metadata?: Record<string, unknown>
+}): SidebarIdentity {
+  const token = thread.metadata?.cmb_thread_incarnation
+  return {
+    id: thread.thread_id,
+    incarnation: {
+      token: typeof token === "string" ? token : null,
+      legacyCreatedAt: +new Date(thread.created_at)
+    }
+  }
+}
+
 export interface SidebarGuard extends SidebarIdentity {
   session: string
   workspace: string | null
@@ -27,6 +43,7 @@ export interface SidebarPreferences {
   session: string
   temporary: boolean
   unavailable?: boolean
+  lastChat?: SidebarIdentity
   revision: number
   sort: SidebarSort
   pins: SidebarIdentity[]

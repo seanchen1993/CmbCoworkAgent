@@ -1,4 +1,5 @@
-import { SIDEBAR_EXACT_FIELDS } from "../../../shared/chat-sidebar"
+import { compareCursors, isSidebarChat, SIDEBAR_EXACT_FIELDS, type SidebarCursor } from "../../../shared/chat-sidebar"
+import { matchesPin, sidebarIdentity } from "./chat-sidebar-directory"
 import { invalidateSidebarRow } from "./chat-sidebar-events"
 import type { SidebarGuard } from "../../../shared/chat-sidebar"
 import type { ChatProject, ChatProjectChange } from "../../../shared/chat-project"
@@ -1009,6 +1010,7 @@ interface ThreadCreationOptions extends ThreadNavigationOptions {
 }
 
 interface ThreadDirectoryLoadOptions {
+  waitForLatest?: boolean
   selectInitialThread?: boolean
   canSelectInitialThread?: () => boolean
 }
@@ -1274,6 +1276,7 @@ interface AppState {
   threads: Thread[]
   sideThreads: ReadonlyMap<string, Thread>
   currentThreadId: string | null
+  chatSelectionRevision: number
   threadDirectoryHasMore: boolean
   threadDirectoryLoadingMore: boolean
 
@@ -1386,7 +1389,10 @@ interface AppState {
   ) => Promise<Thread>
   forkThread: (params: ThreadForkParams, options?: ThreadNavigationOptions) => Promise<Thread>
   listForkableCheckpoints: (threadId: string, guard?: SidebarGuard) => Promise<ForkableCheckpoint[]>
-  selectThread: (threadId: string, options?: ThreadNavigationOptions) => Promise<void>
+  selectThread: (
+    threadId: string,
+    options?: ThreadNavigationOptions & { remember?: boolean }
+  ) => Promise<void>
   deleteThread: (
     threadId: string,
     options?: ThreadDeleteOptions & { deferDirectoryUpdate?: boolean }
@@ -1524,6 +1530,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   threads: [],
   sideThreads: new Map(),
   currentThreadId: null,
+  chatSelectionRevision: 0,
   threadDirectoryHasMore: false,
   threadDirectoryLoadingMore: false,
   models: [],
@@ -1631,6 +1638,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     })()
     threadDirectoryLatestLoadPromise = loadPromise
 
+    if (options?.waitForLatest && !bootstrap) return waitForAppliedThreadDirectoryLoad(loadPromise)
     return bootstrap
       ? waitForAppliedThreadDirectoryLoad(loadPromise).finally(() => {
           if (threadDirectoryBootstrapSelection === bootstrap) threadDirectoryBootstrapSelection = null
@@ -1750,6 +1758,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...state.threads.filter((item) => item.thread_id !== thread.thread_id)
       ]),
       currentThreadId: thread.thread_id,
+      chatSelectionRevision: state.chatSelectionRevision + 1,
       ...(options?.preserveView
         ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
@@ -1784,6 +1793,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...state.threads.filter((item) => item.thread_id !== thread.thread_id)
       ]),
       currentThreadId: thread.thread_id,
+      chatSelectionRevision: state.chatSelectionRevision + 1,
       ...(options?.preserveView
         ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
@@ -1809,7 +1819,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     return window.api.threads.listForkableCheckpoints(threadId, guard)
   },
 
-  selectThread: async (threadId: string, options?: ThreadNavigationOptions) => {
+  selectThread: async (threadId, options) => {
     if (options?.preserveView) {
       set((state) => ({
         currentThreadId: threadId,
@@ -1820,6 +1830,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const tabs = get().workflowInspectorTabs
     set({
       currentThreadId: threadId,
+      ...(options?.remember === false
+        ? {}
+        : { chatSelectionRevision: get().chatSelectionRevision + 1 }),
       showKanbanView: false,
       showDesignView: false,
       showHarnessBoardView: false,
@@ -3321,12 +3334,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const { mainView, previousThreadId, currentThreadId, threads } = get()
-    // Preserve the active chat when already on thread or returning from Bots
-    // (Bots leaves the active chat selected while its workspace is open).
+    // Markets, scheduled tasks and Bots keep the active chat while open.
     const restored =
       mainView === "thread"
         ? (currentThreadId ?? previousThreadId)
-        : (previousThreadId ?? (mainView === "bots" ? currentThreadId : null))
+        : (previousThreadId ?? currentThreadId)
     const chatThreadId = resolveChatThreadId(threads, restored)
     set({
       mainView: "thread",
@@ -3425,6 +3437,119 @@ function isUnselectedWorkbench(state: AppState): boolean {
   return state.mainView === "thread" && !state.currentThreadId && !state.showCustomizeView
 }
 
+/** Track the workbench even if its sidebar is collapsed. Never persist a Bot or project route. */
+export function observeLastChat() {
+  const api = window.api.threads
+  if (!api.sidebarEnabled) return
+  let sequence = 0
+  let awaitingSummary: string | undefined
+  return useAppStore.subscribe((state, previous) => {
+    const id = state.currentThreadId
+    // Returning from another view can change currentThreadId without choosing a chat.
+    const selected = state.chatSelectionRevision !== previous.chatSelectionRevision
+    if (
+      !id ||
+      state.mainView !== "thread" ||
+      state.showCustomizeView ||
+      state.accountRevision !== previous.accountRevision
+    ) {
+      awaitingSummary = undefined
+      return
+    }
+    if (!selected && (awaitingSummary !== id || state.threads === previous.threads)) return
+    const row = selectThreadSummary(state, id)
+    awaitingSummary = row ? undefined : id
+    if (!row || !isSidebarChat(id, row.metadata ?? {}) || isThreadDeletionPending(id)) return
+    const request = ++sequence
+    const { accountRevision } = state
+    const target = sidebarIdentity(row)
+    void api
+      .sidebarPreferences()
+      .then((prefs) => {
+        if (
+          request !== sequence ||
+          prefs.temporary ||
+          prefs.unavailable ||
+          isThreadDeletionPending(id) ||
+          accountRevision !== useAppStore.getState().accountRevision
+        )
+          return
+        return api.rememberSidebarChat(target, prefs.session)
+      })
+      .catch(() => console.warn("无法保存上次会话位置"))
+  })
+}
+
+async function startupRead<T>(read: Promise<T>, deadline: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      read,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("会话恢复超时")),
+          Math.max(0, deadline - Date.now())
+        )
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** A failed lookup can show a fallback but must not replace the saved identity. */
+async function restoreStartupChat(canSelect: () => boolean) {
+  const api = window.api.threads
+  const deadline = Date.now() + 3000
+  const prefs = await startupRead(api.sidebarPreferences(true), deadline)
+  if (!canSelect()) return
+  const { lastChat, sort, session } = prefs
+  let provisional = Boolean(prefs.unavailable)
+  if (lastChat) {
+    // Reserve part of the startup budget for the sorted fallback.
+    const page = await startupRead(
+      api.sidebarPage({ sort, ids: [lastChat.id] }, session),
+      deadline - 1500
+    ).catch(() => null)
+    if (!canSelect()) return
+    const row = page?.threads.find((thread) => matchesPin(thread, lastChat))
+    if (row && admitSidebarThread(row)) {
+      if (canSelect()) await useAppStore.getState().selectThread(row.thread_id)
+      return
+    }
+    provisional ||= !page || Boolean(page.sidebar?.skipped) || Boolean(row)
+  }
+
+  // A physical page can contain only filtered project/Bot rows.
+  let before: SidebarCursor | undefined
+  while (canSelect() && Date.now() < deadline) {
+    const page = await startupRead(api.sidebarPage({ sort, before }, session), deadline)
+    if (!canSelect()) return
+    provisional ||= Boolean(page.sidebar?.skipped)
+    for (const thread of page.threads) {
+      if (!admitSidebarThread(thread)) {
+        provisional = true
+        continue
+      }
+      if (!canSelect()) return
+      await useAppStore.getState().selectThread(thread.thread_id, {
+        remember: !prefs.temporary && !provisional
+      })
+      return
+    }
+    if (!page.hasMore) {
+      if (!provisional && canSelect()) {
+        await useAppStore.getState().createThread(undefined, { selectIf: canSelect })
+      }
+      return
+    }
+    const cursor = page.sidebar?.cursor
+    if (!cursor || (before && compareCursors(cursor, before) <= 0))
+      throw new Error("无效的会话分页游标")
+    before = cursor
+  }
+}
+
 /** A launch preference is only a fallback for an untouched route. */
 export async function initializeStartupWorkspace(isCurrent: () => boolean): Promise<void> {
   if (!isCurrent()) return
@@ -3432,7 +3557,12 @@ export async function initializeStartupWorkspace(isCurrent: () => boolean): Prom
   const unsubscribe = useAppStore.subscribe((state) => {
     if (!isUnselectedWorkbench(state)) untouched = false
   })
-  const canSelect = () => isCurrent() && untouched && !useChatSourceNavigation.getState().target
+  const account = useAppStore.getState().accountRevision
+  const canSelect = () =>
+    isCurrent() &&
+    untouched &&
+    account === useAppStore.getState().accountRevision &&
+    !useChatSourceNavigation.getState().target
   try {
     let view: StartupView = DEFAULT_STARTUP_VIEW
     const navigation = window.performance?.getEntriesByType("navigation")[0] as
@@ -3448,6 +3578,16 @@ export async function initializeStartupWorkspace(isCurrent: () => boolean): Prom
     if (!isCurrent()) return
     const state = useAppStore.getState()
     if (view === "bots" && canSelect()) state.setMainView("bots")
+    if (window.api.threads.sidebarEnabled) {
+      await state.loadThreads({ waitForLatest: true })
+      if (canSelect()) {
+        await restoreStartupChat(canSelect).catch(() => {
+          // The public page has a different order and may not even contain the target.
+          console.warn("未能恢复上次会话，保留原有位置")
+        })
+      }
+      return
+    }
     await state.loadThreads({ selectInitialThread: true, canSelectInitialThread: canSelect })
     if (canSelect() && useAppStore.getState().threads.length === 0) {
       await state.createThread(undefined, { selectIf: canSelect })

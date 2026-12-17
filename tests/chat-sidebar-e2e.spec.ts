@@ -105,6 +105,9 @@ async function main(): Promise<void> {
         await window.api.uiGuides.acknowledge(guide)
       }
     })
+    const older = await page.evaluate(
+      async () => (await window.api.threads.create({ title: "未置顶的旧会话" })).thread_id
+    )
     const first = await page.evaluate(async () => {
       const api = window.api.threads
       const a = await api.create({ title: "联调计划" })
@@ -156,9 +159,16 @@ async function main(): Promise<void> {
       .or(page.getByText("最近更新", { exact: true }))
       .first()
       .waitFor()
+    await row(older).click()
+    await page.waitForFunction(
+      async (id) => (await window.api.threads.sidebarPreferences(true)).lastChat?.id === id,
+      older
+    )
     await page.reload()
     await pinned.locator(`[data-sidebar-thread-id="${first[1]}"]`).waitFor()
     assert.deepEqual(await pinnedIds(), first)
+    await page.locator(`[data-sidebar-thread-id="${older}"][aria-current=true]:visible`).waitFor()
+    pass("reload restores the selected older chat")
     assert.equal(
       (await page.evaluate(() => window.api.threads.sidebarPreferences())).sort,
       "updated"
