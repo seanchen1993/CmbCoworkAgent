@@ -51,7 +51,7 @@ function data(): AwardDetailData {
     id: key,
     name: key,
     plugin: "工具",
-    creatorId: "123456",
+    creatorId: id,
     creator: "张三",
     room,
     group,
@@ -211,11 +211,11 @@ describe("award reporting", () => {
     ).toEqual({ samples: 3, points: 400, bugs: 7, density: 0.5, stSamples: 2, stDays: 2 })
     expect(awardEfficiency([]).points).toBeNull()
   })
-  it("同一员工的历史账号合并，保留全部别名并按行数重新计算采纳率", async () => {
+  it("同一员工号清除前后空格后仍正确汇总代码和 Excel 采纳率", async () => {
     const d = data()
     const old = {
       ...d.users[0],
-      sapId: " 123456 ",
+      sapId: " 80123456 ",
       ystId: "old-login",
       userName: "",
       callCount: 5,
@@ -230,11 +230,6 @@ describe("award reporting", () => {
       })
     }
     d.users.unshift(old)
-    d.projects[0].creatorId = "old-login"
-    d.activity[0].user = "old-login"
-    d.chats[0].user = "old-login"
-    d.skillUsers[0].user = "old-login"
-    d.bots[0].sapId = "123456"
     const report = assembleAwardReport(d)
     expect(report.people).toHaveLength(1)
     expect(report.people[0]).toMatchObject({
@@ -261,7 +256,7 @@ describe("award reporting", () => {
     expect(report.plugins[0].userCount).toBe(1)
     expect(report.lean[0].creatorIds).toEqual([id])
     expect(report.teams.every((t) => t.activity.skillUsers === 1)).toBe(true)
-    expect(old.sapId).toBe(" 123456 ")
+    expect(old.sapId).toBe(" 80123456 ")
     const display: AwardDisplay = { ...report, skills: [], plugins: [], teams: [] }
     const tables = buildAwardTables(display, {})
     const sheets = awardSheets(display, tables, range, [])
@@ -271,17 +266,17 @@ describe("award reporting", () => {
     ])
   })
 
-  it("工号占位符不能把多个用户合成一人，缺工号时按账号回退", () => {
+  it("不按 ystId 归人，不将六位工号自动补成其他员工的八位工号", () => {
     const d = data()
     d.users.push(
       { ...d.users[0], sapId: "[trace budget exhausted]", ystId: "other-1" },
       { ...d.users[0], sapId: "[trace budget exhausted]", ystId: "other-2" },
-      { ...d.users[0], sapId: "", ystId: id }
+      { ...d.users[0], sapId: "", ystId: id },
+      { ...d.users[0], sapId: "123456", ystId: id }
     )
     const report = assembleAwardReport(d)
-    expect(report.people).toHaveLength(3)
-    expect(report.people.find((p) => p.sapId === id)?.callCount).toBe(30)
-    expect(report.people.map((p) => p.sapId || p.ystId).sort()).toEqual([id, "other-1", "other-2"])
+    expect(report.people.map((p) => p.sapId).sort()).toEqual(["123456", id])
+    expect(report.people.find((p) => p.sapId === id)?.callCount).toBe(15)
   })
 
   it("keeps groups in separate rooms independent, retaining ambiguous names only for their teams", () => {

@@ -1,13 +1,14 @@
 import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
-import { assembleAwardReport } from "./dashboard-awards-details"
-import { awardAccountId, combineAwardAccounts, type AwardAccount } from "./dashboard-awards-users"
+import type { AwardUser } from "../../shared/dashboard-awards"
+import { awardAccountId, invalidAwardSapIds } from "./dashboard-awards-users"
+import { aggregate, matches, type Doc } from "./es-aggregation-test-fixture"
 import * as helpers from "./dashboard-awards-skill"
 import { buildSkillUsageMatchFilter } from "./dashboard-skill-usage"
 import { normalizeSkillQueryName } from "../utils/skill-identifiers"
 import { isMissingOrgValue } from "./dashboard-org-fields"
-import { makeDashboardCodeStats } from "./dashboard-code-stats"
+import { makeDashboardCodeStats, normalizeCodeStatsFromContainer } from "./dashboard-code-stats"
 
 type Row = Record<string, unknown>
 function record(value: unknown): Row {
@@ -21,7 +22,7 @@ interface AwardFetchers {
   fetchSkillUsageSummary: (range: unknown, granularity: string, names: string[]) => Promise<unknown>
   fetchSkillUserStats: (range: unknown, granularity: string, name: string) => Promise<unknown>
   fetchAwardSkillContributions: (range: unknown, names: string[]) => Promise<AwardRow[]>
-  fetchAwardUserApplications: (range: unknown, scope?: Row[]) => Promise<AwardAccount[]>
+  fetchAwardUserApplications: (range: unknown, scope?: Row[]) => Promise<AwardUser[]>
   fetchAwardTeamBenchmark: (range: unknown) => Promise<AwardRow[]>
   fetchAwardTeamSkillCoverage: (
     range: unknown,
@@ -40,6 +41,8 @@ function sourceBetween(start: string, end: string): string {
 }
 // Execute the actual fetchers with fixture ES responses, without loading Electron or starting the app.
 const usageSource = [
+  sourceBetween("function buildNonEmptySapIdFilter(", "function buildUserListSearchFilter("),
+  sourceBetween("function timeRangeFilter(", "function escapeWildcard("),
   sourceBetween("function buildSkillUsageWildcardFilter(", "const SKILL_EVAL_STATS_PAGE_SIZE"),
   sourceBetween("async function fetchSkillUsageSummary(", "async function fetchSkillEvalSummary("),
   sourceBetween("async function fetchSkillUserStats(", "async function fetchUserProfilesBySapIds(")
@@ -51,7 +54,7 @@ function fetchers(esQuery: (index: string, body: Row) => Promise<unknown>): Awar
   const deps = {
     ...helpers,
     awardAccountId,
-    combineAwardAccounts,
+    invalidAwardSapIds,
     buildSkillUsageMatchFilter,
     esQuery,
     getEsIndex: (index: string) => index,
@@ -59,18 +62,27 @@ function fetchers(esQuery: (index: string, body: Row) => Promise<unknown>): Awar
     requireDashboardAccess: () => {},
     buildNonEmptyYstIdFilter: () => ({ exists: { field: "ystId" } }),
     buildEmptyYstIdFilter: () => ({ term: { ystId: "" } }),
-    timeRangeFilter: (field: string, value: unknown) => ({ range: { [field]: value } }),
     buildNonEmptyOrgLevelFilter: (field: string) => ({ exists: { field } }),
-    buildProjectModeCodeAggs: () => ({
-      codeGenFilters: [{ term: { eventName: "code_gen" } }],
-      codeAdoptFilters: [{ term: { eventName: "code_adoption" } }],
-      perBucketAggs: { code_gen: { filter: { term: { eventName: "code_gen" } } } }
+    buildProjectModeCodeAggs: (_: unknown, dates: typeof range, scope: Row[] = []) => ({
+      codeGenFilters: [
+        { term: { eventName: "code_gen" } },
+        { range: { eventTime: { gte: dates.from, lte: dates.to } } },
+        ...scope
+      ],
+      codeAdoptFilters: [{ term: { eventName: "code_adoption" } }, ...scope],
+      perBucketAggs: {
+        code_gen: {
+          filter: { term: { eventName: "code_gen" } },
+          aggs: { generated_lines: { sum: { field: "properties.lineCount" } } }
+        }
+      }
     }),
     asRecord: (value: unknown) => (value && typeof value === "object" ? value : {}),
     asString: (value: unknown) => (typeof value === "string" ? value : ""),
     asNumber: (value: unknown, fallback = 0) => (typeof value === "number" ? value : fallback),
     readOrgText: (value: unknown) => String(value || ""),
-    normalizeCodeStatsFromContainer: (value: Row) => value.codeStats,
+    normalizeCodeStatsFromContainer: (value: Row) =>
+      value.codeStats ?? normalizeCodeStatsFromContainer(value),
     normalizeSkillQueryName,
     isMissingOrgValue
   }
@@ -111,6 +123,7 @@ describe("award fetcher integration", () => {
   it("agrees with marketplace counts for nonstandard versions and overlapping aliases", async () => {
     const traces = Array.from({ length: 117 }, (_, i) => ({
       ystId: `user${i % 20}`,
+      sapId: `employee${i % 10}`,
       usedSkills:
         i === 0
           ? ["requirement"]
@@ -139,12 +152,13 @@ describe("award fetcher integration", () => {
               })
           )
           const users = new Set(matches.map((trace) => trace.ystId)).size
+          const employees = new Set(matches.map((trace) => trace.sapId)).size
           return [
             key,
             {
               doc_count: matches.length,
               unique_users: { count: { value: users } },
-              real_users: { users: { value: users } }
+              real_users: { users: { value: employees } }
             }
           ]
         })
@@ -161,9 +175,16 @@ describe("award fetcher integration", () => {
     })
     const awards = await api.fetchAwardSkillContributions(range, names)
     expect(awards).toHaveLength(1)
-    expect(awards[0]).toMatchObject({ skillKey: "requirement", callCount: 117, userCount: 20 })
+    expect(awards[0]).toMatchObject({ skillKey: "requirement", callCount: 117, userCount: 10 })
     const marketBody = bodies[0]
     const awardTraceBody = bodies[1]
+    expect(awardTraceBody.aggs).toMatchObject({
+      by_skill: {
+        aggs: {
+          real_users: { aggs: { users: { cardinality: { field: "sapId" } } } }
+        }
+      }
+    })
     expect(awardTraceBody.query).toEqual(marketBody.query)
     expect(record(record(awardTraceBody.aggs).by_skill).filters).toEqual(
       record(record(marketBody.aggs).by_skill).filters
@@ -272,120 +293,107 @@ describe("award fetcher integration", () => {
     const rows = await fetchers(pagedQuery(fixtures)).fetchAwardUserApplications(range)
     expect(rows).toHaveLength(2101)
     expect(rows.at(-1)).toMatchObject({
-      ystId: user(2100),
+      sapId: user(2100),
       callCount: 1,
       skillCount: 2,
       codeStats: { generatedLines: 2101 }
     })
   })
 
-  it("同一工号跨账号去重 Skill、分页会话和项目，并保留只上报代码的账号", async () => {
-    const profile = (sapId: string) => ({
-      hits: { hits: [{ _source: { sapId, userName: "同名", upperOrgLv1: "甲室" } }] }
+  it("按 sapId 对齐日周查询，不依赖 ystId，不补查会话，保留纯代码用户", async () => {
+    const common = { userName: "同名", upperOrgLv1: "甲室", upperOrgLv0: "一组", sapId: "80123456" }
+    const monday = "2026-12-14T11:00:00+08:00"
+    const thursday = "2026-12-17T11:00:00+08:00"
+    const trace = [
+      {
+        ...common,
+        ystId: "old",
+        startedAt: monday,
+        threadId: "shared",
+        usedSkills: "review-v1.0.0"
+      },
+      {
+        ...common,
+        ystId: "new",
+        startedAt: thursday,
+        threadId: "shared",
+        usedSkills: "review-v2.0.0"
+      },
+      { ...common, startedAt: thursday, threadId: "second", usedSkills: "writer" },
+      { ...common, ystId: "new", sapId: "80222222", startedAt: thursday },
+      { ...common, ystId: "old", sapId: "", startedAt: thursday },
+      { ...common, ystId: "other", sapId: "[trace budget exhausted]", startedAt: thursday },
+      { ...common, upperOrgLv1: "乙室", startedAt: monday }
+    ]
+    const generated = { ...common, eventName: "code_gen", properties: { lineCount: 100 } }
+    const event = [
+      { ...generated, eventTime: monday, ystId: "code-old" },
+      { ...generated, eventTime: thursday },
+      { ...generated, eventTime: thursday, sapId: "80333333" },
+      { ...generated, eventTime: thursday, sapId: "", ystId: "old" }
+    ]
+    const requests: Doc[] = []
+    const api = fetchers(async (index, body: Doc) => {
+      requests.push(body)
+      const docs = (index === "trace" ? trace : event).filter((doc) => matches(doc, body.query))
+      return { aggregations: aggregate(docs, body.aggs) }
     })
-    const codeStats = makeDashboardCodeStats({
-      generatedLines: 100,
-      deletedLines: 0,
-      measuredGeneratedLines: 50,
-      effectiveGeneratedLines: 40,
-      adoptedLines: 30,
-      pushedEffectiveGeneratedLines: 30,
-      pushedAdoptedLines: 20
+    const scope = [{ term: { upperOrgLv1: "甲室" } }]
+    const to = "2026-12-17T14:00:00+08:00"
+    const daily = await api.fetchAwardUserApplications(
+      { from: "2026-12-17T00:00:00+08:00", to },
+      scope
+    )
+    const weekly = await api.fetchAwardUserApplications(
+      { from: "2026-12-14T00:00:00+08:00", to },
+      scope
+    )
+    expect(daily[0]).toMatchObject({
+      sapId: common.sapId,
+      callCount: 2,
+      codeStats: { generatedLines: 100 }
     })
-    const fixture = pagedQuery({
-      "trace:user": [
-        {
-          key: { user: "old" },
-          doc_count: 400,
-          thread_count: { value: 1300 },
-          skill_usage_total: { value: 3 },
-          latest_user_info: profile("123456")
-        },
-        {
-          key: { user: "new" },
-          doc_count: 600,
-          thread_count: { value: 1300 },
-          skill_usage_total: { value: 2 },
-          latest_user_info: profile("")
-        },
-        {
-          key: { user: "other" },
-          doc_count: 50,
-          thread_count: { value: 50 },
-          latest_user_info: profile("80222222")
-        }
-      ],
-      "event:user": [
-        { key: { user: "new" }, latest_user_info: profile("80123456"), codeStats },
-        { key: { user: "code-only" }, latest_user_info: profile("80123456"), codeStats }
-      ],
-      "trace:user,skill": [
-        { key: { user: "old", skill: "review-v1.0.0" } },
-        { key: { user: "new", skill: "review-v2.0.0" } },
-        { key: { user: "new", skill: "writer-v1.0.0" } }
-      ],
-      "trace:user,thread": ["old", "new"].flatMap((user, j) =>
-        Array.from({ length: 1300 }, (_, i) => ({ key: { user, thread: String(i + j * 1250) } }))
-      )
+    expect(weekly).toMatchObject([
+      {
+        sapId: common.sapId,
+        callCount: 3,
+        skillCount: 2,
+        skillUsageCount: 3,
+        threadCount: 2,
+        codeStats: { generatedLines: 200 }
+      },
+      { sapId: "80222222", callCount: 1, codeStats: null },
+      { sapId: "80333333", callCount: 0, codeStats: { generatedLines: 100 } }
+    ])
+    expect(
+      requests.every((body) => body.aggs.users.composite.sources[0].user.terms.field === "sapId")
+    ).toBe(true)
+    expect(
+      requests.some((body) => JSON.stringify(body.aggs).includes('"terms":{"field":"threadId"'))
+    ).toBe(false)
+  })
+
+  it("室、组、总人数按工号去重，缺失工号仍保留组织使用次数", async () => {
+    const common = { startedAt: "2026-09-14", upperOrgLv1: "甲室", upperOrgLv0: "一组" }
+    const trace = [
+      { ...common, traceId: "t1", sapId: "80111111", ystId: "a" },
+      { ...common, traceId: "t2", sapId: "80111111", ystId: "b" },
+      { ...common, traceId: "t3", sapId: "80222222" },
+      { ...common, traceId: "t4", ystId: "c" }
+    ]
+    const api = fetchers(async (index, body: Doc) => {
+      if (body.aggs.real_users)
+        expect(body.aggs.real_users.aggs.total_users.cardinality.field).toBe("sapId")
+      const docs = index === "trace" ? trace.filter((d) => matches(d, body.query)) : []
+      return { aggregations: aggregate(docs, body.aggs) }
     })
-    let pages = 0
-    const scope = { term: { upperOrgLv1: "甲室" } }
-    const users = await fetchers(async (index, body) => {
-      if (record(body.aggs).items) {
-        pages++
-        expect(body.query).toMatchObject({
-          bool: {
-            filter: [
-              { bool: { filter: expect.arrayContaining([scope]) } },
-              { terms: { ystId: ["old", "new"] } }
-            ]
-          }
-        })
+    expect(await api.fetchAwardTeamBenchmark(range)).toMatchObject([
+      {
+        userCount: 2,
+        usageCount: 4,
+        children: [{ userCount: 2, usageCount: 4 }]
       }
-      return fixture(index, body)
-    }).fetchAwardUserApplications(range, [scope])
-    expect(pages).toBe(2)
-    expect(users).toHaveLength(2)
-    const report = assembleAwardReport({
-      range,
-      users,
-      projects: [],
-      pluginCode: new Map(),
-      teams: [],
-      skills: [],
-      bots: [],
-      chats: [],
-      knowledge: [],
-      lean: [],
-      skillUsers: [],
-      skillProjects: [],
-      warnings: [],
-      activity: ["old", "new", "code-only"].map((user) => ({
-        user,
-        room: "甲室",
-        group: "",
-        project: "P",
-        feature: "F",
-        plugin: "插件",
-        turns: 1
-      }))
-    })
-    expect(report.people).toHaveLength(2)
-    expect(report.people[0]).toMatchObject({
-      sapId: "80123456",
-      callCount: 1000,
-      skillUsageCount: 5,
-      skillCount: 2,
-      threadCount: 2550,
-      activity: { projects: 1, features: 1, pluginCalls: 3 },
-      codeStats: {
-        generatedLines: 200,
-        pushedAdoptedLines: 40,
-        inclusivePushedAdoptionRate: 40 / 180
-      }
-    })
-    expect(report.people[0]).not.toHaveProperty("ystIds")
-    expect(report.people[1]).toMatchObject({ sapId: "80222222", threadCount: 50 })
+    ])
   })
 
   it("keeps rooms, groups and users beyond old limits and joins both levels correctly", async () => {

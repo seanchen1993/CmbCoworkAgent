@@ -39,7 +39,7 @@ function latest(time: string, fields: string[]) {
 }
 const userFields = ["sapId", "ystId", "userName", "upperOrgLv1", "upperOrgLv0"]
 const org = { room: "upperOrgLv1", group: "upperOrgLv0" }
-const identity = { user: "ystId", sap: "sapId", ...org }
+const identity = { sap: "sapId", ...org }
 const project = { project: "harnessProjectId", feature: "harnessFeatureSlug" }
 const bool = (filter: Row[]) => ({ bool: { filter } })
 const exists = (field: string) => ({ exists: { field } })
@@ -139,11 +139,11 @@ export async function fetchAwardDetails(
     const row = projectRow(id)
     row.name = text(p.name)
     row.plugin = text(p.adapterName)
+    // Do not attribute an older snapshot to a different reporting user.
+    const creatorLogin = awardAccountId(text(p.creatorYstId))
     row.creatorId =
       awardAccountId(text(p.creatorSapId)) ||
-      awardAccountId(text(p.creatorYstId)) ||
-      awardAccountId(text(hit.sapId)) ||
-      awardAccountId(text(hit.ystId))
+      (!creatorLogin || creatorLogin === text(hit.ystId) ? awardAccountId(text(hit.sapId)) : "")
     row.creator = text(p.creatorUserName) || text(hit.userName)
     row.room = text(p.creatorUpperOrgLv1) || text(hit.upperOrgLv1)
     row.group = text(p.creatorUpperOrgLv0) || text(hit.upperOrgLv0)
@@ -168,7 +168,7 @@ export async function fetchAwardDetails(
     })
   ])
   const owner = (k: Row) => ({
-    user: awardAccountId(text(k.sap)) || awardAccountId(text(k.user)),
+    user: awardAccountId(text(k.sap)),
     room: text(k.room),
     group: text(k.group)
   })

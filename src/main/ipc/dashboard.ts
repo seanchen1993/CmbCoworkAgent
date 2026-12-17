@@ -192,7 +192,7 @@ import {
   demoOverviewGroups
 } from "./dashboard-knowledge-demo"
 import { isAwardRequest, readForAward } from "./dashboard-awards-request"
-import { awardAccountId, combineAwardAccounts, type AwardAccount } from "./dashboard-awards-users"
+import { awardAccountId, invalidAwardSapIds } from "./dashboard-awards-users"
 import { assembleAwardReport } from "./dashboard-awards-details"
 import { fetchAwardDetails } from "./dashboard-awards-query"
 import { makeAwardPreview } from "./dashboard-awards-preview"
@@ -7557,6 +7557,17 @@ const AWARD_QUERY_BATCH_SIZE = 100
 const AWARD_COMPOSITE_PAGE_SIZE = 500
 const AWARD_KEY_PAGE_SIZE = 2000
 
+// As in the dashboard user list, the indexed SAP ID is the employee key.
+// Exclude legacy placeholder values only in user metrics, never from overall activity.
+function awardUserFilter() {
+  return {
+    bool: {
+      filter: [buildNonEmptySapIdFilter()],
+      must_not: [{ terms: { sapId: invalidAwardSapIds } }]
+    }
+  }
+}
+
 /**
  * 技能贡献奖：对给定「个人构建」技能名集，按技能聚合跨室数 / 使用人数 / 调用数（trace 侧）
  * 与整体入库统计（code 事件侧）。同一技能的多个版本合并为一行，两侧分批聚合全部候选。
@@ -7602,13 +7613,8 @@ async function fetchAwardSkillContributions(
                 aggs: { cross_org: { cardinality: { field: "upperOrgLv1" } } }
               },
               real_users: {
-                filter: {
-                  bool: {
-                    filter: [{ exists: { field: "ystId" } }],
-                    must_not: [{ term: { ystId: "" } }]
-                  }
-                },
-                aggs: { users: { cardinality: { field: "ystId" } } }
+                filter: awardUserFilter(),
+                aggs: { users: { cardinality: { field: "sapId" } } }
               }
             }
           }
@@ -7644,32 +7650,26 @@ async function fetchAwardSkillContributions(
 }
 
 /**
- * 技能应用奖榜：按个人（ystId）聚合深度使用指标（trace 侧）+ 个人入库统计（code 事件侧）。
- * 分页读取全部用户，code 入库按 ystId join；技能种类按基础名去重。
+ * 技能应用奖按 sapId 分页聚合对话、去重会话、技能与代码。ystId 仅作为用户资料返回。
  */
 async function fetchAwardUserApplications(
   range: TimeRange,
   scope: Record<string, unknown>[] = []
-): Promise<AwardAccount[]> {
+): Promise<DashboardAwardUserApplication[]> {
   requireDashboardAwardsAccess()
 
   const traceBody = {
     size: 0,
     query: {
       bool: {
-        filter: [
-          timeRangeFilter("startedAt", range),
-          ...scope,
-          { exists: { field: "ystId" } },
-          { bool: { must_not: { term: { ystId: "" } } } }
-        ]
+        filter: [timeRangeFilter("startedAt", range), ...scope, awardUserFilter()]
       }
     },
     aggs: {
       users: {
         composite: {
           size: AWARD_COMPOSITE_PAGE_SIZE,
-          sources: [{ user: { terms: { field: "ystId" } } }]
+          sources: [{ user: { terms: { field: "sapId" } } }]
         },
         aggs: {
           latest_user_info: {
@@ -7699,6 +7699,7 @@ async function fetchAwardUserApplications(
     size: 0,
     query: {
       bool: {
+        filter: [awardUserFilter()],
         should: [{ bool: { filter: codeGenFilters } }, { bool: { filter: codeAdoptFilters } }],
         minimum_should_match: 1
       }
@@ -7707,7 +7708,7 @@ async function fetchAwardUserApplications(
       users: {
         composite: {
           size: AWARD_COMPOSITE_PAGE_SIZE,
-          sources: [{ user: { terms: { field: "ystId" } } }]
+          sources: [{ user: { terms: { field: "sapId" } } }]
         },
         aggs: {
           ...perBucketAggs,
@@ -7731,7 +7732,7 @@ async function fetchAwardUserApplications(
         composite: {
           size: AWARD_KEY_PAGE_SIZE,
           sources: [
-            { user: { terms: { field: "ystId" } } },
+            { user: { terms: { field: "sapId" } } },
             { skill: { terms: { field: "usedSkills" } } }
           ]
         }
@@ -7743,69 +7744,42 @@ async function fetchAwardUserApplications(
     fetchAwardComposite("event", eventBody, "users"),
     fetchAwardComposite("trace", skillBody, "users")
   ])
-  const eventsByYst = new Map<string, Record<string, unknown>>()
-  for (const bucket of eventList) {
-    const yst = asString(asRecord(bucket.key).user)
-    if (yst) eventsByYst.set(yst, bucket)
-  }
-
-  // A code event may be reported without a trace. Include its owner exactly once.
-  const traceUsers = new Set(traceList.map((row) => asString(asRecord(row.key).user)))
-  for (const row of eventList) {
-    const id = asString(asRecord(row.key).user)
-    if (id && !traceUsers.has(id))
-      traceList.push({ key: row.key, doc_count: 0, latest_user_info: row.latest_user_info })
-  }
-  const latestProfile = (bucket?: Record<string, unknown>) => {
+  const sapKey = (bucket: Record<string, unknown>) => asString(asRecord(bucket.key).user)
+  const skillCounts = countAwardDistinctSkills(skillList, (key) => asString(key.user))
+  const events = new Map(eventList.map((bucket) => [sapKey(bucket), bucket]))
+  const traces = new Map(traceList.map((bucket) => [sapKey(bucket), bucket]))
+  function latestProfile(bucket?: Record<string, unknown>) {
     const hits = asRecord(asRecord(bucket?.latest_user_info).hits).hits
     return asRecord(asRecord(Array.isArray(hits) ? hits[0] : undefined)._source)
   }
-  const rows = traceList
-    .map((b): DashboardAwardUserApplication | null => {
-      const bucket = asRecord(b)
-      const yst = asString(asRecord(bucket.key).user)
-      if (!yst) return null
-      const event = eventsByYst.get(yst)
-      const src = latestProfile(bucket)
-      const fallback = latestProfile(event)
-      return {
-        sapId: awardAccountId(asString(src.sapId)) || awardAccountId(asString(fallback.sapId)),
-        ystId: yst,
-        userName: readOrgText(src.userName) || readOrgText(fallback.userName) || "",
-        orgName: readOrgText(src.orgName),
-        upperOrgLv0: readOrgText(src.upperOrgLv0),
-        upperOrgLv1: readOrgText(src.upperOrgLv1),
-        callCount: asNumber(bucket.doc_count),
-        skillCount: 0,
-        skillUsageCount: asNumber(asRecord(bucket.skill_usage_total).value),
-        toolCallCount: asNumber(asRecord(bucket.tool_calls).value),
-        threadCount: asNumber(asRecord(bucket.thread_count).value),
-        featureCount: asNumber(asRecord(bucket.feature_count).value),
-        codeStats: event ? normalizeCodeStatsFromContainer(event) : null
-      }
+
+  const rows: DashboardAwardUserApplication[] = []
+  // A code event may exist without a trace in this period.
+  for (const key of new Set([...traces.keys(), ...events.keys()])) {
+    const sapId = awardAccountId(key)
+    if (!sapId) continue
+    const trace = traces.get(key)
+    const event = events.get(key)
+    const src = latestProfile(trace)
+    const fallback = latestProfile(event)
+    rows.push({
+      sapId,
+      ystId:
+        awardAccountId(asString(src.ystId)) || awardAccountId(asString(fallback.ystId)) || undefined,
+      userName: readOrgText(src.userName) || readOrgText(fallback.userName) || "",
+      orgName: readOrgText(src.orgName) || readOrgText(fallback.orgName),
+      upperOrgLv0: readOrgText(src.upperOrgLv0) || readOrgText(fallback.upperOrgLv0),
+      upperOrgLv1: readOrgText(src.upperOrgLv1) || readOrgText(fallback.upperOrgLv1),
+      callCount: asNumber(trace?.doc_count),
+      skillCount: skillCounts.get(key) ?? 0,
+      skillUsageCount: asNumber(asRecord(trace?.skill_usage_total).value),
+      toolCallCount: asNumber(asRecord(trace?.tool_calls).value),
+      threadCount: asNumber(asRecord(trace?.thread_count).value),
+      featureCount: asNumber(asRecord(trace?.feature_count).value),
+      codeStats: event ? normalizeCodeStatsFromContainer(event) : null
     })
-    .filter((x): x is DashboardAwardUserApplication => x !== null)
-  return combineAwardAccounts(rows, skillList, (logins) =>
-    fetchAwardComposite(
-      "trace",
-      {
-        size: 0,
-        query: { bool: { filter: [traceBody.query, { terms: { ystId: logins } }] } },
-        aggs: {
-          items: {
-            composite: {
-              size: AWARD_KEY_PAGE_SIZE,
-              sources: [
-                { user: { terms: { field: "ystId" } } },
-                { thread: { terms: { field: "threadId" } } }
-              ]
-            }
-          }
-        }
-      },
-      "items"
-    )
-  )
+  }
+  return rows
 }
 
 /** 团队标杆奖：单个组织桶的 trace 侧指标聚合（室级与组级共用）。 */
@@ -7883,7 +7857,8 @@ async function fetchAwardTeamBenchmark(
   }
   const roomSources = [{ shi: { terms: { field: "upperOrgLv1" } } }]
   const groupSources = [...roomSources, { group: { terms: { field: "upperOrgLv0" } } }]
-  const userSource = { user: { terms: { field: "ystId" } } }
+  const userSource = { user: { terms: { field: "sapId" } } }
+  const userQuery = { bool: { filter: [traceQuery, awardUserFilter()] } }
   const skillSource = { skill: { terms: { field: "usedSkills" } } }
   const compositeBody = (
     sources: Record<string, unknown>[],
@@ -7906,8 +7881,8 @@ async function fetchAwardTeamBenchmark(
       index: "trace",
       body: compositeBody(groupSources, traceQuery, teamBenchmarkTraceMetricAggs())
     },
-    { index: "trace", body: compositeBody([...roomSources, userSource], traceQuery) },
-    { index: "trace", body: compositeBody([...groupSources, userSource], traceQuery) },
+    { index: "trace", body: compositeBody([...roomSources, userSource], userQuery) },
+    { index: "trace", body: compositeBody([...groupSources, userSource], userQuery) },
     { index: "trace", body: compositeBody([...roomSources, skillSource], traceQuery) },
     { index: "trace", body: compositeBody([...groupSources, skillSource], traceQuery) },
     { index: "event", body: compositeBody(roomSources, eventQuery, perBucketAggs) },
@@ -7924,10 +7899,8 @@ async function fetchAwardTeamBenchmark(
     aggs: {
       total_usage: { value_count: { field: "traceId" } },
       real_users: {
-        filter: {
-          bool: { filter: [{ exists: { field: "ystId" } }], must_not: [{ term: { ystId: "" } }] }
-        },
-        aggs: { total_users: { cardinality: { field: "ystId" } } }
+        filter: awardUserFilter(),
+        aggs: { total_users: { cardinality: { field: "sapId" } } }
       }
     }
   })
@@ -7945,7 +7918,7 @@ async function fetchAwardTeamBenchmark(
   const userCountsByOrg = new Map<string, number[]>()
   for (const bucket of [...roomUsers, ...groupUsers]) {
     const key = asRecord(bucket.key)
-    if (!asString(key.user)) continue
+    if (!awardAccountId(asString(key.user))) continue
     const owner = ownerKey(key)
     const counts = userCountsByOrg.get(owner) ?? []
     counts.push(asNumber(bucket.doc_count))

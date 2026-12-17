@@ -166,7 +166,7 @@ export function buildAwardTables(report: AwardDisplay, sorts: AwardSorts) {
   }
   const person = (p?: AwardDisplay["people"][number]) => ({
     用户: p?.userName ?? "",
-    员工号: p?.sapId || p?.ystId || "",
+    员工号: p?.sapId ?? "",
     室: p?.upperOrgLv1 ?? "",
     组: p?.upperOrgLv0 ?? "",
     调用数: p?.callCount ?? 0,
@@ -324,6 +324,10 @@ export function awardSheets(
         ],
 
         ["室范围", rooms.join("、") || "当前权限范围内全部室"],
+        [
+          "人员口径",
+          "按员工号（sapId）统计。缺少有效员工号的活动保留在组织和项目汇总中，不计入个人排名和使用人数。"
+        ],
         [
           "项目口径",
           "排除已标记的测试项目，含归档及未绑定精益的项目。创建按创建时间，使用按周期内有执行记录的项目 ID，特性按项目 ID 与特性标识去重。"

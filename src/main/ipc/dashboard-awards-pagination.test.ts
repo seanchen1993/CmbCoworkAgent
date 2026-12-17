@@ -177,7 +177,7 @@ describe("ES composite 分页完整性", () => {
     expect(details.chats).toEqual([{ user: "", room: "", group: "", turns: 2, code: "" }])
   })
 
-  it("旧数据缺身份、插件、特性或根会话 ID 时仍保留贡献", async () => {
+  it("缺 sapId 的活动仍保留项目贡献，但不将 ystId 当作员工号", async () => {
     const { query } = gateway(
       [
         {
@@ -196,14 +196,14 @@ describe("ES composite 分页完整性", () => {
         project: "project",
         feature: "",
         plugin: "",
-        user: "only-yst",
+        user: "",
         room: "",
         group: "",
         turns: 1
       }
     ])
     expect(details.skillProjects).toEqual([{ project: "project", feature: "", skill: "review" }])
-    expect(details.skillUsers.map((u) => u.user).sort()).toEqual(["only-sap", "only-yst"])
+    expect(details.skillUsers.map((u) => u.user).sort()).toEqual(["only-sap"])
     expect(details.chats).toEqual([{ user: "only-sap", room: "", group: "", turns: 1, code: "" }])
   })
 

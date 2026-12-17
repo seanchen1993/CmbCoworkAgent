@@ -18,13 +18,13 @@ import type {
 import type { KnowledgeUserDetail } from "../../shared/dashboard-knowledge-overview"
 import { normalizeRoomName } from "../../shared/dashboard-knowledge-overview"
 import { readOrgText } from "./dashboard-org-fields"
-import { awardPersonKey, indexAwardUsers, type AwardAccount } from "./dashboard-awards-users"
+import { awardAccountId, indexAwardUsers } from "./dashboard-awards-users"
 import { awardUsageKeys } from "./dashboard-awards-skill"
 
 export interface AwardDetailData {
   range: AwardRange
   skills: AwardContribution[]
-  users: AwardAccount[]
+  users: AwardUser[]
   teams: AwardTeam[]
   projects: AwardProject[]
   lean: AwardLean[]
@@ -162,13 +162,13 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
     for (const row of [room, ...(room.children ?? [])]) {
       allTeams.set(teamKey(row.shi, row.group), row)
     }
-  const { users, knownUser } = indexAwardUsers(data.users)
+  const users = indexAwardUsers(data.users)
   const personStats = new Map<string, Activity>()
   const bots = new Map<string, AwardBot>()
   for (const b of data.bots) {
-    const id = awardPersonKey(b.sapId)
+    const id = awardAccountId(b.sapId)
     if (!id) continue
-    get(users, id, () => emptyUser(b.sapId, b.userName, b.room, b.group))
+    get(users, id, () => emptyUser(id, b.userName, b.room, b.group))
     const bot = get(bots, id, noBot)
     bot.chatRuns += b.chatRuns
     bot.zhaohuGroupBindings += b.zhaohuGroupBindings
@@ -191,9 +191,9 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
       if (p.plugin) get(pluginStats, p.plugin, activity).created++
       for (const key of orgs(p.room, p.group)) get(teamStats, key, activity).created++
     }
-    const id = knownUser(p.creatorId)
+    const id = awardAccountId(p.creatorId)
     if (id) {
-      get(users, id, () => emptyUser(p.creatorId, p.creator, p.room, p.group))
+      get(users, id, () => emptyUser(id, p.creator, p.room, p.group))
       if (p.created) get(personStats, id, activity).created++
       if (p.prjCode) get(creatorByCode, p.prjCode, () => new Set()).add(id)
     }
@@ -201,9 +201,9 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
 
   const participants = (user: string, room: string, group: string) => {
     const list = orgs(room, group).map((key) => get(teamStats, key, activity))
-    const id = knownUser(user)
+    const id = awardAccountId(user)
     if (id) {
-      get(users, id, () => emptyUser(user, "", room, group))
+      get(users, id, () => emptyUser(id, "", room, group))
       list.push(get(personStats, id, activity))
     }
     return list
@@ -217,7 +217,7 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
       project.executed = true
     }
     if (a.feature) get(projectFeatures, a.project, () => new Set()).add(a.feature)
-    const participant = knownUser(a.user)
+    const participant = awardAccountId(a.user)
     for (const row of participants(a.user, a.room, a.group)) {
       addFeature(row, a.project, a.feature)
       if (plugin && a.turns > 0) {
@@ -242,7 +242,7 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
       addFeature(get(skillStats, key, activity), s.project, s.feature)
   }
   for (const s of data.skillUsers) {
-    const participant = knownUser(s.user)
+    const participant = awardAccountId(s.user)
     if (!participant) continue
     for (const key of orgs(s.room, s.group))
       get(teamStats, key, activity).skillUsers.add(participant)
@@ -288,7 +288,7 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
     const names = personNames.get(
       JSON.stringify([normalizeRoomName(k.roomName), k.userName.trim()])
     )
-    const id = match ? knownUser(match[1]) : names?.size === 1 ? [...names][0] : ""
+    const id = match ? awardAccountId(match[1]) : names?.size === 1 ? [...names][0] : ""
     if (!id) {
       unmatched++
       continue
