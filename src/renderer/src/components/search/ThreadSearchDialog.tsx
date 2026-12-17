@@ -292,7 +292,9 @@ export function ThreadSearchDialog({ activateChat }: { activateChat: () => void 
           const current = useAppStore.getState()
           if (current.mainView !== "harness") return
           current.setMainView(sourceView)
-          if (sourceView === "thread" && sourceThread) void current.selectThread(sourceThread)
+          if (sourceView === "thread" && sourceThread) {
+            void current.selectThread(sourceThread, { remember: false })
+          }
         }
         if (route.kind === "ordinary") void store.selectThread(result.threadId)
         else if (store.mainView !== "harness") store.setMainView("harness")

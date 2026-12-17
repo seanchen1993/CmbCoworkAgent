@@ -3,6 +3,7 @@ import type { ThreadSummaryPage } from "../../../main/types"
 import {
   compareCursors,
   compareThreadIdsDesc,
+  sidebarIdentity,
   sidebarWorkBinding,
   type SidebarChange,
   type SidebarCursor,
@@ -15,16 +16,7 @@ import {
 } from "../../../shared/chat-sidebar"
 import { matchesThreadIncarnationSnapshot } from "../../../shared/thread-incarnation"
 
-export function sidebarIdentity(thread: Thread): SidebarIdentity {
-  const token = thread.metadata?.cmb_thread_incarnation
-  return {
-    id: thread.thread_id,
-    incarnation: {
-      token: typeof token === "string" ? token : null,
-      legacyCreatedAt: +new Date(thread.created_at)
-    }
-  }
-}
+export { sidebarIdentity } from "../../../shared/chat-sidebar"
 
 export function sidebarGuard(thread: Thread, session: string): SidebarGuard {
   const path = thread.metadata?.workspacePath

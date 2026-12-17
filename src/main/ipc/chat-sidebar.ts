@@ -1,6 +1,9 @@
-import { onCommittedSidebarDeletion } from "../db/thread-directory-lifecycle"
+import {
+  onCommittedSidebarDeletion,
+  onThreadDirectoryIdentityChanged
+} from "../db/thread-directory-lifecycle"
 import type { IpcMain, IpcMainInvokeEvent, WebContents } from "electron"
-import { getDb, getThreadCore } from "../db"
+import { getDb, getThreadCore, getThreadRowLifetime } from "../db"
 import {
   applyPinChange,
   readLastChat,
@@ -15,6 +18,7 @@ import { matchesThreadIncarnation } from "../services/thread-incarnation"
 import { readSidebarInWorker } from "../thread-metadata-hydration/client"
 import {
   isSidebarChat,
+  sidebarIdentity,
   sidebarWorkBinding,
   type SidebarGuard,
   type SidebarIdentity,
@@ -64,6 +68,13 @@ function validIdentity(target: SidebarIdentity) {
     validId(target?.id) &&
     (token === null || validId(token)) &&
     Number.isSafeInteger(target.incarnation.legacyCreatedAt)
+  )
+}
+
+function sameChat(current: SidebarIdentity | undefined, target: SidebarIdentity) {
+  return (
+    current?.id === target.id &&
+    matchesThreadIncarnationSnapshot(current.incarnation, target.incarnation)
   )
 }
 
@@ -190,20 +201,85 @@ export function registerChatSidebar(
       } satisfies SidebarPreferences
     }
   })
-  ipc.handle("threads:sidebar-remember", (event, target: SidebarIdentity, session: string) => {
-    assertSender(event)
-    const { scope } = checkSession(session)
-    if (!scope) return
-    if (!currentMetadata(target)) throw new Error("会话已变化，无法保存上次位置")
-    saveLastChat(getDb(), scope, target)
+  // A sidebar click already confirms one ID in the worker. Retain just that
+  // identity, never the metadata or history, and invalidate it on a route change.
+  let confirmed:
+    | {
+        senderId: number
+        session: string
+        id: string
+        lifetime: string
+        identity?: SidebarIdentity
+      }
+    | undefined
+  onThreadDirectoryIdentityChanged((id) => {
+    if (confirmed?.id === id) confirmed = undefined
   })
+  let selection = 0
+  ipc.handle(
+    "threads:sidebar-remember",
+    async (event, target: SidebarIdentity, session: string) => {
+      assertSender(event)
+      const { scope } = checkSession(session)
+      if (!scope) return
+      if (!validIdentity(target)) throw new Error("会话身份无效")
+      // Even returning to the already saved chat supersedes a pending lookup.
+      const request = ++selection
+      if (sameChat(readLastChat(getDb(), scope), target)) return
+      const lifetime = getThreadRowLifetime(target.id)
+      if (lifetime === null) throw new Error("会话已删除")
+      if (
+        confirmed?.senderId === event.sender.id &&
+        confirmed.session === session &&
+        confirmed.lifetime === lifetime &&
+        sameChat(confirmed.identity, target)
+      ) {
+        saveLastChat(getDb(), scope, target)
+        return
+      }
+      // Search and other entry points may not have a preceding sidebar click.
+      // Retry once if a concurrent metadata edit made the worker snapshot stale.
+      let changed = false
+      const unsubscribe = onThreadDirectoryIdentityChanged((id) => {
+        if (id === target.id) changed = true
+      })
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          changed = false
+          const page = await readSidebarInWorker({ sort: "created", ids: [target.id] })
+          if (request !== selection) return
+          assertSender(event)
+          checkSession(session)
+          if (getThreadRowLifetime(target.id) !== lifetime) break
+          if (changed) continue
+          const row = page.threads[0]
+          if (!row || !sameChat(sidebarIdentity(row), target)) break
+          saveLastChat(getDb(), scope, target)
+          return
+        }
+        throw new Error("会话已变化，无法保存上次位置")
+      } finally {
+        unsubscribe()
+      }
+    }
+  )
   ipc.handle("threads:sidebar-change", write)
   ipc.handle("threads:sidebar-page", async (event, query: SidebarQuery, session: string) => {
     assertSender(event)
     checkSession(session)
-    const result = await readSidebarInWorker(validateSidebarQuery(query))
+    const validated = validateSidebarQuery(query)
+    const id = validated.ids?.length === 1 ? validated.ids[0] : undefined
+    const lifetime = id ? getThreadRowLifetime(id) : null
+    const pending =
+      id && lifetime != null ? { senderId: event.sender.id, session, id, lifetime } : undefined
+    if (pending) confirmed = pending
+    const result = await readSidebarInWorker(validated)
     assertSender(event)
     checkSession(session)
+    const row = result.threads[0]
+    if (pending && confirmed === pending && row?.thread_id === pending.id) {
+      confirmed.identity = sidebarIdentity(row)
+    }
     return result
   })
 }

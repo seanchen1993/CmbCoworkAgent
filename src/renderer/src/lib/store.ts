@@ -1276,6 +1276,7 @@ interface AppState {
   threads: Thread[]
   sideThreads: ReadonlyMap<string, Thread>
   currentThreadId: string | null
+  chatSelectionRevision: number
   threadDirectoryHasMore: boolean
   threadDirectoryLoadingMore: boolean
 
@@ -1388,7 +1389,10 @@ interface AppState {
   ) => Promise<Thread>
   forkThread: (params: ThreadForkParams, options?: ThreadNavigationOptions) => Promise<Thread>
   listForkableCheckpoints: (threadId: string, guard?: SidebarGuard) => Promise<ForkableCheckpoint[]>
-  selectThread: (threadId: string, options?: ThreadNavigationOptions) => Promise<void>
+  selectThread: (
+    threadId: string,
+    options?: ThreadNavigationOptions & { remember?: boolean }
+  ) => Promise<void>
   deleteThread: (
     threadId: string,
     options?: ThreadDeleteOptions & { deferDirectoryUpdate?: boolean }
@@ -1526,6 +1530,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   threads: [],
   sideThreads: new Map(),
   currentThreadId: null,
+  chatSelectionRevision: 0,
   threadDirectoryHasMore: false,
   threadDirectoryLoadingMore: false,
   models: [],
@@ -1753,6 +1758,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...state.threads.filter((item) => item.thread_id !== thread.thread_id)
       ]),
       currentThreadId: thread.thread_id,
+      chatSelectionRevision: state.chatSelectionRevision + 1,
       ...(options?.preserveView
         ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
@@ -1787,6 +1793,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...state.threads.filter((item) => item.thread_id !== thread.thread_id)
       ]),
       currentThreadId: thread.thread_id,
+      chatSelectionRevision: state.chatSelectionRevision + 1,
       ...(options?.preserveView
         ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
@@ -1812,7 +1819,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     return window.api.threads.listForkableCheckpoints(threadId, guard)
   },
 
-  selectThread: async (threadId: string, options?: ThreadNavigationOptions) => {
+  selectThread: async (threadId, options) => {
     if (options?.preserveView) {
       set((state) => ({
         currentThreadId: threadId,
@@ -1823,6 +1830,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const tabs = get().workflowInspectorTabs
     set({
       currentThreadId: threadId,
+      ...(options?.remember === false
+        ? {}
+        : { chatSelectionRevision: get().chatSelectionRevision + 1 }),
       showKanbanView: false,
       showDesignView: false,
       showHarnessBoardView: false,
@@ -3324,12 +3334,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const { mainView, previousThreadId, currentThreadId, threads } = get()
-    // Preserve the active chat when already on thread or returning from Bots
-    // (Bots leaves the active chat selected while its workspace is open).
+    // Markets, scheduled tasks and Bots keep the active chat while open.
     const restored =
       mainView === "thread"
         ? (currentThreadId ?? previousThreadId)
-        : (previousThreadId ?? (mainView === "bots" ? currentThreadId : null))
+        : (previousThreadId ?? currentThreadId)
     const chatThreadId = resolveChatThreadId(threads, restored)
     set({
       mainView: "thread",
@@ -3428,46 +3437,44 @@ function isUnselectedWorkbench(state: AppState): boolean {
   return state.mainView === "thread" && !state.currentThreadId && !state.showCustomizeView
 }
 
-// Zustand notifies synchronously. A temporary fallback is not a new user choice.
-let provisionalStartupId: string | undefined
-
 /** Track the workbench even if its sidebar is collapsed. Never persist a Bot or project route. */
 export function observeLastChat() {
   const api = window.api.threads
   if (!api.sidebarEnabled) return
   let sequence = 0
+  let awaitingSummary: string | undefined
   return useAppStore.subscribe((state, previous) => {
     const id = state.currentThreadId
+    // Returning from another view can change currentThreadId without choosing a chat.
+    const selected = state.chatSelectionRevision !== previous.chatSelectionRevision
     if (
       !id ||
-      id === provisionalStartupId ||
       state.mainView !== "thread" ||
-      state.showCustomizeView
-    )
+      state.showCustomizeView ||
+      state.accountRevision !== previous.accountRevision
+    ) {
+      awaitingSummary = undefined
       return
-    if (
-      id === previous.currentThreadId &&
-      previous.mainView === "thread" &&
-      !previous.showCustomizeView &&
-      (state.threads === previous.threads || selectThreadSummary(previous, id))
-    )
-      return
+    }
+    if (!selected && (awaitingSummary !== id || state.threads === previous.threads)) return
     const row = selectThreadSummary(state, id)
+    awaitingSummary = row ? undefined : id
     if (!row || !isSidebarChat(id, row.metadata ?? {}) || isThreadDeletionPending(id)) return
     const request = ++sequence
+    const { accountRevision } = state
+    const target = sidebarIdentity(row)
     void api
-      .sidebarPreferences(true)
+      .sidebarPreferences()
       .then((prefs) => {
         if (
           request !== sequence ||
           prefs.temporary ||
           prefs.unavailable ||
           isThreadDeletionPending(id) ||
-          state.accountRevision !== useAppStore.getState().accountRevision ||
-          (prefs.lastChat && matchesPin(row, prefs.lastChat))
+          accountRevision !== useAppStore.getState().accountRevision
         )
           return
-        return api.rememberSidebarChat(sidebarIdentity(row), prefs.session)
+        return api.rememberSidebarChat(target, prefs.session)
       })
       .catch(() => console.warn("无法保存上次会话位置"))
   })
@@ -3525,12 +3532,9 @@ async function restoreStartupChat(canSelect: () => boolean) {
         continue
       }
       if (!canSelect()) return
-      if (provisional) provisionalStartupId = thread.thread_id
-      try {
-        await useAppStore.getState().selectThread(thread.thread_id)
-      } finally {
-        provisionalStartupId = undefined
-      }
+      await useAppStore.getState().selectThread(thread.thread_id, {
+        remember: !prefs.temporary && !provisional
+      })
       return
     }
     if (!page.hasMore) {
