@@ -6,6 +6,7 @@ import {
   adoptThreadSearchSummary,
   applyThreadProjectChange,
   initializeStartupWorkspace,
+  observeLastChat,
   registerSideThreadSummary,
   rememberFinishedWorkflowAgents,
   retireRendererThread,
@@ -636,6 +637,216 @@ describe("app startup destination", () => {
     })
     return { getStartupView, listPage, create }
   }
+
+  function sidebar(threads = [createThread("recent")]) {
+    const base = fixture(threads)
+    base.getStartupView.mockResolvedValue("thread")
+    const lastChat = { id: "deep", incarnation: { token: null, legacyCreatedAt: 1 } }
+    const preferences = {
+      sort: "created",
+      session: "s",
+      revision: 1,
+      temporary: false,
+      pins: [{ ...lastChat, id: "pinned" }],
+      lastChat
+    }
+    const sidebarPreferences = vi.fn().mockResolvedValue(preferences)
+    const sidebarPage = vi.fn()
+    const rememberSidebarChat = vi.fn().mockResolvedValue(undefined)
+    Object.assign(window.api.threads, {
+      sidebarEnabled: true,
+      sidebarPreferences,
+      sidebarPage,
+      rememberSidebarChat
+    })
+    return { ...base, preferences, sidebarPage, sidebarPreferences, rememberSidebarChat }
+  }
+
+  it("restores a deep chat by identity without changing the public page order", async () => {
+    const { sidebarPage, create } = sidebar()
+    sidebarPage.mockResolvedValue(createPage([createThread("deep")]))
+    await initializeStartupWorkspace(() => true)
+    expect(sidebarPage).toHaveBeenCalledExactlyOnceWith({ sort: "created", ids: ["deep"] }, "s")
+    expect(useAppStore.getState().currentThreadId).toBe("deep")
+    expect(useAppStore.getState().threads.map((t) => t.thread_id)).toEqual(["recent", "deep"])
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it.each(["created", "updated"])(
+    "falls back by %s beyond a filtered page, ignoring pin rank",
+    async (sort) => {
+      const { sidebarPage, sidebarPreferences, preferences } = sidebar()
+      sidebarPreferences.mockResolvedValue({ ...preferences, sort })
+      const cursor = { time: 3, id: "filtered" }
+      sidebarPage
+        .mockResolvedValueOnce(
+          createPage([
+            { ...createThread("deep"), metadata: { cmb_thread_incarnation: "replacement" } }
+          ])
+        )
+        .mockResolvedValueOnce({
+          ...createPage([]),
+          hasMore: true,
+          sidebar: { cursor, skipped: 0 }
+        })
+        .mockResolvedValueOnce(createPage([createThread("first"), createThread("pinned")]))
+      await initializeStartupWorkspace(() => true)
+      expect(sidebarPage).toHaveBeenLastCalledWith({ sort, before: cursor }, "s")
+      expect(useAppStore.getState().currentThreadId).toBe("first")
+    }
+  )
+
+  it("still uses sidebar order after a failed ID lookup", async () => {
+    const { sidebarPage } = sidebar()
+    sidebarPage
+      .mockRejectedValueOnce(new Error("gone"))
+      .mockResolvedValueOnce(createPage([createThread("by-creation")]))
+    await initializeStartupWorkspace(() => true)
+    expect(useAppStore.getState().currentThreadId).toBe("by-creation")
+  })
+
+  it("only creates a task when the chat directory is known to be empty", async () => {
+    const { sidebarPage, create } = sidebar([
+      { ...createThread("project"), metadata: { requirementId: "req" } }
+    ])
+    sidebarPage.mockResolvedValue(createPage([]))
+    await initializeStartupWorkspace(() => true)
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(useAppStore.getState().currentThreadId).toBe("new")
+  })
+
+  it.each(["failed", "skipped"])(
+    "does not create a duplicate task if the directory is %s",
+    async (mode) => {
+      const { sidebarPage, create } = sidebar([])
+      if (mode === "skipped")
+        sidebarPage.mockResolvedValue({ ...createPage([]), sidebar: { cursor: null, skipped: 1 } })
+      else sidebarPage.mockRejectedValue(new Error("offline"))
+      await initializeStartupWorkspace(() => true)
+      expect(create).not.toHaveBeenCalled()
+    }
+  )
+
+  it("does not override a manual selection during restore", async () => {
+    const { sidebarPage } = sidebar()
+    let finish!: (page: ThreadSummaryPage) => void
+    sidebarPage.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    const init = initializeStartupWorkspace(() => true)
+    await vi.waitFor(() => expect(sidebarPage).toHaveBeenCalledTimes(1))
+    await useAppStore.getState().selectThread("manual")
+    finish(createPage([createThread("deep")]))
+    await init
+    expect(useAppStore.getState().currentThreadId).toBe("manual")
+    expect(useAppStore.getState().threads.map((t) => t.thread_id)).toEqual(["recent"])
+  })
+
+  it.each(["timeout", "rejected", "unreadable"])(
+    "does not overwrite the saved position on a %s lookup, and recovers next startup",
+    async (mode) => {
+      vi.useFakeTimers()
+      const { sidebarPage, rememberSidebarChat } = sidebar()
+      const stop = observeLastChat()
+      try {
+        let finish!: (page: ThreadSummaryPage) => void
+        if (mode === "timeout") {
+          sidebarPage.mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                finish = resolve
+              })
+          )
+        } else if (mode === "rejected") sidebarPage.mockRejectedValueOnce(new Error("busy"))
+        else
+          sidebarPage.mockResolvedValueOnce({
+            ...createPage([]),
+            sidebar: { cursor: null, skipped: 1 }
+          })
+        sidebarPage.mockResolvedValueOnce(createPage([createThread("newest")]))
+        const init = initializeStartupWorkspace(() => true)
+        await vi.advanceTimersByTimeAsync(3001)
+        await init
+        finish?.(createPage([createThread("deep")]))
+        await vi.advanceTimersByTimeAsync(1)
+        expect(useAppStore.getState().currentThreadId).toBe("newest")
+        expect(useAppStore.getState().threads.map((t) => t.thread_id)).toEqual(["recent", "newest"])
+        expect(sidebarPage).toHaveBeenLastCalledWith({ sort: "created", before: undefined }, "s")
+        expect(rememberSidebarChat).not.toHaveBeenCalled()
+        resetRoute()
+        sidebarPage.mockResolvedValueOnce(createPage([createThread("deep")]))
+        await initializeStartupWorkspace(() => true)
+        expect(useAppStore.getState().currentThreadId).toBe("deep")
+        expect(rememberSidebarChat).not.toHaveBeenCalled()
+        await useAppStore.getState().selectThread("recent")
+        expect(rememberSidebarChat).toHaveBeenCalledTimes(1)
+      } finally {
+        stop?.()
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it("does not guess from the public page if the ordered read also fails", async () => {
+    const { sidebarPage, rememberSidebarChat, create } = sidebar()
+    const stop = observeLastChat()
+    try {
+      sidebarPage.mockRejectedValue(new Error("offline"))
+      await initializeStartupWorkspace(() => true)
+      expect(useAppStore.getState().currentThreadId).toBeNull()
+      expect(create).not.toHaveBeenCalled()
+      expect(rememberSidebarChat).not.toHaveBeenCalled()
+    } finally {
+      stop?.()
+    }
+  })
+
+  it("leaves Bots startup alone when a last chat exists", async () => {
+    const { getStartupView, sidebarPage, create } = sidebar([])
+    getStartupView.mockResolvedValue("bots")
+    await initializeStartupWorkspace(() => true)
+    expect(useAppStore.getState().mainView).toBe("bots")
+    expect(sidebarPage).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it("persists only the latest ordinary selection when reads complete out of order", async () => {
+    const { sidebarPreferences, preferences, rememberSidebarChat } = sidebar()
+    let finish!: (value: unknown) => void
+    sidebarPreferences.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    const stop = observeLastChat()
+    try {
+      useAppStore.setState({
+        threads: [
+          createThread("a"),
+          createThread("b"),
+          { ...createThread("r"), metadata: { requirementId: "req" } }
+        ]
+      })
+      const store = useAppStore.getState()
+      await store.selectThread("a")
+      await store.selectThread("b")
+      finish(preferences)
+      await store.selectThread("r")
+      await store.selectThread("deep")
+      store.addThreadSummary(createThread("deep"))
+      await Promise.resolve()
+      expect(rememberSidebarChat).toHaveBeenCalledExactlyOnceWith(
+        { id: "b", incarnation: { token: null, legacyCreatedAt: 1 } },
+        "s"
+      )
+    } finally {
+      stop?.()
+    }
+  })
 
   it.each([{ threads: [] }, { threads: [createThread("first")] }])("opens Bots without selecting or creating a workbench task (%j)", async ({ threads }) => {
     const { getStartupView, create } = fixture(threads)

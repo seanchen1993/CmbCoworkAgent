@@ -36,7 +36,7 @@ it("invalidates authenticated peers without exposing contents, and refuses read-
     foreign = window()
   const handlers = new Map<
     string,
-    (event: ReturnType<typeof window>, input?: unknown) => SidebarPreferences
+    (event: ReturnType<typeof window>, input?: unknown, session?: string) => SidebarPreferences
   >()
   try {
     registerChatSidebar(
@@ -56,6 +56,20 @@ it("invalidates authenticated peers without exposing contents, and refuses read-
     read(second)
     expect(() => read(foreign)).toThrow("untrusted")
     const target = { id: "id", incarnation: { token: null, legacyCreatedAt: 1 } }
+    const remember = handlers.get("threads:sidebar-remember")!
+    expect(() => remember(foreign, target, session)).toThrow("untrusted")
+    expect(() => remember(first, target, "stale")).toThrow()
+    expect(() =>
+      remember(first, { ...target, incarnation: { token: null, legacyCreatedAt: 2 } }, session)
+    ).toThrow()
+    state.binding = { requirementId: "req" }
+    expect(() => remember(first, target, session)).toThrow()
+    state.binding = {}
+    expect(read(first, true).lastChat).toBeUndefined()
+    remember(first, target, session)
+    expect(read(second, true)).toMatchObject({ lastChat: target, revision })
+    expect(read(first).lastChat).toBeUndefined()
+    expect(second.sender.send).not.toHaveBeenCalled()
     change(first, { action: "pin", session, revision, target })
     expect(second.sender.send).toHaveBeenCalledExactlyOnceWith("threads:sidebar-invalidated")
     expect(foreign.sender.send).not.toHaveBeenCalled()

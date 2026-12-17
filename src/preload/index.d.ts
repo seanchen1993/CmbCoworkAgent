@@ -1,4 +1,4 @@
-import type { SidebarGuard, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
+import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
 import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
@@ -1295,7 +1295,8 @@ interface CustomAPI {
     searchTargetWindow: (request: ThreadSearchOpenRequest) => Promise<ThreadSearchWindow>
     list: () => Promise<Thread[]>
     onSidebarInvalidated: (callback: () => void) => () => void
-    sidebarPreferences: () => Promise<SidebarPreferences>
+    sidebarPreferences: (includeLastChat?: boolean) => Promise<SidebarPreferences>
+    rememberSidebarChat: (target: SidebarIdentity, session: string) => Promise<void>
     sidebarChange: (request: SidebarWrite) => Promise<SidebarPreferences>
     sidebarPage: (request: SidebarQuery, session: string) => Promise<ThreadSummaryPage>
     sidebarEnabled: boolean

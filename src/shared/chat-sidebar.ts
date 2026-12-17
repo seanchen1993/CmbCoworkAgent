@@ -27,6 +27,7 @@ export interface SidebarPreferences {
   session: string
   temporary: boolean
   unavailable?: boolean
+  lastChat?: SidebarIdentity
   revision: number
   sort: SidebarSort
   pins: SidebarIdentity[]

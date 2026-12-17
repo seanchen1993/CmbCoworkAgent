@@ -1,7 +1,14 @@
 import { onCommittedSidebarDeletion } from "../db/thread-directory-lifecycle"
 import type { IpcMain, IpcMainInvokeEvent, WebContents } from "electron"
 import { getDb, getThreadCore } from "../db"
-import { applyPinChange, readPins, savePinChange, type PinState } from "../db/sidebar-pins"
+import {
+  applyPinChange,
+  readLastChat,
+  readPins,
+  saveLastChat,
+  savePinChange,
+  type PinState
+} from "../db/sidebar-pins"
 import { getUserInfo } from "../storage"
 import { resolveSidebarSession } from "../services/sidebar-session"
 import { matchesThreadIncarnation } from "../services/thread-incarnation"
@@ -158,11 +165,19 @@ export function registerChatSidebar(
     return result
   }
 
-  ipc.handle("threads:sidebar-preferences", (event) => {
+  ipc.handle("threads:sidebar-preferences", (event, includeLastChat?: boolean) => {
     assertSender(event)
     subscribe(event.sender)
     try {
-      return preferences(event)
+      const prefs = preferences(event)
+      if (includeLastChat === true && !prefs.temporary) {
+        const { scope } = checkSession(prefs.session)
+        if (scope) {
+          const lastChat = readLastChat(getDb(), scope)
+          if (lastChat && validIdentity(lastChat)) return { ...prefs, lastChat }
+        }
+      }
+      return prefs
     } catch {
       // Keep the ordinary reader available only with a verified session.
       return {
@@ -174,6 +189,13 @@ export function registerChatSidebar(
         pins: []
       } satisfies SidebarPreferences
     }
+  })
+  ipc.handle("threads:sidebar-remember", (event, target: SidebarIdentity, session: string) => {
+    assertSender(event)
+    const { scope } = checkSession(session)
+    if (!scope) return
+    if (!currentMetadata(target)) throw new Error("会话已变化，无法保存上次位置")
+    saveLastChat(getDb(), scope, target)
   })
   ipc.handle("threads:sidebar-change", write)
   ipc.handle("threads:sidebar-page", async (event, query: SidebarQuery, session: string) => {
