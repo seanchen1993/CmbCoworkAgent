@@ -36,7 +36,36 @@ const labels: Record<AwardView, string> = {
   group: "按组"
 }
 const size = 20
-type State = { key: string; data?: AwardDisplay; error?: string }
+type State = {
+  key: string
+  data?: AwardDisplay
+  error?: string
+  cancelled?: boolean
+  loading?: { stage: string; stop: () => void }
+}
+
+function AwardProgress({ stage, stop }: NonNullable<State["loading"]>) {
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    const started = Date.now()
+    const timer = window.setInterval(
+      () => setSeconds(Math.floor((Date.now() - started) / 1000)),
+      1000
+    )
+    return () => window.clearInterval(timer)
+  }, [])
+  return (
+    <div className="flex items-center gap-3 py-12 text-sm text-muted-foreground">
+      <Loader2 className="size-4 animate-spin" />
+      <span role="status">{stage}…</span>
+      <span className="tabular-nums">{seconds} 秒</span>
+      <Button type="button" size="sm" variant="outline" onClick={stop}>
+        取消查询
+      </Button>
+    </div>
+  )
+}
+
 export function AwardsPanel({
   range,
   rooms,
@@ -53,27 +82,47 @@ export function AwardsPanel({
   const [retry, setRetry] = useState(0)
   const [exporting, setExporting] = useState(false)
   const [message, setMessage] = useState<{ key: string; text: string; error?: boolean }>()
-  const key = JSON.stringify([range.from, range.to, rooms, refreshKey, retry])
+  const { from, to } = range
+  const roomKey = JSON.stringify(rooms)
+  const key = JSON.stringify([from, to, roomKey, refreshKey, retry])
   useEffect(() => {
     const controller = new AbortController()
+    const { signal } = controller
+    signal.addEventListener(
+      "abort",
+      () => {
+        void window.api.dashboard
+          .cancelRequests?.([
+            "dashboard:awardsReport",
+            "dashboard:awardsTeamSkillCoverage",
+            "dashboard:userProfiles:awards-market"
+          ])
+          .catch(() => undefined)
+      },
+      { once: true }
+    )
+    function stop() {
+      controller.abort()
+      setState({ key, cancelled: true })
+    }
+    function progress(stage: string) {
+      if (!signal.aborted) setState({ key, loading: { stage, stop } })
+    }
     setPage(1)
-    setState({ key })
+    progress("正在读取技能和插件")
     setMessage(undefined)
-    void loadAwards(range, rooms, controller.signal)
+    // Only a change of values should restart a long query, not a new array reference.
+    void loadAwards({ from, to }, JSON.parse(roomKey), signal, progress)
       .then((data) => {
-        if (!controller.signal.aborted) setState({ key, data })
+        if (!signal.aborted) setState({ key, data })
       })
       .catch((e) => {
-        if (!controller.signal.aborted)
-          setState({ key, error: e instanceof Error ? e.message : String(e) })
+        if (signal.aborted) return
+        controller.abort()
+        setState({ key, error: e instanceof Error ? e.message : String(e) })
       })
-    return () => {
-      controller.abort()
-      void window.api.dashboard
-        .cancelRequests?.(["dashboard:awardsReport", "dashboard:awardsTeamSkillCoverage"])
-        .catch(() => undefined)
-    }
-  }, [key, range, rooms])
+    return () => controller.abort()
+  }, [key, from, to, roomKey])
   const current = state?.key === key ? state : undefined
   const report = current?.data
   const tables = useMemo(
@@ -155,19 +204,22 @@ export function AwardsPanel({
           {message.text}
         </p>
       )}
-      {current?.error ? (
-        <div role="alert" className="flex items-center gap-3 text-sm text-destructive">
-          {current.error}
+      {current?.error || current?.cancelled ? (
+        <div
+          role={current.error ? "alert" : "status"}
+          className={cn(
+            "flex items-center gap-3 text-sm",
+            current.error ? "text-destructive" : "text-muted-foreground"
+          )}
+        >
+          {current.error ?? "已取消查询"}
           <Button size="sm" variant="outline" onClick={() => setRetry((n) => n + 1)}>
             <RefreshCw className="mr-1 size-3.5" />
-            重试
+            {current.cancelled ? "重新查询" : "重试"}
           </Button>
         </div>
       ) : !table ? (
-        <div role="status" className="flex items-center gap-2 py-12 text-sm text-muted-foreground">
-          <Loader2 className="size-4 animate-spin" />
-          正在读取评奖数据…
-        </div>
+        current?.loading && <AwardProgress key={key} {...current.loading} />
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-3">

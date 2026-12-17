@@ -607,7 +607,7 @@ export const marketApi = {
     }
   },
 
-  async getPlugins(options?: { allowMockOnError?: boolean; silent?: boolean }): Promise<MarketApiResponse> {
+  async getPlugins(options?: { allowMockOnError?: boolean; silent?: boolean; signal?: AbortSignal }): Promise<MarketApiResponse> {
     const cacheKey = "plugins"
     const allowMockOnError = options?.allowMockOnError ?? USE_MARKET_MOCK_ON_ERROR
 
@@ -621,6 +621,7 @@ export const marketApi = {
     try {
       const response = await fetch(ENDPOINTS.list("plugin"), {
         method: "GET",
+        signal: options?.signal,
         headers: {
           "Content-Type": "application/json"
           // Remove placeholder auth token for now
@@ -652,6 +653,7 @@ export const marketApi = {
 
       return result
     } catch (error) {
+      if (options?.signal?.aborted) throw error
       console.error("Error fetching plugins:", error)
       if (allowMockOnError) {
         return getMockMarketResponse("plugin", error)

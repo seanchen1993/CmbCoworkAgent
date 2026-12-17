@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
+import { assembleAwardReport } from "./dashboard-awards-details"
+import { awardAccountId, combineAwardAccounts, type AwardAccount } from "./dashboard-awards-users"
 import * as helpers from "./dashboard-awards-skill"
 import { buildSkillUsageMatchFilter } from "./dashboard-skill-usage"
 import { normalizeSkillQueryName } from "../utils/skill-identifiers"
@@ -19,7 +21,7 @@ interface AwardFetchers {
   fetchSkillUsageSummary: (range: unknown, granularity: string, names: string[]) => Promise<unknown>
   fetchSkillUserStats: (range: unknown, granularity: string, name: string) => Promise<unknown>
   fetchAwardSkillContributions: (range: unknown, names: string[]) => Promise<AwardRow[]>
-  fetchAwardUserApplications: (range: unknown) => Promise<AwardRow[]>
+  fetchAwardUserApplications: (range: unknown, scope?: Row[]) => Promise<AwardAccount[]>
   fetchAwardTeamBenchmark: (range: unknown) => Promise<AwardRow[]>
   fetchAwardTeamSkillCoverage: (
     range: unknown,
@@ -48,6 +50,8 @@ const compiled = ts.transpileModule(usageSource + source.slice(start, end), {
 function fetchers(esQuery: (index: string, body: Row) => Promise<unknown>): AwardFetchers {
   const deps = {
     ...helpers,
+    awardAccountId,
+    combineAwardAccounts,
     buildSkillUsageMatchFilter,
     esQuery,
     getEsIndex: (index: string) => index,
@@ -273,6 +277,115 @@ describe("award fetcher integration", () => {
       skillCount: 2,
       codeStats: { generatedLines: 2101 }
     })
+  })
+
+  it("同一工号跨账号去重 Skill、分页会话和项目，并保留只上报代码的账号", async () => {
+    const profile = (sapId: string) => ({
+      hits: { hits: [{ _source: { sapId, userName: "同名", upperOrgLv1: "甲室" } }] }
+    })
+    const codeStats = makeDashboardCodeStats({
+      generatedLines: 100,
+      deletedLines: 0,
+      measuredGeneratedLines: 50,
+      effectiveGeneratedLines: 40,
+      adoptedLines: 30,
+      pushedEffectiveGeneratedLines: 30,
+      pushedAdoptedLines: 20
+    })
+    const fixture = pagedQuery({
+      "trace:user": [
+        {
+          key: { user: "old" },
+          doc_count: 400,
+          thread_count: { value: 1300 },
+          skill_usage_total: { value: 3 },
+          latest_user_info: profile("123456")
+        },
+        {
+          key: { user: "new" },
+          doc_count: 600,
+          thread_count: { value: 1300 },
+          skill_usage_total: { value: 2 },
+          latest_user_info: profile("")
+        },
+        {
+          key: { user: "other" },
+          doc_count: 50,
+          thread_count: { value: 50 },
+          latest_user_info: profile("80222222")
+        }
+      ],
+      "event:user": [
+        { key: { user: "new" }, latest_user_info: profile("80123456"), codeStats },
+        { key: { user: "code-only" }, latest_user_info: profile("80123456"), codeStats }
+      ],
+      "trace:user,skill": [
+        { key: { user: "old", skill: "review-v1.0.0" } },
+        { key: { user: "new", skill: "review-v2.0.0" } },
+        { key: { user: "new", skill: "writer-v1.0.0" } }
+      ],
+      "trace:user,thread": ["old", "new"].flatMap((user, j) =>
+        Array.from({ length: 1300 }, (_, i) => ({ key: { user, thread: String(i + j * 1250) } }))
+      )
+    })
+    let pages = 0
+    const scope = { term: { upperOrgLv1: "甲室" } }
+    const users = await fetchers(async (index, body) => {
+      if (record(body.aggs).items) {
+        pages++
+        expect(body.query).toMatchObject({
+          bool: {
+            filter: [
+              { bool: { filter: expect.arrayContaining([scope]) } },
+              { terms: { ystId: ["old", "new"] } }
+            ]
+          }
+        })
+      }
+      return fixture(index, body)
+    }).fetchAwardUserApplications(range, [scope])
+    expect(pages).toBe(2)
+    expect(users).toHaveLength(2)
+    const report = assembleAwardReport({
+      range,
+      users,
+      projects: [],
+      pluginCode: new Map(),
+      teams: [],
+      skills: [],
+      bots: [],
+      chats: [],
+      knowledge: [],
+      lean: [],
+      skillUsers: [],
+      skillProjects: [],
+      warnings: [],
+      activity: ["old", "new", "code-only"].map((user) => ({
+        user,
+        room: "甲室",
+        group: "",
+        project: "P",
+        feature: "F",
+        plugin: "插件",
+        turns: 1
+      }))
+    })
+    expect(report.people).toHaveLength(2)
+    expect(report.people[0]).toMatchObject({
+      sapId: "80123456",
+      callCount: 1000,
+      skillUsageCount: 5,
+      skillCount: 2,
+      threadCount: 2550,
+      activity: { projects: 1, features: 1, pluginCalls: 3 },
+      codeStats: {
+        generatedLines: 200,
+        pushedAdoptedLines: 40,
+        inclusivePushedAdoptionRate: 40 / 180
+      }
+    })
+    expect(report.people[0]).not.toHaveProperty("ystIds")
+    expect(report.people[1]).toMatchObject({ sapId: "80222222", threadCount: 50 })
   })
 
   it("keeps rooms, groups and users beyond old limits and joins both levels correctly", async () => {

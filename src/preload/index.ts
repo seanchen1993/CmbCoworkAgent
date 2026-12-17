@@ -4541,7 +4541,7 @@ const api = {
     userProfiles: (
       sapIds: string[],
       options?: {
-        family?: "dashboard-market" | "project-mode-market" | "harness-market" | "customize-market"
+        family?: "dashboard-market" | "project-mode-market" | "awards-market" | "harness-market" | "customize-market"
       }
     ): Promise<{
       success: boolean

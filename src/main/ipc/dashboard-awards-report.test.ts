@@ -211,6 +211,79 @@ describe("award reporting", () => {
     ).toEqual({ samples: 3, points: 400, bugs: 7, density: 0.5, stSamples: 2, stDays: 2 })
     expect(awardEfficiency([]).points).toBeNull()
   })
+  it("同一员工的历史账号合并，保留全部别名并按行数重新计算采纳率", async () => {
+    const d = data()
+    const old = {
+      ...d.users[0],
+      sapId: " 123456 ",
+      ystId: "old-login",
+      userName: "",
+      callCount: 5,
+      codeStats: makeDashboardCodeStats({
+        generatedLines: 100,
+        deletedLines: 0,
+        measuredGeneratedLines: 100,
+        effectiveGeneratedLines: 10,
+        adoptedLines: 10,
+        pushedEffectiveGeneratedLines: 10,
+        pushedAdoptedLines: 5
+      })
+    }
+    d.users.unshift(old)
+    d.projects[0].creatorId = "old-login"
+    d.activity[0].user = "old-login"
+    d.chats[0].user = "old-login"
+    d.skillUsers[0].user = "old-login"
+    d.bots[0].sapId = "123456"
+    const report = assembleAwardReport(d)
+    expect(report.people).toHaveLength(1)
+    expect(report.people[0]).toMatchObject({
+      sapId: id,
+      userName: "张三",
+      callCount: 20,
+      skillUsageCount: 6,
+      toolCallCount: 18,
+      activity: { created: 3, projects: 4, features: 4, chatTurns: 7, chatProjects: 1 },
+      bot: { chatRuns: 2 },
+      knowledge: { totalNum: 18 },
+      efficiency: { points: 100 },
+      codeStats: {
+        generatedLines: 210,
+        adoptedLines: 70,
+        pushedAdoptedLines: 45,
+        inclusiveEffectiveGeneratedLines: 110,
+        measuredAdoptionRate: 70 / 100,
+        inclusiveAdoptionRate: 70 / 110,
+        pushedAdoptionRate: 45 / 60,
+        inclusivePushedAdoptionRate: 45 / 110
+      }
+    })
+    expect(report.plugins[0].userCount).toBe(1)
+    expect(report.lean[0].creatorIds).toEqual([id])
+    expect(report.teams.every((t) => t.activity.skillUsers === 1)).toBe(true)
+    expect(old.sapId).toBe(" 123456 ")
+    const display: AwardDisplay = { ...report, skills: [], plugins: [], teams: [] }
+    const tables = buildAwardTables(display, {})
+    const sheets = awardSheets(display, tables, range, [])
+    const wb = XLSX.read(await buildDashboardExcelBuffer(sheets), { type: "buffer" })
+    expect(XLSX.utils.sheet_to_json(wb.Sheets["技能应用奖"])).toMatchObject([
+      { 用户: "张三", 员工号: id, 调用数: 20, "Push 采纳率（总量）": 45 / 110, "AI 生成行数": 210 }
+    ])
+  })
+
+  it("工号占位符不能把多个用户合成一人，缺工号时按账号回退", () => {
+    const d = data()
+    d.users.push(
+      { ...d.users[0], sapId: "[trace budget exhausted]", ystId: "other-1" },
+      { ...d.users[0], sapId: "[trace budget exhausted]", ystId: "other-2" },
+      { ...d.users[0], sapId: "", ystId: id }
+    )
+    const report = assembleAwardReport(d)
+    expect(report.people).toHaveLength(3)
+    expect(report.people.find((p) => p.sapId === id)?.callCount).toBe(30)
+    expect(report.people.map((p) => p.sapId || p.ystId).sort()).toEqual([id, "other-1", "other-2"])
+  })
+
   it("keeps groups in separate rooms independent, retaining ambiguous names only for their teams", () => {
     const d = data()
     d.users.push({ ...d.users[0], sapId: "80111111", ystId: "111111" })
@@ -279,22 +352,27 @@ describe("award reporting", () => {
           .items
         const keys = JSON.stringify(agg.composite.sources)
         let buckets: unknown[] = []
+        if (
+          index === "trace" &&
+          !keys.includes("rootThreadId") &&
+          JSON.stringify(body.query).includes("must_not") &&
+          !keys.includes("harnessProjectId")
+        )
+          buckets = [{ key: { sap: id, room, group }, doc_count: 8 }]
         if (index === "trace" && keys.includes("rootThreadId"))
           buckets = bindings
             .slice(0, 4)
             .map((root) => ({ key: { root, sap: id, room, group }, doc_count: 2 }))
         if (index === "event" && keys.includes("properties.rootThreadId")) {
           if (agg.aggs) expect(JSON.stringify(body.query)).not.toContain("inactive")
-          buckets = bindings
-            .slice(0, agg.aggs ? 4 : 5)
-            .map((root) => ({
-              key: { sap: id, root },
-              latest: latest({
-                generationMode: "chat",
-                projectFromLean: root !== "b",
-                projectCode: root === "d" ? undefined : "P"
-              })
-            }))
+          buckets = bindings.slice(0, agg.aggs ? 4 : 5).map((root) => ({
+            key: { sap: id, root },
+            latest: latest({
+              generationMode: "chat",
+              projectFromLean: root !== "b",
+              projectCode: root === "d" ? undefined : "P"
+            })
+          }))
         }
         return { aggregations: { items: { buckets } } }
       },

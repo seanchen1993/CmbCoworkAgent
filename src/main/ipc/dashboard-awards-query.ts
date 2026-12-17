@@ -1,7 +1,8 @@
 import type { AwardProject, AwardRange } from "../../shared/dashboard-awards"
 import type { AwardDetailData } from "./dashboard-awards-details"
 import { awardBotAggregation } from "./dashboard-bot-metrics"
-import { fetchAllAwardCompositeBuckets } from "./dashboard-awards-skill"
+import { awardAccountId } from "./dashboard-awards-users"
+import { fetchAllAwardCompositeBuckets, mapAwardBatches } from "./dashboard-awards-skill"
 import { normalizeCodeStatsFromContainer } from "./dashboard-code-stats"
 import { projectModeMainAgentConversationFilter } from "./dashboard-stage-buckets"
 import { CHAT_PROJECT_EVENT } from "../../shared/chat-project"
@@ -62,12 +63,14 @@ export async function fetchAwardDetails(
       const optional = index === "trace" && key !== "project" && key !== "skill"
       return { [key]: { terms: { field, ...(optional ? { missing_bucket: true } : {}) } } }
     })
+    // More lightweight keys per round trip. Keep top_hits and metric pages bounded.
+    const size = aggs ? 500 : 2000
     return fetchAllAwardCompositeBuckets(
       {
         size: 0,
         track_total_hits: false,
         query: queryBody,
-        aggs: { items: { composite: { size: 500, sources }, aggs } }
+        aggs: { items: { composite: { size, sources }, aggs } }
       },
       "items",
       (body) => query(index, body)
@@ -137,7 +140,10 @@ export async function fetchAwardDetails(
     row.name = text(p.name)
     row.plugin = text(p.adapterName)
     row.creatorId =
-      text(p.creatorSapId) || text(p.creatorYstId) || text(hit.sapId) || text(hit.ystId)
+      awardAccountId(text(p.creatorSapId)) ||
+      awardAccountId(text(p.creatorYstId)) ||
+      awardAccountId(text(hit.sapId)) ||
+      awardAccountId(text(hit.ystId))
     row.creator = text(p.creatorUserName) || text(hit.userName)
     row.room = text(p.creatorUpperOrgLv1) || text(hit.upperOrgLv1)
     row.group = text(p.creatorUpperOrgLv0) || text(hit.upperOrgLv0)
@@ -162,7 +168,7 @@ export async function fetchAwardDetails(
     })
   ])
   const owner = (k: Row) => ({
-    user: text(k.sap) || text(k.user),
+    user: awardAccountId(text(k.sap)) || awardAccountId(text(k.user)),
     room: text(k.room),
     group: text(k.group)
   })
@@ -233,71 +239,85 @@ export async function fetchAwardDetails(
   })
   const skillUsers = users.map((r) => owner(record(r.key))).filter((x) => x.user)
 
-  // Query only roots with activity in the period and a binding at some point.
-  // An unbind after the last non-empty project code must still take effect.
-  const chatRows = await scan(
-    "trace",
-    { bool: { filter: [...trace, main], must_not: [exists("harnessProjectId")] } },
-    { ...identity, root: "rootThreadId" }
-  )
-  const active = new Set(
-    chatRows.map((row) => {
-      const k = record(row.key)
-      return projectMetricChatRootKey(text(k.sap), text(k.root))
-    })
-  )
+  // Count all turns per person/organization. Only enumerate thread IDs which could
+  // contribute a project binding. Unbound conversations (even without a root) still count.
+  const chatScope = { bool: { filter: [...trace, main], must_not: [exists("harnessProjectId")] } }
   const rootField = "properties.rootThreadId"
   const bindingEvent = { term: { eventName: CHAT_PROJECT_EVENT } }
   const roots = { sap: "sapId", root: rootField }
-  const candidates = await scan(
-    "event",
-    bool([
-      bindingEvent,
-      { term: { "properties.generationMode": "chat" } },
-      exists("properties.projectCode"),
-      exists(rootField),
-      exists("sapId")
-    ]),
-    roots
-  )
-  const relevant = candidates.flatMap((row) => {
-    const k = record(row.key),
-      sapId = text(k.sap),
-      rootThreadId = text(k.root)
-    return sapId && rootThreadId && active.has(projectMetricChatRootKey(sapId, rootThreadId))
-      ? [{ sapId, rootThreadId }]
-      : []
-  })
-  const bound = new Map<string, string>()
-  for (const chunk of chunkProjectMetricChatRoots(relevant, undefined, 500)) {
-    const bindings = await scan(
+  const [totals, candidates] = await Promise.all([
+    scan("trace", chatScope, identity),
+    scan(
       "event",
-      bool([bindingEvent, projectMetricChatRootFilter(chunk, rootField)]),
-      roots,
-      latest("eventTime", [
-        "properties.generationMode",
-        "properties.projectCode",
-        "properties.projectFromLean"
-      ])
+      bool([
+        bindingEvent,
+        { term: { "properties.generationMode": "chat" } },
+        exists("properties.projectCode"),
+        exists(rootField),
+        exists("sapId")
+      ]),
+      roots
     )
-    if (bindings.length !== chunk.length) throw new Error("对话项目绑定返回不完整")
-    for (const r of bindings) {
-      const k = record(r.key),
-        p = record(source(r).properties),
-        code = text(p.projectCode)
-      if (p.generationMode === "chat" && code)
-        bound.set(
-          projectMetricChatRootKey(text(k.sap), text(k.root)),
-          JSON.stringify([p.projectFromLean === true, code])
-        )
-    }
+  ])
+  const chats = totals.map((r) => ({
+    ...owner(record(r.key)),
+    turns: count(r.doc_count),
+    code: ""
+  }))
+  const activeAccounts = new Set(totals.map((r) => text(record(r.key).sap)).filter(Boolean))
+  const possible = new Map<string, { sapId: string; rootThreadId: string }>()
+  for (const row of candidates) {
+    const k = record(row.key)
+    const sapId = text(k.sap),
+      rootThreadId = text(k.root)
+    if (rootThreadId && activeAccounts.has(sapId))
+      possible.set(projectMetricChatRootKey(sapId, rootThreadId), { sapId, rootThreadId })
   }
-  const chats = chatRows.map((r) => {
-    const k = record(r.key)
-    return {
-      ...owner(k),
-      turns: count(r.doc_count),
-      code: bound.get(projectMetricChatRootKey(text(k.sap), text(k.root))) ?? ""
+  const rootIds = [...new Set(Array.from(possible.values(), (root) => root.rootThreadId))]
+  await mapAwardBatches(rootIds, 2000, async (ids) => {
+    const matched = await scan(
+      "trace",
+      bool([chatScope, { terms: { rootThreadId: ids } }, exists("sapId")]),
+      { ...identity, root: "rootThreadId" }
+    )
+    const relevant = new Map<string, { sapId: string; rootThreadId: string }>()
+    const matches = matched.flatMap((r) => {
+      const k = record(r.key)
+      const key = projectMetricChatRootKey(text(k.sap), text(k.root))
+      const root = possible.get(key)
+      if (!root) return []
+      relevant.set(key, root)
+      return [{ key, person: owner(k) }]
+    })
+    const bound = new Map<string, string>()
+    for (const chunk of chunkProjectMetricChatRoots([...relevant.values()], undefined, 500)) {
+      // Read the latest event including unbinds, even if outside the award period.
+      const bindings = await scan(
+        "event",
+        bool([bindingEvent, projectMetricChatRootFilter(chunk, rootField)]),
+        roots,
+        latest("eventTime", [
+          "properties.generationMode",
+          "properties.projectCode",
+          "properties.projectFromLean"
+        ])
+      )
+      if (bindings.length !== chunk.length) throw new Error("对话项目绑定返回不完整")
+      for (const r of bindings) {
+        const k = record(r.key),
+          p = record(source(r).properties),
+          code = text(p.projectCode)
+        if (p.generationMode === "chat" && code)
+          bound.set(
+            projectMetricChatRootKey(text(k.sap), text(k.root)),
+            JSON.stringify([p.projectFromLean === true, code])
+          )
+      }
+    }
+    // A project contributes a distinct code only. Its turns are already in totals.
+    for (const { key, person } of matches) {
+      const code = bound.get(key)
+      if (code) chats.push({ ...person, turns: 0, code })
     }
   })
   return {

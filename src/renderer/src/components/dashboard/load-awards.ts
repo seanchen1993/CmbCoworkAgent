@@ -158,7 +158,7 @@ async function loadOwners(items: MarketItem[]) {
   const ids = Array.from(new Set(items.flatMap((item) => buildUploaderIdCandidates(item.user_id))))
   const profiles: Record<string, SkillUploaderProfile> = Object.create(null)
   if (!ids.length) return profiles
-  const result = await window.api.dashboard.userProfiles(ids, { family: "project-mode-market" })
+  const result = await window.api.dashboard.userProfiles(ids, { family: "awards-market" })
   if (!result.success || !result.data) throw new Error(result.error || "获取构建者信息失败")
   for (const u of result.data) {
     if (u.sapId)
@@ -188,11 +188,12 @@ function indexItems(items: MarketItem[], plugin: boolean) {
 export async function loadAwards(
   range: AwardRange,
   rooms: string[],
-  signal: AbortSignal
+  signal: AbortSignal,
+  onProgress?: (stage: string) => void
 ): Promise<AwardDisplay> {
   const [skills, plugins] = await Promise.all([
     marketApi.getSkills({ signal }),
-    marketApi.getPlugins({ allowMockOnError: import.meta.env.DEV, silent: true })
+    marketApi.getPlugins({ allowMockOnError: import.meta.env.DEV, silent: true, signal })
   ])
   signal.throwIfAborted()
   if (!skills.success || !skills.data || skills.hasNextPage)
@@ -202,6 +203,7 @@ export async function loadAwards(
   const names = skills.data
     .map((item) => item.name?.trim() || item.filename?.trim())
     .filter(Boolean)
+  onProgress?.("正在汇总评奖数据")
   const [profiles, result] = await Promise.all([
     loadOwners([...skills.data, ...plugins.data]),
     window.api.dashboard.awardsReport(range, names, rooms)
@@ -229,6 +231,7 @@ export async function loadAwards(
   }))
   let coverage: Record<string, number> = {}
   if (groups.length) {
+    onProgress?.("正在核对技能覆盖室数")
     const res = await window.api.dashboard.awardsTeamSkillCoverage(range, groups)
     signal.throwIfAborted()
     if (!res.success || !res.data) throw new Error(res.error || "获取技能覆盖室数失败")

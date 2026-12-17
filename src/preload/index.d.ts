@@ -3306,7 +3306,7 @@ interface CustomAPI {
     userProfiles: (
       sapIds: string[],
       options?: {
-        family?: "dashboard-market" | "project-mode-market" | "harness-market" | "customize-market"
+        family?: "dashboard-market" | "project-mode-market" | "awards-market" | "harness-market" | "customize-market"
       }
     ) => Promise<{ success: boolean; data?: DashboardAllUserItem[]; error?: string }>
     queryAllUser: () => Promise<{

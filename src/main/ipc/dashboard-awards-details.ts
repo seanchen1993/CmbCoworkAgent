@@ -18,12 +18,13 @@ import type {
 import type { KnowledgeUserDetail } from "../../shared/dashboard-knowledge-overview"
 import { normalizeRoomName } from "../../shared/dashboard-knowledge-overview"
 import { readOrgText } from "./dashboard-org-fields"
+import { awardPersonKey, indexAwardUsers, type AwardAccount } from "./dashboard-awards-users"
 import { awardUsageKeys } from "./dashboard-awards-skill"
 
 export interface AwardDetailData {
   range: AwardRange
   skills: AwardContribution[]
-  users: AwardUser[]
+  users: AwardAccount[]
   teams: AwardTeam[]
   projects: AwardProject[]
   lean: AwardLean[]
@@ -116,7 +117,6 @@ const noKnowledge = (): AwardKnowledge => ({
   updateActiveNum: 0,
   readActiveNum: 0
 })
-const personKey = (id: string) => (/^\d{6}$/.test(id) ? "80" + id : id)
 function emptyUser(id: string, name: string, room: string, group: string): AwardUser {
   return {
     sapId: id,
@@ -162,20 +162,12 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
     for (const row of [room, ...(room.children ?? [])]) {
       allTeams.set(teamKey(row.shi, row.group), row)
     }
-  const users = new Map<string, AwardUser>()
+  const { users, knownUser } = indexAwardUsers(data.users)
   const personStats = new Map<string, Activity>()
   const bots = new Map<string, AwardBot>()
-  const byYst = new Map<string, string>()
-  for (const row of data.users) {
-    const key = personKey(row.sapId || row.ystId || "")
-    if (!key) continue
-    if (users.has(key)) throw new Error("评奖用户账号重复，请核对员工号")
-    users.set(key, row)
-    if (row.ystId) byYst.set(row.ystId, key)
-  }
-  const knownUser = (id: string) => byYst.get(id) || personKey(id)
   for (const b of data.bots) {
-    const id = personKey(b.sapId)
+    const id = awardPersonKey(b.sapId)
+    if (!id) continue
     get(users, id, () => emptyUser(b.sapId, b.userName, b.room, b.group))
     const bot = get(bots, id, noBot)
     bot.chatRuns += b.chatRuns
@@ -209,8 +201,8 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
 
   const participants = (user: string, room: string, group: string) => {
     const list = orgs(room, group).map((key) => get(teamStats, key, activity))
-    if (user) {
-      const id = knownUser(user)
+    const id = knownUser(user)
+    if (id) {
       get(users, id, () => emptyUser(user, "", room, group))
       list.push(get(personStats, id, activity))
     }
@@ -225,12 +217,13 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
       project.executed = true
     }
     if (a.feature) get(projectFeatures, a.project, () => new Set()).add(a.feature)
+    const participant = knownUser(a.user)
     for (const row of participants(a.user, a.room, a.group)) {
       addFeature(row, a.project, a.feature)
       if (plugin && a.turns > 0) {
         row.plugins.add(plugin)
         row.pluginCalls += a.turns
-        if (a.user) row.pluginUsers.add(knownUser(a.user))
+        if (participant) row.pluginUsers.add(participant)
       }
     }
     if (!plugin) continue
@@ -238,7 +231,7 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
     addFeature(row, a.project, a.feature)
     row.pluginCalls += a.turns
     if (a.turns > 0) {
-      if (a.user) get(pluginUsers, plugin, () => new Set()).add(knownUser(a.user))
+      if (participant) get(pluginUsers, plugin, () => new Set()).add(participant)
       if (readOrgText(a.room)) get(pluginRooms, plugin, () => new Set()).add(a.room)
     }
   }
@@ -249,8 +242,10 @@ export function assembleAwardReport(data: AwardDetailData): AwardReport {
       addFeature(get(skillStats, key, activity), s.project, s.feature)
   }
   for (const s of data.skillUsers) {
+    const participant = knownUser(s.user)
+    if (!participant) continue
     for (const key of orgs(s.room, s.group))
-      get(teamStats, key, activity).skillUsers.add(knownUser(s.user))
+      get(teamStats, key, activity).skillUsers.add(participant)
   }
   for (const c of data.chats) {
     for (const row of participants(c.user, c.room, c.group)) {

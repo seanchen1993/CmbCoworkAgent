@@ -191,6 +191,8 @@ import {
   demoKnowledgePeople,
   demoOverviewGroups
 } from "./dashboard-knowledge-demo"
+import { isAwardRequest, readForAward } from "./dashboard-awards-request"
+import { awardAccountId, combineAwardAccounts, type AwardAccount } from "./dashboard-awards-users"
 import { assembleAwardReport } from "./dashboard-awards-details"
 import { fetchAwardDetails } from "./dashboard-awards-query"
 import { makeAwardPreview } from "./dashboard-awards-preview"
@@ -502,15 +504,28 @@ function makeEsUnavailableError(
   return new Error("请检查网络连接后重试", { cause: lastError })
 }
 
+interface DashboardEsOptions {
+  timeoutMs?: number
+  outputByteLimit?: number
+  projection?: DashboardEsProjection
+  operation?: "search" | "field_caps"
+}
+
 async function esQuery(
   index: string,
   body: Record<string, unknown>,
-  options?: {
-    timeoutMs?: number
-    outputByteLimit?: number
-    projection?: DashboardEsProjection
-    operation?: "search" | "field_caps"
-  }
+  options?: DashboardEsOptions
+): Promise<unknown> {
+  // Keep the cancellation signal, but don't impose the interactive 15s timer on a report.
+  if (isAwardRequest())
+    return readForAward(() => esQueryOnce(index, body, { ...options, timeoutMs: 0 }))
+  return esQueryOnce(index, body, options)
+}
+
+async function esQueryOnce(
+  index: string,
+  body: Record<string, unknown>,
+  options?: DashboardEsOptions
 ): Promise<unknown> {
   if (options?.operation !== "field_caps") body = excludeTestProjectsFromQuery(index, body)
   const nodes = getEsNodes()
@@ -651,11 +666,11 @@ async function esQuerySmallFallback(
     const controller = new AbortController()
     const abort = (): void => controller.abort(new DashboardRequestCancelledError())
     signal?.addEventListener("abort", abort, { once: true })
-    const timeout = setTimeout(
+    const timeout = timeoutMs === 0 ? undefined : setTimeout(
       () => controller.abort(new Error("Dashboard ES request timed out")),
       timeoutMs
     )
-    timeout.unref()
+    timeout?.unref()
     try {
       const response = await fetch(`${node.replace(/\/+$/, "")}${path}`, {
         method,
@@ -7466,11 +7481,11 @@ async function fetchAwardsReport(range: TimeRange, names: string[], selectedRoom
   const scope: Record<string, unknown>[] = []
   appendOptionalFilter(scope, buildDashboardOrgFilter(opts))
   const warnings: string[] = []
-  const [skills, users] = await Promise.all([
+  // Independent reads share the dashboard worker's four dispatch slots. Avoid
+  // waiting for the slowest skill batch before starting the other datasets.
+  const [skills, users, teams, details, facts, knowledge] = await Promise.all([
     fetchAwardSkillContributions(range, names, scope),
-    fetchAwardUserApplications(range, scope)
-  ])
-  const [teams, details] = await Promise.all([
+    fetchAwardUserApplications(range, scope),
     fetchAwardTeamBenchmark(range, scope),
     fetchAwardDetails(
       (index, body) => esQuery(getEsIndex(index), body),
@@ -7478,9 +7493,7 @@ async function fetchAwardsReport(range: TimeRange, names: string[], selectedRoom
       scope,
       buildProjectModeCodeAggs(null, range),
       botOverviewFilters(range, "custom", opts)
-    )
-  ])
-  const [facts, knowledge] = await Promise.all([
+    ),
     fetchPersonalEfficiencyProjectContext(
       { range, upperOrgLv1: rooms, factRefreshKey: Date.now() },
       projectMetricDependencies(access)
@@ -7542,6 +7555,7 @@ async function fetchAwardComposite(
 // 限制单次请求大小，全部候选分批查询。
 const AWARD_QUERY_BATCH_SIZE = 100
 const AWARD_COMPOSITE_PAGE_SIZE = 500
+const AWARD_KEY_PAGE_SIZE = 2000
 
 /**
  * 技能贡献奖：对给定「个人构建」技能名集，按技能聚合跨室数 / 使用人数 / 调用数（trace 侧）
@@ -7636,7 +7650,7 @@ async function fetchAwardSkillContributions(
 async function fetchAwardUserApplications(
   range: TimeRange,
   scope: Record<string, unknown>[] = []
-): Promise<DashboardAwardUserApplication[]> {
+): Promise<AwardAccount[]> {
   requireDashboardAwardsAccess()
 
   const traceBody = {
@@ -7715,7 +7729,7 @@ async function fetchAwardUserApplications(
     aggs: {
       users: {
         composite: {
-          size: AWARD_COMPOSITE_PAGE_SIZE,
+          size: AWARD_KEY_PAGE_SIZE,
           sources: [
             { user: { terms: { field: "ystId" } } },
             { skill: { terms: { field: "usedSkills" } } }
@@ -7729,11 +7743,10 @@ async function fetchAwardUserApplications(
     fetchAwardComposite("event", eventBody, "users"),
     fetchAwardComposite("trace", skillBody, "users")
   ])
-  const skillCounts = countAwardDistinctSkills(skillList, (key) => asString(key.user))
-  const codeByYst = new Map<string, DashboardCodeStats>()
+  const eventsByYst = new Map<string, Record<string, unknown>>()
   for (const bucket of eventList) {
     const yst = asString(asRecord(bucket.key).user)
-    if (yst) codeByYst.set(yst, normalizeCodeStatsFromContainer(bucket))
+    if (yst) eventsByYst.set(yst, bucket)
   }
 
   // A code event may be reported without a trace. Include its owner exactly once.
@@ -7743,31 +7756,56 @@ async function fetchAwardUserApplications(
     if (id && !traceUsers.has(id))
       traceList.push({ key: row.key, doc_count: 0, latest_user_info: row.latest_user_info })
   }
-  return traceList
+  const latestProfile = (bucket?: Record<string, unknown>) => {
+    const hits = asRecord(asRecord(bucket?.latest_user_info).hits).hits
+    return asRecord(asRecord(Array.isArray(hits) ? hits[0] : undefined)._source)
+  }
+  const rows = traceList
     .map((b): DashboardAwardUserApplication | null => {
       const bucket = asRecord(b)
       const yst = asString(asRecord(bucket.key).user)
       if (!yst) return null
-      const hits = asRecord(asRecord(bucket.latest_user_info).hits).hits
-      const firstHit = asRecord(Array.isArray(hits) ? hits[0] : undefined)
-      const src = asRecord(firstHit._source)
+      const event = eventsByYst.get(yst)
+      const src = latestProfile(bucket)
+      const fallback = latestProfile(event)
       return {
-        sapId: asString(src.sapId),
+        sapId: awardAccountId(asString(src.sapId)) || awardAccountId(asString(fallback.sapId)),
         ystId: yst,
-        userName: asString(src.userName),
+        userName: readOrgText(src.userName) || readOrgText(fallback.userName) || "",
         orgName: readOrgText(src.orgName),
         upperOrgLv0: readOrgText(src.upperOrgLv0),
         upperOrgLv1: readOrgText(src.upperOrgLv1),
         callCount: asNumber(bucket.doc_count),
-        skillCount: skillCounts.get(yst) ?? 0,
+        skillCount: 0,
         skillUsageCount: asNumber(asRecord(bucket.skill_usage_total).value),
         toolCallCount: asNumber(asRecord(bucket.tool_calls).value),
         threadCount: asNumber(asRecord(bucket.thread_count).value),
         featureCount: asNumber(asRecord(bucket.feature_count).value),
-        codeStats: codeByYst.get(yst) ?? null
+        codeStats: event ? normalizeCodeStatsFromContainer(event) : null
       }
     })
     .filter((x): x is DashboardAwardUserApplication => x !== null)
+  return combineAwardAccounts(rows, skillList, (logins) =>
+    fetchAwardComposite(
+      "trace",
+      {
+        size: 0,
+        query: { bool: { filter: [traceBody.query, { terms: { ystId: logins } }] } },
+        aggs: {
+          items: {
+            composite: {
+              size: AWARD_KEY_PAGE_SIZE,
+              sources: [
+                { user: { terms: { field: "ystId" } } },
+                { thread: { terms: { field: "threadId" } } }
+              ]
+            }
+          }
+        }
+      },
+      "items"
+    )
+  )
 }
 
 /** 团队标杆奖：单个组织桶的 trace 侧指标聚合（室级与组级共用）。 */
@@ -7855,7 +7893,7 @@ async function fetchAwardTeamBenchmark(
     size: 0,
     query,
     aggs: {
-      items: { composite: { size: AWARD_COMPOSITE_PAGE_SIZE, sources }, ...(aggs ? { aggs } : {}) }
+      items: { composite: { size: aggs ? AWARD_COMPOSITE_PAGE_SIZE : AWARD_KEY_PAGE_SIZE, sources }, ...(aggs ? { aggs } : {}) }
     }
   })
   // 分别分页读取室、组、用户、技能，避免嵌套 terms 的容量截断与桶数膨胀。
@@ -7993,7 +8031,7 @@ async function fetchAwardTeamSkillCoverage(
       aggs: {
         items: {
           composite: {
-            size: AWARD_COMPOSITE_PAGE_SIZE,
+            size: AWARD_KEY_PAGE_SIZE,
             sources: [
               { shi: { terms: { field: "upperOrgLv1" } } },
               { skill: { terms: { field: "usedSkills" } } }
@@ -15655,9 +15693,11 @@ async function fetchKnowledgePeopleForScope(
     return { items: demoKnowledgePeople(getDemoKnowledgeRoomIds(), orgIds) }
   }
   const url = (import.meta.env.VITE_KNOWLEDGE_OVERVIEW_BASE_URL as string | undefined)?.trim() ?? ""
-  return {
-    items: await fetchKnowledgeUserDetailList(url, orgIds, getDashboardRequestSignal())
-  }
+  const signal = getDashboardRequestSignal()
+  const items = isAwardRequest()
+    ? await readForAward(() => fetchKnowledgeUserDetailList(url, orgIds, signal, fetch, 0))
+    : await fetchKnowledgeUserDetailList(url, orgIds, signal)
+  return { items }
 }
 
 function requireKnowledgeDrilldownRoom(roomId: string, opts: OrgFilterOptions | undefined): void {
@@ -16804,6 +16844,7 @@ function getSkillEvalRequestFamily(options?: DashboardSkillEvalOptions): string 
 type DashboardUserProfilesFamily =
   | "dashboard-market"
   | "project-mode-market"
+  | "awards-market"
   | "harness-market"
   | "customize-market"
 
@@ -16814,6 +16855,7 @@ interface DashboardUserProfilesOptions {
 const DASHBOARD_USER_PROFILES_FAMILIES = new Set<DashboardUserProfilesFamily>([
   "dashboard-market",
   "project-mode-market",
+  "awards-market",
   "harness-market",
   "customize-market"
 ])
