@@ -15,7 +15,10 @@ import {
 } from "./RequirementQuickStartPreparationDialog"
 import { RequirementConversationView } from "./RequirementConversationView"
 import { RequirementHistoryView } from "./RequirementHistoryView"
-import { REQUIREMENT_SPACE_STATUS_LABELS } from "./requirement-space-status-labels"
+import {
+  REQUIREMENT_SPACE_STATUS_GROUPS,
+  REQUIREMENT_SPACE_STATUS_LABELS
+} from "./requirement-space-status-labels"
 import {
   remoteFeatureRelationId,
   type RemoteFeature,
@@ -466,7 +469,9 @@ export function RequirementEntryView({
         requirementSpacePage + 1,
         requirementSpacePageSize,
         mineOnly ? currentUserId : requirementSpaceKeywords,
-        requirementSpaceStatus ? [requirementSpaceStatus] : []
+        REQUIREMENT_SPACE_STATUS_GROUPS.find(
+          (group) => group.value === requirementSpaceStatus
+        )?.statuses.slice() ?? []
       )
       .then((page) => {
         if (cancelled) return []

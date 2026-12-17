@@ -1,5 +1,5 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react"
-import { ChevronLeft, ChevronRight, Info, Plus, Search } from "lucide-react"
+import { useDeferredValue, useEffect, useMemo, useState } from "react"
+import { Database, Plus, Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -22,7 +22,10 @@ import { useAppStore } from "@/lib/store"
 import { useRequirementStore } from "./requirement-store"
 import { filterRequirements, type RequirementSourceFilter } from "./requirement-history-filter"
 import { REQUIREMENT_SPACE_LIST_QUERY_KEY } from "./requirement-navigation"
-import { REQUIREMENT_SPACE_STATUS_LABELS } from "./requirement-space-status-labels"
+import {
+  REQUIREMENT_SPACE_STATUS_GROUPS,
+  REQUIREMENT_SPACE_STATUS_LABELS
+} from "./requirement-space-status-labels"
 
 const sourceFilters: Array<{ value: RequirementSourceFilter; label: string }> = [
   { value: "local", label: "本地" },
@@ -51,10 +54,11 @@ const localStatuses = [
   }
 ] as const
 type LocalStatus = (typeof localStatuses)[number]["value"]
-const spaceStatuses = Object.entries(REQUIREMENT_SPACE_STATUS_LABELS)
-  // DEVELOPING is display-only: the Space API does not accept it as a filter.
-  .filter(([value]) => value !== "CHECKING_SUCCESS" && value !== "DEVELOPING")
-  .map(([value, label]) => ({ value, label }))
+const spaceStatuses = REQUIREMENT_SPACE_STATUS_GROUPS.map(({ value, label, statuses }) => ({
+  value,
+  label,
+  description: statuses.map((status) => REQUIREMENT_SPACE_STATUS_LABELS[status]).join("、")
+}))
 
 function StatusFilterRow({
   options,
@@ -67,64 +71,40 @@ function StatusFilterRow({
   onChange: (status: string) => void
   label: string
 }): React.JSX.Element {
-  const rowRef = useRef<HTMLDivElement>(null)
-
   return (
-    <div className="mb-3 flex shrink-0 items-center gap-2" aria-label={label}>
-      <button
-        type="button"
-        aria-label="向左查看更多状态"
-        onClick={() =>
-          rowRef.current?.scrollBy({ left: -rowRef.current.clientWidth * 0.8, behavior: "smooth" })
-        }
-        className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background-elevated"
-      >
-        <ChevronLeft className="size-4" />
-      </button>
-      <div ref={rowRef} className="flex min-w-0 flex-1 gap-2 overflow-x-hidden whitespace-nowrap">
-        {[{ value: "", label: "全部状态" }, ...options].map(
-          ({ value, label: optionLabel, description }) => {
-            const button = (
-              <button
-                type="button"
-                aria-pressed={selected === value}
-                onClick={() => onChange(value)}
-                className={cn(
-                  "shrink-0 rounded-full border px-3 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  selected === value
-                    ? "border-primary bg-primary text-primary-foreground"
-                    : "border-border bg-background-elevated text-muted-foreground hover:border-primary/50 hover:text-foreground"
-                )}
+    <div className="flex min-w-[280px] flex-1 flex-wrap items-center gap-2" aria-label={label}>
+      {[{ value: "", label: "全部状态" }, ...options].map(
+        ({ value, label: optionLabel, description }) => {
+          const button = (
+            <button
+              type="button"
+              aria-pressed={selected === value}
+              onClick={() => onChange(value)}
+              className={cn(
+                "shrink-0 rounded-full border px-3 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                selected === value
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border bg-background-elevated text-muted-foreground hover:border-primary/50 hover:text-foreground"
+              )}
+            >
+              {optionLabel}
+            </button>
+          )
+          return description ? (
+            <Tooltip key={value}>
+              <TooltipTrigger asChild>{button}</TooltipTrigger>
+              <TooltipContent
+                side="bottom"
+                className="max-w-64 whitespace-normal text-xs leading-relaxed"
               >
-                {optionLabel}
-              </button>
-            )
-            return description ? (
-              <Tooltip key={value}>
-                <TooltipTrigger asChild>{button}</TooltipTrigger>
-                <TooltipContent
-                  side="bottom"
-                  className="max-w-64 whitespace-normal text-xs leading-relaxed"
-                >
-                  {description}
-                </TooltipContent>
-              </Tooltip>
-            ) : (
-              <div key={value}>{button}</div>
-            )
-          }
-        )}
-      </div>
-      <button
-        type="button"
-        aria-label="向右查看更多状态"
-        onClick={() =>
-          rowRef.current?.scrollBy({ left: rowRef.current.clientWidth * 0.8, behavior: "smooth" })
+                {description}
+              </TooltipContent>
+            </Tooltip>
+          ) : (
+            <div key={value}>{button}</div>
+          )
         }
-        className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background-elevated"
-      >
-        <ChevronRight className="size-4" />
-      </button>
+      )}
     </div>
   )
 }
@@ -303,14 +283,6 @@ export function RequirementHistoryView({
         <div className="min-h-0 flex-1 overflow-hidden px-5 py-4 lg:px-7">
           <div className="mx-auto flex h-full min-h-0 w-full max-w-[2200px] flex-col">
             <header className="mb-4 flex flex-wrap items-center gap-3">
-              <div className="mr-2 flex items-center gap-2.5">
-                <h1 className="text-[16px] font-bold tracking-tight text-foreground">
-                  全部需求/特性
-                </h1>
-                <span className="rounded-md bg-muted px-2 py-1 text-xs font-semibold tabular-nums text-muted-foreground">
-                  {sourceFilter === "space" ? requirementSpaceTotal : visibleRequirements.length}
-                </span>
-              </div>
               <div
                 className="flex h-9 items-center rounded-lg bg-background-interactive p-1"
                 aria-label="需求来源筛选"
@@ -366,7 +338,7 @@ export function RequirementHistoryView({
                 </button>
               </div>
               <form
-                className="relative min-w-[240px] flex-1 xl:max-w-[420px]"
+                className="relative w-[260px] max-w-full shrink-0"
                 onSubmit={(event) => {
                   event.preventDefault()
                   setQuery(searchInput)
@@ -392,25 +364,47 @@ export function RequirementHistoryView({
                   </span>
                 )}
               </form>
+              {sourceFilter === "space" && !spaceOrgLocked && (
+                <RequirementSpaceTreeSelect
+                  namespaces={spaceNamespaces}
+                  organizationTree={spaceOrganizationTree}
+                  selectedOrgId={selectedSpaceOrgId}
+                  loading={requirementSpaceLoading}
+                  onSelect={onSelectSpaceOrgId}
+                />
+              )}
+              {sourceFilter === "space" ? (
+                <StatusFilterRow
+                  key="space"
+                  options={spaceStatuses}
+                  selected={selectedSpaceStatus}
+                  onChange={onSpaceStatusChange}
+                  label="需求空间状态筛选"
+                />
+              ) : (
+                <StatusFilterRow
+                  key="local"
+                  options={localStatuses}
+                  selected={selectedLocalStatus}
+                  onChange={(status) => setSelectedLocalStatus(status as LocalStatus | "")}
+                  label="本地需求状态筛选"
+                />
+              )}
               {sourceFilter === "space" && (
-                <div className="flex min-w-0 max-w-full items-center gap-2">
-                  {!spaceOrgLocked && (
-                    <RequirementSpaceTreeSelect
-                      namespaces={spaceNamespaces}
-                      organizationTree={spaceOrganizationTree}
-                      selectedOrgId={selectedSpaceOrgId}
-                      loading={requirementSpaceLoading}
-                      onSelect={onSelectSpaceOrgId}
-                    />
-                  )}
-                  <div
-                    className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
-                    role="note"
-                  >
-                    <Info className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                    <span>此处数据与「精益之星 → 交付规划 → 需求池」一致。</span>
-                  </div>
-                </div>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label="查看需求空间数据来源"
+                      className="flex size-8 shrink-0 items-center justify-center rounded-lg text-primary hover:bg-background-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <Database className="size-4" aria-hidden="true" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    此处数据与「精益之星 → 交付规划 → 需求池」一致。
+                  </TooltipContent>
+                </Tooltip>
               )}
               {sourceFilter === "local" && (
                 <div className="ml-auto flex items-center gap-2">
@@ -434,23 +428,6 @@ export function RequirementHistoryView({
               )}
             </header>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              {sourceFilter === "space" ? (
-                <StatusFilterRow
-                  key="space"
-                  options={spaceStatuses}
-                  selected={selectedSpaceStatus}
-                  onChange={onSpaceStatusChange}
-                  label="需求空间状态筛选"
-                />
-              ) : (
-                <StatusFilterRow
-                  key="local"
-                  options={localStatuses}
-                  selected={selectedLocalStatus}
-                  onChange={(status) => setSelectedLocalStatus(status as LocalStatus | "")}
-                  label="本地需求状态筛选"
-                />
-              )}
               {sourceFilter === "space" ? (
                 <RequirementSpaceList
                   requirements={requirements}
