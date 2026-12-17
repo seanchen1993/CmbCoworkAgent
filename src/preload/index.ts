@@ -1,3 +1,7 @@
+import type {
+  DesignRequirementPageRequest, DesignRequirementPageResult,
+  DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
+} from "../shared/requirement-design-source"
 import type { ConversationSubject } from "../shared/conversation-subject"
 import type { DesignAttachmentApi, DesignAttachmentThreadApi } from "../shared/design-capability"
 import { DESIGN_ATTACHMENT_IPC } from "../shared/design-capability-ipc"
@@ -5248,6 +5252,10 @@ const api = {
     }> => ipcRenderer.invoke("design:commit-import-package", params),
     importPageAssets: (request: DesignImportPageAssetsRequest) =>
       ipcRenderer.invoke("design:import-page-assets", request) as Promise<DesignImportPageAssetsResult>,
+    readRequirementDesignPage: (request: DesignRequirementPageRequest): Promise<DesignRequirementPageResult> =>
+      ipcRenderer.invoke("design:read-requirement-design-page", request),
+    recoverRequirementBaseline: (request: DesignRequirementBaselineRecoveryRequest): Promise<DesignRequirementBaselineRecoveryResult> =>
+      ipcRenderer.invoke("design:recover-requirement-baseline", request),
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",

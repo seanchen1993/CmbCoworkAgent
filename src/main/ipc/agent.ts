@@ -1,3 +1,4 @@
+import type { RequirementDesignTurnLease } from "./requirements"
 import { canPreviewSystemPrompt } from "../agent/system-prompt-preview-access"
 import { waitForAbort } from "../utils/wait-for-abort"
 import { getRequirementAllowedSkillNames } from "../../shared/requirement-skills"
@@ -8061,6 +8062,7 @@ export function registerAgentHandlers(
         let soloTaskTraceManager: SoloTaskTraceManager | undefined
         let invokeFinalOutcome: "success" | "unknown" = "success"
         let invokeFinalReason: string | undefined
+        let requirementDesignTurn: RequirementDesignTurnLease | null = null
         const markInvokeIncomplete = (reason: string): void => {
           invokeFinalOutcome = "unknown"
           invokeFinalReason = reason
@@ -8349,6 +8351,14 @@ export function registerAgentHandlers(
             return
           }
 
+          if (!isInternalNotificationTurn && typeof metadata.requirementId === "string") {
+            const { claimRequirementDesignTurn } = await import("./requirements")
+            requirementDesignTurn = await claimRequirementDesignTurn({
+              reqId: metadata.requirementId, threadId, workspacePath,
+              turnId: turnState.turnId ?? runToken, runToken
+            })
+            throwIfInvokeAborted()
+          }
           // Fire SessionStart once per thread lifetime (not per turn). SessionEnd fires when the
           // thread is deleted (threads:delete) or the app is quitting.
           const sessionStart = fireSessionStartOnce(
@@ -9182,6 +9192,9 @@ export function registerAgentHandlers(
             })
           }
 
+          if (requirementDesignTurn) {
+            effectiveMessage = [effectiveMessage, requirementDesignTurn.prompt].join("\n\n")
+          }
           const augmentedUserFields = {
             id: userMessageId,
             content: effectiveMessage,
@@ -10761,6 +10774,11 @@ export function registerAgentHandlers(
             if (imageAdmission && invokeFinalOutcome === "success") {
               imageAwaitingContinuation = await graphStillHasImageWork(threadId, () => agent!.getState(streamConfig))
             }
+            if (requirementDesignTurn && invokeFinalOutcome === "success") {
+              const { settleRequirementDesignTurn } = await import("./requirements")
+              await settleRequirementDesignTurn(requirementDesignTurn, "success")
+              requirementDesignTurn = null
+            }
             if (!autoModeTerminal) {
               if (invokeFinalOutcome === "success") {
                 markAutoModeTerminal("success", "normal")
@@ -11299,6 +11317,14 @@ export function registerAgentHandlers(
             turnStateShouldDispose = true
           }
         } finally {
+          if (requirementDesignTurn) {
+            try {
+              const { settleRequirementDesignTurn } = await import("./requirements")
+              await settleRequirementDesignTurn(requirementDesignTurn, "failed")
+            } catch (error) {
+              console.warn("[Agent] Failed to release design requirement generation", error)
+            }
+          }
           // The gate's per-run state is process-global; every exit of this
           // physical run (success, throw, abort) must drop it or the map grows
           // for the process lifetime and a later run reusing the key would read

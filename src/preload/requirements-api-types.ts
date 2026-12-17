@@ -1,13 +1,20 @@
+import type {
+  BindRequirementDesignPrototypeRequest, CreateRequirementDesignSourceRequest, DesignRequirementPageSummary,
+  DesignRequirementSourceErrorCode, RefreshRequirementDesignSourceRequest, RequirementDesignSourceStatusRequest,
+  RequirementDesignSourceStatusResult, SyncBoundRequirementDesignPrototypeRequest
+} from "../shared/requirement-design-source"
 import type { RequirementRuntimeItem } from "../main/ipc/requirements"
 
 type RequirementResult = {
   success: boolean
   requirement?: RequirementRuntimeItem
   error?: string
+  code?: DesignRequirementSourceErrorCode
 }
 
 type RequirementManifestResult = RequirementResult & {
   manifest?: RequirementRuntimeItem["prdManifest"]
+  manifestHash?: string
 }
 
 export interface RequirementsApi {
@@ -29,8 +36,13 @@ export interface RequirementsApi {
       skillInstructions?: string
       attachments?: Array<{ fileName: string; bytes: ArrayBuffer }>
       backgroundUrls?: string[]
+      design?: CreateRequirementDesignSourceRequest
     }
-  }) => Promise<RequirementResult>
+  }) => Promise<RequirementResult & { generationId?: string; existingRequirementIds?: string[] }>
+  getDesignSourceStatus: (payload: RequirementDesignSourceStatusRequest) => Promise<RequirementDesignSourceStatusResult>
+  refreshDesignSource: (payload: RefreshRequirementDesignSourceRequest) => Promise<
+    RequirementResult & { generationId?: string; draft?: string; pages?: DesignRequirementPageSummary[] }
+  >
   getWorkDir: () => Promise<string | null>
   createDesignWorkspace: (payload: { requirementId: string; title: string }) => Promise<{
     success: boolean
@@ -56,6 +68,7 @@ export interface RequirementsApi {
     reqId: string
     threadId: string
     development?: boolean
+    bindDesignGenerationId?: string
   }) => Promise<RequirementResult>
   detachThread: (payload: { reqId: string; threadId: string }) => Promise<RequirementResult>
   resetDevelopment: (reqId: string) => Promise<
@@ -131,10 +144,12 @@ export interface RequirementsApi {
     prdFilePath: string
     prototypeFilePath: string
     workspacePath: string
-  }) => Promise<{
+  } | SyncBoundRequirementDesignPrototypeRequest) => Promise<{
     success: boolean
     relativePath?: string
+    sourceRevision?: "live" | "snapshot"
     error?: string
+    code?: DesignRequirementSourceErrorCode
   }>
   getFunctionHtml: (payload: { workspacePath: string; requirementFilePath: string }) => Promise<{
     success: boolean
@@ -150,11 +165,10 @@ export interface RequirementsApi {
     htmlFile?: string
     htmlId: string
     fullPrd?: boolean
-  }) => Promise<{
-    success: boolean
+  } | BindRequirementDesignPrototypeRequest) => Promise<RequirementManifestResult & {
     htmlFile?: string
     htmlId?: string
-    error?: string
+    prototypeDesignPageKey?: string
   }>
   syncManifest: (payload: {
     reqId: string

@@ -1,3 +1,4 @@
+import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
 import type { CanvasImageRef, CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
 import type { DesignBrief, DesignOutputMode } from "../../../../shared/managed-design-session"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
@@ -358,6 +359,8 @@ export interface DesignApprovalRequest {
 }
 
 export interface TabState {
+  /** Captured by the main process at the point of import. */
+  requirementOrigin?: DesignRequirementOrigin
   outputMode?: DesignOutputMode
   brief?: DesignBrief
   canvas?: CanvasSessionMeta

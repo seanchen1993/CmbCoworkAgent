@@ -1,3 +1,4 @@
+import type { DesignRequirementOrigin } from "../../../shared/requirement-design-source"
 import { realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import { runSchemaMigration } from "../../db/schema-migration"
@@ -245,7 +246,11 @@ export class DesignSessionStore {
       [row.id]
     ).map((message) => JSON.parse(String(message.payload)) as Message)
     const ui = this.rows("SELECT payload FROM design_session_ui WHERE session_id = ?", [row.id])[0]
-    const state = { ...JSON.parse(String(row.state)), ...(ui ? JSON.parse(String(ui.payload)) : {}), messages }
+    const durableState = JSON.parse(String(row.state))
+    const state = { ...durableState, ...(ui ? JSON.parse(String(ui.payload)) : {}), messages }
+    // A UI projection never owns import provenance.
+    if (durableState.requirementOrigin) state.requirementOrigin = durableState.requirementOrigin
+    else delete state.requirementOrigin
     state.selectedModelId = normalizeDesignModelId(state.selectedModelId)
     if (state.draftPreview) {
       const draft = this.rows(
@@ -351,7 +356,8 @@ export class DesignSessionStore {
     completedRun?: { id: string; status: string },
     patchJournal?: DesignPatchJournal,
     editReceipt?: DesignEditReceipt,
-    canvasCommit?: CanvasCommit
+    canvasCommit?: CanvasCommit,
+    trustedOrigin?: DesignRequirementOrigin
   ): void {
     const { messages, ...state } = snapshot.state
     this.db.run("BEGIN IMMEDIATE")
@@ -361,9 +367,14 @@ export class DesignSessionStore {
         this.saveCanvas(snapshot.id, snapshot.workspacePath, canvasCommit)
       }
       const previous = this.rows(
-        "SELECT json_extract(state, '$.html') AS html, json_extract(state, '$.artifactPackage.version') AS packageVersion, json_extract(meta, '$.lastSubmittedAt') AS lastSubmittedAt, workspace_path, workspace_revision FROM design_sessions WHERE id=?",
+        "SELECT json_extract(state, '$.html') AS html, json_extract(state, '$.artifactPackage.version') AS packageVersion, json_extract(state, '$.requirementOrigin') AS requirementOrigin, json_extract(meta, '$.lastSubmittedAt') AS lastSubmittedAt, workspace_path, workspace_revision FROM design_sessions WHERE id=?",
         [snapshot.id]
       )[0]
+      const origin = trustedOrigin ?? (typeof previous?.requirementOrigin === "string"
+        ? JSON.parse(previous.requirementOrigin) as DesignRequirementOrigin
+        : undefined)
+      if (origin) state.requirementOrigin = origin
+      else delete state.requirementOrigin
       const workspaceChanged = previous && previous.workspace_path !== snapshot.workspacePath && workspaceIdentity(previous.workspace_path as string | null) !== workspaceIdentity(snapshot.workspacePath)
       const workspaceRevision = Number(previous?.workspace_revision ?? 0) + Number(Boolean(workspaceChanged))
       if (workspaceChanged) {

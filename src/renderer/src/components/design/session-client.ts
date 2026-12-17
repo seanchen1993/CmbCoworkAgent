@@ -65,8 +65,12 @@ export class DesignSessionClient {
     if (this.canvasAttachment?.attachmentId === attachment.attachmentId) this.canvasAttachment = undefined
   }
 
-  async flushCanvas() {
-    if (this.canvasAttachment) await window.api.design.canvas.flush(this.canvasAttachment)
+  async flushCanvas(sessionId?: string) {
+    const attachment = this.canvasAttachment
+    if (sessionId && attachment?.sessionId !== sessionId) throw new Error("画布尚未就绪")
+    if (!attachment) return
+    await window.api.design.canvas.flush(attachment)
+    if (sessionId && this.canvasAttachment !== attachment) throw new Error("画布已切换，无法确认编辑已保存")
   }
 
   connect(): void {

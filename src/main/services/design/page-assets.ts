@@ -22,6 +22,7 @@ const pathParts = (value: string): string[] => value.replace(/\\/g, "/").split("
 export function isForbiddenDesignHostPath(relativePath: string): boolean {
   return pathParts(relativePath.toLowerCase()).some((part) =>
     part === ".host" || part === "versions" || part === "drafts" || part === "artifact.json" ||
+    part === "requirement-baselines" ||
     /^\.(draft|source|direct|patch|page-asset)-/.test(part) || part.includes(".projection-")
   )
 }

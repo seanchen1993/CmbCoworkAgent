@@ -1100,7 +1100,9 @@ export function registerDesignCanvasHandlers(options: {
         workspace: data.workspace, requestId: "dom_" + canvasHash(request.jobId + ":" + request.commandId),
         source: data.source, title: data.title, scene: JSON.stringify(data.compiled.scene),
         preferredModelId: typeof request.preferredModelId === "string" ? request.preferredModelId : undefined,
-        diagnostics: data.compiled.diagnostics, preview: data.preview, designSystem, signal
+        diagnostics: data.compiled.diagnostics, preview: data.preview, designSystem, signal,
+        requirementImport: { origin: data.requirementOrigin, conversion: data.conversion,
+          comparisonScene: data.comparisonScene, packageKind: data.packageKind }
       })
       if (!event.sender.isDestroyed()) options.watch?.(event.sender, snapshot.id)
       return { status: "created" as const, session: snapshot }

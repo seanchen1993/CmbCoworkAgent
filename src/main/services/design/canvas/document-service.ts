@@ -1,9 +1,13 @@
+import { randomUUID } from "node:crypto"
+import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
+import { canvasRequirementOrigin, classifyRequirementOrigin } from "../requirement-source"
+import { REQUIREMENT_BASELINES_DIR, readRequirementBaseline, writeDesignSourceBundle } from "../requirement-baseline"
 import { isSameGitWorkspacePath } from "../../../../shared/workspace-path"
 import { CodegenError, type CodegenScope } from "../../../../shared/design-codegen"
 import type { DesignArtboardItem } from "../../../../shared/design-capability"
 import { CanvasImageAssets, type inspectCanvasImage } from "./image-assets"
 import type { DesignSystemInfo } from "../../../../shared/design-system"
-import { realpath, stat } from "node:fs/promises"
+import { lstat, readFile, realpath, stat } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import type {
   CanvasBatchResult,
@@ -166,6 +170,12 @@ export class CanvasDocumentService {
     diagnostics?: CanvasDiagnostic[]
     preview?: Uint8Array
     signal?: AbortSignal
+    requirementImport?: {
+      origin?: DesignRequirementOrigin
+      conversion?: boolean
+      comparisonScene?: string
+      packageKind?: "html" | "zip"
+    }
   }) {
     if (typeof options.requestId !== "string" || !/^[\w-]{1,128}$/.test(options.requestId))
       throw new Error("无效的创建请求")
@@ -193,6 +203,20 @@ export class CanvasDocumentService {
         if (options.preview) await this.files.writePreview(workspace, id, 0, options.preview)
         options.signal?.throwIfAborted()
         const source = options.source ?? "blank"
+        const importSource = options.requirementImport
+        let origin = importSource?.conversion ? importSource.origin : canvasRequirementOrigin(source, importSource?.packageKind)
+        if (origin?.generationScope === "delta") {
+          if (importSource?.comparisonScene) {
+            const idForBaseline = randomUUID()
+            const directory = await this.files.root(workspace, id)
+            const sealed = await writeDesignSourceBundle(join(directory, REQUIREMENT_BASELINES_DIR),
+              idForBaseline, "scene.json", [{ path: "scene.json", data: importSource.comparisonScene }], options.signal)
+            origin = { ...origin, baseline: { id: idForBaseline, kind: "canvas", revision: 0, sha256: sealed.sha256 } }
+          } else if (!importSource?.conversion) {
+            origin = { ...origin, baseline: { id: "revision-0", kind: "canvas", revision: 0, sha256 } }
+          }
+        }
+        if (origin) origin = { ...origin, importedAt: new Date().toISOString(), messageBoundary: 0 }
         const canvas = { source, revision: 0, previewRevision: options.preview ? 0 : undefined }
         const now = Date.now()
         snapshot = this.manager.create(
@@ -222,7 +246,8 @@ export class CanvasDocumentService {
             cursor: 0,
             tip: 0,
             previewRevision: canvas.previewRevision ?? null
-          }
+          },
+          origin
         )
       } catch (error) {
         if (!this.sessions.canvasHead(id)) await this.files.remove(workspace, id).catch(() => undefined)
@@ -270,6 +295,38 @@ export class CanvasDocumentService {
       const { workspace, head } = this.current(id)
       const doc = await this.files.read(workspace, id, head.revision, head.sha256)
       return { head, json: JSON.stringify(await this.files.hydrate(workspace, doc)) }
+    })
+  }
+
+  readRequirementDocument(id: string) {
+    return this.enqueue(id, async () => {
+      this.assertEditable(id)
+      const { workspace, head } = this.current(id)
+      const document = await this.files.read(workspace, id, head.revision, head.sha256)
+      await this.files.verifyRequirementAssets(workspace, document)
+      await this.project(id)
+      const file = join(await this.files.root(workspace, id), "canvas.json")
+      const projected = await lstat(file)
+      if (!projected.isFile() || projected.size !== Buffer.byteLength(JSON.stringify(document)) ||
+          canvasHash(await readFile(file)) !== head.sha256)
+        throw new Error("画布产物尚未同步到已提交修订")
+
+      const origin = classifyRequirementOrigin(this.manager.get(id))
+      const ref = origin?.generationScope === "delta" ? origin.baseline : undefined
+      let legacyBaseline
+      if ((ref?.kind === "canvas" && ref.id === "revision-0") ||
+          (!ref && !this.manager.get(id).state.requirementOrigin && head.source === "url")) {
+        try {
+          legacyBaseline = await this.files.read(workspace, id, 0, ref?.sha256 ?? (head.revision === 0 ? head.sha256 : undefined))
+          await this.files.verifyRequirementAssets(workspace, legacyBaseline)
+        } catch {
+          legacyBaseline = undefined
+        }
+      }
+      const preview = head.previewRevision === head.revision
+        ? await this.files.readPreview(workspace, id, head.revision).catch(() => null) : null
+      return { document, file,
+        assetRoot: await this.files.assetsDirectory(workspace, id), legacyBaseline, preview: preview ?? undefined }
     })
   }
 
@@ -501,6 +558,15 @@ export class CanvasDocumentService {
         const copied = await this.files.read(destination, id, head.revision, head.sha256)
         await this.files.hydrate(destination, copied)
         await this.images.verify(destination, id)
+        const origin = this.manager.get(id).state.requirementOrigin
+        if (origin?.generationScope === "delta" && origin.baseline?.kind === "canvas") {
+          if (origin.baseline.id === "revision-0") {
+            const original = await this.files.read(destination, id, 0, origin.baseline.sha256)
+            await this.files.verifyRequirementAssets(destination, original)
+          } else {
+            await readRequirementBaseline(await this.files.root(destination, id), origin.baseline)
+          }
+        }
         const commit: CanvasCommit = {
           ...head,
           baseRevision: head.revision,

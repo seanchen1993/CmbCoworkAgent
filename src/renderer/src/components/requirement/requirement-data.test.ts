@@ -1,0 +1,76 @@
+import { describe, expect, it, vi } from "vitest"
+import {
+  deleteOwnedRequirementDesignSessions,
+  fromPersistedRequirement,
+  getRequirementSourceDocumentFiles,
+  normalizeRequirementSpaceManifest
+} from "./requirement-data"
+
+describe("design-backed requirement details", () => {
+  it("hides the design material tree with either separator without hiding ordinary uploads", () => {
+    const paths = [
+      "/source/design",
+      "/source/design/context.md",
+      "source/design/runs/run-a/pages.json",
+      String.raw`\source\design\runs\run-a\page.json`,
+      String.raw`source\uploaded.md`,
+      "/source/design-notes.md",
+      "/source/background-links.md",
+      "/prd/prd.md"
+    ]
+    const files = paths.map((path) => ({ path }))
+    expect(
+      getRequirementSourceDocumentFiles([...files, { path: "/source/images", is_dir: true }])
+    ).toEqual([files[4], files[5], files[6]])
+  })
+
+  it("preserves generation and accepted page evidence during manifest normalization", () => {
+    const designFields = {
+      designGenerationId: "run-a",
+      excludedDesignChanges: [{ pageKey: "page-a", changeId: "change-b", reason: "不在范围内" }]
+    }
+    const functionFields = {
+      sourcePage: "page-a",
+      designEvidence: [{ pageKey: "page-a", changeIds: ["change-a"] }],
+      prototypeDesignPageKey: "page-a"
+    }
+    const manifest = normalizeRequirementSpaceManifest({
+      ...designFields,
+      prd: { status: " GENERATED " },
+      functions: [{ ...functionFields, fr: "FR1" }]
+    })
+    expect(manifest).toMatchObject({
+      ...designFields,
+      prd: { status: "generated" },
+      functions: [functionFields]
+    })
+    const design = { pages: [], lastAppliedGenerationId: "run-a" }
+    const persisted = {
+      reqId: "req-a",
+      title: "设计需求",
+      systemId: "system-a",
+      prdManifest: manifest,
+      source: { design, type: "text", fileName: "设计来源" },
+      threadIds: [],
+      developmentThreadIds: [],
+      createdAt: "",
+      updatedAt: "",
+      requirementPath: "/requirements",
+      workspaceMissing: false,
+      coreFilesMissing: false,
+      coreFilesMissingReason: null,
+      needDesign: ""
+    } satisfies Parameters<typeof fromPersistedRequirement>[0]
+    expect(fromPersistedRequirement(persisted, "系统").designSource).toBe(design)
+  })
+
+  it("keeps shared design sessions when clearing either one function or the whole requirement", async () => {
+    const deleteSession = vi.fn()
+    const requirement = { designSource: { pages: [] } }
+    await deleteOwnedRequirementDesignSessions(requirement, ["shared"], deleteSession)
+    await deleteOwnedRequirementDesignSessions(requirement, ["shared", "other"], deleteSession)
+    expect(deleteSession).not.toHaveBeenCalled()
+    await deleteOwnedRequirementDesignSessions({}, ["forward"], deleteSession)
+    expect(deleteSession).toHaveBeenCalledExactlyOnceWith("forward")
+  })
+})

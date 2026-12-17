@@ -1,3 +1,13 @@
+import { createRequirementComparisonWorker } from "../services/design/requirement-worker-client"
+import type {
+  DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult,
+  DesignRequirementPageRequest, DesignRequirementPageResult, RequirementDesignSource
+} from "../../shared/requirement-design-source"
+import {
+  classifyRequirementOrigin, createRequirementDesignReader, RequirementDesignSourceError,
+  requirementDesignPageKey, validateDesignPageSelector
+} from "../services/design/requirement-source"
+import { captureHtmlRequirementBaseline, readDesignSourceBundle } from "../services/design/requirement-baseline"
 import { createDesignCommitReview, invalidateDesignCommitReviews, readDesignCommitReviewReceipt, requireDesignCommitReview } from "../services/design/commit-review"
 import { readTaskCommitBinding } from "../services/task-commit-binding"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
@@ -66,7 +76,7 @@ import { writeDesignFilesAtomically } from "../services/design/artifact-storage"
 import {
   DesignPackageService,
   countPackageAssets,
-  listPackageFilesRelative,
+  listPackageFilesRelative, prepareDesignPackageFiles,
   resolveDesignArtifactLayout,
   type DesignArtifactLayout
 } from "../services/design/design-package"
@@ -2211,6 +2221,8 @@ export function registerDesignHandlers(
   getAttachmentWindow?: () => BrowserWindow | null
 ): {
   capabilities: DesignCapabilityService
+  readRequirementDesignPage: ReturnType<typeof createRequirementDesignReader>["read"]
+  inspectRequirementDesignPage: ReturnType<typeof createRequirementDesignReader>["inspect"]
   shutdownCanvas(): Promise<void>
 } {
   const packageCommits = new WeakMap<WebContents, Map<string, {
@@ -2878,6 +2890,15 @@ export function registerDesignHandlers(
     const workspace = designAgentStore.get("workspacePath", null)
     return typeof workspace === "string" && workspace.trim() ? workspace : app.getPath("userData")
   }
+  const requirementReader = createRequirementDesignReader({
+    getSession: id => manager.get(id),
+    available: id => {
+      designPackageService.assertSessionAvailable(id)
+      manager.assertNoPendingEdit(id)
+    },
+    readCanvas: id => canvasDocuments.readRequirementDocument(id),
+    compare: createRequirementComparisonWorker(path.join(__dirname, "requirement-design-worker.js"))
+  })
   const canvasController = registerDesignCanvasHandlers({
     documents: canvasDocuments,
     isOwner: isCanvasOwner,
@@ -3788,6 +3809,8 @@ export function registerDesignHandlers(
           newWorkspacePath: nextWorkspacePath,
           artifactPackage: current.state.artifactPackage,
           artifactPath: current.state.artifactPath,
+          requirementBaseline: current.state.requirementOrigin?.generationScope === "delta"
+            ? current.state.requirementOrigin.baseline : undefined
         })
         let snapshot: DesignSessionSnapshot
         try {
@@ -3918,7 +3941,17 @@ export function registerDesignHandlers(
           throw new Error("网页参考路径无效")
         validateSelection(seed.state)
       }
-      return manager.create(seed)
+      if (capture.editingPath) {
+        if (capture.baseline?.kind !== "html") throw new Error("缺少网页原始导入基线")
+        const html = fs.readFileSync(capture.editingPath, "utf8")
+        return manager.create({ ...seed, state: { ...seed.state, html, sourceInfo: {
+          kind: "import_url", label: seed.state.sourceInfo?.label || seed.meta.title, detail: seed.state.sourceInfo?.detail
+        } } }, false, undefined, {
+          kind: "webpage", generationScope: "delta", baseline: capture.baseline,
+          importedAt: new Date().toISOString(), messageBoundary: seed.state.messages?.length ?? 0
+        })
+      }
+      return manager.create(seed, false, undefined, { kind: "web_reference", generationScope: "full" })
     }
     if (commit?.mode !== "attach" || capture.editingPath ||
       commit.attachment?.filePath !== capture.artifactPath || !subscribers.get(owner)?.has(commit.sessionId))
@@ -4072,9 +4105,18 @@ export function registerDesignHandlers(
         workspacePath: targetWorkspace,
       })
 
+      let baseline: Awaited<ReturnType<typeof captureHtmlRequirementBaseline>> | undefined
+      let published = false
       try {
         const dsInfo = params.designSystemId ? getDesignSystemById(params.designSystemId).info : null
         const artifactId = `${targetSessionId}_design-main`
+        const layout = resolveDesignLayout({ sessionId: targetSessionId, workspacePath: targetWorkspace,
+          artifactPath: committed.entryFilePath, artifactPackage: committed.packageRef })
+        baseline = await captureHtmlRequirementBaseline({
+          artifactDirectory: layout.artifactDir, root: layout.packageRoot,
+          entryPath: layout.entryRelativePath, html: committed.html,
+          files: collectDesignEntryDependencies(layout.packageRoot, layout.entryRelativePath, committed.html)
+        })
         const tweaks = reconcileTweaks(readTweakDeclaration(committed.html), null)
         const baseTitle = path.basename(params.entryPath, path.extname(params.entryPath)) || "HTML 页面"
         const sourceLabel =
@@ -4106,6 +4148,11 @@ export function registerDesignHandlers(
           artifactPath: committed.entryFilePath,
           artifactPackage: committed.packageRef,
           artifactMetadata: metadata,
+          requirementOrigin: {
+            kind: committed.packageRef.sourceKind === "zip" ? "page_zip" : "html",
+            generationScope: "delta", baseline: baseline.ref,
+            importedAt: new Date().toISOString(), messageBoundary: 2
+          },
           sourceInfo: {
             kind: "import_html",
             label: sourceLabel,
@@ -4119,6 +4166,7 @@ export function registerDesignHandlers(
           designSystemCategory: dsInfo?.category ?? null,
         })
 
+        published = true
         if (oldPackageRoot && oldPackageRoot !== committed.packageRoot) {
           designPackageService.retirePackageRoot(oldPackageRoot)
           designAssetRegistry.revokeSession(targetSessionId)
@@ -4133,7 +4181,10 @@ export function registerDesignHandlers(
           warnings: committed.warnings,
         }
       } catch (error) {
-        await committed.rollback()
+        if (!published) {
+          await baseline?.rollback().catch(() => undefined)
+          await committed.rollback()
+        }
         throw error
       }
     } catch (error) {
@@ -4185,6 +4236,159 @@ export function registerDesignHandlers(
       return outcome
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+
+  function requireDesignSourceWindow(event: IpcMainInvokeEvent) {
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (!window || window.isDestroyed() || window.webContents !== event.sender ||
+        event.senderFrame !== event.sender.mainFrame || (isCanvasOwner && !isCanvasOwner(window)))
+      throw new RequirementDesignSourceError("ACCESS_DENIED", "设计来源请求来自无效窗口")
+    return window
+  }
+
+  function issueRequirementPreview(
+    event: IpcMainInvokeEvent, sessionId: string, root: string, entryPath: string,
+    html: string, files: string[], revision: number
+  ): DesignRequirementPageResult {
+    return { success: true, kind: "html", ticket: designAssetRegistry.issue({
+      ownerId: watchAssetOwner(event.sender), sessionId, kind: "canvas", packageRoot: root,
+      entryPath, revision, allowedFiles: new Set(files), getEntryHtml: () => html
+    }) }
+  }
+
+  ipcMain.handle("design:read-requirement-design-page", async (
+    event, request: DesignRequirementPageRequest
+  ): Promise<DesignRequirementPageResult> => {
+    try {
+      requireDesignSourceWindow(event)
+      if (request?.mode === "inspect") {
+        if (!subscribers.get(event.sender.id)?.has(request.sessionId) && !galleryOwners.has(event.sender.id))
+          throw new RequirementDesignSourceError("ACCESS_DENIED", "请先打开设计会话或设计画廊")
+        return await requirementReader.inspect(request.sessionId, request.selector)
+      }
+      if (request?.mode !== "preview")
+        throw new RequirementDesignSourceError("INVALID_REQUEST", "设计来源请求无效")
+      let selector
+      if ("reqId" in request) {
+        // The renderer supplies an id, never a path. Requirement-side archival
+        // authority and the immutable bundle digest are read from the index.
+        const archiveRoot = await fs.promises.realpath(path.join(getOpenworkDir(), "requirements"))
+        const index = JSON.parse(await fs.promises.readFile(path.join(archiveRoot, "index.json"), "utf8")) as {
+          list?: Array<{ reqId: string; source?: { design?: RequirementDesignSource } }>
+        }
+        const design = index.list?.find(item => item.reqId === request.reqId)?.source?.design
+        const record = design?.pages.find(page => page.pageKey === request.pageKey)
+        if (!record || !/^[\w-]{1,128}$/.test(request.reqId) || requirementDesignPageKey(record.selector) !== request.pageKey)
+          throw new RequirementDesignSourceError("ACCESS_DENIED", "该设计页面尚未绑定到需求")
+        selector = record.selector
+        if (request.revision === "snapshot") {
+          const reference = record.reviewSnapshot
+          if (!reference || !/^[\w-]{1,128}$/.test(reference.generationId))
+            throw new RequirementDesignSourceError("MISSING", "需求暂缺已接受的设计快照")
+          validateDesignPageSelector(selector)
+          const bundle = await readDesignSourceBundle(
+            path.join(archiveRoot, "design-review", request.reqId, reference.generationId, request.pageKey),
+            reference.sha256
+          )
+          requireDesignSourceWindow(event)
+          if (selector.kind === "canvas") {
+            if (bundle.entryPath !== "canvas.json")
+              throw new RequirementDesignSourceError("MISSING", "已接受快照缺少画布文档")
+            return { success: true, kind: "canvas-archive", reqId: request.reqId, pageKey: request.pageKey,
+              pageId: selector.pageId, generationId: reference.generationId, sha256: reference.sha256 }
+          }
+          const html = await fs.promises.readFile(path.join(bundle.root, bundle.entryPath), "utf8")
+          requireDesignSourceWindow(event)
+          return issueRequirementPreview(event, selector.sessionId, bundle.root, bundle.entryPath, html, bundle.files, 0)
+        }
+        if (request.revision !== "live")
+          throw new RequirementDesignSourceError("INVALID_REQUEST", "设计来源版本无效")
+      } else {
+        selector = request.selector
+        validateDesignPageSelector(selector)
+        if (!subscribers.get(event.sender.id)?.has(selector.sessionId) && !galleryOwners.has(event.sender.id))
+          throw new RequirementDesignSourceError("ACCESS_DENIED", "请先打开设计会话或设计画廊")
+      }
+      const snapshotToken = "snapshotToken" in request ? request.snapshotToken : undefined
+      const page = await requirementReader.read(selector, { snapshotToken, previewOnly: snapshotToken === undefined })
+      requireDesignSourceWindow(event)
+      if (selector.kind === "canvas")
+        return { success: true, kind: "canvas", sessionId: selector.sessionId, pageId: selector.pageId, revision: page.artifactRevision }
+      if (page.contents.kind !== "html") throw new Error("设计页面类型无效")
+      const { root, entryPath, html, files } = page.contents
+      return issueRequirementPreview(event, selector.sessionId, root, entryPath, html, files, page.artifactRevision)
+    } catch (error) {
+      return { success: false, code: error instanceof RequirementDesignSourceError ? error.code : "UNAVAILABLE",
+        error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+
+  ipcMain.handle("design:recover-requirement-baseline", async (
+    event, request: DesignRequirementBaselineRecoveryRequest
+  ): Promise<DesignRequirementBaselineRecoveryResult> => {
+    try {
+      const id = request?.sessionId
+      if (!/^ds_[\w-]{1,125}$/.test(id)) throw new RequirementDesignSourceError("INVALID_REQUEST", "会话标识无效")
+      const owner = requireDesignSubscriber(event, id)
+      const initial = manager.get(id)
+      const origin = classifyRequirementOrigin(initial)
+      if (!origin || origin.generationScope !== "delta" || initial.state.canvas || origin.baseline ||
+          !initial.workspacePath || initial.activeRunId)
+        throw new RequirementDesignSourceError("UNAVAILABLE", "该会话无法通过原始 HTML 文件恢复基线")
+      const source = await dialog.showOpenDialog(owner, { properties: ["openFile"], filters: [{
+        name: "原始页面文件", extensions: origin.kind === "webpage" ? ["zip"] : origin.kind === "page_zip" ? ["zip"] : ["html", "htm"]
+      }] })
+      if (source.canceled || !source.filePaths[0]) return { success: true, canceled: true }
+      requireDesignSubscriber(event, id)
+      const confirmation = await dialog.showMessageBox(owner, {
+        type: "question", buttons: ["取消", "确认使用原件"], defaultId: 0, cancelId: 0,
+        message: "将此文件作为原始导入基线？",
+        detail: "请选择导入后、首次编辑前的原始文件。基线将用于计算仅变更内容。"
+      })
+      if (confirmation.response !== 1) return { success: true, canceled: true }
+      return await withDesignSessionMutationLock(id, async () => {
+        requireDesignSubscriber(event, id)
+        if (manager.get(id).seq !== initial.seq)
+          throw new RequirementDesignSourceError("STALE_SNAPSHOT", "设计会话已改变，请重新确认")
+        const release = designPackageService.lockSession(id, "import")
+        let scratch: string | undefined
+        let baseline: Awaited<ReturnType<typeof captureHtmlRequirementBaseline>> | undefined
+        try {
+          scratch = await fs.promises.mkdtemp(path.join(app.getPath("temp"), "cmb-design-recovery-"))
+          const prepared = await prepareDesignPackageFiles(source.filePaths[0], scratch)
+          if (prepared.sourceKind !== (origin.kind === "html" ? "html" : "zip"))
+            throw new RequirementDesignSourceError("INVALID_REQUEST", "原始文件与导入类型不符")
+          const entry = origin.kind === "webpage" ? "index.html" :
+            initial.state.artifactPackage?.entryPath ?? prepared.defaultEntryPath
+          if (!prepared.pages.includes(entry))
+            throw new RequirementDesignSourceError("INVALID_REQUEST", "原始文件缺少会话的导入入口")
+          if (origin.kind === "webpage") {
+            if (!prepared.files.includes("capture-manifest.json"))
+              throw new RequirementDesignSourceError("INVALID_REQUEST", "请选择原始网页抓取包")
+            const capture = JSON.parse(await fs.promises.readFile(path.join(scratch, "capture-manifest.json"), "utf8"))
+            if (capture.version !== 1 || capture.source !== initial.state.sourceInfo?.detail)
+              throw new RequirementDesignSourceError("INVALID_REQUEST", "抓取包与原网页来源不符")
+          }
+          const layout = resolveDesignLayout({ sessionId: id, workspacePath: initial.workspacePath,
+            artifactPath: initial.state.artifactPath, artifactPackage: initial.state.artifactPackage })
+          await fs.promises.mkdir(layout.artifactDir, { recursive: true })
+          baseline = await captureHtmlRequirementBaseline({ artifactDirectory: layout.artifactDir, root: scratch,
+            entryPath: entry, files: origin.kind === "webpage" ? prepared.files : collectDesignEntryDependencies(scratch, entry) })
+          requireDesignSubscriber(event, id)
+          manager.recoverRequirementOrigin(id, initial.seq, { ...origin, baseline: baseline.ref, messageBoundary: 2 })
+          return { success: true, baselineId: baseline.ref.id }
+        } catch (error) {
+          await baseline?.rollback().catch(() => undefined)
+          throw error
+        } finally {
+          if (scratch) await fs.promises.rm(scratch, { recursive: true, force: true }).catch(() => undefined)
+          release()
+        }
+      })
+    } catch (error) {
+      return { success: false, code: error instanceof RequirementDesignSourceError ? error.code : "UNAVAILABLE",
+        error: error instanceof Error ? error.message : String(error) }
     }
   })
 
@@ -5933,7 +6137,8 @@ export function registerDesignHandlers(
       return { filePath }
     }
   )
-  return { capabilities, shutdownCanvas: async () => {
+  return { capabilities, readRequirementDesignPage: requirementReader.read,
+    inspectRequirementDesignPage: requirementReader.inspect, shutdownCanvas: async () => {
     manager.interruptAll()
     await Promise.all([capabilities.close(), canvasController.shutdownDomImports(), canvasController.shutdownPixsoImports(), canvasController.shutdown(),
       ...manager.list().filter((session) => session.kind === "canvas").map((session) => manager.waitForCanvas(session.id))])

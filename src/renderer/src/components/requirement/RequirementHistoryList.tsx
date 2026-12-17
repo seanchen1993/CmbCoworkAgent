@@ -471,6 +471,7 @@ export function RequirementHistoryList({
                     <div className="mt-auto flex items-end justify-between gap-2 pt-3">
                       <RequirementStatusTags
                         hideStandardizedAndPublished={item.origin === "space"}
+                        designPageTitles={item.designSource?.pages.map(page => page.title)}
                         standardized={standardized}
                         hasPrototype={hasPrototype}
                         hasPrototypeDesignSession={hasPrototypeDesignSession}

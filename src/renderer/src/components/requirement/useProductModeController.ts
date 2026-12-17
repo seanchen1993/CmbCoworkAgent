@@ -65,10 +65,11 @@ const unsubscribeNavigation = useRequirementProductStore.subscribe((state, previ
     })
     useAppStore.getState().setMainView("design")
   } else if (state.navigation?.target === "requirement" || state.navigation?.target === "remote") {
-    useProductModeController.setState({
+    useProductModeController.setState((current) => ({
       productNavigationVisible: false,
-      activeModeTab: "requirements"
-    })
+      activeModeTab: "requirements",
+      productEntryKey: current.productEntryKey + 1
+    }))
     useAppStore.getState().setMainView("design")
   }
 })

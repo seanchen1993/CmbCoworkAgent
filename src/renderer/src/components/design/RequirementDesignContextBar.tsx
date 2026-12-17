@@ -31,6 +31,7 @@ export function RequirementDesignContextBar({
   canvas,
   artifactPath,
   artifactMetadata,
+  onFlushDesign,
   disabledReason,
   onEntryChange,
   onOpenSession,
@@ -43,6 +44,7 @@ export function RequirementDesignContextBar({
   canvas?: boolean
   artifactPath?: string | null
   artifactMetadata?: Record<string, unknown> | null
+  onFlushDesign?: () => Promise<void>
   disabledReason?: string
   onEntryChange: (entry: ActiveRequirementDesignEntry) => void
   onOpenSession: (sessionId: string) => void
@@ -124,6 +126,26 @@ export function RequirementDesignContextBar({
     try {
       if (!canvas && !html.trim()) throw new Error("请先生成设计内容")
       if (!htmlId) throw new Error("设计会话尚未就绪")
+      if (entry.preserveDesignWorkspace) {
+        if (!entry.designPageKey || !entry.workspacePath) throw new Error("需求设计关联无效")
+        await onFlushDesign?.()
+        const status = await window.api.requirements.getDesignSourceStatus({ reqId: entry.requirementId })
+        if (!status.success || !status.manifestHash) throw new Error(!status.success ? status.error : "需求文档尚未生成")
+        const workspace = entry.workspacePath.replace(/\\/g, "/").replace(/\/+$/, "")
+        const file = entry.requirementFilePath.replace(/\\/g, "/")
+        const synced = await window.api.requirements.updateFunctionHtml({
+          reqId: entry.requirementId,
+          workspacePath: entry.workspacePath,
+          requirementFilePath: file.startsWith(`${workspace}/`) ? file.slice(workspace.length + 1) : file,
+          designPageKey: entry.designPageKey,
+          expectedManifestHash: status.manifestHash
+        })
+        if (synced.code === "STALE_MANIFEST") throw new Error("需求文档已更新，请重新同步")
+        if (!synced.success) throw new Error(synced.error || "同步需求数据失败")
+        onEntryChange({ ...entry, htmlFile: synced.htmlFile, bindingReady: true })
+        showToast("设计页面已同步到需求")
+        return
+      }
 
       const artifactId = `${htmlId}_design-main`
       const client = getDesignSessionClient()

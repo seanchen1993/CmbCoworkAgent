@@ -56,9 +56,14 @@ type RequirementProductState = {
   navigation: RequirementNavigation | null
 }
 
+export type RequirementConversationIntent = {
+  bindDesignGenerationId?: string
+  draftPrompt?: string
+}
+
 export type RequirementNavigation =
   | { target: "design"; entries: RequirementDesignEntry[]; sessionId?: string }
-  | { target: "requirement"; requirementId: string; threadId?: string }
+  | ({ target: "requirement"; requirementId: string; threadId?: string } & RequirementConversationIntent)
   | { target: "remote" }
   | { target: "development"; intent: RequirementDevelopmentOnboardingIntent }
 

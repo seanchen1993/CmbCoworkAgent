@@ -1,3 +1,4 @@
+import { registerRequirementDesignReviewHandlers } from "./requirement-design-review"
 import { getYoloMode } from "../storage"
 import { readDesignConversation, withDesignSessionMutationLock, getDesignApprovalOwner,
   recordDesignPushResult } from "../services/design/conversation-execution"
@@ -4811,6 +4812,7 @@ export function registerModelHandlers(
   designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
     "workspaceTransition" | "commitWorkspaceTransition"> | undefined
 ): void {
+  registerRequirementDesignReviewHandlers(ipcMain, getMainWindow)
   const workspaceScanCleanupOwners = new Set<number>()
   type DesignWorkspaceDecision =
     | { canceled: true }

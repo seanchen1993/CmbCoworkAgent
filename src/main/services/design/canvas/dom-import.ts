@@ -1,7 +1,12 @@
+import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
+import { classifyRequirementOrigin, inheritRequirementOrigin } from "../requirement-source"
+import { designSourceDigest, readRequirementBaseline } from "../requirement-baseline"
+import { resolveDesignArtifactLayout } from "../design-package"
+import { materializeTweaks, readTweakDeclaration, reconcileTweaks } from "../../../../shared/design-tweaks"
 import { app, dialog, type BrowserWindow } from "electron"
 import { defaultDesignTitle, defaultImportTitle, validateDesignTitle } from "../../../../shared/design-title"
 import { basename, join } from "node:path"
-import { mkdir, mkdtemp, readdir, lstat } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, lstat, readFile, writeFile } from "node:fs/promises"
 import type {
   CanvasDiagnostic,
   CanvasDomSource,
@@ -15,7 +20,7 @@ import { abortableCapture, captureDesignPage } from "../page-capture"
 import { capturePublicUrl, localizeCaptureAssets } from "../capture-assets"
 import { writeLocalizedCapture } from "../url-import-service"
 import {
-  listPackageFilesRelative,
+  copyDesignPackageFiles, listPackageFilesRelative,
   prepareDesignPackageFiles,
   removeDirectoryWithRetry
 } from "../design-package"
@@ -43,6 +48,8 @@ interface Job {
   defaultTitle?: string
   designSystem?: Pick<DesignSystemInfo, "id" | "name" | "category">
   conversion?: boolean
+  requirementOrigin?: DesignRequirementOrigin
+  comparisonScene?: string
   abort: AbortController
   timer: ReturnType<typeof setTimeout>
   pending?: Promise<CanvasDomImportStage>
@@ -249,7 +256,44 @@ export class CanvasDomImporter {
     }
     progress("准备当前 HTML 和本地资源")
     const input = await prepareHtmlSessionInput(session, source, job.directory!, signal)
-    return this.compile(id, job, input, [], signal, progress)
+    const parent = classifyRequirementOrigin(session)
+    const selector = { kind: "html" as const, sessionId: session.id, variationId: source.variationId }
+    if (parent) job.requirementOrigin = inheritRequirementOrigin(parent, selector,
+      designSourceDigest(materializeTweaks(session.state.html, session.state.tweaks)))
+    const diagnostics: CanvasDiagnostic[] = []
+    if (/<(?:script|iframe|form|video|audio)\b/i.test(session.state.html)) {
+      const message = "画布仅保留可见图层，表单、脚本和嵌入页面的交互请从原 HTML 查看"
+      diagnostics.push({ code: "requirement_interaction_unavailable", severity: "warning", message })
+      if (job.requirementOrigin) job.requirementOrigin.diagnostics = [message]
+    }
+    if (parent?.generationScope === "delta" && parent.baseline?.kind === "html") {
+      try {
+        const layout = resolveDesignArtifactLayout({ sessionId: session.id, workspacePath: session.workspacePath,
+          fallbackRootDir: job.workspace, artifactPath: session.state.artifactPath, artifactPackage: session.state.artifactPackage })
+        const original = await readRequirementBaseline(layout.artifactDir, parent.baseline, signal)
+        // Keep the import immutable, including when Chromium resolves relative resources.
+        const directory = join(job.directory!, "requirement-comparison")
+        await mkdir(directory)
+        const files = await copyDesignPackageFiles(original.root, original.files, directory, signal)
+        const entry = join(directory, original.entryPath)
+        const html = await readFile(entry, "utf8")
+        const variantStyle = source.variationId
+          ? `<style>#variation-${source.variationId === "a" ? "b" : "a"}{display:none!important;}</style>` : ""
+        await writeFile(entry, materializeTweaks(html, reconcileTweaks(readTweakDeclaration(html)), false) + variantStyle)
+        const { compiled } = await this.compileOffline(
+          { files, entry: original.entryPath, viewport: input.viewport }, directory, job.title, true, signal
+        )
+        job.comparisonScene = JSON.stringify(compiled.scene)
+      } catch {
+        signal.throwIfAborted()
+        diagnostics.push({ code: "requirement_baseline_unavailable", severity: "warning",
+          message: "无法将原始 HTML 基线转换为画布，变更需求请从原 HTML 生成" })
+      }
+    } else if (!parent || parent.generationScope === "delta") {
+      diagnostics.push({ code: "requirement_baseline_unavailable", severity: "warning",
+        message: "原设计缺少可验证的导入基线或来源" })
+    }
+    return this.compile(id, job, input, diagnostics, signal, progress)
   }
 
   private async captureWeb(
@@ -331,24 +375,8 @@ export class CanvasDomImporter {
     progress: Progress
   ): Promise<CanvasDomImportStage> {
     progress("提取离线页面图层")
-    const captured = await captureOfflineDom(
-      { ...input, directory: job.directory!, title: job.title,
-        maxEntryBytes: job.conversion ? DESIGN_CONVERSION_HTML_MAX_BYTES : undefined },
-      signal
-    )
-    if (job.conversion && captured.snapshot.children.length === 0)
-      throw new Error("当前 HTML 没有可转换的可见内容，请等待预览加载后重试")
-    progress("编译可编辑画板")
-    const { preview, previewKind, ...compiled } = await runDomCompiler(
-      {
-        type: "compile",
-        snapshot: captured.snapshot,
-        assets: captured.assets,
-        screenshotAvailable: Boolean(captured.preview?.byteLength)
-      },
-      signal,
-      this.options.compiler
-    )
+    const { captured, compiled, preview, previewKind } = await this.compileOffline(input, job.directory!,
+      job.title, job.conversion === true, signal, () => progress("编译可编辑画板"))
     const diagnostics = [...warnings, ...captured.diagnostics, ...compiled.diagnostics]
       .slice(0, 150)
       .map((item) => ({ ...item, message: publicCaptureMessage(item.message) }))
@@ -368,11 +396,28 @@ export class CanvasDomImporter {
     }
   }
 
+  private async compileOffline(
+    input: Pick<Parameters<typeof captureOfflineDom>[0], "files" | "entry" | "viewport">,
+    directory: string, title: string, conversion: boolean, signal: AbortSignal, onCaptured?: () => void
+  ) {
+    const captured = await captureOfflineDom({
+      ...input, directory, title, maxEntryBytes: conversion ? DESIGN_CONVERSION_HTML_MAX_BYTES : undefined
+    }, signal)
+    if (conversion && !captured.snapshot.children.length)
+      throw new Error("当前 HTML 没有可转换的可见内容，请等待预览加载后重试")
+    onCaptured?.()
+    const { preview, previewKind, ...compiled } = await runDomCompiler({
+      type: "compile", snapshot: captured.snapshot, assets: captured.assets,
+      screenshotAvailable: Boolean(captured.preview?.byteLength)
+    }, signal, this.options.compiler)
+    return { captured, compiled, preview, previewKind }
+  }
+
   async commit<T extends { status: string }>(
     owner: number,
     request: CanvasDomImportCommit,
     work: (
-      data: NonNullable<Job["ready"]> & Pick<Job, "source" | "workspace" | "title" | "designSystem" | "conversion">,
+      data: NonNullable<Job["ready"]> & Pick<Job, "source" | "workspace" | "title" | "designSystem" | "conversion" | "requirementOrigin" | "comparisonScene"> & { packageKind?: "html" | "zip" },
       signal: AbortSignal
     ) => Promise<T>
   ): Promise<T> {
@@ -400,7 +445,8 @@ export class CanvasDomImporter {
     }
     if (!job.ready || job.pending) throw new Error("画布导入任务未就绪")
     const data = { ...job.ready, source: job.source, workspace: job.workspace, title,
-      designSystem: job.designSystem, conversion: job.conversion }
+      designSystem: job.designSystem, conversion: job.conversion, requirementOrigin: job.requirementOrigin,
+      comparisonScene: job.comparisonScene, packageKind: job.prepared?.sourceKind }
     const pending = Promise.resolve().then(() => work(data, job.abort.signal))
     job.committing = { fingerprint, promise: pending }
     try {

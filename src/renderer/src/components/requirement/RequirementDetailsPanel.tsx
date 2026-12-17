@@ -1,3 +1,9 @@
+import type {
+  RefreshRequirementDesignSourceRequest,
+  RequirementDesignPageRecord,
+  RequirementDesignSourceStatusResult
+} from "../../../../shared/requirement-design-source"
+import { RequirementDesignPagePreview, RequirementDesignSourceCard } from "./RequirementDesignSourceCard"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import {
@@ -84,6 +90,13 @@ type RequirementDetailsPanelProps = {
   sourcePreviewLoading: boolean
   sourcePreviewError: string | null
   sourceDocumentFiles: Array<{ path: string; size?: number }>
+  designStatus: RequirementDesignSourceStatusResult | null
+  designRefreshing: boolean
+  manifestHash?: string
+  onLoadDesignStatus: () => Promise<void>
+  onRefreshDesignSource: (replacements?: RefreshRequirementDesignSourceRequest["replacements"]) => Promise<void>
+  onBindDesignPage: (functionInfo: RequirementPrdManifest["functions"][number], pageKey: string) => Promise<void>
+  onOpenDesignSource: (page: RequirementDesignPageRecord) => void
   manifestLoading: boolean
   manifestError: string | null
   statusRefreshing: boolean
@@ -383,6 +396,13 @@ export function RequirementDetailsPanel({
   sourcePreviewLoading,
   sourcePreviewError,
   sourceDocumentFiles,
+  designStatus,
+  designRefreshing,
+  manifestHash,
+  onLoadDesignStatus,
+  onRefreshDesignSource,
+  onBindDesignPage,
+  onOpenDesignSource,
   manifestLoading,
   manifestError,
   statusRefreshing,
@@ -451,6 +471,26 @@ export function RequirementDetailsPanel({
           getRequirementPrototypeFunctionKey(selectedFunction)
       )
     : undefined
+  const activeFunction = selectedPrototypeStatus?.functionInfo ?? selectedFunction
+  const selectedBoundPage = requirement.designSource?.pages.find(page => page.pageKey === activeFunction?.prototypeDesignPageKey)
+  const controlledStatus = designStatus?.success ? designStatus.pages : []
+  const selectedPageStatus = controlledStatus.find(page => page.pageKey === selectedBoundPage?.pageKey)
+  const selectedPageUnavailable = selectedPageStatus?.state === "missing" || selectedPageStatus?.state === "replaced"
+  const renderBoundPage = (page: RequirementDesignPageRecord, functionInfo: RequirementPrdManifest["functions"][number]) => {
+    const status = controlledStatus.find(entry => entry.pageKey === page.pageKey)
+    const unavailable = status?.state === "missing" || status?.state === "replaced"
+    return <RequirementDesignPagePreview
+      key={`${page.pageKey}:${status?.state ?? ""}:${status?.snapshotHash ?? ""}:${page.reviewSnapshot?.generationId ?? ""}:${functionInfo.htmlFile}`}
+      reqId={requirement.id} page={page}
+      view={unavailable ? "snapshot" : "live"} fallback
+      onOpenDesign={unavailable ? undefined : () => requestPrototypeDesign(functionInfo)}
+    />
+  }
+  const sourceCard = requirement.designSource ? <RequirementDesignSourceCard
+    requirement={requirement} manifest={requirementSpaceManifest} status={designStatus}
+    refreshing={designRefreshing} onLoad={onLoadDesignStatus} onRefresh={onRefreshDesignSource}
+    onOpenWorkspaceFile={openWorkspaceFilePreview} onOpenDesign={onOpenDesignSource}
+  /> : null
   const hasFullPrdDesignSession = Boolean(fullPrdDesignEntry?.htmlId)
   const fullPrdPrototypeGenerated = Boolean(fullPrdDesignEntry?.htmlFile?.trim())
   const prototypeDesignCompleted = hasFullPrdDesignSession
@@ -709,11 +749,21 @@ export function RequirementDetailsPanel({
                 : undefined
             }
           />
-        ) : selectedFunction ? (
+        ) : selectedFunction && activeFunction ? (
           <RequirementFunctionWorkspace
+            key={getRequirementPrototypeFunctionKey(activeFunction)}
             requirement={requirement}
-            title={selectedFunction.name || "未命名功能"}
-            filePath={normalizeRequirementPrdFilePath(selectedFunction.file)}
+            title={activeFunction.name || "未命名功能"}
+            filePath={normalizeRequirementPrdFilePath(activeFunction.file)}
+            prototypeDesignPageKey={activeFunction.prototypeDesignPageKey}
+            prototypeKind={selectedBoundPage?.selector.kind}
+            manifestHash={manifestHash}
+            onStaleManifest={loadRequirementSpaceManifest}
+            prototypeBinding={requirement.designSource ? (
+              <DesignPageBindingPicker functionInfo={activeFunction} source={requirement.designSource}
+                status={designStatus} disabled={!manifestHash || conversationLoading}
+                onBind={onBindDesignPage} />
+            ) : undefined}
             threadId={threadId}
             prototypeGenerated={
               (selectedPrototypeStatus?.generated ?? false) ||
@@ -733,6 +783,7 @@ export function RequirementDetailsPanel({
             }
             workspacePath={workspacePath}
             prototypePreview={
+              selectedBoundPage ? renderBoundPage(selectedBoundPage, activeFunction) :
               selectedPrototypeStatus?.generated && threadId ? (
                 <PrototypeHtmlPreview
                   threadId={threadId}
@@ -792,16 +843,14 @@ export function RequirementDetailsPanel({
                 : undefined
             }
             onRequestPrototypeDesign={
-              hasFullPrdDesignSession
+              hasFullPrdDesignSession || selectedPageUnavailable || (requirement.designSource && !selectedBoundPage)
                 ? undefined
                 : () => {
                     const startDesign = (): void => {
-                      if (selectedPrototypeStatus?.skipped) {
-                        updatePrototypeFunctionDesign(selectedFunction, "1")
-                      }
-                      requestPrototypeDesign(selectedFunction)
+                      if (selectedPrototypeStatus?.skipped) updatePrototypeFunctionDesign(activeFunction, "1")
+                      requestPrototypeDesign(activeFunction)
                     }
-                    if (selectedFunction.htmlId?.trim()) startDesign()
+                    if (activeFunction.htmlId?.trim()) startDesign()
                     else confirmWorkflowStart("design", startDesign)
                   }
             }
@@ -815,6 +864,7 @@ export function RequirementDetailsPanel({
             (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
           )}
         >
+          {previewTab === "source" && sourceCard && <div className="px-4 pt-4">{sourceCard}</div>}
           {sourcePreviewLoading ? (
             <div className="flex h-full min-h-[260px] items-center justify-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin text-primary" />
@@ -945,6 +995,7 @@ export function RequirementDetailsPanel({
             (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
           )}
         >
+          {previewTab === "prd" && sourceCard && <div className="px-4 pt-4">{sourceCard}</div>}
           {manifestLoading && !prdGenerationCompleted ? (
             <div className="flex h-full min-h-[260px] items-center justify-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin text-primary" />
@@ -1039,7 +1090,7 @@ export function RequirementDetailsPanel({
                           重置
                         </RequirementActionButton>
                       ) : null}
-                      <RequirementActionButton
+                      {!requirement.designSource && <RequirementActionButton
                         type="button"
                         size="sm"
                         className="h-7 gap-1 px-2 text-[11px]"
@@ -1078,8 +1129,8 @@ export function RequirementDetailsPanel({
                             ? "查看原型设计"
                             : "继续原型设计"
                           : "批量设计原型"}
-                      </RequirementActionButton>
-                      {!hasPrototypeDesignSession ? (
+                      </RequirementActionButton>}
+                      {!requirement.designSource && !hasPrototypeDesignSession ? (
                         <Button
                           type="button"
                           variant="outline"
@@ -1103,7 +1154,7 @@ export function RequirementDetailsPanel({
                       <span
                         className={cn(
                           "inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold",
-                          Boolean(requirementSpaceManifest.prd.prDetailUrl?.trim())
+                          requirementSpaceManifest.prd.prDetailUrl?.trim()
                             ? "bg-status-nominal/10 text-status-nominal"
                             : "bg-amber-500/10 text-status-warning"
                         )}
@@ -1226,6 +1277,7 @@ export function RequirementDetailsPanel({
                       const prototypeStatus = prototypeStatusByFunction.get(
                         getRequirementPrototypeFunctionKey(functionInfo)
                       )
+                      const boundPage = requirement.designSource?.pages.find(page => page.pageKey === functionInfo.prototypeDesignPageKey)
                       return (
                         <RequirementFunctionCard
                           key={`${functionInfo.fr}-${functionInfo.file}`}
@@ -1239,13 +1291,13 @@ export function RequirementDetailsPanel({
                               <FullPrdModeFunctionNotice />
                             ) : prototypeStatus?.generated && threadId && !selectedFunction ? (
                               <div className="absolute inset-0 overflow-hidden bg-background-elevated">
-                                <PrototypeHtmlPreview
+                                {boundPage ? renderBoundPage(boundPage, functionInfo) : <PrototypeHtmlPreview
                                   filePath={prototypeStatus.prototypePath}
                                   threadId={threadId}
                                   reloadToken={prdPreviewReloadToken}
                                   workspacePath={workspacePath}
                                   onOpenDesign={() => requestPrototypeDesign(functionInfo)}
-                                />
+                                />}
                                 <RequirementPrototypeMenu
                                   needDesign={functionInfo.needDesign}
                                   disabled={false}
@@ -1253,6 +1305,15 @@ export function RequirementDetailsPanel({
                                     updatePrototypeFunctionDesign(functionInfo, needDesign)
                                   }
                                   onDesign={() => {
+                                    if (boundPage) {
+                                      const status = controlledStatus.find(page => page.pageKey === boundPage.pageKey)
+                                      if (status?.state === "missing" || status?.state === "replaced") {
+                                        setSelectedFunction(functionInfo)
+                                        return
+                                      }
+                                      requestPrototypeDesign(functionInfo)
+                                      return
+                                    }
                                     const startDesign = (): void => {
                                       updatePrototypeFunctionDesign(functionInfo, "1")
                                       requestPrototypeDesign(functionInfo)
@@ -1267,6 +1328,8 @@ export function RequirementDetailsPanel({
                                   className="absolute right-1 top-1 z-10 bg-background-elevated/90 shadow-sm backdrop-blur-sm"
                                 />
                               </div>
+                            ) : requirement.designSource ? (
+                              <Button variant="outline" size="sm" onClick={() => setSelectedFunction(functionInfo)}>关联设计页面</Button>
                             ) : (
                               <RequirementPrototypeAction
                                 needDesign={functionInfo.needDesign}
@@ -1337,7 +1400,9 @@ export function RequirementDetailsPanel({
                 : "确认开始原型设计？"}
             </DialogTitle>
             <DialogDescription className="pt-2 leading-6">
-              {"请确认当前 PRD 已完整、规范，并可作为后续工作的基准。开始原型设计或开发后，若重新规范 PRD，已有的原型设计和开发会话也会被重置，请谨慎操作。"}
+              {requirement.designSource && workflowConfirmKind === "development"
+                ? "请确认以已同步的 PRD 作为本次开发的基准。"
+                : "请确认当前 PRD 已完整、规范，并可作为后续工作的基准。开始原型设计或开发后，若重新规范 PRD，已有的原型设计和开发会话也会被重置，请谨慎操作。"}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1377,7 +1442,7 @@ export function RequirementDetailsPanel({
               {clearTargetFunction ? "确认重置这个功能的设计？" : "确认重置全部设计？"}
             </DialogTitle>
             <DialogDescription className="pt-2 leading-6">
-              {clearTargetFunction
+              {requirement.designSource ? "清除当前需求的原型关联，来源设计及其历史记录会保留。" : clearTargetFunction
                 ? "重置后将删除工作区中与这个功能原型相关的文件和文件夹，同时删除关联的设计会话及全部历史记录。此操作不可恢复。"
                 : "重置后将删除工作区中与当前需求原型相关的文件和文件夹，同时删除所有关联的设计会话及全部历史记录。此操作不可恢复。"}
             </DialogDescription>
@@ -1424,5 +1489,50 @@ export function RequirementDetailsPanel({
         </DialogContent>
       </Dialog>
     </aside>
+  )
+}
+
+function DesignPageBindingPicker({ functionInfo, source, status, disabled, onBind }: {
+  functionInfo: RequirementPrdManifest["functions"][number]
+  source: NonNullable<RequirementRecord["designSource"]>
+  status: RequirementDesignSourceStatusResult | null
+  disabled: boolean
+  onBind: (functionInfo: RequirementPrdManifest["functions"][number], pageKey: string) => Promise<void>
+}): React.JSX.Element {
+  const [selection, setSelection] = useState("")
+  const [binding, setBinding] = useState(false)
+  const busy = useRef(false)
+  const pages = status?.success ? status.pages : []
+  const boundStatus = pages.find(page => page.pageKey === functionInfo.prototypeDesignPageKey)
+  const pickable = new Set(pages.filter(page => page.livePreviewAvailable &&
+    !["missing", "replaced", "busy"].includes(page.state)).map(page => page.pageKey))
+  const selected = pickable.has(selection) ? selection : ""
+  return (
+    <div className="space-y-1 border-b p-2 text-xs">
+      {boundStatus?.state === "moved" && <p>来源工作区已移动，可重新关联当前页面更新位置。</p>}
+      {boundStatus?.state === "missing" && <p>来源页面已缺失，可选择其他已验证页面或查看已同步快照。</p>}
+      {boundStatus?.state === "replaced" && <p>来源页面已替换，请在「设计来源」确认新页面后重新生成需求。</p>}
+      <div className="flex items-center gap-2">
+        <select aria-label="关联设计页面" className="min-w-0 flex-1 rounded border bg-background p-1.5"
+          disabled={disabled || binding || Boolean(source.pendingGeneration)} value={selected}
+          onChange={event => setSelection(event.target.value)}>
+          <option value="">{source.pages.find(page => page.pageKey === functionInfo.prototypeDesignPageKey)?.title ?? "选择设计来源页面"}</option>
+          {source.pages.filter(page => pickable.has(page.pageKey)).map(page =>
+            <option key={page.pageKey} value={page.pageKey}>{page.title}</option>
+          )}
+        </select>
+        <Button size="sm" variant="outline" disabled={!selected || disabled || binding || Boolean(source.pendingGeneration)}
+          onClick={() => {
+            if (busy.current) return
+            busy.current = true
+            setBinding(true)
+            void onBind(functionInfo, selected).then(() => {
+              setSelection("")
+              toast.success("设计页面已关联")
+            }).catch(error => toast.error(error instanceof Error ? error.message : String(error)))
+              .finally(() => { busy.current = false; setBinding(false) })
+          }}>{binding ? "正在关联…" : "关联设计页面"}</Button>
+      </div>
+    </div>
   )
 }

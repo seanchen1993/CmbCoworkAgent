@@ -1,3 +1,7 @@
+import type {
+  DesignRequirementPageRequest, DesignRequirementPageResult,
+  DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
+} from "../shared/requirement-design-source"
 import type { ConversationSubject } from "../shared/conversation-subject"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
@@ -2445,6 +2449,8 @@ interface CustomAPI {
       error?: string
     }>
     importPageAssets: (request: DesignImportPageAssetsRequest) => Promise<DesignImportPageAssetsResult>
+    readRequirementDesignPage: (request: DesignRequirementPageRequest) => Promise<DesignRequirementPageResult>
+    recoverRequirementBaseline: (request: DesignRequirementBaselineRecoveryRequest) => Promise<DesignRequirementBaselineRecoveryResult>
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",

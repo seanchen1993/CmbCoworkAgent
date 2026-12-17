@@ -271,6 +271,23 @@ export class CanvasDocumentStore {
     }
   }
 
+  async verifyRequirementAssets(workspace: string, document: CanvasDocument): Promise<void> {
+    const root = await this.assetsDirectory(workspace, document.sessionId)
+    const verified = new Set<string>()
+    let total = 0
+    for (const ref of Object.values(document.assets)) {
+      if (!/^[a-f0-9]{64}$/.test(ref.sha256) || !/^(png|jpg|gif|webp|bin)$/.test(ref.ext) ||
+          !Number.isSafeInteger(ref.bytes) || ref.bytes < 0) throw new Error("画布资源声明无效")
+      const filename = ref.sha256 + "." + ref.ext
+      if (verified.has(filename)) continue
+      const file = join(root, filename)
+      const stats = await lstat(file)
+      if (!stats.isFile() || stats.size !== ref.bytes || (total += stats.size) > MAX_ASSETS ||
+          canvasHash(await readFile(file)) !== ref.sha256) throw new Error("画布资源缺失或校验失败")
+      verified.add(filename)
+    }
+  }
+
   async hydrate(workspace: string, doc: CanvasDocument): Promise<SerializedCanvasScene> {
     const entries = Object.entries(doc.assets)
     if (!entries.length) return doc.scene

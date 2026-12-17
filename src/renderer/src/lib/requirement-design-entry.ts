@@ -1,3 +1,5 @@
+import type { RequirementDesignPageRecord } from "../../../shared/requirement-design-source"
+import type { DesignPreviewVariationId } from "../../../shared/design-package"
 import {
   commitRequirementRelations,
   getRequirementRelations,
@@ -13,6 +15,12 @@ export type RequirementDesignEntry = {
   requirementName?: string
   functionName?: string
   workspacePath?: string
+  preserveDesignWorkspace?: boolean
+  designWorkspacePath?: string
+  designPageKey?: string
+  canvasPageId?: string
+  variationId?: DesignPreviewVariationId
+  sourcePageOnly?: boolean
   previewThreadId?: string
   requirementOverviewFilePath?: string
   requirementFilePath: string
@@ -22,6 +30,22 @@ export type RequirementDesignEntry = {
   prompt: string
   htmlId: string
   htmlFile?: string
+}
+
+export function preserveRequirementDesignWorkspace(
+  entry: RequirementDesignEntry,
+  page: RequirementDesignPageRecord
+): RequirementDesignEntry {
+  return {
+    ...entry,
+    preserveDesignWorkspace: true,
+    htmlId: page.sessionId,
+    htmlFile: page.htmlFile,
+    designPageKey: page.pageKey,
+    ...(page.selector.kind === "canvas"
+      ? { canvasPageId: page.selector.pageId }
+      : { variationId: page.selector.variationId })
+  }
 }
 
 export function storeUploadedRequirementHtml(entry: RequirementDesignEntry): void {
@@ -256,17 +280,19 @@ export async function removeRequirementDesignSessions(
 
 export function removeRequirementDesignAssociations(
   sessionIds: Iterable<string>,
-  storage: RequirementEntryStorage = localStorage
+  storage: RequirementEntryStorage = localStorage,
+  onlyRequirementId?: string
 ): void {
   const ids = new Set([...sessionIds].filter(Boolean))
   if (ids.size === 0) return
   const removed = Object.values(getRequirementRelations(storage).requirements)
     .flatMap((relations) => Object.values(relations.designSessions))
-    .filter((entry) => ids.has(entry.htmlId))
+    .filter((entry) => ids.has(entry.htmlId) && (!onlyRequirementId || entry.requirementId === onlyRequirementId))
   commitRequirementRelations((current) => {
     let changed = false
     const requirements = { ...current.requirements }
     for (const [requirementId, existing] of Object.entries(current.requirements)) {
+      if (onlyRequirementId && requirementId !== onlyRequirementId) continue
       const designSessions = Object.fromEntries(
         Object.entries(existing.designSessions).filter(([sessionId]) => !ids.has(sessionId))
       )

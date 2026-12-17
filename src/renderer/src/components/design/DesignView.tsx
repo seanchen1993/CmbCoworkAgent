@@ -1,3 +1,5 @@
+import { REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL } from "../../../../shared/requirement-design-review"
+import { DesignToRequirementDialog, type RequirementDesignSelection } from "./DesignToRequirementDialog"
 import { DesignSystemConstraintsDialog } from "./DesignSystemConstraintsDialog"
 import { AgentGitCommitDialog } from "../chat/AgentGitCommitDialog"
 import { useDesignApprovalPresentation } from "./use-design-approval-presentation"
@@ -494,80 +496,32 @@ function getWorkspaceRequirementReason(options: {
   return null
 }
 
-function saveDesignArtifactForTab(
+async function saveDesignArtifactForTab(
   artifactId: string,
   html: string,
   workspacePath: string | null,
   tabId: string,
-  updateTs: (
-    tabId: string,
-    patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>)
-  ) => void,
+  updateTs: (tabId: string, patch: Partial<TabState>) => void,
   existingArtifactPath?: string | null,
   metadata?: Partial<DesignArtifactMetadata>
-): void {
+): Promise<void> {
   if (!html.trim()) return
-  if (!workspacePath) return
-  const onSaved = async (filePath: string): Promise<void> => {
-    const id = artifactId.endsWith("_design-main")
-      ? artifactId.slice(0, -"_design-main".length)
-      : null
-    if (id) await getDesignSessionClient().patch(id, { artifactPath: filePath })
-    else updateTs(tabId, { artifactPath: filePath })
+  if (!workspacePath) throw new Error("请先选择设计工作目录")
+  const api = window.api.design
+  const artifactMetadata = metadata as Record<string, unknown>
+  const existing = existingArtifactPath
+    ? await api.saveArtifactFile(existingArtifactPath, html, workspacePath, artifactMetadata).catch(() => null)
+    : null
+  const result = existing?.success && existing.filePath
+    ? existing
+    : await api.saveArtifact(artifactId, html, workspacePath, artifactMetadata)
+  if (!result.success || !result.filePath) throw new Error(result.error || "保存设计文件失败")
+  if (!(await api.storeHtml(artifactId, html)).ok) throw new Error("保存设计 HTML 失败")
+  if (artifactId.endsWith("_design-main")) {
+    await getDesignSessionClient().patch(artifactId.slice(0, -"_design-main".length), { artifactPath: result.filePath })
+  } else {
+    updateTs(tabId, { artifactPath: result.filePath })
   }
-  const savePromise = existingArtifactPath
-    ? window.api.design.saveArtifactFile(
-        existingArtifactPath,
-        html,
-        workspacePath ?? undefined,
-        metadata as Record<string, unknown>
-      )
-    : window.api.design.saveArtifact(
-        artifactId,
-        html,
-        workspacePath ?? undefined,
-        metadata as Record<string, unknown>
-      )
-  savePromise
-    .then(async (result) => {
-      if (!result.success && existingArtifactPath) {
-        result = await window.api.design.saveArtifact(
-          artifactId,
-          html,
-          workspacePath ?? undefined,
-          metadata as Record<string, unknown>
-        )
-      }
-      if (result.success && result.filePath) {
-        window.api.design.storeHtml(artifactId, html).catch((err) => {
-          console.warn("[Design] storeHtml failed", err)
-        })
-        await onSaved(result.filePath)
-      }
-    })
-    .catch((err) => {
-      console.warn("[Design] saveArtifact failed", err)
-      if (existingArtifactPath) {
-        window.api.design
-          .saveArtifact(
-            artifactId,
-            html,
-            workspacePath ?? undefined,
-            metadata as Record<string, unknown>
-          )
-          .then(async (result) => {
-            if (result.success && result.filePath) {
-              window.api.design.storeHtml(artifactId, html).catch((storeErr) => {
-                console.warn("[Design] storeHtml failed", storeErr)
-              })
-              await onSaved(result.filePath)
-            }
-          })
-          .catch((fallbackErr) => {
-            console.warn("[Design] saveArtifact fallback failed", fallbackErr)
-          })
-      }
-    })
 }
 
 type PendingArtifactSave = {
@@ -585,15 +539,15 @@ type DesignRunOrigin = {
   composerRequest?: Required<Pick<DesignRunRequest, "requestId" | "submittedUserMessage">>
 }
 
-function flushPendingArtifactSave(
+async function flushPendingArtifactSave(
   pendingSave: PendingArtifactSave | null,
   updateTs: (
     tabId: string,
     patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>)
   ) => void
-): void {
+): Promise<void> {
   if (!pendingSave) return
-  saveDesignArtifactForTab(
+  await saveDesignArtifactForTab(
     pendingSave.artifactId,
     pendingSave.html,
     pendingSave.workspacePath,
@@ -1600,6 +1554,11 @@ export function DesignView({
   const skillOptionRefs = useRef<Array<HTMLDivElement | null>>([])
   const pendingArtifactSaveRef = useRef<PendingArtifactSave | null>(null)
   const artifactSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const artifactSaves = useRef(new Map<string, { save: PendingArtifactSave; promise: Promise<void> }>())
+  const [requirementSelection, setRequirementSelection] = useState<RequirementDesignSelection | null>(null)
+  const requirementOpening = useRef(false)
+  const [openingRequirement, setOpeningRequirement] = useState(false)
+
 
   const ts = tabStates[activeTabId] ?? makeTabState()
   const [savedVersionSelection, setSavedVersionSelection] = useState<{ sessionId: string | null; runId?: string; show: boolean } | null>(null)
@@ -1835,32 +1794,57 @@ export function DesignView({
     if (input && input.value !== value) input.value = value
   })
 
+  const commitArtifactSave = useCallback((save: PendingArtifactSave, apply = updateTs) => {
+    const saves = artifactSaves.current
+    const previous = saves.get(save.artifactId)
+    const promise = (previous?.promise.catch(() => undefined) ?? Promise.resolve())
+      .then(() => flushPendingArtifactSave(save, apply))
+    saves.set(save.artifactId, { save, promise })
+    void promise.then(() => {
+      if (saves.get(save.artifactId)?.promise === promise) saves.delete(save.artifactId)
+    }, () => {
+      // Keep failed saves available for a barrier retry.
+    })
+    return promise
+  }, [updateTs])
+
   const scheduleArtifactSave = useCallback(
     (pendingSave: PendingArtifactSave) => {
-      // 需求设计只自动持久化会话本身；HTML 文件必须由顶部“同步到需求”按钮显式保存。
-      if (requirementEntry) return
+      if (requirementEntry && !requirementEntry.preserveDesignWorkspace) return
       pendingArtifactSaveRef.current = pendingSave
       if (artifactSaveTimerRef.current) clearTimeout(artifactSaveTimerRef.current)
       artifactSaveTimerRef.current = setTimeout(() => {
         const save = pendingArtifactSaveRef.current
         pendingArtifactSaveRef.current = null
         artifactSaveTimerRef.current = null
-        flushPendingArtifactSave(save, updateTs)
+        if (save) void commitArtifactSave(save).catch(error => showToast(String(error)))
       }, 350)
     },
-    [requirementEntry, updateTs]
+    [commitArtifactSave, requirementEntry, showToast]
   )
 
   const localUiFrame = useRef<number | null>(null)
   const localUiTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const localUiPending = useRef<{ id: string; patch: Partial<TabState> } | null>(null)
-  const flushLocalUi = useCallback(() => {
+  const flushLocalUi = useCallback(async (sessionId?: string) => {
+    const pending = localUiPending.current
+    if (!pending || (sessionId && pending.id !== sessionId)) return
     if (localUiTimer.current) clearTimeout(localUiTimer.current)
     localUiTimer.current = null
-    const pending = localUiPending.current
     localUiPending.current = null
-    if (pending) void getDesignSessionClient().patch(pending.id, pending.patch).catch(error => showToast(String(error)))
-  }, [showToast])
+    try {
+      await getDesignSessionClient().patch(pending.id, pending.patch)
+    } catch (error) {
+      if (currentSessionIdRef.current === pending.id) {
+        const next = localUiPending.current as typeof pending | null
+        localUiPending.current = { id: pending.id, patch: { ...pending.patch, ...(next?.id === pending.id && next.patch) } }
+      }
+      throw error
+    }
+  }, [])
+  const flushLocalUiInBackground = useCallback(() => {
+    void flushLocalUi().catch(error => showToast(String(error)))
+  }, [flushLocalUi, showToast])
   const updateLocalUi = useCallback((patch: Partial<TabState>, persist = false) => {
     const tabId = activeTabIdRef.current
     const previous = tabStatesRef.current[tabId]
@@ -1872,22 +1856,22 @@ export function DesignView({
     })
     const id = currentSessionIdRef.current
     if (persist && id) {
-      if (localUiPending.current?.id !== id) flushLocalUi()
+      if (localUiPending.current?.id !== id) flushLocalUiInBackground()
       localUiPending.current = { id, patch: { ...localUiPending.current?.patch, ...patch } }
       if (localUiTimer.current) clearTimeout(localUiTimer.current)
-      localUiTimer.current = setTimeout(flushLocalUi, 500)
+      localUiTimer.current = setTimeout(flushLocalUiInBackground, 500)
     }
-  }, [flushLocalUi])
+  }, [flushLocalUiInBackground])
   useEffect(() => {
-    const flush = () => flushLocalUi()
+    const flush = flushLocalUiInBackground
     window.addEventListener("pagehide", flush)
     return () => {
       window.removeEventListener("pagehide", flush)
-      flushLocalUi()
+      flushLocalUiInBackground()
       if (localUiFrame.current !== null) cancelAnimationFrame(localUiFrame.current)
       localUiFrame.current = null
     }
-  }, [currentSessionId, flushLocalUi])
+  }, [currentSessionId, flushLocalUiInBackground])
 
   const directEditor = useDesignDirectEdit({
     id: currentSessionId,
@@ -1912,10 +1896,11 @@ export function DesignView({
       toastTimeoutsRef.current = []
       if (artifactSaveTimerRef.current) clearTimeout(artifactSaveTimerRef.current)
       artifactSaveTimerRef.current = null
-      flushPendingArtifactSave(pendingArtifactSaveRef.current, () => undefined)
+      const save = pendingArtifactSaveRef.current
+      if (save) void commitArtifactSave(save, () => undefined).catch(console.warn)
       pendingArtifactSaveRef.current = null
     }
-  }, [])
+  }, [commitArtifactSave])
 
   const updatePreviewScrollState = useCallback(
     (iframeX?: number, iframeY?: number) => {
@@ -2327,9 +2312,10 @@ export function DesignView({
   const flushArtifactEdits = useCallback(() => {
     if (artifactSaveTimerRef.current) clearTimeout(artifactSaveTimerRef.current)
     artifactSaveTimerRef.current = null
-    flushPendingArtifactSave(pendingArtifactSaveRef.current, updateTs)
+    const save = pendingArtifactSaveRef.current
     pendingArtifactSaveRef.current = null
-  }, [updateTs])
+    return save ? commitArtifactSave(save) : Promise.resolve()
+  }, [commitArtifactSave])
 
   const createSession = useCallback(
     (
@@ -2345,7 +2331,7 @@ export function DesignView({
         workspacePath?: string
       }
     ): string => {
-      flushArtifactEdits()
+      void flushArtifactEdits().catch(error => showToast(String(error)))
       setCreationPageOpen(false)
       const id = `ds_${uuid().slice(0, 8)}`
       const session = defaultSession()
@@ -2850,7 +2836,7 @@ export function DesignView({
       cancelImports()
       if (!(await flushBeforeNavigation()) || currentSessionIdRef.current !== previous || !isCurrent()) return false
       setCreationPageOpen(false)
-      flushArtifactEdits()
+      void flushArtifactEdits().catch(error => showToast(String(error)))
       setSessionOpening(true)
       const session = loadSessionById(id)
       tabStatesRef.current = session.tabStates
@@ -2946,11 +2932,26 @@ export function DesignView({
     showToast
   })
 
+  const requirementCanvasPageId = requirementEntry?.canvasPageId
+  const requirementCanvasSessionId = requirementEntry?.htmlId
+  useEffect(() => {
+    if (!requirementCanvasPageId || readyCanvasSession !== requirementCanvasSessionId || !readyCanvasSession) return
+    const attachment = getDesignSessionClient().getCanvasAttachment(readyCanvasSession)
+    if (!attachment) return
+    let cancelled = false
+    void window.electron.ipcRenderer.invoke(REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL, {
+      ...attachment, pageId: requirementCanvasPageId
+    }).catch((error: unknown) => {
+      if (!cancelled) showToast(error instanceof Error ? error.message : String(error))
+    })
+    return () => { cancelled = true }
+  }, [readyCanvasSession, requirementCanvasPageId, requirementCanvasSessionId, showToast])
+
   const backToGallery = useCallback(async () => {
     const id = currentSessionIdRef.current
     cancelImports()
     if (!(await flushBeforeNavigation()) || currentSessionIdRef.current !== id) return
-    flushArtifactEdits()
+    void flushArtifactEdits().catch(error => showToast(String(error)))
     setCurrentSessionId(null)
     setSessionOpening(false)
     localStorage.removeItem(SESSION_LAST_KEY)
@@ -3349,7 +3350,7 @@ export function DesignView({
     const sessionId = currentSessionIdRef.current
     const epoch = sessionEpochRef.current
     if (!sessionId) return undefined
-    return { sessionId, isCurrent: () => sessionEpochRef.current === epoch }
+    return { sessionId, isCurrent: () => sessionEpochRef.current === epoch && currentSessionIdRef.current === sessionId }
   }, [])
 
   const flushRunEditors = useCallback(async (isCurrent: () => boolean): Promise<boolean> => {
@@ -3365,6 +3366,86 @@ export function DesignView({
       return false
     }
   }, [directEditor.flush, tweakEditor.flush, showToast])
+
+  const saveRequirementDesign = async (origin: DesignRunOrigin) => {
+    const assertCurrent = () => {
+      if (!origin.isCurrent()) throw new Error("设计会话已切换，请重新生成需求")
+    }
+    const client = getDesignSessionClient()
+    assertCurrent()
+    const current = client.get(origin.sessionId)
+    if (current?.state.canvas) {
+      if (!client.getCanvasAttachment(origin.sessionId)) throw new Error("画布尚未就绪")
+      await client.flushCanvas(origin.sessionId)
+    } else {
+      if (!(await flushRunEditors(origin.isCurrent))) throw new Error("编辑尚未保存，请重试")
+      await flushLocalUi(origin.sessionId)
+      assertCurrent()
+      const artifactId = `${origin.sessionId}_design-main`
+      if (pendingArtifactSaveRef.current?.artifactId === artifactId) {
+        await flushArtifactEdits()
+      } else {
+        const previous = artifactSaves.current.get(artifactId)
+        if (previous) {
+          try {
+            await previous.promise
+          } catch {
+            assertCurrent()
+            await commitArtifactSave(previous.save)
+          }
+        }
+      }
+    }
+    await client.flush(origin.sessionId)
+    assertCurrent()
+    const saved = client.get(origin.sessionId)
+    if (!saved) throw new Error("设计会话尚未就绪")
+    if (!saved.state.canvas && saved.state.html.trim() && !saved.state.artifactPath) {
+      await commitArtifactSave({
+        artifactId: `${origin.sessionId}_design-main`,
+        html: saved.state.html,
+        workspacePath: saved.workspacePath,
+        tabId: SINGLE_DESIGN_TAB_ID,
+        metadata: saved.state.artifactMetadata ?? undefined
+      })
+      await client.flush(origin.sessionId)
+      assertCurrent()
+    }
+  }
+
+  const openDesignToRequirement = async () => {
+    const origin = captureRunOrigin()
+    if (!origin || requirementOpening.current) return
+    requirementOpening.current = true
+    setOpeningRequirement(true)
+    try {
+      await saveRequirementDesign(origin)
+      const client = getDesignSessionClient()
+      const snapshot = client.get(origin.sessionId)
+      const attachment = client.getCanvasAttachment(origin.sessionId)
+      const pageId = attachment && window.electron?.ipcRenderer
+        ? await window.electron.ipcRenderer.invoke(REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL, attachment)
+          .then(result => (result as { pageId: string }).pageId).catch(() => undefined)
+        : undefined
+      if (!origin.isCurrent()) return
+      const variation = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]?.activeVariationId
+      const variationId = variation === "a" || variation === "b" ? variation : null
+      setRequirementSelection({
+        sessionId: origin.sessionId,
+        title: snapshot?.meta.title ?? "设计稿",
+        selector: snapshot?.state.canvas
+          ? pageId ? { kind: "canvas", sessionId: origin.sessionId, pageId } : undefined
+          : { kind: "html", sessionId: origin.sessionId, variationId },
+        allCanvasPages: snapshot?.state.canvas?.source === "pixso_zip" || snapshot?.state.canvas?.source === "fig",
+        flush: () => saveRequirementDesign(origin)
+      })
+    } catch (error) {
+      if (origin.isCurrent()) showToast(error instanceof Error ? error.message : String(error))
+    } finally {
+      requirementOpening.current = false
+      setOpeningRequirement(false)
+    }
+  }
 
   const startManagedRun = useCallback(
     async (request: Omit<DesignRunRequest, "requestId" | "designSessionId">, origin: DesignRunOrigin) => {
@@ -5413,7 +5494,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     operation.stopProgress = unsubscribe
     try {
       if (!(await flushRunEditors(isCurrent))) return
-      flushLocalUi()
+      await flushLocalUi()
+      await flushArtifactEdits()
       await client.flush(sessionId)
       if (!isCurrent()) return
       const snapshot = client.get(sessionId)
@@ -5635,6 +5717,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         </div>
       )}
 
+      {requirementSelection && (
+        <DesignToRequirementDialog selection={requirementSelection} sessions={sessionIndex}
+          onClose={() => setRequirementSelection(null)} />
+      )}
+
       <header className="design-chrome-titlebar">
         <div className="design-chrome-title">
           <button type="button" className="design-chrome-control" onClick={backToGallery} title="返回历史记录">
@@ -5735,6 +5822,14 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 Share
               </button>
             )}
+            {(isVectorCanvas || ts.html.trim()) && (
+              <button type="button" className="design-chrome-control"
+                disabled={openingRequirement || templateDisabled || Boolean(visibleDraft) ||
+                  (isVectorCanvas && readyCanvasSession !== currentSessionId)}
+                onClick={() => void openDesignToRequirement()}>
+                {openingRequirement ? "正在保存…" : "生成需求"}
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -5747,7 +5842,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           canvas={isVectorCanvas}
           artifactPath={ts.artifactPath}
           artifactMetadata={ts.artifactMetadata as Record<string, unknown> | null}
+          onFlushDesign={async () => {
+            const origin = captureRunOrigin()
+            if (!origin) throw new Error("设计会话尚未就绪")
+            await saveRequirementDesign(origin)
+          }}
           disabledReason={
+            requirementEntry.sourcePageOnly ? "可在需求的功能详情中关联此页面" :
             !requirementEntry.bindingReady || requirementEntry.htmlId !== currentSessionId
               ? "需求关联正在初始化，请稍候"
               : isGenerating
