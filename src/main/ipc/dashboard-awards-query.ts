@@ -56,9 +56,12 @@ export async function fetchAwardDetails(
     fields: Record<string, string>,
     aggs?: Row
   ) {
-    const sources = Object.entries(fields).map(([key, field]) => ({
-      [key]: { terms: { field, missing_bucket: true } }
-    }))
+    // Event keys and trace project/skill keys are required by their query filters.
+    // Keep incomplete identities, ungrouped users and legacy traces without feature/plugin/root.
+    const sources = Object.entries(fields).map(([key, field]) => {
+      const optional = index === "trace" && key !== "project" && key !== "skill"
+      return { [key]: { terms: { field, ...(optional ? { missing_bucket: true } : {}) } } }
+    })
     return fetchAllAwardCompositeBuckets(
       {
         size: 0,

@@ -1,5 +1,6 @@
 import { normalizeSkillIdentifierText, normalizeSkillQueryName } from "../utils/skill-identifiers"
 import { buildSkillUsageMatchFilter } from "./dashboard-skill-usage"
+import { collectDashboardCompositeBuckets } from "./dashboard-composite"
 
 export interface AwardSkillCandidate {
   /** One row per base skill, regardless of marketplace versions or name casing. */
@@ -85,35 +86,7 @@ export async function fetchAllAwardCompositeBuckets(
   aggregation: string,
   execute: (body: JsonRecord) => Promise<unknown>
 ): Promise<JsonRecord[]> {
-  const aggs = record(body.aggs)
-  const agg = record(aggs[aggregation])
-  const buckets: JsonRecord[] = []
-  const cursors = new Set<string>()
-  let after: JsonRecord | undefined
-  for (;;) {
-    const raw = record(
-      await execute({
-        ...body,
-        aggs: {
-          ...aggs,
-          [aggregation]: {
-            ...agg,
-            composite: { ...record(agg.composite), ...(after ? { after } : {}) }
-          }
-        }
-      })
-    )
-    const page = readCompleteAwardAggregation(raw, aggregation)
-    if (!Array.isArray(page.buckets)) throw new Error("评奖查询缺少统计结果")
-    buckets.push(...page.buckets.map(record))
-    const next = record(page.after_key)
-    if (page.buckets.length === 0 || Object.keys(next).length === 0) break
-    const cursor = JSON.stringify(next)
-    if (cursors.has(cursor)) throw new Error("评奖查询分页未前进，请重试")
-    cursors.add(cursor)
-    after = next
-  }
-  return buckets
+  return collectDashboardCompositeBuckets(body, aggregation, execute, readCompleteAwardAggregation)
 }
 
 /** Count base names once even when a user/team used several versions. */
