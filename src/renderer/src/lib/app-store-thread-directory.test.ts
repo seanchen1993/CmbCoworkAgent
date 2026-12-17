@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ThreadSummaryPage } from "../../../main/types"
 import type { Thread } from "../types"
 import {
+  admitSidebarThread,
   adoptThreadSearchSummary,
   applyThreadProjectChange,
   initializeStartupWorkspace,
@@ -451,6 +452,33 @@ describe("app store thread-directory loading", () => {
     expect(isCurrentOpenResourcePreviewIntent(parentId, pendingIntent, 0)).toBe(false)
     expect(getThreadPreview(otherId)?.panelOpen).toBe(true)
     updateThreadPreview(otherId, { panelOpen: false })
+  })
+
+  it("admits cold sidebar rows without selecting, replacing a different lifetime, or dropping rich fields", () => {
+    const first = createThread("first")
+    const old = { ...createThread("pin"), metadata: { cmb_thread_incarnation: "one", llmFileHistory: [1] } }
+    useAppStore.setState({ threads: [first], currentThreadId: "first" })
+    expect(admitSidebarThread(old)).toBe(true)
+    expect(admitSidebarThread({ ...old, metadata: { cmb_thread_incarnation: "two" } })).toBe(false)
+    expect(admitSidebarThread({ ...old, metadata: {} })).toBe(false)
+    expect(admitSidebarThread({
+      ...old, updated_at: new Date(10), metadata: { cmb_thread_incarnation: "one", workspacePath: "/new" }
+    })).toBe(true)
+    const { threads, currentThreadId } = useAppStore.getState()
+    expect(currentThreadId).toBe("first")
+    expect(threads[0]).toBe(first)
+    expect(threads[1].metadata).toMatchObject({ llmFileHistory: [1], workspacePath: "/new" })
+  })
+
+  it("repairs a truncated path and permissions even when a local stream touch advanced the timestamp", () => {
+    const thread = createThread("p")
+    const path = "x".repeat(10000)
+    useAppStore.setState({ threads: [{...thread, updated_at: new Date(5),
+      metadata: { workspacePath: path.slice(0, 8192), llmFileHistory: [1] }}] })
+    expect(admitSidebarThread({ ...thread, metadata: { workspacePath: path, remoteReadOnly: true } })).toBe(true)
+    expect(useAppStore.getState().threads[0]).toMatchObject({
+      updated_at: new Date(5), metadata: { workspacePath: path, remoteReadOnly: true, llmFileHistory: [1] }
+    })
   })
 
   it("adopts an updated search summary without discarding local file history", () => {

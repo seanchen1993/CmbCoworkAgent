@@ -6067,6 +6067,9 @@ export function ChatContainer({
         return true
       }
       if (!disclosure.opening && gap <= CHAT_AT_BOTTOM_THRESHOLD_PX && mode === "detached") {
+        // Resume following, but keep this group’s remaining shrink frames
+        // from being treated as new output while it animates through the threshold.
+        if (disclosure.group) detachedByCompactDisclosureRef.current = false
         dispatchChatScrollEvent({ type: "BOTTOM_CONFIRMED" })
         return true
       }

@@ -1,3 +1,4 @@
+import { SIDEBAR_EXACT_FIELDS, isSidebarChat, type SidebarCursor, type SidebarQuery } from "../../shared/chat-sidebar"
 import type { DatabaseSync } from "node:sqlite"
 import { matchesThreadIncarnationSnapshot } from "../../shared/thread-incarnation"
 import { threadSearchIdentitySql, threadSearchRouteFromRow } from "../thread-search/reader"
@@ -43,6 +44,7 @@ const THREAD_LIST_METADATA_KEY_CHAR_LIMIT = 128
 const THREAD_LIST_UNKNOWN_STRING_LIMIT = 512
 const THREAD_LIST_KNOWN_STRING_LIMIT = 8_192
 const THREAD_LIST_KNOWN_STRING_KEYS = new Set([
+  "cmb_thread_incarnation",
   "workspacePath",
   "title",
   "model",
@@ -204,10 +206,10 @@ function rowSourceBytes(row: ThreadProjectionRow): number {
 function rowToThread(
   row: ThreadProjectionRow,
   cancellation: Int32Array,
-  includeValues: boolean
+  includeValues: boolean,
+  parsedMetadata = parseObject(row.metadata, cancellation)
 ): Thread | null {
   if (typeof row.thread_id !== "string" || !row.thread_id) return null
-  const parsedMetadata = parseObject(row.metadata, cancellation)
   const metadata = includeValues ? parsedMetadata : projectThreadListMetadata(parsedMetadata)
   const threadValues = includeValues ? parseObject(row.hydration_values, cancellation) : undefined
   return {
@@ -524,10 +526,104 @@ export function readThreadGitMetadataProjection(
   }
 }
 
+// Keep date validation out of index selection. Otherwise SQLite can scan from
+// the date bound on each page instead of seeking to (time, thread_id).
+function validDirectoryTime(column: "created_at" | "updated_at") {
+  return `typeof(${column})='integer' AND +${column} BETWEEN -8640000000000000 AND 8640000000000000`
+}
+
+/** A physical cursor advances even through a page containing only non-chat rows. */
+function readSidebarPage(
+  database: DatabaseSync,
+  query: SidebarQuery,
+  cancellation: Int32Array,
+  startedAt: number
+) {
+  const key = query.sort === "created" ? "created_at" : "updated_at"
+  const predicate = query.ids
+    ? ` AND thread_id IN (${query.ids.map(() => "?").join(",")})`
+    : query.before ? ` AND (${key}, thread_id) < (?, ?)` : ""
+  // node:sqlite rejects out-of-safe-range integers before JS can validate the row.
+  const stamp = (column: "created_at" | "updated_at") =>
+    `CASE WHEN ${validDirectoryTime(column)} THEN ${column} END AS ${column}`
+  const statement = database.prepare(`SELECT thread_id, ${stamp("created_at")}, ${stamp("updated_at")}, title, status,
+      CASE WHEN metadata IS NULL THEN '{}' WHEN json_valid(metadata) THEN
+        ${THREAD_SUMMARY_METADATA_SQL} ELSE NULL END AS metadata
+    FROM threads WHERE ${THREAD_DIRECTORY_VISIBLE_SQL}
+      AND typeof(thread_id)='text' AND length(thread_id) BETWEEN 1 AND 4096
+      AND instr(thread_id, char(0))=0
+      ${query.ids ? '' : `AND ${validDirectoryTime(key)}`}
+      ${predicate}
+    ORDER BY threads.${key} DESC, thread_id DESC LIMIT ${THREAD_LIST_PAGE_MAX_ROWS + 1}`)
+  const args = query.ids ?? (query.before ? [query.before.time, query.before.id] : [])
+  const threads: Thread[] = []
+  let cursor: SidebarCursor | null = null
+  let bytes = 1024
+  let sourceBytes = 0
+  let count = 0
+  let skipped = 0
+  let hasMore = false
+  for (const row of statement.iterate(...args)) {
+    throwIfCancelled(cancellation)
+    if (count >= THREAD_LIST_PAGE_MAX_ROWS) {
+      hasMore = true
+      break
+    }
+    const id = row.thread_id
+    const time = row[key]
+    if (query.ids && (typeof time !== "number" || !Number.isSafeInteger(time) ||
+        Math.abs(time) > 8640000000000000)) {
+      skipped++
+      continue
+    }
+    if (typeof id !== "string" || !id || id.length > 8192 ||
+        typeof time !== "number" || !Number.isSafeInteger(time)) {
+      throw new Error("会话分页标识异常，请检查本地数据")
+    }
+    const full = parseObject(row.metadata, cancellation)
+    sourceBytes += rowSourceBytes(row)
+    if (!full || !Number.isSafeInteger(row.created_at) || !Number.isSafeInteger(row.updated_at) ||
+        Math.abs(Number(row.created_at)) > 8640000000000000 || Math.abs(Number(row.updated_at)) > 8640000000000000) skipped++
+    else if (isSidebarChat(id, full)) {
+      const thread = rowToThread(row, cancellation, false, full)
+      const token = full.cmb_thread_incarnation
+      if (!thread || (token != null && (typeof token !== "string" || !token || token.length > 4096)) ||
+          (typeof full.workspacePath === "string" && full.workspacePath.length > 32768)) {
+        skipped++
+      } else {
+        const metadata = thread.metadata ??= {}
+        // Never let the list projection truncate identity, route or permission fields.
+        for (const field of SIDEBAR_EXACT_FIELDS) {
+          if (Object.hasOwn(full, field)) metadata[field] = full[field]
+        }
+        const size = Buffer.byteLength(JSON.stringify(thread)) + 1
+        if (size > THREAD_LIST_PAGE_MAX_BYTES - 32768) skipped++
+        else {
+          if (bytes + size > THREAD_LIST_PAGE_MAX_BYTES - 30000) {
+            hasMore = true
+            break
+          }
+          bytes += size
+          threads.push(thread)
+        }
+      }
+    }
+    cursor = { time, id }
+    count++
+  }
+  throwIfCancelled(cancellation)
+  return {
+    threads, hasMore, beforeUpdatedAt: null, beforeThreadId: null,
+    sidebar: { cursor, skipped },
+    stats: stats(startedAt, count, sourceBytes)
+  }
+}
+
 export function readThreadSummaryPage(
   database: DatabaseSync,
   request: ThreadMetadataHydrationReadListPageRequest
 ): {
+  sidebar?: import("../types").ThreadSummaryPage["sidebar"]
   threads: Thread[]
   beforeUpdatedAt: number | null
   beforeThreadId: string | null
@@ -536,11 +632,18 @@ export function readThreadSummaryPage(
 } {
   const startedAt = performance.now()
   const cancellation = new Int32Array(request.cancellationBuffer)
+  if (request.sidebar) return readSidebarPage(database, request.sidebar, cancellation, startedAt)
   const limit = Math.max(1, Math.min(THREAD_LIST_PAGE_MAX_ROWS, Math.floor(request.limit)))
   const byteBudget = Math.max(
     64 * 1024,
     Math.min(THREAD_LIST_PAGE_MAX_BYTES, Math.floor(request.byteBudget))
   )
+  if (request.beforeUpdatedAt != null && (!Number.isSafeInteger(request.beforeUpdatedAt) ||
+      Math.abs(request.beforeUpdatedAt) > 8640000000000000)) {
+    throw new Error("Invalid thread summary cursor time")
+  }
+  const visible = `${THREAD_DIRECTORY_VISIBLE_SQL}
+    AND ${validDirectoryTime("updated_at")} AND ${validDirectoryTime("created_at")}`
   const hasUpdatedCursor = Number.isFinite(request.beforeUpdatedAt)
   const hasIdCursor =
     typeof request.beforeThreadId === "string" && request.beforeThreadId.length > 0
@@ -552,20 +655,19 @@ export function readThreadSummaryPage(
       ? `SELECT thread_id, created_at, updated_at, ${THREAD_SUMMARY_METADATA_SQL} AS metadata,
                 status, title
          FROM threads
-         WHERE ${THREAD_DIRECTORY_VISIBLE_SQL} AND (updated_at < ? OR (updated_at = ? AND thread_id < ?))
+         WHERE ${visible} AND (updated_at, thread_id) < (?, ?)
          ORDER BY updated_at DESC, thread_id DESC
          LIMIT ?`
       : `SELECT thread_id, created_at, updated_at, ${THREAD_SUMMARY_METADATA_SQL} AS metadata,
                 status, title
          FROM threads
-         WHERE ${THREAD_DIRECTORY_VISIBLE_SQL}
+         WHERE ${visible}
          ORDER BY updated_at DESC, thread_id DESC
          LIMIT ?`
   )
   const rows = (
     hasUpdatedCursor
       ? statement.all(
-          request.beforeUpdatedAt as number,
           request.beforeUpdatedAt as number,
           request.beforeThreadId as string,
           limit + 1

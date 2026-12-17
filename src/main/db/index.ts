@@ -1,4 +1,5 @@
 import { initializeFileJobReceipts } from "./file-job-receipts"
+import { initializeSidebar, forgetThreadPins } from "./sidebar-pins"
 import { DESIGN_PUSH_GRANTS_SCHEMA } from "../services/design/capabilities/push-grant-repository"
 import { readPathProvenance, type PathProvenance } from "../services/workspace-metadata"
 import { closeChatProjectSnapshots, initializeChatProjectTables, saveChatBinding, saveWorkspaceProject, workspaceProject } from "./chat-project"
@@ -8,7 +9,7 @@ import {
   initializeTurnFileCaptureSidecars,
   prepareTurnFileCaptureCleanup
 } from "../services/turn-file-sidecars"
-import { publishThreadDirectoryIdentityChanged } from "./thread-directory-lifecycle"
+import { notifySidebarDeletion, publishThreadDirectoryIdentityChanged } from "./thread-directory-lifecycle"
 import { ensureManagedRunSchedulesSchema } from "./managed-run-schedules"
 import { installThreadSearchSchema } from "../thread-search/schema"
 import { THREAD_DIRECTORY_VISIBLE_SQL } from "../thread-metadata-hydration/summary-sql"
@@ -1016,6 +1017,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
   }
 
   ensureLegacyMessageTimeArchive(db)
+  initializeSidebar(db)
   db.run(`CREATE INDEX IF NOT EXISTS idx_threads_updated_at ON threads(updated_at)`)
   db.run(`CREATE INDEX IF NOT EXISTS idx_threads_feature_sessions ON threads(
     json_extract(metadata, '$.harnessFeature.projectId'),
@@ -6829,6 +6831,7 @@ export function deleteThread(threadId: string): void {
     database.run("DELETE FROM turn_file_capture_events WHERE thread = ?", [threadId])
     database.run("DELETE FROM turn_file_guidance WHERE thread = ?", [threadId])
     database.run("DELETE FROM design_push_grants WHERE thread_id = ?", [threadId])
+    forgetThreadPins(database, threadId)
     database.run("DELETE FROM threads WHERE thread_id = ?", [threadId])
     database.run("COMMIT")
   } catch (error) {
@@ -6842,6 +6845,7 @@ export function deleteThread(threadId: string): void {
   cleanupFileCaptures?.()
   saveToDisk()
   publishThreadDirectoryIdentityChanged(threadId)
+  notifySidebarDeletion()
 }
 
 export interface ThreadGoalEventRow {

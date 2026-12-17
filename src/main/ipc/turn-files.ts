@@ -9,13 +9,10 @@ import { getDb, getThreadCore } from "../db"
 import { findToolFileResult, findToolFileTurn } from "../services/turn-file-tool-history"
 import { isStreamedToolResultCopySql } from "../thread-message-hydration/tool-replay-evidence"
 import {
-  activePredecessorGuardSql,
-  bindFileSnapshot,
   fileGuard,
   filePathGuard,
+  sameParent,
   MIN_BULK_DIFF_BYTES,
-  matchesPredecessorGuard,
-  matchesRecordedFile,
   TurnFileVerificationTimeoutError,
   verifyTurnFileReads,
   withHistoryEvidenceDisk,
@@ -97,7 +94,6 @@ type FileRow = {
   note: string
   original: Uint8Array | null
   result: Uint8Array | null
-  predecessor: string | null
   state: string
   recovery_path: string | null
 }
@@ -278,10 +274,7 @@ async function saveTurnFileCopy(
       try {
         await link(temporary, destination)
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code
-        if (!code || !["EACCES", "EPERM", "EXDEV", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EMLINK"].includes(code)) {
-          throw error
-        }
+        if (!linkUnavailable(error)) throw error
         // Some volumes support files but lack hard links. Keep exclusive creation there too.
         authorize()
         await copyFile(temporary, destination, constants.COPYFILE_EXCL)
@@ -706,7 +699,7 @@ async function readWorkspaceStatus(
 
 function loadFiles(thread: string, turn: string): FileRow[] {
   const stmt = getDb().prepare(
-    `SELECT id,path,root,guard,note,original,result,predecessor,state,recovery_path
+    `SELECT id,path,root,guard,note,original,result,state,recovery_path
      FROM turn_file_changes WHERE thread=? AND turn=? ORDER BY path`,
     [thread, turn]
   )
@@ -740,13 +733,15 @@ async function recordedGuard(
   verification: TurnFileVerification,
   checkoutChecks: CheckoutChecks
 ): Promise<FileGuard> {
-  if (root !== row.root || !row.guard || !safeRelativePath(row.path))
+  if (!row.guard) throw new Error("写入时未能确认工作区或父目录，无法安全撤销")
+  if (root !== row.root || !safeRelativePath(row.path))
     throw new Error("工作区或文件身份无法确认")
   const guard = await fileGuard(root, row.path, { verification, checkoutChecks })
   const recorded = parseFileGuard(row.guard)
-  if (!matchesRecordedFile(recorded, guard, row.original !== null)) {
-    const sameWorkspace = recorded.identity && recorded.parent && sameContext(guard, recorded)
-    throw new Error(sameWorkspace ? "文件在本轮之后已被修改或替换" : "文件身份、分支或提交已变化")
+  // Older records may also carry the former inode and Git checkout. Only
+  // the location is historical. Verify the current bytes before any change.
+  if (!recorded.identity || !recorded.parent || !sameParent(guard, recorded)) {
+    throw new Error("工作区或文件所在目录已变化")
   }
   return guard
 }
@@ -847,7 +842,7 @@ async function preview(
             }
             await permitted
           }
-          await verifyFileContents(root, row.path, guard, result, verification, { writable: inPlace })
+          await verifyFileContents(root, row.path, guard, result, verification, { writable: !deleting })
           verifiedGuards?.set(row.id, guard)
           canonicalWorkspaceRoot ??= guard.identity[0]
         } catch (error) {
@@ -872,13 +867,6 @@ async function preview(
         !files.some((f) => f.state === "blocked")
     }
   })
-}
-
-function sameParent(a: FileGuard, b: FileGuard): boolean {
-  return (
-    a.identity.slice(0, 3).every((value, i) => value === b.identity[i]) &&
-    a.parent.every((value, i) => value === b.parent[i])
-  )
 }
 
 function sameContext(a: FileGuard, b: FileGuard): boolean {
@@ -935,7 +923,12 @@ function rewindBackupPath(target: string): string {
 
 type MovedFile = { path: string; relative: string; guard: FileGuard }
 type PublishedFile = { moved?: MovedFile; installed: FileGuard["file"] }
-type Publication = { bytes: Uint8Array } | { source: MovedFile }
+type Publication = { bytes: Uint8Array } | { source: MovedFile } | { remove: FileRow }
+
+function linkUnavailable(error: unknown) {
+  const code = (error as NodeJS.ErrnoException).code
+  return !!code && ["EACCES", "EPERM", "EXDEV", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EMLINK"].includes(code)
+}
 
 async function deleteCreatedFile(
   root: string,
@@ -948,6 +941,7 @@ async function deleteCreatedFile(
   await verifyTurnFileReads(async (verification) => {
     const checkoutChecks: CheckoutChecks = new Map()
     const current = await recordedGuard(row, root, verification, checkoutChecks)
+    if (JSON.stringify(current) !== JSON.stringify(guard)) throw new Error("文件、父目录或 Git 状态已变化")
     await verifyFileContents(root, row.path, current, expected, verification)
     await checkCheckouts(checkoutChecks, verification)
     const entry = await verification.read(() => lstat(target, { bigint: true }))
@@ -995,7 +989,7 @@ async function writeWindowsFile(
   expected: Uint8Array,
   bytes: Uint8Array,
   authorize: () => void,
-  recordRestoredGuard?: (guard: FileGuard) => void
+  rollbackOnFailure = false
 ): Promise<FileGuard> {
   let opened: StableFileHandle | undefined
   let attempted = false
@@ -1073,9 +1067,8 @@ async function writeWindowsFile(
       return current
     })
     if (!failure) return current
-    if (recordRestoredGuard && (written || truncated)) {
-      const restored = await writeWindowsFile(root, relative, current, intermediate, expected, () => {})
-      recordRestoredGuard(restored)
+    if (rollbackOnFailure && (written || truncated)) {
+      await writeWindowsFile(root, relative, current, intermediate, expected, () => {})
     } else if (JSON.stringify(current) !== JSON.stringify(guard)) {
       throw failure.error
     }
@@ -1092,8 +1085,7 @@ async function publishFile(
   expected: Uint8Array | null,
   publication: Publication,
   authorize: () => void,
-  plannedBackup?: string,
-  recordRestoredGuard?: (guard: FileGuard) => void
+  plannedBackup?: string
 ): Promise<PublishedFile> {
   const contents = "bytes" in publication ? publication.bytes : null
   const restore = "source" in publication ? publication.source : undefined
@@ -1107,7 +1099,6 @@ async function publishFile(
   let removeBackup = false
   let createdProbe: string | undefined
   let movedTarget = false
-  let verifiedBackup = false
   let moved: MovedFile | undefined
   let installed: FileGuard["file"] = null
 
@@ -1192,7 +1183,21 @@ async function publishFile(
       throw new Error("文件、父目录或 Git 状态已变化")
     if (contents !== null && !preserveMetadata) await stageContents(contents)
     if (expected !== null) {
-      const reservation = await open(backup, "wx", 0o600)
+      // Keep the actual file through commit, even for a deletion. On volumes
+      // that only allow unlink, retain the existing byte-based compensation.
+      const directDelete = async (row: FileRow) => {
+        await deleteCreatedFile(root, row, guard, expected, authorize)
+        return { installed: null }
+      }
+      let reservation
+      try {
+        reservation = await open(backup, "wx", 0o600)
+      } catch (error) {
+        if ("remove" in publication && (linkUnavailable(error) || (error as NodeJS.ErrnoException).code === "ENAMETOOLONG")) {
+          return await directDelete(publication.remove)
+        }
+        throw error
+      }
       removeBackup = true
       const reservationIdentity = await reservation
         .stat({ bigint: true })
@@ -1209,6 +1214,7 @@ async function publishFile(
       try {
         await link(backup, probe)
       } catch (error) {
+        if ("remove" in publication && linkUnavailable(error)) return await directDelete(publication.remove)
         throw new Error("无法在目标目录创建安全撤销所需的硬链接", { cause: error })
       }
       createdProbe = probe
@@ -1217,7 +1223,8 @@ async function publishFile(
       const ownership = await verifyTurnFileReads(async (verification) => {
         const metadata = await verifyFileContents(
           root, relative, current, expected, verification, {
-            readOwnership: preserveMetadata && contents !== null
+            readOwnership: preserveMetadata && contents !== null,
+            writable: contents !== null
           }
         )
         await checkCheckouts(checkoutChecks, verification)
@@ -1241,7 +1248,6 @@ async function publishFile(
       await verifyTurnFileReads((verification) =>
         verifyFileContents(root, backupRelative, movedGuard, expected, verification)
       )
-      verifiedBackup = true
       if (ownership && contents !== null) {
         await stageContents(contents, { path: backup, ...ownership })
         const afterCopy = await verifyFilePath(root, backupRelative)
@@ -1294,19 +1300,6 @@ async function publishFile(
         throw new RewindRecoveryRequired(backup,
           isRewindVerificationTimeout(restoreError) ? restoreError : error)
       }
-      if (verifiedBackup && recordRestoredGuard) {
-        const restored = await verifyTurnFileReads((verification) =>
-          fileGuard(root, relative, { verification })
-        ).catch(() => null)
-        if (
-          restored &&
-          sameContext(guard, restored) &&
-          isInstalledFile(restored.file, guard.file) &&
-          restored.identity[3] === guard.identity[3]
-        ) {
-          recordRestoredGuard(restored)
-        }
-      }
     }
     throw error
   } finally {
@@ -1333,19 +1326,18 @@ function assertCurrentRows(
   if (hasIncompleteFiles(thread, turn)) throw new Error(INCOMPLETE_REASON)
   const current =
     getDb().exec(
-      "SELECT id,guard,note,state,predecessor,recovery_path FROM turn_file_changes WHERE thread=? AND turn=? ORDER BY path",
+      "SELECT id,guard,note,state,recovery_path FROM turn_file_changes WHERE thread=? AND turn=? ORDER BY path",
       [thread, turn]
     )[0]?.values ?? []
   if (
     current.length !== rows.length ||
-    current.some(([id, guard, note, state, predecessor, recoveryPath], index) => {
+    current.some(([id, guard, note, state, recoveryPath], index) => {
       const row = rows[index]
       const plannedBackup = applying?.get(row.id)
       return (
         id !== row.id ||
         guard !== row.guard ||
         note !== row.note ||
-        predecessor !== row.predecessor ||
         state !== (plannedBackup === undefined ? row.state : "applying") ||
         recoveryPath !== (plannedBackup === undefined ? row.recovery_path : plannedBackup)
       )
@@ -1385,11 +1377,12 @@ async function checkMovedFile(root: string, backup: MovedFile): Promise<void> {
   }
 }
 
-async function compensate(applied: AppliedFile, root: string): Promise<string> {
+async function compensate(applied: AppliedFile, root: string): Promise<void> {
   const { row, guard, backup } = applied
   const current = await checkPublishedFile(applied, root)
   if (process.platform === "win32" && row.original !== null) {
-    return JSON.stringify(await writeWindowsFile(root, row.path, current, row.original, row.result!, () => {}))
+    await writeWindowsFile(root, row.path, current, row.original, row.result!, () => {})
+    return
   }
   if (!backup) {
     // Exclusive creation cannot overwrite an editor's save. Use the recorded
@@ -1405,13 +1398,9 @@ async function compensate(applied: AppliedFile, root: string): Promise<string> {
     } finally {
       await fd.close()
     }
-    const refreshed = await checkPublishedFile({ ...applied, installed }, root, undefined, row.result)
-    return JSON.stringify(refreshed)
+    await checkPublishedFile({ ...applied, installed }, root, undefined, row.result)
+    return
   }
-  const unchanged = await checkMovedFile(root, backup).then(() => true, (error) => {
-    if (isRewindVerificationTimeout(error)) throw error
-    return false
-  })
   const restored = await publishFile(
     root,
     row.path,
@@ -1442,29 +1431,6 @@ async function compensate(applied: AppliedFile, root: string): Promise<string> {
   ) {
     throw new Error("恢复后的文件或工作区已变化")
   }
-  // A save through an open descriptor may have changed the original inode. Keep the save,
-  // and keep rewind blocked by the old guard instead of authorizing this new file version.
-  if (unchanged && isInstalledFile(refreshed.file, guard.file) &&
-      refreshed.identity[3] === guard.identity[3]) {
-    return JSON.stringify(refreshed)
-  }
-  return row.guard!
-}
-
-function refreshPredecessor(
-  db: ReturnType<typeof getDb>,
-  thread: string,
-  row: FileRow,
-  restoredGuard: FileGuard
-) {
-  if (!row.predecessor || row.original === null) return
-  const [id, fingerprint] = JSON.parse(row.predecessor) as [number, string]
-  const guard = db.exec(
-    activePredecessorGuardSql,
-    [id, thread, row.root, row.path, bindFileSnapshot(row.original)]
-  )[0]?.values[0]?.[0]
-  if (typeof guard !== "string" || !matchesPredecessorGuard(guard, fingerprint, restoredGuard)) return
-  db.run("UPDATE turn_file_changes SET guard=? WHERE id=?", [JSON.stringify(restoredGuard), id])
 }
 
 async function applyFiles(
@@ -1472,7 +1438,8 @@ async function applyFiles(
   turn: string,
   rows: FileRow[],
   root: string,
-  authorize: () => void
+  authorize: () => void,
+  reserveGit: (gitDir: string) => Promise<void>
 ) {
   const verifiedGuards = new Map<number, FileGuard>()
   const plan = await preview(rows, root, hasIncompleteFiles(thread, turn), verifiedGuards)
@@ -1480,15 +1447,18 @@ async function applyFiles(
     const blocked = plan.files.find((file) => file.state === "blocked")
     throw new Error(blocked?.reason ? `${blocked.path}（${blocked.reason}）` : "没有可撤销的修改")
   }
+  // Reserve the current worktrees before publishing. The gate also observes
+  // checkouts that finish while the plan is being built.
+  const gitDirs = new Set(Array.from(verifiedGuards.values(), guard => guard.gitDir))
+  for (const gitDir of gitDirs) if (gitDir) await reserveGit(gitDir)
   const targets = rows.filter(isTarget).map((row) => {
     const guard = verifiedGuards.get(row.id)!
-    const backupPath = row.original === null || process.platform === "win32"
+    const backupPath = row.original !== null && process.platform === "win32"
       ? null
       : rewindBackupPath(path.join(guard.identity[0], row.path))
     return { row, guard, backupPath }
   })
-  // Restore existing files before unlinking new ones. A failed restore can
-  // then leave a new file in place, including open handles and its metadata.
+  // Restore existing files before removing new ones, including on unlink-only volumes.
   targets.sort((a, b) => Number(a.row.original === null) - Number(b.row.original === null))
   const applying = new Map<number, string | null>(targets.map(({ row, backupPath }) => [row.id, backupPath]))
   const db = getDb()
@@ -1507,37 +1477,31 @@ async function applyFiles(
   })
 
   const applied: AppliedFile[] = []
-  const restoredGuards = new Map<number, string>()
   let publishing: FileRow | undefined
   try {
     for (const { row, guard, backupPath } of targets) {
       if (row.result === null) throw new Error("缺少当前文件快照")
       publishing = row
-      if (row.original === null) {
-        await deleteCreatedFile(root, row, guard, row.result, authorize)
-        applied.push({ row, guard, installed: null })
-      } else if (process.platform === "win32") {
+      if (row.original !== null && process.platform === "win32") {
         const restored = await writeWindowsFile(
-          root, row.path, guard, row.result, row.original, authorize,
-          (restored) => restoredGuards.set(row.id, JSON.stringify(restored))
+          root, row.path, guard, row.result, row.original, authorize, true
         )
         applied.push({ row, guard, installed: restored.file })
       } else {
         const published = await publishFile(
-          root, row.path, guard, row.result, { bytes: row.original }, authorize, backupPath!,
-          (restored) => restoredGuards.set(row.id, JSON.stringify(restored))
+          root, row.path, guard, row.result,
+          row.original === null ? { remove: row } : { bytes: row.original }, authorize, backupPath!
         )
-        applied.push({ row, guard, installed: published.installed, backup: published.moved! })
+        applied.push({ row, guard, installed: published.installed, backup: published.moved })
       }
       publishing = undefined
     }
-    const verifiedPredecessorGuards = new Map<FileRow, FileGuard>()
     await writeState(
       () => {
         authorize()
         assertCurrentRows(thread, turn, rows, applying)
-        for (const [row, guard] of verifiedPredecessorGuards) {
-          refreshPredecessor(db, thread, row, guard)
+        for (const { row, backup } of applied) {
+          if (!backup && applying.get(row.id)) db.run("UPDATE turn_file_changes SET recovery_path=NULL WHERE id=?", [row.id])
         }
         db.run("UPDATE turn_file_changes SET state='reverted' WHERE thread=? AND turn=?", [
           thread,
@@ -1549,8 +1513,7 @@ async function applyFiles(
         // immediately before committing the history update.
         const checkoutChecks: CheckoutChecks = new Map()
         for (const change of applied) {
-          const guard = await checkPublishedFile(change, root, checkoutChecks)
-          if (change.row.predecessor) verifiedPredecessorGuards.set(change.row, guard)
+          await checkPublishedFile(change, root, checkoutChecks)
         }
         for (const { backup } of applied) if (backup) await checkMovedFile(root, backup)
         await verifyTurnFileReads((verification) => checkCheckouts(checkoutChecks, verification))
@@ -1574,7 +1537,7 @@ async function applyFiles(
         continue
       }
       try {
-        restoredGuards.set(change.row.id, await compensate(change, root))
+        await compensate(change, root)
         consecutiveTimeouts = 0
       } catch (error) {
         const { backup } = change
@@ -1620,10 +1583,10 @@ async function applyFiles(
         for (const { row } of targets) {
           const recovery = failed.get(row.id)
           db.run(
-            `UPDATE turn_file_changes SET state=?,guard=?,recovery_path=?
+            `UPDATE turn_file_changes SET state=?,recovery_path=?
              WHERE thread=? AND turn=? AND id=? AND state='applying' AND guard=? AND recovery_path IS ?`,
             [
-              recovery ? "applying" : "active", restoredGuards.get(row.id) ?? row.guard,
+              recovery ? "applying" : "active",
               recovery?.path ?? null, thread, turn, row.id, row.guard, applying.get(row.id) ?? null
             ]
           )
@@ -1648,7 +1611,10 @@ async function applyFiles(
   for (const { row, backup } of applied) {
     if (!backup) continue
     try {
-      await discardMovedFile(root, backup)
+      if (row.original === null) {
+        await checkMovedFile(root, backup)
+        await unlink(backup.path)
+      } else await discardMovedFile(root, backup)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         console.warn("[TurnFiles] Temporary original needs inspection", backup.path, error)
@@ -1819,7 +1785,7 @@ export function registerTurnFileHandlers(
     // Evidence is bounded by MAX_TURN_FILES and indexed by thread and turn. A
     // literal absolute match also works when this thread later binds a new root.
     const candidates = db.exec(
-      `SELECT id,path,root,added,removed,note
+      `SELECT id,path,root,added,removed,note,typeof(original)='null'
        FROM turn_file_changes WHERE thread=? AND turn=? AND shell=0`,
       [thread, turn]
     )[0]?.values ?? []
@@ -1868,7 +1834,7 @@ export function registerTurnFileHandlers(
       }
     }
     if (!row) return noReview
-    const [id, relative, root, storedAdded, storedRemoved] = row
+    const [id, relative, root, storedAdded, storedRemoved, , created] = row
     const capturedCounts = editCaptureRange
       ? db.exec(
           `SELECT event,json_extract(edit_counts,'$.added'),json_extract(edit_counts,'$.removed')
@@ -1883,7 +1849,7 @@ export function registerTurnFileHandlers(
         )[0]?.values
       : undefined
     const [editEvent, editAdded, editRemoved] = capturedCounts?.length === 1 ? capturedCounts[0] : []
-    const editCounts = typeof editAdded === "number" && Number.isSafeInteger(editAdded) && editAdded >= 0 &&
+    let editCounts = typeof editAdded === "number" && Number.isSafeInteger(editAdded) && editAdded >= 0 &&
       typeof editRemoved === "number" && Number.isSafeInteger(editRemoved) && editRemoved >= 0 &&
       editAdded + editRemoved > 0 ? { added: editAdded, removed: editRemoved } : undefined
     const patchKey = editCounts && typeof editEvent === "string"
@@ -1892,7 +1858,11 @@ export function registerTurnFileHandlers(
     const editPatch = includeEditPatch && patchKey
       ? readSavedToolEditPatch(thread, turn, Number(id), patchKey)
       : undefined
-    if (owner.name === "edit_file" && !editPatch) {
+    // Detailed mode saves just the turn diff. A new file's total is also
+    // its creation count only when no other write could have touched it.
+    const creation = owner.name === "write_file" && !editCounts && created === 1 &&
+      typeof storedAdded === "number" && storedAdded > 0 && storedRemoved === 0
+    if ((owner.name === "edit_file" && !editPatch) || creation) {
       const saved = !includeEditPatch && patchKey && db.exec(
         `SELECT 1 FROM turn_file_changes WHERE id=? AND
            CASE WHEN json_valid(edit_patches) THEN json_type(edit_patches,?)='array' END`,
@@ -1910,9 +1880,12 @@ export function registerTurnFileHandlers(
         const otherFiles = candidates.filter(([, file]) => file !== "" && file !== relative && !byPath.has(file)).length
         const unknownWrites = byPath.get(null) ?? 0
         const possibleWrites = (byPath.get(relative) ?? 0) + unknownWrites - otherFiles
-        if (unknownWrites < otherFiles || possibleWrites !== 1 || (!editCounts && byPath.has(relative)) ||
-            byPath.has("") || candidates.some(([, file]) => file === "") ||
-            fallbackIncompleteTurns(thread, [turn]).length > 0) {
+        const singleWrite = unknownWrites >= otherFiles && possibleWrites === 1 && (editCounts || !byPath.has(relative)) &&
+          !byPath.has("") && !candidates.some(([, file]) => file === "") &&
+          fallbackIncompleteTurns(thread, [turn]).length === 0
+        if (creation) {
+          if (singleWrite) editCounts = { added: storedAdded, removed: 0 }
+        } else if (!singleWrite) {
           return editCounts ? { trustedPreviewPath: trustedPath, editCounts } : noReview
         }
       }
@@ -2355,22 +2328,23 @@ export function registerTurnFileHandlers(
           }
         }
         if (!apply) {
-          const result = await preview(
-            loadFiles(thread, turn),
-            root,
-            hasIncompleteFiles(thread, turn)
-          )
+          const incomplete = hasIncompleteFiles(thread, turn)
+          const result = await preview(loadFiles(thread, turn), root, incomplete)
           authorize()
           return result
         }
         return withThreadMutationLeaseLock(lease, async (): Promise<TurnRewindResult> => {
           authorize()
+          // A pending save may turn a net-zero file into a target while we wait for the lock.
+          if (hasIncompleteFiles(thread, turn)) throw new Error(INCOMPLETE_REASON)
+          // A final tool can also start and finish saving during that wait.
+          // Check the event count without loading a second copy of the snapshots.
+          const captureCount = () => getDb().exec(
+            "SELECT count(*) FROM turn_file_capture_events WHERE thread=? AND turn=?", [thread, turn]
+          )[0].values[0][0]
+          const plannedCaptures = captureCount()
           const rows = loadFiles(thread, turn)
-          if (
-            rows.length &&
-            rows.every((r) => r.state === "reverted") &&
-            !hasIncompleteFiles(thread, turn)
-          )
+          if (rows.length && rows.every((r) => r.state === "reverted"))
             return { workspacePath: root, paths: [] }
           const release: (() => void)[] = []
           const gate = prepareGitPanelWrite("exclusive-panel", directory =>
@@ -2378,19 +2352,16 @@ export function registerTurnFileHandlers(
           )
           try {
             const targets = rows.filter(isTarget)
-            const gitDirs = new Set(
-              targets.flatMap((row) => {
-                const gitDir = (JSON.parse(row.guard ?? "null") as FileGuard | null)?.gitDir
-                return gitDir ? [gitDir] : []
-              })
-            )
-            for (const gitDir of gitDirs)
-              release.push(await gate.reserve(root, Promise.resolve(gitDir)))
             const paths = targets
               .filter((r) => safeRelativePath(r.path))
               .map((r) => path.join(root, r.path))
             await withWorkspaceFileWrites(
-              root, paths, () => applyFiles(thread, turn, rows, root, authorize), withHistoryEvidenceDisk
+              root, paths, () => {
+                if (captureCount() !== plannedCaptures) throw new Error("本轮文件记录已变化")
+                return applyFiles(thread, turn, rows, root, authorize, async gitDir => {
+                  release.push(await gate.reserve(root, Promise.resolve(gitDir)))
+                })
+              }, withHistoryEvidenceDisk
             )
             const firstGuard = targets[0]?.guard
             const canonicalWorkspaceRoot = firstGuard ? parseFileGuard(firstGuard).identity[0] : undefined

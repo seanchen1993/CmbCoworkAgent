@@ -1,4 +1,5 @@
 import { marketApi, type MarketItem } from "../api/market"
+import { normalizeMarketSkillKey } from "../components/dashboard/skill-market"
 import { getDefaultRange } from "../components/dashboard/use-dashboard"
 import {
   normalizeUploaderProfileField,
@@ -137,10 +138,7 @@ export interface GetAllSkillsResult {
  * @returns 归一化后的 skill key（空值返回空字符串）
  */
 export function normalizeSkillMetricKey(rawName?: string): string {
-  const base = String(rawName || "").trim().replace(/^\$/, "")
-  if (!base) return ""
-  // Trace 中 usedSkills 可能是 `${name}-${version}`，统一还原成 skill name。
-  return base.replace(/-v?\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?$/i, "").trim().toLowerCase()
+  return normalizeMarketSkillKey(rawName)
 }
 
 /**
@@ -280,7 +278,19 @@ export function buildSkillUsageData<T extends { name: string }>(
   sortedItems: T[]
 } {
   const buckets = extractSkillUsageBuckets(dashboardData)
-  const summary = buildSkillUsageSummaryFromBuckets(buckets)
+  // Modern filters already return one canonical key per skill. Removing a
+  // version again would merge numeric base names (e.g. schema-3.0) into schema.
+  const summary = Array.isArray(dashboardData?.aggregations?.by_skill?.buckets)
+    ? buildSkillUsageSummaryFromBuckets(buckets)
+    : Object.fromEntries(
+        buckets.map((bucket) => [
+          bucket.key!,
+          {
+            calls: bucket.doc_count ?? 0,
+            users: bucket.unique_users?.count?.value ?? bucket.unique_users?.value ?? 0
+          }
+        ])
+      )
   const sortedItems = sortSkillItemsByUsage(items, summary, sortMode)
   return { summary, sortedItems }
 }

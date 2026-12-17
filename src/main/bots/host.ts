@@ -530,10 +530,13 @@ export class LocalBotHost {
       return this.store.renameWork(source, workId, expectedVersion, title)
     })
   }
-  async renameWorkFromDesktop(work: BotWorkItem, title: string, lease: ThreadMutationLease): Promise<BotWorkItem> {
+  async renameWorkFromDesktop(
+    work: BotWorkItem, title: string, lease: ThreadMutationLease, verify?: () => void
+  ): Promise<BotWorkItem> {
     this.requireRunning()
     return this.renameManagedWork(work, () => {
       this.requireRunning()
+      verify?.()
       return this.store.renameDesktopWork(work, title)
     }, lease)
   }

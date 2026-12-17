@@ -1,3 +1,4 @@
+import { invalidateSidebarSession } from "../services/sidebar-session"
 import { BrowserWindow } from "electron"
 import { userIdentityKey } from "../../shared/user-identity"
 import { getUserInfo, upsertUserInfoConfig, type UserInfoConfig } from "../storage"
@@ -118,6 +119,7 @@ async function requestEnterpriseLoginRefresh(
     if (previousIdentity !== requestingIdentity) return null
     upsertUserInfoConfig(nextUserInfo)
     if (previousIdentity !== userIdentityKey(nextUserInfo)) {
+      invalidateSidebarSession()
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.webContents.send("models:userInfoChanged")
       }

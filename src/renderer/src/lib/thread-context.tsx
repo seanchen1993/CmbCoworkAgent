@@ -1,3 +1,4 @@
+import { invalidateSidebarRow } from "./chat-sidebar-events"
 import type { DesignComposerHandoff, DesignComposerHandoffs } from "./design-attachment-handoff"
 import { queuedDraftPreparationLock, submitInFlightLockStore, subscribeSubmitInFlightRelease } from "./submit-in-flight-lock"
 import type { PromptHistoryCursor } from "./prompt-history"
@@ -2230,6 +2231,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           dehydrationEligibilityChanged = true
         }
         if (previous && state && previous.workspacePath !== state.workspacePath) {
+          invalidateSidebarRow(threadId)
           discardStaleThreadFilePreview(threadId, state.workspacePath)
           useAppStore.getState().discardCollapsedWorkflowInspector(threadId, state.workspacePath)
         }
