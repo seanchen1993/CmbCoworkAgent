@@ -513,6 +513,7 @@ it.each([
       callId: `delivery-${offset}`, assistantMessageId: `card-${offset}`, files: files.slice(offset, offset + 8)
     })
   }
+  store.addBoardBotComment(store.getBoardWork(work.id), task, "batch", "Reports prepared")
   store.settle(task.id, "completed", null, "Reports prepared")
   const review = startReview(store, work.id)
   const defaults = store.getWorkResultReview(review.id)!.defaultAttachments
@@ -539,6 +540,9 @@ it.each([
   expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
   expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(false)
 
+  const comment = store.boardTimeline(work.id).items.find(item => item.body === "Reports prepared")
+  expect(comment?.attachments?.map(item => item.file) ?? []).toEqual(expected)
+  expect(store.boardAttachments(store.getBoardWork(work.id))?.map(item => item.file) ?? []).toEqual(expected)
   const text = store.im.beginDelivery("text")!
   expect(text).toMatchObject({ bindingId, workId: work.id, text: remaining
     ? `Reports verified\n\n原任务还有 ${remaining} 个文件可查看。请在 CmbCowork 中打开原任务。` : "Reports verified" })
@@ -616,8 +620,9 @@ it("exposes only acknowledged exact versions to the original attachment cards an
   const draft = { ...file, attachmentPath: `/work/.bot-deliveries/${"a".repeat(64)}/report.csv` }
   const other = { filePath: "/work/checks.txt", attachmentPath: `/work/.bot-deliveries/${"c".repeat(64)}/checks.txt`,
     name: "checks.txt", size: 5 }
-  store.recordWorkResultEvidence(task.id, { callId: "draft", files: [draft] })
-  store.recordWorkResultEvidence(task.id, { callId: "confirmed", files: [file, other] })
+  store.recordWorkResultEvidence(task.id, { callId: "draft", files: [draft], assistantMessageId: "unselected" })
+  store.recordWorkResultEvidence(task.id, { callId: "confirmed", files: [file, other], assistantMessageId: "approved" })
+  store.addBoardBotComment(store.getBoardWork(work.id), task, "report", "Report prepared")
   store.settle(task.id, "completed", null, "Report prepared")
   const review = startReview(store, work.id)
   const selected = [0, 1].map(fileIndex => ({ sourceTaskId: task.id, callId: "confirmed", fileIndex }))
@@ -630,8 +635,16 @@ it("exposes only acknowledged exact versions to the original attachment cards an
   const statuses = (callId = "confirmed") => store.im.fileStatuses(bot.id, work.threadId, callId)
   expect(store.im.beginDelivery("file")).toBeNull()
   expect(statuses()).toEqual([])
+  expect(store.boardAttachments(store.getBoardWork(work.id))).toBeUndefined()
+  expect(store.boardTimeline(work.id).items).toEqual([])
 
   expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
+  expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(false)
+  const attachments = [file, other].map((file, fileIndex) => ({
+    file, source: { threadId: work.threadId, assistantMessageId: "approved", callId: "confirmed", fileIndex }
+  }))
+  expect(store.boardAttachments(store.getBoardWork(work.id))).toEqual(attachments)
+  expect(store.boardTimeline(work.id).items).toMatchObject([{ body: "Report prepared", attachments }])
   expect(statuses("draft")).toEqual([])
   expect(statuses()).toEqual(expect.arrayContaining([
     expect.objectContaining({ file, state: "pending" }), expect.objectContaining({ file: other, state: "pending" })

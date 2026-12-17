@@ -270,6 +270,23 @@ describe("V2.1-B 「待我介入」双视图切换与收件箱", () => {
     expect(resolveNextInboxSelection([], "a", ["a"])).toBeNull()
   })
 
+  it("收件箱快捷键可定位底部唯一的确认完成按钮，有待审批操作时优先处理审批", () => {
+    const render = (pendingApprovalRequestId?: string) => {
+      mocks.detailWork = boardWork({ boardStatus: "in_review", pendingApprovalRequestId,
+        reviewInfo: { kind: "delivery", summary: "报告已生成", sinceAt: 1 } })
+      mocks.inboxItems = [mocks.detailWork]
+      return renderToStaticMarkup(createElement(TaskAttentionInbox, {
+        client, onOpenWorkThread: vi.fn(), onOpenAllActive: vi.fn()
+      }))
+    }
+    const html = render()
+    const primary = html.match(/<button[^>]*data-board-primary-action="[^"]+"[^>]*>/g)
+    expect(primary).toHaveLength(1)
+    expect(primary?.[0]).toContain('data-board-primary-action="accept-review"')
+    expect(primary?.[0]).not.toContain("disabled=")
+    expect(render("approval")).not.toContain('data-board-primary-action="accept-review"')
+  })
+
   it("TaskAttentionInbox 左侧渲染 2 行清单与胶囊，右侧直接复用 TaskDetailContent，清空时展示空态", () => {
     const gitWork = boardWork({
       id: "work-git",

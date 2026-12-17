@@ -69,7 +69,7 @@ const multiQuestion: BotWorkQuestion = {
 }
 
 describe("任务看板交互", () => {
-  it("T05 在抽屉定时与同步页签显示人类计划、Bot 预约和立即执行一次，并在概览显示最新进展", () => {
+  it("T05 在抽屉定时与同步页签显示人类计划、Bot 预约和立即执行一次，并在详情顶部显示下次提醒时间", () => {
     const plan: BotSchedule = {
       id: "human-plan", botId: "bot-a", workId: "work-1", frequency: "weekdays", runAtTime: "09:00",
       name: "任务定时计划", message: "跟进财务", enabled: true, version: 1,
@@ -77,7 +77,8 @@ describe("任务看板交互", () => {
       taskWakeup: { createdBy: "user", mode: "remind_only", kind: "periodic", reason: "跟进财务" }
     }
     mocks.wakeups = [plan, {
-      ...plan, id: "bot-plan", frequency: "once", nextRunAt: "2026-12-03T02:00:00.000Z",
+      ...plan, id: "bot-plan", frequency: "interval", intervalMinutes: 5, runAtTime: undefined,
+      nextRunAt: "2026-12-03T02:00:00.000Z",
       taskWakeup: { createdBy: "bot", mode: "check_in", kind: "bot_followup", reason: "等待审批结果" }
     }]
     try {
@@ -86,9 +87,10 @@ describe("任务看板交互", () => {
       const overviewMarkup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
         client, work, onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
       }))
-      expect(overviewMarkup).toContain('aria-label="任务要求"')
+      expect(overviewMarkup).toContain("任务说明")
       expect(overviewMarkup).toContain('aria-label="最新进展"')
       expect(overviewMarkup).toContain("此前没有变化")
+      expect(overviewMarkup).toContain("下次提醒 2026-12-03 09:00")
       expect(overviewMarkup).not.toContain("标记完成")
       expect(overviewMarkup.match(/立即执行一次/g)).toHaveLength(1)
 
@@ -96,7 +98,7 @@ describe("任务看板交互", () => {
         client, work, initialTab: "schedule", onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
       }))
       expect(scheduleMarkup).toContain('aria-label="定时计划"')
-      for (const label of ["仅提醒我", "工作日 09:00", "跟进财务", "2026-12-03 09:00:00", "Bot 预约的下一次检查",
+      for (const label of ["仅提醒我", "工作日 09:00", "跟进财务", "2026-12-03 09:00:00", "Bot 预约跟进", "每隔 5 分钟",
         "2026-12-03 10:00:00", "等待审批结果", "立即执行一次", "编辑", "删除", "改期", "取消预约", "添加定时计划"]) {
         expect(scheduleMarkup).toContain(label)
       }
@@ -196,7 +198,7 @@ describe("任务看板交互", () => {
     expect(markup).toContain('data-task-field="title"')
     expect(markup).not.toContain('data-task-field="goal"')
     expect(markup).toContain('aria-label="评论或补充指令"')
-    const info = markup.match(/aria-label="任务要求"[^>]*>(.*?)<\/section>/)?.[1]
+    const info = markup.match(/任务说明<\/span><p[^>]*>(.*?)<\/p>/)?.[1]
     expect(info).toContain(boardWork().goal)
     expect(info).not.toContain(">编辑</button>")
   })
@@ -211,8 +213,19 @@ describe("任务看板交互", () => {
     expect(markup).toContain("展开全文")
     expect(markup).not.toContain("折叠之外的结论")
     expect(markup).toContain("确认完成")
-    expect(markup).toContain("提修改意见")
-    expect(markup).toContain("提问或补充要求…")
+    expect(markup).toContain("退回修改")
+    expect(markup).toContain("针对当前成果提问…")
+  })
+
+  it("定时与同步页保留底部验收操作，执行未结束时禁止确认", () => {
+    const markup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
+      client, work: boardWork({ boardStatus: "in_review", executionState: "running",
+        reviewInfo: { kind: "delivery", summary: "成果摘要", sinceAt: 1 } }),
+      initialTab: "schedule", onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
+    }))
+    expect(markup).not.toMatch(/待确认成果|审核成果|成果摘要/)
+    expect(markup).toMatch(/<form[^>]*>[^]*提问[^]*退回修改[^]*data-board-primary-action="accept-review"[^>]*disabled=""/)
+    expect(markup).toContain("针对当前成果提问…")
   })
 
   it("拖拽时在详情确认停用定时计划、填写阻塞原因或输入返工意见", () => {
@@ -223,7 +236,11 @@ describe("任务看板交互", () => {
     }))
     expect(render("finish")).toContain("完成并停用")
     expect(render("block")).toContain('aria-label="阻塞原因"')
-    expect(render("revise")).toContain("输入修改意见，发送后退回给 Bot 返工")
+    const revision = render("revise")
+    expect(revision).toMatch(/aria-pressed="false"[^>]*>提问<[^]*aria-pressed="true"[^]*退回修改/)
+    expect(revision).toContain("输入修改要求，退回 Bot 返工…")
+    expect(revision).toContain('aria-label="退回修改"')
+    expect(revision).toContain("border-primary/50 ring-1 ring-primary/20")
   })
 
   it("七天以上的待审批或运行中聊天任务留在进行中列", () => {

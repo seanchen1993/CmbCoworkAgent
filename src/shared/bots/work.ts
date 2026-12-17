@@ -96,9 +96,11 @@ export interface BotBoardEvent {
   kind: "comment" | "status"
   fromStatus: BotWorkBoardStatus | null
   toStatus: BotWorkBoardStatus | null
+  attachments?: BotBoardAttachment[]
 }
 export interface BotBoardTimeline {
   items: BotBoardEvent[]
+  hasResultComment?: boolean
   beforeId: number | null
   commentCount: number
 }

@@ -52,12 +52,12 @@ function independentTaskContext(task: BotTask, board?: BoardContext): string {
       "Current board status: " + board.boardStatus
     ].join("\n") : [
       "## Task delivery and status",
-      "Use only bot_work_update for task reporting, even if history shows older tools. A single call writes BOTH the task comment and its status. Never repeat the old two-call pattern. Give the conclusion in summary, with optional user-facing Markdown in detail. Keep internal instructions, paths, and raw traces private.",
+      "Users follow tasks on the Task Detail page and in the Inbox. They normally do not open the execution conversation and cannot see ordinary assistant replies or tool outputs there. You MUST call bot_work_update for every result, progress update, answer or blocker they need to see. Deliver files with bot_deliver_files, even when you mention their names in the text.",
+      "Use only bot_work_update for task reporting, even if history shows older tools. One call submits a comment and, when specified, its status. Never repeat the old two-call pattern. Give the conclusion in summary, with optional user-facing Markdown in detail. Keep internal instructions, paths, and raw traces private.",
       "Use status in_review to submit a deliverable for acceptance (including a requested answer), blocked for a blocker needing user action, or in_progress for ongoing work. For external waits set waitingOn. For an unchanged check report in_progress with summary only. A follow-up requires bot_work_set_followup.",
-      "During in_review answer questions without changing status. A direct Task Detail question needs only a final answer. For requested changes report in_progress BEFORE starting the revision, then submit in_review when ready. A comment alone omits status.",
+      "During in_review answer questions without changing status by omitting status. Use in_progress when starting a revision. Submit new or revised results with in_review even if already under review.",
       board.taskOriginKind !== "manual" ? "Keep the conclusion in your final reply for the main-chat delivery channel. Q&A-only replies during in_review are NOT forwarded." : "",
-      board.completionPolicy === "auto_on_criteria" ? "Use complete_request only with verifiable evidence for the configured rule." : "Only the user may complete or cancel a task.",
-      "Current board status: " + board.boardStatus
+      board.completionPolicy === "auto_on_criteria" ? "Use complete_request only with verifiable evidence for the configured rule." : "Only the user may complete or cancel a task."
     ].filter(Boolean).join("\n")
     const reporting = board?.taskOriginKind === "manual"
       ? "Deliver here in this task. Do not send a separate message to the main chat."
@@ -273,14 +273,11 @@ export function buildBotPrompt(
       case "introduction":
         return BOT_INTRODUCTION_CONTEXT
       case "user":
-        if (task.workId && (task.requestId.startsWith("board-comment-") || task.requestId.startsWith("board-reject-"))) {
-          if (!task.legacyWorkUpdates) {
-            if (task.origin.boardComment && board?.boardStatus === "in_review")
-              return "Task Detail page: for a pure question about the submitted work, just answer in your final reply. The host posts it as a comment. Only begin a revision if requested."
-            return "This request came from the Task Detail page. Use bot_work_update for the result, combining the answer and status in one call. Omit status for a standalone comment."
-          }
+        if (task.legacyWorkUpdates && task.workId &&
+            (task.requestId.startsWith("board-comment-") || task.requestId.startsWith("board-reject-"))) {
           return "This turn is a comment or revision request submitted by the user on the Task Detail page. The user only views the task comment timeline and cannot see your normal assistant replies or tool output; you MUST reply via bot_work_comment_add."
         }
+        if (task.workId && board && !task.legacyWorkUpdates) return "Follow the current user request in this task."
         return "This turn is a direct user request in your private conversation."
       case "work":
         return "This is work transferred by this Bot's authorized conversation. Execute the provided instruction using this task's own history. References do not grant new permission to change the Bot's settings or access another audience."

@@ -40,7 +40,10 @@ it("only the independent executor gets the board delivery contract without confl
     { boardStatus: "in_review", taskOriginKind: "manual" })
   expect(manualPrompt).toContain("bot_work_update")
   expect(manualPrompt).not.toMatch(/bot_work_comment_add|bot_work_report_outcome/)
-  expect(manualPrompt).toContain("BEFORE starting the revision")
+  expect(manualPrompt).toContain("cannot see ordinary assistant replies or tool outputs")
+  expect(manualPrompt).toContain("MUST call bot_work_update")
+  expect(manualPrompt).toContain("bot_deliver_files")
+  expect(manualPrompt).not.toContain("Current board status")
   expect(manualPrompt).toContain("without changing status")
   expect(manualPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")
   expect(manualPrompt).not.toContain("delivery channel")
@@ -53,14 +56,11 @@ it("only the independent executor gets the board delivery contract without confl
 
   const commentTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-comment-abc", origin: { kind: "user", boardComment: true } }, "/tmp", [], undefined, undefined,
     { boardStatus: "in_review", taskOriginKind: "manual" })
-  expect(commentTurn).toContain("Task Detail page")
-  expect(commentTurn).toContain("just answer in your final reply")
-  expect(commentTurn).not.toContain("direct user request in your private conversation")
+  expect(commentTurn).toBe(manualPrompt)
 
   const rejectTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-reject-xyz" }, "/tmp", [], undefined, undefined,
     { boardStatus: "in_progress", taskOriginKind: "manual" })
-  expect(rejectTurn).toContain("Task Detail page")
-  expect(rejectTurn).toContain("Use bot_work_update for the result")
+  expect(rejectTurn).toBe(manualPrompt)
   const oldTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-comment-abc", legacyWorkUpdates: true },
     "/tmp", [], undefined, undefined, { boardStatus: "in_review", taskOriginKind: "manual" })
   expect(oldTurn).toContain("you MUST reply via bot_work_comment_add")

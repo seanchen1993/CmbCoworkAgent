@@ -238,14 +238,21 @@ export function createBotWorkTools(
       {
         name: "bot_work_set_followup",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
-        description: "Schedule or replace this task's single autonomous follow-up check-in (at least 5 minutes in the future). Provide exactly one of afterSeconds (preferred for relative delays, minimum 300) or runAt (ISO 8601 with timezone). Cannot modify or delete user-configured schedules.",
+        description: "Only while in_progress, schedule, replace or cancel this task's one Bot follow-up. Never use for in_review Q&A. After a return for revision or an explicit request to continue or schedule, ensure in_progress first via bot_work_update if needed. Do not rebook an existing recurring check. Never changes user schedules. Use only the timing fields for the chosen frequency.",
         schema: z.object({
+          cancel: z.boolean().optional().describe("Set true without timing fields to cancel only the Bot follow-up."),
+          frequency: z.enum(["once", "interval", "daily", "weekdays", "weekly"]).optional()
+            .describe("Defaults to once. For once specify exactly one of afterSeconds or runAt."),
           afterSeconds: z.number({ error: invalidFollowupTime }).int({ error: invalidFollowupTime })
             .positive({ error: invalidFollowupTime }).max(BOT_WORK_FOLLOWUP_MAX_SECONDS, { error: invalidFollowupTime })
             .optional().describe("Relative delay in seconds resolved by the host clock (minimum 300 = 5 minutes). Prefer this for relative requests such as 'in 10 minutes'. Mutually exclusive with runAt."),
           runAt: z.string({ error: invalidFollowupTime }).trim().min(1, { error: invalidFollowupTime }).max(64, { error: invalidFollowupTime })
             .optional().describe("Absolute ISO 8601 timestamp with timezone, at least 5 minutes from now. Mutually exclusive with afterSeconds."),
-          reason: z.string().trim().min(1).max(500).describe("Why to check again at this time")
+          intervalMinutes: z.number().int().min(5).max(525600).optional().describe("Interval only, in minutes."),
+          runAtTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional()
+            .describe("Daily, weekdays or weekly only. Beijing time HH:mm (GMT+8)."),
+          weekday: z.number().int().min(0).max(6).optional().describe("Weekly only. Sunday is 0."),
+          reason: z.string().trim().min(1).max(500).optional().describe("Why to check again. Required unless cancelling.")
         }).strict()
       }
     )] : []),
@@ -256,7 +263,7 @@ export function createBotWorkTools(
       {
         name: "bot_work_update",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
-        description: "Report one user-facing task update. Omit status for a comment or answer only. For progress use in_progress, for a blocker needing user action use blocked, and for a delivery awaiting acceptance use in_review. During review, request in_progress BEFORE revising. A status update already includes its explanation. Only add detail for useful additional content. The host controls review, notifications and publication.",
+        description: "Users usually follow the Task Detail page and Inbox without opening the execution conversation. They cannot see ordinary assistant replies or tool outputs there. You MUST call bot_work_update for every user-facing result, progress update, answer or blocker. Submit file deliverables with bot_deliver_files, not just filenames. Omit status for a comment or answer only. For progress use in_progress, for a blocker needing user action use blocked, and for a delivery awaiting acceptance use in_review. Revised deliverables can be submitted with in_review even during review. A status update already includes its explanation. Only add detail for useful additional content. The host controls review, notifications and publication.",
         schema: z.object({
           ...reportFields,
           status: reportStatus.optional(),

@@ -8,6 +8,7 @@ import {
   type TextFilePreviewAdapter
 } from "@/components/tabs/FileViewer"
 import { LazyFileViewer } from "@/components/tabs/lazy-file-viewer"
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { useResourcePreviewRequest } from "@/lib/use-resource-preview-request"
 import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
 import { isHarnessPluginRunArtifactGrantFresh } from "@/lib/harness-plugin-run-artifacts"
@@ -34,6 +35,7 @@ const botOfficeFilePreview: OfficeFilePreviewAdapter = {
 
 type BotFilePreviewProps = {
   botId: string
+  presentation?: "panel" | "dialog"
   groupId?: string
   imConversationId?: string
   threadId: string
@@ -55,9 +57,24 @@ function BotFilePanel({ children, clear, intent }: { children: ReactNode; clear(
   return target && createPortal(children, target)
 }
 
+function BotFileDialog({ children, clear }: { children: ReactNode; clear(): void }) {
+  return (
+    <Dialog open onOpenChange={(open) => !open && clear()}>
+      <DialogContent
+        aria-describedby={undefined}
+        className="flex h-[90dvh] max-w-[min(64rem,94vw)] flex-col gap-0 p-0"
+      >
+        <DialogTitle className="sr-only">文件预览</DialogTitle>
+        {children}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 /** The caller owns the preview lifetime; threadId remains the exact read-only delivery source. */
 export function BotFileDeliveryPreview({
   botId,
+  presentation = "panel",
   groupId,
   imConversationId,
   threadId,
@@ -143,10 +160,13 @@ export function BotFileDeliveryPreview({
       setSaving(false)
     }
   }
+  const Preview = presentation === "dialog" ? BotFileDialog : BotFilePanel
   return (
-    <BotFilePanel clear={clear} intent={request.intentId} key={request.intentId}>
+    <Preview clear={clear} intent={request.intentId} key={request.intentId}>
       <section aria-label={fileName} data-bot-file-preview className="flex h-full min-h-0 flex-col">
-        <header className="flex min-h-10 shrink-0 items-center gap-3 border-b px-4 py-2">
+        <header
+          className={`flex shrink-0 items-center gap-3 border-b px-4 py-2 ${presentation === "dialog" ? "min-h-12 pr-12" : "min-h-10"}`}
+        >
           <h2 className="min-w-0 flex-1 truncate text-sm font-medium" title={fileName}>{fileName}</h2>
           <span className="sr-only">{name}的工作成果</span>
           {(!request.externalPreviewGrant || (request.botDeliverySource && client.exportDeliveredFile)) && (
@@ -188,6 +208,6 @@ export function BotFileDeliveryPreview({
           </Suspense>
         </div>
       </section>
-    </BotFilePanel>
+    </Preview>
   )
 }

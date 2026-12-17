@@ -5,7 +5,12 @@ import type { BotProjectPage, BotProjectPageQuery } from "../../shared/bots/proj
 import { botIdentifier } from "../../shared/bots/validation"
 import { getHarnessFeatureNameError } from "../../shared/harness-feature-name"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
-import { formatBotWorkFollowupClockHint, type BotTaskReminder, type BotWorkFollowupInput } from "./task-wakeup"
+import {
+  formatBotWorkFollowupClockHint,
+  type BotTaskReminder,
+  type BotWorkFollowupInput,
+  type BotWorkFollowupResult
+} from "./task-wakeup"
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { botPublicationLease, type BotWorkResultPublication } from "./work-result-settlement"
 import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
@@ -2831,7 +2836,7 @@ export class LocalBotHost {
     return formatBotWorkFollowupClockHint(this.store.boardTimestamp())
   }
 
-  setBotWorkFollowup(taskId: string, input: BotWorkFollowupInput): BotSchedule {
+  setBotWorkFollowup(taskId: string, input: BotWorkFollowupInput): BotWorkFollowupResult {
     const task = this.workToolSource(taskId)
     const now = this.store.boardTimestamp()
     const schedule = this.store.setBotWorkFollowup(task, input, now)
@@ -3205,12 +3210,14 @@ export class LocalBotHost {
         (run.updateNote.body !== note.body || !isDeepStrictEqual(run.boardOutcome, report)))
       throw new BotError("CONFLICT", "更新标识已用于不同内容")
     if (work.boardStatus === "in_review") {
-      if (report.status !== "in_progress")
+      if (report.status === "in_progress") {
+        this.store.beginBoardRevision(task, work, report.summary)
+        run.task = this.store.getTask(taskId)
+        run.startRevisionReview?.()
+        this.changed()
+      } else if (!note || (report.status !== "in_review" && report.status !== "blocked")) {
         throw new BotError("CONFLICT", "任务已在审核中。修改前请先上报进行中，单纯答疑无需更新状态。")
-      this.store.beginBoardRevision(task, work, report.summary)
-      run.task = this.store.getTask(taskId)
-      run.startRevisionReview?.()
-      this.changed()
+      }
     }
     run.boardOutcome = report
     run.updateNote = note
@@ -3220,7 +3227,7 @@ export class LocalBotHost {
 
   needsWorkUpdate(taskId: string): boolean {
     const run = this.active.get(taskId)
-    return !!run && !run.controller.signal.aborted && !run.steered.size && !run.boardOutcome && !run.boardComment
+    return !!run && !run.controller.signal.aborted && !run.boardOutcome && !run.boardComment
   }
 
   isQuietTaskWakeup(taskId: string): boolean {
@@ -5376,7 +5383,8 @@ export class LocalBotHost {
               settle: source => this.boardLifecycle.settle(source, state, this.store.boardTimestamp(), boardOutcome, {
                 attachments: run?.boardFiles,
                 updateNote: run?.boardComment ? undefined : run?.updateNote,
-                answer: !run?.boardComment && !run?.steered.size && !files?.length ? finalText : undefined,
+                answer: run?.boardComment ? undefined : finalText,
+                boardComment: run?.boardComment,
                 reviewPending: !quietBoardCheck && !!source.workId && this.store.workResultReviewActiveForExecution(source.id),
                 error: reason, verification, runtimePending
               })

@@ -9,6 +9,7 @@ import { LocalBotHost, type BotRunLease } from "./host"
 import { BotStore } from "./store"
 import { createBotWorkTools } from "./work-tools"
 import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
+import { formatTaskWakeups, taskWakeupUserMessage } from "./task-wakeup"
 
 const start = Date.parse("2026-12-02T09:00:00+08:00")
 const fiveMinutes = 5 * 60_000
@@ -154,6 +155,141 @@ describe("T01 任务唤醒模式和状态门禁", () => {
 })
 
 describe("T02 Bot 预约与代次校验", () => {
+  it("周期跟进复用一个预约，取消可重试且保留人类计划", () => {
+    const f = fixture()
+    const work = f.work()
+    const human = f.save(work.id, { frequency: "weekdays", runAtTime: "10:00" })
+    const task = f.store.enqueue({
+      botId: work.botId,
+      workId: work.id,
+      requestId: "book",
+      message: "跟进"
+    })
+    const once = f.store.setBotWorkFollowup(task, { afterSeconds: 300, reason: "首次核查" })
+    expect(once).toMatchObject({ frequency: "once", nextRunAt: f.at(fiveMinutes) })
+    for (const [timing, nextRunAt, label] of [
+      [{ frequency: "interval", intervalMinutes: 5 }, f.at(fiveMinutes), "每隔 5 分钟"],
+      [{ frequency: "daily", runAtTime: "10:30" }, "2026-12-02T02:30:00.000Z", "每天 10:30"],
+      [{ frequency: "weekdays", runAtTime: "08:00" }, "2026-12-03T00:00:00.000Z", "工作日 08:00"],
+      [{ frequency: "weekly", weekday: 0, runAtTime: "09:00" }, "2026-12-06T01:00:00.000Z", "每周日 09:00"]
+    ] as const) {
+      const saved = f.store.setBotWorkFollowup(task, { ...timing, reason: "检查回执" })
+      expect(saved).toMatchObject({
+        ...timing,
+        id: once.id,
+        nextRunAt,
+        taskWakeup: { createdBy: "bot", mode: "check_in", kind: "bot_followup" }
+      })
+      expect(saved.runAt).toBeUndefined()
+      expect(formatTaskWakeups([saved])).toContain(label)
+      expect(f.store.listBoardWorkWakeups(work.id)).toHaveLength(2)
+    }
+    for (const hadFollowup of [true, false]) {
+      expect(f.store.setBotWorkFollowup(task, { cancel: true })).toEqual({
+        cancelled: true,
+        hadFollowup
+      })
+      expect(f.store.listBoardWorkWakeups(work.id)).toEqual([human])
+    }
+  })
+
+  it("审核中答疑不能预约，用户明确要求继续后可恢复进行中并设置和取消周期跟进", async () => {
+    const results: unknown[] = []
+    const f = fixture(async (host, task) => {
+      const tools = createBotWorkTools(task, () => host, new AbortController().signal, undefined, true)
+      const tool = tools.find(entry => entry.name === "bot_work_set_followup")!
+      const args = { frequency: "interval" as const, intervalMinutes: 10, reason: "查询回执" }
+      expect(() => host.setBotWorkFollowup(task.id, args)).toThrow('bot_work_update(status="in_progress")')
+      expect(() => host.setBotWorkFollowup(task.id, { cancel: true })).toThrow("只是提问")
+      expect(f.store.getBoardWork(task.workId!).boardStatus).toBe("in_review")
+      host.updateWorkProgress(task.id, { status: "in_progress", summary: "继续核对" })
+      for (const input of [args, { cancel: true }]) {
+        const result = await tool.invoke({
+          type: "tool_call",
+          name: tool.name,
+          id: String(results.length),
+          args: input
+        })
+        results.push(JSON.parse(String(result.content)).receipt)
+      }
+      return { state: "completed" }
+    })
+    const work = f.work("in_review")
+    await f.host.commentBoardWork({ ...operation(work, "continue"), message: "每十分钟核对回执" })
+    await vi.waitFor(() => expect(results).toHaveLength(2))
+    expect(results).toMatchObject([
+      { frequency: "interval", intervalMinutes: 10 },
+      { cancelled: true, hadFollowup: true }
+    ])
+    expect(f.store.listBoardWorkWakeups(work.id)).toEqual([])
+  })
+
+  it("用户可将 Bot 预约改为周期计划并停用，旧回合不能覆盖或取消", () => {
+    const f = fixture()
+    const work = f.work()
+    const task = f.store.enqueue({ botId: work.botId, workId: work.id, requestId: "a", message: "跟进" })
+    const once = f.store.setBotWorkFollowup(task, { afterSeconds: 300, reason: "查回执" })
+    const edit = { scheduleId: once.id, frequency: "daily" as const, runAtTime: "15:00" }
+    const daily = f.save(work.id, { ...edit, mode: "remind_only" })
+    expect(daily).toMatchObject({ taskWakeup: once.taskWakeup, nextRunAt: "2026-12-02T07:00:00.000Z" })
+    const paused = f.save(work.id, { ...edit, enabled: false })
+    expect(paused.nextRunAt).toBeNull()
+    expect(() => f.store.setBotWorkFollowup(task, { cancel: true })).toThrow("用户已调整")
+    expect(() => f.store.setBotWorkFollowup(task, { ...edit, reason: "继续" })).toThrow("用户已调整")
+    expect(f.store.listBoardWorkWakeups(work.id)).toEqual([paused])
+    expect(f.save(work.id, edit).nextRunAt).toBe(daily.nextRunAt)
+  })
+
+  it.each([
+    { frequency: "interval", intervalMinutes: 4 },
+    { frequency: "interval", intervalMinutes: 525601 },
+    { frequency: "interval", intervalMinutes: 5.5 },
+    { frequency: "interval", intervalMinutes: 10, afterSeconds: 300 },
+    { frequency: "interval", intervalMinutes: 10, runAtTime: "09:00" },
+    { frequency: "daily", runAtTime: "24:00" },
+    { frequency: "weekdays", runAtTime: "09:00", weekday: 1 },
+    { frequency: "weekly", runAtTime: "09:00" },
+    { frequency: "weekly", runAtTime: "09:00", weekday: 7 },
+    { frequency: "weekly", runAtTime: "09:00", weekday: 1.5 },
+    { frequency: "once", afterSeconds: 300, intervalMinutes: 5 },
+    { afterSeconds: 300, reason: " " },
+    { afterSeconds: 300, reason: "长".repeat(501) },
+    { cancel: true, afterSeconds: 300 }
+  ] as const)("拒绝无效的跟进参数 %#", input => {
+    const f = fixture()
+    const work = f.work()
+    const task = f.store.enqueue({ botId: work.botId, workId: work.id, requestId: "b", message: "跟进" })
+    expect(() => f.store.setBotWorkFollowup(task, { reason: "检查", ...input })).toThrow()
+    expect(f.store.listBoardWorkWakeups(work.id)).toEqual([])
+  })
+
+  it.each(["once", "interval"] as const)("唤醒消息使用 %s 触发后的实际排期，排除仅提醒计划", frequency => {
+    const f = fixture()
+    const work = f.work()
+    const source = f.store.enqueue({ botId: work.botId, workId: work.id, requestId: "c", message: "跟进" })
+    const timing = frequency === "once" ? { afterSeconds: 300 } : { frequency, intervalMinutes: 5 }
+    f.store.setBotWorkFollowup(source, { ...timing, reason: "跟进" })
+    f.store.transition(source.id, "running")
+    f.store.transition(source.id, "completed")
+    f.save(work.id, { mode: "remind_only", frequency: "daily", runAtTime: "14:00" })
+    f.advance(fiveMinutes)
+    f.host.resume()
+    const [task] = f.tasks()
+    if (task.origin.kind !== "schedule") throw new Error("缺少自动唤醒回合")
+    const activeWakeups = f.host.listBoardWorkWakeups(work.id)
+    const message = taskWakeupUserMessage(task, task.origin, null, { title: work.title, activeWakeups })
+    expect(message).toContain("任务标题：检查验收进展。")
+    expect(formatTaskWakeups(activeWakeups)).toContain("人类定时计划（每天 14:00）")
+    expect(message).not.toContain("14:00")
+    if (frequency === "interval") {
+      expect(message).toContain("下次预计唤醒时间（GMT+8）：2026-12-02 09:10:00")
+      expect(message).toContain("无需再次调用 bot_work_set_followup")
+    } else {
+      expect(message).toContain("当前无已排定的后续自动唤醒")
+      expect(message).not.toContain("下次预计唤醒时间")
+    }
+  })
+
   it("Bots 的例行任务包含本会话的提醒、定时检查和 Bot 预约，保留原任务身份和版本", () => {
     const f = fixture()
     const work = f.work()

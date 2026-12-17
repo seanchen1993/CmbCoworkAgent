@@ -221,6 +221,66 @@ describe("统一任务更新与旧会话", () => {
     expect(f.errors).not.toHaveBeenCalled()
   })
 
+  it("审核中可直接补交同名文件，刷新验收信息并按轮次显示附件，也能上报阻塞", async () => {
+    const f = fixture()
+    const work = await f.draft("redelivery")
+    await f.host.startWork(op(work, "start"))
+    const deliver = async (version: string) => {
+      const run = await f.ready(work)
+      const file = { name: "报告.md", filePath: "/报告.md", size: 5, attachmentPath: "/" + version + "/报告.md" }
+      f.host.recordBoardDelivery(run.task.id, { files: [file], callId: "deliver", messageId: version })
+      f.host.updateWorkProgress(run.task.id, { status: "in_review", summary: version })
+      await f.settle(run)
+      return (await f.host.board.get(work.id))
+    }
+    const first = await deliver("初稿")
+    await f.host.commentBoardWork({ ...op(first, "add"), message: "补附件" })
+    const revised = await deliver("修订稿")
+    expect(revised).toMatchObject({ boardStatus: "in_review", reviewInfo: { summary: "修订稿" }, lastCheck: { summary: "修订稿" } })
+    expect(revised.version).toBeGreaterThan(first.version)
+    expect(revised.attachments?.map(item => item.source.assistantMessageId)).toEqual(["修订稿", "初稿"])
+    const events = f.host.boardTimeline(work.id).items
+    expect(events.filter(item => item.toStatus === "in_review")).toHaveLength(1)
+    expect(events.filter(item => item.kind === "comment").map(item => [item.body, item.attachments?.[0].source.assistantMessageId]))
+      .toEqual([["初稿", "初稿"], ["补附件", undefined], ["修订稿", "修订稿"]])
+    await f.host.commentBoardWork({ ...op(revised, "block"), message: "再查一次" })
+    const run = await f.ready(work)
+    f.host.updateWorkProgress(run.task.id, { status: "blocked", summary: "需要授权" })
+    await f.settle(run)
+    expect(f.store.getBoardWork(work.id).boardStatus).toBe("blocked")
+  })
+
+  it("任务评论和中途补充后仍保留带附件的回复，正文为空时生成交付说明", async () => {
+    const f = fixture({ steer: true })
+    const work = await f.draft("supplement")
+    const start = await f.host.startWork(op(work, "start"))
+    const first = await f.ready(work)
+    f.host.updateWorkProgress(first.task.id, delivery)
+    await f.host.commentBoardWork({ ...op(start, "more"), message: "补充来源" })
+    f.host.onSteeringReady(first.task.id)
+    await vi.waitFor(() => expect(f.host.needsWorkUpdate(first.task.id)).toBe(true))
+    const file = { name: "表.csv", filePath: "/表.csv", size: 1, attachmentPath: "/copy/表.csv" }
+    const finish = async (run: Control, result: string) => {
+      f.host.recordBoardDelivery(run.task.id, { files: [file], callId: "file", messageId: run.task.id })
+      run.resolve({ state: "completed", result, files: [file] })
+      await vi.waitFor(() => expect(f.store.getTask(run.task.id).state).toBe("completed"))
+    }
+    await finish(first, "<think>内部过程</think>附上来源")
+    await f.host.commentBoardWork({ ...op(f.store.getBoardWork(work.id), "next"), message: "再发一份" })
+    await finish(await f.ready(work), "")
+    const comments = f.host.boardTimeline(work.id).items.filter(e => e.actor === "bot" && e.kind === "comment")
+    expect(comments.map(e => e.body)).toEqual(["附上来源", "已交付文件"])
+    expect(comments.map(e => e.attachments?.length)).toEqual([1, 1])
+    for (const key of ["v1", "v2"]) {
+      await f.host.commentBoardWork({ ...op(f.store.getBoardWork(work.id), key), message: "更新表格" })
+      const run = await f.ready(work)
+      f.host.updateWorkProgress(run.task.id, { status: "in_progress", summary: "已更新表格" })
+      await finish(run, "已更新表格")
+    }
+    const deliveries = f.host.boardTimeline(work.id).items.filter(e => e.body === "已更新表格" && e.attachments?.length)
+    expect(deliveries).toHaveLength(2)
+  })
+
   it("独立评论不改审核状态，不转发第二份正文，非法状态组合无副作用", async () => {
     const f = fixture()
     const work = await f.draft("answer")
@@ -235,10 +295,16 @@ describe("统一任务更新与旧会话", () => {
     const answer = { summary: "答复", detail: "来自审批单" }
     await call("first", answer)
     await call("retry", answer)
+    f.host.recordBoardDelivery(run.task.id, { files: [{ name: "表.csv", filePath: "/表.csv", attachmentPath: "/a/表.csv", size: 5 }],
+      callId: "file", messageId: "msg" })
+    await call("more", { summary: "补充依据" })
     await f.settle(run)
     expect(f.store.getBoardWork(work.id).reviewInfo).toEqual(review.reviewInfo)
     expect(f.host.boardTimeline(work.id).items.filter(e => e.actor === "bot" && e.kind === "comment").map(e => e.body))
-      .toEqual(["来自审批单"])
+      .toEqual(["来自审批单", "补充依据"])
+    const last = f.host.boardTimeline(work.id).items.at(-1)!
+    expect(last.attachments).toHaveLength(1)
+    expect(f.host.boardTimeline(work.id, last.id).items.every(item => !item.attachments)).toBe(true)
   })
 
   it.each(["ready", "blocked"] as const)("等待主 Bot 核查后再发布，核查结果 %s", async reviewKind => {
@@ -559,6 +625,65 @@ describe("M1a 任务看板生命周期", () => {
     expect(f.store.getBoardWork(work.id).boardStatus).toBe(requested ? "in_review" : "in_progress")
   })
 
+  it("进行中交办任务的面板评论只在时间线回复，附件同时出现在顶部", async () => {
+    const f = fixture()
+    const { work } = await f.host.createWork({ botId: f.bot.id, operationId: "chat-file", title: "核对", goal: "准备报表" })
+    await f.settle(await f.ready(work))
+    const current = f.store.getBoardWork(work.id)
+    expect(current).toMatchObject({ boardStatus: "in_progress", taskOriginKind: "chat" })
+    await f.host.commentBoardWork({ ...op(current, "follow"), message: "发一下清单" })
+    const run = await f.ready(work)
+    const file = { name: "清单.csv", filePath: "/清单.csv", attachmentPath: "/copy/清单.csv", size: 3 }
+    f.host.recordBoardDelivery(run.task.id, { files: [file], callId: "list", messageId: "assistant" })
+    f.host.updateWorkProgress(run.task.id, { summary: "已附清单" })
+    await f.settle(run)
+    f.store.flushReplies()
+    expect(f.store.recentTasks().some(t => t.origin.kind === "work_result" && t.origin.executionTaskId === run.task.id)).toBe(false)
+    const attachments = [{ file, source: { threadId: work.threadId, assistantMessageId: "assistant", callId: "list", fileIndex: 0 } }]
+    expect((await f.host.board.get(work.id)).attachments).toEqual(attachments)
+    expect(f.host.boardTimeline(work.id).items.at(-1)).toMatchObject({ body: "已附清单", attachments })
+  })
+
+  it.each(["in_progress", "in_review"] as const)("例行任务面板答疑和漏调兜底不改状态、不唤醒主 Bot：%s", async status => {
+    const f = fixture()
+    const schedule = f.store.saveSchedule(f.bot.id, {
+      name: "核对报告", message: "核对审批", frequency: "once", enabled: true, runAt: "2035-01-01T00:00:00.000Z"
+    }, "2035-01-01T00:00:00.000Z")
+    const work = f.store.getBoardWork(schedule.workId!)
+    expect(work.completionPolicy).toBe("chat_continuous")
+    if (status === "in_review") await f.host.correctBoardStatus({ ...op(work, "review"), status })
+    for (const key of ["explicit", "fallback"]) {
+      await f.host.commentBoardWork({ ...op(f.store.getBoardWork(work.id), key), message: "结果如何" })
+      const run = await f.ready(work)
+      expect(() => f.host.updateWorkProgress(run.task.id, delivery)).toThrow("本轮上报已失效")
+      if (key === "explicit") f.host.updateWorkProgress(run.task.id, { summary: "已核对审批" })
+      await f.settle(run)
+    }
+    f.store.flushReplies()
+    expect(f.host.boardTimeline(work.id).items.filter(e => e.actor === "bot" && e.kind === "comment").map(e => e.body))
+      .toEqual(["已核对审批", "审批单 A-19 核查结果"])
+    expect(f.store.getBoardWork(work.id).boardStatus).toBe(status)
+    expect(f.store.recentTasks().some(t => t.origin.kind === "work_result")).toBe(false)
+    expect(f.notifyBoardHandoff).not.toHaveBeenCalled()
+  })
+
+  it("面板退回后重新提交仍需主 Bot 核查，每次正式交付只通知一次", async () => {
+    const f = fixture({ publication: true })
+    const { work } = await f.host.createWork({ botId: f.bot.id, operationId: "revise", title: "分析", goal: "报告" })
+    await f.settle(await f.ready(work), delivery)
+    await vi.waitFor(() => expect(f.store.getBoardWork(work.id).boardStatus).toBe("in_review"))
+    await f.host.rejectWorkReview({ ...op(f.store.getBoardWork(work.id), "reject"), feedback: "补充来源" })
+    const run = await f.ready(work)
+    expect(run.task.requestId).toMatch(/^board-reject-/)
+    expect(f.host.workResultReviewActiveForExecution(run.task.id)).toBe(true)
+    f.host.updateWorkProgress(run.task.id, { ...delivery, summary: "已补充来源" })
+    await f.settle(run)
+    await vi.waitFor(() => expect(f.store.getBoardWork(work.id).boardStatus).toBe("in_review"))
+    expect(native.write).toHaveBeenCalledTimes(2)
+    expect(f.notifyBoardHandoff).toHaveBeenCalledTimes(2)
+    expect(f.store.recentTasks().some(t => t.origin.kind === "work_result" && !t.origin.review)).toBe(false)
+  })
+
   it("聊天交办在审核中答疑不替换成果，明确开工后才重新核查", async () => {
     const f = fixture({ publication: true })
     const { work } = await f.host.createWork({ botId: f.bot.id, operationId: "qa", title: "分析", goal: "分析报告" })
@@ -573,6 +698,7 @@ describe("M1a 任务看板生命周期", () => {
     const after = f.store.getBoardWork(work.id)
     expect(after.reviewInfo).toEqual(first.reviewInfo)
     expect(after.resultConclusion).toEqual(first.resultConclusion)
+    expect(f.host.boardTimeline(work.id).hasResultComment).toBeFalsy()
     expect(native.write).toHaveBeenCalledTimes(1)
     expect(f.store.recentTasks().some(task => task.origin.kind === "work_result" && !task.origin.review)).toBe(false)
     await f.host.commentBoardWork({ ...op(after, "revise"), message: "补上附录" })
@@ -584,6 +710,10 @@ describe("M1a 任务看板生命周期", () => {
     await f.settle(revise, delivery)
     await vi.waitFor(() => expect(f.store.getBoardWork(work.id).boardStatus).toBe("in_review"))
     expect(f.host.boardTimeline(work.id).commentCount).toBe(4)
+    const result = f.store.getBoardWork(work.id).resultConclusion!
+    f.store.recordBoardComment(work.id, "bot", "published", result.detail ?? result.summary)
+    for (let i = 0; i < 50; i++) f.store.recordBoardComment(work.id, "user", "later" + i, "后续讨论")
+    expect(f.host.boardTimeline(work.id).hasResultComment).toBe(true)
   })
 
   it("待核查的阻塞说明在发布后与阻塞节点一起出现", async () => {
@@ -1065,6 +1195,9 @@ describe("M1a 任务看板生命周期", () => {
     await vi.waitFor(() => expect(f.store.getTask(main.id).state).toBe("completed"))
     const run = await f.ready(work)
     f.store.recordWorkResultEvidence(run.task.id, { callId: "deliver-proj", files: [file], assistantMessageId: "assistant-proj" })
+    f.host.addBoardComment(run.task.id, { requestKey: "report", body: "项目报告已生成" })
+    expect((await f.host.board.get(work.id)).attachments).toBeUndefined()
+    expect(f.host.boardTimeline(work.id).items).toEqual([])
     await f.settle(run, delivery)
     await vi.waitFor(() => expect(f.store.getBoardWork(work.id).boardStatus).toBe("in_review"))
     const config = f.host.getProjectConfig("alpha")!
@@ -1078,6 +1211,16 @@ describe("M1a 任务看板生命周期", () => {
     }])
     expect(f.store.desktopDeliveryWorks(work.threadId, boardWork.attachments![0].source.projectMainThreadId).map(w => w.id))
       .toContain(work.id)
+    expect(f.host.boardTimeline(work.id).items[0]).toMatchObject({ body: "项目报告已生成", attachments: boardWork.attachments })
+    await f.host.commentBoardWork({ ...op(boardWork, "sources"), message: "附上来源" })
+    const answer = await f.ready(work)
+    const extra = { ...file, attachmentPath: "/retained/new/项目报告.md" }
+    f.host.recordBoardDelivery(answer.task.id, { files: [extra], callId: "more", messageId: "extra" })
+    await f.settle(answer)
+    const all = (await f.host.board.get(work.id)).attachments
+    expect(all?.map(item => item.file)).toEqual([extra, file])
+    expect(all?.[0].source.projectMainThreadId).toBe(config.mainThreadId)
+    expect(f.host.boardTimeline(work.id).items.at(-1)?.attachments).toEqual(all?.slice(0, 1))
     expect(f.store.boardAttachments({
       ...boardWork,
       source: {
@@ -1101,7 +1244,9 @@ describe("M1a 任务看板生命周期", () => {
       new BotWorkBoardLifecycle(f.store).settle(f.store.getTask(queued.id), "completed", now, undefined, {
         attachments: [{ file: savedFile, source: savedSource }]
       })
-      expect((await f.host.board.get(manual.id)).attachments).toEqual([{ file: savedFile, source: savedSource }])
+      const attachments = (await f.host.board.get(manual.id)).attachments
+      expect(attachments?.[0]).toEqual({ file: savedFile, source: savedSource })
+      expect(attachments).toHaveLength(origin.kind === "schedule" ? 1 : 2)
     }
   })
 

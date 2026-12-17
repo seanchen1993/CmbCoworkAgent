@@ -60,6 +60,7 @@ const fixture = vi.hoisted(() => ({
   workToolSource: vi.fn<() => BotTask>(),
   isQuietTaskWakeup: vi.fn<(taskId: string) => boolean>(),
   needsWorkUpdate: vi.fn<(taskId: string) => boolean>(),
+  listWakeups: vi.fn<LocalBotHost["listBoardWorkWakeups"]>(),
   hasDirectUserRequest: vi.fn<() => boolean>(),
   setBotMessageReaction: vi.fn(() => ({
     revision: 1,
@@ -109,6 +110,7 @@ const fixture = vi.hoisted(() => ({
   armResultReview: vi.fn(() => true),
   resultReviewActive: vi.fn(() => false),
   recordResultEvidence: vi.fn(),
+  recordBoardDelivery: vi.fn(),
   resultContext: vi.fn(),
   commitResult: vi.fn(),
   resultAccess: vi.fn(() => ({ serviceIds: new Set<string>(), selection: {} })),
@@ -429,6 +431,7 @@ function port(
         workToolSource: fixture.workToolSource,
         isQuietTaskWakeup: fixture.isQuietTaskWakeup,
         needsWorkUpdate: fixture.needsWorkUpdate,
+        listBoardWorkWakeups: fixture.listWakeups,
         verifyInputFilesForRun: async () => {},
         recordPreparedInput: fixture.preparedInput,
         acceptedHistoricalWorkDelivery: fixture.historicalWorkDelivery,
@@ -437,6 +440,7 @@ function port(
         armWorkResultReview: fixture.armResultReview,
         workResultReviewActiveForExecution: fixture.resultReviewActive,
         recordWorkResultEvidence: fixture.recordResultEvidence,
+        recordBoardDelivery: fixture.recordBoardDelivery,
         workResultReview: fixture.resultContext,
         commitWorkResultReview: fixture.commitResult,
         inputProjections: fixture.inputProjections,
@@ -522,6 +526,7 @@ beforeEach(() => {
   fixture.hasDirectUserRequest.mockReset().mockReturnValue(false)
   fixture.isQuietTaskWakeup.mockReset().mockReturnValue(false)
   fixture.needsWorkUpdate.mockReset().mockReturnValue(false)
+  fixture.listWakeups.mockReset().mockReturnValue([])
   fixture.directory.mockImplementation((_root, _kind, id) => `/synthetic/workspaces/${id}`)
   fixture.realpathNative.mockReset().mockImplementation(() => {
     throw new Error("Missing synthetic path")
@@ -874,7 +879,9 @@ describe("Bot Runtime integration", () => {
     }
   })
 
-  it.each(["assistant first", "delivery first"])("joins a formal delivery to its original assistant append frame (%s)", async (order) => {
+  it.each([
+    ["assistant first", false], ["delivery first", false], ["assistant first", true], ["delivery first", true]
+  ] as const)("joins a delivery to its original assistant append frame (%s, panel=%s)", async (order, panel) => {
     vi.stubEnv("CMB_BOT_WORK_RESULT_REVIEW", "1")
     const work: BotWorkItem = {
       spaceId: null, projectId: null,
@@ -883,7 +890,8 @@ describe("Bot Runtime integration", () => {
       threadInitialized: true, createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0,
       backgroundBusy: false
     }
-    const source = { ...task, threadId: work.threadId, workId: work.id, requestId: `work-start-${work.id}` }
+    const source = { ...task, threadId: work.threadId, workId: work.id,
+      requestId: panel ? "board-comment-file" : `work-start-${work.id}` }
     fixture.thread.mockReturnValue({ thread_id: work.threadId, created_at: 1,
       metadata: JSON.stringify({ ...metadata(), agentMode: "normal", botWorkId: work.id,
         botAudienceKey: "desktop", cmb_thread_incarnation: "work-review-incarnation" }) })
@@ -926,8 +934,14 @@ describe("Bot Runtime integration", () => {
     try {
       await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
       const evidence = fixture.recordResultEvidence.mock.calls.filter(([, entry]) => entry.callId === callId)
-      expect(evidence.map(([, entry]) => entry.assistantMessageId).filter(Boolean)).toEqual(["formal-anchor"])
-      expect(evidence.some(([, entry]) => entry.files?.[0] === file)).toBe(true)
+      if (panel) {
+        expect(evidence).toEqual([])
+        expect(fixture.recordBoardDelivery).toHaveBeenCalledWith(source.id, { files: [file], callId, messageId: "formal-anchor" })
+      } else {
+        expect(evidence.map(([, entry]) => entry.assistantMessageId).filter(Boolean)).toEqual(["formal-anchor"])
+        expect(evidence.some(([, entry]) => entry.files?.[0] === file)).toBe(true)
+        expect(fixture.recordBoardDelivery).not.toHaveBeenCalledWith(source.id, expect.anything())
+      }
       expect(fixture.publishImFiles).not.toHaveBeenCalled()
     } finally {
       lease.release()
@@ -1827,34 +1841,132 @@ describe("Bot Runtime integration", () => {
     }
   )
 
-  it.each(["start", "revision", "updated", "answer", "legacy"] as const)(
+  const followup = {
+    id: "followup",
+    workId: "work",
+    botId: bot.id,
+    version: 1,
+    enabled: true,
+    name: "Bot 预约跟进",
+    message: "核实进展",
+    frequency: "interval",
+    intervalMinutes: 5,
+    timezone: "Asia/Shanghai",
+    nextRunAt: "2026-12-02T01:35:00Z",
+    taskWakeup: { createdBy: "bot", mode: "check_in", kind: "bot_followup" }
+  } as const
+
+  it.each(["start", "revision", "updated", "comment", "answer", "direct", "legacy", "continuous"] as const)(
     "reminds only an unreported manual submission once (%s)", async variant => {
       const work: BotWorkItem = {
         id: "work", botId: bot.id, threadId: "bot-work-delivery", parentThreadId: bot.threadId, audienceKey: "desktop",
         spaceId: null, projectId: null, state: "active", title: "核对", goal: "核对清单", version: 1,
         createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0, backgroundBusy: false,
-        threadInitialized: true, taskOriginKind: "manual", completionPolicy: "review_required",
+        threadInitialized: true, taskOriginKind: "manual", completionPolicy: variant === "continuous" ? "chat_continuous" : "review_required",
         boardStatus: variant === "answer" ? "in_review" : "in_progress"
       }
       fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botWorkId: work.id, botAudienceKey: "desktop" }) })
       fixture.needsWorkUpdate.mockReturnValue(variant !== "updated")
-      const requestId = variant === "revision" ? "board-reject-test" : variant === "answer" ? "board-comment-test" : "work-start-work"
+      fixture.listWakeups.mockReturnValue([followup])
+      const requestId = variant === "revision" ? "board-reject-test" : variant === "direct" ? "direct"
+        : variant === "answer" || variant === "comment" ? "board-comment-test" : "work-start-work"
       const run: BotTask = { ...task, threadId: work.threadId, workId: work.id, requestId,
         ...(variant === "legacy" ? { legacyWorkUpdates: true } : {}) }
       const lease = port(work).acquire(bot, run, work)!
       try {
         await lease.execute(new AbortController().signal, vi.fn())
-        const check = fixture.start.mock.lastCall![2].checkFinalDelivery
-        if (variant === "start" || variant === "revision") expect(check?.([])).toContain("bot_work_update")
-        else expect(check?.([])).toBeUndefined()
+        const { checkFinalDelivery: check, botTurnContext, extraSystemPrompt, additionalTools } =
+          fixture.start.mock.lastCall![2]
+        expect(additionalTools).not.toContain("routine")
+        expect(extraSystemPrompt).not.toContain("任务标题：")
+        expect(extraSystemPrompt).not.toContain("2026-12-02 09:35:00")
+        if (variant !== "legacy") {
+          expect(botTurnContext?.text).toContain("任务标题：核对。")
+          expect(botTurnContext?.text).toContain("Bot 预约（每隔 5 分钟）")
+          expect(botTurnContext?.text).toContain("下次预计唤醒时间（GMT+8）：2026-12-02 09:35:00")
+        }
+        if (variant === "legacy" || variant === "continuous") {
+          expect(check).toBeUndefined()
+          expect(botTurnContext?.text ?? "").not.toContain("Current board status")
+          return
+        }
+        expect(extraSystemPrompt).not.toContain("Current board status")
+        expect(botTurnContext?.text).toContain("Current board status: " + work.boardStatus)
+        expect(botTurnContext?.text).toContain(variant === "revision" ? "退回修改" : variant === "direct" ? "对话消息"
+          : variant === "answer" || variant === "comment" ? "任务详情页评论" : "首次启动")
+        const reminder = check?.([])
+        if (variant === "updated") expect(reminder).toBeUndefined()
+        else expect(reminder).toContain("bot_work_update")
+        if (variant === "answer") {
+          expect(reminder).toContain("省略 status")
+          expect(botTurnContext?.text).toContain("不得修改任务状态，也不得调用 bot_work_set_followup")
+          expect(botTurnContext?.text).toContain('bot_work_update(status="in_progress")')
+        }
         expect(check?.([])).toBeUndefined()
-        if (variant === "legacy" || variant === "answer") expect(check).toBeUndefined()
+        if (variant === "start") {
+          Object.assign(work, { boardStatus: "in_review" })
+          fixture.listWakeups.mockReturnValue([{ ...followup, nextRunAt: "2026-12-02T01:40:00Z" }])
+          fixture.steer.mockImplementationOnce(async request => {
+            expect(request.message.displayContent).toBe("请补充第二章")
+            expect(request.message.content).toContain("任务标题：核对。")
+            expect(request.message.content).toContain("2026-12-02 09:40:00")
+            expect(request.message.content).toContain("Current board status: in_review")
+            expect(request.message.content).toContain("任务详情页补充评论")
+            expect(request.message.content).toContain("bot_work_update")
+            request.onUserPromptPrepared?.(request.message.content)
+            expect(request.message.beforeInject()).toBe(true)
+            return { queued: true }
+          })
+          expect(await lease.steer!({ ...run, id: "next", requestId: "board-comment-more",
+            origin: { kind: "user", boardComment: true }, message: "请补充第二章" }, () => true)).toBe(true)
+          expect(check?.([])).toContain("省略 status")
+          expect(check?.([])).toBeUndefined()
+        }
+      } finally {
+        lease.release()
+      }
+    })
+
+  it.each(["dispatch", "updated", "routine", "comment", "answer"] as const)(
+    "offers board updates and a single applicable reminder for chat tasks (%s)", async variant => {
+      const panel = variant === "comment" || variant === "answer"
+      const work: BotWorkItem = {
+        id: "work", botId: bot.id, threadId: "bot-work-chat", parentThreadId: bot.threadId, audienceKey: "desktop",
+        spaceId: null, projectId: null, state: "active", title: "核对", goal: "核对清单", version: 1,
+        createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0, backgroundBusy: false,
+        threadInitialized: true, taskOriginKind: "chat", boardStatus: variant === "answer" ? "in_review" : "in_progress",
+        completionPolicy: panel || variant === "routine" ? "chat_continuous" : "review_required"
+      }
+      const run: BotTask = { ...task, threadId: work.threadId, workId: work.id,
+        requestId: variant === "comment" ? "board-comment-test" : "request",
+        origin: panel ? { kind: "user", ...(variant === "answer" ? { boardComment: true } : {}) }
+          : { kind: "work", dispatch: "create", sourceTaskId: "parent" } }
+      fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botWorkId: work.id, botAudienceKey: "desktop" }) })
+      fixture.needsWorkUpdate.mockReturnValue(variant !== "updated")
+      const { createBotWorkTools } = await vi.importActual<typeof import("./work-tools")>("./work-tools")
+      fixture.workTools.mockImplementationOnce((...args) => createBotWorkTools(...(args as Parameters<typeof createBotWorkTools>)))
+      const lease = port(work).acquire(bot, run, work)!
+      try {
+        await lease.execute(new AbortController().signal, vi.fn())
+        const { additionalTools, botTurnContext, checkFinalDelivery } = fixture.start.mock.lastCall![2]
+        expect(additionalTools?.some(tool => tool.name === "bot_work_update")).toBe(variant !== "routine")
+        const reminder = checkFinalDelivery?.([])
+        if (panel) {
+          expect(botTurnContext?.text).toContain("省略 status")
+          expect(reminder).toContain("调用一次 bot_work_update 回复用户，省略 status")
+          expect(reminder).not.toMatch(/in_review|in_progress|blocked/)
+        } else if (variant === "dispatch") {
+          expect(reminder).toContain("bot_work_update")
+          expect(reminder).toContain("提交验收用 in_review")
+        } else expect(reminder).toBeUndefined()
+        expect(checkFinalDelivery?.([])).toBeUndefined()
       } finally {
         lease.release()
       }
     })
 
   it("T03 appends task wakeup metadata only to the user message and keeps the schedule prefix stable", async () => {
+    fixture.listWakeups.mockReturnValue([followup])
     const scheduledAt = "2026-12-02T01:00:00.000Z"
     const createdAt = Date.parse("2026-12-02T01:30:00Z")
     const work: BotWorkItem = {
@@ -1890,6 +2002,12 @@ describe("Bot Runtime integration", () => {
     }
     const [[, , reference], ...checks] = fixture.start.mock.calls
     for (const [index, [request, , context]] of checks.entries()) {
+      expect(request.message).toContain("任务标题：核查项目。")
+      expect(request.message).toContain("下次预计唤醒时间（GMT+8）：2026-12-02 09:35:00")
+      expect(request.message).toContain("本轮汇报后无需再次调用 bot_work_set_followup")
+      expect(context.extraSystemPrompt).not.toContain("2026-12-02 09:35:00")
+      expect(context.extraSystemPrompt).not.toContain("任务标题：核查项目")
+      expect(context.additionalTools).not.toContain("routine")
       expect(request.message).toContain(["人类定时计划", "Bot 自主预约跟进", "手动立即检查"][index])
       expect(request.message).toContain(["本轮唯一的人类计划原因", "本轮唯一的预约原因", "用户手动立即检查"][index])
       expect(request.message).toContain("计划时间（GMT+8）：2026-12-02 09:00:00")
@@ -1906,6 +2024,8 @@ describe("Bot Runtime integration", () => {
       expect(context.extraSystemPrompt).toBe(reference.extraSystemPrompt)
       expect(context.extraSystemPrompt).not.toContain("旧审批快照")
       expect(context.extraSystemPrompt).not.toContain("任务唤醒来源")
+      expect(context.botTurnContext?.text).toContain("定时核查")
+      expect(context.checkFinalDelivery?.([new AIMessage("BOT_ROUTINE_SILENT")])).toBeUndefined()
       expect(context.additionalTools?.map(tool => tool.name)).toEqual(reference.additionalTools?.map(tool => tool.name))
       expect(context.shouldRaiseCompletionAttention?.()).toBe(false)
     }
@@ -1980,6 +2100,8 @@ describe("Bot Runtime integration", () => {
         try {
           await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
           const enabled = completionPolicy !== "chat_continuous"
+          expect(fixture.start.mock.lastCall?.[2].remotePolicy?.allowedToolNames).not.toContain("bot_schedule")
+          expect(fixture.start.mock.lastCall?.[2].additionalTools).not.toContain("routine")
           expect(fixture.workTools.mock.lastCall?.[4]).toBe(enabled)
           expect(fixture.start.mock.lastCall?.[2].remotePolicy?.allowedToolNames?.includes("bot_work_update"))
             .toBe(enabled)
@@ -2132,7 +2254,6 @@ describe("Bot Runtime integration", () => {
       "scoped-memory",
       "delivery",
       "collaboration",
-      "routine",
       "owned-browser"
     ])
     expect(remote.remotePolicy).toEqual({ disableScheduler: true, blockedToolNames: ["workflow"], allowedSkillNames: ["review"], disableSkillEvolution: true })

@@ -5,6 +5,11 @@ import { Input } from "@/components/ui/input"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient, BotSchedule, BotScheduleInput, BotTaskWakeup } from "../../../../shared/bots/contracts"
 import type { BotBoardWorkItem, SaveBotWorkWakeupInput } from "../../../../shared/bots/work"
+import {
+  describeTaskWakeupTiming as describeTiming,
+  taskWakeupFrequencies as frequencies,
+  weekdays
+} from "../../../../shared/gmt8-time"
 import { formatBoardTime } from "./board-format"
 import { useBoardRead } from "./use-task-board"
 
@@ -12,21 +17,10 @@ const modes: Record<BotTaskWakeup["mode"], string> = {
   remind_only: "仅提醒我",
   check_in: "定时唤醒检查"
 }
-const frequencies: Record<BotScheduleInput["frequency"], string> = {
-  once: "单次", daily: "每天", weekdays: "工作日", weekly: "每周", interval: "间隔分钟"
-}
-const weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 const selectClass = "h-9 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
 
 function scheduleTime(schedule: BotSchedule): string {
   return schedule.nextRunAt ? `下次 ${formatBoardTime(Date.parse(schedule.nextRunAt))}（北京时间）` : "暂无下次执行"
-}
-
-function describeTiming(schedule: BotSchedule): string {
-  if (schedule.frequency === "interval") return `每隔 ${schedule.intervalMinutes} 分钟`
-  if (schedule.frequency === "weekly") return `每${weekdays[schedule.weekday ?? 0]} ${schedule.runAtTime}`
-  if (schedule.frequency === "once") return frequencies.once
-  return `${frequencies[schedule.frequency]} ${schedule.runAtTime}`
 }
 
 function scheduleInput(workId: string, schedule: BotSchedule): SaveBotWorkWakeupInput {
@@ -67,20 +61,20 @@ function WakeupForm({ schedule, workId, disabled, onCancel, onSave }: {
         reason: reason.trim() || undefined
       })
     }}>
-      {!bot && <div className="grid grid-cols-2 gap-2">
-        <label className="grid gap-1.5 text-xs font-medium" htmlFor={`${id}-mode`}>唤醒方式
+      <div className={bot ? undefined : "grid grid-cols-2 gap-2"}>
+        {!bot && <label className="grid gap-1.5 text-xs font-medium" htmlFor={`${id}-mode`}>唤醒方式
           <select id={`${id}-mode`} className={selectClass} value={mode} disabled={disabled}
             onChange={event => setMode(event.target.value as BotTaskWakeup["mode"])}>
             {Object.entries(modes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
-        </label>
+        </label>}
         <label className="grid gap-1.5 text-xs font-medium" htmlFor={`${id}-frequency`}>频率
           <select id={`${id}-frequency`} className={selectClass} value={frequency} disabled={disabled}
             onChange={event => setFrequency(event.target.value as BotScheduleInput["frequency"])}>
             {Object.entries(frequencies).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
-      </div>}
+      </div>
       {frequency === "weekly" && <label className="grid gap-1.5 text-xs font-medium" htmlFor={`${id}-weekday`}>星期
         <select id={`${id}-weekday`} className={selectClass} value={weekday} disabled={disabled}
           onChange={event => setWeekday(Number(event.target.value))}>
@@ -126,7 +120,9 @@ export function TaskWakeupSection({ client, work, onChanged, disabled }: {
   if (!board) return null
   const locked = busy || disabled
   const editable = work.boardStatus !== "done" && work.boardStatus !== "cancelled"
-  const followup = value?.find(schedule => schedule.enabled && schedule.taskWakeup?.createdBy === "bot")
+  const followup = value?.find(
+    schedule => schedule.taskWakeup?.createdBy === "bot" && schedule.taskWakeup.kind === "bot_followup"
+  )
   const plans = value?.filter(schedule => schedule.taskWakeup?.createdBy === "user") ?? []
   const run = async (action: () => Promise<unknown>, closeForm = false) => {
     if (locked) return
@@ -143,6 +139,20 @@ export function TaskWakeupSection({ client, work, onChanged, disabled }: {
       setBusy(false)
     }
   }
+  const toggleButton = (schedule: BotSchedule) => (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      disabled={locked}
+      aria-pressed={schedule.enabled}
+      onClick={() =>
+        void run(() => board.saveWakeup({ ...scheduleInput(workId, schedule), enabled: !schedule.enabled }))
+      }
+    >
+      {schedule.enabled ? "停用" : "启用"}
+    </Button>
+  )
   const showForm = (schedule?: BotSchedule) => <WakeupForm key={schedule?.id ?? "new"} schedule={schedule} workId={workId}
     disabled={locked} onCancel={() => setEditing(null)} onSave={input => void run(() => board.saveWakeup(input), true)} />
   return (
@@ -153,12 +163,17 @@ export function TaskWakeupSection({ client, work, onChanged, disabled }: {
       {(error || readError) && <p role="alert" className="text-xs text-destructive">{error || readError}</p>}
       {!value && !readError && <p role="status" className="text-xs text-muted-foreground">正在读取定时计划…</p>}
       {followup && <div className="space-y-2 rounded-md border border-border bg-muted/30 p-3">
-        <h4 className="text-sm font-medium">🤖 Bot 预约的下一次检查</h4>
-        <p className="text-xs tabular-nums text-muted-foreground">{scheduleTime(followup)}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <h4 className="text-sm font-medium">Bot 预约跟进</h4>
+          <span className="text-xs font-medium">{describeTiming(followup)}</span>
+          {!followup.enabled && <span className="text-xs text-muted-foreground">已停用</span>}
+        </div>
+        {followup.enabled && <p className="text-xs tabular-nums text-muted-foreground">{scheduleTime(followup)}</p>}
         {followup.taskWakeup?.reason && <p className="break-words text-sm">{followup.taskWakeup.reason}</p>}
         {editable && (editing !== "new" && editing?.id === followup.id ? showForm(followup)
           : <div className="flex flex-wrap gap-2">
-            <Button type="button" size="sm" variant="outline" disabled={locked} onClick={() => setEditing(followup)}>改期</Button>
+            {toggleButton(followup)}
+            <Button type="button" size="sm" variant="ghost" disabled={locked} onClick={() => setEditing(followup)}>改期</Button>
             <Button type="button" size="sm" variant="ghost" disabled={locked}
               onClick={() => void run(() => board.deleteWakeup({ workId, scheduleId: followup.id }))}>取消预约</Button>
           </div>)}
@@ -174,10 +189,7 @@ export function TaskWakeupSection({ client, work, onChanged, disabled }: {
           {schedule.taskWakeup?.reason && <p className="break-words text-sm">{schedule.taskWakeup.reason}</p>}
           {editable && (editing !== "new" && editing?.id === schedule.id ? showForm(schedule)
             : <div className="flex flex-wrap gap-2">
-              <Button type="button" size="sm" variant="outline" disabled={locked} aria-pressed={schedule.enabled}
-                onClick={() => void run(() => board.saveWakeup({
-                  ...scheduleInput(workId, schedule), enabled: !schedule.enabled
-                }))}>{schedule.enabled ? "停用" : "启用"}</Button>
+              {toggleButton(schedule)}
               <Button type="button" size="sm" variant="ghost" disabled={locked} onClick={() => setEditing(schedule)}>编辑</Button>
               <Button type="button" size="sm" variant="ghost" disabled={locked}
                 onClick={() => void run(() => board.deleteWakeup({ workId, scheduleId: schedule.id }))}>删除</Button>

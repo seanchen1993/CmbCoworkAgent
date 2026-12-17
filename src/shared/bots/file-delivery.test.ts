@@ -50,6 +50,17 @@ describe("verified file delivery projection", () => {
     expect(parseBotFileDelivery("x".repeat(40_001))).toBeNull()
     expect(parseBotFileDelivery(null)).toBeNull()
   })
+  it("keeps the eight-file tool limit separate from a combined publication", () => {
+    const files = Array.from({ length: 9 }, (_, i) => ({
+      filePath: `/work/${i}.md`,
+      name: `${i}.md`,
+      size: 1
+    }))
+    const content = JSON.stringify({ kind: "bot-file-delivery", files })
+    expect(parseBotFileDelivery(content)).toBeNull()
+    expect(parseBotFileDelivery(content, 9)).toEqual(files)
+  })
+
   it("preserves optional sent-byte paths while accepting legacy references and rejecting malformed copies", () => {
     const legacy = { filePath: "/workspace/report.md", name: "report.md", size: 0 }
     const sent = { ...legacy, attachmentPath: "/workspace/.bot-deliveries/hash/report.md" }

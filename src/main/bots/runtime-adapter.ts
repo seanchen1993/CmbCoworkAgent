@@ -1,6 +1,6 @@
 import { botTraceForTask } from "./trace-attribution"
 import { botTaskAudience } from "../../shared/bots/contracts"
-import { admittedWorkDelivery, botPublicationLease, isManualWorkSubmission } from "./work-result-settlement"
+import { admittedWorkDelivery, botPublicationLease, isBoardCommentTurn, needsBoardResponse } from "./work-result-settlement"
 import { isAppGroupWorkRequest, isLocalBotWork, nativeBotWorkAudience, nativeBotWorkSource, matchesBotWorkAudience } from "../../shared/bots/work"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { botWorkInputPrompt, workRoutingMessage } from "./work-input"
@@ -60,6 +60,7 @@ import {
   isBotGroupInteraction,
   botGroupBrowserScope,
   type BotDefinition,
+  type BotSchedule,
   type BotTask
 } from "../../shared/bots/contracts"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
@@ -111,7 +112,7 @@ import {
 import { buildBotPrompt, buildBotTurnContext, buildBotStoppedTaskPrompt, buildBotWorkStatusPrompt, isBotMainUserTurn, isBotCommunicationTurn, BOT_COMMUNICATION_BLOCKED_TOOLS } from "./prompt"
 import { getAvailableModelConfigOrDefault, getModelConfigByRef, toModelRef } from "../models/registry"
 import { isBotMemoryEnabled } from "./memory-policy"
-import { taskWakeupUserMessage } from "./task-wakeup"
+import { formatTaskWakeups, taskWakeupUserMessage } from "./task-wakeup"
 import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { isBotGroupPass } from "../../shared/bots/group-discussion"
 import { withCheckpointer, hasPendingApprovalForRuntimeThread } from "../agent/runtime"
@@ -192,6 +193,37 @@ function botModelId(bot: BotDefinition): string | undefined {
 function defaultBotModelId(): string | undefined {
   const model = getAvailableModelConfigOrDefault()
   return model ? toModelRef(model) : undefined
+}
+
+function boardTurnContext(
+  task: BotTask,
+  work: BotWorkItem,
+  allowWorkOutcome: boolean,
+  wakeups?: readonly BotSchedule[],
+  supplement = false
+): string {
+  const title = work.title ? `任务标题：${work.title}。` : ""
+  const plans = formatTaskWakeups(wakeups)
+  const context = [title, plans].filter(Boolean).join("\n")
+  if (!allowWorkOutcome) return context ? `\n${context}` : ""
+  const source = task.origin.kind === "schedule" ? "定时核查"
+    : task.requestId.startsWith("work-start-") ? "首次启动"
+    : task.requestId.startsWith("board-reject-") ? "退回修改"
+    : isBoardCommentTurn(task)
+      ? supplement ? "任务详情页补充评论" : "任务详情页评论"
+      : "对话消息"
+  const reviewQuestion = work.boardStatus === "in_review" && isBoardCommentTurn(task)
+  let guidance = "处理完本次输入后调用 bot_work_update 汇报。仅答疑时省略 status，提交成果用 in_review，继续处理用 in_progress，需要用户解除阻塞用 blocked。"
+  if (task.origin.kind === "schedule") {
+    guidance = "遵守任务的静默条件。有需要用户看到的变化时调用 bot_work_update 汇报。"
+  } else if (work.completionPolicy === "chat_continuous") {
+    guidance = "调用 bot_work_update 回复用户评论，省略 status。"
+    if (reviewQuestion) guidance += "审核中答疑不得修改任务状态，也不得调用 bot_work_set_followup。"
+  } else if (reviewQuestion) {
+    guidance = '如果用户只是针对当前成果提问，请直接调用 bot_work_update（省略 status）回复评论，不得修改任务状态，也不得调用 bot_work_set_followup。仅当用户明确要求继续执行、修改或安排定时跟进时，才先调用 bot_work_update(status="in_progress") 恢复进行中。'
+  }
+  const status = work.boardStatus ? `Current board status: ${work.boardStatus}. ` : ""
+  return `\n${context ? context + "\n" : ""}${status}本轮来源：${source}。${guidance}`
 }
 
 function resumedWorkInputMessage(input: NonNullable<Extract<BotTask["origin"], { kind: "work" }>["resumedUserInput"]>) {
@@ -809,6 +841,11 @@ export function createLocalBotRunPort(
       let interactionWaits = 0
       let shouldYield: (() => boolean) | undefined
       let yielded = false
+      let reminded = false
+      const allowWorkOutcome = Boolean(task.workId && !work?.featureSlug &&
+        (task.origin.kind === "user" || task.origin.kind === "work" || task.origin.kind === "schedule") &&
+        (work?.completionPolicy !== "chat_continuous" || (task.origin.kind === "schedule" && task.origin.taskWakeup) ||
+          (!task.legacyWorkUpdates && isBoardCommentTurn(task))))
       let transferredCommand = false
       let stopQuestionCapture = (): void => {}
       const approvalRequestIds = new Set<string>()
@@ -962,6 +999,16 @@ export function createLocalBotRunPort(
           const browserPrefix = literalMessage.startsWith(BOT_BROWSER_PROMPT_PREFIX)
             ? BOT_BROWSER_PROMPT_PREFIX
             : ""
+          const boardContext = work && !work.featureSlug && !task.legacyWorkUpdates
+            ? boardTurnContext(
+                message,
+                getHost().getWork(bot.id, work.id),
+                allowWorkOutcome,
+                getHost().listBoardWorkWakeups?.(work.id),
+                true
+              )
+            : ""
+          const boardSuffix = boardContext ? `\n\n<bot_runtime_context event="user_request">${boardContext}\n</bot_runtime_context>` : ""
           const result = await steerAgentRun({
             threadId: task.threadId,
             owner: "bot",
@@ -970,6 +1017,7 @@ export function createLocalBotRunPort(
               ? { onUserPromptPrepared: (body: string) => {
                   // The exact Host-owned prefix is context, not a user statement. A Hook
                   // replacement without that prefix is already the new submission body.
+                  if (boardSuffix && body.endsWith(boardSuffix)) body = body.slice(0, -boardSuffix.length)
                   const prefix = browserPrefix + mentionContext + "\n\n"
                   acceptedSupplement = mentionContext && body.startsWith(prefix)
                     ? browserPrefix + body.slice(prefix.length) : body
@@ -986,8 +1034,8 @@ export function createLocalBotRunPort(
                   mentionContext +
                   "\n\n" +
                   literalMessage.slice(browserPrefix.length)
-                : literalMessage) + inputContext,
-              ...(mentionContext || inputContext ? { displayContent: literalMessage } : {}),
+                : literalMessage) + inputContext + boardSuffix,
+              ...(mentionContext || inputContext || boardSuffix ? { displayContent: literalMessage } : {}),
               ...(skill ? { trustedExplicitSkill: skill } : {}),
               allowTrustedTransportSkillMarker: false,
               ...(revision ? { onDiscarded: () => pendingCommitInputs.delete(message.id) } : {}),
@@ -995,6 +1043,7 @@ export function createLocalBotRunPort(
                 pendingCommitInputs.delete(message.id)
                 if (!beforeInject()) return false
                 injected = true
+                reminded = false
                 if (message.origin.kind === "user" || message.origin.kind === "work" || isImWorkReply(message)) reviewInputVersion++
                 if (reviewOwned && getHost().workResultReviewActiveForExecution?.(task.id) === false)
                   reviewOwned = false
@@ -1419,7 +1468,7 @@ export function createLocalBotRunPort(
           const replyFiles = new Map<string, BotDeliveredFile>()
           // A tool call's assistant frame and its verified receipt can arrive in either order.
           // null means the receipt arrived first. A tool result releases an unmatched anchor.
-          const manualFiles = new Map<string, BotDeliveredFile[]>()
+          const boardFiles = new Map<string, BotDeliveredFile[]>()
           const reviewDeliveryCalls = new Map<string, string | null>()
           const storageRoot = workAttachmentStorage(workspacePath, work)
           const historyStorage = work && !mock && !scope?.groupScopeId
@@ -1616,10 +1665,10 @@ export function createLocalBotRunPort(
               if (assistantMessageId) reviewDeliveryCalls.delete(callId)
               else reviewDeliveryCalls.set(callId, null)
             }
-            else if (work?.taskOriginKind === "manual" && ownWorkDelivery && !disposition?.interim) {
+            else if (work && !work.featureSlug && ownWorkDelivery && !disposition?.interim) {
               const messageId = reviewDeliveryCalls.get(callId)
               if (messageId) getHost().recordBoardDelivery(task.id, { files, callId, messageId })
-              else manualFiles.set(callId, files)
+              else boardFiles.set(callId, files)
             }
             else if (!work && !peerResultOwner) getHost().publishImFiles(task.id, callId, files)
             if (ownWorkDelivery && files.length) getHost().recordBoardDelivery?.(task.id)
@@ -1823,6 +1872,8 @@ export function createLocalBotRunPort(
             : projectSkillWorkInput(task, files)
           const admittedTaskMessage = task.origin.kind === "work" && task.origin.sourceContext
             ? workRoutingMessage(projectedInput, task.origin.sourceContext.routingNoteLength) : projectedInput
+          const activeWakeups = work && !work.featureSlug && !task.legacyWorkUpdates
+            ? getHost().listBoardWorkWakeups?.(work.id) : undefined
           const sourcedMessage =
             (task.origin.kind === "bot"
               ? [
@@ -1842,7 +1893,9 @@ export function createLocalBotRunPort(
                 ].join("\n\n")
               : task.origin.kind === "schedule"
                 ? task.origin.taskWakeup
-                  ? literalBotSkillMarker(taskWakeupUserMessage(task, task.origin, work?.lastCheck))
+                  ? literalBotSkillMarker(taskWakeupUserMessage(task, task.origin, work?.lastCheck, {
+                      title: work?.title, activeWakeups
+                    }))
                   : `例行任务：\n\n${literalBotSkillMarker(task.message)}`
                 : task.origin.kind === "discussion"
                   ? `群聊后续讨论（非新用户指令）：\n\nHost-selected participant for this group continuation (current identity):\n${JSON.stringify({ id: bot.id, name: bot.name })}\n\n${task.message}`
@@ -1857,16 +1910,19 @@ export function createLocalBotRunPort(
             roomReference
           const workInputs = task.origin.kind === "work" && task.origin.sourceContext
             ? host.workInputContext(task.id) : undefined
-          const allowWorkOutcome = Boolean(task.workId && !work?.featureSlug &&
-            (task.origin.kind === "user" || task.origin.kind === "work" || task.origin.kind === "schedule") &&
-            (work?.completionPolicy !== "chat_continuous" || (task.origin.kind === "schedule" && task.origin.taskWakeup)))
           // Reuse the existing end-of-turn gate. Never replay business actions
           // or infer acceptance from a text-only reply.
-          let reminded = false
-          const checkSubmission = allowWorkOutcome && work && isManualWorkSubmission(task, work) ? () => {
+          const boardContext = work && !work.featureSlug && !task.legacyWorkUpdates
+            ? boardTurnContext(task, work, allowWorkOutcome, activeWakeups) : ""
+          const checkSubmission = allowWorkOutcome && work && needsBoardResponse(task, work) ? () => {
             if (reminded || signal.aborted || yielded || superseded || !getHost().needsWorkUpdate(task.id)) return
             reminded = true
-            return "请只用已有结果调用一次 bot_work_update，将结论写入任务详情。提交验收用 in_review，仍在处理用 in_progress，需要用户解除阻塞用 blocked。不要重新执行任务。"
+            if (work.completionPolicy === "chat_continuous")
+              return "请只用已有结果调用一次 bot_work_update 回复用户，省略 status，不要重新执行任务。"
+            const status = getHost().getWork(bot.id, work.id).boardStatus
+            return `当前任务状态为 ${status}。请只用已有结果调用一次 bot_work_update，不要重新执行任务。` +
+              (status === "in_review" ? "仅答疑时省略 status，提交新成果仍用 in_review。" : "提交验收用 in_review。") +
+              "继续处理用 in_progress，需要用户解除阻塞用 blocked。"
           } : undefined
           const channelPolicy = simulated
               ? botMockRemotePolicy(isBotMemoryEnabled(bot), allowImInput, allowWorkOutcome, Boolean(task.workId))
@@ -2074,7 +2130,7 @@ export function createLocalBotRunPort(
               },
               createManagedTransportAgentRunDelivery({
                 mirror(threadId, event) {
-                  if ((reviewOwned || scheduledDelivery || work?.taskOriginKind === "manual") && !signal.aborted && threadId === task.threadId &&
+                  if ((reviewOwned || scheduledDelivery || (work && !work.featureSlug)) && !signal.aborted && threadId === task.threadId &&
                       event.type === "turn-messages") {
                     for (const message of event.messages) {
                       if (message.role === "tool" && message.tool_call_id &&
@@ -2084,10 +2140,10 @@ export function createLocalBotRunPort(
                       for (const call of message.tool_calls ?? []) {
                         if (!call || typeof call !== "object" || !("name" in call) || call.name !== "bot_deliver_files" ||
                             !("id" in call) || typeof call.id !== "string") continue
-                        const files = manualFiles.get(call.id)
+                        const files = boardFiles.get(call.id)
                         if (files) {
                           getHost().recordBoardDelivery(task.id, { files, callId: call.id, messageId: message.id })
-                          manualFiles.delete(call.id)
+                          boardFiles.delete(call.id)
                         } else if (reviewDeliveryCalls.get(call.id) === null) {
                           getHost().recordWorkResultEvidence(task.id, { callId: call.id, assistantMessageId: message.id })
                           reviewDeliveryCalls.delete(call.id)
@@ -2352,10 +2408,10 @@ export function createLocalBotRunPort(
                 extraSystemPrompt: buildBotPrompt(bot, task, workspacePath, promptMemories, work ? getHost().workPromptGoal(bot.id, work.id) : undefined, workflowHandoff,
                   allowWorkOutcome ? work : undefined) +
                   (communication ? "" : eventContext),
-                botTurnContext: communication || projectKnowledgeContext ? {
+                botTurnContext: communication || projectKnowledgeContext || boardContext ? {
                   event: resultContext ? "task_result_review" : reporting ? "task_result" : task.origin.kind === "introduction" ? "introduction" : "user_request",
                   ...(passiveWork !== undefined ? { passiveWork } : {}),
-                  text: (communication ? eventContext : "") + projectKnowledgeContext
+                  text: (communication ? eventContext : "") + projectKnowledgeContext + boardContext
                 } : undefined,
                 botCommunication: communication,
                 foregroundWorkBudget,
@@ -2384,7 +2440,7 @@ export function createLocalBotRunPort(
                                   ...(storageRoot ? [storageRoot] as const : []))
                                 : []),
                               ...collaborationTools(),
-                              ...createBotScheduleTools(bot, task, getHost, signal),
+                              ...(!task.workId ? createBotScheduleTools(bot, task, getHost, signal) : []),
                               ...(!work &&
                               (task.origin.kind === "mock" || task.origin.kind === "user" || reporting)
                                 ? createBotProfileTools(task.id, getHost, signal)
@@ -2518,7 +2574,7 @@ export function createLocalBotRunPort(
                             retainedUpload
                           ),
                           ...collaborationTools(),
-                          ...createBotScheduleTools(bot, task, getHost, signal)
+                          ...(!task.workId ? createBotScheduleTools(bot, task, getHost, signal) : [])
                         ])],
                 toolConcurrencyQueueId,
                 // Waiting for a human does not touch shared files; peers must keep working.

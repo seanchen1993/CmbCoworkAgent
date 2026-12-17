@@ -1,9 +1,10 @@
-import { memo, useCallback, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
+import { memo, useCallback, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type Ref } from "react"
 import {
-  ArrowDown, ArrowUp, Bot, ChevronDown, CircleCheck, CircleDashed, CirclePause,
-  CirclePlay, CircleX, ClipboardCheck, History, Info, LoaderCircle, MessagesSquare, UserRound, X
+  ArrowDown, ArrowUp, Bot, CheckCircle2, ChevronDown, CircleCheck, CircleDashed, CirclePause,
+  CirclePlay, CircleX, ClipboardCheck, History, Info, LoaderCircle, MessagesSquare, RotateCcw, UserRound
 } from "lucide-react"
 import { BotAvatar } from "../bots/BotAvatar"
+import { BotDeliveredFile } from "../bots/BotDeliveredFile"
 import { Button } from "@/components/ui/button"
 import { MarkdownPreview } from "@/components/ui/MarkdownPreview/MarkdownPreview"
 import { cn } from "@/lib/utils"
@@ -11,8 +12,8 @@ import { botErrorMessage } from "@/lib/bot-error-message"
 import type { UserInputResponse } from "@/types"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotFeatureSession } from "../../../../shared/bots/feature"
-import { BOARD_LABELS, formatBoardTime } from "./board-format"
-import type { BoardBotProfile, BotBoardEvent, BotBoardWorkItem, BotBoardWorkOperation, BotWorkQuestion } from "../../../../shared/bots/work"
+import { BOARD_LABELS, formatBoardTime, isBoardWorkRunning } from "./board-format"
+import type { BoardBotProfile, BotBoardAttachment, BotBoardEvent, BotBoardWorkItem, BotBoardWorkOperation, BotWorkQuestion } from "../../../../shared/bots/work"
 import {
   boardOperation,
   FEATURE_SESSION_PHASE_LABELS,
@@ -37,7 +38,26 @@ const CommentBody = memo(function CommentBody({ body }: { body: string }) {
   </>
 })
 
-function ProgressEvent({ event, bot }: { event: BotBoardEvent; bot?: BoardBotProfile }) {
+export function TaskDeliveryFiles({ client, botId, attachments }: {
+  client: BotClient
+  botId: string
+  attachments: BotBoardAttachment[]
+}) {
+  return <div className="mt-2 flex flex-wrap gap-2">
+    {attachments.map(({ file, source }) => (
+      <BotDeliveredFile key={`${source.assistantMessageId}:${source.callId}:${source.fileIndex}`}
+        client={client} botId={botId} threadId={source.threadId} filePath={file.filePath}
+        attachmentPath={file.attachmentPath} size={file.size} source={source} />
+    ))}
+  </div>
+}
+
+function ProgressEvent({ event, bot, client, botId }: {
+  event: BotBoardEvent
+  bot?: BoardBotProfile
+  client: BotClient
+  botId: string
+}) {
   const name = event.actor === "user" ? "你" : event.actor === "bot" ? bot?.name || "Bot" : "系统"
   const stamp = formatBoardTime(event.createdAt)
   const time = <time title={stamp} dateTime={new Date(event.createdAt).toISOString()}
@@ -81,11 +101,15 @@ function ProgressEvent({ event, bot }: { event: BotBoardEvent; bot?: BoardBotPro
         {time}
       </div>
       <CommentBody body={event.body} />
+      {!!event.attachments?.length && <TaskDeliveryFiles client={client} botId={botId} attachments={event.attachments} />}
     </div>
   </div>
 }
 
-export function TaskCommentTimeline({ messages, bot, error, onRetry, onMore, loadingMore }: {
+export function TaskCommentTimeline({ client, work, messages, bot, error, onRetry, onMore, loadingMore, children }: {
+  client: BotClient
+  work: BotBoardWorkItem
+  children?: ReactNode
   messages?: BotBoardEvent[]
   bot?: BoardBotProfile
   error?: string
@@ -97,6 +121,7 @@ export function TaskCommentTimeline({ messages, bot, error, onRetry, onMore, loa
   const following = useRef(true)
   const [away, setAway] = useState(false)
   const anchor = useRef<{ id: number; top: number } | null>(null)
+  const running = isBoardWorkRunning(work)
   const firstId = messages?.[0]?.id
   const last = messages?.at(-1)
   const toLatest = useCallback(() => {
@@ -138,12 +163,13 @@ export function TaskCommentTimeline({ messages, bot, error, onRetry, onMore, loa
   }, [firstId])
   useLayoutEffect(() => {
     if (following.current || last?.actor === "user") toLatest()
-  }, [last?.id, last?.actor, toLatest])
+  }, [last?.id, last?.actor, last?.attachments?.length, running, toLatest])
   const today = formatBoardTime(Date.now()).slice(0, 10)
   const yesterday = formatBoardTime(Date.now() - 86400000).slice(0, 10)
   return (
     <section className="relative min-h-0 flex-1" aria-label="进展与讨论">
       <div ref={scroll} className="h-full overflow-y-auto overscroll-contain px-5 py-4 [overflow-anchor:none]" onScroll={trackPosition}>
+        {children && <div className="mb-4">{children}</div>}
         {error && <div className="mb-3 flex items-center justify-center gap-2 text-sm text-destructive" role="alert">
           {error}<Button size="sm" variant="outline" onClick={onRetry}>重试</Button>
         </div>}
@@ -156,7 +182,7 @@ export function TaskCommentTimeline({ messages, bot, error, onRetry, onMore, loa
           }}>
           <History className="size-3.5" />{loadingMore ? "正在加载…" : "查看更早记录"}
         </button>}
-        {!error && !messages?.length && <div className="flex min-h-full flex-col items-center justify-center gap-3 text-sm text-muted-foreground" role="status">
+        {!error && !messages?.length && !running && !children && <div className="flex min-h-full flex-col items-center justify-center gap-3 text-sm text-muted-foreground" role="status">
           <MessagesSquare className="size-7 stroke-[1.5] opacity-60" />
           {messages ? "还没有进展与讨论" : "正在读取任务进展…"}
         </div>}
@@ -172,10 +198,15 @@ export function TaskCommentTimeline({ messages, bot, error, onRetry, onMore, loa
               </div>}
               <div className="relative">
                 {index < messages.length - 1 && <div className="absolute -bottom-4 left-3.5 top-5 w-px bg-border/80" />}
-                <div className="relative"><ProgressEvent event={event} bot={bot} /></div>
+                <div className="relative"><ProgressEvent event={event} bot={bot} client={client} botId={work.botId} /></div>
               </div>
             </li>
           })}
+          {running && <li className="flex items-center gap-2.5 text-xs text-muted-foreground">
+            {bot ? <BotAvatar color={bot.color} shape={bot.shape} size={27} mood="work" /> :
+              <LoaderCircle className="mx-1.5 size-4 animate-spin" aria-hidden="true" />}
+            <span role="status">正在处理…</span>
+          </li>}
         </ol>
       </div>
       {away && <button type="button" onClick={toLatest} title="回到最新" aria-label="回到最新"
@@ -211,7 +242,7 @@ export function TaskStickyComposer({
   inputRef,
   disabled,
   revisionMode = false,
-  onExitRevisionMode,
+  reviewActions,
   featureTarget
 }: {
   client: BotClient
@@ -223,7 +254,12 @@ export function TaskStickyComposer({
   inputRef: Ref<HTMLTextAreaElement>
   disabled: boolean
   revisionMode?: boolean
-  onExitRevisionMode?(): void
+  reviewActions?: {
+    onAccept(): void
+    onSetRevisionMode(next: boolean): void
+    acceptDisabled: boolean
+    primaryAccept?: boolean
+  }
   featureTarget?: FeatureComposerTarget
 }) {
   const [draft, setDraft] = useState("")
@@ -236,11 +272,11 @@ export function TaskStickyComposer({
 
   const questionCount = question?.request.questions.length ?? 0
   const isRevision = revisionMode && boardStatus === "in_review"
-  const submitLabel = sending ? "发送中…" : isRevision ? "提交意见" : "发送"
+  const submitLabel = sending ? "发送中…" : isRevision ? "退回修改" : "发送"
   let placeholder = isRevision
-    ? "输入修改意见，发送后退回给 Bot 返工…"
+    ? "输入修改要求，退回 Bot 返工…"
     : boardStatus === "in_review"
-      ? "提问或补充要求…"
+      ? "针对当前成果提问…"
       : featureTarget
         ? "发送补充说明或纠偏指令到目标项目会话…"
         : "给 Bot 补充说明或指令…"
@@ -269,10 +305,10 @@ export function TaskStickyComposer({
           ...(featureTarget ? { targetThreadId: featureTarget.targetThreadId } : {})
         })
       })
-      setSendStatus(isRevision ? "修改意见已发送，Bot 将继续返工。" : result)
+      setSendStatus(isRevision ? "已退回修改。" : result)
       setDraft("")
       setAttempt(undefined)
-      onExitRevisionMode?.()
+      if (isRevision) reviewActions?.onSetRevisionMode(false)
       onSent?.()
     } catch (cause) {
       setSendError(botErrorMessage(cause, questionCount === 1 ? "未能提交回答，草稿已保留。" : "未能发送消息，草稿已保留。"))
@@ -327,25 +363,43 @@ export function TaskStickyComposer({
           )}
         </div>
       )}
-      {isRevision && (
-        <div className="flex items-center justify-between gap-2 px-1 text-xs text-foreground">
-          <span><strong className="font-semibold">修改意见</strong><span className="ml-2 text-muted-foreground">提交后退回给 Bot 返工</span></span>
-          {onExitRevisionMode && (
-            <button
-              type="button"
-              onClick={onExitRevisionMode}
-              className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-              aria-label="退出修改意见模式"
-            >
-              <X className="size-3.5" />
-            </button>
-          )}
+      {!featureTarget && boardStatus === "in_review" && reviewActions && (
+        <div className="flex items-center justify-between gap-2">
+          <div role="group" aria-label="回复方式" className="flex rounded-lg bg-muted p-0.5">
+            {[false, true].map(revise => (
+              <button
+                key={String(revise)}
+                type="button"
+                aria-pressed={isRevision === revise}
+                disabled={sending || disabled || (revise && reviewActions.acceptDisabled)}
+                onClick={() => reviewActions.onSetRevisionMode(revise)}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md px-2 text-xs font-medium disabled:opacity-50",
+                  isRevision === revise ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {revise && <RotateCcw className="size-3.5" aria-hidden="true" />}
+                {revise ? "退回修改" : "提问"}
+              </button>
+            ))}
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            className="rounded-lg"
+            data-board-primary-action={reviewActions.primaryAccept ? "accept-review" : undefined}
+            disabled={reviewActions.acceptDisabled}
+            onClick={reviewActions.onAccept}
+          >
+            <CheckCircle2 className="size-3.5" aria-hidden="true" />
+            确认完成
+          </Button>
         </div>
       )}
       <div
         className={cn(
           "flex items-end gap-2 rounded-2xl border border-border bg-[var(--bot-elevated,var(--background))] py-2 pl-4 pr-2 shadow-sm transition-colors focus-within:border-foreground/35 dark:border-white/15 dark:focus-within:border-white/40",
-          isRevision && "border-foreground/40"
+          isRevision && "border-primary/50 ring-1 ring-primary/20 focus-within:border-primary/50 dark:border-primary/50 dark:focus-within:border-primary/50"
         )}
       >
         <textarea

@@ -1,5 +1,5 @@
 import "../bots/bots.css"
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -18,7 +18,6 @@ import {
   Trash2,
   XCircle
 } from "lucide-react"
-import { BotDeliveredFile } from "../bots/BotDeliveredFile"
 import { BotMessageFilePreview } from "../bots/BotMessageFilePreview"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -65,7 +64,7 @@ import {
   type OpenWorkThread
 } from "./board-actions"
 import { useBoardRead, useProjectBotConfig } from "./use-task-board"
-import { TaskCommentTimeline, TaskStickyComposer } from "./TaskProgressComments"
+import { TaskCommentTimeline, TaskDeliveryFiles, TaskStickyComposer } from "./TaskProgressComments"
 import { decideFeatureHumanGate, openBoardFeature, TaskFeatureSection } from "./TaskFeatureSection"
 import { TaskWakeupSection } from "./TaskWakeupSection"
 
@@ -83,7 +82,7 @@ function useBoardCommentHistory(client: BotClient, work: BotBoardWorkItem) {
     let page = more ? previous : { ...await board.timeline(id), pages: 1 }
     if (!more && previous && pages > 1 && page.beforeId) {
       const overlap = previous.items.findIndex(item => item.id === page.items[0]?.id)
-      if (overlap >= 0) page = { ...previous, commentCount: page.commentCount,
+      if (overlap >= 0) page = { ...previous, commentCount: page.commentCount, hasResultComment: page.hasResultComment,
         items: [...previous.items.slice(0, overlap), ...page.items] }
     }
     while (!signal.aborted && page.pages < pages && page.beforeId) {
@@ -151,6 +150,36 @@ function TaskMarkdownBlock({
         className="[&_.markdown-preview]:p-0 text-sm"
       />
     </section>
+  )
+}
+
+function TaskGoal({ goal }: { goal: string }) {
+  const text = useRef<HTMLParagraphElement>(null)
+  const [expanded, setExpanded] = useState(false)
+  const [overflows, setOverflows] = useState(() => goal.length > 64 || goal.split("\n", 3).length > 2)
+
+  useLayoutEffect(() => {
+    const node = text.current
+    if (!node || expanded) return
+    const measure = () => setOverflows(node.scrollHeight > node.clientHeight)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [goal, expanded])
+
+  return (
+    <>
+      <p ref={text} className={cn("mt-1 whitespace-pre-wrap break-words text-sm text-foreground/90", !expanded && "line-clamp-2")}>
+        {goal}
+      </p>
+      {overflows && (
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
+          className="mt-1 font-medium hover:text-foreground">
+          {expanded ? "收起" : "展开"}
+        </button>
+      )}
+    </>
   )
 }
 
@@ -234,7 +263,8 @@ export function TaskDetailContent({
   )
   const showZhaohuSync = Boolean(board && spaceImConfigured)
   const showScheduleTab = !isFeatureCard || showZhaohuSync
-  const effectiveTab: TaskDetailTab = activeTab === "schedule" && !showScheduleTab ? "overview" : activeTab
+  const effectiveTab: TaskDetailTab = !isFeatureCard && activeTab === "overview" ? "discussion"
+    : activeTab === "schedule" && !showScheduleTab ? "overview" : activeTab
   const discussing = !isFeatureCard && effectiveTab === "discussion"
 
   const { id: workId, botId } = work
@@ -481,8 +511,14 @@ export function TaskDetailContent({
     requestAnimationFrame(() => commentInput.current?.focus())
   }
 
-  const focusRevisionInput = () => {
-    setRevisionMode(true)
+  useEffect(() => {
+    if (initialPrompt !== "revise") return
+    const frame = requestAnimationFrame(() => commentInput.current?.focus())
+    return () => cancelAnimationFrame(frame)
+  }, [initialPrompt])
+
+  const focusRevisionInput = (next = true) => {
+    setRevisionMode(next)
     requestAnimationFrame(() => commentInput.current?.focus())
   }
 
@@ -528,14 +564,17 @@ export function TaskDetailContent({
         maxLength={title ? 160 : 30000}
         readOnly={busy}
         className={cn(
-          "-mx-2 block w-[calc(100%+1rem)] resize-none rounded-lg bg-transparent px-2 py-1 outline-none [field-sizing:content] hover:bg-muted/50 focus:bg-background focus:ring-1 focus:ring-ring/40",
+          "block resize-none rounded-lg px-2 py-1 outline-none [field-sizing:content] hover:bg-muted/50 focus:bg-background focus:ring-1 focus:ring-ring/40",
+          title || isFeatureCard
+            ? "-mx-2 w-[calc(100%+1rem)] bg-transparent"
+            : "max-h-36 min-h-14 w-full overflow-y-auto border border-border bg-muted/25 focus:ring-inset",
           title
             ? "-mt-1 max-h-32 text-lg font-semibold leading-snug tracking-tight"
             : "mt-1 text-sm text-foreground/90",
-          !title && !goalExpanded && "max-h-12 overflow-hidden"
+          !title && isFeatureCard && !goalExpanded && "max-h-12 overflow-hidden"
         )}
         value={drafts[field] ?? work[field]}
-        onFocus={() => { if (!title) setGoalExpanded(true) }}
+        onFocus={() => { if (!title && isFeatureCard) setGoalExpanded(true) }}
         onChange={event => {
           const value = event.currentTarget.value
           setDrafts(previous => ({ ...previous, [field]: title ? value.replace(/\n/g, " ") : value }))
@@ -557,8 +596,10 @@ export function TaskDetailContent({
     )
   }
 
+  const conclusion = work.resultConclusion?.detail ?? work.resultConclusion?.summary
+  const showConclusion = conclusion && (work.resultConclusion?.unavailableDependency || !timeline?.hasResultComment)
   const detailTabs: Array<{ id: TaskDetailTab; label: string; count?: number }> = [
-    { id: "overview", label: "概览" },
+    ...(isFeatureCard ? [{ id: "overview" as const, label: "概览" }] : []),
     { id: "discussion", label: "进展与讨论", count: isFeatureCard ? featureSessions.length : timeline?.commentCount },
     ...(showScheduleTab
       ? [{ id: "schedule" as const, label: isFeatureCard ? "同步设置" : "定时与同步" }]
@@ -567,6 +608,15 @@ export function TaskDetailContent({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background">
+      {!isFeatureCard && (
+        <BotMessageFilePreview
+          presentation="dialog"
+          client={client}
+          botId={botId}
+          threadId={work.threadId}
+          name={work.title}
+        />
+      )}
       {/* Clean single-row top header */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
@@ -578,7 +628,9 @@ export function TaskDetailContent({
                   {BOARD_LABELS[status]}<ChevronDown className="size-3" />
                 </button>
               </PopoverTrigger>
-              <PopoverContent align="start" className="w-36 p-1">
+              <PopoverContent align="start" className="w-36 p-1" onCloseAutoFocus={event => {
+                if (document.activeElement === commentInput.current) event.preventDefault()
+              }}>
                 {targets.map(target => <button key={target} className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted"
                   onClick={() => move(target)}>{BOARD_LABELS[target]}</button>)}
               </PopoverContent>
@@ -703,6 +755,30 @@ export function TaskDetailContent({
         )}
         {canEditTitle && board ? renderField("title") : !inDialog && (
           <h2 className="break-words text-lg font-semibold leading-snug tracking-tight">{work.title}</h2>
+        )}
+
+        {!isFeatureCard && (
+          <div className="max-h-[30vh] space-y-2 overflow-y-auto text-xs text-muted-foreground">
+            <div>
+              <span className="font-medium">{canEditGoal || work.taskOriginKind !== "chat" ? "任务要求" : "任务说明"}</span>
+              {canEditGoal && board ? renderField("goal") : <TaskGoal goal={work.goal} />}
+            </div>
+            {!!work.attachments?.length && (
+              <details className="group/files" aria-label="交付附件">
+                <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium hover:text-foreground [&::-webkit-details-marker]:hidden">
+                  <ChevronRight className="size-3.5 shrink-0 group-open/files:rotate-90" aria-hidden="true" />
+                  交付附件（{work.attachments.length}）
+                </summary>
+                <TaskDeliveryFiles client={client} botId={botId} attachments={work.attachments} />
+              </details>
+            )}
+            {status === "in_progress" && !work.dispatchStopped && work.nextWakeupAt != null && (
+              <div className="flex items-center gap-1.5">
+                <Clock className="size-3.5" aria-hidden="true" />
+                {work.nextWakeupMode === "remind_only" ? "下次提醒" : "下次执行"} {formatBoardTime(work.nextWakeupAt)}
+              </div>
+            )}
+          </div>
         )}
 
         {blockReason !== null && targets.includes("blocked") && board && (
@@ -1228,39 +1304,6 @@ export function TaskDetailContent({
           </div>
         )}
 
-        {!isFeatureCard && status === "in_review" && (
-          <section className={discussing
-            ? "flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/60 px-3 py-2"
-            : "space-y-2.5 rounded-xl border border-primary/30 bg-primary/5 p-3.5"} aria-label="待确认成果">
-            {discussing ? <div className="min-w-0 flex-1 basis-32">
-              <p className="text-xs font-medium">待你验收</p>
-              {work.reviewInfo?.summary && <p className="mt-0.5 truncate text-xs text-muted-foreground" title={work.reviewInfo.summary}>
-                {work.reviewInfo.summary}
-              </p>}
-            </div> : <div className="space-y-1">
-              <p className="text-xs font-semibold text-primary">需要你处理 · 审核成果</p>
-              <p className="break-words text-sm text-foreground">
-                {work.reviewInfo?.summary || "Bot 已提交阶段成果，请确认是否满足要求。"}
-              </p>
-            </div>}
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                size="sm"
-                className="rounded-lg"
-                data-board-primary-action={!hasFocusedDecisionCard ? "accept-review" : undefined}
-                disabled={busy || !board || pending}
-                onClick={() => move("done")}
-              >
-                <CheckCircle2 className="size-3.5" aria-hidden="true" />
-                确认完成
-              </Button>
-              <Button size="sm" variant="outline" className="rounded-lg" disabled={busy || pending} onClick={focusRevisionInput}>
-                提修改意见
-              </Button>
-            </div>
-          </section>
-        )}
-
         {!isFeatureCard && status === "done" && (
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="outline" className="rounded-lg" disabled={busy || !board} onClick={() => act("reopen")}>
@@ -1310,23 +1353,8 @@ export function TaskDetailContent({
 
       {/* Single smooth scrolling body — zero nested scrollbars */}
       <div className={discussing ? "flex min-h-0 flex-1 flex-col" : "min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4"}>
-        {effectiveTab === "overview" && (
+        {isFeatureCard && effectiveTab === "overview" && (
           <>
-            {!isFeatureCard && status !== "in_review" && status !== "blocked" &&
-              (!work.resultConclusion || work.lastCheck || work.latestComment || work.nextWakeupAt != null) &&
-              <section aria-label="最新进展" className="space-y-2">
-              <div className="flex items-center justify-between text-xs text-muted-foreground">
-                <span className="font-medium">最新进展</span>
-                {work.lastCheck && <span>{formatBoardTime(work.lastCheck.checkedAt)}</span>}
-              </div>
-              <p className="break-words text-sm">{progress || (status === "todo" ? "尚未开始" : "暂无进展")}</p>
-              {status === "in_progress" && !work.dispatchStopped && work.nextWakeupAt != null && (
-                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <Clock className="size-3.5" />
-                  {work.nextWakeupMode === "remind_only" ? "下次提醒" : "下次执行"} {formatBoardTime(work.nextWakeupAt)}
-                </div>
-              )}
-            </section>}
             <section aria-label="任务要求" className="rounded-xl border border-border bg-muted/25 px-3.5 py-2.5">
               <button
                 type="button"
@@ -1349,7 +1377,7 @@ export function TaskDetailContent({
             </section>
 
             {/* Compact linked Feature section (shares featureDetail read with TaskDetailContent) */}
-            {board && isFeatureCard && (
+            {board && (
               <TaskFeatureSection
                 client={client}
                 work={work}
@@ -1363,28 +1391,6 @@ export function TaskDetailContent({
                 handledNotificationIds={handledNotificationIds}
               />
             )}
-
-            {Boolean(work.attachments?.length) && <section aria-label="交付附件" className="space-y-2">
-              {work.attachments?.map(({ file, source }) => (
-                <BotDeliveredFile key={source.callId + ":" + source.fileIndex} client={client} botId={botId}
-                  threadId={work.threadId} filePath={file.filePath} attachmentPath={file.attachmentPath}
-                  size={file.size} source={source} />
-              ))}
-              <BotMessageFilePreview client={client} botId={botId} threadId={work.threadId} name={work.title} />
-            </section>}
-            {work.resultConclusion ? (
-              <TaskMarkdownBlock
-                key={work.resultPublicationId ?? "delivery"}
-                title={work.lastCheck || work.latestComment || status === "in_review" ? "交付成果" : "最新进展"}
-                rawText={work.resultConclusion.detail ?? work.resultConclusion.summary}
-                warning={
-                  work.resultConclusion.unavailableDependency && work.resultConclusion.detail
-                    ? "成果所需的服务当前不可用。"
-                    : undefined
-                }
-              />
-            ) : null}
-
           </>
         )}
 
@@ -1459,13 +1465,27 @@ export function TaskDetailContent({
             </section>
           ) : (
             <TaskCommentTimeline
+              client={client}
+              work={work}
               bot={bot}
               messages={timeline?.items}
               onMore={timeline?.beforeId ? loadMore : undefined}
               loadingMore={loadingMore}
               error={historyError}
               onRetry={refreshHistory}
-            />
+            >
+              {showConclusion ? (
+                <TaskMarkdownBlock
+                  key={work.resultPublicationId ?? "delivery"}
+                  title="交付成果"
+                  rawText={conclusion}
+                  warning={work.resultConclusion?.unavailableDependency && work.resultConclusion.detail
+                    ? "成果所需的服务当前不可用。" : undefined}
+                />
+              ) : !conclusion && !work.latestComment && work.lastCheck && status === "in_progress" && progress ? (
+                <p aria-label="最新进展" className="break-words text-sm">{progress}</p>
+              ) : null}
+            </TaskCommentTimeline>
           )
         )}
 
@@ -1522,7 +1542,12 @@ export function TaskDetailContent({
         inputRef={commentInput}
         disabled={busy || answering || (waitingForQuestion && (pendingQuestion === undefined || !!questionReadError))}
         revisionMode={revisionMode}
-        onExitRevisionMode={() => setRevisionMode(false)}
+        reviewActions={!isFeatureCard && status === "in_review" ? {
+          onAccept: () => move("done"),
+          onSetRevisionMode: focusRevisionInput,
+          acceptDisabled: busy || !board || pending,
+          primaryAccept: !hasFocusedDecisionCard
+        } : undefined}
         featureTarget={
           isFeatureCard
             ? {

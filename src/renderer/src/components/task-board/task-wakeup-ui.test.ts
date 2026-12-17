@@ -126,6 +126,7 @@ describe("T05 定时计划抽屉交互", () => {
   })
 
   it("编辑人类计划，切换启用状态并删除正确的计划", async () => {
+    fixture.schedules = [userPlan]
     const f = setup()
     await click(f.section(), "编辑")
     const state: unknown[] = []
@@ -145,13 +146,14 @@ describe("T05 定时计划抽屉交互", () => {
     expect(f.board.deleteWakeup).toHaveBeenCalledExactlyOnceWith({ workId: f.work.id, scheduleId: userPlan.id })
   })
 
-  it("Bot 预约只能改期和取消，并按北京时间显示原预约", async () => {
+  it("Bot 预约按北京时间显示原预约，可改期和取消，不能改变唤醒方式", async () => {
     const f = setup()
     await click(f.section(), "改期")
     const state: unknown[] = []
     const editor = form(f.section(), state)
     expect(find(editor, node => node.props.type === "datetime-local")?.props.value).toBe("2026-12-04T12:05")
-    expect(find(editor, node => node.type === "select")).toBeUndefined()
+    expect(find(editor, node => node.props.id === "wakeup-test-mode")).toBeUndefined()
+    expect(find(editor, node => node.props.id === "wakeup-test-frequency")?.props.value).toBe("once")
     changeField(editor, node => node.props.type === "datetime-local", "2026-12-09T11:00")
     await submit(form(f.section(), state))
     expect(f.board.saveWakeup).toHaveBeenCalledExactlyOnceWith({
@@ -160,6 +162,41 @@ describe("T05 定时计划抽屉交互", () => {
     })
     await click(f.section(), "取消预约")
     expect(f.board.deleteWakeup).toHaveBeenCalledExactlyOnceWith({ workId: f.work.id, scheduleId: followup.id })
+  })
+
+  it("Bot 预约可从单次改为每周，停用后仍可启用或取消", async () => {
+    const f = setup()
+    await click(f.section(), "改期")
+    const state: unknown[] = []
+    changeField(form(f.section(), state), node => node.props.id === "wakeup-test-frequency", "weekly")
+    const weekly = form(f.section(), state)
+    changeField(weekly, node => node.props.id === "wakeup-test-weekday", "0")
+    changeField(weekly, node => node.props.type === "time", "12:30")
+    await submit(form(f.section(), state))
+    expect(f.board.saveWakeup).toHaveBeenCalledExactlyOnceWith({
+      workId: f.work.id,
+      scheduleId: followup.id,
+      frequency: "weekly",
+      weekday: 0,
+      runAtTime: "12:30",
+      mode: "check_in",
+      enabled: true,
+      reason: "等回执"
+    })
+    fixture.schedules = [
+      { ...followup, frequency: "weekly", weekday: 0, runAtTime: "12:30", runAt: undefined }
+    ]
+    await click(f.section(), "停用")
+    expect(f.board.saveWakeup).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scheduleId: followup.id, enabled: false })
+    )
+    fixture.schedules = [{ ...fixture.schedules[0], enabled: false, nextRunAt: null }]
+    await click(f.section(), "启用")
+    expect(f.board.saveWakeup).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scheduleId: followup.id, enabled: true, frequency: "weekly" })
+    )
+    await click(f.section(), "取消预约")
+    expect(f.board.deleteWakeup).toHaveBeenCalledWith({ workId: f.work.id, scheduleId: followup.id })
   })
 
   it("定时计划不重复提供执行按钮，终态禁止修改计划", () => {

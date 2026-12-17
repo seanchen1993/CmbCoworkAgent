@@ -1,13 +1,16 @@
 import type { BotWorkReference } from "../../shared/bots/work-reference"
 import type { BotBoardFeatureCutoverNotice } from "../../shared/bots/work"
 import {
-  BOT_WORK_FOLLOWUP_MAX_SECONDS, BOT_WORK_FOLLOWUP_MIN_SECONDS, MANUAL_TASK_CHECK_PREFIX,
-  formatBotWorkFollowupClockHint, type BotTaskReminder, type BotWorkFollowupInput
+  MANUAL_TASK_CHECK_PREFIX,
+  parseBotWorkFollowup,
+  type BotTaskReminder,
+  type BotWorkFollowupInput,
+  type BotWorkFollowupResult
 } from "./task-wakeup"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import { BOT_SCHEDULE_LIMIT, botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
-import { admittedWorkDelivery, groupAttachmentLabels } from "./work-result-settlement"
+import { admittedWorkDelivery, groupAttachmentLabels, isBoardCommentTurn } from "./work-result-settlement"
 import { DEFAULT_FEATURE_GOAL, GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
   BotBoardActor, BotBoardTimeline, BotBoardWorkItem, BotBoardWorkMeta, BotWorkBoardProjection, BotSpaceEntityType,
@@ -2102,22 +2105,39 @@ export class BotStore {
       [JSON.stringify(record), taskId])
   }
 
+  private boardDelivery(work: BotBoardWorkItem, raw: unknown) {
+    const files = parseBotFileDelivery(raw, work.taskOriginKind === "chat" ? BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT : undefined)
+    if (!files) return []
+    const { sources } = JSON.parse(String(raw))
+    if (!Array.isArray(sources) || sources.length !== files.length) return []
+    const projectScope = work.spaceId ? { projectMainThreadId: work.parentThreadId } : {}
+    return files.map((file, i) => ({ file, source: { ...sources[i], ...projectScope } }))
+  }
+
+  private publishedBoardAttachments(work: BotBoardWorkItem, packet: BotWorkResultPublication) {
+    const projectScope = work.spaceId ? { projectMainThreadId: work.parentThreadId } : {}
+    return packet.attachments.flatMap(({ owner, assistantMessageId, file, fileIndex, callId }) =>
+      !owner && assistantMessageId && file.attachmentPath
+        ? [{ file, source: { threadId: work.threadId, assistantMessageId, fileIndex, callId, ...projectScope } }] : [])
+  }
+
   boardAttachments(work: BotBoardWorkItem): BotBoardWorkItem["attachments"] {
     if (work.deletionPending || work.deletionCommitted || work.featureSlug || work.source) return
-    const projectScope = work.spaceId ? { projectMainThreadId: work.parentThreadId } : {}
-    if (work.taskOriginKind !== "manual") {
-      const packet = this.acknowledgedWorkPacket(work)
-      return packet?.attachments.flatMap(({ owner, assistantMessageId, file, fileIndex, callId }) =>
-        !owner && assistantMessageId && file.attachmentPath
-          ? [{ file, source: { threadId: work.threadId, assistantMessageId, fileIndex, callId, ...projectScope } }] : [])
-    }
-    const row = this.rows(`SELECT delivered_files_json FROM bot_tasks WHERE work_id=? AND thread_id=?
+    const rows = this.rows(`SELECT delivered_files_json FROM bot_tasks WHERE work_id=? AND thread_id=?
       AND state='completed' AND delivered_files_json IS NOT NULL AND json_type(delivered_files_json,'$.sources')='array'
-      ORDER BY rowid DESC LIMIT 1`, [work.id, work.threadId])[0]
-    if (!row) return
-    const files = parseBotFileDelivery(row.delivered_files_json)
-    const { sources } = JSON.parse(String(row.delivered_files_json))
-    return files?.map((file, i) => ({ file, source: { ...sources[i], ...projectScope } }))
+      ORDER BY rowid DESC`, [work.id, work.threadId])
+    const attachments = rows.flatMap(row => this.boardDelivery(work, row.delivered_files_json))
+    if (work.taskOriginKind === "manual") return rows.length ? attachments : undefined
+    const packet = this.acknowledgedWorkPacket(work)
+    if (packet) attachments.push(...this.publishedBoardAttachments(work, packet))
+    if (!packet && !rows.length) return
+    const seen = new Set<string>()
+    return attachments.filter(({ source }) => {
+      const key = JSON.stringify([source.threadId, source.callId, source.fileIndex])
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
   }
 
   boardEventCursor(): number {
@@ -2139,12 +2159,26 @@ export class BotStore {
     this.assertWorkNotDeleting(work)
     if (beforeId !== undefined && (!Number.isSafeInteger(beforeId) || beforeId <= 0))
       throw new BotError("INVALID_INPUT", "时间线位置无效")
-    const rows = this.rows(`SELECT id,kind,actor,body,created_at AS createdAt,from_status AS fromStatus,
-      to_status AS toStatus FROM bot_work_events WHERE work_id=? AND id<? ORDER BY id DESC LIMIT 51`,
-      [workId, beforeId ?? Number.MAX_SAFE_INTEGER])
-    const items = rows.slice(0, 50).reverse() as unknown as BotBoardTimeline["items"]
-    const count = this.rows("SELECT count(*) AS n FROM bot_work_events WHERE work_id=? AND kind='comment'", [workId])
-    return { items, beforeId: rows.length > 50 ? items[0].id : null, commentCount: Number(count[0].n) }
+    // Check later comments across page boundaries so each delivery appears exactly once.
+    const rows = this.rows(`SELECT e.id,e.kind,e.actor,e.body,e.created_at AS createdAt,e.from_status AS fromStatus,
+      e.to_status AS toStatus,t.delivered_files_json FROM bot_work_events e
+      LEFT JOIN bot_tasks t ON e.kind='comment' AND e.actor='bot' AND t.id=e.source_task_id
+        AND t.work_id=e.work_id AND t.thread_id=? AND t.state='completed' AND t.delivered_files_json IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM bot_work_events newer WHERE newer.work_id=e.work_id
+          AND newer.kind='comment' AND newer.actor='bot' AND newer.source_task_id=e.source_task_id AND newer.id>e.id)
+      WHERE e.work_id=? AND e.id<? ORDER BY e.id DESC LIMIT 51`,
+      [work.threadId, workId, beforeId ?? Number.MAX_SAFE_INTEGER])
+    const items = rows.slice(0, 50).reverse().map(({ delivered_files_json, ...event }) => {
+      const attachments = !work.source && !work.featureSlug && delivered_files_json
+        ? this.boardDelivery(work, delivered_files_json) : undefined
+      return attachments?.length ? { ...event, attachments } : event
+    }) as unknown as BotBoardTimeline["items"]
+    const conclusion = work.resultConclusion?.detail ?? work.resultConclusion?.summary
+    const [count] = this.rows(`SELECT count(*) AS n,
+      count(*) FILTER (WHERE actor='bot' AND body=?) AS hasResultComment
+      FROM bot_work_events WHERE work_id=? AND kind='comment'`, [conclusion ?? null, workId])
+    return { items, beforeId: rows.length > 50 ? items[0].id : null, commentCount: Number(count.n),
+      ...(count.hasResultComment ? { hasResultComment: true } : {}) }
   }
 
   recordBoardComment(workId: string, actor: "user" | "bot", key: string, body: string, taskId?: string): void {
@@ -11859,6 +11893,10 @@ export class BotStore {
           const review = this.workResultReview(work.id)
           if (!review || review.executionTaskId !== publication.executionTaskId ||
               review.requestTaskId !== publication.requestTaskId || review.phase === "retired") return true
+          if (publication.attachments.length && !work.source && !work.featureSlug) {
+            const attachments = this.publishedBoardAttachments(work, publication)
+            if (attachments.length) this.saveBoardAttachments(publication.executionTaskId, attachments)
+          }
           const intent = review.boardOutcome
           const currentIntent = intent?.executionId === publication.executionTaskId ? intent.status : undefined
           const comment = review.boardComment
@@ -12263,6 +12301,7 @@ export class BotStore {
       work.source ||
       work.taskOriginKind === "manual" ||
       (task.boundBoardStatus === "in_review" && task.origin.kind === "user") ||
+      isBoardCommentTurn(task) ||
       work.boardStatus === "cancelled" ||
       this.workDeletionRecord(work.botId, work.id) ||
       (work.conversation && work.conversation.state !== "bound")
@@ -12707,8 +12746,6 @@ export class BotStore {
         throw new BotError("CONFLICT", "已结束的任务不能安排唤醒")
       const prior = scheduleId ? this.boardWakeupSchedule(workId, scheduleId, expectedVersion) : undefined
       if (prior?.taskWakeup?.createdBy === "bot") {
-        if (timing.frequency !== "once")
-          throw new BotError("INVALID_INPUT", "Bot 预约只能设置为单次检查")
         const saved = this.saveTaskWakeup(work, { ...timing, name: prior.name, message: prior.message }, prior.taskWakeup, prior)
         this.bumpWorkFollowupEpoch(work.id)
         return saved
@@ -12725,10 +12762,8 @@ export class BotStore {
       const work = this.getBoardWork(workId)
       this.assertWorkNotDeleting(work)
       const schedule = this.boardWakeupSchedule(workId, scheduleId, expectedVersion)
-      this.db.run("DELETE FROM bot_schedules WHERE id=?", [scheduleId])
-      this.cancelUnstartedScheduleTasks("schedule_id", scheduleId)
+      this.deleteTaskWakeup(scheduleId)
       if (schedule.taskWakeup?.createdBy === "bot") this.bumpWorkFollowupEpoch(work.id)
-      this.changed()
     })
   }
 
@@ -12736,37 +12771,47 @@ export class BotStore {
     this.db.run("UPDATE bot_work_items SET followup_epoch=followup_epoch+1 WHERE id=?", [workId])
   }
 
-  setBotWorkFollowup(task: BotTask, input: BotWorkFollowupInput, now = this.now()): BotSchedule {
+  private deleteTaskWakeup(scheduleId: string): void {
+    this.db.run("DELETE FROM bot_schedules WHERE id=?", [scheduleId])
+    this.cancelUnstartedScheduleTasks("schedule_id", scheduleId)
+    this.changed()
+  }
+
+  setBotWorkFollowup(task: BotTask, input: BotWorkFollowupInput & { cancel?: false }, now?: number): BotSchedule
+  setBotWorkFollowup(task: BotTask, input: BotWorkFollowupInput, now?: number): BotWorkFollowupResult
+  setBotWorkFollowup(task: BotTask, input: BotWorkFollowupInput, now = this.now()): BotWorkFollowupResult {
     const workId = task.workId
     if (!workId) throw new BotError("CONFLICT", "只能为当前任务预约跟进")
-    const { runAt, afterSeconds } = input
-    if ((runAt !== undefined) === (afterSeconds !== undefined))
-      throw new BotError("INVALID_INPUT", `请提供 runAt 或 afterSeconds 中的一个（${formatBotWorkFollowupClockHint(now)}）`)
-
-    let at = NaN
-    if (afterSeconds !== undefined) {
-      if (Number.isInteger(afterSeconds) && afterSeconds >= BOT_WORK_FOLLOWUP_MIN_SECONDS &&
-          afterSeconds <= BOT_WORK_FOLLOWUP_MAX_SECONDS)
-        at = now + afterSeconds * 1_000
-    } else if (runAt && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(runAt)) {
-      at = Date.parse(runAt)
-    }
-    if (!Number.isFinite(at) || at < now + BOT_WORK_FOLLOWUP_MIN_SECONDS * 1_000)
-      throw new BotError("INVALID_INPUT", `预约跟进时间至少需在 5 分钟之后（${formatBotWorkFollowupClockHint(now)}）`)
     return this.transaction(() => {
       const work = this.getBoardWork(workId)
       this.assertWorkNotDeleting(work)
-      if (work.botId !== task.botId || work.boardStatus !== "in_progress" || work.boardEpoch !== task.claimedBoardEpoch)
+      if (work.botId !== task.botId || work.boardEpoch !== task.claimedBoardEpoch)
         throw new BotError("CONFLICT", "任务状态已变化，无法预约跟进")
+      if (work.boardStatus === "in_review")
+        throw new BotError(
+          "CONFLICT",
+          '当前任务处于审核中。如果用户只是提问，请直接回复评论且不要预约跟进；如果用户明确要求继续执行或安排定时跟进，请先调用 bot_work_update(status="in_progress") 恢复进行中，再调用 bot_work_set_followup。'
+        )
+      if (work.boardStatus !== "in_progress")
+        throw new BotError("CONFLICT", "当前任务未处于进行中，无法预约跟进")
       if (work.followupEpoch !== task.claimedFollowupEpoch)
         throw new BotError("CONFLICT", "用户已调整或取消定时跟进，本轮不再覆盖")
+      const plan = parseBotWorkFollowup(input, now)
       const row = this.rows(`SELECT payload FROM bot_schedules WHERE work_id=?
         AND json_extract(payload,'$.taskWakeup.createdBy')='bot'
         AND json_extract(payload,'$.taskWakeup.kind')='bot_followup' LIMIT 1`, [work.id])[0]
       const prior = row ? JSON.parse(String(row.payload)) as BotSchedule : undefined
-      return this.saveTaskWakeup(work, {
-        name: "Bot 预约跟进", message: input.reason, frequency: "once", enabled: true, runAt: new Date(at).toISOString()
-      }, { createdBy: "bot", mode: "check_in", kind: "bot_followup", reason: input.reason }, prior, now)
+      if (!plan) {
+        if (prior) this.deleteTaskWakeup(prior.id)
+        return { cancelled: true, hadFollowup: Boolean(prior) }
+      }
+      return this.saveTaskWakeup(
+        work,
+        plan,
+        { createdBy: "bot", mode: "check_in", kind: "bot_followup", reason: plan.message },
+        prior,
+        now
+      )
     })
   }
 

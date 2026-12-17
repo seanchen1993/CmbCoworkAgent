@@ -9,7 +9,7 @@ import type {
 import type { BotStore, PendingWorkUpdate } from "./store"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
-import { isManualWorkSubmission } from "./work-result-settlement"
+import { isBoardCommentTurn, needsBoardResponse } from "./work-result-settlement"
 
 export interface BotWorkCompletionVerificationResult {
   verified: boolean
@@ -333,7 +333,7 @@ export class BotWorkBoardLifecycle {
   settle(
     task: BotTask, state: BotTaskState, now: number, report?: BotWorkOutcomeReport,
     options: { attachments?: BotBoardWorkItem["attachments"]; reviewPending?: boolean;
-      updateNote?: PendingWorkUpdate["updateNote"]; answer?: string
+      updateNote?: PendingWorkUpdate["updateNote"]; answer?: string; boardComment?: boolean
       error?: string | null; verification?: BotWorkCompletionVerificationResult; runtimePending?: boolean } = {}
   ): void {
     const work = this.workForSettlement(task)
@@ -359,17 +359,17 @@ export class BotWorkBoardLifecycle {
       return
     }
     if (state !== "completed") return
-    if (options.attachments?.length && work.taskOriginKind === "manual" && work.boardStatus === "in_progress" &&
-        !reviewPending && !task.mockSource && ["user", "schedule", "notification"].includes(task.origin.kind))
+    if (options.attachments?.length && !reviewPending && !task.mockSource && !work.featureSlug &&
+        (work.boardStatus === "in_progress" || work.boardStatus === "in_review") &&
+        ((work.taskOriginKind === "manual" && ["user", "schedule", "notification"].includes(task.origin.kind)) ||
+          (work.taskOriginKind === "chat" && isBoardCommentTurn(task))))
       this.store.saveBoardAttachments(task.id, options.attachments)
     if (!report) {
-      // Task Detail Q&A needs no tool. If a direct manual submission still
-      // lacks a report after the reminder, retain its answer without guessing a status.
-      const question = task.origin.kind === "user" && task.origin.boardComment && !task.legacyWorkUpdates &&
-        work.boardStatus === "in_review"
-      if ((question || isManualWorkSubmission(task, work)) && !reviewPending && !task.mockSource && !options.attachments?.length) {
-        const body = splitBotInlineReasoning(options.answer ?? "").body.trim()
-        if (body && !isBotRoutineSilent(body))
+      // Preserve the final answer without inferring a status or duplicating a posted comment.
+      if (!reviewPending && !options.boardComment && needsBoardResponse(task, work)) {
+        const answer = splitBotInlineReasoning(options.answer ?? "").body.trim()
+        const body = answer && !isBotRoutineSilent(answer) ? answer : options.attachments?.length ? "已交付文件" : ""
+        if (body)
           this.store.recordWorkUpdateNote(task, { key: "answer", body: body.length <= 30000 ? body :
             body.slice(0, 29970) + "\n\n…其余内容见完整对话。" }, false)
       }
@@ -394,7 +394,7 @@ export class BotWorkBoardLifecycle {
     const repeated = previous?.status === check.status && previous.waitingOn === check.waitingOn &&
       (check.status === "waiting_external" || previous.summary === check.summary)
     if (options.updateNote && report.status !== "complete_request" &&
-        (report.status !== "in_progress" || (check.status !== "unchanged" && !repeated)))
+        (options.attachments?.length || report.status !== "in_progress" || (check.status !== "unchanged" && !repeated)))
       this.store.recordWorkUpdateNote(task, options.updateNote, !!reviewPending)
     if (report.status === "blocked") {
       if (reviewPending) {

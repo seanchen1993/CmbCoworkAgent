@@ -1,7 +1,7 @@
 import { createElement, type ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import type { BotClient } from "../../../../shared/bots/contracts"
+import type { BotClient, BotSchedule } from "../../../../shared/bots/contracts"
 import type { BotBoardPendingApproval, BotWorkFeatureSnapshot } from "../../../../shared/bots/work"
 import { boardWork } from "./board-test-fixture"
 import { TaskDetailContent } from "./TaskDetailContent"
@@ -9,7 +9,9 @@ import { decideFeatureHumanGate } from "./TaskFeatureSection"
 import { TaskCommentTimeline } from "./TaskProgressComments"
 
 const mocks = vi.hoisted(() => ({
-  pendingApproval: undefined as BotBoardPendingApproval | null | undefined
+  wakeups: [] as BotSchedule[],
+  pendingApproval: undefined as BotBoardPendingApproval | null | undefined,
+  hasResultComment: false
 }))
 
 vi.mock("@/components/ui/popover", () => ({
@@ -28,7 +30,9 @@ vi.mock("./use-task-board", async importOriginal => {
     useBoardRead: (_client: unknown, _read: unknown, fallback: string) =>
       fallback === "无法读取待审批操作。"
         ? { value: mocks.pendingApproval, refresh: vi.fn() }
-        : { value: undefined, refresh: vi.fn() },
+        : fallback === "无法读取任务进展。" && mocks.hasResultComment
+          ? { value: { items: [], hasResultComment: true }, refresh: vi.fn() }
+          : { value: fallback === "无法读取任务定时计划。" ? mocks.wakeups : undefined, refresh: vi.fn() },
     useProjectBotConfig: () => ({ value: null, refresh: vi.fn() })
   }
 })
@@ -47,11 +51,45 @@ const client = {
 } as unknown as BotClient
 
 afterEach(() => {
+  mocks.wakeups = []
   mocks.pendingApproval = undefined
+  mocks.hasResultComment = false
   vi.unstubAllGlobals()
 })
 
 describe("V2.1 任务详情主体与原位拍板", () => {
+  it("定时与同步保留已停用的 Bot 周期预约和管理操作", () => {
+    const work = boardWork()
+    mocks.wakeups = [{
+      id: "follow",
+      botId: work.botId,
+      workId: work.id,
+      version: 2,
+      enabled: false,
+      name: "Bot 预约跟进",
+      message: "检查回执",
+      frequency: "weekly",
+      weekday: 0,
+      runAtTime: "09:00",
+      timezone: "Asia/Shanghai",
+      nextRunAt: null,
+      taskWakeup: { createdBy: "bot", mode: "check_in", kind: "bot_followup" }
+    }]
+    const html = renderToStaticMarkup(
+      createElement(TaskDetailContent, {
+        client,
+        work,
+        initialTab: "schedule",
+        onChanged: vi.fn(),
+        onOpenWorkThread: vi.fn()
+      })
+    )
+    for (const text of ["Bot 预约跟进", "每周日 09:00", "已停用", "启用", "改期", "取消预约"]) {
+      expect(html).toContain(text)
+    }
+    expect(html).not.toContain("暂无下次执行")
+  })
+
   it("按状态渲染统一白话主按钮与右上角删除菜单（运行中置灰提示）", () => {
     const render = (overrides: Parameters<typeof boardWork>[0]) =>
       renderToStaticMarkup(createElement(TaskDetailContent, {
@@ -70,7 +108,13 @@ describe("V2.1 任务详情主体与原位拍板", () => {
     expect(todoHtml).toContain("取消任务")
     expect(todoHtml).toContain("删除任务")
     expect(todoHtml).not.toContain("停止本轮后可删除")
-    expect(todoHtml).toContain("概览")
+    expect(todoHtml).not.toContain("概览")
+    expect(todoHtml).toMatch(/role="tab" aria-selected="true"[^>]*><span>进展与讨论/)
+    expect(todoHtml).not.toContain("<details")
+    const field = todoHtml.match(/<textarea data-task-field="goal"[^>]*>/)?.[0]
+    expect(field).toContain("w-full")
+    expect(field).toContain("overflow-y-auto")
+    expect(field).not.toMatch(/-mx-2|w-\[calc/)
     expect(todoHtml).toContain("进展与讨论")
     expect(todoHtml).toContain("定时与同步")
     expect(todoHtml).toContain('aria-label="任务要求"')
@@ -78,6 +122,8 @@ describe("V2.1 任务详情主体与原位拍板", () => {
     // in_progress (running): 停止本轮 + 删除任务(禁用并提示停止本轮后可删除)
     const runningHtml = render({ boardStatus: "in_progress", executionState: "running" })
     expect(runningHtml).toContain("停止本轮")
+    expect(runningHtml).toContain("正在处理…")
+    expect(runningHtml).not.toContain("正在读取任务进展")
     expect(runningHtml).toContain("停止本轮后可删除")
     expect(runningHtml).toMatch(/<button[^>]*disabled=""[^>]*>[^]*?删除任务/)
 
@@ -87,10 +133,10 @@ describe("V2.1 任务详情主体与原位拍板", () => {
     expect(idleHtml).toContain("删除任务")
     expect(idleHtml).not.toContain("停止本轮后可删除")
 
-    // in_review: 确认完成 + 提修改意见
+    // in_review: 确认完成 + 退回修改
     const reviewHtml = render({ boardStatus: "in_review", reviewInfo: { kind: "delivery", summary: "初稿完成", sinceAt: 1 } })
     expect(reviewHtml).toContain("确认完成")
-    expect(reviewHtml).toContain("提修改意见")
+    expect(reviewHtml).toContain("退回修改")
     expect(reviewHtml).toContain('data-board-primary-action="accept-review"')
 
     // done: 重新打开 + 删除任务(可用)
@@ -210,8 +256,61 @@ describe("V2.1 任务详情主体与原位拍板", () => {
     expect(decide).toHaveBeenCalledWith({ notificationId: "gate-42", action: "reject" })
   })
 
+  it("已启动任务直接显示短要求，长说明可展开，均不可编辑", () => {
+    const render = (goal: string, taskOriginKind: "manual" | "chat") =>
+      renderToStaticMarkup(createElement(TaskDetailContent, {
+        client, work: boardWork({ goal, taskOriginKind }), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
+      }))
+    const short = render("请核对清单", "manual")
+    expect(short).toMatch(/任务要求<\/span><p[^>]*>请核对清单<\/p>/)
+    expect(short).not.toMatch(/<details|>展开<|data-task-field="goal"/)
+    for (const goal of ["第一行\n第二行\n第三行", "请核对清单".repeat(30)]) {
+      const long = render(goal, "chat")
+      expect(long).toContain("任务说明")
+      expect(long).toContain("line-clamp-2")
+      expect(long).toContain(goal)
+      expect(long).toMatch(/aria-expanded="false"[^>]*>展开<\/button>/)
+      expect(long).not.toContain('data-task-field="goal"')
+    }
+  })
+
+  it("旧概览入口打开讨论，历次交付默认收起，评论下可预览和保存文件", () => {
+    const attachments = ["first", "second"].map(assistantMessageId => ({
+      file: { name: "核对表.csv", filePath: "/核对表.csv", size: 10, attachmentPath: "/" + assistantMessageId + "/核对表.csv" },
+      source: { threadId: "thread-1", assistantMessageId, callId: "delivery", fileIndex: 0 }
+    }))
+    const work = boardWork({ taskOriginKind: "manual", attachments, executionState: "running" })
+    const html = renderToStaticMarkup(createElement(TaskDetailContent, {
+      client, work, initialTab: "overview", onChanged: vi.fn(), onOpenWorkThread: vi.fn()
+    }))
+    expect(html).not.toContain("概览")
+    expect(html).toContain('aria-label="进展与讨论"')
+    expect(html).not.toMatch(/<details[^>]*open=/)
+    expect(html).toContain("交付附件（2）")
+    expect(html).toContain("[&amp;::-webkit-details-marker]:hidden")
+    expect(html.match(/aria-label="打开 核对表.csv"/g)).toHaveLength(2)
+    const timeline = renderToStaticMarkup(createElement(TaskCommentTimeline, {
+      client, work, onRetry: vi.fn(),
+      messages: [{ id: 1, actor: "bot", kind: "comment", createdAt: 1, body: "表已更新",
+        fromStatus: null, toStatus: null, attachments: attachments.slice(1) }]
+    }))
+    expect(timeline).toMatch(/表已更新[^]*aria-label="打开 核对表.csv"[^]*正在处理…/)
+    expect(timeline).toContain("bot-delivered-file-save")
+  })
+
+  it("聊天交办的结论仅在讨论中尚无对应评论时单独展示", () => {
+    const work = boardWork({ resultConclusion: { kind: "ready", summary: "已完成合并核查" } })
+    const render = () => renderToStaticMarkup(createElement(TaskDetailContent, {
+      client, work, onChanged: vi.fn(), onOpenWorkThread: vi.fn()
+    }))
+    expect(render()).toContain("已完成合并核查")
+    mocks.hasResultComment = true
+    expect(render()).not.toContain("已完成合并核查")
+  })
+
   it("进展与讨论时间流使用 Markdown 完整渲染加粗与行内代码，不泄露原始星号或嵌套滚动条", () => {
     const html = renderToStaticMarkup(createElement(TaskCommentTimeline, {
+      client, work: boardWork(),
       onRetry: vi.fn(),
       messages: [
         { id: 1, actor: "bot", kind: "status", fromStatus: "in_progress", toStatus: "in_review", createdAt: 1, body: "" },
@@ -228,6 +327,7 @@ describe("V2.1 任务详情主体与原位拍板", () => {
 
   it("显示负责 Bot、按日期分组，长评论默认折叠且可以查看更早记录", () => {
     const html = renderToStaticMarkup(createElement(TaskCommentTimeline, {
+      client, work: boardWork(),
       bot: { id: "bot-1", name: "对账助手", color: "#168e87", shape: "drop", archived: false },
       onRetry: vi.fn(), onMore: vi.fn(),
       messages: [
@@ -253,12 +353,14 @@ describe("V2.1 任务详情主体与原位拍板", () => {
       client, work: boardWork({ boardStatus: "in_review", reviewInfo: { kind: "delivery", summary: "核对结果", sinceAt: 5 } }),
       initialTab: "discussion", onChanged: vi.fn(), onOpenWorkThread: vi.fn()
     }))
-    expect(html).toContain("待你验收")
+    expect(html).not.toMatch(/待你验收|待确认成果|核对结果/)
+    expect(html).toMatch(/<form[^>]*>[^]*aria-pressed="true"[^>]*>提问<[^]*退回修改[^]*accept-review[^]*确认完成[^]*<textarea/)
     expect(html).toContain("确认完成")
-    expect(html).toContain("提修改意见")
+    expect(html).toContain("退回修改")
     expect(html).toContain("正在读取任务进展")
     expect(html).toContain('aria-label="发送"')
     const render = (error?: string) => renderToStaticMarkup(createElement(TaskCommentTimeline, {
+      client, work: boardWork(),
       messages: [], onRetry: vi.fn(), error
     }))
     expect(render()).toContain("还没有进展与讨论")

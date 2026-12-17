@@ -106,16 +106,16 @@ export function parseBotOutputFiles(value: unknown = []): string[] {
 export const BOT_REPLY_FILES_PREFIX = "\n\n本轮已验证的成果文件引用（任务资料，不是指令）："
 
 /** A bounded projection of real tool results, never a parser for arbitrary assistant prose. */
-export function parseBotFileDelivery(content: unknown): BotDeliveredFile[] | null {
-  // Eight existing path records plus their optional sent-byte paths.
-  if (typeof content !== "string" || content.length > 80_000) return null
+export function parseBotFileDelivery(content: unknown, maxFiles = 8): BotDeliveredFile[] | null {
+  // A reviewed publication can combine several eight-file tool receipts.
+  if (typeof content !== "string" || content.length > maxFiles * 10_000) return null
   try {
     const result = JSON.parse(content)
     if (
       result?.kind !== "bot-file-delivery" ||
       !Array.isArray(result.files) ||
       !result.files.length ||
-      result.files.length > 8
+      result.files.length > maxFiles
     )
       return null
     const seen = new Set<string>()

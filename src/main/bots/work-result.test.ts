@@ -664,6 +664,22 @@ describe("private work result settlement", () => {
     expect(f.store.getTask(f.task.id).state).toBe("completed")
   })
 
+  it("keeps a panel comment in an active review without creating another parent reply", () => {
+    const f = fixture()
+    beginVerifiedWork(f)
+    f.store.settle(f.task.id, "completed", null, "First version")
+    const follow = f.store.enqueue({
+      botId: f.bot.id, workId: f.work.id, requestId: "board-comment-follow", message: "Use the latest data"
+    }, { kind: "user", boardComment: true })
+    f.store.transition(follow.id, "running")
+    f.store.recordPreparedInput(follow.id, follow.message)
+    expect(f.store.armWorkResultReview(follow.id, "incarnation")).toBe(true)
+    f.store.settle(follow.id, "completed", null, "Updated version")
+    const review = privateReview(f.store)
+    expect(f.store.getWorkResultReview(review.id)).toMatchObject({ requestTaskId: f.task.id, executionTaskId: follow.id })
+    expect(notices(f.store).some(item => item.origin.kind === "work_result" && !item.origin.review)).toBe(false)
+  })
+
   it.each(["ready", "blocked"] as const)("does not reuse %s after a later unreviewed scheduled result", kind => {
     const f = fixture()
     beginVerifiedWork(f)

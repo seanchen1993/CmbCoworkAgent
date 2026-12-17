@@ -5,14 +5,17 @@ import type { BotResultDelivery, BotWorkSummary } from "../../shared/bots/work"
 import type { BotTask, BotTaskState } from "../../shared/bots/contracts"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 
-/** Only Task Detail starts and requested revisions have no separate
- * conversation to deliver to. Never apply this to chat, checks or old runs. */
-export function isManualWorkSubmission(task: BotTask, work: BotWorkSummary): boolean {
-  return !task.legacyWorkUpdates && !task.mockSource && task.origin.kind === "user" &&
-    !task.origin.groupReplySource && task.workId === work.id && !work.featureSlug &&
-    work.taskOriginKind === "manual" && work.completionPolicy === "review_required" &&
-    work.boardStatus === "in_progress" &&
-    (task.requestId === `work-start-${work.id}` || task.requestId.startsWith("board-reject-"))
+export function isBoardCommentTurn(task: BotTask): boolean {
+  return task.origin.kind === "user" && (task.origin.boardComment === true || task.requestId.startsWith("board-comment-"))
+}
+
+export function needsBoardResponse(task: BotTask, work: BotWorkSummary): boolean {
+  if (task.legacyWorkUpdates || task.mockSource || task.workId !== work.id || work.featureSlug ||
+      (work.boardStatus !== "in_progress" && work.boardStatus !== "in_review")) return false
+  if (task.origin.kind === "work") return work.completionPolicy !== "chat_continuous"
+  if (task.origin.kind !== "user" || task.origin.groupReplySource) return false
+  return isBoardCommentTurn(task) || (work.completionPolicy !== "chat_continuous" &&
+    (work.taskOriginKind === "manual" || task.requestId.startsWith("work-start-") || task.requestId.startsWith("board-reject-")))
 }
 
 export interface BotWorkResultAttachmentReference {

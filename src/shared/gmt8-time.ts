@@ -3,6 +3,22 @@ import type { BotScheduleInput } from "./bots/contracts"
 const MINUTE = 60_000
 const GMT8_OFFSET = 8 * 60 * MINUTE
 
+export const taskWakeupFrequencies: Record<BotScheduleInput["frequency"], string> = {
+  once: "单次",
+  daily: "每天",
+  weekdays: "工作日",
+  weekly: "每周",
+  interval: "间隔分钟"
+}
+export const weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+
+export function describeTaskWakeupTiming(schedule: BotScheduleInput): string {
+  if (schedule.frequency === "interval") return `每隔 ${schedule.intervalMinutes} 分钟`
+  if (schedule.frequency === "weekly") return `每${weekdays[schedule.weekday ?? 0]} ${schedule.runAtTime}`
+  if (schedule.frequency === "once") return taskWakeupFrequencies.once
+  return `${taskWakeupFrequencies[schedule.frequency]} ${schedule.runAtTime}`
+}
+
 export function formatGmt8Timestamp(date = new Date()): string {
   const gmt8Date = new Date(date.getTime() + GMT8_OFFSET)
   const pad = (value: number): string => String(value).padStart(2, "0")
