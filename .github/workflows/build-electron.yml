@@ -677,7 +677,7 @@ jobs:
     name: Build (macOS arm64)
     runs-on: macos-26
     env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     timeout-minutes: 45
     permissions:
       contents: write
@@ -716,10 +716,13 @@ jobs:
           npm --prefix apps/design-canvas ci --ignore-scripts --include=optional
           test "$(node -p "require('./package.json').build.electronVersion")" = "$(node -p "require('./node_modules/electron/package.json').version")"
 
-      - name: Verify macOS updater regressions
+      - name: Verify macOS runtime and updater regressions
         run: >-
           npx vitest run --maxWorkers=2
+          src/main/agent/ripgrep.test.ts
+          src/main/agent/local-sandbox-grep.test.ts
           src/main/updater/macos-app-update.test.ts
+          src/main/updater/macos-channel-selector.test.ts
           src/main/updater/channel-selector.test.ts
           src/main/updater/gray-release.test.ts
           src/main/updater/e2e-gray-release.test.ts

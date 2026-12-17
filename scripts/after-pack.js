@@ -2,6 +2,7 @@
 const fs = require("fs")
 const path = require("path")
 const { verifyDesignCanvasResources } = require("./design-canvas-manifest.cjs")
+const { verifyMacBundle, macPtyDirectories } = require("./verify-macos-bundle.cjs")
 
 module.exports = async function (context) {
   const platform = context?.electronPlatformName || process.platform
@@ -24,15 +25,12 @@ module.exports = async function (context) {
     const { Arch } = require("electron-builder")
     const arch = Arch[context.arch]
     const productName = context.packager.appInfo.productFilename
-    const resources = path.join(context.appOutDir, `${productName}.app`, "Contents", "Resources")
+    const appPath = path.join(context.appOutDir, `${productName}.app`)
+    const resources = path.join(appPath, "Contents", "Resources")
     const ptyRoot = path.join(resources, "app.asar.unpacked", "node_modules", "node-pty")
     // Match node-pty's native module lookup order. The helper must be next to
     // the module actually loaded, rather than merely existing elsewhere.
-    const nativeDirectories = [
-      path.join(ptyRoot, "build", "Release"),
-      path.join(ptyRoot, "build", "Debug"),
-      path.join(ptyRoot, "prebuilds", `darwin-${arch}`)
-    ]
+    const nativeDirectories = macPtyDirectories(resources, arch)
     const selected = nativeDirectories.find((directory) =>
       fs.existsSync(path.join(directory, "pty.node"))
     )
@@ -48,6 +46,7 @@ module.exports = async function (context) {
       if (fs.existsSync(helper)) fs.chmodSync(helper, 0o755)
     }
     fs.chmodSync(path.join(resources, "bin", "darwin", "rg"), 0o755)
+    verifyMacBundle(appPath)
     return
   }
   try {

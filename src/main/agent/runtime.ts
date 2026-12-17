@@ -125,6 +125,7 @@ import {
   readOnlyShellExecutionContext,
   type SkillHookContextProvider
 } from "./local-sandbox"
+import { ensureBundledMacRipgrepOnPath } from "./ripgrep"
 import { foregroundCommandCall, foregroundCommandEvidence } from "./foreground-command-evidence"
 import { taskCommitCall, withTaskCommitCall } from "./task-commit-call"
 import { createFileObserver } from "../services/turn-file-client"
@@ -5830,14 +5831,17 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   }
   const rgDir = join(resourceBase, "bin", process.platform)
   const rgBin = join(rgDir, process.platform === "win32" ? "rg.exe" : "rg")
-  const rgExists = await pathExists(rgBin)
-  // Mutate process.env.PATH so deepagents' internal ripgrepSearch
-  // (spawns "rg" without custom env, inherits process.env) can find it.
-  const paths = (process.env.PATH ?? "").split(delimiter)
-  if (rgExists && !paths.includes(rgDir)) {
-    process.env.PATH = `${rgDir}${delimiter}${process.env.PATH ?? ""}`
+  // deepagents spawns "rg" with the inherited PATH. On macOS an executable
+  // may exist but fail to load on this OS or without its native libraries.
+  const rgAvailable =
+    process.platform === "darwin"
+      ? await ensureBundledMacRipgrepOnPath(rgBin)
+      : await pathExists(rgBin)
+  if (process.platform !== "darwin" && rgAvailable) {
+    const paths = (process.env.PATH ?? "").split(delimiter)
+    if (!paths.includes(rgDir)) process.env.PATH = `${rgDir}${delimiter}${process.env.PATH ?? ""}`
   }
-  console.log(`[Runtime] ripgrep bin: ${rgBin}, exists: ${rgExists}, platform: ${process.platform}`)
+  console.log(`[Runtime] ripgrep bin: ${rgBin}, available: ${rgAvailable}, platform: ${process.platform}`)
 
   // Codex Windows sandbox (unelevated): reuse rgDir which already points to resources/bin/win32
   const codexExePath = join(rgDir, "codex.exe")
