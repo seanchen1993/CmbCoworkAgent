@@ -13,10 +13,11 @@ import { applyHtmlSourceEdits, htmlElements } from "../../../shared/design-html-
 import { readCapturedFrames } from "./captured-frame-source"
 import { assertDesignPackagePath, resolveDesignArtifactLayout } from "./design-package"
 import { auditPackageDependencies, collectDesignEntryDependencies } from "./package-dependencies"
+import { MAX_PACKAGE_TOTAL_BYTES } from "./streaming-zip"
 import { indexDesignDocument } from "./document-index"
 import {
-  compareRequirementDocuments, createRequirementDiffBudget, indexRequirementCanvas, indexRequirementHtml,
-  REQUIREMENT_DESIGN_LIMITS, RequirementDiffLimit, summarizeRequirementInlineResources,
+  assertRequirementInputSize, compareRequirementDocuments, createRequirementDiffBudget, indexRequirementCanvas, indexRequirementHtml,
+  REQUIREMENT_DESIGN_LIMITS, RequirementDiffLimit, requirementDiffTimeout, summarizeRequirementInlineResources,
   summarizeRequirementScript, type DesignRequirementChange, type HtmlRequirementInput
 } from "./requirement-diff"
 import { designSourceDigest, readRequirementBaseline, writeDesignSourceBundle, type DesignSnapshotFile } from "./requirement-baseline"
@@ -159,17 +160,20 @@ type CanvasComparisonInput = {
 export type RequirementComparisonInput = HtmlComparisonInput | CanvasComparisonInput
 
 export async function computeRequirementComparison(input: RequirementComparisonInput, signal?: AbortSignal) {
+  // Start both clocks before any reads. Each snapshot gets its own input
+  // limits, while the current budget also guards the entire comparison.
   const budget = createRequirementDiffBudget(signal)
+  const baselineBudget = createRequirementDiffBudget(signal)
   if (input.kind === "canvas") {
     const baseline = input.baseline === "empty" ? { nodes: [], contentHash: designSourceDigest("[]") } :
-      input.baseline && indexRequirementCanvas(input.baseline, budget)
+      input.baseline && indexRequirementCanvas(input.baseline, baselineBudget)
     const current = indexRequirementCanvas(input.current, budget)
     return { kind: "canvas" as const, snapshotHash: current.contentHash, baselineHash: baseline?.contentHash,
       nodeCount: current.nodes.length, changes: baseline ? compareRequirementDocuments(baseline, current, budget) : [] }
   }
   const { current, baseline, variationId } = input
-  const originalGraph = baseline && await readRequirementHtmlGraph(baseline.html, baseline.root, baseline.entryPath, variationId, budget)
-  const original = originalGraph && indexRequirementHtml(originalGraph.input, budget)
+  const originalGraph = baseline && await readRequirementHtmlGraph(baseline.html, baseline.root, baseline.entryPath, variationId, baselineBudget)
+  const original = originalGraph && indexRequirementHtml(originalGraph.input, baselineBudget)
   const graph = await readRequirementHtmlGraph(current.html, current.root, current.entryPath, variationId, budget)
   const indexed = indexRequirementHtml(graph.input, budget)
   return { kind: "html" as const, snapshotHash: indexed.contentHash, baselineHash: original?.contentHash, graph,
@@ -208,7 +212,12 @@ export async function readRequirementHtmlGraph(
   html: string, root: string, entry: string, variant: "a" | "b" | null,
   budget = createRequirementDiffBudget()
 ): Promise<HtmlGraph> {
-  budget.check(0, Buffer.byteLength(html))
+  budget.check()
+  // Bound the files read from disk separately from the data retained for
+  // comparison. Images, fonts and scripts only contribute summaries to it.
+  let sourceBytes = Buffer.byteLength(html)
+  let packageBytes = sourceBytes
+  assertRequirementInputSize(sourceBytes)
   const captured = readCapturedFrames(html, path.join(root, entry))
   const frames = new Map([...captured.byId].map(([id, frame]) => [id, frame.html]))
   const frameReferences = new Map<string, string>()
@@ -236,9 +245,12 @@ export async function readRequirementHtmlGraph(
 
     // Reuse the editor's CSS index for safe local stylesheet resolution. Resource
     // traversal below also covers CSS imports and files above its preview limit.
-    const index = indexDesignDocument(source, path.join(root, file), root)
-    for (const cssFile of Object.keys(index.externalFiles)) files.add(path.relative(root, cssFile).split(path.sep).join("/"))
+    if (/<link\b|@import/i.test(source)) {
+      const index = indexDesignDocument(source, path.join(root, file), root)
+      for (const cssFile of Object.keys(index.externalFiles)) files.add(path.relative(root, cssFile).split(path.sep).join("/"))
+    }
 
+    if (!/<iframe\b/i.test(source)) return
     for (const node of htmlElements(parse(source))) {
       budget.check()
       if (node.tagName !== "iframe") continue
@@ -274,16 +286,23 @@ export async function readRequirementHtmlGraph(
     budget.check()
     if (file === entry) continue
     const bytes = await readExact(root, file, REQUIREMENT_DESIGN_LIMITS.inputBytes)
-    hashes.set(file, designSourceDigest(bytes))
+    packageBytes += bytes.length
+    if (packageBytes > MAX_PACKAGE_TOTAL_BYTES)
+      throw new RequirementDiffLimit(`设计页面和资源合计超过 ${MAX_PACKAGE_TOTAL_BYTES / 1024 / 1024} MiB`)
+    const hash = designSourceDigest(bytes)
+    hashes.set(file, hash)
+    if (framePaths.has(file) || /\.css$/i.test(file)) {
+      sourceBytes += bytes.length
+      assertRequirementInputSize(sourceBytes)
+    }
     if (framePaths.has(file)) {
       if (frames.get(framePaths.get(file)!) !== bytes.toString("utf8"))
         throw new RequirementDesignSourceError("STALE_SNAPSHOT", "嵌入页面已变化")
       continue
     }
-    budget.check(1, /\.css$/i.test(file) ? 0 : bytes.length)
     if (/\.css$/i.test(file)) styles.set(file, bytes.toString("utf8"))
     else assets.set(file, /\.(?:js|mjs|cjs|jsx)$/i.test(file)
-      ? JSON.stringify(summarizeRequirementScript(bytes.toString("utf8"))) : designSourceDigest(bytes))
+      ? JSON.stringify(summarizeRequirementScript(bytes.toString("utf8"))) : hash)
   }
   return { input: { html, variant, frames, frameReferences, styleSheets: styles, assets }, files: [...files].sort(),
     diagnostics: [...diagnostics], hashes }
@@ -346,15 +365,29 @@ export function createRequirementDesignReader(deps: Dependencies) {
       snapshot.state.canvas?.revision, snapshot.state.requirementOrigin])
   }
 
-  async function read(selector: DesignPageSelector, options: { snapshotToken?: string; signal?: AbortSignal; previewOnly?: boolean } = {}): Promise<ReadRequirementDesignPage> {
+  type ReadOptions = { snapshotToken?: string; signal?: AbortSignal; previewOnly?: boolean }
+
+  async function read(selector: DesignPageSelector, options: ReadOptions = {}): Promise<ReadRequirementDesignPage> {
+    const timeout = AbortSignal.timeout(REQUIREMENT_DESIGN_LIMITS.timeMs)
+    const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout
+    try {
+      return await readSnapshot(selector, options, signal)
+    } catch (error) {
+      // A timeout while verifying the import is not a missing baseline.
+      if (timeout.aborted && signal.reason === timeout.reason) throw requirementDiffTimeout()
+      signal.throwIfAborted()
+      throw error
+    }
+  }
+
+  async function readSnapshot(selector: DesignPageSelector, options: ReadOptions, signal: AbortSignal): Promise<ReadRequirementDesignPage> {
+    signal.throwIfAborted()
     validateDesignPageSelector(selector)
     const snapshot = readSession(selector.sessionId)
     const expectedVersion = version(snapshot)
     const origin: DesignRequirementOrigin | undefined = classifyRequirementOrigin(snapshot) ?? (options.previewOnly
       ? { kind: "html", generationScope: "delta" } : undefined)
     if (!origin) throw new RequirementDesignSourceError("ORIGIN_AMBIGUOUS", "旧设计会话的原始导入方式无法确认")
-    const timeout = AbortSignal.timeout(REQUIREMENT_DESIGN_LIMITS.timeMs)
-    const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout
     const compare = deps.compare ?? computeRequirementComparison
     const { state } = snapshot
     const pageKey = requirementDesignPageKey(selector)
