@@ -1,19 +1,5 @@
-export type DashboardExcelCell =
-  | string
-  | number
-  | {
-      value: string | number
-      formula?: string
-      hyperlink?: string
-      numberFormat?: string
-    }
-export interface DashboardExcelSheet {
-  name: string
-  header: string[]
-  rows: DashboardExcelCell[][]
-  summaryRows?: DashboardExcelCell[][]
-  autoFilter?: boolean
-}
+import type { DashboardExcelSheet } from "../../shared/dashboard-excel"
+export type { DashboardExcelSheet, DashboardExcelCell } from "../../shared/dashboard-excel"
 export function excelColumn(index: number): string {
   let name = ""
   for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26))
@@ -35,7 +21,7 @@ export async function buildDashboardExcelBuffer(sheets: DashboardExcelSheet[]): 
     const summary = sheet.summaryRows ?? []
     const data = [...summary, ...(summary.length ? [[]] : []), sheet.header, ...sheet.rows]
     const rows = data.map((row) =>
-      row.map((cell): string | number | import("xlsx").CellObject => {
+      row.map((cell): string | number | import("xlsx").CellObject | undefined => {
         if (typeof cell !== "object") return cell
         return {
           t: typeof cell.value === "number" ? "n" : "s",

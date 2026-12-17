@@ -191,6 +191,9 @@ import {
   demoKnowledgePeople,
   demoOverviewGroups
 } from "./dashboard-knowledge-demo"
+import { assembleAwardReport } from "./dashboard-awards-details"
+import { fetchAwardDetails } from "./dashboard-awards-query"
+import { makeAwardPreview } from "./dashboard-awards-preview"
 import { fetchKnowledgeUserDetailList } from "./dashboard-knowledge-user-details"
 import {
   fetchKnowledgeFileReaders,
@@ -388,6 +391,7 @@ import {
 } from "./dashboard-feature-delivery"
 import { makeMockFeatureDeliveryFacts } from "./feature-delivery-mock-data"
 import {
+  fetchPersonalEfficiencyProjectContext,
   fetchProjectMetricTelemetryScope,
   fetchProjectMetricOverview,
   fetchProjectMetricIndicatorExport,
@@ -7439,6 +7443,91 @@ async function fetchSkillDetail(
   }
 }
 
+async function fetchAwardsReport(range: TimeRange, names: string[], selectedRooms: string[]) {
+  const access = requireDashboardAwardsAccess()
+  const length = Date.parse(range.to) - Date.parse(range.from)
+  if (!Number.isFinite(length) || length < 0 || length > 366 * 86400000)
+    throw new Error("请选择有效的评奖日期")
+  let rooms = normalizeUpperOrgLv1List(selectedRooms)
+  if (!isDashboardProjectModeAdmin(access)) {
+    if (!access.upperOrgLv1 || (rooms.length && !rooms.includes(access.upperOrgLv1)))
+      throw new Error("无该室项目明细查看权限")
+    rooms = [access.upperOrgLv1]
+  }
+  const opts = { upperOrgLv1: rooms }
+  if (import.meta.env.DEV)
+    return makeAwardPreview(
+      range,
+      rooms,
+      makeMockAwardSkillContributions(names),
+      makeMockAwardUserApplications(),
+      makeMockAwardTeamBenchmark()
+    )
+  const scope: Record<string, unknown>[] = []
+  appendOptionalFilter(scope, buildDashboardOrgFilter(opts))
+  const warnings: string[] = []
+  const [skills, users] = await Promise.all([
+    fetchAwardSkillContributions(range, names, scope),
+    fetchAwardUserApplications(range, scope)
+  ])
+  const [teams, details] = await Promise.all([
+    fetchAwardTeamBenchmark(range, scope),
+    fetchAwardDetails(
+      (index, body) => esQuery(getEsIndex(index), body),
+      range,
+      scope,
+      buildProjectModeCodeAggs(null, range),
+      botOverviewFilters(range, "custom", opts)
+    )
+  ])
+  const [facts, knowledge] = await Promise.all([
+    fetchPersonalEfficiencyProjectContext(
+      { range, upperOrgLv1: rooms, factRefreshKey: Date.now() },
+      projectMetricDependencies(access)
+    ),
+    fetchKnowledgeUserDetails(opts)
+  ])
+  if (knowledge.unavailableReason) warnings.push("当前室范围无可用知识沉淀数据，相关列留空。")
+  if (!access.unrestricted) warnings.push("Bot 数据限当前账号的可访问范围。")
+  const lean = facts.projects.map(
+    ({
+      prjCode,
+      prjName,
+      roomName,
+      groupName,
+      developmentMode,
+      notAdjustFuns,
+      bugNum,
+      createDate,
+      firstStStartDate,
+      testLeadDays
+    }) => ({
+      prjCode,
+      prjName,
+      roomName,
+      groupName,
+      developmentMode,
+      notAdjustFuns,
+      bugNum,
+      createDate,
+      firstStStartDate,
+      testLeadDays,
+      creatorIds: []
+    })
+  )
+  return assembleAwardReport({
+    ...details,
+    range,
+    skills,
+    users,
+    teams,
+    lean,
+    knowledge: knowledge.items,
+    botRoom: access.unrestricted ? undefined : access.upperOrgLv1,
+    warnings
+  })
+}
+
 async function fetchAwardComposite(
   index: "trace" | "event",
   body: Record<string, unknown>,
@@ -7460,14 +7549,15 @@ const AWARD_COMPOSITE_PAGE_SIZE = 500
  */
 async function fetchAwardSkillContributions(
   range: TimeRange,
-  skillNames: string[]
+  skillNames: string[],
+  scope: Record<string, unknown>[] = []
 ): Promise<DashboardAwardSkillContribution[]> {
   requireDashboardAwardsAccess()
   const entries = groupAwardSkillCandidates(skillNames)
   const { codeGenFilters, codeAdoptFilters, perBucketAggs } = buildProjectModeCodeAggs(
     null,
     range,
-    []
+    scope
   )
   const batches = await mapAwardBatches(entries, AWARD_QUERY_BATCH_SIZE, async (batch) => {
     const traceFilters = Object.fromEntries(
@@ -7488,7 +7578,7 @@ async function fetchAwardSkillContributions(
     const [traceRaw, eventRaw] = await Promise.all([
       esQuery(getEsIndex("trace"), {
         size: 0,
-        query: { bool: { filter: [timeRangeFilter("startedAt", range)] } },
+        query: { bool: { filter: [timeRangeFilter("startedAt", range), ...scope] } },
         aggs: {
           by_skill: {
             filters: { filters: traceFilters },
@@ -7544,7 +7634,8 @@ async function fetchAwardSkillContributions(
  * 分页读取全部用户，code 入库按 ystId join；技能种类按基础名去重。
  */
 async function fetchAwardUserApplications(
-  range: TimeRange
+  range: TimeRange,
+  scope: Record<string, unknown>[] = []
 ): Promise<DashboardAwardUserApplication[]> {
   requireDashboardAwardsAccess()
 
@@ -7554,6 +7645,7 @@ async function fetchAwardUserApplications(
       bool: {
         filter: [
           timeRangeFilter("startedAt", range),
+          ...scope,
           { exists: { field: "ystId" } },
           { bool: { must_not: { term: { ystId: "" } } } }
         ]
@@ -7587,7 +7679,7 @@ async function fetchAwardUserApplications(
   const { codeGenFilters, codeAdoptFilters, perBucketAggs } = buildProjectModeCodeAggs(
     null,
     range,
-    []
+    scope
   )
   const eventBody = {
     size: 0,
@@ -7603,7 +7695,16 @@ async function fetchAwardUserApplications(
           size: AWARD_COMPOSITE_PAGE_SIZE,
           sources: [{ user: { terms: { field: "ystId" } } }]
         },
-        aggs: perBucketAggs
+        aggs: {
+          ...perBucketAggs,
+          latest_user_info: {
+            top_hits: {
+              size: 1,
+              sort: [{ eventTime: "desc" }],
+              _source: ["sapId", "ystId", "userName", "orgName", "upperOrgLv0", "upperOrgLv1"]
+            }
+          }
+        }
       }
     }
   }
@@ -7635,6 +7736,13 @@ async function fetchAwardUserApplications(
     if (yst) codeByYst.set(yst, normalizeCodeStatsFromContainer(bucket))
   }
 
+  // A code event may be reported without a trace. Include its owner exactly once.
+  const traceUsers = new Set(traceList.map((row) => asString(asRecord(row.key).user)))
+  for (const row of eventList) {
+    const id = asString(asRecord(row.key).user)
+    if (id && !traceUsers.has(id))
+      traceList.push({ key: row.key, doc_count: 0, latest_user_info: row.latest_user_info })
+  }
   return traceList
     .map((b): DashboardAwardUserApplication | null => {
       const bucket = asRecord(b)
@@ -7710,19 +7818,24 @@ function teamOrgKey(shi: string, group?: string): string {
  * 「使用超过人均次数的人数」在服务端用各用户桶就地算出；贡献技能数/覆盖室数为市场口径，前端补。
  */
 async function fetchAwardTeamBenchmark(
-  range: TimeRange
+  range: TimeRange,
+  scope: Record<string, unknown>[] = []
 ): Promise<DashboardAwardTeamBenchmarkRow[]> {
   requireDashboardAwardsAccess()
 
   const traceQuery = {
     bool: {
-      filter: [timeRangeFilter("startedAt", range), buildNonEmptyOrgLevelFilter("upperOrgLv1")]
+      filter: [
+        timeRangeFilter("startedAt", range),
+        buildNonEmptyOrgLevelFilter("upperOrgLv1"),
+        ...scope
+      ]
     }
   }
   const { codeGenFilters, codeAdoptFilters, perBucketAggs } = buildProjectModeCodeAggs(
     null,
     range,
-    []
+    scope
   )
   const eventQuery = {
     bool: {
@@ -7817,6 +7930,15 @@ async function fetchAwardTeamBenchmark(
       totalPerCapitaUsage,
       codeStats: codeByOrg.get(owner) ?? null
     }
+  }
+  // Preserve organizations with code activity but no trace in the selected period.
+  for (const [rows, events] of [
+    [rooms, eventRooms],
+    [groups, eventGroups]
+  ]) {
+    const seen = new Set(rows.map((row) => ownerKey(asRecord(row.key))))
+    for (const e of events)
+      if (!seen.has(ownerKey(asRecord(e.key)))) rows.push({ key: e.key, doc_count: 0 })
   }
   const childrenByShi = new Map<string, DashboardAwardTeamBenchmarkRow[]>()
   for (const bucket of groups) {
@@ -16589,6 +16711,20 @@ async function runDashboardHandlerInProjectScope<T>(
     ) {
       requireDashboardProjectAnalysisAgentAccess()
     }
+    if (channel === "dashboard:awardsReport" || channel === "dashboard:awardsTeamSkillCoverage") {
+      requireDashboardAwardsAccess()
+      if (import.meta.env.DEV) return operation()
+      // Exclude by project ID even when the creator and the person using it belong to different rooms.
+      return await withProjectModeTestExclusion(
+        {
+          eventIndex: getEsIndex("event"),
+          traceIndex: getEsIndex("trace"),
+          accessFilters: [],
+          query: esQuery
+        },
+        operation
+      )
+    }
     if (import.meta.env.DEV || !excludesTestProjects(channel, args)) return operation()
     const access = requireDashboardProjectModeAccess()
     const scope = testProjectLookupScope(channel, args)
@@ -18289,47 +18425,12 @@ export function registerDashboardHandlers(
 
   registerLatestDashboardHandler(
     _ipcMain,
-    "dashboard:awardsSkillContributions",
-    async (_, range: TimeRange, skillNames: string[]) => {
-      if (import.meta.env.DEV) {
-        return { success: true, data: makeMockAwardSkillContributions(skillNames) }
-      }
+    "dashboard:awardsReport",
+    async (_, range: TimeRange, skillNames: string[], rooms: string[]) => {
       try {
-        return { success: true, data: await fetchAwardSkillContributions(range, skillNames) }
+        return { success: true, data: await fetchAwardsReport(range, skillNames, rooms) }
       } catch (e) {
-        logDashboardRequestError("awardsSkillContributions", e)
-        return { success: false, error: e instanceof Error ? e.message : String(e) }
-      }
-    }
-  )
-
-  registerLatestDashboardHandler(
-    _ipcMain,
-    "dashboard:awardsUserApplications",
-    async (_, range: TimeRange) => {
-      if (import.meta.env.DEV) {
-        return { success: true, data: makeMockAwardUserApplications() }
-      }
-      try {
-        return { success: true, data: await fetchAwardUserApplications(range) }
-      } catch (e) {
-        logDashboardRequestError("awardsUserApplications", e)
-        return { success: false, error: e instanceof Error ? e.message : String(e) }
-      }
-    }
-  )
-
-  registerLatestDashboardHandler(
-    _ipcMain,
-    "dashboard:awardsTeamBenchmark",
-    async (_, range: TimeRange) => {
-      if (import.meta.env.DEV) {
-        return { success: true, data: makeMockAwardTeamBenchmark() }
-      }
-      try {
-        return { success: true, data: await fetchAwardTeamBenchmark(range) }
-      } catch (e) {
-        logDashboardRequestError("awardsTeamBenchmark", e)
+        logDashboardRequestError("awardsReport", e)
         return { success: false, error: e instanceof Error ? e.message : String(e) }
       }
     }
@@ -18698,12 +18799,7 @@ export function registerDashboardHandlers(
     "dashboard:exportExcel",
     async (
       _,
-      sheets: Array<{
-        name: string
-        header: string[]
-        rows: (string | number)[][]
-        summaryRows?: (string | number)[][]
-      }>,
+      sheets: DashboardExcelSheet[],
       options?: { fileName?: string }
     ) => {
       try {

@@ -2962,18 +2962,15 @@ interface CustomAPI {
     markCommitPushed: CommitPushAdminApi["markCommitPushed"]
     isAwardsAdmin: () => Promise<boolean>
     isSkillEvalAllowed: () => Promise<boolean>
-    awardsSkillContributions: (
-      range: { from: string; to: string },
-      skillNames: string[]
-    ) => Promise<{ success: boolean; data?: unknown; error?: string }>
-    awardsUserApplications: (range: {
-      from: string
-      to: string
-    }) => Promise<{ success: boolean; data?: unknown; error?: string }>
-    awardsTeamBenchmark: (range: {
-      from: string
-      to: string
-    }) => Promise<{ success: boolean; data?: unknown; error?: string }>
+    awardsReport: (
+      range: import("../shared/dashboard-awards").AwardRange,
+      skillNames: string[],
+      rooms: string[]
+    ) => Promise<{
+      success: boolean
+      data?: import("../shared/dashboard-awards").AwardReport
+      error?: string
+    }>
     awardsTeamSkillCoverage: (
       range: { from: string; to: string },
       groups: Array<{ shi: string; skillNames: string[] }>
@@ -3413,12 +3410,7 @@ interface CustomAPI {
       traces: DashboardTraceDetail[]
     }) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
     exportExcel: (
-      sheets: Array<{
-        name: string
-        header: string[]
-        rows: (string | number)[][]
-        summaryRows?: (string | number)[][]
-      }>,
+      sheets: import("../shared/dashboard-excel").DashboardExcelSheet[],
       options?: { fileName?: string }
     ) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
   }

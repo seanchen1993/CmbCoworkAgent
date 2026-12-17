@@ -33,6 +33,19 @@ export function buildAwardSkillMatchFilter(
   return buildSkillUsageMatchFilter(candidate.bases, fields)
 }
 
+/** Project / feature counts must use the same bare-name or lowercase -v prefix
+ * as the call buckets, including build suffixes not understood by semver. */
+export function awardUsageKeys(identifier: string, candidates: ReadonlySet<string>): string[] {
+  const matches: string[] = []
+  const literal = identifier.toLowerCase()
+  if (candidates.has(literal)) matches.push(literal)
+  for (let i = identifier.indexOf("-v"); i >= 0; i = identifier.indexOf("-v", i + 2)) {
+    const base = identifier.slice(0, i).toLowerCase()
+    if (candidates.has(base)) matches.push(base)
+  }
+  return matches
+}
+
 /** At most two batches run at once. A failure rejects the entire result. */
 export async function mapAwardBatches<T, R>(
   items: T[],
