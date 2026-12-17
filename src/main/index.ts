@@ -372,7 +372,7 @@ import { closeSkillPluginCatalogWorker } from "./skill-plugin-catalog/client"
 import { registerMcpHandlers } from "./ipc/mcp"
 import { registerScheduledTaskHandlers } from "./ipc/scheduled-tasks"
 import { registerBotHandlers } from "./ipc/bots"
-import { shouldRestoreLocalBotHost, hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
+import { hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
 import { registerHeartbeatHandlers } from "./ipc/heartbeat"
 import { registerMemoryHandlers } from "./ipc/memory"
 import { closeMemoryCatalogWorker } from "./memory-catalog/client"
@@ -1257,8 +1257,7 @@ if (browserNativeMessagingHostLaunch) {
       trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
     registerWorkflowHandlers(ipcMain, canReadThreadHistory)
     const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities, canReadThreadHistory, getChatWindow)
-    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow,
-      await shouldRestoreLocalBotHost())
+    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
     registerThreadSearchHandlers(ipcMain)
     registerTurnFileHandlers(
       ipcMain,

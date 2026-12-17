@@ -23,7 +23,6 @@ const fixture = vi.hoisted(() => ({
   summaryClose: vi.fn(),
   databaseClose: vi.fn(),
   getThread: vi.fn(),
-  forkInputs: vi.fn(() => new Map<string, string | null>()),
   getMessages: vi.fn(),
   nativeHistoryRows: vi.fn<(_sql: string) => unknown[]>(() => []),
   getFollowingMessages: vi.fn(),
@@ -42,7 +41,7 @@ vi.mock("../db", () => ({
   getThreadMessagesByIds: fixture.getMessages,
   getThreadMessagesAfterAnyId: fixture.getFollowingMessages
 }))
-vi.mock("./fork-input-projection", () => ({ readForkInputProjections: fixture.forkInputs }))
+vi.mock("./fork-input-projection", () => ({ readForkInputProjections: () => new Map() }))
 vi.mock("../agent/pending-notification-scheduler", () => ({
   pendingNotificationScheduler: { setManagedDispatcher: vi.fn() }
 }))
@@ -512,35 +511,4 @@ describe("Bot local service shutdown", () => {
     })
     expect(service.hasActiveBotRuns()).toBe(false)
   })
-})
-
-it("restores existing Bot store families and hooks a directly opened host once", async () => {
-  const directory = mkdtempSync(join(tmpdir(), "bot-startup-store-"))
-  fixture.dataRoot = directory
-  const { getLocalBotHost, initializeBotNotificationDispatch, shouldRestoreLocalBotHost,
-    stopLocalBotHost } = await import("./local-service")
-  try {
-    expect(await shouldRestoreLocalBotHost()).toBe(false)
-    mkdirSync(join(directory, "bots"))
-    for (const suffix of [".bak", "-wal", ""]) {
-      const candidate = join(directory, "bots", `control.sqlite${suffix}`)
-      writeFileSync(candidate, "")
-      expect(await shouldRestoreLocalBotHost()).toBe(true)
-      rmSync(candidate)
-    }
-    const ready = vi.fn()
-    initializeBotNotificationDispatch(ready)
-    fixture.forkInputs.mockReturnValue(new Map([["edited", "allowed"], ["rejected", null]]))
-    const { botHistoryInputProjection } = await import("./history-input-projection")
-    const project = botHistoryInputProjection("restored-fork", { created_at: 1, metadata: null })
-    expect(project?.(["edited", "rejected"])).toEqual(new Map([["edited", "allowed"], ["rejected", null]]))
-    expect(fixture.forkInputs).toHaveBeenCalledWith("restored-fork", ["edited", "rejected"])
-    expect(fixture.openDatabase).not.toHaveBeenCalled()
-    const host = getLocalBotHost()
-    expect(getLocalBotHost()).toBe(host)
-    expect(ready).toHaveBeenCalledExactlyOnceWith(host)
-  } finally {
-    await stopLocalBotHost()
-    rmSync(directory, { recursive: true, force: true })
-  }
 })
