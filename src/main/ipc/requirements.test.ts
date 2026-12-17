@@ -98,14 +98,16 @@ describe("requirement domain index", () => {
     const domain = { id: "DP202212210012", type: "DIGITAL_PRODUCT", name: "市场W+" }
     const created = (await create(null, {
       systemId: domain.id,
-      domainSelection: { domain, epicRequirementCode: "E2604-0058" },
+      domainSelection: { domain, epicRequirementCode: "E2604-0058", epicRequirementTitle: "专题甲" },
       title: "系统专题索引",
       workDir,
       source: { type: "text", fileName: "" }
-    })) as { success: boolean; error?: string; requirement?: { reqId: string; requirementPath: string } }
+    })) as { success: boolean; error?: string; requirement?: { reqId: string; requirementPath: string; epicRequirementCode?: string; epicRequirementTitle?: string } }
     expect(created.success, created.error).toBe(true)
+    expect(created.requirement?.epicRequirementCode).toBe("E2604-0058")
+    expect(created.requirement?.epicRequirementTitle).toBe("专题甲")
     const indexPath = join(created.requirement!.requirementPath, "index.json")
-    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0058" })
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0058", epicRequirementTitle: "专题甲" })
 
     const changedTopic = (await updateSystem(null, {
       reqId: created.requirement!.reqId,

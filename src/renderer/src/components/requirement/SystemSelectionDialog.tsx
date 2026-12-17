@@ -246,19 +246,36 @@ export function SystemSelectionDialog({
                         }}
                         className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
-                        <span className="min-w-0 flex-1">
+                        <span className="flex min-w-0 flex-1 flex-col gap-1">
+                          {mode === "business" && (
+                            <span
+                              className="block max-w-[420px] truncate text-sm font-medium"
+                              title={item.domain.name}
+                            >
+                              {item.domain.name}
+                            </span>
+                          )}
                           <span
-                            className="block max-w-[420px] truncate text-sm font-medium"
-                            title={item.domain.name}
+                            className={cn(
+                              "block truncate",
+                              mode === "business"
+                                ? "text-xs text-muted-foreground"
+                                : "text-sm font-medium text-foreground"
+                            )}
                           >
-                            {item.domain.name}
-                          </span>
-                          <span className="block truncate text-xs text-muted-foreground">
                             专题：
                             {item.epicRequirementTitle
                               ? `${item.epicRequirementTitle}（${item.epicRequirementCode}）`
                               : item.epicRequirementCode || "未选择"}
                           </span>
+                          {mode !== "business" && (
+                            <span
+                              className="block max-w-[420px] truncate text-xs text-muted-foreground"
+                              title={item.domain.name}
+                            >
+                              {item.domain.name}
+                            </span>
+                          )}
                         </span>
                         <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
                       </button>
@@ -270,7 +287,9 @@ export function SystemSelectionDialog({
                 <div role="separator" className="border-t border-border" />
               )}
               <div>
-                <label className="mb-2 block text-sm font-semibold">选择机构</label>
+                <label className="mb-2 block text-sm font-semibold">
+                  {mode === "business" ? "选择业务系统" : "选择机构"}
+                </label>
                 {mode === "it3" ? (
                   <RequirementSpaceTreeSelect
                     fullWidth

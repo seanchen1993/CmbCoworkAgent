@@ -401,7 +401,10 @@ export function NewRequirementDialog({
           .map((skill) => skill.name)
       }))
 
-      const requirement = fromPersistedRequirement(persistedRequirement, domainSelection?.domain.type === "IT_GROUP" && domainSelection.epicRequirementTitle ? domainSelection.epicRequirementTitle : displayRequirementSystemName(system))
+      const requirement = fromPersistedRequirement(
+        persistedRequirement,
+        domainSelection?.epicRequirementTitle || domainSelection?.epicRequirementCode || displayRequirementSystemName(system)
+      )
       onOpenChange(false)
       // Every new requirement starts with a visible workbench prompt. For a
       // text requirement, use the prompt to begin discovery from the user's

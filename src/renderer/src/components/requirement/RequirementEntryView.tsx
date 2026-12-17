@@ -355,8 +355,14 @@ export function RequirementEntryView({
     const validRequirements = Array.isArray(persistedRequirements)
       ? persistedRequirements.flatMap((item) => {
           try {
-            const savedDomain = domainHistory.find((entry) => entry.domain.id === item.systemId)
-            return [fromPersistedRequirement(item, savedDomain?.domain.type === "IT_GROUP" && savedDomain.epicRequirementTitle ? savedDomain.epicRequirementTitle : getRequirementSystemName(item.systemId))]
+            const savedDomain = domainHistory.find(
+              (entry) => entry.epicRequirementCode === item.epicRequirementCode &&
+                (entry.domain.id === item.systemId || entry.domain.type === "IT_GROUP" || entry.domain.type === "TROOP")
+            )
+            const systemName = item.epicRequirementCode
+              ? item.epicRequirementTitle || savedDomain?.epicRequirementTitle || item.epicRequirementCode
+              : getRequirementSystemName(item.systemId)
+            return [fromPersistedRequirement(item, systemName)]
           } catch (error) {
             console.error("解析需求项失败，已跳过", item?.reqId, error)
             return []
@@ -870,8 +876,7 @@ export function RequirementEntryView({
         await useAppStore.getState().deleteThread(thread.thread_id).catch(console.warn)
         throw new Error(result.error || "保存需求会话失败")
       }
-      const systemName =
-        getSelectedRequirementSystem(requirement.systemId)?.name ?? requirement.system
+      const systemName = requirement.system
       return { requirement: fromPersistedRequirement(result.requirement, systemName), threadId: thread.thread_id }
     })()
     ensuringThread.current.set(key, operation)
@@ -1139,13 +1144,6 @@ export function RequirementEntryView({
   ): Promise<void> => {
     if (systemChangeSavingRef.current) return
     if (systemId === requirement.systemId && !domainSelection) {
-      const systemName = getRequirementSystemName(systemId)
-      setRequirements((current) =>
-        current.map((item) => (item.systemId === systemId ? { ...item, system: systemName } : item))
-      )
-      setSelectedRequirement((current) =>
-        current?.systemId === systemId ? { ...current, system: systemName } : current
-      )
       setSystemChangeTarget(null)
       return
     }
@@ -1153,7 +1151,7 @@ export function RequirementEntryView({
     try {
       const system = getSelectedRequirementSystem(systemId)
       if (!system) throw new Error("选择的系统不存在")
-      const systemName = getRequirementSystemName(systemId)
+      const systemName = domainSelection?.epicRequirementTitle || domainSelection?.epicRequirementCode || getRequirementSystemName(systemId)
       const result = await window.api.requirements.updateSystem({
         reqId: requirement.id,
         systemId,

@@ -152,6 +152,8 @@ export type IndexedPrdManifest = RequirementPrdManifestDesignExtension & {
 }
 
 export type RequirementRuntimeItem = Omit<RequirementIndexItem, "designWork" | "supersededDesignGenerations" | "acceptedDesignPrd"> & {
+  epicRequirementCode?: string
+  epicRequirementTitle?: string
   requirementPath: string
   workspaceMissing: boolean
   coreFilesMissing: boolean
@@ -177,7 +179,7 @@ type SaveRequirementFilesPayload = {
   prd?: RequirementPrdPayload
 }
 
-type RequirementDomainSelection = { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string }
+type RequirementDomainSelection = { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string }
 
 type CreateRequirementPayload = {
   domainSelection?: RequirementDomainSelection
@@ -1147,12 +1149,25 @@ async function toRuntimeRequirement(item: RequirementIndexItem): Promise<Require
   const workspaceMissing = await isRequirementWorkspaceMissing(item)
   const coreFileStatus = await getRequirementCoreFileStatus(item, workspaceMissing)
   const prdManifest = normalizePrdManifest(item.prdManifest)
+  let epicRequirementCode: string | undefined
+  let epicRequirementTitle: string | undefined
+  if (item.domainIndexManaged) {
+    try {
+      const domainIndex = JSON.parse(await fs.readFile(path.join(getRequirementRoot(item), "index.json"), "utf-8")) as { epicRequirementCode?: unknown; epicRequirementTitle?: unknown }
+      if (typeof domainIndex.epicRequirementCode === "string") epicRequirementCode = domainIndex.epicRequirementCode
+      if (typeof domainIndex.epicRequirementTitle === "string") epicRequirementTitle = domainIndex.epicRequirementTitle
+    } catch {
+      // A missing or invalid domain index must not hide the requirement from the list.
+    }
+  }
   const publicItem = { ...item }
   delete publicItem.designWork
   delete publicItem.supersededDesignGenerations
   delete publicItem.acceptedDesignPrd
   return {
     ...publicItem,
+    epicRequirementCode,
+    epicRequirementTitle,
     requirementPath: getRequirementRoot(item),
     workspaceMissing,
     coreFilesMissing: coreFileStatus.missing,
@@ -1176,10 +1191,12 @@ async function syncRequirementDomainIndex(
     throw new Error("选择的系统信息无效")
   }
   const epicRequirementCode = selection.epicRequirementCode?.trim()
+  const epicRequirementTitle = selection.epicRequirementTitle?.trim()
   try {
     await fs.writeFile(indexPath, JSON.stringify({
       domain: type === "IT_GROUP" ? { id, type } : { id, type, name },
-      ...(epicRequirementCode ? { epicRequirementCode } : {})
+      ...(epicRequirementCode ? { epicRequirementCode } : {}),
+      ...(epicRequirementTitle ? { epicRequirementTitle } : {})
     }, null, 2) + "\n", { encoding: "utf-8", flag: item.domainIndexManaged ? "w" : "wx" })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
