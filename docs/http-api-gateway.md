@@ -640,7 +640,7 @@ Content-Type: application/json
 | 起始 | `{"role":"assistant"}` | 助手开始(整轮第一条) |
 | 文本增量 | `{"content":"你好"}` | 助手回复的一小段文本(逐段拼接即完整回复) |
 | 工具调用 | `{"tool_calls":[{"index":0,"id":"...","type":"function","function":{"name":"write_file","arguments":"{...}"}}]}` | agent 发起工具调用(`arguments` 可能分多个 chunk 逐段拼) |
-| 工具返回 | `{"role":"tool","tool_call_id":"...","name":"write_file","content":"Successfully wrote ..."}` | 工具执行结果(服务端执行,故会回传结果) |
+| 工具返回 | `{"role":"tool","tool_call_id":"...","name":"write_file","tool_status":"completed","content":"Successfully wrote ..."}` | 工具执行结果(服务端执行,故会回传结果) |
 | 结束 | `{}` + `"finish_reason":"stop"` | 本回合结束,随后 `data: [DONE]` |
 
 **执行进度扩展**
@@ -657,6 +657,7 @@ Content-Type: application/json
 
 - 主回复只拼接主层助手的 `content`。按 `subagent.tool_call_id` 单独处理 `subagent.delta` 内的文本、思考摘要、工具调用及结果。没有可靠归属的子消息不混入主回复。这里跟踪普通 `task` 子 Agent，不展开独立 Workflow 和协调器工作线程。
 - 用 `message_id`（上游提供时）区分消息，用 `index` 拼接同一消息中的参数片段。`content_mode`、`reasoning_mode` 和 `tool_calls[].arguments_mode` 为 `delta` 时追加，为 `snapshot` 时替换相应字段。思考与正文分开更新。
+- 主层工具执行结束后，网关通过 `role: "tool"` 返回结果。对于仅在状态快照中返回结果的调用（例如 `task`），网关仅补发当前仍在等待的主层工具结果。同一次调用的结果只发送一次。
 - 收到 `tool_status` 时按 `tool_call_id` 更新调用状态。流结束前仍缺结果的调用列在 `unfinished_tool_calls`，含 `id`、可选 `name`、可选 `subagent_id` 和 `status: "interrupted"`。该标记说明流内缺少终态，重新查询历史可核实最终结果。原始流除顶层时间字段外保持原有格式。
 
 **完整示例(一次含工具的回合)**
@@ -665,7 +666,7 @@ data: {"id":"chatcmpl-de9ae4bd","object":"chat.completion.chunk","created":17842
 
 data: {...,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tool-1","type":"function","function":{"name":"write_file","arguments":"{\"file_path\":\"a.txt\",\"content\":\"hi\"}"}}]},"finish_reason":null}]}
 
-data: {...,"choices":[{"index":0,"delta":{"role":"tool","tool_call_id":"tool-1","name":"write_file","content":"Successfully wrote to '.../a.txt'"}},"finish_reason":null}]}
+data: {...,"choices":[{"index":0,"delta":{"role":"tool","tool_call_id":"tool-1","name":"write_file","tool_status":"completed","content":"Successfully wrote to '.../a.txt'"}},"finish_reason":null}]}
 
 data: {...,"choices":[{"index":0,"delta":{"content":"已创建文件 a.txt。"},"finish_reason":null}]}
 

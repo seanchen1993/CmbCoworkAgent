@@ -252,6 +252,91 @@ describe("HTTP message SSE lifecycle", () => {
     expect(body.trimEnd()).toMatch(/data: \[DONE\]$/)
   })
 
+  it("streams each root result once across tools nodes and Command snapshots", async () => {
+    bridge.runApiAgentTurn.mockImplementationOnce(async () => {
+      const push = (msg: object, ns = "") =>
+        emit({ type: "stream", mode: "messages", data: [msg, { langgraph_checkpoint_ns: ns }] })
+      const values = (messages: object[], valuesSnapshotKind = "append") =>
+        emit({
+          type: "stream",
+          mode: "values",
+          valuesSnapshotKind,
+          data: { messages, files: "hidden" }
+        })
+      const tool = (tool_call_id: string, name: string, content: string, status = "success") => ({
+        id: ["langchain_core", "messages", "ToolMessage"],
+        kwargs: { id: "result-" + tool_call_id, tool_call_id, name, content, status }
+      })
+      const calls = {
+        id: ["AIMessageChunk"],
+        kwargs: {
+          tool_calls: ["write_file", "task", "execute"].map((name, i) => ({ name, id: String(i) }))
+        }
+      }
+      const write = tool("0", "write_file", "saved")
+      const task = tool("1", "task", "checked")
+      const execute = tool("2", "execute", "exit 1", "error")
+      push(calls)
+      push(tool("0", "write_file", "hidden"), "tools:child|tools:nested")
+      push(tool("0", "write_file", "hidden"), "tools:__worker__1")
+      push(write, "tools:node-a")
+      values([write, tool("1", "read_file", "hidden"), tool("other", "task", "hidden")])
+      push(execute, "tools:node-b")
+      values([task])
+      values([calls, write, task, execute], "full")
+      push(task)
+      emit({ type: "done" })
+    })
+    const body = await (await send("openai")).text()
+    expect(body).not.toMatch(/hidden|unfinished_tool_calls/)
+    const results = body
+      .split("\n")
+      .filter((line) => line.startsWith("data: {"))
+      .map((line) => JSON.parse(line.slice(6)).choices[0].delta)
+      .filter((delta) => delta.role === "tool")
+    expect(results).toMatchObject([
+      { name: "write_file", tool_call_id: "0", tool_status: "completed", content: "saved" },
+      { name: "execute", tool_call_id: "2", tool_status: "failed", content: "exit 1" },
+      {
+        name: "task",
+        tool_call_id: "1",
+        message_id: "result-1",
+        tool_status: "completed",
+        content: "checked",
+        subagent: { tool_call_id: "1", status: "completed" }
+      }
+    ])
+  })
+
+  it("ignores old and child results while a reused root call ID is pending", async () => {
+    bridge.runApiAgentTurn.mockImplementationOnce(async () => {
+      const call = { id: ["AIMessage"], kwargs: { tool_calls: [{ id: "a", name: "task" }] } }
+      const result = { type: "tool", tool_call_id: "a", id: "first", content: "once" }
+      const start = () => emit({ type: "stream", mode: "messages", data: [call] })
+      const values = (...messages: object[]) =>
+        emit({ type: "stream", mode: "values", data: { messages } })
+      start()
+      values(result)
+      start()
+      values(result)
+      values({ ...result, id: "old", content: "hidden" }, call)
+      values({
+        ...result,
+        id: "nested",
+        content: "hidden",
+        cmb_subagent_owner_tool_call_id: "child"
+      })
+      values({ ...result, id: "second", content: "denied", status: "rejected" })
+      emit({ type: "done" })
+    })
+    const body = await (await send("openai")).text()
+    expect(body).not.toMatch(/hidden|unfinished_tool_calls/)
+    expect(body.match(/"role":"tool"/g)).toHaveLength(2)
+    expect(body.match(/"content":"once"/g)).toHaveLength(1)
+    expect(body).toContain('"content":"denied","tool_status":"rejected"')
+    expect(body).toContain('"subagent":{"tool_call_id":"a","status":"rejected"}')
+  })
+
   it("marks pending calls interrupted when the turn fails", async () => {
     bridge.runApiAgentTurn.mockImplementationOnce(async () => {
       emit({

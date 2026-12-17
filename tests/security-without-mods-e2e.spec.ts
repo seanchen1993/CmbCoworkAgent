@@ -201,6 +201,18 @@ async function main(): Promise<void> {
       const stream = await response.text()
       assert.match(stream, /NO_MODS_OK/, `Turn ${index} returns an SSE reply`)
       assert.doesNotMatch(stream, /MODS_RUNTIME_CAPACITY/)
+      if (index === 0) {
+        const results = stream
+          .split("\n")
+          .filter((line) => line.startsWith("data: {"))
+          .map((line) => JSON.parse(line.slice(6)).choices[0].delta)
+          .filter((delta) => delta.role === "tool")
+        assert.equal(results.length, 1)
+        assert.equal(results[0].tool_call_id, "read-evidence")
+        assert.equal(results[0].tool_status, "completed")
+        assert.match(results[0].content, /NO_MODS_TOOL_EVIDENCE/)
+        assert.doesNotMatch(stream, /unfinished_tool_calls/)
+      }
       if (raw) assert.match(stream, /"type":"done"/)
       else assert.match(stream, /data: \[DONE\]/)
       const history = await fetch(`${path}/messages`, { headers })

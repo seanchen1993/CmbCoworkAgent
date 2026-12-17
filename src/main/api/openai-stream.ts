@@ -18,6 +18,7 @@
  *   [DONE]
  */
 
+import { getSerializedMessageRole } from "../ipc/stream-transcript-payload"
 import { readStreamTranscriptReasoning } from "../ipc/stream-transcript-flush"
 import {
   readStreamMessageWireMode,
@@ -103,12 +104,73 @@ export function createOpenAiStreamEncoder(
       : ""
   }
 
+  const completedMain = new Map<string, string | undefined>()
+
+  function toolResult(kw: Record<string, unknown>, resultId: string, owner?: string) {
+    const prior = pending.get(key(owner, resultId))
+    const message_id = typeof kw.id === "string" ? kw.id : undefined
+    if (!owner && resultId) {
+      if (
+        completedMain.has(resultId) &&
+        (!prior || (message_id && completedMain.get(resultId) === message_id))
+      )
+        return ""
+      completedMain.set(resultId, message_id)
+    }
+    pending.delete(key(owner, resultId))
+    const name = kw.name ?? prior?.name
+    const status = resultStatus({
+      status: kw.status,
+      is_error:
+        kw.is_error === true || (kw.additional_kwargs as { is_error?: boolean })?.is_error === true
+    })
+    return scopedFrame(owner, {
+      role: "tool",
+      message_id,
+      tool_call_id: resultId,
+      name,
+      content: extractText(kw.content),
+      tool_status: status,
+      ...(name === "task" && { subagent: { tool_call_id: resultId, status } })
+    })
+  }
+
+  // Command-returning tools (including task) can publish only a root state update.
+  // Read just the pending results, never replay assistant text or other graph state.
+  function snapshotResults(data: unknown) {
+    const messages = (data as { messages?: unknown })?.messages
+    if (!pending.size || !Array.isArray(messages)) return ""
+    const results = new Map<string, Record<string, unknown>>()
+    for (const msg of messages) {
+      const role = getSerializedMessageRole(msg)
+      if (!role) continue
+      const kw = msg.kwargs ?? msg
+      if (role === "user") results.clear()
+      if (role === "assistant" && Array.isArray(kw.tool_calls)) {
+        // A later invocation may reuse an earlier call ID in the same snapshot.
+        for (const call of kw.tool_calls) results.delete(call?.id)
+      }
+      if (
+        role !== "tool" ||
+        kw.cmb_subagent_owner_tool_call_id ||
+        kw.additional_kwargs?.cmb_subagent_owner_tool_call_id
+      )
+        continue
+      const id = kw.tool_call_id
+      if (typeof id !== "string") continue
+      const prior = pending.get(key(undefined, id))
+      if (!prior || (kw.name && prior.name && kw.name !== prior.name)) continue
+      results.set(id, kw)
+    }
+    return Array.from(results, ([id, kw]) => toolResult(kw, id)).join("")
+  }
+
   return {
     encode(payload: unknown): string {
       const p = payload as { type?: string; mode?: string; data?: unknown } | null
-      // Only token-level message chunks carry content/tool calls/results.
-      // Full-state `mode:"values"` snapshots and custom events are dropped.
-      if (!p || p.type !== "stream" || p.mode !== "messages") return ""
+      if (!p || p.type !== "stream") return ""
+      if (p.mode === "values") return snapshotResults(p.data)
+      if (p.mode !== "messages") return ""
       const arr = p.data
       if (!Array.isArray(arr) || !arr[0] || typeof arr[0] !== "object") return ""
       const msg = arr[0] as { id?: unknown; kwargs?: Record<string, unknown> }
@@ -127,8 +189,10 @@ export function createOpenAiStreamEncoder(
       const resultId = typeof kw.tool_call_id === "string" ? kw.tool_call_id : ""
       const prior = tool ? pending.get(key(owner, resultId)) : undefined
       // Never guess an owner from the order in which concurrent tasks started.
-      const parentTaskResult = prior?.name === "task" && kw.name === "task"
-      if (ns.includes("__worker__") || (!owner && ns.includes("tools:") && !parentTaskResult)) {
+      // Root tools also use tools:<node>. Nested paths contain a pipe.
+      const rootResult =
+        /^tools:[^|]+$/.test(ns) && prior && (!kw.name || !prior.name || prior.name === kw.name)
+      if (ns.includes("__worker__") || (!owner && ns.includes("tools:") && !rootResult)) {
         return ""
       }
       if (!owner) {
@@ -136,25 +200,7 @@ export function createOpenAiStreamEncoder(
         else if (typeof meta.model === "string") model = meta.model
       }
       const message_id = typeof kw.id === "string" ? kw.id : undefined
-      if (tool) {
-        pending.delete(key(owner, resultId))
-        const name = kw.name ?? prior?.name
-        const status = resultStatus({
-          status: kw.status,
-          is_error:
-            kw.is_error === true ||
-            (kw.additional_kwargs as { is_error?: boolean })?.is_error === true
-        })
-        return scopedFrame(owner, {
-          role: "tool",
-          message_id,
-          tool_call_id: resultId,
-          name,
-          content: extractText(kw.content),
-          tool_status: status,
-          ...(name === "task" && { subagent: { tool_call_id: resultId, status } })
-        })
-      }
+      if (tool) return toolResult(kw, resultId, owner)
 
       // Assistant text and/or tool-call deltas.
       const delta: Record<string, unknown> = {}
