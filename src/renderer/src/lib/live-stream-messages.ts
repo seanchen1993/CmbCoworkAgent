@@ -722,17 +722,18 @@ export function normalizeAppendedLiveStreamMessageIds(
   })
 
   // Align repeated user IDs from the right, as the SDK may supply only a suffix.
-  const incomingUsers = new Map<number, string>()
+  const incomingUserIndexes: number[] = []
   const userOffsets = new Map<string, number>()
   completeIncoming.forEach((message, index) => {
     if (liveStreamMessageRole(message.type) !== "user") return
     const key = identity(message)
-    incomingUsers.set(index, key)
+    incomingUserIndexes.push(index)
     const offset = userOffsets.get(key) ?? allCandidatesByIdentity.get(key)?.length ?? 0
     userOffsets.set(key, Math.max(0, offset - 1))
   })
   const incomingTurns = new Map<number, number>()
-  for (const [index, key] of incomingUsers) {
+  for (const index of incomingUserIndexes) {
+    const key = identity(completeIncoming[index])
     const candidates = allCandidatesByIdentity.get(key) ?? []
     const offset = userOffsets.get(key) ?? 0
     const declared = getMessageProviderOccurrence(identifiedIncoming[index])
@@ -768,15 +769,15 @@ export function normalizeAppendedLiveStreamMessageIds(
       const row = identifiedIncoming[i]
       if (liveStreamMessageRole(row.type) === "tool") {
         uncoveredAssistant.set(i, cursor)
-      } else if (incomingTurns.size && identity(row) === identity(baseline[cursor])) {
+      } else if (identity(row) === identity(baseline[cursor])) {
         const actual = getMessageProviderOccurrence(row)
         const expected = getMessageProviderOccurrence(baseline[cursor])
         if (actual === undefined || expected === undefined || actual === expected) previousAssistant()
       }
     }
   }
-  for (const [index, turn] of [...incomingTurns].reverse()) {
-    checkSegment(index + 1, turn)
+  for (const index of incomingUserIndexes.reverse()) {
+    checkSegment(index + 1, incomingTurns.get(index)!)
     end = index
   }
   checkSegment(0, prefixSegment)

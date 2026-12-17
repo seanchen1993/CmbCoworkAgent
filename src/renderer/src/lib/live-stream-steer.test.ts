@@ -26,7 +26,11 @@ const guide = user("guide")
 const answer = { id: "final", type: "ai", content: "done" }
 
 describe("cumulative frames spanning a current-run guide", () => {
-  it.each([false, true])("retains three reads through two guides (batched=%s)", (batched) => {
+  it.each([
+    { batched: false, reuse: false },
+    { batched: true, reuse: false },
+    { batched: false, reuse: true }
+  ])("keeps every read once (batched=$batched, reused call ID=$reuse)", ({ batched, reuse }) => {
     const normalize = createLiveStreamMessageIdNormalizer()
     const project = createLiveStreamCumulativeFrameProjector()
     const merge = createLiveStreamMessageMerger()
@@ -39,11 +43,12 @@ describe("cumulative frames spanning a current-run guide", () => {
       expect(live.map((m) => m.id)).toEqual(frame.map((m) => m.id))
     }
     for (const message of [
+      ...(reuse ? exchange("before", "one") : []),
       ...exchange("one"),
       guide,
-      ...exchange("two"),
+      ...exchange("two", reuse ? "one" : "two"),
       user("again"),
-      ...exchange("three"),
+      ...exchange("three", reuse ? "one" : "three"),
       answer
     ]) {
       frame.push(message)
@@ -63,6 +68,18 @@ describe("cumulative frames spanning a current-run guide", () => {
     const persisted = new Map(nativeRows.map((m) => [m.id, m]))
     for (const row of commit.resolvedIncoming) persisted.set(row.id, row)
     expect(findMessagesAfterCheckpointVisibleIds([...persisted.values()], checkpoint)).toEqual([])
+  })
+
+  it("requires the next request after a replayed receipt when a call ID is reused", () => {
+    const [first, receipt] = exchange("one")
+    const [next, result] = exchange("two", "one")
+    const baseline = [question, first, receipt, next]
+    for (const sparse of [[receipt], [next, receipt]]) {
+      const replay = normalizeAppendedLiveStreamMessageIds(baseline, sparse)
+      expect(replay.at(-1)?.provider_occurrence).toBe(2)
+    }
+    const suffix = [receipt, next, result]
+    expect(normalizeAppendedLiveStreamMessageIds(baseline, suffix)).toEqual(suffix)
   })
 
   it("replays a shortened guide suffix without taking the earlier or later turn's slots", () => {
