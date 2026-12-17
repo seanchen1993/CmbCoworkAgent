@@ -29,7 +29,7 @@ import {
   TURN_FILE_PATCH_TIMEOUT_MS,
   TRUSTED_TOOL_FILE_PREVIEW_MAX_PATH_LENGTH,
   TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES,
-  parseFileGuard,
+  parseRecordedLocation,
   safeRelativePath,
   threadIncarnationSql,
   type FileGuard
@@ -61,7 +61,7 @@ export interface FileObservation {
   before?: Uint8Array | null
   after?: Uint8Array | null
   event: string
-  target: FileGuard | null
+  physicalRoot?: string
   encoding?: string
   edit?: { call: string; capturedAt: number }
   captureFailure?: keyof typeof captureFailureNotes
@@ -119,8 +119,8 @@ export async function filePathGuard(
   return location
 }
 
-/** Directory identities authorize a future rewind. The diff only needs the tool's own bytes. */
-export async function directoryGuard(
+/** Detect directory changes during an active rewind. */
+async function directoryGuard(
   physical: string, parent: string, verification?: TurnFileVerification
 ): Promise<FileGuard> {
   const inspect = (dir: string) => verification
@@ -150,10 +150,6 @@ const checkoutGitReads = new AsyncSemaphore(2)
 const checkoutGitQueries = new Map<string, Promise<string>>()
 const evidenceDisk = new AsyncSemaphore(isMainThread ? 2 : 1)
 const recoveryDisk = new AsyncSemaphore(1)
-// Reserve capacity for the file itself even if multiple directory probes hang.
-// Keep at most three capture reads in flight across all workspaces.
-const directoryDisk = new AsyncSemaphore(2)
-const captureDisk = new AsyncSemaphore(3)
 const captureWorkspaces = new Map<string, {
   reads: AsyncSemaphore; users: number; stalled: AbortController
 }>()
@@ -224,19 +220,16 @@ export function verifyTurnFileCapture<T>(
   root: string,
   verify: (verification: TurnFileVerification) => Promise<T>,
   signal?: AbortSignal,
-  phase: "capture" | "protection" | "directory" = "capture"
+  phase: "capture" | "protection" = "capture"
 ): Promise<T> {
   const protectionRecheck = phase === "protection"
   const timeoutMs = protectionRecheck ? PROTECTION_RECHECK_TIMEOUT_MS : CAPTURE_METADATA_TIMEOUT_MS
-  // Directory timeouts must never cancel the file snapshot.
-  const key = phase === "directory" ? `directory:${root}` : root
-  const disk = phase === "directory" ? directoryDisk : evidenceDisk
-  const workspace = captureWorkspaces.get(key) ??
+  const workspace = captureWorkspaces.get(root) ??
     { reads: new AsyncSemaphore(1), users: 0, stalled: new AbortController() }
   if (!protectionRecheck && workspace.stalled.signal.aborted) {
     return Promise.reject(workspace.stalled.signal.reason)
   }
-  captureWorkspaces.set(key, workspace)
+  captureWorkspaces.set(root, workspace)
   workspace.users++
   const queued = AbortSignal.any([
     AbortSignal.timeout(CAPTURE_QUEUE_LIMIT_MS),
@@ -304,10 +297,10 @@ export function verifyTurnFileCapture<T>(
   }
   const io = workspace.reads.run(() => {
     const admission = AbortSignal.any([queued, AbortSignal.timeout(timeoutMs)])
-    return disk.run(() => captureDisk.run(run, admission), admission)
+    return evidenceDisk.run(run, admission)
   }, queued)
   void io.catch(result.reject).finally(() => {
-    if (--workspace.users === 0) captureWorkspaces.delete(key)
+    if (--workspace.users === 0) captureWorkspaces.delete(root)
   })
   return result.promise
 }
@@ -997,7 +990,7 @@ export async function storeObservation(
   ) {
     return false
   }
-  const { target } = input
+  const { physicalRoot } = input
   if (!current()) return false
   const previous = db
     .prepare(`SELECT id,state,root,original,result,guard,note,shell,bytes,text_encodings
@@ -1012,8 +1005,8 @@ export async function storeObservation(
     (previous && previous.state !== "active") || (!previous && Number(usage.n) >= MAX_TURN_FILES)
   const name = overflow ? "" : relative
   let note = previous ? String(previous.note) : ""
-  let guard: FileGuard | null = null
-  const priorGuard = previous?.guard ? parseFileGuard(String(previous.guard)) : null
+  // Keep the first binding for the entire turn, including missing evidence on legacy rows.
+  const guard = previous ? previous.guard : physicalRoot ? JSON.stringify({ physicalRoot }) : null
   const tooBig =
     input.before === undefined ||
     input.after === undefined ||
@@ -1041,21 +1034,14 @@ export async function storeObservation(
   ) {
     note = "两次写入之间文件发生变化"
   }
-  if (!note) {
-    // Keep only the workspace and parent. The current bytes are checked at
-    // rewind time, even if the editor saved through an atomic replacement.
-    if (target && priorGuard && !sameParent(target, priorGuard)) {
-      note = captureFailureNotes.location
-    } else if (!previous || priorGuard) {
-      guard = target
-    }
+  if (!note && previous?.guard && parseRecordedLocation(String(previous.guard)).physicalRoot !== physicalRoot) {
+    note = captureFailureNotes.location
   }
   // Historical Shell rows do not establish a preimage for a file-tool write.
   if (!overflow && (previous?.shell || previous?.note === MIXED_SHELL_NOTE)) note = MIXED_SHELL_NOTE
   if (note) {
     original = null
     result = null
-    guard = null
   }
   const encodings: SnapshotEncodings = [
     original && (previous ? storedSnapshotEncodings(previous.text_encodings)[0] : input.encoding ?? null),
@@ -1102,7 +1088,7 @@ export async function storeObservation(
       name,
       bindFileSnapshot(original),
       bindFileSnapshot(result),
-      guard ? JSON.stringify(guard) : null,
+      note ? null : guard,
       note,
       added,
       removed,

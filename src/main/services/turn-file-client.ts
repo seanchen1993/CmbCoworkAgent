@@ -23,8 +23,6 @@ import {
   type TurnFileWrite
 } from "./turn-file-schema"
 import {
-  directoryGuard,
-  sameParent,
   snapshotCaptureFailure,
   verifyTurnFileCapture,
   type CaptureMarker,
@@ -416,16 +414,8 @@ export function createFileObserver(
     }
   }
 
-  function sampleDirectory(physicalRoot: string, relative: string, signal?: AbortSignal) {
-    const parent = path.dirname(path.join(physicalRoot, relative))
-    return verifyTurnFileCapture(root, verification =>
-      directoryGuard(physicalRoot, parent, verification), signal, "directory"
-    ).catch(() => null)
-  }
-
   function queueSave(
     change: FileObservation,
-    physicalRoot: string | undefined,
     finish: () => void,
     admit?: () => Promise<boolean>
   ): void {
@@ -458,20 +448,15 @@ export function createFileObserver(
         settled()
         return
       }
+      const { physicalRoot } = change
       const hasImages = physicalRoot && change.before !== undefined && change.after !== undefined
-      if (hasImages && change.target) {
-        // The same path can refer to a replacement directory. Never use the
-        // former directory to authorize a rewind of the new one.
-        const current = await sampleDirectory(physicalRoot, change.path)
-        if (!current || !sameParent(change.target, current)) change.target = null
-      }
       change.captureFailure = hasImages ? await withHistoryAdmission(() =>
         snapshotCaptureFailure(change.root, change.path, physicalRoot)
       ).catch(() => "unverified" as const) : undefined
       if (!hasImages || change.captureFailure) {
         change.before = undefined
         change.after = undefined
-        change.target = null
+        change.physicalRoot = undefined
       }
       void request<void>({ change }).catch(warn).finally(settled)
     }).catch((error) => {
@@ -530,9 +515,6 @@ export function createFileObserver(
       const captureImage = admission !== "overflow" && !!physicalRoot && snapshotAvailable &&
         (capturedPaths.get(relative) ?? capturedPaths.size < MAX_TURN_FILES)
       if (captureImage) capturedPaths.set(relative, true)
-      // Sample the location before mutation. Missing identities disable
-      // rewind, but cannot invalidate a verified path or the tool's own diff.
-      const target = captureImage ? await sampleDirectory(physicalRoot, relative, signal) : null
       let settled = false
       return {
         canSnapshot: captureImage,
@@ -570,10 +552,10 @@ export function createFileObserver(
             path: relative,
             before: captureImage ? before : undefined,
             after: captureImage ? after : undefined,
-            target,
+            physicalRoot,
             encoding,
             edit: options?.edit && compactEditCaptureEnabled ? { call, capturedAt: Date.now() } : undefined
-          }, physicalRoot, finish, fallback && (async () => {
+          }, finish, fallback && (async () => {
             try {
               const admitted = await retryHistoryWrite(database, () => reserve(true), undefined, {
                 timeoutMs: TURN_FILE_REQUEST_TIMEOUT_MS

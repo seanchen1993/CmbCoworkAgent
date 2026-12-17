@@ -76,9 +76,12 @@ export interface FileGuard {
   head?: [branch: string, commit: string]
 }
 
-// Only the workspace and parent location are relevant in older guards.
-export function parseFileGuard(serialized: string): FileGuard {
-  return JSON.parse(serialized) as FileGuard
+// New snapshots bind to the resolved workspace path. Keep stricter checks for older records.
+export function parseRecordedLocation(serialized: string): { physicalRoot: string; legacy?: FileGuard } {
+  const stored = JSON.parse(serialized) as FileGuard | { physicalRoot: string }
+  return "identity" in stored
+    ? { physicalRoot: stored.identity[0], legacy: stored }
+    : { physicalRoot: stored.physicalRoot }
 }
 
 export type FileIdentity = [device: string, inode: string, changedNs: string, modifiedNs: string]

@@ -49,7 +49,7 @@ let database: NativeSqliteAdapter
 const workers: Worker[] = []
 let workerStartupDelayMs = 0
 const auditFs = vi.hoisted(() => ({
-  stalled: "", fifo: "", started: 0, unavailable: new Set<string>(), probes: 0
+  unavailable: new Set<string>(), probes: 0
 }))
 vi.mock("electron", async (importOriginal) => {
   const actual = await importOriginal<typeof import("electron")>()
@@ -69,11 +69,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       if (typeof file === "string" && auditFs.unavailable.has(file) && existsSync(file)) {
         auditFs.probes++
         throw Object.assign(new Error("busy"), { code: "EBUSY" })
-      }
-      if (file === auditFs.stalled) {
-        auditFs.started++
-        const fd = await actual.open(auditFs.fifo, "r")
-        await fd.close()
       }
       return actual.lstat(...args)
     }
@@ -274,6 +269,7 @@ it("records Windows file changes without probing Git or reopening a busy output 
   Object.defineProperty(process, "platform", { ...platform, value: "win32" })
   try {
     auditFs.probes = 0
+    auditFs.unavailable.add(folder)
     auditFs.unavailable.add(path.join(folder, ".git"))
     auditFs.unavailable.add(target)
     await Promise.all(files.map(async ([name, lines]) => {
@@ -292,6 +288,7 @@ it("records Windows file changes without probing Git or reopening a busy output 
       expect(await getTurnPatch("main", turn, Number(saved.id))).toContain("+" + name)
     }
     // A busy file at confirmation blocks the batch, but never invalidates history.
+    auditFs.unavailable.delete(folder)
     auditFs.unavailable.delete(path.join(folder, ".git"))
     await expect(handlers.get("turnFiles:rewind")!(event, "main", turn)).rejects.toThrow(/demo_c\.md.*busy/)
     for (const [name, lines] of files) {
@@ -308,40 +305,25 @@ it("records Windows file changes without probing Git or reopening a busy output 
   }
 })
 
-it.each(["before", "after", "edit"])("keeps the Windows diff when directory metadata is slow (%s)", async (phase) => {
-  const turn = "slow-directory-" + phase
+it("uses the resolved root without sampling Windows directory identities during writes or edits", async () => {
+  const turn = "windows-directory"
   const { folder, tools } = await sandbox("main", turn)
-  const file = path.join(folder, "new.txt")
-  if (phase === "edit") await writeFile(file, "start\n")
+  const name = path.join("lib", "new.txt")
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!
-  const named = await import("node:fs/promises")
-  const actual = named.lstat
-  const probe = vi.spyOn(named, "lstat").mockImplementation(async (name, options) => {
-    if (name === folder && (phase === "edit" || existsSync(file) === (phase === "after"))) {
-      await new Promise(resolve => setTimeout(resolve, 210))
-    }
-    return actual(name, options)
-  })
-  // Another workspace may already be sampling its directory.
-  const release = Promise.withResolvers<void>()
-  const other = phase === "edit" && historyStore.verifyTurnFileCapture(
-    "other", ({ read }) => read(() => release.promise), undefined, "directory"
-  ).catch(() => {})
   Object.defineProperty(process, "platform", { ...platform, value: "win32" })
   try {
-    const result = phase === "edit"
-      ? await tools.edit("new.txt", "start", "kept")
-      : await tools.write("new.txt", "kept\n")
-    expect(result.error).toBeUndefined()
+    auditFs.probes = 0
+    auditFs.unavailable.add(folder)
+    auditFs.unavailable.add(path.join(folder, "lib"))
+    expect((await tools.write(name, "start\n")).error).toBeUndefined()
+    expect((await tools.edit(name, "start", "kept")).error).toBeUndefined()
     await waitForTurnCaptures("main", [turn])
-    const stored = row("main", turn, "new.txt")!
-    expect(stored).toMatchObject({ added: 1, removed: phase === "edit" ? 1 : 0, note: "" })
+    expect(auditFs.probes).toBe(0)
+    const stored = row("main", turn, name)!
+    expect(stored).toMatchObject({ added: 1, removed: 0, note: "", guard: JSON.stringify({ physicalRoot: folder }) })
     await expect(getTurnPatch("main", turn, Number(stored.id))).resolves.toContain("+kept")
-    expect(stored.guard).toBeNull()
   } finally {
-    release.resolve()
-    await other
-    probe.mockRestore()
+    auditFs.unavailable.clear()
     Object.defineProperty(process, "platform", platform)
   }
 })
@@ -374,7 +356,7 @@ it.each(["Docs", "other"])("rechecks a newly created Windows parent resolved as 
   }
 })
 
-it("keeps the diff but never authorizes the former directory if the parent changes during creation", async () => {
+it("rejects a redirected parent during creation even when it stays inside the workspace", async () => {
   const turn = "parent-swap"
   const { folder, tools } = await sandbox("main", turn)
   const dir = path.join(folder, "work")
@@ -383,7 +365,7 @@ it("keeps the diff but never authorizes the former directory if the parent chang
   const swap = vi.spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
     if (file === path.join(dir, "file.txt") && typeof flags === "number" && flags & constants.O_CREAT) {
       await rename(dir, dir + "-old")
-      await mkdir(dir)
+      await symlink(dir + "-old", dir, "junction")
     }
     return open(file, flags, mode)
   })
@@ -391,26 +373,22 @@ it("keeps the diff but never authorizes the former directory if the parent chang
     expect((await tools.write("work/file.txt", "written\n")).error).toBeUndefined()
     await waitForTurnCaptures("main", [turn])
     expect(existsSync(dir + "-old")).toBe(true)
-    expect(row("main", turn, path.join("work", "file.txt"))).toMatchObject({ guard: null, added: 1, note: "" })
+    expect(row("main", turn, path.join("work", "file.txt"))).toMatchObject({
+      guard: null, original: null, result: null, note: expect.stringContaining("目录")
+    })
   } finally {
     swap.mockRestore()
   }
 })
 
-it("leaves a disk slot for another workspace if directory and file checks both stall", async () => {
+it("leaves a disk slot for another workspace if a file check stalls", async () => {
   const release = Promise.withResolvers<void>()
   const stall = ({ read }: historyStore.TurnFileVerification) => read(() => release.promise)
   try {
-    await Promise.allSettled([
-      historyStore.verifyTurnFileCapture("healthy", async () => {}, undefined, "directory"),
-      historyStore.verifyTurnFileCapture("slow", stall, undefined, "directory"),
-      historyStore.verifyTurnFileCapture("slow", stall)
-    ])
+    await expect(historyStore.verifyTurnFileCapture("slow", stall))
+      .rejects.toBeInstanceOf(historyStore.TurnFileVerificationTimeoutError)
     const healthy = ({ read }: historyStore.TurnFileVerification) => read(async () => "ok")
-    await expect(Promise.all([
-      historyStore.verifyTurnFileCapture("healthy", healthy, undefined, "directory"),
-      historyStore.verifyTurnFileCapture("healthy", healthy)
-    ])).resolves.toEqual(["ok", "ok"])
+    await expect(historyStore.verifyTurnFileCapture("healthy", healthy)).resolves.toBe("ok")
   } finally {
     release.resolve()
   }
@@ -1253,7 +1231,7 @@ it.each(["present", "unreadable"])("does not store file bytes when market protec
     })
     const postedChange = post.mock.calls.map(([message]) => message.change)
       .find((change) => change?.turn === turn)
-    expect(postedChange).toMatchObject({ before: undefined, after: undefined, target: null })
+    expect(postedChange).toMatchObject({ before: undefined, after: undefined, physicalRoot: undefined })
     expect(await readFile(file, "utf8")).toBe("private result")
   } finally {
     post.mockRestore()
@@ -1957,73 +1935,30 @@ function releaseBlockedFilesystem(fifo: string) {
   return once(helper, "exit")
 }
 
-it.runIf(hasSpareFilesystemThreads)(
-  "bounds preimage checks while eight file tools and an unrelated workspace continue",
-  async () => {
-    const turn = "capture-stall-preimage"
-    const otherTurn = "healthy-during-preimage"
-    const { folder, tools } = await sandbox("main", turn)
-    const { folder: otherFolder, tools: other } = await sandbox("side", otherTurn)
-    const plain = new LocalSandbox({ rootDir: otherFolder, runId: "without-history", windowsSandbox: "none" })
-    expect((await plain.write("baseline.txt", "healthy baseline\n")).error).toBeUndefined()
-    const fifo = path.join(root, "optional-evidence-preimage")
-    execFileSync("mkfifo", [fifo])
-    auditFs.started = 0
-    auditFs.fifo = fifo
-    auditFs.stalled = folder
-    const startedAt = performance.now()
-    const writes = Promise.all(Array.from({ length: 8 }, (_, index) =>
-      tools.write(`write-${index}.txt`, "file-tool output\n")))
-    let healthy: Promise<unknown> | undefined
-    try {
-      await vi.waitFor(() => expect(auditFs.started).toBe(1))
-      const healthyStartedAt = performance.now()
-      healthy = Promise.all([
-        plain.read("baseline.txt"),
-        plain.write("ordinary.txt", "ordinary tool output\n"),
-        other.write("tracked.txt", "healthy history\n")
-      ])
-      const [read, ordinary, tracked] = await Promise.race([
-        healthy as Promise<[string, object, object]>,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("healthy workspace timed out")), 750))
-      ])
-      expect(read).toContain("healthy baseline")
-      expect(ordinary).toMatchObject({ path: "ordinary.txt" })
-      expect(tracked).toMatchObject({ path: "tracked.txt" })
-      expect(await readFile(path.join(otherFolder, "ordinary.txt"), "utf8")).toBe("ordinary tool output\n")
-      const healthyToolsMs = Math.round(performance.now() - healthyStartedAt)
-      const results = await Promise.race([
-        writes,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("file tools waited for summary metadata")), 750))
-      ])
-      expect(results.every((result) => !result.error)).toBe(true)
-      expect(await Promise.all(results.map((_, index) => readFile(path.join(folder, `write-${index}.txt`), "utf8"))))
-        .toEqual(Array.from({ length: 8 }, () => "file-tool output\n"))
-      await Promise.all([waitForTurnCaptures("main", [turn]), waitForTurnCaptures("side", [otherTurn])])
-      const saved = row("side", otherTurn, "tracked.txt")!
-      expect(saved).toMatchObject({ note: "", added: 1, guard: expect.any(String) })
-      await expect(getTurnPatch("side", otherTurn, Number(saved.id))).resolves.toContain("+healthy history")
-      expect(sqlite.prepare(
-        "SELECT count(*) AS count FROM turn_file_changes WHERE thread='main' AND turn=? AND guard IS NULL AND result IS NOT NULL"
-      ).get(turn)).toEqual({ count: 8 })
-      const nextStartedAt = performance.now()
-      const next = await tools.write("next.txt", "the disk check is still stalled\n")
-      const nextWriteMs = Math.round(performance.now() - nextStartedAt)
-      expect(next).toMatchObject({ path: "next.txt" })
-      expect(nextWriteMs).toBeLessThan(125)
-      expect(await readFile(path.join(folder, "next.txt"), "utf8")).toBe("the disk check is still stalled\n")
-      await waitForTurnCaptures("main", [turn])
-      expect(row("main", turn, "next.txt")).toMatchObject({ guard: null, added: 1, note: "" })
-      expect(auditFs.started).toBe(1)
-      console.log(`Capture I/O (preimage): healthy tools ${healthyToolsMs} ms, eight writes and history ${Math.round(nextStartedAt - startedAt)} ms, next write on the known slow workspace ${nextWriteMs} ms`)
-    } finally {
-      auditFs.stalled = ""
-      await releaseBlockedFilesystem(fifo)
-      await Promise.allSettled([writes, healthy])
-      await Promise.all([waitForTurnCaptures("main", [turn]), waitForTurnCaptures("side", [otherTurn])])
-    }
+it("records concurrent writes without directory identity probes across workspaces", async () => {
+  const turn = "concurrent-directory"
+  const { folder, tools } = await sandbox("main", turn)
+  const { folder: otherFolder, tools: other } = await sandbox("side", turn, path.join(root, "other-directory"))
+  auditFs.probes = 0
+  auditFs.unavailable.add(folder)
+  auditFs.unavailable.add(otherFolder)
+  try {
+    const results = await Promise.all([
+      ...Array.from({ length: 8 }, (_, index) => tools.write(`write-${index}.txt`, "file-tool output\n")),
+      other.write("tracked.txt", "healthy history\n")
+    ])
+    expect(results.every(result => !result.error)).toBe(true)
+    await Promise.all([waitForTurnCaptures("main", [turn]), waitForTurnCaptures("side", [turn])])
+    expect(auditFs.probes).toBe(0)
+    expect(sqlite.prepare(
+      "SELECT count(*) AS count FROM turn_file_changes WHERE turn=? AND guard IS NOT NULL AND result IS NOT NULL"
+    ).get(turn)).toEqual({ count: 9 })
+    const saved = row("side", turn, "tracked.txt")!
+    await expect(getTurnPatch("side", turn, Number(saved.id))).resolves.toContain("+healthy history")
+  } finally {
+    auditFs.unavailable.clear()
   }
-)
+})
 
 it.each([
   { nextReadMs: 80, outcome: { status: "fulfilled", value: "available" } },

@@ -43,7 +43,6 @@ import { findArchivedToolFiles, type ArchivedToolOccurrence } from "../services/
 import { resolveTrustedToolFilePreviewSource } from "../services/trusted-tool-file-preview"
 import {
   fileGuard,
-  directoryGuard,
   filePathGuard,
   historicalReplacementCounts,
   readCompactWriteTargets,
@@ -146,8 +145,7 @@ async function record(
   if (before !== null && (await readFile(target, "utf8").catch(() => null)) !== before) {
     await writeFile(target, before)
   }
-  const physical = await realpath(root)
-  const location = await directoryGuard(physical, path.dirname(path.join(physical, name)))
+  const physicalRoot = await realpath(root)
   const event = randomUUID()
   db.prepare("INSERT INTO turn_file_capture_events(thread,turn,event,state) VALUES ('session', ?, ?, 'pending')").run(
     turn,
@@ -164,7 +162,7 @@ async function record(
     before: before === null ? null : Buffer.from(before),
     after: Buffer.from(after),
     event,
-    target: location,
+    physicalRoot,
     edit
   })
 }
@@ -2625,6 +2623,56 @@ it("ignores obsolete file identity and Git data in legacy history", async () => 
   expect(await readFile(file, "utf8")).toBe("original")
 })
 
+it.each([true, false])("rewinds matching content in a rebuilt directory only for new records (legacy=%s)", async legacy => {
+  await mkdir(path.join(root, "lib"))
+  const name = path.join("lib", "a")
+  await record(name, null, "same")
+  if (legacy) db.prepare("UPDATE turn_file_changes SET guard=?").run(JSON.stringify(await fileGuard(root, name)))
+  await rename(path.join(root, "lib"), path.join(root, "old"))
+  await mkdir(path.join(root, "lib"))
+  await writeFile(path.join(root, name), "same")
+  if (legacy) {
+    await expect(invoke("rewind", "one")).rejects.toThrow(/目录已变化/)
+    expect(await readFile(path.join(root, name), "utf8")).toBe("same")
+  } else {
+    await expect(invoke("rewind", "one")).resolves.toMatchObject({ paths: [name] })
+    await expect(lstat(path.join(root, name))).rejects.toMatchObject({ code: "ENOENT" })
+  }
+  expect(await readFile(path.join(root, "old", "a"), "utf8")).toBe("same")
+})
+
+it("blocks a redirected workspace alias and refreshes the real workspace after rewind", async () => {
+  const folder = root
+  const first = path.join(folder, "first")
+  const second = path.join(folder, "second")
+  const alias = path.join(folder, "alias")
+  await mkdir(first)
+  await mkdir(second)
+  await symlink(first, alias, "junction")
+  try {
+    root = alias
+    threadMetadata = { workspacePath: alias }
+    await record("a", "original", "same")
+    await record("b", "original", "same", "two")
+    await writeFile(path.join(second, "a"), "same")
+    await unlink(alias)
+    await symlink(second, alias, "junction")
+    await expect(invoke("rewind", "one")).rejects.toThrow(/工作区/)
+    expect(await readFile(path.join(second, "a"), "utf8")).toBe("same")
+    // A matching intermediate value must not join two workspaces into one diff.
+    await record("b", "same", "updated", "two")
+    await expect(invoke("files", "two")).resolves.toMatchObject([
+      { reviewable: false, note: expect.stringContaining("工作区") }
+    ])
+    await unlink(alias)
+    await symlink(first, alias, "junction")
+    await expect(invoke("rewind", "one")).resolves.toMatchObject({ canonicalWorkspaceRoot: first })
+    expect(await readFile(path.join(first, "a"), "utf8")).toBe("original")
+  } finally {
+    root = folder
+  }
+})
+
 it.each(["one", "two"])("keeps rewind history after an in-place resave and another edit in turn %s", async turn => {
   await record("a", "original", "first")
   const file = path.join(root, "a")
@@ -3488,7 +3536,7 @@ it("rewinds a card saved by an older build and preserves the staged contents", a
   git("init", "-q")
   const target = path.join(root, "new.txt")
   await record("new.txt", null, "from the agent\n")
-  db.prepare("UPDATE turn_file_changes SET guard=json_insert(guard,'$.index','')").run()
+  db.prepare("UPDATE turn_file_changes SET guard=?").run(JSON.stringify({ ...await fileGuard(root, "new.txt"), index: "" }))
   git("add", "--", "new.txt")
   const stagedIndex = path.join(root, ".git", "index")
   const staged = await readFile(stagedIndex)
@@ -3503,7 +3551,9 @@ it("preserves a manual save after staging and lets a new turn link to an older c
   git("init", "-q")
   const target = path.join(root, "notes.txt")
   await record("notes.txt", "user draft\n", "first edit\n", "one")
-  db.prepare("UPDATE turn_file_changes SET guard=json_insert(guard,'$.index','legacy entry')").run()
+  db.prepare("UPDATE turn_file_changes SET guard=?").run(
+    JSON.stringify({ ...await fileGuard(root, "notes.txt"), index: "legacy entry" })
+  )
   git("add", "--", "notes.txt")
   await record("notes.txt", "first edit\n", "second edit\n", "two")
   await expect(invoke("rewind", "two")).resolves.toMatchObject({ paths: ["notes.txt"] })
