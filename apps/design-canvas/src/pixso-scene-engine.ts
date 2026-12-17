@@ -258,15 +258,12 @@ function strokes(
     .filter(finite)
     .map((value) => Math.max(0, value))
   const individual = record(source.individualStrokeWeights)
-  const [top, right, bottom, left] = ["Top", "Right", "Bottom", "Left"].map((side) => {
+  const sideWeights = ["Top", "Right", "Bottom", "Left"].map((side) => {
     const flat = source["stroke" + side + "Weight"]
     const nested = individual[side.toLowerCase()]
     if (finite(flat) && flat >= 0) return flat
     return finite(nested) && nested >= 0 ? nested : undefined
   })
-  const independentStrokeWeights =
-    source.independentStrokeWeights === true || [top, right, bottom, left].some((value) => value !== undefined)
-  const defaultSideWeight = independentStrokeWeights ? 0 : strokeWeight
   const output: Stroke[] = list(source.strokes).flatMap((raw) => {
     const stroke = record(raw)
     return paints([stroke], report, resolveImage).map((paint) => ({
@@ -278,6 +275,18 @@ function strokes(
       dashPattern
     }))
   })
+  // Pixso can export four flat zero placeholders alongside a uniform border.
+  const uniformBorder =
+    source.isMask !== true &&
+    source.independentStrokeWeights !== true &&
+    source.individualStrokeWeights == null &&
+    positive(source.strokeWeight) > 0 &&
+    sideWeights.every((weight) => weight === 0) &&
+    output.some((stroke) => stroke.visible && stroke.opacity > 0 && stroke.weight > 0)
+  const [top, right, bottom, left] = uniformBorder ? [] : sideWeights
+  const independentStrokeWeights =
+    source.independentStrokeWeights === true || [top, right, bottom, left].some((value) => value !== undefined)
+  const defaultSideWeight = independentStrokeWeights ? 0 : strokeWeight
   return {
     strokes: output,
     strokeWeight,

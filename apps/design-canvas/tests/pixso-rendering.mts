@@ -128,9 +128,40 @@ saved.graph.updateNode(savedNode.id, {
 })
 assert.ok(isBlue((await pixels(saved, savedNode)).at(6, 6)), "saved stroke geometry is used")
 
+const zeroSides = {
+  strokeTopWeight: 0,
+  strokeRightWeight: 0,
+  strokeBottomWeight: 0,
+  strokeLeftWeight: 0
+}
+const selector = restore([
+  {
+    id: "selector",
+    type: "INSTANCE",
+    width: 252,
+    height: 32,
+    cornerRadius: 2,
+    fills: white,
+    strokes: blue,
+    strokeWeight: 1,
+    strokeAlign: "INSIDE",
+    ...zeroSides
+  }
+])
+const border = await pixels(selector, selector.graph.getChildren(selector.page.id)[0])
+for (const [x, y] of [
+  [126, 0],
+  [251, 16],
+  [126, 31],
+  [0, 16]
+])
+  assert.ok(isBlue(border.at(x, y)), "Pixso zero placeholders preserve the uniform selector border")
+assert.deepEqual(border.at(126, 1), [255, 255, 255, 255])
+
 for (const dashPattern of [[], [2, 2]]) {
   for (const weights of [
     { strokeWeight: 0 },
+    { strokeWeight: 1, ...zeroSides, independentStrokeWeights: true },
     { strokeWeight: 1, individualStrokeWeights: { top: 0 } }
   ]) {
     const zero = restore([
