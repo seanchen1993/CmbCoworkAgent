@@ -44,7 +44,6 @@ resources/lsp-vsix/*.vsix
 # Claude Code local session artifacts
 .cmbdevclaw/
 AGENTS.md
-!/AGENTS.md
 claude-code-source-code-main/
 EnsoAI-main/
 .github/
