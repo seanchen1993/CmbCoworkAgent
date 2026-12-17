@@ -95,7 +95,8 @@ export function RequirementStatusTags({
   hasPrototypeDesignSession = false,
   published,
   developmentStatus = "not-started",
-  hideStandardizedAndPublished = false
+  hideStandardizedAndPublished = false,
+  designPageTitles
 }: {
   standardized: boolean
   hasPrototype: boolean
@@ -103,6 +104,7 @@ export function RequirementStatusTags({
   published: boolean
   developmentStatus?: "not-started" | "in-progress"
   hideStandardizedAndPublished?: boolean
+  designPageTitles?: string[]
 }): React.JSX.Element {
   const tags: Array<RequirementStatusTagProps & { hideForSpace?: boolean }> = [
     {
@@ -148,7 +150,9 @@ export function RequirementStatusTags({
   ]
 
   return (
-    <div className="flex shrink-0 items-center gap-1.5" aria-label="需求状态">
+    <div className="flex shrink-0 flex-wrap items-center gap-1.5" aria-label="需求状态">
+      {!!designPageTitles?.length && <RequirementStatusTag active activeLabel="来自设计" inactiveLabel="来自设计"
+        icon={PanelsTopLeft} activeDescription={designPageTitles.join(" · ")} inactiveDescription="" />}
       {tags
         .filter((tag) => !hideStandardizedAndPublished || !tag.hideForSpace)
         .map((tag) => (

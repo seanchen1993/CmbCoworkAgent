@@ -1,3 +1,4 @@
+import { runSchemaMigration } from "./schema-migration"
 import { initializeFileJobReceipts } from "./file-job-receipts"
 import { initializeSidebar, forgetThreadPins } from "./sidebar-pins"
 import { DESIGN_PUSH_GRANTS_SCHEMA } from "../services/design/capabilities/push-grant-repository"
@@ -604,60 +605,30 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     )
   `)
 
-  db.run(`
-    CREATE TABLE IF NOT EXISTS db_schema_migrations (
-      migration_id TEXT PRIMARY KEY,
-      applied_at INTEGER NOT NULL
-    )
-  `)
-  const runSchemaMigration = (migrationId: string, migrate: () => void): void => {
-    const applied = db.exec(
-      "SELECT 1 AS present FROM db_schema_migrations WHERE migration_id = ? LIMIT 1",
-      [migrationId]
-    )[0]?.values.length
-    if (applied) return
-    db.run("BEGIN")
-    try {
-      migrate()
-      db.run("INSERT INTO db_schema_migrations (migration_id, applied_at) VALUES (?, ?)", [
-        migrationId,
-        Date.now()
-      ])
-      db.run("COMMIT")
-    } catch (error) {
-      try {
-        db.run("ROLLBACK")
-      } catch {
-        // Preserve the original migration error.
-      }
-      throw error
-    }
-  }
+  runSchemaMigration(db, "design-push-grants-v1", () => db!.run(DESIGN_PUSH_GRANTS_SCHEMA))
 
-  runSchemaMigration("design-push-grants-v1", () => db!.run(DESIGN_PUSH_GRANTS_SCHEMA))
-
-  runSchemaMigration("turn-files-predecessor-v1", () => {
+  runSchemaMigration(db, "turn-files-predecessor-v1", () => {
     const columns = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "predecessor")) {
       db.run("ALTER TABLE turn_file_changes ADD COLUMN predecessor TEXT")
     }
   })
 
-  runSchemaMigration("turn-files-recovery-path-v1", () => {
+  runSchemaMigration(db, "turn-files-recovery-path-v1", () => {
     const columns = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "recovery_path")) {
       db.run("ALTER TABLE turn_file_changes ADD COLUMN recovery_path TEXT")
     }
   })
 
-  runSchemaMigration("turn-files-text-encodings-v1", () => {
+  runSchemaMigration(db, "turn-files-text-encodings-v1", () => {
     const columns = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "text_encodings")) {
       db.run("ALTER TABLE turn_file_changes ADD COLUMN text_encodings TEXT")
     }
   })
 
-  runSchemaMigration("turn-files-edit-evidence-v1", () => {
+  runSchemaMigration(db, "turn-files-edit-evidence-v1", () => {
     const columns = db.exec("PRAGMA table_info(turn_file_capture_events)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "edit_counts")) {
       db.run("ALTER TABLE turn_file_capture_events ADD COLUMN edit_counts TEXT")
@@ -669,7 +640,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
   })
 
   // Early summary previews included inferred Shell effects. Only file-tool evidence belongs here.
-  runSchemaMigration("turn-files-drop-inferred-shell-v1", () => {
+  runSchemaMigration(db, "turn-files-drop-inferred-shell-v1", () => {
     // A preview build could also leave an overflow sentinel on an exclusively Shell turn.
     db.run(`DELETE FROM turn_file_changes AS marker WHERE marker.path=''
       AND EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.thread=marker.thread AND f.turn=marker.turn AND f.shell=1)
@@ -679,7 +650,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     db.run("DELETE FROM turn_file_changes WHERE shell=1 AND note<>'混有 Shell 和文件工具的修改'")
   })
 
-  runSchemaMigration("thread-message-reasoning-v1", () => {
+  runSchemaMigration(db, "thread-message-reasoning-v1", () => {
     const columns = db.exec("PRAGMA table_info(thread_messages)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "reasoning")) {
       db.run("ALTER TABLE thread_messages ADD COLUMN reasoning TEXT")
@@ -793,7 +764,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     )
   `)
 
-  runSchemaMigration("thread-message-buckets-v1", () => {
+  runSchemaMigration(db, "thread-message-buckets-v1", () => {
     // One-time idempotent repair. The marker commits with the summary rows, so
     // CREATE-table/crash cannot make a non-empty transcript look empty forever.
     db.run(`
@@ -856,7 +827,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     )
   `)
 
-  runSchemaMigration("thread-subagent-buckets-v1", () => {
+  runSchemaMigration(db, "thread-subagent-buckets-v1", () => {
     // Same transactional marker for the sidecar buckets. Ordinary startup
     // after this one-time repair touches only O(bucket-count) metadata rows.
     db.run(`
@@ -1104,18 +1075,20 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
       DELETE FROM task_commit_bindings WHERE thread_id = OLD.thread_id;
     END;
   `)
-  runSchemaMigration("task-commit-binding-scope-v2", () => {
+  runSchemaMigration(db, "task-commit-binding-scope-v2", () => {
     const installedDefinition = () =>
       db.exec(
         "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'invalidate_task_commit_workspace'"
       )[0]?.values[0]?.[0]
     const previous = installedDefinition()
+    const hasSubject = db.exec("PRAGMA table_info(task_commit_bindings)")[0]?.values.some((row) => row[1] === "subject_kind")
+    const scope = hasSubject ? "subject_kind = 'thread' AND " : ""
     db.run("DROP TRIGGER IF EXISTS invalidate_task_commit_workspace")
     db.run(`
     CREATE TRIGGER invalidate_task_commit_workspace AFTER UPDATE OF metadata ON threads
-    WHEN EXISTS (SELECT 1 FROM task_commit_bindings WHERE thread_id = NEW.thread_id)
+    WHEN EXISTS (SELECT 1 FROM task_commit_bindings WHERE ${scope}thread_id = NEW.thread_id)
     BEGIN
-      DELETE FROM task_commit_bindings WHERE thread_id = NEW.thread_id AND (
+      DELETE FROM task_commit_bindings WHERE ${scope}thread_id = NEW.thread_id AND (
         workspace IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.workspacePath')
         OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.isWorktree')
           IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.isWorktree')
@@ -1136,7 +1109,58 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     `)
     // Compare SQLite's stored forms, including case-sensitive JSON paths. Old grants
     // have no record of scope transitions that the previous trigger failed to observe.
-    if (previous !== installedDefinition()) db.run("DELETE FROM task_commit_bindings")
+    const installed = installedDefinition()
+    if (previous !== installed && previous !== String(installed).replaceAll(scope || "\0", "")) {
+      db.run(hasSubject ? "DELETE FROM task_commit_bindings WHERE subject_kind = 'thread'" : "DELETE FROM task_commit_bindings")
+    }
+  })
+  runSchemaMigration(db, "task-commit-design-subject-v1", () => {
+    const tables = [
+      {
+        name: "task_commit_bindings",
+        columns: "thread_id, incarnation, workspace, version, card, repositories, dirty_at_selection, guards",
+        definition: `thread_id TEXT NOT NULL, incarnation TEXT NOT NULL, workspace TEXT NOT NULL,
+          version TEXT NOT NULL, card TEXT, repositories TEXT, dirty_at_selection TEXT, guards TEXT`,
+        key: "thread_id",
+        trigger: "delete_task_commit_binding"
+      },
+      {
+        name: "task_commit_receipts",
+        columns: "thread_id, call_id, digest, candidate, result, recorded",
+        definition: `thread_id TEXT NOT NULL, call_id TEXT NOT NULL, digest TEXT NOT NULL,
+          candidate TEXT, result TEXT, recorded INTEGER NOT NULL DEFAULT 0`,
+        key: "thread_id, call_id",
+        trigger: "delete_task_commit_receipts"
+      },
+      {
+        name: "task_commit_edits",
+        columns: "thread_id, version, path, before_hash, after_hash",
+        definition: `thread_id TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL,
+          before_hash TEXT, after_hash TEXT`,
+        key: "thread_id, version, path",
+        trigger: "delete_task_commit_edits"
+      }
+    ]
+    const workspaceTrigger = String(db.exec(
+      "SELECT sql FROM sqlite_schema WHERE name = 'invalidate_task_commit_workspace'"
+    )[0]?.values[0]?.[0])
+    db.run("DROP TRIGGER invalidate_task_commit_workspace")
+    for (const { name, columns, definition, key, trigger } of tables) {
+      db.run(`
+        DROP TRIGGER IF EXISTS ${trigger};
+        ALTER TABLE ${name} RENAME TO ${name}_before_subject;
+        CREATE TABLE ${name} (
+          subject_kind TEXT NOT NULL DEFAULT 'thread' CHECK(subject_kind IN ('thread','design')),
+          ${definition}, PRIMARY KEY(subject_kind, ${key})
+        );
+        INSERT INTO ${name} (${columns}) SELECT ${columns} FROM ${name}_before_subject;
+        DROP TABLE ${name}_before_subject;
+        CREATE TRIGGER ${trigger} AFTER DELETE ON threads
+        BEGIN DELETE FROM ${name} WHERE subject_kind = 'thread' AND thread_id = OLD.thread_id; END;
+      `)
+    }
+    db.run(workspaceTrigger.replaceAll("WHERE thread_id = NEW.thread_id",
+      "WHERE subject_kind = 'thread' AND thread_id = NEW.thread_id"))
   })
   ensureUiGuideSchema(db)
   ensureManagedRunSchedulesSchema(db)

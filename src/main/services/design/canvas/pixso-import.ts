@@ -14,6 +14,7 @@ import {
   normalizePixsoImageHash,
   PIXSO_LIMITS,
   type CanvasPixsoImportCommit,
+  type CanvasPixsoImportFile,
   type CanvasPixsoImportStage,
   type PixsoDecoderInput
 } from "../../../../shared/design-canvas-pixso-ipc"
@@ -106,18 +107,23 @@ async function validatePixsoImage(data: Buffer) {
 }
 
 export async function readPixsoBundle(
-  path: string,
+  source: string | CanvasPixsoImportFile,
   signal: AbortSignal = AbortSignal.timeout(PIXSO_LIMITS.timeout)
 ): Promise<PixsoDecoderInput> {
   signal.throwIfAborted()
-  const extension = extname(path).toLowerCase()
+  const fileName = typeof source === "string" ? basename(source) : source?.name
+  const extension = typeof fileName === "string" ? extname(fileName).toLowerCase() : ""
   if (extension !== ".zip" && extension !== ".json")
     throw new Error("请选择 Pixso ZIP 或 JSON 文件")
-  const bytes = await readInputFile(
-    path,
-    extension === ".zip" ? PIXSO_LIMITS.zip : PIXSO_LIMITS.json,
-    signal
-  )
+  const limit = extension === ".zip" ? PIXSO_LIMITS.zip : PIXSO_LIMITS.json
+  let bytes: Buffer
+  if (typeof source === "string") {
+    bytes = await readInputFile(source, limit, signal)
+  } else {
+    if (!(source.bytes instanceof ArrayBuffer) || !source.bytes.byteLength || source.bytes.byteLength > limit)
+      throw new Error(`请选择不超过 ${limit / (1024 * 1024)} MiB 的普通 Pixso 文件`)
+    bytes = Buffer.from(source.bytes)
+  }
   let jsonBytes: Buffer = bytes
   let images: Record<string, Uint8Array> | undefined
   if (extension === ".zip") {
@@ -203,7 +209,7 @@ export async function readPixsoBundle(
   return {
     kind: "pixso",
     json,
-    title: defaultImportTitle(basename(path), "Pixso 设计"),
+    title: defaultImportTitle(fileName, "Pixso 设计"),
     ...(images ? { images } : {})
   }
 }
@@ -236,7 +242,8 @@ export class CanvasPixsoImporter {
     workspace: string,
     target: PixsoImportTarget,
     progress: Progress,
-    assertCurrent: () => void
+    assertCurrent: () => void,
+    file?: CanvasPixsoImportFile
   ): Promise<CanvasPixsoImportStage | null> {
     if (typeof jobId !== "string" || !jobIdPattern.test(jobId))
       throw new Error("无效的 Pixso 导入任务")
@@ -259,25 +266,33 @@ export class CanvasPixsoImporter {
       expiry: setTimeout(() => this.cancel(ownerId, jobId), jobLifetime).unref()
     }
     this.jobs.set(jobId, job)
+    let signal: AbortSignal | undefined
     try {
       const workspacePath = await realpath(workspace)
       if (!(await stat(workspacePath)).isDirectory()) throw new Error("画布工作目录不可用")
       job.abort.signal.throwIfAborted()
-      progress("choosing")
-      const selection = await dialog.showOpenDialog(owner, {
-        title: "选择 Pixso 设计文件",
-        properties: ["openFile"],
-        filters: [{ name: "Pixso 设计（ZIP / JSON）", extensions: ["zip", "json"] }]
-      })
-      if (selection.canceled || !selection.filePaths[0] || job.abort.signal.aborted) {
-        this.cancel(job.owner, jobId)
-        return null
+      let source: string | CanvasPixsoImportFile
+      if (file === undefined) {
+        progress("choosing")
+        const selection = await dialog.showOpenDialog(owner, {
+          title: "选择 Pixso 设计文件",
+          properties: ["openFile"],
+          filters: [{ name: "Pixso 设计（ZIP / JSON）", extensions: ["zip", "json"] }]
+        })
+        if (selection.canceled || !selection.filePaths[0]) {
+          this.cancel(job.owner, jobId)
+          return null
+        }
+        source = selection.filePaths[0]
+      } else {
+        if (!file || typeof file !== "object") throw new Error("无效的 Pixso 文件")
+        source = file
       }
+      job.abort.signal.throwIfAborted()
       assertCurrent()
       progress("decoding")
-      const signal = AbortSignal.any([job.abort.signal, AbortSignal.timeout(PIXSO_LIMITS.timeout)])
-      const filePath = selection.filePaths[0]
-      const input = await readPixsoBundle(filePath, signal)
+      signal = AbortSignal.any([job.abort.signal, AbortSignal.timeout(PIXSO_LIMITS.timeout)])
+      const input = await readPixsoBundle(source, signal)
       const decoded = await decodeCanvasInView(input, signal, this.options)
       signal.throwIfAborted()
       assertCurrent()
@@ -287,7 +302,7 @@ export class CanvasPixsoImporter {
       progress("ready")
       return {
         jobId,
-        fileName: basename(filePath),
+        fileName: typeof source === "string" ? basename(source) : source.name,
         defaultTitle: input.title,
         pages: decoded.pages.map(({ id, name }) => ({ id, name }))
       }
@@ -295,6 +310,12 @@ export class CanvasPixsoImporter {
       const cancelled = job.abort.signal.aborted
       this.cancel(job.owner, jobId)
       if (cancelled) return null
+      if (
+        signal?.aborted &&
+        signal.reason instanceof DOMException &&
+        signal.reason.name === "TimeoutError"
+      )
+        throw new Error("读取或解码 Pixso 设计文件超时", { cause: error })
       throw error
     }
   }

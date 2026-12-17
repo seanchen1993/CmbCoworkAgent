@@ -14,14 +14,17 @@ export const LayersPanel = defineComponent({
     adapter: {
       type: Object as PropType<ReturnType<typeof createOpenPencilAdapter>>,
       required: true
-    }
+    },
+    collapsed: Boolean
   },
-  setup({ adapter }) {
+  setup(props) {
+    const { adapter } = props
     const { editor, ui } = adapter
     const panel = ref<HTMLElement | null>(null)
     const collapsed = reactive(new Map<string, Set<string>>())
     const renaming = ref("")
     let revealSequence = 0
+    let pendingReveal: { sequence: number; pageId: string; layerId: string } | undefined
 
     function toggleCollapsed(id: string) {
       const pageId = editor.state.currentPageId
@@ -37,17 +40,41 @@ export const LayersPanel = defineComponent({
       )
     }
 
+    function revealSelection() {
+      const reveal = pendingReveal
+      if (!reveal || props.collapsed) return
+      void nextTick(() => {
+        const sidebar = panel.value
+        if (props.collapsed || pendingReveal?.sequence !== reveal.sequence || !sidebar ||
+            editor.state.currentPageId !== reveal.pageId || !editor.state.selectedIds.has(reveal.layerId)) return
+        pendingReveal = undefined
+        const button = layerButton(reveal.layerId)
+        if (!button || !sidebar.clientHeight) return
+        const top = sidebar.getBoundingClientRect().top + sidebar.clientTop
+        const bottom = top + sidebar.clientHeight
+        const rect = button.getBoundingClientRect()
+        if (rect.top < top) sidebar.scrollTop += rect.top - top
+        else if (rect.bottom > bottom) sidebar.scrollTop += rect.bottom - bottom
+      })
+    }
+
     watch(() => ui.documentVersion, () => {
       collapsed.clear()
       renaming.value = ""
+      pendingReveal = undefined
     }, { flush: "sync" })
     watch(() => editor.state.currentPageId, () => {
       renaming.value = ""
+      pendingReveal = undefined
+    }, { flush: "sync" })
+    watch(() => props.collapsed, (hidden) => {
+      if (hidden) renaming.value = ""
+      else revealSelection()
     })
     const listeners = [
       editor.onEditorEvent("graph:replaced", (graph) => {
         renaming.value = ""
-        revealSequence++
+        pendingReveal = undefined
         for (const [pageId, ids] of collapsed) {
           if (graph.getNode(pageId)?.type !== "CANVAS") {
             collapsed.delete(pageId)
@@ -60,8 +87,10 @@ export const LayersPanel = defineComponent({
         collapsed.delete(id)
         for (const ids of collapsed.values()) ids.delete(id)
         if (renaming.value === id) renaming.value = ""
+        if (pendingReveal?.layerId === id || pendingReveal?.pageId === id) pendingReveal = undefined
       }),
       editor.onEditorEvent("selection:changed", (ids, previous) => {
+        pendingReveal = undefined
         const sequence = ++revealSequence
         if (ui.replacing) return
         const pageId = editor.state.currentPageId
@@ -78,19 +107,8 @@ export const LayersPanel = defineComponent({
             }
           }
         }
-        const last = added[added.length - 1]
-        void nextTick(() => {
-          const sidebar = panel.value
-          if (sequence !== revealSequence || !sidebar || editor.state.currentPageId !== pageId ||
-              !editor.state.selectedIds.has(last)) return
-          const button = layerButton(last)
-          if (!button) return
-          const top = sidebar.getBoundingClientRect().top + sidebar.clientTop
-          const bottom = top + sidebar.clientHeight
-          const rect = button.getBoundingClientRect()
-          if (rect.top < top) sidebar.scrollTop += rect.top - top
-          else if (rect.bottom > bottom) sidebar.scrollTop += rect.bottom - bottom
-        })
+        pendingReveal = { sequence, pageId, layerId: added[added.length - 1] }
+        revealSelection()
       })
     ]
     onScopeDispose(() => listeners.forEach((off) => off()))
@@ -227,7 +245,13 @@ export const LayersPanel = defineComponent({
       void ui.version
       const pages = editor.getPages()
       const page = editor.graph.getNode(editor.state.currentPageId)
-      return h("aside", { ref: panel, class: "editor-sidebar editor-layers", "aria-label": "图层树" }, [
+      return h("aside", {
+        ref: panel,
+        id: "canvas-layers-panel",
+        class: "editor-sidebar editor-layers",
+        "aria-label": "图层树",
+        hidden: props.collapsed
+      }, [
         h("label", { class: "page-picker" }, [
           "页面",
           h(

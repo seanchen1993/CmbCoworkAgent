@@ -112,10 +112,10 @@ export class ImUnifiedBotService {
     })
     this.turnQueue = new ImConversationTurnQueue(createImTurnQueueHandler(this.runner))
     this.commandRouter = new ImCommandRouter({
-      abortCurrent: (conversationKey, threadId) =>
-        this.turnQueue.abortCurrentImEvent(conversationKey, undefined, threadId),
-      getCurrentEventId: (conversationKey, threadId) =>
-        this.turnQueue.getCurrentEventId(conversationKey, threadId)
+      abortCurrent: (conversationKey, threadId, subjectKind) =>
+        this.turnQueue.abortCurrentImEvent(conversationKey, undefined, threadId, subjectKind),
+      getCurrentEventId: (conversationKey, threadId, subjectKind) =>
+        this.turnQueue.getCurrentEventId(conversationKey, threadId, subjectKind)
     })
     // This instance, not a module singleton: a target-bind click has to reach
     // the router that can see the live turn queue.

@@ -35,7 +35,8 @@ export function usePersistentRequirementDesignEntry(
       }
       const targetSessionId = nextEntry.htmlId || sessionId
       setTransientEntry({ sessionId: targetSessionId, entry: nextEntry })
-      if (nextEntry.htmlId) {
+      // Reverse bindings live in the requirement manifest and may share a design session.
+      if (nextEntry.htmlId && !nextEntry.preserveDesignWorkspace) {
         storeActiveRequirementDesignEntry(nextEntry, nextEntry.htmlId)
         setRevision((current) => current + 1)
       }

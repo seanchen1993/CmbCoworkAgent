@@ -1,7 +1,8 @@
+import "../src/engine-extensions/install.mjs"
 import type { SceneNode } from "@open-pencil/scene-graph"
 import assert from "node:assert/strict"
 import { getWorldMatrix } from "@open-pencil/scene-graph/coordinate"
-import { pixsoFixture } from "../../../tests/support/pixso-fixture"
+import { pixsoCalendar, pixsoColumnTable, pixsoFixture, pixsoSortAndChevron } from "../../../tests/support/pixso-fixture"
 import { restorePixsoScene } from "../src/pixso-scene-engine"
 import { exportSceneJson, loadSceneJson } from "../src/scene-json"
 import { mergeCanvasRoots } from "../../../src/main/services/design/canvas/dom-to-scene"
@@ -35,8 +36,9 @@ const mask = find("37:83")
 assert.equal(mask.maskType, "VECTOR")
 assert.equal(mask.isMask, true)
 assert.equal(mask.independentCorners, true)
-assert.equal(mask.independentStrokeWeights, false)
+assert.equal(mask.independentStrokeWeights, true)
 assert.equal(mask.strokeWeight, 1)
+assert.deepEqual([mask.borderTopWeight, mask.borderRightWeight, mask.borderBottomWeight, mask.borderLeftWeight], [0, 0, 0, 0])
 assert.equal(mask.fills[0].color.a, 1)
 assert.equal(mask.fills[1].type, "SOLID")
 assert.equal(mask.fills[1].opacity, 0.6)
@@ -325,7 +327,7 @@ assert.ok(imageRect.fills.every((fill) => fill.imageHash === embeddedHash))
 assert.equal(imageRect.fills[0].imageScaleMode, "FILL")
 assert.equal(imageRect.fills[0].imageTransform, undefined)
 assert.equal(imageRect.fills[0].scale, undefined)
-assert.deepEqual(imageRect.fills[0].filters, { contrast: 0.25, temperature: -0.1 })
+assert.deepEqual(imageRect.fills[0].filters, { contrast: 0.25, temperature: -0.1, hue: 0.5 })
 assert.equal(imageRect.fills[1].imageScaleMode, "CROP")
 assert.deepEqual(imageRect.fills[1].imageTransform, {
   m00: 0.5,
@@ -358,6 +360,7 @@ assert.deepEqual(loadedMerged.graph.images.get(embeddedHash), pngA)
 assert.deepEqual(loadedMerged.graph.images.get(`${embeddedHash}_1`), pngB)
 const mergedRoots = loadedMerged.graph.getChildren(loadedMerged.pageId)
 assert.equal(mergedRoots[1].fills[0].imageHash, `${embeddedHash}_1`)
+assert.deepEqual(mergedRoots[1].fills[0].filters, imageRect.fills[0].filters)
 
 const sceneSize = Buffer.byteLength(JSON.stringify(imageScene))
 const budget = { maxBytes: sceneSize, errorMessage: "Pixso 画布超过大小限制" }
@@ -466,3 +469,224 @@ assert.throws(() => mergeCanvasRoots(target, { scene: wrappedScene, diagnostics:
   "empty-page", domSceneEngine, undefined, wrappedPages[1].id), /页面或导入画板无效/)
 
 console.log("Pixso editable scene, geometry, diagnostics and selected-page merge passed")
+
+const restore = (nodes: unknown[]): ReturnType<typeof restorePixsoScene> =>
+  restorePixsoScene(JSON.stringify(nodes), "Pixso fidelity")
+const sourceNode = (result: { graph: typeof graph }, id: string): SceneNode => {
+  const node = [...result.graph.getAllNodes()].find((candidate) => candidate.source.id === id)
+  assert.ok(node, id)
+  return node
+}
+const close = (actual: number, expected: number): void =>
+  assert.ok(Math.abs(actual - expected) < 0.0002, `${actual} differs from ${expected}`)
+
+const fidelity = restore([...pixsoSortAndChevron, pixsoCalendar])
+const flipped = sourceNode(fidelity, "sort-bottom")
+assert.equal(flipped.flipY, true)
+assert.equal(flipped.width, 5.744140625)
+assert.equal(flipped.height, 4.101806640625)
+close(flipped.vectorNetwork!.vertices[2].x, 5.7441)
+assert.equal(flipped.strokeAlign, "CENTER")
+
+const chevron = sourceNode(fidelity, "I14:1389;2:64655")
+close(chevron.width, 10.6667)
+close(chevron.height, 5.3333)
+const chevronTransform = getWorldMatrix(chevron, fidelity.graph)
+const expectedChevronTransform = [0, -1, 10.666666, 1, 0, 2.6666665, 0, 0, 1]
+expectedChevronTransform.forEach((term, index) => close(chevronTransform[index], term))
+assert.equal(chevron.vectorNetwork!.vertices[0].strokeCap, "ROUND")
+close(chevron.vectorNetwork!.vertices[2].x, 10.6667)
+assert.deepEqual(chevron.vectorNetwork!.regions, [])
+
+const chevronExport = pixsoSortAndChevron[1].children[0]
+const chevronInput = { ...chevronExport, id: "path-fallback", vectorNetwork: undefined }
+const openPaths = restore([
+  { ...chevronInput, vectorPaths: [{ data: "M0 0 h10 v4", windingRule: "EVENODD" }] },
+  {
+    ...chevronInput,
+    id: "no-winding",
+    vectorPaths: [{ data: "M0 0 h10 v4 Z", windingRule: "NONE" }]
+  },
+  {
+    ...chevronInput,
+    id: "explicit-open",
+    vectorNetwork: { regions: [] },
+    fills: [{ type: "SOLID", color: { r: 1 } }],
+    vectorPaths: [{ data: "M0 0 h10 v4 Z", windingRule: "EVENODD" }]
+  },
+  { id: "line-default", type: "LINE", width: 10 }
+])
+for (const id of ["path-fallback", "no-winding", "explicit-open"])
+  assert.deepEqual(sourceNode(openPaths, id).vectorNetwork!.regions, [])
+assert.equal(sourceNode(openPaths, "line-default").strokeAlign, "CENTER")
+
+assert.equal(sourceNode(fidelity, "2:112144").booleanOperation, "SUBTRACT")
+assert.equal(sourceNode(fidelity, "calendar-union").booleanOperation, "UNION")
+assert.equal(sourceNode(fidelity, "calendar-base").vectorNetwork!.vertices[2].y, 22 / 3)
+const explicit = {
+  ...pixsoCalendar.children[0].children[0],
+  id: "explicit-union",
+  booleanOperation: "UNION"
+}
+assert.equal(sourceNode(restore([explicit]), explicit.id).booleanOperation, "UNION")
+
+const alreadyScaled = restore([
+  {
+    id: "already-scaled",
+    type: "INSTANCE",
+    width: 16,
+    height: 16,
+    children: [
+      {
+        ...chevronInput,
+        width: 10,
+        height: 4,
+        vectorNetwork: {
+          vertices: [
+            { x: 0, y: 0 },
+            { x: 5, y: 4 },
+            { x: 10, y: 0 }
+          ],
+          segments: [
+            { start: 0, end: 1, tangentStart: { x: 1, y: 1 } },
+            { start: 1, end: 2 }
+          ],
+          regions: []
+        },
+        vectorPaths: [{ data: "M0 0 L5 4 L10 0", windingRule: "NONE" }]
+      }
+    ]
+  }
+])
+assert.deepEqual(
+  sourceNode(alreadyScaled, "path-fallback").vectorNetwork!.segments[0].tangentStart,
+  { x: 1, y: 1 }
+)
+
+const curvedPath = { data: "M 0 0 C 0 5.333333 8 5.333333 8 0", windingRule: "NONE" }
+const curvedInput = {
+  id: "curve",
+  type: "VECTOR",
+  width: 8,
+  height: 4,
+  vectorNetwork: {
+    vertices: [{ x: 0, y: 0, cornerRadius: 1.5 }, { x: 12, y: 0 }],
+    segments: [{ start: 0, end: 1, tangentStart: { x: 0, y: 8 }, tangentEnd: { x: 0, y: 8 } }],
+    regions: []
+  },
+  vectorPaths: [curvedPath]
+}
+const curves = restore([{
+  id: "curve-instance",
+  type: "INSTANCE",
+  children: [
+    curvedInput,
+    { ...curvedInput, id: "malformed-sibling-path", vectorPaths: [curvedPath, { data: "invalid" }] }
+  ]
+}])
+const curved = sourceNode(curves, "curve").vectorNetwork!
+close(curved.segments[0].tangentStart.y, 16 / 3)
+close(curved.vertices[0].cornerRadius!, 1)
+assert.equal(sourceNode(curves, "malformed-sibling-path").vectorNetwork!.vertices[1].x, 12)
+
+const paintStyle = {
+  id: "style-blue",
+  type: "FRAME",
+  styleType: "FILL",
+  fills: [{ type: "SOLID", color: { b: 1 } }]
+}
+const richTextInput = {
+  id: "styled-runs",
+  type: "TEXT",
+  characters: "AB",
+  fills: "mixed",
+  maxLines: 1,
+  styledTextSegments: [
+    { start: 0, end: 1, fillStyleId: "style-blue" },
+    { start: 1, end: 2, fillStyleId: "missing", fills: [{ type: "SOLID", color: { r: 1 } }] }
+  ]
+}
+const compat = restore([
+  richTextInput,
+  paintStyle,
+  { ...richTextInput, id: "empty-runs", fills: [], textTruncation: "DISABLED" },
+  {
+    id: "side-weights",
+    type: "RECTANGLE",
+    strokeWeight: 1,
+    strokeTopWeight: 0,
+    individualStrokeWeights: { top: 5, right: 2 },
+    strokes: [{ type: "SOLID", color: { b: 1 } }]
+  },
+  {
+    id: "zero-weight",
+    type: "RECTANGLE",
+    strokeWeight: 0,
+    strokes: [{ type: "SOLID", color: { b: 1 } }]
+  }
+])
+const runs = sourceNode(compat, "styled-runs")
+assert.equal(runs.textTruncation, "ENDING")
+assert.equal(runs.fills[0].color.b, 1)
+assert.equal(runs.styleRuns[0].style.fillStyleId, paintStyle.id)
+assert.equal(runs.styleRuns[0].style.fills?.[0].color.b, 1)
+assert.equal(runs.styleRuns[1].style.fills?.[0].color.r, 1)
+assert.ok(compat.diagnostics.some(({ code }) => code === "pixso-style-dependency"))
+const intentionallyEmpty = sourceNode(compat, "empty-runs")
+assert.deepEqual(intentionallyEmpty.fills, [])
+assert.equal(intentionallyEmpty.textTruncation, "DISABLED")
+const weighted = sourceNode(compat, "side-weights")
+assert.equal(weighted.independentStrokeWeights, true)
+assert.deepEqual(
+  [
+    weighted.borderTopWeight,
+    weighted.borderRightWeight,
+    weighted.borderBottomWeight,
+    weighted.borderLeftWeight
+  ],
+  [0, 2, 0, 0]
+)
+assert.equal(sourceNode(compat, "zero-weight").strokes[0].weight, 0)
+const compatMerge = mergeCanvasRoots(
+  target,
+  {
+    scene: JSON.parse(exportSceneJson(compat.graph, compat.page.id, 0)),
+    diagnostics: []
+  },
+  "pixso-text-runs",
+  domSceneEngine
+)
+const mergedRuns = sourceNode(loadSceneJson(JSON.stringify(compatMerge.scene)), "styled-runs")
+assert.notEqual(mergedRuns.styleRuns[0].style.fillStyleId, "style-blue")
+assert.ok(mergedRuns.styleRuns[0].style.fillStyleId)
+assert.equal(mergedRuns.styleRuns[0].style.fills?.[0].color.b, 1)
+
+const table = restore([pixsoColumnTable()])
+const cell = sourceNode(table, "I2:111828;row-1")
+const seam = (node: SceneNode): SceneNode["pluginData"][number] | undefined =>
+  node.pluginData.find(
+    ({ pluginId, key }) => pluginId === "cmb-design-canvas" && key === "pixso-table-edges"
+  )
+assert.ok(seam(cell))
+assert.equal(cell.x, 0)
+assert.equal(cell.y, 48)
+assert.equal(cell.width, 108)
+assert.equal(getWorldMatrix(cell, table.graph)[2], -2157.5714111328125)
+const tableMerge = mergeCanvasRoots(
+  target,
+  {
+    scene: JSON.parse(exportSceneJson(table.graph, table.page.id, 0)),
+    diagnostics: []
+  },
+  "pixso-table",
+  domSceneEngine
+)
+const reopenedCell = sourceNode(loadSceneJson(JSON.stringify(tableMerge.scene)), "I2:111828;row-1")
+assert.deepEqual(seam(reopenedCell), seam(cell))
+assert.deepEqual(
+  [reopenedCell.x, reopenedCell.y, reopenedCell.width, reopenedCell.height],
+  [0, 48, 108, 68]
+)
+assert.equal(seam(sourceNode(restore([pixsoColumnTable(1)]), "I2:111828;row-1")), undefined)
+
+console.log("Pixso instance vectors, table seams, stroke weights and text compatibility passed")

@@ -34,6 +34,7 @@ try {
       missingWorkspace: { surface: "harness-project", workspacePath: null },
       workflowChild: { surface: "harness-project", threadId: "task-A__wf_child" },
       feature: { surface: "harness-project" },
+      design: { surface: "design" },
       project: { surface: "harness-feature-session" }
     }
     function Fixture() {
@@ -82,8 +83,9 @@ try {
   })
   await server.listen()
   browser = await chromium.launch().catch((error) => {
-    if (process.platform !== "win32") throw error
-    return chromium.launch({ channel: "msedge" })
+    if (process.platform === "win32") return chromium.launch({ channel: "msedge" })
+    if (!(error instanceof Error) || !error.message.includes("Executable doesn't exist")) throw error
+    return chromium.launch({ channel: "chrome", headless: true })
   })
   const page = await browser.newPage({ viewport: { width: 920, height: 580 } })
   page.on("pageerror", (error) => console.error(error))
@@ -105,6 +107,7 @@ try {
     window.confirmed = []
     window.commits = []
     window.bindingReads = []
+    window.bindingOpens = []
     window.api = {
       taskCards: {
         list: async ({ includeArchived }) => ({
@@ -140,7 +143,7 @@ try {
           window.bindingReads.push(threadId)
           return binding
         },
-        open: async () => ({
+        open: async (target) => (window.bindingOpens.push(target), {
           token: "editor",
           repositories: binding?.repositoryPaths ?? [primary],
           selected: binding?.repositoryPaths ?? [primary],
@@ -170,6 +173,13 @@ try {
     assert.equal(await button("任务提交设置").count(), 0, hiddenCase)
   }
   assert.deepEqual(await page.evaluate(() => window.bindingReads), [])
+  await view.selectOption("design")
+  await button("更多会话设置").click()
+  await button("任务提交设置").click()
+  await page.getByRole("dialog", { name: "本任务的 Git 提交" }).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.bindingOpens.at(-1)), { kind: "design", id: "task-A" })
+  await page.keyboard.press("Escape")
+  await page.getByRole("dialog", { name: "本任务的 Git 提交" }).waitFor({ state: "hidden" })
   await view.selectOption("feature")
   await button("任务提交设置").waitFor()
   await view.selectOption("project")

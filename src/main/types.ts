@@ -755,6 +755,7 @@ export interface BuiltinRobotFeatureBindingStatus {
 
 export interface BuiltinRobotThreadGrantStatus {
   kind: "thread"
+  subjectKind?: "design"
   grantId: string
   threadId: string
   title: string
@@ -782,6 +783,7 @@ export interface BuiltinRobotRemoteAccessOverview {
   routeAvailable: boolean
   routeReason: string | null
   activeRoute: BuiltinRobotRouteStatus | null
+  designConversations?: Array<{ id: string; workspacePath: string; title: string }>
   threadGrants: BuiltinRobotThreadGrantStatus[]
   featureGrants: BuiltinRobotFeatureGrantStatus[]
 }

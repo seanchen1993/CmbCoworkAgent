@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import type { BuiltinRobotRemoteAccessOverview, Thread } from "@/types"
 import { BOT_WORK_REMOTE_ACCESS_BLOCKED } from "../../../shared/bots/conversation"
+import type { ConversationSubject } from "../../../shared/conversation-subject"
 
 export function botWorkRemoteAccessBlockedReason(
   thread: Pick<Thread, "metadata"> | null | undefined
@@ -31,10 +32,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function accessForThread(overview: BuiltinRobotRemoteAccessOverview, threadId: string) {
+function accessForThread(
+  overview: BuiltinRobotRemoteAccessOverview,
+  threadId: string,
+  kind: ConversationSubject["kind"]
+) {
   return {
     threadId,
-    grant: overview.threadGrants.find((grant) => grant.threadId === threadId),
+    kind,
+    grant: overview.threadGrants.find(
+      (grant) => grant.threadId === threadId && (grant.subjectKind ?? "thread") === kind
+    ),
     routeAvailable: overview.routeAvailable,
     routeReason: overview.routeReason
   }
@@ -47,6 +55,18 @@ export function useThreadRemoteAccess(
   const threadId = isBuiltinRobotThreadRemoteAccessEligible(currentThread)
     ? currentThread?.thread_id
     : undefined
+  return useConversationRemoteAccess("thread", threadId, botWorkRemoteAccessBlockedReason(currentThread))
+}
+
+export function useDesignRemoteAccess(sessionId: string | undefined) {
+  return useConversationRemoteAccess("design", sessionId, null)
+}
+
+function useConversationRemoteAccess(
+  kind: ConversationSubject["kind"],
+  threadId: string | undefined,
+  botWorkBlocked: string | null
+) {
   const [snapshot, setSnapshot] = useState<ReturnType<typeof accessForThread> | null>(null)
   const [loading, setLoading] = useState(false)
   const [pending, setPending] = useState(false)
@@ -67,7 +87,7 @@ export function useThreadRemoteAccess(
       try {
         const next = await window.api.builtinRobot.getRemoteAccess()
         if (request !== session.version) return
-        setSnapshot(accessForThread(next, threadId))
+        setSnapshot(accessForThread(next, threadId, kind))
         setLoadError(null)
       } catch (error) {
         if (request !== session.version) return
@@ -85,15 +105,14 @@ export function useThreadRemoteAccess(
       session.version++
       unsubscribe()
     }
-  }, [threadId])
+  }, [kind, threadId])
 
   if (!threadId) return null
 
-  const access = snapshot?.threadId === threadId ? snapshot : null
+  const access = snapshot?.threadId === threadId && snapshot.kind === kind ? snapshot : null
   const grant = access?.grant
   const enabled = grant?.state === "active"
   const routeAvailable = access?.routeAvailable === true
-  const botWorkBlocked = botWorkRemoteAccessBlockedReason(currentThread)
   const toggleDisabled =
     pending || loading || (!enabled && (!routeAvailable || Boolean(botWorkBlocked)))
 
@@ -102,9 +121,12 @@ export function useThreadRemoteAccess(
     if (!session || toggleDisabled) return
     setPending(true)
     try {
-      const next = await window.api.builtinRobot.setThreadRemoteAccess(threadId, nextEnabled)
+      const next = await window.api.builtinRobot.setThreadRemoteAccess(
+        kind === "design" ? { kind, id: threadId } : threadId,
+        nextEnabled
+      )
       if (session !== sessionRef.current) return
-      setSnapshot(accessForThread(next, threadId))
+      setSnapshot(accessForThread(next, threadId, kind))
       setLoadError(null)
       toast.success(nextEnabled ? "当前会话已接入招乎" : "当前会话已停止接入招乎")
     } catch (error) {

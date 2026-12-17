@@ -1,3 +1,4 @@
+import type { ConversationSubject } from "../../shared/conversation-subject"
 import {
   attachmentArchiveHistory,
   createChatImageMiddleware,
@@ -141,6 +142,7 @@ import {
   readOnlyShellExecutionContext,
   type SkillHookContextProvider
 } from "./local-sandbox"
+import { ensureBundledMacRipgrepOnPath } from "./ripgrep"
 import { foregroundCommandCall, foregroundCommandEvidence } from "./foreground-command-evidence"
 import { taskCommitCall, withTaskCommitCall } from "./task-commit-call"
 import { createFileObserver } from "../services/turn-file-client"
@@ -1003,7 +1005,7 @@ function createGradedToolConcurrencyMiddleware(
   })
 }
 
-function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
+function createTrustedToolFilePreviewContextMiddleware(threadId: string, subject?: ConversationSubject) {
   return createMiddleware({
     name: "trustedToolFilePreviewContext",
     wrapToolCall: (request, handler) => {
@@ -1011,7 +1013,7 @@ function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
       const toolCallId = toolCall?.id?.trim()
       const toolName = toolCall?.name?.trim()
       if (toolName === "execute" && toolCallId) {
-        return withTaskCommitCall(threadId, toolCallId, () => handler(request))
+        return withTaskCommitCall(threadId, toolCallId, () => handler(request), subject)
       }
       if (
         !toolCallId ||
@@ -1023,7 +1025,7 @@ function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
       const invoke = () => runWithTrustedToolFilePreviewContext({ threadId, toolCallId, toolName }, () =>
         handler(request)
       )
-      return toolName === "read_file" ? invoke() : withTaskCommitCall(threadId, toolCallId, invoke)
+      return toolName === "read_file" ? invoke() : withTaskCommitCall(threadId, toolCallId, invoke, subject)
     }
   })
 }
@@ -1324,7 +1326,7 @@ export interface CapturedSystemPromptPreview {
 const systemPromptPreviewByThread = new Map<string, CapturedSystemPromptPreview>()
 const MAX_SYSTEM_PROMPT_PREVIEW_ENTRIES = 10
 
-function setCapturedSystemPromptPreview(preview: CapturedSystemPromptPreview): void {
+export function setCapturedSystemPromptPreview(preview: CapturedSystemPromptPreview): void {
   systemPromptPreviewByThread.delete(preview.threadId)
   systemPromptPreviewByThread.set(preview.threadId, preview)
 
@@ -2667,6 +2669,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onToolFailureSignal,
     sideConversationSignal,
     onFinalSystemPrompt,
+    systemPromptPreviewId,
+    taskCommitSubject,
     onFailureFuseNotice,
     onTurnCompletionRecovery,
     checkFinalDelivery,
@@ -2679,6 +2683,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     toolStrategy = "standard",
     conciseModeEnabled = false
   }: {
+    systemPromptPreviewId?: string
+    taskCommitSubject?: ConversationSubject
     onFinalSystemPrompt?: (prompt: string) => void
     onTaskSubagentPromptsResolved?: (prompts: Array<{ name: string; systemPrompt: string }>) => void
     onToolFailureSignal?: (input: RuntimeToolFailure) => FailureFuseDecision | void
@@ -3236,7 +3242,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           })
         ]
       : []),
-    ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId)] : []),
+    ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId, taskCommitSubject)] : []),
     todoListMiddleware(),
     createFsMiddleware(),
     ...(threadId ? [createTaskMmdMiddleware({ threadId, scope: "subagent" })] : []),
@@ -3440,7 +3446,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             wrapModelCall: (request: any, handler: any) => {
               setCapturedSystemPromptPreview({
-                threadId,
+                threadId: systemPromptPreviewId ?? threadId,
                 prompt: stringifySystemPromptForPreview(request.systemMessage),
                 updatedAt: Date.now()
               })
@@ -5324,6 +5330,8 @@ export interface CreateAgentRuntimeOptions {
   /** Domain-specific guidance for main-agent file tools; never inherited by Task subagents. */
   mainFilesystemToolDescriptions?: Record<string, string>
   /** Domain-specific middleware for the main agent only. */
+  systemPromptPreviewId?: string
+  taskCommitSubject?: ConversationSubject
   mainMiddleware?: Array<ReturnType<typeof createMiddleware>>
   /** Trusted host main-Bot role; never inherited by independent/project executors. */
   botCommunication?: boolean
@@ -5869,14 +5877,17 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   }
   const rgDir = join(resourceBase, "bin", process.platform)
   const rgBin = join(rgDir, process.platform === "win32" ? "rg.exe" : "rg")
-  const rgExists = await pathExists(rgBin)
-  // Mutate process.env.PATH so deepagents' internal ripgrepSearch
-  // (spawns "rg" without custom env, inherits process.env) can find it.
-  const paths = (process.env.PATH ?? "").split(delimiter)
-  if (rgExists && !paths.includes(rgDir)) {
-    process.env.PATH = `${rgDir}${delimiter}${process.env.PATH ?? ""}`
+  // deepagents spawns "rg" with the inherited PATH. On macOS an executable
+  // may exist but fail to load on this OS or without its native libraries.
+  const rgAvailable =
+    process.platform === "darwin"
+      ? await ensureBundledMacRipgrepOnPath(rgBin)
+      : await pathExists(rgBin)
+  if (process.platform !== "darwin" && rgAvailable) {
+    const paths = (process.env.PATH ?? "").split(delimiter)
+    if (!paths.includes(rgDir)) process.env.PATH = `${rgDir}${delimiter}${process.env.PATH ?? ""}`
   }
-  console.log(`[Runtime] ripgrep bin: ${rgBin}, exists: ${rgExists}, platform: ${process.platform}`)
+  console.log(`[Runtime] ripgrep bin: ${rgBin}, available: ${rgAvailable}, platform: ${process.platform}`)
 
   // Codex Windows sandbox (unelevated): reuse rgDir which already points to resources/bin/win32
   const codexExePath = join(rgDir, "codex.exe")
@@ -5916,7 +5927,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       : undefined,
     onTaskCommitEdit: (file, before, after) => {
       const version = callBinding()?.version
-      if (version) recordTaskCommitEdit(threadId, version, file, before, after)
+      if (version) recordTaskCommitEdit(options.taskCommitSubject ?? threadId, version, file, before, after)
     },
     worktreeIsolation: options.worktreeIsolation,
     virtualMode: false,
@@ -6193,6 +6204,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     threadId === approvalThreadId && !options.worktreeIsolation
       ? {
           threadId,
+          subject: options.taskCommitSubject,
           canReview: () => !options.botCommunication && !managedExecution && canDisplayTaskCommitReview() &&
             BrowserWindow.getAllWindows().some(win => !win.isDestroyed())
         }
@@ -7888,6 +7900,8 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     outputStyle,
     toolStrategy: windowsSandbox === "readonly" ? "standard" : toolStrategy,
     onFinalSystemPrompt,
+    systemPromptPreviewId: options.systemPromptPreviewId,
+    taskCommitSubject: options.taskCommitSubject,
     filesystemSystemPrompt,
     mainFilesystemToolDescriptions: options.mainFilesystemToolDescriptions,
     subagentExtraSystemPrompt: taskSubagentExtraSystemPrompt,

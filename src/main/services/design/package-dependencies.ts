@@ -328,7 +328,8 @@ export function copySingleHtmlWithDependencies(
 export function auditPackageDependencies(
   filesRoot: string,
   entryPath: string,
-  files: string[]
+  files: string[],
+  htmlOverride?: string
 ): PackageDependencyAuditResult {
   const fileSet = new Set(files)
   const fileLower = new Set(files.map((item) => item.toLowerCase()))
@@ -366,8 +367,8 @@ export function auditPackageDependencies(
   }
 
   const entryFile = path.join(filesRoot, entryPath)
-  if (fs.existsSync(entryFile) && fs.statSync(entryFile).isFile()) {
-    const html = fs.readFileSync(entryFile, "utf8")
+  if (htmlOverride !== undefined || (fs.existsSync(entryFile) && fs.statSync(entryFile).isFile())) {
+    const html = htmlOverride ?? fs.readFileSync(entryFile, "utf8")
     for (const item of extractHtmlReferences(html)) {
       const parsed = stripReferenceQueryAndDecode(item.reference)
       if (parsed.remote) {

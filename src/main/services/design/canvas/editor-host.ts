@@ -41,6 +41,7 @@ interface ActiveEditor {
   rejectReady: (error: Error) => void
   theme?: CanvasEditorThemeUpdate
   themeSubscribed: boolean
+  documentId?: string
 }
 
 interface EditorAttachmentOptions {
@@ -282,6 +283,34 @@ export class DesignCanvasEditorHost {
     )
   }
 
+  async selectRequirementPage(parent: BrowserWindow, request: {
+    sessionId: string; attachmentId: string; pageId?: string
+  }): Promise<{ pageId: string }> {
+    const active = this.active
+    const documentId = `${request?.sessionId}/${request?.attachmentId}`
+    if (!active || active.parent !== parent || active.closing || active.documentId !== documentId) {
+      throw new Error("画布已切换，请重新打开设计页面")
+    }
+    if (request.pageId !== undefined && (typeof request.pageId !== "string" || request.pageId.length > 256)) {
+      throw new Error("画布页面标识无效")
+    }
+    const operation = active.tail.then(async () => {
+      if (this.active !== active || active.closing || active.documentId !== documentId) {
+        throw new Error("画布已切换，请重新打开设计页面")
+      }
+      if (request.pageId) {
+        const state = await this.send(active, { type: "set_target", pageId: request.pageId, selectedNodeIds: [] }, {})
+        if (!("pageId" in state) || state.pageId !== request.pageId) throw new Error("画布页面已变更")
+        return { pageId: state.pageId }
+      }
+      const current = await this.send(active, { type: "get_state" }, {})
+      if (!("pageId" in current)) throw new Error("无法读取当前画布页面")
+      return { pageId: current.pageId }
+    })
+    active.tail = operation.catch(() => undefined)
+    return operation
+  }
+
   command(command: CanvasCommand, options: CommandOptions = {}): Promise<CanvasCommandValue> {
     const active = this.active
     if (!active || active.closing || command.type === "dispose") {
@@ -301,8 +330,10 @@ export class DesignCanvasEditorHost {
         return value
       }
       const value = await this.send(active, command, options)
-      if (command.type === "load_scene_json" || command.type === "import_fig")
+      if (command.type === "load_scene_json" || command.type === "import_fig") {
+        active.documentId = command.type === "load_scene_json" ? command.documentId : undefined
         active.receipts.clear()
+      }
       return value
     })
     active.tail = next.catch(() => undefined)

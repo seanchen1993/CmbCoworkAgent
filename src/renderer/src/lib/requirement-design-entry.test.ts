@@ -7,6 +7,7 @@ import {
   findRequirementDesignEntry,
   listRequirementDesignEntries,
   loadActiveRequirementDesignEntry,
+  preserveRequirementDesignWorkspace,
   isRequirementPrototypeComplete,
   removeRequirementDesignAssociations,
   removeRequirementDesignSessions,
@@ -260,4 +261,31 @@ describe("requirement prototype completion", () => {
       })
     ).toBe(false)
   })
+})
+
+it("retains the requirement workspace and restores either logical design page kind", () => {
+  const page = {
+    pageKey: "page-key", title: "原型", sessionId: "ds_design",
+    origin: "prompt" as const, generationScope: "full" as const,
+    htmlFile: "/design-original/.cmb-design/ds_design/index.html"
+  }
+  expect(preserveRequirementDesignWorkspace(entry, {
+    ...page, selector: { kind: "html", sessionId: page.sessionId, variationId: "b" }
+  })).toMatchObject({
+    preserveDesignWorkspace: true, workspacePath: entry.workspacePath,
+    htmlId: page.sessionId, variationId: "b", designPageKey: "page-key"
+  })
+  expect(preserveRequirementDesignWorkspace(entry, {
+    ...page, selector: { kind: "canvas", sessionId: page.sessionId, pageId: "canvas-page" }
+  })).toMatchObject({ preserveDesignWorkspace: true, canvasPageId: "canvas-page" })
+})
+
+it("removes only the scoped requirement association for a shared design", () => {
+  values = new Map()
+  storeActiveRequirementDesignEntry(entry, entry.htmlId, storage)
+  const another = { ...entry, requirementId: "req-2" }
+  storeActiveRequirementDesignEntry(another, another.htmlId, storage)
+  removeRequirementDesignAssociations([entry.htmlId], storage, "req-2")
+  expect(findRequirementDesignEntry(entry.requirementId, storage)).toEqual(entry)
+  expect(findRequirementDesignEntry(another.requirementId, storage)).toBeNull()
 })

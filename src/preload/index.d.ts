@@ -1,3 +1,8 @@
+import type {
+  DesignRequirementPageRequest, DesignRequirementPageResult,
+  DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
+} from "../shared/requirement-design-source"
+import type { ConversationSubject } from "../shared/conversation-subject"
 import type { ImageInputLimits } from "../shared/chat-image-budget"
 import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
 import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
@@ -2349,7 +2354,7 @@ interface CustomAPI {
     getStatus: () => Promise<BuiltinRobotStatus>
     getRemoteAccess: () => Promise<BuiltinRobotRemoteAccessOverview>
     setThreadRemoteAccess: (
-      threadId: string,
+      threadId: string | ConversationSubject,
       enabled: boolean
     ) => Promise<BuiltinRobotRemoteAccessOverview>
     setFeatureRemoteAccess: (
@@ -2481,6 +2486,8 @@ interface CustomAPI {
       error?: string
     }>
     importPageAssets: (request: DesignImportPageAssetsRequest) => Promise<DesignImportPageAssetsResult>
+    readRequirementDesignPage: (request: DesignRequirementPageRequest) => Promise<DesignRequirementPageResult>
+    recoverRequirementBaseline: (request: DesignRequirementBaselineRecoveryRequest) => Promise<DesignRequirementBaselineRecoveryResult>
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",

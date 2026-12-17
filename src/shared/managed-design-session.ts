@@ -1,3 +1,4 @@
+import { type AgentOutputStyle } from "./agent-output-style"
 import type { CanvasContextDocument, CanvasImageInput, CanvasRunProgress, CanvasRunTarget, CanvasScenario } from "./design-canvas"
 import type { DesignPageAssetRole } from "./design-assets"
 import type { DesignUiPatch } from "./design-ui-patch"
@@ -176,6 +177,22 @@ export interface DesignRunEvent {
     fullEdit?: boolean
   }
 }
+export interface DesignSessionSettings {
+  memoryEnabled: boolean
+  outputStyle: AgentOutputStyle
+}
+
+export const DEFAULT_DESIGN_SESSION_SETTINGS: Readonly<DesignSessionSettings> = {
+  memoryEnabled: false,
+  outputStyle: "default"
+}
+
+export interface DesignSessionSettingsPatch {
+  id: string
+  expectedRevision: number
+  patch: Partial<DesignSessionSettings>
+}
+
 export interface DesignSessionSnapshot {
   id: string
   seq: number
@@ -184,6 +201,9 @@ export interface DesignSessionSnapshot {
   workspacePath: string | null
   activeRunId: string | null
   lastSeenSeq: number
+  settings?: DesignSessionSettings
+  settingsRevision?: number
+  workspaceRevision?: number
 }
 export interface DesignSessionChange {
   id: string
@@ -207,7 +227,37 @@ export interface DesignSessionRenameRequest {
   expectedTitle?: string
 }
 
+export interface DesignCommitReview {
+  reviewId: string
+  committed?: boolean
+  requestId?: string
+  workspacePath: string
+  worktreePath: string
+  bindingVersion: string
+  files: string[]
+  message: string
+  repositories: Array<{ path: string; displayPath: string; gitRoot: string }>
+}
+
+export interface DesignApprovalCommand {
+  id: string
+  runId: string
+  requestId: string
+  toolCallId: string
+  decision: import("../renderer/src/components/design/types").DesignApprovalDecision | "error"
+  receiptId?: string
+}
+
 export interface DesignSessionApi {
+  openCommitReview?: (request: {
+    id: string; source: "artifact" | "approval"; requestId?: string; expectedArtifactRevision?: number
+  }) => Promise<DesignCommitReview>
+  decideApproval?: (request: DesignApprovalCommand) => Promise<{ accepted: boolean }>
+
+  patchSettings?: (request: DesignSessionSettingsPatch) => Promise<DesignSessionSnapshot>
+  getSystemPromptPreview?: (id: string) => Promise<{ prompt: string | null; updatedAt: number | null }>
+  getSystemConstraints?: (id: string) => Promise<{ rules: Array<{ label: string; text: string }> }>
+
   rename?: (request: DesignSessionRenameRequest) => Promise<DesignSessionSnapshot>
   setOutputMode?: (id: string, mode: DesignOutputMode) => Promise<DesignSessionSnapshot>
   saveBriefAnswer?: (answer: DesignBriefAnswer) => Promise<DesignSessionSnapshot>

@@ -30,7 +30,10 @@ function seed(): DesignSessionSnapshot {
     },
     workspacePath: "/workspace",
     activeRunId: "run",
-    lastSeenSeq: 0
+    lastSeenSeq: 0,
+    settings: { memoryEnabled: false, outputStyle: "default" },
+    settingsRevision: 0,
+    workspaceRevision: 0
   }
 }
 
@@ -198,4 +201,27 @@ describe("durable design storage", () => {
       db.close()
     }
   })
+})
+
+
+it("migrates settings from an existing design table and reopens the upgraded store", () => {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  try {
+    db.run(`CREATE TABLE design_sessions (
+      id TEXT PRIMARY KEY, seq INTEGER, meta TEXT, state TEXT, workspace_path TEXT,
+      active_run_id TEXT, last_seen_seq INTEGER
+    )`)
+    const legacy = seed()
+    db.run("INSERT INTO design_sessions VALUES (?, ?, ?, ?, ?, NULL, 0)",
+      [legacy.id, legacy.seq, JSON.stringify(legacy.meta), JSON.stringify(legacy.state), legacy.workspacePath])
+    const store = new DesignSessionStore(db)
+    const snapshot = store.get(legacy.id)!
+    expect(snapshot.settings).toEqual({ memoryEnabled: false, outputStyle: "default" })
+    snapshot.settings = { memoryEnabled: true, outputStyle: "learning" }
+    snapshot.settingsRevision = 1
+    store.save(snapshot, [])
+    expect(new DesignSessionStore(db).get(legacy.id)?.settings).toEqual(snapshot.settings)
+  } finally {
+    db.close()
+  }
 })

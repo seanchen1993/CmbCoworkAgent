@@ -4,6 +4,7 @@ import { parseFigFile, readerDiagnostics } from "@open-pencil/core/io/formats/fi
 import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
 import type { CanvasDecodeResult } from "../../../src/shared/design-canvas"
 import { diagnoseFonts } from "./offline-fonts"
+import { firstImportPage } from "./import-viewport"
 import { exportSceneJson } from "./scene-json"
 
 export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> {
@@ -32,7 +33,7 @@ export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> 
     }))
   diagnostics.push(...(await diagnoseFonts(graph)))
   let preview: Uint8Array | undefined
-  const page = pages[0]
+  const page = firstImportPage(graph)
   if (page.childIds.length) {
     try {
       const png = await headlessRenderNodes(graph, page.id, page.childIds, {
