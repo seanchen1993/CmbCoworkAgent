@@ -18,6 +18,7 @@ const source = createSourceFile(
   ScriptTarget.Latest
 )
 const names = [
+  "registerScopedDashboardHandler",
   "asRecord",
   "asString",
   "asNumber",
@@ -50,7 +51,7 @@ const register = source.statements.find(
 )!
 const registrations = isFunctionDeclaration(register)
   ? register.body!.statements.filter((node) =>
-      /^_ipcMain\.handle\("dashboard:export(?:Skill|User)Traces",/.test(node.getText(source))
+      /^registerScopedDashboardHandler\(\s*_ipcMain,\s*"dashboard:export(?:Skill|User)Traces",/.test(node.getText(source))
     )
   : []
 expect(registrations).toHaveLength(2)
@@ -134,6 +135,7 @@ function fixture() {
   const platformAccess = vi.fn(() => ({ upperOrgLv1: "平台本室" }))
   const projectAccess = vi.fn(() => ({ upperOrgLv1: "项目本室" }))
   const context = {
+    runDashboardHandlerInProjectScope: (_channel: string, _args: unknown[], run: () => Promise<unknown>) => run(),
     _ipcMain: {
       handle: (channel: string, handler: ExportHandler) => registrations.set(channel, handler)
     },

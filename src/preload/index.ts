@@ -4093,21 +4093,15 @@ const api = {
       ipcRenderer.invoke("dashboard:markCommitPushed", ticket, pushedAt),
     isAwardsAdmin: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isAwardsAdmin"),
     isSkillEvalAllowed: (): Promise<boolean> => ipcRenderer.invoke("dashboard:isSkillEvalAllowed"),
-    awardsSkillContributions: (
-      range: { from: string; to: string },
-      skillNames: string[]
-    ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:awardsSkillContributions", range, skillNames),
-    awardsUserApplications: (range: {
-      from: string
-      to: string
-    }): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:awardsUserApplications", range),
-    awardsTeamBenchmark: (range: {
-      from: string
-      to: string
-    }): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:awardsTeamBenchmark", range),
+    awardsReport: (
+      range: import("../shared/dashboard-awards").AwardRange,
+      skillNames: string[],
+      rooms: string[]
+    ): Promise<{
+      success: boolean
+      data?: import("../shared/dashboard-awards").AwardReport
+      error?: string
+    }> => ipcRenderer.invoke("dashboard:awardsReport", range, skillNames, rooms),
     awardsTeamSkillCoverage: (
       range: { from: string; to: string },
       groups: Array<{ shi: string; skillNames: string[] }>
@@ -4547,7 +4541,7 @@ const api = {
     userProfiles: (
       sapIds: string[],
       options?: {
-        family?: "dashboard-market" | "project-mode-market" | "harness-market" | "customize-market"
+        family?: "dashboard-market" | "project-mode-market" | "awards-market" | "harness-market" | "customize-market"
       }
     ): Promise<{
       success: boolean
@@ -4695,12 +4689,7 @@ const api = {
     }): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("dashboard:exportUserTraces", payload),
     exportExcel: (
-      sheets: Array<{
-        name: string
-        header: string[]
-        rows: (string | number)[][]
-        summaryRows?: (string | number)[][]
-      }>,
+      sheets: import("../shared/dashboard-excel").DashboardExcelSheet[],
       options?: { fileName?: string }
     ): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("dashboard:exportExcel", sheets, options)

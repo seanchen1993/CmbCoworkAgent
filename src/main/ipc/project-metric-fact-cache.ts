@@ -54,7 +54,7 @@ export class SharedDashboardCache<T> {
     if (!active) {
       const controller = new AbortController()
       const promise = dashboardRequestContext
-        .run({ signal: controller.signal }, load)
+        .run({ ...dashboardRequestContext.getStore(), signal: controller.signal }, load)
         .then((value) => {
           if (!controller.signal.aborted) this.completed.set(key, value)
           return value

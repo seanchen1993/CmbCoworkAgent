@@ -12,6 +12,7 @@ export class DashboardRequestCancelledError extends Error {
 
 interface DashboardRequestContext {
   signal: AbortSignal
+  family?: string
 }
 
 interface ActiveRequest {
@@ -66,7 +67,7 @@ export class DashboardRequestCoordinator {
 
     try {
       const value = await dashboardRequestContext.run(
-        { signal: active.controller.signal },
+        { signal: active.controller.signal, family },
         operation
       )
       if (active.controller.signal.aborted) throw new DashboardRequestCancelledError()

@@ -72,9 +72,6 @@ import {
   type DashboardProjectModeStageAnalysis,
   type DashboardPluginAggregate,
   type DashboardProjectModeData,
-  type DashboardAwardSkillContribution,
-  type DashboardAwardUserApplication,
-  type DashboardAwardTeamBenchmarkRow,
   type DashboardProjectModeProject,
   type DashboardProjectModeProjectPageData,
   type DashboardProjectModeProjectPageOptions,
@@ -87,8 +84,7 @@ import { BotOverviewPanel } from "./panels/BotOverviewPanel"
 import { ProjectModePanel } from "./panels/ProjectModePanel"
 import { DrilldownArrow } from "./DrilldownArrow"
 import { EfficiencyPanel, type EfficiencyView } from "./panels/EfficiencyPanel"
-import { AwardsPanel, type AwardSkillRow, type TeamBenchmarkRow } from "./panels/AwardsPanel"
-import { formatAwardAdoptionExportValues } from "@/lib/award-code-adoption"
+import { AwardsPanel } from "./panels/AwardsPanel"
 import { STAGE_BUCKET_LABELS, type StageBucket } from "../../../../shared/harness-stage-bucket"
 import { toolRankingCountLabel } from "../../../../shared/dashboard-tool-usage"
 import { ModelPanel } from "./panels/ModelPanel"
@@ -103,8 +99,7 @@ import { marketApi, type MarketItem } from "../../api/market"
 import {
   buildMarketSkillKeySet,
   buildMarketSkillMap,
-  getMarketSkillItem,
-  normalizeMarketSkillKey
+  getMarketSkillItem
 } from "./skill-market"
 import {
   buildUploaderIdCandidates,
@@ -181,158 +176,6 @@ function isUploadedByCurrentUser(item: MarketItem, currentUserCandidates: Set<st
 
 function getMarketSkillQueryNames(item: MarketItem): string[] {
   return [item.name, item.filename].map((value) => value?.trim() || "").filter(Boolean)
-}
-
-function isMarketSkillUploadedInRange(item: MarketItem, range: TimeRange): boolean {
-  const uploadedAt = Date.parse(item.created_at)
-  const from = Date.parse(range.from)
-  const to = Date.parse(range.to)
-  if (!Number.isFinite(uploadedAt) || !Number.isFinite(from) || !Number.isFinite(to)) {
-    return false
-  }
-  return uploadedAt >= from && uploadedAt <= to
-}
-
-function normalizeTeamOrgText(value?: string): string {
-  return String(value || "")
-    .replace(/／/g, "/")
-    .replace(/\s+/g, "")
-    .trim()
-}
-
-function findTeamShiInText(value: string | undefined, knownShiList: string[]): string | null {
-  const text = normalizeTeamOrgText(value)
-  if (!text) return null
-  const exact = knownShiList.find((shi) => normalizeTeamOrgText(shi) === text)
-  if (exact) return exact
-  const sortedKnownShiList = [...knownShiList].sort(
-    (a, b) => normalizeTeamOrgText(b).length - normalizeTeamOrgText(a).length
-  )
-  return (
-    sortedKnownShiList.find((shi) => {
-      const normalizedShi = normalizeTeamOrgText(shi)
-      return Boolean(normalizedShi && text.includes(normalizedShi))
-    }) ?? null
-  )
-}
-
-function findTeamGroupInText(value: string | undefined, knownGroupList: string[]): string | null {
-  const text = normalizeTeamOrgText(value)
-  if (!text) return null
-  const exact = knownGroupList.find((group) => normalizeTeamOrgText(group) === text)
-  if (exact) return exact
-  const sortedKnownGroupList = [...knownGroupList].sort(
-    (a, b) => normalizeTeamOrgText(b).length - normalizeTeamOrgText(a).length
-  )
-  return (
-    sortedKnownGroupList.find((group) => {
-      const normalizedGroup = normalizeTeamOrgText(group)
-      return Boolean(normalizedGroup && text.includes(normalizedGroup))
-    }) ?? null
-  )
-}
-
-function teamOrgContributionKey(shi: string, group?: string): string {
-  return group ? `${shi}/${group}` : shi
-}
-
-function buildKnownTeamGroupsByShi(
-  rows: DashboardAwardTeamBenchmarkRow[]
-): Map<string, string[]> {
-  const byShi = new Map<string, string[]>()
-  for (const row of rows) {
-    const groups = (row.children ?? [])
-      .map((child) => child.group?.trim() ?? "")
-      .filter(Boolean)
-    byShi.set(row.shi, groups)
-  }
-  return byShi
-}
-
-function resolveTeamSkillOwnerOrg(
-  item: MarketItem,
-  uploaderProfiles: Record<string, SkillUploaderProfile>,
-  knownShiList: string[],
-  knownGroupsByShi: Map<string, string[]>
-): { shi: string; group?: string } | null {
-  const parsed = parseUploaderIdentity(item.user_id)
-  const profile = getUploaderIdCandidates(item.user_id)
-    .map((candidate) => uploaderProfiles[candidate])
-    .find(Boolean)
-
-  const candidates = [
-    profile?.upperOrgLv1,
-    profile?.orgName,
-    parsed?.orgName,
-    item.managerDepartment,
-    item.user_id
-  ]
-  let shi: string | null = null
-  for (const candidate of candidates) {
-    shi = findTeamShiInText(candidate, knownShiList)
-    if (shi) break
-  }
-  if (!shi) return null
-
-  const knownGroupList = knownGroupsByShi.get(shi) ?? []
-  let group: string | null = null
-  for (const candidate of candidates) {
-    group = findTeamGroupInText(candidate, knownGroupList)
-    if (group) break
-  }
-  return group ? { shi, group } : { shi }
-}
-
-type TeamSkillContributionBucket = {
-  contributedSkillKeys: Set<string>
-  coverageSkillNames: Set<string>
-}
-
-function addTeamSkillContribution(
-  map: Map<string, TeamSkillContributionBucket>,
-  key: string,
-  contributionKey: string,
-  item: MarketItem
-): void {
-  const entry = map.get(key) ?? {
-    contributedSkillKeys: new Set<string>(),
-    coverageSkillNames: new Set<string>()
-  }
-  entry.contributedSkillKeys.add(contributionKey)
-  for (const name of getMarketSkillQueryNames(item)) entry.coverageSkillNames.add(name)
-  map.set(key, entry)
-}
-
-function buildTeamSkillContributions(
-  items: Iterable<MarketItem>,
-  uploaderProfiles: Record<string, SkillUploaderProfile>,
-  knownShiList: string[],
-  knownGroupsByShi: Map<string, string[]>
-): {
-  byShi: Map<string, TeamSkillContributionBucket>
-  byOrg: Map<string, TeamSkillContributionBucket>
-} {
-  const byShi = new Map<string, TeamSkillContributionBucket>()
-  const byOrg = new Map<string, TeamSkillContributionBucket>()
-  for (const item of items) {
-    const owner = resolveTeamSkillOwnerOrg(item, uploaderProfiles, knownShiList, knownGroupsByShi)
-    if (!owner) continue
-    const contributionKey =
-      normalizeMarketSkillKey(item.name) ||
-      normalizeMarketSkillKey(item.filename) ||
-      item.name?.trim()
-    if (!contributionKey) continue
-    addTeamSkillContribution(byShi, owner.shi, contributionKey, item)
-    if (owner.group) {
-      addTeamSkillContribution(
-        byOrg,
-        teamOrgContributionKey(owner.shi, owner.group),
-        contributionKey,
-        item
-      )
-    }
-  }
-  return { byShi, byOrg }
 }
 
 // 「未归类」哨兵，需与后端 DASHBOARD_UNCLASSIFIED_ORG 保持一致。
@@ -2310,17 +2153,6 @@ function DashboardContent({
   const [awardsAdmin, setAwardsAdmin] = useState(false)
   // 技能评估 tab 访问门禁（仅 DASHBOARD_SKILL_EVAL 白名单）。
   const [skillEvalAllowed, setSkillEvalAllowed] = useState(false)
-  const [awardSkillContribs, setAwardSkillContribs] = useState<
-    DashboardAwardSkillContribution[] | null
-  >(null)
-  const [awardSkillsLoading, setAwardSkillsLoading] = useState(false)
-  const [awardSkillsError, setAwardSkillsError] = useState<string | null>(null)
-  const [awardUserApps, setAwardUserApps] = useState<DashboardAwardUserApplication[] | null>(null)
-  const [awardUsersLoading, setAwardUsersLoading] = useState(false)
-  const [awardUsersError, setAwardUsersError] = useState<string | null>(null)
-  const [awardTeamRows, setAwardTeamRows] = useState<TeamBenchmarkRow[] | null>(null)
-  const [awardTeamLoading, setAwardTeamLoading] = useState(false)
-  const [awardTeamError, setAwardTeamError] = useState<string | null>(null)
   const [skillDialogOpen, setSkillDialogOpen] = useState(false)
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null)
   const [skillDetail, setSkillDetail] = useState<DashboardSkillDetail | null>(null)
@@ -2499,8 +2331,6 @@ function DashboardContent({
     useState<DashboardTraceTriggerScope>("active")
   const [userDetailTraceExporting, setUserDetailTraceExporting] = useState(false)
   const [marketSkillKeys, setMarketSkillKeys] = useState<Set<string>>(new Set())
-  const [marketSkillItems, setMarketSkillItems] = useState<MarketItem[]>([])
-  const [marketSkillsError, setMarketSkillsError] = useState<string | null>(null)
   const [marketSkillMap, setMarketSkillMap] = useState<Map<string, MarketItem>>(new Map())
   const [skillUploaderProfiles, setSkillUploaderProfiles] = useState<
     Record<string, SkillUploaderProfile>
@@ -2682,193 +2512,6 @@ function DashboardContent({
     projectMetricRefreshKey
   ])
 
-  // 评奖辅助看板懒加载：进入 tab + 名单可见时拉取；时间范围变化重拉。
-  // 技能贡献奖需待应用市场技能（个人构建）加载完成后再查。
-  useEffect(() => {
-    if (activeMainTab !== "awards" || !awardsAdmin) return
-    let cancelled = false
-
-    // 个人构建技能名集：取应用市场（marketApi.getSkills）条目名，后端按名聚合并按名回传。
-    const personalSkillNames = Array.from(
-      new Set(
-        marketSkillItems
-          .map((item) => item.name?.trim() || item.filename?.trim() || "")
-          .filter(Boolean)
-      )
-    )
-
-    async function loadSkillContribs(): Promise<void> {
-      if (marketSkillsLoading) return
-      if (marketSkillsError) {
-        if (!cancelled) {
-          setAwardSkillsError(marketSkillsError)
-          setAwardSkillsLoading(false)
-        }
-        return
-      }
-      if (personalSkillNames.length === 0) {
-        if (!cancelled) {
-          setAwardSkillContribs([])
-          setAwardSkillsError(null)
-          setAwardSkillsLoading(false)
-        }
-        return
-      }
-      if (!cancelled) {
-        setAwardSkillsLoading(true)
-        setAwardSkillsError(null)
-      }
-      try {
-        const result = await window.api.dashboard.awardsSkillContributions(
-          range,
-          personalSkillNames
-        )
-        if (cancelled) return
-        if (result.success) {
-          setAwardSkillContribs((result.data as DashboardAwardSkillContribution[]) ?? [])
-        } else {
-          setAwardSkillsError(result.error || "获取技能贡献数据失败")
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setAwardSkillsError(error instanceof Error ? error.message : String(error))
-        }
-      } finally {
-        if (!cancelled) setAwardSkillsLoading(false)
-      }
-    }
-
-    void loadSkillContribs()
-
-    return () => {
-      cancelled = true
-    }
-  }, [activeMainTab, awardsAdmin, range, marketSkillItems, marketSkillsLoading, marketSkillsError])
-
-  // 应用奖不依赖市场列表，避免市场加载期间重复触发全量查询。
-  useEffect(() => {
-    if (activeMainTab !== "awards" || !awardsAdmin) return
-    let cancelled = false
-    async function loadUserApps(): Promise<void> {
-      if (!cancelled) {
-        setAwardUsersLoading(true)
-        setAwardUsersError(null)
-      }
-      try {
-        const result = await window.api.dashboard.awardsUserApplications(range)
-        if (cancelled) return
-        if (result.success) {
-          setAwardUserApps((result.data as DashboardAwardUserApplication[]) ?? [])
-        } else {
-          setAwardUsersError(result.error || "获取技能应用榜数据失败")
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setAwardUsersError(error instanceof Error ? error.message : String(error))
-        }
-      } finally {
-        if (!cancelled) setAwardUsersLoading(false)
-      }
-    }
-
-    void loadUserApps()
-    return () => {
-      cancelled = true
-    }
-  }, [activeMainTab, awardsAdmin, range])
-
-  // 团队标杆奖懒加载：拉取室/组指标后，按上传时间过滤市场技能，再按作者归属补「贡献技能数 / 覆盖数」。
-  useEffect(() => {
-    if (activeMainTab !== "awards" || !awardsAdmin) return
-    let cancelled = false
-
-    async function loadTeam(): Promise<void> {
-      if (marketSkillsLoading) return
-      if (marketSkillsError) {
-        if (!cancelled) {
-          setAwardTeamError(marketSkillsError)
-          setAwardTeamLoading(false)
-        }
-        return
-      }
-      if (!cancelled) {
-        setAwardTeamLoading(true)
-        setAwardTeamError(null)
-      }
-      try {
-        const result = await window.api.dashboard.awardsTeamBenchmark(range)
-        if (cancelled) return
-        if (!result.success) {
-          setAwardTeamError(result.error || "获取团队标杆数据失败")
-          return
-        }
-        const rawRows = (result.data as DashboardAwardTeamBenchmarkRow[]) ?? []
-        const knownShiList = rawRows.map((row) => row.shi).filter(Boolean)
-        const knownGroupsByShi = buildKnownTeamGroupsByShi(rawRows)
-        const uploadedInRangeSkills = marketSkillItems.filter((item) =>
-          isMarketSkillUploadedInRange(item, range)
-        )
-        const skillContribs = buildTeamSkillContributions(
-          uploadedInRangeSkills,
-          skillUploaderProfiles,
-          knownShiList,
-          knownGroupsByShi
-        )
-
-        // 覆盖室数：把每个室/组的贡献技能集传给后端，单次查询得技能被多少去重室试用过。
-        const coverageGroups = [
-          ...Array.from(skillContribs.byShi.entries()),
-          ...Array.from(skillContribs.byOrg.entries())
-        ].map(([key, entry]) => ({
-          shi: key,
-          skillNames: Array.from(entry.coverageSkillNames)
-        }))
-        let coverageByOrg: Record<string, number> = {}
-        if (coverageGroups.length > 0) {
-          const cov = await window.api.dashboard.awardsTeamSkillCoverage(range, coverageGroups)
-          if (cancelled) return
-          if (!cov.success) throw new Error(cov.error || "获取技能覆盖数据失败")
-          coverageByOrg = (cov.data as Record<string, number>) ?? {}
-        }
-
-        const enriched: TeamBenchmarkRow[] = rawRows.map((row) => ({
-          ...row,
-          contributedSkillCount: skillContribs.byShi.get(row.shi)?.contributedSkillKeys.size ?? 0,
-          skillCoverageShiCount: coverageByOrg[row.shi] ?? 0,
-          children: (row.children ?? []).map((child) => {
-            const key = child.group ? teamOrgContributionKey(row.shi, child.group) : ""
-            return {
-              ...child,
-              contributedSkillCount: skillContribs.byOrg.get(key)?.contributedSkillKeys.size ?? 0,
-              skillCoverageShiCount: coverageByOrg[key] ?? 0,
-              children: undefined
-            }
-          })
-        }))
-        if (!cancelled) setAwardTeamRows(enriched)
-      } catch (error) {
-        if (!cancelled) {
-          setAwardTeamError(error instanceof Error ? error.message : String(error))
-        }
-      } finally {
-        if (!cancelled) setAwardTeamLoading(false)
-      }
-    }
-
-    void loadTeam()
-    return () => {
-      cancelled = true
-    }
-  }, [
-    activeMainTab,
-    awardsAdmin,
-    range,
-    marketSkillItems,
-    marketSkillsLoading,
-    marketSkillsError,
-    skillUploaderProfiles
-  ])
-
   useEffect(() => {
     if (
       activeMainTab !== "skill-eval" ||
@@ -2880,152 +2523,6 @@ function DashboardContent({
     }
     setSkillEvalSelectedSkillKey(effectiveSkillEvalSelectedSkillKey)
   }, [activeMainTab, effectiveSkillEvalSelectedSkillKey, skillEval, skillEvalSelectedSkillKey])
-
-  // 技能贡献奖行：聚合结果 join 应用市场展示字段（中文名 / 构建者 / 组织）。
-  const awardSkillRows = useMemo<AwardSkillRow[]>(() => {
-    if (!awardSkillContribs) return []
-    return awardSkillContribs.map((contrib) => {
-      const marketItem = getMarketSkillItem(marketSkillMap, contrib.skillKey)
-      const builder = resolveSkillUploaderExportInfo(marketItem, skillUploaderProfiles)
-      const displayName =
-        marketItem?.chinese_name?.trim() || marketItem?.name?.trim() || contrib.skillKey
-      return {
-        ...contrib,
-        displayName,
-        builderName: builder.userName,
-        builderOrg: builder.orgName,
-        builderSapId: builder.sapId,
-        featured: marketItem?.featured?.trim() || undefined
-      }
-    })
-  }, [awardSkillContribs, marketSkillMap, skillUploaderProfiles])
-
-  // 评奖辅助看板导出：三个奖项，四个入库率及分子分母同界面。
-  const handleAwardsExport = useCallback(async () => {
-    setExporting(true)
-    try {
-      const sheets: DashboardExcelSheet[] = []
-
-      const contribRows = [...awardSkillRows].sort((a, b) => {
-        const ar = a.codeStats?.pushedAdoptionRate ?? -1
-        const br = b.codeStats?.pushedAdoptionRate ?? -1
-        if (ar !== br) return br - ar
-        if (a.crossOrgCount !== b.crossOrgCount) return b.crossOrgCount - a.crossOrgCount
-        return b.callCount - a.callCount
-      })
-      sheets.push({
-        name: "技能贡献奖",
-        header: [
-          "技能",
-          "构建者",
-          "构建者组织",
-          "跨室数",
-          "是否跨≥2室",
-          "使用人数",
-          "调用数",
-          "提交口径·提交",
-          "提交口径·入库",
-          "总量口径·提交",
-          "总量口径·入库"
-        ],
-        rows: contribRows.map((r) => [
-          r.displayName,
-          r.builderName || "",
-          r.builderOrg || "",
-          r.crossOrgCount,
-          r.crossOrgCount >= 2 ? "是" : "否",
-          r.userCount,
-          r.callCount,
-          ...formatAwardAdoptionExportValues(r.codeStats)
-        ])
-      })
-
-      const appRows = [...(awardUserApps ?? [])].sort((a, b) => b.callCount - a.callCount)
-      sheets.push({
-        name: "技能应用奖",
-        header: [
-          "排名",
-          "用户",
-          "SAP",
-          "室/组",
-          "调用数",
-          "技能种类数",
-          "用技能总次数",
-          "工具调用",
-          "会话数",
-          "特性数",
-          "提交口径·提交",
-          "提交口径·入库",
-          "总量口径·提交",
-          "总量口径·入库"
-        ],
-        rows: appRows.map((r, i) => [
-          i + 1,
-          r.userName || "",
-          r.sapId || "",
-          formatTopUserOrgName(r.orgName ?? "", r.upperOrgLv1 ?? "", r.upperOrgLv0 ?? ""),
-          r.callCount,
-          r.skillCount,
-          r.skillUsageCount,
-          r.toolCallCount,
-          r.threadCount,
-          r.featureCount,
-          ...formatAwardAdoptionExportValues(r.codeStats)
-        ])
-      })
-
-      // 团队标杆奖：室级 + 缩进组级行平铺为一张表。
-      const teamSheetRows: (string | number)[][] = []
-      for (const shiRow of awardTeamRows ?? []) {
-        const emit = (row: TeamBenchmarkRow, isGroup: boolean): void => {
-          teamSheetRows.push([
-            isGroup ? `    ${formatTopUserOrgName("", row.shi, row.group ?? "")}` : row.shi,
-            row.usageCount,
-            row.userCount,
-            Number(row.perCapitaUsage.toFixed(1)),
-            row.aboveAvgUserCount,
-            row.contributedSkillCount === null ? "" : row.contributedSkillCount,
-            row.skillCoverageShiCount === null ? "" : row.skillCoverageShiCount,
-            row.skillUsageCount,
-            row.codeStats?.adoptedLines ?? 0,
-            ...formatAwardAdoptionExportValues(row.codeStats)
-          ])
-        }
-        emit(shiRow, false)
-        for (const child of shiRow.children ?? []) emit(child, true)
-      }
-      sheets.push({
-        name: "团队标杆奖",
-        header: [
-          "室/组",
-          "使用次数",
-          "使用人数",
-          "人均使用次数",
-          "超过人均人数",
-          "贡献技能数",
-          "技能覆盖室数",
-          "技能使用次数",
-          "代码提交行数",
-          "提交口径·提交",
-          "提交口径·入库",
-          "总量口径·提交",
-          "总量口径·入库"
-        ],
-        rows: teamSheetRows
-      })
-
-      const result = await window.api.dashboard.exportExcel(sheets, {
-        fileName: "评奖辅助看板数据"
-      })
-      if (result.success) {
-        console.log("[Dashboard] Awards exported to:", result.filePath)
-      } else if (!result.canceled && result.error) {
-        console.error("[Dashboard] Awards export failed:", result.error)
-      }
-    } finally {
-      setExporting(false)
-    }
-  }, [awardSkillRows, awardUserApps, awardTeamRows])
 
   useEffect(() => {
     let cancelled = false
@@ -3104,20 +2601,14 @@ function DashboardContent({
         const result = await marketApi.getSkills()
         if (cancelled) return
         if (result.success && result.data) {
-          setMarketSkillsError(
-            result.hasNextPage ? "技能市场列表未完整返回，无法生成完整评奖结果" : null
-          )
-          setMarketSkillItems(result.data)
           setMarketSkillKeys(buildMarketSkillKeySet(result.data))
           setMarketSkillMap(buildMarketSkillMap(result.data))
           void loadUploaderProfiles(result.data)
           return
         }
-        setMarketSkillsError(result.error || "获取技能市场数据失败")
         console.warn("[Dashboard] Failed to load marketplace skills:", result.error)
       } catch (error) {
         if (!cancelled) {
-          setMarketSkillsError(error instanceof Error ? error.message : String(error))
           console.warn("[Dashboard] Failed to load marketplace skills:", error)
         }
       } finally {
@@ -3274,10 +2765,12 @@ function DashboardContent({
     setSkillEvalSearch(value)
   }, [])
 
+  const [awardsRefreshKey, setAwardsRefreshKey] = useState(0)
   const [runAnalysisRefreshKey, setRunAnalysisRefreshKey] = useState(0)
   const handleRefresh = useCallback(() => {
     const refreshedRange = refresh(activeMainTab !== "knowledge")
     setBotRefreshKey((current) => current + 1)
+    if (activeMainTab === "awards") setAwardsRefreshKey((current) => current + 1)
     if (activeMainTab === "skill-eval") {
       setSkillEvalSelectedSkillKey(undefined)
       clearSkillEval()
@@ -4873,19 +4366,11 @@ function DashboardContent({
       ) : (
         <ScrollArea className="flex-1">
           {activeMainTab === "awards" && awardsAdmin ? (
-            <div className="space-y-6 p-6">
+            <div className="w-0 min-w-full p-6">
               <AwardsPanel
-                skillRows={awardSkillRows}
-                skillsLoading={awardSkillsLoading || marketSkillsLoading}
-                skillsError={awardSkillsError}
-                userApps={awardUserApps ?? []}
-                usersLoading={awardUsersLoading}
-                usersError={awardUsersError}
-                teamRows={awardTeamRows ?? []}
-                teamLoading={awardTeamLoading || marketSkillsLoading}
-                teamError={awardTeamError}
-                onExport={handleAwardsExport}
-                exporting={exporting}
+                range={range}
+                rooms={selectedOrgLv1List}
+                refreshKey={awardsRefreshKey}
               />
             </div>
           ) : activeMainTab === "skill-eval" && skillEvalAllowed ? (

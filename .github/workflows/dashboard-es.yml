@@ -1,0 +1,22 @@
+name: Dashboard ES
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [uat-without-mods-new]
+  pull_request:
+    branches: [uat-without-mods-new, main]
+
+jobs:
+  dashboard-es:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --ignore-scripts --include=optional
+      - run: npm run test:dashboard-es
