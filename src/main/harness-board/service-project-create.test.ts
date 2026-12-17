@@ -221,7 +221,44 @@ console.log(JSON.stringify({
       `"${process.execPath}" "\${pluginPath}/inspect.cjs" "${placeholder}"`
     )
 
-    const details = await getHarnessProjectDetails(projectIds)
+    const timings: Record<string, unknown>[] = []
+    const prefix = "[HarnessBoard] [Performance] "
+    const logs = vi.spyOn(console, "log").mockImplementation((line) => {
+      if (typeof line === "string" && line.startsWith(prefix)) {
+        timings.push(JSON.parse(line.slice(prefix.length)))
+      }
+    })
+    const details = await getHarnessProjectDetails(projectIds).finally(() => logs.mockRestore())
+    const commands = timings.filter((entry) => entry.phase === "command")
+    expect(commands).toHaveLength(supportsBatch ? 1 : 2)
+    const duration = expect.any(Number)
+    for (const entry of commands) {
+      expect(entry).toMatchObject({
+        requestId: expect.any(Number),
+        invocationId: expect.any(Number),
+        command: "project_status",
+        outcome: "success",
+        queueMs: duration,
+        prepareMs: duration,
+        spawnMs: duration,
+        firstOutputMs: duration,
+        processMs: duration,
+        totalMs: duration
+      })
+      const parse = timings.find(
+        (item) => item.phase === "parse" && item.invocationId === entry.invocationId
+      )
+      expect(parse).toMatchObject({
+        requestId: entry.requestId,
+        parseMs: duration
+      })
+      expect(timings.find((item) => item.phase === "detail")).toMatchObject({
+        requestId: entry.requestId,
+        projectCount: 2,
+        totalMs: duration
+      })
+    }
+    expect(JSON.stringify(timings)).not.toContain(state.root)
     expect(projectIds.map((id) => details[id].error)).toEqual([null, null])
     const calls = (await readFile(logPath, "utf8"))
       .trim()
@@ -363,6 +400,7 @@ describe("create project in a selected directory", () => {
 
   it("shows the plugin and command names and logs the original failure", async () => {
     const logs = vi.spyOn(console, "error").mockImplementation(() => {})
+    const info = vi.spyOn(console, "log").mockImplementation(() => {})
     try {
       await writeFile(
         join(state.root, "plugin", "init.cjs"),
@@ -373,8 +411,12 @@ describe("create project in a selected directory", () => {
         message: "插件「plugin」执行「create_project」失败，请联系插件开发者"
       })
       expect(logs).toHaveBeenCalledWith(expect.stringContaining("exit 1: spawn python ENOENT"))
+      expect(info).toHaveBeenCalledWith(
+        expect.stringMatching(/\[Performance\].*"command":"create_project".*"outcome":"error"/)
+      )
       await expect(readFile(storePath())).rejects.toMatchObject({ code: "ENOENT" })
     } finally {
+      info.mockRestore()
       logs.mockRestore()
     }
   })

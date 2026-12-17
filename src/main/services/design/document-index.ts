@@ -1,3 +1,4 @@
+import { isForbiddenDesignHostPath, isManagedPageAssetPath } from "./page-assets"
 import fs from "node:fs"
 import path from "node:path"
 import { parse } from "parse5"
@@ -115,7 +116,10 @@ export function indexDesignDocument(
       return
     }
     try {
-      const file = fs.realpathSync(path.resolve(base, decodeURIComponent(href.split(/[?#]/)[0])))
+      const requested = path.resolve(base, decodeURIComponent(href.split(/[?#]/)[0]))
+      const file = fs.realpathSync(requested)
+      if (!/\.css$/i.test(file) || isManagedPageAssetPath(requested) || isManagedPageAssetPath(file) ||
+        isForbiddenDesignHostPath(path.relative(base, file)) || fs.statSync(file).nlink !== 1) throw new Error("CSS outside scope")
       const root = fs.realpathSync(workspacePath || base)
       if (
         path.relative(root, file).startsWith("..") ||

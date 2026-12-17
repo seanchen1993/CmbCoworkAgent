@@ -39,12 +39,6 @@ if (browserCdpPort !== null) {
   )
 }
 
-// Fix Linux sandbox error: "The setuid sandbox is not running as root"
-// On Linux the chrome-sandbox binary often lacks setuid permissions in packaged apps.
-if (process.platform === "linux") {
-  app.commandLine.appendSwitch("no-sandbox")
-}
-
 import { join } from "path"
 import { pathToFileURL } from "url"
 import { existsSync, rmSync } from "fs"
@@ -71,13 +65,6 @@ import {
 import { registerPathOpenersHandlers } from "./ipc/path-openers"
 import { scheduleHardDeadline, waitBestEffort } from "./shutdown-deadline"
 import { createNativeClosePrompt } from "./native-close-prompt"
-import {
-  continueStartupLogin,
-  enterpriseLoginPageUrl,
-  isStartupLoginRetry,
-  isStartupLoginStatus,
-  loadMainWindowStartupDocument
-} from "./main-window-startup"
 import { shouldBlockEmbeddedNavigation } from "./html-preview-navigation"
 import {
   clearAppAttention,
@@ -92,6 +79,10 @@ import {
 import { setAppAttentionHandler } from "./app-attention-events"
 import { APP_ATTENTION_CHANNEL, isRendererAppAttentionPayload } from "../shared/app-attention"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL } from "../shared/startup-view"
+import {
+  MODEL_RETRY_SETTINGS_GET_CHANNEL,
+  MODEL_RETRY_SETTINGS_SET_CHANNEL
+} from "../shared/model-retry-settings"
 import {
   closePromptActionToBehavior,
   isCloseToTrayPromptResponse,
@@ -135,6 +126,7 @@ const CLOSE_TO_TRAY_PROMPT_TIMEOUT_MS = 15_000
 const nativeClosePrompt = createNativeClosePrompt()
 const mainLogForwardingGate = createMainLogForwardingGate()
 let mainWindow: BrowserWindow | null = null
+let shutdownDesignCanvas = () => Promise.resolve()
 let mainWindowStartupReady = false
 let mainWindowUnresponsive = false
 const trustedMainRendererUrl = resolveTrustedRendererUrl(
@@ -151,7 +143,8 @@ const EVENT_CATEGORIES = new Set<EventCategory>([
   "memory",
   "hook",
   "im",
-  "workspace"
+  "workspace",
+  "product"
 ])
 
 function isTrackEventPayload(payload: unknown): payload is {
@@ -397,6 +390,12 @@ import { registerCodeExecToolsHandlers } from "./ipc/code-exec-tools"
 import { registerRoutingHandlers } from "./ipc/routing"
 import { registerDashboardHandlers } from "./ipc/dashboard"
 import { registerDesignHandlers } from "./ipc/design"
+import type { DesignCapabilityService } from "./services/design/capabilities/service"
+import { DESIGN_CANVAS_CAPTURE_SCHEME, DESIGN_CANVAS_SCHEME } from "../shared/design-canvas"
+import {
+  disposeDesignCanvasEditorHost,
+  getDesignCanvasEditorHost
+} from "./services/design/canvas/editor-host"
 import { registerRequirementHandlers } from "./ipc/requirements"
 import { closeDashboardEsWorker } from "./services/dashboard-es-client"
 import { registerAdoptionTraceHandlers } from "./ipc/adoption-trace"
@@ -492,9 +491,9 @@ import {
   getGitChangeNoticeEnabled,
   getOpenworkDir,
   getStartupView,
-  getUserInfo,
   getStoredAgentGraphRecursionLimit,
   getStoredAgentToolStrategy,
+  getStoredModelRetrySettings,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
   getStoredWorkflowWorktreeTimeoutMinutes,
   getWindowCloseBehavior,
@@ -503,6 +502,7 @@ import {
   setStartupView,
   setStoredAgentGraphRecursionLimit,
   setStoredAgentToolStrategy,
+  setStoredModelRetrySettings,
   setStoredWorkflowWorktreeRemoveTimeoutMinutes,
   setStoredWorkflowWorktreeTimeoutMinutes,
   setKeepAwakeEnabled,
@@ -525,10 +525,14 @@ import {
 // Custom schemes must be declared before app readiness. The handler itself is
 // installed after readiness, together with the IPC endpoints below.
 protocol.registerSchemesAsPrivileged(
-  [WORKSPACE_FILE_PREVIEW_SCHEME, DESIGN_ASSET_SCHEME].map((scheme) => ({
-    scheme,
-    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
-  }))
+  [
+    ...[WORKSPACE_FILE_PREVIEW_SCHEME, DESIGN_ASSET_SCHEME].map((scheme) => ({
+      scheme,
+      privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
+    })),
+    { scheme: DESIGN_CANVAS_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+    { scheme: DESIGN_CANVAS_CAPTURE_SCHEME, privileges: { standard: true, secure: true } }
+  ]
 )
 
 let loginWindow: BrowserWindow | null = null
@@ -718,12 +722,7 @@ function requestNativeWindowCloseChoice(window: BrowserWindow): void {
 function requestWindowCloseChoice(window: BrowserWindow, reason: CloseToTrayPromptReason): void {
   if (window.isDestroyed()) return
   if (nativeClosePrompt.isOpen) return
-  if (
-    window.webContents.isDestroyed() ||
-    window.webContents.isCrashed() ||
-    mainWindowUnresponsive ||
-    isStartupLoginStatus(window.webContents.getURL(), import.meta.env.VITE_LOGIN_PT)
-  ) {
+  if (window.webContents.isDestroyed() || window.webContents.isCrashed() || mainWindowUnresponsive) {
     requestNativeWindowCloseChoice(window)
     return
   }
@@ -788,15 +787,15 @@ function createWindow(): void {
     ) // 自动隐藏菜单栏
   })
 
-  const startupWindow = mainWindow
-  const firstWindowPaint = new Promise<void>((resolve) => {
-    startupWindow.once("closed", resolve)
-    startupWindow.once("ready-to-show", () => {
-      startupWindow.removeListener("closed", resolve)
-      startupWindow.show()
-      applyMacDockIcon()
-      resolve()
-    })
+  mainWindow.on("ready-to-show", () => {
+    mainWindow?.show()
+    applyMacDockIcon()
+    // Explicit launch entry for testing the built app before the Design UI is wired.
+    if (mainWindow && app.commandLine.hasSwitch("design-canvas-poc")) {
+      void getDesignCanvasEditorHost().attach(mainWindow).catch((error) => {
+        console.error("[Design Canvas] Could not start the PoC editor", error)
+      })
+    }
   })
 
   mainWindow.on("focus", clearAppAttention)
@@ -940,10 +939,6 @@ function createWindow(): void {
   })
 
   mainWindow.webContents.on("did-finish-load", () => {
-    if (app.isPackaged && !import.meta.env.VITE_RENDER_URL) {
-      void continueStartupLogin(startupWindow, import.meta.env.VITE_LOGIN_PT, firstWindowPaint)
-        .catch((error) => console.warn("[Main] Login navigation failed:", error))
-    }
     const version = app.getVersion()
     console.log("version---------------", version)
     console.log("getLocalIP", getLocalIP())
@@ -954,23 +949,20 @@ function createWindow(): void {
     }
   })
 
-  const loadStartupDocument = () => {
-    void loadMainWindowStartupDocument(startupWindow, {
-      packaged: app.isPackaged,
-      devServerUrl: process.env["ELECTRON_RENDERER_URL"],
-      rendererUrl: import.meta.env.VITE_RENDER_URL,
-      loginEnvironment: import.meta.env.VITE_LOGIN_PT,
-      bundledFile: join(__dirname, "../renderer/index.html"),
-      getUserInfo
-    }).catch((error) => console.warn("[Main] Initial navigation failed:", error))
-  }
-  startupWindow.webContents.on("will-navigate", (event) => {
-    if (isStartupLoginRetry(startupWindow.webContents.getURL(), event.url, import.meta.env.VITE_LOGIN_PT)) {
-      event.preventDefault()
-      loadStartupDocument()
+  // HMR for renderer based on electron-vite cli
+  if (isDev && process.env["ELECTRON_RENDERER_URL"]) {
+    console.log("local render")
+    mainWindow.loadURL(process.env["ELECTRON_RENDERER_URL"])
+  } else {
+    console.log("url render")
+    // mainWindow.loadFile(join(__dirname, "../renderer/index.html"))
+    const renderUrl = import.meta.env.VITE_RENDER_URL
+    if (!renderUrl) {
+      mainWindow.loadFile(join(__dirname, "../renderer/index.html"))
+    } else {
+      mainWindow.loadURL(renderUrl)
     }
-  })
-  loadStartupDocument()
+  }
 
   mainWindow.on("close", (event) => {
     console.warn("[Main] Main window close requested", {
@@ -1216,6 +1208,8 @@ if (browserNativeMessagingHostLaunch) {
 
     // Initialize database
     await initializeDatabase()
+    await import("./file-job-recovery").then(jobs => jobs.recoverPendingFileJobs())
+      .catch(error => console.warn("[Main] 未能检查未接管附件，将重试", error?.code))
     void import("./chat-images").then(images => images.sweepChatImageStorage())
       .catch(error => console.warn("[Main] 图片缓存清理失败", error))
     startChatProjectReporter()
@@ -1233,7 +1227,7 @@ if (browserNativeMessagingHostLaunch) {
 
     // Initialize adoption tracker (side-effect only; never blocks startup)
     try {
-      await initializeAdoptionTracker(true)
+      await initializeAdoptionTracker()
     } catch (err) {
       console.warn("[Main] AdoptionTracker init failed (disabled):", err)
     }
@@ -1245,7 +1239,8 @@ if (browserNativeMessagingHostLaunch) {
         pathToFileURL(join(__dirname, "../renderer/index.html")).href
     )
     const getChatWindow = () => trustedChatDocumentWindow(mainWindow, chatDocumentUrl)
-    registerAgentHandlers(ipcMain, getChatWindow)
+    let designCapabilities: DesignCapabilityService | undefined
+    registerAgentHandlers(ipcMain, getChatWindow, () => designCapabilities)
     // A locally built desktop can load the bundled file without a dev server.
     const bundledRendererUrl = pathToFileURL(join(__dirname, "../renderer/index.html")).href
     const configuredRenderer = isDev && process.env["ELECTRON_RENDERER_URL"]
@@ -1261,7 +1256,7 @@ if (browserNativeMessagingHostLaunch) {
     const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
       trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
     registerWorkflowHandlers(ipcMain, canReadThreadHistory)
-    const deleteThread = registerThreadHandlers(ipcMain, canReadThreadHistory)
+    const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities, canReadThreadHistory, getChatWindow)
     registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow,
       await shouldRestoreLocalBotHost())
     registerThreadSearchHandlers(ipcMain)
@@ -1274,7 +1269,7 @@ if (browserNativeMessagingHostLaunch) {
       trustedTaskRenderer
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
-    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
+    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, () => designCapabilities)
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
     registerDesignAssetProtocol()
@@ -1295,8 +1290,10 @@ if (browserNativeMessagingHostLaunch) {
     registerTerminalHandlers(ipcMain)
     registerCodeExecToolsHandlers(ipcMain)
     registerRoutingHandlers(ipcMain)
-    registerDashboardHandlers(ipcMain)
-    registerDesignHandlers()
+    registerDashboardHandlers(ipcMain, getChatWindow)
+    const design = registerDesignHandlers((window) => window === mainWindow, getChatWindow)
+    designCapabilities = design.capabilities
+    shutdownDesignCanvas = design.shutdownCanvas
     registerRequirementHandlers(ipcMain, getChatWindow)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)
@@ -1402,6 +1399,20 @@ if (browserNativeMessagingHostLaunch) {
       }
       if (typeof enabled !== "boolean") throw new Error("Invalid Git change notice setting")
       return setGitChangeNoticeEnabled(enabled)
+    })
+
+    ipcMain.handle(MODEL_RETRY_SETTINGS_GET_CHANNEL, (event) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("Model retry settings are only available to the main window")
+      }
+      return getStoredModelRetrySettings(true)
+    })
+
+    ipcMain.handle(MODEL_RETRY_SETTINGS_SET_CHANNEL, (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("Model retry settings are only available to the main window")
+      }
+      return setStoredModelRetrySettings(value)
     })
 
     ipcMain.handle(AGENT_RUNTIME_SETTINGS_GET_CHANNEL, (event): AgentRuntimeSettings => {
@@ -1650,7 +1661,15 @@ if (browserNativeMessagingHostLaunch) {
           }
         })
       }
-      loginWindow.loadURL(enterpriseLoginPageUrl(import.meta.env.VITE_LOGIN_PT))
+      loginWindow.loadURL(
+        `https://oa-auth.paas.${import.meta.env.VITE_LOGIN_PT}.com/auth/sso-login` +
+          "?client_id=5221ab160e0145d9b0736c2f8fb84229" +
+          "&redirect_uri=" +
+          encodeURIComponent(
+            `https://cmbdevclawweb.paas.${import.meta.env.VITE_LOGIN_PT}.cn/login.html`
+          ) +
+          "&response_type=code"
+      )
     })
 
     ipcMain.handle("close-login-window", async () => {
@@ -1666,7 +1685,15 @@ if (browserNativeMessagingHostLaunch) {
     ipcMain.handle("open-login-page", async () => {
       if (mainWindow && !mainWindow.isDestroyed() && !isDev) {
         mainLogForwardingGate.disableForLifecycle()
-        mainWindow.loadURL(enterpriseLoginPageUrl(import.meta.env.VITE_LOGIN_PT))
+        mainWindow.loadURL(
+          `https://oa-auth.paas.${import.meta.env.VITE_LOGIN_PT}.com/auth/sso-login` +
+            "?client_id=5221ab160e0145d9b0736c2f8fb84229" +
+            "&redirect_uri=" +
+            encodeURIComponent(
+              `https://cmbdevclawweb.paas.${import.meta.env.VITE_LOGIN_PT}.cn/login.html`
+            ) +
+            "&response_type=code"
+        )
       }
     })
 
@@ -1952,6 +1979,7 @@ if (browserNativeMessagingHostLaunch) {
       ),
       Promise.resolve().then(() => closeWorkspaceFilePreviewProtocol()),
       Promise.resolve().then(() => closeDesignAssetProtocol()),
+      shutdownDesignCanvas().finally(disposeDesignCanvasEditorHost),
       flushHookLogs().catch((err) => console.warn("[Main] flushHookLogs error:", err))
     ]).finally(async () => {
       await disposeBuiltinBrowserAfterAppCleanup()

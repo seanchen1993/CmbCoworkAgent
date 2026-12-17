@@ -20,6 +20,9 @@ let gatewayStatus: "open" | "closed" | "missing-sap" = "open"
 let useUat = false
 const modelChangeListeners = new Set<() => void>()
 const settingsWrites = { names: [] as string[], defaults: [] as string[], maxTokens: [] as number[] }
+type Sampling = { temperature?: number; topP?: number; topK?: number }
+let testedSampling: Sampling = {}
+let savedSampling: Sampling = {}
 const pro = {
   id: "idle-ultra",
   ref: "builtin:idle-ultra" as const,
@@ -30,10 +33,7 @@ const pro = {
   baseUrl: "http://idle.example.test/pattern/llm/v1",
   hasApiKey: true,
   maxTokens: MAODOU_PRO_MODEL_DEFAULT_MAX_TOKENS,
-  maxOutputTokens: 8192,
-  temperature: 0.1,
-  topP: 0.95,
-  topK: 40
+  maxOutputTokens: 8192
 }
 const ultra = {
   ...pro,
@@ -102,6 +102,7 @@ const fixture = {
   },
   read: store.readSelection,
   readSettingsWrites: () => settingsWrites,
+  readSampling: () => ({ testedSampling, savedSampling }),
   routingWrites: store.readRoutingWrites,
   metadata: store.setMetadata,
   catalog: (ready: boolean, empty = false) => store.setModels(empty ? [] : store.localModels, ready)
@@ -125,7 +126,12 @@ Object.assign(window, {
         })),
       getCustomConfigs: async () => [],
       getDefault: async () => pro.ref,
-      updateBuiltinConfig: async (_id: string, config: { name?: string; maxTokens: number }) => {
+      testConnection: async ({ temperature, topP, topK }: Sampling) => {
+        testedSampling = { temperature, topP, topK }
+        return { success: true, latencyMs: 1 }
+      },
+      updateBuiltinConfig: async (_id: string, config: Sampling & { name?: string; maxTokens: number }) => {
+        savedSampling = { temperature: config.temperature, topP: config.topP, topK: config.topK }
         if (config.name !== undefined) settingsWrites.names.push(config.name)
         settingsWrites.maxTokens.push(config.maxTokens)
       },
@@ -139,11 +145,8 @@ Object.assign(window, {
         defaultMaxOutputTokens: 8192,
         minMaxOutputTokens: 1,
         maxMaxOutputTokens: 100_000,
-        defaultTemperature: 0.1,
         maxTemperature: 2,
-        defaultTopP: 0.95,
         maxTopP: 1,
-        defaultTopK: 40,
         minTopK: 0,
         maxTopK: 1000
       })

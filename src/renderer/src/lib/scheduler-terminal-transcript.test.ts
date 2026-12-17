@@ -26,27 +26,61 @@ function visit(node: ts.Node): void {
 }
 visit(source)
 
+function createSchedulerCallback(
+  updateThreadState: (id: string, update: (state: unknown) => object) => void,
+  loadThreadHistory = vi.fn()
+) {
+  expect(callback).not.toBe("")
+  return runInNewContext(
+    ts.transpileModule(`(${callback})`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } })
+      .outputText,
+    {
+      clearSchedulerStreamingForThread: vi.fn(),
+      finalizeRunningSubagentsForStoppedStream: vi.fn(),
+      updateThreadState,
+      loadThreadHistory
+    }
+  )
+}
+
+it("drops a previous 485 at the next IM turn start, never at the end of a failed run", () => {
+  const failure = { error: "485", errorDetail: { status: 485 } }
+  const states: Record<string, object> = {}
+  const processEvent = createSchedulerCallback((id, update) => {
+    states[id] = { ...states[id], ...update(states[id]) }
+  })
+  processEvent("thread", { type: "started" })
+  processEvent("thread", { type: "error", ...failure })
+  processEvent("thread", { type: "done" }) // managed transport cleanup
+  expect(states.thread).toMatchObject(failure)
+
+  processEvent("other", { type: "started" })
+  processEvent("thread", { type: "started", internalNotificationTurn: true })
+  processEvent("thread", { type: "done" })
+  expect(states.thread).toMatchObject(failure)
+
+  processEvent("thread", { type: "started" })
+  expect(states.thread).toEqual({ scheduledTaskLoading: true, error: null, errorDetail: null })
+  processEvent("thread", { type: "done" })
+  expect(states.thread).toEqual({ scheduledTaskLoading: false, error: null, errorDetail: null })
+
+  processEvent("thread", { type: "started" })
+  processEvent("thread", { type: "error", error: "504", errorDetail: { status: 504 } })
+  processEvent("thread", { type: "done" })
+  expect(states.thread).toMatchObject({ error: "504", errorDetail: { status: 504 } })
+})
+
 it.each(["done", "error", "persistence-error"])(
   "settles %s without discarding unsaved visible messages",
   (ending) => {
-    expect(callback).not.toBe("")
     const live = [{ id: "a", content: "visible answer", reasoning: "visible reasoning" }]
     let state = { messages: live, scheduledTaskLoading: true }
     const reload = vi.fn(() => {
       state = { ...state, messages: [] }
     })
-    const processEvent = runInNewContext(
-      ts.transpileModule(`(${callback})`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } })
-        .outputText,
-      {
-        clearSchedulerStreamingForThread: vi.fn(),
-        finalizeRunningSubagentsForStoppedStream: vi.fn(),
-        updateThreadState: (_id: string, update: (state: unknown) => object) => {
-          state = { ...state, ...update(state) }
-        },
-        loadThreadHistory: reload
-      }
-    )
+    const processEvent = createSchedulerCallback((_id, update) => {
+      state = { ...state, ...update(state) }
+    }, reload)
     processEvent("thread", {
       type: ending === "done" ? "done" : "error",
       error: "failure",

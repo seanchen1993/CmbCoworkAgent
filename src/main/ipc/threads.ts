@@ -1,10 +1,18 @@
+import { forkProviderInputProjection } from "../bots/provider-input-projection"
+import { attachmentArchiveHistory } from "../agent/chat-image-middleware"
+import { registerChatSidebar, checkSidebarGuard, checkSession } from "./chat-sidebar"
+import type { SidebarGuard } from "../../shared/chat-sidebar"
 import { captureImageScopeCleanup } from "../chat-images"
+import { attachmentClosingStart, checkpointDisplayContent } from "../../shared/user-attachment-display"
 import { readChatProject, type ChatProjectChange, type ChatProject } from "../../shared/chat-project"
 import { saveWorkspaceProject } from "../db/chat-project"
+import { readThreadWorkspacePathProvenance, setThreadWorkspacePathProvenance } from "../services/workspace-metadata"
+import { findPersistedWorkspacePathProvenance } from "../services/workspace-path-provenance"
+import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import { notifyChatProjectEdit } from "../services/chat-project-reporter"
 import { createBotThreadReplyResolver } from "../bots/thread-message-replies"
 import { copyForkInputProjections, readForkReplyOrigins } from "../bots/fork-input-projection"
-import { BOT_PREPARED_USER_REQUEST_KEY } from "../agent/agent-run-service"
+import { BOT_PREPARED_USER_REQUEST_KEY, botAttachmentOrigin } from "../agent/agent-run-service"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { BOT_FORK_DELIVERY_BOUNDARY, botHistoricalMessageReader, botHistoryHidesTitle, botLegacyHistoryRequests,
   decorateBotHistoryPage, protectedBotHistoryTitle, renamedBotHistoryTitleMetadata } from "../bots/history-input-projection"
@@ -23,6 +31,14 @@ import type { SubagentExportTarget as ExportScope } from "../../shared/subagent-
 import { formatHookDateTime } from "../../shared/hook-time"
 import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import { IpcMain, BrowserWindow, dialog, type IpcMainInvokeEvent } from "electron"
+import {
+  designAttachmentThreadIdSchema,
+  designAttachmentInspectSchema,
+  designRevokeAttachmentSchema
+} from "../../shared/design-capability"
+import { assertChatAttachmentWindow } from "./chat-attachment-window"
+import { DESIGN_ATTACHMENT_IPC } from "../../shared/design-capability-ipc"
+import { validateCodegen } from "../../shared/design-codegen-schema"
 import { constants as fsConstants } from "fs"
 import { copyFile, lstat, mkdir } from "fs/promises"
 import path from "path"
@@ -183,6 +199,7 @@ import {
   truncateCheckpointMessagesAfter,
   type CheckpointAuthorityTranscriptMessage
 } from "../../shared/checkpoint-transcript"
+import { isMaodouSwitchNotice } from "../../shared/model-switch-notice"
 import {
   prepareToolTranscriptReplayMerge,
   readLegacyImportedCheckpointReplayEvidence,
@@ -667,6 +684,7 @@ async function copyForkedThreadMessages(input: {
   sourceRow: ThreadSummaryRow
 }): Promise<void> {
   if (input.visibleMessages.length === 0) return
+  const botInputs = forkProviderInputProjection(input.sourceThreadId, input.sourceRow)
   for (
     let offset = 0;
     offset < input.visibleMessages.length;
@@ -735,16 +753,29 @@ async function copyForkedThreadMessages(input: {
       })
       const legacy = botLegacyHistoryRequests(input.sourceThreadId, input.sourceRow,
         inputs.filter(message => message.text === null).map(message => message.id))
-      const { copyBoundChatImages, getChatImageHistoryProjections } = await import("../chat-images")
+      const { copyBoundChatImages, copyMessageDocuments, getChatImageHistoryProjections, getUnconfirmedDesktopAttachmentMessageIds } = await import("../chat-images")
       const userIds = messages.filter(item => item.role === "user").map(item => item.id)
       for (const id of getChatImageHistoryProjections(input.sourceThreadId, userIds).keys()) {
         await copyBoundChatImages(input.sourceThreadId, input.targetThreadId, id)
       }
+      copyMessageDocuments(input.sourceThreadId, input.targetThreadId, userIds)
       copyForkInputProjections({
         sourceThreadId: input.sourceThreadId,
         targetThreadId: input.targetThreadId,
         messages,
         persistedMessages,
+        excludedInputIds: ids => {
+          const excluded = getUnconfirmedDesktopAttachmentMessageIds(input.sourceThreadId, ids)
+          const known: string[] = [], ambiguous: string[] = []
+          for (const message of visibleBatch) {
+            if (normalizeIpcMessageRole(message.role) !== "user" || typeof message.rawIndex !== "number") continue
+            const checkpoint = input.checkpointMessages?.[message.rawIndex]
+            const origin = checkpoint && botAttachmentOrigin(getCheckpointMessageAdditionalKwargs(checkpoint))
+            if (origin) (origin === "attachment" ? known : ambiguous).push(message.id, message.renderId || message.id)
+          }
+          for (const [id, decision] of botInputs(ids, known, ambiguous)) if (decision === null) excluded.add(id)
+          return excluded
+        },
         prepared: inputs.filter(message => message.text !== null || legacy.has(message.id))
       })
     }
@@ -906,6 +937,7 @@ function stringifyThreadMessageContent(content: Message["content"]): string {
 
 function isForkVisiblePersistedMessage(message: Message): boolean {
   return (
+    !isMaodouSwitchNotice(message) &&
     !isImRemoteControlTranscriptMessageId(message.id) &&
     !isWorkflowPlumbingTranscriptContent(stringifyThreadMessageContent(message.content))
   )
@@ -1414,6 +1446,9 @@ function buildForkMetadata(input: {
     : sourceMetadata.workspacePath
   if (typeof workspacePath === "string" || workspacePath === null)
     next.workspacePath = workspacePath
+  if (!hasWorkspacePathOverride) {
+    setThreadWorkspacePathProvenance(next, readThreadWorkspacePathProvenance(sourceMetadata))
+  }
   copyForkGitMetadataIfWorkspaceMatches({
     sourceMetadata,
     targetMetadata: next,
@@ -1745,7 +1780,7 @@ async function verifyForkCheckpointPersisted(
   }
 }
 
-export async function forkThread(params: ThreadForkParams): Promise<ThreadForkResponse> {
+export async function forkThread(params: ThreadForkParams, verify?: () => void): Promise<ThreadForkResponse> {
   const sourceThreadId = assertValidCheckpointThreadId(params.sourceThreadId)
   if (getBtwParentId(sourceThreadId)) throw new Error("辅助对话暂不支持 fork。")
   const sourceLease = requireThreadMutationLease(sourceThreadId, "源会话不存在。")
@@ -1755,6 +1790,7 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
 
   return workflowRunManager.withThreadTransitionLease(sourceThreadId, () =>
     withThreadMutationLeaseLock(sourceLease, async (sourceRow) => {
+      verify?.()
       const sourceMetadata = parseJsonObject(sourceRow.metadata) ?? {}
       const hasThreadForkBoundaryMarkerEra =
         sourceMetadata[FORK_BOUNDARY_THREAD_METADATA_KEY] === FORK_BOUNDARY_MARKER_VERSION
@@ -1876,6 +1912,10 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
       delete filteredThreadValues[SUBAGENT_TRANSCRIPTS_THREAD_VALUE_KEY]
       const targetWorkspacePath =
         typeof targetMetadata.workspacePath === "string" ? targetMetadata.workspacePath : null
+      const hasWorkspaceOverride = params.overrides && hasOwnProperty(params.overrides, "workspacePath")
+      const canonicalOverride = hasWorkspaceOverride && targetWorkspacePath
+        ? await validateWorkspaceDirectory(targetWorkspacePath).catch(() => undefined)
+        : undefined
 
       const finishPublication = stageThreadPublication(targetThreadId)
       return withThreadRunMutationLock(targetThreadId, async () => {
@@ -1924,6 +1964,7 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
                   ]
                 )
             : undefined
+          const forkBotInputs = forkProviderInputProjection(sourceThreadId, sourceRow)
           for (const { checkpoint } of checkpointHistory) {
             const isSelected = checkpoint.id === checkpointId
             // The synthetic latest tail must not make an invalid persisted cutoff valid.
@@ -1931,6 +1972,7 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
               checkpoint,
               readDurableUserHead,
               readSourceArchiveDirectories,
+              projectArchiveHistory: messages => attachmentArchiveHistory(sourceThreadId, messages, forkBotInputs),
               persistedMessageCount: savedMessageCount.get(checkpoint.id) ?? 0,
               ...(isSelected &&
                 targetWorkspacePath && {
@@ -1961,6 +2003,12 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
           await verifyForkCheckpointPersisted(targetThreadId, forkCheckpoint.id)
 
           const row = await withSubagentTranscriptContentMutationLock(async () => {
+            if (hasWorkspaceOverride && targetWorkspacePath) {
+              setThreadWorkspacePathProvenance(targetMetadata, findPersistedWorkspacePathProvenance(
+                targetWorkspacePath, canonicalOverride
+              ))
+            }
+            verify?.()
             dbCreateThread(targetThreadId, targetMetadata, { inheritWorkspaceProject: true })
             rowCreated = true
             const updated = dbUpdateThread(targetThreadId, {
@@ -1994,6 +2042,7 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
             isLatestCheckpointFork: selectedIsLatestCheckpoint && !keptPersistedBoundary
           })
           await flushDbStrict()
+          verify?.()
           return {
             thread: serializeThreadRow({ ...row, metadata: saved.metadata, updated_at: saved.updated_at }),
             sourceThreadId,
@@ -2562,9 +2611,10 @@ function getCheckpointMessageTranscriptContent(
   msg: CheckpointMessage,
   role: ExportMessageRole
 ): CheckpointMessage["content"] {
-  const visibleUserMessage = getCheckpointMessageAdditionalKwargs(msg)?.cmb_visible_user_message
+  const metadata = getCheckpointMessageAdditionalKwargs(msg)
+  const visibleUserMessage = metadata?.cmb_visible_user_message
   if (role === "user" && typeof visibleUserMessage === "string" && visibleUserMessage.length > 0) {
-    return visibleUserMessage
+    return checkpointDisplayContent(visibleUserMessage, metadata?.cmb_attachment_layout_version, metadata?.cmb_attachment_label_ranges, metadata?.cmb_attachment_controls)
   }
   return getCheckpointMessageContent(msg)
 }
@@ -2613,17 +2663,20 @@ function sanitizeAttachmentContent(content: string): {
   attachments: ExportAttachment[]
 } {
   const attachments: ExportAttachment[] = []
-  const cleaned = content
-    .replace(
-      /<attachment\s+filename="([^"]*)"[^>]*>[\s\S]*?<\/attachment>/g,
-      (_match, encodedName: string) => {
-        attachments.push({ filename: decodeXmlAttribute(encodedName) })
-        return ""
-      }
-    )
-    .trim()
-
-  return { content: cleaned, attachments }
+  const opener = /<attachment\s+filename="([^"]*)"([^>]*)>/g
+  const text: string[] = []
+  let end = 0
+  for (let match = opener.exec(content); match; match = opener.exec(content)) {
+    if (match[2].trimEnd().endsWith("/")) continue
+    const close = attachmentClosingStart(content, opener.lastIndex - 1, match[2])
+    if (close < 0) break
+    text.push(content.slice(end, match.index))
+    attachments.push({ filename: decodeXmlAttribute(match[1]) })
+    end = close + "</attachment>".length
+    opener.lastIndex = end
+  }
+  text.push(content.slice(end))
+  return { content: text.join("").trim(), attachments }
 }
 
 function safeFileName(value: string): string {
@@ -3103,6 +3156,8 @@ function normalizeThreadDeleteOptions(options: unknown): ThreadDeleteOptions | u
   }
 
   return {
+    ...(source.sidebarSession !== undefined ? { sidebarSession: source.sidebarSession as string } : {}),
+    ...(source.sidebarGuard !== undefined ? { sidebarGuard: source.sidebarGuard as SidebarGuard } : {}),
     ...(source.requireIdle === undefined ? {} : { requireIdle: source.requireIdle }),
     ...(groupGuard ? { groupGuard } : {})
   }
@@ -3171,7 +3226,10 @@ async function sideThreadHasNoCheckpoint(threadId: string): Promise<boolean> {
 
 export function registerThreadHandlers(
   ipcMain: IpcMain,
-  canReadThreadHistory: (event: IpcMainInvokeEvent, threadId: string) => boolean = () => false
+  designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
+    "listSnapshots" | "inspectAttachments" | "renewSnapshot" | "revokeSnapshot" | "revokeThread" | "onThreadWorkspaceCommitted"> | undefined,
+  canReadThreadHistory: (event: IpcMainInvokeEvent, threadId: string) => boolean = () => false,
+  getChatWindow?: () => BrowserWindow | null
 ): ThreadDeletionService {
   const checkpointHydrations = new Map<number, AbortController>()
   const checkpointHydrationOperations = new Map<string, Set<AbortController>>()
@@ -3205,6 +3263,89 @@ export function registerThreadHandlers(
     hasActiveAgentRun(threadId) || hasPendingApprovalForThread(threadId) ||
     isExternallyManagedThreadRunBusy(threadId, metadata) || workflowRunManager.isActive(threadId) ||
     coordinatorWorkerManager.hasRunningWorkersForThread(threadId))
+
+  function requireAttachmentSender(event: IpcMainInvokeEvent) {
+    if (getChatWindow) {
+      assertChatAttachmentWindow(event, getChatWindow)
+      return
+    }
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (window?.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error("设计附件请求来自无效窗口")
+    }
+  }
+
+  registerChatSidebar(ipcMain, requireAttachmentSender)
+
+  function verifySidebar(event: IpcMainInvokeEvent, id: string, guard?: SidebarGuard, allowReadOnly = false) {
+    if (guard === undefined) return
+    requireAttachmentSender(event)
+    checkSidebarGuard(id, guard, allowReadOnly)
+  }
+
+  function verifyDeletion(event: IpcMainInvokeEvent, id: string, options?: ThreadDeleteOptions) {
+    if (options?.sidebarSession !== undefined) {
+      requireAttachmentSender(event)
+      checkSession(options.sidebarSession)
+    }
+    verifySidebar(event, id, options?.sidebarGuard)
+  }
+
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.list, async (event, raw: unknown) => {
+    requireAttachmentSender(event)
+    const threadId = validateCodegen(designAttachmentThreadIdSchema, raw)
+    const lease = captureThreadMutationLease(threadId)
+    const service = designCapabilities?.()
+    if (!lease || !service) return []
+    const listed = await service.listSnapshots(lease, {})
+    requireAttachmentSender(event)
+    if (listed.ok) return listed.data.items
+    if (listed.error.code === "ACCESS_DENIED") return []
+    throw new Error(listed.error.message)
+  })
+
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.inspect, async (event, raw: unknown) => {
+    requireAttachmentSender(event)
+    const { threadId, snapshotIds } = validateCodegen(designAttachmentInspectSchema, raw)
+    const lease = captureThreadMutationLease(threadId)
+    const service = designCapabilities?.()
+    if (!lease || !service) return (snapshotIds ?? []).map(snapshotId => ({
+      snapshotId, state: "unknown", renewable: false
+    }))
+    const result = await service.inspectAttachments(lease, snapshotIds)
+    requireAttachmentSender(event)
+    if (result.ok) return result.data
+    throw new Error(result.error.message)
+  })
+
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.renew, async (event, raw: unknown) => {
+    requireAttachmentSender(event)
+    const { threadId, snapshotId } = validateCodegen(designRevokeAttachmentSchema, raw)
+    const lease = requireThreadMutationLease(threadId)
+    const service = designCapabilities?.()
+    if (!service) throw new Error("设计附件暂不可用，请重试")
+    return withThreadMutationLeaseLock(lease, async () => {
+      const assertSender = () => requireAttachmentSender(event)
+      assertSender()
+      const result = await service.renewSnapshot(lease, snapshotId, assertSender)
+      if (!result.ok) throw new Error(result.error.message)
+      return result.data
+    })
+  })
+
+  ipcMain.handle(DESIGN_ATTACHMENT_IPC.revoke, async (event, raw: unknown) => {
+    requireAttachmentSender(event)
+    const { threadId, snapshotId } = validateCodegen(designRevokeAttachmentSchema, raw)
+    const lease = requireThreadMutationLease(threadId)
+    const service = designCapabilities?.()
+    if (!service) throw new Error("设计附件暂不可用，请重试")
+    await withThreadMutationLeaseLock(lease, async () => {
+      requireAttachmentSender(event)
+      const result = await service.revokeSnapshot(lease, snapshotId)
+      if (!result.ok) throw new Error(result.error.message)
+    })
+  })
+
   // Read a bounded page of task summaries. The renderer incrementally builds the
   // directory so Electron never structured-clones an unbounded task table.
   ipcMain.handle("threads:list-page", async (event, options?: ThreadSummaryPageOptions) => {
@@ -3276,8 +3417,10 @@ export function registerThreadHandlers(
       if (receipts.size) {
         page = { ...page, messages: page.messages.map(message => {
           const receipt = message.role === "user" ? receipts.get(message.id) : undefined
-          return receipt?.images.length && receipt.source !== "bot"
-            ? { ...message, hasChatImages: true as const } : message
+          if (!receipt || receipt.source === "bot") return message
+          return { ...message, ...((receipt.previewImages ?? receipt.images).length ? { hasChatImages: true as const } : {}),
+            ...(receipt.attachmentDelivery ? { attachmentDelivery: receipt.attachmentDelivery,
+              attachmentDeliveryStatus: receipt.deliveryStatus } : {}) }
         }) }
       }
     } catch (error) {
@@ -3439,12 +3582,20 @@ export function registerThreadHandlers(
       rows.map(([path, code, lean, name]) => [path, { code, fromLean: lean === 1, ...(name ? { name } : {}) }])
     )
   })
-  ipcMain.handle("threads:setWorkspaceProject", (_, path: string, value: unknown) => {
+  function verifyWorkspaceSource(event: IpcMainInvokeEvent, path: unknown, guard?: SidebarGuard) {
+    if (guard === undefined) return
+    verifySidebar(event, guard.id, guard)
+    if ((path ?? null) !== guard.workspace) throw new Error("工作区已变化，请刷新后重试")
+  }
+
+  ipcMain.handle("threads:setWorkspaceProject", (event, path: string, value: unknown, guard?: SidebarGuard) => {
+    verifyWorkspaceSource(event, path, guard)
     const project = projectInput(value)
     saveWorkspaceProject(getDb(), path, project)
     publishChatProject({ kind: "workspace", path, project })
   })
-  ipcMain.handle("threads:setChatProject", (_, threadId: string, value: unknown) => {
+  ipcMain.handle("threads:setChatProject", (event, threadId: string, value: unknown, guard?: SidebarGuard) => {
+    verifySidebar(event, threadId, guard)
     const project = projectInput(value)
     const row = setThreadChatProject(threadId, project)
     notifyChatProjectEdit()
@@ -3458,23 +3609,31 @@ export function registerThreadHandlers(
   })
 
   // Create a new thread
-  ipcMain.handle("threads:create", async (_event, metadata?: Record<string, unknown>, initialProject?: unknown) => {
-    if (initialProject == null) return createThreadService(metadata)
+  ipcMain.handle("threads:create", async (_event, metadata?: Record<string, unknown>, initialProject?: unknown, guard?: SidebarGuard) => {
+    const beforeCreate = guard === undefined ? undefined :
+      () => verifyWorkspaceSource(_event, metadata?.workspacePath, guard)
+    beforeCreate?.()
+    if (initialProject == null) return createThreadService(metadata, { preferMaodou: true, beforeCreate })
     const project = projectInput(initialProject)
     const path = metadata?.workspacePath
     if (!project || typeof path !== "string" || !path.trim()) throw new Error("新增工作区需要项目编码和目录")
-    const thread = await createThreadService(metadata, { newWorkspaceProject: project })
+    const thread = await createThreadService(metadata, { newWorkspaceProject: project, preferMaodou: true, beforeCreate })
     publishChatProject({ kind: "workspace", path, project })
     notifyChatProjectEdit()
     return thread
   })
 
   ipcMain.handle("threads:fork", async (_event, params: ThreadForkParams) => {
-    return forkThread(params)
+    const verify = () => verifySidebar(_event, params.sourceThreadId, params.sidebarGuard)
+    verify()
+    return forkThread(params, verify)
   })
 
-  ipcMain.handle("threads:list-forkable-checkpoints", async (_event, threadId: string) => {
-    return listForkableCheckpoints(threadId)
+  ipcMain.handle("threads:list-forkable-checkpoints", async (event, threadId: string, guard?: SidebarGuard) => {
+    verifySidebar(event, threadId, guard)
+    const items = await listForkableCheckpoints(threadId)
+    verifySidebar(event, threadId, guard)
+    return items
   })
 
   ipcMain.handle(
@@ -3485,7 +3644,8 @@ export function registerThreadHandlers(
   )
 
   // Update a thread
-  ipcMain.handle("threads:update", async (event, { threadId, updates }: ThreadUpdateParams) => {
+  ipcMain.handle("threads:update", async (event, { threadId, updates, sidebarGuard }: ThreadUpdateParams) => {
+    verifySidebar(event, threadId, sidebarGuard)
     if (updates.metadata !== undefined) {
       throw new Error("Renderer metadata replacement is not allowed; use threads:patchMetadata")
     }
@@ -3502,7 +3662,14 @@ export function registerThreadHandlers(
             !BrowserWindow.fromWebContents(event.sender))
           throw new Error("任务改名仅支持本机桌面窗口。")
         const { getLocalBotHost } = await import("../bots/local-service")
-        await getLocalBotHost().renameWorkFromDesktop(work, updates.title, lease)
+        verifySidebar(event, threadId, sidebarGuard)
+        const host = getLocalBotHost()
+        if (sidebarGuard !== undefined) {
+          await host.renameWorkFromDesktop(work, updates.title, lease,
+            () => verifySidebar(event, threadId, sidebarGuard))
+        } else {
+          await host.renameWorkFromDesktop(work, updates.title, lease)
+        }
         const row = getThreadCore(threadId)
         if (!row || !matchesThreadIncarnation(row, lease.incarnation))
           throw new Error("原会话已变化，请重新打开。")
@@ -3530,6 +3697,7 @@ export function registerThreadHandlers(
           updateData.thread_values = JSON.stringify(safeValues)
         }
 
+        verifySidebar(event, threadId, sidebarGuard)
         const row = dbUpdateThread(threadId, updateData)
         if (!row) throw new Error("Thread not found")
 
@@ -3540,8 +3708,13 @@ export function registerThreadHandlers(
 
   ipcMain.handle(
     "threads:patchMetadata",
-    async (_event, { threadId, patch }: ThreadMetadataPatchParams) => {
-      validateRendererThreadMetadataPatch(patch)
+    async (_event, { threadId, patch: requestedPatch }: ThreadMetadataPatchParams) => {
+      validateRendererThreadMetadataPatch(requestedPatch)
+      const modelSelectionChanged = Object.hasOwn(requestedPatch.set ?? {}, "model") ||
+        requestedPatch.remove?.includes("model")
+      const patch = modelSelectionChanged
+        ? { ...requestedPatch, remove: [...(requestedPatch.remove ?? []), "preferMaodou"] }
+        : requestedPatch
       const entryThread = getThreadCore(threadId)
       if (!entryThread) throw new Error("Thread not found")
       const expectedThreadIncarnation = captureThreadIncarnation(entryThread)
@@ -3604,6 +3777,9 @@ export function registerThreadHandlers(
               throw new Error("仍有动态工作流在运行，请先等待其完成或取消后再切换模式。")
             }
             const { row } = patchLatestThreadMetadata(threadId, patch)
+            if (latestMetadata.workspacePath !== latestCandidate.workspacePath) {
+              await designCapabilities?.()?.onThreadWorkspaceCommitted(threadId, latestCandidate.workspacePath)
+            }
             return serializeThreadRow(row)
           }
           throw new Error("会话模式状态持续变化，请稍后重试。")
@@ -4241,7 +4417,12 @@ export function registerThreadHandlers(
           const stop = getSideThreadTeardownAttempt(id)
           if (stop) await stop.catch(() => undefined)
           try {
-            if (getThreadCore(id)) await deleteThread(event, id, { requireIdle })
+            if (getThreadCore(id)) {
+              assertCanCommitDeletion()
+              // Side conversations share the account, not the parent's identity or group.
+              const sidebarSession = options?.sidebarSession ?? options?.sidebarGuard?.session
+              await deleteThread(event, id, { requireIdle, sidebarSession })
+            }
           } catch (error) {
             if (getThreadCore(id)) throw error
           }
@@ -4252,6 +4433,7 @@ export function registerThreadHandlers(
       // Revoke remote access before deleting the local authority record. If the
       // durable revocation fails, abort deletion so an active grant can never
       // outlive a missing thread by accident.
+      verifyDeletion(event, threadId, options)
       await imRemoteAccessService.disableThread(threadId)
       assertCanCommitDeletion()
       // Delete from our metadata store — the point of no return.
@@ -4263,6 +4445,7 @@ export function registerThreadHandlers(
         // Avoid a worker startup per item in batches of empty/small tasks.
         dbDeleteThread(threadId)
       }
+      designCapabilities?.()?.revokeThread(threadId, true)
       void cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
       unregisterSideThread(threadId)
       pendingNotificationScheduler.clearClosedSideThreadState(threadId)
@@ -4408,6 +4591,7 @@ export function registerThreadHandlers(
   }
 
   const deleteThread: ThreadDeletionService = async (event, threadId, rawOptions, onSideThreadsDeleted) => {
+    verifyDeletion(event, threadId, rawOptions)
     const options = normalizeThreadDeleteOptions(rawOptions)
     const lease = requireThreadMutationLease(threadId)
     // Abort a parser before waiting for the same-thread mutation lock. Every
@@ -4419,6 +4603,7 @@ export function registerThreadHandlers(
     cancelLegacyCheckpointTranscriptBootstrap(threadId)
     return withThreadMutationLeaseLock(lease, async (threadRow) => {
       const metadata = threadDeletionMetadata(threadRow)
+      verifyDeletion(event, threadId, options)
       const scoped = assertScopedBotWorkThreadDeletion(threadId, threadRow, metadata)
       const workOwner = findBotWorkThreadOwner(threadId)
       if (scoped && (workOwner || hasBotWorkMetadata(metadata)) && !options?.requireIdle)
@@ -4456,6 +4641,7 @@ export function registerThreadHandlers(
         checkWholeBotRemoval(threadRow, metadata)
       }
       function assertOwnership(row: ThreadSummaryRow, latestMetadata: Record<string, unknown>) {
+        verifyDeletion(event, threadId, options)
         if (!matchesThreadIncarnation(row, lease.incarnation))
           throw new Error("会话在删除检查期间已变化。")
         if (scoped) {
@@ -4513,6 +4699,8 @@ export function registerThreadHandlers(
       }
       return deletedSideThreadIds?.length ? { deletedSideThreadIds } : undefined
     }
+    if (rawOptions?.sidebarGuard !== undefined)
+      throw new Error("会话已由 Bot 托管，请从工作中管理。")
     const options = normalizeThreadDeleteOptions(rawOptions)
     if (
       !event.senderFrame ||
@@ -4526,6 +4714,7 @@ export function registerThreadHandlers(
     const host = getLocalBotHost()
     const verifySelection = () => {
       const row = getThreadCore(threadId)
+      verifyDeletion(event, threadId, options)
       const work = findBotWorkThreadOwner(threadId)
       if (
         !row ||
@@ -4849,8 +5038,9 @@ export function registerThreadHandlers(
     }
   )
 
-  ipcMain.handle("threads:exportSession", async (event, threadId: string, target?: ExportScope) => {
+  ipcMain.handle("threads:exportSession", async (event, threadId: string, target?: ExportScope, guard?: SidebarGuard) => {
     try {
+      verifySidebar(event, threadId, guard, true)
       const row = getThreadCore(threadId)
       if (!row) return { success: false, error: "Thread not found" }
       if (
@@ -4876,6 +5066,7 @@ export function registerThreadHandlers(
       const rawApiCall = captured?.rawApiCall ?? getCapturedRawApiCall(threadId)
       const latestCheckpoint = target ? null : await getLatestCheckpoint(threadId)
       const checkpointId = latestCheckpoint?.checkpoint?.id
+      verifySidebar(event, threadId, guard, true)
       const persisted = captured ? [] : getThreadMessages(threadId)
       const legacy = checkpointId ? readSessionLegacyReplayEvidence(threadId, checkpointId, persisted) : undefined
       const messages = captured
@@ -4944,6 +5135,7 @@ export function registerThreadHandlers(
           Buffer.from(await readCompactionDiagnostics(diagnosticsDirectory), "utf8")
         )
       }
+      verifySidebar(event, threadId, guard, true)
       zip.writeZip(result.filePath)
 
       return { success: true, filePath: result.filePath }

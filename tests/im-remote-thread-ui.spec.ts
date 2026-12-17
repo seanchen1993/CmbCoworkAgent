@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { sortBuiltinRobotThreadsByRemoteAccess } from "../src/renderer/src/lib/builtin-robot-thread-sort"
+import { REMOTE_INBOX_WORKSPACE_NAME } from "../src/renderer/src/lib/remote-thread-display"
+import { IM_DEFAULT_CHAT_TITLE } from "../src/shared/im-display"
 import { isImRemoteControlTranscriptMessageId } from "../src/shared/im-remote-transcript"
 import type { Thread } from "../src/renderer/src/types"
 
@@ -79,13 +81,12 @@ function testRemoteThreadsHaveStableSourceAndModeLabels(): void {
   const sidebar = source("src/renderer/src/components/sidebar/ThreadSidebar.tsx")
   const workspacePicker = source("src/renderer/src/components/chat/WorkspacePicker.tsx")
   const rightPanel = source("src/renderer/src/components/panels/RightPanel.tsx")
-  const remoteDisplay = source("src/renderer/src/lib/remote-thread-display.ts")
   const robotPanel = source("src/renderer/src/components/customize/BuiltinRobotPanel.tsx")
   const robotManager = source("src/main/services/im/manager.ts")
   const remoteAccessSwitcher = source(
     "src/renderer/src/components/chat/ThreadRemoteAccessSwitcher.tsx"
   )
-  const remoteAccessEligibility = source("src/renderer/src/lib/builtin-robot-remote-access.ts")
+  const remoteAccess = source("src/renderer/src/lib/builtin-robot-remote-access.ts")
   const harnessBoard = source("src/renderer/src/components/harness-board/HarnessBoardView.tsx")
   assert(chat.includes('remoteThreadInfo.kind === "inbox" ? "招乎默认聊天" : "远程会话"'))
   assert(!chat.includes("远程 Feature"))
@@ -104,7 +105,7 @@ function testRemoteThreadsHaveStableSourceAndModeLabels(): void {
   assert(sidebar.includes('"远程会话"'))
   assert(!sidebar.includes('"远程 Feature"'))
   assert(sidebar.includes('"远程历史"'))
-  assert(remoteDisplay.includes('REMOTE_INBOX_WORKSPACE_NAME = IM_DEFAULT_CHAT_TITLE'))
+  assert.equal(REMOTE_INBOX_WORKSPACE_NAME, IM_DEFAULT_CHAT_TITLE)
   assert(sidebar.includes("isManagedInbox"))
   assert(sidebar.includes("isManagedInbox ? REMOTE_INBOX_WORKSPACE_NAME"))
   assert(sidebar.includes("应用托管目录，路径已隐藏"))
@@ -135,6 +136,11 @@ function testRemoteThreadsHaveStableSourceAndModeLabels(): void {
   assert(!robotPanel.includes("deviceEpoch"))
   assert(!robotPanel.includes("设备版本"))
   assert(chat.includes("ThreadRemoteAccessSwitcher"))
+  const yoloBadge = chat.indexOf('aria-label="YOLO 模式已开启"')
+  const accessBadge = chat.indexOf("<ThreadRemoteAccessBadge />")
+  const settingsButton = chat.indexOf('aria-label="更多会话设置"')
+  assert(yoloBadge >= 0 && yoloBadge < accessBadge && accessBadge < settingsButton)
+  assert(chat.includes("<ThreadRemoteAccessBadge collapsed />"))
   assert(chat.includes('setShowCustomizeView(true, "robot")'))
   const sessionSettingsIndex = chat.indexOf('id="composer-session-settings-title"')
   const remoteAccessSwitcherIndex = chat.indexOf("<ThreadRemoteAccessSwitcher")
@@ -152,12 +158,12 @@ function testRemoteThreadsHaveStableSourceAndModeLabels(): void {
   assert(remoteAccessSwitcher.includes("招乎接入"))
   assert(remoteAccessSwitcher.includes('? "已接入"'))
   assert(remoteAccessSwitcher.includes(': "未接入"'))
-  assert(remoteAccessSwitcher.includes("window.api.builtinRobot.getRemoteAccess()"))
-  assert(remoteAccessSwitcher.includes("window.api.builtinRobot.setThreadRemoteAccess"))
+  assert(remoteAccess.includes("window.api.builtinRobot.getRemoteAccess()"))
+  assert(remoteAccess.includes("window.api.builtinRobot.setThreadRemoteAccess"))
   assert(remoteAccessSwitcher.includes("开启后，可从招乎查看并继续此会话"))
-  assert(!remoteAccessEligibility.includes("isHarnessProjectModeThread"))
-  assert(remoteAccessEligibility.includes('metadata.targetKind === "feature"'))
-  assert(remoteAccessEligibility.includes('metadata.targetKind !== "inbox"'))
+  assert(!remoteAccess.includes("isHarnessProjectModeThread"))
+  assert(remoteAccess.includes('metadata.targetKind === "feature"'))
+  assert(remoteAccess.includes('metadata.targetKind !== "inbox"'))
   assert(robotPanel.includes("isBuiltinRobotThreadRemoteAccessEligible"))
   assert(robotPanel.includes("普通会话、项目模式以及 Team / Workflow 均支持"))
   assert(robotPanel.includes("特性开关允许从招乎在该特性下新建会话"))
@@ -182,8 +188,8 @@ function testRemoteTurnMirrorsCompleteRendererLifecycle(): void {
   const streamConverter = source("src/main/agent/stream-converter.ts")
 
   assert(
-    remoteRunner.includes('mirrorStandardTurnStreamToRenderer(threadId, { type: "started" })'),
-    "a remote turn must explicitly start the passive renderer stream"
+    remoteRunner.includes('mirrorStandardTurnStreamToRenderer(threadId, { type: "started", internalNotificationTurn })'),
+    "a remote turn must start the renderer stream and distinguish internal notifications"
   )
   assert(
     /signal\.aborted \|\| completionSucceeded[\s\S]*\? \{ type: "done" \}[\s\S]*type: "error"/u.test(

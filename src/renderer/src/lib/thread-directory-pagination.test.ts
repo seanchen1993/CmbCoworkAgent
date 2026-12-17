@@ -116,3 +116,16 @@ describe("thread directory pagination", () => {
     expect(next).toEqual([])
   })
 })
+
+it("retains the UTF-8 BINARY tail across refreshes with tied timestamps", () => {
+  const expected = ["𐀀", "\ue000", "会话", "a", "B", "A"]
+  const options = { requestMutationEpoch: 0, mutationEpochById: new Map<string, number>() }
+  const rows = expected.map(id => thread(id, 100))
+  const first = mergeThreadDirectoryFirstPage([], rows.slice(0, 3), options)
+  const all = appendThreadDirectoryPages(first, rows.slice(3), options)
+  expect(all.map(row => row.thread_id)).toEqual(expected)
+  const next = mergeThreadDirectoryFirstPage(all, rows.slice(0, 3).map(row => ({
+    ...row, title: "changed"
+  })), { ...options, authoritativePageBoundary: rows[2] })
+  expect(next.map(row => row.thread_id)).toEqual(expected)
+})

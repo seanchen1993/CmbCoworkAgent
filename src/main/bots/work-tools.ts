@@ -1,8 +1,10 @@
+import { MAX_ATTACHMENT_PICKER_FILES } from "../../shared/file-attachment"
 import { tool } from "langchain"
 import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
+import type { BotToolReferences } from "./input-images"
 import { MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import type { BotTask } from "../../shared/bots/contracts"
@@ -23,10 +25,12 @@ export function createBotWorkTools(
   task: Pick<BotTask, "id" | "workId" | "mockSource"> & Partial<Pick<BotTask, "origin">>,
   getHost: () => LocalBotHost,
   signal: AbortSignal,
-  onWaiting?: (waiting: boolean) => void
+  onWaiting?: (waiting: boolean) => void,
+  references?: BotToolReferences
 ): DynamicStructuredTool[] {
   const taskId = task.id
   const retries = new BotToolRetries()
+  const resolveFiles = (ids: string[]) => references ? ids.map(references.resolve) : ids
   // An introduction can receive a live user submission through steering. The
   // Host still checks that authority on invocation, including for introductions.
   const ordinaryConversationTools = !task.workId && !task.mockSource &&
@@ -60,8 +64,9 @@ export function createBotWorkTools(
     threadId: z.string().min(1).max(256),
     incarnation: z.object({ token: z.string().min(1).max(4096).nullable(), legacyCreatedAt: z.number().int().nonnegative() })
   }).strict()
-  const inputFiles = z.array(id).max(3).default([]).describe(
-    "Selected input_id values from the current user's attachment blocks. The host transfers their retained bytes; do not paste attachment XML or substitute source paths. Omit when no attachment is needed."
+  const inputFiles = z.array(id).max(MAX_ATTACHMENT_PICKER_FILES).default([]).describe(
+    (references?.description ?? "Selected input_id values from the current user's attachment blocks.") +
+    " The host transfers their retained bytes. Do not substitute source paths. Omit when no attachment is needed."
   )
   const invoke = async (
     name: string,
@@ -160,10 +165,13 @@ export function createBotWorkTools(
             }
           ),
           tool(
-            async ({ remainingRequest: _remainingRequest, finding: _finding, confirmation: _confirmation, ...input }, config) =>
-              invoke("bot_feature_update", config, async (host) =>
+            async ({ remainingRequest, finding, confirmation, ...input }, config) => {
+              // Legacy schema fields are intentionally excluded from the native command.
+              void [remainingRequest, finding, confirmation]
+              return invoke("bot_feature_update", config, async (host) =>
                 (await import("./feature-command")).runBotFeatureCommand(host, taskId, input)
-              ),
+              )
+            },
             {
               name: "bot_feature_update",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
@@ -379,7 +387,7 @@ export function createBotWorkTools(
           }
           signal.throwIfAborted()
           if (schedule) {
-            if (inputFileIds.length || contextMessageIds.length)
+            if (inputFileIds.length || contextMessageIds.length || (admitted.origin.kind === "user" && admitted.origin.attachmentDelivery))
               throw new Error("定时执行需要可重复读取的输入，请提供工作目录中的文件或长期有效的链接。尚未保存日程。")
             const { afterSeconds, ...timing } = schedule
             if (afterSeconds !== undefined && (timing.frequency !== "once" || timing.runAt !== undefined ||
@@ -434,7 +442,7 @@ export function createBotWorkTools(
               goal: goal ?? title,
               contextMessageIds,
               workspace,
-              ...(inputFileIds.length ? { inputFileIds } : {})
+              ...(inputFileIds.length ? { inputFileIds: resolveFiles(inputFileIds) } : {})
             },
             { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           )
@@ -479,7 +487,7 @@ export function createBotWorkTools(
         invoke("bot_work_send", config, (host) => {
           const source = { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           return inputFileIds.length
-            ? host.sendWorkWithFiles(source, workId, message, expectedVersion, inputFileIds)
+            ? host.sendWorkWithFiles(source, workId, message, expectedVersion, resolveFiles(inputFileIds))
             : host.sendWork(source, workId, message, expectedVersion)
         }),
       {

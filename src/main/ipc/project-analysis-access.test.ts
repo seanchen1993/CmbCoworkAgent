@@ -1,3 +1,4 @@
+import { projectMetricGroupFilter, validateProjectMetricGroups } from "./project-metric-group-scope"
 import { readFileSync } from "node:fs"
 import { runInNewContext } from "node:vm"
 import { createSourceFile, isFunctionDeclaration, ScriptTarget, transpileModule } from "typescript"
@@ -11,6 +12,7 @@ const source = createSourceFile(
   ScriptTarget.Latest
 )
 const names = [
+  "buildDashboardOrgFilter",
   "getDashboardAccessContext",
   "isDashboardProjectModeAllowed",
   "requireDashboardProjectModeAccess",
@@ -41,7 +43,7 @@ const compiled = transpileModule(
 const analysisChannels = [
   "projectModeRunAnalysis",
   "projectModeRunAnalysisStages",
-  "projectModeRunAnalysisExportStages",
+  "projectModeRunAnalysisExport",
   "projectModeRunAnalysisSessions",
   "projectModeRunAnalysisThread",
   "projectModePeriodMetrics"
@@ -62,6 +64,8 @@ function fixture(ystId = "ordinary", sapId = "SAP-user", dev = false) {
   const operation = vi.fn(async () => ({ success: true }))
   const scope = vi.fn(async (_options: unknown, run: () => Promise<unknown>) => run())
   const ctx: Record<string, unknown> = {
+    projectMetricGroupFilter,
+    validateProjectMetricGroups,
     testEnv: { DEV: dev },
     PROJECT_ANALYSIS_AGENT_ENABLED: false,
     getUserInfo: () => user,
@@ -83,6 +87,7 @@ function fixture(ystId = "ordinary", sapId = "SAP-user", dev = false) {
   }
   runInNewContext(compiled, ctx)
   const api = ctx.api as {
+    buildProjectModeOrgFilter: (scope: unknown, access: unknown) => unknown
     isDashboardProjectModeAllowed(): boolean
     runDashboardHandlerInProjectScope(
       channel: string,
@@ -135,12 +140,47 @@ describe("project analysis uses project-mode access and the independent Agent re
     expect(h.scope).not.toHaveBeenCalled()
     expect(h.operation).not.toHaveBeenCalled()
   })
+  it("keeps each selected group paired with its room and intersects the result with access", () => {
+    const h = fixture()
+    const groups = [
+      { roomName: "本室", groupName: "同名组" },
+      { roomName: "其他室", groupName: "二组" }
+    ]
+    const filter = h.api.buildProjectModeOrgFilter(
+      { upperOrgLv1: ["本室", "其他室"], selectedGroups: groups },
+      { loggedIn: true, ystId: "ordinary", upperOrgLv1: "本室" }
+    )
+    expect(filter).toEqual({
+      bool: {
+        filter: [
+          { term: { upperOrgLv1: "本室" } },
+          {
+            bool: {
+              filter: [
+                { terms: { upperOrgLv1: ["本室", "其他室"] } },
+                {
+                  bool: {
+                    should: groups.map(({ roomName, groupName }) => ({
+                      bool: {
+                        filter: [
+                          { term: { upperOrgLv1: roomName } },
+                          { terms: { upperOrgLv0: [groupName] } }
+                        ]
+                      }
+                    })),
+                    minimum_should_match: 1
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    })
+  })
   it("intersects requested rooms with existing access for detail and export", async () => {
     const h = fixture()
-    for (const channel of [
-      "projectModeRunAnalysisSessions",
-      "projectModeRunAnalysisExportStages"
-    ]) {
+    for (const channel of ["projectModeRunAnalysisSessions", "projectModeRunAnalysisExport"]) {
       expect(await h.run(channel, [{ upperOrgLv1: ["其他室"] }])).toEqual({ success: true })
       expect(h.scope.mock.calls.at(-1)?.[0]).toMatchObject({
         accessFilters: [

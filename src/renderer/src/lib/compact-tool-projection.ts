@@ -115,8 +115,10 @@ export interface CompactProjectionInput {
   failed?: boolean
   turnOutcomes?: ReadonlyMap<string, CompactTurnOutcome>
   openHistoryKeys?: ReadonlySet<string>
-  /** Workflow agent streams show work by default and retain their own close choices. */
-  agentStream?: { closedHistoryKeys?: ReadonlySet<string> }
+  /** The last visible reply in a partial or unsuccessful agent turn may only be progress. */
+  keepLastTurnOpen?: boolean
+  /** A completed agent's submitted result stays visible outside its work history. */
+  finalSubmissionKey?: string
   /** Identities for groups and history headers the reader interacted with in an earlier window. */
   reading?: CompactToolReadingStore
   revealMessageId?: string | null
@@ -350,8 +352,10 @@ function project(
   const rememberedGroupKeyFor = input.reading?.readGroups().size ? input.reading.groupKeyFor : undefined
   const rememberedHistoryKeyFor = input.openHistoryKeys?.size ? input.reading?.historyKeyFor : undefined
   const windowsPaths = compactFilePlatform(input.workspacePath) === "win32"
+  const tailStart = input.gapIndex ?? 0
   const abnormalTurn = !input.isLoading && Boolean(input.interrupted || input.failed)
-  const lastUserIndex = abnormalTurn ? messages.findLastIndex((message) => message.role === "user") : -1
+  const lastUserIndex = abnormalTurn || input.keepLastTurnOpen
+    ? messages.findLastIndex((message) => message.role === "user") : -1
   const lastAssistantIndex = abnormalTurn && input.interrupted
     ? input.visibleMessageIndexes.findLast((index) => messages[index].role === "assistant")
     : undefined
@@ -476,7 +480,7 @@ function project(
     // System notices end work groups, but a turn can own several groups.
     const outcome = !live && turnUser ? input.turnOutcomes?.get(turnUser) : undefined
     const abnormal = outcome === "interrupted" || outcome === "failed" ||
-      (abnormalTurn && head > lastUserIndex)
+      (abnormalTurn && head >= tailStart && head > lastUserIndex)
     const interrupted = outcome === "interrupted" || (abnormal && tail === lastAssistantIndex)
     if (!hasWork && !hasVisibleTools && firstBodyIndex !== undefined && turnUser && interrupted) {
       placeStoppedHistory({
@@ -525,19 +529,19 @@ function project(
     }
     while (usedHistoryKeys.has(historyKey)) historyKey += ":split"
     const tailShape = shapes.get(lastContentIndex)!
-    // The last visible work item must be text. A progress message followed by another
-    // call, including one in its own message, stays in the work history.
+    // Text preceding a tool call is progress. An accepted submission is itself the
+    // result and keeps its original slot outside the folded steps.
     const tailIsReply = tailShape.body && !tailShape.calls.some(call => !omitTodo(call))
     const finalTextIndex = !live && tailIsReply ? lastContentIndex : undefined
-    const hasPrior =
-      finalTextIndex !== undefined && (finalTextIndex !== head || shapes.get(head)!.reasoning)
-    const collapsible = hasWork && !live && hasPrior && !abnormal
+    const hasPrior = input.finalSubmissionKey && tailShape.calls.at(-1)?.key === input.finalSubmissionKey
+      ? lastContentIndex !== head || tailShape.reasoning || tailShape.body || tailShape.calls.length > 1
+      : finalTextIndex !== undefined && (finalTextIndex !== head || shapes.get(head)!.reasoning)
+    const collapsible = hasWork && !live && hasPrior && !abnormal &&
+      !(input.keepLastTurnOpen && head > lastUserIndex)
     const revealed =
       input.revealMessageId && indices.some((i) =>
         messages[i].id === input.revealMessageId && (i !== finalTextIndex || !!input.revealToolCallKey))
-    const open = !collapsible || !!revealed || (input.agentStream
-      ? !input.agentStream.closedHistoryKeys?.has(historyKey)
-      : !!input.openHistoryKeys?.has(historyKey))
+    const open = !collapsible || !!revealed || !!input.openHistoryKeys?.has(historyKey)
     for (const i of indices) result.rows.set(i, newLayout())
     if (!live && hasWork) {
       usedHistoryKeys.add(historyKey)
@@ -606,7 +610,7 @@ function project(
           pendingGroup.push({ key: call.key, messageIndex: i, slot, category: call.category })
         } else {
           finishGroup(!inHistory || open, head, false)
-          if (open || !inHistory || isPinned(call)) {
+          if (open || !inHistory || isPinned(call) || call.key === input.finalSubmissionKey) {
             layout.afterBody.push({ kind: "original", slot })
           }
         }
@@ -683,7 +687,8 @@ function project(
       result.ownerByMessageId.set(row.id, i)
     }
   }
-  finishSection(true)
+  // Only treat the final section as the live tail when visible rows actually reach past any gap.
+  finishSection(input.gapIndex == null || last >= input.gapIndex)
   finishStoppedText()
   return result
 }
@@ -741,7 +746,6 @@ export function createCompactToolProjector(now = () => performance.now()) {
     const resetShapes =
       reset ||
       previous?.workspacePath !== input.workspacePath ||
-      Boolean(previous?.agentStream) !== Boolean(input.agentStream) ||
       previous?.assistantReplayContent !== input.assistantReplayContent
     let rebuild =
       resetShapes ||
@@ -806,7 +810,8 @@ export function createCompactToolProjector(now = () => performance.now()) {
       !sameKeys(previous!.activeWorkUserMessageIds, input.activeWorkUserMessageIds) ||
       previous!.gapIndex !== input.gapIndex ||
       previous!.openHistoryKeys !== input.openHistoryKeys ||
-      previous!.agentStream?.closedHistoryKeys !== input.agentStream?.closedHistoryKeys ||
+      previous!.keepLastTurnOpen !== input.keepLastTurnOpen ||
+      previous!.finalSubmissionKey !== input.finalSubmissionKey ||
       previous!.reading !== input.reading ||
       previous!.revealMessageId !== input.revealMessageId ||
       previous!.fileAnchors !== input.fileAnchors ||

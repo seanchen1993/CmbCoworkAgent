@@ -138,6 +138,7 @@ export class ThreadMetadataHydrationClient {
     if (response.type === "read-list-page-result" && pending.kind === "list-page") {
       pending.resolve({
         threads: response.threads,
+        ...(response.sidebar ? { sidebar: response.sidebar } : {}),
         beforeUpdatedAt: response.beforeUpdatedAt,
         beforeThreadId: response.beforeThreadId,
         hasMore: response.hasMore
@@ -225,6 +226,7 @@ export class ThreadMetadataHydrationClient {
       | Pick<ThreadMetadataHydrationReadThreadRequest, "type" | "threadId" | "search" | "sideParent">
       | {
           type: "read-list-page"
+          sidebar?: import("../../shared/chat-sidebar").SidebarQuery
           beforeUpdatedAt?: number
           beforeThreadId?: string
           limit: number
@@ -362,6 +364,12 @@ export class ThreadMetadataHydrationClient {
     // Do not share a read that may have started before that observation.
     return this.request("thread", { type: "read-thread", threadId, sideParent: true }, null)
       .then(value => value as Thread | null)
+  }
+
+  readSidebar(query: import("../../shared/chat-sidebar").SidebarQuery) {
+    return this.request("list-page", {
+      type: "read-list-page", sidebar: query, limit: 128, byteBudget: 512 * 1024
+    }, null) as Promise<ThreadSummaryPage>
   }
 
   async readListPage(
@@ -656,4 +664,8 @@ export async function closeThreadMetadataHydrationWorker(): Promise<void> {
   const client = defaultClient
   defaultClient = null
   await client?.close()
+}
+
+export function readSidebarInWorker(query: import("../../shared/chat-sidebar").SidebarQuery) {
+  return getDefaultClient().readSidebar(query)
 }

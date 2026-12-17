@@ -100,7 +100,7 @@ try {
   assert.deepEqual(await events(), [])
 
   const upload = page.getByRole("button", { name: "上传文件", exact: true })
-  assert.match(await upload.getAttribute("title") ?? "", /文档或图片.*最多选 3 个文件/)
+  assert.match(await upload.getAttribute("title") ?? "", /文档或图片.*单张设计参考图/)
   await upload.click()
   assert.deepEqual((await events()).at(-1), { kind: "file", menuMounted: false, userActivation: true })
 
@@ -109,7 +109,7 @@ try {
   await page.keyboard.press("ArrowDown")
   await menu.waitFor()
   await page.waitForFunction(() =>
-    document.activeElement?.textContent?.includes("上传原型图压缩包")
+    document.activeElement?.textContent?.includes("导入 Pixso 到新画布")
   )
   await page.keyboard.press("Enter")
   await page.waitForFunction(() => document.activeElement?.id === "native-focus")
@@ -125,14 +125,14 @@ try {
 
   // Pointer selection and disabled items should keep the same semantics.
   await trigger.click()
-  await menu.getByRole("menuitem", { name: "上传原型图压缩包", exact: true }).click()
+  await menu.getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true }).click()
   await menu.waitFor({ state: "detached" })
   await page.waitForFunction(() => document.activeElement?.id === "native-focus")
   assert.equal((await events()).filter((event) => event.kind === "zip").length, 2)
   assert.equal((await events()).at(-1)?.menuMounted, false)
   for (const [label, kind] of [
     ["导入 HTML / ZIP", "html"],
-    ["通过内置浏览器打开", "url"]
+    ["从网页导入", "url"]
   ]) {
     await trigger.click()
     await menu.getByRole("menuitem", { name: label, exact: true }).click()
@@ -149,7 +149,7 @@ try {
   await trigger.click()
   assert.equal(
     await menu
-      .getByRole("menuitem", { name: "上传原型图压缩包", exact: true })
+      .getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true })
       .getAttribute("aria-disabled"),
     "true"
   )

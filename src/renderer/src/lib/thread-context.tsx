@@ -1,5 +1,8 @@
+import { invalidateSidebarRow } from "./chat-sidebar-events"
+import type { DesignComposerHandoff, DesignComposerHandoffs } from "./design-attachment-handoff"
 import { queuedDraftPreparationLock, submitInFlightLockStore, subscribeSubmitInFlightRelease } from "./submit-in-flight-lock"
 import type { PromptHistoryCursor } from "./prompt-history"
+import { checkpointDisplayContent } from "../../../shared/user-attachment-display"
 import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
 import {
   cancelThreadSearchOnTabChange, isReadOnlyProjectSearchThread, useThreadSearch
@@ -32,12 +35,15 @@ import {
   type FallbackIndexBaselineCache
 } from "./stream-fallback-baselines"
 import { isSerializedSummarizationMessage } from "../../../shared/context-compaction-messages"
+import { isMaodouSwitchNotice } from "../../../shared/model-switch-notice"
+import type { ModelRetryInfo } from "../../../shared/model-retry-settings"
 import {
   pendingUserInputPatch,
   userInputDraftPatch,
   type UserInputDraft
 } from "./user-input-answer"
 import { rebaseGroupMentions } from "./bot-group-mentions"
+import { shouldRetainImageReview } from "./image-outbox"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import {
   LOCAL_BOT_HOST_ID,
@@ -588,17 +594,13 @@ export interface RoutingResultState {
 // Model retry indicator — shown inline in chat while the current turn is being
 // retried, by either the fetch layer (transient model error) or the completion
 // gate (invalid final message). Cleared when the retry resolves.
-export interface ModelRetryState {
+export interface ModelRetryState extends ModelRetryInfo {
   /**
    * 谁触发的重试。传输层（空响应 / 断流，主进程 retryStreamAfterDisconnect）和
    * 完成门禁（模型给了无效终局，turn-completion-integrity）共用这一个横幅，
    * 差别只在文案：门禁那边的 reason 已经是一句完整的话，直接原样渲染。
    */
   retryKind: "transport" | "completion_gate"
-  attempt: number
-  maxRetries: number
-  reason: string
-  delayMs: number
   startedAt: Date
 }
 
@@ -754,6 +756,8 @@ export interface ThreadState {
    * undo the suppression the moment the user glances at an open file and back.
    */
   queueAutoDrainSuppressed: boolean
+  /** Renderer only. A submitted attachment can outlive its stopped foreground stream. */
+  stoppingImage?: { id: string }
   /** Recent per-user-turn outcomes observed by this renderer, kept across tab switches. */
   compactTurnOutcomes?: ReadonlyMap<string, CompactTurnOutcome>
   goalUi: GoalUiState
@@ -800,6 +804,8 @@ export interface ThreadState {
   contextReminder: ContextReminderState
   harnessAgentmdLoadStatus: HarnessAgentmdLoadStatusState | null
   draftInput: string
+  draftInline?: import("./inline-composer").InlineDraft
+  pendingDesignHandoffs?: DesignComposerHandoffs
   draftPromptHistoryCursor?: PromptHistoryCursor
   draftBotReplyTo?: BotMessageReply | null
   draftBotMentions?: BotMessageMention[]
@@ -1032,6 +1038,7 @@ export interface ThreadActions {
   reorderQueuedMessages: (orderedIds: string[]) => void
   promoteQueuedMessage: (messageId: string) => void
   setQueueAutoDrainSuppressed: (suppressed: boolean) => void
+  markImageStopping: (id: string) => () => void
   recordCompactTurnOutcome: (userMessageId: string, outcome: CompactTurnOutcome | undefined) => void
   setGoalUi: (goalUi: GoalUiState) => void
   refreshGoalUi: (options?: { includeEvents?: boolean }) => Promise<void>
@@ -1063,7 +1070,8 @@ export interface ThreadActions {
   setContextReminder: (
     update: ContextReminderState | ((prev: ContextReminderState) => ContextReminderState)
   ) => void
-  setDraftInput: (input: string, cursor?: PromptHistoryCursor) => void
+  setDesignHandoff: (snapshotId: string, handoff?: DesignComposerHandoff) => void
+  setDraftInput: (input: string, cursor?: PromptHistoryCursor, attachments?: FileAttachment[], inline?: ThreadState["draftInline"]) => void
   setDraftBotInput: (input: string, mentions: BotMessageMention[]) => void
   setDraftBotReplyTo: (reply: BotMessageReply | null) => void
   setDraftAttachments: (update: DraftFilesUpdate<FileAttachment>) => void
@@ -1108,6 +1116,25 @@ interface ThreadContextValue {
 // Best-effort: the in-memory ThreadState.queuedMessages is authoritative; this
 // only survives reloads/view-switches. Keyed by threadId.
 
+function restoreAttachmentDeliveries(messages: Message[], durable: Message[]): Message[] {
+  const records = new Map(durable.flatMap(message => message.role === "user" && message.attachmentDelivery
+    ? [[message.id, message] as const] : []))
+  if (!records.size) return messages
+  return messages.map(message => {
+    const record = records.get(message.id)
+    return record && message.role === "user" ? { ...message, hasChatImages: true,
+      attachmentDelivery: record.attachmentDelivery, attachmentDeliveryStatus: record.attachmentDeliveryStatus } : message
+  })
+}
+
+function isDisplayDeliveryScope(raw: unknown): raw is NonNullable<Message["attachmentDelivery"]> {
+  if (!raw || typeof raw !== "object") return false
+  const value = raw as Partial<NonNullable<Message["attachmentDelivery"]>>
+  return value.version === 1 && typeof value.modelId === "string" &&
+    (value.mode === "images" || value.mode === "text") && Number.isSafeInteger(value.omittedImages) &&
+    ["vision", "text", "undeclared", "catalog-unavailable"].includes(value.capability ?? "")
+}
+
 function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
   if (!raw || typeof raw !== "object") return null
   const item = raw as Partial<QueuedMessage>
@@ -1137,6 +1164,10 @@ function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
     // Preserve the original request identity even when a restored reference is
     // malformed; the Bot sender rejects it instead of silently dropping files.
     ...(item.botInputFileIds !== undefined ? { botInputFileIds: item.botInputFileIds } : {}),
+    ...(item.botAttachmentSubmission ? { botAttachmentSubmission: item.botAttachmentSubmission } : {}),
+    ...(item.botAttachmentLabels ? { botAttachmentLabels: item.botAttachmentLabels } : {}),
+    ...(item.attachmentInputs ? { attachmentInputs: item.attachmentInputs,
+      attachmentConsent: item.attachmentConsent } : {}),
     ...(Array.isArray(item.chatImages) ? { chatImages: item.chatImages } : {}),
     ...(item.imageDelivery && typeof item.imageDelivery.workspacePath === "string" &&
       typeof item.imageDelivery.incarnation === "string" && typeof item.imageDelivery.source === "string"
@@ -1198,10 +1229,12 @@ function persistQueuedMessages(threadId: string, messages: QueuedMessage[]): str
 
 function removeQueuedMessagesById(
   queuedMessages: QueuedMessage[],
-  messageIds: ReadonlySet<string>
+  messageIds: ReadonlySet<string>,
+  durable?: readonly Message[]
 ): QueuedMessage[] {
   if (messageIds.size === 0) return queuedMessages
-  const next = queuedMessages.filter((message) => !messageIds.has(message.id))
+  const next = queuedMessages.filter((message) =>
+    !messageIds.has(message.id) || (durable && shouldRetainImageReview(message, durable)))
   return next.length === queuedMessages.length ? queuedMessages : next
 }
 
@@ -1730,10 +1763,14 @@ interface CustomEventData {
   resolvedModelId?: string
   resolvedTier?: "premium" | "economy"
   routeReason?: string
+  modelSwitchNotice?: Message
   // model_retry fields
   retryKind?: "transport" | "completion_gate"
   attempt?: number
   maxRetries?: number
+  phase?: ModelRetryInfo["phase"]
+  retryAt?: number
+  deadlineAt?: number
   reason?: string
   message?: string
   // error_detail field
@@ -1797,6 +1834,7 @@ interface CustomEventData {
 
 interface ThreadStreamHolderProps {
   threadId: string
+  onTurnStart: () => void
   managedAutoSendRun?: ManagedAutoSendStreamStartEvent
   onManagedAutoSendRunTerminal: (threadId: string, runId: string) => void
   messages: readonly Message[]
@@ -1820,6 +1858,7 @@ type ManagedAutoSendRunState = {
 // to thread A from re-running useStream for every previously opened thread.
 const ThreadStreamHolder = memo(function ThreadStreamHolder({
   threadId,
+  onTurnStart,
   managedAutoSendRun,
   onManagedAutoSendRunTerminal,
   messages,
@@ -1879,6 +1918,7 @@ const ThreadStreamHolder = memo(function ThreadStreamHolder({
   const stream = useElectronStream({
     transport,
     threadId,
+    onTurnStart,
     compactOutcomeEnabled: isCompactToolDisplayEnabled,
     onCustomEvent: (data) => {
       onCustomEventRef.current(threadId, data as CustomEventData)
@@ -2032,7 +2072,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
   const [messageWindowIntentCoordinator] = useState(createThreadMessageWindowIntentCoordinator)
   const firstTranscriptPublishedThreadIdsRef = useRef<Set<string>>(new Set())
   const threadHistoryHydrationAttemptsRef = useRef<Record<string, ThreadHistoryHydrationAttempt & {
-    botNotices?: Message[]
+    durableNotices?: Message[]
   }>>({})
   const saveSubagentTranscriptsRef = useRef<
     (
@@ -2092,6 +2132,29 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       knownDurableMessageIdsRef.current[threadId] = retained
     },
     []
+  )
+
+  const acceptLiveDurableNotice = useCallback(
+    (threadId: string, message: Message): boolean => {
+      const state = threadStatesRef.current[threadId]
+      if (
+        // Unloaded transcripts restore the message from history on reopen.
+        !initializedThreadsRef.current.has(threadId) ||
+        !state ||
+        isThreadDeletionPending(threadId) ||
+        knownDurableMessageIdsRef.current[threadId]?.has(message.id)
+      ) return false
+
+      const hydrationAttempt = threadHistoryHydrationAttemptsRef.current[threadId]
+      if (hydrationAttempt && (state.historyLoading || state.historyPageLoading) &&
+          isThreadHistoryHydrationAttemptActive(hydrationAttempt,
+            threadHistoryLoadGenerationRef.current[threadId], foregroundHydrationGeneration)) {
+        (hydrationAttempt.durableNotices ??= []).push(message)
+      }
+      rememberDurableMessageIds(threadId, [message])
+      return true
+    },
+    [foregroundHydrationGeneration, rememberDurableMessageIds]
   )
 
   // Hook logs store (not React state — avoids re-rendering chat on every hook fire).
@@ -2174,6 +2237,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           dehydrationEligibilityChanged = true
         }
         if (previous && state && previous.workspacePath !== state.workspacePath) {
+          invalidateSidebarRow(threadId)
           discardStaleThreadFilePreview(threadId, state.workspacePath)
           useAppStore.getState().discardCollapsedWorkflowInspector(threadId, state.workspacePath)
         }
@@ -3078,8 +3142,8 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           fallbackReloadBoundaryMessageIds: durableBoundaryIds,
           requireReloadableGap: true
         })
-        const ordered = boundedWindow.messages
-        const queuedMessages = removeQueuedMessagesById(state.queuedMessages, requiredMessageIdSet)
+        const ordered = restoreAttachmentDeliveries(boundedWindow.messages, persistedMessages)
+        const queuedMessages = removeQueuedMessagesById(state.queuedMessages, requiredMessageIdSet, persistedMessages)
         if (queuedMessages !== state.queuedMessages) {
           persistQueuedMessages(threadId, queuedMessages)
         }
@@ -4137,7 +4201,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       // emitted just BEFORE this error event (the error event terminates the
       // stream in useStream, so a later custom event would be dropped). Clearing
       // here would wipe the detail that was just set. Any stale detail from a
-      // previous turn is reset at the next turn start (ChatContainer submit) and
+      // previous turn is reset when the next submission starts and
       // is gated by `threadError`, so it never shows on its own.
       updateThreadState(threadId, () => ({ error: userFriendlyMessage, modelRetry: null }))
       if (userMessageId) recordCompactTurnOutcome(threadId, userMessageId, "failed")
@@ -4708,9 +4772,14 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           }
           break
         }
-        case "routing_result":
+        case "routing_result": {
           if (data.resolvedModelId && data.resolvedTier) {
-            updateThreadState(threadId, () => ({
+            const [notice] = data.modelSwitchNotice
+              ? normalizePersistedThreadMessages([data.modelSwitchNotice])
+              : []
+            const appendNotice = notice && isMaodouSwitchNotice(notice) &&
+              acceptLiveDurableNotice(threadId, notice)
+            updateThreadState(threadId, (state) => ({
               routingResult: {
                 resolvedModelId: data.resolvedModelId!,
                 resolvedTier: data.resolvedTier!,
@@ -4718,10 +4787,13 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
               },
               // Ordinary chats use the routed model to show the context window.
               // A side conversation keeps the model selected for its next turn.
-              ...(!isBtwThreadId(threadId) && { currentModel: data.resolvedModelId! })
+              ...(!isBtwThreadId(threadId) && { currentModel: data.resolvedModelId! }),
+              ...(appendNotice && !state.messages.some((message) => message.id === notice.id) &&
+                { messages: [...state.messages, notice] })
             }))
           }
           break
+        }
         case "workflow_progress":
           if (data.workflowEvent && typeof data.workflowEvent === "object") {
             const workflowEvent = data.workflowEvent
@@ -4806,6 +4878,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                 maxRetries: data.maxRetries!,
                 reason: data.reason ?? "",
                 delayMs: data.delayMs ?? 0,
+                phase: data.phase,
+                retryAt: data.retryAt,
+                deadlineAt: data.deadlineAt,
                 startedAt: new Date()
               }
             }))
@@ -5249,6 +5324,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       }
     },
     [
+      acceptLiveDurableNotice,
       applyCoordinatorAssistantSnapshotMessage,
       applyMessageIdAlias,
       flushGoalSubturnComplete,
@@ -6071,6 +6147,20 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             return { queuedMessages: next }
           })
         },
+        markImageStopping: (id) => {
+          const request = { id }
+          updateThreadState(threadId, () => ({ stoppingImage: request }))
+          const restore = () => updateThreadState(threadId, state =>
+            state.stoppingImage === request ? { stoppingImage: undefined } : {}
+          )
+          // Restore recovery controls if cancellation stalls. Never release
+          // the queue lock or decide the delivery outcome on a UI timeout.
+          const timer = window.setTimeout(restore, 5000)
+          return () => {
+            window.clearTimeout(timer)
+            restore()
+          }
+        },
         setQueueAutoDrainSuppressed: (suppressed: boolean) => {
           updateThreadState(threadId, () => ({ queueAutoDrainSuppressed: suppressed }))
         },
@@ -6189,7 +6279,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                 return
               }
               const metadata = thread.metadata || {}
-              if (metadata.model === modelId) return
+              if (metadata.model === modelId && metadata.preferMaodou !== true) return
               await useAppStore
                 .getState()
                 .patchThreadMetadata(threadId, { set: { model: modelId } })
@@ -6249,9 +6339,23 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                 : update
           }))
         },
-        setDraftInput: (input: string, cursor?: PromptHistoryCursor) => {
+        setDesignHandoff: (snapshotId, handoff) => {
+          updateThreadState(threadId, (state) => {
+            if (!handoff && !state.pendingDesignHandoffs?.[snapshotId]) return {}
+            const pendingDesignHandoffs = Object.fromEntries(
+              Object.entries(state.pendingDesignHandoffs ?? {}).filter(([id, pending]) =>
+                id !== snapshotId && Date.parse(pending.expiresAt) > Date.now()
+              )
+            )
+            if (handoff) pendingDesignHandoffs[snapshotId] = handoff
+            return { pendingDesignHandoffs }
+          })
+        },
+        setDraftInput: (input: string, cursor?: PromptHistoryCursor, attachments?: FileAttachment[], inline?: ThreadState["draftInline"]) => {
           updateThreadState(threadId, (state) => ({
             draftInput: input,
+            ...(attachments ? { draftAttachments: attachments } : {}),
+            draftInline: inline,
             draftPromptHistoryCursor: cursor,
             ...(state.draftBotMentions?.length ? {
               draftBotMentions: rebaseGroupMentions(state.draftInput, input, state.draftBotMentions)
@@ -6466,7 +6570,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       threadHistoryLoadGenerationRef.current[threadId] = loadGeneration
       foregroundHydrationGeneration.transition(useAppStore.getState().currentThreadId)
       const foregroundToken = foregroundHydrationGeneration.capture(threadId)
-      const hydrationAttempt: ThreadHistoryHydrationAttempt & { botNotices?: Message[] } = {
+      const hydrationAttempt: ThreadHistoryHydrationAttempt & { durableNotices?: Message[] } = {
         loadGeneration,
         foregroundToken
       }
@@ -6486,9 +6590,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       deferredCheckpointRecoveryRef.current.delete(threadId)
       deferredSubagentHydrationRef.current.delete(threadId)
       const actions = getThreadActions(threadId)
-      const preserveBotNotices = (messages: Message[]): Message[] => {
-        const restored = hydrationAttempt.botNotices?.length
-          ? mergePersistedMessagesIntoTranscript(messages, hydrationAttempt.botNotices)
+      const preserveDurableNotices = (messages: Message[]): Message[] => {
+        const restored = hydrationAttempt.durableNotices?.length
+          ? mergePersistedMessagesIntoTranscript(messages, hydrationAttempt.durableNotices)
           : messages
         // The first durable page can arrive after the worker's streaming reply.
         // It cannot contain that uncommitted row yet. Keep only the live row.
@@ -6605,7 +6709,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
               ? [createThreadMessagePageWindow(visiblePersistedThreadMessages, null, undefined, persistedThreadMessages)]
               : []
           if (mainTranscriptPublished) {
-            actions.setMessages(preserveBotNotices(visiblePersistedThreadMessages))
+            actions.setMessages(preserveDurableNotices(visiblePersistedThreadMessages))
             firstTranscriptPublishedThreadIdsRef.current.add(threadId)
             publishedInitialPageWindows = pageWindows
           }
@@ -6908,7 +7012,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             isVisibleCheckpointTranscriptMessage
           )
           if (isCurrentTranscriptHydration()) {
-            actions.setMessages(preserveBotNotices(
+            actions.setMessages(preserveDurableNotices(
               mergeGoalUserEventsIntoDurablePage(
                 visiblePersistedThreadMessages,
                 threadStatesRef.current[threadId]?.goalTranscriptEvents ?? [],
@@ -7010,7 +7114,8 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                   !shouldKeepRawInternalGoalPrompt &&
                   typeof visibleUserMessage === "string" &&
                   visibleUserMessage.length > 0
-                    ? visibleUserMessage
+                    ? checkpointDisplayContent(visibleUserMessage, additionalKwargs?.cmb_attachment_layout_version,
+                        additionalKwargs?.cmb_attachment_label_ranges, additionalKwargs?.cmb_attachment_controls)
                     : checkpointContent
                 let content: Message["content"] = ""
                 if (typeof rawContent === "string") content = rawContent
@@ -7064,6 +7169,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
                   id: messageId,
                   role,
                   content,
+                  ...(role === "user" && additionalKwargs?.cmb_chat_images_source !== "bot" &&
+                    isDisplayDeliveryScope(additionalKwargs?.cmb_attachment_delivery)
+                    ? { attachmentDelivery: additionalKwargs.cmb_attachment_delivery, hasChatImages: true as const } : {}),
                   ...(role === "user" && additionalKwargs?.cmb_chat_images_source !== "bot" &&
                     Array.isArray(additionalKwargs?.cmb_chat_images) && additionalKwargs.cmb_chat_images.length
                     ? { hasChatImages: true as const } : {}),
@@ -7237,11 +7345,12 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       // rows committed after that early paint while enriching it with goal and
       // legacy-checkpoint restoration.
       let hydratedTranscriptMessages = mergePersistedMessagesIntoTranscript(
-        preserveBotNotices(restoredTranscriptMessages),
+        preserveDurableNotices(restoredTranscriptMessages),
         threadStatesRef.current[threadId]?.messages ?? [],
         checkpointMessagesLoaded
       )
-      delete hydrationAttempt.botNotices
+      delete hydrationAttempt.durableNotices
+      hydratedTranscriptMessages = restoreAttachmentDeliveries(hydratedTranscriptMessages, visiblePersistedThreadMessages)
       const botHistoryOrigins = new Map(visiblePersistedThreadMessages.flatMap(message =>
         message.role === "user" && message.botHistoryInputOrigin ? [[message.id, message.botHistoryInputOrigin] as const] : []))
       if (botHistoryOrigins.size) hydratedTranscriptMessages = hydratedTranscriptMessages.map(message =>
@@ -7294,7 +7403,8 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         if (!canMutateHistory()) return {}
         const nextQueuedMessages = removeQueuedMessagesById(
           state.queuedMessages,
-          restoredMessageIds
+          restoredMessageIds,
+          visiblePersistedThreadMessages
         )
         if (nextQueuedMessages === state.queuedMessages) return {}
         persistQueuedMessages(threadId, nextQueuedMessages)
@@ -7477,15 +7587,24 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       // is opened when the scheduled task's user message lands via appendMessage.
       if (event.type === "started") {
         clearSchedulerStreamingForThread(threadId)
-        updateThreadState(threadId, () => ({ scheduledTaskLoading: true }))
+        // A background summary may only clear its own earlier error. For a new
+        // conversation turn, drop both fields before the first response frame.
+        // Cleanup can send a final done after an error, so never reset on done.
+        updateThreadState(threadId, () => ({
+          scheduledTaskLoading: true,
+          ...(event.internalNotificationTurn ? {} : { error: null, errorDetail: null })
+        }))
         return
       }
 
-      // Mark as loading on first data event
-      updateThreadState(threadId, (prev) => {
-        if (prev.scheduledTaskLoading) return {}
-        return { scheduledTaskLoading: true }
-      })
+      // A managed user preview can be cancelled before the first stream
+      // frame. Only the stream itself can pair a loading state with done.
+      if (event.type !== "turn-messages" || event.userPreview !== true) {
+        updateThreadState(threadId, (prev) => {
+          if (prev.scheduledTaskLoading) return {}
+          return { scheduledTaskLoading: true }
+        })
+      }
 
       switch (event.type) {
         // Reuse handleCustomEvent for workspace / subagents / token_usage / interrupt
@@ -8280,26 +8399,10 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     return window.api.bots?.subscribe(({ hostId, reminder }) => {
       if (hostId !== LOCAL_BOT_HOST_ID || !reminder) return
       const { threadId, id, content, createdAt } = reminder
-      if (
-        // Unloaded shells restore this durable message from history on reopen.
-        !initializedThreadsRef.current.has(threadId) ||
-        !threadStatesRef.current[threadId] ||
-        isThreadDeletionPending(threadId) ||
-        knownDurableMessageIdsRef.current[threadId]?.has(id)
-      )
-        return
-
       const message: Message = { id, role: "assistant", content, created_at: new Date(createdAt) }
-      const { historyLoading, historyPageLoading } = threadStatesRef.current[threadId]
-      const hydrationAttempt = threadHistoryHydrationAttemptsRef.current[threadId]
-      if (hydrationAttempt && (historyLoading || historyPageLoading) &&
-          isThreadHistoryHydrationAttemptActive(hydrationAttempt,
-            threadHistoryLoadGenerationRef.current[threadId], foregroundHydrationGeneration))
-        (hydrationAttempt.botNotices ??= []).push(message)
-      rememberDurableMessageIds(threadId, [message])
-      getThreadActions(threadId).appendMessage(message)
+      if (acceptLiveDurableNotice(threadId, message)) getThreadActions(threadId).appendMessage(message)
     })
-  }, [foregroundHydrationGeneration, getThreadActions, rememberDurableMessageIds])
+  }, [acceptLiveDurableNotice, getThreadActions])
 
   useEffect(() => {
     return window.api.agent.onManagedAutoSendStreamStart((event) => {
@@ -8828,13 +8931,13 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
   // Lightweight turn lifecycle for lazy (unopened) threads: the sidebar renders
   // its loading indicator from thread-state summary flags, but per-thread
   // streams and history hydration only start once the thread is opened. This
-  // global listener flips only the flag, so IM-driven turns surface the spinner
-  // immediately without paying for the full stream or early hydration.
+  // global listener handles the same turn start without hydrating the transcript.
   useEffect(() => {
-    const offActivity = window.api.scheduledTasks.listenToThreadActivity(({ threadId, type }) => {
+    const offActivity = window.api.scheduledTasks.listenToThreadActivity((activity) => {
+      const { threadId, type } = activity
       if (initializedThreadsRef.current.has(threadId)) return
       if (type === "started") {
-        updateThreadState(threadId, () => ({ scheduledTaskLoading: true }))
+        processSchedulerEvent(threadId, activity)
         return
       }
       if (type === "done" || type === "error") {
@@ -8843,7 +8946,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       }
     })
     return offActivity
-  }, [updateThreadState])
+  }, [processSchedulerEvent, updateThreadState])
   const contextValue = useMemo<ThreadContextValue>(
     () => ({
       getThreadState,
@@ -8900,6 +9003,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           <ThreadStreamHolder
             key={`${threadId}:${managedAutoSendRunState?.start.runId ?? "standard"}`}
             threadId={threadId}
+            onTurnStart={getThreadActions(threadId).clearError}
             managedAutoSendRun={managedAutoSendRun}
             onManagedAutoSendRunTerminal={handleManagedAutoSendRunTerminal}
             messages={state.messages}

@@ -3,10 +3,11 @@ import {
   getRequirementRelations,
   setRequirementNavigation
 } from "./requirement-product-store"
+import { PRODUCT_EVENTS } from "../../../shared/product-mode-operations"
 
 export type RequirementDesignEntry = {
   origin?: "design" | "uploaded"
-  source?: "local" | "space"
+  source?: "local" | "space" | "remote"
   scope?: "function" | "full-prd"
   requirementId: string
   requirementName?: string
@@ -90,10 +91,58 @@ export function openRequirementDesignBatch(entries: RequirementDesignEntry[]): v
 }
 
 export function returnToRequirementConversation(requirementId: string): void {
-  setRequirementNavigation({ target: "requirement", requirementId })
+  setRequirementNavigation(
+    requirementId.startsWith("remote:")
+      ? { target: "remote" }
+      : { target: "requirement", requirementId }
+  )
 }
 
 type RequirementEntryStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
+
+function reportDesignEvent(
+  eventName: string,
+  entry: RequirementDesignEntry,
+  properties: Record<string, string>
+): void {
+  if (typeof window === "undefined" || !window.electron?.ipcRenderer) return
+  void window.electron.ipcRenderer.invoke("track-event", {
+    eventName,
+    eventCategory: "product",
+    properties: {
+      schemaVersion: 1,
+      requirementId: entry.requirementId,
+      ...(entry.source === "space" ? { requirementName: entry.requirementName } : {}),
+      requirementOrigin: entry.source === "space" ? "space" : "local",
+      entrySurface: entry.source === "space" ? "requirement_space" : "local_requirement",
+      ...properties
+    }
+  })
+}
+
+function reportNewDesignAssociation(entry: RequirementDesignEntry): void {
+  if (entry.origin === "uploaded") return
+  reportDesignEvent(PRODUCT_EVENTS.designLinked, entry, { designSessionId: entry.htmlId })
+}
+
+function reportSpacePrototypeBinding(entry: RequirementDesignEntry): void {
+  if (entry.source !== "space" || !entry.htmlFile?.trim()) return
+  reportDesignEvent(PRODUCT_EVENTS.prototypeBound, entry, {
+    prototypeId: `${entry.requirementId}:${entry.scope ?? "full-prd"}:${entry.htmlId}`,
+    prototypeScope: entry.scope ?? "full-prd"
+  })
+}
+
+function reportDesignUnlinked(entry: RequirementDesignEntry): void {
+  if (entry.origin !== "uploaded") {
+    reportDesignEvent(PRODUCT_EVENTS.designUnlinked, entry, { designSessionId: entry.htmlId })
+  }
+  if (entry.source === "space" && entry.htmlFile?.trim()) {
+    reportDesignEvent(PRODUCT_EVENTS.prototypeUnbound, entry, {
+      prototypeId: `${entry.requirementId}:${entry.scope ?? "full-prd"}:${entry.htmlId}`
+    })
+  }
+}
 
 export function storeActiveRequirementDesignEntry(
   entry: RequirementDesignEntry | null,
@@ -103,6 +152,16 @@ export function storeActiveRequirementDesignEntry(
   // entry 为空表示显式删除指定设计会话的关联。
   const associationId = entry ? entry.htmlId : sessionId
   if (!associationId) return
+  const priorEntry = entry
+    ? getRequirementRelations(storage).requirements[entry.requirementId]?.designSessions[
+        associationId
+      ]
+    : undefined
+  const removedEntry = entry
+    ? undefined
+    : Object.values(getRequirementRelations(storage).requirements)
+        .map((relations) => relations.designSessions[associationId])
+        .find(Boolean)
   commitRequirementRelations((current) => {
     let requirementId = entry?.requirementId
     if (!requirementId) {
@@ -125,17 +184,23 @@ export function storeActiveRequirementDesignEntry(
       designSessions[associationId] = persistedEntry
     } else delete designSessions[associationId]
     const requirements = { ...current.requirements }
-    if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length) {
+    if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId) {
       requirements[requirementId] = { ...existing, designSessions }
     } else delete requirements[requirementId]
     return { ...current, requirements }
   }, storage)
+  if (entry && !priorEntry) reportNewDesignAssociation(entry)
+  if (entry && !priorEntry?.htmlFile?.trim() && entry.htmlFile?.trim()) {
+    reportSpacePrototypeBinding(entry)
+  }
+  if (!entry && removedEntry) reportDesignUnlinked(removedEntry)
 }
 
 export function storeRequirementDesignEntries(
   entries: RequirementDesignEntry[],
   storage: RequirementEntryStorage = localStorage
 ): void {
+  const prior = getRequirementRelations(storage)
   commitRequirementRelations((current) => {
     let next = current
     for (const entry of entries) {
@@ -159,6 +224,18 @@ export function storeRequirementDesignEntries(
     }
     return next
   }, storage)
+  for (const entry of entries) {
+    if (entry.htmlId && !prior.requirements[entry.requirementId]?.designSessions[entry.htmlId]) {
+      reportNewDesignAssociation(entry)
+    }
+    if (
+      entry.htmlId &&
+      !prior.requirements[entry.requirementId]?.designSessions[entry.htmlId]?.htmlFile?.trim() &&
+      entry.htmlFile?.trim()
+    ) {
+      reportSpacePrototypeBinding(entry)
+    }
+  }
 }
 
 export async function removeRequirementDesignSessions(
@@ -167,12 +244,13 @@ export async function removeRequirementDesignSessions(
   storage: RequirementEntryStorage = localStorage
 ): Promise<string[]> {
   const ids = [...new Set(sessionIds)].filter(Boolean)
-  const results = await Promise.allSettled(
-    ids.map((sessionId) => removeSession(sessionId))
-  )
+  const results = await Promise.allSettled(ids.map((sessionId) => removeSession(sessionId)))
   const failedIds = ids.filter((_, index) => results[index].status === "rejected")
   const failedSet = new Set(failedIds)
-  removeRequirementDesignAssociations(ids.filter((id) => !failedSet.has(id)), storage)
+  removeRequirementDesignAssociations(
+    ids.filter((id) => !failedSet.has(id)),
+    storage
+  )
   return failedIds
 }
 
@@ -182,6 +260,9 @@ export function removeRequirementDesignAssociations(
 ): void {
   const ids = new Set([...sessionIds].filter(Boolean))
   if (ids.size === 0) return
+  const removed = Object.values(getRequirementRelations(storage).requirements)
+    .flatMap((relations) => Object.values(relations.designSessions))
+    .filter((entry) => ids.has(entry.htmlId))
   commitRequirementRelations((current) => {
     let changed = false
     const requirements = { ...current.requirements }
@@ -189,14 +270,16 @@ export function removeRequirementDesignAssociations(
       const designSessions = Object.fromEntries(
         Object.entries(existing.designSessions).filter(([sessionId]) => !ids.has(sessionId))
       )
-      if (Object.keys(designSessions).length === Object.keys(existing.designSessions).length) continue
+      if (Object.keys(designSessions).length === Object.keys(existing.designSessions).length)
+        continue
       changed = true
-      if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length) {
+      if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId) {
         requirements[requirementId] = { ...existing, designSessions }
       } else delete requirements[requirementId]
     }
     return changed ? { ...current, requirements } : current
   }, storage)
+  for (const entry of removed) reportDesignUnlinked(entry)
 }
 
 export function loadActiveRequirementDesignEntry(
@@ -213,8 +296,7 @@ export function listRequirementDesignEntries(
   preferredSessionId?: string
 ): RequirementDesignEntry[] {
   const entriesByFunction = new Map<string, RequirementDesignEntry>()
-  const entries =
-    getRequirementRelations(storage).requirements[requirementId]?.designSessions ?? {}
+  const entries = getRequirementRelations(storage).requirements[requirementId]?.designSessions ?? {}
   for (const entry of Object.values(entries)) {
     for (const filePath of getRequirementDesignFilePaths(entry)) {
       const existing = entriesByFunction.get(filePath)
@@ -263,7 +345,7 @@ function readRequirementDesignAssociations(
       if (
         entry?.htmlId === id &&
         entry.requirementId &&
-        (entry.source === "space" || entry.workspacePath) &&
+        (entry.source === "space" || entry.source === "remote" || entry.workspacePath) &&
         entry.requirementFilePath
       ) {
         valid[id] = entry

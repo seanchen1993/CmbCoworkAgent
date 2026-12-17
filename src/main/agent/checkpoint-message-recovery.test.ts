@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { MAODOU_SWITCH_NOTICE_ID_PREFIX } from "../../shared/model-switch-notice"
 import type { Message, ThreadMessagesPage } from "../types"
 import { readThreadMessagesPage } from "../thread-message-hydration/page-reader"
 
@@ -138,15 +139,16 @@ function insertHydrationMessage(
   database: DatabaseSync,
   id: string,
   ordinal: number,
-  createdAt: number
+  createdAt: number,
+  role: Message["role"] = "user"
 ): void {
   database
     .prepare(
       `INSERT INTO thread_messages (
          thread_id, message_id, role, content_json, created_at, ordinal
-       ) VALUES ('legacy', ?, 'user', ?, ?, ?)`
+       ) VALUES ('legacy', ?, ?, ?, ?, ?)`
     )
-    .run(id, JSON.stringify(id), createdAt, ordinal)
+    .run(id, role, JSON.stringify(id), createdAt, ordinal)
 }
 
 describe("checkpoint message recovery source", () => {
@@ -201,6 +203,7 @@ describe("checkpoint message recovery source", () => {
       return page([
         persistedMessage("u-1"),
         persistedMessage("u-1"),
+        persistedMessage(`${MAODOU_SWITCH_NOTICE_ID_PREFIX}u-1`, "system"),
         persistedMessage("a-1", "assistant")
       ])
     })
@@ -270,19 +273,21 @@ describe("checkpoint message recovery source", () => {
 })
 
 describe("checkpoint recovery hydration boundary", () => {
-  it("excludes a durable user row written after the checkpoint", () => {
+  it("shows the model switch in history and excludes it from checkpoint recovery", () => {
     const { database, path } = createHydrationDatabase()
     const checkpointTime = Date.parse("2026-08-28T00:00:00.000Z")
+    const noticeId = `${MAODOU_SWITCH_NOTICE_ID_PREFIX}checkpoint-user`
     insertHydrationMessage(database, "checkpoint-user", 0, checkpointTime - 1)
-    insertHydrationMessage(database, "current-question", 1, checkpointTime + 1)
+    insertHydrationMessage(database, noticeId, 1, checkpointTime, "system")
+    insertHydrationMessage(database, "current-question", 2, checkpointTime + 1)
     database
       .prepare(
         `INSERT INTO thread_message_buckets
-         (thread_id, message_count, next_ordinal, updated_at) VALUES ('legacy', 2, 2, ?)`
+         (thread_id, message_count, next_ordinal, updated_at) VALUES ('legacy', 3, 3, ?)`
       )
       .run(checkpointTime)
 
-    const result = readThreadMessagesPage(database, {
+    const request = {
       type: "read-page",
       requestId: 1,
       databasePath: path,
@@ -296,9 +301,12 @@ describe("checkpoint recovery hydration boundary", () => {
         recoveryCheckpointId: "cp-current"
       },
       cancellationBuffer: new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
-    })
+    } as const
 
+    const result = readThreadMessagesPage(database, request)
     expect(result.page.messages.map((message) => message.id)).toEqual(["checkpoint-user"])
+    const history = readThreadMessagesPage(database, { ...request, options: { limit: 10 } })
+    expect(history.page.messages.map((message) => message.id)).toContain(noticeId)
   })
 
   it("keeps every completed legacy row even when created_at advances past checkpoint ts", () => {

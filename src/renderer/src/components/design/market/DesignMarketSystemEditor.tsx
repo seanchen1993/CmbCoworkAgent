@@ -298,7 +298,7 @@ export function DesignMarketSystemEditor({
             <h2 className="text-2xl font-semibold text-foreground">
               {isCreate ? "上传设计系统" : "编辑设计系统"}
             </h2>
-            <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-800">
+            <span className="rounded border border-status-warning/40 bg-background px-2 py-0.5 text-xs font-medium text-foreground">
               草稿
             </span>
           </div>
@@ -323,9 +323,9 @@ export function DesignMarketSystemEditor({
       </div>
 
       {conflict && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/50 bg-amber-500/10 px-4 py-3 text-xs text-amber-900">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning/40 bg-background px-4 py-3 text-xs text-foreground">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="size-4 shrink-0" />
+            <AlertTriangle aria-hidden="true" className="size-4 shrink-0 text-status-warning" />
             <span>检测到草稿在其他位置已更新（已保留你当前的输入，未覆盖）。</span>
           </div>
           <Button type="button" size="sm" variant="outline" onClick={() => void reloadOnConflict()}>
@@ -353,7 +353,7 @@ export function DesignMarketSystemEditor({
                   aria-label="从本地设计系统库导入"
                   defaultValue=""
                   onChange={(event) => void importFromLocalSystem(event.target.value)}
-                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs"
+                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground"
                 >
                   <option value="" disabled>
                     从本地设计系统库导入…
@@ -384,7 +384,7 @@ export function DesignMarketSystemEditor({
                 aria-label="设计系统分类选择"
                 value={category}
                 onChange={(event) => setCategory(event.target.value as DesignMarketCategory)}
-                className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
+                className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-xs text-foreground"
               >
                 {DESIGN_MARKET_CATEGORIES.map((item) => (
                   <option key={item} value={item}>
@@ -451,7 +451,7 @@ export function DesignMarketSystemEditor({
                       next[idx] = event.target.value
                       setPalette(next)
                     }}
-                    className="w-full bg-transparent font-mono text-[11px] outline-none"
+                    className="w-full bg-transparent font-mono text-[11px] text-foreground outline-none"
                   />
                 </div>
               ))}
@@ -464,7 +464,7 @@ export function DesignMarketSystemEditor({
               <textarea
                 value={markdown}
                 onChange={(event) => setMarkdown(event.target.value)}
-                className="min-h-[300px] w-full rounded-md border border-input bg-background p-3 font-mono text-xs leading-6 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="min-h-[300px] w-full rounded-md border border-input bg-background p-3 font-mono text-xs leading-6 text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 spellCheck={false}
               />
             </label>
@@ -515,8 +515,8 @@ export function DesignMarketSystemEditor({
               )}
             </div>
             {confirmUnpublish && (
-              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2 text-xs">
-                <p className="font-medium text-amber-900">
+              <div className="space-y-2 rounded-lg border border-status-warning/40 bg-background p-3 text-xs">
+                <p className="font-medium text-foreground">
                   确认下架「{detail?.system.name}」？将停止该系统及其 {affectedPublishedCount} 个关联模板的新增市场下载（已有设计继续读取本地版本）。
                 </p>
                 <div className="flex gap-2">

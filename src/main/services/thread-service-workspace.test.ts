@@ -1,9 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 const mocks = vi.hoisted(() => ({
   resolve: vi.fn(),
+  recentPath: process.platform === "win32" ? "C:\\recent" : "/recent",
+  approvedGlobal: vi.fn(),
+  approvedThreads: vi.fn(() => [] as Array<{ path: string; canonicalPath: string }>),
   validate: vi.fn(async (workspace: string) => workspace),
   stage: vi.fn(),
   context: vi.fn(),
+  initialModel: vi.fn(),
   create: vi.fn((threadId: string, metadata: Record<string, unknown>) => ({
     thread_id: threadId,
     metadata: JSON.stringify(metadata),
@@ -20,10 +24,11 @@ vi.mock("electron-store", () => ({
   }
 }))
 vi.mock("./workspace-validation", () => ({ validateWorkspaceDirectory: mocks.validate }))
-vi.mock("../db", () => ({ createThread: mocks.create }))
-vi.mock("../storage", () => ({ getOpenworkDir: () => "/unused" }))
+vi.mock("../db", () => ({ createThread: mocks.create, getRendererReadableThreadWorkspacePaths: mocks.approvedThreads }))
+vi.mock("../storage", () => ({ getOpenworkDir: () => "/unused", readGlobalWorkspacePathProvenance: mocks.approvedGlobal }))
 vi.mock("../ipc/models", () => ({ getDefaultModel: () => null }))
-vi.mock("../ipc/recent-workspace", () => ({ resolveRecentWorkspacePath: async () => "/recent" }))
+vi.mock("../models/registry", () => ({ getSelectableModelConfigOrDefault: mocks.initialModel }))
+vi.mock("../ipc/recent-workspace", () => ({ resolveRecentWorkspacePath: async () => mocks.recentPath }))
 vi.mock("../harness-board/service", () => ({
   requireHarnessFeatureWorkspace: mocks.resolve,
   resolveHarnessFeatureCurrentStage: mocks.stage,
@@ -31,12 +36,16 @@ vi.mock("../harness-board/service", () => ({
   DEFAULT_HARNESS_REQUEST_USER_INPUT_CONFIG: {}
 }))
 import { createThreadService } from "./thread-service"
+import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.approvedGlobal.mockReset()
+  mocks.approvedThreads.mockReturnValue([])
   mocks.resolve.mockResolvedValue("/feature")
   mocks.stage.mockResolvedValue({ name: "Dev-代码实现", status: "进行中" })
   mocks.context.mockResolvedValue(null)
+  mocks.initialModel.mockReset().mockReturnValue(null)
 })
 describe("new thread workspace policy", () => {
   it("preserves explicit multi mode while ordinary creation follows the plugin mode", async () => {
@@ -105,8 +114,52 @@ describe("new thread workspace policy", () => {
     expect(mocks.resolve).not.toHaveBeenCalled()
     expect(mocks.create).toHaveBeenCalledWith(
       expect.any(String),
-      expect.objectContaining({ workspacePath: "/recent" }),
+      expect.objectContaining({ workspacePath: mocks.recentPath }),
       { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
+  })
+
+  it("copies approval to the new binding for either a default or an explicit workspace", async () => {
+    const recent = { path: mocks.recentPath, canonicalPath: mocks.recentPath }
+    mocks.approvedGlobal.mockReturnValue(recent)
+    await createThreadService()
+    expect(mocks.create.mock.lastCall?.[1].workspacePathProvenance).toEqual(recent)
+
+    const canonicalPath = process.platform === "win32" ? "C:\\verified" : "/verified"
+    const alias = process.platform === "win32" ? "C:\\alias" : "/alias"
+    mocks.approvedThreads.mockReturnValue([{ path: canonicalPath, canonicalPath }])
+    mocks.validate.mockResolvedValueOnce(canonicalPath)
+    await createThreadService({ workspacePath: alias })
+    expect(mocks.create.mock.lastCall?.[1].workspacePathProvenance).toEqual({ path: alias, canonicalPath })
+  })
+
+  it("strips user-supplied proof for a path without an approved binding", async () => {
+    await createThreadService({
+      workspacePath: "/unapproved",
+      workspacePathProvenance: { path: "/unapproved", canonicalPath: "/unapproved" }
+    })
+    expect(mocks.create.mock.lastCall?.[1]).not.toHaveProperty("workspacePathProvenance")
+  })
+
+  it("starts a new desktop conversation with the available Maodou preference", async () => {
+    mocks.initialModel.mockReturnValue({ ref: MAODOU_PRO_MODEL_REF })
+    const thread = await createThreadService(undefined, { preferMaodou: true })
+    expect(mocks.initialModel).toHaveBeenCalledExactlyOnceWith(MAODOU_PRO_MODEL_REF)
+    expect(thread.metadata).toMatchObject({ model: MAODOU_PRO_MODEL_REF, preferMaodou: true })
+  })
+
+  it("only marks the thread when Maodou was selected automatically", async () => {
+    mocks.initialModel.mockReturnValue({ ref: "custom:default" })
+    const fallback = await createThreadService(undefined, { preferMaodou: true })
+    expect(fallback.metadata).toMatchObject({ model: "custom:default" })
+    expect(fallback.metadata).not.toHaveProperty("preferMaodou")
+
+    const explicit = await createThreadService(
+      { model: MAODOU_PRO_MODEL_REF, preferMaodou: true },
+      { preferMaodou: true }
+    )
+    expect(explicit.metadata).toMatchObject({ model: MAODOU_PRO_MODEL_REF })
+    expect(explicit.metadata).not.toHaveProperty("preferMaodou")
+    expect(mocks.initialModel).toHaveBeenCalledOnce()
   })
 })

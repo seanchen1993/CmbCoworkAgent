@@ -20,6 +20,13 @@ export interface ProjectMetricGroup {
   groupName: string
 }
 
+export interface DashboardOrgScope {
+  upperOrgLv1?: string | string[] | null
+  selectedGroups?: ProjectMetricGroup[]
+}
+
+export type DashboardOverviewTab = "overview" | "project-mode" | "knowledge"
+
 export function projectMetricGroupKey(group: ProjectMetricGroup): string {
   return JSON.stringify([group.roomName, group.groupName])
 }

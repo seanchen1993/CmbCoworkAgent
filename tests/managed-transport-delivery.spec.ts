@@ -214,7 +214,7 @@ function testTheCoordinatorInternalChannelReachesTheThreadStream(): void {
   assert.deepEqual(
     mirrored.map((entry) => entry.event),
     [
-      { type: "started" },
+      { type: "started", internalNotificationTurn: true },
       { type: "custom", data: { type: "token_usage", total: 12 } },
       { type: "done" }
     ],
@@ -347,6 +347,7 @@ function testAManagedTurnCanShowItsUserMessageImmediately(): void {
       "t1",
       {
         type: "turn-messages",
+        userPreview: true,
         messages: [{ id: "im:42:user", role: "user", content: "  重建索引要改应用代码吗  " }]
       }
     ]

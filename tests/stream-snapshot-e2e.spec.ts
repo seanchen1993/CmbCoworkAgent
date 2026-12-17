@@ -20,9 +20,14 @@ interface MainFixture {
 }
 interface FixtureWindow {
   api: {
+    models: {
+      setCustomConfig(config: Record<string, unknown>): Promise<void>
+      setDefault(id: string): Promise<void>
+    }
     threads: {
       create(metadata: Record<string, unknown>): Promise<{ thread_id?: string; id?: string }>
       appendMessages(id: string, messages: Array<Record<string, unknown>>): Promise<unknown>
+      getMessages(id: string): Promise<Array<{ id: string; role: string; tool_call_id?: string }>>
       getMessagesPage(
         id: string,
         options: { limit: number }
@@ -124,14 +129,31 @@ async function main() {
     )
     const workspace = join(isolated, "workspace")
     mkdirSync(workspace)
-    const titles = ["快照白屏回归", "工具流切换对照", "流式表格滚动回归"]
+    const titles = [
+      "快照白屏回归",
+      "工具流切换对照",
+      "流式表格滚动回归",
+      "运行中引导工具回执",
+      "引导前复用调用标识"
+    ]
     const ids = await page.evaluate(
       async ({ workspace, titles }) => {
         const api = (window as unknown as FixtureWindow).api
+        await api.models.setCustomConfig({
+          id: "snapshot-fixture",
+          name: "Snapshot fixture",
+          baseUrl: "http://127.0.0.1:9/v1",
+          model: "fixture",
+          apiKey: "synthetic-only",
+          maxTokens: 64000,
+          maxOutputTokens: 2048
+        })
+        await api.models.setDefault("custom:snapshot-fixture")
         const ids: string[] = []
         for (const [index, title] of titles.entries()) {
           const thread = await api.threads.create({
             title,
+            model: "custom:snapshot-fixture",
             workspacePath: workspace,
             agentMode: "normal"
           })
@@ -139,7 +161,7 @@ async function main() {
           if (!id) throw new Error("Missing fixture thread ID")
           ids.push(id)
           await api.workspace.set(id, workspace)
-          if (index > 0)
+          if (index === 1 || index === 2)
             await api.threads.appendMessages(
               id,
               Array.from({ length: index === 1 ? 160 : 60 }, (_, n) => ({
@@ -192,6 +214,79 @@ async function main() {
         mode: "messages",
         data: [serialized(kind, kwargs), { langgraph_node: "agent" }]
       })
+    const verifySteering = async (index: number, callIds: string[], guideAfter: number[]) => {
+      await startStream(index, "读取同一文件三次")
+      const expected: string[] = []
+      for (const [offset, id] of callIds.entries()) {
+        const i = offset + 1
+        const call = { id, name: "read_file", args: { file_path: "same.txt" } }
+        const request = { id: `request-${index}-${i}`, content: `第${i}次读取`, tool_calls: [call] }
+        const receipt = {
+          id: `receipt-${index}-${i}`,
+          tool_call_id: call.id,
+          name: call.name,
+          content: "same result"
+        }
+        const guide = { id: `guide-${index}-${i}`, content: `补充要求${index}-${i}` }
+        // The native writer can commit these rows before React flushes the live run.
+        const rows = [
+          { ...request, role: "assistant" },
+          { ...receipt, role: "tool" },
+          ...(guideAfter.includes(i) ? [{ ...guide, role: "user" }] : [])
+        ]
+        expected.push(...rows.map((row) => row.id))
+        await page.evaluate(
+          ({ id, rows }) =>
+            (window as unknown as FixtureWindow).api.threads.appendMessages(id, rows),
+          { id: ids[index], rows }
+        )
+        await chunk("AIMessageChunk", request)
+        await chunk("ToolMessage", receipt)
+        if (guideAfter.includes(i)) {
+          await send({
+            type: "custom",
+            data: { type: "current_run_user_injected", messages: [guide] }
+          })
+          await page.getByText(guide.content, { exact: true }).first().waitFor()
+        }
+      }
+      const finalId = `read-final-${index}`
+      await chunk("AIMessageChunk", { id: finalId, content: "三次读取完成" })
+      await send({ type: "done" })
+      const readRows = () =>
+        page.evaluate(
+          (id) => (window as unknown as FixtureWindow).api.threads.getMessages(id),
+          ids[index]
+        )
+      // Only the renderer saves read-final. Wait for its entire IPC batch before checking raw rows.
+      await until(async () => (await readRows()).some((m) => m.id === finalId), "steer flush")
+      const verifyReads = async () => {
+        const rows = await readRows()
+        assert.deepEqual(
+          rows.filter((m) => m.role === "tool").map((m) => m.tool_call_id),
+          callIds
+        )
+        assert.deepEqual(
+          rows.filter((m) => m.role !== "user" || m.id.startsWith("guide-")).map((m) => m.id),
+          [...expected, finalId]
+        )
+      }
+      await verifyReads()
+      await page.reload({ waitUntil: "domcontentloaded" })
+      await page.getByText(titles[index], { exact: true }).first().click()
+      await page.getByText("三次读取完成", { exact: true }).first().waitFor()
+      await verifyReads()
+      assert.deepEqual(errors, [])
+      results.push(`${titles[index]} retains exactly three SQLite receipts after reload`)
+    }
+    if (!process.argv.includes("--table-scroll-only")) {
+      await verifySteering(3, ["read-1", "read-2", "read-3"], [1, 2])
+      await verifySteering(4, ["same-call", "same-call", "same-call"], [2])
+      if (process.argv.includes("--steer-only")) {
+        console.log(JSON.stringify({ results, errors }))
+        return
+      }
+    }
     await startStream(2, "生成一张逐行输出的表格")
     const tableScroll = await verifyStreamingTableScroll(page, (content) =>
       chunk("AIMessageChunk", { id: "streaming-scroll-table", content })

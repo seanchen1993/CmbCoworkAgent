@@ -1,7 +1,11 @@
+import type { CanvasContextDocument, CanvasImageInput, CanvasRunProgress, CanvasRunTarget, CanvasScenario } from "./design-canvas"
+import type { DesignPageAssetRole } from "./design-assets"
 import type { DesignUiPatch } from "./design-ui-patch"
 import type {
   TabState,
   Message,
+  AnswerValue,
+  FileAttachment,
   SessionMeta,
   QuestionDef,
   DesignExecutionEvent,
@@ -23,17 +27,72 @@ import type {
 import type { DesignTweakValue } from "./design-protocol"
 import type { DesignEditCommand, DesignEditableDocument } from "./design-edit"
 import { SINGLE_DESIGN_VARIANT_PROMPT } from "./design-variation-policy"
+import type { ModelRetryInfo } from "./model-retry-settings"
 
 export type { TabState, Message, SessionMeta }
-export type DesignRunKind = "questions" | "agent" | "image" | "patch"
+export type DesignOutputMode = "html" | "vector"
+export interface DesignBrief {
+  id: string
+  revision: number
+  prompt: string
+  userPrompt: string
+  modelId?: string
+  files?: FileAttachment[]
+  requirementSummary?: string
+  image?: NonNullable<TabState["attachedImage"]>
+  canvasImages?: CanvasImageInput[]
+  canvasRevision?: number
+  canvasScenario?: CanvasScenario
+  priorAnswers?: Array<{ question: QuestionDef; answer: AnswerValue }>
+  status: "pending" | "confirmed" | "invalidated"
+}
+export interface DesignBriefConfirmation {
+  sessionId: string
+  requestId: string
+  expectedBriefRevision?: number
+  expectedBriefId?: string
+  expectedCanvasRevision?: number
+  skip?: boolean
+}
+export interface DesignBriefAnswer {
+  sessionId: string
+  briefId?: string
+  questionId: string
+  value: AnswerValue
+}
+
+export function designVectorConstraint(
+  state: Pick<TabState, "creationSelection" | "selectedSkill" | "codeContext">
+) {
+  const template = state.creationSelection?.template
+  if (template?.mode !== "none" && (template?.html || template?.package))
+    return "页面模板仅支持 HTML"
+  if (state.selectedSkill) return "当前技能仅支持 HTML"
+  if (state.codeContext?.length) return "关联代码仅支持 HTML"
+  return null
+}
+
+export type DesignRunKind = "questions" | "agent" | "image" | "patch" | "canvas"
 export interface DesignRunRequest {
   requestId: string
   designSessionId: string
   kind: DesignRunKind
   prompt: string
+  canvasScenario?: CanvasScenario
+  canvasTarget?: CanvasRunTarget
+  canvasImages?: CanvasImageInput[]
+  canvasDocuments?: CanvasContextDocument[]
+  /** Host snapshot of earlier preferences, reused with the original prompt on retry. */
+  canvasPreferences?: string[]
+  canvasReferences?: {
+    documents?: Array<{ filename: string; text: string; truncated?: boolean }>
+    image?: { base64: string; mimeType: "image/webp" }
+  }
   modelId?: string
   cleanUserMsg?: string
   isIteration?: boolean
+  pageAssetIds?: string[]
+  pageAssetNotes?: Record<string, { role?: DesignPageAssetRole; note?: string }>
   imageData?: string
   mimeType?: string
   skill?: DesignSkillReference | null
@@ -52,6 +111,7 @@ export interface DesignRunRequest {
   patch?: DesignPatchRequest
   submittedUserMessage?: Message
   clearComposerOnStart?: boolean
+  firstTurn?: boolean
 }
 
 export function buildDesignDraftResumePrompt(
@@ -77,6 +137,11 @@ export function buildDesignDraftResumePrompt(
 }
 export interface DesignRunEvent {
   type: string
+  canvasSummary?: string
+  canvasSections?: string[]
+  canvasReferenceNotes?: string
+  canvasOutcome?: CanvasRunProgress["outcome"]
+  errorCode?: string
   preview?: DesignDraftPreview
   tweaks?: DesignTweaksState | null
   metrics?: DesignGenerationMetrics
@@ -85,6 +150,7 @@ export interface DesignRunEvent {
   activity?: DesignModelActivity
   html?: string
   questions?: unknown[]
+  validEmptyQuestionnaire?: boolean
   question?: unknown
   error?: string
   event?: unknown
@@ -92,6 +158,9 @@ export interface DesignRunEvent {
   maxRetries?: number
   reason?: string
   delayMs?: number
+  phase?: ModelRetryInfo["phase"]
+  retryAt?: number
+  deadlineAt?: number
   artifactPath?: string
   metadata?: DesignArtifactMetadata
   patchStatus?: DesignPatchStatus
@@ -103,6 +172,8 @@ export interface DesignRunEvent {
     tweakReads: Record<string, DesignTweakValue>
     tweakUpdates: Record<string, DesignTweakValue>
     externalFiles?: Record<string, string>
+    assetBackedPreview?: boolean
+    fullEdit?: boolean
   }
 }
 export interface DesignSessionSnapshot {
@@ -130,7 +201,17 @@ export interface DesignSessionSeed {
   state: TabState
   workspacePath: string | null
 }
+export interface DesignSessionRenameRequest {
+  id: string
+  title: string
+  expectedTitle?: string
+}
+
 export interface DesignSessionApi {
+  rename?: (request: DesignSessionRenameRequest) => Promise<DesignSessionSnapshot>
+  setOutputMode?: (id: string, mode: DesignOutputMode) => Promise<DesignSessionSnapshot>
+  saveBriefAnswer?: (answer: DesignBriefAnswer) => Promise<DesignSessionSnapshot>
+  confirmBrief?: (confirmation: DesignBriefConfirmation) => Promise<DesignSessionSnapshot>
   patchUi?: (id: string, patch: DesignUiPatch) => Promise<DesignSessionChange>
   inspectEditable?: (id: string) => Promise<DesignEditableDocument>
   edit?: (id: string, command: DesignEditCommand) => Promise<DesignSessionSnapshot>
@@ -160,6 +241,7 @@ export interface DesignSessionApi {
   onChange: (listener: (change: DesignSessionChange) => void) => () => void
 }
 export const DESIGN_UI_FIELDS = [
+  "canvasViewport",
   "inputValue",
   "zoom",
   "tweaksOn",
@@ -184,6 +266,8 @@ export const DESIGN_UI_FIELDS = [
   "selectedSkill",
   "selectedDesignSystemId",
   "attachedImage",
+  "attachedPageAssets",
+  "attachedCanvasImages",
   "attachedFiles",
   "codeContext",
   "designLink",
@@ -206,6 +290,16 @@ const DIRECT_DESIGN_REQUEST_PATTERN =
 
 export function shouldSkipDesignQuestions(prompt: string): boolean {
   return DIRECT_DESIGN_REQUEST_PATTERN.test(prompt)
+}
+
+export function firstDesignRunKind(
+  mode: DesignOutputMode,
+  prompt: string,
+  options: { image?: boolean; skill?: boolean } = {}
+): "questions" | "canvas" | "image" | "agent" {
+  if (!options.image && !options.skill && !shouldSkipDesignQuestions(prompt)) return "questions"
+  if (mode === "vector") return "canvas"
+  return options.image && !options.skill ? "image" : "agent"
 }
 
 const MULTI_VARIATION_INSTRUCTION =
@@ -231,17 +325,69 @@ export function clampDesignProgressText(content: string): string {
   return content
 }
 
+const CANVAS_TOOL_TAG = /<(\/?)(?:[|｜]dsml[|｜][ \t]{0,8})?(tool_calls|tool_call|invoke|parameter|function)(?=[\s>=])/i
+const CANVAS_TOOL_TAG_PREFIXES = ["<", "</", "<|dsml|", "</|dsml|"].flatMap((prefix) =>
+  ["tool_calls", "tool_call", "invoke", "parameter", "function"].map((tag) => prefix + tag)
+)
+
+function createCanvasToolMarkupFilter(): (token: string) => string {
+  let pendingTag = ""
+  let insideTag = false
+  let toolBlock: string | undefined
+
+  return (token) => {
+    let input = pendingTag + token
+    let visible = ""
+    pendingTag = ""
+    while (input) {
+      if (insideTag) {
+        const end = input.indexOf(">")
+        if (end < 0) break
+        insideTag = false
+        input = input.slice(end + 1)
+      }
+      const tag = CANVAS_TOOL_TAG.exec(input)
+      if (!tag) {
+        const lastOpen = input.lastIndexOf("<")
+        if (lastOpen >= 0 && input.length - lastOpen <= 32) {
+          const tail = input.slice(lastOpen)
+          const prefix = tail.toLowerCase().replace(/｜/g, "|").replace(/(\|dsml\|)[ \t]{0,8}/, "$1")
+          if (CANVAS_TOOL_TAG_PREFIXES.some((candidate) => candidate.startsWith(prefix))) {
+            pendingTag = tail
+            input = input.slice(0, lastOpen)
+          }
+        }
+        if (!toolBlock) visible += input
+        break
+      }
+      if (!toolBlock) visible += input.slice(0, tag.index)
+      const name = tag[2].toLowerCase()
+      if (!tag[1]) toolBlock ??= name
+      else if (toolBlock === name) toolBlock = undefined
+      insideTag = true
+      input = input.slice(tag.index + tag[0].length)
+    }
+    return visible
+  }
+}
+
 export function createDesignProgressNormalizer(options: {
   includeCode?: boolean
+  filterToolMarkup?: boolean
   onReasoning?: (text: string) => void
 } = {}): (token: string) => string {
   let insideThinkBlock = false
   let insideHtmlArtifact = false
   let htmlProgressEmitted = false
   let pendingThinkTagFragment = ""
+  const filterToolMarkup = options.filterToolMarkup ? createCanvasToolMarkupFilter() : undefined
 
   return (token: string): string => {
     if (!token || insideHtmlArtifact) return ""
+    if (filterToolMarkup) {
+      token = filterToolMarkup(token)
+      if (!token) return ""
+    }
 
     let visible = ""
     let remaining = `${pendingThinkTagFragment}${token}`
@@ -269,7 +415,7 @@ export function createDesignProgressNormalizer(options: {
         const partialOpen = remaining.match(THINK_PARTIAL_OPEN_PATTERN)
         if (partialOpen?.index !== undefined) {
           visible += remaining.slice(0, partialOpen.index)
-          pendingThinkTagFragment = partialOpen[0]
+          pendingThinkTagFragment = filterToolMarkup ? partialOpen[0].slice(0, 128) : partialOpen[0]
           break
         }
         visible += remaining
@@ -428,7 +574,10 @@ export function asDesignModelRetryState(event: unknown): DesignModelRetryState |
     attempt: raw.attempt,
     maxRetries: raw.maxRetries,
     reason: typeof raw.reason === "string" ? raw.reason : "模型暂时不可用",
-    delayMs: typeof raw.delayMs === "number" ? raw.delayMs : 0
+    delayMs: typeof raw.delayMs === "number" ? raw.delayMs : 0,
+    ...(raw.phase === "waiting" || raw.phase === "requesting" ? { phase: raw.phase } : {}),
+    ...(typeof raw.retryAt === "number" && { retryAt: raw.retryAt }),
+    ...(typeof raw.deadlineAt === "number" && { deadlineAt: raw.deadlineAt })
   }
 }
 
@@ -593,6 +742,8 @@ export function createDesignState(): TabState {
     editModeAvailable: false,
     selectedElement: null,
     attachedImage: null,
+    attachedPageAssets: [],
+    attachedCanvasImages: [],
     selectedModelId: null,
     reloadKey: 0,
     selectedSkill: null,

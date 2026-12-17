@@ -11,6 +11,8 @@ export interface TelemetryShellToken {
 }
 export interface TelemetryShellSegment {
   tokens: TelemetryShellToken[]
+  /** Operator following this segment, empty for the last command. */
+  separator: string
   pipeline: boolean
   piped: boolean
   background: boolean
@@ -20,7 +22,8 @@ export interface TelemetryShellSegment {
 
 export function telemetryShellSegments(
   command: string,
-  syntax: CommandShellSyntax
+  syntax: CommandShellSyntax,
+  options?: { rejectMalformed?: boolean }
 ): TelemetryShellSegment[] {
   const tokens: TelemetryShellToken[] = []
   const pending: { op: TelemetryShellToken; delimiter: string; tabs: boolean }[] = []
@@ -135,13 +138,15 @@ export function telemetryShellSegments(
       }
       continue
     }
-    const operator = command.slice(i).match(/^(?:&>>?|\|&|&&|\|\||;;|>>|>&|<&|<<<|<<-?|<>|[;|&<>])/)
+    const operator = ";|&<>".includes(c)
+      ? command.slice(i).match(/^(?:&>>?|\|&|&&|\|\||;;|>>|>\||>&|<&|<<<|<<-?|<>|[;|&<>])/)
+      : undefined
     // Parentheses/braces are structural only at word boundaries; ordinary
     // Windows paths and expression arguments keep their punctuation.
     const group = ["(", ")"].includes(c) || (!active && ["{", "}"].includes(c))
     if (operator || group) {
       let value = operator?.[0] ?? c
-      if (/^[<>]/.test(value) && /^\d+$/.test(word)) {
+      if (/^[<>]/.test(value) && !quoted && /^\d+$/.test(word)) {
         value = word + value
         word = ""
         active = false
@@ -160,6 +165,7 @@ export function telemetryShellSegments(
       word += c
     }
   }
+  if (options?.rejectMalformed && (quote || command.endsWith("\\"))) return []
   flush()
   const segments: TelemetryShellSegment[] = []
   let words: TelemetryShellToken[] = []
@@ -169,6 +175,7 @@ export function telemetryShellSegments(
     if (words.length)
       segments.push({
         tokens: words,
+        separator,
         pipeline,
         piped: ["|", "|&"].includes(separator),
         background: syntax === "posix" && separator === "&",

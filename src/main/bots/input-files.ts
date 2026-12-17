@@ -2,16 +2,25 @@ import { createHash } from "node:crypto"
 import { lstat } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import type { BotTask } from "../../shared/bots/contracts"
-import type { FileAttachment } from "../../shared/file-attachment"
-import type { BotInputFile } from "../../shared/bots/input-files"
+import { isParsedPagedDocument, type FileAttachment } from "../../shared/file-attachment"
+import { hasBotInputImages, type BotInputFile } from "../../shared/bots/input-files"
+import { compileTextAttachmentParts } from "../../shared/attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { hashBotFile, MAX_BOT_IMPORT_FILE_BYTES, snapshotBotDeliveryFile } from "./file-copy"
 
 export const workInputPinKey = (workId: string): string => `work-${workId}`
 
+/** A private snapshot can back admitted figures without allowing original-file tools. */
+export function restrictBotOriginal(file: BotInputFile) {
+  return file.attachment?.fileInfoOnly || isParsedPagedDocument(file.attachment)
+}
+
 export function inputAttachmentHash(attachment: FileAttachment): string {
   return createHash("sha256")
     .update(buildAttachmentMessageParts([attachment]).attachmentModelBlocks.trim())
+    .update(attachment.figureAnchors ? "\0figures:" + JSON.stringify(attachment.figureAnchors) : "")
+    .update(attachment.fairText ? "\0fair:" + JSON.stringify([attachment.content, attachment.textSource?.firstAuthorOffset,
+      attachment.embeddedImageSources, attachment.embeddedImageCount]) : "")
     .digest("hex")
 }
 
@@ -19,9 +28,11 @@ export function projectWorkInputAttachment(file: BotInputFile, snapshotPath = fi
   const original = file.attachment
   if (!original || !file.blockHash || inputAttachmentHash(original) !== file.blockHash)
     throw new Error("原草稿附件已不可用，请重新选择")
+  if (restrictBotOriginal(file)) return { ...original, filePath: "" }
+  if (original.fairText) return { ...original, filePath: snapshotPath }
   if (!original.filePath && /^image\/(png|jpeg|webp)$/.test(original.mimeType)) return { ...original }
   const quotedPath = JSON.stringify(original.filePath)
-  const sourceReference = [
+  const sourceReference = original.filePath && [
     `Original file retained in your workspace: ${quotedPath}.`,
     `Original file retained at ${quotedPath}.`
   ].find(reference => original.content.startsWith(reference) ||
@@ -32,13 +43,23 @@ export function projectWorkInputAttachment(file: BotInputFile, snapshotPath = fi
       ? retainedReference.slice(0, original.content.length)
       : retainedReference + original.content.slice(sourceReference.length)
     : original.content
-  return { ...original, filePath: snapshotPath, content }
+  const offset = original.textSource?.firstAuthorOffset
+  return { ...original, filePath: snapshotPath, content,
+    ...(sourceReference && original.figureAnchors ? { figureAnchors: original.figureAnchors.map(a => ({ ...a,
+      start: a.start + retainedReference.length - sourceReference.length,
+      end: a.end + retainedReference.length - sourceReference.length })) } : {}),
+    ...(offset != null && sourceReference
+    ? { textSource: { firstAuthorOffset: offset + retainedReference.length - sourceReference.length } } : {}) }
 }
 
 /** Work-scoped picker receipts already refer to the target. A main-composer
  * receipt can enter a user task only through the explicit-skill handoff. */
 function crossesSkillWorkspace(task: BotTask, file: BotInputFile): boolean {
   return Boolean(task.workId && task.origin.kind === "user" && task.origin.explicitSkill && !file.workId)
+}
+
+export function taskInputAttachment(task: BotTask, file: BotInputFile): FileAttachment {
+  return crossesSkillWorkspace(task, file) ? projectWorkInputAttachment(file) : file.attachment!
 }
 
 export function projectSkillWorkInput(task: BotTask, files: readonly BotInputFile[]): string {
@@ -61,8 +82,11 @@ export function projectSkillWorkInput(task: BotTask, files: readonly BotInputFil
 export function retainedInputFileIds(files: readonly BotInputFile[], body: string, task?: BotTask): string[] {
   return files.filter(file => {
     if (!file.attachment || !file.blockHash || inputAttachmentHash(file.attachment) !== file.blockHash) return false
-    const attachment = task && crossesSkillWorkspace(task, file) ? projectWorkInputAttachment(file) : file.attachment
-    const block = buildAttachmentMessageParts([attachment]).attachmentModelBlocks.trim()
+    const attachment = task ? taskInputAttachment(task, file) : file.attachment
+    const textOnly = (task?.origin.kind === "user" || task?.origin.kind === "group" || task?.origin.kind === "work") && task.origin.attachmentDelivery?.mode === "text"
+    if (textOnly && hasBotInputImages(file)) return false
+    const block = textOnly ? compileTextAttachmentParts([attachment], true).trim() :
+      buildAttachmentMessageParts([attachment]).attachmentModelBlocks.trim()
     const start = body.indexOf(block)
     return start !== -1 && body.indexOf(block, start + block.length) === -1
   }).map(file => file.id)

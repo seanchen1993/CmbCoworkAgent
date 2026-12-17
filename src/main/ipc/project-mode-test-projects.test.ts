@@ -1,3 +1,4 @@
+import { isAwardRequest, readForAward } from "./dashboard-awards-request"
 import { readFileSync } from "node:fs"
 import { createSourceFile, isFunctionDeclaration, ScriptTarget, transpileModule } from "typescript"
 import { runInNewContext } from "node:vm"
@@ -333,12 +334,14 @@ describe("project overview test-project scope", () => {
       readFileSync(new URL("./dashboard.ts", import.meta.url), "utf8"),
       ScriptTarget.Latest
     )
-    const fn = source.statements.find(
-      (node) => isFunctionDeclaration(node) && node.name?.text === "esQuery"
-    )!
+    const functions = source.statements.filter(
+      (node) => isFunctionDeclaration(node) && ["esQuery", "esQueryOnce"].includes(node.name?.text ?? "")
+    )
     const sent: Record<string, unknown>[] = []
     const ctx: Record<string, unknown> = {
       excludeTestProjectsFromQuery,
+      isAwardRequest,
+      readForAward,
       getEsNodes: () => ["http://es.test"],
       getEsAuth: () => null,
       nodeIndex: 0,
@@ -349,7 +352,7 @@ describe("project overview test-project scope", () => {
       }
     }
     runInNewContext(
-      transpileModule(`${fn.getText(source)}\nglobalThis.query=esQuery`, {
+      transpileModule(`${functions.map((fn) => fn.getText(source)).join("\n")}\nglobalThis.query=esQuery`, {
         compilerOptions: { target: ScriptTarget.ES2022 }
       }).outputText,
       ctx

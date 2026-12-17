@@ -401,12 +401,12 @@ export function UserInputRequestDialog({
                             </span>
                           </button>
                           {selected && activeDraft.additionalTextOpen ? (
-                            <div className="flex items-center gap-2 border-t border-primary/20 px-3 py-2">
-                              <PencilLine className="size-3.5 shrink-0 text-muted-foreground" />
-                              <input
+                            <div className="flex items-start gap-2 border-t border-primary/20 px-3 py-2">
+                              <PencilLine className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+                              <textarea
                                 autoFocus
-                                type="text"
-                                className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+                                rows={2}
+                                className="min-w-0 flex-1 resize-none bg-transparent text-sm outline-none placeholder:text-muted-foreground"
                                 value={activeDraft.additionalText ?? ""}
                                 aria-label={`${option.label}的补充说明`}
                                 onChange={(event) =>
@@ -436,11 +436,11 @@ export function UserInputRequestDialog({
                     })}
                   </div>
 
-                  <div className="flex items-center gap-3 rounded-md border border-border bg-background px-3 py-2 transition-colors hover:bg-background-interactive focus-within:border-primary focus-within:bg-primary/10">
-                    <PencilLine className="size-4 shrink-0 text-muted-foreground" />
-                    <input
-                      type="text"
-                      className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+                  <div className="flex items-start gap-3 rounded-md border border-border bg-background px-3 py-2 transition-colors hover:bg-background-interactive focus-within:border-primary focus-within:bg-primary/10">
+                    <PencilLine className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                    <textarea
+                      rows={2}
+                      className="min-w-0 flex-1 resize-none bg-transparent text-sm outline-none placeholder:text-muted-foreground"
                       value={activeDraft?.type === "other" ? activeDraft.text : ""}
                       aria-label="自定义回答"
                       placeholder="以上都不是我想要的，我希望："

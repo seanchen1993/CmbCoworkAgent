@@ -32,11 +32,8 @@ vi.mock("../storage", () => ({
   DEFAULT_MAX_OUTPUT_TOKENS: 8_192,
   MIN_MAX_OUTPUT_TOKENS: 1,
   MAX_MAX_OUTPUT_TOKENS: 100_000,
-  DEFAULT_TEMPERATURE: 0.1,
   MAX_TEMPERATURE: 2,
-  DEFAULT_TOP_P: 0.95,
   MAX_TOP_P: 1,
-  DEFAULT_TOP_K: 40,
   MIN_TOP_K: 0,
   MAX_TOP_K: 1_000,
   DEFAULT_THINKING_EFFORT: "high",
@@ -170,16 +167,26 @@ describe("builtin model registry", () => {
 
   it("uses text for Maodou and preserves image input for custom models", () => {
     configureIdleModel()
-    state.customConfigs = [{
-      id: "vision",
-      name: "Custom Vision",
-      model: "vision",
-      baseUrl: "https://custom.example.test/v1",
-      inputModalities: ["text", "image"]
-    }]
+    state.customConfigs = [
+      {
+        id: "vision",
+        name: "Custom Vision",
+        model: "vision",
+        baseUrl: "https://custom.example.test/v1",
+        inputModalities: ["text", "image"],
+        imageInputLimits: { maxImages: 12, estimatedTokensPerImage: 8192 }
+      }
+    ]
 
-    expect(getBuiltinModelConfigs().map((model) => model.inputModalities)).toEqual([["text"], ["text"]])
+    expect(getBuiltinModelConfigs().map((model) => model.inputModalities)).toEqual([
+      ["text"],
+      ["text"]
+    ])
     expect(getModelConfigByRef("custom:vision")?.inputModalities).toEqual(["text", "image"])
+    expect(getModelConfigByRef("custom:vision")?.imageInputLimits).toEqual({
+      maxImages: 12,
+      estimatedTokensPerImage: 8192
+    })
   })
 
   it("publishes canonical Maodou names and locks their display name and request model", () => {

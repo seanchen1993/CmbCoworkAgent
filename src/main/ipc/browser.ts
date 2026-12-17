@@ -269,8 +269,7 @@ function registerBrowserCdpIpc({ ipcMain }: Pick<BrowserIpcContext, "ipcMain">):
       const saved = await saveBrowserCdpConfigAsync(sanitizeBrowserCdpConfigUpdates(updates))
       const { invalidateCapabilities } = await syncPlaywrightMcpConnectorForBrowserCdpConfig(saved)
       if (invalidateCapabilities) {
-        await invalidateGlobalMcpCapabilityService("browser:saveCdpConfig", source =>
-          !source.pluginId && source.providerDisplayName.trim().toLowerCase() === "in-app-browser")
+        await invalidateGlobalMcpCapabilityService("browser:saveCdpConfig")
       }
       return saved
     }

@@ -1,3 +1,4 @@
+import { backgroundGitExecutable } from "./background-git"
 import { execFile } from "node:child_process"
 import path from "node:path"
 import { promisify } from "node:util"
@@ -13,6 +14,7 @@ export async function captureTaskCommitBaselines(
   const result: Record<string, string[]> = {}
   for (const root of roots) {
     try {
+      const executable = await backgroundGitExecutable()
       const options = {
         windowsHide: true,
         timeout: 10_000,
@@ -21,7 +23,7 @@ export async function captureTaskCommitBaselines(
       }
       const [{ stdout }, { stdout: prefixLine }] = await Promise.all([
         exec(
-          "git",
+          executable,
           [
             "--no-optional-locks",
             "-C",
@@ -36,7 +38,7 @@ export async function captureTaskCommitBaselines(
           ],
           options
         ),
-        exec("git", ["-C", root, "rev-parse", "--show-prefix"], options)
+        exec(executable, ["-C", root, "rev-parse", "--show-prefix"], options)
       ])
       const prefix = prefixLine.replace(/\r?\n$/, "")
       const entries = stdout

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url"
 import { runInNewContext } from "node:vm"
 import ts from "typescript"
 import { describe, expect, it } from "vitest"
+import { isMaodouSwitchNotice } from "../../../shared/model-switch-notice"
 import { ForegroundHydrationGeneration, isThreadHistoryHydrationAttemptActive } from "./thread-hydration"
 import { createDehydratedThreadStatePatch } from "./thread-dehydration"
 
@@ -32,27 +33,36 @@ describe("thread context navigation isolation", () => {
     )?.[1]
     expect(conversation).not.toMatch(/subscribe\([^]*?\breminder\b/)
     expect(subscription).toContain("hostId !== LOCAL_BOT_HOST_ID || !reminder")
-    expect(subscription).toContain("!threadStatesRef.current[threadId]")
-    expect(subscription).toContain("isThreadDeletionPending(threadId)")
-    expect(subscription).toContain("knownDurableMessageIdsRef.current[threadId]?.has(id)")
+    expect(subscription).toContain("acceptLiveDurableNotice(threadId, message)")
     expect(subscription).toContain('message: Message = { id, role: "assistant"')
     expect(subscription).toContain("getThreadActions(threadId).appendMessage(message)")
     expect(subscription).not.toMatch(/initializeThread|loadThreadHistory|\bdone\b/)
   })
 
-  it("keeps evicted transcripts empty while resident and reopening threads receive durable reminders once", () => {
+  it("keeps evicted transcripts empty and applies reminders and model switch notices once", () => {
     const ast = ts.createSourceFile("thread-context.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
     let subscription = ""
+    let acceptNotice = ""
+    let routingResult = ""
     const visit = (node: ts.Node): void => {
       if (ts.isCallExpression(node) && node.expression.getText(ast) === "window.api.bots?.subscribe" &&
           node.arguments[0]?.getText(ast).includes("{ hostId, reminder }")) {
         subscription = node.arguments[0].getText(ast)
       }
+      if (ts.isVariableDeclaration(node) && node.name.getText(ast) === "acceptLiveDurableNotice" &&
+          node.initializer && ts.isCallExpression(node.initializer)) {
+        acceptNotice = node.initializer.arguments[0].getText(ast)
+      }
+      if (ts.isCaseClause(node) && node.expression.getText(ast) === '"routing_result"') {
+        routingResult = node.getText(ast)
+      }
       ts.forEachChild(node, visit)
     }
     visit(ast)
     expect(subscription).not.toBe("")
-    type Record = { id: string; content: string }
+    expect(acceptNotice).not.toBe("")
+    expect(routingResult).not.toBe("")
+    type Record = { id: string; role: string; content: string }
     const states = {
       cold: createDehydratedThreadStatePatch(),
       resident: { ...createDehydratedThreadStatePatch(), dehydrated: false },
@@ -62,8 +72,13 @@ describe("thread context navigation isolation", () => {
     const appended: { [key: string]: Record[] } = {}
     const initialized = new Set(["resident", "reopening"])
     const foreground = new ForegroundHydrationGeneration("reopening")
-    const reopening = { loadGeneration: 1, foregroundToken: foreground.capture("reopening"), botNotices: [] as Record[] }
-    const handle = runInNewContext(ts.transpileModule(`(${subscription})`, {
+    const reopening = { loadGeneration: 1, foregroundToken: foreground.capture("reopening"), durableNotices: [] as Record[] }
+    const { handle, route } = runInNewContext(ts.transpileModule(`
+      const acceptLiveDurableNotice = ${acceptNotice}
+      const handle = ${subscription}
+      const route = (threadId, data) => { switch (data.type) { ${routingResult} } }
+      ;({ handle, route })
+    `, {
       compilerOptions: { target: ts.ScriptTarget.ES2022 }
     }).outputText, {
       threadHistoryHydrationAttemptsRef: { current: { reopening } },
@@ -72,6 +87,9 @@ describe("thread context navigation isolation", () => {
       LOCAL_BOT_HOST_ID: "local", threadStatesRef: { current: states },
       initializedThreadsRef: { current: initialized }, knownDurableMessageIdsRef: { current: ids },
       isThreadDeletionPending: () => false,
+      isMaodouSwitchNotice,
+      isBtwThreadId: () => false,
+      normalizePersistedThreadMessages: (messages: Record[]) => messages,
       rememberDurableMessageIds: (threadId: string, messages: Record[]) => {
         const known = ids[threadId] ??= new Set()
         messages.forEach(message => known.add(message.id))
@@ -79,8 +97,12 @@ describe("thread context navigation isolation", () => {
       getThreadActions: (threadId: string) => {
         const messages = appended[threadId] ??= []
         return { appendMessage: (message: Record) => messages.push(message) }
+      },
+      updateThreadState: (threadId: string, apply: (state: { messages: Record[] }) => { messages?: Record[] }) => {
+        const patch = apply({ messages: appended[threadId] ?? [] })
+        if (patch.messages) appended[threadId] = patch.messages
       }
-    }) as (event: unknown) => void
+    }) as { handle: (event: unknown) => void; route: (threadId: string, event: unknown) => void }
     for (const threadId of Object.keys(states)) {
       for (const id of ["first", "second", "second"]) {
         handle({ hostId: "local", reminder: { threadId, id, content: id, createdAt: 1 } })
@@ -90,10 +112,22 @@ describe("thread context navigation isolation", () => {
     expect(ids.cold).toBeUndefined()
     expect(appended.resident.map(message => message.id)).toEqual(["first", "second"])
     expect(appended.reopening.map(message => message.id)).toEqual(["first", "second"])
-    expect(reopening.botNotices.map(message => message.id)).toEqual(["first", "second"])
+    expect(reopening.durableNotices.map(message => message.id)).toEqual(["first", "second"])
     // Reopening registers the holder before history hydration clears dehydrated.
     initialized.add("cold")
     handle({ hostId: "local", reminder: { threadId: "cold", id: "new", content: "new", createdAt: 2 } })
     expect(appended.cold.map(message => message.id)).toEqual(["new"])
+    const event = {
+      type: "routing_result",
+      resolvedModelId: "custom:default",
+      resolvedTier: "premium",
+      modelSwitchNotice: { id: "maodou-switch:turn-id", role: "system", content: "已切换到默认模型" }
+    }
+    route("reopening", event)
+    route("reopening", event)
+    expect(appended.reopening.filter(message => message.id === event.modelSwitchNotice.id))
+      .toEqual([event.modelSwitchNotice])
+    expect(reopening.durableNotices.filter(message => message.id === event.modelSwitchNotice.id))
+      .toEqual([event.modelSwitchNotice])
   })
 })

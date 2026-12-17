@@ -1,3 +1,4 @@
+import type { DesignPageAssetRef } from "../../../shared/design-assets"
 import { randomUUID } from "node:crypto"
 import { parse } from "parse5"
 import { designAttr, type DesignSourceNode } from "../../../shared/design-node-ids"
@@ -12,6 +13,7 @@ import type { DesignDocumentIndex } from "./document-index"
 import { nodeText, nodeTokens, sourceHash } from "./document-source"
 
 export interface DesignPatchContext {
+  pageAssets?: Array<DesignPageAssetRef & { aspectRatio: number }>
   protocol: "design-patch/1"
   contextId: string
   baseArtifactRevision: number
@@ -51,6 +53,7 @@ export interface DesignPatchContext {
   constraints: string[]
 }
 export interface PreparedPatchContext {
+  authorizedPageAssets: readonly DesignPageAssetRef[]
   public: DesignPatchContext
   index: DesignDocumentIndex
   allowed: Set<string>
@@ -100,7 +103,8 @@ export function preparePatchContext(
   instruction: string,
   request: DesignPatchRequest,
   artifactRevision: number,
-  tweaks: DesignTweaksState | null
+  tweaks: DesignTweaksState | null,
+  pageAssets: readonly DesignPageAssetRef[] = []
 ): PreparedPatchContext {
   if (request.artifactRevision !== artifactRevision)
     throw new DesignPatchTargetError("设计版本已更新，请重新提交修改")
@@ -210,6 +214,7 @@ export function preparePatchContext(
       parentId: n.parentId
     }))
   const context: DesignPatchContext = {
+    ...(pageAssets.length ? { pageAssets: pageAssets.map((asset) => ({ ...asset, aspectRatio: asset.width / asset.height })) } : {}),
     protocol: "design-patch/1",
     contextId: randomUUID(),
     baseArtifactRevision: artifactRevision,
@@ -334,6 +339,7 @@ export function preparePatchContext(
     throw new DesignPatchScopeError("区块及样式依赖超过局部上下文预算，需要扩大为完整改稿")
   return {
     public: context,
+    authorizedPageAssets: pageAssets,
     index,
     allowed,
     roots,

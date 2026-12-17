@@ -29,8 +29,9 @@
  *   Retention: 14 days / 100 MB hard cap.
  */
 
-import { appendFile, readdir, readFile, stat, unlink, rename } from "fs/promises"
-import { existsSync, mkdirSync, statSync } from "fs"
+import { ADOPTION_GIT_TIMEOUT_MS, backgroundGitExecutable } from "./background-git"
+import { appendFile, lstat, readdir, readFile, stat, unlink, rename } from "fs/promises"
+import { existsSync, mkdirSync } from "fs"
 import {
   basename,
   dirname,
@@ -63,7 +64,7 @@ import {
 } from "../agent/trace/types"
 import { ensureVersionedSkillIdentifier } from "../utils/skill-identifiers"
 import { normalizeSkillSourceRefs } from "../utils/skill-source"
-import { extractShellFileOps } from "../agent/exec-policy"
+import { extractShellFileOps, type CommandShellSyntax, type ShellFileOp } from "../agent/exec-policy"
 import type {
   LocalAdoptionLine,
   LocalGeneratedLineDetail,
@@ -131,13 +132,13 @@ import {
   enqueueEventOutbox,
   enqueueEventOutboxBatch,
   findPendingGensForFile,
+  hasPendingGenForFile,
   getAdoptLineDetails,
   flushAdoptionIndex,
   getCommitJob,
+  getGenerationForRemoval,
   getGenRowByEventId,
   initializeAdoptionIndex,
-  settleDeferredAdoptionWrites,
-  prepareDeferredAdoptionIndex,
   insertGenEventWithOutbox,
   listDueCommitJobs,
   listDueOutboxIds,
@@ -454,6 +455,8 @@ let appendChain: Promise<unknown> = Promise.resolve()
 
 /** Accepted recordGen calls that have not finished their asynchronous git/JSONL/index work. */
 const inFlightRecordGenTasks = new Set<Promise<void>>()
+let shellFileOpTail: Promise<void> | undefined
+const pendingShellMoves = new Map<Promise<void>, () => ShellFileOp[]>()
 const pendingGenerationPaths = new Map<Promise<void>, { absPath: string; createdAt: number }>()
 const generationTailByPath = new Map<string, Promise<void>>()
 let pendingShellBytes = 0
@@ -1321,8 +1324,8 @@ export function recordShellEdit(input: RecordShellEditInput): Promise<void> {
 }
 
 async function waitForPendingGenerationWrites(): Promise<void> {
-  while (inFlightRecordGenTasks.size > 0) {
-    await Promise.all([...inFlightRecordGenTasks])
+  while (inFlightRecordGenTasks.size > 0 || shellFileOpTail) {
+    await Promise.all([...inFlightRecordGenTasks, shellFileOpTail])
   }
 }
 
@@ -1331,7 +1334,6 @@ export const waitForAdoptionRecordGenIdleForTest = waitForPendingGenerationWrite
 /** Join the existing bounded Electron quit cleanup without delaying individual writes. */
 export async function shutdownAdoptionTrackerAfterWrites(): Promise<void> {
   await waitForPendingGenerationWrites()
-  await settleDeferredAdoptionWrites()
   shutdownAdoptionTracker()
 }
 
@@ -1459,8 +1461,6 @@ async function doRecordGen(
       return
     }
 
-    const opening = prepareDeferredAdoptionIndex()
-    if (opening && !(await opening)) return
     const relPath = input.workspacePath
       ? relative(input.workspacePath, absPath).replace(/\\/g, "/")
       : absPath.replace(/\\/g, "/")
@@ -1969,16 +1969,19 @@ async function buildSupersededAdoptionWrite(
   console.log(
     `[AdoptionTracker] measure verdict=superseded reason=${reason} genEventId=${pending.event_id} generatedLines=${generatedLineCount} commitSha=${commitSha ?? "none"}`
   )
-  const details = buildLocalAdoptLineDetailsRow({
-    commitSha,
-    pending,
-    details: buildLocalGeneratedLineDetails(
-      getStoredGeneratedLineTexts(pending, generatedLineCount),
-      Array<LocalGeneratedLineStatus>(generatedLineCount).fill("superseded_by_agent")
-    ),
-    measuredAt,
-    relPath: localTraceRelPath
-  })
+  // Agent cleanup has no commit to attach line details to.
+  const details = commitSha
+    ? buildLocalAdoptLineDetailsRow({
+        commitSha,
+        pending,
+        details: buildLocalGeneratedLineDetails(
+          getStoredGeneratedLineTexts(pending, generatedLineCount),
+          Array<LocalGeneratedLineStatus>(generatedLineCount).fill("superseded_by_agent")
+        ),
+        measuredAt,
+        relPath: localTraceRelPath
+      })
+    : null
   return {
     genEventId: pending.event_id,
     outboxEvent: toOutboxEvent(event, measuredAt),
@@ -2076,7 +2079,11 @@ async function buildMeasurementsForFile(
     let committedLines: CommittedLineIndex | null = null
     let missingCurrentContent = false
     const supersededHashCounts = new Map<number, number>()
-    const localTraceRelPath = opts?.commitSha ? await resolveLocalTraceRelPath(absPath) : null
+    const localTraceRelPath = opts?.repoRoot
+      ? toRepoRelativePath(opts.repoRoot, absPath)
+      : opts?.commitSha
+        ? await resolveLocalTraceRelPath(absPath)
+        : null
     const writes: AdoptionMeasurementWrite[] = []
     const rollup: CommitFileRollup = {
       generatedLineCount: 0,
@@ -2467,15 +2474,24 @@ async function mapWithConcurrency<T>(
   fn: (item: T, index: number) => Promise<void>
 ): Promise<void> {
   let next = 0
+  let failed = false
   const workerCount = Math.min(Math.max(1, limit), items.length)
   const workers = Array.from({ length: workerCount }, async () => {
-    for (;;) {
+    while (!failed) {
       const idx = next++
       if (idx >= items.length) return
-      await fn(items[idx], idx)
+      try {
+        await fn(items[idx], idx)
+      } catch (error) {
+        failed = true
+        throw error
+      }
     }
   })
-  await Promise.all(workers)
+  const results = await Promise.allSettled(workers)
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason
+  }
 }
 
 /**
@@ -2495,7 +2511,7 @@ export async function captureStagedSnapshotsForCommit(
     let gitRoot = workingDir
     try {
       gitRoot = (
-        await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+        await execFileAsync(await backgroundGitExecutable(), ["rev-parse", "--show-toplevel"], {
           encoding: "utf-8",
           cwd: workingDir,
           timeout: 5000,
@@ -2508,7 +2524,7 @@ export async function captureStagedSnapshotsForCommit(
     }
 
     const raw = (
-      await execFileAsync("git", ["diff", "--cached", "--name-status", "-z"], {
+      await execFileAsync(await backgroundGitExecutable(), ["diff", "--cached", "--name-status", "-z"], {
         encoding: "utf-8",
         cwd: workingDir,
         timeout: 5000,
@@ -2568,7 +2584,7 @@ export async function captureStagedSnapshotsForCommit(
       }
       try {
         const stagedContent = (
-          await execFileAsync("git", ["show", `:${entry.relPath}`], {
+          await execFileAsync(await backgroundGitExecutable(), ["show", `:${entry.relPath}`], {
             encoding: "buffer",
             cwd: workingDir,
             timeout: 5000,
@@ -2639,15 +2655,41 @@ interface ResolvedCommitIdentity {
   jobId: string
 }
 
-async function gitIdentityOutput(cwd: string, args: string[], timeout = 5000): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, {
-    cwd,
-    encoding: "utf-8",
-    timeout,
-    maxBuffer: 1024 * 1024,
-    windowsHide: true
-  })
-  return stdout.trim()
+async function gitIdentityOutput(
+  cwd: string,
+  args: string[],
+  timeout = ADOPTION_GIT_TIMEOUT_MS
+): Promise<string> {
+  const startedAt = Date.now()
+  try {
+    const { stdout } = await execFileAsync(await backgroundGitExecutable(), args, {
+      cwd,
+      encoding: "utf-8",
+      timeout,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true
+    })
+    return stdout.trim()
+  } catch (error) {
+    if (timeout === ADOPTION_GIT_TIMEOUT_MS) {
+      const e = error as NodeJS.ErrnoException & {
+        killed?: boolean
+        signal?: string
+        stderr?: string
+      }
+      console.warn("[AdoptionTracker] commit Git check failed", {
+        cwd,
+        command: args.join(" "),
+        elapsedMs: Date.now() - startedAt,
+        timeoutMs: timeout,
+        code: e.code,
+        signal: e.signal,
+        killed: e.killed,
+        detail: e.stderr?.trim().slice(0, 256)
+      })
+    }
+    throw error
+  }
 }
 
 /**
@@ -2730,28 +2772,54 @@ export async function getCommitMeasurementStatus(
   gitCwd?: string
 ): Promise<CommitJobStatus | null> {
   if (!initialized) return null
+  // Hook metadata and rev-list already supply the canonical root and full SHA.
+  // Only the layout is needed here, for the cross-worktree eligibility check.
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commitSha)) {
+    const job = getCommitJob(commitJobKey(repoPath, commitSha))
+    if (job) return job.status
+    if (!layouts.has(rootKey(repoPath))) {
+      const fallback = gitCwd && !existsSync(repoPath) ? gitCwd : undefined
+      await readLayout(fallback ?? repoPath, fallback ? repoPath : undefined)
+    }
+    return null
+  }
   const identity = await resolveCommitIdentity([], commitSha, undefined, repoPath, gitCwd)
-  if (!identity) return null
-  return getCommitJob(identity.jobId)?.status ?? null
+  return identity ? (getCommitJob(identity.jobId)?.status ?? null) : null
 }
 
-async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnapshot[]> {
+/** A successful in-app publication already has a verified checkout root and object ID.
+ * Persist before any further Git I/O. The normal worker reads the immutable commit,
+ * including when pre-commit capture was slow, partial, or unavailable. */
+export function queuePublishedCommit(gitRoot: string, sha: string, commitTimeMs: number): boolean {
+  if (!initialized || !gitRoot || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha)) return false
+  const job = enqueueCommitJob({
+    jobId: commitJobKey(gitRoot, sha),
+    repoPath: resolvePath(gitRoot),
+    commitSha: sha,
+    commitTimeMs,
+    createdAt: Date.now()
+  })
+  if (!job) return false
+  if (job.status === "pending") void flushAdoptionCommitJobs()
+  return true
+}
+
+async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<CommitMeasurementSnapshot[]> {
   const raw = (
     await execFileAsync(
-      "git",
+      await backgroundGitExecutable(),
       ["diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", "-m", job.commit_sha],
       {
         cwd: job.repo_path,
         encoding: "utf-8",
-        timeout: 10_000,
+        timeout: ADOPTION_GIT_TIMEOUT_MS,
         maxBuffer: 8 * 1024 * 1024,
         windowsHide: true
       }
     )
   ).stdout
 
-  type CommitEntry = { absPath: string; relPath: string; deleted: boolean }
-  const entries: CommitEntry[] = []
+  const entries: CommitMeasurementSnapshot[] = []
   const seen = new Set<string>()
   const tokens = raw.split("\0").filter(Boolean)
   for (let i = 0; i < tokens.length; ) {
@@ -2769,27 +2837,10 @@ async function captureSnapshotsFromCommit(job: CommitJobRow): Promise<StagedSnap
     const absPath = resolvePath(job.repo_path, relPath)
     if (!isCodeFile(absPath) || seen.has(absPath)) continue
     seen.add(absPath)
-    entries.push({ absPath, relPath, deleted: status === "D" })
+    // Delay blob reads until we know this path has eligible generations.
+    entries.push({ absPath, stagedContent: status === "D" ? null : undefined })
   }
-
-  const snapshots: (StagedSnapshot | undefined)[] = new Array(entries.length)
-  await mapWithConcurrency(entries, GIT_SHOW_CONCURRENCY, async (entry, index) => {
-    if (entry.deleted) {
-      snapshots[index] = { absPath: entry.absPath, stagedContent: null }
-      return
-    }
-    const content = (
-      await execFileAsync("git", ["show", `${job.commit_sha}:${entry.relPath}`], {
-        cwd: job.repo_path,
-        encoding: "buffer",
-        timeout: 10_000,
-        maxBuffer: STAGED_BLOB_MAX_BYTES,
-        windowsHide: true
-      })
-    ).stdout
-    snapshots[index] = { absPath: entry.absPath, stagedContent: content }
-  })
-  return snapshots.filter((snapshot): snapshot is StagedSnapshot => snapshot !== undefined)
+  return entries
 }
 
 /**
@@ -3154,6 +3205,17 @@ async function runCommitJob(
           paths.has(info.absPath) && (maxCreated === undefined || info.createdAt <= maxCreated)
       )
       .map(([task]) => task)
+    // A hook can arrive after mv exits but before the original write is indexed.
+    // Share the existing 250 ms budget and retry path only for relevant moves.
+    for (const [task, operations] of pendingShellMoves) {
+      if (
+        operations().some(
+          ({ dest }) => dest && measurable.some((file) => isPathAtOrUnder(file.absPath, dest))
+        )
+      ) {
+        pending.push(task)
+      }
+    }
     if (pending.length) {
       let timer: NodeJS.Timeout | undefined
       try {
@@ -3180,10 +3242,9 @@ async function runCommitJob(
     }
     const cwd = gitCwd && !existsSync(job.repo_path) ? gitCwd : job.repo_path
     const root = rootKey(job.repo_path)
-    if (!layouts.has(root))
-      await readLayout(cwd, cwd !== job.repo_path ? job.repo_path : undefined).catch(
-        () => undefined
-      )
+    if (!layouts.has(root)) {
+      await readLayout(cwd, cwd !== job.repo_path ? job.repo_path : undefined)
+    }
     const layout = layouts.get(root)
     const transferPaths = findTransferPaths(
       layout,
@@ -3211,27 +3272,37 @@ async function runCommitJob(
       details: []
     }
     const budget: TransferBudget = { bytes: 8 * 1024 * 1024, gitMs: 2000 }
-    let matchedFiles = 0
-    const ancestry = new Map<string, boolean | null>()
-    for (const snapshot of measurable) {
+    // Resolve missing blobs before writing any measurements. A partial read must
+    // not consume generations or duplicate JSONL entries on the next attempt.
+    const minCreated = Date.now() - GEN_ATTRIBUTION_WINDOW_MS
+    await mapWithConcurrency(measurable, GIT_SHOW_CONCURRENCY, async (snapshot, index) => {
+      if (snapshot.stagedContent !== undefined) return
       const relPath = toRepoRelativePath(job.repo_path, snapshot.absPath)
-      let content = snapshot.stagedContent
-      if (
-        content === undefined &&
-        relPath &&
-        findPendingGensForFile(snapshot.absPath, Date.now() - GEN_ATTRIBUTION_WINDOW_MS, maxCreated)
-          .length
-      ) {
-        content = (
-          await execFileAsync("git", ["show", `${job.commit_sha}:${relPath}`], {
+      if (!relPath || !hasPendingGenForFile(snapshot.absPath, minCreated, through)) return
+      try {
+        const { stdout } = await execFileAsync(
+          await backgroundGitExecutable(),
+          ["show", `${job.commit_sha}:${relPath}`],
+          {
             cwd,
             encoding: "buffer",
-            timeout: 10000,
+            timeout: ADOPTION_GIT_TIMEOUT_MS,
             maxBuffer: STAGED_BLOB_MAX_BYTES,
             windowsHide: true
-          })
-        ).stdout
+          }
+        )
+        measurable[index] = { absPath: snapshot.absPath, stagedContent: stdout }
+      } catch (error) {
+        // A blob above the existing size cap cannot benefit from retries.
+        if ((error as NodeJS.ErrnoException).code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+          throw error
       }
+    })
+    const ancestry = new Map<string, boolean | null>()
+    let matchedFiles = 0
+    for (const snapshot of measurable) {
+      const relPath = toRepoRelativePath(job.repo_path, snapshot.absPath)
+      const content = snapshot.stagedContent
       const measurement: FileMeasurement =
         content === undefined
           ? { writes: [] }
@@ -3349,13 +3420,20 @@ export async function measureForCommit(
     console.warn("[AdoptionTracker] measureForCommit skipped — tracker not initialized")
     return false
   }
+  // A background retry may already have completed this measurement. The hook
+  // or scanner still needs to emit its commit event, even if Git is slow again.
+  if (
+    repoPath &&
+    commitSha &&
+    getCommitJob(commitJobKey(repoPath, commitSha))?.status === "completed"
+  ) {
+    return true
+  }
   const identity = await resolveCommitIdentity(snapshots, commitSha, commitTimeMs, repoPath, gitCwd)
   if (!identity) {
     console.warn("[AdoptionTracker] measureForCommit skipped — commit identity unavailable")
     return false
   }
-  const opening = prepareDeferredAdoptionIndex()
-  if (opening && !(await opening)) return false
   const job = enqueueCommitJob({
     jobId: identity.jobId,
     repoPath: identity.repoPath,
@@ -3396,19 +3474,34 @@ export function hasPendingGenerationsForCommit(
   // would re-process (and re-emit git.commit.created for) commits whose only
   // pending gens are newer than the commit and would be skipped anyway.
   const maxCreated = resolveMaxGenCreatedAt(commitTimeMs)
+  const hasGeneration = (absPath: string): boolean => {
+    for (const info of pendingGenerationPaths.values()) {
+      if (
+        info.absPath === absPath &&
+        info.createdAt >= minCreated &&
+        (maxCreated === undefined || info.createdAt <= maxCreated)
+      )
+        return true
+    }
+    return hasPendingGenForFile(absPath, minCreated, maxCreated)
+  }
   for (const snap of snapshots) {
     if (!isCodeFile(snap.absPath)) continue
     const absPath = resolvePath(snap.absPath)
-    if (
-      [...pendingGenerationPaths.values()].some(
-        (info) =>
-          info.absPath === absPath &&
-          info.createdAt >= minCreated &&
-          (maxCreated === undefined || info.createdAt <= maxCreated)
-      )
-    )
-      return true
-    if (findPendingGensForFile(snap.absPath, minCreated, maxCreated).length > 0) return true
+    if (hasGeneration(absPath)) return true
+    // Do not retire a snapshot during a move. Probe only the corresponding
+    // original file, never treat all files under a destination as generated.
+    for (const operations of pendingShellMoves.values()) {
+      for (const { paths, dest } of operations()) {
+        if (!dest || !isPathAtOrUnder(absPath, dest)) continue
+        for (const source of paths) {
+          const inside = join(dest, basename(source))
+          const base = isPathAtOrUnder(absPath, inside) ? inside : dest
+          if (paths.length > 1 && base === dest) continue
+          if (hasGeneration(join(source, relative(base, absPath)))) return true
+        }
+      }
+    }
   }
   if (repoPath && getWorktreeTransferPathsForCommit(snapshots, repoPath, commitTimeMs).size)
     return true
@@ -3438,15 +3531,11 @@ export function hasPendingGenerationsForCommit(
 //   • mv / git mv  → the generated code moved. Transfer the pending gen's
 //     file_path so commit-time attribution finds it at its new home.
 //
-// Only AGENT commands flow through LocalSandbox.execute → here; a human deleting
+// Only completed foreground/background agent commands arrive here. A human deleting
 // or moving a file in their own editor is intentionally NOT intercepted (that is
 // a genuine rejection/relocation and must keep its real outcome). Side-effect
 // only; never throws; acts only on exit code 0.
 // ─────────────────────────────────────────────────────────
-
-function pathHasGlobMeta(p: string): boolean {
-  return /[*?[\]{}]/.test(p)
-}
 
 /** True when `candidate` equals `base` or is nested under it. Both absolute,
  *  both produced by `resolvePath` so separators already agree per-platform.
@@ -3461,53 +3550,114 @@ export function isPathAtOrUnder(candidate: string, base: string): boolean {
  * so generations relocated/deleted before commit are not orphaned. Returns
  * immediately; work happens in a background microtask. Never throws.
  */
-export function recordShellFileOps(command: string, cwd: string, exitCode: number | null): void {
-  if (!initialized) return
-  if (exitCode !== 0 || !command) return
-  queueMicrotask(() => {
-    // A preceding Shell generation can still be diffing when rm/mv finishes.
-    // Resolve accepted generations first so the path operation can find them.
-    Promise.all([...inFlightRecordGenTasks])
-      .then(() => doRecordShellFileOps(command, cwd))
-      .catch((e) => {
-        console.warn("[AdoptionTracker] recordShellFileOps unexpected error:", e)
-      })
+export function recordShellFileOps(
+  command: string,
+  cwd: string,
+  exitCode: number | null,
+  syntax: CommandShellSyntax = "posix"
+): void {
+  if (!initialized || exitCode !== 0 || !command || !/\b(?:rm|mv)\b/i.test(command)) return
+  const through = Date.now()
+  const lifecycle = outboxLifecycleGeneration
+  // A generation or a prior mv can still be pending. Order only the bookkeeping,
+  // never the shell commands themselves, and do not consume later generations.
+  const previous = shellFileOpTail
+  let parsed: ShellFileOp[] | undefined
+  const operations = () => (parsed ??= extractShellFileOps(command, cwd || process.cwd(), syntax))
+  const task = Promise.resolve()
+    .then(async () => {
+      if (!initialized || lifecycle !== outboxLifecycleGeneration) return
+      const ops = operations()
+      if (previous) await previous
+      if (!ops.length || lifecycle !== outboxLifecycleGeneration) return
+      // Do not wait for slow diffs or Git checks in unrelated workspaces.
+      if (pendingGenerationPaths.size) {
+        const sources = new Set(ops.flatMap((op) => op.paths))
+        const writes: Promise<void>[] = []
+        for (const [write, { absPath, createdAt }] of pendingGenerationPaths) {
+          if (createdAt > through) continue
+          let current = absPath
+          while (!sources.has(current) && current !== dirname(current)) current = dirname(current)
+          if (sources.has(current)) writes.push(write)
+        }
+        await Promise.all(writes)
+      }
+      await doRecordShellFileOps(ops, through, lifecycle)
+    })
+    .catch((e) => {
+      console.warn("[AdoptionTracker] recordShellFileOps failed:", e)
+    })
+  shellFileOpTail = task
+  if (/\bmv\b/i.test(command)) pendingShellMoves.set(task, operations)
+  void task.then(() => {
+    pendingShellMoves.delete(task)
+    if (shellFileOpTail === task) shellFileOpTail = undefined
   })
 }
 
-async function doRecordShellFileOps(command: string, cwd: string): Promise<void> {
+// Permission errors and inaccessible volumes are not evidence of deletion.
+// lstat also protects a symlink that still exists but whose target disappeared.
+async function inspectShellPath(
+  file: string
+): Promise<"missing" | "directory" | "file" | "unknown"> {
   try {
-    const ops = extractShellFileOps(command)
-    if (ops.length === 0) return
-    const baseDir = cwd ? resolvePath(cwd) : process.cwd()
-    for (const op of ops) {
+    const info = await lstat(file)
+    return info.isDirectory() ? "directory" : "file"
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unknown"
+  }
+}
+
+async function doRecordShellFileOps(
+  ops: ShellFileOp[],
+  through: number,
+  lifecycle: number
+): Promise<void> {
+  const minCreated = through - GEN_ATTRIBUTION_WINDOW_MS
+  const removed = new Map<string, string>()
+  let inspected = 0
+  for (const op of ops) {
+    let destination: Awaited<ReturnType<typeof inspectShellPath>> | undefined
+    for (const source of new Set(op.paths)) {
+      // Keep large cleanup commands from monopolising the main process.
+      if (++inspected % 64 === 0) await new Promise<void>((resume) => setImmediate(resume))
+      if (!initialized || lifecycle !== outboxLifecycleGeneration) return
+      const pending = listPendingGenPaths(minCreated, { path: source, through })
+      if (!pending.length || (await inspectShellPath(source)) !== "missing") continue
       if (op.op === "rm") {
-        for (const raw of op.paths) {
-          if (!raw || pathHasGlobMeta(raw)) continue
-          const target = resolvePath(baseDir, raw)
-          // Only void when the path is actually gone. Guards `git rm --cached`
-          // (un-tracks but keeps the file), `rm`/`git rm`/`git mv` dry-runs
-          // (`-n`), and any flag we don't model — if it still exists it was not
-          // deleted, so the generation must not be voided.
-          if (existsSync(target)) continue
-          await voidPendingGensUnderPath(target)
-        }
-      } else if (op.op === "mv" && op.dest && !pathHasGlobMeta(op.dest)) {
-        const destAbs = resolvePath(baseDir, op.dest)
-        for (const raw of op.paths) {
-          if (!raw || pathHasGlobMeta(raw)) continue
-          const srcAbs = resolvePath(baseDir, raw)
-          // Only transfer when the move actually happened: source gone AND
-          // destination present. Guards `mv -n` no-clobber skips and `git mv -n`
-          // dry-runs (source untouched), and mangled/unresolved paths.
-          if (existsSync(srcAbs) || !existsSync(destAbs)) continue
-          transferPendingGensUnderPath(srcAbs, resolveMvFinalBase(srcAbs, destAbs))
+        for (const row of pending) removed.set(row.event_id, row.file_path)
+      } else if (op.dest) {
+        destination ??= await inspectShellPath(op.dest)
+        if (destination === "unknown" || destination === "missing") break
+        const child =
+          destination === "directory"
+            ? await inspectShellPath(join(op.dest, basename(source)))
+            : "missing"
+        if (child === "unknown") continue
+        // A file or a multi-source move into a directory must have left a child.
+        if (
+          destination === "directory" &&
+          child === "missing" &&
+          (op.paths.length > 1 || pending.some((row) => row.file_path === source))
+        )
+          continue
+        const finalBase = resolveMvFinalBase(source, op.dest, child !== "missing")
+        for (const { event_id, file_path } of pending) {
+          if (removed.has(event_id)) continue
+          if (++inspected % 64 === 0) await new Promise<void>((resume) => setImmediate(resume))
+          if (!initialized || lifecycle !== outboxLifecycleGeneration) return
+          const newPath = finalBase + file_path.slice(source.length)
+          updateGenFilePath(event_id, newPath)
+          console.log(
+            `[AdoptionTracker] agent mv transferred pending gen: eventId=${event_id} ${file_path} -> ${newPath}`
+          )
         }
       }
     }
-  } catch (e) {
-    console.warn("[AdoptionTracker] doRecordShellFileOps failed:", e)
   }
+  // One transaction and one durable index flush, even for a multi-file rm.
+  if (removed.size) await voidRemovedGenerations(removed, lifecycle)
 }
 
 /**
@@ -3515,80 +3665,47 @@ async function doRecordShellFileOps(command: string, cwd: string): Promise<void>
  * "rename SRC → DEST" from "move SRC into directory DEST". Runs post-`mv`, so
  * DEST exists; if DEST is a directory AND DEST/basename(SRC) now exists, SRC was
  * moved inside it; otherwise SRC was renamed to DEST. Best-effort.
- * Exported for unit testing.
+ * The tracker passes the result of its asynchronous child lookup.
  */
-export function resolveMvFinalBase(srcAbs: string, destAbs: string): string {
-  try {
-    if (existsSync(destAbs) && statSync(destAbs).isDirectory()) {
-      const inside = join(destAbs, basename(srcAbs))
-      if (existsSync(inside)) return inside
-    }
-  } catch {
-    // fall through to rename semantics
-  }
-  return destAbs
+export function resolveMvFinalBase(
+  srcAbs: string,
+  destAbs: string,
+  movedInside = existsSync(join(destAbs, basename(srcAbs)))
+): string {
+  return movedInside ? join(destAbs, basename(srcAbs)) : destAbs
 }
 
-/** Void every pending gen at or under `prefixAbs` (an agent-deleted file/dir). */
-async function voidPendingGensUnderPath(prefixAbs: string): Promise<void> {
-  const minCreated = Date.now() - GEN_ATTRIBUTION_WINDOW_MS
-  let pending: { event_id: string; file_path: string }[]
-  try {
-    pending = listPendingGenPaths(minCreated)
-  } catch {
-    return
-  }
+async function voidRemovedGenerations(
+  removed: Map<string, string>,
+  lifecycle: number
+): Promise<void> {
   const writes: AdoptionMeasurementWrite[] = []
   const measured: Array<{ eventId: string; filePath: string; generatedLineCount: number }> = []
-  for (const { event_id, file_path } of pending) {
-    if (!isPathAtOrUnder(file_path, prefixAbs)) continue
-    const row = getGenRowByEventId(event_id)
-    if (!row || row.measured) continue
-    const storedHashes = row.line_hashes ? unpackLineHashes(row.line_hashes) : null
-    const generatedLineCount = storedHashes ? storedHashes.length : 0
-    if (generatedLineCount > 0) {
-      writes.push(
-        await buildSupersededAdoptionWrite(
-          row,
-          generatedLineCount,
-          null,
-          "agent_rm",
-          "agent_file_op"
-        )
-      )
-    } else {
-      writes.push({ genEventId: event_id })
-    }
+  for (const [event_id, file_path] of removed) {
+    if (!initialized || lifecycle !== outboxLifecycleGeneration) return
+    const row = getGenerationForRemoval(event_id, file_path)
+    if (!row) continue
+    const generatedLineCount = (row.line_hashes?.byteLength ?? 0) / Uint32Array.BYTES_PER_ELEMENT
+    const write =
+      generatedLineCount > 0
+        ? await buildSupersededAdoptionWrite(
+            row,
+            generatedLineCount,
+            null,
+            "agent_rm",
+            "agent_file_op"
+          )
+        : { genEventId: event_id }
+    writes.push({ ...write, removedFilePath: file_path })
     measured.push({ eventId: event_id, filePath: file_path, generatedLineCount })
   }
-  if (writes.length === 0) return
+  if (!writes.length || !initialized || lifecycle !== outboxLifecycleGeneration) return
   const result = commitAdoptionMeasurements(writes)
   if (!result.success) throw new Error("failed to persist agent rm adoption measurements")
   if (result.enqueuedCount > 0) scheduleOutboxDrain()
   for (const item of measured) {
     console.log(
       `[AdoptionTracker] agent rm voided pending gen: eventId=${item.eventId} file=${item.filePath} generatedLines=${item.generatedLineCount}`
-    )
-  }
-}
-
-/** Transfer pending gens at or under `srcAbs` to `finalBase` (an agent mv). */
-function transferPendingGensUnderPath(srcAbs: string, finalBase: string): void {
-  if (srcAbs === finalBase) return
-  const minCreated = Date.now() - GEN_ATTRIBUTION_WINDOW_MS
-  let pending: { event_id: string; file_path: string }[]
-  try {
-    pending = listPendingGenPaths(minCreated)
-  } catch {
-    return
-  }
-  for (const { event_id, file_path } of pending) {
-    if (!isPathAtOrUnder(file_path, srcAbs)) continue
-    // Suffix is "" for an exact-file move, "/sub/x.ts" for a dir move.
-    const newPath = finalBase + file_path.slice(srcAbs.length)
-    updateGenFilePath(event_id, newPath)
-    console.log(
-      `[AdoptionTracker] agent mv transferred pending gen: eventId=${event_id} ${file_path} -> ${newPath}`
     )
   }
 }
@@ -3756,7 +3873,7 @@ export async function readLocalCommitAdoptionLines(
       let gitRoot: string
       try {
         gitRoot = (
-          await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+          await execFileAsync(await backgroundGitExecutable(), ["rev-parse", "--show-toplevel"], {
             encoding: "utf-8",
             cwd: dirname(absPath),
             timeout: 5000,
@@ -3772,7 +3889,7 @@ export async function readLocalCommitAdoptionLines(
       let blob: Buffer
       try {
         blob = (
-          await execFileAsync("git", ["show", `${sha}:${relPath}`], {
+          await execFileAsync(await backgroundGitExecutable(), ["show", `${sha}:${relPath}`], {
             encoding: "buffer",
             cwd: gitRoot,
             timeout: 5000,
@@ -3937,13 +4054,12 @@ async function drainAdoptionEventOutbox(generation: number, signal: AbortSignal)
         throw new Error("outbox payload identity does not match its immutable key")
       }
       const props = event.properties
-      const revisedSha =
-        props?.ownershipRevision &&
-        event.eventName === "code_adopt" &&
-        typeof props.commitSha === "string"
+      // A slow initial measurement can finish after all push marking attempts.
+      const adoptionSha =
+        event.eventName === "code_adopt" && typeof props?.commitSha === "string"
           ? props.commitSha
           : undefined
-      if (revisedSha) Object.assign(props!, getAdoptionPush(revisedSha))
+      if (props && adoptionSha) Object.assign(props, getAdoptionPush(adoptionSha))
       const reporter = getEventReporter()
       const result = await reportOutboxEventWithDeadline(reporter, event, signal, () => {
         reporterInvoked = true
@@ -3960,7 +4076,7 @@ async function drainAdoptionEventOutbox(generation: number, signal: AbortSignal)
           }
         : result
       if (reportResult.ok) {
-        if (revisedSha && getAdoptionPush(revisedSha)?.pushOperationId !== props?.pushOperationId)
+        if (adoptionSha && getAdoptionPush(adoptionSha)?.pushOperationId !== props?.pushOperationId)
           markOutboxDeferred(row.event_id, "push confirmed during adoption upload", Date.now())
         else markOutboxDelivered(row.event_id)
       } else {
@@ -4115,11 +4231,11 @@ async function sweep(): Promise<void> {
 // Lifecycle
 // ─────────────────────────────────────────────────────────
 
-export async function initializeAdoptionTracker(deferMissingIndex = false): Promise<boolean> {
+export async function initializeAdoptionTracker(): Promise<boolean> {
   if (initialized) return true
   try {
     getAdoptionDir() // ensure dir exists
-    if (!(await initializeAdoptionIndex(deferMissingIndex))) {
+    if (!(await initializeAdoptionIndex())) {
       console.warn("[AdoptionTracker] index unavailable — tracker disabled")
       return false
     }
@@ -4172,6 +4288,8 @@ export async function initializeAdoptionTracker(deferMissingIndex = false): Prom
 
 export function shutdownAdoptionTracker(): void {
   layouts.clear()
+  pendingShellMoves.clear()
+  shellFileOpTail = undefined
   initialized = false
   outboxLifecycleGeneration += 1
   outboxLifecycleController.abort()

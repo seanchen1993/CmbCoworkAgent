@@ -1,6 +1,27 @@
-import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
+import {
+  attachmentArchiveHistory,
+  createChatImageMiddleware,
+  estimateChatImageTokens,
+  textOnlyHistory,
+  providerAttachmentHistory,
+  isDesktopChatImageScope,
+  type ChatImageMessageScope,
+  type ChatImageBudgetOptions,
+  type ChatImageRequestContext
+} from "./chat-image-middleware"
+import { attachmentRequestImageMode } from "./chat-image-plan"
+import type { ImageInputLimits } from "../../shared/chat-image-budget"
+import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
+import {
+  LAILAS_INPUT_ERROR_RETURN_CODE,
+  parseLailasErrorDetail,
+  readLailasFailure
+} from "../models/lailas-error"
+import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
+import type { DesignHttpObservation } from "../services/design/context-meter"
+import { projectCanvasHistory } from "../services/design/canvas/history-projection"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
 import { createBotDispatchFeedbackMiddleware } from "./bot-dispatch-feedback"
 import type { BotDispatchFeedback } from "../../shared/bots/turn-feedback"
@@ -55,27 +76,36 @@ import {
   getSkillEvolutionTurnThreshold as getStoredSkillEvolutionTurnThreshold,
   DEFAULT_MAX_TOKENS,
   DEFAULT_MAX_OUTPUT_TOKENS,
-  DEFAULT_TEMPERATURE,
-  DEFAULT_TOP_P,
-  DEFAULT_TOP_K,
   DEFAULT_THINKING_EFFORT,
   getEnabledPluginSkillSourceMetadata,
   getEnabledPluginSkillMiddlewareSources,
   getPlugins,
   getDisabledSkillDirs,
-  getGlobalRoutingMode
+  getGlobalRoutingMode,
+  getStoredModelRetrySettings
 } from "../storage"
+import {
+  MODEL_RETRY_DEFAULT_COUNT,
+  MODEL_RETRY_EXPONENTIAL_COUNT,
+  MODEL_RETRY_FIXED_DELAY_MS,
+  MODEL_RETRY_SDK_TIMEOUT_MS,
+  MODEL_ATTEMPT_TIMEOUT_MS,
+  MODEL_RETRY_UNLIMITED,
+  type ModelRetryInfo
+} from "../../shared/model-retry-settings"
 import { getAvailableModelConfigOrDefault, getModelConfigByRef } from "../models/registry"
 import { samplingFields, topKModelKwargs } from "../models/sampling-params"
 import { getIdleModelServiceHoursRejection, getModelClientOptions } from "../models/connection"
 import type { IdleModelEnvironment, ModelTransport } from "../../shared/model-catalog"
 import {
   createCmbSummarizationMiddleware,
-  isCmbContextOverflow,
-  isGatewayContextOverflow
+  isGatewayContextOverflow,
+  isCmbContextOverflow
 } from "./context-summarization-middleware"
 import {
   createTurnCompletionGateMiddleware,
+  openNestedCompletionRun,
+  NESTED_COMPLETION_RUN,
   type TurnFinalDeliveryCheck,
   type TurnCompletionRecoveryCallback
 } from "./turn-completion-integrity"
@@ -94,7 +124,7 @@ import { createCompactionDiagnosticSink } from "../services/context-compaction-d
 import { runWithTrustedToolFilePreviewContext } from "../services/trusted-tool-file-preview"
 
 import { ChatOpenAI, ChatOpenAICompletions } from "@langchain/openai"
-import { createRequire } from "node:module"
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import {
   DynamicStructuredTool,
   ToolInputParsingException,
@@ -443,6 +473,9 @@ import {
 } from "./action-stationarity"
 import { createLspTool } from "./tools/lsp-tool"
 import { createInAppBrowserAgentTools } from "./tools/in-app-browser-tools"
+import { createDesignCapabilityTools, DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
+import type { DesignCapabilityCaller } from "../services/design/capabilities/grant-store"
+import type { DesignCapabilityService } from "../services/design/capabilities/service"
 import { detectJavaProject } from "../lsp"
 import {
   buildAgentsPromptLoadStatusItems,
@@ -505,7 +538,15 @@ import {
   type WorkerValuesSnapshotContext
 } from "./coordinator-worker-stream"
 import { createSubagentSkillAttribution } from "./turn-attribution"
-import { buildOrderedChain, isRetryableApiError, isRetryableStatus } from "./failover"
+import {
+  buildOrderedChain,
+  getMaodouQuotaStatus,
+  getStatusInfo,
+  MODEL_FETCH_RETRIES_EXHAUSTED,
+  isRetryableApiError,
+  isResumableStreamFailure,
+  isRetryableStatus
+} from "./failover"
 import { resolveModel } from "../routing"
 import { patchRuntimeReadFileTool, resolveReadFileTraceContext } from "./read-file-tool"
 import { createWorkflowTool, formatActiveWorkflowError } from "./workflow/tool"
@@ -710,6 +751,7 @@ const SHARED_TOOL_NAMES = new Set([
   "search_tool",
   "inspect_tool",
   "view_image",
+  ...DESIGN_CAPABILITY_TOOL_NAMES,
   // Different files can progress independently, including while awaiting approval.
   "write_file",
   "edit_file"
@@ -1422,18 +1464,12 @@ export function isRetryableMcpTransportError(error: unknown): boolean {
   const status =
     typeof record?.status === "number"
       ? record.status
-      : typeof record?.statusCode === "number" ? record.statusCode : undefined
+      : typeof record?.statusCode === "number"
+        ? record.statusCode
+        : error instanceof StreamableHTTPError
+          ? error.code
+          : undefined
   if (status === 502 || status === 503 || status === 504) return true
-  if (status === undefined && error instanceof Error &&
-      (record?.code === 502 || record?.code === 503 || record?.code === 504)) {
-    // Resolve the same CommonJS SDK instance as the MCP adapter.
-    const sdk = typeof require === "function"
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      ? require("@modelcontextprotocol/sdk/client/streamableHttp.js")
-      : createRequire(import.meta.url)("@modelcontextprotocol/sdk/client/streamableHttp.js")
-    const { StreamableHTTPError } = sdk as typeof import("@modelcontextprotocol/sdk/client/streamableHttp.js")
-    if (error instanceof StreamableHTTPError) return true
-  }
 
   const message = error instanceof Error ? error.message : ""
   return (
@@ -2307,6 +2343,17 @@ export function wrapTaskToolWithOwnerMetadata(
       const invocationOwner = taskInvocationOwnerId(config)
       const ownerId = invocationOwner.explicit
       const shellTaskOwnerId = randomUUID()
+      const taskInput = (config.toolCall?.args ?? input) as Record<string, unknown>
+      if (ownerId) {
+        soloTaskTraceManager?.startTask({
+          ownerId,
+          description:
+            typeof taskInput.description === "string" ? taskInput.description : undefined,
+          subagentType:
+            typeof taskInput.subagent_type === "string" ? taskInput.subagent_type : undefined
+        })
+      }
+      const completionRun = openNestedCompletionRun()
       const patchedConfig = {
         ...config,
         // Only a real tool-call id may be exposed as renderer attribution.
@@ -2323,21 +2370,12 @@ export function wrapTaskToolWithOwnerMetadata(
           : {}),
         configurable: {
           ...(config?.configurable ?? {}),
+          [NESTED_COMPLETION_RUN]: completionRun.token,
           [SHELL_TASK_OWNER_CONFIG_KEY]: { id: shellTaskOwnerId },
           [ACTION_STATIONARITY_OWNER_CONFIG_KEY]: invocationOwner.stationarity,
           [SUBAGENT_SUMMARIZATION_OWNER_CONFIG_KEY]: invocationOwner.stationarity,
           ...(ownerId ? { [SUBAGENT_OWNER_METADATA_KEY]: ownerId } : {})
         }
-      }
-      const taskInput = (config.toolCall?.args ?? input) as Record<string, unknown>
-      if (ownerId) {
-        soloTaskTraceManager?.startTask({
-          ownerId,
-          description:
-            typeof taskInput.description === "string" ? taskInput.description : undefined,
-          subagentType:
-            typeof taskInput.subagent_type === "string" ? taskInput.subagent_type : undefined
-        })
       }
       try {
         // Pass the ToolCall as input so the original re-derives config.toolCall.id
@@ -2371,6 +2409,8 @@ export function wrapTaskToolWithOwnerMetadata(
           )
         }
         throw error
+      } finally {
+        completionRun.close()
       }
     }
   })
@@ -2550,6 +2590,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     summarizationMaxOutputTokens,
     summarizationOverflowMaxOutputTokens,
     onCompactionDiagnostic,
+    canvasContext,
     tools = [],
     systemPrompt,
     middleware: customMiddleware = [],
@@ -2632,6 +2673,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     openingReplyReminder = false,
     onBotDispatchFeedback,
     chatImageMessageScope,
+    chatImageBudget,
     turnCompletionTodoGateEnabled = true,
     outputStyle,
     toolStrategy = "standard",
@@ -2645,6 +2687,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onTurnCompletionRecovery?: TurnCompletionRecoveryCallback
     checkFinalDelivery?: TurnFinalDeliveryCheck
     chatImageMessageScope?: ChatImageMessageScope
+    chatImageBudget?: ChatImageBudgetOptions
     onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
     openingReplyReminder?: boolean
     botResultReport?: boolean
@@ -2759,7 +2802,17 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     })
   }
   const mainSummarizationOptions = {
+    ...(threadId && { projectSummaryHistory: (messages: BaseMessage[]) =>
+      textOnlyHistory(threadId, providerAttachmentHistory(threadId, messages, chatImageBudget)),
+      projectArchiveHistory: (messages: BaseMessage[]) =>
+        attachmentArchiveHistory(threadId, messages, chatImageBudget?.botHistory?.projections,
+          chatImageMessageScope && !isDesktopChatImageScope(chatImageMessageScope) ? chatImageMessageScope.messageId : undefined) }),
     chatImageMessageScope,
+    ...(threadId && {
+      getImageTokenEstimates: (messages: BaseMessage[], context?: ChatImageRequestContext) =>
+        estimateChatImageTokens(threadId, messages, chatImageMessageScope, chatImageBudget, context)
+    }),
+    ...(canvasContext && { projectMessages: projectCanvasHistory, projectedImageTokens: canvasContext.imageTokens }),
     ...summarizationBaseOptions,
     model: configureContextCompactionModel(summarizationModel, onContextCompaction),
     ...(summarizationOverflowModel && {
@@ -3188,6 +3241,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     createFsMiddleware(),
     ...(threadId ? [createTaskMmdMiddleware({ threadId, scope: "subagent" })] : []),
     createSkillHookContextMiddleware(filesystemBackend),
+    createTurnCompletionGateMiddleware({ todoGateEnabled: false }),
     subagentToolConcurrencyMiddleware,
     ...(toolHookMiddleware ? [toolHookMiddleware] : []),
     toolErrorMiddleware,
@@ -3500,7 +3554,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       ),
       ...(onBotDispatchFeedback ? [createBotDispatchFeedbackMiddleware(onBotDispatchFeedback)] : []),
       createCmbSummarizationMiddleware(mainSummarizationOptions),
-      ...(threadId ? [createChatImageMiddleware(threadId, chatImageMessageScope)] : []),
+      ...(threadId ? [createChatImageMiddleware(threadId, chatImageMessageScope, chatImageBudget)] : []),
       anthropicPromptCachingMiddleware({ unsupportedModelBehavior: "ignore" }),
       // Recover from malformed/truncated tool-call JSON (deepseek et al.): promote
       // invalid_tool_calls into normalized tool_calls (the guard middleware above
@@ -3701,7 +3755,7 @@ export function getSystemPrompt(
     : `${workspacePath}/src/index.ts`
 
   const shellGuidance = isBashLike
-    ? "- Use Unix/bash commands for shell operations (ls, cat, grep, etc.)"
+    ? BASH_NULL_GUIDANCE
     : isPowerShell
       ? `- **CRITICAL: Commands run in PowerShell (not bash).** You MUST use PowerShell syntax:
   - Chain commands: use \`; \` instead of \`&&\` (PowerShell 5.1 does NOT support \`&&\`)
@@ -4340,12 +4394,9 @@ export async function retireThreadCheckpointers(threadId: string): Promise<void>
 // Single source of truth for same-model retry logic. SDK-level retry is
 // disabled (maxRetries: 0) so this is the only layer that retries.
 
-const DEFAULT_RETRY_MAX_ATTEMPTS = 6 // 1 initial + 5 retries (used when caller does not specify)
-const RETRY_BASE_DELAY_MS = 1000 // exponential: 1s, 2s, 4s, 8s
-/** Per-attempt timeout — guards against half-open / stalled connections
- *  (cases where TCP stays up but no bytes flow). Each attempt gets its own
- *  AbortController so a timeout on attempt N doesn't poison attempt N+1. */
-const PER_ATTEMPT_TIMEOUT_MS = 60_000
+const DEFAULT_RETRY_MAX_ATTEMPTS = MODEL_RETRY_DEFAULT_COUNT + 1
+const RETRY_BASE_DELAY_MS = 1000
+const MANAGED_MODEL_RETRY_MINUTES = 60
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -4363,39 +4414,25 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 function computeBackoffDelay(attempt: number): number {
-  // attempt is 1-based (1 = before first retry). 1s,2s,4s,8s with jitter 1x-2x.
+  if (attempt > MODEL_RETRY_EXPONENTIAL_COUNT) return MODEL_RETRY_FIXED_DELAY_MS
+  // attempt is 1-based (1 = before first retry).
   const base = RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1)
   return Math.round(base * (1 + Math.random()))
 }
 
-/** Info emitted to the UI before each retry wait. */
-export interface ModelRetryInfo {
-  /** 1-based attempt counter about to be retried (1 = first retry). */
-  attempt: number
-  /** Maximum number of retries that can occur. */
-  maxRetries: number
-  /** Human-readable reason (HTTP status or network error message). */
-  reason: string
-  /** Wait duration before the next attempt, in ms. */
-  delayMs: number
-}
+export type { FetchErrorInfo } from "../models/model-fetch-error"
 
-/** Raw error response captured at the fetch layer, before the SDK parses it. */
-export interface FetchErrorInfo {
-  /** HTTP status of the failing response (485, 432, …). */
-  status: number
-  /** Upstream request id (x-request-id), when present. */
-  requestId?: string
-  /** Raw response body text — the only schema-independent source of the real
-   *  reason. Surfaced even when the SDK drops a non-OpenAI error envelope. */
-  rawBody?: string
-}
-
-/** Hooks invoked by the retrying fetch wrapper so the UI can display/clear status. */
+/** Request retry context and progress callbacks shared by the turn's models. */
 export interface ModelRetryHooks {
+  /** A managed turn can outlive the run when the user stops automatic progression. */
+  isManagedSession?: () => boolean
   onRetry?: (info: ModelRetryInfo) => void
+  onHttpAttempt?: (observation: DesignHttpObservation) => void
   /** Called when a retry attempt succeeds (fetch returns a non-retryable response).
    *  The UI should clear the retry indicator immediately on this callback. */
+  /** Called just before the retry request is sent. */
+  onRetryStart?: (info: ModelRetryInfo) => void
+  /** Called when the retry sequence ends. */
   onRetrySuccess?: () => void
   /** Called when a non-retryable error HTTP response (>= 400) is about to be
    *  handed back to the SDK. Carries the raw body so the upper layer can show
@@ -4403,19 +4440,25 @@ export interface ModelRetryHooks {
   onFetchError?: (info: FetchErrorInfo) => void
 }
 
-/** LAILAS embeds the provider error as JSON text after a human-readable prefix. */
+// A parent, worker and compaction request may share the same UI hooks. Keep the
+// latest notice visible until its request ends, then restore any other active one.
+const visibleModelRetries = new WeakMap<ModelRetryHooks, Set<ModelRetryInfo>>()
+
+function publishModelRetry(hooks: ModelRetryHooks, info: ModelRetryInfo): void {
+  if (info.phase === "requesting") hooks.onRetryStart?.(info)
+  else hooks.onRetry?.(info)
+}
+
 function normalizeLailasInputOverflow(response: Response, rawBody: string): Response {
   try {
     const envelope = JSON.parse(rawBody)
     if (
-      envelope?.returnCode !== "LAILAS1485" ||
+      envelope?.returnCode !== LAILAS_INPUT_ERROR_RETURN_CODE ||
       envelope.error != null ||
       typeof envelope.errorMsg !== "string"
     ) return response
 
-    const start = envelope.errorMsg.indexOf("{")
-    if (start < 0) return response
-    const error = JSON.parse(envelope.errorMsg.slice(start))?.error
+    const error = parseLailasErrorDetail(envelope.errorMsg)?.error
     if (
       error?.code !== 400 ||
       error.param !== "input_tokens" ||
@@ -4438,82 +4481,261 @@ function normalizeLailasInputOverflow(response: Response, rawBody: string): Resp
   }
 }
 
+async function readModelErrorBody(response: Response): Promise<string | undefined> {
+  try {
+    return await response.clone().text()
+  } catch {
+    // Leave the original response available to the SDK.
+    return undefined
+  }
+}
+
 /**
  * Build a retrying fetch wrapper. Retries on:
  *   - Network errors thrown by fetch
  *   - HTTP errors allowed by the shared isRetryableStatus policy
+ *   - Explicit HTTP status overrides, subject to the gateway's error classification
+ *   - HTTP 485 with the gateway's LAILGW0429 rate-limit returnCode
  *   - Per-attempt timeout (half-open / stalled connection guard)
  * Does NOT retry on:
  *   - Parent signal abort (user cancelled) — propagated immediately
  *   - 2xx (including streaming 200 — returned immediately)
- *   - Non-retryable 4xx (400/401/403/404/...) — bubbled up to failover layer
+ *   - Non-retryable HTTP errors — bubbled up to failover layer
  *
  * Each attempt creates its own AbortController so a timeout on one attempt
  * does not poison the next one (avoids the "stuck signal" pitfall that
  * happens when SDK-level timeout aborts the shared signal).
  */
+interface FrozenDeliveryObserver {
+  previouslyConfirmed?: boolean
+  mode?: ReturnType<typeof attachmentRequestImageMode>
+  attempt?: () => void
+  confirmed?: () => void
+  rejected?: (status: number) => void
+}
+
 export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
-  capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void },
+  capture?: { threadId?: string; allowImages?: boolean; imageInputLimits?: ImageInputLimits
+    validateImageAccess?: () => void; purpose?: string; delivery?: FrozenDeliveryObserver },
   beforeAttempt?: () => Response | undefined
 ): typeof fetch {
-  const totalAttempts = Math.max(1, maxAttempts)
-  const maxRetries = totalAttempts - 1
+  let deliveryConfirmed = capture?.delivery?.previouslyConfirmed === true
+  let deliveryInFlight = false
   return async (input, init) => {
-    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true)
-    if (imageRequest?.rejection) return imageRequest.rejection
-    const validateAccess = imageRequest ? capture?.validateImageAccess : undefined
-    const parentSignal = (init?.signal ?? undefined) as AbortSignal | undefined
-    let lastError: unknown = undefined
+    const delivery = deliveryConfirmed ? undefined : capture?.delivery
+    if (delivery && deliveryInFlight)
+      throw new Error("先前的附件投递结果待核对，请检查原提交")
+    const body = typeof init?.body === "string" ? init.body : undefined
+    const observe = (observation: Omit<DesignHttpObservation, "body" | "purpose">) => {
+      try { hooks?.onHttpAttempt?.({ body, purpose: capture?.purpose, ...observation }) }
+      catch { /* Diagnostic hooks must never interfere with the request. */ }
+    }
+    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true, capture?.imageInputLimits)
+    if (imageRequest?.rejection) {
+      observe({ attempt: 0, status: 400, elapsedMs: 0, code: "image_request" })
+      return imageRequest.rejection
+    }
+    const validateAccess = imageRequest || capture?.delivery ? capture?.validateImageAccess : undefined
+    const parentSignal = init?.signal === undefined && input instanceof Request
+      ? input.signal
+      : init?.signal ?? undefined
+    const settings = getStoredModelRetrySettings()
+    const retryCount = (count: number | null | undefined): number | undefined =>
+      count === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null ? undefined : count ?? undefined
+    const defaultMaxRetries = retryCount(settings.maxRetries) ?? Math.max(0, maxAttempts - 1)
+    const retryPolicy = (status?: number) => {
+      // A frozen attachment has its own receipt and retry identity. Never send
+      // it twice while the first delivery is unresolved, even in managed mode.
+      if (delivery) return { managed: false, maxRetries: 0, timeoutMinutes: null, override: false }
+      if (hooks?.isManagedSession?.()) {
+        return {
+          managed: true,
+          maxRetries: MODEL_RETRY_UNLIMITED,
+          timeoutMinutes: MANAGED_MODEL_RETRY_MINUTES,
+          override: false
+        }
+      }
+      const rule = status === undefined ? undefined : settings.statusOverrides[status]
+      const limit = typeof rule === "object" ? MODEL_RETRY_UNLIMITED : retryCount(rule)
+      return {
+        managed: false,
+        maxRetries: limit ?? defaultMaxRetries,
+        timeoutMinutes:
+          typeof rule === "object" ? rule.timeoutMinutes : settings.unlimitedTimeoutMinutes,
+        override: limit !== undefined
+      }
+    }
+    let pendingRetry: ModelRetryInfo | undefined
+    let firstRetryAt: number | undefined
+    let deadlineAt: number | undefined
+    let activeTimeoutMinutes: number | undefined
+    let lastHttpFailure: { status: number; requestId?: string } | undefined
+
+    const showRetry = (info: ModelRetryInfo): void => {
+      if (hooks) {
+        const active = visibleModelRetries.get(hooks) ?? new Set<ModelRetryInfo>()
+        if (pendingRetry) active.delete(pendingRetry)
+        active.add(info)
+        visibleModelRetries.set(hooks, active)
+      }
+      pendingRetry = info
+      if (hooks) publishModelRetry(hooks, info)
+    }
+    const clearRetry = (): void => {
+      if (!hooks || !pendingRetry) return
+      const active = visibleModelRetries.get(hooks)
+      if (!active) return
+      const wasVisible = Array.from(active).at(-1) === pendingRetry
+      active.delete(pendingRetry)
+      pendingRetry = undefined
+      if (!wasVisible) return
+      const previous = Array.from(active).at(-1)
+      if (previous) publishModelRetry(hooks, previous)
+      else {
+        visibleModelRetries.delete(hooks)
+        hooks.onRetrySuccess?.()
+      }
+    }
+    const captureError = (response: Response, detail: FetchErrorInfo): Response => {
+      hooks?.onFetchError?.(detail)
+      return recordModelFetchError(response, detail)
+    }
+    const retryTimeExpired = (): boolean => deadlineAt !== undefined && Date.now() >= deadlineAt
+    const retryTimeoutResponse = (): Response => {
+      clearRetry()
+      const status = lastHttpFailure?.status ?? 504
+      const requestId = lastHttpFailure?.requestId
+      const rawBody = JSON.stringify({
+        error: {
+          code: "model_retry_time_limit_exceeded",
+          message: `模型重试已达到最长时限（${activeTimeoutMinutes} 分钟）。`
+        }
+      })
+      return captureError(new Response(rawBody, {
+        status,
+        headers: { "content-type": "application/json", ...(requestId && { "x-request-id": requestId }) }
+      }), { status, requestId, rawBody })
+    }
+
+    const setRetryDeadline = (policy: ReturnType<typeof retryPolicy>): void => {
+      const { maxRetries, timeoutMinutes } = policy
+      if (
+        firstRetryAt !== undefined &&
+        maxRetries === MODEL_RETRY_UNLIMITED &&
+        timeoutMinutes !== null
+      ) {
+        activeTimeoutMinutes = timeoutMinutes
+        deadlineAt = firstRetryAt + timeoutMinutes * 60_000
+      } else {
+        activeTimeoutMinutes = undefined
+        deadlineAt = undefined
+      }
+    }
+    const waitBeforeRetry = async (
+      attempt: number,
+      policy: ReturnType<typeof retryPolicy>,
+      reason: string,
+      httpFailure?: typeof lastHttpFailure
+    ): Promise<boolean> => {
+      const now = Date.now()
+      firstRetryAt ??= now
+      const { maxRetries } = policy
+      setRetryDeadline(policy)
+      lastHttpFailure = httpFailure
+      const retryAt = now + computeBackoffDelay(attempt)
+      const delayMs = Math.max(0, Math.min(retryAt, deadlineAt ?? retryAt) - now)
+      console.warn(`[Runtime] fetch ${reason}, retry ${attempt}/${maxRetries} after ${delayMs}ms`)
+      if (delayMs === 0) return true
+      showRetry({ attempt, maxRetries, reason, delayMs, phase: "waiting", retryAt, deadlineAt })
+      await sleep(delayMs, parentSignal)
+      // Stopping managed mode keeps the chat alive. Check its own limit before sending again.
+      if (!policy.managed) return true
+      const current = retryPolicy(httpFailure?.status)
+      if (current.managed) return true
+      setRetryDeadline(current)
+      if (pendingRetry) Object.assign(pendingRetry, { maxRetries: current.maxRetries, deadlineAt })
+      return current.maxRetries === MODEL_RETRY_UNLIMITED || attempt <= current.maxRetries
+    }
 
     // Capture the raw error body before the SDK consumes it. The OpenAI SDK only
     // preserves a body that matches the `{error:{…}}` envelope, so for custom
     // gateway codes (480/485/…) or non-OpenAI bodies this clone is the only place
     // the real reason survives. Called both for non-retryable statuses and when
-    // the retry budget is exhausted on a retryable status (432/433/429/5xx).
-    const prepareErrorResponse = async (res: Response, upstreamImage = Boolean(imageRequest)): Promise<Response> => {
-      if (res.status !== 485 && !hooks?.onFetchError && !upstreamImage) return res
-      let rawBody: string | undefined
-      try {
-        rawBody = await res.clone().text()
-      } catch {
-        // The SDK can still consume the original response on the ordinary text path.
-      }
+    // the retry budget is exhausted.
+    const prepareErrorResponse = async (
+      res: Response,
+      capturedBody?: Promise<string | undefined>,
+      upstreamImage = Boolean(imageRequest)
+    ): Promise<Response> => {
+      parentSignal?.throwIfAborted()
+      const rawBody = await (capturedBody ?? readModelErrorBody(res))
+      parentSignal?.throwIfAborted()
+      const failure = { status: res.status, responseBody: rawBody }
+      const overflow = isCmbContextOverflow(failure)
+      const limit = overflow ? contextWindowFromError(rawBody) : undefined
+      const overflowMessage = "当前任务上下文超过最大限度" + (limit ? ` (maximum context length is ${limit} tokens)` : "")
       if (upstreamImage || (rawBody && /data:image\//i.test(rawBody))) {
         // Some gateways echo the bare encoded pixels without a data URL prefix.
         // Keep the recovery signal and numeric limit, never the upstream error text.
-        const failure = { status: res.status, responseBody: rawBody }
-        const overflow = isCmbContextOverflow(failure)
-        const limit = overflow ? contextWindowFromError(rawBody) : undefined
+        const quotaStatus = getMaodouQuotaStatus(failure, { status: res.status, rawBody })
         const message = overflow
-          ? "当前任务上下文超过最大限度" + (limit ? ` (maximum context length is ${limit} tokens)` : "")
-          : "图片请求失败（HTTP " + res.status + "）"
-        const code = overflow ? "context_length_exceeded" : MODEL_IMAGE_REQUEST_FAILED_CODE
+          ? overflowMessage
+          : getStatusInfo(quotaStatus)?.label ?? `图片请求失败（HTTP ${res.status}）`
+        const code = overflow
+          ? "context_length_exceeded"
+          : quotaStatus ? `XCDZB${quotaStatus}` : MODEL_IMAGE_REQUEST_FAILED_CODE
         const safeBody = JSON.stringify({ error: { code, message } })
-        hooks?.onFetchError?.({ status: res.status, rawBody: safeBody })
-        return new Response(safeBody, {
+        return captureError(new Response(safeBody, {
           status: res.status,
           headers: { "content-type": "application/json" }
-        })
+        }), { status: res.status, rawBody: safeBody })
       }
       const requestId = res.headers.get("x-request-id") ?? undefined
-      hooks?.onFetchError?.({ status: res.status, requestId, rawBody })
-      return res.status === 485 && rawBody ? normalizeLailasInputOverflow(res, rawBody) : res
+      const detail = { status: res.status, requestId, rawBody }
+      if (!overflow || !rawBody) return captureError(res, detail)
+      // LangChain only receives the SDK's nested error. Preserve a recognized
+      // provider envelope when possible, otherwise carry the compaction signal across.
+      let envelope: { error?: unknown; returnCode?: unknown } | null = null
+      try {
+        envelope = JSON.parse(rawBody)
+      } catch {
+        // A gateway can return a plain-text overflow message.
+      }
+      if (isCmbContextOverflow(envelope?.error)) return captureError(res, detail)
+      if (res.status === 485 && !isGatewayContextOverflow(failure) &&
+          !isCmbContextOverflow({ code: envelope?.returnCode })) {
+        // Embedded LAILAS diagnostics can mention context length in an unrelated
+        // parameter error. Only the validated request-overflow shape is actionable.
+        return captureError(normalizeLailasInputOverflow(res, rawBody), detail)
+      }
+      const headers = new Headers(res.headers)
+      headers.delete("content-length")
+      headers.delete("content-encoding")
+      headers.set("content-type", "application/json")
+      return captureError(Response.json({ error: { code: "context_length_exceeded", message: overflowMessage } }, {
+        status: res.status, statusText: res.statusText, headers
+      }), detail)
     }
 
-    for (let attempt = 1; attempt <= totalAttempts; attempt++) {
-      if (parentSignal?.aborted) throw new DOMException("Aborted", "AbortError")
+    for (let attempt = 1; ; attempt++) {
+      if (parentSignal?.aborted) {
+        clearRetry()
+        parentSignal.throwIfAborted()
+      }
+      if (retryTimeExpired()) return retryTimeoutResponse()
       try {
         validateAccess?.()
       } catch {
+        clearRetry()
         return Response.json({ error: { message: "当前任务的图片读取权限已失效" } }, { status: 403 })
       }
       // Backoff can cross the closing boundary even on an already created model.
       const rejection = beforeAttempt?.()
       if (rejection) {
-        const response = await prepareErrorResponse(rejection, false)
-        if (attempt > 1) hooks?.onRetrySuccess?.()
+        const response = await prepareErrorResponse(rejection, undefined, false)
+        clearRetry()
         return response
       }
 
@@ -4528,24 +4750,51 @@ export function createRetryingFetch(
 
       const timeoutHandle = setTimeout(() => {
         attemptCtrl.abort(new DOMException("Per-attempt timeout", "TimeoutError"))
-      }, PER_ATTEMPT_TIMEOUT_MS)
+      }, deadlineAt === undefined
+        ? MODEL_ATTEMPT_TIMEOUT_MS
+        : Math.min(MODEL_ATTEMPT_TIMEOUT_MS, Math.max(0, deadlineAt - Date.now())))
 
       const cleanup = (): void => {
         clearTimeout(timeoutHandle)
         parentSignal?.removeEventListener("abort", onParentAbort)
       }
 
+      const attemptStartedAt = Date.now()
+      let observed = false
       try {
         const requestedStream =
           typeof init?.body === "string" && init.body.includes('"stream":true')
-        const attemptStartedAt = Date.now()
         // Observe only attempts submitted to fetch, after cancellation checks.
         const sendFetch = capture ? withRawApiCallCapture(fetch, capture.threadId) : fetch
+        if (pendingRetry) {
+          showRetry({ ...pendingRetry, phase: "requesting", delayMs: 0, retryAt: undefined })
+        }
+        parentSignal?.throwIfAborted()
+        if (retryTimeExpired()) return retryTimeoutResponse()
+        if (delivery) {
+          delivery.attempt?.()
+          deliveryInFlight = true
+        }
         const res = await sendFetch(input, { ...init, signal: attemptCtrl.signal })
+        observed = true
+        observe({ attempt, status: res.status, elapsedMs: Date.now() - attemptStartedAt })
 
-        // The SDK owns successful streams after headers. For a 485 we still
-        // own the body while checking the gateway error, so keep it abortable.
-        if (res.status !== 485) cleanup()
+        // Keep the timer active while a buffered success body is consumed.
+        // The SDK owns streaming successes after headers; a 485 remains
+        // abortable while its gateway error body is inspected.
+        const bufferedSuccess = deadlineAt !== undefined && res.status < 400 && Boolean(res.body) &&
+          !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")
+        if (res.status !== 485 && !bufferedSuccess) cleanup()
+        if (retryTimeExpired()) {
+          void res.body?.cancel().catch(() => {})
+          return retryTimeoutResponse()
+        }
+        if (delivery && res.ok) {
+          delivery.confirmed?.()
+          deliveryConfirmed = true
+        } else if (delivery && res.status >= 400 && res.status < 500 && res.status !== 408) {
+          delivery.rejected?.(res.status)
+        }
 
         // Ground truth for the streaming path: an SSE response announces itself as
         // content-type text/event-stream; application/json means the gateway buffered
@@ -4558,90 +4807,97 @@ export function createRetryingFetch(
           `[Runtime] fetch headers in ${Date.now() - attemptStartedAt}ms: status=${res.status}, stream requested=${requestedStream}, content-type=${imageRequest ? "omitted" : res.headers.get("content-type") ?? "unknown"}, request-id=${imageRequest ? "omitted" : res.headers.get("x-request-id") ?? "unknown"}`
         )
 
-        // 580 also represents context overflow. Let summarization reduce the
-        // request before trying it again instead of repeating an oversized body.
-        let contextOverflow = false
-        if (res.status === 580) {
-          try {
-            contextOverflow = isGatewayContextOverflow({
-              status: res.status,
-              responseBody: await res.clone().text()
-            })
-          } catch {
-            // Unreadable error bodies retain the normal server-error policy.
+        if (res.status < 400) {
+          let response = res
+          // Streaming successes go straight to the SDK. A buffered completion
+          // only succeeds once all its bytes arrive within the retry budget.
+          if (bufferedSuccess && res.body) {
+            const body = res.body.pipeThrough(new TransformStream(), { signal: attemptCtrl.signal })
+            const bytes = await new Response(body).arrayBuffer()
+            if (retryTimeExpired()) return retryTimeoutResponse()
+            const headers = new Headers(res.headers)
+            headers.delete("content-encoding")
+            headers.delete("content-length")
+            response = new Response(bytes, { status: res.status, statusText: res.statusText, headers })
           }
+          clearRetry()
+          return response
         }
+        const policy = retryPolicy(res.status)
+        const { maxRetries } = policy
+        let retryable = isRetryableStatus(res.status) || policy.override
+        let capturedBody: Promise<string | undefined> | undefined
+        if (retryable || res.status === 485) {
+          // Leave context overflow and Maodou quota errors to their existing handlers.
+          capturedBody = readModelErrorBody(res)
+          const rawBody = await capturedBody
+          const failure = { status: res.status, responseBody: rawBody }
+          retryable = (res.status !== 485 || readLailasFailure(rawBody)?.rateLimited === true) &&
+            !isCmbContextOverflow(failure) &&
+            !getMaodouQuotaStatus(failure, { status: res.status, rawBody })
+        }
+        parentSignal?.throwIfAborted()
+        if (retryTimeExpired()) return retryTimeoutResponse()
 
-        // Success, non-retryable error, or overflow handled by summarization.
-        if (!isRetryableStatus(res.status) || contextOverflow) {
-          const response = res.status >= 400 ? await prepareErrorResponse(res) : res
-          if (res.status === 485) {
-            cleanup()
-            parentSignal?.throwIfAborted()
-          }
-          // Clear any previous retry indicator when this retry loop ends.
-          if (attempt > 1) hooks?.onRetrySuccess?.()
+        // Finish on success, a terminal response, or an exhausted retry count.
+        if (!retryable || (maxRetries !== MODEL_RETRY_UNLIMITED && attempt > maxRetries)) {
+          const response = await prepareErrorResponse(res, capturedBody)
+          if (retryTimeExpired()) return retryTimeoutResponse()
+          clearRetry()
           return response
         }
 
-        // Retryable HTTP status.
-        if (attempt >= totalAttempts) {
-          // Retry budget exhausted — capture the body so the real reason still
-          // reaches the UI, then return so the caller sees the real status.
-          return await prepareErrorResponse(res)
+        // readModelErrorBody drained a clone. Keep the original available if managed mode stops.
+        if (!policy.managed) {
+          try {
+            await res.arrayBuffer()
+          } catch {
+            /* ignore */
+          }
         }
+        cleanup()
+        parentSignal?.throwIfAborted()
 
-        // Drain body to free the connection before retrying.
-        try {
-          await res.arrayBuffer()
-        } catch {
-          /* ignore */
-        }
-
-        const delay = computeBackoffDelay(attempt)
-        console.warn(
-          `[Runtime] fetch HTTP ${res.status}, retry ${attempt}/${maxRetries} after ${delay}ms`
-        )
-        hooks?.onRetry?.({
-          attempt,
-          maxRetries,
-          reason: `HTTP ${res.status}`,
-          delayMs: delay
+        const retry = await waitBeforeRetry(attempt, policy, `HTTP ${res.status}`, {
+          status: res.status,
+          requestId: imageRequest ? undefined : res.headers.get("x-request-id") ?? undefined
         })
-        await sleep(delay, parentSignal)
-        continue
+        if (!retry) {
+          clearRetry()
+          return await prepareErrorResponse(res, capturedBody)
+        }
+        if (policy.managed) void res.body?.cancel().catch(() => {})
       } catch (err) {
         cleanup()
+        if (!observed) observe({ attempt, elapsedMs: Date.now() - attemptStartedAt,
+          code: err instanceof Error && err.name === "TimeoutError" ? "model_timeout" : undefined })
 
         // Parent signal aborted (user cancel) — propagate immediately, no retry.
-        if (parentSignal?.aborted) throw err
+        if (parentSignal?.aborted) {
+          clearRetry()
+          throw err
+        }
+        if (retryTimeExpired()) return retryTimeoutResponse()
 
         // Distinguish per-attempt timeout from generic network errors for logging;
         // both are retryable.
         const isTimeout = err instanceof Error && err.name === "TimeoutError"
         const rawMsg = err instanceof Error ? err.message : String(err)
-        const reason = isTimeout ? `timeout after ${PER_ATTEMPT_TIMEOUT_MS}ms` : rawMsg
+        const reason = isTimeout ? `timeout after ${MODEL_ATTEMPT_TIMEOUT_MS}ms` : rawMsg
 
-        lastError = err
-        if (attempt >= totalAttempts) throw err
-
-        const delay = computeBackoffDelay(attempt)
-        console.warn(
-          `[Runtime] fetch ${isTimeout ? "timeout" : "network error"} "${reason}", retry ${attempt}/${maxRetries} after ${delay}ms`
-        )
-        hooks?.onRetry?.({
-          attempt,
-          maxRetries,
-          reason: reason || "network error",
-          delayMs: delay
-        })
-        await sleep(delay, parentSignal)
-        continue
+        const policy = retryPolicy()
+        if (
+          (policy.maxRetries !== MODEL_RETRY_UNLIMITED && attempt > policy.maxRetries) ||
+          !(await waitBeforeRetry(attempt, policy, reason || "network error"))
+        ) {
+          clearRetry()
+          throw Object.assign(new Error(rawMsg, { cause: err }), { code: MODEL_FETCH_RETRIES_EXHAUSTED })
+        }
+      } finally {
+        cleanup()
+        if (parentSignal?.aborted) clearRetry()
       }
     }
-
-    // Unreachable — loop always returns or throws.
-    throw lastError ?? new Error("retryingFetch: unexpected loop exit")
   }
 }
 
@@ -4841,6 +5097,7 @@ function configureLocalCompactionTokenEstimation(model: ChatOpenAI): ChatOpenAI 
 export function getModelInstance(
   customConfig: {
     inputModalities?: ("text" | "image")[]
+    imageInputLimits?: ImageInputLimits
     id: string
     model: string
     baseUrl: string
@@ -4860,7 +5117,8 @@ export function getModelInstance(
   maxRetryAttempts?: number,
   purpose: ModelInstancePurpose = "agent",
   captureThreadId?: string,
-  validateImageAccess?: () => void
+  validateImageAccess?: () => void,
+  delivery?: FrozenDeliveryObserver
 ): ChatOpenAI {
   const apiKey = customConfig.apiKey
   if (!apiKey) {
@@ -4877,9 +5135,6 @@ export function getModelInstance(
     purpose === "context-compaction"
       ? Math.min(configuredMaxOutputTokens, CONTEXT_COMPACTION_MAX_OUTPUT_TOKENS)
       : configuredMaxOutputTokens
-  const temperature = customConfig.temperature ?? DEFAULT_TEMPERATURE
-  const topP = customConfig.topP ?? DEFAULT_TOP_P
-  const topK = customConfig.topK ?? DEFAULT_TOP_K
   const thinkingEffort = customConfig.thinkingEffort ?? DEFAULT_THINKING_EFFORT
   const thinkingConfigured = customConfig.enableThinking === true
   const isDeepSeek = /deepseek/i.test(resolvedModel)
@@ -4891,7 +5146,8 @@ export function getModelInstance(
   const modelFetch = createRetryingFetch(
     retryHooks,
     maxRetryAttempts,
-    { threadId: captureThreadId, validateImageAccess, allowImages: purpose === "agent" &&
+    { threadId: captureThreadId, validateImageAccess, purpose, delivery, imageInputLimits: customConfig.imageInputLimits,
+      allowImages: delivery?.mode !== "text" && purpose === "agent" &&
       customConfig.inputModalities?.includes("image") === true },
     customConfig.transport === "idle-gateway"
       ? () => getIdleModelServiceHoursRejection(customConfig)
@@ -4906,15 +5162,13 @@ export function getModelInstance(
     ...(purpose === "context-compaction" ? { streaming: true } : {}),
     ...(purpose === "bot-skill-dispatch" ? { disableStreaming: true } : {}),
     maxTokens: maxOutputTokens,
-    ...samplingFields(resolvedModel, { temperature, topP }),
-    // SDK-level retry AND timeout disabled — unified retry + per-attempt
-    // timeout live in retryingFetch below. Setting SDK timeout here would
-    // create a shared AbortSignal that, once fired, permanently blocks all
-    // subsequent retry attempts at the fetch layer.
+    ...samplingFields(customConfig),
+    // The SDK otherwise aborts the entire fetch after ten minutes, including backoff.
+    timeout: MODEL_RETRY_SDK_TIMEOUT_MS,
     maxRetries: 0,
     modelKwargs: {
       parallel_tool_calls: purpose !== "bot-skill-dispatch",
-      ...topKModelKwargs(resolvedModel, topK),
+      ...topKModelKwargs(customConfig.topK),
       chat_template_kwargs: {
         enable_thinking: enableThinking,
         ...(enableThinkingEffort ? { reasoning_effort: thinkingEffort } : {})
@@ -5006,6 +5260,7 @@ function applyDeployUnitMappingsToAgentmdLoadStatus(
 
 export interface CreateAgentRuntimeOptions {
   validateChatDocument?: () => void
+  canvasContext?: { imageTokens?: (messages: BaseMessage[]) => number }
   /** Optional working-context budget; does not change the provider output limit. */
   contextBudgetTokens?: number
   /** Internal inheritance override; absent on top-level runs to capture the global setting. */
@@ -5029,6 +5284,13 @@ export interface CreateAgentRuntimeOptions {
   checkFinalDelivery?: TurnFinalDeliveryCheck
   /** Host opt-in for a user-facing main turn; never inherited by workers or subagents. */
   chatImageMessageScope?: ChatImageMessageScope
+  attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
+  onAttachmentDeliveryAttempt?: () => void
+  onAttachmentDeliveryConfirmed?: () => void
+  botHistory?: ChatImageBudgetOptions["botHistory"]
+  desktopHistory?: ChatImageBudgetOptions["desktopHistory"]
+  attachmentDeliveryPreviouslyConfirmed?: boolean
+  onAttachmentDeliveryRejected?: (status: number) => void
   onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
   openingReplyReminder?: boolean
   /** Ordinary-path todo completion gate. Defaults to enabled. */
@@ -5107,6 +5369,10 @@ export interface CreateAgentRuntimeOptions {
   imDeliveryContext?: ScheduledTaskImDeliveryContext
   /** Skip the manage_skill tool (disable skill evolution for scheduled/heartbeat agents) */
   noSkillEvolutionTool?: boolean
+  /** Keep the built-in design capability tools out of isolated design runtimes. */
+  noDesignCapabilityTools?: boolean
+  /** Host-owned design access for the persisted conversation, including its leaf agents. */
+  designAccess?: { service: DesignCapabilityService; caller: DesignCapabilityCaller }
   /** Enable the interactive user-input tool. Only foreground, user-invoked runs should set this. */
   enableRequestUserInput?: boolean
   /** Trusted Bot presentation only; ordinary callers retain the original question schema. */
@@ -5187,9 +5453,7 @@ export interface CreateAgentRuntimeOptions {
   abortSignal?: AbortSignal
   /** Optional hooks invoked when the model fetch layer retries / resolves. */
   retryHooks?: ModelRetryHooks
-  /** Max fetch attempts (1 initial + N-1 retries). Caller may vary this based
-   *  on routing mode — pinned mode benefits from more retries since there is
-   *  no failover fallback, while auto-routing can retry less and failover more. */
+  /** Fallback attempt budget (initial request included) when there is no configured retry count. */
   maxRetryAttempts?: number
   /** Callback invoked after each hook executes — used to emit results to the renderer. */
   onHookResult?: HookResultCallback
@@ -5237,6 +5501,7 @@ export interface CreateAgentRuntimeOptions {
   /** Callback invoked after successful write/edit/upload filesystem operations. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
   /** Optional domain check on effective write_file/edit_file content before any write. */
+  validateFileRead?: (canonicalFilePath: string) => string | undefined
   validateFileWrite?: (filePath: string, content: string) => string | undefined
   /** Extra tools appended to the runtime tool list (e.g. a workflow subagent's structured_output). */
   additionalTools?: DynamicStructuredTool[]
@@ -5471,7 +5736,12 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // DeepSeek thinking mode rejects named tool_choice; workers keep their configured thinking.
   const modelPurpose = options.botCommunication && options.botSkillDispatch && !options.botResultReport
     ? "bot-skill-dispatch" : "agent"
+  if (options.attachmentDelivery && customConfig.ref !== options.attachmentDelivery.modelId)
+    throw new Error("冻结的投递模型已改变，请核对原提交")
+  if (options.attachmentDelivery?.mode === "images" && !customConfig.inputModalities?.includes("image"))
+    throw new Error("冻结投递需要原视觉模型，请核对原提交")
   const activeImageScope = options.chatImageMessageScope
+  const requestImageMode = attachmentRequestImageMode(activeImageScope, options.attachmentDelivery)
   const desktopImageScope = isDesktopChatImageScope(activeImageScope)
   const validateMediaScope = desktopImageScope
     ? threadId ? captureDesktopImageAccess(threadId) : undefined
@@ -5480,7 +5750,14 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   const validateImageAccess = desktopImageScope && validateDocument
     ? () => { validateDocument(); validateMediaScope?.() }
     : validateMediaScope
-  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId, validateImageAccess)
+  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId,
+    validateImageAccess, options.attachmentDelivery ? {
+      mode: requestImageMode,
+      previouslyConfirmed: options.attachmentDeliveryPreviouslyConfirmed,
+      attempt: options.onAttachmentDeliveryAttempt,
+      confirmed: options.onAttachmentDeliveryConfirmed,
+      rejected: options.onAttachmentDeliveryRejected
+    } : undefined)
   const contextCompactionModel = getModelInstance(
     customConfig,
     retryHooks,
@@ -5679,6 +5956,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     projectCode,
     projectDir,
     onFileMutation,
+    validateFileRead: options.validateFileRead,
     validateFileWrite: options.validateFileWrite,
     // Shell file telemetry follows Bash First exactly where the prompts apply
     // it (same snapshot, readonly-sandbox downgrade and role limits); standard
@@ -6058,9 +6336,9 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     includeTimestampRule: runtimePolicy.includeTimestampRule
   })
   const subagentShellGuidance = isBashLike
-    ? "- Use Unix/bash commands for shell operations (ls, cat, grep, etc.)"
+    ? BASH_NULL_GUIDANCE
     : isPowerShell
-      ? `- **CRITICAL: Commands run in PowerShell (not bash).** Use \`; \` instead of \`&&\`, \`$env:VAR\` instead of \`$VAR\`, \`-and\`/\`-or\` instead of \`&&\`/\`||\`. NEVER use bash syntax.`
+      ? `- **CRITICAL: Commands run in PowerShell (not bash).** Use \`; \` instead of \`&&\`, \`$env:VAR\` instead of \`$VAR\`, \`-and\`/\`-or\` instead of \`&&\`/\`||\`. Use \`$null\` for unwanted output. NEVER use bash syntax.`
       : "- Use cmd.exe syntax for shell commands (e.g., dir instead of ls, type instead of cat)\n- Use && to chain commands, use ^ for line continuation, use %VAR% for environment variables"
 
   const filesystemSystemPrompt = `\n\nYou have access to a filesystem. All file paths use fully qualified absolute system paths.
@@ -6314,8 +6592,28 @@ The workspace root is: ${fileRoot}`
     )
   }
 
+  if (!options.noDesignCapabilityTools && options.designAccess) {
+    extraTools.push(...createDesignCapabilityTools({
+      ...options.designAccess,
+      abortSignal: sideConversationSignal ?? options.abortSignal
+    }))
+  }
+
   if (options.additionalTools?.length) {
     extraTools.push(...(options.additionalTools as unknown as RuntimeTool[]))
+  }
+
+  // Detached leaves have their own tool policy and abort signal. Their design
+  // access retains the persisted caller and the parent runtime's design-tool ceiling.
+  const filesystemToolDenials = options.filesystemAccess &&
+    blockedToolNamesForAccess(options.filesystemAccess)
+  const inheritedDesignOptions = options.designAccess && {
+    designAccess: options.designAccess,
+    noDesignCapabilityTools: options.noDesignCapabilityTools,
+    blockedToolNames: DESIGN_CAPABILITY_TOOL_NAMES.filter((name) =>
+      runtimeBlockedToolNames.has(name) || filesystemToolDenials?.has(name) ||
+      (options.allowedToolNames !== undefined && !options.allowedToolNames.includes(name))
+    )
   }
 
   if (hasWorkflowTool) {
@@ -6392,6 +6690,7 @@ The workspace root is: ${fileRoot}`
               memoryEnabled: memoryEnabledForThread,
               sharedTaskContext,
               capabilityService: options.capabilityService,
+              ...inheritedDesignOptions,
               agentMode: "normal",
               traceContext: subagentOptions.traceContext,
               disableSubagents: true,
@@ -6469,7 +6768,7 @@ The workspace root is: ${fileRoot}`
               console.warn("[Workflow] Subagent checkpoint delete failed:", error)
             }
           },
-          isRetryableApiError,
+          isResumableStreamFailure,
           // A run is "awaiting approval" while any of its subagent threads has a
           // pending approval. Matches on the subagent's runtime thread (the entry's
           // routing threadId is the PARENT, which is why the earlier threadId-prefix
@@ -6799,6 +7098,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
       hookTurnId
     }
 
+    const completionRun = openNestedCompletionRun()
     try {
       if (workerInput.abortSignal.aborted) {
         throw new DOMException("Coordinator worker aborted before runtime creation", "AbortError")
@@ -6877,7 +7177,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
           })
         : undefined
       const streamConfig = {
-        configurable: { thread_id: workerInput.workerThreadId },
+        configurable: { thread_id: workerInput.workerThreadId, [NESTED_COMPLETION_RUN]: completionRun.token },
         callbacks: subagentSessionCallbacks([]),
         signal: workerInput.abortSignal,
         streamMode: ["messages", "values"] as ("messages" | "values")[],
@@ -7022,6 +7322,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolConcurrencyQueueId: options.toolConcurrencyQueueId,
             traceContext: workerRuntimeTraceContext,
             ...workerHarnessContext,
+            ...inheritedDesignOptions,
             sharedTaskContext,
             onHookResult: workerOnHookResult,
             onFailureFuseNotice
@@ -7101,6 +7402,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolConcurrencyQueueId: options.toolConcurrencyQueueId,
             traceContext: workerRuntimeTraceContext,
             ...workerHarnessContext,
+            ...inheritedDesignOptions,
             sharedTaskContext,
             onHookResult: workerOnHookResult,
             onFailureFuseNotice
@@ -7254,6 +7556,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       workerTraceError = describeToolError(error)
       throw error
     } finally {
+      completionRun.close()
       workerValuesSnapshotAccumulator?.reset()
       clearActionStationarityTurn(workerInput.workerThreadId, workerActionStationarityTurnId)
       if (workerTracer) {
@@ -7468,7 +7771,8 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     triggerTokens,
     keepTokens,
     inputBudgetTokens: mainModelInputBudget
-  } = calculateContextCompactionBudget(maxTokens, configuredMaxOutputTokens, options.contextBudgetTokens)
+  } = calculateContextCompactionBudget(maxTokens, configuredMaxOutputTokens,
+    options.contextBudgetTokens ?? (options.canvasContext ? 48_000 : undefined))
   const summaryMaxOutputTokens = Math.min(
     configuredMaxOutputTokens,
     CONTEXT_COMPACTION_MAX_OUTPUT_TOKENS
@@ -7572,6 +7876,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       modelId: customConfig.id,
       model: customConfig.model
     }),
+    canvasContext: options.canvasContext,
     tools: mainTools,
     subagentDefaultTools: workerTools,
     subagents: coordinatorSubagents,
@@ -7665,6 +7970,12 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
     chatImageMessageScope: options.chatImageMessageScope,
+    chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
+      botHistory: options.botHistory,
+      desktopHistory: options.desktopHistory,
+      historyOnly: requestImageMode === "history",
+      textOnly: modelPurpose === "bot-skill-dispatch" || requestImageMode === "text" ||
+        !customConfig.inputModalities?.includes("image") },
     turnCompletionTodoGateEnabled: options.turnCompletionTodoGateEnabled,
     soloTaskTraceManager,
     actionStationarityTurnId,

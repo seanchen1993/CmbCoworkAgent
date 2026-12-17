@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, type KeyboardEventHandler } from "react"
 import { GripVertical } from "lucide-react"
 
-const HANDLE_WIDTH = 6 // px
+export const RESIZE_HANDLE_WIDTH = 6 // px
 
 interface ResizeHandleProps {
   onDrag: (totalDelta: number) => void
@@ -113,7 +113,7 @@ export function ResizeHandle({
       onPointerCancel={handlePointerEnd}
       onLostPointerCapture={handlePointerEnd}
       className="group hover:bg-border/50 active:bg-primary/30 transition-colors cursor-col-resize flex items-center justify-center shrink-0 select-none"
-      style={{ width: HANDLE_WIDTH }}
+      style={{ width: RESIZE_HANDLE_WIDTH }}
     >
       <GripVertical className="size-4 text-muted-foreground/30 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none" />
     </div>

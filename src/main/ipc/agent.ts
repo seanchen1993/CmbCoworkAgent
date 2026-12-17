@@ -1,4 +1,5 @@
 import { waitForAbort } from "../utils/wait-for-abort"
+import { getRequirementAllowedSkillNames } from "../../shared/requirement-skills"
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages } from "../../shared/checkpoint-transcript"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import type { SubmittedChatImage } from "../../shared/file-attachment"
@@ -15,7 +16,7 @@ import {
 } from "../agent/coordinator-notification-delivery"
 import { assertWorkConversationEntry } from "../bots/conversation-link-authority"
 import { appendBotTurnContext } from "../agent/bot-turn-context"
-import { botHistoryInputProjection } from "../bots/history-input-projection"
+import { providerInputProjection } from "../bots/provider-input-projection"
 import { isPersonalMemoryEnabled } from "../agent/personal-context"
 import { foregroundToolPolicy } from "../agent/foreground-tool-policy"
 import { isModelAvailable } from "../../shared/model-catalog"
@@ -71,6 +72,7 @@ import {
   runMemoryNamespacesSequentially,
   shouldSchedulePostRunMemoryMaintenance
 } from "../agent/post-run-memory-maintenance"
+import { referencedDesignSnapshotIdsSchema } from "../../shared/design-capability"
 import { resolveAgentStreamRequestChannel } from "../../shared/agent-stream-channel"
 import { getAgentGraphRecursionLimit } from "../../shared/agent-runtime-limits"
 // The renderer composer emits this richer variant (description, when_to_use,
@@ -111,8 +113,7 @@ import {
   routeCurrentRunCompletedAssistantMessage,
   setCurrentRunMessageQueueOwner,
   setCurrentRunTranscriptFlushBeforeInjection,
-  type ModelRetryHooks,
-  type FetchErrorInfo
+  type ModelRetryHooks
 } from "../agent/runtime"
 import {
   getCurrentRunNotificationAssistantIdentity,
@@ -161,7 +162,12 @@ import {
 import { matchesAgentPublicationContext } from "../services/agent-publication-context"
 import { canRunSideThread, getSideThreadLifetimeSignal } from "./btw-chat"
 import { isBtwThreadId } from "../../shared/btw-chat"
-import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
+import {
+  captureThreadIncarnation,
+  matchesThreadIncarnation,
+  type ThreadIncarnation
+} from "../services/thread-incarnation"
+import type { DesignCapabilityService } from "../services/design/capabilities/service"
 import {
   isThreadMetadataHydrationWorkerUnavailable,
   readThreadWorkspacePathInWorker
@@ -191,7 +197,7 @@ import {
   getHookLoggingConfig
 } from "../storage"
 import { getDefaultModelConfig, getModelConfigByRef } from "../models/registry"
-import { resolveModel, rememberRoutingDecision, rememberRoutingFeedback } from "../routing"
+import { resolveModel, rememberRoutingDecision, rememberRoutingFeedback, type RoutingResult } from "../routing"
 import { notifyIfBackground, stripThink } from "../services/notify"
 import { imDesktopCompletionObserver } from "../services/im/desktop-completion"
 import { showPetCompletedTaskNotice } from "../pet"
@@ -351,9 +357,14 @@ import {
   isEmptyModelResponseError,
   isResumableStreamFailure,
   extractErrorDetail,
+  getStatusInfo,
   type FailoverAttempt,
-  type ApiErrorDetail
+  type ApiErrorDetail,
+  type ApiErrorSummary
 } from "../agent/failover"
+import { formatGmt8Timestamp } from "../../shared/gmt8-time"
+import type { ModelRetryInfo } from "../../shared/model-retry-settings"
+import { MAODOU_SWITCH_NOTICE_ID_PREFIX } from "../../shared/model-switch-notice"
 import { runHooks, type HookContext, type HookResultCallback } from "../hooks/runner"
 import { samplingFields, topKModelKwargs } from "../models/sampling-params"
 import {
@@ -488,6 +499,7 @@ import {
   createStandardTurnTrace,
   getHarnessAgentContext,
   getHarnessHookContext,
+  getStandardTurnFailoverAttempt,
   parseStandardThreadMetadata,
   prepareStandardThreadRuntimeFactory,
   prepareStandardUserPrompt,
@@ -511,7 +523,7 @@ import { isKnowledgeDepositionBlocked } from "../services/knowledge-base-manager
 import { emitAppAttention } from "../app-attention-events"
 import { finishTraceInBackground } from "../agent/trace/collector"
 import {
-  BOT_PREPARED_USER_REQUEST_KEY,
+  BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY,
   createBrowserWindowAgentRunDelivery,
   registerActiveAgentRunCanceller,
   registerActiveAgentRunInspector,
@@ -533,6 +545,7 @@ import {
 } from "../agent/bot-checkpoint-resume"
 import { isManagedTransportWindow } from "../agent/managed-transport-delivery"
 import { chatAttachmentBudgetError } from "../../shared/attachment-message-parts"
+import { attachmentDisplayBlock, attachmentLabelRanges, fileInfoPositions } from "../../shared/attachment-message-v2"
 
 const MIN_CHARS_FOR_MEMORY = 200
 const MAX_STOP_HOOK_REVISIONS = 2
@@ -1561,9 +1574,11 @@ function persistGoalUserMessage(
   }
 }
 
-function buildPersistedGoalSetUserMessage(displayText: string, transportPayload: string): string {
+function buildPersistedGoalSetUserMessage(
+  displayText: string, transportPayload: string, names?: string[]
+): string {
   const command = `/goal ${displayText.trim()}`.trimEnd()
-  const attachmentNames = extractGoalTransportAttachmentNames(transportPayload)
+  const attachmentNames = names ?? extractGoalTransportAttachmentNames(transportPayload)
   const visibleAttachmentNames = attachmentNames.slice(0, MAX_PERSISTED_GOAL_ATTACHMENT_NAMES)
   const remainingAttachmentCount = Math.max(
     0,
@@ -1825,7 +1840,7 @@ async function executeAgentGoalControl(
       // Choose the active request channel under the same lock used by run
       // replacement. A terminating goal command must abort and complete the
       // same physical request, never a predecessor or queued successor.
-      lastFetchErrorByChannel.delete(channel)
+      retryCandidateByChannel.delete(channel)
       lastFailoverByChannel.delete(channel)
       const goalCommand = parseGoalSlashCommand(message)
       const result = handleGoalNonStartingControlCommand({
@@ -4276,6 +4291,25 @@ function scheduleDesktopTurnCompletion(threadId: string, runToken: string, curso
   })()
 }
 
+function toApiErrorSummary({ status, statusLabel, reason }: ApiErrorSummary): ApiErrorSummary {
+  return { status, statusLabel, reason }
+}
+
+function scheduleDesktopTurnFailure(
+  threadId: string,
+  runToken: string,
+  error: unknown,
+  detail: ApiErrorSummary = extractErrorDetail(error)
+): void {
+  void imDesktopCompletionObserver.observe({
+    source: "desktop",
+    threadId,
+    failedRunId: runToken,
+    retryable: isRetryableApiError(error),
+    detail: toApiErrorSummary(detail)
+  })
+}
+
 async function deliverManagedAgentRunCompletion(
   context: AgentRunExecutionContext,
   threadId: string,
@@ -5080,7 +5114,10 @@ function persistVisibleUserTranscriptMessage(
   threadId: string,
   content: string,
   messageId?: string,
-  goal?: Pick<ThreadGoal, "goalId" | "activeWindowId"> | null
+  goal?: Pick<ThreadGoal, "goalId" | "activeWindowId"> | null,
+  attachmentLayoutV2 = false,
+  labelRanges?: number[][],
+  presentationControls?: import("../../shared/user-attachment-display").DisplayControls
 ): boolean {
   if (!content.trim()) return true
   if (isWorkflowPlumbingTranscriptContent(content)) return true
@@ -5091,7 +5128,7 @@ function persistVisibleUserTranscriptMessage(
         {
           id: messageId?.trim() || uuid(),
           role: "user",
-          content,
+          content: attachmentLayoutV2 ? [attachmentDisplayBlock(content, labelRanges, presentationControls)] : content,
           ...(goal?.goalId ? { goal_id: goal.goalId } : {}),
           ...(goal?.activeWindowId ? { active_window_id: goal.activeWindowId } : {}),
           created_at: new Date()
@@ -5390,15 +5427,65 @@ function getCompletedTaskTitle(threadTitle: string | undefined, message: string)
   return prompt.length > 18 ? `${prompt.slice(0, 18)}...` : prompt
 }
 
-/**
- * Most-recent fetch-layer error response per stream channel. Populated by the
- * retrying-fetch `onFetchError` hook and consumed by the turn's error handler to
- * enrich {@link extractErrorDetail} with the raw response body — the only source
- * that survives when the SDK drops a non-OpenAI error envelope. Keyed by channel
- * (one active run per thread, so no cross-run contamination). Always cleared
- * after consumption / on turn end to avoid leaks and stale reuse.
- */
-const lastFetchErrorByChannel = new Map<string, FetchErrorInfo>()
+const retryCandidateByChannel = new Map<string, symbol>()
+
+function publishTurnModelFailover(
+  window: BrowserWindow,
+  channel: string,
+  threadId: string,
+  turnId: string,
+  usedModelId: string,
+  attempts: FailoverAttempt[]
+): RoutingResult {
+  const { modelId: failedModelId, maodouQuotaStatus } = attempts[0]
+  const usedConfig = getModelConfigByRef(usedModelId)
+  const routing = {
+    resolvedModelId: usedModelId,
+    resolvedTier: usedConfig?.tier ?? "premium",
+    routeReason: maodouQuotaStatus ? "maodou-quota-fallback" : `failover from ${failedModelId}`
+  }
+  const decision: RoutingResult = { ...routing, fallbackChain: [], layer: "pinned" }
+  rememberRoutingDecision(
+    threadId,
+    decision,
+    usedModelId,
+    maodouQuotaStatus !== undefined
+  )
+
+  let modelSwitchNotice: Message | undefined
+  if (maodouQuotaStatus) {
+    const id = `${MAODOU_SWITCH_NOTICE_ID_PREFIX}${turnId}`
+    try {
+      modelSwitchNotice = getThreadMessagesByIds(threadId, [id])[0]
+      if (!modelSwitchNotice) {
+        const created_at = new Date()
+        const reason = getStatusInfo(maodouQuotaStatus)?.label ?? "码豆额度不可用"
+        const target = usedConfig?.name || usedModelId
+        const notice: Message = {
+          id,
+          role: "system",
+          content: `${formatGmt8Timestamp(created_at)} · 码豆模型PRO 因${reason}（${maodouQuotaStatus} / XCDZB${maodouQuotaStatus}），已切换到默认模型「${target}」继续处理。`,
+          created_at
+        }
+        if (upsertThreadMessages(threadId, [notice], { preserveExistingOrder: true }) > 0) {
+          modelSwitchNotice = notice
+        }
+      }
+    } catch (error) {
+      console.warn(`[Agent][Failover] Could not persist model switch notice for thread ${threadId}`, error)
+    }
+  }
+
+  safeSendToWindow(window, channel, {
+    type: "custom",
+    data: { type: "routing_result", ...routing, ...(modelSwitchNotice && { modelSwitchNotice }) }
+  })
+  safeSendToWindow(window, channel, {
+    type: "custom",
+    data: { type: "model_failover", attempts, activeModelId: usedModelId }
+  })
+  return decision
+}
 
 /**
  * Live reference to the current turn's failover attempts, keyed by channel.
@@ -5410,7 +5497,7 @@ const lastFetchErrorByChannel = new Map<string, FetchErrorInfo>()
 const lastFailoverByChannel = new Map<string, FailoverAttempt[]>()
 
 function clearStreamFailureDiagnostics(channel: string): void {
-  lastFetchErrorByChannel.delete(channel)
+  retryCandidateByChannel.delete(channel)
   lastFailoverByChannel.delete(channel)
 }
 
@@ -5419,42 +5506,39 @@ function clearStreamFailureDiagnostics(channel: string): void {
  * stream events on the given channel. Used to display the inline "retrying…"
  * indicator in the chat view.
  */
-function buildModelRetryHooks(
+export function buildModelRetryHooks(
   window: BrowserWindow,
   channel: string,
-  isActive: () => boolean = () => true
+  isActive: () => boolean = () => true,
+  managedThreadId?: string
 ): ModelRetryHooks {
+  // Ignore late retry events from a previous candidate.
+  const candidate = Symbol()
+  if (isActive()) retryCandidateByChannel.set(channel, candidate)
+  const isCurrentCandidate = (): boolean => isActive() && retryCandidateByChannel.get(channel) === candidate
   const safeSend = (payload: unknown): void => {
     try {
-      if (!isActive()) return
+      if (!isCurrentCandidate()) return
       if (window.isDestroyed()) return
       safeSendToWindow(window, channel, payload)
     } catch {
       /* ignore — window may be gone */
     }
   }
+  const sendRetry = (info: ModelRetryInfo): void => {
+    safeSend({ type: "custom", data: { type: "model_retry", ...info } })
+  }
   return {
-    onRetry: (info) => {
-      safeSend({
-        type: "custom",
-        data: {
-          type: "model_retry",
-          attempt: info.attempt,
-          maxRetries: info.maxRetries,
-          reason: info.reason,
-          delayMs: info.delayMs
-        }
-      })
-    },
+    isManagedSession: managedThreadId
+      ? () => isActiveManagedRunSession(managedThreadId)
+      : undefined,
+    onRetry: sendRetry,
+    onRetryStart: sendRetry,
     onRetrySuccess: () => {
       safeSend({
         type: "custom",
         data: { type: "model_retry_clear" }
       })
-    },
-    onFetchError: (info) => {
-      if (!isActive()) return
-      lastFetchErrorByChannel.set(channel, info)
     }
   }
 }
@@ -5469,7 +5553,8 @@ function notifyStreamDisconnectRetry(
   window: BrowserWindow,
   channel: string,
   attempt: number,
-  reason = "流连接中断，正在重连当前模型"
+  reason: string,
+  delayMs: number
 ): void {
   safeSendToWindow(window, channel, {
     type: "custom",
@@ -5479,7 +5564,9 @@ function notifyStreamDisconnectRetry(
       attempt,
       maxRetries: STREAM_DISCONNECT_MAX_RETRIES,
       reason,
-      delayMs: streamDisconnectRetryDelay(attempt)
+      delayMs,
+      phase: delayMs > 0 ? "waiting" : "requesting",
+      retryAt: delayMs > 0 ? Date.now() + delayMs : undefined
     }
   })
 }
@@ -5600,16 +5687,13 @@ export async function retryStreamAfterDisconnect<T>(
     console.warn(
       `[Agent][Retry] ${label} ${modelId ?? "unknown"} ${emptyResponse ? "returned an empty response" : "stream disconnected"}; retry ${nextRetries}/${STREAM_DISCONNECT_MAX_RETRIES}`
     )
-    notifyStreamDisconnectRetry(
-      window,
-      channel,
-      nextRetries,
-      emptyResponse ? "模型返回空响应，正在重试当前模型" : undefined
-    )
+    const reason = emptyResponse ? "模型返回空响应" : "流连接中断"
+    notifyStreamDisconnectRetry(window, channel, nextRetries, reason, delayMs)
     await new Promise((resolve) => setTimeout(resolve, delayMs))
     if (abortSignal.aborted || !isActive()) throw retryError
 
     try {
+      notifyStreamDisconnectRetry(window, channel, nextRetries, reason, 0)
       const stream = await resume()
       if (abortSignal.aborted || !isActive()) throw retryError
       clearStreamDisconnectRetry(window, channel)
@@ -5650,16 +5734,15 @@ function resolveErrorDetailModelInfo(modelId: string | undefined): ErrorDetailMo
   }
 }
 
-function emitErrorDetail(
+export function emitErrorDetail(
   window: BrowserWindow,
   channel: string,
   error: unknown,
   extras?: ErrorDetailModelInfo & { coordinatorNotificationRunId?: string }
 ): ApiErrorDetail {
-  const fetchDetail = lastFetchErrorByChannel.get(channel)
   const attempts = lastFailoverByChannel.get(channel) ?? []
   clearStreamFailureDiagnostics(channel)
-  const detail = extractErrorDetail(error, fetchDetail)
+  const detail = extractErrorDetail(error)
   const failover = attempts.map((a) => ({
     ...resolveErrorDetailModelInfo(a.modelId),
     modelId: a.modelId,
@@ -5698,19 +5781,6 @@ function sendHarnessAgentContextLoadError(
 }
 
 /**
- * Max fetch attempts per model based on the current global routing mode.
- *
- * - pinned (no auto-routing): 7 attempts = 6 retries. User has committed to
- *   a single model; retry harder before giving up since there's no automatic
- *   fallback to another tier.
- * - auto: 6 attempts = 5 retries. Failover handles persistent failures by
- *   switching to the next candidate model, so each attempt retries a bit less.
- */
-function getMaxRetryAttemptsForRoutingMode(): number {
-  return getGlobalRoutingMode() === "pinned" ? 7 : 6
-}
-
-/**
  * Ask the LLM whether this conversation is worth saving as a skill.
  * Called unconditionally for every threshold-passing conversation.
  * Returns true if worthy, false if not (or if no model / parse error).
@@ -5734,10 +5804,8 @@ async function judgeSkillWorthiness(
     apiKey: config.apiKey,
     ...getModelClientOptions(config, { sessionId: threadId }),
     maxTokens: config.maxOutputTokens,
-    ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
-    modelKwargs: {
-      ...topKModelKwargs(config.model, config.topK)
-    }
+    ...samplingFields(config),
+    modelKwargs: topKModelKwargs(config.topK)
   })
 
   const userPrompt = `## Conversation window since last skill-evolution reset (${context.turnCount} turns)
@@ -5829,10 +5897,8 @@ Based on this conversation, generate a reusable skill. Output JSON only.`
       apiKey: config.apiKey,
       ...getModelClientOptions(config, { sessionId: threadId }),
       maxTokens: config.maxOutputTokens,
-      ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
-      modelKwargs: {
-        ...topKModelKwargs(config.model, config.topK)
-      },
+      ...samplingFields(config),
+      modelKwargs: topKModelKwargs(config.topK),
       streaming: true
     })
 
@@ -6099,7 +6165,15 @@ async function autoProposeSKill(
   await runSkillProposalFlow(threadId, context, mode, worthinessReason, canResetSession)
 }
 
-export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => BrowserWindow | null): void {
+export function registerAgentHandlers(
+  ipcMain: IpcMain,
+  getChatWindow: () => BrowserWindow | null,
+  getDesignCapabilities?: () => DesignCapabilityService | undefined
+): void {
+  const designAccessForThread = (threadId: string, incarnation: ThreadIncarnation | null) => {
+    const service = incarnation && getDesignCapabilities?.()
+    return service && incarnation ? { service, caller: { threadId, incarnation } } : undefined
+  }
   currentChatWindow = getChatWindow
   console.log("[Agent] Registering agent handlers...")
   LocalSandbox.onBackgroundShellChange((change) => {
@@ -6244,6 +6318,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             ...(peerFeedback
               ? { peerFeedback }
               : {
+                  ...(request.owner === "bot" ? { botAttachmentInput: message.botAttachmentInput } : {}),
                   ...(botPreparedUserRequest !== undefined ? { botPreparedUserRequest } : {}),
                   displayContent: neutralizeWorkflowPlumbingUserText(
                     messageDisplayContent || messageContent
@@ -6686,6 +6761,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
     // run reaches it as an unexplained "no reply".
     let terminalReported = false
     let imageAdmission: ChatImageAdmission | undefined
+    let validateAttachmentInputs: (() => void) | undefined
+    let attachmentPresentation: string | undefined
     let imageRunSignal: AbortSignal | undefined
     let imageAwaitingContinuation: boolean | undefined = false
     const imageWasStopped = () => (imageRunSignal && userStoppedDesktopSignals.has(imageRunSignal)) ||
@@ -6735,30 +6812,49 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       // mode/workspace commit (mirrors the UAT initial snapshot).
       const messageControlsEnabled = runExecutionContext.remotePolicy?.disableMessageControls !== true
       const initialInvokeThread = getThreadCore(threadId)
+      const invokeDesignAccess = runExecutionContext.source === "desktop" && initialInvokeThread
+        ? designAccessForThread(threadId, captureThreadIncarnation(initialInvokeThread))
+        : undefined
       const goalControlsEnabled = messageControlsEnabled && !isBtwThreadId(threadId)
+      const validateDesignReferences = async () => {
+        if (runExecutionContext.source !== "desktop" || request.referencedDesignSnapshotIds === undefined) return
+        const parsed = referencedDesignSnapshotIdsSchema.safeParse(request.referencedDesignSnapshotIds)
+        if (!parsed.success) throw new Error("设计快照引用无效，请移除引用后重试。")
+        if (!parsed.data.length) return
+        runExecutionContext.validateChatDocument?.()
+        if (!invokeDesignAccess) throw new Error("暂时无法确认设计快照权限，请重试。")
+        await invokeDesignAccess.service.validateReferences(invokeDesignAccess.caller, [...new Set(parsed.data)])
+        runExecutionContext.validateChatDocument?.()
+      }
       const initialInvokeParsedMetadata = parseStandardThreadMetadata(initialInvokeThread?.metadata)
       const initialInvokeMetadata = initialInvokeParsedMetadata.metadata
       const initialInvokeAgentMode = initialInvokeParsedMetadata.agentMode
-      const initialInvokeCoordinatorRequest = resolveCoordinatorModeRequest(
-        message,
-        initialInvokeMetadata,
-        {
-          allowForcedRequests:
-            messageControlsEnabled && allowsForcedCoordinatorRequests(initialInvokeMetadata)
-        }
-      )
+      const orderedInput = Boolean(request.attachmentPresentationV2 || request.attachmentInputs?.partsV2)
+      let controls: import("../ordinary-attachment-delivery").AttachmentControls | undefined
+      const captureControls = (value: import("../ordinary-attachment-delivery").AttachmentControls) => {
+        controls = value
+      }
       const initialInvokeWorkspacePath = initialInvokeParsedMetadata.workspacePath
       const baseChannel = `agent:stream:${threadId}`
       // May be a managed transport's shim rather than a real window — only
       // id / isDestroyed / webContents.send / webContents.isDestroyed exist on
       // it. See AgentRunDelivery.window before using anything else.
       const window = delivery.window
+      if (request.referencedDesignSnapshotIds !== undefined && runExecutionContext.source === "desktop") {
+        try {
+          await validateDesignReferences()
+        } catch (error) {
+          const channel = resolveAgentStreamRequestChannel(baseChannel, streamRequestId)
+          safeSendToWindow(window, channel, {
+            type: "error", error: error instanceof Error ? error.message : "设计快照不可用"
+          })
+          safeSendToWindow(window, channel, { type: "done" })
+          return
+        }
+      }
 
-      console.log("[Agent] Received invoke request:", {
-        threadId,
-        message: message.substring(0, 50),
-        modelId
-      })
+      // The first character may already be from a private document.
+      console.log("[Agent] Received invoke request:", { threadId, modelId })
 
       const hasCoordinatorNotificationPrefixAtInvoke = message
         .trimStart()
@@ -6809,12 +6905,18 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       // host-owned receipt flag; user text cannot impersonate its result turn.
       const isWorkflowNotificationInvoke =
         messageControlsEnabled &&
-        (isWorkflowNotificationTurnMessage(message) ||
+        ((!orderedInput && isWorkflowNotificationTurnMessage(message)) ||
           (continueBotTaskCheckpointId !== undefined && workflowNotificationClaim !== undefined)) &&
         (initialInvokeAgentMode === "workflow" ||
           (runExecutionContext.source === "bot" &&
             runExecutionContext.workflowInternalNotification === true &&
             hasBotWorkflowCapability(initialInvokeMetadata)))
+      const shouldReportDesktopFailure =
+        runExecutionContext.source === "desktop" &&
+        !runExecutionContext.onFinalAssistant &&
+        !runExecutionContext.localRunLease?.managedExternally &&
+        !isTrustedCoordinatorNotificationInvoke &&
+        !isWorkflowNotificationInvoke
       const ambientChannel = isTrustedCoordinatorNotificationInvoke
         ? `${baseChannel}:coordinator-internal`
         : baseChannel
@@ -6848,20 +6950,42 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       ) {
         return
       }
+      if (request.legacyFrozenImageReplay !== undefined && (request.legacyFrozenImageReplay !== true || runExecutionContext.source !== "desktop" || !userMessageId ||
+          !request.modelId?.trim() || !request.chatImages?.length || request.attachmentDelivery || request.attachmentInputs)) {
+        safeSendToWindow(window, channel, { type: "error", error: "旧图片提交缺少可核对的模型或图片，请核对原记录。" })
+        return
+      }
+      if (request.attachmentPresentationV2 !== undefined) {
+        try {
+          if (runExecutionContext.source !== "desktop" || !initialInvokeThread || initialInvokeMetadata.botHostId === "local" ||
+              isManagedTransportWindow(window) || request.attachmentDelivery || request.attachmentInputs || request.chatImages?.length)
+            throw new Error("当前入口无法提交桌面附件")
+          const { plainAttachmentPresentation } = await import("../ordinary-attachment-delivery")
+          attachmentPresentation = plainAttachmentPresentation(message, request.attachmentPresentationV2, captureControls)
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : "附件展示文本无效"
+          safeSendToWindow(window, channel, { type: "error", error: reason })
+          runExecutionContext.onRunTerminated?.({ outcome: "error", code: "attachment_scope", message: reason })
+          return
+        }
+      }
+      // Frozen submissions validate their structured files in verifyOrdinaryAttachmentDispatch.
+      // Only legacy requests need to recover the attachment budget from message envelopes.
       const attachmentBudgetError = runExecutionContext.source === "desktop" &&
-        chatAttachmentBudgetError(message, request.chatImages ?? [])
+        !request.attachmentDelivery && !request.attachmentInputs && !request.attachmentPresentationV2 && chatAttachmentBudgetError(message, request.chatImages ?? [])
       if (attachmentBudgetError) {
         safeSendToWindow(window, channel, { type: "error", error: attachmentBudgetError })
         runExecutionContext.onRunTerminated?.({ outcome: "error", code: "attachment_budget", message: attachmentBudgetError })
         return
       }
-      if (request.chatImages?.length && (runExecutionContext.source !== "desktop" ||
+      if ((request.chatImages?.length || request.attachmentDelivery || request.attachmentInputs) &&
+        (!initialInvokeThread || runExecutionContext.source !== "desktop" ||
         initialInvokeMetadata.botHostId === "local" || isManagedTransportWindow(window))) {
         safeSendToWindow(window, channel, { type: "error", error: "当前入口无法提交桌面图片" })
         return
       }
       if (initialInvokeThread && runExecutionContext.source === "desktop" &&
-        (userMessageId || request.chatImages?.length)) {
+        (userMessageId || request.chatImages?.length || request.attachmentDelivery || request.attachmentInputs)) {
         try {
           const { beginChatImageSubmission, getChatImageSubmissionStatus } = await import("../chat-images")
           const submission = beginChatImageSubmission(request)
@@ -6879,6 +7003,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             return
           }
           imageAdmission = submission?.owner
+          if (request.attachmentInputs || request.attachmentDelivery) {
+            const { verifyOrdinaryAttachmentDispatch } = await import("../ordinary-attachment-delivery")
+            validateAttachmentInputs = await verifyOrdinaryAttachmentDispatch(request, initialInvokeWorkspacePath,
+              () => runExecutionContext.validateChatDocument?.(), imageAdmission?.recovered,
+              visible => { attachmentPresentation = visible }, captureControls)
+          }
           if (imageAdmission && imageWasStopped()) {
             imageAdmission.finish("cancelled")
             safeSendToWindow(window, channel, { type: "done" })
@@ -6891,6 +7021,14 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           return
         }
       }
+      const initialInvokeCoordinatorRequest = resolveCoordinatorModeRequest(
+        controls?.userText ?? message,
+        initialInvokeMetadata,
+        {
+          allowForcedRequests:
+            messageControlsEnabled && allowsForcedCoordinatorRequests(initialInvokeMetadata)
+        }
+      )
       let modelInputMessage = message
       let routingMessage = message
       let rootUserPrompt = message
@@ -6920,7 +7058,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         !isWorkflowNotificationInvoke &&
         !isBotInternalTurnInvoke
       ) {
-        const goalCommand = parseGoalSlashCommand(message)
+        const goalCommand = parseGoalSlashCommand(message, controls)
         if (goalCommand.type === "set" || goalCommand.type === "resume") {
           userMessageId = userMessageId?.trim() || uuid()
         }
@@ -7105,7 +7243,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                 return
               }
               const validatedGoalText = validateGoalText(goalCommand.text)
-              const transportPayload = extractGoalTransportPayload(message)
+              const transportPayload = controls ? controls.skillBlock ?? "" : extractGoalTransportPayload(message)
+              // Keep the ordered source (including any image slots) on the launch
+              // turn only. Persistence receives just the objective and metadata.
+              const launchPayload = controls?.attachmentNames.length ? message : transportPayload
               if (!getThreadWorkspacePath(threadId)) {
                 safeSendToWindow(window, channel, {
                   type: "error",
@@ -7157,7 +7298,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               })
               persistGoalUserMessage(
                 threadId,
-                buildPersistedGoalSetUserMessage(goalCommand.displayText, transportPayload),
+                buildPersistedGoalSetUserMessage(goalCommand.displayText, transportPayload, controls?.attachmentNames),
                 goal.goalId,
                 goal.activeWindowId,
                 userMessageId
@@ -7172,7 +7313,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               rootUserPrompt = goal.objective
               routingMessage = buildGoalRoutingMessage(goal)
               modelInputMessage = appendGoalExplicitSkillContext(
-                appendGoalStartTurnContext(buildGoalStartPrompt(goal), transportPayload),
+                appendGoalStartTurnContext(buildGoalStartPrompt(goal), launchPayload),
                 goal
               )
             }
@@ -7231,6 +7372,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               )
             ) {
               return { threadContextChanged: true as const }
+            }
+            if (request.referencedDesignSnapshotIds !== undefined && runExecutionContext.source === "desktop") {
+              await validateDesignReferences()
             }
             const initialController = activeRuns.get(threadId)
             if (initialController && isTrustedCoordinatorNotificationInvoke) {
@@ -7371,6 +7515,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             const errorMessage = error instanceof Error ? error.message : String(error)
             safeSendToWindow(window, channel, { type: "error", error: errorMessage })
             safeSendToWindow(window, channel, { type: "done" })
+            if (shouldReportDesktopFailure) scheduleDesktopTurnFailure(threadId, runToken, error)
           }
         })
         pendingPhysicalStreamRunSetupGuard = physicalStreamRunSetupGuard
@@ -7390,7 +7535,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             disposeTurnRuntimeState(threadId, turnState)
           }
         })
-        const trimmedInitialMessage = message.trimStart()
+        const trimmedInitialMessage = (controls?.userText ?? message).trimStart()
         const shouldDeferUserTranscriptForModeCommit =
           initialInvokeCoordinatorRequest.source === "message-prefix"
         const goalTranscriptBoundary =
@@ -7403,17 +7548,16 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           (trimmedInitialMessage.startsWith(WORKFLOW_NOTIFICATION_TURN_TRIGGER) ||
             trimmedInitialMessage.startsWith(WORKFLOW_NOTIFICATION_MARKER_PREFIX) ||
             containsCoordinatorInternalMarker(message))
+        const historyRow = getThreadCore(threadId)
+        const botInputProjections = runExecutionContext.source === "bot" && runExecutionContext.persistedUserInputProjections
+          ? runExecutionContext.persistedUserInputProjections
+          : providerInputProjection(threadId, historyRow)
         const durableRuntimeTailSetup = await awaitPhysicalStreamRunSetup({
           guard: physicalStreamRunSetupGuard,
           operation: async () => {
             const tail = await getDurableRuntimeTail(threadId, {
               excludeMessages: userMessageId ? [{ id: userMessageId, role: "user" }] : [],
-              userInputProjections: runExecutionContext.source === "bot" && runExecutionContext.persistedUserInputProjections
-                ? runExecutionContext.persistedUserInputProjections
-                : (() => {
-                    const row = getThreadCore(threadId)
-                    return row ? botHistoryInputProjection(threadId, row) : undefined
-                  })(),
+              userInputProjections: botInputProjections,
               allowBoundedCheckpointRecovery
             })
             if (tail.persistedMessages.length > 0 && tail.checkpointHasInterrupt) {
@@ -7427,7 +7571,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         if (durableRuntimeTailSetup.status === "abandoned") return
         const durableRuntimeTail = durableRuntimeTailSetup.value
         let userTranscriptMessagePersisted = false
-        let visibleTranscriptUserMessage = message
+        if (runExecutionContext.source === "bot" && runExecutionContext.botAttachmentPresentation !== undefined)
+          attachmentPresentation = runExecutionContext.botAttachmentPresentation
+        let visibleTranscriptUserMessage = attachmentPresentation ?? message
         // A managed transport resolves its skill out of band (trustedExplicitSkill)
         // and hands us prose whose own markers were already neutralized, so the
         // transcript would carry no record that a skill was chosen at all — the
@@ -7447,6 +7593,19 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             .filter(Boolean)
             .join("\n\n")
         }
+        const labelRanges = attachmentPresentation === undefined ? undefined :
+          runExecutionContext.source === "bot" ? runExecutionContext.botAttachmentLabelRanges :
+          attachmentLabelRanges(visibleTranscriptUserMessage, request.attachmentInputs ?? request.attachmentPresentationV2)
+        const presentationControls = {
+          fileInfoPositions: !labelRanges ? undefined : runExecutionContext.source === "bot"
+            ? runExecutionContext.botFileInfoPositions
+            : fileInfoPositions(request.attachmentInputs ?? request.attachmentPresentationV2),
+          skill: Boolean(runExecutionContext.trustedExplicitSkill ||
+            (controls?.skillBlock && visibleTranscriptUserMessage.trimEnd().endsWith(controls.skillBlock))),
+          browser: runExecutionContext.source === "bot"
+            ? Boolean(runExecutionContext.botAttachmentBrowser) : Boolean(controls?.browser)
+        }
+        const originalPresentation = visibleTranscriptUserMessage
         let prefixedCoordinatorModeCommitted = false
 
         // A coordinator prefix is both a mode transition request and the first
@@ -7459,7 +7618,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             guard: physicalStreamRunSetupGuard,
             operation: async () => {
               const committedPrefix = await commitGuardedInitialCoordinatorPrefix({
-                rawMessage: message,
+                rawMessage: attachmentPresentation ?? message,
                 prefixStrippedMessage: initialInvokeCoordinatorRequest.message,
                 withMutation: (operation) =>
                   workflowRunManager.withThreadTransitionLease(threadId, () =>
@@ -7502,7 +7661,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                     threadId,
                     visibleMessage,
                     userMessageId,
-                    goalTranscriptBoundary
+                    goalTranscriptBoundary,
+                    attachmentPresentation !== undefined,
+                    visibleMessage === originalPresentation ? labelRanges : undefined,
+                    visibleMessage === originalPresentation ? presentationControls : undefined
                   ),
                 onRollbackError: (rollbackError) => {
                   console.error(
@@ -7537,9 +7699,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         ) {
           userTranscriptMessagePersisted = persistVisibleUserTranscriptMessage(
             threadId,
-            isBotCommandNotificationInvoke ? "后台命令结果" : message,
+            isBotCommandNotificationInvoke ? "后台命令结果" : visibleTranscriptUserMessage,
             userMessageId,
-            goalTranscriptBoundary
+            goalTranscriptBoundary,
+            attachmentPresentation !== undefined,
+            visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined,
+            visibleTranscriptUserMessage === originalPresentation ? presentationControls : undefined
           )
         }
         if (runExecutionContext.remotePolicy?.disableHooks)
@@ -7986,7 +8151,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           outcome: AgentTurnEndEvent["outcome"],
           code: AutoModeTerminalCode,
           terminalMessage?: string,
-          terminalError?: unknown
+          terminalError?: unknown,
+          errorDetail?: ApiErrorSummary
         ): void => {
           autoModeTerminal = createAutoModeTerminal(outcome, code, terminalMessage, terminalError)
           // Failures are reported to the renderer and then swallowed, so this
@@ -8000,7 +8166,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             code,
             ...(coordinatorNotificationsEnteredContext ? { coordinatorNotificationDelivered: true } : {}),
             ...(terminalMessage ? { message: terminalMessage } : {}),
-            ...(terminalError !== undefined ? { error: terminalError } : {})
+            ...(terminalError !== undefined ? { error: terminalError } : {}),
+            ...(errorDetail ? { errorDetail: toApiErrorSummary(errorDetail) } : {})
           })
         }
         // Actual model used after failover — hoisted for catch/finally routing feedback
@@ -8081,6 +8248,16 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               console.warn("[Agent] Failed to parse thread metadata, using empty object")
           })
           metadata = parsedThreadMetadata.metadata
+          // 需求会话在创建时把允许使用的技能（含所选技能的子技能）写入线程 metadata。
+          // 这里仅为需求会话读取该名单；旧会话没有保存名单时使用需求模块定义的默认技能，
+          // 旧会话保存的空数组也使用默认技能；格式无效的名单会报错。
+          // 写入现有 remotePolicy 后，后续的用户消息技能校验和 Agent 运行时都会复用同一份
+          // allowedSkillNames，避免在通用执行流程中另建一套技能加载规则。
+          const allowedSkillNames = getRequirementAllowedSkillNames(metadata)
+          if (allowedSkillNames) runExecutionContext.remotePolicy = {
+            ...runExecutionContext.remotePolicy,
+            allowedSkillNames
+          }
           assertBotMockThreadEntry(metadata, runExecutionContext)
           console.log("[Agent] Thread metadata:", metadata)
 
@@ -8160,7 +8337,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           // survive the renderer→main chain). The prefix branch below neutralizes a
           // pasted prefix as ordinary text.
           const matchesWorkflowNotificationPrompt =
-            isWorkflowNotificationTurnMessage(message) ||
+            (!orderedInput && isWorkflowNotificationTurnMessage(message)) ||
             (continueBotTaskCheckpointId !== undefined && workflowNotificationClaim !== undefined)
           // Neutralize a pasted prefix of EITHER internal marker: the TURN trigger OR
           // the V1 notification marker. The renderer AND the export path both hide any
@@ -8257,7 +8434,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           } else if (messageControlsEnabled && hasWorkflowNotificationPrefix) {
             effectiveMessage = neutralizeWorkflowPlumbingUserText(effectiveMessage)
             modelInputMessage = effectiveMessage
-            visibleTranscriptUserMessage = effectiveMessage
+            visibleTranscriptUserMessage = attachmentPresentation === undefined ? effectiveMessage :
+              neutralizeWorkflowPlumbingUserText(attachmentPresentation)
           }
 
           const hasCoordinatorNotificationPrefix = message
@@ -8321,6 +8499,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                 !botSkillDispatch && messageControlsEnabled &&
                 (runExecutionContext.source === "desktop" ||
                   runExecutionContext.allowTrustedTransportSkillMarker === true),
+              composerSkillBlock: controls ? controls.skillBlock ?? null : undefined,
               threadId,
               workspacePath,
               turnState,
@@ -8468,7 +8647,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             initialInvokeAgentMode
           )
           const coordinatorRequest = resolveCoordinatorModeRequest(effectiveMessage, metadata, {
-            allowForcedRequests: messageControlsEnabled && allowsForcedCoordinatorRequests(metadata)
+            allowForcedRequests: messageControlsEnabled && allowsForcedCoordinatorRequests(metadata) &&
+              (!controls || initialInvokeCoordinatorRequest.source === "message-prefix" ||
+                initialInvokeCoordinatorRequest.source === "environment")
           })
           effectiveMessage = coordinatorRequest.message
           if (
@@ -8477,7 +8658,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             containsCoordinatorInternalMarker(effectiveMessage)
           ) {
             effectiveMessage = neutralizeCoordinatorInternalUserText(effectiveMessage)
-            visibleTranscriptUserMessage = effectiveMessage
+            visibleTranscriptUserMessage = attachmentPresentation === undefined ? effectiveMessage :
+              neutralizeCoordinatorInternalUserText(attachmentPresentation)
           }
           if (
             !userTranscriptMessagePersisted &&
@@ -8489,7 +8671,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               threadId,
               visibleTranscriptUserMessage,
               userMessageId,
-              goalTranscriptBoundary
+              goalTranscriptBoundary,
+              attachmentPresentation !== undefined,
+              visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined,
+              visibleTranscriptUserMessage === originalPresentation ? presentationControls : undefined
             )
           }
 
@@ -8699,7 +8884,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                     threadId,
                     visibleTranscriptUserMessage,
                     userMessageId,
-                    goalTranscriptBoundary
+                    goalTranscriptBoundary,
+                    attachmentPresentation !== undefined,
+                    visibleTranscriptUserMessage === originalPresentation ? labelRanges : undefined,
+                    visibleTranscriptUserMessage === originalPresentation ? presentationControls : undefined
                   )
                 }
               })
@@ -8790,19 +8978,26 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             }
           }
 
-          const { approveChatImages, bindBotChatImages } = await import("../chat-images")
+          const { approveChatImages, bindBotChatImages, persistMessageDocuments } = await import("../chat-images")
           let approvedImages: SubmittedChatImage[] = []
           if (imageAdmission?.recovered) {
             effectiveMessage = imageAdmission.recovered.preparedText!
             approvedImages = imageAdmission.recovered.images
           } else if (imageAdmission) {
-            approvedImages = await approveChatImages(threadId, message, submittedImagePrompt ?? "", request.chatImages, userMessageId)
+            approvedImages = request.attachmentDelivery?.mode === "text" ? [] :
+              await approveChatImages(threadId, message, submittedImagePrompt ?? "", request.chatImages, userMessageId,
+                request.attachmentDelivery?.mode === "images")
             if (approvedImages.some(ref => effectiveMessage.split(chatImageMarker(ref)).length !== 2))
               throw new Error("获准的图片标记丢失或重复，请重新添加")
           } else if (submittedImagePrompt !== undefined && runExecutionContext.prepareBotChatImages) {
             approvedImages = await runExecutionContext.prepareBotChatImages(submittedImagePrompt, abortController.signal)
             for (const ref of approvedImages) {
               const marker = chatImageMarker(ref)
+              if (ref.layoutVersion === 2) {
+                if (submittedImagePrompt.split(marker).length !== 2 || effectiveMessage.split(marker).length !== 2)
+                  throw new Error("已确认的附件位置发生变化，请编辑后重新发送")
+                continue
+              }
               if (effectiveMessage.includes(marker)) throw new Error("图片标记不唯一，请重新添加")
               effectiveMessage += "\n\n" + marker
             }
@@ -8823,19 +9018,42 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           }
           const hasHistoryImages = (allowDesktopImages && await durableTailRequiresImages(threadId, durableRuntimeTail)) ||
             resumingBotImages
-          if (request.chatImages?.length && !approvedImages.length &&
+          if (!request.attachmentDelivery && request.chatImages?.length && !approvedImages.length &&
             !effectiveMessage.replace(/<attachment\b[^>]*media="image"[^>]*\/>/g, "").trim()) {
             throw new Error("输入处理后没有可提交的内容")
           }
-          const imageRouting = approvedImages.length || hasHistoryImages ? await resolveStandardTurnRouting({
-            taskSource: "chat", threadId, requiresImages: true, managedExecution,
+          const frozenAttachment = runExecutionContext.source === "bot" ? runExecutionContext.botAttachmentDelivery :
+            allowDesktopImages ? request.attachmentDelivery : undefined
+          // Only current or frozen images need a route before admission. History alone can
+          // fall back to ordinary text routing, which needs the final prompt and thread metadata.
+          const requiresImages = Boolean(approvedImages.length || resumingBotImages)
+          const imageRouting = frozenAttachment || request.legacyFrozenImageReplay || requiresImages ? await resolveStandardTurnRouting({
+            taskSource: "chat", threadId, requiresImages, attachmentDelivery: frozenAttachment, managedExecution,
+            legacyFrozenImageReplay: request.legacyFrozenImageReplay,
             continuation: resumingBotImages ? "resume" : undefined,
-            requestedModelId: modelId || parsedThreadMetadata.modelId,
+            requestedModelId: request.legacyFrozenImageReplay ? request.modelId : modelId || parsedThreadMetadata.modelId,
             routingMode: runExecutionContext.modelRoutingMode ?? getGlobalRoutingMode()
           }) : undefined
           throwIfInvokeAborted()
           if (imageAdmission || (allowDesktopImages && hasHistoryImages)) runExecutionContext.validateChatDocument?.()
+          validateAttachmentInputs?.()
           imageAdmission?.accept(effectiveMessage, approvedImages)
+          if (request.attachmentPresentationV2 && request.attachmentPresentationV2.files.length && userMessageId) {
+            const { persistPlainAttachmentInput } = await import("../bots/fork-input-projection")
+            persistPlainAttachmentInput(threadId, userMessageId, visibleTranscriptUserMessage, effectiveMessage)
+          }
+          const desktopInputs = request.attachmentInputs ?? request.attachmentPresentationV2
+          if (runExecutionContext.source === "desktop" && desktopInputs?.files.length && userMessageId &&
+              visibleTranscriptUserMessage === originalPresentation && labelRanges) {
+            try {
+              runExecutionContext.validateChatDocument?.()
+              persistMessageDocuments(threadId, userMessageId, visibleTranscriptUserMessage, desktopInputs,
+                Boolean(imageAdmission), runExecutionContext.attachmentOwner)
+            } catch {
+              // A failed optional preview must not turn an admitted request into a delivery error.
+              console.warn("[Attachments] Unable to save sent document preview")
+            }
+          }
           if (runExecutionContext.source === "bot" && approvedImages.length) {
             if (!userMessageId) throw new Error("Bot 图片消息缺少任务标识")
             const receipt = bindBotChatImages(threadId, userMessageId, message, effectiveMessage, approvedImages)
@@ -8894,9 +9112,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           let coordinatorNotificationHumanMessage: string | undefined
           let persistedCoordinatorTurnPromptForMetadata: string | undefined
           if (effectiveAgentMode === "coordinator") {
+            const composerSkillBlock = orderedInput ? controls?.skillBlock ?? null : undefined
             const parsedCoordinatorSelectedSkill =
-              extractCoordinatorSelectedSkill(effectiveMessage) ?? undefined
-            effectiveMessage = adaptCoordinatorSkillUseForWorkerDelegation(effectiveMessage)
+              extractCoordinatorSelectedSkill(effectiveMessage, composerSkillBlock) ?? undefined
+            effectiveMessage = adaptCoordinatorSkillUseForWorkerDelegation(effectiveMessage, composerSkillBlock)
             await coordinatorWorkerManager.restoreWorkersForThread({
               parentThreadId: threadId,
               workspacePath,
@@ -9073,8 +9292,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           const preparedRouting = imageRouting ?? await resolveStandardTurnRouting({
             taskSource: "chat",
             message: routingDecisionMessage || effectiveMessage,
+            historyImages: hasHistoryImages,
             threadId,
             requestedModelId,
+            threadMetadata: runExecutionContext.source === "desktop" ? metadata : undefined,
             managedExecution,
             routingMode: runExecutionContext.modelRoutingMode ?? getGlobalRoutingMode()
           })
@@ -9161,7 +9382,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                   "notification",
                   { turn: turnState, initial: true }
                 )
-            : effectiveMessage === message
+            : effectiveMessage === message && attachmentPresentation === undefined
               ? new HumanMessage({
                   id: userMessageId,
                   content: effectiveMessage,
@@ -9181,6 +9402,19 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                   }
                 })
 
+          if (userHumanMessage && attachmentPresentation !== undefined) {
+            userHumanMessage.additional_kwargs.cmb_attachment_layout_version = 2
+            if (labelRanges && visibleTranscriptUserMessage === originalPresentation)
+              userHumanMessage.additional_kwargs.cmb_attachment_label_ranges = labelRanges
+            if (visibleTranscriptUserMessage === originalPresentation && (presentationControls.skill || presentationControls.browser || presentationControls.fileInfoPositions?.length))
+              userHumanMessage.additional_kwargs.cmb_attachment_controls = presentationControls
+          }
+          if (userHumanMessage && runExecutionContext.source === "bot" && runExecutionContext.botAttachmentInput !== undefined)
+            userHumanMessage.additional_kwargs[BOT_ATTACHMENT_INPUT_KEY] = runExecutionContext.botAttachmentInput
+          if (frozenAttachment && userHumanMessage) {
+            userHumanMessage.additional_kwargs.cmb_attachment_delivery = frozenAttachment
+            if (runExecutionContext.source === "bot") userHumanMessage.additional_kwargs.cmb_chat_images_source = "bot"
+          }
           if (approvedImages.length && userHumanMessage) {
             userHumanMessage.additional_kwargs.cmb_chat_images = approvedImages
             if (runExecutionContext.source === "bot")
@@ -9269,6 +9503,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           }
           const invokeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: runExecutionContext.source,
+            designAccess: invokeDesignAccess,
             runLease: {
               owner: runExecutionContext.localRunLease?.owner ?? "desktop",
               runId: runToken
@@ -9276,14 +9511,30 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             baseOptions: () => ({
               subagentLifecycle: subagentLifecycle.callbacks,
               threadId,
+              attachmentDelivery: frozenAttachment,
+              botHistory: {
+                currentId: runExecutionContext.source === "bot" ? userMessageId : undefined,
+                projections: botInputProjections
+              },
+              ...(runExecutionContext.source === "bot" ? {
+                onAttachmentDeliveryAttempt: runExecutionContext.onBotAttachmentDeliveryAttempt,
+                onAttachmentDeliveryConfirmed: runExecutionContext.onBotAttachmentDeliveryConfirmed,
+                onAttachmentDeliveryRejected: runExecutionContext.onBotAttachmentDeliveryRejected
+              } : {}),
+              desktopHistory: { currentId: allowDesktopImages && frozenAttachment ? userMessageId : undefined },
               chatImageMessageScope: allowDesktopImages ? {
-                source: "desktop", messageId: approvedImages.length ? userMessageId : undefined
+                source: "desktop", messageId: frozenAttachment || approvedImages.length ? userMessageId : undefined
               } :
-                runExecutionContext.source === "bot" && (approvedImages.length || resumingBotImages) ? {
+                runExecutionContext.source === "bot" && (frozenAttachment || approvedImages.length || resumingBotImages) ? {
                   messageId: resumingBotImages ? botResumeMessageId : userMessageId,
                   validateAccess: runExecutionContext.validateBotChatImageAccess
                 } : undefined,
               validateChatDocument: allowDesktopImages ? runExecutionContext.validateChatDocument : undefined,
+              ...(imageAdmission && request.attachmentDelivery ? {
+                onAttachmentDeliveryAttempt: () => imageAdmission!.dispatching(),
+                onAttachmentDeliveryConfirmed: () => imageAdmission!.confirmed(),
+                onAttachmentDeliveryRejected: () => imageAdmission!.deliveryRejected()
+              } : {}),
               outputStyle: getRequestedOutputStyle(metadata),
               currentRunMessageQueueOwnerToken: runToken,
               onPrimaryModelRequestState:
@@ -9341,10 +9592,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               disableSubagents: shouldDisableNormalModeSubagents(effectiveAgentMode, metadata),
               traceContext: runtimeTraceContext,
               soloTaskTraceManager,
-              retryHooks: buildModelRetryHooks(window, channel, () =>
-                isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
-              ),
-              maxRetryAttempts: getMaxRetryAttemptsForRoutingMode(),
+                retryHooks: buildModelRetryHooks(
+                  window,
+                  channel,
+                  () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
+                  harnessAgentContext.managedExecution ? threadId : undefined
+                ),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
@@ -9438,13 +9691,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               usedModelId = candidateId
               break
             } catch (err) {
-              if (!isRetryableApiError(err)) throw err
+              const attempt = getStandardTurnFailoverAttempt(preparedRouting, candidateId, err)
+              if (!attempt) throw err
               lastInitializationError = err
-              failoverAttempts.push({
-                modelId: candidateId,
-                error: String(err),
-                timestamp: Date.now()
-              })
+              failoverAttempts.push(attempt)
               console.warn(`[Agent][Failover] ${candidateId} failed: ${err}, trying next...`)
               // Keep isFirstAttempt=true: init-time errors (createAgentRuntime / agent.stream)
               // happen before any graph tick, so HumanMessage is NOT yet checkpointed.
@@ -9470,40 +9720,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           // Notify frontend if failover happened — update model display + context window
           const notifyFailover = (): void => {
             if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-            if (failoverAttempts.length > 0 && usedModelId !== effectiveModelId) {
-              const usedCfg = getModelConfigByRef(usedModelId)
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "routing_result",
-                  resolvedModelId: usedModelId,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${failoverAttempts[0].modelId}`
-                }
-              })
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "model_failover",
-                  attempts: failoverAttempts,
-                  activeModelId: usedModelId
-                }
-              })
-              // P2: persist failover model + sticky in a single atomic write
-              rememberRoutingDecision(
-                threadId,
-                {
-                  resolvedModelId: usedModelId!,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${failoverAttempts[0].modelId}`,
-                  fallbackChain: [],
-                  layer: "pinned"
-                },
-                usedModelId!
-              )
-              // Update effectiveModelId for downstream trace/feedback
-              effectiveModelId = usedModelId
-            }
+            if (!usedModelId || usedModelId === effectiveModelId || failoverAttempts.length === 0) return
+            invokeRoutingResult = publishTurnModelFailover(
+              window, channel, threadId, ensureTurnId(turnState, threadId, "invoke"), usedModelId, failoverAttempts
+            )
+            effectiveModelId = usedModelId
           }
           notifyFailover()
 
@@ -10035,19 +10256,14 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             label: string
           ): Promise<boolean> => {
             if (isHookHaltError(error) || error instanceof StreamTranscriptRollbackError) throw error
-            if (!isRetryableApiError(error) || remainingCandidates.length === 0) {
-              return false
-            }
+            if (remainingCandidates.length === 0) return false
+            const attempt = getStandardTurnFailoverAttempt(preparedRouting, usedModelId, error)
+            if (!attempt) return false
             if (abortController.signal.aborted) throw error
 
-            const failedModelId = usedModelId ?? "unknown"
-            failoverAttempts.push({
-              modelId: failedModelId,
-              error: String(error),
-              timestamp: Date.now()
-            })
+            failoverAttempts.push(attempt)
             console.warn(
-              `[Agent][Failover] ${label} ${failedModelId} failed: ${error}, trying next...`
+              `[Agent][Failover] ${label} ${attempt.modelId} failed: ${error}, trying next...`
             )
 
             if (!abortController.signal.aborted) {
@@ -10151,19 +10367,14 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               }
               clearStreamDisconnectRetry(window, channel)
               const error = retry.error
-              if (!isRetryableApiError(error) || remainingCandidates.length === 0) {
-                throw error
-              }
+              if (remainingCandidates.length === 0) throw error
+              const attempt = getStandardTurnFailoverAttempt(preparedRouting, usedModelId, error)
+              if (!attempt) throw error
               if (abortController.signal.aborted) throw error
 
-              const failedModelId = usedModelId ?? "unknown"
-              failoverAttempts.push({
-                modelId: failedModelId,
-                error: String(error),
-                timestamp: Date.now()
-              })
+              failoverAttempts.push(attempt)
               console.warn(
-                `[Agent][Failover] Mid-stream ${failedModelId} failed: ${error}, trying next...`
+                `[Agent][Failover] Mid-stream ${attempt.modelId} failed: ${error}, trying next...`
               )
 
               if (!abortController.signal.aborted) {
@@ -10938,13 +11149,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                         apiKey: config.apiKey,
                         ...getModelClientOptions(config, { sessionId: threadId }),
                         maxTokens: config.maxOutputTokens,
-                        ...samplingFields(config.model, {
-                          temperature: config.temperature,
-                          topP: config.topP
-                        }),
-                        modelKwargs: {
-                          ...topKModelKwargs(config.model, config.topK)
-                        }
+                        ...samplingFields(config),
+                        modelKwargs: topKModelKwargs(config.topK)
                       })
                     }
 
@@ -11202,10 +11408,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             pauseActiveGoalForRuntimeStop(`Agent run failed: ${errMsg}`)
             console.error("[Agent] Error:", error)
             if (!stopHookFired) {
-              const stopFailureErrorCode = extractErrorDetail(
-                error,
-                lastFetchErrorByChannel.get(channel)
-              ).code
+              const stopFailureErrorCode = extractErrorDetail(error).code
               const stopFailureContext: HookContext = {
                 workspacePath: sessionWorkspacePath,
                 sessionId: threadId,
@@ -11233,7 +11436,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             // Sent BEFORE the error event: the error event terminates the stream
             // in the renderer (useStream), so any custom event sent after it is
             // dropped. error_detail must go first to populate the detail card.
-            emitErrorDetail(window, channel, error, {
+            const errorDetail = emitErrorDetail(window, channel, error, {
               modelId: usedModelId,
               ...(isCoordinatorNotificationTurn ? { coordinatorNotificationRunId: runToken } : {})
             })
@@ -11241,6 +11444,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               type: "error",
               error: errMsg
             })
+            if (shouldReportDesktopFailure && !isInternalNotificationTurn && !autoModeTerminal) {
+              scheduleDesktopTurnFailure(threadId, runToken, error, errorDetail)
+            }
             if (runExecutionContext.source !== "bot") {
               notifyIfBackground("❌ 任务失败", errMsg)
             }
@@ -11261,7 +11467,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                 lastInputTokens: highWaterInputTokens > 0 ? highWaterInputTokens : undefined
               })
             }
-            markAutoModeTerminal("error", "provider_error", errMsg, error)
+            markAutoModeTerminal("error", "provider_error", errMsg, error, errorDetail)
             turnStateShouldDispose = true
           } else {
             notifyManagedAgentRunCancelled(runExecutionContext)
@@ -11499,7 +11705,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
     const validateChatDocument = () => { assertChatAttachmentWindow(event, getChatWindow) }
     const imageInvoke = request.chatImages?.length ? trackDesktopImageInvoke(request.threadId) : undefined
     void startAgentRun(request, createBrowserWindowAgentRunDelivery(window), {
-      source: "desktop", validateChatDocument, signal: imageInvoke?.signal
+      source: "desktop", validateChatDocument, attachmentOwner: event.sender.id, signal: imageInvoke?.signal
     })
       .then((handle) => {
         void handle.completion.finally(imageInvoke?.release).catch((error) => {
@@ -11528,7 +11734,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       const window = chatWindowForSender(event, getChatWindow)
       if (!window) return
       const channel = resolveAgentStreamRequestChannel(`agent:stream:${threadId}`, streamRequestId)
-      lastFetchErrorByChannel.delete(channel)
+      retryCandidateByChannel.delete(channel)
       lastFailoverByChannel.delete(channel)
       console.log("[Agent] Received resume request:", { threadId, command, modelId })
 
@@ -11847,6 +12053,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             const errorMessage = error instanceof Error ? error.message : String(error)
             safeSendToWindow(window, channel, { type: "error", error: errorMessage })
             safeSendToWindow(window, channel, { type: "done" })
+            scheduleDesktopTurnFailure(threadId, runToken, error)
           }
         })
         pendingPhysicalStreamRunSetupGuard = physicalStreamRunSetupGuard
@@ -12216,25 +12423,32 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         try {
           const requestedModelIdResume = modelId || (metadata.model as string | undefined)
           const resumeRow = getThreadCore(threadId)
-          const resumeDurableRuntimeTail = await getDurableRuntimeTail(threadId, {
-            userInputProjections: resumeRow ? botHistoryInputProjection(threadId, resumeRow) : undefined
-          })
+          const botInputProjections = providerInputProjection(threadId, resumeRow)
           const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
+          const resumeDurableRuntimeTail = await getDurableRuntimeTail(threadId, {
+            activeAttachmentMessageId: metadata.botHostId === "local" ? undefined : imageOriginId,
+            userInputProjections: botInputProjections
+          })
           const exactResumeImageId = imageOriginId &&
             checkpointDesktopImageMessageIds(resumeDurableRuntimeTail.checkpointTuple?.checkpoint).includes(imageOriginId)
             ? imageOriginId : undefined
-          if (metadata.botHostId !== "local" && imageOriginId &&
-              getCheckpointUserMessageIndex(resumeDurableRuntimeTail.checkpointTuple?.checkpoint, imageOriginId) >= 0) {
+          const checkpointAttachmentId = metadata.botHostId !== "local" && imageOriginId &&
+            getCheckpointUserMessageIndex(resumeDurableRuntimeTail.checkpointTuple?.checkpoint, imageOriginId) >= 0 ? imageOriginId : undefined
+          if (checkpointAttachmentId) {
             const { trackContinuedChatImageSubmission } = await import("../chat-images")
-            releaseResumeImage = trackContinuedChatImageSubmission(threadId, imageOriginId)
-            if (releaseResumeImage) resumeImageMessageId = imageOriginId
+            releaseResumeImage = trackContinuedChatImageSubmission(threadId, checkpointAttachmentId)
+            if (releaseResumeImage) resumeImageMessageId = checkpointAttachmentId
           }
+          const deliveryResume = checkpointAttachmentId
+            ? (await import("../chat-images")).continuedChatAttachmentDelivery(threadId, checkpointAttachmentId) : undefined
           const preparedResumeRouting = await resolveStandardTurnRouting({
-            requiresImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, resumeDurableRuntimeTail),
+            attachmentDelivery: deliveryResume?.attachmentDelivery,
+            historyImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, resumeDurableRuntimeTail),
             taskSource: "chat",
             threadId,
             continuation: "resume",
             requestedModelId: requestedModelIdResume,
+            threadMetadata: metadata,
             routingMode: getGlobalRoutingMode()
           })
           throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
@@ -12292,11 +12506,15 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           turnState.fileChangeTurnId = fileOwner.value
           const resumeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
+            designAccess: designAccessForThread(threadId, resumeThreadIncarnation),
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: resumeSubagentLifecycle.callbacks,
+              ...deliveryResume,
+              botHistory: { projections: botInputProjections },
+              desktopHistory: { currentId: deliveryResume ? checkpointAttachmentId : undefined },
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
-                source: "desktop", messageId: exactResumeImageId
+                source: "desktop", messageId: deliveryResume ? checkpointAttachmentId : exactResumeImageId
               },
               validateChatDocument: () => { assertChatAttachmentWindow(event, getChatWindow) },
               threadId,
@@ -12314,10 +12532,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               abortSignal: abortController.signal,
               ...foregroundToolPolicy(resumeAgentMode, metadata),
               agentMode: resumeAgentMode,
-              retryHooks: buildModelRetryHooks(window, channel, () =>
-                isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
+              retryHooks: buildModelRetryHooks(
+                window,
+                channel,
+                () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
+                harnessAgentContext.managedExecution ? threadId : undefined
               ),
-              maxRetryAttempts: getMaxRetryAttemptsForRoutingMode(),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
@@ -12357,13 +12577,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               resumeErrorModelId = candidateId
               break
             } catch (err) {
-              if (!isRetryableApiError(err)) throw err
+              const attempt = getStandardTurnFailoverAttempt(preparedResumeRouting, candidateId, err)
+              if (!attempt) throw err
               lastInitializationError = err
-              resumeFailoverAttempts.push({
-                modelId: candidateId,
-                error: String(err),
-                timestamp: Date.now()
-              })
+              resumeFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Resume] ${candidateId} failed: ${err}, trying next...`
               )
@@ -12391,38 +12608,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           // Notify frontend + persist routing state if failover happened
           const notifyResumeFailover = (): void => {
             if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-            if (resumeFailoverAttempts.length > 0 && resumeUsedModelId !== effectiveResumeModelId) {
-              const usedCfg = getModelConfigByRef(resumeUsedModelId)
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "routing_result",
-                  resolvedModelId: resumeUsedModelId,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${resumeFailoverAttempts[0].modelId}`
-                }
-              })
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "model_failover",
-                  attempts: resumeFailoverAttempts,
-                  activeModelId: resumeUsedModelId
-                }
-              })
-              // P2: persist failover model + sticky in a single atomic write
-              rememberRoutingDecision(
-                threadId,
-                {
-                  resolvedModelId: resumeUsedModelId!,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${resumeFailoverAttempts[0].modelId}`,
-                  fallbackChain: [],
-                  layer: "pinned"
-                },
-                resumeUsedModelId!
-              )
-            }
+            if (!resumeUsedModelId || resumeUsedModelId === effectiveResumeModelId || resumeFailoverAttempts.length === 0) return
+            publishTurnModelFailover(
+              window, channel, threadId, ensureTurnId(turnState, threadId, "resume"), resumeUsedModelId, resumeFailoverAttempts
+            )
           }
           notifyResumeFailover()
 
@@ -12544,14 +12733,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               }
               clearStreamDisconnectRetry(window, channel)
               const error = retry.error
-              if (!isRetryableApiError(error) || resumeRemainingCandidates.length === 0) throw error
+              if (resumeRemainingCandidates.length === 0) throw error
+              const attempt = getStandardTurnFailoverAttempt(preparedResumeRouting, resumeUsedModelId, error)
+              if (!attempt) throw error
               if (abortController.signal.aborted) throw error
 
-              resumeFailoverAttempts.push({
-                modelId: resumeUsedModelId ?? "unknown",
-                error: String(error),
-                timestamp: Date.now()
-              })
+              resumeFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Resume] Mid-stream ${resumeUsedModelId} failed: ${error}, trying next...`
               )
@@ -12802,11 +12989,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               boundaryGoalActiveWindowId
             )
             // Before the error event — see note in agent:invoke handler.
-            emitErrorDetail(window, channel, error, { modelId: resumeErrorModelId })
+            const errorDetail = emitErrorDetail(window, channel, error, { modelId: resumeErrorModelId })
             safeSendToWindow(window, channel, {
               type: "error",
               error: error instanceof Error ? error.message : "Unknown error"
             })
+            scheduleDesktopTurnFailure(threadId, runToken, error, errorDetail)
           } else {
             interruptedForkBoundary = {
               turnId: turnState.turnId,
@@ -12907,7 +13095,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
     if (!window) return
     const { threadId, streamRequestId, decision } = params
     const channel = resolveAgentStreamRequestChannel(`agent:stream:${threadId}`, streamRequestId)
-    lastFetchErrorByChannel.delete(channel)
+    retryCandidateByChannel.delete(channel)
     lastFailoverByChannel.delete(channel)
     const boundaryGoal = goalManager.getActive(threadId)
     const boundaryGoalId = boundaryGoal?.goalId ?? null
@@ -12929,6 +13117,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
 
     // Get workspace path from thread metadata - REQUIRED
     const thread = getThread(threadId)
+    const interruptDesignAccess = designAccessForThread(
+      threadId,
+      thread ? captureThreadIncarnation(thread) : null
+    )
     const parsedThreadMetadata = parseStandardThreadMetadata(thread?.metadata, {
       onParseError: () =>
         console.warn("[Agent] Failed to parse thread metadata, using empty object")
@@ -13058,6 +13250,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           const errorMessage = error instanceof Error ? error.message : String(error)
           safeSendToWindow(window, channel, { type: "error", error: errorMessage })
           safeSendToWindow(window, channel, { type: "done" })
+          scheduleDesktopTurnFailure(threadId, runToken, error)
         }
       })
       pendingPhysicalStreamRunSetupGuard = physicalStreamRunSetupGuard
@@ -13425,23 +13618,33 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
       physicalStreamRunSetupGuard.handoff()
       pendingPhysicalStreamRunSetupGuard = undefined
       try {
-        const interruptTail = await getDurableRuntimeTail(threadId)
         const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
+        const interruptRow = getThreadCore(threadId)
+        const botInputProjections = providerInputProjection(threadId, interruptRow)
+        const interruptTail = await getDurableRuntimeTail(threadId, {
+          activeAttachmentMessageId: metadata.botHostId === "local" ? undefined : imageOriginId,
+          userInputProjections: botInputProjections
+        })
         const exactInterruptImageId = imageOriginId &&
           checkpointDesktopImageMessageIds(interruptTail.checkpointTuple?.checkpoint).includes(imageOriginId)
           ? imageOriginId : undefined
-        if (metadata.botHostId !== "local" && imageOriginId &&
-            getCheckpointUserMessageIndex(interruptTail.checkpointTuple?.checkpoint, imageOriginId) >= 0) {
+        const checkpointAttachmentId = metadata.botHostId !== "local" && imageOriginId &&
+          getCheckpointUserMessageIndex(interruptTail.checkpointTuple?.checkpoint, imageOriginId) >= 0 ? imageOriginId : undefined
+        if (checkpointAttachmentId) {
           const { trackContinuedChatImageSubmission } = await import("../chat-images")
-          releaseInterruptImage = trackContinuedChatImageSubmission(threadId, imageOriginId)
-          if (releaseInterruptImage) interruptImageMessageId = imageOriginId
+          releaseInterruptImage = trackContinuedChatImageSubmission(threadId, checkpointAttachmentId)
+          if (releaseInterruptImage) interruptImageMessageId = checkpointAttachmentId
         }
+        const deliveryInterrupt = checkpointAttachmentId
+          ? (await import("../chat-images")).continuedChatAttachmentDelivery(threadId, checkpointAttachmentId) : undefined
         const preparedInterruptRouting = await resolveStandardTurnRouting({
-          requiresImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, interruptTail),
+          attachmentDelivery: deliveryInterrupt?.attachmentDelivery,
+          historyImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, interruptTail),
           taskSource: "chat",
           threadId,
           continuation: "interrupt",
           requestedModelId: modelId ?? undefined,
+          threadMetadata: metadata,
           routingMode: getGlobalRoutingMode()
         })
         throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
@@ -13483,11 +13686,15 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           turnState.fileChangeTurnId = fileOwner.value
           const interruptRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
+            designAccess: interruptDesignAccess,
             runLease: { owner: "desktop", runId: runToken },
             baseOptions: () => ({
               subagentLifecycle: interruptSubagentLifecycle.callbacks,
+              ...deliveryInterrupt,
+              botHistory: { projections: botInputProjections },
+              desktopHistory: { currentId: deliveryInterrupt ? checkpointAttachmentId : undefined },
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
-                source: "desktop", messageId: exactInterruptImageId
+                source: "desktop", messageId: deliveryInterrupt ? checkpointAttachmentId : exactInterruptImageId
               },
             validateChatDocument: () => { assertChatAttachmentWindow(event, getChatWindow) },
               threadId,
@@ -13506,10 +13713,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               abortSignal: abortController.signal,
               ...foregroundToolPolicy(interruptAgentMode, metadata),
               agentMode: interruptAgentMode,
-              retryHooks: buildModelRetryHooks(window, channel, () =>
-                isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
+              retryHooks: buildModelRetryHooks(
+                window,
+                channel,
+                () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
+                harnessAgentContext.managedExecution ? threadId : undefined
               ),
-              maxRetryAttempts: getMaxRetryAttemptsForRoutingMode(),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
@@ -13546,13 +13755,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               interruptErrorModelId = candidateId
               break
             } catch (err) {
-              if (!isRetryableApiError(err)) throw err
+              const attempt = getStandardTurnFailoverAttempt(preparedInterruptRouting, candidateId, err)
+              if (!attempt) throw err
               lastInitializationError = err
-              intFailoverAttempts.push({
-                modelId: candidateId,
-                error: String(err),
-                timestamp: Date.now()
-              })
+              intFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Interrupt] ${candidateId} failed: ${err}, trying next...`
               )
@@ -13578,38 +13784,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           // Notify frontend + persist routing state if failover happened
           const notifyIntFailover = (): void => {
             if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-            if (intFailoverAttempts.length > 0 && intUsedModelId !== effectiveInterruptModelId) {
-              const usedCfg = getModelConfigByRef(intUsedModelId)
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "routing_result",
-                  resolvedModelId: intUsedModelId,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${intFailoverAttempts[0].modelId}`
-                }
-              })
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "model_failover",
-                  attempts: intFailoverAttempts,
-                  activeModelId: intUsedModelId
-                }
-              })
-              // P2: persist failover model + sticky in a single atomic write
-              rememberRoutingDecision(
-                threadId,
-                {
-                  resolvedModelId: intUsedModelId!,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${intFailoverAttempts[0].modelId}`,
-                  fallbackChain: [],
-                  layer: "pinned"
-                },
-                intUsedModelId!
-              )
-            }
+            if (!intUsedModelId || intUsedModelId === effectiveInterruptModelId || intFailoverAttempts.length === 0) return
+            publishTurnModelFailover(
+              window, channel, threadId, ensureTurnId(turnState, threadId, "interrupt"), intUsedModelId, intFailoverAttempts
+            )
           }
           notifyIntFailover()
 
@@ -13725,14 +13903,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               }
               clearStreamDisconnectRetry(window, channel)
               const error = retry.error
-              if (!isRetryableApiError(error) || intRemainingCandidates.length === 0) throw error
+              if (intRemainingCandidates.length === 0) throw error
+              const attempt = getStandardTurnFailoverAttempt(preparedInterruptRouting, intUsedModelId, error)
+              if (!attempt) throw error
               if (abortController.signal.aborted) throw error
 
-              intFailoverAttempts.push({
-                modelId: intUsedModelId ?? "unknown",
-                error: String(error),
-                timestamp: Date.now()
-              })
+              intFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Interrupt] Mid-stream ${intUsedModelId} failed: ${error}, trying next...`
               )
@@ -13995,11 +14171,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             boundaryGoalActiveWindowId
           )
           // Before the error event — see note in agent:invoke handler.
-          emitErrorDetail(window, channel, error, { modelId: interruptErrorModelId })
+          const errorDetail = emitErrorDetail(window, channel, error, { modelId: interruptErrorModelId })
           safeSendToWindow(window, channel, {
             type: "error",
             error: error instanceof Error ? error.message : "Unknown error"
           })
+          scheduleDesktopTurnFailure(threadId, runToken, error, errorDetail)
         } else {
           interruptedForkBoundary = {
             turnId: turnState.turnId,

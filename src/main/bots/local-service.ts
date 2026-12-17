@@ -1,3 +1,5 @@
+import { deliveredHistoryInputs } from "./provider-input-projection"
+import { pendingBotSnapshotPaths } from "./file-job-recovery"
 import { sweepBotImageInputs } from "./image-import"
 import { getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
@@ -10,6 +12,7 @@ import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { openNativeSqliteDatabase, NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { isSqliteRecoveryFamilyAbsent } from "../db/sqlite-recovery-family"
 import { BotStore } from "./store"
+import { attachmentDisplayText, displayControls } from "../../shared/user-attachment-display"
 import { BotTelemetryReporter } from "./telemetry-reporter"
 import { buildEventContext, getEventReporter } from "../services/event-reporter"
 import { LocalBotHost } from "./host"
@@ -185,11 +188,13 @@ export function getLocalBotHost(): LocalBotHost {
     const store = new BotStore(
         database,
         Date.now,
-        (threadId, ids) => {
+        (threadId, ids, layoutOnly) => {
           const messages = new Map<string, string>()
-          for (const message of getThreadMessagesByIds(threadId, ids))
-            if (message.role === "user" && typeof message.content === "string")
-              messages.set(message.id, message.content)
+          for (const message of getThreadMessagesByIds(threadId, ids)) {
+            if (message.role !== "user") continue
+            const text = layoutOnly ? attachmentDisplayText(message.content) : message.content
+            if (typeof text === "string") messages.set(message.id, text)
+          }
           return messages
         },
         (threadId, messageId, desktopWork) => {
@@ -210,7 +215,8 @@ export function getLocalBotHost(): LocalBotHost {
           let body = message.role === "assistant" ? splitBotInlineReasoning(text).body : text
           if (message.role === "user") {
             const row = getThreadCore(threadId)
-            const admitted = row ? botHistoryInputProjection(threadId, row)?.([messageId], "reply").get(messageId) : undefined
+            const input = row && botHistoryInputProjection(threadId, row)
+            const admitted = deliveredHistoryInputs(threadId, [messageId], ids => input?.(ids, "reply") ?? new Map()).get(messageId)
             if (admitted === null) return null
             if (admitted !== undefined) body = admitted
           }
@@ -261,6 +267,8 @@ export function getLocalBotHost(): LocalBotHost {
             ordinal: message.ordinal!,
             role: message.role,
             text: body,
+            ...(message.role === "user" && attachmentDisplayText(message.content) !== undefined ? { attachmentLayoutVersion: 2 as const,
+              controls: body === text ? displayControls(message.content) : undefined } : {}),
             ...(preview ? { preview } : {})
           }
         },
@@ -334,7 +342,7 @@ export function getLocalBotHost(): LocalBotHost {
         },
         buildEventContext
       )
-    const reclaimImageInputs = () => sweepBotImageInputs(root => store.managedImageSnapshotPaths(root))
+    const reclaimImageInputs = () => sweepBotImageInputs(root => [...store.managedImageSnapshotPaths(root), ...pendingBotSnapshotPaths()])
       .catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
     void reclaimImageInputs()
     host = new LocalBotHost(
@@ -416,10 +424,23 @@ export function getLocalBotHost(): LocalBotHost {
     })
     setWorkConversationLookup((threadId) => host?.conversationLinks.forThread(threadId) ?? null)
     setBotHistoryInputSource({
+      nativeBotId(threadId, row) {
+        const metadata = JSON.parse(row.metadata || "{}")
+        if (metadata.botHostId !== "local" || metadata.botWorkId || metadata.botMockBindingId ||
+            typeof metadata.botId !== "string") return
+        const local = getLocalBotHost()
+        if (typeof metadata.botGroupId === "string")
+          return threadId === `group-${metadata.botGroupId}-${metadata.botId}` ?
+            local.getGroupMember(metadata.botGroupId, metadata.botId).id : undefined
+        const bot = local.getBot(metadata.botId)
+        return bot.threadId === threadId ? bot.id : undefined
+      },
       forkInputs: readForkInputProjections,
-      imageInput: (bot, work, message, id) => getLocalBotHost().desktopAttachmentPreviewInput(bot, id, undefined, work, message),
+      rememberPreviewSizes: (file, sizes) => getLocalBotHost().rememberPreviewSizes(file, sizes),
+      imageInputs: (bot, work, message, purpose) => getLocalBotHost().desktopMessagePreviewInputs(bot, message, work, purpose),
       legacyRequests: (...args) => host?.legacyHistoryRequests(...args) ?? [],
-      origins: (threadId, incarnation, ids, row) => host?.historicalMessageOrigins(threadId, incarnation, ids, true, row) ?? [],
+      origins: (threadId, incarnation, ids, row, purpose) =>
+        host?.historicalMessageOrigins(threadId, incarnation, ids, true, row, purpose) ?? [],
       works: threadId => host?.desktopDeliveryWorks(threadId) ?? [],
       inputs: (botId, threadId, ids, workIds, purpose) => host?.inputProjections(botId, threadId, ids, workIds, purpose) ?? new Map()
     })

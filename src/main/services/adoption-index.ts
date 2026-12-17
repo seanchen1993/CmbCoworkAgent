@@ -19,8 +19,7 @@ import { buildGitCommitUrl, type GitRemoteInfo } from "../utils/git-remote"
  *     hot-loop IO when many gen events fire in quick succession.
  */
 
-import type initSqlJs from "sql.js"
-import type { Database as SqlJsDatabase } from "sql.js"
+import initSqlJs, { Database as SqlJsDatabase } from "sql.js"
 import { randomUUID } from "crypto"
 import { deserialize, serialize } from "node:v8"
 import {
@@ -36,7 +35,7 @@ import {
   statSync,
   writeFileSync
 } from "fs"
-import { dirname, join } from "path"
+import { dirname, join, sep } from "path"
 import { getOpenworkDir } from "../storage"
 import { TRACE_OBSERVABILITY_SCHEMA_VERSION } from "../agent/trace/types"
 
@@ -52,24 +51,9 @@ function getAdoptionIndexPath(): string {
 // Module state
 // ─────────────────────────────────────────────────────────
 
-interface DeferredAdoptionIndex {
-  opening?: Promise<boolean>
-  failures: number
-  retryAt: number
-  nextWarningAt: number
-  evictedSkillRows: number
-  skills: Map<string, ThreadActiveSkillsRow>
-}
-
-// Match the active-thread attribution cache in proposal-window during storage outages.
-const MAX_DEFERRED_SKILL_THREADS = 200
-const unavailableDuringBackoff = Promise.resolve(false)
-
 let db: SqlJsDatabase | null = null
-let deferred: DeferredAdoptionIndex | undefined
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let dirty = false
-let needsVacuum = true
 let primarySnapshotIdentity: SnapshotIdentity | null = null
 let primaryNeedsFsync = false
 let durabilityRepairPending = false
@@ -107,9 +91,9 @@ function getAdoptionSnapshotPaths(): AdoptionSnapshotPaths {
   }
 }
 
-function cleanupAdoptionSnapshotTemps(paths?: AdoptionSnapshotPaths): void {
+function cleanupAdoptionSnapshotTemps(paths = getAdoptionSnapshotPaths()): void {
   try {
-    rmSync((paths ?? getAdoptionSnapshotPaths()).primaryTemp, { force: true })
+    rmSync(paths.primaryTemp, { force: true })
   } catch {
     // A stale temp is harmless; the next atomic write will retry cleanup.
   }
@@ -329,7 +313,6 @@ function armSaveTimer(delay: number): void {
 function scheduleSave(): void {
   if (!db) return
   dirty = true
-  needsVacuum = true
   if (saveRetryAttempt > 0) {
     if (!saveTimer) armSaveTimer(saveRetryDelay(saveRetryAttempt))
     return
@@ -641,6 +624,8 @@ export interface CommitJobRow {
 
 export interface AdoptionMeasurementWrite {
   genEventId: string
+  /** Only an agent rm can also close a baseline awaiting repository confirmation. */
+  removedFilePath?: string
   /** Absent when a generation has no net-new baseline and needs no cloud event. */
   outboxEvent?: EventOutboxInput
   /** Local-only per-line detail persisted atomically with the terminal measurement. */
@@ -686,7 +671,7 @@ function isAdoptionSnapshotCorrupt(error: unknown): boolean {
 function openAdoptionDatabase(
   SQL: Awaited<ReturnType<typeof initSqlJs>>,
   snapshot?: Buffer
-): { database: SqlJsDatabase; changed: boolean } {
+): SqlJsDatabase {
   if (snapshot && !snapshot.subarray(0, SQLITE_FILE_HEADER.length).equals(SQLITE_FILE_HEADER)) {
     throw new CorruptAdoptionSnapshotError("invalid SQLite header")
   }
@@ -703,9 +688,7 @@ function openAdoptionDatabase(
 
     // Legacy snapshots can have a valid header but damaged data pages. Check
     // them once on upgrade, without scanning a healthy index on every launch.
-    const unversioned = db.exec("PRAGMA user_version")[0]?.values[0]?.[0] === 0
-    const initialSchemaVersion = db.exec("PRAGMA schema_version")[0].values[0][0]
-    if (unversioned) {
+    if (db.exec("PRAGMA user_version")[0]?.values[0]?.[0] === 0) {
       const result = db.exec("PRAGMA quick_check(1)")[0]?.values[0]?.[0]
       if (result !== "ok") throw new CorruptAdoptionSnapshotError(`SQLite quick_check: ${result}`)
       db.run("PRAGMA user_version = 1")
@@ -809,9 +792,9 @@ function openAdoptionDatabase(
       "CREATE INDEX IF NOT EXISTS idx_push_receipt_operation ON adoption_push_receipts(operation)"
     )
 
-    const genColumns = new Set(
-      db.exec("PRAGMA table_info(gen_events)")[0].values.map((row) => String(row[1]).toLowerCase())
-    )
+    // Migrate older DBs that pre-date the attribution columns. sql.js does not
+    // support "ADD COLUMN IF NOT EXISTS", so we swallow the "duplicate column"
+    // error each ALTER may throw on an already-migrated DB.
     for (const col of [
       "tool TEXT",
       "used_skills TEXT",
@@ -856,7 +839,13 @@ function openAdoptionDatabase(
       "new_ratio REAL",
       "change_kind TEXT"
     ]) {
-      if (!genColumns.has(col.split(" ")[0])) db.run(`ALTER TABLE gen_events ADD COLUMN ${col}`)
+      try {
+        db.run(`ALTER TABLE gen_events ADD COLUMN ${col}`)
+      } catch (error) {
+        if (!(error instanceof Error && error.message.startsWith("duplicate column name:"))) {
+          throw error
+        }
+      }
     }
 
     // Historical code-gen rows pre-date coordinator/workflow telemetry. Because
@@ -874,7 +863,7 @@ function openAdoptionDatabase(
             OR trace_kind IS NULL
             OR execution_mode IS NULL
             OR root_trace_id IS NULL
-            OR (root_thread_id IS NULL AND thread_id IS NOT NULL))`,
+            OR root_thread_id IS NULL)`,
       [TRACE_OBSERVABILITY_SCHEMA_VERSION]
     )
 
@@ -997,140 +986,48 @@ function openAdoptionDatabase(
          ON thread_active_skills(updated_at)`
     )
 
-    // SQLite counts schema and row changes separately. A healthy index with no backfill
-    // needs neither a new snapshot nor a replacement of the existing primary at startup.
-    const changed = !snapshot || unversioned ||
-      initialSchemaVersion !== db.exec("PRAGMA schema_version")[0].values[0][0] ||
-      db.exec("SELECT total_changes()")[0].values[0][0] !== 0
-    return { database: db, changed }
+    return db
   } catch (error) {
     db.close()
     throw error
   }
 }
 
-// A newly installed profile has nothing to recover. Keep reads empty until the first
-// actual write, then have every writer join the same initialization.
-export async function initializeAdoptionIndex(deferMissing = false): Promise<boolean> {
+export async function initializeAdoptionIndex(): Promise<boolean> {
   if (db) return true
-  if (deferred) return deferMissing || (await prepareDeferredAdoptionIndex()) === true
-  if (deferMissing && !statSync(getAdoptionIndexPath(), { throwIfNoEntry: false })) {
-    deferred = { skills: new Map(), failures: 0, retryAt: 0, nextWarningAt: 0, evictedSkillRows: 0 }
-    return true
-  }
-  return openAdoptionIndex()
-}
-
-function trimUnavailableSkillRows(state: DeferredAdoptionIndex): void {
-  if (state.skills.size <= MAX_DEFERRED_SKILL_THREADS) return
-  if (!state.evictedSkillRows) {
-    console.warn("[AdoptionIndex] storage unavailable; oldest pending thread skills will be lost", {
-      retainedThreads: MAX_DEFERRED_SKILL_THREADS
-    })
-  }
-  for (const threadId of state.skills.keys()) {
-    state.skills.delete(threadId)
-    state.evictedSkillRows++
-    if (state.skills.size <= MAX_DEFERRED_SKILL_THREADS) break
-  }
-}
-
-export function prepareDeferredAdoptionIndex(forceRetry = false): Promise<boolean> | undefined {
-  const state = deferred
-  if (!state) return
-  if (state.opening) return state.opening
-  if (!forceRetry && state.failures > 1 && Date.now() < state.retryAt) {
-    return unavailableDuringBackoff
-  }
-  state.opening = openAdoptionIndex(state).then((opened) => {
-    if (opened) {
-      if (state.evictedSkillRows) {
-        console.warn("[AdoptionIndex] recovered after dropping pending thread skill rows", {
-          dropped: state.evictedSkillRows,
-          replayed: state.skills.size
-        })
-      }
-      state.skills.clear()
-    } else if (deferred === state) {
-      state.failures = Math.min(16, state.failures + 1)
-      // Allow a transient failure to recover on the very next write.
-      if (state.failures > 1) state.retryAt = Date.now() + saveRetryDelay(state.failures - 1)
-      trimUnavailableSkillRows(state)
-    }
-    return opened
-  }).finally(() => {
-    state.opening = undefined
-  })
-  return state.opening
-}
-
-export function pendingAdoptionIndexOpen(): Promise<boolean> | undefined {
-  return deferred?.opening
-}
-
-export async function settleDeferredAdoptionWrites(): Promise<void> {
-  await pendingAdoptionIndexOpen()
-  if (deferred?.failures && deferred.skills.size) await prepareDeferredAdoptionIndex(true)
-}
-
-async function openAdoptionIndex(state?: DeferredAdoptionIndex): Promise<boolean> {
-  let paths: AdoptionSnapshotPaths | undefined
+  const paths = getAdoptionSnapshotPaths()
+  const dbPath = paths.primary
   try {
-    paths = getAdoptionSnapshotPaths()
-    const dbPath = paths.primary
-    const { default: initSqlJs } = await import("sql.js")
     const SQL = await initSqlJs()
-    if (state && deferred !== state) return false
     if (db) return true
     mkdirSync(dirname(dbPath), { recursive: true })
     cleanupAdoptionSnapshotTemps(paths)
 
     let backupPath: string | undefined
-    const initialIdentity = statSync(dbPath, { throwIfNoEntry: false })
-    if (initialIdentity) {
+    if (statSync(dbPath, { throwIfNoEntry: false })) {
       const snapshot = readFileSync(dbPath)
       try {
-        const opened = openAdoptionDatabase(SQL, snapshot)
-        db = opened.database
-        // Bind the image to its identity before the read. An external replacement
-        // during startup must be detected at the next durability boundary.
-        primarySnapshotIdentity = initialIdentity
-        // A previous process may have completed a debounced replacement without an fsync.
-        primaryNeedsFsync = true
-        if (opened.changed) scheduleSave()
+        db = openAdoptionDatabase(SQL, snapshot)
+        primarySnapshotIdentity = snapshotIdentity(dbPath)
       } catch (error) {
         if (!isAdoptionSnapshotCorrupt(error)) throw error
-        if (!sameSnapshotIdentity(initialIdentity, snapshotIdentity(dbPath))) throw error
         backupPath = `${dbPath}.corrupt.${Date.now()}-${randomUUID()}`
         renameSync(dbPath, backupPath)
         console.warn(`[AdoptionIndex] archived corrupt index at ${backupPath}`, error)
       }
     }
 
-    if (!db) {
-      db = openAdoptionDatabase(SQL).database
-      if (backupPath) {
-        persistAdoptionSnapshot(db.export(), true)
-        console.log("[AdoptionIndex] rebuilt index at", dbPath)
-      } else {
-        scheduleSave()
-      }
-    }
-    if (state) {
-      for (const [threadId, row] of state.skills) {
-        upsertThreadActiveSkills(threadId, row.skills, row.skillSource)
-      }
-      deferred = undefined
+    db ??= openAdoptionDatabase(SQL)
+    if (backupPath) {
+      persistAdoptionSnapshot(db.export(), true)
+      console.log("[AdoptionIndex] rebuilt index at", dbPath)
+    } else {
+      scheduleSave()
     }
     console.log("[AdoptionIndex] initialized at", dbPath)
     return true
   } catch (e) {
-    if (state && deferred !== state) return false
-    const now = Date.now()
-    if (!state || now >= state.nextWarningAt) {
-      console.warn("[AdoptionIndex] init failed (tracker will degrade gracefully):", e)
-      if (state) state.nextWarningAt = now + SAVE_FAILURE_LOG_INTERVAL_MS
-    }
+    console.warn("[AdoptionIndex] init failed (tracker will degrade gracefully):", e)
     if (saveTimer) {
       clearTimeout(saveTimer)
       saveTimer = null
@@ -1175,7 +1072,7 @@ function flushAdoptionIndexInternal(retryOnFailure: boolean): boolean {
       return false
     }
   }
-  return deferred !== undefined && !deferred.opening && !deferred.failures
+  return db !== null
 }
 
 export function flushAdoptionIndex(): boolean {
@@ -1183,9 +1080,8 @@ export function flushAdoptionIndex(): boolean {
 }
 
 export function closeAdoptionIndex(): boolean {
-  const hadDatabase = db !== null || deferred?.opening !== undefined || Boolean(deferred?.failures)
+  const hadDatabase = db !== null
   const flushed = flushAdoptionIndexInternal(false)
-  deferred = undefined
   if (hadDatabase && !flushed) {
     console.warn("[AdoptionIndex] closing without a verified durable primary snapshot")
   }
@@ -1199,7 +1095,6 @@ export function closeAdoptionIndex(): boolean {
   durabilityRepairPending = false
   saveRetryAttempt = 0
   lastSaveFailureLogAt = 0
-  needsVacuum = true
   cleanupAdoptionSnapshotTemps()
   return !hadDatabase || flushed
 }
@@ -1293,6 +1188,18 @@ export function insertGenEvent(row: GenIndexRow): boolean {
   }
 }
 
+/** The commit gate only needs existence. Avoid fetching source and hash blobs. */
+export function hasPendingGenForFile(
+  filePath: string,
+  minCreatedAt: number,
+  maxCreatedAt?: number
+): boolean {
+  return !!db?.exec(
+    "SELECT 1 FROM gen_events WHERE file_path=? AND measured=0 AND created_at BETWEEN ? AND ? LIMIT 1",
+    [filePath, minCreatedAt, maxCreatedAt ?? Number.MAX_SAFE_INTEGER]
+  )[0]?.values.length
+}
+
 /**
  * Find all unmeasured gen events for a file within the retention window,
  * newest first. Returns an empty array when none exists.
@@ -1349,11 +1256,11 @@ export function findPendingGensForFile(
  * already pruned by retention, oversize baselines that skip the index, or a gen
  * produced on another machine / by another user).
  */
-export function getGenRowByEventId(eventId: string): GenIndexRow | null {
+export function getGenRowByEventId(eventId: string, withSource = true): GenIndexRow | null {
   if (!db || !eventId) return null
   const stmt = db.prepare(
     `SELECT event_id, file_path, content_fingerprint, shard_file, shard_offset,
-            line_hashes, old_line_hashes, generated_lines_blob, created_at, measured,
+            line_hashes, old_line_hashes, ${withSource ? "generated_lines_blob" : "NULL AS generated_lines_blob"}, created_at, measured,
             used_skills, skill_source, thread_id, trace_id, model_id, model_name,
             harness_project_id, harness_feature_slug, harness_node_name, harness_node_status, harness_adapter_name, harness_adapter_version,
             harness_deploy_unit_id, harness_deploy_unit_ids,
@@ -1402,17 +1309,7 @@ export function upsertThreadActiveSkills(
   skills: string[],
   skillSource: string[]
 ): void {
-  if (!threadId) return
-  if (!db) {
-    if (deferred) {
-      // The streaming attribution API is synchronous. Coalesce updates while opening
-      // and expose them to immediate reads, including cache evictions in the caller.
-      deferred.skills.set(threadId, { skills: [...skills], skillSource: [...skillSource] })
-      if (deferred.failures) trimUnavailableSkillRows(deferred)
-      void prepareDeferredAdoptionIndex()
-    }
-    return
-  }
+  if (!db || !threadId) return
   try {
     db.run(
       `INSERT OR REPLACE INTO thread_active_skills
@@ -1428,11 +1325,7 @@ export function upsertThreadActiveSkills(
 
 /** Read back a thread's persisted active-skill set, or null when it has none. */
 export function getThreadActiveSkillsRow(threadId: string): ThreadActiveSkillsRow | null {
-  if (!threadId) return null
-  if (!db) {
-    const row = deferred?.skills.get(threadId)
-    return row?.skills.length ? { skills: [...row.skills], skillSource: [...row.skillSource] } : null
-  }
+  if (!db || !threadId) return null
   const stmt = db.prepare(
     `SELECT skills_json, skill_source_json FROM thread_active_skills WHERE thread_id = ?`
   )
@@ -1456,7 +1349,7 @@ export function deleteThreadActiveSkillsOlderThan(cutoff: number): void {
   if (!db) return
   try {
     db.run(`DELETE FROM thread_active_skills WHERE updated_at < ?`, [cutoff])
-    if (db.getRowsModified() > 0) scheduleSave()
+    scheduleSave()
   } catch (e) {
     console.warn("[AdoptionIndex] deleteThreadActiveSkillsOlderThan failed:", e)
   }
@@ -1464,20 +1357,31 @@ export function deleteThreadActiveSkillsOlderThan(cutoff: number): void {
 
 /**
  * Lightweight listing of all *pending* (unmeasured) generations within the
- * window: just `event_id` + `file_path`, no BLOBs. Used by the agent shell-op
- * handler (rm/mv) to find pending gens at/under a deleted-or-moved path without
- * loading every line-hash blob.
+ * window: just `event_id` + `file_path`, no BLOBs. A shell operation limits
+ * both tables to the target and its descendants as of command completion.
  */
 export function listPendingGenPaths(
-  minCreatedAt: number
+  minCreatedAt: number,
+  target?: { path: string; through: number }
 ): { event_id: string; file_path: string }[] {
   if (!db) return []
+  // With a time range SQLite otherwise prefers scanning idx_gen_created_at
+  // for each operand. Binary ranges avoid LIKE wildcards in real filenames.
+  const filter = target
+    ? " AND created_at <= ?2 AND (file_path = ?3 OR (file_path >= ?4 AND file_path < ?5))"
+    : ""
+  const index = target ? " INDEXED BY idx_gen_file_pending" : ""
   const stmt = db.prepare(
-    `SELECT event_id, file_path FROM gen_events WHERE measured = 0 AND created_at >= ?1
-      UNION ALL SELECT id AS event_id, file_path FROM pending_gen_repos WHERE created_at >= ?1`
+    `SELECT event_id, file_path FROM gen_events${index} WHERE measured = 0 AND created_at >= ?1${filter}
+      UNION ALL SELECT id AS event_id, file_path FROM pending_gen_repos WHERE created_at >= ?1${filter}`
   )
-  stmt.bind([minCreatedAt])
   try {
+    const args: (string | number)[] = [minCreatedAt]
+    if (target) {
+      const base = target.path
+      args.push(target.through, base, base + sep, base + String.fromCharCode(sep.charCodeAt(0) + 1))
+    }
+    stmt.bind(args)
     const rows: { event_id: string; file_path: string }[] = []
     while (stmt.step()) {
       rows.push(stmt.getAsObject() as unknown as { event_id: string; file_path: string })
@@ -1496,7 +1400,10 @@ export function listPendingGenPaths(
 export function updateGenFilePath(eventId: string, newFilePath: string): void {
   if (!db) return
   try {
-    db.run(`UPDATE gen_events SET file_path = ? WHERE event_id = ?`, [newFilePath, eventId])
+    db.run(`UPDATE gen_events SET file_path = ? WHERE event_id = ? AND measured = 0`, [
+      newFilePath,
+      eventId
+    ])
     db.run("UPDATE pending_gen_repos SET file_path=? WHERE id=?", [newFilePath, eventId])
     scheduleSave()
   } catch (e) {
@@ -1593,6 +1500,23 @@ function insertOutboxEventUnsafe(event: EventOutboxInput): boolean {
 interface DeferredGeneration {
   baseline?: GenIndexRow
   events: EventOutboxInput[]
+}
+
+function deferredGeneration(id: string, file: string): DeferredGeneration | undefined {
+  const payload = db?.exec("SELECT generation FROM pending_gen_repos WHERE id=? AND file_path=?", [
+    id,
+    file
+  ])[0]?.values[0]?.[0]
+  return payload instanceof Uint8Array ? (deserialize(payload) as DeferredGeneration) : undefined
+}
+
+/** An agent removal needs attribution and hash count, never the stored source text. */
+export function getGenerationForRemoval(id: string, file: string): GenIndexRow | undefined {
+  const row = getGenRowByEventId(id, false)
+  if (row) return !row.measured && row.file_path === file ? row : undefined
+  const baseline = deferredGeneration(id, file)?.baseline
+  // An earlier mv only changed the indexed path, not the deferred payload.
+  return baseline ? { ...baseline, file_path: file } : undefined
 }
 
 export function deferRepoGeneration(
@@ -1748,12 +1672,9 @@ export function enqueueEventOutboxBatch(events: EventOutboxInput[], flushNow = t
   if (!db || events.length === 0) return false
   try {
     db.run("BEGIN TRANSACTION")
-    let inserted = false
-    for (const event of events) {
-      if (insertOutboxEventUnsafe(event)) inserted = true
-    }
+    for (const event of events) insertOutboxEventUnsafe(event)
     db.run("COMMIT")
-    if (inserted) scheduleSave()
+    scheduleSave()
     return !flushNow || flushAdoptionIndex()
   } catch (e) {
     try {
@@ -1806,7 +1727,21 @@ export function commitAdoptionMeasurements(
           WHERE event_id = ? AND measured = 0`,
         [write.genEventId]
       )
-      if (db.getRowsModified() <= 0) continue
+      if (db.getRowsModified() <= 0) {
+        // When Git is slow, keep the terminal event with its original generation.
+        // Neither may be published until the original worktree check succeeds.
+        if (write.removedFilePath) {
+          const pending = deferredGeneration(write.genEventId, write.removedFilePath)
+          if (pending?.baseline) {
+            if (write.outboxEvent) pending.events.push(write.outboxEvent)
+            db.run(
+              "UPDATE pending_gen_repos SET generation=?, generated_lines_blob=NULL WHERE id=?",
+              [serialize({ events: pending.events }), write.genEventId]
+            )
+          }
+        }
+        continue
+      }
       closedGenEventIds.add(write.genEventId)
       measuredCount += 1
       if (write.details) insertAdoptLineDetailsRow(write.genEventId, write.details)
@@ -1915,11 +1850,7 @@ export function enqueueCommitJob(input: CommitJobInput): CommitJobRow | null {
          updated_at = CASE
            WHEN commit_jobs.status = 'completed' THEN commit_jobs.updated_at
            ELSE excluded.updated_at
-         END
-       WHERE commit_jobs.repo_path IS NOT excluded.repo_path
-          OR commit_jobs.commit_sha IS NOT excluded.commit_sha
-          OR (commit_jobs.commit_time_ms IS NULL AND excluded.commit_time_ms IS NOT NULL)
-          OR (commit_jobs.status <> 'completed' AND commit_jobs.updated_at IS NOT excluded.updated_at)`,
+         END`,
       [
         input.jobId,
         input.repoPath,
@@ -1929,8 +1860,8 @@ export function enqueueCommitJob(input: CommitJobInput): CommitJobRow | null {
         input.createdAt
       ]
     )
+    scheduleSave()
     // Persist the recovery record before starting any asynchronous measurement.
-    if (db.getRowsModified() > 0) scheduleSave()
     if (!flushAdoptionIndex()) return null
     return getCommitJob(input.jobId)
   } catch (e) {
@@ -2194,17 +2125,15 @@ export function cleanupAdoptionDeliveryRecords(cutoff: number): void {
       "DELETE FROM adoption_push_receipts WHERE operation IN (SELECT id FROM adoption_push_operations WHERE created_at < ?)",
       [cutoff]
     )
-    if (db.getRowsModified() > 0) scheduleSave()
     db.run("DELETE FROM adoption_push_operations WHERE created_at < ?", [cutoff])
-    if (db.getRowsModified() > 0) scheduleSave()
     db.run(`DELETE FROM event_outbox WHERE created_at < ?`, [cutoff])
-    if (db.getRowsModified() > 0) scheduleSave()
+    const outboxDeleted = db.getRowsModified()
     db.run(
       `DELETE FROM commit_jobs
         WHERE status = 'completed' AND completed_at IS NOT NULL AND completed_at < ?`,
       [cutoff]
     )
-    if (db.getRowsModified() > 0) scheduleSave()
+    if (outboxDeleted > 0 || db.getRowsModified() > 0) scheduleSave()
   } catch (e) {
     console.warn("[AdoptionIndex] cleanupAdoptionDeliveryRecords failed:", e)
   }
@@ -2217,10 +2146,9 @@ export function deleteOlderThan(cutoff: number): number {
   if (!db) return 0
   try {
     db.run("DELETE FROM pending_gen_repos WHERE created_at < ?", [cutoff])
-    if (db.getRowsModified() > 0) scheduleSave()
     db.run(`DELETE FROM gen_events WHERE created_at < ?`, [cutoff])
-    if (db.getRowsModified() > 0) scheduleSave()
-    // Preserve the existing return value used by diagnostics.
+    scheduleSave()
+    // sql.js doesn't expose rowsAffected on run(); return 0 — callers use this for logging only.
     return 0
   } catch (e) {
     console.warn("[AdoptionIndex] deleteOlderThan failed:", e)
@@ -2237,7 +2165,7 @@ export function deleteMeasuredOlderThan(cutoff: number): void {
   if (!db) return
   try {
     db.run(`DELETE FROM gen_events WHERE measured = 1 AND created_at < ?`, [cutoff])
-    if (db.getRowsModified() > 0) scheduleSave()
+    scheduleSave()
   } catch (e) {
     console.warn("[AdoptionIndex] deleteMeasuredOlderThan failed:", e)
   }
@@ -2247,7 +2175,7 @@ export function deleteAdoptLineDetailsOlderThan(cutoff: number): void {
   if (!db) return
   try {
     db.run(`DELETE FROM adopt_line_details WHERE measured_at < ?`, [cutoff])
-    if (db.getRowsModified() > 0) scheduleSave()
+    scheduleSave()
   } catch (e) {
     console.warn("[AdoptionIndex] deleteAdoptLineDetailsOlderThan failed:", e)
   }
@@ -2431,11 +2359,10 @@ export function trimToRowCap(maxRows: number): void {
  * peak. We VACUUM periodically (not every sweep) to amortise the cost.
  */
 export function vacuumAdoptionIndex(): void {
-  if (!db || !needsVacuum) return
+  if (!db) return
   try {
     db.run("VACUUM")
     scheduleSave()
-    needsVacuum = false
   } catch (e) {
     console.warn("[AdoptionIndex] VACUUM failed:", e)
   }

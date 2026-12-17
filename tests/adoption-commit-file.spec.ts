@@ -7,7 +7,6 @@
  */
 
 import { execFile } from "child_process"
-import { existsSync } from "fs"
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
@@ -96,8 +95,7 @@ async function withTracker<T>(fn: (reporter: CapturingReporter) => Promise<T>): 
   shutdownAdoptionTracker()
   const reporter = new CapturingReporter()
   setEventReporter(reporter)
-  assert(await initializeAdoptionTracker(true), "tracker should initialize")
-  assert(!existsSync(join(testDataRoot, "adoption-index.sqlite")), "a fresh tracker should stay cold")
+  assert(await initializeAdoptionTracker(), "tracker should initialize")
   try {
     return await fn(reporter)
   } finally {

@@ -1,3 +1,4 @@
+import { isForbiddenDesignHostPath } from "./page-assets"
 import fs from "node:fs"
 import path from "node:path"
 import { parse } from "parse5"
@@ -79,6 +80,10 @@ export function extractJsReferences(js: string): ExtractedReference[] {
   )) {
     const reference = match[1]?.trim()
     if (reference) refs.push({ reference, documentRelative: false })
+  }
+  // Managed image literals in inline Vue/JSX or runtime markup are document-relative.
+  for (const match of js.matchAll(/(["'`])(\.\/assets\/user\/[a-z0-9-]+\.(?:png|jpg|webp))\1/gi)) {
+    refs.push({ reference: match[2], documentRelative: true })
   }
   return refs
 }
@@ -393,4 +398,51 @@ export function auditPackageDependencies(
     outOfScopeAssets: [...outOfScopeAssets],
     warnings: [...warnings]
   }
+}
+
+/** Collect the files reachable from an entry without copying or scanning unrelated host files. */
+export function collectDesignEntryDependencies(
+  rootDir: string, entryRelativePath: string, htmlOverride?: string
+): ReadonlySet<string> {
+  const entry = normalizePackageRelativePath(entryRelativePath)
+  const root = fs.realpathSync(rootDir)
+  const visited = new Set<string>()
+  const files = new Set<string>()
+  const queue = [entry]
+  const limits = DEFAULT_PACKAGE_SIZE_LIMITS
+  let totalBytes = 0
+  for (const relative of queue) {
+    if (visited.has(relative) || isForbiddenDesignHostPath(relative)) continue
+    visited.add(relative)
+    const file = path.join(root, relative)
+    let stat: fs.Stats
+    try {
+      stat = fs.lstatSync(file)
+      const realFile = fs.realpathSync(file)
+      if (!stat.isFile() || !insideRealPath(root, realFile) || path.relative(file, realFile)) continue
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+      throw error
+    }
+    const sourceOverride = relative === entry ? htmlOverride : undefined
+    const bytes = sourceOverride === undefined ? stat.size : Buffer.byteLength(sourceOverride)
+    totalBytes += bytes
+    if (files.size >= limits.maxFiles || totalBytes > limits.maxTotalBytes || bytes > limits.maxFileBytes ||
+      (/\.html?$/i.test(relative) && bytes > limits.maxHtmlBytes)) {
+      throw new Error("设计页面资源超出大小或数量限制")
+    }
+    files.add(relative)
+    if (!/\.(?:html?|css|jsx?|mjs)$/i.test(relative)) continue
+    const text = sourceOverride ?? fs.readFileSync(file, "utf8")
+    const refs = /\.html?$/i.test(relative) ? extractHtmlReferences(text)
+      : /\.css$/i.test(relative) ? extractCssReferences(text).map((reference) => ({ reference, documentRelative: false }))
+      : extractJsReferences(text)
+    for (const { reference, documentRelative } of refs) {
+      const parsed = stripReferenceQueryAndDecode(reference)
+      if (parsed.skip || isForbiddenDesignHostPath(parsed.cleanPath)) continue
+      const dependency = resolvePackageRelativeReference(documentRelative && !/\.html?$/i.test(relative) ? entry : relative, parsed.cleanPath)
+      if (dependency.status === "ok" && !visited.has(dependency.relative)) queue.push(dependency.relative)
+    }
+  }
+  return files
 }

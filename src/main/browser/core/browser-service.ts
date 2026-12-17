@@ -1,6 +1,8 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
+  nativeImage,
   shell,
   WebContentsView,
   type CookiesSetDetails,
@@ -9,6 +11,7 @@ import {
   type WebContents
 } from "electron"
 import { existsSync } from "fs"
+import { writeFile } from "node:fs/promises"
 import { basename, extname, isAbsolute, join, posix, relative, resolve, win32 } from "path"
 import { pathToFileURL } from "url"
 import {
@@ -53,6 +56,7 @@ import { readWpsDocumentText } from "./wps-document"
 
 const MAX_BROWSER_CONSOLE_ENTRIES = 200
 const MAX_BROWSER_CONSOLE_MESSAGE_CHARS = 4_000
+const MAX_BROWSER_SCREENSHOT_PIXELS = 32_000_000
 const MIN_BROWSER_ZOOM_FACTOR = 0.25
 const MAX_BROWSER_ZOOM_FACTOR = 5
 const BROWSER_SERVICE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[BrowserService]`
@@ -78,6 +82,7 @@ export function deviceViewportMatchesRequested(
 
 function safeDownloadFileName(fileName: string): string {
   const leafName = basename(win32.basename(fileName.trim()))
+  // eslint-disable-next-line no-control-regex -- Download filenames must exclude ASCII control characters.
   const sanitized = leafName.replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "_").replace(/[ .]+$/gu, "")
   if (!sanitized || sanitized === "." || sanitized === "..") return "download"
 
@@ -111,7 +116,8 @@ function configureAutomaticBrowserDownloads(
   configuredDownloadSessions.add(browserSession)
   const activePaths = new Set<string>()
 
-  browserSession.on("will-download", (_event, item) => {
+  browserSession.on("will-download", (event, item) => {
+    if (event.defaultPrevented) return
     const savePath = resolveAvailableBrowserDownloadPath(
       app.getPath("downloads"),
       item.getFilename(),
@@ -193,6 +199,8 @@ interface BrowserSession {
   userZoomFactor: number
   deviceScaleFactor: number
   deviceViewport: BrowserDeviceViewport | null
+  documentHttpStatus?: number
+  documentGeneration: number
   error?: string
 }
 
@@ -475,6 +483,7 @@ export class BrowserService {
   }
 
   private activeSession: BrowserSession | null = null
+  private documentGeneration = 0
   private pendingDeviceViewport: BrowserDeviceSize | undefined
   private readonly downloadRecords: BrowserDownloadRecord[] = []
   private hasUnreadCompletedDownload = false
@@ -580,7 +589,7 @@ export class BrowserService {
     const sessionId = BROWSER_SESSION_ID
     const window = this.getUsableWindow()
 
-    const existingSession = this.activeSession
+    const existingSession = this.getActiveSession()
     const session = this.ensureActiveSession(sessionId, options.workspacePath)
     if (options.viewportId && options.viewportId !== session.viewportId) {
       console.info(
@@ -830,7 +839,7 @@ export class BrowserService {
     while (Date.now() < deadline) {
       if (isCancelled()) return
       const current = this.getActiveSession()?.deviceViewport
-      if (deviceViewportMatchesRequested(current, viewport)) {
+      if (deviceViewportMatchesRequested(current, viewport) && !this.pendingDeviceViewport) {
         return
       }
       await new Promise<void>((resolve) => setTimeout(resolve, 25))
@@ -948,8 +957,58 @@ export class BrowserService {
     if (!session) return { success: false, error: "Browser session has not been created" }
 
     try {
-      const image = await session.view.webContents.capturePage()
-      return { success: true, dataUrl: image.toDataURL() }
+      const webContents = session.view.webContents
+      const debuggerClient = webContents.debugger
+      const attachedHere = !debuggerClient.isAttached()
+      if (attachedHere) debuggerClient.attach("1.3")
+      let png: Buffer
+      try {
+        const { cssContentSize } = (await debuggerClient.sendCommand("Page.getLayoutMetrics")) as {
+          cssContentSize: { x: number; y: number; width: number; height: number }
+        }
+        const { width, height } = cssContentSize
+        if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+          return { success: false, error: "页面尺寸无效，无法截图" }
+        }
+        if (width * height > MAX_BROWSER_SCREENSHOT_PIXELS) {
+          return { success: false, error: "页面过长，整页截图会占用过多内存" }
+        }
+        const { data } = (await debuggerClient.sendCommand("Page.captureScreenshot", {
+          format: "png",
+          captureBeyondViewport: true,
+          clip: {
+            x: cssContentSize.x,
+            y: cssContentSize.y,
+            width: cssContentSize.width,
+            height: cssContentSize.height,
+            scale: 1
+          }
+        })) as { data: string }
+        png = Buffer.from(data, "base64")
+      } finally {
+        if (attachedHere && debuggerClient.isAttached()) debuggerClient.detach()
+      }
+      const image = nativeImage.createFromBuffer(png)
+      if (image.isEmpty()) return { success: false, error: "截图为空" }
+      const fileName = `cmbdevclaw-browser-${Date.now()}.png`
+      const savePath = resolveAvailableBrowserDownloadPath(this.getDownloadDirectory(), fileName)
+      await writeFile(savePath, png)
+      const now = new Date().toISOString()
+      this.updateDownload({
+        id: `browser-screenshot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        fileName: basename(savePath),
+        savePath,
+        status: "completed",
+        startedAt: now,
+        endedAt: now
+      }, true)
+      try {
+        clipboard.writeImage(image)
+        return { success: true, filePath: savePath, copied: true }
+      } catch (error) {
+        return { success: true, filePath: savePath, copied: false,
+          error: error instanceof Error ? error.message : String(error) }
+      }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) }
     }
@@ -992,11 +1051,12 @@ export class BrowserService {
     }
 
     const skippedLocalStorage = data.localStorage.length
-    if (this.activeSession && !this.activeSession.view.webContents.isDestroyed()) {
-      const currentUrl = this.activeSession.view.webContents.getURL()
+    const activeSession = this.getActiveSession()
+    if (activeSession) {
+      const currentUrl = activeSession.view.webContents.getURL()
       if (shouldReloadAfterProfileImport(currentUrl)) {
-        this.activeSession.view.webContents.reload()
-        this.emitState(this.activeSession.id)
+        activeSession.view.webContents.reload()
+        this.emitState(activeSession.id)
       }
     }
 
@@ -1015,7 +1075,10 @@ export class BrowserService {
     restoreDefaultPanelWidth = false,
     deviceViewport?: BrowserDeviceSize
   ): void {
-    this.pendingDeviceViewport = deviceViewport ? { ...deviceViewport } : undefined
+    this.pendingDeviceViewport =
+      deviceViewport && !deviceViewportMatchesRequested(this.getActiveSession()?.deviceViewport, deviceViewport)
+        ? { ...deviceViewport }
+        : undefined
     if (deviceViewport) {
       const session = this.getActiveSession()
       console.info(
@@ -1029,7 +1092,7 @@ export class BrowserService {
       deviceViewport,
       restoreDefaultPanelWidth
     })
-    if (this.activeSession) this.emitState()
+    if (this.getActiveSession()) this.emitState()
   }
 
   requestPanelClose(threadId?: string): void {
@@ -1061,6 +1124,7 @@ export class BrowserService {
     return {
       sessionId,
       url: isDestroyed ? "" : webContents.getURL(),
+      documentGeneration: session.documentGeneration,
       title: isDestroyed ? "" : webContents.getTitle(),
       isLoading: isDestroyed ? false : webContents.isLoading(),
       canGoBack: isDestroyed ? false : webContents.canGoBack(),
@@ -1081,6 +1145,12 @@ export class BrowserService {
     return webContents.isDestroyed() ? null : webContents
   }
 
+  getDocumentHttpStatus(contents: WebContents): number | undefined {
+    const session = this.getActiveSession()
+    if (session?.view.webContents === contents) return session.documentHttpStatus
+    return undefined
+  }
+
   disposeAll(): string | null {
     const disposedSessionId = this.disposeActiveSession()
     if (disposedSessionId) this.emitState(disposedSessionId)
@@ -1091,7 +1161,7 @@ export class BrowserService {
     sessionId: string,
     workspacePath: string | null | undefined
   ): BrowserSession {
-    const existing = this.activeSession
+    const existing = this.getActiveSession()
     if (existing) {
       if (workspacePath !== undefined) existing.workspacePath = workspacePath
       return existing
@@ -1121,6 +1191,7 @@ export class BrowserService {
       workspacePath: workspacePath ?? null,
       consoleEntries: [],
       nextConsoleEntryId: 1,
+      documentGeneration: ++this.documentGeneration,
       viewportRevision: 0,
       viewportId: null,
       userZoomFactor: 1,
@@ -1133,7 +1204,7 @@ export class BrowserService {
     this.bindWebContentsEvents(session)
     session.targetReady = initializeBrowserTarget(view.webContents)
     void session.targetReady.catch((error) => {
-      if (this.getActiveSession() !== session || view.webContents.isDestroyed()) return
+      if (this.getActiveSession() !== session || view.webContents?.isDestroyed()) return
       session.error = `内置浏览器初始化失败: ${formatError(error)}`
       this.emitState(sessionId)
       console.error(`${BROWSER_SERVICE_LOG_PREFIX} ${session.error}.`)
@@ -1157,6 +1228,12 @@ export class BrowserService {
       void installScriptRecorderForSubtree(webContents.mainFrame)
     }
 
+    webContents.on("did-start-navigation", (event) => {
+      if (!event.isMainFrame) return
+      session.documentGeneration = ++this.documentGeneration
+      if (!event.isSameDocument) session.documentHttpStatus = undefined
+      emit()
+    })
     webContents.on("did-start-loading", () => {
       session.error = undefined
       session.consoleEntries = []
@@ -1204,7 +1281,8 @@ export class BrowserService {
       })
       emit()
     })
-    webContents.on("did-navigate", (_event, url) => {
+    webContents.on("did-navigate", (_event, url, status) => {
+      session.documentHttpStatus = status > 0 ? status : undefined
       session.error = undefined
       // Chromium stores page zoom per origin. Every cross-origin navigation can
       // therefore replace the active device-preview zoom with that origin's saved
@@ -1290,7 +1368,12 @@ export class BrowserService {
   }
 
   private getActiveSession(): BrowserSession | null {
-    return this.activeSession
+    const session = this.activeSession
+    if (session && (!session.view.webContents || session.view.webContents.isDestroyed())) {
+      this.disposeActiveSession()
+      return null
+    }
+    return session
   }
 
   private applyEffectiveZoom(session: BrowserSession): void {
@@ -1318,7 +1401,11 @@ export class BrowserService {
     if (!session) return null
 
     this.activeSession = null
-    session.view.setVisible(false)
+    try {
+      session.view.setVisible(false)
+    } catch (error) {
+      console.warn(`${BROWSER_SERVICE_LOG_PREFIX} Browser view hide failed: ${formatError(error)}.`)
+    }
 
     const window = this.getMainWindow()
     if (window && !window.isDestroyed()) {
@@ -1333,8 +1420,9 @@ export class BrowserService {
     }
 
     try {
-      if (!session.view.webContents.isDestroyed()) {
-        session.view.webContents.close({ waitForBeforeUnload: false })
+      const webContents = session.view.webContents
+      if (webContents && !webContents.isDestroyed()) {
+        webContents.close({ waitForBeforeUnload: false })
       }
     } catch (error) {
       console.warn(

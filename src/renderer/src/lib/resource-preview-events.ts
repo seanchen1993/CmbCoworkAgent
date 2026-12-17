@@ -98,8 +98,13 @@ export function invalidateOpenResourcePreviewIntent(threadId: string): void {
   latestResourcePreviewIntentByThread.delete(threadId)
 }
 
+// Draft documents share the visible preview pane but have no workspace path.
+export function reservePreviewIntent(): number {
+  return ++nextResourcePreviewIntentId
+}
+
 export function beginOpenResourcePreviewIntent(threadId: string): number {
-  nextResourcePreviewIntentId += 1
+  reservePreviewIntent()
   if (
     !latestResourcePreviewIntentByThread.has(threadId) &&
     latestResourcePreviewIntentByThread.size >= RESOURCE_PREVIEW_THREAD_INTENT_LIMIT

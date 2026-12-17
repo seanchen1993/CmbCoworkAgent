@@ -145,12 +145,12 @@ export function DesignTemplateSelector({
                         disabled
                           ? "border-border bg-muted/40 opacity-65"
                           : active
-                            ? "border-primary bg-primary/5 shadow-[0_0_0_2px_rgba(196,149,106,0.12)]"
+                            ? "border-primary bg-primary/5 ring-2 ring-primary/15"
                             : "border-border bg-background hover:border-border-emphasis"
                       )}
                     >
                       {template.previewImageDataUrl ? (
-                        <div className="relative h-50 w-full overflow-hidden bg-white">
+                        <div className="relative h-50 w-full overflow-hidden bg-muted/20">
                           <img
                             src={template.previewImageDataUrl}
                             alt={`${template.name}模板预览`}
@@ -198,7 +198,7 @@ export function DesignTemplateSelector({
                               : template.description}
                           </span>
                           {disabled && compat.reason && (
-                            <span className="mt-1 block text-[11px] font-medium text-amber-700">
+                            <span className="mt-1 block border-s-2 border-status-warning bg-background ps-2 text-[11px] font-medium text-foreground">
                               {compat.reason}
                             </span>
                           )}
@@ -383,7 +383,10 @@ export function DesignTemplateSelector({
                 </select>
               </label>
               {uploadedTemplate.warnings.map((warning) => (
-                <p key={warning} className="text-amber-700">
+                <p
+                  key={warning}
+                  className="border-s-2 border-status-warning bg-background ps-2 text-foreground"
+                >
                   {warning}
                 </p>
               ))}
@@ -397,7 +400,7 @@ export function DesignTemplateSelector({
               src={uploadedTemplate.previewUrl}
               sandbox="allow-scripts allow-forms allow-modals"
               referrerPolicy="no-referrer"
-              className="mt-4 block h-80 w-full rounded border border-border bg-white"
+              className="mt-4 block h-80 w-full rounded border border-border html-preview-light-canvas"
             />
           )}
         </div>

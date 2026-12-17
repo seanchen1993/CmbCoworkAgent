@@ -337,6 +337,12 @@ describe("compact tool display", () => {
     expect(saved).not.toHaveProperty("logs")
     expect(saved?.agents[0]).not.toHaveProperty("promptPreview")
     expect(saved?.agents[0]).not.toHaveProperty("resultPreview")
+
+    const textAgent = { ...agent, status: "completed" as const, resultPreview: '"正文"' }
+    rememberCompletedWorkflowCard(cards, "last", { ...run, status: "completed", agents: [textAgent] })
+    const retained = cards.get(run.runId)!.agents[0]
+    expect(retained).not.toHaveProperty("resultPreview")
+    expect(retained).toMatchObject({ resultIsString: true })
   })
 
   it("keeps launch warnings, resume notes and hook feedback readable on the original tool row", () => {
@@ -384,6 +390,42 @@ describe("compact tool display", () => {
     ))!
     expect(wider.rows.get(1)?.history).toMatchObject({ key: history.key, open: true })
     expect(allGroups(wider).map((item) => item.key)).toEqual([group.key])
+  })
+
+  it("reveals successive source links to progress text and leaves visible answers alone", () => {
+    const messages = ["first", "second"].flatMap(id => [
+      user(id), assistant(id + "-start", [call("read_file")], "Starting"),
+      assistant(id + "-progress", [call("execute")], "Progress to cite"), assistant(id + "-answer", [], "Done")
+    ])
+    const reading = new CompactToolReadingStore()
+    const project = createCompactToolProjector()
+    const layout = () => project(input(messages, { reading, openHistoryKeys: reading.readHistories() }))!
+    expect(reading.revealMessageBody(layout(), "first-answer", 3)).toBe(false)
+    expect(reading.readHistories()).toBeUndefined()
+    for (const [index, shouldOpen] of [[2, true], [5, true], [6, false], [2, false]] as const) {
+      const id = messages[index].id
+      const before = layout()
+      expect(reading.revealMessageBody(before, id, index)).toBe(shouldOpen)
+      const after = layout()
+      expect(after.rows.get(index)?.showBody).toBe(true)
+      expect(after.visibleMessageIndexes).toContain(index)
+      expect(after.ownerByMessageId.get(id)).toBe(index)
+    }
+  })
+
+  it("does not treat a pre-gap older page as the live or interrupted tail when no visible rows follow the gap", () => {
+    const messages = [
+      user("old-user"),
+      assistant("old-work", [call("execute")], "Old progress"),
+      assistant("old-answer", [], "Old done")
+    ]
+    const project = createCompactToolProjector()
+    const loading = project(input(messages, { isLoading: true, gapIndex: messages.length }))!
+    expect(allGroups(loading).every((group) => !group.running)).toBe(true)
+    expect(loading.rows.get(1)?.history?.open).toBe(false)
+
+    const stopped = project(input(messages, { isLoading: false, interrupted: true, gapIndex: messages.length }))!
+    expect(stopped.rows.get(1)?.history?.interrupted).toBeFalsy()
   })
 
   it("drops only reading choices belonging to discarded messages, including split keys", () => {
@@ -541,28 +583,54 @@ describe("compact tool display", () => {
       .toEqual([])
   })
 
-  it("compacts work in a workflow agent stream without assigning its edits to the parent turn", () => {
+  it("folds agent work when the final reply is confirmed and allows reopening the steps", () => {
     const work = assistant("agent-work", [call("read_file", "one.txt"), call("edit_file", "two.txt")])
     const fixture = input([user("u"), work, assistant("answer", [], "完成")])
     const project = createCompactToolProjector()
-    const agent = project({ ...fixture, agentStream: {} })!
-    const row = agent.rows.get(1)!
-    expect(row.history?.open).toBe(true)
-    expect(allGroups(agent).flatMap(group => group.items.map(item => item.category))).toEqual(["explore", "change"])
-    expect(row.afterBody.every(item => item.kind === "group")).toBe(true)
-    expect(project({ ...fixture, agentStream: { closedHistoryKeys: new Set([row.history!.key]) } })!
-      .rows.get(1)?.history?.open).toBe(false)
-    const main = project({ ...fixture, openHistoryKeys: new Set([row.history!.key]) })!
-    expect(allGroups(main).flatMap((group) => group.items.map((item) => item.category)))
+    const pending = project({ ...fixture, keepLastTurnOpen: true })!
+    expect(pending.rows.get(1)?.history).toMatchObject({ open: true, collapsible: false })
+    const closed = project(fixture)!
+    const history = closed.rows.get(1)!.history!
+    expect(history).toMatchObject({ open: false, collapsible: true })
+    expect(allGroups(closed)).toEqual([])
+    expect(closed.rows.get(2)).toMatchObject({ showBody: true, finalBody: true })
+    const opened = project({ ...fixture, openHistoryKeys: new Set([history.key]) })!
+    expect(allGroups(opened).flatMap((group) => group.items.map((item) => item.category)))
       .toEqual(["explore", "change"])
+    expect(project(fixture)!.rows.get(1)?.history?.open).toBe(false)
+  })
 
+  it.each([false, true])("keeps only the final submission outside agent work (batched: %s)", (batched) => {
+    const project = createCompactToolProjector()
+    const read = call("ls")
+    const submit = call("structured_output")
+    const fixture = input(batched
+      ? [user("u"), assistant("final", [read, submit])]
+      : [user("u"), assistant("read", [read]), assistant("final", [submit])])
+    const slot = batched ? 1 : 0
+    const index = batched ? 1 : 2
+    expect(project(fixture)!.rows.get(1)?.history?.collapsible).toBe(false)
+    const completed = { ...fixture, finalSubmissionKey: getWorkerToolUiKey("final", submit.id, slot) }
+    const closed = project(completed)!
+    const history = closed.rows.get(1)!.history!
+    expect(history).toMatchObject({ open: false, collapsible: true })
+    expect(allGroups(closed)).toEqual([])
+    const opened = project({ ...completed, openHistoryKeys: new Set([history.key]) })!
+    expect(allGroups(opened)).toHaveLength(1)
+    for (const view of [closed, opened]) {
+      expect(view.visibleMessageIndexes).toContain(index)
+      expect(view.rows.get(index)?.afterBody.filter(item => item.kind === "original")).toEqual([{ kind: "original", slot }])
+    }
+  })
+
+  it("keeps live tool groups visible up to an independent call", () => {
     const batch = assistant("live-batch", [call("execute"), call("write_file", "two.txt")])
-    const live = createCompactToolProjector()(input([user("u"), batch], { isLoading: true, agentStream: {} }))!
+    const live = createCompactToolProjector()(input([user("u"), batch], { isLoading: true }))!
     expect(allGroups(live).flatMap(group => group.items.map(item => item.category))).toEqual(["run", "change"])
     expect(live.rows.get(1)?.afterBody.every(item => item.kind === "group")).toBe(true)
 
     const withBoundary = assistant("live-batch", [...batch.tool_calls!, call("structured_output")])
-    const after = createCompactToolProjector()(input([user("u"), withBoundary], { isLoading: true, agentStream: {} }))!
+    const after = createCompactToolProjector()(input([user("u"), withBoundary], { isLoading: true }))!
     expect(after.rows.get(1)?.afterBody).toMatchObject([
       { kind: "group", running: false }, { kind: "original", slot: 2 }
     ])

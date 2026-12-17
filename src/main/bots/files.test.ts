@@ -284,8 +284,11 @@ describe("Bot files", () => {
     await copyBotFileBytes(target, payload)
     expect(await readFile(target, "utf8")).toBe('{"case":"drop"}')
     await expect(
-      copyBotFileBytes(join(root, "bad.json"), new ArrayBuffer(5 * 1024 * 1024 + 1))
-    ).rejects.toThrow("5 MiB")
+      copyBotFileBytes(join(root, "bad.json"), new ArrayBuffer(50 * 1024 * 1024 + 1))
+    ).rejects.toThrow("50 MiB")
+    await expect(
+      copyBotFileBytes(join(root, "bad.png"), new ArrayBuffer(20 * 1024 * 1024 + 1))
+    ).rejects.toThrow("20 MiB")
     expect((await readdir(root)).some((name) => name.endsWith(".part"))).toBe(false)
   })
   it("rejects a substituted import directory and leaves existing destinations unchanged on read failure", async () => {

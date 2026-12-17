@@ -26,6 +26,7 @@ function fixture() {
     "send",
     "open",
     "requestReceipts",
+    "preflightAttachments",
     "cancelQueuedImageInput",
     "messageReply",
     "messageReactions",
@@ -39,6 +40,8 @@ function fixture() {
     "attachFiles",
     "attachFileBytes",
     "readAttachmentImages",
+    "previewFigures",
+    "previewDocument",
     "attachWorkspaceFile",
     "exportFile",
     "shareFile",
@@ -58,6 +61,14 @@ function fixture() {
   return { client, scoped: botWorkClient(client, work) }
 }
 describe("original beta client bound to a work", () => {
+  it("preflights receipts for the bound work and rejects another work or group", async () => {
+    const { client, scoped } = fixture()
+    const input = { botId: work.botId, inputIds: ["input"], userText: "review" }
+    await scoped.preflightAttachments(input)
+    expect(client.preflightAttachments).toHaveBeenCalledWith({ ...input, workId: work.id })
+    expect(() => scoped.preflightAttachments({ ...input, groupId: "foreign" })).toThrow("工作会话目标不一致")
+    expect(() => scoped.preflightAttachments({ ...input, workId: "foreign" })).toThrow("工作会话目标不一致")
+  })
   it("reads a picker image preview only within the bound work", async () => {
     const { client, scoped } = fixture()
     await scoped.readAttachmentImages!(work.botId, "input-fixture")
@@ -65,6 +76,24 @@ describe("original beta client bound to a work", () => {
     expect(() => scoped.readAttachmentImages!(work.botId, "input-fixture", undefined, "other-work"))
       .toThrow("工作会话目标不一致")
     expect(client.readAttachmentImages).toHaveBeenCalledOnce()
+    const scope = { kind: "message" as const, botId: work.botId, messageId: "history" }
+    const query = { kind: "manifest" as const }
+    await scoped.previewFigures!(scope, query)
+    expect(client.previewFigures).toHaveBeenCalledWith({ ...scope, workId: work.id }, query)
+    expect(() => scoped.previewFigures!({ ...scope, workId: "other-work" }, query)).toThrow()
+    expect(client.previewFigures).toHaveBeenCalledOnce()
+  })
+  it("pins document previews to sent messages in the exact work", async () => {
+    const { client, scoped } = fixture()
+    const query = { position: 0, filename: "report.docx" }
+    const scope = { kind: "message" as const, botId: work.botId, messageId: "sent" }
+    await scoped.previewDocument!(scope, query)
+    expect(client.previewDocument).toHaveBeenCalledWith({ ...scope, workId: work.id }, query)
+    expect(() => scoped.previewDocument!({ ...scope, workId: "other" }, query)).toThrow()
+    expect(() => scoped.previewDocument!({ ...scope, botId: "other" }, query)).toThrow()
+    expect(() => scoped.previewDocument!({ kind: "group-message", groupId: "g", messageId: "m" }, query)).toThrow()
+    expect(() => scoped.previewDocument!({ kind: "draft", botId: work.botId, inputId: "id" }, query)).toThrow()
+    expect(client.previewDocument).toHaveBeenCalledOnce()
   })
   it("withdraws image requests only within the exact work composer", async () => {
     const { client, scoped } = fixture()

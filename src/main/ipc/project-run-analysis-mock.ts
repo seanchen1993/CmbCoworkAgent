@@ -1,7 +1,5 @@
 import type {
   RunAnalysisData,
-  RunAnalysisFeature,
-  RunAnalysisPluginStages,
   RunAnalysisOptions,
   RunAnalysisRange,
   RunAnalysisStage,
@@ -34,7 +32,8 @@ export function mockRunAnalysisSessionIndexes({
 /** Explicit development fixture; no generated values enter the production branch. */
 export function makeMockRunAnalysis(
   range: RunAnalysisRange,
-  options: RunAnalysisOptions = {}
+  options: RunAnalysisOptions = {},
+  includeStages = false
 ): RunAnalysisData {
   const now = Date.now(),
     day = 86400000
@@ -83,6 +82,7 @@ export function makeMockRunAnalysis(
       inSnapshot: true,
       traceCount: i % 7 === 0 ? 0 : 40,
       conversationCount: i % 7 === 0 ? 0 : 30,
+      ...(includeStages && { stageTurns: i % 7 === 0 ? [] : makeMockRunAnalysisStages(projectId) }),
       noSkillConversationCount: i % 7 === 0 ? 0 : i % 2 === 0 ? 12 : 20,
       completedNodeConversationCount:
         i % 7 === 0 ? 0 : mockRunAnalysisSessionIndexes({ metric: "completedNode" }).length,
@@ -161,23 +161,4 @@ export function makeMockRunAnalysisStages(projectId?: string): RunAnalysisStage[
     attributedToolCalls: 100,
     attributedModelCalls: 20
   }))
-}
-
-export function makeMockRunAnalysisPluginStages(
-  features: RunAnalysisFeature[]
-): RunAnalysisPluginStages["stages"] {
-  return features.flatMap(({ projectId, featureSlug, conversationCount }) =>
-    conversationCount
-      ? makeMockRunAnalysisStages(projectId).map((row) => ({
-          projectId,
-          featureSlug,
-          nodeName: row.nodeName,
-          conversationCount: row.conversationCount,
-          nodeStatusReported: row.conversationCount,
-          skillAttributionReported: row.conversationCount,
-          completedNode: row.completedNodeConversationCount ?? 0,
-          unattributedSkill: row.unattributedSkillConversationCount ?? 0
-        }))
-      : []
-  )
 }

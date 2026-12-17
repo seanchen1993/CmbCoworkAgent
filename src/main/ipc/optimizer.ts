@@ -139,10 +139,8 @@ function getDefaultModel(): ChatOpenAI | null {
     apiKey: config.apiKey,
     ...getModelClientOptions(config),
     maxTokens: config.maxOutputTokens,
-    ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
-    modelKwargs: {
-      ...topKModelKwargs(config.model, config.topK)
-    },
+    ...samplingFields(config),
+    modelKwargs: topKModelKwargs(config.topK),
     streaming: true
   })
 }

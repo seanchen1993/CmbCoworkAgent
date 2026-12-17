@@ -2,15 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ThreadSummaryPage } from "../../../main/types"
 import type { Thread } from "../types"
 import {
+  admitSidebarThread,
   adoptThreadSearchSummary,
   applyThreadProjectChange,
   initializeStartupWorkspace,
+  observeLastChat,
   registerSideThreadSummary,
+  rememberFinishedWorkflowAgents,
   retireRendererThread,
   useAppStore
 } from "./store"
 import { useChatSourceNavigation } from "./chat-source-navigation"
 import * as threadDirectoryPagination from "./thread-directory-pagination"
+import { loadBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { collectChangedStreamingThreadIds } from "./thread-stream-activity"
 import { getThreadPreview, updateThreadPreview } from "@/components/panels/thread-preview-memory"
 import { beginOpenResourcePreviewIntent, isCurrentOpenResourcePreviewIntent } from "./resource-preview-events"
@@ -57,6 +61,48 @@ describe("app store thread-directory loading", () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
+  })
+
+  it.each(["active", "file", "other tab", "detailed"])("keeps completed agent metadata without navigating away (%s)", (where) => {
+    let compact = where !== "detailed"
+    vi.stubGlobal("window", { localStorage: { getItem: () => String(compact) } })
+    const store = useAppStore.getState()
+    const focus = { threadId: "thread", runId: "run", runStartedAtMs: 10, agentIndex: 0, label: "A", status: "running" as const }
+    store.openWorkflowAgentFocusView(focus)
+    const messages = [{ type: "ai", content: "done" }]
+    store.setWorkflowAgentFocusSnapshot(messages)
+    const origin = useAppStore.getState().workflowAgentFocusView!
+    if (origin.kind !== undefined) throw new Error("expected an agent")
+    if (where === "file") {
+      store.openWorkflowInspectorFile(focus, "/project", "/project/example.txt")
+      store.closeWorkflowInspectorTab(useAppStore.getState().workflowInspectorTabs!.open[0].id)
+    }
+    if (where === "other tab") store.openWorkflowInspectorNewTab()
+    const agent = { ...focus, phase: null, outputTokens: 1, durationMs: 20, status: "completed" as const, resultPreview: '"完成"' }
+    const run = { runId: "run", startedAtMs: 10, agents: [agent] }
+    const before = useAppStore.getState()
+    rememberFinishedWorkflowAgents("other", run)
+    rememberFinishedWorkflowAgents("thread", { ...run, startedAtMs: 11 })
+    expect(origin.finished?.current).toBeUndefined()
+    rememberFinishedWorkflowAgents("thread", run)
+    const after = useAppStore.getState()
+    expect(after).toBe(before)
+    expect(origin.finished?.current).toEqual({ status: "completed", resultIsString: true, durationMs: 20 })
+    if (where === "active") expect(after.workflowAgentFocusSnapshot).toBe(messages)
+    if (where === "detailed") {
+      expect(after.workflowInspectorTabs).toBeNull()
+      compact = true
+      store.openWorkflowAgentFocusView(origin)
+      expect(useAppStore.getState().workflowInspectorTabs?.open[0].focus).toMatchObject({ finished: origin.finished })
+    }
+    if (where === "file") {
+      expect(after.workflowAgentFocusView?.kind).toBe("file")
+      if (after.workflowAgentFocusView?.kind === "file") {
+        store.openWorkflowAgentFocusView(after.workflowAgentFocusView.agent)
+        expect(useAppStore.getState().workflowAgentFocusView).toMatchObject({ finished: origin.finished })
+      }
+    }
+    store.closeWorkflowAgentFocusView()
   })
 
   it.each(["select", "create", "fork"] as const)("discards a collapsed workflow inspector on project session %s", async (action) => {
@@ -345,6 +391,30 @@ describe("app store thread-directory loading", () => {
     expect(recordedIds).toEqual([parentId])
   })
 
+  it("retires only the deleted private editor, including any memory-only edits", () => {
+    const saved = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => saved.get(key) ?? null,
+      removeItem: (key: string) => saved.delete(key),
+      setItem: (key: string, value: string) => {
+        if (key.endsWith("memory")) throw Error("quota")
+        saved.set(key, value)
+      }
+    }
+    vi.stubGlobal("window", { localStorage: storage })
+    vi.stubGlobal("localStorage", storage)
+    const draft = { text: "private", doc: { type: "doc" }, parts: [], mentions: [], from: 1, to: 1 }
+    for (const id of ["deleted", "memory", "kept"]) {
+      saveBotEditorLayout("private:" + id, draft)
+      expect(loadBotEditorLayout("private:" + id, "private")).toBeDefined()
+    }
+    for (const id of ["deleted", "memory"]) {
+      retireRendererThread(id, true)
+      expect(loadBotEditorLayout("private:" + id, "private")).toBeUndefined()
+    }
+    expect(loadBotEditorLayout("private:kept", "private")).toBeDefined()
+  })
+
   it("releases remembered previews when their ordinary or side conversation is retired", () => {
     const parentId = "10000000-0000-4000-8000-000000000010"
     const sideId = `btw-${parentId}-10000000-0000-4000-8000-000000000011`
@@ -383,6 +453,33 @@ describe("app store thread-directory loading", () => {
     expect(isCurrentOpenResourcePreviewIntent(parentId, pendingIntent, 0)).toBe(false)
     expect(getThreadPreview(otherId)?.panelOpen).toBe(true)
     updateThreadPreview(otherId, { panelOpen: false })
+  })
+
+  it("admits cold sidebar rows without selecting, replacing a different lifetime, or dropping rich fields", () => {
+    const first = createThread("first")
+    const old = { ...createThread("pin"), metadata: { cmb_thread_incarnation: "one", llmFileHistory: [1] } }
+    useAppStore.setState({ threads: [first], currentThreadId: "first" })
+    expect(admitSidebarThread(old)).toBe(true)
+    expect(admitSidebarThread({ ...old, metadata: { cmb_thread_incarnation: "two" } })).toBe(false)
+    expect(admitSidebarThread({ ...old, metadata: {} })).toBe(false)
+    expect(admitSidebarThread({
+      ...old, updated_at: new Date(10), metadata: { cmb_thread_incarnation: "one", workspacePath: "/new" }
+    })).toBe(true)
+    const { threads, currentThreadId } = useAppStore.getState()
+    expect(currentThreadId).toBe("first")
+    expect(threads[0]).toBe(first)
+    expect(threads[1].metadata).toMatchObject({ llmFileHistory: [1], workspacePath: "/new" })
+  })
+
+  it("repairs a truncated path and permissions even when a local stream touch advanced the timestamp", () => {
+    const thread = createThread("p")
+    const path = "x".repeat(10000)
+    useAppStore.setState({ threads: [{...thread, updated_at: new Date(5),
+      metadata: { workspacePath: path.slice(0, 8192), llmFileHistory: [1] }}] })
+    expect(admitSidebarThread({ ...thread, metadata: { workspacePath: path, remoteReadOnly: true } })).toBe(true)
+    expect(useAppStore.getState().threads[0]).toMatchObject({
+      updated_at: new Date(5), metadata: { workspacePath: path, remoteReadOnly: true, llmFileHistory: [1] }
+    })
   })
 
   it("adopts an updated search summary without discarding local file history", () => {
@@ -429,6 +526,17 @@ describe("app store thread-directory loading", () => {
     const state = useAppStore.getState()
     expect(state.mainView).toBe("thread")
     expect(state.currentThreadId).toBe(chatThread.thread_id)
+  })
+
+  it("skips the most recent requirement conversation during startup bootstrap", async () => {
+    const requirement = { ...createThread("requirement"), metadata: { requirementId: "req-1" } }
+    const chat = createThread("chat")
+    const listPage = vi.fn().mockResolvedValue(createPage([requirement, chat]))
+    vi.stubGlobal("window", { api: { threads: { listPage } } })
+
+    await useAppStore.getState().loadThreads({ selectInitialThread: true })
+
+    expect(useAppStore.getState().currentThreadId).toBe(chat.thread_id)
   })
 
   it("does not overwrite a project-mode switch made while startup loading is pending", async () => {
@@ -554,6 +662,325 @@ describe("app startup destination", () => {
     })
     return { getStartupView, listPage, create }
   }
+
+  function sidebar(threads = [createThread("recent")]) {
+    const base = fixture(threads)
+    base.getStartupView.mockResolvedValue("thread")
+    const lastChat = { id: "deep", incarnation: { token: null, legacyCreatedAt: 1 } }
+    const preferences = {
+      sort: "created",
+      session: "s",
+      revision: 1,
+      temporary: false,
+      pins: [{ ...lastChat, id: "pinned" }],
+      lastChat
+    }
+    const sidebarPreferences = vi.fn().mockResolvedValue(preferences)
+    const sidebarPage = vi.fn()
+    const rememberSidebarChat = vi.fn().mockResolvedValue(undefined)
+    Object.assign(window.api.threads, {
+      sidebarEnabled: true,
+      sidebarPreferences,
+      sidebarPage,
+      rememberSidebarChat
+    })
+    return { ...base, preferences, sidebarPage, sidebarPreferences, rememberSidebarChat }
+  }
+
+  it("restores a deep chat by identity without changing the public page order", async () => {
+    const { sidebarPage, create } = sidebar()
+    sidebarPage.mockResolvedValue(createPage([createThread("deep")]))
+    await initializeStartupWorkspace(() => true)
+    expect(sidebarPage).toHaveBeenCalledExactlyOnceWith({ sort: "created", ids: ["deep"] }, "s")
+    expect(useAppStore.getState().currentThreadId).toBe("deep")
+    expect(useAppStore.getState().threads.map((t) => t.thread_id)).toEqual(["recent", "deep"])
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it.each(["created", "updated"])(
+    "falls back by %s beyond a filtered page, ignoring pin rank",
+    async (sort) => {
+      const { sidebarPage, sidebarPreferences, preferences } = sidebar()
+      sidebarPreferences.mockResolvedValue({ ...preferences, sort })
+      const cursor = { time: 3, id: "filtered" }
+      sidebarPage
+        .mockResolvedValueOnce(
+          createPage([
+            { ...createThread("deep"), metadata: { cmb_thread_incarnation: "replacement" } }
+          ])
+        )
+        .mockResolvedValueOnce({
+          ...createPage([]),
+          hasMore: true,
+          sidebar: { cursor, skipped: 0 }
+        })
+        .mockResolvedValueOnce(createPage([createThread("first"), createThread("pinned")]))
+      await initializeStartupWorkspace(() => true)
+      expect(sidebarPage).toHaveBeenLastCalledWith({ sort, before: cursor }, "s")
+      expect(useAppStore.getState().currentThreadId).toBe("first")
+    }
+  )
+
+  it("still uses sidebar order after a failed ID lookup", async () => {
+    const { sidebarPage } = sidebar()
+    sidebarPage
+      .mockRejectedValueOnce(new Error("gone"))
+      .mockResolvedValueOnce(createPage([createThread("by-creation")]))
+    await initializeStartupWorkspace(() => true)
+    expect(useAppStore.getState().currentThreadId).toBe("by-creation")
+  })
+
+  it("only creates a task when the chat directory is known to be empty", async () => {
+    const { sidebarPage, create } = sidebar([
+      { ...createThread("project"), metadata: { requirementId: "req" } }
+    ])
+    sidebarPage.mockResolvedValue(createPage([]))
+    await initializeStartupWorkspace(() => true)
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(useAppStore.getState().currentThreadId).toBe("new")
+  })
+
+  it.each(["failed", "skipped"])(
+    "does not create a duplicate task if the directory is %s",
+    async (mode) => {
+      const { sidebarPage, create } = sidebar([])
+      if (mode === "skipped")
+        sidebarPage.mockResolvedValue({ ...createPage([]), sidebar: { cursor: null, skipped: 1 } })
+      else sidebarPage.mockRejectedValue(new Error("offline"))
+      await initializeStartupWorkspace(() => true)
+      expect(create).not.toHaveBeenCalled()
+    }
+  )
+
+  it("does not override a manual selection during restore", async () => {
+    const { sidebarPage } = sidebar()
+    let finish!: (page: ThreadSummaryPage) => void
+    sidebarPage.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    const init = initializeStartupWorkspace(() => true)
+    await vi.waitFor(() => expect(sidebarPage).toHaveBeenCalledTimes(1))
+    await useAppStore.getState().selectThread("manual")
+    finish(createPage([createThread("deep")]))
+    await init
+    expect(useAppStore.getState().currentThreadId).toBe("manual")
+    expect(useAppStore.getState().threads.map((t) => t.thread_id)).toEqual(["recent"])
+  })
+
+  it.each(["timeout", "rejected", "unreadable"])(
+    "does not overwrite the saved position on a %s lookup, and recovers next startup",
+    async (mode) => {
+      vi.useFakeTimers()
+      const { sidebarPage, rememberSidebarChat } = sidebar()
+      const stop = observeLastChat()
+      try {
+        let finish!: (page: ThreadSummaryPage) => void
+        if (mode === "timeout") {
+          sidebarPage.mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                finish = resolve
+              })
+          )
+        } else if (mode === "rejected") sidebarPage.mockRejectedValueOnce(new Error("busy"))
+        else
+          sidebarPage.mockResolvedValueOnce({
+            ...createPage([]),
+            sidebar: { cursor: null, skipped: 1 }
+          })
+        sidebarPage.mockResolvedValueOnce(createPage([createThread("newest")]))
+        const init = initializeStartupWorkspace(() => true)
+        await vi.advanceTimersByTimeAsync(3001)
+        await init
+        finish?.(createPage([createThread("deep")]))
+        await vi.advanceTimersByTimeAsync(1)
+        expect(useAppStore.getState().currentThreadId).toBe("newest")
+        expect(useAppStore.getState().threads.map((t) => t.thread_id)).toEqual(["recent", "newest"])
+        expect(sidebarPage).toHaveBeenLastCalledWith({ sort: "created", before: undefined }, "s")
+        expect(rememberSidebarChat).not.toHaveBeenCalled()
+        resetRoute()
+        sidebarPage.mockResolvedValueOnce(createPage([createThread("deep")]))
+        await initializeStartupWorkspace(() => true)
+        expect(useAppStore.getState().currentThreadId).toBe("deep")
+        expect(rememberSidebarChat).toHaveBeenCalledTimes(1)
+        expect(rememberSidebarChat.mock.calls[0][0].id).toBe("deep")
+        await useAppStore.getState().selectThread("recent")
+        expect(rememberSidebarChat).toHaveBeenCalledTimes(2)
+      } finally {
+        stop?.()
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it("keeps a provisional chat temporary across view changes until explicitly selected", async () => {
+    const { sidebarPage, rememberSidebarChat } = sidebar()
+    sidebarPage.mockRejectedValueOnce(new Error("busy"))
+      .mockResolvedValueOnce(createPage([createThread("newest")]))
+    const stop = observeLastChat()
+    try {
+      await initializeStartupWorkspace(() => true)
+      const store = useAppStore.getState()
+      store.setShowCustomizeView(true)
+      store.setShowCustomizeView(false)
+      await Promise.resolve()
+      store.setShowDesignView(true)
+      store.setShowDesignView(false)
+      await Promise.resolve()
+      expect(useAppStore.getState().currentThreadId).toBe("newest")
+      expect(rememberSidebarChat).not.toHaveBeenCalled()
+      await store.selectThread("newest")
+      expect(rememberSidebarChat).toHaveBeenCalledExactlyOnceWith(
+        { id: "newest", incarnation: { token: null, legacyCreatedAt: 1 } },
+        "s"
+      )
+    } finally {
+      stop?.()
+    }
+  })
+
+  it.each(["market", "scheduled", "design-market", "bots"] as const)(
+    "does not persist automatic view restoration from %s or a cancelled project search",
+    async (view) => {
+      const { sidebarPage, rememberSidebarChat } = sidebar()
+      sidebarPage.mockRejectedValueOnce(new Error("busy"))
+        .mockResolvedValueOnce(createPage([createThread("newest")]))
+      const stop = observeLastChat()
+      try {
+        await initializeStartupWorkspace(() => true)
+        const store = useAppStore.getState()
+        store.setMainView(view)
+        store.setMainView("thread")
+        await Promise.resolve()
+        expect(rememberSidebarChat).not.toHaveBeenCalled()
+        expect(useAppStore.getState().currentThreadId).toBe("newest")
+        store.setMainView("harness")
+        store.setMainView("thread")
+        await store.selectThread("newest", { remember: false })
+        expect(rememberSidebarChat).not.toHaveBeenCalled()
+        await store.selectThread("newest")
+        expect(rememberSidebarChat).toHaveBeenCalledTimes(1)
+      } finally {
+        stop?.()
+      }
+    }
+  )
+
+  it("records selected creations and forks, skipping project-only and background changes", async () => {
+    const { rememberSidebarChat } = sidebar()
+    Object.assign(window.api.threads, {
+      fork: vi.fn().mockResolvedValue({ thread: createThread("fork") })
+    })
+    const stop = observeLastChat()
+    try {
+      const store = useAppStore.getState()
+      await store.createThread(undefined, { selectIf: () => false })
+      expect(rememberSidebarChat).not.toHaveBeenCalled()
+      await store.createThread()
+      await store.forkThread({ sourceThreadId: "new" })
+      store.setMainView("harness")
+      await store.selectThread("new", { preserveView: true })
+      await Promise.resolve()
+      expect(rememberSidebarChat.mock.calls.map(([target]) => target.id)).toEqual(["new", "fork"])
+    } finally {
+      stop?.()
+    }
+  })
+
+  it.each([true, false])("keeps anonymous startup usable with empty directory %s", async (empty) => {
+    const { sidebarPreferences, preferences, sidebarPage, rememberSidebarChat } = sidebar([])
+    sidebarPreferences.mockResolvedValue({ ...preferences, temporary: true, lastChat: undefined })
+    sidebarPage.mockResolvedValue(createPage(empty ? [] : [createThread("a")]))
+    const stop = observeLastChat()
+    try {
+      await initializeStartupWorkspace(() => true)
+      expect(useAppStore.getState().currentThreadId).toBe(empty ? "new" : "a")
+      expect(rememberSidebarChat).not.toHaveBeenCalled()
+    } finally {
+      stop?.()
+    }
+  })
+
+  it("does not treat dismissing settings after an account change as chat navigation", async () => {
+    const { rememberSidebarChat } = sidebar()
+    const { accountRevision } = useAppStore.getState()
+    useAppStore.setState({ currentThreadId: "a", threads: [createThread("a")] })
+    const stop = observeLastChat()
+    try {
+      useAppStore.getState().setShowCustomizeView(true)
+      useAppStore.setState({ accountRevision: accountRevision + 1 })
+      useAppStore.getState().setShowCustomizeView(false)
+      await Promise.resolve()
+      expect(rememberSidebarChat).not.toHaveBeenCalled()
+    } finally {
+      stop?.()
+      useAppStore.setState({ accountRevision })
+    }
+  })
+
+  it("does not guess from the public page if the ordered read also fails", async () => {
+    const { sidebarPage, rememberSidebarChat, create } = sidebar()
+    const stop = observeLastChat()
+    try {
+      sidebarPage.mockRejectedValue(new Error("offline"))
+      await initializeStartupWorkspace(() => true)
+      expect(useAppStore.getState().currentThreadId).toBeNull()
+      expect(create).not.toHaveBeenCalled()
+      expect(rememberSidebarChat).not.toHaveBeenCalled()
+    } finally {
+      stop?.()
+    }
+  })
+
+  it("leaves Bots startup alone when a last chat exists", async () => {
+    const { getStartupView, sidebarPage, create } = sidebar([])
+    getStartupView.mockResolvedValue("bots")
+    await initializeStartupWorkspace(() => true)
+    expect(useAppStore.getState().mainView).toBe("bots")
+    expect(sidebarPage).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it("persists only the latest ordinary selection when reads complete out of order", async () => {
+    const { sidebarPreferences, preferences, rememberSidebarChat } = sidebar()
+    let finish!: (value: unknown) => void
+    sidebarPreferences.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    const stop = observeLastChat()
+    try {
+      useAppStore.setState({
+        threads: [
+          createThread("a"),
+          createThread("b"),
+          { ...createThread("r"), metadata: { requirementId: "req" } }
+        ]
+      })
+      const store = useAppStore.getState()
+      await store.selectThread("a")
+      await store.selectThread("b")
+      finish(preferences)
+      await store.selectThread("r")
+      await store.selectThread("deep")
+      store.addThreadSummary(createThread("deep"))
+      await Promise.resolve()
+      store.addThreadSummary(createThread("other"))
+      await Promise.resolve()
+      // Even the already saved "deep" must supersede a pending main-process write for "b".
+      expect(rememberSidebarChat.mock.calls).toEqual([
+        [{ id: "b", incarnation: { token: null, legacyCreatedAt: 1 } }, "s"],
+        [{ id: "deep", incarnation: { token: null, legacyCreatedAt: 1 } }, "s"]
+      ])
+    } finally {
+      stop?.()
+    }
+  })
 
   it.each([{ threads: [] }, { threads: [createThread("first")] }])("opens Bots without selecting or creating a workbench task (%j)", async ({ threads }) => {
     const { getStartupView, create } = fixture(threads)

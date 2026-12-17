@@ -278,21 +278,6 @@ export async function startPreparedManagedAgentRun(
   })
 }
 
-export function prepareManagedProviderRetryRun(
-  threadId: string,
-  delivery: AgentRunDelivery
-): PreparedManagedAgentRun {
-  return prepareManagedAgentRun(
-    threadId,
-    {
-      modelMessage: "继续当前任务",
-      displayMessage: "继续当前任务（由托管模式发起重试）",
-      userMessageId: uuid()
-    },
-    delivery
-  )
-}
-
 export function prepareManagedBizRetryRun(
   threadId: string,
   delivery: AgentRunDelivery,

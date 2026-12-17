@@ -50,11 +50,14 @@ import {
   HarnessAgentContextUnavailableError,
   getHarnessAgentContext,
   getHarnessHookContext,
+  getStandardTurnFailoverAttempt,
   resolveStandardTurnRouting,
   prepareStandardThreadRuntimeFactory
 } from "./standard-thread-turn"
 import { prepareStandardUserPrompt, resolveNamedBotSkill, validateExplicitSkillReference } from "./standard-thread-turn"
 import { IdleModelServiceHoursError } from "../../shared/idle-model-service-window"
+import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import * as registry from "../models/registry"
 import { createHookScope } from "../hooks/scope"
 import { createSkillUseTracker } from "./skill-lifecycle/tracker"
 import { extractErrorDetail } from "./failover"
@@ -148,6 +151,93 @@ describe("model routing", () => {
   })
 })
 
+describe("automatic Maodou selection for ordinary conversations", () => {
+  const pro: registry.ResolvedModelConfig = {
+    id: "idle-ultra", ref: MAODOU_PRO_MODEL_REF, source: "builtin", name: "码豆模型PRO",
+    model: "pro", baseUrl: "https://maodou.test/v1", apiKey: "test",
+    transport: "idle-gateway", tier: "premium"
+  }
+  const savedDefault: registry.ResolvedModelConfig = {
+    id: "default", ref: "custom:default", source: "custom", name: "Saved default",
+    model: "ordinary", baseUrl: "https://ordinary.test/v1", apiKey: "test", tier: "economy"
+  }
+  const request = {
+    taskSource: "chat", threadId: "new-thread", requestedModelId: pro.ref,
+    threadMetadata: { model: pro.ref, preferMaodou: true }
+  } as const
+
+  beforeEach(() => {
+    routingMocks.managedModel.mockReset()
+    routingMocks.resolveModel.mockReset()
+    vi.spyOn(registry, "getModelConfigByRef").mockImplementation((ref) =>
+      [pro, savedDefault].find((model) => model.ref === ref) ?? null
+    )
+    vi.spyOn(registry, "getDefaultModelConfig").mockReturnValue(savedDefault)
+  })
+  afterEach(() => vi.restoreAllMocks())
+
+  it.each(["pinned", "auto"] as const)("tries Pro and only the saved default under %s routing", async (routingMode) => {
+    const route = await resolveStandardTurnRouting({ ...request, routingMode })
+    expect(route.orderedModelIds).toEqual([pro.ref, savedDefault.ref])
+    expect(route.result?.routeReason).toBe("maodou-first")
+    expect(routingMocks.resolveModel).not.toHaveBeenCalled()
+    for (const status of [434, 435]) {
+      const code = `XCDZB${status}`
+      const error = new Error("Provider failure", { cause: { status, code } })
+      expect(getStandardTurnFailoverAttempt(route, pro.ref, error)?.maodouQuotaStatus).toBe(status)
+      expect(getStandardTurnFailoverAttempt(route, pro.ref, { status }, {
+        status, rawBody: JSON.stringify({ returnCode: code })
+      })?.maodouQuotaStatus).toBe(status)
+      expect(getStandardTurnFailoverAttempt(route, pro.ref, { status, code: "OTHER" })).toBeUndefined()
+    }
+    expect(getStandardTurnFailoverAttempt(route, pro.ref, { status: 503 })).toBeUndefined()
+    expect(getStandardTurnFailoverAttempt(route, pro.ref, { status: 429, code: "XCDZB435" })).toBeUndefined()
+  })
+
+  it("keeps Pro quota fallback for a text follow-up with image history on a pinned Pro thread", async () => {
+    vi.spyOn(registry, "getModelConfigs").mockReturnValue([pro, savedDefault])
+    const route = await resolveStandardTurnRouting({
+      ...request, historyImages: true, routingMode: "pinned", message: "Continue the report"
+    })
+    expect(route.orderedModelIds).toEqual([pro.ref, savedDefault.ref])
+    expect(route.maodouQuotaFallbackModelId).toBe(savedDefault.ref)
+    expect(routingMocks.resolveModel).not.toHaveBeenCalled()
+  })
+
+  it("keeps using the saved downgrade for later turns and already queued requests", async () => {
+    const route = await resolveStandardTurnRouting({
+      ...request,
+      threadMetadata: { model: savedDefault.ref, preferMaodou: true },
+      continuation: "resume",
+      routingMode: "auto"
+    })
+    expect(route.orderedModelIds).toEqual([savedDefault.ref])
+    expect(route.maodouQuotaFallbackModelId).toBeUndefined()
+  })
+
+  it("keeps Pro as the only candidate when the default uses the same quota", async () => {
+    vi.mocked(registry.getDefaultModelConfig).mockReturnValue({
+      ...pro, id: "maodou-ultra", ref: "builtin:maodou-ultra", model: "ultra"
+    })
+    const route = await resolveStandardTurnRouting(request)
+    expect(route.orderedModelIds).toEqual([pro.ref])
+    expect(route.maodouQuotaFallbackModelId).toBeUndefined()
+  })
+
+  it("keeps a manual model selection on the normal routing path", async () => {
+    routingMocks.resolveModel.mockResolvedValue({
+      resolvedModelId: "custom:manual",
+      resolvedTier: "premium",
+      layer: "pinned"
+    })
+    const route = await resolveStandardTurnRouting({
+      ...request, requestedModelId: "custom:manual", routingMode: "pinned"
+    })
+    expect(route.orderedModelIds).toEqual(["custom:manual"])
+    expect(route.maodouQuotaFallbackModelId).toBeUndefined()
+  })
+})
+
 describe("original submit body receipt", () => {
   it("resolves a group routine's slash name only to a unique skill allowed for that Bot", async () => {
     const root = mkdtempSync(join(tmpdir(), "bot-routine-catalog-"))
@@ -171,6 +261,23 @@ describe("original submit body receipt", () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+  it("activates only the outer composer selection, never a document's trailing example", async () => {
+    const { formatSkillUseBlock } = await import("../../shared/skill-use-block")
+    const example = formatSkillUseBlock({ name: "example", path: "example/SKILL.md" })
+    const rawMessage = "review\n\nnotes.txt\n" + example
+    promptHook.mockReset().mockResolvedValue({})
+    const submit = (composerSkillBlock: string | null) => prepareStandardUserPrompt({
+      rawMessage, initialModelInput: rawMessage, composerSkillBlock, allowExplicitSkillFromMessage: true,
+      threadId: "synthetic-input", workspacePath: "/fixture",
+      turnState: { hookScope: createHookScope({ disabled: true }), skillUseTracker: createSkillUseTracker(), skillHookKeys: new Set() },
+      harnessAgentContext: {}, onHookResult: () => {}, onHookSkippedFactory: () => () => {}
+    })
+    expect(await submit(null)).toMatchObject({ accepted: true, content: rawMessage })
+    const chosen = formatSkillUseBlock({ name: "chosen", path: "chosen/SKILL.md" })
+    expect(await submit(chosen)).toMatchObject({ accepted: false, blockedBy: "explicit_skill",
+      reason: expect.stringContaining("chosen") })
+  })
+
   const prepare = (rawMessage: string, internalGoalInput?: boolean) => prepareStandardUserPrompt({
     rawMessage, initialModelInput: rawMessage, allowExplicitSkillFromMessage: false, internalGoalInput,
     threadId: "synthetic-input", workspacePath: "/fixture",

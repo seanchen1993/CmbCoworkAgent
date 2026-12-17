@@ -23,11 +23,13 @@ export function BotActivity({
   bot,
   threadId,
   taskCreatedAt,
+  attachmentProgress,
   waiting = false
 }: {
   bot: Pick<BotDefinition, "color" | "shape">
   threadId: string
   taskCreatedAt?: number
+  attachmentProgress?: string
   waiting?: boolean
 }) {
   const mood = useBotRuntimeMood(threadId, true, waiting, taskCreatedAt)
@@ -38,10 +40,14 @@ export function BotActivity({
         ? "等待你回复"
         : null
   )
+  // Keep actual tool activity, approvals and classified replies ahead of
+  // transport progress. A raw provider delta may still be a private tool draft.
+  const progress = mood === "think" || mood === "idle" || mood === "work"
+    ? attachmentProgress : undefined
   return (
     <div className="bot-activity" role="status" aria-live="polite" aria-atomic="true">
       <BotAvatar color={bot.color} shape={bot.shape} mood={mood} size={28} />
-      <span>{pendingLabel ?? labels[mood]}</span>
+      <span>{pendingLabel ?? progress ?? labels[mood]}</span>
     </div>
   )
 }

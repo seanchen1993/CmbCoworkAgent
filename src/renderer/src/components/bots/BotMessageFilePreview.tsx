@@ -1,13 +1,8 @@
-import { lazy, Suspense, useMemo, useRef, useState } from "react"
+import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { createPortal } from "react-dom"
+import { useDocumentPortal } from "@/lib/document-preview-panel"
 import { Download, Loader2 } from "lucide-react"
 import { toast } from "sonner"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle
-} from "@/components/ui/dialog"
 import {
   FileViewer,
   type OfficeFilePreviewAdapter,
@@ -52,7 +47,15 @@ export function BotMessageFilePreview(props: BotFilePreviewProps) {
   return <BotFileDeliveryPreview {...props} request={request} clear={clear} />
 }
 
-/** The caller owns the dialog lifetime; threadId remains the exact read-only delivery source. */
+function BotFilePanel({ children, clear, intent }: { children: ReactNode; clear(): void; intent: number }) {
+  const { show, target } = useDocumentPortal()
+  const clearRef = useRef(clear)
+  useLayoutEffect(() => { clearRef.current = clear }, [clear])
+  useLayoutEffect(() => { show(() => clearRef.current(), intent) }, [show, intent])
+  return target && createPortal(children, target)
+}
+
+/** The caller owns the preview lifetime; threadId remains the exact read-only delivery source. */
 export function BotFileDeliveryPreview({
   botId,
   groupId,
@@ -64,7 +67,7 @@ export function BotFileDeliveryPreview({
   request,
   clear
 }: BotFilePreviewProps & {
-  /** Cross-thread dialogs isolate cancellation by their visible owner without changing source identity. */
+  /** Cross-thread previews isolate cancellation by their visible owner without changing source identity. */
   ownerThreadId?: string
   request: OpenResourcePreviewDetail | null
   clear(): void
@@ -96,7 +99,6 @@ export function BotFileDeliveryPreview({
   )
   const [saving, setSaving] = useState(false)
   const savingRef = useRef(false)
-  const trigger = useRef<HTMLElement | null>(null)
   const resolveExternalPreviewGrant = useMemo(() => {
     const source = request?.botDeliverySource
     const initialGrant = request?.externalPreviewGrant
@@ -142,35 +144,15 @@ export function BotFileDeliveryPreview({
     }
   }
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) clear()
-      }}
-    >
-      <DialogContent
-        className="bot-file-preview flex flex-col gap-0 p-0"
-        onOpenAutoFocus={() => {
-          trigger.current =
-            document.activeElement instanceof HTMLElement ? document.activeElement : null
-        }}
-        onCloseAutoFocus={(event) => {
-          if (trigger.current?.isConnected) {
-            event.preventDefault()
-            trigger.current.focus()
-          }
-          trigger.current = null
-        }}
-      >
-        <DialogHeader className="bot-file-preview-header space-y-0">
-          <DialogTitle className="bot-file-preview-title">
-            {fileName}
-          </DialogTitle>
-          <DialogDescription className="sr-only">{name}的工作成果</DialogDescription>
+    <BotFilePanel clear={clear} intent={request.intentId} key={request.intentId}>
+      <section aria-label={fileName} data-bot-file-preview className="flex h-full min-h-0 flex-col">
+        <header className="flex min-h-10 shrink-0 items-center gap-3 border-b px-4 py-2">
+          <h2 className="min-w-0 flex-1 truncate text-sm font-medium" title={fileName}>{fileName}</h2>
+          <span className="sr-only">{name}的工作成果</span>
           {(!request.externalPreviewGrant || (request.botDeliverySource && client.exportDeliveredFile)) && (
             <button
               type="button"
-              className="bot-file-preview-save"
+              className="rounded-md p-1 text-muted-foreground hover:bg-muted disabled:opacity-50"
               aria-label="保存工作成果"
               title="保存到本机"
               disabled={saving}
@@ -179,7 +161,7 @@ export function BotFileDeliveryPreview({
               {saving ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
             </button>
           )}
-        </DialogHeader>
+        </header>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <FileViewer
             key={`${threadId}:${request.intentId}`}
@@ -203,7 +185,7 @@ export function BotFileDeliveryPreview({
             officePreview={botOfficeFilePreview}
           />
         </div>
-      </DialogContent>
-    </Dialog>
+      </section>
+    </BotFilePanel>
   )
 }

@@ -112,8 +112,10 @@ function loadThreadDeletionHandler({
   const rollbackWorkflowThreadDisposal = vi.fn()
   const hasExternalThreadRunOwner = vi.fn(() => externalOwner)
   const hasActiveBackgroundTasks = vi.fn(() => backgroundShell)
+  const verifyDeletion = vi.fn()
   const dependencies = {
     getBtwParentId,
+    verifyDeletion,
     normalizeThreadDeleteOptions: (options?: ThreadDeleteOptions) => options,
     requireThreadMutationLease: (threadId: string) => threadId,
     withThreadMutationLeaseLock: (_lease: string, run: (row: { metadata: string }) => unknown) =>
@@ -164,6 +166,7 @@ function loadThreadDeletionHandler({
   ) => Promise<void>
 
   return {
+    verifyDeletion,
     remove: (options?: ThreadDeleteOptions) => execute({ sender: {} }, "thread", options),
     blockNewBackgroundTasks,
     releaseShellBlock,
@@ -175,6 +178,18 @@ function loadThreadDeletionHandler({
 }
 
 describe("threads:delete shell and external owner coordination", () => {
+  it("rechecks the sidebar session after acquiring the deletion lock", async () => {
+    const handler = loadThreadDeletionHandler()
+    handler.verifyDeletion.mockImplementationOnce(() => undefined).mockImplementationOnce(() => {
+      throw new Error("expired sidebar")
+    })
+    const options = { sidebarSession: "old", requireIdle: true }
+    await expect(handler.remove(options)).rejects.toThrow("expired sidebar")
+    expect(handler.verifyDeletion).toHaveBeenNthCalledWith(2, { sender: {} }, "thread", options)
+    expect(handler.cancelWorkflow).not.toHaveBeenCalled()
+    expect(handler.cancelAndWaitForAgentThreadRun).not.toHaveBeenCalled()
+  })
+
   it.each([
     [undefined, "会话仍在运行或有待处理结果，已停止删除。"],
     [{ requireIdle: true }, "会话仍在运行，已跳过该会话。"]

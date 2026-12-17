@@ -11,6 +11,8 @@ import {
   HARNESS_CATALOG_MAX_RESPONSE_BYTES,
   HARNESS_DIALOG_TIPS_MAX_RESPONSE_BYTES,
   HARNESS_LEAN_TOKEN_MAX_RESPONSE_BYTES,
+  type HarnessCatalogReadRequest,
+  type SidebarFeatureTimesRequest,
   type HarnessDialogTipsResult,
   type HarnessLeanTokenResult,
   type HarnessProjectContextReadOptions,
@@ -127,10 +129,33 @@ export class HarnessCatalogClient {
     this.latestByScope.delete(scope)
   }
 
-  async readPage(
+  readPage(
     input: HarnessBoardCatalogPageInput,
     scope: string
   ): Promise<HarnessBoardCatalogPageResult> {
+    const openworkDir = getOpenworkDir()
+    return this.request(scope, {
+      type: "read-page",
+      projectStorePath: join(openworkDir, "harness-board-projects.json"),
+      pluginStorePath: join(openworkDir, "plugins.json"),
+      input,
+      maxResponseBytes: HARNESS_CATALOG_MAX_RESPONSE_BYTES
+    })
+  }
+
+  readSidebarFeatureTimes(scope: string): Promise<Record<string, number>> {
+    return this.request(scope, {
+      type: "read-sidebar-feature-times",
+      featureBindingStorePath: join(getOpenworkDir(), FEATURE_V2_FILE)
+    })
+  }
+
+  private async request<T>(
+    scope: string,
+    message:
+      | Omit<HarnessCatalogReadRequest, "requestId" | "cancelBuffer">
+      | Omit<SidebarFeatureTimesRequest, "requestId" | "cancelBuffer">
+  ): Promise<T> {
     this.cancelScope(scope)
     const requestId = this.nextRequestId++
     this.latestByScope.set(scope, requestId)
@@ -144,24 +169,15 @@ export class HarnessCatalogClient {
     if (this.latestByScope.get(scope) !== requestId) throw new HarnessCatalogCancelledError()
     const cancelBuffer = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
     const cancelFlag = new Int32Array(cancelBuffer)
-    const openworkDir = getOpenworkDir()
-    return new Promise<HarnessBoardCatalogPageResult>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       this.pending.set(requestId, {
         scope,
         cancelFlag,
-        resolve: (value) => resolve(value as HarnessBoardCatalogPageResult),
+        resolve: (value) => resolve(value as T),
         reject
       })
       try {
-        worker.postMessage({
-          type: "read-page",
-          requestId,
-          projectStorePath: join(openworkDir, "harness-board-projects.json"),
-          pluginStorePath: join(openworkDir, "plugins.json"),
-          input,
-          maxResponseBytes: HARNESS_CATALOG_MAX_RESPONSE_BYTES,
-          cancelBuffer
-        })
+        worker.postMessage({ ...message, requestId, cancelBuffer })
       } catch (error) {
         this.pending.delete(requestId)
         this.latestByScope.delete(scope)
@@ -335,6 +351,10 @@ export function readHarnessCatalogPageInWorker(
 
 export function cancelHarnessCatalogScope(scope: string): void {
   defaultClient?.cancelScope(scope)
+}
+
+export function readSidebarFeatureTimesInWorker(scope: string): Promise<Record<string, number>> {
+  return getDefaultClient().readSidebarFeatureTimes(scope)
 }
 
 export function readHarnessProjectContextsInWorker(

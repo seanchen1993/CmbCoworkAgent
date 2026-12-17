@@ -58,6 +58,34 @@ async function run(events: Event[]) {
 }
 
 describe("Electron stream snapshot regression", () => {
+  it("resets the last error before a new submission, including an immediate failure", async () => {
+    const events: string[] = []
+    let fail = true
+    const stream = createElectronStream({
+      threadId: "test",
+      onTurnStart: () => events.push("start"),
+      onCustomEvent: data => events.push((data as { type: string }).type),
+      onError: () => events.push("error"),
+      transport: {
+        async stream() {
+          return (async function* () {
+            if (fail) {
+              yield { event: "custom", data: { type: "error_detail", detail: { status: 485 } } }
+              yield { event: "error", data: { error: "485" } }
+            } else {
+              yield chunk(ai("reply", "正常回复"))
+            }
+          })()
+        }
+      }
+    })
+    await stream.submit(null)
+    expect(events).toEqual(["start", "error_detail", "error"])
+    fail = false
+    await stream.submit({ messages: [{ type: "human", content: "继续" }] })
+    expect(events).toEqual(["start", "error_detail", "error", "start"])
+  })
+
   it.each([false, true])("only acknowledges admitted user prompts (accepted=%s)", async accepted => {
     const receipt = vi.fn()
     const stream = createElectronStream({
@@ -632,8 +660,6 @@ describe("Electron stream snapshot regression", () => {
               }
             }
             yield values([{ ...previous, id: "stable-draft" }])
-            const reasoningOnly = { ...ai("recovered", ""), reasoning: "Still thinking" }
-            yield chunk(reasoningOnly)
             yield chunk(tool("tool-progress"))
             yield response
           })()
@@ -658,6 +684,45 @@ describe("Electron stream snapshot regression", () => {
       ])
     }
   )
+
+  it.each(["reasoning", "reasoning snapshot", "tool", "tool chunk"] as const)("clears the completion notice on new %s before any answer text", async kind => {
+    const previous = { ...ai("draft", ""), reasoning: "Thinking", tool_calls: [{ id: "old", name: "read", args: {} }] }
+    const recovered = kind === "reasoning"
+      ? { ...previous, reasoning: "Thinking again" }
+      : { ...previous, tool_calls: [{ id: "new", name: "read", args: {} }] }
+    const events: string[] = []
+    const onError = vi.fn()
+    const stream = createElectronStream({
+      threadId: "retry",
+      onError,
+      transport: { async stream() {
+        return (async function* () {
+          yield values([previous])
+          yield { event: "custom", data: { type: "model_retry", retryKind: "completion_gate", attempt: 1, maxRetries: 2 } }
+          const partial = { ...previous, reasoning: "Think" }
+          yield values([partial])
+          yield values([previous])
+          expect(events).toEqual(["model_retry"])
+          if (kind === "reasoning snapshot") {
+            yield { event: "custom", data: { type: "coordinator_ai_snapshot_message",
+              assistantMessage: { type: "ai", id: previous.id, reasoning: "Thinking again" } } }
+          } else if (kind === "tool chunk") {
+            yield { event: "custom", data: { type: "tool_call", messageId: previous.id, tool_calls: [{ id: "new", name: "read" }] } }
+          } else {
+            yield chunk(recovered)
+          }
+          expect(events).toEqual(["model_retry", "model_retry_clear"])
+        })()
+      } },
+      onCustomEvent: data => {
+        const { type } = data as { type: string }
+        if (type.startsWith("model_retry")) events.push(type)
+      }
+    })
+    await stream.submit(null)
+    expect(onError).not.toHaveBeenCalled()
+    expect(events).toEqual(["model_retry", "model_retry_clear"])
+  })
 
   it("renames an already streaming reply before publishing the steer boundary", async () => {
     const { frames, stream } = await run([

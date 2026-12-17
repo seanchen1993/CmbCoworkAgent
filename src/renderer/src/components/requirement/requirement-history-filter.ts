@@ -1,6 +1,6 @@
 import type { RequirementRecord, RequirementUser } from "./requirement-data"
 
-export type RequirementSourceFilter = "all" | "local" | "space"
+export type RequirementSourceFilter = "local" | "remote" | "space"
 
 function normalizeUserIdentity(value: string): string {
   return value.trim().toLocaleLowerCase()
@@ -42,7 +42,7 @@ export function filterRequirements(
   return requirements.filter((item) => {
     if (item.origin === "local" && options.systemId && item.systemId !== options.systemId)
       return false
-    if (options.sourceFilter !== "all" && item.origin !== options.sourceFilter) return false
+    if (item.origin !== options.sourceFilter) return false
     if (options.mineOnly && !isRequirementMine(item, options.currentUser)) return false
     if (!normalized) return true
     return [

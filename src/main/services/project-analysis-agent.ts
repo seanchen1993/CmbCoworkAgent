@@ -21,7 +21,7 @@ import {
 } from "../agent/interleaved-thinking-completions"
 import { getModelClientOptions } from "../models/connection"
 import { getDefaultModelConfig, getModelConfigByRef } from "../models/registry"
-import { samplingFields } from "../models/sampling-params"
+import { samplingFields, topKModelKwargs } from "../models/sampling-params"
 import {
   analysisPageRow,
   DEFAULT_DIAGNOSTIC_THRESHOLDS
@@ -189,7 +189,7 @@ export function createProjectAnalysisModel(
     timeout: 60_000,
     // The isolated streaming transport owns retry/backoff and exposes it in run progress.
     maxRetries: 0,
-    ...samplingFields(config.model, { temperature: config.temperature, topP: config.topP }),
+    ...samplingFields(config),
     ...getModelClientOptions(config)
   }
   const isDeepSeek = /deepseek/i.test(config.model)
@@ -201,6 +201,7 @@ export function createProjectAnalysisModel(
     const fields = {
       ...baseFields,
       modelKwargs: {
+        ...topKModelKwargs(config.topK),
         chat_template_kwargs: { enable_thinking: enableThinking, ...effort },
         ...(isDeepSeek
           ? { thinking: { type: enableThinking ? "enabled" : "disabled" }, ...effort }

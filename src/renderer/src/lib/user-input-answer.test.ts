@@ -156,13 +156,18 @@ describe("pending inbox answer draft lifetime", () => {
   const draft: UserInputDraft = {
     requestId: request.requestId,
     answers: {
-      format: { type: "options", optionIndices: [0] },
-      name: { type: "other", text: "Keep this constraint" }
+      format: {
+        type: "option",
+        optionIndex: 0,
+        additionalText: "补充说明第一行\n补充说明第二行",
+        additionalTextOpen: true
+      },
+      name: { type: "other", text: "自定义回答第一行\n\n自定义回答第二段" }
     },
     activeIndex: 1
   }
 
-  it("retains the same pending request draft when hydrated again", () => {
+  it("retains multiline custom and supplementary draft text when hydrated again", () => {
     expect(pendingUserInputPatch({ userInputDraft: draft }, { ...request }).userInputDraft).toBe(
       draft
     )

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import {
   CheckCircle2,
   Copy,
@@ -60,7 +60,19 @@ export function DesignMarketTemplateDetail({
   onAdminAction: (action: "takedown" | "restore", reason: string) => Promise<void>
 }): React.JSX.Element {
   const { template, system, versions } = detail
-  const [plan, setPlan] = useState<DesignMarketDownloadPlan | null>(null)
+  const { templateId, effectiveStatus, latestVersionId } = template
+  const planRequest = useMemo(
+    () =>
+      effectiveStatus === "published" && latestVersionId
+        ? { templateId, versionId: latestVersionId, selectedLocalSystemId }
+        : null,
+    [effectiveStatus, latestVersionId, selectedLocalSystemId, templateId]
+  )
+  const [planResult, setPlanResult] = useState<{
+    request: NonNullable<typeof planRequest>
+    plan: DesignMarketDownloadPlan
+  } | null>(null)
+  const plan = planResult?.request === planRequest ? planResult.plan : null
 
   const localVersions = downloaded.templates.filter(
     (item) => !item.removedFromPicker && item.templateId === template.templateId
@@ -82,24 +94,28 @@ export function DesignMarketTemplateDetail({
   const staticCover = latestVersionRecord?.coverDataUrl || template.coverDataUrl
 
   useEffect(() => {
-    let active = true
     const api = window.api?.designMarket
-    if (!api || template.effectiveStatus !== "published" || !template.latestVersionId) {
-      setPlan(null)
-      return
-    }
+    if (!api || !planRequest) return
+    let active = true
     void api
-      .planDownload("template", template.templateId, template.latestVersionId, selectedLocalSystemId)
+      .planDownload(
+        "template",
+        planRequest.templateId,
+        planRequest.versionId,
+        planRequest.selectedLocalSystemId
+      )
       .then((res) => {
-        if (active && res.success && res.data) setPlan(res.data)
+        if (active) {
+          setPlanResult(res.success && res.data ? { request: planRequest, plan: res.data } : null)
+        }
       })
       .catch(() => {
-        if (active) setPlan(null)
+        if (active) setPlanResult(null)
       })
     return () => {
       active = false
     }
-  }, [selectedLocalSystemId, template.effectiveStatus, template.latestVersionId, template.templateId])
+  }, [planRequest])
 
   return (
     <div className="space-y-5">
@@ -135,7 +151,7 @@ export function DesignMarketTemplateDetail({
             </span>
           </div>
           {template.effectiveStatus !== "published" && (
-            <p className="mt-2 text-xs font-medium text-amber-700">
+            <p className="mt-2 border-s-2 border-status-warning/40 bg-background ps-2 text-xs font-medium text-foreground">
               {template.effectiveStatus === "hidden_by_system_owner"
                 ? `已被系统作者隐藏${template.visibilityReason ? `：${template.visibilityReason}` : ""}`
                 : template.effectiveStatus === "parent_unpublished"
@@ -211,13 +227,13 @@ export function DesignMarketTemplateDetail({
             </span>
           )}
           {isInstalledAtOrAboveLatest && anyLocal ? (
-            <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/12 px-3 py-1.5 text-xs font-medium text-emerald-700">
+            <span className="inline-flex items-center gap-1 rounded-lg border border-status-nominal/40 bg-background px-3 py-1.5 text-xs font-medium text-foreground">
               <CheckCircle2 className="size-3.5" />
               {latestLocal ? "已下载最新版" : `已下载 ${formatMarketVersion(anyLocal.version)}`}
             </span>
           ) : template.effectiveStatus === "published" ? (
             plan && !plan.compatible ? (
-              <span className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-800">
+              <span className="inline-flex items-center gap-1 rounded-lg border border-status-warning/40 bg-background px-3 py-1.5 text-xs font-medium text-foreground">
                 缺少适配版本
               </span>
             ) : (
@@ -284,7 +300,7 @@ export function DesignMarketTemplateDetail({
               {template.defaultEntryPath} · 默认入口
             </span>
           </div>
-          <div className="overflow-hidden rounded-lg border border-border bg-white">
+          <div className="overflow-hidden rounded-lg border border-border bg-muted/20">
             {staticCover ? (
               <img
                 src={staticCover}
@@ -365,7 +381,7 @@ export function DesignMarketTemplateDetail({
                       )}
                       {installed ? (
                         <div className="flex shrink-0 items-center gap-2">
-                          <span className="text-[11px] font-medium text-emerald-700">
+                          <span className="border-s-2 border-status-nominal/40 bg-background ps-2 text-[11px] font-medium text-foreground">
                             已下载
                           </span>
                           <Button

@@ -111,7 +111,7 @@ export default defineConfig(({ command }) => ({
         exclude: [
           "decode-named-character-reference", "micromark-util-decode-numeric-character-reference",
           "micromark", "micromark-extension-gfm",
-          "remark-gfm", "remark-parse", "remark-rehype", "unified"
+          "remark-gfm", "remark-parse", "remark-rehype", "unified", "unbash"
         ]
       },
       lib: {
@@ -136,7 +136,21 @@ export default defineConfig(({ command }) => ({
       }
     }
   },
-  preload: { esbuild: command === "build" ? compactOutput : undefined, build: { minify: command === "build" ? "esbuild" : false } },
+  preload: {
+    esbuild: command === "build" ? compactOutput : undefined,
+    build: {
+      minify: command === "build" ? "esbuild" : false,
+      lib: {
+        entry: {
+          index: "src/preload/index.ts",
+          "design-canvas": "src/preload/design-canvas.ts",
+          "design-canvas-import": "src/preload/design-canvas-import.ts",
+          "design-canvas-codegen": "src/preload/design-canvas-codegen.ts"
+        },
+        formats: ["cjs"]
+      }
+    }
+  },
   renderer: {
     esbuild: command === "build" ? compactOutput : undefined,
     build: { minify: command === "build" ? "esbuild" : false },

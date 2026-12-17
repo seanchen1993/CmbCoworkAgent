@@ -14,8 +14,8 @@ import { tmpdir } from "os"
 import { join, resolve } from "path"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import {
-  getDurableRendererFileGrants,
-  readAuthorizedRendererFile
+  readAuthorizedRendererFile,
+  revokeRendererPickerGrants
 } from "../services/renderer-file-read-auth"
 
 const { openDialog, openPath, mammothLoaded } = vi.hoisted(() => ({
@@ -67,6 +67,58 @@ afterAll(() => {
   if (previousUserProfile === undefined) delete process.env.USERPROFILE
   else process.env.USERPROFILE = previousUserProfile
   if (tempHome && existsSync(tempHome)) rmSync(tempHome, { recursive: true, force: true })
+})
+
+describe("requirement domain index", () => {
+  it("updates the workspace index when the system or topic changes", async () => {
+    const workDir = join(tempHome, "domain-index-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const updateSystem = handlers.get("requirements:update-system")!
+    const remove = handlers.get("requirements:delete")!
+    const domain = { id: "DP202212210012", type: "DIGITAL_PRODUCT", name: "市场W+" }
+    const created = (await create(null, {
+      systemId: domain.id,
+      domainSelection: { domain, epicRequirementCode: "E2604-0058" },
+      title: "系统专题索引",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as { success: boolean; error?: string; requirement?: { reqId: string; requirementPath: string } }
+    expect(created.success, created.error).toBe(true)
+    const indexPath = join(created.requirement!.requirementPath, "index.json")
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0058" })
+
+    const changedTopic = (await updateSystem(null, {
+      reqId: created.requirement!.reqId,
+      systemId: domain.id,
+      domainSelection: { domain, epicRequirementCode: "E2604-0060" }
+    })) as { success: boolean; error?: string }
+    expect(changedTopic.success, changedTopic.error).toBe(true)
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0060" })
+
+    const changedSystem = (await updateSystem(null, {
+      reqId: created.requirement!.reqId,
+      systemId: "custom-system"
+    })) as { success: boolean; error?: string }
+    expect(changedSystem.success, changedSystem.error).toBe(true)
+    expect(existsSync(indexPath)).toBe(false)
+    writeFileSync(indexPath, '{"userData":true}\n')
+    const changedAgain = (await updateSystem(null, {
+      reqId: created.requirement!.reqId,
+      systemId: "another-custom-system"
+    })) as { success: boolean; error?: string }
+    expect(changedAgain.success, changedAgain.error).toBe(true)
+    expect(readFileSync(indexPath, "utf-8")).toBe('{"userData":true}\n')
+
+    const conflictingSelection = (await updateSystem(null, {
+      reqId: created.requirement!.reqId,
+      systemId: domain.id,
+      domainSelection: { domain }
+    })) as { success: boolean; error?: string }
+    expect(conflictingSelection.success).toBe(false)
+    expect(readFileSync(indexPath, "utf-8")).toBe('{"userData":true}\n')
+    await remove(null, created.requirement!.reqId)
+  })
 })
 
 describe("requirement source preview", () => {
@@ -198,8 +250,6 @@ describe("requirement source preview", () => {
     const deleteRequirement = handlers.get("requirements:delete")
     const openWorkDir = handlers.get("requirements:open-work-dir")
     const syncManifest = handlers.get("requirements:sync-manifest")
-    const getToken = handlers.get("requirements:get-token")
-    const saveToken = handlers.get("requirements:save-token")
     expect(create).toBeTypeOf("function")
     expect(getWorkDir).toBeTypeOf("function")
     expect(list).toBeTypeOf("function")
@@ -207,8 +257,8 @@ describe("requirement source preview", () => {
     expect(deleteRequirement).toBeTypeOf("function")
     expect(openWorkDir).toBeTypeOf("function")
     expect(syncManifest).toBeTypeOf("function")
-    expect(getToken).toBeTypeOf("function")
-    expect(saveToken).toBeTypeOf("function")
+    expect(handlers.has("requirements:get-token")).toBe(false)
+    expect(handlers.has("requirements:save-token")).toBe(false)
 
     const created = (await create!(null, {
       systemId: "system-a",
@@ -399,26 +449,7 @@ describe("requirement source preview", () => {
     expect(index.list[0]).not.toHaveProperty("status")
     expect(index.list[0]).not.toHaveProperty("prdGenerated")
 
-    const emptyToken = (await getToken!(null)) as {
-      success: boolean
-      token: string
-      error?: string
-    }
-    expect(emptyToken.success, emptyToken.error).toBe(true)
-    expect(emptyToken.token).toBe("")
-    const tokenSaved = (await saveToken!(null, "  leanstar-token  ")) as {
-      success: boolean
-      error?: string
-    }
-    expect(tokenSaved.success, tokenSaved.error).toBe(true)
-    const configuredToken = (await getToken!(null)) as {
-      success: boolean
-      token: string
-      error?: string
-    }
-    expect(configuredToken.success, configuredToken.error).toBe(true)
-    expect(configuredToken.token).toBe("leanstar-token")
-    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toMatchObject({ token: "leanstar-token" })
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).not.toHaveProperty("token")
 
     writeFileSync(
       indexPath,
@@ -1121,7 +1152,14 @@ describe("requirement source preview", () => {
     await remove!(null, "req-missing-thread-ids")
   })
 
-  it("persists native picker grants for import-html/select-work-dir while ignoring forged metadata paths", async () => {
+  it("persists only picked requirement scopes and leaves both obsolete stores untouched", async () => {
+    const dataRoot = join(tempHome, ".cmbcoworkagent")
+    expect(readdirSync(dataRoot).filter((name) => name.startsWith("renderer-file-grants"))).toEqual([])
+    const staleFiles = ["renderer-file-grants.v2.json", "renderer-file-grants.json"]
+    const stale = '{"version":2,"directories":[{"device":"-123","inode":"8"}]}'
+    for (const name of staleFiles) writeFileSync(join(dataRoot, name), stale)
+    const sender = { id: 88_002, mainFrame: {}, on: vi.fn(), once: vi.fn() }
+    const event = { sender, senderFrame: sender.mainFrame }
     const pickedWorkDir = join(tempHome, "picked-work-dir")
     mkdirSync(pickedWorkDir, { recursive: true })
     openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [pickedWorkDir] })
@@ -1134,7 +1172,7 @@ describe("requirement source preview", () => {
     writeFileSync(pickedHtml, "<!doctype html><h1>Picked Preview</h1>", "utf-8")
     openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [pickedHtml] })
     const importHtml = handlers.get("requirements:import-html")!
-    const imported = (await importHtml(null, {
+    const imported = (await importHtml(event, {
       requirementId: "req-durable-html",
       title: "持久化预览"
     })) as { success: boolean; htmlFile?: string }
@@ -1147,6 +1185,18 @@ describe("requirement source preview", () => {
     writeFileSync(unpickedSecret, "SECRET_MUST_NOT_BE_READ", "utf-8")
 
     const create = handlers.get("requirements:create")!
+    const approved = await create(event, {
+      systemId: "system-approved",
+      title: "Confirmed requirement",
+      workDir: pickedWorkDir,
+      source: { type: "text", fileName: "" }
+    }) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+    expect(approved.success).toBe(true)
+    const approvedPrd = join(approved.requirement.requirementPath, "prd", "approved.md")
+    writeFileSync(approvedPrd, "# picker approved")
+    expect(await requirements.readRequirementRendererScopes()).toContainEqual({
+      path: pickedWorkDir, canonicalPath: realpathSync(pickedWorkDir), subpath: "requirements"
+    })
     const saveDesignState = handlers.get("requirements:save-design-state")!
     const updateFunctionHtml = handlers.get("requirements:update-function-html")!
     const remove = handlers.get("requirements:delete")!
@@ -1183,48 +1233,62 @@ describe("requirement source preview", () => {
       htmlId: "ds_forged"
     })
 
-    const grants = await getDurableRendererFileGrants()
-    expect(grants.files.map((item) => item.path)).toContain(realpathSync(pickedHtml))
-    expect(
-      grants.directories.some(
-        (item) =>
-          item.path === realpathSync(pickedWorkDir) && item.subpath === "requirements"
-      )
-    ).toBe(true)
-    expect(grants.files.map((item) => item.path)).not.toContain(realpathSync(unpickedSecret))
-    expect(grants.directories.map((item) => item.path)).not.toContain(realpathSync(unpickedDir))
-    expect(grants.directories.map((item) => item.path)).not.toContain(
-      realpathSync(created.requirement.requirementPath)
-    )
-
-    // Fresh senderId with no in-memory session grant can still read natively imported HTML.
-    const freshSenderId = 88_001
-    const allowedHtml = await readAuthorizedRendererFile({
-      senderId: freshSenderId,
-      filePath: pickedHtml,
-      maxBytes: 1024 * 1024,
-      authorizedRoots: [],
-      durableDirectoryGrants: grants.directories,
-      durableFileGrants: grants.files
+    const configuredRoots = await requirements.readRequirementRendererScopes()
+    expect(configuredRoots).toContainEqual({
+      path: approved.requirement.requirementPath, canonicalPath: realpathSync(approved.requirement.requirementPath)
     })
-    expect(allowedHtml.buffer.toString("utf-8")).toContain("Picked Preview")
+    expect(configuredRoots.some((scope) => scope.path === pickedWorkDir ||
+      scope.path === unpickedDir || scope.path === created.requirement.requirementPath)).toBe(false)
 
-    // Forged paths cannot be read even after metadata mutation.
-    await expect(
-      readAuthorizedRendererFile({
-        senderId: freshSenderId,
-        filePath: unpickedSecret,
-        maxBytes: 1024 * 1024,
-        authorizedRoots: [],
-        durableDirectoryGrants: grants.directories,
-        durableFileGrants: grants.files
-      })
-    ).rejects.toThrow(/Access denied/)
+    const read = (filePath: string, senderId = 88_001) => readAuthorizedRendererFile({
+      senderId, filePath, maxBytes: 1024 * 1024, authorizedRoots: [], configuredRoots
+    })
+    await expect(read(approvedPrd)).resolves.toMatchObject({ buffer: Buffer.from("# picker approved") })
+    await expect(read(pickedHtml, sender.id)).resolves.toMatchObject({
+      buffer: Buffer.from("<!doctype html><h1>Picked Preview</h1>")
+    })
+    await expect(read(pickedHtml)).rejects.toMatchObject({ reason: "access-denied" })
+    await expect(read(unpickedSecret)).rejects.toMatchObject({ reason: "access-denied" })
+    revokeRendererPickerGrants(sender.id)
+    await expect(read(pickedHtml, sender.id)).rejects.toMatchObject({ reason: "access-denied" })
 
+    for (const name of staleFiles) expect(readFileSync(join(dataRoot, name), "utf8")).toBe(stale)
+    expect(readdirSync(dataRoot).filter((name) => name.startsWith("renderer-file-grants")).sort()).toEqual(staleFiles.sort())
+    for (const name of staleFiles) rmSync(join(dataRoot, name))
     await remove(null, created.requirement.reqId)
+    await remove(null, approved.requirement.reqId)
   })
 
-  it("enforces trusted main-window lifecycle and fails honestly on symlink/invalid grant writes", async () => {
+  it("reuses only the originating sender's active requirement-directory pick after the recent directory changes", async () => {
+    const first = join(tempHome, "first-req-pick")
+    const second = join(tempHome, "second-req-pick")
+    mkdirSync(first)
+    mkdirSync(second)
+    const sender = { id: 88_003, mainFrame: {}, on: vi.fn(), once: vi.fn() }
+    const event = { sender, senderFrame: sender.mainFrame }
+    const select = handlers.get("requirements:select-work-dir")!
+    openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [first] })
+    await expect(select(event)).resolves.toMatchObject({ workDir: first })
+    openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [second] })
+    await expect(select(null)).resolves.toMatchObject({ workDir: second })
+
+    const create = handlers.get("requirements:create")!
+    const remove = handlers.get("requirements:delete")!
+    const payload = { systemId: "test", title: "Native picker approval", workDir: first, source: { type: "text" } }
+    const unapproved = await create(null, payload) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+    const approved = await create(event, payload) as typeof unapproved
+    expect(unapproved.success).toBe(true)
+    expect(approved.success).toBe(true)
+    const roots = await requirements.readRequirementRendererScopes()
+    expect(roots).toContainEqual({ path: first, canonicalPath: realpathSync(first), subpath: "requirements" })
+    expect(roots.some((scope) => scope.path === approved.requirement.requirementPath)).toBe(true)
+    expect(roots.some((scope) => scope.path === unapproved.requirement.requirementPath)).toBe(false)
+    revokeRendererPickerGrants(sender.id)
+    await remove(null, approved.requirement.reqId)
+    await remove(null, unapproved.requirement.reqId)
+  })
+
+  it("enforces trusted main-window lifecycle and rejects symlink selections", async () => {
     const trustedHandlers = new Map<string, Handler>()
     const mainFrame = { url: "file:///app/index.html" }
     const senderListeners = new Map<string, Array<(...args: unknown[]) => void>>()

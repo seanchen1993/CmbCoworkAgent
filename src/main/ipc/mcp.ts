@@ -1,5 +1,6 @@
 import { IpcMain } from "electron"
-import type { Connection, MultiServerMCPClient } from "@langchain/mcp-adapters"
+import { MultiServerMCPClient } from "@langchain/mcp-adapters"
+import type { Connection } from "@langchain/mcp-adapters"
 import {
   getMcpConnectors,
   getEnabledMcpConnectors,
@@ -183,8 +184,7 @@ export function registerMcpHandlers(ipcMain: IpcMain): void {
       }
 
       if (changed) {
-        const ids = new Set([...result.created, ...result.updated].map(connector => connector.id))
-        await invalidateGlobalMcpCapabilityService("mcp:importConfig", source => ids.has(source.providerKey))
+        await invalidateGlobalMcpCapabilityService("mcp:importConfig")
       }
 
       return result
@@ -196,7 +196,7 @@ export function registerMcpHandlers(ipcMain: IpcMain): void {
     async (_event, config: McpConnectorUpsert): Promise<{ id: string }> => {
       validateMcpConnectorInput(config)
       const id = upsertMcpConnector(config)
-      await invalidateGlobalMcpCapabilityService("mcp:create", source => source.providerKey === id)
+      await invalidateGlobalMcpCapabilityService("mcp:create")
       return { id }
     }
   )
@@ -206,21 +206,21 @@ export function registerMcpHandlers(ipcMain: IpcMain): void {
     async (_event, config: McpConnectorUpsert & { id: string }): Promise<{ id: string }> => {
       validateMcpConnectorInput(config)
       const id = upsertMcpConnector(config)
-      await invalidateGlobalMcpCapabilityService("mcp:update", source => source.providerKey === id)
+      await invalidateGlobalMcpCapabilityService("mcp:update")
       return { id }
     }
   )
 
   ipcMain.handle("mcp:delete", async (_event, id: string): Promise<void> => {
     deleteMcpConnector(id)
-    await invalidateGlobalMcpCapabilityService("mcp:delete", source => source.providerKey === id)
+    await invalidateGlobalMcpCapabilityService("mcp:delete")
   })
 
   ipcMain.handle(
     "mcp:setEnabled",
     async (_event, { id, enabled }: { id: string; enabled: boolean }): Promise<void> => {
       setMcpConnectorEnabled(id, enabled)
-      await invalidateGlobalMcpCapabilityService("mcp:setEnabled", source => source.providerKey === id)
+      await invalidateGlobalMcpCapabilityService("mcp:setEnabled")
     }
   )
 
@@ -260,7 +260,6 @@ export function registerMcpHandlers(ipcMain: IpcMain): void {
       try {
         validateMcpConnectorInput(config)
         const serverConfig = buildMcpServerConfig(config)
-        const { MultiServerMCPClient } = await import("../mcp/adapter")
         client = new MultiServerMCPClient({
           throwOnLoadError: true,
           onConnectionError: "throw",

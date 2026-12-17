@@ -1,7 +1,7 @@
 import { basename, extname, posix } from "node:path"
 import { DOMParser, type Options } from "@xmldom/xmldom"
 import type AdmZip from "adm-zip"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGES } from "../shared/file-attachment"
+import { MAX_ATTACHMENT_EMBEDDED_BYTES, MAX_ATTACHMENT_IMAGE_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 
 function encodeExcelCell(row: number, col: number): string {
   let column = ""
@@ -13,8 +13,16 @@ function encodeExcelCell(row: number, col: number): string {
 
 export interface DocumentImage {
   index: number
+  sourceIndex: number
   extension: string
   bytes: ArrayBuffer
+}
+
+/** The source ordinal counts supported candidates, including ones omitted during original admission. */
+export interface DocumentPreviewPage {
+  indices: readonly number[]
+  count: number
+  sources?: readonly number[]
 }
 
 const formats: Record<string, string> = {
@@ -27,8 +35,17 @@ export function documentImageLabel(filename: string, index: number) {
 
 export class DocumentImages {
   readonly images: DocumentImage[] = []
+  count = 0
   private totalBytes = 0
   private readonly omissions = new Set<string>()
+
+  candidates = 0
+
+  constructor(private readonly selected?: ReadonlyMap<number, number>,
+    private readonly checkCancelled?: () => void,
+    private readonly figureLabel = (index: number) => `【图 ${index + 1}】`,
+    private readonly legacyImageLimit?: 3,
+    private readonly legacyEmbeddedBytes = false) {}
 
   omit(reason: string) {
     this.omissions.add(reason)
@@ -39,22 +56,41 @@ export class DocumentImages {
     return this.omissions.size ? "部分文档视觉内容未读取：" + [...this.omissions].join("、") : undefined
   }
 
-  add(mime: string, load: () => Buffer): string {
+  private candidate(mime: string) {
+    this.checkCancelled?.()
     const extension = formats[mime.toLowerCase()]
     if (!extension) return this.omit("图片格式不支持")
-    if (this.images.length >= MAX_CHAT_IMAGES) return this.omit("超过图片数量上限")
-    let bytes: Buffer
-    try {
-      bytes = load()
-    } catch {
-      return this.omit("图片原件无法读取")
-    }
-    if (!bytes.length || bytes.length + this.totalBytes > MAX_ATTACHMENT_FILE_BYTES)
-      return this.omit("内嵌图片大小超限或为空")
-    const index = this.images.length
+    const sourceIndex = this.candidates++
+    if (this.selected && !this.selected.has(sourceIndex)) return "【附图】"
+    if (this.legacyImageLimit === 3 && this.count >= 3) return this.omit("超过图片数量上限")
+    if (this.count >= MAX_CHAT_IMAGE_REFERENCES) return this.omit("超过客户端图片处理上限")
+    return { extension, sourceIndex }
+  }
+
+  private accept({ extension, sourceIndex }: { extension: string; sourceIndex: number }, bytes: Buffer) {
+    if (!bytes.length) return this.omit("内嵌图片为空")
+    if (this.legacyEmbeddedBytes && bytes.length + this.totalBytes > 5 * 1024 * 1024)
+      return this.omit("内嵌图片合计超过上限")
+    if (bytes.length > MAX_ATTACHMENT_IMAGE_BYTES) return this.omit("单张内嵌图片超过 20 MiB")
+    if (bytes.length + this.totalBytes > MAX_ATTACHMENT_EMBEDDED_BYTES)
+      return this.omit("内嵌图片合计超过 24 MiB")
+    const index = this.selected?.get(sourceIndex) ?? this.count
+    this.count++
     this.totalBytes += bytes.length
-    this.images.push({ index, extension, bytes: Uint8Array.from(bytes).buffer })
-    return "【图 " + (index + 1) + "】"
+    this.images.push({ index, sourceIndex, extension, bytes: Uint8Array.from(bytes).buffer })
+    return this.figureLabel(index)
+  }
+
+  add(mime: string, load: () => Buffer): string {
+    const candidate = this.candidate(mime)
+    if (typeof candidate === "string") return candidate
+    try { return this.accept(candidate, load()) } catch { return this.omit("图片原件无法读取") }
+  }
+
+  async addAsync(mime: string, load: () => Promise<Buffer>): Promise<string> {
+    const candidate = this.candidate(mime)
+    if (typeof candidate === "string") return candidate
+    try { return this.accept(candidate, await load()) } catch { return this.omit("图片原件无法读取") }
   }
 
   htmlSource(src: string): string {
@@ -129,7 +165,10 @@ export function spreadsheetImageLabels(zip: AdmZip, images: DocumentImages) {
         if (anchor.nodeType !== 1) continue
         const element = anchor as Element
         const from = elements(element, "from")[0]
-        const coordinate = (name: string) => Number(from && elements(from, name)[0]?.textContent)
+        const coordinate = (name: string) => {
+          const value = from && elements(from, name)[0]?.textContent?.trim()
+          return value && /^\d+$/.test(value) ? Number(value) : NaN
+        }
         const row = coordinate("row"), col = coordinate("col")
         const position = Number.isInteger(row) && row >= 0 && row < 1048576 &&
           Number.isInteger(col) && col >= 0 && col < 16384
@@ -142,8 +181,7 @@ export function spreadsheetImageLabels(zip: AdmZip, images: DocumentImages) {
           const label = part?.startsWith("xl/media/") && mime
             ? images.add(mime, () => {
                 const entry = zip.getEntry(part)
-                if (!entry || entry.header.size > MAX_ATTACHMENT_FILE_BYTES)
-                  throw new Error("图片缺失或超限")
+                if (!entry) throw new Error("图片缺失")
                 return entry.getData()
               })
             : images.omit("表格图片格式或链接不支持")

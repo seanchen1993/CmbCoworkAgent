@@ -21,6 +21,7 @@ import { renameBotWorkThread } from "../bots/work-management"
 import { getDbPath, getThreadCheckpointPath } from "../storage"
 import { readThreadHydrationProjection } from "../thread-metadata-hydration/reader"
 import { canRunSideThread, getSideThreadTeardown, getSideThreadTeardownAttempt, hasRegisteredSideThread, sideThreadIds } from "./btw-chat"
+import { invalidateSidebarSession } from "../services/sidebar-session"
 import { forkThread, registerThreadHandlers, resolveForkCheckpointForMessage } from "./threads"
 
 const fixture = vi.hoisted(() => ({
@@ -67,7 +68,7 @@ vi.mock("electron", () => ({
     on: () => {},
     isPackaged: false
   },
-  BrowserWindow: { fromWebContents: () => ({}), getAllWindows: () => [] }
+  BrowserWindow: { fromWebContents: (webContents: unknown) => ({ webContents }), getAllWindows: () => [] }
 }))
 vi.mock("../db", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../db")>()
@@ -199,6 +200,7 @@ function registerHandlers() {
   } as unknown as IpcMain)
   return {
     event, raw, invoke: handles.get("threads:delete")!,
+    preferences: handles.get("threads:sidebar-preferences")!,
     createBtw: handles.get("btw:create")!, closeBtw: handles.get("btw:close")!,
     bootstrap: handles.get("threads:bootstrap-legacy-checkpoint-transcript")!,
     update: handles.get("threads:update")!
@@ -278,6 +280,28 @@ describe("closing auxiliary conversations", () => {
     const { id } = await handlers.createBtw(handlers.event, { parentId, modelId: "" }) as { id: string }
     return { ...handlers, id, parentId }
   }
+
+  it("retains both threads when the account changes during child teardown", async () => {
+    const {id,parentId,event,invoke,preferences} = await openEmptySide()
+    const { session } = preferences(event) as {session:string}
+    let switched = false
+    fixture.waitForWorkerCleanup.mockImplementation(async threadId => {
+      if (threadId === id) {
+        switched = true
+        invalidateSidebarSession()
+      }
+    })
+    try {
+      await expect(invoke(event, parentId, { sidebarSession: session })).rejects.toThrow("用户已切换")
+      expect(switched).toBe(true)
+      expect(db.threadExists(id)).toBe(true)
+      expect(db.threadExists(parentId)).toBe(true)
+      expect(fixture.deleteThread).not.toHaveBeenCalled()
+    } finally {
+      fixture.waitForWorkerCleanup.mockImplementation(async () => {})
+      event.sender.emit("destroyed")
+    }
+  })
 
   it("reclaims an unused tab's thread and transcript marker", async () => {
     const { id, parentId, event, closeBtw } = await openEmptySide()
@@ -479,7 +503,7 @@ describe("closing auxiliary conversations", () => {
       expect(db.threadExists(id)).toBe(true)
       expect(canRunSideThread(id)).toBe(true)
       if (runtime === "foreground") {
-        expect(fixture.cancelAndWaitForAgentThreadRun).toHaveBeenCalledWith(id, {}, settlement.promise)
+        expect(fixture.cancelAndWaitForAgentThreadRun).toHaveBeenCalledWith(id, { webContents: event.sender }, settlement.promise)
       }
     } finally {
       settlement.resolve()
@@ -528,7 +552,7 @@ describe("closing auxiliary conversations", () => {
     await Promise.race([closingCheckpoint, close])
 
     const deletion = invoke(event, parentId)
-    await vi.waitFor(() => expect(fixture.cancelAndWaitForAgentThreadRun).toHaveBeenCalledWith(parentId, {}))
+    await vi.waitFor(() => expect(fixture.cancelAndWaitForAgentThreadRun).toHaveBeenCalledWith(parentId, { webContents: event.sender }))
     expect(fixture.deleteThread).not.toHaveBeenCalled()
     finishClose()
     await expect(close).resolves.toBeUndefined()
@@ -624,6 +648,22 @@ describe("Bot work rename from the workbench", () => {
 })
 
 describe("Bot work thread deletion IPC", () => {
+  it("does not redirect a stale single-row confirmation to the newly bound work", async () => {
+    const x = register()
+    const { session } = x.preferences(x.event) as {session: string}
+    const sidebarGuard = {
+      id: x.threadId, incarnation: x.incarnation, session, readOnly: false, workspace: "/project"
+    }
+    try {
+      await expect(x.invoke(x.event, x.threadId, { sidebarGuard })).rejects.toThrow("Bot 托管")
+      expect(fixture.remove).not.toHaveBeenCalled()
+      expect(fixture.deleteThread).not.toHaveBeenCalled()
+    } finally {
+      x.event.sender.emit("destroyed")
+    }
+  })
+
+
   it("keeps ordinary conversation teardown available with a scoped target check and no Bot idle requirement", async () => {
     const x = register()
     setWorkConversationLookup(undefined)

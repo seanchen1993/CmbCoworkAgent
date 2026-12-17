@@ -42,6 +42,7 @@ export interface BrowserConsoleEntry {
 
 export interface BrowserState {
   sessionId: string
+  documentGeneration?: number
   url: string
   title: string
   isLoading: boolean
@@ -136,6 +137,8 @@ export interface BrowserAttachOptions extends BrowserNavigateOptions {
 export interface BrowserScreenshotResult {
   success: boolean
   dataUrl?: string
+  filePath?: string
+  copied?: boolean
   error?: string
 }
 

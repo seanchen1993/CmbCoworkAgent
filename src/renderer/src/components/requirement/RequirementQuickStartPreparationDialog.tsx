@@ -1,3 +1,4 @@
+import { skippedDocumentImagesNotice } from "../../../../shared/file-attachment"
 import { useState } from "react"
 import { ArrowLeft, ArrowRight, Link, Loader2, Upload } from "lucide-react"
 import { toast } from "sonner"
@@ -44,7 +45,8 @@ export function RequirementQuickStartPreparationDialog({
 
   const selectFile = async (): Promise<void> => {
     try {
-      const selected = await window.api.file.select()
+      const selected = await window.api.file.select(target === "design" ? "document" : undefined)
+      if (selected.error) throw new Error(selected.error)
       const granted = selected.files[0]
       if (selected.canceled || !granted) return
       if (target === "development") {
@@ -55,7 +57,7 @@ export function RequirementQuickStartPreparationDialog({
         setFile({ name, path: granted.filePath, content: "", size: 0 })
         return
       }
-      const result = await window.api.file.parseSelected(granted)
+      const result = await window.api.file.parseSelectedDocument(granted)
       if (!result.success || !result.attachment) {
         throw new Error(result.error || "读取需求文件失败")
       }
@@ -63,6 +65,8 @@ export function RequirementQuickStartPreparationDialog({
       if (!/\.(docx|md|txt)$/i.test(attachment.filename)) {
         throw new Error("仅支持 .docx、.md、.txt 格式的需求文件")
       }
+      const notice = skippedDocumentImagesNotice(attachment)
+      if (notice) toast.info(notice)
       setFile({
         name: attachment.filename,
         path: attachment.filePath,

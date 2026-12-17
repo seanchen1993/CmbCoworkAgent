@@ -124,7 +124,14 @@ export function CompactToolDetail({
   if (!raw || (raw.name !== "execute" && raw.name !== "code_exec")) return null
   const { args } = hydrateToolCall(raw, toolState)
   const command = args.command ?? args.cmd ?? args.code ?? toolState?.command ?? toolState?.code
-  const running = !result && (toolState ? toolState.status === "running" : isStreaming === true)
+  const hideEmptyOutput = !result && (
+    toolState
+      ? toolState.status === "running" ||
+        toolState.status === "queued" ||
+        toolState.status === "awaiting_approval" ||
+        toolState.status === "result_unloaded"
+      : isStreaming === true
+  )
   const displayOutput = output || (failure ? toolState?.reason : undefined)
   return (
     <div className="mb-2 min-w-0 space-y-3 rounded-xl border border-[var(--compact-rule)] bg-[var(--compact-panel)] px-4 py-3">
@@ -140,7 +147,7 @@ export function CompactToolDetail({
           <pre className="m-0 whitespace-pre-wrap break-words font-mono">{displayOutput}</pre>
         </div>
       ) : (
-        !running && (
+        !hideEmptyOutput && (
           <p className="m-0 font-mono leading-5 text-[var(--compact-subtle)]">没有输出。</p>
         )
       )}

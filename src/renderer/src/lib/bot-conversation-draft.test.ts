@@ -5,6 +5,7 @@ import type { BotOrdinaryThreadRef } from "../../../shared/bots/thread-history"
 import type { QueuedMessage, SkillMetadata, Thread } from "../types"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
+import { compileAttachmentMessageV2 } from "../../../shared/attachment-message-v2"
 import { botInputFileIds } from "../../../shared/bots/input-files"
 import {
   resolveAtFileAttachments,
@@ -21,13 +22,16 @@ import {
   bindDetachedBotThreadDraft,
   hasBotThreadDraft,
   loadBotConversationDraft,
+  preserveLinkComposerDraft,
   preserveUnlinkComposerDraft,
   restoreBotConversationDraft,
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "./bot-conversation-draft"
-import { botThreadDraftKey } from "./bot-draft-storage"
+import { botThreadDraftKey, FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
+import { ComposerFileJobs, holdsFileJob, matchesDraftJob } from "./composer-file-jobs"
 import { imageComposerSource } from "./image-outbox"
+import { InlineComposerSession } from "./inline-composer-session"
 import { parseFileBytes } from "../../../main/file-parser"
 import { findEnabledSkillSelection } from "./skill-ids"
 import type { ThreadDraftSkill } from "./thread-context"
@@ -54,6 +58,7 @@ const fixture = () => {
   let state = {
     workspacePath: null as string | null,
     draftInput: "",
+    draftInline: undefined as import("./inline-composer").InlineDraft | undefined,
     draftBotMentions: undefined as BotMessageMention[] | undefined,
     draftAttachments: [] as FileAttachment[],
     draftMentionedWorkspaceFiles: [] as MentionedWorkspaceFile[],
@@ -71,7 +76,8 @@ const fixture = () => {
   const actions = {
     setDraftBotInput: (draftInput: string, draftBotMentions: BotMessageMention[]) => publish({ draftInput, draftBotMentions }),
     setDraftBotReplyTo: (draftBotReplyTo: BotMessageReply | null) => publish({ draftBotReplyTo }),
-    setDraftInput: (draftInput: string) => publish({ draftInput }),
+    setDraftInput: (draftInput: string, _cursor?: unknown, attachments?: FileAttachment[], draftInline?: import("./inline-composer").InlineDraft) =>
+      publish({ draftInput, draftInline, ...(attachments ? { draftAttachments: attachments } : {}) }),
     setDraftAttachments: (draftAttachments: FileAttachment[]) => publish({ draftAttachments }),
     setDraftSkill: (draftSkill: ThreadDraftSkill | null) => publish({ draftSkill }),
     setDraftBuiltinBrowser: (draftBuiltinBrowser: boolean) => publish({ draftBuiltinBrowser }),
@@ -112,6 +118,240 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
+describe("ordinary composer workspace changes", () => {
+  const row: Thread = { thread_id: "switch", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
+  const id = "10000000-2000-4000-8000-000000000126"
+  const selected = { ...file, attachmentId: id, draftJobId: id, draftJobWorkspace: "/a" }
+  const mention = toMentionedWorkspaceFile({
+    id: "/a.txt", displayPath: "a.txt", workspaceFilePath: "/a.txt", filename: "a.txt"
+  }, "/a")
+  const anchor = { type: "attachment" as const, attachmentId: id }
+  const open = (session: ReturnType<typeof fixture>, workspacePath: string, jobs?: ComposerFileJobs) => {
+    session.publish({ workspacePath })
+    const inline = new InlineComposerSession()
+    const previous = session.state().draftInline
+    if (previous) inline.restore(previous) // ChatContainer layout effect runs before draft binding.
+    const errors: string[] = []
+    const stop = bindOrdinaryImageDraft(session.context, row, workspacePath,
+      error => { if (error) errors.push(error) }, jobs, inline)
+    return { inline, stop, errors }
+  }
+
+  it("restores the signed D4 draft preview without rewriting its sealed identity", () => {
+    const session = fixture()
+    const original = open(session, "/a")
+    const candidate = { ...selected, sourceSeal: "e".repeat(64), draftTextToken: crypto.randomUUID(),
+      fairText: true as const, truncated: true, content: "short preview" }
+    session.actions.setDraftInput("", undefined, [candidate], original.inline.edit("", 0, 0, [anchor]))
+    original.stop()
+    const cold = fixture()
+    const restored = open(cold, "/a")
+    expect(cold.state().draftAttachments).toEqual([candidate])
+    restored.stop()
+  })
+
+  it("clears the remounted file-only editor when an earlier instance consumes the same draft", () => {
+    const session = fixture()
+    const original = open(session, "/a")
+    session.actions.setDraftInput("", undefined, [selected], original.inline.edit("", 0, 0, [anchor]))
+    original.stop()
+    const reopened = open(session, "/a")
+    expect(reopened.inline.parts("")).toEqual([anchor])
+    original.inline.clear()
+    session.actions.setDraftInput("")
+    session.actions.setDraftAttachments([])
+    expect(values.size).toBe(0)
+    expect(reopened.inline.semanticParts("")).toBeUndefined()
+    const attachmentId = crypto.randomUUID()
+    const next = { ...selected, attachmentId, draftJobId: attachmentId, content: "new file" }
+    const draft = reopened.inline.edit("", 0, 0, [{ type: "attachment", attachmentId }])
+    session.actions.setDraftInput("", undefined, [next], draft)
+    expect(compileAttachmentMessageV2(reopened.inline.parts(""), session.state().draftAttachments).message)
+      .toContain("new file")
+    reopened.stop()
+    const cold = open(fixture(), "/a")
+    expect(cold.inline.parts("")).toEqual([{ type: "attachment", attachmentId }])
+    cold.stop()
+  })
+
+  it.each([true, false])("keeps both ordered drafts across A → B → A and restart (mounted=%s)", mounted => {
+    const session = fixture()
+    const a = open(session, "/a")
+    const first = a.inline.edit("left-right", 4, 4, [anchor])
+    session.actions.setDraftInput("left-right", undefined, [selected], first)
+    session.actions.setDraftMentionedWorkspaceFiles([mention])
+    session.actions.setDraftSkill(skill)
+    a.inline.rememberSelection("left-right", 1, 6)
+    const original = [...values.values()][0]
+    if (!mounted) a.stop()
+    const b = open(session, "/b")
+    a.stop()
+    expect(session.state()).toMatchObject({ draftInput: "", draftAttachments: [], draftInline: undefined,
+      draftMentionedWorkspaceFiles: [], draftSkill: null })
+    expect(b.inline.semanticParts("left-right")).toBeUndefined()
+    const attachmentId = crypto.randomUUID()
+    const other = { ...file, attachmentId, draftJobId: attachmentId, draftJobWorkspace: "/b", content: "second" }
+    const second = b.inline.edit("left-right", 5, 5, [{ type: "attachment", attachmentId }])
+    session.actions.setDraftInput("left-right", undefined, [other], second)
+    expect(compileAttachmentMessageV2(b.inline.parts("left-right"), session.state().draftAttachments).message)
+      .toContain("left-\n\n核验.csv\nsecond\n\nright")
+    expect([...values.values()]).toContain(original)
+    const returned = open(session, "/a")
+    b.stop()
+    expect(session.state()).toMatchObject({ draftInput: "left-right", draftAttachments: [selected],
+      draftMentionedWorkspaceFiles: [mention], draftSkill: { ...skillIdentity, restored: true } })
+    expect(returned.inline.current("left-right")).toEqual({ ...first, start: 1, end: 6 })
+    returned.stop()
+    expect(session.listeners.size).toBe(0)
+    expect([...a.errors, ...b.errors, ...returned.errors]).toEqual([])
+    const cold = fixture()
+    const reopened = open(cold, "/b")
+    expect(cold.state().draftAttachments).toEqual([other])
+    expect(reopened.inline.current("left-right")).toEqual(second)
+    reopened.stop()
+  })
+
+  it("carries plain text between empty directories without persisting it", () => {
+    const session = fixture()
+    const stop = bindOrdinaryImageDraft(session.context, row, null, vi.fn())
+    session.actions.setDraftInput("choose a directory")
+    const a = open(session, "/a")
+    stop()
+    expect(session.state().draftInput).toBe("choose a directory")
+    a.stop()
+    const b = open(session, "/b")
+    expect(session.state().draftInput).toBe("choose a directory")
+    expect(values.size).toBe(0)
+    b.stop()
+  })
+
+  it("restores the last selection on remount only for matching parts", () => {
+    const session = fixture(), a = open(session, "/a")
+    const initial = a.inline.edit("left-right", 4, 4, [anchor])
+    session.actions.setDraftInput("left-right", undefined, [selected], initial)
+    a.inline.rememberSelection("left-right", 1, 8)
+    a.stop()
+    const same = open(session, "/a/")
+    expect(same.inline.current("left-right")).toEqual({ ...initial, start: 1, end: 8 })
+    same.stop()
+    const changed = new InlineComposerSession().edit("left-right", 5, 5, [anchor])
+    session.actions.setDraftInput("left-right", undefined, [selected], changed)
+    const replaced = open(session, "/a")
+    expect(replaced.inline.current("left-right")).toEqual(changed)
+    replaced.stop()
+  })
+
+  it("isolates an invisible pending anchor and retains an unsaved plain draft in the other directory", () => {
+    const session = fixture()
+    const jobs = new ComposerFileJobs("switch-a")
+    const a = open(session, "/a", jobs)
+    jobs.restoreUnready(id, "待重选.csv")
+    const only = a.inline.edit("", 0, 0, [anchor])
+    session.actions.setDraftInput("", undefined, [], only)
+    const b = open(session, "/b")
+    expect(session.state().draftInline).toBeUndefined()
+    expect(b.inline.parts("")).toEqual([{ type: "text", text: "" }])
+    expect(a.inline.onSelectionChange).toBeUndefined()
+    jobs.dispose()
+    a.stop()
+    session.actions.setDraftInput("plain in B")
+    const pending = new ComposerFileJobs("switch-a")
+    const returned = open(session, "/a", pending)
+    b.stop()
+    expect(session.state().draftInput).toBe("")
+    expect(returned.inline.current("")).toEqual(only)
+    expect(pending.snapshot()).toMatchObject([{ id, state: "failed" }])
+    const back = open(session, "/b")
+    returned.stop()
+    pending.dispose()
+    expect(session.state().draftInput).toBe("plain in B")
+    expect(back.inline.semanticParts("plain in B")).toBeUndefined()
+    back.stop()
+    const cold = fixture(), restarted = new ComposerFileJobs("switch-a")
+    const recovered = open(cold, "/a", restarted)
+    expect(recovered.inline.current("")).toEqual(only)
+    expect(restarted.hasUnresolved()).toBe(true)
+    recovered.stop()
+    restarted.dispose()
+  })
+
+  it("retries a failed save on returning without exposing the failed draft in another workspace", () => {
+    const session = fixture(), a = open(session, "/a")
+    const initial = a.inline.edit("a", 1, 1, [anchor])
+    session.actions.setDraftInput("a", undefined, [selected], initial)
+    vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw Error("Quota") })
+    session.actions.setDraftInput("ab", undefined, [selected], a.inline.edit("a", 1, 1, [{ type: "text", text: "b" }]))
+    expect(a.errors[0]).toContain("暂未保存")
+    const b = open(session, "/b")
+    expect(session.state().draftAttachments).toEqual([])
+    a.stop()
+    const returned = open(session, "/a")
+    b.stop()
+    expect(session.state().draftInput).toBe("ab")
+    returned.stop()
+    const cold = fixture(), reopened = open(cold, "/a")
+    expect(cold.state().draftInput).toBe("ab")
+    expect(reopened.inline.parts("ab")).toEqual([{ type: "text", text: "a" }, anchor, { type: "text", text: "b" }])
+    reopened.stop()
+  })
+
+  it.each([false, true])("migrates only structured numbering and recognizes old outbox receipts (queued=%s)", queued => {
+    const first = fixture(), original = open(first, "/a")
+    const plain = "😀[附件 1]-right"
+    const legacy = "😀[附件 1][附件 1]-right"
+    const draft = original.inline.edit(plain, 8, 8, [anchor])
+    first.actions.setDraftInput(plain, undefined, [selected], draft)
+    original.stop()
+    const [key, raw] = [...values.entries()][0]
+    const stored = JSON.parse(raw)
+    values.set(key, JSON.stringify({ ...stored, text: legacy, inline: { ...draft, start: 11, end: legacy.length } }))
+    const cold = fixture()
+    const source = imageComposerSource({ ...first.state(), draftInput: legacy }, original.inline.parts(plain))
+    if (queued) cold.publish({ queuedMessages: [{ id: crypto.randomUUID(), text: plain,
+      created_at: new Date(), updated_at: new Date(), imageDelivery: { workspacePath: "/a", incarnation: "legacy:1", source } }] })
+    const reopened = open(cold, "/a")
+    if (queued) {
+      expect(cold.state()).toMatchObject({ draftInput: "", draftAttachments: [], draftInline: undefined })
+      expect(values.has(key)).toBe(false)
+      expect(reopened.inline.semanticParts(plain)).toBeUndefined()
+    } else {
+      expect(cold.state().draftInput).toBe(plain)
+      const inline = { ...draft, start: 8, end: plain.length }
+      expect(reopened.inline.current(plain)).toEqual(inline)
+      expect(JSON.parse(values.get(key)!)).toMatchObject({ text: plain, inline })
+    }
+    reopened.stop()
+  })
+})
+
+it("recovers folded text and its UTF-16 selection from one workspace-bound record", async () => {
+  const { InlineComposerSession } = await import("./inline-composer-session")
+  const { inlineDisplay } = await import("./inline-composer")
+  const row: Thread = { thread_id: "inline-paste", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
+  const open = (root: string) => {
+    const session = fixture()
+    session.publish({ workspacePath: root })
+    const inline = new InlineComposerSession()
+    const close = bindOrdinaryImageDraft(session.context, row, root, error => expect(error).toBeNull(), undefined, inline)
+    return { session, inline, close }
+  }
+  const first = open("/work"), pasted = "界".repeat(1600)
+  const next = first.inline.edit("😀", 2, 2, [{ type: "paste", text: pasted }])
+  const value = inlineDisplay(next.parts)
+  first.session.publish({ draftInput: value })
+  first.inline.rememberSelection(value, 1, 2)
+  expect(values.size).toBe(1)
+  first.close()
+  const foreign = open("/other")
+  expect(foreign.session.state().draftInput).toBe("")
+  foreign.close()
+  const cold = open("/work")
+  expect(cold.session.state().draftInput).toBe(value)
+  expect(cold.inline.current(value)).toMatchObject({ start: 1, end: 2 })
+  expect(cold.inline.parts(value)).toEqual([{ type: "text", text: "😀" + pasted }])
+  cold.close()
+})
+
 it("restores cold ordinary image drafts only to their incarnation and workspace and clears a consumed draft", () => {
   const row: Thread = { thread_id: "img-thread", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
   const image = { filename: "pic.png", filePath: "", content: "", size: 10, mimeType: "image/webp",
@@ -125,7 +365,10 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
     return { session, close, errors }
   }
   const original = open(row, "/original")
-  original.session.publish({ draftInput: "compare", draftAttachments: [file, image] })
+  const images = [1, 2, 3, 4].map(index => ({ ...image, image: { ...image.image, id: `10000000-2000-4000-8000-00000000012${index}` } }))
+  const report = { ...file, filename: "signed.docx", textSource: { firstAuthorOffset: 0 }, sourceSeal: "main-issued-proof",
+    embeddedImageCount: 1, embeddedImages: [image.image] }
+  original.session.publish({ draftInput: "compare", draftAttachments: [report, ...images] })
   original.close()
   expect(values.size).toBe(1)
   expect(original.errors).toEqual([])
@@ -136,11 +379,70 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   expect(recreated.session.state().draftAttachments).toEqual([])
   recreated.close()
   const recovered = open(row, "/original")
-  expect(recovered.session.state().draftAttachments).toEqual([file, image])
+  expect(recovered.session.state().draftAttachments).toEqual([report, ...images])
   expect(recovered.session.state().draftInput).toBe("compare")
   recovered.session.publish({ draftAttachments: [], draftInput: "" })
   expect(values.size).toBe(0)
   recovered.close()
+})
+
+it.each(["before selecting a file", "while the only file is pending"])("recovers a question typed %s without a ready attachment", when => {
+  const row: Thread = { thread_id: "pending-job", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
+  let pending = false
+  const listeners = new Set<() => void>()
+  const jobs = { hasUnresolved: () => pending, subscribe: (listener: () => void) => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  } }
+  const changed = (blocked: boolean) => { pending = blocked; for (const listener of listeners) listener() }
+  const open = (workspace: string, thread = row) => {
+    const session = fixture()
+    session.publish({ workspacePath: workspace })
+    const close = bindOrdinaryImageDraft(session.context, thread, workspace, () => {}, jobs)
+    return { session, close }
+  }
+  const draft = open("/work")
+  if (when === "before selecting a file") draft.session.publish({ draftInput: "Compare these findings" })
+  changed(true)
+  if (when !== "before selecting a file") draft.session.publish({ draftInput: "Compare these findings" })
+  expect(draft.session.state().draftAttachments).toEqual([])
+  draft.close()
+  const other = open("/elsewhere")
+  expect(other.session.state().draftInput).toBe("")
+  other.close()
+  const reopened = open("/work")
+  expect(reopened.session.state().draftInput).toBe("Compare these findings")
+  changed(true) // A cancelled row stays visible and blocks sending until removed or reselected.
+  changed(false)
+  expect(reopened.session.state().draftInput).toBe("Compare these findings")
+  expect([...values.entries()].some(([key, value]) => key.includes("/work") && value.includes("Compare these findings"))).toBe(false)
+  reopened.session.publish({ draftInput: "" })
+  reopened.close()
+  const fresh = open("/work")
+  expect(fresh.session.state().draftInput).toBe("")
+  fresh.close()
+})
+
+it("restores a ready text job with its selection ID and workspace identity after renderer restart", () => {
+  const row: Thread = { thread_id: "job-draft", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
+  const selected = { ...file, draftJobId: "10000000-2000-4000-8000-000000000125", draftJobAttempt: 2,
+    draftWorkspaceJob: "/work/report.txt", draftJobWorkspace: "/work", previewImageBytes: [] }
+  const first = fixture()
+  first.publish({ workspacePath: "/work" })
+  const close = bindOrdinaryImageDraft(first.context, row, "/work", () => {})
+  first.publish({ draftAttachments: [selected] })
+  close()
+  const reopened = fixture()
+  reopened.publish({ workspacePath: "/work" })
+  const finish = bindOrdinaryImageDraft(reopened.context, row, "/work", () => {})
+  expect(reopened.state().draftAttachments).toEqual([selected])
+  reopened.publish({ draftAttachments: [] })
+  expect(values.size).toBe(0)
+  finish()
+  reopened.publish({ workspacePath: "/different", draftAttachments: [selected] })
+  const switched = bindOrdinaryImageDraft(reopened.context, row, "/different", () => {})
+  expect(reopened.state().draftAttachments).toEqual([])
+  switched()
 })
 
 it("recovers a crash after the complete outbox was saved but before its image composer was cleared", () => {
@@ -189,21 +491,268 @@ describe("drafts that remain with an unlinked native thread", () => {
 
   const linkRequest = { id: "natural-link", action: "link" as const, threadId: ref.threadId,
     incarnation: ref.incarnation }
+
+  it.each([true, false])("recovers a detached mixed draft against the ordinary receipt (accepted=%s)", async accepted => {
+    const { inlineDisplay } = await import("./inline-composer")
+    const workspacePath = "/work"
+    const scoped = { ...row, metadata: { ...row.metadata, workspacePath } }
+    const original = fixture()
+    original.publish(payload)
+    preserveLinkComposerDraft(original.context, ref, workspacePath)
+    const open = () => {
+      const ordinary = fixture()
+      ordinary.publish({ workspacePath })
+      const close = bindDetachedBotThreadDraft(ordinary.context, ref.threadId, scoped,
+        error => expect(error).toBeNull(), vi.fn())!
+      return { ...ordinary, close }
+    }
+    const first = open()
+    const image = { filename: "图.png", width: 2, height: 2, draftWorkspace: workspacePath, id: crypto.randomUUID() }
+    const id = crypto.randomUUID()
+    const direct = { ...file, filename: image.filename, filePath: "", content: "", mimeType: "image/webp", image,
+      draftJobId: id, draftJobAttempt: 2, attachmentId: id }
+    const report = { ...file, filename: "report.docx", sourceSeal: "proof", embeddedImageCount: 1,
+      embeddedImages: [{ ...image, id: crypto.randomUUID() }], attachmentId: crypto.randomUUID(),
+      figureAnchors: [{ index: 0, start: 0, end: 3 }] }
+    const inline = { version: 2 as const, parts: [{ type: "text" as const, text: payload.draftInput },
+      { type: "attachment" as const, attachmentId: report.attachmentId },
+      { type: "attachment" as const, attachmentId: id }], start: 0, end: 1 }
+    first.actions.setDraftInput(inlineDisplay(inline.parts), undefined, [attachment, report, direct], inline)
+    expect(() => preserveLinkComposerDraft(first.context, ref, workspacePath)).toThrow("包含图片")
+    first.close()
+    const cold = fixture()
+    const previous = values.get(botThreadDraftKey(ref.threadId))
+    const wrong = vi.fn()
+    expect(bindDetachedBotThreadDraft(cold.context, ref.threadId, row, wrong, vi.fn())).toBeUndefined()
+    expect(wrong).toHaveBeenCalledWith(expect.stringContaining("其他工作区"))
+    expect(cold.state().draftAttachments).toEqual([])
+    expect(() => preserveLinkComposerDraft(cold.context, ref, "/other")).toThrow("其他工作区")
+    expect(() => preserveLinkComposerDraft(cold.context, ref, workspacePath)).toThrow("包含图片")
+    expect(values.get(botThreadDraftKey(ref.threadId))).toBe(previous)
+
+    const scope = { kind: "thread" as const, threadId: ref.threadId, workspacePath }
+    const key = JSON.stringify(["default", ref.threadId, workspacePath, scope, ref.incarnation])
+    const ticket = { attachmentId: id, attempt: 2, token: "cold-ack" }
+    values.set(FILE_JOB_DRAFT_PREFIX + key, JSON.stringify([{ id, attempt: 2, filename: image.filename,
+      state: "saving", receiptScope: scope, receiptToken: ticket.token }]))
+    const lookup = vi.fn(async () => accepted ? [id] : [])
+    const cancel = vi.fn(async () => undefined)
+    vi.stubGlobal("window", { api: { file: { acceptedJobIds: lookup, cancelJob: cancel } } })
+    const reopened = open()
+    expect(reopened.state()).toMatchObject({ draftAttachments: [attachment, report, direct], draftInline: inline,
+      draftBotReplyTo: quote, draftMentionedWorkspaceFiles: [workspaceFile] })
+    const jobs = new ComposerFileJobs(key)
+    jobs.configure({ key, scope, holds: proof => holdsFileJob(reopened.state().draftAttachments, proof),
+      budget: () => ({ bytes: 0, count: 0, images: 0, chars: 0 }), publish: vi.fn(),
+      retract: (job, attempt) => reopened.actions.setDraftAttachments(reopened.state().draftAttachments
+        .filter(item => !matchesDraftJob(item, job, attempt))) })
+    await jobs.recoverHandoffs()
+    expect(lookup).toHaveBeenCalledWith(scope, [ticket])
+    expect(jobs.snapshot()[0].state).toBe(accepted ? "ready" : "failed")
+    expect(cancel).toHaveBeenCalledTimes(accepted ? 0 : 1)
+    jobs.dispose()
+    reopened.close()
+    const after = open()
+    expect(after.state().draftAttachments).toEqual(accepted ? [attachment, report, direct] : [attachment, report])
+    after.actions.setDraftInput(payload.draftInput, undefined, [attachment])
+    after.close()
+    const last = open()
+    expect(last.state()).toMatchObject(payload)
+    last.close()
+  })
+
+  it("propagates detached save failures synchronously and rolls back ordinary text ownership on relink", () => {
+    const original = fixture()
+    original.publish(payload)
+    preserveLinkComposerDraft(original.context, ref)
+    const ordinary = fixture()
+    const saveError = vi.fn()
+    const close = bindDetachedBotThreadDraft(ordinary.context, ref.threadId, row, saveError, vi.fn())!
+    const fixed = { ...file, attachmentId: crypto.randomUUID(), draftJobId: crypto.randomUUID(), draftJobAttempt: 1 }
+    const textFile = { ...fixed, draftTextToken: crypto.randomUUID(), fairText: true as const, sourceSeal: "a".repeat(64) }
+    vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw Error("Quota") })
+    ordinary.actions.setDraftAttachments([attachment, textFile])
+    expect(saveError).toHaveBeenLastCalledWith(expect.stringContaining("暂未保存"))
+    ordinary.actions.setDraftAttachments([attachment])
+    expect(saveError).toHaveBeenLastCalledWith(null)
+    ordinary.actions.setDraftAttachments([attachment, textFile])
+    close()
+    const key = botThreadDraftKey(ref.threadId)
+    const before = values.get(key)
+    const scope = { kind: "thread", threadId: ref.threadId, workspacePath: null }
+    for (const surface of ["default", "requirement-session", "harness-project", "harness-feature-session"]) {
+      const jobs = FILE_JOB_DRAFT_PREFIX + JSON.stringify([surface, ref.threadId, null, scope, ref.incarnation])
+      values.set(jobs, JSON.stringify([{ id: textFile.draftJobId, filename: file.filename,
+        attempt: 1, state: "saving", receiptToken: "pending" }]))
+      expect(() => preserveLinkComposerDraft(fixture().context, ref, null)).toThrow("未确认的附件")
+      expect(values.get(key)).toBe(before)
+      values.delete(jobs)
+    }
+    const rollback = preserveLinkComposerDraft(fixture().context, ref, null)
+    expect(JSON.parse(values.get(key)!).draft.attachments[1].originalUnavailable).toBe(true)
+    rollback?.()
+    expect(values.get(key)).toBe(before)
+    preserveLinkComposerDraft(fixture().context, ref, null)
+    const linked = fixture()
+    const stop = bindBotConversationDraft(linked.context, "local", "owner", ref.threadId,
+      error => expect(error).toBeNull(), "new-work", ref)
+    expect(linked.state().draftAttachments).toEqual([attachment, { ...fixed, originalUnavailable: true }])
+    stop()
+  })
+
+  it.each(["\\", "\r", "\n"])("links a POSIX name containing %j as a path-free excerpt", async separator => {
+    const { botDraftExcerpts, parseBotExcerpts } = await import("../../../shared/bots/attachment-excerpts")
+    const filename = "报告" + separator + ".txt"
+    const original = { ...file, filename, filePath: "/private/" + filename, mimeType: "text/plain" }
+    const source = fixture()
+    source.publish({ draftInput: "inspect", draftAttachments: [original] })
+    preserveLinkComposerDraft(source.context, ref)
+    const linked = fixture()
+    const stop = bindBotConversationDraft(linked.context, "local", "owner", ref.threadId,
+      error => expect(error).toBeNull(), "old-work", ref)
+    try {
+      const { excerpts } = botDraftExcerpts(linked.state().draftAttachments)
+      expect(excerpts).toMatchObject([{ filename: "报告_.txt", content: original.content }])
+      expect(excerpts![0]).not.toHaveProperty("filePath")
+      expect(parseBotExcerpts(excerpts)).toEqual({ excerpts })
+      expect(original.filename).toBe(filename)
+      expect(() => parseBotExcerpts([{ ...excerpts![0], filename: original.filename }])).toThrow("摘要")
+    } finally {
+      stop()
+    }
+  })
+
+  it("transfers only genuine anchors through link and cold detach and keeps typed labels literal", async () => {
+    const { inlineDisplay } = await import("./inline-composer")
+    const { loadBotEditorLayout } = await import("./bot-editor-layout")
+    const id = "10000000-2000-4000-8000-000000000126"
+    const part = { type: "attachment" as const, attachmentId: id }
+    const inline = { version: 2 as const, parts: [{ type: "text" as const, text: "😀[附件 1]" }, part,
+      { type: "paste" as const, text: "尾部".repeat(600) }], start: 0, end: 0 }
+    const source = fixture()
+    source.publish({ draftInput: inlineDisplay(inline.parts), draftInline: inline,
+      draftAttachments: [{ ...file, attachmentId: id }] })
+    preserveLinkComposerDraft(source.context, ref)
+    const linked = fixture()
+    const stop = bindBotConversationDraft(linked.context, "local", "owner", ref.threadId, error => expect(error).toBeNull(), "old-work", ref)
+    const plain = "😀[附件 1]" + "尾部".repeat(600)
+    expect(linked.state().draftInput).toBe(plain)
+    expect(loadBotEditorLayout("private:" + ref.threadId, plain)?.parts).toContainEqual(part)
+    expect(linked.state().draftAttachments[0].originalUnavailable).toBe(true)
+    stop()
+    const detached = fixture()
+    const close = bindDetachedBotThreadDraft(detached.context, ref.threadId, row, error => expect(error).toBeNull(), () => {})!
+    expect(detached.state().draftInline?.parts).toEqual(inline.parts)
+    expect(detached.state().draftInput).toBe(inlineDisplay(inline.parts))
+    close()
+  })
+
+  it("parks a cold ordinary draft for the matching workspace before a Bot association", async () => {
+    const { InlineComposerSession } = await import("./inline-composer-session")
+    const { inlineDisplay } = await import("./inline-composer")
+    const source = fixture()
+    source.publish({ workspacePath: "/project" })
+    const session = new InlineComposerSession()
+    const close = bindOrdinaryImageDraft(source.context, row, "/project", error => expect(error).toBeNull(), undefined, session)
+    const id = "10000000-2000-4000-8000-000000000127"
+    const draft = session.edit("AB", 1, 1, [{ type: "attachment", attachmentId: id }])
+    source.publish({ draftInput: inlineDisplay(draft.parts), draftInline: draft, draftAttachments: [{ ...file, attachmentId: id }] })
+    close()
+    expect(preserveLinkComposerDraft(fixture().context, ref, "/other")).toBeUndefined()
+    const rollback = preserveLinkComposerDraft(fixture().context, ref, "/project")
+    expect(rollback).toBeTypeOf("function")
+    rollback?.()
+    expect(hasBotThreadDraft(ref.threadId)).toBe(false)
+    preserveLinkComposerDraft(fixture().context, ref, "/project")
+    const bot = fixture()
+    const release = bindBotConversationDraft(bot.context, "local", "owner", ref.threadId, error => expect(error).toBeNull(), "old-work", ref)
+    expect(bot.state().draftInput).toBe("AB")
+    expect(bot.state().draftAttachments.map(item => item.attachmentId)).toEqual([id])
+    release()
+  })
+
+  it("keeps the last readable record when folded pastes exceed the draft limit", async () => {
+    const { inlineDisplay } = await import("./inline-composer")
+    const input = fixture()
+    const inline = new InlineComposerSession()
+    const errors = vi.fn()
+    const close = bindOrdinaryImageDraft(input.context, row, null, errors, undefined, inline)
+    for (let i = 0; i < 6; i++) {
+      const text = input.state().draftInput
+      const draft = inline.edit(text, text.length, text.length, [
+        { type: "paste", text: "界".repeat(175_000) }
+      ])
+      input.publish({ draftInput: inlineDisplay(draft.parts), draftInline: draft })
+      if (i < 5) expect(errors).toHaveBeenLastCalledWith(null)
+    }
+    expect(errors).toHaveBeenLastCalledWith(expect.stringContaining("草稿过大"))
+    expect(input.state().draftInline?.parts).toHaveLength(6)
+    close()
+    const cold = fixture()
+    const stop = bindOrdinaryImageDraft(cold.context, row, null, error => expect(error).toBeNull())
+    expect(cold.state().draftInline?.parts).toHaveLength(5)
+    stop()
+  })
+
   function associationFixture() {
     const original = fixture()
     const queuedMessages: QueuedMessage[] = []
-    const get = vi.fn(async (_threadId: string): Promise<Thread | null> => row)
-    const finish = vi.fn(async (_id: string, _error?: string) => {})
+    const get = vi.fn<(threadId: string) => Promise<Thread | null>>(async () => row)
+    const finish = vi.fn<(id: string, error?: string) => Promise<void>>(async () => {})
     const refresh = vi.fn(async () => {})
     vi.stubGlobal("window", { api: { threads: { get } } })
+    const actions = { ...original.actions, setQueueAutoDrainSuppressed: vi.fn() }
     const context = {
       ...original.context,
       getThreadState: () => ({ ...original.state(), queuedMessages }),
-      getThreadActions: () => ({ ...original.actions, setQueueAutoDrainSuppressed: vi.fn() })
+      getThreadActions: () => actions
     } as unknown as Parameters<typeof completeBotConversationTransition>[0]
-    return { original, get, finish, refresh,
+    return { original, context, get, finish, refresh,
       complete: (signal?: AbortSignal) => completeBotConversationTransition(context, linkRequest, finish, refresh, signal) }
   }
+
+  it.each(["hot", "cold", "lost reply"])("never revives a consumed ordinary draft on unlink (%s)", async mode => {
+    const { clearBotEditorLayout } = await import("./bot-editor-layout")
+    const f = associationFixture()
+    const id = "10000000-2000-4000-8000-000000000128"
+    const stage = (session: ReturnType<typeof fixture>, root: string | null, context = session.context) => {
+      session.publish({ workspacePath: root })
+      const inline = new InlineComposerSession()
+      const stop = bindOrdinaryImageDraft(context, row, root, error => expect(error).toBeNull(), undefined, inline)
+      const layout = inline.edit("AB", 1, 1, [{ type: "attachment", attachmentId: id }])
+      session.publish({ draftInput: "AB", draftInline: layout, draftAttachments: [{ ...file, attachmentId: id }] })
+      return stop
+    }
+    stage(fixture(), "/unrelated")()
+    const unrelated = [...values]
+    const close = mode === "hot" ? stage(f.original, null, f.context) : stage(fixture(), null)
+    const before = [...values]
+    if (mode !== "hot") close()
+    f.finish.mockRejectedValueOnce(new Error("rejected"))
+    await expect(f.complete()).rejects.toThrow("rejected")
+    expect([...values]).toEqual(before)
+    if (mode === "lost reply") {
+      f.get.mockResolvedValueOnce(row).mockResolvedValueOnce({
+        ...row, metadata: { ...row.metadata, botLocalConversation: true }
+      })
+      f.finish.mockRejectedValueOnce(new Error("lost"))
+      await expect(f.complete()).rejects.toThrow("lost")
+    } else await f.complete()
+    close()
+    const bot = fixture()
+    const release = bindBotConversationDraft(bot.context, "local", "owner", ref.threadId,
+      error => expect(error).toBeNull(), "old-work", ref)
+    expect(bot.state().draftAttachments[0].attachmentId).toBe(id)
+    clearBotEditorLayout("private:" + ref.threadId)
+    bot.actions.setDraftInput("", undefined, [])
+    preserveUnlinkComposerDraft(bot.context, link)
+    release()
+    expect([...values]).toEqual(unrelated)
+    const reopened = fixture()
+    const stop = bindOrdinaryImageDraft(reopened.context, row, null, error => expect(error).toBeNull())
+    expect(reopened.state()).toMatchObject({ draftInput: "", draftAttachments: [] })
+    stop()
+  })
 
   it("parks a resident ordinary composer before committing a natural link and restores it after a cold start", async () => {
     const f = associationFixture()
@@ -272,11 +821,11 @@ describe("drafts that remain with an unlinked native thread", () => {
   })
 
   it.each(["txt", "csv"])("preserves the ordinary parser's full truncated %s attachment through association", async extension => {
-    const bytes = new TextEncoder().encode("field,value\n".repeat(6_000)).buffer
-    const attachment = await parseFileBytes(`reading.${extension}`, bytes)
+    const bytes = new TextEncoder().encode("field,value\n".repeat(10_000)).buffer
+    const attachment = await parseFileBytes(`reading.${extension}`, bytes, 96_000)
     expect(attachment.truncated).toBe(true)
-    expect(attachment.content.length).toBeGreaterThan(23_900)
-    expect(attachment.content.length).toBeLessThanOrEqual(24_000)
+    expect(attachment.content.length).toBeGreaterThan(95_900)
+    expect(attachment.content.length).toBeLessThanOrEqual(96_000)
     const f = associationFixture()
     f.original.publish({ draftInput: "Use this attachment", draftAttachments: [attachment], draftSkill: skill })
     await f.complete()
@@ -289,7 +838,7 @@ describe("drafts that remain with an unlinked native thread", () => {
       draftSkill: { ...skillIdentity, restored: true } })
     unbind()
     const stored = [...values.values()]
-    cold.actions.setDraftAttachments([{ ...attachment, content: "x".repeat(25_001) }])
+    cold.actions.setDraftAttachments([{ ...attachment, content: "x".repeat(96_001) }])
     expect(saveBotConversationDraft(cold.context, "local", "owner", ref.threadId, "old-work")).toContain("暂未保存")
     expect([...values.values()]).toEqual(stored)
   })

@@ -21,10 +21,48 @@ import {
 } from "../src/main/services/design/artifact-validator"
 import {
   createDesignState,
+  type DesignBriefAnswer,
+  type DesignBriefConfirmation,
+  type DesignOutputMode,
   type DesignRunEvent,
   type DesignRunRequest,
-  type DesignSessionChange
+  type DesignSessionChange,
+  type DesignSessionSnapshot
 } from "../src/shared/managed-design-session"
+import type { CanvasDomImportCommit, CanvasDomSource } from "../src/shared/design-canvas"
+
+interface CanvasImportFixture {
+  mode: string
+  navigation: string[]
+  interactions: string[]
+  picks: number
+  stages: Array<{ requestId: string; source: CanvasDomSource; workspacePath: string }>
+  commits: CanvasDomImportCommit[]
+  cancelled: string[]
+  progressListeners: number
+  finishes: Array<() => void>
+  outcomes: Array<"busy" | "conflict" | "lost">
+  receipts: Map<string, unknown>
+  progress: (jobId: string, message: string) => void
+}
+
+interface ImportFixture {
+  mode: string
+  requests: Array<{ requestId: string; source: string }>
+  pending: null | ((value: unknown) => void)
+  opened: boolean
+  hiddenCount: number
+  syncedContexts: Array<{ designSessionId: string; kind: string; files: unknown[] }>
+  requirementSyncs: unknown[]
+  finished: Array<{ requestId: string; keep: boolean }>
+}
+
+declare global {
+  interface Window {
+    canvasImport: CanvasImportFixture
+    importFixture: ImportFixture
+  }
+}
 
 const bundle = await build({
   stdin: {
@@ -38,15 +76,24 @@ const bundle = await build({
     import { applyThemePreference } from './src/renderer/src/lib/theme-preference';
     import { DEFAULT_THEME_ID } from './src/renderer/src/lib/theme-registry';
     window.applyDesignTestTheme = (dark) => applyThemePreference(dark ? 'codex-dark' : DEFAULT_THEME_ID);
+    window.applyDesignTheme = applyThemePreference;
     function Fixture() {
       const [show, setShow] = useState(true);
       const [browserOpen, setBrowserOpen] = useState(false);
+      const [documentGeneration, setDocumentGeneration] = useState(0);
+      const [url, setUrl] = useState("https://example.com/design");
+      const [address, setAddress] = useState(url);
       useEffect(() => onOpenResourcePanelOverlay(({mode}) => { if(mode==='browser') setBrowserOpen(true); }), []);
       useEffect(() => onCloseResourcePanelOverlay((mode) => { if(!mode||mode==='browser') setBrowserOpen(false); }), []);
       useBrowserViewLifecycle({currentThreadId:null,harnessSessionThreadId:null,mainView:'design',
         rightPanelCollapsed:true,isAgentFocusActive:false,overlayModule:browserOpen?'browser':null,onRequestBrowserPanel:()=>{}});
       return <><button id="toggle-mode" onClick={() => setShow(!show)}>切换模式</button>
-        {browserOpen && <BrowserPageConfirmationBar loading={false} url="https://example.com/design"/>}
+        {browserOpen && <>
+          <form onSubmit={event=>{event.preventDefault();setUrl(address);setDocumentGeneration(generation=>generation+1);}}>
+            <input aria-label="浏览器地址栏" value={address} onChange={event=>setAddress(event.target.value)}/>
+          </form>
+          <BrowserPageConfirmationBar loading={false} url={url} documentGeneration={documentGeneration}/>
+        </>}
         <div style={{height:'900px'}}>{show ? <DesignView/> : <div>其他模式</div>}</div></>;
     }
     createRoot(document.getElementById('root')).render(<Fixture/>);
@@ -70,7 +117,28 @@ const bundle = await build({
       name: "fixture-app-store",
       setup(builder) {
         builder.onLoad({ filter: /\/lib\/store\.ts$/ }, () => ({
-          contents: `const state={loadModels:async()=>{},loadProviders:async()=>{},designMarketCreateNonce:0,consumeDesignMarketPendingCreate:()=>null}; export function useAppStore(select){window.designStoreReads=(window.designStoreReads||0)+1;return select?select(state):state;} useAppStore.getState=()=>state;`,
+          contents: `
+            const state = {
+              threads: [], sideThreads: new Map(), currentThreadId: null,
+              threadDirectoryHasMore: false, threadDirectoryLoadingMore: false,
+              workerFocusView: null, workerFocusMessagesThreadId: null, workerFocusMessages: [],
+              pluginVersion: 0, rightModule: "work", designMarketCreateNonce: 0,
+              loadModels: async () => {}, loadProviders: async () => {}, loadMoreThreads: async () => {},
+              createThread: async () => { throw new Error("This fixture does not create threads"); },
+              selectThread: async (threadId) => { state.currentThreadId = threadId; },
+              setRightModule: (module) => { state.rightModule = module; },
+              consumeDesignMarketPendingCreate: () => null
+            };
+            export function useAppStore(select) {
+              window.designStoreReads = (window.designStoreReads || 0) + 1;
+              return select ? select(state) : state;
+            }
+            useAppStore.getState = () => state;
+            useAppStore.subscribe = () => () => {};
+            export const isThreadRetired = () => false, isThreadDeletionPending = () => false;
+            export const registerSideThreadSummary = () => {}, retireRendererThread = () => {};
+            export const selectThreadSummary = () => undefined;
+          `,
           loader: "js"
         }))
         builder.onLoad({ filter: /\/api\/leanstar-requirements\.ts$/ }, () => ({
@@ -96,8 +164,14 @@ const bundle = await build({
 const reactRuntime = await build({ stdin: { contents: `import * as React from 'react'; import {createRoot} from 'react-dom/client'; window.React=React; window.ReactDOM={createRoot};`, resolveDir: process.cwd() }, bundle: true, write: false, platform: "browser", format: "iife" })
 const vueRuntime = process.env.DESIGN_VUE_RUNTIME ? readFileSync(process.env.DESIGN_VUE_RUNTIME, "utf8") : null
 const uiStyles = process.env.DESIGN_UI_STYLES
+const designChrome = readFileSync(resolve("src/renderer/src/components/design/design-chrome.css"), "utf8")
 const previewWorker = await build({ entryPoints: ["src/renderer/src/lib/design-preview-worker.ts"], bundle: true, write: false, format: "esm", platform: "browser" })
 const server = createServer((_request, response) => {
+  if (_request.url === "/design-chrome.css") {
+    response.setHeader("Content-Type", "text/css")
+    response.end(designChrome)
+    return
+  }
   if (_request.url === "/design-preview-worker.ts") { response.setHeader("Content-Type", "text/javascript"); response.end(previewWorker.outputFiles[0].contents); return }
   if (uiStyles && _request.url === "/ui.css") {
     response.setHeader("Content-Type", "text/css")
@@ -121,7 +195,7 @@ const server = createServer((_request, response) => {
   response.end(
     _request.url === "/app.js"
       ? bundle.outputFiles[0].contents
-      : `${uiStyles ? '<link rel="stylesheet" href="/ui.css">' : ''}<div id="root"></div><script src="/app.js"></script>`
+      : `${uiStyles ? '<link rel="stylesheet" href="/ui.css">' : ''}<link rel="stylesheet" href="/design-chrome.css"><div id="root"></div><script src="/app.js"></script>`
   )
 })
 await new Promise<void>((resolveReady) => server.listen(0, "127.0.0.1", resolveReady))
@@ -140,6 +214,8 @@ let deliver: (change: DesignSessionChange) => void = () => undefined
 const subscriptions = new Set<string>()
 const browserValidatedEdits: string[] = []
 let rejectComposerFlush = false
+let interceptStart: ((request: DesignRunRequest) => Promise<DesignSessionSnapshot>) | undefined
+let briefConfirmationGate: Promise<void> | undefined
 const manager = new DesignRunManager(new DesignSessionStore(db), {
   validateDirectEdit: async (candidate) => { browserValidatedEdits.push(...candidate.targetIds) },
   execute: (_request, _id, emit) => {
@@ -176,7 +252,7 @@ try {
     if (message.type() === "error") console.log("BROWSER", message.text())
   })
   page.on("pageerror", (error) => { errors.push(error.message); console.log("PAGE ERROR", error.stack) })
-  await page.exposeFunction("designRpc", (method: string, ...args: unknown[]) => {
+  await page.exposeFunction("designRpc", async (method: string, ...args: unknown[]) => {
     const id = String(args[0])
     if (method === "list") return manager.list()
     if (method === "migrate") return manager.migrate(args[0] as never)
@@ -194,7 +270,15 @@ try {
       }
       return manager.patchUi(id, args[1] as never)
     }
-    if (method === "patch") return manager.patch(id, args[1] as never, args[2] as never)
+    if (method === "patch") {
+      const current = manager.get(id).state
+      const patch = (args[1] ?? {}) as Record<string, unknown>
+      const meta = args[2] as Record<string, unknown> | undefined
+      if (current.canvas || patch.canvas || patch.canvasRun || meta?.canvas || meta?.kind === "canvas") {
+        throw new Error("画布文档状态由画布服务维护")
+      }
+      return manager.patch(id, args[1] as never, args[2] as never)
+    }
     if (method === "inspectEditable") return manager.inspectEditable(id)
     if (method === "edit") return manager.edit(id, args[1] as never)
     if (method === "tweak") return manager.tweak(id, args[1] as never)
@@ -202,13 +286,85 @@ try {
       return manager.patchHistory(id, args[1] as "undo" | "redo", Number(args[2]))
     if (method === "previewVisible")
       return manager.previewVisible(id, String(args[1]), Number(args[2]))
-    if (method === "start") return manager.start(args[0] as never)
+    if (method === "setOutputMode") return manager.setOutputMode(id, args[1] as DesignOutputMode)
+    if (method === "saveBriefAnswer") return manager.saveBriefAnswer(args[0] as DesignBriefAnswer)
+    if (method === "confirmBrief") {
+      if (briefConfirmationGate) await briefConfirmationGate
+      const confirmation = args[0] as DesignBriefConfirmation
+      const current = manager.checkBriefConfirmation(confirmation)
+      return manager.start(
+        {
+          requestId: confirmation.requestId,
+          designSessionId: current.id,
+          kind: current.state.canvas ? "canvas" : "agent",
+          prompt: [current.state.originalPrompt, ...Object.values(current.state.answers)].join("\n")
+        },
+        false,
+        { confirmation }
+      )
+    }
+    if (method === "start") {
+      const request = args[0] as DesignRunRequest
+      if (interceptStart) return interceptStart(request)
+      if (!request.firstTurn || request.kind !== "questions") return manager.start(request)
+      const current = manager.get(request.designSessionId)
+      return manager.start(request, true, {
+        brief: {
+          id: request.requestId,
+          status: "pending",
+          revision: 0,
+          prompt: request.prompt,
+          userPrompt: request.cleanUserMsg ?? request.prompt,
+          canvasRevision: current.state.canvas?.revision,
+          files: current.state.attachedFiles ?? undefined
+        }
+      })
+    }
     if (method === "setWorkspace") return manager.setWorkspace(id, String(args[1]))
     if (method === "stop") return manager.stop(id)
     if (method === "retry") return manager.retry(id, String(args[1]))
     if (method === "markRead") return manager.markRead(id, Number(args[1]))
     if (method === "delete") return manager.remove(id)
     if (method === "create") return manager.create(args[0] as never)
+    if (method === "rename") return manager.rename(args[0] as Parameters<typeof manager.rename>[0])
+    if (method === "createImportedCanvas" || method === "createPixsoCanvas") {
+      const request = args[0] as Extract<CanvasDomImportCommit, { mode: "new" }>
+      const input = args[1] as CanvasDomSource
+      const source = method === "createPixsoCanvas" ? "pixso_zip" as const :
+        input.type === "url" || input.type === "current-browser" ? "url" as const : "html" as const
+      const original = input.type === "html-session" ? manager.get(input.sessionId) : undefined
+      const designSystemId = original?.state.selectedDesignSystemId ?? request.designSystemId ?? null
+      const id = `ds_canvas_${request.jobId}`
+      const canvas = { source, revision: 0 }
+      return manager.create({
+        id, workspacePath: original?.workspacePath ?? String(args[2]),
+        meta: { id, kind: "canvas", title: request.title ?? original?.meta.title ?? "网页导入画布回归", titleOverride: request.title, createdAt: Date.now(), updatedAt: Date.now(),
+          canvas, designSystemId: designSystemId ?? undefined },
+        state: { ...createDesignState(), canvas, selectedDesignSystemId: designSystemId }
+      }, false, { source, revision: 0, baseRevision: null, sha256: "fixture", cursor: 0, tip: 0, previewRevision: null })
+    }
+    if (method === "commitLocalHtml") {
+      const input = args[0] as { stageId: string; entryPath: string; workspacePath: string; designSystemId?: string; title?: string }
+      const id = `ds_${input.stageId}`
+      const html = input.entryPath === "index.html"
+        ? "<style>h1{color:rgb(12,34,56)}</style><h1>HTML 导入页面</h1>"
+        : `<div id="runtime-page"></div><div data-design-host-runtime="editor">HOST EDITOR</div>
+        <p data-design-node="author-id" data-design-bind="copy-title" data-design-preview-theme="violet">用户内容</p>
+        <script>
+          document.getElementById("runtime-page").textContent=${JSON.stringify(input.entryPath)};
+          const pageNode=document.createElement("span");
+          pageNode.dataset.designNode="author-script-id";
+          pageNode.textContent="用户动态内容";
+          document.body.append(pageNode);
+        </script>`
+      const snapshot = manager.create({
+        id, workspacePath: input.workspacePath,
+        meta: { id, title: input.title ?? input.entryPath, titleOverride: input.title, kind: "import_html", createdAt: 1, updatedAt: 1 },
+        state: { ...createDesignState(), html, generationState: "done", tweaksOn: true,
+          selectedDesignSystemId: input.designSystemId ?? null }
+      })
+      return { success: true, snapshot }
+    }
     throw new Error(`Unknown RPC ${method}`)
   })
   await page.exposeFunction("compileDesignJsx", (source: string) => transformSync(source, { loader: "jsx", jsx: "transform" }).code)
@@ -238,12 +394,28 @@ try {
     })
     const listeners = new Set<(event: unknown) => void>()
     const importListeners = new Set<(event: unknown) => void>()
-    const importFixture = { mode: "success", requests: [] as Array<{ requestId: string; source: string }>,
-      pending: null as null | ((value: unknown) => void), opened: false, hiddenCount: 0,
-      syncedContexts: [] as unknown[],
-      requirementSyncs: [] as unknown[],
-      finished: [] as Array<{ requestId: string; keep: boolean }> }
-    ;(window as unknown as { importFixture: typeof importFixture }).importFixture = importFixture
+    const domListeners = new Set<(event: { jobId: string; message: string }) => void>()
+    const domReady = (jobId: string) => ({
+      status: "ready", jobId, title: "网页画板", width: 900, height: 600,
+      preview: Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRMsAAAAASUVORK5CYII="), char => char.charCodeAt(0)),
+      diagnostics: [{ code: "fixture", severity: "warning", message: "图片无法加载" }],
+      previewKind: "screenshot",
+      summary: { editableTexts: 2, images: 1, vectors: 0, frames: 1, shapes: 1, layoutFallbacks: 0,
+        rasterizedNodes: 0, placeholders: 1, collapsedWrappers: 2, components: 1, instances: 2, variables: 3, variableBindings: 4 }
+    })
+    const canvasImport: CanvasImportFixture = {
+      mode: "success", navigation: [], interactions: [], picks: 0, stages: [], commits: [],
+      cancelled: [], progressListeners: 0, finishes: [], outcomes: [], receipts: new Map(),
+      progress: (jobId: string, message: string) => {
+        for (const listener of domListeners) listener({ jobId, message })
+      }
+    }
+    window.canvasImport = canvasImport
+    const importFixture: ImportFixture = {
+      mode: "success", requests: [], pending: null, opened: false, hiddenCount: 0,
+      syncedContexts: [], requirementSyncs: [], finished: []
+    }
+    window.importFixture = importFixture
     const templatePackage = { id: "fixture-template", name: "import.html", entryPath: "index.html", rootDir: "/workspace/template", html: "<h1>HTML 导入页面</h1>", files: ["index.html", "detail.html"], pages: ["index.html", "detail.html"], warnings: [], previewUrl: "about:blank", framework: "html", sourceKind: "html", importedAt: "2026-10-29", totalBytes: 25 }
     const templateFixture = { mode: "success", sources: [] as string[], pending: null as null | ((value: unknown) => void), templatePackage }
     ;(window as any).templateFixture = templateFixture
@@ -267,8 +439,12 @@ try {
         "open",
         "close",
         "patch",
+        "rename",
         "patchUi",
         "start",
+        "setOutputMode",
+        "saveBriefAnswer",
+        "confirmBrief",
         "stop",
         "retry",
         "delete",
@@ -288,8 +464,68 @@ try {
         disposeAllForRendererUnload: () => {}
       },
       design: {
-        controlImportInteractions: async () => ({ success: true }),
+        controlImportInteractions: async (action: string) => {
+          canvasImport.interactions.push(action)
+          return { recording: action === "start", count: 0 }
+        },
         sessions,
+        stageImportPackage: async ({ requestId }: { requestId: string }) => {
+          canvasImport.picks++
+          return { success: true, stageId: requestId, label: "fixture.zip", pages: ["index.html", "detail.html"],
+            defaultEntryPath: "index.html", defaultTitle: "fixture" }
+        },
+        cancelImportPackage: async () => ({ canceled: true }),
+        commitImportPackage: (input: unknown) => rpc("commitLocalHtml", input),
+        canvas: {
+          attach: async () => ({ status: "ready", attachmentId: "lease", editorEpoch: "epoch", revision: 0 }),
+          detach: async () => {},
+          flush: async () => {},
+          setViewport: async () => ({ applied: true }),
+          onStatus: () => () => {},
+          onJobProgress: () => () => {},
+          cancelJob: async () => {},
+          stagePixsoImport: async ({ requestId }: { requestId: string }) => ({
+            jobId: requestId, fileName: "测试 Pixso.zip", defaultTitle: "测试 Pixso",
+            pages: [{ id: "home", name: "首页" }, { id: "detail", name: "明细" }]
+          }),
+          commitPixsoImport: async (request: CanvasDomImportCommit) => request.mode === "new"
+            ? { status: "created", session: await rpc("createPixsoCanvas", request, { type: "local" }, captureWorkspace) }
+            : { status: "inserted", revision: request.baseRevision + 1 },
+          onDomImportProgress: (listener: (event: { jobId: string; message: string }) => void) => {
+            domListeners.add(listener)
+            canvasImport.progressListeners = domListeners.size
+            return () => { domListeners.delete(listener); canvasImport.progressListeners = domListeners.size }
+          },
+          stageDomImport: async (request: typeof canvasImport.stages[number]) => {
+            canvasImport.stages.push(request)
+            const { requestId } = request
+            if (canvasImport.mode === "login" && request.source.type === "current-browser" && !request.source.allowRestrictedPage)
+              return { status: "needs_user_action", error: "请先完成登录" }
+            if (canvasImport.mode === "waiting") {
+              canvasImport.progress(requestId, "正在抓取测试网页")
+              return new Promise(resolve => { canvasImport.finishes.push(() => resolve(domReady(requestId))) })
+            }
+            return domReady(requestId)
+          },
+          commitDomImport: async (request: CanvasDomImportCommit) => {
+            canvasImport.commits.push(request)
+            const receipt = canvasImport.receipts.get(request.commandId)
+            if (receipt) return receipt
+            const outcome = canvasImport.outcomes.shift()
+            if (outcome === "conflict" || outcome === "busy") return { status: outcome, revision: 3 }
+            const staged = canvasImport.stages.find(stage => stage.requestId === request.jobId)!
+            const result = request.mode === "new"
+              ? { status: "created", session: await rpc("createImportedCanvas", request, staged.source, staged.workspacePath) }
+              : { status: "inserted", revision: request.baseRevision + 1 }
+            canvasImport.receipts.set(request.commandId, result)
+            if (outcome === "lost")
+              throw new Error("Error invoking remote method 'design:canvas-commit-dom-import': Error: 提交响应中断")
+            return result
+          },
+          cancelDomImport: async ({ jobId }: { jobId: string }) => {
+            canvasImport.cancelled.push(jobId)
+          }
+        },
         listImportedTemplates: async () => [],
         importTemplate: async (source: string) => {
           templateFixture.sources.push(source)
@@ -338,11 +574,24 @@ try {
           importFixture.finished.push({ requestId, keep })
           return importFixture.mode !== "finish-fail"
         },
+        commitUrlImport: async (requestId: string, input: { mode: string; seed?: unknown; sessionId: string; attachment?: unknown }) => {
+          if (importFixture.mode === "finish-fail") throw new Error("页面还原任务已过期")
+          const snapshot = input.mode === "create" ? await rpc("create", input.seed)
+            : await rpc("patch", input.sessionId, {
+                attachedFiles: [
+                  ...((await rpc("open", input.sessionId) as DesignSessionSnapshot).state.attachedFiles ?? []),
+                  input.attachment
+                ]
+              })
+          importFixture.finished.push({ requestId, keep: true })
+          return snapshot
+        },
         onUrlImportProgress: (callback: (event: unknown) => void) => {
           importListeners.add(callback)
           return () => importListeners.delete(callback)
         },
-        openImportBrowser: async () => {
+        openImportBrowser: async (url: string) => {
+          canvasImport.navigation.push(url)
           importFixture.opened = true
           return importFixture.mode === "open-fail" ? { success: false, error: "打开失败测试" } : { success: true }
         },
@@ -365,12 +614,6 @@ try {
           html: "<h1>链接页面</h1>"
           }
         },
-        importPrototypeZip: async () => ({
-          success: true,
-          title: "原型导入",
-          html: "<h1>原型页面</h1>",
-          imageCount: 2
-        }),
         syncContextFiles: async (input: { workspacePath: string; designSessionId: string; kind: string; files: Array<{ filename: string; sourcePath?: string; content?: string }> }) => {
           if ((window as any).designSyncFailure) return { success: false, error: "模拟上下文同步失败" }
           if ((window as any).pauseDesignSync) await new Promise<void>((resolve) => { (window as any).releaseDesignSync = resolve })
@@ -421,10 +664,6 @@ try {
           }
         }),
         selectCode: async () => ({ canceled: false, filePaths: ["/workspace/import.html"] }),
-        selectPrototypeZip: async () => ({
-          canceled: false,
-          filePaths: ["/workspace/prototype.zip"]
-        }),
         select: async () => ({
           canceled: false,
           files: (window as unknown as { designAttachmentBatch?: Array<{ filePath: string; grant: string }> }).designAttachmentBatch ?? [
@@ -695,7 +934,493 @@ try {
     await applyAnnotation(drawIndex, "绘制已应用")
     console.log("PASS: nested capture supports text edit, moving, undo/redo, reload, comment and draw")
   }
-  if (process.env.DESIGN_SCREENSHOT_COMPOSER_ONLY === "1") {
+  const verifyPromptClarification = async () => {
+    const id = "ds_stream_questions"
+    manager.create({
+      id,
+      meta: { id, title: "逐题刷新", createdAt: 1, updatedAt: 1 },
+      state: {
+        ...createDesignState(),
+        selectedModelId: "custom:test",
+        selectedDesignSystemId: "neutral-modern"
+      },
+      workspacePath: "/workspace"
+    })
+    await page.evaluate((id) => localStorage.setItem("design_last_session", id), id)
+    await page.reload()
+
+    const chat = page.getByRole("region", { name: "设计对话", exact: true })
+    const canvas = page.getByRole("region", { name: "设计页面", exact: true })
+    const workspace = page.getByTestId("design-workspace")
+    const waiting = page.getByTestId("design-generation-waiting")
+    const input = chat.locator(".design-composer-box textarea")
+    const output = chat.getByRole("group", { name: "输出格式" })
+    const selectOutput = async (name: string) => {
+      await output.getByRole("button", { name, exact: true }).click()
+      await output.getByRole("button", { name, exact: true, pressed: true }).waitFor()
+    }
+    const confirm = chat.getByRole("button", { name: "确认并生成", exact: true })
+    const skip = chat.getByRole("button", { name: "跳过并生成", exact: true })
+    const answer = chat.getByPlaceholder("输入你的回答...", { exact: true })
+
+    await input.fill("创建销售看板")
+    await selectOutput("矢量图")
+    await selectOutput("HTML")
+    assert.equal(await input.inputValue(), "创建销售看板")
+    await chat.getByRole("button", { name: "▶ 发送", exact: true }).click()
+    await chat.getByText("正在补充问题，可以先填写已显示的问题", { exact: true }).waitFor()
+    assert.equal(await waiting.count(), 0, "questions remain visible without the waiting card")
+    assert.equal(await skip.isEnabled(), true)
+    assert.equal(await skip.evaluate((button) => getComputedStyle(button).cursor), "pointer")
+    assert.equal(await confirm.isDisabled(), true)
+
+    const questionEmit = emitters.at(-1)!
+    const questionFinish = completions.at(-1)!
+    assert.equal(requests.at(-1)?.kind, "questions")
+    const progress = page.getByTestId("design-live-output")
+    const responseStatus = progress.getByLabel("模型响应状态")
+    const questionCount = progress.getByLabel("问题生成进度")
+    await responseStatus.filter({ hasText: "等待模型响应" }).waitFor()
+    assert.equal(await questionCount.innerText(), "已生成 0 个问题")
+    questionEmit({
+      type: "model_activity",
+      activity: { scope: "questions", reasoning: "先确认看板的信息范围" }
+    })
+    await responseStatus.filter({ hasText: "已收到响应" }).waitFor()
+    await progress.getByLabel("模型思考内容").filter({ hasText: "先确认看板的信息范围" }).waitFor()
+
+    const nameQuestion = { id: "product_name", type: "text", label: "看板名称" }
+    const scopeQuestion = {
+      id: "scope",
+      type: "chips",
+      label: "主要指标",
+      options: ["收入", "客户"]
+    }
+    questionEmit({ type: "question", question: nameQuestion })
+    await chat.getByText("看板名称", { exact: true }).waitFor()
+    await questionCount.filter({ hasText: "已生成 1 个问题" }).waitFor()
+    await answer.fill("华东销售中心")
+    await selectOutput("矢量图")
+    await selectOutput("HTML")
+    assert.equal(manager.get(id).state.answers.product_name, "华东销售中心")
+
+    await page.reload()
+    await chat.getByText("看板名称", { exact: true }).waitFor()
+    assert.equal(await responseStatus.innerText(), "已收到响应")
+    assert.equal(await questionCount.innerText(), "已生成 1 个问题")
+    assert.equal(await canvas.count(), 0, "requirement questions stay in the conversation")
+    assert.equal(await answer.inputValue(), "华东销售中心")
+
+    questionEmit({ type: "question", question: scopeQuestion })
+    await questionCount.filter({ hasText: "已生成 2 个问题" }).waitFor()
+    await chat.getByRole("button", { name: "收入", exact: true }).click()
+    questionEmit({ type: "done", questions: [nameQuestion, scopeQuestion] })
+    questionFinish()
+
+    const gate = Promise.withResolvers<void>()
+    briefConfirmationGate = gate.promise
+    try {
+      await confirm.click()
+      await confirm.and(page.locator("button:disabled")).waitFor()
+      assert.equal(await skip.isDisabled(), true)
+      assert.equal(await confirm.evaluate((button) => getComputedStyle(button).cursor), "default")
+      assert.equal(await skip.evaluate((button) => getComputedStyle(button).cursor), "default")
+    } finally {
+      gate.resolve()
+      briefConfirmationGate = undefined
+    }
+
+    await canvas.getByTestId("design-generation-waiting").waitFor()
+    assert.equal(requests.at(-1)?.kind, "agent")
+    assert.match(requests.at(-1)!.prompt, /华东销售中心/)
+    assert.equal(await workspace.getAttribute("data-layout"), "split")
+    await waiting.getByRole("button", { name: "停止生成", exact: true }).click()
+    await waiting.waitFor({ state: "detached" })
+    assert.equal(await workspace.getAttribute("data-layout"), "conversation")
+    assert.equal(manager.get(id).activeRunId, null)
+    completions.at(-1)!()
+    console.log("PASS prompt clarification preserves answers across output switches and reload")
+  }
+  const verifyCanvasClarification = async () => {
+    const id = "ds_canvas_clarification"
+    const canvas = { source: "blank" as const, revision: 0 }
+    manager.create(
+      {
+        id,
+        meta: { id, title: "画布问卷回归", createdAt: 1, updatedAt: 1, kind: "canvas", canvas },
+        state: { ...createDesignState(), selectedModelId: "builtin:test", canvas },
+        workspacePath: "/workspace"
+      },
+      false,
+      { ...canvas, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null }
+    )
+    await page.evaluate((id) => localStorage.setItem("design_last_session", id), id)
+    await page.reload()
+    const chat = page.getByRole("region", { name: "设计对话" })
+    const host = page.getByTestId("design-canvas-host")
+    await host.waitFor()
+    const input = chat.locator(".design-composer-box textarea")
+    await input.fill("绘制运营看板")
+    await input.press("Enter")
+    await chat.getByRole("button", { name: "跳过并生成" }).waitFor()
+    assert.equal(requests.at(-1)?.kind, "questions")
+    const finishQuestions = completions.at(-1)!
+    emitters.at(-1)!({
+      type: "question",
+      question: { id: "scope", label: "看板范围", type: "text" }
+    })
+    await chat.getByText("看板范围", { exact: true }).waitFor()
+    assert.equal(
+      await page.getByRole("region", { name: "矢量画布" }).getByText("看板范围").count(),
+      0
+    )
+    await page.setViewportSize({ width: 680, height: 940 })
+    try {
+      await chat.getByText("看板范围", { exact: true }).waitFor()
+      await host.waitFor()
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 1000 })
+    }
+    await chat.getByPlaceholder("输入你的回答...").fill("日报")
+    await chat.getByRole("button", { name: "跳过并生成" }).click()
+    await chat.getByRole("button", { name: "■ 停止" }).waitFor()
+    assert.equal(requests.at(-1)?.kind, "canvas")
+    assert.match(requests.at(-1)!.prompt, /日报/)
+    finishQuestions()
+    manager.stop(id)
+    completions.at(-1)!()
+    console.log("PASS blank canvas questions stay in the conversation and skip starts Canvas")
+  }
+  const verifyCanvasLiveOutput = async () => {
+    const id = "ds_canvas_live_output"
+    const canvas = { source: "blank" as const, revision: 0 }
+    manager.create({
+      id, meta: { id, title: "画布实时输出", createdAt: 1, updatedAt: 1, kind: "canvas", canvas },
+      state: { ...createDesignState(), selectedModelId: "builtin:test", canvas }, workspacePath: "/workspace"
+    }, false, { ...canvas, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null })
+    await page.evaluate((id) => localStorage.setItem("design_last_session", id), id)
+    await page.reload()
+    const chat = page.getByRole("region", { name: "设计对话" })
+    await page.getByTestId("design-canvas-host").waitFor()
+    const input = chat.locator(".design-composer-box textarea")
+    await input.fill("直接生成运营看板")
+    await input.press("Enter")
+    const card = chat.getByTestId("design-live-output")
+    await card.getByText("等待模型继续输出", { exact: true }).waitFor()
+    assert.equal(requests.at(-1)?.kind, "canvas")
+    const emit = emitters.at(-1)!
+    emit({ type: "model_activity", activity: { scope: "draw", reasoning: "先安排画板结构" } })
+    await card.getByText("模型正在思考", { exact: true }).waitFor()
+    emit({ type: "token", token: "正在绘制概览" })
+    emit({ type: "model_activity", activity: { scope: "draw", canvasToolCallChunks: [
+      { index: 0, id: "draw-call", name: "canvas_batch_edit", argumentChars: 12 }
+    ] } })
+    await card.getByText("正在准备批量编辑", { exact: true }).waitFor()
+    await card.getByText(/已接收 12 个参数字符/).waitFor()
+    await card.getByLabel("模型实时输出").filter({ hasText: "正在绘制概览" }).waitFor()
+    emit({ type: "execution", event: {
+      kind: "tool_call", toolCallId: "draw-call", name: "canvas_batch_edit",
+      args: { operationCount: 2 }, status: "running", timestamp: Date.now()
+    } })
+    await card.getByText("正在执行工具 · 批量编辑画布", { exact: true }).waitFor()
+    await card.getByText(/2 项操作/).waitFor()
+    emit({ type: "execution", event: {
+      kind: "tool_result", toolCallId: "draw-call", name: "canvas_batch_edit", status: "success", timestamp: Date.now()
+    } })
+    await card.getByText("等待模型继续输出", { exact: true }).waitFor()
+    emit({ type: "model_activity", activity: { scope: "summary" } })
+    emit({ type: "token", token: "画布已完成" })
+    await card.getByLabel("模型实时输出").filter({ hasText: "画布已完成" }).waitFor()
+    emit({ type: "done", canvasSummary: "画布已完成", canvasOutcome: "completed" })
+    completions.at(-1)!()
+    await card.waitFor({ state: "detached" })
+    assert.equal(await chat.getByText("画布已完成", { exact: true }).count(), 1)
+    assert.equal(await chat.getByText("正在绘制概览", { exact: true }).count(), 0)
+    console.log("PASS canvas live reasoning, tool arguments, execution and final summary")
+  }
+  const verifyManagedComposer = async () => {
+    const canvasId = "ds_composer_canvas"
+    const htmlId = "ds_composer_html"
+    const canvas = { source: "blank" as const, revision: 0 }
+    manager.create({
+      id: canvasId, meta: { id: canvasId, title: "画布发送回归", createdAt: 1, updatedAt: 1, kind: "canvas", canvas },
+      state: { ...createDesignState(), selectedModelId: null, canvas },
+      workspacePath: "/workspace"
+    }, false, { source: "blank", revision: 0, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null })
+    manager.create({
+      id: htmlId, meta: { id: htmlId, title: "网页发送回归", createdAt: 1, updatedAt: 1 },
+      state: { ...createDesignState(), selectedModelId: "builtin:test", inputValue: "网页草稿" },
+      workspacePath: "/workspace"
+    })
+    const input = page.locator(".design-composer-box textarea")
+    const send = page.getByRole("button", { name: /^(AI 起稿|▶ 发送)$/ })
+    const back = page.getByTitle("返回历史记录")
+    const open = async (id: string) => {
+      const card = page.locator(`[data-design-session-id="${id}"]`)
+      await back.or(card).waitFor()
+      if (await back.isVisible()) await back.click()
+      await card.click()
+      await input.waitFor()
+    }
+    const waitForInput = (value: string) => page.waitForFunction(
+      (expected) => document.querySelector<HTMLTextAreaElement>(".design-composer-box textarea")?.value === expected,
+      value
+    )
+    const deliverChange = deliver
+    try {
+      await open(canvasId)
+      await page.waitForFunction(() => !document.querySelector('[title="选择模型"]'))
+      assert.equal(manager.get(canvasId).state.selectedModelId, "builtin:test")
+      assert.equal(await page.getByText(/保存设计失败/).count(), 0, "opening a vector canvas session must not trigger session-patch errors")
+      const prompt = "直接生成报表"
+      await input.fill(prompt)
+      interceptStart = async () => { throw new Error("模拟启动被拒绝") }
+      await send.click()
+      await page.getByText(/模拟启动被拒绝/).waitFor()
+      assert.equal(await input.inputValue(), prompt)
+      assert.equal(manager.get(canvasId).state.messages.length, 0)
+
+      const eventFirst = Promise.withResolvers<DesignSessionSnapshot>()
+      interceptStart = async (request) => {
+        eventFirst.resolve(manager.start(request))
+        return eventFirstReply.promise
+      }
+      const eventFirstReply = Promise.withResolvers<DesignSessionSnapshot>()
+      await send.click()
+      const started = await eventFirst.promise
+      await waitForInput("")
+      assert.equal(started.state.messages.at(-2)?.content, prompt)
+      await open(htmlId)
+      await waitForInput("网页草稿")
+      eventFirstReply.resolve(started)
+      manager.stop(canvasId)
+      completions.at(-1)!()
+      assert.equal(await input.inputValue(), "网页草稿")
+      await open(canvasId)
+      assert.equal(await page.getByText(/保存设计失败/).count(), 0, "opening a vector canvas session must not trigger session-patch errors")
+
+      const before = requests.length
+      const dispatched = Promise.withResolvers<DesignRunRequest>()
+      const accept = Promise.withResolvers<void>()
+      let lateEvent: DesignSessionChange | undefined
+      interceptStart = async (request) => {
+        dispatched.resolve(request)
+        await accept.promise
+        deliver = (change) => {
+          if (change.id === canvasId && change.snapshot?.state.messages.some(({ id }) => id === request.requestId))
+            lateEvent = change
+          else deliverChange(change)
+        }
+        return manager.start(request)
+      }
+      await input.fill(prompt)
+      await send.click()
+      const request = await dispatched.promise
+      await send.click()
+      await input.fill("下一条草稿")
+      await input.fill(prompt)
+      accept.resolve()
+      await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
+      assert.equal(await input.inputValue(), prompt, "editing back to the same text is a new draft")
+      assert.equal(requests.length, before + 1, "a pending send blocks a duplicate")
+      assert.equal(manager.get(canvasId).state.messages.filter(({ id }) => id === request.requestId).length, 1)
+      assert.ok(lateEvent)
+      deliver = deliverChange
+      await page.evaluate((event) => (window as unknown as { deliver: (change: unknown) => void }).deliver(event), lateEvent)
+      assert.equal(await input.inputValue(), prompt, "late change event preserves the new draft")
+      await open(htmlId)
+      await waitForInput("网页草稿")
+      manager.stop(canvasId)
+      completions.at(-1)!()
+      assert.equal(await input.inputValue(), "网页草稿")
+
+      interceptStart = undefined
+      await send.click()
+      await waitForInput("")
+      assert.equal(manager.get(htmlId).state.messages.at(-2)?.content, "网页草稿")
+      manager.stop(htmlId)
+      completions.at(-1)!()
+      console.log("PASS: Canvas and HTML composer acceptance, rejection, duplicate send, late event, new draft and session switch")
+    } finally {
+      interceptStart = undefined
+      deliver = deliverChange
+    }
+  }
+  const verifyCanvasDomImport = async () => {
+    await page.evaluate(() => localStorage.setItem("design_last_session", "ds_browser"))
+    await page.reload()
+    const startNew = async () => {
+      await page.getByTitle("返回历史记录").click()
+      await page.getByRole("button", { name: "新建设计" }).first().click()
+    }
+    const chooseSystem = async () => {
+      await page.getByRole("button", { name: /^(选择|更换)设计系统$/ }).click()
+      await page.getByRole("dialog", { name: "选择设计系统" }).getByRole("button", { name: /财富管理/ }).click()
+      await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
+    }
+    const createButton = page.getByRole("button", { name: /从网页导入/ })
+    const insertButton = page.getByRole("button", { name: "插入网页画板", exact: true })
+    const bar = page.getByRole("region", { name: "选择当前网页的用途" })
+    const insertBar = page.getByRole("region", { name: "在内置浏览器中确认网页" })
+    const confirmCreate = page.getByRole("button", { name: "确认页面并创建画布", exact: true })
+    const confirmInsert = page.getByRole("button", { name: "确认页面并插入画板", exact: true })
+    const retry = page.getByRole("button", { name: "仍然导入当前页面", exact: true })
+    const snapshot = () => page.evaluate(() => {
+      const { stages, commits, cancelled, navigation, interactions, progressListeners, receipts, picks } = window.canvasImport
+      return { stages, commits, cancelled, navigation, interactions, progressListeners, receipts: receipts.size, picks }
+    })
+    const setMode = (value: string) => page.evaluate((mode) => { window.canvasImport.mode = mode }, value)
+    const outcomes = (values: CanvasImportFixture["outcomes"]) =>
+      page.evaluate((next) => { window.canvasImport.outcomes = next }, values)
+    const selectCanvas = () => bar.getByRole("button", { name: "导入为可编辑画板", exact: true }).click()
+
+    await startNew()
+    await chooseSystem()
+    await createButton.click()
+    await bar.getByRole("button", { name: "录制交互" }).click()
+    await bar.getByRole("button", { name: "结束录制" }).waitFor()
+    await selectCanvas()
+    assert.equal(await bar.getByRole("button", { name: "录制交互" }).count(), 0)
+    assert.equal(await bar.getByRole("button", { name: "修改链接" }).count(), 0)
+    assert.equal(await page.getByRole("dialog").count(), 0)
+    assert.deepEqual((await snapshot()).navigation, [])
+    await page.waitForFunction(() => window.canvasImport.interactions.includes("clear"))
+    await setMode("login")
+    await confirmCreate.click()
+    await retry.waitFor()
+    await page.getByRole("textbox", { name: "浏览器地址栏" }).press("Enter")
+    await retry.waitFor({ state: "detached" })
+    assert.equal((await snapshot()).commits.length, 0)
+
+    await setMode("waiting")
+    await confirmCreate.click()
+    await bar.getByText("正在抓取测试网页").waitFor()
+    await page.evaluate(() => window.canvasImport.progress("stale-job", "过期抓取进度"))
+    assert.equal(await bar.getByText("过期抓取进度").count(), 0)
+    await bar.getByRole("button", { name: "取消导入" }).click()
+    await bar.waitFor({ state: "detached" })
+    await page.evaluate(() => window.canvasImport.finishes.shift()!())
+    assert.equal((await snapshot()).commits.length, 0)
+
+    await setMode("login")
+    await createButton.click()
+    await selectCanvas()
+    await confirmCreate.click()
+    await retry.click()
+    await page.getByTestId("design-canvas-host").waitFor()
+    const createdId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+    assert.equal(manager.get(createdId).state.selectedDesignSystemId, "wealth")
+    assert.equal((await snapshot()).stages.at(-1)?.source.type, "current-browser")
+    await setMode("success")
+    await insertButton.click()
+    assert.equal(await insertBar.getByRole("group", { name: "导入目标" }).count(), 0)
+    assert.equal(await insertBar.getByRole("button", { name: "录制交互" }).count(), 0)
+    await outcomes(["conflict", "lost"])
+    await confirmInsert.click()
+    await page.getByRole("alert").filter({ hasText: /^提交响应中断$/ }).waitFor()
+    await insertBar.getByText(/2 个文字.*1 个主组件.*2 个实例.*3 个变量.*预览使用离线网页截图.*图片无法加载/).waitFor()
+    await page.getByRole("button", { name: "重试导入", exact: true }).click()
+    await page.getByText(/已插入画板.*1 个主组件.*2 个实例.*3 个变量/).waitFor()
+    const inserted = await snapshot()
+    const attempts = inserted.commits.slice(-3)
+    assert.deepEqual(attempts.map(request => request.mode === "insert" && request.baseRevision), [0, 3, 3])
+    assert.ok(attempts.every(request => request.mode === "insert" && request.sessionId === createdId &&
+      request.jobId === attempts[0].jobId && request.commandId === attempts[0].commandId))
+
+    await insertButton.click()
+    await setMode("waiting")
+    await confirmInsert.click()
+    await page.getByText("正在抓取测试网页").waitFor()
+    await startNew()
+    await confirmInsert.waitFor({ state: "detached" })
+    const beforeLate = await snapshot()
+    assert.equal(beforeLate.cancelled.at(-1), beforeLate.stages.at(-1)?.requestId)
+    await page.evaluate(() => window.canvasImport.finishes.shift()!())
+
+    await chooseSystem()
+    await setMode("success")
+    const localButton = page.getByRole("button", { name: /导入 HTML \/ ZIP/ })
+    await localButton.click()
+    const local = page.getByRole("dialog", { name: "确认导入 HTML / ZIP" })
+    assert.equal(await local.getByRole("radio", { name: "导入为 HTML" }).isChecked(), true)
+    await local.getByRole("radio", { name: "detail.html" }).check()
+    await local.getByRole("button", { name: "确认导入", exact: true }).click()
+    const previewFrame = page.frameLocator('iframe[title="Design Preview"]')
+    await previewFrame.locator("#runtime-page[data-design-preview-node]").waitFor()
+    await previewFrame.getByText("detail.html", { exact: true }).waitFor()
+    const htmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+    const original = manager.get(htmlId)
+    await page.getByRole("button", { name: "Share", exact: true }).waitFor()
+    await page.getByRole("button", { name: "转为矢量画布", exact: true }).click()
+    await page.getByTestId("design-canvas-host").waitFor()
+    const convertedId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+    assert.notEqual(convertedId, htmlId)
+    assert.equal(manager.get(convertedId).meta.title, original.meta.title)
+    assert.equal(manager.get(convertedId).workspacePath, original.workspacePath)
+    assert.equal(manager.get(htmlId).state.html, original.state.html)
+    assert.equal(await page.getByRole("button", { name: "Share", exact: true }).count(), 0)
+    const header = page.locator(".design-chrome-titlebar")
+    const toolbarActions = header.getByRole("button", { name: /^(插入本地图片|替换图片填充|插入网页画板|插入 Pixso 设计|插入 HTML \/ ZIP 画板)$/ })
+    for (const theme of ["codex-light", "codex-dark", "catppuccin-light", "ayu-dark"]) {
+      await page.evaluate((id) => Reflect.get(window, "applyDesignTheme")(id), theme)
+      const styles = await toolbarActions.evaluateAll((buttons) => buttons.map((button) => {
+        const style = getComputedStyle(button)
+        return [style.height, style.borderRadius, style.backgroundColor, style.color]
+      }))
+      assert.equal(styles.length, 5)
+      assert.ok(styles.every((style) => style[0] === "32px" && style[1] === "8px"))
+      assert.equal(new Set(styles.map((style) => style.slice(2).join("/"))).size, 1)
+    }
+    const viewport = page.viewportSize()!
+    await page.setViewportSize({ width: 560, height: viewport.height })
+    assert.ok(await header.evaluate((bar) => {
+      const buttons = [...bar.querySelectorAll("button")]
+      return new Set(buttons.map((button) => button.offsetTop)).size > 1 &&
+        buttons.every((button) => button.getBoundingClientRect().right <= bar.getBoundingClientRect().right)
+    }))
+    await page.setViewportSize(viewport)
+    const convertedSource = (await snapshot()).stages.at(-1)?.source
+    assert.equal(convertedSource?.type, "html-session")
+    assert.match(convertedSource?.renderedPreview?.html ?? "", /<div id="runtime-page">detail.html<\/div>/)
+    assert.match(convertedSource?.renderedPreview?.html ?? "",
+      /data-design-node="author-id" data-design-bind="copy-title" data-design-preview-theme="violet"/)
+    assert.match(convertedSource?.renderedPreview?.html ?? "", /data-design-node="author-script-id"/)
+    assert.doesNotMatch(convertedSource?.renderedPreview?.html ?? "", /HOST EDITOR|data-design-host-runtime|data-design-preview-node/)
+
+    await page.getByRole("button", { name: "插入 HTML / ZIP 画板", exact: true }).click()
+    const insertLocal = page.getByRole("dialog", { name: "插入 HTML / ZIP 画板" })
+    assert.equal(await insertLocal.getByRole("radio", { name: "转为矢量画布" }).count(), 0)
+    await insertLocal.getByRole("button", { name: "插入画板", exact: true }).click()
+    await page.getByText(/已插入画板/).waitFor()
+
+    await startNew()
+    await chooseSystem()
+    await localButton.click()
+    await local.getByRole("radio", { name: "转为矢量画布" }).check()
+    await local.getByRole("radio", { name: "detail.html" }).check()
+    await local.getByRole("button", { name: "确认导入", exact: true }).click()
+    await page.getByTestId("design-canvas-host").waitFor()
+    const localId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+    assert.equal(manager.get(localId).state.selectedDesignSystemId, "wealth")
+    const finished = await snapshot()
+    assert.equal(finished.picks, 3)
+    assert.deepEqual(finished.stages.at(-1)?.source, {
+      type: "staged-package", stageId: (finished.stages.at(-1)?.source as { stageId: string }).stageId,
+      entryPath: "detail.html"
+    })
+    assert.equal(finished.progressListeners, 0)
+    console.log("PASS direct browser, restricted retry, local import, Canvas insertion and HTML conversion")
+  }
+  if (process.env.DESIGN_CLARIFICATION_ONLY === "1") {
+    await verifyPromptClarification()
+    await verifyCanvasClarification()
+  } else if (process.env.DESIGN_CANVAS_DOM_IMPORT_ONLY === "1") {
+    await verifyCanvasDomImport()
+  } else if (process.env.DESIGN_MANAGED_COMPOSER_ONLY === "1") {
+    await verifyManagedComposer()
+  } else if (process.env.DESIGN_CANVAS_LIVE_ONLY === "1") {
+    await verifyCanvasLiveOutput()
+  } else if (process.env.DESIGN_SCREENSHOT_COMPOSER_ONLY === "1") {
     await verifyScreenshotComposer()
   } else if (process.env.DESIGN_CAPTURE_FRAME_ONLY === "1") {
     await verifyCapturedFrames()
@@ -739,7 +1464,7 @@ try {
   }
   const startActions = page.getByRole("group", { name: "设计开始方式", exact: true })
   assert.equal(await startActions.getByRole("button").count(), 4, "the template picker sits beside the three context actions")
-  for (const label of ["选择模板", "通过内置浏览器打开", "导入 HTML / ZIP", "关联代码"]) {
+  for (const label of ["选择模板", "从网页导入", "导入 HTML / ZIP", "关联代码"]) {
     assert.equal(await startActions.getByRole("button", { name: label, exact: false }).count(), 1)
   }
   assert.equal(await page.getByRole("button", { name: "上传截图", exact: true }).count(), 0,
@@ -749,7 +1474,7 @@ try {
   assert.equal(await attachmentMenu.getByRole("menuitem").count(), 1)
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "关联页面模板", exact: true }).count(), 0,
     "the welcome template shortcut has no duplicate entry in More")
-  await attachmentMenu.getByRole("menuitem", { name: "上传原型图压缩包", exact: true }).waitFor()
+  await attachmentMenu.getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true }).waitFor()
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "上传截图", exact: true }).count(), 0)
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "通过链接关联设计图", exact: true }).count(), 0)
   assert.equal(await page.getByText("legacy-design-reference.example.com", { exact: true }).count(), 0,
@@ -842,11 +1567,11 @@ try {
       throw error
     })
   await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
-  for (const label of ["通过内置浏览器打开", "导入 HTML / ZIP", "关联代码"]) {
+  for (const label of ["从网页导入", "导入 HTML / ZIP", "关联代码"]) {
     assert.equal(await page.getByRole("menuitem", { name: label, exact: true }).count(), 1,
       "context actions stay available after the welcome actions disappear")
   }
-  for (const label of ["通过内置浏览器打开", "导入 HTML / ZIP", "上传原型图压缩包"]) {
+  for (const label of ["从网页导入", "导入 HTML / ZIP", "导入 Pixso 到新画布"]) {
     assert.equal(await page.getByRole("menuitem", { name: label, exact: true }).getAttribute("aria-disabled"), "true",
       "imports cannot replace a design while it is generating")
   }
@@ -1355,10 +2080,9 @@ try {
   await page.getByRole("button", { name: "下一页模板" }).click()
   await page.getByRole("button", { name: "选择模板 5模板预览", exact: true }).click()
   await page.getByRole("button", { name: "上一页模板" }).click()
-  await page.getByRole("button", { name: "通过内置浏览器打开", exact: false }).click()
-  await page.getByPlaceholder("https://example.com/page").fill("invalid-url")
-  assert.equal(await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).isDisabled(), true)
-  await page.getByRole("button", { name: "×", exact: true }).click()
+  await page.getByRole("button", { name: "从网页导入", exact: false }).click()
+  await page.getByRole("textbox", { name: "浏览器地址栏" }).waitFor()
+  await page.getByRole("region", { name: "选择当前网页的用途" }).getByRole("button", { name: "取消", exact: true }).click()
   assert.equal(
     await page.getByText("模板：模板 5", { exact: false }).count(),
     1,
@@ -1466,56 +2190,42 @@ try {
   await page.getByText("模板切换测试结束", { exact: false }).waitFor()
   console.log("PASS editor template changes preserve workspace/requirements/design system and invalidate stale retries")
 
-  // Opening a URL requires a separate confirmation of the live browser page before capture.
+  // Opening the browser only presents confirmation. Capture requires the primary action.
   await page.getByTitle("返回历史记录").click()
   await page.getByRole("button", { name: "新建设计" }).first().click()
-  await page.getByRole("button", { name: "通过内置浏览器打开", exact: false }).click()
-  await page.getByPlaceholder("https://example.com/page").fill("https://example.com/private")
-  await page.evaluate(() => { (window as any).importFixture.mode = "waiting" })
   const beforeCancelledImport = manager.list().length
-  const requestCountBeforeOpen = await page.evaluate(() => (window as any).importFixture.requests.length)
-  await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
-  await page.getByRole("dialog", { name: "通过内置浏览器打开" }).waitFor({ state: "detached" })
-  assert.equal(await page.evaluate(() => (window as any).importFixture.requests.length), requestCountBeforeOpen,
-    "opening the browser must never start a background capture")
-  await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
+  const openReference = async () => {
+    await page.getByRole("button", { name: /从网页导入/ }).click()
+    await page.getByRole("button", { name: "添加为参考", exact: true }).click()
+  }
+  const confirmReference = page.getByRole("button", { name: "确认并添加参考", exact: true })
+  const region = page.getByRole("region", { name: "选择当前网页的用途" })
+  await openReference()
+  const requestCountBeforeOpen = await page.evaluate(() => window.importFixture.requests.length)
+  assert.equal(await page.getByRole("textbox", { name: "浏览器地址栏" }).count(), 1)
+  assert.equal(await page.getByRole("dialog").count(), 0)
+  assert.equal(requestCountBeforeOpen, 0)
+  await page.evaluate(() => { window.importFixture.mode = "waiting" })
+  await confirmReference.click()
   await page.getByText("等待测试页面渲染", { exact: true }).waitFor()
-  await page.getByRole("button", { name: "取消抓取", exact: true }).click()
-  await page.waitForFunction(() => !(window as any).importFixture.pending)
-  assert.equal(manager.list().length, beforeCancelledImport, "cancelled capture creates no design")
-  await page.getByRole("button", { name: "通过内置浏览器打开", exact: false }).click()
-  await page.getByPlaceholder("https://example.com/page").fill("https://example.com/private")
-  await page.evaluate(() => { (window as any).importFixture.mode = "finish-fail" })
-  await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
-  await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
+  await region.getByRole("button", { name: "取消导入", exact: true }).click()
+  await page.waitForFunction(() => !window.importFixture.pending)
+  assert.equal(manager.list().length, beforeCancelledImport)
+
+  await openReference()
+  await page.evaluate(() => { window.importFixture.mode = "finish-fail" })
+  await confirmReference.click()
   await page.getByRole("alert").filter({ hasText: "页面还原任务已过期" }).waitFor()
-  assert.equal(manager.list().length, beforeCancelledImport, "failed persistence creates no empty design")
-  await page.getByRole("region", { name: "基于此页面编辑" }).getByRole("button", { name: "取消", exact: true }).click()
-  // Editing the URL while the browser is open hides its native view using the modal marker.
-  await page.getByRole("button", { name: "通过内置浏览器打开", exact: false }).click()
-  await page.getByPlaceholder("https://example.com/page").fill("https://example.com/private")
-  await page.evaluate(() => { (window as any).importFixture.mode = "open-fail" })
-  await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
-  await page.getByRole("alert").filter({ hasText: "打开失败测试" }).waitFor()
-  assert.equal(await page.getByRole("button", { name: "添加为页面参考", exact: true }).isEnabled(), true,
-    "the user can correct navigation in the browser after an initial open error")
-  const hiddenBeforeEdit = await page.evaluate(() => (window as any).importFixture.hiddenCount)
-  await page.getByRole("button", { name: "修改链接", exact: true }).click()
-  await page.waitForFunction((previous) => (window as any).importFixture.hiddenCount > previous, hiddenBeforeEdit)
-  assert.equal(await page.getByRole("dialog", { name: "通过内置浏览器打开" }).getAttribute("data-cmb-modal-dialog"), "true")
-  await page.getByRole("button", { name: "×", exact: true }).click()
-  await page.getByRole("button", { name: "通过内置浏览器打开", exact: false }).click()
-  await page.getByPlaceholder("https://example.com/page").fill("https://example.com/private")
-  await page.evaluate(() => { (window as any).importFixture.mode = "login" })
-  await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
-  await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
+  assert.equal(manager.list().length, beforeCancelledImport)
+  await page.waitForFunction(() => window.importFixture.finished.some(item => !item.keep))
+
+  await page.evaluate(() => { window.importFixture.mode = "login" })
+  await confirmReference.click()
   await page.getByRole("alert").filter({ hasText: "请先完成登录" }).waitFor()
-  assert.equal(await page.getByRole("dialog", { name: "通过内置浏览器打开" }).count(), 0)
-  assert.equal(await page.evaluate(() => (window as any).importFixture.opened), true)
   const runsBeforeCapture = requests.length
-  await page.getByRole("button", { name: "仍然添加为页面参考", exact: true }).click()
+  await page.getByRole("button", { name: "仍然导入当前页面", exact: true }).click()
   await page.getByText("页面参考", { exact: true }).waitFor()
-  await page.evaluate(() => { (window as any).importFixture.mode = "success" })
+  await page.evaluate(() => { window.importFixture.mode = "success" })
   const referenceId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   const referenceState = manager.get(referenceId).state
   assert.equal(referenceState.messages.length, 0, "capture does not send or fabricate a conversation turn")
@@ -1528,17 +2238,16 @@ try {
   assert.equal(await page.getByRole("button", { name: /更换设计风格/ }).count(), 1,
     "capturing a reference does not lock the design style")
   assert.equal(await page.locator('iframe[title="Design Preview"]').count(), 0)
-  assert.equal(await page.evaluate(() => (window as any).importFixture.requests.at(-1).source), "current-browser")
-  assert.equal(await page.evaluate(() => (window as any).importFixture.requests.every((request: any) => request.source === "current-browser")), true)
+  assert.equal(await page.evaluate(() => window.importFixture.requests.at(-1).source), "current-browser")
+  assert.equal(await page.evaluate(() => window.importFixture.requests.every(request => request.source === "current-browser")), true)
   assert.equal(await page.getByRole("button", { name: "添加为页面参考", exact: true }).count(), 0,
     "successful capture closes the browser confirmation surface")
   console.log("PASS URL import progress, cancellation and login/current-page recovery")
 
   await page.locator("textarea").first().fill("直接生成，参考此页面制作我的产品介绍")
-  await page.getByRole("button", { name: "通过内置浏览器打开", exact: false }).click()
-  await page.getByPlaceholder("https://example.com/page").fill("https://example.com/another")
-  await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
+  await page.getByRole("button", { name: "从网页导入", exact: false }).click()
   await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
+  await confirmReference.click()
   await page.waitForFunction(() => document.querySelectorAll(".design-composer-box")[0]?.textContent?.includes("2/3 个文件"))
   assert.equal(await page.locator("textarea").first().inputValue(), "直接生成，参考此页面制作我的产品介绍",
     "adding another reference preserves typed requirements")
@@ -1568,10 +2277,9 @@ try {
   const existingDesign = manager.get(referenceId).state
   await page.locator("textarea").first().fill("已有设计中的未发送需求")
   await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
-  await page.getByRole("menuitem", { name: "通过内置浏览器打开", exact: false }).click()
-  await page.getByPlaceholder("https://example.com/page").fill("https://example.com/design")
-  await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
+  await page.getByRole("menuitem", { name: "从网页导入", exact: false }).click()
   await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
+  await confirmReference.click()
   await page.locator(".design-composer-box").getByText("页面参考", { exact: true }).waitFor()
   const afterReference = manager.get(referenceId).state
   assert.equal(afterReference.html, existingDesign.html, "adding a reference preserves the existing design")
@@ -1589,8 +2297,8 @@ try {
   completions.at(-1)!()
   await page.getByText("参考附件发送测试结束", { exact: false }).waitFor()
   assert.equal(await page.evaluate(() => {
-    const fixture = (window as any).importFixture
-    const successfulIds = fixture.finished.filter((item: any) => item.keep).map((item: any) => item.requestId)
+    const fixture = window.importFixture
+    const successfulIds = fixture.finished.filter(item => item.keep).map(item => item.requestId)
     return successfulIds.length === new Set(successfulIds).size
   }), true, "each capture is finalized only once with keep=true")
   console.log("PASS captured links remain removable persistent references until explicit send, without replacing an existing design")
@@ -1604,29 +2312,25 @@ try {
   const sessionsBeforeEditingPage = manager.list().length
   for (const [mode, error] of [["save-fail", "磁盘写入失败"], ["finish-fail", "页面还原任务已过期"]]) {
     await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
-    await page.getByRole("menuitem", { name: "通过内置浏览器打开", exact: true }).click()
-    await page.getByPlaceholder("https://example.com/page").fill("https://example.com/design")
-    await page.evaluate(value => { (window as any).importFixture.mode = value }, mode)
-    await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
-    await page.getByRole("button", { name: "基于此页面编辑", exact: true }).click()
+    await page.getByRole("menuitem", { name: "从网页导入", exact: true }).click()
+    await page.evaluate(value => { window.importFixture.mode = value }, mode)
+    await page.getByRole("button", { name: "确认页面并编辑", exact: true }).click()
     await page.getByRole("alert").filter({ hasText: error }).waitFor()
     assert.equal(manager.list().length, sessionsBeforeEditingPage, "failed editing imports create no empty sessions")
     assert.equal(manager.get(referenceId).state.html, designBeforeEditingPage.state.html)
     assert.equal(await page.locator("textarea").first().inputValue(), initialWebpageDraft,
       "a failed webpage import preserves the unsent draft")
-    await page.getByRole("region", { name: "基于此页面编辑" }).getByRole("button", { name: "取消", exact: true }).click()
+    await page.getByRole("region", { name: "选择当前网页的用途" }).getByRole("button", { name: "取消", exact: true }).click()
   }
-  await page.evaluate(() => { (window as any).importFixture.mode = "login" })
+  await page.evaluate(() => { window.importFixture.mode = "login" })
   await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
-  await page.getByRole("menuitem", { name: "通过内置浏览器打开", exact: true }).click()
-  await page.getByPlaceholder("https://example.com/page").fill("https://example.com/design")
-  await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
-  await page.getByRole("button", { name: "基于此页面编辑", exact: true }).click()
+  await page.getByRole("menuitem", { name: "从网页导入", exact: true }).click()
+  await page.getByRole("button", { name: "确认页面并编辑", exact: true }).click()
   await page.getByRole("alert").filter({ hasText: "请先完成登录" }).waitFor()
   await page.locator("textarea").first().fill(latestWebpageDraft)
-  await page.getByRole("button", { name: "仍然基于此页面编辑", exact: true }).click()
+  await page.getByRole("button", { name: "仍然导入当前页面", exact: true }).click()
   await page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "链接页面", exact: true }).waitFor()
-  await page.evaluate(() => { (window as any).importFixture.mode = "success" })
+  await page.evaluate(() => { window.importFixture.mode = "success" })
   const editingPageId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   assert.notEqual(editingPageId, referenceId, "editing a webpage creates a separate design")
   const editingPage = manager.get(editingPageId)
@@ -1679,10 +2383,9 @@ try {
   const composer = page.locator(".design-composer-box")
   await page.getByRole("button", { name: "上传文件", exact: true }).click()
   await composer.getByText("requirement.md", { exact: true }).waitFor()
-  await openComposerAction("通过内置浏览器打开")
-  await page.getByPlaceholder("https://example.com/page").fill("https://example.com/reference")
-  await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
+  await openComposerAction("从网页导入")
   await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
+  await confirmReference.click()
   await composer.getByText("页面参考", { exact: true }).waitFor()
   await openComposerAction("关联代码")
   await page.getByRole("button", { name: "＋ 粘贴代码", exact: true }).click()
@@ -1730,12 +2433,10 @@ try {
   }
   const completeDraft = structuredClone(manager.get(editingPageId).state)
   const runsBeforeDraftImport = requests.length
-  await openComposerAction("通过内置浏览器打开")
-  await page.getByPlaceholder("https://example.com/page").fill("https://example.com/edit-next")
-  await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
-  await page.getByRole("button", { name: "基于此页面编辑", exact: true }).click()
+  await openComposerAction("从网页导入")
+  await page.getByRole("button", { name: "确认页面并编辑", exact: true }).click()
   await page.waitForFunction(sourceId => localStorage.getItem("design_last_session") !== sourceId, editingPageId)
-  await page.getByText("网页已打开，可直接描述要修改的地方", { exact: true }).waitFor()
+  await page.getByText(/网页已还原为 HTML.*转为矢量画布/).waitFor()
   const completeDraftId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   assert.notEqual(completeDraftId, editingPageId)
   const draftKeys = ["inputValue", "attachedFiles", "attachedImage", "codeContext", "selectedSkill", "selectedModelId"] as const
@@ -1765,8 +2466,8 @@ try {
   assert.match(completeDraftRequest.currentHtml!, /链接页面/)
   assert.match(completeDraftRequest.prompt, /requirement\.md/)
   assert.match(completeDraftRequest.prompt, /untitled-1\.ts/)
-  const syncedDraft = await page.evaluate(id => (window as any).importFixture.syncedContexts.filter((item: any) => item.designSessionId === id), completeDraftId)
-  assert.equal(syncedDraft.find((item: any) => item.kind === "attachments").files.length, 2)
+  const syncedDraft = await page.evaluate(id => window.importFixture.syncedContexts.filter(item => item.designSessionId === id), completeDraftId)
+  assert.equal(syncedDraft.find(item => item.kind === "attachments")?.files.length, 2)
   assert.equal(syncedDraft.find((item: any) => item.kind === "code").files[0].content, completeDraft.codeContext![0].content)
   for (const key of draftKeys)
     assert.deepEqual(manager.get(editingPageId).state[key], completeDraft[key], "sending the new draft leaves the source draft intact")
@@ -1816,17 +2517,15 @@ try {
   )
   const openRequirementWebpage = async () => {
     await page.locator("textarea").first().waitFor()
-    if (await page.getByRole("button", { name: "通过内置浏览器打开", exact: false }).count()) {
-      await page.getByRole("button", { name: "通过内置浏览器打开", exact: false }).click()
+    if (await page.getByRole("button", { name: "从网页导入", exact: false }).count()) {
+      await page.getByRole("button", { name: "从网页导入", exact: false }).click()
     } else {
       await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
       await page.getByRole("menu").waitFor()
-      const action = page.getByRole("menuitem", { name: "通过内置浏览器打开", exact: true })
+      const action = page.getByRole("menuitem", { name: "从网页导入", exact: true })
       assert.equal(await action.count(), 1, `webpage entry is missing: ${await page.locator("body").innerText()}`)
       await action.click()
     }
-    await page.getByPlaceholder("https://example.com/page").fill("https://example.com/requirement")
-    await page.getByRole("button", { name: "在内置浏览器中打开", exact: true }).click()
   }
   for (const requirement of requirementCases) {
     await page.locator("#toggle-mode").click()
@@ -1843,6 +2542,7 @@ try {
     if (requirement.source === "local") {
       await openRequirementWebpage()
       await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
+      await confirmReference.click()
       await composer.getByText("页面参考", { exact: true }).waitFor()
       assert.equal(await page.evaluate(() => localStorage.getItem("design_last_session")), sourceId)
       await page.getByText(requirement.requirementName!, { exact: true }).waitFor()
@@ -1850,7 +2550,7 @@ try {
     await page.locator("textarea").first().fill(requirement.prompt)
     const runsBeforeRequirementImport = requests.length
     await openRequirementWebpage()
-    await page.getByRole("button", { name: "基于此页面编辑", exact: true }).click()
+    await page.getByRole("button", { name: "确认页面并编辑", exact: true }).click()
     await page.waitForFunction(id => localStorage.getItem("design_last_session") !== id, sourceId)
     await page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "链接页面", exact: true }).waitFor()
     await page.getByText(requirement.requirementName!, { exact: true }).waitFor()
@@ -1894,38 +2594,57 @@ try {
   console.log("PASS local and space requirements survive webpage adoption/reload, keep the original design, sync the new artifact and return to the correct requirement")
 
   if (process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
-  for (const entry of [
-    { button: "导入 HTML", heading: "HTML 导入页面", kind: "import_html" },
-    { button: "原型压缩包", heading: "原型页面", kind: "prototype_zip" }
-  ]) {
-    await page.getByTitle("返回历史记录").click()
-    await page.getByRole("button", { name: "新建设计" }).first().click()
-    await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
-    await page.getByRole("dialog", { name: "选择设计系统", exact: true }).getByRole("button", { name: /财富管理/ }).click()
-    await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
-    await page.getByRole("button", { name: entry.button, exact: false }).click()
-    await page.frameLocator('iframe[title="Design Preview"]').getByText(entry.heading, { exact: true }).waitFor()
-    const id = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
-    await page.waitForFunction(async (sessionId) => {
-      const snapshot = await (
-        window as unknown as { designRpc: (...args: unknown[]) => Promise<any> }
-      ).designRpc("open", sessionId)
-      return Boolean(snapshot.state.artifactPath)
-    }, id)
-    assert.equal(manager.get(id).meta.kind, entry.kind)
-    assert.equal(manager.get(id).state.tweaksOn, true)
-    assert.equal(manager.get(id).state.selectedDesignSystemId, "wealth")
-    if (entry.kind === "import_html") {
-      assert.equal(
-        await page
-          .frameLocator("iframe")
-          .locator("h1")
-          .evaluate((element) => getComputedStyle(element).color),
-        "rgb(12, 34, 56)",
-        "local CSS survives imports"
-      )
-    }
-  }
+  await page.getByTitle("返回历史记录").click()
+  await page.getByRole("button", { name: "新建设计" }).first().click()
+  await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
+  await page.getByRole("dialog", { name: "选择设计系统", exact: true }).getByRole("button", { name: /财富管理/ }).click()
+  await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
+  await page.getByRole("button", { name: /导入 HTML/ }).click()
+  const htmlImport = page.getByRole("dialog", { name: "确认导入 HTML / ZIP" })
+  assert.equal(await htmlImport.getByRole("textbox", { name: "设计稿名称" }).inputValue(), "fixture")
+  await htmlImport.getByRole("button", { name: "确认导入", exact: true }).click()
+  const htmlHeading = page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "HTML 导入页面" })
+  await htmlHeading.waitFor()
+  const originalHtmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+  const originalHtml = manager.get(originalHtmlId)
+  assert.equal(originalHtml.meta.kind, "import_html")
+  await page.getByRole("button", { name: "重命名设计稿：fixture" }).click()
+  const renameInput = page.getByRole("textbox", { name: "设计稿名称" })
+  await renameInput.fill("本地页面稿")
+  await renameInput.press("Enter")
+  await page.getByRole("button", { name: "重命名设计稿：本地页面稿" }).waitFor()
+  assert.equal(manager.get(originalHtmlId).meta.titleOverride, "本地页面稿")
+  assert.equal(originalHtml.state.tweaksOn, true)
+  assert.equal(originalHtml.state.selectedDesignSystemId, "wealth")
+  assert.equal(await htmlHeading.evaluate(element => getComputedStyle(element).color), "rgb(12, 34, 56)")
+
+  await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
+  await page.getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true }).click()
+  await page.getByRole("dialog", { name: "导入 Pixso 到新画布" }).getByRole("button", { name: "创建画布" }).click()
+  await page.getByTestId("design-canvas-host").waitFor()
+  const pixsoFromHtmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+  assert.notEqual(pixsoFromHtmlId, originalHtmlId)
+  assert.equal(manager.get(pixsoFromHtmlId).state.canvas?.source, "pixso_zip")
+  assert.equal(manager.get(pixsoFromHtmlId).state.selectedDesignSystemId, "wealth")
+  assert.equal(manager.get(originalHtmlId).state.html, originalHtml.state.html)
+  await page.getByTitle("返回历史记录").click()
+  await page.getByRole("button", { name: "新建设计" }).first().click()
+  await page.getByRole("button", { name: "原型压缩包", exact: false }).click()
+  const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
+  await pixso.getByText("2 个页面", { exact: true }).waitFor()
+  await pixso.getByRole("textbox", { name: "设计稿名称" }).fill("Pixso 导入稿")
+  await pixso.getByRole("button", { name: "创建画布", exact: true }).click()
+  await page.getByTestId("design-canvas-host").waitFor()
+  const pixsoId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+  assert.equal(manager.get(pixsoId).state.canvas?.source, "pixso_zip")
+  assert.equal(manager.get(pixsoId).meta.kind, "canvas")
+  assert.equal(manager.get(pixsoId).meta.title, "Pixso 导入稿")
+  await page.getByRole("button", { name: "插入 Pixso 设计", exact: true }).click()
+  const insertPixso = page.getByRole("dialog", { name: "插入 Pixso 设计" })
+  assert.equal(await insertPixso.getByRole("button", { name: "确认插入" }).isEnabled(), false)
+  await insertPixso.getByRole("radio", { name: "明细" }).check()
+  await insertPixso.getByRole("button", { name: "确认插入" }).click()
+  await insertPixso.waitFor({ state: "hidden" })
   await page.getByTitle("返回历史记录").click()
   await page.getByRole("button", { name: "新建设计" }).first().click()
   await page.getByRole("button", { name: "返回设计历史", exact: true }).click()
@@ -2301,67 +3020,7 @@ try {
   assert.equal(manager.get("ds_resume_draft").state.draftPreview, null)
   console.log("PASS: stopped/error drafts resume after reload and repeated failures through Continue and follow-ups, retaining completed content and latest progress")
 
-  manager.create({
-    id: "ds_stream_questions",
-    meta: { id: "ds_stream_questions", title: "逐题刷新", createdAt: 1, updatedAt: 1 },
-    state: { ...createDesignState(), selectedModelId: "custom:test", selectedDesignSystemId: "neutral-modern" },
-    workspacePath: "/workspace"
-  })
-  await page.evaluate(() => localStorage.setItem("design_last_session", "ds_stream_questions"))
-  await page.reload()
-  await page.locator("textarea").first().waitFor()
-  manager.start({ requestId: "stream-questions", designSessionId: "ds_stream_questions", kind: "questions", prompt: "创建销售看板" })
-  await page.getByText("正在生成问题...", { exact: true }).waitFor()
-  assert.equal(await waiting.count(), 0, "questions remain visible without the waiting card")
-  const questionEmit = emitters.at(-1)!
-  const questionFinish = completions.at(-1)!
-  const questionProgress = page.getByTestId("design-live-output")
-  await questionProgress.getByLabel("模型响应状态").filter({ hasText: "等待模型响应" }).waitFor()
-  assert.equal(await questionProgress.getByLabel("问题生成进度").innerText(), "已生成 0 个问题")
-  questionEmit({ type: "model_activity", activity: { scope: "questions", reasoning: "先确认看板的信息范围" } })
-  await questionProgress.getByLabel("模型响应状态").filter({ hasText: "已收到响应" }).waitFor()
-  await questionProgress.getByLabel("模型思考内容").filter({ hasText: "先确认看板的信息范围" }).waitFor()
-  const nameQuestion = { id: "product_name", type: "text", label: "看板名称" }
-  const scopeQuestion = { id: "scope", type: "chips", label: "主要指标", options: ["收入", "客户"] }
-  questionEmit({ type: "question", question: nameQuestion })
-  await page.getByText("看板名称", { exact: true }).waitFor()
-  await questionProgress.getByLabel("问题生成进度").filter({ hasText: "已生成 1 个问题" }).waitFor()
-  await page.getByPlaceholder("输入你的回答...", { exact: true }).fill("华东销售中心")
-  assert.equal(await page.getByRole("button", { name: "继续 →", exact: true }).isDisabled(), true)
-  await page.waitForFunction(async () => {
-    const snapshot = await (window as unknown as { designRpc: (method: string, id: string) => Promise<{ state: { answers: Record<string, string> } }> }).designRpc("open", "ds_stream_questions")
-    return snapshot.state.answers.product_name === "华东销售中心"
-  })
-  // Reopening mid-stream must restore editable questions and their saved answers.
-  await page.reload()
-  await page.getByText("看板名称", { exact: true }).waitFor()
-  assert.equal(await questionProgress.getByLabel("模型响应状态").innerText(), "已收到响应")
-  assert.equal(await questionProgress.getByLabel("问题生成进度").innerText(), "已生成 1 个问题")
-  assert.equal(await canvas.count(), 0, "requirement questions stay in the wide conversation")
-  assert.equal(await page.getByPlaceholder("输入你的回答...", { exact: true }).inputValue(), "华东销售中心")
-  questionEmit({ type: "question", question: scopeQuestion })
-  await questionProgress.getByLabel("问题生成进度").filter({ hasText: "已生成 2 个问题" }).waitFor()
-  await page.getByRole("button", { name: "收入", exact: true }).click()
-  questionEmit({ type: "done", questions: [nameQuestion, scopeQuestion] })
-  questionFinish()
-  await page.waitForFunction(() => {
-    const button = [...document.querySelectorAll("button")].find((el) => el.textContent?.includes("继续 →"))
-    return button && !button.disabled
-  })
-  assert.equal(await page.getByPlaceholder("输入你的回答...", { exact: true }).inputValue(), "华东销售中心")
-  await page.getByRole("button", { name: "继续 →", exact: true }).click()
-  await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
-  assert.equal(requests.at(-1)!.kind, "agent")
-  assert.match(requests.at(-1)!.prompt, /华东销售中心/)
-  await waiting.waitFor()
-  await canvas.getByTestId("design-generation-waiting").waitFor()
-  assert.equal(await workspace.getAttribute("data-layout"), "split", "submitting answers opens the generation pane")
-  await waiting.getByRole("button", { name: "停止生成", exact: true }).click()
-  await waiting.waitFor({ state: "detached" })
-  assert.equal(await workspace.getAttribute("data-layout"), "conversation", "stopping before any preview returns to the conversation")
-  assert.equal(manager.get("ds_stream_questions").activeRunId, null)
-  completions.at(-1)!()
-  console.log("PASS: questions appear before completion, accept answers while streaming, and preserve them across refresh and submission")
+        await verifyPromptClarification()
 
   await verifyCapturedFrames()
   assert.deepEqual(errors, [])
@@ -2427,6 +3086,12 @@ try {
   await page.getByRole("button", { name: "返回设计历史", exact: true }).click()
   await waitForOrder(["ds_order_a", "ds_order_b"])
   console.log("PASS: parallel output and terminal events keep gallery order stable; explicit follow-ups move once and survive reload")
+  }
+  if (process.env.DESIGN_PARALLEL_ORDER_ONLY !== "1" && process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
+    await verifyManagedComposer()
+    await verifyCanvasLiveOutput()
+    await verifyCanvasDomImport()
+      await verifyCanvasClarification()
   }
   }
   assert.deepEqual(errors, [])

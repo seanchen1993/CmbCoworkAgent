@@ -107,7 +107,7 @@ function projectChatSearchSegments(
       ? { text: raw, truncated: false }
       : projectChatSearchFragment(plan.role, visible, {
         trackSource: source.sourceLength > MAX_STREAMING_MARKDOWN_RENDER_CHARS,
-        sideUserContent: plan.sideUserContent
+        sideUserContent: plan.sideUserContent, controls: plan.attachmentControls
       })
     const { text, truncated, sourceSpans } = projection
     plan.truncated ||= truncated

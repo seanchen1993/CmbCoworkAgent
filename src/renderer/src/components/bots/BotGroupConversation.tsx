@@ -1,6 +1,17 @@
+import { useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
+import { botPreflightFiles, botSubmissionParts } from "@/lib/bot-editor-layout"
+import { attachmentV2WriteEnabled, fairTextEnabled } from "@/lib/attachment-write-rollout"
+import { FileJobChip } from "@/components/chat/FileJobChip"
+import { browserFileBudgetError, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
+import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
+import { presentDraftDelivery, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
+import { toast } from "sonner"
+import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
-import { AttachmentImagePreview } from "@/components/chat/AttachmentImagePreview"
+import { DraftAttachmentCard } from "@/components/chat/AttachmentCard"
+import { type DraftFigureReader } from "@/components/chat/AttachmentImagePreview"
 import { BotGroupMentionInput, type BotGroupInputControl } from "./BotGroupMentionInput"
 import {
   displayedGroupMentions,
@@ -21,7 +32,7 @@ import { botGroupQuestionHistory, botGroupQuestionReplies } from "@/lib/bot-ques
 import { botGroupActiveTasks } from "@/lib/bot-group-question"
 import { useGroupQuestions, type BotGroupPendingQuestion } from "./use-group-questions"
 import { BotMentionLabel } from "./BotMentionLabel"
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
 import { useBotMessageEntrances } from "@/lib/use-bot-message-entrances"
 import { BotMessageEntrance } from "./BotMessageEntrance"
 import {
@@ -49,6 +60,7 @@ import {
 } from "@/components/chat/chat-presentation-context"
 import type {
   BotClient,
+  BotAttachmentRecipient,
   BotDefinition,
   BotGroup,
   BotGroupMessage,
@@ -74,10 +86,10 @@ import {
   readGroupHistoryRefresh
 } from "@/lib/bot-group-history"
 import {
-  MAX_ATTACHMENT_FILE_BYTES,
+  attachmentSourceBudgetError,
   MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_TOTAL_CHARS,
-  type DraftAttachmentImage,
+
   type FileAttachment
 } from "../../../../shared/file-attachment"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
@@ -163,8 +175,12 @@ export function BotGroupConversation({
     }
   }, [])
   const draftKey = groupDraftKey(client.hostId, group.id)
-  useEffect(() => useBotGroupDrafts.getState().restore(draftKey), [draftKey])
+
   const inputRef = useRef<BotGroupInputControl>(null)
+  const presentedDelivery = useRef<BotAttachmentRecipient[]>(undefined)
+  const onDeliveryPresented = useCallback((recipients: BotAttachmentRecipient[] | undefined) => {
+    presentedDelivery.current = recipients
+  }, [])
   const editDraft = (patch: {
     text?: string
     mentions?: BotGroupMention[]
@@ -182,11 +198,12 @@ export function BotGroupConversation({
   }, [exchange])
   const [older, setOlder] = useState(true)
   const refreshRef = useRef<() => void>(() => {})
-  const members = bots.filter((bot) => group.memberIds.includes(bot.id))
+  const retryingDeliveries = useRef(new Set<string>())
+  const members = useMemo(() => bots.filter(bot => group.memberIds.includes(bot.id)), [bots, group.memberIds])
   const attachmentBotId = members.find(bot => !bot.archived && !bot.deleting)?.id
-  const readAttachmentImages = useCallback(async (file: FileAttachment) => {
+  const readAttachmentImages = useCallback<DraftFigureReader>(async (file, query) => {
     if (!attachmentBotId || !file.botInputId) return []
-    return await client.readAttachmentImages?.(attachmentBotId, file.botInputId, group.id) ?? []
+    return await client.previewFigures?.({ kind: "draft", botId: attachmentBotId, groupId: group.id, inputId: file.botInputId }, query) ?? []
   }, [attachmentBotId, client, group.id])
   const filePreviewThreadId = `group-files-${group.id}`
   const [fileWorkspace, setFileWorkspace] = useState<{
@@ -218,6 +235,62 @@ export function BotGroupConversation({
     }),
     [filePreviewThreadId, fileWorkspace, client, group.id]
   )
+  const jobScope = useMemo(() => client.hostId === "local" && attachmentBotId
+    ? { kind: "bot" as const, botId: attachmentBotId, groupId: group.id,
+      ...(fairTextEnabled("bot-group") ? { fairText: true as const } : {}) } : null,
+  [client.hostId, attachmentBotId, group.id])
+  const jobs = useComposerFileJobs({
+    scope: jobScope,
+    context: () => ({ userTextChars: useBotGroupDrafts.getState().drafts[draftKey]?.text.length ?? 0 }),
+    deferRecovery: true,
+    holds: ticket => holdsFileJob(useBotGroupDrafts.getState().drafts[draftKey]?.attachments ?? [], ticket),
+    key: "bot-group:" + draftKey,
+    budget: () => {
+      const files = useBotGroupDrafts.getState().drafts[draftKey]?.attachments ?? []
+      return { ...draftFigureBudget(files, true), jobIds: files.flatMap(file => fileJobId(file) ?? []),
+        count: files.length, bytes: files.reduce((sum, f) => sum + f.size, 0),
+        chars: files.reduce((sum, f) => sum + f.content.length, 0),
+        images: files.reduce((sum, f) => sum + attachmentVisualCount(f), 0),
+        imageBytes: files.reduce((sum, f) => sum + (f.previewImageBytes?.reduce<number>((n, size) => n + (size ?? 0), 0) ?? 0), 0) }
+    },
+    retract: (id, attempt) => {
+      const current = useBotGroupDrafts.getState().drafts[draftKey]
+      if (current) editDraft({ attachments: current.attachments.filter(file =>
+        !matchesDraftJob(file, id, attempt)) })
+    },
+    publish: (_file, insert) => {
+      const current = useBotGroupDrafts.getState().drafts[draftKey]
+      if (!current || current.sending) throw new Error("群聊草稿已变更，请重新选择附件")
+      editDraft({ attachments: insert(current.attachments) })
+      const error = useBotGroupDrafts.getState().drafts[draftKey]?.storageError
+      if (error) {
+        editDraft({ attachments: current.attachments })
+        throw new Error(error)
+      }
+    }
+  })
+  useEffect(() => {
+    useBotGroupDrafts.getState().restore(draftKey)
+    void jobs.controller.recoverHandoffs()
+  }, [draftKey, jobScope, jobs.controller])
+  const addJobs = async (inputs: ComposerFileInput[]) => {
+    if (!inputs.length || useBotGroupDrafts.getState().drafts[draftKey]?.sending) return
+    try {
+      if (!useBotGroupDrafts.getState().drafts[draftKey]) editDraft({ attachments: [] })
+      setError(null)
+      await jobs.add(inputs, undefined, ids => inputRef.current?.insertAttachments?.(ids))
+    } catch (cause) { setError(botErrorMessage(cause, "添加群附件失败")) }
+  }
+  const pickJobs = async (replacement?: string) => {
+    if (!jobScope) return
+    try {
+      const picked = await window.api.file.select(jobScope)
+      if (picked.error) throw new Error(picked.error)
+      const inputs = picked.files.map(file => ({ kind: "selected" as const, ...file }))
+      if (replacement && inputs.length) await jobs.reselect(replacement, inputs[0])
+      else await addJobs(inputs)
+    } catch (cause) { setError(botErrorMessage(cause, "选择群附件失败")) }
+  }
   const [attaching, setAttaching] = useState(false)
   const attachmentLock = useRef(false)
   const attachmentGeneration = useRef(0)
@@ -230,6 +303,11 @@ export function BotGroupConversation({
     }
   }, [client, group.id])
   const attach = async (dropped?: File[]) => {
+    if (jobScope) {
+      if (dropped) await addJobs(dropped.map(file => ({ kind: "file", file })))
+      else await pickJobs()
+      return
+    }
     if (attachmentLock.current || useBotGroupDrafts.getState().drafts[draftKey]?.sending) return
     const member = members.find((bot) => !bot.archived && !bot.deleting)
     if (!member) {
@@ -242,7 +320,7 @@ export function BotGroupConversation({
       0, MAX_ATTACHMENT_TOTAL_CHARS - currentDraft.attachments.reduce((sum, file) => sum + file.content.length, 0)
     )
     if (count < 1) {
-      setError("一次最多添加 3 个附件。")
+      setError(`附件超过客户端处理上限（${MAX_ATTACHMENT_PICKER_FILES} 个）。`)
       return
     }
     const generation = attachmentGeneration.current
@@ -253,20 +331,18 @@ export function BotGroupConversation({
     setAttaching(true)
     setError(null)
     try {
-      if (
-        dropped &&
-        (dropped.length > count || dropped.some((file) => file.size > MAX_ATTACHMENT_FILE_BYTES))
-      )
-        throw new Error(`一次最多再添加 ${count} 个附件，单个拖入文件不能超过 5 MiB。`)
+      if (dropped && dropped.length > count) throw new Error(`一次最多再添加 ${count} 个附件。`)
+      const budgetError = dropped && browserFileBudgetError(dropped,
+        currentDraft.attachments.reduce((total, file) => total + file.size, 0))
+      if (budgetError) throw new Error(budgetError)
       const added = dropped
         ? await client.attachFileBytes(
             member.id,
-            await Promise.all(
-              dropped.map(async (file) => ({
-                fileName: file.name,
-                bytes: await file.arrayBuffer()
-              }))
-            ),
+            await (async () => {
+              const payload: Array<{ fileName: string; bytes: ArrayBuffer }> = []
+              for (const file of dropped) payload.push({ fileName: file.name, bytes: await file.arrayBuffer() })
+              return payload
+            })(),
             chars,
             group.id
           )
@@ -274,6 +350,8 @@ export function BotGroupConversation({
       if (!current()) return
       const latest = useBotGroupDrafts.getState().drafts[draftKey]
       if (!latest) return
+      const totalError = attachmentSourceBudgetError([...latest.attachments, ...added])
+      if (totalError) throw new Error(totalError)
       editDraft({ attachments: [...latest.attachments, ...added] })
     } catch (cause) {
       if (current()) setError(botErrorMessage(cause, "添加群附件失败，请重试"))
@@ -320,7 +398,7 @@ export function BotGroupConversation({
               const loaded = new Set(previous.messages.map((item) => item.id))
               return mergeGroupHistory(previous, [
                 ...result.page,
-                ...result.questions.filter((item) => loaded.has(item.id))
+                ...result.updates.filter((item) => loaded.has(item.id))
               ])
             })
             setError(null)
@@ -447,13 +525,16 @@ export function BotGroupConversation({
       (!input.trim() && !draft.attachments.length) ||
       (!retrying && !targets.length) ||
       draft.sending ||
-      attachmentLock.current
+      attachmentLock.current || jobs.hasUnresolved()
     )
       return
     cancelSearchReveal()
     scrollAfterOrdinal.current = messages.at(-1)?.ordinal ?? 0
     if (anchorRef.current) returnToLatest()
-    await sendGroupDraft(client, group)
+    const shownAtSubmit = presentedDelivery.current
+    const name = (id: string) => members.find(bot => bot.id === id)?.name ?? id
+    await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients, name),
+      recipients => presentDraftDelivery(shownAtSubmit, recipients, toast.warning, name))
     if (!mounted.current) return
     if (useBotGroupDrafts.getState().drafts[draftKey]?.error) scrollAfterOrdinal.current = null
     refreshRef.current()
@@ -669,7 +750,7 @@ export function BotGroupConversation({
                     const questionHistory = item.question && botGroupQuestionHistory(item.question)
                     const displayText = item.authorBotId
                       ? splitBotInlineReasoning(item.text).body
-                      : cleanUserAttachmentContentForDisplay(item.text)
+                      : item.attachmentLayoutVersion === 2 ? item.text : cleanUserAttachmentContentForDisplay(item.text)
                     const author = item.authorBotId
                       ? bots.find((bot) => bot.id === item.authorBotId)
                       : null
@@ -797,17 +878,37 @@ export function BotGroupConversation({
                                       “
                                       {
                                         splitBotInlineReasoning(
-                                          cleanUserAttachmentContentForDisplay(item.replyTo.text)
+                                          item.replyTo.attachmentLayoutVersion === 2 ? item.replyTo.text : cleanUserAttachmentContentForDisplay(item.replyTo.text)
                                         ).body
                                       }
                                       ”
                                     </span>
                                   </button>
                                 )}
-                                {item.hasInputImages && client.readGroupMessageImages && (
+                                {item.attachmentDeliveries?.map(delivery =>
+                                  <div key={delivery.botId} className="text-xs text-muted-foreground">
+                                    {bots.find(bot => bot.id === delivery.botId)?.name ?? delivery.botId} · {describeDelivery(delivery.scope)} · {
+                                      { pending: "待派发", running: "执行中", succeeded: "已确认", failed: "明确失败", unknown: "结果待核对" }[delivery.status]}
+                                    {delivery.attempt > 1 && ` · 第 ${delivery.attempt} 次尝试`}
+                                    {delivery.status === "failed" && members.some(member => member.id === delivery.botId &&
+                                      !member.archived && !member.deleting) && <button type="button" className="ml-2 underline"
+                                      onClick={async () => {
+                                        const key = JSON.stringify([group.id, item.id, delivery.botId, delivery.attempt])
+                                        if (retryingDeliveries.current.has(key)) return
+                                        retryingDeliveries.current.add(key)
+                                        try {
+                                          await client.retryGroupAttachment(group.id, item.id, delivery.botId, delivery.attempt)
+                                          refreshRef.current()
+                                        } catch (cause) { setError(botErrorMessage(cause)) }
+                                        finally { retryingDeliveries.current.delete(key) }
+                                      }}>重试此收件人</button>}
+                                  </div>)}
+                                {(item.hasInputImages || Boolean(item.inputFileNames?.length || item.attachmentDeliveries?.length)) && client.previewFigures && (
                                   <MessageImageGallery
+                                    names={item.inputFileNames} infoPositions={item.inputFileInfoPositions}
                                     sourceKey={JSON.stringify([client.hostId, group.id, item.id])}
-                                    read={() => client.readGroupMessageImages!(group.id, item.id)}
+                                    readDocument={client.previewDocument && (query => client.previewDocument!({ kind: "group-message", groupId: group.id, messageId: item.id }, query))}
+                                    read={query => client.previewFigures!({ kind: "group-message", groupId: group.id, messageId: item.id }, query)}
                                   />
                                 )}
                                 <GroupMessageMarkdown
@@ -959,11 +1060,16 @@ export function BotGroupConversation({
               </div>
             )}
             <GroupComposer
+              onDeliveryPresented={onDeliveryPresented}
+              client={client}
               draftKey={draftKey}
               group={group}
               members={members}
               busy={busy}
               attaching={attaching}
+              jobs={jobs}
+              onReselect={id => void pickJobs(id)}
+              onPasteInputs={jobScope ? addJobs : undefined}
               inputRef={inputRef}
               editDraft={editDraft}
               attach={attach}
@@ -1024,6 +1130,16 @@ const GroupMessageMarkdown = memo(function GroupMessageMarkdown({
       }
     }
   }, [message.text, message.mentions, text, bots, onOpenBot])
+  if (message.attachmentLayoutVersion === 2 && /<\/?attachment\b/i.test(text)) {
+    const children: React.ReactNode[] = []
+    let cursor = 0
+    for (const mention of mentionsContext?.mentions ?? []) {
+      children.push(text.slice(cursor, mention.start))
+      children.push(<span key={mention.start}>{mentionsContext!.renderLabel(mention)}</span>)
+      cursor = mention.end
+    }
+    return <div className="whitespace-pre-wrap break-words">{children}{text.slice(cursor)}</div>
+  }
   return (
     <BotInlineMentionsContext.Provider value={mentionsContext}>
       <ChatFileWorkspaceContext.Provider value={workspace}>
@@ -1041,12 +1157,24 @@ const GroupMessageMarkdown = memo(function GroupMessageMarkdown({
 
 // Keep keystroke updates local: subscribing the timeline to drafts also rerenders
 // every visible message and forces the virtual list to measure its layout.
+function useGroupDeliveryCheck(client: BotClient, requestKey: string, recipientError: string | null) {
+  return useCallback((allowTextOnly: boolean) => {
+    if (recipientError) return Promise.reject(new Error(recipientError))
+    return client.preflightAttachments({ ...JSON.parse(requestKey).request, allowTextOnly, displayOnly: true })
+  }, [client, requestKey, recipientError])
+}
+
 function GroupComposer({
+  onDeliveryPresented,
+  client,
   draftKey,
   group,
   members,
   busy,
   attaching,
+  jobs,
+  onReselect,
+  onPasteInputs,
   inputRef,
   editDraft,
   attach,
@@ -1055,20 +1183,26 @@ function GroupComposer({
   jumpToReply,
   hasQuestions
 }: {
+  client: BotClient
   draftKey: string
   group: BotGroup
   members: BotDefinition[]
   busy: boolean
   attaching: boolean
+  jobs: ReturnType<typeof useComposerFileJobs>
+  onReselect: (id: string) => void
+  onPasteInputs?: (inputs: ComposerFileInput[]) => void
   inputRef: RefObject<BotGroupInputControl | null>
   editDraft: (patch: Parameters<ReturnType<typeof useBotGroupDrafts.getState>["edit"]>[1]) => void
   attach: (files?: File[]) => Promise<void>
-  readAttachmentImages: (file: FileAttachment) => Promise<DraftAttachmentImage[]>
+  readAttachmentImages: DraftFigureReader
   send: (event: React.FormEvent) => Promise<void>
   jumpToReply: (reply: { id: string; ordinal: number }) => Promise<void>
   hasQuestions: boolean
+  onDeliveryPresented: (recipients: BotAttachmentRecipient[] | undefined) => void
 }) {
   const draft = useBotGroupDrafts((state) => state.drafts[draftKey] ?? EMPTY_GROUP_DRAFT)
+  useDraftDocumentLifetime(draftKey, draft.attachments)
   const input = draft.text
   const [expandedInput, setExpandedInput] = useState(false)
   const mentioned = groupMessageRecipients(draft.mentions, group.memberIds, {
@@ -1077,6 +1211,18 @@ function GroupComposer({
   })
   const retrying = hasUnchangedGroupRequest(draft)
   const targets = mentioned.ids
+  const catalogPolicy = useSyncExternalStore(subscribeModelCatalog, readAttachmentModelPolicy, readAttachmentModelPolicy)
+  const memberPolicy = JSON.stringify(members.filter(bot => targets.includes(bot.id)).map(bot =>
+    [bot.id, bot.modelRef, bot.archived, bot.deleting]))
+  const leading = draft.text.length - draft.text.trimStart().length
+  const recipientError = mentioned.error
+  const parts = attachmentV2WriteEnabled("bot-group")
+    ? botSubmissionParts(draftKey, draft.text, draft.attachments) : undefined
+  const requestKey = JSON.stringify({ memberPolicy, catalogPolicy, request: {
+    groupId: group.id, userText: draft.text.trim(),
+    inputIds: botPreflightFiles(draft.attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
+    targetBotIds: targets, mentions: draft.mentions.map(m => ({ ...m, start: m.start - leading, end: m.end - leading })) } })
+  const check = useGroupDeliveryCheck(client, requestKey, recipientError)
   return (
     <form
       className="bot-group-composer"
@@ -1141,32 +1287,28 @@ function GroupComposer({
           </button>
         </div>
       )}
-      {draft.attachments.length > 0 && (
-        <div className="flex flex-wrap gap-2 pb-2">
-          {draft.attachments.map((file) => (
-            <span
-              key={botAttachmentIdentity(file)}
-              className="inline-flex max-w-full items-center gap-2 rounded-xl bg-muted px-3 py-1.5 text-xs"
-            >
-              <AttachmentImagePreview attachment={file} read={readAttachmentImages} />
-              <span className="truncate">{file.filename}</span>
-              <button
-                type="button"
-                className="bot-icon-button"
-                aria-label={`移除附件 ${file.filename}`}
-                disabled={attaching || draft.sending}
-                onClick={() =>
-                  editDraft({
-                    attachments: draft.attachments.filter(item => botAttachmentIdentity(item) !== botAttachmentIdentity(file))
-                  })
-                }
-              >
-                <X size={13} />
-              </button>
-            </span>
-          ))}
-        </div>
+      {(draft.attachments.length > 0 || jobs.blocked) && (
+        <ul
+          className="flex max-h-64 flex-wrap items-start gap-2 overflow-y-auto p-0.5 pb-2"
+          aria-label="群附件"
+          onClick={event => {
+            if (event.target === event.currentTarget) inputRef.current?.focus()
+          }}
+        >
+          {orderedComposerFileRows(draft.attachments, jobs.rows).map(row => {
+            if ("job" in row) return <FileJobChip key={row.job.id} job={row.job} controller={jobs} onReselect={onReselect} />
+            const file = row.file
+            return <DraftAttachmentCard key={botAttachmentIdentity(file)}
+              file={file} read={readAttachmentImages} disabled={attaching || draft.sending}
+              onRemove={() => {
+                  if (file.attachmentId && inputRef.current?.removeAttachment?.(file.attachmentId)) return
+                  editDraft({ attachments: draft.attachments.filter(item => botAttachmentIdentity(item) !== botAttachmentIdentity(file)) })
+                }} />
+          })}
+        </ul>
       )}
+      {!retrying && draft.attachments.some(file => file.fairText || file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
+        name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       <div
         className="bot-group-composer-fields"
         data-expanded={expandedInput || draft.attachments.length > 0}
@@ -1182,7 +1324,13 @@ function GroupComposer({
         >
           {attaching ? <Loader2 size={18} className="animate-spin" /> : <Plus size={20} />}
         </button>
-        <BotGroupMentionInput
+        <BotGroupMentionInput key={draftKey} layoutKey={draftKey} attachments={draft.attachments}
+          pendingAttachmentIds={jobs.rows.filter(row => row.state !== "ready").map(row => row.id)}
+          updateAttachments={attachments => editDraft({ attachments })}
+          pendingRemoved={id => { const row = jobs.controller.snapshot().find(item => item.id === id)
+            if (row) jobs.remove(id)
+            return row?.filename }}
+          pendingRestored={(id, name) => jobs.controller.restoreUnready(id, name)}
           text={input}
           mentions={draft.mentions}
           members={members}
@@ -1198,6 +1346,7 @@ function GroupComposer({
             return true
           }}
           onPasteFiles={(files) => void attach(files)}
+          onPasteInputs={onPasteInputs}
         />
         {(input.trim().length > 0 || draft.attachments.length > 0 || draft.sending) && (
           <button
@@ -1205,7 +1354,7 @@ function GroupComposer({
             className="bot-group-send"
             disabled={
               draft.sending ||
-              attaching ||
+              attaching || jobs.blocked ||
               (!input.trim() && !draft.attachments.length) ||
               (!retrying && !targets.length)
             }

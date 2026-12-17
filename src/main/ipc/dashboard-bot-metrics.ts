@@ -7,7 +7,7 @@ import {
   type BotOverviewData
 } from "../../shared/bots/telemetry"
 
-type RecordValue = Record<string, any>
+type RecordValue = Record<string, unknown>
 const record = (v: unknown): RecordValue =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as RecordValue) : {}
 const label = (v: unknown): string => {
@@ -61,7 +61,7 @@ function botMetricsScope(filters: Record<string, unknown>[]) {
 
 function completeAggregations(raw: unknown) {
   const root = record(raw)
-  if (root.timed_out || (record(root._shards).failed ?? 0) > 0)
+  if (root.timed_out || Number(record(root._shards).failed ?? 0) > 0)
     throw new Error("Bot 统计查询未完整完成，请重试")
   const aggs = record(root.aggregations)
   if (!Object.keys(aggs).length) throw new Error("Bot 统计返回数据不完整")
@@ -179,6 +179,27 @@ function validateCursor(cursor: string | undefined): void {
   if (cursor !== undefined && !isSapId(cursor)) throw new Error("活跃用户分页游标无效")
 }
 
+/** An awards candidate may only have bound a group or assigned work in this period. */
+export function awardBotAggregation(filters: Record<string, unknown>[]) {
+  return {
+    query: botMetricsScope([
+      activeOwner,
+      ...filters,
+      {
+        bool: {
+          should: [event(BOT_EVENTS.started), groupBindingEvent, event(BOT_EVENTS.workCreated)],
+          minimum_should_match: 1
+        }
+      }
+    ]),
+    aggs: {
+      chat: { filter: { bool: { filter: [event(BOT_EVENTS.started), runKind("chat")] } } },
+      bindings: { filter: groupBindingEvent },
+      works: metric(BOT_EVENTS.workCreated)
+    }
+  }
+}
+
 /** Load a page of start-event accounts with counts and latest activity fields. */
 export function buildBotActiveUsersQuery(filters: Record<string, unknown>[], cursor?: string) {
   validateCursor(cursor)
@@ -222,12 +243,18 @@ export function parseBotActiveUsers(raw: unknown, cursor?: string): BotActiveUse
     if (!isSapId(sapId) || !advances(sapId, previous)) throw new Error("活跃用户列表返回顺序无效")
     previous = sapId
     const started = bucket.doc_count
-    if (!Number.isSafeInteger(started) || started <= 0) throw new Error("活跃用户处理轮次无效")
+    if (typeof started !== "number" || !Number.isSafeInteger(started) || started <= 0)
+      throw new Error("活跃用户处理轮次无效")
     const chatRuns = record(bucket.chat_runs).doc_count
-    if (!Number.isSafeInteger(chatRuns) || chatRuns < 0 || chatRuns > started)
+    if (
+      typeof chatRuns !== "number" ||
+      !Number.isSafeInteger(chatRuns) ||
+      chatRuns < 0 ||
+      chatRuns > started
+    )
       throw new Error("活跃用户对话处理轮次无效")
     const activeBots = record(bucket.bots).value
-    if (!Number.isSafeInteger(activeBots) || activeBots < 0)
+    if (typeof activeBots !== "number" || !Number.isSafeInteger(activeBots) || activeBots < 0)
       throw new Error("活跃用户 Bot 数无效")
     const hits = record(record(bucket.latest_user).hits).hits
     const latest = record(Array.isArray(hits) ? hits[0] : undefined)
@@ -302,10 +329,18 @@ export function addBotActiveUserActivityCounts(
     items: page.items.map((item) => {
       const bucket = record(buckets[item.sapId])
       const zhaohuGroupBindings = record(bucket.group_bindings).doc_count
-      if (!Number.isSafeInteger(zhaohuGroupBindings) || zhaohuGroupBindings < 0)
+      if (
+        typeof zhaohuGroupBindings !== "number" ||
+        !Number.isSafeInteger(zhaohuGroupBindings) ||
+        zhaohuGroupBindings < 0
+      )
         throw new Error("招乎群聊绑定数无效")
       const assignedWorks = record(bucket.assigned_works).doc_count
-      if (!Number.isSafeInteger(assignedWorks) || assignedWorks < 0)
+      if (
+        typeof assignedWorks !== "number" ||
+        !Number.isSafeInteger(assignedWorks) ||
+        assignedWorks < 0
+      )
         throw new Error("交办任务数无效")
       return { ...item, zhaohuGroupBindings, assignedWorks }
     })

@@ -45,6 +45,34 @@ function fixture() {
 }
 
 describe("design view reconnect", () => {
+  it("keeps durable canvas metadata separate from the lightweight viewport patch", async () => {
+    const h = fixture()
+    const canvas = { revision: 2, previewRevision: 1, source: "fig" as const }
+    await h.client.initialize([])
+    h.client.ingest({
+      ...snapshot(1, "矢量画布"),
+      meta: { ...snapshot(1, "矢量画布").meta, kind: "canvas", canvas },
+      state: { ...createDesignState(), canvas }
+    })
+    const viewport = { x: -200, y: 56, zoom: 1.5 }
+    h.change({ id: "ds_a", seq: 2, baseSeq: 1, meta: h.client.get("ds_a")!.meta, uiPatch: { canvasViewport: viewport } })
+    expect(h.client.get("ds_a")?.state).toMatchObject({ canvas, canvasViewport: viewport, html: "" })
+    expect(h.client.list()[0].kind).toBe("canvas")
+  })
+
+  it("updates the live snapshot and gallery on rename and forwards the expected title", async () => {
+    const h = fixture()
+    h.api.rename = vi.fn(async () => snapshot(2, "新稿名"))
+    await h.client.initialize([])
+    h.client.ingest(snapshot(1, "旧稿名"))
+    await h.client.rename("ds_a", "新稿名", "旧稿名")
+    expect(h.api.rename).toHaveBeenCalledWith({ id: "ds_a", title: "新稿名", expectedTitle: "旧稿名" })
+    expect(h.client.get("ds_a")?.meta.title).toBe("新稿名")
+    expect(h.client.list()[0].title).toBe("新稿名")
+    h.emit(snapshot(1, "旧稿名"))
+    expect(h.client.get("ds_a")?.meta.title).toBe("新稿名")
+  })
+
   it("coalesces typing including clearing a draft, and flushes before closing a session", async () => {
     vi.useFakeTimers()
     try {
@@ -338,4 +366,15 @@ it("merges lightweight UI broadcasts and replies once and reopens when its base 
   h.change({ ...delta, baseSeq: 9, seq: 10 })
   await Promise.resolve()
   expect(h.api.open).toHaveBeenCalledTimes(2)
+})
+
+it("serializes page-image chips as IDs and user metadata only", async () => {
+  const { designPageAssetRequest } = await import("../components/design/session-client")
+  const assetId = "a".repeat(64)
+  const asset = { assetId, relativeSrc: "./assets/user/logo-aaaaaaaaaaaa.png", filename: "标志.png", mimeType: "image/png" as const,
+    width: 120, height: 40, bytes: 345, role: "brand-logo" as const, note: "导航栏" }
+  expect(designPageAssetRequest([asset, asset])).toEqual({
+    pageAssetIds: [assetId], pageAssetNotes: { [assetId]: { role: "brand-logo", note: "导航栏" } }
+  })
+  expect(designPageAssetRequest([])).toEqual({})
 })

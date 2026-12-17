@@ -1,0 +1,275 @@
+import { DatabaseSync } from "node:sqlite"
+/** Real Electron shell, React, preload, and main IPC smoke for chat sidebar and stale action guards. */
+import assert from "node:assert/strict"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { _electron, type ElectronApplication, type Page } from "playwright"
+
+const root = resolve(__dirname, "..")
+const requireLocal = createRequire(join(root, "package.json"))
+const binary = requireLocal("electron") as string
+const isolated = mkdtempSync(join(tmpdir(), "cmb-chat-sidebar-e2e-"))
+
+const pass = (label: string): void => {
+  console.log(`PASS ${label}`)
+}
+
+async function main(): Promise<void> {
+  let app: ElectronApplication | undefined
+  let page: Page | undefined
+  const errors: string[] = []
+
+  try {
+    const dataRoot = join(isolated, "data")
+    mkdirSync(dataRoot, { recursive: true })
+    writeFileSync(
+      join(dataRoot, "userinfo-models.json"),
+      JSON.stringify({
+        sapId: "12345678",
+        ystId: "project-mode-fixture",
+        userName: "Project Mode Fixture",
+        originOrgId: "",
+        orgName: "",
+        pathName: "",
+        originPathId: "",
+        ystRefreshToken: "",
+        ystCode: "",
+        ystAccessToken: ""
+      })
+    )
+
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key, value]) =>
+          value && /^(path|systemroot|windir|comspec|pathext|display|lang|tmpdir)$/i.test(key)
+      )
+    ) as Record<string, string>
+    Object.assign(env, {
+      CMB_COWORK_AGENT_HOME: dataRoot,
+      CMB_TASK_CARDS_MOCK: "1",
+      CMB_E2E_DISABLE_GPU: "1",
+      CMB_E2E_ELECTRON_BIN: binary,
+      HTTP_PROXY: "http://127.0.0.1:9",
+      HTTPS_PROXY: "http://127.0.0.1:9",
+      NO_PROXY: "127.0.0.1,localhost"
+    })
+
+    app = await _electron.launch({
+      executablePath:
+        process.platform === "win32" ? join(root, "tests/support/electron-launcher.cmd") : binary,
+      args: [join(root, "out/main/index.js"), `--user-data-dir=${join(isolated, "electron")}`],
+      cwd: root,
+      env,
+      timeout: 60_000
+    })
+
+    await app.evaluate((_electron, sandboxHome) => {
+      process.env.HOME = sandboxHome
+    }, isolated)
+    await app.evaluate("globalThis.__name = (value) => value")
+
+    page = await app.firstWindow()
+    page.setDefaultTimeout(15_000)
+    page.on("pageerror", (error) => errors.push(error.message))
+
+    await app.evaluate(({ ipcMain }) => {
+      for (const channel of ["open-login-page", "open-login-window"]) {
+        ipcMain.removeHandler(channel)
+        ipcMain.handle(channel, () => undefined)
+      }
+      ipcMain.removeHandler("dashboard:isAllowed")
+      ipcMain.handle("dashboard:isAllowed", () => true)
+      ipcMain.removeHandler("featureGates:isEnabled")
+      ipcMain.handle("featureGates:isEnabled", () => ({
+        enabled: true,
+        reason: "project-mode-e2e-fixture"
+      }))
+    })
+
+    await page.addInitScript("window.__name = (value) => value")
+    await page.route("**/cowork/login-info", async (route) => {
+      const user = await page!.evaluate(() => window.api.models.getUserInfo())
+      await route.fulfill({ json: { returnCode: "SUC0000", body: user } })
+    })
+
+    await page.getByRole("button", { name: "自定义设置", exact: true }).waitFor()
+    await page.evaluate(async () => {
+      const guides = [
+        { guideId: "project-mode-getting-started", revision: 1, maxShowCount: 3 },
+        { guideId: "workspace-project-binding", revision: 1, maxShowCount: 1 }
+      ]
+      for (const guide of guides) {
+        await window.api.uiGuides.getState(guide)
+        await window.api.uiGuides.acknowledge(guide)
+      }
+    })
+    const older = await page.evaluate(
+      async () => (await window.api.threads.create({ title: "未置顶的旧会话" })).thread_id
+    )
+    const first = await page.evaluate(async () => {
+      const api = window.api.threads
+      const a = await api.create({ title: "联调计划" })
+      const b = await api.create({ title: "接口复核" })
+      return [a.thread_id, b.thread_id]
+    })
+    await app.evaluate(({ BrowserWindow }) => {
+      for (const win of BrowserWindow.getAllWindows()) win.webContents.send("threads:changed")
+    })
+    const row = (id: string) => page!.locator(`[data-sidebar-thread-id="${id}"]:visible`)
+    const pinned = page.locator('section[aria-label="已置顶"]:visible')
+    const pinnedIds = () =>
+      pinned
+        .locator("[data-sidebar-thread-id]")
+        .evaluateAll((rows) => rows.map((item) => item.getAttribute("data-sidebar-thread-id")))
+    await row(first[0]).waitFor()
+    await row(first[1]).waitFor()
+    await row(first[0]).press("Tab")
+    await row(first[0]).focus()
+    await page.locator("[data-sidebar-detail]:visible").first().waitFor()
+    assert.match(
+      await page.locator("[data-sidebar-detail]:visible").first().innerText(),
+      /创建[\s\S]*更新/
+    )
+    const snapshot = await page.evaluate(() => window.api.threads.sidebarPreferences())
+    assert.equal(snapshot.sort, "created")
+    assert.equal(snapshot.temporary, false)
+    for (const id of first) {
+      await row(id).hover()
+      await row(id).getByRole("button", { name: "置顶会话", exact: true }).click()
+      await pinned.locator(`[data-sidebar-thread-id="${id}"]`).waitFor()
+      assert.equal(await row(id).count(), 1)
+    }
+    assert.deepEqual(await pinnedIds(), [first[1], first[0]])
+    await row(first[0]).click({ button: "right" })
+    await page.getByRole("menuitem", { name: "上移" }).click()
+    await page.waitForFunction(
+      (id) =>
+        document
+          .querySelector('section[aria-label="已置顶"] [data-sidebar-thread-id]')
+          ?.getAttribute("data-sidebar-thread-id") === id,
+      first[0]
+    )
+    await page.getByRole("button", { name: "会话排序", exact: true }).click()
+    await page.getByRole("menuitem", { name: /最近更新/ }).click()
+    await page
+      .getByRole("button", { name: "会话排序", exact: true })
+      .getByText("最近更新")
+      .or(page.getByText("最近更新", { exact: true }))
+      .first()
+      .waitFor()
+    await row(older).click()
+    await page.waitForFunction(
+      async (id) => (await window.api.threads.sidebarPreferences(true)).lastChat?.id === id,
+      older
+    )
+    await page.reload()
+    await pinned.locator(`[data-sidebar-thread-id="${first[1]}"]`).waitFor()
+    assert.deepEqual(await pinnedIds(), first)
+    await page.locator(`[data-sidebar-thread-id="${older}"][aria-current=true]:visible`).waitFor()
+    pass("reload restores the selected older chat")
+    assert.equal(
+      (await page.evaluate(() => window.api.threads.sidebarPreferences())).sort,
+      "updated"
+    )
+    await row(first[1]).hover()
+    await row(first[1]).getByRole("button", { name: "取消置顶会话" }).click()
+    await pinned.locator(`[data-sidebar-thread-id="${first[1]}"]`).waitFor({ state: "detached" })
+    await row(first[1]).waitFor()
+    assert.deepEqual(await pinnedIds(), [first[0]])
+    assert.equal(await row(first[1]).count(), 1)
+    const invalid = await page.evaluate(async (id) => {
+      const api = window.api.threads
+      const { session, revision } = await api.sidebarPreferences()
+      const incarnation = { token: "not-the-original", legacyCreatedAt: 0 }
+      const guard = { id, session, incarnation, readOnly: false, workspace: null }
+      const outcomes = await Promise.allSettled([
+        api.sidebarChange({ action: "pin", target: { id, incarnation }, session, revision }),
+        api.update(id, { title: "incorrect" }, guard),
+        api.delete(id, { sidebarGuard: guard }),
+        api.create({ workspacePath: null }, undefined, guard),
+        api.setWorkspaceProject("stale", null, guard),
+        api.sidebarPage({ sort: "created", ids: Array(129).fill(id) }, session)
+      ])
+      return outcomes.every((outcome) => outcome.status === "rejected")
+    }, first[1])
+    assert.equal(invalid, true)
+    pass("chat sidebar pin, move, sort, restore, unpin and stale identity checks")
+    await row(first[1]).click({ button: "right" })
+    const rename = page.getByRole("menuitem", { name: "重命名" })
+    await rename.waitFor()
+    const db = new DatabaseSync(join(dataRoot, "cmbcoworkagent.sqlite"))
+    try {
+      db.prepare(
+        `UPDATE threads SET metadata=json_set(metadata,'$.cmb_thread_incarnation',?)
+        WHERE thread_id=?`
+      ).run("replacement", first[1])
+    } finally {
+      db.close()
+    }
+    await app.evaluate(({ BrowserWindow }) => {
+      for (const win of BrowserWindow.getAllWindows()) win.webContents.send("threads:changed")
+    })
+    await rename.waitFor({ state: "detached" })
+    await row(first[1]).waitFor()
+    pass("changing incarnation dismisses the old row menu")
+    await row(first[1]).click()
+    await page
+      .locator(`[data-sidebar-thread-id="${first[1]}"][aria-current=true]:visible`)
+      .waitFor()
+    const invalidRow = new DatabaseSync(join(dataRoot, "cmbcoworkagent.sqlite"))
+    try {
+      invalidRow
+        .prepare(
+          "UPDATE threads SET metadata=json_set(metadata,'$.cmb_thread_incarnation',?) WHERE thread_id=?"
+        )
+        .run("x".repeat(4097), first[1])
+    } finally {
+      invalidRow.close()
+    }
+    await app.evaluate(({ BrowserWindow }) => {
+      for (const win of BrowserWindow.getAllWindows()) win.webContents.send("threads:changed")
+    })
+    await row(first[1]).waitFor({ state: "detached" })
+    const before = await page.evaluate(async () =>
+      (await window.api.threads.list()).map((row) => row.thread_id)
+    )
+    await page.getByRole("button", { name: "新任务", exact: true }).first().click()
+    await page.getByRole("button", { name: "新建无工作区任务" }).click()
+    await page.waitForFunction(
+      async (ids) =>
+        (await window.api.threads.list()).some(
+          (row) => !ids.includes(row.thread_id) && row.metadata?.workspacePath == null
+        ),
+      before
+    )
+    pass("an unreadable active row allows an explicit workspace-free new task")
+    await app.evaluate(({ ipcMain }) => {
+      ipcMain.removeHandler("threads:sidebar-preferences")
+      ipcMain.handle("threads:sidebar-preferences", () => {
+        throw new Error("fixture: offline")
+      })
+    })
+    await page.reload()
+    await page.getByText("会话列表更新失败，点击重试").first().waitFor()
+    assert.equal(await page.locator("[data-sidebar-thread-id]:visible").count(), 0)
+    pass("initial failure never exposes the unverified public directory")
+    assert.deepEqual(errors, [])
+  } catch (error) {
+    console.error("Renderer errors:", errors)
+    console.error(
+      await page
+        ?.locator("aside")
+        .first()
+        .innerText({ timeout: 1000 })
+        .catch(() => "")
+    )
+    throw error
+  } finally {
+    await app?.close()
+    rmSync(isolated, { recursive: true, force: true })
+  }
+}
+
+void main()

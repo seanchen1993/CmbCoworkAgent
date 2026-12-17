@@ -1,3 +1,4 @@
+import { useState } from "react"
 import { useRef, type CSSProperties } from "react"
 import { ChevronDown, Paperclip } from "lucide-react"
 import { hasOpenModalDialog } from "@/lib/modal-dialog"
@@ -11,10 +12,14 @@ import {
 
 interface DesignAttachmentMenuProps {
   attachmentLoading: boolean
+  onCanvasImages?: () => void
   importDisabled: boolean
   showContextActions: boolean
   onAssociateTemplate?: () => void
   templateDisabled?: boolean
+  onPageAssets: () => void
+  onReferenceImage: () => void
+  pageAssetsDisabled: boolean
   onUploadFile: () => void
   onImportPrototypeZip: () => void
   onImportUrl: () => void
@@ -41,11 +46,15 @@ const buttonStyle: CSSProperties = {
 
 export function DesignAttachmentMenu({
   attachmentLoading,
+  onCanvasImages,
   importDisabled,
   showContextActions,
   onAssociateTemplate,
   templateDisabled,
   onUploadFile,
+  onPageAssets,
+  onReferenceImage,
+  pageAssetsDisabled,
   onImportPrototypeZip,
   onImportUrl,
   onImportHtml,
@@ -56,6 +65,7 @@ export function DesignAttachmentMenu({
     actionAfterCloseRef.current = action
   }
 
+  const [nativeMenuOpen, setNativeMenuOpen] = useState(false)
   return (
     <div
       role="group"
@@ -65,7 +75,7 @@ export function DesignAttachmentMenu({
       <button
         type="button"
         aria-label="上传文件"
-        title="附加文档或图片（png / jpg / webp），单次最多选 3 个文件"
+        title="附加文档，单次最多选 3 个文件"
         disabled={attachmentLoading}
         onClick={onUploadFile}
         style={{ ...buttonStyle, opacity: attachmentLoading ? 0.5 : 1 }}
@@ -73,7 +83,7 @@ export function DesignAttachmentMenu({
         {attachmentLoading ? "⏳" : <Paperclip size={15} />}
         上传文件
       </button>
-      <DropdownMenu modal={false}>
+      <DropdownMenu modal={false} open={nativeMenuOpen} onOpenChange={setNativeMenuOpen}>
         <DropdownMenuTrigger asChild>
           <button
             type="button"
@@ -85,6 +95,7 @@ export function DesignAttachmentMenu({
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent
+          data-cmb-canvas-popover
           side="top"
           align="start"
           className="w-56"
@@ -101,32 +112,71 @@ export function DesignAttachmentMenu({
             if (hasOpenModalDialog()) event.preventDefault()
           }}
         >
-          {onAssociateTemplate && (
+          {onCanvasImages ? (
+            <DropdownMenuItem
+              disabled={attachmentLoading || importDisabled}
+              onSelect={selectAfterClose(onCanvasImages)}
+            >
+              画布图片（供 AI 插入）
+            </DropdownMenuItem>
+          ) : (
             <>
-              <DropdownMenuItem disabled={templateDisabled} onSelect={onAssociateTemplate}>
-                <span aria-hidden="true">▣</span>关联页面模板
+              <DropdownMenuItem
+                disabled={pageAssetsDisabled || attachmentLoading}
+                onSelect={selectAfterClose(onPageAssets)}
+              >
+                页面图片（插入 / 替换）
               </DropdownMenuItem>
-              <DropdownMenuSeparator />
+              {pageAssetsDisabled && (
+                <div className="px-2 py-1 text-xs text-muted-foreground">
+                  先生成或导入页面，再添加页面图片
+                </div>
+              )}
             </>
           )}
           <DropdownMenuItem
-            disabled={importDisabled}
-            onSelect={selectAfterClose(onImportPrototypeZip)}
+            disabled={attachmentLoading}
+            onSelect={selectAfterClose(onReferenceImage)}
           >
-            <span aria-hidden="true">📦</span>上传原型图压缩包
+            参考截图（视觉参考）
           </DropdownMenuItem>
-          {showContextActions && (
+          {!onCanvasImages && (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem disabled={importDisabled} onSelect={selectAfterClose(onImportUrl)}>
-                <span aria-hidden="true">🌐</span>通过内置浏览器打开
+              {onAssociateTemplate && (
+                <>
+                  <DropdownMenuItem disabled={templateDisabled} onSelect={onAssociateTemplate}>
+                    <span aria-hidden="true">▣</span>关联页面模板
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                </>
+              )}
+              <DropdownMenuItem
+                disabled={importDisabled}
+                onSelect={selectAfterClose(onImportPrototypeZip)}
+              >
+                <span aria-hidden="true">📦</span>导入 Pixso 到新画布
               </DropdownMenuItem>
-              <DropdownMenuItem disabled={importDisabled} onSelect={selectAfterClose(onImportHtml)}>
-                <span aria-hidden="true">📄</span>导入 HTML / ZIP
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={onAttachCode}>
-                <span aria-hidden="true">🗂️</span>关联代码
-              </DropdownMenuItem>
+              {showContextActions && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    disabled={importDisabled}
+                    onSelect={selectAfterClose(onImportUrl)}
+                  >
+                    <span aria-hidden="true">🌐</span>从网页导入
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={importDisabled}
+                    onSelect={selectAfterClose(onImportHtml)}
+                  >
+                    <span aria-hidden="true">📄</span>导入 HTML / ZIP
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={onAttachCode}>
+                    <span aria-hidden="true">🗂️</span>关联代码
+                  </DropdownMenuItem>
+                </>
+              )}
             </>
           )}
         </DropdownMenuContent>

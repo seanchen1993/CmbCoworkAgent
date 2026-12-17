@@ -1,3 +1,4 @@
+import { normalizeImageInputLimits } from "../../shared/chat-image-budget"
 import { BrowserWindow, powerMonitor } from "electron"
 import {
   assertIdleModelServiceHours,
@@ -25,10 +26,7 @@ import {
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   DEFAULT_MAX_TOKENS,
-  DEFAULT_TEMPERATURE,
   DEFAULT_THINKING_EFFORT,
-  DEFAULT_TOP_K,
-  DEFAULT_TOP_P,
   MAX_MAX_OUTPUT_TOKENS,
   MAX_MAX_TOKENS,
   MAX_TEMPERATURE,
@@ -110,7 +108,7 @@ function refreshServiceWindow(): void {
   serviceWindowTimer.unref?.()
 }
 
-function notifyModelChanges(): void {
+export function notifyModelChanges(): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
       win.webContents.send("models:changed")
@@ -136,14 +134,14 @@ function requireUrl(value: unknown): string {
   return normalized
 }
 
-function optionalNumber(
+function optionalNumber<T extends number | undefined>(
   value: unknown,
-  fallback: number,
+  fallback: T,
   min: number,
   max: number,
   integer = false,
   exclusiveMin = false
-): number {
+): number | T {
   if (value === undefined || value === null) return fallback
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new Error("模型数值参数必须是有限数字")
@@ -168,9 +166,6 @@ function modelPreset(
     CustomModelConfig,
     | "maxTokens"
     | "maxOutputTokens"
-    | "temperature"
-    | "topP"
-    | "topK"
     | "interleavedThinking"
     | "enableThinking"
     | "enableThinkingEffort"
@@ -183,9 +178,6 @@ function modelPreset(
   return {
     maxTokens: DEFAULT_MAX_TOKENS,
     maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-    temperature: isMiniMax ? 1 : DEFAULT_TEMPERATURE,
-    topP: DEFAULT_TOP_P,
-    topK: DEFAULT_TOP_K,
     enableThinking: isMiniMax,
     enableThinkingEffort: false,
     interleavedThinking: isMiniMax,
@@ -219,6 +211,9 @@ function normalizeDefinition(
     name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : model,
     baseUrl: requireUrl(item.baseUrl),
     inputModalities: modelInputModalities(item.inputModalities),
+    inputModalitiesDeclared: Array.isArray(item.inputModalities) &&
+      (item.inputModalities.includes("text") || item.inputModalities.includes("image")),
+    imageInputLimits: normalizeImageInputLimits(item.imageInputLimits),
     model,
     apiKey,
     maxTokens: optionalNumber(
@@ -235,16 +230,6 @@ function normalizeDefinition(
       MAX_MAX_OUTPUT_TOKENS,
       true
     ),
-    temperature: optionalNumber(
-      item.temperature,
-      preset.temperature,
-      0,
-      MAX_TEMPERATURE,
-      false,
-      true
-    ),
-    topP: optionalNumber(item.topP, preset.topP, 0, MAX_TOP_P, false, true),
-    topK: optionalNumber(item.topK, preset.topK, MIN_TOP_K, MAX_TOP_K, true),
     enableThinking,
     enableThinkingEffort,
     interleavedThinking,
@@ -331,16 +316,9 @@ function normalizeOverride(
       MAX_MAX_OUTPUT_TOKENS,
       true
     ),
-    temperature: optionalNumber(
-      override.temperature,
-      base.temperature!,
-      0,
-      MAX_TEMPERATURE,
-      false,
-      true
-    ),
-    topP: optionalNumber(override.topP, base.topP!, 0, MAX_TOP_P, false, true),
-    topK: optionalNumber(override.topK, base.topK!, MIN_TOP_K, MAX_TOP_K, true),
+    temperature: optionalNumber(override.temperature, undefined, 0, MAX_TEMPERATURE, false, true),
+    topP: optionalNumber(override.topP, undefined, 0, MAX_TOP_P, false, true),
+    topK: optionalNumber(override.topK, undefined, MIN_TOP_K, MAX_TOP_K, true),
     enableThinking,
     enableThinkingEffort:
       enableThinking &&
@@ -407,8 +385,8 @@ export function getBuiltinModelPublicConfigs(): BuiltinModelPublicConfig[] {
   }))
 }
 
-function collectModelConfigs(): ResolvedModelConfig[] {
-  const custom = getCustomModelConfigs().map(
+function collectModelConfigs(strict = false): ResolvedModelConfig[] {
+  const custom = getCustomModelConfigs(strict).map(
     (config): ResolvedModelConfig => ({
       ...config,
       ref: `custom:${config.id}`,
@@ -418,7 +396,7 @@ function collectModelConfigs(): ResolvedModelConfig[] {
   return [...getBuiltinModelConfigs(), ...custom]
 }
 
-function resolveModelConfigFromList(
+export function resolveModelConfigFromList(
   configs: ResolvedModelConfig[],
   value: string | undefined | null
 ): ResolvedModelConfig | null {
@@ -445,8 +423,8 @@ function resolveModelConfigFromList(
 }
 
 /** All effective models, with the saved default first for list consumers. */
-export function getModelConfigs(): ResolvedModelConfig[] {
-  const configs = collectModelConfigs()
+export function getModelConfigs(strict = false): ResolvedModelConfig[] {
+  const configs = collectModelConfigs(strict)
   const selectedDefault =
     resolveModelConfigFromList(configs, getStoredDefaultModelId()) ??
     configs.find(isModelAvailable) ??

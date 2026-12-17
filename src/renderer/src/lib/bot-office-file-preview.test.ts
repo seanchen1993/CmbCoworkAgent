@@ -1,3 +1,4 @@
+import sharp from "sharp"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -23,7 +24,7 @@ function element(
     getAttribute: (name: string) => attributes[name] ?? null
   } as unknown as ChildNode
 }
-function renderNodes(nodes: ChildNode[]) {
+function renderNodes(nodes: ChildNode[], images?: ArrayBuffer[]) {
   vi.stubGlobal(
     "DOMParser",
     class {
@@ -35,7 +36,7 @@ function renderNodes(nodes: ChildNode[]) {
   const html = renderToStaticMarkup(
     createElement(BotOfficeFilePreview, {
       filePath: "核对报告.docx",
-      preview: { kind: "docx", html: "<p>fixture</p>" }
+      preview: { kind: "docx", html: "<p>fixture</p>", images }
     })
   )
   return { html, truncated: html.includes("仅展示部分内容") }
@@ -73,6 +74,36 @@ describe("Bot Office safe content projection", () => {
     expect(html).toContain('colSpan="2" rowSpan="3"')
     expect(html).not.toMatch(/onclick|onmouseover|position:fixed|style=/i)
     expect(truncated).toBe(false)
+  })
+
+  it("projects only validated re-encoded images, once each, in document order", async () => {
+    const raster = await sharp({ create: { width: 3, height: 2, channels: 3, background: "red" } })
+      .webp()
+      .toBuffer()
+    const slot = (index: string) =>
+      element("span", [], {
+        "data-office-image": index,
+        src: "file:///secret",
+        onerror: "alert(1)",
+        style: "position:fixed"
+      })
+    const { html } = renderNodes(
+      [
+        text("图前"),
+        slot("0"),
+        text("图后"),
+        slot("0"),
+        slot("1"),
+        slot("2"),
+        slot("03"),
+        slot("https://bad.invalid")
+      ],
+      [Uint8Array.from(raster).buffer, new TextEncoder().encode("<svg />").buffer]
+    )
+    expect(html).toMatch(/图前<img [^>]*alt="图 1"[^>]*loading="lazy"[^>]*>图后/)
+    expect(html.match(/<img /g)).toHaveLength(1)
+    expect(html.match(/图片不可用/g)).toHaveLength(5)
+    expect(html).not.toMatch(/src=|secret|alert|fixed|invalid|onerror/)
   })
 
   it("removes executable/resource subtrees and turns links into escaped plain content", () => {

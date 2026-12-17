@@ -18,6 +18,7 @@ async function main() {
     "ChatContainer",
     "ChatSearchContext",
     "BotJsonFilePreview",
+    "DraftDocumentBody",
     "BotOfficeFilePreview"
   ]
   const bundle = await build({
@@ -29,6 +30,16 @@ import React from 'react';import {createRoot} from 'react-dom/client';
 import {BotGroupConversation} from './src/renderer/src/components/bots/BotGroupConversation';
 import {BotDeliveredFile} from './src/renderer/src/components/bots/BotDeliveredFile';
 import {BotFilesPanel} from './src/renderer/src/components/bots/BotFilesPanel';
+import { DocumentPreviewSlot } from './src/renderer/src/components/panels/DocumentPreviewSlot';
+import { useDocumentPanel } from "./src/renderer/src/lib/document-preview-panel"
+import { beginOpenResourcePreviewIntent, emitOpenResourcePreview } from "./src/renderer/src/lib/resource-preview-events"
+window.delayEarlier = () => {
+  const threadId = "group-files-g"
+  const intentId = beginOpenResourcePreviewIntent(threadId)
+  window.returnEarlier = () => emitOpenResourcePreview({ threadId, filePath:"older.md", intentId })
+}
+const showPanel=()=>{};
+function Panel(){ return useDocumentPanel("bots",false,"work",showPanel)?<DocumentPreviewSlot header/>:null }
 import {BotMessageFilePreview} from './src/renderer/src/components/bots/BotMessageFilePreview';
 import {StreamingMarkdown} from './src/renderer/src/components/chat/StreamingMarkdown';
 import {ChatPresentationContext} from './src/renderer/src/components/chat/chat-presentation-context';
@@ -42,7 +53,7 @@ const state=window.historyFixture={reads:[],media:[],saves:[],privateSaves:[],gr
  state.mode=mode;
  const group={id:'g',name:'Retained files',memberIds:mode.startsWith('empty')?[]:mode==='current'?['author','peer']:['peer'],version:1,...(mode==='discussion-limit'?{discussionLimit:{messageId:'review'}}:{})};
  const bots=['current','removed'].includes(mode)?[author,peer]:mode.startsWith('empty')?[]:[peer];
- root.render(mode==='native-links'?<ChatPresentationContext.Provider value='bot'><StreamingMarkdown threadId='group-g-native'>{'[URI相对文件](%41.md) '+String.fromCharCode(96)+'%41.md'+String.fromCharCode(96)}</StreamingMarkdown><BotMessageFilePreview client={client} botId='native' threadId='group-g-native' name='Native'/></ChatPresentationContext.Provider>:mode==='private'?<><BotDeliveredFile client={client} botId='private-bot' threadId='private-thread' filePath='/private/report.md'/><BotMessageFilePreview client={client} botId='private-bot' threadId='private-thread' name='Private'/></>:<><BotGroupConversation key={mode} client={client} group={group} bots={bots} tasks={mode==='current'?[{id:'task',threadId:'group-g-peer',botId:'peer',state:'running',origin:{kind:'group',groupId:'g',messageId:'request'}}]:[]} revision={1} userInitials='U' detailOpen={false} onEdit={()=>{}} onDetails={()=>{}} onOpenBot={()=>{}} onBrowser={()=>{}} onFiles={()=>{}}/><BotFilesPanel key={'library-'+mode} client={client} group={group} bot={bots.find(bot=>group.memberIds.includes(bot.id))} peers={bots}/></>);
+ root.render(<><Panel/>{mode==='native-links'?<ChatPresentationContext.Provider value='bot'><StreamingMarkdown threadId='group-g-native'>{'[URI相对文件](%41.md) '+String.fromCharCode(96)+'%41.md'+String.fromCharCode(96)}</StreamingMarkdown><BotMessageFilePreview client={client} botId='native' threadId='group-g-native' name='Native'/></ChatPresentationContext.Provider>:mode==='private'?<><BotDeliveredFile client={client} botId='private-bot' threadId='private-thread' filePath='/private/report.md'/><BotMessageFilePreview client={client} botId='private-bot' threadId='private-thread' name='Private'/></>:<><BotGroupConversation key={mode} client={client} group={group} bots={bots} tasks={mode==='current'?[{id:'task',threadId:'group-g-peer',botId:'peer',state:'running',origin:{kind:'group',groupId:'g',messageId:'request'}}]:[]} revision={1} userInitials='U' detailOpen={false} onEdit={()=>{}} onDetails={()=>{}} onOpenBot={()=>{}} onBrowser={()=>{}} onFiles={()=>{}}/><BotFilesPanel key={'library-'+mode} client={client} group={group} bot={bots.find(bot=>group.memberIds.includes(bot.id))} peers={bots}/></>}</>);
 }};
 const libraryPage=()=>({files:[{path:'library.md',is_dir:false,size:12,modified_at:'2026-10-25T00:00:00Z'}],cursor:null});
 const client=window.fixtureClient={hostId:'fixture',async stopGroup(id){state.stops.push(id)},subscribe(){return()=>{}},async groupFileWorkspace(){return '/group'},async listGroupFiles(...args){state.groupLists.push({mode:state.mode,args});return libraryPage()},async listFiles(...args){state.memberLists.push(args);return libraryPage()},async importFiles(...args){state.imports.push(args);return []},async shareFile(...args){state.shares.push(args);return 'shared.md'},async cancelFileList(){},async groupMessages(){if(['typing','scrolling'].includes(state.mode))return [{id:'mention-history',ordinal:1,groupId:'g',authorBotId:'peer',text:'@Remaining member hello'+(state.mode==='scrolling'?'\\n\\nA stable paragraph with **formatting** and a [link](https://example.com).'.repeat(100):''),mentions:[{start:0,end:17,botId:'peer',label:'Remaining member'}],createdAt:1}];return [{id:'file-delivery',ordinal:1,groupId:'g',authorBotId:'author',text:'[查看正文文件](/group/report.md) [相对路径](report.md) [拒绝越界](../private/secret.md) [拒绝根外绝对路径](/private/secret.md) [拒绝绝对路径穿越](/group/../private/secret.md) [拒绝编码路径穿越](/group/%2e%2e/private/secret.md) [拒绝编码绝对路径](%2Fprivate%2Fsecret.md) '+String.fromCharCode(96)+'report.md'+String.fromCharCode(96),createdAt:1,files:window.historyFixture.mode?.endsWith('link-only')?[]:[{filePath:'/group/report.md',attachmentPath:'/group/.deliveries/snapshot.md',name:'report.md',size:12}]}]},async messageReactions(target,ids){return {revision:1,items:ids.map(messageId=>({messageId,canReact:true,reactions:[]}))}},async exportGroupFile(...args){state.saves.push(args);return true},async exportFile(...args){state.privateSaves.push(args);return true},filePreview:{async readFilePreview(input){state.reads.push(input.source);return {success:true,content:'preserved bytes'}},async openMediaPreview(input){state.media.push(input.source);return {success:false,error:'fixture'}},cancelReadFilePreview(){},revokeMediaPreview(){}}};
@@ -76,7 +87,7 @@ state.render('removed');`
           b.onResolve(
             {
               filter:
-                /(?:BotGroupQuestion|BotQuestionHistory|BotGroupQuestionAnswer|BotGroupSearch|BotConversationTools|BotExchangePanel|ChatContainer|ChatSearchContext|thread-context|use-group-questions|FileViewer|BotJsonFilePreview|BotOfficeFilePreview)$/
+                /(?:BotGroupQuestion|BotQuestionHistory|BotGroupQuestionAnswer|BotGroupSearch|BotConversationTools|BotExchangePanel|ChatContainer|ChatSearchContext|thread-context|use-group-questions|FileViewer|BotJsonFilePreview|DraftDocumentBody|BotOfficeFilePreview)$/
             },
             (args) => ({ path: args.path.split("/").pop()!, namespace: "fixture" })
           )
@@ -193,6 +204,7 @@ state.render('removed');`
       await open.waitFor()
       await page.getByRole("button", { name: "保存 report.md", exact: true }).click()
       await open.click()
+      await page.locator("[data-document-panel] [data-bot-file-preview]").waitFor()
       await page.getByTestId("file-preview").waitFor()
       await page.getByRole("button", { name: "保存工作成果", exact: true }).click()
       await page.waitForFunction(() => (window as any).historyFixture.reads.length > 0)
@@ -246,8 +258,12 @@ state.render('removed');`
       }
       if (mode !== "private") {
         const openLibrary = async (save = false) => {
+          await page.evaluate(() => Reflect.get(window, "delayEarlier")())
           await page.locator('button.bot-file-name[title="library.md"]').click()
           await page.getByTestId("file-preview").waitFor()
+          assert.equal(await page.getByTestId("file-preview").count(), 1)
+          await page.evaluate(() => Reflect.get(window, "returnEarlier")())
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
           assert.equal(await page.getByTestId("file-preview").count(), 1)
           const source = await page.evaluate(() => (window as any).historyFixture.reads.at(-1))
           assert.equal(source.threadId, "group-files-g")
