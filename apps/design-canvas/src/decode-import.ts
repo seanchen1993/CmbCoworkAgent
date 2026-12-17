@@ -7,6 +7,7 @@ import type { CanvasDecodeResult } from "../../../src/shared/design-canvas"
 import type { CanvasDecoderRequest } from "../../../src/shared/design-canvas-decoder-ipc"
 import { PIXSO_LIMITS, type PixsoDecoderInput } from "../../../src/shared/design-canvas-pixso-ipc"
 import { decodeFig } from "./decode-fig"
+import { firstImportPage } from "./import-viewport"
 import { diagnoseFonts } from "./offline-fonts"
 import { restorePixsoScene } from "./pixso-scene-engine"
 import { exportSceneJson } from "./scene-json"
@@ -24,7 +25,8 @@ declare global {
 }
 
 async function decodePixso(input: PixsoDecoderInput): Promise<CanvasDecodeResult> {
-  const { graph, page, diagnostics } = restorePixsoScene(input.json, input.title, input.images)
+  const { graph, diagnostics } = restorePixsoScene(input.json, input.title, input.images)
+  const page = firstImportPage(graph)
   for (const canvas of graph.getPages()) {
     if (getPageBackgrounds(canvas).some(paint => isCanvasGradientType(paint.type))) anchorPageGradient(graph, canvas)
   }
@@ -34,7 +36,7 @@ async function decodePixso(input: PixsoDecoderInput): Promise<CanvasDecodeResult
   })
   const pages = graph.getPages()
   const hasGradient = (canvas: typeof page) => getPageBackgrounds(canvas).some(paint => isCanvasGradientType(paint.type))
-  const previewPage = pages.find(({ childIds }) => childIds.length) ?? pages.find(hasGradient)
+  const previewPage = page.childIds.length ? page : pages.find(hasGradient)
   let preview: Uint8Array | undefined
   try {
     diagnostics.push(...(await diagnoseFonts(graph)))

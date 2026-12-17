@@ -98,6 +98,7 @@ async function mount() {
     }
     const visibilityChanged = () => {
       if (document.hidden) tools.releaseSpace()
+      else adapter.importViewport.fit()
     }
     const requests = new Map<string, AbortController>()
     let disposed = false
@@ -123,7 +124,7 @@ async function mount() {
             dispose()
             reportFailure(error)
           }
-          const surface = () => themeSubscription
+          const surface = () => managed
             ? h(ThemedCanvasSurface, { adapter, onReady, onFailed, inert: adapter.ui.saving, tabindex: 0 })
             : h(CanvasRoot, { onReady, onFailed }, {
                 default: () => h(CanvasSurface, {

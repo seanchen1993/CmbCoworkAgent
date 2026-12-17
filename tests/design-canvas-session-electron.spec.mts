@@ -35,7 +35,7 @@ type ThemePresentation = {
   dock: string
   ink: string
 }
-type CanvasSample = "left" | "right" | "ruler"
+type CanvasSample = "left" | "right" | "ruler" | "center"
 
 declare global {
   var canvasFixture: {
@@ -497,6 +497,9 @@ try {
   const marker = "离线设计验证"
   await boot()
   await verifySidebars()
+  // On macOS capturePage can wait indefinitely for a frame after the parent was hidden.
+  if (process.platform === "darwin")
+    await app!.evaluate(() => globalThis.canvasFixture.window.showInactive())
   const created = await invoke<{ id: string }>(CANVAS_API.create, {
     workspacePath: workspace,
     requestId: "fixture"
@@ -563,6 +566,10 @@ try {
       const rect = await child.executeJavaScript(`(() => {
         const canvas = document.querySelector(".design-canvas").getBoundingClientRect();
         const sample = ${JSON.stringify(sample)};
+        if (sample === "center") {
+          const dock = document.querySelector(".canvas-tool-dock").getBoundingClientRect();
+          return { x: Math.floor(canvas.left + canvas.width / 2), y: Math.floor((canvas.top + dock.top) / 2), width: 1, height: 1 };
+        }
         const x = sample === "ruler" ? canvas.left + 6
           : sample === "left" ? canvas.left + 80 : canvas.right - 24;
         const y = sample === "ruler" ? canvas.top + 6 : canvas.bottom - 24;
@@ -797,6 +804,8 @@ try {
   await app!.close()
   app = undefined
   await boot()
+  if (process.platform === "darwin")
+    await app!.evaluate(() => globalThis.canvasFixture.window.showInactive())
   const restored = await invoke<{ status: string }>(CANVAS_API.attach, attaching)
   assert.equal(restored.status, "ready", JSON.stringify(restored))
   const reloaded = await waitForRevision(4)
@@ -820,6 +829,8 @@ try {
   const importedLease = { sessionId: imported.id, attachmentId: importedView.attachmentId }
   await invoke(CANVAS_API.setViewport, { ...importedLease, bounds, viewportSeq: 1, visible: true })
   await waitTheme("codex-light")
+  await waitCanvasPixel("#335a9e", "center")
+  assert.equal(await layerTree(`document.querySelector('[title="适应画布"]').textContent`), "100%")
   const importedPagePixel = await waitCanvasPixel(solidPageColor)
   assert.deepEqual(await invoke(CANVAS_API.setTheme, {
     ...importedLease, sequence: 1, theme: themeFor("codex-dark")

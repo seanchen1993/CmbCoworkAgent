@@ -10,6 +10,7 @@ import { _electron, type ElectronApplication, type Page } from "playwright"
 import sharp from "sharp"
 import {
   CANVAS_API,
+  DESIGN_CANVAS_CHANNELS,
   DESIGN_CANVAS_CAPTURE_SCHEME,
   DESIGN_CANVAS_SCHEME,
   DESIGN_CANVAS_PROTOCOL,
@@ -18,7 +19,8 @@ import {
   type CanvasDomImportStage,
   type CanvasDomInsertResult,
   type CanvasDomSource,
-  type CanvasNodeSummary
+  type CanvasNodeSummary,
+  type CanvasViewportState
 } from "../src/shared/design-canvas"
 import { writeZipFromDirectoryStreaming } from "../src/main/services/design/streaming-zip"
 
@@ -32,6 +34,7 @@ declare global {
     controller: DesignCanvasController
     host: DesignCanvasEditorHost
     window: BrowserWindow
+    viewport?: CanvasViewportState
     replayStarts: number[]
     select(path: string): void
     current(url: string): Promise<void>
@@ -435,7 +438,10 @@ try {
   assert.doesNotMatch(raw, /--color-private-key/)
   type LayerRef = { id: string; type: string; name: string; parentId: string; childIds: string[]; componentId?: string;
     boundVariables?: Record<string, string> }
-  function links(json: string) {
+  function links(json: string): {
+    nodes: Map<string, LayerRef>
+    variables: Map<string, { codeSyntax?: { WEB?: string } }>
+  } {
     const graph = JSON.parse(json).scene.graph
     const nodes = new Map<string, LayerRef>(graph.nodes.entries)
     const variables = new Map<string, { codeSyntax?: { WEB?: string } }>(graph.variables.entries)
@@ -456,15 +462,55 @@ try {
   assert.ok((await readFile(join(durable, "previews/0.png"))).length > 100)
 
   const bounds = { x: 0, y: 0, width: 900, height: 650 }
+  await app.evaluate(({ ipcMain }, channel) => {
+    ipcMain.on(channel, (event, change) => {
+      const fixture = globalThis.domFixture
+      if (event.sender === fixture.host.webContents && change.type === "viewport")
+        fixture.viewport = change.viewport
+    })
+  }, DESIGN_CANVAS_CHANNELS.change)
   const attached = await withoutHttp("initial canvas attach", () =>
     call<CanvasAvailabilityStatus>(CANVAS_API.attach, {
       sessionId: id,
-      bounds,
+      bounds: { ...bounds, width: 1, height: 1 },
       viewportSeq: 1
     })
   )
   assert.equal(attached.status, "ready")
   const attachment = { sessionId: id, attachmentId: attached.attachmentId }
+  await call(CANVAS_API.setViewport, { ...attachment, bounds, viewportSeq: 2, visible: true })
+  async function expectCentered(inserted: boolean): Promise<void> {
+    const sample = await app!.evaluate(async (_electron, inserted) => {
+      const { host } = globalThis.domFixture
+      const state = await host.command({ type: "get_state" })
+      if (!("nodes" in state)) throw new Error("Missing imported scene")
+      const frame = state.nodes.find(
+        (node) =>
+          node.parentId === state.pageId &&
+          node.type === "FRAME" &&
+          (!inserted || node.id.startsWith("dom_insert-single_"))
+      )
+      if (!frame) throw new Error("Missing imported artboard")
+      const size = await host.webContents!.executeJavaScript(`(async () => {
+        const canvas = document.querySelector(".design-canvas")
+        const dock = document.querySelector(".canvas-tool-dock")
+        for (let i = 0; i < 100 && canvas.clientWidth <= 1; i++)
+          await new Promise(resolve => setTimeout(resolve, 50))
+        return { width: canvas.clientWidth,
+          height: dock.getBoundingClientRect().top - canvas.getBoundingClientRect().top }
+      })()`)
+      return { frame, size, viewport: globalThis.domFixture.viewport }
+    }, inserted)
+    const { frame, size, viewport } = sample
+    assert.ok(viewport && size.width > 1 && size.height > 1, JSON.stringify(sample))
+    const centerX = (frame.x + frame.width / 2) * viewport.zoom + viewport.x
+    const centerY = (frame.y + frame.height / 2) * viewport.zoom + viewport.y
+    assert.ok(Math.abs(centerX - size.width / 2) <= 1, JSON.stringify(sample))
+    assert.ok(Math.abs(centerY - size.height / 2) <= 1, JSON.stringify(sample))
+    assert.ok(frame.width * viewport.zoom <= size.width - 63)
+    assert.ok(frame.height * viewport.zoom <= size.height - 63)
+  }
+  await expectCentered(false)
   const initialEdit = await app!.evaluate(
     (_electron, input) => {
       const fixture = globalThis.domFixture
@@ -508,6 +554,7 @@ try {
     status: "inserted",
     revision: 2
   })
+  await expectCentered(true)
   assert.deepEqual(await insert(1), { status: "inserted", revision: 2 })
   const layers = async (): Promise<CanvasNodeSummary[]> => {
     const state = await app!.evaluate(() =>
@@ -518,7 +565,8 @@ try {
   }
   const textCount = async (): Promise<number> =>
     (await layers()).filter((node) => node.text === "Editable dashboard").length
-  const instanceCount = async () => (await layers()).filter(node => node.type === "INSTANCE").length
+  const instanceCount = async (): Promise<number> =>
+    (await layers()).filter((node) => node.type === "INSTANCE").length
   assert.equal(await textCount(), 2)
   assert.ok(await instanceCount() >= 4)
   const insertedLinks = links(await readFile(join(durable, "revisions/2.json"), "utf8"))

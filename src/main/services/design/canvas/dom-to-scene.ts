@@ -95,6 +95,7 @@ export interface DomSceneEngine {
 export interface CompiledDomScene {
   scene: SerializedCanvasScene
   artboardId: string
+  insertedRootIds?: string[]
   diagnostics: CanvasDiagnostic[]
   summary?: CanvasDomImportSummary
 }
@@ -902,6 +903,7 @@ export function mergeCanvasRoots(
   return {
     scene,
     artboardId: inserted[0],
+    insertedRootIds: inserted,
     diagnostics
   }
 }
