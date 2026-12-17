@@ -86,26 +86,6 @@ export function SystemSelectionDialog({
     const children = node.subOrganizationWithSpaces ?? []
     return children.length ? children.flatMap(leaves) : node.deptCode ? [node] : []
   })
-  useEffect(() => {
-    if (mode !== "it3") return
-    const requestId = ++domainsRequestId.current
-    setDomainLoading(true)
-    setDomainError("")
-    void window.api.models.getUserInfo().then((user) => leanstarRequirementsApi.getKanbanTroops(user?.sapId || user?.ystId || ""))
-      .then((tree) => {
-        if (domainsRequestId.current !== requestId) return
-        setOrganizationTree(tree.kanbanUserOrgList ?? [])
-        setDomainsLoaded(true)
-      })
-      .catch((error) => {
-        if (domainsRequestId.current === requestId)
-          setDomainError(error instanceof Error ? error.message : "获取机构失败")
-      })
-      .finally(() => {
-        if (domainsRequestId.current === requestId) setDomainLoading(false)
-      })
-    return () => { ++domainsRequestId.current }
-  }, [mode])
   const selectDomain = (next: RequirementDomain | null): void => {
     setDomain(next)
     setEpicCode("")
@@ -126,6 +106,44 @@ export function SystemSelectionDialog({
         if (epicRequestId.current === requestId) setEpicLoading(false)
       })
   }
+
+  useEffect(() => {
+    if (mode !== "it3") return
+    const requestId = ++domainsRequestId.current
+    setDomainLoading(true)
+    setDomainError("")
+    void window.api.models.getUserInfo()
+      .then(async (user) => ({
+        userOrgId: user?.originOrgId?.trim(),
+        tree: await leanstarRequirementsApi.getKanbanTroops(user?.sapId || user?.ystId || "")
+      }))
+      .then(({ userOrgId, tree }) => {
+        if (domainsRequestId.current !== requestId) return
+        const roots = tree.kanbanUserOrgList ?? []
+        setOrganizationTree(roots)
+        setDomainsLoaded(true)
+        const leaves = roots.flatMap(function visit(node): KanbanTroopNode[] {
+          const children = node.subOrganizationWithSpaces ?? []
+          return children.length ? children.flatMap(visit) : node.deptCode ? [node] : []
+        })
+        const matched = leaves.find((node) => node.deptCode === userOrgId)
+        if (matched) {
+          selectDomain({
+            id: matched.deptCode,
+            name: matched.pathName || matched.name,
+            type: "IT_GROUP"
+          })
+        }
+      })
+      .catch((error) => {
+        if (domainsRequestId.current === requestId)
+          setDomainError(error instanceof Error ? error.message : "获取机构失败")
+      })
+      .finally(() => {
+        if (domainsRequestId.current === requestId) setDomainLoading(false)
+      })
+    return () => { ++domainsRequestId.current }
+  }, [mode])
 
   const confirmDomain = async (
     selectedDomain: RequirementDomain,

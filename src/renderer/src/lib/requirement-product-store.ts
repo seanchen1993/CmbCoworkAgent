@@ -25,6 +25,7 @@ export type RequirementPersona = "business" | "design" | "development"
 export type RequirementUserSettings = {
   version: 1
   selectedSystemId: string | null
+  lastSelectedDomainSelection?: RequirementDomainSelection
   domainHistory?: RequirementDomainSelection[]
   selectedDeployUnit?: { deployUnit: string; deployUnitName: string } | null
   deployUnits?: { deployUnit: string; deployUnitName: string }[]
@@ -114,10 +115,18 @@ function readSettings(storage: Storage): RequirementUserSettings {
   const current = parseObject(storage.getItem(REQUIREMENT_SETTINGS_STORAGE_KEY))
   if (current?.version === 1) {
     const quickStart = parseObject(JSON.stringify(current.quickStart ?? {})) ?? {}
+    const lastSelection = current.lastSelectedDomainSelection as RequirementDomainSelection | undefined
     return {
       version: 1,
       selectedSystemId:
         typeof current.selectedSystemId === "string" ? current.selectedSystemId : null,
+      lastSelectedDomainSelection:
+        lastSelection?.domain &&
+        typeof lastSelection.domain.id === "string" &&
+        typeof lastSelection.domain.name === "string" &&
+        ["DIGITAL_PRODUCT", "IT_GROUP"].includes(lastSelection.domain.type)
+          ? lastSelection
+          : undefined,
       domainHistory: Array.isArray(current.domainHistory)
         ? current.domainHistory.filter(
             (item): item is RequirementDomainSelection =>

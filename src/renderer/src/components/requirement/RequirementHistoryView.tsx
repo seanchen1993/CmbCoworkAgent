@@ -1,5 +1,5 @@
 import { useDeferredValue, useEffect, useMemo, useState } from "react"
-import { Database, Plus, Search } from "lucide-react"
+import { Plus, Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -288,7 +288,7 @@ export function RequirementHistoryView({
                 aria-label="需求来源筛选"
               >
                 {sourceFilters.map((filter) => {
-                  return (
+                  const button = (
                     <button
                       key={filter.value}
                       type="button"
@@ -304,6 +304,12 @@ export function RequirementHistoryView({
                       {filter.label}
                     </button>
                   )
+                  return filter.value === "space" ? (
+                    <Tooltip key={filter.value}>
+                      <TooltipTrigger asChild>{button}</TooltipTrigger>
+                      <TooltipContent side="bottom">精益之星-&gt;交付规范-&gt;需求池</TooltipContent>
+                    </Tooltip>
+                  ) : button
                 })}
               </div>
               <div
@@ -389,22 +395,6 @@ export function RequirementHistoryView({
                   onChange={(status) => setSelectedLocalStatus(status as LocalStatus | "")}
                   label="本地需求状态筛选"
                 />
-              )}
-              {sourceFilter === "space" && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      aria-label="查看需求空间数据来源"
-                      className="flex size-8 shrink-0 items-center justify-center rounded-lg text-primary hover:bg-background-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      <Database className="size-4" aria-hidden="true" />
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">
-                    此处数据与「精益之星 → 交付规划 → 需求池」一致。
-                  </TooltipContent>
-                </Tooltip>
               )}
               {sourceFilter === "local" && (
                 <div className="ml-auto flex items-center gap-2">

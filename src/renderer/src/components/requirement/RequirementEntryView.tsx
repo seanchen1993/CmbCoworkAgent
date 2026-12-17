@@ -45,6 +45,7 @@ import {
 import { useAppStore } from "@/lib/store"
 import {
   getRequirementSettings,
+  updateRequirementSettings,
   setRequirementNavigation,
   removeRequirementRelations,
   linkRemoteFeatureToRequirement,
@@ -542,10 +543,18 @@ export function RequirementEntryView({
 
   const startNewRequirement = (source: UploadSource = "file"): void => {
     setNewRequirementSource(source)
-    setDraftDomainSelection(undefined)
-    setDraftSystemId(null)
-    setRequirementDialogOpen(false)
-    setSystemDialogOpen(true)
+    const { selectedSystemId, systemList } = useRequirementStore.getState()
+    const selectedSystem = systemList.find((system) => system.id === selectedSystemId)
+    const settings = getRequirementSettings()
+    const lastSelection = settings.lastSelectedDomainSelection
+    const domainSelection = selectedSystemId === settings.selectedSystemId
+      ? lastSelection
+      : undefined
+    const needsSystemSelection = !selectedSystem
+    setDraftSystemId(selectedSystem?.id ?? null)
+    setDraftDomainSelection(domainSelection)
+    setSystemDialogOpen(needsSystemSelection)
+    setRequirementDialogOpen(!needsSystemSelection)
   }
 
   const createRemoteRequirement = async (feature: RemoteFeature): Promise<void> => {
@@ -1366,6 +1375,10 @@ export function RequirementEntryView({
           onConfirm={(systemId, domainSelection) => {
             setDraftDomainSelection(domainSelection)
             setSelectedSystemId(systemId)
+            updateRequirementSettings((current) => ({
+              ...current,
+              lastSelectedDomainSelection: domainSelection
+            }))
             setDraftSystemId(systemId)
             setSystemDialogOpen(false)
             setRequirementDialogOpen(true)

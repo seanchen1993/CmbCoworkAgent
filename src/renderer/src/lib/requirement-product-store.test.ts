@@ -111,6 +111,27 @@ describe("requirement product lazy hydration", () => {
     })
   })
 
+  it("restores the last topic selection for the next local requirement", () => {
+    const storage = createStorage()
+    vi.stubGlobal("localStorage", storage)
+    initializeRequirementProductState()
+    const selection = {
+      domain: { id: "group-1", type: "IT_GROUP" as const, name: "技改组" },
+      epicRequirementCode: "topic-1",
+      epicRequirementTitle: "专题名称"
+    }
+    updateRequirementSettings((current) => ({
+      ...current,
+      selectedSystemId: "troop-1",
+      lastSelectedDomainSelection: selection
+    }))
+
+    resetRequirementProductStoreForTests()
+    initializeRequirementProductState()
+
+    expect(useRequirementProductStore.getState().settings.lastSelectedDomainSelection).toEqual(selection)
+  })
+
   it("persists a remote origin on a local requirement until that requirement is deleted", () => {
     const storage = createStorage()
     vi.stubGlobal("localStorage", storage)
