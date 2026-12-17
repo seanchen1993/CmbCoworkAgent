@@ -6,7 +6,7 @@ import type { BrowserWindow } from "electron"
 import sharp from "sharp"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
-import { PIXSO_LIMITS } from "../../../../shared/design-canvas-pixso-ipc"
+import { PIXSO_LIMITS, type CanvasPixsoImportFile } from "../../../../shared/design-canvas-pixso-ipc"
 import { CanvasPixsoImporter, readPixsoBundle } from "./pixso-import"
 
 const { pick, decode } = vi.hoisted(() => ({ pick: vi.fn(), decode: vi.fn() }))
@@ -275,6 +275,20 @@ describe("Pixso job lifecycle", () => {
     await started.promise
     importer.cancel(owner.webContents.id, "cancel")
     await expect(staging).resolves.toBeNull()
+  })
+
+  it("stages dropped ZIP bytes through the decoder and rejects renderer-supplied paths", async () => {
+    const archive = await zip({ "design.json": json })
+    const stage = (file: CanvasPixsoImportFile) =>
+      importer.stage(owner, "drop", directory, { mode: "new" }, vi.fn(), vi.fn(), file)
+    await expect(stage(archive as unknown as CanvasPixsoImportFile)).rejects.toThrow("无效的 Pixso 文件")
+    expect(decode).not.toHaveBeenCalled()
+
+    const bytes = Uint8Array.from(await readFile(archive)).buffer
+    decode.mockResolvedValue({ scene: "fixture", diagnostics: [], pages: [] })
+    await expect(stage({ name: "拖入.ZIP", bytes })).resolves.toMatchObject({ fileName: "拖入.ZIP", defaultTitle: "拖入" })
+    expect(pick).not.toHaveBeenCalled()
+    expect(decode).toHaveBeenCalledWith(expect.objectContaining({ json }), expect.any(AbortSignal), undefined)
   })
 
   it("binds commit to the owner, attachment and command, and retries a revision conflict once confirmed", async () => {

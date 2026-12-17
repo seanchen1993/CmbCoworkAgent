@@ -30,6 +30,7 @@ import {
   type DesignSessionSnapshot
 } from "../src/shared/managed-design-session"
 import type { CanvasDomImportCommit, CanvasDomSource } from "../src/shared/design-canvas"
+import type { CanvasPixsoImportRequest } from "../src/shared/design-canvas-pixso-ipc"
 
 interface CanvasImportFixture {
   mode: string
@@ -504,10 +505,13 @@ try {
           onStatus: () => () => {},
           onJobProgress: () => () => {},
           cancelJob: async () => {},
-          stagePixsoImport: async ({ requestId }: { requestId: string }) => ({
-            jobId: requestId, fileName: "测试 Pixso.zip", defaultTitle: "测试 Pixso",
-            pages: [{ id: "home", name: "首页" }, { id: "detail", name: "明细" }]
-          }),
+          stagePixsoImport: async ({ requestId, file }: CanvasPixsoImportRequest) => {
+            if (!file || new TextDecoder().decode(file.bytes) !== "[]") throw new Error("Missing Pixso file bytes")
+            return {
+              jobId: requestId, fileName: file.name, defaultTitle: "测试 Pixso",
+              pages: [{ id: "home", name: "首页" }, { id: "detail", name: "明细" }]
+            }
+          },
           commitPixsoImport: async (request: CanvasDomImportCommit) => request.mode === "new"
             ? { status: "created", session: await rpc("createPixsoCanvas", request, { type: "local" }, captureWorkspace) }
             : { status: "inserted", revision: request.baseRevision + 1 },
@@ -2641,7 +2645,10 @@ try {
 
   await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
   await page.getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true }).click()
-  await page.getByRole("dialog", { name: "导入 Pixso 到新画布" }).getByRole("button", { name: "创建画布" }).click()
+  const sessionPixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
+  const fixturePixsoFile = { name: "fixture.json", mimeType: "application/json", buffer: Buffer.from("[]") }
+  await sessionPixso.locator('input[type="file"]').setInputFiles(fixturePixsoFile)
+  await sessionPixso.getByRole("button", { name: "创建画布" }).click()
   await page.getByTestId("design-canvas-host").waitFor()
   const pixsoFromHtmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   assert.notEqual(pixsoFromHtmlId, originalHtmlId)
@@ -2652,6 +2659,20 @@ try {
   await page.getByRole("button", { name: "新建设计" }).first().click()
   await page.getByRole("button", { name: "原型压缩包", exact: false }).click()
   const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
+  const dropZone = pixso.getByRole("button", { name: "拖拽文件到此处，或点击选择" })
+  const dropPixsoFile = async (name: string) => {
+    await dropZone.evaluate((element, name) => {
+      const dataTransfer = new DataTransfer()
+      dataTransfer.items.add(new File(["[]"], name))
+      element.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer }))
+    }, name)
+  }
+  await dropPixsoFile("invalid.txt")
+  const pixsoError = pixso.getByRole("alert")
+  await pixsoError.waitFor()
+  assert.equal(await pixsoError.innerText(), "请选择 Pixso 导出的 .zip 或 .json 文件")
+  await dropPixsoFile("fixture.ZIP")
+  await pixso.getByText("fixture.ZIP", { exact: true }).waitFor()
   await pixso.getByText("2 个页面", { exact: true }).waitFor()
   await pixso.getByRole("textbox", { name: "设计稿名称" }).fill("Pixso 导入稿")
   await pixso.getByRole("button", { name: "创建画布", exact: true }).click()
@@ -2662,6 +2683,7 @@ try {
   assert.equal(manager.get(pixsoId).meta.title, "Pixso 导入稿")
   await page.getByRole("button", { name: "插入 Pixso 设计", exact: true }).click()
   const insertPixso = page.getByRole("dialog", { name: "插入 Pixso 设计" })
+  await insertPixso.locator('input[type="file"]').setInputFiles(fixturePixsoFile)
   assert.equal(await insertPixso.getByRole("button", { name: "确认插入" }).isEnabled(), false)
   await insertPixso.getByRole("radio", { name: "明细" }).check()
   await insertPixso.getByRole("button", { name: "确认插入" }).click()

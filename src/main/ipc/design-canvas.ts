@@ -1009,7 +1009,7 @@ export function registerDesignCanvasHandlers(options: {
       : { mode: "new" as const }
     return pixsoImporter.stage(owner, request.requestId, workspace, target, phase => {
       if (!event.sender.isDestroyed()) event.sender.send(CANVAS_API.jobProgress, { jobId: request.requestId, phase })
-    }, assertCurrent)
+    }, assertCurrent, request.file)
   })
   ipcMain.handle(CANVAS_API.commitPixsoImport, async (event, request: CanvasPixsoImportCommit) => {
     if (request?.mode !== "new" && request?.mode !== "insert") throw new Error("无效的 Pixso 导入方式")
