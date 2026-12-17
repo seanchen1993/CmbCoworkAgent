@@ -94,6 +94,7 @@ export interface BotViewState {
   /** Permanently removed list entries for revoked groups; source records and tasks stay intact. */
   deletedImConversationIds?: string[]
   imHistoryCollapsed?: boolean
+  projectListMode?: "collapsed" | "compact" | "all"
   sections: BotSidebarSection[]
 }
 

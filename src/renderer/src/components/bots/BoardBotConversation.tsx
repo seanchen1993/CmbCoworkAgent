@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
+import { FolderOpen } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { botWorkClient } from "@/lib/bot-work-client"
@@ -13,7 +14,7 @@ import { useBoardRead, useProjectBotConfig } from "../task-board/use-task-board"
 import { ProjectZhaohuBadge } from "../task-board/ProjectZhaohuBadge"
 
 export function BoardBotConversation({
-  client, destination, onOpenWork, onReturn, returnLabel, embedded, hideProjectHeader, projectName, onRequestBindBot
+  client, destination, onOpenWork, onReturn, returnLabel, embedded, hideProjectHeader, showProjectOwner, projectName, onRequestBindBot
 }: {
   client: BotClient
   destination: BotConversationDestination
@@ -22,6 +23,7 @@ export function BoardBotConversation({
   returnLabel?: string
   embedded?: boolean
   hideProjectHeader?: boolean
+  showProjectOwner?: boolean
   projectName?: string
   onRequestBindBot?: () => void
 }) {
@@ -107,6 +109,7 @@ export function BoardBotConversation({
   const groupId = item?.threadContext?.groupScopeId ?? item?.source?.bindingId
   const imConversation = groupId ? snapshot.imConversations?.find(conversation =>
     conversation.groupScopeId === groupId || conversation.bindingId === groupId) : undefined
+  const projectTitle = projectName || projectConversation?.projectName || "项目主会话"
   return (
     <div className="bots-workspace flex min-h-0 min-w-0 flex-1 flex-col">
       {item && (
@@ -125,9 +128,22 @@ export function BoardBotConversation({
       )}
       {!item && !hideProjectHeader && (
         <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2">
-          <BotAvatar color={bot.color} shape={bot.shape} size={28} />
-          <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{projectName || projectConversation?.projectName || "项目主会话"}</h2>
-          {!embedded && <span className="truncate text-xs text-muted-foreground">{bot.name}</span>}
+          {showProjectOwner ? (
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <FolderOpen size={17} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+              <h2 className="truncate text-sm font-medium" title={projectTitle}>{projectTitle}</h2>
+              <span className="bot-project-owner border-l border-border pl-2" title={`负责 Bot：${bot.name}`}>
+                <BotAvatar color={bot.color} shape={bot.shape} size={18} animated={false} />
+                <span className="truncate">{bot.name}</span>
+              </span>
+            </div>
+          ) : (
+            <>
+              <BotAvatar color={bot.color} shape={bot.shape} size={28} />
+              <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{projectTitle}</h2>
+              {!embedded && <span className="truncate text-xs text-muted-foreground">{bot.name}</span>}
+            </>
+          )}
           {projectId && (
             <ProjectZhaohuBadge
               client={client}

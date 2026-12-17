@@ -9,6 +9,7 @@ import {
   botPinnedConversationIds,
   botSidebarDropPatch,
   botPinDropTarget,
+  projectSidebarRows,
   orderBotConversations,
   orderImConversations,
   filterImConversations,
@@ -18,6 +19,23 @@ import {
 } from "./bot-sidebar-view"
 import type { BotImConversation } from "../../../shared/bots/im-channel"
 import { DEFAULT_BOT_VIEW, type BotViewState } from "../components/bots/view-store"
+
+it("orders projects by the pin grid and resolves same-name projects by Bot id", () => {
+  const bots = new Map(["A", "Z", "其他", "隐藏", "已归档", "删除中"].map(id => [
+    id, { id, name: "小" + id, archived: id === "已归档", deleting: id === "删除中" } as BotDefinition
+  ]))
+  const projects = ["A", "其他", "Z", "隐藏", "已归档", "删除中", "失效"].map((botId, i) => ({
+    botId, projectId: String(i), projectName: "审批", spaceId: "space-" + i, threadId: "thread-" + i
+  }))
+  const owners = (query = "", hidden = false) => projectSidebarRows(
+    projects, bots, ["bot:Z", "group:A", "bot:A"], ["隐藏"], hidden, query
+  ).map(row => row.bot.name)
+  expect(owners()).toEqual(["小Z", "小A", "小其他"])
+  expect(owners("  小z ")).toEqual(["小Z"])
+  expect(owners("", true)).toEqual(["小隐藏"])
+  expect(owners("审批")).toEqual(["小Z", "小A", "小其他", "小隐藏"])
+  expect(owners("其他项目")).toEqual([])
+})
 
 it("prioritizes pending questions over drafts and drafts over history, with bounded Unicode previews", () => {
   expect(botSidebarPreview("等待你确认", "未发送", true)).toEqual({

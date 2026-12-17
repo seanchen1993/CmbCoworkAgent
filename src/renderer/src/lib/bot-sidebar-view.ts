@@ -1,6 +1,7 @@
 import type {
   BotDefinition,
   BotGroup,
+  BotProjectConversation,
   BotConversationActivity
 } from "../../../shared/bots/contracts"
 import type { BotViewState } from "../components/bots/view-store"
@@ -35,6 +36,30 @@ export function orderBotConversations(
   return conversations.sort(
     (a, b) => unread(b) - unread(a) || time(b) - time(a) || key(a).localeCompare(key(b))
   )
+}
+
+/** Projects have their own destination even when several share the same Bot. */
+export function projectSidebarRows(
+  projects: readonly BotProjectConversation[],
+  bots: ReadonlyMap<string, BotDefinition>,
+  pinOrder: readonly string[],
+  hiddenBotIds: readonly string[],
+  showHidden: boolean,
+  query: string
+) {
+  const search = query.trim().toLocaleLowerCase()
+  const hidden = new Set(hiddenBotIds)
+  const rank = new Map(pinOrder.map((key, index) => [key, index]))
+  const rows = projects.flatMap(project => {
+    const bot = bots.get(project.botId)
+    if (!bot || bot.archived || bot.deleting) return []
+    if (search
+      ? ![project.projectName, bot.name, bot.label].some(name => name?.toLocaleLowerCase().includes(search))
+      : hidden.has(bot.id) !== showHidden) return []
+    return [{ project, bot }]
+  })
+  const order = (bot: BotDefinition) => rank.get(`bot:${bot.id}`) ?? pinOrder.length
+  return rows.sort((a, b) => order(a.bot) - order(b.bot))
 }
 
 /** Binding identity, never the title, owns pins, read state and retained history. */

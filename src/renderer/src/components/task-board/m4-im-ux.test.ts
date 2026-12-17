@@ -75,15 +75,34 @@ afterEach(() => {
   useBotViewStore.setState({ hosts: {} })
 })
 
-it("UX-① shows a separate project sidebar row with group, preview and unread state", () => {
+it("UX-① pairs each project with its responsible Bot, group, preview and unread state", () => {
   const markup = renderToStaticMarkup(createElement(BotProjectConversationRows, {
-    conversations: [{ ...config, botId: bot.id, projectName: "审批项目", threadId: "bot-space-a",
+    rows: [{ bot, project: { ...config, botId: bot.id, projectName: "审批项目", threadId: "bot-space-a",
       groupLabel: "审批群", activity: { kind: "project", id: "bot-space-a", updatedAt: 100, version: 1,
-        preview: "审批结果", unread: true }, unread: true }],
-    selectedProjectId: config.projectId, onSelect: noop
+        preview: "审批结果", unread: true }, unread: true } }],
+    selectedProjectId: config.projectId, searching: false, onModeChange: noop, onSelect: noop
   }))
-  for (const label of ["项目 · 审批项目", "已绑定招乎群", "审批结果", "未读动态", 'data-selected="true"'])
+  for (const label of [">关联项目</span>", "关联项目：审批项目，负责 Bot：项目助手", "已绑定招乎群", "审批结果", "未读动态",
+    'data-selected="true"', 'data-bot-unread-count="1"', '>项目助手</span>'])
     expect(markup).toContain(label)
+})
+
+it("keeps the active project and unread links accessible when compact, and searches all rows", () => {
+  const rows = Array.from({ length: 8 }, (_, i) => ({
+    bot, project: { botId: bot.id, projectId: "p" + i, projectName: "项目" + i,
+      spaceId: "space" + i, threadId: "t" + i, unread: i === 5 || i === 7 }
+  }))
+  const render = (mode: "compact" | "collapsed" | "all", searching = false) =>
+    renderToStaticMarkup(createElement(BotProjectConversationRows, {
+      rows, mode, searching, selectedProjectId: "p7", onModeChange: noop, onSelect: noop
+    }))
+  expect(render("compact").match(/class="bot-project-row"/g)).toHaveLength(4)
+  expect(render("compact")).toContain('data-bot-row-key="project:p7"')
+  expect(render("compact")).toContain('data-bot-row-key="projects:more" data-bot-expand-unread="true" data-bot-unread-count="1"')
+  expect(render("collapsed")).toContain('data-bot-unread-count="2"')
+  expect(render("collapsed")).not.toContain('class="bot-project-row"')
+  expect(render("collapsed", true).match(/class="bot-project-row"/g)).toHaveLength(8)
+  expect(render("all").match(/class="bot-project-row"/g)).toHaveLength(8)
 })
 
 it("UX-② mounts project chat in both tab surfaces and preserves the return tab", () => {

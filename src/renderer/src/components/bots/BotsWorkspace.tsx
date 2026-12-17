@@ -13,7 +13,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { botCreateShortcut } from "@/lib/bot-create-shortcut"
 import { BotGroupAvatar } from "./BotGroupAvatar"
-import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react"
 import {
   Archive,
   ArrowLeft,
@@ -68,6 +68,7 @@ import {
   botPinDropTarget,
   botSidebarDropPatch,
   orderBotConversations,
+  projectSidebarRows,
   filterImConversations,
   removeImConversationFromView,
   type BotSidebarDrag,
@@ -794,11 +795,9 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           (showArchived || query.trim() || hiddenIds.includes(bot.id) === showHidden) &&
           `${bot.name} ${bot.label ?? ""}`
             .toLocaleLowerCase()
-            .includes(query.trim().toLocaleLowerCase()) ||
-          (!showArchived && !bot.archived && !!query.trim() && snapshot?.projectConversations?.some(project =>
-            project.botId === bot.id && project.projectName.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())))
+            .includes(query.trim().toLocaleLowerCase())
       ),
-    [snapshot?.bots, snapshot?.projectConversations, showArchived, query, view.hiddenBotIds, showHidden]
+    [snapshot?.bots, showArchived, query, view.hiddenBotIds, showHidden]
   )
   const pinnedIds = view.pinnedBotIds ?? []
   const botById = useMemo(
@@ -1784,8 +1783,15 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           (query.trim() || hiddenGroupIds.includes(group.id) === showHidden) &&
           group.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
       )
+  const pinOrder = botPinnedConversationIds(
+    view,
+    snapshot?.groups.map((group) => group.id)
+  )
+  const projectRows = showArchived ? [] : projectSidebarRows(
+    snapshot?.projectConversations ?? [], botById, pinOrder, hiddenIds, showHidden, query
+  )
   const hasVisibleConversation = Boolean(
-    visible.length || visibleGroups.length || visibleImConversations.length
+    visible.length || visibleGroups.length || visibleImConversations.length || projectRows.length
   )
   const showBotWelcome =
     snapshot &&
@@ -1802,10 +1808,6 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
       : showHidden
         ? "没有隐藏的会话"
         : "暂无会话"
-  const pinOrder = botPinnedConversationIds(
-    view,
-    snapshot?.groups.map((group) => group.id)
-  )
   const ungroupedDropTarget: BotSidebarDrop =
     !showArchived && !showHidden && !query.trim() && sections.length
       ? { kind: "section-body", id: null }
@@ -1918,7 +1920,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
   })
   const sidebarListDropTarget = (event: DragEvent): BotSidebarDrop | null => {
     const target = event.target instanceof Element ? event.target : null
-    if (!target?.closest(".bots-list") || target.closest(".bot-pinned-list")) return null
+    if (!target?.closest(".bots-list") || target.closest(".bot-pinned-list, .bot-project-list")) return null
     return target.closest("[data-bot-row-key], [data-bot-default-section]")
       ? ungroupedDropTarget
       : { kind: "agent-list" }
@@ -2074,16 +2076,6 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
       </BotRowMenu>
     )
   }
-  const renderProjectRows = (bot: BotDefinition) => !bot.archived && !bot.deleting && (
-    <BotProjectConversationRows selectedProjectId={selectedProjectId}
-      conversations={(snapshot?.projectConversations ?? []).filter(project => project.botId === bot.id &&
-        (!query.trim() || project.projectName.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()) ||
-          bot.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())))}
-      onSelect={projectId => {
-        closeNewChat()
-        updateView({ destination: { kind: "project", projectId }, groupId: null, imConversationId: null })
-      }} />
-  )
   const renderConversations = (bots: BotDefinition[], groups: BotGroup[]) => {
     const keys = new Set([
       ...bots.map((bot) => `bot:${bot.id}`),
@@ -2091,10 +2083,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     ])
     return orderedConversations
       .filter((item) => keys.has(`${item.kind}:${item.value.id}`))
-      .map(item => item.kind === "bot" ? <Fragment key={item.value.id}>
-        {renderBotRow(item.value)}
-        {renderProjectRows(item.value)}
-      </Fragment> : renderGroupRow(item.value))
+      .map(item => item.kind === "bot" ? renderBotRow(item.value) : renderGroupRow(item.value))
   }
   const sidebarCollapsed = clampBotPanelWidth("sidebar", view.sidebarWidth) < 180
   const returnToWorkbench = () => useAppStore.getState().setMainView("thread")
@@ -2241,7 +2230,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                 type="button"
                 className="bot-icon-button bot-toolbar-action bot-toolbar-search"
                 aria-label={surfaceSwitcher && sidebarCollapsed ? "展开搜索 Bot" : "搜索 Bot"}
-                title="搜索 Bot"
+                title="搜索 Bot、项目或群聊"
                 onClick={surfaceSwitcher || !searchOpen ? expandSearch : () => setSearchOpen(false)}
               >
                 <Search size={surfaceSwitcher ? 16 : 19} />
@@ -2259,7 +2248,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                       exitSearch()
                     }
                   }}
-                  placeholder="搜索 Bot"
+                  placeholder="搜索 Bot、项目或群聊"
                   aria-label="搜索 Bot"
                 />
                 {query && (
@@ -2340,7 +2329,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                 autoFocus
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索 Bot"
+                placeholder="搜索 Bot、项目或群聊"
                 aria-label="搜索 Bot"
               />
             </label>
@@ -2438,7 +2427,17 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                 })}
               </div>
             )}
-            {pinnedBots.map(bot => <Fragment key={bot.id}>{renderProjectRows(bot)}</Fragment>)}
+            <BotProjectConversationRows
+              rows={projectRows}
+              selectedProjectId={newChat ? undefined : selectedProjectId}
+              searching={Boolean(query.trim())}
+              mode={view.projectListMode}
+              onModeChange={projectListMode => updateView({ projectListMode })}
+              onSelect={projectId => {
+                closeNewChat()
+                updateView({ destination: { kind: "project", projectId }, groupId: null, imConversationId: null })
+              }}
+            />
             {!showArchived &&
               !showHidden &&
               !query.trim() &&
@@ -2746,7 +2745,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
               onClose={closeNewChat}
             />
           ) : selectedProjectId ? (
-            <BoardBotConversation key={selectedProjectId} embedded client={client}
+            <BoardBotConversation key={selectedProjectId} embedded showProjectOwner client={client}
               destination={{ kind: "project", projectId: selectedProjectId }}
               onOpenWork={destination => updateView({ destination })}
               onRequestBindBot={() => updateView({ surface: "board", boardEnabled: true, boardScope: "project",

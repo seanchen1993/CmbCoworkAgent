@@ -348,6 +348,111 @@
   top: 12px;
   right: 12px;
 }
+.bot-pinned-list:has(+ .bot-project-list) {
+  padding-bottom: 12px;
+}
+.bot-project-list {
+  padding: 4px 0 10px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--bot-line);
+}
+.bot-project-heading,
+.bot-project-more {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 30px;
+  padding: 0 10px;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--bot-muted) 70%, var(--bot-text));
+  border-radius: 8px;
+}
+.bot-project-count,
+.bot-project-column {
+  color: var(--bot-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+.bot-project-column {
+  margin-inline-start: auto;
+}
+.bot-project-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto fit-content(38%);
+  align-items: center;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  text-align: start;
+  border-radius: 10px;
+  row-gap: 1px;
+}
+.bot-project-list button:hover {
+  background: color-mix(in srgb, var(--bot-hover) 65%, transparent);
+}
+.bot-project-row[data-selected="true"] {
+  background: var(--bot-hover);
+}
+.bots-workspace .bot-project-list button:focus-visible {
+  outline: 2px solid var(--bot-muted);
+  outline-offset: -2px;
+}
+.bot-project-icon {
+  position: relative;
+  color: var(--bot-muted);
+}
+.bot-project-icon .bot-unread-dot {
+  position: absolute;
+  top: -2px;
+  right: -3px;
+  box-shadow: 0 0 0 2px var(--bot-panel);
+}
+.bot-project-name {
+  margin-inline-start: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bot-project-group {
+  color: var(--bot-muted);
+  margin-inline-start: 4px;
+}
+.bot-project-owner {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex-shrink: 0;
+  max-width: 38%;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 18px;
+  color: color-mix(in srgb, var(--bot-muted) 48%, var(--bot-text));
+}
+.bot-project-row .bot-project-owner {
+  grid-column: 4;
+  max-width: none;
+  margin-inline-start: 10px;
+}
+.bot-project-row[data-selected="true"] :is(.bot-project-icon, .bot-project-owner) {
+  color: var(--bot-text);
+}
+.bot-project-activity {
+  grid-column: 2 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: 8px;
+  min-width: 0;
+}
+.bot-project-more {
+  padding-inline-start: 34px;
+  font-size: 11px;
+}
 .bot-panel-divider {
   width: 5px;
   flex: 0 0 5px;
@@ -3392,6 +3497,52 @@ button.bot-json-caret:focus-visible {
   .bot-pinned-card .bot-avatar {
     width: 42px;
     height: 42px;
+  }
+  .bot-project-wide,
+  .bot-project-group {
+    display: none;
+  }
+  .bot-project-heading,
+  .bot-project-more {
+    justify-content: center;
+    padding: 0;
+    gap: 2px;
+    font-size: 11px;
+  }
+  .bot-project-heading .bot-project-count {
+    display: none;
+  }
+  .bot-project-row {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+    padding: 6px 2px;
+    row-gap: 3px;
+  }
+  .bot-project-row .bot-project-owner,
+  .bot-project-icon {
+    grid-area: 1 / 1;
+    margin: 0;
+  }
+  .bot-project-row .bot-avatar {
+    width: 26px;
+    height: 26px;
+  }
+  .bot-project-icon {
+    z-index: 1;
+    transform: translate(12px, 8px);
+    padding: 2px;
+    border-radius: 5px;
+    background: var(--bot-panel);
+  }
+  .bot-project-icon > svg {
+    width: 12px;
+    height: 12px;
+  }
+  .bot-project-name {
+    margin: 0;
+    max-width: 100%;
+    font-size: 11px;
+    line-height: 16px;
   }
   .bot-pinned-name,
   .bot-list-item > span.min-w-0,
