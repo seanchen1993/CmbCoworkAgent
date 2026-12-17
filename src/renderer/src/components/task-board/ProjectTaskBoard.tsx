@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { Bot, ChevronDown, ChevronRight, Plus, Search, Settings2 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -65,6 +65,9 @@ export function ProjectTaskBoard({
   const [movePrompt, setMovePrompt] = useState<{ id: string; prompt: BoardMovePrompt }>()
   const [starting, setStarting] = useState(false)
   const [mutatingCardId, setMutatingCardId] = useState<string | null>(null)
+  const inFlightDeleteIdsRef = useRef<Set<string>>(new Set())
+  const hiddenDeletedIdsRef = useRef<Set<string>>(new Set())
+  const [hiddenDeletedIds, setHiddenDeletedIds] = useState<ReadonlySet<string>>(() => new Set())
   const board = client.board
   const creation = boardCreationState(projectId, config.value, deletedProject)
   const refresh = () => {
@@ -130,16 +133,36 @@ export function ProjectTaskBoard({
       refresh()
     }
   }
+  useEffect(() => {
+    if (!page || !hiddenDeletedIdsRef.current.size) return
+    const presentIds = new Set<string>()
+    for (const status of BOARD_COLUMNS) {
+      for (const item of page[status].items) presentIds.add(item.id)
+    }
+    let changed = false
+    for (const id of [...hiddenDeletedIdsRef.current]) {
+      if (!inFlightDeleteIdsRef.current.has(id) && !presentIds.has(id)) {
+        hiddenDeletedIdsRef.current.delete(id)
+        changed = true
+      }
+    }
+    if (changed) setHiddenDeletedIds(new Set(hiddenDeletedIdsRef.current))
+  }, [page])
   const deleteCard = async (work: BotBoardWorkSummary) => {
-    if (!board?.delete || mutatingCardId) return
-    setMutatingCardId(work.id)
+    if (!board?.delete || hiddenDeletedIdsRef.current.has(work.id)) return
+    inFlightDeleteIdsRef.current.add(work.id)
+    hiddenDeletedIdsRef.current.add(work.id)
+    setHiddenDeletedIds(new Set(hiddenDeletedIdsRef.current))
+    if (selectedWorkId === work.id) update({ selectedWorkId: null })
     try {
       await board.delete(boardOperation(work))
-      if (selectedWorkId === work.id) update({ selectedWorkId: null })
+      inFlightDeleteIdsRef.current.delete(work.id)
+      refresh()
     } catch (cause) {
+      inFlightDeleteIdsRef.current.delete(work.id)
+      hiddenDeletedIdsRef.current.delete(work.id)
+      setHiddenDeletedIds(new Set(hiddenDeletedIdsRef.current))
       toast.error(botErrorMessage(cause, "无法删除任务。"))
-    } finally {
-      setMutatingCardId(null)
       refresh()
     }
   }
@@ -213,7 +236,10 @@ export function ProjectTaskBoard({
       <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto px-4 py-3">
         {columns.map(status => {
           const column = page?.[status]
-          const { visible, aged } = splitBoardColumn(column?.items ?? [], appliedHideChatOrigin)
+          const items = hiddenDeletedIds.size
+            ? (column?.items ?? []).filter(item => !hiddenDeletedIds.has(item.id))
+            : (column?.items ?? [])
+          const { visible, aged } = splitBoardColumn(items, appliedHideChatOrigin)
           const acceptsDrag = dragged !== null && boardStatusTargets(dragged).includes(status)
           return (
             <section key={status} aria-label={BOARD_LABELS[status]}

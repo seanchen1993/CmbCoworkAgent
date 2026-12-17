@@ -51,12 +51,14 @@ export function projectBoardCard(work: BotBoardWorkSummary) {
   const approval = work.pendingApprovalRequestId != null ? "待你批准操作" : null
   const running = isBoardWorkRunning(work)
   const runtime = boardRuntimeLabel(work)
-  const subtitle = boardProgress(work) || (work.featureSnapshot?.stageName ?? (work.boardStatus === "todo" && !running ? "尚未开始" : "暂无进展"))
+  const progress = boardProgress(work)
+  const stageInSubtitle = !progress && Boolean(work.featureSnapshot?.stageName)
+  const subtitle = progress || (work.featureSnapshot?.stageName ?? (work.boardStatus === "todo" && !running ? "尚未开始" : "暂无进展"))
   const nextWakeup = work.boardStatus === "in_progress" && !work.dispatchStopped &&
     work.nextWakeupAt != null && work.nextWakeupMode
     ? `${work.nextWakeupMode === "remind_only" ? "下次提醒" : "下次执行"} ${formatBoardTime(work.nextWakeupAt).slice(5, 16)}`
     : null
-  return { origin: ORIGIN_LABELS[work.taskOriginKind], approval, running, runtime, nextWakeup, subtitle }
+  return { origin: ORIGIN_LABELS[work.taskOriginKind], approval, running, runtime, nextWakeup, subtitle, stageInSubtitle }
 }
 
 export function boardStatusTargets(work: BotBoardWorkSummary): BotWorkBoardStatus[] {

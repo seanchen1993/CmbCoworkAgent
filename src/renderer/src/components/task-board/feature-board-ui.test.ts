@@ -105,7 +105,9 @@ describe("M3 Feature 看板入口", () => {
     for (const boardStatus of ["todo", "in_progress", "done"] as const) {
       const work = boardWork({ projectId: "p", featureSlug: "linked", boardStatus, featureSnapshot })
       const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: noOp }))
-      expect(card).toContain("设计 · 已完成")
+      expect(card).toContain(">设计<")
+      expect(card).not.toContain("设计 · ")
+      expect(card.includes("已完成")).toBe(boardStatus !== "done")
       const drawer = renderToStaticMarkup(createElement(TaskDetailDrawer, {
         client, work, onChanged: noOp, onClose: noOp, onOpenWorkThread
       }))
@@ -114,5 +116,51 @@ describe("M3 Feature 看板入口", () => {
       expect(drawer.includes('data-task-field="goal"')).toBe(boardStatus !== "done")
       if (boardStatus === "todo") expect(drawer).toContain("开始托管")
     }
+  })
+
+  it("特性卡在对应看板列中不重复显示阶段名称和进行中状态，异常或告警状态保留标签", () => {
+    const inProgressCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: boardWork({
+        projectId: "p",
+        featureSlug: "quick-sort",
+        boardStatus: "in_progress",
+        featureSnapshot: {
+          projectId: "p",
+          slug: "quick-sort",
+          stageName: "Biz-需求澄清与 PRD",
+          stageStatus: "进行中",
+          featureStatus: "in_progress",
+          updatedAt: 2,
+          attentions: []
+        }
+      }),
+      onOpen: noOp
+    }))
+    expect(inProgressCard).toContain(">Biz-需求澄清与 PRD<")
+    expect(inProgressCard.match(/Biz-需求澄清与 PRD/g)?.length).toBe(2) // title attribute + text content
+    expect(inProgressCard).not.toContain('aria-label="特性状态"')
+    expect(inProgressCard).not.toContain("进行中")
+
+    const blockedStageCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: boardWork({
+        projectId: "p",
+        featureSlug: "quick-sort",
+        boardStatus: "in_progress",
+        featureSnapshot: {
+          projectId: "p",
+          slug: "quick-sort",
+          stageName: "Biz-需求澄清与 PRD",
+          stageStatus: "阻断",
+          featureStatus: "error",
+          updatedAt: 2,
+          attentions: []
+        }
+      }),
+      onOpen: noOp
+    }))
+    expect(blockedStageCard).toContain(">Biz-需求澄清与 PRD<")
+    expect(blockedStageCard).toContain('aria-label="特性状态"')
+    expect(blockedStageCard).toContain(">阻断<")
+    expect(blockedStageCard).not.toContain("Biz-需求澄清与 PRD · 阻断")
   })
 })

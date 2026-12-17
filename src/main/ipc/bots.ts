@@ -2,6 +2,7 @@ import { botWorkReferenceSchema } from "../../shared/bots/work-reference"
 import type { BuiltinRobotManager } from "../services/im/manager"
 import { botThreadOwners } from "../bots/work-owners"
 import { BrowserWindow, powerMonitor, type IpcMain, type IpcMainInvokeEvent } from "electron"
+import { broadcastToRenderers } from "../agent/renderer-stream-mirror"
 import { botImExternalId } from "../../shared/bots/im-channel"
 import { botWorkBrowserScope } from "../../shared/bots/work"
 import type { BotBoardQuery } from "../../shared/bots/work"
@@ -232,7 +233,12 @@ export function registerBotHandlers(
   ipcMain.handle("bots:board:delete", (event, hostId, input) =>
     desktopHost(event, hostId).boardDeleteWork(
       input,
-      deleteThread ? (threadId) => deleteThread(event, threadId, { requireIdle: true }) : undefined
+      deleteThread
+        ? async (threadId) => {
+            await deleteThread(event, threadId, { requireIdle: true })
+            broadcastToRenderers("threads:changed", undefined)
+          }
+        : undefined
     ))
   const desktopAttachmentHost = (event: IpcMainInvokeEvent, hostId: unknown) => {
     if (getChatWindow) assertChatAttachmentWindow(event, getChatWindow)

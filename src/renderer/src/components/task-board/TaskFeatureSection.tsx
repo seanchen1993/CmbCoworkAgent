@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type {
   BotBoardWorkItem,
+  BotWorkBoardStatus,
   BotWorkFeatureAttention,
   BotWorkFeatureSnapshot
 } from "../../../../shared/bots/work"
@@ -16,6 +17,11 @@ import { FEATURE_SESSION_PHASE_LABELS, mergeFeatureSnapshot } from "./board-acti
 import { useBoardRead } from "./use-task-board"
 
 const featureLabels = { todo: "未开始", in_progress: "进行中", done: "已完成", error: "异常", archived: "已归档" }
+const redundantStageStatusByBoard: Partial<Record<BotWorkBoardStatus, ReadonlySet<string>>> = {
+  todo: new Set(["未开始"]),
+  in_progress: new Set(["进行中"]),
+  done: new Set(["已完成"])
+}
 export const FEATURE_SESSIONS_VISIBLE_LIMIT = 3
 
 export async function decideFeatureHumanGate(
@@ -28,13 +34,28 @@ export async function decideFeatureHumanGate(
   if (!result.applied) throw new Error("门禁状态已变化，请刷新后重试")
 }
 
-export function FeatureBadges({ snapshot }: { snapshot: BotWorkFeatureSnapshot }) {
-  const status = snapshot.featureStatus && featureLabels[snapshot.featureStatus]
-  const stage = snapshot.stageName ? [snapshot.stageName, snapshot.featureStatus === "done" ? status : snapshot.stageStatus || status].filter(Boolean).join(" · ") : status
+export function FeatureBadges({
+  snapshot,
+  boardStatus,
+  hideStageName = false
+}: {
+  snapshot: BotWorkFeatureSnapshot
+  boardStatus?: BotWorkBoardStatus
+  hideStageName?: boolean
+}) {
+  const featureStatusLabel = snapshot.featureStatus ? featureLabels[snapshot.featureStatus] : undefined
+  const rawStatus = snapshot.featureStatus === "done"
+    ? featureStatusLabel
+    : snapshot.stageStatus || featureStatusLabel
+  const status = rawStatus && (!boardStatus || !redundantStageStatusByBoard[boardStatus]?.has(rawStatus))
+    ? rawStatus
+    : undefined
+  const stageName = hideStageName ? undefined : snapshot.stageName || undefined
+  const stage = [stageName, status].filter(Boolean).join(" · ")
   const attentions = [...new Map(snapshot.attentions.map(attention => [attention.kind, attention])).values()]
   if (!stage && !attentions.length) return null
   return <span aria-label="特性状态" className="mt-2 flex flex-wrap gap-1">
-    {stage && <Badge variant="outline" className="max-w-full truncate">{stage}</Badge>}
+    {stage && <Badge variant="outline" className="max-w-full truncate normal-case">{stage}</Badge>}
     {attentions.map(({ kind, label }) => <Badge key={kind} variant={kind === "failed" ? "destructive" : "outline"}
       className={kind === "failed" ? undefined : "border-status-warning/40 text-status-warning"}>{label}</Badge>)}
   </span>

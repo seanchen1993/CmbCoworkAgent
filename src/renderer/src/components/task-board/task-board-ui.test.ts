@@ -369,22 +369,48 @@ describe("任务看板交互", () => {
     expect(blockedCard).toContain("border-l-status-warning")
   })
 
-  it("卡片右上角提供更多操作菜单入口，支持直接取消与删除任务", () => {
+  it("卡片右上角提供快捷删除与更多操作按钮，并遵循现有可删规则", () => {
     const todo = boardWork({ boardStatus: "todo", title: "生成周报" })
     const todoCard = renderToStaticMarkup(createElement(TaskCard, {
       work: todo, onOpen: vi.fn(), onCancel: vi.fn(), onDelete: vi.fn()
     }))
     expect(todoCard).toContain('aria-label="更多操作 生成周报"')
+    expect(todoCard).toContain('aria-label="删除任务 生成周报"')
+    expect(todoCard.indexOf('aria-label="更多操作 生成周报"')).toBeLessThan(
+      todoCard.indexOf('aria-label="删除任务 生成周报"')
+    )
+
+    const idleInProgressCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: boardWork({ boardStatus: "in_progress", title: "待清理任务" }),
+      onOpen: vi.fn(), onCancel: vi.fn(), onDelete: vi.fn()
+    }))
+    expect(idleInProgressCard).toContain('aria-label="删除任务 待清理任务"')
+
+    const runningCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: boardWork({ boardStatus: "in_progress", executionState: "running", title: "运行中任务" }),
+      onOpen: vi.fn(), onCancel: vi.fn(), onDelete: vi.fn()
+    }))
+    expect(runningCard).toContain('aria-label="更多操作 运行中任务"')
+    expect(runningCard).not.toContain('aria-label="删除任务 运行中任务"')
+
+    const inReviewCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: boardWork({ boardStatus: "in_review", title: "审核中任务" }),
+      onOpen: vi.fn(), onCancel: vi.fn(), onDelete: vi.fn()
+    }))
+    expect(inReviewCard).toContain('aria-label="更多操作 审核中任务"')
+    expect(inReviewCard).not.toContain('aria-label="删除任务 审核中任务"')
 
     const doneCard = renderToStaticMarkup(createElement(TaskCard, {
       work: boardWork({ boardStatus: "done", title: "已完成任务" }),
       onOpen: vi.fn(), onCancel: vi.fn(), onDelete: vi.fn()
     }))
-    expect(doneCard).toContain('aria-label="更多操作 已完成任务"')
+    expect(doneCard).toContain('aria-label="删除任务 已完成任务"')
+    expect(doneCard).not.toContain('aria-label="更多操作 已完成任务"')
 
     const noActionCard = renderToStaticMarkup(createElement(TaskCard, {
       work: todo, onOpen: vi.fn()
     }))
     expect(noActionCard).not.toContain('aria-label="更多操作 生成周报"')
+    expect(noActionCard).not.toContain('aria-label="删除任务 生成周报"')
   })
 })

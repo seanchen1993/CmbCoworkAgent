@@ -104,10 +104,11 @@ const fixture = vi.hoisted(() => ({
   markWorksRead: vi.fn(),
   listenConversationTransitions: vi.fn(),
   finishConversationTransition: vi.fn(),
-  windowFor: vi.fn((): object | null => ({}))
+  windowFor: vi.fn((): object | null => ({})),
+  allWindows: [] as Array<{ isDestroyed: () => boolean; webContents: { isDestroyed: () => boolean; send: ReturnType<typeof vi.fn> } }>
 }))
 vi.mock("electron", () => ({
-  BrowserWindow: { getAllWindows: () => [], fromWebContents: fixture.windowFor },
+  BrowserWindow: { getAllWindows: () => fixture.allWindows, fromWebContents: fixture.windowFor },
   powerMonitor: { on: vi.fn() }
 }))
 vi.mock("../bots/local-service", () => ({
@@ -213,16 +214,26 @@ it("forwards board comments only from the local desktop frame", () => {
   expect(call("bots:board:comment", "local", input)).toEqual(result)
   expect(fixture.commentBoardWork).toHaveBeenCalledExactlyOnceWith(input)
 })
-it("forwards board deletion only from the local desktop frame", () => {
+it("forwards board deletion only from the local desktop frame and broadcasts threads:changed after deleting thread", async () => {
   const frame = {}
+  const send = vi.fn()
+  fixture.allWindows = [{ isDestroyed: () => false, webContents: { isDestroyed: () => false, send } }]
   const deleteThread = vi.fn(async () => {})
   const call = register(deleteThread, { senderFrame: frame, sender: { mainFrame: frame } })
   const input = { workId: "work-a", operationId: "delete-1", expectedVersion: 3 }
   fixture.boardDeleteWork.mockReturnValue(undefined)
-  expect(() => register(deleteThread)("bots:board:delete", "local", input)).toThrow("本机桌面")
-  expect(fixture.boardDeleteWork).not.toHaveBeenCalled()
-  call("bots:board:delete", "local", input)
-  expect(fixture.boardDeleteWork).toHaveBeenCalledExactlyOnceWith(input, expect.any(Function))
+  try {
+    expect(() => register(deleteThread)("bots:board:delete", "local", input)).toThrow("本机桌面")
+    expect(fixture.boardDeleteWork).not.toHaveBeenCalled()
+    call("bots:board:delete", "local", input)
+    expect(fixture.boardDeleteWork).toHaveBeenCalledExactlyOnceWith(input, expect.any(Function))
+    const deleteThreadCallback = fixture.boardDeleteWork.mock.calls[0]?.[1] as (threadId: string) => Promise<void>
+    await deleteThreadCallback("thread-a")
+    expect(deleteThread).toHaveBeenCalledWith(expect.anything(), "thread-a", { requireIdle: true })
+    expect(send).toHaveBeenCalledWith("threads:changed", undefined)
+  } finally {
+    fixture.allWindows = []
+  }
 })
 it("routes task wakeup reads and writes only from the local desktop frame", () => {
   const frame = {}
