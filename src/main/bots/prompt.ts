@@ -38,7 +38,7 @@ type BoardContext = Pick<BotWorkSummary, "boardStatus" | "taskOriginKind" | "com
 
 function independentTaskContext(task: BotTask, board?: BoardContext): string {
   if (task.workId) {
-    const contract = board ? [
+    const contract = !board ? "" : task.legacyWorkUpdates ? [
       "## Task delivery and status (mandatory)",
       "CRITICAL: Users track progress in the Task Detail page and Inbox; they CANNOT see your normal assistant replies or tool outputs there. Any result, answer, or blocker that the user needs to see MUST be posted via bot_work_comment_add before finishing, or the user will not see it. Never post process chatter, internal instructions, paths or raw tool traces." +
         (board.taskOriginKind !== "manual"
@@ -50,7 +50,15 @@ function independentTaskContext(task: BotTask, board?: BoardContext): string {
       "For an unchanged periodic check skip the comment, report in_progress with waitingExternal=true and summary only. Reporting does not schedule another check. Respect the saved notification conditions.",
       board.completionPolicy === "auto_on_criteria" ? "Use complete_request only with verifiable evidence for the configured rule." : "Only the user may complete or cancel a task.",
       "Current board status: " + board.boardStatus
-    ].join("\n") : ""
+    ].join("\n") : [
+      "## Task delivery and status",
+      "Use only bot_work_update for task reporting, even if history shows older tools. A single call writes BOTH the task comment and its status. Never repeat the old two-call pattern. Give the conclusion in summary, with optional user-facing Markdown in detail. Keep internal instructions, paths, and raw traces private.",
+      "Use status in_review to submit a deliverable for acceptance (including a requested answer), blocked for a blocker needing user action, or in_progress for ongoing work. For external waits set waitingOn. For an unchanged check report in_progress with summary only. A follow-up requires bot_work_set_followup.",
+      "During in_review answer questions without changing status. A direct Task Detail question needs only a final answer. For requested changes report in_progress BEFORE starting the revision, then submit in_review when ready. A comment alone omits status.",
+      board.taskOriginKind !== "manual" ? "Keep the conclusion in your final reply for the main-chat delivery channel. Q&A-only replies during in_review are NOT forwarded." : "",
+      board.completionPolicy === "auto_on_criteria" ? "Use complete_request only with verifiable evidence for the configured rule." : "Only the user may complete or cancel a task.",
+      "Current board status: " + board.boardStatus
+    ].filter(Boolean).join("\n")
     const reporting = board?.taskOriginKind === "manual"
       ? "Deliver here in this task. Do not send a separate message to the main chat."
       : task.origin.kind === "schedule"
@@ -266,6 +274,11 @@ export function buildBotPrompt(
         return BOT_INTRODUCTION_CONTEXT
       case "user":
         if (task.workId && (task.requestId.startsWith("board-comment-") || task.requestId.startsWith("board-reject-"))) {
+          if (!task.legacyWorkUpdates) {
+            if (task.origin.boardComment && board?.boardStatus === "in_review")
+              return "Task Detail page: for a pure question about the submitted work, just answer in your final reply. The host posts it as a comment. Only begin a revision if requested."
+            return "This request came from the Task Detail page. Use bot_work_update for the result, combining the answer and status in one call. Omit status for a standalone comment."
+          }
           return "This turn is a comment or revision request submitted by the user on the Task Detail page. The user only views the task comment timeline and cannot see your normal assistant replies or tool output; you MUST reply via bot_work_comment_add."
         }
         return "This turn is a direct user request in your private conversation."

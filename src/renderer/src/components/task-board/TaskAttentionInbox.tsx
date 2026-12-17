@@ -7,7 +7,7 @@ import type { BotBoardPage, BotBoardPendingApproval, BotBoardWorkSummary } from 
 import { BOARD_COLUMNS, BOARD_LABELS, formatBoardRelativeTime } from "./board-format"
 import type { OpenWorkThread } from "./board-actions"
 import { TaskDetailContent } from "./TaskDetailContent"
-import { nextBoardQuery, useBoardRead, useBoardWork } from "./use-task-board"
+import { nextBoardQuery, useBoardBots, useBoardRead, useBoardWork } from "./use-task-board"
 
 export interface AttentionPill {
   label: string
@@ -173,6 +173,7 @@ export function TaskAttentionInbox({
   }, [inboxData, activeWorkId, initialSelectedWorkId, onSelectWork])
 
   const detail = useBoardWork(client, activeWorkId)
+  const { value: bots } = useBoardBots(client)
 
   const refreshAll = useCallback(() => {
     refreshList()
@@ -340,6 +341,7 @@ export function TaskAttentionInbox({
             key={detail.value.id}
             client={client}
             work={detail.value}
+            bot={bots?.find(bot => bot.id === detail.value?.botId)}
             projectName={projectNameFor(detail.value)}
             inDialog={false}
             readEventId={!detail.error && readTarget?.id === detail.value.id ? readTarget.eventId : undefined}

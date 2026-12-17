@@ -1562,6 +1562,39 @@ function fixture(
 }
 
 describe("Bot schedule tool contract", () => {
+  it("lists live plans before old one-shots when history exceeds the model receipt limit", async () => {
+    const old: BotSchedule = {
+      id: "old", botId: "a", version: 2, name: "Reminder", message: "Review", frequency: "once",
+      enabled: false, runAt: "2027-01-01T01:00:00Z", nextRunAt: null,
+      lastTriggeredAt: "2027-01-01T01:00:00Z", timezone: "UTC"
+    }
+    const { schedule } = fixture({ kind: "user" }, [
+      ...Array.from({ length: 201 }, (_, i) => ({ ...old, id: "old-" + i })),
+      { ...old, id: "active", enabled: true, nextRunAt: "2099-05-01T01:00:00Z" },
+      { ...old, id: "queued", pendingOccurrenceId: "accepted" }
+    ])
+    const call = { type: "tool_call" as const, name: "bot_schedule", id: "list", args: { action: "list" } }
+    const list = await schedule.invoke(call)
+    const rows = JSON.parse(list.content)
+    expect(rows).toHaveLength(200)
+    expect(rows.slice(0, 2).map((row: BotSchedule) => row.id)).toEqual(["active", "queued"])
+    expect(botScheduleReceipt(call, list)).toEqual({ action: "list" })
+  })
+
+  it("keeps task plans out of bot_schedule even when visible in the user's snapshot", async () => {
+    const { schedule } = fixture({ kind: "user" }, [{
+      id: "plan", workId: "work", botId: "a", version: 1, desktopWork: true,
+      name: "任务定时计划", message: "个人提醒", frequency: "weekdays", runAtTime: "12:00",
+      enabled: false, nextRunAt: null, timezone: "Asia/Shanghai",
+      taskWakeup: { createdBy: "user", mode: "remind_only", kind: "periodic" }
+    }])
+    const call = { type: "tool_call" as const, name: "bot_schedule" }
+    const list = await schedule.invoke({ ...call, id: "list", args: { action: "list" } })
+    expect(JSON.parse(list.content)).toEqual([])
+    const remove = await schedule.invoke({ ...call, id: "remove", args: { action: "remove", id: "plan" } })
+    expect(remove.content).toContain("不存在该例行任务")
+  })
+
   it("confirms a retried save only for the exact schedule request", async () => {
     const { schedule, saveFollowUp } = fixture()
     const invoke = (id: string, requestKey: string) => schedule.invoke({ type: "tool_call", name: schedule.name, id,

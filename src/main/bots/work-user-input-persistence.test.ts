@@ -104,6 +104,48 @@ describe("M4 persisted work user input", () => {
     })])
   })
 
+  it.each([true, false])("restores the original reporting protocol for an unanswered question (legacy=%s)", legacy => {
+    const f = fixture()
+    f.persist()
+    if (legacy) {
+      // Reopen an in-memory database with the pre-upgrade schema, including its pending input.
+      f.db.run("ALTER TABLE bot_tasks DROP COLUMN work_update_version")
+      f.db.run("ALTER TABLE bot_tasks DROP COLUMN pending_work_update_json")
+    }
+    const store = f.reopen()
+    const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+    cleanups.push(() => host.stop())
+    expect(store.getTask(f.task.id).legacyWorkUpdates).toBe(legacy || undefined)
+    host.boardAnswerQuestion(f.work.id, f.task.id, responseFor(f.request.requestId))
+    const turns = store.pendingTasksForThread(f.work.threadId)
+    expect(turns).toHaveLength(1)
+    expect(turns[0].legacyWorkUpdates).toBe(legacy || undefined)
+    expect(turns[0].origin).toMatchObject({ kind: "work", sourceTaskId: f.task.id })
+  })
+
+  it("settles a saved update once when restarting the model after a successful tool call", async () => {
+    const f = fixture()
+    f.store.transition(f.task.id, "running")
+    f.store.savePendingWorkUpdate(f.task.id, {
+      boardOutcome: { status: "in_review", summary: "核对完毕" },
+      updateNote: { key: "before-restart", body: "两份清单相符" }
+    })
+    f.store.recordWorkModelBoundary(f.task.id, "after-tool", [])
+    const store = f.reopen()
+    const execute = vi.fn(async () => ({ state: "completed" as const, result: "完成" }))
+    const host = new LocalBotHost(store, {
+      acquire: () => ({ release: () => {}, execute }), onAvailable: () => () => {}
+    })
+    cleanups.push(() => host.stop())
+    await vi.waitFor(() => expect(store.getTask(f.task.id).state).toBe("completed"))
+    expect(execute).toHaveBeenCalledTimes(1)
+    expect(store.getBoardWork(f.work.id)).toMatchObject({ boardStatus: "in_review", reviewInfo: { summary: "核对完毕" } })
+    expect(store.pendingWorkUpdate(f.task.id)).toBeUndefined()
+    const again = f.reopen()
+    again.recover()
+    expect(again.boardTimeline(f.work.id).items.filter(e => e.kind === "comment").map(e => e.body)).toEqual(["两份清单相符"])
+  })
+
   it("B01 finishes a staged response idempotently during recovery", () => {
     const f = fixture()
     f.persist()

@@ -1,6 +1,9 @@
 import { ReferenceWorkButton, type ReferenceWork } from "./BotWorkReference"
 import { useId, useRef, useState } from "react"
-import { Plus, Search, ChevronDown, ChevronRight, X, Loader2, Clock3, CirclePause, CircleCheck, CircleAlert, CircleStop, CircleDot, CircleDashed, FolderOpen } from "lucide-react"
+import {
+  Plus, Search, ChevronDown, ChevronRight, X, Loader2, Clock3, CirclePause, CircleCheck,
+  CircleAlert, CircleStop, CircleDot, CircleDashed, FolderOpen
+} from "lucide-react"
 import { resolveBotWorkStatus } from "@/lib/bot/work-status"
 import { LOCAL_BOT_HOST_ID, type BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkItem, BotWorkSummary } from "../../../../shared/bots/work"
@@ -20,6 +23,8 @@ const botWorkStatusIcons = {
   running: Loader2,
   queued: Clock3,
   waiting: CirclePause,
+  review: CircleDot,
+  blocked: CirclePause,
   complete: CircleCheck,
   alert: CircleAlert,
   stopped: CircleStop,
@@ -39,6 +44,7 @@ export function BotWorkStatusIcon({
     aria-hidden="true"
     className={status.icon === "running" ? "bot-work-state-icon motion-safe:animate-spin" : "bot-work-state-icon"}
     data-tone={status.tone}
+    data-icon={status.icon}
     size={20}
   />
 }

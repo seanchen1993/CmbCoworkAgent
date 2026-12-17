@@ -98,7 +98,9 @@ export function BotRecentActivity({ client, botId, threadId, audience, groupId, 
       {open && <div className="bot-recent-list" ref={list} onScroll={event => showWhileScrolling(event.currentTarget)}>
         {visible.map(({ id, title, detail, tone, work, time, status }) => (
           <div className="bot-recent-entry" key={id} data-tone={tone}>
-            <button type="button" className="bot-recent-row" title={title + "\n" + detail} aria-description={detail}
+            <button type="button" className="bot-recent-row"
+              title={title + " · " + status.label + (detail === status.label ? "" : "\n" + detail)}
+              aria-description={detail === status.label ? detail : status.label + " · " + detail}
               aria-label={`查看任务：${title}`} onClick={event => onOpen(work, event.currentTarget)}>
               {tone === "idle" && work.resultConclusion?.kind === "reported" && !work.dispatchStopped
                 ? <CircleCheck size={15} aria-hidden="true" /> : <BotWorkStatusIcon work={work} status={status} />}

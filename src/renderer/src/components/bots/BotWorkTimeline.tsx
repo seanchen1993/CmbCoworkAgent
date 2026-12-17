@@ -45,7 +45,7 @@ export function BotWorkTimeline({
   goal,
   context
 }: {
-  client: Pick<BotClient, "im" | "board">
+  client: Pick<BotClient, "im">
   work: BotWorkItem
   goal: string
   context: ActivityContext
@@ -53,26 +53,9 @@ export function BotWorkTimeline({
   const [all, setAll] = useState(false)
   const { tasks, schedules, onSource } = context
   const events = useMemo(() => recentWorkEvents(work, tasks, goal), [work, tasks, goal])
-  const [wakeups, setWakeups] = useState<BotSchedule[]>([])
-  const next = nextWorkFollowup(work, [...schedules, ...wakeups])
+  const next = nextWorkFollowup(work, schedules)
   const [files, setFiles] = useState<{ message: string; names: string[] }>()
   const { botId, id, resultPublicationId: result, audienceKey } = work
-  useEffect(() => {
-    // The ordinary schedules snapshot deliberately excludes board wakeups.
-    if (!client.board?.listWakeups || work.state === "completed") return
-    let active = true
-    void client.board
-      .listWakeups(id)
-      .then((rows) => {
-        if (active) setWakeups(rows)
-      })
-      .catch(() => {
-        if (active) setWakeups([])
-      })
-    return () => {
-      active = false
-    }
-  }, [client, id, work.state, work.followupEpoch, work.activity?.version])
   useEffect(() => {
     if (!result || !client.im?.shareDetails) return
     let active = true

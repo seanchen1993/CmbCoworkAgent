@@ -23,6 +23,7 @@ import {
 import { TaskBoardService } from "./task-board-service"
 import { waitForAbort } from "../utils/wait-for-abort"
 import { createHash } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { admittedWorkDelivery } from "./work-result-settlement"
 import { lstat, realpath, rm, stat } from "node:fs/promises"
@@ -108,7 +109,7 @@ import {
   type BotGroupHistoryCursor,
   type SendBotGroupMessageInput
 } from "../../shared/bots/contracts"
-import type { BotScheduleEdit, BotScheduleToolEdit, BotStore, BotWorkflowReference, BotWorkScheduleCreation } from "./store"
+import type { BotScheduleEdit, BotScheduleToolEdit, BotStore, BotWorkflowReference, BotWorkScheduleCreation, PendingWorkUpdate } from "./store"
 import type { BotDesktopOperationQuery } from "./desktop-operation"
 import { BotFeatureTurns } from "./feature-turns"
 import { workFeatureOwnerId, type FeatureScope } from "./feature-store"
@@ -332,12 +333,10 @@ export class LocalBotHost {
       groupUpdateReviews?: Map<string, Promise<void>>
       lastGroupUpdate?: string
       reportedDeadlineForWait?: boolean
-      boardOutcome?: BotWorkOutcomeReport
       boardFiles?: BotBoardAttachment[]
       boardDelivered?: true
-      boardComment?: true
       startRevisionReview?: () => void
-    }
+    } & PendingWorkUpdate
   >()
   private readonly deletions = new Map<string, Promise<void>>()
   private readonly workDeletions = new Map<string, Promise<BotWorkDeletionReceipt>>()
@@ -2983,6 +2982,11 @@ export class LocalBotHost {
     const work = this.boardLifecycle.workForSettlement(task)
     if (work && (work.completionPolicy !== "chat_continuous" || (task.origin.kind === "schedule" && task.origin.taskWakeup)))
       this.reportBoardOutcome(taskId, outcome)
+    return this.considerGroupChange(task, change, outcome)
+  }
+
+  private async considerGroupChange(task: BotTask, change: GroupDeliveryChange, outcome: BotWorkOutcomeReport) {
+    const taskId = task.id
     const remainingWork = change.remainingWork ?? outcome.waitingOn ?? outcome.blockedReason
     if (remainingWork && (outcome.status === "in_progress" || outcome.status === "blocked")) {
       if (change.kind === "deadline" && outcome.waitingExternal)
@@ -3054,12 +3058,35 @@ export class LocalBotHost {
     if (!task.workId || !work || work.featureSlug || !["user", "work", "schedule"].includes(task.origin.kind))
       throw new BotError("CONFLICT", "当前执行无法发布任务评论")
     this.store.addBoardBotComment(work, task, input.requestKey, input.body)
-    this.active.get(taskId)!.boardComment = true
+    const run = this.active.get(taskId)!
+    run.boardComment = true
+    this.store.savePendingWorkUpdate(taskId, { boardOutcome: run.boardOutcome, boardComment: true })
     this.changed()
     return { recorded: true }
   }
 
-  reportBoardOutcome(taskId: string, report: BotWorkOutcomeReport) {
+  updateWorkProgress(taskId: string, input: Omit<BotWorkOutcomeReport, "status"> & {
+    status?: BotWorkOutcomeReport["status"]; detail?: string; requestKey?: string; deliveryChange?: GroupDeliveryChange
+  }) {
+    const { status, detail, requestKey, deliveryChange, ...fields } = input
+    const task = this.workToolSource(taskId)
+    if (!task.workId || task.legacyWorkUpdates)
+      throw new BotError("CONFLICT", "本轮任务不支持统一更新")
+    const body = detail ?? fields.summary
+    const key = requestKey ?? createHash("sha256").update(status ? JSON.stringify(input) : body).digest("hex")
+    if (!status) {
+      if (fields.evidence || fields.waitingOn || fields.waitingExternal || fields.blockedReason || fields.actionHint || deliveryChange)
+        throw new BotError("INVALID_INPUT", "仅答疑时只需提供摘要和可选正文，汇报进展请指定状态")
+      return this.addBoardComment(taskId, { requestKey: key, body })
+    }
+    if (deliveryChange && (task.spaceId || !(task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin.groupReplySource)))
+      throw new BotError("CONFLICT", "本任务不能汇报群交付变化")
+    const report = { ...fields, status, ...(status === "in_progress" && fields.waitingOn ? { waitingExternal: true } : {}) }
+    const result = this.reportBoardOutcome(taskId, report, { key, body })
+    return deliveryChange ? this.considerGroupChange(task, deliveryChange, report) : result
+  }
+
+  reportBoardOutcome(taskId: string, report: BotWorkOutcomeReport, note?: PendingWorkUpdate["updateNote"]) {
     const task = this.workToolSource(taskId)
     const work = this.boardLifecycle.workForSettlement(task)
     if (!task.workId || !work || (work.featureSlug && report.status !== "complete_request") ||
@@ -3072,6 +3099,9 @@ export class LocalBotHost {
     if (report.status === "complete_request" && work.completionPolicy !== "auto_on_criteria")
       throw new BotError("INVALID_INPUT", "请提交审核，由用户确认完成")
     const run = this.active.get(taskId)!
+    if (note && run.updateNote?.key === note.key &&
+        (run.updateNote.body !== note.body || !isDeepStrictEqual(run.boardOutcome, report)))
+      throw new BotError("CONFLICT", "更新标识已用于不同内容")
     if (work.boardStatus === "in_review") {
       if (report.status !== "in_progress")
         throw new BotError("CONFLICT", "任务已在审核中。修改前请先上报进行中，单纯答疑无需更新状态。")
@@ -3081,7 +3111,14 @@ export class LocalBotHost {
       this.changed()
     }
     run.boardOutcome = report
+    run.updateNote = note
+    this.store.savePendingWorkUpdate(taskId, { boardOutcome: report, updateNote: note, boardComment: run.boardComment })
     return { recorded: true }
+  }
+
+  needsWorkUpdate(taskId: string): boolean {
+    const run = this.active.get(taskId)
+    return !!run && !run.controller.signal.aborted && !run.steered.size && !run.boardOutcome && !run.boardComment
   }
 
   isQuietTaskWakeup(taskId: string): boolean {
@@ -3677,7 +3714,7 @@ export class LocalBotHost {
 
   private resumeSchedules(): void {
     if (this.stopping || this.faulted) return
-    for (const schedule of this.store.schedules()) {
+    for (const schedule of this.store.schedules("enabled")) {
       const nextOccurrence = schedule.taskWakeup ? computeNextTaskWakeupAt : this.nextSchedule
       if (!schedule.enabled || !schedule.nextRunAt || !nextOccurrence) continue
       const now = schedule.taskWakeup ? this.store.boardTimestamp() : Date.now()
@@ -3701,7 +3738,7 @@ export class LocalBotHost {
     clearTimeout(this.scheduleTimer)
     this.scheduleTimer = undefined
     if (this.stopping || this.faulted) return
-    const due = this.store.schedules()
+    const due = this.store.schedules("enabled")
       .filter(item => item.enabled && item.nextRunAt && (item.taskWakeup || this.nextSchedule))
       .map(item => {
         const expiresAt = item.workMonitor?.expiresAt ?? item.fixedReminder?.expiresAt
@@ -4372,6 +4409,9 @@ export class LocalBotHost {
         if (!stillAllowed()) return false
         if (this.store.getTask(task.id).state !== "queued") return false
         if (!this.store.injectIntoRun(task.id, run.task.id)) return false
+        if (run.task.workId && (task.origin.kind === "user" || task.origin.kind === "work")) {
+          run.boardOutcome = run.updateNote = run.boardComment = undefined
+        }
         run.steered.add(task.id)
         this.changed()
         if (this.store.hasPendingCommandNotifications()) this.wake()
@@ -4868,7 +4908,9 @@ export class LocalBotHost {
         unavailable.add(lane(task))
         continue
       }
+      let pending: PendingWorkUpdate | undefined
       try {
+        if (task.workId) pending = this.store.pendingWorkUpdate(task.id, true)
         if (!schedule) this.store.transition(task.id, "running", null, task.groupSnapshotOrdinal)
       } catch (error) {
         lease.release()
@@ -4881,6 +4923,7 @@ export class LocalBotHost {
         : this.execute(task, lease, controller))
       this.active.set(task.id, {
         botId: task.botId,
+        ...pending,
         task,
         lease,
         controller,
@@ -5144,6 +5187,8 @@ export class LocalBotHost {
               quietCheck: quietBoardCheck,
               settle: source => this.boardLifecycle.settle(source, state, this.store.boardTimestamp(), boardOutcome, {
                 attachments: run?.boardFiles,
+                updateNote: run?.boardComment ? undefined : run?.updateNote,
+                answer: !run?.boardComment && !run?.steered.size && !files?.length ? finalText : undefined,
                 reviewPending: !quietBoardCheck && !!source.workId && this.store.workResultReviewActiveForExecution(source.id),
                 error: reason, verification, runtimePending
               })

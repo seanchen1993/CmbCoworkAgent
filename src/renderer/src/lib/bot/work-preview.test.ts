@@ -56,8 +56,8 @@ function renderPreview(
   return renderToStaticMarkup(createElement(ThreadProvider, {
     children: createElement(BotWorkPreview, {
       client: { markRead: vi.fn() }, foreground: true,
-      work, title: work.title, directoryError: null, backLabel: "返回任务列表", activeTask,
-      onBack() {}, onOpen() {}, onOpenMain() {}, onRetry() {}
+      work, title: work.title, directoryError: null, activeTask,
+      onDismiss() {}, onOpen() {}, onOpenMain() {}, onRetry() {}
     })
   }))
 }
@@ -67,6 +67,8 @@ describe("Bot task preview reply", () => {
     const html = renderPreview({ text: "Progress", partial: false })
     expect(html).toMatch(/<section[^>]*aria-label="任务预览"/)
     expect(html).not.toMatch(/role="dialog"|data-cmb-modal-dialog|bot-work-preview-overlay/)
+    expect(html).not.toMatch(/返回任务列表|关闭任务预览/)
+    expect(html).toMatch(/<h2[^>]*>Report<\/h2>/)
     expect(html).toContain("打开聊天")
   })
 

@@ -279,7 +279,11 @@ async function main() {
       { timeout: 45000 }
     )
     console.log("PASS three live tool requests in their original threads")
-    await page.getByText("Bots", { exact: true }).first().click()
+    const openBots = async () => {
+      await page.getByText("Bots", { exact: true }).first().click()
+      await page.getByRole("group", { name: "视图切换" }).getByRole("button", { name: /^Bots/ }).click()
+    }
+    await openBots()
     const enter = async (name: string) => {
       await page.getByText(name, { exact: true }).first().click()
     }
@@ -290,7 +294,7 @@ async function main() {
       await enter(roomName ?? bot.name)
       if (label === "LOCAL") {
         await page.reload()
-        await page.getByText("Bots", { exact: true }).first().click()
+        await openBots()
         await enter(bot.name)
       }
       const pending = await page.evaluate(
@@ -356,6 +360,7 @@ async function main() {
       await opener.click()
       const dialog = page.getByRole("dialog", { name: "核对输出", exact: true }).last()
       await dialog.getByRole("button", { name: /表格.*对照数据/ }).click()
+      if (label === "B") assert.ok(await page.locator(".bot-work-preview").isVisible(), "在问答弹窗内操作须保留任务预览")
       if (label !== "B") await dialog.getByRole("button", { name: /正文.*阅读结论/ }).click()
       assert.equal(
         await dialog
@@ -423,7 +428,8 @@ async function main() {
     console.log("PASS managed independent task form answered without taking control")
     await enter(cases[1].roomName!)
     await app.evaluate(async () => (globalThis as any).askGroupDirect())
-    const groupForm = area.locator(".bot-im-question .bot-question-input")
+    const groupForm = area.locator(".bot-question-input")
+    await groupForm.getByText(/DIRECT 需要哪些格式/).waitFor()
     await groupForm.getByRole("button", { name: /正文.*阅读结论/ }).click()
     await groupForm.getByRole("button", { name: "继续回答下一题" }).click()
     await groupForm.getByRole("textbox", { name: "自定义回答" }).fill("原群内的自定义答案")

@@ -29,7 +29,7 @@ export interface BotTaskReminder {
 }
 
 export function taskWakeupUserMessage(
-  task: Pick<BotTask, "createdAt" | "message">,
+  task: Pick<BotTask, "createdAt" | "message" | "legacyWorkUpdates">,
   origin: Extract<BotTaskOrigin, { kind: "schedule" }>,
   lastCheck?: BotWorkLastCheck | null
 ): string {
@@ -50,6 +50,6 @@ export function taskWakeupUserMessage(
     `跟进原因：${wakeup.reason || task.message}`,
     ...(snapshot ? [`上次核查快照（仅供参考）：${JSON.stringify(snapshot)}`] : []),
     "请使用现有工具核实实时状态，不要将上次核查快照当成本轮结果，不要执行未经授权的修改、提交或其他外部操作。",
-    "使用 bot_work_report_outcome 汇报实际核查结果。如果仍在等待外部处理，请设置 waitingExternal: true。需要再次检查时，可以调用 bot_work_set_followup。"
+    `使用 ${task.legacyWorkUpdates ? "bot_work_report_outcome" : "bot_work_update"} 汇报实际核查结果。如果仍在等待外部处理，请设置 waitingExternal: true。需要再次检查时，可以调用 bot_work_set_followup。`
   ].join("\n")
 }

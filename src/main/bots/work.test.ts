@@ -727,8 +727,10 @@ describe("durable local independent works", () => {
     const f = fixture()
     const ready = f.create("ready")
     const inTool = f.create("tool")
+    const pending = { boardOutcome: { status: "in_review", summary: "结果" }, updateNote: { key: "one", body: "完整正文" } } as const
     for (const execution of [ready, inTool]) {
       f.store.transition(execution.task.id, "running")
+      f.store.savePendingWorkUpdate(execution.task.id, pending)
       f.store.recordWorkModelBoundary(execution.task.id, "last-model-step", [])
     }
     // The model returned a tool call, but there is no receipt for its outcome yet.
@@ -737,7 +739,9 @@ describe("durable local independent works", () => {
     f.store.recover()
     expect(f.store.getTask(ready.task.id)).toMatchObject({ state: "queued", threadId: ready.work.threadId })
     expect(f.store.taskCheckpoint(ready.task.id)).toBe("last-model-step")
+    expect(f.store.pendingWorkUpdate(ready.task.id)).toEqual(pending)
     expect(f.store.getTask(inTool.task.id).state).toBe("interrupted")
+    expect(f.store.pendingWorkUpdate(inTool.task.id)).toBeUndefined()
     expect(f.store.listWorks(f.bot.id).items).toHaveLength(2)
   })
 

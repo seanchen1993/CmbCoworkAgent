@@ -59,6 +59,7 @@ const fixture = vi.hoisted(() => ({
   >(),
   workToolSource: vi.fn<() => BotTask>(),
   isQuietTaskWakeup: vi.fn<(taskId: string) => boolean>(),
+  needsWorkUpdate: vi.fn<(taskId: string) => boolean>(),
   hasDirectUserRequest: vi.fn<() => boolean>(),
   setBotMessageReaction: vi.fn(() => ({
     revision: 1,
@@ -427,6 +428,7 @@ function port(
         getGroupReference: fixture.groupReference,
         workToolSource: fixture.workToolSource,
         isQuietTaskWakeup: fixture.isQuietTaskWakeup,
+        needsWorkUpdate: fixture.needsWorkUpdate,
         verifyInputFilesForRun: async () => {},
         recordPreparedInput: fixture.preparedInput,
         acceptedHistoricalWorkDelivery: fixture.historicalWorkDelivery,
@@ -519,6 +521,7 @@ beforeEach(() => {
     .mockReturnValue({ ...task, state: "running", origin: { kind: "introduction" } })
   fixture.hasDirectUserRequest.mockReset().mockReturnValue(false)
   fixture.isQuietTaskWakeup.mockReset().mockReturnValue(false)
+  fixture.needsWorkUpdate.mockReset().mockReturnValue(false)
   fixture.directory.mockImplementation((_root, _kind, id) => `/synthetic/workspaces/${id}`)
   fixture.realpathNative.mockReset().mockImplementation(() => {
     throw new Error("Missing synthetic path")
@@ -1824,6 +1827,33 @@ describe("Bot Runtime integration", () => {
     }
   )
 
+  it.each(["start", "revision", "updated", "answer", "legacy"] as const)(
+    "reminds only an unreported manual submission once (%s)", async variant => {
+      const work: BotWorkItem = {
+        id: "work", botId: bot.id, threadId: "bot-work-delivery", parentThreadId: bot.threadId, audienceKey: "desktop",
+        spaceId: null, projectId: null, state: "active", title: "核对", goal: "核对清单", version: 1,
+        createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0, backgroundBusy: false,
+        threadInitialized: true, taskOriginKind: "manual", completionPolicy: "review_required",
+        boardStatus: variant === "answer" ? "in_review" : "in_progress"
+      }
+      fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botWorkId: work.id, botAudienceKey: "desktop" }) })
+      fixture.needsWorkUpdate.mockReturnValue(variant !== "updated")
+      const requestId = variant === "revision" ? "board-reject-test" : variant === "answer" ? "board-comment-test" : "work-start-work"
+      const run: BotTask = { ...task, threadId: work.threadId, workId: work.id, requestId,
+        ...(variant === "legacy" ? { legacyWorkUpdates: true } : {}) }
+      const lease = port(work).acquire(bot, run, work)!
+      try {
+        await lease.execute(new AbortController().signal, vi.fn())
+        const check = fixture.start.mock.lastCall![2].checkFinalDelivery
+        if (variant === "start" || variant === "revision") expect(check?.([])).toContain("bot_work_update")
+        else expect(check?.([])).toBeUndefined()
+        expect(check?.([])).toBeUndefined()
+        if (variant === "legacy" || variant === "answer") expect(check).toBeUndefined()
+      } finally {
+        lease.release()
+      }
+    })
+
   it("T03 appends task wakeup metadata only to the user message and keeps the schedule prefix stable", async () => {
     const scheduledAt = "2026-12-02T01:00:00.000Z"
     const createdAt = Date.parse("2026-12-02T01:30:00Z")
@@ -1870,7 +1900,8 @@ describe("Bot Runtime integration", () => {
       expect(request.message).toContain('"waitingOn":"财务审批"')
       expect(request.message).toContain("旧审批快照")
       expect(request.message).toContain("不要执行未经授权的修改")
-      expect(request.message).toContain("bot_work_report_outcome")
+      expect(request.message).toContain("bot_work_update")
+      expect(request.message).not.toContain("bot_work_report_outcome")
       expect(request.message).toContain("waitingExternal: true")
       expect(context.extraSystemPrompt).toBe(reference.extraSystemPrompt)
       expect(context.extraSystemPrompt).not.toContain("旧审批快照")
@@ -1950,7 +1981,7 @@ describe("Bot Runtime integration", () => {
           await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
           const enabled = completionPolicy !== "chat_continuous"
           expect(fixture.workTools.mock.lastCall?.[4]).toBe(enabled)
-          expect(fixture.start.mock.lastCall?.[2].remotePolicy?.allowedToolNames?.includes("bot_work_report_outcome"))
+          expect(fixture.start.mock.lastCall?.[2].remotePolicy?.allowedToolNames?.includes("bot_work_update"))
             .toBe(enabled)
         } finally {
           lease.release()

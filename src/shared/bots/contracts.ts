@@ -22,6 +22,7 @@ import type {
 export const BOT_PROTOCOL_VERSION = 1 as const
 export const LOCAL_BOT_HOST_ID = "local"
 export const BOT_REQUEST_RECEIPT_LIMIT = 32
+export const BOT_SCHEDULE_LIMIT = 200
 export const BOT_REQUEST_RECEIPT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000
 export interface BotRequestCheck {
   requestId: string
@@ -127,6 +128,8 @@ export interface BotTask {
   readonly spaceId?: string | null
   claimedBoardEpoch?: number
   claimedFollowupEpoch?: number
+  /** Set by the host only for executions admitted before the unified update tool. */
+  readonly legacyWorkUpdates?: true
   boundBoardStatus?: import("./work").BotWorkBoardStatus
   threadContext?: import("./im-channel").BotThreadContext
   /** Frozen by the host, including when the desktop views/continues an external work. */
@@ -218,6 +221,8 @@ export type BotTaskOrigin = {
   | { kind: "mock"; bindingId: string; eventId: string }
   | {
       kind: "user"
+      /** Host-created Task Detail comment, eligible for a direct Q&A reply. */
+      boardComment?: true
       controlMode?: "takeover"
       /** Verified selection for this parent turn, also retained for transcript rendering. */
       workReference?: import("./work-reference").BotWorkReference
@@ -451,6 +456,8 @@ export interface BotTaskWakeup {
 }
 export interface BotSchedule extends BotScheduleInput {
   taskWakeup?: BotTaskWakeup
+  /** Display-only title of the original work in the Bots schedule list. */
+  workTitle?: string
   contextRevision?: number
   /** Host-captured source; cannot be chosen by model or renderer input. */
   sourceTaskId?: string

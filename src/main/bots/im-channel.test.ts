@@ -5458,7 +5458,9 @@ describe("desktop messages to a Zhaohu group", () => {
             { taskId: task.id, key: "check", callId: "check" })
         } else if (task.origin.kind === "work") {
           const outcome = { summary: workerText, waitingExternal: variant !== "ready", status: variant === "ready" ? "in_review" as const : "in_progress" as const }
-          await Promise.all([host.reportGroupDeliveryChange(task.id, change, outcome), host.reportGroupDeliveryChange(task.id, change, outcome)])
+          // An older call from the history and a new update must share the same publication decision.
+          await Promise.all([host.reportGroupDeliveryChange(task.id, change, outcome),
+            host.updateWorkProgress(task.id, { ...outcome, deliveryChange: change })])
           if (variant !== "ready") await host.beforeGroupQuestion(task.id, "核准交期已调整为九点。")
           reviewed = true
         }

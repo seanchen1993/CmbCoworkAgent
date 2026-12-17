@@ -6,7 +6,10 @@ import type {
   BotBoardControlFeatureInput, BotBoardStartWorkInput, BotBoardWorkItem, BotBoardWorkMeta, BotBoardWorkOperation,
   BotWorkBlockedInfo, BotWorkCompletionRule, BotWorkItem, BotWorkLastCheck, BotWorkOutcomeReport, CreateBotDraftWorkInput
 } from "../../shared/bots/work"
-import type { BotStore } from "./store"
+import type { BotStore, PendingWorkUpdate } from "./store"
+import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
+import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
+import { isManualWorkSubmission } from "./work-result-settlement"
 
 export interface BotWorkCompletionVerificationResult {
   verified: boolean
@@ -285,7 +288,8 @@ export class BotWorkBoardLifecycle {
   private enqueue(work: BotBoardWorkItem, message: string, action: string, operationId: string): void {
     const key = createHash("sha256").update(operationId).digest("hex")
     this.store.enqueue({ botId: work.botId, workId: work.id, message,
-      requestId: action === "start" ? `work-start-${work.id}` : `board-${action}-${key}` }, { kind: "user" })
+      requestId: action === "start" ? `work-start-${work.id}` : `board-${action}-${key}` },
+      { kind: "user", ...(action === "comment" ? { boardComment: true as const } : {}) })
   }
 
   private requireStatus(work: BotBoardWorkItem, expected: BotBoardWorkItem["boardStatus"]): void {
@@ -329,6 +333,7 @@ export class BotWorkBoardLifecycle {
   settle(
     task: BotTask, state: BotTaskState, now: number, report?: BotWorkOutcomeReport,
     options: { attachments?: BotBoardWorkItem["attachments"]; reviewPending?: boolean;
+      updateNote?: PendingWorkUpdate["updateNote"]; answer?: string
       error?: string | null; verification?: BotWorkCompletionVerificationResult; runtimePending?: boolean } = {}
   ): void {
     const work = this.workForSettlement(task)
@@ -357,19 +362,40 @@ export class BotWorkBoardLifecycle {
     if (options.attachments?.length && work.taskOriginKind === "manual" && work.boardStatus === "in_progress" &&
         !reviewPending && !task.mockSource && ["user", "schedule", "notification"].includes(task.origin.kind))
       this.store.saveBoardAttachments(task.id, options.attachments)
-    if (!report) return
+    if (!report) {
+      // Task Detail Q&A needs no tool. If a direct manual submission still
+      // lacks a report after the reminder, retain its answer without guessing a status.
+      const question = task.origin.kind === "user" && task.origin.boardComment && !task.legacyWorkUpdates &&
+        work.boardStatus === "in_review"
+      if ((question || isManualWorkSubmission(task, work)) && !reviewPending && !task.mockSource && !options.attachments?.length) {
+        const body = splitBotInlineReasoning(options.answer ?? "").body.trim()
+        if (body && !isBotRoutineSilent(body))
+          this.store.recordWorkUpdateNote(task, { key: "answer", body: body.length <= 30000 ? body :
+            body.slice(0, 29970) + "\n\n…其余内容见完整对话。" }, false)
+      }
+      return
+    }
+    const explicitProgress = options.updateNote && task.origin.kind !== "schedule"
     const check: BotWorkLastCheck = {
       checkedAt: now, summary: verification?.reason || report.summary,
       status: verification?.verified === false || report.status === "blocked" ? "failed"
         : report.waitingExternal ? "waiting_external"
         : report.status === "in_review" || report.status === "complete_request" ? "ready_for_review"
-        : report.evidence ? "progressed" : "unchanged",
+        : report.evidence || explicitProgress ? "progressed" : "unchanged",
       ...(verification?.evidence || report.evidence ? { evidence: verification?.evidence || report.evidence } : {}),
       ...(report.waitingOn ? { waitingOn: report.waitingOn } : {}),
       ...(verification?.verified === false || report.status === "blocked"
         ? work.lastCheck?.lastSuccessAt == null ? {} : { lastSuccessAt: work.lastCheck.lastSuccessAt }
         : { lastSuccessAt: now })
     }
+    // An unchanged check only refreshes the clock. An external wait gets a
+    // single visible entry even if a later check rephrases the same wait.
+    const previous = work.lastCheck
+    const repeated = previous?.status === check.status && previous.waitingOn === check.waitingOn &&
+      (check.status === "waiting_external" || previous.summary === check.summary)
+    if (options.updateNote && report.status !== "complete_request" &&
+        (report.status !== "in_progress" || (check.status !== "unchanged" && !repeated)))
+      this.store.recordWorkUpdateNote(task, options.updateNote, !!reviewPending)
     if (report.status === "blocked") {
       if (reviewPending) {
         this.store.recordBoardReviewIntent(task, "blocked", report.blockedReason || report.summary, report.actionHint)
@@ -387,6 +413,7 @@ export class BotWorkBoardLifecycle {
     if (report?.status === "complete_request" && work.completionPolicy === "auto_on_criteria" && verification) {
       if (verification.verified && meaningful(verification.evidence ?? report.evidence) && !runtimePending &&
           !this.store.boardWorkPending(work, task.id)) {
+        if (options.updateNote) this.store.recordWorkUpdateNote(task, options.updateNote, !!reviewPending)
         transition("done", { lastCheck: check })
       } else {
         transition("in_progress", { lastCheck: { ...check, status: "failed",

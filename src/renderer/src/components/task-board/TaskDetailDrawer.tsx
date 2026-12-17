@@ -4,13 +4,14 @@ import { X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogDescription, DialogOverlay, DialogPortal, DialogTitle } from "@/components/ui/dialog"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import type { BotBoardWorkItem } from "../../../../shared/bots/work"
+import type { BoardBotProfile, BotBoardWorkItem } from "../../../../shared/bots/work"
 import type { BoardMovePrompt, OpenWorkThread } from "./board-actions"
 import { TaskDetailContent, type TaskDetailTab } from "./TaskDetailContent"
 
 export function TaskDetailDrawer({
   client,
   work,
+  bot,
   projectName,
   initialTab,
   initialPrompt,
@@ -21,6 +22,7 @@ export function TaskDetailDrawer({
 }: {
   client: BotClient
   work?: BotBoardWorkItem
+  bot?: BoardBotProfile
   projectName?: string
   initialTab?: TaskDetailTab
   initialPrompt?: BoardMovePrompt
@@ -74,6 +76,7 @@ export function TaskDetailDrawer({
               key={`${work.id}:${initialPrompt ?? ""}`}
               client={client}
               work={work}
+              bot={bot}
               projectName={projectName}
               initialTab={initialTab}
               initialPrompt={initialPrompt}

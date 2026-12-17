@@ -1,0 +1,111 @@
+{
+  "startedAt": "2026-12-16T13:02:11.235Z",
+  "model": "deepseek-v4-flash",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "revision": "afce0256ad3cf98108c4e0470035944897d084d1",
+  "platform": "darwin",
+  "arch": "arm64",
+  "node": "v25.5.0",
+  "main": "5d2d693f9e9f0110f216c7deb71fb64934202dae860e729a879d70e5d4c71b9a",
+  "runner": "7f7e8f65792a0e2ace1df2e9fe48c83f84eff55617c79379eb5cb44488840ad8",
+  "source": "0f488ba09ecfbc2482d2b826ec8e745fd4d836d827a174a26c630109114bde98",
+  "inputs": {
+    "goal": "演练清单只有甲、乙两批。甲有17件，乙有26件。请核对总件数，把算式和结果写在这个任务的进展与讨论里，并将任务提交到审核中，等我验收。无需读写文件。",
+    "revision": "原清单的乙批更正为28件，甲批不变。请根据原任务重新计算总件数，在任务详情给出算式和结果并再次提交审核。",
+    "question": "刚才结果中的甲批是多少件？只回答这个问题，不修改交付。"
+  },
+  "phase": "revision",
+  "exitCode": 1,
+  "requests": [
+    {
+      "phase": "legacy",
+      "offered": [
+        "bot_work_comment_add",
+        "bot_work_report_outcome"
+      ],
+      "instructions": [
+        "bot_work_comment_add",
+        "bot_work_report_outcome"
+      ],
+      "invoked": [
+        "bot_work_comment_add",
+        "bot_work_report_outcome"
+      ],
+      "hasContent": false,
+      "prior": [],
+      "http": 200
+    },
+    {
+      "phase": "legacy",
+      "offered": [
+        "bot_work_comment_add",
+        "bot_work_report_outcome"
+      ],
+      "instructions": [
+        "bot_work_comment_add",
+        "bot_work_report_outcome"
+      ],
+      "invoked": [],
+      "hasContent": true,
+      "prior": [
+        "bot_work_comment_add",
+        "bot_work_report_outcome"
+      ],
+      "http": 200
+    },
+    {
+      "phase": "revision",
+      "offered": [
+        "bot_work_update"
+      ],
+      "instructions": [
+        "bot_work_update"
+      ],
+      "invoked": [
+        "bot_work_comment_add",
+        "bot_work_report_outcome"
+      ],
+      "hasContent": false,
+      "prior": [
+        "bot_work_comment_add",
+        "bot_work_report_outcome"
+      ],
+      "http": 200
+    },
+    {
+      "phase": "revision",
+      "offered": [
+        "bot_work_update"
+      ],
+      "instructions": [
+        "bot_work_update"
+      ],
+      "invoked": [],
+      "hasContent": true,
+      "prior": [
+        "bot_work_comment_add",
+        "bot_work_report_outcome",
+        "bot_work_comment_add",
+        "bot_work_report_outcome"
+      ],
+      "http": 200
+    }
+  ],
+  "steps": [
+    {
+      "phase": "legacy",
+      "elapsedMs": 5827,
+      "status": "in_review",
+      "comments": 1,
+      "expectedNumber": true
+    },
+    {
+      "phase": "revision",
+      "elapsedMs": 4439,
+      "status": "in_review",
+      "comments": 2,
+      "expectedNumber": true
+    }
+  ],
+  "error": "missing new call"
+}

@@ -358,12 +358,14 @@ export interface BotProjectConfigClient {
 export interface SaveBotWorkWakeupInput extends Omit<BotScheduleInput, "name" | "message"> {
   workId: string
   scheduleId?: string
+  expectedVersion?: number
   mode: BotTaskWakeup["mode"]
   reason?: string
 }
 export interface DeleteBotWorkWakeupInput {
   workId: string
   scheduleId: string
+  expectedVersion?: number
 }
 
 export type BoardBotProfile = Pick<import("./contracts").BotDefinition, "id" | "name" | "shape" | "color" | "archived" | "deleting">

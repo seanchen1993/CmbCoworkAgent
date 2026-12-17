@@ -1,5 +1,9 @@
-import { useState, type FormEvent, type Ref } from "react"
-import { SendHorizontal, X } from "lucide-react"
+import { memo, useCallback, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
+import {
+  ArrowDown, ArrowUp, Bot, ChevronDown, CircleCheck, CircleDashed, CirclePause,
+  CirclePlay, CircleX, ClipboardCheck, History, Info, LoaderCircle, MessagesSquare, UserRound, X
+} from "lucide-react"
+import { BotAvatar } from "../bots/BotAvatar"
 import { Button } from "@/components/ui/button"
 import { MarkdownPreview } from "@/components/ui/MarkdownPreview/MarkdownPreview"
 import { cn } from "@/lib/utils"
@@ -8,7 +12,7 @@ import type { UserInputResponse } from "@/types"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotFeatureSession } from "../../../../shared/bots/feature"
 import { BOARD_LABELS, formatBoardTime } from "./board-format"
-import type { BotBoardEvent, BotBoardWorkItem, BotBoardWorkOperation, BotWorkQuestion } from "../../../../shared/bots/work"
+import type { BoardBotProfile, BotBoardEvent, BotBoardWorkItem, BotBoardWorkOperation, BotWorkQuestion } from "../../../../shared/bots/work"
 import {
   boardOperation,
   FEATURE_SESSION_PHASE_LABELS,
@@ -17,41 +21,167 @@ import {
   sendBoardProgress
 } from "./board-actions"
 
-export function TaskCommentTimeline({ messages, error, onRetry, onMore }: {
+const CommentBody = memo(function CommentBody({ body }: { body: string }) {
+  const [expanded, setExpanded] = useState(false)
+  // Limit the rendered excerpt rather than clipping focusable Markdown links.
+  const excerpt = body.slice(0, 420).split("\n", 8).join("\n")
+  const long = excerpt.length < body.length
+  return <>
+    <MarkdownPreview content={long && !expanded ? excerpt.trimEnd() + "…" : body}
+      showHeader={false} showModeToggle={false} botDelivery
+      className="min-w-0 [overflow-wrap:anywhere] [&_.markdown-preview]:p-0 [&_.streaming-markdown>:first-child]:mt-0 [&_.streaming-markdown>:last-child]:mb-0 [&_.streaming-markdown_p]:my-1.5 [&_.streaming-markdown_li]:my-0.5" />
+    {long && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
+      className="mt-1.5 inline-flex items-center gap-1 rounded py-0.5 text-xs font-medium text-muted-foreground hover:text-foreground">
+      {expanded ? "收起" : "展开全文"}<ChevronDown className={cn("size-3.5", expanded && "rotate-180")} />
+    </button>}
+  </>
+})
+
+function ProgressEvent({ event, bot }: { event: BotBoardEvent; bot?: BoardBotProfile }) {
+  const name = event.actor === "user" ? "你" : event.actor === "bot" ? bot?.name || "Bot" : "系统"
+  const stamp = formatBoardTime(event.createdAt)
+  const time = <time title={stamp} dateTime={new Date(event.createdAt).toISOString()}
+    className="shrink-0 text-xs tabular-nums text-muted-foreground">{stamp.slice(11, 16)}</time>
+  if (event.kind === "status" && event.fromStatus && event.toStatus) {
+    const from = BOARD_LABELS[event.fromStatus]
+    const to = BOARD_LABELS[event.toStatus]
+    const [Icon, action] = ({
+      todo: [CircleDashed, "移回了待办"],
+      in_progress: [CirclePlay, event.fromStatus === "todo" ? "开始了任务" :
+        event.fromStatus === "done" ? "重新打开了任务" : "将任务改为进行中"],
+      in_review: [ClipboardCheck, event.actor === "bot" ? "提交了成果，等待验收" : "将任务改为审核中"],
+      blocked: [CirclePause, "将任务标记为已阻塞"],
+      done: [CircleCheck, "标记任务为已完成"],
+      cancelled: [CircleX, "取消了任务"]
+    } as const)[event.toStatus]
+    return <div title={`${name}将状态从「${from}」改为「${to}」`}
+      className="flex items-center gap-2.5 py-0.5 text-xs text-muted-foreground">
+      <div className="flex size-7 shrink-0 items-center justify-center bg-background" aria-hidden="true">
+        <Icon className={cn("size-4", event.toStatus === "done" && "text-status-nominal",
+          event.toStatus === "blocked" && "text-status-warning")} />
+      </div>
+      <div className="flex min-w-0 items-center gap-1">
+        <span className="truncate">{name}</span>
+        <span className="shrink-0">{action}</span>
+      </div>
+      {time}
+    </div>
+  }
+  return <div className="flex items-start gap-2.5">
+    <div className="flex size-7 shrink-0 items-center justify-center bg-background ring-4 ring-background" aria-hidden="true">
+      {event.actor === "bot" && bot ? <BotAvatar color={bot.color} shape={bot.shape} animated={false} size={27} /> :
+        <span className="flex size-7 items-center justify-center rounded-full bg-foreground/[0.065] text-muted-foreground">
+          {event.actor === "user" ? <UserRound className="size-4" /> :
+            event.actor === "bot" ? <Bot className="size-4" /> : <Info className="size-4" />}
+        </span>}
+    </div>
+    <div className="min-w-0 flex-1">
+      <div className="mb-0.5 flex h-7 items-center gap-2">
+        <span className="truncate text-sm font-semibold" title={name}>{name}</span>
+        {time}
+      </div>
+      <CommentBody body={event.body} />
+    </div>
+  </div>
+}
+
+export function TaskCommentTimeline({ messages, bot, error, onRetry, onMore, loadingMore }: {
   messages?: BotBoardEvent[]
+  bot?: BoardBotProfile
   error?: string
   onRetry(): void
   onMore?: () => void
+  loadingMore?: boolean
 }) {
+  const scroll = useRef<HTMLDivElement>(null)
+  const following = useRef(true)
+  const [away, setAway] = useState(false)
+  const anchor = useRef<{ id: number; top: number } | null>(null)
+  const firstId = messages?.[0]?.id
+  const last = messages?.at(-1)
+  const toLatest = useCallback(() => {
+    const node = scroll.current
+    if (node) node.scrollTop = node.scrollHeight
+    following.current = true
+    setAway(false)
+  }, [])
+  const trackPosition = useCallback(() => {
+    const node = scroll.current
+    if (!node) return
+    const distance = node.scrollHeight - node.scrollTop - node.clientHeight
+    following.current = distance < 40
+    setAway(distance > 120)
+  }, [])
+  useLayoutEffect(() => {
+    const node = scroll.current
+    if (!node) return
+    // Keep the last reply visible as the drawer or composer changes size.
+    // Expanding a long comment instead leaves the start of its text in place.
+    const observer = new ResizeObserver(entries => {
+      if (following.current && entries.some(entry => entry.target === node)) toLatest()
+      else trackPosition()
+    })
+    observer.observe(node)
+    const list = node.querySelector("ol")
+    if (list) observer.observe(list)
+    return () => observer.disconnect()
+  }, [toLatest, trackPosition])
+  // A prepend must not move the item the reader was viewing, even when a
+  // date separator or the history button disappears on the last page.
+  useLayoutEffect(() => {
+    const node = scroll.current
+    const point = anchor.current
+    if (!node || !point || firstId === point.id) return
+    const row = node.querySelector<HTMLElement>(`[data-event-id="${point.id}"]`)
+    if (row) node.scrollTop += row.getBoundingClientRect().top - point.top
+    anchor.current = null
+  }, [firstId])
+  useLayoutEffect(() => {
+    if (following.current || last?.actor === "user") toLatest()
+  }, [last?.id, last?.actor, toLatest])
+  const today = formatBoardTime(Date.now()).slice(0, 10)
+  const yesterday = formatBoardTime(Date.now() - 86400000).slice(0, 10)
   return (
-    <section className="space-y-3" aria-label="进展与讨论">
-      {error && <div className="flex items-center gap-2 text-sm text-destructive" role="alert">
-        {error}<Button size="sm" variant="outline" onClick={onRetry}>重试</Button>
-      </div>}
-      {onMore && <Button variant="ghost" size="sm" onClick={onMore}>查看更早记录</Button>}
-      {!error && !messages?.length && <p className="py-6 text-center text-sm text-muted-foreground">
-        {messages ? "暂无进展与讨论记录。" : "正在读取任务进展…"}
-      </p>}
-      <ol className="space-y-3">
-        {messages?.map(event => {
-          const author = event.actor === "user" ? "你" : event.actor === "bot" ? "Bot" : "系统"
-          const time = <time className="shrink-0 tabular-nums" title={formatBoardTime(event.createdAt)}>
-            {formatBoardTime(event.createdAt).slice(5, 16)}
-          </time>
-          if (event.kind === "status" && event.fromStatus && event.toStatus) {
-            return <li key={event.id} className="flex justify-between gap-2 px-2 text-xs text-muted-foreground">
-              <span>{author}将状态从「{BOARD_LABELS[event.fromStatus]}」改为「{BOARD_LABELS[event.toStatus]}」</span>
-              {time}
+    <section className="relative min-h-0 flex-1" aria-label="进展与讨论">
+      <div ref={scroll} className="h-full overflow-y-auto overscroll-contain px-5 py-4 [overflow-anchor:none]" onScroll={trackPosition}>
+        {error && <div className="mb-3 flex items-center justify-center gap-2 text-sm text-destructive" role="alert">
+          {error}<Button size="sm" variant="outline" onClick={onRetry}>重试</Button>
+        </div>}
+        {onMore && !error && <button type="button" disabled={loadingMore}
+          className="mx-auto mb-3 flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+          onClick={() => {
+            const row = scroll.current?.querySelector<HTMLElement>("[data-event-id]")
+            if (row && firstId != null) anchor.current = { id: firstId, top: row.getBoundingClientRect().top }
+            onMore()
+          }}>
+          <History className="size-3.5" />{loadingMore ? "正在加载…" : "查看更早记录"}
+        </button>}
+        {!error && !messages?.length && <div className="flex min-h-full flex-col items-center justify-center gap-3 text-sm text-muted-foreground" role="status">
+          <MessagesSquare className="size-7 stroke-[1.5] opacity-60" />
+          {messages ? "还没有进展与讨论" : "正在读取任务进展…"}
+        </div>}
+        <ol>
+          {messages?.map((event, index) => {
+            const day = formatBoardTime(event.createdAt).slice(0, 10)
+            const showDate = index ? day !== formatBoardTime(messages[index - 1].createdAt).slice(0, 10) : day !== today
+            return <li key={event.id} data-event-id={event.id} className="relative pb-4 last:pb-0">
+              {showDate && <div className="mb-4 flex items-center gap-3 text-xs text-muted-foreground">
+                <span className="h-px flex-1 bg-border/70" />
+                {day === today ? "今天" : day === yesterday ? "昨天" : day}
+                <span className="h-px flex-1 bg-border/70" />
+              </div>}
+              <div className="relative">
+                {index < messages.length - 1 && <div className="absolute -bottom-4 left-3.5 top-5 w-px bg-border/80" />}
+                <div className="relative"><ProgressEvent event={event} bot={bot} /></div>
+              </div>
             </li>
-          }
-          return <li key={event.id} className={cn("space-y-1.5 rounded-xl border px-3.5 py-2.5",
-            event.actor === "user" ? "border-primary/20 bg-primary/5" : "border-border/80 bg-muted/25")}>
-            <div className="flex justify-between text-xs text-muted-foreground">{author}{time}</div>
-            <MarkdownPreview content={event.body} showHeader={false} showModeToggle={false}
-              botDelivery className="[&_.markdown-preview]:p-0 text-sm" />
-          </li>
-        })}
-      </ol>
+          })}
+        </ol>
+      </div>
+      {away && <button type="button" onClick={toLatest} title="回到最新" aria-label="回到最新"
+        className="absolute bottom-3 right-5 flex size-8 items-center justify-center rounded-full border border-border bg-background shadow-sm hover:bg-muted">
+        <ArrowDown className="size-4" />
+      </button>}
     </section>
   )
 }
@@ -106,6 +236,7 @@ export function TaskStickyComposer({
 
   const questionCount = question?.request.questions.length ?? 0
   const isRevision = revisionMode && boardStatus === "in_review"
+  const submitLabel = sending ? "发送中…" : isRevision ? "提交意见" : "发送"
   let placeholder = isRevision
     ? "输入修改意见，发送后退回给 Bot 返工…"
     : boardStatus === "in_review"
@@ -157,10 +288,7 @@ export function TaskStickyComposer({
 
   return (
     <form
-      className={cn(
-        "shrink-0 space-y-2 border-t border-border bg-background px-4 py-3 transition-colors",
-        isRevision && "bg-primary/5"
-      )}
+      className="shrink-0 space-y-2 bg-background px-4 pb-4 pt-2"
       onSubmit={event => void submit(event)}
     >
       {featureTarget && (
@@ -200,36 +328,40 @@ export function TaskStickyComposer({
         </div>
       )}
       {isRevision && (
-        <div className="flex items-center justify-between gap-2 text-xs text-primary">
-          <span className="font-medium">正在填写修改意见（发送后将退回给 Bot 返工）</span>
+        <div className="flex items-center justify-between gap-2 px-1 text-xs text-foreground">
+          <span><strong className="font-semibold">修改意见</strong><span className="ml-2 text-muted-foreground">提交后退回给 Bot 返工</span></span>
           {onExitRevisionMode && (
             <button
               type="button"
               onClick={onExitRevisionMode}
-              className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+              className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
               aria-label="退出修改意见模式"
             >
-              <X className="size-3" />
+              <X className="size-3.5" />
             </button>
           )}
         </div>
       )}
       <div
         className={cn(
-          "flex items-end gap-2 rounded-xl border border-input bg-background px-3 py-2 transition-shadow focus-within:ring-2 focus-within:ring-ring/40",
-          isRevision && "border-primary/60 ring-2 ring-primary/20"
+          "flex items-end gap-2 rounded-2xl border border-border bg-[var(--bot-elevated,var(--background))] py-2 pl-4 pr-2 shadow-sm transition-colors focus-within:border-foreground/35 dark:border-white/15 dark:focus-within:border-white/40",
+          isRevision && "border-foreground/40"
         )}
       >
         <textarea
           ref={inputRef}
-          rows={2}
+          rows={1}
           aria-label="评论或补充指令"
-          className="max-h-32 min-h-[2.5rem] w-full flex-1 resize-none bg-transparent text-sm outline-none placeholder:text-muted-foreground disabled:opacity-50"
+          className="max-h-32 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm leading-5 outline-none [field-sizing:content] placeholder:text-muted-foreground disabled:opacity-50"
           placeholder={placeholder}
           value={draft}
           maxLength={30000}
           disabled={sending || disabled}
-          onChange={event => setDraft(event.target.value)}
+          onChange={event => {
+            setDraft(event.target.value)
+            setSendStatus("")
+            setSendError("")
+          }}
           onKeyDown={event => {
             if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing ||
                 event.nativeEvent.keyCode === 229) return
@@ -240,15 +372,18 @@ export function TaskStickyComposer({
         <Button
           type="submit"
           size="sm"
-          className="shrink-0 rounded-lg"
+          aria-label={submitLabel}
+          title={submitLabel + "（Enter），Shift + Enter 换行"}
+          className={cn("h-8 shrink-0 rounded-full", !isRevision && "size-8 p-0 disabled:opacity-35")}
           disabled={sending || disabled || !draft.trim()}
         >
-          <SendHorizontal className="size-3.5" aria-hidden="true" />
-          {sending ? "发送中…" : isRevision ? "提交意见" : "发送"}
+          {sending ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> :
+            isRevision ? submitLabel : <ArrowUp className="size-4" aria-hidden="true" />}
         </Button>
       </div>
       {sendError && <p role="alert" className="text-xs text-destructive">{sendError}</p>}
-      {sendStatus && <p role="status" className="text-xs text-muted-foreground">{sendStatus}</p>}
+      {sendStatus && <p role="status" className={cn("text-xs text-muted-foreground",
+        !featureTarget && sendStatus === "评论已发送。" && "sr-only")}>{sendStatus}</p>}
     </form>
   )
 }

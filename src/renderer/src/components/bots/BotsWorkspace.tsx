@@ -959,9 +959,11 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     const work = [...works.priority, ...works.items].find(item => item.id === workId)
     openWorkPreview(workId, detailTriggerRef.current, work?.title ?? "任务")
   }, [canPreviewWork, activeWorkId, selectWork, openWorkPreview, works.items, works.priority])
-  const closeWorkPreview = () => {
+  const closeWorkPreview = (restoreFocus: boolean) => {
     const previous = workPreviewReturn.current
     dismissWorkPreview()
+    // Pointer dismissal leaves focus and scroll with the user's new target.
+    if (!restoreFocus) return
     const navigation = workPreviewNavigation.current
     requestAnimationFrame(() => {
       // A fast quote or another navigation can focus the composer before this frame.
@@ -2729,8 +2731,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   activeTask={previewWork ? tasksByThread.get(previewWork.threadId)?.findLast((task) =>
                     !task.injectedInto && (task.state === "running" || task.state === "waiting_user")) : undefined}
                   directoryError={previewWork?.deletionCommitted ? "任务已删除。" : works.previewError ?? works.error}
-                  backLabel={detailOpen && detailTab === "details" ? "返回任务列表" : "关闭任务预览"}
-                  onBack={closeWorkPreview}
+                  onDismiss={closeWorkPreview}
                   onOpen={() => void openPreviewConversation()}
                   onOpenMain={previewWork && previewWork.parentThreadId === parentThreadId ? () => {
                     if (previewWork.resultPublicationId && jumpToParent) jumpToParent(previewWork.resultPublicationId)

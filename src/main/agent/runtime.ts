@@ -38,6 +38,7 @@ import { TurnTraceRecorder } from "./trace/turn-trace-recorder"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
 import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import { filterTaskSubagentTools } from "./runtime-tool-catalog"
+import { compatibilityToolMiddleware } from "./compatibility-tools"
 /* eslint-disable @typescript-eslint/no-unused-vars */
 // Runtime: agent lifecycle and middleware orchestration
 import {
@@ -3419,6 +3420,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       // task-mmd must not observe a tool that never runs. Mirrors Claude Code's
       // validate-before-permissions order.
       createMalformedToolCallGuardMiddleware(),
+      ...compatibilityToolMiddleware(tools),
       ...(botResultReport || botResultReview ? [createBotResultReportMiddleware(botResultReview)] : []),
       ...(botSkillDispatch ? [createBotSkillDispatchMiddleware()] : []),
       ...(loopGuardsEnabled

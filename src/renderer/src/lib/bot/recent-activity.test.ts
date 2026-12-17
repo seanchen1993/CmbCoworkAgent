@@ -60,6 +60,37 @@ it("keeps a question in the timeline without replacing or promoting the earlier 
     .toMatchObject({ time: 50, detail: "查询失败", tone: "error" })
 })
 
+it("仅将明确退回的操作标为修改要求，新旧评论和原任务追问均为任务讨论", () => {
+  const discussion: BotTask = { ...question, threadId: work.threadId, workId: work.id,
+    requestId: "board-comment-now", origin: { kind: "user", boardComment: true }, message: "修改了哪些地方？" }
+  const old = { ...discussion, origin: { kind: "user" as const }, legacyWorkUpdates: true as const }
+  const turns: BotTask[] = [
+    discussion,
+    { ...old, id: "old", requestId: "board-comment-old", createdAt: 24 },
+    { ...old, id: "direct", requestId: "direct", createdAt: 23 },
+    { ...old, id: "revision", requestId: "board-reject-abc", createdAt: 22, message: "能按周拆分吗？" },
+    { ...old, id: "new-revision", requestId: "board-reject-new", createdAt: 21, legacyWorkUpdates: undefined }
+  ]
+  const events = recentWorkEvents(work, turns, "")
+  expect(events.slice(0, 5).map(e => e.label)).toEqual(["任务讨论", "任务讨论", "任务讨论", "修改要求", "修改要求"])
+  expect(events[0].text).toBe("修改了哪些地方？")
+  expect(events[3].text).toBe("能按周拆分吗？")
+})
+
+it("验收和业务阻塞展示不同图标，保留有效摘要和已有状态的去重规则", () => {
+  const reviewed: BotWorkItem = { ...work, boardStatus: "in_review",
+    recentProgress: { checkedAt: 35, status: "ready_for_review", summary: "已核对 **45 件**" } }
+  const blocked: BotWorkItem = { ...work, id: "blocked", boardStatus: "blocked",
+    blockedInfo: { kind: "business", reason: "缺少清单", sinceAt: 34 },
+    recentProgress: { checkedAt: 34, status: "failed", summary: "缺少清单" } }
+  expect(recent([], [reviewed, blocked])).toMatchObject([
+    { detail: "已核对 45 件", status: { icon: "review" } },
+    { detail: "缺少清单", status: { icon: "blocked" } }
+  ])
+  expect(recentWorkEvents(reviewed, [], "")[0]).toMatchObject({ label: "待验收", tone: "review", text: "已核对 45 件" })
+  expect(recentWorkEvents(blocked, [], "").filter(event => event.text === "缺少清单")).toHaveLength(1)
+})
+
 it("shows one follow-up per actual dispatch, using the parent user's wording and no review prompts", () => {
   const followup: BotTask = { ...question, requestId: "followup", id: "c", threadId: work.threadId, workId: work.id,
     message: "INTERNAL", createdAt: 26, origin: { kind: "work", sourceTaskId: question.id, dispatch: "follow_up" } }

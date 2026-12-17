@@ -263,6 +263,7 @@ export function ProjectTaskBoard({
             query.refresh()
           }} />}
         {selectedWorkId && <TaskDetailDrawer client={client} work={detail.value} error={detail.error}
+          bot={detail.value && botById.get(detail.value.botId)}
           initialPrompt={movePrompt?.id === selectedWorkId ? movePrompt.prompt : undefined}
           onClose={() => { setMovePrompt(undefined); update({ selectedWorkId: null }) }} onChanged={refresh}
           onOpenWorkThread={(work, target) => {

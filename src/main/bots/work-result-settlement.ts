@@ -1,9 +1,19 @@
 import { isAbsolute, parse, relative, sep } from "node:path"
 import { parseBotWorkAttachmentHref, parseBotWorkHistoryHref } from "../../shared/bots/work-history"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
-import type { BotResultDelivery } from "../../shared/bots/work"
+import type { BotResultDelivery, BotWorkSummary } from "../../shared/bots/work"
 import type { BotTask, BotTaskState } from "../../shared/bots/contracts"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
+
+/** Only Task Detail starts and requested revisions have no separate
+ * conversation to deliver to. Never apply this to chat, checks or old runs. */
+export function isManualWorkSubmission(task: BotTask, work: BotWorkSummary): boolean {
+  return !task.legacyWorkUpdates && !task.mockSource && task.origin.kind === "user" &&
+    !task.origin.groupReplySource && task.workId === work.id && !work.featureSlug &&
+    work.taskOriginKind === "manual" && work.completionPolicy === "review_required" &&
+    work.boardStatus === "in_progress" &&
+    (task.requestId === `work-start-${work.id}` || task.requestId.startsWith("board-reject-"))
+}
 
 export interface BotWorkResultAttachmentReference {
   sourceTaskId: string

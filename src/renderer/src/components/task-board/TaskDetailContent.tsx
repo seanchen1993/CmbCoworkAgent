@@ -38,6 +38,8 @@ import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import {
   botWorkBrowserScope,
+  type BoardBotProfile,
+  type BotBoardTimeline,
   type BotBoardControlFeatureInput,
   type BotBoardFeatureStartOption,
   type BotBoardWorkItem,
@@ -71,19 +73,30 @@ function useBoardCommentHistory(client: BotClient, work: BotBoardWorkItem) {
   const id = work.id
   const scope = useMemo(() => ({ client, id }), [client, id])
   const [pages, setPages] = useState(1)
-  const read = useCallback(async () => {
+  const cache = useRef<{ scope: typeof scope; page: BotBoardTimeline & { pages: number } } | null>(null)
+  const read = useCallback(async (signal: AbortSignal) => {
     const board = client.board!
-    const page = await board.timeline(id)
-    for (let i = 1; i < pages && page.beforeId; i++) {
-      const older = await board.timeline(id, page.beforeId)
-      page.items.unshift(...older.items)
-      page.beforeId = older.beforeId
+    const previous = cache.current?.scope === scope ? cache.current.page : undefined
+    // Prepending needs only the next cursor. On live refresh, reuse the
+    // immutable prefix if the newest page still overlaps the loaded events.
+    const more = previous && previous.pages < pages
+    let page = more ? previous : { ...await board.timeline(id), pages: 1 }
+    if (!more && previous && pages > 1 && page.beforeId) {
+      const overlap = previous.items.findIndex(item => item.id === page.items[0]?.id)
+      if (overlap >= 0) page = { ...previous, commentCount: page.commentCount,
+        items: [...previous.items.slice(0, overlap), ...page.items] }
     }
+    while (!signal.aborted && page.pages < pages && page.beforeId) {
+      const older = await board.timeline(id, page.beforeId)
+      page = { ...page, beforeId: older.beforeId, items: [...older.items, ...page.items], pages: page.pages + 1 }
+    }
+    if (!signal.aborted) cache.current = { scope, page }
     return page
-  }, [client, id, pages])
+  }, [client, id, pages, scope])
   const history = useBoardRead(client, !isFeatureBoardWork(work) && client.board ? read : null,
     "无法读取任务进展。", scope)
-  return { ...history, loadMore: () => setPages(count => count + 1) }
+  return { ...history, loadingMore: !!history.value?.beforeId && history.value.pages < pages,
+    loadMore: () => setPages(count => count + 1) }
 }
 
 export type TaskDetailTab = "overview" | "discussion" | "schedule"
@@ -145,6 +158,7 @@ type TaskTextField = "title" | "goal"
 
 export interface TaskDetailContentProps {
   client: BotClient
+  bot?: BoardBotProfile
   work: BotBoardWorkItem
   projectName?: string
   initialTab?: TaskDetailTab
@@ -161,6 +175,7 @@ export interface TaskDetailContentProps {
 
 export function TaskDetailContent({
   client,
+  bot,
   work: currentWork,
   projectName,
   initialTab = "overview",
@@ -220,6 +235,7 @@ export function TaskDetailContent({
   const showZhaohuSync = Boolean(board && spaceImConfigured)
   const showScheduleTab = !isFeatureCard || showZhaohuSync
   const effectiveTab: TaskDetailTab = activeTab === "schedule" && !showScheduleTab ? "overview" : activeTab
+  const discussing = !isFeatureCard && effectiveTab === "discussion"
 
   const { id: workId, botId } = work
   const readFeatureDetail = useCallback(
@@ -281,7 +297,7 @@ export function TaskDetailContent({
     ? questionSendError?.message
     : undefined
 
-  const { value: timeline, error: historyError, refresh: refreshHistory, loadMore } = useBoardCommentHistory(client, work)
+  const { value: timeline, error: historyError, refresh: refreshHistory, loadMore, loadingMore } = useBoardCommentHistory(client, work)
 
   const answerQuestion = async (response: UserInputResponse) => {
     if (!question || answering || response.requestId !== question.request.requestId)
@@ -1213,13 +1229,20 @@ export function TaskDetailContent({
         )}
 
         {!isFeatureCard && status === "in_review" && (
-          <section className="space-y-2.5 rounded-xl border border-primary/30 bg-primary/5 p-3.5" aria-label="待确认成果">
-            <div className="space-y-1">
+          <section className={discussing
+            ? "flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/60 px-3 py-2"
+            : "space-y-2.5 rounded-xl border border-primary/30 bg-primary/5 p-3.5"} aria-label="待确认成果">
+            {discussing ? <div className="min-w-0 flex-1 basis-32">
+              <p className="text-xs font-medium">待你验收</p>
+              {work.reviewInfo?.summary && <p className="mt-0.5 truncate text-xs text-muted-foreground" title={work.reviewInfo.summary}>
+                {work.reviewInfo.summary}
+              </p>}
+            </div> : <div className="space-y-1">
               <p className="text-xs font-semibold text-primary">需要你处理 · 审核成果</p>
               <p className="break-words text-sm text-foreground">
                 {work.reviewInfo?.summary || "Bot 已提交阶段成果，请确认是否满足要求。"}
               </p>
-            </div>
+            </div>}
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
@@ -1286,7 +1309,7 @@ export function TaskDetailContent({
       </div>
 
       {/* Single smooth scrolling body — zero nested scrollbars */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
+      <div className={discussing ? "flex min-h-0 flex-1 flex-col" : "min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4"}>
         {effectiveTab === "overview" && (
           <>
             {!isFeatureCard && status !== "in_review" && status !== "blocked" &&
@@ -1436,8 +1459,10 @@ export function TaskDetailContent({
             </section>
           ) : (
             <TaskCommentTimeline
+              bot={bot}
               messages={timeline?.items}
               onMore={timeline?.beforeId ? loadMore : undefined}
+              loadingMore={loadingMore}
               error={historyError}
               onRetry={refreshHistory}
             />
@@ -1487,7 +1512,10 @@ export function TaskDetailContent({
         onChanged={onChanged}
         onSent={() => {
           if (isFeatureCard) refreshFeatureDetail()
-          else if (work.threadInitialized) refreshHistory()
+          else {
+            if (!question) setActiveTab("discussion")
+            refreshHistory()
+          }
         }}
         question={question}
         onAnswer={answerQuestion}

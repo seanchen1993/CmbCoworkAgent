@@ -34,6 +34,7 @@ type Node = ReactElement<{
   maxLength?: number
   "aria-label"?: string
   disabled?: boolean
+  readOnly?: boolean
   role?: string
   value: string | number
   defaultValue?: string
@@ -76,6 +77,7 @@ function fixture(source: BotScheduleInput | "new", work?: { id: string; title: s
         } as BotSchedule)
   const saved: BotScheduleInput[] = []
   const failures: string[] = []
+  const board = { saveWakeup: vi.fn(), deleteWakeup: vi.fn() }
   const saveSchedule = vi.fn(async (_botId: string, input: BotScheduleInput,
     _existing?: BotScheduleEditInput, _desktopWork?: BotDesktopWorkScheduleBinding) => {
     try {
@@ -93,7 +95,7 @@ function fixture(source: BotScheduleInput | "new", work?: { id: string; title: s
         botId: "bot",
         work,
         schedules: schedule ? [schedule] : [],
-        client: { saveSchedule } as unknown as BotClient
+        client: { saveSchedule, board } as unknown as BotClient
       })
     )
   }
@@ -109,6 +111,7 @@ function fixture(source: BotScheduleInput | "new", work?: { id: string; title: s
     saved,
     failures,
     saveSchedule,
+    board,
     render,
     find,
     frequency(next: BotScheduleInput["frequency"]) {
@@ -140,6 +143,46 @@ beforeEach(() => {
 })
 
 describe("routine editor frequency changes", () => {
+  it("prefills the deferred check time rather than the elapsed appointment", () => {
+    const editor = fixture(once, undefined, false, {
+      workId: "work", nextRunAt: "2099-11-01T01:06:00.000Z", timezone: "Asia/Shanghai",
+      taskWakeup: { createdBy: "bot", mode: "check_in", kind: "bot_followup" }
+    })
+    expect(editor.field("datetime-local").props.defaultValue).toBe("2099-11-01T09:06")
+  })
+
+  it("reschedules the original Bot follow-up in Beijing time and leaves its reason and frequency intact", async () => {
+    const editor = fixture(once, undefined, false, {
+      workId: "work", workTitle: "交付核对", nextRunAt: once.runAt, timezone: "Asia/Shanghai",
+      taskWakeup: { createdBy: "bot", mode: "check_in", kind: "bot_followup", reason: "等待审批" }
+    })
+    expect(editor.find(node => node.type === "input" && node.props.value === "交付核对").props.readOnly).toBe(true)
+    expect(editor.find(node => node.type === "textarea").props).toMatchObject({ readOnly: true, value: "等待审批" })
+    expect(editor.find(node => node.props.value === "once" && !!node.props.onValueChange).props.disabled).toBe(true)
+    expect(editor.field("datetime-local").props.defaultValue).toBe("2099-11-01T09:00")
+    editor.field("datetime-local").props.onChange({ target: { value: "2099-11-01T12:30" } })
+    await editor.submit()
+    expect(editor.board.saveWakeup).toHaveBeenCalledExactlyOnceWith({
+      workId: "work", scheduleId: "routine", expectedVersion: 3, mode: "check_in",
+      enabled: true, reason: "等待审批", frequency: "once", runAt: "2099-11-01T04:30:00.000Z"
+    })
+    expect(editor.saveSchedule).not.toHaveBeenCalled()
+  })
+
+  it("edits a task reminder without sending a stale weekday or inventing a reason", async () => {
+    const editor = fixture({ ...daily, frequency: "weekly", weekday: 3 }, undefined, false, {
+      workId: "work", taskWakeup: { createdBy: "user", mode: "remind_only", kind: "periodic" }
+    })
+    expect(editor.find(node => node.type === "textarea").props.value).toBe("")
+    editor.frequency("weekdays")
+    await editor.submit()
+    expect(editor.board.saveWakeup).toHaveBeenCalledExactlyOnceWith({
+      workId: "work", scheduleId: "routine", expectedVersion: 3, mode: "remind_only",
+      frequency: "weekdays", runAtTime: "14:25", enabled: true, reason: undefined
+    })
+    expect(editor.saveSchedule).not.toHaveBeenCalled()
+  })
+
   it("exposes an exact queued occurrence on the card and withdraws it without deleting the routine", () => {
     const editor = fixture({ ...once, enabled: false }, undefined, false,
       { desktopWork: true, lastTriggeredAt: once.runAt, pendingOccurrenceId: "occurrence" }, false)

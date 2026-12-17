@@ -4,7 +4,7 @@ import { splitBotInlineReasoning } from "../bot-inline-reasoning"
 interface BotWorkStatusPresentation {
   label: string
   tone: "active" | "attention" | "complete" | "error" | "idle"
-  icon: "running" | "queued" | "waiting" | "complete" | "alert" | "stopped" | "ready" | "idle"
+  icon: "running" | "queued" | "waiting" | "review" | "blocked" | "complete" | "alert" | "stopped" | "ready" | "idle"
   summary?: string
 }
 
@@ -87,6 +87,7 @@ export function resolveBotWorkStatus(work: BotWorkSummary): BotWorkStatusPresent
       work.resultConclusion?.unavailableDependency || work.executionState === "failed" ||
       work.executionState === "interrupted" || work.executionState === "outcome_unknown")
     return { ...base, tone: "error", icon: "alert" }
-  if (status === "in_review" || status === "blocked") return { ...base, tone: "attention", icon: "waiting" }
+  if (status === "in_review") return { ...base, tone: "attention", icon: "review" }
+  if (status === "blocked") return { ...base, tone: "attention", icon: "blocked" }
   return { ...base, tone: "idle", icon: work.dispatchStopped ? "stopped" : "idle" }
 }

@@ -154,6 +154,42 @@ describe("T01 任务唤醒模式和状态门禁", () => {
 })
 
 describe("T02 Bot 预约与代次校验", () => {
+  it("Bots 的例行任务包含本会话的提醒、定时检查和 Bot 预约，保留原任务身份和版本", () => {
+    const f = fixture()
+    const work = f.work()
+    const reminder = f.save(work.id, { mode: "remind_only", reason: "等验收" })
+    const periodic = f.save(work.id, { frequency: "weekdays", runAtTime: "09:00", enabled: false })
+    const source = f.store.enqueue({ botId: f.bot.id, workId: work.id, requestId: "ask", message: "跟进" })
+    const followup = f.store.setBotWorkFollowup(source, { afterSeconds: 600, reason: "检查回执" })
+    const listed = f.host.snapshot().schedules
+    expect(listed.map(item => item.id)).toEqual([reminder.id, periodic.id, followup.id])
+    for (const schedule of f.host.listBoardWorkWakeups(work.id)) {
+      expect(listed.find(item => item.id === schedule.id)).toEqual({
+        ...schedule, workTitle: work.title, audienceKey: "desktop"
+      })
+    }
+    const replaced = f.store.setBotWorkFollowup(source, { afterSeconds: 900, reason: "等待新的回执" })
+    const stale = { workId: work.id, scheduleId: followup.id, expectedVersion: followup.version }
+    expect(() => f.host.deleteBoardWorkWakeup(stale)).toThrow(/已改变/)
+    expect(() => f.host.saveBoardWorkWakeup({ ...stale, enabled: true, mode: "check_in",
+      frequency: "once", runAt: f.at(20 * 60_000) })).toThrow(/已改变/)
+    expect(f.store.listBoardWorkWakeups(work.id)).toContainEqual(replaced)
+  })
+
+  it("不把项目空间、已解除关联或归属不符的计划显示在 Bots 例行任务中", () => {
+    const f = fixture()
+    const project = f.work("in_progress", "project-a")
+    const projectPlan = f.save(project.id)
+    const work = f.work()
+    const plan = f.save(work.id)
+    expect(f.host.snapshot().schedules.map(item => item.id)).toEqual([plan.id])
+    expect(f.host.listBoardWorkWakeups(project.id)).toEqual([projectPlan])
+    f.db.run("UPDATE bot_work_items SET audience_key='im:other' WHERE id=?", [work.id])
+    expect(f.host.snapshot().schedules).toEqual([])
+    f.db.run("UPDATE bot_work_items SET audience_key='desktop', detached=1 WHERE id=?", [work.id])
+    expect(f.host.snapshot().schedules).toEqual([])
+  })
+
   it("任务子会话一直注册工具，且只更新一个 Bot 预约", async () => {
     const followups: BotSchedule[] = []
     const f = fixture(async (host, task) => {
@@ -334,6 +370,87 @@ describe("T04 非东八区下的工作日和周期计算", () => {
 })
 
 describe("T05 终态、休眠合并与立即检查", () => {
+  it("调度器自动唤起顺延检查，不依赖刷新界面或重启应用", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const f = fixture()
+      const work = f.work()
+      const source = f.store.enqueue({ botId: work.botId, workId: work.id, requestId: "run", message: "处理" })
+      f.store.transition(source.id, "running")
+      const plan = f.save(work.id)
+      f.advance(fiveMinutes)
+      vi.advanceTimersByTime(fiveMinutes)
+      expect(f.tasks()).toHaveLength(0)
+      expect(f.store.schedules("enabled")[0].nextRunAt).toBe(f.at(60_000))
+      f.store.transition(source.id, "completed")
+      f.advance(60_000)
+      vi.advanceTimersByTime(60_000)
+      expect(f.tasks()).toMatchObject([{ origin: { scheduleId: plan.id } }])
+      expect(f.store.schedules("enabled")).toEqual([])
+      expect(f.errors).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(["queued", "running", "waiting_user"] as const)(
+    "原任务 %s 时单次预约持续顺延，空闲后只跟进一次并保留原计划时间", state => {
+      const f = fixture()
+      const work = f.work()
+      const source = f.store.enqueue({ botId: work.botId, workId: work.id, requestId: "busy", message: "处理" })
+      if (state !== "queued") f.store.transition(source.id, "running")
+      if (state === "waiting_user") f.store.transition(source.id, "waiting_user")
+      const plan = f.store.setBotWorkFollowup(source, { afterSeconds: 300, reason: "核对回执" })
+      f.advance(fiveMinutes)
+      f.host.resume()
+      f.host.resume()
+      const [deferred] = f.host.listBoardWorkWakeups(work.id)
+      expect(deferred).toMatchObject({ id: plan.id, enabled: true, nextRunAt: f.at(60_000), runAt: plan.runAt })
+      expect(deferred.lastTriggeredAt).toBeUndefined()
+      expect(f.tasks()).toHaveLength(0)
+      f.advance(60_000)
+      f.host.resume()
+      expect(f.store.boardNextWakeups([work.id]).get(work.id)?.at).toBe(f.now() + 60_000)
+      if (state !== "running") f.store.transition(source.id, "running")
+      f.store.transition(source.id, "completed")
+      f.advance(59_999)
+      f.host.resume()
+      expect(f.tasks()).toHaveLength(0)
+      f.advance(1)
+      f.host.resume()
+      f.host.resume()
+      expect(f.tasks()).toMatchObject([{ state: "queued", origin: {
+        scheduleId: plan.id, taskWakeup: { scheduledAt: plan.runAt, reason: "核对回执" }
+      } }])
+      expect(f.host.listBoardWorkWakeups(work.id)).toMatchObject([
+        { id: plan.id, enabled: false, nextRunAt: null, lastTriggeredAt: f.at(0) }
+      ])
+    }
+  )
+
+  it("顺延中的单次检查仍可改期或删除，重启和过期回调都不能重复触发", () => {
+    const f = fixture()
+    const work = f.work()
+    const source = f.store.enqueue({ botId: work.botId, workId: work.id, requestId: "busy", message: "排队" })
+    const user = f.save(work.id)
+    const bot = f.store.setBotWorkFollowup(source, { afterSeconds: 300, reason: "稍后跟进" })
+    f.advance(fiveMinutes)
+    f.host.resume()
+    const reopened = new BotStore(f.db, f.now)
+    const pending = reopened.listBoardWorkWakeups(work.id)
+    expect(pending.map(item => item.nextRunAt)).toEqual([f.at(60_000), f.at(60_000)])
+    f.store.transition(source.id, "cancelled")
+    const revised = f.save(work.id, { scheduleId: user.id, runAt: f.at(fiveMinutes) })
+    f.host.deleteBoardWorkWakeup({ workId: work.id, scheduleId: bot.id })
+    f.advance(60_000)
+    for (const stale of pending) reopened.fireSchedule(stale, null)
+    f.host.resume()
+    expect(f.tasks()).toHaveLength(0)
+    f.advance(fiveMinutes)
+    f.host.resume()
+    expect(f.tasks()).toMatchObject([{ origin: { scheduleId: user.id, taskWakeup: { scheduledAt: revised.runAt } } }])
+  })
+
   it.each(["done", "cancelled"] as const)("%s 停用所有计划并取消未开始的检查", status => {
     const f = fixture()
     const work = f.work()
@@ -447,5 +564,95 @@ describe("T05 终态、休眠合并与立即检查", () => {
     expect(store.boardNextWakeups([work.id]).get(work.id)).toEqual({ at: Date.parse(schedule.nextRunAt!), mode: "check_in" })
     const task = store.enqueue({ botId: work.botId, workId: work.id, requestId: "after-upgrade", message: "继续" }, { kind: "user" })
     expect(store.getTask(task.id).claimedFollowupEpoch).toBe(work.followupEpoch)
+  })
+})
+
+describe("例行任务共享容量", () => {
+  function reserve199(f: ReturnType<typeof fixture>, workId: string) {
+    for (let i = 0; i < 199; i++)
+      f.store.saveBoardWorkWakeup({ workId, mode: "remind_only", enabled: false, frequency: "daily", runAtTime: "09:00" })
+  }
+
+  it("达到上限时原 Bot 可以在本轮内续约同一个名额，执行结束释放后重新预约需要可用名额", () => {
+    const f = fixture()
+    const work = f.work()
+    reserve199(f, work.id)
+    const source = f.store.enqueue({ botId: work.botId, workId: work.id, requestId: "book", message: "跟进" })
+    const book = (task: BotTask) => f.store.setBotWorkFollowup(task, { afterSeconds: 300, reason: "核对审批" })
+    const first = book(source)
+    f.store.transition(source.id, "running")
+    f.store.transition(source.id, "completed")
+    f.advance(fiveMinutes)
+    f.host.resume()
+    const [checking] = f.tasks()
+    f.store.transition(checking.id, "running")
+    expect(book(checking).id).toBe(first.id)
+    f.store.transition(checking.id, "completed")
+    expect(() => f.save(work.id)).toThrow("例行任务已达上限")
+    f.advance(fiveMinutes)
+    f.host.resume()
+    const next = f.tasks().find(t => t.state === "queued")!
+    f.store.transition(next.id, "running")
+    f.store.transition(next.id, "completed")
+    const replacement = f.save(work.id)
+    const later = f.store.enqueue({ botId: work.botId, workId: work.id, requestId: "again", message: "再跟进" })
+    expect(() => book(later)).toThrow("例行任务已达上限")
+    f.host.deleteBoardWorkWakeup({ workId: work.id, scheduleId: replacement.id })
+    expect(book(later).id).toBe(first.id)
+  })
+
+  it("单次检查排队、执行和等用户时保留名额，结算后让给普通例行，满额不能重新启用历史计划", () => {
+    const f = fixture()
+    const work = f.work()
+    const plan = f.save(work.id)
+    reserve199(f, work.id)
+    const create = () => f.store.saveSchedule(f.bot.id, {
+      name: "周报", message: "汇总进展", enabled: false, frequency: "weekly", weekday: 3, runAtTime: "09:00"
+    }, null)
+    expect(create).toThrow("例行任务已达上限")
+    f.advance(fiveMinutes)
+    f.host.resume()
+    const [task] = f.tasks()
+    expect(create).toThrow("例行任务已达上限")
+    f.store.transition(task.id, "running")
+    expect(create).toThrow("例行任务已达上限")
+    f.store.transition(task.id, "waiting_user")
+    expect(create).toThrow("例行任务已达上限")
+    f.store.transition(task.id, "running")
+    f.store.transition(task.id, "completed")
+    const weekly = create()
+    expect(f.store.schedules()).toHaveLength(201)
+    expect(() => f.save(work.id, { scheduleId: plan.id })).toThrow("例行任务已达上限")
+    expect(f.host.listBoardWorkWakeups(work.id).find(item => item.id === plan.id)).toMatchObject({
+      enabled: false, lastTriggeredAt: f.at(0)
+    })
+    f.store.removeSchedule(weekly.id, weekly.version)
+    expect(f.save(work.id, { scheduleId: plan.id }).enabled).toBe(true)
+    expect(() => f.save(work.id)).toThrow("例行任务已达上限")
+  })
+
+  it("单次提醒发送后立即释放，普通单次例行完成后也释放，历史记录和原 ID 保留", () => {
+    const f = fixture()
+    const work = f.work()
+    reserve199(f, work.id)
+    const reminder = f.save(work.id, { mode: "remind_only" })
+    f.advance(fiveMinutes)
+    f.host.resume()
+    expect(f.notifications).toHaveBeenCalledTimes(1)
+    const input = { name: "核对周报", message: "汇总", enabled: true, frequency: "once" as const, runAt: f.at(fiveMinutes) }
+    const routine = f.store.saveSchedule(f.bot.id, input, input.runAt)
+    f.advance(fiveMinutes)
+    f.store.fireSchedule(routine, null)
+    const task = f.store.recentTasks().find(t => t.origin.kind === "schedule" && t.origin.scheduleId === routine.id)!
+    expect(() => f.save(work.id)).toThrow("例行任务已达上限")
+    f.store.transition(task.id, "running")
+    f.store.transition(task.id, "completed")
+    const created = f.save(work.id)
+    const rows = f.store.schedules()
+    expect(rows.map(row => row.id)).toEqual(expect.arrayContaining([reminder.id, routine.id, created.id]))
+    const existing = rows.find(row => row.id === routine.id)!
+    expect(() => f.store.saveSchedule(f.bot.id, { ...input, runAt: f.at(fiveMinutes) }, f.at(fiveMinutes), existing))
+      .toThrow("例行任务已达上限")
+    expect(f.store.schedules().find(row => row.id === routine.id)).toEqual(existing)
   })
 })

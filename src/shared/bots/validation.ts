@@ -366,6 +366,12 @@ export function parseSchedule(input: unknown): BotScheduleInput {
   return result
 }
 
+function wakeupVersion(item: Record<string, unknown>) {
+  if (item.expectedVersion === undefined) return {}
+  const existing = parseExistingVersion({ id: item.scheduleId, version: item.expectedVersion })!
+  return { expectedVersion: existing.version }
+}
+
 export function parseBoardWakeupSave(input: unknown): import("./work").SaveBotWorkWakeupInput {
   const item = record(input)
   const { mode } = item
@@ -373,14 +379,14 @@ export function parseBoardWakeupSave(input: unknown): import("./work").SaveBotWo
     throw new BotError("INVALID_INPUT", "唤醒方式无效")
   const reason = item.reason === undefined ? undefined : boundedString(item.reason, "原因", 500, true)
   const { name: _name, message: _message, ...timing } = parseSchedule({ ...item, name: "定时计划", message: "定时计划" })
-  return { ...timing, workId: botIdentifier(item.workId), mode,
+  return { ...timing, workId: botIdentifier(item.workId), mode, ...wakeupVersion(item),
     ...(item.scheduleId === undefined ? {} : { scheduleId: botIdentifier(item.scheduleId) }),
     ...(reason ? { reason } : {}) }
 }
 
 export function parseBoardWakeupDelete(input: unknown): import("./work").DeleteBotWorkWakeupInput {
   const item = record(input)
-  return { workId: botIdentifier(item.workId), scheduleId: botIdentifier(item.scheduleId) }
+  return { workId: botIdentifier(item.workId), scheduleId: botIdentifier(item.scheduleId), ...wakeupVersion(item) }
 }
 
 export function parseExistingVersion(input: unknown): { id: string; version: number } | undefined {

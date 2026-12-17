@@ -1,6 +1,6 @@
 import { botTraceForTask } from "./trace-attribution"
 import { botTaskAudience } from "../../shared/bots/contracts"
-import { admittedWorkDelivery, botPublicationLease } from "./work-result-settlement"
+import { admittedWorkDelivery, botPublicationLease, isManualWorkSubmission } from "./work-result-settlement"
 import { isAppGroupWorkRequest, isLocalBotWork, nativeBotWorkAudience, nativeBotWorkSource, matchesBotWorkAudience } from "../../shared/bots/work"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { botWorkInputPrompt, workRoutingMessage } from "./work-input"
@@ -1835,6 +1835,14 @@ export function createLocalBotRunPort(
           const allowWorkOutcome = Boolean(task.workId && !work?.featureSlug &&
             (task.origin.kind === "user" || task.origin.kind === "work" || task.origin.kind === "schedule") &&
             (work?.completionPolicy !== "chat_continuous" || (task.origin.kind === "schedule" && task.origin.taskWakeup)))
+          // Reuse the existing end-of-turn gate. Never replay business actions
+          // or infer acceptance from a text-only reply.
+          let reminded = false
+          const checkSubmission = allowWorkOutcome && work && isManualWorkSubmission(task, work) ? () => {
+            if (reminded || signal.aborted || yielded || superseded || !getHost().needsWorkUpdate(task.id)) return
+            reminded = true
+            return "请只用已有结果调用一次 bot_work_update，将结论写入任务详情。提交验收用 in_review，仍在处理用 in_progress，需要用户解除阻塞用 blocked。不要重新执行任务。"
+          } : undefined
           const channelPolicy = simulated
               ? botMockRemotePolicy(isBotMemoryEnabled(bot), allowImInput, allowWorkOutcome, Boolean(task.workId))
               : {
@@ -1923,7 +1931,7 @@ export function createLocalBotRunPort(
           const groupPublicationHint = groupMode
             ? groupMode === "manual"
               ? "\nThis group uses manual progress reports. Handle questions and final results in the original group. Do not promise a separate automatic progress update."
-              : work ? "\nWhen a confirmed change affects an existing group commitment and substantial work remains, use bot_work_report_outcome before continuing. If the final answer is already within reach, give one final result with the change." : ""
+              : allowWorkOutcome ? `\nWhen a confirmed change affects an existing group commitment and substantial work remains, use ${task.legacyWorkUpdates ? "bot_work_report_outcome" : "bot_work_update"} with deliveryChange before continuing. If the final answer is already within reach, give one final result with the change.` : ""
             : ""
           const eventContext = groupPublicationHint +
             (canQueueGroupInput && !work && !reporting && !resultContext && !(task.origin.kind === "user" && task.origin.workReference)
@@ -2310,7 +2318,7 @@ export function createLocalBotRunPort(
                   ? createBotGroupDeliveryCheck(task, peerDeliveryPosted, peerResultOwner)
                   : foregroundWorkBudget || introductionDeliveryCheck
                     ? (messages) => foregroundWorkBudget?.checkFinal() ?? introductionDeliveryCheck?.(messages)
-                    : undefined,
+                    : checkSubmission,
                 additionalTools: sharedMainTools ?? [...resultTools, ...knowledgeTools, ...copiedHistoryTool, ...(mock
                     ? [
                         ...createBotWorkTools(task, getHost, signal, waiting, allowWorkOutcome, work),

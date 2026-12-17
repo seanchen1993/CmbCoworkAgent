@@ -95,7 +95,7 @@ async function main() {
       for await (const chunk of req) chunks.push(chunk)
       const body = JSON.parse(Buffer.concat(chunks).toString())
       assert.equal(body.model, model.model)
-      const outcome = body.tools?.find((t: any) => t.function?.name === "bot_work_report_outcome")
+      const outcome = body.tools?.find((t: any) => t.function?.name === "bot_work_update")
       observation.ownerReview = body.messages?.some((m: any) => m.role === "system" && typeof m.content === "string" && m.content.includes("独立任务报告了已核实的交付变化")) ?? false
       observation.offeredQuestionDeadline = !!body.tools?.find((t: any) => t.function?.name === "request_user_input")?.function?.parameters?.properties?.changedDeadline
       observation.offeredOutcome = !!outcome
@@ -103,7 +103,7 @@ async function main() {
         !!outcome?.function?.parameters?.properties?.deliveryChange
       for (const message of body.messages ?? [])
         for (const tool of message.tool_calls ?? []) {
-          if (tool.function?.name === "bot_work_report_outcome")
+          if (tool.function?.name === "bot_work_update" || tool.function?.name === "bot_work_report_outcome")
             observation.previousOutcomes.push(tool.function.arguments)
         }
       const upstream = await fetch(model.baseUrl.replace(/\/+$/, "") + "/chat/completions", {

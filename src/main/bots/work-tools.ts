@@ -6,7 +6,7 @@ import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
 import { BOT_WORK_FOLLOWUP_MAX_SECONDS } from "./task-wakeup"
-import { MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
+import { COMPATIBILITY_TOOL_METADATA_KEY, MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import type { BotTask } from "../../shared/bots/contracts"
 import { BOT_SKILL_DISPATCH_TOOL } from "../agent/bot-skill-dispatch"
@@ -24,7 +24,7 @@ const workQueries = new Set([
 
 /** Extends the ordinary beta Runtime. Final assistant replies remain normal chat. */
 export function createBotWorkTools(
-  task: Pick<BotTask, "id" | "workId" | "mockSource" | "threadContext" | "spaceId"> & Partial<Pick<BotTask, "origin">>,
+  task: Pick<BotTask, "id" | "workId" | "mockSource" | "threadContext" | "spaceId" | "legacyWorkUpdates"> & Partial<Pick<BotTask, "origin">>,
   getHost: () => LocalBotHost,
   signal: AbortSignal,
   onWaiting?: (waiting: boolean) => void,
@@ -69,6 +69,24 @@ export function createBotWorkTools(
     fact: z.string().trim().min(1).max(300),
     remainingWork: z.string().trim().min(1).max(500).optional().describe("What still prevents final delivery? Name the outstanding work or external dependency, without internal paths.")
   }).strict()
+  const reportStatus = work?.completionPolicy === "auto_on_criteria"
+    ? z.enum(["in_progress", "blocked", "in_review", "complete_request"])
+    : z.enum(["in_progress", "blocked", "in_review"])
+  const reportFields = {
+    summary: z.string().trim().min(1).max(2000),
+    evidence: z.string().trim().min(1).max(6000).optional(),
+    ...(!task.spaceId && (task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin?.groupReplySource) ? {
+      deliveryChange: deliveryChange.optional().describe("Report a VERIFIED change to this group’s existing commitment to the main Bot. If substantial work or an external wait remains, report it here as soon as verified, before waiting or continuing. Give the changed fact and remainingWork; the main Bot decides whether to notify. If the result is ready or only an immediate calculation remains, include the change in your final result instead. Omit routine progress, speculation and questions already sent.")
+    } : {}),
+    waitingExternal: z.boolean().optional(),
+    waitingOn: z.string().trim().min(1).max(600).optional(),
+    blockedReason: z.string().trim().min(1).max(1000).optional(),
+    actionHint: z.string().trim().min(1).max(600).optional()
+  }
+  const legacyMetadata = {
+    [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true,
+    ...(!task.legacyWorkUpdates ? { [COMPATIBILITY_TOOL_METADATA_KEY]: true } : {})
+  }
   const finding = z.string().optional().describe("Optional single short, user-facing fact already established by an earlier tool in this turn. Omit for plans, progress, acceptance or routing details.")
   const conversation = z.object({
     kind: z.literal("local_thread"),
@@ -223,11 +241,27 @@ export function createBotWorkTools(
         }).strict()
       }
     )] : []),
+    ...(task.workId && allowWorkOutcome && !task.legacyWorkUpdates ? [tool(
+      async (input, config) => invoke("bot_work_update", config, host => host.updateWorkProgress(taskId, {
+        ...input, deliveryChange: deliveryChange.optional().parse(input.deliveryChange)
+      })),
+      {
+        name: "bot_work_update",
+        metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
+        description: "Report one user-facing task update. Omit status for a comment or answer only. For progress use in_progress, for a blocker needing user action use blocked, and for a delivery awaiting acceptance use in_review. During review, request in_progress BEFORE revising. A status update already includes its explanation. Only add detail for useful additional content. The host controls review, notifications and publication.",
+        schema: z.object({
+          ...reportFields,
+          status: reportStatus.optional(),
+          detail: z.string().trim().min(1).max(30000).optional().describe("Full user-facing explanation or answer in Markdown. Omit when summary suffices. Never include internal instructions or tool traces."),
+          requestKey: key.optional().describe("Reuse this key only when retrying the same update.")
+        }).strict()
+      }
+    )] : []),
     ...(task.workId && allowWorkOutcome ? [tool(
       async (input, config) => invoke("bot_work_comment_add", config, host => host.addBoardComment(taskId, input)),
       {
         name: "bot_work_comment_add",
-        metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
+        metadata: legacyMetadata,
         description: "Submit a user-facing task comment with the actual result, answer, or blocker. Users viewing the Task Detail page or Inbox cannot see normal assistant replies—you MUST call this tool for anything the user needs to see. Reuse the same requestKey for retries, or pass a new requestKey to replace/update the staged comment if a correction is needed. When review or approval is required, publication waits for confirmation. Attach files with bot_deliver_files.",
         schema: z.object({ requestKey: key, body: z.string().trim().min(1).max(30000) }).strict()
       }
@@ -237,21 +271,11 @@ export function createBotWorkTools(
           : host.reportBoardOutcome(taskId, input)),
       {
         name: "bot_work_report_outcome",
-        metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
+        metadata: legacyMetadata,
         description: "Record this round's progress, external waiting, a blocker needing user action, or a delivery or completion request. Give concrete findings and evidence. During in_review, do NOT call this tool when only answering a follow-up question (reply via bot_work_comment_add only); when revisions are requested, report status='in_progress' BEFORE starting the revision. The host applies the task's completion policy at settlement.",
         schema: z.object({
-          status: work?.completionPolicy === "auto_on_criteria"
-            ? z.enum(["in_progress", "blocked", "in_review", "complete_request"])
-            : z.enum(["in_progress", "blocked", "in_review"]),
-          summary: z.string().trim().min(1).max(2000),
-          evidence: z.string().trim().min(1).max(6000).optional(),
-          ...(!task.spaceId && (task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin?.groupReplySource) ? {
-            deliveryChange: deliveryChange.optional().describe("Report a VERIFIED change to this group’s existing commitment to the main Bot. If substantial work or an external wait remains, report it here as soon as verified, before waiting or continuing. Give the changed fact and remainingWork; the main Bot decides whether to notify. If the result is ready or only an immediate calculation remains, include the change in your final result instead. Omit routine progress, speculation and questions already sent.")
-          } : {}),
-          waitingExternal: z.boolean().optional(),
-          waitingOn: z.string().trim().min(1).max(600).optional(),
-          blockedReason: z.string().trim().min(1).max(1000).optional(),
-          actionHint: z.string().trim().min(1).max(600).optional()
+          status: reportStatus,
+          ...reportFields
         }).strict()
       }
     )] : []),

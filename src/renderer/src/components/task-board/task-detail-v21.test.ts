@@ -219,9 +219,50 @@ describe("V2.1 任务详情主体与原位拍板", () => {
       ]
     }))
     expect(html).toContain("Bot将状态从「进行中」改为「审核中」")
+    expect(html).toContain("提交了成果，等待验收")
     expect(html).toContain("<strong>核心检查</strong>")
     expect(html).toContain("<code>src/main/bots/host.ts</code>")
     expect(html).not.toContain("**核心检查**")
     expect(html).not.toContain("max-h-64")
+  })
+
+  it("显示负责 Bot、按日期分组，长评论默认折叠且可以查看更早记录", () => {
+    const html = renderToStaticMarkup(createElement(TaskCommentTimeline, {
+      bot: { id: "bot-1", name: "对账助手", color: "#168e87", shape: "drop", archived: false },
+      onRetry: vi.fn(), onMore: vi.fn(),
+      messages: [
+        { id: 1, actor: "bot", kind: "comment", fromStatus: null, toStatus: null, createdAt: 1,
+          body: "**核对结果**\n" + "详细记录\n".repeat(20) + "最后一条" },
+        { id: 2, actor: "user", kind: "comment", fromStatus: null, toStatus: null, createdAt: 60000, body: "请复核" },
+        { id: 3, actor: "system", kind: "status", fromStatus: "in_progress", toStatus: "blocked", createdAt: 86400000, body: "" }
+      ]
+    }))
+    expect(html).toContain(">对账助手<")
+    expect(html).toContain(">你<")
+    expect(html).toContain("<strong>核对结果</strong>")
+    expect(html).toContain("展开全文")
+    expect(html).not.toContain("最后一条")
+    expect(html).toContain("查看更早记录")
+    expect(html.match(/>1970-01-01</g)).toHaveLength(1)
+    expect(html).toContain(">1970-01-02<")
+    expect(html).toContain(">08:01<")
+  })
+
+  it("讨论页保留验收和修改入口，区分空记录、加载和失败", () => {
+    const html = renderToStaticMarkup(createElement(TaskDetailContent, {
+      client, work: boardWork({ boardStatus: "in_review", reviewInfo: { kind: "delivery", summary: "核对结果", sinceAt: 5 } }),
+      initialTab: "discussion", onChanged: vi.fn(), onOpenWorkThread: vi.fn()
+    }))
+    expect(html).toContain("待你验收")
+    expect(html).toContain("确认完成")
+    expect(html).toContain("提修改意见")
+    expect(html).toContain("正在读取任务进展")
+    expect(html).toContain('aria-label="发送"')
+    const render = (error?: string) => renderToStaticMarkup(createElement(TaskCommentTimeline, {
+      messages: [], onRetry: vi.fn(), error
+    }))
+    expect(render()).toContain("还没有进展与讨论")
+    expect(render("暂时不可用")).toContain("重试")
+    expect(render("暂时不可用")).not.toContain("还没有进展与讨论")
   })
 })

@@ -17,7 +17,8 @@ import {
   SelectValue
 } from "@/components/ui/select"
 import { botErrorMessage } from "@/lib/bot-error-message"
-import { botSchedulePresentation, botWorkMonitorModeLabel } from "@/lib/bot-schedule-view"
+import { botSchedulePresentation, botWorkMonitorModeLabel, editedWakeup, wakeupLabel } from "@/lib/bot-schedule-view"
+import { formatGmt8Timestamp } from "../../../../shared/gmt8-time"
 import type {
   BotClient,
   BotSchedule,
@@ -182,6 +183,9 @@ export function BotScheduleEditor({
   onClose(): void
 }) {
   const { schedule: editing, opener, action } = target
+  const wakeup = editing === "new" ? undefined : editing.taskWakeup
+  const automatic = wakeup?.createdBy === "bot"
+  const title = editing === "new" ? "" : editing.workTitle ?? editing.name
   const [input, setInput] = useState<BotScheduleInput>(() => {
     if (editing === "new")
       return {
@@ -193,9 +197,13 @@ export function BotScheduleEditor({
         intervalMinutes: 60,
         enabled: true
       }
+    const current = wakeup ? {
+      ...editing, message: wakeup.reason ?? "",
+      runAt: editing.frequency === "once" ? editing.nextRunAt ?? editing.runAt : undefined
+    } : editing
     return action
-      ? { ...editing, enabled: true, ...(editing.frequency === "once" ? { runAt: undefined } : {}) }
-      : editing
+      ? { ...current, enabled: true, ...(editing.frequency === "once" ? { runAt: undefined } : {}) }
+      : current
   })
   const original = editing === "new" ? undefined : editing.workMonitor
   const [observation, setObservation] = useState<ObservationEdit | undefined>(
@@ -239,6 +247,10 @@ export function BotScheduleEditor({
   const renewing = followUp?.ended === "expired" && input.enabled
   const save = (target: BotSchedule | "new") => {
     if (target !== "new") {
+      if (target.taskWakeup) {
+        if (!client.board) throw new Error("无法更新任务定时计划")
+        return client.board.saveWakeup(editedWakeup(target, input, input.message))
+      }
       const existing: BotScheduleEditInput = { id: target.id, version: target.version }
       if (
         observation &&
@@ -260,6 +272,13 @@ export function BotScheduleEditor({
       ...(work ? { workId: work.id } : {}),
       ...(groupId ? { imConversationId: groupId } : {}),
       operationId: creation.current.operationId
+    })
+  }
+  const remove = (schedule: BotSchedule) => {
+    if (!schedule.taskWakeup) return client.removeSchedule(schedule.id, schedule.version)
+    if (!schedule.workId || !client.board) throw new Error("无法删除任务定时计划")
+    return client.board.deleteWakeup({
+      workId: schedule.workId, scheduleId: schedule.id, expectedVersion: schedule.version
     })
   }
   return (
@@ -287,20 +306,24 @@ export function BotScheduleEditor({
         <DialogHeader>
           <DialogTitle>
             {deleting
-              ? "删除例行任务？"
+              ? (automatic ? "取消预约？" : "删除例行任务？")
               : readOnly
                 ? "例行任务详情"
                 : editing === "new"
                   ? "创建例行任务"
                   : renewing
                     ? "续期例行任务"
-                    : "编辑例行任务"}
+                    : automatic ? "调整跟进时间" : "编辑例行任务"}
           </DialogTitle>
           <DialogDescription>
             {deleting ? (
-              `将删除「${editing.name}」。此操作不可撤销。`
+              automatic ? `Bot 将不再按这次预约跟进「${title}」。`
+                : wakeup ? `将删除「${title}」的定时计划，保留原任务。`
+                  : `将删除「${title}」。此操作不可撤销。`
             ) : readOnly && editing !== "new" ? (
               botSchedulePresentation(editing).label
+            ) : wakeup ? (
+              `${wakeupLabel(wakeup)} · 按北京时间执行，请保持应用在后台运行。`
             ) : (
               <>
                 {editing !== "new" && editing.fixedReminder
@@ -331,9 +354,9 @@ export function BotScheduleEditor({
               type="button"
               variant="destructive"
               disabled={busy}
-              onClick={() => void mutate(() => client.removeSchedule(editing.id, editing.version))}
+              onClick={() => void mutate(() => remove(editing))}
             >
-              确认删除
+              {automatic ? "确认取消" : "确认删除"}
             </Button>
           </DialogFooter>
         ) : (
@@ -346,12 +369,13 @@ export function BotScheduleEditor({
           >
             <fieldset className="min-w-0 space-y-4" disabled={readOnly || busy}>
               <label className="bot-field">
-                名称
+                {wakeup ? "关联任务" : "名称"}
                 <input
-                  autoFocus
-                  required
+                  autoFocus={!wakeup}
+                  readOnly={!!wakeup}
+                  required={!wakeup}
                   maxLength={120}
-                  value={input.name}
+                  value={wakeup ? title : input.name}
                   onChange={(event) =>
                     setInput((value) => ({ ...value, name: event.target.value }))
                   }
@@ -369,15 +393,16 @@ export function BotScheduleEditor({
                 />
               )}
               <label className="bot-field">
-                {editing !== "new" && editing.fixedReminder
+                {wakeup ? (automatic ? "跟进原因" : "原因（可选）") : editing !== "new" && editing.fixedReminder
                   ? "提醒内容"
                   : editing !== "new" && editing.workMonitor
                     ? "观察说明"
                     : "工作内容"}
                 <textarea
-                  required
+                  required={!wakeup}
+                  readOnly={automatic}
                   rows={3}
-                  maxLength={30_000}
+                  maxLength={wakeup ? 500 : 30_000}
                   value={input.message}
                   onChange={(event) =>
                     setInput((value) => ({ ...value, message: event.target.value }))
@@ -388,7 +413,7 @@ export function BotScheduleEditor({
                 重复
                 <Select
                   value={input.frequency}
-                  disabled={busy}
+                  disabled={busy || readOnly || automatic}
                   onValueChange={(frequency) =>
                     setInput((value) => ({
                       ...value,
@@ -404,6 +429,7 @@ export function BotScheduleEditor({
                   </SelectTrigger>
                   <SelectContent data-bot-popup className="bot-workspace-select rounded-xl">
                     <SelectItem value="daily">每天</SelectItem>
+                    {wakeup && <SelectItem value="weekdays">工作日</SelectItem>}
                     <SelectItem value="weekly">每周</SelectItem>
                     <SelectItem value="interval">固定间隔</SelectItem>
                     <SelectItem value="once">仅一次</SelectItem>
@@ -416,14 +442,18 @@ export function BotScheduleEditor({
                   <input
                     required
                     type="datetime-local"
+                    autoFocus={automatic}
                     onChange={(event) => {
-                      const date = new Date(event.target.value)
+                      const time = event.target.value
+                      const date = new Date(wakeup && time ? time + "+08:00" : time)
                       setInput((value) => ({
                         ...value,
                         runAt: Number.isFinite(date.getTime()) ? date.toISOString() : undefined
                       }))
                     }}
-                    defaultValue={localDateTime(input.runAt)}
+                    defaultValue={wakeup && input.runAt
+                      ? formatGmt8Timestamp(new Date(input.runAt)).slice(0, 16).replace(" ", "T")
+                      : localDateTime(input.runAt)}
                   />
                 </label>
               ) : input.frequency === "interval" ? (
@@ -473,7 +503,7 @@ export function BotScheduleEditor({
                   星期
                   <Select
                     value={String(input.weekday ?? 1)}
-                    disabled={busy}
+                    disabled={busy || readOnly}
                     onValueChange={(weekday) =>
                       setInput((value) => ({ ...value, weekday: Number(weekday) }))
                     }
@@ -508,7 +538,7 @@ export function BotScheduleEditor({
                   }}
                 >
                   <Trash2 size={15} className="mr-2" />
-                  删除
+                  {automatic ? "取消预约" : "删除"}
                 </Button>
               )}
               <Button type="button" variant="ghost" disabled={busy} onClick={dismiss}>
@@ -517,7 +547,7 @@ export function BotScheduleEditor({
               {!readOnly && (
                 <Button
                   className="rounded-full bg-foreground px-5 text-background hover:bg-foreground/90"
-                  disabled={busy || !input.name.trim() || !input.message.trim()}
+                  disabled={busy || (!wakeup && (!input.name.trim() || !input.message.trim()))}
                 >
                   {renewing ? "续期" : "保存"}
                 </Button>

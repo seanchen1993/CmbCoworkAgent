@@ -1,4 +1,4 @@
-import { botTaskAudience } from "../../shared/bots/contracts"
+import { BOT_SCHEDULE_LIMIT, botTaskAudience } from "../../shared/bots/contracts"
 import type { BotMemoryContext } from "../../shared/bots/memory-scope"
 import { tool } from "langchain"
 import { z } from "zod"
@@ -932,6 +932,7 @@ export function createBotScheduleTools(
               .snapshot()
               .schedules.filter(
                 (item) =>
+                  !item.taskWakeup &&
                   item.botId === bot.id &&
                   (!task.workId || item.workId === task.workId) &&
                   (!(item.desktopWork || item.workMonitor || item.fixedReminder) || (task.workId && item.workId === task.workId) ||
@@ -939,7 +940,17 @@ export function createBotScheduleTools(
                       (imMain || task.origin.kind === "user" || host.hasDirectUserRequest(task.id)))) &&
                   (item.audienceKey ?? "desktop") === (botTaskAudience(task))
               ) : []
-          if (input.action === "list") return JSON.stringify(schedules.map(receipt))
+          if (input.action === "list") {
+            // The model's receipt is bounded. Historical one-shots must never
+            // displace a live plan. Direct ID operations still see the full list.
+            if (schedules.length > BOT_SCHEDULE_LIMIT) {
+              const historyTime = (item: BotSchedule) =>
+                item.frequency === "once" && !item.enabled && item.lastTriggeredAt && !item.pendingOccurrenceId
+                  ? Date.parse(item.lastTriggeredAt) : Number.MAX_SAFE_INTEGER
+              schedules.sort((a, b) => historyTime(b) - historyTime(a))
+            }
+            return JSON.stringify(schedules.slice(0, BOT_SCHEDULE_LIMIT).map(receipt))
+          }
           if (
             task.origin.kind !== "user" &&
             !(

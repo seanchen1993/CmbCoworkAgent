@@ -137,7 +137,7 @@ export function BotConversationTools({
   const routinesById = useMemo(() => {
     const index = new Map<string, BotSchedule>()
     for (const schedule of schedules ?? []) {
-      if (schedule.botId === botId && (schedule.audienceKey ?? "desktop") === scheduleAudience)
+      if (!schedule.taskWakeup && schedule.botId === botId && (schedule.audienceKey ?? "desktop") === scheduleAudience)
         index.set(schedule.id, schedule)
     }
     return index

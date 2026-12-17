@@ -145,7 +145,7 @@ export type WorkEvent = {
   label: string
   text?: string
   messageId?: string
-  tone?: Tone
+  tone?: Tone | "review"
 }
 
 /** Use only host-linked turns in this audience. Never show workers' hidden instructions or review prompts. */
@@ -170,7 +170,10 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
       events.push({ id: task.id, time: task.createdAt, label: "继续处理", text: source && botTaskPreview(source),
         messageId: source?.requestId })
     } else if (origin.kind === "user" && task.requestId !== "work-start-" + work.id && task.createdAt > work.createdAt) {
-      events.push({ id: task.id, time: task.createdAt, label: "补充要求", text: botTaskPreview(task) })
+      // The host also used board-reject-* before the boardComment flag existed.
+      // Ordinary questions and comments don't establish a request for rework.
+      const label = task.requestId.startsWith("board-reject-") ? "修改要求" : "任务讨论"
+      events.push({ id: task.id, time: task.createdAt, label, text: botTaskPreview(task) })
     }
   }
   for (const task of parent.values()) {
@@ -197,18 +200,18 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
       : progress.status === "ready_for_review" ? "待验收"
       : progress.status === "failed" ? "遇到问题" : "最新进展"
     events.push({ id: "progress", time: progress.checkedAt, label, text: update,
-      tone: progress.status === "failed" ? "error" : progress.status === "ready_for_review" ? "attention" : "idle" })
+      tone: progress.status === "failed" ? "error" : progress.status === "ready_for_review" ? "review" : "idle" })
   }
   // Keep the linked result when it already conveys the same update or question.
   const distinctDetail = latest.detail !== status.label && latest.detail !== publishedText && latest.detail !== update
-  const needsAction = status.tone === "error" || status.icon === "waiting"
+  const needsAction = status.tone === "error" || status.tone === "attention"
   const showStatus = work.state === "completed" || status.tone === "active" ||
     status.icon === "queued" || status.icon === "stopped"
   const showDetail = needsAction
     ? distinctDetail || (!update && !publishedText)
     : !publishedText && distinctDetail && latest.detail !== startText
   if (showStatus || showDetail) {
-    events.push({ id: "state", time: latest.time, label: status.label, tone: status.tone,
+    events.push({ id: "state", time: latest.time, label: status.label, tone: status.icon === "review" ? "review" : status.tone,
       text: distinctDetail ? latest.detail : undefined })
   }
   return events.sort((a, b) => b.time - a.time || Number(a.id === "start") - Number(b.id === "start"))

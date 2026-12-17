@@ -24,6 +24,9 @@ export const BOT_SCOPED_MEMORY_TOOLS = [
   "bot_remember",
   "bot_forget"
 ]
+// The dispatch allowlist must include old calls. The model catalog exposes
+// only the protocol chosen by the host for this execution.
+const WORK_UPDATES = ["bot_work_update", "bot_work_report_outcome", "bot_work_comment_add"]
 export function botMockRemotePolicy(
   memoryEnabled = false,
   allowUserInput = false,
@@ -32,7 +35,7 @@ export function botMockRemotePolicy(
 ): RemoteTurnPolicy {
   const policy = botTextOnlyRemotePolicy([
     ...BOT_MOCK_TOOL_NAMES,
-    ...(allowWorkOutcome ? ["bot_work_report_outcome", "bot_work_comment_add"] : []),
+    ...(allowWorkOutcome ? WORK_UPDATES : []),
     ...(allowWorkFollowup ? ["bot_work_set_followup"] : []),
     ...(allowUserInput ? ["request_user_input"] : []),
     ...(memoryEnabled ? BOT_SCOPED_MEMORY_TOOLS : [])
@@ -98,7 +101,7 @@ export function assertBotMockThreadEntry(
         ![
           ...BOT_MOCK_TOOL_NAMES,
           ...BOT_SCOPED_MEMORY_TOOLS,
-          ...(typeof metadata.botWorkId === "string" ? ["bot_work_report_outcome", "bot_work_comment_add", "bot_work_set_followup"] : []),
+          ...(typeof metadata.botWorkId === "string" ? [...WORK_UPDATES, "bot_work_set_followup"] : []),
           ...(!policy.disableRequestUserInput ? ["request_user_input"] : [])
         ].includes(name)
     )

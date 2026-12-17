@@ -38,10 +38,10 @@ const task: BotTask = {
 it("only the independent executor gets the board delivery contract without conflicting reply guidance", () => {
   const manualPrompt = buildBotPrompt(bot, { ...task, workId: "w" }, "/tmp", [], undefined, undefined,
     { boardStatus: "in_review", taskOriginKind: "manual" })
-  expect(manualPrompt).toContain("bot_work_comment_add")
-  expect(manualPrompt).toContain("Skip bot_work_report_outcome")
+  expect(manualPrompt).toContain("bot_work_update")
+  expect(manualPrompt).not.toMatch(/bot_work_comment_add|bot_work_report_outcome/)
   expect(manualPrompt).toContain("BEFORE starting the revision")
-  expect(manualPrompt).toContain("CANNOT see your normal assistant replies")
+  expect(manualPrompt).toContain("without changing status")
   expect(manualPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")
   expect(manualPrompt).not.toContain("delivery channel")
 
@@ -51,16 +51,21 @@ it("only the independent executor gets the board delivery contract without confl
   expect(chatPrompt).toContain("Q&A-only replies during in_review are NOT forwarded")
   expect(chatPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")
 
-  const commentTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-comment-abc" }, "/tmp", [], undefined, undefined,
+  const commentTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-comment-abc", origin: { kind: "user", boardComment: true } }, "/tmp", [], undefined, undefined,
     { boardStatus: "in_review", taskOriginKind: "manual" })
   expect(commentTurn).toContain("Task Detail page")
-  expect(commentTurn).toContain("you MUST reply via bot_work_comment_add")
+  expect(commentTurn).toContain("just answer in your final reply")
   expect(commentTurn).not.toContain("direct user request in your private conversation")
 
   const rejectTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-reject-xyz" }, "/tmp", [], undefined, undefined,
     { boardStatus: "in_progress", taskOriginKind: "manual" })
   expect(rejectTurn).toContain("Task Detail page")
-  expect(rejectTurn).toContain("you MUST reply via bot_work_comment_add")
+  expect(rejectTurn).toContain("Use bot_work_update for the result")
+  const oldTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-comment-abc", legacyWorkUpdates: true },
+    "/tmp", [], undefined, undefined, { boardStatus: "in_review", taskOriginKind: "manual" })
+  expect(oldTurn).toContain("you MUST reply via bot_work_comment_add")
+  expect(oldTurn).toContain("Skip bot_work_report_outcome")
+  expect(oldTurn).not.toContain("bot_work_update")
 
   const mainPrompt = buildBotPrompt(bot, task, "/tmp")
   expect(mainPrompt).not.toContain("bot_work_comment_add")

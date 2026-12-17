@@ -1,4 +1,6 @@
-import type { BotSchedule } from "../../../shared/bots/contracts"
+import { BOT_SCHEDULE_LIMIT, type BotSchedule, type BotScheduleInput, type BotTaskWakeup } from "../../../shared/bots/contracts"
+import type { SaveBotWorkWakeupInput } from "../../../shared/bots/work"
+import { formatGmt8Timestamp } from "../../../shared/gmt8-time"
 import { isSavedBotSkillSchedule } from "../../../shared/bots/skill-selection"
 import type { BotWorkScheduleMonitorInput } from "../../../shared/bots/schedule-observation"
 import { botIdentifier, parseExistingVersion, parseSchedule } from "../../../shared/bots/validation"
@@ -59,7 +61,7 @@ export function botScheduleReceipt(
       return { ...identity, name: config.name }
     }
     if (tool.args.action === "list") {
-      if (!Array.isArray(value) || value.length > 200) return null
+      if (!Array.isArray(value) || value.length > BOT_SCHEDULE_LIMIT) return null
       value.forEach(schedule)
       return { action: "list" }
     }
@@ -74,7 +76,46 @@ export function botScheduleReceipt(
   }
 }
 
+export function wakeupLabel(wakeup: BotTaskWakeup) {
+  if (wakeup.createdBy === "bot") return "Bot 跟进"
+  return wakeup.mode === "remind_only" ? "仅提醒我" : "定时检查"
+}
+
+/** Task plans keep their owner and mode. Send only the fields for the selected frequency. */
+export function editedWakeup(
+  schedule: BotSchedule,
+  input: BotScheduleInput,
+  reason = schedule.taskWakeup?.reason
+): SaveBotWorkWakeupInput {
+  if (!schedule.taskWakeup || !schedule.workId) throw new Error("原任务不可用")
+  const { frequency, enabled, runAt, intervalMinutes, runAtTime, weekday } = input
+  const plan = {
+    workId: schedule.workId, scheduleId: schedule.id, expectedVersion: schedule.version,
+    mode: schedule.taskWakeup.mode, frequency, enabled, reason: reason?.trim() || undefined
+  }
+  if (frequency === "once") return { ...plan, runAt }
+  if (frequency === "interval") return { ...plan, intervalMinutes }
+  if (frequency === "weekly") return { ...plan, runAtTime, weekday }
+  return { ...plan, runAtTime }
+}
+
 export function botSchedulePresentation(schedule: BotSchedule, now = Date.now()) {
+  if (schedule.taskWakeup) {
+    const type = wakeupLabel(schedule.taskWakeup)
+    if (schedule.workUnavailable) return { label: `${type} · 原任务已结束`, reschedule: false }
+    if (schedule.enabled && schedule.nextRunAt) {
+      const at = formatGmt8Timestamp(new Date(schedule.nextRunAt)).slice(0, 16)
+      const deferred = schedule.frequency === "once" && schedule.runAt && Date.parse(schedule.nextRunAt) > Date.parse(schedule.runAt)
+      return {
+        label: `${type} · ${at.slice(5)}`,
+        tooltip: deferred ? `原任务忙碌，已顺延至 ${at}（北京时间）` : `${type} · ${at}（北京时间）`,
+        reschedule: false
+      }
+    }
+    const expired = schedule.frequency === "once" && !schedule.enabled && Date.parse(schedule.runAt ?? "") <= now
+    const status = !expired ? "已暂停" : schedule.lastTriggeredAt ? "已触发" : "已到期"
+    return { label: `${type} · ${status}`, reschedule: expired }
+  }
   if (schedule.pendingOccurrenceId) return { label: "已入队，等待执行", reschedule: false }
   if (schedule.enabled && schedule.nextRunAt) {
     const expiresAt = schedule.workMonitor?.expiresAt ?? schedule.fixedReminder?.expiresAt

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { ArrowLeft, ChevronRight, Loader2, MessageCircle, Reply, Wrench } from "lucide-react"
+import { ChevronRight, Loader2, MessageCircle, Reply, Wrench } from "lucide-react"
 import { BotWorkTimeline, type ActivityContext } from "./BotWorkTimeline"
 import { canReferenceWork, type ReferenceWork } from "./BotWorkReference"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
@@ -291,12 +291,11 @@ export function BotWorkPreview({
   title,
   directoryError,
   activeTask,
-  backLabel,
   pendingQuestion,
   shareResult,
   timeline,
   onReference,
-  onBack,
+  onDismiss,
   onOpen,
   onOpenMain,
   onRetry
@@ -307,17 +306,15 @@ export function BotWorkPreview({
   title: string
   directoryError: string | null
   activeTask?: ActivePreviewTask
-  backLabel: string
   shareResult?: React.ReactNode
   timeline?: ActivityContext
   onReference?: ReferenceWork
   pendingQuestion?: React.ReactNode
-  onBack(): void
+  onDismiss(restoreFocus: boolean): void
   onOpen(): void
   onOpenMain?(): void
   onRetry(): void
 }) {
-  const back = useRef<HTMLButtonElement>(null)
   const [progress, setProgress] = useState(!!timeline?.startOpen)
   const floatingPreview = useRef<HTMLElement>(null)
   const narrow = useSyncExternalStore(subscribePreviewWidth, isNarrowPreview, () => false)
@@ -406,10 +403,6 @@ export function BotWorkPreview({
   }, [narrow])
 
   useEffect(() => {
-    if (!narrow) back.current?.focus({ preventScroll: true })
-  }, [narrow])
-
-  useEffect(() => {
     const work = currentWork.current
     if (!owner || !work) return
     let disposed = false
@@ -463,10 +456,6 @@ export function BotWorkPreview({
   const conclusion = work ? resolveBotWorkStatus(work).summary : undefined
   const content = <>
       <header className="bot-work-preview-header">
-        <button ref={back} type="button" className="bot-icon-button"
-          aria-label={backLabel} title={backLabel} onClick={onBack}>
-          <ArrowLeft size={17} aria-hidden="true" />
-        </button>
         <DialogPrimitive.Title asChild><h2 title={workTitle}>{workTitle}</h2></DialogPrimitive.Title>
       </header>
       <div className="bot-work-preview-content">
@@ -579,25 +568,24 @@ export function BotWorkPreview({
       </footer>
   </>
   return (
-    <DialogPrimitive.Root open modal={narrow} onOpenChange={(open) => { if (!open) onBack() }}>
-      {narrow ? <>
-        <DialogPrimitive.Overlay className="bot-work-preview-overlay" />
-        <DialogPrimitive.Content className="bot-work-preview" aria-describedby={undefined}
-          data-cmb-modal-dialog="true"
-          onOpenAutoFocus={(event) => {
-            event.preventDefault()
-            back.current?.focus({ preventScroll: true })
-          }}
-          onCloseAutoFocus={(event) => event.preventDefault()}>{content}</DialogPrimitive.Content>
-      </> : (
-        <section ref={floatingPreview} className="bot-work-preview" aria-label="任务预览"
-          onKeyDown={(event) => {
-            if (event.key === "Escape" && !event.defaultPrevented) {
-              event.stopPropagation()
-              onBack()
-            }
-          }}>{content}</section>
-      )}
+    <DialogPrimitive.Root open modal={narrow} onOpenChange={open => { if (!open) onDismiss(false) }}>
+      {narrow && <DialogPrimitive.Overlay className="bot-work-preview-overlay" />}
+      <DialogPrimitive.Content asChild aria-describedby={undefined}
+        onOpenAutoFocus={event => {
+          event.preventDefault()
+          floatingPreview.current?.focus({ preventScroll: true })
+        }}
+        onCloseAutoFocus={event => event.preventDefault()}
+        onEscapeKeyDown={event => {
+          event.preventDefault()
+          onDismiss(true)
+        }}>
+        <section ref={floatingPreview} className="bot-work-preview" tabIndex={-1}
+          {...(narrow ? { "data-cmb-modal-dialog": "true" } :
+            { role: "region", "aria-label": "任务预览", "aria-labelledby": undefined })}>
+          {content}
+        </section>
+      </DialogPrimitive.Content>
     </DialogPrimitive.Root>
   )
 }

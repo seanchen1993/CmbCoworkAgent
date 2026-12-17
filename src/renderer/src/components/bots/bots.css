@@ -3884,6 +3884,7 @@ button.bot-inline-mention:focus-visible {
 .bot-work-state-icon { flex: none; color: var(--bot-muted); }
 .bot-work-state-icon[data-tone="active"] { color: var(--bot-unread); }
 .bot-work-state-icon[data-tone="attention"] { color: var(--status-warning-foreground, #956d16); }
+.bot-work-state-icon[data-icon="review"] { color: var(--status-info-foreground, var(--bot-unread)); }
 .bot-work-state-icon[data-tone="error"] { color: var(--destructive); }
 .bot-works .bot-work-unread { width: 5px; height: 5px; border-radius: 50%; background: var(--bot-unread); flex-shrink: 0; }
 .bot-work-search-field {
@@ -4010,8 +4011,6 @@ button.bot-inline-mention:focus-visible {
   font-size: 13px;
   color: var(--bot-text);
 }
-.bot-recent-entry[data-tone="attention"] .bot-recent-detail { color: var(--status-warning-foreground, #956d16); }
-.bot-recent-entry[data-tone="error"] .bot-recent-detail { color: var(--destructive); }
 .bot-activity-more {
   display: flex;
   align-items: center;
@@ -4144,19 +4143,9 @@ button.bot-inline-mention:focus-visible {
   -webkit-app-region: no-drag;
 }
 .bot-work-preview-header {
-  display: flex;
-  min-height: 48px;
   flex: none;
-  align-items: center;
-  gap: 8px;
-  margin: 14px 16px 6px;
-  padding: 7px 16px 7px 8px;
-  border: 1px solid var(--bot-line);
-  border-radius: 28px;
-  background: var(--bot-elevated);
-  box-shadow: 0 2px 8px #00000005;
+  padding: 22px 24px 0;
 }
-.bot-work-preview-header .bot-icon-button { width: 30px; height: 30px; flex: none; }
 .bot-work-preview-header h2 {
   min-width: 0;
   margin: 0;
@@ -4243,6 +4232,10 @@ button.bot-inline-mention:focus-visible {
 }
 .bot-work-timeline li:first-child::before { background: currentColor; border-color: currentColor; }
 .bot-work-timeline li[data-tone="attention"]::before { color: var(--status-warning-foreground, #956d16); }
+.bot-work-timeline li[data-tone="review"]::before {
+  color: var(--status-info-foreground, var(--bot-unread));
+  border-color: currentColor;
+}
 .bot-work-timeline li[data-tone="active"]::before { color: var(--bot-unread); }
 .bot-work-timeline li[data-tone="error"]::before { color: var(--destructive); }
 .bot-work-timeline li:not(:last-child)::after {
