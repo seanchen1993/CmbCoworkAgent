@@ -77,6 +77,40 @@ export async function extractDesignPageSnapshot(options?: {
   const clone = document.documentElement.cloneNode(true) as HTMLElement
   const clonedNodes = [clone, ...clone.querySelectorAll("*")]
   const extraStyles: string[] = []
+  // App shells frequently write innerHeight minus the toolbar to an inline
+  // height on resize. Their resize handlers don't run in the static copy.
+  const viewportContainers = new Set<Element>()
+  for (const el of document.elementsFromPoint?.(innerWidth / 2, innerHeight / 2) ?? []) {
+    if (el.closest("textarea,select,dialog,[popover]")) continue
+    const rect = el.getBoundingClientRect()
+    if (rect.width < innerWidth * 0.6 || rect.height < innerHeight / 2 || rect.top < -2 ||
+      Math.abs(rect.bottom - document.documentElement.clientHeight) > 16) continue
+    if (!(el instanceof HTMLIFrameElement) && !/^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY)) continue
+    for (let p: Element | null = el; p; p = p.parentElement) viewportContainers.add(p)
+    break
+  }
+  const captureViewportHeight = (source: Element, target: Element) => {
+    if (!viewportContainers.has(source)) return
+    if (!(source instanceof HTMLElement && target instanceof HTMLElement)) return
+    const frame = source instanceof HTMLIFrameElement
+    const fixed = (name: string) => {
+      const value = source.style.getPropertyValue(name)
+      if (/^[\d.]+px$/.test(value)) return parseFloat(value)
+      if (frame && name === "height" && !value && /^\d+$/.test(source.getAttribute("height") ?? ""))
+        return Number(source.getAttribute("height"))
+      return 0
+    }
+    const height = fixed("height"), limit = fixed("max-height")
+    if (Math.max(height, limit) < innerHeight / 2) return
+    const rect = source.getBoundingClientRect()
+    if (Math.abs(rect.bottom - document.documentElement.clientHeight) > 16) return
+    const style = getComputedStyle(source)
+    // Use the authored box size so borders, padding and bottom gutters survive.
+    for (const [name, size] of [["height", height], ["max-height", limit]] as const) {
+      if (!size || Math.abs(size - parseFloat(style.height)) > 1) continue
+      target.style.setProperty(name, `calc(100vh - ${innerHeight - size}px)`, source.style.getPropertyPriority(name))
+    }
+  }
   const captureOpenLayer = (source: Element, target: Element) => {
     // Top-layer state is not represented by cloneNode or outerHTML.
     target.toggleAttribute(
@@ -170,6 +204,7 @@ export async function extractDesignPageSnapshot(options?: {
       target = clonedNodes[i]
     if (source.closest("[data-sites-widget]")) continue
     captureOpenLayer(source, target)
+    captureViewportHeight(source, target)
     const recordedId = recording?.ids.get(source)
     if (recordedId) target.setAttribute("data-design-recorded-node", recordedId)
     if (source instanceof HTMLStyleElement || source instanceof HTMLLinkElement) {

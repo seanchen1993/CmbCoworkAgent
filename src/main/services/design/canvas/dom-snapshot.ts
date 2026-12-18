@@ -514,6 +514,9 @@ export async function extractCanvasDom(
   }
 
   type Decoration = Pick<CSSStyleDeclaration, "textDecorationLine" | "textDecorationStyle">
+  const ancestors = new Map<Element, "clip" | "boundary">()
+  const escaped = new Map<Element, DomSnapshotNode[]>()
+  const boxes = new WeakMap<Element, CanvasBounds>()
   function walk(el: Element, offset: { x: number; y: number }, depth: number, transformed = false,
     decoration?: Decoration, parentIsLayout = false, inheritedTokens?: Record<string, string>): DomSnapshotNode[] {
     if (++visited > maxNodes || depth > maxDepth) throw new Error("页面节点数量或深度超出限制")
@@ -546,9 +549,30 @@ export async function extractCanvasDom(
     // An identity matrix keeps the containing block for positioned descendants while we measure in local axes.
     for (const [key] of saved) inline.setProperty(key, key === "transform" ? "matrix(1, 0, 0, 1, 0, 0)" : "none", "important")
     try {
-      return measure(el, offset, depth, style, transformed || (hasTransform && !transform), decoration, parentIsLayout,
+      const layers = measure(el, offset, depth, style, transformed || (hasTransform && !transform), decoration, parentIsLayout,
         hasTransform, transform, tokenReferences(el, inheritedTokens))
+      const siblings = escaped.get(el)
+      if (siblings) layers.push(...siblings)
+      // Overflow between an out-of-flow box and its containing block does
+      // not clip it in Chromium. Keep it outside those clips in the scene too.
+      if (ancestors.size && /^(fixed|absolute)$/.test(style.position) && "offsetParent" in el) {
+        const parent = (el as HTMLElement).offsetParent
+        let escape: Element | undefined
+        for (let p = el.parentElement; p && p !== parent; p = p.parentElement) {
+          if (ancestors.get(p) === "boundary") break
+          if (ancestors.get(p) === "clip") escape = p
+        }
+        if (escape) {
+          const group = escaped.get(escape) ?? []
+          group.push(...layers)
+          escaped.set(escape, group)
+          return []
+        }
+      }
+      return layers
     } finally {
+      ancestors.delete(el)
+      escaped.delete(el)
       for (const [key, value, priority] of saved) {
         if (value) inline.setProperty(key, value, priority)
         else inline.removeProperty(key)
@@ -565,6 +589,7 @@ export async function extractCanvasDom(
     const visibility = view.getComputedStyle(el).visibility
     const rect = el.getBoundingClientRect()
     const bounds = bound(rect, offset)
+    boxes.set(el, bounds)
     const sensitive = tag === "input" && /^(password|file|hidden)$/.test((el as HTMLInputElement).type)
     if (sensitive && rect.width && rect.height) sensitiveRects.push(bounds)
     if (sensitive && (el as HTMLInputElement).type === "hidden") return []
@@ -575,6 +600,18 @@ export async function extractCanvasDom(
     const positioned = /^(absolute|relative|fixed|sticky)$/.test(style.position)
     const zIndex = (positioned || parentIsLayout) && /^-?\d+$/.test(style.zIndex) ? Number(style.zIndex) : undefined
     const clip = (value: string) => /^(hidden|clip|scroll|auto|overlay)$/.test(value)
+    if (tag === "body" && (clip(style.overflowX) || clip(style.overflowY))) {
+      // With visible overflow on HTML, BODY overflow applies to the viewport,
+      // even when BODY's own in-flow box is just a header or has zero height.
+      const root = view.getComputedStyle(el.ownerDocument.documentElement)
+      if (root.overflowX === "visible" && root.overflowY === "visible" &&
+        root.contain === "none" && style.contain === "none")
+        style.overflowX = style.overflowY = "visible"
+    }
+    // Reparenting across these would lose the ancestor's transform or mask.
+    if (hasTransform || parseFloat(style.opacity) < 1 || /\b(paint|layout|strict|content)\b/.test(style.contain) ||
+      [style.clipPath, style.maskImage, style.filter, style.backdropFilter].some(active)) ancestors.set(el, "boundary")
+    else if (clip(style.overflowX) || clip(style.overflowY)) ancestors.set(el, "clip")
     const paint = {
       zIndex,
       clipX: clip(style.overflowX),
@@ -774,16 +811,73 @@ export async function extractCanvasDom(
   const body = document.body
   if (!body) throw new Error("页面没有正文")
   collectCustomProperties()
-  const bounds = {
-    x: 0,
-    y: 0,
-    width: innerWidth,
-    height: Math.min(
-      32_000,
-      Math.max(innerHeight, document.documentElement.scrollHeight, body.scrollHeight)
-    )
+  const children = walk(body, { x: 0, y: 0 }, 0, false, undefined, false, tokenReferences(document.documentElement))
+
+  // The canvas has no scrollbars inside frames. Unfold the captured site's
+  // main scroll surface, keeping small lists and intentional CSS masks intact.
+  // Grow measured boxes only, so vh units, sticky headers and text never reflow.
+  function pageBounds(doc: Document, width: number, height: number): CanvasBounds {
+    const root = doc.documentElement
+    const page = {
+      x: 0, y: 0, width,
+      height: Math.min(32_000, Math.max(height, root.scrollHeight, doc.body.scrollHeight))
+    }
+    if (!doc.querySelector?.('meta[name="design-capture"][content="static"]')) return page
+    const scrolls = (value: string) => /^(auto|scroll|overlay)$/.test(value)
+    const rootStyle = doc.defaultView!.getComputedStyle(root)
+    const overflow = rootStyle.overflowX === "visible" ? doc.defaultView!.getComputedStyle(doc.body).overflowX : rootStyle.overflowX
+    if (overflow === "visible" || scrolls(overflow)) page.width = Math.min(32_000, Math.max(width, root.scrollWidth))
+    for (const el of doc.elementsFromPoint(width / 2, height / 2)) {
+      if (!boxes.has(el) || el === doc.scrollingElement || el.closest("textarea,select,dialog,[popover]")) continue
+      const rect = el.getBoundingClientRect()
+      if (rect.width < width * 0.6 || rect.height < height / 2 || rect.top < -2 ||
+        Math.abs(rect.bottom - root.clientHeight) > 16) continue
+      let left = 0, dx = 0, dy = 0
+      if (el.localName === "iframe") {
+        const child = (el as HTMLIFrameElement).contentDocument
+        if (!child?.body || !boxes.has(child.body)) continue
+        const nested = pageBounds(child, el.clientWidth, el.clientHeight)
+        left = nested.x
+        dx = nested.x + nested.width - el.clientWidth
+        dy = nested.height - el.clientHeight
+      } else {
+        const css = doc.defaultView!.getComputedStyle(el)
+        if (!scrolls(css.overflowX) && !scrolls(css.overflowY)) continue
+        // Scrollbar gutters consume clientWidth/Height on Windows. They are
+        // absent on the canvas, so only add the content beyond the padding box.
+        if (scrolls(css.overflowX))
+          dx = el.scrollWidth + pixels(css.borderLeftWidth) + pixels(css.borderRightWidth) - rect.width
+        if (scrolls(css.overflowY))
+          dy = el.scrollHeight + pixels(css.borderTopWidth) + pixels(css.borderBottomWidth) - rect.height
+      }
+      // A centered, minimum-width desktop shell can start left of the
+      // viewport. scrollWidth alone misses that half of the overflow.
+      const centered = rect.left < 0 && rect.right > width && Math.abs(rect.left + rect.right - width) <= 2
+      const origin = Math.min(0, (centered ? rect.left : 0) + left)
+      dx = Math.max(0, Math.min(dx, 32_000 + origin - rect.right))
+      dy = Math.max(0, Math.min(dy, 32_000 - rect.bottom))
+      if (dx < 1 && dy < 1 && !origin) continue
+      for (let p: Element | null = el; p; p = p.parentElement) {
+        const parent = boxes.get(p)
+        if (!parent) continue
+        const outer = p.getBoundingClientRect()
+        // Only enlarge enclosing page boxes, never an unrelated toolbar
+        // through which a fixed-position scroll surface escaped.
+        if (outer.height < rect.height - 2 || outer.width < Math.min(width, rect.width) - 16) continue
+        const extraLeft = Math.max(0, outer.left - (rect.left + left))
+        const extraRight = Math.max(0, rect.right + dx - outer.right)
+        parent.x -= extraLeft
+        parent.width += extraLeft + extraRight
+        parent.height += Math.max(0, rect.bottom + dy - outer.bottom)
+      }
+      page.x = origin
+      page.width = Math.min(32_000, Math.max(page.width, rect.right + dx) - origin)
+      page.height = Math.min(32_000, Math.max(page.height, rect.bottom + dy))
+      break
+    }
+    return page
   }
+  const bounds = pageBounds(document, innerWidth, innerHeight)
   return { schemaVersion: 1, viewport: { width: innerWidth, height: innerHeight },
-    title: document.title.trim().slice(0, 160), bounds,
-    children: walk(body, bounds, 0, false, undefined, false, tokenReferences(document.documentElement)), sensitiveRects, customProperties }
+    title: document.title.trim().slice(0, 160), bounds, children, sensitiveRects, customProperties }
 }

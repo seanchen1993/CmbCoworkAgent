@@ -388,6 +388,49 @@ try {
     if (artifactPath) assert.ok(Object.keys(JSON.parse(saved).assets).length > 0)
     assert.deepEqual(await app.evaluate((_electron, id) => globalThis.domFixture.readSession(id), sessionId), before)
   }
+  // Captured dashboards often keep the whole page inside a fixed scroll
+  // surface. Check rendered pixels, not just the presence of editable layers.
+  const dashboardId = "ds_convert_dashboard"
+  const dashboardHtml = `<!doctype html><meta name="design-capture" content="static">
+    <style>body{margin:0;overflow:hidden}header{height:64px;overflow:hidden}
+      main{position:fixed;top:64px;bottom:0;left:50%;margin-left:-450px;width:900px;overflow:auto}
+      article{width:900px;height:800px;background:#2468ac;color:white;font:16px/20px sans-serif}
+      aside{width:160px;height:60px;overflow:hidden;position:relative}
+      aside div{width:100%;height:300px;background:#ef5423}</style>
+    <header>Navigation<main><article>Search history<aside><div>Short list</div></aside>
+      <div style="margin-top:550px">Business analysis</div></article></main></header>`
+  await app.evaluate((_electron, seed) => globalThis.domFixture.seedConversion(seed as DesignSessionSeed), {
+    id: dashboardId, workspacePath: directory,
+    meta: { id: dashboardId, title: "Captured dashboard", createdAt: 1, updatedAt: 1 },
+    state: { html: dashboardHtml, artifactRevision: 2 }
+  })
+  const dashboard = await withoutHttp("captured dashboard", () => stage("dashboard", {
+    type: "html-session", sessionId: dashboardId, variationId: null, expectedArtifactRevision: 2,
+    renderedPreview: { html: dashboardHtml, width: 800, height: 544 }
+  }))
+  assert.equal(dashboard.status, "ready")
+  assert.equal(dashboard.previewKind, "canvas")
+  assert.deepEqual([dashboard.width, dashboard.height], [900, 864])
+  const pixels = await sharp(Buffer.from(Object.values(dashboard.preview))).removeAlpha().raw().toBuffer()
+  const pixel = (x: number, y: number): number[] => {
+    const at = (y * dashboard.width + x) * 3
+    return [...pixels.subarray(at, at + 3)]
+  }
+  assert.deepEqual(pixel(120, 125), [239, 84, 35])
+  assert.deepEqual(pixel(10, 125), [239, 84, 35])
+  assert.deepEqual(pixel(120, 220), [36, 104, 172])
+  assert.deepEqual(pixel(850, 800), [36, 104, 172])
+  const hasText = (top: number): boolean => {
+    for (let y = top; y < top + 24; y++) {
+      for (let x = 0; x < 120; x++) {
+        if (pixel(x, y).every(channel => channel > 200)) return true
+      }
+    }
+    return false
+  }
+  assert.ok(hasText(64), "Search history must be painted below the fixed header")
+  assert.ok(hasText(694), "Business analysis must be painted below the initial viewport")
+  await call(CANVAS_API.cancelDomImport, { jobId: "dashboard" })
   const selected = await stage("zip", { type: "local" })
   assert.equal(selected.status, "choose-entry")
   assert.deepEqual(selected.entries, ["index.html", "detail.html"])

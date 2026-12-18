@@ -10,6 +10,8 @@ const app = await build({
 export * from './src/renderer/src/lib/design-preview-preparation';
 export * from './src/renderer/src/lib/design-html-srcdoc';
 export * from './src/renderer/src/lib/design-preview-resources';
+export * from './src/main/services/design/page-snapshot';
+export * from './src/main/services/design/canvas/dom-snapshot';
 `,
     resolveDir: root,
     loader: "ts"
@@ -49,6 +51,66 @@ try {
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   await page.goto(`http://127.0.0.1:${(server.address() as { port: number }).port}`)
+  const dashboard = await page.evaluate(async () => {
+    const modulePath = "/app.js"
+    const m = await import(modulePath)
+    const frame = document.createElement("iframe")
+    frame.style.cssText = "width:1152px;height:544px;border:0"
+    document.body.append(frame)
+    const mount = (html: string): Promise<void> =>
+      new Promise<void>((resolve) => {
+        frame.onload = () => resolve()
+        frame.srcdoc = html
+      })
+    await mount(`<!doctype html><style>body{margin:0;overflow:hidden}header{height:64px;overflow:hidden}
+      main{position:fixed;top:64px;width:100%;overflow:auto;scrollbar-gutter:stable}
+      article{width:1220px;height:1100px;background:#def}aside{width:240px;overflow:auto}</style>
+      <header>Navigation<main><article>Search history<aside style="height:180px"><p style="height:600px">Details</p></aside>
+        <div style="margin-top:620px">Business analysis</div></article></main></header>
+      <script>document.querySelector('main').style.height = (innerHeight - 64) + 'px'</script>`)
+    const view = frame.contentWindow as Window & typeof globalThis
+    const source = await view.eval(`(${m.extractDesignPageSnapshot.toString()})()`)
+    const original = view.document.querySelector("main")!.style.height
+    frame.style.height = "728px"
+    await mount(source.html)
+    const main = view.document.querySelector("main")!
+    const bottom = main.getBoundingClientRect().bottom
+    const card = view.document.querySelector("aside")!.offsetHeight
+    const visible = view.document.elementFromPoint(20, 300)?.localName
+    frame.style.height = "476px"
+    const resized = main.getBoundingClientRect().bottom
+    const extract = `(${m.extractCanvasDom.toString()})(8000,64)`
+    const snapshot = await view.eval(extract)
+    frame.style.width = "800px"
+    main.style.cssText += ";left:50%;margin-left:-700px;width:1400px"
+    const centered = await view.eval(extract)
+    await mount(`<!doctype html><meta name="design-capture" content="static">
+      <body style="margin:0"><div style="height:64px">Header</div>
+      <div style="overflow:hidden;height:412px"><iframe style="width:100%;height:100%;border:0;display:block"
+        srcdoc='<!doctype html><meta name="design-capture" content="static">
+          <body style="margin:0"><main style="overflow:auto;height:100vh">
+          <div style="height:1200px">Nested dashboard</div></main>'></iframe></div>`)
+    const nested = await view.eval(extract)
+    frame.remove()
+    return {
+      original,
+      bottom,
+      card,
+      visible,
+      resized,
+      bounds: snapshot.bounds,
+      centered: centered.bounds,
+      nested: nested.bounds
+    }
+  })
+  assert.equal(dashboard.original, "480px")
+  assert.equal(dashboard.visible, "article")
+  assert.equal(dashboard.card, 180)
+  assert.equal(dashboard.bottom, 728)
+  assert.equal(dashboard.resized, 476)
+  assert.deepEqual(dashboard.bounds, { x: 0, y: 0, width: 1220, height: 1164 })
+  assert.deepEqual(dashboard.centered, { x: -300, y: 0, width: 1400, height: 1164 })
+  assert.deepEqual(dashboard.nested, { x: 0, y: 0, width: 800, height: 1264 })
   const result = await page.evaluate(async () => {
     const modulePath = "/app.js"
     const m = await import(modulePath)
