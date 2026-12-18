@@ -1411,3 +1411,16 @@ button {
   pointer-events: none;
   background: repeating-linear-gradient(to right, transparent 0 5px, var(--color-border) 5px 6px, transparent 6px 12px);
 }
+
+/* The second welcome layout uses the full conversation width. */
+body:has([data-welcome-home="true"]) [data-home-right-panel] {
+  display: none;
+}
+body:has([data-welcome-home="true"]) [data-thread-conversation-columns] > main {
+  flex: 1 1 auto !important;
+  width: 100% !important;
+  max-width: none !important;
+}
+body:has([data-welcome-home="true"]) [data-thread-conversation-columns] > [role="separator"] {
+  display: none;
+}

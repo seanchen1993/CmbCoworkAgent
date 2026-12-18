@@ -1319,6 +1319,7 @@ function App(): React.JSX.Element {
                         {/* Right Panel - floating style */}
                         <div
                           ref={sideFull ? undefined : rightPanelContainerRef}
+                          data-home-right-panel
                           style={sidePanelStyle}
                           data-side-chat-panel={sideChatSplit ? "" : undefined}
                           className={`${fullscreenRightPanelClassName} ${showBtw ? "border-l border-border" : ""} ${sideFull ? (mainTabVisible ? "order-first h-9" : "min-h-0 flex-1") : ""}`}
