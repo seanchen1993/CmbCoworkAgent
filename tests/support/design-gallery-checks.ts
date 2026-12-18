@@ -175,13 +175,91 @@ export async function verifyDesignGallery(page: Page, manager: DesignRunManager)
   await search.press("Escape")
   assert.equal(await search.inputValue(), "")
   assert.ok(!manager.list().some((meta) => meta.id === id(4)))
-  for (let i = 0; i < count; i++) if (i !== 4) manager.remove(id(i))
+
+  const select = page.getByRole("button", { name: "批量选择" })
+  const remove = page.getByRole("button", { name: "批量删除" })
+  const selectAll = page.getByRole("checkbox", { name: "全选搜索结果" })
+  const confirm = dialog.getByRole("button", { name: "删除", exact: true })
+  await select.click()
+  assert.ok(await remove.isDisabled())
+  await first.click()
+  assert.ok(await first.isChecked())
+  await grid.click()
+  assert.ok(await first.isChecked())
+  const second = gallery.getByRole("checkbox", { name: "登录页面 30", exact: true })
+  await second.press("Space")
+  await page.getByText("已选 2 项", { exact: true }).waitFor()
+  assert.equal(await gallery.getByRole("button", { name: /更多操作/ }).count(), 0)
+  await remove.click()
+  await dialog.getByRole("heading", { name: "删除选中的 2 个设计？" }).waitFor()
+  assert.deepEqual(await dialog.getByRole("listitem").allTextContents(), [longTitle, "登录页面 30"])
+  await dialog.getByRole("button", { name: "取消" }).click()
+  assert.ok(await first.isChecked())
+  assert.ok(await second.isChecked())
+  await second.click()
+  await page.getByText("已选 1 项", { exact: true }).waitFor()
+  await search.fill("GitHub")
+  await search.press("Enter")
+  assert.ok(await remove.isDisabled())
+  assert.equal(await first.isChecked(), false)
+  await search.press("Escape")
+  await select.waitFor()
+  assert.equal(await search.inputValue(), "GitHub")
+
+  await search.fill("登录页面 2")
+  await list.click()
+  await select.click()
+  await page.setViewportSize({ ...viewport, width: 320 })
+  await selectAll.check()
+  await page.getByText("已选 11 项", { exact: true }).waitFor()
+  const checkbox = (await selectAll.boundingBox())!
+  const deleteButton = (await remove.boundingBox())!
+  assert.ok(checkbox.y >= deleteButton.y && checkbox.y < deleteButton.y + deleteButton.height)
+  assert.ok(await gallery.evaluate((el) => el.scrollWidth === el.clientWidth))
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await selectAll.uncheck()
+  assert.ok(await remove.isDisabled())
+  await selectAll.check()
+  await remove.click()
+  assert.equal(await dialog.getByRole("listitem").count(), 11)
+  await page.setViewportSize(viewport)
+  // Fail one deletion in the middle, then let the retry use the real manager.
+  await page.evaluate((failId) => {
+    const sessions = window.api.design.sessions
+    const original = sessions.delete
+    sessions.delete = async (id) => {
+      if (id === failId) {
+        sessions.delete = original
+        throw new Error("设计正在使用中")
+      }
+      return original(id)
+    }
+  }, id(25))
+  await confirm.click()
+  await dialog
+    .getByRole("alert")
+    .filter({ hasText: "已删除 10 个，1 个删除失败。设计正在使用中" })
+    .waitFor()
+  assert.deepEqual(await dialog.getByRole("listitem").allTextContents(), ["登录页面 25"])
+  assert.equal(manager.list().filter((meta) => meta.title.startsWith("登录页面 2")).length, 1)
+  assert.equal(manager.get(id(25)).meta.title, "登录页面 25")
+  await dialog.getByRole("button", { name: "重试删除" }).click()
+  await dialog.waitFor({ state: "hidden" })
+  await page.getByText("已删除 11 个设计", { exact: true }).waitFor()
+  await page.getByText("没有找到匹配的对话").waitFor()
+  assert.ok(await select.isDisabled())
+  await search.press("Escape")
+  await first.waitFor()
+  const remaining = manager.list().filter((meta) => meta.id.startsWith("ds_gallery_"))
+  assert.equal(remaining.length, count - 12)
+  assert.ok(remaining.every((meta) => !meta.title.includes("登录页面 2")))
+  for (const meta of remaining) manager.remove(meta.id)
   await page.reload()
   await page.getByRole("button", { name: "返回设计历史", exact: true }).click()
   await list.waitFor()
   assert.equal(await list.getAttribute("aria-pressed"), "true")
   await grid.click()
   console.log(
-    "PASS: gallery thumbnails, responsive layouts, title search, navigation, rename and delete"
+    "PASS: gallery thumbnails, responsive layouts, search, navigation, rename, single and batch deletion with retry"
   )
 }

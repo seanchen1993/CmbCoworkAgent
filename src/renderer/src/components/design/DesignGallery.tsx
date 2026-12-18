@@ -6,10 +6,12 @@ import {
   LayoutGrid,
   Library,
   List,
+  ListChecks,
   Plus,
   Search,
   SearchX,
   Store,
+  Trash2,
   X
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -31,6 +33,9 @@ import type { SessionMeta } from "./types"
 import { DesignGalleryItem, type GalleryAction } from "./DesignGalleryItem"
 
 type GalleryView = "grid" | "list"
+type GalleryDialogAction =
+  | GalleryAction
+  | { type: "batchDelete"; items: SessionMeta[]; trigger: HTMLButtonElement }
 const VIEW_KEY = "design_gallery_view"
 
 export interface DesignGalleryPosition {
@@ -45,6 +50,7 @@ interface DesignGalleryProps {
   onOpen: (id: string) => void
   onNew: () => void
   onDelete: (id: string) => void | Promise<void>
+  onBatchDeleted?: (count: number) => void
   workspacePath: string | null
   workspaceLoading: boolean
   onSelectWorkspace: () => void
@@ -68,18 +74,48 @@ function GalleryActionDialog({
   action,
   onClose,
   onDelete,
+  onBatchResult,
   searchRef
 }: {
-  action: GalleryAction
+  action: GalleryDialogAction
   onClose: () => void
   onDelete: DesignGalleryProps["onDelete"]
+  onBatchResult: (failed: Set<string>) => void
   searchRef: RefObject<HTMLInputElement | null>
 }) {
-  const { meta, trigger } = action
+  const { trigger } = action
   const rename = action.type === "rename"
-  const [name, setName] = useState(meta.title)
+  const [name, setName] = useState(rename ? action.meta.title : "")
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
+  const [processed, setProcessed] = useState(0)
+  // Live session updates remove successful items from the gallery during deletion.
+  // Keep the confirmed targets fixed and only offer failed items on a retry.
+  const [batch, setBatch] = useState(action.type === "batchDelete" ? action.items : [])
+  const batchLabel = saving ? `删除中 ${processed}/${batch.length}` : error ? "重试删除" : "删除"
+
+  async function deleteBatch() {
+    const failed: SessionMeta[] = []
+    let reason = ""
+    setProcessed(0)
+    for (const item of batch) {
+      try {
+        await onDelete(item.id)
+      } catch (cause) {
+        failed.push(item)
+        reason ||= formatBrowserPageConfirmationError(cause, "删除设计失败")
+      }
+      setProcessed((count) => count + 1)
+    }
+    onBatchResult(new Set(failed.map((item) => item.id)))
+    if (!failed.length) {
+      onClose()
+      return
+    }
+    setBatch(failed)
+    setError(`已删除 ${batch.length - failed.length} 个，${failed.length} 个删除失败。${reason}`)
+  }
+
   return (
     <Dialog
       open
@@ -88,11 +124,10 @@ function GalleryActionDialog({
       }}
     >
       <DialogContent
-        className="max-w-sm rounded-xl"
+        className="max-h-[90vh] max-w-sm overflow-y-auto rounded-xl"
         onCloseAutoFocus={(event) => {
           event.preventDefault()
-          // Renaming or deleting a result can remove its original menu trigger.
-          const target = trigger?.isConnected ? trigger : searchRef.current
+          const target = trigger?.isConnected && !trigger.disabled ? trigger : searchRef.current
           target?.focus({ preventScroll: true })
         }}
       >
@@ -107,12 +142,15 @@ function GalleryActionDialog({
             try {
               if (rename) {
                 await getDesignSessionClient().rename(
-                  meta.id,
+                  action.meta.id,
                   validateDesignTitle(name),
-                  meta.title
+                  action.meta.title
                 )
+              } else if (action.type === "batchDelete") {
+                await deleteBatch()
+                return
               } else {
-                await onDelete(meta.id)
+                await onDelete(action.meta.id)
               }
               onClose()
             } catch (cause) {
@@ -125,11 +163,30 @@ function GalleryActionDialog({
           }}
         >
           <DialogHeader>
-            <DialogTitle>{rename ? "重命名设计" : "删除这个设计？"}</DialogTitle>
+            <DialogTitle>
+              {rename
+                ? "重命名设计"
+                : batch.length
+                  ? `删除选中的 ${batch.length} 个设计？`
+                  : "删除这个设计？"}
+            </DialogTitle>
             <DialogDescription className={rename ? "sr-only" : "break-all"}>
-              {rename ? "修改对话名称" : `「${sessionTitle(meta)}」删除后无法恢复。`}
+              {rename
+                ? "修改对话名称"
+                : action.type === "batchDelete"
+                  ? "删除后无法恢复，所选设计的生成任务也会停止。"
+                  : `「${sessionTitle(action.meta)}」删除后无法恢复。`}
             </DialogDescription>
           </DialogHeader>
+          {batch.length > 0 && (
+            <ul className="max-h-[30vh] space-y-1 overflow-y-auto rounded-lg bg-background-secondary p-3 text-sm">
+              {batch.map((item) => (
+                <li key={item.id} className="truncate" title={sessionTitle(item)}>
+                  {sessionTitle(item)}
+                </li>
+              ))}
+            </ul>
+          )}
           {rename && (
             <Input
               aria-label="设计稿名称"
@@ -142,7 +199,7 @@ function GalleryActionDialog({
             />
           )}
           {error && (
-            <p role="alert" className="text-sm design-chrome-error">
+            <p role="alert" className="break-words text-sm design-chrome-error">
               {error}
             </p>
           )}
@@ -151,7 +208,7 @@ function GalleryActionDialog({
               取消
             </Button>
             <Button type="submit" variant={rename ? "default" : "destructive"} disabled={saving}>
-              {rename ? "保存" : "删除"}
+              {rename ? "保存" : batch.length ? batchLabel : "删除"}
             </Button>
           </DialogFooter>
         </form>
@@ -167,6 +224,7 @@ export function DesignGallery({
   onOpen,
   onNew,
   onDelete,
+  onBatchDeleted,
   workspacePath,
   workspaceLoading,
   onSelectWorkspace,
@@ -175,7 +233,8 @@ export function DesignGallery({
 }: DesignGalleryProps) {
   const [view, setView] = useState(loadView)
   const [query, setQuery] = useState(initialPosition?.query ?? "")
-  const [action, setAction] = useState<GalleryAction | null>(null)
+  const [action, setAction] = useState<GalleryDialogAction | null>(null)
+  const [selection, setSelection] = useState<Set<string> | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const term = query.trim().replace(/\s+/g, " ")
@@ -185,6 +244,19 @@ export function DesignGallery({
   )
   const ordered = useMemo(() => [...sessionIndex].sort(compareDesignSessionOrder), [sessionIndex])
   const results = match ? ordered.filter((meta) => match.test(sessionTitle(meta))) : ordered
+  const selected = selection ? results.filter((item) => selection.has(item.id)) : []
+  const allSelected = results.length > 0 && selected.length === results.length
+  const selectionLabel = selection ? "取消选择" : "批量选择"
+
+  const toggleSelected = useCallback((id: string) => {
+    setSelection((current) => {
+      if (!current) return null
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }, [])
 
   // The gallery unmounts while editing. Save only on navigation, not on every keystroke or scroll.
   useLayoutEffect(() => {
@@ -211,6 +283,7 @@ export function DesignGallery({
 
   function changeQuery(value: string) {
     setQuery(value)
+    if (selection) setSelection(new Set())
     if (scrollRef.current) scrollRef.current.scrollTop = 0
   }
 
@@ -231,7 +304,15 @@ export function DesignGallery({
   }
 
   return (
-    <section className="@container flex h-full min-h-0 flex-col bg-background-secondary text-foreground">
+    <section
+      className="@container flex h-full min-h-0 flex-col bg-background-secondary text-foreground"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && selection && !action && !event.nativeEvent.isComposing) {
+          event.stopPropagation()
+          setSelection(null)
+        }
+      }}
+    >
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-3 @min-[720px]:px-6">
         <div className="flex items-center gap-2.5">
           <h1 className="text-lg font-semibold tracking-tight">我的设计</h1>
@@ -310,7 +391,7 @@ export function DesignGallery({
             value={query}
             onChange={(event) => changeQuery(event.target.value)}
             onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return
+              if (event.nativeEvent.isComposing || selection) return
               if (event.key === "Escape" && query) {
                 event.stopPropagation()
                 clearSearch()
@@ -337,10 +418,23 @@ export function DesignGallery({
             找到 {results.length} 个对话
           </span>
         )}
+        <Button
+          type="button"
+          variant="ghost"
+          className="ml-auto gap-1.5 rounded-lg px-2 text-[13px] text-muted-foreground hover:text-foreground"
+          aria-label={selectionLabel}
+          title={selectionLabel}
+          disabled={!selection && !results.length}
+          onClick={() => setSelection(selection ? null : new Set())}
+        >
+          {selection ? <X className="@max-[460px]:hidden" /> : <ListChecks />}
+          <span className="hidden @min-[460px]:inline">{selectionLabel}</span>
+          {selection && <span className="@min-[460px]:hidden">取消</span>}
+        </Button>
         <div
           role="group"
           aria-label="显示方式"
-          className="ml-auto flex gap-0.5 rounded-lg bg-foreground/[0.055] p-0.5"
+          className="flex gap-0.5 rounded-lg bg-foreground/[0.055] p-0.5"
         >
           {(["grid", "list"] as const).map((mode) => {
             const Icon = mode === "grid" ? LayoutGrid : List
@@ -360,6 +454,44 @@ export function DesignGallery({
             )
           })}
         </div>
+        {selection && (
+          <div className="flex w-full flex-wrap items-center gap-2 rounded-lg border bg-background-elevated px-2 py-1.5 @max-[460px]:order-last">
+            <label className="flex cursor-pointer items-center gap-2 px-1 text-[13px]">
+              <input
+                type="checkbox"
+                className="size-4 accent-primary"
+                aria-label={term ? "全选搜索结果" : "全选"}
+                checked={allSelected}
+                disabled={!results.length}
+                ref={(input) => {
+                  if (input) input.indeterminate = selected.length > 0 && !allSelected
+                }}
+                onChange={() =>
+                  setSelection(new Set(allSelected ? [] : results.map((item) => item.id)))
+                }
+              />
+              <span>
+                全选{term && <span className="hidden @min-[380px]:inline">搜索结果</span>}
+              </span>
+            </label>
+            <span role="status" className="text-xs tabular-nums text-muted-foreground">
+              已选 {selected.length} 项
+            </span>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              className="ml-auto rounded-md"
+              disabled={!selected.length}
+              onClick={(event) =>
+                setAction({ type: "batchDelete", items: selected, trigger: event.currentTarget })
+              }
+            >
+              <Trash2 />
+              批量删除
+            </Button>
+          </div>
+        )}
       </div>
 
       <div
@@ -383,7 +515,8 @@ export function DesignGallery({
                 meta={meta}
                 list={view === "list"}
                 match={match}
-                onOpen={openSession}
+                selected={selection?.has(meta.id)}
+                onActivate={selection ? toggleSelected : openSession}
                 onAction={setAction}
               />
             ))}
@@ -406,6 +539,10 @@ export function DesignGallery({
           searchRef={searchRef}
           onClose={() => setAction(null)}
           onDelete={onDelete}
+          onBatchResult={(failed) => {
+            setSelection(failed.size ? failed : null)
+            if (!failed.size && action.type === "batchDelete") onBatchDeleted?.(action.items.length)
+          }}
         />
       )}
     </section>

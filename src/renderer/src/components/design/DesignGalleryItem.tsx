@@ -1,5 +1,5 @@
 import { memo, useEffect, useId, useRef, useState } from "react"
-import { Ellipsis, Layers, MessageSquare, Pencil, Trash2 } from "lucide-react"
+import { Check, Ellipsis, Layers, MessageSquare, Pencil, Trash2 } from "lucide-react"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -152,40 +152,65 @@ export const DesignGalleryItem = memo(function DesignGalleryItem({
   title,
   list,
   match,
-  onOpen,
+  selected,
+  onActivate,
   onAction
 }: {
   meta: SessionMeta
   list: boolean
   match: RegExp | null
   title: string
-  onOpen: (id: string) => void
+  selected?: boolean
+  onActivate: (id: string) => void
   onAction: (action: GalleryAction) => void
 }) {
   const trigger = useRef<HTMLButtonElement>(null)
   const pendingAction = useRef<GalleryAction["type"] | null>(null)
   const detailsId = useId()
   const status = meta.generationState ?? "idle"
+  const selecting = selected !== undefined
   return (
     <div
       className={cn(
         "group relative min-w-0 transition-[border-color,box-shadow]",
         list
-          ? "border-b hover:bg-background-interactive/60"
-          : "overflow-hidden rounded-xl border bg-background-elevated hover:border-foreground/25 hover:shadow-sm"
+          ? cn("border-b", selected ? "bg-primary/10" : "hover:bg-background-interactive/60")
+          : cn(
+              "overflow-hidden rounded-xl border bg-background-elevated",
+              selected
+                ? "border-primary ring-1 ring-primary"
+                : "hover:border-foreground/25 hover:shadow-sm"
+            )
       )}
     >
       <button
         data-design-session-id={meta.id}
         type="button"
+        role={selecting ? "checkbox" : undefined}
+        aria-checked={selected}
         aria-label={meta.unread ? title + "，有新动态" : title}
         aria-describedby={detailsId}
         className={cn(
           "flex w-full min-w-0 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
-          list ? "items-center gap-4 py-3 pr-11 pl-2" : "flex-col rounded-xl"
+          list ? "items-center gap-4 py-3 pl-2" : "flex-col rounded-xl",
+          list && (selecting ? "pr-2" : "pr-11")
         )}
-        onClick={() => onOpen(meta.id)}
+        onClick={() => onActivate(meta.id)}
       >
+        {selecting && (
+          <span
+            aria-hidden
+            className={cn(
+              "flex size-4 shrink-0 items-center justify-center rounded border shadow-sm",
+              !list && "absolute top-3 left-3 z-10 size-5",
+              selected
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-foreground/40 bg-background-elevated"
+            )}
+          >
+            {selected && <Check size={14} strokeWidth={3} />}
+          </span>
+        )}
         <GalleryPreview meta={meta} list={list} />
         <span
           className={cn(
@@ -240,50 +265,52 @@ export const DesignGalleryItem = memo(function DesignGalleryItem({
           </span>
         </span>
       </button>
-      <DropdownMenu modal={false}>
-        <DropdownMenuTrigger asChild>
-          <button
-            ref={trigger}
-            type="button"
-            aria-label={`更多操作：${title}`}
-            title="更多操作"
-            className={cn(
-              "absolute right-2 flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-opacity hover:bg-background-interactive hover:text-foreground focus-visible:outline-ring data-[state=open]:opacity-100 pointer-fine:opacity-0 group-focus-within:opacity-100 group-hover:opacity-100",
-              list ? "top-1/2 -translate-y-1/2" : "top-2 border bg-background-elevated shadow-sm"
-            )}
-          >
-            <Ellipsis size={17} />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          onCloseAutoFocus={(event) => {
-            const type = pendingAction.current
-            if (!type) return
-            event.preventDefault()
-            pendingAction.current = null
-            onAction({ type, meta, trigger: trigger.current })
-          }}
-        >
-          <DropdownMenuItem
-            onSelect={() => {
-              pendingAction.current = "rename"
+      {!selecting && (
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger asChild>
+            <button
+              ref={trigger}
+              type="button"
+              aria-label={`更多操作：${title}`}
+              title="更多操作"
+              className={cn(
+                "absolute right-2 flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-opacity hover:bg-background-interactive hover:text-foreground focus-visible:outline-ring data-[state=open]:opacity-100 pointer-fine:opacity-0 group-focus-within:opacity-100 group-hover:opacity-100",
+                list ? "top-1/2 -translate-y-1/2" : "top-2 border bg-background-elevated shadow-sm"
+              )}
+            >
+              <Ellipsis size={17} />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            align="end"
+            onCloseAutoFocus={(event) => {
+              const type = pendingAction.current
+              if (!type) return
+              event.preventDefault()
+              pendingAction.current = null
+              onAction({ type, meta, trigger: trigger.current })
             }}
           >
-            <Pencil />
-            重命名
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            variant="destructive"
-            onSelect={() => {
-              pendingAction.current = "delete"
-            }}
-          >
-            <Trash2 />
-            删除
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+            <DropdownMenuItem
+              onSelect={() => {
+                pendingAction.current = "rename"
+              }}
+            >
+              <Pencil />
+              重命名
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              variant="destructive"
+              onSelect={() => {
+                pendingAction.current = "delete"
+              }}
+            >
+              <Trash2 />
+              删除
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
     </div>
   )
 })

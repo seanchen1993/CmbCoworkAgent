@@ -5659,6 +5659,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           onManageSystems={() => setSystemLibrary({ mode: "manage" })}
           onBrowseMarket={() => setMarketOverlay({ open: true, initialSystemId: null })}
           onDelete={deleteSession}
+          onBatchDeleted={(count) => showToast(`已删除 ${count} 个设计`)}
           workspacePath={workspacePath}
           workspaceLoading={workspaceLoading}
           onSelectWorkspace={() => {
