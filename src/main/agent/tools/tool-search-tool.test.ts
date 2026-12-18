@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
-import { createInspectTool, createInvokeDeferredTool } from "./tool-search-tool"
+import { createInspectTool, createInvokeDeferredTool, createSearchTool } from "./tool-search-tool"
+import * as tokenizer from "./tool-search/chinese-tokenizer"
 import { FailureFuseHaltError } from "../failure-fuse"
 import type {
   McpCapabilityService,
@@ -64,6 +65,32 @@ function makeService(
   }
   return { service, calls }
 }
+
+describe("search_tool dictionary loading", () => {
+  it("skips Chinese descriptions on exact hits and preserves caller scope on fuzzy searches", async () => {
+    const lazy = { ...makeLazyTool(), description: "查找数据库连接池" }
+    const eager = { ...lazy, toolId: "eager_db", toolName: "eager_db", visibility: "eager" as const }
+    const { service } = makeService(lazy, {
+      capabilityId: lazy.capabilityId, raw: {}, text: "", isError: false
+    })
+    service.listTools = async () => [lazy, eager]
+    const search = createSearchTool(service, {
+      codeExecRouteEnabled: true, deferredRouteEnabled: true, savedToolsEnabled: false
+    }) as { invoke(input: unknown): Promise<string> }
+    const prepare = vi.spyOn(tokenizer, "prepareChineseTokenizer")
+    try {
+      const exact = JSON.parse(await search.invoke({ query: lazy.toolId }))
+      expect(exact.tools.map((tool: { tool_id: string }) => tool.tool_id)).toEqual([lazy.toolId])
+      expect(prepare).not.toHaveBeenCalled()
+      const deferred = JSON.parse(await search.invoke({ query: "数据库" }))
+      expect(deferred.tools.map((tool: { tool_id: string }) => tool.tool_id)).toEqual([lazy.toolId])
+      const all = JSON.parse(await search.invoke({ query: "数据库", caller: "code_exec" }))
+      expect(all.tools.map((tool: { tool_id: string }) => tool.tool_id)).toEqual([eager.toolId, lazy.toolId])
+    } finally {
+      prepare.mockRestore()
+    }
+  })
+})
 
 describe("invoke_deferred_tool projection", () => {
   it("projects lazy MCP results without forwarding projection controls to the MCP server", async () => {

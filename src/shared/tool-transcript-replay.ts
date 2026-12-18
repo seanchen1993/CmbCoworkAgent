@@ -12,7 +12,7 @@ import {
   getMessageProviderOccurrence,
   getMessageProviderSourceId,
   MESSAGE_SAME_ROLE_DUPLICATE_MARKER
-} from "./message-role-collision"
+} from "./message-role-identity"
 import {
   getRawWorkerToolCallId,
   getWorkerToolUiKey,

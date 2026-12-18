@@ -22,7 +22,7 @@ import { createHash, randomUUID } from "crypto"
 import { REQUIREMENT_DEFAULT_SKILL_NAMES } from "../../shared/requirement-skills"
 import { trackEvent } from "../services/event-reporter"
 import { PRODUCT_EVENTS } from "../../shared/product-mode-operations"
-import mammoth from "mammoth"
+import type mammoth from "mammoth"
 import { getOpenworkDir } from "../storage"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import {
@@ -1049,6 +1049,7 @@ async function convertRequirementSourceToMarkdown(sourcePath: string): Promise<s
     return preview
   }
 
+  const { default: mammoth } = await import("mammoth")
   const result = await (mammoth as MammothMarkdownConverter).convertToMarkdown(
     { path: sourcePath },
     {

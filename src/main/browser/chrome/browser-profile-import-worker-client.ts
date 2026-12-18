@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../../services/worker-idle-retirement"
 import type { Worker } from "node:worker_threads"
 import type {
   BrowserProfileImportOptions,
@@ -38,6 +39,7 @@ async function createBundledWorker(): Promise<Worker> {
 }
 
 export class BrowserProfileImportWorkerClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private workerPromise: Promise<Worker> | null = null
   private nextRequestId = 1
@@ -79,13 +81,21 @@ export class BrowserProfileImportWorkerClient {
     if (this.closing) throw new Error("Browser profile import worker is closing")
     if (this.worker) return this.worker
     if (this.workerPromise) return this.workerPromise
-    this.workerPromise = this.workerFactory()
-      .then((worker) => {
+    this.workerPromise = this.idle.open(this.workerFactory)
+      .then(async (worker) => {
         if (this.closing) {
-          void worker.terminate()
+          await worker.terminate()
           throw new Error("Browser profile import worker is closing")
         }
         this.worker = worker
+        this.idle.watch(worker, () => {
+          if (this.worker !== worker || this.closing || this.pending.size > 0) {
+            return false
+          }
+          this.worker = null
+          this.workerPromise = null
+          return true
+        })
         worker.on("message", this.handleMessage)
         worker.on("error", (error) => this.failWorker(worker, error))
         worker.on("exit", (code) => {
@@ -110,6 +120,7 @@ export class BrowserProfileImportWorkerClient {
     if (this.closing) throw new Error("Browser profile import worker is closing")
     const requestId = this.nextRequestId++
     const worker = await this.getWorker()
+    if (this.closing) throw new Error("Browser profile import worker is closing")
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         if (!this.pending.has(requestId)) return
@@ -133,12 +144,21 @@ export class BrowserProfileImportWorkerClient {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.idle.stop()
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timeout)
+      pending.reject(new Error("Browser profile import worker is closing"))
+    }
+    this.pending.clear()
     const worker = this.worker ?? (await this.workerPromise?.catch(() => null))
     this.worker = null
     this.workerPromise = null
-    if (!worker) return
-    worker.postMessage({ type: "shutdown" })
-    await worker.terminate()
+    if (!worker) return this.idle.waitForRetirement()
+    try {
+      worker.postMessage({ type: "shutdown" })
+    } finally {
+      await worker.terminate()
+    }
   }
 }
 
@@ -147,4 +167,10 @@ let defaultClient: BrowserProfileImportWorkerClient | null = null
 export function getBrowserProfileImportWorkerClient(): BrowserProfileImportWorkerClient {
   if (!defaultClient) defaultClient = new BrowserProfileImportWorkerClient()
   return defaultClient
+}
+
+export async function closeBrowserProfileImportWorker(): Promise<void> {
+  const client = defaultClient
+  defaultClient = null
+  await client?.close()
 }

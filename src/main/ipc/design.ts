@@ -37,9 +37,8 @@ import { CanvasDocumentService } from "../services/design/canvas/document-servic
 import { checkCanvasId } from "../services/design/canvas/document-store"
 import { decodeInlineChatImage } from "../chat-image-decoder"
 import { designRequirementSummary } from "../../shared/design-requirement-context"
-import { sourceHash } from "../services/design/document-index"
+import { sourceHash } from "../services/design/document-source"
 import type { DesignPageAssetRef, DesignPageAssetRole } from "../../shared/design-assets"
-import { validateDesignPageAssetReferences } from "../services/design/page-asset-references"
 import { inspectDesignPageImages, type DesignImageCheck } from "../services/design/artifact-validator"
 import type { DesignPreviewVariationId } from "../../shared/design-package"
 import { collectDesignEntryDependencies } from "../services/design/package-dependencies"
@@ -5777,6 +5776,9 @@ export function registerDesignHandlers(
           let pageImages: DesignImageCheck[] | undefined
           if (assetRun) {
             try {
+              const { validateDesignPageAssetReferences } = await import(
+                "../services/design/page-asset-references"
+              )
               pageImages = validateDesignPageAssetReferences(iterationSourceHtml, artifactHtml, assetRun.assets, true)
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error)

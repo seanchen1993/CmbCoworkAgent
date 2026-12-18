@@ -5,7 +5,7 @@ import { applyHtmlSourceEdits } from "../../../shared/design-html-mutations"
 import { designAttr } from "../../../shared/design-node-ids"
 import { elements } from "../../../shared/design-tweaks"
 import { CAPTURE_FRAME_ATTRIBUTE, capturedFrameReference, isCapturedFrameScreenshot } from "../../../shared/design-captured-frame"
-import { sourceHash } from "./document-index"
+import { sourceHash } from "./document-source"
 import { writeDesignFilesAtomically } from "./artifact-storage"
 
 const MAX_CAPTURE_HTML_BYTES = 15 * 1024 * 1024
