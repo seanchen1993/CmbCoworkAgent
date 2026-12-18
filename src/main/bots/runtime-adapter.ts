@@ -213,9 +213,12 @@ function boardTurnContext(
       ? supplement ? "任务详情页补充评论" : "任务详情页评论"
       : "对话消息"
   const reviewQuestion = work.boardStatus === "in_review" && isBoardCommentTurn(task)
+  const blockedQuestion = work.boardStatus === "blocked" && isBoardCommentTurn(task)
   let guidance = "处理完本次输入后调用 bot_work_update 汇报。仅答疑时省略 status，提交成果用 in_review，继续处理用 in_progress，需要用户解除阻塞用 blocked。"
   if (task.origin.kind === "schedule") {
     guidance = "遵守任务的静默条件。有需要用户看到的变化时调用 bot_work_update 汇报。"
+  } else if (blockedQuestion) {
+    guidance = "用户正在针对当前阻塞原因提问。请直接调用 bot_work_update（省略 status）回复评论，不要修改任务状态，也不要调用 bot_work_set_followup。"
   } else if (work.completionPolicy === "chat_continuous") {
     guidance = "调用 bot_work_update 回复用户评论，省略 status。"
     if (reviewQuestion) guidance += "审核中答疑不得修改任务状态，也不得调用 bot_work_set_followup。"
@@ -1920,6 +1923,8 @@ export function createLocalBotRunPort(
             if (work.completionPolicy === "chat_continuous")
               return "请只用已有结果调用一次 bot_work_update 回复用户，省略 status，不要重新执行任务。"
             const status = getHost().getWork(bot.id, work.id).boardStatus
+            if (status === "blocked")
+              return "当前任务状态为 blocked。请只用已有结果调用一次 bot_work_update 回复用户，省略 status，不要重新执行任务。"
             return `当前任务状态为 ${status}。请只用已有结果调用一次 bot_work_update，不要重新执行任务。` +
               (status === "in_review" ? "仅答疑时省略 status，提交新成果仍用 in_review。" : "提交验收用 in_review。") +
               "继续处理用 in_progress，需要用户解除阻塞用 blocked。"

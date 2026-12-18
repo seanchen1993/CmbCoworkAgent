@@ -123,6 +123,8 @@ describe("任务看板交互", () => {
       }))
       expect(markup).toContain("要检查哪个分组？")
       expect(markup).toContain("全部分组")
+      expect(markup).not.toContain("需要你处理 · 待回答问题")
+      expect(markup).not.toContain("等待确认检查范围")
       expect(markup).toContain(`placeholder="${placeholder}"`)
     } finally {
       mocks.pendingQuestion = undefined

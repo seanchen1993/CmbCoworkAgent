@@ -10,8 +10,9 @@ export function isBoardCommentTurn(task: BotTask): boolean {
 }
 
 export function needsBoardResponse(task: BotTask, work: BotWorkSummary): boolean {
-  if (task.legacyWorkUpdates || task.mockSource || task.workId !== work.id || work.featureSlug ||
-      (work.boardStatus !== "in_progress" && work.boardStatus !== "in_review")) return false
+  if (task.legacyWorkUpdates || task.mockSource || task.workId !== work.id || work.featureSlug) return false
+  if (work.boardStatus === "blocked") return isBoardCommentTurn(task)
+  if (work.boardStatus !== "in_progress" && work.boardStatus !== "in_review") return false
   if (task.origin.kind === "work") return work.completionPolicy !== "chat_continuous"
   if (task.origin.kind !== "user" || task.origin.groupReplySource) return false
   return isBoardCommentTurn(task) || (work.completionPolicy !== "chat_continuous" &&

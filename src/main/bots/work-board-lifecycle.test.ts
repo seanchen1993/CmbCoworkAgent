@@ -435,6 +435,38 @@ describe("M1a 任务看板生命周期", () => {
     }
   )
 
+  it("阻塞态以 keepBlocked 提问时保持原阻塞状态，只允许答疑且失败不覆盖原阻塞信息", async () => {
+    const f = fixture()
+    const draft = await f.draft("blocked-qa")
+    const started = await f.host.startWork(op(draft, "start"))
+    await f.settle(await f.ready(draft), { status: "blocked", summary: "缺少权限", blockedReason: "缺少查询权限" })
+    const before = f.store.getBoardWork(draft.id)
+    expect(before.boardStatus).toBe("blocked")
+    expect(before.boardEpoch).toBe(started.boardEpoch)
+
+    const asked = await f.host.commentBoardWork({ ...op(before, "ask-1"), message: "需要哪种权限？", keepBlocked: true })
+    expect(asked).toMatchObject({ boardStatus: "blocked", boardEpoch: before.boardEpoch, blockedInfo: before.blockedInfo })
+    const qa1 = await f.ready(draft)
+    expect(() => f.host.updateWorkProgress(qa1.task.id, { status: "in_progress", summary: "擅自恢复" })).toThrow("单纯答疑请省略 status")
+    f.host.updateWorkProgress(qa1.task.id, { summary: "需要只读行情权限" })
+    await f.settle(qa1)
+    expect(f.store.getBoardWork(draft.id)).toMatchObject({ boardStatus: "blocked", blockedInfo: before.blockedInfo })
+
+    await f.host.commentBoardWork({ ...op(f.store.getBoardWork(draft.id), "ask-2"), message: "还有替代方案吗？", keepBlocked: true })
+    const qa2 = await f.ready(draft)
+    qa2.resolve({ state: "completed", result: "可改用公开收盘价" })
+    await vi.waitFor(() => expect(f.store.getTask(qa2.task.id).state).toBe("completed"))
+    expect(f.host.boardTimeline(draft.id).items.filter(e => e.actor === "bot" && e.kind === "comment").map(e => e.body))
+      .toEqual(["需要只读行情权限", "可改用公开收盘价"])
+
+    await f.host.commentBoardWork({ ...op(f.store.getBoardWork(draft.id), "ask-3"), message: "再确认一次", keepBlocked: true })
+    const qa3 = await f.ready(draft)
+    qa3.resolve({ state: "failed", error: "临时超时" })
+    await vi.waitFor(() => expect(f.store.getTask(qa3.task.id).state).toBe("failed"))
+    expect(f.store.getBoardWork(draft.id)).toMatchObject({ boardStatus: "blocked", blockedInfo: before.blockedInfo })
+    expect(f.store.recentTasks().some(t => t.origin.kind === "work_result")).toBe(false)
+  })
+
   it("等待回答时评论只入队，原问题仍可回答", async () => {
     const f = fixture()
     const draft = await f.draft("waiting-comment")

@@ -233,6 +233,7 @@ export function TaskDetailContent({
   const [confirmCancel, setConfirmCancel] = useState(initialPrompt === "cancel")
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [revisionMode, setRevisionMode] = useState(initialPrompt === "revise")
+  const [blockedQuestionMode, setBlockedQuestionMode] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [answering, setAnswering] = useState(false)
@@ -362,7 +363,10 @@ export function TaskDetailContent({
     "无法读取待审批操作。"
   )
 
-  const showQuestionCard = Boolean(blocked || question || featureQuestionAttention)
+  const showQuestionCard = Boolean(
+    waitingForQuestion || question || featureQuestionAttention ||
+    blocked?.kind === "browser" || blocked?.kind === "legacy_needs_user"
+  )
   const showHumanGateCard = Boolean(pendingHumanGate)
   const showBizRetryCard = Boolean(pendingBizRetry)
   const showFailedFeatureCard = Boolean(isFeatureCard && failedFeatureAttention && status !== "done" && status !== "cancelled")
@@ -827,82 +831,79 @@ export function TaskDetailContent({
         )}
 
         {/* Priority 1: request_user_input / blocked */}
-        {showQuestionCard && (
-          <section
-            aria-label="需要你处理"
-            className="space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/5 p-3.5 [--bot-agent-bubble:var(--muted)] [--bot-hover:var(--accent)] [--bot-line:var(--border)] [--bot-muted:var(--muted-foreground)] [--bot-panel:var(--background)] [--bot-text:var(--foreground)]"
-          >
-            <div className="space-y-1">
-              <p className="text-xs font-semibold text-status-warning">
-                需要你处理 · {waitingForQuestion || question ? "待回答问题" : blocked?.kind === "browser" ? "浏览器接管" : "任务已阻塞"}
-              </p>
-              {blocked && <p className="whitespace-pre-wrap break-words text-sm text-foreground">{blocked.reason}</p>}
-              {!blocked && featureQuestionAttention?.detail && (
-                <p className="whitespace-pre-wrap break-words text-sm text-foreground">{featureQuestionAttention.detail}</p>
+        {showQuestionCard && (() => {
+          const hasEmbeddedCard = Boolean(question || blocked?.kind === "browser")
+          return (
+            <section
+              aria-label="需要你处理"
+              className={cn(
+                "[--bot-agent-bubble:var(--muted)] [--bot-hover:var(--accent)] [--bot-line:var(--border)] [--bot-muted:var(--muted-foreground)] [--bot-panel:var(--background)] [--bot-text:var(--foreground)]",
+                hasEmbeddedCard
+                  ? "space-y-2"
+                  : "space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/5 p-3.5"
               )}
-              {blocked?.actionHint && (
-                <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{blocked.actionHint}</p>
-              )}
-            </div>
-            {(waitingForQuestion || question) && (
-              <div className="space-y-2" aria-busy={answering}>
-                {(questionReadError || sendError) && (
-                  <p role="alert" className="text-xs text-destructive">{questionReadError || sendError}</p>
-                )}
-                {questionReadError && (
-                  <Button size="sm" variant="outline" onClick={refreshQuestion}>重新读取问题</Button>
-                )}
-                {answering && <p role="status" className="text-xs text-muted-foreground">正在提交回答…</p>}
-                {question && (
-                  <div inert={answering}>
-                    <UserInputRequestDialog
-                      key={question.request.requestId}
-                      request={question.request}
-                      presentation="bot"
-                      useComposerForSingleAnswer
-                      onSubmit={response => {
-                        void answerQuestion(response).catch(cause => setQuestionSendError({
-                          requestId: response.requestId,
-                          message: botErrorMessage(cause, "无法提交回答。")
-                        })).finally(onChanged)
-                      }}
-                    />
-                  </div>
-                )}
-                {!questionReadError && pendingQuestion == null && (
-                  <p className="text-xs text-muted-foreground">
-                    {pendingQuestion === undefined ? "正在读取待回答的问题…" : "当前没有待回答的问题。"}
+            >
+              {!hasEmbeddedCard && (
+                <div className="space-y-1">
+                  <p className="text-xs font-semibold text-status-warning">
+                    需要你处理 · {waitingForQuestion ? "待回答问题" : "任务已阻塞"}
                   </p>
-                )}
-              </div>
-            )}
-            {blocked?.kind === "browser" && (
-              <BotBrowserHelpCard
-                client={client}
-                scopeId={botWorkBrowserScope(work.id, work.botId)}
-                instruction={blocked.reason}
-              />
-            )}
-            {blocked?.kind === "legacy_needs_user" && (
-              <Button size="sm" variant="outline" className="rounded-lg" onClick={() => onOpenWorkThread(work, "parent")}>
-                前往原主会话处理
-              </Button>
-            )}
-            {blocked && !waitingForQuestion && blocked.kind !== "browser" && blocked.kind !== "legacy_needs_user" && (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="rounded-lg"
-                  onClick={() => commentInput.current?.focus()}
-                >
-                  重试 / 补充说明
+                  {blocked && <p className="whitespace-pre-wrap break-words text-sm text-foreground">{blocked.reason}</p>}
+                  {!blocked && featureQuestionAttention?.detail && (
+                    <p className="whitespace-pre-wrap break-words text-sm text-foreground">{featureQuestionAttention.detail}</p>
+                  )}
+                  {blocked?.actionHint && blocked.kind !== "user_input" && (
+                    <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{blocked.actionHint}</p>
+                  )}
+                </div>
+              )}
+              {(waitingForQuestion || question) && (
+                <div className="space-y-2" aria-busy={answering}>
+                  {(questionReadError || sendError) && (
+                    <p role="alert" className="text-xs text-destructive">{questionReadError || sendError}</p>
+                  )}
+                  {questionReadError && (
+                    <Button size="sm" variant="outline" onClick={refreshQuestion}>重新读取问题</Button>
+                  )}
+                  {answering && <p role="status" className="text-xs text-muted-foreground">正在提交回答…</p>}
+                  {question && (
+                    <div inert={answering}>
+                      <UserInputRequestDialog
+                        key={question.request.requestId}
+                        request={question.request}
+                        presentation="bot"
+                        useComposerForSingleAnswer
+                        onSubmit={response => {
+                          void answerQuestion(response).catch(cause => setQuestionSendError({
+                            requestId: response.requestId,
+                            message: botErrorMessage(cause, "无法提交回答。")
+                          })).finally(onChanged)
+                        }}
+                      />
+                    </div>
+                  )}
+                  {!questionReadError && pendingQuestion == null && (
+                    <p className="text-xs text-muted-foreground">
+                      {pendingQuestion === undefined ? "正在读取待回答的问题…" : "当前没有待回答的问题。"}
+                    </p>
+                  )}
+                </div>
+              )}
+              {blocked?.kind === "browser" && (
+                <BotBrowserHelpCard
+                  client={client}
+                  scopeId={botWorkBrowserScope(work.id, work.botId)}
+                  instruction={blocked.reason}
+                />
+              )}
+              {blocked?.kind === "legacy_needs_user" && (
+                <Button size="sm" variant="outline" className="rounded-lg" onClick={() => onOpenWorkThread(work, "parent")}>
+                  前往原主会话处理
                 </Button>
-                <span className="text-xs text-muted-foreground">可在下方输入新指令让 Bot 继续。</span>
-              </div>
-            )}
-          </section>
-        )}
+              )}
+            </section>
+          )
+        })()}
 
         {/* Priority 2: approval / git_commit (both regular and native feature session) */}
         {showApprovalCard && (
@@ -1484,6 +1485,13 @@ export function TaskDetailContent({
                 />
               ) : !conclusion && !work.latestComment && work.lastCheck && status === "in_progress" && progress ? (
                 <p aria-label="最新进展" className="break-words text-sm">{progress}</p>
+              ) : status === "blocked" && !showQuestionCard && blocked && !timeline?.items.length ? (
+                <div aria-label="阻塞原因" className="space-y-1 text-sm">
+                  <p className="whitespace-pre-wrap break-words text-foreground">{blocked.reason}</p>
+                  {blocked.actionHint && (
+                    <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{blocked.actionHint}</p>
+                  )}
+                </div>
               ) : null}
             </TaskCommentTimeline>
           )
@@ -1547,6 +1555,18 @@ export function TaskDetailContent({
           onSetRevisionMode: focusRevisionInput,
           acceptDisabled: busy || !board || pending,
           primaryAccept: !hasFocusedDecisionCard
+        } : undefined}
+        blockedActions={!isFeatureCard && status === "blocked" && !showQuestionCard ? {
+          questionMode: blockedQuestionMode,
+          onSetQuestionMode: next => {
+            setBlockedQuestionMode(next)
+            requestAnimationFrame(() => commentInput.current?.focus())
+          },
+          onCancel: () => {
+            setConfirmDelete(false)
+            setConfirmCancel(true)
+          },
+          cancelDisabled: busy || !board
         } : undefined}
         featureTarget={
           isFeatureCard

@@ -3209,6 +3209,9 @@ export class LocalBotHost {
     if (note && run.updateNote?.key === note.key &&
         (run.updateNote.body !== note.body || !isDeepStrictEqual(run.boardOutcome, report)))
       throw new BotError("CONFLICT", "更新标识已用于不同内容")
+    if (work.boardStatus === "blocked") {
+      throw new BotError("CONFLICT", "任务已阻塞。单纯答疑请省略 status，不要更改状态。")
+    }
     if (work.boardStatus === "in_review") {
       if (report.status === "in_progress") {
         this.store.beginBoardRevision(task, work, report.summary)

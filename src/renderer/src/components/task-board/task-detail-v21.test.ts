@@ -367,4 +367,73 @@ describe("V2.1 任务详情主体与原位拍板", () => {
     expect(render("暂时不可用")).toContain("重试")
     expect(render("暂时不可用")).not.toContain("还没有进展与讨论")
   })
+
+  it("普通阻塞去掉顶部大橙框，底部统一展示补充并继续、提问与取消任务，特殊阻塞仍保留顶部介入卡", () => {
+    const business = renderToStaticMarkup(createElement(TaskDetailContent, {
+      client,
+      work: boardWork({
+        boardStatus: "blocked",
+        blockedInfo: { kind: "business", reason: "虚假银行名称，无法查询", sinceAt: 5 }
+      }),
+      initialTab: "discussion",
+      onChanged: vi.fn(),
+      onOpenWorkThread: vi.fn()
+    }))
+    expect(business).not.toMatch(/需要你处理|重试 \/ 补充说明|可在下方输入新指令让 Bot 继续/)
+    expect(business).toMatch(/<form[^>]*>[^]*aria-pressed="true"[^>]*>[^]*补充并继续[^]*aria-pressed="false"[^>]*>提问<[^]*取消任务[^]*<textarea/)
+    expect(business).toContain('aria-label="继续执行"')
+
+    const browser = renderToStaticMarkup(createElement(TaskDetailContent, {
+      client,
+      work: boardWork({
+        boardStatus: "blocked",
+        blockedInfo: { kind: "browser", reason: "请完成登录验证", sinceAt: 5 }
+      }),
+      initialTab: "discussion",
+      onChanged: vi.fn(),
+      onOpenWorkThread: vi.fn()
+    }))
+    expect(browser).toContain("bot-browser-help")
+    expect(browser.match(/请完成登录验证/g)).toHaveLength(1)
+    expect(browser).not.toContain("需要你处理 · 浏览器接管")
+    expect(browser).not.toContain("补充并继续")
+
+    const timeline = renderToStaticMarkup(createElement(TaskCommentTimeline, {
+      client,
+      work: boardWork({
+        boardStatus: "blocked",
+        blockedInfo: { kind: "execution_failed", reason: "连接超时", actionHint: "请检查网络后重试", sinceAt: 5 }
+      }),
+      onRetry: vi.fn(),
+      messages: [
+        { id: 1, actor: "bot", kind: "comment", fromStatus: null, toStatus: null, createdAt: 1, body: "已解释业务阻塞原因" },
+        { id: 2, actor: "bot", kind: "status", fromStatus: "in_progress", toStatus: "blocked", createdAt: 2, body: "重复的阻塞摘要" },
+        { id: 3, actor: "system", kind: "status", fromStatus: "in_progress", toStatus: "blocked", createdAt: 3, body: "连接超时" }
+      ]
+    }))
+    expect(timeline).not.toContain("重复的阻塞摘要")
+    expect(timeline).toContain("连接超时")
+    expect(timeline).toContain("请检查网络后重试")
+
+    const questionTimeline = renderToStaticMarkup(createElement(TaskCommentTimeline, {
+      client,
+      work: boardWork({
+        boardStatus: "blocked",
+        blockedInfo: {
+          kind: "user_input",
+          requestId: "q-1",
+          reason: "是否恢复 5 分钟股价监控？",
+          actionHint: "请在任务详情或招乎中回复问题",
+          sinceAt: 5
+        }
+      }),
+      onRetry: vi.fn(),
+      messages: [
+        { id: 1, actor: "system", kind: "status", fromStatus: "in_progress", toStatus: "blocked", createdAt: 1, body: "是否恢复 5 分钟股价监控？" }
+      ]
+    }))
+    expect(questionTimeline).toContain("将任务标记为已阻塞")
+    expect(questionTimeline).not.toContain("是否恢复 5 分钟股价监控？")
+    expect(questionTimeline).not.toContain("请在任务详情或招乎中回复问题")
+  })
 })

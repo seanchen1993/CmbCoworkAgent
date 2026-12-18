@@ -328,6 +328,7 @@ export type BotBoardStartWorkInput = BotBoardWorkOperation & {
 export type BotBoardCommentInput = BotBoardWorkOperation & {
   message: string
   targetThreadId?: string
+  keepBlocked?: boolean
 }
 export type BotBoardControlFeatureInput = BotBoardWorkOperation & {
   action: "manage" | "session" | "stop" | "interrupt"

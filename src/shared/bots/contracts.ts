@@ -259,6 +259,8 @@ export type BotTaskOrigin = {
       kind: "user"
       /** Host-created Task Detail comment, eligible for a direct Q&A reply. */
       boardComment?: true
+      /** Keep blocked status for a blocked-task Q&A comment instead of resuming execution. */
+      keepBlocked?: true
       controlMode?: "takeover"
       /** Verified selection for this parent turn, also retained for transcript rendering. */
       workReference?: import("./work-reference").BotWorkReference

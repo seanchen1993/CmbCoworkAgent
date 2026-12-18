@@ -7307,7 +7307,7 @@ export class BotStore {
       const id = randomUUID(),
         now = this.now()
       const followUp = origin.kind === "user" || (origin.kind === "work" && origin.dispatch === "follow_up")
-      if (work?.boardStatus === "blocked" && followUp &&
+      if (work?.boardStatus === "blocked" && followUp && !(origin.kind === "user" && origin.keepBlocked) &&
           !this.hasRunningBoardWork(work.id) && !["user_input", "browser"].includes(work.blockedInfo?.kind ?? "")) {
         this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress", { actor: "user", bumpEpoch: true })
         work = this.readWork(bot.id, work.id)
