@@ -348,6 +348,8 @@ function ThreadListItemImpl({
   botOwner?: BotThreadOwner
 }): React.JSX.Element {
   const isRunning = isLoading || scheduledTaskLoading
+  // Radix moves focus into a portal. Keep its trigger measurable after the row loses hover.
+  const [moreOpen, setMoreOpen] = useState(false)
   const pinned = controls && controls.index >= 0
   const pinLabel = pinned ? "取消置顶会话" : "置顶会话"
   const changePin = (action: "pin" | "unpin" | "up" | "down") =>
@@ -610,16 +612,27 @@ function ThreadListItemImpl({
             !isRunning && <span className="size-2 rounded-full bg-status-info shrink-0" />
           )}
           <span className="relative ml-auto flex h-6 shrink-0 items-center justify-end overflow-hidden">
-            <span className={cn("text-[10px] text-muted-foreground",
+            <span className={cn("text-[10px] text-muted-foreground", moreOpen && "hidden",
               (controls || !readOnly) && "group-hover:hidden group-focus-within:hidden")}>
               {formatCompactTime(displayTime)}
             </span>
             {controls ? (
-              <span className="hidden items-center group-hover:flex group-focus-within:flex" onClick={e => e.stopPropagation()}>
+              <span
+                className={cn(
+                  "flex items-center",
+                  !moreOpen && [
+                    // Remain focusable so Radix can restore focus on Escape after the portal closes.
+                    "pointer-events-none absolute right-0 opacity-0",
+                    "group-hover:pointer-events-auto group-hover:static group-hover:opacity-100",
+                    "group-focus-within:pointer-events-auto group-focus-within:static group-focus-within:opacity-100"
+                  ]
+                )}
+                onClick={e => e.stopPropagation()}
+              >
                 <IconPopoverButton icon={pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
                   className="size-6 p-0" aria-label={pinLabel} popoverContent={pinLabel}
                   disabled={controls.disabled || isEditing} onClick={togglePin} />
-                <DropdownMenu>
+                <DropdownMenu open={moreOpen} onOpenChange={setMoreOpen}>
                   <DropdownMenuTrigger asChild>
                     <Button variant="ghost" className="size-6 p-0" aria-label="更多会话操作">
                       <Ellipsis className="size-4" />
@@ -669,10 +682,12 @@ function ThreadListItemImpl({
       {controls && !isEditing ? (
         <Tooltip>
           <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-          <TooltipContent side="right" data-sidebar-detail
-            className="pointer-events-none max-w-80 whitespace-pre-line break-all [body:has(>[data-workspace-preview])_&]:hidden">
-            {detail}
-          </TooltipContent>
+          {!moreOpen && (
+            <TooltipContent side="right" data-sidebar-detail
+              className="pointer-events-none max-w-80 whitespace-pre-line break-all [body:has(>[data-workspace-preview])_&]:hidden">
+              {detail}
+            </TooltipContent>
+          )}
         </Tooltip>
       ) : trigger}
       <ContextMenuContent>{actions(false)}</ContextMenuContent>
@@ -857,6 +872,11 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
   const canRenameProject = canManageProject && !isManagedInbox
   const canCreateProjectThread = !isManagedInbox
   const [actions, setActions] = useState<ReturnType<WorkspaceControls["actions"]>>()
+  const dragClass = controls && [
+    "select-none [[data-workspace-sortable=true]_&]:touch-none",
+    "[[data-workspace-sortable=true]_&]:cursor-grab!",
+    "[[data-workspace-sortable=true]_&]:active:cursor-grabbing!"
+  ]
   const guard = source && session !== undefined ? sidebarGuard(source, session) : undefined
   const icon = isPinned ? (
     <Pin className="size-4 shrink-0 text-primary" aria-hidden="true" />
@@ -901,8 +921,8 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
                   aria-label={`调整工作区 ${name} 的顺序`}
                   aria-haspopup="menu"
                   className={cn(
-                    "relative grid size-5 shrink-0 touch-none select-none place-items-center rounded-sm hover:bg-background-interactive focus-visible:ring-2 focus-visible:ring-ring",
-                    "cursor-pointer [[data-workspace-sortable=true]_&]:cursor-grab active:cursor-grabbing"
+                    "relative grid size-5 shrink-0 place-items-center rounded-sm hover:bg-background-interactive focus-visible:ring-2 focus-visible:ring-ring",
+                    dragClass
                   )}
                   onPointerDown={controls.onPointerDown}
                   onClickCapture={controls.onClickCapture}
@@ -926,7 +946,11 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
               )}
               <button
                 type="button"
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                className={cn("flex min-w-0 flex-1 items-center gap-1.5 text-left", dragClass)}
+                aria-expanded={!isCollapsed}
+                data-workspace-label={controls && name}
+                onPointerDown={controls?.onPointerDown}
+                onClickCapture={controls?.onClickCapture}
                 onClick={() => toggleProject(projectKey)}
                 onMouseEnter={() => setHoveredProjectKey(projectKey)}
                 onMouseLeave={() => setHoveredProjectKey(null)}
@@ -1064,6 +1088,11 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
               ? "应用托管目录，路径已隐藏"
               : path || "未关联工作区"}
           </div>
+          {controls && (
+            <p className="mt-2 text-muted-foreground">
+              拖动名称调整顺序，置顶和普通工作区分别排序
+            </p>
+          )}
           {botWorkspaceName !== undefined && (
             <p className="mt-2 text-muted-foreground">
               Bot 自动管理的默认目录，用于保存任务文件。

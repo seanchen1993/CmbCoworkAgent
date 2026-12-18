@@ -135,6 +135,34 @@ async function main(): Promise<void> {
     const snapshot = await page.evaluate(() => window.api.threads.sidebarPreferences())
     assert.equal(snapshot.sort, "created")
     assert.equal(snapshot.temporary, false)
+    const checkMoreMenu = async (id: string) => {
+      const item = row(id)
+      await item.hover()
+      // The modal hides everything outside its portal from the accessibility tree.
+      const more = item.locator('button[aria-label="更多会话操作"]')
+      const anchor = await more.boundingBox()
+      assert.ok(anchor)
+      await more.click()
+      const menu = page!.getByRole("menu")
+      await menu.waitFor()
+      await menu.getByRole("menuitem").first().hover()
+      // The pointer and keyboard focus have both left the row for the portal.
+      const box = await menu.boundingBox()
+      assert.ok(box && await more.isVisible())
+      assert.ok(Math.abs(box.x + box.width - anchor.x - anchor.width) <= 2)
+      assert.ok(Math.min(
+        Math.abs(box.y - anchor.y - anchor.height),
+        Math.abs(box.y + box.height - anchor.y)
+      ) <= 8)
+      assert.equal(await page!.locator("[data-sidebar-detail]:visible").count(), 0)
+      await page!.keyboard.press("Escape")
+      await menu.waitFor({ state: "hidden" })
+      await page!.waitForFunction(
+        (button) => document.activeElement === button,
+        await more.elementHandle()
+      )
+    }
+    await checkMoreMenu(first[0])
     for (const id of first) {
       await row(id).hover()
       await row(id).getByRole("button", { name: "置顶会话", exact: true }).click()
@@ -142,6 +170,8 @@ async function main(): Promise<void> {
       assert.equal(await row(id).count(), 1)
     }
     assert.deepEqual(await pinnedIds(), [first[1], first[0]])
+    await checkMoreMenu(first[0])
+    pass("ordinary and pinned chat menus stay anchored when focus moves into the portal")
     await row(first[0]).click({ button: "right" })
     await page.getByRole("menuitem", { name: "上移" }).click()
     await page.waitForFunction(
@@ -216,11 +246,37 @@ async function main(): Promise<void> {
       }, name)
     }
     await waitFirst("order-alpha")
+    const title = groups.nth(1).getByText("order-beta", { exact: true })
+    await title.click()
+    assert.equal(await groups.nth(1).locator("[data-sidebar-thread-id]").count(), 0)
+    await title.click()
+    await groups.nth(1).locator("[data-sidebar-thread-id]").first().waitFor()
+    const dragTitle = async () => {
+      await title.hover()
+      const destination = await heading.boundingBox()
+      assert.ok(destination)
+      await page!.mouse.down()
+      await page!.mouse.move(destination.x + 40, destination.y + 4, { steps: 6 })
+      await page!.locator("[data-workspace-preview]").waitFor()
+    }
+    await dragTitle()
+    await page.keyboard.press("Escape")
+    await page.mouse.up()
+    await waitFirst("order-alpha")
+    await dragTitle()
+    await page.mouse.up()
+    await waitFirst("order-beta")
+    await groups.first().locator("[data-sidebar-thread-id]").first().waitFor()
+    pass("workspace name supports click, drag and cancellation without folding the moved group")
+    // The handle of the second group can move the original first group back.
     await handle.hover()
     const target = await heading.boundingBox()
     assert.ok(target)
     await page.mouse.down()
     await page.mouse.move(target.x + 40, target.y + 4, { steps: 6 })
+    await page.mouse.up()
+    await waitFirst("order-alpha")
+    await dragTitle()
     await page.mouse.up()
     await waitFirst("order-beta")
     await page.reload()
@@ -242,7 +298,8 @@ async function main(): Promise<void> {
       setTimeout(resolve, 0)
     })))
     assert.equal(
-      await page.evaluate(() => (document.activeElement as HTMLElement)?.dataset.workspaceLabel),
+      await page.evaluate(() => document.activeElement?.matches("[data-workspace-handle]")
+        ? (document.activeElement as HTMLElement).dataset.workspaceLabel : undefined),
       "order-beta"
     )
     await page.getByRole("button", { name: "会话排序", exact: true }).click()
