@@ -249,7 +249,7 @@ export async function captureDesignPage(
     progress("extracting", "提取页面内容和样式")
     if (canvas) validateCanvasWebUrl(url)
     frames = await captureFrameTree(contents, combined, canvas ? { failedFrameIds } : undefined,
-      !canvas && request.includeInteractionRecording !== false)
+      canvas ? request.includeInteractionRecording === true : request.includeInteractionRecording !== false)
     const snapshot = frames.snapshot
     if (canvas) validateCanvasWebUrl(snapshot.url)
     else if (!/^https?:\/\//i.test(snapshot.url)) throw new Error("仅支持抓取 HTTP 或 HTTPS 网页")

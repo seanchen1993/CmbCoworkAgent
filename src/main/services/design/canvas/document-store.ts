@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { CANVAS_SCENE_BYTES, mapCanvasSceneLayers } from "../../../../shared/design-canvas-scene"
 import { cp, lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -10,7 +11,7 @@ import type {
   SerializedCanvasScene
 } from "../../../../shared/design-canvas"
 
-const MAX_DOCUMENT = 32 * 1024 * 1024
+const MAX_DOCUMENT = CANVAS_SCENE_BYTES
 const MAX_ASSETS = 256 * 1024 * 1024
 export const canvasHash = (value: string | Uint8Array) =>
   createHash("sha256").update(value).digest("hex")
@@ -35,7 +36,7 @@ export function parseCanvasScene(json: string): SerializedCanvasScene {
   ) {
     throw new Error("画布文档格式无效")
   }
-  return scene
+  return mapCanvasSceneLayers(scene, "validate")
 }
 
 async function ensureDirectory(path: string, create: boolean) {

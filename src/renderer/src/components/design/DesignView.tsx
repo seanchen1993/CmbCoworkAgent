@@ -1,3 +1,5 @@
+import { defaultSplitOptions, type CanvasBoardSelection } from "../../../../shared/design-canvas-split"
+import { DesignSplitPreview, type SplitPage } from "./DesignSplitPreview"
 import { REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL } from "../../../../shared/requirement-design-review"
 import { DesignToRequirementDialog, type RequirementDesignSelection } from "./DesignToRequirementDialog"
 import { DesignSystemConstraintsDialog } from "./DesignSystemConstraintsDialog"
@@ -384,6 +386,7 @@ type LocalPackageImport = {
 }
 
 type HtmlCanvasConversion = {
+  choose?: (value: CanvasBoardSelection[] | null) => void
   id: string
   epoch: number
   workspace: string | null
@@ -1390,6 +1393,7 @@ export function DesignView({
   const [localImportProgress, setLocalImportProgress] = useState("")
   const [localImportError, setLocalImportError] = useState("")
   const [committingPackageImport, setCommittingPackageImport] = useState(false)
+  const [splitPreview, setSplitPreview] = useState<{ page: SplitPage; busy?: boolean; error?: string } | null>(null)
   const [conversionProgress, setConversionProgress] = useState("")
   const [assetPreview, setAssetPreview] = useState<DesignAssetPreviewTicket | null>(null)
   const [draftAssetPreview, setDraftAssetPreview] = useState<DesignAssetPreviewTicket | null>(null)
@@ -1467,6 +1471,8 @@ export function DesignView({
     const operation = conversionRef.current
     if (!operation) return
     conversionRef.current = null
+    operation.choose?.(null)
+    setSplitPreview(null)
     operation.stopProgress?.()
     operation.stopProgress = undefined
     void window.api.design.canvas.cancelDomImport({ jobId: operation.id }).catch(() => undefined)
@@ -5499,7 +5505,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     />
   )
 
-  const convertHtmlSession = async () => {
+  const convertHtmlSession = async (split = false) => {
     const sessionId = currentSessionIdRef.current
     if (!sessionId || isVectorCanvas || visibleDraft || isBlocked || importingSource || browserImport.busy ||
       localImportRef.current || conversionRef.current) return
@@ -5539,21 +5545,49 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           renderedPreview = snapshotDesignConversionPreview(doc, DESIGN_CONVERSION_HTML_MAX_BYTES)
       }
       if (!isCurrent()) return
-      const stage = await api.stageDomImport({ requestId: operation.id, source: {
+      const stage = await api.stageDomImport({ requestId: operation.id, split: split ? defaultSplitOptions : undefined, source: {
         type: "html-session", sessionId, expectedArtifactRevision: artifactRevision, variationId,
         expectedTweakRevision: snapshot.state.tweaks?.revision ?? 0, renderedPreview: renderedPreview ?? undefined
       } })
       if (!isCurrent()) return
       if (stage.status !== "ready") throw new Error("未能准备离线画布，请重试")
-      setConversionProgress("正在保存画布…")
-      const result = await api.commitDomImport({ jobId: operation.id, commandId: operation.id, mode: "new", preferredModelId: getLastModelId() ?? undefined })
+      let selections: CanvasBoardSelection[] | undefined
+      let splitError: string | undefined
+      let result: Awaited<ReturnType<typeof api.commitDomImport>>
+      for (;;) {
+        if (split) {
+          if (!stage.boards?.length) throw new Error("未获取到拆稿画板，请重新采集")
+          setConversionProgress("选择画板…")
+          const selected = await new Promise<CanvasBoardSelection[] | null>(resolve => {
+            operation.choose = resolve
+            setSplitPreview({ page: stage, error: splitError })
+          })
+          if (!selected || !isCurrent()) return
+          selections = selected
+          operation.choose = undefined
+          setSplitPreview({ page: stage, busy: true })
+        }
+        setConversionProgress("正在保存画布…")
+        try {
+          result = await api.commitDomImport({ jobId: operation.id, commandId: operation.id, mode: "new",
+            selections, preferredModelId: getLastModelId() ?? undefined })
+          break
+        } catch (error) {
+          splitError = formatBrowserPageConfirmationError(error, "保存拆稿失败，请重试")
+          if (!split || !isCurrent() || splitError.includes("已过期")) throw error
+        }
+      }
       if (result.status !== "created") throw new Error("未能创建矢量画布，请重试")
+      for (const session of result.additionalSessions ?? []) client.ingest(session)
       client.ingest(result.session)
       if (!isCurrent()) return
       conversionRef.current = null
+      setSplitPreview(null)
       setConversionProgress("")
-      const details = describeCanvasImport(stage)
-      showToast("已转换为矢量画布" + (details ? ` · ${details}` : ""))
+      const details = selections ? "已拆分为 " + selections[0].ids.length + " 个画板" : describeCanvasImport(stage)
+      const parts = result.additionalSessions?.length
+      showToast("已转换为矢量画布" + (details ? ` · ${details}` : "") +
+        (parts ? "，共 " + (parts + 1) + " 份画布，可从设计历史打开" : ""))
       await openDomImportedSession(result.session, () => sessionEpochRef.current === operation.epoch)
     } catch (error) {
       if (isCurrent()) showToast(formatBrowserPageConfirmationError(error, "转换为矢量画布失败"))
@@ -5679,6 +5713,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       )}
       {importPackageModal}
       {pixsoImportModal}
+      {splitPreview && <DesignSplitPreview pages={[splitPreview.page]} open busy={Boolean(splitPreview.busy)}
+        error={splitPreview.error} onBack={cancelConversion} onCancel={cancelConversion}
+        onCommit={value => conversionRef.current?.choose?.(value)} />}
       <ExportDesignModal
         key={
           exportChoice
@@ -5799,12 +5836,18 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             </>
           )}
           {!isVectorCanvas && ts.html.trim() && (
-            <button type="button" className="design-chrome-control design-chrome-primary"
-              disabled={templateDisabled || Boolean(visibleDraft)}
-              aria-busy={Boolean(conversionProgress)}
-              onClick={() => void convertHtmlSession()}>
-              <span aria-live="polite">{conversionProgress || "转为矢量画布"}</span>
-            </button>
+            <div className="design-chrome-group">
+              <button type="button" className="design-chrome-control design-chrome-primary"
+                disabled={templateDisabled || Boolean(visibleDraft)}
+                aria-busy={Boolean(conversionProgress)}
+                onClick={() => void convertHtmlSession()}>
+                <span aria-live="polite">{conversionProgress || "转为矢量画布"}</span>
+              </button>
+              <button type="button" className="design-chrome-control"
+                title="将当前 HTML 的页面、区块和交互状态拆成独立画板"
+                disabled={templateDisabled || Boolean(visibleDraft)}
+                onClick={() => void convertHtmlSession(true)}>智能拆稿</button>
+            </div>
           )}
           <div className="design-chrome-group">
             {(selectedDesignSystem || designSystemEditable) && (

@@ -9,10 +9,11 @@ export const CANVAS_DOM_COMPILER = {
 } as const
 
 export type CanvasDomCompilerRequest =
-  | { type: "compile"; snapshot: CanvasDomSnapshot; assets: Record<string, DomAsset>; screenshotAvailable?: boolean }
+  | { type: "compile"; boards?: import("./design-canvas-split").DomBoard[]; thumbnails?: boolean; snapshot: CanvasDomSnapshot; assets: Record<string, DomAsset>; screenshotAvailable?: boolean }
   | { type: "merge"; target: SerializedCanvasScene; imported: CompiledDomScene; commandId: string }
   | { type: "merge-roots"; target: SerializedCanvasScene; imported: Pick<CompiledDomScene, "scene" | "diagnostics">; commandId: string; sourcePageId?: string }
 export type CanvasDomCompilerResult = CompiledDomScene & {
+  thumbnails?: (Uint8Array | undefined)[]
   preview?: Uint8Array
   previewKind?: CanvasDomPreviewKind
 }

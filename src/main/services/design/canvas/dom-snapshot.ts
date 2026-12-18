@@ -7,17 +7,21 @@ export async function extractCanvasDom(
   maxDepth: number,
   { text: maxText, textPerNode: maxTextPerNode, fragments: maxFragments, fragmentsPerNode: maxFragmentsPerNode } = {
     text: 600_000, textPerNode: 16_384, fragments: 12_000, fragmentsPerNode: 64
-  }
+  },
+  splitHints?: (element: Element) => Partial<DomSemanticHints> | undefined,
+  subtree?: Element
 ): Promise<CanvasDomSnapshot> {
-  await Promise.race([document.fonts.ready, new Promise((resolve) => setTimeout(resolve, 1200))])
-  await Promise.race([
-    Promise.allSettled(
-      Array.from(document.images)
-        .slice(0, 500)
-        .map((image) => image.decode())
-    ),
-    new Promise((resolve) => setTimeout(resolve, 1000))
-  ])
+  if (!subtree) {
+    await Promise.race([document.fonts.ready, new Promise((resolve) => setTimeout(resolve, 1200))])
+    await Promise.race([
+      Promise.allSettled(
+        Array.from(document.images)
+          .slice(0, 500)
+          .map((image) => image.decode())
+      ),
+      new Promise((resolve) => setTimeout(resolve, 1000))
+    ])
+  }
   const keys = [
     "display",
     "flexDirection",
@@ -467,6 +471,7 @@ export async function extractCanvasDom(
     const label = labelId?.split(/\s+/).slice(0, 4)
       .map(id => short(el.ownerDocument.getElementById(id)?.textContent)).filter(Boolean).join(" ")
     const hints: DomSemanticHints = {
+      ...splitHints?.(el),
       role,
       ariaLabel: attr("aria-label") ?? short(label),
       alt: tag === "img" ? attr("alt") : undefined,
@@ -551,6 +556,16 @@ export async function extractCanvasDom(
     try {
       const layers = measure(el, offset, depth, style, transformed || (hasTransform && !transform), decoration, parentIsLayout,
         hasTransform, transform, tokenReferences(el, inheritedTokens))
+      if (splitHints && subtree !== el && tag === "dialog" && el.matches(":modal") && layers.length) {
+        const backdrop = view.getComputedStyle(el, "::backdrop")
+        layers[0].paint = { ...layers[0].paint, topLayer: true }
+        if (backdrop.display !== "none" && backdrop.backgroundColor !== "rgba(0, 0, 0, 0)") {
+          layers.unshift({ ...identity(), kind: "box", name: "弹窗遮罩",
+            sourceOrder: (layers[0].sourceOrder ?? 0) - .5, paint: { topLayer: true },
+            bounds: { ...offset, width: view.innerWidth, height: view.innerHeight },
+            style: { backgroundColor: backdrop.backgroundColor, position: "fixed", opacity: backdrop.opacity } })
+        }
+      }
       const siblings = escaped.get(el)
       if (siblings) layers.push(...siblings)
       // Overflow between an out-of-flow box and its containing block does
@@ -811,7 +826,7 @@ export async function extractCanvasDom(
   const body = document.body
   if (!body) throw new Error("页面没有正文")
   collectCustomProperties()
-  const children = walk(body, { x: 0, y: 0 }, 0, false, undefined, false, tokenReferences(document.documentElement))
+  const children = walk(subtree ?? body, { x: 0, y: 0 }, 0, false, undefined, false, tokenReferences(document.documentElement))
 
   // The canvas has no scrollbars inside frames. Unfold the captured site's
   // main scroll surface, keeping small lists and intentional CSS masks intact.

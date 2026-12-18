@@ -45,6 +45,7 @@ import { CanvasFigImporter, type decodeFigInView } from "../services/design/canv
 import { CanvasPixsoImporter } from "../services/design/canvas/pixso-import"
 import type { CanvasPixsoImportRequest, CanvasPixsoImportCommit } from "../../shared/design-canvas-pixso-ipc"
 import { CanvasDomImporter } from "../services/design/canvas/dom-import"
+import { exceedsBoardBudget } from "../services/design/canvas/dom-batches"
 import { runDomCompiler } from "../services/design/canvas/dom-compiler-host"
 import type { HtmlSessionSource } from "../services/design/canvas/html-session-input"
 import type { DesignPackageService } from "../services/design/design-package"
@@ -1095,28 +1096,36 @@ export function registerDesignCanvasHandlers(options: {
     domImporter.cancel(event.sender.id, request?.jobId)
   })
   ipcMain.handle(CANVAS_API.commitDomImport, (event, request: CanvasDomImportCommit) => {
-    if (request?.mode === "insert") {
-      const owner = requireOpen(event, request.sessionId)
-      return domImporter.commit(event.sender.id, request, async (data, signal) => {
+    if (request?.mode !== "new" && request?.mode !== "insert") throw new Error("无效的画布导入方式")
+    const owner = request.mode === "insert" ? requireOpen(event, request.sessionId) : senderWindow(event, options.isOwner)
+    return domImporter.commit(event.sender.id, request, async (data, signal) => {
+      signal.throwIfAborted()
+      if (request.mode === "insert") {
         const workspace = await realpath(data.workspace)
         if (request.expectedWorkspacePath && await realpath(request.expectedWorkspacePath) !== workspace)
           throw new Error("画布工作目录已切换，请重新导入")
         signal.throwIfAborted()
-        return controller.insertImportedArtboards(owner, { ...request, expectedWorkspacePath: workspace },
-          data.compiled, signal, options.decoderOptions)
-      })
-    }
-    senderWindow(event, options.isOwner)
-    if (request?.mode !== "new") throw new Error("无效的画布导入方式")
-    return domImporter.commit(event.sender.id, request, async (data, signal) => {
-      signal.throwIfAborted()
+        if (data.batchIndex === 0) {
+          try {
+            return await controller.insertImportedArtboards(owner, { ...request, expectedWorkspacePath: workspace },
+              data.compiled, signal, options.decoderOptions)
+          } catch (error) {
+            signal.throwIfAborted()
+            // An existing canvas may already be full. Preserve its revision and
+            // create a new canvas only for a selected split import with a capacity error.
+            if (!request.selections || !exceedsBoardBudget(error)) throw error
+          }
+        }
+      }
+      const designSystemId = request.mode === "new" ? request.designSystemId : undefined
       const designSystem = data.conversion ? data.designSystem
-        : request.designSystemId ? options.resolveDesignSystem?.(request.designSystemId) : undefined
-      if (!data.conversion && request.designSystemId && !designSystem) throw new Error("设计系统不可用")
+        : designSystemId ? options.resolveDesignSystem?.(designSystemId) : undefined
+      if (!data.conversion && designSystemId && !designSystem) throw new Error("设计系统不可用")
+      const suffix = data.batchIndex ? ":part:" + data.batchIndex : ""
       const snapshot = await options.documents.create({
-        workspace: data.workspace, requestId: "dom_" + canvasHash(request.jobId + ":" + request.commandId),
+        workspace: data.workspace, requestId: "dom_" + canvasHash(request.jobId + ":" + request.commandId + suffix),
         source: data.source, title: data.title, scene: JSON.stringify(data.compiled.scene),
-        preferredModelId: typeof request.preferredModelId === "string" ? request.preferredModelId : undefined,
+        preferredModelId: request.mode === "new" && typeof request.preferredModelId === "string" ? request.preferredModelId : undefined,
         diagnostics: data.compiled.diagnostics, preview: data.preview, designSystem, signal,
         requirementImport: { origin: data.requirementOrigin, conversion: data.conversion,
           comparisonScene: data.comparisonScene, packageKind: data.packageKind }

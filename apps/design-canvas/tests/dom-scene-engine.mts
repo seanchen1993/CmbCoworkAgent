@@ -6,7 +6,7 @@ import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
 import { internalCanvas } from "@open-pencil/scene-graph/shared-styles"
 import sharp from "sharp"
 import { domSceneEngine } from "../src/dom-scene-engine"
-import { loadSceneJson } from "../src/scene-json"
+import { exportSceneJson, loadSceneJson } from "../src/scene-json"
 import {
   compileDomToScene,
   mergeDomArtboard,
@@ -72,6 +72,17 @@ assert.equal(revision, 1)
 assert.equal(graph.getChildren(pageId).length, 2)
 assert.ok(graph.getNode(merged.artboardId)!.x >= 148 || graph.getNode(merged.artboardId)!.y >= 148)
 assert.deepEqual(mergeDomArtboard(fallback.scene, fallback, "merge", domSceneEngine), merged)
+const sharedJson = exportSceneJson(graph, pageId, revision)
+assert.match(sharedJson, /"\$canvasBase"/)
+const restored = loadSceneJson(sharedJson)
+const [baseRect, otherRect] = [...restored.graph.nodes.values()].filter(node => node.type === "RECTANGLE")
+assert.notEqual(baseRect.fills, otherRect.fills)
+const savedOpacity = baseRect.fills[0].opacity
+restored.graph.updateNode(otherRect.id, { fills: [{ ...otherRect.fills[0], opacity: 0.4 }] })
+const reopened = loadSceneJson(exportSceneJson(restored.graph, pageId, revision + 1))
+assert.equal(reopened.graph.getNode(baseRect.id)!.fills[0].opacity, savedOpacity)
+assert.equal(reopened.graph.getNode(otherRect.id)!.fills[0].opacity, 0.4)
+assert.equal(reopened.revision, revision + 1)
 console.log("OpenPencil DOM compiler round-trip and Taffy geometry passed")
 
 const pixel = new Uint8Array(

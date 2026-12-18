@@ -32,8 +32,9 @@ window.canvasDomCompiler.run(
       return mergeDomArtboard(request.target, request.imported, request.commandId, domSceneEngine)
     if (request.type === "merge-roots")
       return mergeCanvasRoots(request.target, request.imported, request.commandId, domSceneEngine, undefined, request.sourcePageId)
-    await rasterizeDomSvgFallbacks(request.snapshot, request.assets)
-    const compiled = compileDomToScene(request.snapshot, request.assets, domSceneEngine)
+    const inputs = request.boards?.map(board => board.snapshot) ?? [request.snapshot]
+    for (const input of inputs) await rasterizeDomSvgFallbacks(input, request.assets)
+    const compiled: CanvasDomCompilerResult = compileDomToScene(request.snapshot, request.assets, domSceneEngine, request.boards)
     const { graph, pageId, diagnostics } = loadSceneJson(JSON.stringify(compiled.scene))
     compiled.diagnostics.push(...diagnostics)
     const scale = Math.min(
@@ -42,6 +43,23 @@ window.canvasDomCompiler.run(
     )
     try {
       compiled.diagnostics.push(...(await diagnoseFonts(graph)))
+      if (request.thumbnails && compiled.artboardIds) {
+        const thumbnails: (Uint8Array | undefined)[] = []
+        const start = performance.now()
+        let total = 0
+        for (const [i, id] of compiled.artboardIds.entries()) {
+          if (performance.now() - start > 8000 || total > 4 * 1024 * 1024) break
+          const { width, height } = inputs[i].bounds
+          try {
+            const png = await headlessRenderNodes(graph, pageId, [id], {
+              format: "PNG", scale: Math.min(1, 360 / Math.max(width, height, 1))
+            })
+            total += png?.byteLength ?? 0
+            thumbnails.push(png ?? undefined)
+          } catch { thumbnails.push(undefined) }
+        }
+        compiled.thumbnails = thumbnails
+      }
       const preview = await headlessRenderNodes(graph, pageId, [compiled.artboardId], {
         format: "PNG",
         scale

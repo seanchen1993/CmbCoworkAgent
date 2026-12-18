@@ -1,3 +1,4 @@
+import { splitPageLimit, type CanvasBoardSelection, type CanvasSplitOptions } from "../../../../shared/design-canvas-split"
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import type { CanvasDomImportStage } from "../../../../shared/design-canvas"
 import type { DesignSessionSnapshot } from "../../../../shared/managed-design-session"
@@ -49,6 +50,9 @@ interface Flow {
   targets: readonly BrowserConfirmationTarget[]
   target: BrowserConfirmationTarget
   document?: BrowserConfirmationDocument
+  split?: CanvasSplitOptions
+  pages: ReadyStage[]
+  committing?: boolean
   recordingCleanup?: Promise<unknown>
   attempt?: { id: string; cancel?: () => void; stage?: ReadyStage } & CanvasDomInsertAttempt
 }
@@ -80,7 +84,7 @@ function targetsFor(origin: DesignBrowserImportOrigin): readonly BrowserConfirma
 }
 
 export async function insertImportedDom(jobId: string, sessionId: string, workspace: string,
-  isCurrent: () => boolean, attempt: CanvasDomInsertAttempt
+  isCurrent: () => boolean, attempt: CanvasDomInsertAttempt, selections?: CanvasBoardSelection[]
 ) {
   const client = getDesignSessionClient()
   const api = window.api.design.canvas
@@ -89,7 +93,7 @@ export async function insertImportedDom(jobId: string, sessionId: string, worksp
   const attachment = client.getCanvasAttachment(sessionId)
   if (!attachment) throw new Error("当前画布视图不可用")
   const request = {
-    ...attachment, jobId, commandId: jobId, mode: "insert" as const,
+    ...attachment, jobId, commandId: jobId, mode: "insert" as const, selections,
     expectedWorkspacePath: workspace,
     baseRevision: attempt.revision ?? client.get(sessionId)?.state.canvas?.revision ?? 0
   }
@@ -110,7 +114,7 @@ function releaseAttempt(flow: Flow) {
 }
 
 function clearRecording(flow: Flow) {
-  if (flow.target.recording)
+  if (flow.target.recording || (flow.split && flow.split.mode !== "auto"))
     flow.recordingCleanup = controlBrowserImportRecording("clear").catch(() => undefined)
 }
 
@@ -139,6 +143,7 @@ export function useDesignBrowserImport({
     const flow = active.current
     if (!flow) return
     active.current = null
+    for (const page of flow.pages) void window.api.design.canvas.cancelDomImport({ jobId: page.jobId }).catch(() => undefined)
     releaseAttempt(flow)
     clearRecording(flow)
     if (mounted.current) setBusy(false)
@@ -174,7 +179,7 @@ export function useDesignBrowserImport({
     const targets = targetsFor(origin)
     const flow: Flow = {
       id: crypto.randomUUID(), epoch: epoch.current, workspaceAtStart: scope.current.workspacePath,
-      origin, targets, target: targets.find(target => target.id === initialTarget) ?? targets[0]
+      origin, targets, pages: [], target: targets.find(target => target.id === initialTarget) ?? targets[0]
     }
     active.current = flow
     setBusy(true)
@@ -198,7 +203,7 @@ export function useDesignBrowserImport({
         if (!isCurrent()) return
         const previous = flow.document
         flow.document = document
-        if (previous && !sameBrowserDocument(previous, document)) {
+        if (!flow.committing && previous && !sameBrowserDocument(previous, document)) {
           releaseAttempt(flow)
           clearRecording(flow)
           updateReady()
@@ -209,6 +214,10 @@ export function useDesignBrowserImport({
         const restricted = getBrowserPageConfirmation()?.restricted
         if (allowRestrictedPage && (!restricted || !sameBrowserDocument(restricted, document))) return
         changeDocument(document)
+        if (flow.split && flow.pages.length >= splitPageLimit) {
+          updateReady("已达到单次采集上限，请先导入或移除部分页面。")
+          return
+        }
         const selected = flow.target
         const attempt = flow.attempt ?? { id: crypto.randomUUID() }
         flow.attempt = attempt
@@ -243,7 +252,7 @@ export function useDesignBrowserImport({
             const cancelJob = attempt.cancel
             attempt.cancel = () => { unsubscribe(); cancelJob?.() }
             try {
-              const stage = await api.stageDomImport({ requestId: attempt.id, workspacePath: workspace,
+              const stage = await api.stageDomImport({ requestId: attempt.id, workspacePath: workspace, split: flow.split,
                 source: { type: "current-browser", allowRestrictedPage, documentGeneration: document.generation }
               })
               if (!matches()) return
@@ -251,6 +260,16 @@ export function useDesignBrowserImport({
                 releaseAttempt(flow)
                 updateReady(stage.status === "needs_user_action" ? stage.error : undefined,
                   stage.status === "needs_user_action" ? document : undefined)
+                return
+              }
+              if (flow.split) {
+                if (!stage.boards?.length) throw new Error("未获取到拆稿画板，请重新采集")
+                flow.pages = [...flow.pages, stage]
+                flow.attempt = undefined
+                clearRecording(flow)
+                updateBrowserPageConfirmation(flow.id, {
+                  splitPages: flow.pages, reviewing: true, phase: "ready", message: "", restricted: undefined
+                })
                 return
               }
               attempt.stage = stage
@@ -282,20 +301,68 @@ export function useDesignBrowserImport({
           updateReady(message, undefined, retry)
         }
       }
+      const commitBoards = async (selections: CanvasBoardSelection[]) => {
+        if (!isCurrent() || flow.committing || !selections.length || !flow.split ||
+            getBrowserPageConfirmation()?.phase !== "ready") return
+        const jobId = selections[0].jobId
+        flow.committing = true
+        updateBrowserPageConfirmation(flow.id, { phase: "capturing", message: "正在保存所选画板…", error: undefined })
+        try {
+          const result = origin.kind === "canvas"
+            ? await insertImportedDom(jobId, origin.sessionId, workspace, isCurrent, {}, selections)
+            : await window.api.design.canvas.commitDomImport({ jobId, commandId: jobId, mode: "new", selections,
+                designSystemId: origin.designSystemId, preferredModelId: origin.preferredModelId })
+          if (!isCurrent()) return
+          if (result.status === "busy" || result.status === "conflict")
+            throw new Error(result.status === "busy" ? "请先完成画布中的编辑，再重试。" : "画布已更新，请重试插入。")
+          const count = selections.reduce((sum, page) => sum + page.ids.length, 0)
+          flow.pages = flow.pages.filter(page => !selections.some(item => item.jobId === page.jobId))
+          cancel()
+          const extra = result.additionalSessions ?? []
+          for (const session of extra) getDesignSessionClient().ingest(session)
+          const detail = origin.kind === "canvas" && result.status === "created"
+            ? "，当前画布容量不足，已另存为 " + (1 + extra.length) + " 份新画布"
+            : extra.length ? "，分为 " + (1 + extra.length) + " 份画布，可从设计历史打开" : ""
+          showToast("已导入 " + count + " 个可编辑画板" + detail)
+          if (result.status === "created") await strategies.onCreated(result.session, () => inScope(flow))
+        } catch (error) {
+          if (isCurrent()) updateReady(formatBrowserPageConfirmationError(error, "拆稿导入失败，请重试"))
+        } finally { flow.committing = false }
+      }
       setBrowserPageConfirmation({
         id: flow.id, title: origin.kind === "canvas" ? "在内置浏览器中确认网页" : "选择当前网页的用途",
         phase: "ready", message: "", targets: flow.targets, selectedTarget: flow.target.id,
         onDocumentChange: changeDocument, onConfirm: (document, allow) => void confirm(document, allow),
         onCancel: cancel,
+        onChangeSplit: split => {
+          if (!isCurrent() || getBrowserPageConfirmation()?.phase !== "ready") return
+          if (flow.pages.length && !split) return
+          releaseAttempt(flow)
+          if (flow.split && (!split || split.mode === "auto")) clearRecording(flow)
+          flow.split = split
+          updateBrowserPageConfirmation(flow.id, { split, message: "", error: undefined, restricted: undefined,
+            confirmLabel: undefined, canvasImport: undefined })
+        },
+        onCommitBoards: selections => void commitBoards(selections),
+        onReview: reviewing => {
+          if (isCurrent() && !flow.committing) updateBrowserPageConfirmation(flow.id, { reviewing, error: undefined })
+        },
+        onRemovePage: jobId => {
+          if (!isCurrent() || flow.committing || !flow.pages.some(page => page.jobId === jobId)) return
+          flow.pages = flow.pages.filter(page => page.jobId !== jobId)
+          void window.api.design.canvas.cancelDomImport({ jobId }).catch(() => undefined)
+          updateBrowserPageConfirmation(flow.id, { splitPages: flow.pages, reviewing: Boolean(flow.pages.length), error: undefined })
+        },
         onSelectTarget: (target: BrowserImportTarget) => {
           if (!isCurrent() || getBrowserPageConfirmation()?.phase !== "ready" || target === flow.target.id) return
           const next = flow.targets.find(item => item.id === target)
-          if (!next) return
+          if (!next || flow.pages.length) return
           releaseAttempt(flow)
           clearRecording(flow)
+          flow.split = undefined
           flow.target = next
           updateBrowserPageConfirmation(flow.id, {
-            selectedTarget: target, message: "", error: undefined, restricted: undefined, confirmLabel: undefined,
+            selectedTarget: target, split: undefined, message: "", error: undefined, restricted: undefined, confirmLabel: undefined,
             canvasImport: undefined
           })
         }

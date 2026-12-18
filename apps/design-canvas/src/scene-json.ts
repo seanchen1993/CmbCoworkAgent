@@ -1,4 +1,5 @@
 import { SceneGraph, type Fill, type SceneNode } from "@open-pencil/scene-graph"
+import { CANVAS_SCENE_BYTES, CANVAS_SCENE_NODES, restoreCanvasLayers, shareCanvasLayers } from "../../../src/shared/design-canvas-scene"
 
 import { canvasGradientStops, isCanvasGradientTransform, isCanvasGradientType } from "../../../src/shared/design-canvas-paint"
 import type { CanvasDiagnostic } from "../../../src/shared/design-canvas"
@@ -42,8 +43,8 @@ function repairGradients(node: SceneNode, diagnostics: CanvasDiagnostic[]) {
   }
 }
 
-const MAX_JSON_LENGTH = 32 * 1024 * 1024
-const MAX_NODES = 50_000
+const exceedsLimit = (json: string) => json.length > CANVAS_SCENE_BYTES ||
+  (json.length > CANVAS_SCENE_BYTES / 3 && new TextEncoder().encode(json).length > CANVAS_SCENE_BYTES)
 
 function encode(_key: string, value: unknown, includeBytes = true): unknown {
   if (value instanceof Map) return { $canvasType: "map", entries: [...value] }
@@ -138,8 +139,11 @@ export function exportSceneJson(
     if (new TextEncoder().encode(base).length + byteEntriesSize > budget.maxBytes)
       throw new Error(budget.errorMessage)
   }
-  const json = JSON.stringify(scene, encode)
-  if (json.length > MAX_JSON_LENGTH) throw new Error("Scene JSON exceeds the PoC size limit")
+  const web = !budget && [...nodes.keys()].some(id => id.startsWith("dom_"))
+  const json = JSON.stringify(scene, (key, value: unknown) => web && value === nodes
+    ? { $canvasType: "map", entries: shareCanvasLayers([...nodes] as unknown as [string, Record<string, unknown>][], encode) }
+    : encode(key, value))
+  if (exceedsLimit(json)) throw new Error("画布文档超过 64 MiB 大小限制")
   return json
 }
 
@@ -149,8 +153,8 @@ export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, U
   revision: number
   diagnostics: CanvasDiagnostic[]
 } {
-  if (typeof json !== "string" || json.length > MAX_JSON_LENGTH)
-    throw new Error("Invalid scene JSON size")
+  if (typeof json !== "string" || exceedsLimit(json))
+    throw new Error("画布文档超过 64 MiB 大小限制")
   const data = JSON.parse(json, decode) as {
     version?: number
     revision: number
@@ -165,7 +169,7 @@ export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, U
   if (
     !source ||
     !(source.nodes instanceof Map) ||
-    source.nodes.size > MAX_NODES ||
+    source.nodes.size > CANVAS_SCENE_NODES ||
     !(source.images instanceof Map) ||
     !(source.variables instanceof Map) ||
     !(source.variableCollections instanceof Map) ||
@@ -176,6 +180,9 @@ export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, U
   ) {
     throw new Error("Invalid scene graph")
   }
+  const layers = [...source.nodes] as unknown as [string, Record<string, unknown>][]
+  const restored = restoreCanvasLayers(layers, encode)
+  if (restored !== layers) source.nodes = new Map(restored) as unknown as Map<string, SceneNode>
   const root = source.nodes.get(source.rootId)
   if (
     root?.type !== "FRAME" ||

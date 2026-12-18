@@ -15,6 +15,47 @@ import { createCanvasThemeSnapshot } from "../../renderer/src/lib/design-canvas-
 import { getThemeDefinition } from "../../renderer/src/lib/theme-registry"
 
 describe("canvas IPC", () => {
+  it("creates another canvas only for split inserts that run out of space", async () => {
+    const create = vi.fn().mockResolvedValue({ id: "ds_new" })
+    const workspace = process.cwd()
+    const controller = registerDesignCanvasHandlers({
+      documents: { create } as never,
+      host: {} as never,
+      workspace: () => workspace,
+      canOpen: (owner, id) => owner === 9 && id === "ds_allowed"
+    })
+    const sender = {
+      id: 9, mainFrame: {}, isDestroyed: () => false,
+      owner: { webContents: undefined as unknown, isDestroyed: () => false }
+    }
+    sender.owner.webContents = sender
+    const insert = vi.spyOn(controller, "insertImportedArtboards")
+      .mockRejectedValueOnce(new Error("画布视图不可用"))
+      .mockRejectedValueOnce(new Error("画布节点数量超出限制"))
+      .mockRejectedValueOnce(new Error("当前页面没有可放置画板的位置"))
+    const commit = vi.spyOn(CanvasDomImporter.prototype, "commit").mockImplementation(
+      async (_owner, _request, work) => work({
+        compiled: { scene: {} as never, diagnostics: [], artboardId: "artboard" },
+        source: "url", workspace, title: "Page", batchIndex: 0, batchCount: 1
+      }, new AbortController().signal)
+    )
+    try {
+      const submit = (split: boolean) => handlers.get(CANVAS_API.commitDomImport)!(
+        { sender, senderFrame: sender.mainFrame },
+        { mode: "insert", sessionId: "ds_allowed", jobId: "job", commandId: "command",
+          selections: split ? [{ jobId: "job", ids: ["b0"] }] : undefined }
+      )
+      await expect(submit(true)).rejects.toThrow("画布视图不可用")
+      await expect(submit(false)).rejects.toThrow("画布节点数量超出限制")
+      expect(create).not.toHaveBeenCalled()
+      await expect(submit(true)).resolves.toEqual({ status: "created", session: { id: "ds_new" } })
+      expect(create).toHaveBeenCalledOnce()
+    } finally {
+      commit.mockRestore()
+      insert.mockRestore()
+    }
+  })
+
   it("clamps native bounds after applying browser zoom", () => {
     expect(normalizeCanvasBounds({ x: -10, y: 2, width: 200, height: 105 }, 100, 100, 2)).toEqual({
       x: 0,
@@ -195,7 +236,7 @@ describe("canvas IPC", () => {
     const domCommit = vi.spyOn(CanvasDomImporter.prototype, "commit").mockImplementation(
       async (_owner, _request, work) => work({
         compiled: { scene: {} as never, diagnostics: [], artboardId: "artboard" },
-        source: "url", workspace: "/local", title: "Page", preview: new Uint8Array()
+        source: "url", workspace: "/local", title: "Page", preview: new Uint8Array(), batchIndex: 0, batchCount: 1
       }, signal)
     )
     try {

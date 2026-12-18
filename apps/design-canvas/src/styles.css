@@ -334,3 +334,28 @@ body,
   outline: 2px solid var(--design-ui-ring);
   outline-offset: 1px;
 }
+
+.prototype-controls {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: flex;
+  padding: 3px;
+  gap: 3px;
+  border-radius: 7px;
+  border: 1px solid var(--design-ui-border, #d8dfe8);
+  color: var(--design-ui-text, #162135);
+  background: var(--design-ui-elevated, white);
+}
+.prototype-controls button:is(:hover, [aria-pressed="true"]) {
+  background: var(--design-ui-active, #dceaff);
+  color: var(--design-ui-active-text, #182745);
+}
+.prototype-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.editor-stage button.prototype-link {
+  position: absolute;
+  padding: 0;
+  border: 1.5px solid #6466f1;
+  background: #6466f119;
+}
+.editor-stage button.prototype-link:hover { background: #6466f13d; }

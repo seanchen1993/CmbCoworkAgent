@@ -13,6 +13,7 @@ import { CanvasToolbar, CanvasToolDock } from "./components/CanvasToolbar"
 import { canvasTextControl, createCanvasToolShortcuts } from "./canvas-tool-shortcuts"
 import { LayersPanel } from "./components/LayersPanel"
 import { PropertiesPanel } from "./components/PropertiesPanel"
+import { PrototypeLinks } from "./components/PrototypeLinks"
 import { ThemedCanvasSurface } from "./components/ThemedCanvasSurface"
 import { subscribeCanvasTheme, type CanvasPresentationTheme } from "./theme"
 import { installHostFonts } from "./offline-fonts"
@@ -142,6 +143,7 @@ async function mount() {
                   h(LayersPanel, { adapter, collapsed: sidebars.layers }),
                   h("div", { class: "editor-stage" }, [
                     surface(),
+                    h(PrototypeLinks, { adapter }),
                     h(CanvasToolDock, { adapter, chooseTool: tools.chooseTool })
                   ]),
                   h(PropertiesPanel, { adapter, collapsed: sidebars.properties })

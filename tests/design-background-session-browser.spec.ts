@@ -38,7 +38,7 @@ interface CanvasImportFixture {
   navigation: string[]
   interactions: string[]
   picks: number
-  stages: Array<{ requestId: string; source: CanvasDomSource; workspacePath: string }>
+  stages: Array<{ requestId: string; source: CanvasDomSource; workspacePath: string; split?: { mode: string } }>
   commits: CanvasDomImportCommit[]
   cancelled: string[]
   progressListeners: number
@@ -538,6 +538,12 @@ try {
               canvasImport.progress(requestId, "正在抓取测试网页")
               return new Promise(resolve => { canvasImport.finishes.push(() => resolve(domReady(requestId))) })
             }
+            if (request.split) return { ...domReady(requestId), boards: [
+              { kind: "page", id: "page", name: "页面 " + canvasImport.stages.length, width: 900, height: 600,
+                preview: domReady(requestId).preview, signature: requestId },
+              { kind: "dialog", id: "dialog", name: "新增用户弹窗", width: 200, height: 200, signature: "dialog",
+                initiallySelected: false }
+            ] }
             return domReady(requestId)
           },
           commitDomImport: async (request: CanvasDomImportCommit) => {
@@ -1350,6 +1356,27 @@ try {
     await insertButton.click()
     assert.equal(await insertBar.getByRole("group", { name: "导入目标" }).count(), 0)
     assert.equal(await insertBar.getByRole("button", { name: "录制交互" }).count(), 0)
+    await insertBar.getByRole("checkbox", { name: "智能拆稿" }).check()
+    await insertBar.getByRole("radio", { name: "自动识别" }).check()
+    assert.equal(await insertBar.getByRole("button", { name: "录制交互" }).count(), 0)
+    await insertBar.getByRole("radio", { name: "混合采集" }).check()
+    await insertBar.getByRole("button", { name: "录制交互" }).click()
+    await insertBar.getByRole("button", { name: "结束录制" }).waitFor()
+    const captureSplit = insertBar.getByRole("button", { name: "采集当前页并预览" })
+    const preview = page.getByRole("dialog", { name: "拆稿预览" })
+    await captureSplit.click()
+    await preview.getByRole("button", { name: "导入选中的 1 个画板" }).waitFor()
+    await preview.getByRole("checkbox", { name: "新增用户弹窗", exact: false }).check()
+    await preview.getByRole("button", { name: "继续采集其他页面" }).click()
+    await page.getByRole("textbox", { name: "浏览器地址栏" }).press("Enter")
+    await captureSplit.click()
+    await preview.getByText(/去重后共 3 个画板/).waitFor()
+    await preview.getByRole("button", { name: "导入选中的 3 个画板" }).waitFor()
+    await preview.getByRole("checkbox", { name: "新增用户弹窗", exact: false }).uncheck()
+    await preview.getByRole("button", { name: "导入选中的 2 个画板" }).click()
+    await insertBar.waitFor({ state: "detached" })
+    assert.deepEqual((await snapshot()).commits.at(-1)?.selections?.map(item => item.ids), [["page"], ["page"]])
+    await insertButton.click()
     await outcomes(["conflict", "lost"])
     await confirmInsert.click()
     await page.getByRole("alert").filter({ hasText: /^提交响应中断$/ }).waitFor()
@@ -1386,6 +1413,9 @@ try {
     const htmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
     const original = manager.get(htmlId)
     await page.getByRole("button", { name: "Share", exact: true }).waitFor()
+    await page.getByRole("button", { name: "智能拆稿", exact: true }).click()
+    await preview.getByRole("button", { name: "取消拆稿" }).click()
+    await preview.waitFor({ state: "detached" })
     await page.getByRole("button", { name: "转为矢量画布", exact: true }).click()
     await page.getByTestId("design-canvas-host").waitFor()
     const convertedId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!

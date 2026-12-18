@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { mapCanvasSceneLayers } from "../../../../shared/design-canvas-scene"
 import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
 import { canvasRequirementOrigin, classifyRequirementOrigin } from "../requirement-source"
 import { REQUIREMENT_BASELINES_DIR, readRequirementBaseline, writeDesignSourceBundle } from "../requirement-baseline"
@@ -325,6 +326,8 @@ export class CanvasDocumentService {
       }
       const preview = head.previewRevision === head.revision
         ? await this.files.readPreview(workspace, id, head.revision).catch(() => null) : null
+      document.scene = mapCanvasSceneLayers(document.scene, "restore")
+      if (legacyBaseline) legacyBaseline.scene = mapCanvasSceneLayers(legacyBaseline.scene, "restore")
       return { document, file,
         assetRoot: await this.files.assetsDirectory(workspace, id), legacyBaseline, preview: preview ?? undefined }
     })

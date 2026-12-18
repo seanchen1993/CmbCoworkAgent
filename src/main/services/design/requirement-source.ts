@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
+import { mapCanvasSceneLayers } from "../../../shared/design-canvas-scene"
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parse } from "parse5"
@@ -475,7 +476,7 @@ export function createRequirementDesignReader(deps: Dependencies) {
           const bundle = await readRequirementBaseline(path.join(await realpath(snapshot.workspacePath), ".cmb-design", snapshot.id), ref, signal)
             .catch(() => { throw new RequirementDesignSourceError("BASELINE_MISSING", "无法验证转换前的画布基线") })
           const scene = JSON.parse((await readExact(bundle.root, bundle.entryPath, REQUIREMENT_DESIGN_LIMITS.inputBytes)).toString()) as SerializedCanvasScene
-          baseline = { scene, pageId: scene.pageId }
+          baseline = { scene: mapCanvasSceneLayers(scene, "restore"), pageId: scene.pageId }
         } else {
           const original = canvas.legacyBaseline
           if (!original) throw new RequirementDesignSourceError("BASELINE_MISSING", "缺少可验证的导入画布修订 0")

@@ -1,3 +1,4 @@
+import type { CanvasSplitOptions, CanvasBoardSelection } from "../../../shared/design-canvas-split"
 import type { DesignUrlImportApi } from "../../../shared/design-url-import"
 import type { CanvasDomImportStage } from "../../../shared/design-canvas"
 
@@ -44,6 +45,13 @@ export interface BrowserPageConfirmation {
   message: string
   error?: string
   restricted?: BrowserConfirmationDocument
+  split?: CanvasSplitOptions
+  splitPages?: Extract<CanvasDomImportStage, { status: "ready" }>[]
+  reviewing?: boolean
+  onChangeSplit?: (options?: CanvasSplitOptions) => void
+  onReview?: (open: boolean) => void
+  onRemovePage?: (id: string) => void
+  onCommitBoards?: (selections: CanvasBoardSelection[]) => void
   canvasImport?: CanvasImportFeedback
   onConfirm: (document: BrowserConfirmationDocument, allowRestrictedPage?: boolean) => void
   onCancel: (options?: { closeDrawer?: boolean }) => void

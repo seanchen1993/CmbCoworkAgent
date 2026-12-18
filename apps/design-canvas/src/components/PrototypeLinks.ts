@@ -1,0 +1,154 @@
+import { computed, defineComponent, h, onScopeDispose, ref, watch, type PropType } from "vue"
+import { getAxisAlignedWorldBounds } from "@open-pencil/scene-graph/coordinate"
+import { prototypePlugin } from "../../../../src/shared/design-canvas-split"
+import type { createOpenPencilAdapter } from "../openpencil-adapter"
+
+/** Local board navigation. No source URL, executable handler or page script survives import. */
+export const PrototypeLinks = defineComponent({
+  props: {
+    adapter: {
+      type: Object as PropType<ReturnType<typeof createOpenPencilAdapter>>,
+      required: true
+    }
+  },
+  setup({ adapter }) {
+    const { editor, ui } = adapter
+    const active = ref(false)
+    const history = ref<string[]>([])
+    const graphVersion = ref(0)
+    onScopeDispose(
+      editor.onEditorEvent("graph:replaced", () => {
+        graphVersion.value++
+      })
+    )
+    watch(
+      () => [graphVersion.value, editor.state.currentPageId],
+      () => {
+        active.value = false
+        history.value = []
+      }
+    )
+    const bindings = computed(() => {
+      void graphVersion.value
+      const graph = editor.graph
+      const page = editor.state.currentPageId
+      const entries: { id: string; target: string }[] = []
+      for (const node of graph.nodes.values()) {
+        const target = node.pluginData?.find(
+          (entry) => entry.pluginId === prototypePlugin && entry.key === "target"
+        )?.value
+        if (target && graph.getNode(target)?.parentId === page && graph.pageOf(node.id) === page)
+          entries.push({ id: node.id, target })
+      }
+      return entries
+    })
+    const links = computed(() => {
+      void ui.version
+      const graph = editor.graph
+      const page = editor.state.currentPageId
+      return bindings.value.flatMap((binding) => {
+        const node = graph.getNode(binding.id)
+        const target = graph.getNode(binding.target)
+        if (
+          !node ||
+          !target ||
+          target.parentId !== page ||
+          target.type !== "FRAME" ||
+          !target.visible
+        )
+          return []
+        let root = node
+        while (root.parentId && root.parentId !== page) {
+          if (!root.visible || !root.opacity) return []
+          const parent = graph.getNode(root.parentId)
+          if (!parent) return []
+          root = parent
+        }
+        if (root.id === target.id || !root.visible) return []
+        return [
+          {
+            from: getAxisAlignedWorldBounds(node, graph),
+            to: getAxisAlignedWorldBounds(target, graph),
+            id: node.id,
+            source: root.id,
+            target: target.id,
+            name: target.name
+          }
+        ]
+      })
+    })
+    const focus = (id: string) => adapter.importViewport.focus({ nodeIds: [id] })
+    return () => {
+      if (!bindings.value.length) return null
+      const { zoom, panX, panY } = editor.state
+      const controls = h("div", { class: "prototype-controls" }, [
+        h(
+          "button",
+          {
+            type: "button",
+            "aria-pressed": active.value,
+            onClick: () => {
+              active.value = !active.value
+              history.value = []
+            }
+          },
+          active.value ? "隐藏原型连线" : "原型连线"
+        ),
+        active.value && history.value.length
+          ? h(
+              "button",
+              { type: "button", onClick: () => focus(history.value.pop()!) },
+              "返回上一画板"
+            )
+          : null
+      ])
+      if (!active.value) return controls
+      const paths = []
+      const buttons = []
+      for (const { from, to, id, source, target, name } of links.value) {
+        const left = from.x * zoom + panX,
+          top = from.y * zoom + panY
+        const width = from.width * zoom,
+          height = from.height * zoom
+        const rightward = to.x + to.width / 2 >= from.x + from.width / 2
+        const x = left + (rightward ? width : 0),
+          y = top + height / 2
+        const tx = (to.x + (rightward ? 0 : to.width)) * zoom + panX
+        const ty = (to.y + to.height / 2) * zoom + panY
+        const mid = (tx + x) / 2
+        paths.push(
+          h("path", { d: `M${x} ${y} C${mid} ${y},${mid} ${ty},${tx} ${ty}`, fill: "none" }),
+          h("circle", { cx: tx, cy: ty, r: 3 })
+        )
+        buttons.push(
+          h("button", {
+            type: "button",
+            key: id,
+            class: "prototype-link",
+            title: "跳转到 " + name,
+            "aria-label": "跳转到 " + name,
+            style: {
+              left: left + "px",
+              top: top + "px",
+              width: Math.max(6, width) + "px",
+              height: Math.max(6, height) + "px"
+            },
+            onClick: () => {
+              history.value = [...history.value.slice(-31), source]
+              focus(target)
+            }
+          })
+        )
+      }
+      return [
+        h(
+          "svg",
+          { class: "prototype-lines", "aria-hidden": "true", stroke: "#6466f1", fill: "#6466f1" },
+          paths
+        ),
+        ...buttons,
+        controls
+      ]
+    }
+  }
+})

@@ -1,3 +1,4 @@
+import type { CanvasBoardChoice, CanvasBoardSelection, CanvasSplitOptions } from "./design-canvas-split"
 import type { CanvasPaintInput, CanvasPaintUpdate, CanvasStrokeInput } from "./design-canvas-paint"
 export {
   CANVAS_BLEND_MODES, CANVAS_GRADIENT_TYPES, CANVAS_MAX_GRADIENT_STOPS, CANVAS_PAINT_TARGETS,
@@ -407,19 +408,22 @@ export type CanvasDomSource =
 export interface CanvasDomImportRequest {
   requestId: string
   source: CanvasDomSource
+  split?: CanvasSplitOptions
   workspacePath?: string
 }
 export type CanvasDomImportStage =
   | { status: "choose-entry"; jobId: string; entries: string[]; defaultEntry: string }
-  | { status: "ready"; jobId: string; title: string; width: number; height: number; diagnostics: CanvasDiagnostic[]; preview: Uint8Array; summary?: CanvasDomImportSummary; previewKind?: CanvasDomPreviewKind }
+  | { status: "ready"; boards?: CanvasBoardChoice[]; jobId: string; title: string; width: number; height: number; diagnostics: CanvasDiagnostic[]; preview: Uint8Array; summary?: CanvasDomImportSummary; previewKind?: CanvasDomPreviewKind }
   | { status: "needs_user_action"; error: string }
   | { status: "cancelled" }
-export type CanvasDomImportCommit = { jobId: string; commandId: string } & (
+export type CanvasDomImportCommit = { jobId: string; commandId: string; selections?: CanvasBoardSelection[] } & (
   | { mode: "new"; designSystemId?: string | null; preferredModelId?: string; title?: string }
   | ({ mode: "insert"; baseRevision: number; expectedWorkspacePath?: string } & CanvasAttachment)
 )
 export type CanvasDomInsertResult = { status: "inserted" | "conflict" | "busy"; revision: number }
-export type CanvasDomCommitResult<Session> = { status: "created"; session: Session } | CanvasDomInsertResult
+export type CanvasDomCommitResult<Session> = ({ status: "created"; session: Session } | CanvasDomInsertResult) & {
+  additionalSessions?: Session[]
+}
 export interface CanvasDomImportProgress { jobId: string; message: string }
 
 export interface CanvasImageRef {

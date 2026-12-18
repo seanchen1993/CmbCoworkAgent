@@ -361,7 +361,7 @@ export async function extractDesignPageSnapshot(options?: {
   }
   const recordingStatus = recording?.status()
   if (recordingStatus?.message) warn("interaction_recording", recordingStatus.message)
-  if (recordingStatus?.count) warn("recorded_interactions", `已保留 ${recordingStatus.count} 次操作变化，可在预览中操作。`)
+  if (recordingStatus?.count && !options?.canvas) warn("recorded_interactions", `已保留 ${recordingStatus.count} 次操作变化，可在预览中操作。`)
 
   // Include template content in sanitization, even though it is currently inert.
   const clean = (root: ParentNode) => {

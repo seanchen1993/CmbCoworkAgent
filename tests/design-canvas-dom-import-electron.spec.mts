@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { defaultSplitOptions, type CanvasBoardChoice } from "../src/shared/design-canvas-split"
 import { appendFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
@@ -38,6 +39,7 @@ declare global {
     replayStarts: number[]
     select(path: string): void
     current(url: string): Promise<void>
+    recordPopup(): Promise<number>
     generation(): number
     stagePackage(path: string): Promise<{ stageId: string }>
     seedConversion(seed: DesignSessionSeed): DesignSessionSnapshot
@@ -49,6 +51,16 @@ declare global {
 }
 
 type CommitResult = CanvasDomCommitResult<DesignSessionSnapshot>
+type LayerRef = {
+  id: string
+  type: string
+  name: string
+  parentId: string
+  childIds: string[]
+  componentId?: string
+  boundVariables?: Record<string, string>
+  pluginData?: { pluginId: string; value: string }[]
+}
 
 const require = createRequire(import.meta.url)
 const directory = await realpath(await mkdtemp(join(tmpdir(), "cmb-dom-import-")))
@@ -133,6 +145,52 @@ const siteServer = createServer((request, response) => {
   const path = request.url ?? ""
   siteHits.push(path)
   appendFileSync(requestLog, "a")
+  if (path === "/workflow-list") {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+    const rows = Array.from({ length: 30 }, (_, i) => `<li style="height:105px">
+      <a href="/run/${i}">Build #${i}</a>
+      <button aria-haspopup="menu" aria-controls="m${i}" aria-describedby="tip${i}">•••</button>
+      <tool-tip popover="manual" id="tip${i}" style="top:${i * 90}px">More actions for workflow run</tool-tip>
+      <anchored-position popover="auto" id="m${i}" style="position:absolute;left:${i * 3}px;top:${i * 80}px;width:${175 + i % 3}px;background:white"><div role="menu">
+        <div role="menuitem">View logs</div><div role="menuitem">${i === 29 ? "Cancel run" : "Re-run jobs"}</div>
+      </div></anchored-position></li>`).join("")
+    response.end(`<!doctype html><title>Build Electron App · Workflows</title>
+      <header style="height:60px">Repository</header>
+      <div role="tooltip" hidden>Appearance</div><span class="ant-tooltip" hidden>Search</span>
+      <main><h1>Build Electron App</h1><ul aria-label="Workflow runs">${rows}</ul></main>
+      <footer style="height:80px">Footer</footer>`)
+    return
+  }
+  if (path === "/split-related") {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+    response.end(`<!doctype html><title>用户详情</title>
+      <button aria-controls="same-menu" aria-haspopup="menu">详情操作</button>
+      <div id="same-menu" role="menu" hidden style="position:absolute;top:80px;left:32px;width:180px;background:white">
+        <div role="menuitem">导出用户</div></div>`)
+    return
+  }
+  if (path === "/split") {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+    response.end(`<!doctype html><title>用户管理</title>
+      <style>body{margin:0}section{height:240px}dialog{width:280px}
+      #menu{position:absolute;top:50px;left:16px;width:180px;background:white}</style>
+      <header style="height:64px">管理后台</header><main>
+      <section><h2>用户列表</h2><button aria-controls="dialog" aria-haspopup="dialog">新增用户</button>
+      <button aria-controls="menu" aria-haspopup="menu">操作</button><a href="/split-related">详情</a>
+      <select aria-label="角色"><option value="internal-value">管理员</option><option>财务</option></select></section>
+      <section><h2>用户统计</h2>活跃人数</section></main>
+      <dialog id="dialog" aria-label="新增用户"><h3>新用户表单</h3><button>确定</button></dialog>
+      <div id="menu" role="menu" hidden><div role="menuitem">导出用户</div></div>
+      <details><summary>高级设置</summary>更多字段</details>
+      <button id="dynamic" style="position:fixed;top:5px;left:5px;width:120px;height:40px">动态浮层</button>
+      <script>document.querySelector("button").onclick=()=>fetch("/unexpected-action")
+      document.querySelector("#dynamic").onclick=()=>{
+        const old = document.querySelector("#dynamic-menu")
+        if(old) old.remove()
+        else document.body.insertAdjacentHTML("beforeend",'<div id="dynamic-menu" role="menu" style="position:fixed;top:100px;width:180px;background:white">动态导出菜单</div>')
+      }</script>`)
+    return
+  }
   if (path === "/image.png") {
     response.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" })
     response.end(png)
@@ -216,6 +274,7 @@ try {
       const { DesignCanvasEditorHost } = require("./src/main/services/design/canvas/editor-host");
       const { registerDesignCanvasHandlers } = require("./src/main/ipc/design-canvas");
       const { BrowserService } = require("./src/main/browser/core/browser-service");
+      const { controlDesignFrameInteractionRecording } = require("./src/main/services/design/interaction-recording");
       const { setGlobalBrowserService } = require("./src/main/browser/core/browser-service-registry");
       protocol.registerSchemesAsPrivileged([
         {scheme:${JSON.stringify(DESIGN_CANVAS_SCHEME)},privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true}},
@@ -264,6 +323,32 @@ try {
           controller, host, window, documents, replayStarts,
           select: path => { selected = path },
           generation: () => browser.getState().documentGeneration,
+          recordPopup: async () => {
+            const contents = browser.getWebContents();
+            const bounds = { x: 0, y: 0, width: 800, height: 600 };
+            browser.setBounds(bounds, true);
+            const attached = contents.debugger.isAttached();
+            if (!attached) contents.debugger.attach();
+            try {
+              // The fixture is a newly resized view inside a hidden window. Wait for its first
+              // painted frame and a successful hit test before dispatching trusted mouse input.
+              await contents.capturePage();
+              const point = await contents.executeJavaScript('(() => { const button = document.getElementById("dynamic"); const r = button.getBoundingClientRect(); const x = r.x + r.width / 2, y = r.y + r.height / 2; return document.elementFromPoint(x,y) === button ? {x,y} : null })()');
+              if (!point) throw new Error("Fixture button is not ready for input");
+              await controlDesignFrameInteractionRecording(contents, "start");
+              for (const expected of [true, false]) {
+                for (const type of ["mouseMoved", "mousePressed", "mouseReleased"])
+                  await contents.debugger.sendCommand("Input.dispatchMouseEvent", { type, ...point,
+                    button: type === "mouseMoved" ? "none" : "left", clickCount: type === "mouseMoved" ? 0 : 1 });
+                const open = await contents.executeJavaScript('!!document.getElementById("dynamic-menu")');
+                if (open !== expected) throw new Error("Fixture menu did not " + (expected ? "open" : "close"));
+              }
+              return (await controlDesignFrameInteractionRecording(contents, "stop")).count;
+            } finally {
+              if (!attached) contents.debugger.detach();
+              browser.setBounds(bounds, false);
+            }
+          },
           stagePackage: path => packages.stageImport(window.webContents.id, path, ${JSON.stringify(directory)}),
           seedConversion: seed => manager.create({...seed, state: {...createDesignState(), ...seed.state}}),
           readSession: id => manager.get(id),
@@ -332,6 +417,130 @@ try {
     )
     return staged
   }
+  const splitPage = async (requestId: string, source: CanvasDomSource): Promise<CanvasBoardChoice[]> => {
+    const stage = await call<CanvasDomImportStage>(CANVAS_API.stageDomImport, { requestId, source, split: defaultSplitOptions })
+    assert(stage.status === "ready" && stage.boards?.length)
+    return stage.boards
+  }
+  const splitBoards = await splitPage("split", { type: "url", url: origin(siteServer) + "/split" })
+  for (const kind of ["page", "dialog", "menu", "module", "state"])
+    assert(splitBoards.some(board => board.kind === kind), JSON.stringify(splitBoards.map(({ kind, name }) => [kind, name])))
+  assert(splitBoards.some(board => board.name.includes("原生选项重建")))
+  assert(splitBoards.some(board => board.preview?.length))
+  assert(!siteHits.includes("/unexpected-action"))
+  await app.evaluate((_electron, url) => globalThis.domFixture.current(url), origin(siteServer) + "/split-related")
+  const second = await splitPage("second", { type: "current-browser" })
+  const sharedMenu = second.find(board => board.kind === "menu")
+  assert(sharedMenu && splitBoards.some(board => board.signature === sharedMenu.signature))
+  const splitSelected = splitBoards.filter(board => board.kind !== "module")
+  const splitResult = await withoutHttp("multi-page board selection", () => call<CommitResult>(CANVAS_API.commitDomImport, {
+    mode: "new", jobId: "split", commandId: "split", selections: [
+      { jobId: "split", ids: splitSelected.map(board => board.id) }, { jobId: "second", ids: [second[0].id] }
+    ]
+  }))
+  assert(splitResult.status === "created")
+  const splitJson = await readFile(join(directory, ".cmb-design", splitResult.session.id, "revisions/0.json"), "utf8")
+  const splitScene = JSON.parse(splitJson).scene
+  const splitNodes = new Map<string, LayerRef>(splitScene.graph.nodes.entries)
+  const splitRoots = splitNodes.get(splitScene.pageId)!.childIds
+  assert.equal(splitRoots.length, splitSelected.length + 1)
+  assert(splitRoots.every(id => splitNodes.get(id)?.type === "FRAME"))
+  assert.match(splitJson, /新用户表单/)
+  assert.match(splitJson, /导出用户/)
+  assert.match(splitJson, /财务/)
+  assert.doesNotMatch(splitJson, /internal-value|unexpected-action/)
+  const prototypeLinks = [...splitNodes.values()].flatMap(node => node.pluginData || []).filter(item => item.pluginId === "design.web.prototype")
+  assert(prototypeLinks.length > 0 && prototypeLinks.every(item => splitRoots.includes(item.value)))
+  assert(prototypeLinks.some(item => item.value === splitRoots[1]), "link to second page")
+  const sharedIndex = splitSelected.findIndex(board => board.signature === sharedMenu.signature) + 1
+  const secondPageNodes = [...splitNodes.get(splitRoots[1])!.childIds]
+  for (const id of secondPageNodes) secondPageNodes.push(...(splitNodes.get(id)?.childIds ?? []))
+  assert(secondPageNodes.some(id => splitNodes.get(id)?.pluginData?.some(item =>
+    item.pluginId === "design.web.prototype" && item.value === splitRoots[sharedIndex]
+  )), "the second page retains its link to the deduplicated menu")
+  console.log("PASS offline auto-split, selection, multi-page import and local prototype links")
+  const workflows = await splitPage("workflows", { type: "url", url: origin(siteServer) + "/workflow-list" })
+  const actions = workflows.filter(board => board.kind === "menu")
+  assert.equal(actions.length, 2, JSON.stringify(workflows.map(b => b.name)))
+  assert(actions.some(board => board.name.includes("Re-run jobs")))
+  assert(actions.some(board => board.name.includes("Cancel run")))
+  assert.equal(workflows.filter(board => board.kind === "state").length, 2)
+  assert(workflows.some(board => board.kind === "module" && board.name.includes("Workflow runs")))
+  assert(workflows.every(board => board.preview?.length), "missing workflow thumbnail")
+  const workflowResult = await call<CommitResult>(CANVAS_API.commitDomImport, {
+    mode: "new", jobId: "workflows", commandId: "workflows",
+    selections: [{ jobId: "workflows", ids: workflows.filter(b => b.kind !== "state").map(b => b.id) }]
+  })
+  assert(workflowResult.status === "created")
+  const workflowJson = await readFile(join(directory, ".cmb-design", workflowResult.session.id, "revisions/0.json"), "utf8")
+  assert.doesNotMatch(workflowJson, /More actions for workflow run/)
+  assert.match(workflowJson, /Re-run jobs/)
+  assert.match(workflowJson, /Cancel run/)
+  assert.match(workflowJson, /Build #29/)
+  const workflowScene = JSON.parse(workflowJson).scene
+  const workflowNodes = new Map<string, LayerRef>(workflowScene.graph.nodes.entries)
+  const workflowLinks = [...workflowNodes.values()].flatMap(node => node.pluginData ?? [])
+    .filter(item => item.pluginId === "design.web.prototype")
+  assert(workflowLinks.length >= 30 && new Set(workflowLinks.map(link => link.value)).size === 2)
+  console.log("PASS 30 workflow rows, two distinct menus, linked triggers and no duplicate tooltips")
+  // Eight tall states exceed a single canvas' layout bounds, with little actual data.
+  // This exercises the real batch compiler, durable commits and idempotent IPC reply.
+  const tallSession = "ds_tall_workflow"
+  const tallHtml = '<title>多状态</title><main style="height:27000px">公共页头' +
+    Array.from({ length: 7 }, (_, i) => `<button aria-controls="act${i}">触发 ${i}</button>
+      <div id="act${i}" role="menu" hidden style="position:absolute;top:80px;background:white;width:200px">动作 ${i}</div>`).join("") + "</main>"
+  await app.evaluate((_electron, seed) => globalThis.domFixture.seedConversion(seed), {
+    id: tallSession, workspacePath: directory,
+    meta: { id: tallSession, title: "长页面", createdAt: 1, updatedAt: 1 },
+    state: { artifactRevision: 1, html: tallHtml }
+  } as DesignSessionSeed)
+  const tall = await call<CanvasDomImportStage>(CANVAS_API.stageDomImport, {
+    requestId: "tall", split: { ...defaultSplitOptions, module: false, menu: false, dialog: false },
+    source: { type: "html-session", sessionId: tallSession, variationId: null, expectedArtifactRevision: 1 }
+  })
+  assert(tall.status === "ready" && tall.boards?.length === 8)
+  assert(tall.boards.every(b => b.preview?.length && b.initiallySelected !== false))
+  assert(tall.diagnostics.some(d => d.code === "split_preview_limit"))
+  const tallRequest = { mode: "new", jobId: "tall", commandId: "tall",
+    selections: [{ jobId: "tall", ids: tall.boards.map(b => b.id) }] }
+  const tallResult = await call<CommitResult>(CANVAS_API.commitDomImport, tallRequest)
+  assert(tallResult.status === "created" && tallResult.additionalSessions?.length === 1)
+  assert.deepEqual(await call<CommitResult>(CANVAS_API.commitDomImport, tallRequest), tallResult)
+  const savedNames: string[] = []
+  for (const [i, part] of [tallResult.session, ...tallResult.additionalSessions].entries()) {
+    assert.equal(part.meta.title, "长页面（" + (i + 1) + "/2）")
+    const json = await readFile(join(directory, ".cmb-design", part.id, "revisions/0.json"), "utf8")
+    assert.match(json, /"\$canvasBase"/)
+    const scene = JSON.parse(json).scene
+    const nodes = new Map<string, LayerRef>(scene.graph.nodes.entries)
+    savedNames.push(...nodes.get(scene.pageId)!.childIds.map(id => nodes.get(id)!.name))
+  }
+  assert.deepEqual(savedNames, tall.boards.map(b => b.name))
+  console.log("PASS auto-split eight tall artboards into two durable canvases with shared layers and retry")
+  const recordSession = "ds_recorded_split"
+  await app.evaluate((_electron, { id, workspacePath }) => globalThis.domFixture.seedConversion({
+    id, workspacePath,
+    meta: { id, title: "历史页面", createdAt: 1, updatedAt: 1 },
+    state: { artifactRevision: 1, html: `<title>历史页面</title><button data-design-recorded-node="r_2">查看记录</button>
+    <template data-design-interaction="click" data-trigger="r_2">
+    <template data-state="before"><div><button data-design-recorded-node="r_2">查看记录</button></div></template>
+    <template data-state="after"><div><button data-design-recorded-node="r_2">查看记录</button>
+    <aside role="dialog" style="position:fixed;width:320px;height:200px;background:white">
+    <h2>历史记录明细</h2><input type="password" value="recorded-password"><script>fetch('/unexpected-action')</script>
+    </aside></div></template></template>` }
+  } as DesignSessionSeed), { id: recordSession, workspacePath: directory })
+  const historyBoards = await withoutHttp("recorded HTML replay", () => splitPage("recorded", {
+    type: "html-session", sessionId: recordSession, variationId: null, expectedArtifactRevision: 1
+  }))
+  const dialog = historyBoards.find(board => board.kind === "dialog")
+  assert(dialog && historyBoards.some(board => board.kind === "state"))
+  const historyResult = await call<CommitResult>(CANVAS_API.commitDomImport, {
+    mode: "new", jobId: "recorded", commandId: "recorded", selections: [{ jobId: "recorded", ids: [dialog.id] }]
+  })
+  assert(historyResult.status === "created")
+  const historyJson = await readFile(join(directory, ".cmb-design", historyResult.session.id, "revisions/0.json"), "utf8")
+  assert.match(historyJson, /历史记录明细/)
+  assert.doesNotMatch(historyJson, /recorded-password|unexpected-action|查看记录/)
   const stagedPackage = await app.evaluate((_electron, file) => globalThis.domFixture.stagePackage(file), zip)
   const localPackage = await withoutHttp("reuse staged ZIP", () => stage("staged-detail", {
     type: "staged-package", stageId: stagedPackage.stageId, entryPath: "detail.html"
@@ -479,8 +688,6 @@ try {
   assert.match(raw, /"text":"交付说明"/)
   assert.match(raw, /"name":"表头单元格"/)
   assert.doesNotMatch(raw, /--color-private-key/)
-  type LayerRef = { id: string; type: string; name: string; parentId: string; childIds: string[]; componentId?: string;
-    boundVariables?: Record<string, string> }
   function links(json: string): {
     nodes: Map<string, LayerRef>
     variables: Map<string, { codeSyntax?: { WEB?: string } }>
@@ -720,6 +927,32 @@ try {
   await call(CANVAS_API.setViewport, { ...browserAttachment, bounds, viewportSeq: 4, visible: true })
   assert.equal(await app!.evaluate(() => globalThis.domFixture.host.visible), true)
   assert.equal(await textCount(), 2)
+  await app.evaluate((_electron, url) => globalThis.domFixture.current(url), origin(siteServer) + "/split")
+  assert((await app.evaluate(() => globalThis.domFixture.recordPopup())) >= 2)
+  const insertBoards = await splitPage("multi-insert", { type: "current-browser" })
+  const splitIds = insertBoards.filter(board => ["page", "menu", "dialog"].includes(board.kind)).map(board => board.id)
+  assert.deepEqual(await call<CanvasDomInsertResult>(CANVAS_API.commitDomImport, {
+    ...browserAttachment, jobId: "multi-insert", commandId: "multi-insert", mode: "insert",
+    selections: [{ jobId: "multi-insert", ids: splitIds }], baseRevision: 1
+  }), { status: "inserted", revision: 2 })
+  const merged = await readFile(join(directory, ".cmb-design", browserCanvasId, "revisions/2.json"), "utf8")
+  assert.match(merged, /动态导出菜单/)
+  const mergedScene = JSON.parse(merged).scene
+  const nodes = new Map<string, LayerRef>(mergedScene.graph.nodes.entries)
+  const importedRoots = nodes.get(mergedScene.pageId)!.childIds.filter(id => id.startsWith("dom_multi-insert_"))
+  assert.equal(importedRoots.length, splitIds.length)
+  const targets = await app.evaluate(async () => globalThis.domFixture.host.webContents!.executeJavaScript(`(async () => {
+    const toggle = document.querySelector(".prototype-controls button")
+    if (!toggle) return 0
+    toggle.click()
+    await new Promise(resolve => requestAnimationFrame(resolve))
+    const links = document.querySelectorAll(".prototype-link")
+    links[0]?.click()
+    await new Promise(resolve => requestAnimationFrame(resolve))
+    return document.querySelector(".prototype-controls")?.textContent.includes("返回上一画板") ? links.length : 0
+  })()`))
+  assert(targets > 0, "remapped prototype links must be navigable after insertion")
+  console.log("PASS recorded popup, insertion of multiple editable boards and prototype navigation")
   await assert.rejects(
     stage("main-failure", { type: "url", url: origin(assetServer) + "/404" }),
     /HTTP 404|ERR_HTTP_RESPONSE_CODE_FAILURE/

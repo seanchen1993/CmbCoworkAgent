@@ -1,10 +1,15 @@
+import { splitLabels, splitPageLimit, type CanvasSplitOptions, type DomBoard } from "../../../../shared/design-canvas-split"
+import type { DomAsset } from "../../../../shared/design-canvas-dom-snapshot"
+import { planDomBoards } from "./dom-split"
+import { compileDomBatches } from "./dom-batches"
+import { deserialize, serialize } from "node:v8"
 import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
 import { classifyRequirementOrigin, inheritRequirementOrigin } from "../requirement-source"
 import { designSourceDigest, readRequirementBaseline } from "../requirement-baseline"
 import { resolveDesignArtifactLayout } from "../design-package"
 import { materializeTweaks, readTweakDeclaration, reconcileTweaks } from "../../../../shared/design-tweaks"
 import { app, dialog, type BrowserWindow } from "electron"
-import { defaultDesignTitle, defaultImportTitle, validateDesignTitle } from "../../../../shared/design-title"
+import { DESIGN_TITLE_LIMIT, defaultDesignTitle, defaultImportTitle, validateDesignTitle } from "../../../../shared/design-title"
 import { basename, join } from "node:path"
 import { mkdir, mkdtemp, readdir, lstat, readFile, writeFile } from "node:fs/promises"
 import type {
@@ -38,6 +43,8 @@ import type { DesignSessionSnapshot } from "../../../../shared/managed-design-se
 const TTL = 10 * 60_000
 type Progress = (message: string) => void
 type Prepared = Awaited<ReturnType<typeof prepareDesignPackageFiles>>
+type Ready = { compiled: CompiledDomScene; preview?: Uint8Array }
+type Batch = () => Promise<Ready>
 interface Job {
   owner: number
   workspace: string
@@ -47,6 +54,9 @@ interface Job {
   title: string
   defaultTitle?: string
   designSystem?: Pick<DesignSystemInfo, "id" | "name" | "category">
+  split?: CanvasSplitOptions
+  pageUrl?: string
+  candidates?: { boards: DomBoard[]; assets: Record<string, DomAsset>; diagnostics: CanvasDiagnostic[] }
   conversion?: boolean
   requirementOrigin?: DesignRequirementOrigin
   comparisonScene?: string
@@ -54,7 +64,8 @@ interface Job {
   timer: ReturnType<typeof setTimeout>
   pending?: Promise<CanvasDomImportStage>
   committing?: { fingerprint: string; promise: Promise<unknown> }
-  ready?: { compiled: CompiledDomScene; preview?: Uint8Array }
+  ready?: Ready
+  partial?: { fingerprint: string; results: unknown[]; batches: Batch[]; signal: AbortSignal }
   receipt?: { fingerprint: string; result: unknown }
 }
 
@@ -104,13 +115,19 @@ export class CanvasDomImporter {
     this.evictReceipts()
     if (
       this.closing ||
-      this.jobs.size >= 8 ||
+      this.jobs.size >= splitPageLimit ||
       this.jobs.has(request?.requestId) ||
       typeof request?.requestId !== "string" ||
       !/^[\w-]{1,128}$/.test(request.requestId) ||
       !["local", "url", "current-browser", "staged-package", "html-session"].includes(request?.source?.type)
     )
       throw new Error("无效的画布导入请求")
+    const split = request.split
+    if (split && (!["html-session", "url", "current-browser"].includes(request.source.type) ||
+        !["auto", "record", "mixed"].includes(split.mode) ||
+        Object.keys(splitLabels).some(key => typeof split[key as keyof typeof splitLabels] !== "boolean") ||
+        !Object.keys(splitLabels).some(key => split[key as keyof typeof splitLabels])))
+      throw new Error("请选择有效的拆稿范围")
     const ownerId = owner.webContents.id
     const id = request.requestId
     const job: Job = {
@@ -118,7 +135,7 @@ export class CanvasDomImporter {
       workspace,
       source: request.source.type === "url" || request.source.type === "current-browser" ? "url" : "html",
       title: "网页画板",
-      conversion: request.source.type === "html-session",
+      split, conversion: request.source.type === "html-session",
       abort: new AbortController(),
       timer: setTimeout(() => this.cancel(ownerId, id), TTL).unref()
     }
@@ -314,7 +331,8 @@ export class CanvasDomImporter {
           source: source.type,
           url: source.type === "url" ? source.url : undefined,
           documentGeneration: source.type === "current-browser" ? source.documentGeneration : undefined,
-          workspacePath: job.workspace
+          workspacePath: job.workspace,
+          includeInteractionRecording: Boolean(job.split && job.split.mode !== "auto" && source.type === "current-browser")
         },
         deadline,
         (_stage, message) => progress(publicCaptureMessage(message)),
@@ -346,6 +364,7 @@ export class CanvasDomImporter {
           message: publicCaptureMessage(item.message)
         })
       )
+      if (job.split) job.pageUrl = page.snapshot.url
       job.title = publicCaptureMessage(page.snapshot.title) || capturePublicUrl(page.snapshot.url)
       page.dispose()
       page = undefined
@@ -374,6 +393,55 @@ export class CanvasDomImporter {
     signal: AbortSignal,
     progress: Progress
   ): Promise<CanvasDomImportStage> {
+    if (job.split) {
+      progress("识别页面区块和交互状态")
+      const captured = await captureOfflineDom({ ...input, directory: job.directory!, title: job.title,
+        split: job.split, maxEntryBytes: DESIGN_CONVERSION_HTML_MAX_BYTES }, signal)
+      if (!job.conversion) job.title = captured.snapshot.title
+      const { boards, limited } = planDomBoards(captured.snapshot, job.split, id, job.pageUrl)
+      job.pageUrl = undefined
+      const diagnostics = [...warnings, ...captured.diagnostics].map(item => ({
+        ...item, message: publicCaptureMessage(item.message)
+      }))
+      if (limited && !captured.snapshot.splitLimited) diagnostics.unshift({
+        code: "split_limit", severity: "warning", message: "单页最多展示 48 个画板，请缩小拆稿范围后分次采集"
+      })
+      if (captured.snapshot.splitSkippedHints && job.split.menu && !boards.some(board => board.choice.kind === "menu"))
+        diagnostics.unshift({ code: "split_tooltips", severity: "info",
+          message: "已过滤悬停提示，未发现可拆分的下拉菜单。动态菜单请先录制一次展开操作。" })
+      job.candidates = { boards, assets: captured.assets, diagnostics }
+      progress("生成 " + boards.length + " 个画板的预览")
+      const render = (items: DomBoard[], assets: Record<string, DomAsset>) => runDomCompiler({
+        type: "compile", snapshot: items[0].snapshot, boards: items, assets, thumbnails: true
+      }, signal, this.options.compiler)
+      const thumbnails = new Map<DomBoard, Uint8Array | undefined>()
+      let first: Awaited<ReturnType<typeof render>> | undefined
+      let count = 0
+      for await (const batch of compileDomBatches(boards, captured.assets, render, signal, true)) {
+        if (!batch.result) {
+          batch.boards[0].choice.initiallySelected = false
+          diagnostics.unshift({ code: "split_oversized_board", severity: "warning",
+            message: "单张画板超出容量，已取消勾选「" + batch.boards[0].choice.name + "」。" })
+          continue
+        }
+        if (!first) first = batch.result
+        count++
+        for (const [i, board] of batch.boards.entries()) thumbnails.set(board, batch.result.thumbnails?.[i])
+        if (thumbnails.size < boards.length) progress("已生成 " + thumbnails.size + " / " + boards.length + " 个画板预览")
+      }
+      if (!first) throw new Error("画板超出文档容量，请缩小采集范围后重试。")
+      if (count > 1) diagnostics.unshift({ code: "split_preview_limit", severity: "info",
+        message: "本页全部导入预计分为 " + count + " 份画布，实际数量以勾选结果为准。" })
+      const { preview, previewKind, ...compiled } = first
+      delete compiled.thumbnails
+      compiled.diagnostics = [...diagnostics, ...compiled.diagnostics].slice(0, 150)
+        .map(item => ({ ...item, message: publicCaptureMessage(item.message) }))
+      job.ready = { compiled, preview }
+      return { status: "ready", jobId: id, title: job.title, width: captured.snapshot.bounds.width,
+        height: captured.snapshot.bounds.height, diagnostics: compiled.diagnostics, preview: preview ?? new Uint8Array(),
+        previewKind, summary: compiled.summary,
+        boards: boards.map(board => ({ ...board.choice, preview: thumbnails.get(board) })) }
+    }
     progress("提取离线页面图层")
     const { captured, compiled, preview, previewKind } = await this.compileOffline(input, job.directory!,
       job.title, job.conversion === true, signal, () => progress("编译可编辑画板"))
@@ -413,11 +481,76 @@ export class CanvasDomImporter {
     return { captured, compiled, preview, previewKind }
   }
 
+  private async selectedBoards(owner: number, job: Job, request: CanvasDomImportCommit) {
+    const picks = request.selections
+    if (!job.split || !Array.isArray(picks) || !picks.length || picks.length > splitPageLimit ||
+        new Set(picks.map(pick => pick.jobId)).size !== picks.length || picks[0].jobId !== request.jobId)
+      throw new Error("拆稿选择无效，请重新选择画板")
+    const boards: DomBoard[] = []
+    const alternatives = new Map<string, DomBoard[]>()
+    const assets: Record<string, DomAsset> = Object.create(null)
+    const diagnostics: CanvasDiagnostic[] = []
+    const signals: AbortSignal[] = []
+    for (const pick of picks) {
+      const page = this.get(owner, pick.jobId)
+      if (!page.candidates || page.pending || page.receipt || (page !== job && (page.committing || page.conversion ||
+          job.conversion || page.workspace !== job.workspace || page.source !== job.source)))
+        throw new Error("拆稿页面不可用，请重新采集")
+      const { boards: choices } = page.candidates
+      if (!Array.isArray(pick.ids) || !pick.ids.length || pick.ids.length > choices.length ||
+          new Set(pick.ids).size !== pick.ids.length) throw new Error("拆稿选择无效")
+      const items = choices.filter(board => pick.ids.includes(board.choice.id))
+      if (items.length !== pick.ids.length) throw new Error("选择的画板不存在")
+      boards.push(...items)
+      if (picks.length > 1) for (const board of choices) {
+        const matches = alternatives.get(board.choice.signature) ?? []
+        matches.push(board)
+        alternatives.set(board.choice.signature, matches)
+      }
+      signals.push(page.abort.signal)
+      Object.assign(assets, page.candidates.assets)
+      diagnostics.push(...page.candidates.diagnostics.filter(item => item.code !== "split_preview_limit"))
+    }
+    const order = Object.keys(splitLabels)
+    boards.sort((a, b) => order.indexOf(a.choice.kind) - order.indexOf(b.choice.kind))
+    // Identical menus on two pages share one preview. Preserve both trigger locations
+    // without mutating the staged boards, since a failed commit can be retried.
+    const linked = boards.map(board => {
+      const aliases = alternatives.get(board.choice.signature)
+        ?.filter(other => other.scope !== board.scope)
+        .map(({ scope, triggers, pageKey }) => ({ scope, triggers, pageKey }))
+      return aliases?.length ? { ...board, aliases } : board
+    })
+    const signal = AbortSignal.any(signals)
+    if (job.ready && picks.length === 1 && job.ready.compiled.artboardIds?.length === job.candidates?.boards.length &&
+        boards.every((board, i) => board === job.candidates?.boards[i]) && boards.length === job.candidates?.boards.length)
+      return { batches: [async () => job.ready!], signal }
+
+    // Preflight every batch before writing any design. Spill large batches into
+    // the private import directory instead of retaining several scenes in the main process.
+    const batches: Batch[] = []
+    const render = (items: DomBoard[], selectedAssets: Record<string, DomAsset>) => runDomCompiler({
+      type: "compile", snapshot: items[0].snapshot, boards: items, assets: selectedAssets
+    }, signal, this.options.compiler)
+    for await (const { boards: items, result } of compileDomBatches(linked, assets, render, signal)) {
+      if (!result) throw new Error("无法生成所选画板")
+      const { preview, ...compiled } = result
+      compiled.diagnostics = [...diagnostics, ...compiled.diagnostics].slice(0, 150)
+        .map(item => ({ ...item, message: publicCaptureMessage(item.message) }))
+      if (items.length === linked.length) return { batches: [async () => ({ compiled, preview })], signal }
+      if (!job.directory) job.directory = await mkdtemp(join(await this.scratchRoot(), "job-"))
+      const file = join(job.directory, "part-" + batches.length)
+      await writeFile(file, serialize({ compiled, preview }), { mode: 0o600, flag: "wx", signal })
+      batches.push(async () => deserialize(await readFile(file, { signal })) as Ready)
+    }
+    return { batches, signal }
+  }
+
   async commit<T extends { status: string }>(
     owner: number,
     request: CanvasDomImportCommit,
     work: (
-      data: NonNullable<Job["ready"]> & Pick<Job, "source" | "workspace" | "title" | "designSystem" | "conversion" | "requirementOrigin" | "comparisonScene"> & { packageKind?: "html" | "zip" },
+      data: NonNullable<Job["ready"]> & Pick<Job, "source" | "workspace" | "title" | "designSystem" | "conversion" | "requirementOrigin" | "comparisonScene"> & { packageKind?: "html" | "zip"; batchIndex: number; batchCount: number },
       signal: AbortSignal
     ) => Promise<T>
   ): Promise<T> {
@@ -430,6 +563,7 @@ export class CanvasDomImporter {
       : job.defaultTitle ?? defaultDesignTitle(job.title, "网页画板")
     const fingerprint = JSON.stringify([
       request.commandId,
+      request.selections,
       request.mode,
       request.mode === "insert"
         ? [request.sessionId, request.attachmentId, request.expectedWorkspacePath ?? null]
@@ -444,16 +578,49 @@ export class CanvasDomImporter {
       return job.committing.promise as Promise<T>
     }
     if (!job.ready || job.pending) throw new Error("画布导入任务未就绪")
-    const data = { ...job.ready, source: job.source, workspace: job.workspace, title,
-      designSystem: job.designSystem, conversion: job.conversion, requirementOrigin: job.requirementOrigin,
-      comparisonScene: job.comparisonScene, packageKind: job.prepared?.sourceKind }
-    const pending = Promise.resolve().then(() => work(data, job.abort.signal))
+    const ready = job.ready
+    if (job.partial && job.partial.fingerprint !== fingerprint)
+      throw new Error("已有部分画布保存成功，请保持原选择继续导入剩余画板。")
+    const pending = Promise.resolve().then(async () => {
+      try {
+        const { signal, batches } = job.partial ?? (job.split || request.selections
+          ? await this.selectedBoards(owner, job, request)
+          : { batches: [async () => ready], signal: job.abort.signal })
+        const results = (job.partial?.results ?? []) as T[]
+        for (let i = results.length; i < batches.length; i++) {
+          signal.throwIfAborted()
+          const selected = await batches[i]()
+          signal.throwIfAborted()
+          const suffix = batches.length > 1 ? "（" + (i + 1) + "/" + batches.length + "）" : ""
+          const batchTitle = Array.from(title).slice(0, DESIGN_TITLE_LIMIT - suffix.length).join("") + suffix
+          const result = await work({ ...selected, source: job.source, workspace: job.workspace, title: batchTitle,
+            designSystem: job.designSystem, conversion: job.conversion, requirementOrigin: job.requirementOrigin,
+            comparisonScene: job.comparisonScene, packageKind: job.prepared?.sourceKind,
+            batchIndex: i, batchCount: batches.length }, signal)
+          if (result.status !== "created" && result.status !== "inserted") return result
+          results.push(result)
+          if (results.length < batches.length) job.partial = { fingerprint, results, batches, signal }
+        }
+        job.partial = undefined
+        const additionalSessions = results.slice(1).flatMap(item => "session" in item ? [item.session] : [])
+        return additionalSessions.length ? { ...results[0], additionalSessions } : results[0]
+      } catch (error) {
+        if (job.partial && !job.partial.signal.aborted)
+          throw new Error("已保存 " + job.partial.results.length + " 份画布，请保持原选择重试，将从下一份继续。 " +
+            publicCaptureMessage(error instanceof Error ? error.message : String(error)))
+        throw error
+      } finally {
+        if (!job.partial) await this.removeScratch(job)
+      }
+    })
     job.committing = { fingerprint, promise: pending }
     try {
       const result = await pending
       if (result.status === "created" || result.status === "inserted") {
         job.receipt = { fingerprint, result }
         job.ready = undefined
+        job.candidates = undefined
+        for (const page of request.selections?.slice(1) ?? []) this.cancel(owner, page.jobId)
       }
       return result
     } finally {
@@ -462,7 +629,7 @@ export class CanvasDomImporter {
   }
 
   private evictReceipts() {
-    if (this.jobs.size < 8) return
+    if (this.jobs.size < splitPageLimit) return
     for (const [id, job] of this.jobs) {
       if (!job.receipt || job.committing) continue
       this.forget(id, job)

@@ -4,6 +4,7 @@ import { join } from "node:path"
 import type { BrowserWindow } from "electron"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { CanvasDomImporter } from "./dom-import"
+import { defaultSplitOptions } from "../../../../shared/design-canvas-split"
 import { captureHtmlRequirementBaseline } from "../requirement-baseline"
 import { writeZipFromDirectoryStreaming } from "../streaming-zip"
 import { createDesignState, type DesignSessionSnapshot } from "../../../../shared/managed-design-session"
@@ -186,6 +187,94 @@ describe("staged DOM import lifecycle", () => {
     )
     expect(await readdir(join(runtime.root, "canvas-dom-import"))).toEqual([])
     expect(() => importer.render(1, "zip", "index.html", () => undefined)).toThrow("已过期")
+  })
+
+  it("scrubs recorded state contents and drops unrelated templates during split replay", async () => {
+    const { cleanCanvasReplayHtml } = await vi.importActual<typeof import("./dom-capture")>("./dom-capture")
+    const source = '<template data-design-interaction="click"><template data-state="after"><div onclick="run()">' +
+      '<input type="password" value="secret"><script>alert(1)</script><span>弹窗内容</span></div></template></template>' +
+      '<template><div>不相关</div></template>'
+    expect(cleanCanvasReplayHtml(source, vi.fn(), vi.fn())).not.toContain("弹窗内容")
+    const cleaned = cleanCanvasReplayHtml(source, vi.fn(), vi.fn(), true)
+    expect(cleaned).toContain("弹窗内容")
+    expect(cleaned).not.toMatch(/不相关|secret|<script|onclick|run\(\)/)
+  })
+
+  it("requires the staged selection, rejects unknown IDs and scopes retries to the same boards", async () => {
+    const id = "ds_split"
+    const snapshot: DesignSessionSnapshot = {
+      id, workspacePath: runtime.root, seq: 1, lastSeenSeq: 1, activeRunId: null,
+      meta: { id, title: "测试网页", createdAt: 1, updatedAt: 1 },
+      state: { ...createDesignState(), html: "<h1>页面标题</h1>", artifactRevision: 1 }
+    }
+    runtime.capture.mockResolvedValueOnce({
+      snapshot: { title: "测试网页", bounds, children: [{ kind: "text", name: "title", text: "页面标题", style: {}, bounds }] },
+      assets: {}, diagnostics: []
+    })
+    const staged = await importer.stage(owner(1), { requestId: id, split: defaultSplitOptions, source: {
+      type: "html-session", sessionId: id, variationId: null, expectedArtifactRevision: 1
+    } }, runtime.root, () => {}, snapshot)
+    expect(staged).toMatchObject({ status: "ready", boards: [{ id: "b0", kind: "page" }] })
+    const work = vi.fn().mockResolvedValue({ status: "created" })
+    const request = { jobId: id, commandId: id, mode: "new" as const }
+    const pick = (...ids: string[]) => ({ ...request, selections: [{ jobId: id, ids }] })
+    await expect(importer.commit(1, request, work)).rejects.toThrow("拆稿选择无效")
+    await expect(importer.commit(1, pick("missing"), work)).rejects.toThrow("不存在")
+    await expect(importer.commit(1, pick("b0", "b0"), work)).rejects.toThrow("拆稿选择无效")
+    await expect(importer.commit(2, pick("b0"), work)).rejects.toThrow("过期")
+    expect(work).not.toHaveBeenCalled()
+    await importer.commit(1, pick("b0"), work)
+    await importer.commit(1, pick("b0"), work)
+    await expect(importer.commit(1, pick("missing"), work)).rejects.toThrow("导入参数不同")
+    expect(work).toHaveBeenCalledOnce()
+  })
+
+  it("preflights all selected batches, resumes partial saves and replays without duplicates", async () => {
+    const id = "ds_workflow"
+    const session: DesignSessionSnapshot = {
+      id, workspacePath: runtime.root, seq: 1, lastSeenSeq: 1, activeRunId: null,
+      meta: { id, title: "工作流", createdAt: 1, updatedAt: 1 },
+      state: { ...createDesignState(), html: "<h1>工作流</h1>", artifactRevision: 1 }
+    }
+    const page = { kind: "text", name: "title", text: "工作流", style: {}, bounds }
+    runtime.capture.mockResolvedValueOnce({
+      snapshot: { title: "工作流", bounds, children: [page], alternates: [
+        { kind: "state", name: "展开", bounds, children: [{ ...page, text: "菜单展开" }] }
+      ] }, assets: {}, diagnostics: []
+    })
+    const tooLarge = new Error("Scene JSON exceeds the PoC size limit")
+    const rendered = (n: number) => ({
+      artboardId: "b" + n, artboardIds: ["b" + n], diagnostics: [], scene: {},
+      thumbnails: [Uint8Array.of(n + 1)]
+    })
+    runtime.compile.mockRejectedValueOnce(tooLarge)
+      .mockResolvedValueOnce(rendered(0)).mockResolvedValueOnce(rendered(1))
+    const stage = await importer.stage(owner(1), { requestId: id, split: defaultSplitOptions, source: {
+      type: "html-session", sessionId: id, variationId: null, expectedArtifactRevision: 1
+    } }, runtime.root, () => {}, session)
+    expect(stage).toMatchObject({ status: "ready", boards: [
+      { id: "b0", preview: Uint8Array.of(1) },
+      { id: "b1", preview: Uint8Array.of(2) }
+    ] })
+    const work = vi.fn().mockResolvedValueOnce({ status: "created", session: { id: "first" } })
+      .mockRejectedValueOnce(new Error("disk busy"))
+      .mockResolvedValueOnce({ status: "created", session: { id: "second" } })
+    const submit = (...ids: string[]) => importer.commit(1, {
+      jobId: id, commandId: id, mode: "new", selections: [{ jobId: id, ids }]
+    }, work)
+    runtime.compile.mockRejectedValueOnce(tooLarge).mockResolvedValueOnce(rendered(0)).mockRejectedValueOnce(tooLarge)
+    await expect(submit("b0", "b1")).rejects.toThrow("单张画板")
+    expect(work).not.toHaveBeenCalled()
+    expect(await readdir(join(runtime.root, "canvas-dom-import"))).toEqual([])
+    runtime.compile.mockRejectedValueOnce(tooLarge).mockResolvedValueOnce(rendered(0)).mockResolvedValueOnce(rendered(1))
+    await expect(submit("b0", "b1")).rejects.toThrow("已保存 1 份")
+    await expect(submit("b1")).rejects.toThrow("保持原选择")
+    const done = { status: "created", session: { id: "first" }, additionalSessions: [{ id: "second" }] }
+    await expect(submit("b0", "b1")).resolves.toEqual(done)
+    await expect(submit("b0", "b1")).resolves.toEqual(done)
+    expect(work.mock.calls.map(([part]) => part.compiled.artboardIds)).toEqual([["b0"], ["b1"], ["b1"]])
+    expect(work.mock.calls.map(([part]) => part.title)).toEqual(["工作流（1/2）", "工作流（2/2）", "工作流（2/2）"])
+    expect(await readdir(join(runtime.root, "canvas-dom-import"))).toEqual([])
   })
 
   it("expires an abandoned preview", async () => {
