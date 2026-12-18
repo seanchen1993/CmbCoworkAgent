@@ -7,6 +7,7 @@ import { getDb, getThreadCore, getThreadRowLifetime } from "../db"
 import {
   applyPinChange,
   readLastChat,
+  readRecentChats,
   readPins,
   saveLastChat,
   savePinChange,
@@ -176,31 +177,38 @@ export function registerChatSidebar(
     return result
   }
 
-  ipc.handle("threads:sidebar-preferences", (event, includeLastChat?: boolean) => {
-    assertSender(event)
-    subscribe(event.sender)
-    try {
-      const prefs = preferences(event)
-      if (includeLastChat === true && !prefs.temporary) {
-        const { scope } = checkSession(prefs.session)
-        if (scope) {
-          const lastChat = readLastChat(getDb(), scope)
-          if (lastChat && validIdentity(lastChat)) return { ...prefs, lastChat }
+  ipc.handle(
+    "threads:sidebar-preferences",
+    (event, includeLastChat?: boolean, includeRecent?: boolean) => {
+      assertSender(event)
+      subscribe(event.sender)
+      try {
+        const prefs = preferences(event)
+        if (includeRecent === true && !prefs.temporary) {
+          const { scope } = checkSession(prefs.session)
+          if (scope) prefs.recent = readRecentChats(getDb(), scope).filter(validIdentity)
         }
+        if (includeLastChat === true && !prefs.temporary) {
+          const { scope } = checkSession(prefs.session)
+          if (scope) {
+            const lastChat = readLastChat(getDb(), scope)
+            if (lastChat && validIdentity(lastChat)) return { ...prefs, lastChat }
+          }
+        }
+        return prefs
+      } catch {
+        // Keep the ordinary reader available only with a verified session.
+        return {
+          session: account().session,
+          temporary: false,
+          unavailable: true,
+          revision: -1,
+          sort: "created",
+          pins: []
+        } satisfies SidebarPreferences
       }
-      return prefs
-    } catch {
-      // Keep the ordinary reader available only with a verified session.
-      return {
-        session: account().session,
-        temporary: false,
-        unavailable: true,
-        revision: -1,
-        sort: "created",
-        pins: []
-      } satisfies SidebarPreferences
     }
-  })
+  )
   // A sidebar click already confirms one ID in the worker. Retain just that
   // identity, never the metadata or history, and invalidate it on a route change.
   let confirmed:
@@ -218,14 +226,18 @@ export function registerChatSidebar(
   let selection = 0
   ipc.handle(
     "threads:sidebar-remember",
-    async (event, target: SidebarIdentity, session: string) => {
+    async (event, target: SidebarIdentity, session: string, automatic?: boolean) => {
       assertSender(event)
       const { scope } = checkSession(session)
       if (!scope) return
       if (!validIdentity(target)) throw new Error("会话身份无效")
       // Even returning to the already saved chat supersedes a pending lookup.
       const request = ++selection
-      if (sameChat(readLastChat(getDb(), scope), target)) return
+      if (
+        sameChat(readLastChat(getDb(), scope), target) &&
+        (automatic === true || sameChat(readRecentChats(getDb(), scope)[0], target))
+      )
+        return
       const lifetime = getThreadRowLifetime(target.id)
       if (lifetime === null) throw new Error("会话已删除")
       if (
@@ -234,7 +246,7 @@ export function registerChatSidebar(
         confirmed.lifetime === lifetime &&
         sameChat(confirmed.identity, target)
       ) {
-        saveLastChat(getDb(), scope, target)
+        saveLastChat(getDb(), scope, target, automatic !== true)
         return
       }
       // Search and other entry points may not have a preceding sidebar click.
@@ -254,7 +266,7 @@ export function registerChatSidebar(
           if (changed) continue
           const row = page.threads[0]
           if (!row || !sameChat(sidebarIdentity(row), target)) break
-          saveLastChat(getDb(), scope, target)
+          saveLastChat(getDb(), scope, target, automatic !== true)
           return
         }
         throw new Error("会话已变化，无法保存上次位置")
