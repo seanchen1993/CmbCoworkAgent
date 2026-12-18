@@ -1306,8 +1306,8 @@ interface CustomAPI {
     searchTargetWindow: (request: ThreadSearchOpenRequest) => Promise<ThreadSearchWindow>
     list: () => Promise<Thread[]>
     onSidebarInvalidated: (callback: () => void) => () => void
-    sidebarPreferences: (includeLastChat?: boolean) => Promise<SidebarPreferences>
-    rememberSidebarChat: (target: SidebarIdentity, session: string) => Promise<void>
+    sidebarPreferences: (includeLastChat?: boolean, includeRecent?: boolean) => Promise<SidebarPreferences>
+    rememberSidebarChat: (target: SidebarIdentity, session: string, automatic?: boolean) => Promise<void>
     sidebarChange: (request: SidebarWrite) => Promise<SidebarPreferences>
     sidebarPage: (request: SidebarQuery, session: string) => Promise<ThreadSummaryPage>
     sidebarEnabled: boolean

@@ -1,4 +1,6 @@
 import { useSidebarPosition } from "./use-sidebar-position"
+import { collapseSection, useCollapsedSections } from "./sidebar-sections"
+import { SectionHeading } from "./SectionHeading"
 import { useWorkspacePins } from "./use-workspace-pins"
 import { useWorkspaceOrder } from "./use-workspace-order"
 import { useWorkspaceMoves, type WorkspaceControls } from "./use-workspace-moves"
@@ -279,6 +281,7 @@ function ThreadStatusIcon({
 }
 
 interface RowControls {
+  locateWorkspace?: () => void
   preferences: SidebarPreferences
   disabled: boolean
   index: number
@@ -351,6 +354,16 @@ function ThreadListItemImpl({
   // Radix moves focus into a portal. Keep its trigger measurable after the row loses hover.
   const [moreOpen, setMoreOpen] = useState(false)
   const pinned = controls && controls.index >= 0
+  const shortcut = controls?.locateWorkspace
+  const locating = useRef(false)
+  // The portalled menu restores its trigger on close. Wait for that boundary
+  // before revealing the canonical row so it owns both focus and scroll.
+  const afterShortcutMenu = (event: Event) => {
+    if (!locating.current) return
+    locating.current = false
+    event.preventDefault()
+    shortcut?.()
+  }
   const pinLabel = pinned ? "取消置顶会话" : "置顶会话"
   const changePin = (action: "pin" | "unpin" | "up" | "down") =>
     controls?.change({ action, target: sidebarIdentity(thread) })
@@ -401,6 +414,16 @@ function ThreadListItemImpl({
   function actions(dropdown: boolean) {
     const Item = dropdown ? DropdownMenuItem : ContextMenuItem
     const Separator = dropdown ? DropdownMenuSeparator : ContextMenuSeparator
+    if (shortcut) return (
+      <>
+        <Item onSelect={() => { locating.current = true }}>
+          <FolderOpen className="mr-2 size-4" />定位到工作区
+        </Item>
+        <Item disabled={controls.disabled} onSelect={togglePin}>
+          <Pin className="mr-2 size-4" />{pinLabel}
+        </Item>
+      </>
+    )
     return (
       <>
         {controls && <>
@@ -466,7 +489,8 @@ function ThreadListItemImpl({
   const trigger = (
       <ContextMenuTrigger asChild>
         <div
-          data-sidebar-thread-id={thread.thread_id}
+          data-sidebar-thread-id={shortcut ? undefined : thread.thread_id}
+          data-sidebar-recent-id={shortcut ? thread.thread_id : undefined}
           tabIndex={controls ? 0 : undefined}
           title={controls ? undefined : detail}
           aria-label={detail}
@@ -479,7 +503,8 @@ function ThreadListItemImpl({
           }}
           aria-current={isSelected ? "true" : undefined}
           className={cn(
-            "group relative flex cursor-pointer items-center gap-2 overflow-hidden rounded-md px-3 py-2 transition-colors",
+            "group relative flex cursor-pointer items-center gap-2 overflow-hidden rounded-md px-3 transition-colors",
+            controls ? "py-1.5" : "py-2",
             isSelected
               ? "bg-sidebar-accent text-sidebar-accent-foreground"
               : "hover:bg-sidebar-hover"
@@ -611,10 +636,11 @@ function ThreadListItemImpl({
             isUnread &&
             !isRunning && <span className="size-2 rounded-full bg-status-info shrink-0" />
           )}
-          <span className="relative ml-auto flex h-6 shrink-0 items-center justify-end overflow-hidden">
-            <span className={cn("text-[10px] text-muted-foreground", moreOpen && "hidden",
+          <span className={cn("relative ml-auto flex h-6 shrink-0 items-center justify-end overflow-hidden",
+            shortcut && "max-w-[40%]")}>
+            <span className={cn("truncate text-[11px] text-muted-foreground", moreOpen && "hidden",
               (controls || !readOnly) && "group-hover:hidden group-focus-within:hidden")}>
-              {formatCompactTime(displayTime)}
+              {shortcut ? controls.origin : formatCompactTime(displayTime)}
             </span>
             {controls ? (
               <span
@@ -638,7 +664,8 @@ function ThreadListItemImpl({
                       <Ellipsis className="size-4" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" onClick={e => e.stopPropagation()}>
+                  <DropdownMenuContent align="end" onClick={e => e.stopPropagation()}
+                    onCloseAutoFocus={shortcut ? afterShortcutMenu : undefined}>
                     {actions(true)}
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -690,7 +717,9 @@ function ThreadListItemImpl({
           )}
         </Tooltip>
       ) : trigger}
-      <ContextMenuContent>{actions(false)}</ContextMenuContent>
+      <ContextMenuContent onCloseAutoFocus={shortcut ? afterShortcutMenu : undefined}>
+        {actions(false)}
+      </ContextMenuContent>
     </ContextMenu>
   )
 }
@@ -723,6 +752,7 @@ function areThreadListItemPropsEqual(
     prev.controls?.index !== next.controls?.index ||
     prev.controls?.disabled !== next.controls?.disabled ||
     prev.controls?.origin !== next.controls?.origin ||
+    Boolean(prev.controls?.locateWorkspace) !== Boolean(next.controls?.locateWorkspace) ||
     prev.readOnly !== next.readOnly ||
     prev.isManagedRunning !== next.isManagedRunning ||
     Boolean(prev.onForkFromCheckpoint) !== Boolean(next.onForkFromCheckpoint) ||
@@ -975,14 +1005,15 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
                 )
               )}
               <span data-workspace-ignore-drop className={cn(
-                "relative flex h-6 w-4 shrink-0 items-center justify-end overflow-hidden transition-[width] duration-150",
+                "relative flex h-6 shrink-0 items-center justify-end overflow-hidden transition-[width] duration-150",
+                controls ? "w-0" : "w-4",
                 controls
                   ? "group-hover:w-6 group-focus-within:w-6 @min-[300px]:group-hover:w-28 @min-[300px]:group-focus-within:w-28"
                   : "group-hover:w-28 group-focus-within:w-28"
               )}>
-                <span className="absolute right-1 text-[10px] tabular-nums text-muted-foreground transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
+                {!controls && <span className="absolute right-1 text-[10px] tabular-nums text-muted-foreground transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
                   {threadCount}
-                </span>
+                </span>}
                 <span className={cn(
                   "pointer-events-none absolute right-0 flex items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
                   controls && "@max-[300px]:[&>button:not([data-workspace-create])]:hidden"
@@ -1216,13 +1247,17 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     sidebarMode ?? (showHarnessBoardView || mainView === "harness" ? "project" : "chat")
   const sidebarModeEnabled = Boolean(window.api.threads.sidebarEnabled)
   const enabled = sidebarModeEnabled && activeSidebarTab === "chat" && !hidden
-  const { directory, view } = useChatSidebar(enabled, currentThreadId)
+  const { directory, view, recent } = useChatSidebar(enabled, currentThreadId)
   const prefs = enabled && view.ready ? view.preferences : undefined
   const threads = sidebarModeEnabled ? (prefs ? view.rows : EMPTY_SIDEBAR) : publicThreads
   const threadDirectoryHasMore = sidebarModeEnabled ? Boolean(prefs && view.hasMore) : publicMore
   const threadDirectoryLoadingMore = sidebarModeEnabled ? view.loading : publicLoading
   const loadMoreThreads = sidebarModeEnabled ? directory.loadMore : loadPublic
-  const [pinsCollapsed, setPinsCollapsed] = useState(false)
+  const sections = useCollapsedSections()
+  const pinsCollapsed = sections.has("pins")
+  const workspacesCollapsed = Boolean(prefs && sections.has("workspaces"))
+  const recentCollapsed = sections.has("recent")
+  const openedShortcut = useRef<string | null>(null)
   const [pinLimit, setPinLimit] = useState(5)
   const [locate, setLocate] = useState<string | null>(null)
   const [revealed, setRevealed] = useState<string | null>(null)
@@ -1419,6 +1454,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     () => new Map(botProfiles.map((bot) => [bot.id, bot])),
     [botProfiles]
   )
+  // Live state paths only drive the legacy grouping. Stream ticks do not change directory paths.
+  const legacySummaries = prefs ? undefined : threadStateSummaries
   const threadProjects = useMemo<ThreadProject[]>(() => {
     const projectMap = new Map<string, ThreadProject>()
     let sortIndex = 0
@@ -1432,7 +1469,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         continue
       const path = getThreadWorkspacePath(
         thread,
-        prefs ? undefined : threadStateSummaries[thread.thread_id]?.workspacePath
+        legacySummaries?.[thread.thread_id]?.workspacePath
       )
       const key = path || NO_WORKSPACE_PROJECT_KEY
       const existing = projectMap.get(key)
@@ -1485,7 +1522,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
     })
     return sortPinnedFirst(projects, project => project.isPinned)
-  }, [prefs, pinnedIds, pinnedProjectKeys, projectNameOverrides, threadStateSummaries, threads, botProfilesById, botProfiles])
+  }, [prefs, pinnedIds, pinnedProjectKeys, projectNameOverrides, legacySummaries, threads, botProfilesById, botProfiles])
 
   const currentThread = useMemo(() => {
     if (!currentThreadId) return null
@@ -1561,7 +1598,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     order,
     groups: orderedProjects,
     prefix,
-    enabled: Boolean(prefs && !blocked),
+    enabled: Boolean(prefs && !blocked && !workspacesCollapsed),
     pauseCapture,
     extend: setVisibleProjectCount
   })
@@ -1584,22 +1621,41 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       setEntryGuideKey((key) => key === undefined ? firstConfigurableKey ?? null : key)
     }
   }, [chatGuideActive, workspaceProjectsReady, firstConfigurableKey, sidebarModeEnabled, prefs, order.pending])
-  const visibleRows = useMemo(() => [
-    ...pinnedRows,
-    ...visibleProjectWindow.items.flatMap(project => {
+  const recentRows = useMemo(() => {
+    if (recentCollapsed || !recent.length || !prefs) return []
+    const wanted = new Map(recent.map(item => [item.id, item]))
+    const found = new Map<string, { thread: Thread; project: ThreadProject; origin: string }>()
+    for (const project of threadProjects) {
+      for (const thread of project.ordinary) {
+        const identity = wanted.get(thread.thread_id)
+        if (identity && matchesPin(thread, identity)) {
+          found.set(identity.id, { thread, project, origin: pinnedWorkspaceLabel(project, threadProjects) })
+        }
+      }
+      if (found.size === wanted.size) break
+    }
+    return recent.flatMap(({ id }) => found.get(id) ?? [])
+  }, [recentCollapsed, recent, prefs, threadProjects])
+  const visibleRows = useMemo(() => {
+    const ordinary = workspacesCollapsed ? [] : visibleProjectWindow.items.flatMap(project => {
       if (collapsedProjectKeys.has(project.key)) return []
       const selected = project.ordinary.findIndex(row => row.thread_id === currentThreadId)
       return selectBoundedSidebarWindow(project.ordinary,
         visibleThreadCounts[project.key] ?? DEFAULT_VISIBLE_THREADS, selected, extraIndices(project)).items
     })
-  ], [visibleProjectWindow, collapsedProjectKeys, currentThreadId, visibleThreadCounts, pinnedRows, extraIndices])
+    const rows = [...pinnedRows, ...ordinary]
+    for (const { thread } of recentRows) if (!rows.includes(thread)) rows.push(thread)
+    return rows
+  }, [visibleProjectWindow, collapsedProjectKeys, currentThreadId, visibleThreadCounts, pinnedRows,
+    extraIndices, workspacesCollapsed, recentRows])
   const visibleBotThreadIds = useMemo(() => visibleRows.filter(isLocalWorkConversation)
     .map(row => row.thread_id), [visibleRows])
   useEffect(() => {
     if (enabled) directory.setVisible([
-      ...visibleRows.map(row => row.thread_id), ...(currentThreadId ? [currentThreadId] : [])
+      ...visibleRows.map(row => row.thread_id), ...(currentThreadId ? [currentThreadId] : []),
+      ...recent.map(row => row.id)
     ])
-  }, [directory, enabled, visibleRows, currentThreadId])
+  }, [directory, enabled, visibleRows, currentThreadId, recent])
   const botThreadOwners = useThreadBotOwners(visibleBotThreadIds)
 
   // Track running rows above the two sections so a move cannot drop a completion.
@@ -1701,7 +1757,11 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       return undefined
     }
     if (pinnedIds.has(searchAnchor.threadId) && pinsCollapsed) {
-      setPinsCollapsed(false)
+      collapseSection("pins", false)
+      return undefined
+    }
+    if (!pinnedIds.has(searchAnchor.threadId) && workspacesCollapsed && currentThread) {
+      collapseSection("workspaces", false)
       return undefined
     }
     if (!pinnedIds.has(searchAnchor.threadId) && currentProjectKey && collapsedProjectKeys.has(currentProjectKey)) {
@@ -1720,7 +1780,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     return undefined
   }, [
     activeSidebarTab, activeChatSidebar, collapsedProjectKeys, currentProjectKey, currentThreadId,
-    expandProject, searchAnchor, visibleProjectWindow, pinnedIds, pinsCollapsed
+    expandProject, searchAnchor, visibleProjectWindow, pinnedIds, pinsCollapsed, workspacesCollapsed, currentThread
   ])
 
   const allProjectsCollapsed = useMemo(
@@ -2100,7 +2160,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         setEditingThreadId(null)
         setLocate(null)
         setRevealed(null)
-        setPinsCollapsed(false)
+        openedShortcut.current = null
         setPinLimit(5)
       }
     })
@@ -2110,7 +2170,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     }
   }, [enabled])
 
-  async function openRow(row: Thread) {
+  async function openRow(row: Thread, shortcut: boolean) {
     const id = row.thread_id
     const request = ++selectRequest.current
     try {
@@ -2124,6 +2184,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           throw new Error("会话已变化，请刷新后重试")
         }
       }
+      openedShortcut.current = shortcut && currentThreadIdRef.current !== id ? id : null
       await selectThread(id)
       markRead(id)
     } catch (error) {
@@ -2142,7 +2203,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       } else {
         const id = change.target.id
         if (change.action !== "unpin") {
-          setPinsCollapsed(false)
+          collapseSection("pins", false)
           const index = next.pins.findIndex(item => item.id === id)
           setPinLimit(limit => Math.max(limit, index + 1))
         }
@@ -2164,13 +2225,17 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   useLayoutEffect(() => {
     if (!prefs || !currentThread || lastSelected.current === currentThreadId || !activeChatSidebar) return
     lastSelected.current = currentThreadId
+    const shortcut = openedShortcut.current === currentThreadId
+    openedShortcut.current = null
+    // A passive restore or shortcut must respect the user's section choices.
+    if (shortcut || (pinnedIds.has(currentThread.thread_id) ? pinsCollapsed : workspacesCollapsed)) return
     setLocate(currentThreadId)
-  }, [activeChatSidebar, currentThreadId, currentThread, prefs])
+  }, [activeChatSidebar, currentThreadId, currentThread, prefs, pinnedIds, pinsCollapsed, workspacesCollapsed])
 
   useLayoutEffect(() => {
     if (!locate || !prefs) return
     if (pinnedIds.has(locate)) {
-      setPinsCollapsed(false)
+      collapseSection("pins", false)
       setPinLimit(limit => Math.max(limit, pinnedRows.findIndex(row => row.thread_id === locate) + 1))
     } else {
       const index = threadProjects.findIndex(group => group.ordinary.some(row => row.thread_id === locate))
@@ -2180,6 +2245,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       }
       const group = threadProjects[index]
       if (order.pending && !orderedProjects.includes(group)) return
+      collapseSection("workspaces", false)
       expandProject(group.key)
     }
     const frame = requestAnimationFrame(() => {
@@ -2202,14 +2268,19 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       pin.incarnation.token === entry.incarnation.token &&
       pin.incarnation.legacyCreatedAt === entry.incarnation.legacyCreatedAt)).length ?? 0
 
-  function renderRow(thread: Thread, project: ThreadProject) {
+  function renderRow(thread: Thread, project: ThreadProject, recentOrigin?: string) {
+    const shortcut = recentOrigin !== undefined
     const guard = prefs ? sidebarGuard(thread, prefs.session) : undefined
     const controls = prefs ? {
       preferences: prefs,
       disabled: view.saving || view.preferenceError || Boolean(editingThreadId),
       index: prefs.pins.findIndex(pin => matchesPin(thread, pin)),
-      origin: pinnedIds.has(thread.thread_id) && thread.metadata?.targetKind !== "inbox"
-        ? pinnedWorkspaceLabel(project, threadProjects) : project.name,
+      locateWorkspace: shortcut ? () => {
+        focusAfterMove.current = thread.thread_id
+        setLocate(thread.thread_id)
+      } : undefined,
+      origin: recentOrigin ?? (pinnedIds.has(thread.thread_id) && thread.metadata?.targetKind !== "inbox"
+        ? pinnedWorkspaceLabel(project, threadProjects) : project.name),
       change: changeSidebar
     } : undefined
 
@@ -2230,7 +2301,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       <ThreadListItem
         controls={controls}
         readOnly={guard?.readOnly}
-        onProjectEdit={target => setProjectTarget({ ...target, guard })}
+        onProjectEdit={shortcut ? undefined : target => setProjectTarget({ ...target, guard })}
         botOwner={botThreadOwners.get(thread.thread_id)?.threadCreatedAt === new Date(thread.created_at).getTime()
           ? botThreadOwners.get(thread.thread_id) : undefined}
         key={guard ? JSON.stringify(guard) : thread.thread_id}
@@ -2246,11 +2317,12 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         scheduledTaskLoading={scheduledTaskLoading}
         isExporting={exportingThreadId === thread.thread_id}
         isForking={forkingThreadId === thread.thread_id}
-        isSelected={currentThreadId === thread.thread_id}
-        isEditing={editingThreadId === thread.thread_id}
+        isSelected={currentThreadId === thread.thread_id && (!shortcut || workspacesCollapsed ||
+          collapsedProjectKeys.has(project.key) || !visibleProjectWindow.items.includes(project))}
+        isEditing={!shortcut && editingThreadId === thread.thread_id}
         isUnread={unreadIds.has(thread.thread_id)}
         editingTitle={editingTitle}
-        onSelect={() => void openRow(thread)}
+        onSelect={() => void openRow(thread, shortcut)}
         onRunFinished={() => { if (!prefs) handleRunFinished(thread.thread_id) }}
         onDelete={() => setThreadToDelete({ ...thread, guard })}
         onExport={() => handleExportThread(thread, guard)}
@@ -2392,20 +2464,16 @@ export const ThreadSidebar = memo(function ThreadSidebar({
             <button className="mx-3 py-2 text-xs text-destructive" title={view.error}
               onClick={directory.reload}>会话列表更新失败，点击重试</button>
           )}
-          {prefs && prefs.pins.length > 0 && (
-            <section className="px-2 pb-2" aria-label="已置顶">
-              <Button variant="ghost" aria-expanded={!pinsCollapsed}
-                className="h-8 w-full justify-start px-2 text-xs text-muted-foreground"
-                onClick={() => setPinsCollapsed(value => !value)}>
-                {pinsCollapsed ? <ChevronRight className="size-3" /> : <ChevronDown className="size-3" />}
-                <Pin className="size-3" />已置顶 {prefs.pins.length}
-                {pinsCollapsed && pinnedRows.some(row => unreadIds.has(row.thread_id) ||
+          {prefs && (
+            <section aria-label="已置顶">
+              <SectionHeading section="pins"
+                pending={pinnedRows.some(row => unreadIds.has(row.thread_id) ||
                   threadStateSummaries[row.thread_id]?.hasPendingApproval ||
-                  threadStateSummaries[row.thread_id]?.hasPendingUserInput) &&
-                  <span className="size-2 rounded-full bg-status-info" aria-label="有待处理的会话" />}
-                {pinsCollapsed && pinnedIds.has(currentThreadId ?? "") && <span>当前会话</span>}
-              </Button>
-              {!pinsCollapsed && <>
+                  threadStateSummaries[row.thread_id]?.hasPendingUserInput)} />
+              {!pinsCollapsed && <div className="px-2">
+                {!prefs.pins.length && !view.preferenceError && (
+                  <p className="px-2 pb-1 text-xs text-muted-foreground">暂无置顶会话</p>
+                )}
                 {pinWindow.items.map(row => {
                   const project = threadProjects.find(group => group.threads.includes(row))
                   return project && renderRow(row, project)
@@ -2418,11 +2486,13 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 {pinWindow.hiddenCount > 0 &&
                   <Button variant="ghost" className="h-7 w-full text-xs"
                     onClick={() => setPinLimit(limit => limit + 5)}>还有 {pinWindow.hiddenCount} 条</Button>}
-              </>}
+              </div>}
             </section>
           )}
-          <div className="flex items-center gap-2 px-4 py-1.5 text-xs font-medium text-muted-foreground">
-            <span className="min-w-0 flex-1 truncate" title="已加载的工作区，会话数含置顶">工作区 {threadProjects.length}</span>
+          <SectionHeading section="workspaces" legacyCount={!prefs ? threadProjects.length : undefined}
+            pending={workspacesCollapsed && threadProjects.some(group => group.ordinary.some(row =>
+              unreadIds.has(row.thread_id) || threadStateSummaries[row.thread_id]?.hasPendingApproval ||
+              threadStateSummaries[row.thread_id]?.hasPendingUserInput))}>
             {prefs && (
               <DropdownMenu onOpenChange={open => {
                 if (open) toolbarSnapshot.current = moves.snapshot
@@ -2431,7 +2501,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                   <Button variant="ghost" className="h-6 gap-1 px-1 text-xs" aria-label="会话排序"
                     disabled={view.saving || view.preferenceError || Boolean(editingThreadId)}>
                     <ArrowDownWideNarrow className="size-3.5" />
-                    {prefs.sort === "created" ? "创建时间" : "最近更新"}
+                    <span className="sr-only">{prefs.sort === "created" ? "创建时间" : "最近更新"}</span>
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
@@ -2482,12 +2552,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               className="size-6 shrink-0 rounded-sm p-0"
               onClick={handleAddProject}
             />
-          </div>
-
-          {prefs?.temporary && <p className="px-4 pb-1 text-[11px] text-muted-foreground">
-            当前未识别账号，会话置顶和会话排序仅在本窗口生效。
-            {!workspaceError && "工作区顺序保存在本机。"}
-          </p>}
+          </SectionHeading>
           {prefs && workspaceError && (
             <p role="alert" className="px-4 pb-1 text-xs text-destructive">
               {workspaceError}
@@ -2504,9 +2569,9 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           )}
           {enabled && view.filling && <p className="px-4 text-xs text-muted-foreground">正在补齐会话…</p>}
           {/* Thread List */}
-          <div className="min-w-0">
+          {!workspacesCollapsed && <div className="min-w-0">
             <div
-              className="@container px-2 pb-2 space-y-1 overflow-hidden"
+              className="@container px-2 space-y-1 overflow-hidden"
               onPointerDownCapture={keepHeaderPrefix}
               onFocusCapture={keepHeaderPrefix}
             >
@@ -2575,7 +2640,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                     />
 
                     {!isCollapsed && (
-                      <div className="ml-4 space-y-1 border-l border-border/70 pl-2">
+                      <div className="ml-4 border-l border-border/70 pl-2">
                         {!project.ordinary.length && (
                           <button data-workspace-ignore-drop type="button" className="px-2 py-1 text-xs text-muted-foreground"
                             onClick={() => setLocate(project.threads[0].thread_id)}>已加载的会话均已置顶 ↗</button>
@@ -2656,7 +2721,24 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 <div className="px-3 py-8 text-center text-sm text-muted-foreground">暂无任务</div>
               )}
             </div>
-          </div>
+          </div>}
+          {prefs && (
+            <section aria-label="最近访问" data-workspace-ignore-drop>
+              <SectionHeading section="recent" />
+              {!recentCollapsed && <div className="px-2 pb-2">
+                {recentRows.map(({ thread, project, origin }) => renderRow(thread, project, origin))}
+                {!recentRows.length && (
+                  <p className="px-2 text-xs text-muted-foreground">
+                    {view.error || view.warning ? "最近访问暂不可用" : "暂无最近访问的会话"}
+                  </p>
+                )}
+              </div>}
+            </section>
+          )}
+          {prefs?.temporary && <p className="px-4 py-1 text-[11px] text-muted-foreground">
+            未识别账号，置顶会话、会话排序和最近访问仅在本窗口生效。
+            {!workspaceError && "工作区顺序保存在本机。"}
+          </p>}
         </ScrollArea>
         </TooltipProvider>
       ) : (

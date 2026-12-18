@@ -1204,10 +1204,10 @@ const api = {
       ipcRenderer.on("threads:sidebar-invalidated", listener)
       return () => { ipcRenderer.removeListener("threads:sidebar-invalidated", listener) }
     },
-    sidebarPreferences: (includeLastChat?: boolean): Promise<SidebarPreferences> =>
-      ipcRenderer.invoke("threads:sidebar-preferences", includeLastChat),
-    rememberSidebarChat: (target: SidebarIdentity, session: string): Promise<void> =>
-      ipcRenderer.invoke("threads:sidebar-remember", target, session),
+    sidebarPreferences: (includeLastChat?: boolean, includeRecent?: boolean): Promise<SidebarPreferences> =>
+      ipcRenderer.invoke("threads:sidebar-preferences", includeLastChat, includeRecent),
+    rememberSidebarChat: (target: SidebarIdentity, session: string, automatic?: boolean): Promise<void> =>
+      ipcRenderer.invoke("threads:sidebar-remember", target, session, automatic),
     sidebarChange: (request: SidebarWrite): Promise<SidebarPreferences> =>
       ipcRenderer.invoke("threads:sidebar-change", request),
     sidebarPage: (query: SidebarQuery, session: string): Promise<ThreadSummaryPage> =>

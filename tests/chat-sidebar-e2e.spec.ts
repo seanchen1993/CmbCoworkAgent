@@ -183,12 +183,7 @@ async function main(): Promise<void> {
     )
     await page.getByRole("button", { name: "会话排序", exact: true }).click()
     await page.getByRole("menuitem", { name: /最近更新/ }).click()
-    await page
-      .getByRole("button", { name: "会话排序", exact: true })
-      .getByText("最近更新")
-      .or(page.getByText("最近更新", { exact: true }))
-      .first()
-      .waitFor()
+    await page.waitForFunction(async () => (await window.api.threads.sidebarPreferences()).sort === "updated")
     await row(older).click()
     await page.waitForFunction(
       async (id) => (await window.api.threads.sidebarPreferences(true)).lastChat?.id === id,
@@ -199,6 +194,31 @@ async function main(): Promise<void> {
     assert.deepEqual(await pinnedIds(), first)
     await page.locator(`[data-sidebar-thread-id="${older}"][aria-current=true]:visible`).waitFor()
     pass("reload restores the selected older chat")
+    const section = (name: string) => page!.locator(`[data-sidebar-section="${name}"]:visible`)
+    const shortcut = (id: string) => page!.locator(`[data-sidebar-recent-id="${id}"]:visible`)
+    await shortcut(older).waitFor()
+    assert.equal(await shortcut(older).getAttribute("aria-current"), null)
+    for (const name of ["pins", "workspaces", "recent"]) await section(name).click()
+    await page.reload()
+    await section("recent").waitFor()
+    for (const name of ["pins", "workspaces", "recent"]) {
+      assert.equal(await section(name).getAttribute("aria-expanded"), "false")
+    }
+    assert.equal(await row(older).count(), 0)
+    await section("recent").click()
+    await shortcut(older).click()
+    assert.equal(await shortcut(older).getAttribute("aria-current"), "true")
+    assert.equal(await section("workspaces").getAttribute("aria-expanded"), "false")
+    await shortcut(older).click({ button: "right" })
+    await page.getByRole("menuitem", { name: "定位到工作区" }).click()
+    await row(older).waitFor()
+    await page.getByRole("menu", { includeHidden: true }).waitFor({ state: "detached" })
+    await page.waitForFunction(id => document.activeElement?.getAttribute("data-sidebar-thread-id") === id, older)
+    assert.equal(await row(older).getAttribute("aria-current"), "true")
+    assert.equal(await shortcut(older).getAttribute("aria-current"), null)
+    assert.equal(await section("pins").getAttribute("aria-expanded"), "false")
+    await section("pins").click()
+    pass("independent folds survive reload, recent shortcut and explicit workspace location")
     assert.equal(
       (await page.evaluate(() => window.api.threads.sidebarPreferences())).sort,
       "updated"
@@ -308,6 +328,39 @@ async function main(): Promise<void> {
     await page.waitForFunction(() => localStorage.getItem("threads:workspaceOrder:v1") === null)
     assert.equal((await page.evaluate(() => window.api.threads.sidebarPreferences())).sort, "updated")
     pass("workspace drag, reload, keyboard move and reset preserve chat selection, pins and sort")
+    const visitIds = await page.evaluate(async (folders) => {
+      const ids = []
+      for (let n = 0; n < 6; n++) {
+        const item = await window.api.threads.create({
+          title: "访问记录 " + n, workspacePath: folders[n % 2]
+        })
+        ids.push(item.thread_id)
+      }
+      return ids
+    }, paths)
+    await app.evaluate(({ BrowserWindow }) => {
+      for (const win of BrowserWindow.getAllWindows()) win.webContents.send("threads:changed")
+    })
+    const visitOrder = () => page!.locator("[data-sidebar-recent-id]:visible")
+      .evaluateAll(items => items.map(item => item.getAttribute("data-sidebar-recent-id")))
+    for (const id of visitIds) {
+      await row(id).click()
+      await shortcut(id).waitFor()
+    }
+    assert.deepEqual(await visitOrder(), visitIds.slice(1).reverse())
+    await shortcut(visitIds[2]).click()
+    await page.waitForFunction(id =>
+      document.querySelector("[data-sidebar-recent-id]")?.getAttribute("data-sidebar-recent-id") === id,
+      visitIds[2])
+    assert.deepEqual(await visitOrder(), [2, 5, 4, 3, 1].map(i => visitIds[i]))
+    await shortcut(visitIds[2]).hover()
+    await shortcut(visitIds[2]).getByRole("button", { name: "置顶会话", exact: true }).click()
+    await pinned.locator(`[data-sidebar-thread-id="${visitIds[2]}"]`).waitFor()
+    assert.deepEqual(await visitOrder(), [5, 4, 3, 1, 0].map(i => visitIds[i]))
+    await page.reload()
+    await shortcut(visitIds[0]).waitFor()
+    assert.deepEqual(await visitOrder(), [5, 4, 3, 1, 0].map(i => visitIds[i]))
+    pass("five distinct recent visits across folders, pin exclusion, backfill and restart")
     await row(first[1]).click({ button: "right" })
     const rename = page.getByRole("menuitem", { name: "重命名" })
     await rename.waitFor()
