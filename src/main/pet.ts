@@ -444,9 +444,7 @@ function readPetSettings(): PetSettings {
       version?: number
     }
     cachedPetSettings = {
-      // Older installs could keep the transparent window enabled indefinitely.
-      // Require an explicit opt-in after this migration, then remember that choice.
-      enabled: parsed.version === PET_SETTINGS_VERSION && parsed.enabled === true,
+      enabled: parsed.enabled === true,
       selectedPetKey:
         typeof parsed.selectedPetKey === "string" && parsed.selectedPetKey
           ? parsed.selectedPetKey
