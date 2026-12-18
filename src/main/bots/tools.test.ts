@@ -522,6 +522,30 @@ it("delivers verified current-workspace files and rejects missing, private, link
   }
 })
 
+it("stages two current screenshots as paths even when historical receipts are supported", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "bot-screenshots-"))
+  try {
+    const files = ["east.png", "west.png"]
+    for (const name of files) await writeFile(join(workspace, name), name)
+    const capture = vi.fn()
+    const [deliver] = createBotDeliveryTools(workspace, new AbortController().signal, capture, undefined,
+      false, undefined, "work", undefined, "thread", async () => undefined)
+    const call = { type: "tool_call" as const, name: deliver.name }
+    const invalid = await deliver.invoke({ ...call, id: "invalid", args: {
+      files: [{ filePath: "east.png", attachmentPath: "unverified.png" }]
+    } })
+    expect(invalid.status).toBe("error")
+    expect(capture).not.toHaveBeenCalled()
+    const result = await deliver.invoke({ ...call, id: "both", args: { files } })
+    const receipt = parseBotFileDelivery(result.content)!
+    expect(receipt.map(file => file.name)).toEqual(files)
+    expect(await Promise.all(receipt.map(file => readFile(file.attachmentPath!, "utf8")))).toEqual(files)
+    expect(capture).toHaveBeenCalledTimes(1)
+  } finally {
+    await rm(workspace, { recursive: true, force: true })
+  }
+})
+
 it("freezes each public delivery and keeps identical call retries stable", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "bot-revision-"))
   try {

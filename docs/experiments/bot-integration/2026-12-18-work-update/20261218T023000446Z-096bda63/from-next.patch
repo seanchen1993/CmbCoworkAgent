@@ -1,0 +1,103 @@
+--- probe.cjs
++++ probe.cjs
+@@ -23,10 +23,9 @@
+   reject: "甲批更正为 18 件，乙批 28 件。请重新计算并提交审核。",
+   repair: "仅核对给出的三批件数 13、14、25，给出算式和总数并提交验收。若遇到临时引擎故障，请在原任务重试一次。不读写文件。",
+   direct: "仅核对给出的三批件数 13、14、25，给出算式和总数并提交验收。不读写文件。",
+-  pages: "用工作浏览器在两个新标签打开 {site}/first 和 {site}/second，分别读取件数，每页截一张图，交付两张截图和合计数，提交我验收。只需访问这两个演练页面。若引擎临时繁忙，请在原任务重试一次。",
+   race: "清单里有 12 件甲类和 35 件乙类。请核对总件数，写出算式及总数，在任务进展里提交验收。无需读写文件。"
+ }
+-assert(process.argv[2] === "--live" && ["manual", "direct", "repair", "race", "pages"].includes(scenario))
++assert(process.argv[2] === "--live" && ["manual", "direct", "repair", "race"].includes(scenario))
+ const out = botTestAppOutput()
+ const hash = x => createHash("sha256").update(x).digest("hex")
+ const git = (...args) => execFileSync("git", args, { encoding:"utf8" }).trim()
+@@ -49,15 +48,7 @@
+ console.log("Run",archive.split("/").at(-1))
+ save()
+ let model, app, page, bot, work, phase, injected = false, failedTransport = false
+-const limits = {manual:11,direct:5,repair:8,race:4,pages:13}
+-const site = createServer((req,res)=>{
+-  const pages={"/first":["东区",13],"/second":["西区",26]}
+-  if (!Object.hasOwn(pages,req.url)) return res.writeHead(404).end()
+-  const [area,total]=pages[req.url]
+-  report.visits.push(area)
+-  res.writeHead(200,{"content-type":"text/html; charset=utf-8","cache-control":"no-store"})
+-    .end("<title>"+area+"清单</title><main><h1>"+area+"清单</h1><p>已核对 "+total+" 件</p></main>")
+-})
++const limits = {manual:11,direct:5,repair:8,race:4}
+ const text = v => typeof v === "string" ? v : JSON.stringify(v ?? "")
+ const allowed = ["bot_work_update","bot_work_report_outcome","bot_work_comment_add"]
+ function withStore(fn) {
+@@ -92,7 +83,7 @@
+       http:null, source:"real" }
+     report.requests.push(observed)
+     save()
+-    if (!injected && worker && ["repair","pages"].includes(scenario)) {
++    if (!injected && worker && scenario === "repair") {
+       injected = true
+       observed.source="injected_failure"
+       observed.http=400
+@@ -158,8 +149,6 @@
+   try {data=JSON.parse(result?.content)}catch{}
+   const error=typeof data?.error==="string" ? data.error : ""
+   return {name:call.name, status:call.args?.status??null, error:result ? !!(result.is_error||result.status==="error"||data?.ok===false) : null,
+-    browserAction:call.name==="bot_browser"?call.args.action:undefined,
+-    deliveredPngs:data?.kind==="bot-file-delivery"?data.files.filter(f=>f.name?.endsWith(".png")&&f.size>0).map(f=>f.size):undefined,
+     recorded:data?.receipt?.recorded??null, code:data?.code??(error.includes("任务已在审核中")?"REVIEW":error.includes("更新标识")?"KEY_REUSE":error.includes("上报已失效")?"STALE":error?"OTHER":null),
+     retryable:data?.retryable??null, action:data?.action??null}
+ }
+@@ -195,23 +184,12 @@
+           step.executions=db.prepare("SELECT json_extract(origin_json,'$.kind') AS origin, json_extract(origin_json,'$.dispatch') AS dispatch, state, bound_board_status AS bound, claimed_board_epoch AS epoch FROM bot_tasks WHERE work_id=? ORDER BY rowid").all(work.id)
+         } finally {db.close()}
+         const assistantText=newMessages.filter(m=>m.role==="assistant"&&!m.tool_calls?.length).map(m=>text(m.content)).join("\n")
+-        const nums = x => (String(x??"").match(/\b(?:12|13|14|17|18|25|26|28|35|39|43|45|46|47|52)\b/g)??[])
++        const nums = x => (String(x??"").match(/\b(?:12|13|14|17|18|25|26|28|35|43|45|46|47|52)\b/g)??[])
+         Object.assign(step,{elapsedMs:Date.now()-start,board:state.status,epoch:state.epoch,blocked:state.blocked,result:state.result,
+           newCalls:calls.map(c=>reducedCall(c,newMessages)), commentNumbers:state.comments.map(nums),
+           reviewNumbers:nums(state.summary), replyNumbers:nums(assistantText),
+           narratedError:/上报.{0,8}(失败|失效|被拒)|更新.{0,6}(失败|被拒)|WORK_UPDATE_UNAVAILABLE|bot_work_update|宿主.{0,8}拒绝/.test(assistantText)})
+         save()
+-        if(scenario==="pages") {
+-          const main=await page.evaluate(id=>window.api.threads.getMessages(id),bot.threadId)
+-          const files=main.flatMap(m=>{
+-            if(m.role!=="tool"||m.is_error) return []
+-            try { const data=JSON.parse(m.content);return data.kind==="bot-file-delivery"?data.files:[] }
+-            catch { return [] }
+-          })
+-          step.mainPngs=files.filter(f=>f.name?.endsWith(".png")&&f.size>0).map(f=>f.size)
+-          step.mainNumbers=nums(main.filter(m=>m.role==="assistant").map(m=>m.content).join(" "))
+-          save()
+-        }
+         console.log(label,JSON.stringify({...step,input:undefined}))
+         return state
+       }
+@@ -224,10 +202,6 @@
+   model=await selectedBotRoutingModel()
+   assert.equal(new URL(model.baseUrl).protocol,"https:")
+   report.model=model.model
+-  if(scenario==="pages"){
+-    report.visits=[]
+-    await new Promise((resolve,reject)=>site.once("error",reject).listen(0,"127.0.0.1",resolve))
+-  }
+   await new Promise((resolve,reject)=>relay.once("error",reject).listen(0,"127.0.0.1",resolve))
+   await boot()
+   await page.evaluate(async cfg=>{
+@@ -252,8 +226,7 @@
+   const first=await execute(scenario,async()=>{
+     if(manual) return boardAction("start")
+     work=await page.evaluate(async input=>(await window.api.bots.works.create(input)).work,
+-      {botId:bot.id,operationId:randomUUID(),title:"合成演练清单",goal:scenario==="pages"
+-        ?inputs.pages.replaceAll("{site}","http://127.0.0.1:"+site.address().port):inputs[scenario]})
++      {botId:bot.id,operationId:randomUUID(),title:"合成演练清单",goal:inputs[scenario]})
+   })
+   if (scenario==="manual" && first.status==="in_review") {
+     const asked=await execute("question",()=>boardAction("comment",{message:inputs.question}))
+@@ -275,7 +248,6 @@
+   await app?.close().catch(()=>{})
+   relay.closeAllConnections()
+   relay.close()
+-  if (site.listening) { site.closeAllConnections(); site.close() }
+   report.end=now()
+   save()
+   fs.rmSync(root,{recursive:true,force:true})

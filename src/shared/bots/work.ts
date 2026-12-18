@@ -329,6 +329,8 @@ export type BotBoardCommentInput = BotBoardWorkOperation & {
   message: string
   targetThreadId?: string
   keepBlocked?: boolean
+  /** Explicit review question. Older clients can still submit a revision via a comment. */
+  questionOnly?: boolean
 }
 export type BotBoardControlFeatureInput = BotBoardWorkOperation & {
   action: "manage" | "session" | "stop" | "interrupt"

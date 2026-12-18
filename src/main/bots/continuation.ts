@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { botTaskAcceptsUserInput, botTaskAudience, type BotTask } from "../../shared/bots/contracts"
+import { isWorkQuestion } from "./work-update-policy"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 
 export type BotStoppedTaskContext =
@@ -63,6 +64,8 @@ function sameSteeringSource(source: BotTask, incoming: BotTask): boolean {
 
 /** Direct or host-forwarded user input may join only its own conversation Runtime. */
 export function canSteerBotTask(source: BotTask, incoming: BotTask): boolean {
+  // A question must not inherit another execution's ability to revise the delivery.
+  if (isWorkQuestion(source) || isWorkQuestion(incoming)) return false
   // Selected skills need their own destination decision. Do not inject them into
   // an old inline run, or inject unrelated input into the short dispatch turn.
   // Independent task corrections still use the existing safe-boundary queue.

@@ -344,6 +344,7 @@ export function TaskStickyComposer({
         return board.comment({
           ...operation,
           message,
+          ...(!featureTarget && boardStatus === "in_review" && !isRevision ? { questionOnly: true } : {}),
           ...(isBlockedQuestion ? { keepBlocked: true } : {}),
           ...(featureTarget ? { targetThreadId: featureTarget.targetThreadId } : {})
         })

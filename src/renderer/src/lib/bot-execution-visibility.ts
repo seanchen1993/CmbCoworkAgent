@@ -3,7 +3,7 @@ import { botHistoryReceipt } from "./bot-history-receipt"
 import type { Message, ToolCall, ToolCallState, ToolResult } from "@/types"
 import { buildToolResultAssociations, getWorkerToolUiKey, type ToolResultAssociation } from "./worker-tool-result-key"
 import { splitBotInlineReasoning } from "./bot-inline-reasoning"
-import { botToolResultStatus } from "./bot-tool-result-status"
+import { botExecutionIssueLabel, botToolResultStatus, isObsoleteBotWorkUpdate } from "./bot-tool-result-status"
 import { botScheduleReceipt } from "./bot-schedule-view"
 import { botProfileEvent } from "./bot-profile-event"
 import { botQuestionHistory } from "./bot-question-history"
@@ -31,9 +31,12 @@ export function isBotExecutionTool(
       tool.name === "bot_request_browser_help" ||
       (tool.name === "bot_browser" && tool.args?.action === "request_help")
     )
-  if (botToolResultStatus(tool, result)) return true
+  return Boolean(botToolResultStatus(tool, result)) || !hasBotProductCard(tool, result)
+}
+
+function hasBotProductCard(tool: ToolCall, result: Pick<ToolResult, "content" | "is_error">): boolean {
   const schedule = botScheduleReceipt(tool, result)
-  return !(
+  return Boolean(
     (tool.args.groupId && botGroupReceipt(tool, result)) ||
     botQuestionHistory(tool, result) ||
     botBrowserHelpHistory(tool, result) ||
@@ -62,44 +65,51 @@ export function projectBotExecution(
 ): { hiddenMessages: Set<string>; foldedTools: Set<string> } {
   const hidden = new Set<string>()
   const foldedTools = new Set<string>()
+  // A tool can fail before its receipt arrives or while the agent is correcting
+  // its inputs. Wait for the whole turn, including inline questions/approvals.
+  let activeStart = messages.length
+  if (keepActiveTurn) {
+    activeStart = 0
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "user" && !isWorkflowPlumbingTranscriptContent(messages[i].content)) {
+        activeStart = i + 1
+        break
+      }
+    }
+  }
   if (showExecutionDetails) {
     // Every blocked call gets a receipt, but all calls in this turn describe one handoff.
     let preparingHandoff = false
-    for (const message of messages) {
+    for (const [messageIndex, message] of messages.entries()) {
       if (message.role === "user" && !isWorkflowPlumbingTranscriptContent(message.content)) preparingHandoff = false
       if (message.role !== "assistant" || !message.tool_calls?.length) continue
-      let duplicates = 0
+      let folded = 0
       for (const [index, tool] of message.tool_calls.entries()) {
         const key = getWorkerToolUiKey(message.id, tool.id, index)
-        if (cardCallIds.has(tool.id) || approvalKeys?.has(key) || !isBotContinuationReceipt(results.get(key))) continue
-        if (preparingHandoff) {
+        if (cardCallIds.has(tool.id) || approvalKeys?.has(key)) continue
+        const result = results.get(key)
+        const awaitingReceipt = !result && messageIndex >= activeStart && liveToolStates?.get(key)?.status === "failed"
+        const handoff = isBotContinuationReceipt(result)
+        if (awaitingReceipt || isObsoleteBotWorkUpdate(tool.name, result) || (handoff && preparingHandoff)) {
           foldedTools.add(key)
-          duplicates++
+          folded++
         }
-        preparingHandoff = true
+        if (handoff) preparingHandoff = true
       }
-      if (duplicates === message.tool_calls.length && !message.content.length && !message.reasoning && !message.content_preview_notice)
+      if (folded === message.tool_calls.length && !message.content.length && !message.reasoning && !message.content_preview_notice)
         hidden.add(message.id)
     }
     return { hiddenMessages: hidden, foldedTools }
   }
-  const recovered = new Map<string, number>()
+  // At most one notice per unresolved operation. Only native receipt IDs
+  // identify retries. An unrelated successful call must not clear a warning.
+  const foldedThrough = new Map<string, number>()
   for (const { botReceipt, is_error } of results.values()) {
-    if (botReceipt?.kind === "recovery" && !is_error)
-      recovered.set(botReceipt.operation, Math.max(recovered.get(botReceipt.operation) ?? 0, botReceipt.attempt))
-  }
-  // Streaming can publish "failed" before the host's receipt reaches the transcript.
-  // Only defer that current step. A finished turn without a receipt stays inspectable.
-  let activeStart = -1
-  if (keepActiveTurn && !pendingQuestionCallId && !approvalKeys?.size) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const boundary = messages[i]
-      if (boundary.role === "user") {
-        activeStart = i
-        break
-      }
-      if (boundary.role === "assistant" && !boundary.tool_calls?.length && boundary.content?.length) break
-    }
+    if (!botReceipt || botReceipt.kind === "control") continue
+    if (botReceipt.kind === "recovery" && is_error) continue
+    if (botReceipt.kind === "attempt" && !is_error) continue
+    const through = botReceipt.kind === "recovery" ? botReceipt.attempt : botReceipt.attempt - 1
+    if (through > (foldedThrough.get(botReceipt.operation) ?? 0)) foldedThrough.set(botReceipt.operation, through)
   }
   messages.forEach((message, index) => {
     if (message.role !== "assistant") return
@@ -110,20 +120,27 @@ export function projectBotExecution(
       const status = liveToolStates?.get(key)?.status
       if (approvalKeys?.has(key) || status === "awaiting_approval") continue
       const result = results.get(key)
-      const attempt = result?.botReceipt
-      const retryableFailure = result?.is_error && attempt?.kind === "attempt"
-      const awaitingOutcome = activeStart >= 0 && index > activeStart && ((!result && status === "failed") || retryableFailure)
-      const confirmedRecovery = retryableFailure && (recovered.get(attempt.operation) ?? 0) >= attempt.attempt
-      if (awaitingOutcome || confirmedRecovery || (result && isBotToolControlError(tool, result))) {
-        foldedTools.add(key)
-        continue
-      }
       if (!result && tool.name === "request_user_input" && tool.id === pendingQuestionCallId) {
         foldedTools.add(key)
         continue
       }
+      const outcome = botToolResultStatus(tool, result) ?? status
+      if (outcome === "failed" || outcome === "interrupted") {
+        // Stopped questions have their own history card.
+        if (!result && tool.name === "request_user_input" && outcome === "interrupted") continue
+        const attempt = result?.botReceipt
+        const superseded = attempt?.kind === "attempt" && (foldedThrough.get(attempt.operation) ?? 0) >= attempt.attempt
+        if (
+          index >= activeStart ||
+          !botExecutionIssueLabel(tool) ||
+          superseded ||
+          (result && (outcome === "interrupted" || isBotToolControlError(tool, result)))
+        )
+          foldedTools.add(key)
+        continue
+      }
       // MessageBubble suppresses ordinary running tools too. Exclude their empty virtual
-      // rows, but retain approval/failed/interrupted states and interactive or custom cards.
+      // rows, but retain interactive or custom cards.
       if (
         !result &&
         keepActiveTurn &&
@@ -135,10 +152,9 @@ export function projectBotExecution(
       }
       if (
         result &&
-        !botToolResultStatus(tool, result) &&
         (tool.name === "bot_deliver_files" && desktopWorkId
           ? !visibleBotDelivery(result.content, message.botHistoryDeliveryScope, desktopWorkId)
-          : isBotExecutionTool(tool, result) || botScheduleReceipt(tool, result)?.action === "list")
+          : !hasBotProductCard(tool, result))
       )
         foldedTools.add(key)
     }

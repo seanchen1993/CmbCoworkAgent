@@ -1,20 +1,40 @@
 import type { ToolCall, ToolCallStatus, ToolResult } from "@/types"
 import { hasFailedCommandResult } from "../../../shared/command-result"
 
-/** Short descriptions for unresolved operations in the compact Bot chat. */
-export function botExecutionIssueLabel(tool: Pick<ToolCall, "name">, interrupted: boolean): string {
-  if (interrupted) return "操作已中断，可查看执行详情"
+/** Only user-facing commitments warrant a separate notice. A failed step alone
+ * says nothing about the outcome of the turn. Keep its status for diagnostics. */
+export function botExecutionIssueLabel(tool: Pick<ToolCall, "name" | "args">): string | undefined {
   switch (tool.name) {
-    case "bot_deliver_files":
-    case "bot_return_files": return "附件交付遇到问题，查看原因"
+    case "bot_deliver_files": return "附件交付未确认"
     case "bot_send_message": return "消息发送未确认，请核对目标会话"
     case "bot_work_create":
     case "bot_work_send":
     case "bot_delegate":
-    case "bot_skill_dispatch": return "任务交办遇到问题，查看原因"
-    case "bot_schedule": return "例行任务操作遇到问题，查看原因"
-    case "bot_browser": return "网页操作遇到问题，查看原因"
-    default: return "执行遇到问题，查看原因"
+    case "bot_skill_dispatch": return "任务交办未确认"
+    case "bot_schedule":
+      if (tool.args?.action === "save" || tool.args?.action === "remove") return "例行任务变更未确认"
+  }
+  return undefined
+}
+
+/** An obsolete write is a host guard. Keep the original error for the agent
+ * and history, but don't render it as a failed action even in the process view. */
+export function isObsoleteBotWorkUpdate(
+  name: string,
+  result: Pick<ToolResult, "content" | "is_error"> | undefined
+): boolean {
+  if (name !== "bot_work_update" && name !== "bot_work_report_outcome" &&
+      name !== "bot_work_comment_add" && name !== "bot_work_set_followup") return false
+  if (!result?.is_error || typeof result.content !== "string" || result.content.length > 4096) return false
+  try {
+    const value = JSON.parse(result.content)
+    if (value?.ok !== false) return false
+    if (value.code !== undefined)
+      return value.code === "WORK_UPDATE_UNAVAILABLE" && value.retryable === false && value.action === "return_final_answer"
+    // Pre-code receipts from the old comment and outcome tools.
+    return value.error === "任务状态已变化，本轮上报已失效" || value.error === "当前执行无法发布任务评论"
+  } catch {
+    return false
   }
 }
 

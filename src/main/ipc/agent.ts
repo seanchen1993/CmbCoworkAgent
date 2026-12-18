@@ -6875,7 +6875,8 @@ export function registerAgentHandlers(
       )
       const isBotCheckpointResumeInvoke = resumeCheckpointId !== undefined
       const botTurnContext = runExecutionContext.source === "bot" &&
-        (runExecutionContext.botCommunication === true || typeof initialInvokeMetadata.botSpaceId === "string") &&
+        (runExecutionContext.botCommunication === true || typeof initialInvokeMetadata.botSpaceId === "string" ||
+          (runExecutionContext.botTurnContext?.event === "task_execution" && typeof initialInvokeMetadata.botWorkId === "string")) &&
         initialInvokeMetadata.botHostId === "local" &&
         typeof initialInvokeMetadata.botId === "string"
         ? runExecutionContext.botTurnContext : undefined
@@ -9597,6 +9598,7 @@ export function registerAgentHandlers(
                 ? [runExecutionContext.extraSystemPrompt, botPreparedSystemPrompt].filter(Boolean).join("\n\n")
                 : runExecutionContext.extraSystemPrompt,
               botCommunication: runExecutionContext.source === "bot" && runExecutionContext.botCommunication,
+              botTaskExecution: botTurnContext?.event === "task_execution",
               botResultReport: botTurnContext?.event === "task_result",
               botResultReview: botTurnContext?.event === "task_result_review",
               botSkillDispatch: !!botSkillDispatch,

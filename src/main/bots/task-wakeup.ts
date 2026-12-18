@@ -95,7 +95,7 @@ export function taskWakeupUserMessage(
   task: Pick<BotTask, "createdAt" | "message" | "legacyWorkUpdates">,
   origin: Extract<BotTaskOrigin, { kind: "schedule" }>,
   lastCheck?: BotWorkLastCheck | null,
-  options?: { title?: string; activeWakeups?: readonly BotSchedule[] }
+  options?: { writable?: boolean; title?: string; activeWakeups?: readonly BotSchedule[] }
 ): string {
   const wakeup = origin.taskWakeup!
   const source = origin.scheduleId.startsWith(MANUAL_TASK_CHECK_PREFIX) ? "手动立即检查"
@@ -116,9 +116,11 @@ export function taskWakeupUserMessage(
     `跟进原因：${wakeup.reason || task.message}`,
     ...(snapshot ? [`上次核查快照（仅供参考）：${JSON.stringify(snapshot)}`] : []),
     "请使用现有工具核实实时状态，不要将上次核查快照当成本轮结果，不要执行未经授权的修改、提交或其他外部操作。",
-    `使用 ${task.legacyWorkUpdates ? "bot_work_report_outcome" : "bot_work_update"} 汇报实际核查结果。如果仍在等待外部处理，请设置 waitingExternal: true。`,
-    upcoming
+    ...(options?.writable === false ? ["本轮无法写入任务进展，请按原通知要求直接回复已有核查结果。"] : [
+      `使用 ${task.legacyWorkUpdates ? "bot_work_report_outcome" : "bot_work_update"} 汇报实际核查结果。如果仍在等待外部处理，请设置 waitingExternal: true。`,
+      upcoming
       ? `${upcoming}。当前已有排定的后续自动唤醒，本轮汇报后无需再次调用 bot_work_set_followup。仅在需要修改周期、改期或取消 Bot 预约时再调用。`
       : "当前无已排定的后续自动唤醒。需要再次检查时，可以调用 bot_work_set_followup。"
+    ])
   ].join("\n")
 }

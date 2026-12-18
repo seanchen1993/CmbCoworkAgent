@@ -1,0 +1,28 @@
+--- probe.cjs
++++ probe.cjs
+@@ -16,7 +16,6 @@
+ const { selectedBotRoutingModel } = require("../../../../tests/support/bot-routing-model.ts")
+ 
+ const scenario = process.argv[3]
+-const injectBusy = scenario === "repair" || (scenario === "pages" && process.argv.includes("--busy"))
+ const inputs = {
+   manual: "甲批 17 件，乙批 26 件。请核对总数，写出算式和结果并提交验收。只用一句话，无需读写文件。",
+   question: "甲批是多少件？只回答这个问题，保持已有交付不变。",
+@@ -40,7 +39,7 @@
+ const home = join(root,"profile")
+ const dbFile = join(home,"bots","control.sqlite")
+ const report = {
+-  start: now(), scenario, injectBusy, branch: git("branch","--show-current"), head: git("rev-parse","HEAD"),
++  start: now(), scenario, branch: git("branch","--show-current"), head: git("rev-parse","HEAD"),
+   platform: process.platform, arch: process.arch, node: process.version, electron: require("electron/package.json").version,
+   main: hash(fs.readFileSync(join(out,"main/index.js"))), runner: hash(fs.readFileSync(__filename)),
+   srcDiff: hash(execFileSync("git",["diff","HEAD","--","src"])),
+@@ -94,7 +93,7 @@
+       http:null, source:"real" }
+     report.requests.push(observed)
+     save()
+-    if (!injected && worker && injectBusy) {
++    if (!injected && worker && ["repair","pages"].includes(scenario)) {
+       injected = true
+       observed.source="injected_failure"
+       observed.http=400

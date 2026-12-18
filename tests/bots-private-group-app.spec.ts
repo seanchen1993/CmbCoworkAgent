@@ -199,6 +199,18 @@ async function main() {
       } else if (user.includes("LIVE_LATE_TOOL")) {
         if (!used.includes("execute")) call = { name: "execute", args: { command: "echo 3" } }
         else reply = "核对结果为 3。"
+      } else if (user.includes("LIVE_RECOVER_LOOKUP")) {
+        if (!used.length) call = { name: "bot_work_read", args: { workId: "missing-work-for-lookup" } }
+        else {
+          const lastReceipt = text(messages.slice(index + 1).findLast((m: { role: string }) => m.role === "tool")?.content)
+          if (!used.includes("bot_work_list")) {
+            assert.match(lastReceipt, /"ok":false/, "the agent still sees the failed lookup")
+            call = { name: "bot_work_list", args: {} }
+          } else {
+            assert.match(lastReceipt, /"bot-work-receipt"/)
+            reply = "已重新核对任务列表。"
+          }
+        }
       } else if (user.includes("LIVE_OWNER_DM")) {
         if (used.includes("bot_work_create")) throw Error("Unexpected second DM acknowledgement")
         call = { name: "bot_work_create", args: {
@@ -718,8 +730,12 @@ async function main() {
     assert.ok(dmReplies.every(r => r.conversationKey === dmBinding.conversationKey))
     assert.equal(mainCalls("LIVE_OWNER_DM").length, 1)
     await chat.getByText(dataResult, { exact: true }).last().waitFor()
+    await fill("LIVE_RECOVER_LOOKUP 核对最新的任务列表。")
+    await send()
+    await chat.getByText("已重新核对任务列表。", { exact: true }).waitFor()
+    await idle()
     assert.equal(await issueProbe.evaluate(state => { state.observer.disconnect(); return state.flashed }), false,
-      "a nonblocking host control must not flash while the original Bot conversation is open")
+      "neither a host control nor a self-corrected lookup should flash a failure in chat")
     await issueProbe.dispose()
     await writeFile(join(out, "artifacts/feedback-validation.json"), JSON.stringify({
       mode: "controlled-model-real-electron-local-ws", normalDispatchModelCalls: 1,
@@ -789,7 +805,7 @@ async function main() {
     await fill("LIVE_DISPATCH_FAIL 请在指定目录处理。")
     await send()
     await chat.getByText("指定目录不存在，任务未创建。请提供可用目录。", { exact: true }).waitFor()
-    await chat.getByRole("button", { name: /任务交办遇到问题/ }).waitFor()
+    await chat.getByRole("button", { name: /任务交办未确认/ }).waitFor()
     await idle()
     if (process.env.BOT_FEEDBACK_ONLY === "1") { assert.deepEqual(errors, []); passed = true; return }
     await page.getByText("私人助手", { exact: true }).first().click()

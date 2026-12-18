@@ -1,7 +1,7 @@
 import { BOT_COMMUNICATION_PROMPT } from "../agent/bot-communication-prompt"
 import { describe, expect, it } from "vitest"
 import type { BotDefinition, BotMemory, BotTask } from "../../shared/bots/contracts"
-import { buildBotMemoryPrompt, buildBotPrompt, buildBotTurnContext, buildBotStoppedTaskPrompt, buildBotWorkStatusPrompt } from "./prompt"
+import { buildBotMemoryPrompt, buildBotPrompt, buildBotTurnContext, buildBotWorkTurnContext, buildBotStoppedTaskPrompt, buildBotWorkStatusPrompt } from "./prompt"
 
 const fact = (id: string, content: string): BotMemory => ({
   id,
@@ -40,8 +40,8 @@ it("only the independent executor gets the board delivery contract without confl
     { boardStatus: "in_review", taskOriginKind: "manual" })
   expect(manualPrompt).toContain("bot_work_update")
   expect(manualPrompt).not.toMatch(/bot_work_comment_add|bot_work_report_outcome/)
-  expect(manualPrompt).toContain("cannot see ordinary assistant replies or tool outputs")
-  expect(manualPrompt).toContain("MUST call bot_work_update")
+  expect(manualPrompt).toContain("When reporting is allowed")
+  expect(manualPrompt).toContain("The host posts the final reply as a comment")
   expect(manualPrompt).toContain("bot_deliver_files")
   expect(manualPrompt).not.toContain("Current board status")
   expect(manualPrompt).toContain("without changing status")
@@ -54,16 +54,20 @@ it("only the independent executor gets the board delivery contract without confl
   expect(chatPrompt).toContain("Q&A-only replies during in_review are NOT forwarded")
   expect(chatPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")
 
-  const commentTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-comment-abc", origin: { kind: "user", boardComment: true } }, "/tmp", [], undefined, undefined,
-    { boardStatus: "in_review", taskOriginKind: "manual" })
-  expect(commentTurn).toBe(manualPrompt)
+  const commentTurn = buildBotWorkTurnContext({ ...task, workId: "w", requestId: "board-comment-abc", origin: { kind: "user", boardComment: true } },
+    { boardStatus: "in_review", taskOriginKind: "manual" }, "report")
+  expect(commentTurn).toContain("Task Detail page")
+  expect(commentTurn).toContain("just answer in your final reply")
+  expect(commentTurn).not.toContain("direct user request in your private conversation")
 
-  const rejectTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-reject-xyz" }, "/tmp", [], undefined, undefined,
-    { boardStatus: "in_progress", taskOriginKind: "manual" })
-  expect(rejectTurn).toBe(manualPrompt)
-  const oldTurn = buildBotPrompt(bot, { ...task, workId: "w", requestId: "board-comment-abc", legacyWorkUpdates: true },
-    "/tmp", [], undefined, undefined, { boardStatus: "in_review", taskOriginKind: "manual" })
-  expect(oldTurn).toContain("you MUST reply via bot_work_comment_add")
+  const rejectTurn = buildBotWorkTurnContext({ ...task, workId: "w", requestId: "board-reject-xyz" },
+    { boardStatus: "in_progress", taskOriginKind: "manual" }, "report")
+  expect(rejectTurn).toContain("Task Detail page")
+  expect(rejectTurn).toContain("Use bot_work_update for the result")
+  const oldTask = { ...task, workId: "w", requestId: "board-comment-abc", legacyWorkUpdates: true as const }
+  const oldBoard = { boardStatus: "in_review", taskOriginKind: "manual" } as const
+  const oldTurn = buildBotPrompt(bot, oldTask, "/tmp", [], undefined, undefined, oldBoard)
+  expect(buildBotWorkTurnContext(oldTask, oldBoard, "report")).toContain("you MUST reply via bot_work_comment_add")
   expect(oldTurn).toContain("Skip bot_work_report_outcome")
   expect(oldTurn).not.toContain("bot_work_update")
 

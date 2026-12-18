@@ -36,6 +36,7 @@ import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { admittedWorkDelivery } from "./work-result-settlement"
+import { isWorkQuestion, workUpdateAccess, WorkUpdateUnavailable } from "./work-update-policy"
 import { lstat, realpath, rm, stat } from "node:fs/promises"
 import type {
   BotConversationToolsPort,
@@ -2838,6 +2839,7 @@ export class LocalBotHost {
 
   setBotWorkFollowup(taskId: string, input: BotWorkFollowupInput): BotWorkFollowupResult {
     const task = this.workToolSource(taskId)
+    if (isWorkQuestion(task)) throw new WorkUpdateUnavailable(true)
     const now = this.store.boardTimestamp()
     const schedule = this.store.setBotWorkFollowup(task, input, now)
     this.armSchedules()
@@ -3086,9 +3088,7 @@ export class LocalBotHost {
 
   async reportGroupDeliveryChange(taskId: string, change: GroupDeliveryChange, outcome: BotWorkOutcomeReport) {
     const task = this.workToolSource(taskId)
-    const work = this.boardLifecycle.workForSettlement(task)
-    if (work && (work.completionPolicy !== "chat_continuous" || (task.origin.kind === "schedule" && task.origin.taskWakeup)))
-      this.reportBoardOutcome(taskId, outcome)
+    this.reportBoardOutcome(taskId, outcome)
     return this.considerGroupChange(task, change, outcome)
   }
 
@@ -3159,11 +3159,23 @@ export class LocalBotHost {
     return this.store.boardTimeline(botIdentifier(workId), beforeId)
   }
 
+  canUpdateWork(taskId: string): boolean {
+    const run = this.active.get(taskId)
+    return !!run?.task.workId && !run.controller.signal.aborted &&
+      workUpdateAccess(run.task, this.store.workUpdateBoard(run.task.workId)) === "report"
+  }
+
+  private requireWorkUpdateTarget(task: BotTask, status?: BotWorkOutcomeReport["status"]) {
+    const work = task.workId ? this.store.boardSettlementWork(task.workId, task.botId) : undefined
+    const access = workUpdateAccess(task, work, status === "complete_request")
+    if (!work || access === "none") throw new WorkUpdateUnavailable()
+    if (status && access === "comment") throw new WorkUpdateUnavailable(true)
+    return work
+  }
+
   addBoardComment(taskId: string, input: { requestKey: string; body: string }) {
     const task = this.workToolSource(taskId)
-    const work = this.boardLifecycle.workForSettlement(task)
-    if (!task.workId || !work || work.featureSlug || !["user", "work", "schedule"].includes(task.origin.kind))
-      throw new BotError("CONFLICT", "当前执行无法发布任务评论")
+    const work = this.requireWorkUpdateTarget(task)
     this.store.addBoardBotComment(work, task, input.requestKey, input.body)
     const run = this.active.get(taskId)!
     run.boardComment = true
@@ -3195,12 +3207,7 @@ export class LocalBotHost {
 
   reportBoardOutcome(taskId: string, report: BotWorkOutcomeReport, note?: PendingWorkUpdate["updateNote"]) {
     const task = this.workToolSource(taskId)
-    const work = this.boardLifecycle.workForSettlement(task)
-    if (!task.workId || !work || (work.featureSlug && report.status !== "complete_request") ||
-        !["user", "work", "schedule"].includes(task.origin.kind) ||
-        (work.completionPolicy === "chat_continuous" &&
-        !(task.origin.kind === "schedule" && task.origin.taskWakeup)))
-      throw new BotError("CONFLICT", "任务状态已变化，本轮上报已失效")
+    const work = this.requireWorkUpdateTarget(task, report.status)
     if (report.waitingExternal && report.status !== "in_progress")
       throw new BotError("INVALID_INPUT", "等待外部条件时请上报进行中状态")
     if (report.status === "complete_request" && work.completionPolicy !== "auto_on_criteria")
@@ -3209,9 +3216,6 @@ export class LocalBotHost {
     if (note && run.updateNote?.key === note.key &&
         (run.updateNote.body !== note.body || !isDeepStrictEqual(run.boardOutcome, report)))
       throw new BotError("CONFLICT", "更新标识已用于不同内容")
-    if (work.boardStatus === "blocked") {
-      throw new BotError("CONFLICT", "任务已阻塞。单纯答疑请省略 status，不要更改状态。")
-    }
     if (work.boardStatus === "in_review") {
       if (report.status === "in_progress") {
         this.store.beginBoardRevision(task, work, report.summary)
@@ -3230,7 +3234,7 @@ export class LocalBotHost {
 
   needsWorkUpdate(taskId: string): boolean {
     const run = this.active.get(taskId)
-    return !!run && !run.controller.signal.aborted && !run.boardOutcome && !run.boardComment
+    return !!run && !run.boardOutcome && !run.boardComment && this.canUpdateWork(taskId)
   }
 
   isQuietTaskWakeup(taskId: string): boolean {

@@ -509,7 +509,8 @@ describe("Bot browser ownership and control", () => {
     const receipt = JSON.parse(await shot())
     expect(fileLock).toHaveBeenCalledTimes(3)
     expect(capture).toHaveBeenLastCalledWith(context.entries[0], "png")
-    expect(receipt).toEqual({ pageId, file: expect.stringMatching(/^网页截图-[\da-f-]+\.png$/), mimeType: "image/png", size: png.length })
+    expect(receipt).toEqual({ pageId, file: expect.stringMatching(/^网页截图-[\da-f-]+\.png$/), mimeType: "image/png", size: png.length,
+      deliveryInput: { files: [receipt.file] } })
     expect(readdirSync(directory)).toEqual([receipt.file])
     expect(readFileSync(join(directory, receipt.file))).toEqual(png)
   })

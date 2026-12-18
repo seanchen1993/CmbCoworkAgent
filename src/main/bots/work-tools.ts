@@ -8,6 +8,7 @@ import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
 import { BOT_WORK_FOLLOWUP_MAX_SECONDS } from "./task-wakeup"
 import { COMPATIBILITY_TOOL_METADATA_KEY, MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
+import { WorkUpdateUnavailable } from "./work-update-policy"
 import type { BotToolReferences } from "./input-images"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import type { BotTask } from "../../shared/bots/contracts"
@@ -140,8 +141,14 @@ export function createBotWorkTools(
       const content = JSON.stringify({
         ok: false,
         error: cause instanceof Error ? cause.message : String(cause),
-        recovery:
-          "The work operation did not succeed. Report the actual error; never claim a work was created, completed or continued without a successful receipt. Do not bypass these controls using files, SQL or shell."
+        ...(cause instanceof WorkUpdateUnavailable ? {
+          code: "WORK_UPDATE_UNAVAILABLE", retryable: false, action: "return_final_answer",
+          recovery: "Do not retry this update or switch to another reporting tool. Return the existing findings in your final reply without mentioning this internal guard. Report any actual delivery blocker. Do not repeat the work or claim the status was saved."
+        } : workQueries.has(name) ? {
+          recovery: "Correct the lookup within the authorized scope if possible. Omit recovered lookup errors from the reply. If still blocked, explain the missing information or action needed. Do not bypass access controls."
+        } : {
+          recovery: "The work operation did not succeed. Report the actual error; never claim a work was created, completed or continued without a successful receipt. Do not bypass these controls using files, SQL or shell."
+        })
       })
       return callId
         ? new ToolMessage({ id: attempt?.failed(), content, status: "error", tool_call_id: callId, name })
@@ -263,7 +270,7 @@ export function createBotWorkTools(
       {
         name: "bot_work_update",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
-        description: "Users usually follow the Task Detail page and Inbox without opening the execution conversation. They cannot see ordinary assistant replies or tool outputs there. You MUST call bot_work_update for every user-facing result, progress update, answer or blocker. Submit file deliverables with bot_deliver_files, not just filenames. Omit status for a comment or answer only. For progress use in_progress, for a blocker needing user action use blocked, and for a delivery awaiting acceptance use in_review. Revised deliverables can be submitted with in_review even during review. A status update already includes its explanation. Only add detail for useful additional content. The host controls review, notifications and publication.",
+        description: "Report a material change once: in_progress for progress, blocked for a blocker requiring user action, in_review to submit a delivery. For Q&A reply directly; the host preserves the answer. Omit status for a standalone comment. Submit an authorized revision directly with in_review or use in_progress to start longer work. Deliver requested files with bot_deliver_files before claiming delivery. If reporting is unavailable or a receipt says retryable=false, stop reporting and return existing findings in your final reply. Never redo work to retry a report.",
         schema: z.object({
           ...reportFields,
           status: reportStatus.optional(),

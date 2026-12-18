@@ -1,0 +1,36 @@
+--- probe.cjs
++++ probe.cjs
+@@ -92,17 +92,6 @@
+       reminder:user.at(-1)?.includes("请只用已有结果调用一次") ?? false,
+       lastGuard:text(messages.findLast(m => m.role === "tool")?.content).includes("WORK_UPDATE_UNAVAILABLE"),
+       http:null, source:"real" }
+-    if(scenario==="pages"){
+-      const results=messages.filter(m=>m.role==="tool")
+-      observed.attachments=messages.flatMap(m=>m.tool_calls??[]).filter(c=>c.function.name==="bot_deliver_files").map(c=>{
+-        let files
+-        try { files=JSON.parse(c.function.arguments).files } catch {}
+-        const content=text(results.find(r=>r.tool_call_id===c.id)?.content)
+-        return { shape:Array.isArray(files)?files.map(v=>typeof v==="string"?"string":typeof v==="object"?"object":typeof v):typeof files,
+-          result:content.includes("bot-file-delivery")?"receipt":content.includes("did not match expected schema")?"schema":
+-          content.includes('"ok":false')?"error":"unknown" }
+-      })
+-    }
+     report.requests.push(observed)
+     save()
+     if (!injected && worker && injectBusy) {
+@@ -211,15 +200,6 @@
+         blocked:w.blockedInfo?.kind??null,result:w.resultConclusion?.kind??null}
+     },work.id)
+     if(failedTransport)throw Error("relay_failure")
+-    if(state.tasks.includes("waiting_user") && scenario==="pages"){
+-      const approval=await page.evaluate(id=>window.api.bots.board.pendingApproval(id),work.id)
+-      if(approval && !step.waitStarted) {
+-        step.waitStarted=now()
+-        step.pending=approval.toolName
+-        save()
+-      }
+-      if(step.waitStarted && Date.now()-Date.parse(step.waitStarted)>4000)throw Error("awaiting_approval")
+-    }
+     if(!state.busy&&state.tasks.length) {
+       if(!quietSince) quietSince=Date.now()
+       if(Date.now()-quietSince>900) {

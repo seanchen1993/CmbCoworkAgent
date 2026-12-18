@@ -109,10 +109,11 @@ import {
   botMockMetadataSafe,
   botMockRemotePolicy,
 } from "./mock-runtime-policy"
-import { buildBotPrompt, buildBotTurnContext, buildBotStoppedTaskPrompt, buildBotWorkStatusPrompt, isBotMainUserTurn, isBotCommunicationTurn, BOT_COMMUNICATION_BLOCKED_TOOLS } from "./prompt"
+import { buildBotPrompt, buildBotTurnContext, buildBotWorkTurnContext, workTurnClock, buildBotStoppedTaskPrompt, buildBotWorkStatusPrompt, isBotMainUserTurn, isBotCommunicationTurn, BOT_COMMUNICATION_BLOCKED_TOOLS } from "./prompt"
 import { getAvailableModelConfigOrDefault, getModelConfigByRef, toModelRef } from "../models/registry"
 import { isBotMemoryEnabled } from "./memory-policy"
 import { formatTaskWakeups, taskWakeupUserMessage } from "./task-wakeup"
+import { supportsWorkUpdates, workUpdateAccess } from "./work-update-policy"
 import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { isBotGroupPass } from "../../shared/bots/group-discussion"
 import { withCheckpointer, hasPendingApprovalForRuntimeThread } from "../agent/runtime"
@@ -202,6 +203,8 @@ function boardTurnContext(
   wakeups?: readonly BotSchedule[],
   supplement = false
 ): string {
+  // The wakeup message already carries its title and current schedule.
+  if (task.origin.kind === "schedule" && task.origin.taskWakeup) return "本轮来源：定时核查。"
   const title = work.title ? `任务标题：${work.title}。` : ""
   const plans = formatTaskWakeups(wakeups)
   const context = [title, plans].filter(Boolean).join("\n")
@@ -212,21 +215,7 @@ function boardTurnContext(
     : isBoardCommentTurn(task)
       ? supplement ? "任务详情页补充评论" : "任务详情页评论"
       : "对话消息"
-  const reviewQuestion = work.boardStatus === "in_review" && isBoardCommentTurn(task)
-  const blockedQuestion = work.boardStatus === "blocked" && isBoardCommentTurn(task)
-  let guidance = "处理完本次输入后调用 bot_work_update 汇报。仅答疑时省略 status，提交成果用 in_review，继续处理用 in_progress，需要用户解除阻塞用 blocked。"
-  if (task.origin.kind === "schedule") {
-    guidance = "遵守任务的静默条件。有需要用户看到的变化时调用 bot_work_update 汇报。"
-  } else if (blockedQuestion) {
-    guidance = "用户正在针对当前阻塞原因提问。请直接调用 bot_work_update（省略 status）回复评论，不要修改任务状态，也不要调用 bot_work_set_followup。"
-  } else if (work.completionPolicy === "chat_continuous") {
-    guidance = "调用 bot_work_update 回复用户评论，省略 status。"
-    if (reviewQuestion) guidance += "审核中答疑不得修改任务状态，也不得调用 bot_work_set_followup。"
-  } else if (reviewQuestion) {
-    guidance = '如果用户只是针对当前成果提问，请直接调用 bot_work_update（省略 status）回复评论，不得修改任务状态，也不得调用 bot_work_set_followup。仅当用户明确要求继续执行、修改或安排定时跟进时，才先调用 bot_work_update(status="in_progress") 恢复进行中。'
-  }
-  const status = work.boardStatus ? `Current board status: ${work.boardStatus}. ` : ""
-  return `\n${context ? context + "\n" : ""}${status}本轮来源：${source}。${guidance}`
+  return [context, "本轮来源：" + source + "。"].filter(Boolean).join("\n")
 }
 
 function resumedWorkInputMessage(input: NonNullable<Extract<BotTask["origin"], { kind: "work" }>["resumedUserInput"]>) {
@@ -845,10 +834,7 @@ export function createLocalBotRunPort(
       let shouldYield: (() => boolean) | undefined
       let yielded = false
       let reminded = false
-      const allowWorkOutcome = Boolean(task.workId && !work?.featureSlug &&
-        (task.origin.kind === "user" || task.origin.kind === "work" || task.origin.kind === "schedule") &&
-        (work?.completionPolicy !== "chat_continuous" || (task.origin.kind === "schedule" && task.origin.taskWakeup) ||
-          (!task.legacyWorkUpdates && isBoardCommentTurn(task))))
+      const updateBoard = supportsWorkUpdates(task, work) ? work : undefined
       let transferredCommand = false
       let stopQuestionCapture = (): void => {}
       const approvalRequestIds = new Set<string>()
@@ -1002,16 +988,14 @@ export function createLocalBotRunPort(
           const browserPrefix = literalMessage.startsWith(BOT_BROWSER_PROMPT_PREFIX)
             ? BOT_BROWSER_PROMPT_PREFIX
             : ""
-          const boardContext = work && !work.featureSlug && !task.legacyWorkUpdates
-            ? boardTurnContext(
-                message,
-                getHost().getWork(bot.id, work.id),
-                allowWorkOutcome,
-                getHost().listBoardWorkWakeups?.(work.id),
-                true
-              )
-            : ""
-          const boardSuffix = boardContext ? `\n\n<bot_runtime_context event="user_request">${boardContext}\n</bot_runtime_context>` : ""
+          const current = work && !work.featureSlug && !task.legacyWorkUpdates
+            ? getHost().getWork(bot.id, work.id) : undefined
+          const details = current && boardTurnContext(message, current, !!updateBoard,
+            getHost().listBoardWorkWakeups?.(current.id), true)
+          const boardContext = current && updateBoard
+            ? buildBotWorkTurnContext(message, current, workUpdateAccess(task, current), undefined, [], details)
+            : details
+          const boardSuffix = boardContext ? `\n\n<bot_runtime_context event="task_execution">\n${boardContext}\n</bot_runtime_context>` : ""
           const result = await steerAgentRun({
             threadId: task.threadId,
             owner: "bot",
@@ -1877,6 +1861,8 @@ export function createLocalBotRunPort(
             ? workRoutingMessage(projectedInput, task.origin.sourceContext.routingNoteLength) : projectedInput
           const activeWakeups = work && !work.featureSlug && !task.legacyWorkUpdates
             ? getHost().listBoardWorkWakeups?.(work.id) : undefined
+          const access = workUpdateAccess(task, updateBoard)
+          const writable = access === "report"
           const sourcedMessage =
             (task.origin.kind === "bot"
               ? [
@@ -1897,7 +1883,7 @@ export function createLocalBotRunPort(
               : task.origin.kind === "schedule"
                 ? task.origin.taskWakeup
                   ? literalBotSkillMarker(taskWakeupUserMessage(task, task.origin, work?.lastCheck, {
-                      title: work?.title, activeWakeups
+                      title: work?.title, activeWakeups, writable
                     }))
                   : `例行任务：\n\n${literalBotSkillMarker(task.message)}`
                 : task.origin.kind === "discussion"
@@ -1916,21 +1902,19 @@ export function createLocalBotRunPort(
           // Reuse the existing end-of-turn gate. Never replay business actions
           // or infer acceptance from a text-only reply.
           const boardContext = work && !work.featureSlug && !task.legacyWorkUpdates
-            ? boardTurnContext(task, work, allowWorkOutcome, activeWakeups) : ""
-          const checkSubmission = allowWorkOutcome && work && needsBoardResponse(task, work) ? () => {
+            ? boardTurnContext(task, work, !!updateBoard, activeWakeups) : ""
+          const checkSubmission = writable && !task.legacyWorkUpdates && work && needsBoardResponse(task, work) &&
+            !(isBoardCommentTurn(task) && work.boardStatus === "in_review") ? () => {
             if (reminded || signal.aborted || yielded || superseded || !getHost().needsWorkUpdate(task.id)) return
             reminded = true
-            if (work.completionPolicy === "chat_continuous")
-              return "请只用已有结果调用一次 bot_work_update 回复用户，省略 status，不要重新执行任务。"
             const status = getHost().getWork(bot.id, work.id).boardStatus
-            if (status === "blocked")
-              return "当前任务状态为 blocked。请只用已有结果调用一次 bot_work_update 回复用户，省略 status，不要重新执行任务。"
+            if (status !== "in_progress" && status !== "in_review") return
             return `当前任务状态为 ${status}。请只用已有结果调用一次 bot_work_update，不要重新执行任务。` +
               (status === "in_review" ? "仅答疑时省略 status，提交新成果仍用 in_review。" : "提交验收用 in_review。") +
               "继续处理用 in_progress，需要用户解除阻塞用 blocked。"
           } : undefined
           const channelPolicy = simulated
-              ? botMockRemotePolicy(isBotMemoryEnabled(bot), allowImInput, allowWorkOutcome, Boolean(task.workId))
+              ? botMockRemotePolicy(isBotMemoryEnabled(bot), allowImInput, !!updateBoard, Boolean(task.workId))
               : {
                   disableScheduler: true,
                   ...(reporting ? { disableHooks: true } : {}),
@@ -2004,6 +1988,10 @@ export function createLocalBotRunPort(
                       : message
             })
           const promptMemories = isBotMemoryEnabled(bot) ? memory.forPrompt(bot.id, memoryContext) : []
+          const workGoal = work ? getHost().workPromptGoal(bot.id, work.id) : undefined
+          // Checkpoint resumption has no new user message. It keeps the original input and its context.
+          const workTurn = updateBoard && !resumeCheckpointId
+            ? buildBotWorkTurnContext(task, updateBoard, access, workGoal, promptMemories, boardContext) : undefined
           const scopedPeerThread = task.threadId.startsWith("app-peer-") || task.threadId.startsWith("im-peer-")
           const copiedChat = !work && !reporting && !resultContext && scope?.mode === "independent" && !scopedPeerThread
             ? getHost().threadContexts.copiedHistory(bot.id, task.threadId) : undefined
@@ -2023,7 +2011,7 @@ export function createLocalBotRunPort(
           const groupPublicationHint = groupMode
             ? groupMode === "manual"
               ? "\nThis group uses manual progress reports. Handle questions and final results in the original group. Do not promise a separate automatic progress update."
-              : allowWorkOutcome ? `\nWhen a confirmed change affects an existing group commitment and substantial work remains, use ${task.legacyWorkUpdates ? "bot_work_report_outcome" : "bot_work_update"} with deliveryChange before continuing. If the final answer is already within reach, give one final result with the change.` : ""
+              : writable ? `\nWhen a confirmed change affects an existing group commitment and substantial work remains, use ${task.legacyWorkUpdates ? "bot_work_report_outcome" : "bot_work_update"} with deliveryChange before continuing. If the final answer is already within reach, give one final result with the change.` : ""
             : ""
           const eventContext = groupPublicationHint +
             (canQueueGroupInput && !work && !reporting && !resultContext && !(task.origin.kind === "user" && task.origin.workReference)
@@ -2034,6 +2022,12 @@ export function createLocalBotRunPort(
                 (copiedChat.next ? "\nRead other messages in this same copy with bot_group_chat_history." : "")
               : "") +
             (communication ? buildBotTurnContext(task, promptMemories, undefined, resultContext?.delivery?.review) : "") +
+            (resultAccess?.fileChoices?.length && !resultContext?.selectionReason
+              ? "\n\nThe files in fileChoices are staged in the task. For attachments the user requested, select their evidenceIds with bot_work_result_select_files before replying. Leave all other files in the task."
+              : "") +
+            (resultContext?.outcome?.state === "failed" && resultContext.remainingRepairs > 0
+              ? "\n\nCheck the original request for authorized retries. If it requested a retry of this transient failure and no completed or uncertain side effect would be repeated, use bot_work_result_continue for the missing step only."
+              : "") +
             (resultContext?.selectionReason ? "\n\nThe worker flagged a version choice. Automatic attachment selection is on hold. If the requested version is identifiable, use bot_work_result_select_files with its exact evidenceId before replying. Otherwise explain the outstanding choice; do not describe an attachment as delivered." : "") +
             (communication && !sharedMain && !reporting && !resultContext ? `\n\nWorking directory for short local actions: ${JSON.stringify(workspacePath)}` : "") +
             (workInputs ? botWorkInputPrompt(workInputs) : "") +
@@ -2410,13 +2404,14 @@ export function createLocalBotRunPort(
                     waiting(false)
                   }
                 },
-                extraSystemPrompt: buildBotPrompt(bot, task, workspacePath, promptMemories, work ? getHost().workPromptGoal(bot.id, work.id) : undefined, workflowHandoff,
-                  allowWorkOutcome ? work : undefined) +
-                  (communication ? "" : eventContext),
-                botTurnContext: communication || projectKnowledgeContext || boardContext ? {
-                  event: resultContext ? "task_result_review" : reporting ? "task_result" : task.origin.kind === "introduction" ? "introduction" : "user_request",
+                extraSystemPrompt: buildBotPrompt(bot, task, workspacePath, promptMemories, workGoal, workflowHandoff, updateBoard) +
+                  (communication || workTurn ? "" : eventContext),
+                botTurnContext: workTurn ? {
+                  event: "task_execution", text: [workTurn, eventContext, projectKnowledgeContext].filter(Boolean).join("\n")
+                } : communication || projectKnowledgeContext || boardContext ? {
+                  event: task.workId && boardContext ? "task_execution" : resultContext ? "task_result_review" : reporting ? "task_result" : task.origin.kind === "introduction" ? "introduction" : "user_request",
                   ...(passiveWork !== undefined ? { passiveWork } : {}),
-                  text: (communication ? eventContext : "") + projectKnowledgeContext + boardContext
+                  text: [task.workId && boardContext ? workTurnClock() : "", communication ? eventContext : "", projectKnowledgeContext, boardContext].filter(Boolean).join("\n")
                 } : undefined,
                 botCommunication: communication,
                 foregroundWorkBudget,
@@ -2432,7 +2427,7 @@ export function createLocalBotRunPort(
                     : checkSubmission,
                 additionalTools: sharedMainTools ?? [...resultTools, ...knowledgeTools, ...copiedHistoryTool, ...(mock
                     ? [
-                        ...createBotWorkTools(task, getHost, signal, waiting, allowWorkOutcome, work, toolReferences),
+                        ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences),
                         ...scopedMemoryTools(),
                         ...(!simulated
                           ? [
@@ -2543,7 +2538,7 @@ export function createLocalBotRunPort(
                           (task.origin.kind === "user" || task.origin.kind === "introduction" || reporting || profileContinuationRequest)
                             ? [...(!work ? [createBotGroupListTool(task, getHost, signal)] : []), createBotGroupMessageTool(task, getHost, signal, () => {})]
                             : []),
-                          ...createBotWorkTools(task, getHost, signal, waiting, allowWorkOutcome, work, toolReferences),
+                          ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences),
                           ...createBotDeliveryTools(workspacePath, signal, captureDeliveredFiles, peerDelivery, false,
                             storageRoot, work?.id, desktopWork
                               ? reference => getHost().acceptedDeliveryInputFile?.(task.id, reference, historyStorage)

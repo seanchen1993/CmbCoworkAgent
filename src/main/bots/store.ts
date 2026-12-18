@@ -1956,6 +1956,14 @@ export class BotStore {
     return work?.botId === botId ? work : undefined
   }
 
+  // Check a pending submission reminder without fetching activity, publications or history.
+  workUpdateBoard(workId: string) {
+    return this.rows(`SELECT w.id,w.bot_id AS botId,w.board_epoch AS boardEpoch,w.board_status AS boardStatus,
+      w.feature_slug AS featureSlug,w.completion_policy AS completionPolicy FROM bot_work_items w
+      WHERE w.id=? AND w.deleting=0 AND ${VISIBLE_BOARD_WORK}`, [workId])[0] as
+        Pick<BotBoardWorkItem, "id" | "botId" | "boardEpoch" | "boardStatus" | "featureSlug" | "completionPolicy"> | undefined
+  }
+
   private getBoardWorkIfAttached(workId: string): BotBoardWorkItem | undefined {
     const row = this.rows("SELECT bot_id FROM bot_work_items WHERE id=? AND detached=0", [workId])[0]
     return row ? this.readWork(String(row.bot_id), workId) : undefined

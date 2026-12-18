@@ -6,7 +6,7 @@ import { BOT_WORK_RECEIPT, projectPassiveWork, type PassiveWork } from "./bot-pa
 
 /** Supplied only by the local Bot host, never inferred from user text or thread metadata. */
 export interface BotTurnContext {
-  event: "user_request" | "introduction" | "task_result" | "task_result_review"
+  event: "user_request" | "introduction" | "task_result" | "task_result_review" | "task_execution"
   text: string
   /** A quoted task or report supplies its own snapshot. null invalidates preceding deltas. */
   passiveWork?: PassiveWork | null

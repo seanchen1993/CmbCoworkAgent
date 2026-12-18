@@ -801,12 +801,14 @@ function createRuntimePromptToolPolicy(input: {
   agentMode: AgentMode
   memoryEnabled: boolean
   botCommunication?: boolean
+  botTaskExecution?: boolean
 }): RuntimePromptToolPolicy {
   const isProjectMode = Boolean(input.featureId) || input.isHarnessProjectSession === true
+  const includeCurrentTime = !isProjectMode && !input.botCommunication && !input.botTaskExecution
   return {
     isProjectMode,
-    includeCurrentTime: !isProjectMode && input.botCommunication !== true,
-    includeTimestampRule: !isProjectMode && input.botCommunication !== true,
+    includeCurrentTime,
+    includeTimestampRule: includeCurrentTime,
     includeMemory: input.memoryEnabled && isMemoryAllowedForProjectMode(input.featureId),
     includeCodeExecRoute: !isProjectMode && input.agentMode !== "coordinator",
     includeSavedCodeExecTools: true,
@@ -5313,6 +5315,8 @@ export interface CreateAgentRuntimeOptions {
   mainMiddleware?: Array<ReturnType<typeof createMiddleware>>
   /** Trusted host main-Bot role; never inherited by independent/project executors. */
   botCommunication?: boolean
+  /** The independent task receives its clock with the current input. Keep its normal execution tools. */
+  botTaskExecution?: boolean
   /** Host-only result event gate; preserves the main Bot's model-visible tool definitions. */
   botResultReport?: boolean
   botResultReview?: boolean
@@ -5666,7 +5670,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     isHarnessProjectSession,
     agentMode,
     memoryEnabled: memoryEnabledForThread,
-    botCommunication: options.botCommunication
+    botCommunication: options.botCommunication,
+    botTaskExecution: options.botTaskExecution
   })
   const skillVisibility: ProjectModeSkillScope = {
     projectMode: runtimePolicy.isProjectMode,

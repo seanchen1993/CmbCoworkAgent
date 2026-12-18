@@ -10,11 +10,13 @@ export function isBoardCommentTurn(task: BotTask): boolean {
 }
 
 export function needsBoardResponse(task: BotTask, work: BotWorkSummary): boolean {
-  if (task.legacyWorkUpdates || task.mockSource || task.workId !== work.id || work.featureSlug) return false
+  // A group repair can carry the original audience on the origin instead of mockSource.
+  // Its final reply goes back through the parent Bot, just as on the first execution.
+  if (task.mockSource || task.origin.groupReplySource || task.workId !== work.id || work.featureSlug) return false
   if (work.boardStatus === "blocked") return isBoardCommentTurn(task)
   if (work.boardStatus !== "in_progress" && work.boardStatus !== "in_review") return false
   if (task.origin.kind === "work") return work.completionPolicy !== "chat_continuous"
-  if (task.origin.kind !== "user" || task.origin.groupReplySource) return false
+  if (task.origin.kind !== "user") return false
   return isBoardCommentTurn(task) || (work.completionPolicy !== "chat_continuous" &&
     (work.taskOriginKind === "manual" || task.requestId.startsWith("work-start-") || task.requestId.startsWith("board-reject-")))
 }

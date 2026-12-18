@@ -44,7 +44,7 @@ import { BotMessageActions } from "@/components/bots/BotMessageActions"
 import { BotDeliveredFiles } from "@/components/bots/BotDeliveredFile"
 import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import { botExecutionIssueLabel, botToolResultStatus } from "@/lib/bot-tool-result-status"
-import { isBotExecutionTool, visibleBotDelivery } from "@/lib/bot-execution-visibility"
+import { visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import {
   CornerDownRight,
   Reply,
@@ -1441,15 +1441,12 @@ function MessageBubbleImpl({
                   </React.Fragment>
                 )
 
-              if (presentation === "bot" && !showExecutionDetails && foldedToolCalls.has(toolId)) return null
-
-              if (
-                presentation === "bot" &&
-                !showExecutionDetails &&
-                (isBotExecutionTool(resolvedToolCall, result) ||
-                  resolvedToolCall.name === "bot_deliver_files") &&
-                (inferredStatus === "failed" || inferredStatus === "interrupted")
-              )
+              // Compact Bot chat shows product cards above and only unresolved
+              // user-facing actions below. Never fall back to a raw tool error.
+              if (presentation === "bot" && !showExecutionDetails) {
+                if (foldedToolCalls.has(toolId) || (inferredStatus !== "failed" && inferredStatus !== "interrupted")) return null
+                const label = botExecutionIssueLabel(resolvedToolCall)
+                if (!label) return null
                 return (
                   <div key={toolId} className="bot-execution-issue">
                     <button
@@ -1459,7 +1456,7 @@ function MessageBubbleImpl({
                       onClick={() => toggleToolExpansion(toolId, isHtmlTool)}
                     >
                       <Info size={14} aria-hidden="true" />
-                      <span>{botExecutionIssueLabel(resolvedToolCall, inferredStatus === "interrupted")}</span>
+                      <span>{label}</span>
                       {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                       <span className="sr-only">查看执行详情</span>
                     </button>
@@ -1475,23 +1472,7 @@ function MessageBubbleImpl({
                     )}
                   </div>
                 )
-
-              if (
-                presentation === "bot" &&
-                !showExecutionDetails &&
-                isBotExecutionTool(resolvedToolCall, result) &&
-                  (inferredStatus === "running" ||
-                    inferredStatus === "completed" ||
-                    inferredStatus === "queued" ||
-                    inferredStatus === "awaiting_approval")
-              )
-                return null
-
-              // Bot chat has explicit product cards above; unknown tool families
-              // must never fall back to the developer transcript UI. Full details
-              // remain available through the existing execution-process toggle.
-              if (presentation === "bot" && !showExecutionDetails)
-                return null
+              }
 
               if (compact && (resolvedToolCall.name === "workflow" || resolvedToolCall.name === "structured_output")) {
                 const displayStatus = (result && getCompactToolResultStatus(resolvedToolCall, result, inferredStatus)) ?? inferredStatus

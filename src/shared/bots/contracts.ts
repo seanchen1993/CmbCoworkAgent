@@ -259,6 +259,7 @@ export type BotTaskOrigin = {
       kind: "user"
       /** Host-created Task Detail comment, eligible for a direct Q&A reply. */
       boardComment?: true
+      questionOnly?: true
       /** Keep blocked status for a blocked-task Q&A comment instead of resuming execution. */
       keepBlocked?: true
       controlMode?: "takeover"

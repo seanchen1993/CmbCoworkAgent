@@ -1,0 +1,47 @@
+--- probe.cjs
++++ probe.cjs
+@@ -49,9 +49,8 @@
+ console.log("Run",archive.split("/").at(-1))
+ save()
+ let model, app, page, bot, work, phase, injected = false, failedTransport = false
+-const limits = {manual:11,direct:5,repair:8,race:4,pages:15}
++const limits = {manual:11,direct:5,repair:8,race:4,pages:13}
+ const site = createServer((req,res)=>{
+-  if(req.url==="/check")return res.writeHead(200,{"content-type":"text/html"}).end("<title>fixture-ready</title>")
+   const pages={"/first":["东区",13],"/second":["西区",26]}
+   if (!Object.hasOwn(pages,req.url)) return res.writeHead(404).end()
+   const [area,total]=pages[req.url]
+@@ -147,24 +146,10 @@
+     env:{PATH:process.env.PATH,HOME:root,TMPDIR:root,CMB_COWORK_AGENT_HOME:home,CMB_TASK_CARDS_MOCK:"1",
+       CMB_E2E_DISABLE_GPU:"1",CMB_COWORK_TRACE_STORAGE_MODE:"plaintext",
+       HTTP_PROXY:"http://127.0.0.1:9",HTTPS_PROXY:"http://127.0.0.1:9",NO_PROXY:"127.0.0.1,localhost",NODE_USE_ENV_PROXY:"1"}})
+-  await app.context().route(/^https?:/,r=>{
+-    const url=new URL(r.request().url())
+-    if(site.listening && url.origin==="http://127.0.0.1:"+site.address().port &&
+-        ["/check","/first","/second"].includes(url.pathname))return r.continue()
+-    return r.abort()
+-  })
++  await app.context().route(/^https?:/,r=>r.abort())
+   page=await app.firstWindow()
+   await page.getByText("新任务",{exact:true}).first().waitFor({timeout:32000})
+   assert(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().every(w=>!w.isVisible()&&!w.isFocusable())))
+-  if(site.listening){
+-    const title=await app.evaluate(async({WebContentsView},url)=>{
+-      const view=new WebContentsView({webPreferences:{sandbox:true,contextIsolation:true}})
+-      try {await view.webContents.loadURL(url);return view.webContents.getTitle()}
+-      finally {view.webContents.close()}
+-    },"http://127.0.0.1:"+site.address().port+"/check")
+-    assert.equal(title,"fixture-ready")
+-    report.browserPreflight=true
+-  }
+ }
+ const seen = new Set()
+ function reducedCall(call, messages) {
+@@ -174,7 +159,6 @@
+   const error=typeof data?.error==="string" ? data.error : ""
+   return {name:call.name, status:call.args?.status??null, error:result ? !!(result.is_error||result.status==="error"||data?.ok===false) : null,
+     browserAction:call.name==="bot_browser"?call.args.action:undefined,
+-    browserError:call.name==="bot_browser"&&error?(error.match(/ERR_[A-Z_]+/)?.[0]??"unspecified"):undefined,
+     deliveredPngs:data?.kind==="bot-file-delivery"?data.files.filter(f=>f.name?.endsWith(".png")&&f.size>0).map(f=>f.size):undefined,
+     recorded:data?.receipt?.recorded??null, code:data?.code??(error.includes("任务已在审核中")?"REVIEW":error.includes("更新标识")?"KEY_REUSE":error.includes("上报已失效")?"STALE":error?"OTHER":null),
+     retryable:data?.retryable??null, action:data?.action??null}

@@ -180,6 +180,68 @@ function updateTool(task: BotTask, host: LocalBotHost) {
 }
 
 describe("统一任务更新与旧会话", () => {
+  it.each(["summary", "both", "answer"] as const)("旧执行只保留一条可见答复，不从文字推断状态：%s", async mode => {
+    const f = fixture()
+    const work = await f.draft("legacy")
+    await f.host.startWork(op(work, "start"))
+    const run = await f.ready(work)
+    f.db.run("UPDATE bot_tasks SET work_update_version=NULL WHERE id=?", [run.task.id])
+    if (mode === "both") f.host.addBoardComment(run.task.id, { requestKey: "details", body: "原始评论" })
+    await f.settle(run, mode === "answer" ? undefined : delivery)
+    const comments = f.store.boardTimeline(work.id).items.filter(e => e.kind === "comment")
+    expect(comments.map(e => e.body)).toEqual([
+      mode === "both" ? "原始评论" : mode === "answer" ? "审批单 A-19 核查结果" : delivery.summary
+    ])
+    expect(f.store.getBoardWork(work.id).boardStatus).toBe(mode === "answer" ? "in_progress" : "in_review")
+  })
+
+  it.each(["blocked", "newer", "cancelled"] as const)("模型请求发出后任务变化，拒绝迟到的更新且不再催报：%s", async change => {
+    const f = fixture()
+    const work = await f.draft("update-race")
+    await f.host.startWork(op(work, "start"))
+    const { task } = await f.ready(work)
+    const tools = createBotWorkTools(task, () => f.host, new AbortController().signal, undefined, f.host.canUpdateWork(task.id))
+    expect(f.host.needsWorkUpdate(task.id)).toBe(true)
+    const status = change === "newer" ? "in_progress" : change
+    expect(f.store.transitionBoardStatusWithCas(work.id, task.claimedBoardEpoch!, "in_progress", status, {
+      bumpEpoch: change !== "blocked",
+      ...(change === "blocked" ? { blocked: { kind: "browser" as const, reason: "需要登录", sinceAt: now } } : {})
+    })).toBe(true)
+    expect(f.host.canUpdateWork(task.id)).toBe(false)
+    expect(f.host.needsWorkUpdate(task.id)).toBe(false)
+    for (const [name, args] of [
+      ["bot_work_update", delivery], ["bot_work_update", { summary: "迟到的答复" }],
+      ["bot_work_comment_add", { requestKey: "late", body: "迟到的评论" }], ["bot_work_report_outcome", delivery]
+    ] as const) {
+      const tool = tools.find(t => t.name === name)!
+      const message = await tool.invoke({ type: "tool_call", name, id: name, args })
+      expect(message.status).toBe("error")
+      expect(JSON.parse(String(message.content))).toMatchObject({
+        ok: false, code: "WORK_UPDATE_UNAVAILABLE", retryable: false, recovery: expect.stringContaining("Do not retry")
+      })
+    }
+    expect(f.store.pendingWorkUpdate(task.id)).toBeUndefined()
+    expect(f.store.getBoardWork(work.id).boardStatus).toBe(status)
+    expect(f.store.boardTimeline(work.id).commentCount).toBe(0)
+  })
+
+  it("同一轮浏览器接管结束后，恢复上报和手动任务的提交提醒", async () => {
+    const f = fixture()
+    const draft = await f.draft("resume-update")
+    await f.host.startWork(op(draft, "start"))
+    const run = await f.ready(draft)
+    const epoch = run.task.claimedBoardEpoch!
+    expect(f.store.transitionBoardStatusWithCas(draft.id, epoch, "in_progress", "blocked", {
+      blocked: { kind: "browser", reason: "需要登录", sinceAt: now }
+    })).toBe(true)
+    expect(f.host.canUpdateWork(run.task.id)).toBe(false)
+    expect(f.store.transitionBoardStatusWithCas(draft.id, epoch, "blocked", "in_progress")).toBe(true)
+    expect(f.host.canUpdateWork(run.task.id)).toBe(true)
+    expect(f.host.needsWorkUpdate(run.task.id)).toBe(true)
+    await f.settle(run, delivery)
+    expect(f.store.getBoardWork(draft.id).boardStatus).toBe("in_review")
+  })
+
   it("手动交办缺少汇报时保留可见结论，不推断状态或暴露思考过程", async () => {
     const f = fixture()
     const work = await f.draft("missing")
@@ -219,6 +281,42 @@ describe("统一任务更新与旧会话", () => {
     expect(f.host.boardTimeline(work.id).items.filter(e => e.kind === "comment").map(e => e.body))
       .toEqual(["正式结果", "金额依据？", "审批单 A-19 核查结果"])
     expect(f.errors).not.toHaveBeenCalled()
+  })
+
+  it("提问模式只追加答复，即便模型误报交付或尝试开始修改也保留原验收和附件", async () => {
+    const f = fixture()
+    const work = await f.draft("review-question")
+    await f.host.startWork(op(work, "start"))
+    const first = await f.ready(work)
+    const file = { name: "清单.csv", filePath: "/清单.csv", size: 1, attachmentPath: "/first/清单.csv" }
+    f.host.recordBoardDelivery(first.task.id, { files: [file], callId: "send", messageId: "original" })
+    f.host.updateWorkProgress(first.task.id, { status: "in_review", summary: "17+26=43" })
+    await f.settle(first)
+    const review = await f.host.board.get(work.id)
+    await f.host.commentBoardWork({ ...op(review, "question"), questionOnly: true, message: "甲批是多少件？" })
+    const answer = await f.ready(work)
+    const id = answer.task.id
+    expect(f.store.getTask(id).origin).toMatchObject({ boardComment: true, questionOnly: true })
+    expect(f.host.needsWorkUpdate(id)).toBe(false)
+    expect(() => f.host.setBotWorkFollowup(id, { cancel: true })).toThrow("本轮仅支持提问")
+    const update = updateTool(answer.task, f.host)
+    for (const status of ["in_review", "in_progress", "blocked"]) {
+      const msg = await update.invoke({ type: "tool_call", id: status, name: update.name,
+        args: { status, summary: "不能替换" } })
+      expect(msg.status).toBe("error")
+      expect(JSON.parse(String(msg.content))).toMatchObject({
+        ok: false, code: "WORK_UPDATE_UNAVAILABLE", retryable: false, action: "return_final_answer"
+      })
+    }
+    expect(f.store.pendingWorkUpdate(id)).toBeUndefined()
+    f.host.recordBoardDelivery(id, { files: [{ ...file, attachmentPath: "/wrong/清单.csv" }], callId: "late", messageId: "later" })
+    answer.resolve({ state: "completed", result: "17 件" })
+    await vi.waitFor(() => expect(f.store.getTask(id).state).toBe("completed"))
+    const after = await f.host.board.get(work.id)
+    expect(after).toMatchObject({ boardStatus: "in_review", boardEpoch: review.boardEpoch, reviewInfo: review.reviewInfo })
+    expect(after.attachments).toEqual(review.attachments)
+    expect(f.host.boardTimeline(work.id).items.filter(e => e.actor === "bot" && e.kind === "comment")
+      .map(e => e.body)).toEqual(["17+26=43", "17 件"])
   })
 
   it("审核中可直接补交同名文件，刷新验收信息并按轮次显示附件，也能上报阻塞", async () => {
@@ -631,11 +729,20 @@ describe("M1a 任务看板生命周期", () => {
         boardStatus: "blocked", blockedInfo: { kind: "execution_failed", reason: "二次连接超时" }
       }))
     } else {
-      await f.settle(retry, outcome === "提交验收" ? delivery : undefined)
+      if (outcome === "提交验收") {
+        expect(f.host.canUpdateWork(retry.task.id)).toBe(true)
+        const tool = updateTool(retry.task, f.host)
+        for (const id of ["submit", "repeat"]) {
+          const result = await tool.invoke({ type: "tool_call", name: tool.name, id, args: delivery })
+          expect(JSON.parse(String(result.content))).toMatchObject({ receipt: { recorded: true } })
+        }
+      }
+      await f.settle(retry)
       await vi.waitFor(() => expect(f.store.getBoardWork(work.id)).toMatchObject({
         boardStatus: outcome === "提交验收" ? "in_review" : "in_progress", blockedInfo: null,
         resultConclusion: { kind: "ready" }
       }))
+      expect(f.host.boardTimeline(work.id).commentCount).toBe(outcome === "提交验收" ? 1 : 0)
     }
     expect(f.host.boardTimeline(work.id).items.slice(0, 2)).toMatchObject([
       { toStatus: "blocked", body: "首次连接失败" },
@@ -687,7 +794,7 @@ describe("M1a 任务看板生命周期", () => {
     for (const key of ["explicit", "fallback"]) {
       await f.host.commentBoardWork({ ...op(f.store.getBoardWork(work.id), key), message: "结果如何" })
       const run = await f.ready(work)
-      expect(() => f.host.updateWorkProgress(run.task.id, delivery)).toThrow("本轮上报已失效")
+      expect(() => f.host.updateWorkProgress(run.task.id, delivery)).toThrow("单纯答疑请省略 status")
       if (key === "explicit") f.host.updateWorkProgress(run.task.id, { summary: "已核对审批" })
       await f.settle(run)
     }
@@ -725,6 +832,7 @@ describe("M1a 任务看板生命周期", () => {
     expect(first.resultConclusion).toBeDefined()
     await f.host.commentBoardWork({ ...op(first, "ask"), message: "请解释依据" })
     const answer = await f.ready(work)
+    expect(f.host.canUpdateWork(answer.task.id)).toBe(true)
     f.host.addBoardComment(answer.task.id, { requestKey: "answer", body: "参考审批单" })
     await f.settle(answer)
     const after = f.store.getBoardWork(work.id)
@@ -736,6 +844,7 @@ describe("M1a 任务看板生命周期", () => {
     await f.host.commentBoardWork({ ...op(after, "revise"), message: "补上附录" })
     const revise = await f.ready(work)
     f.host.reportBoardOutcome(revise.task.id, { status: "in_progress", summary: "正在修改" })
+    expect(f.host.canUpdateWork(revise.task.id)).toBe(true)
     expect(f.host.workResultReviewActiveForExecution(revise.task.id)).toBe(true)
     f.host.addBoardComment(revise.task.id, { requestKey: "revision", body: "已补附录" })
     expect(f.host.boardTimeline(work.id).commentCount).toBe(3)

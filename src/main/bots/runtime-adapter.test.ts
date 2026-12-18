@@ -11,6 +11,9 @@ import { BotStore } from "./store"
 import * as chatImages from "../chat-images"
 import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages"
+import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
+import { COMPATIBILITY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
+import { appendBotTurnContext } from "../agent/bot-turn-context"
 import { StreamConverter } from "../agent/stream-converter"
 import { foregroundCommandEvidence } from "../agent/foreground-command-evidence"
 import { createStreamDataSerializer, sanitizeStreamDataForRenderer } from "../ipc/stream-data-serialization"
@@ -1841,6 +1844,52 @@ describe("Bot Runtime integration", () => {
     }
   )
 
+  it.each([false, true])("keeps task instructions and tool schemas stable across board changes (legacy=%s)", async legacy => {
+    const { createBotWorkTools } = await vi.importActual<typeof import("./work-tools")>("./work-tools")
+    const base: BotWorkItem = {
+      id: "work", botId: bot.id, threadId: "bot-work-cache", parentThreadId: bot.threadId, audienceKey: "desktop",
+      spaceId: null, projectId: null, state: "active", title: "核对", goal: "核对清单", version: 1,
+      createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0, backgroundBusy: false,
+      threadInitialized: true, taskOriginKind: "chat", completionPolicy: "review_required"
+    }
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botWorkId: base.id, botAudienceKey: "desktop" }) })
+    const prefixes = new Set<string>()
+    for (const [requestId, status, epoch, origin, writable] of [
+      ["start", "in_progress", 1, { kind: "work", dispatch: "create", sourceTaskId: "main" }, true],
+      ["blocked", "blocked", 1, { kind: "work", dispatch: "follow_up", sourceTaskId: "main" }, false],
+      ["board-comment-q", "in_review", 1, { kind: "user", boardComment: true }, true],
+      ["board-reject-r", "in_progress", 2, { kind: "user" }, true],
+      ["scheduled", "in_progress", 2, { kind: "schedule", scheduleId: "schedule" }, true],
+      ["stale", "in_progress", 2, { kind: "user" }, false]
+    ] as const) {
+      const work = { ...base, boardStatus: status, boardEpoch: epoch }
+      const input: BotTask = { ...task, id: requestId, requestId, origin, workId: work.id, threadId: work.threadId,
+        claimedBoardEpoch: requestId === "stale" ? 1 : epoch, boundBoardStatus: status,
+        ...(legacy ? { legacyWorkUpdates: true } : {}) }
+      fixture.workTools.mockImplementationOnce((...args) => createBotWorkTools(...(args as Parameters<typeof createBotWorkTools>)))
+      const lease = port(work).acquire(bot, input, work)!
+      try {
+        await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
+        const [request, , context] = fixture.start.mock.lastCall!
+        const turn = context.botTurnContext
+        expect(turn?.event).toBe("task_execution")
+        const message = appendBotTurnContext(new HumanMessage(request.message), turn)!
+        expect(message.content).toContain("Current board status: " + status)
+        expect(message.content).toContain(writable ? "Reporting is available" : "Reporting is unavailable")
+        expect(message.additional_kwargs.cmb_visible_user_message).toBe(request.message)
+        expect(context.extraSystemPrompt).not.toMatch(/Current board status:|Time sampled|核对清单/)
+        const tools = context.additionalTools!.filter(t => t.name?.startsWith("bot_work_") && !t.metadata?.[COMPATIBILITY_TOOL_METADATA_KEY])
+          .map(t => convertToOpenAITool(t))
+        expect(tools.map(t => t.function.name).filter(n => /bot_work_(update|report_outcome|comment_add)/.test(n)))
+          .toEqual(legacy ? ["bot_work_comment_add", "bot_work_report_outcome"] : ["bot_work_update"])
+        prefixes.add(JSON.stringify([tools, context.extraSystemPrompt]))
+      } finally {
+        lease.release()
+      }
+    }
+    expect(prefixes.size).toBe(1)
+  })
+
   const followup = {
     id: "followup",
     workId: "work",
@@ -1862,7 +1911,7 @@ describe("Bot Runtime integration", () => {
         id: "work", botId: bot.id, threadId: "bot-work-delivery", parentThreadId: bot.threadId, audienceKey: "desktop",
         spaceId: null, projectId: null, state: "active", title: "核对", goal: "核对清单", version: 1,
         createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0, backgroundBusy: false,
-        threadInitialized: true, taskOriginKind: "manual", completionPolicy: variant === "continuous" ? "chat_continuous" : "review_required",
+        threadInitialized: true, boardEpoch: 1, taskOriginKind: "manual", completionPolicy: variant === "continuous" ? "chat_continuous" : "review_required",
         boardStatus: variant === "answer" ? "in_review" : "in_progress"
       }
       fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botWorkId: work.id, botAudienceKey: "desktop" }) })
@@ -1870,7 +1919,8 @@ describe("Bot Runtime integration", () => {
       fixture.listWakeups.mockReturnValue([followup])
       const requestId = variant === "revision" ? "board-reject-test" : variant === "direct" ? "direct"
         : variant === "answer" || variant === "comment" ? "board-comment-test" : "work-start-work"
-      const run: BotTask = { ...task, threadId: work.threadId, workId: work.id, requestId,
+      const run: BotTask = { ...task, threadId: work.threadId, workId: work.id, requestId, claimedBoardEpoch: 1, boundBoardStatus: work.boardStatus,
+        ...(variant === "answer" ? { origin: { kind: "user" as const, boardComment: true as const, questionOnly: true as const } } : {}),
         ...(variant === "legacy" ? { legacyWorkUpdates: true } : {}) }
       const lease = port(work).acquire(bot, run, work)!
       try {
@@ -1887,7 +1937,8 @@ describe("Bot Runtime integration", () => {
         }
         if (variant === "legacy" || variant === "continuous") {
           expect(check).toBeUndefined()
-          expect(botTurnContext?.text ?? "").not.toContain("Current board status")
+          if (variant === "legacy") expect(botTurnContext?.text).toContain("Current board status: in_progress")
+          else expect(botTurnContext?.text ?? "").not.toContain("Current board status")
           return
         }
         expect(extraSystemPrompt).not.toContain("Current board status")
@@ -1895,12 +1946,12 @@ describe("Bot Runtime integration", () => {
         expect(botTurnContext?.text).toContain(variant === "revision" ? "退回修改" : variant === "direct" ? "对话消息"
           : variant === "answer" || variant === "comment" ? "任务详情页评论" : "首次启动")
         const reminder = check?.([])
-        if (variant === "updated") expect(reminder).toBeUndefined()
+        if (variant === "updated" || variant === "answer") expect(reminder).toBeUndefined()
         else expect(reminder).toContain("bot_work_update")
         if (variant === "answer") {
-          expect(reminder).toContain("省略 status")
-          expect(botTurnContext?.text).toContain("不得修改任务状态，也不得调用 bot_work_set_followup")
-          expect(botTurnContext?.text).toContain('bot_work_update(status="in_progress")')
+          expect(botTurnContext?.text).toContain("直接在最终回复中回答")
+          expect(botTurnContext?.text).toContain("不得修改任务状态")
+          expect(botTurnContext?.text).not.toContain('bot_work_update(status="in_progress")')
         }
         expect(check?.([])).toBeUndefined()
         if (variant === "start") {
@@ -1912,14 +1963,14 @@ describe("Bot Runtime integration", () => {
             expect(request.message.content).toContain("2026-12-02 09:40:00")
             expect(request.message.content).toContain("Current board status: in_review")
             expect(request.message.content).toContain("任务详情页补充评论")
-            expect(request.message.content).toContain("bot_work_update")
+            expect(request.message.content).toContain("Reporting is unavailable")
             request.onUserPromptPrepared?.(request.message.content)
             expect(request.message.beforeInject()).toBe(true)
             return { queued: true }
           })
           expect(await lease.steer!({ ...run, id: "next", requestId: "board-comment-more",
             origin: { kind: "user", boardComment: true }, message: "请补充第二章" }, () => true)).toBe(true)
-          expect(check?.([])).toContain("省略 status")
+          fixture.needsWorkUpdate.mockReturnValue(false)
           expect(check?.([])).toBeUndefined()
         }
       } finally {
@@ -1934,11 +1985,11 @@ describe("Bot Runtime integration", () => {
         id: "work", botId: bot.id, threadId: "bot-work-chat", parentThreadId: bot.threadId, audienceKey: "desktop",
         spaceId: null, projectId: null, state: "active", title: "核对", goal: "核对清单", version: 1,
         createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0, backgroundBusy: false,
-        threadInitialized: true, taskOriginKind: "chat", boardStatus: variant === "answer" ? "in_review" : "in_progress",
+        threadInitialized: true, boardEpoch: 1, taskOriginKind: "chat", boardStatus: variant === "answer" ? "in_review" : "in_progress",
         completionPolicy: panel || variant === "routine" ? "chat_continuous" : "review_required"
       }
       const run: BotTask = { ...task, threadId: work.threadId, workId: work.id,
-        requestId: variant === "comment" ? "board-comment-test" : "request",
+        claimedBoardEpoch: 1, boundBoardStatus: work.boardStatus, requestId: variant === "comment" ? "board-comment-test" : "request",
         origin: panel ? { kind: "user", ...(variant === "answer" ? { boardComment: true } : {}) }
           : { kind: "work", dispatch: "create", sourceTaskId: "parent" } }
       fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botWorkId: work.id, botAudienceKey: "desktop" }) })
@@ -1952,9 +2003,9 @@ describe("Bot Runtime integration", () => {
         expect(additionalTools?.some(tool => tool.name === "bot_work_update")).toBe(variant !== "routine")
         const reminder = checkFinalDelivery?.([])
         if (panel) {
-          expect(botTurnContext?.text).toContain("省略 status")
-          expect(reminder).toContain("调用一次 bot_work_update 回复用户，省略 status")
-          expect(reminder).not.toMatch(/in_review|in_progress|blocked/)
+          expect(botTurnContext?.text).toContain("无需调用 bot_work_update")
+          expect(reminder).toBeUndefined()
+          expect(botTurnContext?.text).toContain("本轮只答疑")
         } else if (variant === "dispatch") {
           expect(reminder).toContain("bot_work_update")
           expect(reminder).toContain("提交验收用 in_review")
@@ -1973,7 +2024,7 @@ describe("Bot Runtime integration", () => {
       id: "work", botId: bot.id, threadId: "bot-work-wakeup", parentThreadId: bot.threadId, audienceKey: "desktop",
       spaceId: null, projectId: null, state: "active", title: "核查项目", goal: "检查审批", version: 1,
       createdAt, updatedAt: createdAt, executionState: null, pendingPeers: 0, backgroundBusy: false,
-      threadInitialized: true, completionPolicy: "review_required",
+      threadInitialized: true, boardEpoch: 1, boardStatus: "in_progress", completionPolicy: "review_required",
       lastCheck: { checkedAt: Date.parse("2026-12-01T01:00:00Z"), status: "waiting_external",
         summary: "旧审批快照", waitingOn: "财务审批", lastSuccessAt: Date.parse("2026-11-30T01:00:00Z") }
     }
@@ -1992,7 +2043,7 @@ describe("Bot Runtime integration", () => {
       } }
     ] as const
     for (const origin of scheduled) {
-      const run = { ...task, id: origin.scheduleId, threadId: work.threadId, workId: work.id, createdAt, origin }
+      const run = { ...task, id: origin.scheduleId, threadId: work.threadId, workId: work.id, claimedBoardEpoch: 1, boundBoardStatus: work.boardStatus, createdAt, origin }
       const lease = runtime.acquire(bot, run, work)!
       try {
         await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
@@ -2028,6 +2079,20 @@ describe("Bot Runtime integration", () => {
       expect(context.checkFinalDelivery?.([new AIMessage("BOT_ROUTINE_SILENT")])).toBeUndefined()
       expect(context.additionalTools?.map(tool => tool.name)).toEqual(reference.additionalTools?.map(tool => tool.name))
       expect(context.shouldRaiseCompletionAttention?.()).toBe(false)
+    }
+    const stale = { ...task, id: "expired", threadId: work.threadId, workId: work.id, createdAt,
+      origin: scheduled[1], claimedBoardEpoch: 0, boundBoardStatus: work.boardStatus }
+    const lease = runtime.acquire(bot, stale, work)!
+    try {
+      await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
+      const [request, , context] = fixture.start.mock.lastCall!
+      expect(request.message).toContain("本轮无法写入任务进展")
+      expect(request.message).not.toMatch(/bot_work_(update|report_outcome|comment_add)/)
+      expect(context.botTurnContext?.text).toContain("Reporting is unavailable")
+      expect(context.extraSystemPrompt).toBe(reference.extraSystemPrompt)
+      expect(fixture.workTools.mock.lastCall?.[4]).toBe(true)
+    } finally {
+      lease.release()
     }
   })
 

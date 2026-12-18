@@ -1036,7 +1036,8 @@ export class BotBrowserService {
             await rename(temporary, destination)
             published = true
             check()
-            return JSON.stringify({ pageId: entry.id, file, mimeType: "image/png", size: image.length })
+            return JSON.stringify({ pageId: entry.id, file, mimeType: "image/png", size: image.length,
+              deliveryInput: { files: [file] } })
           } catch (error) {
             await rm(published ? destination : temporary, { force: true }).catch(() => {})
             throw error

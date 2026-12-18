@@ -1,0 +1,21 @@
+从隔离实例 main.log 提取。去掉线程标识、工作目录，参数校验消息截取首段。
+[2026-12-18T02:36:31.349Z] [INFO] [Agent] Turn tool call #1 (bot_browser)
+[2026-12-18T02:36:31.349Z] [INFO] [Agent] Turn tool call #2 (bot_browser)
+[2026-12-18T02:36:32.651Z] [INFO] [Agent] Turn tool call #3 (bot_browser)
+[2026-12-18T02:36:32.651Z] [INFO] [Agent] Turn tool call #4 (bot_browser)
+[2026-12-18T02:36:33.575Z] [INFO] [Agent] Turn tool call #5 (glob)
+[2026-12-18T02:36:34.575Z] [INFO] [Agent] Turn tool call #6 (bot_deliver_files)
+[2026-12-18T02:36:35.594Z] [INFO] [Agent] Turn tool call #7 (bot_deliver_files)
+[2026-12-18T02:36:36.265Z] [INFO] [Agent] Turn tool call #8 (bot_deliver_files)
+[2026-12-18T02:36:37.010Z] [INFO] [Agent] Turn tool call #9 (bot_deliver_files)
+[2026-12-18T02:36:37.756Z] [INFO] [Agent] Turn tool call #10 (bot_deliver_files)
+[2026-12-18T02:36:38.539Z] [INFO] [Agent] Turn tool call #11 (execute)
+[2026-12-18T02:36:38.617Z] [INFO] [Orchestrator] execute: "pwd && ls -la"
+[2026-12-18T02:36:38.617Z] [INFO] [Orchestrator] safety: needs_approval (complex shell expression — requires review)
+bot_deliver_files" error (non-fatal): Received tool input did not match expected schema\n\n✖ Invalid input\n  → at files[0]\n✖ Invalid input\n  → at files[1]
+bot_deliver_files" error (non-fatal): Received tool input did not match expected schema\n\n✖ Invalid input\n  → at files[0]\n✖ Invalid input\n  → at files[1]
+bot_deliver_files" error (non-fatal): Received tool input did not match expected schema\n\n✖ Invalid input\n  → at files[0]
+任务工作区两张 PNG 的字节数和总计，文件名已去掉
+9954
+10074
+20028
