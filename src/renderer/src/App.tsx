@@ -248,6 +248,10 @@ function AnimatedThreadSidebar({
 }
 
 function App(): React.JSX.Element {
+  useEffect(() => window.api.threads.onAgentPetOpenThread(threadId => {
+    void useAppStore.getState().selectThread(threadId)
+  }), [])
+
   const themePreference = useSyncExternalStore(
     subscribeThemePreference,
     getThemePreference,

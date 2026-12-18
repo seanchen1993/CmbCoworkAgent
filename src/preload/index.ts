@@ -1105,6 +1105,12 @@ const api = {
     }
   },
   threads: {
+    onAgentPetOpenThread: (callback: (threadId: string) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, threadId: string) => callback(threadId)
+      ipcRenderer.on("agentpet:open-thread", handler)
+      ipcRenderer.send("agentpet:navigation-ready")
+      return () => ipcRenderer.removeListener("agentpet:open-thread", handler)
+    },
     ...({
       inspectDesignAttachments: (threadId, snapshotIds) =>
         ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.inspect, { threadId, snapshotIds }),

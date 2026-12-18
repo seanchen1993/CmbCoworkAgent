@@ -1,3 +1,9 @@
+import { getCmbCoworkAgentDataRoot } from "./app-data-root"
+import { getThread } from "./db"
+import { approvalDecisionBroker } from "./agent/approval-decision-broker"
+import { getDesignApprovalOwner } from "./services/design/conversation-execution"
+import { createPetApprovalController, petApproval } from "./services/agentpet-approval"
+import { PET_NAVIGATION_READY_CHANNEL, PET_OPEN_THREAD_CHANNEL, startAgentPetBridge } from "./services/agentpet-bridge"
 import { startChatProjectReporter, stopChatProjectReporter } from "./services/chat-project-reporter"
 import { registerThreadSearchHandlers, closeThreadSearchWorker } from "./ipc/thread-search"
 import { closeDurableMessageSearchWorker } from "./thread-search/durable-message-search-client"
@@ -1662,6 +1668,59 @@ if (browserNativeMessagingHostLaunch) {
     startBuiltinModelAvailabilityRefresh()
     createWindow()
     mainWindowStartupReady = true
+    let petThread: string | undefined
+    let petRendererReady = false
+    function deliverPetThread() {
+      const window = mainWindow
+      if (!window || window.isDestroyed() || !petRendererReady || !petThread ||
+          !isTrustedRendererUrl(window.webContents.getURL(), trustedMainRendererUrl)) return
+      window.webContents.send(PET_OPEN_THREAD_CHANNEL, petThread)
+      petThread = undefined
+    }
+    ipcMain.on(PET_NAVIGATION_READY_CHANNEL, (event) => {
+      if (!mainWindow || event.sender !== mainWindow.webContents ||
+          event.senderFrame !== mainWindow.webContents.mainFrame ||
+          !isTrustedRendererUrl(event.senderFrame.url, trustedMainRendererUrl)) return
+      petRendererReady = true
+      deliverPetThread()
+    })
+    app.on("browser-window-created", (_event, window) => {
+      window.webContents.on("did-start-loading", () => {
+        if (window === mainWindow) petRendererReady = false
+      })
+    })
+    mainWindow?.webContents.on("did-start-loading", () => { petRendererReady = false })
+
+    const confirmPetApproval = createPetApprovalController(
+      approvalDecisionBroker,
+      id => Boolean(getDesignApprovalOwner(id)),
+      async (approval, type) => (await dialog.showMessageBox({
+        type: "warning",
+        title: "CmbDevClaw · 任务审批",
+        message: type === "approve" ? "仅本次允许运行此命令？" : "拒绝这次命令请求？",
+        signal: AbortSignal.timeout(60_000),
+        detail: `命令：\n${approval.command}\n\n工作目录：${approval.cwd}\n\n原因：${approval.reason || "未提供"}`,
+        buttons: ["取消", type === "approve" ? "仅本次允许" : "确认拒绝"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true
+      })).response === 1
+    )
+    void startAgentPetBridge(getCmbCoworkAgentDataRoot(), {
+      approvals: () => approvalDecisionBroker.list().map(item =>
+        petApproval(item, Boolean(getDesignApprovalOwner(item.runtimeThreadId)))),
+      openThread: (threadId) => {
+        if (!getThread(threadId)) return false
+        petThread = threadId
+        ensureMainWindowVisible()
+        deliverPetThread()
+        return true
+      },
+      confirm: confirmPetApproval
+    }).then(stop => app.once("will-quit", stop)).catch(() => {
+      console.warn("[AgentPet] 本机联动不可用")
+    })
+
     if (harnessConfigAvailable) {
       managedRunScheduler.initialize({
         async start(schedule) {
