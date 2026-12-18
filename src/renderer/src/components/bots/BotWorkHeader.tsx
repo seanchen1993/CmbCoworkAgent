@@ -3,8 +3,7 @@ import { botWorkStatus } from "@/lib/bot-work-status"
 import { useRef, useState, type ReactNode } from "react"
 import { ArrowUpRight, Check, MoreHorizontal, RotateCcw } from "lucide-react"
 import { useThreadContext } from "@/lib/thread-context"
-import { openBotWorkThreadChat, resolveBotWorkThreadForNavigation } from "@/lib/bot/work-thread-summary"
-import { useAppStore } from "@/lib/store"
+import { canOpenBotWorkInChat, openBotWorkThreadChat, resolveBotWorkThreadForNavigation } from "@/lib/bot/work-thread-summary"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import type { BotClient } from "../../../../shared/bots/contracts"
@@ -51,15 +50,8 @@ export function BotWorkHeader({
     setSaving(true)
     setError(undefined)
     try {
-      if (work.source) {
-        const result = await client.conversations.expose(work.botId, work.id)
-        if (!isCurrent()) return
-        await useAppStore.getState().loadThreads()
-        if (isCurrent()) await useAppStore.getState().selectThread(result.threadId)
-      } else {
-        const threadId = await resolveBotWorkThreadForNavigation(client, work, isCurrent)
-        if (threadId && isCurrent()) await openBotWorkThreadChat(threadContext, threadId)
-      }
+      const threadId = await resolveBotWorkThreadForNavigation(client, work, isCurrent)
+      if (threadId && isCurrent()) await openBotWorkThreadChat(threadContext, threadId)
     } catch (cause) {
       if (isCurrent()) setError(botErrorMessage(cause))
     } finally {
@@ -102,7 +94,7 @@ export function BotWorkHeader({
       </PopoverTrigger>
       <PopoverContent align="end" data-bot-popup className="bot-workspace-menu rounded-xl">
         {modelPicker}
-        {client.conversations && (!work.source || work.source.transport === "im") && (
+        {canOpenBotWorkInChat(client, work) && (
           <button
             className="flex w-full items-center gap-2 rounded-md p-2 text-left text-sm hover:bg-accent disabled:opacity-40"
             disabled={saving}

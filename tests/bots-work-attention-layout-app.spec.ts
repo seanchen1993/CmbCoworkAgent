@@ -87,7 +87,11 @@ async function verifyWorkbenchLayout(page: Page, out: string, bot: { id: string;
     await page.keyboard.press("Escape")
   }
   await page.setViewportSize({ width: 1200, height: 780 })
-  assert.equal((await header.getByRole("status").textContent())?.trim(), "已回复")
+  // The execution ended, but the task is still open until the user accepts it.
+  const current = await page.evaluate(({ bot, work }) => window.api.bots.works!.get(bot.id, work.id), { bot, work })
+  assert.equal(current.executionState, "completed")
+  assert.equal(current.boardStatus, "in_progress")
+  assert.equal((await header.getByRole("status").textContent())?.trim(), "进行中")
   const task = await taskRow.boundingBox(), other = await ordinaryRow.boundingBox()
   assert.ok(task && other && Math.abs(task.height - other.height) < 2, "managed and ordinary rows have one-line height")
   assert.equal(await taskRow.getByRole("img", { name: `由 ${bot.name} 管理` }).count(), 1)
@@ -130,7 +134,9 @@ async function main() {
     const main = page.locator(".bots-conversation")
     const header = main.locator(".bot-personal-header")
     const card = main.locator(".bot-task-attention")
-    const row = card.getByRole("button", { name: /查看今日报表.*执行已中断/ })
+    const interrupted = await page.evaluate(({ bot, work }) => window.api.bots.works!.get(bot.id, work.id), { bot, work })
+    assert.equal(interrupted.executionState, "interrupted")
+    const row = card.getByRole("button", { name: /查看今日报表.*进行中/ })
     await row.waitFor()
     await main.locator(`[data-chat-thread-id="${bot.threadId}"]`).waitFor()
     await main.getByText("报表任务已中断，你可以打开任务查看详情。", { exact: true }).waitFor()

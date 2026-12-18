@@ -1073,7 +1073,9 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
   }
   const openPreviewConversation = async () => {
     if (!preview || !previewWork || workPreviewNavigation.current.preview === preview) return
-    if (groupScopeId) { selectWork(previewWork.id); return }
+    if (previewWork.deletionPending || previewWork.deletionCommitted) return
+    // Use the same task view as the list arrow. Only detached history has no Bots view.
+    if (previewWork.conversation?.state !== "detached") return selectWork(previewWork.id)
     const intent = { preview }
     workPreviewNavigation.current = intent
     const isCurrent = () => workPreviewNavigation.current === intent &&

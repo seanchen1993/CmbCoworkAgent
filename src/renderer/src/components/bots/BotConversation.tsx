@@ -621,7 +621,7 @@ export function BotConversation({
       ...(!projectId && (!workId || userOwnsComposer) && !running && backgroundBusy ? { stopLabel: "停止后台活动" } : {}),
       busySubmitLabel: "发送消息",
       canReplyToQuestionsInComposer: Boolean(running && botTaskAcceptsUserInput(running)),
-      placeholder: workReference ? "询问进展，或补充要求…" : `给 ${bot.name} 发消息…`
+      placeholder: work || workReference ? "询问进展，或补充要求…" : `给 ${bot.name} 发消息…`
     }),
     [
       submit,

@@ -395,8 +395,8 @@ describe("Bot task preview navigation", () => {
   })
 
   it.each([
-    { linkState: "detached", deletionPending: true, canOpen: false, label: "打开聊天" },
-    { linkState: "detached", deletionPending: false, canOpen: true, label: "打开聊天" },
+    { linkState: "detached", deletionPending: true, canOpen: false, label: "打开原会话" },
+    { linkState: "detached", deletionPending: false, canOpen: true, label: "打开原会话" },
     { linkState: "bound", deletionPending: true, canOpen: false, label: "打开聊天" },
     { linkState: "bound", deletionPending: false, canOpen: true, label: "打开聊天" },
     { linkState: undefined, deletionPending: true, canOpen: false, label: "打开聊天" },

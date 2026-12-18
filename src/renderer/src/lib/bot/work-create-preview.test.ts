@@ -68,7 +68,7 @@ function workspaceFixture() {
     const thread = deferred<string>()
     const openBotWorkThreadChat = vi.fn()
     const opening = workspace("openPreviewConversation", {
-      preview: preview.current, previewWork: { id: "existing" },
+      preview: preview.current, previewWork: { id: "existing", conversation: { state: "detached" } },
       works: { current: { current: { botId: "bot", selectedId: "existing" } } },
       resolveBotWorkThreadForNavigation: () => thread.pending,
       dismissWorkPreview: workspace("dismissWorkPreview"),
@@ -197,15 +197,23 @@ async function skillFixture(target: NonNullable<QueuedMessage["botSkillTarget"]>
 }
 
 describe("task creation and skill assignment keep the main Bot chat", () => {
-  it("opens an adopted desktop task from the connected Bot preview in the current group", async () => {
+  it.each([
+    { scope: "desktop", groupScopeId: undefined, bound: false },
+    { scope: "linked desktop", groupScopeId: undefined, bound: true },
+    { scope: "connected Bot", groupScopeId: "group-A", bound: false },
+    { scope: "adopted desktop", groupScopeId: "group-A", bound: true }
+  ])("opens $scope preview in Bots without exposing the thread", async ({ groupScopeId, bound }) => {
     const { workspace } = workspaceFixture()
     const selectWork = vi.fn()
+    const resolveBotWorkThreadForNavigation = vi.fn()
     const open = workspace("openPreviewConversation", {
-      preview: { workId: "existing" }, previewWork: { id: "existing" },
-      groupScopeId: "group-A", selectedIm: null, selectWork
+      preview: { workId: "existing" },
+      previewWork: { id: "existing", conversation: bound ? { state: "bound" } : undefined },
+      groupScopeId, selectWork, resolveBotWorkThreadForNavigation
     })
     await open()
     expect(selectWork).toHaveBeenCalledExactlyOnceWith("existing")
+    expect(resolveBotWorkThreadForNavigation).not.toHaveBeenCalled()
   })
 
   it("creates a skill work from Host IDs when a retained body contains genuine closing tags and a nested example", async () => {
@@ -283,7 +291,7 @@ describe("task creation and skill assignment keep the main Bot chat", () => {
     expect(fixture.setWorkPreview.mock.calls.map(([value]) => value?.workId)).toEqual(["existing", undefined])
   })
 
-  it("preserves opening the original chat while a creation settles", async () => {
+  it("preserves opening detached history while a creation settles", async () => {
     const fixture = creationFixture()
     fixture.openWorkPreview("existing", fixture.trigger, "已有任务")
     const finishOpening = fixture.openOriginalChat()

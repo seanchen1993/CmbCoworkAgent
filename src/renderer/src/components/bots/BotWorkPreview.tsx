@@ -565,7 +565,8 @@ export function BotWorkPreview({
           onClick={onOpen}
         >
           <MessageCircle size={18} aria-hidden="true" />
-          {work?.execution?.phase === "waiting_approval" ? "前往审批" : "打开聊天"}
+          {link?.state === "detached" ? "打开原会话" :
+            work?.execution?.phase === "waiting_approval" ? "前往审批" : "打开聊天"}
         </button>
       </footer>
   </>

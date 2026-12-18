@@ -100,13 +100,26 @@
 @container (width < 17rem) {
   .workbench-task-trail {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     gap: 0 2px;
     padding: 4px 6px;
   }
   .workbench-task-trail > h2 {
     grid-row: 1;
     grid-column: 1 / -1;
+  }
+}
+@container (width < 10rem) {
+  .workbench-task-trail {
+    padding-inline: 2px;
+  }
+  .workbench-task-trail > button:first-child {
+    width: 28px;
+    justify-content: center;
+    padding: 0;
+  }
+  .workbench-task-trail > button:first-child > span {
+    display: none;
   }
 }
 /* A managed original thread stays in the workbench's chosen theme. The

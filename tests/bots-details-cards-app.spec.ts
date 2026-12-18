@@ -387,13 +387,18 @@ async function main() {
         assert.ok(!(await preview.innerText()).includes(foreign.marker))
       }
       await preview.screenshot({ path: join(artifacts, "scope-preview-" + index + ".png") })
-      if (index === 1) {
+      const openChatAndReturn = async () => {
         await preview.getByRole("button", { name: "打开聊天", exact: true }).click()
-        const back = page.getByRole("button", { name: "返回群聊「" + imTitle + "」" })
+        const back = page.getByRole("button", { name: index ? "返回群聊「" + imTitle + "」" : "返回 " + bot.name + " 主对话", exact: true })
         await back.waitFor()
-        await page.locator("main").getByText(current.marker + "已完成", { exact: true }).first().waitFor()
+        await page.locator(`main [data-chat-thread-id="${current.threadId}"]`).getByText(current.marker + "已完成", { exact: true }).first().waitFor()
+        assert.equal(await page.locator("[data-linked-bot-thread]").count(), 0)
         await back.click()
-        await targetPane.getByRole("button", { name: "前往私人主对话" }).waitFor()
+        await origin.waitFor()
+      }
+      if (index < 2) {
+        await openChatAndReturn()
+        if (index) await targetPane.getByRole("button", { name: "前往私人主对话" }).waitFor()
       } else {
         await page.keyboard.press("Escape")
         await preview.waitFor({ state: "detached" })
@@ -403,7 +408,8 @@ async function main() {
       await preview.getByRole("list", { name: "任务动态" }).getByText(current.marker + "已完成", { exact: true }).waitFor()
       await preview.getByRole("button", { name: "最近回复" }).click()
       await preview.getByText(current.marker + "已完成", { exact: true }).waitFor()
-      await origin.click({ position: { x: 20, y: 100 } })
+      if (index < 2) await openChatAndReturn()
+      else await origin.click({ position: { x: 20, y: 100 } })
       await preview.waitFor({ state: "detached" })
       if (index < 2) {
         const assertInput = async (text: string) => page.waitForFunction(expected => {

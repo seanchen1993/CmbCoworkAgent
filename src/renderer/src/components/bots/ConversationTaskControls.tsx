@@ -85,15 +85,16 @@ export function ConversationTaskTrail({ work, bot, group, originName, backLabel,
     <div className="workbench-task-trail">
       <button
         type="button"
-        className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border/80 bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+        className="inline-flex h-7 min-w-0 shrink-0 items-center justify-self-start gap-1.5 rounded-lg border border-border/80 bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring @[22rem]:max-w-[40%]"
         aria-label={backLabel}
         title={backLabel}
         onClick={onBack}
       >
         <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
-        <span className="whitespace-nowrap">{backLabel}</span>
+        <span className="truncate @[22rem]:hidden">返回</span>
+        <span className="hidden truncate @[22rem]:block">{backLabel}</span>
       </button>
-      <span aria-hidden="true" className="h-4 w-px shrink-0 bg-border" />
+      <span aria-hidden="true" className="hidden h-4 w-px shrink-0 bg-border @[17rem]:block" />
       <span className="hidden min-w-0 shrink items-center gap-1.5 text-xs text-muted-foreground @[22rem]:inline-flex @[22rem]:max-w-[26%]">
         {group
           ? <Users className="size-3.5 shrink-0" aria-hidden="true" />

@@ -121,6 +121,10 @@ const ordinaryThreadPredicate = `NOT (
       AND (
         (json_extract(${metadata}, '$.botAudienceKey') IS 'desktop'
           AND COALESCE(json_extract(${metadata}, '$.botMockBindingId'), '') IN ('', 0))
+        OR (json_type(${metadata}, '$.botLocalConversation') IS 'true'
+          AND json_extract(${metadata}, '$.botMockBindingId') IS NULL
+          AND json_extract(${metadata}, '$.botMockTransport') IS NULL
+          AND json_extract(${metadata}, '$.botAudienceKey') GLOB 'im:?*')
         OR (json_type(${metadata}, '$.botMockBindingId') IS 'text'
           AND (json_extract(${metadata}, '$.botMockTransport') IS 'im'
             OR (json_extract(${metadata}, '$.botMockTransport') IS NULL
