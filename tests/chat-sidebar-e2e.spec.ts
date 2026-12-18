@@ -196,6 +196,61 @@ async function main(): Promise<void> {
     }, first[1])
     assert.equal(invalid, true)
     pass("chat sidebar pin, move, sort, restore, unpin and stale identity checks")
+    const paths = ["order-alpha", "order-beta"].map((name) => join(isolated, name))
+    for (const path of paths) mkdirSync(path)
+    await page.evaluate(async (folders) => {
+      for (const workspacePath of folders) {
+        await window.api.threads.create({ title: "工作区排序验证", workspacePath })
+      }
+    }, paths)
+    await app.evaluate(({ BrowserWindow }) => {
+      for (const win of BrowserWindow.getAllWindows()) win.webContents.send("threads:changed")
+    })
+    const groups = page.locator('[data-workspace-group][data-workspace-sortable="true"]:visible')
+    const handle = groups.nth(1).locator("[data-workspace-handle]")
+    const heading = groups.first().locator("[data-workspace-header]")
+    const waitFirst = async (name: string) => {
+      await page!.waitForFunction((label) => {
+        const first = document.querySelector('[data-workspace-sortable="true"] [data-workspace-handle]')
+        return first?.getAttribute("data-workspace-label") === label
+      }, name)
+    }
+    await waitFirst("order-alpha")
+    await handle.hover()
+    const target = await heading.boundingBox()
+    assert.ok(target)
+    await page.mouse.down()
+    await page.mouse.move(target.x + 40, target.y + 4, { steps: 6 })
+    await page.mouse.up()
+    await waitFirst("order-beta")
+    await page.reload()
+    await waitFirst("order-beta")
+    await page.locator(`[data-sidebar-thread-id="${older}"][aria-current=true]:visible`).waitFor()
+    assert.deepEqual(await pinnedIds(), [first[0]])
+    await groups.first().locator("[data-workspace-handle]").press("Enter")
+    await page.getByRole("menuitem", { name: "下移工作区" }).click()
+    await waitFirst("order-alpha")
+    await groups.first().locator("[data-workspace-handle]").focus()
+    await groups.nth(1).locator("[data-workspace-header]").getByText("order-beta").click({
+      button: "right"
+    })
+    await page.getByRole("menuitem", { name: "上移工作区" }).click()
+    await waitFirst("order-beta")
+    await page.getByRole("menu", { includeHidden: true }).waitFor({ state: "detached" })
+    // FocusScope restores the previously active element in a timer after the exit animation.
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => {
+      setTimeout(resolve, 0)
+    })))
+    assert.equal(
+      await page.evaluate(() => (document.activeElement as HTMLElement)?.dataset.workspaceLabel),
+      "order-beta"
+    )
+    await page.getByRole("button", { name: "会话排序", exact: true }).click()
+    await page.getByRole("menuitem", { name: "恢复默认工作区排序" }).click()
+    await page.getByRole("button", { name: "恢复默认排序", exact: true }).click()
+    await page.waitForFunction(() => localStorage.getItem("threads:workspaceOrder:v1") === null)
+    assert.equal((await page.evaluate(() => window.api.threads.sidebarPreferences())).sort, "updated")
+    pass("workspace drag, reload, keyboard move and reset preserve chat selection, pins and sort")
     await row(first[1]).click({ button: "right" })
     const rename = page.getByRole("menuitem", { name: "重命名" })
     await rename.waitFor()
