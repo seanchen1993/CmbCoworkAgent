@@ -125,7 +125,6 @@ const nativeCompletion = transpile(
   [
     attentionDecision ? `const ${attentionDecision.getText(native)};` : "",
     nativeGuard("emitAppAttention"),
-    nativeGuard("showPetCompletedTaskNotice"),
     nativeGuard("notifyIfBackground", "✅ 任务完成")
   ].join("\n")
 )
@@ -174,7 +173,6 @@ async function complete({
   veto
 }: CompletionOptions = {}) {
   const attention = vi.fn()
-  const pet = vi.fn()
   const finish = vi.fn()
   const send = vi.fn()
   const publishedText = vi.fn(() => ({ groupId: "synthetic-group", messageId: "sent-message" }))
@@ -258,7 +256,6 @@ async function complete({
       message: request.message,
       getCompletedTaskTitle: () => "Synthetic",
       emitAppAttention: attention,
-      showPetCompletedTaskNotice: pet,
       notifyIfBackground,
       isBotCheckpointResumeInvoke: false,
       continueBotTaskCheckpointId: context.continueBotTaskCheckpointId,
@@ -407,7 +404,6 @@ async function complete({
   return {
     notifications: [...desktop.calls],
     attention,
-    pet,
     settled,
     context: seen[0],
     publishedText,
@@ -417,8 +413,7 @@ async function complete({
 function expectAttention(completion: Awaited<ReturnType<typeof complete>>, count: number) {
   expect({
     tray: completion.attention.mock.calls.length,
-    pet: completion.pet.mock.calls.length
-  }).toEqual({ tray: count, pet: count })
+  }).toEqual({ tray: count })
 }
 
 const schedule: BotTask["origin"] = { kind: "schedule", scheduleId: "synthetic-routine" }

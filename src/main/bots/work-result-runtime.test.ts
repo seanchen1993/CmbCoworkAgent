@@ -28,7 +28,6 @@ const f = vi.hoisted(() => ({
   mirror: vi.fn(),
   attention: vi.fn(),
   notify: vi.fn(),
-  pet: vi.fn()
 }))
 vi.mock("../agent/runtime", () => ({
   getModelInstance: (...args: unknown[]) => {
@@ -72,7 +71,6 @@ vi.mock("../services/im/remote-grant-store", () => ({ imRemoteGrantStore: { getT
 vi.mock("../agent/renderer-stream-mirror", () => ({ mirrorStandardTurnStreamToRenderer: f.mirror }))
 vi.mock("../app-attention-events", () => ({ emitAppAttention: f.attention }))
 vi.mock("../services/notify", () => ({ notifyIfBackground: f.notify }))
-vi.mock("../pet", () => ({ showPetCompletedTaskNotice: f.pet }))
 
 const bot = {
   id: "bot",
@@ -283,7 +281,6 @@ describe("Bot work result runtime", () => {
     expect(f.mirror.mock.calls.map(([, event]) => event.type)).toEqual(["turn-messages", "done"])
     expect(f.attention).toHaveBeenCalledTimes(1)
     expect(f.notify).toHaveBeenCalledTimes(1)
-    expect(f.pet).toHaveBeenCalledTimes(kind === "ready" ? 1 : 0)
     expect(f.attention).toHaveBeenCalledWith(expect.objectContaining({ kind: "task-complete" }))
     if (kind === "reported") expect(f.notify).toHaveBeenCalledWith("Bot · 任务结果已回传", "Verified")
     expect(f.invoke).not.toHaveBeenCalled()

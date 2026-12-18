@@ -26,7 +26,6 @@ import {
 } from "../db"
 import { StreamConverter } from "../agent/stream-converter"
 import { notifyAlways, stripThink } from "./notify"
-import { showPetCompletedTaskNotice } from "../pet"
 import { emitAppAttention } from "../app-attention-events"
 import {
   assertLocalThreadRunLease,
@@ -191,7 +190,6 @@ async function executeManagedInboxTask(task: ScheduledTask): Promise<void> {
     recordRun(task.id, task.name, startedAt, "ok", null)
     if (task.frequency === "once") setScheduledTaskEnabled(task.id, false)
     showTaskNotification(task.name, "ok", result.text)
-    showPetCompletedTaskNotice(task.imDeliveryContext!.inboxThreadId, task.name)
     emitAppAttention({
       kind: "task-complete",
       threadId: task.imDeliveryContext!.inboxThreadId,
@@ -460,7 +458,6 @@ async function executeTask(taskId: string): Promise<void> {
         console.log(`[Scheduler] Once task auto-disabled: ${task.name}`)
       }
       showTaskNotification(task.name, "ok", lastAssistantText)
-      showPetCompletedTaskNotice(threadId, task.name)
       emitAppAttention({
         kind: "task-complete",
         threadId,

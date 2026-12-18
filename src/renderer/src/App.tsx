@@ -79,7 +79,6 @@ import { closeDocumentPanel, useDocumentPanel } from "@/lib/document-preview-pan
 import { OverlayDrawer } from "@/components/panels/OverlayDrawer"
 import { ResourcePanelOverlay } from "@/components/panels/ResourcePanelOverlay"
 import { closeResourcePanelOverlay, openResourcePanelOverlay } from "@/lib/resource-panel-overlay-events"
-import { PetStateBridge } from "@/components/pet/PetStateBridge"
 import { DEFAULT_BROWSER_CDP_CONFIG, initializeStartupWorkspace, observeLastChat, useAppStore } from "@/lib/store"
 import { useGitChangeNoticeListener } from "@/components/git/GitChangeNotice"
 import { ThreadProvider } from "@/lib/thread-context"
@@ -819,15 +818,6 @@ function App(): React.JSX.Element {
   }, [activeRightPanelThreadId, mainView, setRightModule])
 
   useEffect(() => {
-    try {
-      // 主应用已经处于打开/查看状态，清空宠物完成任务提醒队列。
-      window.api.pet.clearCompletedTasks()
-    } catch (error) {
-      console.warn("[App] Failed to clear pet completed tasks:", error)
-    }
-  }, [activeRightPanelThreadId, mainView])
-
-  useEffect(() => {
     if (mainView !== "harness") {
       setHarnessSessionThreadId(null)
     }
@@ -1057,7 +1047,6 @@ function App(): React.JSX.Element {
     const onFocus = async (): Promise<void> => {
       try {
         await useAppStore.getState().loadThreads()
-        window.api.pet.clearCompletedTasks()
       } catch {
         // ignore
       }
@@ -1703,7 +1692,6 @@ function App(): React.JSX.Element {
           )}
         </div>
       </div>
-      <PetStateBridge />
       <ProjectAgentWorkspaceHost
         accountRevision={accountRevision}
         enabled={dashboardAllowed === true}

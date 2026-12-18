@@ -64,7 +64,6 @@ vi.mock("../agent/runtime", () => ({
   retireThreadCheckpointers: vi.fn()
 }))
 vi.mock("./notify", () => ({ notifyAlways: vi.fn(), stripThink: (text: string) => text }))
-vi.mock("../pet", () => ({ showPetCompletedTaskNotice: vi.fn() }))
 vi.mock("../app-attention-events", () => ({ emitAppAttention: vi.fn() }))
 vi.mock("./im/inbox-scheduler", () => ({ executeImInboxScheduledTask: vi.fn() }))
 vi.mock("./trusted-tool-file-preview", () => ({

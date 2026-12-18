@@ -81,7 +81,6 @@ export async function announceBotResultMessage(input: {
   attention: "task-complete" | "task-error" | "interaction"
   notificationTitle: string
   notificationBody: string
-  petTitle?: string
   mirrorTranscript?: boolean
   preserveActiveTurn?: boolean
 }): Promise<void> {
@@ -98,13 +97,6 @@ export async function announceBotResultMessage(input: {
     () => emitAppAttention({ kind: input.attention, threadId, key: `bot:${id}` }),
     () => notifyIfBackground(input.notificationTitle, input.notificationBody)
   ]
-  if (input.petTitle) {
-    const title = input.petTitle
-    send.push(async () => {
-      const { showPetCompletedTaskNotice } = await import("../pet")
-      showPetCompletedTaskNotice(threadId, title)
-    })
-  }
   for (const outlet of send) {
     try {
       await outlet()

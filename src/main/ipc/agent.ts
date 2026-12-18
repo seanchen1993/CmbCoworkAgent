@@ -199,9 +199,8 @@ import {
 } from "../storage"
 import { getDefaultModelConfig, getModelConfigByRef } from "../models/registry"
 import { resolveModel, rememberRoutingDecision, rememberRoutingFeedback, type RoutingResult } from "../routing"
-import { notifyIfBackground, stripThink } from "../services/notify"
+import { notifyIfBackground } from "../services/notify"
 import { imDesktopCompletionObserver } from "../services/im/desktop-completion"
-import { showPetCompletedTaskNotice } from "../pet"
 import { trackEvent } from "../services/event-reporter"
 import { clearAdoptionContext } from "../services/adoption-tracker"
 import {
@@ -5391,19 +5390,6 @@ function emitSkillGenerating(
   for (const win of BrowserWindow.getAllWindows()) {
     safeSendToWindow(win, "skill:generating", { threadId, phase, text })
   }
-}
-
-/**
- * 生成宠物完成气泡中展示的任务名称。
- *
- * 优先使用用户显式命名过的线程标题；如果仍是默认线程名，则退回到本轮用户消息摘要。
- */
-function getCompletedTaskTitle(threadTitle: string | undefined, message: string): string {
-  const title = threadTitle?.trim()
-  if (title && !/^Thread\s+\d{1,2}\/\d{1,2}\/\d{4}$/i.test(title)) return title
-  const prompt = stripThink(message).replace(/\s+/g, " ").trim()
-  if (!prompt) return "任务"
-  return prompt.length > 18 ? `${prompt.slice(0, 18)}...` : prompt
 }
 
 const retryCandidateByChannel = new Map<string, symbol>()
@@ -10971,10 +10957,6 @@ export function registerAgentHandlers(
               )
             }
             if (shouldRaiseCompletionAttention) {
-              showPetCompletedTaskNotice(
-                threadId,
-                getCompletedTaskTitle(thread?.title ?? undefined, message)
-              )
             }
 
             // Finish trace

@@ -5,7 +5,7 @@ const appSource = readFileSync(new URL("./App.tsx", import.meta.url), "utf8")
 
 function heavyRouteSurface(): string {
   const start = appSource.indexOf("Main content below titlebar")
-  const end = appSource.indexOf("<PetStateBridge />")
+  const end = appSource.indexOf("<ProjectAgentWorkspaceHost")
   expect(start).toBeGreaterThanOrEqual(0)
   expect(end).toBeGreaterThan(start)
   return appSource.slice(start, end)

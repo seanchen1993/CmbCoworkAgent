@@ -358,42 +358,6 @@ interface LspDownloadState {
   progress: LspDownloadProgress | null
 }
 
-interface PetManifest {
-  // 宠物资源清单，来自 pets/<directoryId>/pet.json。
-  id: string
-  directoryId: string
-  source: "builtin" | "custom"
-  key: string
-  canDelete: boolean
-  name?: string
-  displayName?: string
-  description?: string
-  spritesheetPath: string
-  frameWidth?: number
-  frameHeight?: number
-  columns?: number
-  rows?: number
-  states?: Record<string, { y: number; frames: number; fps?: number }>
-}
-
-interface PetSettings {
-  enabled: boolean
-  selectedPetKey: string | null
-}
-
-type PetState =
-  // 与主进程 PetState 保持一致，renderer 只能通过 preload 发送这些状态。
-  | "idle"
-  | "busy"
-  | "waiting"
-  | "done"
-  | "error"
-  | "crying"
-  | "prompt"
-  | "running"
-  | "interaction"
-  | "hover"
-
 const CLOSE_TO_TRAY_PROMPT_CHANNEL = "app:close-to-tray-prompt"
 const CLOSE_TO_TRAY_PROMPT_RESPONSE_CHANNEL = "app:close-to-tray-prompt-response"
 const WINDOW_CLOSE_BEHAVIOR_GET_CHANNEL = "app:get-window-close-behavior"
@@ -406,7 +370,6 @@ const AGENT_TOOL_STRATEGY_SET_CHANNEL = "app:set-agent-tool-strategy"
 const AGENT_RUNTIME_RECURSION_LIMIT_SET_CHANNEL = "app:set-agent-runtime-recursion-limit"
 const WORKFLOW_WORKTREE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-timeout"
 const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-remove-timeout"
-const PET_SETTINGS_CHANGED_CHANNEL = "pet:settingsChanged"
 
 function notifyAppAttention(kind: AppAttentionKind, threadId?: string): void {
   ipcRenderer.send(APP_ATTENTION_CHANNEL, { kind, threadId })
@@ -2339,55 +2302,6 @@ const api = {
       return () => {
         ipcRenderer.removeListener("workspace:files-changed", handler)
       }
-    }
-  },
-  pet: {
-    // 列出内置 pets/ 与 OPENWORK_DIR/pets 下可用宠物。
-    list: (): Promise<PetManifest[]> => {
-      return ipcRenderer.invoke("pet:list") as Promise<PetManifest[]>
-    },
-    getSpriteBytes: (
-      directoryId: string,
-      source?: "builtin" | "custom"
-    ): Promise<{ success: boolean; bytes?: Uint8Array; mimeType?: string; error?: string }> => {
-      return ipcRenderer.invoke("pet:getSpriteBytes", directoryId, source) as Promise<{
-        success: boolean
-        bytes?: Uint8Array
-        mimeType?: string
-        error?: string
-      }>
-    },
-    // 将业务状态同步到独立宠物窗口；动画渲染不在 renderer 主 UI 中执行。
-    setState: (state: PetState): void => {
-      ipcRenderer.send("pet:setState", state)
-    },
-    // 告知主进程主应用已打开/获得焦点，用于清空宠物完成任务提醒队列。
-    clearCompletedTasks: (): void => {
-      ipcRenderer.send("pet:clearCompletedTasks")
-    },
-    getSettings: (): Promise<PetSettings> => {
-      return ipcRenderer.invoke("pet:getSettings") as Promise<PetSettings>
-    },
-    updateSettings: (settings: Partial<PetSettings>): Promise<PetSettings> => {
-      return ipcRenderer.invoke("pet:updateSettings", settings) as Promise<PetSettings>
-    },
-    onSettingsChanged: (callback: (settings: PetSettings) => void): (() => void) => {
-      const handler = (_event: unknown, settings: PetSettings): void => callback(settings)
-      ipcRenderer.on(PET_SETTINGS_CHANGED_CHANNEL, handler)
-      return () => ipcRenderer.removeListener(PET_SETTINGS_CHANGED_CHANNEL, handler)
-    },
-    uploadCustomFolder: (): Promise<{ success: boolean; pet?: PetManifest; error?: string }> => {
-      return ipcRenderer.invoke("pet:uploadCustomFolder") as Promise<{
-        success: boolean
-        pet?: PetManifest
-        error?: string
-      }>
-    },
-    deleteCustom: (directoryId: string): Promise<{ success: boolean; error?: string }> => {
-      return ipcRenderer.invoke("pet:deleteCustom", directoryId) as Promise<{
-        success: boolean
-        error?: string
-      }>
     }
   },
   file: {

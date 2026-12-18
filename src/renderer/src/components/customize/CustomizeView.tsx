@@ -17,7 +17,6 @@ import {
   Shield,
   Cpu,
   CircleUser,
-  PawPrint,
   Settings2,
   Users,
   Wrench,
@@ -54,7 +53,6 @@ const LspPanel = lazy(() => import("./LspPanel").then((m) => ({ default: m.LspPa
 const CodeExecToolsPanel = lazy(() =>
   import("./CodeExecToolsPanel").then((m) => ({ default: m.CodeExecToolsPanel }))
 )
-const PetPanel = lazy(() => import("./PetPanel").then((m) => ({ default: m.PetPanel })))
 const ExpertTeamPanel = lazy(() =>
   import("./ExpertTeamPanel").then((m) => ({ default: m.ExpertTeamPanel }))
 )
@@ -72,7 +70,6 @@ type CustomizeTab =
   | "evolution"
   | "robot"
   | "userinfo"
-  | "pet"
   | "hooks"
   | "lsp"
   | "codeExecTools"
@@ -126,7 +123,6 @@ const MENU_GROUPS: MenuGroup[] = [
     label: "个人信息",
     items: [
       { tab: "userinfo", label: "个人信息", icon: CircleUser },
-      { tab: "pet", label: "宠物", icon: PawPrint }
     ]
   }
 ]
@@ -166,7 +162,9 @@ export function CustomizeView(): React.JSX.Element {
   const [activeTab, setActiveTab] = useState<CustomizeTab>(
     customizeInitialTab === "commitPolicy"
       ? "skills"
-      : (customizeInitialTab as CustomizeTab) || "general"
+      : customizeInitialTab === "pet"
+        ? "general"
+        : (customizeInitialTab as CustomizeTab) || "general"
   )
   const [expandedGroups, setExpandedGroups] = useState<Record<MenuGroupId, boolean>>({
     basic: true,
@@ -187,7 +185,11 @@ export function CustomizeView(): React.JSX.Element {
     queueMicrotask(() => {
       if (!cancelled) {
         setActiveTab(
-          customizeInitialTab === "commitPolicy" ? "skills" : (customizeInitialTab as CustomizeTab)
+          customizeInitialTab === "commitPolicy"
+            ? "skills"
+            : customizeInitialTab === "pet"
+              ? "general"
+              : (customizeInitialTab as CustomizeTab)
         )
       }
     })
@@ -308,8 +310,6 @@ export function CustomizeView(): React.JSX.Element {
           <div className="flex flex-1 overflow-hidden">
             <CodeExecToolsPanel />
           </div>
-        ) : activeTab === "pet" ? (
-          <PetPanel />
         ) : activeTab === "expertTeam" ? (
           <ExpertTeamPanel />
         ) : null}

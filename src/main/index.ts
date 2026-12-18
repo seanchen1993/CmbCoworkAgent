@@ -513,14 +513,6 @@ import { trackEvent } from "./services/event-reporter"
 import type { EventCategory } from "./services/event-reporter"
 import { builtinRobotManager } from "./services/im/manager"
 import { createManagedTransportAgentRunDelivery } from "./agent/managed-transport-delivery"
-import {
-  configurePetWindow,
-  createPetWindow,
-  consumePetDismissalWindowAllClosed,
-  getPetWindowDebugInfo,
-  markPetStartupReady,
-  registerPetHandlers
-} from "./pet"
 
 // Custom schemes must be declared before app readiness. The handler itself is
 // installed after readiness, together with the IPC endpoints below.
@@ -543,25 +535,6 @@ let closeToTrayPromptTimer: NodeJS.Timeout | null = null
 let closeToTrayPromptReason: CloseToTrayPromptReason | null = null
 let closeToTrayPromptRememberChoiceAllowed = false
 const STARTUP_SANDBOX_PREWARM_WORKSPACE_LIMIT = 5
-const PET_STARTUP_DELAY_MS = 750
-let petStartupTimer: NodeJS.Timeout | null = null
-
-function cancelDelayedPetStartup(): void {
-  if (!petStartupTimer) return
-  clearTimeout(petStartupTimer)
-  petStartupTimer = null
-}
-
-function schedulePetStartupAfterMainLoad(window: BrowserWindow): void {
-  cancelDelayedPetStartup()
-  petStartupTimer = setTimeout(() => {
-    petStartupTimer = null
-    if (mainWindow !== window || window.isDestroyed() || window.webContents.isDestroyed()) return
-    markPetStartupReady()
-  }, PET_STARTUP_DELAY_MS)
-  petStartupTimer.unref?.()
-}
-
 function disposeBrowserServiceForMainWindow(reason: string): void {
   disposeBuiltinBrowserForMainWindowEvent({
     browserService,
@@ -945,7 +918,6 @@ function createWindow(): void {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("version", version)
       mainWindow.webContents.send("ip", getLocalIP())
-      schedulePetStartupAfterMainLoad(mainWindow)
     }
   })
 
@@ -966,7 +938,6 @@ function createWindow(): void {
 
   mainWindow.on("close", (event) => {
     console.warn("[Main] Main window close requested", {
-      pet: getPetWindowDebugInfo()
     })
     const trayAvailable = isAppTrayAvailable()
     const decision = resolveWindowCloseRequest({
@@ -996,10 +967,8 @@ function createWindow(): void {
     mainLogForwardingGate.disableForLifecycle()
     console.warn("[Main] Main window closed", {
       platform: process.platform,
-      pet: getPetWindowDebugInfo()
     })
     disposeBrowserServiceForMainWindow("the main window closed")
-    cancelDelayedPetStartup()
     clearCloseToTrayPromptState()
     mainWindow = null
     if (process.platform !== "darwin") {
@@ -1028,25 +997,6 @@ function ensureMainWindowVisible(): BrowserWindow | null {
   }
   mainWindow.focus()
   return mainWindow
-}
-
-/**
- * Pet 点击在主窗口的显示与隐藏状态之间切换。
- */
-function toggleMainWindowVisibilityFromPet(): BrowserWindow | null {
-  if (
-    mainWindow &&
-    !mainWindow.isDestroyed() &&
-    mainWindow.isVisible() &&
-    !mainWindow.isMinimized()
-  ) {
-    hideMainWindowToTray(mainWindow)
-    // Pet 只切换主窗口显隐，macOS Dock 中的应用图标应始终保留。
-    applyMacDockIcon()
-    return mainWindow
-  }
-
-  return ensureMainWindowVisible()
 }
 
 function collectRecentWorkspacePathsForSandboxPrewarm(): string[] {
@@ -1106,10 +1056,6 @@ if (browserNativeMessagingHostLaunch) {
 
     // Set dock icon on macOS
     applyMacDockIcon()
-    configurePetWindow({
-      toggleMainWindowVisibility: toggleMainWindowVisibilityFromPet,
-      applyMacDockIcon
-    })
 
     // Historical migration is background maintenance. New writes are already
     // redacted and the logging layer serializes migration against per-file flush,
@@ -1328,7 +1274,6 @@ if (browserNativeMessagingHostLaunch) {
     registerExpertAgentsHandlers(ipcMain)
     registerTaskCardHandlers(ipcMain)
     registerManagedLinkHandlers(ipcMain)
-    registerPetHandlers(ipcMain)
     registerUserInputHandlers(ipcMain)
     registerBuiltinRobotHandlers(ipcMain, trustedTaskRenderer)
     browserService = registerBuiltinBrowserIpc(ipcMain, () => mainWindow, browserCdpPort)
@@ -1783,7 +1728,6 @@ if (browserNativeMessagingHostLaunch) {
       const activatedWindow = ensureMainWindowVisible()
       applyMacDockIcon()
       if (activatedWindow && !activatedWindow.webContents.isLoadingMainFrame()) {
-        createPetWindow()
       }
     })
   })
@@ -1791,9 +1735,7 @@ if (browserNativeMessagingHostLaunch) {
   app.on("window-all-closed", () => {
     console.warn("[Main] window-all-closed", {
       platform: process.platform,
-      pet: getPetWindowDebugInfo()
     })
-    if (consumePetDismissalWindowAllClosed() && !isAppQuitting()) return
     if (process.platform !== "darwin" || isAppQuitting()) {
       app.quit()
     }
@@ -1814,7 +1756,6 @@ if (browserNativeMessagingHostLaunch) {
       hasActiveSessions: activeSessions,
       hasActiveTasks: activeTasks,
       hasPendingTraceReports: pendingTraceReports,
-      pet: getPetWindowDebugInfo()
     })
     if (sessionEndDone) {
       setAppQuitting(true)
@@ -1872,7 +1813,6 @@ if (browserNativeMessagingHostLaunch) {
     console.warn("[Main] will-quit", {
       quitting,
       quitCleanupDone,
-      pet: getPetWindowDebugInfo()
     })
     if (quitCleanupDone) {
       cleanupMarketRuntimeContent()

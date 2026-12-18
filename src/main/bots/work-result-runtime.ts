@@ -401,6 +401,5 @@ export async function publishWorkResult(
         : "task-error",
     notificationTitle: `${bot.name} · ${ready ? "任务成果可查看" : reported ? "任务结果已回传" : "任务需要你查看"}`,
     notificationBody: summary,
-    ...(ready ? { petTitle: work.title } : {})
   })
 }
