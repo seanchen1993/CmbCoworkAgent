@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { prepareEditableSource } from "../src/main/services/design/direct-edit"
 import { chromium } from "playwright"
+import { verifyDesignGallery } from "./support/design-gallery-checks"
 import { NativeSqliteAdapter } from "../src/main/db/native-sqlite-adapter"
 import { DesignSessionStore } from "../src/main/services/design/session-store"
 import { DesignRunManager } from "../src/main/services/design/run-manager"
@@ -73,6 +74,9 @@ declare global {
     releaseDesignSync?: () => void
     releaseDesignImage?: () => void
     applyDesignTestTheme: (dark: boolean) => void
+    openRequirementDesign: (entry: RequirementDesignEntry) => void
+    designAssociation: (id: string) => RequirementDesignEntry | null
+    requirementDestination: () => string | undefined
     liveOutputExecuted?: boolean
     resizePreviewFrame?: Element
     designRpc: (method: "open", sessionId: string) => Promise<DesignSessionSnapshot>
@@ -92,6 +96,11 @@ const bundle = await build({
     import { DEFAULT_THEME_ID } from './src/renderer/src/lib/theme-registry';
     window.applyDesignTestTheme = (dark) => applyThemePreference(dark ? 'codex-dark' : DEFAULT_THEME_ID);
     window.applyDesignTheme = applyThemePreference;
+    import { openRequirementDesign, loadActiveRequirementDesignEntry } from './src/renderer/src/lib/requirement-design-entry';
+    import { useRequirementProductStore } from './src/renderer/src/lib/requirement-product-store';
+    window.openRequirementDesign = openRequirementDesign;
+    window.designAssociation = loadActiveRequirementDesignEntry;
+    window.requirementDestination = () => useRequirementProductStore.getState().navigation?.requirementId;
     function Fixture() {
       const [show, setShow] = useState(true);
       const [browserOpen, setBrowserOpen] = useState(false);
@@ -676,7 +685,7 @@ try {
             base64, mimeType: "image/webp", previewUrl: `data:image/webp;base64,${base64}`,
             width: 1, height: 1, size: 32 } }
         },
-        parseSelected: async () => ({
+        parseSelectedDocument: async () => ({
           success: true,
           attachment: {
             filename: "requirement.md",
@@ -737,7 +746,7 @@ try {
     await page.getByText("正在读取附件，请稍候再发送", { exact: true }).waitFor()
     assert.equal(requests.length, 0)
     await goBack.click()
-    await page.getByText("My Designs", { exact: true }).waitFor()
+    await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
     await page.evaluate(() => window.releaseDesignImage!())
     await page.locator(`[data-design-session-id="${sessionId}"]`).click()
     await input.waitFor()
@@ -794,7 +803,7 @@ try {
     await send.click()
     await page.waitForFunction(() => typeof window.releaseDesignSync === "function")
     await goBack.click()
-    await page.getByText("My Designs", { exact: true }).waitFor()
+    await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
     await page.locator(`[data-design-session-id="${sessionId}"]`).click()
     await input.waitFor()
     await page.evaluate(async () => {
@@ -1192,8 +1201,10 @@ try {
     )
     const deliverChange = deliver
     try {
+      // Exercise catalog fallback independently of the previous draft's model selection.
+      await page.evaluate(() => localStorage.removeItem("design_last_model_id"))
       await open(canvasId)
-      await page.waitForFunction(() => !document.querySelector('[title="选择模型"]'))
+      await page.getByRole("button", { name: "内置测试模型", exact: true }).waitFor()
       assert.equal(manager.get(canvasId).state.selectedModelId, "builtin:test")
       assert.equal(await page.getByText(/保存设计失败/).count(), 0, "opening a vector canvas session must not trigger session-patch errors")
       const prompt = "直接生成报表"
@@ -1385,6 +1396,8 @@ try {
     assert.equal(await page.getByRole("button", { name: "Share", exact: true }).count(), 0)
     const header = page.locator(".design-chrome-titlebar")
     const toolbarActions = header.getByRole("button", { name: /^(插入本地图片|替换图片填充|插入网页画板|插入 Pixso 设计|插入 HTML \/ ZIP 画板)$/ })
+    // The conversion button can leave the pointer over a newly mounted toolbar action.
+    await page.mouse.move(0, 0)
     for (const theme of ["codex-light", "codex-dark", "catppuccin-light", "ayu-dark"]) {
       await page.evaluate((id) => Reflect.get(window, "applyDesignTheme")(id), theme)
       const styles = await toolbarActions.evaluateAll((buttons) => buttons.map((button) => {
@@ -1798,7 +1811,7 @@ try {
   emitters[0]({ type: "token", token: "离开前的消息。" })
   await page.getByText("离开前的消息。", { exact: true }).waitFor()
   await page.getByTitle("返回历史记录").click()
-  await page.getByText("My Designs", { exact: true }).waitFor()
+  await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
   emitters[0]({ type: "token", token: "离开期间新增的消息。" })
   await new Promise<void>((done) => setTimeout(done, 150))
   assert.equal(aborted, 0)
@@ -2101,6 +2114,7 @@ try {
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
   await page.getByRole("button", { name: "切换目录", exact: true }).click()
   await page.getByText("/workspace/selected", { exact: true }).waitFor()
+  await page.getByRole("button", { name: "选择模板", exact: true }).click()
   await page.getByRole("group", { name: "模板归属", exact: true }).getByRole("button", { name: "公共模板", exact: true }).click()
   await page.getByRole("button", { name: "下一页模板" }).click()
   await page.getByRole("button", { name: "选择模板 5模板预览", exact: true }).click()
@@ -2160,7 +2174,7 @@ try {
   await page.getByRole("button", { name: "选择模板", exact: true }).click()
   await templateDialog.getByRole("button", { name: "选择模板", exact: true }).click()
   await templateDialog.getByRole("group", { name: "模板归属", exact: true }).getByRole("button", { name: "公共模板", exact: true }).click()
-  await templateDialog.getByRole("button", { name: "下一页模板", exact: true }).click()
+  await templateDialog.getByRole("button", { name: "下一页模板", exact: true }).press("Enter")
   await templateDialog.getByRole("button", { name: "选择模板 5模板预览", exact: true }).click()
   await templateDialog.getByRole("button", { name: "关联此模板", exact: true }).click()
   await page.getByRole("button", { name: "更换页面模板：模板 5", exact: true }).waitFor()
@@ -2291,7 +2305,8 @@ try {
   assert.match(referenceRequest.prompt, /https:\/\/example.com\/design/)
   assert.match(referenceRequest.prompt, /\/workspace\/capture\/[^/]+\/index.html/)
   assert.equal(referenceRequest.cleanUserMsg, "直接生成，参考此页面制作我的产品介绍")
-  assert.equal(referenceRequest.isIteration, false, "a reference-only request creates a design rather than restoring the reference")
+  assert.equal(referenceRequest.kind, "agent", "a reference-only request starts a new design")
+  assert.equal(referenceRequest.isIteration ?? false, false, "the reference is not an editable design")
   assert.equal(referenceRequest.currentHtml, undefined, "reference HTML is not the current canvas")
   assert.ok(!referenceRequest.sourceArtifactPath, "the reference snapshot is not an editable source artifact")
   assert.equal(manager.get(referenceId).state.messages[0].attachments?.[0].kind, "link")
@@ -2418,7 +2433,7 @@ try {
   await page.getByRole("button", { name: "确认关联 (1 个文件)", exact: true }).click()
   const attachDraftScreenshot = async () => {
     await page.evaluate(() => { window.designAttachmentBatch = [{ filePath: "/workspace/draft.png", grant: "image-grant" }] })
-    await page.getByRole("button", { name: "上传文件", exact: true }).click()
+    await openComposerAction("参考截图（视觉参考）")
     await composer.getByAltText("截图预览", { exact: true }).waitFor()
     await page.evaluate(() => { delete window.designAttachmentBatch })
   }
@@ -2532,9 +2547,7 @@ try {
     },
     workspacePath: "/workspace"
   })
-  const readRequirementAssociations = () => page.evaluate(() =>
-    JSON.parse(localStorage.getItem("requirement-design-associations") || "{}")
-  )
+  const readRequirementAssociation = (id: string) => page.evaluate(sessionId => window.designAssociation(sessionId), id)
   const readRequirementSyncs = () => page.evaluate(() =>
     (window as unknown as { importFixture: { requirementSyncs: Array<{
       reqId: string; htmlId: string; htmlFile?: string
@@ -2554,15 +2567,13 @@ try {
   }
   for (const requirement of requirementCases) {
     await page.locator("#toggle-mode").click()
-    await page.evaluate(entry => localStorage.setItem("pending-requirement-design", JSON.stringify(entry)), requirement)
+    await page.evaluate(entry => window.openRequirementDesign(entry), requirement)
     await page.locator("#toggle-mode").click()
     await page.getByText(requirement.requirementName!, { exact: true }).waitFor()
     await page.getByRole("button", { name: "同步到需求", exact: true }).waitFor()
     const sourceId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
-    await page.waitForFunction(id => Boolean(
-      JSON.parse(localStorage.getItem("requirement-design-associations") || "{}")[id]
-    ), sourceId)
-    const sourceAssociation = (await readRequirementAssociations())[sourceId]
+    await page.waitForFunction(id => Boolean(window.designAssociation(id)), sourceId)
+    const sourceAssociation = await readRequirementAssociation(sourceId)
     const originalDesign = structuredClone(manager.get(sourceId))
     if (requirement.source === "local") {
       await openRequirementWebpage()
@@ -2580,13 +2591,13 @@ try {
     await page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "链接页面", exact: true }).waitFor()
     await page.getByText(requirement.requirementName!, { exact: true }).waitFor()
     const importedId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
-    const importedAssociation = (await readRequirementAssociations())[importedId]
+    const importedAssociation = (await readRequirementAssociation(importedId))!
     assert.equal(importedAssociation.requirementId, requirement.requirementId)
     assert.equal(importedAssociation.requirementFilePath, requirement.requirementFilePath)
     assert.equal(importedAssociation.scope, requirement.scope)
     assert.equal(importedAssociation.htmlId, importedId)
     assert.equal(importedAssociation.htmlFile, undefined, "a new webpage is pending synchronization")
-    assert.deepEqual((await readRequirementAssociations())[sourceId], sourceAssociation,
+    assert.deepEqual(await readRequirementAssociation(sourceId), sourceAssociation,
       "the source design retains its requirement association")
     assert.equal(manager.get(sourceId).state.html, originalDesign.state.html)
     assert.deepEqual(manager.get(sourceId).state.messages, originalDesign.state.messages)
@@ -2606,9 +2617,9 @@ try {
       assert.equal(syncs.at(-1).htmlId, importedId)
       assert.equal(syncs.at(-1).htmlFile, manager.get(importedId).state.artifactPath)
     }
-    assert.equal((await readRequirementAssociations())[importedId].htmlFile, manager.get(importedId).state.artifactPath)
+    assert.equal((await readRequirementAssociation(importedId))!.htmlFile, manager.get(importedId).state.artifactPath)
     await page.getByRole("button", { name: "返回需求", exact: true }).click()
-    assert.equal(await page.evaluate(() => localStorage.getItem("pending-requirement-conversation")), requirement.requirementId)
+    assert.equal(await page.evaluate(() => window.requirementDestination()), requirement.requirementId)
     console.log(`PASS ${requirement.source} requirement context survives webpage adoption, reload and synchronization`)
   }
   await page.evaluate(id => localStorage.setItem("design_last_session", id), completeDraftId)
@@ -2691,7 +2702,7 @@ try {
   await page.getByTitle("返回历史记录").click()
   await page.getByRole("button", { name: "新建设计" }).first().click()
   await page.getByRole("button", { name: "返回设计历史", exact: true }).click()
-  await page.getByText("My Designs", { exact: true }).waitFor()
+  await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
   await page.reload()
   await page.getByRole("heading", { name: "新建设计", exact: true }).waitFor().catch(async (error) => {
     console.log("RELOAD BODY", (await page.locator("body").innerText()).slice(-1800));
@@ -3075,7 +3086,7 @@ try {
   if (process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
   // Parallel generation must update the cards without moving them under the pointer.
   await page.getByTitle("返回历史记录").click()
-  await page.getByText("My Designs", { exact: true }).waitFor()
+  await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
   for (const id of ["ds_order_a", "ds_order_b"]) {
     manager.create({ id, meta: { id, title: id, createdAt: 1, updatedAt: 1 },
       state: { ...createDesignState(), selectedModelId: "custom:test", selectedDesignSystemId: "neutral-modern" },
@@ -3129,6 +3140,7 @@ try {
   await page.getByRole("button", { name: "返回设计历史", exact: true }).click()
   await waitForOrder(["ds_order_a", "ds_order_b"])
   console.log("PASS: parallel output and terminal events keep gallery order stable; explicit follow-ups move once and survive reload")
+  await verifyDesignGallery(page, manager)
   }
   if (process.env.DESIGN_PARALLEL_ORDER_ONLY !== "1" && process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
     await verifyManagedComposer()

@@ -4,6 +4,7 @@ import { ResizeHandle } from "@/components/ui/resizable"
 const WIDTH_KEY = "design_conversation_width_v1"
 const DEFAULT_WIDTH = 420
 const HANDLE_WIDTH = 6
+const STACKED_WIDTH = 760
 
 const workspaceStyles = `
 .design-workspace { position:relative; display:flex; flex:1; min-height:0; min-width:0; overflow:hidden; background:var(--background,#fff); }
@@ -69,7 +70,7 @@ export function DesignWorkspaceLayout({
   const preferredWidthRef = useRef(preferredWidth)
   const dragStartRef = useRef(DEFAULT_WIDTH)
   const [dragging, setDragging] = useState(false)
-  const stacked = showPreview && containerWidth > 0 && containerWidth < 760
+  const stacked = showPreview && containerWidth > 0 && containerWidth < STACKED_WIDTH
   const available = Math.max(0, (containerWidth || 1440) - HANDLE_WIDTH)
   const min = Math.min(320, available / 2)
   const max = Math.max(min, available - 360)
@@ -78,7 +79,12 @@ export function DesignWorkspaceLayout({
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
-    const observer = new ResizeObserver(([entry]) => setContainerWidth(entry.contentRect.width))
+    const observer = new ResizeObserver(([entry]) => {
+      const width = entry.contentRect.width
+      setContainerWidth(width)
+      // The separator unmounts in stacked mode and can no longer receive pointerup.
+      if (width < STACKED_WIDTH) setDragging(false)
+    })
     observer.observe(container)
     return () => observer.disconnect()
   }, [])

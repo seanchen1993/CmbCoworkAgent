@@ -1,29 +1,169 @@
-import { useCanvasPreview } from "./use-canvas-preview"
-import { useState } from "react"
-import type { SessionMeta } from "./types"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react"
+import {
+  ChevronDown,
+  Folder,
+  Layers,
+  LayoutGrid,
+  Library,
+  List,
+  Plus,
+  Search,
+  SearchX,
+  Store,
+  X
+} from "lucide-react"
+import { Button } from "@/components/ui/button"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { formatBrowserPageConfirmationError } from "@/lib/browser-page-confirmation"
+import { cn } from "@/lib/utils"
 import { compareDesignSessionOrder } from "../../../../shared/design-session-order"
+import { DESIGN_TITLE_LIMIT, validateDesignTitle } from "../../../../shared/design-title"
+import { getDesignSessionClient } from "./session-client"
+import type { SessionMeta } from "./types"
+import { DesignGalleryItem, type GalleryAction } from "./DesignGalleryItem"
 
-function getPathName(filePath: string | null): string {
-  if (!filePath) return ""
-  return filePath.split(/[\\/]/).filter(Boolean).pop() ?? filePath
+type GalleryView = "grid" | "list"
+const VIEW_KEY = "design_gallery_view"
+
+export interface DesignGalleryPosition {
+  query: string
+  scrollTop: number
 }
 
-function getSessionKindLabel(kind: SessionMeta["kind"] | undefined): string {
-  if (kind === "canvas") return "矢量画布"
-  if (kind === "import_url") return "URL 导入"
-  if (kind === "import_html") return "HTML 导入"
-  if (kind === "prototype_zip") return "原型导入"
-  return "Prompt"
+interface DesignGalleryProps {
+  sessionIndex: SessionMeta[]
+  initialPosition?: DesignGalleryPosition
+  onSavePosition?: (position: DesignGalleryPosition) => void
+  onOpen: (id: string) => void
+  onNew: () => void
+  onDelete: (id: string) => void | Promise<void>
+  workspacePath: string | null
+  workspaceLoading: boolean
+  onSelectWorkspace: () => void
+  onManageSystems: () => void
+  onBrowseMarket?: () => void
 }
 
-function CanvasGalleryPreview({ meta }: { meta: SessionMeta }) {
-  const preview = useCanvasPreview(meta.id, meta.canvas?.previewRevision)
-  return preview ? <img src={preview} alt="矢量画布预览" className="h-full w-full object-contain" /> :
-    <span className="text-muted-foreground">矢量画布</span>
+function loadView(): GalleryView {
+  try {
+    return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "grid"
+  } catch {
+    return "grid"
+  }
+}
+
+function sessionTitle(meta: SessionMeta) {
+  return meta.title?.trim().replace(/\s+/g, " ") || "无标题设计"
+}
+
+function GalleryActionDialog({
+  action,
+  onClose,
+  onDelete,
+  searchRef
+}: {
+  action: GalleryAction
+  onClose: () => void
+  onDelete: DesignGalleryProps["onDelete"]
+  searchRef: RefObject<HTMLInputElement | null>
+}) {
+  const { meta, trigger } = action
+  const rename = action.type === "rename"
+  const [name, setName] = useState(meta.title)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState("")
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !saving) onClose()
+      }}
+    >
+      <DialogContent
+        className="max-w-sm rounded-xl"
+        onCloseAutoFocus={(event) => {
+          event.preventDefault()
+          // Renaming or deleting a result can remove its original menu trigger.
+          const target = trigger?.isConnected ? trigger : searchRef.current
+          target?.focus({ preventScroll: true })
+        }}
+      >
+        <form
+          className="grid gap-4"
+          aria-busy={saving}
+          onSubmit={async (event) => {
+            event.preventDefault()
+            if (saving) return
+            setError("")
+            setSaving(true)
+            try {
+              if (rename) {
+                await getDesignSessionClient().rename(
+                  meta.id,
+                  validateDesignTitle(name),
+                  meta.title
+                )
+              } else {
+                await onDelete(meta.id)
+              }
+              onClose()
+            } catch (cause) {
+              setError(
+                formatBrowserPageConfirmationError(cause, rename ? "改名失败" : "删除设计失败")
+              )
+            } finally {
+              setSaving(false)
+            }
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{rename ? "重命名设计" : "删除这个设计？"}</DialogTitle>
+            <DialogDescription className={rename ? "sr-only" : "break-all"}>
+              {rename ? "修改对话名称" : `「${sessionTitle(meta)}」删除后无法恢复。`}
+            </DialogDescription>
+          </DialogHeader>
+          {rename && (
+            <Input
+              aria-label="设计稿名称"
+              value={name}
+              readOnly={saving}
+              onChange={(event) => {
+                setName(event.target.value)
+                setError("")
+              }}
+            />
+          )}
+          {error && (
+            <p role="alert" className="text-sm design-chrome-error">
+              {error}
+            </p>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
+              取消
+            </Button>
+            <Button type="submit" variant={rename ? "default" : "destructive"} disabled={saving}>
+              {rename ? "保存" : "删除"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
 }
 
 export function DesignGallery({
   sessionIndex,
+  initialPosition,
+  onSavePosition,
   onOpen,
   onNew,
   onDelete,
@@ -32,340 +172,242 @@ export function DesignGallery({
   onSelectWorkspace,
   onManageSystems,
   onBrowseMarket
-}: {
-  sessionIndex: SessionMeta[]
-  onOpen: (id: string) => void
-  onNew: () => void
-  onDelete: (id: string) => void
-  workspacePath: string | null
-  workspaceLoading: boolean
-  onSelectWorkspace: () => void
-  onManageSystems: () => void
-  onBrowseMarket?: () => void
-}) {
-  const [hoveredId, setHoveredId] = useState<string | null>(null)
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+}: DesignGalleryProps) {
+  const [view, setView] = useState(loadView)
+  const [query, setQuery] = useState(initialPosition?.query ?? "")
+  const [action, setAction] = useState<GalleryAction | null>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const term = query.trim().replace(/\s+/g, " ")
+  const match = useMemo(
+    () => (term ? new RegExp("(" + term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "iu") : null),
+    [term]
+  )
+  const ordered = useMemo(() => [...sessionIndex].sort(compareDesignSessionOrder), [sessionIndex])
+  const results = match ? ordered.filter((meta) => match.test(sessionTitle(meta))) : ordered
 
-  function fmt(ts: number) {
-    const d = new Date(ts)
-    const now = new Date()
-    const diffDays = Math.floor((now.getTime() - d.getTime()) / 86400000)
-    if (diffDays === 0) return "今天 " + d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
-    if (diffDays === 1) return "昨天"
-    if (diffDays < 7)  return `${diffDays} 天前`
-    return d.toLocaleDateString("zh-CN", { month: "short", day: "numeric" })
+  // The gallery unmounts while editing. Save only on navigation, not on every keystroke or scroll.
+  useLayoutEffect(() => {
+    if (scrollRef.current && initialPosition)
+      scrollRef.current.scrollTop = initialPosition.scrollTop
+  }, [initialPosition])
+
+  const savePosition = useCallback(() => {
+    onSavePosition?.({ query, scrollTop: scrollRef.current?.scrollTop ?? 0 })
+  }, [query, onSavePosition])
+
+  const openSession = useCallback(
+    (id: string) => {
+      savePosition()
+      onOpen(id)
+    },
+    [savePosition, onOpen]
+  )
+
+  function newDesign() {
+    savePosition()
+    onNew()
+  }
+
+  function changeQuery(value: string) {
+    setQuery(value)
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
+  }
+
+  function clearSearch() {
+    changeQuery("")
+    searchRef.current?.focus()
+  }
+
+  function changeView(next: GalleryView) {
+    if (next === view) return
+    setView(next)
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
+    try {
+      localStorage.setItem(VIEW_KEY, next)
+    } catch {
+      // Storage may be unavailable. Switching views still works for this visit.
+    }
   }
 
   return (
-    <div style={{
-      display: "flex", flexDirection: "column", height: "100%",
-      fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif",
-      background: "var(--background-secondary)",
-    }}>
-      <div style={{
-        display: "flex", alignItems: "center", justifyContent: "space-between",
-        padding: "0 28px", height: 56, background: "var(--background-secondary)", flexShrink: 0,
-        borderBottom: "1px solid var(--border)",
-      }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <div style={{
-            width: 30, height: 30, borderRadius: "50%",
-            background: "var(--primary)",
-            display: "flex", alignItems: "center", justifyContent: "center",
-            color: "var(--primary-foreground)", fontSize: 15,
-          }}>✦</div>
-          <span style={{ fontSize: 17, fontWeight: 600, color: "var(--foreground)" }}>My Designs</span>
-          {sessionIndex.length > 0 && (
-            <span style={{
-              fontSize: 12, color: "var(--muted-foreground)",
-              background: "var(--border)", borderRadius: 99,
-              padding: "2px 8px", fontWeight: 500,
-            }}>{sessionIndex.length}</span>
-          )}
+    <section className="@container flex h-full min-h-0 flex-col bg-background-secondary text-foreground">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-3 @min-[720px]:px-6">
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-lg font-semibold tracking-tight">我的设计</h1>
+          <span className="rounded-md bg-foreground/[0.07] px-2 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">
+            {sessionIndex.length}
+          </span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <div className="flex min-w-0 flex-wrap items-center gap-1 text-muted-foreground @max-[372px]:w-full @min-[720px]:gap-2">
           {onBrowseMarket && (
+            <Button
+              type="button"
+              variant="ghost"
+              className="px-2 text-[13px] hover:text-foreground"
+              title="浏览设计市场"
+              aria-label="浏览设计市场"
+              onClick={onBrowseMarket}
+            >
+              <Store className="@min-[640px]:hidden" />
+              <span className="hidden @min-[640px]:inline">设计市场</span>
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            className="px-2 text-[13px] hover:text-foreground"
+            title="设计系统库"
+            aria-label="设计系统库"
+            onClick={onManageSystems}
+          >
+            <Library className="@min-[640px]:hidden" />
+            <span className="hidden @min-[640px]:inline">设计系统库</span>
+          </Button>
+          <span className="h-4 w-px bg-border" aria-hidden />
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={workspaceLoading}
+            onClick={onSelectWorkspace}
+            className={cn(
+              "max-w-[24cqw] gap-1.5 px-2 text-[13px] text-foreground",
+              !workspacePath && "text-status-warning"
+            )}
+            title={workspacePath ?? "选择工作目录"}
+            aria-label={workspacePath ? "工作目录：" + workspacePath : "选择工作目录"}
+          >
+            <Folder />
+            <span className="hidden truncate @min-[520px]:inline">
+              {workspaceLoading
+                ? "选择中…"
+                : workspacePath
+                  ? workspacePath.split(/[\\/]/).filter(Boolean).pop() || workspacePath
+                  : "选择工作目录"}
+            </span>
+            <ChevronDown className="hidden size-3 text-muted-foreground @min-[520px]:inline" />
+          </Button>
+          <Button
+            type="button"
+            onClick={newDesign}
+            className="ml-1 gap-1.5 rounded-lg bg-foreground px-3 text-[13px] text-background hover:bg-foreground/90 @max-[372px]:ml-auto"
+          >
+            <Plus />
+            新建设计
+          </Button>
+        </div>
+      </header>
+
+      <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 py-4 @min-[720px]:px-6">
+        <div className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-lg border bg-background-elevated px-3 text-muted-foreground focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20 @min-[520px]:max-w-80">
+          <Search size={16} className="shrink-0" />
+          <input
+            ref={searchRef}
+            aria-label="搜索对话名称"
+            placeholder="搜索对话名称"
+            maxLength={DESIGN_TITLE_LIMIT * 2}
+            className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
+            value={query}
+            onChange={(event) => changeQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return
+              if (event.key === "Escape" && query) {
+                event.stopPropagation()
+                clearSearch()
+              }
+              if (event.key === "Enter" && term && results.length === 1) openSession(results[0].id)
+            }}
+          />
+          {query && (
             <button
               type="button"
-              onClick={onBrowseMarket}
-              style={{ padding: "8px 12px", fontSize: 13, background: "var(--background-elevated)", color: "var(--foreground)", border: "1px solid var(--border)", borderRadius: 10, cursor: "pointer", fontFamily: "inherit" }}
-            >浏览设计市场</button>
+              aria-label="清空搜索"
+              className="rounded p-1 hover:bg-background-interactive hover:text-foreground"
+              onClick={clearSearch}
+            >
+              <X size={14} />
+            </button>
           )}
-          <button
-            type="button"
-            onClick={onManageSystems}
-            style={{ padding: "8px 12px", fontSize: 13, background: "var(--background-elevated)", color: "var(--foreground)", border: "1px solid var(--border)", borderRadius: 10, cursor: "pointer", fontFamily: "inherit" }}
-          >设计系统库</button>
-          <button
-            onClick={onSelectWorkspace}
-            disabled={workspaceLoading}
-            style={{
-              display: "flex", alignItems: "center", gap: 6,
-              maxWidth: 260,
-              padding: "7px 12px",
-              fontSize: 12, fontWeight: 600,
-              background: "var(--background-elevated)",
-              color: "var(--foreground)",
-              border: `1px solid ${workspacePath ? "var(--border)" : "var(--status-warning)"}`,
-              borderRadius: 10, cursor: workspaceLoading ? "default" : "pointer",
-              fontFamily: "inherit", opacity: workspaceLoading ? 0.7 : 1,
-            }}
-            title={workspacePath ? workspacePath : "选择工作目录"}
+        </div>
+        {term && (
+          <span
+            role="status"
+            className="text-xs text-muted-foreground @max-[460px]:order-last @max-[460px]:w-full"
           >
-            <span style={{ fontSize: 12 }}>📁</span>
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {workspaceLoading ? "选择中..." : workspacePath ? getPathName(workspacePath) : "选择工作目录"}
-            </span>
-          </button>
-          <button
-            onClick={onNew}
-            style={{
-              display: "flex", alignItems: "center", gap: 7,
-              padding: "8px 20px", fontSize: 14, fontWeight: 600,
-              background: "var(--foreground)", color: "var(--background)",
-              border: "none", borderRadius: 10, cursor: "pointer",
-              fontFamily: "inherit",
-            }}
-          >
-            <span style={{ fontSize: 16, lineHeight: 1 }}>+</span>
-            新建设计
-          </button>
+            找到 {results.length} 个对话
+          </span>
+        )}
+        <div
+          role="group"
+          aria-label="显示方式"
+          className="ml-auto flex gap-0.5 rounded-lg bg-foreground/[0.055] p-0.5"
+        >
+          {(["grid", "list"] as const).map((mode) => {
+            const Icon = mode === "grid" ? LayoutGrid : List
+            const label = mode === "grid" ? "卡片视图" : "列表视图"
+            return (
+              <button
+                key={mode}
+                type="button"
+                title={label}
+                aria-label={label}
+                aria-pressed={view === mode}
+                className="flex h-8 w-9 items-center justify-center rounded-md text-muted-foreground hover:text-foreground aria-pressed:bg-background-elevated aria-pressed:text-foreground aria-pressed:shadow-sm aria-pressed:ring-1 aria-pressed:ring-foreground/10"
+                onClick={() => changeView(mode)}
+              >
+                <Icon size={16} />
+              </button>
+            )
+          })}
         </div>
       </div>
 
-      <div style={{
-        flex: 1, overflowY: "auto", padding: "32px 28px",
-      }}>
-        {sessionIndex.length === 0 ? (
-          <div style={{
-            display: "flex", flexDirection: "column", alignItems: "center",
-            justifyContent: "center", height: "100%", gap: 20,
-            color: "var(--muted-foreground)",
-          }}>
-            <div style={{
-              width: 72, height: 72, borderRadius: 20,
-              background: "var(--background-elevated)", border: "2px dashed var(--border)",
-              display: "flex", alignItems: "center", justifyContent: "center",
-              fontSize: 28, color: "var(--muted-foreground)",
-            }}>✦</div>
-            <div style={{ textAlign: "center" }}>
-              <p style={{ fontSize: 16, fontWeight: 600, color: "var(--foreground)", margin: "0 0 6px" }}>还没有设计记录</p>
-              <p style={{ fontSize: 13, color: "var(--muted-foreground)", margin: 0 }}>点击「新建设计」开始创作</p>
-            </div>
-            <button
-              onClick={onNew}
-              style={{
-                padding: "10px 28px", fontSize: 14, fontWeight: 600,
-                background: "var(--primary)", color: "var(--primary-foreground)",
-                border: "none", borderRadius: 10, cursor: "pointer",
-                fontFamily: "inherit",
-              }}
-            >新建设计</button>
+      <div
+        ref={scrollRef}
+        role="region"
+        aria-label="设计对话"
+        className="min-h-0 flex-1 overflow-y-auto px-4 pt-0.5 pb-6 @min-[720px]:px-6"
+      >
+        {results.length ? (
+          <div
+            className={
+              view === "grid"
+                ? "grid grid-cols-[repeat(auto-fill,minmax(min(100%,244px),1fr))] gap-4"
+                : "border-t"
+            }
+          >
+            {results.map((meta) => (
+              <DesignGalleryItem
+                key={meta.id}
+                title={sessionTitle(meta)}
+                meta={meta}
+                list={view === "list"}
+                match={match}
+                onOpen={openSession}
+                onAction={setAction}
+              />
+            ))}
           </div>
         ) : (
-          <div style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
-            gap: 18,
-          }}>
-            <button
-              onClick={onNew}
-              style={{
-                aspectRatio: "4/3",
-                display: "flex", flexDirection: "column",
-                alignItems: "center", justifyContent: "center", gap: 10,
-                background: "var(--background-elevated)", border: "2px dashed var(--border)",
-                borderRadius: 16, cursor: "pointer", fontFamily: "inherit",
-                transition: "border-color 0.15s, box-shadow 0.15s",
-                color: "var(--muted-foreground)",
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.borderColor = "var(--primary)"
-                e.currentTarget.style.boxShadow = "0 4px 20px rgba(204,120,92,0.12)"
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.borderColor = "var(--border)"
-                e.currentTarget.style.boxShadow = "none"
-              }}
-            >
-              <span style={{
-                width: 42, height: 42, borderRadius: "50%",
-                background: "var(--background-secondary)", border: "1px solid var(--border)",
-                display: "flex", alignItems: "center", justifyContent: "center",
-                fontSize: 22, color: "var(--muted-foreground)",
-              }}>+</span>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>新建设计</span>
-            </button>
-
-            {[...sessionIndex].sort(compareDesignSessionOrder).map((meta) => (
-              <div
-                key={meta.id}
-                data-design-session-id={meta.id}
-                onClick={() => onOpen(meta.id)}
-                onMouseEnter={() => setHoveredId(meta.id)}
-                onMouseLeave={() => setHoveredId(null)}
-                style={{
-                  aspectRatio: "4/3",
-                  position: "relative",
-                  background: "var(--background-elevated)",
-                  borderRadius: 16,
-                  border: "1px solid var(--border)",
-                  cursor: "pointer",
-                  overflow: "hidden",
-                  boxShadow: hoveredId === meta.id
-                    ? "0 8px 32px rgba(0,0,0,0.12)"
-                    : "0 1px 4px rgba(0,0,0,0.06)",
-                  transition: "box-shadow 0.15s",
-                  display: "flex", flexDirection: "column",
-                }}
-              >
-                <div style={{
-                  flex: 1, background: "var(--background-secondary)",
-                  backgroundImage: "radial-gradient(circle, var(--border) 1px, transparent 1px)",
-                  backgroundSize: "18px 18px",
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                  padding: 14,
-                }}>
-                  {meta.kind === "canvas" ? <CanvasGalleryPreview meta={meta} /> : meta.thumbnailText ? (
-                    <div style={{
-                      width: "100%",
-                      height: "100%",
-                      borderRadius: 10,
-                      background: "var(--background-elevated)",
-                      border: "1px solid var(--border)",
-                      padding: 12,
-                      display: "flex",
-                      flexDirection: "column",
-                      justifyContent: "space-between",
-                      overflow: "hidden",
-                    }}>
-                      <div style={{ fontSize: 11, lineHeight: 1.45, color: "var(--foreground)", textAlign: "left" }}>
-                        {meta.thumbnailText}
-                      </div>
-                      {meta.designSystemName && (
-                        <div style={{ fontSize: 10, color: "var(--muted-foreground)", marginTop: 8, textAlign: "left" }}>
-                          {meta.designSystemCategory ? `${meta.designSystemCategory} · ` : ""}{meta.designSystemName}
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <span style={{ fontSize: 28, opacity: 0.25 }}>✦</span>
-                  )}
-                </div>
-
-                <div style={{
-                  padding: "10px 14px",
-                  borderTop: "1px solid var(--border)",
-                  background: "var(--background-elevated)",
-                }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, marginBottom: 5, color: "var(--primary)" }}>
-                    {meta.generationState === "generating" ? "● 生成中" :
-                     meta.generationState === "asking" ? "● 正在整理问题" :
-                     meta.generationState === "waiting_approval" ? "● 等待授权" :
-                     meta.generationState === "questions_ready" ? "等待回答" :
-                     meta.generationState === "done" ? "已完成" :
-                     meta.generationState === "error" ? "生成失败" :
-                     meta.generationState === "interrupted" ? "已中断" :
-                     meta.generationState === "cancelled" ? "已停止" : ""}
-                    {meta.unread && <span style={{ color: "var(--primary)" }}>有新动态</span>}
-                  </div>
-                  {meta.kind && meta.kind !== "prompt" && (
-                    <div style={{ marginBottom: 6 }}>
-                      <span style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        padding: "2px 8px",
-                        borderRadius: 999,
-                        fontSize: 10,
-                        fontWeight: 700,
-                        color: "var(--foreground)",
-                        background: "var(--background)",
-                        border: `1px solid ${meta.kind === "import_url" ? "color-mix(in srgb, var(--status-warning) 35%, var(--border))" : "color-mix(in srgb, var(--status-info) 35%, var(--border))"}`,
-                      }}>
-                        {getSessionKindLabel(meta.kind)}
-                      </span>
-                    </div>
-                  )}
-                  <div style={{
-                    fontSize: 13, fontWeight: 600, color: "var(--foreground)",
-                    overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
-                    marginBottom: 3,
-                  }} title={meta.title}>
-                    {meta.title || "无标题设计"}
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--muted-foreground)" }}>
-                    {fmt(meta.updatedAt)}
-                  </div>
-                </div>
-
-                {hoveredId === meta.id && (
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      setConfirmDeleteId(meta.id)
-                    }}
-                    title="删除"
-                    style={{
-                      position: "absolute", top: 10, right: 10,
-                      width: 28, height: 28, borderRadius: "50%",
-                      background: "var(--background-elevated)",
-                      border: "1px solid var(--border)",
-                      display: "flex", alignItems: "center", justifyContent: "center",
-                      cursor: "pointer", fontSize: 14, color: "var(--muted-foreground)",
-                      boxShadow: "0 1px 4px rgba(0,0,0,0.1)",
-                    }}
-                  >🗑</button>
-                )}
-              </div>
-            ))}
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
+            {term ? <SearchX size={28} /> : <Layers size={28} />}
+            <p className="text-sm font-medium text-foreground">
+              {term ? "没有找到匹配的对话" : "还没有设计记录"}
+            </p>
+            <Button type="button" variant="outline" onClick={term ? clearSearch : newDesign}>
+              {term ? "清空搜索" : "新建设计"}
+            </Button>
           </div>
         )}
       </div>
-
-      {confirmDeleteId && (
-        <div
-          className="bg-black/40"
-          style={{
-            position: "fixed", inset: 0,
-            display: "flex", alignItems: "center", justifyContent: "center",
-            zIndex: 9999,
-          }}
-          onClick={() => setConfirmDeleteId(null)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              background: "var(--background-elevated)", border: "1px solid var(--border)", borderRadius: 16,
-              padding: "28px 32px", width: 340,
-              boxShadow: "0 12px 48px rgba(0,0,0,0.18)",
-              fontFamily: "'Inter', -apple-system, sans-serif",
-            }}
-          >
-            <h3 style={{ margin: "0 0 10px", fontSize: 16, fontWeight: 600, color: "var(--foreground)" }}>删除这个设计？</h3>
-            <p style={{ margin: "0 0 24px", fontSize: 13, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
-              删除后无法恢复。
-            </p>
-            <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
-              <button
-                onClick={() => setConfirmDeleteId(null)}
-                style={{
-                  padding: "8px 20px", fontSize: 13, fontWeight: 500,
-                  background: "var(--background-secondary)", border: "none", borderRadius: 8,
-                  cursor: "pointer", fontFamily: "inherit", color: "var(--foreground)",
-                }}
-              >取消</button>
-              <button
-                onClick={() => { onDelete(confirmDeleteId); setConfirmDeleteId(null) }}
-                style={{
-                  padding: "8px 20px", fontSize: 13, fontWeight: 600,
-                  background: "var(--destructive)", color: "var(--destructive-foreground)",
-                  border: "none", borderRadius: 8, cursor: "pointer", fontFamily: "inherit",
-                }}
-              >删除</button>
-            </div>
-          </div>
-        </div>
+      {action && (
+        <GalleryActionDialog
+          action={action}
+          searchRef={searchRef}
+          onClose={() => setAction(null)}
+          onDelete={onDelete}
+        />
       )}
-    </div>
+    </section>
   )
 }

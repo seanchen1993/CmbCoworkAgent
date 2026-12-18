@@ -358,7 +358,7 @@ try {
           canceled: false,
           files: [{ filePath: "/docs/需求规格.md", grant: "g1" }]
         }),
-        parseSelected: async () => ({
+        parseSelectedDocument: async () => ({
           success: true,
           attachment: {
             filename: "需求规格.md",

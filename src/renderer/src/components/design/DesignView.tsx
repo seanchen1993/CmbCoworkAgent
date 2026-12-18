@@ -69,7 +69,7 @@ import {
   type ResolvedDrawNote,
   type ResolvedDrawStroke
 } from "./DesignDraw"
-import { DesignGallery } from "./DesignGallery"
+import { DesignGallery, type DesignGalleryPosition } from "./DesignGallery"
 import { DesignAttachmentMenu } from "./DesignAttachmentMenu"
 import { CanvasFigImportModal, CanvasPixsoImportModal, ExportDesignModal, ImportPackageEntryModal, type CanvasImportChoice, type LocalImportTarget } from "./DesignModals"
 import { DesignCreationPage } from "./DesignCreationPage"
@@ -1269,6 +1269,7 @@ export function DesignView({
   const requirementDesignPending =
     pendingProductNavigation?.target === "design" && pendingProductNavigation.entries.length > 0
   const [sessionIndex, setSessionIndex] = useState<SessionMeta[]>(() => loadIndex())
+  const [galleryPosition, setGalleryPosition] = useState<DesignGalleryPosition>()
   const [currentSessionId, setSessionId] = useState<string | null>(
     () =>
       initialMarketCreate || initialScreen === "gallery" || requirementDesignPending
@@ -2960,19 +2961,14 @@ export function DesignView({
   }, [cancelImports, flushArtifactEdits, flushBeforeNavigation, setCurrentSessionId])
 
   const deleteSession = useCallback(
-    (id: string) => {
-      void getDesignSessionClient()
-        .remove(id)
-        .then(() => {
-          removeRequirementEntry(id)
-          localStorage.removeItem(sessionDataKey(id))
-          localStorage.setItem(`design_migrated_v1_${id}`, "1")
-          if (currentSessionIdRef.current === id) backToGallery()
-          setSessionIndex(getDesignSessionClient().list())
-        })
-        .catch((error) => showToast(`删除设计失败：${String(error)}`))
+    async (id: string) => {
+      await getDesignSessionClient().remove(id)
+      removeRequirementEntry(id)
+      localStorage.removeItem(sessionDataKey(id))
+      localStorage.setItem(`design_migrated_v1_${id}`, "1")
+      if (currentSessionIdRef.current === id) await backToGallery()
     },
-    [backToGallery, removeRequirementEntry, showToast]
+    [backToGallery, removeRequirementEntry]
   )
 
   // ── Inject / remove mode scripts when activeMode changes ─
@@ -5622,6 +5618,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       <>
         <DesignGallery
           sessionIndex={sessionIndex}
+          initialPosition={galleryPosition}
+          onSavePosition={setGalleryPosition}
           onOpen={openSession}
           onNew={() => setCreationPageOpen(true)}
           onManageSystems={() => setSystemLibrary({ mode: "manage" })}
