@@ -436,4 +436,37 @@ describe("V2.1 任务详情主体与原位拍板", () => {
     expect(questionTimeline).not.toContain("是否恢复 5 分钟股价监控？")
     expect(questionTimeline).not.toContain("请在任务详情或招乎中回复问题")
   })
+
+  it("已启动且未结束的普通任务显示浏览器 Tab 并复用 BotBrowserPanel，终态和未启动草稿隐藏", () => {
+    const browserClient = {
+      ...client,
+      browserPreview: vi.fn(async () => ({ control: "bot" as const, generation: 1, pageId: null, pages: [] }))
+    } as unknown as BotClient
+    const active = renderToStaticMarkup(createElement(TaskDetailContent, {
+      client: browserClient,
+      work: boardWork({ boardStatus: "in_review", threadInitialized: true }),
+      initialTab: "browser",
+      onChanged: vi.fn(),
+      onOpenWorkThread: vi.fn()
+    }))
+    expect(active).toContain(">浏览器<")
+    expect(active).toContain('aria-label="工作浏览器"')
+    expect(active).toContain("bot-browser-panel")
+
+    for (const work of [
+      boardWork({ boardStatus: "todo", threadInitialized: false }),
+      boardWork({ boardStatus: "done", threadInitialized: true }),
+      boardWork({ boardStatus: "cancelled", threadInitialized: true })
+    ]) {
+      const hidden = renderToStaticMarkup(createElement(TaskDetailContent, {
+        client: browserClient,
+        work,
+        initialTab: "browser",
+        onChanged: vi.fn(),
+        onOpenWorkThread: vi.fn()
+      }))
+      expect(hidden).not.toContain(">浏览器<")
+      expect(hidden).not.toContain('aria-label="工作浏览器"')
+    }
+  })
 })

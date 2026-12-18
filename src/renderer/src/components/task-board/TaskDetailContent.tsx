@@ -46,6 +46,7 @@ import {
   type BotWorkFeatureAttention
 } from "../../../../shared/bots/work"
 import { BotBrowserHelpCard } from "../bots/BotBrowserHelpCard"
+import { BotBrowserPanel } from "../bots/BotBrowserPanel"
 import { boardRuntimeLabel, boardProgress } from "@/lib/bot/work-status"
 import { boardStatusTargets, BOARD_LABELS, formatBoardTime, hasUnfinishedBoardExecution } from "./board-format"
 import {
@@ -98,7 +99,7 @@ function useBoardCommentHistory(client: BotClient, work: BotBoardWorkItem) {
     loadMore: () => setPages(count => count + 1) }
 }
 
-export type TaskDetailTab = "overview" | "discussion" | "schedule"
+export type TaskDetailTab = "overview" | "discussion" | "schedule" | "browser"
 
 const STATUS_BADGE_STYLES: Record<BotWorkBoardStatus, string> = {
   todo: "bg-muted text-muted-foreground border-transparent",
@@ -264,11 +265,35 @@ export function TaskDetailContent({
   )
   const showZhaohuSync = Boolean(board && spaceImConfigured)
   const showScheduleTab = !isFeatureCard || showZhaohuSync
+  const showBrowserTab = Boolean(
+    !isFeatureCard &&
+    work.threadInitialized &&
+    status !== "done" &&
+    status !== "cancelled" &&
+    (!work.source || work.source.transport === "im") &&
+    typeof client.browserPreview === "function"
+  )
   const effectiveTab: TaskDetailTab = !isFeatureCard && activeTab === "overview" ? "discussion"
-    : activeTab === "schedule" && !showScheduleTab ? "overview" : activeTab
+    : activeTab === "schedule" && !showScheduleTab ? "overview"
+    : activeTab === "browser" && !showBrowserTab ? "discussion" : activeTab
   const discussing = !isFeatureCard && effectiveTab === "discussion"
 
   const { id: workId, botId } = work
+  const browserScope = botWorkBrowserScope(workId, botId)
+  const [browserPageCount, setBrowserPageCount] = useState<number>()
+  useEffect(() => {
+    if (!showBrowserTab) {
+      setBrowserPageCount(undefined)
+      return
+    }
+    let cancelled = false
+    void client.browserPreview(browserScope, undefined, "status")
+      .then(state => {
+        if (!cancelled) setBrowserPageCount(state.pages.length || undefined)
+      })
+      .catch(() => undefined)
+    return () => { cancelled = true }
+  }, [client, browserScope, showBrowserTab, work.version, work.updatedAt, effectiveTab])
   const readFeatureDetail = useCallback(
     () => (board?.getFeatureDetail ? board.getFeatureDetail(workId) : Promise.resolve(null)),
     [board, workId]
@@ -607,6 +632,9 @@ export function TaskDetailContent({
     { id: "discussion", label: "进展与讨论", count: isFeatureCard ? featureSessions.length : timeline?.commentCount },
     ...(showScheduleTab
       ? [{ id: "schedule" as const, label: isFeatureCard ? "同步设置" : "定时与同步" }]
+      : []),
+    ...(showBrowserTab
+      ? [{ id: "browser" as const, label: "浏览器", count: browserPageCount }]
       : [])
   ]
 
@@ -1531,6 +1559,14 @@ export function TaskDetailContent({
             )}
           </div>
         )}
+        {effectiveTab === "browser" && showBrowserTab && (
+          <div
+            aria-label="工作浏览器"
+            className="bot-computer-card [--bot-agent-bubble:var(--muted)] [--bot-hover:var(--accent)] [--bot-line:var(--border)] [--bot-muted:var(--muted-foreground)] [--bot-panel:var(--background)] [--bot-text:var(--foreground)]"
+          >
+            <BotBrowserPanel key={browserScope} botId={browserScope} client={client} taskPages />
+          </div>
+        )}
       </div>
 
       {/* Sticky bottom composer */}
@@ -1541,7 +1577,7 @@ export function TaskDetailContent({
         onSent={() => {
           if (isFeatureCard) refreshFeatureDetail()
           else {
-            if (!question) setActiveTab("discussion")
+            if (!question && effectiveTab !== "browser") setActiveTab("discussion")
             refreshHistory()
           }
         }}
