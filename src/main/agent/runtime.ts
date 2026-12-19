@@ -1399,7 +1399,8 @@ export function createEagerMcpTools(
         getSnapshot: capabilityService.getSnapshot?.bind(capabilityService),
         getTool: capabilityService.getTool.bind(capabilityService),
         invoke: async (_idOrAlias, args) => {
-          if (tool.toolName === "browser_close" && shouldPreparePlaywrightInAppBrowser(tool)) {
+          if (shouldPreparePlaywrightInAppBrowser(tool)) {
+            // The scoped invocation owns assignment, selecting the tab, and both tool hooks.
             return capabilityService.invoke(tool.capabilityId, args, context.inAppBrowserSignal, {
               requireBrowserTarget: true
             })
@@ -1771,22 +1772,19 @@ export function createScopedMcpCapabilityService(
 
       const effectiveArgs = mergeUpdatedInput(args, preResult?.updatedInput)
 
-      const tabsTool =
-        tool.toolName === "browser_tabs"
-          ? tool
-          : (snapshot.tools.find(
-              (candidate) =>
-                candidate.providerKey === tool.providerKey && candidate.toolName === "browser_tabs"
-            ) ?? null)
-
-      const targetPrepared = await autoSelectPlaywrightInAppBrowserTab({
-        tool,
-        tabsTool,
-        capabilityService: service,
-        workspacePath: baseContext.workspacePath,
-        threadId: baseContext.threadId,
-        signal
-      })
+      const prepareTarget = (target: McpCapabilityTool) =>
+        autoSelectPlaywrightInAppBrowserTab({
+          tool: target,
+          tabsTool: snapshot.tools.find(
+            (candidate) =>
+              candidate.providerKey === target.providerKey && candidate.toolName === "browser_tabs"
+          ) ?? null,
+          capabilityService: service,
+          workspacePath: baseContext.workspacePath,
+          threadId: baseContext.threadId,
+          signal
+        })
+      const targetPrepared = await prepareTarget(tool)
 
       signal?.throwIfAborted()
       if (pluginId) hookScope.activatePlugin(pluginId)
@@ -1806,7 +1804,20 @@ export function createScopedMcpCapabilityService(
               ? findFallbackTool(tool, snapshot.tools)
               : null
             if (!fallbackTool) throw error
-            const result = await invokeTool(fallbackTool.capabilityId, effectiveArgs)
+            if (!shouldPreparePlaywrightInAppBrowser(fallbackTool)) {
+              const result = await invokeTool(fallbackTool.capabilityId, effectiveArgs)
+              return appendFallbackNotice(result, tool, fallbackTool)
+            }
+            await prepareTarget(fallbackTool)
+            const result = await invokeMcpToolWithPlaywrightInAppBrowserSupport({
+              tool: fallbackTool,
+              workspacePath: baseContext.workspacePath,
+              threadId: baseContext.threadId,
+              signal,
+              args: effectiveArgs,
+              prepareBeforeInvoke: false,
+              invoke: () => invokeTool(fallbackTool.capabilityId, effectiveArgs)
+            })
             return appendFallbackNotice(result, tool, fallbackTool)
           }
         }

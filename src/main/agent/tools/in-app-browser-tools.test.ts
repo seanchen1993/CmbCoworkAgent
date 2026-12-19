@@ -72,6 +72,7 @@ describe("in-app browser agent tools", () => {
     expect(
       (await createInAppBrowserAgentTools(capabilities, context)).map((tool) => tool.name)
     ).toEqual([
+      "inAppBrowser_local_chrome_view",
       "inAppBrowser_enable_control",
       "inAppBrowser_list_recordings",
       "inAppBrowser_execute_recording",

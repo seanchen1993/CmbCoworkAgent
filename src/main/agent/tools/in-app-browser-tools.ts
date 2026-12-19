@@ -1,4 +1,5 @@
 import { tool } from "langchain"
+import { localChrome } from "../../browser/automation/local-chrome"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import { z } from "zod"
 import { getBrowserCdpConfigAsync, saveBrowserCdpConfigAsync } from "../../storage"
@@ -65,7 +66,26 @@ export async function createInAppBrowserAgentTools(
   capabilities: McpCapabilityTool[],
   context: { workspacePath: string; threadId?: string; abortSignal?: AbortSignal }
 ): Promise<DynamicStructuredTool[]> {
+  const threadId = context.threadId
+  const chromeTools = threadId && await isInAppBrowserEnabled() ? [tool(async ({ action }) => {
+      const name = action === "screenshot" ? "browser_take_screenshot" :
+        action === "reload" ? "browser_reload" : "browser_scroll"
+      const result = await localChrome.run(threadId, name, {
+        direction: action === "scroll_up" ? "up" : "down"
+      }, context.abortSignal)
+      if (!result.image) return result.text
+      return [
+        { type: "text", text: result.text },
+        { type: "image", source_type: "base64", data: result.image.toString("base64"), mime_type: "image/jpeg" }
+      ]
+    }, {
+      name: "inAppBrowser_local_chrome_view",
+      description: "在 browser_navigate 自动分配到本机 Chrome 后，只对本会话的 Chrome 页执行刷新、滚动或截图。脚本回放仅支持内置浏览器。",
+      schema: z.object({ action: z.enum(["reload", "scroll_up", "scroll_down", "screenshot"]) })
+    })] : []
+  if (localChrome.owns(threadId)) return chromeTools
   return [
+    ...chromeTools,
     ...createInAppBrowserBootstrapTools(),
     ...(await createInAppBrowserTools(capabilities, context))
   ]
@@ -114,6 +134,7 @@ export async function createInAppBrowserTools(
   return [
     tool(
       async () => {
+        if (localChrome.owns(context.threadId)) throw new Error("此操作仅支持内置浏览器，当前会话正在使用 Chrome。")
         if (!(await isInAppBrowserEnabled())) throw new Error("请先开启内置浏览器控制并重启应用")
         const entries = await listBrowserScriptLibraryEntries({ includeVariableInfo: false })
         const recordings = await Promise.all(
@@ -142,6 +163,7 @@ export async function createInAppBrowserTools(
     ),
     tool(
       async ({ fileName, variableValues }) => {
+        if (localChrome.owns(context.threadId)) throw new Error("此操作仅支持内置浏览器，当前会话正在使用 Chrome。")
         if (!(await isInAppBrowserEnabled())) throw new Error("请先开启内置浏览器控制并重启应用")
         context.abortSignal?.throwIfAborted()
         const entries = await listBrowserScriptLibraryEntries({ includeVariableInfo: false })
@@ -169,6 +191,7 @@ export async function createInAppBrowserTools(
         if (getBrowserScriptExecutionState().status === "running") {
           throw new Error("当前已有回放正在执行，请等待完成")
         }
+        localChrome.requireBuiltin(context.threadId)
         const execution = executeRecordingScriptInBuiltinBrowser({
           script,
           fileName: resolvedFileName,
@@ -210,6 +233,7 @@ export async function createInAppBrowserTools(
     ),
     tool(
       async ({ maxTextCharsPerFrame, textOffset, linkOffset, frameIndex }) => {
+        if (localChrome.owns(context.threadId)) throw new Error("此操作仅支持内置浏览器，当前会话正在使用 Chrome。")
         if (!(await isInAppBrowserEnabled())) throw new Error("请先开启内置浏览器控制并重启应用")
         context.abortSignal?.throwIfAborted()
         const service = getGlobalBrowserService()
@@ -264,6 +288,7 @@ export async function createInAppBrowserTools(
     ),
     tool(
       async () => {
+        if (localChrome.owns(context.threadId)) throw new Error("此操作仅支持内置浏览器，当前会话正在使用 Chrome。")
         if (!(await isInAppBrowserEnabled())) throw new Error("请先开启内置浏览器控制并重启应用")
         context.abortSignal?.throwIfAborted()
         const service = getGlobalBrowserService()

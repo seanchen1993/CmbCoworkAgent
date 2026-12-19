@@ -32,6 +32,7 @@ import { hasOpenModalDialog, hasOpenWorkflowInspectorPopup, MODAL_DIALOG_CHANGE_
 import { cn } from "@/lib/utils"
 import { BrowserScriptRecordingControls } from "./BrowserScriptRecordingControls"
 import { BrowserCdpConfigCard } from "./BrowserCdpConfigCard"
+import { ChromeSessionPanel, useLocalChromeStatus } from "./ChromeSessionPanel"
 import { BrowserPageConfirmationBar } from "./BrowserPageConfirmationBar"
 import { BrowserDeviceToolbar } from "./BrowserDeviceToolbar"
 import { useBrowserDevicePreview } from "./useBrowserDevicePreview"
@@ -282,7 +283,26 @@ function BrowserWelcomePanel(): React.JSX.Element {
   )
 }
 
-export function BrowserPanel({
+export function BrowserPanel(props: BrowserPanelProps): React.JSX.Element {
+  const { threadId } = props
+  const chromeStatus = useLocalChromeStatus(threadId, true)
+  if (chromeStatus === undefined) {
+    return <div className="h-full bg-background" aria-busy="true" />
+  }
+  if (chromeStatus === "builtin-busy") {
+    return (
+      <div className="grid h-full place-items-center bg-background px-6 text-center text-sm text-muted-foreground" role="status">
+        内置浏览器正在被其他会话使用。让 Agent 打开网页后，可在这里查看本会话的浏览器状态。
+      </div>
+    )
+  }
+  if (threadId && chromeStatus !== "builtin") {
+    return <ChromeSessionPanel key={threadId} threadId={threadId} ready={chromeStatus === "chrome-ready"} />
+  }
+  return <BuiltinBrowserPanel key={threadId ?? "builtin"} {...props} />
+}
+
+function BuiltinBrowserPanel({
   threadId,
   workspacePath,
   initialUrl,
@@ -400,6 +420,7 @@ export function BrowserPanel({
     const revision = ++boundsSyncRevisionRef.current
     void window.api.browser
       .setViewport({
+        threadId,
         viewportId: viewportIdRef.current,
         revision,
         bounds: lastBoundsRef.current,
@@ -414,7 +435,7 @@ export function BrowserPanel({
           reportBrowserError(formatError(error) || "浏览器视图同步失败")
         }
       })
-  }, [applyBrowserState, reportBrowserError])
+  }, [applyBrowserState, reportBrowserError, threadId])
 
   const {
     applyViewport: applyDeviceViewport,
@@ -510,7 +531,7 @@ export function BrowserPanel({
   }, [reportBrowserError])
 
   useEffect(() => {
-    const unsubscribe = window.api.browser.onState((nextState) => {
+    const unsubscribe = window.api.browser.onState(threadId, (nextState) => {
       applyBrowserState(nextState)
       applyPendingDeviceViewport(nextState.pendingDeviceViewport)
       if (!isUrlFocusedRef.current) {
@@ -520,7 +541,7 @@ export function BrowserPanel({
     return () => {
       unsubscribe()
     }
-  }, [applyBrowserState, applyPendingDeviceViewport])
+  }, [applyBrowserState, applyPendingDeviceViewport, threadId])
 
   const syncBounds = useCallback(() => {
     if (!isSessionCreatedRef.current) {
@@ -561,7 +582,7 @@ export function BrowserPanel({
     lastDeviceMetricsRef.current = metricsKey
     const revision = ++boundsSyncRevisionRef.current
     void window.api.browser
-      .setViewport({ viewportId: viewportIdRef.current, revision, bounds, visible, metrics })
+      .setViewport({ threadId, viewportId: viewportIdRef.current, revision, bounds, visible, metrics })
       .then((nextState) => {
         if (revision !== boundsSyncRevisionRef.current) return
         applyBrowserState(nextState)
@@ -571,7 +592,7 @@ export function BrowserPanel({
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Browser sync failed: ${formatError(error)}`)
         reportBrowserError(formatError(error) || "浏览器视图同步失败")
       })
-  }, [applyBrowserState, getDeviceLayout, hasCoveringDialog, reportBrowserError])
+  }, [applyBrowserState, getDeviceLayout, hasCoveringDialog, reportBrowserError, threadId])
 
   useEffect(
     () => () => {
@@ -582,6 +603,7 @@ export function BrowserPanel({
       const revision = ++boundsSyncRevisionRef.current
       void window.api.browser
         .setViewport({
+          threadId,
           viewportId: viewportIdRef.current,
           revision,
           bounds: { x: 0, y: 0, width: 0, height: 0 },
@@ -594,7 +616,7 @@ export function BrowserPanel({
           )
         })
     },
-    []
+    [threadId]
   )
 
   useEffect(() => {
@@ -618,7 +640,7 @@ export function BrowserPanel({
     }
 
     window.api.browser
-      .attach({ workspacePath, visible: false, viewportId: viewportIdRef.current })
+      .attach({ threadId, workspacePath, visible: false, viewportId: viewportIdRef.current })
       .then((nextState) => {
         if (cancelled) return
         applyBrowserState(nextState)
@@ -671,6 +693,7 @@ export function BrowserPanel({
     reportBrowserError,
     runAutomaticCookieImport,
     syncBounds,
+    threadId,
     workspacePath
   ])
 
@@ -760,7 +783,7 @@ export function BrowserPanel({
     if (lastInitialNavigationRef.current === key) return
     lastInitialNavigationRef.current = key
 
-    const navigation = window.api.browser.navigate(target, { workspacePath })
+    const navigation = window.api.browser.navigate(target, { workspacePath, threadId })
     onInitialUrlHandled?.(initialUrl)
     void navigation
       .then((nextState) => {
@@ -777,7 +800,7 @@ export function BrowserPanel({
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Initial URL open failed: ${formatError(error)}`)
         reportBrowserError(formatError(error) || "HTML 预览加载失败")
       })
-  }, [applyBrowserState, initialUrl, onInitialUrlHandled, reloadToken, reportBrowserError, workspacePath])
+  }, [applyBrowserState, initialUrl, onInitialUrlHandled, reloadToken, reportBrowserError, workspacePath, threadId])
 
   const navigate = useCallback(
     async (event?: React.FormEvent) => {
@@ -785,7 +808,7 @@ export function BrowserPanel({
       const target = urlInput.trim()
       if (!target) return
       try {
-        const nextState = await window.api.browser.navigate(target, { workspacePath })
+        const nextState = await window.api.browser.navigate(target, { workspacePath, threadId })
         applyBrowserState(nextState)
         if (nextState.error) {
           setUrlInput(target)
@@ -797,14 +820,14 @@ export function BrowserPanel({
         reportBrowserError(formatError(error) || "页面加载失败")
       }
     },
-    [applyBrowserState, reportBrowserError, urlInput, workspacePath]
+    [applyBrowserState, reportBrowserError, urlInput, workspacePath, threadId]
   )
 
   const resetToHome = useCallback(async () => {
     setIsResettingHome(true)
     resetDevicePreview()
     try {
-      await window.api.browser.detach()
+      await window.api.browser.detach(threadId)
       // The new BrowserView starts with no bounds or device metrics. Invalidate
       // renderer-side deduplication from the disposed view so the same-looking
       // home/replay layout is still sent to the new session.
@@ -816,6 +839,7 @@ export function BrowserPanel({
       // is rejected as belonging to a different panel and the next replay waits
       // forever for device-preview synchronization.
       const nextState = await window.api.browser.attach({
+        threadId,
         workspacePath,
         visible: false,
         viewportId: viewportIdRef.current
@@ -838,13 +862,14 @@ export function BrowserPanel({
     reportBrowserError,
     resetDevicePreview,
     syncBounds,
-    workspacePath
+    workspacePath,
+    threadId
   ])
 
   const captureScreenshot = useCallback(async () => {
     setIsCapturing(true)
     try {
-      const result = await window.api.browser.captureScreenshot()
+      const result = await window.api.browser.captureScreenshot(threadId)
       if (!result.success || !result.dataUrl) {
         reportBrowserError(result.error || "截图失败")
         return
@@ -860,7 +885,7 @@ export function BrowserPanel({
     } finally {
       setIsCapturing(false)
     }
-  }, [reportBrowserError])
+  }, [reportBrowserError, threadId])
 
   const copyConsole = useCallback(async () => {
     if (state.consoleEntries.length === 0) return
@@ -887,13 +912,13 @@ export function BrowserPanel({
 
   const clearConsole = useCallback(() => {
     void window.api.browser
-      .clearConsole()
+      .clearConsole(threadId)
       .then(applyBrowserState)
       .catch((error) => {
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Clear console failed: ${formatError(error)}`)
         reportBrowserError(formatError(error) || "清空控制台失败")
       })
-  }, [applyBrowserState, reportBrowserError])
+  }, [applyBrowserState, reportBrowserError, threadId])
 
   const importBrowserProfileData = useCallback(async () => {
     if (!isProfileImportRuntimeEnabled) {
@@ -925,7 +950,7 @@ export function BrowserPanel({
         return
       }
 
-      applyBrowserState(await window.api.browser.getState())
+      applyBrowserState(await window.api.browser.getState(threadId))
       clearPanelError()
       markBrowserProfileImportFeedback(true)
     } catch (error) {
@@ -942,7 +967,8 @@ export function BrowserPanel({
     isProfileImportRuntimeEnabled,
     markBrowserProfileImportFeedback,
     reportBrowserError,
-    state.created
+    state.created,
+    threadId
   ])
 
   const openCurrentUrlInExternalBrowser = useCallback(async () => {
@@ -970,15 +996,16 @@ export function BrowserPanel({
           MAX_BROWSER_ZOOM_FACTOR,
           Math.max(MIN_BROWSER_ZOOM_FACTOR, Math.round(zoomFactor * 100) / 100)
         )
-        applyBrowserState(await window.api.browser.setZoomFactor(normalizedZoomFactor))
+        applyBrowserState(await window.api.browser.setZoomFactor(normalizedZoomFactor, threadId))
       } catch (error) {
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Zoom update failed: ${formatError(error)}`)
         reportBrowserError(formatError(error) || "页面缩放失败")
       }
     },
-    [applyBrowserState, reportBrowserError, state.created]
+    [applyBrowserState, reportBrowserError, state.created, threadId]
   )
 
+  const reportControlError = (error: unknown): void => reportBrowserError(formatError(error))
   const consoleCount = state.consoleEntries.length
   const latestConsoleEntry = consoleCount > 0 ? state.consoleEntries[consoleCount - 1] : null
   const visibleError = panelError || state.error
@@ -1020,7 +1047,7 @@ export function BrowserPanel({
               popoverContent="后退"
               aria-label="后退"
               disabled={!state.canGoBack}
-              onClick={() => void window.api.browser.goBack().then(applyBrowserState)}
+              onClick={() => void window.api.browser.goBack(threadId).then(applyBrowserState).catch(reportControlError)}
             />
             <IconPopoverButton
               className={BROWSER_TOOLBAR_ICON_BUTTON_CLASSNAME}
@@ -1028,7 +1055,7 @@ export function BrowserPanel({
               popoverContent="前进"
               aria-label="前进"
               disabled={!state.canGoForward}
-              onClick={() => void window.api.browser.goForward().then(applyBrowserState)}
+              onClick={() => void window.api.browser.goForward(threadId).then(applyBrowserState).catch(reportControlError)}
             />
             <IconPopoverButton
               className={BROWSER_TOOLBAR_ICON_BUTTON_CLASSNAME}
@@ -1043,8 +1070,8 @@ export function BrowserPanel({
               aria-label={state.isLoading ? "停止" : "刷新"}
               onClick={() =>
                 void (
-                  state.isLoading ? window.api.browser.stop() : window.api.browser.reload()
-                ).then(applyBrowserState)
+                  state.isLoading ? window.api.browser.stop(threadId) : window.api.browser.reload(threadId)
+                ).then(applyBrowserState).catch(reportControlError)
               }
             />
             <form onSubmit={navigate} className={cn(

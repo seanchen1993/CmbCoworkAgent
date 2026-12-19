@@ -4,10 +4,10 @@ import type {
   McpInvocationResult
 } from "../../mcp/capability-types"
 import { getCurrentBrowserCdpPort } from "./browser-cdp"
+import { localChrome } from "../automation/local-chrome"
+import { normalizeMcpInvocationResult } from "../../mcp/result-utils"
 import { getGlobalBrowserService } from "../core/browser-service-registry"
 import {
-  BUILTIN_BROWSER_LOG_PREFIX,
-  BROWSER_SESSION_ID,
   type BrowserAttachOptions,
   type BrowserState
 } from "../../../shared/browser-types"
@@ -17,16 +17,17 @@ interface PlaywrightBrowserTargetService {
   prepareTarget(options?: BrowserAttachOptions): Promise<BrowserState>
   requestPanel(threadId?: string): void
   requestPanelClose?(threadId?: string): void
+  detach?(): BrowserState
 }
 
 const BROWSER_TARGET_READY_TIMEOUT_MS = 5_000
-const PLAYWRIGHT_TAB_LINE_PATTERN = /^\s*-\s*(\d+):\s*(\(current\)\s*)?\[(.*?)\]\((.*?)\)\s*$/
-const PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[PlaywrightMcpBridge]`
+const PLAYWRIGHT_TAB_LINE_PATTERN =
+  /^\s*-\s*(\d+):\s*(\(current\)\s*)?\[.*\]\((.*?)\)(?:\s+\[(?:crashed|isolatedContext: [^\]]+)\])*\s*$/
+const UNVERIFIED_TARGET = "无法确认内置浏览器的目标标签页，已取消本次操作。请检查页面后重试。"
 
 interface PlaywrightTabEntry {
   index: number
   current: boolean
-  title: string
   url: string
 }
 
@@ -34,57 +35,32 @@ function normalizeProviderName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "")
 }
 
-function formatUrlForLog(value: string): string {
-  return value || "(empty)"
-}
-
-function parsePlaywrightTabs(result: McpInvocationResult): PlaywrightTabEntry[] {
-  const tabs: PlaywrightTabEntry[] = []
-  for (const line of result.text.split(/\r?\n/u)) {
+function pickVerifiedTab(result: McpInvocationResult, url: string): PlaywrightTabEntry {
+  if (result.isError || !url) throw new Error(UNVERIFIED_TARGET)
+  // The tool's Result contains its authoritative list. The same response can
+  // repeat those rows under "Open tabs"; that section is diagnostic only.
+  const resultSection = /^### Result\s*\n([\s\S]*?)(?=^### |(?![\s\S]))/m.exec(result.text)
+  const lines = (resultSection?.[1] ?? result.text).trim().split(/\r?\n/u)
+  const indexes = new Set<number>()
+  let matching: PlaywrightTabEntry | undefined
+  let current = false
+  for (const line of lines) {
     const match = PLAYWRIGHT_TAB_LINE_PATTERN.exec(line)
-    if (!match) continue
-    tabs.push({
-      index: Number(match[1]),
-      current: Boolean(match[2]),
-      title: match[3] ?? "",
-      url: match[4] ?? ""
-    })
+    if (!match) throw new Error(UNVERIFIED_TARGET)
+    const tab = { index: Number(match[1]), current: Boolean(match[2]), url: match[3] ?? "" }
+    if (!Number.isSafeInteger(tab.index) || indexes.has(tab.index) || (tab.current && current)) {
+      throw new Error(UNVERIFIED_TARGET)
+    }
+    indexes.add(tab.index)
+    current ||= tab.current
+    if (tab.url === url) {
+      // Never guess by title, last index or current selection.
+      if (matching) throw new Error(UNVERIFIED_TARGET)
+      matching = tab
+    }
   }
-  return tabs
-}
-
-function findLastMatchingTab(
-  tabs: PlaywrightTabEntry[],
-  predicate: (tab: PlaywrightTabEntry) => boolean
-): PlaywrightTabEntry | null {
-  const matches = tabs.filter(predicate)
-  if (matches.length === 0) return null
-  return matches.reduce((best, current) => (current.index > best.index ? current : best))
-}
-
-function pickPlaywrightTabForBrowserState(
-  tabs: PlaywrightTabEntry[],
-  state: BrowserState
-): PlaywrightTabEntry | null {
-  const normalizedUrl = state.url.trim()
-  const normalizedTitle = state.title.trim()
-
-  if (normalizedUrl) {
-    const exactUrlMatch = findLastMatchingTab(tabs, (tab) => tab.url === normalizedUrl)
-    if (exactUrlMatch) return exactUrlMatch
-  }
-
-  if (normalizedTitle) {
-    const exactTitleMatch = findLastMatchingTab(tabs, (tab) => tab.title === normalizedTitle)
-    if (exactTitleMatch) return exactTitleMatch
-  }
-
-  if (!normalizedUrl || normalizedUrl === "about:blank") {
-    const blankMatch = findLastMatchingTab(tabs, (tab) => tab.url === "about:blank")
-    if (blankMatch) return blankMatch
-  }
-
-  return null
+  if (!matching || !current) throw new Error(UNVERIFIED_TARGET)
+  return matching
 }
 
 export function shouldPreparePlaywrightInAppBrowser(
@@ -125,6 +101,7 @@ export async function preparePlaywrightInAppBrowser(options: {
     throw new Error("Browser CDP endpoint is not configured")
   }
 
+  localChrome.requireBuiltin(options.threadId)
   const targetOptions: BrowserAttachOptions = { visible: false }
   // Closing uses the current target and leaves its workspace and panel owner intact.
   if (options.toolName !== "browser_close") {
@@ -186,6 +163,16 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
 }): Promise<McpInvocationResult> {
   const inAppBrowser = shouldPreparePlaywrightInAppBrowser(options.tool)
   const signal = inAppBrowser ? options.signal : undefined
+  signal?.throwIfAborted()
+  if (inAppBrowser && options.threadId && localChrome.route(options.threadId) === "chrome") {
+    const result = await localChrome.run(options.threadId, options.tool.toolName, options.args ?? {}, signal)
+    return normalizeMcpInvocationResult(options.tool.capabilityId, {
+      content: [{ type: "text", text: result.text }]
+    })
+  }
+  if (inAppBrowser && options.tool.toolName === "browser_tabs" && options.args?.action !== "list") {
+    throw new Error("内置浏览器只允许列出标签页，请使用 browser_navigate 打开页面、browser_close 关闭。")
+  }
   if (options.prepareBeforeInvoke !== false && inAppBrowser) {
     await preparePlaywrightInAppBrowser({
       toolName: options.tool.toolName,
@@ -203,6 +190,12 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
     if (!result.isError && !result.fallbackCapabilityId) {
       const service =
         options.browserService === undefined ? getGlobalBrowserService() : options.browserService
+      if (localChrome.isBuiltinOwner(options.threadId)) {
+        // MCP closes its CDP session, but the Electron BrowserView may survive.
+        // Dispose it while the old owner still holds the lease.
+        service?.detach?.()
+        localChrome.releaseBuiltin(options.threadId ?? null)
+      }
       service?.requestPanelClose?.(options.threadId)
     }
   } else {
@@ -216,7 +209,7 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
   return result
 }
 
-/** Report whether the target was prepared even when no tab could be selected. */
+/** Return false only for calls outside the embedded tab selection path. */
 export async function autoSelectPlaywrightInAppBrowserTab(options: {
   tool: McpCapabilityTool
   tabsTool: McpCapabilityTool | null
@@ -230,20 +223,11 @@ export async function autoSelectPlaywrightInAppBrowserTab(options: {
 
   const { capabilityService, signal, tabsTool } = options
   signal?.throwIfAborted()
+  if (options.threadId && localChrome.route(options.threadId) === "chrome") return false
   const browserService =
     options.browserService === undefined ? getGlobalBrowserService() : options.browserService
-  if (!browserService) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Skipped tab auto-select because Browser service is unavailable.`
-    )
-    return false
-  }
-  if (!tabsTool) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Skipped tab auto-select for ${options.tool.toolId} because browser_tabs is unavailable.`
-    )
-    return false
-  }
+  if (!browserService) throw new Error("In-app browser service is unavailable")
+  if (!tabsTool) throw new Error(UNVERIFIED_TARGET)
 
   await preparePlaywrightInAppBrowser({
     toolName: options.tool.toolName,
@@ -253,46 +237,29 @@ export async function autoSelectPlaywrightInAppBrowserTab(options: {
     service: browserService
   })
 
-  signal?.throwIfAborted()
-  const state = browserService.getState()
+  const url = browserService.getState().url
+  const verifyUnchanged = () => {
+    signal?.throwIfAborted()
+    const state = browserService.getState()
+    if (
+      !state.created || state.url !== url ||
+      !localChrome.isBuiltinOwner(options.threadId)
+    ) {
+      throw new Error(UNVERIFIED_TARGET)
+    }
+  }
   const invokeTabs = (args: Record<string, unknown>) =>
     signal
       ? capabilityService.invoke(tabsTool.capabilityId, args, signal)
       : capabilityService.invoke(tabsTool.capabilityId, args)
+  verifyUnchanged()
   const listResult = await invokeTabs({ action: "list" })
-  signal?.throwIfAborted()
-  if (listResult.isError) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Failed to list Playwright tabs for ${BROWSER_SESSION_ID}; result=${listResult.text || "(empty)"}.`
-    )
-    return true
-  }
+  verifyUnchanged()
+  const matching = pickVerifiedTab(listResult, url)
+  if (matching.current) return true
 
-  const tabs = parsePlaywrightTabs(listResult)
-  const currentTab = tabs.find((tab) => tab.current) ?? null
-  const matchingTab = pickPlaywrightTabForBrowserState(tabs, state)
-
-  if (!matchingTab) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} No matching Playwright tab found for ${BROWSER_SESSION_ID}; BrowserView url=${formatUrlForLog(state.url)} title=${state.title || "(empty)"}.`
-    )
-    return true
-  }
-
-  if (currentTab?.index === matchingTab.index) {
-    return true
-  }
-
-  const selectResult = await invokeTabs({
-    action: "select",
-    index: matchingTab.index
-  })
-  signal?.throwIfAborted()
-  if (selectResult.isError) {
-    console.warn(
-      `${PLAYWRIGHT_MCP_BRIDGE_LOG_PREFIX} Failed to select Playwright tab ${matchingTab.index} for ${BROWSER_SESSION_ID}; result=${selectResult.text || "(empty)"}.`
-    )
-  }
-
+  const selectResult = await invokeTabs({ action: "select", index: matching.index })
+  verifyUnchanged()
+  if (!pickVerifiedTab(selectResult, url).current) throw new Error(UNVERIFIED_TARGET)
   return true
 }

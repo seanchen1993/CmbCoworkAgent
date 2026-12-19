@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { RightPanel } from "@/components/panels/RightPanel"
 import { OverlayDrawer } from "@/components/panels/OverlayDrawer"
-import { BROWSER_PANEL_RESTORE_WIDTH_EVENT } from "@/components/panels/useRightPanelLayout"
+import { BROWSER_PANEL_RESTORE_WIDTH_EVENT, CHROME_PANEL_WIDTH } from "@/components/panels/useRightPanelLayout"
+import { useLocalChromeStatus } from "@/components/browser/ChromeSessionPanel"
 import { useBrowserViewLifecycle } from "@/components/browser/useBrowserViewLifecycle"
 import { useBtwChat } from "@/lib/btw-chat"
 import { useAppStore } from "@/lib/store"
@@ -368,6 +369,9 @@ export function ResourcePanelOverlay({
     onRequestBrowserPanel: handleBrowserPanelRequest
   })
 
+  const chromeStatus = useLocalChromeStatus(drawerVisible && mode === "browser" ? overlayThreadId : null)
+  const compactChrome = chromeStatus === "chrome-ready" || chromeStatus === "chrome-waiting"
+
   // The overlay is the panel surface for non-thread views (e.g. the design
   // creation page). It must stay available even when no task thread is active,
   // so it only defers to the mounted standard right panel unless an auxiliary
@@ -377,12 +381,13 @@ export function ResourcePanelOverlay({
   return (
     <OverlayDrawer
       open={drawerVisible}
-      title={mode === "git" ? "Git 面板" : mode === "browser" ? "内置浏览器" : "文件预览"}
+      title={mode === "git" ? "Git 面板" : mode === "browser" ? (compactChrome ? "Chrome 浏览器" : "内置浏览器") : "文件预览"}
       onClose={closeFromUser}
       matchSideChatWidth={restoreThreadPreview && sideChatSplit && previewsMainFile}
       dockedSidebarWidth={dockFilePreview ? sidebarWidth : undefined}
       maximized={dockFilePreview && previewFullscreen}
       defaultWidth={mode === "browser" ? "55%" : 720}
+      fixedWidth={compactChrome ? CHROME_PANEL_WIDTH : undefined}
       widthRestoreEvent={mode === "browser" ? BROWSER_PANEL_RESTORE_WIDTH_EVENT : undefined}
     >
       {(mode === "git" || drawerVisible || (mode === "preview" && !restoreThreadPreview)) && (

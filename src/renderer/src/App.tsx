@@ -36,7 +36,8 @@ import { SettingsOverlay } from "@/components/customize/SettingsOverlay"
 import { CmbDevClawLogo } from "@/components/branding/CmbDevClawLogo"
 import { TabbedPanel } from "@/components/tabs"
 import { RightPanel } from "@/components/panels/RightPanel"
-import { getWorkflowBrowserPanelFlex, useRightPanelLayout } from "@/components/panels/useRightPanelLayout"
+import { CHROME_PANEL_WIDTH, getWorkflowBrowserPanelFlex, useRightPanelLayout } from "@/components/panels/useRightPanelLayout"
+import { useLocalChromeStatus } from "@/components/browser/ChromeSessionPanel"
 import { useRightPanelModule } from "@/components/panels/useRightPanelModule"
 import { useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { WorkerStreamPanel } from "@/components/chat/WorkerStreamPanel"
@@ -471,6 +472,8 @@ function App(): React.JSX.Element {
   const hasBtwLauncher = useBtwChat(state => renderedThreadId !== null && state.selected[renderedThreadId] === BTW_LAUNCHER_TAB)
   const showBtw = desktopBtw && routedPanelModule === "btw" && (hasBtw || hasBtwLauncher)
   const panelModule = routedPanelModule === "btw" && (!showBtw || renderedMainView !== "thread") ? "work" : routedPanelModule
+  const chromeStatus = useLocalChromeStatus(panelModule === "browser" ? renderedRightPanelThreadId : null)
+  const compactChrome = chromeStatus === "chrome-ready" || chromeStatus === "chrome-waiting"
   const threadSidebarWidth = sidebarCollapsed ? 0 : leftWidth + LEFT_RESIZE_HANDLE_WIDTH
   const {
     rightPanelSplitRef,
@@ -490,6 +493,7 @@ function App(): React.JSX.Element {
     setBrowserFullscreen
   } = useRightPanelLayout({
     rightModule: panelModule,
+    compactChrome,
     sidebarWidth: sidebarCollapsed ? 0 : leftWidth,
     sidebarOutsidePanelWidth: renderedMainView === "thread" ? threadSidebarWidth : 0,
     threadPreviewSidebarWidth: restoreThreadPreview && renderedMainView === "thread"
@@ -532,7 +536,14 @@ function App(): React.JSX.Element {
     isThreadWorkflowAgentFocusActive || isHarnessWorkflowAgentFocusActive
   const workflowBrowserWidth = isWorkflowAgentFocusActive && workflowAgentFocusView?.kind === "new-tab" &&
     workflowAgentFocusView.threadId === renderedRightPanelThreadId ? workflowAgentFocusView.browserPanelWidth : undefined
-  const workflowBrowserFlex = workflowBrowserWidth === undefined ? undefined : getWorkflowBrowserPanelFlex(workflowBrowserWidth)
+  const workflowChrome = useLocalChromeStatus(
+    isWorkflowAgentFocusActive && workflowAgentFocusView?.kind === "new-tab" && workflowAgentFocusView.resource === "browser"
+      ? workflowAgentFocusView.browserThreadId ?? renderedRightPanelThreadId : null
+  )
+  const narrowWorkflowChrome = workflowChrome === "chrome-ready" || workflowChrome === "chrome-waiting"
+  const workflowBrowserFlex = narrowWorkflowChrome
+    ? getWorkflowBrowserPanelFlex(CHROME_PANEL_WIDTH)
+    : workflowBrowserWidth === undefined ? undefined : getWorkflowBrowserPanelFlex(workflowBrowserWidth)
   const splitConversationStyle = workflowBrowserFlex ? { flex: 1 } : { width: `${workerSplitLeftPercent}%` }
   const isAgentFocusActive =
     isWorkerFocusActive || isSubagentFocusActive || isWorkflowAgentFocusActive
@@ -1423,7 +1434,7 @@ function App(): React.JSX.Element {
                         </section>
                         {isAgentFocusActive && (
                           <>
-                            <WorkerSplitHandle onDrag={handleWorkerSplitResize} />
+                            {!narrowWorkflowChrome && <WorkerSplitHandle onDrag={handleWorkerSplitResize} />}
                             <section className="flex min-w-0 flex-1 flex-col overflow-hidden" style={{ flex: workflowBrowserFlex }}>
                               {isWorkflowAgentFocusActive ? (
                                 <WorkflowAgentStreamPanel />
@@ -1602,7 +1613,7 @@ function App(): React.JSX.Element {
                 </main>
                 {isHarnessAgentFocusActive && (
                   <>
-                    <WorkerSplitHandle onDrag={handleWorkerSplitResize} />
+                    {!narrowWorkflowChrome && <WorkerSplitHandle onDrag={handleWorkerSplitResize} />}
                     <section className="flex min-w-0 flex-1 flex-col overflow-hidden" style={{ flex: workflowBrowserFlex }}>
                       {isHarnessWorkflowAgentFocusActive ? (
                         <WorkflowAgentStreamPanel />

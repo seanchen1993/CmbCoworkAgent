@@ -1,11 +1,14 @@
 import { ipcRenderer } from "electron"
 import {
   BROWSER_DOWNLOADS_CHANGED_CHANNEL,
+  BUILTIN_BROWSER_OWNER_CHANGED_CHANNEL,
   BROWSER_PANEL_CLOSE_REQUEST_CHANNEL,
   BROWSER_PANEL_REQUEST_CHANNEL,
   BROWSER_SCRIPT_EXECUTION_STATE_CHANNEL,
   BROWSER_SCRIPT_RECORDING_STATE_CHANNEL,
   BROWSER_SESSION_ID,
+  LOCAL_CHROME_STATUS_CHANNEL,
+  type LocalChromeStatus,
   type BrowserAttachOptions,
   type BrowserBounds,
   type BrowserCdpConfig,
@@ -36,21 +39,36 @@ export function createBrowserApi() {
   return {
     attach: (options?: BrowserAttachOptions) =>
       ipcRenderer.invoke("browser:attach", options) as Promise<BrowserState>,
-    detach: () => ipcRenderer.invoke("browser:detach") as Promise<BrowserState>,
+    detach: (threadId?: string | null) =>
+      ipcRenderer.invoke("browser:detach", threadId) as Promise<BrowserState>,
     setBounds: (bounds: BrowserBounds, visible?: boolean) =>
-      ipcRenderer.invoke("browser:setBounds", bounds, visible) as Promise<BrowserState>,
+      ipcRenderer.invoke("browser:setBounds", bounds, visible) as Promise<void>,
     setViewport: (update: BrowserViewportUpdate) =>
       ipcRenderer.invoke("browser:setViewport", update) as Promise<BrowserState>,
-    setZoomFactor: (zoomFactor: number) =>
-      ipcRenderer.invoke("browser:setZoomFactor", zoomFactor) as Promise<BrowserState>,
+    setZoomFactor: (zoomFactor: number, threadId?: string | null) =>
+      ipcRenderer.invoke("browser:setZoomFactor", zoomFactor, threadId) as Promise<BrowserState>,
     navigate: (url: string, options?: BrowserNavigateOptions) =>
       ipcRenderer.invoke("browser:navigate", url, options) as Promise<BrowserState>,
-    goBack: () => ipcRenderer.invoke("browser:goBack") as Promise<BrowserState>,
-    goForward: () => ipcRenderer.invoke("browser:goForward") as Promise<BrowserState>,
-    reload: () => ipcRenderer.invoke("browser:reload") as Promise<BrowserState>,
-    stop: () => ipcRenderer.invoke("browser:stop") as Promise<BrowserState>,
-    clearConsole: () => ipcRenderer.invoke("browser:clearConsole") as Promise<BrowserState>,
-    getState: () => ipcRenderer.invoke("browser:getState") as Promise<BrowserState>,
+    goBack: (threadId?: string | null) => ipcRenderer.invoke("browser:goBack", threadId) as Promise<BrowserState>,
+    goForward: (threadId?: string | null) => ipcRenderer.invoke("browser:goForward", threadId) as Promise<BrowserState>,
+    reload: (threadId?: string | null) => ipcRenderer.invoke("browser:reload", threadId) as Promise<BrowserState>,
+    stop: (threadId?: string | null) => ipcRenderer.invoke("browser:stop", threadId) as Promise<BrowserState>,
+    clearConsole: (threadId?: string | null) => ipcRenderer.invoke("browser:clearConsole", threadId) as Promise<BrowserState>,
+    getState: (threadId?: string | null) => ipcRenderer.invoke("browser:getState", threadId) as Promise<BrowserState>,
+    getLocalChromeStatus: (threadId: string | null) =>
+      ipcRenderer.invoke("browser:getLocalChromeStatus", threadId) as Promise<LocalChromeStatus>,
+    focusLocalChrome: (threadId: string) =>
+      ipcRenderer.invoke("browser:focusLocalChrome", threadId) as Promise<void>,
+    onLocalChromeStatus: (callback: (threadId: string, status: LocalChromeStatus) => void) => {
+      const handler = (_: unknown, threadId: string, status: LocalChromeStatus): void => callback(threadId, status)
+      ipcRenderer.on(LOCAL_CHROME_STATUS_CHANNEL, handler)
+      return () => ipcRenderer.removeListener(LOCAL_CHROME_STATUS_CHANNEL, handler)
+    },
+    onBuiltinBrowserOwnerChanged: (callback: () => void) => {
+      const handler = (): void => callback()
+      ipcRenderer.on(BUILTIN_BROWSER_OWNER_CHANGED_CHANNEL, handler)
+      return () => ipcRenderer.removeListener(BUILTIN_BROWSER_OWNER_CHANGED_CHANNEL, handler)
+    },
     getDownloads: () =>
       ipcRenderer.invoke("browser:getDownloads") as Promise<BrowserDownloadsChangedPayload>,
     markDownloadsRead: () =>
@@ -113,17 +131,19 @@ export function createBrowserApi() {
       ipcRenderer.invoke("browser:isProfileImportRuntimeEnabled") as Promise<boolean>,
     saveCdpConfig: (updates: Partial<BrowserCdpConfig>) =>
       ipcRenderer.invoke("browser:saveCdpConfig", updates) as Promise<BrowserCdpConfig>,
-    captureScreenshot: () =>
-      ipcRenderer.invoke("browser:captureScreenshot") as Promise<BrowserScreenshotResult>,
+    captureScreenshot: (threadId?: string | null) =>
+      ipcRenderer.invoke("browser:captureScreenshot", threadId) as Promise<BrowserScreenshotResult>,
     importProfileData: (options: BrowserProfileImportOptions) =>
       ipcRenderer.invoke(
         "browser:importProfileData",
         options
       ) as Promise<BrowserProfileImportResult>,
     disposeAllForRendererUnload: () => ipcRenderer.send("browser:disposeAllForRendererUnload"),
-    onState: (callback: (state: BrowserState) => void) => {
+    onState: (threadId: string | null | undefined, callback: (state: BrowserState) => void) => {
       const channel = `browser:state:${BROWSER_SESSION_ID}`
-      const handler = (_: unknown, state: BrowserState): void => callback(state)
+      const handler = (_: unknown, state: BrowserState, owner: string | null): void => {
+        if (owner === (threadId ?? null)) callback(state)
+      }
       ipcRenderer.on(channel, handler)
       return () => {
         ipcRenderer.removeListener(channel, handler)

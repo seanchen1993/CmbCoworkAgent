@@ -1,6 +1,9 @@
 import type { BrowserWindow, IpcMain } from "electron"
 import {
+  BROWSER_PANEL_REQUEST_CHANNEL,
+  BUILTIN_BROWSER_OWNER_CHANGED_CHANNEL,
   BROWSER_SCRIPT_EXECUTION_STATE_CHANNEL,
+  LOCAL_CHROME_STATUS_CHANNEL,
   BROWSER_SCRIPT_RECORDING_STATE_CHANNEL,
   BUILTIN_BROWSER_LOG_PREFIX,
   type BrowserAttachOptions,
@@ -25,6 +28,8 @@ import {
   syncPlaywrightMcpConnectorForBrowserCdpConfig
 } from "../browser/cdp/browser-playwright-mcp-connector"
 import { BrowserService } from "../browser/core/browser-service"
+import { localChrome } from "../browser/automation/local-chrome"
+import { getThreadCore } from "../db"
 import { setGlobalBrowserService } from "../browser/core/browser-service-registry"
 import { registerBrowserProfileImportHandlers } from "./browser-profile-import"
 import {
@@ -102,6 +107,7 @@ function registerBrowserRendererLifecycleIpc({
       return
     }
 
+    void localChrome.disable().catch(() => {})
     rendererUnloadCleanup = stopBrowserAutomation()
       .catch((error) => console.warn(`${BROWSER_SERVICE_LOG_PREFIX} Renderer unload cleanup failed`, error))
       .then(() => { browserService.disposeAll() })
@@ -112,40 +118,52 @@ function registerBrowserRendererLifecycleIpc({
 function registerBrowserControlIpc({ browserService, ipcMain }: BrowserIpcContext): void {
   ipcMain.handle("browser:attach", async (_event, options?: BrowserAttachOptions) => {
     await rendererUnloadCleanup
+    localChrome.requireBuiltin(options?.threadId)
     return browserService.attach(options)
   })
 
-  ipcMain.handle("browser:detach", async () => {
+  ipcMain.handle("browser:detach", async (_event, threadId?: string | null) => {
     await rendererUnloadCleanup
+    localChrome.requireBuiltin(threadId)
     await stopBrowserAutomation()
-    return browserService.detach()
+    localChrome.assertBuiltinAccess(threadId)
+    const state = browserService.detach()
+    localChrome.releaseBuiltin(threadId ?? null)
+    return state
   })
 
+  // App-level cleanup can hide the shared view, never reveal it or return its contents.
   ipcMain.handle("browser:setBounds", (_event, bounds: BrowserBounds, visible?: boolean) => {
-    return browserService.setBounds(bounds, visible)
+    if (visible === false) browserService.setBounds(bounds, false, false)
   })
 
   ipcMain.handle("browser:setViewport", (_event, update: BrowserViewportUpdate) => {
+    localChrome.assertBuiltinAccess(update.threadId)
     return browserService.setViewport(update)
   })
 
-  ipcMain.handle("browser:setZoomFactor", (_event, zoomFactor: number) => {
+  ipcMain.handle("browser:setZoomFactor", (_event, zoomFactor: number, threadId?: string | null) => {
+    localChrome.assertBuiltinAccess(threadId)
     return browserService.setZoomFactor(zoomFactor)
   })
 
   ipcMain.handle(
     "browser:navigate",
     async (_event, url: string, options?: BrowserNavigateOptions) => {
-      return browserService.navigate(url, options)
+      localChrome.requireBuiltin(options?.threadId)
+      const state = await browserService.navigate(url, options)
+      localChrome.assertBuiltinAccess(options?.threadId)
+      return state
     }
   )
 
-  ipcMain.handle("browser:goBack", () => browserService.goBack())
-  ipcMain.handle("browser:goForward", () => browserService.goForward())
-  ipcMain.handle("browser:reload", () => browserService.reload())
-  ipcMain.handle("browser:stop", () => browserService.stop())
-  ipcMain.handle("browser:clearConsole", () => browserService.clearConsole())
-  ipcMain.handle("browser:getState", () => browserService.getState())
+  const scopedControls = ["goBack", "goForward", "reload", "stop", "clearConsole", "getState"] as const
+  for (const control of scopedControls) {
+    ipcMain.handle(`browser:${control}`, (_event, threadId?: string | null) => {
+      localChrome.assertBuiltinAccess(threadId)
+      return browserService[control]()
+    })
+  }
   ipcMain.handle("browser:getDownloads", () => browserService.getDownloads())
   ipcMain.handle("browser:markDownloadsRead", () => browserService.markDownloadsRead())
   ipcMain.handle("browser:restoreDownloads", (_event, snapshot: BrowserDownloadsChangedPayload) =>
@@ -239,6 +257,7 @@ function registerBrowserScriptExecutionIpc({ ipcMain }: Pick<BrowserIpcContext, 
   ipcMain.handle(
     "browser:executeRecordingScript",
     async (_event, input: BrowserScriptExecutionInput): Promise<void> => {
+      localChrome.requireBuiltin(input?.threadId)
       try {
         await executeRecordingScriptInBuiltinBrowser(input)
       } catch (error) {
@@ -288,10 +307,49 @@ function registerBrowserCdpIpc({ ipcMain }: Pick<BrowserIpcContext, "ipcMain">):
 }
 
 function registerBrowserCaptureIpc({ browserService, ipcMain }: BrowserIpcContext): void {
-  ipcMain.handle("browser:captureScreenshot", () => browserService.captureScreenshot())
+  ipcMain.handle("browser:captureScreenshot", (_event, threadId?: string | null) => {
+    localChrome.assertBuiltinAccess(threadId)
+    return browserService.captureScreenshot()
+  })
+}
+
+function registerLocalChromeIpc({ ipcMain, getMainWindow }: BrowserIpcContext): void {
+  const requireMainFrame = (event: Electron.IpcMainInvokeEvent): void => {
+    const window = getMainWindow()
+    if (!window || window.isDestroyed() || event.sender !== window.webContents ||
+        event.senderFrame !== window.webContents.mainFrame) throw new Error("浏览器面板来源无效")
+  }
+  const requireThread = (threadId: unknown): string => {
+    if (typeof threadId !== "string" || !getThreadCore(threadId))
+      throw new Error("请使用有效的本机会话")
+    return threadId
+  }
+  localChrome.onStatus((threadId, status, reveal) => {
+    const window = getMainWindow()
+    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
+    // Use the existing renderer route, which only opens the panel for the visible conversation.
+    // Do not request or attach an internal BrowserView for a Chrome session.
+    window.webContents.send(LOCAL_CHROME_STATUS_CHANNEL, threadId, status)
+    if (reveal) window.webContents.send(BROWSER_PANEL_REQUEST_CHANNEL, { threadId })
+  })
+  localChrome.onBuiltinOwnerChanged(() => {
+    const window = getMainWindow()
+    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
+    window.webContents.send(BUILTIN_BROWSER_OWNER_CHANGED_CHANNEL)
+  })
+  ipcMain.handle("browser:getLocalChromeStatus", (event, threadId: unknown) => {
+    requireMainFrame(event)
+    return localChrome.status(threadId === null ? null : requireThread(threadId))
+  })
+  ipcMain.handle("browser:focusLocalChrome", (event, threadId: unknown) => {
+    requireMainFrame(event)
+    return localChrome.focus(requireThread(threadId))
+  })
+
 }
 
 export function registerBrowserIpcHandlers(context: BrowserIpcContext): void {
+  registerLocalChromeIpc(context)
   registerBrowserStateForwarding(context.getMainWindow)
   registerBrowserRendererLifecycleIpc(context)
   registerBrowserControlIpc(context)

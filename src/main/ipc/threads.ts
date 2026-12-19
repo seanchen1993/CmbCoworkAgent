@@ -4268,6 +4268,15 @@ export function registerThreadHandlers(
         dbDeleteThread(threadId)
       }
       void cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
+      void import("../browser/automation/local-chrome")
+        .then(async ({ localChrome }) => {
+          if (localChrome.hasBuiltin(threadId)) {
+            const { getGlobalBrowserService } = await import("../browser/core/browser-service-registry")
+            if (localChrome.hasBuiltin(threadId)) getGlobalBrowserService()?.detach()
+          }
+          await localChrome.disable(threadId)
+        })
+        .catch(error => console.warn("[Threads] Chrome cleanup failed:", error))
       unregisterSideThread(threadId)
       pendingNotificationScheduler.clearClosedSideThreadState(threadId)
       clearTrustedToolFilePreviewSourcesForThread(threadId)

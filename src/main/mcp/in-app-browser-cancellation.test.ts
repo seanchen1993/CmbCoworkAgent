@@ -3,6 +3,7 @@ import { setImmediate as waitForImmediate } from "node:timers/promises"
 import { BROWSER_SESSION_ID, type BrowserState } from "../../shared/browser-types"
 import { createEagerMcpTools, createScopedMcpCapabilityService } from "../agent/runtime"
 import { configureBrowserCdpEndpoint } from "../browser/cdp/browser-cdp"
+import { localChrome } from "../browser/automation/local-chrome"
 import {
   autoSelectPlaywrightInAppBrowserTab,
   invokeMcpToolWithPlaywrightInAppBrowserSupport
@@ -110,26 +111,30 @@ async function loadFallbackTools(
   browserProvider: "primary" | "fallback",
   callPrimary: ReturnType<typeof vi.fn>,
   callFallback: ReturnType<typeof vi.fn>,
-  sideSignal?: AbortSignal
+  sideSignal?: AbortSignal,
+  targetTool = "browser_tabs"
 ) {
   providers.plugin = browserProvider === "primary" ? "In-app-browser" : "BrowserProxy"
   providers.connector = browserProvider === "fallback" ? "In-app-browser" : "BrowserProxy"
   configureBrowserCdpEndpoint({ appendSwitch: vi.fn() }, { enabled: true })
   // browser_tabs is dispatched directly without tab auto-selection.
-  const listTools = async () => ({ tools: [{ name: "browser_tabs" }] })
+  const listTools = async () => ({
+    tools: [...new Set(["browser_tabs", targetTool])].map(name => ({ name }))
+  })
   getClient.mockImplementation(async (providerKey: string) => ({
     listTools,
     callTool: providerKey.startsWith("plugin:") ? callPrimary : callFallback
   }))
   const service = scopeService(sideSignal)
   const tools = await service.listTools()
-  const primary = tools.find(tool => tool.sourceKind === "plugin")!
-  const fallback = tools.find(tool => tool.sourceKind === "connector")!
+  const primary = tools.find(tool => tool.sourceKind === "plugin" && tool.toolName === targetTool)!
+  const fallback = tools.find(tool => tool.sourceKind === "connector" && tool.toolName === targetTool)!
   return { service, primary, fallback }
 }
 
 describe("side conversation MCP dispatch", () => {
   afterEach(async () => {
+    await localChrome.disable()
     await closeGlobalMcpCapabilityService()
     getClient.mockReset()
     executeHttpHook.mockReset()
@@ -407,67 +412,67 @@ describe("side conversation MCP dispatch", () => {
     expect(browser.requestPanelClose).toHaveBeenCalledExactlyOnceWith("side-conversation")
   })
 
-  it("dispatches a scoped browser_close when the panel service is unavailable", async () => {
-    const callTool = vi.fn().mockResolvedValue(response("closed"))
+  it("detaches an anonymously owned built-in browser before releasing its lease", async () => {
+    const callTool = vi.fn()
+      .mockResolvedValueOnce(response("- 0: (current) [](about:blank)"))
+      .mockResolvedValueOnce(response("closed"))
+    const { capabilityService, close, tabs } = await loadTools(callTool)
+    const browser = {
+      ...browserService(),
+      detach: vi.fn(() => {
+        expect(localChrome.isBuiltinOwner()).toBe(true)
+        return state
+      })
+    }
+    await expect(autoSelectPlaywrightInAppBrowserTab({
+      tool: close,
+      tabsTool: tabs,
+      capabilityService,
+      browserService: browser,
+      workspacePath: "/workspace"
+    })).resolves.toBe(true)
+    await expect(invokeMcpToolWithPlaywrightInAppBrowserSupport({
+      tool: close,
+      workspacePath: "/workspace",
+      browserService: browser,
+      prepareBeforeInvoke: false,
+      invoke: signal => capabilityService.invoke(close.capabilityId, {}, signal)
+    })).resolves.toMatchObject({ text: "closed" })
+    expect(browser.detach).toHaveBeenCalledOnce()
+    expect(localChrome.isBuiltinOwner()).toBe(false)
+  })
+
+  it("does not close an unverified tab when the panel service is unavailable", async () => {
+    const callTool = vi.fn()
     const { close } = await loadTools(callTool)
     const getBrowser = vi.spyOn(browserServiceRegistry, "getGlobalBrowserService").mockReturnValue(null)
     try {
-      await expect(scopeService().invoke(close.capabilityId, {})).resolves.toMatchObject({ text: "closed" })
-      expect(callTool).toHaveBeenCalledExactlyOnceWith({ name: "browser_close", arguments: {} })
+      await expect(scopeService().invoke(close.capabilityId, {})).rejects.toThrow(
+        "In-app browser service is unavailable"
+      )
+      expect(callTool).not.toHaveBeenCalled()
     } finally {
       getBrowser.mockRestore()
     }
   })
 
-  it("dispatches a scoped browser_close without preparing a target when browser_tabs is absent", async () => {
-    const callTool = vi.fn().mockResolvedValue(response("closed"))
-    const { close } = await loadTools(callTool, false)
-    const browser = { ...browserService(), requestPanelClose: vi.fn() }
-    browser.prepareTarget.mockRejectedValue(new Error("target unavailable"))
-    const getBrowser = vi.spyOn(browserServiceRegistry, "getGlobalBrowserService").mockReturnValue(
-      browser as unknown as ReturnType<typeof browserServiceRegistry.getGlobalBrowserService>
-    )
-
-    try {
-      await expect(scopeService().invoke(close.capabilityId, {})).resolves.toMatchObject({ text: "closed" })
-      expect(browser.prepareTarget).not.toHaveBeenCalled()
-      expect(browser.requestPanel).not.toHaveBeenCalled()
-      expect(callTool).toHaveBeenCalledExactlyOnceWith({ name: "browser_close", arguments: {} })
-      expect(browser.requestPanelClose).toHaveBeenCalledExactlyOnceWith("thread")
-    } finally {
-      getBrowser.mockRestore()
-    }
-  })
-
-  it("still prepares the target for eager browser_close when browser_tabs is absent", async () => {
-    const callTool = vi.fn().mockResolvedValue(response("closed"))
+  it("fails closed for both scoped and eager browser_close when browser_tabs is absent", async () => {
+    const callTool = vi.fn()
     const { close } = await loadTools(callTool, false)
     const browser = { ...browserService(), requestPanelClose: vi.fn() }
     const getBrowser = vi.spyOn(browserServiceRegistry, "getGlobalBrowserService").mockReturnValue(
       browser as unknown as ReturnType<typeof browserServiceRegistry.getGlobalBrowserService>
     )
-
     try {
-      const [tool] = createEagerMcpTools(scopeService(), [close], {
+      const service = scopeService()
+      await expect(service.invoke(close.capabilityId, {})).rejects.toThrow("无法确认内置浏览器")
+      const [tool] = createEagerMcpTools(service, [close], {
         workspacePath: "/workspace",
         threadId: "thread"
       })
-      await expect(tool.invoke({})).resolves.toBe("closed")
-      expect(browser.prepareTarget).toHaveBeenCalledExactlyOnceWith({ visible: false })
-      expect(browser.prepareTarget).toHaveBeenCalledBefore(callTool)
-      expect(browser.requestPanel).not.toHaveBeenCalled()
-      expect(callTool).toHaveBeenCalledExactlyOnceWith({ name: "browser_close", arguments: {} })
-      expect(browser.requestPanelClose).toHaveBeenCalledExactlyOnceWith("thread")
-
-      callTool.mockClear()
-      browser.requestPanelClose.mockClear()
-      browser.prepareTarget.mockRejectedValue(new Error("target unavailable"))
-      await expect(tool.invoke({})).resolves.toBe("MCP tool error: target unavailable")
-      expect(callTool).not.toHaveBeenCalled()
+      await expect(tool.invoke({})).resolves.toContain("无法确认内置浏览器")
+      expect(browser.prepareTarget).not.toHaveBeenCalled()
       expect(browser.requestPanelClose).not.toHaveBeenCalled()
-
-      getBrowser.mockReturnValue(null)
-      await expect(tool.invoke({})).resolves.toBe("MCP tool error: In-app browser service is unavailable")
       expect(callTool).not.toHaveBeenCalled()
     } finally {
       getBrowser.mockRestore()
@@ -477,9 +482,18 @@ describe("side conversation MCP dispatch", () => {
   it("selects the existing tab before a scoped browser_close without opening the panel", async () => {
     const callTool = vi.fn().mockResolvedValueOnce(
       response("- 0: (current) [Other](https://example.com)\n- 1: [](about:blank)")
+    ).mockResolvedValueOnce(
+      response("- 0: [Other](https://example.com)\n- 1: (current) [](about:blank)")
     ).mockResolvedValue(response("ok"))
     const { close } = await loadTools(callTool)
-    const browser = { ...browserService(), requestPanelClose: vi.fn() }
+    const browser = {
+      ...browserService(),
+      requestPanelClose: vi.fn(),
+      detach: vi.fn(() => {
+        expect(localChrome.hasBuiltin("thread")).toBe(true)
+        return state
+      })
+    }
     const getBrowser = vi.spyOn(browserServiceRegistry, "getGlobalBrowserService").mockReturnValue(
       browser as unknown as ReturnType<typeof browserServiceRegistry.getGlobalBrowserService>
     )
@@ -495,7 +509,10 @@ describe("side conversation MCP dispatch", () => {
       ])
       expect(browser.requestPanel).not.toHaveBeenCalled()
       expect(browser.requestPanelClose).toHaveBeenCalledExactlyOnceWith("thread")
-      expect(callTool).toHaveBeenCalledBefore(browser.requestPanelClose)
+      expect(callTool).toHaveBeenCalledBefore(browser.detach)
+      expect(browser.detach).toHaveBeenCalledOnce()
+      expect(browser.detach).toHaveBeenCalledBefore(browser.requestPanelClose)
+      expect(localChrome.hasBuiltin("thread")).toBe(false)
     } finally {
       getBrowser.mockRestore()
     }
@@ -503,9 +520,9 @@ describe("side conversation MCP dispatch", () => {
 
   it("notifies the panel once when the model invokes eager browser_close", async () => {
     const callTool = vi.fn().mockImplementation(({ name, arguments: args }) =>
-      response(name === "browser_tabs" && args.action === "list"
+      response(name !== "browser_tabs" ? "closed" : args.action === "list"
         ? "- 0: (current) [Other](https://example.com)\n- 1: [](about:blank)"
-        : "closed")
+        : "- 0: [Other](https://example.com)\n- 1: (current) [](about:blank)")
     )
     const { close } = await loadTools(callTool)
     const browser = { ...browserService(), requestPanelClose: vi.fn() }
@@ -528,6 +545,104 @@ describe("side conversation MCP dispatch", () => {
       expect(browser.requestPanel).not.toHaveBeenCalled()
       expect(browser.requestPanelClose).toHaveBeenCalledExactlyOnceWith("thread")
       expect(browser.prepareTarget).toHaveBeenCalledExactlyOnceWith({ visible: false })
+    } finally {
+      getBrowser.mockRestore()
+    }
+  })
+
+  it("disambiguates initial about:blank in a real-shaped MCP response before navigating", async () => {
+    const tabs = "- 0: [Other](https://example.com)\n- 1: (current) [](about:blank)"
+    const callTool = vi.fn()
+      .mockResolvedValueOnce(response(`### Result\n${tabs}\n### Open tabs\n${tabs}\n### Page\n- Page URL: about:blank`))
+      .mockResolvedValueOnce(response("navigated"))
+    const { navigate } = await loadTools(callTool)
+    const getBrowser = vi.spyOn(browserServiceRegistry, "getGlobalBrowserService").mockReturnValue(
+      browserService() as unknown as ReturnType<typeof browserServiceRegistry.getGlobalBrowserService>
+    )
+    try {
+      await expect(scopeService().invoke(navigate.capabilityId, { url: "https://example.com" }))
+        .resolves.toMatchObject({ text: "navigated" })
+      expect(callTool.mock.calls.map(([request]) => request)).toEqual([
+        { name: "browser_tabs", arguments: { action: "list" } },
+        { name: "browser_navigate", arguments: { url: "https://example.com" } }
+      ])
+    } finally {
+      getBrowser.mockRestore()
+    }
+  })
+
+  it.each([
+    {
+      reason: "listing failed",
+      listed: { ...response("list failed"), isError: true },
+      expectedActions: ["list"]
+    },
+    {
+      reason: "there is no exact URL match even when the title matches",
+      listed: response("- 0: (current) [Target title](https://unrelated.example/)"),
+      expectedActions: ["list"]
+    },
+    {
+      reason: "two tabs match about:blank",
+      listed: response("- 0: (current) [](about:blank)\n- 1: [](about:blank)"),
+      expectedActions: ["list"]
+    },
+    {
+      reason: "selection failed",
+      listed: response("- 0: (current) [Other](https://example.com)\n- 1: [](about:blank)"),
+      selected: { ...response("selection failed"), isError: true },
+      expectedActions: ["list", "select"]
+    },
+    {
+      reason: "selection did not confirm the expected current page",
+      listed: response("- 0: (current) [Other](https://example.com)\n- 1: [](about:blank)"),
+      selected: response("- 0: (current) [Other](https://example.com)\n- 1: [](about:blank)"),
+      expectedActions: ["list", "select"]
+    }
+  ])("never navigates the currently selected page when $reason", async ({
+    listed, selected, expectedActions
+  }) => {
+    const callTool = vi.fn().mockResolvedValueOnce(listed).mockResolvedValueOnce(selected)
+    const { navigate } = await loadTools(callTool)
+    const browser = { ...browserService(), getState: () => ({ ...state, title: "Target title" }) }
+    const getBrowser = vi.spyOn(browserServiceRegistry, "getGlobalBrowserService").mockReturnValue(
+      browser as unknown as ReturnType<typeof browserServiceRegistry.getGlobalBrowserService>
+    )
+    try {
+      await expect(scopeService().invoke(navigate.capabilityId, { url: "https://example.com" }))
+        .rejects.toThrow("无法确认内置浏览器")
+      expect(callTool.mock.calls.map(([request]) => request.arguments.action)).toEqual(expectedActions)
+    } finally {
+      getBrowser.mockRestore()
+    }
+  })
+
+  it.each(["new", "select", "close"])("does not dispatch direct built-in browser_tabs %s", async (action) => {
+    const callTool = vi.fn()
+    const { tabs } = await loadTools(callTool)
+    await expect(scopeService().invoke(tabs.capabilityId, { action, index: 0 })).rejects.toThrow(
+      "内置浏览器只允许列出标签页"
+    )
+    expect(callTool).not.toHaveBeenCalled()
+  })
+
+  it("does not bypass tab verification when a provider falls back to the embedded browser", async () => {
+    const callPrimary = vi.fn().mockRejectedValue(new Error("502 Bad Gateway"))
+    const callFallback = vi.fn().mockResolvedValue(
+      response("- 0: (current) [Unrelated](https://unrelated.example/)")
+    )
+    const { service, primary } = await loadFallbackTools(
+      "fallback", callPrimary, callFallback, undefined, "browser_navigate"
+    )
+    const getBrowser = vi.spyOn(browserServiceRegistry, "getGlobalBrowserService").mockReturnValue(
+      browserService() as unknown as ReturnType<typeof browserServiceRegistry.getGlobalBrowserService>
+    )
+    try {
+      await expect(service.invoke(primary.capabilityId, { url: "https://example.com" }))
+        .rejects.toThrow("无法确认内置浏览器")
+      expect(callFallback).toHaveBeenCalledExactlyOnceWith({
+        name: "browser_tabs", arguments: { action: "list" }
+      })
     } finally {
       getBrowser.mockRestore()
     }

@@ -10,6 +10,7 @@ const THREAD_PREVIEW_MIN_WIDTH = 240
 const THREAD_PREVIEW_CHAT_MIN_WIDTH = 360
 export const DEFAULT_THREAD_PREVIEW_RATIO = 0.45
 const BROWSER_DEFAULT_WIDTH_PERCENT = 55
+export const CHROME_PANEL_WIDTH = 320
 export const BROWSER_PANEL_RESTORE_WIDTH_EVENT = "browser-panel-restore-width"
 const BROWSER_FULLSCREEN_RIGHT_DEFAULT_PERCENT = 66.67
 const BROWSER_FULLSCREEN_MIN_PANEL_PERCENT = 20
@@ -24,6 +25,7 @@ export function getWorkflowBrowserPanelFlex(panelWidth: number | "default"): str
 
 interface UseRightPanelLayoutOptions {
   rightModule: RightModule
+  compactChrome?: boolean
   sidebarWidth?: number
   sidebarOutsidePanelWidth?: number
   threadPreviewSidebarWidth?: number
@@ -64,6 +66,7 @@ export function clampThreadPreviewRatio(width: number, available: number): numbe
 
 export function useRightPanelLayout({
   rightModule,
+  compactChrome = false,
   sidebarWidth = 0,
   sidebarOutsidePanelWidth = 0,
   threadPreviewSidebarWidth,
@@ -98,12 +101,15 @@ export function useRightPanelLayout({
   const browserRightWidthRef = useRef(browserRightWidth)
   const browserFullscreenRightPercentRef = useRef(browserFullscreenRightPercent)
   const [previewFullscreen, setPreviewFullscreen] = useState(false)
-  const [browserFullscreen, setBrowserFullscreen] = useState(false)
+  const [browserFullscreenRequested, setBrowserFullscreen] = useState(false)
+  const narrowChrome = rightModule === "browser" && compactChrome
+  const chromeWidth = `min(${CHROME_PANEL_WIDTH}px, 72%)`
+  const browserFullscreen = browserFullscreenRequested && !narrowChrome
 
   useLayoutEffect(() => setPreviewFullscreen(false), [previewFullscreenScope])
 
   const isFullscreen = previewFullscreen || browserFullscreen
-  const showRightResizeHandle = !previewFullscreen
+  const showRightResizeHandle = !previewFullscreen && !narrowChrome
   const mainClassName = browserFullscreen
     ? "relative flex min-w-0 flex-col overflow-hidden"
     : "relative flex flex-1 min-w-0 flex-col overflow-hidden"
@@ -123,7 +129,7 @@ export function useRightPanelLayout({
           ...(previewSidebarWidth === undefined ? undefined : getThreadPreviewWidthStyle(previewSidebarWidth)),
           width:
             rightModule === "btw" ? (sideWidth ?? defaultSideWidth) :
-            rightModule === "browser" ? (browserRightWidth ?? defaultBrowserWidth) : rightWidth,
+            rightModule === "browser" ? (narrowChrome ? chromeWidth : browserRightWidth ?? defaultBrowserWidth) : rightWidth,
           maxWidth: rightModule === "btw" ? `calc(65% + ${sideWidthOffset * 0.65}px)` : undefined
         }
 
@@ -233,14 +239,15 @@ export function useRightPanelLayout({
       return
     }
     if (rightModule === "browser") {
-      applyNormalPanelWidth(browserRightWidthRef.current ?? defaultBrowserWidth)
+      applyNormalPanelWidth(narrowChrome ? chromeWidth : browserRightWidthRef.current ?? defaultBrowserWidth)
       return
     }
     handlePreviewExpand()
-  }, [applyNormalPanelWidth, handlePreviewCollapse, handlePreviewExpand, rightModule, defaultSideWidth, defaultBrowserWidth])
+  }, [applyNormalPanelWidth, handlePreviewCollapse, handlePreviewExpand, rightModule, defaultSideWidth, defaultBrowserWidth, narrowChrome, chromeWidth])
 
   useEffect(() => {
     const restoreBrowserPanelWidth = (event: Event): void => {
+      if (narrowChrome) return
       const requestedWidth = (event as CustomEvent<{ panelWidth?: number }>).detail?.panelWidth
       const width =
         typeof requestedWidth === "number" && Number.isFinite(requestedWidth) && requestedWidth > 0
@@ -253,7 +260,7 @@ export function useRightPanelLayout({
     window.addEventListener(BROWSER_PANEL_RESTORE_WIDTH_EVENT, restoreBrowserPanelWidth)
     return () =>
       window.removeEventListener(BROWSER_PANEL_RESTORE_WIDTH_EVENT, restoreBrowserPanelWidth)
-  }, [applyNormalPanelWidth, defaultBrowserWidth, rightModule])
+  }, [applyNormalPanelWidth, defaultBrowserWidth, narrowChrome, rightModule])
 
   useEffect(() => {
     const handleMouseUp = (): void => {

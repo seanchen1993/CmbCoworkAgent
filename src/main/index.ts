@@ -1881,6 +1881,8 @@ if (browserNativeMessagingHostLaunch) {
     stopBuiltinModelAvailabilityRefresh()
     stopUpdateChecker()
     const cleanup = Promise.all([
+      waitBestEffort(import("./browser/automation/local-chrome").then(({ localChrome }) =>
+        localChrome.disable()), 3_000).catch((error) => console.warn("[Main] Chrome cleanup failed", error)),
       shutdownAdoptionTrackerAfterWrites().catch((err) =>
         console.warn("[Main] shutdownAdoptionTracker error:", err)
       ),

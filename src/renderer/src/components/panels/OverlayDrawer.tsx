@@ -18,6 +18,7 @@ export interface OverlayDrawerProps {
   onClose: () => void
   children: ReactNode
   defaultWidth?: number | `${number}%`
+  fixedWidth?: number
   dockedSidebarWidth?: number
   matchSideChatWidth?: boolean
   maximized?: boolean
@@ -36,6 +37,7 @@ export function OverlayDrawer({
   onClose,
   children,
   defaultWidth = DEFAULT_DRAWER_WIDTH,
+  fixedWidth,
   dockedSidebarWidth,
   matchSideChatWidth = false,
   maximized,
@@ -178,9 +180,11 @@ export function OverlayDrawer({
             ? "animate-out slide-out-to-right-8 duration-150"
             : "animate-in slide-in-from-right-8 duration-200"
         }`}
-        style={{ width: previewSidebarWidth === undefined && !matchesSideChat ? clampWidth(width) : "100%" }}
+        style={{ width: fixedWidth === undefined
+          ? (previewSidebarWidth === undefined && !matchesSideChat ? clampWidth(width) : "100%")
+          : `min(${fixedWidth}px, 90vw)` }}
       >
-        {!matchesSideChat && <div
+        {fixedWidth === undefined && !matchesSideChat && <div
           role="separator"
           aria-label="调整右侧面板宽度"
           aria-orientation="vertical"

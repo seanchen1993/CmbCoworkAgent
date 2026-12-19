@@ -36,6 +36,14 @@ function loadTools(): Map<string, McpTool> {
   return cachedTools
 }
 const CHUNK_SIZE = 24_000
+const SNAPSHOT_REF = /\[ref=([^\]\s]+)\]/g
+
+function chunkEnd(text: string, offset: number): number {
+  const end = Math.min(offset + CHUNK_SIZE, text.length)
+  if (end === text.length) return end
+  const newline = text.lastIndexOf("\n", end - 1)
+  return newline > offset ? newline + 1 : end
+}
 
 /** Page/lease-qualified handles wrap Playwright's own ARIA refs, not new selectors. */
 export class OwnedPageAutomation {
@@ -56,7 +64,10 @@ export class OwnedPageAutomation {
     this.snapshot = undefined
   }
 
-  async observe(cursor?: string): Promise<{
+  async observe(
+    cursor?: string,
+    { firstChunkOnly = false } = {}
+  ): Promise<{
     content: string
     truncated: boolean
     nextCursor?: string
@@ -79,11 +90,31 @@ export class OwnedPageAutomation {
     const result = await this.page.ariaSnapshot({ mode: "ai" })
     if (prefix !== this.prefix) throw new Error("观察期间页面已改变，请重新观察")
     const refs = new Map<string, string>()
-    const text = result.replace(/\[ref=([^\]\s]+)\]/g, (_match, raw: string) => {
+    // Desktop Chrome only exposes the first chunk. Don't rewrite or index the rest.
+    const source = firstChunkOnly ? result.slice(0, CHUNK_SIZE + 1) : result
+    const text = source.replace(SNAPSHOT_REF, (_match, raw: string) => {
       const ref = `${prefix}:${raw}`
       refs.set(ref, raw)
       return `[ref=${ref}]`
     })
+    if (firstChunkOnly) {
+      const end = chunkEnd(text, 0)
+      const truncated = end < text.length || source.length < result.length
+      let content = text.slice(0, end)
+      const lastRef = content.lastIndexOf("[ref=")
+      if (truncated && lastRef >= 0 && content.indexOf("]", lastRef) < 0) {
+        content = content.slice(0, lastRef)
+      }
+      // Detach retained substrings from the potentially large browser response.
+      content = Buffer.from(content, "utf16le").toString("utf16le")
+      this.snapshot = undefined
+      this.refs = new Map()
+      for (const [, ref] of content.matchAll(SNAPSHOT_REF)) {
+        const raw = refs.get(ref)
+        if (raw) this.refs.set(ref, ref.slice(prefix.length + 1))
+      }
+      return { content, truncated }
+    }
     this.refs = refs
     this.snapshot = { id: randomUUID(), text }
     return this.chunk(0)
@@ -91,11 +122,7 @@ export class OwnedPageAutomation {
 
   private chunk(offset: number) {
     const snapshot = this.snapshot!
-    let end = Math.min(offset + CHUNK_SIZE, snapshot.text.length)
-    if (end < snapshot.text.length) {
-      const newline = snapshot.text.lastIndexOf("\n", end)
-      if (newline > offset) end = newline + 1
-    }
+    const end = chunkEnd(snapshot.text, offset)
     const truncated = end < snapshot.text.length
     return {
       content: snapshot.text.slice(offset, end),

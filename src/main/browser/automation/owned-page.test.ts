@@ -174,6 +174,34 @@ it("keeps snapshot pagination and invalidates it after navigation", async () => 
   await expect(automation.observe(cursor)).rejects.toThrow("游标已失效")
 })
 
+it("keeps only exposed desktop Chrome refs without caching a large snapshot", async () => {
+  const { page, automation } = pageFixture()
+  page.ariaSnapshot.mockResolvedValue(
+    Array.from({ length: 20_000 }, (_, i) => `- button "large page label ${i}" [ref=e${i}]`).join("\n")
+  )
+  const { content, truncated, nextCursor } = await automation.observe(undefined, { firstChunkOnly: true })
+  const visibleRefs = [...content.matchAll(/\[ref=([^\]]+)\]/g)].map((match) => match[1])
+  const cache = automation as unknown as { snapshot?: unknown; refs: Map<string, string> }
+  expect(content.length).toBeLessThanOrEqual(24_000)
+  expect(truncated).toBe(true)
+  expect(nextCursor).toBeUndefined()
+  expect(cache.snapshot).toBeUndefined()
+  expect([...cache.refs.keys()]).toEqual(visibleRefs)
+  expect(visibleRefs.length).toBeGreaterThan(0)
+  expect(() => automation.locator(visibleRefs[0])).not.toThrow()
+  expect(() => automation.locator(visibleRefs[0].replace(/:e0$/, ":e19999"))).toThrow("元素引用已失效")
+  page.emit("close")
+  expect(cache.refs.size).toBe(0)
+})
+
+it("does not return a partial element ref at the desktop snapshot boundary", async () => {
+  const { page, automation } = pageFixture()
+  page.ariaSnapshot.mockResolvedValue("x".repeat(23_980) + " [ref=e1] " + "tail".repeat(1000))
+  const result = await automation.observe(undefined, { firstChunkOnly: true })
+  expect(result.truncated).toBe(true)
+  expect(result.content).not.toContain("[ref=")
+})
+
 it("retains evaluation errors and does not allow an output file through the browser handler", async () => {
   const { automation } = pageFixture()
   await expect(

@@ -23,6 +23,7 @@ export interface BrowserRecordingEnvironment {
 export interface BrowserViewportUpdate {
   /** Identifies the mounted panel that owns this viewport update. */
   viewportId: string
+  threadId?: string | null
   revision: number
   bounds: BrowserBounds
   visible: boolean
@@ -118,11 +119,16 @@ export interface BrowserPanelRequest {
   restoreDefaultPanelWidth?: boolean
 }
 
+export const LOCAL_CHROME_STATUS_CHANNEL = "browser:localChromeStatusChanged"
+export const BUILTIN_BROWSER_OWNER_CHANGED_CHANNEL = "browser:builtinOwnerChanged"
+export type LocalChromeStatus = "builtin" | "builtin-busy" | "chrome-waiting" | "chrome-ready"
+
 export interface BrowserPanelCloseRequest {
   threadId: string
 }
 
 export interface BrowserNavigateOptions {
+  threadId?: string | null
   workspacePath?: string | null
 }
 

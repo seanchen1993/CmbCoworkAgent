@@ -44,6 +44,7 @@ import type {
   BrowserSessionData,
   BrowserSessionImportCounts
 } from "./browser-session-data"
+import { localChrome } from "../automation/local-chrome"
 import { getBuiltinBrowserSession } from "./browser-profile-session"
 import { readWpsDocumentText } from "./wps-document"
 
@@ -1250,7 +1251,7 @@ export class BrowserService {
     const payload = this.getState()
     for (const window of BrowserWindow.getAllWindows()) {
       if (window.isDestroyed() || window.webContents.isDestroyed()) continue
-      window.webContents.send(getChannel(sessionId), payload)
+      window.webContents.send(getChannel(sessionId), payload, localChrome.getBuiltinOwner())
     }
   }
 
