@@ -1255,7 +1255,6 @@ interface CustomAPI {
     onWorkflowAgentStream: (threadId: string, callback: (payload: unknown) => void) => () => void
   }
   threads: import("../shared/design-capability").DesignAttachmentThreadApi & {
-    onAgentPetOpenThread: (callback: (threadId: string) => void) => () => void
     onChatProjectChanged: (callback: (change: ChatProjectChange) => void) => () => void
     workspaceProjects: () => Promise<Record<string, ChatProject>>
     setWorkspaceProject: (path: string, project: ChatProject | null, guard?: SidebarGuard) => Promise<void>
