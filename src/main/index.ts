@@ -457,7 +457,7 @@ import {
   startRegisteredGitHookEventSync,
   stopRegisteredGitHookEventSync
 } from "./services/git-hook-service"
-import { getRecentThreadWorkspacePathsForSandbox, initializeDatabase, flush, getDb } from "./db"
+import { getRecentThreadWorkspacePathsForSandbox, initializeDatabase, flush, getDb, getThread } from "./db"
 import { closeThreadMessageHydrationWorker } from "./thread-message-hydration/client"
 import { closeCheckpointRuntimeProjectionWorker } from "./checkpointer/runtime-projection-client"
 import { closeThreadMetadataHydrationWorker } from "./thread-metadata-hydration/client"
@@ -1024,7 +1024,15 @@ function prewarmRecentSandboxWorkspaces(): void {
 }
 
 // Native hosts must not participate in the desktop app's single-instance lifecycle.
-const gotTheLock = browserNativeMessagingHostLaunch ? false : app.requestSingleInstanceLock()
+const openThreadArg = process.argv.indexOf("--open-thread")
+const isThreadId = (id: unknown): id is string =>
+  typeof id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)
+const requestedThread = process.argv[openThreadArg + 1]
+const gotTheLock = browserNativeMessagingHostLaunch
+  ? false
+  : openThreadArg === -1
+    ? app.requestSingleInstanceLock()
+    : isThreadId(requestedThread) && app.requestSingleInstanceLock({ openThreadId: requestedThread })
 if (browserNativeMessagingHostLaunch) {
   void runBrowserNativeMessagingHost().then(
     () => app.exit(typeof process.exitCode === "number" ? process.exitCode : 0),
@@ -1035,11 +1043,31 @@ if (browserNativeMessagingHostLaunch) {
       app.exit(1)
     }
   )
+} else if (openThreadArg !== -1) {
+  // This invocation only forwards a thread ID; never start the app from it.
+  app.exit(0)
 } else if (!gotTheLock) {
   app.quit()
 } else {
-  app.on("second-instance", () => {
-    ensureMainWindowVisible()
+  app.on("second-instance", (_event, _argv, _cwd, data) => {
+    const id = (data as { openThreadId?: unknown } | undefined)?.openThreadId
+    if (id === undefined) {
+      ensureMainWindowVisible()
+      return
+    }
+    try {
+      if (!isThreadId(id) || isAppQuitting() || !mainWindowStartupReady) return
+      const window = mainWindow
+      if (!window || window.isDestroyed()) return
+      const contents = window.webContents
+      if (contents.isDestroyed() || contents.isLoadingMainFrame() ||
+        !isTrustedRendererUrl(contents.getURL(), trustedMainRendererUrl) ||
+        !isTrustedRendererUrl(contents.mainFrame.url, trustedMainRendererUrl) || !getThread(id)) return
+      ensureMainWindowVisible()
+      contents.send("threads:open-requested", id)
+    } catch {
+      // Best effort only: never retry or affect normal app startup.
+    }
   })
 
   app.whenReady().then(async () => {

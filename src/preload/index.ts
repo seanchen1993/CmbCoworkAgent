@@ -1412,6 +1412,11 @@ const api = {
     ): Promise<string> => {
       return ipcRenderer.invoke("threads:generateTitle", message, context)
     },
+    onOpenRequested: (callback: (threadId: string) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, threadId: string): void => callback(threadId)
+      ipcRenderer.on("threads:open-requested", handler)
+      return () => { ipcRenderer.removeListener("threads:open-requested", handler) }
+    },
     onThreadsChanged: (callback: () => void): (() => void) => {
       const handler = (): void => {
         callback()

@@ -1400,6 +1400,7 @@ interface CustomAPI {
       message: string,
       context?: { threadId: string; skillName?: string; skillDescription?: string }
     ) => Promise<string>
+    onOpenRequested?: (callback: (threadId: string) => void) => () => void
     onThreadsChanged: (callback: () => void) => () => void
   }
   btw: {

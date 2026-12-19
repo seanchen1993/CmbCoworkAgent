@@ -1029,6 +1029,13 @@ function App(): React.JSX.Element {
     })
   }, [setPendingEvolution])
 
+  useEffect(() => {
+    if (isLoading) return
+    return window.api.threads.onOpenRequested?.((threadId) => {
+      void useAppStore.getState().selectThread(threadId).catch(() => {})
+    })
+  }, [isLoading])
+
   // Reload thread list when main process signals a change (e.g. scheduled task created a thread).
   // Only update the list without auto-selecting (which would navigate away from customize view).
   useEffect(() => {
