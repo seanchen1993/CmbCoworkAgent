@@ -1,7 +1,9 @@
 import { stripVTControlCharacters } from "node:util"
+import type { KnowledgeAuthIssue } from "../../shared/knowledge-base-types"
 
 const MESSAGES = {
-  authentication: "仓库认证失败，请检查本机 Git 凭据是否有效，并确认账号具有仓库访问权限。",
+  missingCredentials: "未获取到 Git 凭据，请登录后更新。",
+  authentication: "仓库认证失败，请检查账号和密码或访问令牌后重新登录。",
   permission: "当前账号无权访问该仓库，请联系仓库管理员开通权限。",
   repository: "无法访问仓库，请确认仓库地址及访问权限。",
   branch: "配置的知识库分支不存在，请联系知识库维护人员检查分支配置。",
@@ -50,6 +52,12 @@ export function isGitMissingError(error: unknown): boolean {
   return details.syscall === "spawn git" || /spawn git\b/.test(errorText(error, details))
 }
 
+export function knowledgeAuthIssue(message: string): KnowledgeAuthIssue | undefined {
+  if (message === MESSAGES.missingCredentials) return "required"
+  if (message === MESSAGES.authentication) return "rejected"
+  return undefined
+}
+
 /** Report only the first failure, using process codes before Git's fixed error messages. */
 export function formatKnowledgeSyncError(error: unknown): string {
   if (error instanceof AggregateError) return formatKnowledgeSyncError(error.errors[0])
@@ -58,6 +66,15 @@ export function formatKnowledgeSyncError(error: unknown): string {
   const code = String(details.code ?? "")
   if (Object.hasOwn(ERROR_CODES, code)) return ERROR_CODES[code]
   const text = errorText(error, details)
+
+  // Only allow exact local diagnostics through. Git output may include credentials.
+  if (
+    text === "发起更新的窗口已关闭" ||
+    text === "无法打开专用 Git 终端" ||
+    text === "无法定位系统 Git，请检查 Git 安装及 PATH 配置"
+  ) {
+    return text
+  }
 
   // Git commonly uses exit code 128 for unrelated causes, so match specific diagnostics first.
   if (/not a valid branch name|不是一个有效的分支名/i.test(text)) return MESSAGES.invalidBranch
@@ -73,7 +90,18 @@ export function formatKnowledgeSyncError(error: unknown): string {
     return MESSAGES.repository
   }
   if (
-    /authentication failed|incorrect username or password|could not read (?:username|password)|terminal prompts disabled|user interactivity has been disabled|logon failed, use ctrl\+c to cancel basic|invalid (?:username|password|credentials|access token)|error code:\s*git023\b|\b401\b|账号或密码不正确|密码过期/i.test(
+    /\b403\b|forbidden|not allowed to (?:access|download)|权限不足|无权访问/i.test(text)
+  )
+    return MESSAGES.permission
+  if (
+    /could not read (?:username|password)|terminal prompts disabled|interactiv(?:ity|e).*disabled|cannot prompt|unable to get password from user|logon failed, use ctrl\+c to cancel basic/i.test(
+      text
+    )
+  ) {
+    return MESSAGES.missingCredentials
+  }
+  if (
+    /authentication failed|incorrect username or password|HTTP Basic: Access denied|invalid (?:username|password|credentials|access token)|error code:\s*git023\b|\b401\b|账号或密码不正确|密码过期/i.test(
       text
     )
   ) {
@@ -97,13 +125,7 @@ export function formatKnowledgeSyncError(error: unknown): string {
   ) {
     return MESSAGES.localAccess
   }
-  if (
-    /\b403\b|forbidden|access (?:denied|deined)|permission denied|not allowed to (?:access|download)|权限不足|无权访问/i.test(
-      text
-    )
-  ) {
-    return MESSAGES.permission
-  }
+  if (/access (?:denied|deined)|permission denied/i.test(text)) return MESSAGES.permission
   if (/host key verification failed|remote host identification has changed/i.test(text)) {
     return "仓库服务器身份校验失败，请联系维护人员确认服务器信息和本机 SSH 配置。"
   }

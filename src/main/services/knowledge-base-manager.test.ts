@@ -682,6 +682,85 @@ it("cancels pending startup, identity and periodic refreshes when stopped", asyn
   expect(fetchMock).not.toHaveBeenCalled()
 })
 
+it("only enables interactive login for the failed HTTPS source and clears it after recovery", async () => {
+  await seed()
+  const login = {
+    mode: "system" as const,
+    repoUrl: item.repoUrl,
+    signal: new AbortController().signal,
+    webContentsId: 17
+  }
+  await expect(syncKnowledgeBase(item.idKey, login)).rejects.toThrow("登录目标或状态已变化")
+  const missing = new Error("fatal: could not read Username: terminal prompts disabled")
+  mocks.syncKnowledgeRepository.mockRejectedValueOnce(missing).mockRejectedValueOnce(missing)
+  const list = await refreshKnowledgeBases()
+  expect(list.knowledgeBases[0].workspaces.map((w) => w.authIssue)).toEqual([
+    "required",
+    "required"
+  ])
+  expect(mocks.syncKnowledgeRepository.mock.calls.every((call) => call.length === 1)).toBe(true)
+  const stale = { ...login, repoUrl: "https://other.example.test/repo.git" }
+  await expect(syncKnowledgeBase(item.idKey, stale)).rejects.toThrow("登录目标或状态已变化")
+  const cancelled = new DOMException("取消", "AbortError")
+  mocks.syncKnowledgeRepository.mockClear().mockRejectedValueOnce(cancelled)
+  expect((await syncKnowledgeBase(item.idKey, login)).status).toBe("cancelled")
+  expect(mocks.syncKnowledgeRepository).toHaveBeenCalledTimes(1)
+  expect((await readKnowledgeState())!.knowledgeBases[0].workspaces[0].authIssue).toBe("required")
+  expect((await syncKnowledgeBase(item.idKey, login)).status).toBe("downloaded")
+  const saved = (await readKnowledgeState())!.knowledgeBases[0]
+  expect(saved.workspaces.every((w) => !w.authIssue)).toBe(true)
+})
+
+it("replaces stale auth errors with a pause when the write workspace is busy", async () => {
+  await seed(true)
+  const missing = new Error("could not read Username")
+  mocks.syncKnowledgeRepository.mockRejectedValueOnce(missing).mockRejectedValueOnce(missing)
+  await syncKnowledgeBase(item.idKey)
+  mocks.getThreadCore.mockReturnValue({
+    metadata: JSON.stringify({
+      workspacePath: knowledgeDirectory(item.idKey, "write"),
+      harnessProjectSession: { kind: "system-constraints-update" }
+    })
+  })
+  claimLocalThreadRunLease({ threadId: "busy", owner: "desktop", runId: "run" })
+  try {
+    const result = await syncKnowledgeBase(item.idKey, {
+      mode: "system",
+      repoUrl: item.repoUrl,
+      signal: new AbortController().signal,
+      webContentsId: 17
+    })
+    expect(result.status).toBe("partial")
+    expect(result.message).toContain("沉淀会话运行中")
+    const saved = (await readKnowledgeState())!.knowledgeBases[0]
+    expect(saved.workspaces).toEqual([
+      { role: "read", status: "success", lastError: null },
+      { role: "write", status: "blocked", lastError: "沉淀会话运行中，暂停更新" }
+    ])
+    expect(saved.lastSuccessfulSyncAt).toBeUndefined()
+  } finally {
+    releaseLocalThreadRunLease("busy", "desktop", "run")
+  }
+})
+
+it.each(["user", "user:secret"])("explains unsupported URLs without exposing %s", async (user) => {
+  const repoUrl = "https://" + user + "@example.test/repo.git"
+  await writeKnowledgeState(mergeCloudKnowledgeState(null, [{ ...item, repoUrl }]))
+  mocks.syncKnowledgeRepository.mockRejectedValue(new Error("Authentication failed"))
+  const result = await syncKnowledgeBase(item.idKey)
+  expect(result.message).toContain("不含用户名和密码的 HTTPS 地址")
+  expect(result.message).not.toContain(user)
+  expect(result.workspaces.every((w) => !w.authIssue)).toBe(true)
+})
+
+it("does not offer login for explicit permission failures", async () => {
+  await seed()
+  mocks.syncKnowledgeRepository.mockRejectedValue(new Error("HTTP 403 Forbidden"))
+  const result = await syncKnowledgeBase(item.idKey)
+  expect(result.message).toContain("无权访问")
+  expect(result.workspaces.every((w) => !w.authIssue)).toBe(true)
+})
+
 it("stores a single friendly description from the first underlying failure and deduplicates the toast", async () => {
   await seed()
   const first = new Error(
@@ -693,13 +772,14 @@ it("stores a single friendly description from the first underlying failure and d
   )
   const log = vi.spyOn(console, "warn").mockImplementation(() => undefined)
   const result = await syncKnowledgeBase(item.idKey)
-  const message = "仓库认证失败，请检查本机 Git 凭据是否有效，并确认账号具有仓库访问权限。"
+  const message = "仓库认证失败，请检查账号和密码或访问令牌后重新登录。"
   expect(result).toMatchObject({
     status: "failed",
     message: `读取内容、沉淀工作区更新失败：${message}`
   })
   const saved = (await readKnowledgeState())!.knowledgeBases[0]
   expect(saved.workspaces.map((workspace) => workspace.lastError)).toEqual([message, message])
+  expect(saved.workspaces.every((workspace) => workspace.authIssue === "rejected")).toBe(true)
   expect(saved.lastSuccessfulSyncAt).toBeUndefined()
   expect(log).toHaveBeenCalledTimes(2)
   const logs = log.mock.calls.map((call) => call[0]).join("\n")
@@ -726,7 +806,7 @@ it("shows both friendly failure causes and keeps Git process details in the main
 
   const result = await syncKnowledgeBase(item.idKey)
   expect(result.message).toBe(
-    "读取内容、沉淀工作区更新失败：SSH：仓库认证失败，请检查本机 SSH 密钥配置，并确认账号具有仓库访问权限。 HTTPS：仓库认证失败，请检查本机 Git 凭据是否有效，并确认账号具有仓库访问权限。"
+    "读取内容、沉淀工作区更新失败：SSH：仓库认证失败，请检查本机 SSH 密钥配置，并确认账号具有仓库访问权限。 HTTPS：仓库认证失败，请检查账号和密码或访问令牌后重新登录。"
   )
   expect(log).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ git: gitDetails }))
   const logs = log.mock.calls.map(([message]) => message).join("\n")

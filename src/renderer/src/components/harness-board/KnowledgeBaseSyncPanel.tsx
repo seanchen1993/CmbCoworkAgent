@@ -10,11 +10,14 @@ import {
   Trash2
 } from "lucide-react"
 import { toast } from "sonner"
+import { knowledgeLoginUrl } from "../../../../shared/knowledge-base-types"
 import type { HarnessKnowledgePreviewResult } from "../../../../shared/harness-board-types"
 import type {
   KnowledgeBaseListItem,
-  KnowledgeBaseListResult
+  KnowledgeBaseListResult,
+  KnowledgeGitLogin
 } from "../../../../shared/knowledge-base-types"
+import { GitCredentialDialog } from "@/components/panels/GitCredentialDialog"
 import { Button } from "@/components/ui/button"
 import { Badge, badgeVariants, type BadgeProps } from "@/components/ui/badge"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -73,7 +76,7 @@ export function KnowledgeBaseSyncPanel({
   loadingPreviewIds: Set<string>
   selectedPreviewPaths: Record<string, string | null>
   onRefreshAll: () => void | Promise<void>
-  onSync: (idKey: string) => void | Promise<void>
+  onSync: (idKey: string, login?: KnowledgeGitLogin) => void | Promise<void>
   onDeleted: (idKey: string) => void | Promise<void>
   formatError: (error: unknown) => string
   onTogglePreview: (idKey: string) => void
@@ -179,6 +182,16 @@ export function KnowledgeBaseSyncPanel({
             const historical = item.visibility !== "visible"
             const writeWorkspace = item.workspaces.find((workspace) => workspace.role === "write")
             const status = knowledgeStatus(item, syncing)
+            const authIssue = item.workspaces.find((workspace) => workspace.authIssue)?.authIssue
+            const loginUrl = authIssue && !historical ? knowledgeLoginUrl(item.repoUrl) : null
+            const login = (mode?: KnowledgeGitLogin["mode"]): void => {
+              if (!mode || operationBusy) return
+              void onSync(item.idKey, {
+                mode,
+                repoUrl: item.repoUrl,
+                operationId: crypto.randomUUID()
+              })
+            }
             const owner = [item.ownerName, item.ownerId].filter((value) => value.trim()).join("/")
             const commonError =
               item.workspaces[0]?.lastError &&
@@ -341,6 +354,26 @@ export function KnowledgeBaseSyncPanel({
                     </Button>
                   </div>
                 </div>
+                {loginUrl && (
+                  <GitCredentialDialog
+                    key={item.repoUrl}
+                    operation="update"
+                    disabled={operationBusy}
+                    onClose={login}
+                    trigger={
+                      <Button
+                        variant="link"
+                        size="sm"
+                        className="h-6 px-0"
+                        disabled={operationBusy}
+                      >
+                        配置 Git 凭据
+                      </Button>
+                    }
+                  >
+                    {item.name} · {loginUrl.host}
+                  </GitCredentialDialog>
+                )}
                 {expanded && (
                   <KnowledgePreviewPanel
                     knowledgeBaseId={item.idKey}

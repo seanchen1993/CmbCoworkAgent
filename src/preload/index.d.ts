@@ -252,6 +252,7 @@ import type {
 import type {
   KnowledgeBaseListResult,
   KnowledgeBaseSyncResult,
+  KnowledgeGitLogin,
   KnowledgeDepositionWorkspace
 } from "../shared/knowledge-base-types"
 import type {
@@ -3481,7 +3482,11 @@ interface CustomAPI {
       projectId: string,
       targetId?: string
     ) => Promise<KnowledgeDepositionWorkspace>
-    syncKnowledgeBase: (idKey: string) => Promise<KnowledgeBaseSyncResult>
+    syncKnowledgeBase: (
+      idKey: string,
+      login?: KnowledgeGitLogin
+    ) => Promise<KnowledgeBaseSyncResult>
+    cancelKnowledgeLogin: (operationId: string) => void
     getKnowledgePreview: (idKey: string) => Promise<HarnessKnowledgePreviewResult>
     cancelKnowledgePreviewRequests: () => Promise<void>
     getDefaultProjectDirectoryPreview: (projectId: string) => Promise<string>

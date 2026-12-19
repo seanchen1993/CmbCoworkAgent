@@ -2,7 +2,12 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
-import { syncKnowledgeRepository, validateKnowledgeRepositorySource } from "./knowledge-repository"
+import {
+  KnowledgeLoginError,
+  syncKnowledgeRepository,
+  validateKnowledgeRepositorySource,
+  withKnowledgeLogin
+} from "./knowledge-repository"
 
 const { runGit, resolvePrivateGitExecutable } = vi.hoisted(() => ({
   runGit: vi.fn(),
@@ -69,6 +74,23 @@ afterEach(async () => {
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
   await rm(root, { recursive: true, force: true })
+})
+
+it("handles preflight timeout and address rewrites before opening a login window", async () => {
+  const login = {
+    mode: "system" as const,
+    repoUrl: url,
+    webContentsId: 17,
+    signal: new AbortController().signal
+  }
+  const attempt = () =>
+    withKnowledgeLogin(login, "main", (prepare) => prepare(join(root, "checkout")))
+  runGit.mockRejectedValueOnce(Object.assign(new Error("sensitive details"), { killed: true }))
+  await expect(attempt()).rejects.toThrow("知识库登录超时")
+  runGit.mockResolvedValueOnce({ stdout: "https://other.test/secret" })
+  await expect(attempt()).rejects.toThrow("本机 Git 重写了仓库地址")
+  runGit.mockRejectedValueOnce(new Error("sensitive details"))
+  await expect(attempt()).rejects.toBeInstanceOf(KnowledgeLoginError)
 })
 
 it("cancels a hanging branch validation after ten seconds without cancelling the next validation", async () => {
@@ -298,7 +320,10 @@ it("queries an existing checkout over SSH without prompting or trying HTTPS on s
   expect(probes[0][1]).toContain("core.askPass=")
   expect(probes[0][2].env.GIT_SSH_COMMAND).toBeUndefined()
   expect(probes[0][2].env).toMatchObject({
-    GCM_INTERACTIVE: "never",
+    GCM_INTERACTIVE: "0",
+    GCM_GUI_PROMPT: "0",
+    GIT_CONFIG_KEY_0: "credential.interactive",
+    GIT_CONFIG_VALUE_0: "false",
     GIT_ASKPASS: "",
     GIT_TERMINAL_PROMPT: "0",
     SSH_ASKPASS: "",

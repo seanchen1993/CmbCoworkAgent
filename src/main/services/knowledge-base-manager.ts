@@ -10,10 +10,15 @@ import type {
   KnowledgeWorkspaceState,
   KnowledgeWorkspaceSyncResult
 } from "../../shared/knowledge-base-types"
+import { knowledgeLoginUrl } from "../../shared/knowledge-base-types"
 import { resolve } from "node:path"
 import { rm } from "node:fs/promises"
 import { stripVTControlCharacters } from "node:util"
-import { formatKnowledgeSyncError, isGitMissingError } from "./knowledge-sync-error"
+import {
+  formatKnowledgeSyncError,
+  isGitMissingError,
+  knowledgeAuthIssue
+} from "./knowledge-sync-error"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
 import { getLocalThreadRunLeases } from "../agent/thread-run-lease"
 import { getThreadCore } from "../db"
@@ -28,6 +33,11 @@ import {
   writeKnowledgeState
 } from "./knowledge-base-state"
 import {
+  type KnowledgeCheckout,
+  type KnowledgeLoginRequest,
+  isAborted,
+  KnowledgeLoginError,
+  withKnowledgeLogin,
   KnowledgeRepositoryFallbackError,
   KnowledgeRepositoryLocalChangesError,
   knowledgeWorkspaceHasChanges,
@@ -261,7 +271,9 @@ async function updateWorkspace(idKey: string, workspace: KnowledgeWorkspaceState
 
 async function syncWorkspace(
   item: KnowledgeBaseStateItem,
-  role: KnowledgeWorkspaceRole
+  role: KnowledgeWorkspaceRole,
+  prepareCheckout?: KnowledgeCheckout,
+  signal?: AbortSignal
 ): Promise<KnowledgeWorkspaceSyncResult> {
   const path = knowledgeDirectory(item.idKey, role)
   if (role === "write" && isKnowledgeDirectoryInUse(path)) {
@@ -269,13 +281,16 @@ async function syncWorkspace(
   }
   syncingRole = role
   try {
-    const result = await syncKnowledgeRepository({
+    const source = {
       idKey: item.idKey,
       role,
       url: item.repoUrl,
       sshUrl: item.sshUrl ?? undefined,
       ref: item.gitRef
-    })
+    }
+    const result = prepareCheckout
+      ? await syncKnowledgeRepository(source, { prepareCheckout, signal })
+      : await syncKnowledgeRepository(source)
     await updateWorkspace(item.idKey, { role, status: "success", lastError: null })
     return {
       role,
@@ -284,7 +299,16 @@ async function syncWorkspace(
     }
   } catch (error) {
     const blocked = error instanceof KnowledgeRepositoryLocalChangesError
-    let message = blocked ? error.message : formatKnowledgeSyncError(error)
+    if (prepareCheckout && isAborted(error, signal)) throw error
+    let message =
+      blocked || error instanceof KnowledgeLoginError
+        ? error.message
+        : formatKnowledgeSyncError(error)
+    let authIssue = knowledgeAuthIssue(message)
+    if (authIssue && !knowledgeLoginUrl(item.repoUrl)) {
+      authIssue = undefined
+      message = "当前仓库地址不支持交互登录，请联系维护人员配置不含用户名和密码的 HTTPS 地址。"
+    }
     if (error instanceof KnowledgeRepositoryFallbackError) {
       const sshMessage = formatKnowledgeSyncError(error.sshError)
       const fallback = item.repoUrl.toLowerCase().startsWith("https://") ? "HTTPS" : "备用地址"
@@ -312,9 +336,10 @@ async function syncWorkspace(
     await updateWorkspace(item.idKey, {
       role,
       status: blocked ? "blocked" : "failed",
-      lastError: message
+      lastError: message,
+      authIssue
     })
-    return { role, status: blocked ? "paused" : "failed", message }
+    return { role, status: blocked ? "paused" : "failed", message, authIssue }
   } finally {
     if (role === "write") {
       previewRevisions.set(item.idKey, (previewRevisions.get(item.idKey) ?? 0) + 1)
@@ -323,12 +348,36 @@ async function syncWorkspace(
   }
 }
 
-async function syncStateItem(item: KnowledgeBaseStateItem): Promise<KnowledgeBaseSyncResult> {
+async function syncStateItem(
+  item: KnowledgeBaseStateItem,
+  prepareCheckout?: KnowledgeCheckout,
+  signal?: AbortSignal
+): Promise<KnowledgeBaseSyncResult> {
   const workspaces: KnowledgeWorkspaceSyncResult[] = []
-  for (const role of KNOWLEDGE_WORKSPACE_ROLES) workspaces.push(await syncWorkspace(item, role))
+  try {
+    for (const role of KNOWLEDGE_WORKSPACE_ROLES) {
+      signal?.throwIfAborted()
+      workspaces.push(await syncWorkspace(item, role, prepareCheckout, signal))
+    }
+  } catch (error) {
+    if (!prepareCheckout || !isAborted(error, signal)) throw error
+    return { idKey: item.idKey, status: "cancelled", message: "已取消知识库登录", workspaces }
+  }
   const succeeded = workspaces.filter(
     (entry) => entry.status === "downloaded" || entry.status === "up_to_date"
   )
+  // A busy workspace was skipped. A successful sync of its sibling supersedes
+  // the old credential error, but does not mean the skipped checkout is current.
+  if (succeeded.length === 1) {
+    const paused = workspaces.find((workspace) => workspace.status === "paused")
+    if (paused && item.workspaces.some((w) => w.role === paused.role && w.authIssue)) {
+      await updateWorkspace(item.idKey, {
+        role: paused.role,
+        status: "blocked",
+        lastError: paused.message
+      })
+    }
+  }
   if (succeeded.length === 2) {
     const state = await readKnowledgeState()
     const current = state?.knowledgeBases.find((entry) => entry.idKey === item.idKey)
@@ -442,7 +491,10 @@ export async function refreshKnowledgeBases(): Promise<KnowledgeBaseListResult> 
   return listKnowledgeBases()
 }
 
-export async function syncKnowledgeBase(idKey: string): Promise<KnowledgeBaseSyncResult> {
+export async function syncKnowledgeBase(
+  idKey: string,
+  login?: KnowledgeLoginRequest
+): Promise<KnowledgeBaseSyncResult> {
   const normalizedId = typeof idKey === "string" ? idKey.trim() : ""
   if (!normalizedId) throw new Error("知识库 idKey 不能为空")
   if (deletingId) throw new Error("正在删除知识库，请稍后重试")
@@ -453,6 +505,18 @@ export async function syncKnowledgeBase(idKey: string): Promise<KnowledgeBaseSyn
     const item = state?.knowledgeBases.find((entry) => entry.idKey === normalizedId)
     if (!item) throw new Error("知识库配置不存在")
     if (item.visibility !== "visible") throw new Error("该知识库当前不可见，不能同步")
+    if (login) {
+      if (
+        item.repoUrl !== login.repoUrl ||
+        !knowledgeLoginUrl(item.repoUrl) ||
+        !item.workspaces.some((workspace) => workspace.authIssue)
+      ) {
+        throw new Error("知识库登录目标或状态已变化，请刷新后重试")
+      }
+      return await withKnowledgeLogin(login, item.gitRef, (prepare) =>
+        syncStateItem(item, prepare, login.signal)
+      )
+    }
     return await syncStateItem(item)
   } finally {
     syncingId = null

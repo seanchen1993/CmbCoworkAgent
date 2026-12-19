@@ -1310,7 +1310,7 @@ if (browserNativeMessagingHostLaunch) {
     ipcMain.handle("uiGuides:acknowledge", (_event, config: UiGuideConfig) =>
       acknowledgeUiGuide(getDb(), config)
     )
-    registerHarnessBoardHandlers(ipcMain)
+    registerHarnessBoardHandlers(ipcMain, trustedTaskRenderer)
     startKnowledgeBaseManager()
     registerUpdaterHandlers()
     registerLspHandlers(ipcMain)

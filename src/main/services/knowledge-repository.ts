@@ -1,17 +1,21 @@
 import { execFile } from "child_process"
-import { mkdir, mkdtemp, realpath, rename, rm, stat } from "fs/promises"
+import { cp, mkdir, mkdtemp, realpath, rename, rm, stat } from "fs/promises"
 import { join } from "path"
 import { promisify } from "util"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { withoutGitRepositoryOverrides } from "./git-environment"
 import { resolvePrivateGitExecutable } from "./git-push-executable"
-import type { KnowledgeWorkspaceRole } from "../../shared/knowledge-base-types"
+import { gitAuthEnvironment } from "./git-auth-environment"
+import { runGitProcessTree } from "./git-graph-process"
+import { formatKnowledgeSyncError } from "./knowledge-sync-error"
+import type { KnowledgeGitLogin, KnowledgeWorkspaceRole } from "../../shared/knowledge-base-types"
 import { knowledgeDirectory } from "./knowledge-base-state"
 
 const execFileAsync = promisify(execFile)
 const GIT_TIMEOUT_MS = 120_000
 const HTTPS_REMOTE_CHECK_TIMEOUT_MS = 20_000
 const HTTPS_CLONE_TIMEOUT_MS = 240_000
+const LOGIN_TIMEOUT_MS = 10 * 60_000
 const BRANCH_VALIDATION_TIMEOUT_MS = 10_000
 
 export interface KnowledgeRepositorySource {
@@ -99,6 +103,13 @@ async function attachKnowledgeGit(
   })
 }
 
+function gitConfig(): string[] {
+  const windows = process.platform === "win32"
+  const config = ["-c", windows ? "core.hooksPath=NUL" : "core.hooksPath=/dev/null"]
+  if (windows) config.push("-c", "core.longpaths=true")
+  return config
+}
+
 async function git(
   args: string[],
   cwd: string,
@@ -106,22 +117,12 @@ async function git(
   timeout = GIT_TIMEOUT_MS,
   options?: { useExecTimeout?: boolean; onSettled?: () => void }
 ): Promise<string> {
-  const windows = process.platform === "win32"
-  const gitConfig = ["-c", `core.hooksPath=${windows ? "NUL" : "/dev/null"}`, "-c", "core.askPass="]
-  if (windows) gitConfig.push("-c", "core.longpaths=true")
-
   const startedAt = performance.now()
   try {
-    const { stdout } = await execFileAsync("git", [...gitConfig, ...args], {
+    const command = [...gitConfig(), "-c", "core.askPass=", ...args]
+    const { stdout } = await execFileAsync("git", command, {
       cwd,
-      env: {
-        ...withoutGitRepositoryOverrides(process.env),
-        GCM_INTERACTIVE: "never",
-        GIT_ASKPASS: "",
-        GIT_TERMINAL_PROMPT: "0",
-        SSH_ASKPASS: "",
-        SSH_ASKPASS_REQUIRE: "never"
-      },
+      env: gitAuthEnvironment(withoutGitRepositoryOverrides(process.env), "quiet"),
       ...(options?.useExecTimeout === false ? {} : { timeout }),
       maxBuffer: 1024 * 1024,
       windowsHide: true,
@@ -160,7 +161,7 @@ function isAbortError(error: unknown): boolean {
   )
 }
 
-function isAborted(error: unknown, signal?: AbortSignal): boolean {
+export function isAborted(error: unknown, signal?: AbortSignal): boolean {
   return signal?.aborted === true || isAbortError(error)
 }
 
@@ -316,6 +317,99 @@ export async function knowledgeWorkspaceHasChanges(
   return Boolean(await git(["status", "--porcelain", "--untracked-files=normal"], path, signal))
 }
 
+function cloneArgs(ref: string, url: string, checkout: string): string[] {
+  return ["clone", "--depth", "1", "--single-branch", "--branch", ref, "--", url, checkout]
+}
+
+export interface KnowledgeLoginRequest extends Pick<KnowledgeGitLogin, "mode" | "repoUrl"> {
+  parentHwnd?: string
+  webContentsId: number
+  signal: AbortSignal
+}
+
+export type KnowledgeCheckout = (checkout: string) => Promise<void>
+
+async function cloneWithLogin(
+  login: KnowledgeLoginRequest,
+  ref: string,
+  cwd: string,
+  destination: string
+): Promise<void> {
+  const { repoUrl, mode } = login
+  const timeout = AbortSignal.timeout(LOGIN_TIMEOUT_MS)
+  const signal = AbortSignal.any([login.signal, timeout])
+  try {
+    // Check insteadOf locally before opening a prompt for the selected HTTPS address.
+    const effective = await git(["ls-remote", "--get-url", "--", repoUrl], cwd, signal)
+    if (effective !== repoUrl) {
+      throw new KnowledgeLoginError("本机 Git 重写了仓库地址，请检查 Git 地址替换配置后重试。")
+    }
+    const env = gitAuthEnvironment(
+      withoutGitRepositoryOverrides(process.env),
+      mode,
+      login.parentHwnd
+    )
+    const args = ["-C", cwd, ...gitConfig(), ...cloneArgs(ref, repoUrl, destination)]
+    if (mode === "system") {
+      await runGitProcessTree(args, {
+        cwd,
+        env,
+        signal,
+        trustedGit: true,
+        timeout: LOGIN_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+        operation: "知识库更新"
+      })
+    } else {
+      const { runPrivateGitTerminal } = await import("./git-push-terminal")
+      await runPrivateGitTerminal(args, {
+        cwd,
+        env,
+        signal,
+        webContentsId: login.webContentsId,
+        cloneFailure: (output) => new KnowledgeLoginError(formatKnowledgeSyncError(output))
+      })
+    }
+  } catch (error) {
+    if (error instanceof KnowledgeLoginError) throw error
+    if (timeout.aborted || (error instanceof Error && "killed" in error && error.killed)) {
+      throw new KnowledgeLoginError("知识库登录超时，请重试。")
+    }
+    if (isAbortError(error) || /(?:user|authentication) cancel(?:l)?ed/i.test(String(error))) {
+      throw new DOMException("已取消知识库登录", "AbortError")
+    }
+    // Only fixed messages may leave the credential flow, including in main-process logs.
+    throw new KnowledgeLoginError(formatKnowledgeSyncError(error))
+  }
+}
+
+export class KnowledgeLoginError extends Error {}
+
+// Clone once for both workspaces, even when the user opted out of a credential helper.
+// Keep the pristine checkout private until both local-change checks and installs finish.
+export async function withKnowledgeLogin<T>(
+  login: KnowledgeLoginRequest,
+  ref: string,
+  sync: (prepare: KnowledgeCheckout) => Promise<T>
+): Promise<T> {
+  const root = join(getCmbCoworkAgentDataRoot(), "knowledge")
+  await mkdir(root, { recursive: true })
+  const temporary = await mkdtemp(join(root, ".login-"))
+  const snapshot = join(temporary, "checkout")
+  let cloned: Promise<void> | undefined
+  try {
+    return await sync(async (checkout) => {
+      cloned ??= cloneWithLogin(login, ref, root, snapshot)
+      await cloned
+      login.signal.throwIfAborted()
+      await cp(snapshot, checkout, { recursive: true, verbatimSymlinks: true })
+      login.signal.throwIfAborted()
+    })
+  } finally {
+    await rm(temporary, { recursive: true, force: true })
+  }
+}
+
 /**
  * Synchronize one Git branch into <app data>/knowledge/<idKey>/<role>.
  *
@@ -326,7 +420,7 @@ export async function knowledgeWorkspaceHasChanges(
  */
 export async function syncKnowledgeRepository(
   source: KnowledgeRepositorySource,
-  options: { signal?: AbortSignal } = {}
+  options: { signal?: AbortSignal; prepareCheckout?: KnowledgeCheckout } = {}
 ): Promise<KnowledgeRepositoryResult> {
   const normalized = await validateKnowledgeRepositorySource(source, options.signal)
   const root = join(getCmbCoworkAgentDataRoot(), "knowledge")
@@ -335,7 +429,7 @@ export async function syncKnowledgeRepository(
   const localCommit = await getReusableLocalCommit(destination, normalized, options.signal)
   const runGit = (args: string[], timeout: number): Promise<string> =>
     git(args, root, options.signal, timeout)
-  if (localCommit) {
+  if (localCommit && !options.prepareCheckout) {
     const remoteCommit = await getRemoteCommit(normalized, runGit, options.signal)
     if (remoteCommit === localCommit) {
       options.signal?.throwIfAborted()
@@ -348,14 +442,19 @@ export async function syncKnowledgeRepository(
   let hadPrevious = false
   let preserveBackup = false
   const clone = (url: string, timeout: number): Promise<string> =>
-    runGit(
-      ["clone", "--depth", "1", "--single-branch", "--branch", normalized.ref, "--", url, checkout],
-      timeout
-    )
+    runGit(cloneArgs(normalized.ref, url, checkout), timeout)
   try {
-    await withPreferredRemote(normalized, "克隆", clone, options.signal, () =>
-      rm(checkout, { recursive: true, force: true })
-    )
+    if (options.prepareCheckout) {
+      await options.prepareCheckout(checkout)
+      // Login can take minutes. Keep edits made while the credential window was open.
+      if (localCommit !== (await getReusableLocalCommit(destination, normalized, options.signal))) {
+        throw new KnowledgeRepositoryLocalChangesError()
+      }
+    } else {
+      await withPreferredRemote(normalized, "克隆", clone, options.signal, () =>
+        rm(checkout, { recursive: true, force: true })
+      )
+    }
     // --branch also accepts tags; this API deliberately requires a branch.
     const commit = await git(
       ["rev-parse", "--verify", `refs/heads/${normalized.ref}^{commit}`],

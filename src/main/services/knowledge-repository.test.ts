@@ -6,8 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   KnowledgeRepositoryLocalChangesError,
   syncKnowledgeRepository,
-  knowledgeWorkspaceHasChanges
+  knowledgeWorkspaceHasChanges,
+  withKnowledgeLogin
 } from "./knowledge-repository"
+import { runPrivateGitTerminal } from "./git-push-terminal"
+
+vi.mock("./git-push-terminal", () => ({ runPrivateGitTerminal: vi.fn() }))
 
 let root: string
 let remote: string
@@ -36,12 +40,89 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.mocked(runPrivateGitTerminal).mockReset()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
   await rm(root, { recursive: true, force: true })
 })
 
 describe("knowledge repository synchronization", () => {
+  const login = {
+    mode: "terminal-basic" as const,
+    repoUrl: "https://example.test/knowledge.git",
+    webContentsId: 17,
+    signal: new AbortController().signal
+  }
+
+  it("uses one interactive clone for two independent workspaces without saving credentials", async () => {
+    const source = { idKey: "login", url: login.repoUrl, ref: "main" }
+    vi.mocked(runPrivateGitTerminal).mockImplementation(async (args, { env, webContentsId }) => {
+      expect(webContentsId).toBe(17)
+      expect(env.GIT_TERMINAL_PROMPT).toBe("1")
+      expect(env.GCM_GUI_PROMPT).toBe("0")
+      expect(env.GIT_CONFIG_KEY_2).toBe("credential.helper")
+      expect(env.GIT_CONFIG_VALUE_2).toBe("")
+      expect(args).toContain(login.repoUrl)
+      const checkout = args.at(-1)!
+      git("clone", "-q", "--no-local", remote, checkout)
+      git("-C", checkout, "remote", "set-url", "origin", login.repoUrl)
+    })
+    await withKnowledgeLogin(login, source.ref, async (prepareCheckout) => {
+      // Exercise the reverse order so neither role can consume the shared checkout.
+      const write = await syncKnowledgeRepository({ ...source, role: "write" }, { prepareCheckout })
+      const read = await syncKnowledgeRepository({ ...source, role: "read" }, { prepareCheckout })
+      expect(read.commit).toBe(write.commit)
+      expect(git("-C", write.path, "remote", "get-url", "origin")).toBe(login.repoUrl)
+      await writeFile(join(write.path, "AGENTS.md"), "new work")
+      expect(await knowledgeWorkspaceHasChanges(write.path)).toBe(true)
+      expect(await knowledgeWorkspaceHasChanges(read.path)).toBe(false)
+    })
+    expect(runPrivateGitTerminal).toHaveBeenCalledTimes(1)
+    expect(await readdir(join(root, "app-data", "knowledge"))).toEqual(["login"])
+  })
+
+  it.each(["发起更新的窗口已关闭", "无法打开专用 Git 终端"])(
+    "keeps a known terminal error: %s",
+    async (message) => {
+      vi.mocked(runPrivateGitTerminal).mockRejectedValue(new Error(message))
+      await expect(
+        withKnowledgeLogin(login, "main", (prepare) => prepare(join(root, "out")))
+      ).rejects.toThrow(message)
+    }
+  )
+
+  it("does not forward arbitrary terminal output to the renderer", async () => {
+    vi.mocked(runPrivateGitTerminal).mockRejectedValue(new Error("无法打开专用 Git 终端 secret"))
+    await expect(
+      withKnowledgeLogin(login, "main", (prepare) => prepare(join(root, "out")))
+    ).rejects.toThrow("知识库更新失败，请稍后重试")
+  })
+
+  it("does not reopen a cancelled login for the other workspace", async () => {
+    vi.mocked(runPrivateGitTerminal).mockRejectedValue(new DOMException("cancel", "AbortError"))
+    await withKnowledgeLogin(login, "main", async (prepareCheckout) => {
+      for (const role of ["read", "write"] as const) {
+        const source = { idKey: "login", role, url: login.repoUrl }
+        await expect(syncKnowledgeRepository(source, { prepareCheckout })).rejects.toMatchObject({
+          name: "AbortError"
+        })
+      }
+    })
+    expect(runPrivateGitTerminal).toHaveBeenCalledTimes(1)
+    expect(await readdir(join(root, "app-data", "knowledge"))).toEqual(["login"])
+  })
+
+  it("protects edits made while waiting for interactive authentication", async () => {
+    const source = { idKey: "edited", role: "read" as const, url: remote, ref: "main" }
+    const previous = await syncKnowledgeRepository(source)
+    const file = join(previous.path, "AGENTS.md")
+    const prepareCheckout = async (): Promise<void> => writeFile(file, "edited while logging in")
+    await expect(syncKnowledgeRepository(source, { prepareCheckout })).rejects.toBeInstanceOf(
+      KnowledgeRepositoryLocalChangesError
+    )
+    expect(await readFile(file, "utf8")).toBe("edited while logging in")
+  })
+
   it("reuses an unchanged clean checkout without cloning again", async () => {
     const source = { role: "read" as const, idKey: "main", url: remote, ref: "main" }
     const first = await syncKnowledgeRepository(source)
