@@ -1,3 +1,4 @@
+import { changeFingerprint } from "../../hooks/changed-files"
 import { runHooksEnriched } from "../../hooks/required-skill"
 import type { HookContext, HookResultCallback } from "../../hooks/runner"
 import {
@@ -151,6 +152,7 @@ export async function runPostSkillUseHooksForActivatedSkills({
   projectCode,
   projectDir,
   getStopContext,
+  abortSignal,
   hookScope,
   skillUseTracker,
   onHookResult,
@@ -174,6 +176,7 @@ export async function runPostSkillUseHooksForActivatedSkills({
   projectCode?: string
   projectDir?: string
   getStopContext: () => StopHookContext
+  abortSignal?: AbortSignal
   hookScope: HookScopeController
   skillUseTracker?: SkillUseTracker
   onHookResult?: HookResultCallback
@@ -186,7 +189,10 @@ export async function runPostSkillUseHooksForActivatedSkills({
 
   const results: HookResult[] = []
   for (const skill of pending) {
+    const stopContext = getStopContext()
     const context: HookContext = {
+      abortSignal,
+      changedFiles: stopContext.changedFiles,
       toolName: skill.triggerToolName,
       toolArgs: {
         trigger: skill.trigger,
@@ -215,7 +221,7 @@ export async function runPostSkillUseHooksForActivatedSkills({
       pluginName: skill.pluginName,
       pluginRoot: skill.pluginRoot,
       skillTriggerToolName: skill.triggerToolName,
-      stopContext: getStopContext()
+      stopContext
     }
 
     try {
@@ -303,6 +309,7 @@ export async function runCompletionHooksWithRevision({
 }): Promise<CompletionHookOutcome> {
   let postSkillRevisionCount = 0
   let stopRevisionCount = 0
+  let previousFingerprint: string | undefined
   while (!abortSignal.aborted) {
     const postSkillResult = await (runPostSkillUseHooks
       ? runPostSkillUseHooks()
@@ -323,6 +330,7 @@ export async function runCompletionHooksWithRevision({
           projectCode,
           projectDir,
           getStopContext,
+          abortSignal,
           hookScope,
           skillUseTracker,
           onHookResult,
@@ -369,6 +377,15 @@ export async function runCompletionHooksWithRevision({
       continue
     }
 
+    const stopContext = getStopContext()
+    if (
+      previousFingerprint &&
+      previousFingerprint ===
+        (await changeFingerprint(workspacePath, stopContext.changedFiles, abortSignal))
+    ) {
+      sendNotice("Stop 钩子要求修订后文件内容未变，已停止重复修订。")
+      return "halted"
+    }
     onStopHooksFired?.()
     const stopResult = await (runStopHooks
       ? runStopHooks()
@@ -392,7 +409,9 @@ export async function runCompletionHooksWithRevision({
               projectDir,
               sessionId: threadId,
               turnId,
-              stopContext: getStopContext()
+              stopContext,
+              changedFiles: stopContext.changedFiles,
+              abortSignal
             },
             hookScope,
             onHookSkippedFactory?.("Stop")
@@ -414,7 +433,9 @@ export async function runCompletionHooksWithRevision({
             projectDir,
             sessionId: threadId,
             turnId,
-            stopContext: getStopContext()
+            stopContext,
+            changedFiles: stopContext.changedFiles,
+            abortSignal
           },
           onHookResult
         ).catch((e) => {
@@ -440,6 +461,11 @@ export async function runCompletionHooksWithRevision({
       return "failed"
     }
 
+    previousFingerprint = await changeFingerprint(
+      workspacePath,
+      stopContext.changedFiles,
+      abortSignal
+    )
     stopRevisionCount += 1
     sendNotice(
       `Stop hook requested revision (${stopRevisionCount}/${maxRevisionAttempts}): ${reason}`

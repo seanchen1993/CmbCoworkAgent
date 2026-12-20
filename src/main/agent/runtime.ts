@@ -251,6 +251,8 @@ import {
 import { getMemoryStore, closeMemoryStore } from "../memory/store"
 import { createMemorySearchTool, createMemoryGetTool } from "../memory/tools"
 import { resolveWorkspaceMemoryDirs } from "../memory/paths"
+import { changeFingerprint, workspaceFile } from "../hooks/changed-files"
+import { createDecisionCheckTool } from "./tools/decision-check-tool"
 import { createSchedulerTool } from "./tools/scheduler-tool"
 import { createSkillEvolutionTool } from "./tools/skill-evolution-tool"
 import {
@@ -1496,6 +1498,7 @@ export function createScopedMcpCapabilityService(
   onHookResult: HookResultCallback | undefined,
   onFailureFuseNotice: FailureFuseNoticeCallback | undefined,
   baseContext: {
+    getChangedFiles?: () => string[]
     workspacePath: string
     threadId: string
     abortSignal?: AbortSignal
@@ -1751,6 +1754,7 @@ export function createScopedMcpCapabilityService(
       const hookContext: HookContext = {
         toolName: tool.toolId,
         toolArgs: args,
+        changedFiles: baseContext.getChangedFiles?.(),
         workspacePath: baseContext.workspacePath,
         sessionId: baseContext.threadId,
         agentId: baseContext.agentId,
@@ -1840,6 +1844,7 @@ export function createScopedMcpCapabilityService(
       signal?.throwIfAborted()
       const postContext: HookContext = {
         ...hookContext,
+        changedFiles: baseContext.getChangedFiles?.(),
         toolArgs: effectiveArgs,
         toolResult: result.text
       }
@@ -5021,6 +5026,7 @@ async function runWorkerStopHooksWithRevision({
   workspacePath: string
   abortSignal: AbortSignal
   getStopContext: () => {
+    changedFiles?: string[]
     userMessage?: string
     assistantResponse?: string
     toolCalls?: string[]
@@ -5033,7 +5039,17 @@ async function runWorkerStopHooksWithRevision({
   isolatedHookContext?: Pick<HookContext, "workspaceHookCwd" | "forceSyncWorkspaceHooks">
 }): Promise<boolean> {
   let revisionCount = 0
+  let previousFingerprint: string | undefined
+  const root = isolatedHookContext?.workspaceHookCwd ?? workspacePath
   while (!abortSignal.aborted) {
+    const stopContext = getStopContext()
+    if (
+      previousFingerprint &&
+      previousFingerprint === (await changeFingerprint(root, stopContext.changedFiles, abortSignal))
+    ) {
+      sendError("Stop 钩子要求修订后文件内容未变，已停止重复修订。")
+      return false
+    }
     const stopResult = await runHooksEnriched(
       getEnabledHooks(workspacePath),
       "Stop",
@@ -5041,7 +5057,8 @@ async function runWorkerStopHooksWithRevision({
         workspacePath,
         sessionId,
         agentId,
-        stopContext: getStopContext(),
+        stopContext,
+        abortSignal,
         ...isolatedHookContext
       },
       onHookResult
@@ -5061,6 +5078,7 @@ async function runWorkerStopHooksWithRevision({
       return false
     }
 
+    previousFingerprint = await changeFingerprint(root, stopContext.changedFiles, abortSignal)
     revisionCount += 1
     sendNotice(
       `Stop hook requested worker revision (${revisionCount}/${MAX_WORKER_STOP_HOOK_REVISIONS}): ${reason}`
@@ -5512,6 +5530,7 @@ export interface CreateAgentRuntimeOptions {
   skillUseTracker?: SkillUseTracker
   /** Callback invoked after successful write/edit/upload filesystem operations. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
+  turnChangedFiles?: Set<string>
   /** Optional domain check on effective write_file/edit_file content before any write. */
   validateFileRead?: (canonicalFilePath: string) => string | undefined
   validateFileWrite?: (filePath: string, content: string) => string | undefined
@@ -5627,7 +5646,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     hookScope: providedHookScope,
     skillHookKeys,
     skillUseTracker,
-    onFileMutation
+    turnChangedFiles = new Set<string>()
   } = options
   const sideConversationLifetime = getSideThreadLifetimeSignal(threadId)
   const sideConversationSignal = sideConversationLifetime && options.abortSignal
@@ -5664,6 +5683,12 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // Host-side derivations (hooks, thread data, memory, registry, adoption) keep
   // using workspacePath; the validated isolation boundary owns the file root.
   const fileRoot = options.worktreeIsolation?.workspaceRoot ?? workspacePath
+  const getChangedFiles = () => [...turnChangedFiles]
+  const onFileMutation = (filePath: string, kind: AgentFileMutationKind) => {
+    const relativePath = workspaceFile(fileRoot, filePath)
+    if (relativePath) turnChangedFiles.add(relativePath)
+    options.onFileMutation?.(filePath, kind)
+  }
   if (options.worktreeIsolation) {
     console.log("[Runtime] Isolated file root:", fileRoot, "(host workspace:", workspacePath + ")")
   }
@@ -5971,6 +5996,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     projectCode,
     projectDir,
     onFileMutation,
+    turnChangedFiles,
     validateFileRead: options.validateFileRead,
     validateFileWrite: options.validateFileWrite,
     // Shell file telemetry follows Bash First exactly where the prompts apply
@@ -6454,6 +6480,7 @@ The workspace root is: ${fileRoot}`
     onHookResult,
     onFailureFuseNotice,
     {
+      getChangedFiles,
       workspacePath,
       threadId,
       abortSignal: sideConversationSignal,
@@ -6559,7 +6586,7 @@ The workspace root is: ${fileRoot}`
     }
   }
 
-  const extraTools: RuntimeTool[] = []
+  const extraTools: RuntimeTool[] = [createDecisionCheckTool()]
   if (options.enableRequestUserInput) {
     extraTools.push(
       createRequestUserInputTool({
@@ -6835,6 +6862,7 @@ The workspace root is: ${fileRoot}`
     ...eagerMcpMetadata.map((tool) => tool.toolId)
   ])
   const toolHookMiddleware = createToolHookMiddleware({
+    getChangedFiles,
     workspacePath,
     threadId: options.threadId,
     abortSignal: sideConversationSignal,
@@ -7093,7 +7121,9 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
     // worker hooks AND execute child-process env match the main session (both
     // derive from these LocalSandbox/runtime options). SESSION_ID intentionally
     // stays the worker thread id and is not part of this bundle.
+    const workerChangedFiles = new Set<string>()
     const workerHarnessContext = {
+      turnChangedFiles: workerChangedFiles,
       agentId: workerInput.workerId,
       onFileMutation,
       systemId,
@@ -7514,6 +7544,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
         workspacePath,
         abortSignal: workerInput.abortSignal,
         getStopContext: () => ({
+          changedFiles: [...workerChangedFiles],
           userMessage: effectiveWorkerPrompt,
           assistantResponse: finalText.trim(),
           toolCalls: Array.from(workerToolNames),

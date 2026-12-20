@@ -1,3 +1,4 @@
+import { parseEvaluationFields } from "../hooks/evaluation-config"
 import {
   closeSync,
   existsSync,
@@ -315,8 +316,8 @@ function parseHookShell(value: unknown): "bash" | "powershell" | "sh" | undefine
   return value === "bash" || value === "powershell" || value === "sh" ? value : undefined
 }
 
-function parseHookType(value: unknown): "command" | "prompt" | "http" {
-  return value === "prompt" || value === "http" ? value : "command"
+function parseHookType(value: unknown): "command" | "prompt" | "http" | "decision" {
+  return value === "prompt" || value === "http" || value === "decision" ? value : "command"
 }
 
 function parseHookHeaders(value: unknown): Record<string, string> | undefined {
@@ -403,6 +404,8 @@ function nativeHook(
   if (type === "command" && typeof raw.command !== "string") return null
   if (type === "prompt" && typeof raw.prompt !== "string") return null
   if (type === "http" && typeof raw.url !== "string") return null
+  const evaluation = parseEvaluationFields(type, raw)
+  if (!evaluation) return null
   return {
     id,
     event: raw.event,
@@ -419,6 +422,7 @@ function nativeHook(
     url: typeof raw.url === "string" ? raw.url : undefined,
     headers: parseHookHeaders(raw.headers),
     allowedEnvVars: parseHookStringArray(raw.allowedEnvVars),
+    ...evaluation,
     prompt: typeof raw.prompt === "string" ? raw.prompt : undefined,
     model:
       typeof raw.model === "string"
@@ -427,7 +431,7 @@ function nativeHook(
           ? raw.modelId
           : undefined,
     fallback:
-      options.fallbackForCommand || type === "prompt" || type === "http"
+      options.fallbackForCommand || type !== "command"
         ? raw.fallback === "block"
           ? "block"
           : "allow"
@@ -466,10 +470,12 @@ function ccHook(
       : typeof raw.prompt === "string"
         ? "prompt"
         : "command"
-  if (type !== "command" && type !== "prompt" && type !== "http") return null
+  if (type !== "command" && type !== "prompt" && type !== "http" && type !== "decision") return null
   if (type === "command" && typeof raw.command !== "string") return null
   if (type === "prompt" && typeof raw.prompt !== "string") return null
   if (type === "http" && typeof raw.url !== "string") return null
+  const evaluation = parseEvaluationFields(type, raw)
+  if (!evaluation) return null
   return {
     id,
     event,
@@ -481,6 +487,7 @@ function ccHook(
     url: typeof raw.url === "string" ? raw.url : undefined,
     headers: parseHookHeaders(raw.headers),
     allowedEnvVars: parseHookStringArray(raw.allowedEnvVars),
+    ...evaluation,
     prompt: typeof raw.prompt === "string" ? raw.prompt : undefined,
     model:
       typeof raw.model === "string"
@@ -488,7 +495,7 @@ function ccHook(
         : typeof raw.modelId === "string"
           ? raw.modelId
           : undefined,
-    fallback: type === "prompt" || type === "http" ? (raw.fallback === "block" ? "block" : "allow") : undefined,
+    fallback: type !== "command" ? (raw.fallback === "block" ? "block" : "allow") : undefined,
     statusMessage: normalizeOptionalHookString(raw.statusMessage),
     onBlock: parseHookOnBlock(raw.onBlock),
     forcedOutcome: parseForcedOutcome(raw.forcedOutcome),
@@ -1148,7 +1155,10 @@ function parseWorkspaceHooks(source: HookCatalogSourceConfig, context: BuildCont
       })
     } else if (isRecord(parsed) && isSupportedHookEvent(parsed.event)) {
       const type =
-        parsed.type === "prompt" || parsed.type === "command" || parsed.type === "http"
+        parsed.type === "prompt" ||
+        parsed.type === "command" ||
+        parsed.type === "http" ||
+        parsed.type === "decision"
           ? parsed.type
           : typeof parsed.url === "string"
             ? "http"

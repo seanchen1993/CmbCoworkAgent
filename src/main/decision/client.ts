@@ -6,16 +6,16 @@ export type JevQuestion = { instructions: string } & (
   | { type: "score"; criteria: string[] }
 )
 export type Questions = Record<string, JevQuestion>
-export type Answers<Q extends Questions> = {
-  [K in keyof Q]: {
-    probabilities?: Record<string, number>
-    legend?: string | Record<string, string>
-  } & (Q[K] extends { type: "choice" }
-    ? { choice: keyof Q[K]["criteria"] & string; confidence: number }
-    : Q[K] extends { type: "noul" }
-      ? { noul: number; confidence?: number }
-      : { score: number; confidence: number })
-}
+type Answer<Q extends JevQuestion> = {
+  probabilities?: Record<string, number>
+  legend?: string | Record<string, string>
+} & (Q extends { type: "choice" }
+  ? { choice: keyof Q["criteria"] & string; confidence: number }
+  : Q extends { type: "noul" }
+    ? { noul: number; confidence?: number }
+    : { score: number; confidence: number })
+
+export type Answers<Q extends Questions> = { [K in keyof Q]: Answer<Q[K]> }
 
 type Result<Q extends Questions> = { latencyMs: number } & (
   | { ok: true; answers: Answers<Q>; model?: string; usage?: Record<string, unknown> }

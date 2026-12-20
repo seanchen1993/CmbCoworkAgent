@@ -75,25 +75,30 @@ export async function runDecisionPolicy<Q extends Questions>(
   state: unknown,
   questions: Q,
   decide: (answers: Answers<Q>) => Verdict,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: { timeoutMs?: number; fallbackAction?: "allow" | "abort" } = {}
 ): Promise<DecisionObservation> {
   const context = { ...input, mode: config.mode }
-  const allow = { verdict: "unknown", confidence: null, action: "allow" as const }
+  const fallback = {
+    verdict: "unknown",
+    confidence: null,
+    action: options.fallbackAction ?? "allow"
+  }
   if (config.mode === "off" || !config.baseUrl || !config.apiKey) {
     return recordDecision(context, "skipped", {
-      ...allow,
+      ...fallback,
       reason: config.mode === "off" ? "off" : "unconfigured"
     })
   }
-  const result = await askJev(config, state, questions, { signal })
+  const result = await askJev(config, state, questions, { signal, timeoutMs: options.timeoutMs })
   if (signal?.aborted) {
-    return recordDecision(context, "skipped", { ...allow, reason: "expired" }, result.latencyMs)
+    return recordDecision(context, "skipped", { ...fallback, reason: "expired" }, result.latencyMs)
   }
   if (!result.ok) {
     return recordDecision(
       context,
       "fallback",
-      { ...allow, reason: result.reason },
+      { ...fallback, reason: result.reason },
       result.latencyMs
     )
   }

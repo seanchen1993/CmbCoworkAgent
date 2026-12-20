@@ -1,3 +1,5 @@
+import type { Questions } from "../decision/client"
+
 export type HookEvent =
   | "PreToolUse"
   | "PostToolUse"
@@ -70,11 +72,12 @@ export function isSupportedHookEvent(value: unknown): value is SupportedHookEven
 /** Hook handler type.
  *  - "command": execute a shell command (original behaviour, default)
  *  - "prompt":  send a single-turn LLM request; the model decides allow/block
+ *  - "decision": evaluate typed questions using the configured decision service
  *  - "http":    PR-14 — POST the hook input JSON to a configured URL; the
  *               response body is parsed the same way as a command hook's stdout.
  *               No SSRF guard (§13.2 decision 1 — user takes responsibility).
  */
-export type HookType = "command" | "prompt" | "http"
+export type HookType = "command" | "prompt" | "http" | "decision"
 
 /**
  * PR-13b — explicit shell selection for command hooks. Today the runner picks
@@ -135,7 +138,19 @@ export interface HookInjectUserContextConfig {
 
 export type HookInjectUserContext = boolean | HookInjectUserContextConfig
 
-export interface HookConfig {
+export interface EvaluationFields {
+  /** Any noul or "violation" choice at the threshold blocks. Scores are informational.
+   * Without questions, prompt describes the policy for a single violation check. */
+  questions?: Questions
+  /** (0, 1], default 0.85 */
+  minConfidence?: number
+  includeDiff?: boolean
+  files?: string[]
+  /** Optional local prefilter for prompt and decision hooks. Empty output skips evaluation. */
+  contextCommand?: string
+}
+
+export interface HookConfig extends EvaluationFields {
   id: string
   event: HookEvent
   matcher?: string // Tool name or skill name match, e.g. "execute", "imagegen", "*"
@@ -228,6 +243,8 @@ export interface HookConfig {
 }
 
 export interface HookResult {
+  /** A prefilter skip or observational evaluation cannot be forced to block. */
+  evaluationStatus?: "skipped" | "observed" | "fallback"
   exitCode: number | null
   stdout: string
   /**
@@ -359,6 +376,10 @@ export const HOOK_TIMEOUT_BOUNDS = {
     sync: { min: 1_000, max: 60_000, default: 10_000 },
     async: { min: 1_000, max: 300_000, default: 60_000 }
   },
+  decision: {
+    sync: { min: 200, max: 60_000, default: 5_000 },
+    async: { min: 200, max: 300_000, default: 10_000 }
+  },
   prompt: {
     sync: { min: 1_000, max: 60_000, default: 10_000 },
     async: { min: 1_000, max: 300_000, default: 60_000 }
@@ -391,7 +412,7 @@ export function getTimeoutBounds(
   return { min: 1_000, max: 600_000, default: 10_000 }
 }
 
-export interface HookUpsert {
+export interface HookUpsert extends EvaluationFields {
   event: HookEvent
   matcher?: string
   /** PR-16 — see HookConfig.if. */

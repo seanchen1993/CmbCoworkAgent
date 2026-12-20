@@ -9604,6 +9604,7 @@ export function registerAgentHandlers(
               disableSubagents: shouldDisableNormalModeSubagents(effectiveAgentMode, metadata),
               traceContext: runtimeTraceContext,
               soloTaskTraceManager,
+                turnChangedFiles: stopContextCollector.changedFiles,
                 retryHooks: buildModelRetryHooks(
                   window,
                   channel,
@@ -12585,6 +12586,7 @@ export function registerAgentHandlers(
               skillHookKeys,
               skillUseTracker,
               onAgentsPromptLoadStatus,
+              turnChangedFiles: stopContextCollector.changedFiles,
               onFileMutation: autoCommit.onFileMutation,
               onCoordinatorWorkerHookResult,
               onCoordinatorWorkerEvent,
@@ -13778,6 +13780,7 @@ export function registerAgentHandlers(
               skillHookKeys,
               skillUseTracker,
               onAgentsPromptLoadStatus,
+              turnChangedFiles: stopContextCollector.changedFiles,
               onFileMutation: autoCommit.onFileMutation,
               onCoordinatorWorkerHookResult,
               onCoordinatorWorkerEvent,

@@ -1,3 +1,4 @@
+import { parseEvaluationFields } from "../hooks/evaluation-config"
 import { findProtectedMarketRoot } from "../services/market-content"
 import { IpcMain, shell } from "electron"
 import {
@@ -40,7 +41,7 @@ import {
 } from "../hooks/types"
 
 const VALID_EVENTS = new Set<HookEvent>(SUPPORTED_HOOK_EVENTS)
-const VALID_TYPES = new Set<HookType>(["command", "prompt", "http"])
+const VALID_TYPES = new Set<HookType>(["command", "prompt", "http", "decision"])
 const VALID_FALLBACKS = new Set<PromptHookFallback>(["allow", "block"])
 const VALID_USER_CONTEXT_FIELDS = new Set([
   "sap_id",
@@ -80,7 +81,7 @@ function validateHookConfig(config: HookUpsert): void {
 
   const hookType = config.type ?? "command"
   if (!VALID_TYPES.has(hookType)) {
-    throw new Error("无效的 Hook 类型，必须为 command / prompt / http")
+    throw new Error("无效的 Hook 类型，必须为 command / prompt / http / decision")
   }
 
   if (hookType === "command") {
@@ -116,8 +117,8 @@ function validateHookConfig(config: HookUpsert): void {
       throw new Error("fallback 必须为 allow 或 block")
     }
   } else {
-    // prompt hook
-    if (!config.prompt || typeof config.prompt !== "string" || !config.prompt.trim()) {
+    if (!parseEvaluationFields(hookType, config)) throw new Error("无效的评估钩子配置")
+    if (hookType === "prompt" && (typeof config.prompt !== "string" || !config.prompt.trim())) {
       throw new Error("策略描述不能为空")
     }
     if (config.fallback !== undefined && !VALID_FALLBACKS.has(config.fallback)) {
