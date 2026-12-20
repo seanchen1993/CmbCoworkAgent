@@ -33,6 +33,18 @@ const ERROR_CODES: Record<string, string> = {
   EBUSY: MESSAGES.localAccess
 }
 
+const gitLock =
+  /[\\/]\.git[\\/][^\r\n]*\.lock['"]?: (?:file exists|permission denied|access is denied)/i
+const fileBusy =
+  /unable to (?:unlink old|create file) (.+?): (?:permission denied|access is denied|device or resource busy|resource busy)/i
+
+export function isKnowledgeFileBusy(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false
+  const { code, stderr } = error as { code?: unknown; stderr?: unknown }
+  if (["EBUSY", "EPERM", "EACCES"].includes(String(code))) return true
+  return typeof stderr === "string" && (gitLock.test(stderr) || fileBusy.test(stderr))
+}
+
 function errorText(error: unknown, details: Record<string, unknown>): string {
   return stripVTControlCharacters(
     typeof details.stderr === "string" && details.stderr.trim()
@@ -117,6 +129,20 @@ export function formatKnowledgeSyncError(error: unknown): string {
   if (/no space left on device|磁盘空间不足/i.test(text)) return MESSAGES.disk
   if (/file ?name too long|path too long|路径过长|文件名(?:或扩展名)?(?:太|过)长/i.test(text)) {
     return MESSAGES.longPath
+  }
+  if (gitLock.test(text)) return "仓库正在执行其他 Git 操作，请稍后重试。"
+  // Only expose a relative path from a local worktree update, never arbitrary remote output.
+  const operation = (details.knowledgeGit as { operation?: string } | undefined)?.operation
+  if (operation === "merge" || operation === "reset" || operation === "checkout") {
+    const file = fileBusy.exec(text)?.[1].replace(/^'|'$/g, "")
+    if (
+      file &&
+      file.length <= 240 &&
+      !/[:@\\?"%]/.test(file) &&
+      !file.split("/").some((part) => !part || part === ".." || part.toLowerCase() === ".git")
+    ) {
+      return `无法更新文件「${file}」，请检查文件权限或是否被其他程序占用。`
+    }
   }
   if (
     /unable to create|cannot create|could not create work tree|unable to unlink|cannot rename|access is denied|拒绝访问/i.test(

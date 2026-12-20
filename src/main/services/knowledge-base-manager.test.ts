@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { execFileSync } from "node:child_process"
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
@@ -44,10 +45,12 @@ import {
   writeKnowledgeState
 } from "./knowledge-base-state"
 import {
+  KnowledgeCheckoutInvalidError,
   KnowledgeRepositoryFallbackError,
   KnowledgeRepositoryLocalChangesError
 } from "./knowledge-repository"
 import * as knowledgeRepository from "./knowledge-repository"
+import { prepareGitPanelWrite } from "./git-worktree-write-gate"
 import { claimLocalThreadRunLease, releaseLocalThreadRunLease } from "../agent/thread-run-lease"
 
 let root: string
@@ -232,6 +235,44 @@ it("marks an absent library unavailable, stops updates, and still resolves a suc
   ])
 })
 
+it.each(["failed", "blocked"])(
+  "switches write to the configured branch after the first attempt was %s",
+  async (status) => {
+    const actual = await vi.importActual<typeof knowledgeRepository>("./knowledge-repository")
+    const remote = join(root, "source")
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", args, { cwd, encoding: "utf8" }).trim()
+    git(root, "init", "-q", "-b", "main", remote)
+    const author = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+    git(remote, ...author, "commit", "--allow-empty", "-qm", "initial")
+    mocks.syncKnowledgeRepository.mockImplementation((source, options) =>
+      actual.syncKnowledgeRepository({ ...source, url: remote }, options)
+    )
+    await seed()
+    await syncKnowledgeBase(item.idKey)
+    const write = knowledgeDirectory(item.idKey, "write")
+    const draft = join(write, "draft.md")
+    if (status === "blocked") {
+      git(remote, "branch", "release")
+      await writeFile(draft, "local draft")
+    }
+    cloud([{ ...item, gitRef: "release" }])
+    const first = await refreshKnowledgeBases()
+    expect(first.knowledgeBases[0].workspaces.find((w) => w.role === "write")?.status).toBe(status)
+    expect(git(write, "branch", "--show-current")).toBe("main")
+    if (status === "blocked") {
+      expect(await readFile(draft, "utf8")).toBe("local draft")
+      await rm(draft)
+    } else {
+      git(remote, "branch", "release")
+    }
+    const retry = await syncKnowledgeBase(item.idKey)
+    expect(retry.workspaces.find((w) => w.role === "write")?.status).toBe("downloaded")
+    expect(git(write, "branch", "--show-current")).toBe("release")
+    expect(git(write, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/release")
+  }
+)
+
 it("reports partial success and persists write blockage without affecting read", async () => {
   await seed()
   mocks.syncKnowledgeRepository.mockImplementation(async (source) => {
@@ -248,6 +289,156 @@ it("reports partial success and persists write blockage without affecting read",
     { role: "write", status: "blocked", lastError: expect.stringContaining("本地") }
   ])
   await expect(resolveProjectKnowledgeBases([item.idKey])).resolves.toHaveLength(1)
+})
+
+it("keeps a valid read directory selectable and tries again after an interrupted update", async () => {
+  await seed(true)
+  mocks.syncKnowledgeRepository.mockRejectedValueOnce(new KnowledgeCheckoutInvalidError())
+  const first = await syncKnowledgeBase(item.idKey)
+  expect(first.workspaces[0].status).toBe("failed")
+  expect(first.workspaces[1].status).toBe("downloaded")
+  await expect(resolveProjectKnowledgeBases([item.idKey])).resolves.toHaveLength(1)
+  await expect(assertSelectableKnowledgeBaseIds([item.idKey])).resolves.toEqual([item.idKey])
+  const saved = JSON.parse(await readFile(knowledgeStatePath(), "utf8"))
+  expect(saved.knowledgeBases[0].workspaces[0]).toEqual({
+    role: "read",
+    status: "failed",
+    lastError: first.workspaces[0].message
+  })
+  mocks.syncKnowledgeRepository.mockClear()
+  const refreshed = await refreshKnowledgeBases()
+  expect(refreshed.knowledgeBases[0].workspaces[0].localValid).toBe(true)
+  expect(mocks.syncKnowledgeRepository.mock.calls.map(([entry]) => entry.role)).toEqual([
+    "read",
+    "write"
+  ])
+})
+
+it("leaves incomplete write content available for inspection and continues using read", async () => {
+  await seed(true)
+  mocks.syncKnowledgeRepository
+    .mockResolvedValueOnce({ updated: true })
+    .mockRejectedValueOnce(new KnowledgeCheckoutInvalidError())
+  const result = await syncKnowledgeBase(item.idKey)
+  expect(result.workspaces[1].status).toBe("paused")
+  expect(result.workspaces[1].message).toContain("查看变更")
+  await expect(resolveProjectKnowledgeBases([item.idKey])).resolves.toHaveLength(1)
+  await expect(resolveKnowledgeGitWorkspace(item.idKey)).resolves.toBe(
+    knowledgeDirectory(item.idKey, "write")
+  )
+})
+
+it("cleans only abandoned download directories after successful checks", async () => {
+  await seed(true)
+  const path = (name: string) => join(root, "knowledge", name)
+  for (const name of [
+    ".sync-ABC123/checkout",
+    ".login-123ABC",
+    ".login-456ABC/previous",
+    ".sync-ABC456/other",
+    ".sync-normal-name"
+  ]) {
+    await mkdir(path(name), { recursive: true })
+  }
+  await symlink(path(".sync-ABC456/other"), path(".sync-a1b2c3"), "junction")
+  await mkdir(path(".login-a1b2c3"))
+  await symlink(path(".sync-ABC456/other"), path(".login-a1b2c3/checkout"), "junction")
+  await mkdir(path(".sync-abc1234"))
+  await mkdir(path(".sync-CC1234"))
+  await symlink(path(".sync-ABC456/other"), path(".sync-CC1234/previous"), "junction")
+  await mkdir(path(".sync-AA9999"))
+  const state = (await readKnowledgeState())!
+  state.knowledgeBases.push({ ...state.knowledgeBases[0], idKey: ".sync-AA9999" })
+  await writeKnowledgeState(state)
+  await refreshKnowledgeBases()
+  for (const name of [".sync-ABC123", ".login-123ABC"]) {
+    await expect(stat(path(name))).rejects.toMatchObject({ code: "ENOENT" })
+  }
+  for (const name of [
+    ".login-456ABC/previous",
+    ".sync-ABC456/other",
+    ".sync-normal-name",
+    ".sync-a1b2c3",
+    ".login-a1b2c3/checkout",
+    ".sync-abc1234",
+    ".sync-CC1234/previous",
+    ".sync-AA9999"
+  ]) {
+    await expect(stat(path(name))).resolves.toBeDefined()
+  }
+})
+
+it("discards backups only after success with all visible directories valid or deletion of the missing library", async () => {
+  const state = await seed(true)
+  const dir = (name: string) => join(root, "knowledge", name)
+  const backup = dir(".sync-456ABC/previous")
+  const combined = dir(".sync-ABCD12")
+  await mkdir(backup, { recursive: true })
+  await mkdir(join(combined, "checkout"), { recursive: true })
+  await mkdir(join(combined, "previous"), { recursive: true })
+  await syncKnowledgeBase(item.idKey)
+  // An empty .git directory must not suffice to discard backups.
+  await expect(stat(backup)).resolves.toBeDefined()
+  for (const role of ["read", "write"] as const) {
+    const cwd = knowledgeDirectory(item.idKey, role)
+    execFileSync("git", ["init", "-q"], { cwd })
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "initial"
+      ],
+      { cwd }
+    )
+  }
+  mocks.syncKnowledgeRepository
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValueOnce(new Error("offline"))
+  await syncKnowledgeBase(item.idKey)
+  await expect(stat(backup)).resolves.toBeDefined()
+  state.knowledgeBases.push({ ...state.knowledgeBases[0], idKey: "missing" })
+  await writeKnowledgeState(state)
+  await mkdir(join(knowledgeDirectory("missing", "read"), ".git"), { recursive: true })
+  await syncKnowledgeBase(item.idKey)
+  await expect(stat(backup)).resolves.toBeDefined()
+  await expect(stat(join(combined, "checkout"))).resolves.toBeDefined()
+  await deleteKnowledgeBase("missing")
+  await expect(stat(backup)).rejects.toMatchObject({ code: "ENOENT" })
+  await expect(stat(combined)).rejects.toMatchObject({ code: "ENOENT" })
+  await mkdir(backup, { recursive: true })
+  await syncKnowledgeBase(item.idKey)
+  await expect(stat(backup)).rejects.toMatchObject({ code: "ENOENT" })
+})
+
+it("does not fail an update if old directories are locked", async () => {
+  await seed(true)
+  await mkdir(join(root, "knowledge", ".sync-ABC123", "checkout"), { recursive: true })
+  vi.mocked(rm).mockRejectedValueOnce(new Error("locked"))
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+  expect((await syncKnowledgeBase(item.idKey)).status).toBe("downloaded")
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("临时目录清理失败"), ".sync-ABC123")
+})
+
+it("skips a write workspace already in use by the Git panel", async () => {
+  await seed(true)
+  const write = knowledgeDirectory(item.idKey, "write")
+  const panel = prepareGitPanelWrite()
+  const release = await panel.reserve(write, Promise.resolve(".git"))
+  try {
+    const result = await syncKnowledgeBase(item.idKey)
+    expect(result.workspaces[0].status).toBe("downloaded")
+    expect(result.workspaces[1].status).toBe("paused")
+    expect(mocks.syncKnowledgeRepository).toHaveBeenCalledTimes(1)
+  } finally {
+    release()
+    panel.dispose()
+  }
 })
 
 it("continues after a read failure, keeps valid local read content usable for read-only flows, and rejects missing read content", async () => {
@@ -268,7 +459,7 @@ it("continues after a read failure, keeps valid local read content usable for re
   await expect(assertSelectableKnowledgeBaseIds([item.idKey])).rejects.toThrow("当前不可用")
 })
 
-it("still requires successful read status for artifact archive knowledge bases", async () => {
+it("keeps a valid archive selectable after a failed read update but rejects a missing directory", async () => {
   const archive = { ...item, idKey: "kb-archive", knowledgeType: 1 as const }
   const saved = mergeCloudKnowledgeState(null, [archive])
   saved.knowledgeBases[0].workspaces = [
@@ -280,6 +471,10 @@ it("still requires successful read status for artifact archive knowledge bases",
   await writeKnowledgeState(saved)
   mocks.syncKnowledgeRepository.mockRejectedValueOnce(new Error("network failed"))
   await syncKnowledgeBase(archive.idKey)
+  await expect(resolveArtifactArchiveWorkspace(archive.idKey)).resolves.toBe(
+    knowledgeDirectory(archive.idKey, "write")
+  )
+  await rm(knowledgeDirectory(archive.idKey, "read"), { recursive: true })
   await expect(resolveArtifactArchiveWorkspace(archive.idKey)).rejects.toThrow("当前不可用")
 })
 
@@ -538,7 +733,8 @@ it("pauses write for a running deposition but continues read updates", async () 
     await expect(syncKnowledgeBase(item.idKey)).resolves.toMatchObject({ status: "partial" })
     expect(mocks.syncKnowledgeRepository).toHaveBeenCalledTimes(1)
     expect(mocks.syncKnowledgeRepository).toHaveBeenCalledWith(
-      expect.objectContaining({ role: "read" })
+      expect.objectContaining({ role: "read" }),
+      expect.objectContaining({ beforeApply: expect.any(Function) })
     )
     const knowledge = (await listKnowledgeBases()).knowledgeBases[0]
     expect(knowledge.workspaces[1].inUse).toBe(true)
@@ -698,7 +894,9 @@ it("only enables interactive login for the failed HTTPS source and clears it aft
     "required",
     "required"
   ])
-  expect(mocks.syncKnowledgeRepository.mock.calls.every((call) => call.length === 1)).toBe(true)
+  expect(mocks.syncKnowledgeRepository.mock.calls.every(([, opts]) => !opts?.prepareCheckout)).toBe(
+    true
+  )
   const stale = { ...login, repoUrl: "https://other.example.test/repo.git" }
   await expect(syncKnowledgeBase(item.idKey, stale)).rejects.toThrow("登录目标或状态已变化")
   const cancelled = new DOMException("取消", "AbortError")

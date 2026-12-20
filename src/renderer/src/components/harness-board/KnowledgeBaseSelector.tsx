@@ -38,12 +38,7 @@ export function KnowledgeBaseSelector({
     (item) =>
       item.visibility === "visible" &&
       item.knowledgeType === knowledgeType &&
-      item.workspaces.some(
-        (entry) =>
-          entry.role === "read" &&
-          entry.localValid &&
-          (knowledgeType === 0 || entry.status === "success")
-      )
+      item.workspaces.some((entry) => entry.role === "read" && entry.localValid)
   )
   const selected = selectedIds.flatMap((id) => selectable.filter((item) => item.idKey === id))
   const selectedLabel =

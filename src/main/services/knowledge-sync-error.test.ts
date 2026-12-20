@@ -86,6 +86,22 @@ describe("friendly knowledge synchronization errors", () => {
     ).toContain("仓库认证失败")
   })
 
+  it("reports local file and index contention without exposing absolute paths", () => {
+    const merge = (path: string, operation = "merge") =>
+      formatKnowledgeSyncError({
+        knowledgeGit: { operation },
+        stderr: `error: unable to unlink old '${path}': Permission denied`
+      })
+    expect(merge("规则/接口.md")).toContain("规则/接口.md")
+    expect(merge("规则/接口.md", "reset")).toContain("规则/接口.md")
+    expect(merge("private.md", "fetch")).not.toContain("private.md")
+    expect(merge("C:/Users/private/file.md")).not.toContain("private")
+    expect(merge("../private.md")).not.toContain("private")
+    expect(
+      formatKnowledgeSyncError("fatal: Unable to create '/kb/.git/index.lock': File exists.")
+    ).toContain("其他 Git 操作")
+  })
+
   it("uses the first error for nested aggregate failures", () => {
     expect(
       formatKnowledgeSyncError(

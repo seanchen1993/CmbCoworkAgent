@@ -1,9 +1,11 @@
 import { execFileSync } from "child_process"
-import { mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
+import { pathToFileURL } from "url"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
+  KnowledgeCheckoutInvalidError,
   KnowledgeRepositoryLocalChangesError,
   syncKnowledgeRepository,
   knowledgeWorkspaceHasChanges,
@@ -113,10 +115,14 @@ describe("knowledge repository synchronization", () => {
   })
 
   it("protects edits made while waiting for interactive authentication", async () => {
-    const source = { idKey: "edited", role: "read" as const, url: remote, ref: "main" }
+    const source = { idKey: "edited", role: "write" as const, url: remote, ref: "main" }
     const previous = await syncKnowledgeRepository(source)
     const file = join(previous.path, "AGENTS.md")
-    const prepareCheckout = async (): Promise<void> => writeFile(file, "edited while logging in")
+    await commit("new remote")
+    const prepareCheckout = async (): Promise<void> => {
+      git("-C", previous.path, "fetch", "-q", remote, "refs/heads/main")
+      await writeFile(file, "edited while logging in")
+    }
     await expect(syncKnowledgeRepository(source, { prepareCheckout })).rejects.toBeInstanceOf(
       KnowledgeRepositoryLocalChangesError
     )
@@ -134,7 +140,7 @@ describe("knowledge repository synchronization", () => {
   })
 
   it("pauses for local edits instead of replacing them", async () => {
-    const source = { role: "read" as const, idKey: "main", url: remote, ref: "main" }
+    const source = { role: "write" as const, idKey: "main", url: remote, ref: "main" }
     const first = await syncKnowledgeRepository(source)
     await writeFile(join(first.path, "AGENTS.md"), "local edit")
     await writeFile(join(first.path, "untracked.txt"), "local file")
@@ -143,6 +149,209 @@ describe("knowledge repository synchronization", () => {
     )
     expect(await readFile(join(first.path, "AGENTS.md"), "utf8")).toBe("local edit")
     expect(await readdir(first.path)).toContain("untracked.txt")
+  })
+
+  it("fast-forwards a shallow clone in place and tracks the next remote update", async () => {
+    const source = { role: "read" as const, idKey: "shallow", url: pathToFileURL(remote).href }
+    const first = await syncKnowledgeRepository(source)
+    const local = (...args: string[]): string => git("-C", first.path, ...args)
+    const gitDir = join(first.path, ".git")
+    const inode = (await stat(gitDir)).ino
+    expect(local("rev-parse", "--is-shallow-repository")).toBe("true")
+    local("config", "knowledge.test", "preserved")
+    for (const content of ["first update", "second update"]) {
+      const target = await commit(content)
+      const result = await syncKnowledgeRepository(source)
+      expect(result.commit).toBe(target)
+      expect(local("rev-parse", "@{upstream}")).toBe(target)
+      expect(local("config", "knowledge.test")).toBe("preserved")
+      expect((await stat(gitDir)).ino).toBe(inode)
+    }
+    expect((await syncKnowledgeRepository(source)).updated).toBe(false)
+  })
+
+  it.each(["both", "read", "write"])(
+    "shares one login across shallow checkouts with %s present",
+    async (present) => {
+      const source = { idKey: "login", url: login.repoUrl, ref: "main" }
+      const roles = ["read", "write"] as const
+      for (const role of roles) {
+        if (present !== "both" && present !== role) continue
+        await commit("starting point for " + role)
+        const first = await syncKnowledgeRepository({
+          ...source,
+          role,
+          url: pathToFileURL(remote).href
+        })
+        git("-C", first.path, "remote", "set-url", "origin", login.repoUrl)
+      }
+      const target = await commit("after login")
+      vi.mocked(runPrivateGitTerminal).mockImplementation(async (args) => {
+        expect(args).toContain(present === "write" ? "clone" : "fetch")
+        git(...args.map((arg) => (arg === login.repoUrl ? pathToFileURL(remote).href : arg)))
+        if (args.includes("clone"))
+          git("-C", args.at(-1)!, "remote", "set-url", "origin", login.repoUrl)
+      })
+      await withKnowledgeLogin(login, source.ref, async (prepareCheckout) => {
+        for (const role of roles) {
+          const result = await syncKnowledgeRepository({ ...source, role }, { prepareCheckout })
+          expect(result.commit).toBe(target)
+          expect(git("-C", result.path, "rev-parse", "@{upstream}")).toBe(target)
+          expect(await readFile(join(result.path, "AGENTS.md"), "utf8")).toBe("after login")
+          expect(git("-C", result.path, "remote", "get-url", "origin")).toBe(login.repoUrl)
+        }
+      })
+      expect(runPrivateGitTerminal).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it("shares the login commit with write even after read rolls back", async () => {
+    const source = { idKey: "login", url: pathToFileURL(remote).href, ref: "main" }
+    const read = await syncKnowledgeRepository({ ...source, role: "read" })
+    const write = await syncKnowledgeRepository({ ...source, role: "write" })
+    for (const path of [read.path, write.path]) {
+      git("-C", path, "remote", "set-url", "origin", login.repoUrl)
+    }
+    const target = await commit("after login")
+    const refs = join(read.path, ".git", "refs", "remotes", "origin")
+    await mkdir(refs, { recursive: true })
+    await writeFile(join(refs, "main.lock"), "busy")
+    vi.mocked(runPrivateGitTerminal).mockImplementation(async (args) => {
+      git(...args.map((arg) => (arg === login.repoUrl ? source.url : arg)))
+    })
+    const loginRefs = () =>
+      git("-C", read.path, "for-each-ref", "--format=%(objectname)", "refs/knowledge-login/")
+    await withKnowledgeLogin(login, source.ref, async (prepareCheckout) => {
+      await expect(
+        syncKnowledgeRepository({ ...read, url: login.repoUrl }, { prepareCheckout })
+      ).rejects.toMatchObject({ knowledgeGit: { operation: "update-ref" } })
+      expect(git("-C", read.path, "rev-parse", "HEAD")).toBe(read.commit)
+      expect(git("-C", read.path, "rev-parse", "@{upstream}")).toBe(read.commit)
+      expect(await readFile(join(read.path, "AGENTS.md"), "utf8")).toBe("initial knowledge")
+      expect(loginRefs()).toBe(target)
+      const updated = await syncKnowledgeRepository(
+        { ...write, url: login.repoUrl },
+        { prepareCheckout }
+      )
+      expect(updated.commit).toBe(target)
+      expect(git("-C", write.path, "rev-parse", "@{upstream}")).toBe(target)
+      expect(await readFile(join(write.path, "AGENTS.md"), "utf8")).toBe("after login")
+    })
+    expect(runPrivateGitTerminal).toHaveBeenCalledTimes(1)
+    expect(loginRefs()).toBe("")
+  })
+
+  it("repairs read edits, a detached HEAD and a missing upstream in place", async () => {
+    const source = { role: "read" as const, idKey: "repair", url: remote, ref: "main" }
+    const first = await syncKnowledgeRepository(source)
+    const local = (...args: string[]) => git("-C", first.path, ...args)
+    local("config", "knowledge.test", "preserved")
+    await writeFile(join(first.path, "AGENTS.md"), "partial update")
+    await writeFile(join(first.path, "unexpected"), "cache")
+    await syncKnowledgeRepository(source)
+    expect(await readFile(join(first.path, "AGENTS.md"), "utf8")).toBe("initial knowledge")
+    expect(await readdir(first.path)).not.toContain("unexpected")
+    local("checkout", "-q", "--detach")
+    await syncKnowledgeRepository(source)
+    expect(local("branch", "--show-current")).toBe("main")
+    local("branch", "--unset-upstream")
+    await syncKnowledgeRepository(source)
+    expect(local("rev-parse", "@{upstream}")).toBe(first.commit)
+    expect(local("config", "knowledge.test")).toBe("preserved")
+  })
+
+  it("only replaces a broken read checkout after a successful clone", async () => {
+    const source = { role: "read" as const, idKey: "broken", url: remote }
+    const first = await syncKnowledgeRepository(source)
+    await rename(join(first.path, ".git"), join(first.path, "disabled"))
+    await expect(
+      syncKnowledgeRepository({ ...source, url: join(root, "missing") })
+    ).rejects.toThrow()
+    expect(await readFile(join(first.path, "AGENTS.md"), "utf8")).toBe("initial knowledge")
+    const target = await commit("rebuilt")
+    expect((await syncKnowledgeRepository(source)).commit).toBe(target)
+    expect(await readFile(join(first.path, "AGENTS.md"), "utf8")).toBe("rebuilt")
+    expect(await readdir(first.path)).not.toContain("disabled")
+  })
+
+  it("leaves an invalid write checkout untouched even when the source is available", async () => {
+    const source = { role: "write" as const, idKey: "invalid", url: remote }
+    const first = await syncKnowledgeRepository(source)
+    await rename(join(first.path, ".git"), join(first.path, "disabled"))
+    await commit("new content")
+    await expect(syncKnowledgeRepository(source)).rejects.toBeInstanceOf(
+      KnowledgeCheckoutInvalidError
+    )
+    expect(await readFile(join(first.path, "AGENTS.md"), "utf8")).toBe("initial knowledge")
+    expect(await readdir(first.path)).not.toContain(".git")
+  })
+
+  it.each(["read", "write"] as const)(
+    "follows rewritten history in a clean %s checkout",
+    async (role) => {
+      const previous = git("rev-parse", "HEAD")
+      const source = { role, idKey: "rewind", url: pathToFileURL(remote).href }
+      const head = await commit("new")
+      const first = await syncKnowledgeRepository(source)
+      git("reset", "--hard", previous)
+      const divergent = await commit("rewritten")
+      await expect(
+        syncKnowledgeRepository(source, {
+          beforeApply: () => {
+            throw new KnowledgeRepositoryLocalChangesError()
+          }
+        })
+      ).rejects.toBeInstanceOf(KnowledgeRepositoryLocalChangesError)
+      expect(git("-C", first.path, "rev-parse", "@{upstream}")).toBe(head)
+      for (const target of [divergent, previous]) {
+        git("reset", "--hard", target)
+        expect((await syncKnowledgeRepository(source)).commit).toBe(target)
+        expect(git("-C", first.path, "rev-parse", "HEAD")).toBe(target)
+        expect(git("-C", first.path, "rev-parse", "@{upstream}")).toBe(target)
+      }
+      expect((await syncKnowledgeRepository(source)).updated).toBe(false)
+    }
+  )
+
+  it("does not accept a same-name tag when updating an existing branch", async () => {
+    git("branch", "release")
+    const source = { role: "write" as const, idKey: "release", url: remote, ref: "release" }
+    const first = await syncKnowledgeRepository(source)
+    git("branch", "-D", "release")
+    await commit("tag")
+    git("tag", "release")
+    await expect(syncKnowledgeRepository(source)).rejects.toThrow()
+    expect(git("-C", first.path, "rev-parse", "HEAD")).toBe(first.commit)
+  })
+
+  it("restores the previous write version if a ref lock interrupts publication", async () => {
+    const source = { role: "write" as const, idKey: "locked", url: remote, ref: "main" }
+    const first = await syncKnowledgeRepository(source)
+    const target = await commit("next")
+    const refs = join(first.path, ".git", "refs", "remotes", "origin")
+    await mkdir(refs, { recursive: true })
+    const lock = join(refs, "main.lock")
+    await writeFile(lock, "busy")
+    await expect(syncKnowledgeRepository(source)).rejects.toMatchObject({
+      knowledgeGit: { operation: "update-ref" }
+    })
+    expect(git("-C", first.path, "rev-parse", "HEAD")).toBe(first.commit)
+    expect(git("-C", first.path, "rev-parse", "@{upstream}")).toBe(first.commit)
+    expect(await readFile(join(first.path, "AGENTS.md"), "utf8")).toBe("initial knowledge")
+    expect(await knowledgeWorkspaceHasChanges(first.path)).toBe(false)
+    await rm(lock)
+    expect((await syncKnowledgeRepository(source)).commit).toBe(target)
+  })
+
+  it("rebuilds read when the upstream reference is missing or the index is corrupt", async () => {
+    const source = { role: "read" as const, idKey: "upstream", url: remote, ref: "main" }
+    const first = await syncKnowledgeRepository(source)
+    git("-C", first.path, "update-ref", "-d", "refs/remotes/origin/main")
+    await syncKnowledgeRepository(source)
+    expect(git("-C", first.path, "rev-parse", "@{upstream}")).toBe(first.commit)
+    await writeFile(join(first.path, ".git", "index"), "broken")
+    await syncKnowledgeRepository(source)
+    expect(await knowledgeWorkspaceHasChanges(first.path)).toBe(false)
   })
 
   it("uses the stable id key path and replaces it with remote updates", async () => {
