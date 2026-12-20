@@ -1,4 +1,3 @@
-import { parseEvaluationFields } from "./hooks/evaluation-config"
 import { normalizeImageInputLimits, type ImageInputLimits } from "../shared/chat-image-budget"
 import { modelInputModalities, type ModelInputModality } from "../shared/model-catalog"
 import {
@@ -4067,8 +4066,8 @@ function parseHookShell(value: unknown): "bash" | "powershell" | "sh" | undefine
  *  "command". Only the persistable types pass; future-only types fall back to
  *  command so an old binary can still read records written by a newer one
  *  without crashing (graceful forward-compat in the dropped direction). */
-function parseHookType(value: unknown): "command" | "prompt" | "http" | "decision" {
-  if (value === "prompt" || value === "http" || value === "decision") return value
+function parseHookType(value: unknown): "command" | "prompt" | "http" {
+  if (value === "prompt" || value === "http") return value
   return "command"
 }
 
@@ -4243,19 +4242,15 @@ function ccCommandToHookConfig(
       updatedAt: meta.updatedAt
     }
   }
-  if (hookType === "prompt" || hookType === "decision") {
-    if (hookType === "prompt" && typeof h.prompt !== "string") return null
-    const evaluation = parseEvaluationFields(hookType, h)
-    if (!evaluation) return null
+  if (hookType === "prompt") {
+    if (typeof h.prompt !== "string") return null
     return {
       id,
       event,
       matcher,
       if: normalizeOptionalHookString(h.if),
-      type: hookType,
-      shell,
-      ...evaluation,
-      prompt: typeof h.prompt === "string" ? h.prompt : undefined,
+      type: "prompt",
+      prompt: h.prompt,
       model,
       fallback: h.fallback === "block" ? "block" : "allow",
       statusMessage,
@@ -4395,8 +4390,6 @@ export function getHooks(): HookConfig[] {
       if (hookType === "prompt" && typeof h.prompt !== "string") return []
       if (hookType === "command" && typeof h.command !== "string") return []
       if (hookType === "http" && typeof h.url !== "string") return []
-      const evaluation = parseEvaluationFields(hookType, h)
-      if (!evaluation) return []
 
       return [
         {
@@ -4411,7 +4404,6 @@ export function getHooks(): HookConfig[] {
           url: typeof h.url === "string" ? h.url : undefined,
           headers: parseHookHeaders(h.headers),
           allowedEnvVars: parseHookStringArray(h.allowedEnvVars),
-          ...evaluation,
           prompt: typeof h.prompt === "string" ? h.prompt : undefined,
           // PR-13b — prefer CC-aligned `model`, fall back to legacy `modelId`.
           // Canonicalises to `model` in the in-memory HookConfig. Records that
@@ -4424,7 +4416,11 @@ export function getHooks(): HookConfig[] {
                 ? h.modelId
                 : undefined,
           fallback:
-            hookType !== "command" ? (h.fallback === "block" ? "block" : "allow") : undefined,
+            hookType === "prompt" || hookType === "http"
+              ? h.fallback === "block"
+                ? "block"
+                : "allow"
+              : undefined,
           statusMessage: normalizeOptionalHookString(h.statusMessage),
           onBlock: parseHookOnBlock(h.onBlock),
           forcedOutcome: parseForcedOutcome(h.forcedOutcome),
@@ -4504,8 +4500,6 @@ function parsePluginHooks(plugin: PluginMetadata): PluginHookMetadata[] {
         if (hookType === "prompt" && typeof h.prompt !== "string") return []
         if (hookType === "command" && typeof h.command !== "string") return []
         if (hookType === "http" && typeof h.url !== "string") return []
-        const evaluation = parseEvaluationFields(hookType, h)
-        if (!evaluation) return []
 
         return [
           {
@@ -4519,7 +4513,6 @@ function parsePluginHooks(plugin: PluginMetadata): PluginHookMetadata[] {
             url: typeof h.url === "string" ? h.url : undefined,
             headers: parseHookHeaders(h.headers),
             allowedEnvVars: parseHookStringArray(h.allowedEnvVars),
-            ...evaluation,
             prompt: typeof h.prompt === "string" ? h.prompt : undefined,
             model:
               typeof h.model === "string"
@@ -4730,8 +4723,6 @@ function parseSkillHooks(skillDir: string, skillName: string, hooksRelPath: stri
       if (hookType === "prompt" && typeof h.prompt !== "string") return []
       if (hookType === "command" && typeof h.command !== "string") return []
       if (hookType === "http" && typeof h.url !== "string") return []
-      const evaluation = parseEvaluationFields(hookType, h)
-      if (!evaluation) return []
       return [
         {
           id: buildSkillHookId(skillName, hooksRelPath, h.id, index),
@@ -4749,7 +4740,6 @@ function parseSkillHooks(skillDir: string, skillName: string, hooksRelPath: stri
           url: typeof h.url === "string" ? h.url : undefined,
           headers: parseHookHeaders(h.headers),
           allowedEnvVars: parseHookStringArray(h.allowedEnvVars),
-          ...evaluation,
           prompt: typeof h.prompt === "string" ? h.prompt : undefined,
           model:
             typeof h.model === "string"
@@ -5008,16 +4998,15 @@ export function getUntrustedWorkspaceCommandHooks(workspacePath: string): Untrus
       try {
         const raw = JSON.parse(readFileSync(filePath, "utf-8")) as Record<string, unknown>
         const hookType = resolveWorkspaceHookType(raw)
-        if (hookType !== "command" && hookType !== "prompt" && hookType !== "decision") continue
-        const command = hookType === "command" ? raw.command : raw.contextCommand
-        if (typeof command !== "string") continue
+        if (hookType !== "command") continue
+        if (typeof raw.command !== "string") continue
         if (raw.enabled === false) continue
         if (isWorkspaceHookTrusted(workspacePath, file, filePath)) continue
         result.push({
           fileName: file,
           filePath,
           event: typeof raw.event === "string" ? raw.event : "unknown",
-          command
+          command: raw.command
         })
       } catch {
         /* skip invalid files */
@@ -5030,13 +5019,8 @@ export function getUntrustedWorkspaceCommandHooks(workspacePath: string): Untrus
 }
 
 function resolveWorkspaceHookType(raw: Record<string, unknown>): HookConfig["type"] | null {
-  if (
-    raw.type === "prompt" ||
-    raw.type === "command" ||
-    raw.type === "http" ||
-    raw.type === "decision"
-  )
-    return raw.type
+  if (raw.type === "prompt" || raw.type === "command" || raw.type === "http") return raw.type
+  if (raw.type !== undefined) return null
   if (typeof raw.url === "string") return "http"
   if (typeof raw.prompt === "string") return "prompt"
   if (typeof raw.command === "string") return "command"
@@ -5083,8 +5067,6 @@ export function getWorkspaceHooks(workspacePath: string): HookConfig[] {
         if (hookType === "prompt" && typeof raw.prompt !== "string") continue
         if (hookType === "command" && typeof raw.command !== "string") continue
         if (hookType === "http" && typeof raw.url !== "string") continue
-        const evaluation = parseEvaluationFields(hookType, raw)
-        if (!evaluation) continue
         if (raw.enabled === false) continue
         result.push(
           withHookSource(
@@ -5099,7 +5081,6 @@ export function getWorkspaceHooks(workspacePath: string): HookConfig[] {
               url: typeof raw.url === "string" ? raw.url : undefined,
               headers: parseHookHeaders(raw.headers),
               allowedEnvVars: parseHookStringArray(raw.allowedEnvVars),
-              ...evaluation,
               prompt: typeof raw.prompt === "string" ? raw.prompt : undefined,
               model:
                 typeof raw.model === "string"
@@ -5165,15 +5146,14 @@ export function upsertHook(config: HookUpsert & { id?: string }): string {
     if: normalizeOptionalHookString(config.if),
     type: hookType,
     command: hookType === "command" ? (config.command ?? "").trim() : undefined,
-    shell: hookType === "command" || config.contextCommand ? config.shell : undefined,
-    ...parseEvaluationFields(hookType, config),
+    shell: hookType === "command" ? config.shell : undefined,
     // PR-14 — http hook fields. Stored only when hookType === "http"; we
     // intentionally drop them otherwise so a previously-saved http hook that
     // later gets switched to command/prompt doesn't carry stale fields.
     url: hookType === "http" ? config.url?.trim() : undefined,
     headers: hookType === "http" ? config.headers : undefined,
     allowedEnvVars: hookType === "http" ? config.allowedEnvVars : undefined,
-    prompt: hookType === "prompt" || hookType === "decision" ? config.prompt?.trim() : undefined,
+    prompt: hookType === "prompt" ? config.prompt?.trim() : undefined,
     // PR-13b — write `model` only; keep `modelId` absent in new records. The
     // upsert call coming from existing UI may carry either field; prefer the
     // CC-aligned `model`. Loaded records that still have `modelId` are read by
@@ -5183,7 +5163,8 @@ export function upsertHook(config: HookUpsert & { id?: string }): string {
     // PR-14 follow-up — http hooks have the same fallback semantics as prompt
     // (LLM/network failure → user-configured allow/block). Persist for both;
     // command hooks ignore it (exit code 2 is the canonical block signal).
-    fallback: hookType !== "command" ? (config.fallback ?? "allow") : undefined,
+    fallback:
+      hookType === "prompt" || hookType === "http" ? (config.fallback ?? "allow") : undefined,
     statusMessage: normalizeOptionalHookString(config.statusMessage),
     onBlock: parseHookOnBlock(config.onBlock),
     forcedOutcome: parseForcedOutcome(config.forcedOutcome),

@@ -4,18 +4,31 @@ import {
   type JevDecisionMode
 } from "../../shared/agent-runtime-limits"
 
-export interface JevConfig {
-  mode: JevDecisionMode
+export interface JevConnection {
   baseUrl: string
   apiKey: string
   model: string
 }
 
+export interface JevConfig extends JevConnection {
+  mode: JevDecisionMode
+}
+
 export function getJevConfig(): JevConfig {
-  const env = process.env
-  const mode = env.CMB_JEV_MODE?.trim()
+  const mode = process.env.CMB_JEV_MODE?.trim()
   return {
-    mode: isJevDecisionMode(mode) ? mode : getJevDecisionMode(),
+    ...getJevConnection(),
+    mode: isJevDecisionMode(mode) ? mode : getJevDecisionMode()
+  }
+}
+
+export function isJevConfigured(connection = getJevConnection()): boolean {
+  return Boolean(connection.baseUrl && connection.apiKey)
+}
+
+export function getJevConnection(): JevConnection {
+  const env = process.env
+  return {
     baseUrl:
       env.CMB_JEV_BASE_URL?.trim() ||
       env.MAIN_VITE_JEV_BASE_URL?.trim() ||

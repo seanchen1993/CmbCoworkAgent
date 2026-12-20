@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { recentDecisions } from "../../decision/policy"
-import { createDecisionCheckTool, decisionCheckSchema } from "./decision-check-tool"
+import { decisionCheckSchema } from "../../decision/check"
+import { isJevConfigured } from "../../decision/config"
+import { createDecisionCheckTool } from "./decision-check-tool"
 
 const questions = {
   check: { type: "noul", instructions: "Valid?" },
@@ -45,7 +47,7 @@ describe("decision_check", () => {
       expect(valid(fields)).toBe(false)
   })
 
-  it.each(["active", "shadow"])(
+  it.each(["active", "shadow", "off"])(
     "returns structured answers and safe telemetry in %s",
     async (mode) => {
       vi.stubEnv("CMB_JEV_MODE", mode)
@@ -59,19 +61,17 @@ describe("decision_check", () => {
       expect(tool.name).toBe("decision_check")
       expect(JSON.parse(await tool.invoke(decisionCheckSchema.parse(input)))).toEqual({
         ok: true,
-        mode,
         answers,
         latencyMs: expect.any(Number)
       })
       expect(JSON.parse(send.mock.calls[0][1].body)).toMatchObject(input)
       const event = recentDecisions().at(-1)
-      expect(event).toMatchObject({ policyId: "decision_check", source: "jev", mode })
+      expect(event).toMatchObject({ policyId: "decision_check", source: "jev", mode: "explicit" })
       expect(JSON.stringify(event)).not.toContain("secret")
     }
   )
 
-  it.each(["off", "unconfigured", "timeout"])("degrades on %s", async (reason) => {
-    if (reason === "off") vi.stubEnv("CMB_JEV_MODE", "off")
+  it.each(["unconfigured", "timeout"])("degrades on %s", async (reason) => {
     if (reason === "unconfigured") {
       vi.stubEnv("CMB_JEV_API_KEY", "")
       vi.stubEnv("MAIN_VITE_JEV_API_KEY", "")
@@ -82,6 +82,7 @@ describe("decision_check", () => {
           signal.addEventListener("abort", () => reject(signal.reason))
         })
     )
+    expect(isJevConfigured()).toBe(reason !== "unconfigured")
     const result = await createDecisionCheckTool().invoke(
       decisionCheckSchema.parse({ ...input, timeoutMs: 200 })
     )

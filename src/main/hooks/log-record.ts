@@ -124,16 +124,13 @@ export type ScopedHook = HookConfig & {
   parentThreadId?: string
 }
 
-function hookDescription(hook: HookConfig): string | undefined {
-  if (hook.type === "decision") return
-  if (hook.type === "prompt") return hook.prompt
-  if (hook.type === "http") return hook.url
-  return hook.command
-}
-
 function buildLabel(hook: HookConfig, diagnostic: boolean): string {
-  if (hook.type === "decision") return `decision (${Object.keys(hook.questions ?? {}).length || 1})`
-  const text = hookDescription(hook) ?? ""
+  const text =
+    hook.type === "prompt"
+      ? (hook.prompt ?? "")
+      : hook.type === "http"
+        ? (hook.url ?? "")
+        : (hook.command ?? "")
   // In diagnostic mode the modal shows the full command separately; for the
   // chip-list label we still want something readable, so cap to 120 chars.
   return redactAndTruncateSensitiveText(text, diagnostic ? 120 : 60, "…")
@@ -147,18 +144,6 @@ function buildExecutedEnvelope(
   options: { preview: boolean; turnId?: string }
 ): HookExecutedEnvelope {
   const hookType = hook.type ?? "command"
-  // Decision feedback can contain configured instructions. Keep only the outcome.
-  if (hookType === "decision") {
-    result = {
-      exitCode: result.exitCode,
-      durationMs: result.durationMs,
-      decision: result.decision,
-      continue: result.continue,
-      blocked: result.blocked,
-      stdout: "",
-      stderr: ""
-    }
-  }
   const envelope: HookExecutedEnvelope = {
     type: "hook_executed",
     kind: "executed",
@@ -197,7 +182,8 @@ function buildExecutedEnvelope(
     parentThreadId: hook.parentThreadId
   }
   if (diagnostic) {
-    envelope.command = hookDescription(hook)
+    envelope.command =
+      hook.type === "prompt" ? hook.prompt : hook.type === "http" ? hook.url : hook.command
     envelope.hookSourcePath = hook.hookSourcePath
     // Prefer the cwd the runner actually used (set on `result.cwd` in
     // diagnostic mode); fall back to hook.hookSourceRoot so log records
@@ -227,7 +213,8 @@ function buildSkippedEnvelope(
     event,
     hookType,
     label: buildLabel(hook, true),
-    command: hookDescription(hook),
+    command:
+      hook.type === "prompt" ? hook.prompt : hook.type === "http" ? hook.url : hook.command,
     toolSuffix: hook.matcher && hook.matcher !== "*" ? `/${hook.matcher}` : "",
     pluginId: hook.pluginId,
     pluginName: hook.pluginName,

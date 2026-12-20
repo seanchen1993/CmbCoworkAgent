@@ -4,11 +4,10 @@ import { prepareMarketCommand, resolveMarketRuntimePath } from "../services/mark
 import { spawn } from "node:child_process"
 import { ChatOpenAI } from "@langchain/openai"
 import { HumanMessage, SystemMessage } from "@langchain/core/messages"
+import { withHookBridge } from "./bridge"
 import { decodeHookOutput } from "./output-encoding"
 import type { HookConfig, HookEvent, HookResult, HookUserContextField } from "./types"
 import { getHookModelRef, getTimeoutBounds } from "./types"
-import { executeDecisionHook } from "./decision-runner"
-import { clipContext } from "./changed-files"
 import { executeHttpHook } from "./http-runner"
 import type { PluginHookMetadata, SkillHookMetadata } from "../types"
 import { joinHookText } from "./text"
@@ -593,8 +592,7 @@ function isBlockingResult(result: HookResult): boolean {
  * the result, so all event branches can stay agnostic of the override.
  */
 function applyForcedOutcome(result: HookResult, hook: HookConfig): HookResult {
-  if (!hook.forcedOutcome || result.evaluationStatus) return result
-  if (hook.type === "decision" && result.asyncStatus === "pending") return result
+  if (!hook.forcedOutcome) return result
   const reason =
     (hook.forcedReason && hook.forcedReason.trim()) ||
     result.reason ||
@@ -642,8 +640,7 @@ function executeCommandHook(
   hook: HookConfig,
   env: Record<string, string>,
   stdinPayload: string,
-  cwd: string,
-  signal?: AbortSignal
+  cwd: string
 ): Promise<HookResult> {
   // Scope, path and identity fields cannot be silently omitted or remapped.
   if (Object.values(env).some((value) => value?.includes("\0"))) {
@@ -709,7 +706,6 @@ function executeCommandHook(
       child = spawn(cmd, args, {
         env,
         shell: useShell,
-        signal,
         stdio: ["pipe", "pipe", "pipe"],
         timeout,
         cwd
@@ -723,7 +719,7 @@ function executeCommandHook(
     // Write the Claude Code JSON payload to stdin so hooks can parse structured input.
     // Wrapped in try/catch — child may already be dead if spawn failed.
     try {
-      // A prefilter may exit without reading stdin.
+      // A command may exit without reading stdin.
       child.stdin?.on("error", () => {})
       child.stdin?.end(stdinPayload)
     } catch {
@@ -810,30 +806,6 @@ function executeCommandHook(
   })
 }
 
-async function collectHookContext(
-  hook: HookConfig,
-  context: HookContext,
-  event: HookEvent,
-  signal: AbortSignal
-): Promise<string | undefined> {
-  if (!hook.contextCommand) return
-  try {
-    signal.throwIfAborted()
-    const result = await executeCommandHook(
-      { ...hook, command: hook.contextCommand },
-      buildHookEnv(event, context, hook),
-      buildHookStdinPayload(event, context, hook),
-      getCommandCwd(context),
-      signal
-    )
-    if (result.exitCode === 0 && !signal.aborted) return clipContext(result.stdout.trim())
-  } catch {
-    // Don't log the command, output, or provider details.
-  }
-  console.warn("[Hooks] contextCommand failed", event, signal.aborted ? "cancelled" : "error")
-  throw new Error("contextCommand failed")
-}
-
 // ── Prompt Hook ───────────────────────────────────────────────────────────────
 
 const PROMPT_HOOK_SYSTEM = `You are a compliance policy enforcer for a banking AI agent.
@@ -902,53 +874,45 @@ function getPromptHookModel(modelId: string | undefined, timeout: number): ChatO
   })
 }
 
-function buildEvaluationPayload(
-  event: HookEvent,
-  policy: string | undefined,
-  context: HookContext,
-  hook: HookConfig
-): Record<string, unknown> {
-  const userContext = buildHookUserContext(hook, { includeTokens: false })
-  const invocationWorkspace = getInvocationWorkspace(context) ?? ""
-  return {
-    hook_event_name: event,
-    ...(context.changedFiles?.length ? { changed_files: context.changedFiles } : {}),
-    policy,
-    ...(userContext ? { user_context: userContext } : {}),
-    ...(context.userPrompt ? { prompt: context.userPrompt } : {}),
-    tool_name: context.toolName ?? "(unknown)",
-    tool_args: context.toolArgs ?? {},
-    ...(context.toolResult !== undefined ? { tool_result: context.toolResult } : {}),
-    ...(context.skillName ? { skill_name: context.skillName } : {}),
-    ...(context.skillPath ? { skill_path: context.skillPath } : {}),
-    ...(context.skillRoot ? { skill_root: context.skillRoot } : {}),
-    ...(context.pluginRoot ? { plugin_root: context.pluginRoot } : {}),
-    ...(context.hookSourceType ? { hook_source_type: context.hookSourceType } : {}),
-    ...(context.hookSourceRoot ? { hook_source_root: context.hookSourceRoot } : {}),
-    ...(context.hookSourcePath ? { hook_source_path: context.hookSourcePath } : {}),
-    cwd: getCommandCwd(context),
-    // PR-01: same CC-compatible fields used in command-hook payloads. The
-    // prompt-hook LLM also benefits from knowing transcript / mode / agent id
-    // when writing policy decisions.
-    ...(context.transcriptPath ? { transcript_path: context.transcriptPath } : {}),
-    ...(context.permissionMode ? { permission_mode: context.permissionMode } : {}),
-    ...(context.agentId ? { agent_id: context.agentId } : {}),
-    ...(context.stopContext ? { stop_context: context.stopContext } : {}),
-    workspace: invocationWorkspace,
-    workspace_path: invocationWorkspace
-  }
-}
-
 function buildPromptHookUserMessage(
   event: HookEvent,
   policy: string,
   context: HookContext,
-  hook: HookConfig,
-  collected?: string
+  hook: HookConfig
 ): string {
-  const payload = buildEvaluationPayload(event, policy, context, hook)
-  if (collected) payload.collected_context = collected
-  return JSON.stringify(payload, null, 2)
+  const userContext = buildHookUserContext(hook, { includeTokens: false })
+  const invocationWorkspace = getInvocationWorkspace(context) ?? ""
+  return JSON.stringify(
+    {
+      hook_event_name: event,
+      ...(context.changedFiles?.length ? { changed_files: context.changedFiles } : {}),
+      policy,
+      ...(userContext ? { user_context: userContext } : {}),
+      ...(context.userPrompt ? { prompt: context.userPrompt } : {}),
+      tool_name: context.toolName ?? "(unknown)",
+      tool_args: context.toolArgs ?? {},
+      ...(context.toolResult !== undefined ? { tool_result: context.toolResult } : {}),
+      ...(context.skillName ? { skill_name: context.skillName } : {}),
+      ...(context.skillPath ? { skill_path: context.skillPath } : {}),
+      ...(context.skillRoot ? { skill_root: context.skillRoot } : {}),
+      ...(context.pluginRoot ? { plugin_root: context.pluginRoot } : {}),
+      ...(context.hookSourceType ? { hook_source_type: context.hookSourceType } : {}),
+      ...(context.hookSourceRoot ? { hook_source_root: context.hookSourceRoot } : {}),
+      ...(context.hookSourcePath ? { hook_source_path: context.hookSourcePath } : {}),
+      cwd: getCommandCwd(context),
+      // PR-01: same CC-compatible fields used in command-hook payloads. The
+      // prompt-hook LLM also benefits from knowing transcript / mode / agent id
+      // when writing policy decisions.
+      ...(context.transcriptPath ? { transcript_path: context.transcriptPath } : {}),
+      ...(context.permissionMode ? { permission_mode: context.permissionMode } : {}),
+      ...(context.agentId ? { agent_id: context.agentId } : {}),
+      ...(context.stopContext ? { stop_context: context.stopContext } : {}),
+      workspace: invocationWorkspace,
+      workspace_path: invocationWorkspace
+    },
+    null,
+    2
+  )
 }
 
 /**
@@ -986,28 +950,13 @@ async function executePromptHook(
     return fallbackResult("[PromptHook] No policy text configured")
   }
 
-  let timeout = getEffectiveTimeout(hook)
-  let collected: string | undefined
-  if (hook.contextCommand) {
-    const start = Date.now()
-    const deadline = AbortSignal.timeout(Math.min(2_147_483_647, Math.max(1, Math.round(timeout))))
-    const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, deadline]) : deadline
-    try {
-      collected = await collectHookContext(hook, context, event, signal)
-      if (!collected) {
-        return { exitCode: 0, stdout: "", stderr: "", blocked: false, evaluationStatus: "skipped" }
-      }
-      timeout = Math.max(1, timeout - (Date.now() - start))
-    } catch {
-      return fallbackResult("[PromptHook] contextCommand failed")
-    }
-  }
+  const timeout = getEffectiveTimeout(hook)
   const model = getPromptHookModel(getHookModelRef(hook), timeout)
   if (!model) {
     return fallbackResult("[PromptHook] No model configured — cannot evaluate prompt hook")
   }
 
-  const userMsg = buildPromptHookUserMessage(event, policy, context, hook, collected)
+  const userMsg = buildPromptHookUserMessage(event, policy, context, hook)
 
   let timeoutId: ReturnType<typeof setTimeout> | undefined
   try {
@@ -1019,16 +968,12 @@ async function executePromptHook(
       }, timeout)
     })
 
-    const outerSignal = hook.contextCommand ? context.abortSignal : undefined
-    const signal = outerSignal
-      ? AbortSignal.any([outerSignal, abortController.signal])
-      : abortController.signal
     const invokePromise = model.invoke(
       [new SystemMessage(PROMPT_HOOK_SYSTEM), new HumanMessage(userMsg)],
-      { signal }
+      { signal: abortController.signal }
     )
 
-    const response = await waitForAbort(Promise.race([invokePromise, timeoutPromise]), outerSignal)
+    const response = await Promise.race([invokePromise, timeoutPromise])
     if (timeoutId) {
       clearTimeout(timeoutId)
       timeoutId = undefined
@@ -1277,7 +1222,13 @@ async function executeHook(
   // real exit code before writing setup-state or starting SessionStart. Even
   // if a workspace/CC-imported config says async:true, run Setup synchronously.
   if (hookRunsAsynchronously(hook, event, context)) {
-    void executeSyncHook(hook, context, event)
+    // Session teardown can remove the thread as soon as we return. Wait for
+    // bridge setup and spawn, but never for the detached command to finish.
+    const launch =
+      event === "SessionEnd" && (hook.type ?? "command") === "command"
+        ? Promise.withResolvers<void>()
+        : undefined
+    void executeSyncHook(hook, context, event, launch?.resolve)
       .then((late) => {
         const finalLate: HookResult = {
           ...applyForcedOutcome(late, hook),
@@ -1304,6 +1255,8 @@ async function executeHook(
         }
         recordHookResult(event, hook, finalLate, context, onLateHookResult)
       })
+      .finally(() => launch?.resolve())
+    if (launch) await launch.promise
     return {
       exitCode: 0,
       stdout: "",
@@ -1332,7 +1285,8 @@ export function postToolUseHookAffectsResult(hook: HookConfig, context: HookCont
 async function executeSyncHook(
   hook: HookConfig,
   context: HookContext,
-  event: HookEvent
+  event: HookEvent,
+  onCommandLaunch?: () => void
 ): Promise<HookResult> {
   const startedAt = Date.now()
   const diagnostic = getHookLoggingConfig().diagnostic
@@ -1362,22 +1316,14 @@ async function executeSyncHook(
       context.harnessNodeStatus = stage.nodeStatus ?? undefined
     }
   }
-  if (hookType !== "command") {
+  if (hookType === "prompt" || hookType === "http") {
     await refreshStage()
     dispatchSignal?.throwIfAborted()
     const releaseSideHook = synchronous && context.sessionId && event !== "SessionEnd"
       ? trackSideThreadHook(context.sessionId)
       : undefined
     try {
-      if (hookType === "decision") {
-        result = await executeDecisionHook(
-          hook,
-          context,
-          () => buildEvaluationPayload(event, hook.prompt, context, hook),
-          (signal) => collectHookContext(hook, context, event, signal),
-          getEffectiveTimeout(hook)
-        )
-      } else if (hookType === "prompt") {
+      if (hookType === "prompt") {
         if (diagnostic) {
           const policy = hook.prompt?.trim()
           if (policy) stdinPayload = buildPromptHookUserMessage(event, policy, context, hook)
@@ -1411,7 +1357,12 @@ async function executeSyncHook(
       if (commandWorkspaceKey && context.sessionId && event !== "SessionEnd") {
         releaseSideCommand = trackSideThreadHook(context.sessionId, commandWorkspaceKey)
       }
-      return executeCommandHook(hook, env, builtPayload, cwd)
+      return withHookBridge(event, context, env, getEffectiveTimeout(hook), signal, () => {
+        dispatchSignal?.throwIfAborted()
+        const result = executeCommandHook(hook, env, builtPayload, cwd)
+        onCommandLaunch?.()
+        return result
+      })
     }
     // Synchronous formatters and other command hooks may read/modify any file.
     // Coordinate their actual process lifetime with tool IO, without acquiring
@@ -1751,9 +1702,7 @@ async function dispatchMatchedHooks(
   onceKeys: SessionOnceKeys | undefined
 ): Promise<HookResult | null> {
   function markOnceHookIfNeeded(hook: HookConfig, hookContext: HookContext, result: HookResult): void {
-    if (hook.once === true && result.exitCode === 0 && result.evaluationStatus !== "skipped") {
-      onceKeys?.add(getOnceHookKey(hook, event, hookContext))
-    }
+    if (hook.once === true && result.exitCode === 0) onceKeys?.add(getOnceHookKey(hook, event, hookContext))
   }
 
   if (event === "PreToolUse" || event === "PreSkillUse" || event === "UserPromptSubmit") {
@@ -1771,7 +1720,7 @@ async function dispatchMatchedHooks(
         hook
       )
       console.log(
-        `[Hooks] ${event} hook (${hook.type ?? "command"}) "${hook.type === "decision" ? "decision" : (hook.command ?? hook.prompt ?? "").slice(0, 60)}" → exit=${result.exitCode}, blocked=${result.blocked}`
+        `[Hooks] ${event} hook (${hook.type ?? "command"}) "${(hook.command ?? hook.prompt ?? "").slice(0, 60)}" → exit=${result.exitCode}, blocked=${result.blocked}`
       )
       recordHookResult(event, hook, result, hookContext, onHookResult)
       markOnceHookIfNeeded(hook, hookContext, result)

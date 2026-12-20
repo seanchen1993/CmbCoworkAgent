@@ -11,7 +11,7 @@ interface Verdict {
 export interface DecisionObservation extends Verdict {
   timestamp: number
   policyId: string
-  mode: JevConfig["mode"]
+  mode: JevConfig["mode"] | "explicit"
   source: "local_rule" | "jev" | "fallback" | "skipped"
   enforced: boolean
   latencyMs: number
@@ -33,8 +33,9 @@ export function observeDecisions(listener: (event: DecisionObservation) => void)
 // Never log state, credentials, provider errors, tool arguments or assistant text.
 interface Context {
   policyId: string
-  mode: JevConfig["mode"]
+  mode: JevConfig["mode"] | "explicit"
   chars: number
+  questionCount?: number
   streamId?: string
   lane?: "text" | "reasoning" | "toolArgs"
 }
@@ -45,7 +46,7 @@ export function recordDecision(
   decision: Verdict,
   latencyMs = 0
 ): DecisionObservation {
-  const { policyId, mode, chars, streamId, lane } = context
+  const { policyId, mode, chars, questionCount, streamId, lane } = context
   const event: DecisionObservation = Object.freeze({
     timestamp: Date.now(),
     policyId,
@@ -54,7 +55,7 @@ export function recordDecision(
     ...decision,
     latencyMs,
     enforced: mode === "active" && !["allow", "review"].includes(decision.action),
-    inputSummary: JSON.stringify({ chars, streamId, lane }).slice(0, 160)
+    inputSummary: JSON.stringify({ chars, questionCount, streamId, lane }).slice(0, 160)
   })
   if (recent.length === 200) recent.shift()
   recent.push(event)
@@ -75,30 +76,25 @@ export async function runDecisionPolicy<Q extends Questions>(
   state: unknown,
   questions: Q,
   decide: (answers: Answers<Q>) => Verdict,
-  signal?: AbortSignal,
-  options: { timeoutMs?: number; fallbackAction?: "allow" | "abort" } = {}
+  signal?: AbortSignal
 ): Promise<DecisionObservation> {
   const context = { ...input, mode: config.mode }
-  const fallback = {
-    verdict: "unknown",
-    confidence: null,
-    action: options.fallbackAction ?? "allow"
-  }
+  const allow = { verdict: "unknown", confidence: null, action: "allow" as const }
   if (config.mode === "off" || !config.baseUrl || !config.apiKey) {
     return recordDecision(context, "skipped", {
-      ...fallback,
+      ...allow,
       reason: config.mode === "off" ? "off" : "unconfigured"
     })
   }
-  const result = await askJev(config, state, questions, { signal, timeoutMs: options.timeoutMs })
+  const result = await askJev(config, state, questions, { signal })
   if (signal?.aborted) {
-    return recordDecision(context, "skipped", { ...fallback, reason: "expired" }, result.latencyMs)
+    return recordDecision(context, "skipped", { ...allow, reason: "expired" }, result.latencyMs)
   }
   if (!result.ok) {
     return recordDecision(
       context,
       "fallback",
-      { ...fallback, reason: result.reason },
+      { ...allow, reason: result.reason },
       result.latencyMs
     )
   }

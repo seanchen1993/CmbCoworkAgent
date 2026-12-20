@@ -251,7 +251,8 @@ import {
 import { getMemoryStore, closeMemoryStore } from "../memory/store"
 import { createMemorySearchTool, createMemoryGetTool } from "../memory/tools"
 import { resolveWorkspaceMemoryDirs } from "../memory/paths"
-import { changeFingerprint, workspaceFile } from "../hooks/changed-files"
+import { workspaceFile } from "../hooks/changed-files"
+import { isJevConfigured } from "../decision/config"
 import { createDecisionCheckTool } from "./tools/decision-check-tool"
 import { createSchedulerTool } from "./tools/scheduler-tool"
 import { createSkillEvolutionTool } from "./tools/skill-evolution-tool"
@@ -5039,17 +5040,8 @@ async function runWorkerStopHooksWithRevision({
   isolatedHookContext?: Pick<HookContext, "workspaceHookCwd" | "forceSyncWorkspaceHooks">
 }): Promise<boolean> {
   let revisionCount = 0
-  let previousFingerprint: string | undefined
-  const root = isolatedHookContext?.workspaceHookCwd ?? workspacePath
   while (!abortSignal.aborted) {
     const stopContext = getStopContext()
-    if (
-      previousFingerprint &&
-      previousFingerprint === (await changeFingerprint(root, stopContext.changedFiles, abortSignal))
-    ) {
-      sendError("Stop 钩子要求修订后文件内容未变，已停止重复修订。")
-      return false
-    }
     const stopResult = await runHooksEnriched(
       getEnabledHooks(workspacePath),
       "Stop",
@@ -5078,7 +5070,6 @@ async function runWorkerStopHooksWithRevision({
       return false
     }
 
-    previousFingerprint = await changeFingerprint(root, stopContext.changedFiles, abortSignal)
     revisionCount += 1
     sendNotice(
       `Stop hook requested worker revision (${revisionCount}/${MAX_WORKER_STOP_HOOK_REVISIONS}): ${reason}`
@@ -5683,9 +5674,10 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // Host-side derivations (hooks, thread data, memory, registry, adoption) keep
   // using workspacePath; the validated isolation boundary owns the file root.
   const fileRoot = options.worktreeIsolation?.workspaceRoot ?? workspacePath
+  const realFileRoot = await fs.realpath(fileRoot).catch(() => fileRoot)
   const getChangedFiles = () => [...turnChangedFiles]
   const onFileMutation = (filePath: string, kind: AgentFileMutationKind) => {
-    const relativePath = workspaceFile(fileRoot, filePath)
+    const relativePath = workspaceFile(fileRoot, filePath) ?? workspaceFile(realFileRoot, filePath)
     if (relativePath) turnChangedFiles.add(relativePath)
     options.onFileMutation?.(filePath, kind)
   }
@@ -6586,7 +6578,8 @@ The workspace root is: ${fileRoot}`
     }
   }
 
-  const extraTools: RuntimeTool[] = [createDecisionCheckTool()]
+  const extraTools: RuntimeTool[] = []
+  if (isJevConfigured()) extraTools.push(createDecisionCheckTool())
   if (options.enableRequestUserInput) {
     extraTools.push(
       createRequestUserInputTool({

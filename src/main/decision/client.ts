@@ -1,4 +1,4 @@
-import type { JevConfig } from "./config"
+import { isJevConfigured, type JevConnection } from "./config"
 
 export type JevQuestion = { instructions: string } & (
   | { type: "noul"; criteria?: { true: string; false: string } }
@@ -87,14 +87,14 @@ function validAnswer(value: unknown, question: JevQuestion): boolean {
 }
 
 export async function askJev<Q extends Questions>(
-  config: JevConfig,
+  config: JevConnection,
   state: unknown,
   questions: Q,
   options: { timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<Result<Q>> {
   const start = Date.now()
   const fail = (reason: string) => ({ ok: false as const, reason, latencyMs: Date.now() - start })
-  if (config.mode === "off" || !config.baseUrl || !config.apiKey) return fail("disabled")
+  if (!isJevConfigured(config)) return fail("disabled")
   const controller = new AbortController()
   const signal = options.signal
     ? AbortSignal.any([options.signal, controller.signal])
