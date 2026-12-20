@@ -117,7 +117,11 @@ import {
   type WindowCloseBehavior
 } from "../shared/close-to-tray"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL, type StartupView } from "../shared/startup-view"
-import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
+import type {
+  AgentRuntimeSettings,
+  AgentToolStrategy,
+  JevDecisionMode
+} from "../shared/agent-runtime-limits"
 import {
   MODEL_RETRY_SETTINGS_GET_CHANNEL,
   MODEL_RETRY_SETTINGS_SET_CHANNEL,
@@ -403,6 +407,7 @@ const GIT_CHANGE_NOTICE_GET_CHANNEL = "app:get-git-change-notice-enabled"
 const GIT_CHANGE_NOTICE_SET_CHANNEL = "app:set-git-change-notice-enabled"
 const AGENT_RUNTIME_SETTINGS_GET_CHANNEL = "app:get-agent-runtime-settings"
 const AGENT_TOOL_STRATEGY_SET_CHANNEL = "app:set-agent-tool-strategy"
+const JEV_DECISION_MODE_SET_CHANNEL = "app:set-jev-decision-mode"
 const AGENT_RUNTIME_RECURSION_LIMIT_SET_CHANNEL = "app:set-agent-runtime-recursion-limit"
 const WORKFLOW_WORKTREE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-timeout"
 const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-remove-timeout"
@@ -484,6 +489,8 @@ const electronAPI = {
     ipcRenderer.invoke(MODEL_RETRY_SETTINGS_SET_CHANNEL, value),
   setAgentToolStrategy: (value: AgentToolStrategy): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(AGENT_TOOL_STRATEGY_SET_CHANNEL, value) as Promise<AgentRuntimeSettings>,
+  setJevDecisionMode: (value: JevDecisionMode): Promise<AgentRuntimeSettings> =>
+    ipcRenderer.invoke(JEV_DECISION_MODE_SET_CHANNEL, value) as Promise<AgentRuntimeSettings>,
   setAgentRuntimeRecursionLimit: (value: number): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(
       AGENT_RUNTIME_RECURSION_LIMIT_SET_CHANNEL,

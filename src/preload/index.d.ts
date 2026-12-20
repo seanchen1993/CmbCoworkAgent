@@ -320,7 +320,11 @@ import type {
   WindowCloseBehavior
 } from "../shared/close-to-tray"
 import type { StartupView } from "../shared/startup-view"
-import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
+import type {
+  AgentRuntimeSettings,
+  AgentToolStrategy,
+  JevDecisionMode
+} from "../shared/agent-runtime-limits"
 import type { ModelRetrySettings } from "../shared/model-retry-settings"
 
 interface ElectronAPI {
@@ -347,6 +351,7 @@ interface ElectronAPI {
   getModelRetrySettings: () => Promise<ModelRetrySettings>
   setModelRetrySettings: (value: ModelRetrySettings) => Promise<ModelRetrySettings>
   setAgentToolStrategy: (value: AgentToolStrategy) => Promise<AgentRuntimeSettings>
+  setJevDecisionMode: (value: JevDecisionMode) => Promise<AgentRuntimeSettings>
   setAgentRuntimeRecursionLimit: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeRemoveTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>

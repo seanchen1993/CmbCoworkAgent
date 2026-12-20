@@ -28,8 +28,11 @@ import {
   AGENT_GRAPH_RECURSION_LIMIT_MAX,
   AGENT_GRAPH_RECURSION_LIMIT_MIN,
   AGENT_TOOL_STRATEGY_DEFAULT,
+  JEV_DECISION_MODE_DEFAULT,
   isAgentToolStrategy,
+  isJevDecisionMode,
   type AgentToolStrategy,
+  type JevDecisionMode,
   isAgentGraphRecursionLimit,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
@@ -60,7 +63,9 @@ export function GeneralPanel({
   const [startupViewError, setStartupViewError] = useState<string | null>(null)
   const [recursionLimit, setRecursionLimit] = useState<number | null>(null)
   const [toolStrategy, setToolStrategy] = useState<AgentToolStrategy>(AGENT_TOOL_STRATEGY_DEFAULT)
+  const [jevDecisionMode, setJevDecisionMode] = useState<JevDecisionMode>(JEV_DECISION_MODE_DEFAULT)
   const [toolStrategySaving, setToolStrategySaving] = useState(false)
+  const [jevDecisionModeSaving, setJevDecisionModeSaving] = useState(false)
   const [recursionLimitDraft, setRecursionLimitDraft] = useState("")
   const [worktreeTimeoutMinutes, setWorktreeTimeoutMinutes] = useState<number | null>(null)
   const [worktreeTimeoutDraft, setWorktreeTimeoutDraft] = useState("")
@@ -146,6 +151,7 @@ export function GeneralPanel({
     try {
       const settings = await window.electron.getAgentRuntimeSettings()
       setToolStrategy(settings.toolStrategy ?? AGENT_TOOL_STRATEGY_DEFAULT)
+      setJevDecisionMode(settings.jevDecisionMode ?? JEV_DECISION_MODE_DEFAULT)
       setRecursionLimit(settings.recursionLimit)
       setRecursionLimitDraft(String(settings.recursionLimit))
       setWorktreeTimeoutMinutes(settings.workflowWorktreeTimeoutMinutes)
@@ -164,6 +170,32 @@ export function GeneralPanel({
   useEffect(() => {
     void loadRuntimeSettings()
   }, [loadRuntimeSettings])
+
+  const handleJevDecisionModeChange = useCallback(
+    async (value: string): Promise<void> => {
+      if (
+        !isJevDecisionMode(value) ||
+        value === jevDecisionMode ||
+        runtimeSettingsLoading ||
+        jevDecisionModeSaving
+      )
+        return
+      setJevDecisionModeSaving(true)
+      setRuntimeSettingsError(null)
+      try {
+        const settings = await window.electron.setJevDecisionMode(value)
+        // Keep the last saved selection until persistence succeeds.
+        setJevDecisionMode(settings.jevDecisionMode)
+        toast.success("异常检测模式已保存")
+      } catch (saveError) {
+        console.error("[GeneralPanel] Failed to save Jev decision mode:", saveError)
+        setRuntimeSettingsError("异常检测模式保存失败，原设置未改变，请重试。")
+      } finally {
+        setJevDecisionModeSaving(false)
+      }
+    },
+    [jevDecisionMode, runtimeSettingsLoading, jevDecisionModeSaving]
+  )
 
   const handleToolStrategyChange = useCallback(
     async (value: string): Promise<void> => {
@@ -509,6 +541,42 @@ export function GeneralPanel({
                 </SelectContent>
               </Select>
               {toolStrategySaving && <Loader2 className="size-4 shrink-0 animate-spin" />}
+            </div>
+          </div>
+          <div className="flex flex-col gap-4 border-b border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-center gap-3 sm:pr-8">
+              <SettingRowIcon icon={AlertCircle} />
+              <div className="text-sm font-medium text-foreground">异常检测模式</div>
+            </div>
+            <div className="flex w-full shrink-0 items-center gap-2 sm:w-[250px]">
+              <Select
+                value={jevDecisionMode}
+                disabled={
+                  runtimeSettingsLoading || jevDecisionModeSaving || recursionLimit === null
+                }
+                onValueChange={(value) => void handleJevDecisionModeChange(value)}
+              >
+                <SelectTrigger aria-label="异常检测模式" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="w-[320px] max-w-[calc(100vw-2rem)]" align="end">
+                  {[
+                    ["active", "自动干预（默认）", "检测到输出异常或提前停止时自动恢复。"],
+                    ["shadow", "仅观察记录", "记录检测结果，不干预任务运行。"],
+                    ["off", "关闭", "停用异常检测模型，仅保留基础本地保护。"]
+                  ].map(([value, label, detail]) => (
+                    <SelectItem
+                      key={value}
+                      value={value}
+                      itemText={label}
+                      className="flex-col items-start gap-1 py-2.5"
+                    >
+                      <span className="text-xs leading-5 text-muted-foreground">{detail}</span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {jevDecisionModeSaving && <Loader2 className="size-4 shrink-0 animate-spin" />}
             </div>
           </div>
           <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">

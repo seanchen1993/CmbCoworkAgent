@@ -5636,6 +5636,27 @@ export function resetFailedStreamAttempt(
   })
 }
 
+// The writer orders this reset after the failed chunks and before the retry.
+// A new serializer also drops argument fragments if a provider reuses the same id.
+export function resetDegenerateStream(
+  window: BrowserWindow,
+  channel: string,
+  threadId: string,
+  runToken: string,
+  stable: SerializedValuesMessageSnapshot | undefined,
+  inFlight: Set<string>
+): ReturnType<typeof createStreamDataSerializer> {
+  resetFailedStreamAttempt(
+    window,
+    channel,
+    threadId,
+    runToken,
+    replayCommittedStreamValues(stable),
+    inFlight
+  )
+  return createStreamDataSerializer({ projectMessageChunks: true })
+}
+
 interface StreamDisconnectRetryResult<T> {
   error: unknown
   retries: number
@@ -10169,7 +10190,7 @@ export function registerAgentHandlers(
           const consumeStreamWithSideEffects = async (
             source: AsyncIterable<unknown>
           ): Promise<void> => {
-            const serializeForRun = createStreamDataSerializer({ projectMessageChunks: true })
+            let serializeForRun = createStreamDataSerializer({ projectMessageChunks: true })
             const valuesAccumulator = createSerializedValuesMessageAccumulator()
             const commitPendingMessageSideEffects = async (): Promise<void> => {
               for (const payload of pendingMessageSideEffectPayloads.drain()) {
@@ -10187,6 +10208,18 @@ export function registerAgentHandlers(
                 const [mode, data] = chunk as unknown as [string, unknown]
 
                 if (isCoordinatorWorkerStreamChunk(mode, data, threadId)) {
+                  continue
+                }
+                if (mode === "custom" && asPlainRecord(data)?.type === "stream_health_reset") {
+                  pendingMessageSideEffectPayloads.clear()
+                  serializeForRun = resetDegenerateStream(
+                    window,
+                    channel,
+                    threadId,
+                    runToken,
+                    latestStableStreamValues,
+                    inFlightStreamMessageIds
+                  )
                   continue
                 }
                 const frame = serializeForRun(mode, data)
@@ -12633,7 +12666,7 @@ export function registerAgentHandlers(
           const pendingResumeMessagePayloads = createStreamMessageSideEffectBuffer()
 
           const consumeResumeStream = async (source: AsyncIterable<unknown>): Promise<void> => {
-            const serializeForRun = createStreamDataSerializer({ projectMessageChunks: true })
+            let serializeForRun = createStreamDataSerializer({ projectMessageChunks: true })
             const valuesAccumulator = createSerializedValuesMessageAccumulator()
             const commitPendingResumeMessageSideEffects = async (): Promise<void> => {
               for (const payload of pendingResumeMessagePayloads.drain()) {
@@ -12647,6 +12680,18 @@ export function registerAgentHandlers(
                 throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
                 const [mode, data] = chunk as unknown as [string, unknown]
                 if (isCoordinatorWorkerStreamChunk(mode, data, threadId)) {
+                  continue
+                }
+                if (mode === "custom" && asPlainRecord(data)?.type === "stream_health_reset") {
+                  pendingResumeMessagePayloads.clear()
+                  serializeForRun = resetDegenerateStream(
+                    window,
+                    channel,
+                    threadId,
+                    runToken,
+                    latestStableResumeValues,
+                    resumeInFlightMessageIds
+                  )
                   continue
                 }
                 const frame = serializeForRun(mode, data)
@@ -13807,7 +13852,7 @@ export function registerAgentHandlers(
           const pendingIntMessagePayloads = createStreamMessageSideEffectBuffer()
 
           const consumeInterruptStream = async (source: AsyncIterable<unknown>): Promise<void> => {
-            const serializeForRun = createStreamDataSerializer({ projectMessageChunks: true })
+            let serializeForRun = createStreamDataSerializer({ projectMessageChunks: true })
             const valuesAccumulator = createSerializedValuesMessageAccumulator()
             const commitPendingInterruptMessageSideEffects = async (): Promise<void> => {
               for (const payload of pendingIntMessagePayloads.drain()) {
@@ -13821,6 +13866,18 @@ export function registerAgentHandlers(
                 throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
                 const [mode, data] = chunk as unknown as [string, unknown]
                 if (isCoordinatorWorkerStreamChunk(mode, data, threadId)) {
+                  continue
+                }
+                if (mode === "custom" && asPlainRecord(data)?.type === "stream_health_reset") {
+                  pendingIntMessagePayloads.clear()
+                  serializeForRun = resetDegenerateStream(
+                    window,
+                    channel,
+                    threadId,
+                    runToken,
+                    latestStableInterruptValues,
+                    intInFlightMessageIds
+                  )
                   continue
                 }
                 const frame = serializeForRun(mode, data)

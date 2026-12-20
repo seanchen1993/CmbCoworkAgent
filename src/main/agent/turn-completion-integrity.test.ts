@@ -1,5 +1,5 @@
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
-import { beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   isVisibleTranscriptMessage,
   isWorkflowPlumbingTranscriptContent
@@ -664,5 +664,109 @@ describe("gate state lifecycle", () => {
 
     clearTurnCompletionGateState(THREAD, RUN)
     expect(readTurnCompletionGateReport(THREAD, RUN)).toBeNull()
+  })
+})
+
+describe("semantic turn completion", () => {
+  beforeEach(() => {
+    vi.stubEnv("CMB_JEV_BASE_URL", "https://jev.test")
+    vi.stubEnv("CMB_JEV_API_KEY", "mock")
+    vi.stubEnv("CMB_JEV_MODE", "active")
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  const promise = "接下来我将检查测试目录："
+  const reply = (text: string) => ({
+    messages: toolResultThen(aiMessage(text, { finish_reason: "stop" }))
+  })
+  function review(choice = "premature_stop", confidence = 0.85, noul = 0.7) {
+    const send = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        answers: {
+          stop_intent: { choice, confidence },
+          unfulfilled_action_promise: { noul }
+        }
+      })
+    )
+    vi.stubGlobal("fetch", send)
+    return send
+  }
+
+  it("asks both questions once and waits for a tool call before intervening again", async () => {
+    const send = review()
+    const onRecovery = vi.fn()
+    const result = await runGate(reply(promise), { onRecovery, todoGateEnabled: false })
+    expect(jumpedToModel(result)).toBe(true)
+    expect(injectedHumanText(result)).toContain("禁止重复执行")
+    expect(isVisibleTranscriptMessage("user", injectedHumanText(result))).toBe(false)
+    expect(onRecovery).toHaveBeenCalledOnce()
+    const body = JSON.parse(String(send.mock.calls[0][1]?.body))
+    expect(body.state).toMatchObject({ request: "看一下这个文件", reply: promise })
+    expect(body.state.tools).toMatchObject([{ name: "read_file" }])
+    expect(body.questions).toMatchObject({
+      stop_intent: { type: "choice" },
+      unfulfilled_action_promise: { type: "noul" }
+    })
+    expect(await runGate(reply(promise))).toBeUndefined()
+    expect(send).toHaveBeenCalledOnce()
+    expect(jumpedToModel(await runGate(reply(promise)))).toBe(true)
+    await runGate({ messages: toolResultThen(aiMessage("")).slice(0, 2) })
+    expect(jumpedToModel(await runGate(reply(promise)))).toBe(true)
+    expect(send).toHaveBeenCalledTimes(3)
+  })
+
+  it("limits semantic recoveries to two across tool calls until the turn settles", async () => {
+    const send = review()
+    const onRecovery = vi.fn()
+    const toolCall = { messages: toolResultThen(aiMessage("")).slice(0, 2) }
+    for (const attempt of [1, 2]) {
+      expect(jumpedToModel(await runGate(reply(promise), { onRecovery }))).toBe(true)
+      expect(onRecovery.mock.calls.at(-1)?.[0]).toMatchObject({ attempt, maxAttempts: 2 })
+      expect(await runGate(toolCall)).toBeUndefined()
+    }
+    expect(await runGate(reply(promise), { onRecovery })).toBeUndefined()
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(onRecovery).toHaveBeenCalledTimes(2)
+
+    expect(jumpedToModel(await runGate(reply(promise), { onRecovery }))).toBe(true)
+    expect(onRecovery.mock.calls.at(-1)?.[0]).toMatchObject({ attempt: 1 })
+  })
+
+  it.each([
+    ["completed", "测试目录有两个文件。", 1, 1],
+    ["waiting_user", "请确认是否授权。", 1, 1],
+    ["blocked", "没有访问权限，无法继续。", 1, 1],
+    ["premature_stop", promise, 0.84, 1],
+    ["premature_stop", promise, 1, 0.69]
+  ] as const)("allows %s for %s", async (choice, text, confidence, noul) => {
+    const send = review(choice, confidence, noul)
+    expect(await runGate(reply(text))).toBeUndefined()
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("skips disabled checks and observes without intervening in shadow mode", async () => {
+    const send = review()
+    vi.stubEnv("CMB_JEV_MODE", "off")
+    expect(await runGate(reply(promise))).toBeUndefined()
+    expect(send).not.toHaveBeenCalled()
+    vi.stubEnv("CMB_JEV_MODE", "shadow")
+    expect(await runGate(reply(promise))).toBeUndefined()
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("allows a final reply on timeout", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, { signal }: RequestInit) =>
+        new Promise((_, reject) => signal?.addEventListener("abort", reject))
+    )
+    const pending = runGate(reply(promise))
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(await pending).toBeUndefined()
   })
 })

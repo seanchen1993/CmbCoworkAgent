@@ -53,8 +53,11 @@ import { readdir, rm, mkdir, readFile, writeFile } from "fs/promises"
 import {
   isAgentGraphRecursionLimit,
   isAgentToolStrategy,
+  isJevDecisionMode,
   normalizeAgentToolStrategy,
+  normalizeJevDecisionMode,
   type AgentToolStrategy,
+  type JevDecisionMode,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
   normalizeAgentGraphRecursionLimit,
@@ -2202,6 +2205,7 @@ export function setStartupView(view: unknown): StartupView {
 const AGENT_GRAPH_RECURSION_LIMIT_KEY = "agentGraphRecursionLimit"
 
 const AGENT_TOOL_STRATEGY_KEY = "agentToolStrategy"
+const JEV_DECISION_MODE_KEY = "jevDecisionMode"
 
 /** Hand-editable in the existing application-data settings.json; read for each Bot run. */
 export function getStoredBotContextBudget(): number {
@@ -2215,6 +2219,21 @@ export function getStoredBotContextBudget(): number {
     console.warn("[Storage] Failed to read Bot context budget from settings.json; using 500000.")
     return normalizeBotContextBudget(undefined)
   }
+}
+
+export function getStoredJevDecisionMode(): JevDecisionMode {
+  try {
+    return normalizeJevDecisionMode(getSettingsStore().get(JEV_DECISION_MODE_KEY))
+  } catch (error) {
+    console.warn("[Storage] Failed to load Jev decision mode; using active:", error)
+    return normalizeJevDecisionMode(undefined)
+  }
+}
+
+export function setStoredJevDecisionMode(value: unknown): JevDecisionMode {
+  if (!isJevDecisionMode(value)) throw new Error("Invalid Jev decision mode")
+  getSettingsStore().set(JEV_DECISION_MODE_KEY, value)
+  return value
 }
 
 export function getStoredAgentToolStrategy(): AgentToolStrategy {

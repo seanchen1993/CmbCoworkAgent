@@ -64,6 +64,7 @@ import {
 } from "deepagents"
 import { withModelResponseDiagnostics } from "./model-response-diagnostics"
 import { contextWindowFromError } from "./context-compaction-recovery"
+import { createStreamHealthGuard, createStreamHealthRetryMiddleware } from "./stream-health-guard"
 import { withModelStreamCancellation } from "./model-stream-cancellation"
 import { buildPersonalIdentityPrompt, isPersonalMemoryEnabled } from "./personal-context"
 import {
@@ -3256,7 +3257,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     // Same malformed tool-call recovery as the main agent — task subagents call
     // the same OpenAI-compatible endpoint and can be handed truncated JSON too.
     createMalformedToolCallRecoveryMiddleware(),
-    createPatchToolCallsMiddleware()
+    createPatchToolCallsMiddleware(),
+    createStreamHealthRetryMiddleware(params.retryHooks, true)
   ]
 
   // Manual general-purpose subagent so AGENTS.md can be injected into its
@@ -3583,7 +3585,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       ...(mainAllowedToolNames !== undefined
         ? [createRuntimeToolAllowlistMiddleware(mainAllowedToolNames)]
         : []),
-      ...(sideConversationMiddleware ? [sideConversationMiddleware] : [])
+      ...(sideConversationMiddleware ? [sideConversationMiddleware] : []),
+      createStreamHealthRetryMiddleware(params.retryHooks)
     ],
     ...(responseFormat != null && { responseFormat }),
     contextSchema,
@@ -5193,7 +5196,8 @@ export function getModelInstance(
       fetch: withModelResponseDiagnostics(
         withModelStreamCancellation(modelFetch),
         { model: resolvedModel, purpose },
-        (diagnostic) => console.log("[Runtime][ModelResponse]", JSON.stringify(diagnostic))
+        (diagnostic) => console.log("[Runtime][ModelResponse]", JSON.stringify(diagnostic)),
+        purpose === "agent" ? createStreamHealthGuard : undefined
       )
     })
   }
@@ -7979,6 +7983,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     botResultReview: options.botCommunication === true && options.botResultReview === true,
     botResultReport: options.botCommunication === true && options.botResultReport === true,
     botSkillDispatch: options.botCommunication === true && options.botSkillDispatch === true && !options.botResultReport,
+    retryHooks,
     onTurnCompletionRecovery: options.onTurnCompletionRecovery,
     checkFinalDelivery: options.checkFinalDelivery,
     openingReplyReminder: options.openingReplyReminder,

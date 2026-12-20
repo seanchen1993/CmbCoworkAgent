@@ -15,6 +15,7 @@ import {
   emitErrorDetail,
   persistAndForwardPhysicalRunStreamChunk,
   resetFailedStreamAttempt,
+  resetDegenerateStream,
   retryStreamAfterDisconnect
 } from "./agent"
 import {
@@ -215,7 +216,7 @@ it("rolls back provisional rows and partially persisted values before replaying 
       db.getDb().run("DROP TRIGGER block_draft_rollback")
     }
 
-    resetFailedStreamAttempt(window, channel, threadId, runToken, replay.messages, inFlight)
+    resetDegenerateStream(window, channel, threadId, runToken, stable, inFlight)
     expect(db.getThreadMessages(threadId)).toEqual(stableRows)
     expect(db.getThreadMessageCount(threadId)).toBe(stableRows.length)
     expect(sent.at(-1)).toMatchObject({

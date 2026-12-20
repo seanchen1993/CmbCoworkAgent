@@ -18,11 +18,18 @@ export interface ModelResponseDiagnostic {
   uninspectedEvents: number
 }
 
+interface StreamGuard {
+  signal: AbortSignal
+  delta: (value: Record<string, unknown>) => void
+  close: () => void
+}
+
 /** Report protocol structure only, without prompts, tool arguments or response text. */
 export function withModelResponseDiagnostics(
   fetchImpl: typeof fetch,
   context: { model: string; purpose: string },
-  report: (diagnostic: ModelResponseDiagnostic) => void
+  report: (diagnostic: ModelResponseDiagnostic) => void,
+  createGuard?: (signal?: AbortSignal | null) => StreamGuard | undefined
 ): typeof fetch {
   return async (input, init) => {
     let request: { stream?: boolean; messages?: Array<{ role?: string }> }
@@ -32,7 +39,10 @@ export function withModelResponseDiagnostics(
       return fetchImpl(input, init)
     }
     if (!request?.stream) return fetchImpl(input, init)
-    const response = await fetchImpl(input, init)
+    const guard = createGuard?.(
+      init?.signal ?? (input instanceof Request ? input.signal : undefined)
+    )
+    const response = await fetchImpl(input, guard ? { ...init, signal: guard.signal } : init)
     if (!response.ok) return response
     const diagnostic: ModelResponseDiagnostic = {
       ...context,
@@ -72,12 +82,17 @@ export function withModelResponseDiagnostics(
       if (oversized) diagnostic.uninspectedEvents += 1
       else if (event) {
         diagnostic.dataEvents += 1
-        if (event.trim() === "[DONE]") diagnostic.doneEvents += 1
-        else {
+        if (event.trim() === "[DONE]") {
+          diagnostic.doneEvents += 1
+          guard?.close()
+        } else {
           try {
             const parsed = JSON.parse(event)
             const choice = parsed?.choices?.[0]
-            if (choice?.delta) diagnostic.deltaEvents += 1
+            if (choice?.delta) {
+              diagnostic.deltaEvents += 1
+              guard?.delta(choice.delta)
+            }
             if (choice?.message) diagnostic.messageEvents += 1
             if (parsed?.error) diagnostic.errorEvents += 1
           } catch {
@@ -123,22 +138,25 @@ export function withModelResponseDiagnostics(
         else oversized = true
       }
     }
-    const body = response.body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          diagnostic.bytes += chunk.byteLength
-          consume(decoder.decode(chunk, { stream: true }))
-          controller.enqueue(chunk)
-        },
-        flush() {
-          consume(decoder.decode())
-          if (line) consumeLine()
-          if (event || oversized) finishEvent()
-          safeReport()
-        }
-      })
-    )
-    return new Response(body, {
+    const transform = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        diagnostic.bytes += chunk.byteLength
+        consume(decoder.decode(chunk, { stream: true }))
+        guard?.signal.throwIfAborted()
+        controller.enqueue(chunk)
+      },
+      flush() {
+        consume(decoder.decode())
+        if (line) consumeLine()
+        if (event || oversized) finishEvent()
+        guard?.signal.throwIfAborted()
+        safeReport()
+      }
+    })
+    // Both cancellation and read errors expire any pending review. pipeTo propagates
+    // the original error to the SDK via the transform's readable side.
+    void response.body.pipeTo(transform.writable).then(guard?.close, () => guard?.close())
+    return new Response(transform.readable, {
       status: response.status,
       statusText: response.statusText,
       headers: response.headers
