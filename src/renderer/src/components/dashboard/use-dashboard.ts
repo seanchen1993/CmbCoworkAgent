@@ -643,6 +643,7 @@ export interface DashboardProjectModeProject {
   elapsedMs?: number | null
   lastExecutedAt?: string | null
   projectId: string
+  projectCode?: string
   name: string
   description?: string
   systemName?: string

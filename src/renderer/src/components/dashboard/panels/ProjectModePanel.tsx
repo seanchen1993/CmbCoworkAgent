@@ -1534,6 +1534,14 @@ function ProjectRow({
                 >
                   {project.name}
                 </span>
+                {project.projectCode && (
+                  <span
+                    className="max-w-[45%] shrink-0 select-text truncate rounded border border-border/60 bg-muted/50 px-1.5 font-mono text-[10px] text-muted-foreground"
+                    title={project.projectCode}
+                  >
+                    {project.projectCode}
+                  </span>
+                )}
               </div>
               {attention && (
                 <div
@@ -2053,7 +2061,7 @@ function SortableTh({
 }
 
 /**
- * 项目列表：进行中 / 已归档双 tab + 项目名搜索 + 后端分页。
+ * 项目列表：进行中 / 已归档双 tab + 项目名称、编号及系统名搜索 + 后端分页。
  * 默认随项目模式总览返回「进行中」第一页，已归档 tab 首次切换时懒加载。
  */
 function ProjectListSection({
@@ -2362,7 +2370,7 @@ function ProjectListSection({
           <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>
             匹配的项目数量过多，已超过单次统计上限。列表排序与「对话数 /
-            原始生成行数」等指标仅基于上限内的项目，可能不完整。请用上方的项目名称、创建人、部门或插件筛选缩小范围后再查看。
+            原始生成行数」等指标仅基于上限内的项目，可能不完整。请用上方的项目名称、编号、创建人、部门或插件筛选缩小范围后再查看。
           </span>
         </div>
       )}
@@ -2441,7 +2449,7 @@ function ProjectListSection({
           <ProjectListSearchInput
             value={query}
             onChange={changeQuery}
-            placeholder="搜索项目名称"
+            placeholder="搜索项目名称、编号或系统名"
             className="w-[220px] shrink-0"
           />
           <ProjectListSearchInput

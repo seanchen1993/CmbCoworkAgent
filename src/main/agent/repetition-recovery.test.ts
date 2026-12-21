@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
+import { FakeListChatModel } from "@langchain/core/utils/testing"
 import { AsyncLocalStorageProviderSingleton as langchain } from "@langchain/core/singletons"
 import type { StructuredToolInterface } from "@langchain/core/tools"
 import { ChatOpenAI } from "@langchain/openai"
@@ -11,6 +12,7 @@ import { MemorySaver } from "@langchain/langgraph"
 import { createAgent, todoListMiddleware, tool as defineTool } from "langchain"
 import { z } from "zod"
 import * as db from "../db"
+import * as storage from "../storage"
 import {
   clearCurrentRunMessageQueue,
   peekCurrentRunMessageQueue,
@@ -31,6 +33,9 @@ import { configureRepetitionGuard } from "../../shared/agent-runtime-limits"
 import { areAgentLoopGuardsEnabled, RepeatedToolResults } from "./action-stationarity"
 import { RepetitionDetector } from "./repetition-detector"
 import { LocalSandbox } from "./local-sandbox"
+import { compactIdleThread } from "./manual-compaction"
+import { SqlJsSaver } from "../checkpointer/sqljs-saver"
+import type { ContextCompactionLifecycleCallback } from "../../shared/context-compaction-events"
 import type { TurnFileObserver } from "../services/turn-file-schema"
 import { createDesignCapabilityTools } from "./tools/design-capability-tools"
 import { createToolSearchTools } from "./tools/tool-search-tool"
@@ -162,6 +167,12 @@ interface ReplayOptions {
   onChildDiscard?: (owner: string, row: string) => void
   trusted?: boolean
   backend?: LocalSandbox
+  checkpointer?: SqlJsSaver
+  autoSummary?: {
+    model: FakeListChatModel
+    historyPathPrefix: string
+    onContextCompaction: ContextCompactionLifecycleCallback
+  }
   turnReminders?: boolean
   tools?: StructuredToolInterface[]
   disconnectAt?: number
@@ -197,6 +208,8 @@ async function replay(
     onChildDiscard,
     trusted = true,
     backend,
+    checkpointer,
+    autoSummary,
     turnReminders,
     tools = [],
     disconnectAt,
@@ -283,7 +296,14 @@ async function replay(
         model,
         backend,
         tools: taskTool ? [...tools, taskTool] : tools,
-        checkpointer: new MemorySaver(),
+        checkpointer: checkpointer ?? new MemorySaver(),
+        ...(autoSummary && {
+          summarizationModel: autoSummary.model,
+          summarizationTrigger: { type: "messages", value: 3 },
+          summarizationKeep: { type: "messages", value: 1 },
+          summarizationHistoryPathPrefix: autoSummary.historyPathPrefix,
+          onContextCompaction: autoSummary.onContextCompaction
+        }),
         mainSubagentsEnabled: !!multi,
         ...(turnReminders && { outputStyle: "concise", toolStrategy: "shell-first" }),
         repetitionRun: enabled ? run : undefined
@@ -1254,6 +1274,88 @@ describe("Workflow repetition recovery", () => {
 })
 
 describe("desktop Chat Completions and the real model middleware", () => {
+  async function compactionFixture() {
+    const root = await mkdtemp(join(tmpdir(), "repetition-compaction-"))
+    const historyPathPrefix = join(root, "conversation_history")
+    const backend = new LocalSandbox({ rootDir: root, internalArtifactRoots: [historyPathPrefix] })
+    const checkpointer = new SqlJsSaver(join(root, "replay.sqlite"))
+    const model = new FakeListChatModel({ responses: ["FIRST_HANDOFF", "SECOND_HANDOFF"] })
+    const compact = () =>
+      compactIdleThread(checkpointer, "replay", "", AbortSignal.timeout(8000), async () => ({
+        model, backend, historyPathPrefix
+      }))
+    onTestFinished(async () => {
+      await checkpointer.close()
+      await db.closeDatabase()
+      await rm(root, { recursive: true, force: true })
+    })
+    vi.spyOn(storage, "getDbPath").mockReturnValue(join(root, "threads.sqlite"))
+    vi.spyOn(storage, "getMemorySessionOptInMigrationState").mockReturnValue({
+      migrated: true, legacyMemoryEnabled: false, legacyDreamEnabled: false
+    })
+    await db.initializeDatabase()
+    await replay([unique(event({ content: "prior answer" }) + end(), 1)], {
+      backend, checkpointer, prompt: "prior question"
+    })
+    return { backend, checkpointer, model, historyPathPrefix, compact }
+  }
+
+  it.each(["manual", "automatic"])(
+    "reuses the %s summary on resend and archives only the accepted reply",
+    async mode => {
+      const { backend, checkpointer, model, historyPathPrefix, compact } = await compactionFixture()
+      const phases: string[] = []
+      if (mode === "manual") expect(await compact()).toBe("completed")
+      const result = await replay([textLoop, unique(done, 2)], {
+        backend, checkpointer, prompt: "follow up",
+        autoSummary: {
+          model, historyPathPrefix,
+          onContextCompaction: ({ phase }) => phases.push(phase)
+        }
+      })
+      expect(phases).toEqual(mode === "manual" ? [] : ["started", "completed"])
+      expect(result.turn.total).toBe(1)
+      expect(result.requests).toHaveLength(2)
+      expect(result.requests[1]).toEqual(result.requests[0])
+      const input = JSON.stringify(result.requests[1].messages)
+      expect(input).toContain("FIRST_HANDOFF")
+      expect(input).toContain("follow up")
+      expect(input).not.toContain("prior answer")
+      expect(result.messages.map(m => m.content)).toEqual([
+        "prior question", "prior answer", "follow up", "done"
+      ])
+      expect(await compact()).toBe("completed")
+      const latest = await checkpointer.getTuple({
+        configurable: { thread_id: "replay", checkpoint_ns: "" }
+      })
+      const summary = latest!.checkpoint.channel_values._summarizationEvent as {
+        filePath: string
+        cutoffIndex: number
+      }
+      expect(summary.cutoffIndex).toBe(4)
+      const history = await readFile(summary.filePath, "utf8")
+      expect(history).toContain("prior answer")
+      expect(history).toContain("done")
+      expect(history).not.toContain("Go. Emit. Now.")
+    }
+  )
+
+  it("allows /compact after repetition recovery stops without replaying rejected tools", async () => {
+    const { backend, checkpointer, compact } = await compactionFixture()
+    const turn = desktopTurn()
+    await expect(replay([textLoop, textLoop, batch(5)], {
+      backend, checkpointer, turn, prompt: "failed step"
+    })).rejects.toThrow("模型重复生成")
+    expect(turn.total).toBe(2)
+    expect(await compact()).toBe("completed")
+    const result = await replay([unique(done, 3)], { backend, checkpointer, prompt: "continue" })
+    expect(result.requests).toHaveLength(1)
+    expect(JSON.stringify(result.requests[0].messages)).toContain("FIRST_HANDOFF")
+    expect(result.messages.map(m => m.content)).toEqual([
+      "prior question", "prior answer", "failed step", "continue", "done"
+    ])
+  })
+
   it.each([
     ["padding", "A".repeat(6016)],
     ["two versions", "状态已更新，开始下一步。".repeat(500)],

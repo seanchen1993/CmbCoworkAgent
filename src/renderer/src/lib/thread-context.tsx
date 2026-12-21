@@ -57,6 +57,7 @@ import type { MentionedWorkspaceFile } from "@/features/mentions/atFileAttachmen
 import {
   CONTEXT_COMPACTION_EVENT_TYPE,
   parseContextCompactionLifecycleEvent,
+  type ManualCompactionResult,
   type ContextCompactionLifecycleEvent
 } from "../../../shared/context-compaction-events"
 import { resolveHydratedThreadModel } from "../../../shared/thread-model-selection"
@@ -1021,6 +1022,7 @@ interface StreamData {
 type DraftFilesUpdate<T> = T[] | ((previous: T[]) => T[])
 
 export interface ThreadActions {
+  compactContext: (instructions: string, botWorkId?: string) => Promise<ManualCompactionResult>
   appendMessage: (message: Message) => void
   syncDurableTranscript: (requiredMessageIds?: string[], canApply?: () => boolean) => Promise<boolean>
   removeLocalMessage: (messageId: string) => void
@@ -3295,7 +3297,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
 
   const clearRunningContextCompactionForStoppedStream = useCallback(
     (threadId: string) => {
-      if (threadStatesRef.current[threadId]?.contextCompaction?.phase !== "started") return
+      const current = threadStatesRef.current[threadId]?.contextCompaction
+      // A late idle snapshot from the previous stream does not own a standalone /compact.
+      if (current?.phase !== "started" || current.manualThreadId) return
       updateThreadState(threadId, () => ({ contextCompaction: null }))
     },
     [updateThreadState]
@@ -4562,6 +4566,41 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     [notifyStreamSubscribers, updateThreadState]
   )
 
+  const showCompaction = useCallback((threadId: string, compaction: ContextCompactionLifecycleEvent) => {
+    if (compaction.phase !== "started" &&
+        threadStatesRef.current[threadId]?.contextCompaction?.id !== compaction.id && compaction.manualThreadId) return
+    const existingTimer = contextCompactionDismissTimersRef.current[threadId]
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer)
+      delete contextCompactionDismissTimersRef.current[threadId]
+    }
+
+    updateThreadState(threadId, (prev) => {
+      const current = prev.contextCompaction
+      if (
+        compaction.phase !== "started" &&
+        current?.phase === "started" &&
+        current.id !== compaction.id
+      ) {
+        return {}
+      }
+      return { contextCompaction: compaction }
+    })
+
+    if (compaction.phase !== "started") {
+      const dismissMs =
+        compaction.phase === "completed"
+          ? CONTEXT_COMPACTION_COMPLETE_DISMISS_MS
+          : CONTEXT_COMPACTION_FAILED_DISMISS_MS
+      contextCompactionDismissTimersRef.current[threadId] = window.setTimeout(() => {
+        delete contextCompactionDismissTimersRef.current[threadId]
+        updateThreadState(threadId, (prev) =>
+          prev.contextCompaction?.id === compaction.id ? { contextCompaction: null } : {}
+        )
+      }, dismissMs)
+    }
+  }, [updateThreadState])
+
   // Handle custom events from ThreadStreamHolder (interrupts, workspace updates, etc.)
   const handleCustomEvent = useCallback(
     (threadId: string, data: CustomEventData) => {
@@ -5005,36 +5044,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           const compaction = parseContextCompactionLifecycleEvent(data.compaction)
           if (!compaction) break
 
-          const existingTimer = contextCompactionDismissTimersRef.current[threadId]
-          if (existingTimer !== undefined) {
-            window.clearTimeout(existingTimer)
-            delete contextCompactionDismissTimersRef.current[threadId]
-          }
-
-          updateThreadState(threadId, (prev) => {
-            const current = prev.contextCompaction
-            if (
-              compaction.phase !== "started" &&
-              current?.phase === "started" &&
-              current.id !== compaction.id
-            ) {
-              return {}
-            }
-            return { contextCompaction: compaction }
-          })
-
-          if (compaction.phase !== "started") {
-            const dismissMs =
-              compaction.phase === "completed"
-                ? CONTEXT_COMPACTION_COMPLETE_DISMISS_MS
-                : CONTEXT_COMPACTION_FAILED_DISMISS_MS
-            contextCompactionDismissTimersRef.current[threadId] = window.setTimeout(() => {
-              delete contextCompactionDismissTimersRef.current[threadId]
-              updateThreadState(threadId, (prev) =>
-                prev.contextCompaction?.id === compaction.id ? { contextCompaction: null } : {}
-              )
-            }, dismissMs)
-          }
+          showCompaction(threadId, compaction)
           break
         }
         case "error_detail":
@@ -5449,6 +5459,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       recordCompactTurnOutcome,
       refreshGoalUi,
       scheduleCoordinatorNotificationTurn,
+      showCompaction,
       updateThreadState
     ]
   )
@@ -5460,6 +5471,29 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       }
 
       const actions: ThreadActions = {
+        compactContext: async (instructions, botWorkId) => {
+          const state = threadStatesRef.current[threadId]
+          if (!state || state.contextCompaction?.phase === "started") return "cancelled"
+          const run = { id: crypto.randomUUID(), manualThreadId: threadId, startedAt: Date.now() }
+          showCompaction(threadId, { ...run, phase: "started" })
+          try {
+            const result = await window.api.threads.compact({
+              threadId, requestId: run.id, modelId: botWorkId ? "" : state.currentModel, botWorkId, instructions
+            })
+            if (threadStatesRef.current[threadId]?.contextCompaction?.id !== run.id) return "cancelled"
+            if (result === "completed") {
+              // The last provider usage describes the raw input before compression.
+              updateThreadState(threadId, () => ({ tokenUsage: null }))
+              showCompaction(threadId, { ...run, phase: "completed", finishedAt: Date.now() })
+            } else {
+              updateThreadState(threadId, () => ({ contextCompaction: null }))
+            }
+            return result
+          } catch (error) {
+            showCompaction(threadId, { ...run, phase: "failed", finishedAt: Date.now() })
+            throw error
+          }
+        },
         syncDurableTranscript: async (requiredMessageIds: string[] = [], canApply?: () => boolean) => {
           if (canApply && !canApply()) return false
           const seq = durableTranscriptSyncGateRef.current.begin(threadId)
@@ -6539,6 +6573,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       recordCompactTurnOutcome,
       rememberDurableMessageIds,
       refreshGoalUi,
+      showCompaction,
       updateThreadState
     ]
   )

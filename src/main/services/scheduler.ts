@@ -38,6 +38,7 @@ import { executeImInboxScheduledTask } from "./im/inbox-scheduler"
 import { createStreamDataSerializer } from "../ipc/stream-data-serialization"
 import { ScheduledTranscript } from "./scheduled-transcript"
 import { getAgentGraphRecursionLimit } from "../../shared/agent-runtime-limits"
+import { IDLE_ULTRA_MODEL_ID } from "../../shared/model-catalog"
 import { clearTrustedToolFilePreviewSourcesForThread } from "./trusted-tool-file-preview"
 
 const TICK_INTERVAL_MS = 60_000
@@ -297,14 +298,19 @@ async function executeTask(taskId: string): Promise<void> {
 
     broadcastToChannel(channel, { type: "started" })
 
-    const globalRoutingMode = getGlobalRoutingMode()
+    // An explicit Ultra schedule must run on Ultra. Pinned routing checks the
+    // service window at execution time, including for reminders and Run Now.
+    const scheduledUltra = task.modelId === `builtin:${IDLE_ULTRA_MODEL_ID}`
     routingResult = await resolveModel({
       taskSource: schedulerSource,
       message: task.prompt,
       threadId,
       requestedModelId: task.modelId || undefined,
-      routingMode: globalRoutingMode
-    }).catch(() => null)
+      routingMode: scheduledUltra ? "pinned" : getGlobalRoutingMode()
+    }).catch((error) => {
+      if (scheduledUltra) throw error
+      return null
+    })
     const effectiveModelId = routingResult?.resolvedModelId ?? task.modelId ?? undefined
 
     // Persist routing decision for thread continuity

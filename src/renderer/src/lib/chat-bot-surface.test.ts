@@ -1,5 +1,6 @@
 import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
 import { appendBtwReferences } from "../../../shared/btw-references"
+import { parseCompactCommand } from "../../../shared/context-compaction-events"
 import { attachmentSourceBudgetError } from "../../../shared/file-attachment"
 import { botSubmissionParts, clearBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { readFileSync } from "node:fs"
@@ -66,20 +67,21 @@ const forkStore = (
 ).initializer
 
 describe("editing a guided workbench draft before it returns to the queue", () => {
-  it.each(["/goal clear", "updated"])("checks the edit before releasing the handoff (%s)", async text => {
+  it.each(["/goal clear", "/compact 保留待办", "updated"])("checks the edit before releasing the handoff (%s)", async text => {
     const message = { id: "draft", text: "original", handoffRequestedAt: new Date(), updated_at: new Date() }
-    const updateQueuedMessage = vi.fn(), toast = { message: vi.fn() }
+    const updateQueuedMessage = vi.fn(), toast = { message: vi.fn(), error: vi.fn() }
     const reconcileCurrentRunQueuedMessages = vi.fn().mockResolvedValue({ pendingIds: [], injectedIds: [], durableIds: [] })
     const save = compile<() => Promise<void>>(callback("saveEditingQueuedMessage"), chat, {
       editingQueueId: message.id, editingQueueText: text, getQueuedMessage: () => message,
-      managedTurn: undefined, sideComposer: false, appendBtwReferences, isGoalSlashCommandInput,
+      managedTurn: undefined, sideComposer: false, appendBtwReferences, isGoalSlashCommandInput, parseCompactCommand,
       guidingQueuedMessageIdsRef: { current: new Set() }, MAX_INPUT_CHARS: 1000, toast,
       queuedEditRequestRef: { current: 0 }, setQueueEdit: vi.fn(), threadId: "thread",
       window: { api: { agent: { reconcileCurrentRunQueuedMessages } } }, classifyGuidedMessage, updateQueuedMessage
     })
     await save()
-    if (text === "/goal clear") {
-      expect(toast.message).toHaveBeenCalledOnce()
+    if (text !== "updated") {
+      if (text === "/goal clear") expect(toast.message).toHaveBeenCalledOnce()
+      else expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("/compact"))
       expect(reconcileCurrentRunQueuedMessages).not.toHaveBeenCalled()
       expect(updateQueuedMessage).not.toHaveBeenCalled()
     } else {
@@ -108,7 +110,7 @@ describe("retained Bot handoff editing after unlink", () => {
     const replaceQueuedDraft = vi.fn()
     const save = compile<() => Promise<void>>(callback("saveEditingQueuedMessage"), chat, {
       editingQueueId: "draft", editingQueueText: "updated", sideComposer: false, appendBtwReferences,
-      isGoalSlashCommandInput,
+      isGoalSlashCommandInput, parseCompactCommand,
       getQueuedMessage: () => ({ id: "draft", text: "original" }), managedTurn: undefined,
       guidingQueuedMessageIdsRef: { current: new Set() }, MAX_INPUT_CHARS: 1000,
       replaceQueuedDraft

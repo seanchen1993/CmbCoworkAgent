@@ -6,6 +6,7 @@ import type {
 import type { ConversationSubject } from "../shared/conversation-subject"
 import type { ImageInputLimits } from "../shared/chat-image-budget"
 import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
+import type { ManualCompactionRequest, ManualCompactionResult } from "../shared/context-compaction-events"
 import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
@@ -872,6 +873,7 @@ interface DashboardProjectModeProject {
   elapsedMs?: number | null
   lastExecutedAt?: string | null
   projectId: string
+  projectCode?: string
   name: string
   description?: string
   systemName?: string
@@ -1316,6 +1318,8 @@ interface CustomAPI {
     ) => Promise<Thread | null>
     create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject, guard?: SidebarGuard) => Promise<Thread>
     fork: (params: ThreadForkParams) => Promise<ThreadForkResponse>
+    compact: (request: ManualCompactionRequest) => Promise<ManualCompactionResult>
+    cancelCompaction: (threadId: string, requestId: string) => Promise<void>
     listForkableCheckpoints: (threadId: string, guard?: SidebarGuard) => Promise<ForkableCheckpoint[]>
     resolveForkCheckpointForMessage: (
       params: ThreadForkCheckpointForMessageParams

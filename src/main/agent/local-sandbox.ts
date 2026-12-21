@@ -5181,6 +5181,38 @@ export class LocalSandbox
     })
   }
 
+  /** Exclusively create an archive and return a rollback for just this file. */
+  async stageInternalArtifact(filePath: string, content: string): Promise<() => Promise<void>> {
+    const resolvedPath = await this.validateInternalArtifactPath(filePath)
+    if (!resolvedPath) throw new Error(`Invalid internal artifact path: ${filePath}`)
+    return this.withFileLock(resolvedPath, async () => {
+      this.abortSignal?.throwIfAborted()
+      const file = await fs.open(resolvedPath, "wx", 0o600)
+      let identity: { dev: number; ino: number } | undefined
+      const discard = async () => {
+        if (!identity || (await this.validateInternalArtifactPath(filePath)) !== resolvedPath) return
+        try {
+          const current = await fs.lstat(resolvedPath)
+          if (current.dev === identity.dev && current.ino === identity.ino) {
+            await fs.unlink(resolvedPath)
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+        }
+      }
+      try {
+        identity = await file.stat()
+        await file.writeFile(content, "utf8")
+        await file.close()
+      } catch (error) {
+        await file.close().catch(() => undefined)
+        await discard()
+        throw error
+      }
+      return () => this.withFileLock(resolvedPath, discard)
+    })
+  }
+
   /** Check an app-managed artifact without reading its contents into memory. */
   async internalArtifactExists(filePath: string): Promise<boolean> {
     const resolvedPath = await this.validateInternalArtifactPath(filePath)

@@ -1,4 +1,5 @@
 import { CheckCircle2, CircleAlert, Loader2 } from "lucide-react"
+import { toast } from "sonner"
 
 import type { ContextCompactionLifecycleEvent } from "../../../../shared/context-compaction-events"
 import { cn } from "@/lib/utils"
@@ -29,11 +30,18 @@ export function ContextCompactionCard({
     )
   }
   const title = isRunning ? "正在压缩上下文" : isComplete ? "上下文压缩完成" : "上下文压缩未完成"
-  const description = isRunning
-    ? "正在整理较早的对话，完成后会自动继续。"
-    : isComplete
-      ? "已保留关键进展并释放上下文空间。"
-      : "压缩过程遇到问题，本次请求可能需要重试。"
+  const { manualThreadId } = compaction
+  const description = manualThreadId
+    ? isRunning
+      ? "正在整理当前对话，聊天记录会保留。"
+      : isComplete
+        ? "下次发送消息时将使用摘要，原始聊天记录仍可查看。"
+        : "本次压缩未生效，原上下文已保留。"
+    : isRunning
+      ? "正在整理较早的对话，完成后会自动继续。"
+      : isComplete
+        ? "已保留关键进展并释放上下文空间。"
+        : "压缩过程遇到问题，本次请求可能需要重试。"
 
   return (
     <div
@@ -83,6 +91,19 @@ export function ContextCompactionCard({
           </div>
           <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{description}</p>
         </div>
+        {isRunning && manualThreadId && (
+          <button
+            type="button"
+            className="ml-auto shrink-0 text-xs text-muted-foreground hover:text-foreground"
+            onClick={() =>
+              void window.api.threads
+                .cancelCompaction(manualThreadId, compaction.id)
+                .catch(() => toast.error("取消压缩失败，请重试。"))
+            }
+          >
+            取消压缩
+          </button>
+        )}
       </div>
     </div>
   )

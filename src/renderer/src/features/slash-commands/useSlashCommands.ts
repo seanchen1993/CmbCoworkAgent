@@ -22,6 +22,19 @@ export type PopoverMode =
       skills: SkillMetadata[]
     }
 
+export const BOT_WORK_SLASH_COMMANDS: SlashCommandItem[] = [
+  BUILTIN_BROWSER_COMMAND,
+  {
+    id: "compact",
+    title: "压缩上下文",
+    command: "/compact",
+    usage: "/compact [压缩要求]",
+    description: "整理当前对话，可指定要保留的内容",
+    insertText: "/compact ",
+    keywords: ["compact", "压缩", "上下文", "摘要", "总结"]
+  }
+]
+
 const GENERAL_SLASH_COMMANDS: SlashCommandItem[] = [
   {
     id: "goal",
@@ -32,7 +45,7 @@ const GENERAL_SLASH_COMMANDS: SlashCommandItem[] = [
     insertText: "/goal ",
     keywords: ["goal", "目标", "长期任务", "自动续跑", "完成条件"]
   },
-  BUILTIN_BROWSER_COMMAND
+  ...BOT_WORK_SLASH_COMMANDS
 ]
 
 export const BTW_SLASH_COMMANDS: SlashCommandItem[] = [

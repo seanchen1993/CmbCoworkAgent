@@ -1,5 +1,8 @@
-import { forkProviderInputProjection } from "../bots/provider-input-projection"
+import { forkProviderInputProjection, type ProviderInputProjection } from "../bots/provider-input-projection"
+import { withWorkCompaction } from "../bots/work-compaction"
 import { attachmentArchiveHistory } from "../agent/chat-image-middleware"
+import { compactIdleThread } from "../agent/manual-compaction"
+import type { ManualCompactionRequest, ManualCompactionResult } from "../../shared/context-compaction-events"
 import { registerChatSidebar, checkSidebarGuard, checkSession } from "./chat-sidebar"
 import type { SidebarGuard } from "../../shared/chat-sidebar"
 import { captureImageScopeCleanup } from "../chat-images"
@@ -94,6 +97,7 @@ import { isSqliteRecoveryFamilyAbsent } from "../db/sqlite-recovery-family"
 import { listRegisteredSqliteQuarantineArtifacts } from "../utils/sqlite-durable-file"
 import {
   withCheckpointer,
+  manualCompactionOptions,
   closeCheckpointer,
   clearToolConcurrencyLocksForThread,
   retireThreadCheckpointers,
@@ -237,6 +241,7 @@ import type {
 import {
   captureThreadMutationLease,
   isThreadPublicationPending,
+  tryBackgroundThreadMutationLock,
   requireThreadMutationLease,
   stageThreadPublication,
   ThreadMutationLeaseExpiredError,
@@ -3621,6 +3626,70 @@ export function registerThreadHandlers(
     publishChatProject({ kind: "workspace", path, project })
     notifyChatProjectEdit()
     return thread
+  })
+
+  const compactions = new Map<string, { requestId: string; controller: AbortController }>()
+  ipcMain.handle("threads:cancel-compaction", (event, threadId: string, requestId: string) => {
+    requireAttachmentSender(event)
+    const active = compactions.get(threadId)
+    if (active && active.requestId === requestId) active.controller.abort()
+  })
+  ipcMain.handle("threads:compact", async (event, request: ManualCompactionRequest): Promise<ManualCompactionResult> => {
+    requireAttachmentSender(event)
+    if (!request || typeof request.threadId !== "string" || typeof request.instructions !== "string" ||
+        (request.botWorkId !== undefined && (typeof request.botWorkId !== "string" || !request.botWorkId.trim())) ||
+        typeof request.modelId !== "string" || typeof request.requestId !== "string" || !request.requestId)
+      throw new Error("压缩请求无效。")
+    const threadId = assertValidCheckpointThreadId(request.threadId)
+    if (!canReadThreadHistory(event, threadId) || getBtwParentId(threadId))
+      throw new Error("当前会话不支持手动压缩。")
+    const busy = "会话仍在运行或等待处理，请结束后再压缩。"
+    const controller = new AbortController()
+    const operation = tryBackgroundThreadMutationLock(threadId, async () => {
+      const row = getThreadCore(threadId)
+      if (!row) throw new Error("会话不存在。")
+      const metadata = parseJsonObject(row.metadata) ?? {}
+      const workId = request.botWorkId
+      if (workId && (metadata.botWorkId !== workId || metadata.botGroupId != null))
+        throw new Error("任务和会话不匹配，请重新打开任务。")
+      if (!workId && (metadata.botHostId === "local" || hasBotWorkMetadata(metadata) || findBotWorkThreadOwner(threadId)))
+        throw new Error("当前 Bot 会话不支持手动压缩。")
+      const workspacePath = typeof metadata.workspacePath === "string" ? metadata.workspacePath : undefined
+      if (hasActiveAgentRun(threadId) || getActiveAgentRunSettlement(threadId) ||
+          isExternallyManagedThreadRunBusy(threadId, metadata) ||
+          await isThreadForkBusy({ threadId, workspacePath, agentMode: getAgentModeFromMetadata(metadata) }))
+        throw new Error(busy)
+      const compact = (scope: {
+        modelId?: string
+        inputs: ProviderInputProjection
+        contextBudgetTokens?: number
+        assertCurrent?: () => void
+      }) => withCheckpointer(threadId, saver => compactIdleThread(
+        saver, threadId, request.instructions, controller.signal, async () => {
+          if (!workspacePath) throw new Error("请先选择会话的工作目录。")
+          return manualCompactionOptions(threadId, workspacePath, scope.modelId,
+            messages => attachmentArchiveHistory(threadId, messages, scope.inputs), scope.contextBudgetTokens)
+        }, scope.assertCurrent
+      ), controller.signal)
+      if (workId) return withWorkCompaction(threadId, workId, row, compact)
+      return compact({
+        modelId: request.modelId || (typeof metadata.model === "string" ? metadata.model : undefined),
+        inputs: forkProviderInputProjection(threadId, row)
+      })
+    }, controller)
+    if (!operation) throw new Error(busy)
+    compactions.set(threadId, { requestId: request.requestId, controller })
+    const cancel = () => controller.abort()
+    event.sender.once("destroyed", cancel)
+    try {
+      return await operation
+    } catch (error) {
+      if (controller.signal.aborted) return "cancelled"
+      throw error
+    } finally {
+      event.sender.removeListener("destroyed", cancel)
+      compactions.delete(threadId)
+    }
   })
 
   ipcMain.handle("threads:fork", async (_event, params: ThreadForkParams) => {

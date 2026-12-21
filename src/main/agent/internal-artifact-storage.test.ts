@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "fs/promises"
+import { mkdtemp, readFile, rename, rm, writeFile } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -31,6 +31,20 @@ afterEach(async () => {
 })
 
 describe("internal artifact storage", () => {
+  it("rolls back only the newly staged archive even when the path has been reused", async () => {
+    const { historyDir, sandbox } = await createFixture()
+    const path = join(historyDir, "new.md")
+    const discard = await sandbox.stageInternalArtifact(path, "transcript")
+    await expect(sandbox.stageInternalArtifact(path, "overwrite")).rejects.toMatchObject({
+      code: "EEXIST"
+    })
+    expect(await readFile(path, "utf8")).toBe("transcript")
+    await rename(path, join(historyDir, "moved.md"))
+    await writeFile(path, "replacement")
+    await discard()
+    expect(await readFile(path, "utf8")).toBe("replacement")
+  })
+
   it("writes compaction history without user approval, hooks, or mutation tracking", async () => {
     const { historyDir, approvals, mutations, sandbox } = await createFixture()
     const historyPath = join(historyDir, "session-1.md")

@@ -3,7 +3,7 @@ import { resolveAgentModeFromMetadata } from "../../shared/agent-mode-metadata"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { goalManager } from "../agent/goals/runtime"
 import { withCheckpointer, hasPendingApprovalForRuntimeThread } from "../agent/runtime"
-import { describeCheckpointForkability, getCheckpointThreadId } from "../../shared/checkpoint-forkability"
+import { describeCheckpointForkability, getCheckpointThreadId, readSoleModelRequestError } from "../../shared/checkpoint-forkability"
 import { getCheckpointTailUserId } from "../../shared/checkpoint-transcript"
 import type { CheckpointTuple } from "@langchain/langgraph-checkpoint"
 import { createHash, randomUUID } from "node:crypto"
@@ -101,24 +101,13 @@ function assertNoConversationApproval(threadId: string) {
  * checkpoint intact and reconcile that physical turn with its terminal Bot receipt. */
 function hasSettledModelRejection(host: LocalBotHost, row: NonNullable<ReturnType<typeof getThreadCore>>,
   tuple: CheckpointTuple): boolean {
-  const sends = "pending_sends" in tuple.checkpoint ? tuple.checkpoint.pending_sends : undefined
-  if (getCheckpointThreadId(tuple) !== row.thread_id || tuple.metadata?.source !== "loop" ||
-      tuple.pendingWrites?.length !== 1 || tuple.pendingWrites[0][1] !== "__error__" ||
-      (sends !== undefined && (!Array.isArray(sends) || sends.length))) return false
-  const channels = tuple.checkpoint.channel_values
-  const queues = channels.__pregel_tasks
-  // The model_request trigger remains in the failed Pregel step. No other node
-  // or pending send may share this boundary.
-  if (channels["branch:to:model_request"] !== null ||
-      (queues !== undefined && (!Array.isArray(queues) || queues.some(q => !Array.isArray(q) || q.length))) ||
-      Object.keys(channels).some(k => k === "__start__" || k.startsWith("join:") ||
-        (k.startsWith("branch:") && k !== "branch:to:model_request"))) return false
-  const failure = tuple.pendingWrites[0][2]
+  if (getCheckpointThreadId(tuple) !== row.thread_id) return false
+  const failure = readSoleModelRequestError(tuple)
+  if (!failure) return false
   const requestId = getCheckpointTailUserId(tuple.checkpoint)
   const at = Date.parse(tuple.checkpoint.ts)
-  return !!requestId && Number.isFinite(at) && !!failure && typeof failure === "object" &&
-    "message" in failure && typeof failure.message === "string" && !!failure.message &&
-    host.hasSettledAttachmentRejection(row, requestId, failure.message, at)
+  return !!requestId && Number.isFinite(at) &&
+    host.hasSettledAttachmentRejection(row, requestId, failure, at)
 }
 
 async function mutate<T>(

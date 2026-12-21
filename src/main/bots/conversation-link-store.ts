@@ -231,7 +231,7 @@ export class BotWorkConversationJournal {
       return this.owner.getWork(botId, workId)
     })
   }
-  assertIdle(botId: string, workId: string) {
+  assertIdle(botId: string, workId: string, message = "请先处理任务待办、审批、后台执行和协作结果，再解除关联。") {
     const work = this.owner.getWork(botId, workId)
     if (
       work.backgroundBusy ||
@@ -245,7 +245,7 @@ export class BotWorkConversationJournal {
         [workId, workId]
       ).length
     )
-      throw new BotError("CONFLICT", "请先处理任务待办、审批、后台执行和协作结果，再解除关联。")
+      throw new BotError("CONFLICT", message)
   }
   private unlinkCommand(work: BotWorkItem, expectedVersion: number, source: BotConversationToolSource, ref = work.conversation?.ref) {
     return {

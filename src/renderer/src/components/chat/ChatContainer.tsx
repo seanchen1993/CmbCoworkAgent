@@ -244,6 +244,7 @@ import {
   shouldRemoveBuiltinBrowserChipWithBackspace
 } from "@/features/builtin-browser/chat-integration"
 import {
+  BOT_WORK_SLASH_COMMANDS,
   BTW_SLASH_COMMANDS,
   findInlineSlashQuery,
   isBareGoalSlashCommandInput,
@@ -279,6 +280,7 @@ import { DraftAttachmentCard } from "./AttachmentCard"
 import { DEFAULT_IM_CHANNEL_ID } from "../../../../shared/im-gateway-contract"
 import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-events"
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
+import { parseCompactCommand } from "../../../../shared/context-compaction-events"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { preparePromptHistory } from "@/lib/prompt-history"
 import { THREAD_ATTACHMENT_SURFACES, browserFileBudgetError, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
@@ -1067,6 +1069,7 @@ const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGro
 export interface ManagedChatTurn {
   independentWork?: boolean
   activeWorkRequestId?: string
+  manualCompactionWorkId?: string
   fileJobScope?: Extract<FileJobScope, { kind: "bot" }>
   fileDraftSaveError?: () => string | null
   /** Host-selected Bot skills; null/omitted keeps the ordinary catalog. */
@@ -2556,6 +2559,7 @@ export function ChatContainer({
     scheduledTaskId,
     modelRetry,
     contextCompaction,
+    compactContext,
     activeTurnStartTime,
     setToolCallState,
     setTodos,
@@ -6609,8 +6613,9 @@ export function ChatContainer({
     () => sideComposer ? findInlineSlashQuery(input, inputCaret) : null,
     [sideComposer, input, inputCaret]
   )
+  const manualCompactionRunning = !!contextCompaction?.manualThreadId && contextCompaction.phase === "started"
   const slash = useSlashCommands({
-    input: managedTurn?.textOnlyReason || composerReadOnly || promptHistory.browsing ? "" :
+    input: manualCompactionRunning || managedTurn?.textOnlyReason || composerReadOnly || promptHistory.browsing ? "" :
       sideComposer ? sideSlash?.query ?? "" : input,
     skills: managedTurn?.textOnlyReason || composerReadOnly ? [] : enabledSkillsForSlash,
     skillSelected: selectedSkill !== null,
@@ -6618,8 +6623,8 @@ export function ChatContainer({
     showEmptyResults: !sideComposer,
     generalCommands: managedTurn?.textOnlyReason
       ? []
-      : managedTurn
-        ? [BUILTIN_BROWSER_COMMAND]
+      : managedTurn || surface === "bot"
+        ? managedTurn?.manualCompactionWorkId ? BOT_WORK_SLASH_COMMANDS : [BUILTIN_BROWSER_COMMAND]
         : surface === "btw" ? SIDE_COMPOSER_SLASH_COMMANDS : btwAvailable ? BTW_SLASH_COMMANDS : undefined
   })
   const loadMoreWorkspaceMentionFiles = useCallback(
@@ -6859,6 +6864,7 @@ export function ChatContainer({
   // 项目已删除时，会话仅可查看历史：禁用输入框与编辑器控件。
   const sideRestoring = sideComposer && (historyRestorationPending || historyRestorationFailed)
   const effectiveInputDisabled =
+    manualCompactionRunning ||
     (managedTurn ? historyLoading : inputDisabled) ||
     firstSideQuestionPending ||
     sideRestoring ||
@@ -6867,7 +6873,7 @@ export function ChatContainer({
     composerReadOnly ||
     bizRetryPending
   const effectiveComposerControlsDisabled =
-    composerControlsDisabled || firstSideQuestionPending || sideRestoring || contextReminderPending || readOnly || composerReadOnly || bizRetryPending
+    manualCompactionRunning || composerControlsDisabled || firstSideQuestionPending || sideRestoring || contextReminderPending || readOnly || composerReadOnly || bizRetryPending
   const attachDisabled = Boolean(managedTurn?.textOnlyReason) ||
     (managedTurn?.attachFiles
       ? effectiveInputDisabled
@@ -7631,6 +7637,41 @@ export function ChatContainer({
     if (legacyError) { setError(legacyError); return }
     const designReferences = referencedDesignSnapshots(trimmedInput)
     const keepDesignDraft = designReferences.length > 0
+    if (manualCompactionRunning) return
+    const compactInstructions = parseCompactCommand(trimmedInput)
+    if (compactInstructions !== null) {
+      if (readOnly || composerReadOnly || historyLoading || contextReminderPending) return
+      const botWorkId = managedTurn?.manualCompactionWorkId
+      if (surface === "btw" || ((managedTurn || surface === "bot") && !botWorkId)) {
+        toast.info("此会话暂不支持手动压缩。")
+        return
+      }
+      if (isLoading || pendingApproval || pendingUserInput || approvalQueue.length || queuedMessages.length ||
+          imageReceiptCheckPending || activeImageReceipt || submitInFlightRef.current.has(threadId)) {
+        toast.info("请等当前任务和队列处理完后再压缩。")
+        return
+      }
+      if (hasPendingFilePayload || selectedSkill || selectedBuiltinBrowser || keepDesignDraft || draftBotReplyTo ||
+          submissionParts?.some(part => part.type !== "text")) {
+        toast.info("压缩要求只支持文字，请先移除附件、引用或已选功能。")
+        return
+      }
+      try {
+        const result = botWorkId
+          ? await compactContext(compactInstructions, botWorkId)
+          : await compactContext(compactInstructions)
+        if (result === "completed" && threadContext.getThreadState(threadId).draftInput === input)
+          setInput("")
+        if (result === "empty" && currentThreadIdRef.current === threadId)
+          toast.info("没有新的对话内容需要压缩。")
+      } catch (error) {
+        if (currentThreadIdRef.current === threadId)
+          toast.error(error instanceof Error
+            ? error.message.replace(/^Error invoking remote method 'threads:compact': (?:Error: )?/, "")
+            : "无法压缩上下文，请稍后重试。")
+      }
+      return
+    }
     if (!defaultText && isBtwInput) {
       void openSideQuestion(trimmedInput.replace(/^\/(?:btw|side)\s*/i, ""))
       return
@@ -8820,6 +8861,10 @@ export function ChatContainer({
       toast.message("发送结果待确认，请先重试核对回执，不能修改原消息。")
       return
     }
+    if ((!managedTurn || managedTurn.manualCompactionWorkId) && parseCompactCommand(editingQueueText) !== null) {
+      toast.error("请在会话空闲时从主输入框发送 /compact。")
+      return
+    }
     if (guidingQueuedMessageIdsRef.current.has(message.id)) {
       toast.message("该消息正在提交引导，请稍后再编辑")
       return
@@ -9107,6 +9152,10 @@ export function ChatContainer({
       const current = getQueuedMessage(message.id)
       if (!current || current.handoffRequestedAt || current.botExplicitSkill || current.imageDelivery ||
           current.attachmentInputs || current.botAttachmentSubmission || current.chatImages?.length) return
+      if (parseCompactCommand(current.text) !== null) {
+        toast.info("请在会话空闲时从主输入框发送 /compact。")
+        return
+      }
       const ids = referencedDesignSnapshots(current.text)
       if (ids.length) {
         const problem = await validateDesignDraft(threadId, ids)
@@ -9219,6 +9268,11 @@ export function ChatContainer({
     async (queued: QueuedMessage): Promise<false | void> => {
       if (isBtwSubmissionBlocked(threadId) || managedTurnRef.current?.composerReadOnlyReason) return
       if (managedTurn?.submitDraft) {
+        if (managedTurn.manualCompactionWorkId && !queued.handoffRequestedAt &&
+            parseCompactCommand(queued.text) !== null) {
+          toast.info("请在任务空闲时从主输入框发送 /compact。")
+          return
+        }
         await managedTurn.submitDraft(queued)
         return
       }
@@ -9226,6 +9280,10 @@ export function ChatContainer({
         setError(
           "此草稿曾交给 Bot 任务，请先核对原任务记录。不要重复发送；确认后可删除旧草稿并明确发送新消息。"
         )
+        return
+      }
+      if (!queued.imageDelivery?.frozen && parseCompactCommand(queued.attachmentInputs?.userText ?? queued.text) !== null) {
+        setError("排队消息已保留，请从主输入框发送 /compact 命令。")
         return
       }
       if (!stream) return
@@ -10075,7 +10133,7 @@ export function ChatContainer({
 
     // Slash popover nav takes over keys while open.
     if (slash.mode.kind === "slash") {
-      if (e.key === "Enter" && !e.shiftKey && isBareGoalSlashCommandInput(input)) {
+      if (e.key === "Enter" && !e.shiftKey && (isBareGoalSlashCommandInput(input) || parseCompactCommand(input) === "")) {
         e.preventDefault()
         const form = (e.target as HTMLElement).closest("form")
         form?.requestSubmit()
@@ -13323,7 +13381,7 @@ export function ChatContainer({
                                     !selectedSkill &&
                                     !selectedBuiltinBrowser) ||
                                   (slash.mode.kind === "slash" && !isBtwInput &&
-                                    !isBareGoalSlashCommandInput(input))
+                                    !isBareGoalSlashCommandInput(input) && parseCompactCommand(input) !== "")
                                 }
                                 title={!stream ? "会话准备中，请稍后发送" : undefined}
                                 className="flex size-8 shrink-0 items-center justify-center rounded-full bg-button text-button-foreground transition-colors hover:bg-button/90 disabled:cursor-not-allowed disabled:opacity-40"
