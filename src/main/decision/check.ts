@@ -1,34 +1,38 @@
 import { z } from "zod"
-import { askJev } from "./client"
-import { getJevConnection, isJevConfigured } from "./config"
+import { decideForTurn } from "./client"
+import type { DecisionTurn } from "./config"
 import { recordDecision } from "./policy"
-import { questionsSchema } from "./questions"
+import { inputSchema, questionsSchema } from "./questions"
 
 export const decisionCheckSchema = z.strictObject({
-  state: z.union([z.string().min(1), z.record(z.string(), z.unknown())]),
-  questions: questionsSchema,
-  timeoutMs: z.number().int().min(200).max(10000).optional()
+  input: inputSchema,
+  questions: questionsSchema
 })
 
-// Explicit calls return all answers. Only host policies apply the anomaly detection mode.
 export async function checkDecision(
-  { state, questions, timeoutMs }: z.infer<typeof decisionCheckSchema>,
+  turn: DecisionTurn | undefined,
+  { input, questions }: z.infer<typeof decisionCheckSchema>,
   policyId: string,
   signal?: AbortSignal
 ) {
-  const connection = getJevConnection()
-  const configured = isJevConfigured(connection)
-  const result = configured
-    ? await askJev(connection, state, questions, { timeoutMs, signal })
-    : { ok: false as const, reason: "unconfigured", latencyMs: 0 }
+  const enabled = policyId === "decision_check" ? turn?.features.tool : turn?.features.hooks
+  const result =
+    turn && enabled
+      ? await decideForTurn(turn, input, questions, signal)
+      : {
+          ok: false as const,
+          reason: turn ? "disabled" : "unconfigured",
+          skipped: true,
+          latencyMs: 0
+        }
   recordDecision(
     {
       mode: "explicit",
       policyId,
-      chars: typeof state === "string" ? state.length : JSON.stringify(state).length,
-      questionCount: Object.keys(questions).length
+      chars: typeof input === "string" ? input.length : JSON.stringify(input).length,
+      questionCount: questions.length
     },
-    !configured ? "skipped" : result.ok ? "jev" : "fallback",
+    "skipped" in result ? "skipped" : result.ok ? "model" : "fallback",
     {
       verdict: result.ok ? "answered" : "unknown",
       action: "review",
@@ -37,5 +41,5 @@ export async function checkDecision(
     },
     result.latencyMs
   )
-  return result.ok ? { ok: true, answers: result.answers, latencyMs: result.latencyMs } : result
+  return result
 }

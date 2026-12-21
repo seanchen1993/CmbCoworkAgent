@@ -4,10 +4,10 @@ import { describe, expect, it } from "vitest"
 import ts from "typescript"
 import {
   configureAgentToolStrategy,
-  configureJevDecisionMode,
-  getJevDecisionMode,
-  isJevDecisionMode,
-  normalizeJevDecisionMode,
+  configureDecisionFeatures,
+  getDecisionFeatures,
+  isDecisionFeatures,
+  normalizeDecisionFeatures,
   getAgentGraphRecursionLimit,
   getAgentToolStrategy,
   isAgentToolStrategy
@@ -50,7 +50,7 @@ describe("agent runtime settings integration", () => {
       "isAgentToolStrategy",
       "setStoredAgentToolStrategy",
       "configureAgentToolStrategy",
-      "getJevDecisionMode",
+      "getDecisionFeatures",
       "getAgentGraphRecursionLimit",
       "getWorkflowWorktreeTimeoutMinutes",
       "getWorkflowWorktreeRemoveTimeoutMinutes",
@@ -69,7 +69,7 @@ describe("agent runtime settings integration", () => {
         return value
       },
       configureAgentToolStrategy,
-      getJevDecisionMode,
+      getDecisionFeatures,
       getAgentGraphRecursionLimit,
       () => 3,
       () => 1
@@ -81,7 +81,7 @@ describe("agent runtime settings integration", () => {
       expect(getAgentToolStrategy()).toBe("standard")
       expect(handler!({ sender: { id: 7 } }, "shell-first")).toEqual({
         toolStrategy: "shell-first",
-        jevDecisionMode: "active",
+        decisionFeatures: { mode: "off", tool: false, hooks: false },
         recursionLimit: 4_000,
         workflowWorktreeTimeoutMinutes: 3,
         workflowWorktreeRemoveTimeoutMinutes: 1
@@ -105,21 +105,21 @@ describe("agent runtime settings integration", () => {
     )
   })
 
-  it("persists Jev mode through the main window and renders the saved selection", () => {
+  it("persists decision features through the main window and renders the saved selection", () => {
     const registration = sourceBetween(
       mainProcess,
-      "ipcMain.handle(JEV_DECISION_MODE_SET_CHANNEL,",
+      "ipcMain.handle(DECISION_FEATURES_SET_CHANNEL,",
       "ipcMain.handle(\n      AGENT_TOOL_STRATEGY_SET_CHANNEL,"
     )
     const stored = new Map<string, unknown>()
     const dependencies = {
-      JEV_DECISION_MODE_SET_CHANNEL: "app:set-jev-decision-mode",
-      JEV_DECISION_MODE_KEY: "jevDecisionMode",
+      DECISION_FEATURES_SET_CHANNEL: "app:set-decision-features",
+      DECISION_FEATURES_KEY: "decisionFeatures",
       getSettingsStore: () => stored,
       mainWindow: { isDestroyed: () => false, webContents: { id: 7 } },
-      isJevDecisionMode,
-      normalizeJevDecisionMode,
-      configureJevDecisionMode,
+      isDecisionFeatures,
+      normalizeDecisionFeatures,
+      configureDecisionFeatures,
       getAgentToolStrategy,
       getAgentGraphRecursionLimit,
       getWorkflowWorktreeTimeoutMinutes: () => 3,
@@ -127,17 +127,20 @@ describe("agent runtime settings integration", () => {
     }
     const store = sourceBetween(
       storage,
-      "export function getStoredJevDecisionMode",
+      "export function getStoredDecisionFeatures",
       "export function getStoredAgentToolStrategy"
     )
     const compiled = ts.transpile(store.replaceAll("export ", "") + registration, {
       target: ts.ScriptTarget.ES2022
     })
-    let handler: (event: { sender: { id: number } }, value: unknown) => { jevDecisionMode: string }
+    let handler: (
+      event: { sender: { id: number } },
+      value: unknown
+    ) => { decisionFeatures: unknown }
     const read = new Function(
       "ipcMain",
       ...Object.keys(dependencies),
-      compiled + "\nreturn getStoredJevDecisionMode"
+      compiled + "\nreturn getStoredDecisionFeatures"
     )(
       {
         handle: (_: string, fn: typeof handler) => {
@@ -147,25 +150,26 @@ describe("agent runtime settings integration", () => {
       ...Object.values(dependencies)
     )
     try {
-      expect(read()).toBe("active")
+      expect(read()).toEqual({ mode: "off", tool: false, hooks: false })
       expect(() => handler!({ sender: { id: 8 } }, "off")).toThrow("main window")
       expect(() => handler!({ sender: { id: 7 } }, "bogus")).toThrow("Invalid")
       expect(stored.size).toBe(0)
       for (const mode of ["shadow", "off", "active"]) {
-        expect(handler!({ sender: { id: 7 } }, mode).jevDecisionMode).toBe(mode)
-        expect(read()).toBe(mode)
-        expect(getJevDecisionMode()).toBe(mode)
+        const value = { mode, tool: true, hooks: false }
+        expect(handler!({ sender: { id: 7 } }, value).decisionFeatures).toEqual(value)
+        expect(read()).toEqual(value)
+        expect(getDecisionFeatures()).toEqual(value)
       }
     } finally {
-      configureJevDecisionMode(undefined)
+      configureDecisionFeatures(undefined)
     }
-    expect(mainProcess).toContain("configureJevDecisionMode(getStoredJevDecisionMode())")
+    expect(mainProcess).toContain("configureDecisionFeatures(getStoredDecisionFeatures())")
     for (const bridge of [preload, preloadTypes])
-      expect(bridge).toContain("setJevDecisionMode: (value: JevDecisionMode)")
-    expect(generalPanel).toContain("await window.electron.setJevDecisionMode(value)")
-    const modeRow = sourceBetween(generalPanel, "{toolStrategySaving &&", ">异常检测模式</div>")
+      expect(bridge).toContain("setDecisionFeatures: (value: DecisionFeatures)")
+    expect(generalPanel).toContain("await window.electron.setDecisionFeatures(value)")
+    const modeRow = sourceBetween(generalPanel, "{toolStrategySaving &&", ">决策模型异常检测</div>")
     expect(modeRow).toContain("border-b border-border/60")
-    for (const label of ["异常检测模式", "自动干预（默认）", "仅观察记录", "关闭"])
+    for (const label of ["决策模型异常检测", "自动干预", "仅观察记录", "关闭"])
       expect(generalPanel).toContain(label)
   })
 

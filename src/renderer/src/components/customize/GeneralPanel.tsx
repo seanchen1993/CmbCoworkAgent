@@ -28,11 +28,11 @@ import {
   AGENT_GRAPH_RECURSION_LIMIT_MAX,
   AGENT_GRAPH_RECURSION_LIMIT_MIN,
   AGENT_TOOL_STRATEGY_DEFAULT,
-  JEV_DECISION_MODE_DEFAULT,
+  DECISION_FEATURES_DEFAULT,
   isAgentToolStrategy,
-  isJevDecisionMode,
+  isDecisionFeatures,
   type AgentToolStrategy,
-  type JevDecisionMode,
+  type DecisionFeatures,
   isAgentGraphRecursionLimit,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
@@ -45,6 +45,7 @@ import {
 } from "../../../../shared/agent-runtime-limits"
 import { setCompactToolDisplay, useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { useAppStore } from "@/lib/store"
+import { CustomModelDialog } from "../chat/CustomModelDialog"
 import { ModelRetryPanel } from "./ModelRetryPanel"
 import { SettingRowIcon } from "./SettingRowIcon"
 
@@ -63,9 +64,12 @@ export function GeneralPanel({
   const [startupViewError, setStartupViewError] = useState<string | null>(null)
   const [recursionLimit, setRecursionLimit] = useState<number | null>(null)
   const [toolStrategy, setToolStrategy] = useState<AgentToolStrategy>(AGENT_TOOL_STRATEGY_DEFAULT)
-  const [jevDecisionMode, setJevDecisionMode] = useState<JevDecisionMode>(JEV_DECISION_MODE_DEFAULT)
+  const [decisionDialogOpen, setDecisionDialogOpen] = useState(false)
+  const [hasDecisionModel, setHasDecisionModel] = useState(false)
+  const [decisionFeatures, setDecisionFeatures] =
+    useState<DecisionFeatures>(DECISION_FEATURES_DEFAULT)
   const [toolStrategySaving, setToolStrategySaving] = useState(false)
-  const [jevDecisionModeSaving, setJevDecisionModeSaving] = useState(false)
+  const [decisionFeaturesSaving, setDecisionFeaturesSaving] = useState(false)
   const [recursionLimitDraft, setRecursionLimitDraft] = useState("")
   const [worktreeTimeoutMinutes, setWorktreeTimeoutMinutes] = useState<number | null>(null)
   const [worktreeTimeoutDraft, setWorktreeTimeoutDraft] = useState("")
@@ -151,7 +155,7 @@ export function GeneralPanel({
     try {
       const settings = await window.electron.getAgentRuntimeSettings()
       setToolStrategy(settings.toolStrategy ?? AGENT_TOOL_STRATEGY_DEFAULT)
-      setJevDecisionMode(settings.jevDecisionMode ?? JEV_DECISION_MODE_DEFAULT)
+      setDecisionFeatures(settings.decisionFeatures ?? DECISION_FEATURES_DEFAULT)
       setRecursionLimit(settings.recursionLimit)
       setRecursionLimitDraft(String(settings.recursionLimit))
       setWorktreeTimeoutMinutes(settings.workflowWorktreeTimeoutMinutes)
@@ -171,30 +175,48 @@ export function GeneralPanel({
     void loadRuntimeSettings()
   }, [loadRuntimeSettings])
 
-  const handleJevDecisionModeChange = useCallback(
-    async (value: string): Promise<void> => {
+  useEffect(() => {
+    if (decisionDialogOpen) return
+    let cancelled = false
+    void window.api.models.decisions
+      .list()
+      .then(({ activeId, models }) => {
+        if (!cancelled) setHasDecisionModel(models.some((m) => m.id === activeId && m.hasApiKey))
+      })
+      .catch(() => {
+        if (!cancelled) setHasDecisionModel(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [decisionDialogOpen])
+
+  const decisionsDisabled =
+    !hasDecisionModel || runtimeSettingsLoading || decisionFeaturesSaving || recursionLimit === null
+  const handleDecisionFeaturesChange = useCallback(
+    async (value: unknown): Promise<void> => {
       if (
-        !isJevDecisionMode(value) ||
-        value === jevDecisionMode ||
+        !isDecisionFeatures(value) ||
+        value === decisionFeatures ||
         runtimeSettingsLoading ||
-        jevDecisionModeSaving
+        decisionFeaturesSaving
       )
         return
-      setJevDecisionModeSaving(true)
+      setDecisionFeaturesSaving(true)
       setRuntimeSettingsError(null)
       try {
-        const settings = await window.electron.setJevDecisionMode(value)
+        const settings = await window.electron.setDecisionFeatures(value)
         // Keep the last saved selection until persistence succeeds.
-        setJevDecisionMode(settings.jevDecisionMode)
-        toast.success("异常检测模式已保存")
+        setDecisionFeatures(settings.decisionFeatures)
+        toast.success("决策模型设置已保存，下次运行生效")
       } catch (saveError) {
-        console.error("[GeneralPanel] Failed to save Jev decision mode:", saveError)
-        setRuntimeSettingsError("异常检测模式保存失败，原设置未改变，请重试。")
+        console.error("[GeneralPanel] Failed to save decision features:", saveError)
+        setRuntimeSettingsError("决策模型设置保存失败，原设置未改变，请重试。")
       } finally {
-        setJevDecisionModeSaving(false)
+        setDecisionFeaturesSaving(false)
       }
     },
-    [jevDecisionMode, runtimeSettingsLoading, jevDecisionModeSaving]
+    [decisionFeatures, runtimeSettingsLoading, decisionFeaturesSaving]
   )
 
   const handleToolStrategyChange = useCallback(
@@ -546,24 +568,39 @@ export function GeneralPanel({
           <div className="flex flex-col gap-4 border-b border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-center gap-3 sm:pr-8">
               <SettingRowIcon icon={AlertCircle} />
-              <div className="text-sm font-medium text-foreground">异常检测模式</div>
+              <div>
+                <div className="text-sm font-medium text-foreground">决策模型异常检测</div>
+                {!hasDecisionModel && (
+                  <div className="text-xs text-muted-foreground">
+                    尚未启用决策模型
+                    <Button
+                      variant="link"
+                      size="sm"
+                      className="h-6 px-2"
+                      onClick={() => setDecisionDialogOpen(true)}
+                    >
+                      配置模型
+                    </Button>
+                  </div>
+                )}
+              </div>
             </div>
             <div className="flex w-full shrink-0 items-center gap-2 sm:w-[250px]">
               <Select
-                value={jevDecisionMode}
-                disabled={
-                  runtimeSettingsLoading || jevDecisionModeSaving || recursionLimit === null
+                value={decisionFeatures.mode}
+                disabled={decisionsDisabled}
+                onValueChange={(mode) =>
+                  void handleDecisionFeaturesChange({ ...decisionFeatures, mode })
                 }
-                onValueChange={(value) => void handleJevDecisionModeChange(value)}
               >
-                <SelectTrigger aria-label="异常检测模式" className="w-full">
+                <SelectTrigger aria-label="决策模型异常检测" className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent className="w-[320px] max-w-[calc(100vw-2rem)]" align="end">
                   {[
-                    ["active", "自动干预（默认）", "检测到输出异常或提前停止时自动恢复。"],
+                    ["active", "自动干预", "检测到输出异常或提前停止时自动恢复。"],
                     ["shadow", "仅观察记录", "记录检测结果，不干预任务运行。"],
-                    ["off", "关闭", "停用异常检测模型，仅保留基础本地保护。"]
+                    ["off", "关闭", "停用运行异常检测。"]
                   ].map(([value, label, detail]) => (
                     <SelectItem
                       key={value}
@@ -576,9 +613,32 @@ export function GeneralPanel({
                   ))}
                 </SelectContent>
               </Select>
-              {jevDecisionModeSaving && <Loader2 className="size-4 shrink-0 animate-spin" />}
+              {decisionFeaturesSaving && <Loader2 className="size-4 shrink-0 animate-spin" />}
             </div>
           </div>
+          {(
+            [
+              ["tool", "启用决策模型工具"],
+              ["hooks", "允许钩子调用决策模型"]
+            ] as const
+          ).map(([key, label]) => (
+            <label
+              key={key}
+              className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5 text-sm font-medium"
+            >
+              <span className="pl-11">{label}</span>
+              <Switch
+                checked={decisionFeatures[key]}
+                disabled={decisionsDisabled}
+                onCheckedChange={(checked) =>
+                  void handleDecisionFeaturesChange({ ...decisionFeatures, [key]: checked })
+                }
+              />
+            </label>
+          ))}
+          {decisionDialogOpen && (
+            <CustomModelDialog open initialDecisionTab onOpenChange={setDecisionDialogOpen} />
+          )}
           <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
               <SettingRowIcon icon={Gauge} />

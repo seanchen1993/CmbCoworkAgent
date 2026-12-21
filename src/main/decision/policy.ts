@@ -1,5 +1,6 @@
-import { askJev, type Answers, type Questions } from "./client"
-import type { JevConfig } from "./config"
+import { decideForTurn, type Answer } from "./client"
+import type { Questions } from "./questions"
+import type { DecisionTurn } from "./config"
 
 interface Verdict {
   verdict: string
@@ -11,8 +12,8 @@ interface Verdict {
 export interface DecisionObservation extends Verdict {
   timestamp: number
   policyId: string
-  mode: JevConfig["mode"] | "explicit"
-  source: "local_rule" | "jev" | "fallback" | "skipped"
+  mode: DecisionTurn["features"]["mode"] | "explicit"
+  source: "local_rule" | "model" | "fallback" | "skipped"
   enforced: boolean
   latencyMs: number
   inputSummary: string
@@ -33,7 +34,7 @@ export function observeDecisions(listener: (event: DecisionObservation) => void)
 // Never log state, credentials, provider errors, tool arguments or assistant text.
 interface Context {
   policyId: string
-  mode: JevConfig["mode"] | "explicit"
+  mode: DecisionTurn["features"]["mode"] | "explicit"
   chars: number
   questionCount?: number
   streamId?: string
@@ -70,33 +71,35 @@ export function recordDecision(
   return event
 }
 
-export async function runDecisionPolicy<Q extends Questions>(
-  config: JevConfig,
+export async function runDecisionPolicy(
+  turn: DecisionTurn,
   input: Omit<Context, "mode">,
-  state: unknown,
-  questions: Q,
-  decide: (answers: Answers<Q>) => Verdict,
+  state: Record<string, unknown>,
+  questions: Questions,
+  decide: (answers: Answer[]) => Verdict | undefined,
   signal?: AbortSignal
 ): Promise<DecisionObservation> {
-  const context = { ...input, mode: config.mode }
+  const mode = turn.features.mode
+  const context = { ...input, mode }
   const allow = { verdict: "unknown", confidence: null, action: "allow" as const }
-  if (config.mode === "off" || !config.baseUrl || !config.apiKey) {
-    return recordDecision(context, "skipped", {
-      ...allow,
-      reason: config.mode === "off" ? "off" : "unconfigured"
-    })
-  }
-  const result = await askJev(config, state, questions, { signal })
+  if (mode === "off") return recordDecision(context, "skipped", { ...allow, reason: "off" })
+  const result = await decideForTurn(
+    turn,
+    [{ role: "user", content: [{ type: "input_json", data: state }] }],
+    questions,
+    signal
+  )
   if (signal?.aborted) {
     return recordDecision(context, "skipped", { ...allow, reason: "expired" }, result.latencyMs)
   }
   if (!result.ok) {
     return recordDecision(
       context,
-      "fallback",
+      "skipped" in result ? "skipped" : "fallback",
       { ...allow, reason: result.reason },
       result.latencyMs
     )
   }
-  return recordDecision(context, "jev", decide(result.answers), result.latencyMs)
+  const verdict = decide(result.answers) ?? { ...allow, reason: "refusal" }
+  return recordDecision(context, "model", verdict, result.latencyMs)
 }

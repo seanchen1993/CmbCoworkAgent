@@ -1,3 +1,4 @@
+import type { DecisionModelApi } from "../shared/decision-model"
 import type {
   DesignRequirementPageRequest, DesignRequirementPageResult,
   DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
@@ -323,7 +324,7 @@ import type { StartupView } from "../shared/startup-view"
 import type {
   AgentRuntimeSettings,
   AgentToolStrategy,
-  JevDecisionMode
+  DecisionFeatures
 } from "../shared/agent-runtime-limits"
 import type { ModelRetrySettings } from "../shared/model-retry-settings"
 
@@ -351,7 +352,7 @@ interface ElectronAPI {
   getModelRetrySettings: () => Promise<ModelRetrySettings>
   setModelRetrySettings: (value: ModelRetrySettings) => Promise<ModelRetrySettings>
   setAgentToolStrategy: (value: AgentToolStrategy) => Promise<AgentRuntimeSettings>
-  setJevDecisionMode: (value: JevDecisionMode) => Promise<AgentRuntimeSettings>
+  setDecisionFeatures: (value: DecisionFeatures) => Promise<AgentRuntimeSettings>
   setAgentRuntimeRecursionLimit: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeRemoveTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>
@@ -1448,6 +1449,7 @@ interface CustomAPI {
     close(id: string): Promise<void>
   }
   models: {
+    decisions: DecisionModelApi
     getCatalog: () => Promise<{
       models: ModelConfig[]
       providers: Provider[]

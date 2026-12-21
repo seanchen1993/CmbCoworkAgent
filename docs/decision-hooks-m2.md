@@ -1,6 +1,20 @@
-# 在命令钩子中调用 Jev
+# 在命令钩子中调用决策模型
 
-宿主运行 `command` 钩子时，会把 `devclaw_hooks` 加入子进程的 `PYTHONPATH`。脚本可以按需获取代码差异，调用 Jev 评估多个问题，再按事件支持的方式输出结果。模块随应用发布，只依赖 Python 3 标准库。
+## 配置模型和任务运行选项
+
+1. 打开「编辑模型配置 → 决策模型」，填写显示名称、接口地址、模型名称和 API 密钥。接口地址填到 `/v1`，例如 `https://example.com/llm/decision-model-flash/v1`。宿主会追加 `/decisions`，使用 Bearer 密钥发送请求。
+2. 可选用「测试连接」发送固定的测试问题。打开「启用此模型」并保存。可以保存多个模型，最多同时启用一个。停用或删除当前模型后，宿主不会自动启用其他模型。
+3. 打开「设置 → 通用 → 任务运行」，按需启用下表中的功能。未启用模型时这三项不可操作，已保存的选择会保留。
+
+| 功能 | 生效方式 |
+| --- | --- |
+| 决策模型异常检测 | 「仅观察记录」只记录检测结果。「自动干预」允许中断重复或乱码输出，以及在提前停止时继续执行 |
+| 启用决策模型工具 | 主智能体可在工具权限允许时调用 `decision_check` |
+| 允许钩子调用决策模型 | Python 命令钩子可通过 `decide()` 发起判断。关闭后仍能使用 `get_changed_diff()` |
+
+三项功能默认关闭。设置从下一轮任务开始生效。首版支持桌面普通对话、项目模式的主智能体和 Agent Team 的协调者。子智能体、Worker、工作流、机器人和定时任务不使用决策模型。
+
+宿主运行 `command` 钩子时会把 `devclaw_hooks` 加入子进程的 `PYTHONPATH`。模块只依赖 Python 3 标准库，模型密钥由宿主管理。插件自行决定是否要求修订，异常检测模式不影响插件和工具的主动调用。
 
 ## 示例：在回合结束时检查 Spring 事务
 
@@ -33,18 +47,21 @@ if not changes["ok"] or not changes["diff"]:
     sys.exit(0)
 
 result = decide(
-    state={"diff": changes["diff"]},
-    questions={
-        "transaction_kafka": {
-            "type": "noul",
-            "instructions": (
-                "Spring @Transactional 事务方法内是否直接调用 Kafka 客户端发送消息？"
-                "事务提交后通过事件监听器发送属于合规行为。忽略已删除的代码。"
-            ),
-        }
-    },
+    input=changes["diff"],
+    questions=[{
+        "name": "transaction_kafka",
+        "type": "predicate",
+        "instructions": (
+            "Spring @Transactional 事务方法内是否直接调用 Kafka 客户端发送消息？"
+            "事务提交后通过事件监听器发送属于合规行为。忽略已删除的代码。"
+        ),
+    }],
 )
-if result["ok"] and result["answers"]["transaction_kafka"]["noul"] >= 0.85:
+if not result["ok"]:
+    sys.exit(0)
+
+answer = result["answers"][0]
+if answer["type"] == "predicate" and answer["probability"] >= 0.85:
     print(json.dumps({
         "decision": "block",
         "reason": "请将 Kafka 消息发送移到事务提交后的事件监听器或回调中。"
@@ -71,24 +88,41 @@ if result["ok"] and result["answers"]["transaction_kafka"]["noul"] >= 0.85:
 - 未跟踪文件和没有 HEAD 的工作区提供受限的文本片段。总预算为 8,000 个字符。发生裁剪时 `truncated` 为真，脚本可以分批读取。需要完整审查时，请同时检查裁剪标记和跳过列表。
 - 获取差异只访问本地文件。脚本调用 `decide` 时，传入的内容才会发给配置的模型服务。仅提交判断所需的内容。
 
-## 调用 Jev
+## 提交问题
 
-`decide(state, questions, timeout_ms=None)` 接受非空文本或字典作为 `state`。一次可以提交 1 至 12 个命名问题。宿主保留问题名称，脚本可以针对每个问题设置不同的阈值和处理动作。
+Python 使用 `decide(input, questions)`。智能体工具 `decision_check` 使用相同的两个参数。输入可以是非空字符串，或者由 `user` 消息组成的数组。结构化数据使用 `input_json`。第一版支持文本和 JSON，不支持图片。
 
-| 问题类型 | 输入 | 常用返回值 |
+```python
+result = decide(
+    input=[{
+        "role": "user",
+        "content": [{"type": "input_json", "data": {"diff": changes["diff"]}}],
+    }],
+    questions=[{
+        "name": "risk",
+        "type": "score",
+        "instructions": "评估改动风险",
+        "levels": [{"label": "低"}, {"label": "中"}, {"label": "高"}],
+    }],
+)
+```
+
+`questions` 接受 1 到 400 个问题。每项需提供 `type` 和 `instructions`。可选的 `name` 最长 64 个字符。答案按问题顺序返回，未命名时 `name` 为 `null`。
+
+| 问题类型 | 需要的附加字段 | 结果 |
 | --- | --- | --- |
-| `noul` | `instructions` 描述是非问题，可用 `criteria` 定义真假含义 | `noul` 为肯定答案的概率 |
-| `choice` | `instructions` 加上选项名称到描述的 `criteria` 字典 | `choice` 和 `confidence` |
-| `score` | `instructions` 加上按评分顺序排列的 `criteria` 文本列表 | `score` 和 `confidence` |
+| `predicate` | 无 | `probability` 为肯定答案的概率 |
+| `choice` | `choices` 含 2 到 255 个选项，每项有唯一的字符串或布尔值 `value` 和可选的 `description` | `choice`、`confidence`、`probabilities` |
+| `score` | `levels` 含 2 到 10 个等级，每项有 `label` 和可选的 `description` | `score` 为从 0 开始的等级下标的概率加权平均值，另有 `confidence`、`probabilities` |
 
-成功时读取 `result["answers"][问题名称]`。失败时读取 `result["reason"]`。模型请求会返回 `latencyMs`。常见失败原因包括 `unconfigured`、`invalid_input`、`timeout`、`cancelled`、`network_error` 和 `bridge_unavailable`。本机通信仅在本次命令执行期间有效。
+成功时返回 `ok: true`、`model`、`answers`、`latencyMs` 和服务提供的 `usage`。单个答案可能为 `refusal`，读取具体字段前请检查答案类型。请求体上限为 1 MiB，问题数组紧凑序列化后上限为 128000 个字符。Python 本地通信的 1 MiB 限制还包括调用封装。宿主不会静默裁剪主动提交的输入。
 
-宿主沿用 Jev 的输入裁剪规则，状态文本及字段名合计最多约 12,000 个字符，并限制嵌套深度和节点数量。单次模型请求默认超时 1,500 毫秒，允许指定 200 至 10,000 毫秒。所有调用都受钩子的剩余执行时间限制。钩子自身超时后，脚本可能没有机会处理失败结果。
+## 超时和失败处理
 
-## 配置与智能体工具
+模型请求默认超时 5000 毫秒，可在模型面板设置为 200 到 10000 毫秒。钩子总时限独立生效，钩子提前结束可能使脚本来不及处理返回值。
 
-在宿主配置 Jev 服务地址和密钥，可使用 `CMB_JEV_BASE_URL` 和 `CMB_JEV_API_KEY`。脚本不需要填写上游凭据。获取差异无需配置 Jev。
+失败时读取 `ok: false` 和 `reason`。未启用功能返回 `disabled`，没有可用模型或不属于支持的任务返回 `unconfigured`。参数错误、输入过大、调用取消、本地桥接不可用分别返回 `invalid_input`、`input_too_large`、`cancelled`、`bridge_unavailable`。
 
-配置齐全时，智能体可以使用 `decision_check`，仍受工具白名单限制。它与 Python 的 `decide` 共用问题校验和模型调用逻辑，工具参数名为 `state`、`questions` 和可选的 `timeoutMs`，返回 JSON 字符串。
+遇到 HTTP 401、403、404、429、5xx、网络错误、模型超时或响应结构异常时，本轮后续调用跳过，返回原始错误码（如 `http_429`、`network_error`、`timeout`、`invalid_response`）、`skipped: true` 和 `latencyMs: 0`。下一轮重新尝试。已启用的本地异常规则继续按当前模式运行。钩子自身被取消不会停用其他调用。
 
-设置中的「异常检测模式」及 `CMB_JEV_MODE` 只控制宿主主动发起的异常检测。即使模式为 `off` 或 `shadow`，插件和智能体仍可主动调用 Jev。脚本自行决定是否阻断。宿主的 `[Decision]` 日志仅记录来源、输入规模、耗时及调用状态。脚本的标准输出和错误输出可能进入钩子日志，请勿打印源码或凭据。
+宿主日志记录输入规模、耗时和状态。钩子的标准输出和错误输出可能进入日志，请勿打印源码或凭据。

@@ -1,182 +1,142 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { configureJevDecisionMode } from "../../shared/agent-runtime-limits"
-import { askJev, jevEndpoint, type Questions } from "./client"
-import { getJevConfig, type JevConfig } from "./config"
-import { observeDecisions, recentDecisions, runDecisionPolicy } from "./policy"
+import { decideForTurn, requestDecision } from "./client"
+import { checkDecision } from "./check"
+import type { DecisionInput, Questions } from "./questions"
+import { recentDecisions, runDecisionPolicy } from "./policy"
+import { mockDecisionTurn } from "./test-fixtures"
 
-const config: JevConfig = {
-  mode: "active",
-  baseUrl: "https://test.invalid",
-  apiKey: "private-key",
-  model: "jev"
+const connection = {
+  baseUrl: "https://test.invalid/llm/flash/v1/",
+  apiKey: "private",
+  model: "flash",
+  timeoutMs: 5000
 }
-const questions = {
-  intent: { type: "choice", instructions: "intent?", criteria: { stop: "stop", go: "continue" } },
-  promise: { type: "noul", instructions: "promise?", criteria: { true: "yes", false: "no" } },
-  scale: { type: "score", instructions: "score?", criteria: ["bad", "good"] }
-} as const satisfies Questions
-const answers = {
-  intent: { choice: "go", confidence: 0.94, probabilities: { go: 0.99, stop: 0.01 } },
-  promise: { noul: 0.8 },
-  scale: { score: 0.75, confidence: 0.95, legend: { "0": "bad", "1": "good" } }
-}
+const questions: Questions = [{ name: "promise", type: "predicate", instructions: "promise?" }]
+const answers = [{ name: "promise", type: "predicate", probability: 0.8 }]
+const usage = { input_tokens: 7, output_tokens: 0, total_tokens: 7 }
+const success = () => Response.json({ model: "flash", answers, usage })
 
 afterEach(() => {
-  vi.unstubAllEnvs()
-  vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   vi.useRealTimers()
-  configureJevDecisionMode(undefined)
 })
 
-describe("System One", () => {
-  it("resolves runtime overrides and ignores invalid modes", () => {
-    vi.stubEnv("MAIN_VITE_JEV_BASE_URL", "https://main")
-    vi.stubEnv("CMB_JEV_BASE_URL", "https://runtime")
-    vi.stubEnv("CMB_JEV_MODE", "invalid")
-    vi.stubEnv("CMB_JEV_API_KEY", "key")
-    vi.stubEnv("MAIN_VITE_JEV_MODEL", "main")
-    vi.stubEnv("CMB_JEV_MODEL", "runtime")
-    configureJevDecisionMode("shadow")
-    expect(getJevConfig()).toEqual({
-      mode: "shadow",
-      apiKey: "key",
-      model: "runtime",
-      baseUrl: "https://runtime"
+describe("Decisions API", () => {
+  it("passes JSON without clipping, uses the supplied route and preserves usage", async () => {
+    const send = vi.fn(async () => success())
+    vi.stubGlobal("fetch", send)
+    const input: DecisionInput = [
+      { role: "user", content: [{ type: "input_json", data: { text: "x".repeat(30000) } }] }
+    ]
+    const result = await requestDecision(connection, input, questions)
+    expect(send).toHaveBeenCalledWith(
+      "https://test.invalid/llm/flash/v1/decisions",
+      expect.objectContaining({
+        method: "POST",
+        headers: { Authorization: "Bearer private", "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "flash", input, questions })
+      })
+    )
+    expect(result).toMatchObject({ ok: true, model: "flash", answers, usage })
+  })
+
+  it("rejects missing, mismatched or malformed answers and handles refusal", async () => {
+    const send = vi.fn()
+    vi.stubGlobal("fetch", send)
+    for (const invalid of [
+      [],
+      {},
+      [...answers, ...answers],
+      [{ ...answers[0], probability: 2 }],
+      [{ ...answers[0], name: "different" }],
+      [{ ...answers[0], type: "choice" }]
+    ]) {
+      send.mockResolvedValueOnce(Response.json({ model: "flash", answers: invalid }))
+      expect(await requestDecision(connection, "x", questions)).toMatchObject({
+        ok: false,
+        reason: "invalid_response"
+      })
+    }
+    const refusal = [{ type: "refusal", name: "promise" }]
+    send.mockResolvedValueOnce(Response.json({ model: "flash", answers: refusal }))
+    expect(await requestDecision(connection, "x", questions)).toMatchObject({
+      ok: true,
+      answers: refusal
     })
-    vi.stubEnv("CMB_JEV_MODE", "off")
-    expect(getJevConfig().mode).toBe("off")
   })
 
-  it.each(["", "/", "/v1///", "/v1/systemone/"])("normalizes %s", (suffix) => {
-    expect(jevEndpoint(config.baseUrl + suffix)).toBe(config.baseUrl + "/v1/systemone")
-    expect(jevEndpoint(config.baseUrl + "/systemone/")).toBe(config.baseUrl + "/systemone")
-  })
-
-  it("bounds state and preserves all typed answers", async () => {
+  it.each([401, 403, 404, 429, 503])("shares a %i failure for this turn only", async (status) => {
     const send = vi
       .fn()
-      .mockResolvedValue(Response.json({ answers, model: "jev", usage: { input_tokens: 7 } }))
+      .mockResolvedValueOnce(new Response("", { status }))
+      .mockResolvedValueOnce(success())
     vi.stubGlobal("fetch", send)
-    const result = await askJev(
-      config,
-      { text: "x".repeat(100000), more: { nested: "y" } },
-      questions
-    )
-    expect(result).toMatchObject({ ok: true, model: "jev", answers, usage: { input_tokens: 7 } })
-    const [, init] = send.mock.calls[0]
-    expect(init).toMatchObject({
-      method: "POST",
-      headers: {
-        Authorization: "Bearer private-key",
-        "Content-Type": "application/json"
-      }
+    const turn = mockDecisionTurn()
+    const request = { input: "x", questions }
+    expect(await checkDecision(turn, request, "hook.Stop")).toMatchObject({
+      reason: "http_" + status
     })
-    expect(JSON.parse(init.body)).toEqual({
-      model: "jev",
-      questions,
-      state: { text: "x".repeat(11996) }
+    expect(await checkDecision(turn, request, "decision_check")).toMatchObject({
+      skipped: true,
+      reason: "http_" + status,
+      latencyMs: 0
     })
+    expect(
+      await runDecisionPolicy(turn, { policyId: "host", chars: 0 }, {}, questions, vi.fn())
+    ).toMatchObject({ source: "skipped" })
+    expect(send).toHaveBeenCalledOnce()
+    expect(await decideForTurn(mockDecisionTurn(), "x", questions)).toMatchObject({ ok: true })
   })
 
-  it("accepts a string score legend but rejects non-string labels", async () => {
-    const response = (legend: unknown) =>
-      Response.json({ answers: { scale: { ...answers.scale, legend } } })
-    vi.stubGlobal(
-      "fetch",
-      vi
-        .fn()
-        .mockResolvedValueOnce(response("good"))
-        .mockResolvedValueOnce(response({ "0": 1 }))
-    )
-    const score = { scale: questions.scale }
-    expect(await askJev(config, {}, score)).toMatchObject({
-      ok: true,
-      answers: { scale: { legend: "good" } }
+  it("does not suppress the turn after a 400, oversized input or cancellation", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("", { status: 400 }))
+      .mockResolvedValueOnce(success())
+    vi.stubGlobal("fetch", send)
+    const turn = mockDecisionTurn()
+    expect(await decideForTurn(turn, "x", questions)).toMatchObject({ reason: "http_400" })
+    expect(await decideForTurn(turn, "x".repeat(1048576), questions)).toMatchObject({
+      reason: "input_too_large"
     })
-    expect(await askJev(config, {}, score)).toMatchObject({ ok: false, reason: "invalid_answer" })
+    expect(await decideForTurn(turn, "x", questions, AbortSignal.abort())).toMatchObject({
+      reason: "cancelled"
+    })
+    expect(await decideForTurn(turn, "x", questions)).toMatchObject({ ok: true })
+    expect(send).toHaveBeenCalledTimes(2)
   })
 
-  it("falls back on HTTP, network, JSON and schema failures", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi
-        .fn()
-        .mockResolvedValueOnce(new Response("", { status: 503 }))
-        .mockRejectedValueOnce(new Error("private-key"))
-        .mockResolvedValueOnce(new Response("{"))
-        .mockResolvedValueOnce(Response.json({ answers: {} }))
-        .mockResolvedValueOnce(
-          Response.json({ answers: { ...answers, intent: { choice: "bogus", confidence: 1 } } })
-        )
-    )
-    for (const reason of [
-      "http_503",
-      "network_error",
-      "invalid_json",
-      "invalid_answer",
-      "invalid_answer"
-    ]) {
-      expect(await askJev(config, {}, questions)).toMatchObject({ ok: false, reason })
-    }
-  })
-
-  it("times out during a request and respects caller cancellation", async () => {
+  it("uses the model timeout and suppresses subsequent calls", async () => {
     vi.useFakeTimers()
     vi.stubGlobal(
       "fetch",
       (_: string, { signal }: RequestInit) =>
         new Promise((_, reject) => signal?.addEventListener("abort", reject))
     )
-    const result = askJev(config, {}, questions, { timeoutMs: 40 })
-    await vi.advanceTimersByTimeAsync(40)
-    expect(await result).toMatchObject({ ok: false, reason: "timeout", latencyMs: 40 })
-    const controller = new AbortController()
-    const pending = askJev(config, {}, questions, { signal: controller.signal })
-    controller.abort()
-    expect(await pending).toMatchObject({ ok: false, reason: "cancelled" })
+    const turn = mockDecisionTurn()
+    const result = decideForTurn(turn, "x", questions)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(await result).toMatchObject({ reason: "timeout", latencyMs: 5000 })
+    expect(turn.failure).toBe("timeout")
   })
 
-  it("skips the network without both credentials and endpoint", async () => {
-    const send = vi.fn()
-    vi.stubGlobal("fetch", send)
-    for (const missing of [{ apiKey: "" }, { baseUrl: "" }]) {
-      expect(await askJev({ ...config, ...missing }, {}, questions)).toMatchObject({
-        ok: false,
-        reason: "disabled"
-      })
-    }
-    expect(send).not.toHaveBeenCalled()
-  })
-
-  it("enforces only in active mode and never records raw input or credentials", async () => {
+  it("never logs user input or credentials and only enforces active policies", async () => {
     const log = vi.spyOn(console, "info").mockImplementation(() => undefined)
-    const send = vi.fn(async () => Response.json({ answers }))
+    const send = vi.fn(async () => success())
     vi.stubGlobal("fetch", send)
-    const listener = vi.fn()
-    const unsubscribe = observeDecisions(listener)
-    try {
-      for (const mode of ["off", "shadow", "active"] as const) {
-        const event = await runDecisionPolicy(
-          { ...config, mode },
-          { policyId: "test", chars: 7 },
-          { token: "secret-token", body: "user-text" },
-          questions,
-          ({ intent }) => ({
-            verdict: intent.choice,
-            confidence: intent.confidence,
-            action: "continue",
-            reason: "threshold"
-          })
-        )
-        expect(event.enforced).toBe(mode === "active")
-        expect(recentDecisions().at(-1)).toEqual(event)
-      }
-      expect(send).toHaveBeenCalledTimes(2)
-      expect(listener).toHaveBeenCalledTimes(3)
-      expect(JSON.stringify(log.mock.calls)).not.toMatch(/secret-token|user-text|private-key/)
-    } finally {
-      unsubscribe()
+    for (const mode of ["off", "shadow", "active"] as const) {
+      const event = await runDecisionPolicy(
+        mockDecisionTurn(mode),
+        { policyId: "test", chars: 7 },
+        { body: "user-text" },
+        questions,
+        () => ({ verdict: "yes", confidence: 0.8, action: "continue", reason: "threshold" })
+      )
+      expect(event.enforced).toBe(mode === "active")
+      expect(recentDecisions().at(-1)).toEqual(event)
     }
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/user-text|private/)
   })
 })

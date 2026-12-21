@@ -1,14 +1,17 @@
 import { tool } from "langchain"
+import { getDecisionTurn } from "../../decision/config"
 import { checkDecision, decisionCheckSchema } from "../../decision/check"
 
 export function createDecisionCheckTool() {
   return tool(
     async (input, options) =>
-      JSON.stringify(await checkDecision(input, "decision_check", options.signal)),
+      JSON.stringify(
+        await checkDecision(getDecisionTurn(), input, "decision_check", options.signal)
+      ),
     {
       name: "decision_check",
       description:
-        "Evaluate text or an object with 1–12 named questions. Use noul for yes/no probability, choice for named options, or score for a scale. Returns answers or an unavailable reason.",
+        "Evaluate input with 1–400 questions. Use predicate for yes/no probability, choice with choices, or score with ordered levels. Returns answers in order or a failure reason.",
       schema: decisionCheckSchema
     }
   )

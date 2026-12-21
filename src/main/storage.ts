@@ -53,11 +53,11 @@ import { readdir, rm, mkdir, readFile, writeFile } from "fs/promises"
 import {
   isAgentGraphRecursionLimit,
   isAgentToolStrategy,
-  isJevDecisionMode,
+  isDecisionFeatures,
   normalizeAgentToolStrategy,
-  normalizeJevDecisionMode,
+  normalizeDecisionFeatures,
   type AgentToolStrategy,
-  type JevDecisionMode,
+  type DecisionFeatures,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
   normalizeAgentGraphRecursionLimit,
@@ -116,6 +116,14 @@ import {
   readPluginManifest
 } from "./plugins/manifest"
 import type { BrowserCdpConfig } from "../shared/browser-types"
+import type { DecisionConnection, DecisionTurn } from "./decision/config"
+import {
+  DECISION_TIMEOUT_MIN,
+  DECISION_TIMEOUT_MAX,
+  type DecisionCatalog,
+  type DecisionModel,
+  type DecisionModelDraft
+} from "../shared/decision-model"
 import { getBundledBuiltinModelApiKey } from "./models/builtin-credential"
 import {
   calculateMaxCompatibleOutputTokens,
@@ -2013,6 +2021,88 @@ function assertValidBaseUrl(value: string): string {
   return normalized
 }
 
+type StoredDecisionCatalog = { models: DecisionModel[]; activeId: string | null }
+const decisionKey = (id: string) => "DECISION_API_KEY__" + id
+
+function readDecisionCatalog(): StoredDecisionCatalog {
+  return getSettingsStore().get("decisionModels", {
+    models: [],
+    activeId: null
+  }) as StoredDecisionCatalog
+}
+
+export function getDecisionCatalog(): DecisionCatalog {
+  const { models, activeId } = readDecisionCatalog()
+  const env = parseEnvFile()
+  return {
+    activeId,
+    models: models.map((model) => ({ ...model, hasApiKey: !!env[decisionKey(model.id)] }))
+  }
+}
+
+export function getActiveDecisionTurn(): DecisionTurn | undefined {
+  try {
+    const { models, activeId } = readDecisionCatalog()
+    const selected = models.find((item) => item.id === activeId)
+    if (!selected) return
+    const apiKey = parseEnvFile()[decisionKey(selected.id)]
+    if (!apiKey) return
+    return { features: getStoredDecisionFeatures(), connection: { ...selected, apiKey } }
+  } catch {
+    console.warn("[Decision] Cannot load the selected model")
+    return undefined
+  }
+}
+
+export function resolveDecisionConnection(input: DecisionModelDraft): DecisionConnection {
+  const baseUrl = assertValidBaseUrl(input.baseUrl).replace(/\/+$/, "")
+  const model = input.model.trim()
+  if (!model) throw new Error("模型名称不能为空")
+  const timeoutMs = input.timeoutMs
+  if (
+    !Number.isInteger(timeoutMs) ||
+    timeoutMs < DECISION_TIMEOUT_MIN ||
+    timeoutMs > DECISION_TIMEOUT_MAX
+  )
+    throw new Error("请求超时必须为 200 到 10000 毫秒的整数")
+  const saved = readDecisionCatalog().models.find((item) => item.id === input.id)
+  if (input.id && !saved) throw new Error("找不到该决策模型")
+  // A saved credential is scoped to the original service address.
+  const apiKey =
+    input.apiKey?.trim() || (saved?.baseUrl === baseUrl && parseEnvFile()[decisionKey(saved.id)])
+  if (!apiKey || /[\r\n]/.test(apiKey)) throw new Error("请输入此服务的 API 密钥")
+  return { baseUrl, model, timeoutMs, apiKey }
+}
+
+export function saveDecisionModel(input: DecisionModelDraft): DecisionCatalog {
+  const { apiKey, ...connection } = resolveDecisionConnection(input)
+  const name = input.name.trim()
+  if (!name || typeof input.active !== "boolean") throw new Error("请填写完整的模型配置")
+  const { models, activeId } = readDecisionCatalog()
+  const id = input.id || uuid()
+  if (models.some((m) => m.name === name && m.id !== id)) throw new Error("显示名称已存在")
+  const item = { id, name, ...connection }
+  if (input.apiKey?.trim()) writeEnvFile({ ...parseEnvFile(), [decisionKey(id)]: apiKey })
+  getSettingsStore().set("decisionModels", {
+    models: input.id ? models.map((m) => (m.id === id ? item : m)) : [...models, item],
+    activeId: input.active ? id : activeId === id ? null : activeId
+  })
+  return getDecisionCatalog()
+}
+
+export function removeDecisionModel(id: string): DecisionCatalog {
+  const { models, activeId } = readDecisionCatalog()
+  if (!models.some((item) => item.id === id)) throw new Error("找不到该决策模型")
+  getSettingsStore().set("decisionModels", {
+    models: models.filter((m) => m.id !== id),
+    activeId: activeId === id ? null : activeId
+  })
+  const env = { ...parseEnvFile() }
+  delete env[decisionKey(id)]
+  writeEnvFile(env)
+  return getDecisionCatalog()
+}
+
 export function getCustomModelConfig(): CustomModelConfig | null {
   const configs = getCustomModelConfigs()
   return configs[0] ?? null
@@ -2205,7 +2295,7 @@ export function setStartupView(view: unknown): StartupView {
 const AGENT_GRAPH_RECURSION_LIMIT_KEY = "agentGraphRecursionLimit"
 
 const AGENT_TOOL_STRATEGY_KEY = "agentToolStrategy"
-const JEV_DECISION_MODE_KEY = "jevDecisionMode"
+const DECISION_FEATURES_KEY = "decisionFeatures"
 
 /** Hand-editable in the existing application-data settings.json; read for each Bot run. */
 export function getStoredBotContextBudget(): number {
@@ -2221,18 +2311,18 @@ export function getStoredBotContextBudget(): number {
   }
 }
 
-export function getStoredJevDecisionMode(): JevDecisionMode {
+export function getStoredDecisionFeatures(): DecisionFeatures {
   try {
-    return normalizeJevDecisionMode(getSettingsStore().get(JEV_DECISION_MODE_KEY))
+    return normalizeDecisionFeatures(getSettingsStore().get(DECISION_FEATURES_KEY))
   } catch (error) {
-    console.warn("[Storage] Failed to load Jev decision mode; using active:", error)
-    return normalizeJevDecisionMode(undefined)
+    console.warn("[Storage] Failed to load decision features; using disabled defaults:", error)
+    return normalizeDecisionFeatures(undefined)
   }
 }
 
-export function setStoredJevDecisionMode(value: unknown): JevDecisionMode {
-  if (!isJevDecisionMode(value)) throw new Error("Invalid Jev decision mode")
-  getSettingsStore().set(JEV_DECISION_MODE_KEY, value)
+export function setStoredDecisionFeatures(value: unknown): DecisionFeatures {
+  if (!isDecisionFeatures(value)) throw new Error("Invalid decision features")
+  getSettingsStore().set(DECISION_FEATURES_KEY, value)
   return value
 }
 

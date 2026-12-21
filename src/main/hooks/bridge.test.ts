@@ -1,3 +1,4 @@
+import { mockDecisionTurn } from "../decision/test-fixtures"
 import { delimiter } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { LocalCallBridge } from "../local-call-bridge"
@@ -71,8 +72,7 @@ describe("per-command bridge", () => {
   })
 
   it("cancels an in-flight model request when the hook deadline expires", async () => {
-    vi.stubEnv("CMB_JEV_BASE_URL", "https://test.invalid")
-    vi.stubEnv("CMB_JEV_API_KEY", "private")
+    mockDecisionTurn()
     const send = vi.fn(
       (_url, { signal }) => new Promise((_, reject) => signal.addEventListener("abort", reject))
     )
@@ -84,7 +84,10 @@ describe("per-command bridge", () => {
         env.DEVCLAW_HOOK_TOKEN,
         {
           idOrAlias: "decide",
-          args: { state: "test", questions: { q: { type: "noul", instructions: "Valid?" } } }
+          args: {
+            input: "test",
+            questions: [{ name: "q", type: "predicate", instructions: "Valid?" }]
+          }
         }
       )
       expect(await response.json()).toMatchObject({ result: { ok: false, reason: "cancelled" } })
@@ -94,10 +97,13 @@ describe("per-command bridge", () => {
 
   it("keeps ordinary commands working when a local port is unavailable", async () => {
     vi.spyOn(LocalCallBridge.prototype, "start").mockRejectedValueOnce(new Error("unavailable"))
-    const env: Record<string, string> = { DEVCLAW_HOOK_TOKEN: "stale", CMB_JEV_API_KEY: "key" }
+    const env: Record<string, string> = {
+      DEVCLAW_HOOK_TOKEN: "stale",
+      DECISION_API_KEY__test: "key"
+    }
     await withHookBridge("Stop", {}, env, 1000, undefined, async () => {
       expect(env.DEVCLAW_HOOK_TOKEN).toBeUndefined()
-      expect(env.CMB_JEV_API_KEY).toBeUndefined()
+      expect(env.DECISION_API_KEY__test).toBeUndefined()
       expect(env.PYTHONPATH).toBeTruthy()
     })
   })

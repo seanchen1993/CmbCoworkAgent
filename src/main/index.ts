@@ -95,11 +95,11 @@ import {
 import {
   configureAgentGraphRecursionLimit,
   configureAgentToolStrategy,
-  configureJevDecisionMode,
+  configureDecisionFeatures,
   getAgentToolStrategy,
-  getJevDecisionMode,
+  getDecisionFeatures,
   isAgentToolStrategy,
-  isJevDecisionMode,
+  isDecisionFeatures,
   configureWorkflowWorktreeRemoveTimeoutMinutes,
   configureWorkflowWorktreeTimeoutMinutes,
   getAgentGraphRecursionLimit,
@@ -122,7 +122,7 @@ const GIT_CHANGE_NOTICE_GET_CHANNEL = "app:get-git-change-notice-enabled"
 const GIT_CHANGE_NOTICE_SET_CHANNEL = "app:set-git-change-notice-enabled"
 const AGENT_RUNTIME_SETTINGS_GET_CHANNEL = "app:get-agent-runtime-settings"
 const AGENT_TOOL_STRATEGY_SET_CHANNEL = "app:set-agent-tool-strategy"
-const JEV_DECISION_MODE_SET_CHANNEL = "app:set-jev-decision-mode"
+const DECISION_FEATURES_SET_CHANNEL = "app:set-decision-features"
 const AGENT_RUNTIME_RECURSION_LIMIT_SET_CHANNEL = "app:set-agent-runtime-recursion-limit"
 const WORKFLOW_WORKTREE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-timeout"
 const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-remove-timeout"
@@ -497,7 +497,7 @@ import {
   getStartupView,
   getStoredAgentGraphRecursionLimit,
   getStoredAgentToolStrategy,
-  getStoredJevDecisionMode,
+  getStoredDecisionFeatures,
   getStoredModelRetrySettings,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
   getStoredWorkflowWorktreeTimeoutMinutes,
@@ -507,7 +507,7 @@ import {
   setStartupView,
   setStoredAgentGraphRecursionLimit,
   setStoredAgentToolStrategy,
-  setStoredJevDecisionMode,
+  setStoredDecisionFeatures,
   setStoredModelRetrySettings,
   setStoredWorkflowWorktreeRemoveTimeoutMinutes,
   setStoredWorkflowWorktreeTimeoutMinutes,
@@ -1102,7 +1102,7 @@ if (browserNativeMessagingHostLaunch) {
     configureWorkspaceThreadReaders(() => mainWindow, hasActiveWorkspaceWatcher)
     configureAgentGraphRecursionLimit(getStoredAgentGraphRecursionLimit())
     configureAgentToolStrategy(getStoredAgentToolStrategy())
-    configureJevDecisionMode(getStoredJevDecisionMode())
+    configureDecisionFeatures(getStoredDecisionFeatures())
     configureWorkflowWorktreeTimeoutMinutes(getStoredWorkflowWorktreeTimeoutMinutes())
     configureWorkflowWorktreeRemoveTimeoutMinutes(getStoredWorkflowWorktreeRemoveTimeoutMinutes())
 
@@ -1436,7 +1436,7 @@ if (browserNativeMessagingHostLaunch) {
       return {
         recursionLimit: getAgentGraphRecursionLimit(),
         toolStrategy: getAgentToolStrategy(),
-        jevDecisionMode: getJevDecisionMode(),
+        decisionFeatures: getDecisionFeatures(),
         workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
         workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
       }
@@ -1459,7 +1459,7 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: configureAgentGraphRecursionLimit(persisted),
           toolStrategy: getAgentToolStrategy(),
-          jevDecisionMode: getJevDecisionMode(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
         }
@@ -1483,7 +1483,7 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: getAgentGraphRecursionLimit(),
           toolStrategy: getAgentToolStrategy(),
-          jevDecisionMode: getJevDecisionMode(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: configureWorkflowWorktreeTimeoutMinutes(persisted),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
         }
@@ -1509,7 +1509,7 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: getAgentGraphRecursionLimit(),
           toolStrategy: getAgentToolStrategy(),
-          jevDecisionMode: getJevDecisionMode(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes:
             configureWorkflowWorktreeRemoveTimeoutMinutes(persisted)
@@ -1517,7 +1517,7 @@ if (browserNativeMessagingHostLaunch) {
       }
     )
 
-    ipcMain.handle(JEV_DECISION_MODE_SET_CHANNEL, (event, value: unknown): AgentRuntimeSettings => {
+    ipcMain.handle(DECISION_FEATURES_SET_CHANNEL, (event, value: unknown): AgentRuntimeSettings => {
       if (
         !mainWindow ||
         mainWindow.isDestroyed() ||
@@ -1525,10 +1525,10 @@ if (browserNativeMessagingHostLaunch) {
       ) {
         throw new Error("Agent runtime settings are only available to the main window")
       }
-      if (!isJevDecisionMode(value)) throw new Error("Invalid Jev decision mode")
-      const persisted = setStoredJevDecisionMode(value)
+      if (!isDecisionFeatures(value)) throw new Error("Invalid decision features")
+      const persisted = setStoredDecisionFeatures(value)
       return {
-        jevDecisionMode: configureJevDecisionMode(persisted),
+        decisionFeatures: configureDecisionFeatures(persisted),
         toolStrategy: getAgentToolStrategy(),
         recursionLimit: getAgentGraphRecursionLimit(),
         workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
@@ -1550,7 +1550,7 @@ if (browserNativeMessagingHostLaunch) {
         const persisted = setStoredAgentToolStrategy(value)
         return {
           toolStrategy: configureAgentToolStrategy(persisted),
-          jevDecisionMode: getJevDecisionMode(),
+          decisionFeatures: getDecisionFeatures(),
           recursionLimit: getAgentGraphRecursionLimit(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()

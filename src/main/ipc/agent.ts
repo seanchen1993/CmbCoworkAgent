@@ -195,6 +195,7 @@ import {
   getWorkspaceHooks,
   getEnabledPluginHooks,
   getEnabledSkillHooks,
+  getActiveDecisionTurn,
   getHookLoggingConfig
 } from "../storage"
 import { getDefaultModelConfig, getModelConfigByRef } from "../models/registry"
@@ -535,6 +536,7 @@ import {
   type AgentRunSteerResult,
   startAgentRun,
   type AgentRunDelivery,
+  setCurrentDecisionTurn,
   type AgentRunExecutionContext
 } from "../agent/agent-run-service"
 import {
@@ -6829,6 +6831,12 @@ export function registerAgentHandlers(
       const initialInvokeParsedMetadata = parseStandardThreadMetadata(initialInvokeThread?.metadata)
       const initialInvokeMetadata = initialInvokeParsedMetadata.metadata
       const initialInvokeAgentMode = initialInvokeParsedMetadata.agentMode
+      const decisionTurn =
+        runExecutionContext.source === "desktop" && !isBtwThreadId(threadId)
+          ? getActiveDecisionTurn()
+          : undefined
+      if ((requestedAgentMode ?? initialInvokeAgentMode) !== "workflow")
+        setCurrentDecisionTurn(decisionTurn)
       const orderedInput = Boolean(request.attachmentPresentationV2 || request.attachmentInputs?.partsV2)
       let controls: import("../ordinary-attachment-delivery").AttachmentControls | undefined
       const captureControls = (value: import("../ordinary-attachment-delivery").AttachmentControls) => {
@@ -8699,6 +8707,7 @@ export function registerAgentHandlers(
           const effectiveAgentMode: AgentMode = coordinatorForcedByRequest
             ? "coordinator"
             : (requestedMode ?? (coordinatorFromMetadata ? "coordinator" : metadataAgentMode))
+          setCurrentDecisionTurn(effectiveAgentMode === "workflow" ? undefined : decisionTurn)
           tracer.setExecutionMode(effectiveAgentMode)
           const runtimeTraceContext = tracer.getTraceContext()
           if (

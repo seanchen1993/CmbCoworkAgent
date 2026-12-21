@@ -16,15 +16,24 @@ export const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_DEFAULT = 1
 export const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_MIN = 1
 export const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_MAX = 10
 
-export type JevDecisionMode = "off" | "shadow" | "active"
-export const JEV_DECISION_MODE_DEFAULT: JevDecisionMode = "active"
+export type AnomalyMode = "off" | "shadow" | "active"
+export interface DecisionFeatures {
+  mode: AnomalyMode
+  tool: boolean
+  hooks: boolean
+}
+export const DECISION_FEATURES_DEFAULT: DecisionFeatures = {
+  mode: "off",
+  tool: false,
+  hooks: false
+}
 
 export type AgentToolStrategy = "standard" | "shell-first" | "shell-first-relaxed"
 export const AGENT_TOOL_STRATEGY_DEFAULT: AgentToolStrategy = "standard"
 
 export interface AgentRuntimeSettings {
   toolStrategy: AgentToolStrategy
-  jevDecisionMode: JevDecisionMode
+  decisionFeatures: DecisionFeatures
   recursionLimit: number
   workflowWorktreeTimeoutMinutes: number
   workflowWorktreeRemoveTimeoutMinutes: number
@@ -32,7 +41,7 @@ export interface AgentRuntimeSettings {
 
 let configuredAgentGraphRecursionLimit = AGENT_GRAPH_RECURSION_LIMIT_DEFAULT
 let configuredAgentToolStrategy: AgentToolStrategy = AGENT_TOOL_STRATEGY_DEFAULT
-let configuredJevDecisionMode: JevDecisionMode = JEV_DECISION_MODE_DEFAULT
+let configuredDecisionFeatures: DecisionFeatures = DECISION_FEATURES_DEFAULT
 let configuredWorkflowWorktreeTimeoutMinutes = WORKFLOW_WORKTREE_TIMEOUT_MINUTES_DEFAULT
 let configuredWorkflowWorktreeRemoveTimeoutMinutes =
   WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_DEFAULT
@@ -54,21 +63,27 @@ export function getAgentToolStrategy(): AgentToolStrategy {
   return configuredAgentToolStrategy
 }
 
-export function isJevDecisionMode(value: unknown): value is JevDecisionMode {
-  return value === "active" || value === "shadow" || value === "off"
+export function isDecisionFeatures(value: unknown): value is DecisionFeatures {
+  if (!value || typeof value !== "object") return false
+  const { mode, tool, hooks } = value as Partial<DecisionFeatures>
+  return (
+    (mode === "active" || mode === "shadow" || mode === "off") &&
+    typeof tool === "boolean" &&
+    typeof hooks === "boolean"
+  )
 }
 
-export function normalizeJevDecisionMode(value: unknown): JevDecisionMode {
-  return isJevDecisionMode(value) ? value : JEV_DECISION_MODE_DEFAULT
+export function normalizeDecisionFeatures(value: unknown): DecisionFeatures {
+  return isDecisionFeatures(value) ? value : DECISION_FEATURES_DEFAULT
 }
 
-export function configureJevDecisionMode(value: unknown): JevDecisionMode {
-  configuredJevDecisionMode = normalizeJevDecisionMode(value)
-  return configuredJevDecisionMode
+export function configureDecisionFeatures(value: unknown): DecisionFeatures {
+  configuredDecisionFeatures = normalizeDecisionFeatures(value)
+  return configuredDecisionFeatures
 }
 
-export function getJevDecisionMode(): JevDecisionMode {
-  return configuredJevDecisionMode
+export function getDecisionFeatures(): DecisionFeatures {
+  return configuredDecisionFeatures
 }
 
 export function isAgentGraphRecursionLimit(value: unknown): value is number {

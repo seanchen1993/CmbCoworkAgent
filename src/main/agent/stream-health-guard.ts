@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { createMiddleware } from "langchain"
-import { getJevConfig } from "../decision/config"
+import { getDecisionTurn } from "../decision/config"
 import { recordDecision, runDecisionPolicy } from "../decision/policy"
 import type { ModelRetryInfo } from "../../shared/model-retry-settings"
 import { hasRepetitiveTail } from "./turn-completion-integrity"
@@ -48,8 +48,8 @@ export function createStreamHealthGuard(
   parent?: AbortSignal | null,
   rules: HealthRule[] = [garbled, repetitive]
 ) {
-  const config = getJevConfig()
-  if (config.mode === "off") return undefined
+  const config = getDecisionTurn()
+  if (!config || config.features.mode === "off") return undefined
   const streamId = randomUUID()
   const request = new AbortController()
   const signal = parent ? AbortSignal.any([parent, request.signal]) : request.signal
@@ -60,7 +60,7 @@ export function createStreamHealthGuard(
   let toolIndex = 0
   let reviewing = false
 
-  function sample(lane: Lane): void {
+  const sample = (lane: Lane): void => {
     const window = lanes[lane]
     let severity: Severity = "none"
     for (const rule of rules) {
@@ -72,7 +72,7 @@ export function createStreamHealthGuard(
     const definite = severity === "definite_degenerate"
     const context = {
       policyId: "stream_health",
-      mode: config.mode,
+      mode: config.features.mode,
       chars: window.text.length,
       streamId,
       lane
@@ -88,33 +88,40 @@ export function createStreamHealthGuard(
           : "suspect"
     })
     if (local.enforced) request.abort(new StreamDegenerationError(streamId))
-    if (definite || reviewing || window.cooldown > 0) return
+    if (definite || config.failure || reviewing || window.cooldown > 0) return
     reviewing = true
     void runDecisionPolicy(
       config,
       context,
       { streamId, lane, tail: window.text },
-      {
-        health: {
+      [
+        {
+          name: "health",
           type: "choice",
           instructions:
             "判断流式输出末尾是否已陷入无意义循环或乱码。代码、表格和批量数据的结构重复属于正常输出。",
-          criteria: {
-            degraded_repetition: "无意义复读，没有信息进展",
-            garbled_output: "编码崩坏或无法阅读的乱码",
-            valid_repetitive_content: "正常内容，包括结构重复、仍有进展或无法确定"
-          }
+          choices: [
+            { value: "degraded_repetition", description: "无意义复读，没有信息进展" },
+            { value: "garbled_output", description: "编码崩坏或无法阅读的乱码" },
+            {
+              value: "valid_repetitive_content",
+              description: "正常内容，包括结构重复、仍有进展或无法确定"
+            }
+          ]
+        }
+      ],
+      ([health]) => {
+        if (health.type !== "choice") return
+        return {
+          verdict: String(health.choice),
+          confidence: health.confidence,
+          action:
+            health.choice !== "valid_repetitive_content" && health.confidence >= 0.85
+              ? "abort"
+              : "allow",
+          reason: "semantic_review"
         }
       },
-      ({ health }) => ({
-        verdict: health.choice,
-        confidence: health.confidence,
-        action:
-          health.choice !== "valid_repetitive_content" && health.confidence >= 0.85
-            ? "abort"
-            : "allow",
-        reason: "semantic_review"
-      }),
       reviewSignal
     ).then((event) => {
       reviewing = false

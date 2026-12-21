@@ -1,3 +1,4 @@
+import { mockDecisionTurn } from "../decision/test-fixtures"
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -27,16 +28,16 @@ from devclaw_hooks import decide, get_changed_diff
 
 event = json.load(sys.stdin)
 assert "diff" not in event
-assert not any(k.startswith(("CMB_JEV_", "MAIN_VITE_JEV_")) for k in os.environ)
+assert not any(k.startswith("DECISION_API_KEY__") for k in os.environ)
 files = [path for path in event.get("changed_files", []) if path.endswith(".java")]
 changes = get_changed_diff(files)
 assert changes["ok"]
 if changes["diff"]:
-    result = decide({"diff": changes["diff"]}, {
-        "violation": {"type": "noul", "instructions": "${policy}"}
-    })
+    result = decide(changes["diff"], [
+        {"name": "violation", "type": "predicate", "instructions": "${policy}"}
+    ])
     assert "mode" not in result
-    if result["ok"] and result["answers"]["violation"]["noul"] >= 0.85:
+    if result["ok"] and result["answers"][0]["probability"] >= 0.85:
         print(json.dumps({"decision": "block", "reason": "${policy}"}))
 `
 const source = (body: string) =>
@@ -86,22 +87,23 @@ beforeEach(() => {
     "baseline"
   )
   write("src/Old.java", "old-user-content")
-  vi.stubEnv("CMB_JEV_MODE", "active")
-  vi.stubEnv("CMB_JEV_API_KEY", "private")
-  vi.stubEnv("CMB_JEV_BASE_URL", "https://test.invalid")
+  mockDecisionTurn()
   // Only the decision service is simulated. Use the actual outbound patch as evidence.
   vi.stubGlobal(
     "fetch",
     send.mockReset().mockImplementation((_, init) => {
-      const { state } = JSON.parse(init.body)
+      const { input } = JSON.parse(init.body)
       const direct =
-        state.diff.includes("@Transactional") && state.diff.includes("+    kafkaTemplate.send")
-      return Response.json({ answers: { violation: { noul: direct ? 0.95 : 0.05 } } })
+        input.includes("@Transactional") && input.includes("+    kafkaTemplate.send")
+      return Response.json({
+        model: "flash",
+        answers: [{ name: "violation", type: "predicate", probability: direct ? 0.95 : 0.05 }]
+      })
     })
   )
 })
 afterEach(() => {
-  vi.unstubAllEnvs()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   rmSync(root, { recursive: true, force: true })
 })
@@ -135,18 +137,16 @@ describe("workspace decision policies", () => {
       expect(runRevision).toHaveBeenCalledTimes(repair ? 1 : 2)
       expect(result).toBe(repair ? "passed" : "failed")
       expect(send).toHaveBeenCalledTimes(repair ? 2 : 3)
-      const { state } = JSON.parse(send.mock.calls[0][1].body)
-      expect(state.diff).not.toContain("old-user-content")
-      expect(Object.keys(state)).toEqual(["diff"])
+      const { input } = JSON.parse(send.mock.calls[0][1].body)
+      expect(input).not.toContain("old-user-content")
+      expect(typeof input).toBe("string")
       if (repair)
-        expect(JSON.parse(send.mock.calls[1][1].body).state.diff).toContain(
-          "TransactionalEventListener"
-        )
+        expect(JSON.parse(send.mock.calls[1][1].body).input).toContain("TransactionalEventListener")
     }
   )
 
-  it.each(["off", "shadow"])("lets the script enforce its own policy in %s", async (mode) => {
-    vi.stubEnv("CMB_JEV_MODE", mode)
+  it.each(["off", "shadow"] as const)("respects hook policy in %s", async (mode) => {
+    mockDecisionTurn(mode)
     write(java, violation)
     const result = await runHooks(getWorkspaceHooks(root), "Stop", {
       workspacePath: root,
@@ -176,6 +176,7 @@ describe("workspace decision policies", () => {
   })
 
   it("distinguishes an empty selection, invalid paths and runtime failures", async () => {
+    mockDecisionTurn().connection.timeoutMs = 200
     write(
       "check.py",
       `
@@ -185,9 +186,9 @@ assert get_changed_diff([])["diff"] == ""
 assert get_changed_diff(["src/Old.java"])["reason"] == "invalid_files"
 assert get_changed_diff()["diff"] == ""
 assert decide("test", {})["reason"] == "invalid_input"
-questions = {"q": {"type": "noul", "instructions": "?"}}
-assert decide("x" * 1048576, questions)["reason"] == "invalid_input"
-assert decide("test", questions, timeout_ms=200)["reason"] == "timeout"
+questions = [{"type": "predicate", "instructions": "?"}]
+assert decide("x" * 1048576, questions)["reason"] == "input_too_large"
+assert decide("test", questions)["reason"] == "timeout"
 os.environ["DEVCLAW_HOOK_PORT"] = "bad"
 assert get_changed_diff()["reason"] == "bridge_unavailable"
 print(json.dumps({"decision": "block", "reason": "handled by script"}))
@@ -358,6 +359,6 @@ print(json.dumps({"decision": "block", "reason": "handled by script"}))
       resolveHooks: () => [{ ...hooks[0], event: "PostSkillUse", matcher: "*", if: undefined }]
     })
     expect(result?.blocked).toBe(true)
-    expect(JSON.parse(send.mock.calls[1][1].body).state.diff).toContain(java)
+    expect(JSON.parse(send.mock.calls[1][1].body).input).toContain(java)
   })
 })

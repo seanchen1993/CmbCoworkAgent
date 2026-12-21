@@ -252,7 +252,7 @@ import { getMemoryStore, closeMemoryStore } from "../memory/store"
 import { createMemorySearchTool, createMemoryGetTool } from "../memory/tools"
 import { resolveWorkspaceMemoryDirs } from "../memory/paths"
 import { workspaceFile } from "../hooks/changed-files"
-import { isJevConfigured } from "../decision/config"
+import { getDecisionTurn } from "../decision/config"
 import { createDecisionCheckTool } from "./tools/decision-check-tool"
 import { createSchedulerTool } from "./tools/scheduler-tool"
 import { createSkillEvolutionTool } from "./tools/skill-evolution-tool"
@@ -5206,7 +5206,9 @@ export function getModelInstance(
         withModelStreamCancellation(modelFetch),
         { model: resolvedModel, purpose },
         (diagnostic) => console.log("[Runtime][ModelResponse]", JSON.stringify(diagnostic)),
-        purpose === "agent" ? createStreamHealthGuard : undefined
+        purpose === "agent" && getDecisionTurn(captureThreadId)
+          ? createStreamHealthGuard
+          : undefined
       )
     })
   }
@@ -6579,7 +6581,8 @@ The workspace root is: ${fileRoot}`
   }
 
   const extraTools: RuntimeTool[] = []
-  if (isJevConfigured()) extraTools.push(createDecisionCheckTool())
+  if (!isWorkflowMode && getDecisionTurn(threadId)?.features.tool)
+    extraTools.push(createDecisionCheckTool())
   if (options.enableRequestUserInput) {
     extraTools.push(
       createRequestUserInputTool({
@@ -7849,11 +7852,16 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
   )
 
   backend.setGitWorkflowCommitOnly(false)
-  const mainTools = isCoordinatorMode ? coordinatorWorkerToolsForMain : finalTools
-  // Task-tool subagents must not orchestrate workflows of their own.
-  const workerTools = finalTools.filter(
-    (runtimeTool) => (runtimeTool as { name?: string }).name !== "workflow"
-  )
+  const mainTools = isCoordinatorMode
+    ? [
+        ...coordinatorWorkerToolsForMain,
+        ...finalTools.filter((t) => (t as { name?: string }).name === "decision_check")
+      ]
+    : finalTools
+  const workerTools = finalTools.filter((runtimeTool) => {
+    const name = (runtimeTool as { name?: string }).name
+    return name !== "workflow" && name !== "decision_check"
+  })
   const coordinatorSubagents: ReturnType<typeof buildCoordinatorWorkerSubagents> = []
 
   console.log(

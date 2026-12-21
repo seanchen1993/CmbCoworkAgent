@@ -1,3 +1,4 @@
+import { mockDecisionTurn, choiceAnswer } from "../decision/test-fixtures"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createAgent } from "langchain"
 import { HumanMessage } from "@langchain/core/messages"
@@ -12,9 +13,7 @@ import {
 } from "./stream-health-guard"
 
 beforeEach(() => {
-  vi.stubEnv("CMB_JEV_MODE", "active")
-  vi.stubEnv("CMB_JEV_BASE_URL", "https://jev.test")
-  vi.stubEnv("CMB_JEV_API_KEY", "private")
+  mockDecisionTurn()
   vi.spyOn(console, "info").mockImplementation(() => undefined)
 })
 
@@ -25,7 +24,16 @@ afterEach(() => {
 })
 
 const verdict = (choice: string, confidence = 0.95) =>
-  Response.json({ answers: { health: { choice, confidence } } })
+  Response.json({
+    model: "flash",
+    answers: [
+      choiceAnswer("health", choice, confidence, [
+        "degraded_repetition",
+        "garbled_output",
+        "valid_repetitive_content"
+      ])
+    ]
+  })
 const sql = "INSERT INTO table1 (field1, field2) VALUES ('a', 'b');\n".repeat(15)
 
 describe("stream health", () => {
@@ -86,11 +94,11 @@ describe("stream health", () => {
     ["active", 0.84, false],
     ["shadow", 1, false]
   ] as const)("respects mode %s and confidence %s", async (mode, confidence, aborted) => {
-    vi.stubEnv("CMB_JEV_MODE", mode)
+    mockDecisionTurn(mode)
     vi.stubGlobal("fetch", async () => verdict("degraded_repetition", confidence))
     const guard = createStreamHealthGuard()!
     guard.delta({ reasoning_content: sql })
-    await vi.waitFor(() => expect(recentDecisions().at(-1)?.source).toBe("jev"))
+    await vi.waitFor(() => expect(recentDecisions().at(-1)?.source).toBe("model"))
     expect(guard.signal.aborted).toBe(aborted)
     if (mode === "shadow") {
       guard.delta({ content: "�".repeat(192) })
@@ -99,12 +107,10 @@ describe("stream health", () => {
     }
   })
 
-  it("skips off mode and still detects local corruption without credentials", () => {
-    vi.stubEnv("CMB_JEV_MODE", "off")
+  it("skips disabled checks and preserves local detection during an outage", () => {
+    mockDecisionTurn("off")
     expect(createStreamHealthGuard()).toBeUndefined()
-    vi.stubEnv("CMB_JEV_MODE", "active")
-    vi.stubEnv("CMB_JEV_API_KEY", "")
-    vi.stubEnv("MAIN_VITE_JEV_API_KEY", "")
+    mockDecisionTurn().failure = "http_429"
     const send = vi.fn()
     vi.stubGlobal("fetch", send)
     const guard = createStreamHealthGuard()!

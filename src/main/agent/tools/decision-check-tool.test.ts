@@ -1,96 +1,103 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, expect, it, vi } from "vitest"
 import { recentDecisions } from "../../decision/policy"
 import { decisionCheckSchema } from "../../decision/check"
-import { isJevConfigured } from "../../decision/config"
+import { mockDecisionTurn } from "../../decision/test-fixtures"
 import { createDecisionCheckTool } from "./decision-check-tool"
 
-const questions = {
-  check: { type: "noul", instructions: "Valid?" },
-  category: { type: "choice", instructions: "Classify", criteria: { a: "A", b: "B" } },
-  quality: { type: "score", instructions: "Rate", criteria: ["poor", "good"] }
-} as const
-const input = { state: { text: "secret body" }, questions }
-const send = vi.fn()
-
-beforeEach(() => {
-  vi.stubEnv("CMB_JEV_MODE", "active")
-  vi.stubEnv("CMB_JEV_BASE_URL", "https://test.invalid")
-  vi.stubEnv("CMB_JEV_API_KEY", "secret key")
-  vi.stubGlobal("fetch", send.mockReset())
-})
+const predicate = { name: "check", type: "predicate", instructions: "Valid?" }
+const questions = [
+  predicate,
+  {
+    name: "category",
+    type: "choice",
+    instructions: "Classify",
+    choices: [{ value: false }, { value: "false" }]
+  },
+  {
+    name: "quality",
+    type: "score",
+    instructions: "Rate",
+    levels: [{ label: "poor" }, { label: "good" }]
+  }
+]
+const input = { input: "secret body", questions }
 
 afterEach(() => {
-  vi.unstubAllEnvs()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
-describe("decision_check", () => {
-  it("only accepts 1–12 named, typed questions, text/object state and bounded timeout", () => {
-    const valid = (fields: object) => decisionCheckSchema.safeParse({ ...input, ...fields }).success
-    expect(valid({ state: "text", timeoutMs: 200 })).toBe(true)
-    expect(valid({ timeoutMs: 10000 })).toBe(true)
-    const many = Object.fromEntries(Array.from({ length: 13 }, (_, i) => [i, questions.check]))
-    for (const fields of [
-      { state: [] },
-      { state: false },
-      { questions: {} },
-      { questions: many },
-      { questions: { a: { type: "choice", instructions: "x", criteria: {} } } },
-      { questions: { a: { type: "score", instructions: "x", criteria: [] } } },
-      { questions: { a: { type: "noul", instructions: " " } } },
-      { questions: { a: { ...questions.check, extra: 1 } } },
-      { timeoutMs: 199 },
-      { timeoutMs: 10001 },
-      { timeoutMs: 201.5 },
-      { extra: 1 }
-    ])
-      expect(valid(fields)).toBe(false)
-  })
+it("validates supported Decisions questions without timeout or vendor overrides", () => {
+  const valid = (fields: object) => decisionCheckSchema.safeParse({ ...input, ...fields }).success
+  expect(valid({ questions: Array(400).fill(predicate) })).toBe(true)
+  expect(
+    valid({ input: [{ role: "user", content: [{ type: "input_json", data: { a: 1 } }] }] })
+  ).toBe(true)
+  for (const fields of [
+    { input: [] },
+    { input: false },
+    { input: " " },
+    { questions: [] },
+    { input: [{ role: "user", content: [{ type: "input_image", image_url: "x" }] }] },
+    { questions: Array(401).fill(predicate) },
+    { questions: [{ ...questions[1], choices: [{ value: true }, { value: true }] }] },
+    { questions: [{ ...questions[2], levels: Array(11).fill({ label: "A" }) }] },
+    { questions: [{ ...predicate, name: "a".repeat(65) }] },
+    { timeoutMs: 200 },
+    { question_mode: "joint" }
+  ])
+    expect(valid(fields)).toBe(false)
+})
 
-  it.each(["active", "shadow", "off"])(
-    "returns structured answers and safe telemetry in %s",
-    async (mode) => {
-      vi.stubEnv("CMB_JEV_MODE", mode)
-      const answers = {
-        check: { noul: 0.9 },
-        category: { choice: "a", confidence: 0.8 },
-        quality: { score: 1, confidence: 0.9 }
+it.each(["active", "shadow", "off"] as const)(
+  "returns ordered answers and safe telemetry in %s",
+  async (mode) => {
+    mockDecisionTurn(mode)
+    const answers = [
+      { type: "predicate", name: "check", probability: 0.9 },
+      {
+        type: "choice",
+        name: "category",
+        choice: false,
+        confidence: 0.8,
+        probabilities: [
+          { value: false, probability: 0.9 },
+          { value: "false", probability: 0.1 }
+        ]
+      },
+      {
+        type: "score",
+        name: "quality",
+        score: 0.75,
+        confidence: 0.9,
+        probabilities: [
+          { value: 0, label: "poor", probability: 0.25 },
+          { value: 1, label: "good", probability: 0.75 }
+        ]
       }
-      send.mockResolvedValue(Response.json({ answers }))
-      const tool = createDecisionCheckTool()
-      expect(tool.name).toBe("decision_check")
-      expect(JSON.parse(await tool.invoke(decisionCheckSchema.parse(input)))).toEqual({
-        ok: true,
-        answers,
-        latencyMs: expect.any(Number)
-      })
-      expect(JSON.parse(send.mock.calls[0][1].body)).toMatchObject(input)
-      const event = recentDecisions().at(-1)
-      expect(event).toMatchObject({ policyId: "decision_check", source: "jev", mode: "explicit" })
-      expect(JSON.stringify(event)).not.toContain("secret")
-    }
-  )
-
-  it.each(["unconfigured", "timeout"])("degrades on %s", async (reason) => {
-    if (reason === "unconfigured") {
-      vi.stubEnv("CMB_JEV_API_KEY", "")
-      vi.stubEnv("MAIN_VITE_JEV_API_KEY", "")
-    }
-    send.mockImplementation(
-      (_, { signal }) =>
-        new Promise((_, reject) => {
-          signal.addEventListener("abort", () => reject(signal.reason))
-        })
-    )
-    expect(isJevConfigured()).toBe(reason !== "unconfigured")
-    const result = await createDecisionCheckTool().invoke(
-      decisionCheckSchema.parse({ ...input, timeoutMs: 200 })
-    )
-    expect(JSON.parse(result)).toMatchObject({ ok: false, reason })
-    expect(send).toHaveBeenCalledTimes(reason === "timeout" ? 1 : 0)
-    expect(recentDecisions().at(-1)).toMatchObject({
-      reason,
-      source: reason === "timeout" ? "fallback" : "skipped"
+    ]
+    const send = vi.fn().mockResolvedValue(Response.json({ model: "flash", answers }))
+    vi.stubGlobal("fetch", send)
+    const tool = createDecisionCheckTool()
+    expect(tool.name).toBe("decision_check")
+    expect(JSON.parse(await tool.invoke(decisionCheckSchema.parse(input)))).toEqual({
+      ok: true,
+      model: "flash",
+      answers,
+      latencyMs: expect.any(Number)
     })
-  })
+    expect(JSON.parse(send.mock.calls[0][1].body)).toMatchObject(input)
+    const event = recentDecisions().at(-1)
+    expect(event).toMatchObject({ policyId: "decision_check", source: "model", mode: "explicit" })
+    expect(JSON.stringify(event)).not.toContain("secret")
+  }
+)
+
+it("returns disabled when only hooks are enabled", async () => {
+  mockDecisionTurn().features.tool = false
+  const send = vi.fn()
+  vi.stubGlobal("fetch", send)
+  const result = await createDecisionCheckTool().invoke(decisionCheckSchema.parse(input))
+  expect(JSON.parse(result)).toMatchObject({ ok: false, reason: "disabled" })
+  expect(send).not.toHaveBeenCalled()
 })

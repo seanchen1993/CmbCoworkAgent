@@ -1,9 +1,6 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
-  readonly MAIN_VITE_JEV_BASE_URL?: string
-  readonly MAIN_VITE_JEV_API_KEY?: string
-  readonly MAIN_VITE_JEV_MODEL?: string
   readonly MAIN_VITE_IDLE_MODEL_PROD_BASE_URL?: string
   readonly MAIN_VITE_IDLE_MODEL_PROD_API_KEY?: string
   readonly MAIN_VITE_IDLE_MODEL_UAT_BASE_URL?: string

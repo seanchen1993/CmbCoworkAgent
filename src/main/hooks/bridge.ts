@@ -4,6 +4,7 @@ import { delimiter, join } from "node:path"
 import { z } from "zod"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { checkDecision, decisionCheckSchema } from "../decision/check"
+import { getDecisionTurn } from "../decision/config"
 import { LocalCallBridge } from "../local-call-bridge"
 import { collectDiff } from "./changed-files"
 import type { HookContext } from "./runner"
@@ -45,6 +46,8 @@ export async function withHookBridge<T>(
   parentSignal: AbortSignal | undefined,
   run: () => Promise<T>
 ): Promise<T> {
+  // Capture before starting the HTTP server, including for detached commands.
+  const turn = context.agentId || context.subagent ? undefined : getDecisionTurn(context.sessionId)
   const root = context.workspaceHookCwd ?? context.workspacePath
   const files = context.changedFiles ?? []
   const controller = new AbortController()
@@ -59,7 +62,7 @@ export async function withHookBridge<T>(
         if (name === "decide") {
           const input = decisionCheckSchema.safeParse(args)
           if (!input.success) return invalid
-          return checkDecision(input.data, "hook." + event, signal)
+          return checkDecision(turn, input.data, "hook." + event, signal)
         }
         if (name !== "get_changed_diff") return invalid
         const input = diffSchema.safeParse(args)
@@ -82,7 +85,7 @@ export async function withHookBridge<T>(
   )
 
   for (const key of Object.keys(env)) {
-    if (/^(?:CMB_JEV_|MAIN_VITE_JEV_|DEVCLAW_HOOK_(?:PORT|TOKEN)$)/i.test(key)) delete env[key]
+    if (/^(?:DECISION_API_KEY__|DEVCLAW_HOOK_(?:PORT|TOKEN)$)/i.test(key)) delete env[key]
   }
   try {
     const dir = await pythonModuleDir()

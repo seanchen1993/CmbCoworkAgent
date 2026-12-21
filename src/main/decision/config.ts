@@ -1,48 +1,20 @@
-import {
-  getJevDecisionMode,
-  isJevDecisionMode,
-  type JevDecisionMode
-} from "../../shared/agent-runtime-limits"
+import type { DecisionFeatures } from "../../shared/agent-runtime-limits"
+import type { DecisionModel } from "../../shared/decision-model"
+import { currentDecisionTurn } from "../agent/agent-run-service"
+import { getCurrentHookAgentId } from "../hooks/execution-context"
+import { inSubagentSession } from "../services/subagent-session-capture"
 
-export interface JevConnection {
-  baseUrl: string
+export type DecisionConnection = Pick<DecisionModel, "baseUrl" | "model" | "timeoutMs"> & {
   apiKey: string
-  model: string
 }
 
-export interface JevConfig extends JevConnection {
-  mode: JevDecisionMode
+export interface DecisionTurn {
+  features: DecisionFeatures
+  connection: DecisionConnection
+  failure?: string
 }
 
-export function getJevConfig(): JevConfig {
-  const mode = process.env.CMB_JEV_MODE?.trim()
-  return {
-    ...getJevConnection(),
-    mode: isJevDecisionMode(mode) ? mode : getJevDecisionMode()
-  }
-}
-
-export function isJevConfigured(connection = getJevConnection()): boolean {
-  return Boolean(connection.baseUrl && connection.apiKey)
-}
-
-export function getJevConnection(): JevConnection {
-  const env = process.env
-  return {
-    baseUrl:
-      env.CMB_JEV_BASE_URL?.trim() ||
-      env.MAIN_VITE_JEV_BASE_URL?.trim() ||
-      import.meta.env?.MAIN_VITE_JEV_BASE_URL?.trim() ||
-      "",
-    apiKey:
-      env.CMB_JEV_API_KEY?.trim() ||
-      env.MAIN_VITE_JEV_API_KEY?.trim() ||
-      import.meta.env?.MAIN_VITE_JEV_API_KEY?.trim() ||
-      "",
-    model:
-      env.CMB_JEV_MODEL?.trim() ||
-      env.MAIN_VITE_JEV_MODEL?.trim() ||
-      import.meta.env?.MAIN_VITE_JEV_MODEL?.trim() ||
-      "jev-1.13.0"
-  }
+export function getDecisionTurn(threadId?: string): DecisionTurn | undefined {
+  if (getCurrentHookAgentId() || inSubagentSession()) return undefined
+  return currentDecisionTurn(threadId)
 }

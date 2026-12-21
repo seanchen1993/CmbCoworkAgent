@@ -28,7 +28,7 @@ def _call(name, args):
         if response.status == 200:
             return json.load(response)["result"]
         if response.status == 413:
-            return {"ok": False, "reason": "invalid_input"}
+            return {"ok": False, "reason": "input_too_large"}
     except (TimeoutError, socket.timeout):
         return {"ok": False, "reason": "timeout"}
     except (OSError, http.client.HTTPException, ValueError, OverflowError, KeyError):
@@ -39,12 +39,9 @@ def _call(name, args):
     return {"ok": False, "reason": "bridge_unavailable"}
 
 
-def decide(state, questions, timeout_ms=None):
-    """Evaluate up to 12 named questions. The caller decides how to use answers."""
-    args = {"state": state, "questions": questions}
-    if timeout_ms is not None:
-        args["timeoutMs"] = timeout_ms
-    return _call("decide", args)
+def decide(input, questions):
+    """Evaluate 1–400 Decisions questions. Answers follow the question order."""
+    return _call("decide", {"input": input, "questions": questions})
 
 
 def get_changed_diff(files=None):
