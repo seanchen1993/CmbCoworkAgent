@@ -33,6 +33,7 @@ export interface FeatureReceipt {
   taskId: string
   action: FeatureOperation
   state: "starting" | "active" | "finished" | "failed"
+  terminalPhase?: "stopped" | null
   threadId?: string
   runId?: string
   error?: string
@@ -45,7 +46,7 @@ interface SessionClaim {
   nodeId?: string
 }
 const operationColumns =
-  "id, follow_id AS followId, task_id AS taskId, action, state, thread_id AS threadId, run_id AS runId, error, decision_id AS decisionId"
+  "id, follow_id AS followId, task_id AS taskId, action, state, thread_id AS threadId, run_id AS runId, error, terminal_phase AS terminalPhase, decision_id AS decisionId"
 
 export class BotFeatureStore {
   constructor(
@@ -151,6 +152,9 @@ export class BotFeatureStore {
     }
     return result
   }
+  requestId(taskId: string, key: string) {
+    return createHash("sha256").update(JSON.stringify([taskId, key])).digest("hex")
+  }
   begin(
     owner: FeatureOwner,
     taskId: string,
@@ -158,9 +162,7 @@ export class BotFeatureStore {
     action: FeatureOperation,
     input: unknown
   ) {
-    const id = createHash("sha256")
-      .update(JSON.stringify([taskId, key]))
-      .digest("hex")
+    const id = this.requestId(taskId, key)
     const hash = createHash("sha256")
       .update(JSON.stringify([owner.id, action, input]))
       .digest("hex")

@@ -123,9 +123,9 @@ function readHarnessFeatureContext(threadId: string): HarnessFeatureContext | nu
   }
 }
 
-export function isActiveManagedRunSession(threadId: string): boolean {
+export function isActiveManagedRunSession(threadId: string, expectedRunId?: string): boolean {
   const feature = readHarnessFeatureContext(threadId)
-  if (!feature?.runId) return false
+  if (!feature?.runId || (expectedRunId !== undefined && feature.runId !== expectedRunId)) return false
   try {
     const record = managedRunStore.getRun({
       projectId: feature.projectId,
@@ -821,12 +821,16 @@ export async function startManagedRun(
   })
 }
 
-export async function stopManagedRun(input: ManagedRunStopInput): Promise<boolean> {
+export async function stopManagedRun(
+  input: ManagedRunStopInput,
+  beforeStop?: (current: ManagedRunSnapshot) => void
+): Promise<boolean> {
   const active = managedRunStore.findRunningRun(input.projectId, input.featureId)
   if (active?.snapshot?.status !== "running" || active.snapshot.runId !== input.runId) {
     return false
   }
-  stopRequestedRunIds.add(input.runId)
+  // A conditional stop cannot suspend a launch until the caller validates the final target.
+  if (!beforeStop) stopRequestedRunIds.add(input.runId)
 
   return featureLocks.withKey(featureKey(input.projectId, input.featureId), async () => {
     const current = managedRunStore.findRunningRun(input.projectId, input.featureId)
@@ -834,6 +838,8 @@ export async function stopManagedRun(input: ManagedRunStopInput): Promise<boolea
       stopRequestedRunIds.delete(input.runId)
       return false
     }
+    // A stage launch may have completed while waiting for the existing feature lock.
+    beforeStop?.(current.snapshot)
     const sourceEvent = managedRunStore.appendEvent(current.snapshot, {
       type: "run_stop_requested",
       scope: "global",
@@ -856,7 +862,7 @@ export async function stopManagedRun(input: ManagedRunStopInput): Promise<boolea
     await markTerminal(
       stopped.run,
       "cancelled",
-      "用户停止托管模式，已有会话继续运行但不再自动推进",
+      beforeStop ? "已停止托管的自动推进" : "用户停止托管模式，已有会话继续运行但不再自动推进",
       "run_cancelled",
       stopped.event.eventId,
       "user_stop_requested"

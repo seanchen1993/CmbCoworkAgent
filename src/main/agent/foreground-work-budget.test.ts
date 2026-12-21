@@ -9,7 +9,7 @@ afterEach(() => vi.useRealTimers())
 const receipt = (operation: string) =>
   new ToolMessage({
     tool_call_id: "dispatch",
-    content: JSON.stringify({ kind: "bot-work-receipt", operation, receipt: operation === "bot_work_create" ? { work: { id: "work", botId: "bot", threadId: "thread" }, task: { id: "accepted", botId: "bot", workId: "work", threadId: "thread", state: "queued" } } : { operation: { id: "operation", action: "continue", state: "active", threadId: "thread" } } })
+    content: JSON.stringify({ kind: "bot-work-receipt", operation, receipt: operation === "bot_work_create" ? { work: { id: "work", botId: "bot", threadId: "thread" }, task: { id: "accepted", botId: "bot", workId: "work", threadId: "thread", state: "queued" } } : { action: "send", accepted: true, deliveryState: "queued" } })
   })
 
 describe("main Bot foreground allowance", () => {
@@ -47,7 +47,7 @@ describe("main Bot foreground allowance", () => {
     budget.beforeTool("read_file", {})
     budget.beforeTool("edit_file", {})
     expect(budget.checkFinal()).toBeDefined()
-    budget.afterTool("bot_feature_update", receipt("bot_feature_update"), { action: "continue" })
+    budget.afterTool("bot_feature_update", receipt("bot_feature_update"), { action: "send" })
     expect(budget.checkFinal()).toBeUndefined()
   })
 

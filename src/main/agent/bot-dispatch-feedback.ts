@@ -45,7 +45,7 @@ function acceptedConfirmation(
   let kind: HandoffKind | undefined
   if (schedule) kind = "scheduled"
   else if (call.name === "bot_work_send" || origin?.dispatch === "follow_up" ||
-      (call.name === "bot_feature_update" && call.args.action === "continue")) kind = "continue"
+      (call.name === "bot_feature_update" && call.args.action === "send")) kind = "continue"
   else if (call.name === "bot_work_create" || origin?.dispatch === "create" ||
       call.name === "bot_feature_update") kind = "new"
 
@@ -108,19 +108,10 @@ export function acceptedBotDispatch(name: string, args: unknown, result: unknown
     if (
       name === "bot_feature_update" &&
       record(args) &&
-      typeof args.action === "string" &&
-      ["session", "continue", "manage"].includes(args.action)
+      receipt.action === args.action && receipt.accepted === true && !receipt.error
     ) {
-      const operation = receipt.operation
-      return (
-        record(operation) &&
-        nonempty(operation.id) &&
-        operation.action === args.action &&
-        typeof operation.state === "string" &&
-        ["active", "finished"].includes(operation.state) &&
-        !operation.error &&
-        nonempty(args.action === "manage" ? operation.runId : operation.threadId)
-      )
+      return args.action === "start" ||
+        (args.action === "send" && ["queued", "injected"].includes(String(receipt.deliveryState)))
     }
   } catch {
     /* Not a native successful receipt. */
@@ -166,6 +157,9 @@ export function botDispatchFeedback(
     )
   )
     return
+  // Queued input can still be discarded. Let the model report that distinction.
+  if (calls.some(call => call.name === "bot_feature_update" &&
+    readDispatchReceipt(call.name, results.get(call.id!))?.deliveryState === "queued")) return
   const state = currentBotReplyState(messages)
   if (!state?.requestMessageId || state.internalInput) return undefined
   if (calls.some(call => hasOutstandingBotRequest(call.args, state.requestText))) return

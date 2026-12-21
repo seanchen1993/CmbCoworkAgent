@@ -66,7 +66,7 @@ export function isBotHandoffCall(call: unknown): boolean {
   if (call.name !== "bot_feature_update" || !("args" in call)) return false
   const args = call.args
   return !!args && typeof args === "object" && "action" in args &&
-    ["session", "continue", "manage"].includes(String(args.action))
+    ["start", "send"].includes(String(args.action))
 }
 
 export function isBotContinuationReceipt(result?: {

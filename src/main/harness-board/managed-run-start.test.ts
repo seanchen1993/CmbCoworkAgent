@@ -146,6 +146,7 @@ import { createManagedHarnessSession } from "./auto-mode-action-executor"
 import {
   handleAutoModeAgentCancelled,
   handleAutoModeAgentTurnEnd,
+  isActiveManagedRunSession,
   startManagedRun,
   stopManagedRun,
   validateManagedRunStart
@@ -380,6 +381,19 @@ describe("start managed mode with an existing session", () => {
       expect(metadata().model).toBe("original-model")
     }
   )
+
+  it("verifies the expected managed run and its current session together", async () => {
+    const run = await start()
+    expect(isActiveManagedRunSession("origin", run.runId)).toBe(true)
+    expect(isActiveManagedRunSession("origin", "old-run")).toBe(false)
+    dependencies.threads.set("previous", {
+      ...dependencies.threads.get("origin")!,
+      thread_id: "previous"
+    })
+    expect(isActiveManagedRunSession("previous", run.runId)).toBe(false)
+    await stopManagedRun(run)
+    expect(isActiveManagedRunSession("origin", run.runId)).toBe(false)
+  })
 
   it("uses Ultra for an existing session only while its managed run is active", async () => {
     dependencies.startAgent.mockImplementationOnce(async (request) => {

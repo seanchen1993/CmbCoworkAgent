@@ -471,7 +471,7 @@ import {
   type ThreadGoal
 } from "../agent/goals/types"
 import { scheduleAutoInstallGitHooksForPath } from "../services/git-hook-service"
-import { markHarnessProjectSystemConstraintsLoaded } from "../harness-board/service"
+import { markHarnessProjectSystemConstraintsLoaded, readHarnessFeatureMetadata } from "../harness-board/service"
 import {
   handleAutoModeAgentCancelled,
   handleAutoModeAgentTurnEnd,
@@ -538,6 +538,7 @@ import {
   type AgentRunDelivery,
   type AgentRunExecutionContext
 } from "../agent/agent-run-service"
+import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import {
   assertBotModelCheckpoint,
   assertBotTaskContinuationCheckpoint,
@@ -616,6 +617,8 @@ function canPreviewSystemPrompt(): boolean {
 
 // Track active runs for cancellation
 const activeRuns = new Map<string, AbortController>()
+// A manual turn may reuse a thread whose metadata still names the previous managed run.
+const managedRunByController = new WeakMap<AbortController, string>()
 // A finished model turn can retain its controller during auto-commit and final delivery.
 const completedForegroundRuns = new WeakSet<AbortController>()
 const desktopImageInvokes = new Map<string, Set<AbortController>>()
@@ -1994,6 +1997,8 @@ interface TurnState {
   stopContextCollector: StopHookContextCollector
   autoCommitSnapshot?: AgentGitSnapshot | null
   runToken: string
+  // null records an unmanaged invoke. A restored checkpoint may have no in-memory origin.
+  managedRunId?: string | null
   turnId?: string
   userMessageId?: string
   fileChangeTurnId?: string
@@ -2205,6 +2210,22 @@ function getThreadWorkspacePath(threadId: string): string | undefined {
 function startTurnStateRun(state: TurnState, runToken = uuid()): string {
   state.runToken = runToken
   return state.runToken
+}
+
+function registerManagedContinuation(
+  threadId: string,
+  state: TurnState,
+  controller: AbortController,
+  metadata: unknown
+): void {
+  const feature = readHarnessFeatureMetadata(metadata)
+  if (!feature) return
+  pendingNotificationScheduler.suppressAfterStop(threadId, false)
+  const runId = feature.runId
+  if (!runId || (state.managedRunId !== undefined && state.managedRunId !== runId)) return
+  if (!isActiveManagedRunSession(threadId, runId)) return
+  state.managedRunId = runId
+  managedRunByController.set(controller, runId)
 }
 
 function shouldDisposeTurnState(threadId: string, runToken: string): boolean {
@@ -6738,17 +6759,31 @@ export function registerAgentHandlers(
 
   // Handle agent invocation with streaming. The transport-neutral run body is
   // registered here; the IPC listener below is only an adapter into this path.
-  registerActiveAgentRunInspector(hasActiveAgentRun)
+  registerActiveAgentRunInspector(hasActiveAgentRun, (threadId) => {
+    const controller = activeRuns.get(threadId)
+    const preparer = currentRunMessagePreparers.get(threadId)
+    return {
+      canSteer: !!controller && !controller.signal.aborted && !!preparer &&
+        preparer.runToken === getLocalThreadRunLease(threadId)?.runId &&
+        isCurrentRunMessageQueueOwner(threadId, preparer.runToken) && goalManager.get(threadId)?.status !== "active",
+      managedRunId: controller && managedRunByController.get(controller),
+      backgroundShell: LocalSandbox.hasActiveBackgroundTasks(threadId)
+    }
+  })
   // Same abort the Stop button's ordinary path takes; exposed so a caller that
   // only knows "this thread has a background run" can reach it without owning
   // the stream. See cancelActiveAgentRun.
-  registerActiveAgentRunCanceller((threadId) => {
+  registerActiveAgentRunCanceller((threadId, expectedRunId) => {
     const controller = activeRuns.get(threadId)
     if (!controller) return false
-    LocalSandbox.cancelBackgroundTasks(threadId, { threadRunOwner: "desktop" })
     const activeRunToken = turnStates.get(threadId)?.runToken
+    const lease = getLocalThreadRunLease(threadId)
+    if (expectedRunId !== undefined && (lease?.runId !== expectedRunId || activeRunToken !== expectedRunId))
+      return false
+    LocalSandbox.cancelBackgroundTasks(threadId, { threadRunOwner: expectedRunId && lease ? lease.owner : "desktop" })
     if (activeRunToken) flushPendingStreamTranscriptMessages(threadId, activeRunToken)
-    controller.abort()
+    if (expectedRunId === undefined) controller.abort()
+    else stopDesktopRun(controller)
     handleAutoModeAgentCancelled(threadId)
     return true
   })
@@ -7436,6 +7471,17 @@ export function registerAgentHandlers(
             const nextRunToken = startTurnStateRun(nextTurnState, nextInvokeRunToken)
             const nextAbortController = new AbortController()
             activeRuns.set(threadId, nextAbortController)
+            const feature = readHarnessFeatureMetadata(latestMetadata)
+            const isSummary = isTrustedCoordinatorNotificationInvoke || isWorkflowNotificationInvoke
+            nextTurnState.managedRunId = null
+            if (feature?.runId && (managedExecution === true ||
+              (isSummary && isActiveManagedRunSession(threadId, feature.runId)))) {
+              nextTurnState.managedRunId = feature.runId
+              managedRunByController.set(nextAbortController, feature.runId)
+            }
+            // Lift a previous Stop only after a new turn owns the thread, never for a summary.
+            if (feature && !isSummary && !isBotInternalTurnInvoke)
+              pendingNotificationScheduler.suppressAfterStop(threadId, false)
             streamChannelByRunController.set(nextAbortController, channel)
             let nextResolveActiveRunSettled: () => void = () => {}
             const nextActiveRunSettledPromise = new Promise<void>((resolve) => {
@@ -12021,6 +12067,7 @@ export function registerAgentHandlers(
             }
             const nextAbortController = new AbortController()
             activeRuns.set(threadId, nextAbortController)
+            registerManagedContinuation(threadId, nextTurnState, nextAbortController, latestMetadata)
             streamChannelByRunController.set(nextAbortController, channel)
             let nextResolveResumeRunSettled: () => void = () => {}
             const nextResumeRunSettledPromise = new Promise<void>((resolve) => {
@@ -13226,6 +13273,7 @@ export function registerAgentHandlers(
           }
           const nextAbortController = new AbortController()
           activeRuns.set(threadId, nextAbortController)
+          registerManagedContinuation(threadId, nextTurnState, nextAbortController, metadata)
           streamChannelByRunController.set(nextAbortController, channel)
           let nextResolveInterruptRunSettled: () => void = () => {}
           const nextInterruptRunSettledPromise = new Promise<void>((resolve) => {

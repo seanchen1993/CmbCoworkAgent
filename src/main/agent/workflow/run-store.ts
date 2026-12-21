@@ -1928,6 +1928,7 @@ function workflowRunDirForAuthority(
 }
 
 interface WorkflowRunIndexCache {
+  incomplete?: boolean
   entries: Map<string, WorkflowRunIndexEntry>
   summaries: Map<string, WorkflowRunSummary>
   summarySizes: Map<string, number>
@@ -2595,6 +2596,7 @@ async function ensureWorkflowRunIndexDiscovered(
           }
         }
         if (discoveredRunDirs.size === 0) {
+          mutable.incomplete = false
           mutable.entries.clear()
           clearCachedWorkflowRunSummaries(mutable)
           mutable.sortedEntries = []
@@ -2708,6 +2710,7 @@ async function ensureWorkflowRunIndexDiscovered(
             return { runId, sourceDir, summary }
           }
         )
+        mutable.incomplete = repaired.some(entry => !entry.summary)
         for (const { runId, sourceDir, summary } of repaired) {
           if (!summary) {
             changed = mutable.entries.delete(runId) || changed
@@ -3148,23 +3151,30 @@ async function mayHaveWorkflowHistory(workspacePath: string, threadId: string): 
 export async function findUndeliveredTerminalRunAsync(
   workspacePath: string,
   threadId: string,
-  isEligible?: (run: PersistedWorkflowRun) => boolean
+  isEligible?: (run: PersistedWorkflowRun) => boolean,
+  strict = false
 ): Promise<PersistedWorkflowRun | null> {
   try {
     if (!await mayHaveWorkflowHistory(workspacePath, threadId)) return null
     const cache = await ensureWorkflowRunIndexDiscovered(workspacePath, threadId)
+    if (strict && cache.incomplete) {
+      cache.discovered = false
+      throw new Error("Workflow 记录读取不完整")
+    }
     const pending = cache.pendingNotificationRunIds
     if (!pending || pending.size === 0) return null
     const ordered = (cache.sortedEntries ??= Array.from(cache.entries.values()).sort(byNewestRun))
     for (const entry of ordered) {
       if (!pending.has(entry.runId)) continue
       const run = await loadWorkflowRunAsync(workspacePath, threadId, entry.runId)
+      if (strict && !run) throw new Error("Workflow 待汇总记录无法读取")
       if (!run || run.status === "running" || run.notificationDelivered) continue
       if (isEligible && !isEligible(run)) continue
       return run
     }
     return null
   } catch (error) {
+    if (strict) throw error
     console.warn("[Workflow] Failed to scan asynchronously for pending notification:", error)
     return null
   }

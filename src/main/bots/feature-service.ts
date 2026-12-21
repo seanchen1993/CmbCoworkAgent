@@ -35,12 +35,14 @@ import { imRemoteApprovalService } from "../services/im/remote-approval-service"
 import { hasPendingApprovalForRuntimeThread } from "../agent/runtime"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
 import {
+  liveThreadBackgroundActivity,
   readThreadBackgroundActivity,
   type ThreadBackgroundActivity
 } from "../agent/thread-background-activity"
 import {
   startAgentRun,
   hasActiveTopLevelAgentRun,
+  inspectAgentRunControls,
   type AgentRunDelivery,
   type AgentRunExecutionContext,
   type AgentRunRequest,
@@ -104,8 +106,11 @@ function verifySessionAccess(
   owner: FeatureOwner | undefined,
   thread: ProjectThread,
   claim: { followId: string; incarnation: string } | undefined,
-  channelGrantState: string | null
+  channelGrantState: string | null,
+  projectAccess = false
 ) {
+  if (claim && claim.incarnation !== thread.incarnation) throw new Error("原项目会话已被替换")
+  if (projectAccess) return thread
   if (
     (channelGrantState && channelGrantState !== "revoked") ||
     (!claim && (channelGrantState || thread.channelOwned))
@@ -113,7 +118,6 @@ function verifySessionAccess(
     throw new Error("该项目会话属于单独授权的招乎渠道")
   if ((claim && claim.followId !== owner?.id) || (thread.followId && thread.followId !== owner?.id))
     throw new Error("该项目会话属于其他对话")
-  if (claim && claim.incarnation !== thread.incarnation) throw new Error("原项目会话已被替换")
   return thread
 }
 export function listAccessibleFeatureThreads(
@@ -142,8 +146,14 @@ export function listAccessibleFeatureThreads(
   }
   return threads
 }
-export function checkFeatureThread(host: LocalBotHost, owner: FeatureOwner, threadId: string) {
+export function projectFeatureThread(host: LocalBotHost, projectId: string, slug: string, threadId: string) {
+  const thread = projectThread({ projectId, slug }, getThreadCore(threadId))
+  return verifySessionAccess(undefined, thread, host.featureStore.sessionClaims([threadId]).get(threadId), null, true)
+}
+
+export function checkFeatureThread(host: LocalBotHost, owner: FeatureOwner, threadId: string, projectAccess = false) {
   host.featureStore.owner(owner.id)
+  if (projectAccess) return projectFeatureThread(host, owner.projectId, owner.slug, threadId)
   const grant = imRemoteAccessService.getThreadGrant(threadId)
   return verifySessionAccess(
     owner,
@@ -156,10 +166,18 @@ export function addFeatureSession(
   host: LocalBotHost,
   owner: FeatureOwner,
   threadId: string,
-  nodeId?: string
+  nodeId?: string,
+  projectAccess = false
 ) {
   const thread = projectThread(owner, getThreadCore(threadId))
   const grant = imRemoteAccessService.getThreadGrant(threadId)
+  // A project command may use a session without changing an existing delivery or ownership claim.
+  if (projectAccess) {
+    const claim = host.featureStore.sessionClaims([threadId]).get(threadId)
+    verifySessionAccess(owner, thread, claim, grant?.state ?? null, true)
+    if ((claim && claim.followId !== owner.id) || (thread.followId && thread.followId !== owner.id) ||
+        grant || thread.channelOwned) return
+  }
   if (grant && grant.state !== "revoked") throw new Error("该项目会话已授权给其他招乎渠道")
   if (thread.followId && thread.followId !== owner.id) throw new Error("该项目会话属于其他对话")
   host.featureStore.addSession(owner, threadId, thread.incarnation, nodeId)
@@ -211,7 +229,7 @@ function sessionStatus(
   }
 }
 async function readFeatureSessions(
-  host: LocalBotHost, projectId: string, slug: string, owner?: FeatureOwner
+  host: LocalBotHost, projectId: string, slug: string, owner?: FeatureOwner, projectAccess = false
 ): Promise<BotFeatureSession[]> {
   const identity = { projectId, slug }
   const rows = getFeatureThreadSummaries(projectId, slug)
@@ -224,7 +242,7 @@ async function readFeatureSessions(
           owner,
           projectThread(identity, row),
           claims.get(row.thread_id),
-          row.channelGrantState
+          row.channelGrantState, projectAccess
         )
       )
     } catch {
@@ -241,7 +259,7 @@ async function readFeatureSessions(
       candidates.slice(start, start + 4).map(async (thread) => {
         let activity: ThreadBackgroundActivity | undefined
         try {
-          activity = await readThreadBackgroundActivity(thread.row.thread_id, thread.workspace)
+          activity = await readThreadBackgroundActivity(thread.row.thread_id, thread.workspace, undefined, true, projectAccess)
         } catch {
           // Unknown is not idle: a temporarily unreadable index must not imply termination.
         }
@@ -259,7 +277,7 @@ async function readFeatureSessions(
     const claim = currentClaims.get(row.thread_id)
     let thread: ProjectThread
     try {
-      thread = verifySessionAccess(owner, projectThread(identity, row), claim, row.channelGrantState)
+      thread = verifySessionAccess(owner, projectThread(identity, row), claim, row.channelGrantState, projectAccess)
     } catch {
       continue
     }
@@ -272,7 +290,7 @@ async function readFeatureSessions(
     sessions.push(sessionStatus(host, thread, background, thread.feature.nodeId ?? claim?.nodeId))
     listed.add(row.thread_id)
   }
-  for (const own of owner ? host.featureStore.sessions(owner.id) : []) {
+  for (const own of owner && !projectAccess ? host.featureStore.sessions(owner.id) : []) {
     if (!listed.has(own.threadId))
       sessions.push({
         threadId: own.threadId,
@@ -306,11 +324,26 @@ export function buildFeatureSnapshotSync(
   }
   for (const { thread_id: threadId } of getFeatureThreadSummaries(projectId, slug)) {
     const phase = host.featureTurns.phase(threadId)
-    if (phase === "running" || hasActiveTopLevelAgentRun(threadId) || getLocalThreadRunLease(threadId))
+    if (
+      !sessionRunning &&
+      (phase === "running" ||
+        hasActiveTopLevelAgentRun(threadId) ||
+        getLocalThreadRunLease(threadId) ||
+        liveThreadBackgroundActivity(threadId) ||
+        inspectAgentRunControls(threadId).backgroundShell)
+    )
       sessionRunning = true
     if (hasPendingHumanGateForThread(threadId) && !attentions.some(item => item.kind === "human_gate" && item.threadId === threadId))
       attentions.push({ kind: "human_gate", label: "待项目确认", threadId })
-    if (phase === "approval" || hasPendingApprovalForRuntimeThread(threadId) || approvalDecisionBroker.list(threadId).length > 0)
+    const approvals = approvalDecisionBroker.list(threadId)
+    for (const { request } of approvals) {
+      const commit = request.operation === "git_commit"
+      const detail = (commit ? request.suggestedCommitMessage : request.command || request.filePath) || request.reason
+      attentions.push({ kind: "approval", label: commit ? "待确认 Git 提交" : "待审批",
+        detail: detail?.trim().slice(0, 240), threadId })
+    }
+    if (!approvals.length && !attentions.some(item => item.kind === "human_gate" && item.threadId === threadId) &&
+        (phase === "approval" || hasPendingApprovalForRuntimeThread(threadId)))
       attentions.push({ kind: "approval", label: "待审批", threadId })
     if (phase === "question" || summarizePendingUserInputForRuntimeThread(threadId).count)
       attentions.push({ kind: "question", label: "待回答", threadId })
@@ -333,7 +366,7 @@ export function refreshFeatureStage(host: LocalBotHost, projectId: string, slug:
   if (existing) return observeCompletion ? existing.then(() => refreshFeatureStage(host, projectId, slug, true)) : existing
   const read = (async () => {
     const knownRun = featureRuns.get(host)?.get(key)
-    const run = managedRunStore.getLatestRun(projectId, slug)
+    const run = managedRunStore.findRunningRun?.(projectId, slug)?.snapshot ?? managedRunStore.getLatestRun(projectId, slug)
     setFeatureRun(host, projectId, slug, run)
     if (knownRun !== run && (knownRun?.runId !== run?.runId || knownRun?.status !== run?.status))
       host.featureBoardChanged()
@@ -362,10 +395,14 @@ export function refreshFeatureStage(host: LocalBotHost, projectId: string, slug:
   return read
 }
 
-export async function readFeatureSnapshotFull(host: LocalBotHost, projectId: string, slug: string, workId?: string) {
+export async function readFeatureSnapshotFull(host: LocalBotHost, projectId: string, slug: string, workId?: string, projectAccess = false) {
   const owner = workId ? host.featureStore.owner(workFeatureOwnerId(workId)) : undefined
-  const [, sessions] = await Promise.all([refreshFeatureStage(host, projectId, slug), readFeatureSessions(host, projectId, slug, owner)])
+  const [, sessions] = await Promise.all([refreshFeatureStage(host, projectId, slug), readFeatureSessions(host, projectId, slug, owner, projectAccess)])
   return { ...buildFeatureSnapshotSync(host, projectId, slug), title: owner?.title, sessions }
+}
+
+function projectOperation(owner: FeatureOwner, op: FeatureReceipt) {
+  return Boolean(owner.spaceId && !isBoardFeatureTaskId(op.taskId))
 }
 
 function nativeRun(owner: FeatureOwner, runId: string) {
@@ -456,8 +493,8 @@ export function bindManagedFeatureSession(
   )
     throw new Error("此托管运行不属于原 Feature 交办")
   const thread = projectThread(owner, getThreadCore(threadId))
-  if (thread.feature.runId !== input.runId) checkFeatureThread(host, owner, threadId)
-  addFeatureSession(host, owner, threadId, input.nodeId)
+  if (thread.feature.runId !== input.runId) checkFeatureThread(host, owner, threadId, projectOperation(owner, op))
+  addFeatureSession(host, owner, threadId, input.nodeId, projectOperation(owner, op))
 }
 function notice(
   host: LocalBotHost,
@@ -509,6 +546,13 @@ function notice(
   host.featureChanged(owner)
   notifyRemoteThreadChanged()
 }
+export function notifyDiscardedFeatureInput(host: LocalBotHost, operationId: string) {
+  const op = host.featureStore.receipt(operationId)
+  const source = executionOwner(host, op)
+  if (source.task?.mockSource && !featureImBinding(host, source)) return
+  notice(host, source, operationId + "/discarded", "补充要求未送达原执行轮次，请核对当前会话。")
+}
+
 export function publishFeatureRun(run: ManagedRunSummary) {
   const host = currentLocalBotHost()
   if (!host) return
@@ -563,7 +607,7 @@ function featureDecisionRoute(
 ): BotInteractionRoute | undefined {
   const source = executionOwner(host, op)
   const { owner, task } = source
-  const thread = checkFeatureThread(host, owner, threadId)
+  const thread = checkFeatureThread(host, owner, threadId, projectOperation(owner, op))
   const registered = featureImBinding(host, source)
   const event = task?.mockSource?.eventId ? host.imGateway.event(task.mockSource.eventId) : undefined
   if (!registered?.binding.conversationKey)
@@ -583,7 +627,7 @@ function featureDecisionRoute(
       binding.binding.version !== registered.binding.version
     )
       return false
-    const current = checkFeatureThread(host, owner, threadId)
+    const current = checkFeatureThread(host, owner, threadId, projectOperation(owner, op))
     return (
       current.incarnation === thread.incarnation &&
       current.workspace === thread.workspace &&
@@ -643,7 +687,7 @@ export function observeDecisions() {
     try {
       source = executionOwner(host, op)
       if (source.owner.projectId !== note.projectId || source.owner.slug !== note.featureId) return
-      thread = checkFeatureThread(host, source.owner, note.sourceThreadId)
+      thread = checkFeatureThread(host, source.owner, note.sourceThreadId, projectOperation(source.owner, op))
     } catch {
       return
     }
@@ -711,7 +755,7 @@ export async function startFeatureTurn(
   const { owner, task, work, replyThreadId } = ownerCtx
   observeDecisions()
   const threadId = request.threadId
-  const thread = checkFeatureThread(host, owner, threadId)
+  const thread = checkFeatureThread(host, owner, threadId, projectOperation(owner, op))
   if (op.runId ? thread.feature.runId !== op.runId : op.threadId !== threadId)
     throw new Error("Feature 会话执行归属已变化")
   const valid = await (
@@ -722,7 +766,7 @@ export async function startFeatureTurn(
     await requireIdleManagedSession({ projectId: owner.projectId, featureId: owner.slug, threadId })
   const verify = () => {
     const currentOwner = executionOwner(host, op)
-    const current = checkFeatureThread(host, owner, threadId)
+    const current = checkFeatureThread(host, owner, threadId, projectOperation(owner, op))
     if (current.incarnation !== thread.incarnation || current.workspace !== thread.workspace)
       throw new Error("项目会话或工作区已变化，请重新选择")
     if (op.runId && current.feature.runId !== op.runId) throw new Error("托管会话归属已变化")
