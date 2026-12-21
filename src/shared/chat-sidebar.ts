@@ -2,6 +2,9 @@ import { isLocalWorkConversation, isRegularChatThread } from "./thread-search-sc
 import type { ThreadIncarnationSnapshot } from "./thread-incarnation"
 
 export const MAX_CHAT_PINS = 20
+export const RECENT_CHAT_LIMIT = 5
+// Even if every pin was opened last, retain five ordinary conversations.
+export const CHAT_HISTORY_LIMIT = MAX_CHAT_PINS + RECENT_CHAT_LIMIT
 export type SidebarSort = "created" | "updated"
 export interface SidebarCursor {
   time: number
@@ -44,6 +47,7 @@ export interface SidebarPreferences {
   temporary: boolean
   unavailable?: boolean
   lastChat?: SidebarIdentity
+  recent?: SidebarIdentity[]
   revision: number
   sort: SidebarSort
   pins: SidebarIdentity[]

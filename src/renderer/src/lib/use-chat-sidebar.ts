@@ -1,4 +1,5 @@
-import { useEffect, useSyncExternalStore } from "react"
+import { useEffect, useMemo, useSyncExternalStore } from "react"
+import { recentChats, useChatVisits } from "./chat-visits"
 import { SidebarDirectory } from "./chat-sidebar-directory"
 import { observeSidebarChanges } from "./chat-sidebar-events"
 import { useAppStore } from "./store"
@@ -55,5 +56,15 @@ export function useChatSidebar(enabled: boolean, currentId: string | null) {
   useEffect(() => {
     if (enabled && currentId) directory.invalidate(currentId)
   }, [directory, enabled, currentId, account, view.preferences?.sort])
-  return { directory, view }
+  const local = useChatVisits((state) =>
+    enabled && state.session === view.preferences?.session ? state.visits : undefined
+  )
+  const recent = useMemo(
+    () =>
+      enabled && view.preferences
+        ? recentChats(local ?? [], view.recent, view.preferences.pins)
+        : [],
+    [enabled, local, view.recent, view.preferences]
+  )
+  return { directory, view, recent }
 }

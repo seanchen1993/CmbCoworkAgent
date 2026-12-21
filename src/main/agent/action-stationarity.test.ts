@@ -14,6 +14,7 @@ import {
   ACTION_STATIONARITY_HALT_THRESHOLD,
   ACTION_STATIONARITY_NUDGE_THRESHOLD,
   ActionStationarityHaltError,
+  RepeatedToolResults,
   actionStationaritySignature,
   areAgentLoopGuardsEnabled,
   clearActionStationarityState,
@@ -23,6 +24,87 @@ import {
 } from "./action-stationarity"
 
 const TEST_OWNER_KEY = "cmb_subagent_owner_tool_call_id"
+
+describe("settled tool result reminders", () => {
+  const guard = () => new RepeatedToolResults()
+  function settle(
+    scope: RepeatedToolResults,
+    paths: string[],
+    name = "read_file",
+    content = "private output",
+    actual = true
+  ) {
+    const calls = paths.map((path, i) => ({ id: String(i), name, args: { path } }))
+    const results = calls.map((call) => new ToolMessage({ name, tool_call_id: call.id, content }))
+    if (actual) results.forEach((result) => scope.record(result))
+    return scope.consume([new AIMessage({ content: "", tool_calls: calls }), ...results])
+  }
+
+  it("counts a batch once, skips synthetic or changed replies, shares no results across actors", () => {
+    const g = guard()
+    const path = "private input"
+    expect(settle(g, [path, path])).toBeUndefined()
+    expect(settle(g, [path], "read_file", "different")).toBeUndefined()
+    expect(settle(g, [path], "read_file", undefined, false)).toBeUndefined()
+    expect(settle(guard(), [path])).toBeUndefined()
+    const reminder = settle(g, [path])
+    expect(reminder).toContain("read_file")
+    expect(reminder).not.toContain("private")
+    expect(settle(g, [path])).toBeUndefined()
+  })
+
+  it("uses the last ten batches including the current one", () => {
+    for (const gap of [8, 9]) {
+      const g = guard()
+      settle(g, ["a"])
+      for (let i = 0; i < gap; i++) settle(g, [String(i)])
+      expect(Boolean(settle(g, ["a"]))).toBe(gap === 8)
+    }
+  })
+
+  it("resets comparisons on steering, keeps the three-warning cap and stops examining receipts", () => {
+    const g = guard()
+    for (let i = 0; i < 3; i++) {
+      expect(settle(g, ["a"])).toBeUndefined()
+      expect(settle(g, ["a"])).toContain("read_file")
+      g.clearHistory()
+    }
+    const unreadable = new Proxy([], {
+      get() {
+        throw new Error("exhausted")
+      }
+    })
+    g.record(unreadable)
+    expect(g.consume(unreadable)).toBeUndefined()
+    expect(settle(g, ["a"])).toBeUndefined()
+    expect(settle(g, ["a"])).toBeUndefined()
+  })
+
+  it.each([
+    "task_output",
+    "monitor",
+    "task",
+    "write_todos",
+    "read_todos",
+    "manage_scheduler",
+    "wait_for_task",
+    "get_status"
+  ])("does not remind during %s", (name) => {
+    const g = guard()
+    settle(g, ["same"], name)
+    expect(settle(g, ["same"], name)).toBeUndefined()
+  })
+
+  it("skips oversized results and batches with missing receipts", () => {
+    const g = guard()
+    const big = "z".repeat(1024 * 1024 + 1)
+    for (let i = 0; i < 2; i++) {
+      expect(settle(g, ["a"], "read_file", big)).toBeUndefined()
+      g.record(new ToolMessage({ tool_call_id: "missing", content: "missing" }))
+      expect(g.consume([toolResponse()])).toBeUndefined()
+    }
+  })
+})
 
 function toolResponse(name = "read_file", args: Record<string, unknown> = { file_path: "a.ts" }) {
   return new AIMessage({

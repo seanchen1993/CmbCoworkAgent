@@ -25,6 +25,7 @@ import type { DesignHttpObservation } from "../services/design/context-meter"
 import { projectCanvasHistory } from "../services/design/canvas/history-projection"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
 import { createBotDispatchFeedbackMiddleware } from "./bot-dispatch-feedback"
+import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import type { BotDispatchFeedback } from "../../shared/bots/turn-feedback"
 import { getSideThreadContext, getSideThreadLifetimeSignal } from "../ipc/btw-chat"
 import { createSideConversationMiddleware } from "./side-conversation-context"
@@ -65,6 +66,7 @@ import {
 import { withModelResponseDiagnostics } from "./model-response-diagnostics"
 import { contextWindowFromError } from "./context-compaction-recovery"
 import { withModelStreamCancellation } from "./model-stream-cancellation"
+import { createRepetitionMiddleware, repetitionFailure, RepetitionRun, RepetitionTurn } from "./repetition-recovery"
 import { buildPersonalIdentityPrompt, isPersonalMemoryEnabled } from "./personal-context"
 import {
   getDbPath,
@@ -105,7 +107,10 @@ import {
 } from "./context-summarization-middleware"
 import {
   createTurnCompletionGateMiddleware,
+  extractVisibleText,
+  readFinishSignal,
   openNestedCompletionRun,
+  nestedRepetitionRun,
   NESTED_COMPLETION_RUN,
   type TurnFinalDeliveryCheck,
   type TurnCompletionRecoveryCallback
@@ -211,6 +216,7 @@ import {
   ReactAgent,
   SystemMessage,
   ToolInvocationError,
+  type WrapToolCallHook,
   todoListMiddleware,
   anthropicPromptCachingMiddleware,
   humanInTheLoopMiddleware,
@@ -224,7 +230,7 @@ import {
   type RunnableConfig
 } from "@langchain/core/runnables"
 import { createBotResultReportMiddleware } from "./bot-turn-context"
-import { Command, isGraphBubbleUp } from "@langchain/langgraph"
+import { Command, getCurrentTaskInput, getWriter, isGraphBubbleUp } from "@langchain/langgraph"
 import { z } from "zod"
 
 import type * as _lcTypes from "langchain"
@@ -471,7 +477,8 @@ import {
   areAgentLoopGuardsEnabled,
   clearActionStationarityTurn,
   createActionStationarityMiddleware,
-  getActionStationarityHaltError
+  getActionStationarityHaltError,
+  type RepeatedToolResults
 } from "./action-stationarity"
 import { createLspTool } from "./tools/lsp-tool"
 import { createInAppBrowserAgentTools } from "./tools/in-app-browser-tools"
@@ -528,14 +535,16 @@ import {
   type AgentShellAccess
 } from "./agent-registry"
 import {
+  addUsage as addWorkerUsage,
   extractWorkerFinalText,
   extractWorkerVisibleReasoning,
-  extractWorkerUsage,
   isWorkerFinalTextDelta,
+  mergeUsage as mergeWorkerUsage,
   observeSkillUsageFromStream,
   shouldClearWorkerFinalText,
   observeWorkerProgress,
   summarizeWorkerText,
+  workerDraftUsage,
   WorkerValuesSnapshotAccumulator,
   type WorkerValuesSnapshotContext
 } from "./coordinator-worker-stream"
@@ -572,6 +581,7 @@ import { isPlausibleToolName } from "../../shared/tool-name"
 import {
   createTraceCollectorSafely,
   finishTraceInBackground,
+  recordDiscardedUsage,
   runTraceSideEffect,
   type TraceCollector
 } from "./trace/collector"
@@ -2047,21 +2057,25 @@ export function createSkillHookContextMiddleware(
 }
 
 export function createOutputStyleTurnReminderMiddleware(
-  outputStyle: AgentOutputStyle
+  outputStyle: AgentOutputStyle,
+  results?: RepeatedToolResults | (() => RepeatedToolResults | undefined)
 ): ReturnType<typeof createMiddleware> {
   return createTurnReminderMiddleware(
     "outputStyleTurnReminder",
-    getOutputStyleTurnReminder(outputStyle)
+    getOutputStyleTurnReminder(outputStyle),
+    results
   )
 }
 
 export function createToolStrategyTurnReminderMiddleware(
   strategy: AgentToolStrategy,
-  access?: CoordinatorWorkerFilesystemAccess
+  access?: CoordinatorWorkerFilesystemAccess,
+  results?: RepeatedToolResults | (() => RepeatedToolResults | undefined)
 ): ReturnType<typeof createMiddleware> {
   return createTurnReminderMiddleware(
     "toolStrategyTurnReminder",
     getToolStrategyReminder(strategy),
+    results,
     (request) => resolveEffectiveToolStrategy(strategy, request.tools ?? [], access) !== "standard"
   )
 }
@@ -2069,6 +2083,7 @@ export function createToolStrategyTurnReminderMiddleware(
 function createTurnReminderMiddleware(
   name: string,
   reminder: string | null,
+  results?: RepeatedToolResults | (() => RepeatedToolResults | undefined),
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   shouldRemind: (request: any) => boolean = () => true
 ): ReturnType<typeof createMiddleware> {
@@ -2120,6 +2135,8 @@ function createTurnReminderMiddleware(
           additional_kwargs: lastMessage.additional_kwargs,
           response_metadata: lastMessage.response_metadata
         })
+        const receipts = typeof results === "function" ? results() : results
+        receipts?.inheritReceipt(lastMessage, outboundLastMessage)
         return handler({
           ...request,
           messages: [...messages.slice(0, -1), outboundLastMessage]
@@ -2393,7 +2410,8 @@ export function wrapTaskToolWithOwnerMetadata(
   taskTool: DynamicStructuredTool,
   soloTaskTraceManager?: SoloTaskTraceManager,
   captureThreadId?: string,
-  cancelOwnedShellTasks?: (ownerId: string) => Promise<void>
+  cancelOwnedShellTasks?: (ownerId: string) => Promise<void>,
+  repetition?: RepetitionRun
 ): DynamicStructuredTool {
   // The tool() helper aborts before its callback settles. The Task invocation
   // must keep its own cleanup fence before reporting success, failure or abort.
@@ -2407,19 +2425,38 @@ export function wrapTaskToolWithOwnerMetadata(
       }) as ToolRunnableConfig & { toolCallId?: unknown }
       config.signal?.throwIfAborted()
       const invocationOwner = taskInvocationOwnerId(config)
-      const ownerId = invocationOwner.explicit
+      // Trace keys stay normalized. Protected drafts and receipts use the exact dispatch ID.
+      const traceId = invocationOwner.explicit
+      const ownerId = repetition && traceId ? config.toolCall?.id ?? traceId : traceId
       const shellTaskOwnerId = randomUUID()
       const taskInput = (config.toolCall?.args ?? input) as Record<string, unknown>
-      if (ownerId) {
+      if (traceId) {
         soloTaskTraceManager?.startTask({
-          ownerId,
+          ownerId: traceId,
           description:
             typeof taskInput.description === "string" ? taskInput.description : undefined,
           subagentType:
             typeof taskInput.subagent_type === "string" ? taskInput.subagent_type : undefined
         })
       }
-      const completionRun = openNestedCompletionRun()
+      // A reused task id may have a different transcript bucket in the UI.
+      // Do not guess its identity or retract a previous invocation's row.
+      // A re-entered tools node can resume after an external action. It must
+      // not start a new recovery budget without the original child's state.
+      const history = ownerId && repetition?.turn.enabled && !config.configurable?.__pregel_resuming
+        ? getCurrentTaskInput<{ messages?: BaseMessage[] }>(config).messages
+        : undefined
+      const child = ownerId && history &&
+        !history.some(m => ToolMessage.isInstance(m) && m.tool_call_id === ownerId) &&
+        !repetition?.hooks.hasPriorChild?.(ownerId, repetition.streamStartedAt)
+        ? repetition?.child(ownerId, config.signal)
+        : undefined
+      if (child && traceId && soloTaskTraceManager) {
+        child.hooks.onUsage = usage => {
+          if (!soloTaskTraceManager.recordDiscardedUsage(traceId, usage)) repetition?.hooks.onUsage?.(usage)
+        }
+      }
+      const completionRun = openNestedCompletionRun(child)
       const patchedConfig = {
         ...config,
         // Only a real tool-call id may be exposed as renderer attribution.
@@ -2444,13 +2481,21 @@ export function wrapTaskToolWithOwnerMetadata(
         }
       }
       try {
+        let notifyReturned: (() => void) | undefined
         // Pass the ToolCall as input so the original re-derives config.toolCall.id
         // and preserves its Command/task-ToolMessage contract.
-        const invoke = () =>
-          taskTool.invoke(config?.toolCall ?? input, {
+        const invoke = () => {
+          // The tool owns the parent stream. Nested chain callbacks do not inherit its writer.
+          const writer = repetition?.hooks.onTaskPreview && getWriter(config)
+          return taskTool.invoke(config?.toolCall ?? input, {
             ...patchedConfig,
-            callbacks: subagentSessionCallbacks(patchedConfig.callbacks)
+            callbacks: subagentSessionCallbacks(patchedConfig.callbacks, writer && (() => {
+              if (config.signal?.aborted) return
+              writer({ type: "subagent_started", owner: ownerId })
+              notifyReturned = () => writer({ type: "subagent_returned", owner: ownerId })
+            }))
           })
+        }
         const execution =
           captureThreadId && ownerId
             ? withSubagentSessionCapture(
@@ -2464,18 +2509,34 @@ export function wrapTaskToolWithOwnerMetadata(
         )
         config.signal?.throwIfAborted()
         const sanitizedResult = stripTaskSubagentSummarizationState(result)
-        if (ownerId) soloTaskTraceManager?.finishTask(ownerId, "success", sanitizedResult)
+        if (traceId) soloTaskTraceManager?.finishTask(traceId, "success", sanitizedResult)
+        // A thrown disconnect can resume this same child. Only signal an actual return.
+        if (notifyReturned && repetition?.turn.enabled && repetition.hooks.active()) {
+          try {
+            notifyReturned()
+          } catch {
+            // A closed display stream must not change the tool result.
+          }
+        }
         return sanitizedResult
       } catch (error) {
-        if (ownerId) {
+        if (traceId) {
           soloTaskTraceManager?.finishTask(
-            ownerId,
+            traceId,
             isAbortError(error) ? "cancelled" : "error",
             error
           )
         }
+        const failure = child && repetitionFailure(error)
+        if (failure && ownerId && repetition && !config.signal?.aborted && repetition.hooks.active()) {
+          return new ToolMessage({
+            name: "task", tool_call_id: ownerId, status: "error",
+            content: failure.message, additional_kwargs: { cmb_repetition_failure: true }
+          })
+        }
         throw error
       } finally {
+        child?.finishRun()
         completionRun.close()
       }
     }
@@ -2490,7 +2551,8 @@ function stampSubagentOwnerMetadata<T>(
   middleware: T,
   soloTaskTraceManager?: SoloTaskTraceManager,
   captureThreadId?: string,
-  shellSandbox?: LocalSandbox
+  shellSandbox?: LocalSandbox,
+  repetition?: RepetitionRun
 ): T {
   const mw = middleware as { tools?: DynamicStructuredTool[] }
   if (Array.isArray(mw.tools) && mw.tools.length > 0) {
@@ -2504,7 +2566,8 @@ function stampSubagentOwnerMetadata<T>(
             t,
             soloTaskTraceManager,
             captureThreadId,
-            cancelOwnedShellTasks
+            cancelOwnedShellTasks,
+            repetition
           )
         : t
     )
@@ -2726,6 +2789,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     botSkillDispatch = false,
     soloTaskTraceManager,
     actionStationarityTurnId,
+    repetitionRun,
     // PR-12 — optional callback fired-and-forgotten by toolErrorMiddleware
     // when a tool throws. Closed-over context (threadId / workspace /
     // hookScope / onHookResult) lives at the createAgentRuntime layer; this
@@ -2750,6 +2814,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     systemPromptPreviewId?: string
     taskCommitSubject?: ConversationSubject
     onFinalSystemPrompt?: (prompt: string) => void
+    repetitionRun?: RepetitionRun
     onTaskSubagentPromptsResolved?: (prompts: Array<{ name: string; systemPrompt: string }>) => void
     onToolFailureSignal?: (input: RuntimeToolFailure) => FailureFuseDecision | void
     sideConversationSignal?: AbortSignal
@@ -2769,6 +2834,10 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   } = params
 
   const loopGuardsEnabled = areAgentLoopGuardsEnabled()
+  const repetition = loopGuardsEnabled && !managedExecution &&
+    (repetitionRun?.turn.enabled || repetitionRun?.turn.retrying) ? repetitionRun : undefined
+  // A fallback graph without the middleware also has no task-start notifications.
+  if (repetitionRun && !repetition) repetitionRun.hooks.onTaskPreview = undefined
 
   // Only this graph's native filesystem descriptions use its effective strategy.
   // Shared task tools and child runtimes retain the requested preference.
@@ -3198,11 +3267,13 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     return { kind: "runtime", message: describeToolError(error) }
   }
 
-  const toolErrorMiddleware = createMiddleware({
+  const toolErrorMiddleware = (observe?: WrapToolCallHook) => createMiddleware({
     name: "toolErrorCatch",
     wrapToolCall: async (request, handler) => {
       try {
-        return await handler(request)
+        // A separate LangChain wrapper would turn schema and programming
+        // errors into MiddlewareError before this catch could classify them.
+        return await (observe ? observe(request, handler) : handler(request))
       } catch (error) {
         sideConversationSignal?.throwIfAborted()
         // Protection halts are control flow, not tool failures. Propagate
@@ -3264,7 +3335,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           `[Runtime] Recoverable ${recovered.kind} error from tool "${toolName}" handed back to model:`,
           recovered.message
         )
-        return new ToolMessage({
+        const receipt = new ToolMessage({
           content:
             (recovered.kind === "schema"
               ? `Invalid tool arguments: ${recovered.message}\nPlease fix the arguments and try again.`
@@ -3276,6 +3347,12 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           name: toolName,
           status: "error"
         })
+        const owner = observe && (observe === observeChild ? nestedRepetitionRun() : repetition)
+        if (owner?.turn.enabled && !owner.hooks.signal.aborted && owner.hooks.active()) {
+          const rejected = recovered.kind === "schema" || error instanceof ToolInputParsingException
+          owner.results?.record(request.tool && !rejected ? receipt : undefined)
+        }
+        return receipt
       }
     }
   })
@@ -3291,6 +3368,15 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     toolConcurrencyQueueId, shellMonitors, { workflowThreadId: threadId }
   )
 
+  const childTodos = todoListMiddleware()
+  const childFiles = createFsMiddleware()
+  const multi =
+    mainSubagentsEnabled && repetition?.hooks.onChildDiscard && repetition.channels.has("multi")
+      ? repetition
+      : undefined
+  const { wrapToolCall: observeChild, ...childModel } = multi
+    ? createRepetitionMiddleware(nestedRepetitionRun, childTodos.tools?.[0], childFiles.tools)
+    : {}
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const subagentMiddleware: any[] = [
     ...(soloTaskTraceManager ? [soloTaskTraceManager.middleware] : []),
@@ -3307,14 +3393,14 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         ]
       : []),
     ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId, taskCommitSubject)] : []),
-    todoListMiddleware(),
-    createFsMiddleware(),
+    childTodos,
+    childFiles,
     ...(threadId ? [createTaskMmdMiddleware({ threadId, scope: "subagent" })] : []),
     createSkillHookContextMiddleware(filesystemBackend),
     createTurnCompletionGateMiddleware({ todoGateEnabled: false }),
     subagentToolConcurrencyMiddleware,
     ...(toolHookMiddleware ? [toolHookMiddleware] : []),
-    toolErrorMiddleware,
+    toolErrorMiddleware(observeChild),
     createCmbSummarizationMiddleware(subagentSummarizationOptions),
     anthropicPromptCachingMiddleware({ unsupportedModelBehavior: "ignore" }),
     // Same malformed tool-call recovery as the main agent — task subagents call
@@ -3436,18 +3522,20 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         ? { tools: filterTaskSubagentTools(subagent.tools) }
         : {}),
       systemPrompt: appendTaskCompletionAndRepetitionPrompt(subagent.systemPrompt),
-      ...(toolStrategy !== "standard" && !("runnable" in subagent)
+      ...((toolStrategy !== "standard" || multi) && !("runnable" in subagent)
         ? {
             middleware: [
               ...(subagent.middleware ?? []),
               // Per-role tail: the shared filesystem tools are never mutated,
               // and the guard has already removed unavailable tools by this point.
-              createToolStrategyTurnReminderMiddleware(
+              ...(toolStrategy !== "standard" ? [createToolStrategyTurnReminderMiddleware(
                 toolStrategy,
                 readOnlySubagentNames.has(subagent.name)
                   ? { ...filesystemAccess, shellAccess: "read_only" }
-                  : filesystemAccess
-              )
+                  : filesystemAccess,
+                multi ? () => nestedRepetitionRun()?.results : undefined
+              )] : []),
+              ...(multi ? [childModel] : [])
             ]
           }
         : {})
@@ -3520,9 +3608,16 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         ]
       : []
   const outputStyleTurnReminderMiddleware = outputStylePrompt
-    ? [createOutputStyleTurnReminderMiddleware(effectiveOutputStyle)]
+    ? [createOutputStyleTurnReminderMiddleware(effectiveOutputStyle, repetition?.results)]
     : []
 
+  const mainTodos = mainTodosEnabled ? todoListMiddleware() : undefined
+  const mainFiles = mainFilesystemEnabled
+    ? createFsMiddleware("\n", mainToolStrategy, mainFilesystemToolDescriptions)
+    : undefined
+  const { wrapToolCall: observeTool, ...modelRepetition } = repetition
+    ? createRepetitionMiddleware(repetition, mainTodos?.tools?.[0], mainFiles?.tools)
+    : {}
   return createAgent({
     model,
     systemPrompt: finalSystemPrompt,
@@ -3549,10 +3644,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           ]
         : []),
       ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId)] : []),
-      ...(mainTodosEnabled ? [todoListMiddleware()] : []),
-      ...(mainFilesystemEnabled
-        ? [createFsMiddleware("\n", mainToolStrategy, mainFilesystemToolDescriptions)]
-        : []),
+      ...(mainTodos ? [mainTodos] : []),
+      ...(mainFiles ? [mainFiles] : []),
       ...postFsToolDocStripMiddleware,
       // The filesystem middleware appends execute documentation dynamically;
       // run the transport denylist after it so the docs and tool disappear
@@ -3566,7 +3659,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       // after task results are checkpointed. Never share this queue with children.
       ...(subagentLifecycleMiddleware ? [subagentLifecycleMiddleware] : []),
       ...(toolHookMiddleware ? [toolHookMiddleware] : []),
-      toolErrorMiddleware,
+      toolErrorMiddleware(observeTool),
       ...(mainSubagentsEnabled
         ? [
             stampSubagentOwnerMetadata(
@@ -3581,7 +3674,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
               } as Parameters<typeof createSubAgentMiddleware>[0]),
               soloTaskTraceManager,
               threadId,
-              shellTaskBackend
+              shellTaskBackend,
+              multi
             )
           ]
         : []),
@@ -3594,6 +3688,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       // prompt this gate would add. See turn-completion-integrity.ts.
       createTurnCompletionGateMiddleware({
         ownerRunToken: currentRunMessageQueueOwnerToken,
+        get streamFinishReasons() {
+          return repetition?.turn.enabled ? repetition.streamFinishReasons : undefined
+        },
         todoGateEnabled: mainTodosEnabled && turnCompletionTodoGateEnabled,
         onRecovery: onTurnCompletionRecovery,
         checkFinalDelivery,
@@ -3620,7 +3717,19 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
             ? undefined
             : previous.find((entry) => entry.role === "assistant")?.provider_occurrence ?? 0
         },
-        prepareLegacyScopedProviderHistory
+        prepareLegacyScopedProviderHistory,
+        repetition
+          ? (reply) => {
+              repetition.results?.clearHistory()
+              // A guide after a completed answer starts a new step in the same turn.
+              if (!repetition.turn.enabled || !reply || !repetition.turn.step) return
+              const finish = readFinishSignal(reply) ?? repetition.streamFinishReasons.get(reply)
+              if (finish !== "stop") return
+              if (splitBotInlineReasoning(extractVisibleText(reply.content)).body.trim()) {
+                repetition.turn.step = 0
+              }
+            }
+          : undefined
       ),
       ...(onBotDispatchFeedback ? [createBotDispatchFeedbackMiddleware(onBotDispatchFeedback)] : []),
       createCmbSummarizationMiddleware(mainSummarizationOptions),
@@ -3641,13 +3750,16 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       ...(openingReplyReminder ? [createOpeningReplyReminderMiddleware(foregroundWorkBudget?.checkFinal)] : []),
       ...outputStyleTurnReminderMiddleware,
       ...(toolStrategy !== "standard"
-        ? [createToolStrategyTurnReminderMiddleware(toolStrategy, filesystemAccess)]
+        ? [createToolStrategyTurnReminderMiddleware(toolStrategy, filesystemAccess, repetition?.results)]
         : []),
       ...systemPromptPreviewCaptureMiddleware,
       ...(mainAllowedToolNames !== undefined
         ? [createRuntimeToolAllowlistMiddleware(mainAllowedToolNames)]
         : []),
-      ...(sideConversationMiddleware ? [sideConversationMiddleware] : [])
+      ...(sideConversationMiddleware ? [sideConversationMiddleware] : []),
+      // Last model wrapper: resends never re-enter the graph, preparation,
+      // compaction, approval, or user-input middleware.
+      ...(repetition ? [modelRepetition] : [])
     ],
     ...(responseFormat != null && { responseFormat }),
     contextSchema,
@@ -5331,6 +5443,7 @@ function applyDeployUnitMappingsToAgentmdLoadStatus(
 }
 
 export interface CreateAgentRuntimeOptions {
+  repetitionRun?: RepetitionRun
   validateChatDocument?: () => void
   canvasContext?: { imageTokens?: (messages: BaseMessage[]) => number }
   /** Optional working-context budget; does not change the provider output limit. */
@@ -6708,6 +6821,8 @@ The workspace root is: ${fileRoot}`
         agentProfiles: workflowAgentProfiles,
         subagentDeps: {
           traceContext,
+          repetitionChannels: options.repetitionRun && (() =>
+            options.repetitionRun?.turn.enabled ? options.repetitionRun.channels : undefined),
           createRuntime: async (subagentOptions): Promise<WorkflowSubagentRuntime> => {
             // read_only AND none are both restricted roles → skip AGENTS.md +
             // MEMORY.md (CC omitClaudeMd parity). Only full (write/verify) keeps
@@ -6729,6 +6844,7 @@ The workspace root is: ${fileRoot}`
               // into separately gated shell writes. YOLO leaves keep the preference.
               toolStrategy: resolveWorkflowToolStrategy(toolStrategy, getYoloMode()),
               threadId: subagentOptions.threadId,
+              repetitionRun: subagentOptions.repetitionRun,
               agentId: subagentOptions.agentId,
               actionStationarityTurnId: subagentOptions.threadId,
               approvalThreadId: threadId,
@@ -6985,27 +7101,6 @@ The workspace root is: ${fileRoot}`
     })
   }
 
-  const mergeCoordinatorWorkerUsage = (
-    previous: CoordinatorWorkerTokenUsage | undefined,
-    next: CoordinatorWorkerTokenUsage | undefined
-  ): CoordinatorWorkerTokenUsage | undefined => {
-    if (!next) return previous
-    const merged: CoordinatorWorkerTokenUsage = { ...(previous ?? {}) }
-    for (const key of [
-      "input_tokens",
-      "output_tokens",
-      "total_tokens",
-      "cache_read_tokens",
-      "cache_creation_tokens"
-    ] as const) {
-      const value = next[key]
-      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-        merged[key] = Math.max(merged[key] ?? 0, value)
-      }
-    }
-    return Object.keys(merged).length > 0 ? merged : undefined
-  }
-
   const coordinatorWorkerRunner: CoordinatorWorkerRunner = async (workerInput) => {
     return withSubagentSessionCapture(
       {
@@ -7160,7 +7255,25 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
       hookTurnId
     }
 
-    const completionRun = openNestedCompletionRun()
+    const workerChannels = options.repetitionRun?.turn.enabled ? options.repetitionRun.channels : undefined
+    let discardedUsage: CoordinatorWorkerTokenUsage | undefined
+    let reportedUsage: CoordinatorWorkerTokenUsage | undefined
+    const workerRepetition = workerChannels?.has("team")
+      ? new RepetitionRun(new RepetitionTurn(workerChannels), {
+          signal: workerInput.abortSignal,
+          active: () => !workerInput.abortSignal.aborted,
+          pendingInput: () => false,
+          onUsage: usage => {
+            recordDiscardedUsage(workerTracer, usage)
+            discardedUsage = addWorkerUsage(discardedUsage, {
+              input_tokens: usage.prompt_tokens, output_tokens: usage.completion_tokens,
+              total_tokens: usage.total_tokens, cache_read_tokens: usage.prompt_tokens_details?.cached_tokens
+            })
+            workerInput.onProgress({ type: "usage", usage: addWorkerUsage(tokenUsage, discardedUsage) })
+          }
+        })
+      : undefined
+    const completionRun = openNestedCompletionRun(workerRepetition)
     try {
       if (workerInput.abortSignal.aborted) {
         throw new DOMException("Coordinator worker aborted before runtime creation", "AbortError")
@@ -7245,49 +7358,75 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
         streamMode: ["messages", "values"] as ("messages" | "values")[],
         recursionLimit: getAgentGraphRecursionLimit()
       }
-      const consumeWorkerStream = async (stream: AsyncIterable<unknown>): Promise<void> => {
+      const consumeWorkerStream = async (
+        stream: AsyncIterable<unknown>,
+        segment: "turn" | "continuation" = "turn"
+      ): Promise<void> => {
+        let committed: unknown
+        let committedReasoning = workerReasoning
+        workerRepetition?.beginStream(() => {
+          finalText = messageModeAssistantText = messageModeFinalText = ""
+          messageModeAssistantTextTruncated = false
+          workerReasoning = committedReasoning
+          workerInput.onProgress({ type: "stream", stream: { mode: "values", data: committed, resetDraft: segment } })
+        })
         for await (const chunk of stream) {
           if (workerInput.abortSignal.aborted) break
           const [mode, data] = chunk as unknown as [string, unknown]
+          if (workerRepetition?.skipFrame(mode, data)) continue
           if (mode === "messages" || mode === "values") {
             workerInput.onProgress({
               type: "stream",
               stream: { mode: mode as "messages" | "values", data }
             })
           }
-          if (mode === "values") workerTraceRecorder?.onRawValues(data)
+          if (mode === "values") {
+            workerTraceRecorder?.onRawValues(data)
+            workerRepetition?.commitValues(data)
+            if (workerRepetition) committed = data
+          }
           const valuesContext = workerValuesSnapshotAccumulator?.createContext(mode, data)
-          runTraceSideEffect("CoordinatorWorker Skill observer", () => {
-            if (observeWorkerSkillUsage(mode, data, workerSkillUsageDetector, valuesContext)) {
-              syncWorkerSkillAttribution()
+          // Draft usage is progress only. Settle it on commit or discard.
+          const provisional = mode === "messages" && Array.isArray(data) && workerRepetition?.chunks.has(data[0])
+          if (provisional) {
+            const usage = workerDraftUsage(data[0], discardedUsage, tokenUsage)
+            if (usage) {
+              reportedUsage = mergeWorkerUsage(reportedUsage, usage)
+              workerInput.onProgress({ type: "usage", usage })
             }
-          })
-          observeWorkerProgress(
-            mode,
-            data,
-            seenWorkerToolCallKeys,
-            (event) => {
-              if (event.type === "tool_call") {
-                workerToolCallCount += 1
-                // The call still counts; only the name is refused. A name that
-                // could not be a tool name is a tool call the model malformed,
-                // and recording it put model text into the usage ranking as if
-                // it were a tool. See isPlausibleToolName.
-                if (isPlausibleToolName(event.toolName)) {
-                  workerToolNames.add(event.toolName)
-                } else if (event.toolName) {
-                  workerMalformedToolCalls += 1
-                }
+          } else {
+            runTraceSideEffect("CoordinatorWorker Skill observer", () => {
+              if (observeWorkerSkillUsage(mode, data, workerSkillUsageDetector, valuesContext)) {
+                syncWorkerSkillAttribution()
               }
-              workerInput.onProgress(event)
-            },
-            effectiveWorkerPrompt,
-            valuesContext
-          )
-          tokenUsage = mergeCoordinatorWorkerUsage(
-            tokenUsage,
-            extractWorkerUsage(mode, data, effectiveWorkerPrompt, valuesContext)
-          )
+            })
+            observeWorkerProgress(
+              mode,
+              data,
+              seenWorkerToolCallKeys,
+              (event) => {
+                if (event.type === "tool_call") {
+                  workerToolCallCount += 1
+                  // The call still counts; only the name is refused. A name that
+                  // could not be a tool name is a tool call the model malformed,
+                  // and recording it put model text into the usage ranking as if
+                  // it were a tool. See isPlausibleToolName.
+                  if (isPlausibleToolName(event.toolName)) {
+                    workerToolNames.add(event.toolName)
+                  } else if (event.toolName) {
+                    workerMalformedToolCalls += 1
+                  }
+                }
+                if (event.type === "usage") {
+                  tokenUsage = mergeWorkerUsage(tokenUsage, event.usage)
+                  if (discardedUsage) event = { ...event, usage: addWorkerUsage(event.usage, discardedUsage) }
+                }
+                workerInput.onProgress(event)
+              },
+              effectiveWorkerPrompt,
+              valuesContext
+            )
+          }
           if (workerTracer) {
             runTraceSideEffect("CoordinatorWorker reasoning observer", () => {
               const reasoning = extractWorkerVisibleReasoning(
@@ -7306,6 +7445,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
               }
             })
           }
+          if (mode === "values") committedReasoning = workerReasoning
           const extracted = extractWorkerFinalText(mode, data, effectiveWorkerPrompt, valuesContext)
           if (shouldClearWorkerFinalText(mode, data, effectiveWorkerPrompt, valuesContext)) {
             messageModeAssistantText = ""
@@ -7354,6 +7494,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
         if (workerInput.abortSignal.aborted) break
         try {
           workerAgent = await createAgentRuntime({
+            repetitionRun: workerRepetition,
             allowedSkillNames: sessionAllowedSkillNames,
             threadId: workerInput.workerThreadId,
             toolStrategy,
@@ -7395,7 +7536,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
           runTraceSideEffect("CoordinatorWorker", () => workerTracer?.setModelId(candidateId))
           break
         } catch (error) {
-          if (!isRetryableApiError(error)) throw error
+          if (repetitionFailure(error) || !isRetryableApiError(error)) throw error
           console.warn(`[CoordinatorWorker][Failover] ${candidateId} failed:`, error)
           if (!workerInput.abortSignal.aborted) {
             await new Promise((resolve) => setTimeout(resolve, 500))
@@ -7421,7 +7562,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
           await consumeWorkerStream(activeWorkerStream)
           break
         } catch (error) {
-          if (!isRetryableApiError(error) || remainingWorkerCandidates.length === 0) {
+          if (repetitionFailure(error) || !isRetryableApiError(error) || remainingWorkerCandidates.length === 0) {
             throw error
           }
           if (workerInput.abortSignal.aborted) throw error
@@ -7434,6 +7575,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
 
           const nextCandidate = remainingWorkerCandidates.shift()!
           workerAgent = await createAgentRuntime({
+            repetitionRun: workerRepetition,
             allowedSkillNames: sessionAllowedSkillNames,
             threadId: workerInput.workerThreadId,
             toolStrategy,
@@ -7498,6 +7640,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
 
 Access limits: read-only handoff continuation. Do not modify files, run commands, or call tools. Return only the concise final handoff covering files changed or inspected, commands run and results, remaining risks, and any verification still needed.`
           const handoffAgent = await createAgentRuntime({
+            repetitionRun: workerRepetition,
             allowedSkillNames: sessionAllowedSkillNames,
             toolStrategy,
             threadId: workerInput.workerThreadId,
@@ -7542,9 +7685,9 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
             },
             streamConfig
           )
-          await consumeWorkerStream(handoffStream)
+          await consumeWorkerStream(handoffStream, "continuation")
         } catch (error) {
-          if (workerInput.abortSignal.aborted || isAbortError(error)) throw error
+          if (workerInput.abortSignal.aborted || isAbortError(error) || repetitionFailure(error)) throw error
           const message = describeToolError(error)
           console.warn("[CoordinatorWorker] Missing final handoff request failed:", error)
           finalText = truncateWorkerRawText(
@@ -7573,7 +7716,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
             { messages: [new HumanMessage(revisionPrompt)] },
             streamConfig
           )
-          await consumeWorkerStream(revisionStream)
+          await consumeWorkerStream(revisionStream, "continuation")
         },
         sendNotice: (message) => {
           console.log("[CoordinatorWorker][StopHook]", message)
@@ -7589,6 +7732,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
         throw new Error(workerStopHookFailure ?? "Stop hook blocked worker completion.")
       }
 
+      tokenUsage = mergeWorkerUsage(addWorkerUsage(tokenUsage, discardedUsage), reportedUsage)
       const summary = summarizeWorkerText(finalText)
       runTraceSideEffect("CoordinatorWorker", () => {
         if (!workerTracer) return
@@ -7619,6 +7763,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       throw error
     } finally {
       completionRun.close()
+      workerRepetition?.finishRun()
       workerValuesSnapshotAccumulator?.reset()
       clearActionStationarityTurn(workerInput.workerThreadId, workerActionStationarityTurnId)
       if (workerTracer) {
@@ -7629,7 +7774,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
               type: workerTraceOutcome === "cancelled" ? "cancel" : "error",
               output: workerTraceError,
               metadata: {
-                tokenUsage,
+                tokenUsage: mergeWorkerUsage(addWorkerUsage(tokenUsage, discardedUsage), reportedUsage),
                 toolNames: Array.from(workerToolNames),
                 toolCallCount: workerToolCallCount,
                 ...(workerMalformedToolCalls > 0
@@ -8041,6 +8186,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       textOnly: modelPurpose === "bot-skill-dispatch" || requestImageMode === "text" ||
         !customConfig.inputModalities?.includes("image") },
     turnCompletionTodoGateEnabled: options.turnCompletionTodoGateEnabled,
+    repetitionRun: options.repetitionRun,
     soloTaskTraceManager,
     actionStationarityTurnId,
     toolConcurrencyQueueId: options.toolConcurrencyQueueId ?? options.threadId ?? workspacePath,

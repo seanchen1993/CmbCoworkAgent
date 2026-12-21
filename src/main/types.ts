@@ -224,6 +224,7 @@ export interface SubagentTranscriptBlobExportResult {
 
 // Stream events from agent
 export type StreamEvent =
+  | import("../types").IPCStreamEvent
   | { type: "message"; message: Message }
   | { type: "tool_call"; toolCall: ToolCall }
   | { type: "tool_result"; toolResult: ToolResult }

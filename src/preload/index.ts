@@ -483,6 +483,8 @@ const electronAPI = {
     ipcRenderer.invoke(MODEL_RETRY_SETTINGS_GET_CHANNEL),
   setModelRetrySettings: (value: ModelRetrySettings): Promise<ModelRetrySettings> =>
     ipcRenderer.invoke(MODEL_RETRY_SETTINGS_SET_CHANNEL, value),
+  setRepetitionGuardEnabled: (value: boolean): Promise<boolean> =>
+    ipcRenderer.invoke("app:set-repetition-guard-enabled", value),
   setAgentToolStrategy: (value: AgentToolStrategy): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(AGENT_TOOL_STRATEGY_SET_CHANNEL, value) as Promise<AgentRuntimeSettings>,
   setAgentRuntimeRecursionLimit: (value: number): Promise<AgentRuntimeSettings> =>
@@ -961,24 +963,12 @@ const api = {
     },
     onCoordinatorWorkerStream: (
       threadId: string,
-      callback: (event: {
-        type: "stream"
-        mode: "messages" | "values"
-        data: unknown
-        workerTurn?: number
-        valuesSnapshotKind?: "full" | "append" | "tail"
-      }) => void
+      callback: (event: import("../types").IPCStreamEvent) => void
     ): (() => void) => {
       const channel = `agent:coordinator-worker-stream:${threadId}`
       const handler = (
         _: unknown,
-        data: {
-          type: "stream"
-          mode: "messages" | "values"
-          data: unknown
-          workerTurn?: number
-          valuesSnapshotKind?: "full" | "append" | "tail"
-        }
+        data: import("../types").IPCStreamEvent
       ): void => {
         callback(data)
       }
@@ -1205,10 +1195,10 @@ const api = {
       ipcRenderer.on("threads:sidebar-invalidated", listener)
       return () => { ipcRenderer.removeListener("threads:sidebar-invalidated", listener) }
     },
-    sidebarPreferences: (includeLastChat?: boolean): Promise<SidebarPreferences> =>
-      ipcRenderer.invoke("threads:sidebar-preferences", includeLastChat),
-    rememberSidebarChat: (target: SidebarIdentity, session: string): Promise<void> =>
-      ipcRenderer.invoke("threads:sidebar-remember", target, session),
+    sidebarPreferences: (includeLastChat?: boolean, includeRecent?: boolean): Promise<SidebarPreferences> =>
+      ipcRenderer.invoke("threads:sidebar-preferences", includeLastChat, includeRecent),
+    rememberSidebarChat: (target: SidebarIdentity, session: string, automatic?: boolean): Promise<void> =>
+      ipcRenderer.invoke("threads:sidebar-remember", target, session, automatic),
     sidebarChange: (request: SidebarWrite): Promise<SidebarPreferences> =>
       ipcRenderer.invoke("threads:sidebar-change", request),
     sidebarPage: (query: SidebarQuery, session: string): Promise<ThreadSummaryPage> =>

@@ -25,7 +25,7 @@ type SubmitOptions = NonNullable<Parameters<UseStreamCustom<StreamValues>["submi
 type AssistantSnapshot = Extract<Message, { type: "ai" }> & { id: string }
 
 export interface ElectronStreamOptions {
-  transport: UseStreamTransport
+  transport: UseStreamTransport & { readonly protectedStream?: AbortSignal }
   threadId: string
   onTurnStart?: () => void
   compactOutcomeEnabled?: () => boolean
@@ -323,7 +323,7 @@ export function createElectronStream(options: ElectronStreamOptions) {
           for await (const transportEvent of events) {
             // ElectronIPCTransport owns the wire conversion. As with the SDK's
             // custom hook, bridge its open event name to StreamManager's union here.
-            const event = transportEvent as EventStreamEvent<
+            let event = transportEvent as EventStreamEvent<
               StreamValues,
               Partial<StreamValues>,
               unknown
@@ -339,8 +339,8 @@ export function createElectronStream(options: ElectronStreamOptions) {
               submitOptions?.onPromptAccepted?.(typeof custom.workspacePath === "string" ? custom.workspacePath : undefined)
               continue
             }
-            if ((initialUserMessageId || trackCompactOutcome) && custom?.type === "current_run_user_injected" && Array.isArray(custom.messages)) {
-              // A committed steer starts a visible segment inside this submission.
+            if (custom?.type === "current_run_user_injected" && Array.isArray(custom.messages)) {
+              // A committed guide establishes an owner even when approval resumed without a prompt ID.
               let workUserMessageIds: Set<string> | undefined
               for (const guide of custom.messages) {
                 if (!guide || typeof guide !== "object" || typeof guide.id !== "string" ||
@@ -362,6 +362,15 @@ export function createElectronStream(options: ElectronStreamOptions) {
               }
               if (workUserMessageIds) submission.workUserMessageIds = workUserMessageIds
             }
+            if (custom?.type === "repetition_failed") {
+              // The failed draft may already be gone. Its latest guide or resume
+              // still owns the failure. Keep the admitted prompt id for image receipts.
+              const workUserMessageId = submission.visibleUserMessageId
+              if (workUserMessageId && workUserMessageId !== custom.userMessageId) {
+                yield { event: "custom", data: { ...custom, workUserMessageId } }
+                continue
+              }
+            }
             if (
               custom?.type === "model_retry" &&
               typeof custom.attempt === "number" &&
@@ -369,7 +378,8 @@ export function createElectronStream(options: ElectronStreamOptions) {
             ) {
               if (custom.phase !== "requesting") {
                 retryBaseline = captureModelRetryBaseline(
-                  readMessages(manager.values), custom.retryKind === "completion_gate"
+                  readMessages(manager.values),
+                  custom.retryKind === "completion_gate" || custom.retryKind === "repetition"
                 )
               } else if (retryBaseline?.completionGate) {
                 retryBaseline = undefined
@@ -447,6 +457,10 @@ export function createElectronStream(options: ElectronStreamOptions) {
                     if (typeof id === "string") assistantWorkOwners?.delete(id)
                   }
                 }
+                // Every reset belongs to the latest accepted prompt or guide.
+                if (submission.visibleUserMessageId) {
+                  event = { event: "custom", data: { ...custom, workUserMessageId: submission.visibleUserMessageId } }
+                }
               }
               if (custom?.type === "coordinator_ai_snapshot_message") {
                 const snapshot = custom.assistantMessage as Partial<Message> | undefined
@@ -519,6 +533,16 @@ export function createElectronStream(options: ElectronStreamOptions) {
     })
   }
 
+  const stop = async (cancel?: () => Promise<unknown>) => {
+    // Main flushes the retained draft or sends stream_retry_reset before
+    // acknowledging Stop. Keep this subscription until that ordering point.
+    const pending = options.transport.protectedStream
+    if (pending && cancel) {
+      await cancel().catch(() => {})
+      if (options.transport.protectedStream !== pending) return
+    }
+    await manager.stop({}, {})
+  }
   return {
     subscribe: manager.subscribe,
     setCallbacks(next: StreamCallbacks) {
@@ -545,11 +569,14 @@ export function createElectronStream(options: ElectronStreamOptions) {
       ? activeSubmission.visibleUserMessageId : undefined,
     getActiveWorkUserMessageIds: () => manager.isLoading ? activeSubmission?.workUserMessageIds : undefined,
     submit,
-    stop: () => manager.stop({}, {}),
-    stopWithOutcome: async (onStoppedBeforeGuideReply?: (id: string, originId: string) => void) => {
+    stop,
+    stopWithOutcome: async (
+      onStoppedBeforeGuideReply?: (id: string, originId: string) => void,
+      cancel?: () => Promise<unknown>
+    ) => {
       const submission = manager.isLoading ? activeSubmission : undefined
       if (submission) submission.stopRequested = true
-      await manager.stop({}, {})
+      await stop(cancel)
       // The transport drains durable prompt/steer receipts queued before abort.
       await submission?.settled?.catch(() => {})
       if (submission?.stoppedBeforeGuideReplyOrigin && submission.stoppedUserMessageId) {

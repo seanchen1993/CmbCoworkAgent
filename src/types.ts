@@ -54,7 +54,13 @@ export interface IPCStreamEvent {
   mode: "messages" | "values"
   data: unknown
   workerTurn?: number
+  /** Replace the failed segment of this worker's live view with its committed snapshot. */
+  resetWorkerDraft?: { workerThreadId: string; keepThroughId?: string; continuationId?: string }
   valuesSnapshotKind?: "full" | "append" | "tail"
+  /** Main owns the decision to retain or retract this stream's open draft. */
+  protectDraft?: boolean
+  /** Desktop Multi registers children on actual chain start, never from a proposal. */
+  deferSubagents?: boolean
 }
 
 export interface IPCDoneEvent {

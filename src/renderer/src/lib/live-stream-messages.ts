@@ -811,7 +811,15 @@ export function normalizeAppendedLiveStreamMessageIds(
         ) {
           return true
         }
-        return (uncoveredAssistant.get(incomingIndex) ?? -1) <= currentCandidate.baselineIndex
+        if ((uncoveredAssistant.get(incomingIndex) ?? -1) > currentCandidate.baselineIndex) return false
+        // A retry snapshot can omit the prompt. If a later call reused the ID,
+        // only an identical receipt can stand in for the earlier result.
+        if (!incomingTurns.size && lastCall > currentCandidate.baselineIndex) {
+          return rawIncomingMessage?.id === currentCandidate.message.id &&
+            currentCandidate.message.tool_call_id === message.tool_call_id &&
+            typeof message.content === "string" && currentCandidate.message.content === message.content
+        }
+        return true
       }
       return true
     }

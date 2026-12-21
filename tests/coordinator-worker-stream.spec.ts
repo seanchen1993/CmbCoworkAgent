@@ -15,15 +15,17 @@ import {
   isWorkerFinalTextDelta,
   isWorkerToolCallMessage,
   isWorkerToolResultMessage,
+  mergeUsage,
   observeSkillUsageFromStream,
   observeWorkerProgress,
   shouldClearWorkerFinalText,
   summarizeWorkerText,
+  workerDraftUsage,
   WorkerValuesSnapshotAccumulator
 } from "../src/main/agent/coordinator-worker-stream.ts"
 import type { CoordinatorWorkerProgressEvent } from "../src/main/agent/coordinator-worker-manager.ts"
 import { SkillUsageDetector } from "../src/main/agent/skill-evolution/usage-detector.ts"
-import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages"
+import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from "@langchain/core/messages"
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
@@ -545,6 +547,58 @@ async function testUsageAndTranscriptExtraction(): Promise<void> {
   const usage = extractWorkerUsage("messages", [aiMessageWithUsage("done")])
   assert(usage?.total_tokens === 18, "messages mode should extract usage metadata")
   assert(usage?.input_tokens === 11, "messages mode should extract input tokens")
+  const interrupted = new AIMessageChunk({
+    content: "partial",
+    response_metadata: { usage: { prompt_tokens: 20, completion_tokens: 7, total_tokens: 27 } }
+  })
+  const progress = workerDraftUsage(interrupted)
+  assert(progress?.total_tokens === 27, "report usage even if the stream ends before values")
+  assert(mergeUsage(progress, { total_tokens: 5 })?.total_tokens === 27, "failover keeps reported usage")
+  const discarded = { total_tokens: 9 }
+  const preview = workerDraftUsage(interrupted, discarded)
+  assert(preview?.total_tokens === 36 && discarded.total_tokens === 9, "include prior discarded usage once")
+  assert(mergeUsage(preview, { total_tokens: 36 })?.total_tokens === 36, "settlement must not double count")
+  assert(!workerDraftUsage(new AIMessageChunk("next"), discarded), "plain deltas emit no usage")
+  const disconnected = workerDraftUsage(interrupted, { total_tokens: 6 }, { total_tokens: 17 })
+  assert(disconnected?.total_tokens === 50, "preserve committed, discarded and reported tokens on disconnect")
+  const counts = {
+    id: "retry", content: "done",
+    usage_metadata: { input_tokens: 320, output_tokens: 15, total_tokens: 0 },
+    response_metadata: { usage: { prompt_tokens: 320, completion_tokens: 15 } }
+  }
+  const retried = workerDraftUsage(new AIMessageChunk(counts), { total_tokens: 475 })
+  assert(retried?.total_tokens === 810, "a missing total must not leave only the discarded usage")
+  const settled = extractWorkerUsage("values", { messages: [new AIMessage(counts)] })
+  assert(settled?.total_tokens === 335, "committed counts agree with the retry preview")
+  const rawUsage = (id: string, total_tokens: number) => ({
+    id, type: "ai", content: "ok", usage_metadata: { total_tokens }
+  })
+  assert(extractWorkerUsage("values", {
+    messages: [rawUsage("first", 11), rawUsage("second", 12), rawUsage("second", 12), rawUsage("third", 14)]
+  })?.total_tokens === 37, "count distinct raw LangChain messages once before adding any discarded usage")
+
+  // A completion can report usage on the finish frame and LangChain's final usage chunk.
+  const combined = (id: string) => new AIMessage({
+    id, content: "done",
+    usage_metadata: { input_tokens: 10, output_tokens: 7, total_tokens: 17 },
+    response_metadata: { usage: { prompt_tokens: 20, completion_tokens: 14, total_tokens: 34 } }
+  })
+  const pair = extractWorkerUsage("values", { messages: [combined("read"), combined("reply")] })
+  assert(
+    pair?.input_tokens === 20 && pair.output_tokens === 14 && pair.total_tokens === 34,
+    "count each model response once when the raw stream metadata repeats its usage"
+  )
+  for (const total_tokens of [0, 23]) {
+    const partial = extractWorkerUsage("values", { messages: [new AIMessage({
+      id: "partial", content: "hello",
+      usage_metadata: { input_tokens: 0, output_tokens: 0, total_tokens },
+      response_metadata: { usage: { prompt_tokens: 17, completion_tokens: 6, total_tokens: 23 } }
+    })] })
+    assert(
+      partial?.input_tokens === 17 && partial.output_tokens === 6 && partial.total_tokens === 23,
+      "an empty or total-only usage trailer must preserve counts from the finish frame"
+    )
+  }
 
   const valuesUsage = extractWorkerUsage("values", {
     messages: [

@@ -84,7 +84,7 @@ import type {
   McpImportConfigRequest,
   McpImportConflictStrategy,
   McpImportPreviewResult,
-  Subagent,
+  Subagent as MainSubagent,
   ScheduledTask,
   ScheduledTaskUpsert,
   ScheduledTaskFrequency,
@@ -175,6 +175,9 @@ import type {
   HarnessWorkflow
 } from "../../shared/harness-board-types"
 
+/** Live presentation only. The batch receipt still owns the terminal status. */
+export type Subagent = MainSubagent & { taskReturned?: boolean }
+
 export type {
   McpConnectorAdvanced,
   McpConnectorConfig,
@@ -184,7 +187,6 @@ export type {
   McpImportConfigRequest,
   McpImportConflictStrategy,
   McpImportPreviewResult,
-  Subagent,
   ScheduledTask,
   ScheduledTaskUpsert,
   ScheduledTaskFrequency,
@@ -308,6 +310,8 @@ export interface Message {
   worker_tool_calls_source?: "snapshot"
   /** This worker identity has appeared in a complete ordered values frame. */
   worker_snapshot_identity?: boolean
+  /** Live rows kept on retry until history includes this internal worker prompt. */
+  worker_before_continuation?: string
   /** Absolute position in the producer's complete values frame. */
   worker_snapshot_index?: number
   /** The worker identity supplied by the producer, before occurrence inference. */
@@ -318,6 +322,7 @@ export interface Message {
   content: string | ContentBlock[]
   content_preview_notice?: string
   content_priority?: number
+  repetition_interrupted?: boolean
   // A bounded in-flight projection keeps the stream responsive while retaining
   // enough identity to reconcile it with a later lossless snapshot.
   content_is_projection?: boolean
@@ -495,6 +500,7 @@ export interface ToolCall {
 }
 
 export type ToolCallStatus =
+  | "returned" // Display only while a Multi task awaits its batch receipt.
   | "result_unloaded" // Renderer-only when the result may fall inside a released history page.
   | "queued"
   | "awaiting_approval"
@@ -506,6 +512,8 @@ export type ToolCallStatus =
 
 export interface ToolCallState {
   id: string
+  taskParentId?: string
+  taskReturned?: boolean
   status: ToolCallStatus
   name?: string
   args?: Record<string, unknown>

@@ -1,6 +1,7 @@
 import { compareCursors, isSidebarChat, SIDEBAR_EXACT_FIELDS, type SidebarCursor } from "../../../shared/chat-sidebar"
 import { matchesPin, sidebarIdentity } from "./chat-sidebar-directory"
 import { invalidateSidebarRow } from "./chat-sidebar-events"
+import { forgetChatVisit, recordChatVisit } from "./chat-visits"
 import type { SidebarGuard } from "../../../shared/chat-sidebar"
 import type { ChatProject, ChatProjectChange } from "../../../shared/chat-project"
 import {
@@ -161,6 +162,7 @@ export function applyCommittedThreadDeletion(
   // Advance the epoch again at commit so a stale page cannot resurrect the row.
   if (!isBtwThreadId(threadId)) markThreadDirectoryMutation(threadId)
   invalidateSidebarRow(threadId, true)
+  forgetChatVisit(threadId)
   const retiredChildren = new Set(deletedSideThreadIds)
   for (const child of useAppStore.getState().sideThreads.values()) {
     if (child.metadata?.btwParentId === threadId) retiredChildren.add(child.thread_id)
@@ -1277,6 +1279,7 @@ interface AppState {
   sideThreads: ReadonlyMap<string, Thread>
   currentThreadId: string | null
   chatSelectionRevision: number
+  automaticChatSelection?: boolean
   threadDirectoryHasMore: boolean
   threadDirectoryLoadingMore: boolean
 
@@ -1391,7 +1394,7 @@ interface AppState {
   listForkableCheckpoints: (threadId: string, guard?: SidebarGuard) => Promise<ForkableCheckpoint[]>
   selectThread: (
     threadId: string,
-    options?: ThreadNavigationOptions & { remember?: boolean }
+    options?: ThreadNavigationOptions & { remember?: boolean; automatic?: boolean }
   ) => Promise<void>
   deleteThread: (
     threadId: string,
@@ -1759,6 +1762,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ]),
       currentThreadId: thread.thread_id,
       chatSelectionRevision: state.chatSelectionRevision + 1,
+      automaticChatSelection: Boolean(options?.selectIf),
       ...(options?.preserveView
         ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
@@ -1794,6 +1798,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ]),
       currentThreadId: thread.thread_id,
       chatSelectionRevision: state.chatSelectionRevision + 1,
+      automaticChatSelection: false,
       ...(options?.preserveView
         ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
@@ -1832,7 +1837,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       currentThreadId: threadId,
       ...(options?.remember === false
         ? {}
-        : { chatSelectionRevision: get().chatSelectionRevision + 1 }),
+        : {
+            chatSelectionRevision: get().chatSelectionRevision + 1,
+            automaticChatSelection: Boolean(options?.automatic)
+          }),
       showKanbanView: false,
       showDesignView: false,
       showHarnessBoardView: false,
@@ -3468,13 +3476,16 @@ export function observeLastChat() {
       .then((prefs) => {
         if (
           request !== sequence ||
-          prefs.temporary ||
           prefs.unavailable ||
           isThreadDeletionPending(id) ||
           accountRevision !== useAppStore.getState().accountRevision
         )
           return
-        return api.rememberSidebarChat(target, prefs.session)
+        if (!state.automaticChatSelection) recordChatVisit(prefs.session, target)
+        if (prefs.temporary) return
+        return state.automaticChatSelection
+          ? api.rememberSidebarChat(target, prefs.session, true)
+          : api.rememberSidebarChat(target, prefs.session)
       })
       .catch(() => console.warn("无法保存上次会话位置"))
   })
@@ -3514,7 +3525,7 @@ async function restoreStartupChat(canSelect: () => boolean) {
     if (!canSelect()) return
     const row = page?.threads.find((thread) => matchesPin(thread, lastChat))
     if (row && admitSidebarThread(row)) {
-      if (canSelect()) await useAppStore.getState().selectThread(row.thread_id)
+      if (canSelect()) await useAppStore.getState().selectThread(row.thread_id, { automatic: true })
       return
     }
     provisional ||= !page || Boolean(page.sidebar?.skipped) || Boolean(row)
@@ -3533,7 +3544,8 @@ async function restoreStartupChat(canSelect: () => boolean) {
       }
       if (!canSelect()) return
       await useAppStore.getState().selectThread(thread.thread_id, {
-        remember: !prefs.temporary && !provisional
+        remember: !prefs.temporary && !provisional,
+        automatic: true
       })
       return
     }
