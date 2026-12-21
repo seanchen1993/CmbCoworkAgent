@@ -1,3 +1,4 @@
+import type { DesignRequirementBinding } from "@/lib/requirement-design-entry"
 import { memo, useEffect, useId, useRef, useState } from "react"
 import { Check, Ellipsis, Layers, MessageSquare, Pencil, Trash2 } from "lucide-react"
 import {
@@ -147,11 +148,38 @@ function GalleryTitle({ title, match }: { title: string; match: RegExp | null })
   )
 }
 
+function BindingBadge({ id, bindings, load }: {
+  id: string
+  bindings?: DesignRequirementBinding[]
+  load: "loading" | "ready" | "failed"
+}) {
+  const live = bindings?.filter((binding) => !binding.unavailable) ?? []
+  const missing = bindings?.some((binding) => binding.unavailable) ?? false
+  const summary = live.length > 1 ? `已绑定 ${live.length} 项`
+    : live[0] ? `已绑定 · ${live[0].title}`
+    : missing ? "关联需求已不可用"
+    : load === "ready" ? "未绑定需求"
+    : load === "failed" ? "绑定状态待确认" : "确认中"
+  const details = bindings?.map((binding) =>
+    [binding.title === binding.id ? binding.id : `${binding.title} (${binding.id})`,
+      binding.unavailable ? "关联需求已不可用" : undefined, ...binding.details].filter(Boolean).join(" · ")
+  ).join("\n")
+  return <span id={id} className="min-w-0 w-full text-xs text-muted-foreground">
+    <span className="block max-w-full w-fit truncate rounded bg-background-interactive/60 px-1.5 py-0.5"
+      title={details || summary}>
+      {summary}
+    </span>
+    {details && <span className="sr-only">{details}</span>}
+  </span>
+}
+
 export const DesignGalleryItem = memo(function DesignGalleryItem({
   meta,
   title,
   list,
   match,
+  bindings,
+  bindingLoad,
   selected,
   onActivate,
   onAction
@@ -159,6 +187,8 @@ export const DesignGalleryItem = memo(function DesignGalleryItem({
   meta: SessionMeta
   list: boolean
   match: RegExp | null
+  bindings?: DesignRequirementBinding[]
+  bindingLoad: "loading" | "ready" | "failed"
   title: string
   selected?: boolean
   onActivate: (id: string) => void
@@ -167,6 +197,7 @@ export const DesignGalleryItem = memo(function DesignGalleryItem({
   const trigger = useRef<HTMLButtonElement>(null)
   const pendingAction = useRef<GalleryAction["type"] | null>(null)
   const detailsId = useId()
+  const bindingId = useId()
   const status = meta.generationState ?? "idle"
   const selecting = selected !== undefined
   return (
@@ -189,7 +220,7 @@ export const DesignGalleryItem = memo(function DesignGalleryItem({
         role={selecting ? "checkbox" : undefined}
         aria-checked={selected}
         aria-label={meta.unread ? title + "，有新动态" : title}
-        aria-describedby={detailsId}
+        aria-describedby={`${bindingId} ${detailsId}`}
         className={cn(
           "flex w-full min-w-0 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
           list ? "items-center gap-4 py-3 pl-2" : "flex-col rounded-xl",
@@ -220,16 +251,19 @@ export const DesignGalleryItem = memo(function DesignGalleryItem({
               : "w-full px-3.5 py-3"
           )}
         >
-          <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-semibold">
-            {meta.unread && (
-              <span
-                className="size-1.5 shrink-0 rounded-full bg-primary"
-                title="有新动态"
-                aria-label="有新动态"
-                role="img"
-              />
-            )}
-            <GalleryTitle title={title} match={match} />
+          <span className="flex min-w-0 flex-1 flex-col gap-1">
+            <span className="flex min-w-0 items-center gap-1.5 text-sm font-semibold">
+              {meta.unread && (
+                <span
+                  className="size-1.5 shrink-0 rounded-full bg-primary"
+                  title="有新动态"
+                  aria-label="有新动态"
+                  role="img"
+                />
+              )}
+              <GalleryTitle title={title} match={match} />
+            </span>
+            <BindingBadge id={bindingId} bindings={bindings} load={bindingLoad} />
           </span>
           <span
             id={detailsId}

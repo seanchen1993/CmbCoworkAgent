@@ -66,6 +66,7 @@ import {
   getDesignSessionClient
 } from "@/components/design/session-client"
 import { canUseCanvasAttachments } from "@/components/design/can-use-canvas-attachments"
+import type { DesignRequirementWorkspace } from "../../../../shared/managed-design-session"
 import {
   leanstarRequirementsApi,
   type ProductRequirement,
@@ -565,7 +566,7 @@ export function RequirementEntryView({
       (item) => item.origin === "local" && relations[item.id]?.remoteFeatureId === feature.featureId
     )
     if (existing) {
-      linkRemoteFeatureToRequirement(existing.id, feature.featureId)
+      await linkRemoteFeatureToRequirement(existing.id, feature.featureId)
       await openRequirement(existing)
       setAutoGeneratePrd(true)
       return
@@ -588,7 +589,7 @@ export function RequirementEntryView({
       source: { type: "link", fileName: "", url }
     })
     const requirement = fromPersistedRequirement(persistedRequirement, system.name)
-    linkRemoteFeatureToRequirement(requirement.id, feature.featureId)
+    await linkRemoteFeatureToRequirement(requirement.id, feature.featureId)
     replaceRequirement(requirement)
     await openRequirement(requirement)
     setAutoGeneratePrd(true)
@@ -612,8 +613,9 @@ export function RequirementEntryView({
   const completeQuickStart = async (
     prepared: QuickStartPreparedInput,
     target: "design" | "development" = quickStartPreparation?.target ?? "development",
-    onDesignCreated?: (sessionId: string, prompt: string) => void,
-    linkedRequirementId?: string
+    onDesignCreated?: (snapshot: Awaited<ReturnType<typeof createPromptDesignSession>>, prompt: string) => Promise<void>,
+    linkedRequirementId?: string,
+    requirementWorkspace: DesignRequirementWorkspace = { source: "last-work-dir" }
   ): Promise<void> => {
     if (target === "design") {
       const prompt = prepared.url
@@ -636,13 +638,16 @@ export function RequirementEntryView({
       const useCanvas = prefersCanvas && canUseCanvasAttachments(attachment ? [attachment] : [])
       if (prefersCanvas && !useCanvas)
         toast.info("需求附件超出画布限制，已切换到 HTML 模式")
-      const designSessionId = await createPromptDesignSession({
+      const design = await createPromptDesignSession({
         title: prepared.title,
         prompt,
         outputMode: useCanvas ? "vector" : "html",
+        requirementWorkspace,
         ...(attachment ? { attachment } : {})
       })
-      onDesignCreated?.(designSessionId, prompt)
+      await onDesignCreated?.(design, prompt)
+      localStorage.setItem("design_last_session", design.id)
+      setRequirementNavigation({ target: "design", entries: [], sessionId: design.id })
       setQuickStartPreparation(null)
       return
     }
@@ -674,16 +679,20 @@ export function RequirementEntryView({
     target: "design" | "development"
   ): Promise<void> => {
     const relationId = remoteFeatureRelationId(feature)
+    const linkedRequirementIds = Object.entries(useRequirementProductStore.getState().relations.requirements)
+      .filter(([, relation]) => relation.remoteFeatureId === feature.featureId)
+      .map(([id]) => id)
+    const requirementWorkspace: DesignRequirementWorkspace = { source: "remote", linkedRequirementIds }
     if (target === "design") {
       const existing = findRequirementDesignEntry(relationId)
       if (existing?.htmlId) {
         try {
-          await getDesignSessionClient().open(existing.htmlId, true)
-          setRequirementNavigation({ target: "design", entries: [], sessionId: existing.htmlId })
+          await getDesignSessionClient().open(existing.htmlId, true, { preserveWorkspace: true })
+          setRequirementNavigation({ target: "design", entries: [], sessionId: existing.htmlId, requirementWorkspace })
           return
         } catch (error) {
           if (!(error instanceof Error) || !error.message.includes("设计会话不存在")) throw error
-          removeRequirementDesignAssociations([existing.htmlId])
+          await removeRequirementDesignAssociations([existing.htmlId])
         }
       }
     } else {
@@ -714,8 +723,8 @@ export function RequirementEntryView({
       },
       target,
       target === "design"
-        ? (sessionId, prompt) => {
-            storeActiveRequirementDesignEntry(
+        ? (design, prompt) => {
+            return storeActiveRequirementDesignEntry(
               {
                 source: "remote",
                 scope: "full-prd",
@@ -724,13 +733,15 @@ export function RequirementEntryView({
                 functionName: feature.featureNm,
                 requirementFilePath: url,
                 prompt,
-                htmlId: sessionId
+                htmlId: design.id,
+                designWorkspacePath: design.workspacePath ?? undefined
               },
-              sessionId
+              design.id
             )
           }
         : undefined,
-      target === "development" ? relationId : undefined
+      target === "development" ? relationId : undefined,
+      requirementWorkspace
     )
   }
 
@@ -1005,13 +1016,12 @@ export function RequirementEntryView({
           ""
         if (!content) throw new Error("需求文档内容为空，无法开始设计")
         const existing = findRequirementDesignEntry(requirement.id)
-        const createdWorkspace = existing?.workspacePath
-          ? null
-          : await window.api.requirements.createDesignWorkspace({
-              requirementId: requirement.id,
-              title: requirement.title
-            })
-        if (createdWorkspace && !createdWorkspace.success) {
+        const createdWorkspace = await window.api.requirements.createDesignWorkspace({
+          requirementId: requirement.id,
+          title: existing?.workspacePath ? (existing.requirementName ?? requirement.title) : requirement.title,
+          workspacePath: existing?.workspacePath
+        })
+        if (!createdWorkspace.success) {
           throw new Error(createdWorkspace.error || "创建设计工作区失败")
         }
         openRequirementDesign({
@@ -1020,7 +1030,7 @@ export function RequirementEntryView({
           requirementId: requirement.id,
           requirementName: requirement.title,
           functionName: requirement.title,
-          workspacePath: existing?.workspacePath || createdWorkspace?.workspacePath || undefined,
+          workspacePath: createdWorkspace.workspacePath || undefined,
           requirementFilePath: `space://${requirement.sourceName.trim()}`,
           requirementContent: content,
           prompt: buildSpaceRequirementDesignPrompt(requirement.title),
@@ -1046,7 +1056,7 @@ export function RequirementEntryView({
         }
       }
       const sessionIds = entries.map((entry) => entry.htmlId)
-      removeRequirementDesignAssociations(sessionIds)
+      await removeRequirementDesignAssociations(sessionIds)
     },
     []
   )
@@ -1063,22 +1073,21 @@ export function RequirementEntryView({
     const shouldOpenAdjacentRequirement =
       screen === "conversation" && selectedRequirement?.id === requirement.id
 
-    const threadIds = getRequirementThreadIds(requirement)
-    for (const threadId of threadIds) {
-      try {
-        await deleteThread(threadId)
-      } catch (error) {
-        if (!isMissingRequirementThreadError(error)) throw error
-      }
-    }
-
     const result = await window.api.requirements.delete(requirement.id)
     if (!result.success) {
       throw new Error(result.error || "删除需求失败")
     }
-    removeRequirementRelations(requirement.id)
+    await removeRequirementRelations(requirement.id)
 
     setRequirements(remainingRequirements)
+    for (const threadId of getRequirementThreadIds(requirement)) {
+      try {
+        await deleteThread(threadId)
+      } catch (error) {
+        if (!isMissingRequirementThreadError(error))
+          toast.error(`需求已删除，会话清理失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     if (shouldOpenAdjacentRequirement) {
       if (adjacentRequirement) {
         await openRequirement(adjacentRequirement)
@@ -1122,7 +1131,7 @@ export function RequirementEntryView({
           if (!(error instanceof Error) || !error.message.includes("设计会话不存在")) throw error
         }
       }
-      removeRequirementDesignAssociations(entries.map((entry) => entry.htmlId))
+      await removeRequirementDesignAssociations(entries.map((entry) => entry.htmlId))
       return
     }
 
@@ -1314,7 +1323,7 @@ export function RequirementEntryView({
             })
             if (!imported.success) throw new Error(imported.error || "上传 HTML 失败")
             if (imported.canceled || !imported.htmlFile) return false
-            storeUploadedRequirementHtml({
+            await storeUploadedRequirementHtml({
               origin: "uploaded",
               source: "space",
               scope: "full-prd",

@@ -5154,7 +5154,7 @@ const api = {
       migrate: (seeds) => ipcRenderer.invoke("design:sessions-migrate", seeds),
       list: () => ipcRenderer.invoke("design:sessions-list"),
       create: (seed) => ipcRenderer.invoke("design:session-create", seed),
-      open: (id) => ipcRenderer.invoke("design:session-open", id),
+      open: (id, options) => ipcRenderer.invoke("design:session-open", id, options),
       close: (id) => ipcRenderer.invoke("design:session-close", id),
       patch: (id, patch, meta) => ipcRenderer.invoke("design:session-patch", { id, patch, meta }),
       rename: (request) => ipcRenderer.invoke("design:session-rename", request),
@@ -5164,8 +5164,11 @@ const api = {
       saveBriefAnswer: (answer) => ipcRenderer.invoke("design:session-brief-answer", answer),
       confirmBrief: (command) => ipcRenderer.invoke("design:session-confirm-brief", command),
       stop: (id) => ipcRenderer.invoke("design:session-stop", id),
-      setWorkspace: (id, path) => ipcRenderer.invoke("design:session-workspace", { id, path }),
-      retry: (id, requestId) => ipcRenderer.invoke("design:session-retry", { id, requestId }),
+      setWorkspace: (id, workspaceParentPath, expectedWorkspaceRevision) =>
+        ipcRenderer.invoke("design:session-workspace", { id, workspaceParentPath, expectedWorkspaceRevision }),
+      useRequirementWorkspace: (request) => ipcRenderer.invoke("design:session-requirement-workspace", request),
+      retry: (id, requestId, expectedWorkspaceRevision) =>
+        ipcRenderer.invoke("design:session-retry", { id, requestId, expectedWorkspaceRevision }),
       delete: (id) => ipcRenderer.invoke("design:session-delete", id),
       markRead: (id, seq) => ipcRenderer.invoke("design:session-read", { id, seq }),
       onChange: (listener) => {
@@ -5223,13 +5226,15 @@ const api = {
       tabId: string,
       html: string,
       workspacePath?: string,
-      metadata?: Record<string, unknown>
+      metadata?: Record<string, unknown>,
+      workspaceGuard?: import("../shared/managed-design-session").DesignWorkspaceGuard
     ): Promise<{ success: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("design:save-artifact", {
         tabId,
         html,
         workspacePath,
-        metadata
+        metadata,
+        workspaceGuard
       }) as Promise<{
         success: boolean
         filePath?: string
@@ -5239,13 +5244,15 @@ const api = {
       filePath: string,
       html: string,
       workspacePath?: string,
-      metadata?: Record<string, unknown>
+      metadata?: Record<string, unknown>,
+      workspaceGuard?: import("../shared/managed-design-session").DesignWorkspaceGuard
     ): Promise<{ success: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("design:save-artifact-file", {
         filePath,
         html,
         workspacePath,
-        metadata
+        metadata,
+        workspaceGuard
       }) as Promise<{
         success: boolean
         filePath?: string
@@ -5324,6 +5331,7 @@ const api = {
       ipcRenderer.invoke("design:release-preview-url", { token }),
     syncContextFiles: (params: {
       workspacePath?: string
+      expectedWorkspaceRevision?: number
       designSessionId?: string
       kind: "attachments" | "code"
       files: Array<{ filename: string; sourcePath?: string; content?: string }>

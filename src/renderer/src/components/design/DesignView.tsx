@@ -41,11 +41,13 @@ import {
 } from "../../../../shared/design-captured-frame"
 import { useAppStore } from "@/lib/store"
 import {
-  loadActiveRequirementDesignEntry
+  loadActiveRequirementDesignEntry, repairLocalRequirementDesignRoots, updateRequirementDesignWorkspace
 } from "@/lib/requirement-design-entry"
 import { useRequirementProductStore } from "@/lib/requirement-product-store"
 // 需求详情进入设计模式的适配逻辑集中在独立 Hook，避免侵入设计器主体流程。
-import { useRequirementDesignEntry } from "./use-requirement-design-entry"
+import { useRequirementDesignEntry, type RequirementWorkspacePrompt } from "./use-requirement-design-entry"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { usePersistentRequirementDesignEntry } from "./use-persistent-requirement-design-entry"
 import { CodeModal } from "./CodeModal"
 import { CustomModelDialog } from "../chat/CustomModelDialog"
@@ -104,6 +106,7 @@ import {
   designVectorConstraint,
   firstDesignRunKind,
   type DesignRunRequest,
+  type DesignRequirementWorkspace,
   type DesignOutputMode,
   type DesignSessionSeed,
   type DesignSessionSnapshot
@@ -512,16 +515,22 @@ async function saveDesignArtifactForTab(
   if (!workspacePath) throw new Error("请先选择设计工作目录")
   const api = window.api.design
   const artifactMetadata = metadata as Record<string, unknown>
+  const client = getDesignSessionClient()
+  const sessionId = artifactId.endsWith("_design-main") ? artifactId.slice(0, -"_design-main".length) : undefined
+  const snapshot = sessionId ? client.get(sessionId) : undefined
+  const workspaceGuard = snapshot && { sessionId: snapshot.id, expectedWorkspaceRevision: snapshot.workspaceRevision ?? 0 }
   const existing = existingArtifactPath
-    ? await api.saveArtifactFile(existingArtifactPath, html, workspacePath, artifactMetadata).catch(() => null)
+    ? await api.saveArtifactFile(existingArtifactPath, html, workspacePath, artifactMetadata, workspaceGuard).catch(() => null)
     : null
   const result = existing?.success && existing.filePath
     ? existing
-    : await api.saveArtifact(artifactId, html, workspacePath, artifactMetadata)
+    : await api.saveArtifact(artifactId, html, workspacePath, artifactMetadata, workspaceGuard)
   if (!result.success || !result.filePath) throw new Error(result.error || "保存设计文件失败")
   if (!(await api.storeHtml(artifactId, html)).ok) throw new Error("保存设计 HTML 失败")
-  if (artifactId.endsWith("_design-main")) {
-    await getDesignSessionClient().patch(artifactId.slice(0, -"_design-main".length), { artifactPath: result.filePath })
+  if (sessionId) {
+    if (snapshot && client.get(sessionId)?.workspaceRevision !== snapshot.workspaceRevision)
+      throw new Error("设计工作目录已切换，请重试保存")
+    await client.patch(sessionId, { artifactPath: result.filePath })
   } else {
     updateTs(tabId, { artifactPath: result.filePath })
   }
@@ -538,6 +547,7 @@ type PendingArtifactSave = {
 
 type DesignRunOrigin = {
   sessionId: string
+  workspaceRevision?: number
   isCurrent: () => boolean
   composerRequest?: Required<Pick<DesignRunRequest, "requestId" | "submittedUserMessage">>
 }
@@ -1270,7 +1280,8 @@ export function DesignView({
   const designMarketCreateNonce = useAppStore((state) => state.designMarketCreateNonce)
   const pendingProductNavigation = useRequirementProductStore.getState().navigation
   const requirementDesignPending =
-    pendingProductNavigation?.target === "design" && pendingProductNavigation.entries.length > 0
+    pendingProductNavigation?.target === "design" &&
+    (pendingProductNavigation.entries.length > 0 || Boolean(pendingProductNavigation.requirementWorkspace))
   const [sessionIndex, setSessionIndex] = useState<SessionMeta[]>(() => loadIndex())
   const [galleryPosition, setGalleryPosition] = useState<DesignGalleryPosition>()
   const [currentSessionId, setSessionId] = useState<string | null>(
@@ -1360,6 +1371,9 @@ export function DesignView({
   )
   const [activeSkillIndex, setActiveSkillIndex] = useState(0)
   const [workspacePath, setWorkspacePath] = useState<string | null>(null)
+  const [workspaceNeedsMigration, setWorkspaceNeedsMigration] = useState(false)
+  const [workspaceParentPath, setWorkspaceParentPath] = useState<string>()
+  const [creatingPrompt, setCreatingPrompt] = useState(false)
   // 记录当前需求入口，供需求模式顶部栏展示并手动回写 Manifest。
   const [requirementEntry, setRequirementEntry, removeRequirementEntry] =
     usePersistentRequirementDesignEntry(currentSessionId)
@@ -1548,6 +1562,8 @@ export function DesignView({
     pendingSendRef.current = null
     unsavedInputRevisionRef.current = null
     setAttachmentLoading(false)
+    setWorkspacePath(null)
+    setWorkspaceNeedsMigration(false)
     setSessionId(id)
   }, [])
   useLayoutEffect(() => () => {
@@ -2032,6 +2048,7 @@ export function DesignView({
     const pending = useAppStore.getState().consumeDesignMarketPendingCreate()
     if (!pending) return
     setCurrentSessionId(null)
+    setWorkspaceParentPath(undefined)
     setCreationPageOpen(true)
     if (pending.systemLocalId) setCreateDesignSystemId(pending.systemLocalId)
     refreshMarketAssets()
@@ -2082,21 +2099,6 @@ export function DesignView({
     void loadDesignSystems()
   }, [loadDesignSystems])
 
-  useEffect(() => {
-    let cancelled = false
-    window.api.workspace
-      .get()
-      .then((path) => {
-        if (!cancelled) setWorkspacePath(path)
-      })
-      .catch(() => {
-        if (!cancelled) setWorkspacePath(null)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [])
-
   const flushBeforeNavigation = useCallback(async () => {
     try {
       if (tabStatesRef.current[activeTabId]?.canvas) {
@@ -2119,25 +2121,35 @@ export function DesignView({
       const epoch = sessionEpochRef.current
       const isCurrent = () => sessionEpochRef.current === epoch && currentSessionIdRef.current === id
       if (!(await flushBeforeNavigation()) || !isCurrent()) return
-      const selectedPath = id
-        ? (await window.api.file.selectDirectory({ title: "选择设计会话工作目录" })).filePaths[0]
-        : await window.api.workspace.select()
-      if (selectedPath && isCurrent()) {
-        if (selectedPath !== workspacePath) cancelImports()
-        const updated = id ? await getDesignSessionClient().setWorkspace(id, selectedPath) : undefined
-        if (!isCurrent()) return
-        setWorkspacePath(updated?.workspacePath ?? selectedPath)
-        if (requirementEntry?.source === "space") {
-          setRequirementEntry({ ...requirementEntry, workspacePath: selectedPath })
-        }
-        showToast(`工作目录已切换：${getPathName(selectedPath)}`)
+      const client = getDesignSessionClient()
+      const snapshot = id ? client.get(id) : undefined
+      const selectedPath = (await window.api.file.selectDirectory({
+        title: id ? "选择设计目录的存放位置" : "选择新设计的存放位置"
+      })).filePaths[0]
+      if (!selectedPath || !isCurrent()) return
+      if (!id) {
+        cancelImports()
+        setWorkspaceParentPath(selectedPath)
+        return
       }
+      if (!snapshot) throw new Error("设计会话尚未就绪")
+      cancelImports()
+      const updated = await client.setWorkspace(id, selectedPath, snapshot.workspaceRevision ?? 0)
+      if (updated.workspacePath) {
+        const canvasFile = (root: string | null) => root && `${root}/.cmb-design/${id}/canvas.json`
+        const before = snapshot.state.canvas ? canvasFile(snapshot.workspacePath) : snapshot.state.artifactPath
+        const after = updated.state.canvas ? canvasFile(updated.workspacePath) : updated.state.artifactPath
+        await updateRequirementDesignWorkspace(id, updated.workspacePath, before && after ? { before, after } : undefined)
+      }
+      if (!isCurrent()) return
+      setWorkspacePath(updated.workspacePath)
+      showToast(`工作目录已切换：${getPathName(updated.workspacePath ?? selectedPath)}`)
     } catch (err) {
       showToast(err instanceof Error ? err.message : "选择工作目录失败")
     } finally {
       setWorkspaceLoading(false)
     }
-  }, [cancelImports, requirementEntry, setRequirementEntry, showToast, flushBeforeNavigation, workspacePath])
+  }, [cancelImports, showToast, flushBeforeNavigation])
 
   // ── Keep refs in sync ────────────────────────────────────
   useEffect(() => {
@@ -2156,7 +2168,6 @@ export function DesignView({
     const client = getDesignSessionClient()
     const unsubscribe = client.subscribe(() => setSessionIndex(client.list()))
     void (async () => {
-      const migrationWorkspace = await window.api.workspace.get()
       const legacy = loadIndex().filter(
         (meta) => !localStorage.getItem(`design_migrated_v1_${meta.id}`)
       )
@@ -2164,7 +2175,7 @@ export function DesignView({
         id: meta.id,
         meta,
         state: loadSessionById(meta.id).tabStates[SINGLE_DESIGN_TAB_ID],
-        workspacePath: migrationWorkspace
+        workspacePath: null
       }))
       await client.initialize(seeds)
       for (const seed of seeds) {
@@ -2256,6 +2267,7 @@ export function DesignView({
       }
       sourceHtml = snapshot.state.html
       setWorkspacePath(snapshot.workspacePath)
+      setWorkspaceNeedsMigration(Boolean(snapshot.workspacePath && !snapshot.workspacePolicyVersion))
       initial = false
       tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: state }
       setTabStates(tabStatesRef.current)
@@ -2326,7 +2338,7 @@ export function DesignView({
   }, [commitArtifactSave])
 
   const createSession = useCallback(
-    (
+    async (
       metaPatch?: Partial<SessionMeta>,
       options?: {
         designSystemId?: string | null
@@ -2335,13 +2347,14 @@ export function DesignView({
         initialInputValue?: string
         initialAttachedFiles?: FileAttachment[]
         outputMode?: DesignOutputMode
-        /** 从需求入口创建设计时绑定需求工作区。 */
-        workspacePath?: string
+        workspaceParentPath?: string
+        requirementWorkspace?: DesignRequirementWorkspace
+        activate?: boolean
       }
-    ): string => {
-      void flushArtifactEdits().catch(error => showToast(String(error)))
-      setCreationPageOpen(false)
-      const id = `ds_${uuid().slice(0, 8)}`
+    ): Promise<DesignSessionSnapshot> => {
+      const epoch = sessionEpochRef.current
+      await flushArtifactEdits()
+      const id = `ds_${crypto.randomUUID().replaceAll("-", "")}`
       const session = defaultSession()
       const designSystemId = options?.designSystemId ?? null
       const selectedForSession = designSystemId
@@ -2360,11 +2373,6 @@ export function DesignView({
         // 普通新建设计保持空输入；需求入口可直接带入设计提示词。
         inputValue: options?.initialInputValue ?? ""
       }
-      tabStatesRef.current = session.tabStates
-      setTabStates(session.tabStates)
-      setCurrentSessionId(id)
-      setSessionOpening(true)
-      localStorage.setItem(SESSION_LAST_KEY, id)
       const meta: SessionMeta = {
         id,
         title: metaPatch?.title ?? "新设计",
@@ -2376,44 +2384,23 @@ export function DesignView({
         designSystemName: selectedForSession?.name ?? null,
         designSystemCategory: selectedForSession?.category ?? null
       }
-      setSessionIndex((prev) => [meta, ...prev])
-      void getDesignSessionClient()
-        .create({
-          id,
-          meta,
-          state: session.tabStates[SINGLE_DESIGN_TAB_ID],
-          // 需求入口显式指定工作区，普通入口继续沿用当前工作区。
-          workspacePath: options?.workspacePath ?? workspacePath
-        })
-        .catch((error) => showToast(`创建设计失败：${String(error)}`))
-      return id
-    },
-    [designSystems, workspacePath, showToast, flushArtifactEdits, setCurrentSessionId]
-  )
-
-  const ensureWorkspaceSelected = useCallback(
-    async (reason: string): Promise<string | null> => {
-      if (workspacePath) return workspacePath
-      const epoch = sessionEpochRef.current
-      setWorkspaceLoading(true)
-      try {
-        const selectedPath = await window.api.workspace.select()
-        if (sessionEpochRef.current !== epoch) return null
-        if (!selectedPath) {
-          showToast(`${reason}前请先选择工作目录。`)
-          return null
-        }
-        setWorkspacePath(selectedPath)
-        showToast(`工作目录已切换：${getPathName(selectedPath)}`)
-        return selectedPath
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "选择工作目录失败")
-        return null
-      } finally {
-        setWorkspaceLoading(false)
+      const snapshot = await getDesignSessionClient().create({
+        id, meta, state: session.tabStates[SINGLE_DESIGN_TAB_ID],
+        ...(options?.requirementWorkspace
+          ? { requirementWorkspace: options.requirementWorkspace }
+          : { workspaceParentPath: options?.workspaceParentPath })
+      })
+      if (options?.activate !== false && sessionEpochRef.current === epoch) {
+        tabStatesRef.current = session.tabStates
+        setTabStates(session.tabStates)
+        setSessionOpening(true)
+        setCurrentSessionId(id)
+        setCreationPageOpen(false)
+        localStorage.setItem(SESSION_LAST_KEY, id)
       }
+      return snapshot
     },
-    [workspacePath, showToast]
+    [designSystems, flushArtifactEdits, setCurrentSessionId]
   )
 
   const syncContextFilesToWorkspace = useCallback(
@@ -2421,7 +2408,14 @@ export function DesignView({
       codeContext: Array<{ filename: string; content: string }> | null
       attachedFiles: FileAttachment[] | null
     }, originSessionId: string, isCurrent: () => boolean): Promise<DesignContextSyncResult> => {
-      if (!workspacePath || !isCurrent()) return {}
+      if (!isCurrent() || (!options.attachedFiles?.length && !options.codeContext?.length)) return {}
+      const client = getDesignSessionClient()
+      const snapshot = client.get(originSessionId)
+      const workspacePath = snapshot?.workspacePath
+      if (!workspacePath) throw new Error("请先选择设计工作目录")
+      const expectedWorkspaceRevision = snapshot.workspaceRevision
+      const isSameWorkspace = () =>
+        isCurrent() && client.get(originSessionId)?.workspaceRevision === expectedWorkspaceRevision
 
       const result: DesignContextSyncResult = {}
 
@@ -2429,13 +2423,14 @@ export function DesignView({
         const synced = await window.api.design.syncContextFiles({
           workspacePath,
           designSessionId: originSessionId,
+          expectedWorkspaceRevision,
           kind: "attachments",
           files: options.attachedFiles.map((file) => ({
             filename: file.filename,
             sourcePath: file.filePath
           }))
         })
-        if (!isCurrent()) return {}
+        if (!isSameWorkspace()) throw new Error("设计工作目录已切换，请重试")
         if (!synced.success) {
           throw new Error(synced.error || "同步附件到工作目录失败")
         }
@@ -2447,6 +2442,7 @@ export function DesignView({
         const synced = await window.api.design.syncContextFiles({
           workspacePath,
           designSessionId: originSessionId,
+          expectedWorkspaceRevision,
           kind: "code",
           files: options.codeContext.map((file) => ({
             filename: getPathName(file.filename) || file.filename,
@@ -2454,7 +2450,7 @@ export function DesignView({
             content: file.content
           }))
         })
-        if (!isCurrent()) return {}
+        if (!isSameWorkspace()) throw new Error("设计工作目录已切换，请重试")
         if (!synced.success) {
           throw new Error(synced.error || "同步代码上下文到工作目录失败")
         }
@@ -2464,7 +2460,7 @@ export function DesignView({
 
       return result
     },
-    [workspacePath]
+    []
   )
 
   const applyImportedDesign = useCallback(
@@ -2676,15 +2672,14 @@ export function DesignView({
     setImportingSource("html")
     setLocalImportError("")
     try {
-      const sessionWorkspace = source !== "gallery" && sessionId ? client.get(sessionId)?.workspacePath : null
-      const workspace = sessionWorkspace?.trim() ? sessionWorkspace : await ensureWorkspaceSelected("导入 HTML / ZIP")
-      if (localImportRef.current !== operation || sessionEpochRef.current !== operation.epoch) return
-      if (!workspace) { cancelLocalImport(); return }
-      operation.workspace = workspace
+      const snapshot = source !== "gallery" && sessionId ? client.get(sessionId) : undefined
+      if (source !== "gallery" && !snapshot?.workspacePath) throw new Error("请先选择设计工作目录")
       const stage = await window.api.design.stageImportPackage({
-        requestId: operation.requestId, workspacePath: workspace,
-        sessionId: source === "gallery" ? undefined : sessionId ?? undefined
+        requestId: operation.requestId, workspacePath: snapshot?.workspacePath ?? undefined,
+        workspaceParentPath: source === "gallery" ? workspaceParentPath : undefined,
+        sessionId: snapshot?.id, expectedWorkspaceRevision: snapshot?.workspaceRevision
       })
+      operation.workspace = stage.workspacePath ?? snapshot?.workspacePath ?? undefined
       if (localImportRef.current !== operation || sessionEpochRef.current !== operation.epoch) {
         if (stage.stageId) void window.api.design.cancelImportPackage(stage.stageId).catch(() => undefined)
         return
@@ -2730,7 +2725,10 @@ export function DesignView({
     let captured: DesignImportResult | undefined
     try {
       captured = await api.importFromUrl({
-        requestId, source: "current-browser", workspacePath: workspace,
+        requestId, source: "current-browser",
+        workspaceParentPath: origin.kind === "creation" ? workspace ?? undefined : undefined,
+        sessionId: purpose === "reference" ? expectedSession ?? undefined : undefined,
+        expectedWorkspaceRevision: expectedSession ? client.get(expectedSession)?.workspaceRevision : undefined,
         documentGeneration: document.generation, allowRestrictedPage, includeInteractionRecording: purpose === "edit"
       })
       assertCurrent()
@@ -2739,8 +2737,10 @@ export function DesignView({
       const sourceUrl = captured.finalUrl || document.url
       const label = captured.title || new URL(sourceUrl).hostname
       const warnings = captured.warnings.map((item) => item.message)
+      const captureWorkspace = captured.workspacePath ?? workspace
+      if (!captureWorkspace) throw new Error("网页导入工作目录不可用")
       if (purpose === "edit") {
-        const sessionId = `ds_${uuid().slice(0, 8)}`
+        const sessionId = captured.designSessionId ?? `ds_${uuid().slice(0, 8)}`
         const prepared = await window.api.design.prepareUrlImportForEditing(requestId, sessionId)
         if (!prepared.success || !prepared.artifactPath)
           throw new Error(prepared.error || "准备网页编辑失败")
@@ -2751,7 +2751,7 @@ export function DesignView({
           preserveComposerDraft: origin.kind === "html",
           html: captured.html,
           artifactPath: prepared.artifactPath,
-          workspacePath: workspace,
+          workspacePath: captureWorkspace,
           sourceInfo: { kind: "import_url", label, detail: sourceUrl },
           userMessage: `基于网页编辑：${label}`,
           warnings,
@@ -2764,9 +2764,10 @@ export function DesignView({
         if (sourceRequirementEntry) {
           // The imported baseline belongs to the same requirement, but has not
           // been synchronized yet. Keep the original session's binding intact.
-          setRequirementEntry({
+          await setRequirementEntry({
             ...sourceRequirementEntry,
             htmlId: sessionId,
+            designWorkspacePath: captureWorkspace,
             htmlFile: undefined,
             bindingReady: true
           })
@@ -2792,12 +2793,12 @@ export function DesignView({
         ].join("\n\n")
       }
       if (!expectedSession) {
-        const id = `ds_${uuid().slice(0, 8)}`
+        const id = captured.designSessionId ?? `ds_${uuid().slice(0, 8)}`
         const system = designSystems.find(item => item.id === origin.designSystemId)
         const snapshot = await adopt({
           mode: "create",
           seed: {
-            id, workspacePath: workspace,
+            id, workspacePath: captureWorkspace,
             meta: {
               id, title: label, kind: "import_url", sourceLabel: label,
               createdAt: Date.now(), updatedAt: Date.now(),
@@ -2864,7 +2865,7 @@ export function DesignView({
     const isCurrent = () => canvasCreation.current === requestId && sessionEpochRef.current === epoch
     setCanvasBusy(true)
     try {
-      const snapshot = await window.api.design.canvas.create({ workspacePath: workspacePath ?? undefined,
+      const snapshot = await window.api.design.canvas.create({ workspaceParentPath,
         requestId, designSystemId: createDesignSystemId ?? undefined, preferredModelId: getLastModelId() ?? undefined })
       getDesignSessionClient().ingest(snapshot)
       if (isCurrent()) await openSession(snapshot.id, isCurrent)
@@ -2888,7 +2889,7 @@ export function DesignView({
     const release = blockDesignCanvas()
     try {
       const stage = await window.api.design.canvas.stageImport({
-        workspacePath: operation.workspace ?? undefined, requestId: operation.id
+        workspaceParentPath, requestId: operation.id
       })
       if (!isCurrent()) return
       if (stage) setFigStage(stage)
@@ -2931,13 +2932,61 @@ export function DesignView({
   }
 
   // 消费需求详情页传入的数据：首次创建会话，后续打开已有会话。
+  useEffect(() => {
+    if (!currentSessionId || !requirementEntry?.workspacePath ||
+        requirementEntry.source === "space" || requirementEntry.source === "remote") return
+    void window.api.requirements?.list?.().then(repairLocalRequirementDesignRoots).catch(console.error)
+  }, [currentSessionId, requirementEntry?.source, requirementEntry?.workspacePath])
+
+  type WorkspaceDecision = "move" | "keep" | "cancel"
+  const [workspacePrompt, setWorkspacePrompt] = useState<RequirementWorkspacePrompt | null>(null)
+  const resolveWorkspacePrompt = useRef<((choice: WorkspaceDecision) => void) | null>(null)
+  useEffect(() => () => { resolveWorkspacePrompt.current?.("cancel") }, [])
+  const decideRequirementWorkspace = useCallback((prompt: RequirementWorkspacePrompt) =>
+    new Promise<WorkspaceDecision>((resolve) => {
+      resolveWorkspacePrompt.current?.("cancel")
+      resolveWorkspacePrompt.current = resolve
+      setWorkspacePrompt(prompt)
+    }), [])
+  const finishWorkspacePrompt = (choice: WorkspaceDecision) => {
+    const resolve = resolveWorkspacePrompt.current
+    resolveWorkspacePrompt.current = null
+    setWorkspacePrompt(null)
+    if (choice === "move") {
+      void flushBeforeNavigation().then((ready) => resolve?.(ready ? "move" : "cancel"))
+    } else {
+      resolve?.(choice)
+    }
+  }
+  const requirementWorkspaceDialog = workspacePrompt && (
+    <Dialog open onOpenChange={(open) => { if (!open) finishWorkspacePrompt("cancel") }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>切换到需求工作目录</DialogTitle>
+          <DialogDescription>
+            「{workspacePrompt.title}」已有设计内容。迁移会将该设计的产物和上下文移动到需求工作目录。
+          </DialogDescription>
+        </DialogHeader>
+        <dl className="space-y-2 break-all text-sm">
+          <div><dt className="font-medium">当前目录</dt><dd>{workspacePrompt.current ?? "未配置"}</dd></div>
+          <div><dt className="font-medium">需求工作目录</dt><dd>{workspacePrompt.destination}</dd></div>
+        </dl>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => finishWorkspacePrompt("cancel")}>取消</Button>
+          <Button variant="outline" onClick={() => finishWorkspacePrompt("keep")}>保留原目录</Button>
+          <Button onClick={() => finishWorkspacePrompt("move")}>迁移到需求工作目录</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+
   useRequirementDesignEntry({
     sessionReady,
     createSession,
     openSession,
-    setWorkspacePath,
     onEntryChange: setRequirementEntry,
-    showToast
+    showToast,
+    decideWorkspace: decideRequirementWorkspace
   })
 
   const requirementCanvasPageId = requirementEntry?.canvasPageId
@@ -2969,12 +3018,21 @@ export function DesignView({
   const deleteSession = useCallback(
     async (id: string) => {
       await getDesignSessionClient().remove(id)
-      removeRequirementEntry(id)
-      localStorage.removeItem(sessionDataKey(id))
-      localStorage.setItem(`design_migrated_v1_${id}`, "1")
-      if (currentSessionIdRef.current === id) await backToGallery()
+      if (currentSessionIdRef.current === id) {
+        cancelImports()
+        setCurrentSessionId(null)
+        setSessionOpening(false)
+      }
+      try {
+        await removeRequirementEntry(id)
+        if (localStorage.getItem(SESSION_LAST_KEY) === id) localStorage.removeItem(SESSION_LAST_KEY)
+        localStorage.removeItem(sessionDataKey(id))
+        localStorage.setItem(`design_migrated_v1_${id}`, "1")
+      } catch (error) {
+        showToast(`设计已删除，清理本地记录失败：${String(error)}`)
+      }
     },
-    [backToGallery, removeRequirementEntry]
+    [cancelImports, removeRequirementEntry, setCurrentSessionId, showToast]
   )
 
   // ── Inject / remove mode scripts when activeMode changes ─
@@ -3353,7 +3411,11 @@ export function DesignView({
     const sessionId = currentSessionIdRef.current
     const epoch = sessionEpochRef.current
     if (!sessionId) return undefined
-    return { sessionId, isCurrent: () => sessionEpochRef.current === epoch && currentSessionIdRef.current === sessionId }
+    const client = getDesignSessionClient()
+    const workspaceRevision = client.get(sessionId)?.workspaceRevision
+    return { sessionId, workspaceRevision,
+      isCurrent: () => sessionEpochRef.current === epoch && currentSessionIdRef.current === sessionId &&
+        client.get(sessionId)?.workspaceRevision === workspaceRevision }
   }, [])
 
   const flushRunEditors = useCallback(async (isCurrent: () => boolean): Promise<boolean> => {
@@ -3436,6 +3498,7 @@ export function DesignView({
       setRequirementSelection({
         sessionId: origin.sessionId,
         title: snapshot?.meta.title ?? "设计稿",
+        workspacePath: snapshot?.workspacePath ?? null,
         selector: snapshot?.state.canvas
           ? pageId ? { kind: "canvas", sessionId: origin.sessionId, pageId } : undefined
           : { kind: "html", sessionId: origin.sessionId, variationId },
@@ -3465,6 +3528,7 @@ export function DesignView({
           ...request,
           requestId,
           designSessionId: origin.sessionId,
+          expectedWorkspaceRevision: origin.workspaceRevision,
           ...(origin.composerRequest && {
             submittedUserMessage: { ...origin.composerRequest.submittedUserMessage, id: requestId },
             clearComposerOnStart: true
@@ -4878,15 +4942,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     report: showToast
   })
 
-  const handleArtifactCommitReview = async () => {
-    const id = currentSessionIdRef.current
-    const epoch = sessionEpochRef.current
-    if (!id || !(await flushBeforeNavigation()) || sessionEpochRef.current !== epoch) return
-    const snapshot = getDesignSessionClient().get(id)
-    if (!snapshot) return
-    await approvalPresentation.startReview(snapshot.state.canvas?.revision ?? snapshot.state.artifactRevision ?? 0)
-  }
-
   // ── Slash-command skill picker ────────────────────────────
   // Triggered when the input value is just "/" optionally followed by a filter word
   const slashMatch = inputValue.match(/^\/(\S*)$/)
@@ -5318,16 +5373,15 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       if (event.jobId === operation.id && isCurrent() && event.phase === "decoding") setPixsoProgress("正在读取 Pixso 图层…")
     })
     try {
-      const workspace = (source !== "gallery" && sessionId ? client.get(sessionId)?.workspacePath : null)
-        ?? await ensureWorkspaceSelected("导入 Pixso")
+      const workspace = source !== "gallery" && sessionId ? client.get(sessionId)?.workspacePath : undefined
+      if (source !== "gallery" && !workspace) throw new Error("请先选择设计工作目录")
       if (!isCurrent()) return
-      if (!workspace) return
-      operation.workspace = workspace
+      operation.workspace = workspace ?? undefined
       const input = { name: file.name, bytes: await file.arrayBuffer() }
       if (!isCurrent()) return
       const stage = await api.stagePixsoImport(attachment
         ? { ...attachment, requestId: operation.id, mode: "insert", file: input }
-        : { requestId: operation.id, mode: "new", workspacePath: workspace, file: input })
+        : { requestId: operation.id, mode: "new", workspaceParentPath: source === "gallery" ? workspaceParentPath : undefined, file: input })
       if (!isCurrent()) return
       setPixsoStage(stage)
     } catch (error) {
@@ -5403,9 +5457,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       : isVectorCanvas ? { kind: "canvas", sessionId }
         : { kind: "html", sessionId, designSystemId: ts.selectedDesignSystemId, preferredModelId: getLastModelId() ?? undefined }
     return browserImport.open(origin, {
-      resolveWorkspace: async () => (origin.kind !== "creation"
-        ? getDesignSessionClient().get(origin.sessionId)?.workspacePath : null) ??
-        await ensureWorkspaceSelected("导入网页"),
+      resolveWorkspace: async () => origin.kind === "creation"
+        ? workspaceParentPath ?? null
+        : getDesignSessionClient().get(origin.sessionId)?.workspacePath ?? null,
       importHtml: handleImportUrl,
       onCreated: openDomImportedSession
     }, initialTarget)
@@ -5454,6 +5508,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         job.stopProgress = unsubscribe
         try {
           const stage = await api.stageDomImport({ requestId: job.id, workspacePath: workspace,
+            workspaceParentPath: source === "gallery" ? workspaceParentPath : undefined,
             source: { type: "staged-package", stageId, entryPath } })
           if (!isCurrent()) return
           if (stage.status !== "ready") throw new Error("未能准备离线页面，请重试")
@@ -5547,6 +5602,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       if (!isCurrent()) return
       const stage = await api.stageDomImport({ requestId: operation.id, split: split ? defaultSplitOptions : undefined, source: {
         type: "html-session", sessionId, expectedArtifactRevision: artifactRevision, variationId,
+        expectedWorkspaceRevision: snapshot.workspaceRevision,
         expectedTweakRevision: snapshot.state.tweaks?.revision ?? 0, renderedPreview: renderedPreview ?? undefined
       } })
       if (!isCurrent()) return
@@ -5603,8 +5659,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       <>
         <DesignCreationPage
           onBack={() => { canvasCreation.current = null; setCanvasBusy(false); cancelImports(); setCreationPageOpen(false) }}
-          workspacePath={workspacePath}
+          workspaceParentPath={workspaceParentPath ?? null}
           workspaceLoading={workspaceLoading}
+          creating={creatingPrompt}
           onSelectWorkspace={() => void handleSelectWorkspace()}
           designSystemGroups={designSystemGroups}
           selectedDesignSystemId={createDesignSystemId}
@@ -5616,11 +5673,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           catalogRevision={catalogRevision}
           importingSource={pixsoProgress !== null ? "prototype_zip" : importingSource}
           onEnterDesign={(selection) => {
-            createSession(undefined, {
+            if (creatingPrompt) return
+            setCreatingPrompt(true)
+            void createSession(undefined, {
               designSystemId: selection.designSystemId,
-              creationSelection: selection
-            })
-            setCreationPageOpen(false)
+              creationSelection: selection,
+              workspaceParentPath
+            }).catch((error) => showToast(`创建设计失败：${String(error)}`)).finally(() => setCreatingPrompt(false))
           }}
           onImportUrl={() => void openWebpageImport()}
           onImportHtml={() => void handleImportHtmlFile("gallery")}
@@ -5631,6 +5690,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         />
         <CanvasFigImportModal stage={figStage} pendingJob={figJob} busy={figCommitting} error={figError}
           onCancel={() => clearFigImport()} onCommit={title => void confirmOfflineFig(title)} />
+        {requirementWorkspaceDialog}
         {systemLibraryDialog}
         {marketOverlayDialog}
         {importPackageModal}
@@ -5655,17 +5715,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           initialPosition={galleryPosition}
           onSavePosition={setGalleryPosition}
           onOpen={openSession}
-          onNew={() => setCreationPageOpen(true)}
+          onNew={() => { setWorkspaceParentPath(undefined); setCreationPageOpen(true) }}
           onManageSystems={() => setSystemLibrary({ mode: "manage" })}
           onBrowseMarket={() => setMarketOverlay({ open: true, initialSystemId: null })}
           onDelete={deleteSession}
           onBatchDeleted={(count) => showToast(`已删除 ${count} 个设计`)}
-          workspacePath={workspacePath}
-          workspaceLoading={workspaceLoading}
-          onSelectWorkspace={() => {
-            void handleSelectWorkspace()
-          }}
         />
+        {requirementWorkspaceDialog}
         {systemLibraryDialog}
         {marketOverlayDialog}
         {importPackageModal}
@@ -5684,6 +5740,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 
   return (
     <div style={S.root}>
+      {requirementWorkspaceDialog}
       {systemLibraryDialog}
       {marketOverlayDialog}
       {templatePickerOpen && (
@@ -5876,12 +5933,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               onClick={handleSelectWorkspace}
               disabled={workspaceLoading || isGenerating}
               aria-busy={workspaceLoading}
-              data-attention={!workspacePath}
-              title={workspacePath ? `工作目录: ${workspacePath}（点击切换）` : "选择工作目录（用于保存设计产物）"}
+              data-attention={!workspacePath || workspaceNeedsMigration}
+              title={workspacePath ? `工作目录：${workspacePath}（点击切换）` : "选择工作目录（用于保存设计产物）"}
             >
               <Folder size={14} aria-hidden="true" />
               <span className="design-chrome-picker-label">
-                {workspaceLoading ? "选择中..." : workspacePath ? getPathName(workspacePath) : "选择工作目录"}
+                {workspaceLoading ? "选择中..." : workspaceNeedsMigration ? "迁移工作目录" : workspacePath ? getPathName(workspacePath) : "选择工作目录"}
               </span>
             </button>
             {!isVectorCanvas && (
@@ -6364,13 +6421,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                   {currentSessionId && <DesignConversationSettings key={currentSessionId}
                     sessionId={currentSessionId} disabled={isGenerating || isAsking} yolo={yolo}
                     trigger={settingsTrigger} onOpenConstraints={() => setConstraintsSessionId(currentSessionId)} />}
-                  {!ts.pendingApproval && !isGenerating && !isAsking && (ts.artifactPath || ts.canvas) &&
-                    workspacePath && window.api.design.sessions.openCommitReview &&
-                    <button type="button" className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted"
-                      disabled={approvalPresentation.working}
-                      onClick={() => void handleArtifactCommitReview()}>
-                      提交设计产物
-                    </button>}
                 </div>
                 {isGenerating || isAsking ? (
                   <button onClick={handleCancel} style={S.cancelBtn}>

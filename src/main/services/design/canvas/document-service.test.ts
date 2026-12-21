@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../../../db/native-sqlite-adapter"
 import { DesignRunManager } from "../run-manager"
+import { DesignSessionWorkspaces } from "../session-workspace"
 import { DesignSessionStore } from "../session-store"
 import { CanvasDocumentService, EMPTY_CANVAS_SCENE } from "./document-service"
 import { canvasHash } from "./document-store"
@@ -39,6 +40,57 @@ describe("canvas durable revisions", () => {
     workspace = await mkdtemp(join(tmpdir(), "cmb-canvas-service-"))
     connect()
     id = (await service.create({ requestId: "unit", workspace })).id
+  })
+
+  it("persists independent working directories for each new canvas and replays the same request", async () => {
+    const workspaces = new DesignSessionWorkspaces(join(workspace, "design-workspaces"))
+    const managed = new CanvasDocumentService(store, manager, undefined, undefined, undefined, workspaces)
+    const parent = await realpath(workspace)
+    const request = { requestId: "managed-first", workspace, workspaceParentPath: parent }
+    const first = await managed.create(request)
+    const second = await managed.create({ ...request, requestId: "managed-second" })
+    expect(first.workspacePath).toBe(join(parent, first.id))
+    expect(second.workspacePath).toBe(join(parent, second.id))
+    expect(first.workspacePath).not.toBe(second.workspacePath)
+    expect(store.get(first.id)?.workspacePolicyVersion).toBe(1)
+    expect(await managed.create(request)).toMatchObject({ id: first.id, workspacePath: first.workspacePath })
+  })
+
+  it("promotes in a shared requirement root and scopes rollback, relocation and removal to one canvas", async () => {
+    const shared = join(await realpath(workspace), "requirement")
+    const target = join(await realpath(workspace), "other")
+    await mkdir(shared)
+    await mkdir(target)
+    await writeFile(join(shared, "prd.md"), "# Keep the PRD")
+    const managed = new CanvasDocumentService(store, manager, undefined, undefined, undefined,
+      new DesignSessionWorkspaces(join(workspace, "design-workspaces")))
+    const seed = (id: string) => manager.create({
+      id, workspacePath: shared, workspacePolicyVersion: 1,
+      state: { ...createDesignState(), outputMode: "vector" },
+      meta: { id, kind: "prompt", title: id, createdAt: 1, updatedAt: 1 }
+    })
+    const promote = async (id: string) => {
+      await managed.promote(id, shared, (workspacePath, canvasCommit) => manager.start(
+        { requestId: `${id}-run`, designSessionId: id, kind: "canvas", prompt: "绘制首页" },
+        true, { workspacePath, canvasCommit }))
+      await manager.waitForRun(id)
+    }
+    const sibling = seed("ds_shared_sibling")
+    const active = seed("ds_shared_active")
+    await promote(sibling.id)
+    await expect(managed.promote(active.id, shared, () => { throw new Error("write failed") })).rejects.toThrow("write failed")
+    await promote(active.id)
+    const projected = (root: string, id: string) => join(root, ".cmb-design", id, "canvas.json")
+    expect(store.get(active.id)?.workspacePath).toBe(shared)
+    await access(projected(shared, active.id))
+    await managed.move(active.id, target, 1)
+    await access(projected(target, active.id))
+    await expect(access(projected(shared, active.id))).rejects.toThrow()
+    await managed.move(active.id, shared, 1)
+    await managed.remove(active.id)
+    await expect(access(projected(shared, active.id))).rejects.toThrow()
+    await access(projected(shared, sibling.id))
+    expect(await readFile(join(shared, "prd.md"), "utf8")).toBe("# Keep the PRD")
   })
 
   it("pins full canvas-order scopes across move and remove without hydrating images", async () => {

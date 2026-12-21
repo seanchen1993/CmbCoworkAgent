@@ -8,6 +8,9 @@ import {
   type DesignSessionApi,
   type DesignSessionSnapshot,
   type DesignSessionSeed,
+  type DesignSessionCreateRequest,
+  type DesignRequirementWorkspace,
+  type DesignRequirementWorkspaceRequest,
   type DesignRunRequest,
   type DesignBriefAnswer,
   type DesignBriefConfirmation,
@@ -19,7 +22,6 @@ import type { DesignTweakCommand } from "../../../../shared/design-tweaks"
 import type { DesignEditCommand, DesignEditableDocument } from "../../../../shared/design-edit"
 import type { FileAttachment } from "./types"
 import { compareDesignSessionOrder, withDesignSessionOrder } from "../../../../shared/design-session-order"
-import { setRequirementNavigation } from "@/lib/requirement-product-store"
 
 /** One client per renderer, not per DesignView. Sequenced snapshots make reconnect idempotent. */
 export function designPageAssetRequest(assets: readonly DesignPageAssetRef[]) {
@@ -186,7 +188,7 @@ export class DesignSessionClient {
     return next
   }
 
-  create(seed: DesignSessionSeed): Promise<DesignSessionSnapshot> {
+  create(seed: DesignSessionCreateRequest): Promise<DesignSessionSnapshot> {
     return this.enqueue(seed.id, async () => this.apply(await this.api.create(seed)))
   }
   async waitUntilReady(id: string): Promise<DesignSessionSnapshot> {
@@ -363,7 +365,7 @@ export class DesignSessionClient {
       return this.apply(await this.api.confirmBrief(command))
     })
   }
-  async open(id: string, refresh = false): Promise<DesignSessionSnapshot> {
+  async open(id: string, refresh = false, options?: { preserveWorkspace: true }): Promise<DesignSessionSnapshot> {
     const cached = !refresh && this.opened.has(id) ? this.get(id) : undefined
     if (cached) return cached
     this.opened.add(id)
@@ -371,7 +373,7 @@ export class DesignSessionClient {
     this.openVersions.set(id, version)
     await this.pending.get(id)
     if (!this.opened.has(id) || this.openVersions.get(id) !== version) throw new Error("会话已切换")
-    const snapshot = await this.api.open(id)
+    const snapshot = await this.api.open(id, options)
     if (!this.opened.has(id) || this.openVersions.get(id) !== version) return snapshot
     return this.apply(snapshot)
   }
@@ -400,11 +402,21 @@ export class DesignSessionClient {
     })
   }
 
-  setWorkspace(id: string, path: string): Promise<DesignSessionSnapshot> {
-    return this.enqueue(id, async () => this.apply(await this.api.setWorkspace(id, path)))
+  setWorkspace(id: string, workspaceParentPath: string, expectedWorkspaceRevision: number): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () =>
+      this.apply(await this.api.setWorkspace(id, workspaceParentPath, expectedWorkspaceRevision))
+    )
+  }
+  useRequirementWorkspace(request: DesignRequirementWorkspaceRequest) {
+    return this.enqueue(request.id, async () => {
+      if (!this.api.useRequirementWorkspace) throw new Error("当前应用不支持需求工作目录，请重启应用")
+      const result = await this.api.useRequirementWorkspace(request)
+      if (result.status === "confirmation-required") return result
+      return { ...result, snapshot: this.apply(result.snapshot) }
+    })
   }
   retry(id: string, requestId: string): Promise<DesignSessionSnapshot> {
-    return this.enqueue(id, async () => this.apply(await this.api.retry(id, requestId)))
+    return this.enqueue(id, async () => this.apply(await this.api.retry(id, requestId, this.get(id)?.workspaceRevision)))
   }
   async remove(id: string): Promise<void> {
     await this.enqueue(id, () => this.api.delete(id))
@@ -429,14 +441,15 @@ export async function createPromptDesignSession(input: {
   prompt: string
   attachment?: FileAttachment
   outputMode?: "html" | "vector"
-}): Promise<string> {
-  const id = `ds_${crypto.randomUUID().slice(0, 8)}`
+  requirementWorkspace?: DesignRequirementWorkspace
+}): Promise<DesignSessionSnapshot> {
+  const id = `ds_${crypto.randomUUID().replaceAll("-", "")}`
   const now = Date.now()
   const state = createDesignState()
   state.inputValue = input.prompt
   state.attachedFiles = input.attachment ? [input.attachment] : null
   state.outputMode = input.outputMode ?? "html"
-  await getDesignSessionClient().create({
+  return getDesignSessionClient().create({
     id,
     meta: {
       id,
@@ -449,9 +462,6 @@ export async function createPromptDesignSession(input: {
       designSystemCategory: null
     },
     state,
-    workspacePath: null
+    requirementWorkspace: input.requirementWorkspace
   })
-  localStorage.setItem("design_last_session", id)
-  setRequirementNavigation({ target: "design", entries: [] })
-  return id
 }

@@ -11,6 +11,7 @@ export interface DesignArtifactPackageRef {
 }
 
 export interface DesignPackageStageResult {
+  workspacePath?: string
   success: boolean
   canceled?: boolean
   stageId?: string
@@ -24,7 +25,9 @@ export interface DesignPackageStageResult {
 
 export interface DesignPackageStageRequest {
   requestId: string
-  workspacePath: string
+  workspacePath?: string
+  workspaceParentPath?: string
+  expectedWorkspaceRevision?: number
   sessionId?: string
 }
 

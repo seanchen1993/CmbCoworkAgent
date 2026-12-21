@@ -42,6 +42,8 @@ const mocks = vi.hoisted(() => ({
   commitImportedDesign: vi.fn(),
   rename: vi.fn(),
   start: vi.fn(),
+  create: vi.fn(),
+  setWorkspace: vi.fn(),
   workspaceSetting: null as string | null,
   deps: null as DesignRunDependencies | null,
   snapshot: null as DesignSessionSnapshot | null
@@ -102,6 +104,8 @@ vi.mock("../services/design/session-store", () => ({
   DesignSessionStore: class {
     canvasOutbox() { return [] }
     listHtmlCleanup() { return [] }
+    listWorkspaceRelocations() { return [] }
+    get(id: string) { return mocks.snapshot?.id === id ? mocks.snapshot : undefined }
     canvasHead() {
       return null
     }
@@ -129,6 +133,8 @@ vi.mock("../services/design/run-manager", () => ({
     commitImportedDesign = mocks.commitImportedDesign
     rename = mocks.rename
     start = mocks.start
+    create = mocks.create
+    setWorkspace = mocks.setWorkspace
     checkBriefConfirmation = () => mocks.snapshot
   }
 }))
@@ -165,12 +171,13 @@ let capabilities: DesignCapabilityService
 
 beforeEach(() => {
   vi.clearAllMocks()
-  mocks.root = fs.mkdtempSync(path.join(os.tmpdir(), "design-iteration-"))
+  mocks.root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "design-iteration-")))
   temporary.push(mocks.root)
   mocks.handlers.clear()
   mocks.fromWebContents.mockReset().mockReturnValue(null)
   mocks.showOpenDialog.mockReset()
   mocks.workspaceSetting = null
+  mocks.snapshot = null
   mocks.validate.mockResolvedValue({ ok: true, issues: [] })
   turns = []
   turnErrors = []
@@ -217,11 +224,76 @@ describe("local design import workspace", () => {
   function setSnapshot(workspacePath: string | null) {
     const id = "ds_local_import"
     mocks.snapshot = {
-      id, workspacePath, activeRunId: null, seq: 0, lastSeenSeq: 0, state: createDesignState(),
+      id, workspacePath: workspacePath === null ? mocks.root : workspacePath,
+      workspacePolicyVersion: 1, workspaceRevision: 0, activeRunId: null, seq: 0, lastSeenSeq: 0, state: createDesignState(),
       meta: { id, title: "Local import", createdAt: 1, updatedAt: 1 }
     }
     return id
   }
+
+  function createRequirementWorkspaceFixture() {
+    const index = path.join(mocks.root, "requirements")
+    const workspacePath = path.join(mocks.root, "selected-requirement")
+    fs.mkdirSync(index)
+    fs.mkdirSync(workspacePath)
+    fs.writeFileSync(path.join(workspacePath, "prd.md"), "# Requirement")
+    fs.writeFileSync(path.join(index, "index.json"), JSON.stringify({
+      lastWorkDir: workspacePath,
+      list: [{ reqId: "req-test", requirementPath: workspacePath, title: "Requirement",
+        systemId: "test", source: { type: "text", fileName: "", previewPath: "" } }]
+    }))
+    return workspacePath
+  }
+
+  it("creates requirement designs in a shared nonempty root and preserves it if creation fails", async () => {
+    const event = openWindow()
+    const workspacePath = createRequirementWorkspaceFixture()
+    const sibling = path.join(workspacePath, ".cmb-design", "ds_sibling_design-main")
+    fs.mkdirSync(sibling, { recursive: true })
+    fs.writeFileSync(path.join(sibling, "index.html"), "<h1>Sibling</h1>")
+    mocks.create.mockImplementation((seed) => seed)
+    const create = mocks.handlers.get("design:session-create")!
+    const seed = (id: string) => ({
+      id, state: createDesignState(), meta: { id, title: id, createdAt: 1, updatedAt: 1 }
+    })
+    const requirementWorkspace = { source: "local", requirementId: "req-test", workspacePath }
+    await expect(create(event, { ...seed("ds_first_required"), requirementWorkspace }))
+      .resolves.toMatchObject({ workspacePath, workspacePolicyVersion: 1 })
+    await expect(create(event, { ...seed("ds_first_required"), requirementWorkspace, workspaceParentPath: mocks.root }))
+      .rejects.toThrow("一种")
+    await expect(create(event, { ...seed("ds_sibling"), requirementWorkspace }))
+      .rejects.toThrow("已存在")
+    mocks.create.mockImplementationOnce(() => { throw new Error("数据库写入失败") })
+    await expect(create(event, { ...seed("ds_second_required"), requirementWorkspace }))
+      .rejects.toThrow("数据库写入失败")
+    expect(fs.readFileSync(path.join(workspacePath, "prd.md"), "utf8")).toBe("# Requirement")
+    expect(fs.readFileSync(path.join(sibling, "index.html"), "utf8")).toBe("<h1>Sibling</h1>")
+    await expect(create(event, { ...seed("ds_standalone"), workspaceParentPath: workspacePath }))
+      .resolves.toMatchObject({ workspacePath: path.join(workspacePath, "ds_standalone") })
+  })
+
+  it("checks revision and confirmation before moving a requirement design's context", async () => {
+    const event = openWindow()
+    const destination = createRequirementWorkspaceFixture()
+    const source = fs.mkdtempSync(path.join(mocks.root, "prior-"))
+    const id = setSnapshot(source)
+    const context = path.join(".cmb-design", id, "context")
+    fs.mkdirSync(path.join(source, context), { recursive: true })
+    fs.writeFileSync(path.join(source, context, "notes.md"), "design context")
+    mocks.setWorkspace.mockImplementation((_id, workspacePath, _state, workspacePolicyVersion) =>
+      (mocks.snapshot = { ...mocks.snapshot!, workspacePath, workspacePolicyVersion, workspaceRevision: 1 }))
+    mocks.handlers.get("design:session-open")!(event, id, { preserveWorkspace: true })
+    const bind = mocks.handlers.get("design:session-requirement-workspace")!
+    const request = { id, expectedWorkspaceRevision: 0, requirementWorkspace: { source: "last-work-dir" } }
+    await expect(bind(event, { ...request, expectedWorkspaceRevision: 99 })).rejects.toThrow("已切换")
+    await expect(bind(event, request)).resolves.toEqual({ status: "confirmation-required", destination, seq: 0 })
+    expect(mocks.setWorkspace).not.toHaveBeenCalled()
+    await expect(bind(event, { ...request, confirmation: { destination, seq: 99 } })).rejects.toThrow("已变更")
+    await expect(bind(event, { ...request, confirmation: { destination, seq: 0 } }))
+      .resolves.toMatchObject({ status: "ready", snapshot: { workspacePath: destination, workspaceRevision: 1 } })
+    expect(fs.readFileSync(path.join(destination, context, "notes.md"), "utf8")).toBe("design context")
+    expect(fs.existsSync(path.join(source, context))).toBe(false)
+  })
 
   it("clarifies an open-ended first HTML prompt even if the caller requests direct generation", async () => {
     const event = openWindow()
@@ -416,10 +488,10 @@ describe("local design import workspace", () => {
   })
 
   it.each([null, ""])(
-    "uses the app workspace and preserves selected requirement context for vector bypass with %j",
+    "uses the design workspace and preserves selected requirement context for vector bypass with %j",
     async (workspace) => {
       const event = openWindow()
-      const id = setSnapshot(workspace)
+      const id = setSnapshot(mocks.root)
       mocks.workspaceSetting = fs.mkdtempSync(path.join(os.tmpdir(), "design-brief-workspace-"))
       temporary.push(mocks.workspaceSetting)
       const state = mocks.snapshot!.state
@@ -453,13 +525,13 @@ describe("local design import workspace", () => {
       expect(request.canvasReferences.documents).toEqual([
         { filename: "需求摘要.md", text: expect.stringContaining("支持筛选（T1）") }
       ])
-      expect(transition.workspacePath).toBe(fs.realpathSync(mocks.workspaceSetting))
+      expect(transition.workspacePath).toBe(fs.realpathSync(mocks.root))
     }
   )
 
-  it.each([null, ""])("can stage and commit to an open session with workspace %j after selection", async (workspacePath) => {
+  it("stages and commits to the subscribed design workspace", async () => {
     const event = openWindow()
-    const sessionId = setSnapshot(workspacePath)
+    const sessionId = setSnapshot(mocks.root)
     mocks.handlers.get("design:session-open")!(event, sessionId)
     mocks.workspaceSetting = mocks.root
     const html = path.join(mocks.root, "local.htm")
@@ -486,14 +558,14 @@ describe("local design import workspace", () => {
     fs.writeFileSync(file, "<h1>Package</h1>")
     mocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [file] })
     const stage = await mocks.handlers.get("design:stage-import-package")!(event, {
-      requestId: "local-package", workspacePath: mocks.root
+      requestId: "local-package", workspaceParentPath: mocks.root
     }) as DesignPackageStageResult
     expect(stage).toMatchObject({ success: true, defaultTitle: "套件" })
     expect(stage).not.toHaveProperty("fileCount")
     mocks.commitImportedDesign.mockReturnValue({ ...mocks.snapshot, workspacePath: mocks.root })
     const commit = mocks.handlers.get("design:commit-import-package")!
     const params = { stageId: stage.stageId, commandId: "confirm", entryPath: stage.defaultEntryPath,
-      createNew: true, workspacePath: mocks.root }
+      createNew: true, workspacePath: stage.workspacePath }
     await expect(commit(event, { ...params, title: " " })).resolves.toMatchObject({ success: false, error: expect.stringContaining("设计稿名称") })
     const [first, replay] = await Promise.all([commit(event, params), commit(event, { ...params, title: " 套件 " })])
     expect(first).toMatchObject({ success: true })
@@ -552,6 +624,7 @@ async function run(
   mocks.snapshot = {
     id: "ds_iteration",
     workspacePath: mocks.root,
+    workspacePolicyVersion: 1,
     state: { html, tweaks: null, artifactRevision: 0, ...state }
   } as DesignSessionSnapshot
   const events: DesignRunEvent[] = []

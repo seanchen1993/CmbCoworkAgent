@@ -59,7 +59,7 @@ describe("requirement product lazy hydration", () => {
       .toBeDefined()
   })
 
-  it("updates relations from memory with one persistence write and no storage reread", () => {
+  it("updates relations from the latest persisted value with one write", () => {
     const storage = createStorage()
     const setItem = vi.spyOn(storage, "setItem")
     vi.stubGlobal("localStorage", storage)
@@ -75,8 +75,31 @@ describe("requirement product lazy hydration", () => {
       }
     }))
 
-    expect(storage.reads).toEqual(readsBeforeUpdate)
+    expect(storage.reads.get(REQUIREMENT_RELATIONS_STORAGE_KEY)).toBe((readsBeforeUpdate.get(REQUIREMENT_RELATIONS_STORAGE_KEY) ?? 0) + 1)
     expect(setItem.mock.calls.length - writesBeforeUpdate).toBe(1)
+  })
+
+  it("merges independent relationship edits made by another window before taking the write lock", async () => {
+    const storage = createStorage({
+      [REQUIREMENT_RELATIONS_STORAGE_KEY]: JSON.stringify({ version: 1, requirements: {} })
+    })
+    vi.stubGlobal("localStorage", storage)
+    const callbacks: Array<() => void> = []
+    vi.stubGlobal("navigator", { locks: { request: (_: string, callback: () => void) =>
+      new Promise<void>((done) => callbacks.push(() => { callback(); done() }))
+    } })
+    initializeRequirementProductState()
+    const write = linkRemoteFeatureToRequirement("remote-local", "feature-id")
+    storage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify({
+      version: 1, requirements: { other: { designSessions: {}, developmentThreads: { thread: { threadId: "thread" } } } }
+    }))
+    expect(callbacks).toHaveLength(1)
+    callbacks[0]()
+    await write
+    expect(useRequirementProductStore.getState().relations.requirements).toMatchObject({
+      "remote-local": { remoteFeatureId: "feature-id" },
+      other: { developmentThreads: { thread: { threadId: "thread" } } }
+    })
   })
 
   it("keeps only the latest selected requirement skills in user settings", () => {

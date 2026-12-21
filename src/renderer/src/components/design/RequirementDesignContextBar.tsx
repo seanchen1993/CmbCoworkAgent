@@ -126,6 +126,14 @@ export function RequirementDesignContextBar({
     try {
       if (!canvas && !html.trim()) throw new Error("请先生成设计内容")
       if (!htmlId) throw new Error("设计会话尚未就绪")
+      const client = getDesignSessionClient()
+      const snapshot = client.get(htmlId)
+      const sessionWorkspacePath = snapshot?.workspacePath
+      if (!snapshot || !sessionWorkspacePath) throw new Error("请先选择设计工作目录")
+      const assertWorkspace = () => {
+        if (client.get(htmlId)?.workspaceRevision !== snapshot.workspaceRevision)
+          throw new Error("设计工作目录已切换，请重试保存")
+      }
       if (entry.preserveDesignWorkspace) {
         if (!entry.designPageKey || !entry.workspacePath) throw new Error("需求设计关联无效")
         await onFlushDesign?.()
@@ -142,38 +150,36 @@ export function RequirementDesignContextBar({
         })
         if (synced.code === "STALE_MANIFEST") throw new Error("需求文档已更新，请重新同步")
         if (!synced.success) throw new Error(synced.error || "同步需求数据失败")
-        onEntryChange({ ...entry, htmlFile: synced.htmlFile, bindingReady: true })
+        await onEntryChange({ ...entry, designWorkspacePath: sessionWorkspacePath, htmlFile: synced.htmlFile, bindingReady: true })
         showToast("设计页面已同步到需求")
         return
       }
 
       const artifactId = `${htmlId}_design-main`
-      const client = getDesignSessionClient()
-      const artifactWorkspace = (canvas
-        ? client.get(htmlId)?.workspacePath
-        : isRemote
-        ? client.get(htmlId)?.workspacePath || entry.workspacePath
-        : entry.workspacePath) ?? undefined
-      if (canvas && !artifactWorkspace) throw new Error("画布工作区不可用")
+      const artifactWorkspace = sessionWorkspacePath
+      const workspaceGuard = { sessionId: htmlId, expectedWorkspaceRevision: snapshot.workspaceRevision ?? 0 }
       let result = !canvas && artifactPath
         ? await window.api.design.saveArtifactFile(
             artifactPath,
             html,
             artifactWorkspace,
-            artifactMetadata ?? undefined
+            artifactMetadata ?? undefined,
+            workspaceGuard
           )
         : !canvas ? await window.api.design.saveArtifact(
             artifactId,
             html,
             artifactWorkspace,
-            artifactMetadata ?? undefined
+            artifactMetadata ?? undefined,
+            workspaceGuard
           ) : null
       if (result && !result.success && artifactPath) {
         result = await window.api.design.saveArtifact(
           artifactId,
           html,
           artifactWorkspace,
-          artifactMetadata ?? undefined
+          artifactMetadata ?? undefined,
+          workspaceGuard
         )
       }
       const htmlFile = canvas
@@ -181,11 +187,12 @@ export function RequirementDesignContextBar({
         : result?.filePath?.trim()
       if (!htmlFile || (!canvas && !result?.success)) throw new Error(result?.error || "保存设计文件失败")
 
+      assertWorkspace()
       if (!canvas) {
         await window.api.design.storeHtml(artifactId, html)
         await client.patch(htmlId, { artifactPath: htmlFile })
       }
-      const sessionWorkspacePath = client.get(htmlId)?.workspacePath || undefined
+      assertWorkspace()
       if (entry.source !== "space" && !isRemote) {
         const requirementFilePaths = getRequirementDesignFilePaths(entry)
         const synced = await window.api.requirements.updateFunctionHtml({
@@ -199,9 +206,9 @@ export function RequirementDesignContextBar({
         })
         if (!synced.success) throw new Error(synced.error || "同步需求数据失败")
       }
-      onEntryChange({
+      await onEntryChange({
         ...entry,
-        workspacePath: sessionWorkspacePath ?? entry.workspacePath,
+        designWorkspacePath: sessionWorkspacePath,
         htmlId,
         htmlFile,
         bindingReady: true

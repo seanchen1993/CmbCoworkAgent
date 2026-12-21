@@ -264,6 +264,7 @@ export class CanvasFigImporter {
         requestId: "fig_" + canvasHash(jobId + ":" + commandId),
         preferredModelId: model,
         workspace: job.workspace,
+        workspaceParentPath: job.workspace,
         source: "fig",
         scene: job.decoded.scene,
         title,

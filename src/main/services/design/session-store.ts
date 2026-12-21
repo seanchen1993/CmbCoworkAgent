@@ -50,12 +50,14 @@ export interface CanvasCommit extends CanvasHead {
   receipt?: { commandId: string; hash: string; result?: CanvasBatchResult }
   step?: { before: number; after: number }
   oldWorkspace?: string
+  retainOldWorkspace?: boolean
 }
 export interface DesignSessionSummary {
   id: string
   seq: number
   meta: DesignSessionSnapshot["meta"]
   workspacePath: string | null
+  workspacePolicyVersion?: number
   activeRunId: string | null
   lastSeenSeq: number
   generationState: DesignSessionSnapshot["state"]["generationState"]
@@ -123,6 +125,10 @@ export class DesignSessionStore {
       CREATE TABLE IF NOT EXISTS design_html_cleanup_outbox (
         session_id TEXT PRIMARY KEY, workspace_path TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS design_workspace_relocations (
+        session_id TEXT PRIMARY KEY, old_workspace TEXT NOT NULL, new_workspace TEXT NOT NULL,
+        old_file TEXT NOT NULL, new_file TEXT NOT NULL, canvas INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS design_draft_previews (
         session_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, revision INTEGER NOT NULL, html TEXT NOT NULL
       );
@@ -141,6 +147,9 @@ export class DesignSessionStore {
       db.run(`ALTER TABLE design_sessions ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}';
         ALTER TABLE design_sessions ADD COLUMN settings_revision INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE design_sessions ADD COLUMN workspace_revision INTEGER NOT NULL DEFAULT 0;`)
+    })
+    runSchemaMigration(db, "design-session-workspace-policy-v1", () => {
+      db.run("ALTER TABLE design_sessions ADD COLUMN workspace_policy_version INTEGER NOT NULL DEFAULT 0")
     })
     // Persist the old order before interrupted-run recovery or new output updates updatedAt.
     db.run(`UPDATE design_sessions SET meta = json_set(meta, '$.lastSubmittedAt',
@@ -183,9 +192,14 @@ export class DesignSessionStore {
     }))
   }
 
+  listWorkspacePaths(): string[] {
+    return this.rows("SELECT DISTINCT workspace_path FROM design_sessions WHERE workspace_path IS NOT NULL")
+      .map((row) => String(row.workspace_path)).filter(Boolean)
+  }
+
   listSummaries(): DesignSessionSummary[] {
     return this.rows(
-      `SELECT id, seq, meta, workspace_path, active_run_id, last_seen_seq,
+      `SELECT id, seq, meta, workspace_path, workspace_policy_version, active_run_id, last_seen_seq,
         CASE WHEN json_valid(state) THEN json_extract(state, '$.generationState') ELSE NULL END AS generation_state,
         CASE WHEN json_valid(state) AND json_extract(state, '$.pendingApproval') IS NOT NULL THEN 1 ELSE 0 END AS has_pending_approval
       FROM design_sessions`
@@ -215,6 +229,7 @@ export class DesignSessionStore {
               seq: Number(row.seq),
               meta: parsedMeta,
               workspacePath: row.workspace_path == null ? null : String(row.workspace_path),
+              workspacePolicyVersion: Number(row.workspace_policy_version) || undefined,
               activeRunId: row.active_run_id == null ? null : String(row.active_run_id),
               lastSeenSeq: Number(row.last_seen_seq),
               generationState: String(
@@ -271,6 +286,7 @@ export class DesignSessionStore {
       },
       settingsRevision: Number(row.settings_revision),
       workspaceRevision: Number(row.workspace_revision),
+      ...(row.workspace_policy_version ? { workspacePolicyVersion: Number(row.workspace_policy_version) } : {}),
       workspacePath: row.workspace_path == null ? null : String(row.workspace_path),
       activeRunId: row.active_run_id == null ? null : String(row.active_run_id),
       lastSeenSeq: Number(row.last_seen_seq)
@@ -345,7 +361,7 @@ export class DesignSessionStore {
     if (commit.oldWorkspace) {
       this.pushGrants?.revokeCanvas(id, "canvas-moved")
       this.db.run("DELETE FROM design_canvas_outbox WHERE session_id=? AND kind='project' AND workspace_path=?", [id, commit.oldWorkspace])
-      this.db.run("INSERT OR REPLACE INTO design_canvas_outbox VALUES (?, 'remove', ?, ?)", [id, commit.oldWorkspace, commit.revision])
+      if (!commit.retainOldWorkspace) this.db.run("INSERT OR REPLACE INTO design_canvas_outbox VALUES (?, 'remove', ?, ?)", [id, commit.oldWorkspace, commit.revision])
     }
   }
 
@@ -437,13 +453,13 @@ export class DesignSessionStore {
       this.db.run(
         `INSERT INTO design_sessions (
           id, seq, meta, state, workspace_path, active_run_id, last_seen_seq,
-          settings_json, settings_revision, workspace_revision
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          settings_json, settings_revision, workspace_revision, workspace_policy_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, meta=excluded.meta,
         state=excluded.state, workspace_path=excluded.workspace_path,
         active_run_id=excluded.active_run_id, last_seen_seq=excluded.last_seen_seq,
         settings_json=excluded.settings_json, settings_revision=excluded.settings_revision,
-        workspace_revision=excluded.workspace_revision`,
+        workspace_revision=excluded.workspace_revision, workspace_policy_version=excluded.workspace_policy_version`,
         [
           snapshot.id,
           snapshot.seq,
@@ -455,7 +471,8 @@ export class DesignSessionStore {
           snapshot.lastSeenSeq,
           JSON.stringify(snapshot.settings ?? DEFAULT_DESIGN_SESSION_SETTINGS),
           snapshot.settingsRevision ?? 0,
-          workspaceRevision
+          workspaceRevision,
+          snapshot.workspacePolicyVersion ?? 0
         ]
       )
       this.db.run("DELETE FROM design_session_ui WHERE session_id = ?", [snapshot.id])
@@ -580,6 +597,22 @@ export class DesignSessionStore {
       requestId
     ])[0]
     return row ? { sessionId: String(row.session_id), runId: String(row.id) } : null
+  }
+
+  recordWorkspaceRelocation(id: string, oldWorkspace: string, newWorkspace: string, oldFile: string, newFile: string, canvas: boolean): void {
+    this.db.run("INSERT INTO design_workspace_relocations VALUES (?, ?, ?, ?, ?, ?)",
+      [id, oldWorkspace, newWorkspace, oldFile, newFile, Number(canvas)])
+  }
+
+  listWorkspaceRelocations() {
+    return this.rows("SELECT * FROM design_workspace_relocations").map((row) => ({
+      id: String(row.session_id), oldWorkspace: String(row.old_workspace), newWorkspace: String(row.new_workspace),
+      oldFile: String(row.old_file), newFile: String(row.new_file), canvas: Boolean(row.canvas)
+    }))
+  }
+
+  completeWorkspaceRelocation(id: string): void {
+    this.db.run("DELETE FROM design_workspace_relocations WHERE session_id = ?", [id])
   }
 
   listHtmlCleanup(): Array<{ id: string; workspacePath: string }> {

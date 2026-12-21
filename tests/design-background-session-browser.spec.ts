@@ -25,6 +25,8 @@ import {
   type DesignBriefAnswer,
   type DesignBriefConfirmation,
   type DesignOutputMode,
+  type DesignRequirementWorkspace,
+  type DesignRequirementWorkspaceRequest,
   type DesignRunEvent,
   type DesignRunRequest,
   type DesignSessionChange,
@@ -38,7 +40,7 @@ interface CanvasImportFixture {
   navigation: string[]
   interactions: string[]
   picks: number
-  stages: Array<{ requestId: string; source: CanvasDomSource; workspacePath: string; split?: { mode: string } }>
+  stages: Array<{ requestId: string; source: CanvasDomSource; workspacePath?: string; workspaceParentPath?: string; split?: { mode: string } }>
   commits: CanvasDomImportCommit[]
   cancelled: string[]
   progressListeners: number
@@ -75,6 +77,9 @@ declare global {
     releaseDesignImage?: () => void
     applyDesignTestTheme: (dark: boolean) => void
     openRequirementDesign: (entry: RequirementDesignEntry) => void
+    openRequirementDesignBatch: (entries: RequirementDesignEntry[]) => void
+    openExistingRequirementDesign: (id: string, requirementWorkspace: DesignRequirementWorkspace) => void
+    quickStartDesign: () => Promise<DesignSessionSnapshot>
     designAssociation: (id: string) => RequirementDesignEntry | null
     requirementDestination: () => string | undefined
     liveOutputExecuted?: boolean
@@ -96,9 +101,16 @@ const bundle = await build({
     import { DEFAULT_THEME_ID } from './src/renderer/src/lib/theme-registry';
     window.applyDesignTestTheme = (dark) => applyThemePreference(dark ? 'codex-dark' : DEFAULT_THEME_ID);
     window.applyDesignTheme = applyThemePreference;
-    import { openRequirementDesign, loadActiveRequirementDesignEntry } from './src/renderer/src/lib/requirement-design-entry';
-    import { useRequirementProductStore } from './src/renderer/src/lib/requirement-product-store';
+    import { openRequirementDesign, openRequirementDesignBatch, loadActiveRequirementDesignEntry } from './src/renderer/src/lib/requirement-design-entry';
+    import { setRequirementNavigation, useRequirementProductStore } from './src/renderer/src/lib/requirement-product-store';
+    import { createPromptDesignSession } from './src/renderer/src/components/design/session-client';
     window.openRequirementDesign = openRequirementDesign;
+    window.openRequirementDesignBatch = openRequirementDesignBatch;
+    window.openExistingRequirementDesign = (sessionId, requirementWorkspace) =>
+      setRequirementNavigation({ target: "design", entries: [], sessionId, requirementWorkspace });
+    window.quickStartDesign = () => createPromptDesignSession({
+      title: "快速开始", prompt: "根据需求生成看板", requirementWorkspace: { source: "last-work-dir" }
+    });
     window.designAssociation = loadActiveRequirementDesignEntry;
     window.requirementDestination = () => useRequirementProductStore.getState().navigation?.requirementId;
     function Fixture() {
@@ -282,6 +294,17 @@ try {
     if (message.type() === "error") console.log("BROWSER", message.text())
   })
   page.on("pageerror", (error) => { errors.push(error.message); console.log("PAGE ERROR", error.stack) })
+  let lastRequirementDirectory: string | null = "/workspace/requirement-mode"
+  const requirementDirectory = (target?: DesignRequirementWorkspace): string | null => {
+    switch (target?.source) {
+      case "local": return target.workspacePath
+      case "space": return target.workspacePath ?? lastRequirementDirectory
+      case "remote": return target.linkedRequirementIds.length === 1
+        ? "/workspace/linked-requirement" : lastRequirementDirectory
+      case "last-work-dir": return lastRequirementDirectory
+      default: return null
+    }
+  }
   await page.exposeFunction("designRpc", async (method: string, ...args: unknown[]) => {
     const id = String(args[0])
     if (method === "list") return manager.list()
@@ -350,12 +373,29 @@ try {
         }
       })
     }
-    if (method === "setWorkspace") return manager.setWorkspace(id, String(args[1]))
+    if (method === "setWorkspace") return manager.setWorkspace(id, `${String(args[1])}/${id}`, undefined, 1)
+    if (method === "useRequirementWorkspace") {
+      const request = args[0] as DesignRequirementWorkspaceRequest
+      const current = manager.get(request.id)
+      const destination = requirementDirectory(request.requirementWorkspace)
+      if (!destination) return { status: "unconfigured", snapshot: current }
+      if (current.activeRunId) return { status: "running", snapshot: current }
+      if (destination !== current.workspacePath &&
+          (current.state.html || current.state.inputValue || current.state.draftPreview) && !request.confirmation)
+        return { status: "confirmation-required", destination, seq: current.seq }
+      return { status: "ready", snapshot: manager.setWorkspace(request.id, destination, undefined, 1) }
+    }
     if (method === "stop") return manager.stop(id)
     if (method === "retry") return manager.retry(id, String(args[1]))
     if (method === "markRead") return manager.markRead(id, Number(args[1]))
     if (method === "delete") return manager.remove(id)
-    if (method === "create") return manager.create(args[0] as never)
+    if (method === "create") {
+      const seed = args[0] as import("../src/shared/managed-design-session").DesignSessionCreateRequest
+      if ("workspacePath" in seed) return manager.create(seed as import("../src/shared/managed-design-session").DesignSessionSeed)
+      return manager.create({ ...seed, workspacePath: requirementDirectory(seed.requirementWorkspace) ??
+          `${seed.workspaceParentPath ?? "/workspace/design-workspaces"}/${seed.id}`,
+        workspacePolicyVersion: 1 })
+    }
     if (method === "rename") return manager.rename(args[0] as Parameters<typeof manager.rename>[0])
     if (method === "createImportedCanvas" || method === "createPixsoCanvas") {
       const request = args[0] as Extract<CanvasDomImportCommit, { mode: "new" }>
@@ -367,7 +407,7 @@ try {
       const id = `ds_canvas_${request.jobId}`
       const canvas = { source, revision: 0 }
       return manager.create({
-        id, workspacePath: original?.workspacePath ?? String(args[2]),
+        id, workspacePath: `${args[2] || "/workspace/design-workspaces"}/${id}`,
         meta: { id, kind: "canvas", title: request.title ?? original?.meta.title ?? "网页导入画布回归", titleOverride: request.title, createdAt: Date.now(), updatedAt: Date.now(),
           canvas, designSystemId: designSystemId ?? undefined },
         state: { ...createDesignState(), canvas, selectedDesignSystemId: designSystemId }
@@ -397,6 +437,8 @@ try {
     }
     throw new Error(`Unknown RPC ${method}`)
   })
+  const chatWorkspaceCalls: string[] = []
+  await page.exposeFunction("recordChatWorkspaceCall", (method: string) => { chatWorkspaceCalls.push(method) })
   await page.exposeFunction("compileDesignJsx", (source: string) => transformSync(source, { loader: "jsx", jsx: "transform" }).code)
   await page.exposeFunction("readFrameFixture", (file: string) => {
     assert.ok(file.startsWith(captureWorkspace + "/"))
@@ -480,7 +522,8 @@ try {
         "delete",
         "markRead",
         "create",
-        "setWorkspace"
+        "setWorkspace",
+        "useRequirementWorkspace"
       ].map((method) => [method, (...args: unknown[]) => rpc(method, ...args)])
     )
     sessions.onChange = (callback: (event: unknown) => void) => {
@@ -499,10 +542,11 @@ try {
           return { recording: action === "start", count: 0 }
         },
         sessions,
-        stageImportPackage: async ({ requestId }: { requestId: string }) => {
+        stageImportPackage: async ({ requestId, workspacePath, workspaceParentPath }: { requestId: string; workspacePath?: string; workspaceParentPath?: string }) => {
           canvasImport.picks++
           return { success: true, stageId: requestId, label: "fixture.zip", pages: ["index.html", "detail.html"],
-            defaultEntryPath: "index.html", defaultTitle: "fixture" }
+            defaultEntryPath: "index.html", defaultTitle: "fixture",
+            workspacePath: workspacePath ?? `${workspaceParentPath ?? "/workspace/design-workspaces"}/ds_${requestId}` }
         },
         cancelImportPackage: async () => ({ canceled: true }),
         commitImportPackage: (input: unknown) => rpc("commitLocalHtml", input),
@@ -554,7 +598,7 @@ try {
             if (outcome === "conflict" || outcome === "busy") return { status: outcome, revision: 3 }
             const staged = canvasImport.stages.find(stage => stage.requestId === request.jobId)!
             const result = request.mode === "new"
-              ? { status: "created", session: await rpc("createImportedCanvas", request, staged.source, staged.workspacePath) }
+              ? { status: "created", session: await rpc("createImportedCanvas", request, staged.source, staged.workspaceParentPath) }
               : { status: "inserted", revision: request.baseRevision + 1 }
             canvasImport.receipts.set(request.commandId, result)
             if (outcome === "lost")
@@ -634,7 +678,7 @@ try {
           importFixture.opened = true
           return importFixture.mode === "open-fail" ? { success: false, error: "打开失败测试" } : { success: true }
         },
-        importFromUrl: async (request: { requestId: string; source: string; allowRestrictedPage?: boolean }) => {
+        importFromUrl: async (request: import("../src/shared/design-url-import").DesignImportStartRequest) => {
           importFixture.requests.push(request)
           if (importFixture.mode === "login" && !request.allowRestrictedPage) return { success: false, requestId: request.requestId,
             status: "needs_user_action", warnings: [], finalUrl: "https://example.com/design", error: "请先完成登录" }
@@ -647,6 +691,9 @@ try {
           requestId: request.requestId,
           status: "completed",
           warnings: [],
+          designSessionId: request.sessionId ? undefined : `ds_${request.requestId}`,
+          workspacePath: request.sessionId ? "/workspace" :
+            `${request.workspaceParentPath ?? "/workspace/design-workspaces"}/ds_${request.requestId}`,
           artifactPath: `/workspace/capture/${request.requestId}/index.html`,
           finalUrl: "https://example.com/design",
           title: "链接导入",
@@ -675,14 +722,20 @@ try {
           { id: "custom:draft", name: "草稿模型", model: "draft", available: true, selectable: true, inputModalities: ["text", "image"] }
         ]
       },
-      workspace: { get: async () => "/workspace", select: async () => "/workspace/selected" },
+      workspace: {
+        get: async () => { await (window as unknown as { recordChatWorkspaceCall: (method: string) => Promise<void> }).recordChatWorkspaceCall("get"); throw new Error("Design must not read the Chat workspace") },
+        select: async () => { await (window as unknown as { recordChatWorkspaceCall: (method: string) => Promise<void> }).recordChatWorkspaceCall("select"); throw new Error("Design must not open the Chat workspace picker") },
+        set: async () => { await (window as unknown as { recordChatWorkspaceCall: (method: string) => Promise<void> }).recordChatWorkspaceCall("set"); throw new Error("Design must not write the Chat workspace") }
+      },
       requirements: {
+        list: async () => [],
         updateFunctionHtml: async (payload: unknown) => {
           importFixture.requirementSyncs.push(payload)
           return { success: true }
         }
       },
       file: {
+        selectDirectory: async () => ({ canceled: false, filePaths: ["/workspace/selected"] }),
         parseSelectedImage: async ({ filePath }: { filePath: string }) => {
           const fixture = window as unknown as { releaseDesignImage?: () => void }
           if (filePath.endsWith("/delayed.png")) await new Promise<void>((resolve) => { fixture.releaseDesignImage = resolve })
@@ -1421,7 +1474,7 @@ try {
     const convertedId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
     assert.notEqual(convertedId, htmlId)
     assert.equal(manager.get(convertedId).meta.title, original.meta.title)
-    assert.equal(manager.get(convertedId).workspacePath, original.workspacePath)
+    assert.notEqual(manager.get(convertedId).workspacePath, original.workspacePath)
     assert.equal(manager.get(htmlId).state.html, original.state.html)
     assert.equal(await page.getByRole("button", { name: "Share", exact: true }).count(), 0)
     const header = page.locator(".design-chrome-titlebar")
@@ -1478,7 +1531,86 @@ try {
     assert.equal(finished.progressListeners, 0)
     console.log("PASS direct browser, restricted retry, local import, Canvas insertion and HTML conversion")
   }
-  if (process.env.DESIGN_CLARIFICATION_ONLY === "1") {
+  async function verifyRequirementWorkspaces() {
+    const enter = async (entry: RequirementDesignEntry) => {
+      await page.locator("#toggle-mode").click()
+      await page.evaluate((value) => window.openRequirementDesign(value), entry)
+      await page.locator("#toggle-mode").click()
+    }
+    const local: RequirementDesignEntry = {
+      requirementId: "req-shared-workspace", requirementName: "需求目录回归",
+      functionName: "功能 A", workspacePath: "/workspace/requirement-shared",
+      requirementFilePath: "/workspace/requirement-shared/prd/a.md", htmlId: "", prompt: "制作页面"
+    }
+    const grouped: RequirementDesignEntry = {
+      ...local, functionName: "组合功能 B + C", requirementFilePath: "/workspace/requirement-shared/prd/b.md",
+      requirementFiles: [{ name: "C", filePath: "/workspace/requirement-shared/prd/c.md" }]
+    }
+    const full: RequirementDesignEntry = {
+      ...local, scope: "full-prd", functionName: "完整 PRD", requirementFilePath: "/workspace/requirement-shared/prd/all.md"
+    }
+    await page.locator("#toggle-mode").click()
+    await page.evaluate((entries) => window.openRequirementDesignBatch(entries), [local, grouped, full])
+    await page.locator("#toggle-mode").click()
+    await page.getByText(local.requirementName!, { exact: true }).waitFor()
+    await page.waitForFunction((id) => {
+      const data = JSON.parse(localStorage.getItem("requirement:relations") ?? "{}")
+      return Object.keys(data.requirements?.[id]?.designSessions ?? {}).length === 3
+    }, local.requirementId)
+    const created = manager.list().filter((item) => [local, grouped, full].some(entry => entry.functionName === item.title))
+    assert.equal(created.length, 3)
+    assert.ok(created.every(({ id }) => manager.get(id).workspacePath === local.workspacePath))
+
+    const existing = "ds_required_legacy"
+    const original = "/workspace/legacy-design"
+    manager.create({
+      id: existing, meta: { id: existing, title: "已有草稿", createdAt: 1, updatedAt: 1 },
+      state: { ...createDesignState(), inputValue: "用户保留的草稿" }, workspacePath: original
+    })
+    const legacy = { ...local, htmlId: existing }
+    const prompt = page.getByRole("dialog", { name: "切换到需求工作目录" })
+    await enter(legacy)
+    await prompt.getByRole("button", { name: "取消", exact: true }).click()
+    await prompt.waitFor({ state: "detached" })
+    assert.equal(manager.get(existing).workspacePath, original)
+    await enter(legacy)
+    await prompt.getByRole("button", { name: "保留原目录" }).click()
+    await page.waitForFunction(id => localStorage.getItem("design_last_session") === id, existing)
+    assert.equal(manager.get(existing).workspacePath, original)
+    await enter({ ...legacy, preserveDesignWorkspace: true, variationId: "b" })
+    await page.locator("textarea").first().waitFor()
+    assert.equal(await prompt.count(), 0)
+    assert.equal(manager.get(existing).workspacePath, original)
+    assert.equal(manager.get(existing).state.activeVariationId, "b")
+    const openRemote = async (linkedRequirementIds: string[]) => {
+      await page.locator("#toggle-mode").click()
+      await page.evaluate(({ id, linkedRequirementIds }) =>
+        window.openExistingRequirementDesign(id, { source: "remote", linkedRequirementIds }),
+        { id: existing, linkedRequirementIds })
+      await page.locator("#toggle-mode").click()
+    }
+    await openRemote(["req-shared-workspace"])
+    await prompt.getByText("/workspace/linked-requirement", { exact: true }).waitFor()
+    await prompt.getByRole("button", { name: "保留原目录" }).click()
+    await page.locator("textarea").first().waitFor()
+    await enter(legacy)
+    await prompt.getByRole("button", { name: "迁移到需求工作目录" }).click()
+    await page.locator("textarea").first().waitFor()
+    assert.equal(manager.get(existing).workspacePath, local.workspacePath)
+    assert.equal(manager.get(existing).state.inputValue, "用户保留的草稿")
+    assert.equal((await page.evaluate(id => window.designAssociation(id), existing))?.workspacePath, local.workspacePath)
+
+    const quick = await page.evaluate(() => window.quickStartDesign())
+    assert.equal(quick.workspacePath, lastRequirementDirectory)
+    lastRequirementDirectory = null
+    const fallback = await page.evaluate(() => window.quickStartDesign())
+    assert.equal(fallback.workspacePath, `/workspace/design-workspaces/${fallback.id}`)
+    lastRequirementDirectory = "/workspace/requirement-mode"
+    console.log("PASS requirement workspace entry, batch, migration dialog, reverse handoff, remote reuse and Quick Start")
+  }
+  if (process.env.DESIGN_REQUIREMENT_WORKSPACE_ONLY === "1") {
+    await verifyRequirementWorkspaces()
+  } else if (process.env.DESIGN_CLARIFICATION_ONLY === "1") {
     await verifyPromptClarification()
     await verifyCanvasClarification()
   } else if (process.env.DESIGN_CANVAS_DOM_IMPORT_ONLY === "1") {
@@ -2142,7 +2274,7 @@ try {
   await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
   await page.getByRole("dialog", { name: "选择设计系统", exact: true }).getByRole("button", { name: /财富管理/ }).click()
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
-  await page.getByRole("button", { name: "切换目录", exact: true }).click()
+  await page.getByRole("button", { name: "选择目录", exact: true }).click()
   await page.getByText("/workspace/selected", { exact: true }).waitFor()
   await page.getByRole("button", { name: "选择模板", exact: true }).click()
   await page.getByRole("group", { name: "模板归属", exact: true }).getByRole("button", { name: "公共模板", exact: true }).click()
@@ -2167,7 +2299,7 @@ try {
   const createdId = await page.evaluate(() => localStorage.getItem("design_last_session"))
   assert.ok(createdId)
   assert.equal(manager.list().length, originalCount + 1)
-  assert.equal(manager.get(createdId).workspacePath, "/workspace/selected")
+  assert.equal(manager.get(createdId).workspacePath, `/workspace/selected/${createdId}`)
   assert.equal(manager.get(createdId).state.selectedDesignSystemId, "wealth")
   assert.equal(manager.get(createdId).state.creationSelection?.template.name, "模板 5")
   assert.equal(manager.get(createdId).state.attachedFiles?.[0].content, "需求附件内容")
@@ -2217,7 +2349,7 @@ try {
   await page.reload()
   await page.getByRole("button", { name: "更换页面模板：模板 3", exact: true }).waitFor()
   const reassociated = manager.get(createdId)
-  assert.equal(reassociated.workspacePath, "/workspace/selected")
+  assert.equal(reassociated.workspacePath, `/workspace/selected/${createdId}`)
   assert.equal(reassociated.state.selectedDesignSystemId, "wealth")
   assert.deepEqual(reassociated.state.creationSelection!.requirement, originalRequirement,
     "changing a template preserves the requirement association")
@@ -2580,7 +2712,7 @@ try {
   const readRequirementAssociation = (id: string) => page.evaluate(sessionId => window.designAssociation(sessionId), id)
   const readRequirementSyncs = () => page.evaluate(() =>
     (window as unknown as { importFixture: { requirementSyncs: Array<{
-      reqId: string; htmlId: string; htmlFile?: string
+      reqId: string; htmlId: string; htmlFile?: string; workspacePath?: string
     }> } }).importFixture.requirementSyncs
   )
   const openRequirementWebpage = async () => {
@@ -2605,6 +2737,7 @@ try {
     await page.waitForFunction(id => Boolean(window.designAssociation(id)), sourceId)
     const sourceAssociation = await readRequirementAssociation(sourceId)
     const originalDesign = structuredClone(manager.get(sourceId))
+    assert.equal(originalDesign.workspacePath, requirement.workspacePath)
     if (requirement.source === "local") {
       await openRequirementWebpage()
       await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
@@ -2646,7 +2779,14 @@ try {
       assert.equal(syncs.at(-1).reqId, requirement.requirementId)
       assert.equal(syncs.at(-1).htmlId, importedId)
       assert.equal(syncs.at(-1).htmlFile, manager.get(importedId).state.artifactPath)
+      assert.equal(syncs.at(-1).workspacePath, requirement.workspacePath)
+      await page.getByRole("button", { name: "同步到需求", exact: true }).click()
+      await page.waitForFunction(count => window.importFixture.requirementSyncs.length > count, syncs.length)
+      assert.equal((await readRequirementSyncs()).at(-1)?.workspacePath, requirement.workspacePath)
     }
+    const savedAssociation = await readRequirementAssociation(importedId)
+    assert.equal(savedAssociation?.workspacePath, requirement.workspacePath)
+    assert.equal(savedAssociation?.designWorkspacePath, manager.get(importedId).workspacePath)
     assert.equal((await readRequirementAssociation(importedId))!.htmlFile, manager.get(importedId).state.artifactPath)
     await page.getByRole("button", { name: "返回需求", exact: true }).click()
     assert.equal(await page.evaluate(() => window.requirementDestination()), requirement.requirementId)
@@ -3177,8 +3317,10 @@ try {
     await verifyCanvasLiveOutput()
     await verifyCanvasDomImport()
       await verifyCanvasClarification()
+    await verifyRequirementWorkspaces()
   }
   }
+  assert.deepEqual(chatWorkspaceCalls, [], "Design Mode never calls the Chat workspace APIs")
   assert.deepEqual(errors, [])
 } finally {
   await browser.close()

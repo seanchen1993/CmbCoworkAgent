@@ -75,6 +75,7 @@ export function designVectorConstraint(
 
 export type DesignRunKind = "questions" | "agent" | "image" | "patch" | "canvas"
 export interface DesignRunRequest {
+  expectedWorkspaceRevision?: number
   requestId: string
   designSessionId: string
   kind: DesignRunKind
@@ -204,6 +205,7 @@ export interface DesignSessionSnapshot {
   settings?: DesignSessionSettings
   settingsRevision?: number
   workspaceRevision?: number
+  workspacePolicyVersion?: number
 }
 export interface DesignSessionChange {
   id: string
@@ -220,7 +222,35 @@ export interface DesignSessionSeed {
   meta: SessionMeta
   state: TabState
   workspacePath: string | null
+  workspacePolicyVersion?: number
 }
+export type DesignRequirementWorkspace =
+  | { source: "local"; requirementId: string; workspacePath: string }
+  | { source: "space"; requirementId: string; title: string; workspacePath?: string }
+  | { source: "remote"; linkedRequirementIds: string[] }
+  | { source: "last-work-dir" }
+
+export type DesignSessionCreateRequest = Omit<DesignSessionSeed, "workspacePath" | "workspacePolicyVersion"> & (
+  | { workspaceParentPath?: string; requirementWorkspace?: never }
+  | { requirementWorkspace: DesignRequirementWorkspace; workspaceParentPath?: never }
+)
+
+export interface DesignRequirementWorkspaceRequest {
+  id: string
+  requirementWorkspace: DesignRequirementWorkspace
+  expectedWorkspaceRevision: number
+  confirmation?: { destination: string; seq: number }
+}
+
+export type DesignRequirementWorkspaceResult =
+  | { status: "ready" | "running" | "unconfigured"; snapshot: DesignSessionSnapshot }
+  | { status: "confirmation-required"; destination: string; seq: number }
+
+export interface DesignWorkspaceGuard {
+  sessionId: string
+  expectedWorkspaceRevision: number
+}
+
 export interface DesignSessionRenameRequest {
   id: string
   title: string
@@ -274,8 +304,8 @@ export interface DesignSessionApi {
   previewVisible?: (id: string, runId: string, revision: number) => Promise<void>
   migrate: (seeds: DesignSessionSeed[]) => Promise<SessionMeta[]>
   list: () => Promise<SessionMeta[]>
-  create: (seed: DesignSessionSeed) => Promise<DesignSessionSnapshot>
-  open: (id: string) => Promise<DesignSessionSnapshot>
+  create: (seed: DesignSessionCreateRequest) => Promise<DesignSessionSnapshot>
+  open: (id: string, options?: { preserveWorkspace: true }) => Promise<DesignSessionSnapshot>
   close: (id: string) => Promise<void>
   patch: (
     id: string,
@@ -284,8 +314,9 @@ export interface DesignSessionApi {
   ) => Promise<DesignSessionSnapshot>
   start: (request: DesignRunRequest) => Promise<DesignSessionSnapshot>
   stop: (id: string) => Promise<DesignSessionSnapshot>
-  retry: (id: string, requestId: string) => Promise<DesignSessionSnapshot>
-  setWorkspace: (id: string, path: string) => Promise<DesignSessionSnapshot>
+  retry: (id: string, requestId: string, expectedWorkspaceRevision?: number) => Promise<DesignSessionSnapshot>
+  setWorkspace: (id: string, workspaceParentPath: string, expectedWorkspaceRevision: number) => Promise<DesignSessionSnapshot>
+  useRequirementWorkspace?: (request: DesignRequirementWorkspaceRequest) => Promise<DesignRequirementWorkspaceResult>
   delete: (id: string) => Promise<void>
   markRead: (id: string, seq: number) => Promise<void>
   onChange: (listener: (change: DesignSessionChange) => void) => () => void

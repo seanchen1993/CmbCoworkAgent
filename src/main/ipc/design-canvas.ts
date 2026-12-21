@@ -1,3 +1,4 @@
+import type { DesignSessionWorkspaces } from "../services/design/session-workspace"
 import { CodegenError, type CodegenCanvasScope, type CodegenScope } from "../../shared/design-codegen"
 import { randomUUID } from "node:crypto"
 import { realpath } from "node:fs/promises"
@@ -871,6 +872,8 @@ export function registerDesignCanvasHandlers(options: {
   isOwner?: (window: BrowserWindow) => boolean
   decoderOptions?: Parameters<typeof decodeFigInView>[2]
   workspace: () => string
+  workspaces?: DesignSessionWorkspaces
+  readWorkspace?: (id: string, revision?: number) => string
   canOpen: (senderId: number, sessionId: string) => boolean
   canPreview?: (senderId: number) => boolean
   watch?: (sender: Electron.WebContents, id: string) => void
@@ -946,7 +949,8 @@ export function registerDesignCanvasHandlers(options: {
     const snapshot = await options.documents.create({
       requestId: request?.requestId,
       preferredModelId: typeof request?.preferredModelId === "string" ? request.preferredModelId : undefined,
-      workspace: request?.workspacePath ?? options.workspace(),
+      workspace: options.workspaces?.parent(request?.workspaceParentPath) ?? request?.workspacePath ?? options.workspace(),
+      workspaceParentPath: request?.workspaceParentPath,
       designSystem
     })
     options.watch?.(event.sender, snapshot.id)
@@ -995,7 +999,7 @@ export function registerDesignCanvasHandlers(options: {
     return importer.stageFigImport(
       owner,
       request?.requestId,
-      request?.workspacePath ?? options.workspace(),
+      options.workspaces?.parent(request?.workspaceParentPath) ?? request?.workspacePath ?? options.workspace(),
       (phase) => {
         if (!event.sender.isDestroyed())
           event.sender.send(CANVAS_API.jobProgress, { jobId: request.requestId, phase })
@@ -1013,7 +1017,7 @@ export function registerDesignCanvasHandlers(options: {
     const owner = request.mode === "insert" ? requireOpen(event, request.sessionId) : senderWindow(event, options.isOwner)
     const workspace = request.mode === "insert"
       ? options.documents.current(request.sessionId).workspace
-      : request.workspacePath ?? options.workspace()
+      : options.workspaces?.parent(request.workspaceParentPath) ?? request.workspacePath ?? options.workspace()
     const assertCurrent = () => {
       if (request.mode !== "insert") return
       if (!request.attachmentId || !controller.openAgentAccess(request.sessionId, owner, request.attachmentId) ||
@@ -1044,7 +1048,7 @@ export function registerDesignCanvasHandlers(options: {
       if (request.designSystemId && !designSystem) throw new Error("设计系统不可用")
       const session = await options.documents.create({
         requestId: "pixso_" + canvasHash(request.jobId + ":" + request.commandId),
-        workspace, title, source: "pixso_zip", scene: decoded.scene,
+        workspace, workspaceParentPath: workspace, title, source: "pixso_zip", scene: decoded.scene,
         diagnostics: decoded.diagnostics, preview: decoded.preview, signal, designSystem,
         preferredModelId: typeof request.preferredModelId === "string" ? request.preferredModelId : undefined
       })
@@ -1062,6 +1066,9 @@ export function registerDesignCanvasHandlers(options: {
     compiler: options.decoderOptions, copyStagedEntry: options.copyStagedEntry
   })
   const domWatchers = new WeakSet<Electron.WebContents>()
+  const domScopes = new WeakMap<Electron.WebContents, Map<string, {
+    parent?: string; sessionId?: string; revision?: number; expiresAt: number
+  }>>()
   const progressFor = (sender: Electron.WebContents, jobId: string) => (message: string) => {
     if (!sender.isDestroyed()) sender.send(CANVAS_API.domImportProgress, { jobId, message })
   }
@@ -1070,7 +1077,10 @@ export function registerDesignCanvasHandlers(options: {
     if (!domWatchers.has(event.sender)) {
       const id = event.sender.id
       domWatchers.add(event.sender)
-      const cleanup = () => domImporter.cancelOwner(id)
+      const cleanup = () => {
+        domScopes.delete(event.sender)
+        domImporter.cancelOwner(id)
+      }
       event.sender.once("destroyed", cleanup)
       event.sender.on("render-process-gone", cleanup)
       event.sender.on("did-start-navigation", (_event, _url, inPlace, main) => {
@@ -1084,8 +1094,20 @@ export function registerDesignCanvasHandlers(options: {
       session = options.readHtmlSession?.(source)
       if (!session?.workspacePath) throw new Error("当前设计工作目录不可用")
     }
-    return domImporter.stage(owner, request, session?.workspacePath ?? request?.workspacePath ?? options.workspace(),
-      progressFor(event.sender, request?.requestId), session)
+    const targetId = request.targetSessionId
+    if (targetId) requireOpen(event, targetId)
+    const workspace = session?.workspacePath ??
+      (targetId ? options.readWorkspace?.(targetId, request.expectedWorkspaceRevision) : undefined) ??
+      request.workspacePath ?? options.workspaces?.parent(request.workspaceParentPath) ?? options.workspace()
+    const scopes = domScopes.get(event.sender) ?? new Map()
+    domScopes.set(event.sender, scopes)
+    for (const [key, scope] of scopes) if (scope.expiresAt <= Date.now()) scopes.delete(key)
+    const staged = domImporter.stage(owner, request, workspace, progressFor(event.sender, request.requestId), session)
+    scopes.set(request.requestId, { parent: request.workspaceParentPath,
+      sessionId: session?.id ?? targetId,
+      revision: session?.workspaceRevision ?? request.expectedWorkspaceRevision,
+      expiresAt: Date.now() + 30 * 60_000 })
+    return staged
   })
   ipcMain.handle(CANVAS_API.renderDomImport, (event, request: { jobId: string; entry: string }) => {
     senderWindow(event, options.isOwner)
@@ -1093,6 +1115,7 @@ export function registerDesignCanvasHandlers(options: {
   })
   ipcMain.handle(CANVAS_API.cancelDomImport, (event, request: { jobId: string }) => {
     senderWindow(event, options.isOwner)
+    domScopes.get(event.sender)?.delete(request?.jobId)
     domImporter.cancel(event.sender.id, request?.jobId)
   })
   ipcMain.handle(CANVAS_API.commitDomImport, (event, request: CanvasDomImportCommit) => {
@@ -1100,6 +1123,8 @@ export function registerDesignCanvasHandlers(options: {
     const owner = request.mode === "insert" ? requireOpen(event, request.sessionId) : senderWindow(event, options.isOwner)
     return domImporter.commit(event.sender.id, request, async (data, signal) => {
       signal.throwIfAborted()
+      const scope = domScopes.get(event.sender)?.get(request.jobId)
+      if (scope?.sessionId) options.readWorkspace?.(scope.sessionId, scope.revision)
       if (request.mode === "insert") {
         const workspace = await realpath(data.workspace)
         if (request.expectedWorkspacePath && await realpath(request.expectedWorkspacePath) !== workspace)
@@ -1123,7 +1148,7 @@ export function registerDesignCanvasHandlers(options: {
       if (!data.conversion && designSystemId && !designSystem) throw new Error("设计系统不可用")
       const suffix = data.batchIndex ? ":part:" + data.batchIndex : ""
       const snapshot = await options.documents.create({
-        workspace: data.workspace, requestId: "dom_" + canvasHash(request.jobId + ":" + request.commandId + suffix),
+        workspace: data.workspace, workspaceParentPath: scope?.parent, requestId: "dom_" + canvasHash(request.jobId + ":" + request.commandId + suffix),
         source: data.source, title: data.title, scene: JSON.stringify(data.compiled.scene),
         preferredModelId: request.mode === "new" && typeof request.preferredModelId === "string" ? request.preferredModelId : undefined,
         diagnostics: data.compiled.diagnostics, preview: data.preview, designSystem, signal,

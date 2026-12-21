@@ -233,6 +233,7 @@ export class DesignRunManager {
       seq: snapshot.seq,
       meta: clone(snapshot.meta),
       workspacePath: snapshot.workspacePath,
+      workspacePolicyVersion: snapshot.workspacePolicyVersion,
       activeRunId: snapshot.activeRunId,
       lastSeenSeq: snapshot.lastSeenSeq,
       generationState: snapshot.state.generationState,
@@ -530,7 +531,7 @@ export class DesignRunManager {
     ], undefined, undefined, undefined, undefined, undefined, canvasCommit, origin)
   }
 
-  commitCanvas(id: string, canvasCommit: CanvasCommit, workspace?: string): DesignSessionSnapshot {
+  commitCanvas(id: string, canvasCommit: CanvasCommit, workspace?: string, workspacePolicyVersion?: number): DesignSessionSnapshot {
     const next = this.get(id)
     if (next.meta.kind !== "canvas") throw new Error("画布会话不存在")
     const canvas = {
@@ -555,6 +556,7 @@ export class DesignRunManager {
         ])] }) }
     }
     if (workspace) next.workspacePath = workspace
+    if (workspacePolicyVersion !== undefined) next.workspacePolicyVersion = workspacePolicyVersion
     if (invalidatesBrief && next.state.brief) {
       next.state.brief.status = "invalidated"
       next.state.generationState = "idle"
@@ -1902,6 +1904,7 @@ export class DesignRunManager {
       createNew: boolean
       titleOverride?: string
       workspacePath: string
+      workspacePolicyVersion?: number
       html: string
       artifactPath: string
       artifactPackage: DesignArtifactPackageRef | null
@@ -1965,7 +1968,7 @@ export class DesignRunManager {
         thumbnailText: options.artifactMetadata.preview?.thumbnailText
       }
       const committed = this.commit(
-        { id, seq: 0, meta, state, workspacePath: options.workspacePath, activeRunId: null, lastSeenSeq: 0 },
+        { id, seq: 0, meta, state, workspacePath: options.workspacePath, workspacePolicyVersion: options.workspacePolicyVersion, activeRunId: null, lastSeenSeq: 0 },
         [{ type: "created" }], undefined, undefined, undefined, undefined, undefined, undefined, options.requirementOrigin
       )
       this.replayProjections()
@@ -2104,14 +2107,17 @@ export class DesignRunManager {
   setWorkspace(
     id: string,
     path: string,
-    statePatch?: Partial<Pick<TabState, "artifactPath" | "artifactPackage" | "artifactMetadata">>
+    statePatch?: Partial<Pick<TabState, "artifactPath" | "artifactPackage" | "artifactMetadata">>,
+    workspacePolicyVersion?: number
   ): DesignSessionSnapshot {
     this.assertNoPendingEdit(id)
     const next = this.get(id)
     if (!path.trim()) throw new Error("工作目录不能为空")
-    if (next.workspacePath === path && !statePatch) return next
+    if (next.workspacePath === path && !statePatch &&
+        (workspacePolicyVersion === undefined || workspacePolicyVersion === next.workspacePolicyVersion)) return next
     if (next.activeRunId) throw new Error("设计运行中无法切换工作目录，请先停止任务")
     next.workspacePath = path
+    if (workspacePolicyVersion !== undefined) next.workspacePolicyVersion = workspacePolicyVersion
     if (statePatch) {
       if (statePatch.artifactPath !== undefined) next.state.artifactPath = statePatch.artifactPath
       if (statePatch.artifactPackage !== undefined) next.state.artifactPackage = statePatch.artifactPackage

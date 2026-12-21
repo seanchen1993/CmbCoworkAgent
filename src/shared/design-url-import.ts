@@ -25,6 +25,13 @@ export interface DesignImportRequest {
   includeInteractionRecording?: boolean
 }
 
+export type DesignImportStartRequest = Omit<DesignImportRequest, "workspacePath"> & {
+  workspacePath?: string
+  workspaceParentPath?: string
+  sessionId?: string
+  expectedWorkspaceRevision?: number
+}
+
 export interface DesignImportProgress {
   requestId: string
   stage: DesignImportStage
@@ -45,6 +52,8 @@ export interface DesignImportResult {
   finalUrl?: string
   title?: string
   screenshotDataUrl?: string
+  designSessionId?: string
+  workspacePath?: string
   warnings: DesignImportWarning[]
   error?: string
 }
@@ -63,7 +72,7 @@ export interface DesignUrlImportApi {
   controlImportInteractions: (
     action: "start" | "stop" | "clear" | "status"
   ) => Promise<DesignInteractionRecordingStatus>
-  importFromUrl: (request: DesignImportRequest | string) => Promise<DesignImportResult>
+  importFromUrl: (request: DesignImportStartRequest | string) => Promise<DesignImportResult>
   cancelUrlImport: (requestId: string) => Promise<boolean>
   finishUrlImport: (requestId: string, keep: boolean) => Promise<boolean>
   commitUrlImport: (requestId: string, commit: DesignUrlImportCommit) => Promise<DesignSessionSnapshot>

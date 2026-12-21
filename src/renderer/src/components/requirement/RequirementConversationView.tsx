@@ -460,7 +460,7 @@ function RequirementConversationSession({
   const fullPrdDesignEntry = useMemo((): RequirementDesignEntry | null => {
     const prd = requirementSpaceManifest?.prd
     if (!prd?.htmlId) return null
-    const workspacePath = threadWorkspacePath ?? requirement.requirementPath
+    const workspacePath = requirement.requirementPath
     const relativePrdFile = normalizeRequirementPrdFilePath(prd.file).replace(/^\/+/, "")
     const separator = workspacePath.includes("\\") ? "\\" : "/"
     const requirementFilePath = `${workspacePath.replace(/[\\/]+$/, "")}${separator}${relativePrdFile.replace(/\//g, separator)}`
@@ -550,7 +550,7 @@ function RequirementConversationSession({
       prototypeDesignPageKey?: string
     }): RequirementDesignEntry => {
       const page = requirement.designSource?.pages.find(item => item.pageKey === functionInfo.prototypeDesignPageKey)
-      const workspacePath = page ? requirement.requirementPath : threadWorkspacePath ?? requirement.requirementPath
+      const workspacePath = requirement.requirementPath
       const workspaceRoot = workspacePath.replace(/[\\/]+$/, "")
       const relativeFile = normalizeRequirementPrdFilePath(functionInfo.file).replace(/^\/+/, "")
       const relativeOverviewFile = normalizeRequirementPrdFilePath(
@@ -607,7 +607,7 @@ function RequirementConversationSession({
       const existingEntry = listRequirementDesignEntries(requirement.id).find((entry) =>
         getRequirementDesignFilePaths(entry).includes(designEntry.requirementFilePath)
       )
-      openRequirementDesign(existingEntry ?? designEntry)
+      openRequirementDesign(existingEntry ? { ...existingEntry, workspacePath: designEntry.workspacePath } : designEntry)
     },
     [buildPrototypeDesignEntry, requirement.id]
   )
@@ -630,7 +630,8 @@ function RequirementConversationSession({
         const groupedFunctions = functionInfos.filter((functionInfo) =>
           keys.has(getRequirementPrototypeFunctionKey(functionInfo))
         )
-        const entries = groupedFunctions.map(buildPrototypeDesignEntry)
+        const entries = groupedFunctions.map((functionInfo) =>
+          buildPrototypeDesignEntry({ ...functionInfo, prototypeDesignPageKey: undefined }))
         const firstEntry = entries[0]
         if (!firstEntry || entries.length < 2) {
           throw new Error("请至少选择两个需要合并设计的功能")
@@ -640,7 +641,7 @@ function RequirementConversationSession({
           .map((entry) => existingEntries.get(entry.requirementFilePath))
           .find(
             (entry) =>
-              entry?.requirementFiles &&
+              !entry?.preserveDesignWorkspace && entry?.requirementFiles &&
               entry.requirementFiles.length === filePaths.length &&
               filePaths.every((filePath) =>
                 entry.requirementFiles?.some((file) => file.filePath === filePath)
@@ -663,7 +664,7 @@ function RequirementConversationSession({
       }
       const groupedEntries = groupedFunctionGroups.map(buildGroupedEntry)
       if (mode === "full-prd") {
-        const workspacePath = threadWorkspacePath ?? requirement.requirementPath
+        const workspacePath = requirement.requirementPath
         const workspaceRoot = workspacePath.replace(/[\\/]+$/, "")
         if (!requirementSpaceManifest?.prd.file?.trim()) throw new Error("未找到完整 PRD 文档")
         const relativePrdFile = normalizeRequirementPrdFilePath(
@@ -700,7 +701,9 @@ function RequirementConversationSession({
             )
             .map((functionInfo) => {
               const designEntry = buildPrototypeDesignEntry(functionInfo)
-              return existingEntries.get(designEntry.requirementFilePath) ?? designEntry
+              const existing = existingEntries.get(designEntry.requirementFilePath)
+              return existing && !designEntry.preserveDesignWorkspace
+                ? { ...existing, workspacePath: designEntry.workspacePath } : designEntry
             })
         ].filter(
           (entry, index, entries) =>
@@ -776,7 +779,7 @@ function RequirementConversationSession({
     setManifestHash(result.manifestHash)
     setRequirementSpaceManifest(normalizeRequirementSpaceManifest(result.manifest))
     onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
-    removeRequirementDesignAssociations(sessionIds, undefined, requirement.designSource ? requirement.id : undefined)
+    await removeRequirementDesignAssociations(sessionIds, undefined, requirement.designSource ? requirement.id : undefined)
     setPrototypeRoute(null)
     setPreviewTab("prd")
   }, [
@@ -814,7 +817,7 @@ function RequirementConversationSession({
       setManifestHash(result.manifestHash)
       setRequirementSpaceManifest(normalizeRequirementSpaceManifest(result.manifest))
       onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
-      removeRequirementDesignAssociations(sessionIds, undefined, requirement.designSource ? requirement.id : undefined)
+      await removeRequirementDesignAssociations(sessionIds, undefined, requirement.designSource ? requirement.id : undefined)
     },
     [
       buildPrototypeDesignEntry,

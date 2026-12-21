@@ -18,6 +18,7 @@ type RequirementManifestResult = RequirementResult & {
 }
 
 export interface RequirementsApi {
+  onIndexChanged: (listener: () => void) => () => void
   list: () => Promise<RequirementRuntimeItem[]>
   create: (payload: {
     systemId: string
@@ -44,7 +45,7 @@ export interface RequirementsApi {
     RequirementResult & { generationId?: string; draft?: string; pages?: DesignRequirementPageSummary[] }
   >
   getWorkDir: () => Promise<string | null>
-  createDesignWorkspace: (payload: { requirementId: string; title: string }) => Promise<{
+  createDesignWorkspace: (payload: { requirementId: string; title: string; workspacePath?: string }) => Promise<{
     success: boolean
     workspacePath?: string | null
     error?: string

@@ -1,54 +1,79 @@
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 
 import {
   loadActiveRequirementDesignEntry,
-  storeActiveRequirementDesignEntry
+  removeRequirementDesignAssociations, storeActiveRequirementDesignEntry
 } from "@/lib/requirement-design-entry"
+import { useRequirementRelations } from "@/lib/requirement-product-store"
 import type { ActiveRequirementDesignEntry } from "./use-requirement-design-entry"
 
 export function usePersistentRequirementDesignEntry(
   sessionId: string | null
 ): readonly [
   ActiveRequirementDesignEntry | null,
-  (entry: ActiveRequirementDesignEntry | null) => void,
-  (sessionId: string) => void
+  (entry: ActiveRequirementDesignEntry | null) => Promise<void>,
+  (sessionId: string) => Promise<void>
 ] {
   // transientEntry 承载跨模式跳转期间尚未绑定会话的临时状态，持久化关联仍按 sessionId 读取。
-  const [revision, setRevision] = useState(0)
+  const relations = useRequirementRelations()
   const [transientEntry, setTransientEntry] = useState<{
     sessionId: string | null
     entry: ActiveRequirementDesignEntry
   } | null>(null)
   const persistedEntry = useMemo(() => {
-    void revision
+    void relations
     const restored = loadActiveRequirementDesignEntry(sessionId)
     return restored ? { ...restored, bindingReady: true } : null
-  }, [revision, sessionId])
+  }, [relations, sessionId])
   const entry = transientEntry?.sessionId === sessionId ? transientEntry.entry : persistedEntry
 
+  useEffect(() => {
+    const current = transientEntry?.entry
+    if (!current?.preserveDesignWorkspace || !current.bindingReady || current.htmlId !== sessionId) return
+    let active = true
+    let generation = 0
+    const unsubscribe = window.api.requirements?.onIndexChanged?.(() => {
+      const request = ++generation
+      void window.api.requirements.list().then((requirements) => {
+        if (!active || request !== generation) return
+        const saved = requirements.find((item) => item.reqId === current.requirementId)
+        const stillBound = current.sourcePageOnly
+          ? saved?.source.design?.pages.some((page) => page.pageKey === current.designPageKey)
+          : saved?.prdManifest.functions.some((entry) => entry.prototypeDesignPageKey === current.designPageKey)
+        if (!stillBound) setTransientEntry((value) => value === transientEntry ? null : value)
+      }).catch(console.error)
+    })
+    return () => {
+      active = false
+      unsubscribe?.()
+    }
+  }, [sessionId, transientEntry])
+
   const setEntry = useCallback(
-    (nextEntry: ActiveRequirementDesignEntry | null) => {
+    async (nextEntry: ActiveRequirementDesignEntry | null) => {
       if (!nextEntry) {
         // 跳转失败只清除临时上下文，不能误删当前设计会话已经持久化的需求关联。
         setTransientEntry(null)
         return
       }
       const targetSessionId = nextEntry.htmlId || sessionId
-      setTransientEntry({ sessionId: targetSessionId, entry: nextEntry })
+      if (!nextEntry.htmlId || nextEntry.preserveDesignWorkspace || !nextEntry.bindingReady) {
+        setTransientEntry({ sessionId: targetSessionId, entry: nextEntry })
+        return
+      }
       // Reverse bindings live in the requirement manifest and may share a design session.
       if (nextEntry.htmlId && !nextEntry.preserveDesignWorkspace) {
-        storeActiveRequirementDesignEntry(nextEntry, nextEntry.htmlId)
-        setRevision((current) => current + 1)
+        await storeActiveRequirementDesignEntry(nextEntry, nextEntry.htmlId)
+        setTransientEntry(null)
       }
     },
     [sessionId]
   )
 
-  const removeEntry = useCallback((removedSessionId: string) => {
+  const removeEntry = useCallback(async (removedSessionId: string) => {
     // 设计会话被删除时同步移除对应映射，其他会话的关联保持不变。
-    storeActiveRequirementDesignEntry(null, removedSessionId)
+    await removeRequirementDesignAssociations([removedSessionId])
     setTransientEntry((current) => (current?.sessionId === removedSessionId ? null : current))
-    setRevision((current) => current + 1)
   }, [])
 
   return [entry, setEntry, removeEntry] as const

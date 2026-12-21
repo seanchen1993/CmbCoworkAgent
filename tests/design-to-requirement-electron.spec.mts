@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { build } from "esbuild"
 import { _electron } from "playwright"
+import { createDesignState, type DesignSessionSnapshot } from "../src/shared/managed-design-session"
 import {
   REQUIREMENT_DESIGN_HANDOFF_CHANNEL,
   type RequirementDesignHandoffResult
@@ -46,6 +47,8 @@ try {
       import { join } from "node:path"
       import { initializeDatabase } from "./src/main/db"
       import { registerRequirementDesignReviewHandlers } from "./src/main/ipc/requirement-design-review"
+      import { registerDesignHandlers } from "./src/main/ipc/design"
+      import { registerRequirementHandlers } from "./src/main/ipc/requirements"
       import { DesignSessionStore } from "./src/main/services/design/session-store"
       import { writeDesignSourceBundle } from "./src/main/services/design/requirement-baseline"
       import { requirementDesignPageKey } from "./src/main/services/design/requirement-source"
@@ -87,7 +90,19 @@ try {
           prdManifest: { prd: { file: "requirements.md" }, functions: [{ fr: "FR1", htmlId: sessionId, prototypeDesignPageKey: pageKey }] }
         }] }))
         const window = new BrowserWindow({ show: false, webPreferences: { preload: process.env.FIXTURE_PRELOAD, sandbox: true, contextIsolation: true } })
+        const designHandlers = registerDesignHandlers((candidate) => candidate === window, () => window)
+        registerRequirementHandlers(ipcMain, () => window, {
+          read: designHandlers.readRequirementDesignPage, inspect: designHandlers.inspectRequirementDesignPage
+        }, designHandlers.guardRequirementWorkspaceDeletion)
         registerRequirementDesignReviewHandlers(ipcMain, () => window)
+        ipcMain.handle("fixture:write-design-artifact", async (_event, id) => {
+          const root = sessions.get(id).workspacePath
+          const directory = join(root, ".cmb-design", id + "_design-main")
+          await mkdir(directory, { recursive: true })
+          const file = join(directory, "index.html")
+          await writeFile(file, id)
+          return file
+        })
         ipcMain.handle("fixture:read-feature-input", async (_event, path) => {
           // Feature sessions receive absolute paths even when their cwd is a third workspace.
           const featureInput = await readFile(path, "utf8")
@@ -286,6 +301,32 @@ try {
     assert(live.success, live.success ? undefined : live.error)
     assert.equal(live.prototypes[0].revision, "live")
     assert.match(live.featureInput ?? "", /Live original/)
+    const shared = await page.evaluate(async ({ workspacePath, state }) => {
+      const invoke = window.electron.ipcRenderer.invoke
+      const root = await invoke("design:session-open", "ds_handoff", { preserveWorkspace: true }) as DesignSessionSnapshot
+      const first = await invoke("design:session-create", {
+        id: "ds_forward_first", meta: { id: "ds_forward_first", title: "First", kind: "prompt", createdAt: 1, updatedAt: 1 },
+        state,
+        requirementWorkspace: { source: "local", requirementId: "req_handoff", workspacePath }
+      }) as DesignSessionSnapshot
+      const sibling = await invoke("design:session-create", {
+        id: "ds_forward_sibling", meta: { id: "ds_forward_sibling", title: "Sibling", kind: "prompt", createdAt: 1, updatedAt: 1 },
+        state,
+        requirementWorkspace: { source: "local", requirementId: "req_handoff", workspacePath }
+      }) as DesignSessionSnapshot
+      const file = await invoke("fixture:write-design-artifact", first.id) as string
+      const siblingFile = await invoke("fixture:write-design-artifact", sibling.id) as string
+      const protectedDeletion = await invoke("requirements:delete", "req_handoff") as { success: boolean; error: string }
+      await invoke("design:session-delete", first.id)
+      return { root, first, sibling, file, siblingFile, protectedDeletion }
+    }, { workspacePath: requirementWorkspace, state: createDesignState() })
+    assert.equal(shared.root.workspacePath, join(directory, "design"))
+    assert.equal(shared.first.workspacePath, requirementWorkspace)
+    assert.equal(shared.sibling.workspacePath, requirementWorkspace)
+    assert.equal(shared.first.workspacePolicyVersion, 1)
+    assert.match(shared.protectedDeletion.error, /仍被设计使用/)
+    await assert.rejects(readFile(shared.file))
+    assert.equal(await readFile(shared.siblingFile, "utf8"), "ds_forward_sibling")
     await page.evaluate(() => window.electron.ipcRenderer.invoke("fixture:remove-live"))
     const archived = await readPrototype()
     assert(archived.success, archived.success ? undefined : archived.error)

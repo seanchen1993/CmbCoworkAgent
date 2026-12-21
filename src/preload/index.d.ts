@@ -2456,13 +2456,15 @@ interface CustomAPI {
       tabId: string,
       html: string,
       workspacePath?: string,
-      metadata?: Record<string, unknown>
+      metadata?: Record<string, unknown>,
+      workspaceGuard?: import("../shared/managed-design-session").DesignWorkspaceGuard
     ) => Promise<{ success: boolean; filePath?: string; error?: string }>
     saveArtifactFile: (
       filePath: string,
       html: string,
       workspacePath?: string,
-      metadata?: Record<string, unknown>
+      metadata?: Record<string, unknown>,
+      workspaceGuard?: import("../shared/managed-design-session").DesignWorkspaceGuard
     ) => Promise<{ success: boolean; filePath?: string; error?: string }>
     importFromUrl: DesignUrlImportApi["importFromUrl"]
     cancelUrlImport: DesignUrlImportApi["cancelUrlImport"]
@@ -2501,6 +2503,7 @@ interface CustomAPI {
     releasePreviewUrl: (token: string) => Promise<{ released: boolean }>
     syncContextFiles: (params: {
       workspacePath?: string
+      expectedWorkspaceRevision?: number
       designSessionId?: string
       kind: "attachments" | "code"
       files: Array<{ filename: string; sourcePath?: string; content?: string }>

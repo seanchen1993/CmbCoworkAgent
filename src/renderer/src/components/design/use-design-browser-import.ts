@@ -28,7 +28,7 @@ export interface DesignBrowserImportStrategies {
   resolveWorkspace: () => Promise<string | null>
   importHtml: (options: {
     document: BrowserConfirmationDocument
-    workspace: string
+    workspace: string | null
     origin: Exclude<DesignBrowserImportOrigin, { kind: "canvas" }>
     purpose: "edit" | "reference"
     allowRestrictedPage: boolean
@@ -187,12 +187,12 @@ export function useDesignBrowserImport({
     try {
       const workspace = await strategies.resolveWorkspace()
       if (!isCurrent()) return
-      if (!workspace || getBrowserPageConfirmation()) {
+      if ((!workspace && origin.kind !== "creation") || getBrowserPageConfirmation()) {
         if (workspace) showToast("请先结束当前的网页操作。")
         cancel({ closeDrawer: false })
         return
       }
-      flow.workspace = workspace
+      flow.workspace = workspace ?? undefined
       const updateReady = (error?: string, restricted?: BrowserConfirmationDocument, retry = false) => {
         updateBrowserPageConfirmation(flow.id, {
           phase: "ready", message: retry ? "可重试提交已抓取的页面。" : "",
@@ -252,7 +252,11 @@ export function useDesignBrowserImport({
             const cancelJob = attempt.cancel
             attempt.cancel = () => { unsubscribe(); cancelJob?.() }
             try {
-              const stage = await api.stageDomImport({ requestId: attempt.id, workspacePath: workspace, split: flow.split,
+              const stage = await api.stageDomImport({ requestId: attempt.id,
+                workspaceParentPath: origin.kind === "creation" ? workspace ?? undefined : undefined,
+                targetSessionId: origin.kind === "canvas" ? origin.sessionId : undefined,
+                expectedWorkspaceRevision: origin.kind === "canvas" ? getDesignSessionClient().get(origin.sessionId)?.workspaceRevision : undefined,
+                split: flow.split,
                 source: { type: "current-browser", allowRestrictedPage, documentGeneration: document.generation }
               })
               if (!matches()) return
@@ -278,7 +282,7 @@ export function useDesignBrowserImport({
           updateBrowserPageConfirmation(flow.id, { canvasImport: attempt.stage })
           onProgress(selected.busyLabel)
           const result = origin.kind === "canvas"
-            ? await insertImportedDom(attempt.id, origin.sessionId, workspace, matches, attempt)
+            ? await insertImportedDom(attempt.id, origin.sessionId, workspace!, matches, attempt)
             : await api.commitDomImport({ jobId: attempt.id, commandId: attempt.id, mode: "new",
                 designSystemId: origin.designSystemId, preferredModelId: origin.preferredModelId })
           if (!matches()) return
@@ -309,7 +313,7 @@ export function useDesignBrowserImport({
         updateBrowserPageConfirmation(flow.id, { phase: "capturing", message: "正在保存所选画板…", error: undefined })
         try {
           const result = origin.kind === "canvas"
-            ? await insertImportedDom(jobId, origin.sessionId, workspace, isCurrent, {}, selections)
+            ? await insertImportedDom(jobId, origin.sessionId, workspace!, isCurrent, {}, selections)
             : await window.api.design.canvas.commitDomImport({ jobId, commandId: jobId, mode: "new", selections,
                 designSystemId: origin.designSystemId, preferredModelId: origin.preferredModelId })
           if (!isCurrent()) return

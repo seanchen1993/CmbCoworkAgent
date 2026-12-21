@@ -1,3 +1,4 @@
+import { resolveRequirementDesignWorkspace, updateMovedRequirementPrototype } from "./requirements"
 import { createRequirementComparisonWorker } from "../services/design/requirement-worker-client"
 import type {
   DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult,
@@ -42,6 +43,7 @@ import type { DesignPageAssetRef, DesignPageAssetRole } from "../../shared/desig
 import { validateDesignPageAssetReferences } from "../services/design/page-asset-references"
 import { inspectDesignPageImages, type DesignImageCheck } from "../services/design/artifact-validator"
 import type { DesignPreviewVariationId } from "../../shared/design-package"
+import { assertDesignPackagePath } from "../services/design/design-package"
 import { collectDesignEntryDependencies } from "../services/design/package-dependencies"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../../shared/design-assets"
 import { importDesignPageAssets, isManagedPageAssetPath, resolveDesignPageAssets, toDesignPageAssetRef } from "../services/design/page-assets"
@@ -96,7 +98,7 @@ import { designGenerationBrowserProbe } from "../services/design/generation-brow
 import type { DesignTemplateReference, DesignTemplateImportResult, DesignTemplateInfo } from "../../shared/design-template"
 import { normalizeTemplateSystemKey } from "../../shared/design-template"
 import { resolveTemplateAssociation, validateTemplateSelection } from "../services/design/template-association"
-import Store from "electron-store"
+import { canonicalDesignDirectory, DESIGN_WORKSPACE_POLICY_VERSION, designWorkspaceIsInside, DesignSessionWorkspaces, probeLegacyDesignWorkspace } from "../services/design/session-workspace"
 import { getDb, getThreadCore } from "../db"
 import { canonicalDesignWorkspace } from "../services/design/capabilities/grant-store"
 import { DesignPushGrantRepository } from "../services/design/capabilities/push-grant-repository"
@@ -171,6 +173,10 @@ import {
   type DesignRunEvent,
   type DesignSessionChange,
   type DesignSessionSeed,
+  type DesignSessionCreateRequest,
+  type DesignRequirementWorkspaceRequest,
+  type DesignRequirementWorkspaceResult,
+  type DesignWorkspaceGuard,
   type DesignSessionSnapshot,
   type DesignRunRequest,
   type TabState,
@@ -640,7 +646,6 @@ const MAX_HISTORY_ENTRIES = 16  // 8 turns
 const activeDesignAgents = new Map<string, AbortController>()
 
 // Persistent store for reading workspace path (same key used by main settings)
-const designAgentStore = new Store({ name: "settings", cwd: getOpenworkDir() })
 
 function makeDesignAgentThreadId(designSessionId: string | undefined, tabId: string): string {
   const safeSessionId = String(designSessionId || "session")
@@ -703,6 +708,7 @@ interface DesignSkillReference {
 }
 
 interface DesignArtifactSaveParams {
+  workspaceGuard?: DesignWorkspaceGuard
   tabId: string
   html: string
   workspacePath?: string
@@ -715,6 +721,7 @@ interface DesignArtifactReadParams {
 }
 
 interface DesignArtifactFileSaveParams {
+  workspaceGuard?: DesignWorkspaceGuard
   filePath: string
   html: string
   workspacePath?: string
@@ -749,6 +756,7 @@ interface DesignContextFileSyncItem {
 }
 
 interface DesignContextFilesSyncParams {
+  expectedWorkspaceRevision?: number
   workspacePath?: string
   designSessionId?: string
   kind: "attachments" | "code"
@@ -2223,6 +2231,7 @@ export function registerDesignHandlers(
   capabilities: DesignCapabilityService
   readRequirementDesignPage: ReturnType<typeof createRequirementDesignReader>["read"]
   inspectRequirementDesignPage: ReturnType<typeof createRequirementDesignReader>["inspect"]
+  guardRequirementWorkspaceDeletion(root: string): () => void
   shutdownCanvas(): Promise<void>
 } {
   const packageCommits = new WeakMap<WebContents, Map<string, {
@@ -2242,7 +2251,8 @@ export function registerDesignHandlers(
         for (const picker of packagePickers.get(ownerId)?.values() ?? []) picker.abort()
         packageCommits.delete(sender)
         designAssetRegistry.revokeOwner(ownerId)
-        void designPackageService.cancelOwner(ownerId)
+        packageScopes.delete(sender)
+        void designPackageService.cancelOwner(ownerId).finally(() => workspaces.releaseOwner(ownerId))
       }
       sender.once("destroyed", cleanup)
       sender.on("render-process-gone", cleanup)
@@ -2378,6 +2388,7 @@ export function registerDesignHandlers(
     if (snapshot) setCapturedSystemPromptPreview({ threadId: previewId(snapshot.id), prompt, updatedAt: Date.now() })
   }
   const sessionStore = new DesignSessionStore(getDb(), pushGrants)
+  const workspaces = new DesignSessionWorkspaces(path.join(getOpenworkDir(), "design-workspaces"))
   const manager = new DesignRunManager(sessionStore, {
     continueBrief: (confirmation) => confirmBrief(confirmation),
     prepareCanvasDocuments: (request, snapshot) =>
@@ -2543,7 +2554,7 @@ export function registerDesignHandlers(
             stream: async ({ systemPrompt, tools, allowedToolNames, vision, signal }) => {
               const { context } = await contextForRun(runId, request.prompt)
               const agent = await createDesignRuntime({
-                threadId, workspacePath: snapshot.workspacePath ?? app.getPath("userData"),
+                threadId, workspacePath: workspaces.resolveSession(snapshot),
                 modelId: model.ref,
                 baseSystemPrompt: systemPrompt + context,
                 outputStyle: snapshot.settings?.outputStyle,
@@ -2807,7 +2818,7 @@ export function registerDesignHandlers(
           sessionId: runId,
           designSessionId: runtimeSession,
           tabId: "design-main",
-          workspacePath: snapshot.workspacePath ?? app.getPath("userData"),
+          workspacePath: workspaces.resolveSession(snapshot),
           artifactId: `${request.designSessionId}_design-main`,
           artifactPath: snapshot.state.artifactPath ?? undefined,
           artifactPackage: snapshot.state.artifactPackage ?? undefined,
@@ -2875,7 +2886,7 @@ export function registerDesignHandlers(
       }
     },
   })
-  const canvasDocuments = new CanvasDocumentService(sessionStore, manager, undefined, (id) => manager.canvasBusy(id), resolveCanvasDefaultModel)
+  const canvasDocuments = new CanvasDocumentService(sessionStore, manager, undefined, (id) => manager.canvasBusy(id), resolveCanvasDefaultModel, workspaces)
   const subscribeSession = (sender: Electron.WebContents, id: string) => {
     if (sender.isDestroyed()) return
     let ids = subscribers.get(sender.id)
@@ -2885,10 +2896,6 @@ export function registerDesignHandlers(
       sender.once("destroyed", () => subscribers.delete(senderId))
     }
     ids.add(id)
-  }
-  const defaultCanvasWorkspace = () => {
-    const workspace = designAgentStore.get("workspacePath", null)
-    return typeof workspace === "string" && workspace.trim() ? workspace : app.getPath("userData")
   }
   const requirementReader = createRequirementDesignReader({
     getSession: id => manager.get(id),
@@ -2903,7 +2910,9 @@ export function registerDesignHandlers(
     documents: canvasDocuments,
     isOwner: isCanvasOwner,
     resolveDesignSystem: (id) => getDesignSystemById(id).info,
-    workspace: defaultCanvasWorkspace,
+    workspace: () => workspaces.parent(),
+    workspaces,
+    readWorkspace: (id, revision) => workspaces.resolveSession(manager.get(id), revision),
     canOpen: (senderId, id) => subscribers.get(senderId)?.has(id) === true,
     canPreview: (senderId) => galleryOwners.has(senderId),
     watch: subscribeSession,
@@ -2921,9 +2930,8 @@ export function registerDesignHandlers(
       if (source.expectedArtifactRevision !== (state.artifactRevision ?? 0) ||
         (source.expectedTweakRevision !== undefined && source.expectedTweakRevision !== (state.tweaks?.revision ?? 0)))
         throw new Error("设计内容已更新，请重新转换")
-      return snapshot.workspacePath ? snapshot : {
-        ...snapshot, workspacePath: resolveWorkspaceForImport()
-      }
+      workspaces.resolveSession(snapshot, source.expectedWorkspaceRevision)
+      return snapshot
     }
   })
   const capabilities = new DesignCapabilityService({
@@ -2968,8 +2976,13 @@ export function registerDesignHandlers(
   })
   ipcMain.handle(
     "design:sessions-migrate",
-    (_event, seeds: DesignSessionSeed[]) =>
-      manager.migrate(seeds.filter((seed) => seed.meta.kind !== "canvas").map(prepareSeed)),
+    (_event, seeds: DesignSessionSeed[]) => {
+      for (const seed of seeds) {
+        if (seed.meta.kind === "canvas" || sessionStore.wasDeleted(seed.id) || sessionStore.get(seed.id)) continue
+        migrateLegacySeed(seed)
+      }
+      return manager.list()
+    },
   )
   ipcMain.handle("design:sessions-list", (event) => {
     const owner = BrowserWindow.fromWebContents(event.sender)
@@ -2981,26 +2994,61 @@ export function registerDesignHandlers(
     }
     return manager.list()
   })
-  const prepareSeed = (seed: DesignSessionSeed): DesignSessionSeed => {
-    const storedWorkspace = designAgentStore.get("workspacePath", null)
-    const workspacePath =
-      seed.workspacePath ||
-      (typeof storedWorkspace === "string" ? storedWorkspace : null) ||
-      app.getPath("userData")
-    const artifact = seed.state.artifactPath
+  function migrateLegacySeed(seed: DesignSessionSeed) {
+    const workspacePath = probeLegacyDesignWorkspace(seed.id, seed.workspacePath, seed.state.artifactPath, app.getPath("userData"))
+    const savedArtifact = workspacePath && seed.state.artifactPath
       ? readSavedDesignArtifactFile(seed.state.artifactPath, workspacePath)
-      : readDesignArtifact(`${seed.id}_design-main`, workspacePath)
-    if (artifact.success && artifact.html) {
-      seed.state.html = artifact.html
-      seed.state.artifactPath = artifact.filePath ?? seed.state.artifactPath
-      if (artifact.metadata?.assetBackedPreview) seed.state.assetBackedPreview = true
-      if (artifact.metadata?.artifactPackage) {
-        seed.state.artifactPackage = artifact.metadata.artifactPackage
+      : undefined
+    const artifact = savedArtifact?.success ? savedArtifact : workspacePath
+      ? readDesignArtifact(`${seed.id}_design-main`, workspacePath) : undefined
+    const state = { ...seed.state }
+    if (artifact && artifact.success && artifact.html) {
+      state.html = artifact.html
+      state.artifactPath = artifact.filePath ?? state.artifactPath
+      if (artifact.metadata?.assetBackedPreview) state.assetBackedPreview = true
+      if (artifact.metadata?.artifactPackage) state.artifactPackage = artifact.metadata.artifactPackage
+    }
+    const hasExternalArtifact = Boolean(state.artifactPath || state.artifactPackage || state.assetBackedPreview)
+    if (workspacePath || hasExternalArtifact) {
+      const release = workspacePath ? workspaces.beginBinding(workspacePath) : undefined
+      try {
+        return manager.create({ id: seed.id, meta: seed.meta, state, workspacePath }, true)
+      } finally {
+        release?.()
       }
     }
-    return { ...seed, workspacePath }
+    const target = workspaces.allocate(seed.id)
+    try {
+      const snapshot = manager.create({ id: seed.id, meta: seed.meta, state, workspacePath: target,
+        workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION }, true)
+      workspaces.commitAllocation(target)
+      return snapshot
+    } catch (error) {
+      workspaces.discardEmpty(target)
+      throw error
+    }
   }
-  ipcMain.handle("design:session-create", (_event, seed: DesignSessionSeed) => {
+  function requireDesignOwner(event: IpcMainInvokeEvent) {
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!owner || owner.isDestroyed() || owner.webContents !== event.sender ||
+        event.senderFrame !== event.sender.mainFrame || (isCanvasOwner && !isCanvasOwner(owner)))
+      throw new Error("设计请求来自无效窗口")
+  }
+
+  function assertRequirementDesignNamespace(id: string, workspace: string, requireVacant: boolean) {
+    if (!/^ds_[a-z0-9_-]+$/.test(id) || id.length > 108 || makeSafeDesignId(id) !== id ||
+        id.endsWith("_design-main"))
+      throw new Error("需求设计会话 ID 无效")
+    // HTML artifacts and canvas/context directories use two names per design.
+    const suffix = "_design-main"
+    const other = sessionStore.get(id + suffix)
+    if (other?.workspacePath && designWorkspaceIsInside(workspace, other.workspacePath) &&
+        designWorkspaceIsInside(other.workspacePath, workspace))
+      throw new Error("需求工作目录中的设计产物名称冲突")
+    workspaces.assertArtifactDirectories(workspace, id, requireVacant)
+  }
+
+  ipcMain.handle("design:session-create", async (event, seed: DesignSessionCreateRequest) => {
     if (seed.meta.kind === "canvas") throw new Error("请通过画布入口创建会话")
     if (seed.state.brief) throw new Error("澄清状态由设计会话维护")
     if (seed.state.outputMode === "vector") {
@@ -3008,18 +3056,67 @@ export function registerDesignHandlers(
       const constraint = designVectorConstraint(seed.state)
       if (constraint) throw new Error(constraint)
     }
-    const prepared = prepareSeed(seed)
-    if (!prepared.state.html && !prepared.state.draftPreview) validateSelection(prepared.state)
-    return manager.create(prepared)
+    let borrowedWorkspace: string | null = null
+    if (seed.requirementWorkspace !== undefined) {
+      if (seed.workspaceParentPath !== undefined) throw new Error("请选择一种设计工作目录来源")
+      requireDesignOwner(event)
+      borrowedWorkspace = await resolveRequirementDesignWorkspace(seed.requirementWorkspace)
+      requireDesignOwner(event)
+    }
+    const existing = sessionStore.get(seed.id)
+    if (existing) return existing
+    if (sessionStore.wasDeleted(seed.id)) throw new Error("设计会话已删除")
+    if (!seed.state.html && !seed.state.draftPreview) validateSelection(seed.state)
+    const workspacePath = borrowedWorkspace ?? workspaces.allocate(seed.id, seed.workspaceParentPath)
+    if (borrowedWorkspace) {
+      if (seed.state.artifactPath || seed.state.artifactPackage || seed.state.canvas || seed.state.draftPreview)
+        throw new Error("请选择新设计作为需求工作目录的创建目标")
+      const release = workspaces.beginBinding(workspacePath)
+      try {
+        workspaces.assertAllocated(workspacePath)
+        assertRequirementDesignNamespace(seed.id, workspacePath, true)
+        return manager.create({ id: seed.id, meta: seed.meta, state: seed.state, workspacePath,
+          workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION })
+      } finally {
+        // Creating a seed only writes to the session store. The borrowed root belongs to Requirements.
+        release()
+      }
+    }
+    try {
+      const snapshot = manager.create({ id: seed.id, meta: seed.meta, state: seed.state, workspacePath,
+        workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION })
+      workspaces.commitAllocation(workspacePath)
+      return snapshot
+    } catch (error) {
+      workspaces.discardEmpty(workspacePath)
+      throw error
+    }
   })
-  ipcMain.handle("design:session-open", (event, id: string) => {
+  ipcMain.handle("design:session-open", (event, id: string, options?: { preserveWorkspace: true }) => {
     manager.syncArtifacts()
     subscribeSession(event.sender, id)
     // Attaching the subscriber and taking the snapshot have no await between them.
-    const snapshot = manager.get(id)
-    if (snapshot.workspacePath) {
-      designPackageService.sweepStaleStagingDirs(snapshot.workspacePath)
+    let snapshot = manager.get(id)
+    if (!options?.preserveWorkspace && !snapshot.workspacePolicyVersion && !snapshot.state.canvas &&
+        !snapshot.state.artifactPath && !snapshot.state.artifactPackage && !snapshot.state.assetBackedPreview && !snapshot.activeRunId) {
+      const source = probeLegacyDesignWorkspace(id, snapshot.workspacePath, null, app.getPath("userData"))
+      const hasContext = snapshot.workspacePath && fs.existsSync(
+        path.join(snapshot.workspacePath, DESIGN_ARTIFACTS_DIR, makeSafeDesignId(id), "context")
+      )
+      if (!source && !hasContext) {
+        const workspace = workspaces.allocate(id)
+        try {
+          snapshot = manager.setWorkspace(id, workspace, undefined, DESIGN_WORKSPACE_POLICY_VERSION)
+          workspaces.commitAllocation(workspace)
+        } catch (error) {
+          workspaces.discardEmpty(workspace)
+          throw error
+        }
+      }
     }
+    if (snapshot.workspacePath && fs.existsSync(snapshot.workspacePath))
+      designPackageService.sweepStaleStagingDirs(snapshot.workspacePath)
+    if (sessionStore.listWorkspaceRelocations().some((entry) => entry.id === id)) retryWorkspaceRelocation(id)
     return snapshot
   })
   ipcMain.handle("design:session-commit-review-open", (event, input: {
@@ -3174,8 +3271,10 @@ export function registerDesignHandlers(
     return manager.rename(request)
   })
   ipcMain.handle("design:session-ui-patch", (_event, { id, patch }: { id: string; patch: import("../../shared/design-ui-patch").DesignUiPatch }) => manager.patchUi(id, patch))
-  ipcMain.handle("design:session-tweak", (_event, { id, command }: { id: string; command: DesignTweakCommand }) => {
+  ipcMain.handle("design:session-tweak", (event, { id, command }: { id: string; command: DesignTweakCommand }) => {
+    requireDesignSubscriber(event, id)
     designPackageService.assertSessionAvailable(id)
+    workspaces.resolveSession(manager.get(id))
     const snapshot = manager.tweak(id, command)
     if ((command.scope === "artifact" || !snapshot.state.draftPreview) && snapshot.state.artifactPath) {
       try {
@@ -3193,14 +3292,19 @@ export function registerDesignHandlers(
     designPackageService.assertSessionAvailable(id)
     return manager.inspectEditable(id)
   })
-  ipcMain.handle("design:direct-edit", (_event, { id, command }) => {
+  ipcMain.handle("design:direct-edit", (event, { id, command }) => withDesignSessionMutationLock(id, async () => {
+    requireDesignSubscriber(event, id)
     designPackageService.assertSessionAvailable(id)
+    workspaces.resolveSession(manager.get(id))
     return manager.edit(id, command)
-  })
-  ipcMain.handle("design:patch-history", (_event, { id, operation, revision }: { id: string; operation: "undo" | "redo"; revision: number }) => {
-    designPackageService.assertSessionAvailable(id)
-    return manager.patchHistory(id, operation, revision)
-  })
+  }))
+  ipcMain.handle("design:patch-history", (event, { id, operation, revision }: { id: string; operation: "undo" | "redo"; revision: number }) =>
+    withDesignSessionMutationLock(id, async () => {
+      requireDesignSubscriber(event, id)
+      designPackageService.assertSessionAvailable(id)
+      workspaces.resolveSession(manager.get(id))
+      return manager.patchHistory(id, operation, revision)
+    }))
   function requireDesignSubscriber(event: IpcMainInvokeEvent, id: string, message = "此窗口未打开设计会话") {
     const owner = BrowserWindow.fromWebContents(event.sender)
     if (!owner || owner.isDestroyed() || owner.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame ||
@@ -3497,7 +3601,7 @@ export function registerDesignHandlers(
 
     return canvasDocuments.promote(
       id,
-      snapshot.workspacePath?.trim() ? snapshot.workspacePath : defaultCanvasWorkspace(),
+      workspaces.resolveSession(snapshot),
       (workspacePath, canvasCommit) => {
         const previous = replaySubmission(id, request.requestId)
         if (previous) return previous
@@ -3520,6 +3624,7 @@ export function registerDesignHandlers(
     return submitBrief(id, command.requestId, () => withDesignSessionMutationLock(id, async () => {
       if (event) requireDesignSubscriber(event, id)
       const snapshot = manager.checkBriefConfirmation(command)
+      workspaces.resolveSession(snapshot)
       const brief = snapshot.state.brief ?? {
         id: command.requestId,
         revision: 0,
@@ -3546,6 +3651,7 @@ export function registerDesignHandlers(
 
   function startFirstTurn(request: DesignRunRequest, owner: BrowserWindow) {
     const snapshot = manager.get(request.designSessionId)
+    workspaces.resolveSession(snapshot, request.expectedWorkspaceRevision)
     const { state } = snapshot
     if (
       state.canvas
@@ -3632,8 +3738,7 @@ export function registerDesignHandlers(
       turn.assertAuthorized()
       designPackageService.assertSessionAvailable(turn.id)
       const snapshot = manager.get(turn.id)
-      if (!snapshot.workspacePath || snapshot.workspaceRevision !== turn.workspaceRevision)
-        throw new Error("设计会话工作区已变更")
+      workspaces.resolveSession(snapshot, turn.workspaceRevision)
       const prior = sessionStore.findRequest(turn.requestId)
       if (prior?.sessionId === turn.id && snapshot.state.lastCompletedRunId === prior.runId)
         return snapshot
@@ -3699,6 +3804,7 @@ export function registerDesignHandlers(
     if (request.canvasScenario && !CANVAS_SCENARIOS.includes(request.canvasScenario))
       throw new Error("无效的画布场景")
     const snapshot = manager.get(request.designSessionId)
+    workspaces.resolveSession(snapshot, request.expectedWorkspaceRevision)
     const { state } = snapshot
     const firstHtmlOrVectorPrompt =
       !state.canvas &&
@@ -3732,6 +3838,7 @@ export function registerDesignHandlers(
         })
       })
     }
+    requireDesignSubscriber(event, snapshot.id)
     if (!state.html && !state.draftPreview) validateSelection(state)
     return manager.start(request)
   }))
@@ -3772,79 +3879,204 @@ export function registerDesignHandlers(
       return { success: false, error: error instanceof Error ? error.message : String(error) }
     }
   })
-  ipcMain.handle(
-    "design:session-workspace",
-    (event, { id, path: nextWorkspacePath }: { id: string; path: string }) => withDesignSessionMutationLock(id, async () => {
-      requireDesignSubscriber(event, id)
-      designPackageService.assertSessionAvailable(id)
-      const current = manager.get(id)
-      if (typeof nextWorkspacePath !== "string" || !path.isAbsolute(nextWorkspacePath) ||
-        !(await fs.promises.stat(nextWorkspacePath).catch(() => null))?.isDirectory())
-        throw new Error("请选择有效的工作目录")
-      requireDesignSubscriber(event, id)
-      if (current.meta.kind === "canvas") {
-        const owner = BrowserWindow.fromWebContents(event.sender)
-        if (!owner || (isCanvasOwner && !isCanvasOwner(owner)) || event.senderFrame !== event.sender.mainFrame || !subscribers.get(event.sender.id)?.has(id))
-          throw new Error("此窗口未打开画布会话")
-        canvasDocuments.assertEditable(id)
-        await canvasController.flushSession(owner, id)
-        const moved = await canvasDocuments.move(id, nextWorkspacePath)
-        if (moved.workspaceRevision !== current.workspaceRevision) {
-          invalidateTaskCommitEditor({ kind: "design", id })
-          invalidateDesignCommitReviews(id)
-          notifyDesignAuthorizationsChanged()
-          capabilities.revokeSession(id, "canvas-moved", true)
-        }
-        return moved
-      }
-      manager.assertNoPendingEdit(id)
-      if (current.activeRunId) throw new Error("设计运行中无法切换工作目录，请先停止任务")
-      await manager.waitForRun(id)
-      requireDesignSubscriber(event, id)
-      const oldWorkspacePath = current.workspacePath?.trim() || app.getPath("userData")
-      if (path.resolve(oldWorkspacePath) !== path.resolve(nextWorkspacePath)) {
+  function removeHtmlWorkspaceArtifacts(id: string, workspace: string) {
+    const canonical = canonicalDesignDirectory(workspace)
+    const artifactsRoot = path.join(canonical, DESIGN_ARTIFACTS_DIR)
+    for (const entry of [id, `${id}_design-main`]) {
+      const directory = path.join(artifactsRoot, makeSafeDesignId(entry))
+      if (!fs.existsSync(directory)) continue
+      assertDesignPackagePath(canonical, directory)
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  }
+
+  async function replayWorkspaceRelocation(id: string) {
+    const relocation = sessionStore.listWorkspaceRelocations().find((entry) => entry.id === id)
+    if (!relocation) return
+    const snapshot = sessionStore.get(id)
+    if (snapshot?.workspacePath === relocation.newWorkspace) {
+      if (relocation.canvas) await canvasDocuments.projectedFile(id)
+      if (!(await fs.promises.stat(relocation.newFile)).isFile()) throw new Error("设计产物尚未迁移")
+      await updateMovedRequirementPrototype(id, relocation.oldFile, relocation.newFile)
+      if (relocation.canvas) await canvasDocuments.files.remove(relocation.oldWorkspace, id)
+      else removeHtmlWorkspaceArtifacts(id, relocation.oldWorkspace)
+    }
+    sessionStore.completeWorkspaceRelocation(id)
+  }
+
+  const retryWorkspaceRelocation = (id: string) => {
+    void withDesignSessionMutationLock(id, () => replayWorkspaceRelocation(id)).catch((error) =>
+      console.warn("[Design] Requirement prototype relocation pending", id, error))
+  }
+  for (const { id } of sessionStore.listWorkspaceRelocations()) retryWorkspaceRelocation(id)
+
+  async function currentWorkspaceForChange(event: IpcMainInvokeEvent, id: string, expectedRevision: number) {
+    requireDesignSubscriber(event, id)
+    designPackageService.assertSessionAvailable(id)
+    await replayWorkspaceRelocation(id)
+    requireDesignSubscriber(event, id)
+    const current = manager.get(id)
+    if ((current.workspaceRevision ?? 0) !== expectedRevision)
+      throw new Error("设计工作目录已切换，请重试")
+    return current
+  }
+
+  async function relocateDesignWorkspace(
+    event: IpcMainInvokeEvent,
+    current: DesignSessionSnapshot,
+    nextWorkspacePath: string,
+    borrowed = false
+  ): Promise<DesignSessionSnapshot> {
+    const { id } = current
+    const canvas = current.meta.kind === "canvas"
+    const legacyRoot = !canvas && probeLegacyDesignWorkspace(id, current.workspacePath, current.state.artifactPath, app.getPath("userData"))
+    const oldWorkspacePath = legacyRoot || current.workspacePath
+    if ((!oldWorkspacePath || !fs.existsSync(oldWorkspacePath)) &&
+        (canvas || current.state.artifactPath || current.state.artifactPackage))
+      throw new Error("请先恢复原设计产物的目录访问权限")
+    if (canvas) {
+      const owner = requireCanvasSubscriber(event, id)
+      canvasDocuments.assertEditable(id, true)
+      await canvasController.flushSession(owner, id)
+      requireCanvasSubscriber(event, id)
+    }
+    const releaseSource = oldWorkspacePath ? workspaces.beginBinding(oldWorkspacePath) : undefined
+    let snapshot: DesignSessionSnapshot
+    try {
+      if (canvas && oldWorkspacePath) {
+        const relative = path.join(DESIGN_ARTIFACTS_DIR, id, "canvas.json")
+        sessionStore.recordWorkspaceRelocation(id, oldWorkspacePath, nextWorkspacePath,
+          path.join(oldWorkspacePath, relative), path.join(nextWorkspacePath, relative), true)
+        snapshot = await canvasDocuments.move(id, nextWorkspacePath, DESIGN_WORKSPACE_POLICY_VERSION, true)
+        capabilities.revokeSession(id, "canvas-moved", true)
+      } else if (oldWorkspacePath && fs.existsSync(oldWorkspacePath)) {
         const migrated = await designPackageService.migrateSessionArtifacts({
-          sessionId: id,
-          oldWorkspacePath,
-          newWorkspacePath: nextWorkspacePath,
-          artifactPackage: current.state.artifactPackage,
-          artifactPath: current.state.artifactPath,
+          sessionId: id, oldWorkspacePath, newWorkspacePath: nextWorkspacePath,
+          requireVacantDestination: borrowed,
+          artifactPackage: current.state.artifactPackage, artifactPath: current.state.artifactPath,
           requirementBaseline: current.state.requirementOrigin?.generationScope === "delta"
             ? current.state.requirementOrigin.baseline : undefined
         })
-        let snapshot: DesignSessionSnapshot
+        const before = current.state.artifactPath
+        const after = migrated.newArtifactPath
+        const syncLinkedPrototype = Boolean(before && after && before !== after)
         try {
-          const artifactPath = migrated.newArtifactPath ?? undefined
+          if (before && (!after || after === before)) throw new Error("原设计产物无法安全迁移")
+          if (syncLinkedPrototype && before && after)
+            sessionStore.recordWorkspaceRelocation(id, oldWorkspacePath, nextWorkspacePath, before, after, false)
           snapshot = manager.setWorkspace(id, nextWorkspacePath, {
-            artifactPath,
+            artifactPath: after ?? undefined,
             artifactMetadata: current.state.artifactMetadata && {
-              ...current.state.artifactMetadata, htmlPath: artifactPath
+              ...current.state.artifactMetadata, htmlPath: after ?? undefined
             }
-          })
+          }, DESIGN_WORKSPACE_POLICY_VERSION)
         } catch (error) {
           await migrated.rollback()
           throw error
         }
-        try {
-          if (snapshot.workspaceRevision !== current.workspaceRevision) {
-            invalidateTaskCommitEditor({ kind: "design", id })
-            invalidateDesignCommitReviews(id)
-            notifyDesignAuthorizationsChanged()
-          }
-          designAssetRegistry.revokeSession(id)
-        } finally {
-          await migrated.commitCleanup()
-        }
+        await migrated.commitCleanup(syncLinkedPrototype)
+        designAssetRegistry.revokeSession(id)
         manager.syncArtifacts()
-        return snapshot
+      } else {
+        snapshot = manager.setWorkspace(id, nextWorkspacePath, undefined, DESIGN_WORKSPACE_POLICY_VERSION)
       }
-      return manager.setWorkspace(id, nextWorkspacePath)
-    }),
+    } catch (error) {
+      if (sessionStore.get(id)?.workspacePath !== nextWorkspacePath) {
+        sessionStore.completeWorkspaceRelocation(id)
+        throw error
+      }
+      snapshot = manager.get(id)
+    } finally {
+      releaseSource?.()
+    }
+    invalidateTaskCommitEditor({ kind: "design", id })
+    invalidateDesignCommitReviews(id)
+    notifyDesignAuthorizationsChanged()
+    retryWorkspaceRelocation(id)
+    return snapshot
+  }
+
+  ipcMain.handle(
+    "design:session-workspace",
+    (event, request: { id: string; workspaceParentPath: string; expectedWorkspaceRevision: number }) =>
+      withDesignSessionMutationLock(request.id, async () => {
+        const { id, workspaceParentPath, expectedWorkspaceRevision } = request
+        const current = await currentWorkspaceForChange(event, id, expectedWorkspaceRevision)
+        if (current.activeRunId) throw new Error("设计运行中无法切换工作目录，请先停止任务")
+        manager.assertNoPendingEdit(id)
+        const parent = canonicalDesignDirectory(workspaceParentPath)
+        if (current.workspacePolicyVersion === DESIGN_WORKSPACE_POLICY_VERSION &&
+            current.workspacePath === path.join(parent, id) && fs.existsSync(current.workspacePath)) {
+          workspaces.resolveSession(current, expectedWorkspaceRevision)
+          return current
+        }
+        if (current.workspacePath === parent)
+          throw new Error("请选择当前设计目录之外的存放位置")
+        const destination = workspaces.allocate(id, parent)
+        try {
+          const snapshot = await relocateDesignWorkspace(event, current, destination)
+          workspaces.commitAllocation(destination)
+          return snapshot
+        } catch (error) {
+          workspaces.discardEmpty(destination)
+          throw error
+        }
+      }),
+  )
+  ipcMain.handle(
+    "design:session-requirement-workspace",
+    (event, request: DesignRequirementWorkspaceRequest): Promise<DesignRequirementWorkspaceResult> =>
+      withDesignSessionMutationLock(request.id, async () => {
+        const { id, requirementWorkspace, expectedWorkspaceRevision, confirmation } = request
+        requireDesignSubscriber(event, id)
+        const destination = await resolveRequirementDesignWorkspace(requirementWorkspace)
+        const current = await currentWorkspaceForChange(event, id, expectedWorkspaceRevision)
+        if (!destination) {
+          if (confirmation) throw new Error("需求工作目录已变更，请重新打开设计")
+          return { status: "unconfigured", snapshot: current }
+        }
+        if (current.activeRunId) return { status: "running", snapshot: current }
+        manager.assertNoPendingEdit(id)
+        workspaces.assertAllocated(destination)
+        const sameWorkspace = current.workspacePath &&
+          designWorkspaceIsInside(destination, current.workspacePath) &&
+          designWorkspaceIsInside(current.workspacePath, destination)
+        assertRequirementDesignNamespace(id, destination, !sameWorkspace)
+        if (confirmation && (confirmation.destination !== destination || confirmation.seq !== current.seq))
+          throw new Error("设计或需求工作目录已变更，请重新打开设计")
+        if (sameWorkspace) {
+          const snapshot = manager.setWorkspace(id, destination, undefined, DESIGN_WORKSPACE_POLICY_VERSION)
+          return { status: "ready", snapshot }
+        }
+        const { state } = current
+        const hasSavedContent = Boolean(
+          probeLegacyDesignWorkspace(id, current.workspacePath, state.artifactPath, app.getPath("userData")) ||
+          (current.workspacePath && fs.existsSync(current.workspacePath) &&
+            workspaces.assertArtifactDirectories(canonicalDesignDirectory(current.workspacePath), id)))
+        const hasContent = hasSavedContent || Boolean(state.canvas || state.html || state.artifactPath ||
+          state.artifactPackage || state.draftPreview || state.brief || state.inputValue.trim() ||
+          state.attachedFiles?.length || state.attachedImage || state.attachedCanvasImages?.length ||
+          state.attachedPageAssets?.length || state.codeContext?.length || state.messages.length ||
+          state.variations.length || state.retryPrompt || state.requirementOrigin)
+        if (hasContent && !confirmation)
+          return { status: "confirmation-required", destination, seq: current.seq }
+        const release = workspaces.beginBinding(destination)
+        try {
+          const snapshot = hasContent
+            ? await relocateDesignWorkspace(event, current, destination, true)
+            : manager.setWorkspace(id, destination, undefined, DESIGN_WORKSPACE_POLICY_VERSION)
+          return { status: "ready", snapshot }
+        } finally {
+          release()
+        }
+      }),
   )
   ipcMain.handle(
     "design:session-retry",
-    (event, { id, requestId }: { id: string; requestId: string }) => withDesignSessionMutationLock(id, async () => {
+    (event, { id, requestId, expectedWorkspaceRevision }: { id: string; requestId: string; expectedWorkspaceRevision?: number }) => withDesignSessionMutationLock(id, async () => {
       designPackageService.assertSessionAvailable(id)
+      requireDesignSubscriber(event, id)
+      workspaces.resolveSession(manager.get(id), expectedWorkspaceRevision)
       if (!manager.get(id).state.canvas) return manager.retry(id, requestId)
       const owner = requireCanvasSubscriber(event, id)
       if (sessionStore.latestRequest(id)?.kind === "questions") return manager.retry(id, requestId)
@@ -3858,13 +4090,8 @@ export function registerDesignHandlers(
   )
   function replayHtmlCleanup() {
     for (const { id, workspacePath } of sessionStore.listHtmlCleanup()) {
-      const artifactsRoot = path.resolve(workspacePath, DESIGN_ARTIFACTS_DIR)
       try {
-        for (const entry of [id, `${id}_design-main`]) {
-          const directory = path.resolve(artifactsRoot, makeSafeDesignId(entry))
-          if (!directory.startsWith(artifactsRoot + path.sep)) throw new Error("无效的设计产物目录")
-          fs.rmSync(directory, { recursive: true, force: true })
-        }
+        removeHtmlWorkspaceArtifacts(id, workspacePath)
         sessionStore.completeHtmlCleanup(id)
       } catch (error) {
         console.warn("[Design] Artifact deletion pending", id, error)
@@ -3899,7 +4126,7 @@ export function registerDesignHandlers(
             finishDelete()
           }
         } else {
-          manager.remove(id, undefined, summary.workspacePath?.trim() || app.getPath("userData"))
+          manager.remove(id, undefined, summary.workspacePath ?? undefined)
           replayHtmlCleanup()
         }
         ruleSummaries.delete(id)
@@ -3919,10 +4146,8 @@ export function registerDesignHandlers(
       manager.markRead(id, seq),
   )
 
-  registerDesignUrlImportHandlers(() => {
-    const stored = designAgentStore.get("workspacePath", null)
-    return typeof stored === "string" && stored ? stored : app.getPath("userData")
-  }, (owner, commit, capture) => {
+  const urlReferences = new Map<number, Map<string, { id: string; revision?: number }>>()
+  registerDesignUrlImportHandlers(() => workspaces.parent(), (owner, commit, capture) => {
     if (commit?.mode === "create") {
       const { seed } = commit
       const capturePath = capture.editingPath ?? capture.artifactPath
@@ -3944,14 +4169,14 @@ export function registerDesignHandlers(
       if (capture.editingPath) {
         if (capture.baseline?.kind !== "html") throw new Error("缺少网页原始导入基线")
         const html = fs.readFileSync(capture.editingPath, "utf8")
-        return manager.create({ ...seed, state: { ...seed.state, html, sourceInfo: {
+        return manager.create({ ...seed, workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION, state: { ...seed.state, html, sourceInfo: {
           kind: "import_url", label: seed.state.sourceInfo?.label || seed.meta.title, detail: seed.state.sourceInfo?.detail
         } } }, false, undefined, {
           kind: "webpage", generationScope: "delta", baseline: capture.baseline,
           importedAt: new Date().toISOString(), messageBoundary: seed.state.messages?.length ?? 0
         })
       }
-      return manager.create(seed, false, undefined, { kind: "web_reference", generationScope: "full" })
+      return manager.create({ ...seed, workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION }, false, undefined, { kind: "web_reference", generationScope: "full" })
     }
     if (commit?.mode !== "attach" || capture.editingPath ||
       commit.attachment?.filePath !== capture.artifactPath || !subscribers.get(owner)?.has(commit.sessionId))
@@ -3965,21 +4190,45 @@ export function registerDesignHandlers(
     return manager.patch(existing.id, {
       attachedFiles: [...(existing.state.attachedFiles ?? []), commit.attachment]
     })
-  }, isCanvasOwner)
-
-  const resolveWorkspaceForImport = (requested?: string, sessionId?: string | null): string => {
-    if (typeof requested === "string" && requested.trim()) return requested.trim()
-    if (sessionId) {
-      try {
-        const ws = manager.get(sessionId).workspacePath?.trim()
-        if (ws) return ws
-      } catch {
-        // Session may not exist yet.
+  }, isCanvasOwner, {
+    start(owner, requestId, request) {
+      if (request.sessionId) {
+        if (!subscribers.get(owner)?.has(request.sessionId)) throw new Error("此窗口未打开设计会话")
+        const snapshot = manager.get(request.sessionId)
+        const workspacePath = workspaces.resolveSession(snapshot, request.expectedWorkspaceRevision)
+        const references = urlReferences.get(owner) ?? new Map()
+        if (references.size >= 32 || references.has(requestId)) throw new Error("无效的网页导入请求")
+        references.set(requestId, { id: snapshot.id, revision: snapshot.workspaceRevision })
+        urlReferences.set(owner, references)
+        return { workspacePath }
       }
+      const reservation = workspaces.reserve(owner, requestId, request.workspaceParentPath)
+      return { workspacePath: reservation.workspacePath, designSessionId: reservation.id }
+    },
+    verify(owner, requestId, commit) {
+      if (commit.mode === "create") {
+        const reservation = workspaces.get(owner, requestId)
+        if (!reservation || reservation.id !== commit.seed.id || reservation.workspacePath !== commit.seed.workspacePath)
+          throw new Error("网页导入会话已失效")
+        return
+      }
+      const reference = urlReferences.get(owner)?.get(requestId)
+      if (!reference || reference.id !== commit.sessionId) throw new Error("网页参考所属会话已切换")
+      workspaces.resolveSession(manager.get(reference.id), reference.revision)
+    },
+    verifyEditing(owner, requestId, sessionId) {
+      if (workspaces.get(owner, requestId)?.id !== sessionId)
+        throw new Error("网页导入会话已失效")
+    },
+    release(owner, requestId, committed) {
+      urlReferences.get(owner)?.delete(requestId)
+      workspaces.release(owner, requestId, committed)
+    },
+    releaseOwner(owner) {
+      urlReferences.delete(owner)
+      workspaces.releaseOwner(owner)
     }
-    const stored = designAgentStore.get("workspacePath", null)
-    return typeof stored === "string" && stored.trim() ? stored.trim() : app.getPath("userData")
-  }
+  })
 
   const packageImportOwner = (event: IpcMainInvokeEvent) => {
     const owner = BrowserWindow.fromWebContents(event.sender)
@@ -3989,12 +4238,9 @@ export function registerDesignHandlers(
     return owner
   }
 
-  const assertPackageImportWorkspace = (workspace: string, sessionWorkspace?: string | null) => {
-    const selected = sessionWorkspace?.trim() ? sessionWorkspace : designAgentStore.get("workspacePath", null)
-    if (typeof selected !== "string" || !selected ||
-      fs.realpathSync(selected) !== fs.realpathSync(workspace))
-      throw new Error("导入任务工作目录已切换")
-  }
+  const packageScopes = new WeakMap<WebContents, Map<string, {
+    id: string; requestId: string; existing?: string; revision?: number; workspace: string; expiresAt: number
+  }>>()
 
   ipcMain.handle(
     "design:stage-import-package",
@@ -4004,15 +4250,18 @@ export function registerDesignHandlers(
     ): Promise<DesignPackageStageResult> => {
       try {
         const owner = packageImportOwner(event)
-        if (typeof request?.requestId !== "string" || !/^[\w-]{1,128}$/.test(request.requestId) ||
-          typeof request.workspacePath !== "string" || !path.isAbsolute(request.workspacePath))
+        if (typeof request?.requestId !== "string" || !/^[\w-]{1,128}$/.test(request.requestId))
           throw new Error("无效的本地导入请求")
         const ownerId = watchAssetOwner(event.sender)
+        const existing = request.sessionId ? manager.get(request.sessionId) : undefined
+        const revision = request.expectedWorkspaceRevision ?? existing?.workspaceRevision
         const verifyWorkspace = () => {
-          if (request.sessionId && !subscribers.get(ownerId)?.has(request.sessionId))
-            throw new Error("此窗口未打开设计会话")
-          assertPackageImportWorkspace(request.workspacePath,
-            request.sessionId ? manager.get(request.sessionId).workspacePath : null)
+          if (!existing) return
+          if (!subscribers.get(ownerId)?.has(existing.id)) throw new Error("此窗口未打开设计会话")
+          const workspace = workspaces.resolveSession(manager.get(existing.id), revision)
+          if (request.workspacePath && canonicalDesignDirectory(request.workspacePath) !== workspace)
+            throw new Error("导入任务工作目录已切换")
+          return workspace
         }
         verifyWorkspace()
         const pickers = packagePickers.get(ownerId) ?? new Map<string, AbortController>()
@@ -4020,6 +4269,7 @@ export function registerDesignHandlers(
         const abort = new AbortController()
         pickers.set(request.requestId, abort)
         packagePickers.set(ownerId, pickers)
+        let stagedSuccessfully = false
         try {
           const picked = await dialog.showOpenDialog(owner, {
             title: "导入 HTML / ZIP", properties: ["openFile"],
@@ -4028,17 +4278,26 @@ export function registerDesignHandlers(
           if (abort.signal.aborted || picked.canceled || !picked.filePaths[0])
             return { success: false, canceled: true }
           packageImportOwner(event)
-          verifyWorkspace()
-          const staged = await designPackageService.stageImport(ownerId, picked.filePaths[0],
-            request.workspacePath, abort.signal)
+          const existingWorkspace = verifyWorkspace()
+          const reservation = existing ? undefined : workspaces.reserve(ownerId, request.requestId, request.workspaceParentPath)
+          const workspace = existingWorkspace ?? reservation!.workspacePath
+          const id = existing?.id ?? reservation!.id
+          const staged = await designPackageService.stageImport(ownerId, picked.filePaths[0], workspace, abort.signal)
           if (abort.signal.aborted) {
             await designPackageService.cancelStage(ownerId, staged.stageId)
             return { success: false, canceled: true }
           }
           const { stageId, sourceKind, label, pages, defaultEntryPath } = staged
+          const scopes = packageScopes.get(event.sender) ?? new Map()
+          packageScopes.set(event.sender, scopes)
+          for (const [key, scope] of scopes) if (scope.expiresAt <= Date.now()) scopes.delete(key)
+          scopes.set(stageId, { id, requestId: request.requestId, existing: existing?.id,
+            revision, workspace, expiresAt: Date.now() + 30 * 60_000 })
+          stagedSuccessfully = true
           return { success: true, stageId, sourceKind, label, pages, defaultEntryPath,
-            defaultTitle: defaultImportTitle(label, "HTML 页面") }
+            workspacePath: workspace, defaultTitle: defaultImportTitle(label, "HTML 页面") }
         } finally {
+          if (!stagedSuccessfully && !existing) workspaces.release(ownerId, request.requestId)
           packagePickers.delete(ownerId)
         }
       } catch (error) {
@@ -4062,9 +4321,9 @@ export function registerDesignHandlers(
   )
 
   async function commitImportPackage(ownerId: number, params: DesignPackageCommitParams,
-    targetWorkspace: string, existingSessionId: string | undefined, title: string | undefined) {
+    targetWorkspace: string, existingSessionId: string | undefined, title: string | undefined,
+    targetSessionId: string, expectedWorkspaceRevision?: number) {
     const createNew = !existingSessionId
-    const targetSessionId = existingSessionId ?? `ds_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
     let releaseSession: (() => void) | undefined
     try {
       releaseSession = designPackageService.lockSession(targetSessionId, "import")
@@ -4076,7 +4335,8 @@ export function registerDesignHandlers(
         const existing = manager.get(targetSessionId)
         artifactTitle = existing.meta.titleOverride
         if (existing.state.canvas) throw new Error("请通过画布入口导入页面")
-        assertPackageImportWorkspace(targetWorkspace, existing.workspacePath)
+        if (workspaces.resolveSession(existing, expectedWorkspaceRevision) !== targetWorkspace)
+          throw new Error("导入任务工作目录已切换")
         if (
           existing.activeRunId ||
           existing.state.generationState === "generating" ||
@@ -4144,6 +4404,7 @@ export function registerDesignHandlers(
           createNew,
           titleOverride: title,
           workspacePath: targetWorkspace,
+          workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION,
           html: committed.html,
           artifactPath: committed.entryFilePath,
           artifactPackage: committed.packageRef,
@@ -4201,7 +4462,15 @@ export function registerDesignHandlers(
       const existingSessionId = params.createNew || !params.sessionId ? undefined : params.sessionId
       if (existingSessionId && !subscribers.get(ownerId)?.has(existingSessionId))
         throw new Error("此窗口未打开设计会话")
-      const workspace = resolveWorkspaceForImport(params.workspacePath, existingSessionId)
+      const scope = packageScopes.get(event.sender)?.get(params.stageId)
+      if (!scope || scope.expiresAt <= Date.now() || scope.existing !== existingSessionId)
+        throw new Error("导入任务已失效")
+      const workspace = existingSessionId
+        ? workspaces.resolveSession(manager.get(existingSessionId), scope.revision)
+        : workspaces.assertAllocated(scope.workspace)
+      if (workspace !== scope.workspace ||
+          (params.workspacePath && canonicalDesignDirectory(params.workspacePath) !== workspace))
+        throw new Error("导入任务工作目录已切换")
       const receipts = packageCommits.get(event.sender) ?? new Map()
       packageCommits.set(event.sender, receipts)
       const now = Date.now()
@@ -4227,11 +4496,16 @@ export function registerDesignHandlers(
         if (!completed) throw new Error("请先完成其他导入")
         receipts.delete(completed[0])
       }
-      const result = commitImportPackage(ownerId, params, workspace, existingSessionId, title)
+      const result = withDesignSessionMutationLock(scope.id, () =>
+        commitImportPackage(ownerId, params, workspace, existingSessionId, title, scope.id, scope.revision)
+      )
       const receipt = { defaultTitle, fingerprint, result, expiresAt: Infinity }
       receipts.set(params.stageId, receipt)
       const outcome = await result
-      if (outcome.success) receipt.expiresAt = Date.now() + 10 * 60_000
+      if (outcome.success) {
+        workspaces.release(ownerId, scope.requestId, true)
+        receipt.expiresAt = Date.now() + 10 * 60_000
+      }
       else receipts.delete(params.stageId)
       return outcome
     } catch (error) {
@@ -4456,7 +4730,7 @@ export function registerDesignHandlers(
 
   ipcMain.handle(
     "design:sync-context-files",
-    async (_event, params: DesignContextFilesSyncParams): Promise<{
+    async (event, params: DesignContextFilesSyncParams): Promise<{
       success: boolean
       dirPath?: string
       files?: Array<{ sourcePath: string; targetPath: string; filename: string }>
@@ -4468,8 +4742,16 @@ export function registerDesignHandlers(
       if (params.kind !== "attachments" && params.kind !== "code") {
         return { success: false, error: `Unsupported context kind: ${String((params as { kind?: unknown }).kind)}` }
       }
-      if (params.designSessionId) designPackageService.assertSessionAvailable(params.designSessionId)
-      return syncDesignContextFiles(params)
+      const id = params.designSessionId
+      if (!id) return { success: false, error: "设计会话无效" }
+      return withDesignSessionMutationLock(id, async () => {
+        requireDesignSubscriber(event, id)
+        designPackageService.assertSessionAvailable(id)
+        const workspacePath = workspaces.resolveSession(manager.get(id), params.expectedWorkspaceRevision)
+        if (params.workspacePath && canonicalDesignDirectory(params.workspacePath) !== workspacePath)
+          return { success: false, error: "设计工作目录已切换，请重试" }
+        return syncDesignContextFiles({ ...params, workspacePath })
+      })
     }
   )
 
@@ -4826,12 +5108,25 @@ export function registerDesignHandlers(
     return { ok: true }
   })
 
+  function validateArtifactWorkspace(event: IpcMainInvokeEvent, requested: string | undefined, guard?: DesignWorkspaceGuard) {
+    if (!guard) return requested
+    requireDesignSubscriber(event, guard.sessionId)
+    designPackageService.assertSessionAvailable(guard.sessionId)
+    const workspace = workspaces.resolveSession(manager.get(guard.sessionId), guard.expectedWorkspaceRevision)
+    if (requested && canonicalDesignDirectory(requested) !== workspace)
+      throw new Error("设计工作目录已切换，请重试保存")
+    return workspace
+  }
+
   ipcMain.handle(
     "design:save-artifact",
-    (_event, { tabId, html, workspacePath, metadata }: DesignArtifactSaveParams) => {
+    (event, { tabId, html, workspacePath, metadata, workspaceGuard }: DesignArtifactSaveParams) => {
+      workspacePath = validateArtifactWorkspace(event, workspacePath, workspaceGuard)
       if (!tabId || !html) {
         return { success: false, error: "tabId and html are required" }
       }
+      if (workspaceGuard && tabId !== `${workspaceGuard.sessionId}_design-main`)
+        throw new Error("设计产物不属于当前会话")
       designPackageService.assertSessionAvailable(tabId.replace(/_design-main$/, ""))
       const result = saveDesignArtifact(tabId, html, workspacePath, {
           ...(metadata ?? {}),
@@ -4849,9 +5144,15 @@ export function registerDesignHandlers(
 
   ipcMain.handle(
     "design:save-artifact-file",
-    (_event, { filePath, html, workspacePath, metadata }: DesignArtifactFileSaveParams) => {
+    (event, { filePath, html, workspacePath, metadata, workspaceGuard }: DesignArtifactFileSaveParams) => {
+      workspacePath = validateArtifactWorkspace(event, workspacePath, workspaceGuard)
       if (!filePath || !html) {
         return { success: false, error: "filePath and html are required" }
+      }
+      if (workspaceGuard && workspacePath) {
+        const artifactDirectory = path.join(workspacePath, DESIGN_ARTIFACTS_DIR,
+          makeSafeDesignId(`${workspaceGuard.sessionId}_design-main`))
+        assertDesignPackagePath(artifactDirectory, path.resolve(filePath))
       }
       assertArtifactFileAvailable(filePath)
       const result = saveDesignArtifactFile(filePath, html, workspacePath, {
@@ -5022,19 +5323,19 @@ export function registerDesignHandlers(
         }
       }
 
-      // workspacePath: required by agent runtime for hooks & tools.
-      // Prefer the Design renderer's explicit selection, then fall back to the
-      // same global setting used by the Chat workspace picker.
-      const storedWorkspace = designAgentStore.get("workspacePath", null)
-      const explicitWorkspace =
-        typeof requestedWorkspacePath === "string" && requestedWorkspacePath.trim()
-          ? requestedWorkspacePath.trim()
-          : null
-      const storedWorkspacePath =
-        typeof storedWorkspace === "string" && storedWorkspace.trim()
-          ? storedWorkspace.trim()
-          : null
-      const workspacePath = explicitWorkspace ?? storedWorkspacePath ?? app.getPath("userData")
+      let workspacePath: string
+      try {
+        const snapshot = executionSnapshots.get(sessionId) ?? (designSessionId ? manager.get(designSessionId) : null)
+        if (!snapshot || (event.sender && !subscribers.get(event.sender.id)?.has(snapshot.id)))
+          throw new Error("此窗口未打开设计会话")
+        workspacePath = workspaces.resolveSession(snapshot)
+        if (requestedWorkspacePath && canonicalDesignDirectory(requestedWorkspacePath) !== workspacePath)
+          throw new Error("设计工作目录已切换，请重试")
+      } catch (error) {
+        send({ type: "error", error: error instanceof Error ? error.message : String(error) })
+        activeDesignAgents.delete(sessionId)
+        return
+      }
       try {
         if (!fs.existsSync(workspacePath) || !fs.statSync(workspacePath).isDirectory()) {
           send({ type: "error", error: `Design workspace is not available: ${workspacePath}` })
@@ -6138,6 +6439,10 @@ export function registerDesignHandlers(
     }
   )
   return { capabilities, readRequirementDesignPage: requirementReader.read,
+    guardRequirementWorkspaceDeletion: (root) => workspaces.beginRequirementDeletion(root, [
+      ...sessionStore.listWorkspacePaths(),
+      ...sessionStore.listWorkspaceRelocations().map((entry) => entry.oldWorkspace)
+    ]),
     inspectRequirementDesignPage: requirementReader.inspect, shutdownCanvas: async () => {
     manager.interruptAll()
     await Promise.all([capabilities.close(), canvasController.shutdownDomImports(), canvasController.shutdownPixsoImports(), canvasController.shutdown(),

@@ -391,10 +391,10 @@ describe("design URL import lifecycle", () => {
     const source = path.dirname(captured.artifactPath!)
     await fs.mkdir(path.join(source, "assets"))
     await fs.writeFile(path.join(source, "assets", "page.css"), "h1 { color: red }")
-    const prepared = await service.prepareForEditing(1, request.requestId, "ds_1234abcd")
+    const prepared = await service.prepareForEditing(1, request.requestId, "ds_1234abcd1234abcd1234abcd1234abcd")
     expect(prepared.success, prepared.error).toBe(true)
     expect(prepared.artifactPath).toBe(
-      path.join(request.workspacePath, ".cmb-design", "ds_1234abcd_design-main", "index.html")
+      path.join(request.workspacePath, ".cmb-design", "ds_1234abcd1234abcd1234abcd1234abcd_design-main", "index.html")
     )
     expect(await fs.readFile(prepared.artifactPath!, "utf8")).toBe(captured.html)
     expect(

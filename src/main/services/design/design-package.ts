@@ -656,13 +656,15 @@ export class DesignPackageService {
     artifactPackage?: DesignArtifactPackageRef | null
     artifactPath?: string | null
     requirementBaseline?: DesignImportBaselineRef
+    requireVacantDestination?: boolean
   }): Promise<{
     newArtifactPath: string | null
-    commitCleanup: () => Promise<void>
+    commitCleanup: (retainSource?: boolean) => Promise<void>
     rollback: () => Promise<void>
   }> {
     const unlock = this.lockSession(input.sessionId, "migration")
     const cleanups: Array<() => Promise<void>> = []
+    const oldCleanups: Array<() => Promise<void>> = []
     const rollbacks: Array<() => Promise<void>> = []
     let finished = false
     const finish = async (actions: Array<() => Promise<void>>) => {
@@ -704,6 +706,25 @@ export class DesignPackageService {
       const safeCtx = makeSafeDesignPackageId(input.sessionId)
       const oldMainDir = path.join(oldRoot, safeMain)
       const newMainDir = path.join(newMeta.artifactsRoot, safeMain)
+      const oldCtxDir = path.join(oldRoot, safeCtx)
+      const newCtxDir = path.join(newMeta.artifactsRoot, safeCtx)
+      const assertVacant = (directory: string) => {
+        if (input.requireVacantDestination && fs.lstatSync(directory, { throwIfNoEntry: false }))
+          throw new Error("目标需求工作目录已存在该设计的产物")
+      }
+      const copyOptions = {
+        recursive: true,
+        filter: input.requireVacantDestination
+          ? async (source: string) => {
+            const stat = await fsp.lstat(source)
+            if (stat.isDirectory() || stat.isFile()) return true
+            throw new Error("设计产物包含不支持的链接或文件")
+          }
+          : undefined
+      }
+      assertVacant(newMainDir)
+      assertVacant(newCtxDir)
+      if (fs.existsSync(oldMainDir)) assertDesignPackagePath(input.oldWorkspacePath, oldMainDir)
 
       let newArtifactPath = input.artifactPath ?? null
 
@@ -716,9 +737,10 @@ export class DesignPackageService {
           `.migrate-${safeMain}-${randomUUID().slice(0, 8)}`
         )
         rollbacks.push(() => removeDirectoryWithRetry(tempMainDir))
-        await fsp.cp(oldMainDir, tempMainDir, { recursive: true })
+        await fsp.cp(oldMainDir, tempMainDir, copyOptions)
         if (input.requirementBaseline) await readRequirementBaseline(tempMainDir, input.requirementBaseline)
 
+        assertVacant(newMainDir)
         if (fs.existsSync(newMainDir)) {
           const backupDir = path.join(
             newMeta.artifactsRoot,
@@ -735,7 +757,7 @@ export class DesignPackageService {
 
         await moveDirectorySafe(tempMainDir, newMainDir)
         rollbacks.push(() => removeDirectoryWithRetry(newMainDir))
-        cleanups.push(() => removeDirectoryWithRetry(oldMainDir))
+        oldCleanups.push(() => removeDirectoryWithRetry(oldMainDir))
 
         if (input.artifactPackage && isValidPackageVersion(input.artifactPackage.version)) {
           const entry = path.join(
@@ -774,19 +796,19 @@ export class DesignPackageService {
 
       if (input.requirementBaseline && !fs.existsSync(oldMainDir))
         throw new Error("无法找到需迁移的设计基线")
-      const oldCtxDir = path.join(oldRoot, safeCtx)
-      const newCtxDir = path.join(newMeta.artifactsRoot, safeCtx)
       if (fs.existsSync(oldCtxDir) && fs.statSync(oldCtxDir).isDirectory()) {
+        assertDesignPackagePath(input.oldWorkspacePath, oldCtxDir)
         const tempCtx = path.join(
           newMeta.artifactsRoot,
           `.migrate-${safeCtx}-${randomUUID().slice(0, 8)}`
         )
         rollbacks.push(() => removeDirectoryWithRetry(tempCtx))
-        await fsp.cp(oldCtxDir, tempCtx, { recursive: true })
+        await fsp.cp(oldCtxDir, tempCtx, copyOptions)
+        assertVacant(newCtxDir)
         if (!fs.existsSync(newCtxDir)) {
           await moveDirectorySafe(tempCtx, newCtxDir)
           rollbacks.push(() => removeDirectoryWithRetry(newCtxDir))
-          cleanups.push(() => removeDirectoryWithRetry(oldCtxDir))
+          oldCleanups.push(() => removeDirectoryWithRetry(oldCtxDir))
         } else {
           await removeDirectoryWithRetry(tempCtx)
         }
@@ -794,7 +816,7 @@ export class DesignPackageService {
 
       return {
         newArtifactPath,
-        commitCleanup: () => finish(cleanups),
+        commitCleanup: (retainSource) => finish(retainSource ? cleanups : [...cleanups, ...oldCleanups]),
         rollback: () => finish(rollbacks.reverse())
       }
     } catch (error) {

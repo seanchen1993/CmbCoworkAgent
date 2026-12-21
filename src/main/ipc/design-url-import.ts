@@ -1,3 +1,4 @@
+import { withDesignSessionMutationLock } from "../services/design/conversation-execution"
 import type { DesignImportBaselineRef } from "../../shared/requirement-design-source"
 import { BrowserWindow, ipcMain, type WebContents } from "electron"
 import { randomUUID } from "node:crypto"
@@ -7,6 +8,7 @@ import { controlDesignFrameInteractionRecording } from "../services/design/inter
 import {
   DESIGN_IMPORT_PROGRESS_CHANNEL,
   type DesignImportRequest,
+  type DesignImportStartRequest,
   type DesignUrlImportCommit,
 } from "../../shared/design-url-import"
 import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
@@ -15,7 +17,15 @@ export function registerDesignUrlImportHandlers(
   getWorkspace: () => string,
   adopt?: (ownerId: number, input: DesignUrlImportCommit,
     paths: { artifactPath: string; editingPath?: string; baseline?: DesignImportBaselineRef }) => DesignSessionSnapshot,
-  isOwner?: (window: BrowserWindow) => boolean
+  isOwner?: (window: BrowserWindow) => boolean,
+  workspaces?: {
+    start: (owner: number, requestId: string, request: Partial<DesignImportStartRequest>) =>
+      { workspacePath: string; designSessionId?: string }
+    verify: (owner: number, requestId: string, commit: DesignUrlImportCommit) => void
+    verifyEditing: (owner: number, requestId: string, sessionId: string) => void
+    release: (owner: number, requestId: string, committed?: boolean) => void
+    releaseOwner: (owner: number) => void
+  }
 ): void {
   const service = new DesignUrlImportService()
   const owners = new Set<number>()
@@ -31,41 +41,58 @@ export function registerDesignUrlImportHandlers(
     owners.add(sender.id)
     sender.once("destroyed", () => {
       service.cancelOwner(sender.id)
+      workspaces?.releaseOwner(sender.id)
       clearRecording(sender.id)
       owners.delete(sender.id)
     })
     sender.on("render-process-gone", () => {
       service.cancelOwner(sender.id)
+      workspaces?.releaseOwner(sender.id)
       clearRecording(sender.id)
     })
     sender.on("did-start-navigation", (_event, _url, _inPlace, main) => {
       if (main) {
         service.cancelOwner(sender.id)
+      workspaces?.releaseOwner(sender.id)
         clearRecording(sender.id)
       }
     })
   }
-  ipcMain.handle("design:import-url", (event, input: Partial<DesignImportRequest> | string) => {
+  ipcMain.handle("design:import-url", async (event, input: Partial<DesignImportStartRequest> | string) => {
     watch(event.sender)
     const value = typeof input === "string" ? { url: input } : (input ?? {})
+    const requestId = typeof value.requestId === "string" ? value.requestId : randomUUID()
+    if (workspaces) {
+      const owner = BrowserWindow.fromWebContents(event.sender)
+      if (!owner || owner.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame ||
+          (isOwner && !isOwner(owner))) throw new Error("导入请求来自无效窗口")
+    }
+    const scope = workspaces?.start(event.sender.id, requestId, value)
     const request: DesignImportRequest = {
       ...value,
-      requestId: typeof value.requestId === "string" ? value.requestId : randomUUID(),
+      requestId,
       source: value.source ?? "url",
       allowRestrictedPage: value.allowRestrictedPage === true,
-      workspacePath:
-        typeof value.workspacePath === "string" && value.workspacePath
-          ? value.workspacePath
-          : getWorkspace()
+      workspacePath: scope?.workspacePath ?? value.workspacePath ?? getWorkspace()
     }
-    return service.run(event.sender.id, request, (progress) => {
-      if (event.sender.isDestroyed()) throw new Error("导入窗口已关闭")
-      event.sender.send(DESIGN_IMPORT_PROGRESS_CHANNEL, progress)
-    })
+    try {
+      const result = await service.run(event.sender.id, request, (progress) => {
+        if (event.sender.isDestroyed()) throw new Error("导入窗口已关闭")
+        event.sender.send(DESIGN_IMPORT_PROGRESS_CHANNEL, progress)
+      })
+      if (!result.success) workspaces?.release(event.sender.id, requestId)
+      return { ...result, ...scope }
+    } catch (error) {
+      workspaces?.release(event.sender.id, requestId)
+      throw error
+    }
   })
-  ipcMain.handle("design:cancel-url-import", (event, requestId: string) =>
-    service.cancel(event.sender.id, requestId)
-  )
+  ipcMain.handle("design:cancel-url-import", async (event, requestId: string) => {
+    const canceled = service.cancel(event.sender.id, requestId)
+    await service.finish(event.sender.id, requestId, false)
+    workspaces?.release(event.sender.id, requestId)
+    return canceled
+  })
   ipcMain.handle("design:control-import-interactions", async (event, action: string) => {
     if (!["start", "stop", "clear", "status"].includes(action)) throw new Error("交互录制操作无效")
     watch(event.sender)
@@ -83,20 +110,31 @@ export function registerDesignUrlImportHandlers(
       action as "start" | "stop" | "clear" | "status"
     )
   })
-  ipcMain.handle("design:finish-url-import", (event, requestId: string, keep: boolean) =>
-    service.finish(event.sender.id, requestId, keep === true)
-  )
-  ipcMain.handle("design:commit-url-import", (event, requestId: string, commit: DesignUrlImportCommit) => {
+  ipcMain.handle("design:finish-url-import", async (event, requestId: string, keep: boolean) => {
+    const finished = await service.finish(event.sender.id, requestId, keep === true)
+    workspaces?.release(event.sender.id, requestId, keep === true)
+    return finished
+  })
+  ipcMain.handle("design:commit-url-import", async (event, requestId: string, commit: DesignUrlImportCommit) => {
     const owner = BrowserWindow.fromWebContents(event.sender)
     if (!adopt || !owner || owner.isDestroyed() || owner.webContents !== event.sender ||
       event.senderFrame !== event.sender.mainFrame || (isOwner && !isOwner(owner)))
       throw new Error("导入请求来自无效窗口")
-    return service.adopt(event.sender.id, requestId, (paths) => adopt(event.sender.id, commit, paths))
+    const adoptCapture = async () => service.adopt(event.sender.id, requestId, (paths) => {
+      workspaces?.verify(event.sender.id, requestId, commit)
+      return adopt(event.sender.id, commit, paths)
+    })
+    const id = commit.mode === "create" ? commit.seed.id : commit.sessionId
+    const snapshot = workspaces ? await withDesignSessionMutationLock(id, adoptCapture) : await adoptCapture()
+    workspaces?.release(event.sender.id, requestId, true)
+    return snapshot
   })
   ipcMain.handle(
     "design:prepare-url-import-for-editing",
-    (event, requestId: string, sessionId: string) =>
-      service.prepareForEditing(event.sender.id, requestId, sessionId)
+    (event, requestId: string, sessionId: string) => {
+      workspaces?.verifyEditing(event.sender.id, requestId, sessionId)
+      return service.prepareForEditing(event.sender.id, requestId, sessionId)
+    }
   )
   let browserOpenRequest = 0
   ipcMain.handle("design:open-import-browser", async (_event, url: string) => {

@@ -33,6 +33,8 @@ import {
   type ConfiguredRendererRoot
 } from "../services/renderer-file-read-auth"
 import { canonicalPathKey, readPathProvenance, type PathProvenance } from "../services/workspace-metadata"
+import { canonicalRequirementDesignDirectory } from "../services/design/session-workspace"
+import type { DesignRequirementWorkspace } from "../../shared/managed-design-session"
 import {
   isSupportedRequirementBackgroundFileName,
   MAX_REQUIREMENT_BACKGROUND_FILE_BYTES,
@@ -343,6 +345,7 @@ type RequirementsIndexFile = {
   >
   lastWorkDir?: string
   lastWorkDirProvenance?: PathProvenance
+  spaceDesignWorkspaces?: Record<string, PathProvenance>
 }
 
 function getRequirementThreadIds(item: { threadIds?: unknown; threadId?: unknown }): string[] {
@@ -602,6 +605,13 @@ function mutateRequirementIndex<T>(
     if (workDir) index.lastWorkDirProvenance = workDir
     else delete index.lastWorkDirProvenance
     await writeJsonAtomic(path.join(getRequirementsRoot(), REQUIREMENTS_INDEX_FILENAME), index, assertBeforeCommit)
+    if (JSON.stringify(current.list) !== JSON.stringify(index.list)) {
+      for (const window of BrowserWindow.getAllWindows?.() ?? []) {
+        try {
+          if (!window.isDestroyed()) window.webContents.send("requirements:index-changed")
+        } catch { /* The renderer may have closed after committing the index. */ }
+      }
+    }
     return value
   })
 }
@@ -786,6 +796,42 @@ async function updateRequirementFunctionHtml(
   return { htmlFile, htmlId }
 }
 
+export async function updateMovedRequirementPrototype(
+  sessionId: string, oldFile: string, newFile: string
+): Promise<void> {
+  const matches = (entry: { htmlId?: unknown; htmlFile?: unknown }) =>
+    entry.htmlId === sessionId && typeof entry.htmlFile === "string" && path.isAbsolute(entry.htmlFile) &&
+      canonicalPathKey(entry.htmlFile) === canonicalPathKey(oldFile)
+  const references = (item: RequirementIndexItem) =>
+    item.prdManifest && (matches(item.prdManifest.prd) || item.prdManifest.functions.some(matches))
+  const affected = (await readRequirementIndex()).filter(references)
+  for (const item of affected) {
+    await enqueueManifestOperation(item.reqId, async () => {
+      const latest = (await readRequirementIndex()).find((entry) => entry.reqId === item.reqId)
+      if (!latest || !references(latest)) return
+      assertNoDesignTurn(item.reqId)
+      const disk = await readWorkspaceManifest(latest)
+      if (disk.status !== "ok") throw new Error("无法更新需求原型的已迁移路径")
+      const update = (value: unknown) => isRecord(value) && matches(value)
+        ? { ...value, htmlFile: newFile } : value
+      const raw = {
+        ...disk.raw,
+        prd: update(disk.raw.prd),
+        functions: Array.isArray(disk.raw.functions) ? disk.raw.functions.map(update) : []
+      }
+      const text = `${JSON.stringify(raw, null, 2)}\n`
+      const file = getRequirementPrdPath(latest)
+      await replaceFile(file, text, disk.manifestHash)
+      try {
+        await writeRequirementIndex({ ...latest, prdManifest: normalizePrdManifest(raw) })
+      } catch (error) {
+        await replaceFile(file, disk.bytes, designSourceDigest(text)).catch(() => undefined)
+        throw error
+      }
+    })
+  }
+}
+
 async function getLastRequirementWorkDir(): Promise<string | null> {
   await ensureRequirementDirs()
   const index = await readJson<RequirementsIndexFile>(
@@ -800,6 +846,98 @@ async function getLastRequirementWorkDir(): Promise<string | null> {
     return resolvedPath
   } catch {
     return null
+  }
+}
+
+function validatedDesignWorkspace(directory: string, proof?: PathProvenance): string {
+  const canonical = canonicalRequirementDesignDirectory(directory)
+  if (proof && canonicalPathKey(proof.canonicalPath) !== canonicalPathKey(canonical))
+    throw new Error("需求工作目录已变更，请重新选择")
+  return canonical
+}
+
+function configuredDesignWorkDir(index: RequirementsIndexFile): string | null {
+  const directory = index.lastWorkDir?.trim()
+  return directory ? validatedDesignWorkspace(directory,
+    readPathProvenance(directory, index.lastWorkDirProvenance)) : null
+}
+
+function localDesignWorkspace(item: RequirementIndexItem, expected?: string): string {
+  const root = getRequirementRoot(item)
+  const canonical = validatedDesignWorkspace(root, readPathProvenance(root, item.requirementPathProvenance))
+  if (expected !== undefined && path.relative(canonical, validatedDesignWorkspace(expected)))
+    throw new Error("需求工作目录与需求 ID 不匹配，请重新打开需求")
+  return canonical
+}
+
+export async function resolveRequirementDesignWorkspace(target: DesignRequirementWorkspace): Promise<string | null> {
+  await ensureRequirementDirs()
+  switch (target?.source) {
+    case "local": {
+      if (typeof target.workspacePath !== "string") throw new Error("需求工作目录无效")
+      return localDesignWorkspace(await findRequirement(target.requirementId), target.workspacePath)
+    }
+    case "remote": {
+      if (!Array.isArray(target.linkedRequirementIds) ||
+          target.linkedRequirementIds.some((id) => typeof id !== "string"))
+        throw new Error("远端需求关联无效")
+      const ids = new Set(target.linkedRequirementIds)
+      const matches = (await readRequirementIndex()).filter((item) => ids.has(item.reqId))
+      if (matches.length === 1 && !(await isRequirementWorkspaceMissing(matches[0])))
+        return localDesignWorkspace(matches[0])
+      return configuredDesignWorkDir(await readRequirementIndexFile())
+    }
+    case "last-work-dir":
+      return configuredDesignWorkDir(await readRequirementIndexFile())
+    case "space": {
+      if (typeof target.requirementId !== "string" || !/^space:.+/.test(target.requirementId) ||
+          typeof target.title !== "string" ||
+          (target.workspacePath !== undefined && typeof target.workspacePath !== "string"))
+        throw new Error("需求空间关联无效")
+      return enqueueManifestOperation(target.requirementId, async () => {
+        const index = await readRequirementIndexFile()
+        const saved = index.spaceDesignWorkspaces?.[target.requirementId]
+        const proof = readPathProvenance(saved?.path, saved)
+        if (proof) {
+          const directory = validatedDesignWorkspace(proof.path, proof)
+          if (target.workspacePath && path.relative(directory, validatedDesignWorkspace(target.workspacePath)))
+            throw new Error("需求空间工作目录已变更，请重新打开需求")
+          return directory
+        }
+        let directory: string
+        if (target.workspacePath) {
+          // Older versions saved the Space directory only in the renderer relation.
+          // Identify that archive by the exact layout used by requirements:create-design-workspace.
+          const legacy = validatedDesignWorkspace(target.workspacePath)
+          const parent = path.dirname(path.dirname(legacy))
+          directory = getRequirementWorkspacePath(parent, target.requirementId, target.title)
+          if (path.relative(directory, legacy)) throw new Error("无法验证原需求空间工作目录")
+        } else {
+          const parent = configuredDesignWorkDir(index)
+          if (!parent) return null
+          directory = getRequirementWorkspacePath(parent, target.requirementId, target.title)
+          const archive = path.dirname(directory)
+          assertDesignPackagePath(parent, directory, true)
+          await fs.mkdir(archive, { recursive: true })
+          await fs.mkdir(directory).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "EEXIST") throw error
+          })
+        }
+        const canonical = validatedDesignWorkspace(directory)
+        await mutateRequirementIndex((latest) => {
+          if (Object.entries(latest.spaceDesignWorkspaces ?? {}).some(([id, existing]) =>
+            id !== target.requirementId && !path.relative(existing.canonicalPath, canonical)))
+            throw new Error("需求空间工作目录已由其他需求使用")
+          latest.spaceDesignWorkspaces = {
+            ...latest.spaceDesignWorkspaces,
+            [target.requirementId]: { path: directory, canonicalPath: canonical }
+          }
+        })
+        return canonical
+      })
+    }
+    default:
+      throw new Error("需求工作目录来源无效")
   }
 }
 
@@ -2427,7 +2565,7 @@ function getRequirementDeletionRoot(item: RequirementIndexItem): string {
   return safeRoot
 }
 
-async function deleteRequirement(reqId: string): Promise<void> {
+async function deleteRequirement(reqId: string, guardWorkspaceDeletion?: (root: string) => () => void): Promise<void> {
   const normalizedReqId = reqId?.trim()
   if (!normalizedReqId) throw new Error("需求编号不能为空")
 
@@ -2436,20 +2574,29 @@ async function deleteRequirement(reqId: string): Promise<void> {
   if (!item) throw new Error(`需求不存在：${normalizedReqId}`)
 
   assertNoDesignTurn(normalizedReqId)
-  // Keep the mapping until its files are gone so a failed deletion can be retried safely.
-  await fs.rm(getRequirementDeletionRoot(item), { recursive: true, force: true, maxRetries: 2 })
-  if (item.source.design) {
-    const root = await fs.realpath(getRequirementsRoot())
-    const review = path.join(root, "design-review", requireDesignId(normalizedReqId))
-    assertDesignPackagePath(root, review, true)
-    await fs.rm(review, { recursive: true, force: true })
+  const workspace = getRequirementDeletionRoot(item)
+  const releases: Array<() => void> = []
+  try {
+    if (guardWorkspaceDeletion) releases.push(guardWorkspaceDeletion(workspace))
+    let review: string | undefined
+    if (item.source.design) {
+      const root = await fs.realpath(getRequirementsRoot())
+      review = path.join(root, "design-review", requireDesignId(normalizedReqId))
+      assertDesignPackagePath(root, review, true)
+      if (guardWorkspaceDeletion) releases.push(guardWorkspaceDeletion(review))
+    }
+    // Keep the mapping until its files are gone so a failed deletion can be retried safely.
+    await fs.rm(workspace, { recursive: true, force: true, maxRetries: 2 })
+    if (review) await fs.rm(review, { recursive: true, force: true })
+    await mutateRequirementIndex((index) => {
+      index.list = index.list.filter((entry) => entry.reqId !== normalizedReqId)
+      if (index.designCommands) index.designCommands = Object.fromEntries(Object.entries(index.designCommands)
+        .filter(([, receipt]) => receipt.reqId !== normalizedReqId && !receipt.existingRequirementIds?.includes(normalizedReqId)))
+    })
+    reportRequirementEvent(PRODUCT_EVENTS.deleted, item)
+  } finally {
+    for (const release of releases) release()
   }
-  await mutateRequirementIndex((index) => {
-    index.list = index.list.filter((entry) => entry.reqId !== normalizedReqId)
-    if (index.designCommands) index.designCommands = Object.fromEntries(Object.entries(index.designCommands)
-      .filter(([, receipt]) => receipt.reqId !== normalizedReqId && !receipt.existingRequirementIds?.includes(normalizedReqId)))
-  })
-  reportRequirementEvent(PRODUCT_EVENTS.deleted, item)
 }
 
 async function openRequirementWorkDir(reqId: string): Promise<void> {
@@ -2682,7 +2829,8 @@ async function syncForwardPrototypeToPrd(payload: SyncForwardPrototypeRequest) {
 export function registerRequirementHandlers(
   ipcMain: IpcMain,
   getMainWindow?: () => BrowserWindow | null,
-  designReader?: RequirementHandlerDesignReader
+  designReader?: RequirementHandlerDesignReader,
+  guardWorkspaceDeletion?: (root: string) => () => void
 ): void {
   ipcMain.handle("requirements:list", async () => listRequirements())
   ipcMain.handle("requirements:get-work-dir", async () => getLastRequirementWorkDir())
@@ -2727,16 +2875,10 @@ export function registerRequirementHandlers(
   })
   ipcMain.handle(
     "requirements:create-design-workspace",
-    async (_event, payload: { requirementId: string; title: string }) => {
+    async (event, payload: { requirementId: string; title: string; workspacePath?: string }) => {
       try {
-        const workDir = await getLastRequirementWorkDir()
-        if (!workDir) return { success: true, workspacePath: null }
-        const workspacePath = getRequirementWorkspacePath(
-          workDir,
-          payload.requirementId,
-          payload.title
-        )
-        await fs.mkdir(workspacePath, { recursive: true })
+        requireTrustedRequirementWindow(event, getMainWindow)
+        const workspacePath = await resolveRequirementDesignWorkspace({ ...payload, source: "space" })
         return { success: true, workspacePath }
       } catch (error) {
         return {
@@ -2785,7 +2927,7 @@ export function registerRequirementHandlers(
   })
   ipcMain.handle("requirements:delete", async (_event, reqId: string) => {
     try {
-      await enqueueManifestOperation(reqId, () => deleteRequirement(reqId))
+      await enqueueManifestOperation(reqId, () => deleteRequirement(reqId, guardWorkspaceDeletion))
       return { success: true }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : "删除需求失败" }

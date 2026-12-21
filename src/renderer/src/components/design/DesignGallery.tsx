@@ -1,7 +1,5 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react"
 import {
-  ChevronDown,
-  Folder,
   Layers,
   LayoutGrid,
   Library,
@@ -25,12 +23,16 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { formatBrowserPageConfirmationError } from "@/lib/browser-page-confirmation"
-import { cn } from "@/lib/utils"
+import { indexDesignRequirementBindings, repairLocalRequirementDesignRoots } from "@/lib/requirement-design-entry"
+import { useRequirementRelations } from "@/lib/requirement-product-store"
 import { compareDesignSessionOrder } from "../../../../shared/design-session-order"
 import { DESIGN_TITLE_LIMIT, validateDesignTitle } from "../../../../shared/design-title"
 import { getDesignSessionClient } from "./session-client"
 import type { SessionMeta } from "./types"
 import { DesignGalleryItem, type GalleryAction } from "./DesignGalleryItem"
+
+type SavedRequirements = Awaited<ReturnType<typeof window.api.requirements.list>>
+let cachedRequirements: SavedRequirements | undefined
 
 type GalleryView = "grid" | "list"
 type GalleryDialogAction =
@@ -51,9 +53,6 @@ interface DesignGalleryProps {
   onNew: () => void
   onDelete: (id: string) => void | Promise<void>
   onBatchDeleted?: (count: number) => void
-  workspacePath: string | null
-  workspaceLoading: boolean
-  onSelectWorkspace: () => void
   onManageSystems: () => void
   onBrowseMarket?: () => void
 }
@@ -225,12 +224,38 @@ export function DesignGallery({
   onNew,
   onDelete,
   onBatchDeleted,
-  workspacePath,
-  workspaceLoading,
-  onSelectWorkspace,
   onManageSystems,
   onBrowseMarket
 }: DesignGalleryProps) {
+  const relations = useRequirementRelations()
+  const [requirements, setRequirements] = useState(() => cachedRequirements)
+  const [bindingLoad, setBindingLoad] = useState<"loading" | "ready" | "failed">("loading")
+  const bindings = useMemo(() => indexDesignRequirementBindings(relations, requirements), [relations, requirements])
+  useEffect(() => {
+    let active = true
+    let request = 0
+    const reload = () => {
+      const revision = ++request
+      void Promise.resolve().then(() => window.api.requirements.list()).then((list) => {
+        if (!active || revision !== request) return
+        cachedRequirements = list
+        setRequirements(list)
+        setBindingLoad("ready")
+        void repairLocalRequirementDesignRoots(list).catch(console.error)
+      }).catch(() => {
+        if (active && revision === request) setBindingLoad("failed")
+      })
+    }
+    reload()
+    const unsubscribe = window.api.requirements?.onIndexChanged?.(reload)
+    window.addEventListener("focus", reload)
+    return () => {
+      active = false
+      unsubscribe?.()
+      window.removeEventListener("focus", reload)
+    }
+  }, [])
+
   const [view, setView] = useState(loadView)
   const [query, setQuery] = useState(initialPosition?.query ?? "")
   const [action, setAction] = useState<GalleryDialogAction | null>(null)
@@ -243,7 +268,8 @@ export function DesignGallery({
     [term]
   )
   const ordered = useMemo(() => [...sessionIndex].sort(compareDesignSessionOrder), [sessionIndex])
-  const results = match ? ordered.filter((meta) => match.test(sessionTitle(meta))) : ordered
+  const results = match ? ordered.filter((meta) => match.test(sessionTitle(meta)) ||
+    bindings.get(meta.id)?.some((binding) => match.test(binding.title) || match.test(binding.id))) : ordered
   const selected = selection ? results.filter((item) => selection.has(item.id)) : []
   const allSelected = results.length > 0 && selected.length === results.length
   const selectionLabel = selection ? "取消选择" : "批量选择"
@@ -345,29 +371,6 @@ export function DesignGallery({
             <Library className="@min-[640px]:hidden" />
             <span className="hidden @min-[640px]:inline">设计系统库</span>
           </Button>
-          <span className="h-4 w-px bg-border" aria-hidden />
-          <Button
-            type="button"
-            variant="ghost"
-            disabled={workspaceLoading}
-            onClick={onSelectWorkspace}
-            className={cn(
-              "max-w-[24cqw] gap-1.5 px-2 text-[13px] text-foreground",
-              !workspacePath && "text-status-warning"
-            )}
-            title={workspacePath ?? "选择工作目录"}
-            aria-label={workspacePath ? "工作目录：" + workspacePath : "选择工作目录"}
-          >
-            <Folder />
-            <span className="hidden truncate @min-[520px]:inline">
-              {workspaceLoading
-                ? "选择中…"
-                : workspacePath
-                  ? workspacePath.split(/[\\/]/).filter(Boolean).pop() || workspacePath
-                  : "选择工作目录"}
-            </span>
-            <ChevronDown className="hidden size-3 text-muted-foreground @min-[520px]:inline" />
-          </Button>
           <Button
             type="button"
             onClick={newDesign}
@@ -384,8 +387,8 @@ export function DesignGallery({
           <Search size={16} className="shrink-0" />
           <input
             ref={searchRef}
-            aria-label="搜索对话名称"
-            placeholder="搜索对话名称"
+            aria-label="搜索设计或需求"
+            placeholder="搜索设计或需求"
             maxLength={DESIGN_TITLE_LIMIT * 2}
             className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
             value={query}
@@ -515,6 +518,8 @@ export function DesignGallery({
                 meta={meta}
                 list={view === "list"}
                 match={match}
+                bindings={bindings.get(meta.id)}
+                bindingLoad={bindingLoad}
                 selected={selection?.has(meta.id)}
                 onActivate={selection ? toggleSelected : openSession}
                 onAction={setAction}
@@ -525,7 +530,7 @@ export function DesignGallery({
           <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
             {term ? <SearchX size={28} /> : <Layers size={28} />}
             <p className="text-sm font-medium text-foreground">
-              {term ? "没有找到匹配的对话" : "还没有设计记录"}
+              {term ? "没有找到匹配的设计" : "还没有设计记录"}
             </p>
             <Button type="button" variant="outline" onClick={term ? clearSearch : newDesign}>
               {term ? "清空搜索" : "新建设计"}

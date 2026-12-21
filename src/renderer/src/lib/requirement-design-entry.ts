@@ -1,3 +1,5 @@
+import type { RequirementRuntimeItem } from "../../../main/ipc/requirements"
+import type { RequirementRelations } from "./requirement-product-store"
 import type { RequirementDesignPageRecord } from "../../../shared/requirement-design-source"
 import type { DesignPreviewVariationId } from "../../../shared/design-package"
 import {
@@ -48,8 +50,8 @@ export function preserveRequirementDesignWorkspace(
   }
 }
 
-export function storeUploadedRequirementHtml(entry: RequirementDesignEntry): void {
-  storeActiveRequirementDesignEntry({ ...entry, origin: "uploaded" }, entry.htmlId)
+export function storeUploadedRequirementHtml(entry: RequirementDesignEntry) {
+  return storeActiveRequirementDesignEntry({ ...entry, origin: "uploaded" }, entry.htmlId)
 }
 
 export function getRequirementDesignFilePaths(entry: RequirementDesignEntry): string[] {
@@ -172,60 +174,41 @@ export function storeActiveRequirementDesignEntry(
   entry: RequirementDesignEntry | null,
   sessionId: string | null,
   storage: RequirementEntryStorage = localStorage
-): void {
-  // entry 为空表示显式删除指定设计会话的关联。
-  const associationId = entry ? entry.htmlId : sessionId
-  if (!associationId) return
-  const priorEntry = entry
-    ? getRequirementRelations(storage).requirements[entry.requirementId]?.designSessions[
-        associationId
-      ]
-    : undefined
-  const removedEntry = entry
-    ? undefined
-    : Object.values(getRequirementRelations(storage).requirements)
-        .map((relations) => relations.designSessions[associationId])
-        .find(Boolean)
-  commitRequirementRelations((current) => {
-    let requirementId = entry?.requirementId
-    if (!requirementId) {
-      for (const [id, relations] of Object.entries(current.requirements)) {
-        if (relations.designSessions[associationId]) {
-          requirementId = id
-          break
-        }
-      }
-    }
-    if (!requirementId) return current
-    const existing = current.requirements[requirementId] ?? {
-      designSessions: {},
-      developmentThreads: {}
-    }
-    const designSessions = { ...existing.designSessions }
-    if (entry) {
-      const persistedEntry = { ...entry }
-      delete persistedEntry.requirementContent
-      designSessions[associationId] = persistedEntry
-    } else delete designSessions[associationId]
+): Promise<void> {
+  if (!entry) return removeRequirementDesignAssociations(sessionId ? [sessionId] : [], storage)
+  return storeRequirementDesignEntries([entry], storage)
+}
+
+export function updateRequirementDesignWorkspace(
+  sessionId: string, designWorkspacePath: string,
+  artifact?: { before: string; after: string }, storage?: RequirementEntryStorage
+): Promise<void> {
+  const normalizePath = (path: string) => path.replaceAll("\\", "/")
+  return commitRequirementRelations((current) => {
+    let changed = false
     const requirements = { ...current.requirements }
-    if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId) {
-      requirements[requirementId] = { ...existing, designSessions }
-    } else delete requirements[requirementId]
-    return { ...current, requirements }
+    for (const [id, relation] of Object.entries(current.requirements)) {
+      const entry = relation.designSessions[sessionId]
+      if (!entry) continue
+      const htmlFile = artifact && entry.htmlFile && normalizePath(entry.htmlFile) === normalizePath(artifact.before)
+        ? artifact.after : entry.htmlFile
+      if (entry.designWorkspacePath === designWorkspacePath && htmlFile === entry.htmlFile) continue
+      changed = true
+      requirements[id] = { ...relation, designSessions: {
+        ...relation.designSessions, [sessionId]: { ...entry, designWorkspacePath, htmlFile }
+      } }
+    }
+    return changed ? { ...current, requirements } : current
   }, storage)
-  if (entry && !priorEntry) reportNewDesignAssociation(entry)
-  if (entry && !priorEntry?.htmlFile?.trim() && entry.htmlFile?.trim()) {
-    reportSpacePrototypeBinding(entry)
-  }
-  if (!entry && removedEntry) reportDesignUnlinked(removedEntry)
 }
 
 export function storeRequirementDesignEntries(
   entries: RequirementDesignEntry[],
   storage: RequirementEntryStorage = localStorage
-): void {
-  const prior = getRequirementRelations(storage)
-  commitRequirementRelations((current) => {
+): Promise<void> {
+  let prior: RequirementRelations
+  const committed = commitRequirementRelations((current) => {
+    prior = current
     let next = current
     for (const entry of entries) {
       if (!entry.htmlId) continue
@@ -248,18 +231,20 @@ export function storeRequirementDesignEntries(
     }
     return next
   }, storage)
-  for (const entry of entries) {
-    if (entry.htmlId && !prior.requirements[entry.requirementId]?.designSessions[entry.htmlId]) {
-      reportNewDesignAssociation(entry)
+  return committed.then(() => {
+    for (const entry of entries) {
+      if (entry.htmlId && !prior.requirements[entry.requirementId]?.designSessions[entry.htmlId]) {
+        reportNewDesignAssociation(entry)
+      }
+      if (
+        entry.htmlId &&
+        !prior.requirements[entry.requirementId]?.designSessions[entry.htmlId]?.htmlFile?.trim() &&
+        entry.htmlFile?.trim()
+      ) {
+        reportSpacePrototypeBinding(entry)
+      }
     }
-    if (
-      entry.htmlId &&
-      !prior.requirements[entry.requirementId]?.designSessions[entry.htmlId]?.htmlFile?.trim() &&
-      entry.htmlFile?.trim()
-    ) {
-      reportSpacePrototypeBinding(entry)
-    }
-  }
+  })
 }
 
 export async function removeRequirementDesignSessions(
@@ -271,7 +256,7 @@ export async function removeRequirementDesignSessions(
   const results = await Promise.allSettled(ids.map((sessionId) => removeSession(sessionId)))
   const failedIds = ids.filter((_, index) => results[index].status === "rejected")
   const failedSet = new Set(failedIds)
-  removeRequirementDesignAssociations(
+  await removeRequirementDesignAssociations(
     ids.filter((id) => !failedSet.has(id)),
     storage
   )
@@ -282,13 +267,11 @@ export function removeRequirementDesignAssociations(
   sessionIds: Iterable<string>,
   storage: RequirementEntryStorage = localStorage,
   onlyRequirementId?: string
-): void {
+): Promise<void> {
   const ids = new Set([...sessionIds].filter(Boolean))
-  if (ids.size === 0) return
-  const removed = Object.values(getRequirementRelations(storage).requirements)
-    .flatMap((relations) => Object.values(relations.designSessions))
-    .filter((entry) => ids.has(entry.htmlId) && (!onlyRequirementId || entry.requirementId === onlyRequirementId))
-  commitRequirementRelations((current) => {
+  if (ids.size === 0) return Promise.resolve()
+  const removed: RequirementDesignEntry[] = []
+  const committed = commitRequirementRelations((current) => {
     let changed = false
     const requirements = { ...current.requirements }
     for (const [requirementId, existing] of Object.entries(current.requirements)) {
@@ -299,13 +282,18 @@ export function removeRequirementDesignAssociations(
       if (Object.keys(designSessions).length === Object.keys(existing.designSessions).length)
         continue
       changed = true
+      for (const [sessionId, entry] of Object.entries(existing.designSessions)) {
+        if (ids.has(sessionId)) removed.push(entry)
+      }
       if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId) {
         requirements[requirementId] = { ...existing, designSessions }
       } else delete requirements[requirementId]
     }
     return changed ? { ...current, requirements } : current
   }, storage)
-  for (const entry of removed) reportDesignUnlinked(entry)
+  return committed.then(() => {
+    for (const entry of removed) reportDesignUnlinked(entry)
+  })
 }
 
 export function loadActiveRequirementDesignEntry(
@@ -379,4 +367,79 @@ function readRequirementDesignAssociations(
     }
   }
   return valid
+}
+
+export type DesignRequirementBinding = {
+  id: string
+  title: string
+  details: string[]
+  unavailable: boolean
+}
+
+export function indexDesignRequirementBindings(
+  relations: RequirementRelations,
+  saved: RequirementRuntimeItem[] | undefined
+): Map<string, DesignRequirementBinding[]> {
+  const requirements = new Map(saved?.map((item) => [item.reqId, item]))
+  const designs = new Map<string, Map<string, DesignRequirementBinding>>()
+  const add = (id: string, sessionId: string, title: string, detail: string | undefined, unavailable = false) => {
+    if (!sessionId || !id) return
+    const matches = designs.get(sessionId) ?? new Map()
+    const binding = matches.get(id) ?? { id, title, details: [], unavailable }
+    if (detail && !binding.details.includes(detail)) binding.details.push(detail)
+    matches.set(id, binding)
+    designs.set(sessionId, matches)
+  }
+  for (const [id, relation] of Object.entries(relations.requirements)) {
+    for (const [sessionId, entry] of Object.entries(relation.designSessions)) {
+      if (!entry || entry.htmlId !== sessionId || entry.requirementId !== id || entry.origin === "uploaded") continue
+      const local = entry.source !== "space" && entry.source !== "remote" &&
+        !id.startsWith("space:") && !id.startsWith("remote:")
+      const requirement = requirements.get(id)
+      add(id, sessionId, requirement?.title || entry.requirementName || id,
+        entry.functionName, Boolean(saved && local && !requirement))
+    }
+  }
+  for (const requirement of saved ?? []) {
+    const { reqId, title, source, prdManifest } = requirement
+    for (const page of source.design?.pages ?? []) add(reqId, page.sessionId, title, page.title)
+    if (prdManifest.prd.htmlId) add(reqId, prdManifest.prd.htmlId, title, "完整 PRD")
+    for (const fn of prdManifest.functions) add(reqId, fn.htmlId, title, fn.name)
+  }
+  return new Map([...designs].map(([id, bindings]) => [id, [...bindings.values()]]))
+}
+
+export function repairLocalRequirementDesignRoots(
+  saved: RequirementRuntimeItem[], storage?: RequirementEntryStorage
+): Promise<void> {
+  const normalize = (path: string) => path.replaceAll("\\", "/").replace(/\/+$|^\.\//g, "")
+  const requirements = new Map(saved.map((item) => [item.reqId, item]))
+  return commitRequirementRelations((current) => {
+    let changed = false
+    const relations = { ...current.requirements }
+    for (const [id, relation] of Object.entries(current.requirements)) {
+      const requirement = requirements.get(id)
+      if (!requirement || requirement.workspaceMissing || requirement.coreFilesMissing) continue
+      const root = normalize(requirement.requirementPath)
+      const allowed = new Set([requirement.prdManifest.prd, ...requirement.prdManifest.functions]
+        .map((entry) => normalize(entry.file)).filter((file) => file && !file.split("/").includes(".."))
+        .map((file) => file.startsWith(root + "/") ? file : root + "/" + file.replace(/^\//, "")))
+      const designSessions = { ...relation.designSessions }
+      let repaired = false
+      for (const [sessionId, entry] of Object.entries(designSessions)) {
+        if (!entry || entry.requirementId !== id || entry.htmlId !== sessionId ||
+            entry.source === "remote" || entry.source === "space" ||
+            entry.workspacePath === requirement.requirementPath) continue
+        const files = getRequirementDesignFilePaths(entry)
+        if (!files.length || files.some((file) => !allowed.has(normalize(file)))) continue
+        designSessions[sessionId] = { ...entry, workspacePath: requirement.requirementPath }
+        repaired = true
+      }
+      if (repaired) {
+        relations[id] = { ...relation, designSessions }
+        changed = true
+      }
+    }
+    return changed ? { ...current, requirements: relations } : current
+  }, storage)
 }

@@ -6,6 +6,9 @@ import {
   buildSpaceRequirementDesignPrompt,
   findRequirementDesignEntry,
   listRequirementDesignEntries,
+  indexDesignRequirementBindings,
+  repairLocalRequirementDesignRoots,
+  updateRequirementDesignWorkspace,
   loadActiveRequirementDesignEntry,
   preserveRequirementDesignWorkspace,
   isRequirementPrototypeComplete,
@@ -15,7 +18,7 @@ import {
   storeRequirementDesignEntries,
   type RequirementDesignEntry
 } from "./requirement-design-entry"
-import { REQUIREMENT_RELATIONS_STORAGE_KEY } from "./requirement-product-store"
+import { getRequirementRelations, REQUIREMENT_RELATIONS_STORAGE_KEY } from "./requirement-product-store"
 
 const entry: RequirementDesignEntry = {
   requirementId: "req-1",
@@ -288,4 +291,63 @@ it("removes only the scoped requirement association for a shared design", () => 
   removeRequirementDesignAssociations([entry.htmlId], storage, "req-2")
   expect(findRequirementDesignEntry(entry.requirementId, storage)).toEqual(entry)
   expect(findRequirementDesignEntry(another.requirementId, storage)).toBeNull()
+})
+
+
+describe("design gallery requirement index", () => {
+  beforeEach(() => { values = new Map(); writes = 0 })
+  it("combines local entries and backend prototype references with current titles", async () => {
+    await storeActiveRequirementDesignEntry(entry, entry.htmlId, storage)
+    const rows = indexDesignRequirementBindings(getRequirementRelations(storage), [{
+      reqId: entry.requirementId, title: "更新后的需求名", source: {},
+      prdManifest: { prd: { htmlId: "" }, functions: [{ htmlId: entry.htmlId, name: "后台功能名" }] }
+    }, {
+      reqId: "reverse", title: "从设计生成",
+      source: { design: { pages: [{ sessionId: entry.htmlId, title: "画布页面" }] } },
+      prdManifest: { prd: { htmlId: "" }, functions: [] }
+    }] as unknown as Parameters<typeof indexDesignRequirementBindings>[1]).get(entry.htmlId)
+    expect(rows).toEqual([
+      { id: entry.requirementId, title: "更新后的需求名", details: [entry.functionName, "后台功能名"], unavailable: false },
+      { id: "reverse", title: "从设计生成", details: ["画布页面"], unavailable: false }
+    ])
+  })
+
+  it("recovers a corrupted requirement root only when the PRD matches and keeps the design directory", async () => {
+    const corrupted = { ...entry, workspacePath: "/design/ds_first", designWorkspacePath: "/design/ds_first" }
+    const ambiguous = { ...corrupted, htmlId: "other", requirementFilePath: "/foreign/FR1.md" }
+    await storeRequirementDesignEntries([corrupted, ambiguous], storage)
+    const backend = [{
+      reqId: entry.requirementId, requirementPath: "/workspace", workspaceMissing: false,
+      coreFilesMissing: false, prdManifest: { prd: { file: "prd/main.md" }, functions: [{ file: "requirements/FR1.md" }] }
+    }] as unknown as Parameters<typeof repairLocalRequirementDesignRoots>[0]
+    await repairLocalRequirementDesignRoots(backend, storage)
+    await repairLocalRequirementDesignRoots(backend, storage)
+    expect(loadActiveRequirementDesignEntry(entry.htmlId, storage)).toMatchObject({
+      workspacePath: "/workspace", designWorkspacePath: "/design/ds_first"
+    })
+    expect(loadActiveRequirementDesignEntry("other", storage)?.workspacePath).toBe("/design/ds_first")
+  })
+
+  it("updates relocated prototype paths without overwriting the requirement workspace", async () => {
+    const before = "/old/preview.html"
+    const after = "/new/preview.html"
+    await storeRequirementDesignEntries([
+      { ...entry, designWorkspacePath: "/old", htmlFile: before },
+      { ...entry, requirementId: "remote:external", source: "remote", htmlFile: "/user/reference.html" }
+    ], storage)
+    await updateRequirementDesignWorkspace(entry.htmlId, "/new", { before, after }, storage)
+    expect(findRequirementDesignEntry(entry.requirementId, storage)).toMatchObject({
+      workspacePath: entry.workspacePath, designWorkspacePath: "/new", htmlFile: after
+    })
+    expect(findRequirementDesignEntry("remote:external", storage)?.htmlFile).toBe("/user/reference.html")
+  })
+
+  it("distinguishes missing local requirements from unavailable remote data and removes every relationship", async () => {
+    await storeRequirementDesignEntries([entry, { ...entry, requirementId: "remote:one", source: "remote" }], storage)
+    expect(indexDesignRequirementBindings(getRequirementRelations(storage), undefined).get(entry.htmlId)?.[0].unavailable).toBe(false)
+    expect(indexDesignRequirementBindings(getRequirementRelations(storage), []).get(entry.htmlId)?.map((item) => item.unavailable))
+      .toEqual([true, false])
+    await removeRequirementDesignAssociations([entry.htmlId], storage)
+    expect(indexDesignRequirementBindings(getRequirementRelations(storage), []).size).toBe(0)
+  })
 })

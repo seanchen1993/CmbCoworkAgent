@@ -1293,7 +1293,7 @@ if (browserNativeMessagingHostLaunch) {
     registerRequirementHandlers(ipcMain, getChatWindow, {
       read: design.readRequirementDesignPage,
       inspect: design.inspectRequirementDesignPage
-    })
+    }, design.guardRequirementWorkspaceDeletion)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)
     registerNotificationHandlers(ipcMain)

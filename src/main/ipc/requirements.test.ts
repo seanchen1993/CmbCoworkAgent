@@ -17,6 +17,7 @@ import {
   readAuthorizedRendererFile,
   revokeRendererPickerGrants
 } from "../services/renderer-file-read-auth"
+import { DesignSessionWorkspaces } from "../services/design/session-workspace"
 
 const { openDialog, openPath } = vi.hoisted(() => ({
   openDialog: vi.fn(async () => ({ canceled: true, filePaths: [] as string[] })),
@@ -941,9 +942,10 @@ describe("requirement source preview", () => {
     const workspacePath = created.requirement.requirementPath
     const manifestPath = join(workspacePath, "prd", "prd-manifest.json")
     const requirementFilePath = join(workspacePath, "prd", "需求3.0文件", "fr-1-doc.md")
-    const htmlFile = join(workspacePath, ".cmb-design", "design-a", "index.html")
+    const designRoot = join(tempHome, "independent-design-workspace")
+    const htmlFile = join(designRoot, ".cmb-design", "design-a", "index.html")
     mkdirSync(join(workspacePath, "prd", "需求3.0文件"), { recursive: true })
-    mkdirSync(join(workspacePath, ".cmb-design", "design-a"), { recursive: true })
+    mkdirSync(dirname(htmlFile), { recursive: true })
     writeFileSync(requirementFilePath, "# FR1", "utf-8")
     writeFileSync(htmlFile, "<!doctype html><title>FR1</title>", "utf-8")
     writeFileSync(
@@ -1001,6 +1003,17 @@ describe("requirement source preview", () => {
       htmlId: "ds_abcd1234",
       needDesign: "1"
     })
+
+    const movedHtml = join(tempHome, "relocated-design", ".cmb-design", "design-a", "index.html")
+    mkdirSync(dirname(movedHtml), { recursive: true })
+    writeFileSync(movedHtml, "<h1>Relocated</h1>")
+    await requirements.updateMovedRequirementPrototype("ds_abcd1234", htmlFile, movedHtml)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8")).functions[0]).toMatchObject({ htmlFile: movedHtml })
+    const secondSave = await updateFunctionHtml(null, {
+      reqId: created.requirement.reqId, workspacePath, requirementFilePath,
+      htmlFile: movedHtml, htmlId: "ds_abcd1234"
+    })
+    expect(secondSave).toMatchObject({ success: true, htmlFile: movedHtml })
 
     const grouped = (await updateFunctionHtml(null, {
       reqId: created.requirement.reqId,
@@ -1727,5 +1740,75 @@ describe("design-backed requirement generations", () => {
     expect((await t.call("delete", reqId)).success).toBe(true)
     expect(existsSync(join(getOpenworkDir(), "requirements", "design-review", reqId))).toBe(false)
     expect(existsSync(page.page.htmlFile)).toBe(true)
+  })
+})
+
+describe("Requirement Mode design workspaces", () => {
+  it("resolves local, remote, space and Quick Start targets from the Requirement index", async () => {
+    const last = realpathSync(mkdtempSync(join(tempHome, "design-last-")))
+    const local = realpathSync(mkdtempSync(join(tempHome, "design-local-")))
+    const other = realpathSync(mkdtempSync(join(tempHome, "design-other-")))
+    const index = join(tempHome, ".cmbcoworkagent", "requirements", "index.json")
+    const prior = readFileSync(index, "utf8")
+    const item = (reqId: string, requirementPath: string) => ({
+      reqId, requirementPath, title: reqId, systemId: "test", threadIds: [], developmentThreadIds: [],
+      source: { type: "text", fileName: "", previewPath: "" }, createdAt: "", updatedAt: ""
+    })
+    try {
+      writeFileSync(index, JSON.stringify({ list: [item("req-linked", local), item("req-other", other)] }))
+      const resolve = requirements.resolveRequirementDesignWorkspace
+      await expect(resolve({ source: "last-work-dir" })).resolves.toBeNull()
+      await expect(resolve({ source: "remote", linkedRequirementIds: ["missing"] })).resolves.toBeNull()
+      const space = { source: "space", requirementId: "space:org:REQ-1", title: "Checkout" } as const
+      await expect(resolve(space)).resolves.toBeNull()
+      writeFileSync(index, JSON.stringify({
+        ...JSON.parse(readFileSync(index, "utf8")), lastWorkDir: last
+      }))
+      await expect(resolve({ source: "local", requirementId: "req-linked", workspacePath: local })).resolves.toBe(local)
+      await expect(resolve({ source: "local", requirementId: "req-linked", workspacePath: last })).rejects.toThrow("不匹配")
+      await expect(resolve({ source: "last-work-dir" })).resolves.toBe(last)
+      await expect(resolve({ source: "remote", linkedRequirementIds: ["missing", "req-linked"] })).resolves.toBe(local)
+      await expect(resolve({ source: "remote", linkedRequirementIds: ["req-linked", "req-other"] })).resolves.toBe(last)
+      const prepared = await handlers.get("requirements:create-design-workspace")!(null, space) as { workspacePath: string }
+      expect(dirname(prepared.workspacePath)).toBe(join(last, "requirements"))
+      writeFileSync(index, JSON.stringify({
+        ...JSON.parse(readFileSync(index, "utf8")), lastWorkDir: other
+      }))
+      await expect(resolve({ ...space, title: "Renamed", workspacePath: prepared.workspacePath })).resolves.toBe(prepared.workspacePath)
+      await expect(resolve({ ...space, workspacePath: local })).rejects.toThrow("已变更")
+      const link = join(last, "link")
+      symlinkSync(local, link, "junction")
+      writeFileSync(index, JSON.stringify({ list: [item("req-link", link)], lastWorkDir: link }))
+      await expect(resolve({ source: "local", requirementId: "req-link", workspacePath: link })).rejects.toThrow("符号链接")
+      await expect(resolve({ source: "last-work-dir" })).rejects.toThrow("符号链接")
+    } finally {
+      writeFileSync(index, prior)
+    }
+  })
+
+  it("checks workspace occupancy before requirements:delete touches a PRD", async () => {
+    const workDir = realpathSync(mkdtempSync(join(tempHome, "design-delete-")))
+    const created = await handlers.get("requirements:create")!(null, {
+      systemId: "test", title: "占用中的需求", workDir, source: { type: "text", fileName: "" }
+    }) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+    expect(created.success).toBe(true)
+    const { reqId, requirementPath } = created.requirement
+    const prd = join(requirementPath, "prd", "keep.md")
+    mkdirSync(dirname(prd), { recursive: true })
+    writeFileSync(prd, "# Retain")
+    const service = new DesignSessionWorkspaces(join(workDir, "design-workspaces"))
+    const occupied = [join(requirementPath, "nested-design")]
+    requirements.registerRequirementHandlers(fakeIpcMain as never, undefined, undefined,
+      (root) => service.beginRequirementDeletion(root, occupied))
+    try {
+      const remove = handlers.get("requirements:delete")!
+      await expect(remove(null, reqId)).resolves.toMatchObject({ success: false, error: expect.stringContaining("仍被设计使用") })
+      expect(readFileSync(prd, "utf8")).toBe("# Retain")
+      occupied.pop()
+      await expect(remove(null, reqId)).resolves.toMatchObject({ success: true })
+      expect(existsSync(requirementPath)).toBe(false)
+    } finally {
+      requirements.registerRequirementHandlers(fakeIpcMain as never)
+    }
   })
 })

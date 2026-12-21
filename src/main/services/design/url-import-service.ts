@@ -259,7 +259,7 @@ export class DesignUrlImportService {
     const pending = this.pending.get(requestId)
     if (!pending || pending.owner !== owner)
       return { success: false, error: "页面抓取任务已过期，请重新抓取" }
-    if (typeof sessionId !== "string" || !/^ds_[a-f0-9]{8}$/.test(sessionId))
+    if (typeof sessionId !== "string" || !/^ds_(?:[a-f0-9]{8}|[a-f0-9]{32})$/.test(sessionId))
       return { success: false, error: "设计会话标识无效" }
     if (pending.preparing || pending.editingDirectory)
       return { success: false, error: "页面已在准备编辑，请勿重复操作" }

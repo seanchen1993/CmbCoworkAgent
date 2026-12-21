@@ -1,3 +1,4 @@
+import { DESIGN_WORKSPACE_POLICY_VERSION, type DesignSessionWorkspaces } from "../session-workspace"
 import { randomUUID } from "node:crypto"
 import { mapCanvasSceneLayers } from "../../../../shared/design-canvas-scene"
 import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
@@ -54,15 +55,24 @@ export class CanvasDocumentService {
     private readonly manager: CanvasSessionRegistry,
     readonly files = new CanvasDocumentStore(),
     private readonly busy: (id: string) => boolean = () => false,
-    private readonly defaultModel: (preferred?: string) => string | null = () => null
+    private readonly defaultModel: (preferred?: string) => string | null = () => null,
+    private readonly workspaces?: DesignSessionWorkspaces
   ) { this.images = new CanvasImageAssets(files) }
 
-  isReadOnly(id: string) {
-    return this.starting.has(id) || this.deleting.has(id) || this.busy(id)
+  private requiresWorkspaceMigration(id: string) {
+    return Boolean(this.workspaces &&
+      this.manager.getSummary(id).workspacePolicyVersion !== DESIGN_WORKSPACE_POLICY_VERSION)
   }
 
-  assertEditable(id: string) {
-    if (this.isReadOnly(id)) throw new Error("画布正在生成或关闭，请稍候")
+  isReadOnly(id: string) {
+    return this.requiresWorkspaceMigration(id) || this.starting.has(id) || this.deleting.has(id) || this.busy(id)
+  }
+
+  assertEditable(id: string, allowWorkspaceMigration = false) {
+    if (!allowWorkspaceMigration && this.requiresWorkspaceMigration(id))
+      throw new Error("请先为此设计迁移工作目录")
+    if (this.starting.has(id) || this.deleting.has(id) || this.busy(id))
+      throw new Error("画布正在生成或关闭，请稍候")
   }
 
   beginRunSubmission(id: string) {
@@ -163,6 +173,7 @@ export class CanvasDocumentService {
   create(options: {
     requestId: string
     workspace: string
+    workspaceParentPath?: string
     preferredModelId?: string
     source?: CanvasSourceKind
     title?: string
@@ -184,19 +195,23 @@ export class CanvasDocumentService {
     return this.enqueue(id, async () => {
       options.signal?.throwIfAborted()
       if (this.sessions.wasDeleted(id)) throw new Error("设计会话已删除")
-      const workspace = await resolveCanvasWorkspace(options.workspace)
+      const parent = this.workspaces?.parent(options.workspaceParentPath)
+      const target = parent ? join(parent, id) : await resolveCanvasWorkspace(options.workspace)
       const existing = this.sessions.canvasHead(id)
       if (existing) {
         const session = this.manager.get(id)
-        if (session.workspacePath !== workspace || existing.source !== (options.source ?? "blank"))
+        if (session.workspacePath !== target || existing.source !== (options.source ?? "blank"))
           throw new Error("创建请求 ID 已使用")
         return session
       }
       const scene = options.scene ? parseCanvasScene(options.scene) : EMPTY_CANVAS_SCENE
       options.signal?.throwIfAborted()
-      await this.files.reserve(workspace, id)
+      const workspace = this.workspaces?.allocate(id, parent) ?? target
       let snapshot: DesignSessionSnapshot
+      let reserved = false
       try {
+        await this.files.reserve(workspace, id)
+        reserved = true
         const { sha256 } = await this.files.publish(workspace, id, 0, scene)
         options.signal?.throwIfAborted()
         if (options.diagnostics)
@@ -224,6 +239,7 @@ export class CanvasDocumentService {
           {
             id,
             workspacePath: workspace,
+            workspacePolicyVersion: this.workspaces ? DESIGN_WORKSPACE_POLICY_VERSION : undefined,
             meta: {
               id,
               kind: "canvas",
@@ -251,9 +267,15 @@ export class CanvasDocumentService {
           origin
         )
       } catch (error) {
-        if (!this.sessions.canvasHead(id)) await this.files.remove(workspace, id).catch(() => undefined)
+        if (!this.sessions.canvasHead(id)) {
+          if (reserved) await this.files.remove(workspace, id).catch(() => undefined)
+          this.workspaces?.discardEmpty(workspace)
+        } else {
+          this.workspaces?.commitAllocation(workspace)
+        }
         throw error
       }
+      this.workspaces?.commitAllocation(workspace)
       await this.project(id)
       return snapshot
     })
@@ -269,6 +291,7 @@ export class CanvasDocumentService {
       if (this.sessions.wasDeleted(id)) throw new Error("设计会话已删除")
       const resolved = await resolveCanvasWorkspace(workspace)
       if (this.sessions.canvasHead(id)) return start(resolved)
+      this.workspaces?.assertArtifactDirectories(resolved, id)
       let result: DesignSessionSnapshot
       try {
         const { sha256 } = await this.files.publish(resolved, id, 0, EMPTY_CANVAS_SCENE)
@@ -548,12 +571,13 @@ export class CanvasDocumentService {
     })
   }
 
-  move(id: string, target: string) {
+  move(id: string, target: string, workspacePolicyVersion?: number, retainOldWorkspace = false) {
     return this.enqueue(id, async () => {
-      this.assertEditable(id)
+      this.assertEditable(id, true)
       const { workspace, head } = this.current(id)
       const destination = await realpath(target)
       if (destination === workspace || isSameGitWorkspacePath(destination, workspace)) return this.manager.get(id)
+      this.workspaces?.assertArtifactDirectories(destination, id, true)
       await this.project(id)
       await this.files.copy(workspace, destination, id)
       let snapshot
@@ -573,10 +597,10 @@ export class CanvasDocumentService {
         const commit: CanvasCommit = {
           ...head,
           baseRevision: head.revision,
-          oldWorkspace: workspace
+          oldWorkspace: workspace, retainOldWorkspace
         }
-        this.assertEditable(id)
-        snapshot = this.manager.commitCanvas(id, commit, destination)
+        this.assertEditable(id, true)
+        snapshot = this.manager.commitCanvas(id, commit, destination, workspacePolicyVersion)
       } catch (error) {
         await this.files.remove(destination, id)
         throw error

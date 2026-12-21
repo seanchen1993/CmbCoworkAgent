@@ -92,8 +92,9 @@ const CREATION_METHODS: Array<{
 export function DesignCreationPage({
   onBack,
   onEnterDesign,
-  workspacePath,
+  workspaceParentPath,
   workspaceLoading,
+  creating,
   onSelectWorkspace,
   designSystemGroups,
   selectedDesignSystemId,
@@ -111,8 +112,9 @@ export function DesignCreationPage({
 }: {
   onBack: () => void
   onEnterDesign: (selection: DesignCreationSelection) => void
-  workspacePath: string | null
+  workspaceParentPath: string | null
   workspaceLoading: boolean
+  creating?: boolean
   onSelectWorkspace: () => void
   designSystemGroups: Array<{ label: string; items: DesignSystemInfo[] }>
   selectedDesignSystemId: string | null
@@ -152,7 +154,7 @@ export function DesignCreationPage({
 
   const requirementNotice = uploadedRequirement?.attachment && skippedDocumentImagesNotice(uploadedRequirement.attachment)
   const busy = workspaceLoading || importingSource !== null || canvasBusy
-  const canStart = !busy && !requirementUploading && templatePicker.canConfirm
+  const canStart = !creating && !busy && !requirementUploading && templatePicker.canConfirm
 
   const selectRequirementFile = async (): Promise<void> => {
     setRequirementUploading(true)
@@ -197,7 +199,7 @@ export function DesignCreationPage({
     onEnterDesign({
       method: "prompt",
       outputMode,
-      workspacePath,
+      workspacePath: null,
       template: templatePicker.selection,
       requirement: {
         mode: requirementMode,
@@ -240,7 +242,7 @@ export function DesignCreationPage({
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
       <header className="flex shrink-0 items-center gap-3 border-b border-border bg-background-elevated px-6 py-3 lg:px-8">
-        <Button type="button" variant="ghost" size="sm" onClick={onBack} aria-label="返回设计历史">
+        <Button type="button" variant="ghost" size="sm" onClick={onBack} disabled={creating} aria-label="返回设计历史">
           <ArrowLeft className="size-4" />
           返回设计历史
         </Button>
@@ -273,9 +275,9 @@ export function DesignCreationPage({
           <section className="mt-7 rounded-xl border border-border bg-background-elevated p-5 shadow-sm">
             <div className="flex flex-wrap items-center gap-3">
               <FolderOpen className="size-4 text-primary" />
-              <h2 className="text-sm font-semibold text-foreground">工作目录</h2>
+              <h2 className="text-sm font-semibold text-foreground">工作目录的存放位置</h2>
               <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                {workspaceLoading ? "选择中..." : workspacePath || "尚未选择"}
+                {workspaceLoading ? "选择中..." : workspaceParentPath || "自动分配独立目录"}
               </span>
               <Button
                 type="button"
@@ -285,7 +287,7 @@ export function DesignCreationPage({
                 onClick={onSelectWorkspace}
               >
                 <FolderOpen className="size-3.5" />
-                {workspacePath ? "切换目录" : "选择目录"}
+                {workspaceParentPath ? "切换目录" : "选择目录"}
               </Button>
             </div>
           </section>
@@ -498,7 +500,7 @@ export function DesignCreationPage({
           {`${getTemplateSummary()} · ${getRequirementSummary()}`}
         </p>
         <div className="flex items-center gap-2">
-          <Button type="button" variant="outline" onClick={onBack}>
+          <Button type="button" variant="outline" onClick={onBack} disabled={creating}>
             取消
           </Button>
           <Button type="button" disabled={!canStart} onClick={handleStart}>

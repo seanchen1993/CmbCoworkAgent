@@ -4,12 +4,17 @@ import type { RequirementRuntimeItem } from "../main/ipc/requirements"
 import type { RequirementsApi } from "./requirements-api-types"
 
 export const requirementsApi = {
+  onIndexChanged: ((listener) => {
+    const handler = () => listener()
+    ipcRenderer.on("requirements:index-changed", handler)
+    return () => ipcRenderer.removeListener("requirements:index-changed", handler)
+  }) satisfies RequirementsApi["onIndexChanged"],
   list: (): Promise<RequirementRuntimeItem[]> => ipcRenderer.invoke("requirements:list"),
   create: ((payload) => ipcRenderer.invoke("requirements:create", payload)) satisfies RequirementsApi["create"],
   getDesignSourceStatus: ((payload) => ipcRenderer.invoke("requirements:get-design-source-status", payload)) satisfies RequirementsApi["getDesignSourceStatus"],
   refreshDesignSource: ((payload) => ipcRenderer.invoke("requirements:refresh-design-source", payload)) satisfies RequirementsApi["refreshDesignSource"],
   getWorkDir: (): Promise<string | null> => ipcRenderer.invoke("requirements:get-work-dir"),
-  createDesignWorkspace: (payload: { requirementId: string; title: string }) =>
+  createDesignWorkspace: (payload: { requirementId: string; title: string; workspacePath?: string }) =>
     ipcRenderer.invoke("requirements:create-design-workspace", payload) as Promise<{
       success: boolean
       workspacePath?: string | null

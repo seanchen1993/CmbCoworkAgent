@@ -83,7 +83,7 @@ const fixture = await build({
             onClick={() => setPaintOpen(true)}>测试 HTML 渐变</button>}
           {screen === "create" && <DesignCreationPage
             onBack={() => setScreen("gallery")} onEnterDesign={(selection) => { window.creationSelection = selection }}
-            workspacePath="/local" workspaceLoading={false} onSelectWorkspace={() => {}}
+            workspaceParentPath="/local" workspaceLoading={false} onSelectWorkspace={() => {}}
             designSystemGroups={[]} selectedDesignSystemId={null} onDesignSystemChange={() => {}}
             onOpenSystemLibrary={() => {}} importingSource={null}
             onImportUrl={() => {}} onImportHtml={() => {}} onImportPrototypeZip={() => setPixso(true)}
@@ -95,7 +95,7 @@ const fixture = await build({
             }} />}
           {screen === "gallery" && <DesignGallery sessionIndex={session ? [session] : []}
             onOpen={() => setScreen("canvas")} onNew={() => setScreen("create")} onDelete={() => {}}
-            workspacePath="/local" workspaceLoading={false} onSelectWorkspace={() => {}} onManageSystems={() => {}} />}
+            workspaceParentPath="/local" workspaceLoading={false} onSelectWorkspace={() => {}} onManageSystems={() => {}} />}
           {screen === "canvas" && <>
             <div>
               <button onClick={() => setScreen("gallery")}>返回画廊</button>

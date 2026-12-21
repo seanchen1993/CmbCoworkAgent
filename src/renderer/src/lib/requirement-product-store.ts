@@ -1,7 +1,9 @@
+import { useLayoutEffect } from "react"
 import type { RequirementDomainSelection } from "@/api/leanstar-requirements"
 import { create } from "zustand"
 
 import type { RequirementDesignEntry } from "./requirement-design-entry"
+import type { DesignRequirementWorkspace } from "../../../shared/managed-design-session"
 import type {
   RequirementDevelopmentAssociation,
   RequirementDevelopmentOnboardingIntent
@@ -63,7 +65,7 @@ export type RequirementConversationIntent = {
 }
 
 export type RequirementNavigation =
-  | { target: "design"; entries: RequirementDesignEntry[]; sessionId?: string }
+  | { target: "design"; entries: RequirementDesignEntry[]; sessionId?: string; requirementWorkspace?: DesignRequirementWorkspace }
   | ({ target: "requirement"; requirementId: string; threadId?: string } & RequirementConversationIntent)
   | { target: "remote" }
   | { target: "development"; intent: RequirementDevelopmentOnboardingIntent }
@@ -207,14 +209,20 @@ function readSettings(storage: Storage): RequirementUserSettings {
 }
 
 function validRelations(value: Record<string, unknown> | null): RequirementRelations | null {
-  if (value?.version !== 1 || !value.requirements || typeof value.requirements !== "object")
+  if (value?.version !== 1 || !value.requirements || typeof value.requirements !== "object" || Array.isArray(value.requirements))
     return null
-  return value as RequirementRelations
+  const relations = value as RequirementRelations
+  return { version: 1, requirements: Object.fromEntries(Object.entries(relations.requirements).filter(
+    ([, relation]) => relation && typeof relation.designSessions === "object" && relation.designSessions &&
+      typeof relation.developmentThreads === "object" && relation.developmentThreads
+  )) }
 }
 
 function readRelations(storage: Storage): RequirementRelations {
-  const current = validRelations(parseObject(storage.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY)))
+  const raw = storage.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY)
+  const current = validRelations(parseObject(raw))
   if (current) return current
+  if (raw !== null) return useRequirementProductStore.getState().relations
 
   const migrated = defaultRelations()
   const design = parseObject(storage.getItem(LEGACY_DESIGN_RELATIONS_KEY)) ?? {}
@@ -237,9 +245,14 @@ function readRelations(storage: Storage): RequirementRelations {
     })
     node.developmentThreads[threadId] = entry
   }
-  storage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(migrated))
-  storage.removeItem(LEGACY_DESIGN_RELATIONS_KEY)
-  storage.removeItem(LEGACY_DEVELOPMENT_RELATIONS_KEY)
+  const persist = () => {
+    if (storage.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY) !== null) return
+    storage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(migrated))
+    storage.removeItem(LEGACY_DESIGN_RELATIONS_KEY)
+    storage.removeItem(LEGACY_DEVELOPMENT_RELATIONS_KEY)
+  }
+  if (isDefaultStorage(storage) && typeof navigator !== "undefined" && navigator.locks) void serializeRelationWrite(persist)
+  else persist()
   return migrated
 }
 
@@ -278,7 +291,10 @@ export function initializeRequirementProductState(storage?: Storage): void {
       LEGACY_DEVELOPMENT_NAVIGATION_KEY
     ])
       targetStorage.removeItem(key)
-    useRequirementProductStore.setState({ settings, relations, navigation, hydrated: true })
+    useRequirementProductStore.setState({ settings, relations,
+      navigation: useRequirementProductStore.getState().navigation ?? navigation, hydrated: true })
+  } catch (error) {
+    console.error("无法初始化需求关系", error)
   } finally {
     initializing = false
   }
@@ -324,8 +340,8 @@ export function setRequirementNavigation(navigation: RequirementNavigation | nul
   useRequirementProductStore.setState({ navigation })
 }
 
-export function removeRequirementRelations(requirementId: string): void {
-  commitRequirementRelations((current) => {
+export function removeRequirementRelations(requirementId: string) {
+  return commitRequirementRelations((current) => {
     if (!current.requirements[requirementId]) return current
     const requirements = { ...current.requirements }
     delete requirements[requirementId]
@@ -333,8 +349,8 @@ export function removeRequirementRelations(requirementId: string): void {
   })
 }
 
-export function linkRemoteFeatureToRequirement(requirementId: string, featureId: string): void {
-  commitRequirementRelations((current) => {
+export function linkRemoteFeatureToRequirement(requirementId: string, featureId: string) {
+  return commitRequirementRelations((current) => {
     const existing = current.requirements[requirementId] ?? {
       designSessions: {},
       developmentThreads: {}
@@ -350,30 +366,75 @@ export function linkRemoteFeatureToRequirement(requirementId: string, featureId:
   })
 }
 
+function serializeRelationWrite(write: () => void): Promise<void> {
+  const operation = typeof navigator !== "undefined" && navigator.locks
+    ? navigator.locks.request(REQUIREMENT_RELATIONS_STORAGE_KEY, write)
+    : Promise.resolve().then(write)
+  void operation.catch((error) => console.error("无法保存需求关系", error))
+  return operation
+}
+
+function reloadRequirementRelations(event?: StorageEvent): void {
+  const storage = getDefaultLocalStorage()
+  if (!storage || (event && (event.storageArea !== storage ||
+      (event.key !== null && event.key !== REQUIREMENT_RELATIONS_STORAGE_KEY)))) return
+  try {
+    const raw = storage.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY)
+    const relations = raw === null ? defaultRelations() : validRelations(parseObject(raw))
+    if (relations) useRequirementProductStore.setState({ relations })
+  } catch (error) {
+    console.error("无法重新读取需求关系", error)
+  }
+}
+
+let relationSubscribers = 0
+
+export function useRequirementRelations(): RequirementRelations {
+  const relations = useRequirementProductStore((state) => state.relations)
+  useLayoutEffect(() => {
+    initializeRequirementProductState()
+    if (relationSubscribers++ === 0) {
+      window.addEventListener("storage", reloadRequirementRelations)
+      // Re-read on subscription after an unmounted window may have missed events.
+      try {
+        if (getDefaultLocalStorage()?.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY) != null)
+          reloadRequirementRelations()
+      } catch (error) {
+        console.error("无法重新读取需求关系", error)
+      }
+    }
+    return () => {
+      if (--relationSubscribers === 0) window.removeEventListener("storage", reloadRequirementRelations)
+    }
+  }, [])
+  return relations
+}
+
 export function commitRequirementRelations(
   updater: (current: RequirementRelations) => RequirementRelations,
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">
-): void {
-  const targetStorage = storage ?? getDefaultLocalStorage()
-  if (!targetStorage) {
-    const current = useRequirementProductStore.getState().relations
+): Promise<void> {
+  const target = storage ?? getDefaultLocalStorage()
+  if (target && !isDefaultStorage(target)) {
+    const current = getRequirementRelations(target)
     const next = updater(current)
-    if (next !== current) useRequirementProductStore.setState({ relations: next })
-    return
-  }
-  if (!isDefaultStorage(targetStorage)) {
-    const current = getRequirementRelations(targetStorage)
-    const next = updater(current)
-    if (next !== current)
-      targetStorage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
-    return
+    if (next !== current) target.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
+    return Promise.resolve()
   }
   initializeRequirementProductState()
-  const current = useRequirementProductStore.getState().relations
-  const next = updater(current)
-  if (next === current) return
-  useRequirementProductStore.setState({ relations: next })
-  targetStorage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
+  const write = () => {
+    const raw = target?.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY)
+    const current = raw ? validRelations(parseObject(raw)) : target ? defaultRelations() : useRequirementProductStore.getState().relations
+    if (!current) throw new Error("需求关系存储格式无效")
+    const next = updater(current)
+    if (next !== current) {
+      target?.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
+      useRequirementProductStore.setState({ relations: next })
+    }
+  }
+  if (typeof navigator !== "undefined" && navigator.locks) return serializeRelationWrite(write)
+  write()
+  return Promise.resolve()
 }
 
 export function resetRequirementProductStoreForTests(): void {

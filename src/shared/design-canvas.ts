@@ -401,6 +401,7 @@ export type CanvasDomSource =
       type: "html-session"
       sessionId: string
       expectedArtifactRevision: number
+    expectedWorkspaceRevision?: number
       expectedTweakRevision?: number
       variationId: import("./design-package").DesignPreviewVariationId
       renderedPreview?: { html: string; width: number; height: number; hasLiveControlState?: boolean }
@@ -410,6 +411,9 @@ export interface CanvasDomImportRequest {
   source: CanvasDomSource
   split?: CanvasSplitOptions
   workspacePath?: string
+  workspaceParentPath?: string
+  targetSessionId?: string
+  expectedWorkspaceRevision?: number
 }
 export type CanvasDomImportStage =
   | { status: "choose-entry"; jobId: string; entries: string[]; defaultEntry: string }
@@ -458,7 +462,7 @@ export type CanvasImagePickerResult = { status: "cancelled" } | {
 export interface DesignCanvasApi<Session> {
   pickImageAssets(request: CanvasAttachment & { intent: "attach" | "insert" | "replace" }): Promise<CanvasImagePickerResult>
   placeImage(request: CanvasImagePlacement): Promise<CanvasBatchResult>
-  create(request: { workspacePath?: string; requestId: string; designSystemId?: string; preferredModelId?: string }): Promise<Session>
+  create(request: { workspacePath?: string; workspaceParentPath?: string; requestId: string; designSystemId?: string; preferredModelId?: string }): Promise<Session>
   attach(request: {
     sessionId: string
     bounds: CanvasBounds
@@ -478,6 +482,7 @@ export interface DesignCanvasApi<Session> {
   ): Promise<number>
   stageImport(request: {
     workspacePath?: string
+    workspaceParentPath?: string
     requestId: string
   }): Promise<CanvasImportStageSummary | null>
   commitImport(request: CanvasFigImportCommit): Promise<Session>
