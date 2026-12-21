@@ -13,11 +13,13 @@ import type { FileAttachment } from "../../shared/file-attachment"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { IpcMain } from "electron"
 import type { LocalBotHost } from "../bots/host"
+import { inputAttachmentHash } from "../bots/input-files"
 
 const groupWorkspace = join("/test-data", "bots", "workspaces", "group-g")
 const imWorkspace = join("/test-data", "bots", "workspaces", "mock-im-binding")
 
 const fixture = vi.hoisted(() => ({
+  imageBootGate: vi.fn<() => SharedArrayBuffer | undefined>(),
   sendImageGate: vi.fn<() => SharedArrayBuffer | undefined>(),
   dataRoot: vi.fn(() => "/test-data"),
   retainImageSelection: vi.fn(),
@@ -104,10 +106,18 @@ vi.mock("../chat-image-worker?nodeWorker", () => ({
     const load = 'require("module").createRequire(' + JSON.stringify(file) + ')'
     const gate = !options.workerData.includeData && fixture.sendImageGate()
     const waitForSend = gate
-      ? 'Atomics.wait(new Int32Array(require("node:worker_threads").workerData.gate), 0, 0, 10000);'
+      ? 'require("node:worker_threads").parentPort.once("message", () => Atomics.wait(new Int32Array(require("node:worker_threads").workerData.gate), 0, 0, 10000));'
       : ""
-    return new Worker(waitForSend + "(function(require) {" + code + "})(" + load + ")", {
-      ...options, workerData: { ...options.workerData, gate }, eval: true
+    const boot = fixture.imageBootGate()
+    const startup = boot ? `
+      const { parentPort, workerData } = require("node:worker_threads")
+      const flag = new Int32Array(workerData.boot)
+      parentPort.once("message", () => Atomics.store(flag, 2, 1))
+      Atomics.store(flag, 1, 1)
+      Atomics.wait(flag, 0, 0, 5000);
+    ` : ""
+    return new Worker(startup + waitForSend + "(function(require) {" + code + "})(" + load + ")", {
+      ...options, workerData: { ...options.workerData, gate, boot }, eval: true
     })
   }
 }))
@@ -225,8 +235,8 @@ it("reads one exact sent document in display order, preserving parser anchors bu
     const file = { filename, filePath: join(dir, filename), size: bytes.length, mimeType: "text/html" }
     await writeFile(file.filePath, bytes)
     const attachment = { ...file, embeddedImageCount: 1, embeddedImageSources: [0], content: "old excerpt",
-      botInputId: "hidden", sourceSeal: "secret" }
-    const receipt = { id: "second", file, attachment, blockHash: "private", cardPosition: 1 }
+      botInputId: "hidden", sourceSeal: "secret", truncated: true }
+    const receipt = { id: "second", file, attachment, blockHash: inputAttachmentHash(attachment), cardPosition: 1 }
     const files = [{ ...receipt, id: "first", cardPosition: 0 }, receipt]
     fixture.groupMessageImageInputs.mockReturnValue(files)
     fixture.desktopMessagePreviewInputs.mockReturnValue(files)
@@ -322,6 +332,32 @@ it("keeps full photo detail among 255 tiny document figures and learns the legac
     expect(fixture.stableRead).toHaveBeenCalledOnce()
     expect(fixture.parse).not.toHaveBeenCalled()
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it("waits for the image module to load before terminating an early cancellation", async () => {
+  const png = await pngBytes()
+  const boot = new Int32Array(new SharedArrayBuffer(12))
+  fixture.imageBootGate.mockReturnValueOnce(boot.buffer)
+  const controller = new AbortController()
+  const terminate = vi.spyOn(Worker.prototype, "terminate")
+  try {
+    const job = decodeChatImage("cancel.png", png.slice(0), undefined, controller.signal)
+    const cancelled = expect(job).rejects.toMatchObject({ name: "AbortError" })
+    await vi.waitFor(() => expect(Atomics.load(boot, 1)).toBe(1), { timeout: 3000 })
+    controller.abort()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(terminate).not.toHaveBeenCalled()
+    Atomics.store(boot, 0, 1)
+    Atomics.notify(boot, 0)
+    await cancelled
+    expect(terminate).toHaveBeenCalledOnce()
+    expect(Atomics.load(boot, 2)).toBe(0)
+    await expect(decodeChatImage("next.png", png)).resolves.toHaveProperty("normalizedBytes")
+  } finally {
+    Atomics.store(boot, 0, 1)
+    Atomics.notify(boot, 0)
+    terminate.mockRestore()
+  }
 })
 
 it("cancels queued and running decodes independently and gives the freed slot to the next image", async () => {

@@ -1,4 +1,5 @@
 import { attachmentVisualCount, hasAuthoredAttachmentText } from "../shared/attachment-delivery"
+import { automaticFigureCount } from "../shared/attachment-selection"
 import { MAX_ATTACHMENT_TOTAL_CHARS, type FileAttachment } from "../shared/file-attachment"
 
 /** Keep only complete figure anchors and authored text in a shorter, pre-seal excerpt. */
@@ -9,6 +10,8 @@ export function fitDocumentExcerpt<T extends FileAttachment>(file: T, maxLength:
   const offset = file.textSource?.firstAuthorOffset
   return {
     ...file, content: file.content.slice(0, end), truncated: true,
+    ...(phase === "preview" && file.selectionEntry && automaticFigureCount(file)
+      ? { draftImageOnly: true as const } : {}),
     figureAnchors: file.figureAnchors?.filter(anchor => anchor.end <= end),
     ...(phase === "delivery" && file.figureAnchors?.some(anchor => anchor.end > end) &&
         !file.visualNotice?.includes("部分图片没有对应") ? {
@@ -60,6 +63,10 @@ export function allocateAttachmentText(files: readonly FileAttachment[], budget:
     const file = textOnly ? textView(original) : original
     output[index] = file
     if (!file.content.length) continue
+    if (file.selection && file.selection.text !== "auto") {
+      left -= file.content.length
+      continue
+    }
     const first = textOnly && attachmentVisualCount(file) ? file.textSource?.firstAuthorOffset ?? 0 : 0
     pending.push({ file, index, first, used: 0, key: file.botInputId ?? file.attachmentId ?? file.filename })
   }

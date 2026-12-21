@@ -1,5 +1,6 @@
 import { AttachmentSendCancelled } from "./attachment-confirmation"
 import { attachmentVisualCount } from "../../../shared/attachment-delivery"
+import { botAttachmentSelections } from "../../../shared/attachment-selection"
 import { hasPendingComposerFileJobs } from "./composer-file-jobs"
 import { attachmentV2WriteEnabled, botPreviewFallbackError, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { botPreflightFiles, botSubmissionParts, clearBotEditorLayout } from "./bot-editor-layout"
@@ -247,17 +248,20 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
     if (visual || parts || draft.attachments.some(file => file.fileInfoOnly)) {
       try {
         const userText = draft.text.trim()
+        const selections = botAttachmentSelections(draft.attachments)
         const check = (allowTextOnly: boolean) => client.preflightAttachments({
           groupId: group.id, inputIds: botPreflightFiles(draft.attachments, parts).flatMap(f => f.botInputId ? [f.botInputId] : []),
-          userText, targetBotIds, mentions: sentMentions, allowTextOnly
+          userText, targetBotIds, mentions: sentMentions, allowTextOnly, ...selections
         })
         const outcome = await authorizeAttachmentDelivery(check, recipients =>
           useBotGroupDrafts.getState().drafts[key] === draft && confirm(recipients), async recipients => {
-            if ((visual || recipients.some(r => r.scope.textPlan?.partial)) &&
+            if ((visual || recipients.some(r => r.scope.textPlan?.partial ||
+                (entry === "bot-group" && r.scope.routeFingerprint))) &&
               useBotGroupDrafts.getState().drafts[key] === draft) await showPlan?.(recipients)
           })
         if (useBotGroupDrafts.getState().drafts[key] !== draft) return
-        attachmentSubmission = { userText, ...(parts ? { parts } : {}), recipients: outcome.recipients, ...(outcome.allowTextOnly ? { allowTextOnly: true } : {}) }
+        attachmentSubmission = { userText, ...(parts ? { parts } : {}), ...selections,
+          recipients: outcome.recipients, ...(outcome.allowTextOnly ? { allowTextOnly: true } : {}) }
       } catch (cause) {
         if (cause instanceof AttachmentSendCancelled) return
         useBotGroupDrafts.setState(state => state.drafts[key] !== draft ? state : {

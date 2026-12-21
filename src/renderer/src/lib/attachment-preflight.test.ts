@@ -7,6 +7,17 @@ import { summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../..
 const text: AttachmentDeliveryScope = { version: 1, mode: "text", capability: "text", modelId: "m", omittedImages: 20 }
 const recipient = [{ botId: "b", scope: text }]
 
+it("freezes the endpoint without altering legacy receipt shapes", async () => {
+  const original = { ...text, routeFingerprint: "a".repeat(64) }
+  const changed = { ...original, routeFingerprint: "b".repeat(64) }
+  expect(deliveryScope(original)).toStrictEqual(original)
+  expect(deliveryScope(text)).toStrictEqual(text)
+  expect(sameDeliveryScope(original, changed)).toBe(false)
+  expect(sameDeliveryScope(text, original)).toBe(false)
+  await expect(presentDraftDelivery([{ botId: "b", scope: original }],
+    [{ botId: "b", scope: changed }], vi.fn())).rejects.toThrow("账号配置已变化")
+})
+
 it("sends detached Bot text beside an ordinary image without carrying the Bot's original", async () => {
   const { validateOrdinaryAttachmentInputs } = await import("../../../shared/ordinary-attachment-delivery")
   const { compileAttachmentMessageV2 } = await import("../../../shared/attachment-message-v2")
@@ -40,6 +51,15 @@ it("sends detached Bot text beside an ordinary image without carrying the Bot's 
 })
 
 describe("renderer attachment delivery decisions", () => {
+  it("never copies host-only replay passages into a queued preflight receipt", () => {
+    const textPlan = { digest: "a".repeat(64), chars: 15, partial: true }
+    const result = deliveryScope({ ...text, textPlan: { ...textPlan, selections: [{
+      inputId: "input-" + crypto.randomUUID(),
+      selection: { entry: "bot-private", text: "tail", figures: [] },
+      passage: { text: "HOST_ONLY_TEXT", location: "第 9 行" }
+    }] } })
+    expect(result.textPlan).toEqual(textPlan)
+  })
   it("shows a single non-blocking partial text notice before preview settles", () => {
     const actual = [{ botId: "b", fileSummaries: [{ position: 1, filename: "a.txt",
       kind: "document" as const, mode: "text" as const, imageCount: 0, textCoverage: "partial" as const }], scope: { ...text, omittedImages: 0,

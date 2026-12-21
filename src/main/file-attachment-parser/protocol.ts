@@ -1,4 +1,7 @@
-import type { DraftDocumentSnapshot } from "../../shared/file-jobs"
+import type { DraftDocumentSnapshot, DraftExcerpt } from "../../shared/file-jobs"
+import { MAX_PASSAGE_CHARS } from "./excerpts"
+import { boundedSearchIndex } from "../draft-search"
+import { workbookBytes } from "../../shared/sheet-range"
 import { MAX_FIGURES } from "../paged-document"
 import type { ParsedDocument } from "../file-parser"
 import type { DocumentPreviewPage } from "../document-attachment-images"
@@ -9,9 +12,17 @@ import {
 
 /** Local reader safety ceiling, independent of the model context and delivery limits. */
 export const MAX_DRAFT_PREVIEW_CHARS = 1024 * 1024
-export type DraftPreviewText = Omit<DraftDocumentSnapshot, "pdf">
+export type DraftPreviewText = Omit<DraftDocumentSnapshot, "pdf"> & { excerpt?: DraftExcerpt }
 export type CaptureDraftPreview = (preview: DraftPreviewText, pdf?: ArrayBuffer) => void
 export function boundedDraftPreview(preview: DraftPreviewText) {
+  const excerpt = preview.excerpt
+  if (excerpt && (excerpt.parserVersion !== 1 || !/^[a-f0-9]{64}$/.test(excerpt.sha256) ||
+      (excerpt.unavailable?.length ?? 0) > 256 ||
+      (excerpt.search && !boundedSearchIndex(excerpt.search)) ||
+      (excerpt.workbook && !Number.isFinite(workbookBytes(excerpt.workbook))) ||
+      [excerpt.head, excerpt.tail].some(part => part && (
+        typeof part.text !== "string" || part.text.length > MAX_PASSAGE_CHARS ||
+        typeof part.location !== "string" || part.location.length > 128)))) return false
   return typeof preview.content === "string" && preview.content.length <= MAX_DRAFT_PREVIEW_CHARS &&
     (preview.figureAnchors?.length ?? 0) <= MAX_CHAT_IMAGE_REFERENCES &&
     (preview.visualNotice?.length ?? 0) <= 8192
@@ -54,15 +65,30 @@ export function legacyDocumentOptions(file?: FileAttachment): LegacyDocumentOpti
   return options
 }
 
+/** Reproduce the stored Bot import policy, independent of today's rollout switches.
+ * Early selection receipts already bind selectionEntry in their hash. Older fairText
+ * receipts alone do not imply the filtered workbook layout. */
+export function botDocumentOptions(file?: FileAttachment) {
+  if (file?.botDocumentVersion === undefined && file?.selectionEntry === undefined && !file?.selection)
+    return isParsedPagedDocument(file) ? { chatFile: true as const } : legacyDocumentOptions(file)
+  if ((file?.botDocumentVersion !== undefined && file.botDocumentVersion !== 1) ||
+      !file?.fairText || !["bot-private", "bot-group", "bot-new"].includes(file.selectionEntry ?? ""))
+    throw new Error("无法核实文档解析版本，请重新选择")
+  return { chatFile: true, fairText: true, localExcerpt: true } as const
+}
+
 /** Called only after validating the stored Bot snapshot's digest. */
 export function botFigureRead(file: FileAttachment | undefined, count: number) {
-  if (!isParsedPagedDocument(file)) return { options: legacyDocumentOptions(file) }
+  const options = botDocumentOptions(file)
+  const paged = isParsedPagedDocument(file)
+  if (!paged && !("localExcerpt" in options)) return { options }
   const sources = file?.embeddedImageSources
   if (!sources || sources.length !== count || sources.some((index, i) =>
-    !Number.isSafeInteger(index) || index < 0 || index >= MAX_FIGURES || (i > 0 && sources[i - 1] >= index)))
+    !Number.isSafeInteger(index) || index < 0 || (paged && index >= MAX_FIGURES) ||
+    (i > 0 && sources[i - 1] >= index)))
     throw new Error("文档图片清单与原件不一致")
   return {
-    options: { chatFile: true as const },
+    options,
     page: { indices: sources.map((_, i) => i), count, sources }
   }
 }
@@ -73,6 +99,7 @@ export type FileAttachmentParserSource = LegacyDocumentOptions & {
   bytes: ArrayBuffer
   chatFile?: true
   fairText?: true
+  localExcerpt?: true
   allowHtmlSource?: true
 }
 

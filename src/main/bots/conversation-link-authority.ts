@@ -144,7 +144,13 @@ export function assertWorkConversationEntry(
   context?: AgentRunExecutionContext
 ): void {
   const work = lookup?.(threadId)
-  if (!work && metadata.botLocalConversation !== true) return
+  if (!work && metadata.botLocalConversation !== true) {
+    // Desktop resume/interrupt have no host task context to authenticate
+    // the original recipient, input scope and dispatch status.
+    if (!context && metadata.botHostId === "local")
+      throw new BotError("CONFLICT", "请从 Bot 原任务继续。")
+    return
+  }
   if (!work || !row || (work.conversation && work.conversation.state !== "bound"))
     throw new BotError("CONFLICT", "任务会话正在关联或解除，请返回任务入口核对后继续。")
   if (work.conversation) verifyWorkConversationThread(work, row, metadata)

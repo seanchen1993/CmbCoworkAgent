@@ -409,6 +409,7 @@ function port(
         getGroupReference: fixture.groupReference,
         workToolSource: fixture.workToolSource,
         verifyInputFilesForRun: async () => {},
+        validateFrozenAttachmentAccess: () => [],
         recordPreparedInput: fixture.preparedInput,
         acceptedHistoricalWorkDelivery: fixture.historicalWorkDelivery,
         acceptedBrowserInputPath: fixture.browserInputPath,
@@ -575,10 +576,18 @@ beforeEach(() => {
   )
 })
 describe("Bot Runtime integration", () => {
-  it("activates only the host-resolved work skill in the worker's own runtime", async () => {
+  it.each([false, true])("activates only the host-resolved work skill in the worker's own runtime (selected %s)", async selected => {
     const skill = { name: "review", path: "/synthetic/skills/review/SKILL.md" }
-    fixture.workInputContext.mockReturnValueOnce({ messages: [], totalMessages: 1, explicitSkill: skill } as any)
+    const source = { messages: [{ index: 0, id: "old", role: "user", text: "OLD_WORK_INPUT",
+      offset: 0, length: 14 }], totalMessages: 1, explicitSkill: skill }
+    fixture.workInputContext.mockReturnValueOnce(source)
     const worker: BotTask = { ...task, workId: "work", origin: { kind: "work", sourceTaskId: "main",
+      attachmentDelivery: selected ? {
+        version: 1, mode: "text", capability: "text", modelId: "fixture", omittedImages: 0,
+        textPlan: { chars: 4, partial: true, digest: "a".repeat(64), selections: [{
+          inputId: "file", selection: { entry: "bot-private", text: "tail", figures: [] }
+        }] }
+      } : undefined,
       sourceContext: { version: 1, references: [] } } }
     await port().acquire({ ...bot, allowedSkillNames: ["review"] }, worker)!
       .execute(new AbortController().signal, vi.fn())
@@ -586,6 +595,8 @@ describe("Bot Runtime integration", () => {
     expect(context.trustedExplicitSkill).toEqual(skill)
     expect(context.allowTrustedTransportSkillMarker).toBe(false)
     expect(context.remotePolicy?.allowedSkillNames).toEqual(["review"])
+    const prompt = (context.extraSystemPrompt ?? "") + (context.botTurnContext?.text ?? "")
+    expect(prompt.includes("OLD_WORK_INPUT")).toBe(!selected)
   })
 
   it.each([undefined, null, [], ["review", "template-skill"]])(
@@ -4674,6 +4685,27 @@ describe("Bot Runtime integration", () => {
       expect(fixture.summary).not.toHaveBeenCalled()
     }
   )
+  it("excludes stopped task previews, commands and memories from a narrowed Bot turn", async () => {
+    fixture.stoppedTasks.mockReturnValue([
+      { taskId: "old", state: "cancelled", source: "user", messagePreview: "PRIVATE_PREVIOUS" },
+      { commandId: "old-cmd", state: "cancelled", source: "background_command",
+        sourceTaskId: "old", commandPreview: "PRIVATE_COMMAND" }
+    ])
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify(metadata()) })
+    await port().acquire(bot, { ...task, origin: { kind: "user", attachmentDelivery: {
+      version: 1, mode: "text", capability: "text", modelId: "fixture", omittedImages: 0,
+      textPlan: { chars: 4, partial: true, digest: "a".repeat(64), selections: [{
+        inputId: "file", selection: { entry: "bot-private", text: "tail", figures: [] }
+      }] }
+    } } })!.execute(new AbortController().signal, vi.fn())
+    const run = fixture.start.mock.calls[0][2]
+    expect(run.botSelectedInput).toBe(true)
+    expect(fixture.stoppedTasks).not.toHaveBeenCalled()
+    expect(fixture.memorySnapshot).not.toHaveBeenCalled()
+    expect((run.extraSystemPrompt ?? "") + (run.botTurnContext?.text ?? ""))
+      .not.toMatch(/PRIVATE_PREVIOUS|PRIVATE_COMMAND|Recent links:/)
+  })
+
   it.each<[BotTask["origin"], string]>([
     [{ kind: "introduction" }, "first conversation after the user created you"],
     [{ kind: "user" }, "Event: user_request"],

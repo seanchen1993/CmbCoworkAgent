@@ -185,6 +185,7 @@ export interface BotAttachmentRecipient {
 }
 
 export interface BotAttachmentSubmission {
+  selections?: import("../attachment-selection").BotAttachmentSelections
   parts?: import("../attachment-message-v2").AttachmentPartV2[]
   excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
   userText: string
@@ -193,6 +194,7 @@ export interface BotAttachmentSubmission {
 }
 
 export interface BotAttachmentPreflight {
+  selections?: import("../attachment-selection").BotAttachmentSelections
   displayOnly?: boolean
   excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
   botId?: string
@@ -239,6 +241,7 @@ export type BotTaskOrigin =
   | { kind: "introduction" }
   | {
       kind: "work"
+      attachmentLayoutVersion?: 2
       attachmentDisplayAdmitted?: true
       attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
       sourceTaskId: string
@@ -337,7 +340,7 @@ export type BotTaskOrigin =
 export function usesBotAttachmentLayout(origin: BotTaskOrigin | undefined): boolean {
   if (origin?.kind === "user") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentSubmission?.parts)
   if (origin?.kind === "group") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentParts)
-  return origin?.kind === "work" && Boolean(origin.attachmentParts)
+  return origin?.kind === "work" && (origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentParts))
 }
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {

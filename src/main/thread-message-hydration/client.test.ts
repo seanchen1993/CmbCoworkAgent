@@ -259,6 +259,70 @@ afterEach(async () => {
 })
 
 describe("thread message hydration worker", () => {
+  // Run these separately from the unit suite. Each sample uses real WAL and worker IPC.
+  it.runIf(process.env.CMB_ATTACHMENT_HISTORY_STRESS === "1").each([
+    [128, 1], [128, 4], [500, 1], [500, 4]
+  ])("profiles attachment history with %i rows and %i documents", async (rows, files) => {
+    const { path, database } = createDatabase()
+    database.exec("ALTER TABLE thread_messages ADD COLUMN desktop_attachment_preview TEXT")
+    const snapshot = JSON.stringify({
+      binding: "b".repeat(64), visual: false,
+      documents: Array.from({ length: files }, (_, i) => ({
+        file: { name: i + ".txt", size: 96000, content: "PRIVATE".padEnd(96000, "x") }
+      }))
+    })
+    const insert = database.prepare(`INSERT INTO thread_messages
+      (thread_id, message_id, role, content_json, created_at, ordinal, desktop_attachment_preview)
+      VALUES ('history', ?, 'user', '"question"', ?, ?, ?)`)
+    database.exec("BEGIN")
+    for (let i = 0; i < rows; ++i) insert.run("m-" + i, i + 1, i, snapshot)
+    database.prepare("INSERT INTO thread_message_buckets VALUES ('history', ?, ?, 0)").run(rows, rows)
+    database.exec("COMMIT")
+    database.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    const cold: number[] = []
+    const warm: number[] = []
+    let wireBytes = 0
+    const startRss = process.memoryUsage.rss()
+    let peak = startRss
+    const sample = () => { peak = Math.max(peak, process.memoryUsage.rss()) }
+    const timer = setInterval(sample, 5)
+    try {
+      for (let cycle = 0; cycle < 5; cycle++) {
+        const client = createWorkerClient(path)
+        try {
+          for (let i = 0; i <= 4; i++) {
+            const start = performance.now()
+            const page = await client.readPage("history", { limit: rows })
+            const elapsed = performance.now() - start
+            sample()
+            expect(page.messages).toHaveLength(rows)
+            const json = JSON.stringify(page)
+            expect(json.includes("PRIVATE")).toBe(false)
+            wireBytes = Buffer.byteLength(json)
+            expect(wireBytes).toBeLessThan(rows * 1024)
+            if (i === 0) cold.push(elapsed)
+            else warm.push(elapsed)
+          }
+          const target = await client.readPage("history", { targetMessageId: "m-2", limit: 5 })
+          expect(target.messages.some(item => item.id === "m-2")).toBe(true)
+        } finally {
+          await client.close()
+          clients.splice(clients.indexOf(client), 1)
+        }
+      }
+    } finally {
+      clearInterval(timer)
+    }
+    const summarize = (values: number[]) => {
+      values.sort((a, b) => a - b)
+      return [0.5, 0.95, 1].map(p => +values[Math.ceil(values.length * p) - 1].toFixed(2))
+    }
+    console.log("ATTACHMENT_HISTORY", JSON.stringify({
+      rows, files, cold: summarize(cold), warm: summarize(warm), jsonBytes: wireBytes,
+      peakDeltaMiB: +((peak - startRss) / 1048576).toFixed(2)
+    }))
+  }, 120000)
+
   it("reads WAL commits and the requested database after shrinking its idle cache", async () => {
     const { path, database } = createDatabase()
     const other = createDatabase()

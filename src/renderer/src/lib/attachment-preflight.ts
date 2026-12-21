@@ -17,6 +17,8 @@ export function deliveryReceiptLabel(status?: AttachmentReceiptStatus) {
 /** A detached work draft owns its extracted text, never the Bot's file capability. */
 export function ordinarySubmissionFile(file: FileAttachment): FileAttachment {
   if (!file.botInputId) return file
+  if (file.selection)
+    throw new Error("当前聊天无法核实 Bot 附件的发送范围。请移除后重新添加。")
   if (file.fileInfoOnly) return { ...file, filePath: "", botInputId: undefined }
   if (attachmentVisualCount(file))
     throw new Error("草稿里有 Bot 会话的图片。请移除这些附件，在当前聊天中重新添加后再发送。")
@@ -63,6 +65,8 @@ export function describeRecipientDelivery(recipient: BotAttachmentRecipient, nam
     const label = `附件 ${file.position} · ${file.filename}`
     if (file.mode === "info") {
       lines.push(`${label} — 只发送文件名和大小，模型看不到内容`)
+    } else if (file.selectionLocation) {
+      lines.push(`${label} — ${file.selectionLocation}`)
     } else if (file.mode === "omitted" && file.textCoverage === "none") {
       lines.push(`${label} — 不发送正文，省略 ${file.imageCount} 张图`)
     } else if (file.mode === "omitted") {
@@ -95,12 +99,16 @@ export function attachmentUserText(raw: string, cleaned: string, tokens: readonl
 }
 
 export function deliveryScope(scope: AttachmentDeliveryScope): AttachmentDeliveryScope {
-  const { version, mode, modelId, capability, omittedImages, textPlan } = scope
-  return { version, mode, modelId, capability, omittedImages, ...(textPlan ? { textPlan } : {}) }
+  const { version, mode, modelId, capability, omittedImages, textPlan, routeFingerprint } = scope
+  return { version, mode, modelId, capability, omittedImages,
+    ...(routeFingerprint ? { routeFingerprint } : {}), ...(textPlan ? {
+    textPlan: { digest: textPlan.digest, chars: textPlan.chars, partial: textPlan.partial }
+  } : {}) }
 }
 
 export function sameDeliveryScope(left: AttachmentDeliveryScope | undefined, right: AttachmentDeliveryScope) {
   return left?.version === right.version && left.modelId === right.modelId && left.mode === right.mode &&
+    left.routeFingerprint === right.routeFingerprint &&
     left.capability === right.capability && left.omittedImages === right.omittedImages &&
     left.textPlan?.digest === right.textPlan?.digest && left.textPlan?.chars === right.textPlan?.chars &&
     left.textPlan?.partial === right.textPlan?.partial
@@ -116,9 +124,21 @@ export function sameRecipientDelivery(prior: readonly BotAttachmentRecipient[], 
   })
 }
 
+/** A confirmation that displays the same model name cannot authorize a different account or URL. */
+export function assertStableAttachmentRoute(prior: readonly BotAttachmentRecipient[] | undefined,
+  actual: readonly BotAttachmentRecipient[]) {
+  for (const { botId, scope } of actual) {
+    const saved = prior?.find(item => item.botId === botId)?.scope
+    if (saved?.routeFingerprint && saved.modelId === scope.modelId &&
+        saved.routeFingerprint !== scope.routeFingerprint)
+      throw new Error("模型的接收地址或账号配置已变化，请重新核对附件后发送。")
+  }
+}
+
 /** A changed scope can be reviewed in the submit gesture, including before a refreshed notice paints. */
 export async function reviewAttachmentChange(prior: readonly BotAttachmentRecipient[] | undefined,
   actual: BotAttachmentRecipient[], name?: (id: string) => string, compareFiles = true) {
+  assertStableAttachmentRoute(prior, actual)
   if (prior ? sameRecipientDelivery(prior, actual, compareFiles) :
     actual.every(item => item.scope.mode === "images" && !item.scope.textPlan?.partial)) return
   const accepted = await askAboutAttachments({
@@ -139,6 +159,7 @@ export async function presentDraftDelivery(prior: readonly BotAttachmentRecipien
   if (actual.some(item => item.scope.mode === "images" || item.scope.omittedImages)) {
     return reviewAttachmentChange(prior, actual, name)
   }
+  assertStableAttachmentRoute(prior, actual)
   const partial = actual.filter(item => item.scope.textPlan?.partial)
   if (partial.length && !(prior && sameRecipientDelivery(prior, actual, false)))
     warn(partial.flatMap(item => describeRecipientDelivery(item, name)).join("\n"))

@@ -355,6 +355,9 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
   const saved = previous.draft?.draft ?? cold?.draft
   if (current.empty && !saved) return
   const draft = current.empty && saved ? { ...saved, attachments: saved.attachments as FileAttachment[] } : current.draft
+  if (draft.attachments.some(file => file.selection && !file.botInputId &&
+      (file.selection.text !== "auto" || file.selection.figures.length || file.embeddedImageCount)))
+    throw new Error("此草稿的附件发送范围无法转交给 Bot。请先发送或移除附件，再关联 Bot。")
   if (draft.attachments.some(file => attachmentImages(file).length))
     throw new Error("普通聊天草稿包含图片，请先发送或移除，再关联 Bot。")
   if (draft.inline) botLayoutFromInline(draft.inline, draft.attachments)
@@ -378,6 +381,9 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
         delete excerpt.draftTextToken
         delete excerpt.fairText
         delete excerpt.sourceSeal
+        delete excerpt.selectionEntry
+        delete excerpt.selection
+        delete excerpt.selectionLocation
         if (!file.embeddedImageCount) return excerpt
         return { ...excerpt, embeddedImageCount: undefined,
           visualNotice: "草稿只转入了文档文字，请在 Bot 会话中重新上传原件以读取图片。" }

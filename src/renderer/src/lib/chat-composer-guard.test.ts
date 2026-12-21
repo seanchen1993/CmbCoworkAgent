@@ -1,14 +1,16 @@
-import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
+import { attachmentV2WriteEnabled, fairTextEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { releaseDraftText } from "./draft-text"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import React from "react"
+import { COORDINATOR_SELECTION_ERROR, hasNarrowedAttachmentSelection } from "../../../shared/attachment-selection"
 import { chatUploadLabel, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../shared/file-attachment"
 import { renderToStaticMarkup } from "react-dom/server"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { canDismissImageReview, canReplayLegacyImageModel, runFrozenImageOutbox, imageDeliveryAction, isActiveImageReceipt } from "./image-outbox"
 import { referencedDesignSnapshots } from "./design-attachment-handoff"
+import { requireAttachmentRouteFingerprint, validateOrdinaryAttachmentInputs } from "../../../shared/ordinary-attachment-delivery"
 import { createElectronStream } from "./electron-stream"
 import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
 import { InlineComposerSession } from "./inline-composer-session"
@@ -22,8 +24,17 @@ import {
 import { createCompactToolProjector, type CompactTurnOutcome } from "./compact-tool-projection"
 import { findLegacyApprovalUserMessageId } from "./tool-call-display-state"
 import { getWorkerToolUiKey } from "./worker-tool-result-key"
-import type { Message, ToolCallState } from "../types"
-import { canClaimQueuedMessage, getQueuedBotMessageInput, nextOrdinaryQueuedMessage } from "./queued-message-content"
+import type { Message, QueuedMessage, ToolCallState } from "../types"
+import { botReplyDisplayText } from "../../../shared/bots/message-reply"
+import {
+  canClaimQueuedMessage,
+  getQueuedBotMessageInput,
+  getQueuedDisplayContent,
+  getQueuedModelContent,
+  hasQueuedSelectionReferences,
+  nextOrdinaryQueuedMessage,
+  SELECTION_REFERENCE_ERROR
+} from "./queued-message-content"
 import { releaseSubmitInFlightLock, tryAcquireSubmitInFlightLock } from "./submit-in-flight-lock"
 import { appendBtwReferences, readBtwReferences } from "../../../shared/btw-references"
 import { BUILTIN_BROWSER_COMMAND } from "../features/builtin-browser/builtin-browser"
@@ -359,13 +370,25 @@ it.each([
   ["accepted", "old-A", "failed", "committed-guide", false, false],
   ["accepted", "old-A", "hook-halt", "committed-guide", false, false],
   ["accepted", "old-A", "hook-halt", "committed-guide", true, false],
-  ["missing", "old-A", "succeeded", undefined, true, true]
-] as const)("reconciles image receipt %s with frozen model %s and outcome %s (guide %s, starts compact %s, stale design %s)", async (initialStatus, modelId, terminal, guideId, startsCompact, staleDesign) => {
+  ["missing", "old-A", "succeeded", undefined, true, true],
+  ["accepted", "old-A", "succeeded", undefined, true, false, true],
+  ["missing", "old-A", "succeeded", undefined, true, false, true]
+] as const)("reconciles image receipt %s with frozen model %s and outcome %s (guide %s, starts compact %s, stale design %s, selected %s)", async (initialStatus, modelId, terminal, guideId, startsCompact, staleDesign, selected?: boolean) => {
   const terminalStatus = terminal === "hook-halt" ? "failed" : terminal
   const now = new Date()
-  const frozen = { modelId: "old-A", mode: "workflow", message: "original prepared message" }
+  const attachmentDelivery = selected ? { version: 1, mode: "images", capability: "vision",
+    modelId: "old-A", omittedImages: 0, routeFingerprint: "a".repeat(64) } : undefined
+  const frozen = { modelId: "old-A", mode: "workflow", message: "original prepared message", attachmentDelivery }
   const text = staleDesign ? "请基于设计快照 da802b90-28e1-4450-9f97-79451405f563 继续" : "original"
   const queued = { id: "queue-1", created_at: now, updated_at: now, text, modelId: "old-A",
+    ...(selected ? { attachmentInputs: { userText: text, allowTextOnly: false,
+      partsV2: [{ type: "text", text }, { type: "attachment", attachmentId: "report" }],
+      files: [{ attachmentId: "report", filename: "report.docx", content: "",
+        filePath: "", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        size: 500, truncated: true, fairText: true, textSource: { firstAuthorOffset: null },
+        embeddedImageCount: 1, embeddedImages: [{ id: "image", filename: "x.png", width: 10, height: 10 }],
+        selectionEntry: "ordinary", selectionLocation: "不含正文 · 图 1", sourceSeal: "a".repeat(64),
+        selection: { entry: "ordinary", text: "none", figures: [1] } }] } } : {}),
     botReplyTo: { role: "user" }, chatImages: [{ id: "image", filename: "x.png", slot: 0 }],
     imageDelivery: { workspacePath: "/work", incarnation: "inc", source: "", frozen } }
   let status: string = initialStatus
@@ -412,8 +435,9 @@ it.each([
     }, canClaimQueuedMessage,
     threadDraftIncarnation: () => ({}), threadIncarnationKey: () => "inc", isSameGitWorkspacePath: (a: string, b: string) => a === b,
     imageDeliveryAction, runFrozenImageOutbox, canReplayLegacyImageModel,
+    hasNarrowedAttachmentSelection, hasQueuedSelectionReferences, SELECTION_REFERENCE_ERROR,
     LEGACY_FROZEN_MODEL_ERROR: "legacy frozen model unavailable",
-    deleteQueuedMessage: deleted, setActiveTurnStartTime: vi.fn(),
+    deleteQueuedMessage: deleted, setActiveTurnStartTime: vi.fn(), syncDurableTranscript: vi.fn(),
     imageSendPhases: new Map(), editingImageIds: new Set(), setQueuePumpTick: vi.fn(),
     isActiveImageReceipt, setObservedImageReceipt: vi.fn(), setImageQueueError: vi.fn(), markImageReview: vi.fn(),
     clearFinishedWorkflowRun: vi.fn(), setError: vi.fn(), recordCompactTurnOutcome,
@@ -440,6 +464,13 @@ it.each([
     return
   }
   await submit(queued)
+  if (initialStatus === "missing" && selected) {
+    expect(bindings.setError).toHaveBeenCalledWith(SELECTION_REFERENCE_ERROR)
+    expect(send).not.toHaveBeenCalled()
+    expect(deleted).not.toHaveBeenCalled()
+    expect(current).toBe(queued)
+    return
+  }
   if (initialStatus === "missing" && !modelId) {
     expect(bindings.setImageQueueError).toHaveBeenCalledWith(queued.id, bindings.LEGACY_FROZEN_MODEL_ERROR)
     expect(send).not.toHaveBeenCalled()
@@ -451,7 +482,8 @@ it.each([
     expect(send).toHaveBeenCalledOnce()
     expect(send).toHaveBeenCalledWith({ messages: [{ type: "human", content: frozen.message }] },
       expect.objectContaining({ config: { configurable: { thread_id: "thread", hook_turn_id: queued.id,
-        model_id: modelId, agent_mode: "workflow", legacy_frozen_image_replay: true,
+        model_id: modelId, agent_mode: "workflow", legacy_frozen_image_replay: selected ? undefined : true,
+        attachment_delivery: attachmentDelivery, attachment_inputs: queued.attachmentInputs,
         chat_images: queued.chatImages } } }))
   } else expect(send).not.toHaveBeenCalled()
   if (terminalStatus === "unknown") {
@@ -469,6 +501,7 @@ it.each([
   } else expect(recordCompactTurnOutcome).not.toHaveBeenCalled()
   expect(bindings.revalidateOrdinaryBotReply).not.toHaveBeenCalled()
   expect(bindings.loadResolvedAgentMode).not.toHaveBeenCalled()
+  expect(bindings.syncDurableTranscript).toHaveBeenCalledTimes(selected ? 1 : 0)
   expect(deleted).toHaveBeenCalledWith(queued.id)
 })
 
@@ -528,7 +561,7 @@ it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
   const queued = { id: "long", text: "summary", modelId: "removed", attachmentInputs: inputs }
   const preflight = vi.fn().mockRejectedValue(new Error("当前模型的上下文不足"))
   const bindings = {
-    referencedDesignSnapshots,
+    referencedDesignSnapshots, hasNarrowedAttachmentSelection,
     threadId: "thread", workspacePath: "/work", managedTurn: null, managedTurnRef: { current: null },
     isBtwSubmissionBlocked: () => false, stream: { submit: vi.fn() }, currentModel: "small",
     models: [{ id: "small", available: true }], getQueuedMessage: () => queued,
@@ -547,6 +580,106 @@ it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
   expect(bindings.setError).toHaveBeenCalledWith("当前模型的上下文不足")
   expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
   expect(bindings.stream.submit).not.toHaveBeenCalled()
+})
+
+describe("ordinary selected text routing", () => {
+  const original = "a".repeat(64)
+  it.each([
+    [original, original, true],
+    [original, original, false, true],
+    [original, original, true, false, "assistant"],
+    [original, original, true, false, "user"],
+    [original, original, true, false, "side"],
+    [original, "b".repeat(64), false],
+    [original, undefined, false],
+    [undefined, original, false],
+    ["malformed", "malformed", false]
+  ] as const)("checks the frozen endpoint before claiming a queued selection (%s -> %s, send=%s, coordinator=%s, reference=%s)", async (
+    saved, current, send, coordinator?: boolean, reference?: "assistant" | "user" | "side"
+  ) => {
+    const file = { filename: "report.txt", content: "excerpt", attachmentId: "source",
+      mimeType: "text/plain", filePath: "", size: 7, truncated: false,
+      selection: { entry: "ordinary" as const, text: "tail" as const, figures: [] } }
+    const inputs: QueuedMessage["attachmentInputs"] = {
+      files: [file], userText: "summary", allowTextOnly: false, routeFingerprint: saved,
+      partsV2: [{ type: "text", text: "summary" }, { type: "attachment", attachmentId: "source" }] }
+    const side = [{ text: "previous answer" }]
+    let queued: QueuedMessage = {
+      id: "excerpt", modelId: "same", attachmentInputs: inputs, created_at: new Date(), updated_at: new Date(),
+      text: reference === "side" ? appendBtwReferences("summary", side) : "summary",
+      ...(reference === "side" ? { attachmentSideReferences: side } : reference
+        ? { botReplyTo: { role: reference, id: "old", ordinal: 1, text: "previous answer" } } : {})
+    }
+    const preflight = vi.fn().mockResolvedValue({ modelId: "same", routeFingerprint: current })
+    const bindings = {
+      referencedDesignSnapshots, requireAttachmentRouteFingerprint, canClaimQueuedMessage,
+      COORDINATOR_SELECTION_ERROR, hasNarrowedAttachmentSelection,
+      hasQueuedSelectionReferences, SELECTION_REFERENCE_ERROR,
+      persistedAgentModeRef: { current: coordinator ? "coordinator" : "normal" },
+      threadId: "thread", workspacePath: "/work", managedTurn: null, managedTurnRef: { current: null },
+      isBtwSubmissionBlocked: () => false, stream: { submit: vi.fn() }, currentModel: "same",
+      models: [{ id: "same", available: true }], getQueuedMessage: () => queued,
+      updateQueuedMessage: (_id: string, patch: Partial<QueuedMessage>, onPersist: (error: null) => void) => {
+        queued = { ...queued, ...patch }
+        onPersist(null)
+      },
+      getQueuedModelContent, deleteQueuedMessage: vi.fn(), setError: vi.fn(),
+      window: { api: { file: { preflightAttachmentDelivery: preflight } } },
+      threadContext: { getThreadState: () => ({}) }, chatViewMountedRef: { current: true },
+      currentThreadIdRef: { current: "thread" }, readOnlyRef: { current: false },
+      latestModelSelection: { current: "same" }, getQueuedDisplayContent,
+      guardCoordinatorPlainText: (text: string) => text, agentModeSaveRef: { current: null },
+      disableCoordinatorModeOption: !coordinator, disableWorkflowModeOption: true, agentMode: "normal",
+      agentModeHydratedRef: { current: true }, threadMessages: [{}], appendVisibleUserMessageWithTime: vi.fn(),
+      setActiveTurnStartTime: vi.fn(), clearFinishedWorkflowRun: vi.fn(), projectedCompactTurnOutcomes: null,
+      compactEnabled: false, sideComposer: false
+    }
+    const script = ts.transpileModule(`
+      const remove = ${findCallback("removeQueuedSelectionReferences")};
+      const coordinatorBlocksSelection = ${findCallback("coordinatorBlocksSelection")};
+      const submit = ${findCallback("submitQueuedMessage")};`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const { submit, remove } = new Function(...Object.keys(bindings), script + "\nreturn { submit, remove }")(...Object.values(bindings))
+    if (reference) {
+      await submit(queued)
+      expect(bindings.setError).toHaveBeenCalledExactlyOnceWith(SELECTION_REFERENCE_ERROR)
+      expect(preflight).not.toHaveBeenCalled()
+      expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
+      expect(bindings.stream.submit).not.toHaveBeenCalled()
+      await remove(queued)
+      expect(queued.text).toBe("summary")
+      bindings.setError.mockClear()
+    }
+    await submit(queued)
+    if (coordinator) {
+      expect(bindings.setError).toHaveBeenCalledWith(expect.stringContaining("消息已保留在队列中"))
+      expect(preflight).not.toHaveBeenCalled()
+      expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
+      expect(bindings.stream.submit).not.toHaveBeenCalled()
+      return
+    }
+    expect(preflight).toHaveBeenCalledWith(expect.objectContaining({ ...inputs, modelId: "same" }))
+    if (send) {
+      expect(bindings.setError).not.toHaveBeenCalled()
+      expect(bindings.stream.submit.mock.calls[0][1].config.configurable.attachment_inputs).toEqual(inputs)
+      expect(bindings.stream.submit.mock.calls[0][0].messages[0].content).toBe("summary\n\nreport.txt\nexcerpt")
+    } else {
+      expect(bindings.setError).toHaveBeenCalledWith(expect.stringContaining("接收端"))
+      expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
+      expect(bindings.stream.submit).not.toHaveBeenCalled()
+    }
+  })
+
+  it("accepts missing legacy routes but rejects invalid fingerprints at the shared input boundary", () => {
+    const inputs = { userText: "", allowTextOnly: false, files: [{
+      filename: "a.txt", filePath: "/work/a.txt", content: "x", mimeType: "text/plain", size: 1, truncated: false
+    }] }
+    expect(() => validateOrdinaryAttachmentInputs(inputs)).not.toThrow()
+    expect(() => validateOrdinaryAttachmentInputs({ ...inputs, routeFingerprint: original })).not.toThrow()
+    for (const bad of ["", "f".repeat(63), "x".repeat(64), "a".repeat(65)])
+      expect(() => validateOrdinaryAttachmentInputs({ ...inputs, routeFingerprint: bad })).toThrow(/接收端/)
+  })
 })
 
 function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string, unknown> = {}) {
@@ -598,7 +731,8 @@ describe("queued auxiliary edits", () => {
       const photo = { type: "attachment", attachmentId: "photo" }
       const right = { type: "text", text: "right  " }
       const edit = bindQueuedEdit(display, false, { attachmentInputs: {
-        files: [{ attachmentId: "photo" }], partsV2: [left, photo, right], userText: "  leftright  "
+        files: [{ attachmentId: "photo" }], partsV2: [left, photo, right], userText: "  leftright  ",
+        routeFingerprint: "f".repeat(64)
       } })
       expect(edit.open()).toBe("  leftright  ")
       edit.setText("  leftright  !")
@@ -606,6 +740,7 @@ describe("queued auxiliary edits", () => {
       const updated = edit.updateQueuedMessage.mock.calls[0][1]
       expect(updated.attachmentInputs.partsV2).toEqual([left, photo, { type: "text", text: "right  !" }])
       expect(updated.attachmentInputs.userText).toBe("  leftright  !")
+      expect(updated.attachmentInputs.routeFingerprint).toBe("f".repeat(64))
     }
   )
   it("keeps an ordered Bot draft between repeated characters on a suffix edit", async () => {
@@ -733,11 +868,13 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
   const bindings: Record<string, unknown> = {
     React,
     chatUploadLabel,
+    fairTextEnabled,
     THREAD_ATTACHMENT_SURFACES,
     MAX_ATTACHMENT_PICKER_FILES,
     MAX_ATTACHMENT_TOTAL_CHARS,
     IconPopoverButton,
     Plus: () => null,
+    Reply: () => null, X: () => null, botReplyDisplayText, cancelBotReply: vi.fn(),
     useHarnessNotifications: () => [],
     threadId: "thread",
     surface: "default",
@@ -771,6 +908,7 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
   }
   const initializers = new Map<string, ts.Expression>()
   const controls: ts.JsxSelfClosingElement[] = []
+  let reply: ts.JsxExpression | undefined
   const component = source.statements.find((statement): statement is ts.FunctionDeclaration =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === "ChatContainer")
   if (!component?.body) throw new Error("ChatContainer function was not found")
@@ -783,6 +921,8 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     }
   }
   function visit(node: ts.Node): void {
+    if (ts.isJsxExpression(node) && node.expression && ts.isBinaryExpression(node.expression) &&
+        node.getText(source).includes('className="bot-group-reply-draft"')) reply = node
     if (ts.isJsxSelfClosingElement(node)) {
       const text = node.getText(source)
       if (
@@ -796,7 +936,7 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     ts.forEachChild(node, visit)
   }
   visit(source)
-  if (controls.length !== 2) throw new Error("Composer input/attachment control was not found")
+  if (controls.length !== 2 || !reply) throw new Error("Composer input/attachment/reply control was not found")
   const declarations: string[] = []
   const included = new Set<string>(Object.keys(bindings))
   function dependencies(node: ts.Node): void {
@@ -829,7 +969,7 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     }
   }
   const code = ts.transpileModule(
-    `${declarations.join("\n")} return <>${controls.map((node) => node.getText(source)).join("\n")}</>;`,
+    `${declarations.join("\n")} return <>${reply.getText(source)}${controls.map((node) => node.getText(source)).join("\n")}</>;`,
     {
       compilerOptions: {
         target: ts.ScriptTarget.ES2022,
@@ -891,6 +1031,8 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     enabledSkillsForSlash: [],
     inline: new InlineComposerSession(),
     THREAD_ATTACHMENT_SURFACES, attachmentV2WriteEnabled, legacyLiteralAttachmentError,
+    hasNarrowedAttachmentSelection, SELECTION_REFERENCE_ERROR, toast: { error },
+    fairTextEnabled: () => true, selectionEntry: "ordinary",
     useSlashCommands: (params: Parameters<typeof buildSlashPopoverMode>[0]) => ({ mode: buildSlashPopoverMode(params) }),
     useAtFileMentions: (params: { disabled: boolean }) => params,
     BUILTIN_BROWSER_COMMAND,
@@ -940,6 +1082,23 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   `)
   return { ...evaluate(...Object.values(bindings), referencedDesignSnapshots), openSideQuestion, error }
 }
+
+it("shows the restored quote and cancellation control without Bot actions", () => {
+  const markup = renderComposer({ draftBotReplyTo: { role: "assistant", id: "old", text: "旧结论" } })
+  expect(markup).toContain("旧结论")
+  expect(markup).toContain('aria-label="取消回复"')
+})
+
+it.each(["reply", "side"])("keeps a narrowed ordinary draft until the %s reference is removed", async kind => {
+  const file = { selection: { entry: "ordinary", text: "head", figures: [] } }
+  const base = { input: "检查", attachments: [file], hasPendingFilePayload: true }
+  const extra = kind === "reply" ? { draftBotReplyTo: { role: "user", text: "原文" } }
+    : { sideReferences: [{ text: "原文" }] }
+  const blocked = bindSideSubmit({ ...base, ...extra })
+  expect(await blocked.submit({ preventDefault: vi.fn() })).toBeUndefined()
+  expect(blocked.error).toHaveBeenCalledWith(expect.stringContaining(SELECTION_REFERENCE_ERROR))
+  expect(await bindSideSubmit(base).submit({ preventDefault: vi.fn() })).toBe("parent")
+})
 
 function bindSideReceipt(keepDesignDraft = false) {
   const declarations = new Map<string, string>()

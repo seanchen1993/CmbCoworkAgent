@@ -7,6 +7,7 @@ import { readComposerPaste } from "@/lib/composer-file-jobs"
 import { BotUndoFiles } from "@/lib/bot-undo-files"
 import { observeBotLayoutReset } from "@/lib/bot-editor-layout"
 import { reselectNewChatFile } from "@/lib/bot-new-chat-files"
+import { fairTextEnabled } from "@/lib/attachment-write-rollout"
 import { BotChatRecipientPicker } from "./BotChatRecipientPicker"
 import { BotAvatar } from "./BotAvatar"
 import { botChatRecipientKey, type BotChatRecipient } from "@/lib/bot-chat-recipients"
@@ -294,6 +295,14 @@ export function BotNewChat({
           }}
           rows={1}
         />}
+        {rich && !reviewAttachments && files.length > 0 && fairTextEnabled("bot-new") && (
+          <button type="button" disabled={busy || blocked || !recipients.length}
+            title="先将附件保存到目标聊天，在文档预览中查找和选段"
+            onClick={onCommit}
+            className="shrink-0 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted disabled:opacity-40">
+            先选段
+          </button>
+        )}
         <button
           type="button"
           className={reviewAttachments

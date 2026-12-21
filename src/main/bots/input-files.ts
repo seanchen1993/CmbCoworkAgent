@@ -3,7 +3,7 @@ import { lstat } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import type { BotTask } from "../../shared/bots/contracts"
 import { isParsedPagedDocument, type FileAttachment } from "../../shared/file-attachment"
-import { hasBotInputImages, type BotInputFile } from "../../shared/bots/input-files"
+import { hasBotInputImages, isBotImageInput, type BotInputFile } from "../../shared/bots/input-files"
 import { compileTextAttachmentParts } from "../../shared/attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { hashBotFile, MAX_BOT_IMPORT_FILE_BYTES, snapshotBotDeliveryFile } from "./file-copy"
@@ -12,13 +12,19 @@ export const workInputPinKey = (workId: string): string => `work-${workId}`
 
 /** A private snapshot can back admitted figures without allowing original-file tools. */
 export function restrictBotOriginal(file: BotInputFile) {
-  return file.attachment?.fileInfoOnly || isParsedPagedDocument(file.attachment)
+  return file.attachment?.fileInfoOnly || !!file.attachment?.selectionEntry ||
+    file.attachment?.botDocumentVersion !== undefined ||
+    isParsedPagedDocument(file.attachment)
 }
 
 export function inputAttachmentHash(attachment: FileAttachment): string {
   return createHash("sha256")
     .update(buildAttachmentMessageParts([attachment]).attachmentModelBlocks.trim())
     .update(attachment.figureAnchors ? "\0figures:" + JSON.stringify(attachment.figureAnchors) : "")
+    .update(attachment.botDocumentVersion !== undefined ? "\0bot-parser:" + attachment.botDocumentVersion : "")
+    .update(attachment.selectionEntry ? "\0selection:" + JSON.stringify([
+      attachment.selectionEntry, attachment.selection, attachment.selectionLocation
+    ]) : "")
     .update(attachment.fairText ? "\0fair:" + JSON.stringify([attachment.content, attachment.textSource?.firstAuthorOffset,
       attachment.embeddedImageSources, attachment.embeddedImageCount]) : "")
     .digest("hex")
@@ -112,6 +118,7 @@ export function inputFileSnapshot(file: BotInputFile) {
   const directory = dirname(dirname(path))
   const digest = basename(dirname(path))
   if (!file.attachment || !file.blockHash || !isAbsolute(path) ||
+      (!isBotImageInput(file) && inputAttachmentHash(file.attachment) !== file.blockHash) ||
       basename(directory) !== ".bot-deliveries" || !/^[a-f0-9]{64}$/.test(digest))
     throw new Error("所选附件的保存版本不可用或已变化，请重新选择附件")
   return { path, directory, digest }

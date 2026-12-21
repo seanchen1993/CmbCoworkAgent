@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS, type FileAttachment } from "../shared/file-attachment"
 import { allocateAttachmentText, fitDocumentExcerpt } from "./attachment-allocation"
 import type { PendingDocumentPreviews } from "./sent-document"
+import { draftSelectionPassage, projectSelection, verifySelection } from "./attachment-selection"
 
 type Seal = (file: FileAttachment) => string
 type Candidate = {
@@ -66,6 +67,8 @@ export class DraftTextCandidates {
     const seen = new Set<string>()
     const candidates = files.map(file => {
       const token = file.draftTextToken
+      if ((file.selectionEntry || file.selection || file.selectionLocation) &&
+          (!token || file.selectionLocation !== undefined)) throw new Error(invalid)
       if (!token && !file.fairText) return file
       if (typeof token !== "string" || token.length !== 36 || seen.has(token) ||
           file.fairText !== true || !file.attachmentId || file.fileInfoOnly || file.image ||
@@ -81,17 +84,24 @@ export class DraftTextCandidates {
       }
       return { ...file, ...item.file, visualNotice: item.file.visualNotice, fairText: true as const }
     })
-    return allocateAttachmentText(candidates, budget, textOnly).map((file, position) => {
+    const selected = candidates.map(file => {
+      const selection = verifySelection(file, file.selection)
+      if (!selection) return file
+      const passage = draftSelectionPassage({ draftTextToken: file.draftTextToken }, selection.text, owner)
+      return projectSelection(file, selection, passage)
+    })
+    return allocateAttachmentText(selected, budget, textOnly).map((file, position) => {
       if (!file.draftTextToken) return file
       const output = { ...file }
+      delete output.draftImageOnly
       if (!previewOnly) {
         delete output.draftTextToken
         delete output.fairText
-        if (pending && candidates[position].content !== output.content &&
+        if (pending && selected[position].content !== output.content &&
             (output.truncated || !output.content)) output.previewTextKey = randomUUID()
         // textView removed parser-owned labels before budgeting. Keep their positions
         // in the admitted prefix without putting the labels back in the model input.
-        const anchors = candidates[position].figureAnchors
+        const anchors = selected[position].figureAnchors
         if (textOnly && anchors?.length && !output.figureAnchors?.length) {
           const offsets: [number, number][] = []
           let removed = 0
@@ -104,7 +114,7 @@ export class DraftTextCandidates {
         }
       }
       output.sourceSeal = seal(output)
-      if (output.previewTextKey) pending?.remember(owner, output, candidates[position])
+      if (output.previewTextKey) pending?.remember(owner, output, selected[position])
       return output
     })
   }

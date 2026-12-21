@@ -1,12 +1,15 @@
 import { useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
+import { botAttachmentSelections } from "../../../../shared/attachment-selection"
+import type { FileJobScope } from "../../../../shared/file-jobs"
+import { suggestedTailIndex } from "@/lib/draft-selection"
 import { botPreflightFiles, botSubmissionParts } from "@/lib/bot-editor-layout"
 import { attachmentV2WriteEnabled, fairTextEnabled } from "@/lib/attachment-write-rollout"
 import { FileJobChip } from "@/components/chat/FileJobChip"
 import { browserFileBudgetError, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
 import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
-import { presentDraftDelivery, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
+import { assertStableAttachmentRoute, presentDraftDelivery, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
 import { toast } from "sonner"
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
@@ -237,7 +240,7 @@ export function BotGroupConversation({
   )
   const jobScope = useMemo(() => client.hostId === "local" && attachmentBotId
     ? { kind: "bot" as const, botId: attachmentBotId, groupId: group.id,
-      ...(fairTextEnabled("bot-group") ? { fairText: true as const } : {}) } : null,
+      ...(fairTextEnabled("bot-group") ? { fairText: true as const, entry: "bot-group" as const } : {}) } : null,
   [client.hostId, attachmentBotId, group.id])
   const jobs = useComposerFileJobs({
     scope: jobScope,
@@ -533,8 +536,10 @@ export function BotGroupConversation({
     if (anchorRef.current) returnToLatest()
     const shownAtSubmit = presentedDelivery.current
     const name = (id: string) => members.find(bot => bot.id === id)?.name ?? id
-    await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients, name),
-      recipients => presentDraftDelivery(shownAtSubmit, recipients, toast.warning, name))
+    await sendGroupDraft(client, group, recipients => {
+      assertStableAttachmentRoute(shownAtSubmit, recipients)
+      return confirmTextDelivery(recipients, name)
+    }, recipients => presentDraftDelivery(shownAtSubmit, recipients, toast.warning, name))
     if (!mounted.current) return
     if (useBotGroupDrafts.getState().drafts[draftKey]?.error) scrollAfterOrdinal.current = null
     refreshRef.current()
@@ -1060,6 +1065,7 @@ export function BotGroupConversation({
               </div>
             )}
             <GroupComposer
+              jobScope={jobScope}
               onDeliveryPresented={onDeliveryPresented}
               client={client}
               draftKey={draftKey}
@@ -1165,6 +1171,7 @@ function useGroupDeliveryCheck(client: BotClient, requestKey: string, recipientE
 }
 
 function GroupComposer({
+  jobScope,
   onDeliveryPresented,
   client,
   draftKey,
@@ -1183,6 +1190,7 @@ function GroupComposer({
   jumpToReply,
   hasQuestions
 }: {
+  jobScope: FileJobScope | null
   client: BotClient
   draftKey: string
   group: BotGroup
@@ -1220,6 +1228,7 @@ function GroupComposer({
     ? botSubmissionParts(draftKey, draft.text, draft.attachments) : undefined
   const requestKey = JSON.stringify({ memberPolicy, catalogPolicy, request: {
     groupId: group.id, userText: draft.text.trim(),
+    ...botAttachmentSelections(draft.attachments),
     inputIds: botPreflightFiles(draft.attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
     targetBotIds: targets, mentions: draft.mentions.map(m => ({ ...m, start: m.start - leading, end: m.end - leading })) } })
   const check = useGroupDeliveryCheck(client, requestKey, recipientError)
@@ -1300,6 +1309,14 @@ function GroupComposer({
             const file = row.file
             return <DraftAttachmentCard key={botAttachmentIdentity(file)}
               file={file} read={readAttachmentImages} disabled={attaching || draft.sending}
+              position={row.index + 1} suggestTail={suggestedTailIndex(input, draft.attachments.length) === row.index}
+              restoreFocus={() => inputRef.current?.focus()}
+              scope={jobScope?.entry ? jobScope : undefined}
+              onSelect={!retrying ? selection => {
+                const current = useBotGroupDrafts.getState().drafts[draftKey]
+                if (current !== draft || draft.sending || attaching) return
+                editDraft({ attachments: draft.attachments.map(item => item === file ? { ...item, selection } : item) })
+              } : undefined}
               onRemove={() => {
                   if (file.attachmentId && inputRef.current?.removeAttachment?.(file.attachmentId)) return
                   editDraft({ attachments: draft.attachments.filter(item => botAttachmentIdentity(item) !== botAttachmentIdentity(file)) })
@@ -1317,6 +1334,7 @@ function GroupComposer({
           type="button"
           className="bot-icon-button"
           aria-label="添加群附件"
+          title={jobScope?.entry ? "群附件会保存在本机，可在文档预览中调整发送范围" : "添加群附件"}
           disabled={
             attaching || draft.sending || draft.attachments.length >= MAX_ATTACHMENT_PICKER_FILES
           }

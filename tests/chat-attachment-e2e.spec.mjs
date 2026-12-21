@@ -12,7 +12,7 @@ const { submittedAttachmentImages } = requireTypeScript("../src/shared/file-atta
 const { buildAttachmentMessageParts } = requireTypeScript("../src/shared/attachment-message-parts.ts", import.meta.url)
 
 import { visualDocx, visualXlsx, visualPdf, visualPptx } from "./support/document-attachment-fixtures.mjs"
-import { verifyBotJobs, verifyFileJobs, verifyInlineAttachment, verifyProjectJobs } from "./support/file-jobs-e2e.mjs"
+import { selectDocumentImages, verifyBotJobs, verifyFileJobs, verifyInlineAttachment, verifyProjectJobs } from "./support/file-jobs-e2e.mjs"
 const root = resolve(import.meta.dirname, "..")
 const botStopEarly = process.argv.includes("--bot-stop-early")
 const botLibrary = process.argv.includes("--bot-library")
@@ -27,7 +27,8 @@ const unconfirmed = disconnectWhileRunning || process.argv.includes("--unconfirm
 const disconnectedQuestion = "DISCONNECT_AFTER_SEND 能看到吗"
 const cardsOnly = stopCards || unconfirmed || process.argv.includes("--cards")
 const formats = process.argv.includes("--formats")
-const largeFiles = process.argv.includes("--large-files")
+const selectionOnly = process.argv.includes("--selection")
+const largeFiles = selectionOnly || process.argv.includes("--large-files")
 const baseline = process.argv.includes("--fair-baseline")
 const fairFiles = baseline || process.argv.includes("--fair-files")
 const onlyFileJobs = process.argv.includes("--file-jobs")
@@ -101,13 +102,23 @@ async function openAttachmentChat(page, threadId, title) {
   const row = page.locator(`[data-sidebar-thread-id="${threadId}"]:visible`).first()
   const expand = page.locator("aside:visible [data-sidebar-group]")
     .getByRole("button", { name: /展开显示/ }).first()
-  await row.or(expand).first().waitFor()
   const deadline = Date.now() + 30_000
-  while (!(await row.isVisible()) && await expand.isVisible()) {
+  const target = title ? row.getByText(title, { exact: true }) : row
+  // Reload hydrates the sidebar in stages. A previously visible row can be
+  // folded again when the remaining groups arrive. Keep the exact ID check.
+  while (true) {
     if (Date.now() >= deadline) throw new Error("Could not reveal attachment chat " + threadId)
-    await expand.click()
+    try {
+      if (await target.isVisible()) {
+        await target.click({ timeout: 1500 })
+        break
+      }
+      if (await expand.isVisible()) await expand.click({ timeout: 1500 })
+      else await row.or(expand).first().waitFor({ timeout: 1500 })
+    } catch (error) {
+      if (error.name !== "TimeoutError") throw error
+    }
   }
-  await row.getByText(title, { exact: true }).click()
   await page.locator(`[data-chat-thread-id="${threadId}"]:visible`).first().waitFor()
 }
 
@@ -282,6 +293,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const body = JSON.parse(raw)
       modelRequests.push(body)
       const latest = body.messages?.filter(m => m.role === "user").at(-1)?.content
+      if (selectionOnly && JSON.stringify(latest ?? "").includes("D42_REDIRECT")) {
+        if (request.url === "/forbidden") response.writeHead(400).end()
+        else response.writeHead(307, { location: "/forbidden" }).end()
+        return
+      }
       if (unconfirmed && JSON.stringify(latest ?? "").includes(disconnectedQuestion)) {
         // Accept the entire body but drop the connection without an HTTP status or receipt.
         if (disconnectWhileRunning && !dropConnection) dropConnection = () => response.destroy()
@@ -289,6 +305,13 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         return
       }
       if ((stopCards || botInlineOnly) && JSON.stringify(latest ?? "").includes(stopQuestion)) return
+      if (botInlineOnly && JSON.stringify(latest ?? "").includes("D42_CONFIRMED_STOP")) {
+        response.writeHead(200, { "Content-Type": "text/event-stream" })
+        response.write("data: " + JSON.stringify({ id: "d42-private-stop", model: body.model,
+          object: "chat.completion.chunk", created: 1, choices: [{ index: 0,
+            delta: { role: "assistant", content: "D42_PRIVATE_REPLY" }, finish_reason: null }] }) + "\n\n")
+        return
+      }
       const livePrivate = botInlineOnly && raw.includes("private 能看到吗")
       if (livePrivate) await privateGate
       if (JSON.stringify(body.messages?.filter(m => m.role === "user").at(-1)?.content ?? "").includes("A2 rejected desktop input")) {
@@ -312,9 +335,12 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         await skillWorkerGate
       // A group participant may end its task with (pass); this fixture asks for no public artifact.
       const noPublicReply = raw.includes("A2 mixed recipient report") || raw.includes("B mixed file job report") ||
+        raw.includes("D42_GROUP_SELECTED") ||
         (fairFiles && raw.includes("D41_GROUP_DELIVERY"))
       const content = livePrivate ? "Private card reply completed." : noPublicReply ? "(pass)" : answer
-      const base = { id: "inline-image-reply", created: 1, model: body.model }
+      // A reused assistant ID replaces the previous answer in checkpoint history.
+      const base = { id: selectionOnly ? "selection-reply-" + modelRequests.length : "inline-image-reply",
+        created: 1, model: body.model }
       const toolCall = { id: "call-attachment-dispatch", type: "function", function: {
         name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection", confirmation: {
           kind: "new", text: "I will inspect the selected report." } }) } }
@@ -375,6 +401,12 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       await verifyChatFormats(context)
       await verifyProjectJobs(context)
       await verifyBotJobs(context)
+      return
+    }
+    if (selectionOnly) {
+      const { verifySelection } = await import("./support/attachment-selection-e2e.mjs")
+      await verifySelection({ app, page, workspacePath, png: bytes, requests: modelRequests })
+      await verifySelectedSkillHandoff(page, modelRequests)
       return
     }
     if (largeFiles) {
@@ -651,6 +683,46 @@ async function checkDeliveryConfirmation(page, composer, expected, accept) {
   await dialog.waitFor({ state: "hidden" })
 }
 
+async function verifySelectedSkillHandoff(page, requests) {
+  const state = await page.evaluate(async () => {
+    const { bots, file, skills } = window.api
+    const bot = await bots.create({ name: "D42 selected work", modelRef: "custom:routed-attachment",
+      instructions: "Inspect the selected passage", color: "#168bea", memoryMode: "disabled" })
+    const { name, path } = (await skills.list()).find(s => s.name === "attachment-report")
+    const bytes = new TextEncoder().encode("D42_EXCLUDED_WORK_HEAD\nD42_PRIVATE_WORK_TAIL").buffer
+    const [ticket] = await file.reserveJobs({ kind: "bot", botId: bot.id, fairText: true, entry: "bot-private" },
+      [{ attachmentId: crypto.randomUUID(), attempt: 1, source: { kind: "bytes", filename: "work.txt", size: bytes.byteLength } }],
+      { bytes: 0, count: 0, images: 0, chars: 0 })
+    try {
+      await file.activateJob(ticket)
+      const document = await file.runJob(ticket, bytes, 96000)
+      await file.acceptJob(ticket)
+      const inputId = document.botInputId, requestId = crypto.randomUUID(), userText = "D42_WORK_REQUEST"
+      const selections = [{ inputId, selection: { entry: "bot-private", text: "tail", figures: [] } }]
+      const recipients = (await bots.preflightAttachments({ botId: bot.id, inputIds: [inputId], userText, selections }))
+        .map(({ botId, scope }) => ({ botId, scope }))
+      const parts = [{ type: "attachment", attachmentId: inputId }, { type: "text", text: userText }]
+      await bots.send({ botId: bot.id, requestId, message: userText, inputFileIds: [inputId],
+        explicitSkill: { name, path }, attachmentSubmission: { userText, recipients, parts, selections } })
+      return { botId: bot.id, requestId }
+    } finally { await file.releaseDraftDocument(ticket) }
+  })
+  const snapshot = await page.waitForFunction(async ({ botId, requestId }) => {
+    const tasks = (await window.api.bots.snapshot()).tasks.filter(task => task.botId === botId)
+    const parent = tasks.find(task => task.requestId === requestId)
+    const child = tasks.find(task => task.id === parent?.origin.attachmentTargetTaskId)
+    return child?.origin.attachmentDeliveryConfirmed && parent?.origin.attachmentDeliveryConfirmed && tasks
+  }, state, { timeout: 30000 })
+  assert.doesNotMatch(JSON.stringify(await snapshot.jsonValue()), /D42_PRIVATE_WORK_TAIL|D42_EXCLUDED_WORK_HEAD/)
+  const bodies = requests.filter(body => body.model === "routed-attachment")
+  const router = bodies.filter(body => body.tool_choice?.function?.name === "bot_skill_dispatch")
+  assert.equal(router.length, 1)
+  assert.doesNotMatch(JSON.stringify(router), /D42_PRIVATE_WORK_TAIL|D42_EXCLUDED_WORK_HEAD/)
+  assert.equal(bodies.filter(body => JSON.stringify(body).includes("D42_PRIVATE_WORK_TAIL")).length, 1)
+  assert.doesNotMatch(JSON.stringify(bodies), /D42_EXCLUDED_WORK_HEAD/)
+  console.log("Selected skill handoff: private tail only in worker HTTP, absent from dispatcher and task views")
+}
+
 async function verifyRoutedBotAttachment(page, png, requests, question, releaseWorker) {
   const state = await page.evaluate(async photo => {
     const api = window.api.bots
@@ -840,7 +912,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.deepEqual(await atoms.allTextContents(), ["", "", ""])
   assert.doesNotMatch(await editor.innerText(), /@budget-mention/)
   const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 不发送这张图片",
-    "附件 3 · budget-mention.docx — 不发送正文，省略 1 张图"]
+    "附件 3 · budget-mention.docx — 未发送附件正文"]
   for (const line of lines) await chat.getByRole("status").filter({ hasText: line }).first().waitFor()
   await checkDeliveryConfirmation(page, editor, lines, true)
   const request = () => requests.find(body => body.model === "attachment-text" && body.messages.some(m =>
@@ -972,6 +1044,7 @@ async function verifyBotTextDelivery(page, png, requests) {
     { filename: "report.docx", bytes: Array.from(visualDocx([png], { imageOnly: true })) }
   ])
   await typeWithFiles(page, input, "Inspect the selected files.")
+  await selectDocumentImages(page, composer, "report.docx", 2)
   const textLines = ["A2 text：", "附件 1 · report.docx — 仅发送正文和表格，省略 2 张图",
     "附件 2 · direct.png — 不发送这张图片", "附件 3 · report.docx — 文档只有图片，不发送（共 1 张）"]
   const visualLines = ["A2 visual：", "附件 1 · report.docx — 发送文档内容和 2 张图",
@@ -989,18 +1062,47 @@ async function verifyBotTextDelivery(page, png, requests) {
   const privateChat = page.locator('[data-chat-surface="bot"]')
   const privateEditor = privateChat.locator('[role="textbox"][contenteditable="true"]')
   const quotaText = "A2 private full-budget document."
-  await dropDeliveryFiles(page, privateChat.getByRole("button", { name: "添加文件", exact: true }), [
-    { filename: "quota-text.txt", bytes: Array.from(Buffer.from(quotaText.padEnd(25_000, "z"))) }
-  ])
+  const add = privateChat.getByRole("button", { name: "添加文件", exact: true })
+  if (botMatrixOnly) {
+    const pick = async (name, text) => {
+      const path = join(profile, name)
+      await writeFile(path, text)
+      await app.evaluate(({ dialog }, path) => {
+        const previous = dialog.showOpenDialog
+        dialog.showOpenDialog = async () => {
+          dialog.showOpenDialog = previous
+          return { canceled: false, filePaths: [path] }
+        }
+      }, path)
+    }
+    await pick("explicit-original.txt", "ONLY_FOR_EXPLICIT_ORIGINAL")
+    await privateChat.getByRole("button", { name: "按原工作流添加可转交原件" }).click()
+    await page.getByRole("button", { name: "同意并选择文件" }).click()
+    await privateChat.getByRole("button", { name: "移除附件 explicit-original.txt" }).click()
+    await pick("quota-text.txt", quotaText.padEnd(25_000, "z"))
+    await add.click()
+  } else {
+    await dropDeliveryFiles(page, add, [
+      { filename: "quota-text.txt", bytes: Array.from(Buffer.from(quotaText.padEnd(25_000, "z"))) }
+    ])
+  }
   await privateChat.getByRole("button", { name: "移除附件 quota-text.txt" }).waitFor()
   await typeWithFiles(page, privateEditor, " @quota-photo", true)
   await privateChat.getByRole("option", { name: /quota-photo\.png/ }).click()
-  await privateChat.getByRole("status").filter({ hasText: "附件 2 · quota-photo.png — 发送独立图片" }).first().waitFor()
+  const deliveryDetails = privateChat.getByRole("status").filter({ hasText: "quota-photo.png" }).first()
+  await deliveryDetails.waitFor()
+  if (!await deliveryDetails.locator("details").evaluate(el => el.open))
+    await deliveryDetails.locator("summary").click()
+  assert.ok((await deliveryDetails.innerText()).includes("附件 2 · quota-photo.png — 发送独立图片"),
+    JSON.stringify({ details: await deliveryDetails.innerText(),
+      editor: await privateEditor.evaluate(el => el.innerHTML.slice(0, 900)) }))
+  await deliveryDetails.locator("summary").click()
   await privateEditor.press("Enter")
   for (let i = 0; i < 900 && !matches("image-history", quotaText).length; i++)
     await new Promise(resolve => setTimeout(resolve, 100))
   const photoRequest = matches("image-history", quotaText)[0]?.messages.filter(m => m.role === "user").at(-1)?.content
   assert.ok(Array.isArray(photoRequest), "A private Bot must receive the full-budget excerpt and @photo")
+  assert.doesNotMatch(JSON.stringify(photoRequest), /ONLY_FOR_EXPLICIT_ORIGINAL/)
   assert.equal(photoRequest.filter(part => part.type === "image_url").length, 1)
   await privateChat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "quota-photo.png" })
     .getByText(/已发送/).waitFor({ timeout: 90_000 })
@@ -1049,10 +1151,11 @@ async function verifyNewChatDeliveryReview(page, png, requests) {
   await profile.getByRole("button", { name: "创建", exact: true }).click()
   const chat = page.locator('[data-chat-surface="bot"]')
   const skipped = "附件 1 · first-report.docx — 仅发送正文和表格，省略 2 张图"
+  await selectDocumentImages(page, chat, "first-report.docx", 2)
   await chat.getByRole("status").filter({ hasText: skipped }).first().waitFor()
   assert.equal(calls(question).length, 0, "creating the Bot and inspecting the scope must keep the first input editable")
   const input = chat.locator('textarea, [role="textbox"][contenteditable="true"]').last()
-  await input.press("Enter")
+  await checkDeliveryConfirmation(page, input, [skipped], true)
   const privateBody = await waitForCall(question, "attachment-text")
   assert.match(privateBody, /Row 2/)
   assert.match(privateBody, /2 张图片未发送/)
@@ -1060,10 +1163,11 @@ async function verifyNewChatDeliveryReview(page, png, requests) {
   const groupQuestion = "First group report has two delivery scopes."
   await prepare(groupQuestion)
   const group = page.locator(".bot-group-composer")
+  await selectDocumentImages(page, group, "first-report.docx", 2)
   await group.getByRole("status").filter({ hasText: skipped }).first().waitFor()
   await group.getByRole("status").filter({ hasText: "附件 1 · first-report.docx — 发送文档内容和 2 张图" }).first().waitFor()
   assert.equal(calls(groupQuestion).length, 0, "the group must show both scopes before dispatch")
-  await group.getByRole("textbox").press("Enter")
+  await checkDeliveryConfirmation(page, group.getByRole("textbox"), [skipped], true)
   assert.match(await waitForCall(groupQuestion, "attachment-text"), /2 张图片未发送/)
   const visual = await waitForCall(groupQuestion, "image-history")
   assert.equal(visual.filter(part => part.type === "image_url").length, 2)
@@ -1218,6 +1322,7 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   await remove.click()
   assert.equal(count(), before, "pure image with no authored question remains in the composer")
   await dropDocument("authored-report.docx", report)
+  await selectDocumentImages(page, chat, "authored-report.docx", 20)
   const compactNotice = chat.getByText("当前模型不支持图片，20 张图片不会发送", { exact: true })
   await compactNotice.waitFor()
   assert.equal(await chat.getByText(/仅发送正文和表格，省略 20 张图/).isVisible(), false)
@@ -1302,6 +1407,7 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   await closeSentDocument(page)
   await typeWithFiles(page, composer, " @mention-plan", true)
   await chat.getByRole("option", { name: /mention-plan\.docx/ }).click()
+  await selectDocumentImages(page, chat, "mention-plan.docx", 2)
   const notice = chat.getByRole("status")
   await notice.filter({ hasText: "附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
   await dropDocument("plan-picture.png", Array.from(png))
@@ -1319,7 +1425,7 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   await notice.filter({ hasText: "附件 1 · mention-plan.docx — 发送文档内容和 2 张图" }).waitFor()
   await changeCapability(false)
   await notice.filter({ hasText: "附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
-  await composer.press("Enter")
+  await checkDeliveryConfirmation(page, composer, ["附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图"], true)
   const sentMention = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: mentionName }).last()
   await sentMention.getByText(/已发送/).waitFor({ timeout: 90_000 })
   const mentionRequests = requests.filter(request => JSON.stringify(request.messages?.filter(m => m.role === "user").at(-1)?.content ?? "").includes(mentionName))
@@ -1419,9 +1525,10 @@ async function verifyRejectedComposerRecovery(page, chat, composer, threadId, wo
   const matches = question => requests.filter(r => typeof r.messages?.filter(m => m.role === "user").at(-1)?.content === "string" &&
     r.messages.filter(m => m.role === "user").at(-1).content.includes(question))
   await dropDeliveryFiles(page, composer, [{ filename: "recovery.docx", bytes: Array.from(visualDocx([png])) }])
+  await selectDocumentImages(page, chat, "recovery.docx", 1)
   await chat.getByRole("status").filter({ hasText: "附件 1 · recovery.docx — 仅发送正文和表格，省略 1 张图" }).first().waitFor()
   await typeWithFiles(page, composer, first)
-  await composer.press("Enter")
+  await checkDeliveryConfirmation(page, composer, ["附件 1 · recovery.docx — 仅发送正文和表格，省略 1 张图"], true)
   const queue = chat.locator("[data-chat-queued-list]")
   await queue.getByRole("button", { name: "按当前模型重新发送" }).waitFor({ timeout: 90_000 })
   assert.equal(matches(first).length, 1)
@@ -1430,6 +1537,10 @@ async function verifyRejectedComposerRecovery(page, chat, composer, threadId, wo
   assert.equal(await queue.getByRole("textbox").inputValue(), first)
   await queue.getByRole("textbox").fill(edited)
   await queue.getByRole("button", { name: "保存", exact: true }).click()
+  const revised = page.locator("[data-attachment-confirmation]")
+  await revised.getByText(/recovery\.docx .*省略 1 张图/).waitFor()
+  assert.equal(matches(edited).length, 0)
+  await revised.getByRole("button", { name: "不带图片发送" }).click()
   const deadline = Date.now() + 90_000
   let n = 0, submitted
   do {
@@ -1924,7 +2035,8 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   assert.equal(retained.botAttachmentSubmission.recipients.length, 1)
   assert.equal(retained.handoffRequestedAt, undefined)
   await page.reload({ waitUntil: "domcontentloaded" })
-  await openAttachmentChat(page, threadId, saved.title)
+  // Linking can change the visible title. The persisted thread ID must stay the same.
+  await openAttachmentChat(page, threadId)
   await chat.locator("[data-chat-scroll-marker]").last().click()
   await refused.getByText(/发送被拒绝/).waitFor()
   const followUp = "Ordinary follow-up after unlinking the refused work"
@@ -1982,6 +2094,8 @@ async function submitDocuments(page, drop, composer, files, question) {
     await page.keyboard.press("Escape")
     await preview.waitFor({ state: "hidden" })
     await typeWithFiles(page, composer, question)
+    await selectDocumentImages(page, page, "illustrated-report.docx", 1)
+    await selectDocumentImages(page, page, "illustrated-report.docx", 20, 1)
     // Each job becomes ready independently. Submit after the last file's scope is visible.
     await page.getByRole("status").filter({ hasText: /附件 4 · illustrated-report\.docx .*20 张图/ }).first().waitFor()
     await composer.press("Enter")

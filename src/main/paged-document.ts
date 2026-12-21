@@ -1,4 +1,5 @@
 import type { DocumentImages } from "./document-attachment-images"
+import type { PassageCollector } from "./file-attachment-parser/excerpts"
 import { MAX_ATTACHMENT_TOTAL_CHARS } from "../shared/file-attachment"
 
 export const MAX_DOCUMENT_PAGES = 500
@@ -18,7 +19,8 @@ export class PagedDocument {
     readonly images: DocumentImages,
     readonly check: () => void,
     readonly preview: boolean,
-    private readonly textLimit = MAX_ATTACHMENT_TOTAL_CHARS
+    private readonly textLimit = MAX_ATTACHMENT_TOTAL_CHARS,
+    private readonly passages?: PassageCollector
   ) {}
 
   page(number: number, label: string) {
@@ -29,10 +31,12 @@ export class PagedDocument {
       return false
     }
     this.append((this.content ? "\n" : "") + "【第 " + number + " " + label + "】\n")
+    this.passages?.page(number, label)
     return true
   }
 
   append(value: string, authored = false, atomic = false) {
+    if (authored || value === "\n") this.passages?.write(value)
     if (this.preview || this.truncated || !value) return
     // Keep ordinals stable beyond the text budget without accumulating all page text.
     const remaining = this.textLimit + 1 + MAX_FIGURES * 64 - this.content.length

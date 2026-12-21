@@ -26,6 +26,10 @@ export function ordinaryDocumentSeal(threadId: string, scope: DraftScope, file: 
         file.mimeType,
         file.size,
         file.truncated,
+        ...(file.draftImageOnly === true ? ["draft-image-only"] : []),
+        ...(file.selectionEntry ? ["selection-entry", file.selectionEntry] : []),
+        ...((!file.draftTextToken || file.selectionLocation !== undefined) && file.selection
+          ? ["selection", file.attachmentId, file.selection, file.selectionLocation] : []),
         ...(file.draftTextToken ? [file.draftTextToken, file.attachmentId] : []),
         ...(file.previewTextKey ? ["sent-preview", file.previewTextKey, file.attachmentId] : []),
         file.textSource?.firstAuthorOffset,

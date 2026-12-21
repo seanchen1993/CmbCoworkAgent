@@ -49,7 +49,7 @@ describe("managed session model retries", () => {
     expect(send).toHaveBeenCalledOnce()
   })
 
-  it("rechecks attachment access on managed retries after the first receipt", async () => {
+  it("blocks automatic managed retries and rechecks each explicit call after the first receipt", async () => {
     const send = vi.fn(async () => new Response(null, { status: 503 }))
     vi.stubGlobal("fetch", send)
     const delivery = { previouslyConfirmed: true, attempt: vi.fn() }
@@ -59,7 +59,9 @@ describe("managed session model retries", () => {
     const request = createRetryingFetch({ isManagedSession: () => true }, 1, { delivery, validateImageAccess })
     const result = request(endpoint)
     await vi.runAllTimersAsync()
-    expect((await result).status).toBe(403)
+    expect((await result).status).toBe(503)
+    expect(validateImageAccess).toHaveBeenCalledOnce()
+    expect((await request(endpoint)).status).toBe(403)
     expect(validateImageAccess).toHaveBeenCalledTimes(2)
     expect(send).toHaveBeenCalledOnce()
     expect(delivery.attempt).not.toHaveBeenCalled()

@@ -13,6 +13,7 @@ import { BotStore } from "./store"
 import { MAX_CHAT_IMAGE_REFERENCES, attachmentFallbackText } from "../../shared/file-attachment"
 import { botBoundImageIds, botTaskParts, compileBotParts, isBotImageInput, prepareBotInputImages } from "./input-images"
 import { inputAttachmentHash, projectWorkInputAttachment } from "./input-files"
+import { previewBotDocument } from "./image-import"
 import { botSkillAttachmentLabel, projectTextBotAttachments, recoverBotTextSource } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { FileAttachment } from "../../shared/file-attachment"
@@ -270,12 +271,84 @@ it("acknowledges and withdraws an exact visual request while another private tur
 
 vi.mock("../file-attachment-parser/client", () => ({
   getFileAttachmentParserClient: () => ({
-    parse: (source: import("../file-attachment-parser/protocol").FileAttachmentParserSource,
-      maxLength?: number, _key?: string, includeImageBytes?: Parameters<typeof parseFileBytes>[3]) =>
-      parseFileBytes(source.fileName, source.bytes, maxLength, includeImageBytes, false, undefined, source),
+    parse: async (source: import("../file-attachment-parser/protocol").FileAttachmentParserSource,
+      maxLength?: number, _key?: string, includeImageBytes?: Parameters<typeof parseFileBytes>[3],
+      _signal?: AbortSignal, onPreview?: Parameters<typeof parseFileBytes>[7]) => {
+      let preview: import("../file-attachment-parser/protocol").DraftPreviewText | undefined
+      const parsed = await parseFileBytes(source.fileName, source.bytes, maxLength, includeImageBytes,
+        false, undefined, source, onPreview && (value => { preview = value }))
+      onPreview?.(preview ?? parsed)
+      return parsed
+    },
     cancelLatest: () => undefined
   })
 }))
+
+it("replays the signed workbook policy for sent, group and transitional Bot receipts", async () => {
+  const XLSX = await import("xlsx")
+  const book = XLSX.utils.book_new()
+  const sheet = XLSX.utils.aoa_to_sheet([
+    ["head", "private-column", "amount"], ["private-row"], ["merged-secret", 1, "tail"]
+  ])
+  sheet["!rows"] = [{}, { hidden: true }]
+  sheet["!cols"] = [{}, { hidden: true }]
+  sheet["!merges"] = [XLSX.utils.decode_range("A3:B3")]
+  XLSX.utils.book_append_sheet(book, sheet, "Visible")
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["private-sheet"]]), "Hidden")
+  XLSX.utils.book_set_sheet_visibility(book, 1, 1)
+  const bytes: Buffer = XLSX.write(book, { type: "buffer", bookType: "xlsx" })
+  const filename = "report.xlsx"
+  const query = { position: 0, filename }
+  const root = await mkdtemp(join(tmpdir(), "bot-sheet-replay-"))
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  try {
+    const store = new BotStore(db)
+    const bot = store.create({ name: "Reader", instructions: "", color: "#112233", modelRef: null })
+    store.attachmentEndpoint = () => ({ modelId: "text", capability: "text" })
+    const dir = join(root, ".bot-deliveries", createHash("sha256").update(bytes).digest("hex"))
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, filename)
+    await writeFile(path, bytes)
+    const parse = (localExcerpt?: true) => parseFileBytes(filename, Uint8Array.from(bytes).buffer,
+      undefined, false, false, undefined, { chatFile: true, fairText: true, localExcerpt })
+    const parsed = await parse(true)
+    const attachment = { ...parsed, filePath: "", fairText: true, selectionEntry: "bot-private" } as const
+    const current = store.retainInputFile(bot.id, { ...attachment, botDocumentVersion: 1 }, path)
+    const inputId = current.botInputId!, inputIds = [inputId], userText = "read"
+    const selections = [{ inputId, selection: {
+      entry: "bot-private" as const, text: "auto" as const, figures: []
+    } }]
+    const parts = [{ type: "attachment" as const, attachmentId: inputId },
+      { type: "text" as const, text: userText }]
+    const recipients = store.preflightAttachments({ botId: bot.id, inputIds, userText, selections })
+    store.enqueue({ botId: bot.id, requestId: "sheet", message: userText, inputFileIds: inputIds,
+      attachmentSubmission: { parts, selections, recipients, userText } })
+    const history = () => store.desktopMessageImageInputs(bot.id, "sheet", undefined, "document")
+    const sent = await previewBotDocument(history, query)
+    expect(sent?.file.content).toBe(parsed.content)
+    expect(sent?.file.content).toContain("tail")
+    expect(sent?.file.content).not.toMatch(/private|merged-secret|Hidden/)
+    expect(sent?.file.visualNotice).toMatch(/隐藏.*合并/)
+    const [retained] = history()
+    expect(retained.attachment?.botDocumentVersion).toBe(1)
+    const stripped = { ...retained.attachment!, botDocumentVersion: undefined }
+    await expect(previewBotDocument(() => [{ ...retained, attachment: stripped }], query))
+      .rejects.toThrow("无法读取")
+
+    const group = store.saveGroup({ name: "Group", memberIds: [bot.id] })
+    const transition = store.retainGroupImage(group.id, { ...attachment, selectionEntry: "bot-group" }, path)
+    const lookup = () => store.groupImageInputs(group.id, [transition.botInputId!])
+    expect((await previewBotDocument(lookup, query))?.file.content).toBe(parsed.content)
+    const legacy = await parse()
+    expect(legacy.content).not.toEqual(parsed.content)
+    const older = store.retainInputFile(bot.id, { ...legacy, filePath: "", fairText: true }, path)
+    const old = () => store.inputFiles(bot.id, [older.botInputId!])
+    expect((await previewBotDocument(old, query))?.file.content).toBe(legacy.content)
+  } finally {
+    db.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 it.each(["legacy.docx", "literal.html"])("recovers author offsets without changing the immutable legacy receipt for %s", async filename => {
   const root = await mkdtemp(join(tmpdir(), "bot-legacy-text-source-"))
@@ -305,6 +378,67 @@ it.each(["legacy.docx", "literal.html"])("recovers author offsets without changi
     expect(buildAttachmentMessageParts([restored.attachment!], true)).toEqual(buildAttachmentMessageParts([file], true))
     await writeFile(path, "different")
     await expect(recoverBotTextSource(receipt)).rejects.toThrow("已变化")
+  } finally {
+    db.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it("stages just the selected Word figure and never offers the original as a tool", async () => {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  const root = await mkdtemp(join(tmpdir(), "bot-selected-figure-"))
+  try {
+    const store = new BotStore(db)
+    const bot = store.create({ name: "Reader", instructions: "", color: "#112233", modelRef: null })
+    store.attachmentEndpoint = (_, __, images) => ({ modelId: "vision", capability: images ? "vision" : "text" })
+    const data = visualDocx(["private", "allowed", "other"].map(value => Buffer.from(value)))
+    const dir = join(root, ".bot-deliveries", createHash("sha256").update(data).digest("hex"))
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, "report.docx")
+    await writeFile(path, data)
+    const { documentImages, ...parsed } = await parseFileBytes("report.docx", Uint8Array.from(data).buffer,
+      undefined, true, false, undefined, { chatFile: true })
+    const file = store.retainInputFile(bot.id, { ...parsed, filePath: "", fairText: true,
+      selectionEntry: "bot-private", embeddedImageSources: documentImages!.map(image => image.sourceIndex),
+      previewImageBytes: [7, 7, 5] }, path)
+    const inputId = file.botInputId!, inputIds = [inputId], userText = "read"
+    const selection = { entry: "bot-private" as const, text: "none" as const, figures: [2] }
+    const selections = [{ inputId, selection }]
+    const input = { botId: bot.id, inputIds, userText }
+    expect(() => store.preflightAttachments(input)).toThrow("选区")
+    const automatic = store.preflightAttachments({ ...input,
+      selections: [{ inputId, selection: { ...selection, text: "auto", figures: [] } }] })
+    expect(automatic[0].scope.mode).toBe("text")
+    const recipients = store.preflightAttachments({ ...input, selections })
+    expect(recipients[0].fileSummaries?.[0]).toMatchObject({ imageCount: 1, mode: "images" })
+    const parts = [{ type: "attachment" as const, attachmentId: inputId },
+      { type: "text" as const, text: userText }]
+    const request = { botId: bot.id, requestId: "selected", message: userText, inputFileIds: inputIds,
+      attachmentSubmission: { parts, selections, recipients, userText } }
+    expect(() => store.enqueue({ ...request, attachmentSubmission: { ...request.attachmentSubmission,
+      selections: [{ inputId, selection: { ...selection, figures: [1] } }] } })).toThrow("变化")
+    const task = store.enqueue(request)
+    const files = store.inputFiles(bot.id, inputIds)
+    expect(store.desktopMessageImageInputs(bot.id, "selected", undefined, "document")[0])
+      .toMatchObject({ selectionLocation: "不含正文 · 图 2" })
+    const { message, toolReferences, chatImages } = compileBotParts(task, parts, files)
+    expect(toolReferences.description).toContain("none")
+    expect(chatImages).toHaveLength(1)
+    expect(message).not.toContain("【图")
+    expect([...botBoundImageIds(task, files)]).toEqual([chatImages[0].id])
+    const stage = vi.fn(async (_thread: string, filename: string, bytes: ArrayBuffer) => {
+      expect(Buffer.from(bytes).toString()).toBe("allowed")
+      return { ...png, image: { id: chatImages[0].id, filename, width: 1, height: 1 } }
+    })
+    const result = await prepareBotInputImages(task, task.threadId, message, files,
+      new AbortController().signal, stage)
+    expect(result[0].filename).toContain("图 2")
+    expect(stage).toHaveBeenCalledTimes(1)
+    store.transition(task.id, "running")
+    store.beginInputPreparation(task.id)
+    store.recordPreparedInput(task.id, message)
+    expect(store.acceptedDesktopInputFile(task.id, inputId)).toBeUndefined()
+    expect(() => store.workInputFiles(task.id, inputIds)).toThrow("不能转交原件")
   } finally {
     db.close()
     await rm(root, { recursive: true, force: true })

@@ -1,3 +1,4 @@
+import { COORDINATOR_SELECTION_ERROR } from "../../shared/attachment-selection"
 import type { ConversationSubject } from "../../shared/conversation-subject"
 import {
   attachmentArchiveHistory,
@@ -10,6 +11,8 @@ import {
   type ChatImageBudgetOptions,
   type ChatImageRequestContext
 } from "./chat-image-middleware"
+import { attachmentRouteFingerprint } from "../models/attachment-route"
+import { observeAttachmentAck } from "../models/attachment-ack"
 import { attachmentRequestImageMode } from "./chat-image-plan"
 import type { ImageInputLimits } from "../../shared/chat-image-budget"
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
@@ -2808,6 +2811,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     })
   }
   const mainSummarizationOptions = {
+    selectedTurnId: chatImageBudget?.selectedTurnId,
     ...(threadId && { projectSummaryHistory: (messages: BaseMessage[]) =>
       textOnlyHistory(threadId, providerAttachmentHistory(threadId, messages, chatImageBudget)),
       projectArchiveHistory: (messages: BaseMessage[]) =>
@@ -4524,7 +4528,7 @@ export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
   capture?: { threadId?: string; allowImages?: boolean; imageInputLimits?: ImageInputLimits
-    validateImageAccess?: () => void; purpose?: string; delivery?: FrozenDeliveryObserver },
+    validateImageAccess?: (headers: Headers) => void; purpose?: string; delivery?: FrozenDeliveryObserver },
   beforeAttempt?: () => Response | undefined
 ): typeof fetch {
   let deliveryConfirmed = capture?.delivery?.previouslyConfirmed === true
@@ -4535,7 +4539,9 @@ export function createRetryingFetch(
       throw new Error("先前的附件投递结果待核对，请检查原提交")
     const body = typeof init?.body === "string" ? init.body : undefined
     const observe = (observation: Omit<DesignHttpObservation, "body" | "purpose">) => {
-      try { hooks?.onHttpAttempt?.({ body, purpose: capture?.purpose, ...observation }) }
+      try { hooks?.onHttpAttempt?.({
+        body: capture?.delivery ? undefined : body, purpose: capture?.purpose, ...observation
+      }) }
       catch { /* Diagnostic hooks must never interfere with the request. */ }
     }
     const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true, capture?.imageInputLimits)
@@ -4552,9 +4558,9 @@ export function createRetryingFetch(
       count === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null ? undefined : count ?? undefined
     const defaultMaxRetries = retryCount(settings.maxRetries) ?? Math.max(0, maxAttempts - 1)
     const retryPolicy = (status?: number) => {
-      // A frozen attachment has its own receipt and retry identity. Never send
-      // it twice while the first delivery is unresolved, even in managed mode.
-      if (delivery) return { managed: false, maxRetries: 0, timeoutMinutes: null, override: false }
+      // Tool follow-ups and summaries can still contain the original attachment.
+      // A first-turn receipt never authorizes automatic retransmission.
+      if (capture?.delivery) return { managed: false, maxRetries: 0, timeoutMinutes: null, override: false }
       if (hooks?.isManagedSession?.()) {
         return {
           managed: true,
@@ -4682,13 +4688,13 @@ export function createRetryingFetch(
       const overflow = isCmbContextOverflow(failure)
       const limit = overflow ? contextWindowFromError(rawBody) : undefined
       const overflowMessage = "当前任务上下文超过最大限度" + (limit ? ` (maximum context length is ${limit} tokens)` : "")
-      if (upstreamImage || (rawBody && /data:image\//i.test(rawBody))) {
+      if (upstreamImage || capture?.delivery || (rawBody && /data:image\//i.test(rawBody))) {
         // Some gateways echo the bare encoded pixels without a data URL prefix.
         // Keep the recovery signal and numeric limit, never the upstream error text.
         const quotaStatus = getMaodouQuotaStatus(failure, { status: res.status, rawBody })
         const message = overflow
           ? overflowMessage
-          : getStatusInfo(quotaStatus)?.label ?? `图片请求失败（HTTP ${res.status}）`
+          : getStatusInfo(quotaStatus)?.label ?? `${upstreamImage ? "图片" : "附件"}请求失败（HTTP ${res.status}）`
         const code = overflow
           ? "context_length_exceeded"
           : quotaStatus ? `XCDZB${quotaStatus}` : MODEL_IMAGE_REQUEST_FAILED_CODE
@@ -4732,10 +4738,12 @@ export function createRetryingFetch(
       }
       if (retryTimeExpired()) return retryTimeoutResponse()
       try {
-        validateAccess?.()
+        validateAccess?.(new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)))
       } catch {
         clearRetry()
-        return Response.json({ error: { message: "当前任务的图片读取权限已失效" } }, { status: 403 })
+        const message = capture?.delivery
+          ? "附件接收端或读取权限已改变，请重新确认" : "当前任务的图片读取权限已失效"
+        return Response.json({ error: { message } }, { status: 403 })
       }
       // Backoff can cross the closing boundary even on an already created model.
       const rejection = beforeAttempt?.()
@@ -4771,7 +4779,8 @@ export function createRetryingFetch(
         const requestedStream =
           typeof init?.body === "string" && init.body.includes('"stream":true')
         // Observe only attempts submitted to fetch, after cancellation checks.
-        const sendFetch = capture ? withRawApiCallCapture(fetch, capture.threadId) : fetch
+        const sendFetch = capture && !capture.delivery
+          ? withRawApiCallCapture(fetch, capture.threadId) : fetch
         if (pendingRetry) {
           showRetry({ ...pendingRetry, phase: "requesting", delayMs: 0, retryAt: undefined })
         }
@@ -4781,7 +4790,10 @@ export function createRetryingFetch(
           delivery.attempt?.()
           deliveryInFlight = true
         }
-        const res = await sendFetch(input, { ...init, signal: attemptCtrl.signal })
+        const res = await sendFetch(input, {
+          ...init, signal: attemptCtrl.signal,
+          ...(capture?.delivery ? { redirect: "manual" as const } : {})
+        })
         observed = true
         observe({ attempt, status: res.status, elapsedMs: Date.now() - attemptStartedAt })
 
@@ -4795,10 +4807,7 @@ export function createRetryingFetch(
           void res.body?.cancel().catch(() => {})
           return retryTimeoutResponse()
         }
-        if (delivery && res.ok) {
-          delivery.confirmed?.()
-          deliveryConfirmed = true
-        } else if (delivery && res.status >= 400 && res.status < 500 && res.status !== 408) {
+        if (delivery && res.status >= 400 && res.status < 500 && res.status !== 408) {
           delivery.rejected?.(res.status)
         }
 
@@ -4810,9 +4819,14 @@ export function createRetryingFetch(
         // turn ("Received empty response from chat model call.") can be traced
         // back to the exact upstream response that produced it.
         console.log(
-          `[Runtime] fetch headers in ${Date.now() - attemptStartedAt}ms: status=${res.status}, stream requested=${requestedStream}, content-type=${imageRequest ? "omitted" : res.headers.get("content-type") ?? "unknown"}, request-id=${imageRequest ? "omitted" : res.headers.get("x-request-id") ?? "unknown"}`
+          `[Runtime] fetch headers in ${Date.now() - attemptStartedAt}ms: status=${res.status}, stream requested=${requestedStream}, content-type=${imageRequest || capture?.delivery ? "omitted" : res.headers.get("content-type") ?? "unknown"}, request-id=${imageRequest || capture?.delivery ? "omitted" : res.headers.get("x-request-id") ?? "unknown"}`
         )
 
+        if (capture?.delivery && res.status >= 300 && res.status < 400) {
+          clearRetry()
+          void res.body?.cancel().catch(() => {})
+          return new Response(null, { status: res.status })
+        }
         if (res.status < 400) {
           let response = res
           // Streaming successes go straight to the SDK. A buffered completion
@@ -4827,6 +4841,12 @@ export function createRetryingFetch(
             response = new Response(bytes, { status: res.status, statusText: res.statusText, headers })
           }
           clearRetry()
+          if (delivery && response.ok) {
+            return observeAttachmentAck(response, () => {
+              delivery.confirmed?.()
+              deliveryConfirmed = true
+            })
+          }
           return response
         }
         const policy = retryPolicy(res.status)
@@ -5123,7 +5143,7 @@ export function getModelInstance(
   maxRetryAttempts?: number,
   purpose: ModelInstancePurpose = "agent",
   captureThreadId?: string,
-  validateImageAccess?: () => void,
+  validateImageAccess?: (headers: Headers) => void,
   delivery?: FrozenDeliveryObserver
 ): ChatOpenAI {
   const apiKey = customConfig.apiKey
@@ -5159,6 +5179,7 @@ export function getModelInstance(
       ? () => getIdleModelServiceHoursRejection(customConfig)
       : undefined
   )
+  const cancellableFetch = withModelStreamCancellation(modelFetch)
 
   const baseFields = {
     model: resolvedModel,
@@ -5190,11 +5211,14 @@ export function getModelInstance(
     },
     ...getModelClientOptions(customConfig, {
       sessionId: captureThreadId,
-      fetch: withModelResponseDiagnostics(
-        withModelStreamCancellation(modelFetch),
-        { model: resolvedModel, purpose },
-        (diagnostic) => console.log("[Runtime][ModelResponse]", JSON.stringify(diagnostic))
-      )
+      // Upstream request IDs and MIME parameters can echo private attachment data.
+      fetch: delivery
+        ? cancellableFetch
+        : withModelResponseDiagnostics(
+            cancellableFetch,
+            { model: resolvedModel, purpose },
+            (diagnostic) => console.log("[Runtime][ModelResponse]", JSON.stringify(diagnostic))
+          )
     })
   }
 
@@ -5294,6 +5318,7 @@ export interface CreateAgentRuntimeOptions {
   onAttachmentDeliveryAttempt?: () => void
   onAttachmentDeliveryConfirmed?: () => void
   botHistory?: ChatImageBudgetOptions["botHistory"]
+  selectedTurnId?: string
   desktopHistory?: ChatImageBudgetOptions["desktopHistory"]
   attachmentDeliveryPreviouslyConfirmed?: boolean
   onAttachmentDeliveryRejected?: (status: number) => void
@@ -5555,6 +5580,10 @@ export interface RuntimeInteractionWaitHooks {
 export type AgentRuntime = ReturnType<typeof createAgent>
 
 export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Promise<DeepAgent> {
+  // A coordinator's tools can reopen earlier workers even with an empty turn prompt.
+  // Fail before assembling tools, system context or a compaction model on any retry.
+  if (options.selectedTurnId && options.agentMode === "coordinator")
+    throw new Error(COORDINATOR_SELECTION_ERROR)
   // Old sessions can retain workspace paths from another machine or deleted directories.
   await validateWorkspaceDirectory(options.workspacePath)
   options.abortSignal?.throwIfAborted()
@@ -5675,7 +5704,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   })()
   const managedExecution = options.managedExecution === true
   const autoBackgroundHandoff = options.autoBackgroundHandoff !== false
-  const memoryEnabledForThread = isPersonalMemoryEnabled(
+  const memoryEnabledForThread = !options.selectedTurnId && isPersonalMemoryEnabled(
     { sharedTaskContext },
     inheritedMemoryEnabled ?? isThreadMemoryEnabled(runtimeThreadMetadata)
   )
@@ -5755,10 +5784,25 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     ? threadId ? captureDesktopImageAccess(threadId) : undefined
     : activeImageScope?.validateAccess
   const validateDocument = options.validateChatDocument
-  const validateImageAccess = desktopImageScope && validateDocument
+  const validateMedia = desktopImageScope && validateDocument
     ? () => { validateDocument(); validateMediaScope?.() }
     : validateMediaScope
-  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId,
+  // The model ref alone survives edits to the endpoint and credentials.
+  const validateImageAccess = options.attachmentDelivery ? (headers: Headers) => {
+    validateMedia?.()
+    const current = getModelConfigByRef(customConfig.ref)
+    if (!current || (options.attachmentDelivery?.routeFingerprint !== undefined &&
+        (attachmentRouteFingerprint(current) !== options.attachmentDelivery.routeFingerprint ||
+         attachmentRouteFingerprint(current, headers) !== options.attachmentDelivery.routeFingerprint)) ||
+        current.ref !== customConfig.ref || current.baseUrl !== customConfig.baseUrl ||
+        current.apiKey !== customConfig.apiKey || current.model !== customConfig.model ||
+        current.transport !== customConfig.transport ||
+        (options.attachmentDelivery?.mode === "images" && !current.inputModalities?.includes("image")))
+      throw new Error("附件接收端发生变化，请重新确认")
+  } : validateMedia
+  // A restricted turn cannot continue the gateway's cached full-document session.
+  const modelSession = options.selectedTurnId ? randomUUID() : threadId
+  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, modelSession,
     validateImageAccess, options.attachmentDelivery ? {
       mode: requestImageMode,
       previouslyConfirmed: options.attachmentDeliveryPreviouslyConfirmed,
@@ -5766,12 +5810,15 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       confirmed: options.onAttachmentDeliveryConfirmed,
       rejected: options.onAttachmentDeliveryRejected
     } : undefined)
+  // Compaction is never proof that the user's primary request was delivered.
+  const summaryGuard = options.attachmentDelivery
+    ? { mode: "text" as const, previouslyConfirmed: true } : undefined
   const contextCompactionModel = getModelInstance(
     customConfig,
     retryHooks,
     maxRetryAttempts,
     "context-compaction",
-    threadId
+    modelSession, validateImageAccess, summaryGuard
   )
   const recoveryMaxOutputTokens = Math.min(
     customConfig.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
@@ -5782,7 +5829,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     retryHooks,
     maxRetryAttempts,
     "context-compaction",
-    threadId
+    modelSession, validateImageAccess, summaryGuard
   )
   const projectThreadDataDirectory = await getProjectThreadDataDirectory(workspacePath, threadId)
   const conversationHistoryPathPrefix = path.join(
@@ -7986,6 +8033,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     chatImageMessageScope: options.chatImageMessageScope,
     chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
       botHistory: options.botHistory,
+      selectedTurnId: options.selectedTurnId,
       desktopHistory: options.desktopHistory,
       historyOnly: requestImageMode === "history",
       textOnly: modelPurpose === "bot-skill-dispatch" || requestImageMode === "text" ||

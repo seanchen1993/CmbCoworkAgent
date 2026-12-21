@@ -1,5 +1,7 @@
 import { createRequire } from "node:module"
-import { visualPdf } from "../../../tests/support/document-attachment-fixtures.mjs"
+import { createHash } from "node:crypto"
+import AdmZip from "adm-zip"
+import { visualDocx, visualPdf, visualPptx } from "../../../tests/support/document-attachment-fixtures.mjs"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -67,6 +69,94 @@ function textBytes(value: string): ArrayBuffer {
 }
 
 describe("file attachment parser worker", () => {
+  const excerptOptions = { kind: "bytes", chatFile: true, fairText: true, localExcerpt: true } as const
+  const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64")
+
+  it("finds each same-name Word tail beyond both old limits without leaking it into the result", async () => {
+    const client = createClient()
+    const read = vi.fn<CaptureDraftPreview>()
+    for (const [i, marker] of ["甲版末尾", "乙版末尾"].entries()) {
+      const source = new AdmZip(visualDocx(Array(18).fill(pixel)))
+      const path = "word/document.xml"
+      const xml = source.readAsText(path).replace("</w:body>",
+        "<w:p><w:r><w:t>" + "字".repeat(MAX_DRAFT_PREVIEW_CHARS + 5) + "</w:t></w:r></w:p>" +
+        "<w:p><w:r><w:t>" + marker + "</w:t><w:br/><w:t>【图 12】🙂</w:t></w:r></w:p></w:body>")
+      source.updateFile(path, Buffer.from(xml))
+      const buffer = source.toBuffer()
+      const file = await client.parse({ ...excerptOptions, fileName: "同名.docx",
+        bytes: Uint8Array.from(buffer).buffer }, 96_000, "word-" + i, true, undefined, read)
+      expect(file.documentImages).toHaveLength(18)
+      expect(file.truncated).toBe(true)
+      expect(file.content).not.toContain(marker)
+      expect(file).not.toHaveProperty("excerpt")
+      const snapshot = read.mock.calls[i][0]
+      expect(snapshot.content).not.toContain(marker)
+      expect(snapshot.excerpt).toEqual({
+        parserVersion: 1, sha256: createHash("sha256").update(buffer).digest("hex"),
+        search: {
+          text: expect.stringContaining(marker + "\n【图 12】🙂"),
+          marks: expect.arrayContaining([[expect.any(Number), "第 20 段"]]),
+          partial: false
+        },
+        head: { location: "第 1 段", text: "Row 1" },
+        tail: { location: "第 20 段", text: marker + "\n【图 12】🙂" }
+      })
+    }
+  }, 20_000)
+
+  it("keeps complete text and physical CSV lines, excluding generated anchors and scripted HTML", async () => {
+    const client = createClient()
+    const read = vi.fn<CaptureDraftPreview>()
+    const samples = [
+      ["code", "first\r\n" + "a".repeat(32760) + "\r\nend🙂\r\n   ", "end🙂", "第 3 行"],
+      ["x.csv", "column,value\r\n1,\"a\"\"b\r\nc\"\r\n", "1,\"a\"\"b\r\nc\"", "第 2–3 行"],
+      ["x.html", "<p>ok</p><p>【图 1】<img src='data:image/png;base64,AAAA'>end</p>" +
+        "<script>secret</script>", "【图 1】end", "第 3 行"]
+    ]
+    for (const [i, [fileName, text, tail, location]] of samples.entries()) {
+      await client.parse({ ...excerptOptions, fileName, bytes: textBytes(text) }, 2, fileName,
+        true, undefined, read)
+      expect(read.mock.calls[i][0].excerpt?.tail).toEqual({ text: tail, location })
+    }
+  })
+
+  it("does not mistake an earlier line or page for the end when a limit is exceeded", async () => {
+    const client = createClient()
+    const read = vi.fn<CaptureDraftPreview>()
+    for (const [i, [fileName, bytes, reason]] of ([
+      ["long.txt", textBytes("first\n" + "😀".repeat(3073)), "过长"],
+      ["broken.csv", textBytes("first\n1,\"never closed\nlast"), "引号"],
+      ["encoding.txt", Uint8Array.of(97, 10, 98, 255).buffer, "编码"],
+      ["long.pptx", Uint8Array.from(visualPptx(pixel, 501)).buffer, "500 页"]
+    ] as const).entries()) {
+      await client.parse({ ...excerptOptions, fileName, bytes }, 20, fileName, false, undefined, read)
+      expect(read.mock.calls[i][0].excerpt?.tail).toBeUndefined()
+      expect(read.mock.calls[i][0].excerpt?.unavailable).toContain(reason)
+    }
+  }, 15_000)
+
+  it("records the source page and distinguishes scanned PDF pages", async () => {
+    const client = createClient()
+    const read = vi.fn<CaptureDraftPreview>()
+    for (const [fileName, source] of [
+      ["slide.pptx", visualPptx(pixel, 3)],
+      ["a.pdf", visualPdf(2)],
+      ["scan.pdf", visualPdf(2, true)]
+    ] as const) {
+      await client.parse({ ...excerptOptions, fileName, bytes: Uint8Array.from(source).buffer },
+        2, fileName, true, undefined, read)
+    }
+    expect(read.mock.calls[0][0].excerpt?.tail).toMatchObject({
+      text: "D3_SLIDE_3", location: expect.stringContaining("第 3 张幻灯片")
+    })
+    expect(read.mock.calls[1][0].excerpt?.tail).toMatchObject({
+      text: "D3_PAGE_2", location: expect.stringContaining("第 2 页文字层")
+    })
+    expect(read.mock.calls[1][0].visualNotice).toContain("不可见")
+    expect(read.mock.calls[2][0].excerpt?.tail).toBeUndefined()
+    expect(read.mock.calls[2][0].excerpt?.unavailable).toContain("文字")
+  })
+
   it("keeps the event loop alive only while a parse is running", async () => {
     const ports = () => process.getActiveResourcesInfo().filter(name => name === "MessagePort").length
     const before = ports()

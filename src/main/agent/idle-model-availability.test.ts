@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { createServer } from "node:http"
+import { once } from "node:events"
+import { checkpointAttachmentBoundary } from "../../shared/checkpoint-transcript"
 import { HumanMessage } from "@langchain/core/messages"
 import { ChatOpenAICompletions } from "@langchain/openai"
 import * as storage from "../storage"
-import { createRetryingFetch, getModelInstance } from "./runtime"
+import { createAgentRuntime, createRetryingFetch, getModelInstance } from "./runtime"
 import { isRetryableApiError, isRetryableManagedProviderError } from "./failover"
 
 const config = {
@@ -52,6 +55,115 @@ afterEach(() => {
 })
 
 describe("frozen attachment HTTP receipt", () => {
+  it("blocks coordinator context and tool setup for a selected checkpoint before model or summary work", async () => {
+    const checkpoint = { channel_values: { messages: [
+      { id: "selected", type: "human", content: "part", additional_kwargs: { cmb_selected_attachment: true } }
+    ] } }
+    const onFinalSystemPrompt = vi.fn()
+    const onContextCompaction = vi.fn()
+    const onCoordinatorNotificationAction = vi.fn()
+    for (const coordinatorTurnPrompt of [undefined, "OLD_WORKER_RESULT"]) {
+      await expect(createAgentRuntime({
+        threadId: "coordinator", workspacePath: process.cwd(), agentMode: "coordinator",
+        ...checkpointAttachmentBoundary(checkpoint, "selected"),
+        coordinatorTurnPrompt, onFinalSystemPrompt, onContextCompaction, onCoordinatorNotificationAction
+      })).rejects.toThrow("Agent Team")
+    }
+    expect(onFinalSystemPrompt).not.toHaveBeenCalled()
+    expect(onContextCompaction).not.toHaveBeenCalled()
+    expect(onCoordinatorNotificationAction).not.toHaveBeenCalled()
+  })
+
+  it.each([{}, { botGroupId: "group" }])(
+    "keeps idle Bot checkpoints on the host even after lease release (%j)", async extra => {
+      const { assertWorkConversationEntry } = await import("../bots/conversation-link-authority")
+      const id = "no-live-bot-lease"
+      const metadata = { botHostId: "local", botId: "owner", workspacePath: process.cwd(), ...extra }
+      expect(() => assertWorkConversationEntry(id, null, metadata)).toThrow("Bot 原任务")
+      expect(() => assertWorkConversationEntry(id, null, metadata, { source: "bot" })).not.toThrow()
+      expect(() => assertWorkConversationEntry(id, null, { workspacePath: process.cwd() })).not.toThrow()
+      const checkpoint = { channel_values: { messages: [
+        { type: "human", id: "selected", content: "tail", additional_kwargs: {
+          cmb_selected_attachment: true, cmb_chat_images_source: "bot"
+        } },
+        { type: "ai", content: "response" }
+      ] } }
+      expect(() => checkpointAttachmentBoundary(checkpoint, "selected")).toThrow("Bot 原任务")
+      expect(() => checkpointAttachmentBoundary(checkpoint, "resume:synthetic")).toThrow("选段所属消息")
+      expect(() => checkpointAttachmentBoundary(checkpoint)).toThrow("选段所属消息")
+      expect(checkpointAttachmentBoundary({ channel_values: { messages: [
+        ...checkpoint.channel_values.messages, { type: "human", id: "next", content: "other" }
+      ] } }, "resume:synthetic")).toBeUndefined()
+    }
+  )
+
+  it("preserves the exact selected turn on continuation without accepting image rights", () => {
+    const delivery = { version: 1, mode: "text", modelId: "route", capability: "text", omittedImages: 0 }
+    const meta = { cmb_selected_attachment: true,
+      cmb_attachment_delivery: { ...delivery, private: "never" } }
+    const checkpoint = { channel_values: { messages: [
+      { type: "human", id: "old", content: "previous" },
+      { type: "human", id: "selected", content: "part", additional_kwargs: meta }
+    ] } }
+    expect(checkpointAttachmentBoundary(checkpoint, "old")).toBeUndefined()
+    expect(checkpointAttachmentBoundary(checkpoint, "selected")).toEqual({
+      selectedTurnId: "selected"
+    })
+    meta.cmb_attachment_delivery.mode = "images"
+    expect(checkpointAttachmentBoundary(checkpoint, "selected")).toEqual({ selectedTurnId: "selected" })
+  })
+
+  it.each([307, 308, 503, 0])("keeps text attachments on the original route with status %i", async status => {
+    const urls: string[] = []
+    const server = createServer((req, res) => {
+      urls.push(req.url!)
+      req.resume()
+      if (!status) { res.destroy(); return }
+      res.writeHead(status, { location: "/other", "content-type": "text/plain" }).end("PRIVATE_TEXT")
+    })
+    server.listen(0, "127.0.0.1")
+    await once(server, "listening")
+    try {
+      const address = server.address()
+      if (!address || typeof address === "string") throw new Error("loopback")
+      const url = "http://127.0.0.1:" + address.port + "/original"
+      const onHttpAttempt = vi.fn()
+      const request = createRetryingFetch({ onHttpAttempt }, 4, { delivery: { mode: "text" } })
+      const sent = request(url, { method: "POST", body: "PRIVATE_TEXT" })
+      if (status) expect(await (await sent).text()).not.toContain("PRIVATE_TEXT")
+      else await expect(sent).rejects.toThrow()
+      await expect(request(url)).rejects.toThrow("待核对")
+      expect(urls).toEqual(["/original"])
+      expect(JSON.stringify(onHttpAttempt.mock.calls)).not.toContain("PRIVATE_TEXT")
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it.each([
+    ["text/html", "<html>login</html>", 200],
+    ["application/json", "", 200],
+    ["text/event-stream", ": heartbeat\n\n", 200],
+    ["text/event-stream", 'data: {"error":"failed"}\n\n', 200],
+    ["text/html", "redirect", 307]
+  ] as const)("leaves non-protocol replies unresolved for %s %s", async (mime, text, status) => {
+    const send = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async () =>
+      new Response(text, { status, headers: { "content-type": mime } }))
+    vi.stubGlobal("fetch", send)
+    const delivery = { attempt: vi.fn(), confirmed: vi.fn() }
+    const onHttpAttempt = vi.fn()
+    const request = createRetryingFetch({ onHttpAttempt }, 4, { delivery })
+    await (await request("http://localhost", { body: "PRIVATE" })).text()
+    expect(send.mock.calls[0][1]?.redirect).toBe("manual")
+    expect(delivery.attempt).toHaveBeenCalledOnce()
+    expect(delivery.confirmed).not.toHaveBeenCalled()
+    expect(onHttpAttempt).toHaveBeenCalled()
+    expect(JSON.stringify(onHttpAttempt.mock.calls)).not.toContain("PRIVATE")
+    await expect(request("http://localhost")).rejects.toThrow("待核对")
+    expect(send).toHaveBeenCalledOnce()
+  })
+
   it("continues an acknowledged turn with its original authorization and no second receipt", async () => {
     const callbacks = { previouslyConfirmed: true, mode: "text" as const, attempt: vi.fn(), confirmed: vi.fn() }
     const validateImageAccess = vi.fn()
@@ -65,16 +177,33 @@ describe("frozen attachment HTTP receipt", () => {
     expect(callbacks.confirmed).not.toHaveBeenCalled()
   })
 
+  it.each([503, 0])("never retries a tool follow-up after first acceptance (%i)", async status => {
+    const delivery = { attempt: vi.fn(), confirmed: vi.fn() }
+    const send = vi.fn(async () => {
+      if (!status) throw new TypeError("disconnected")
+      return new Response(null, { status })
+    }).mockResolvedValueOnce(Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }] }))
+    vi.stubGlobal("fetch", send)
+    const request = createRetryingFetch(undefined, 4, { delivery })
+    await (await request("http://localhost")).text()
+    expect(delivery.confirmed).toHaveBeenCalledOnce()
+    if (status) expect((await request("http://localhost")).status).toBe(503)
+    else await expect(request("http://localhost")).rejects.toThrow("disconnected")
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(delivery.attempt).toHaveBeenCalledOnce()
+  })
+
   it.each(["unknown", "rejected", "confirmed"])("records %s without automatic re-dispatch", async outcome => {
     const callbacks = { attempt: vi.fn(), confirmed: vi.fn(), rejected: vi.fn() }
     const send = vi.fn(async () => {
       if (outcome === "unknown") throw new TypeError("connection lost")
-      return new Response("fixture", { status: outcome === "rejected" ? 400 : 200 })
+      return Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }] },
+        { status: outcome === "rejected" ? 400 : 200 })
     })
     vi.stubGlobal("fetch", send)
     const fetch = createRetryingFetch(undefined, 4, { delivery: callbacks })
     if (outcome === "unknown") await expect(fetch("http://localhost", {})).rejects.toThrow("connection lost")
-    else await fetch("http://localhost", {})
+    else await (await fetch("http://localhost", {})).text()
     expect(callbacks.attempt).toHaveBeenCalledTimes(1)
     expect(callbacks.confirmed).toHaveBeenCalledTimes(outcome === "confirmed" ? 1 : 0)
     expect(callbacks.rejected).toHaveBeenCalledTimes(outcome === "rejected" ? 1 : 0)

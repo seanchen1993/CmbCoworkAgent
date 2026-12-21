@@ -53,6 +53,7 @@ export function displayFile(file: FileAttachment): FileAttachment {
   const { filename, content, mimeType, size, truncated } = file
   return {
     filename, filePath: "", content, mimeType, size, truncated,
+    ...(file.selectionLocation ? { selectionLocation: file.selectionLocation } : {}),
     ...(file.fileInfoOnly ? { fileInfoOnly: true } : {}),
     ...(file.figureAnchors?.length ? {
       figureAnchors: file.figureAnchors.map(({ index, start, end }) => ({ index, start, end }))

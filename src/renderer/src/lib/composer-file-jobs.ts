@@ -1,4 +1,5 @@
 import { rememberDraftDocument } from "./draft-document-tickets"
+import { initializeDraftSelection } from "./draft-selection"
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
@@ -283,8 +284,13 @@ export class ComposerFileJobs {
     this.patch(id, next)
     await this.start([next])
   }
-  add = async (inputs: ComposerFileInput[], mentions?: WorkspaceSubmission, admitted?: (ids: string[]) => unknown) => {
+  add = async (inputs: ComposerFileInput[], mentions?: WorkspaceSubmission, admitted?: (ids: string[]) => unknown,
+    mode?: "bot-original") => {
     if (!inputs.length || !this.live || !this.options().scope) { forgetPaste(inputs); return [] }
+    const owner = this.options().scope
+    if (mode && (owner?.kind !== "bot" || owner.groupId || owner.entry !== "bot-private" ||
+      !owner.fairText || mentions || inputs.some(input => input.kind !== "selected")))
+      throw new Error("请在 Bot 私聊中重新选择允许转交的原件。")
     const budget = this.options().budget()
     const pending = this.rows.filter(row => row.state !== "ready")
     const published = new Set(budget.jobIds)
@@ -318,12 +324,16 @@ export class ComposerFileJobs {
       forgetPaste(inputs.filter(input => input.kind === "clipboard-request"))
       return []
     }
-    await this.start(rows, Boolean(mentions && this.options().scope?.kind === "bot"))
+    await this.start(rows, Boolean(mentions && this.options().scope?.kind === "bot"), mode)
     return rows.map(row => row.id)
   }
-  private async start(rows: ComposerFileRow[], shareMentionText = false) {
-    const { scope, budget } = this.options()
-    if (!scope) return
+  private async start(rows: ComposerFileRow[], shareMentionText = false, mode?: "bot-original") {
+    const { scope: configured, budget } = this.options()
+    if (!configured) return
+    // Explicit legacy consent belongs to this picker batch only. Never persist
+    // it on the controller or inherit it on paste, retry or reselection.
+    const scope = { ...configured }
+    if (mode === "bot-original") delete scope.entry
     const reservable: ComposerFileRow[] = []
     for (const row of rows) {
       const input = this.inputs.get(row.id)
@@ -434,7 +444,8 @@ export class ComposerFileJobs {
       if (!this.current(id, attempt)) return
       this.options().validate?.(result)
       const { workspacePath, publish, retract } = this.options()
-      const tagged: TaggedFile = { ...result, attachmentId: id, draftJobId: id, draftJobAttempt: attempt }
+      const tagged: TaggedFile = { ...initializeDraftSelection(result, scope),
+        attachmentId: id, draftJobId: id, draftJobAttempt: attempt }
       if (workspacePath && input.kind === "workspace") {
         tagged.draftWorkspaceJob = workspacePath.replace(/[/\\]+$/, "") + "/" + input.filePath.replace(/^[/\\]+/, "")
         tagged.draftJobWorkspace = workspacePath

@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { attachmentSelectionEntrySchema, attachmentSelectionSchema } from "../../../shared/attachment-selection"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
 import { BOT_INPUT_FILE_ID_PATTERN } from "../../../shared/bots/input-files"
 
@@ -58,6 +59,9 @@ export const botDraftContentSchema = z.object({
         size: z.number().int().nonnegative(),
         truncated: z.boolean(),
         fairText: z.literal(true).optional(),
+        draftImageOnly: z.literal(true).optional(),
+        selectionEntry: attachmentSelectionEntrySchema.optional(),
+        selection: attachmentSelectionSchema.optional(),
         fileInfoOnly: z.literal(true).optional(),
         textSource: z.object({ firstAuthorOffset: z.number().int().nonnegative().nullable() }).optional(),
         embeddedImageCount: z.number().int().min(1).max(MAX_CHAT_IMAGE_REFERENCES).optional(),

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { ChatOpenAI, ChatOpenAICompletions } from "@langchain/openai"
 import { HumanMessage, ToolMessage } from "@langchain/core/messages"
+import { attachmentRouteFingerprint } from "./attachment-route"
 import { getModelConnection, getModelClientOptions } from "./connection"
 
 const state = vi.hoisted(() => ({ sapId: "12345678" as string | undefined }))
@@ -36,6 +37,36 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
+})
+
+describe("attachment route identity", () => {
+  it.each([true, false])("binds the actual SAP header before sending (gateway=%s)", async gateway => {
+    const model = { ...config, source: "custom" as const, id: "fixture",
+      transport: gateway ? config.transport : undefined }
+    const frozen = attachmentRouteFingerprint(model)
+    const send = vi.fn(async () => jsonReply())
+    const connection = getModelConnection(model, { fetch: async (_input, init) => {
+      if (attachmentRouteFingerprint(model, new Headers(init?.headers)) !== frozen)
+        return new Response(null, { status: 403 })
+      return send()
+    } })
+    state.sapId = "IT123456"
+    expect(attachmentRouteFingerprint(model)).not.toBe(frozen)
+    expect((await connection.fetch!(config.baseUrl)).status).toBe(403)
+    expect(send).not.toHaveBeenCalled()
+    state.sapId = " 12345678 "
+    expect((await connection.fetch!(config.baseUrl)).status).toBe(200)
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("does not bind unrelated SAP changes to an external model", () => {
+    const model = { ...config, source: "custom" as const, id: "fixture",
+      transport: undefined, baseUrl: "https://example.test/v1" }
+    const frozen = attachmentRouteFingerprint(model)
+    state.sapId = "IT123456"
+    expect(attachmentRouteFingerprint(model)).toBe(frozen)
+    expect(attachmentRouteFingerprint(model, new Headers())).toBe(frozen)
+  })
 })
 
 describe("idle gateway OpenAI transport", () => {

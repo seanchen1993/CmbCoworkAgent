@@ -133,6 +133,19 @@ describe("PDF chat attachments", () => {
     }
   })
 
+  it("rejects locked and damaged PDFs before publishing a new selection or preview", async () => {
+    const preview = vi.fn()
+    for (const input of [
+      fixture([text("SECRET")], "encrypted"),
+      new TextEncoder().encode("%PDF-1.7 SECRET").buffer,
+      new TextEncoder().encode("wrong format").buffer
+    ]) {
+      await expect(parseFileBytes("locked.pdf", input, 100, true, false, undefined,
+        { chatFile: true, fairText: true, localExcerpt: true }, preview)).rejects.toThrow(/加密、损坏/)
+    }
+    expect(preview).not.toHaveBeenCalled()
+  })
+
   it("limits page and visual work independently, retaining text on the 33rd visual page", async () => {
     const pages = Array.from(
       { length: 501 },

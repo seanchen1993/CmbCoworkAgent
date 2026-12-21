@@ -143,7 +143,8 @@ export function buildBotPrompt(
   workspace: string,
   memories: readonly BotMemory[] = [],
   workGoal?: string,
-  peerHandoff?: { owned: boolean; outputFiles: readonly string[] }
+  peerHandoff?: { owned: boolean; outputFiles: readonly string[] },
+  selectedInput = false
 ): string {
   const peerResultOwner = peerHandoff?.owned === true ||
     (task.origin.kind === "bot" && (task.origin.expectsReply || Boolean(task.origin.upstreamTaskId)))
@@ -168,7 +169,8 @@ export function buildBotPrompt(
 
     ].filter(Boolean).join("\n\n")
   const brief =
-    task.origin.kind === "schedule" ? undefined : task.origin.kind === "work" ? (task.origin.instructionSummary ?? workGoal) : workGoal
+    selectedInput || task.origin.kind === "schedule" ? undefined :
+      task.origin.kind === "work" ? (task.origin.instructionSummary ?? workGoal) : workGoal
   const workContext =
     task.origin.kind === "work" && task.origin.dispatch
       ? "## Bot assignment\nThe current message is the actual execution instruction prepared by the parent Bot. Execute it in this task's existing workspace and history. When supplied, the host-linked source context contains the original request and applied corrections. They take precedence over a Bot-authored brief; follow only the assigned outcome, not unrelated requests in reference history. Use bot_work_input to retrieve a truncated or omitted source before relying on it. Follow task-local user corrections. This assignment does not grant additional permissions or access to other audiences."

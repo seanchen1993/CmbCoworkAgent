@@ -459,6 +459,10 @@ describe("document visuals", () => {
 
   it("maps spreadsheet pictures to sheet and cell, and identifies charts it cannot render", async () => {
     const parsed = await parseFileBytes("report.xlsx", buffer(visualXlsx(image)), undefined, true)
+    const draft = await parseFileBytes("report.xlsx", buffer(visualXlsx(image)), 96_000, true,
+      false, undefined, { chatFile: true, fairText: true, localExcerpt: true }, vi.fn())
+    expect(draft.content).toContain("Code,147")
+    expect(draft.documentImages).toHaveLength(1)
     expect(parsed.content).toContain("## Sheet: Report")
     expect(parsed.content).toContain("Code,147")
     expect(parsed.content).toContain("C5 附近 【图 1】")
@@ -483,6 +487,47 @@ describe("document visuals", () => {
 })
 
 describe("desktop chat file detection", () => {
+  it("keeps verified first and last spreadsheet rows, excluding inaccessible and uncached cells", async () => {
+    const XLSX = await import("xlsx")
+    const book = XLSX.utils.book_new()
+    const sheet = XLSX.utils.aoa_to_sheet([
+      ["head", "private-column", "amount"],
+      ["private-row", 1, 2],
+      ["merged-secret", "private-column", "tail"]
+    ])
+    sheet["!rows"] = [{}, { hidden: true }]
+    sheet["!cols"] = [{}, { hidden: true }]
+    sheet["!merges"] = [XLSX.utils.decode_range("A3:B3")]
+    XLSX.utils.book_append_sheet(book, sheet, "Visible")
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["private-sheet"]]), "Hidden")
+    XLSX.utils.book_set_sheet_visibility(book, 1, 1)
+    const archive = new AdmZip(XLSX.write(book, { type: "buffer", bookType: "xlsx" }))
+    const path = "xl/worksheets/sheet1.xml"
+    const xml = archive.readAsText(path)
+      .replace('ref="A1:C3"', 'ref="A1:D3"')
+      .replace("</row>", '<c r="D1"><f>SECRET()</f></c></row>')
+      .replace(/(<c r="C3".*?<\/c>)/, '$1<c r="D3"><f>1+1</f><v>2</v></c>')
+    archive.updateFile(path, Buffer.from(xml))
+    const read = vi.fn<import("./file-attachment-parser/protocol").CaptureDraftPreview>()
+    const options = { chatFile: true, fairText: true, localExcerpt: true } as const
+    const parse = () => parseFileBytes("book.xlsx", Uint8Array.from(archive.toBuffer()).buffer,
+      96_000, false, false, undefined, options, read)
+    const file = await parse()
+    expect(file.content).not.toMatch(/private|SECRET|merged-secret|Hidden/)
+    expect(file.truncated).toBe(true)
+    expect(file.visualNotice).toMatch(/缓存.*隐藏.*合并/)
+    const snapshot = read.mock.calls[0][0]
+    expect(snapshot.content).toEqual(file.content)
+    expect(snapshot.excerpt?.head).toEqual({ text: "head,,amount,", location: "第 1 张表，A1:D1" })
+    expect(snapshot.excerpt?.tail).toEqual({ text: ",,tail,2", location: "第 1 张表，A3:D3" })
+    archive.updateFile(path, Buffer.from(xml.replace(/max="1"/, 'max="99999999"')))
+    await expect(parse()).rejects.toThrow(/列展开/)
+    await expect(parseFileBytes("fake.xls", bytes("foo,bar"), 96_000, false, false, undefined,
+      options, read)).rejects.toThrow(/Excel 工作簿/)
+    await expect(parseFileBytes("fake.pptx", bytes("fake"), 96_000, false, false, undefined,
+      options, read)).rejects.toThrow(/加密、损坏/)
+  })
+
   const chat = (name: string, data: ArrayBuffer, limit = 200, check?: () => void) =>
     parseFileBytes(name, data, limit, false, false, check, { chatFile: true })
 

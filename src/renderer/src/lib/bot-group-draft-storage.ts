@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { botAttachmentSelectionsSchema } from "../../../shared/attachment-selection"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../shared/file-attachment"
 import { pruneBotEditorLayouts } from "./bot-editor-layout"
 import {
@@ -42,6 +43,7 @@ const savedDraft = botDraftContentSchema.extend({
       targets: z.string().max(4096),
       literalAttachments: z.literal(true).optional(),
       attachmentSubmission: z.object({
+        selections: botAttachmentSelectionsSchema.optional(),
         userText: z.string().max(30_000),
         parts: z.array(z.discriminatedUnion("type", [
           z.object({ type: z.literal("text"), text: z.string().max(30_000) }),
@@ -51,6 +53,7 @@ const savedDraft = botDraftContentSchema.extend({
         recipients: z.array(z.object({ botId: identifier, scope: z.object({
           version: z.literal(1), mode: z.enum(["images", "text"]), modelId: z.string().min(1),
           capability: z.enum(["vision", "text", "undeclared", "catalog-unavailable"]),
+          routeFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
           omittedImages: z.number().int().nonnegative(),
           textPlan: z.object({
             chars: z.number().int().min(0).max(MAX_ATTACHMENT_TOTAL_CHARS),

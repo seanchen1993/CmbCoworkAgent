@@ -138,6 +138,7 @@ async function retainedAttachment(input: {
   signal?: AbortSignal
   lane?: string
   onPreview?: CaptureDraftPreview
+  localExcerpt?: true
 } & ({ readBytes: () => Promise<ArrayBuffer> } | { readText: (maxChars: number) => Promise<AttachmentText> })): Promise<FileAttachment> {
   const privateDocument = input.assertVisualInput && isPagedChatDocument(input.filename)
   const reference = input.privateGroupInput || privateDocument ? "" : retainedAttachmentReference(input.target.id, input.managed)
@@ -163,6 +164,7 @@ async function retainedAttachment(input: {
     else {
       const client = getFileAttachmentParserClient()
       const source = { kind: "bytes" as const, fileName: input.filename, bytes: await input.readBytes(),
+        ...(input.localExcerpt ? { fairText: true as const, localExcerpt: true as const } : {}),
         ...(chatFile ? { chatFile: true as const } : {}) }
       const lane = input.lane ?? "bot-attachment:" + input.owner
       // Always classify a desktop selection, even if the path prefix used up its text budget.
@@ -796,7 +798,7 @@ export function registerBotFileHandlers(
           throw new BotError("INVALID_INPUT", "文件引用不属于此 Bot 工作区")
         return { root: workspace, path: await resolveBotWorkspaceFile(workspace, fileId(value)) }
       },
-      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview }) {
+      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, selectionEntry, onPreview }) {
         const check = () => { signal.throwIfAborted(); assertCurrent(); assertOwner() }
         check()
         const filename = item.source.kind === "bytes" ? botImportFilename(sourceName) : sourceName
@@ -808,11 +810,14 @@ export function registerBotFileHandlers(
         // a workspace copy. The parser takes ownership of its transfer buffer.
         const document = !directImage && !isVisualDocumentPath(filename) && !/\.xls$/i.test(filename)
           ? await getFileAttachmentParserClient().parse({
-              kind: "bytes", fileName: filename, bytes: bytes.slice(0), chatFile: true, fairText
+              kind: "bytes", fileName: filename, bytes: bytes.slice(0), chatFile: true, fairText,
+              ...(selectionEntry ? { localExcerpt: true as const } : {})
             }, maxLength, "bot-file-job:" + jobToken, false, signal, onPreview)
           : undefined
         check()
-        const privateInput = directImage || !!group || isPagedChatDocument(filename) || !!document?.fileInfoOnly
+        // A later selection may narrow the upload. Do not publish a workspace copy first.
+        const privateInput = !!selectionEntry || directImage || !!group ||
+          isPagedChatDocument(filename) || !!document?.fileInfoOnly
         const locked = <T>(op: () => Promise<T>): Promise<T> => work
           ? withThreadMutationLeaseLock(lease, async () => { check(); return op() }) : op()
         const managed = usesManagedWorkAttachmentStorage(work)
@@ -837,12 +842,17 @@ export function registerBotFileHandlers(
           attachment = await retainedAttachment({
             target: { id: reference, path: prepared.path }, filename, size: prepared.size, maxChars: maxLength,
             owner: event.sender.id, signal, lane: "bot-file-job:" + jobToken, onPreview, managed, privateGroupInput: privateInput || fairText,
+            localExcerpt: selectionEntry ? true : undefined,
             visualOnly: maxLength === 0, assertVisualInput: () => { check(); imageWindow(event) },
             ...(document
               ? { readText: async (budget: number) => fitDocumentExcerpt(document, budget) }
               : { readBytes: async () => bytes })
           })
           if (fairText && !attachment.fileInfoOnly) attachment.fairText = true
+          if (selectionEntry && !attachment.fileInfoOnly) {
+            attachment.selectionEntry = selectionEntry
+            attachment.botDocumentVersion = 1
+          }
           if (textLimitWithImages && attachment.embeddedImageCount) {
             const limit = await textLimitWithImages(attachment.embeddedImageCount)
             const prefix = reference ? retainedAttachmentReference(reference, managed).length : 0

@@ -806,6 +806,33 @@ export function filterNewCheckpointReplayMessages(
   })
 }
 
+/** Restore restrictions only from the exact user message. Never reconstruct
+ * image rights, tool grants or a delivery confirmation from the checkpoint. */
+export function checkpointAttachmentBoundary(checkpoint: unknown, messageId?: string): {
+  selectedTurnId: string
+  attachmentDelivery?: never
+} | undefined {
+  const messages = getCheckpointMessages(checkpoint)
+  const index = messageId ? getCheckpointUserMessageIndex(checkpoint, messageId) : -1
+  const item = messages[index]
+  if (!isRecord(item) || !messageId) {
+    // After a restart, a synthetic turn ID may remain if the original fork
+    // marker is missing. Never infer the sender or route from the last row.
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const prior = messages[i]
+      if (!isRecord(prior) || getMessageRole(prior) !== "user") continue
+      if (getAdditionalKwargs(prior)?.cmb_selected_attachment === true)
+        throw new Error("无法确认选段所属消息，请重新选择附件。")
+      break
+    }
+    return
+  }
+  const meta = getAdditionalKwargs(item)
+  if (meta?.cmb_selected_attachment !== true) return
+  if (meta.cmb_chat_images_source === "bot") throw new Error("请从 Bot 原任务继续。")
+  return { selectedTurnId: messageId }
+}
+
 export function getCheckpointUserMessageIndex(checkpoint: unknown, messageId: string): number {
   return getCheckpointMessages(checkpoint).findIndex(
     (message, index) =>

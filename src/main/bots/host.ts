@@ -2,6 +2,7 @@ import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/im
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { getThreadCore } from "../db"
 import { assertBotParts, botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
+import { desktopSendReceipt } from "./attachment-projection"
 import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode, getStoredBotContextBudget } from "../storage"
@@ -55,6 +56,7 @@ import {
   type BotSkillWorkspaceTarget,
   type BotWorkWorkspacePort,
   type BotWorkItem,
+  type BotWorkReceipt,
   type BotWorkSummary,
   type BotWorkControlInput,
   type BotWorkInteraction,
@@ -280,7 +282,8 @@ export class LocalBotHost {
       (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16)
     )
       throw new Error("Invalid Bot concurrency")
-    store.attachmentEndpoint = (bot, work, hasImages) => {
+    store.attachmentEndpoint = (bot, work, hasImages, frozenModelId) => {
+      if (frozenModelId) return resolveAttachmentEndpoint(frozenModelId, true, hasImages)
       const metadata = work?.conversation ? JSON.parse(getThreadCore(work.threadId)?.metadata || "{}") : undefined
       const selected = work?.conversation ? botWorkFollowsGlobalModel(metadata) ? undefined : metadata.model : bot.modelRef
       const fallback = selected ? undefined : getAvailableModelConfigOrDefault()
@@ -1751,9 +1754,11 @@ export class LocalBotHost {
     this.requireRunning()
     input = parseCreateBotWork(input)
     const task = source ? this.workToolSource(source.taskId) : undefined
+    const forCaller = (receipt: BotWorkReceipt) =>
+      source ? receipt : { ...receipt, task: desktopSendReceipt(receipt.task) }
     // Replay before IO: moving a project or deleting a directory must not create a second work.
     const existing = this.store.workCreationReceipt(input, source)
-    if (existing) return existing
+    if (existing) return forCaller(existing)
     if (input.workspace && !this.runtime.workspaces)
       throw new BotError("CONFLICT", "当前主机不支持选择任务工作目录")
     const groupDefault = !input.workspace &&
@@ -1778,7 +1783,7 @@ export class LocalBotHost {
     const receipt = this.store.createWork(input, source, workspace)
     this.changed()
     this.wake()
-    return receipt
+    return forCaller(receipt)
   }
   async workProjects(taskId: string, query?: string, cursor?: number) {
     const validate = () => {
@@ -2874,8 +2879,9 @@ export class LocalBotHost {
   /** Direct input from a private desktop task composer requires user control. */
   sendDesktopMessage(input: SendBotMessageInput): BotTask | Promise<BotTask> {
     const result = this.enqueueDesktopMessage(input)
-    return result instanceof Promise
+    const admitted = result instanceof Promise
       ? result.then(task => this.waitForDesktopImageInput(task)) : this.waitForDesktopImageInput(result)
+    return admitted instanceof Promise ? admitted.then(desktopSendReceipt) : desktopSendReceipt(admitted)
   }
 
   private enqueueDesktopMessage(input: SendBotMessageInput): BotTask | Promise<BotTask> {

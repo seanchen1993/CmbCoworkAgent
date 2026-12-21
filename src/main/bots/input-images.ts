@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { attachmentLabelRanges, fileInfoPositions, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
 import { restrictBotOriginal, taskInputAttachment } from "./input-files"
 import { excerptFile } from "../../shared/bots/attachment-excerpts"
-import { canReadGroupOriginal, frozenBotInputs, withoutOriginalReference } from "./attachment-delivery"
+import { botFrozenScope, canReadGroupOriginal, frozenBotInputs, withoutOriginalReference } from "./attachment-delivery"
 import { hasAuthoredAttachmentText } from "../../shared/attachment-delivery"
 import type { BotTask } from "../../shared/bots/contracts"
 import { botInputImageCount, hasBotInputImages, isBotImageInput, type BotInputFile } from "../../shared/bots/input-files"
@@ -32,7 +32,8 @@ export function botStageKey(task: BotTask, file: BotInputFile) {
 
 function imageKey(task: BotTask, file: BotInputFile, index: number) {
   const key = botStageKey(task, file)
-  return isBotImageInput(file) ? key : JSON.stringify([key, index])
+  const ordinal = file.attachment?.selection?.figures[index]
+  return isBotImageInput(file) ? key : JSON.stringify([key, ordinal ? ordinal - 1 : index])
 }
 
 export function botTaskParts(task: Pick<BotTask, "origin">) {
@@ -43,11 +44,6 @@ export function botTaskParts(task: Pick<BotTask, "origin">) {
 
 export function compileBotParts(task: BotTask, parts: AttachmentPartV2[], files: readonly BotInputFile[]) {
   return compileProjectedParts(task, parts, frozenBotInputs(task, files))
-}
-
-/** The parent plan has already been checked in full before withholding these originals. */
-export function compileTransferredBotPart(task: BotTask, part: AttachmentPartV2, projected: readonly BotInputFile[]) {
-  return compileProjectedParts(task, [part], projected).message
 }
 
 function compileProjectedParts(task: BotTask, parts: AttachmentPartV2[], files: readonly BotInputFile[]) {
@@ -117,8 +113,15 @@ export function botV2InputIds(task: BotTask, files: readonly BotInputFile[], bod
 }
 
 export function botBoundImageIds(task: BotTask, files: readonly BotInputFile[]) {
-  return new Set(files.flatMap(file => Array.from({ length: botInputImageCount(file) },
-    (_, index) => chatImageIdForKey(imageKey(task, file, index)))))
+  const scope = botFrozenScope(task)
+  if (scope?.mode === "text") return new Set<string>()
+  return new Set(files.flatMap(file => {
+    const selection = scope?.textPlan?.selections?.find(item => item.inputId === file.id)?.selection
+    if (selection && !file.attachment?.selection)
+      return selection.figures.map(n => chatImageIdForKey(imageKey(task, file, n - 1)))
+    return Array.from({ length: botInputImageCount(file) },
+      (_, index) => chatImageIdForKey(imageKey(task, file, index)))
+  }))
 }
 
 /** Reopen the trusted snapshot through a stable descriptor. Verify the very bytes being decoded. */
@@ -131,8 +134,9 @@ export async function prepareBotInputImages(
   stage = stageChatImage,
   releases?: Set<() => Promise<void>>
 ): Promise<SubmittedChatImage[]> {
-  const candidates = authorizedFiles.filter(hasBotInputImages)
   const parts = botTaskParts(task)
+  const inputs = parts ? frozenBotInputs(task, authorizedFiles) : authorizedFiles
+  const candidates = inputs.filter(hasBotInputImages)
   const accepted = new Set(botV2InputIds(task, authorizedFiles, body) ?? retainedInputFileIds(candidates, body, task))
   const byId = new Map(candidates.map(file => [file.id, file]))
   const ordered = parts ? parts.flatMap(p => p.type === "attachment" && byId.has(p.attachmentId) ? [byId.get(p.attachmentId)!] : []) : candidates
@@ -161,13 +165,17 @@ export async function prepareBotInputImages(
             const key = "bot-visual:" + botStageKey(task, file)
             const client = getFileAttachmentParserClient()
             const read = botFigureRead(file.attachment, botInputImageCount(file))
+            const page = read.page
             const parsed = await client.parse({ kind: "bytes", fileName: file.file.filename, bytes: input,
-              ...read.options }, undefined, key, read.page ?? true, signal)
-            if (parsed.documentImages?.length !== botInputImageCount(file))
+              ...read.options }, undefined, key, page ?? true, signal)
+            if (parsed.documentImages?.length !== botInputImageCount(file) ||
+                (page && parsed.documentImages.some((image, index) =>
+                  image.index !== index || page.sources[index] !== image.sourceIndex)))
               throw new Error("文档内嵌图片与上传版本不一致，请重新上传")
             return parsed.documentImages.map(image => ({
               ...image, name: "embedded" + image.extension,
-              filename: documentImageLabel(file.file.filename.slice(0, 430), image.index) + "（" + file.id + "）"
+              filename: documentImageLabel(file.file.filename.slice(0, 430),
+                (file.attachment?.selection?.figures[image.index] ?? image.index + 1) - 1) + "（" + file.id + "）"
             }))
           })()
       for (const image of images) {

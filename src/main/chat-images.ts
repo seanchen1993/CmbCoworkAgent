@@ -699,9 +699,11 @@ function resumableImageReceipt(threadId: string, messageId: string) {
 }
 
 /** Checkpoint continuations can finish the first provider submission only while its receipt proves no attempt. */
-export function continuedChatAttachmentDelivery(threadId: string, messageId: string) {
+export function continuedChatAttachmentDelivery(threadId: string, messageId: string, selected = false) {
   const record = storedImageSubmission(threadId, messageId, true)
   const delivery = record?.receipt.attachmentDelivery
+  if (selected && (!delivery?.routeFingerprint || record?.receipt.source === "bot"))
+    throw new Error("无法核实选段消息的原始投递记录，请重新选择附件。")
   if (!record || !delivery || record.receipt.source === "bot") return
   if (!matchesSubmissionScope(record.scope, currentSubmissionScope(threadId))) throw new Error("附件投递归属已变更")
   const { assertCurrent } = captureOrdinaryImageDraft(threadId, undefined, () => {})
@@ -795,7 +797,8 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
     Boolean(request.managedExecution), Boolean(request.coordinatorInternalNotification)]
   const scoped = [...fingerprint, sourceScope.workspace, sourceScope.incarnation]
   const digest = delivery ? "v4:" + submissionDigest([...scoped, delivery.version, delivery.mode,
-    delivery.modelId, delivery.capability, delivery.omittedImages, request.attachmentInputs?.userText,
+    delivery.modelId, delivery.capability, delivery.omittedImages,
+    ...(delivery.routeFingerprint ? [delivery.routeFingerprint] : []), request.attachmentInputs?.userText,
     request.attachmentInputs?.allowTextOnly, request.attachmentInputs?.files.map(file => [file.filename, file.filePath,
       file.mimeType, file.size, file.truncated, file.content, file.sourceSeal, file.textSource?.firstAuthorOffset]),
     chatImages.map(ref => [ref.group, ref.parentAttachmentId, ref.figureIndex]),
@@ -1104,7 +1107,10 @@ export async function copyBoundChatImages(source: string, target: string, messag
     assertTarget()
     if (JSON.stringify(receipt) !== JSON.stringify(chatImageHistoryProjection(source, messageId))) throw new Error("分叉消息已变更")
     writeImageReceipt(target, messageId, "fork:" + submissionDigest([source, messageId, previews, receipt.attachmentDelivery]), {
-      preparedText: receipt.preparedText, images: receipt.images,
+      // Keep local preview ownership, but a fork cannot inherit the prepared
+      // model body of a rejected, interrupted or otherwise unconfirmed request.
+      preparedText: !receipt.attachmentDelivery || receipt.deliveryStatus === "confirmed"
+        ? receipt.preparedText : undefined, images: receipt.images,
       ...(receipt.attachmentDelivery ? { previewImages: previews, attachmentDelivery: receipt.attachmentDelivery,
         deliveryStatus: receipt.deliveryStatus } : {}),
       scope: currentSubmissionScope(target)

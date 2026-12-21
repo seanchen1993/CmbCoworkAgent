@@ -368,7 +368,12 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   const images = [1, 2, 3, 4].map(index => ({ ...image, image: { ...image.image, id: `10000000-2000-4000-8000-00000000012${index}` } }))
   const report = { ...file, filename: "signed.docx", textSource: { firstAuthorOffset: 0 }, sourceSeal: "main-issued-proof",
     embeddedImageCount: 1, embeddedImages: [image.image] }
-  original.session.publish({ draftInput: "compare", draftAttachments: [report, ...images] })
+  const scan = { ...report, filename: "scan.docx", content: "", truncated: true,
+    fairText: true as const, selectionEntry: "ordinary" as const, draftImageOnly: true as const,
+    selection: { entry: "ordinary" as const, text: "auto" as const, figures: [1] },
+    draftTextToken: crypto.randomUUID(), attachmentId: crypto.randomUUID(),
+    textSource: { firstAuthorOffset: null }, embeddedImages: [{ ...image.image, id: crypto.randomUUID() }] }
+  original.session.publish({ draftInput: "compare", draftAttachments: [report, scan, ...images] })
   original.close()
   expect(values.size).toBe(1)
   expect(original.errors).toEqual([])
@@ -379,7 +384,7 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   expect(recreated.session.state().draftAttachments).toEqual([])
   recreated.close()
   const recovered = open(row, "/original")
-  expect(recovered.session.state().draftAttachments).toEqual([report, ...images])
+  expect(recovered.session.state().draftAttachments).toEqual([report, scan, ...images])
   expect(recovered.session.state().draftInput).toBe("compare")
   recovered.session.publish({ draftAttachments: [], draftInput: "" })
   expect(values.size).toBe(0)
@@ -569,7 +574,9 @@ describe("drafts that remain with an unlinked native thread", () => {
     const saveError = vi.fn()
     const close = bindDetachedBotThreadDraft(ordinary.context, ref.threadId, row, saveError, vi.fn())!
     const fixed = { ...file, attachmentId: crypto.randomUUID(), draftJobId: crypto.randomUUID(), draftJobAttempt: 1 }
-    const textFile = { ...fixed, draftTextToken: crypto.randomUUID(), fairText: true as const, sourceSeal: "a".repeat(64) }
+    const textFile = { ...fixed, draftTextToken: crypto.randomUUID(), fairText: true as const,
+      selectionEntry: "ordinary" as const, selection: { entry: "ordinary" as const, text: "auto" as const, figures: [] },
+      sourceSeal: "a".repeat(64) }
     vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw Error("Quota") })
     ordinary.actions.setDraftAttachments([attachment, textFile])
     expect(saveError).toHaveBeenLastCalledWith(expect.stringContaining("暂未保存"))
@@ -598,6 +605,14 @@ describe("drafts that remain with an unlinked native thread", () => {
       error => expect(error).toBeNull(), "new-work", ref)
     expect(linked.state().draftAttachments).toEqual([attachment, { ...fixed, originalUnavailable: true }])
     stop()
+  })
+
+  it("rejects linking a selected passage instead of transferring its original draft text", () => {
+    const original = fixture()
+    original.publish({ draftInput: "read", draftAttachments: [
+      { ...file, selectionEntry: "ordinary", selection: { entry: "ordinary", text: "tail", figures: [] } }
+    ] })
+    expect(() => preserveLinkComposerDraft(original.context, ref)).toThrow("无法转交")
   })
 
   it.each(["\\", "\r", "\n"])("links a POSIX name containing %j as a path-free excerpt", async separator => {
@@ -956,6 +971,45 @@ describe("drafts that remain with an unlinked native thread", () => {
     })
     await expect(f.complete()).rejects.toThrow("关联未完成")
     expect(JSON.parse(values.get(key)!).draft.text).toBe("Newer draft")
+  })
+
+  it("requires cancelling a restored reply before sending a new ordinary excerpt after unlink", () => {
+    const original = fixture()
+    const unbind = bindBotConversationDraft(original.context, "local", "owner", ref.threadId,
+      error => expect(error).toBeNull(), "old-work", ref)
+    original.publish({ draftInput: "检查末段", draftBotReplyTo: quote })
+    unbind()
+    preserveUnlinkComposerDraft(fixture().context, link)
+
+    const ordinary = fixture()
+    const close = bindDetachedBotThreadDraft(ordinary.context, ref.threadId, row,
+      error => expect(error).toBeNull(), vi.fn())!
+    const attachmentId = crypto.randomUUID()
+    ordinary.actions.setDraftAttachments([{ ...file, attachmentId, fairText: true,
+      sourceSeal: "a".repeat(64), draftTextToken: crypto.randomUUID(), selectionEntry: "ordinary",
+      selection: { entry: "ordinary", text: "tail", figures: [] } }])
+    const restored = (): QueuedMessage => {
+      const { draftInput: text, draftAttachments: files, draftBotReplyTo } = ordinary.state()
+      return { id: "new", text, created_at: new Date(1), updated_at: new Date(1),
+        botReplyTo: draftBotReplyTo ?? undefined, attachmentInputs: {
+          userText: text, files, allowTextOnly: false,
+          partsV2: [{ type: "text", text }, { type: "attachment", attachmentId }]
+        } }
+    }
+    expect(restored().botReplyTo).toEqual(quote)
+    expect(() => getQueuedModelContent(restored())).toThrow("移除引用")
+    const side = { ...restored(), botReplyTo: undefined, attachmentSideReferences: [{ text: quote.text }] }
+    expect(() => getQueuedModelContent(side, "workbench", "verified")).toThrow("移除引用")
+    expect(getQueuedModelContent(side, "bot", "verified")).toContain(quote.text)
+    ordinary.actions.setDraftBotReplyTo(null)
+    close()
+    const cold = fixture()
+    const stop = bindDetachedBotThreadDraft(cold.context, ref.threadId, row,
+      error => expect(error).toBeNull(), vi.fn())!
+    expect(cold.state().draftBotReplyTo).toBeNull()
+    expect(cold.state().draftAttachments[0].selection?.text).toBe("tail")
+    expect(getQueuedModelContent(restored())).toBe("检查末段\n\n核验.csv\namount\n38.55")
+    stop()
   })
 
   it("keeps the exact unsent selection and other composer fields across cold unlink", () => {

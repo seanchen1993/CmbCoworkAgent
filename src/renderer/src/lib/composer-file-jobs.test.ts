@@ -1,4 +1,7 @@
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { FileJobChip } from "../components/chat/FileJobChip"
 import { ComposerFileJobs, fileJobId, holdsFileJob, orderedComposerFileRows, readComposerPaste, workspaceCandidateInput } from "./composer-file-jobs"
 import { searchWorkspaceMentionFiles } from "../features/mentions/at-file-mention-index"
 import { workspaceMentionDraftView } from "../features/mentions/atFileAttachments"
@@ -58,6 +61,58 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("ordered composer file jobs", () => {
+  it("shows a named card on admission but keeps preview and sending gated by acceptance", async () => {
+    const { jobs, api, files } = fixture()
+    const bytes = deferred<ArrayBuffer>()
+    const accepted = deferred<void>()
+    const input = upload("report.docx")
+    vi.spyOn(input.file, "arrayBuffer").mockImplementation(() => bytes.promise)
+    api.acceptJob.mockImplementationOnce(() => accepted.promise)
+
+    const pending = (state: string, status: string) => {
+      const [row] = orderedComposerFileRows(files(), jobs.snapshot())
+      if (!("job" in row)) throw new Error("Published an unacknowledged attachment")
+      const html = renderToStaticMarkup(createElement(FileJobChip, {
+        job: row.job, controller: jobs, onReselect: vi.fn()
+      }))
+      expect(html).toContain(`data-file-job-state="${state}"`)
+      expect(html).toContain("data-draft-attachment")
+      expect(html).toContain(">report.docx</span>")
+      expect(html).toContain(status)
+      expect(html).not.toContain("data-file-card")
+      expect(html.includes("取消读取 report.docx")).toBe(state !== "saving")
+      expect(jobs.hasUnresolved()).toBe(true)
+    }
+
+    const batch = jobs.add([input])
+    pending("waiting", "等待处理")
+    await vi.waitFor(() => expect(jobs.snapshot()[0].state).toBe("reading"))
+    pending("reading", "读取或解析中")
+    bytes.resolve(new ArrayBuffer(1))
+    await vi.waitFor(() => expect(api.acceptJob).toHaveBeenCalledOnce())
+    pending("saving", "正在保存到草稿")
+    accepted.resolve()
+    await batch
+    expect(jobs.hasUnresolved()).toBe(false)
+    expect(orderedComposerFileRows(files(), jobs.snapshot())).toEqual([{ file: files()[0], index: 0 }])
+  })
+
+  it("limits explicit Bot original consent to one private picker batch", async () => {
+    const { jobs, api, budget } = fixture()
+    const options = { key: "current", budget: () => budget, publish: vi.fn(), retract: vi.fn() }
+    const scope = { kind: "bot" as const, botId: "bot", entry: "bot-private" as const, fairText: true as const }
+    const picked = { kind: "selected" as const, filePath: "/file", grant: "one" }
+    jobs.configure({ ...options, scope })
+    await jobs.add([picked], undefined, undefined, "bot-original")
+    expect(api.reserveJobs.mock.calls[0][0]).toEqual({ kind: "bot", botId: "bot", fairText: true })
+    await jobs.add([{ ...picked, grant: "two" }])
+    expect(api.reserveJobs.mock.calls[1][0]).toEqual(scope)
+    await expect(jobs.add([upload("drop.txt")], undefined, undefined, "bot-original")).rejects.toThrow("私聊")
+    jobs.configure({ ...options, scope: { ...scope, groupId: "g", entry: "bot-group" } })
+    await expect(jobs.add([picked], undefined, undefined, "bot-original")).rejects.toThrow("私聊")
+    expect(api.reserveJobs).toHaveBeenCalledTimes(2)
+  })
+
   it("keeps all Bot @file candidates when earlier previews used the entire excerpt budget", async () => {
     const { jobs, api, budget } = fixture()
     budget.chars = 96_000

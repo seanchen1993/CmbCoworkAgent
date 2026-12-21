@@ -1,10 +1,13 @@
 import { useEffect, useRef } from "react"
+import { usesDraftExcerpt } from "../../../shared/attachment-selection"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import type { FileJobTicket } from "../../../shared/file-jobs"
+import type { QueuedMessage } from "../types"
 
 // Never serialize a preview capability into a draft, queue, or outgoing prompt.
 // Immutable replacements during draft handoff may keep the same selection and proof.
 const tickets = new Map<string, FileJobTicket>()
+const botInputs = new WeakMap<FileJobTicket, string>()
 
 // Legacy text jobs have no signed excerpt. Bind only the live imported object,
 // never a recovered copy that merely carries the same name and attachment ID.
@@ -30,6 +33,7 @@ export function rememberDraftDocument(file: FileAttachment, ticket: FileJobTicke
   if (tickets.has(key)) release(key)
   if (tickets.size >= 512) release(tickets.keys().next().value!)
   tickets.set(key, ticket)
+  if (file.botInputId) botInputs.set(ticket, file.botInputId)
 }
 
 export function getDraftDocumentTicket(file: FileAttachment) {
@@ -65,11 +69,25 @@ export function releaseDraftDocuments(expired: readonly FileAttachment[], live: 
 export function useDraftDocumentLifetime(
   owner: string,
   files: readonly FileAttachment[],
-  undo?: ReadonlyMap<string, FileAttachment>
+  undo?: ReadonlyMap<string, FileAttachment>,
+  queue?: readonly QueuedMessage[]
 ) {
   const previous = useRef<{ owner: string; keys: Set<string> } | null>(null)
   useEffect(() => {
     const keys = new Set(files.flatMap((file) => identity(file) ?? []))
+    // The private Bot composer clears before the Host can verify and freeze a
+    // passage. Keep that local ticket until the matching queue item leaves.
+    if (queue?.length) {
+      const pending = new Set(queue.flatMap(item => item.botAttachmentSubmission?.selections
+        ?.filter(({ selection }) => usesDraftExcerpt(selection.text))
+        .map(({ inputId }) => inputId) ?? []))
+      if (pending.size) {
+        for (const [key, ticket] of tickets) {
+          const inputId = botInputs.get(ticket)
+          if (inputId && pending.has(inputId)) keys.add(key)
+        }
+      }
+    }
     for (const file of undo?.values() ?? []) {
       const key = identity(file)
       if (key) keys.add(key)
@@ -84,5 +102,5 @@ export function useDraftDocumentLifetime(
         if (ticket && !keys.has(key) && !pendingUndo.has(ticket)) release(key)
       }
     }
-  }, [owner, files, undo])
+  }, [owner, files, undo, queue])
 }

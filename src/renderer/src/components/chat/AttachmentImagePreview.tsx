@@ -3,11 +3,11 @@ import { botPreviewFigureId, type PreviewFigure, type PreviewPixels } from "../.
 import { attachmentImages, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "../../../../shared/file-attachment"
 import { sharePreviewReads } from "@/lib/load-visible-message-images"
 import { FigurePage } from "./AttachmentFigureList"
-import { DraftDocumentPreview } from "./DraftDocumentPreview"
+import { DraftDocumentPreview, type DraftSelectionProps } from "./DraftDocumentPreview"
 
 export type DraftFigureReader = (file: FileAttachment, query: PreviewPixels) => Promise<PreviewFigure[]>
 
-export function AttachmentImagePreview({ attachment, read, preview }: {
+export function AttachmentImagePreview({ attachment, read, preview, ...options }: DraftSelectionProps & {
   attachment: FileAttachment
   read: DraftFigureReader
   preview: FileAttachment
@@ -25,13 +25,16 @@ export function AttachmentImagePreview({ attachment, read, preview }: {
     }))
     return { direct, figures, pixels: sharePreviewReads(query => read(attachment, query)) }
   }, [attachment, read])
-  const [binding, setBinding] = useState({ source, version: 0 })
-  if (binding.source !== source) {
-    setBinding({ source, version: binding.version + 1 })
+  // A change of range keeps the portal, the original preview ticket and the current scroll.
+  const identity = attachment.selection && (attachment.draftTextToken || attachment.botInputId)
+  const [binding, setBinding] = useState({ source, identity, read, version: 0 })
+  if (binding.source !== source &&
+    (!identity || binding.identity !== identity || binding.read !== read)) {
+    setBinding({ source, identity, read, version: binding.version + 1 })
     return null
   }
   if (source.direct) return <FigurePage key={binding.version} figures={source.figures}
     read={source.pixels} inline={false} tile />
-  return <DraftDocumentPreview key={binding.version} file={attachment} fallback={preview}
-    figures={source.figures} read={source.pixels} />
+  return <DraftDocumentPreview key={binding.version} file={attachment} fallback={preview} {...options}
+    figures={binding.source.figures} read={binding.source.pixels} />
 }

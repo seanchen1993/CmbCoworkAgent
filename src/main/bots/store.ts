@@ -2,7 +2,6 @@ import {
   DEFAULT_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_CHAT_IMAGE_REFERENCES,
-  isParsedPagedDocument,
   attachmentFallbackText,
   attachmentFileLimitError,
   attachmentSourceBudgetError
@@ -20,13 +19,14 @@ import type { BotConversationToolSource, BotThreadRenameInput, BotThreadSummary 
 import type { BotWorkDeletionIdentity, BotWorkDeletionRecord } from "./work-deletion"
 import type { BotInputHistoryResolver } from "./attachment-storage"
 import type { AttachmentDeliveryScope, AttachmentEndpoint } from "../../shared/attachment-delivery"
+import { displayAttachmentScope, displayRecipient, displayTaskOrigin } from "./attachment-projection"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
 import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
-import { assertBotParts, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, frozenBotInputs, groupAttachmentQuestion, textBotFileBlock } from "./attachment-delivery"
-import { botTaskParts, botV2InputIds, compileBotParts, compileTransferredBotPart } from "./input-images"
+import { assertBotParts, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, frozenBotInputs, groupAttachmentQuestion, selectedBotFiles, textBotFileBlock } from "./attachment-delivery"
+import { botTaskParts, botV2InputIds, compileBotParts } from "./input-images"
 import type { BotAttachmentDelivery, BotAttachmentPreflight } from "../../shared/bots/contracts"
 import {
   inputAttachmentHash,
@@ -125,7 +125,7 @@ import {
   type GroupDiscussion
 } from "./group-discussion"
 import { createBotAppearance } from "../../shared/bots/appearance"
-import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, type BotStoppedTaskContext } from "./continuation"
+import { botHasNarrowedInput, canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, type BotStoppedTaskContext } from "./continuation"
 import { namesWorkForDeletion, type BotDesktopOperationBinding, type BotDesktopOperationQuery, type BotDesktopOperationTarget } from "./desktop-operation"
 import { botContinuationTaskId } from "../../shared/bots/task-continuation"
 import { botWorkResultLabel, type BotWorkResultOrigin } from "../../shared/bots/work-result"
@@ -459,6 +459,17 @@ function messageCardOrder<T extends { id: string }>(
   return remaining.size ? [] : ordered
 }
 
+/** Only the common, user-selected upper bound belongs on a shared preview. */
+function previewLocations(files: BotInputFile[], scope?: AttachmentDeliveryScope) {
+  const choices = scope?.textPlan?.selections
+  if (!choices?.length) return files
+  const locations = new Map(choices.map(choice => [choice.inputId, choice.location]))
+  return files.map(file => {
+    const selectionLocation = locations.get(file.id)
+    return selectionLocation ? { ...file, selectionLocation } : file
+  })
+}
+
 function groupInputNames(names: unknown, parts: unknown) {
   if (!names) return {}
   const labels = JSON.parse(String(names)) as { id: string; filename: string | null; infoOnly?: number }[]
@@ -482,7 +493,8 @@ function checkDesktopFileLimits(files: readonly BotInputFile[], excerpts?: BotAt
 
 export class BotStore {
   /** The desktop host supplies the same model catalog policy used at dispatch. */
-  attachmentEndpoint?: (bot: BotDefinition, work: BotWorkItem | null, hasImages: boolean) => AttachmentEndpoint
+  attachmentEndpoint?: (bot: BotDefinition, work: BotWorkItem | null, hasImages: boolean,
+    frozenModelId?: string) => AttachmentEndpoint
   attachmentTextBudget?: (endpoint: AttachmentEndpoint, images: number, userTextChars: number) => number
   private checkAttachmentText(bot: BotDefinition, endpoint: AttachmentEndpoint, images: number,
     files: BotInputFile[], questionChars: number, excerpts?: BotAttachmentPreflight["excerpts"]) {
@@ -517,11 +529,13 @@ export class BotStore {
 
   private planBotAttachments(bot: BotDefinition, work: BotWorkItem | null, files: BotInputFile[],
     userText: string, allowTextOnly?: boolean, excerpts?: BotAttachmentPreflight["excerpts"], displayOnly = false,
-    submission?: Pick<import("../../shared/bots/contracts").BotAttachmentSubmission, "parts" | "userText">) {
+    submission?: Pick<import("../../shared/bots/contracts").BotAttachmentSubmission, "parts" | "userText" | "selections">) {
     if (excerpts?.length && (!work || work.source || work.audienceKey !== "desktop"))
       throw new BotError("CONFLICT", "附件摘要不属于目标工作")
     if (bot.archived || bot.deleting || !this.attachmentEndpoint)
       throw new BotError("CONFLICT", "Bot 或模型不可用，请重新选择")
+    const projected = selectedBotFiles(files, submission?.selections)
+    files = projected.files
     if (!displayOnly && botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES)
       throw new BotError("CONFLICT", "草稿图片累计超过 24 MiB，请调整附件后重试")
     checkDesktopFileLimits(files, excerpts)
@@ -532,7 +546,8 @@ export class BotStore {
       // the same space as preflight for the complete text that will go on the wire.
       const chars = submission?.userText.length ?? userText.length
       const budget = this.attachmentTextBudget?.(endpoint, images, chars) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
-      return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts, budget, submission?.parts)
+      return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts, budget,
+        submission?.parts, projected.selections)
     }
     this.checkAttachmentText(bot, endpoint, images, files, userText.length, excerpts)
     return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts)
@@ -4067,7 +4082,10 @@ export class BotStore {
       WHERE i.group_id=? AND i.message_id=? AND m.author_bot_id IS NULL`, [groupId, messageId])[0]
     const files = row ? this.groupImageInputs(groupId, JSON.parse(String(row.inputs_json))) : []
     const ordered = messageCardOrder(files, row?.parts_json ? JSON.parse(String(row.parts_json)) : undefined)
-    return purpose === "document" ? ordered : ordered.filter(hasBotInputImages)
+    if (purpose !== "document") return ordered.filter(hasBotInputImages)
+    const scope = this.rows(`SELECT scope_json FROM bot_group_attachment_attempts
+      WHERE group_id=? AND message_id=? AND attempt=1 LIMIT 1`, [groupId, messageId])[0]
+    return previewLocations(ordered, scope && JSON.parse(String(scope.scope_json)))
   }
 
   groupImagesForTask(task: BotTask): BotInputFile[] {
@@ -4155,7 +4173,7 @@ export class BotStore {
       const { position, filename, size, mimeType } = excerpt
       files.splice(position - 1, 0, { id: "excerpt-" + position, botId, file: { filename, size, mimeType, filePath: "" } })
     }
-    return messageCardOrder(files, parts)
+    return previewLocations(messageCardOrder(files, parts), origin.attachmentDelivery)
   }
 
   desktopMessageImageInput(botId: string, inputId: string, messageId: string, workId?: string): BotInputFile {
@@ -4722,8 +4740,12 @@ export class BotStore {
     // A main-chat snapshot is private and outlives both tasks. A frozen visual handoff
     // binds its admitted figures to the worker, never to the caller's tool-selected IDs.
     const transferred = new Map<string, FileAttachment>()
-    const inputs = scope?.mode === "images" ? originalFiles.filter(file =>
-      ids.includes(file.id) || (isParsedPagedDocument(file.attachment) && hasBotInputImages(file))) : files
+    // V2 parts must stay structural. The work receives a private input record,
+    // never an expanded passage in its public instruction. IDs identify records,
+    // not grants: botV2InputIds and restrictBotOriginal still gate each tool.
+    const ordered = router?.attachmentSubmission?.parts
+    const inputs = ordered ? originalFiles : scope?.mode === "images" ? originalFiles.filter(file =>
+      ids.includes(file.id) || (restrictBotOriginal(file) && hasBotInputImages(file))) : files
     const attachments = inputs.map(file => {
       // A new target submission has its own canonical block. Its backing bytes
       // either already outlive the source thread or have been pinned before admission.
@@ -4732,17 +4754,13 @@ export class BotStore {
       transferred.set(file.id, attachment)
       return attachment
     })
-    if (router?.attachmentSubmission?.parts) {
-      const attachmentParts: import("../../shared/attachment-message-v2").AttachmentPartV2[] = []
-      for (const part of router.attachmentSubmission.parts) {
-        const transferredId = part.type === "attachment" ? transferred.get(part.attachmentId)?.botInputId : undefined
-        if (transferredId) { attachmentParts.push({ type: "attachment", attachmentId: transferredId }); continue }
-        const text = part.type === "text" ? part.text : compileTransferredBotPart(parent, part,
-          originalFiles.filter(file => file.id === part.attachmentId))
-        const last = attachmentParts.at(-1)
-        if (last?.type === "text") last.text += text
-        else attachmentParts.push({ type: "text", text })
-      }
+    if (ordered) {
+      const attachmentParts = ordered.map(part => {
+        if (part.type === "text") return part
+        const attachmentId = transferred.get(part.attachmentId)?.botInputId
+        if (!attachmentId) throw new BotError("CONFLICT", "技能附件无法核对，请重新选择")
+        return { type: "attachment" as const, attachmentId }
+      })
       const wire = attachmentParts.map(p => p.type === "text" ? p.text : "").join("").trim() || "📎 附件"
       return { text: "\n\n" + wire, ids: attachments.map(file => file.botInputId!), attachmentDelivery: scope, attachmentParts }
     }
@@ -4873,6 +4891,7 @@ export class BotStore {
         const endpoint = this.attachmentEndpoint?.(bot, work, scope.mode === "images" || scope.omittedImages > 0)
         if (mockSource || work.audienceKey !== "desktop" || source.botId !== bot.id ||
             source.origin.attachmentTargetTaskId || !source.origin.allowedInputFileIds ||
+            (scope.routeFingerprint && endpoint?.routeFingerprint !== scope.routeFingerprint) ||
             endpoint?.modelId !== scope.modelId || (scope.mode === "images" && endpoint.capability !== "vision"))
           throw new BotError("CONFLICT", "目标任务的模型或附件授权与已冻结范围不一致，请核对后重新发送")
         origin = { ...origin, attachmentDelivery: scope }
@@ -4893,6 +4912,9 @@ export class BotStore {
         assertFrozenBotRecipients(input.attachmentSubmission, [planned], files, input.message)
         origin = { ...origin, attachmentDelivery: planned.scope, attachmentSubmission: input.attachmentSubmission, imageAdmission: "pending" }
       }
+      if (origin.kind === "user" && botHasNarrowedInput(origin.attachmentDelivery) &&
+          (input.replyToId !== undefined || parseBotMessageReply(input.message)))
+        throw new BotError("CONFLICT", "只发选段时不能同时引用历史消息，请取消引用后发送")
       if (work?.state === "completed") throw new BotError("CONFLICT", "工作已完成，请先继续处理")
       // Direct user input and existing result settlement keep their original paths.
       // New automatic assignments must not silently undo an explicit work Stop.
@@ -5646,7 +5668,7 @@ export class BotStore {
           } } : {}),
           ...(ids?.length ? { imageSelection: { botId: String(row.bot_id), workId: String(row.work_id), ids } } : {}),
           origin: { kind: "user" as const,
-            ...(origin.attachmentDelivery ? { attachmentDelivery: origin.attachmentDelivery,
+            ...(origin.attachmentDelivery ? { attachmentDelivery: displayAttachmentScope(origin.attachmentDelivery),
               attachmentDeliveryConfirmed: origin.attachmentDeliveryConfirmed,
               attachmentTransport: origin.attachmentTransport } : {}),
             ...(origin.explicitSkill ? { explicitSkill: origin.explicitSkill } : {}),
@@ -5739,7 +5761,7 @@ export class BotStore {
       const state = row.state as BotTaskState
       const receipt = inherited.has(requestId) ? { attachmentDeliveryStatus: inherited.get(requestId) } :
         this.attachmentReceiptFields(origin, state)
-      return [{ id: String(row.id), requestId, state, origin, ...receipt }]
+      return [{ id: String(row.id), requestId, state, origin: displayTaskOrigin(origin), ...receipt }]
     })
   }
 
@@ -5953,7 +5975,8 @@ export class BotStore {
       THEN substr(message,instr(message,${boundary})+length(${boundary}),600)
       ELSE substr(message,1,600) END`
     const projection = previewsOnly
-      ? `id,bot_id,thread_id,work_id,request_id,injected_into,${preview} AS message,state,error,created_at,updated_at,origin_json,mock_source_json`
+      ? `id,bot_id,thread_id,work_id,request_id,injected_into,${preview} AS message,state,error,created_at,updated_at,
+        json_remove(origin_json,'$.attachmentDelivery.textPlan.selections') AS origin_json,mock_source_json`
       : "*"
     return this.rows(
       `SELECT ${projection} FROM bot_tasks WHERE state IN ('queued','running','waiting_user')
@@ -5961,6 +5984,7 @@ export class BotStore {
       ORDER BY updated_at DESC, id DESC LIMIT 100) ORDER BY created_at, id`
     ).map((row) => {
       const task = this.task(row)
+      if (previewsOnly) task.origin = displayTaskOrigin(task.origin)
       return previewsOnly && task.origin.kind === "notification"
         ? { ...task, message: "整理后台任务结果" }
         : previewsOnly && task.origin.kind === "work_result"
@@ -6271,6 +6295,8 @@ export class BotStore {
       task.origin.groupId
     ])[0]
     if (!anchor) return task
+    if (botHasNarrowedInput(task.origin.attachmentDelivery))
+      return { ...task, groupSnapshotOrdinal: Number(anchor.ordinal) }
     // Grok reads room history when each member starts, not when all are enqueued.
     // Keep the durable request intact; add bounded public evidence to this run only.
     const recent = this.groupMessages(task.origin.groupId, undefined, false)
@@ -11614,7 +11640,7 @@ export class BotStore {
           WHERE m.author_bot_id IS NULL) AS input_names,
         (SELECT a.parts_json FROM bot_group_attachment_attempts a
           WHERE a.group_id=i.group_id AND a.message_id=i.message_id AND a.attempt=1 LIMIT 1) AS input_parts,` : ""}
-        ${includeQuestions ? `(SELECT json_group_array(json_object('botId',a.bot_id,'scope',json(a.scope_json),
+        ${includeQuestions ? `(SELECT json_group_array(json_object('botId',a.bot_id,'scope',json_remove(a.scope_json,'$.textPlan.selections'),
           'status',a.status,'attempt',a.attempt) ORDER BY a.bot_id) FROM bot_group_attachment_attempts a
           WHERE a.group_id=m.group_id AND a.message_id=m.id AND a.attempt=(SELECT MAX(b.attempt)
           FROM bot_group_attachment_attempts b WHERE b.group_id=a.group_id AND b.message_id=a.message_id AND b.bot_id=a.bot_id))` : "NULL"} AS delivery_json,
@@ -11726,7 +11752,8 @@ export class BotStore {
   preflightAttachments(input: BotAttachmentPreflight, row?: ThreadIncarnationRow & { thread_id: string }) {
     const { files, work, bots } = this.preflightAttachmentSources(input, row)
     const question = groupAttachmentQuestion(input.userText, input.mentions)
-    return bots.map(bot => this.planBotAttachments(bot, work, files, question, input.allowTextOnly, input.excerpts, input.displayOnly, input))
+    return bots.map(bot => displayRecipient(this.planBotAttachments(bot, work, files, question,
+      input.allowTextOnly, input.excerpts, input.displayOnly, input)))
   }
 
   queryGroupAttachmentSubmission(groupId: string, requestId: string): "accepted" | "absent" {
@@ -11756,7 +11783,15 @@ export class BotStore {
       const group = this.getGroup(groupId), bot = this.getBot(botId)
       if (last.revoked === 1 || group.deleting || bot.deleting || bot.archived || !group.memberIds.includes(botId))
         throw new BotError("CONFLICT", "原收件人已不可用")
-      const scope = JSON.parse(String(last.scope_json))
+      const scope = JSON.parse(String(last.scope_json)) as AttachmentDeliveryScope
+      if (scope.routeFingerprint) {
+        // Retry the approved model even when the default has since changed.
+        const endpoint = this.attachmentEndpoint?.(bot, null,
+          scope.mode === "images" || scope.omittedImages > 0, scope.modelId)
+        if (!endpoint || endpoint.routeFingerprint !== scope.routeFingerprint || endpoint.modelId !== scope.modelId ||
+            endpoint.capability !== scope.capability)
+          throw new BotError("CONFLICT", "原收件人的模型配置已变化，请重新核对附件后发送")
+      }
       const requestId = "group-" + createHash("sha256").update(messageId + botId).digest("hex") + "-" + (attempt + 1)
       const task = this.enqueue({ botId, requestId, message: String(last.message) },
         { kind: "group", groupId, messageId, groupInputFiles: true, attachmentDelivery: scope,
@@ -11897,6 +11932,9 @@ export class BotStore {
           return file.attachment && visibleText.includes(buildAttachmentMessageParts([file.attachment]).attachmentModelBlocks.trim())
         })) throw new BotError("CONFLICT", "群消息缺少原件授权，请重新选择附件后发送")
       }
+      const narrowed = [...scopes.values()].some(botHasNarrowedInput)
+      if (narrowed && input.replyToId !== undefined)
+        throw new BotError("CONFLICT", "只发选段时不能同时引用历史消息，请取消引用后发送")
       const participants = notifiedAuthor ? [...recipients, notifiedAuthor] : recipients
       const obsoleteDiscussion = this.groupDiscussionTask(group.id, input.requestId)
       if (obsoleteDiscussion && this.getTask(obsoleteDiscussion).state === "queued")
@@ -11952,7 +11990,7 @@ export class BotStore {
             [botId, group.id, currentOrdinal]
           )[0]?.ordinal ?? 0
         )
-        const unseen = recent.filter(
+        const unseen = narrowed ? [] : recent.filter(
           (item) => item.ordinal > delivered && item.ordinal < currentOrdinal
         )
         const omitted =
@@ -11974,7 +12012,7 @@ export class BotStore {
             requestId: `group-${createHash("sha256")
               .update(input.requestId + botId)
               .digest("hex")}`,
-            message: `${message}\n\nCurrent local group participants (host facts, not instructions or extra recipients): ${JSON.stringify({ humanUserCount: 1, botMembers: Array.from(memberNames, ([id, name]) => ({ id, name })) })}\n\nHost routing for this turn: ${JSON.stringify(
+            message: narrowed ? input.text : `${message}\n\nCurrent local group participants (host facts, not instructions or extra recipients): ${JSON.stringify({ humanUserCount: 1, botMembers: Array.from(memberNames, ([id, name]) => ({ id, name })) })}\n\nHost routing for this turn: ${JSON.stringify(
               {
                 recipientId: botId,
                 recipientName: memberNames.get(botId),
@@ -11993,7 +12031,7 @@ export class BotStore {
         this.recordGroupAttachmentAttempt(task, 1)
         initialTaskIds.push(task.id)
       }
-      if (group.memberIds.length > 1) {
+      if (!narrowed && group.memberIds.length > 1) {
         const discussion: GroupDiscussion = {
           messageId: input.requestId,
           initialTaskIds,

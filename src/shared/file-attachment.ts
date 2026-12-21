@@ -230,6 +230,15 @@ export function fileInfoDescription(size: number): string {
 
 /** Text extraction plus the retained original file identity. */
 export interface FileAttachment {
+  /** Issued at import and covered by the original proof. */
+  selectionEntry?: import("./attachment-selection").AttachmentSelection["entry"]
+  /** A clipped preview of a complete image-only parse. Signed on ordinary drafts. */
+  draftImageOnly?: true
+  /** Bot snapshot parser policy, stored with and covered by the picker receipt. */
+  botDocumentVersion?: 1
+  /** Editable on the draft only. Bound to the final delivery proof after projection. */
+  selection?: import("./attachment-selection").AttachmentSelection
+  selectionLocation?: string
   /** Parser-owned candidate. Only the main process can issue a new delivery projection. */
   fairText?: true
   /** Temporary lookup key for an ordinary draft, never a filesystem grant. */

@@ -1,0 +1,165 @@
+import { createHash } from "node:crypto"
+import type { DraftExcerpt } from "../../shared/file-jobs"
+import { DraftSearchBuilder } from "../draft-search"
+
+// The boundary samples remain available independently of the bounded search index.
+export const MAX_PASSAGE_CHARS = 6 * 1024
+const tooLong = "末段过长，无法完整保留，请改选较短的范围。"
+
+type WordNode = { type: string; children?: WordNode[]; value?: string }
+
+/** Internal protected parser only. No callback can be supplied over the file-job protocol. */
+export interface PassageObserver {
+  append(value: string): void
+  end(location: string, authored: boolean): void
+}
+
+/** Observe parser events before excerpt and preview clipping. A clipped final record
+ * invalidates the tail instead of quietly promoting the preceding complete record. */
+export class PassageCollector {
+  workbook?: DraftExcerpt["workbook"]
+  private readonly search?: DraftSearchBuilder
+  private head?: DraftExcerpt["head"]
+  private tail?: DraftExcerpt["tail"]
+  private seen = false
+  private reason?: string
+  private record = ""
+  private overflow = false
+  private authored = false
+  private line = 1
+  private start = 1
+  private quoted = false
+  private pendingCR = false
+  private pageLabel = ""
+  private pageHasText = false
+
+  constructor(
+    private readonly csv = false,
+    private readonly observer?: PassageObserver,
+    enableSearch = !observer
+  ) {
+    if (enableSearch && !observer) this.search = new DraftSearchBuilder()
+  }
+
+  private append(value: string) {
+    this.observer?.append(value)
+    if (!this.authored && /\S/u.test(value)) this.authored = true
+    if (this.overflow) return
+    if (this.record.length + value.length > MAX_PASSAGE_CHARS) this.overflow = true
+    else this.record += value
+  }
+
+  private end(location: string) {
+    this.observer?.end(location, this.authored)
+    if (this.authored) {
+      const passage = this.overflow ? undefined : { text: this.record, location }
+      if (!this.seen) this.head = passage
+      this.seen = true
+      this.tail = passage
+      this.reason = this.overflow ? tooLong : undefined
+      this.pageHasText = true
+    }
+    this.record = ""
+    this.overflow = this.authored = false
+  }
+
+  private endLine() {
+    if (this.authored) {
+      const lines = this.line === this.start ? String(this.line) : this.start + "–" + this.line
+      this.end(this.pageLabel + "第 " + lines + " 行")
+    } else this.end("")
+    this.start = ++this.line
+  }
+
+  write(value: string) {
+    if (!value) return
+    this.search?.append(value)
+    if (this.pendingCR) {
+      value = "\r" + value
+      this.pendingCR = false
+    }
+    if (value.endsWith("\r")) {
+      this.pendingCR = true
+      value = value.slice(0, -1)
+    }
+    const separator = this.csv ? /"|\r\n?|\n/g : /\r\n?|\n/g
+    let cursor = 0
+    for (let hit; (hit = separator.exec(value)); ) {
+      if (hit[0] === '"') this.quoted = !this.quoted
+      else if (this.quoted) this.line++
+      else {
+        this.append(value.slice(cursor, hit.index))
+        this.endLine()
+        cursor = separator.lastIndex
+      }
+    }
+    this.append(value.slice(cursor))
+  }
+
+  page(number: number, label: string) {
+    this.endLine()
+    this.line = this.start = 1
+    this.pageHasText = false
+    this.pageLabel = "第 " + number + " " + label + (label === "页" ? "文字层，" : "，")
+    this.search?.begin(this.pageLabel.slice(0, -1))
+  }
+
+  // Sheet boundary rows alone do not represent the intervening visible cells.
+  searchRow(record: string, location: string) {
+    this.search?.begin(location)
+    this.search?.append(record)
+  }
+
+  searchPartial() {
+    if (this.search) this.search.partial = true
+  }
+
+  row(csv: string, location: string) {
+    this.append(csv)
+    this.end(location)
+  }
+
+  // Use the same body tree as the HTML conversion. Paragraphs in table cells
+  // count in document order. Images, links' targets, notes and comments are not text runs.
+  word(document: WordNode, checkCancelled?: () => void) {
+    let paragraph = 0
+    const append = (value: string) => {
+      this.search?.append(value)
+      this.append(value)
+    }
+    const visit = (node: WordNode, depth: number) => {
+      if (depth > 256) throw new Error("Word 正文嵌套层级超过解析上限")
+      if (node.type === "paragraph") {
+        checkCancelled?.()
+        paragraph++
+        this.search?.begin("第 " + paragraph + " 段")
+      }
+      if (node.type === "text" && node.value) append(node.value)
+      if (node.type === "tab") append("\t")
+      if (node.type === "break") append("\n")
+      if (node.children) for (const child of node.children) visit(child, depth + 1)
+      if (node.type === "paragraph") this.end("第 " + paragraph + " 段")
+    }
+    visit(document, 0)
+    return document
+  }
+
+  finish(bytes: Buffer, unavailable?: string): DraftExcerpt {
+    if (this.quoted && this.observer) throw new Error("表格引号未闭合，无法核对记录。")
+    if (this.quoted) unavailable = "表格记录的引号未闭合，无法核对末行。"
+    else this.endLine()
+    if (!unavailable && this.pageLabel && !this.pageHasText)
+      unavailable = "最后一页没有可核对的文字，请查看页面预览。"
+    const reason = unavailable || this.reason || (!this.tail ? "没有可定位的正文。" : undefined)
+    const search = !this.quoted && this.search?.finish(!!unavailable)
+    return {
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      parserVersion: 1,
+      ...(search ? { search } : {}),
+      ...(this.workbook ? { workbook: this.workbook } : {}),
+      ...(this.head ? { head: this.head } : {}),
+      ...(this.tail && !reason ? { tail: this.tail } : {}),
+      ...(reason ? { unavailable: reason } : {})
+    }
+  }
+}

@@ -20,6 +20,46 @@ const ref = { id: "image", filename: "chart.png", slot: 0 }
 const turn = (id: string) => new HumanMessage({ id, content: "Body/table " + chatImageMarker(ref) })
 
 describe("shared image selection for estimates and requests", () => {
+  it("excludes earlier user input, summaries and derived answers when narrowing a selection", async () => {
+    const previous = [
+      new HumanMessage({ id: "old", content: "OUT_OF_RANGE" }),
+      new AIMessage("previous answer OUT_OF_RANGE"),
+      new SystemMessage("summary OUT_OF_RANGE")
+    ]
+    const current = new HumanMessage({ id: "new", content: "selected passage" })
+    const options = { selectedTurnId: "new", textOnly: true }
+    expect(providerAttachmentHistory("t", previous, options)).toEqual([])
+    const projected = await materializeChatImages("t", [...previous, current], "desktop", options)
+    expect(projected).toEqual([current])
+    await expect(materializeChatImages("t", previous, "desktop", options)).rejects.toThrow("选段")
+    expect(providerAttachmentHistory("t", previous)).toEqual(previous)
+  })
+
+  it("never sends a prior anchor to compaction, including after a checkpoint resume", async () => {
+    const invoke = vi.fn(), write = vi.fn(), archive = vi.fn()
+    const selected = new HumanMessage({ id: "current", content: "SELECTED" })
+    const old = new HumanMessage({ id: "older", content: "OUT_OF_SCOPE" })
+    const middleware = createCmbSummarizationMiddleware({
+      selectedTurnId: selected.id,
+      projectArchiveHistory: archive,
+      model: { profile: { maxInputTokens: 32000 }, invoke } as never,
+      backend: { write } as never,
+      trigger: { type: "messages", value: 2 }, keep: { type: "messages", value: 1 }
+    }).wrapModelCall as unknown as (request: { messages: BaseMessage[]; state: Record<string, unknown>; tools: [] },
+      handler: (next: { messages: BaseMessage[] }) => Promise<AIMessage>) => Promise<unknown>
+    const saved = { _summarizationEvent: { cutoffIndex: 1, summaryMessage: new AIMessage("OUT_OF_SCOPE") } }
+    for (const state of [{}, saved]) {
+      const next = vi.fn(async () => new AIMessage("ok"))
+      await middleware({ messages: [old, new AIMessage("prior"), selected], state, tools: [] }, next)
+      expect(next).toHaveBeenCalledWith(expect.objectContaining({ messages: [selected] }))
+      await expect(middleware({ messages: [old], state, tools: [] }, next)).rejects.toThrow("选段")
+      expect(next).toHaveBeenCalledOnce()
+    }
+    expect(invoke).not.toHaveBeenCalled()
+    expect(archive).not.toHaveBeenCalled()
+    expect(write).not.toHaveBeenCalled()
+  })
+
   beforeEach(() => {
     mocks.size.mockReset().mockReturnValue(1)
     mocks.receipt.mockReset().mockReturnValue({ images: [ref] })

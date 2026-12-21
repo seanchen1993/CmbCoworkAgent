@@ -78,13 +78,28 @@ async function decode(name: string, bytes: ArrayBuffer, signal?: AbortSignal, te
       resourceLimits: { maxOldGenerationSizeMb: 128 }
     })
     const result = Promise.withResolvers<{ width: number; height: number; normalizedBytes: number; data?: Uint8Array }>()
-    const abort = () => result.reject(signal?.reason)
+    // The Worker "online" event precedes module loading. Wait for our own
+    // handshake before terminating on cancellation, keeping the slot reserved.
+    let ready = false
+    const abort = () => {
+      if (ready) result.reject(signal?.reason)
+    }
     signal?.addEventListener("abort", abort, { once: true })
     const timer = setTimeout(() => result.reject(new Error("图片解析超时")), 15_000)
     try {
       worker.once("error", result.reject)
       worker.once("exit", () => result.reject(new Error("图片解析任务已结束")))
-      worker.once("message", value => value.error ? result.reject(new Error(value.error)) : result.resolve(value))
+      worker.on("message", value => {
+        if (!ready) {
+          if (value !== "ready") return result.reject(new Error("图片解析任务未就绪"))
+          ready = true
+          if (signal?.aborted) abort()
+          else worker.postMessage("decode")
+          return
+        }
+        if (value.error) result.reject(new Error(value.error))
+        else result.resolve(value)
+      })
       return await result.promise
     } finally {
       clearTimeout(timer)

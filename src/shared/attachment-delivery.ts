@@ -5,13 +5,29 @@ import type { ImageCapability } from "./model-catalog"
 export type AttachmentReceiptStatus =
   | "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted"
   | "stopped-unconfirmed" | "stopped-unsent"
-export type AttachmentEndpoint = { modelId: string; capability: ImageCapability }
+export type AttachmentEndpoint = {
+  modelId: string
+  capability: ImageCapability
+  /** Opaque commitment to the resolved model route. Legacy receipts predate this field. */
+  routeFingerprint?: string
+}
 export type AttachmentDeliveryScope = AttachmentEndpoint & {
   version: 1
   mode: "images" | "text"
   omittedImages: number
   /** Bot V2 only. Rebuild the recipient's excerpts from the immutable picker receipts. */
-  textPlan?: { chars: number; digest: string; partial: boolean }
+  textPlan?: {
+    chars: number
+    digest: string
+    partial: boolean
+    /** Host-only replay data. The preflight IPC returns the digest, never the passage. */
+    selections?: Array<{
+      inputId: string
+      selection: import("./attachment-selection").AttachmentSelection
+      location?: string
+      passage?: import("./file-jobs").DraftExcerpt["tail"]
+    }>
+  }
 }
 
 const inspectedMention = Symbol("workspace mention inspection")
@@ -42,6 +58,7 @@ export function hasAuthoredAttachmentText(file: PlannableFile): boolean {
 
 /** For authorized preflight display only. Positions distinguish same-name submissions. */
 export interface AttachmentFileSummary {
+  selectionLocation?: string
   position: number
   filename: string
   kind: "image" | "document"
@@ -69,6 +86,9 @@ export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope:
       textCoverage = !sendsText ? "none" : file.truncated ? "partial" : "full"
     }
     return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount,
+      ...("selectionLocation" in file && file.selectionLocation && file.selection?.text !== "auto" &&
+        file.selection?.text !== "all" && (scope.mode === "images" || !imageCount)
+        ? { selectionLocation: file.selectionLocation } : {}),
       ...(textCoverage ? { textCoverage } : {}),
       ...("originalUnavailable" in file && file.originalUnavailable && !file.botInputId ? { excerptOnly: true as const } : {}) }
   })
@@ -91,6 +111,7 @@ export function planAttachmentDelivery(files: readonly PlannableFile[], userText
   const reason = endpoint.capability === "text" ? "当前模型仅支持文字" :
     endpoint.capability === "catalog-unavailable" ? "模型目录暂不可读，图片能力未确认" : "模型未声明图片能力"
   if (!allowTextOnly && (endpoint.capability !== "text" ||
+    files.some(file => "selection" in file && file.selection?.figures.length) ||
     files.some(file => attachmentVisualCount(file) > 0 && !hasAuthoredAttachmentText(file))))
     throw new Error(reason + "。请确认仅发送文字和可读附件，或保留草稿。")
   return scope

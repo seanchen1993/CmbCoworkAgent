@@ -313,7 +313,7 @@ export class FileJobManager {
         entry.controller.signal, entry.ticket.token, preview ? undefined : textLimitWithImages)
       entry.controller.signal.throwIfAborted()
       entry.task.assertCurrent()
-      if (preview && result.content.length) {
+      if (preview && (result.content.length || result.embeddedImages?.length || result.embeddedImageCount)) {
         const limit = await textLimitWithImages(attachmentVisualCount(result))
         entry.controller.signal.throwIfAborted()
         entry.task.assertCurrent()

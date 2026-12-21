@@ -81,6 +81,7 @@ import {
   type BotChatRecipient
 } from "@/lib/bot-chat-recipients"
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
+import { botAttachmentSelections } from "../../../../shared/attachment-selection"
 import { authorizeAttachmentDelivery, confirmTextDelivery, describeRecipientDelivery } from "@/lib/attachment-preflight"
 import { BotDraftSender, queueBotChatDraft } from "@/lib/bot-draft-sender"
 import { attachmentV2WriteEnabled, botPreviewFallbackError, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
@@ -1422,10 +1423,11 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           const parts = writeV2 && typeof client.preflightAttachments === "function" ? botSubmissionParts("new:" + client.hostId, text, attachments) : undefined
           const fallbackError = !parts && botPreviewFallbackError(attachments)
           if (fallbackError) throw new Error(fallbackError)
+          const selections = botAttachmentSelections(attachments)
           const delivery = parts || attachments.some(file => file.fileInfoOnly || attachmentVisualCount(file))
             ? await authorizeAttachmentDelivery(allowTextOnly => client.preflightAttachments({
                 botId: bot.id, inputIds: botPreflightFiles(attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
-                userText: text.trim(), allowTextOnly
+                userText: text.trim(), allowTextOnly, ...selections
               }), confirmTextDelivery, recipients => {
                 const partial = recipients.find(recipient => recipient.scope.textPlan?.partial)
                 if (partial) toast.warning(describeRecipientDelivery(partial).join("\n") + "\n可调整附件或切换模型。")
@@ -1439,7 +1441,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
           let draft: ReturnType<typeof queueBotChatDraft>
           try {
             draft = queueBotChatDraft(actions, parts && !text.trim() ? "📎 附件" : text, attachments,
-              delivery ? { userText: text.trim(), ...(parts ? { parts } : {}), ...delivery } : undefined, id)
+              delivery ? { userText: text.trim(), ...(parts ? { parts } : {}), ...selections, ...delivery } : undefined, id)
             await newChatTransfer.current.accept(handoff)
           } catch (cause) {
             if (handoff && cause instanceof NewChatHandoffPendingError) { setColdHandoff(handoff); throw cause }

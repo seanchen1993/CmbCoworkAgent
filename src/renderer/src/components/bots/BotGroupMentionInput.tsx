@@ -39,6 +39,7 @@ import {
   pasteBotEditorFiles,
   privateEditorContent,
   privateEditorDraft,
+  restoreEmptyBotCards,
   skipBotAttachmentKey
 } from "@/lib/bot-group-editor"
 import type { AtFileSuggestion } from "@/features/mentions/useAtFileMentions"
@@ -515,6 +516,11 @@ function BotMentionInput<M extends Mention>({
           clean.delete(at, at + node.nodeSize)
         }
       })
+      // Pending jobs normally get their atom from the synchronous admission callback.
+      // Include them here only on late mount, when that callback had no editor to target.
+      const ready = files.current.attachments ?? []
+      restoreEmptyBotCards(clean, !inputRef.current ? [...authorized] :
+        ready.flatMap(file => file.attachmentId ? [file.attachmentId] : []))
       if (clean.docChanged) editor.view.dispatch(clean.setMeta("removeBotAttachments", true)
         .setMeta("preventUpdate", true).setMeta("addToHistory", false))
       if (changed || clean.docChanged) {

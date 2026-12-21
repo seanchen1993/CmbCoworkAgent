@@ -4,7 +4,7 @@ import Paragraph from "@tiptap/extension-paragraph"
 import Text from "@tiptap/extension-text"
 import HardBreak from "@tiptap/extension-hard-break"
 import { Placeholder, UndoRedo } from "@tiptap/extensions"
-import { Plugin, TextSelection, type EditorState } from "@tiptap/pm/state"
+import { Plugin, TextSelection, type EditorState, type Transaction } from "@tiptap/pm/state"
 import { isHistoryTransaction } from "@tiptap/pm/history"
 import type { EditorView } from "@tiptap/pm/view"
 import { Slice, type Node as EditorNode } from "@tiptap/pm/model"
@@ -188,6 +188,15 @@ function skipAttachments(doc: EditorNode, position: number, direction: number) {
     if (next?.type.name !== "botAttachment") return position
     position += direction * next.nodeSize
   }
+}
+
+/** A drop can be accepted before the lazy editor exposes its insertion control.
+ * An empty draft has one unambiguous boundary. Never reorder an existing layout
+ * or assign positions to typed @paths that are resolved separately at submit. */
+export function restoreEmptyBotCards(tr: Transaction, ids: readonly string[]) {
+  if (!ids.length || tr.doc.childCount !== 1 || tr.doc.firstChild?.childCount !== 0) return
+  const atoms = ids.map(attachmentId => tr.doc.type.schema.node("botAttachment", { attachmentId }))
+  tr.insert(1, atoms).setSelection(TextSelection.atEnd(tr.doc))
 }
 
 /** Keep a mixed paste adjacent in ProseMirror history even when the cursor

@@ -47,6 +47,32 @@ describe("durable group drafts", () => {
     size: 12,
     truncated: false
   }
+  it("keeps a same-name file's explicit figure across preflight, ACK loss and recovery", async () => {
+    const notes = [1, 2].map(i => ({
+      ...file, filename: "same.docx", filePath: "", attachmentId: crypto.randomUUID(), fairText: true as const,
+      botInputId: "input-" + crypto.randomUUID(), embeddedImageCount: 18, selectionEntry: "bot-group" as const,
+      selection: { entry: "bot-group" as const, text: i === 1 ? "auto" as const : "none" as const,
+        figures: i === 1 ? [] : [12] }
+    }))
+    const selections = notes.map(item => ({ inputId: item.botInputId, selection: item.selection }))
+    const recipients = [{ botId: "a", scope: { version: 1, mode: "images", modelId: "v", capability: "vision",
+      routeFingerprint: "a".repeat(64), omittedImages: 0 } }]
+    const sendGroup = vi.fn().mockRejectedValueOnce(Error("ACK lost")).mockResolvedValue(undefined)
+    const preflightAttachments = vi.fn().mockResolvedValue(recipients)
+    const client = { hostId: "local", sendGroup, preflightAttachments } as unknown as BotClient
+    useBotGroupDrafts.getState().edit(key, { text: "read", attachments: notes, targets: ["a"] })
+    await sendGroupDraft(client, group)
+    expect(preflightAttachments.mock.calls[0][0].selections).toEqual(selections)
+    const frozen = sendGroup.mock.calls[0][0]
+    expect(frozen.attachmentSubmission.selections).toEqual(selections)
+    expect(frozen.attachmentSubmission.recipients).toEqual(recipients)
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(key)
+    await sendGroupDraft(client, group)
+    expect(sendGroup.mock.calls[1][0]).toEqual(frozen)
+    expect(preflightAttachments).toHaveBeenCalledOnce()
+  })
+
   it("does not compile a pending fair-text Bot preview as V1 after rollback", async () => {
     const note = { ...file, filePath: "", attachmentId: crypto.randomUUID(), fairText: true as const,
       botInputId: "input-00000000-0000-0000-0000-000000000001" }

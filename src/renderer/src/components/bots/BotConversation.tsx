@@ -26,6 +26,7 @@ import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/
 import type { BotWorkApproval, BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
+import { botAttachmentSelections } from "../../../../shared/attachment-selection"
 import { botTaskPreview, botVisualAdmissions } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
 import { BotConversationTools } from "./BotConversationTools"
@@ -473,7 +474,8 @@ export function BotConversation({
   const preflightAttachments = useCallback<NonNullable<ManagedChatTurn["preflightAttachments"]>>(
     (files, userText, allowTextOnly, displayOnly) => client.preflightAttachments({
       botId: bot.id, workId, inputIds: files.flatMap(file => file.botInputId ? [file.botInputId] : []),
-      userText, allowTextOnly, ...(displayOnly ? { displayOnly } : {}), ...botDraftExcerpts(files)
+      userText, allowTextOnly, ...(displayOnly ? { displayOnly } : {}), ...botDraftExcerpts(files),
+      ...botAttachmentSelections(files)
     }), [client, bot.id, workId])
   const inspectWorkspaceMention = useCallback((fileId: string, maxChars: number, existingBytes: number) =>
     client.inspectWorkspaceMention!(bot.id, threadId, fileId, maxChars, undefined, existingBytes), [client, bot.id, threadId])

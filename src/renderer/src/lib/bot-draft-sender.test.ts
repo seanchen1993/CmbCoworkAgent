@@ -149,14 +149,37 @@ function fixture() {
 }
 
 describe("Bot sends through the original durable draft queue", () => {
+  it.each([0, 1])("does not renew consent for a changed route under the same model ID (%i omitted)", async omittedImages => {
+    const f = fixture()
+    const scope = { version: 1, mode: "text", modelId: "same", capability: "text", omittedImages,
+      routeFingerprint: "a".repeat(64) } as const
+    const prior = { userText: f.draft().text, recipients: [{ botId: "bot-1", scope }],
+      allowTextOnly: omittedImages > 0 }
+    f.patch({ botInputFileIds: ["input-" + crypto.randomUUID()], botAttachmentSubmission: prior })
+    f.reload()
+    const preflightAttachments = vi.fn().mockResolvedValue([
+      { botId: "bot-1", scope: { ...scope, routeFingerprint: "b".repeat(64) } }
+    ])
+    const sender = new BotDraftSender({ ...f.client, preflightAttachments },
+      "bot-1", f.queue, f.report, f.changed)
+    await sender.send(f.draft())
+    expect(f.client.send).not.toHaveBeenCalled()
+    expect(f.report).toHaveBeenLastCalledWith(expect.stringContaining("账号配置已变化"))
+    expect(f.draft().botAttachmentSubmission).toEqual(prior)
+    expect(f.draft().handoffRequestedAt).toBeUndefined()
+  })
+
   it("rechecks reordered D4 files in visual order while sending the original receipt IDs", async () => {
     const f = fixture()
     const first = "input-" + crypto.randomUUID(), second = "input-" + crypto.randomUUID()
     const scope = { version: 1, mode: "text", modelId: "text-only", capability: "text", omittedImages: 0,
       textPlan: { chars: 5, partial: false, digest: "a".repeat(64) } } as const
     const recipients = [{ botId: "bot-1", scope }]
+    const selections = [{ inputId: second, selection: {
+      entry: "bot-private" as const, text: "tail" as const, figures: []
+    } }]
     f.patch({ botInputFileIds: [first, second], botAttachmentSubmission: {
-      userText: f.draft().text, recipients, parts: [
+      userText: f.draft().text, recipients, selections, parts: [
         { type: "attachment", attachmentId: second }, { type: "text", text: f.draft().text },
         { type: "attachment", attachmentId: first }
       ]
@@ -167,6 +190,8 @@ describe("Bot sends through the original durable draft queue", () => {
       "bot-1", f.queue, f.report, f.changed)
     await sender.send(f.draft())
     expect(preflightAttachments.mock.calls[0][0].inputIds).toEqual([second, first])
+    expect(preflightAttachments.mock.calls[0][0].selections).toEqual(selections)
+    expect(send.mock.calls[0][0].attachmentSubmission.selections).toEqual(selections)
     expect(send.mock.calls[0][0].inputFileIds).toEqual([first, second])
   })
   it("keeps the original zero-image submission when a restarted transport has an unknown result", async () => {

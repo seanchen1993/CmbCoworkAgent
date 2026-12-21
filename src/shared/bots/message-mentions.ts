@@ -59,8 +59,10 @@ export function canonicalBotMessageInput(
     canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill),
       submission.userText, !!submission.allowTextOnly,
       ...(submission.parts ? [["parts-v2", submission.parts]] : []),
+      ...(submission.selections ? [["selections", submission.selections]] : []),
     [...submission.recipients].sort((a, b) => a.botId.localeCompare(b.botId)).map(({ botId, scope }) =>
       [botId, scope.version, scope.mode, scope.modelId, scope.capability, scope.omittedImages,
+        ...(scope.routeFingerprint ? [scope.routeFingerprint] : []),
         ...(scope.textPlan ? [scope.textPlan.chars, scope.textPlan.digest, scope.textPlan.partial] : [])]),
     ...(submission.excerpts?.length ? [submission.excerpts.map(e =>
       [e.position, e.filename, e.mimeType, e.size, e.truncated, e.content, !!e.literalXml])] : [])

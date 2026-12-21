@@ -1,14 +1,26 @@
 import { DatabaseSync } from "node:sqlite"
 import { NativeSqliteAdapter } from "./db/native-sqlite-adapter"
 import { initializeFileJobReceipts } from "./db/file-job-receipts"
-import type { FileJobTicket } from "../shared/file-jobs"
+import type { DraftSearchResult, FileJobTicket } from "../shared/file-jobs"
 import { EventEmitter } from "node:events"
 import { mkdtemp, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { visualDocx } from "../../tests/support/document-attachment-fixtures.mjs"
+import { initializeDraftSelection } from "../renderer/src/lib/draft-selection"
+import { botAttachmentSelections } from "../shared/attachment-selection"
+import { selectedBotFiles } from "./bots/attachment-delivery"
+import { inputAttachmentHash } from "./bots/input-files"
+import * as images from "./chat-images"
+import { getFileAttachmentParserClient } from "./file-attachment-parser/client"
+import { parseFileBytes } from "./file-parser"
+import * as delivery from "./ordinary-attachment-delivery"
+import * as workspace from "./workspace-chat-image"
 import { DraftDocumentSnapshots } from "./draft-document-snapshots"
+import { getDraftExcerpt } from "./draft-excerpts"
+import type { FileAttachment } from "../shared/file-attachment"
 import { registerBotFileJobAdapter, registerFileJobs, type FileJobAdapter } from "./file-jobs"
 import { trackChatDocumentNavigation } from "./ipc/chat-attachment-window"
 
@@ -58,6 +70,182 @@ describe("file job IPC with native selection and workspace adapters", () => {
     database.close()
     await rm(root, { recursive: true, force: true })
   })
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJXcAAAAASUVORK5CYII=",
+    "base64"
+  )
+  const full = { ...initial, count: 1, chars: 96_000, bytes: 96_000, jobIds: ["long"] }
+
+  it.each(["ordinary", "project", "feature"] as const)(
+    "searches past the saved preview and commits only an authenticated %s hit", async entry => {
+      const local = { kind: "thread", threadId: "thread", workspacePath: root,
+        entry, fairText: true } as const
+      const marker = "INDEX_🌐"
+      const prefix = "PRIVATE_HEAD\r\n".padEnd(33 * 32768 - 3, "a")
+      const bytes = new TextEncoder().encode(prefix + marker + "_PRIVATE_AFTER\nPRIVATE_TAIL")
+      const item = { attachmentId: crypto.randomUUID(), attempt: 1,
+        source: { kind: "bytes", filename: "same.txt", size: bytes.length } }
+      database.run("CREATE TABLE chat_attachment_parser_key(id INTEGER PRIMARY KEY, secret BLOB)")
+      try {
+        vi.spyOn(workspace, "captureOrdinaryImageDraft").mockReturnValue({
+          root, identity: adapter.receiptOwner.incarnation, assertCurrent: vi.fn()
+        })
+        vi.spyOn(delivery, "ordinaryAttachmentTextBudget").mockResolvedValue({ chars: 96_000, textOnly: false })
+        vi.spyOn(getFileAttachmentParserClient(), "parse").mockImplementation(
+          (source, limit, _key, pixels, _signal, preview) =>
+            parseFileBytes(source.fileName, source.bytes, limit, pixels, false, undefined, source, preview)
+        )
+        const [ticket] = await call("reserve", local, [item], initial) as FileJobTicket[]
+        await call("activate", ticket)
+        const file = initializeDraftSelection(await call("run", ticket, bytes.buffer) as FileAttachment, local)
+        await call("accept", ticket)
+        expect(file.content).not.toContain(marker)
+        expect(JSON.stringify(await call("read-document", ticket))).not.toContain(marker)
+        expect(JSON.stringify(await call("read-excerpt", local, file))).not.toContain(marker)
+        const find = async (receipt = file) => await call("search-draft", local, receipt,
+          { query: marker, backward: false }) as DraftSearchResult | null
+        expect(await find({ ...file, filename: "other.txt" })).toBeNull()
+        const result = await find()
+        const { start, end, location, content } = result!.hit!
+        expect(result?.partial).toBe(false)
+        expect(content.length).toBeLessThan(2200)
+        expect(content).toContain(marker)
+        expect(content).not.toContain("PRIVATE_HEAD")
+        expect(start).toBe(prefix.length)
+        expect(location).toContain("第 2 行")
+        const selected = { ...file,
+          selection: { entry, text: { kind: "search" as const, start, end }, figures: [] } }
+        const allocate = async () => (await call("allocate", local, [selected]) as FileAttachment[])[0]
+        const outgoing = await allocate()
+        expect(outgoing).toMatchObject({ content: marker, selectionLocation: location, filePath: "" })
+        expect(JSON.stringify(outgoing)).not.toMatch(/PRIVATE_|draftTextToken|searchIndex/)
+        await call("release-text", [file.draftTextToken])
+        expect(await find()).toBeNull()
+        await expect(allocate()).rejects.toThrow("失效")
+      } finally { vi.restoreAllMocks() }
+    }
+  )
+
+  it.each(["bot-new", "bot-private", "bot-group"] as const)(
+    "checks %s search authority and freezes only the selected hit for replay", async entry => {
+      const local = { kind: "bot" as const, botId: "member", fairText: true as const, entry,
+        ...(entry === "bot-group" ? { groupId: "g" } : {}) }
+      const prefix = "PRIVATE_HEAD\n".padEnd(4 * 32768 - 1, "x")
+      const bytes = new TextEncoder().encode(prefix + "MATCH_🌐_PRIVATE_TAIL")
+      const id = "input-" + crypto.randomUUID()
+      const item = { attachmentId: crypto.randomUUID(), attempt: 1,
+        source: { kind: "bytes", filename: "same.txt", size: bytes.length } }
+      let valid = true
+      adapter.assertPreviewInput = input => { if (!valid || input !== id) throw new Error("revoked") }
+      run.mockImplementation(async request => ({
+        ...await parseFileBytes("same.txt", request.bytes, 96_000, false, false, undefined,
+          { chatFile: true, fairText: true, localExcerpt: true }, request.onPreview),
+        fairText: true, selectionEntry: entry, botInputId: id
+      }))
+      const [ticket] = await call("reserve", local, [item], initial) as FileJobTicket[]
+      await call("activate", ticket)
+      const receipt = await call("run", ticket, bytes.buffer) as FileAttachment
+      await call("accept", ticket)
+      const query = { query: "MATCH_🌐", backward: false }
+      const find = async () => await call("search-draft", local, receipt, query) as DraftSearchResult | null
+      expect(await call("search-draft", { ...local, botId: "other" }, receipt, query)).toBeNull()
+      sender.id++
+      expect(await find()).toBeNull()
+      sender.id--
+      const { start, end, location } = (await find())!.hit!
+      expect(start).toBe(prefix.length)
+      const input = { id, botId: local.botId, file: receipt,
+        attachment: receipt, blockHash: inputAttachmentHash(receipt) }
+      const selections = botAttachmentSelections([{ ...receipt,
+        selection: { entry, text: { kind: "search", start, end }, figures: [] } }]).selections
+      const selected = selectedBotFiles([input], selections)
+      expect(selected.files[0].attachment?.content).toBe(query.query)
+      expect(selected.selections[0].passage).toEqual({ text: query.query, location })
+      expect(JSON.stringify(selected.selections)).not.toContain("PRIVATE_")
+      valid = false
+      expect(await find()).toBeNull()
+      valid = true
+      expect(() => selectedBotFiles([input], selections)).toThrow("失效")
+      expect(selectedBotFiles([input], selected.selections, true)).toEqual(selected)
+    }
+  )
+
+  it.each([[0, true], [1, true], [4, true], [0, false]] as const)(
+    "checks ordinary auto selection with %i preview characters, image-only=%s",
+    async (remaining, imageOnly) => {
+      const local = { kind: "thread", threadId: "thread", workspacePath: root,
+        entry: "ordinary", fairText: true } as const
+      const bytes = Uint8Array.from(visualDocx([png], { imageOnly })).buffer
+      const item = { attachmentId: crypto.randomUUID(), attempt: 1,
+        source: { kind: "bytes", filename: "scan.docx", size: bytes.byteLength } }
+      database.run("CREATE TABLE chat_attachment_parser_key(id INTEGER PRIMARY KEY, secret BLOB)")
+      try {
+        vi.spyOn(workspace, "captureOrdinaryImageDraft").mockReturnValue({
+          root, identity: adapter.receiptOwner.incarnation, assertCurrent: vi.fn()
+        })
+        vi.spyOn(delivery, "ordinaryAttachmentTextBudget").mockResolvedValue({ chars: 96_000, textOnly: false })
+        vi.spyOn(getFileAttachmentParserClient(), "parse").mockImplementation(
+          (source, limit, _key, pixels, _signal, preview) =>
+            parseFileBytes(source.fileName, source.bytes, limit, pixels, false, undefined, source, preview)
+        )
+        vi.spyOn(images, "stageChatImage").mockResolvedValue({
+          image: { id: crypto.randomUUID(), filename: "scan.png", width: 1, height: 1 },
+          filename: "scan.png", content: "", filePath: "", size: png.length, truncated: false, mimeType: "image/webp"
+        })
+        vi.spyOn(images, "getChatImageSize").mockReturnValue(png.length)
+        const [ticket] = await call("reserve", local, [item],
+          { ...full, chars: full.chars - remaining }) as FileJobTicket[]
+        await call("activate", ticket)
+        const receipt = await call("run", ticket, bytes) as FileAttachment
+        await call("accept", ticket)
+        expect(receipt).toMatchObject({ content: "", truncated: true, embeddedImageCount: 1,
+          textSource: { firstAuthorOffset: null } })
+        const file = initializeDraftSelection(receipt, local)
+        const figures = imageOnly ? [1] : []
+        expect(file.selection?.figures).toEqual(figures)
+        const allocate = async (previewOnly = false) =>
+          (await call("allocate", { ...local, previewOnly }, [file]) as FileAttachment[])[0]
+        expect((await allocate(true)).embeddedImageCount).toBe(figures.length)
+        expect((await allocate()).content).toContain(imageOnly ? "【图 1】" : "Row 1")
+        vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_600_001)
+        const expired = await allocate()
+        expect(expired).toMatchObject({ content: "", embeddedImageCount: figures.length })
+        expect(expired).not.toHaveProperty("draftImageOnly")
+        const forged = { ...file, draftImageOnly: imageOnly ? undefined : true,
+          selection: { ...file.selection, figures: imageOnly ? [] : [1] } }
+        await expect(call("allocate", local, [forged])).rejects.toThrow("版本或来源")
+      } finally { vi.restoreAllMocks() }
+    }
+  )
+
+  it.each([true, false])("checks the clipped Bot preview against its stored input, image-only=%s",
+    async imageOnly => {
+      const local = { kind: "bot", botId: "member", entry: "bot-private", fairText: true } as const
+      const bytes = Uint8Array.from(visualDocx([png], { imageOnly })).buffer
+      const item = { attachmentId: crypto.randomUUID(), attempt: 1,
+        source: { kind: "bytes", filename: "scan.docx", size: bytes.byteLength } }
+      const id = "input-" + crypto.randomUUID()
+      const parsed = await parseFileBytes("scan.docx", bytes, 96_000, false, false, undefined,
+        { chatFile: true, fairText: true, localExcerpt: true })
+      const attachment = { ...parsed, botInputId: id, fairText: true as const, filePath: "",
+        selectionEntry: local.entry, embeddedImageSources: [0] }
+      const input = { id, botId: local.botId, file: parsed, attachment, blockHash: inputAttachmentHash(attachment) }
+      run.mockResolvedValue(attachment)
+      const [ticket] = await call("reserve", local, [item], full) as FileJobTicket[]
+      await call("activate", ticket)
+      const file = initializeDraftSelection(await call("run", ticket, bytes) as FileAttachment, local)
+      await call("accept", ticket)
+      expect(file).toMatchObject({ truncated: true, content: "", selection: {
+        text: "auto", figures: imageOnly ? [1] : []
+      } })
+      const select = (value: FileAttachment) =>
+        selectedBotFiles([input], botAttachmentSelections([value]).selections).files[0].attachment!
+      expect(select(file).embeddedImageSources).toEqual(imageOnly ? [0] : [])
+      expect(() => select({ ...file, selection: { ...file.selection!, figures: imageOnly ? [] : [1] } }))
+        .toThrow("不一致")
+    }
+  )
+
   it("keeps the local reading snapshot out of model allocation and retires revoked job tickets", async () => {
     const input = new TextEncoder().encode("original")
     const item = { attachmentId: "one", attempt: 1, source: { kind: "bytes", filename: "draft.txt", size: input.length } }
@@ -127,6 +315,78 @@ describe("file job IPC with native selection and workspace adapters", () => {
     cache.remember(1, first, file, () => {})
     cache.expire(Date.now(), 1)
     expect(cache.read(1, first)).toBeNull()
+  })
+
+  it("binds local passages to the importing window, recipient, entry and live version", async () => {
+    const input = new TextEncoder().encode("first\nsecond")
+    const item = { attachmentId: "item", attempt: 1,
+      source: { kind: "bytes", filename: "same.txt", size: input.length } }
+    const local = { ...scope, fairText: true, groupId: "group", entry: "bot-group" }
+    const excerpt = { parserVersion: 1 as const, sha256: "f".repeat(64),
+      tail: { location: "第 2 行", text: "second" } }
+    let valid = true
+    adapter.assertPreviewInput = id => { if (!valid || id !== "input-x") throw new Error("revoked") }
+    run.mockImplementation(async request => {
+      request.onPreview?.({ content: "first", truncated: true, excerpt })
+      return { filename: item.source.filename, filePath: "", content: "first", fairText: true,
+        selectionEntry: request.selectionEntry, size: input.length, truncated: true,
+        mimeType: "text/plain", botInputId: "input-x" }
+    })
+    const prepare = async () => {
+      const [ticket] = await call("reserve", local, [item], initial) as FileJobTicket[]
+      await call("activate", ticket)
+      const file = await call("run", ticket, input.buffer) as FileAttachment
+      expect(file.selectionEntry).toBe("bot-group")
+      expect(JSON.stringify(file)).not.toContain("second")
+      expect(await call("read-document", ticket)).not.toHaveProperty("excerpt")
+      expect(await call("read-excerpt", local, file)).toEqual(excerpt)
+      return { file, ticket }
+    }
+    const { file, ticket } = await prepare()
+    await call("accept", ticket)
+    expect(getDraftExcerpt(file)).toEqual(excerpt)
+    for (const forged of [{ groupId: "other" }, { botId: "other" }, { entry: "bot-new" }])
+      expect(await call("read-excerpt", { ...local, ...forged }, file)).toBeNull()
+    expect(await call("read-excerpt", local, { ...file, botInputId: "input-y" })).toBeNull()
+    sender.id++
+    expect(await call("read-excerpt", local, file)).toBeNull()
+    sender.id--
+    adapter.receiptOwner.incarnation.token = "other"
+    expect(await call("read-excerpt", local, file)).toBeNull()
+    adapter.receiptOwner.incarnation.token = "first"
+    await call("release-document", { ...ticket, attempt: 99 })
+    expect(await call("read-excerpt", local, file)).toEqual(excerpt)
+    await call("release-document", ticket)
+    expect(getDraftExcerpt(file)).toBeNull()
+    const cancelled = await prepare()
+    await call("cancel", cancelled.ticket)
+    expect(getDraftExcerpt(file)).toBeNull()
+    const stale = await prepare()
+    await call("accept", stale.ticket)
+    valid = false
+    expect(await call("read-excerpt", local, file)).toBeNull()
+    valid = true
+    expect(getDraftExcerpt(file)).toBeNull()
+  })
+
+  it("never downgrades an explicit selection import when the entry is disabled or changes", async () => {
+    const item = { attachmentId: "one", attempt: 1,
+      source: { kind: "bytes", filename: "tracked.txt", size: 1 } }
+    const local = { ...scope, fairText: true, entry: "bot-private" }
+    try {
+      await expect(call("reserve", { ...local, entry: "project" }, [item], initial)).rejects.toThrow("选段")
+      vi.stubEnv("CMB_ATTACHMENT_V2_DISABLED", "bot-private")
+      await expect(call("reserve", local, [item], initial)).rejects.toThrow("选段")
+      vi.stubEnv("CMB_ATTACHMENT_V2_DISABLED", "")
+      const [ticket] = await call("reserve", local, [item], initial) as FileJobTicket[]
+      await call("activate", ticket)
+      vi.stubEnv("CMB_ATTACHMENT_D41_DISABLED", "1")
+      await expect(call("run", ticket, new ArrayBuffer(1))).rejects.toThrow("选段")
+      await expect(call("reserve", local, [item], initial)).rejects.toThrow("选段")
+      expect(run).not.toHaveBeenCalled()
+      const [legacy] = await call("reserve", scope, [item], initial) as FileJobTicket[]
+      await call("cancel", legacy)
+    } finally { vi.unstubAllEnvs() }
   })
 
   it("requires one recipient for atomic handoff even when the group shares its budget", async () => {
@@ -338,6 +598,18 @@ describe("file job IPC with native selection and workspace adapters", () => {
       expect(run).not.toHaveBeenCalled()
     }
   )
+
+  it("does not let a scoped Bot pick become a transferable original by dropping the entry", async () => {
+    const filePath = path.join(root, "limited.txt")
+    await writeFile(filePath, "private")
+    select.mockResolvedValue({ canceled: false, filePaths: [filePath] })
+    const scoped = { ...scope, entry: "bot-private", fairText: true }
+    const { files } = await call("select", scoped) as { files: { filePath: string; grant: string }[] }
+    const items = [{ attachmentId: "a", attempt: 1, source: { kind: "selected", ...files[0] } }]
+    await expect(call("reserve", { ...scope, fairText: true }, items, initial)).rejects.toThrow("选择已失效")
+    const [ticket] = await call("reserve", scoped, items, initial) as FileJobTicket[]
+    await call("cancel", ticket)
+  })
 
   it("pins the selected file, binds its grant to one draft, and consumes it once", async () => {
     const filePath = path.join(root, "picked.txt")

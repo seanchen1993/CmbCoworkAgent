@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import sharp from "sharp"
 import { visualDocx, visualPdf, visualPptx } from "./document-attachment-fixtures.mjs"
-import { checkPagedFigures } from "./file-jobs-e2e.mjs"
+import { checkPagedFigures, selectDocumentImages } from "./file-jobs-e2e.mjs"
 
 const mib = 1024 * 1024
 
@@ -45,14 +45,15 @@ export async function verifyChatFormats(context) {
     for (const name of names)
       await chat.getByRole("button", { name: "移除附件 " + name, exact: true }).waitFor({ timeout: 12000 })
   }
-  for (const name of ["deck.pptx", "reader.pdf", "opaque.dat"]) {
+  for (const name of ["deck.pptx", "reader.pdf", "deck.bin", "reader.bin", "opaque.dat"]) {
     await writeFile(join(workspacePath, name), "BINARY_SECRET_336" + "\0")
   }
   await writeFile(join(workspacePath, "Dockerfile"), "FROM D2_BUILD_IMAGE")
   await writeFile(join(workspacePath, "demo.ts"), "let D2_SOURCE = true")
   await writeFile(join(workspacePath, "report.pdf"), visualPdf())
   await writeFile(join(workspacePath, "slides.pptx"), visualPptx(context.png))
-  const inspect = filePath => page.evaluate(async ({ scope, filePath }) => {
+  const inspect = (filePath, current = false) => page.evaluate(async ({ scope, filePath, current }) => {
+    if (current) scope = { ...scope, entry: "ordinary", fairText: true }
     const api = window.api.file
     const request = { threadId: scope.threadId, workspacePath: scope.workspacePath, filePath }
     const preview = await api.inspectMentionAttachment(request, "custom:image-history")
@@ -64,14 +65,17 @@ export async function verifyChatFormats(context) {
       if (preview.fileInfoOnly) return [preview.chars, saved.fileInfoOnly, saved.content, saved.filePath, !!saved.sourceSeal]
       return [preview.imageCount, preview.firstAuthorOffset, saved.embeddedImages?.length, saved.content]
     } finally { await api.cancelJob(ticket) }
-  }, { scope, filePath })
+  }, { scope, filePath, current })
+  // Old D3 receipts keep their display, fresh jobs must reject corrupt containers.
   assert.deepEqual(await inspect("reader.pdf"), [0, true, "", "", false])
+  await assert.rejects(inspect("reader.pdf", true), /PDF|损坏|解析/)
+  await assert.rejects(inspect("deck.pptx", true), /PPTX|损坏|解析/)
   for (const [file, term] of [["report.pdf", "D3_PAGE_1"], ["slides.pptx", "D3_SLIDE_1"]]) {
     const [count, start, actual, content] = await inspect(file)
     assert.deepEqual([count, actual], [1, 1])
     assert.ok(start != null && content.startsWith(term, start))
   }
-  await add(["reader.pdf", "deck.pptx", "opaque.dat"])
+  await add(["reader.bin", "deck.bin", "opaque.dat"])
   const warnings = chat.locator("[data-draft-attachment]").filter({ hasText: "仅发文件名和大小" })
   await warnings.nth(2).waitFor()
   await page.reload({ waitUntil: "domcontentloaded" })
@@ -82,9 +86,11 @@ export async function verifyChatFormats(context) {
   assert.equal(await warnings.count(), 3)
   assert.equal(requests.length, 0)
   await add(["Dockerfile", "demo.ts", "report.pdf", "slides.pptx"])
+  await selectDocumentImages(page, chat, "report.pdf")
+  await selectDocumentImages(page, chat, "slides.pptx")
   const question = "D2_CHECK_FORMATS"
   await editor.fill(question)
-  await chat.getByRole("status").filter({ hasText: "deck.pptx — 只发送文件名和大小" }).first().waitFor()
+  await chat.getByRole("status").filter({ hasText: "deck.bin — 只发送文件名和大小" }).first().waitFor()
   await chat.getByRole("status").filter({ hasText: "slides.pptx — 发送文档内容和 1 张图" }).first().waitFor()
   await page.getByText(/模型只能看到文件名和大小/).first().waitFor({ state: "hidden", timeout: 8000 })
   assert.equal(await warnings.count(), 3)
@@ -102,7 +108,7 @@ export async function verifyChatFormats(context) {
   assert.equal(turns[0].filter(part => part.type === "image_url").length, 2)
   await checkPagedFigures(turns[0])
   const text = turns[0].filter(part => part.type === "text").map(part => part.text).join("")
-  for (const term of ["D2_BUILD_IMAGE", "D2_SOURCE", "deck.pptx", "reader.pdf", "opaque.dat", "18 字节", "D3_PAGE_1", "D3_SLIDE_1"])
+  for (const term of ["D2_BUILD_IMAGE", "D2_SOURCE", "deck.bin", "reader.bin", "opaque.dat", "18 字节", "D3_PAGE_1", "D3_SLIDE_1"])
     assert.ok(text.includes(term), term)
   assert.doesNotMatch(text, /BINARY_SECRET|D3_HIDDEN|\.bot-deliveries/)
   assert.ok(!text.includes(workspacePath))
@@ -203,6 +209,7 @@ export async function verifyLargeFileJobs(context) {
       importTimes.push(Date.now() - start)
     }
     assert.equal(await editor.inputValue(), "")
+    await selectDocumentImages(page, chat, "large.docx")
     const question = "D1 payload evidence"
     await editor.fill(question)
     await chat.getByRole("status").filter({ hasText: "exact.txt — 发送文字和可读附件内容" }).first().waitFor()

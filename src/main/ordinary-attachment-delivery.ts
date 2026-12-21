@@ -2,7 +2,8 @@ import { legacyDocumentOptions } from "./file-attachment-parser/protocol"
 import { randomUUID } from "node:crypto"
 import { readBtwReferences } from "../shared/btw-references"
 import { BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX } from "../shared/user-input-transport"
-import { parseSkillUseBlock } from "../shared/skill-use-block"
+import { formatSkillUseBlock, parseSkillUseBlock } from "../shared/skill-use-block"
+import { hasNarrowedAttachmentSelection } from "../shared/attachment-selection"
 import { compileAttachmentMessageV2, orderedAttachmentFiles } from "../shared/attachment-message-v2"
 import { basename, isAbsolute, relative } from "node:path"
 import {
@@ -167,6 +168,12 @@ async function prepare(
     : submittedAttachmentImages(request.files)
   if (new Set(refs.map((ref) => ref.id)).size !== refs.length) throw new Error(invalid)
   const endpoint = currentEndpoint(refs.length > 0)
+  if (frozen && !recovered && (endpoint.capability === "catalog-unavailable" ||
+      (!frozen.routeFingerprint && request.files.some(file => file.selection))))
+    throw new Error("无法核实附件接收端，请重新确认")
+  if ((request.routeFingerprint !== undefined && request.routeFingerprint !== endpoint.routeFingerprint) ||
+      (frozen?.routeFingerprint !== undefined && frozen.routeFingerprint !== endpoint.routeFingerprint))
+    throw new Error("附件接收端发生变化，请重新确认")
   const assertOwnership = () => {
     scope.assertCurrent()
     if (recovered) {
@@ -186,6 +193,9 @@ async function prepare(
   assertOwnership()
   const files: FileAttachment[] = []
   for (const file of request.files) {
+    if (file.selection && (!file.selectionLocation ||
+        (frozen && (file.draftTextToken || !request.partsV2))))
+      throw new Error("附件选区尚未核实，请重新确认")
     if (file.sourceSeal) {
       if (file.sourceSeal !== ordinaryDocumentSeal(request.threadId, scope, file))
         throw new Error(invalid)
@@ -224,7 +234,8 @@ async function prepare(
   const assertReady = () => {
     assertOwnership()
     const now = currentEndpoint(refs.length > 0)
-    if (now.modelId !== endpoint.modelId || now.capability !== endpoint.capability)
+    if (now.modelId !== endpoint.modelId || now.capability !== endpoint.capability ||
+        now.routeFingerprint !== endpoint.routeFingerprint)
       throw new Error("附件投递范围或模型能力已变更，请重新确认")
   }
   return { delivery, files, refs, assertReady }
@@ -277,6 +288,16 @@ function visibleAttachmentMessage(
   // Parse only the outer suffix. A complete skill example inside the last
   // file (or split across the file boundary) belongs to the model body.
   const skill = end < primary.length ? parseSkillUseBlock(primary.slice(end)) : null
+  if (hasNarrowedAttachmentSelection(inputs.files)) {
+    // A detached Bot draft may still carry a reply. It is outside partsV2,
+    // so clipping conversation history cannot remove it from the current turn.
+    const prefix = message.slice(0, start).trimEnd()
+    const knownPrefix = !prefix || [
+      BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX
+    ].some(value => prefix === value.trimEnd() && message.startsWith(value))
+    if (!knownPrefix || (end < primary.length && (!skill || skill.rest)))
+      throw new Error("选段消息中含有额外引用，请移除引用后重新发送。")
+  }
   if (skill) primary = primary.slice(0, end) + skill.rest
   if (end < primary.length) primary = readBtwReferences(primary, { legacyAttachments: false }).body.trimEnd()
   if (end !== primary.length) throw new Error(invalid)
@@ -300,9 +321,31 @@ export function plainAttachmentPresentation(message: string, inputs: OrdinaryAtt
     return visibleAttachmentMessage(message, compileAttachmentMessageV2(parts, []), inputs, onControls)
   }
   validateOrdinaryAttachmentInputs(inputs)
+  if (inputs.files.some(file => file.selection && (!file.selectionLocation || file.draftTextToken)))
+    throw new Error(invalid)
   if (!inputs.partsV2 || inputs.files.some(file => file.image || file.embeddedImages?.length || file.embeddedImageCount))
     throw new Error(invalid)
   return visibleAttachmentMessage(message, compileAttachmentMessageV2(inputs.partsV2, inputs.files), inputs, onControls)
+}
+
+/** The editor does not stage a visual outbox for text-only selections. Bind them
+ * to the same durable receipt before hooks, preserving the original message id. */
+export async function freezePlainAttachmentSubmission(
+  request: AgentInvokeParams,
+  workspacePath: string | undefined,
+  assertSender: () => void
+): Promise<AgentInvokeParams> {
+  const { attachmentPresentationV2: inputs, ...rest } = request
+  if (!inputs?.partsV2 || !request.userMessageId?.trim() || request.attachmentInputs ||
+      request.attachmentDelivery || request.chatImages?.length || !inputs.files.some(file => file.selection))
+    throw new Error(invalid)
+  const { delivery } = await prepare({
+    ...inputs, threadId: request.threadId, workspacePath: workspacePath ?? null, modelId: request.modelId
+  }, assertSender, undefined, undefined, request.managedExecution)
+  if (delivery.mode !== "text" || delivery.omittedImages || !delivery.routeFingerprint ||
+      delivery.routeFingerprint !== inputs.routeFingerprint)
+    throw new Error("附件投递范围或接收端不一致，请重新确认")
+  return { ...rest, modelId: delivery.modelId, attachmentInputs: inputs, attachmentDelivery: delivery }
 }
 
 export async function verifyOrdinaryAttachmentDispatch(
@@ -322,7 +365,7 @@ export async function verifyOrdinaryAttachmentDispatch(
     !request.userMessageId ||
     request.modelId !== frozen.modelId ||
     Object.keys(frozen).some(
-      (key) => !["version", "mode", "modelId", "capability", "omittedImages"].includes(key)
+      (key) => !["version", "mode", "modelId", "capability", "omittedImages", "routeFingerprint"].includes(key)
     )
   )
     throw new Error(invalid)
@@ -342,7 +385,19 @@ export async function verifyOrdinaryAttachmentDispatch(
   if (manifestKey(refs) !== manifestKey(request.chatImages ?? [])) throw new Error(invalid)
   if (inputs.partsV2) {
     const compiled = compileAttachmentMessageV2(inputs.partsV2, files, delivery.mode === "text")
-    const visible = visibleAttachmentMessage(request.message, compiled, inputs, onControls)
+    let controls: AttachmentControls | undefined
+    const visible = visibleAttachmentMessage(request.message, compiled, inputs, value => { controls = value })
+    const block = controls?.skillBlock
+    if (block && hasNarrowedAttachmentSelection(files)) {
+      // A syntactically valid skill tag can still wrap a stale quote. Compare
+      // the entire transport with the current catalog before exposing controls.
+      const { listAllSkills, listPluginSkills } = await import("./ipc/skills")
+      const catalogs = await Promise.all([listAllSkills(), listPluginSkills()])
+      assertReady()
+      if (!catalogs.some(skills => skills.some(skill => formatSkillUseBlock(skill) === block)))
+        throw new Error("选段消息中的技能信息已变更，请重新选择技能。")
+    }
+    if (controls) onControls?.(controls)
     onDisplay?.(visible)
     return assertReady
   }

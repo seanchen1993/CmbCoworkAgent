@@ -56,6 +56,7 @@ export interface TruncateArgsSettings {
 }
 
 export interface CmbSummarizationMiddlewareOptions {
+  selectedTurnId?: string
   chatImageMessageScope?: import("./chat-image-middleware").ChatImageMessageScope
   projectSummaryHistory?: (messages: BaseMessage[]) => BaseMessage[]
   projectArchiveHistory?: (messages: BaseMessage[]) => BaseMessage[]
@@ -2629,6 +2630,14 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     name: "SummarizationMiddleware",
     stateSchema: SummarizationStateSchema,
     async wrapModelCall(request, outerHandler) {
+      if (options.selectedTurnId) {
+        // Prior summaries, anchors and archives can contain out-of-scope material.
+        // Never consult them or rewrite the full checkpoint for a restricted turn.
+        const start = request.messages.findIndex(message =>
+          HumanMessage.isInstance(message) && message.id === options.selectedTurnId)
+        if (start < 0) throw new Error("无法核实附件选段所属消息，请重新发送")
+        return outerHandler({ ...request, messages: request.messages.slice(start) })
+      }
       const imageContext: ChatImageRequestContext = {
         systemMessage: request.systemMessage,
         tools: request.tools

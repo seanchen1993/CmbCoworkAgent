@@ -62,6 +62,41 @@ async function readProjectFile(path: string): Promise<string> {
   return (await readFile(join(PROJECT_ROOT, path), "utf8")).replace(/\r\n/g, "\n")
 }
 
+async function testCoordinatorSelectionIsolation(): Promise<void> {
+  const agentIpc = await readProjectFile("src/main/ipc/agent.ts")
+  const chat = await readProjectFile("src/renderer/src/components/chat/ChatContainer.tsx")
+  assertSourceOrder(
+    chat, "await coordinatorBlocksSelection(trimmedInput)", "const clearClaimedDraft = () =>",
+    "a restricted draft must stay available for editing before enqueue or direct send"
+  )
+  assertSourceOrder(
+    chat, "await coordinatorBlocksSelection(queued.attachmentInputs.userText)",
+    "canClaimQueuedMessage(queued, currentQueued)",
+    "recheck the current mode before claiming a queued selection"
+  )
+  assertSourceOrder(
+    agentIpc, "if (selectedTurn && initialInvokeCoordinatorRequest.enabled)",
+    "const prefixedCommitSetup = await awaitPhysicalStreamRunSetup(",
+    "reject restricted inputs before a coordinator prefix can change the thread"
+  )
+  assertSourceOrder(
+    agentIpc, 'if (selectedTurn && effectiveAgentMode === "coordinator")',
+    "await prepareQueuedCoordinatorNotificationsForPrompt(",
+    "recheck the resolved coordinator mode before draining or acknowledging worker results"
+  )
+  for (const entry of ["Resume", "Interrupt"]) {
+    assertSourceOrder(
+      agentIpc, `await await${entry}Setup(() => prepareContinuationTail(`,
+      `if (${entry.toLowerCase()}AgentMode === "coordinator")`,
+      `${entry} must check the attachment boundary before restoring worker context`
+    )
+  }
+  assertIncludes(
+    agentIpc, 'if (mode === "coordinator" && boundary) throw new Error(COORDINATOR_SELECTION_ERROR)',
+    "both continuation paths must refuse coordinator access to a selected checkpoint"
+  )
+}
+
 async function testIpcTypesExposeAgentMode(): Promise<void> {
   const types = await readProjectFile("src/main/types.ts")
   assertMatches(
@@ -3594,6 +3629,8 @@ async function testHookAgentIdentityPlumbing(): Promise<void> {
 }
 
 async function run(): Promise<void> {
+  await testCoordinatorSelectionIsolation()
+  console.log("PASS coordinator attachment selection isolation")
   await testIpcTypesExposeAgentMode()
   console.log("PASS coordinator IPC types")
   await testRendererSendsAgentMode()

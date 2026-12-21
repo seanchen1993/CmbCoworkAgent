@@ -16,6 +16,8 @@ import {
 export { isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-plan"
 
 export interface ChatImageBudgetOptions {
+  /** A new explicit selection invalidates the provenance of all earlier material. */
+  selectedTurnId?: string
   textOnly?: boolean
   historyOnly?: boolean
   desktopHistory?: { currentId?: string }
@@ -163,6 +165,14 @@ export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
 
 /** A rejected attempt may already be checkpointed under its physical task ID. */
 export function providerAttachmentHistory(threadId: string, messages: BaseMessage[], options?: ChatImageBudgetOptions) {
+  if (options?.selectedTurnId) {
+    const start = messages.findIndex(message =>
+      HumanMessage.isInstance(message) && message.id === options.selectedTurnId)
+    // Summarization may ask about a prefix without the selected message. Never
+    // admit that prefix, even if it contains a previous model's paraphrase.
+    if (start < 0) return []
+    messages = messages.slice(start)
+  }
   if (!options?.desktopHistory && !options?.botHistory) return messages
   const inputs = messages.flatMap(message => {
     if (!HumanMessage.isInstance(message) || !message.id) return []
@@ -209,6 +219,8 @@ export async function materializeChatImages(
   context: ChatImageRequestContext = {}
 ) {
   original = providerAttachmentHistory(threadId, original, options)
+  if (options.selectedTurnId && !original.length)
+    throw new Error("无法核验本次附件选段，请在新会话中重新选择")
   if (options.textOnly) return textOnlyHistory(threadId, original)
   const desktop = isDesktopChatImageScope(scope)
   const messages = [...original]

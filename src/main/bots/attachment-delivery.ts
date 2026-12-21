@@ -1,4 +1,4 @@
-import { legacyDocumentOptions } from "../file-attachment-parser/protocol"
+import { botDocumentOptions } from "../file-attachment-parser/protocol"
 import type { BotAttachmentRecipient, BotAttachmentSubmission, BotTask } from "../../shared/bots/contracts"
 import { BotError } from "../../shared/bots/contracts"
 import type { BotInputFile } from "../../shared/bots/input-files"
@@ -8,6 +8,7 @@ import { compileTextAttachmentParts, planAttachmentDelivery, summarizeAttachment
   type AttachmentDeliveryScope } from "../../shared/attachment-delivery"
 import type { AttachmentPartV2 } from "../../shared/attachment-message-v2"
 import { allocateAttachmentText } from "../attachment-allocation"
+import { draftSelectionPassage, projectSelection, verifySelection } from "../attachment-selection"
 import { BOT_FILE_INFO_NOTICE, BOT_EXCERPT_NOTICE, buildAttachmentMessageParts, withoutOriginalReference } from "../../shared/attachment-message-parts"
 import { userAttachmentSpans } from "../../shared/user-attachment-display"
 import type { FileAttachment } from "../../shared/file-attachment"
@@ -27,6 +28,36 @@ function verified(file: BotInputFile): FileAttachment {
 }
 
 type TextPlan = NonNullable<AttachmentDeliveryScope["textPlan"]>
+
+/** Resolve selections after checking the immutable input. Renderer data never supplies a passage. */
+export function selectedBotFiles(files: readonly BotInputFile[], requests: TextPlan["selections"],
+  replay = false) {
+  const index = new Map(requests?.map(item => [item.inputId, item]))
+  const selections: NonNullable<TextPlan["selections"]> = []
+  if (index.size !== (requests?.length ?? 0))
+    throw new BotError("CONFLICT", "附件选区重复")
+  const projected = files.map(input => {
+    const item = index.get(input.id)
+    if (!item && !input.attachment?.selectionEntry) return input
+    const file = verified(input)
+    if (file.selection || !item || !file.selectionEntry?.startsWith("bot-"))
+      throw new BotError("CONFLICT", "附件缺少已核实的选区，请重新选择")
+    const selection = verifySelection(file, item.selection, replay)
+    if (!selection) throw new BotError("CONFLICT", "附件选区无效，请重新选择")
+    index.delete(input.id)
+    const passage = replay ? item.passage :
+      draftSelectionPassage({ botInputId: input.id }, selection.text)
+    const attachment = projectSelection(file, selection, passage)
+    if (selection.figures.length && (!attachment.embeddedImageSources ||
+        attachment.embeddedImageSources.some(n => !Number.isSafeInteger(n) || n < 0)))
+      throw new BotError("CONFLICT", "无法核实所选图片的位置，请重新选择")
+    selections.push({ inputId: input.id, selection, location: attachment.selectionLocation,
+      ...(passage ? { passage } : {}) })
+    return { ...input, attachment, blockHash: inputAttachmentHash(attachment) }
+  })
+  if (index.size) throw new BotError("CONFLICT", "附件选区不属于本次提交")
+  return { files: projected, selections }
+}
 
 /** Renderer preflight is in visual order. Task storage can use the original picker order. */
 function botTextProjection(files: readonly BotInputFile[], budget: number, textOnly: boolean, parts?: readonly AttachmentPartV2[]) {
@@ -67,7 +98,9 @@ export function frozenBotInputs(task: BotTask, files: readonly BotInputFile[]): 
   if (!expected && !files.some(file => file.attachment?.fairText)) return files
   const parts = origin.kind === "user" ? origin.attachmentSubmission?.parts : origin.attachmentParts
   if (!expected || !parts) throw new BotError("CONFLICT", "附件正文缺少冻结范围，请重新选择")
-  const { attachments, textPlan } = botTextProjection(files, expected.chars, origin.attachmentDelivery?.mode === "text", parts)
+  const projected = selectedBotFiles(files, expected.selections, true)
+  const { attachments, textPlan } = botTextProjection(projected.files, expected.chars,
+    origin.attachmentDelivery?.mode === "text", parts)
   if (!sameTextPlan(textPlan, expected)) throw new BotError("CONFLICT", "附件正文与已确认的投递范围不一致")
   return files.map((file, index) => {
     const attachment = attachments[index]
@@ -77,7 +110,8 @@ export function frozenBotInputs(task: BotTask, files: readonly BotInputFile[]): 
 
 export function botDeliveryPlan(botId: string, files: readonly BotInputFile[], userText: string,
   endpoint: AttachmentEndpoint, allowTextOnly?: boolean, excerpts?: readonly BotAttachmentExcerpt[],
-  textBudget?: number, parts?: readonly AttachmentPartV2[]): BotAttachmentRecipient {
+  textBudget?: number, parts?: readonly AttachmentPartV2[],
+  selections?: TextPlan["selections"]): BotAttachmentRecipient {
   if (!files.length && !excerpts?.length) throw new BotError("CONFLICT", "此提交没有可用的原件")
   const hasCandidate = files.some(file => file.attachment?.fairText)
   const remaining = Math.min(textBudget ?? MAX_ATTACHMENT_TOTAL_CHARS, MAX_ATTACHMENT_TOTAL_CHARS)
@@ -95,7 +129,8 @@ export function botDeliveryPlan(botId: string, files: readonly BotInputFile[], u
   })
   const ordered = withBotExcerpts(attachments, excerpts)
   const scope = planAttachmentDelivery(ordered, userText, endpoint, !!allowTextOnly)
-  if (projection) scope.textPlan = projection.textPlan
+  if (projection) scope.textPlan = { ...projection.textPlan,
+    ...(parts && selections?.length ? { selections } : {}) }
   return { botId, scope, fileSummaries: summarizeAttachmentFiles(ordered, scope) }
 }
 
@@ -112,7 +147,7 @@ export async function recoverBotTextSource(file: BotInputFile) {
       throw new BotError("CONFLICT", "旧附件的保留版本已变化，请重新选择")
     const { getFileAttachmentParserClient } = await import("../file-attachment-parser/client")
     const parsed = await getFileAttachmentParserClient().parse({ kind: "bytes", fileName: attachment.filename,
-      bytes: Uint8Array.from(bytes).buffer, ...legacyDocumentOptions(attachment) }, excerpt.length, "bot-attachment-source:" + file.id)
+      bytes: Uint8Array.from(bytes).buffer, ...botDocumentOptions(attachment) }, excerpt.length, "bot-attachment-source:" + file.id)
     if (parsed.content !== excerpt || !parsed.textSource)
       throw new BotError("CONFLICT", "旧附件正文与已选版本不一致，请重新选择")
     const offset = parsed.textSource.firstAuthorOffset
@@ -137,6 +172,8 @@ export function assertBotParts(submission: BotAttachmentSubmission, files: reado
 
 export function assertFrozenBotRecipients(submission: BotAttachmentSubmission,
   actual: BotAttachmentRecipient[], files: readonly BotInputFile[], body: string) {
+  if (actual.some(item => item.scope.capability === "catalog-unavailable"))
+    throw new BotError("CONFLICT", "模型目录暂不可读，无法核实接收端，请恢复后重新发送")
   if (!submission.parts && actual.some(item => item.scope.textPlan))
     throw new BotError("CONFLICT", "当前附件需要新版发送方式，请重新选择")
   if (submission.parts) {
@@ -160,6 +197,7 @@ export function assertFrozenBotRecipients(submission: BotAttachmentSubmission,
   if (actual.length !== submission.recipients.length || actual.some(({ botId, scope }) => {
     const prior = submission.recipients.find(r => r.botId === botId)?.scope
     return !prior || !sameTextPlan(prior.textPlan, scope.textPlan) || prior.version !== scope.version || prior.mode !== scope.mode ||
+      prior.routeFingerprint !== scope.routeFingerprint ||
       prior.modelId !== scope.modelId || prior.capability !== scope.capability || prior.omittedImages !== scope.omittedImages
   })) throw new BotError("CONFLICT", "模型、收件人或附件发送范围已变化，请重新核对")
 }

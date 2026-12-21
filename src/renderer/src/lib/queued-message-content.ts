@@ -1,4 +1,5 @@
 import type { QueuedMessage, SkillMetadata } from "@/types"
+import { hasNarrowedAttachmentSelection } from "../../../shared/attachment-selection"
 import { compileAttachmentMessageV2 } from "../../../shared/attachment-message-v2"
 import { formatBotMessageReply } from "../../../shared/bots/message-reply"
 import { userAttachmentSpans } from "../../../shared/user-attachment-display"
@@ -24,11 +25,21 @@ import {
 // live (non-queued) send composes, so a drained draft is byte-identical to typing
 // and sending it directly.
 
+export const SELECTION_REFERENCE_ERROR = "只发选段或选图时不能附带历史引用，请先移除引用。"
+
+export function hasQueuedSelectionReferences(message: QueuedMessage): boolean {
+  return Boolean((message.botReplyTo || message.attachmentSideReferences?.length) &&
+    message.attachmentInputs && hasNarrowedAttachmentSelection(message.attachmentInputs.files))
+}
+
 export function getQueuedModelContent(
   message: QueuedMessage,
   browserTarget: "workbench" | "bot" = "workbench",
   verifiedBody?: string
 ): string {
+  // These references are inserted into the current turn, beyond history filtering.
+  if (browserTarget === "workbench" && hasQueuedSelectionReferences(message))
+    throw new Error(SELECTION_REFERENCE_ERROR)
   const workbenchReply = browserTarget === "workbench" ? message.botReplyTo : undefined
   const inputs = message.attachmentInputs
   const compiled = verifiedBody ?? (inputs?.partsV2 ? compileAttachmentMessageV2(inputs.partsV2, inputs.files,

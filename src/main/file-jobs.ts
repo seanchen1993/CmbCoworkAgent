@@ -8,6 +8,8 @@ import { fitDocumentExcerpt } from "./attachment-allocation"
 import { DraftTextCandidates } from "./draft-text-candidates"
 import { pendingDocumentPreviews } from "./sent-document"
 import { DraftDocumentSnapshots } from "./draft-document-snapshots"
+import { draftExcerpts, enabledSelectionEntry } from "./draft-excerpts"
+import { searchDraft } from "./draft-search"
 import type { CaptureDraftPreview } from "./file-attachment-parser/protocol"
 import { ordinaryDocumentSeal } from "./ordinary-attachment-provenance"
 import { validateOrdinaryAttachmentInputs } from "../shared/ordinary-attachment-delivery"
@@ -16,7 +18,7 @@ import { threadIncarnationKey } from "../shared/thread-incarnation"
 import path from "node:path"
 import { dialog, type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { FileJobManager, missingFigureBytes, validateFileJobBudget, type ObservedFileJobBudget, type PreparedFileJob } from "./file-job-manager"
-import type { DraftDocumentSnapshot, FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../shared/file-jobs"
+import type { DraftDocumentSnapshot, DraftExcerpt, FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../shared/file-jobs"
 import { attachmentImages, isChatImagePath, attachmentFileLimitError, DEFAULT_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_PICKER_FILES, type FileAttachment, type AttachmentFileSelectionResult } from "../shared/file-attachment"
 import { openStableFileHandle, readStableFileHandleBounded, type StableFileHandle } from "./services/stable-file-handle"
@@ -42,6 +44,7 @@ export interface FileJobAdapter {
   recoverUnaccepted?(job: PendingFileJob): Promise<void>
   run(request: { item: FileJobItem; filename: string; bytes: ArrayBuffer; maxLength: number; jobToken: string;
     fairText?: true
+    selectionEntry?: FileJobScope["entry"]
     onPreview?: CaptureDraftPreview
     textLimitWithImages?: (newImages: number) => Promise<number>;
     signal: AbortSignal; assertCurrent(): void }): Promise<FileAttachment>
@@ -97,7 +100,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
       const { resolveWorkspacePreviewCandidate } = await import("./workspace-file-preview/reader")
       return { path: resolveWorkspacePreviewCandidate(filePath, draft.root, "relative").candidate, root: draft.root }
     },
-    async run({ item, filename, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview }) {
+    async run({ item, filename, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, selectionEntry, onPreview }) {
       const source = item.source
       const filePath = source.kind === "selected" ? source.filePath : source.kind === "workspace" && draft.root
         ? (await import("./workspace-file-preview/reader")).resolveWorkspacePreviewCandidate(source.filePath, draft.root, "relative").candidate : filename
@@ -108,6 +111,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
       } else {
         const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
         const parsed = await getFileAttachmentParserClient().parse({ kind: "bytes", fileName: filename, bytes, chatFile: true, fairText,
+          ...(selectionEntry ? { localExcerpt: true as const } : {}),
           ...(source.kind === "workspace" ? { allowHtmlSource: true as const } : {}) }, maxLength || 1,
           "file-job:" + randomUUID(), true, signal, onPreview)
         assertCurrent()
@@ -177,7 +181,13 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   const jobs = new FileJobManager()
   const candidates = new DraftTextCandidates()
   const documents = new DraftDocumentSnapshots()
-  type Pick = Awaited<ReturnType<typeof snapshot>> & { owner: number; draft: string; assertCurrent(): void; expires: number }
+  type Pick = Awaited<ReturnType<typeof snapshot>> & {
+    owner: number
+    draft: string
+    selectionEntry?: FileJobScope["entry"]
+    assertCurrent(): void
+    expires: number
+  }
   const picks = new Map<string, Pick>()
   const watched = new Set<number>()
   // Bound reservations while paths are being authorized, before they enter the execution queue.
@@ -186,6 +196,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     candidates.expire()
     pendingDocumentPreviews.expire()
     documents.expire()
+    draftExcerpts.expire()
     for (const [key, pick] of picks) if (pick.expires <= Date.now()) picks.delete(key)
     void jobs.sweep()
   }
@@ -203,6 +214,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         candidates.clearOwner(owner)
         pendingDocumentPreviews.expire(Date.now(), owner)
         documents.expire(Date.now(), owner)
+        draftExcerpts.expire(Date.now(), owner)
         for (const [key, pick] of picks) if (pick.owner === owner) picks.delete(key)
         void jobs.sweep(owner)
       }
@@ -220,6 +232,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   ipc.handle("file-jobs:release-document", (event, ticket: FileJobTicket) => {
     win(event)
     documents.release(event.sender.id, ticket)
+    draftExcerpts.releaseDocument(event.sender.id, ticket)
   })
   ipc.handle("file-jobs:allow-paste", event => { win(event) })
   ipc.handle("file-jobs:allow-clipboard-bytes", (event, ticket: FileJobTicket, size: number) => {
@@ -231,7 +244,11 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     watch(event)
     const owner = event.sender.id, draft = scopeKey(owner, scope)
     const adapter = await captureAdapter(scope, event, () => { win(event) })
-    const selection = await dialog.showOpenDialog(window, { title: "选择附件", properties: ["openFile", "multiSelections"] })
+    const selectionEntry = enabledSelectionEntry(scope)
+    if (scope.entry !== undefined && !selectionEntry) throw new Error("当前入口不支持附件选段")
+    const title = scope.kind === "bot" && !scope.groupId && !selectionEntry
+      ? "选择附件（Bot 可保存并转交允许的原件）" : "选择附件"
+    const selection = await dialog.showOpenDialog(window, { title, properties: ["openFile", "multiSelections"] })
     if (selection.canceled) return { canceled: true, files: [] }
     if (selection.filePaths.length > MAX_ATTACHMENT_PICKER_FILES || picks.size + selection.filePaths.length > 512)
       throw new Error("文件选择数量超过上限")
@@ -250,7 +267,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         if (sizeError) throw new Error(sizeError)
         validateFileJobBudget({ count: pending.length + 1, bytes: totalBytes, chars: 0, images: 0 })
         pending.push({ location, size: file.size, filename: path.basename(filePath), identity: fingerprint(file),
-          owner, draft: fileAuthorityScope(draft, scope), assertCurrent: adapter.assertCurrent, expires: Date.now() + 300_000 })
+          owner, selectionEntry, draft: fileAuthorityScope(draft, scope), assertCurrent: adapter.assertCurrent, expires: Date.now() + 300_000 })
       } finally { await file.close() }
     }
     win(event)
@@ -265,6 +282,33 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
 
   const candidateDraft = (draft: string, adapter: FileJobAdapter) =>
     JSON.stringify([draft, threadIncarnationKey(adapter.receiptOwner.incarnation)])
+  const excerptAuthority = (draft: string, scope: FileJobScope, adapter: FileJobAdapter) =>
+    JSON.stringify([candidateDraft(draft, adapter), adapter.receiptOwner.threadId,
+      scope.kind === "bot" ? scope.botId : null])
+  const readExcerpt = (event: IpcMainInvokeEvent, scope: FileJobScope, file: FileAttachment) => {
+    win(event)
+    const owner = event.sender.id, draft = scopeKey(owner, scope)
+    const entry = enabledSelectionEntry(scope)
+    if (!entry || !file?.fairText || file.selectionEntry !== entry) return null
+    const adapter = captureAdapter(scope, event, () => { win(event) })
+    adapter.assertCurrent()
+    if (scope.kind === "thread") {
+      if (!validId(file.draftTextToken) || file.botInputId || !file.sourceSeal ||
+          adapter.seal!(file) !== file.sourceSeal) return null
+    } else if (!validId(file.botInputId) || file.draftTextToken) return null
+    return draftExcerpts.read(file, { owner, entry, authority: excerptAuthority(draft, scope, adapter) })
+  }
+  ipc.handle("file-jobs:read-excerpt", (event, scope: FileJobScope, file: FileAttachment) => {
+    const excerpt = readExcerpt(event, scope, file)
+    if (!excerpt) return null
+    const display = { ...excerpt }
+    delete display.search
+    return display
+  })
+  ipc.handle("file-jobs:search-draft", (event, scope: FileJobScope, file: FileAttachment, request) => {
+    const index = readExcerpt(event, scope, file)?.search
+    return index ? searchDraft(index, request) : null
+  })
   ipc.handle("file-jobs:allocate", async (event, scope: FileJobScope, files: FileAttachment[]) => {
     win(event)
     const owner = event.sender.id, draft = scopeKey(owner, scope)
@@ -272,7 +316,10 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     watch(event)
     const adapter = captureAdapter(scope, event, () => { win(event) })
     validateOrdinaryAttachmentInputs({ files, userText: "", allowTextOnly: false })
-    const images = files.reduce((sum, file) => sum + attachmentVisualCount(file), 0)
+    if (files.some(file => file.selectionEntry && file.selectionEntry !== scope.entry))
+      throw new Error("附件选区不属于当前入口，请重新选择")
+    const images = files.reduce((sum, file) =>
+      sum + (file.selection?.figures?.length ?? attachmentVisualCount(file)), 0)
     const plan = await adapter.textPlan!(images)
     adapter.assertCurrent()
     const result = candidates.allocate(owner, candidateDraft(draft, adapter), files,
@@ -284,13 +331,22 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     win(event)
     if (!Array.isArray(tokens) || tokens.length > MAX_ATTACHMENT_PICKER_FILES ||
         tokens.some(token => !validId(token))) throw new Error("无效的附件草稿版本")
-    for (const token of tokens) candidates.release(event.sender.id, token)
+    for (const token of tokens) {
+      candidates.release(event.sender.id, token)
+      draftExcerpts.releaseText(event.sender.id, token)
+    }
   })
 
   ipc.handle("file-jobs:reserve", async (event, scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget) => {
     win(event)
     watch(event)
     const owner = event.sender.id, draft = scopeKey(owner, scope)
+    const assertSelectionEntry = () => {
+      if (scope.entry !== undefined && !enabledSelectionEntry(scope))
+        throw new Error("当前入口不支持附件选段，请保留草稿或重新选择。")
+    }
+    // A request for scoped import must never silently take the legacy editable-copy path.
+    assertSelectionEntry()
     if (!Array.isArray(items) || !items.length || items.length > MAX_ATTACHMENT_PICKER_FILES ||
         preparing + items.length > 512) throw new Error("文件作业队列已满")
     const adapter = captureAdapter(scope, event, () => { win(event) })
@@ -298,7 +354,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     const releaseBudget = jobs.prepareReservation(draft, existing)
     preparing += items.length
     try {
-      const check = () => { win(event); adapter.assertCurrent() }
+      const check = () => { win(event); assertSelectionEntry(); adapter.assertCurrent() }
       const tasks: PreparedFileJob[] = []
       const usedPicks = new Set<string>()
       for (const item of items) {
@@ -309,7 +365,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         if (source?.kind === "selected") {
           const pick = picks.get(source.grant)
           if (!pick || pick.owner !== owner || pick.draft !== fileAuthorityScope(draft, scope) || pick.expires <= Date.now() ||
-              pick.location.path !== source.filePath || usedPicks.has(source.grant))
+              pick.selectionEntry !== scope.entry || pick.location.path !== source.filePath || usedPicks.has(source.grant))
             throw new Error("文件选择已失效，请重新选择")
           pick.assertCurrent()
           usedPicks.add(source.grant)
@@ -331,31 +387,44 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         const saved = snap
         const fairText = scope.fairText === true && process.env.CMB_ATTACHMENT_D41_DISABLED !== "1"
           && !isChatImagePath(filename) ? true : undefined
+        const selectionEntry = fairText && enabledSelectionEntry(scope)
         let pending: DraftDocumentSnapshot | undefined
+        let excerpt: DraftExcerpt | undefined
         let published: FileJobTicket | undefined
-        const onPreview: CaptureDraftPreview = ({ content, truncated, figureAnchors, visualNotice }, pdf) => {
+        const onPreview: CaptureDraftPreview = ({ content, truncated, figureAnchors, visualNotice, excerpt: passages }, pdf) => {
           pending = { content, truncated, figureAnchors, visualNotice, pdf }
+          if (selectionEntry) excerpt = passages
         }
         tasks.push({ item, size, imageOnly: isChatImagePath(filename), textBudget: images => adapter.textBudget?.(images) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS,
           publishPreview(ticket, file) {
             if (!pending || file.image || file.fileInfoOnly) return
             const input = file.botInputId
             const ids = attachmentImages(file).map(ref => ref.id)
-            documents.remember(owner, ticket, pending, () => {
+            const assertCurrent = () => {
               check()
               adapter.assertPreviewInput?.(input)
               if (ids.length && scope.kind === "thread") draftChatImageBytes(scope.threadId, ids)
-            })
+            }
+            documents.remember(owner, ticket, pending, assertCurrent)
+            if (excerpt && selectionEntry) {
+              draftExcerpts.remember({ owner, draft, ticket, assertCurrent, entry: selectionEntry,
+                authority: excerptAuthority(draft, scope, adapter) }, file, excerpt)
+              excerpt = undefined
+            }
             pending = undefined
             published = ticket
           },
           previewText: fairText ? (file, limit) => scope.kind === "bot"
             ? fitDocumentExcerpt(file, limit, "preview")
             : candidates.preview(owner, candidateDraft(draft, adapter),
-              { ...file, attachmentId: item.attachmentId }, limit, adapter.seal!) : undefined,
+              { ...file, attachmentId: item.attachmentId, ...(selectionEntry ? { selectionEntry } : {}) },
+              limit, adapter.seal!) : undefined,
           trustedBudget: budget => trustedDraftBudget(adapter, budget), handoffScope: fileAuthorityScope(draft, scope), assertCurrent: check,
           rollback: file => {
-            if (published) documents.release(owner, published)
+            if (published) {
+              documents.release(owner, published)
+              draftExcerpts.releaseDocument(owner, published)
+            }
             if (file.draftTextToken) candidates.release(owner, file.draftTextToken)
             return adapter.rollback(file)
           },
@@ -373,7 +442,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
                 if (fingerprint(opened) !== saved.identity) throw new Error("文件已变更，请重新选择")
                 const raw = await readStableFileHandleBounded(opened, saved.size, signal)
                 assertCurrent()
-                const attachment = await adapter.run({ item, filename, bytes: Uint8Array.from(raw).buffer, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview })
+                const attachment = await adapter.run({ item, filename, bytes: Uint8Array.from(raw).buffer, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, selectionEntry, onPreview })
                 try {
                   await opened.assertPathIdentity()
                   const current = await opened.handle.stat({ bigint: true })
@@ -386,7 +455,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               } finally { await opened.close() }
             }
             if (!(input instanceof ArrayBuffer) || input.byteLength !== size) throw new Error("附件大小已变更，请重新选择")
-            return adapter.run({ item, filename, bytes: input, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview })
+            return adapter.run({ item, filename, bytes: input, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, selectionEntry, onPreview })
           } })
       }
       await jobs.waitForCancelled(draft, items)
@@ -424,6 +493,9 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   return () => {
     clearInterval(timer)
     clearInterval(retryRollback)
-    for (const owner of watched) pendingDocumentPreviews.expire(Date.now(), owner)
+    for (const owner of watched) {
+      pendingDocumentPreviews.expire(Date.now(), owner)
+      draftExcerpts.expire(Date.now(), owner)
+    }
   }
 }

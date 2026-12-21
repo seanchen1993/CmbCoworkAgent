@@ -4,6 +4,8 @@ import { once } from "node:events"
 import { readdirSync, readFileSync } from "node:fs"
 import { Worker } from "node:worker_threads"
 import sharp from "sharp"
+import AdmZip from "adm-zip"
+import XLSX from "xlsx"
 import { visualPdf, visualPptx } from "./support/document-attachment-fixtures.mjs"
 
 const dir = new URL("../out/main/", import.meta.url)
@@ -22,7 +24,7 @@ let peakKiB = baselineKiB
 const sample = () => { peakKiB = Math.max(peakKiB, Math.ceil(process.memoryUsage.rss() / 1024)) }
 const timer = setInterval(sample, 10)
 
-async function parse(fileName, data, includeImageBytes = true, cancel = false) {
+async function parse(fileName, data, includeImageBytes = true, cancel = false, selection = false) {
   const requestId = ++id
   const bytes = Uint8Array.from(data).buffer
   const cancellationBuffer = new SharedArrayBuffer(4)
@@ -30,7 +32,9 @@ async function parse(fileName, data, includeImageBytes = true, cancel = false) {
   const before = worker.performance.eventLoopUtilization()
   worker.postMessage({
     type: "parse", requestId, cancellationBuffer, includeImageBytes, maxLength: 96000,
-    source: { kind: "bytes", fileName, bytes, chatFile: true }
+    capturePreview: selection,
+    source: { kind: "bytes", fileName, bytes, chatFile: true,
+      ...(selection ? { fairText: true, localExcerpt: true } : {}) }
   }, [bytes])
   // This warmed worker has only one job. Wait for it to spend time parsing before cancelling.
   let cancelledAt
@@ -64,6 +68,33 @@ async function parse(fileName, data, includeImageBytes = true, cancel = false) {
 }
 
 try {
+  // Exercise the actual bundled decoder. Source-only tests cannot detect a
+  // build that has dropped the observer, or the unknown-encoding rejection.
+  const sample = Buffer.from("首行\n" + "A".repeat(1100000) + "\n真正末行")
+  const text = await parse("sample.txt", sample, true, false, true)
+  assert.ok(text.ok, text.error?.message)
+  assert.equal(text.preview.excerpt.head.text, "首行")
+  assert.equal(text.preview.excerpt.tail.text, "真正末行")
+  assert.ok(!text.preview.content.includes("真正末行"))
+  const unknown = await parse("data.unknown", Buffer.from([0xff, 0x41]), true, false, true)
+  assert.ok(unknown.ok && unknown.attachment.fileInfoOnly && !unknown.preview)
+  const book = XLSX.utils.book_new()
+  const sheet = XLSX.utils.aoa_to_sheet([["VISIBLE"], ["HIDDEN_SENTINEL"]])
+  sheet["!rows"] = [{}, { hidden: true }]
+  XLSX.utils.book_append_sheet(book, sheet, "Report")
+  const bytes = XLSX.write(book, { type: "buffer", bookType: "xlsx" })
+  const visible = await parse("visible.xlsx", bytes, true, false, true)
+  assert.ok(visible.ok, visible.error?.message)
+  assert.equal(visible.preview.excerpt.tail.text, "VISIBLE")
+  assert.doesNotMatch(JSON.stringify(visible), /HIDDEN_SENTINEL/)
+  const zip = new AdmZip(bytes)
+  const path = "xl/worksheets/sheet1.xml"
+  const xml = zip.readAsText(path)
+  assert.match(xml, /hidden="1"/)
+  zip.updateFile(path, Buffer.from(xml.replace('hidden="1"', 'hidden=\n"1"')))
+  const ambiguous = await parse("ambiguous.xlsx", zip.toBuffer(), true, false, true)
+  assert.ok(!ambiguous.ok && !ambiguous.preview)
+  assert.match(ambiguous.error.message, /隐藏状态/)
   for (const [name, data, marker] of [["long.pdf", pdf, "D3_PAGE_"], ["repeat.pptx", pptx, "D3_SLIDE_"]]) {
     const full = await parse(name, data)
     assert.ok(full.ok, full.error?.message)

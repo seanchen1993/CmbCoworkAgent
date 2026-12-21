@@ -18,11 +18,23 @@ export type BotStoppedTaskContext =
       commandPreview: string
     }
 
+export function botHasNarrowedInput(scope?: import("../../shared/attachment-delivery").AttachmentDeliveryScope) {
+  return scope?.textPlan?.selections?.some(({ selection }) =>
+    selection.text !== "auto" && selection.text !== "all") === true
+}
+
+function isNarrowedTurn(task: BotTask) {
+  return "attachmentDelivery" in task.origin && botHasNarrowedInput(task.origin.attachmentDelivery)
+}
+
 /** Direct or host-forwarded user input may join only its own conversation Runtime. */
 export function canSteerBotTask(source: BotTask, incoming: BotTask): boolean {
   // Selected skills need their own destination decision. Do not inject them into
   // an old inline run, or inject unrelated input into the short dispatch turn.
   // Independent task corrections still use the existing safe-boundary queue.
+  // Incoming messages can contain room activity or historical quotes. Queue
+  // them separately, including when only the active turn is narrowed.
+  if (isNarrowedTurn(source) || isNarrowedTurn(incoming)) return false
   if (selectedMainBotSkill(source) || selectedMainBotSkill(incoming)) return false
   if (
     source.botId !== incoming.botId ||
@@ -47,6 +59,7 @@ export function canSteerBotTask(source: BotTask, incoming: BotTask): boolean {
 /** A peer feedback joins only the explicitly addressed physical task. */
 export function canDeliverBotFeedback(target: BotTask, feedback: BotTask): boolean {
   if (
+    isNarrowedTurn(target) ||
     feedback.origin.kind !== "bot" ||
     !feedback.origin.feedbackForTaskId ||
     feedback.origin.feedbackForTaskId !== target.id ||

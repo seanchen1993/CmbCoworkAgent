@@ -7,16 +7,21 @@ import { describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { LocalBotHost } from "./host"
 import * as registry from "../models/registry"
+import { resolveAttachmentEndpoint } from "../models/image-candidates"
 import * as storage from "../storage"
 import * as imageImport from "./image-import"
 import { BotStore } from "./store"
 import { botTaskParts, compileBotParts } from "./input-images"
+import { canSteerBotTask } from "./continuation"
 import { botSkillAttachmentLabel, projectTextBotAttachments } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import { parseBotAttachmentPreflight, parseSendBotMessage } from "../../shared/bots/validation"
 import { botDraftExcerpts } from "../../shared/bots/attachment-excerpts"
 import type { FileAttachment } from "../../shared/file-attachment"
+import { draftExcerpts } from "../draft-excerpts"
+import { captureThreadIncarnation } from "../services/thread-incarnation"
+import { botHistoricalMessageReader, historicalMessageDocumentInputs, setBotHistoryInputSource } from "./history-input-projection"
 
 const report: FileAttachment = { filename: "report.docx", size: 1234, truncated: false,
   filePath: "", mimeType: "application/docx", content: "销售表：42 【图 1】", embeddedImageCount: 20, previewImageBytes: Array(20).fill(70),
@@ -43,6 +48,260 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it("does not queue a fresh unbound route while the catalog is unavailable", () => {
+    const { store, db, request, input, a, tasks } = fixture()
+    try {
+      store.attachmentEndpoint = () => ({ modelId: "custom:review", capability: "catalog-unavailable" })
+      const recipients = store.preflightAttachments({ ...input, allowTextOnly: true })
+      expect(() => store.sendGroup({ ...request,
+        attachmentSubmission: { userText: "", allowTextOnly: true, recipients }
+      })).toThrow("无法核实接收端")
+      expect(tasks(a.id)).toHaveLength(0)
+    } finally { db.close() }
+  })
+
+  it.each([{ baseUrl: "https://replacement.test" }, { apiKey: "replacement-key" }])(
+    "rejects an edited same-name route at group submission and failed-recipient retry %#", change => {
+      const { store, db, request, input, a, group, tasks } = fixture()
+      const model: registry.ResolvedModelConfig = {
+        id: "review", ref: "custom:review", model: "review", name: "review",
+        source: "custom", inputModalities: ["text", "image"],
+        baseUrl: "https://original.test", apiKey: "original-key"
+      }
+      const catalog = vi.spyOn(registry, "getModelConfigs").mockReturnValue([model])
+      try {
+        store.attachmentEndpoint = (_, __, images) => resolveAttachmentEndpoint(model.ref, true, images)
+        const recipients = store.preflightAttachments(input)
+        const fingerprint = recipients[0].scope.routeFingerprint
+        expect(fingerprint).toMatch(/^[0-9a-f]{64}$/)
+        expect(JSON.stringify(recipients)).not.toMatch(/original-key|original\.test/)
+        const send = (routeFingerprint: string | undefined) => store.sendGroup({
+          ...request, attachmentSubmission: { ...request.attachmentSubmission,
+            recipients: recipients.map(({ botId, scope }) => ({ botId, scope: { ...scope, routeFingerprint } })) }
+        })
+        expect(() => send("invalid")).toThrow("附件发送范围无效")
+        expect(() => send(undefined)).toThrow("重新核对")
+        catalog.mockReturnValue([{ ...model, ...change }])
+        const changed = store.preflightAttachments(input)[0].scope.routeFingerprint
+        expect(changed).not.toBe(fingerprint)
+        expect(() => send(fingerprint)).toThrow("重新核对")
+        catalog.mockReturnValue([model])
+        expect(send(fingerprint)).toBe(true)
+        const task = tasks(a.id)[0]
+        expect(task.origin).toMatchObject({ attachmentDelivery: { routeFingerprint: fingerprint } })
+        store.transition(task.id, "failed")
+        catalog.mockReturnValue([{ ...model, ...change }])
+        expect(send(fingerprint)).toBe(false)
+        expect(() => send(changed)).toThrow("标识已被使用")
+        expect(() => store.retryGroupAttachment(group.id, request.requestId, a.id, 1)).toThrow("模型配置")
+        expect(tasks(a.id)).toHaveLength(1)
+        catalog.mockReturnValue([model])
+        store.retryGroupAttachment(group.id, request.requestId, a.id, 1)
+        expect(tasks(a.id)[1].origin).toMatchObject({ attachmentDelivery: { routeFingerprint: fingerprint } })
+      } finally {
+        catalog.mockRestore()
+        db.close()
+      }
+    })
+
+  it.each([false, true])("keeps unsent replay text out of desktop views (linked=%s)", async linked => {
+    const { store, a, db } = fixture()
+    const endpoint = store.attachmentEndpoint
+    const host = new LocalBotHost(store, { onAvailable: () => () => {}, acquire: () => null })
+    store.attachmentEndpoint = endpoint
+    store.attachmentTextBudget = () => 256
+    const changes: unknown[] = []
+    host.subscribe(event => changes.push(event))
+    const ticket = { token: crypto.randomUUID(), attempt: 1, attachmentId: "file" }
+    try {
+      const row = { created_at: 1, metadata: '{"cmb_thread_incarnation":"original"}' }
+      const ref = { kind: "local_thread" as const, threadId: "linked", incarnation: captureThreadIncarnation(row) }
+      const workId = linked ? store.conversations.prepare({ botId: a.id, operationId: "link",
+        conversation: ref, title: "Native", goal: "Continue" }).id : undefined
+      if (workId) store.conversations.bound(a.id, workId, ref)
+      const file = store.retainInputFile(a.id, {
+        filename: "notes.txt", filePath: "", content: "private head", size: 200_000, truncated: true,
+        selectionEntry: "bot-private", fairText: true, textSource: { firstAuthorOffset: 0 }, mimeType: "text/plain"
+      }, "/private/notes.txt", workId)
+      draftExcerpts.remember({ owner: 2, authority: a.id, draft: a.id,
+        ticket, entry: "bot-private", assertCurrent: () => undefined }, file, {
+        parserVersion: 1, sha256: "f".repeat(64), tail: { text: "READ-unsent-secret", location: "第 850 行" }
+      })
+      const inputId = file.botInputId!, userText = "review"
+      const selections = [{ inputId, selection: { entry: "bot-private" as const,
+        text: "tail" as const, figures: [] } }]
+      const input = { botId: a.id, workId, inputIds: [inputId], selections, userText }
+      const recipients = store.preflightAttachments(input)
+      const parts = [{ type: "attachment" as const, attachmentId: inputId },
+        { type: "text" as const, text: userText }]
+      const request = parseSendBotMessage({ botId: a.id, workId, requestId: "private", message: userText,
+        ...(workId ? { explicitSkill: { name: "review", path: "/skills/review" } } : {}),
+        inputFileIds: [inputId], attachmentSubmission: { parts, userText, selections, recipients } })
+      const views: unknown[] = [recipients, store.preflightAttachments({ ...input, displayOnly: true })]
+      expect(() => store.enqueue({ ...request, replyToId: "prior" })).toThrow("取消引用")
+      const task = workId ? store.enqueue(request) : await host.sendDesktopMessage(request)
+      if (!workId) {
+        expect(task.origin).toMatchObject({ inputFileIds: [inputId], attachmentSubmission: request.attachmentSubmission })
+        expect(changes.length).toBeGreaterThan(0)
+        views.push(task, changes)
+        const creation = { botId: a.id, operationId: "skill", goal: userText, title: "Report",
+          explicitSkill: { name: "review", path: "/skills/review" }, inputFileIds: [inputId],
+          attachmentSubmission: request.attachmentSubmission }
+        const created = store.createWork(creation)
+        expect(JSON.stringify(created.task.origin)).toContain("unsent-secret")
+        const replay = await host.createWork(creation)
+        expect(replay.task.id).toBe(created.task.id)
+        views.push(replay)
+      }
+      draftExcerpts.releaseDocument(2, ticket)
+      const raw = store.getTask(task.id)
+      expect(JSON.stringify(raw.origin)).toContain("unsent-secret")
+      const compiled = compileBotParts(raw, parts, store.inputFiles(a.id, [inputId]))
+      expect(raw.state).toBe("queued")
+      expect(compiled.message).toContain("READ-unsent-secret")
+      expect(compiled.message).not.toContain("private head")
+      const ids = [task.requestId]
+      const origins = host.messageOrigins(a.id, ids, undefined, workId)
+      expect(origins[0].origin).toMatchObject({ attachmentLayoutVersion: 2,
+        attachmentDelivery: recipients[0].scope })
+      views.push(origins, host.snapshot())
+      if (workId) {
+        setBotHistoryInputSource({ works: id => store.desktopDeliveryWorks(id), inputs: () => new Map(),
+          origins: (id, incarnation, requests, nativeRow, purpose) =>
+            store.historicalMessageOrigins(id, incarnation, requests, true, nativeRow, purpose),
+          imageInputs: (botId, work, message, purpose) => store.desktopMessageImageInputs(botId, message, work, purpose) })
+        const history = botHistoricalMessageReader(ref.threadId, () => row)!(ids).get(task.requestId)
+        expect(history).toMatchObject({ attachmentDelivery: recipients[0].scope })
+        expect(JSON.stringify(history)).not.toContain(inputId)
+        expect(historicalMessageDocumentInputs(ref.threadId, row, task.requestId)[0])
+          .toMatchObject({ id: inputId, selectionLocation: "第 850 行" })
+        views.push(history)
+      }
+      expect(JSON.stringify(views)).not.toMatch(/unsent-secret|private head|allowedInputFileIds|"passage"/)
+    } finally {
+      setBotHistoryInputSource(undefined)
+      draftExcerpts.releaseDocument(2, ticket)
+      await host.stop()
+      db.close()
+    }
+  })
+
+  it.each(["bot-group", "bot-private", "bot-new"] as const)(
+    "freezes a worksheet rectangle for %s and replays after draft release", entry => {
+      const { store, group, a, b, db, tasks, input, request } = fixture()
+      const ticket = { token: crypto.randomUUID(), attempt: 1, attachmentId: "sheet" }
+      try {
+        const file: FileAttachment = {
+          filename: "report.xlsx", filePath: "", content: "PRIVATE-CANDIDATE",
+          size: 200_000, truncated: true, selectionEntry: entry, fairText: true,
+          textSource: { firstAuthorOffset: 0 }, mimeType: "application/xlsx"
+        }
+        const groupChat = entry === "bot-group"
+        const retained = groupChat ? store.retainGroupImage(group.id, file, "/private/file")
+          : store.retainInputFile(a.id, file, "/private/file")
+        const authority = groupChat ? group.id : a.id
+        draftExcerpts.remember({ owner: 2, authority, draft: authority, ticket, entry,
+          assertCurrent: () => undefined }, retained, {
+          parserVersion: 1, sha256: "f".repeat(64), workbook: { partial: false, sheets: [{
+            sheet: 1, name: "Sales", bounds: "A1:B1", hiddenColumns: [], hiddenRows: [],
+            merges: [], formulas: [], cells: { A1: "PRIVATE-CELL", B1: "ALLOWED-CELL" }
+          }] }
+        })
+        const inputId = retained.botInputId!, userText = "read"
+        const selections = [{ inputId, selection: { entry, text: { sheet: 1, range: "B1" }, figures: [] } }]
+        const draft = { ...(groupChat ? input : { botId: a.id }), inputIds: [inputId], selections, userText }
+        const recipients = store.preflightAttachments(parseBotAttachmentPreflight(draft))
+        expect(JSON.stringify(recipients)).not.toMatch(/PRIVATE|ALLOWED-CELL/)
+        for (const recipient of recipients) expect(recipient.fileSummaries?.[0].selectionLocation)
+          .toBe('第 1 张表 "Sales" · B1')
+        const parts = [{ type: "attachment" as const, attachmentId: inputId },
+          { type: "text" as const, text: userText }]
+        const attachmentSubmission = { parts, userText, selections, recipients }
+        if (groupChat) store.sendGroup({ ...request, replyToId: undefined, text: userText,
+          inputImageIds: [inputId], attachmentSubmission })
+        const queued = groupChat ? [tasks(a.id)[0], tasks(b.id)[0]] :
+          [store.enqueue(parseSendBotMessage({ botId: a.id, requestId: "sheet-message",
+            message: userText, inputFileIds: [inputId], attachmentSubmission }))]
+        draftExcerpts.releaseDocument(2, ticket)
+        expect(() => store.preflightAttachments(draft)).toThrow("失效")
+        for (const task of queued) {
+          const files = groupChat ? store.groupImagesForTask(task) : store.inputFiles(a.id, [inputId])
+          const { message } = compileBotParts(store.getTask(task.id), parts, files)
+          expect(message).toContain("ALLOWED-CELL")
+          expect(message).toContain("B1")
+          expect(message).not.toMatch(/PRIVATE|\/private/)
+          if (groupChat) {
+            store.recordGroupInputAccess(task, message)
+            expect(() => store.groupOriginalForTask(task, inputId)).toThrow()
+          }
+        }
+      } finally {
+        draftExcerpts.releaseDocument(2, ticket)
+        db.close()
+      }
+    })
+
+  it("replays only the authorized tail after draft release and never grants the group original", () => {
+    const f = fixture()
+    const ticket = { token: crypto.randomUUID(), attempt: 1, attachmentId: "file" }
+    try {
+      const { store, group, a, b } = f
+      const retained = store.retainGroupImage(group.id, {
+        filename: "report.txt", filePath: "", content: "private head", size: 200_000, truncated: true,
+        selectionEntry: "bot-group", fairText: true, textSource: { firstAuthorOffset: 0 }, mimeType: "text/plain"
+      }, "/private/file")
+      draftExcerpts.remember({ owner: 2, authority: group.id, draft: group.id,
+        ticket, entry: "bot-group", assertCurrent: () => undefined }, retained, {
+        parserVersion: 1, sha256: "f".repeat(64), tail: { text: "authorized tail", location: "第 850 行" }
+      })
+      const inputId = retained.botInputId!, userText = "read"
+      const selections = [{ inputId, selection: { entry: "bot-group" as const,
+        text: "tail" as const, figures: [] } }]
+      const input = { ...f.input, inputIds: [inputId], selections, userText }
+      expect(() => parseBotAttachmentPreflight({ ...input,
+        selections: [{ ...selections[0], passage: { text: "injected", location: "here" } }] })).toThrow()
+      const recipients = store.preflightAttachments(parseBotAttachmentPreflight(input))
+      expect(recipients).toHaveLength(2)
+      expect(JSON.stringify(recipients)).not.toContain("authorized tail")
+      const parts = [{ type: "attachment" as const, attachmentId: inputId },
+        { type: "text" as const, text: userText }]
+      const request = { ...f.request, text: userText, inputImageIds: [inputId],
+        attachmentSubmission: { parts, userText, selections, recipients } }
+      expect(() => store.sendGroup(request)).toThrow("取消引用")
+      store.sendGroup({ ...request, replyToId: undefined })
+      f.db.run("INSERT INTO bot_group_messages(id,group_id,text,targets_json,created_at) VALUES(?,?,'later','[]',2)",
+        ["other", group.id])
+      expect(store.nextQueued([])?.message).toBe(userText)
+      draftExcerpts.releaseDocument(2, ticket)
+      expect(() => store.preflightAttachments(input)).toThrow("失效")
+      expect(JSON.stringify(store.groupMessages(group.id))).not.toContain("authorized tail")
+      expect(store.groupMessageImageInputs(group.id, "parent", "document")[0])
+        .toMatchObject({ selectionLocation: "第 850 行" })
+      for (const bot of [a, b]) {
+        const task = f.tasks(bot.id)[0]
+        expect(task.message).toBe(userText)
+        const plain = { ...task, origin: { kind: "group" as const, groupId: group.id, messageId: "other" } }
+        expect(canSteerBotTask(task, plain)).toBe(false)
+        expect(canSteerBotTask(plain, plain)).toBe(true)
+        const { message } = compileBotParts(task, parts, store.groupImagesForTask(task))
+        expect(message).toContain("authorized tail")
+        expect(message).not.toContain("private")
+        store.recordGroupInputAccess(task, message)
+        expect(() => store.groupOriginalForTask(task, inputId)).toThrow()
+      }
+      store.transition(f.tasks(b.id)[0].id, "failed")
+      store.retryGroupAttachment(group.id, "parent", b.id, 1)
+      expect(JSON.stringify(store.recentTasks(true))).not.toMatch(/authorized tail|allowedInputFileIds/)
+      const retry = f.tasks(b.id)[1]
+      const queuedRetry = store.nextQueued([f.tasks(a.id)[0].threadId])
+      expect(queuedRetry).toMatchObject({ id: retry.id, message: userText })
+      expect(compileBotParts(retry, parts, store.groupImagesForTask(retry)).message).toContain("authorized tail")
+      expect(f.tasks(a.id)).toHaveLength(1)
+    } finally {
+      draftExcerpts.releaseDocument(2, ticket)
+      f.db.close()
+    }
+  })
   it("uses all ten text units even when the other selected document has a figure only", () => {
     const f = fixture()
     try {
@@ -273,6 +532,60 @@ describe("frozen Bot attachment delivery", () => {
       const compiled = compileBotParts(task, botTaskParts(task)!, inputs).message
       expect(compiled.split(prefix)).toHaveLength(2)
       expect(compiled).not.toMatch(/HIDDEN|private\//)
+    } finally { db.close() }
+  })
+
+  it.each([false, true])("keeps selected skill content out of work previews and origins (follow-up=%s)", followUp => {
+    const { db, store, a } = fixture()
+    try {
+      const original = store.retainInputFile(a.id, {
+        filename: "notes.txt", filePath: "", content: "OLD\nPRIVATE-TAIL", mimeType: "text/plain",
+        selectionEntry: "bot-private", botDocumentVersion: 1, size: 16, fairText: true,
+        textSource: { firstAuthorOffset: 0 }, truncated: false
+      }, "/private/snapshot")
+      const inputId = original.botInputId!, userText = "Review"
+      const selections = [{ inputId, selection: {
+        entry: "bot-private" as const, text: { start: 4, end: 16 }, figures: []
+      } }]
+      const parts = [{ type: "attachment" as const, attachmentId: inputId },
+        { type: "text" as const, text: userText }]
+      const recipients = store.preflightAttachments({ botId: a.id, inputIds: [inputId], userText, selections })
+      const parent = store.enqueue({ botId: a.id, requestId: "selected", message: userText,
+        explicitSkill: { name: "review", path: "/skills/review" }, inputFileIds: [inputId],
+        attachmentSubmission: { userText, parts, recipients, selections } })
+      store.transition(parent.id, "running")
+      store.beginInputPreparation(parent.id)
+      store.recordPreparedInput(parent.id, botSkillAttachmentLabel(store.inputFiles(a.id, [inputId])[0]) + userText)
+      const source = { taskId: parent.id, callId: "dispatch", key: "skill:selected" }
+      const create = { botId: a.id, operationId: "review", title: "Document", goal: "Review" }
+      const { task, work } = followUp
+        ? store.continueSkillWork(source, store.createWork(create).work.id, "Continue")
+        : store.createWork(create, source)
+      if (task.origin.kind !== "work") throw new Error("missing work task")
+      const files = store.inputFiles(a.id, task.origin.inputFileIds!)
+      const compiled = compileBotParts(task, botTaskParts(task)!, files)
+      expect(compiled.message).toContain("PRIVATE-TAIL")
+      expect(compiled.message).not.toMatch(/OLD|private\/snapshot/)
+      expect(compiled.displayMessage).toContain("notes.txt")
+      const check = () => {
+        const origins = store.messageOrigins(a.id, [task.requestId], undefined, work.id)
+        expect(origins[0].origin).toMatchObject({ kind: "work", attachmentLayoutVersion: 2 })
+        expect(origins[0].origin).not.toHaveProperty("attachmentParts")
+        expect(origins[0].origin).not.toHaveProperty("inputFileIds")
+        expect(JSON.stringify([store.recentTasks(true), origins, compiled.displayMessage, task.message]))
+          .not.toMatch(/PRIVATE-TAIL|OLD|private\/snapshot/)
+      }
+      check()
+      store.transition(task.id, "running")
+      store.beginInputPreparation(task.id)
+      store.recordPreparedInput(task.id, compiled.message)
+      expect(store.getTask(task.id).origin).toMatchObject({ allowedInputFileIds: [] })
+      expect(() => store.workInputFiles(task.id, [files[0].id])).toThrow()
+      store.attachmentTransportEvent(task.id, "attempt")
+      check()
+      store.attachmentTransportEvent(task.id, "confirmed")
+      store.transition(task.id, "completed")
+      check()
     } finally { db.close() }
   })
 
@@ -575,8 +888,12 @@ describe("frozen Bot attachment delivery", () => {
       store.transition(parent.id, "running")
       store.beginInputPreparation(parent.id)
       store.recordPreparedInput(parent.id, projectTextBotAttachments(parent, store.inputFiles(a.id, ids), true))
-      const { task } = store.createWork({ botId: a.id, operationId: "delegate", title: "Notes",
+      const delegate = () => store.createWork({ botId: a.id, operationId: "delegate", title: "Notes",
         goal: "Inspect notes", inputFileIds: ids }, { taskId: parent.id, callId: "delegate", key: "skill:private" })
+      catalog.mockReturnValue([{ ...text, apiKey: "other-account" }, vision])
+      expect(delegate).toThrow("冻结范围")
+      catalog.mockReturnValue([text, vision])
+      const { task } = delegate()
       expect(task.origin).toMatchObject({ kind: "work", attachmentDelivery: recipients[0].scope })
       store.transition(parent.id, "completed")
       const groupFile = store.retainGroupImage(f.group.id, notes, "/group/notes.txt")
@@ -1164,9 +1481,18 @@ describe("information-only cards", () => {
       expect(() => store.workInputFiles(parent.id, ids)).toThrow()
       const { task } = store.createWork({ botId: a.id, operationId: "delegate", title: "Notes",
         goal: "Inspect notes", inputFileIds: [] }, { taskId: parent.id, callId: "delegate", key: "skill:private" })
-      expect(task.message).toContain(source.fileInfoOnly ? "156 字节" : "Published page")
-      if (!source.fileInfoOnly) expect(task.message).toContain("图片未发送")
-      expect(task.origin).not.toHaveProperty("inputFileIds")
+      if (task.origin.kind !== "work") throw new Error("missing worker")
+      const inputsForWork = store.inputFiles(a.id, task.origin.inputFileIds ?? [])
+      const delivered = ordered ? compileBotParts(task, botTaskParts(task)!, inputsForWork).message : task.message
+      expect(delivered).toContain(source.fileInfoOnly ? "156 字节" : "Published page")
+      if (!source.fileInfoOnly) expect(delivered).toContain("图片未发送")
+      if (ordered) {
+        expect(task.message).not.toContain("Published page")
+        store.transition(task.id, "running")
+        store.recordPreparedInput(task.id, delivered)
+        expect(store.getTask(task.id).origin).toMatchObject({ allowedInputFileIds: [] })
+        expect(store.acceptedDesktopInputFile(task.id, inputsForWork[0].id)).toBeUndefined()
+      } else expect(task.origin).not.toHaveProperty("inputFileIds")
       expect(task.message).not.toContain(".bot-deliveries")
     } finally { db.close() }
   })

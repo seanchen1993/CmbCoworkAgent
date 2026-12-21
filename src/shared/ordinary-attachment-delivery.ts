@@ -1,4 +1,5 @@
 import type { AttachmentDeliveryScope } from "./attachment-delivery"
+import { attachmentSelectionSchema } from "./attachment-selection"
 import {
   attachmentSourceBudgetError,
   isChatImagePath,
@@ -14,6 +15,8 @@ import { orderedAttachmentFiles, type AttachmentPartV2, type CompiledAttachmentM
 
 export interface OrdinaryAttachmentInputs {
   partsV2?: AttachmentPartV2[]
+  /** The plain editor binds the route before the main process creates a receipt. */
+  routeFingerprint?: string
   files: FileAttachment[]
   userText: string
   allowTextOnly: boolean
@@ -33,6 +36,12 @@ export type AttachmentPreflightResult = AttachmentDeliveryScope & {
   fileSummaries?: import("./attachment-delivery").AttachmentFileSummary[]
 }
 
+export function requireAttachmentRouteFingerprint(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))
+    throw new Error("附件接收端无法核实，请重新核对附件后发送。")
+  return value
+}
+
 export function validateOrdinaryAttachmentInputs(request: OrdinaryAttachmentInputs) {
   if (
     !request ||
@@ -43,6 +52,7 @@ export function validateOrdinaryAttachmentInputs(request: OrdinaryAttachmentInpu
     typeof request.allowTextOnly !== "boolean"
   )
     throw new Error("附件来源或投递范围已变更，请重新选择附件")
+  if (request.routeFingerprint !== undefined) requireAttachmentRouteFingerprint(request.routeFingerprint)
   if (request.partsV2 !== undefined) {
     orderedAttachmentFiles(request.partsV2, request.files)
     const literal = request.partsV2.flatMap(part => part.type === "text" ? [part.text] : []).join("")
@@ -59,6 +69,15 @@ export function validateOrdinaryAttachmentInputs(request: OrdinaryAttachmentInpu
       file.filename.length > 512 ||
       typeof file.mimeType !== "string" ||
       typeof file.truncated !== "boolean" ||
+      (file.draftImageOnly !== undefined && (file.draftImageOnly !== true || !file.draftTextToken ||
+        !file.selectionEntry || !file.truncated || file.textSource?.firstAuthorOffset !== null ||
+        !file.embeddedImages?.length)) ||
+      ((file.selection !== undefined || file.selectionEntry !== undefined ||
+        file.selectionLocation !== undefined) && (!file.sourceSeal || !file.selection ||
+        !attachmentSelectionSchema.safeParse(file.selection).success ||
+        file.selection.entry !== file.selectionEntry || file.selection.entry.startsWith("bot-") ||
+        file.image || file.fileInfoOnly || (file.selectionLocation !== undefined &&
+          (typeof file.selectionLocation !== "string" || file.selectionLocation.length > 4096)))) ||
       typeof file.filePath !== "string" ||
       file.filePath.length > 32768 ||
       attachmentFileLimitError(file.filename, file.size) ||
