@@ -61,7 +61,7 @@ export function SubagentPanel(): React.JSX.Element {
   const subagents = threadState?.subagents ?? []
 
   // Count by status
-  const runningCount = subagents.filter((s) => s.status === "running").length
+  const runningCount = subagents.filter((s) => s.status === "running" && !s.taskReturned).length
   const completedCount = subagents.filter((s) => s.status === "completed").length
 
   return (
@@ -126,6 +126,7 @@ export function SubagentCard({
     }))
   )
   const effectiveThreadId = threadId ?? currentThreadId
+  const awaitingSummary = subagent.status === "running" && subagent.taskReturned
   const getStatusConfig = (): {
     icon: React.ElementType
     badge: "outline" | "info" | "nominal" | "critical"
@@ -135,6 +136,7 @@ export function SubagentCard({
       case "pending":
         return { icon: Clock, badge: "outline" as const, label: "PENDING" }
       case "running":
+        if (awaitingSummary) return { icon: Clock, badge: "outline", label: "已返回，等待汇总" }
         return { icon: Loader2, badge: "info" as const, label: "RUNNING" }
       case "completed":
         return { icon: CheckCircle2, badge: "nominal" as const, label: "DONE" }
@@ -147,6 +149,7 @@ export function SubagentCard({
 
   const config = getStatusConfig()
   const StatusIcon = config.icon
+  const running = subagent.status === "running" && !subagent.taskReturned
   const latestToolLabel = subagent.currentTool
     ? getToolLabel(subagent.currentTool, { showToolName: false })
     : "等待工具调用"
@@ -164,7 +167,7 @@ export function SubagentCard({
   const duration = getDuration()
 
   return (
-    <Card className={cn(subagent.status === "running" && "border-status-info/50")}>
+    <Card className={cn(running && "border-status-info/50")}>
       <CardHeader className="pb-2">
         <div className="flex items-center justify-between gap-2">
           <CardTitle className="flex items-center gap-2 text-sm font-medium truncate">
@@ -172,14 +175,14 @@ export function SubagentCard({
               subagentType={subagent.subagentType}
               className={cn(
                 "size-4 shrink-0",
-                subagent.status === "running" ? "text-status-info" : "text-muted-foreground"
+                running ? "text-status-info" : "text-muted-foreground"
               )}
             />
             <span className="truncate">{subagent.name}</span>
           </CardTitle>
           <Badge variant={config.badge} className="shrink-0">
             <StatusIcon
-              className={cn("size-3 mr-1", subagent.status === "running" && "animate-spin")}
+              className={cn("size-3 mr-1", running && "animate-spin")}
             />
             {config.label}
           </Badge>
@@ -229,12 +232,14 @@ export function SubagentCard({
           <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
         </button>
 
-        <div className="rounded-lg border border-border/55 bg-muted/20 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
-          <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground/85">
-            <Code2 className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="truncate">{latestToolLabel}</span>
-          </span>
-        </div>
+        {(!awaitingSummary || subagent.currentTool) && (
+          <div className="rounded-lg border border-border/55 bg-muted/20 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+            <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground/85">
+              <Code2 className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate">{latestToolLabel}</span>
+            </span>
+          </div>
+        )}
 
         <div className="flex items-center gap-3 text-xs text-muted-foreground">
           {subagent.startedAt && (

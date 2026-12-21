@@ -19,7 +19,21 @@ export const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_MAX = 10
 export type AgentToolStrategy = "standard" | "shell-first" | "shell-first-relaxed"
 export const AGENT_TOOL_STRATEGY_DEFAULT: AgentToolStrategy = "standard"
 
+// Identity invalidates in-flight checks even across a rapid off/on toggle.
+let repetitionGuard: object | undefined = {}
+
+export function getRepetitionGuard(): object | undefined {
+  return repetitionGuard
+}
+
+export function configureRepetitionGuard(enabled: boolean): boolean {
+  if (enabled) repetitionGuard ??= {}
+  else repetitionGuard = undefined
+  return enabled
+}
+
 export interface AgentRuntimeSettings {
+  repetitionGuardEnabled?: boolean
   toolStrategy: AgentToolStrategy
   recursionLimit: number
   workflowWorktreeTimeoutMinutes: number

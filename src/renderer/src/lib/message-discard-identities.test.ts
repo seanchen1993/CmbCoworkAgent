@@ -11,8 +11,52 @@ import {
   normalizeLiveStreamMessageIds,
   type LiveStreamMessage
 } from "./live-stream-messages"
-import { resolveDiscardedLiveMessageIds } from "./message-discard-identities"
+import { captureCommittedGuide, resolveDiscardedLiveMessageIds } from "./message-discard-identities"
 import { resolveRetainedCheckpointIdentities } from "./message-discard-checkpoint"
+
+describe("committed guides during a retry", () => {
+  const reply = { id: "reply", type: "ai", content: "prior answer" }
+  const guide = { id: "guide", type: "human", content: "continue" }
+  const next = { id: "next", type: "ai", content: "second answer" }
+
+  it.each([true, false])(
+    "keeps both guides in order when the first was rendered=%s",
+    (rendered) => {
+      const first = captureCommittedGuide(undefined, [reply], [guide])
+      const live = rendered ? [reply, guide, next] : [reply, next]
+      const second = captureCommittedGuide(first, live, [{ id: "second", content: "modify" }])!
+      expect(second.id).toBe("second")
+      expect(second.messages.map((m) => m.id)).toEqual(["reply", "guide", "next", "second"])
+      expect(live).toEqual(rendered ? [reply, guide, next] : [reply, next])
+      const draft = { id: "draft", type: "ai", content: "loop" }
+      expect(
+        resolveDiscardedLiveMessageIds(
+          new Set(["reply", "draft"]),
+          [...live, draft],
+          second.messages
+        )
+      ).toEqual(new Set(["draft"]))
+    }
+  )
+
+  it("keeps a tool receipt once across batched guidance and rejects unconfirmed rows", () => {
+    const receipt = { id: "receipt", type: "tool", content: "written" }
+    const live = [reply, receipt]
+    const first = captureCommittedGuide(undefined, live, [guide])!
+    expect(first.messages[1]).toBe(receipt)
+    expect(captureCommittedGuide(first, [...live, guide], [guide])).toBe(first)
+    expect(captureCommittedGuide(first, [], [{ id: "other" }])).toBe(first)
+    const saved = captureCommittedGuide(
+      first,
+      [...live, guide, next],
+      [
+        { id: "a", content: "read" },
+        { id: "b", content: "report" }
+      ]
+    )!
+    expect(saved.messages.map((m) => m.id)).toEqual(["reply", "receipt", "guide", "next", "a", "b"])
+  })
+})
 
 describe("indexed checkpoint identity rebasing", () => {
   it("preserves source-only checkpoint aliases without declaring an implicit first occurrence", () => {

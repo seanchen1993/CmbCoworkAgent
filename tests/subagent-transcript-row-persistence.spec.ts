@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -246,6 +247,37 @@ async function main(): Promise<void> {
     assert.equal(latest.messages.length, 100)
     assert.equal(latest.total, 20_000)
     assert.equal((latest.messages.at(-1) as { content?: unknown }).content, "completed tail")
+
+    const draft = { id: "subagent-assistant-b-row", role: "assistant", content: "stale", reasoning: "old" }
+    const interrupted = { id: draft.id, role: "assistant", content: "中断", repetition_interrupted: true }
+    const started = Date.now()
+    assert.equal(db.hasPriorSubagentTranscript(threadId, "b", started), false)
+    db.upsertThreadSubagentManifestMessages(threadId, "old", [{ id: "subagent-prompt-old", role: "user", content: "job" }])
+    assert.equal(db.hasPriorSubagentTranscript(threadId, "old", started), false)
+    assert.equal(db.hasPriorSubagentTranscript(threadId, "old", Date.now() + 1), true)
+    assert.equal(db.hasPriorSubagentTranscript(threadId, subagentId, started), true)
+    db.upsertThreadSubagentManifestMessages(threadId, "b", [draft])
+    db.upsertThreadSubagentManifestMessages(threadId, "b", [interrupted])
+    db.upsertThreadSubagentManifestMessages(threadId, "b", [draft, { ...draft, id: "retry", content: "ok" }])
+    const lateDelta = db.appendThreadSubagentManifestTextDeltas(threadId, "b", {
+      ...draft,
+      subagent_text_deltas: {
+        content: {
+          v: 1,
+          baseRefSha256: createHash("sha256").update(draft.content).digest("hex"),
+          baseLength: draft.content.length,
+          targetLength: draft.content.length + 3,
+          delta: "old"
+        }
+      }
+    })
+    assert.deepEqual(lateDelta, interrupted)
+    assert.deepEqual(
+      db.patchThreadSubagentManifestPreservingTextJournal(threadId, "b", draft),
+      interrupted
+    )
+    assert.deepEqual(db.getThreadSubagentManifestPage(threadId, "b", undefined, 10).messages,
+      [interrupted, { ...draft, id: "retry", content: "ok" }])
 
     const boundarySubagentId = "worker-tool-boundary"
     db.upsertThreadSubagentManifestMessages(threadId, boundarySubagentId, [

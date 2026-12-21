@@ -16,6 +16,8 @@
 
 import { createHash } from "crypto"
 import { TraceToolUsageCounter } from "./tool-usage"
+import { normalizeTraceTokenUsage } from "./token-usage"
+import type { ModelRepetitionStream } from "../model-repetition-stream"
 import { TraceStageUsageCounter } from "./stage-usage"
 import { TraceStageDuration } from "./stage-duration"
 import {
@@ -2093,6 +2095,30 @@ export function runTraceSideEffect(scope: string, effect: () => void): void {
   } catch (error) {
     console.warn(`[${scope}] trace update failed; continuing without this telemetry:`, error)
   }
+}
+
+/** A discarded generation has no committed values frame for TurnTraceRecorder. */
+export function recordDiscardedUsage(
+  tracer: Pick<TraceCollector, "recordModelCall"> | undefined,
+  usage: NonNullable<ModelRepetitionStream["usage"]>
+): void {
+  runTraceSideEffect("Agent", () => {
+    const tokenUsage = normalizeTraceTokenUsage({
+      input_tokens: usage.prompt_tokens,
+      output_tokens: usage.completion_tokens,
+      total_tokens: usage.total_tokens,
+      cache_read_input_tokens: usage.prompt_tokens_details?.cached_tokens
+    })
+    if (!tracer) return console.info("[Agent] Discarded continuation usage", tokenUsage)
+    tracer.recordModelCall({
+      startedAt: new Date().toISOString(),
+      inputMessages: [],
+      outputMessage: { role: "assistant", content: "" },
+      toolCalls: [],
+      truncated: true,
+      tokenUsage
+    })
+  })
 }
 
 /** Complete and persist a child trace without delaying the worker/workflow result. */

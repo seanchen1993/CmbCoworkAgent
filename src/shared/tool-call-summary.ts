@@ -100,7 +100,9 @@ export function getCollapsedToolCallSummary(toolCall: CollapsedToolCallLike): st
   const args = toolCall.args ?? {}
   let parameter = ""
   const rawPath = args.path ?? args.file_path
-  if (typeof rawPath === "string" && rawPath) {
+  if (toolCall.name === "task" && "taskParentId" in toolCall && typeof args.description === "string") {
+    parameter = args.description.slice(0, 120)
+  } else if (typeof rawPath === "string" && rawPath) {
     parameter = rawPath.split("/").pop() || rawPath
   } else if (typeof args.command === "string" && args.command) {
     parameter = args.command

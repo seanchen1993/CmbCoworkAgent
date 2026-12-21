@@ -1,3 +1,4 @@
+import type { AIMessageChunk } from "@langchain/core/messages"
 import type {
   CoordinatorWorkerProgressEvent,
   CoordinatorWorkerTokenUsage
@@ -37,7 +38,6 @@ interface WorkerValuesSnapshotScan {
   workerState?: WorkerValuesDerivedState
   latestReasoningIndex?: number
   stableMessageIdCounts: Map<string, number>
-  stableUsageById: Map<string, CoordinatorWorkerTokenUsage>
   stableUsage?: CoordinatorWorkerTokenUsage
   unstableUsage?: CoordinatorWorkerTokenUsage
 }
@@ -50,7 +50,6 @@ interface WorkerValuesSnapshotCache extends WorkerValuesSnapshotScan {
   tailStableId?: string
   tailContent?: string
   tailUsage?: CoordinatorWorkerTokenUsage
-  tailUsageMessageId?: string
 }
 
 export interface WorkerValuesSnapshotAccumulatorOptions {
@@ -272,12 +271,6 @@ function getStableMessageId(data: Record<string, unknown>): string | undefined {
   return typeof rawId === "string" && rawId.trim() ? rawId.trim() : undefined
 }
 
-function getStableUsageMessageId(data: Record<string, unknown>): string | undefined {
-  const kwargs = getSerializedObject(data.kwargs) ?? {}
-  const rawId = kwargs.id
-  return typeof rawId === "string" && rawId ? rawId : undefined
-}
-
 function isHumanMessage(message: unknown): boolean {
   const data = getSerializedObject(message)
   if (!data) return false
@@ -469,7 +462,7 @@ function normalizedUsageFromRecord(
   return Object.keys(usage).length > 0 ? usage : undefined
 }
 
-function mergeUsage(
+export function mergeUsage(
   previous: CoordinatorWorkerTokenUsage | undefined,
   next: CoordinatorWorkerTokenUsage | undefined
 ): CoordinatorWorkerTokenUsage | undefined {
@@ -490,7 +483,7 @@ function mergeUsage(
   return Object.keys(merged).length > 0 ? merged : undefined
 }
 
-function addUsage(
+export function addUsage(
   previous: CoordinatorWorkerTokenUsage | undefined,
   next: CoordinatorWorkerTokenUsage | undefined
 ): CoordinatorWorkerTokenUsage | undefined {
@@ -511,6 +504,18 @@ function addUsage(
   return Object.keys(merged).length > 0 ? merged : undefined
 }
 
+// A disconnect or cancellation can prevent the next values snapshot. Report
+// usage to the worker's high-water mark without settling the draft twice.
+export function workerDraftUsage(
+  message: AIMessageChunk,
+  discarded?: CoordinatorWorkerTokenUsage,
+  committed?: CoordinatorWorkerTokenUsage
+) {
+  if (!message.usage_metadata && !message.response_metadata?.usage) return
+  const usage = usageFromMessage(message)
+  return usage && addUsage(addUsage(usage, discarded), committed)
+}
+
 function usageFromMessage(message: unknown): CoordinatorWorkerTokenUsage | undefined {
   const data = getSerializedObject(message)
   if (!data) return undefined
@@ -519,18 +524,31 @@ function usageFromMessage(message: unknown): CoordinatorWorkerTokenUsage | undef
     getSerializedObject(kwargs.response_metadata) ?? getSerializedObject(data.response_metadata)
   const additionalKwargs =
     getSerializedObject(kwargs.additional_kwargs) ?? getSerializedObject(data.additional_kwargs)
-  const candidates = [
-    getSerializedObject(kwargs.usage_metadata) ?? getSerializedObject(data.usage_metadata),
+  // LangChain may sum the same raw usage from the finish and usage chunks.
+  // Prefer its per-message counts, keeping provider-only fields as fallbacks.
+  const usage = normalizedUsageFromRecord(
+    getSerializedObject(kwargs.usage_metadata) ?? getSerializedObject(data.usage_metadata)
+  )
+  const fallback = [
     getSerializedObject(responseMetadata?.usage_metadata),
     getSerializedObject(responseMetadata?.token_usage),
     getSerializedObject(responseMetadata?.usage),
     getSerializedObject(responseMetadata?.tokenUsage),
     getSerializedObject(additionalKwargs?.usage_metadata)
-  ]
-  return candidates.reduce<CoordinatorWorkerTokenUsage | undefined>(
+  ].reduce<CoordinatorWorkerTokenUsage | undefined>(
     (merged, candidate) => mergeUsage(merged, normalizedUsageFromRecord(candidate)),
     undefined
   )
+  if (usage && fallback) {
+    // LangChain fills missing counts in a partial usage trailer with zero.
+    for (const key of ["input_tokens", "output_tokens", "total_tokens"] as const) {
+      if (usage[key] === 0 && fallback[key]) usage[key] = fallback[key]
+    }
+  }
+  const counts = usage && fallback ? { ...fallback, ...usage } : usage ?? fallback
+  if (counts && !counts.total_tokens && counts.input_tokens != null && counts.output_tokens != null)
+    counts.total_tokens = counts.input_tokens + counts.output_tokens
+  return counts
 }
 
 function replaceUsageContribution(
@@ -565,7 +583,7 @@ function scanWorkerValuesSnapshot(
   const skillReadPaths: string[] = []
   const progressObservations: WorkerProgressObservation[] = []
   const stableMessageIdCounts = new Map<string, number>()
-  const stableUsageById = new Map<string, CoordinatorWorkerTokenUsage>()
+  const countedUsageIds = new Set<string>()
   let stableUsage: CoordinatorWorkerTokenUsage | undefined
   let unstableUsage: CoordinatorWorkerTokenUsage | undefined
   let finalText = ""
@@ -604,11 +622,10 @@ function scanWorkerValuesSnapshot(
 
     const usage = usageFromMessage(message)
     if (usage) {
-      const usageMessageId = getStableUsageMessageId(data)
-      if (!usageMessageId) {
+      if (!stableMessageId) {
         unstableUsage = mergeUsage(unstableUsage, usage)
-      } else if (!stableUsageById.has(usageMessageId)) {
-        stableUsageById.set(usageMessageId, usage)
+      } else if (!countedUsageIds.has(stableMessageId)) {
+        countedUsageIds.add(stableMessageId)
         stableUsage = addUsage(stableUsage, usage)
       }
     }
@@ -659,7 +676,6 @@ function scanWorkerValuesSnapshot(
       : undefined,
     latestReasoningIndex,
     stableMessageIdCounts,
-    stableUsageById,
     stableUsage,
     unstableUsage
   }
@@ -673,7 +689,6 @@ function ordinaryAssistantTail(
       stableId: string
       content: string
       usage?: CoordinatorWorkerTokenUsage
-      usageMessageId?: string
       reasoning?: string
     }
   | undefined {
@@ -688,7 +703,6 @@ function ordinaryAssistantTail(
     stableId,
     content,
     usage: deriveWorkerState ? usageFromMessage(message) : undefined,
-    usageMessageId: deriveWorkerState ? getStableUsageMessageId(data) : undefined,
     reasoning: deriveWorkerState
       ? extractVisibleReasoning(data, TRACE_REASONING_MAX_CHARS + 1).trim() || undefined
       : undefined
@@ -762,8 +776,7 @@ export class WorkerValuesSnapshotAccumulator {
       tailIndex,
       tailStableId: tail?.stableId,
       tailContent: tail?.content,
-      tailUsage: tail?.usage,
-      tailUsageMessageId: tail?.usageMessageId
+      tailUsage: tail?.usage
     }
     return makeWorkerValuesSnapshotContext(
       messages,
@@ -810,20 +823,7 @@ export class WorkerValuesSnapshotAccumulator {
     let stableUsage = previous.stableUsage
     if (this.deriveWorkerState) {
       if (!tail.reasoning && latestReasoningIndex === previous.tailIndex) return undefined
-      if (
-        (previous.tailUsage || tail.usage) &&
-        (!previous.tailUsageMessageId || tail.usageMessageId !== previous.tailUsageMessageId)
-      ) {
-        return undefined
-      }
-      if (previous.tailUsageMessageId) {
-        stableUsage = replaceUsageContribution(stableUsage, previous.tailUsage, tail.usage)
-        if (tail.usage) {
-          previous.stableUsageById.set(previous.tailUsageMessageId, tail.usage)
-        } else {
-          previous.stableUsageById.delete(previous.tailUsageMessageId)
-        }
-      }
+      stableUsage = replaceUsageContribution(stableUsage, previous.tailUsage, tail.usage)
       if (tail.reasoning) latestReasoningIndex = previous.tailIndex
       workerState = {
         finalText: tail.content.trim(),
@@ -842,8 +842,7 @@ export class WorkerValuesSnapshotAccumulator {
       stableUsage,
       workerState,
       tailContent: tail.content,
-      tailUsage: tail.usage,
-      tailUsageMessageId: tail.usageMessageId
+      tailUsage: tail.usage
     }
     return makeWorkerValuesSnapshotContext(
       messages,
