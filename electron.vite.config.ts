@@ -98,10 +98,16 @@ function optionalMmjModule() {
   }
 }
 
-export default defineConfig({
+// Some page scripts and workers run serialized functions in a second JavaScript realm.
+// Preserve their identifiers and expressions when reducing production bundle size.
+const compactOutput = { minifyWhitespace: true, minifyIdentifiers: false, minifySyntax: false }
+
+export default defineConfig(({ command }) => ({
   main: {
+    esbuild: command === "build" ? compactOutput : undefined,
     // Bundle all dependencies into the main process
     build: {
+      minify: command === "build" ? "esbuild" : false,
       externalizeDeps: {
         exclude: [
           "decode-named-character-reference", "micromark-util-decode-numeric-character-reference",
@@ -118,6 +124,7 @@ export default defineConfig({
           "browser-native-host": "src/main/browser/chrome/browser-native-host-entry.ts",
           "pty-host": "src/main/pty-host.ts",
           "code-exec-helper": "src/main/code-exec/helper-entry.ts",
+          "requirement-design-worker": "src/main/services/design/requirement-worker.ts",
           ...(process.env.CMB_BOTS_E2E === "1" ? { "bots-browser-e2e": "tests/support/bots-browser-e2e-entry.ts" } : {}),
           ...(process.env.CMB_BOT_APP_E2E === "1" ? { "bots-app-e2e": "tests/support/bots-app-e2e-entry.ts" } : {})
         },
@@ -133,7 +140,9 @@ export default defineConfig({
     }
   },
   preload: {
+    esbuild: command === "build" ? compactOutput : undefined,
     build: {
+      minify: command === "build" ? "esbuild" : false,
       lib: {
         entry: {
           index: "src/preload/index.ts",
@@ -146,6 +155,8 @@ export default defineConfig({
     }
   },
   renderer: {
+    esbuild: command === "build" ? compactOutput : undefined,
+    build: { minify: command === "build" ? "esbuild" : false },
     cacheDir: resolve("node_modules/.vite/renderer"),
     // Run the same Virtuoso transform in dev instead of pre-bundling past it.
     optimizeDeps: { exclude: ["react-virtuoso"] },
@@ -190,4 +201,4 @@ export default defineConfig({
       }
     }
   }
-})
+}))

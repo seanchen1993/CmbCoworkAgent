@@ -1,12 +1,14 @@
 import { randomUUID } from "crypto"
+import { RepetitionRecoveryError, RepetitionRun, RepetitionTurn, repetitionFailure } from "../repetition-recovery"
+import { inspectFinalAssistantMessage } from "../turn-completion-integrity"
 import { TurnTraceRecorder } from "../trace/turn-trace-recorder"
 import {
   withSubagentSessionCapture,
   subagentSessionCallbacks
 } from "../../services/subagent-session-capture"
-import { HumanMessage, ToolMessage } from "@langchain/core/messages"
+import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import { DynamicStructuredTool, ToolInputParsingException } from "@langchain/core/tools"
-import { NodeInterrupt } from "@langchain/langgraph"
+import { NodeInterrupt, type StateSnapshot } from "@langchain/langgraph"
 import type { AgentShellAccess } from "../agent-registry"
 import {
   extractTextFromUnknownContent,
@@ -17,6 +19,7 @@ import { SkillUsageDetector } from "../skill-evolution/usage-detector"
 import {
   createTraceCollectorSafely,
   finishTraceInBackground,
+  recordDiscardedUsage,
   runTraceSideEffect,
   type TraceCollector
 } from "../trace/collector"
@@ -90,11 +93,14 @@ const PROVIDER_SCHEMA_DROPPED_ANNOTATIONS = new Set([
 /** Minimal surface of a deepagents runtime the subagent loop needs. */
 export interface WorkflowSubagentRuntime {
   stream: (input: unknown, config: unknown) => Promise<AsyncIterable<unknown>>
+  getState?: (config: unknown) => Promise<Pick<StateSnapshot, "next" | "tasks" | "values">>
 }
 
 export interface WorkflowSubagentDeps {
+  repetitionChannels?: () => ReadonlySet<string> | undefined
   /** Creates a one-shot agent runtime for a subagent thread. */
   createRuntime: (options: {
+    repetitionRun?: RepetitionRun
     threadId: string
     agentId: string
     modelId?: string
@@ -123,6 +129,7 @@ export interface WorkflowSubagentDeps {
 }
 
 export interface RunWorkflowSubagentRequest {
+  onDiscardedTokens?: (outputTokens: number) => void
   prompt: string
   schema?: Record<string, unknown>
   model?: string
@@ -220,14 +227,21 @@ async function runWorkflowSubagentAttempts(
   request: RunWorkflowSubagentRequest
 ): Promise<WorkflowSubagentResult> {
   const timeoutMs = getWorkflowAgentTimeoutMs()
+  // A fresh checkpoint after a disconnect still belongs to the same agent.
+  const channels = deps.repetitionChannels?.()
+  const turn = channels?.has("workflow")
+    ? new RepetitionTurn(new Set([...channels].filter((c) => c !== "results")))
+    : undefined
   let lastError: unknown
 
-  for (let attempt = 1; attempt <= WORKFLOW_SUBAGENT_MAX_RUNS; attempt += 1) {
+  const attempts = { used: 0 }
+  while (attempts.used < WORKFLOW_SUBAGENT_MAX_RUNS) {
     if (request.signal.aborted) throw new WorkflowAbortError()
     try {
-      return await runOnce(deps, request, attempt, timeoutMs)
+      return await runOnce(deps, request, attempts, timeoutMs, turn)
     } catch (error) {
       if (request.signal.aborted || isWorkflowAbortError(error)) throw new WorkflowAbortError()
+      if (repetitionFailure(error)) throw error
       lastError = error
       const retryable = deps.isResumableStreamFailure(error)
       // A structured-output failure (the model never produced a schema-valid
@@ -238,9 +252,9 @@ async function runWorkflowSubagentAttempts(
       const schemaRetry =
         request.schema !== undefined &&
         (isStructuredOutputRetryableError(error) || isWorkflowStructuredOutputFatalError(error))
-      if ((!retryable && !schemaRetry) || attempt >= WORKFLOW_SUBAGENT_MAX_RUNS) break
+      if ((!retryable && !schemaRetry) || attempts.used >= WORKFLOW_SUBAGENT_MAX_RUNS) break
       console.warn(
-        `[Workflow] Subagent ${request.label} attempt ${attempt} failed (${
+        `[Workflow] Subagent ${request.label} attempt ${attempts.used} failed (${
           retryable ? "stream interrupted" : "structured-output"
         }), retrying on a fresh session:`,
         error instanceof Error ? error.message : error
@@ -344,10 +358,11 @@ function createWorkflowSubagentTrace(
 async function runOnce(
   deps: WorkflowSubagentDeps,
   request: RunWorkflowSubagentRequest,
-  attempt: number,
-  timeoutMs: number | undefined
+  attempts: { used: number },
+  timeoutMs: number | undefined,
+  turn?: RepetitionTurn
 ): Promise<WorkflowSubagentResult> {
-  // Fresh thread per attempt so a retried run never resumes a poisoned checkpoint.
+  const attempt = ++attempts.used
   const runShort = request.runId.replace(/^wf_/, "")
   const attemptSuffix = attempt > 1 ? `_r${attempt}` : ""
   const threadId = `${deps.parentThreadId}__wf_${runShort}_a${request.agentIndex}${attemptSuffix}`
@@ -367,6 +382,18 @@ async function runOnce(
   timeoutTimer?.unref?.()
 
   const structured: { value: unknown; called: boolean } = { value: undefined, called: false }
+  const repetitionRun = turn?.enabled
+    ? new RepetitionRun(turn, {
+        signal: controller.signal,
+        active: () => !controller.signal.aborted && structured.value === undefined,
+        pendingInput: () => false,
+        valuesOnly: true,
+        onUsage: usage => {
+          recordDiscardedUsage(tracer, usage)
+          if (usage.completion_tokens != null) request.onDiscardedTokens?.(usage.completion_tokens)
+        }
+      })
+    : undefined
   const promptMessage = new HumanMessage({ content: request.prompt, id: randomUUID() })
   let traceRecorder: TurnTraceRecorder | undefined
   let tracer: TraceCollector | undefined
@@ -388,7 +415,20 @@ async function runOnce(
     tracer?.setEvolvedSkills(skillUsageDetector.getUsedEvolvedSkillNames())
     syncCodeSkills({ usedSkills, skillSource })
   }
+  const checkSnapshot = (snapshot: unknown): void => {
+    throwIfStructuredOutputInterrupt(snapshot)
+    if (!repetitionRun?.turn.enabled || !repetitionRun.channels.has("truncation") || structured.value !== undefined) return
+    const last = snapshotMessages(snapshot).at(-1)
+    if (!AIMessage.isInstance(last) || last.tool_calls?.length) return
+    const streamFinishReason = repetitionRun.streamFinishReasons.get(last)
+    if (!streamFinishReason || streamFinishReason === "stop") return
+    const inspection = inspectFinalAssistantMessage(last, { streamFinishReason })
+    if (inspection.defect === "repetitive_truncation") {
+      throw new RepetitionRecoveryError(inspection.detail)
+    }
+  }
   const recordValuesSnapshot = (snapshot: unknown): void => {
+    repetitionRun?.commitValues(snapshot)
     latestSnapshot = snapshot
     traceRecorder?.onRawValues(snapshot)
     const valuesContext = valuesSnapshotAccumulator.createContext("values", snapshot)
@@ -450,6 +490,7 @@ async function runOnce(
       : rolePrompt
 
     const { runtime, modelFellBack } = await createRuntimeWithModelFallback(deps, {
+      repetitionRun,
       threadId,
       agentId,
       model: request.model,
@@ -494,18 +535,42 @@ async function runOnce(
     // raceWithAbort so a stream that never honours controller.signal (a dead async
     // iterator / a gateway that ignores the abort) can't hang the whole run — the
     // parent abort or configured per-agent timeout still unblocks us.
-    let snapshot = await raceWithAbort(
-      (async () =>
-        consumeValuesStream(
-          await runtime.stream({ messages: [promptMessage] }, streamConfig),
-          controller.signal,
-          stopAfterStructuredAccepted,
-          recordValuesSnapshot
-        ))(),
+    const consume = (input: unknown) => raceWithAbort(
+      (async () => consumeValuesStream(
+        await runtime.stream(input, streamConfig), controller.signal, stopAfterStructuredAccepted, recordValuesSnapshot
+      ))(),
       controller.signal
     )
+    const generate = async (messages: Array<HumanMessage | ToolMessage>) => {
+      try {
+        return await consume({ messages })
+      } catch (error) {
+        if (attempts.used >= WORKFLOW_SUBAGENT_MAX_RUNS ||
+            controller.signal.aborted || repetitionFailure(error) || isWorkflowAbortError(error) ||
+            !deps.isResumableStreamFailure(error)) throw error
+        const receipt = snapshotMessages(latestSnapshot).findLast(isToolMessage)
+        if (!receipt) throw error
+
+        // Once a tool has run, a fresh session could repeat it. Reserve the
+        // remaining attempt before checking so an unsafe checkpoint stops here.
+        attempts.used++
+        if (!receipt.id || !runtime.getState) throw error
+        const state = await raceWithAbort(runtime.getState(streamConfig), controller.signal)
+          .catch(() => undefined)
+        throwIfAborted(controller.signal, request.signal, timeoutMs)
+        // A stale checkpoint can contain an earlier result with the same tool_call_id.
+        if (state?.next.length !== 1 || state.next[0] !== "model_request" ||
+            state.tasks.some(task => task.interrupts.length) ||
+            snapshotMessages(state.values).findLast(isToolMessage)?.id !== receipt.id) throw error
+
+        await delay(500, controller.signal)
+        throwIfAborted(controller.signal, request.signal, timeoutMs)
+        return consume(null)
+      }
+    }
+    let snapshot = await generate([promptMessage])
     latestSnapshot = snapshot
-    throwIfStructuredOutputInterrupt(snapshot)
+    checkSnapshot(snapshot)
 
     // Structured mode: if the model never called structured_output, give it one
     // explicit nudge turn before failing — mid-tier models often need it.
@@ -566,18 +631,9 @@ async function runOnce(
         id: retryPromptId,
         expectedIndex: snapshotMessages(snapshot).length + repairMessages.length
       }
-      snapshot = await raceWithAbort(
-        (async () =>
-          consumeValuesStream(
-            await runtime.stream({ messages: [...repairMessages, retryMessage] }, streamConfig),
-            controller.signal,
-            stopAfterStructuredAccepted,
-            recordValuesSnapshot
-          ))(),
-        controller.signal
-      )
+      snapshot = await generate([...repairMessages, retryMessage])
       latestSnapshot = snapshot
-      throwIfStructuredOutputInterrupt(snapshot)
+      checkSnapshot(snapshot)
     }
 
     throwIfAborted(controller.signal, request.signal, timeoutMs)
@@ -652,6 +708,11 @@ async function runOnce(
     }
     traceOutcome = "error"
     traceError = describeWorkflowTraceError(error)
+    // Discarded drafts are metered separately. A failed run returns no committed usage.
+    if (repetitionRun && repetitionFailure(error)) {
+      const reported = extractOutputTokens(latestSnapshot)
+      if (reported) request.onDiscardedTokens?.(reported)
+    }
     throw error
   } finally {
     valuesSnapshotAccumulator.reset()
@@ -678,6 +739,8 @@ async function runOnce(
     // completion) so any child process the subagent left tied to this signal
     // is torn down — mirrors the coordinator worker's background-task cancel.
     controller.abort()
+    repetitionRun?.finishRun()
+    if (turn) turn.retrying = false
     await deps.cleanupThread(threadId).catch((cleanupError) => {
       console.warn(`[Workflow] Subagent cleanup failed for ${threadId}:`, cleanupError)
     })
@@ -700,6 +763,7 @@ export function isModelUnavailableError(error: unknown): boolean {
 export async function createRuntimeWithModelFallback(
   deps: WorkflowSubagentDeps,
   options: {
+    repetitionRun?: RepetitionRun
     threadId: string
     agentId: string
     model?: string
@@ -714,6 +778,7 @@ export async function createRuntimeWithModelFallback(
   }
 ): Promise<{ runtime: WorkflowSubagentRuntime; modelFellBack: boolean }> {
   const baseOptions = {
+    repetitionRun: options.repetitionRun,
     threadId: options.threadId,
     agentId: options.agentId,
     extraSystemPrompt: options.extraSystemPrompt,
@@ -2233,7 +2298,8 @@ export function extractWorkflowTraceToolDetails(snapshot: unknown): WorkflowTrac
  * chars/4 estimate when the provider reports no usage (common on mid-tier
  * gateways) so the workflow budget still functions.
  */
-export function extractOutputTokens(snapshot: unknown, text: string): number {
+// Without a completed answer, charge only usage the provider actually reported.
+export function extractOutputTokens(snapshot: unknown, text?: string): number {
   let total = 0
   for (const message of snapshotMessages(snapshot)) {
     if (!isAiMessage(message)) continue
@@ -2242,7 +2308,7 @@ export function extractOutputTokens(snapshot: unknown, text: string): number {
     if (typeof reported === "number" && Number.isFinite(reported) && reported > 0) {
       // Authoritative per-message usage (langchain reports per LLM call).
       total += reported
-    } else {
+    } else if (text !== undefined) {
       // This message reported NO usage — estimate ITS output (text + serialized
       // tool-call args). Filling per-message rather than all-or-nothing means a
       // gateway that meters only some messages doesn't undercount; a hard spend
@@ -2256,7 +2322,7 @@ export function extractOutputTokens(snapshot: unknown, text: string): number {
       }
     }
   }
-  if (total > 0) return total
+  if (total > 0 || text === undefined) return total
   // Last resort when the snapshot carried no assistant content at all.
   return Math.max(1, estimateTokenCount(text))
 }

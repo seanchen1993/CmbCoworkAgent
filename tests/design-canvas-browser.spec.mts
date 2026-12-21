@@ -67,6 +67,7 @@ const fixture = await build({
         const [modal, setModal] = useState(false)
         const [menu, setMenu] = useState(false)
         const [pixso, setPixso] = useState(false)
+        const [pixsoFile, setPixsoFile] = useState(null)
         const [paintOpen, setPaintOpen] = useState(false)
         if (paintOpen) {
           return <main style={{display:"grid",gap:16,maxWidth:360,padding:16}}>
@@ -109,8 +110,9 @@ const fixture = await build({
             </DesignWorkspaceLayout>
           </>}
           <CanvasPixsoImportModal
-            stage={pixso ? { jobId:"pixso", fileName:"fixture.json", defaultTitle:"fixture", pages:[{ id:"a", name:"首页" }, { id:"b", name:"详情" }] } : null}
-            progress={pixso ? "正在读取" : ""} error="" inserting={false} committing={false}
+            stage={pixsoFile ? { jobId:"pixso", fileName:pixsoFile, defaultTitle:"fixture", pages:[{ id:"a", name:"首页" }, { id:"b", name:"详情" }] } : null}
+            progress={pixso ? "" : null} error="" inserting={false} committing={false}
+            onFiles={files => setPixsoFile(files[0].name)}
             onCancel={() => setPixso(false)} onCommit={choice => { window.pixsoConfirmed = choice; setPixso(false); }} />
           {modal && <div role="dialog"><button onClick={() => setModal(false)}>关闭对话框</button></div>}
           {menu && <div role="menu" data-state="open">浮层菜单</div>}
@@ -166,6 +168,14 @@ async function verifyCanvas(page: Page): Promise<void> {
   )
   await page.getByRole("button", { name: /原型压缩包/ }).click()
   const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
+  await pixso.getByText("支持 Pixso 导出的 .zip 压缩包或 .json 文件。").waitFor()
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    pixso.getByRole("button", { name: "拖拽文件到此处，或点击选择" }).click()
+  ])
+  assert.equal(await chooser.element().getAttribute("accept"), ".zip,.json")
+  await chooser.setFiles({ name: "fixture.json", mimeType: "application/json", buffer: Buffer.from("[]") })
+  await pixso.getByText("fixture.json", { exact: true }).waitFor()
   await pixso.getByText("2 个页面", { exact: true }).waitFor()
   await pixso.getByText("详情", { exact: true }).waitFor()
   const title = pixso.getByRole("textbox", { name: "设计稿名称" })

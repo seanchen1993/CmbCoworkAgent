@@ -1,3 +1,4 @@
+import type { DesignImportBaselineRef } from "../../shared/requirement-design-source"
 import { BrowserWindow, ipcMain, type WebContents } from "electron"
 import { randomUUID } from "node:crypto"
 import { getGlobalBrowserService } from "../browser/core/browser-service-registry"
@@ -13,7 +14,7 @@ import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
 export function registerDesignUrlImportHandlers(
   getWorkspace: () => string,
   adopt?: (ownerId: number, input: DesignUrlImportCommit,
-    paths: { artifactPath: string; editingPath?: string }) => DesignSessionSnapshot,
+    paths: { artifactPath: string; editingPath?: string; baseline?: DesignImportBaselineRef }) => DesignSessionSnapshot,
   isOwner?: (window: BrowserWindow) => boolean
 ): void {
   const service = new DesignUrlImportService()

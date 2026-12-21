@@ -686,47 +686,18 @@ export function normalizeAppendedLiveStreamMessageIds(
 
   const identity = (message: LiveStreamMessage & { id: string }): string =>
     `${getMessageProviderSourceId(message)}\u0000${liveStreamMessageRole(message.type)}`
-  let scopeStart = baseline.findLastIndex(
-    (message) => liveStreamMessageRole(message.type) === "user"
-  )
-  scopeStart = scopeStart >= 0 ? scopeStart : 0
-
-  const firstIncomingUser = completeIncoming.find(
-    (message) => liveStreamMessageRole(message.type) === "user"
-  )
-  let incomingAlignsExistingUser = false
-  if (firstIncomingUser) {
-    const userIdentity = identity(firstIncomingUser)
-    const incomingUserCount = completeIncoming.filter(
-      (message) =>
-        liveStreamMessageRole(message.type) === "user" && identity(message) === userIdentity
-    ).length
-    const matchingIndexes = baseline.flatMap((candidate, index) =>
-      identity(candidate) === userIdentity ? [index] : []
-    )
-    if (matchingIndexes.length > 0) {
-      incomingAlignsExistingUser = true
-      const suffixOffset = Math.max(0, matchingIndexes.length - incomingUserCount)
-      scopeStart = matchingIndexes[suffixOffset]
-    }
+  // The SDK omits the initial prompt, but retains guides in its cumulative frame.
+  // A replayed guide anchors both the preceding prefix and the segment it opens.
+  // A new guide opens an empty segment, even when the provider reuses every ID.
+  type Candidate = {
+    message: (typeof baseline)[number]
+    baselineIndex: number
+    occurrence: number
+    segment: number
   }
-
-  const scopedCandidatesByIdentity = new Map<
-    string,
-    Array<{
-      message: LiveStreamMessage & { id: string }
-      baselineIndex: number
-      occurrence: number
-    }>
-  >()
-  const allCandidatesByIdentity = new Map<
-    string,
-    Array<{
-      message: LiveStreamMessage & { id: string }
-      baselineIndex: number
-      occurrence: number
-    }>
-  >()
+  const allCandidatesByIdentity = new Map<string, Candidate[]>()
+  const userIndexes: number[] = []
+  const lastCallBySegment = new Map<number, Map<string, number>>()
   const highestOccurrenceByIdentity = new Map<string, number>()
   const baselineCountByIdentity = new Map<string, number>()
   baseline.forEach((message, index) => {
@@ -738,27 +709,84 @@ export function normalizeAppendedLiveStreamMessageIds(
       key,
       Math.max(highestOccurrenceByIdentity.get(key) ?? 0, occurrence)
     )
+    if (liveStreamMessageRole(message.type) === "user") {
+      userIndexes.push(index)
+    } else if (liveStreamMessageRole(message.type) === "assistant" && message.tool_calls?.length) {
+      const calls = lastCallBySegment.get(userIndexes.length) ?? new Map<string, number>()
+      for (const call of message.tool_calls) if (call.id) calls.set(call.id, index)
+      lastCallBySegment.set(userIndexes.length, calls)
+    }
     const allCandidates = allCandidatesByIdentity.get(key) ?? []
-    allCandidates.push({ message, baselineIndex: index, occurrence })
+    allCandidates.push({ message, baselineIndex: index, occurrence, segment: userIndexes.length })
     allCandidatesByIdentity.set(key, allCandidates)
-    if (index < scopeStart) return
-    const candidates = scopedCandidatesByIdentity.get(key) ?? []
-    candidates.push({ message, baselineIndex: index, occurrence })
-    scopedCandidatesByIdentity.set(key, candidates)
   })
+
+  // Align repeated user IDs from the right, as the SDK may supply only a suffix.
+  const incomingUserIndexes: number[] = []
+  const userOffsets = new Map<string, number>()
+  completeIncoming.forEach((message, index) => {
+    if (liveStreamMessageRole(message.type) !== "user") return
+    const key = identity(message)
+    incomingUserIndexes.push(index)
+    const offset = userOffsets.get(key) ?? allCandidatesByIdentity.get(key)?.length ?? 0
+    userOffsets.set(key, Math.max(0, offset - 1))
+  })
+  const incomingTurns = new Map<number, number>()
+  for (const index of incomingUserIndexes) {
+    const key = identity(completeIncoming[index])
+    const candidates = allCandidatesByIdentity.get(key) ?? []
+    const offset = userOffsets.get(key) ?? 0
+    const declared = getMessageProviderOccurrence(identifiedIncoming[index])
+    const match =
+      declared === undefined
+        ? candidates[offset]
+        : candidates.find((entry) => entry.occurrence === declared)
+    userOffsets.set(key, offset + 1)
+    incomingTurns.set(index, match?.segment ?? -1)
+  }
 
   const candidateCursorByIdentity = new Map<string, number>()
   const appendedCountByIdentity = new Map<string, number>()
   const occupiedIds = new Set(baseline.map((message) => message.id))
-  const incomingAssistantEntries = completeIncoming.flatMap((incomingMessage, index) =>
-    liveStreamMessageRole(incomingMessage.type) === "assistant"
-      ? [{ message: incomingMessage, index }]
-      : []
-  )
+  const firstTurn = incomingTurns.values().next().value ?? -1
+  const prefixSegment = firstTurn > 0 ? firstTurn - 1 : userIndexes.length
+
+  // For each receipt, locate the last later assistant that is missing from the
+  // replay. Scan each segment backwards once, even if every call reuses an ID.
+  const uncoveredAssistant = new Map<number, number>()
+  let end = completeIncoming.length
+  const checkSegment = (start: number, segment: number) => {
+    if (segment < 0 || start === end) return
+    const boundary = userIndexes[segment - 1] ?? -1
+    let cursor = userIndexes[segment] ?? baseline.length
+    const previousAssistant = () => {
+      do {
+        cursor--
+      } while (cursor > boundary && liveStreamMessageRole(baseline[cursor].type) !== "assistant")
+    }
+    previousAssistant()
+    for (let i = end - 1; i >= start && cursor > boundary; i--) {
+      const row = identifiedIncoming[i]
+      if (liveStreamMessageRole(row.type) === "tool") {
+        uncoveredAssistant.set(i, cursor)
+      } else if (identity(row) === identity(baseline[cursor])) {
+        const actual = getMessageProviderOccurrence(row)
+        const expected = getMessageProviderOccurrence(baseline[cursor])
+        if (actual === undefined || expected === undefined || actual === expected) previousAssistant()
+      }
+    }
+  }
+  for (const index of incomingUserIndexes.reverse()) {
+    checkSegment(index + 1, incomingTurns.get(index)!)
+    end = index
+  }
+  checkSegment(0, prefixSegment)
+
+  let segment = prefixSegment
   return completeIncoming.map((message, incomingIndex) => {
     const key = identity(message)
-    const candidates = scopedCandidatesByIdentity.get(key) ?? []
-    const allCandidates = allCandidatesByIdentity.get(key) ?? []
+    const candidates = allCandidatesByIdentity.get(key) ?? []
+    segment = incomingTurns.get(incomingIndex) ?? segment
     let candidateCursor = candidateCursorByIdentity.get(key) ?? 0
     let candidate: (typeof candidates)[number] | undefined
     const rawIncomingMessage = identifiedIncoming[incomingIndex]
@@ -775,84 +803,45 @@ export function normalizeAppendedLiveStreamMessageIds(
           return false
         }
         if (declaredProviderOccurrence === currentCandidate.occurrence) return true
-        const laterAssistantRepeatsToolCall = baseline.some(
-          (baselineMessage, baselineIndex) =>
-            baselineIndex > currentCandidate.baselineIndex &&
-            liveStreamMessageRole(baselineMessage.type) === "assistant" &&
-            Boolean(
-              message.tool_call_id &&
-                baselineMessage.tool_calls?.some(
-                  (toolCall) => toolCall.id === message.tool_call_id
-                )
-            )
-        )
+        const lastCall = lastCallBySegment.get(segment)?.get(message.tool_call_id ?? "") ?? -1
         if (
           rawIncomingMessage?.id === currentCandidate.message.id &&
-          !laterAssistantRepeatsToolCall &&
+          lastCall <= currentCandidate.baselineIndex &&
           areMessageReplayContentsCompatible(currentCandidate.message, message)
         ) {
           return true
         }
-        const crossedAssistants = baseline.filter(
-          (baselineMessage, baselineIndex) =>
-            baselineIndex > currentCandidate.baselineIndex &&
-            liveStreamMessageRole(baselineMessage.type) === "assistant"
-        )
-        const matchedIncomingAssistantIndexes = new Set<number>()
-        const incomingCoversCrossedAssistants = crossedAssistants.every(
-          (baselineAssistant) => {
-            const baselineOccurrence = getMessageProviderOccurrence(baselineAssistant)
-            const matchingIndex = incomingAssistantEntries.findIndex(
-              (incomingAssistantEntry, incomingAssistantIndex) => {
-                if (matchedIncomingAssistantIndexes.has(incomingAssistantIndex)) return false
-                if (incomingAssistantEntry.index <= incomingIndex) return false
-                if (identity(incomingAssistantEntry.message) !== identity(baselineAssistant)) {
-                  return false
-                }
-                const incomingOccurrence = getMessageProviderOccurrence(
-                  incomingAssistantEntry.message
-                )
-                return (
-                  baselineOccurrence === undefined ||
-                  incomingOccurrence === undefined ||
-                  baselineOccurrence === incomingOccurrence
-                )
-              }
-            )
-            if (matchingIndex < 0) return false
-            matchedIncomingAssistantIndexes.add(matchingIndex)
-            return true
-          }
-        )
-        if (
-          crossedAssistants.length > 0 &&
-          (!incomingAlignsExistingUser || !incomingCoversCrossedAssistants)
-        ) {
-          return false
+        if ((uncoveredAssistant.get(incomingIndex) ?? -1) > currentCandidate.baselineIndex) return false
+        // A retry snapshot can omit the prompt. If a later call reused the ID,
+        // only an identical receipt can stand in for the earlier result.
+        if (!incomingTurns.size && lastCall > currentCandidate.baselineIndex) {
+          return rawIncomingMessage?.id === currentCandidate.message.id &&
+            currentCandidate.message.tool_call_id === message.tool_call_id &&
+            typeof message.content === "string" && currentCandidate.message.content === message.content
         }
+        return true
       }
       return true
     }
     if (declaredProviderOccurrence !== undefined) {
-      const declaredCandidateIndexes = allCandidates.flatMap((currentCandidate, index) =>
+      const declaredCandidateIndexes = candidates.flatMap((currentCandidate, index) =>
         currentCandidate.occurrence === declaredProviderOccurrence ? [index] : []
       )
       const declaredCandidateIndex =
         declaredCandidateIndexes.length === 1 ? declaredCandidateIndexes[0] : -1
-      const scopedDeclaredCandidateIndex = candidates.findIndex(
-        (currentCandidate) => currentCandidate.occurrence === declaredProviderOccurrence
-      )
       if (declaredCandidateIndex >= 0) {
-        if (scopedDeclaredCandidateIndex >= 0) {
-          candidateCursor = Math.max(candidateCursor, scopedDeclaredCandidateIndex + 1)
+        const declaredCandidate = candidates[declaredCandidateIndex]
+        if (declaredCandidate.segment === segment) {
+          candidateCursor = Math.max(candidateCursor, declaredCandidateIndex + 1)
         }
-        const declaredCandidate = allCandidates[declaredCandidateIndex]
         if (canUseCandidate(declaredCandidate)) candidate = declaredCandidate
       }
-    } else {
+    } else if (segment >= 0) {
       while (candidateCursor < candidates.length) {
         const currentCandidate = candidates[candidateCursor]
+        if (currentCandidate.segment > segment) break
         candidateCursor += 1
+        if (currentCandidate.segment < segment) continue
         if (!canUseCandidate(currentCandidate)) continue
         candidate = currentCandidate
         break
@@ -861,7 +850,11 @@ export function normalizeAppendedLiveStreamMessageIds(
     candidateCursorByIdentity.set(key, candidateCursor)
     if (candidate) {
       const providerSourceId = candidate.message.provider_source_id?.trim()
-      const providerOccurrence = getMessageProviderOccurrence(candidate.message)
+      // A repeated raw ID can be occurrence two in this frame but refer to the
+      // original slot in the baseline (e.g. a backfilled pre-guide message).
+      const providerOccurrence =
+        getMessageProviderOccurrence(candidate.message) ??
+        (message.provider_occurrence ? candidate.occurrence : undefined)
       return candidate.message.id === message.id && !providerSourceId && !providerOccurrence
         ? message
         : {
@@ -876,9 +869,7 @@ export function normalizeAppendedLiveStreamMessageIds(
     const role = liveStreamMessageRole(message.type)
     const occurrence =
       declaredProviderOccurrence ??
-      (highestOccurrenceByIdentity.get(key) ?? 0) +
-        (appendedCountByIdentity.get(key) ?? 0) +
-        1
+      (highestOccurrenceByIdentity.get(key) ?? 0) + (appendedCountByIdentity.get(key) ?? 0) + 1
     let renderId = message.id
     if (occurrence > 1 || occupiedIds.has(renderId)) {
       renderId =
@@ -893,7 +884,8 @@ export function normalizeAppendedLiveStreamMessageIds(
     }
     appendedCountByIdentity.set(key, (appendedCountByIdentity.get(key) ?? 0) + 1)
     occupiedIds.add(renderId)
-    return renderId === message.id && (occurrence === 1 || message.provider_occurrence === occurrence)
+    return renderId === message.id &&
+      (occurrence === 1 || message.provider_occurrence === occurrence)
       ? message
       : {
           ...message,

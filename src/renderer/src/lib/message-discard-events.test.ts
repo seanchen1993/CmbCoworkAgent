@@ -1,11 +1,20 @@
 import { describe, expect, it } from "vitest"
 import {
   advanceMessageAttempts,
+  MAX_MESSAGE_ATTEMPTS,
   publishMessageDiscard,
   subscribeToMessageDiscard
 } from "./message-discard-events"
 
 describe("message discard notifications", () => {
+  it("retains only draft generations across consecutive resets", () => {
+    const discarded = new Set(["draft"])
+    const first = advanceMessageAttempts(undefined, discarded)
+    const second = advanceMessageAttempts(first, discarded)
+    expect(second).toStrictEqual({ revision: 2, generations: new Map([["draft", 2]]) })
+    expect(first.generations.get("draft")).toBe(1)
+  })
+
   it("retains skipped reset generations immutably with a bounded ledger", () => {
     const first = advanceMessageAttempts(undefined, new Set(["retry-a"]))
     let current = advanceMessageAttempts(first, new Set(["retry-b"]))
@@ -14,7 +23,7 @@ describe("message discard notifications", () => {
     for (let index = 0; index < 600; index++) {
       current = advanceMessageAttempts(current, new Set([`message-${index}`]))
     }
-    expect(current.generations.size).toBe(500)
+    expect(current.generations.size).toBe(MAX_MESSAGE_ATTEMPTS)
     expect(current.generations.has("retry-a")).toBe(false)
     const retried = advanceMessageAttempts(current, new Set(["retry-a"]))
     expect(retried.generations.get("retry-a")).toBe(603)

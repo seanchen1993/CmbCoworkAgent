@@ -528,7 +528,7 @@ async function esQuery(
   body: Record<string, unknown>,
   options?: DashboardEsOptions
 ): Promise<unknown> {
-  // Keep the cancellation signal, but don't impose the interactive 15s timer on a report.
+  // Award reports remain cancellable without a per-node timer.
   if (isAwardRequest())
     return readForAward(() => esQueryOnce(index, body, { ...options, timeoutMs: 0 }))
   return esQueryOnce(index, body, options)
@@ -556,6 +556,8 @@ async function esQueryOnce(
   const startIdx = nodeIndex
   const orderedNodes = nodes.map((_, offset) => nodes[(startIdx + offset) % nodes.length])
   nodeIndex = (startIdx + 1) % nodes.length
+  // One timeout per ES node, shared by the worker and the main-process fallback.
+  const timeoutMs = options?.timeoutMs ?? 120_000
   const signal = getDashboardRequestSignal()
   const { method, path, bodyText } =
     options?.operation === "field_caps"
@@ -569,7 +571,7 @@ async function esQueryOnce(
       path,
       headers,
       bodyText,
-      timeoutMs: options?.timeoutMs ?? 15_000,
+      timeoutMs,
       signal,
       outputByteLimit: options?.outputByteLimit,
       projection: options?.projection
@@ -598,7 +600,7 @@ async function esQueryOnce(
       method,
       headers,
       bodyText,
-      options?.timeoutMs ?? 15_000,
+      timeoutMs,
       signal
     )
     const value = options?.projection ? projectDashboardEsResponse(raw, options.projection) : raw

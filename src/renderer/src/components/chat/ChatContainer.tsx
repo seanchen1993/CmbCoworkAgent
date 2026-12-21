@@ -66,7 +66,6 @@ import {
   Square,
   AlertCircle,
   X,
-  FileText,
   Code2,
   ChevronDown,
   ChevronUp,
@@ -97,7 +96,6 @@ import {
   GripVertical,
   ListEnd,
   Check,
-  SlidersHorizontal
 } from "lucide-react"
 import type { FileAttachment, HarnessRunDetailViewModel, QueuedMessage } from "@/types"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -113,7 +111,9 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { IconPopoverButton } from "@/components/ui/icon-popover-button"
-import { ToggleThumb } from "@/components/ui/toggle-thumb"
+import { ConversationSettingsPopover } from "./ConversationSettingsPopover"
+import { SystemPromptPreviewButton } from "./SystemPromptPreviewButton"
+import { useYoloMode } from "./use-yolo-mode"
 import { isThreadDeletionPending, isThreadRetired, rememberFinishedWorkflowAgents, selectThreadSummary, useAppStore } from "@/lib/store"
 import { GitChangeNotice } from "@/components/git/GitChangeNotice"
 import {
@@ -185,9 +185,9 @@ import { ChatTodos } from "./ChatTodos"
 import { ContextUsageIndicator } from "./ContextUsageIndicator"
 import {
   getSystemConstraintsLoadCounts,
-  hasNoLoadedSystemConstraints,
-  SystemConstraintsPreviewPopover
-} from "@/components/panels/SystemConstraintsPanel"
+  hasNoLoadedSystemConstraints
+} from "@/lib/system-constraints-status"
+import { SystemConstraintsPreviewPopover } from "@/components/panels/SystemConstraintsPanel"
 import type {
   GoalUiState,
   ForkableCheckpoint,
@@ -247,6 +247,7 @@ import {
   BTW_SLASH_COMMANDS,
   findInlineSlashQuery,
   isBareGoalSlashCommandInput,
+  isGoalSlashCommandInput,
   isGoalSlashControlCommandInput,
   isGoalSlashResumeCommandInput,
   isGoalSlashTransportSensitiveControlCommandInput,
@@ -300,7 +301,7 @@ import {
 import { attachmentDisplayText, cleanUserAttachmentContentForDisplay, displayControls } from "../../../../shared/user-attachment-display"
 import { buildAttachmentMessageParts } from "../../../../shared/attachment-message-parts"
 import { attachmentDisplayBlock, attachmentLabelRanges, fileInfoPositions, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../../../shared/attachment-message-v2"
-import { editQueueLayout, resolveSubmissionParts, submissionText, type QueueEditLayout } from "../../lib/ordered-submission"
+import { editQueueLayout, resolveSubmissionParts, submissionText } from "../../lib/ordered-submission"
 import { InlineComposerSession } from "../../lib/inline-composer-session"
 import { inlineDisplay, inlineRanges, pasteCharacterCount, type InlineDraft } from "../../lib/inline-composer"
 import { attachmentVisualCount, compileTextAttachmentParts, mentionForDisplay, planAttachmentDelivery, summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../../shared/attachment-delivery"
@@ -475,7 +476,6 @@ const CHAT_HISTORY_ANCHOR_STABLE_FRAMES = 12
 const CHAT_SESSION_ANCHOR_STABLE_FRAMES = 2
 const CHAT_LOCAL_SEARCH_HISTORY_LIMIT = 500
 const CHAT_LOCAL_SEARCH_CORPUS_TEXT_LIMIT = 4 * 1024 * 1024
-type YoloModeLoadState = "loading" | "loaded" | "failed"
 function awaitWorkspaceMentionLoad<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
     const error = new Error("Workspace mention load was cancelled")
@@ -1241,7 +1241,7 @@ const MAX_INPUT_CHARS = 24_000
 // new message racing a pump before isLoading updates should still be queued.
 // Keep the marker across composer unmounts and tab switches.
 const liveSubmitPreparingThreads = new Set<string>()
-const imageSendPhases = new Map<string, ImageSendPhase>()
+const queueSendPhases = new Map<string, ImageSendPhase>()
 const imageQueueErrors = new Map<string, { id: string; message: string; preflightModel?: string }>()
 const REJECTED_IMAGE_QUEUE_ERROR = "附件投递未成功。原文与图片已保留，可编辑草稿，或选择模型后重新发送。"
 const LEGACY_IMAGE_RECEIPT_ERROR = "旧图片草稿缺少完整提交记录，请核对会话后移除草稿。"
@@ -1837,87 +1837,6 @@ function ChatErrorCard({
   )
 }
 
-function SystemPromptPreviewButton({
-  threadId
-}: {
-  threadId?: string | null
-}): React.JSX.Element | null {
-  const [open, setOpen] = useState(false)
-  const [loading, setLoading] = useState(false)
-  const [prompt, setPrompt] = useState<string | null>(null)
-  const [updatedAt, setUpdatedAt] = useState<number | null>(null)
-
-  const loadPreview = useCallback(async () => {
-    if (!threadId || loading) return
-    setLoading(true)
-    try {
-      const preview = await window.api.agent.getSystemPromptPreview(threadId)
-      setPrompt(preview.prompt)
-      setUpdatedAt(preview.updatedAt)
-    } catch {
-      setPrompt(null)
-      setUpdatedAt(null)
-    } finally {
-      setLoading(false)
-    }
-  }, [loading, threadId])
-
-  useEffect(() => {
-    setOpen(false)
-    setPrompt(null)
-    setUpdatedAt(null)
-  }, [threadId])
-
-  if (!threadId) return null
-
-  const updatedAtLabel = updatedAt ? new Date(updatedAt).toLocaleString() : "暂无"
-
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(nextOpen) => {
-        setOpen(nextOpen)
-        if (nextOpen) void loadPreview()
-      }}
-    >
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 rounded-sm px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
-          title="系统提示词预览"
-          aria-label="系统提示词预览"
-        >
-          <FileText className="size-3.5" />
-          <span>系统提示词预览</span>
-        </button>
-      </PopoverTrigger>
-      <PopoverContent
-        align="start"
-        side="top"
-        sideOffset={8}
-        className="w-[420px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border-border bg-popover p-0 shadow-xl"
-      >
-        <div className="flex items-center justify-between border-b border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
-          <span>{loading ? "加载中..." : `更新时间：${updatedAtLabel}`}</span>
-          <button
-            type="button"
-            disabled={loading || !prompt}
-            onClick={() => void navigator.clipboard.writeText(prompt || "").catch(() => {})}
-            className="rounded p-1 hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-50"
-            title="复制系统提示词"
-            aria-label="复制系统提示词"
-          >
-            <Copy className="size-3.5" />
-          </button>
-        </div>
-        <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-5 text-popover-foreground">
-          {prompt || "暂无系统提示词；请先运行一次当前会话。"}
-        </pre>
-      </PopoverContent>
-    </Popover>
-  )
-}
-
 function getVisibleBtwPane(): HTMLElement | null {
   const pane = document.querySelector<HTMLElement>("[data-btw-pane]")
   return pane?.offsetParent ? pane : null
@@ -2145,18 +2064,14 @@ export function ChatContainer({
       setSkillRetryContext: s.setSkillRetryContext
     }))
   )
-  const [yoloMode, setYoloMode] = useState(false)
-  const [yoloModeLoadState, setYoloModeLoadState] = useState<YoloModeLoadState>("loading")
-  const yoloModeLoadRequestRef = useRef(0)
-  const [yoloModePending, setYoloModePending] = useState(false)
-  const [yoloEnableConfirmOpen, setYoloEnableConfirmOpen] = useState(false)
+  const yolo = useYoloMode(!historyOnly)
+  const { yoloMode, yoloModeLoadFailed, yoloModeLoaded, yoloModePending,
+    yoloEnableConfirmOpen, setYoloEnableConfirmOpen, handleConfirmEnableYoloMode } = yolo
   const [composerSettingsOpen, setComposerSettingsOpen] = useState(false)
   const [commitSettingsContainer, setCommitSettingsContainer] = useState<HTMLDivElement | null>(null)
   const composerSettingsTriggerRef = useRef<HTMLButtonElement>(null)
   const openingCommitSettingsRef = useRef(false)
   const [composerEnvironmentRailCollapsed, setComposerEnvironmentRailCollapsed] = useState(false)
-  const yoloModeLoaded = yoloModeLoadState === "loaded"
-  const yoloModeLoadFailed = yoloModeLoadState === "failed"
   const remoteAccess = useThreadRemoteAccess(
     visible && !composerReadOnly && surface !== "btw" ? currentThread : null
   )
@@ -2211,9 +2126,6 @@ export function ChatContainer({
   const agentModeSaveRef = useRef<Promise<void>>(Promise.resolve())
   // Draft-queue UI state: inline edit, drag-reorder, and a retry tick for
   // authoritative handoff reconciliation.
-  const [editingQueueId, setEditingQueueId] = useState<string | null>(null)
-  const [editingQueueText, setEditingQueueText] = useState("")
-  const queueLayout = useRef<QueueEditLayout | null>(null)
   const queueSelection = useRef<{ start: number; end: number } | undefined>(undefined)
   const [draggingQueueId, setDraggingQueueId] = useState<string | null>(null)
   const queuedEditRequestRef = useRef(0)
@@ -2595,8 +2507,10 @@ export function ChatContainer({
     messages: threadMessages,
     messagesContentVersion,
     queuedMessages,
+    queueEdit,
     queueAutoDrainSuppressed,
     stoppingImage,
+    repetitionPause,
     compactTurnOutcomes,
     toolCallStates,
     pendingApprovals,
@@ -2664,11 +2578,14 @@ export function ChatContainer({
     prependQueuedMessage,
     getQueuedMessage,
     updateQueuedMessage,
+    setQueueEdit,
+    replaceQueuedDraft,
     deleteQueuedMessage,
     reorderQueuedMessages,
     promoteQueuedMessage,
     setQueueAutoDrainSuppressed,
     markImageStopping,
+    resumeRepetitionQueue,
     recordCompactTurnOutcome,
     refreshGoalUi,
     setError,
@@ -2686,6 +2603,8 @@ export function ChatContainer({
     draftBuiltinBrowser: selectedBuiltinBrowser,
     setDraftBuiltinBrowser: setSelectedBuiltinBrowser
   } = useCurrentThread(threadId)
+  const editingQueueId = queueEdit?.id
+  const editingQueueText = queueEdit?.text ?? ""
   const autoApproveGitPush = pendingApproval?.operation === "git_push" && yoloModeLoaded && yoloMode
   const workspacePathRef = useRef(workspacePath)
   workspacePathRef.current = workspacePath
@@ -3422,72 +3341,6 @@ export function ChatContainer({
     const match = models.find((model) => model.id === currentModel)
     setModelContextLimit(match?.maxTokens)
   }, [currentModel, models])
-
-  const fetchYoloMode = useCallback((): void => {
-    const requestId = ++yoloModeLoadRequestRef.current
-    setYoloModeLoadState("loading")
-    window.api.sandbox
-      .getYoloMode()
-      .then((nextYoloMode) => {
-        if (requestId !== yoloModeLoadRequestRef.current) return
-        setYoloMode(nextYoloMode)
-        setYoloModeLoadState("loaded")
-      })
-      .catch((e) => {
-        if (requestId !== yoloModeLoadRequestRef.current) return
-        setYoloModeLoadState("failed")
-        console.warn("[YoloMode] Failed to fetch:", e)
-      })
-  }, [])
-
-  useEffect(() => {
-    if (historyOnly) return
-    fetchYoloMode()
-    const unsubscribe = window.api.sandbox.onChanged(fetchYoloMode)
-    return () => {
-      yoloModeLoadRequestRef.current += 1
-      unsubscribe()
-    }
-  }, [fetchYoloMode, historyOnly])
-
-  const handleSetYoloMode = useCallback(
-    async (nextYoloMode: boolean): Promise<boolean> => {
-      if (!yoloModeLoaded || yoloModePending) return false
-
-      setYoloModePending(true)
-      try {
-        await window.api.sandbox.setYoloMode(nextYoloMode)
-        yoloModeLoadRequestRef.current += 1
-        setYoloMode(nextYoloMode)
-        setYoloModeLoadState("loaded")
-        toast.success(nextYoloMode ? "YOLO 模式已开启" : "YOLO 模式已关闭，审批已恢复")
-        return true
-      } catch (error) {
-        console.error("[YoloMode] Failed to update:", error)
-        toast.error("YOLO 模式切换失败，请稍后重试")
-        fetchYoloMode()
-        return false
-      } finally {
-        setYoloModePending(false)
-      }
-    },
-    [fetchYoloMode, yoloModeLoaded, yoloModePending]
-  )
-
-  const handleToggleYoloMode = useCallback((): void => {
-    if (!yoloModeLoaded || yoloModePending) return
-    if (yoloMode) {
-      void handleSetYoloMode(false)
-      return
-    }
-    setComposerSettingsOpen(false)
-    setYoloEnableConfirmOpen(true)
-  }, [handleSetYoloMode, yoloMode, yoloModeLoaded, yoloModePending])
-
-  const handleConfirmEnableYoloMode = useCallback(async (): Promise<void> => {
-    const updated = await handleSetYoloMode(true)
-    if (updated) setYoloEnableConfirmOpen(false)
-  }, [handleSetYoloMode])
 
   const handleComposerEnvironmentRailCollapsedChange = useCallback((collapsed: boolean): void => {
     if (collapsed) setComposerSettingsOpen(false)
@@ -4237,7 +4090,7 @@ export function ChatContainer({
         )
         const orderedToolCalls: Array<{
           key: string
-          call: { id: string; name: string; args: Record<string, unknown> }
+          call: { id: string; name: string; args: Record<string, unknown>; taskParentId?: string | null }
           historicalStatus?: ToolCallStatus
           beforeGap: boolean
         }> = []
@@ -4292,7 +4145,8 @@ export function ChatContainer({
 
         for (const { key, call: toolCall, historicalStatus, beforeGap } of orderedToolCalls) {
           const baseState =
-            lastOccurrenceKeyByCallId.get(toolCall.id) === key
+            lastOccurrenceKeyByCallId.get(toolCall.id) === key &&
+            (toolCall.taskParentId === undefined || toolCallStates[toolCall.id]?.taskParentId === toolCall.taskParentId)
               ? toolCallStates[toolCall.id]
               : undefined
           const mergedArgs = mergeToolCallArgs(baseState?.args, toolCall.args)
@@ -4316,6 +4170,8 @@ export function ChatContainer({
           } else if (!isLoading || beforeGap) {
             // An older-page call cannot be the active one, and must not flip state with the live run.
             status = "interrupted"
+          } else if (toolCall.taskParentId !== undefined) {
+            status = baseState?.status !== "running" ? "queued" : baseState.taskReturned ? "returned" : "running"
           } else if (!activeAssigned) {
             status = "running"
             activeAssigned = true
@@ -7723,9 +7579,11 @@ export function ChatContainer({
     if (threadContext.getThreadState(threadId).error === saved.message) clearError()
   }, [clearError, markImageReview, threadContext, threadId])
   const reportQueuedImageFailure = useCallback((queuedId: string, attributedId?: string) => {
+    const failedId = threadContext.getThreadState(threadId).failedRepetitionMessageId
+    if (failedId && (failedId === queuedId || failedId === attributedId)) return
     if (attributedId || compactEnabled) recordCompactTurnOutcome(attributedId ?? queuedId, "failed")
     setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
-  }, [compactEnabled, recordCompactTurnOutcome, setError])
+  }, [compactEnabled, recordCompactTurnOutcome, setError, threadContext, threadId])
 
   // Submit from the next render so @file positions, preview, and guards all see the edited draft.
   const pendingDesignRetry = useRef<{ threadId: string; source: string; workspace: typeof workspacePath } | null>(null)
@@ -7832,7 +7690,8 @@ export function ChatContainer({
     const willEnqueueWhileBusy =
       !managedTurn &&
       !isGoalSlashInput &&
-      (isLoading || imageReceiptCheckPending || Boolean(activeImageReceipt) || Boolean(pendingApproval) || approvalQueue.length > 0 || shouldQueueBehindSubmit)
+      (isLoading || imageReceiptCheckPending || Boolean(activeImageReceipt) || Boolean(pendingApproval) || approvalQueue.length > 0 || shouldQueueBehindSubmit ||
+        (!queueAutoDrainSuppressed && !!editingQueueId && nextOrdinaryQueuedMessage(queuedMessages)?.id === editingQueueId))
     if (
       (!trimmedInput && !hasPendingFilePayload && !sideReferences.length && !selectedSkill && !selectedBuiltinBrowser) ||
       historyLoading ||
@@ -8625,7 +8484,8 @@ export function ChatContainer({
         // any Stop-driven pause so this (and any earlier still-queued) draft can
         // auto-drain once idle. Cleared here (not merely "past the guards") so a
         // FAILED submit attempt right after Stop can't accidentally un-suppress.
-        setQueueAutoDrainSuppressed(false)
+        if (repetitionPause && !queuedMessages.length) resumeRepetitionQueue(repetitionPause)
+        else setQueueAutoDrainSuppressed(false)
         if (sideComposer && !chatViewMountedRef.current) drainHiddenBtwQueue(threadId, threadContext)
         requestAnimationFrame(() => {
           // Attachment preparation can finish after the user moves to the other chat.
@@ -8749,7 +8609,8 @@ export function ChatContainer({
       // early-return guards (a later failed attempt, e.g. MAX_INPUT_CHARS or a
       // held lock, would otherwise un-suppress without anything having sent).
       if (!sideComposer && !keepDesignDraft) clearSubmittedReply()
-      setQueueAutoDrainSuppressed(false)
+      if (repetitionPause && !queuedMessages.length) resumeRepetitionQueue(repetitionPause)
+      else setQueueAutoDrainSuppressed(false)
       // Payload preparation and the optimistic bubble are committed. A later
       // Enter is now new input and should queue behind the held run lock even
       // before useStream propagates isLoading.
@@ -8835,22 +8696,27 @@ export function ChatContainer({
     }
   }
 
-  const startEditingQueuedMessage = useCallback((message: QueuedMessage): void => {
-    setEditingQueueId(message.id)
-    // Display text can include normalized @file paths or omit edge whitespace.
-    const parts = message.attachmentInputs?.partsV2 ?? message.botAttachmentSubmission?.parts
+  const startEditingQueuedMessage = useCallback((message: QueuedMessage, edited?: ReturnType<typeof editDesignDraftText>): void => {
+    if (editingQueueId) {
+      toast.message("请先保存或取消正在编辑的消息。")
+      return
+    }
+    if (getQueuedMessage(message.id) !== message || queueSendPhases.has(message.id) ||
+        guidingQueuedMessageIdsRef.current.has(message.id)) return
+    // Keep the ordered parts and mention offsets with the draft across tab switches.
+    const parts = edited?.attachmentInputs?.partsV2 ?? message.attachmentInputs?.partsV2 ?? message.botAttachmentSubmission?.parts
     const body = parts ? submissionText(parts)
-      : sideComposer ? readBtwReferences(message.text).body : message.text
+      : edited?.text ?? (sideComposer ? readBtwReferences(message.text).body : message.text)
     const leading = body.length - body.trimStart().length
     queueSelection.current = undefined
-    queueLayout.current = parts ? {
+    const layout = parts ? {
       parts: [...parts],
       mentions: message.botMentions?.map(item => ({
         ...item, start: item.start + leading, end: item.end + leading
       }))
-    } : null
-    setEditingQueueText(body)
-  }, [sideComposer])
+    } : undefined
+    setQueueEdit({ id: message.id, text: body, layout })
+  }, [editingQueueId, getQueuedMessage, setQueueEdit, sideComposer])
 
   const resumeParkedQueuedMessage = async (draft: QueuedMessage): Promise<void> => {
     const stillParked = () => !managedTurnRef.current && !readOnly &&
@@ -8892,29 +8758,28 @@ export function ChatContainer({
   }
 
   const changeEditingQueueText = useCallback((text: string, caret: number) => {
-    setEditingQueueText(text)
+    if (!queueEdit) return
     // Each native edit has its own unchanged suffix. The final string alone
     // cannot identify edits on opposite sides of a hidden attachment.
-    if (queueLayout.current)
-      queueLayout.current = editQueueLayout(queueLayout.current, text, caret, queueSelection.current)
+    const layout = queueEdit.layout && editQueueLayout(queueEdit.layout, text, caret, queueSelection.current)
+    setQueueEdit({ id: queueEdit.id, text, layout })
     queueSelection.current = undefined
-  }, [])
+  }, [queueEdit, setQueueEdit])
 
   const cancelEditingQueuedMessage = useCallback((): void => {
-    queueLayout.current = null
-    setEditingQueueId(null)
-    setEditingQueueText("")
-  }, [])
+    setQueueEdit(undefined)
+  }, [setQueueEdit])
 
   const replaceImageDraft = useCallback(async (message: QueuedMessage, updated: QueuedMessage, requireRejection = false) => {
     if (!message.imageDelivery || managedTurnRef.current || readOnlyRef.current) return
-    if (parkingImageIds.has(message.id) || imageSendPhases.has(message.id) || editingImageIds.has(message.id)) {
+    if (parkingImageIds.has(message.id) || queueSendPhases.has(message.id) || editingImageIds.has(message.id)) {
       toast.message("图片消息正在发送，请稍后编辑。")
       return
     }
     const { workspacePath, incarnation } = message.imageDelivery
     const scope = { threadId, workspacePath, incarnation, messageId: message.id }
     editingImageIds.add(message.id)
+    setQueuePumpTick(tick => tick + 1)
     try {
       const replaced = await replaceEditableImageOutbox(message, updated, requireRejection, {
         status: () => window.api.file.chatImageSubmissionStatus(scope),
@@ -8924,7 +8789,7 @@ export function ChatContainer({
         pin: async id => { await window.api.file.updateImageOwners({ action: "pin", ...scope, messageId: id,
           previousMessageId: message.id, ids: (message.chatImages ?? []).map(image => image.id) }) },
         unpin: async id => { await window.api.file.updateImageOwners({ action: "unpin", ...scope, messageId: id }) },
-        replace: entry => threadContext.getThreadActions(threadId).replaceQueuedImage(message, entry)
+        replace: entry => replaceQueuedDraft(message, entry, editingQueueId === message.id)
       })
       if (replaced) {
         clearImageQueueError(message.id)
@@ -8941,15 +8806,13 @@ export function ChatContainer({
       setQueuePumpTick(tick => tick + 1)
     }
   }, [clearError, clearImageQueueError, getQueuedMessage, rejectedDesignDraft?.queuedId, setError,
-    setQueueAutoDrainSuppressed, threadContext, threadId])
+    setQueueAutoDrainSuppressed, editingQueueId, replaceQueuedDraft, threadId])
 
   const saveEditingQueuedMessage = useCallback(async (): Promise<void> => {
     if (!editingQueueId) return
     const message = getQueuedMessage(editingQueueId)
     if (!message) {
-      queueLayout.current = null
-      setEditingQueueId(null)
-      setEditingQueueText("")
+      setQueueEdit(undefined)
       return
     }
     if ((message.botHandoffTarget && !(managedTurn?.submitDraft && message.botAttachmentSubmission && !message.handoffRequestedAt)) ||
@@ -8963,6 +8826,12 @@ export function ChatContainer({
     }
     const parts = message.attachmentInputs?.partsV2 ?? message.botAttachmentSubmission?.parts
     const nextBody = parts ? editingQueueText : editingQueueText.trim()
+    // A guided draft can return to the ordinary queue if the run never consumed it.
+    if (!managedTurn && isGoalSlashCommandInput(nextBody) &&
+        !isGoalSlashCommandInput(message.text)) {
+      toast.message("请从主输入框发送 /goal 命令。")
+      return
+    }
     const quotes = sideComposer ? readBtwReferences(message.text).quotes : []
     // A reference, attachment, or skill can supply the entire draft payload.
     const hasNonTextPayload =
@@ -8986,7 +8855,7 @@ export function ChatContainer({
       return
     }
     const edited = appendBtwReferences(nextBody, quotes.map(text => ({ text })))
-    const layout = parts ? queueLayout.current : null
+    const layout = parts ? queueEdit?.layout : undefined
     const nextParts = layout?.parts
     if (parts && (!nextParts || submissionText(nextParts) !== nextBody)) {
       toast.error("附件位置已变化，请重新打开编辑。")
@@ -9001,27 +8870,25 @@ export function ChatContainer({
     const nextText = !changed ? message.text
       : message.botAttachmentSubmission?.parts ? nextBody.trim() || "📎 附件" : edited
     const updatedMessage = { ...message, text: nextText,
+      ...(changed && mentions ? { botMentions: mentions } : {}),
       ...(message.attachmentInputs && changed ? { attachmentInputs: { ...message.attachmentInputs, userText: nextBody, allowTextOnly: false,
         ...(message.attachmentInputs.partsV2 ? { partsV2: nextParts } : {}) },
-        attachmentConsent: undefined } : {}) }
-    setEditingQueueId(null)
-    setEditingQueueText("")
-    if (parts) queueLayout.current = null
+        attachmentConsent: undefined } : {}),
+      ...(message.botAttachmentSubmission && changed ? { botAttachmentSubmission: {
+        ...message.botAttachmentSubmission, userText: nextBody.trim(), allowTextOnly: false,
+        ...(message.botAttachmentSubmission.parts ? { parts: nextParts } : {}) } } : {}) }
 
     if (message.imageDelivery) {
       await replaceImageDraft(message, updatedMessage)
       return
     }
     if (!message.handoffRequestedAt) {
-      updateQueuedMessage(message.id, { text: nextText,
-        ...(changed && mentions ? { botMentions: mentions } : {}),
-        ...(changed && updatedMessage.attachmentInputs ? { attachmentInputs: updatedMessage.attachmentInputs, attachmentConsent: undefined } : {}),
-        ...(message.botAttachmentSubmission && changed ? { botAttachmentSubmission: {
-          ...message.botAttachmentSubmission, userText: nextBody.trim(), allowTextOnly: false,
-          ...(message.botAttachmentSubmission.parts ? { parts: nextParts } : {}) } } : {}) })
+      const error = replaceQueuedDraft(message, { ...updatedMessage, updated_at: new Date() })
+      if (error) toast.error(error)
       return
     }
 
+    setQueueEdit(undefined)
     const requestId = ++queuedEditRequestRef.current
     const originalUpdatedAt = message.updated_at.getTime()
     const isCurrentRequest = (): boolean => requestId === queuedEditRequestRef.current
@@ -9098,10 +8965,12 @@ export function ChatContainer({
     editingQueueId,
     editingQueueText,
     replaceImageDraft,
+    queueEdit,
+    setQueueEdit,
+    replaceQueuedDraft,
     clearError,
     setError,
     setQueueAutoDrainSuppressed,
-    threadContext,
     getQueuedMessage,
     managedTurn,
     sideComposer,
@@ -9138,7 +9007,7 @@ export function ChatContainer({
       }
       if (message.imageDelivery) {
         if (editingImageIds.has(message.id)) return
-        const phase = imageSendPhases.get(message.id)
+        const phase = queueSendPhases.get(message.id)
         if (phase === "submitted" || phase === "accepted") {
           toast.message("图片消息已开始发送，可停止生成。")
           return
@@ -9241,7 +9110,7 @@ export function ChatContainer({
       const ids = referencedDesignSnapshots(current.text)
       if (ids.length) {
         const problem = await validateDesignDraft(threadId, ids)
-        if (getQueuedMessage(current.id) !== current) return
+        if (getQueuedMessage(current.id) !== current || threadContext.getThreadState(threadId).queueEdit?.id === current.id) return
         if (problem) {
           setRejectedDesignDraft({ threadId, ids, text: current.text, queuedId: current.id })
           setError(problem)
@@ -9339,6 +9208,7 @@ export function ChatContainer({
       promoteQueuedMessage,
       setQueueAutoDrainSuppressed,
       setError,
+      threadContext,
       threadMessages,
       threadId,
       updateQueuedMessage
@@ -9359,6 +9229,11 @@ export function ChatContainer({
         return
       }
       if (!stream) return
+      // Editing and reordering can start while model or attachment checks await IPC.
+      const stillHead = (entry: QueuedMessage) => {
+        const state = threadContext.getThreadState(threadId)
+        return state.queueEdit?.id !== entry.id && nextOrdinaryQueuedMessage(state.queuedMessages) === entry
+      }
       const designReferences = referencedDesignSnapshots(queued.text)
       const validateQueuedDesign = async () => {
         const problem = await validateDesignDraft(threadId, designReferences)
@@ -9425,7 +9300,7 @@ export function ChatContainer({
         const canSend = () => {
           const current = getQueuedMessage(entry.id)
           const liveThread = useAppStore.getState().threads.find(thread => thread.thread_id === threadId)
-          return current === entry && canClaimQueuedMessage(entry, current) && !editingImageIds.has(entry.id) &&
+          return current === entry && canClaimQueuedMessage(entry, current) && stillHead(entry) && !editingImageIds.has(entry.id) &&
             chatViewMountedRef.current && currentThreadIdRef.current === threadId &&
             !readOnlyRef.current && !managedTurnRef.current &&
             isSameGitWorkspacePath(imageScope.workspacePath, workspacePathRef.current) &&
@@ -9433,7 +9308,7 @@ export function ChatContainer({
         }
         if (!canSend()) return
         const setPhase = (phase: ImageSendPhase) => {
-          imageSendPhases.set(entry.id, phase)
+          queueSendPhases.set(entry.id, phase)
           setQueuePumpTick(tick => tick + 1)
         }
         let acknowledged = false
@@ -9572,6 +9447,12 @@ export function ChatContainer({
           attachmentModelBlocks: verified.textAttachmentBlocks ?? compileTextAttachmentParts(inputs.files) }
       }
       const fullMessage = getQueuedModelContent(draftForSubmission, "workbench", verifiedLayout?.message)
+      // Older drafts can predate the edit guard. Image goals use this queue intentionally.
+      const commandText = frozenInputs?.partsV2 ? frozenInputs.userText : fullMessage
+      if (!delivery && isGoalSlashCommandInput(commandText)) {
+        setError("排队消息已保留，请从主输入框发送 /goal 命令。")
+        return
+      }
       if (!fullMessage.trim()) {
         deleteQueuedMessage(queued.id)
         return
@@ -9700,7 +9581,7 @@ export function ChatContainer({
       // check and deletion, so the claim is atomic on the renderer event loop.
       if (designReferences.length && !await validateQueuedDesign()) return
       const currentQueued = getQueuedMessage(queued.id)
-      if (isBtwSubmissionBlocked(threadId) || !canClaimQueuedMessage(queued, currentQueued)) return
+      if (isBtwSubmissionBlocked(threadId) || !canClaimQueuedMessage(queued, currentQueued) || !stillHead(queued)) return
       if (draftForSubmission !== queued && (currentQueued !== queued || !chatViewMountedRef.current ||
           currentThreadIdRef.current !== threadId || readOnlyRef.current || managedTurnRef.current)) return
       const isFirstMessage = threadMessages.length === 0
@@ -9720,6 +9601,7 @@ export function ChatContainer({
         return
       }
       if (!designReferences.length) deleteQueuedMessage(queued.id)
+      else queueSendPhases.set(queued.id, "submitted") // Kept visible until the design is accepted.
       // Reuse the draft's own id for the optimistic bubble. If stream.submit below
       // throws, the catch re-parks this same draft and the pump retries it — without
       // a stable id, each retry would call appendMessage with a FRESH uuid and leave
@@ -9834,6 +9716,7 @@ export function ChatContainer({
       setImageQueueError,
       sideComposer,
       stream,
+      threadContext,
       threadId,
       threadMessages.length,
       updateQueuedMessage,
@@ -9889,7 +9772,7 @@ export function ChatContainer({
       let retry = false
       let deferred = false
       let live: typeof observedImageReceipt = null
-      const isLocal = (id: string) => imageSendPhases.has(id) || editingImageIds.has(id)
+      const isLocal = (id: string) => queueSendPhases.has(id) || editingImageIds.has(id)
       for (const entry of imageReceiptCandidates) {
         if (disposed) return
         if (getQueuedMessage(entry.id) !== entry) continue
@@ -10068,12 +9951,12 @@ export function ChatContainer({
     // only the queue head. Draining any ordinary item first could append it
     // before a previously injected guided turn whose acknowledgement is late.
     const next = nextOrdinaryQueuedMessage(queuedMessages)
-    if (!next || activeImageReceipt || imageReceiptCheckPending ||
+    if (!next || next.id === editingQueueId || activeImageReceipt || imageReceiptCheckPending ||
         parkingImageIds.has(next.id) || editingImageIds.has(next.id)) return
 
     if (!tryAcquireSubmitInFlightLock(submitInFlightRef, true, threadId)) return
     if (next.chatImages?.length) {
-      imageSendPhases.set(next.id, "preparing")
+      queueSendPhases.set(next.id, "preparing")
       setQueuePumpTick(tick => tick + 1)
     }
     const recoverQueuedSubmission = async (message?: string) => {
@@ -10138,12 +10021,13 @@ export function ChatContainer({
         error => recoverQueuedSubmission(error instanceof Error ? error.message : String(error))
       )
       .finally(() => {
-        imageSendPhases.delete(next.id)
+        queueSendPhases.delete(next.id)
         releaseSubmitInFlightLock(submitInFlightRef, true, threadId)
       })
   }, [
     activeImageReceipt,
     imageReceiptCheckPending,
+    editingQueueId,
     bizRetryPending,
     contextReminderPending,
     currentModel,
@@ -10376,7 +10260,7 @@ export function ChatContainer({
       // phase. A recovered receipt can also be stopped without a local stream.
       const imageId = isLoading
         ? imageReceiptCandidates.find(entry => {
-            const phase = imageSendPhases.get(entry.id)
+            const phase = queueSendPhases.get(entry.id)
             return phase === "submitted" || phase === "accepted"
           })?.id
         : activeImageReceipt?.id
@@ -10384,11 +10268,17 @@ export function ChatContainer({
       try {
         const trackCompactStop = compactEnabled || Boolean(stream?.getActiveUserMessageId())
         let stoppedBeforeGuideReplyOrigin: string | undefined
+        // Preserve the normal unsubscribe-before-cancel order. Only protected
+        // streams need to start and await the same IPC before unsubscribing.
+        let cancellation: Promise<boolean | void> | undefined
+        const cancel = () => (cancellation ??= window.api.agent.cancel(
+          threadId, trackCompactStop ? { reportForeground: true } : undefined
+        ))
         const [stoppedUserMessageId, cancelled] = await Promise.all([
           trackCompactStop
-            ? stream?.stopWithOutcome((_id, originId) => { stoppedBeforeGuideReplyOrigin = originId })
-            : stream?.stop(),
-          window.api.agent.cancel(threadId, trackCompactStop ? { reportForeground: true } : undefined)
+            ? stream?.stopWithOutcome((_id, originId) => { stoppedBeforeGuideReplyOrigin = originId }, cancel)
+            : stream?.stop(cancel),
+          cancel()
         ])
         if (cancelled && stoppedUserMessageId) {
           // A guide without a reply has no forkable checkpoint to restore this label.
@@ -11313,18 +11203,30 @@ export function ChatContainer({
       return next
     })
   }, [threadId])
+  const retryInLoadingSlot =
+    modelRetry?.retryKind === "repetition" &&
+    isLoading &&
+    !activityPresentation &&
+    contextCompaction?.phase !== "started"
+  const loadingLabel = retryInLoadingSlot
+    ? modelRetry.reason
+    : THINKING_MESSAGES[thinkingMessageIndex]
   const chatMessageListFooter = (
     <div
       data-chat-message-footer
       className="space-y-4 pt-4 pb-4"
     >
       {contextCompaction && <ContextCompactionCard compaction={contextCompaction} surface={surface === "bot" ? "bot" : "chat"} />}
-      {modelRetry && (modelRetry.retryKind === "completion_gate" ? (
-        <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
-          <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />
-          <span>{modelRetry.reason}</span>
-        </div>
-      ) : <ModelRetryProgress retry={modelRetry} surface={surface === "bot" ? "bot" : "chat"} />)}
+      {modelRetry &&
+        !retryInLoadingSlot &&
+        (modelRetry.retryKind === "completion_gate" || modelRetry.retryKind === "repetition" ? (
+          <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
+            <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />
+            <span>{modelRetry.reason}</span>
+          </div>
+        ) : (
+          <ModelRetryProgress retry={modelRetry} surface={surface === "bot" ? "bot" : "chat"} />
+        ))}
       {surface === "bot" && canAnswerUserInput && (
         <UserInputRequestDialog
           key={pendingUserInput?.requestId ?? "idle"}
@@ -11346,11 +11248,8 @@ export function ChatContainer({
             (activityPresentation ?? (
               <div className="flex items-center gap-2 text-sm">
                 <div className="rainbow-spinner" />
-                <span
-                  className="thinking-shimmer-text"
-                  data-text={THINKING_MESSAGES[thinkingMessageIndex]}
-                >
-                  {THINKING_MESSAGES[thinkingMessageIndex]}
+                <span className="thinking-shimmer-text" data-text={loadingLabel}>
+                  {loadingLabel}
                 </span>
                 {streamData.isLoading && (
                   <ProcessingDuration
@@ -11456,11 +11355,8 @@ export function ChatContainer({
                   const queued = getQueuedMessage(queuedId)
                   if (!queued || queued.text !== text) return
                   const edited = editDesignDraftText(text, ids, queued.attachmentInputs)
-                  if (queued.imageDelivery) {
-                    startEditingQueuedMessage(queued)
-                    const parts = edited.attachmentInputs?.partsV2
-                    if (queueLayout.current && parts) queueLayout.current.parts = parts
-                    setEditingQueueText(parts ? submissionText(parts) : edited.text)
+                  if (queued.imageDelivery || queued.id === editingQueueId) {
+                    startEditingQueuedMessage(queued, edited)
                     return
                   }
                   if (edited.text || queued.attachmentInputs?.files.length || queued.attachmentModelBlocks ||
@@ -11524,7 +11420,7 @@ export function ChatContainer({
     return {
       message,
       presentation: activeImageReceipt?.id === message.id ? "hidden" : imageQueuePresentation(
-        message, managedTurn ? undefined : imageSendPhases.get(message.id), message === immediateQueueHead, receipt)
+        message, managedTurn ? undefined : queueSendPhases.get(message.id), message === immediateQueueHead && message.id !== editingQueueId, receipt)
     }
   })
   const pendingImage = presentedQueue.find(item =>
@@ -12508,7 +12404,7 @@ export function ChatContainer({
                     </div>
                   ))}
                   {visibleQueuedMessages.length > 0 && (
-                    <div className="px-1 py-1">
+                    <div className="rounded-2xl border border-border bg-background-elevated p-2 shadow-sm">
                       <div className="flex items-center gap-2 pb-1 text-[11px] text-muted-foreground">
                         <ListEnd className="size-3.5" />
                         <span>
@@ -12516,6 +12412,16 @@ export function ChatContainer({
                             managedTurn.queuedVisualDraftIds?.has(message.id)) ? "待确认" : "排队中"} {visibleQueuedMessages.length}{" "}
                           条
                         </span>
+                        {repetitionPause && !readOnly && !managedTurn && (
+                          <button
+                            type="button"
+                            className="ml-auto rounded-md px-2 py-1 font-medium text-foreground enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+                            disabled={visibleQueuedMessages.some(message => message.id === editingQueueId)}
+                            onClick={() => resumeRepetitionQueue(repetitionPause)}
+                          >
+                            继续队列
+                          </button>
+                        )}
                       </div>
                       <div data-chat-queued-list className="space-y-1.5">
                         {visibleQueuedMessages.map((queued) => {
@@ -12560,6 +12466,7 @@ export function ChatContainer({
                                 <div className="space-y-2">
                                   <textarea
                                     value={editingQueueText}
+                                    disabled={editingImageIds.has(queued.id)}
                                     onSelect={({ currentTarget: el }) => {
                                       queueSelection.current = { start: el.selectionStart, end: el.selectionEnd }
                                     }}
@@ -12581,6 +12488,7 @@ export function ChatContainer({
                                     <button
                                       type="button"
                                       onClick={cancelEditingQueuedMessage}
+                                      disabled={editingImageIds.has(queued.id)}
                                       className="flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted"
                                     >
                                       <X className="size-3.5" />
@@ -12589,6 +12497,7 @@ export function ChatContainer({
                                     <button
                                       type="button"
                                       onClick={saveEditingQueuedMessage}
+                                      disabled={editingImageIds.has(queued.id)}
                                       className="flex h-7 items-center gap-1 rounded-md bg-button px-2 text-xs text-button-foreground hover:bg-button/90"
                                     >
                                       <Check className="size-3.5" />
@@ -12797,126 +12706,13 @@ export function ChatContainer({
                       {remoteAccess?.enabled && !composerEnvironmentRailCollapsed && (
                         <ThreadRemoteAccessBadge />
                       )}
-                      <Popover open={composerSettingsOpen} onOpenChange={setComposerSettingsOpen}>
-                        <TooltipProvider delayDuration={180}>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <PopoverTrigger asChild>
-                                <button
-                                  type="button"
-                                  ref={composerSettingsTriggerRef}
-                                  aria-label="更多会话设置"
-                                  className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
-                                >
-                                  <SlidersHorizontal className="size-3.5" />
-                                </button>
-                              </PopoverTrigger>
-                            </TooltipTrigger>
-                            <TooltipContent side="top" sideOffset={6}>
-                              更多会话设置
-                            </TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
-                        <PopoverContent
-                          align="end"
-                          side="top"
-                          sideOffset={8}
-                          onCloseAutoFocus={(event) => {
-                            if (openingCommitSettingsRef.current) {
-                              openingCommitSettingsRef.current = false
-                              event.preventDefault()
-                            }
-                          }}
-                          className="w-[328px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border-border/60 bg-popover/95 p-1.5 shadow-2xl backdrop-blur-xl"
-                        >
-                          <div className="flex items-center gap-2 px-2 py-1.5">
-                            <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-background-interactive text-muted-foreground">
-                              <SlidersHorizontal className="size-3.5" />
-                            </span>
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-foreground">会话设置</div>
-                              <div className="mt-0.5 text-[10px] leading-4 text-muted-foreground">
-                                运行选项与会话辅助功能
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="space-y-2 p-0.5">
-                            <section aria-labelledby="composer-run-settings-title">
-                              <div
-                                id="composer-run-settings-title"
-                                className="px-2 pb-1 text-[10px] font-medium text-muted-foreground/80"
-                              >
-                                运行控制
-                              </div>
-                              <div className="rounded-xl bg-background-interactive/60 p-2">
-                                <div className="flex items-center gap-2.5">
-                                  <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-status-warning/15 text-status-warning">
-                                    {yoloModePending || yoloModeLoadState === "loading" ? (
-                                      <Loader2 className="size-3.5 animate-spin" />
-                                    ) : yoloModeLoadFailed ? (
-                                      <CircleAlert className="size-3.5" />
-                                    ) : (
-                                      <Zap className="size-3.5" />
-                                    )}
-                                  </span>
-                                  <span className="min-w-0 flex-1">
-                                    <span className="block text-xs font-semibold text-foreground">
-                                      {yoloModeLoadFailed ? "YOLO 状态读取失败" : "YOLO 模式"}
-                                    </span>
-                                    <span className="mt-0.5 block text-[10px] leading-4 text-muted-foreground">
-                                      {yoloModeLoadFailed
-                                        ? "无法确认全局自动审批状态；部分操作仍可能按已保存设置自动批准。"
-                                        : yoloModeLoadState === "loading"
-                                          ? "正在读取全局自动审批状态…"
-                                          : "全局自动审批设置；切换后立即影响后续操作。"}
-                                    </span>
-                                  </span>
-                                  {yoloModeLoadFailed ? (
-                                    <button
-                                      type="button"
-                                      onClick={fetchYoloMode}
-                                      className="h-7 shrink-0 rounded-md px-2 text-[10px] font-medium text-status-warning transition-colors hover:bg-status-warning/10"
-                                    >
-                                      重新读取
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      role="switch"
-                                      aria-checked={yoloMode}
-                                      aria-label={yoloMode ? "关闭 YOLO 模式" : "开启 YOLO 模式"}
-                                      disabled={!yoloModeLoaded || yoloModePending}
-                                      onClick={() => {
-                                        void handleToggleYoloMode()
-                                      }}
-                                      className={cn(
-                                        "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border p-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50",
-                                        yoloMode
-                                          ? "border-status-warning/60 bg-status-warning"
-                                          : "border-border-emphasis bg-muted"
-                                      )}
-                                    >
-                                      <ToggleThumb
-                                        className={cn(
-                                          "size-3.5",
-                                          yoloMode ? "translate-x-4" : "translate-x-0"
-                                        )}
-                                      />
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            </section>
-
-                            <section aria-labelledby="composer-session-settings-title">
-                              <div
-                                id="composer-session-settings-title"
-                                className="px-2 pb-1 text-[10px] font-medium text-muted-foreground/80"
-                              >
-                                会话行为
-                              </div>
-                              <div className="grid gap-0.5 rounded-xl bg-background-interactive/45 p-1 [&_[data-slot=popover-trigger]]:h-9 [&_[data-slot=popover-trigger]]:w-full [&_[data-slot=popover-trigger]]:justify-start [&_[data-slot=popover-trigger]]:rounded-lg">
+                      <ConversationSettingsPopover
+                        composerSettingsOpen={composerSettingsOpen}
+                        setComposerSettingsOpen={setComposerSettingsOpen}
+                        composerSettingsTriggerRef={composerSettingsTriggerRef}
+                        openingCommitSettingsRef={openingCommitSettingsRef}
+                        yolo={yolo}
+                        sessionControls={<>
                                 <MemorySessionSwitcher
                                   threadId={showBotTaskComposerControls ? threadId : undefined}
                                   onOpenSettings={handleOpenMemorySettings}
@@ -12934,18 +12730,8 @@ export function ChatContainer({
                                 {surface === "default" && (
                                   <div className="contents" ref={setCommitSettingsContainer} />
                                 )}
-                              </div>
-                            </section>
-
-                            {showComposerPromptSection && (
-                              <section aria-labelledby="composer-preview-settings-title">
-                                <div
-                                  id="composer-preview-settings-title"
-                                  className="px-2 pb-1 text-[10px] font-medium text-muted-foreground/80"
-                                >
-                                  提示词与约束
-                                </div>
-                                <div className="grid gap-0.5 rounded-xl bg-background-interactive/45 p-1 [&_[data-slot=popover-trigger]]:h-9 [&_[data-slot=popover-trigger]]:w-full [&_[data-slot=popover-trigger]]:justify-start [&_[data-slot=popover-trigger]]:rounded-lg">
+                        </>}
+                        promptControls={showComposerPromptSection && <>
                                   {showSystemPromptPreviewButton && (
                                     <SystemPromptPreviewButton threadId={threadId} />
                                   )}
@@ -12973,12 +12759,8 @@ export function ChatContainer({
                                       </button>
                                     </SystemConstraintsPreviewPopover>
                                   )}
-                                </div>
-                              </section>
-                            )}
-                          </div>
-                        </PopoverContent>
-                      </Popover>
+                        </>}
+                      />
                       <TooltipProvider delayDuration={180}>
                         <Tooltip>
                           <TooltipTrigger asChild>

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { parseJsonValue } from "../../shared/thread-message-content"
 import { isLosslessTranscriptPayload } from "../../shared/transcript-recovery-integrity"
-import { getMessageProviderOccurrenceIdentity } from "../../shared/message-role-collision"
+import { getMessageProviderOccurrenceIdentity } from "../../shared/message-role-identity"
 import { projectChatSearchPlan } from "../../shared/chat-search-index"
 import { createThreadSearchMessagePlan } from "../../shared/thread-search-projection"
 export { NATIVE_DURABLE_CHECKPOINT_ID } from "./runtime-projection-protocol"

@@ -401,7 +401,10 @@ export function NewRequirementDialog({
           .map((skill) => skill.name)
       }))
 
-      const requirement = fromPersistedRequirement(persistedRequirement, displayRequirementSystemName(system))
+      const requirement = fromPersistedRequirement(
+        persistedRequirement,
+        domainSelection?.epicRequirementTitle || domainSelection?.epicRequirementCode || displayRequirementSystemName(system)
+      )
       onOpenChange(false)
       // Every new requirement starts with a visible workbench prompt. For a
       // text requirement, use the prompt to begin discovery from the user's
@@ -464,12 +467,12 @@ export function NewRequirementDialog({
                     <Building2 className="size-4" />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium text-muted-foreground">系统</div>
+                    <div className="text-xs font-medium text-muted-foreground">{domainSelection?.domain.type === "IT_GROUP" ? "专题" : "系统"}</div>
                     <div
                       className="max-w-[320px] truncate text-sm font-semibold text-foreground"
-                      title={`${displayRequirementSystemName(system)} · ${system.id}`}
+                      title={domainSelection?.domain.type === "IT_GROUP" ? domainSelection.epicRequirementTitle || domainSelection.epicRequirementCode : `${displayRequirementSystemName(system)} · ${system.id}`}
                     >
-                      {displayRequirementSystemName(system)} · {system.id}
+                      {domainSelection?.domain.type === "IT_GROUP" ? domainSelection.epicRequirementTitle || domainSelection.epicRequirementCode : `${displayRequirementSystemName(system)} · ${system.id}`}
                     </div>
                   </div>
                   <Button
@@ -490,6 +493,7 @@ export function NewRequirementDialog({
                 disabled={saving}
               />
 
+              <h3 className="text-sm font-semibold text-foreground">添加需求草稿（核心）</h3>
               <div className="flex w-full rounded-lg border border-border bg-background-interactive p-1">
                 {[
                   { id: "file" as const, label: "文件", icon: FileText },

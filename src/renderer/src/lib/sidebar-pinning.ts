@@ -2,10 +2,10 @@ type SidebarPinningStorage = Pick<Storage, "getItem" | "setItem">
 
 export function readStoredStringSet(
   storageKey: string,
-  storage: SidebarPinningStorage = localStorage
+  storage?: SidebarPinningStorage
 ): Set<string> {
   try {
-    const parsed = JSON.parse(storage.getItem(storageKey) || "[]")
+    const parsed = JSON.parse((storage ?? localStorage).getItem(storageKey) || "[]")
     if (!Array.isArray(parsed)) return new Set()
     return new Set(parsed.filter((value): value is string => typeof value === "string"))
   } catch {

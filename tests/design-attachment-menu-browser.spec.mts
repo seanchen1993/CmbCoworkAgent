@@ -30,6 +30,9 @@ const bundle = await build({
         return <>
           <DesignAttachmentMenu attachmentLoading={false} importDisabled={disabled}
             showContextActions={true}
+            pageAssetsDisabled={false}
+            onPageAssets={() => record("page-image")}
+            onReferenceImage={() => record("reference-image")}
             onUploadFile={() => record("file")}
             onImportPrototypeZip={() => { record("zip"); document.getElementById("native-focus").focus(); }}
             onImportHtml={() => record("html")}
@@ -100,7 +103,7 @@ try {
   assert.deepEqual(await events(), [])
 
   const upload = page.getByRole("button", { name: "上传文件", exact: true })
-  assert.match(await upload.getAttribute("title") ?? "", /文档或图片.*单张设计参考图/)
+  assert.match(await upload.getAttribute("title") ?? "", /附加文档.*最多选 3 个文件/)
   await upload.click()
   assert.deepEqual((await events()).at(-1), { kind: "file", menuMounted: false, userActivation: true })
 
@@ -108,6 +111,10 @@ try {
   await trigger.focus()
   await page.keyboard.press("ArrowDown")
   await menu.waitFor()
+  await page.waitForFunction(() => document.activeElement?.textContent?.includes("页面图片"))
+  await page.keyboard.press("ArrowDown")
+  await page.waitForFunction(() => document.activeElement?.textContent?.includes("参考截图"))
+  await page.keyboard.press("ArrowDown")
   await page.waitForFunction(() =>
     document.activeElement?.textContent?.includes("导入 Pixso 到新画布")
   )
@@ -131,6 +138,8 @@ try {
   assert.equal((await events()).filter((event) => event.kind === "zip").length, 2)
   assert.equal((await events()).at(-1)?.menuMounted, false)
   for (const [label, kind] of [
+    ["页面图片（插入 / 替换）", "page-image"],
+    ["参考截图（视觉参考）", "reference-image"],
     ["导入 HTML / ZIP", "html"],
     ["从网页导入", "url"]
   ]) {
@@ -157,7 +166,7 @@ try {
   assert.equal((await events()).filter((event) => event.kind === "zip").length, 2)
   assert.deepEqual(errors, [])
   console.log(
-    "PASS unified upload, ZIP mouse/keyboard focus, Escape and disabled imports"
+    "PASS document, page image and reference uploads, Pixso mouse/keyboard focus, Escape and disabled imports"
   )
 } finally {
   await browser?.close()

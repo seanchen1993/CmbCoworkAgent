@@ -42,7 +42,7 @@ interface JsonStructureState {
 
 interface IncrementalToolCallState {
   callsById: Map<string, AccumulatedToolCall>
-  callIdByIndex: Map<number, string>
+  callsByIndex: Map<number, AccumulatedToolCall>
 }
 
 const incrementalAccumulatorStates = new WeakMap<
@@ -204,35 +204,52 @@ function parseCompletedArgs(call: AccumulatedToolCall): void {
 function applyToolCallUpdates(
   state: IncrementalToolCallState,
   snapshots: readonly StreamToolCallSnapshot[],
-  chunks: readonly StreamToolCallChunk[]
-): void {
+  chunks: readonly StreamToolCallChunk[],
+  watchTask = false
+): Set<AccumulatedToolCall> | undefined {
+  let changed: Set<AccumulatedToolCall> | undefined
   snapshots.forEach((snapshot, index) => {
     if (!snapshot?.id) return
-    state.callIdByIndex.set(index, snapshot.id)
     const call = state.callsById.get(snapshot.id) ?? createAccumulatedToolCall(snapshot.id)
+    state.callsByIndex.set(index, call)
     if (snapshot.name) call.name = snapshot.name
     if (hasUsefulArgs(snapshot.args)) call.args = snapshot.args
     state.callsById.set(snapshot.id, call)
   })
 
   for (const chunk of chunks) {
+    if (watchTask && chunk.id && (typeof chunk.id !== "string" || chunk.id.trim() !== chunk.id)) continue
     const index = typeof chunk.index === "number" ? chunk.index : undefined
-    const toolCallId = chunk.id || (index !== undefined ? state.callIdByIndex.get(index) : undefined)
-    if (!toolCallId) continue
-    if (index !== undefined) state.callIdByIndex.set(index, toolCallId)
-
-    const call = state.callsById.get(toolCallId) ?? createAccumulatedToolCall(toolCallId)
+    const indexed = index === undefined ? undefined : state.callsByIndex.get(index)
+    const id = chunk.id || indexed?.id
+    // A task name can precede its ID. Keep that fragment in its existing slot
+    // but never publish or assign it a synthetic tool ID.
+    if (!id && !(watchTask && index !== undefined && (chunk.name === "task" || indexed))) continue
+    const call = (id ? state.callsById.get(id) : undefined) ??
+      (indexed && !indexed.id ? indexed : createAccumulatedToolCall(id ?? ""))
+    if (index !== undefined) state.callsByIndex.set(index, call)
+    const wasTask = watchTask && !!call.id && call.name === "task"
+    const wasComplete = !!call.args
+    if (wasTask && call.args) continue
+    if (id && !call.id) call.id = id
     if (chunk.name) call.name = chunk.name
     applyArgsChunk(call, chunk)
     parseCompletedArgs(call)
-    state.callsById.set(toolCallId, call)
+    if (!id) continue
+    // Preview task identities immediately and each sibling once its arguments close.
+    if (watchTask && ((call.name === "task" && !wasTask) || (call.name && call.args && !wasComplete))) {
+      changed ??= new Set()
+      changed.add(call)
+    }
+    state.callsById.set(id, call)
   }
+  return changed
 }
 
 function materializeToolCalls(
-  state: IncrementalToolCallState
+  calls: Iterable<AccumulatedToolCall>
 ): Array<{ id: string; name: string; args: Record<string, unknown> }> {
-  return [...state.callsById.values()].map((call) => ({
+  return [...calls].map((call) => ({
     id: call.id,
     name: call.name,
     args: call.args ?? {}
@@ -278,10 +295,10 @@ export function mergeStreamToolCallChunks(
 ): Array<{ id: string; name: string; args: Record<string, unknown> }> {
   const state: IncrementalToolCallState = {
     callsById: new Map(),
-    callIdByIndex: new Map()
+    callsByIndex: new Map()
   }
   applyToolCallUpdates(state, snapshots, chunks)
-  return materializeToolCalls(state)
+  return materializeToolCalls(state.callsById.values())
 }
 
 /**
@@ -292,13 +309,14 @@ export function mergeStreamToolCallChunks(
 export function accumulateStreamToolCallChunks(
   state: StreamToolCallAccumulatorState,
   snapshots: readonly StreamToolCallSnapshot[],
-  chunks: readonly StreamToolCallChunk[]
+  chunks: readonly StreamToolCallChunk[],
+  taskPreview = false
 ): ReturnType<typeof mergeStreamToolCallChunks> {
   let incrementalState = incrementalAccumulatorStates.get(state)
   if (!incrementalState) {
     incrementalState = {
       callsById: new Map(),
-      callIdByIndex: new Map()
+      callsByIndex: new Map()
     }
     incrementalAccumulatorStates.set(state, incrementalState)
     applyToolCallUpdates(incrementalState, state.snapshots, state.chunks)
@@ -306,6 +324,7 @@ export function accumulateStreamToolCallChunks(
     state.chunks.length = 0
   }
 
-  applyToolCallUpdates(incrementalState, snapshots, chunks)
-  return materializeToolCalls(incrementalState)
+  const changed = applyToolCallUpdates(incrementalState, snapshots, chunks, taskPreview)
+  if (taskPreview) return changed ? materializeToolCalls(changed) : []
+  return materializeToolCalls(incrementalState.callsById.values())
 }

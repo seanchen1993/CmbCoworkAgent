@@ -1,3 +1,6 @@
+import type { DesignRequirementOrigin } from "../../../shared/requirement-design-source"
+import { DEFAULT_DESIGN_SESSION_SETTINGS, type DesignSessionSettingsPatch } from "../../../shared/managed-design-session"
+import { isAgentOutputStyle } from "../../../shared/agent-output-style"
 import { validateDesignTitle } from "../../../shared/design-title"
 import type { DesignSessionRenameRequest } from "../../../shared/managed-design-session"
 import type { CanvasCommit } from "./session-store"
@@ -45,7 +48,7 @@ import {
   type DesignEditCommand,
   type DesignEditableDocument
 } from "../../../shared/design-edit"
-import { sourceHash, verifyDesignPatchDependencies } from "./document-index"
+import { sourceHash, verifyDesignPatchDependencies } from "./document-source"
 import { CAPTURE_FRAME_ATTRIBUTE, frameNodeId, splitFrameNodeId } from "../../../shared/design-captured-frame"
 import { editableCapturePath, readCapturedFrames, updateCapturedFrames } from "./captured-frame-source"
 import { inspectDesignDocument, type DesignDraftPreview } from "../../../shared/design-progressive"
@@ -119,6 +122,7 @@ export interface DesignRunDependencies {
   ) => DesignRunEvent
   publish: (change: DesignSessionChange) => void
   canvasSettled?: (id: string) => void
+  runSettled?: (id: string) => void
   maxConcurrent?: number
 }
 
@@ -147,6 +151,8 @@ export class DesignRunManager {
   private readonly committedInSession = new Set<string>()
   private readonly unpersistedErrorSessions = new Set<string>()
   private readonly active = new Map<string, ActiveRun>()
+  private readonly executingSessions = new Map<string, Promise<void>>()
+  private readonly runApprovals = new Map<string, Map<string, NonNullable<TabState["pendingApproval"]>>>()
   private readonly settlingCanvas = new Map<string, Promise<void>>()
   private readonly queue: Array<() => void> = []
   private executing = 0
@@ -494,11 +500,17 @@ export class DesignRunManager {
     return this.lastSubmissionTime
   }
 
-  create(seed: DesignSessionSeed, migrated = false, canvasCommit?: CanvasCommit): DesignSessionSnapshot {
+  create(
+    seed: DesignSessionSeed, migrated = false, canvasCommit?: CanvasCommit, trustedOrigin?: DesignRequirementOrigin
+  ): DesignSessionSnapshot {
     if (this.summaries.has(seed.id)) return this.get(seed.id)
     if (this.store.wasDeleted(seed.id)) throw new Error("设计会话已删除")
     if (!/^ds_[a-zA-Z0-9_-]+$/.test(seed.id)) throw new Error("设计会话 ID 无效")
     const state = clone(seed.state)
+    delete state.requirementOrigin
+    const origin = trustedOrigin ?? (!migrated && (!seed.meta.kind || seed.meta.kind === "prompt")
+      ? { kind: "prompt", generationScope: "full" } as const
+      : undefined)
     state.messages = (state.messages ?? []).map((message) => ({
       ...message,
       id: message.id || randomUUID(),
@@ -515,7 +527,7 @@ export class DesignRunManager {
     this.lastSubmissionTime = Math.max(this.lastSubmissionTime, meta.lastSubmittedAt ?? 0)
     return this.commit({ ...clone(seed), meta, state, seq: 0, activeRunId: null, lastSeenSeq: 0 }, [
       { type: "created" }
-    ], undefined, undefined, undefined, undefined, undefined, canvasCommit)
+    ], undefined, undefined, undefined, undefined, undefined, canvasCommit, origin)
   }
 
   commitCanvas(id: string, canvasCommit: CanvasCommit, workspace?: string): DesignSessionSnapshot {
@@ -574,6 +586,7 @@ export class DesignRunManager {
 
   private discardQuestions(id: string, run: ActiveRun) {
     if (run.timer) clearTimeout(run.timer)
+    this.runApprovals.delete(run.id)
     this.active.delete(id)
     this.deps.abort(run.id)
   }
@@ -759,6 +772,7 @@ export class DesignRunManager {
       }
     }
     // Runtime-owned state cannot be manufactured by a UI patch.
+    delete updates.requirementOrigin
     delete updates.pendingApproval
     delete updates.draftPreview
     delete updates.tweaks
@@ -1285,10 +1299,19 @@ export class DesignRunManager {
           this.settlingCanvas.delete(run.request.designSessionId)
           this.deps.canvasSettled?.(run.request.designSessionId)
         }
+        if (this.executingSessions.get(run.request.designSessionId) === completion) {
+          this.executingSessions.delete(run.request.designSessionId)
+          this.deps.runSettled?.(run.request.designSessionId)
+        }
         this.executing--
         this.drain()
       })
+    this.executingSessions.set(run.request.designSessionId, completion)
     if (run.request.kind === "canvas") this.settlingCanvas.set(run.request.designSessionId, completion)
+  }
+
+  async waitForRun(id: string): Promise<void> {
+    while (this.executingSessions.has(id)) await this.executingSessions.get(id)
   }
 
   private receive(run: ActiveRun, event: DesignRunEvent): void {
@@ -1362,6 +1385,7 @@ export class DesignRunManager {
   private persistenceFailed(run: ActiveRun, error: unknown): void {
     const id = run.request.designSessionId
     if (run.timer) clearTimeout(run.timer)
+    this.runApprovals.delete(run.id)
     this.active.delete(id)
     this.deps.abort(run.id)
     console.error("[Design] Failed to persist background messages", error)
@@ -1464,7 +1488,7 @@ export class DesignRunManager {
       } else if (event.type === "approval") {
         state.pendingApproval = event.event as TabState["pendingApproval"]
       } else if (event.type === "approval_resolved") {
-        state.pendingApproval = null
+        if (!event.event || state.pendingApproval?._orchestratorRequestId === event.event) state.pendingApproval = null
       } else if (event.type === "done") {
         if (run.request.kind === "canvas") {
           const progress = state.canvasRun
@@ -1624,6 +1648,7 @@ export class DesignRunManager {
         const draft = state.draftPreview
         if (run.request.rollback) {
           const rollback = clone(run.request.rollback)
+          delete rollback.requirementOrigin
           if (run.inputEdited) delete rollback.inputValue
           Object.assign(state, rollback)
         }
@@ -1672,6 +1697,7 @@ export class DesignRunManager {
     )
     run.pending.splice(0, events.length)
     if (terminal) {
+      this.runApprovals.delete(run.id)
       this.active.delete(next.id)
       if (continueGenerating && state.brief && this.deps.continueBrief) {
         const brief = state.brief
@@ -1881,6 +1907,7 @@ export class DesignRunManager {
       artifactPackage: DesignArtifactPackageRef | null
       artifactMetadata: DesignArtifactMetadata
       sourceInfo: DesignSourceInfo
+      requirementOrigin?: DesignRequirementOrigin
       userMessage: string
       assistantMessage: string
       preserveComposerDraft?: boolean
@@ -1939,7 +1966,7 @@ export class DesignRunManager {
       }
       const committed = this.commit(
         { id, seq: 0, meta, state, workspacePath: options.workspacePath, activeRunId: null, lastSeenSeq: 0 },
-        [{ type: "created" }]
+        [{ type: "created" }], undefined, undefined, undefined, undefined, undefined, undefined, options.requirementOrigin
       )
       this.replayProjections()
       return committed
@@ -2041,9 +2068,37 @@ export class DesignRunManager {
           ? options.designSystemCategory
           : next.meta.designSystemCategory
     }
-    const committed = this.commit(next, [{ type: "imported" }])
+    const committed = this.commit(next, [{ type: "imported" }],
+      undefined, undefined, undefined, undefined, undefined, undefined, options.requirementOrigin)
     this.replayProjections()
     return committed
+  }
+
+  recoverRequirementOrigin(id: string, expectedSeq: number, origin: DesignRequirementOrigin): DesignSessionSnapshot {
+    this.assertNoPendingEdit(id)
+    const next = this.get(id)
+    if (next.seq !== expectedSeq || next.activeRunId || next.state.draftPreview ||
+        (next.state.requirementOrigin?.generationScope === "delta" && next.state.requirementOrigin.baseline))
+      throw new Error("设计来源已变化，请重新确认原始文件")
+    return this.commit(next, [{ type: "edited", fields: ["requirementOrigin"] }],
+      undefined, undefined, undefined, undefined, undefined, undefined, origin)
+  }
+
+  patchSettings({ id, expectedRevision, patch }: DesignSessionSettingsPatch): DesignSessionSnapshot {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch) ||
+      Object.entries(patch).some(([key, value]) => (key === "memoryEnabled"
+        ? typeof value !== "boolean"
+        : key !== "outputStyle" || !isAgentOutputStyle(value)))) {
+      throw new Error("无效的设计会话设置")
+    }
+    const next = this.get(id)
+    if ((next.settingsRevision ?? 0) !== expectedRevision) throw new Error("会话设置已更新，请重试")
+    const current = next.settings ?? DEFAULT_DESIGN_SESSION_SETTINGS
+    const settings = { ...current, ...patch }
+    if (current.memoryEnabled === settings.memoryEnabled && current.outputStyle === settings.outputStyle) return next
+    next.settings = settings
+    next.settingsRevision = expectedRevision + 1
+    return this.commit(next, [{ type: "settings_changed" }])
   }
 
   setWorkspace(
@@ -2072,6 +2127,17 @@ export class DesignRunManager {
     }
   }
 
+  approvalForRun(id: string, runId: string, request: TabState["pendingApproval"]): void {
+    const run = this.active.get(id)
+    const requestId = request?._orchestratorRequestId
+    if (run?.id !== runId || !request || !requestId) return
+    const queue = this.runApprovals.get(runId) ?? new Map()
+    if (queue.has(requestId)) return
+    queue.set(requestId, request)
+    this.runApprovals.set(runId, queue)
+    if (queue.size === 1) this.receive(run, { type: "approval", event: request })
+  }
+
   approval(threadId: string, request: TabState["pendingApproval"]): void {
     for (const run of this.active.values()) {
       const snapshot =
@@ -2089,11 +2155,21 @@ export class DesignRunManager {
 
   approvalRemoved(requestId: string): void {
     for (const run of this.active.values()) {
+      const queue = this.runApprovals.get(run.id)
+      if (queue?.has(requestId)) {
+        const wasFirst = queue.keys().next().value === requestId
+        queue.delete(requestId)
+        if (wasFirst) {
+          const next = queue.values().next().value
+          this.receive(run, next ? { type: "approval", event: next } : { type: "approval_resolved", event: requestId })
+        }
+        return
+      }
       if (
         this.sessions.get(run.request.designSessionId)?.state.pendingApproval
           ?._orchestratorRequestId === requestId
       ) {
-        this.receive(run, { type: "approval_resolved" })
+        this.receive(run, { type: "approval_resolved", event: requestId })
       }
     }
   }
@@ -2115,13 +2191,13 @@ export class DesignRunManager {
     }
   }
 
-  remove(id: string, canvasWorkspace?: string): void {
+  remove(id: string, canvasWorkspace?: string, htmlWorkspace?: string): void {
     const summary = this.summaries.get(id)
     if (!summary) throw new Error("设计会话不存在")
     if (this.active.has(id)) this.stop(id)
     const latestSummary = this.summaries.get(id)
     const seq = (latestSummary?.seq ?? summary.seq) + 1
-    this.store.remove(id, canvasWorkspace)
+    this.store.remove(id, canvasWorkspace, htmlWorkspace)
     this.sessions.delete(id)
     this.summaries.delete(id)
     this.committedInSession.delete(id)
@@ -2142,14 +2218,22 @@ export class DesignRunManager {
     patchJournal?: DesignPatchJournal,
     editReceipt?: DesignEditReceipt,
     keepPinnedId?: string,
-    canvasCommit?: CanvasCommit
+    canvasCommit?: CanvasCommit,
+    trustedOrigin?: DesignRequirementOrigin
   ): DesignSessionSnapshot {
     const current = this.sessions.get(next.id)
     if (current && next.seq < current.seq) {
       for (const key of DESIGN_LIGHT_UI_FIELDS) Object.assign(next.state, { [key]: current.state[key] })
       next.meta.titleOverride = current.meta.titleOverride
+      if ((current.settingsRevision ?? 0) > (next.settingsRevision ?? 0)) {
+        next.settings = current.settings
+        next.settingsRevision = current.settingsRevision
+      }
       next.seq = current.seq
     }
+    const origin = trustedOrigin ?? current?.state.requirementOrigin
+    if (origin) next.state.requirementOrigin = clone(origin)
+    else delete next.state.requirementOrigin
     const previousDraft = current?.state.draftPreview
     next.state.singleVariant =
       !!current?.state.singleVariant ||
@@ -2169,12 +2253,12 @@ export class DesignRunManager {
       : next.state.generationState
     if (
       events.some(
-        (event) => !["created", "edited"].includes(String((event as { type?: string }).type))
+        (event) => !["created", "edited", "settings_changed"].includes(String((event as { type?: string }).type))
       )
     )
       next.meta.lastActivitySeq = next.seq
     next.meta.unread = next.lastSeenSeq < (next.meta.lastActivitySeq ?? 0)
-    this.store.save(next, events, request, completedRun, patchJournal, editReceipt, canvasCommit)
+    this.store.save(next, events, request, completedRun, patchJournal, editReceipt, canvasCommit, trustedOrigin)
     this.committedInSession.add(next.id)
     this.unpersistedErrorSessions.delete(next.id)
     this.updateSummary(next)

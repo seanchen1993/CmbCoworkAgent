@@ -1258,6 +1258,11 @@ class WorkflowRunManager {
         const resumeToolStreamKeys = new Set(
           runStore.state.journal.map((item) => `${item.hash}_c${item.index}`)
         )
+        // Most gateways report tokens only at EOF. Early cancellation would
+        // bypass a hard budget by removing the very message it meters.
+        const subagentDeps = request.tokenBudget == null || !request.subagentDeps.repetitionChannels
+          ? request.subagentDeps
+          : { ...request.subagentDeps, repetitionChannels: undefined }
         const engineResult = await runWorkflowEngine({
           parsed: request.parsed,
           runStore,
@@ -1269,6 +1274,7 @@ class WorkflowRunManager {
           // agents instead of replaying the old model's cached result. (#1)
           defaultModelId: request.subagentDeps.defaultModelId,
           runExclusiveFileWrite: request.runExclusiveFileWrite,
+          meterDiscardedTokens: !!subagentDeps.repetitionChannels,
           subagentRunner: async (subRequest) => {
             // Display-only tool stream (best-effort; never affects the run): keep this
             // agent's latest "values" snapshot, broadcast it live while it's being
@@ -1305,7 +1311,8 @@ class WorkflowRunManager {
             const spawn = (
               worktreeIsolation?: WorkflowWorktreeIsolationBoundary
             ): Promise<WorkflowSubagentResult> =>
-              runWorkflowSubagent(request.subagentDeps, {
+              runWorkflowSubagent(subagentDeps, {
+                onDiscardedTokens: subRequest.onDiscardedTokens,
                 prompt: subRequest.prompt,
                 schema: subRequest.schema,
                 model: subRequest.model,

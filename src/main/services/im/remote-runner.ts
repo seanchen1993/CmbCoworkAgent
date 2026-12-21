@@ -1,3 +1,5 @@
+import { imRemoteGrantStore } from "./remote-grant-store"
+import { executeRemoteDesignTurn, readDesignConversation } from "../design/conversation-execution"
 import { clearTurnCompletionGateState } from "../../agent/turn-completion-integrity"
 import {
   COORDINATOR_NOTIFICATION_RECEIPTS_KEY,
@@ -209,6 +211,7 @@ export interface ImRemoteRunnerDependencies {
   capabilityGuard: ImRemoteCapabilityGuard
   replyClient: ImReplyClient
   executeTurn: (input: ImRemoteTurnExecutionInput) => Promise<string>
+  readDesignSession: typeof readDesignConversation
   getThread: typeof getThread
   getThreadMessages: typeof getThreadMessages
   updateThread: typeof updateThread
@@ -273,6 +276,7 @@ export async function setRemoteThreadLifecycle(
   event: ImEventRecord,
   state: ImRemoteThreadLifecycleState
 ): Promise<void> {
+  if (event.targetSnapshot?.kind === "thread" && event.targetSnapshot.subjectKind === "design") return
   const threadId = event.targetSnapshot?.threadId
   if (!threadId) return
   const thread = getThread(threadId)
@@ -704,6 +708,20 @@ async function executePreparedImStandardTurn(
   const { event, capability, runId, signal, interactionWaitHooks, onDetachedResultAvailable } =
     input
   const { target, metadata, workspacePath } = capability
+  if (target.kind === "thread" && target.subjectKind === "design") {
+    return executeRemoteDesignTurn({
+      id: target.threadId, requestId: `im:${event.eventId}`, message: event.messageText,
+      workspaceRevision: target.workspaceRevision ?? -1, signal,
+      assertAuthorized: () => {
+        const grant = imRemoteGrantStore.assertActiveThreadGrant({
+          grantId: target.grantId, grantVersion: target.grantVersion,
+          route: { principalId: event.principalId, conversationKey: event.conversationKey },
+          threadId: target.threadId, subjectKind: "design"
+        })
+        if (grant.workspaceRevision !== target.workspaceRevision) throw new Error("设计会话授权已失效")
+      }
+    })
+  }
   const escapedSlashCommand = event.messageText.trimStart().startsWith("//")
   const directGoalCommand =
     !escapedSlashCommand && parseGoalSlashCommand(event.messageText).type !== "none"
@@ -810,6 +828,7 @@ export class ImRemoteRunner {
       conversationState: dependencies.conversationState ?? imConversationStateStore,
       capabilityGuard: dependencies.capabilityGuard ?? imRemoteCapabilityGuard,
       replyClient: dependencies.replyClient ?? new ImReplyClient(gateway, eventStore),
+      readDesignSession: dependencies.readDesignSession ?? readDesignConversation,
       executeTurn:
         dependencies.executeTurn ?? ((input) => executePreparedImStandardTurn(input, goalRuns)),
       getThread: dependencies.getThread ?? getThread,
@@ -854,7 +873,8 @@ export class ImRemoteRunner {
     // (a desktop turn in progress) from spending a permit it cannot use. A
     // Thread that goes busy inside the window between the two behaves exactly
     // as it did before.
-    if (getLocalThreadRunLease(target.threadId)) {
+    const isDesign = target.kind === "thread" && target.subjectKind === "design"
+    if (isDesign ? this.dependencies.readDesignSession(target.threadId)?.busy : getLocalThreadRunLease(target.threadId)) {
       return this.defer(event, "deferred_thread_busy", "Thread is busy before permit acquisition")
     }
 
@@ -868,11 +888,11 @@ export class ImRemoteRunner {
     }
     await this.recordPermit(event, permit)
 
-    const claim = claimLocalThreadRunLease({ threadId: target.threadId, owner: "im", runId })
-    if (!claim.acquired) {
+    const claim = isDesign ? null : claimLocalThreadRunLease({ threadId: target.threadId, owner: "im", runId })
+    if (claim && !claim.acquired) {
       return this.defer(event, "deferred_thread_busy", "Thread went busy after permit acquisition")
     }
-    const unregisterInteractionRoute = this.dependencies.interactionRoutes.register({
+    const unregisterInteractionRoute = isDesign ? () => {} : this.dependencies.interactionRoutes.register({
       eventId: event.eventId,
       principalId: event.principalId,
       conversationKey: event.conversationKey,
@@ -1113,7 +1133,7 @@ export class ImRemoteRunner {
       }
       await this.generateFirstMessageTitle(latest, decision)
       const begun = await this.dependencies.eventStore.beginExecution(latest.eventId, runId)
-      await this.dependencies.setThreadLifecycle(begun, "active")
+      if (!isDesign) await this.dependencies.setThreadLifecycle(begun, "active")
       const projectReplyContext = await resolveImProjectModeReplyContext({
         metadata: decision.metadata,
         target
@@ -1246,7 +1266,7 @@ export class ImRemoteRunner {
       clearInterval(renewTimer)
       queueSignal.removeEventListener("abort", abortFromQueue)
       unregisterInteractionRoute()
-      releaseLocalThreadRunLease(target.threadId, "im", runId)
+      if (!isDesign) releaseLocalThreadRunLease(target.threadId, "im", runId)
     }
   }
 
@@ -1342,7 +1362,7 @@ export class ImRemoteRunner {
       decision.target.kind !== "thread" ||
       decision.metadata.remoteThread !== true ||
       decision.metadata.targetKind !== "feature" ||
-      !this.isGeneratedRemoteThreadTitle(decision.thread.title)
+      !decision.thread || !this.isGeneratedRemoteThreadTitle(decision.thread.title)
     ) {
       return
     }
@@ -1397,7 +1417,7 @@ export class ImRemoteRunner {
     const snapshot = event.targetSnapshot
     if (!snapshot) return undefined
     const thread =
-      snapshot.kind === "thread" ? this.dependencies.getThread(snapshot.threadId) : null
+      snapshot.kind === "thread" && !snapshot.subjectKind ? this.dependencies.getThread(snapshot.threadId) : null
     const threadTitle =
       snapshot.kind === "thread" ? thread?.title?.trim() || snapshot.title : undefined
     try {
@@ -1405,14 +1425,19 @@ export class ImRemoteRunner {
       // catch 会把整个 switched 判断丢掉，于是绑定的授权一失效就不再标注——最该标注的
       // 时候反而没有。绑定关系和它可不可用是两件事，这里要判的是身份。
       const bound = this.dependencies.conversationState.getSelectedTarget(event.conversationKey)
-      const switched = Boolean(bound && bound.snapshot.threadId !== snapshot.threadId)
+      const subjectKind = (item: typeof snapshot) => item.kind === "thread" ? item.subjectKind ?? "thread" : "thread"
+      const switched = Boolean(bound && (bound.snapshot.threadId !== snapshot.threadId ||
+        subjectKind(bound.snapshot) !== subjectKind(snapshot)))
+      const isDesign = snapshot.kind === "thread" && snapshot.subjectKind === "design"
       const sessionCode =
-        includeContinuationHint && switched && (snapshot.kind !== "thread" || thread)
+        includeContinuationHint && switched && (snapshot.kind !== "thread" || thread || isDesign)
           ? prepareImSessionLink(this.dependencies.eventStore.sessionLinks, {
               principalId: event.principalId,
               conversationKey: event.conversationKey,
               threadId: snapshot.threadId,
               kind: snapshot.kind,
+              subjectKind: isDesign ? "design" : undefined,
+              grantVersion: isDesign ? snapshot.grantVersion : undefined,
               label:
                 threadTitle ||
                 (snapshot.kind === "inbox"
@@ -1422,7 +1447,7 @@ export class ImRemoteRunner {
             })
           : undefined
       const continuationHint =
-        includeContinuationHint && (snapshot.kind !== "thread" || thread)
+        includeContinuationHint && (snapshot.kind !== "thread" || thread || isDesign)
           ? buildImReplyContinuationHint({
               switched,
               kind: snapshot.kind,

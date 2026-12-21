@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils"
 
 interface MemorySessionSwitcherProps {
   threadId?: string
+  session?: { enabled: boolean; update: (enabled: boolean) => Promise<unknown> }
   onOpenSettings?: () => void
 }
 
@@ -23,8 +24,8 @@ function isSessionMemoryEnabled(metadata: unknown): boolean {
   )
 }
 
-function MemorySessionSwitcherImpl({ threadId, onOpenSettings }: MemorySessionSwitcherProps): JSX.Element {
-  const currentThreadId = useAppStore((state) => threadId ?? state.currentThreadId)
+function MemorySessionSwitcherImpl({ threadId, session, onOpenSettings }: MemorySessionSwitcherProps): JSX.Element {
+  const currentThreadId = useAppStore((state) => session ? undefined : threadId ?? state.currentThreadId)
   const threads = useAppStore((state) => state.threads)
   const patchThreadMetadata = useAppStore((state) => state.patchThreadMetadata)
   const [open, setOpen] = useState(false)
@@ -38,7 +39,7 @@ function MemorySessionSwitcherImpl({ threadId, onOpenSettings }: MemorySessionSw
     () => threads.find((thread) => thread.thread_id === currentThreadId) ?? null,
     [currentThreadId, threads]
   )
-  const sessionEnabled = isSessionMemoryEnabled(currentThread?.metadata)
+  const sessionEnabled = session?.enabled ?? isSessionMemoryEnabled(currentThread?.metadata)
   const projectModeMemoryBlocked =
     isHarnessProjectModeThread(currentThread) && !projectModeMemoryEnabled
   const effectiveEnabled = sessionEnabled && globalEnabled && !projectModeMemoryBlocked
@@ -102,7 +103,7 @@ function MemorySessionSwitcherImpl({ threadId, onOpenSettings }: MemorySessionSw
 
   const setSessionMemoryEnabled = useCallback(
     async (enabled: boolean) => {
-      if (!currentThreadId) {
+      if (!currentThreadId && !session) {
         toast.info("请先选择一个会话")
         return
       }
@@ -115,7 +116,8 @@ function MemorySessionSwitcherImpl({ threadId, onOpenSettings }: MemorySessionSw
           if (mountedRef.current) setGlobalEnabled(true)
         }
 
-        await patchThreadMetadata(currentThreadId, { set: { memoryEnabled: enabled } })
+        if (session) await session.update(enabled)
+        else if (currentThreadId) await patchThreadMetadata(currentThreadId, { set: { memoryEnabled: enabled } })
         if (!mountedRef.current) return
         setOpen(false)
         toast.success(enabled ? "当前会话记忆已开启，将在下一次对话中生效" : "当前会话记忆已关闭")
@@ -130,7 +132,8 @@ function MemorySessionSwitcherImpl({ threadId, onOpenSettings }: MemorySessionSw
       currentThreadId,
       globalEnabled,
       pending,
-      patchThreadMetadata
+      patchThreadMetadata,
+      session
     ]
   )
 

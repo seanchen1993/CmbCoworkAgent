@@ -13,6 +13,9 @@ export interface GitPanelSnapshot {
 }
 
 export interface GitPanelOperationOptions extends GitPanelSnapshot {
+  designReviewId?: string
+  designPush?: boolean
+  designAutoApproved?: boolean
   worktreePath?: string
   panelRepository?: boolean
   knowledgeBaseId?: string

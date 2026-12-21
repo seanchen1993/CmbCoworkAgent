@@ -27,9 +27,11 @@ export const PropertiesPanel = defineComponent({
     adapter: {
       type: Object as PropType<ReturnType<typeof createOpenPencilAdapter>>,
       required: true
-    }
+    },
+    collapsed: Boolean
   },
-  setup({ adapter }) {
+  setup(props) {
+    const { adapter } = props
     const { editor, ui } = adapter
     return () => {
       void ui.version
@@ -40,7 +42,12 @@ export const PropertiesPanel = defineComponent({
           : []
       })
       const aside = (children: VNodeArrayChildren) =>
-        h("aside", { class: "editor-sidebar editor-properties", "aria-label": "图层属性" }, children)
+        h("aside", {
+          id: "canvas-properties-panel",
+          class: "editor-sidebar editor-properties",
+          "aria-label": "图层属性",
+          hidden: props.collapsed
+        }, children)
       const [node] = nodes
       if (!node) {
         const page = editor.graph.getNode(editor.state.currentPageId)

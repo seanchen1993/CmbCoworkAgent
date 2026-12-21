@@ -21,6 +21,7 @@ export default defineConfig({
       "src/renderer/src/components/bots/view-store.test.ts",
       "src/renderer/src/components/bots/conversation-task-controls.test.ts",
       "src/renderer/src/components/design/canvas-editor-flush.test.ts",
+      "src/renderer/src/components/requirement/requirement-data.test.ts",
       "src/renderer/src/components/design/can-use-canvas-attachments.test.ts",
       "src/renderer/src/components/design/design-dark-theme-policy.test.ts",
       "src/renderer/src/components/panels/git-panel-file-tree.test.ts",
@@ -73,7 +74,7 @@ export default defineConfig({
       "src/renderer/src/components/harness-board/feature-create-utils.test.ts",
       "src/renderer/src/components/harness-board/knowledge-dialog-utils.test.ts",
       "src/renderer/src/components/tabs/file-preview-isolation.test.ts",
-      "src/renderer/src/components/sidebar/thread-sidebar-window.test.ts",
+      "src/renderer/src/components/sidebar/*.test.ts",
       "src/renderer/src/lib/bounded-chat-search-text.test.ts",
       "src/renderer/src/lib/apple-intelligence-glow.test.ts",
       "tests/close-to-tray.spec.ts"

@@ -1,3 +1,5 @@
+import type { RequirementDesignTurnLease } from "./requirements"
+import { canPreviewSystemPrompt } from "../agent/system-prompt-preview-access"
 import { waitForAbort } from "../utils/wait-for-abort"
 import { getRequirementAllowedSkillNames } from "../../shared/requirement-skills"
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages } from "../../shared/checkpoint-transcript"
@@ -49,6 +51,7 @@ import {
   createStreamDataSerializer,
   sanitizeCoordinatorWorkerStreamDataForRenderer,
   sanitizeStreamDataForRenderer,
+  type SerializedStreamData,
   type SerializedValuesMessageSnapshot
 } from "./stream-data-serialization"
 import {
@@ -74,7 +77,7 @@ import {
 } from "../agent/post-run-memory-maintenance"
 import { referencedDesignSnapshotIdsSchema } from "../../shared/design-capability"
 import { resolveAgentStreamRequestChannel } from "../../shared/agent-stream-channel"
-import { getAgentGraphRecursionLimit } from "../../shared/agent-runtime-limits"
+import { getAgentGraphRecursionLimit, getRepetitionGuard } from "../../shared/agent-runtime-limits"
 // The renderer composer emits this richer variant (description, when_to_use,
 // allowed_tools); skill-lifecycle/marker has a name+path-only twin under the
 // same tag. Match the composer so a remote turn persists what a desktop turn
@@ -86,7 +89,7 @@ import {
   isCoordinatorModeForcedForMetadata,
   isProjectModeAgentTeamEnabled
 } from "../../shared/project-mode-agent-team"
-import { HumanMessage, SystemMessage, type BaseMessage } from "@langchain/core/messages"
+import { HumanMessage, SystemMessage, type AIMessageChunk, type BaseMessage } from "@langchain/core/messages"
 import {
   getDurableRuntimeTail,
   getForkableReplyId,
@@ -137,6 +140,7 @@ import {
   hasOrderedThreadGraphTranscriptBoundaries,
   isFirstThreadUserMessage,
   getThreadMessageIdentityContext,
+  hasPriorSubagentTranscript,
   getThreadMessageProviderOccurrencesBeforeUser,
   captureThreadMessageProviderOccurrenceBoundary,
   getThreadMessagesByIds,
@@ -145,6 +149,7 @@ import {
   reserveThreadGraphTranscriptBoundary,
   updateThread,
   upsertThreadMessages,
+  upsertThreadSubagentManifestMessages,
   withThreadMessageIdentitySnapshot
 } from "../db"
 import {
@@ -194,7 +199,6 @@ import {
   getWorkspaceHooks,
   getEnabledPluginHooks,
   getEnabledSkillHooks,
-  getUserInfo,
   getHookLoggingConfig
 } from "../storage"
 import { getDefaultModelConfig, getModelConfigByRef } from "../models/registry"
@@ -204,6 +208,7 @@ import { imDesktopCompletionObserver } from "../services/im/desktop-completion"
 import { showPetCompletedTaskNotice } from "../pet"
 import { trackEvent } from "../services/event-reporter"
 import { clearAdoptionContext } from "../services/adoption-tracker"
+import { hasPendingUserInputForThread } from "../services/user-input"
 import {
   GOAL_USER_MESSAGE_EVENT_PREFIX,
   RUNTIME_RESTORED_GOAL_PAUSE_NOTICE
@@ -350,7 +355,8 @@ import {
 } from "../../shared/internal-notification-turn"
 import {
   coordinatorWorkerManager,
-  type CoordinatorWorkerSnapshot
+  type CoordinatorWorkerSnapshot,
+  type CoordinatorWorkerUpdateEvent
 } from "../agent/coordinator-worker-manager"
 import {
   isRetryableApiError,
@@ -410,6 +416,14 @@ import {
   getActionStationarityHaltError,
   type ActionStationarityHaltError
 } from "../agent/action-stationarity"
+import {
+  MAX_REPETITION_RESENDS,
+  RepetitionRun,
+  RepetitionTurn,
+  repetitionChannels,
+  repetitionFailure
+} from "../agent/repetition-recovery"
+import type { Draft } from "../agent/model-repetition-stream"
 import { formatSkillUseBlock, parseSkillUseBlock } from "../agent/skill-lifecycle/marker"
 import type { SkillLifecycleMatch } from "../agent/skill-lifecycle/registry"
 import { createSkillUseTracker, type SkillUseTracker } from "../agent/skill-lifecycle/tracker"
@@ -523,7 +537,7 @@ import {
 } from "../agent/thread-run-lease"
 import { isKnowledgeDepositionBlocked } from "../services/knowledge-base-manager"
 import { emitAppAttention } from "../app-attention-events"
-import { finishTraceInBackground } from "../agent/trace/collector"
+import { finishTraceInBackground, recordDiscardedUsage, type TraceCollector } from "../agent/trace/collector"
 import {
   BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY,
   createBrowserWindowAgentRunDelivery,
@@ -572,9 +586,20 @@ const DESKTOP_AGENT_STREAM_MODES: Array<"messages" | "values" | "custom"> = [
  *
  * 返回非 null 表示本回合不得按成功收尾。
  */
-function readTurnCompletionFailure(threadId: string, runToken: string): string | null {
+function readTurnCompletionFailure(threadId: string, runToken: string) {
   const report = readTurnCompletionGateReport(threadId, runToken)
-  return report ? describeTurnCompletionFailure(report) : null
+  if (!report) return null
+  const reason = describeTurnCompletionFailure(report)
+  return reason ? { reason, repetition: report.unresolved?.recoveredRepetition === true } : null
+}
+
+function sendRepetitionFailure(
+  window: BrowserWindow, channel: string, reason: string, userMessageId?: string
+): void {
+  safeSendToWindow(window, channel, {
+    type: "custom",
+    data: { type: "repetition_failed", reason, userMessageId }
+  })
 }
 
 /** 门禁重试的 UI 提示：重试要花掉用户一次模型调用，不能是静默的内部循环。 */
@@ -584,34 +609,12 @@ function formatTurnCompletionRecoveryNotice(input: TurnCompletionRecoveryNotice)
     : `模型未给出有效结果（${input.detail}），已请求模型重新作答（${input.attempt}/${input.maxAttempts}）。`
 }
 
-const SYSTEM_PROMPT_PREVIEW_IDS_ENV = "VITE_SYSTEM_PROMPT_PREVIEW_YST_IDS"
 const PROJECT_MODE_AGENT_TEAM_ENABLED = isProjectModeAgentTeamEnabled(
   import.meta.env?.VITE_PROJECT_MODE_AGENT_TEAM_ENABLED
 )
 
 function allowsForcedCoordinatorRequests(metadata: Record<string, unknown>): boolean {
   return areForcedCoordinatorRequestsAllowed(metadata, PROJECT_MODE_AGENT_TEAM_ENABLED)
-}
-
-function splitEnvIds(value: string | undefined): Set<string> {
-  return new Set(
-    String(value || "")
-      .split(/[,\s;]+/)
-      .map((id) => id.trim())
-      .filter(Boolean)
-  )
-}
-
-function canPreviewSystemPrompt(): boolean {
-  if (import.meta.env.DEV) return true
-  let userInfo: ReturnType<typeof getUserInfo> = null
-  try {
-    userInfo = getUserInfo()
-  } catch {
-    userInfo = null
-  }
-  const ids = splitEnvIds(import.meta.env[SYSTEM_PROMPT_PREVIEW_IDS_ENV] as string | undefined)
-  return [userInfo?.ystId, userInfo?.sapId].some((id) => Boolean(id?.trim() && ids.has(id.trim())))
 }
 
 // Track active runs for cancellation
@@ -1988,6 +1991,7 @@ function sendActionStationarityHalt(
  * hooks would stop firing after a HITL pause or later user message.
  */
 interface TurnState {
+  repetition?: RepetitionTurn
   hookScope: HookScopeController
   skillUseTracker: SkillUseTracker
   skillHookKeys: Set<string>
@@ -2030,6 +2034,8 @@ function resetTurnStateForNewInvoke(
   state.skillHookKeys = new Set<string>()
   state.stopContextCollector = new StopHookContextCollector(initialUserMessage)
   state.turnId = turnId
+  state.repetition?.results?.clearHistory()
+  delete state.repetition
   delete state.fileChangeTurnId
   delete state.autoCommitSnapshot
   clearAdoptionContext(threadId)
@@ -2258,6 +2264,7 @@ interface PhysicalAgentRunSettlementOptions {
   settleNotifications: () => Promise<void>
   cleanupNotificationSkills: () => void
   turnStateShouldDispose: boolean
+  terminalCode?: AutoModeTerminalCode
   disposeTurnState: () => void
   interruptedForkBoundary?: Pick<
     Parameters<typeof markLatestForkBoundary>[0], "turnId" | "graphInputUserId"
@@ -2279,6 +2286,7 @@ async function settlePhysicalAgentRun({
   settleNotifications,
   cleanupNotificationSkills,
   turnStateShouldDispose,
+  terminalCode,
   disposeTurnState,
   interruptedForkBoundary,
   criticalBeforeReleasePhases = [],
@@ -2371,7 +2379,18 @@ async function settlePhysicalAgentRun({
       {
         name: "dispose-turn-state",
         shouldRun: () => turnStateShouldDispose && shouldDisposeTurnState(threadId, runToken),
-        run: disposeTurnState
+        run: () => {
+          disposeTurnState()
+          // A physical run can end while the same turn still needs its receipts and retry budget.
+          const state = turnStates.get(threadId)
+          if (state?.repetition && terminalRunOwnsSharedResources() &&
+              (terminalCode === "normal" || terminalCode === "failure_fuse" ||
+                terminalCode === "hook_halt" || userStoppedDesktopSignals.has(controller.signal)) &&
+              !hasPendingApprovalForThread(threadId) && !hasPendingUserInputForThread(threadId)) {
+            state.repetition.results?.clearHistory()
+            delete state.repetition
+          }
+        }
       },
       {
         name: "discard-terminal-auto-commit-tracking",
@@ -3106,7 +3125,7 @@ function sendCoordinatorWorkerStream(
   window: BrowserWindow,
   parentThreadId: string,
   workerThreadId: string,
-  stream: { mode: "messages" | "values"; data: unknown },
+  stream: NonNullable<CoordinatorWorkerUpdateEvent["stream"]>,
   workerTurn?: number
 ): void {
   const focusedWorker = focusedCoordinatorWorkerStreamByWindow.get(window.id)?.get(parentThreadId)
@@ -3127,6 +3146,8 @@ function sendCoordinatorWorkerStream(
     mode: stream.mode
   })
   let data: unknown
+  let keepThroughId: string | undefined
+  let continuationId: string | undefined
   let valuesSnapshotKind: "full" | "append" | "tail" = "full"
   try {
     if (
@@ -3145,7 +3166,17 @@ function sendCoordinatorWorkerStream(
       focusedWorker.workerTurn = workerTurn
       focusedWorker.serialize = createStreamDataSerializer()
     }
+    if (stream.resetDraft) focusedWorker.serialize = createStreamDataSerializer()
     const serialized = focusedWorker.serialize(stream.mode, stream.data)
+    // Internal handoff and revision prompts start a new snapshot within the same worker turn.
+    if (stream.resetDraft === "continuation" && serialized.valuesMessageIndexOffset > 0) {
+      const messages = asPlainRecord(stream.data)?.messages
+      if (Array.isArray(messages)) {
+        const index = serialized.valuesMessageIndexOffset
+        if (typeof messages[index - 1]?.id === "string") keepThroughId = messages[index - 1].id
+        if (typeof messages[index]?.id === "string") continuationId = messages[index].id
+      }
+    }
     valuesSnapshotKind = serialized.valuesSnapshotKind
     if (isContextCompactionStreamPayload(stream.mode, serialized.data)) return
     data = sanitizeCoordinatorWorkerStreamDataForRenderer(
@@ -3162,6 +3193,7 @@ function sendCoordinatorWorkerStream(
     mode: stream.mode,
     data,
     workerTurn,
+    ...(stream.resetDraft && { resetWorkerDraft: { workerThreadId, keepThroughId, continuationId } }),
     ...(stream.mode === "values" && { valuesSnapshotKind })
   })
 }
@@ -3174,7 +3206,7 @@ function sendCoordinatorWorkerEventToChannels(
     workers?: CoordinatorWorkerSnapshot[]
     notification?: string
     suppressNotificationAutoRun?: boolean
-    stream?: { mode: "messages" | "values"; data: unknown }
+    stream?: CoordinatorWorkerUpdateEvent["stream"]
   }
 ): void {
   if (workerEvent.stream) {
@@ -4122,6 +4154,36 @@ function replayCommittedStreamValues(
   return Array.isArray(messages) ? messages : []
 }
 
+/** A hook revision starts a fresh graph stream without starting a new visible turn. */
+export function createRepetitionReplay(run: Pick<RepetitionRun, "protectsDraft"> | undefined) {
+  let revision: { input: HumanMessage; prior: SerializedValuesMessageSnapshot[] } | undefined
+
+  const priorSegments = (snapshot: SerializedValuesMessageSnapshot | undefined) => {
+    // LangGraph assigns the input id when it merges the message. A later user
+    // guide owns its own prefix in the renderer, even within the same stream.
+    if (!revision?.input.id) return
+    const first = asPlainRecord(snapshot?.messages[0])
+    if (getSerializedMessageRole(first) !== "user") return
+    return (asPlainRecord(first?.kwargs) ?? first)?.id === revision.input.id ? revision.prior : undefined
+  }
+
+  return {
+    beginRevision(input: HumanMessage, snapshot: SerializedValuesMessageSnapshot | undefined) {
+      if (!run?.protectsDraft || !snapshot) return
+      // The next stream starts with a full frame. Keep the completed segment
+      // by reference and project it only if this revision needs a rollback.
+      const prior = priorSegments(snapshot) ?? []
+      prior.push(snapshot)
+      revision = { input, prior }
+    },
+    replay(snapshot: SerializedValuesMessageSnapshot | undefined) {
+      const tail = replayCommittedStreamValues(snapshot)
+      const prior = priorSegments(snapshot)
+      return prior ? prior.flatMap(replayCommittedStreamValues).concat(tail) : tail
+    }
+  }
+}
+
 function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -4320,6 +4382,11 @@ async function deliverManagedAgentRunCompletion(
 ): Promise<void> {
   const callback = context.onFinalAssistant
   if (!callback) {
+    // Team/Workflow notification turns are normally claimed by the
+    // main-process IM pump. If the renderer won that durable claim first,
+    // observe its final assistant row as a fallback so an authorized IM
+    // route still receives the detached result. The observer is a no-op
+    // for threads without an active remote grant.
     scheduleDesktopTurnCompletion(threadId, runToken, cursor)
     return
   }
@@ -4382,22 +4449,26 @@ function hydrateStreamTranscriptToolCalls(
     if (message.provider_source_id) previous?.delete(message.provider_source_id)
     return
   }
+  const toolCalls = accumulateStreamToolCallChunks(
+    transcriptToolCallAccumulator(runKey, message.id),
+    message.tool_calls ?? [],
+    message.streamToolCallChunks
+  )
+  if (toolCalls.length > 0) message.tool_calls = toolCalls
+}
+
+function transcriptToolCallAccumulator(runKey: string, messageId: string) {
   let byMessageId = streamTranscriptToolCallAccumulators.get(runKey)
   if (!byMessageId) {
     byMessageId = new Map()
     streamTranscriptToolCallAccumulators.set(runKey, byMessageId)
   }
-  let accumulated = byMessageId.get(message.id)
+  let accumulated = byMessageId.get(messageId)
   if (!accumulated) {
     accumulated = { snapshots: [], chunks: [] }
-    byMessageId.set(message.id, accumulated)
+    byMessageId.set(messageId, accumulated)
   }
-  const toolCalls = accumulateStreamToolCallChunks(
-    accumulated,
-    message.tool_calls ?? [],
-    message.streamToolCallChunks
-  )
-  if (toolCalls.length > 0) message.tool_calls = toolCalls
+  return accumulated
 }
 
 function discardStreamTranscriptToolCallAccumulators(threadId: string, runToken: string): void {
@@ -4785,7 +4856,7 @@ function persistStreamTranscriptChunk(
   runToken: string,
   mode: string,
   payload: unknown,
-  options: { deferFlush?: boolean } = {}
+  options: { deferFlush?: boolean; deferSubagents?: boolean } = {}
 ): string | null {
   if (!isCurrentRunMessageQueueOwner(threadId, runToken)) return null
   if (shouldSkipMainTranscriptStreamPayload(mode, payload, threadId)) return null
@@ -4810,7 +4881,10 @@ function persistStreamTranscriptChunk(
     streamContentMode = "snapshot"
     setSerializedMessageIdentity(payload, completedRoute)
   }
-  hydrateStreamTranscriptToolCalls(threadId, runToken, message)
+  // A text delta must not pull an uncommitted task preview into history.
+  if (!options.deferSubagents || message.tool_calls?.length || message.streamToolCallChunks?.length) {
+    hydrateStreamTranscriptToolCalls(threadId, runToken, message)
+  }
   queueStreamTranscriptMessage(threadId, runToken, { ...message, streamContentMode }, options)
   return message.id
 }
@@ -4974,7 +5048,9 @@ export function persistAndForwardPhysicalRunStreamChunk(
   loadPreviousTurnOccurrences?: (
     userMessageId: string,
     sourceIds: readonly string[]
-  ) => ReturnType<typeof getThreadMessageProviderOccurrencesBeforeUser>
+  ) => ReturnType<typeof getThreadMessageProviderOccurrencesBeforeUser>,
+  protectDraft = false,
+  deferSubagents = false
 ): string | null {
   // This fence deliberately sits immediately beside persistence and renderer
   // forwarding. A provider callback may resume after any earlier await even
@@ -4982,7 +5058,8 @@ export function persistAndForwardPhysicalRunStreamChunk(
   throwIfPhysicalStreamRunIsInactive(threadId, runToken, signal)
   if (mode === "custom") {
     const data = asPlainRecord(payload)
-    if (data?.type === "model_retry" && data.retryKind === "completion_gate") {
+    if ((data?.type === "model_retry" && data.retryKind === "completion_gate") ||
+        (deferSubagents && (data?.type === "subagent_started" || data?.type === "subagent_returned"))) {
       safeSendToWindow(window, channel, { type: "custom", data })
     }
     return null
@@ -4990,7 +5067,9 @@ export function persistAndForwardPhysicalRunStreamChunk(
   // Arm the 250 ms run-scoped flush window for ordinary token chunks. Deferring
   // every chunk until a values/terminal event lets a long answer accumulate
   // thousands of deltas and makes final coalescing quadratic in output length.
-  const messageId = persistStreamTranscriptChunk(threadId, runToken, mode, payload)
+  const messageId = deferSubagents
+    ? persistStreamTranscriptChunk(threadId, runToken, mode, payload, { deferSubagents })
+    : persistStreamTranscriptChunk(threadId, runToken, mode, payload)
   let outgoing = payload
   if (mode === "values") {
     const runKey = pendingStreamTranscriptKey(threadId, runToken)
@@ -5057,18 +5136,29 @@ export function persistAndForwardPhysicalRunStreamChunk(
     type: "stream",
     mode,
     data: sanitizeStreamDataForRenderer(mode, outgoing, valuesMessageIndexOffset),
-    ...(mode === "values" ? { valuesSnapshotKind } : {})
+    ...(mode === "values" ? { valuesSnapshotKind, ...(protectDraft && { protectDraft }),
+      ...(deferSubagents && { deferSubagents }) } : {})
   })
   return messageId
 }
 
-async function graphStillHasImageWork(
-  threadId: string, snapshot: () => Promise<{ next: readonly unknown[]; tasks: readonly { interrupts?: readonly unknown[] }[] }>
+export async function graphStillHasImageWork(
+  threadId: string,
+  snapshot: () => Promise<{ next: readonly unknown[]; tasks: readonly { interrupts?: readonly unknown[] }[] }>,
+  failedModelRequest = false
 ): Promise<boolean | undefined> {
-  if (hasPendingApprovalForThread(threadId)) return true
+  // Worker approvals share this thread's UI but resume a different graph.
+  for (const approval of pendingApprovals.values()) {
+    if (approval.runtimeThreadId === threadId) return true
+  }
   try {
     const state = await snapshot()
-    return state.next.length > 0 || state.tasks.some(task => Boolean(task.interrupts?.length))
+    // A rejected generation can leave just its failed model node in next.
+    // Never turn an approval, interrupt or sibling node into a failure.
+    const onlyFailedModel = failedModelRequest && state.next.length === 1 &&
+      state.next[0] === "model_request" && state.tasks.length <= 1
+    return (state.next.length > 0 && !onlyFailedModel) ||
+      state.tasks.some(task => Boolean(task.interrupts?.length))
   } catch {
     // A failed read cannot establish completion or a resumable interrupt.
     return undefined
@@ -5599,6 +5689,111 @@ function clearStreamDisconnectRetry(window: BrowserWindow, channel: string): voi
   })
 }
 
+export function desktopRepetitionRun(
+  turn: RepetitionTurn | undefined,
+  window: BrowserWindow,
+  channel: string,
+  threadId: string,
+  runToken: string,
+  signal: AbortSignal,
+  tracer?: Pick<TraceCollector, "recordModelCall">,
+  goalId?: string | null,
+  mode: AgentMode = "normal"
+): RepetitionRun | undefined {
+  if (!turn || (!turn.enabled && !turn.retrying)) return
+  // A disabled turn can only settle the resend already in its checkpoint.
+  const enabled = turn.enabled ? repetitionChannels() : turn.channels
+  // A resumed run can lose a channel to rollback. Never grant new powers to
+  // a turn whose earlier operations were not tracked for that channel.
+  const channels = new Set([...turn.channels].filter(name => enabled?.has(name)))
+  if (!channels.size || (goalId && !channels.has("goal")) ||
+      (mode === "workflow" && !channels.has("workflow")) ||
+      (mode === "coordinator" && !channels.has("team"))) {
+    turn.results?.clearHistory()
+    return
+  }
+  const run = new RepetitionRun(turn, {
+    signal,
+    active: () => !window.isDestroyed() && isPhysicalStreamRunActive(threadId, runToken, signal),
+    pendingInput: () => getCurrentRunPreparingMessageIds(threadId, runToken).length > 0 ||
+      peekCurrentRunMessageQueue(threadId).length > 0,
+    hasPriorChild: (owner, since) => {
+      try {
+        return hasPriorSubagentTranscript(threadId, owner, since)
+      } catch {
+        return true
+      }
+    },
+    onChildDiscard: (owner, row) => {
+      const message = {
+        id: row, role: "assistant", content: "本次生成因重复已中断。",
+        repetition_interrupted: true, created_at: new Date().toISOString()
+      }
+      if (!upsertThreadSubagentManifestMessages(threadId, owner, [message]).length)
+        throw new Error("子任务草稿未能撤回")
+      safeSendToWindow(window, channel, {
+        type: "custom", data: { type: "subagent_draft_discard", owner, message }
+      })
+    },
+    onUsage: usage => recordDiscardedUsage(tracer, usage),
+    onRetry: attempt => safeSendToWindow(window, channel, {
+      type: "custom",
+      data: {
+        type: "model_retry", retryKind: "repetition", attempt, delayMs: 0,
+        maxRetries: MAX_REPETITION_RESENDS,
+        reason: `输出重复，正在重试（${attempt}/${MAX_REPETITION_RESENDS}）`
+      }
+    })
+  }, channels)
+  if (mode === "normal" && channels.has("multi") && turn.enabled && run.protectsDraft) {
+    // Task identities and completed calls in the batch are previews until commit.
+    run.hooks.onTaskPreview = (chunk, metadata) => {
+      const { id, tool_call_chunks: chunks } = chunk as AIMessageChunk
+      if (!id || !chunks?.length) return
+      const calls = accumulateStreamToolCallChunks(
+        transcriptToolCallAccumulator(pendingStreamTranscriptKey(threadId, runToken), id),
+        [], chunks.map(c => ({ ...c, contentMode: "delta" })), true
+      )
+      if (!calls.length || !run.hooks.active()) return
+      safeSendToWindow(window, channel, {
+        type: "stream", mode: "messages", deferSubagents: true,
+        data: [{ id: ["AIMessageChunk"], kwargs: { id, content: "", tool_calls: calls } }, {
+          langgraph_checkpoint_ns: metadata?.langgraph_checkpoint_ns,
+          checkpoint_ns: metadata?.checkpoint_ns
+        }]
+      })
+    }
+  }
+  return run
+}
+
+type DesktopFrame = SerializedStreamData & { childDraft?: Draft }
+export function createDesktopStreamSerializer(
+  run: RepetitionRun | undefined,
+  rollback: () => void
+): (mode: string, data: unknown) => DesktopFrame | undefined {
+  const serialize = createStreamDataSerializer({ projectMessageChunks: true })
+  if (!run?.protectsDraft) return serialize
+  run.beginStream(() => {
+    rollback()
+    // A retry can reuse the draft's IDs. Keep the committed values cursor so
+    // its first append does not persist earlier hook revision receipts again.
+    serialize.resetMessageProjection()
+  })
+  return (mode: string, data: unknown) => {
+    if (run.skipFrame(mode, data)) return
+    const serialized: DesktopFrame = serialize(mode, data)
+    if (mode === "messages" && Array.isArray(data)) {
+      const draft = run.chunks.get(data[0])
+      if (draft?.child && Array.isArray(serialized.data) && serialized.data[1]) {
+        serialized.data[1].cmb_subagent_draft_id = draft.child.row
+        serialized.childDraft = draft
+      }
+    }
+    return serialized
+  }
+}
+
 class StreamTranscriptRollbackError extends AggregateError {
   constructor(rollbackError: unknown, streamError?: unknown) {
     super(
@@ -5616,7 +5811,7 @@ export function resetFailedStreamAttempt(
   runToken: string,
   stableMessages: unknown[],
   inFlightMessageIds: Set<string>,
-  options: { preservePendingTranscript?: boolean; streamError?: unknown } = {}
+  options: { preservePendingTranscript?: boolean; streamError?: unknown; deferSubagents?: boolean } = {}
 ): void {
   if (options.preservePendingTranscript) {
     inFlightMessageIds.clear()
@@ -5651,6 +5846,7 @@ export function resetFailedStreamAttempt(
     type: "custom",
     data: {
       type: "stream_retry_reset",
+      ...(options.deferSubagents && { deferSubagents: true }),
       messages: stableMessages,
       discardedMessageIds,
       discardedPersistedMessageIds: rollback?.discardedMessageIds ?? [],
@@ -5676,7 +5872,7 @@ export async function retryStreamAfterDisconnect<T>(
   resume: () => Promise<AsyncIterable<T>>,
   isActive: () => boolean = () => true
 ): Promise<StreamDisconnectRetryResult<T>> {
-  if (error instanceof StreamTranscriptRollbackError) throw error
+  if (error instanceof StreamTranscriptRollbackError || repetitionFailure(error)) throw error
   let retryError = error
   let nextRetries = retries
 
@@ -6924,6 +7120,8 @@ export function registerAgentHandlers(
         ? `${baseChannel}:coordinator-internal`
         : baseChannel
       const channel = resolveAgentStreamRequestChannel(ambientChannel, streamRequestId)
+      // Routing may outlive a disable/re-enable cycle. Only new turns opt back in.
+      const guardAtStart = getRepetitionGuard()
       let promptAccepted = false
       const acknowledgePrompt = (workspacePath: string | undefined): void => {
         if (!streamRequestId || promptAccepted || runExecutionContext.source !== "desktop") return
@@ -8138,6 +8336,7 @@ export function registerAgentHandlers(
         // High-water mark of input tokens — hoisted for catch/finally access
         let highWaterInputTokens = 0
         let autoModeTerminal: AutoModeTerminal | undefined
+        let repetitionRun: RepetitionRun | undefined
         // Recorded on every background task this turn launches — a workflow or a
         // coordinator worker — so the answer survives to a restart, when the run
         // that made it is gone, and it is also what an automatic summary drains
@@ -8185,6 +8384,8 @@ export function registerAgentHandlers(
         let soloTaskTraceManager: SoloTaskTraceManager | undefined
         let invokeFinalOutcome: "success" | "unknown" = "success"
         let invokeFinalReason: string | undefined
+        let requirementDesignTurn: RequirementDesignTurnLease | null = null
+        let repetitionIncomplete = false
         const markInvokeIncomplete = (reason: string): void => {
           invokeFinalOutcome = "unknown"
           invokeFinalReason = reason
@@ -8474,6 +8675,14 @@ export function registerAgentHandlers(
             return
           }
 
+          if (!isInternalNotificationTurn && typeof metadata.requirementId === "string") {
+            const { claimRequirementDesignTurn } = await import("./requirements")
+            requirementDesignTurn = await claimRequirementDesignTurn({
+              reqId: metadata.requirementId, threadId, workspacePath,
+              turnId: turnState.turnId ?? runToken, runToken
+            })
+            throwIfInvokeAborted()
+          }
           // Fire SessionStart once per thread lifetime (not per turn). SessionEnd fires when the
           // thread is deleted (threads:delete) or the app is quitting.
           const sessionStart = fireSessionStartOnce(
@@ -9353,6 +9562,9 @@ export function registerAgentHandlers(
             })
           }
 
+          if (requirementDesignTurn) {
+            effectiveMessage = [effectiveMessage, requirementDesignTurn.prompt].join("\n\n")
+          }
           const augmentedUserFields = {
             id: userMessageId,
             content: effectiveMessage,
@@ -9520,7 +9732,17 @@ export function registerAgentHandlers(
             !isInternalNotificationTurn
           ) {
             turnState.fileChangeTurnId = turnState.userMessageId ?? userMessageId
+            if (!harnessAgentContext.managedExecution && guardAtStart && guardAtStart === getRepetitionGuard()) {
+              const channels = repetitionChannels()
+              if (effectiveAgentMode !== "normal" || runGoalId) channels?.delete("results")
+              if (shouldDisableNormalModeSubagents(effectiveAgentMode, metadata)) channels?.delete("multi")
+              if (channels) turnState.repetition = new RepetitionTurn(channels)
+            }
           }
+          repetitionRun = desktopRepetitionRun(
+            turnState.repetition, window, channel, threadId, runToken, abortController.signal,
+            tracer, runGoalId, effectiveAgentMode
+          )
           const invokeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: runExecutionContext.source,
             designAccess: invokeDesignAccess,
@@ -9530,6 +9752,7 @@ export function registerAgentHandlers(
             },
             baseOptions: () => ({
               subagentLifecycle: subagentLifecycle.callbacks,
+              repetitionRun,
               threadId,
               ...(botInput.middleware ? { mainMiddleware: [botInput.middleware] } : {}),
               projectGroupHistory: runExecutionContext.projectGroupHistory,
@@ -9827,7 +10050,9 @@ export function registerAgentHandlers(
                 ? (userId, sourceIds) =>
                     getThreadMessageProviderOccurrencesBeforeUser(threadId, userId, sourceIds) ??
                     notificationOccurrenceBoundary(sourceIds)
-                : undefined
+                : undefined,
+              repetitionRun?.protectsDraft,
+              !!repetitionRun?.hooks.onTaskPreview
             )
           }
 
@@ -10111,7 +10336,9 @@ export function registerAgentHandlers(
                     (toolCallId ? _toolNameByCallId.get(toolCallId) : undefined) ||
                     "tool"
                   goalEvidenceBuffer.appendToolResult({ toolName, output: toolOutput, toolCallId })
-                  if (isTraceToolError(kwargs, toolOutput)) toolErrorCount += 1
+                  const recoveryFailed = toolName === "task" &&
+                    (kwargs.additional_kwargs as Record<string, unknown> | undefined)?.cmb_repetition_failure === true
+                  if (!recoveryFailed && isTraceToolError(kwargs, toolOutput)) toolErrorCount += 1
                   if (!toolCallId || !_soloTaskToolCallIds.has(toolCallId)) {
                     recordToolResultTraceNode({
                       tracer,
@@ -10191,6 +10418,7 @@ export function registerAgentHandlers(
           let activeStream: AsyncIterable<unknown> = stream
           let streamDisconnectRetries = 0
           const committedStreamValues = createSerializedValuesMessageAccumulator()
+          const repetitionReplay = repetitionRun?.protectsDraft ? createRepetitionReplay(repetitionRun) : undefined
           let latestStableStreamValues: SerializedValuesMessageSnapshot | undefined
           const inFlightStreamMessageIds = new Set<string>()
           const pendingMessageSideEffectPayloads = createStreamMessageSideEffectBuffer({
@@ -10201,7 +10429,11 @@ export function registerAgentHandlers(
           const consumeStreamWithSideEffects = async (
             source: AsyncIterable<unknown>
           ): Promise<void> => {
-            const serializeForRun = createStreamDataSerializer({ projectMessageChunks: true })
+            const serializeForRun = createDesktopStreamSerializer(repetitionRun, () => {
+              pendingMessageSideEffectPayloads.clear()
+              resetFailedStreamAttempt(window, channel, threadId, runToken,
+                repetitionReplay!.replay(latestStableStreamValues), inFlightStreamMessageIds)
+            })
             const valuesAccumulator = createSerializedValuesMessageAccumulator()
             const commitPendingMessageSideEffects = async (): Promise<void> => {
               for (const payload of pendingMessageSideEffectPayloads.drain()) {
@@ -10222,6 +10454,7 @@ export function registerAgentHandlers(
                   continue
                 }
                 const frame = serializeForRun(mode, data)
+                if (!frame) continue
                 const { data: serialized, valuesMessageIndexOffset, valuesSnapshotKind } = frame
                 if (isContextCompactionStreamPayload(mode, serialized)) continue
                 const valuesSnapshot =
@@ -10241,12 +10474,15 @@ export function registerAgentHandlers(
                   inFlightStreamMessageIds.clear()
                 }
                 if (messageId) inFlightStreamMessageIds.add(messageId)
+                // A display-only return must not flush pending messages into traces or stop hooks.
+                if (mode === "custom" && asPlainRecord(serialized)?.type === "subagent_returned") continue
                 if (mode === "messages") {
-                  pendingMessageSideEffectPayloads.push(serialized)
+                  pendingMessageSideEffectPayloads.push(serialized, frame.childDraft)
                 } else {
                   await commitPendingMessageSideEffects()
                   await processChunkSideEffects(mode, serialized, valuesSnapshotKind)
                   stopContextCollector.processStreamChunk(mode, serialized)
+                  if (mode === "values") repetitionRun?.commitValues(data)
                 }
               }
               await commitPendingMessageSideEffects()
@@ -10256,6 +10492,14 @@ export function registerAgentHandlers(
               inFlightStreamMessageIds.clear()
             } catch (error) {
               pendingMessageSideEffectPayloads.clear()
+              if (repetitionFailure(error)) {
+                if (imageAdmission) {
+                  imageAwaitingContinuation = await graphStillHasImageWork(
+                    threadId, () => agent!.getState(streamConfig), true
+                  )
+                }
+                throw error
+              }
               resetFailedStreamAttempt(
                 window,
                 channel,
@@ -10265,6 +10509,7 @@ export function registerAgentHandlers(
                 inFlightStreamMessageIds,
                 {
                   preservePendingTranscript: abortController.signal.aborted,
+                  deferSubagents: !!repetitionRun?.hooks.onTaskPreview,
                   streamError: error
                 }
               )
@@ -10278,7 +10523,7 @@ export function registerAgentHandlers(
             error: unknown,
             label: string
           ): Promise<boolean> => {
-            if (isHookHaltError(error) || error instanceof StreamTranscriptRollbackError) throw error
+            if (isHookHaltError(error) || error instanceof StreamTranscriptRollbackError || repetitionFailure(error)) throw error
             if (remainingCandidates.length === 0) return false
             const attempt = getStandardTurnFailoverAttempt(preparedRouting, usedModelId, error)
             if (!attempt) return false
@@ -10456,6 +10701,7 @@ export function registerAgentHandlers(
                     isCoordinatorNotificationTurn ? "notification" : "goal",
                     { turn: turnState }
                   )
+                  repetitionReplay?.beginRevision(revisionInput, latestStableStreamValues)
                   const revisionStream = await agent.stream(
                     { messages: [revisionInput] },
                     streamConfig
@@ -10518,6 +10764,15 @@ export function registerAgentHandlers(
               }
 
               sendGoalSubturnComplete()
+              // A truncated repetition is not progress. Keep the committed partial
+              // output, but never feed it to the evaluator or spend a goal turn.
+              if (repetitionRun?.turn.enabled && repetitionRun.channels.has("truncation")) {
+                const report = readTurnCompletionGateReport(threadId, runToken)
+                if (report?.unresolved?.defect === "repetitive_truncation") {
+                  pauseActiveGoalForRuntimeStop(report.unresolved.detail)
+                  break
+                }
+              }
 
               // 后台工作(workflow run / coordinator worker)的结果只经各自专门的通知回合
               // 回灌(本运行时无同回合阻塞读取)。在"结果注定要来但还没进对话证据"的窗口内
@@ -10826,6 +11081,8 @@ export function registerAgentHandlers(
               currentTurnEvidenceStart = goalEvidenceBuffer.getCount()
               lastFinalText = undefined
               sendGoalNotice(outcome.notice)
+              // Only an accepted continuation starts a new step, not a reconnect.
+              if (repetitionRun) repetitionRun.turn.step = 0
               const continued = await consumeGoalContinuationWithFailover(
                 goalContinuationInput,
                 outcome.goal
@@ -10849,14 +11106,10 @@ export function registerAgentHandlers(
             if (invokeFinalOutcome === "success") {
               const completionFailure = readTurnCompletionFailure(threadId, runToken)
               if (completionFailure) {
-                // markInvokeIncomplete only — the settlement block below turns
-                // a non-success outcome into markAutoModeTerminal("error",
-                // "unknown", reason), the same terminal shape the Stop-hook and
-                // goal-blocked paths already produce. No new endReason code is
-                // minted here so managed-run policy keeps one incomplete rule.
-                markInvokeIncomplete(completionFailure)
-                sendHookNotice(completionFailure)
-                console.warn(`[Agent] Turn settled as incomplete: ${completionFailure}`)
+                markInvokeIncomplete(completionFailure.reason)
+                repetitionIncomplete = completionFailure.repetition
+                if (!repetitionIncomplete) sendHookNotice(completionFailure.reason)
+                console.warn(`[Agent] Turn settled as incomplete: ${completionFailure.reason}`)
               }
             }
 
@@ -10954,11 +11207,6 @@ export function registerAgentHandlers(
             }
             throwIfInvokeAborted()
             if (invokeFinalOutcome === "success") {
-              // Team/Workflow notification turns are normally claimed by the
-              // main-process IM pump. If the renderer won that durable claim first,
-              // observe its final assistant row as a fallback so an authorized IM
-              // route still receives the detached result. The observer is a no-op
-              // for threads without an active remote grant.
               await deliverManagedAgentRunCompletion(
                 runExecutionContext,
                 threadId,
@@ -10967,14 +11215,23 @@ export function registerAgentHandlers(
               )
             }
             turnStateShouldDispose = true
-            if (imageAdmission && invokeFinalOutcome === "success") {
+            if (imageAdmission && (invokeFinalOutcome === "success" || repetitionIncomplete)) {
               imageAwaitingContinuation = await graphStillHasImageWork(threadId, () => agent!.getState(streamConfig))
+            }
+            if (requirementDesignTurn && invokeFinalOutcome === "success") {
+              const { settleRequirementDesignTurn } = await import("./requirements")
+              await settleRequirementDesignTurn(requirementDesignTurn, "success")
+              requirementDesignTurn = null
+            }
+            if (repetitionIncomplete && invokeFinalReason) {
+              throwIfInvokeAborted()
+              sendRepetitionFailure(window, channel, invokeFinalReason, userMessageId)
             }
             if (!autoModeTerminal) {
               if (invokeFinalOutcome === "success") {
                 markAutoModeTerminal("success", "normal")
               } else {
-                markAutoModeTerminal("error", "unknown", invokeFinalReason)
+                markAutoModeTerminal("error", repetitionIncomplete ? "failure_fuse" : "unknown", invokeFinalReason)
               }
             }
             safeSendToWindow(window, channel, { type: "done" })
@@ -11336,6 +11593,18 @@ export function registerAgentHandlers(
             markAutoModeTerminal("error", "hook_halt", hookHalt.reason, error)
             return
           }
+          const repetitionHalt = failureDisposition === "error" && repetitionFailure(error)
+          if (repetitionHalt) {
+            clearCoordinatorNotificationSelectedSkillsOnExit = true
+            syncUsedSkillsContext()
+            finishTraceInBackground(tracer, "cancelled", repetitionHalt.message, "Agent")
+            pauseActiveGoalForRuntimeStop(repetitionHalt.message)
+            turnStateShouldDispose = true
+            markAutoModeTerminal("error", "failure_fuse", repetitionHalt.message, error)
+            sendRepetitionFailure(window, channel, repetitionHalt.message, userMessageId)
+            safeSendToWindow(window, channel, { type: "done" })
+            return
+          }
           const actionStationarityHalt = getActionStationarityHaltError(error)
           if (actionStationarityHalt) {
             clearCoordinatorNotificationSelectedSkillsOnExit = true
@@ -11511,6 +11780,15 @@ export function registerAgentHandlers(
             turnStateShouldDispose = true
           }
         } finally {
+          if (requirementDesignTurn) {
+            try {
+              const { settleRequirementDesignTurn } = await import("./requirements")
+              await settleRequirementDesignTurn(requirementDesignTurn, "failed")
+            } catch (error) {
+              console.warn("[Agent] Failed to release design requirement generation", error)
+            }
+          }
+          repetitionRun?.finishRun()
           // The gate's per-run state is process-global; every exit of this
           // physical run (success, throw, abort) must drop it or the map grows
           // for the process lifetime and a later run reusing the key would read
@@ -11689,6 +11967,7 @@ export function registerAgentHandlers(
               ])
             },
             turnStateShouldDispose,
+            terminalCode: imageAwaitingContinuation === false ? autoModeTerminal?.endReason.code : undefined,
             disposeTurnState: () => disposeTurnRuntimeState(threadId, turnState)
           })
           // SessionEnd is NOT fired here — it belongs to thread lifecycle (delete / app quit),
@@ -12431,6 +12710,7 @@ export function registerAgentHandlers(
           onHookSkippedFactory
         })
 
+        let repetitionRun: RepetitionRun | undefined
         let resumeImageMessageId: string | undefined
         let resumeImagePending: boolean | undefined = false
         let releaseResumeImage: (() => void) | undefined
@@ -12527,6 +12807,10 @@ export function registerAgentHandlers(
           )
           if (fileOwner.status === "abandoned") return
           turnState.fileChangeTurnId = fileOwner.value
+          repetitionRun = !harnessAgentContext.managedExecution && metadata.botHostId !== "local"
+            ? desktopRepetitionRun(turnState.repetition, window, channel, threadId, runToken,
+                abortController.signal, undefined, boundaryGoalId, resumeAgentMode)
+            : undefined
           const resumeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
             designAccess: designAccessForThread(threadId, resumeThreadIncarnation),
@@ -12536,6 +12820,7 @@ export function registerAgentHandlers(
               ...deliveryResume,
               botHistory: { projections: botInputProjections },
               desktopHistory: { currentId: deliveryResume ? checkpointAttachmentId : undefined },
+              repetitionRun,
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
                 source: "desktop", messageId: deliveryResume ? checkpointAttachmentId : exactResumeImageId
               },
@@ -12647,12 +12932,17 @@ export function registerAgentHandlers(
           let activeResumeStream: AsyncIterable<unknown> = resumeStream
           let resumeStreamDisconnectRetries = 0
           const committedResumeValues = createSerializedValuesMessageAccumulator()
+          const repetitionReplay = repetitionRun?.protectsDraft ? createRepetitionReplay(repetitionRun) : undefined
           let latestStableResumeValues: SerializedValuesMessageSnapshot | undefined
           const resumeInFlightMessageIds = new Set<string>()
           const pendingResumeMessagePayloads = createStreamMessageSideEffectBuffer()
 
           const consumeResumeStream = async (source: AsyncIterable<unknown>): Promise<void> => {
-            const serializeForRun = createStreamDataSerializer({ projectMessageChunks: true })
+            const serializeForRun = createDesktopStreamSerializer(repetitionRun, () => {
+              pendingResumeMessagePayloads.clear()
+              resetFailedStreamAttempt(window, channel, threadId, runToken,
+                repetitionReplay!.replay(latestStableResumeValues), resumeInFlightMessageIds)
+            })
             const valuesAccumulator = createSerializedValuesMessageAccumulator()
             const commitPendingResumeMessageSideEffects = async (): Promise<void> => {
               for (const payload of pendingResumeMessagePayloads.drain()) {
@@ -12669,6 +12959,7 @@ export function registerAgentHandlers(
                   continue
                 }
                 const frame = serializeForRun(mode, data)
+                if (!frame) continue
                 const { data: serialized, valuesMessageIndexOffset, valuesSnapshotKind } = frame
                 if (isContextCompactionStreamPayload(mode, serialized)) continue
                 const valuesSnapshot =
@@ -12685,15 +12976,19 @@ export function registerAgentHandlers(
                   valuesSnapshotKind,
                   valuesSnapshot?.messages,
                   false,
-                  true
+                  true,
+                  undefined,
+                  repetitionRun?.protectsDraft,
+                  !!repetitionRun?.hooks.onTaskPreview
                 )
                 if (valuesSnapshot) {
                   latestStableResumeValues = committedResumeValues.update(frame)
                   resumeInFlightMessageIds.clear()
                 }
                 if (messageId) resumeInFlightMessageIds.add(messageId)
+                if (mode === "custom" && asPlainRecord(serialized)?.type === "subagent_returned") continue
                 if (mode === "messages") {
-                  pendingResumeMessagePayloads.push(serialized)
+                  pendingResumeMessagePayloads.push(serialized, frame.childDraft)
                 } else {
                   await commitPendingResumeMessageSideEffects()
                   if (mode === "values") {
@@ -12702,6 +12997,7 @@ export function registerAgentHandlers(
                     }
                   }
                   stopContextCollector.processStreamChunk(mode, serialized)
+                  if (mode === "values") repetitionRun?.commitValues(data)
                 }
               }
               await commitPendingResumeMessageSideEffects()
@@ -12711,6 +13007,14 @@ export function registerAgentHandlers(
               resumeInFlightMessageIds.clear()
             } catch (error) {
               pendingResumeMessagePayloads.clear()
+              if (repetitionFailure(error)) {
+                if (resumeImageMessageId) {
+                  resumeImagePending = await graphStillHasImageWork(
+                    threadId, () => resumeAgentRuntime!.getState(resumeStreamConfig), true
+                  )
+                }
+                throw error
+              }
               resetFailedStreamAttempt(
                 window,
                 channel,
@@ -12720,6 +13024,7 @@ export function registerAgentHandlers(
                 resumeInFlightMessageIds,
                 {
                   preservePendingTranscript: abortController.signal.aborted,
+                  deferSubagents: !!repetitionRun?.hooks.onTaskPreview,
                   streamError: error
                 }
               )
@@ -12810,6 +13115,7 @@ export function registerAgentHandlers(
                   boundary?.notification ? "notification" : "goal",
                   { turn: turnState }
                 )
+                repetitionReplay?.beginRevision(revisionInput, latestStableResumeValues)
                 const revisionStream = await resumeAgentRuntime.stream(
                   { messages: [revisionInput] },
                   resumeStreamConfig
@@ -12869,7 +13175,7 @@ export function registerAgentHandlers(
             clearResumeCoordinatorNotificationSelectedSkillsOnExit = true
             // Check before success-only side effects, including the asynchronous IM delivery.
             const completionFailure = readTurnCompletionFailure(threadId, runToken)
-            if (completionFailure) sendHookNotice(completionFailure)
+            if (completionFailure && !completionFailure.repetition) sendHookNotice(completionFailure.reason)
             if (!completionFailure) {
               markForegroundModelWorkCompleted(threadId, runToken, abortController)
               await finalizeAutoCommit({
@@ -12902,11 +13208,15 @@ export function registerAgentHandlers(
             )
             throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
             turnStateShouldDispose = true
-            if (resumeImageMessageId && !completionFailure) {
+            if (resumeImageMessageId && (!completionFailure || completionFailure.repetition)) {
               resumeImagePending = await graphStillHasImageWork(threadId, () => resumeAgentRuntime!.getState(resumeStreamConfig))
             }
+            if (completionFailure?.repetition) {
+              throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
+              sendRepetitionFailure(window, channel, completionFailure.reason, resumeImageMessageId ?? turnState.userMessageId)
+            }
             resumeAutoModeTerminal = completionFailure
-              ? createAutoModeTerminal("error", "unknown", completionFailure)
+              ? createAutoModeTerminal("error", completionFailure.repetition ? "failure_fuse" : "unknown", completionFailure.reason)
               : createAutoModeTerminal("success", "normal")
             safeSendToWindow(window, channel, { type: "done" })
             if (!completionFailure && !boundaryGoalId) {
@@ -12942,6 +13252,16 @@ export function registerAgentHandlers(
             )
             sendHookHalt(window, channel, hookHalt)
             turnStateShouldDispose = true
+            return
+          }
+          const repetitionHalt = failureDisposition === "error" && repetitionFailure(error)
+          if (repetitionHalt) {
+            clearResumeCoordinatorNotificationSelectedSkillsOnExit = true
+            turnStateShouldDispose = true
+            resumeAutoModeTerminal = createAutoModeTerminal("error", "failure_fuse", repetitionHalt.message)
+            pauseActiveGoalAfterBoundary(threadId, window, channel, repetitionHalt.message, boundaryGoalId, boundaryGoalActiveWindowId)
+            sendRepetitionFailure(window, channel, repetitionHalt.message, resumeImageMessageId ?? turnState.userMessageId)
+            safeSendToWindow(window, channel, { type: "done" })
             return
           }
           const actionStationarityHalt = getActionStationarityHaltError(error)
@@ -13026,6 +13346,7 @@ export function registerAgentHandlers(
           }
           turnStateShouldDispose = true
         } finally {
+          repetitionRun?.finishRun()
           // 门禁状态按 threadId::runToken 挂在进程级 Map 上；每个物理运行的每条
           // 退出路径都必须清理，否则 Map 只增不减（三个入口都会产生状态）。
           clearTurnCompletionGateState(threadId, runToken)
@@ -13093,6 +13414,7 @@ export function registerAgentHandlers(
               ])
             },
             turnStateShouldDispose,
+            terminalCode: resumeImagePending === false ? resumeAutoModeTerminal?.endReason.code : undefined,
             disposeTurnState: () => disposeTurnRuntimeState(threadId, turnState)
           })
         }
@@ -13628,6 +13950,7 @@ export function registerAgentHandlers(
         onHookSkippedFactory
       })
 
+      let repetitionRun: RepetitionRun | undefined
       let interruptImageMessageId: string | undefined
       let interruptImagePending: boolean | undefined = false
       let releaseInterruptImage: (() => void) | undefined
@@ -13707,6 +14030,10 @@ export function registerAgentHandlers(
           )
           if (fileOwner.status === "abandoned") return
           turnState.fileChangeTurnId = fileOwner.value
+          repetitionRun = !harnessAgentContext.managedExecution && metadata.botHostId !== "local"
+            ? desktopRepetitionRun(turnState.repetition, window, channel, threadId, runToken,
+                abortController.signal, undefined, boundaryGoalId, interruptAgentMode)
+            : undefined
           const interruptRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
             designAccess: interruptDesignAccess,
@@ -13716,6 +14043,7 @@ export function registerAgentHandlers(
               ...deliveryInterrupt,
               botHistory: { projections: botInputProjections },
               desktopHistory: { currentId: deliveryInterrupt ? checkpointAttachmentId : undefined },
+              repetitionRun,
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
                 source: "desktop", messageId: deliveryInterrupt ? checkpointAttachmentId : exactInterruptImageId
               },
@@ -13821,12 +14149,17 @@ export function registerAgentHandlers(
           let activeIntStream: AsyncIterable<unknown> = intStream
           let intStreamDisconnectRetries = 0
           const committedInterruptValues = createSerializedValuesMessageAccumulator()
+          const repetitionReplay = repetitionRun?.protectsDraft ? createRepetitionReplay(repetitionRun) : undefined
           let latestStableInterruptValues: SerializedValuesMessageSnapshot | undefined
           const intInFlightMessageIds = new Set<string>()
           const pendingIntMessagePayloads = createStreamMessageSideEffectBuffer()
 
           const consumeInterruptStream = async (source: AsyncIterable<unknown>): Promise<void> => {
-            const serializeForRun = createStreamDataSerializer({ projectMessageChunks: true })
+            const serializeForRun = createDesktopStreamSerializer(repetitionRun, () => {
+              pendingIntMessagePayloads.clear()
+              resetFailedStreamAttempt(window, channel, threadId, runToken,
+                repetitionReplay!.replay(latestStableInterruptValues), intInFlightMessageIds)
+            })
             const valuesAccumulator = createSerializedValuesMessageAccumulator()
             const commitPendingInterruptMessageSideEffects = async (): Promise<void> => {
               for (const payload of pendingIntMessagePayloads.drain()) {
@@ -13843,6 +14176,7 @@ export function registerAgentHandlers(
                   continue
                 }
                 const frame = serializeForRun(mode, data)
+                if (!frame) continue
                 const { data: serialized, valuesMessageIndexOffset, valuesSnapshotKind } = frame
                 if (isContextCompactionStreamPayload(mode, serialized)) continue
                 const valuesSnapshot =
@@ -13859,15 +14193,19 @@ export function registerAgentHandlers(
                   valuesSnapshotKind,
                   valuesSnapshot?.messages,
                   false,
-                  true
+                  true,
+                  undefined,
+                  repetitionRun?.protectsDraft,
+                  !!repetitionRun?.hooks.onTaskPreview
                 )
                 if (valuesSnapshot) {
                   latestStableInterruptValues = committedInterruptValues.update(frame)
                   intInFlightMessageIds.clear()
                 }
                 if (messageId) intInFlightMessageIds.add(messageId)
+                if (mode === "custom" && asPlainRecord(serialized)?.type === "subagent_returned") continue
                 if (mode === "messages") {
-                  pendingIntMessagePayloads.push(serialized)
+                  pendingIntMessagePayloads.push(serialized, frame.childDraft)
                 } else {
                   await commitPendingInterruptMessageSideEffects()
                   if (mode === "values") {
@@ -13876,6 +14214,7 @@ export function registerAgentHandlers(
                     }
                   }
                   stopContextCollector.processStreamChunk(mode, serialized)
+                  if (mode === "values") repetitionRun?.commitValues(data)
                 }
               }
               await commitPendingInterruptMessageSideEffects()
@@ -13885,6 +14224,14 @@ export function registerAgentHandlers(
               intInFlightMessageIds.clear()
             } catch (error) {
               pendingIntMessagePayloads.clear()
+              if (repetitionFailure(error)) {
+                if (interruptImageMessageId) {
+                  interruptImagePending = await graphStillHasImageWork(
+                    threadId, () => intAgentRuntime!.getState(interruptStreamConfig), true
+                  )
+                }
+                throw error
+              }
               resetFailedStreamAttempt(
                 window,
                 channel,
@@ -13894,6 +14241,7 @@ export function registerAgentHandlers(
                 intInFlightMessageIds,
                 {
                   preservePendingTranscript: abortController.signal.aborted,
+                  deferSubagents: !!repetitionRun?.hooks.onTaskPreview,
                   streamError: error
                 }
               )
@@ -13977,6 +14325,7 @@ export function registerAgentHandlers(
                   boundary?.notification ? "notification" : "goal",
                   { turn: turnState }
                 )
+                repetitionReplay?.beginRevision(revisionInput, latestStableInterruptValues)
                 const revisionStream = await intAgentRuntime.stream(
                   { messages: [revisionInput] },
                   interruptStreamConfig
@@ -14036,7 +14385,7 @@ export function registerAgentHandlers(
             clearInterruptCoordinatorNotificationSelectedSkillsOnExit = true
             // Check before success-only side effects, including the asynchronous IM delivery.
             const completionFailure = readTurnCompletionFailure(threadId, runToken)
-            if (completionFailure) sendHookNotice(completionFailure)
+            if (completionFailure && !completionFailure.repetition) sendHookNotice(completionFailure.reason)
             if (!completionFailure) {
               markForegroundModelWorkCompleted(threadId, runToken, abortController)
               await finalizeAutoCommit({
@@ -14069,11 +14418,15 @@ export function registerAgentHandlers(
             )
             throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
             turnStateShouldDispose = true
-            if (interruptImageMessageId && !completionFailure) {
+            if (interruptImageMessageId && (!completionFailure || completionFailure.repetition)) {
               interruptImagePending = await graphStillHasImageWork(threadId, () => intAgentRuntime!.getState(interruptStreamConfig))
             }
+            if (completionFailure?.repetition) {
+              throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
+              sendRepetitionFailure(window, channel, completionFailure.reason, interruptImageMessageId ?? turnState.userMessageId)
+            }
             interruptAutoModeTerminal = completionFailure
-              ? createAutoModeTerminal("error", "unknown", completionFailure)
+              ? createAutoModeTerminal("error", completionFailure.repetition ? "failure_fuse" : "unknown", completionFailure.reason)
               : createAutoModeTerminal("success", "normal")
             safeSendToWindow(window, channel, { type: "done" })
             if (!completionFailure && !boundaryGoalId) {
@@ -14125,6 +14478,16 @@ export function registerAgentHandlers(
           )
           turnStateShouldDispose = true
           sendHookHalt(window, channel, hookHalt)
+          return
+        }
+        const repetitionHalt = failureDisposition === "error" && repetitionFailure(error)
+        if (repetitionHalt) {
+          clearInterruptCoordinatorNotificationSelectedSkillsOnExit = true
+          turnStateShouldDispose = true
+          interruptAutoModeTerminal = createAutoModeTerminal("error", "failure_fuse", repetitionHalt.message)
+          pauseActiveGoalAfterBoundary(threadId, window, channel, repetitionHalt.message, boundaryGoalId, boundaryGoalActiveWindowId)
+          sendRepetitionFailure(window, channel, repetitionHalt.message, interruptImageMessageId ?? turnState.userMessageId)
+          safeSendToWindow(window, channel, { type: "done" })
           return
         }
         const actionStationarityHalt = getActionStationarityHaltError(error)
@@ -14208,6 +14571,7 @@ export function registerAgentHandlers(
           turnStateShouldDispose = true
         }
       } finally {
+        repetitionRun?.finishRun()
         // 同 resume：门禁状态必须随物理运行一起释放。
         clearTurnCompletionGateState(threadId, runToken)
         await finishContinuedImageRun(threadId, interruptImageMessageId, interruptAutoModeTerminal,
@@ -14274,6 +14638,7 @@ export function registerAgentHandlers(
             ])
           },
           turnStateShouldDispose,
+          terminalCode: interruptImagePending === false ? interruptAutoModeTerminal?.endReason.code : undefined,
           disposeTurnState: () => disposeTurnRuntimeState(threadId, turnState)
         })
       }

@@ -84,7 +84,7 @@ import { OverlayDrawer } from "@/components/panels/OverlayDrawer"
 import { ResourcePanelOverlay } from "@/components/panels/ResourcePanelOverlay"
 import { closeResourcePanelOverlay, openResourcePanelOverlay } from "@/lib/resource-panel-overlay-events"
 import { PetStateBridge } from "@/components/pet/PetStateBridge"
-import { DEFAULT_BROWSER_CDP_CONFIG, initializeStartupWorkspace, useAppStore } from "@/lib/store"
+import { DEFAULT_BROWSER_CDP_CONFIG, initializeStartupWorkspace, observeLastChat, useAppStore } from "@/lib/store"
 import { useGitChangeNoticeListener } from "@/components/git/GitChangeNotice"
 import { ThreadProvider } from "@/lib/thread-context"
 import { openConversationMode } from "@/lib/conversation-mode-navigation"
@@ -560,11 +560,22 @@ function App(): React.JSX.Element {
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(36).slice(2)}`
     let cancelled = false
-    const transport = new ElectronIPCTransport()
+    let transport = new ElectronIPCTransport()
     workerFocusTransportRef.current = transport
 
     const unsubscribe = window.api.agent.onCoordinatorWorkerStream(threadId, (event) => {
       if (workerFocusTransportRef.current !== transport) return
+      if (event.resetWorkerDraft) {
+        const state = useAppStore.getState()
+        if (event.resetWorkerDraft.workerThreadId !== workerThreadId || state.workerFocusView?.workerThreadId !== workerThreadId) return
+        const prefix = transport.workerPrefixForReset(event, state.workerFocusMessages)
+        transport = new ElectronIPCTransport()
+        workerFocusTransportRef.current = transport
+        useAppStore.setState({
+          workerFocusMessages: prefix,
+          workerFocusMessagesContentVersion: state.workerFocusMessagesContentVersion + 1
+        })
+      }
       const messages = transport.convertFocusedCoordinatorWorkerIPCEvent(event, threadId)
       if (messages.length > 0) {
         useAppStore.getState().appendWorkerFocusMessages(workerThreadId, messages, {
@@ -899,6 +910,8 @@ function App(): React.JSX.Element {
     return () => document.removeEventListener("mouseup", handleMouseUp)
   }, [])
 
+  useEffect(observeLastChat, [])
+
   useEffect(() => {
     let disposed = false
     async function init(): Promise<void> {
@@ -930,8 +943,9 @@ function App(): React.JSX.Element {
 
     const checkOptimizedSkillUpdates = async (): Promise<void> => {
       try {
-        const installedSkills = (await revalidateSkillCatalog(pluginVersion)).localSkills
-        const updates = await evolutionApi.listAvailableUpdates(installedSkills)
+        const updates = await evolutionApi.listAvailableUpdates(async () =>
+          cancelled ? [] : (await revalidateSkillCatalog(pluginVersion)).localSkills
+        )
         if (cancelled) return
 
         setCloudEvolutionUpdates(updates)

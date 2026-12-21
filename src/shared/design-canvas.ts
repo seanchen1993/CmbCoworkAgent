@@ -190,6 +190,8 @@ export interface CanvasLayerSelection {
   selectedNodeIds: string[]
 }
 
+export type CanvasImportFocus = "page" | { nodeIds: string[] }
+
 export type CanvasCommand =
   | {
       type:
@@ -217,6 +219,7 @@ export type CanvasCommand =
       message?: string
       preserveView?: boolean
       restoreSelection?: CanvasLayerSelection
+      fitImport?: CanvasImportFocus
     }
   | { type: "set_read_only"; value: boolean }
   | { type: "set_target"; pageId: string; selectedNodeIds: string[] }

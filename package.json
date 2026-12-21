@@ -1,6 +1,6 @@
 {
   "name": "cmbdevclaw",
-  "version": "1.7.1",
+  "version": "1.8.0",
   "description": "CMBDevClaw description",
   "author": {
     "name": "CMBDevClaw",
@@ -101,16 +101,16 @@
     "predist:win": "npm run clean:win-code-exe",
     "prepare:task-commit-git": "node scripts/prepare-task-commit-git.mjs",
     "predist:mac": "npm run clean:win-code-exe",
-    "dist": "npm run build && electron-builder",
+    "dist": "npm run build && node scripts/with-macos-deployment-target.mjs electron-builder",
     "dist:win": "npm run build && electron-builder --win",
     "dist:win:local": "node scripts/build-win-local.mjs",
     "dist:mac": "npm run build && npm run package:mac",
-    "package:mac": "electron-builder --mac --arm64 --publish=never --config.mac.identity=- --config.mac.notarize=false",
-    "test:packaging": "node --test scripts/after-pack.test.mjs",
+    "package:mac": "node scripts/with-macos-deployment-target.mjs electron-builder --mac --arm64 --publish=never --config.mac.identity=- --config.mac.notarize=false",
+    "test:packaging": "node --test scripts/after-pack.test.mjs scripts/macos-compatibility.test.mjs",
     "test:mac-package": "node scripts/smoke-macos-package.mjs",
     "dist:linux": "npm run build && electron-builder --linux --x64 --publish=never",
     "server:cache": "node scripts/server-cache.js",
-    "postinstall": "electron-rebuild -f -w node-pty",
+    "postinstall": "node scripts/with-macos-deployment-target.mjs electron-rebuild -f -w node-pty",
     "env:filter:setup": "node scripts/setup-env-filter.mjs",
     "env:encrypt": "node scripts/env-crypt.mjs encrypt-file .env",
     "env:decrypt": "node scripts/env-crypt.mjs decrypt-file .env",
@@ -139,7 +139,7 @@
       "node_modules/@img/**"
     ],
     "mac": {
-      "minimumSystemVersion": "13.0",
+      "minimumSystemVersion": "12.0",
       "artifactName": "${productName}-${version}-macos-${arch}.${ext}",
       "target": [
         {
@@ -182,6 +182,7 @@
         "from": "resources/licenses/Material-Icon-Theme.txt",
         "to": "licenses/Material-Icon-Theme.txt"
       },
+      { "from": "resources/licenses/ripgrep", "to": "licenses/ripgrep" },
       {
         "from": "resources/bin",
         "to": "bin"

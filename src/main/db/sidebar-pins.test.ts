@@ -1,7 +1,15 @@
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "./native-sqlite-adapter"
-import { initializeSidebar, forgetThreadPins, readPins, savePinChange } from "./sidebar-pins"
+import {
+  initializeSidebar,
+  forgetThreadPins,
+  readPins,
+  savePinChange,
+  readLastChat,
+  readRecentChats,
+  saveLastChat
+} from "./sidebar-pins"
 import { readThreadSummaryPage } from "../thread-metadata-hydration/reader"
 import type { SidebarQuery } from "../../shared/chat-sidebar"
 import { invalidateSidebarSession, resolveSidebarSession } from "../services/sidebar-session"
@@ -177,6 +185,43 @@ describe("chat sidebar directory", () => {
 })
 
 describe("sidebar pin transactions", () => {
+  it("bounds visits per account, deduplicates, and keeps automatic restoration separate", () => {
+    for (let i = 0; i < 300; i++) saveLastChat(db, "one", target(String(i)))
+    saveLastChat(db, "one", target("278"))
+    saveLastChat(db, "one", target("auto"), false)
+    saveLastChat(db, "two", target("a"))
+    initializeSidebar(db)
+    expect(readLastChat(db, "one")).toEqual(target("auto"))
+    expect(readRecentChats(db, "one").slice(0, 3)).toEqual(["278", "299", "298"].map(target))
+    expect(readRecentChats(db, "two")).toEqual([target("a")])
+    expect(native.prepare("SELECT COUNT(*) n FROM sidebar_recent_chats").get()?.n).toBe(26)
+    db.withImmediateWriteTransaction(() => forgetThreadPins(db, "278"))
+    expect(readRecentChats(db, "one")).toHaveLength(24)
+    expect(readRecentChats(db, "one")[0]).toEqual(target("299"))
+    expect(readPins(db, "one").revision).toBe(0)
+  })
+
+  it("remembers one selection per scope without changing sort, pin revision or activity", () => {
+    insert("a", 1, 2)
+    savePinChange(db, "one", 0, { action: "sort", sort: "updated" }, allow)
+    saveLastChat(db, "one", target("b"))
+    saveLastChat(db, "one", target("a"))
+    saveLastChat(db, "two", target("b"))
+    initializeSidebar(db)
+    expect(readLastChat(db, "one")).toEqual(target("a"))
+    expect(readLastChat(db, "two")).toEqual(target("b"))
+    expect(readLastChat(db, "other")).toBeUndefined()
+    expect(readPins(db, "one")).toEqual({ revision: 1, sort: "updated", pins: [] })
+    expect(native.prepare("SELECT updated_at FROM threads").get()?.updated_at).toBe(2)
+    db.run("BEGIN")
+    forgetThreadPins(db, "a")
+    db.run("ROLLBACK")
+    expect(readLastChat(db, "one")).toEqual(target("a"))
+    db.withImmediateWriteTransaction(() => forgetThreadPins(db, "a"))
+    expect(readLastChat(db, "one")).toBeUndefined()
+    expect(readLastChat(db, "two")).toEqual(target("b"))
+  })
+
   it("persists order across schema initialization and scopes without touching threads", () => {
     insert("a", 1, 2)
     savePinChange(db, "one", 0, { action: "pin", target: target("a") }, allow)

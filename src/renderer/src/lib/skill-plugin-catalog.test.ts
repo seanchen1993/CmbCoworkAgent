@@ -303,7 +303,7 @@ describe("renderer skill/plugin catalog pagination", () => {
     expect(disabledMigration).toContain("window.api.skills.setDisabled")
     expect(disabledMigration).not.toContain("window.api.skills.getDisabled")
     expect(appSource).toContain(
-      "const installedSkills = (await revalidateSkillCatalog(pluginVersion)).localSkills"
+      "cancelled ? [] : (await revalidateSkillCatalog(pluginVersion)).localSkills"
     )
     expect(chatSource).toContain(
       "const skillCatalogPromise = revalidateSkillCatalog(pluginVersion)"

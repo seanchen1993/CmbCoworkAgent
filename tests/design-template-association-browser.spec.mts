@@ -8,7 +8,8 @@ import { buildSync } from "esbuild"
 import { chromium } from "playwright"
 import { DesignSystemLibrary } from "../src/main/services/design/system-library"
 import { DesignTemplatePackages } from "../src/main/services/design/template-packages"
-import { designSystemKey } from "../src/shared/design-template"
+import { designSystemKey, type DesignTemplateApi, type DesignTemplateReference } from "../src/shared/design-template"
+import type { DesignPageTemplate } from "../src/renderer/src/components/design/use-design-template-selection"
 import { resolveTemplateAssociation } from "../src/main/services/design/template-association"
 
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "template-association-ui-"))
@@ -56,6 +57,7 @@ const bundle = buildSync({
   format: "iife",
   platform: "browser",
   target: "es2022",
+  loader: { ".avif": "dataurl", ".png": "dataurl" },
   jsx: "automatic",
   tsconfig: "tsconfig.web.json",
   define: { "process.env.NODE_ENV": '"development"', "import.meta.env": "{}" }
@@ -85,7 +87,7 @@ try {
   let delayImport = false,
     failUpdate = false
   await page.exposeFunction("fixtureList", () => packages.list())
-  await page.exposeFunction("fixtureRead", (reference) => ({ template: packages.read(reference) }))
+  await page.exposeFunction("fixtureRead", (reference: DesignTemplateReference) => ({ template: packages.read(reference) }))
   await page.exposeFunction("fixtureImport", async (_source: string, key: string | null) => {
     if (delayImport)
       await new Promise<void>((resolve) => {
@@ -93,7 +95,7 @@ try {
       })
     return { template: packages.importSource(source, resolveTemplateAssociation(key, systems)) }
   })
-  await page.exposeFunction("fixtureUpdate", (reference, key: string | null) =>
+  await page.exposeFunction("fixtureUpdate", (reference: DesignTemplateReference, key: string | null) =>
     failUpdate
       ? { error: "模拟关联更新失败" }
       : {
@@ -103,7 +105,14 @@ try {
   await page.addInitScript("window.__name = (target) => target")
   await page.addInitScript(
     ({ systems, catalog }) => {
-      const w = window as any
+      const w = window as unknown as {
+        fixtureSystems: typeof systems
+        fixtureList: DesignTemplateApi["listImportedTemplates"]
+        fixtureRead: DesignTemplateApi["readTemplate"]
+        fixtureImport: DesignTemplateApi["importTemplate"]
+        fixtureUpdate: DesignTemplateApi["updateTemplateAssociation"]
+        api: { design: DesignTemplateApi & { listTemplates: () => Promise<typeof catalog> } }
+      }
       w.fixtureSystems = systems
       w.api = {
         design: {
@@ -121,11 +130,11 @@ try {
   await page.goto(`http://127.0.0.1:${address.port}`)
   const current = page.getByLabel("测试当前设计系统")
   const association = page.getByLabel("关联设计系统")
-  const selection = () =>
+  const selection = (): Promise<DesignPageTemplate> =>
     page
       .getByTestId("selection")
       .textContent()
-      .then((s) => JSON.parse(s!))
+      .then((s) => JSON.parse(s!) as DesignPageTemplate)
   await page.getByRole("button", { name: /^公共卡片 1/ }).waitFor()
   const scopeSwitch = page.getByRole("group", { name: "模板归属" })
   const exclusiveScope = scopeSwitch.getByRole("button", { name: "专属模板", exact: true })
@@ -198,7 +207,7 @@ try {
   )
   assert.equal(await association.inputValue(), "")
   await current.selectOption(b.id)
-  assert.equal((await selection()).package.id, publicTemplate.id)
+  assert.equal((await selection()).package?.id, publicTemplate.id)
   await imported.selectOption(bTemplate.id)
   failUpdate = true
   await association.selectOption(aKey)
@@ -229,7 +238,7 @@ try {
   await page.waitForFunction(
     () => JSON.parse(document.querySelector('[data-testid="selection"]')!.textContent!).package
   )
-  const newPublic = (await selection()).package.id
+  const newPublic = (await selection()).package?.id
   assert.equal(packages.read({ id: newPublic, entryPath: "index.html" }).designSystemKey, null)
   await page.reload()
   await page.getByRole("button", { name: "上传模板", exact: true }).click()

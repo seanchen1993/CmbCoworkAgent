@@ -11,17 +11,23 @@ import {
   writeFileSync
 } from "fs"
 import { tmpdir } from "os"
-import { join, resolve } from "path"
+import { dirname, join, resolve } from "path"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import {
   readAuthorizedRendererFile,
   revokeRendererPickerGrants
 } from "../services/renderer-file-read-auth"
 
-const { openDialog, openPath } = vi.hoisted(() => ({
+const { openDialog, openPath, mammothLoaded } = vi.hoisted(() => ({
+  mammothLoaded: vi.fn(),
   openDialog: vi.fn(async () => ({ canceled: true, filePaths: [] as string[] })),
   openPath: vi.fn(async () => "")
 }))
+
+vi.mock("mammoth", async importOriginal => {
+  mammothLoaded()
+  return importOriginal<typeof import("mammoth")>()
+})
 
 vi.mock("electron", () => ({
   app: {
@@ -52,6 +58,7 @@ beforeAll(async () => {
   process.env.USERPROFILE = tempHome
   requirements = await import("./requirements")
   requirements.registerRequirementHandlers(fakeIpcMain as never)
+  expect(mammothLoaded).not.toHaveBeenCalled()
 })
 
 afterAll(() => {
@@ -63,6 +70,32 @@ afterAll(() => {
 })
 
 describe("requirement domain index", () => {
+  it("writes the current IT group for a 2.0 troop selection", async () => {
+    const workDir = join(tempHome, "it-group-index-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const remove = handlers.get("requirements:delete")!
+    const domain = { id: "current-group-id", type: "IT_GROUP", name: "当前技改组" }
+    const created = (await create(null, {
+      systemId: "100024",
+      domainSelection: { domain, epicRequirementCode: "IT992391-E27" },
+      title: "2.0技改专题索引",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as {
+      success: boolean
+      error?: string
+      requirement?: { reqId: string; requirementPath: string }
+    }
+    expect(created.success, created.error).toBe(true)
+    expect(
+      JSON.parse(readFileSync(join(created.requirement!.requirementPath, "index.json"), "utf-8"))
+    ).toEqual({
+      domain: { id: "current-group-id", type: "IT_GROUP" },
+      epicRequirementCode: "IT992391-E27"
+    })
+    await remove(null, created.requirement!.reqId)
+  })
   it("updates the workspace index when the system or topic changes", async () => {
     const workDir = join(tempHome, "domain-index-workspace")
     mkdirSync(workDir)
@@ -72,14 +105,16 @@ describe("requirement domain index", () => {
     const domain = { id: "DP202212210012", type: "DIGITAL_PRODUCT", name: "市场W+" }
     const created = (await create(null, {
       systemId: domain.id,
-      domainSelection: { domain, epicRequirementCode: "E2604-0058" },
+      domainSelection: { domain, epicRequirementCode: "E2604-0058", epicRequirementTitle: "专题甲" },
       title: "系统专题索引",
       workDir,
       source: { type: "text", fileName: "" }
-    })) as { success: boolean; error?: string; requirement?: { reqId: string; requirementPath: string } }
+    })) as { success: boolean; error?: string; requirement?: { reqId: string; requirementPath: string; epicRequirementCode?: string; epicRequirementTitle?: string } }
     expect(created.success, created.error).toBe(true)
+    expect(created.requirement?.epicRequirementCode).toBe("E2604-0058")
+    expect(created.requirement?.epicRequirementTitle).toBe("专题甲")
     const indexPath = join(created.requirement!.requirementPath, "index.json")
-    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0058" })
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0058", epicRequirementTitle: "专题甲" })
 
     const changedTopic = (await updateSystem(null, {
       reqId: created.requirement!.reqId,
@@ -1362,5 +1397,342 @@ describe("requirement source preview", () => {
     const badSelect = (await selectWorkDir(makeValidEvent())) as { success: boolean; error?: string }
     expect(badSelect.success).toBe(false)
     expect(await getWorkDir(makeValidEvent())).toBe(workDirBeforeNav)
+  })
+})
+
+describe("design-backed requirement generations", () => {
+  type Result = { success: boolean; error?: string; code?: string; requirement?: import("./requirements").RequirementRuntimeItem
+    generationId?: string; draft?: string; manifestHash?: string; manifest?: import("./requirements").IndexedPrdManifest
+    existingRequirementIds?: string[]; relativePath?: string; sourceRevision?: string }
+  type Page = import("../services/design/requirement-source").ReadRequirementDesignPage
+  type Selector = import("../../shared/requirement-design-source").DesignPageSelector
+
+  async function setup(name: string) {
+    const { requirementDesignPageKey, RequirementDesignSourceError } = await import("../services/design/requirement-source")
+    const { designSourceDigest } = await import("../services/design/requirement-baseline")
+    const workspace = realpathSync(mkdtempSync(join(tempHome, `m2-${name}-`)))
+    const threads = new Map<string, Record<string, unknown>>()
+    const sources = new Map<string, { page: Page; token: string; live: boolean }>()
+    const read = vi.fn(async (selector: Selector, options?: { snapshotToken?: string }) => {
+      const item = sources.get(selector.sessionId)
+      if (!item?.live) throw new RequirementDesignSourceError("MISSING", "页面已移动")
+      if (options?.snapshotToken !== undefined && options.snapshotToken !== item.token)
+        throw new RequirementDesignSourceError("STALE_SNAPSHOT", "页面已更新")
+      return item.page
+    })
+    const inspect = vi.fn(async (_sessionId: string, selector?: Selector) => ({
+      success: true as const, pages: selector && sources.has(selector.sessionId)
+        ? [sources.get(selector.sessionId)!.page.summary] : []
+    }))
+    const readThreadMetadata = async (threadId: string) => threads.get(threadId)
+    const routes = new Map<string, Handler>()
+    requirements.registerRequirementHandlers({ handle: (channel: string, handler: Handler) => routes.set(channel, handler) } as never,
+      undefined, { read, inspect, readThreadMetadata })
+    function source(
+      sessionId: string, scope: "full" | "delta", state: "ready" | "unchanged" = "ready", kind: "html" | "canvas" = "html",
+      html = '<link href="page.css" rel="stylesheet"><h1>Current design</h1>'
+    ) {
+      const selector: Selector = kind === "html" ? { kind, sessionId, variationId: null } : { kind, sessionId, pageId: "page" }
+      const pageKey = requirementDesignPageKey(selector)
+      const token = designSourceDigest(sessionId).slice(7)
+      const root = join(workspace, sessionId)
+      mkdirSync(root)
+      const file = join(root, kind === "html" ? "index.html" : "canvas.json")
+      writeFileSync(file, html)
+      writeFileSync(join(root, "page.css"), ".title{color:red}")
+      const page: Page = {
+        summary: { selector, pageKey, title: sessionId, generationScope: scope, state, snapshotToken: token },
+        origin: scope === "delta" ? { kind: "html", generationScope: "delta",
+          baseline: { kind: "html", id: "baseline-id", sha256: "base", entryPath: "index.html" } } :
+          { kind: "prompt", generationScope: "full" },
+        snapshotHash: designSourceDigest(html + sessionId), htmlFile: file, artifactRevision: 2,
+        contents: { kind: "html", root, html, entryPath: "index.html", files: ["index.html", "page.css"] },
+        intent: [], changes: scope === "delta" && state === "ready"
+          ? [{ changeId: "change-one", type: "modify", kind: "dom", path: "heading", before: "Before", after: "After" }] : [],
+        async *archiveFiles() {
+          yield { path: "index.html", data: html }
+          yield { path: "page.css", data: ".title{color:red}" }
+        }
+      }
+      sources.set(sessionId, { page, token, live: true })
+      return { selector, snapshotToken: token, pageKey, page }
+    }
+    const call = async (channel: string, payload: unknown) => await routes.get(`requirements:${channel}`)!(null, payload) as Result
+    const create = async (pages: { selector: Selector; snapshotToken: string }[], commandId = name, duplicatePolicy = "create-another") =>
+      call("create", { systemId: "system", title: name, workDir: workspace, source: {
+        type: "text", fileName: "", design: { commandId, pages: pages.map(({ selector, snapshotToken }) =>
+          ({ selector, snapshotToken })), duplicatePolicy }
+      } })
+    const bind = async (created: Result, threadId = `req-chat-${name}`) => {
+      const item = created.requirement!
+      threads.set(threadId, { requirementId: item.reqId, workspacePath: item.requirementPath })
+      const bound = await call("attach-thread", { reqId: item.reqId, threadId, bindDesignGenerationId: created.generationId })
+      expect(bound.success, bound.error).toBe(true)
+      return threadId
+    }
+    const claim = async (item: import("./requirements").RequirementRuntimeItem, threadId: string, key: string) => {
+      const lease = await requirements.claimRequirementDesignTurn({
+        reqId: item.reqId, threadId, workspacePath: item.requirementPath, turnId: key, runToken: key + "-run"
+      }, readThreadMetadata)
+      expect(lease).not.toBeNull()
+      return lease!
+    }
+    const status = async (reqId: string) => await routes.get("requirements:get-design-source-status")!(null, { reqId }) as
+      import("../../shared/requirement-design-source").RequirementDesignSourceStatusResult
+    return { workspace, sources, source, read, call, create, bind, claim, status, threads, readThreadMetadata }
+  }
+
+  function writeCandidate(root: string, generationId: string, entries: Record<string, unknown>[],
+    extras: Record<string, unknown> = {}) {
+    for (const file of ["overview.md", ...entries.map(entry => String(entry.file).replace(/^prd\//, ""))]) {
+      writeFileSync(join(root, "prd", file), `# ${file}\n`)
+    }
+    const content = { designGenerationId: generationId, prd: { file: "prd/overview.md", status: "generated",
+      htmlId: "forged", htmlFile: "/forged", needDesign: "1" }, functions: entries, ...extras }
+    writeFileSync(join(root, "prd", "prd-manifest.json"), JSON.stringify(content))
+    return content
+  }
+
+  it("creates mixed scope material, validates tokens and deduplicates both source and manifest links", async () => {
+    const t = await setup("mixed")
+    const full = t.source("ds_full_test", "full")
+    const delta = t.source("ds_delta_test", "delta")
+    const unchanged = t.source("ds_unchanged_test", "delta", "unchanged")
+    const created = await t.create([full, delta, unchanged])
+    expect(created.success, created.error).toBe(true)
+    const item = created.requirement!
+    expect(item.source.design?.pendingGeneration).toMatchObject({ threadId: null, state: "prepared" })
+    expect(item.source.design?.pages.map(page => [page.generationScope, page.contentHash]))
+      .toEqual([["full", undefined], ["delta", undefined], ["delta", undefined]])
+    const material = JSON.parse(readFileSync(join(item.requirementPath, "source/design/runs", created.generationId!, "pages.json"), "utf8"))
+    expect(material.map((page: { generationScope: string }) => page.generationScope)).toEqual(["full", "delta"])
+    expect((await t.create([full, delta, unchanged])).requirement?.reqId).toBe(item.reqId)
+    const deduped = await t.create([delta], "reuse-delta", "reuse")
+    expect(deduped.existingRequirementIds).toContain(item.reqId)
+    expect((await t.create([{ ...full, snapshotToken: "a".repeat(64) }], "stale")).code).toBe("STALE_SNAPSHOT")
+    const ordinary = (await t.call("create", { systemId: "system", title: "mirror", workDir: t.workspace,
+      source: { type: "text", fileName: "" } })).requirement!
+    const mirror = t.source("ds_mirrored_test", "full")
+    await t.call("sync-manifest", { reqId: ordinary.reqId, manifest: { prd: {}, functions: [{ htmlId: mirror.selector.sessionId }] } })
+    expect((await t.create([mirror], "mirror-reuse", "reuse")).existingRequirementIds).toEqual([ordinary.reqId])
+    expect((await t.create([unchanged], "all-unchanged")).code).toBe("NO_CHANGES")
+  })
+
+  it("prepares a single generation for design pages whose combined material exceeds 2 MiB", async () => {
+    const t = await setup("large-pages")
+    const largePage = (title: string) => `<main><h1>${title}</h1>${"<p>交互设计😀</p>".repeat(65_000)}</main>`
+    const firstHtml = largePage("First page")
+    const secondHtml = largePage("Second page")
+    const first = t.source("ds_large_first", "full", "ready", "html", firstHtml)
+    const second = t.source("ds_large_second", "full", "ready", "html", secondHtml)
+
+    const created = await t.create([first, second])
+
+    expect(created.success, created.error).toBe(true)
+    const requirement = created.requirement!
+    const generation = requirement.source.design!.pendingGeneration!
+    const root = dirname(join(requirement.requirementPath, generation.contextPath))
+    const pages = JSON.parse(readFileSync(join(root, "pages.json"), "utf8")) as Array<{ pageKey: string; evidence: string }>
+    expect(pages.map(page => page.pageKey)).toEqual([first.pageKey, second.pageKey])
+    for (const [index, page] of pages.entries()) {
+      const evidence = join(root, page.evidence)
+      const [, ...parts] = readFileSync(evidence, "utf8").split("\n")
+      const content = Buffer.concat(parts.map(part => readFileSync(join(dirname(evidence), part))))
+      expect(content.toString("utf8")).toBe(index === 0 ? firstHtml : secondHtml)
+    }
+  })
+
+  it("binds multiple ordinary turns to one round and accepts only a verified disk manifest", async () => {
+    const t = await setup("turns")
+    const a = t.source("ds_turn_full", "full")
+    const b = t.source("ds_turn_delta", "delta")
+    b.page.changes.push({ changeId: "change-two", type: "modify", kind: "css", path: "style" })
+    const created = await t.create([a, b])
+    const item = created.requirement!
+    const reqId = item.reqId
+    expect((await t.call("attach-thread", { reqId, threadId: "forged", bindDesignGenerationId: created.generationId })).code)
+      .toBe("ACCESS_DENIED")
+    const threadId = await t.bind(created)
+    const first = await t.claim(item, threadId, "question")
+    expect(first.prompt).toContain(created.generationId!)
+    expect((await t.call("refresh-design-source", { reqId, commandId: "busy-refresh" })).code).toBe("BUSY")
+    await requirements.settleRequirementDesignTurn(first, "success")
+    expect(await t.status(reqId)).toMatchObject({ success: true, pendingGeneration: { state: "awaiting_reply", threadId } })
+    const second = await t.claim(item, threadId, "reply")
+    expect(second.generationId).toBe(first.generationId)
+    const candidate = writeCandidate(item.requirementPath, created.generationId!, [
+      { id: "FR1", name: "Full", file: "prd/full.md", sourcePage: a.pageKey, designEvidence: [{ pageKey: a.pageKey }],
+        htmlId: "fake", htmlFile: "/outside", needDesign: "0", prototypeDesignPageKey: b.pageKey },
+      { id: "FR2", name: "Delta", file: "prd/delta.md", sourcePage: b.pageKey, designEvidence: [{ pageKey: b.pageKey }],
+        htmlId: "fake" }
+    ])
+    await requirements.settleRequirementDesignTurn(second, "success")
+    expect(await t.status(reqId)).toMatchObject({ pendingGeneration: { state: "awaiting_reply" } })
+    expect((await t.call("sync-manifest", { reqId, manifest: candidate })).manifest?.functions).toEqual([])
+    const repaired = await t.claim(item, threadId, "repair")
+    candidate.functions[1].designEvidence = [{ pageKey: b.pageKey, changeIds: ["change-one"] }]
+    candidate.functions.push({ id: "FR3", name: "Invalid map", file: "other.md", sourcePage: "outside",
+      designEvidence: [{ pageKey: a.pageKey }] })
+    writeCandidate(item.requirementPath, created.generationId!, candidate.functions, {
+      excludedDesignChanges: [{ pageKey: b.pageKey, changeId: "change-two", reason: "已确认的纯视觉调整" }]
+    })
+    await requirements.settleRequirementDesignTurn(repaired, "success")
+    expect(await t.status(reqId)).toMatchObject({ pendingGeneration: { state: "ready_to_sync" } })
+    expect((await t.call("begin-manifest-sync", { reqId, threadId, requestId: "real" })).success).toBe(true)
+    const synced = await t.call("sync-manifest", { reqId, threadId, requestId: "real", manifest: { forged: true } })
+    expect(synced.success, synced.error).toBe(true)
+    expect(synced.manifest).toMatchObject({
+      designGenerationId: created.generationId, prd: { htmlId: "", htmlFile: "", needDesign: "" },
+      excludedDesignChanges: [{ pageKey: b.pageKey, changeId: "change-two", reason: "已确认的纯视觉调整" }],
+      functions: [
+        { sourcePage: a.pageKey, prototypeDesignPageKey: a.pageKey, htmlId: a.selector.sessionId, htmlFile: a.page.htmlFile, needDesign: "1" },
+        { sourcePage: b.pageKey, designEvidence: [{ pageKey: b.pageKey, changeIds: ["change-one"] }], htmlFile: b.page.htmlFile },
+        { sourcePage: "outside", htmlId: "", htmlFile: "" }
+      ]
+    })
+    expect(synced.requirement?.source.design?.pendingGeneration).toBeUndefined()
+    expect(synced.requirement?.source.design?.pages.map(record => record.contentHash)).toEqual([a.page.snapshotHash, b.page.snapshotHash])
+    expect(await t.status(reqId)).toMatchObject({ pages: [
+      { freshness: "up_to_date", snapshotPreviewAvailable: true }, { freshness: "up_to_date" }
+    ] })
+  })
+
+  it("keeps accepted state on refresh, detects concurrent disk edits, and rejects a superseded thread", async () => {
+    const t = await setup("conflict")
+    const a = t.source("ds_refresh_delta", "delta")
+    const b = t.source("ds_replacement", "full")
+    const first = await t.create([a])
+    const item = first.requirement!, reqId = item.reqId
+    const thread = await t.bind(first)
+    const lease = await t.claim(item, thread, "round-one")
+    writeCandidate(item.requirementPath, first.generationId!, [
+      { id: "FR", file: "change.md", sourcePage: a.pageKey, designEvidence: [{ pageKey: a.pageKey, changeIds: ["change-one"] }] }
+    ])
+    await requirements.settleRequirementDesignTurn(lease, "success")
+    await t.call("begin-manifest-sync", { reqId, threadId: thread, requestId: "accept" })
+    expect((await t.call("sync-manifest", { reqId, threadId: thread, requestId: "accept", manifest: {} })).success).toBe(true)
+    a.page.summary.state = "unchanged"
+    a.page.snapshotHash = "reverted-snapshot"
+    expect((await t.call("refresh-design-source", { reqId, commandId: "reverted" })).code).toBe("NO_CHANGES")
+    expect(await t.status(reqId)).toMatchObject({ pages: [{ freshness: "changed", state: "unchanged" }] })
+    const refreshed = await t.call("refresh-design-source", { reqId, commandId: "replace",
+      expectedGenerationId: first.generationId, replacements: [{ pageKey: a.pageKey, selector: b.selector, snapshotToken: b.snapshotToken }] })
+    expect(refreshed.success, refreshed.error).toBe(true)
+    expect(refreshed.draft).toBeTruthy()
+    expect(refreshed.draft).not.toContain(refreshed.generationId!)
+    expect((await t.call("refresh-design-source", { reqId, commandId: "replace",
+      expectedGenerationId: first.generationId, replacements: [{ pageKey: a.pageKey, selector: b.selector, snapshotToken: b.snapshotToken }]
+    })).generationId).toBe(refreshed.generationId)
+    expect(refreshed.requirement?.source.design?.pages[0].contentHash).not.toBe("reverted-snapshot")
+    const refreshedThread = await t.bind(refreshed, "new-clarification-thread")
+    const active = await t.claim(item, refreshedThread, "round-two")
+    writeCandidate(item.requirementPath, refreshed.generationId!, [
+      { id: "new", file: "replacement.md", sourcePage: b.pageKey, designEvidence: [{ pageKey: b.pageKey }] }
+    ])
+    await requirements.settleRequirementDesignTurn(active, "success")
+    await t.call("begin-manifest-sync", { reqId, threadId: refreshedThread, requestId: "external-change" })
+    writeFileSync(join(item.requirementPath, "prd", "replacement.md"), "External edit")
+    expect((await t.call("sync-manifest", { reqId, threadId: refreshedThread, requestId: "external-change", manifest: {} })).code)
+      .toBe("STALE_MANIFEST")
+    expect(readFileSync(join(item.requirementPath, "prd", "replacement.md"), "utf8")).toBe("External edit")
+    const existing = await t.call("sync-manifest", { reqId, manifest: {} })
+    expect(existing.manifest?.designGenerationId).toBe(first.generationId)
+    const newRound = await t.call("refresh-design-source", { reqId, commandId: "supersede",
+      replacements: [{ pageKey: a.pageKey, selector: b.selector, snapshotToken: b.snapshotToken }] })
+    expect(newRound.success, newRound.error).toBe(true)
+    await expect(t.claim(item, refreshedThread, "old-queue")).rejects.toMatchObject({ code: "STALE_SNAPSHOT" })
+  })
+
+  it("restores accepted PRD files on a canceled generation and releases the lease", async () => {
+    const t = await setup("cancel")
+    const source = t.source("ds_abort_source", "full")
+    const first = await t.create([source])
+    const item = first.requirement!, reqId = item.reqId
+    const oldThread = await t.bind(first)
+    const firstTurn = await t.claim(item, oldThread, "complete")
+    const functions = [{ id: "FR1", file: "function.md", sourcePage: source.pageKey,
+      designEvidence: [{ pageKey: source.pageKey }] }]
+    writeCandidate(item.requirementPath, first.generationId!, functions)
+    await requirements.settleRequirementDesignTurn(firstTurn, "success")
+    await t.call("begin-manifest-sync", { reqId, threadId: oldThread, requestId: "accepted" })
+    expect((await t.call("sync-manifest", { reqId, threadId: oldThread, requestId: "accepted", manifest: {} })).success).toBe(true)
+    const md = join(item.requirementPath, "prd", "function.md")
+    await t.call("save-prd-file", { reqId, filePath: "function.md", content: "Accepted user edits" })
+    const next = await t.call("refresh-design-source", { reqId, commandId: "refresh-cancel" })
+    const newThread = await t.bind(next, "abort-new-thread")
+    const active = await t.claim(item, newThread, "interrupted")
+    writeCandidate(item.requirementPath, next.generationId!, functions)
+    await requirements.settleRequirementDesignTurn(active, "failed")
+    expect(readFileSync(md, "utf8")).toBe("Accepted user edits")
+    expect(JSON.parse(readFileSync(join(item.requirementPath, "prd", "prd-manifest.json"), "utf8")).designGenerationId)
+      .toBe(first.generationId)
+    const retry = await t.claim(item, newThread, "try-again")
+    expect(retry.generationId).toBe(next.generationId)
+    await requirements.settleRequirementDesignTurn(retry, "failed")
+  })
+
+  it("rejects syncing a bound canvas into Markdown", async () => {
+    const t = await setup("canvas-guard")
+    const source = t.source("ds_sync_canvas_guard", "full", "ready", "canvas")
+    const created = await t.create([source])
+    const item = created.requirement!, reqId = item.reqId
+    const threadId = await t.bind(created)
+    const active = await t.claim(item, threadId, "canvas-candidate")
+    writeCandidate(item.requirementPath, created.generationId!, [
+      { id: "C1", file: "canvas.md", sourcePage: source.pageKey, designEvidence: [{ pageKey: source.pageKey }] }
+    ])
+    await requirements.settleRequirementDesignTurn(active, "success")
+    await t.call("begin-manifest-sync", { reqId, threadId, requestId: "canvas" })
+    const accepted = await t.call("sync-manifest", { reqId, threadId, requestId: "canvas", manifest: {} })
+    expect(accepted.success, accepted.error).toBe(true)
+    expect((await t.call("sync-prototype-to-prd", { reqId, prdFilePath: "canvas.md", designPageKey: source.pageKey,
+      expectedManifestHash: accepted.manifestHash })).code).toBe("INVALID_REQUEST")
+  })
+
+  it("uses bound pages for cross-workspace export, protects assets as a unit, and clears only bindings", async () => {
+    const t = await setup("prototype")
+    const page = t.source("ds_bound_prototype", "full")
+    const created = await t.create([page])
+    const item = created.requirement!, reqId = item.reqId
+    const thread = await t.bind(created)
+    const turn = await t.claim(item, thread, "ready")
+    writeCandidate(item.requirementPath, created.generationId!, [
+      { id: "FR1", file: "one.md", sourcePage: page.pageKey, designEvidence: [{ pageKey: page.pageKey }] },
+      { id: "FR2", file: "two.md", sourcePage: page.pageKey, designEvidence: [{ pageKey: page.pageKey }] }
+    ])
+    await requirements.settleRequirementDesignTurn(turn, "success")
+    await t.call("begin-manifest-sync", { reqId, threadId: thread, requestId: "auto" })
+    const accepted = await t.call("sync-manifest", { reqId, threadId: thread, requestId: "auto", manifest: {} })
+    expect(accepted.success, accepted.error).toBe(true)
+    expect(accepted.manifest?.functions.map(fn => fn.htmlId)).toEqual(["", ""])
+    const bindInput = { reqId, workspacePath: item.requirementPath, requirementFilePath: join(item.requirementPath, "prd", "one.md"),
+      designPageKey: page.pageKey, expectedManifestHash: accepted.manifestHash }
+    expect((await t.call("update-function-html", { ...bindInput, expectedManifestHash: "stale" })).code).toBe("STALE_MANIFEST")
+    const bound = await t.call("update-function-html", bindInput)
+    expect(bound.success, bound.error).toBe(true)
+    expect(bound.manifest?.functions[0]).toMatchObject({ htmlId: page.selector.sessionId, htmlFile: page.page.htmlFile })
+    const args = { reqId, prdFilePath: "/prd/one.md", designPageKey: page.pageKey, expectedManifestHash: bound.manifestHash }
+    expect((await t.call("sync-prototype-to-prd", { ...args, prdFilePath: "two.md" })).code).toBe("ACCESS_DENIED")
+    expect((await t.call("sync-prototype-to-prd", { reqId, prdFilePath: "one.md",
+      workspacePath: item.requirementPath, prototypeFilePath: page.page.htmlFile })).error).toMatch(/超出当前工作区/)
+    const synced = await t.call("sync-prototype-to-prd", args)
+    expect(synced).toMatchObject({ success: true, sourceRevision: "live" })
+    t.sources.get(page.selector.sessionId)!.live = false
+    expect(await t.call("sync-prototype-to-prd", args)).toMatchObject({ success: true, sourceRevision: "snapshot" })
+    const md = join(item.requirementPath, "prd", "one.md")
+    const markdown = readFileSync(md, "utf8")
+    expect(markdown.match(/requirement-prototype-html:start/g)).toHaveLength(1)
+    expect((await t.call("save-prd-file", { reqId, filePath: "one.md", content: markdown + "\n# Keep" })).success).toBe(true)
+    const matched = /\[原型 HTML\]\((.+)\)/.exec(markdown)!
+    const exported = resolve(item.requirementPath, "prd", matched[1])
+    expect(readFileSync(resolve(exported, "../page.css"), "utf8")).toBe(".title{color:red}")
+    const cleared = await t.call("clear-design", { reqId })
+    expect(cleared.requirement?.source.design?.pages[0].reviewSnapshot?.generationId).toBe(created.generationId)
+    expect(cleared.manifest?.functions[0].prototypeDesignPageKey).toBeUndefined()
+    const { getOpenworkDir } = await import("../storage")
+    expect(existsSync(join(getOpenworkDir(), "requirements", "design-review", reqId))).toBe(true)
+    expect((await t.call("delete", reqId)).success).toBe(true)
+    expect(existsSync(join(getOpenworkDir(), "requirements", "design-review", reqId))).toBe(false)
+    expect(existsSync(page.page.htmlFile)).toBe(true)
   })
 })

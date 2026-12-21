@@ -1,3 +1,7 @@
+import {
+  REQUIREMENT_DESIGN_HANDOFF_CHANNEL,
+  type RequirementDesignHandoffResult
+} from "../../../shared/requirement-design-review"
 import type { Thread } from "@/types"
 import { PRODUCT_EVENTS } from "../../../shared/product-mode-operations"
 import type {
@@ -17,6 +21,7 @@ export type RequirementDevelopmentIntent = {
   action: "create-development"
   /** False when quick start only supplies development context and has no requirement conversation. */
   linkedToRequirement?: boolean
+  resolveDesignPrototypes?: boolean
   requirementId: string
   requirementTitle: string
   prompt: string
@@ -253,13 +258,47 @@ export function resolveRequirementDevelopmentFiles(
   )
   const prototypeFilePaths = [
     current.prd.htmlFile,
-    ...current.functions.map((item) => item.htmlFile)
+    ...current.functions.filter(item => !requirement.designSource || !item.prototypeDesignPageKey)
+      .map((item) => item.htmlFile)
   ]
     .map((path) => path.trim())
     .filter(Boolean)
     .map((path) => absoluteRequirementFilePath(requirementWorkspacePath, path))
 
   return { requirementFilePath, prototypeFilePaths: [...new Set(prototypeFilePaths)] }
+}
+
+export async function resolveRequirementDevelopmentHandoff(
+  intent: RequirementDevelopmentIntent,
+  resolve = (reqId: string): Promise<RequirementDesignHandoffResult> =>
+    window.electron.ipcRenderer.invoke(REQUIREMENT_DESIGN_HANDOFF_CHANNEL, reqId) as Promise<RequirementDesignHandoffResult>
+): Promise<{ intent: RequirementDevelopmentIntent; usedSnapshot?: boolean; warning?: string }> {
+  if (!intent.resolveDesignPrototypes) return { intent }
+  try {
+    const result = await resolve(intent.requirementId)
+    if (!result.success) return { intent, warning: `原型暂不可用，已继续交接 PRD。${result.error}` }
+    const prototypeFilePaths = [...new Set([
+      ...intent.prototypeFilePaths,
+      ...result.prototypes.flatMap(prototype => prototype.revision === "missing" ? [] : [prototype.path])
+    ])]
+    const missing = result.prototypes.flatMap(prototype => prototype.revision === "missing" ? [prototype.title] : [])
+    return {
+      intent: {
+        ...intent,
+        prototypeFilePaths,
+        hasPrototype: prototypeFilePaths.length > 0,
+        prompt: buildRequirementDevelopmentPrompt({
+          title: intent.requirementTitle,
+          requirementFilePath: intent.requirementFilePath,
+          prototypeFilePaths
+        })
+      },
+      usedSnapshot: result.prototypes.some(prototype => prototype.revision === "snapshot"),
+      warning: missing.length ? `以下原型及快照缺失，已继续交接 PRD。${missing.join("、")}` : undefined
+    }
+  } catch {
+    return { intent, warning: "暂时无法读取设计原型，已继续交接 PRD。" }
+  }
 }
 
 export function buildRequirementDevelopmentPrompt(input: {

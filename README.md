@@ -165,7 +165,7 @@ npm run dist
 
 Windows 打包会下载并校验固定版本的 MinGit，供系统 Git 较旧时执行任务提交。安装包包含完整的 MinGit 及其许可证。使用旧版 Git 进行本地开发或 E2E 测试前，运行 `npm run prepare:task-commit-git` 准备同一份运行时。[Git for Windows 官方发行包](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.1)
 
-Apple Silicon Mac（ARM64，macOS 13+）本地可使用 `npm run dist:mac` 生成 DMG 和应用 ZIP；CI、签名、公证及包内校验说明见 [macOS 打包说明](docs/macos-packaging.md)。
+Apple Silicon Mac（ARM64，macOS 12.0+）可使用 `npm run dist:mac` 生成 DMG 和应用 ZIP。本地打包与 CI 使用 `MACOSX_DEPLOYMENT_TARGET=12.0`。如果旧版提示需要 macOS 13.0，请从新版 DMG 或 ZIP 直接安装应用。[macOS 打包说明](docs/macos-packaging.md)
 
 macOS ARM64 也可通过 **Build Electron App** 构建面向在线更新的完整应用 ZIP 与元数据清单，并复用应用内“检查更新”完成下载、重启和整包替换；发布配置与验收步骤见 [macOS 在线更新发布](docs/macos-online-update.md)。
 

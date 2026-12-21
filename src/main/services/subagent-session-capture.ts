@@ -117,13 +117,19 @@ function recordSnapshot(key: string, session: CapturedSession, snapshot: unknown
 }
 
 /** Callbacks see original graph messages, before UI projection and compaction. */
-export function subagentSessionCallbacks(callbacks?: Callbacks): Callbacks | undefined {
+export function subagentSessionCallbacks(callbacks?: Callbacks, onStart?: () => void): Callbacks | undefined {
   const scope = context.getStore()
   if (!scope) return callbacks
   class SessionObserver extends BaseCallbackHandler {
     name = "subagent-session-export"
     handleChainStart(_chain: unknown, inputs: Record<string, unknown>): void {
       recordSnapshot(scope!.key, scope!.session, inputs)
+      // One observer per invocation, many nested chains. Keep collecting every snapshot.
+      if (onStart) {
+        const notify = onStart
+        onStart = undefined
+        notify()
+      }
     }
     handleChainEnd(outputs: Record<string, unknown>): void {
       recordSnapshot(scope!.key, scope!.session, outputs)

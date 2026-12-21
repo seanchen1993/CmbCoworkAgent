@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import type { Worker } from "node:worker_threads"
 import { extname } from "node:path"
 import { attachmentExtensions, attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES,
@@ -52,6 +53,7 @@ function cancelledError(message = "File attachment parsing was cancelled"): Erro
 }
 
 export class FileAttachmentParserClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private nextRequestId = 1
   private closing = false
@@ -139,12 +141,20 @@ export class FileAttachmentParserClient {
       this.active = job
       try {
         if (!this.worker) {
-          const worker = await this.workerFactory()
+          const worker = await this.idle.open(this.workerFactory)
           const forget = () => { if (this.worker === worker) this.worker = null }
           worker.on("error", forget)
           worker.once("exit", forget)
-          worker.unref()
           this.worker = worker
+          if (!this.closing) {
+            this.idle.watch(worker, () => {
+              if (this.worker !== worker || this.active || this.queue.length) return false
+              this.worker = null
+              return true
+            })
+          }
+          // The idle watcher adds a persistent message listener, which refs the port.
+          worker.unref()
         }
         if (!job.cancelled) job.resolve(await this.execute(this.worker, job))
       } catch (error) {
@@ -194,6 +204,7 @@ export class FileAttachmentParserClient {
       timer = setTimeout(timeout, 150)
       timer.unref()
     }
+    worker.ref()
     worker.on("message", receive)
     worker.once("error", result.reject)
     worker.once("exit", exit)
@@ -214,6 +225,7 @@ export class FileAttachmentParserClient {
       worker.off("message", receive)
       worker.off("error", result.reject)
       worker.off("exit", exit)
+      worker.unref()
       if (terminate) {
         this.worker = null
         await worker.terminate()
@@ -223,8 +235,9 @@ export class FileAttachmentParserClient {
 
   async close(): Promise<void> {
     this.closing = true
+    this.idle.stop()
     for (const job of this.latestRequests.values()) this.cancel(job)
-    await Promise.all([this.draining, this.smallTextLane?.close()])
+    await Promise.all([this.draining, this.smallTextLane?.close(), this.idle.waitForRetirement()])
     const worker = this.worker
     this.worker = null
     if (worker) await worker.terminate()

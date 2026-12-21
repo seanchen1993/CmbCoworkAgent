@@ -21,7 +21,8 @@ import {
 } from "../../../../shared/agent-output-style"
 
 interface OutputStyleSwitcherProps {
-  threadId: string
+  threadId?: string
+  session?: { style: AgentOutputStyle; update: (style: AgentOutputStyle) => Promise<unknown> }
   disabled?: boolean
 }
 
@@ -87,6 +88,7 @@ export const OutputStyleSwitcher = memo(OutputStyleSwitcherImpl)
 
 function OutputStyleSwitcherImpl({
   threadId,
+  session,
   disabled = false
 }: OutputStyleSwitcherProps): JSX.Element {
   const threads = useAppStore((state) => state.threads)
@@ -98,7 +100,7 @@ function OutputStyleSwitcherImpl({
     () => threads.find((thread) => thread.thread_id === threadId) ?? null,
     [threadId, threads]
   )
-  const currentStyle = resolveThreadOutputStyle(currentThread?.metadata)
+  const currentStyle = session?.style ?? resolveThreadOutputStyle(currentThread?.metadata)
   const activeOption =
     OUTPUT_STYLE_OPTIONS.find((option) => option.value === currentStyle) ?? OUTPUT_STYLE_OPTIONS[0]
   const ActiveIcon = activeOption.icon
@@ -113,7 +115,8 @@ function OutputStyleSwitcherImpl({
 
       setPendingStyle(nextStyle)
       try {
-        await patchThreadMetadata(threadId, {
+        if (session) await session.update(nextStyle)
+        else if (threadId) await patchThreadMetadata(threadId, {
           set: {
             outputStyle: nextStyle,
             // Preserve compatibility with builds that only understand the old flag.
@@ -130,7 +133,7 @@ function OutputStyleSwitcherImpl({
         setPendingStyle(null)
       }
     },
-    [currentStyle, disabled, patchThreadMetadata, pendingStyle, threadId]
+    [currentStyle, disabled, patchThreadMetadata, pendingStyle, session, threadId]
   )
 
   return (
@@ -142,7 +145,7 @@ function OutputStyleSwitcherImpl({
           size="sm"
           disabled={disabled || Boolean(pendingStyle)}
           aria-label={`当前会话表达风格：${activeOption.label}`}
-          title={`当前会话表达风格：${activeOption.label}（仅 Solo/Multi）`}
+          title={`当前会话表达风格：${activeOption.label}${session ? "" : "（仅 Solo/Multi）"}`}
           className={cn(
             "h-8 gap-1.5 px-1.5 text-xs transition-colors hover:bg-muted/60",
             activeOption.iconClassName

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { parse, serialize, type DefaultTreeAdapterMap } from "parse5"
-import * as cssTree from "css-tree"
+import type { CssNode, StringNode, Url } from "css-tree"
 import type { DesignImportWarning } from "../../../shared/design-url-import"
 
 type HtmlNode = DefaultTreeAdapterMap["node"]
@@ -415,14 +415,16 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
     binding.asset = { task, hash }
   }
 
+  let syntax: typeof import("css-tree") | undefined
   const discoverCss = (
+    cssTree: typeof import("css-tree"),
     css: string,
     base: string,
     owner: string,
     inline = false,
     parent?: string
   ): PreparedCss => {
-    let ast: cssTree.CssNode
+    let ast: CssNode
     try {
       ast = cssTree.parse(css, {
         parseCustomProperty: true,
@@ -432,7 +434,7 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
       warn("css_parse", "部分样式无法解析，已省略以避免残留远程引用。")
       return { bindings: [], render: () => "" }
     }
-    const urls = new Map<cssTree.Url | cssTree.StringNode, (() => void) | undefined>()
+    const urls = new Map<Url | StringNode, (() => void) | undefined>()
     cssTree.walk(ast, {
       visit: "Atrule",
       enter(node, item, list) {
@@ -486,7 +488,9 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
         if (!task) return
         try {
           await (task.stylesheet ??= loadAsset(task).then(async ({ content, finalUrl }) => {
+            const cssTree = (syntax ??= await import("css-tree/dist/csstree.esm"))
             const css = discoverCss(
+              cssTree,
               content.toString("utf8"),
               finalUrl,
               task.owner,
@@ -568,7 +572,7 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
   }
 
   let documentBytes = 0
-  const discoverDocument = (html: string, base: string, owner: string) => {
+  const discoverDocument = async (html: string, base: string, owner: string) => {
     documentBytes += Buffer.byteLength(html)
     if (documentBytes > 15 * 1024 * 1024) throw new Error("文档总大小超过 15MB")
     const document = parse(html)
@@ -610,7 +614,8 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
             continue
           }
           if (attr.name === "style") {
-            addStyle(discoverCss(attr.value, base, owner, true), (value) => {
+            const cssTree = (syntax ??= await import("css-tree/dist/csstree.esm"))
+            addStyle(discoverCss(cssTree, attr.value, base, owner, true), (value) => {
               attr.value = value
             })
           }
@@ -654,7 +659,8 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
           for (const child of element.childNodes) {
             if (child.nodeName !== "#text") continue
             const node = child as DefaultTreeAdapterMap["textNode"]
-            addStyle(discoverCss(node.value, sheetBase?.value ?? base, owner), (value) => {
+            const cssTree = (syntax ??= await import("css-tree/dist/csstree.esm"))
+            addStyle(discoverCss(cssTree, node.value, sheetBase?.value ?? base, owner), (value) => {
               node.value = value.replace(/<\/style/gi, "\\3c /style")
             })
           }
@@ -732,13 +738,13 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
   optionalSignal.addEventListener("abort", pump, { once: true })
   try {
     signal.throwIfAborted()
-    const main = discoverDocument(options.html, options.pageUrl, "main")
+    const main = await discoverDocument(options.html, options.pageUrl, "main")
     const [, preparedChildren] = await Promise.all([
       prepareStylesheets(main.bindings, "main"),
       Promise.all(
         [...frames.values()].map(async (frame) => {
           try {
-            const child = discoverDocument(frame.html, frame.baseUrl ?? frame.url, frame.id)
+            const child = await discoverDocument(frame.html, frame.baseUrl ?? frame.url, frame.id)
             await prepareStylesheets(child.bindings, frame.id)
             return { id: frame.id, ...child }
           } catch (error) {

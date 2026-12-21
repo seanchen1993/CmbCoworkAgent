@@ -67,6 +67,50 @@ function textBytes(value: string): ArrayBuffer {
 }
 
 describe("file attachment parser worker", () => {
+  it("keeps the event loop alive only while a parse is running", async () => {
+    const ports = () => process.getActiveResourcesInfo().filter(name => name === "MessagePort").length
+    const before = ports()
+    const worker = new Worker(workerBundlePath)
+    const client = new FileAttachmentParserClient(async () => worker)
+    clients.push(client)
+    const active = new Promise<number>(resolve => worker.once("online", () => resolve(ports())))
+    const result = client.parse(
+      { kind: "bytes", fileName: "note.txt", bytes: textBytes("ok") }, 100, "note"
+    )
+    expect(await active).toBeGreaterThan(before)
+    expect((await result).content).toBe("ok")
+    expect(ports()).toBe(before)
+  })
+
+  it("retires both upload lanes only when idle and reopens them for the next files", async () => {
+    const workers: Worker[] = []
+    const client = new FileAttachmentParserClient(async () => {
+      const worker = new Worker(workerBundlePath)
+      workers.push(worker)
+      return worker
+    }, 120_000, true)
+    clients.push(client)
+    const parseBoth = () => Promise.all(["note.txt", "page.html"].map(fileName =>
+      client.parse({ kind: "bytes", fileName, bytes: textBytes("hello") }, 100, fileName)
+    ))
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      await parseBoth()
+      expect(workers).toHaveLength(2)
+      await vi.advanceTimersByTimeAsync(59_999)
+      expect(workers.every(worker => worker.threadId !== -1)).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      const results = await parseBoth()
+      expect(workers).toHaveLength(4)
+      expect(workers.slice(0, 2).every(worker => worker.threadId === -1)).toBe(true)
+      expect(results.map(result => result.content)).toEqual(["hello", "hello"])
+      await client.close()
+      expect(workers.every(worker => worker.threadId === -1)).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("returns only an independent, bounded reading copy beside an unchanged model excerpt", async () => {
     const client = createClient()
     const read = vi.fn<CaptureDraftPreview>()

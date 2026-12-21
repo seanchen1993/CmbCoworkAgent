@@ -1,5 +1,6 @@
 import { createHash } from "crypto"
-import { AIMessage } from "@langchain/core/messages"
+import { AIMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
+import { isCommand } from "@langchain/langgraph"
 import { createMiddleware } from "langchain"
 import {
   isShellTaskMonitorToolName,
@@ -26,7 +27,7 @@ const MAX_ARG_DEPTH = 8
 const MAX_ARG_COLLECTION_ITEMS = 40
 const MAX_HASH_NODES = 4096
 const MAX_ARG_STRING_BYTES = 1024 * 1024
-const MAX_HASH_BYTES = 4 * 1024 * 1024
+export const MAX_HASH_BYTES = 4 * 1024 * 1024
 const MAX_TOOL_CALL_BATCH_ITEMS = 128
 const MAX_DISPLAY_TOOL_NAMES = 8
 const MIN_BLOCKING_TASK_OUTPUT_TIMEOUT_MS = 1000
@@ -205,6 +206,101 @@ function hashUnknown(
     return updateHash(hash, "}", budget)
   } finally {
     seen.delete(object)
+  }
+}
+
+/** One shared limit per batch, even when each call needs its own digest.
+ * Unlike stationarity, keep exact tool names and do not fold monitor aliases. */
+function createBatchDigest() {
+  const budget = { remainingNodes: MAX_HASH_NODES, remainingBytes: MAX_HASH_BYTES }
+  return (value: unknown): string | undefined => {
+    const hash = createHash("sha256")
+    if (!hashUnknown(hash, value, new WeakSet(), budget)) return
+    return hash.digest("hex")
+  }
+}
+
+/** Owned by one foreground actor for one turn. Only compare actual tool
+ * receipts still present in the prepared request, never history repairs. */
+export class RepeatedToolResults {
+  private receipts?: WeakSet<object>
+  private history: Set<string>[] = []
+  private warned = new Set<string>()
+  private remaining = 3
+
+  record(result: unknown, todoCallId?: string): void {
+    if (!this.remaining) return
+    this.receipts ??= new WeakSet()
+    // The built-in todo tool wraps its receipt in a Command. It is exempt
+    // from warnings, but its receipt still completes the other calls' batch.
+    if (todoCallId && isCommand(result)) {
+      const messages = !Array.isArray(result.update) && result.update?.messages
+      if (!Array.isArray(messages) || messages.length !== 1 || messages[0]?.tool_call_id !== todoCallId) return
+      result = messages[0]
+    }
+    if (ToolMessage.isInstance(result)) this.receipts.add(result)
+  }
+
+  // A turn reminder clones the last tool result. Only its real source can
+  // qualify the copy, whose final model-visible content is hashed in consume.
+  inheritReceipt(source: ToolMessage, copy: ToolMessage): void {
+    if (this.receipts?.has(source)) this.receipts.add(copy)
+  }
+
+  clearHistory = (): void => {
+    this.receipts = undefined
+    this.history.length = 0
+    this.warned.clear()
+  }
+
+  consume(messages: readonly BaseMessage[]): string | undefined {
+    const receipts = this.receipts
+    if (!receipts) return
+    this.receipts = undefined
+    const batch = new Set<string>()
+    this.history.push(batch)
+    if (this.history.length > 10) this.history.shift()
+    const results = new Map<string, ToolMessage>()
+    let i = messages.length - 1
+    while (i >= 0) {
+      const message = messages[i]
+      if (!ToolMessage.isInstance(message)) break
+      const id = message.tool_call_id
+      if (!id || results.has(id) || !receipts.has(message) ||
+          results.size >= MAX_TOOL_CALL_BATCH_ITEMS) return
+      results.set(id, message)
+      i--
+    }
+    const reply = messages[i]
+    if (!results.size || !AIMessage.isInstance(reply) ||
+        reply.tool_calls?.length !== results.size) return
+    const digest = createBatchDigest()
+    const repeated = new Map<string, string>()
+    for (const { id, name, args } of reply.tool_calls) {
+      const result = id && results.get(id)
+      if (!result || (result.name && result.name !== name)) {
+        batch.clear()
+        return
+      }
+      results.delete(id!)
+      if (isShellTaskMonitorToolName(name) || !/^[A-Za-z0-9_.-]{1,100}$/.test(name) ||
+          /(?:^|_)(?:task|todos|scheduler|monitor|wait|poll|status)(?:_|$)/i.test(name)) continue
+      const key = digest([name, args, result.content])
+      if (!key || batch.has(key)) continue
+      if (!this.warned.has(key) && this.history.some(previous => previous.has(key))) repeated.set(key, name)
+      batch.add(key)
+    }
+    if (!repeated.size) return
+    const names = new Set<string>()
+    for (const [key, name] of repeated) {
+      this.warned.add(key)
+      names.add(name)
+      if (--this.remaining === 0) {
+        this.clearHistory()
+        break
+      }
+    }
+    return "工具 " + [...names].join("、") + " 的同参调用已得到相同结果，请复用已有结果或换一种方法。有意等待变化时可继续。"
   }
 }
 

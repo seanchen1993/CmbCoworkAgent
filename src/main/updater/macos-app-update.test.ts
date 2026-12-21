@@ -1,22 +1,67 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { execFileSync } from "node:child_process"
+import { execFileSync, type ExecFileOptions } from "node:child_process"
+import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  writeFile
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import AdmZip from "adm-zip"
+import macosCompatibility from "../../../scripts/macos-compatibility.cjs"
 
-const state = vi.hoisted(() => ({ version: "1.0.1", root: "", quit: vi.fn() }))
+const state = vi.hoisted(() => ({
+  version: "1.0.1",
+  root: "",
+  quit: vi.fn(),
+  assess: vi.fn(),
+  swap: vi.fn(),
+  mockVerification: false
+}))
 vi.mock("electron", () => ({ app: { getVersion: () => state.version, quit: state.quit } }))
 vi.mock("./logger", () => ({ updaterLog: { log: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 vi.mock("./downloader", () => ({ getUpdatesDir: () => join(state.root, "updates") }))
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>()
+  const { promisify } = await import("node:util")
+  const execute = promisify(actual.execFile)
+  return {
+    ...actual,
+    execFile: Object.assign(actual.execFile.bind(null), {
+      [promisify.custom]: (file: string, args: string[], options: ExecFileOptions) => {
+        if (file === "/usr/sbin/spctl") return state.assess(file, args, options)
+        if (state.mockVerification && file === "/usr/bin/codesign") {
+          return Promise.resolve({
+            stdout: "",
+            stderr:
+              args[0] === "-d"
+                ? `CDHash=${"a".repeat(40)}\ndesignated => identifier "com.cmbdevclaw.updater-fixture"`
+                : ""
+          })
+        }
+        return execute(file, args, options)
+      }
+    }),
+    spawn: (...args: Parameters<typeof actual.spawn>) =>
+      state.mockVerification ? state.swap(...args) : actual.spawn(...args)
+  }
+})
 
 import {
   checkMacAppUpdateStartup,
   generateMacAppSwapScript,
   getMacAppBundlePath,
+  installMacAppUpdate,
   macUpdateSignatureRequirement,
   markMacAppUpdateReady,
+  rollbackMacAppUpdate,
   validateMacUpdateArchive
 } from "./macos-app-update"
 
@@ -31,6 +76,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await rm(root, { recursive: true, force: true })
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
 async function archive(files: Array<{ path: string; target?: string }>): Promise<string> {
@@ -166,6 +212,149 @@ describe("macOS update readiness receipt", () => {
     await markMacAppUpdateReady()
     expect(JSON.parse(await readFile(markerPath, "utf8"))).toEqual({ ...receipt, status: "ready" })
     expect(await checkMacAppUpdateStartup()).toEqual({})
+  })
+})
+
+describe.skipIf(process.platform !== "darwin")("macOS update compatibility before swap", () => {
+  const stopBeforeSwap = new Error("test intercepted the swap")
+  let installed: string
+  let candidate: string
+
+  async function appBundle(
+    bundle: string,
+    version: string,
+    minimumPlistEntries = ""
+  ): Promise<void> {
+    await mkdir(join(bundle, "Contents/MacOS"), { recursive: true })
+    await writeFile(join(bundle, "Contents/MacOS/Claw"), "fixture", { mode: 0o755 })
+    await writeFile(
+      join(bundle, "Contents/Info.plist"),
+      `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.cmbdevclaw.updater-fixture</string>
+<key>CFBundleExecutable</key><string>Claw</string>
+<key>CFBundleShortVersionString</key><string>${version}</string>
+${minimumPlistEntries}
+</dict></plist>`
+    )
+  }
+
+  async function install(minimumPlistEntries = ""): Promise<void> {
+    await appBundle(candidate, "1.0.2", minimumPlistEntries)
+    const zip = join(root, "candidate.zip")
+    execFileSync("/usr/bin/ditto", ["-c", "-k", "--norsrc", "--keepParent", candidate, zip])
+    const hash = createHash("sha256")
+      .update(await readFile(zip))
+      .digest("hex")
+    await installMacAppUpdate(zip, "1.0.2", hash)
+  }
+
+  function mockMachOMinimum(minOS: string): void {
+    macosCompatibility.readMachOSlices = vi.fn(() => [
+      { arch: process.arch, minOS, dylibs: [], rpaths: [] }
+    ])
+  }
+
+  const realReadMachOSlices = macosCompatibility.readMachOSlices
+
+  beforeEach(async () => {
+    installed = join(root, "Claw.app")
+    candidate = join(root, "Candidate.app")
+    await appBundle(installed, state.version)
+    vi.stubGlobal(
+      "process",
+      Object.assign(Object.create(process), {
+        resourcesPath: join(installed, "Contents/Resources"),
+        getSystemVersion: () => "12.2.1"
+      })
+    )
+    state.mockVerification = true
+    state.assess.mockResolvedValue({
+      stdout: "",
+      stderr: "candidate: accepted\nsource=Notarized Developer ID\n"
+    })
+    state.swap.mockImplementation(() => {
+      throw stopBeforeSwap
+    })
+    mockMachOMinimum("12.2.1")
+  })
+
+  afterEach(() => {
+    state.mockVerification = false
+    state.assess.mockReset()
+    state.swap.mockReset()
+    state.quit.mockClear()
+    macosCompatibility.readMachOSlices = realReadMachOSlices
+  })
+
+  it("accepts a notarized assessment on stderr and an omitted plist minimum", async () => {
+    await expect(install()).rejects.toBe(stopBeforeSwap)
+    expect(state.assess).toHaveBeenCalledExactlyOnceWith(
+      "/usr/sbin/spctl",
+      [
+        "--assess",
+        "--type",
+        "execute",
+        "--verbose=4",
+        expect.stringContaining("/payload/Candidate.app")
+      ],
+      expect.objectContaining({ timeout: 60_000 })
+    )
+    expect(state.swap).toHaveBeenCalledTimes(1)
+    expect(state.quit).not.toHaveBeenCalled()
+  })
+
+  it("rejects a failed assessment even when stderr reports a notarized source", async () => {
+    const failure = Object.assign(new Error("assessment rejected"), {
+      code: 3,
+      stderr: "source=Notarized Developer ID"
+    })
+    state.assess.mockRejectedValue(failure)
+    await expect(install()).rejects.toBe(failure)
+    expect(state.swap).not.toHaveBeenCalled()
+  })
+
+  it.each(["source=Developer ID", "source=Notarized Developer ID (override)"])(
+    "rejects a successful assessment with %s",
+    async (stderr) => {
+      state.assess.mockResolvedValue({ stdout: "", stderr })
+      await expect(install()).rejects.toThrow("已通过 Apple 公证")
+      expect(state.swap).not.toHaveBeenCalled()
+    }
+  )
+
+  it("rejects a malformed optional plist minimum", async () => {
+    await expect(install("<key>LSMinimumSystemVersion</key><integer>12</integer>")).rejects.toThrow(
+      /invalid macOS version/
+    )
+    expect(state.assess).not.toHaveBeenCalled()
+    expect(state.swap).not.toHaveBeenCalled()
+  })
+
+  it("rejects a greater architecture-specific floor before replacing the installed app", async () => {
+    const arch = process.arch === "x64" ? "x86_64" : process.arch
+    const minimums = `<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>LSMinimumSystemVersionByArchitecture</key><dict><key>${arch}</key><string>13.0</string></dict>`
+    await expect(install(minimums)).rejects.toThrow("macOS 13.0")
+    expect(state.assess).not.toHaveBeenCalled()
+    expect(state.swap).not.toHaveBeenCalled()
+    expect(await readdir(root)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^\.cmbdevclaw-update-/)])
+    )
+    expect(await readFile(join(installed, "Contents/Info.plist"), "utf8")).toContain(state.version)
+  })
+
+  it("rejects rollback when its Mach-O floor exceeds the host version", async () => {
+    await appBundle(
+      `${installed}.bak`,
+      "1.0.0",
+      "<key>LSMinimumSystemVersion</key><string>12.0</string>"
+    )
+    mockMachOMinimum("12.2.2")
+    await expect(rollbackMacAppUpdate()).rejects.toThrow("macOS 12.2.2")
+    expect(state.assess).not.toHaveBeenCalled()
+    expect(state.swap).not.toHaveBeenCalled()
+    expect(existsSync(`${installed}.bak`)).toBe(true)
   })
 })
 

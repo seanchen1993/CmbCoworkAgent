@@ -97,6 +97,20 @@ try {
   }
 }
 
+// Reload can select a different chat. Older fixtures can be folded below
+// the first five workspace rows, and titles need not be unique.
+async function openAttachmentChat(page, threadId, title) {
+  const row = page.locator(`[data-sidebar-thread-id="${threadId}"]:visible`).first()
+  const expand = page.locator("aside:visible [data-sidebar-group]")
+    .getByRole("button", { name: /展开显示/ }).first()
+  // Restoring the sidebar can fold a previously visible row between lookup and click.
+  await expect(async () => {
+    if (!(await row.isVisible()) && await expand.isVisible()) await expand.click({ timeout: 2_000 })
+    await row.getByText(title, { exact: true }).click({ timeout: 2_000 })
+  }).toPass({ timeout: 30_000 })
+  await page.locator(`[data-chat-thread-id="${threadId}"]:visible`).first().waitFor()
+}
+
 async function verifyAllAttachments(page, bytes) {
   const docx = visualDocx([bytes, bytes, bytes, bytes])
   await writeFile(join(profile, "word.docx"), docx)
@@ -413,7 +427,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const threadId = await createThread(title)
     receivedImage = false
     await page.reload({ waitUntil: "domcontentloaded" })
-    await page.getByText(title, { exact: true }).first().click()
+    await openAttachmentChat(page, threadId, title)
     const chat = page.locator(`[data-chat-thread-id="${threadId}"]`)
     try { await verifyRoutedBotAttachment(page, bytes, modelRequests, skillQuestion, releaseSkillWorker) }
     finally { releaseSkillWorker() }
@@ -432,7 +446,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       "all four ordinary images must reach the real SDK HTTP request")
     await page.reload({ waitUntil: "domcontentloaded" })
     const saved = await page.evaluate(id => window.api.threads.get(id), threadId)
-    await page.getByText(saved.title, { exact: true }).first().click()
+    await openAttachmentChat(page, threadId, saved.title)
     await verifyQuestionImage(page, chat, 1, message, filename)
 
     const docQuestion = "Compare the figures in this report."
@@ -483,7 +497,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await verifyTextAttachmentDelivery(page, workspacePath, bytes, modelRequests, server.address().port, threadId)
     await verifyColdLegacyImageRouting(page, workspacePath, bytes, modelRequests, server.address().port)
     await page.reload({ waitUntil: "domcontentloaded" })
-    await page.getByText(saved.title, { exact: true }).first().click()
+    await openAttachmentChat(page, threadId, saved.title)
     const docMarker = chat.getByRole("button", { name: "滚动到第 2 次提问", exact: true })
     for (const n of [1, 20]) {
       const restored = docMessage.getByRole("button", { name: new RegExp("含 " + n + " 张图$") })
@@ -792,7 +806,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
     { title, botName, workspacePath }
   )
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText(title, { exact: true }).first().click()
+  await openAttachmentChat(page, thread, title)
   const chat = page.locator(`[data-chat-thread-id="${thread}"]`)
   await dropDeliveryFiles(page, chat.locator("textarea.composer-textarea"), [
     { filename: "archived.txt", bytes: Array.from(Buffer.from(text)) }])
@@ -1179,7 +1193,7 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
     return thread.thread_id
   }, { title, workspacePath, model })
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText(title, { exact: true }).first().click()
+  await openAttachmentChat(page, uiThread, title)
   const chat = page.locator(`[data-chat-thread-id="${uiThread}"]`)
   const composer = chat.locator("textarea.composer-textarea")
   async function dropDocument(filename, bytes) {
@@ -1349,7 +1363,7 @@ async function verifyColdLegacyImageRouting(page, workspacePath, png, requests, 
       }, { selected, original, workspacePath, title, question, png: Array.from(png) })
       const open = async () => {
         await page.reload({ waitUntil: "domcontentloaded" })
-        await page.getByText(title, { exact: true }).first().click()
+        await openAttachmentChat(page, fixture.threadId, title)
       }
       const waitSettled = async () => {
         const deadline = Date.now() + 90_000
@@ -1868,7 +1882,7 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   await openQuestionImage("latest", workMessage, workFilename)
   await page.reload({ waitUntil: "domcontentloaded" })
   const saved = await page.evaluate(id => window.api.threads.get(id), threadId)
-  await page.getByText(saved.title, { exact: true }).first().click()
+  await openAttachmentChat(page, threadId, saved.title)
   const ids = [
     await openQuestionImage(1, message, filename),
     await openQuestionImage("latest", workMessage, workFilename)
@@ -1933,7 +1947,7 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   assert.equal(retained.botAttachmentSubmission.recipients.length, 1)
   assert.equal(retained.handoffRequestedAt, undefined)
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText(saved.title, { exact: true }).first().click()
+  await openAttachmentChat(page, threadId, saved.title)
   await chat.locator("[data-chat-scroll-marker]").last().click()
   await refused.getByText(/发送被拒绝/).waitFor()
   const followUp = "Ordinary follow-up after unlinking the refused work"
@@ -2215,7 +2229,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
     })
   })
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText("Attachment smoke", { exact: true }).first().click()
+  await openAttachmentChat(page, threadId, "Attachment smoke")
   const chat = page.locator('[data-chat-thread-id="' + threadId + '"]')
   const composer = chat.locator("textarea.composer-textarea")
   const queue = chat.locator("[data-chat-queued-list]")
@@ -2485,7 +2499,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
     fixture.releaseStatus = undefined
   })
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText("Attachment smoke", { exact: true }).first().click()
+  await openAttachmentChat(page, threadId, "Attachment smoke")
   await waitForFixture(() => Boolean(globalThis.attachmentQueueFixture.releaseStatus))
   await composer.fill("Wait until the existing image settles")
   // Receipt recovery can start before the renderer stream is ready after reload.
@@ -2544,7 +2558,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
     await window.api.workspace.set(threadId, nextWorkspace)
   }, { threadId, workspacePath, nextWorkspace, png: Array.from(bytes) })
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText("Attachment smoke", { exact: true }).first().click()
+  await openAttachmentChat(page, threadId, "Attachment smoke")
   await chat.getByText(/图片消息属于原工作区或原会话/).waitFor()
   await queue.getByText(/Old workspace image/).locator("..").getByRole("button", { name: "删除", exact: true }).click()
   await waitForFixture(() => globalThis.attachmentQueueFixture.runs.length === 2)
@@ -2563,7 +2577,7 @@ async function verifyAttachmentCards(page, workspacePath, png, requests, dropCon
   }, workspacePath)
   await page.setViewportSize({ width: 1120, height: 820 })
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText("Attachment cards", { exact: true }).first().click()
+  await openAttachmentChat(page, threadId, "Attachment cards")
   const chat = page.locator('[data-chat-thread-id="' + threadId + '"]')
   const editor = chat.locator("textarea.composer-textarea")
   await editor.waitFor()
@@ -2609,7 +2623,7 @@ async function verifyAttachmentCards(page, workspacePath, png, requests, dropCon
       for (let i = 0; !calls() && i < 600; i++) await new Promise(resolve => setTimeout(resolve, 100))
       assert.equal(calls(), 1)
       await page.reload({ waitUntil: "domcontentloaded" })
-      await page.getByText("Attachment cards", { exact: true }).first().click()
+      await openAttachmentChat(page, threadId, "Attachment cards")
       await chat.locator('[data-message-bubble="user"]').filter({ hasText: question }).waitFor()
       assert.equal(await review.count(), 0)
       assert.equal(await chat.locator("[data-chat-queued-list]").count(), 0)
@@ -2619,7 +2633,7 @@ async function verifyAttachmentCards(page, workspacePath, png, requests, dropCon
     const attempts = calls()
     assert.equal(attempts, 1)
     await page.reload({ waitUntil: "domcontentloaded" })
-    await page.getByText("Attachment cards", { exact: true }).first().click()
+    await openAttachmentChat(page, threadId, "Attachment cards")
     await verifyReview()
     assert.equal(calls(), attempts)
     const next = "FOLLOW_UP_AFTER_DISCONNECT"
@@ -2638,7 +2652,7 @@ async function verifyAttachmentCards(page, workspacePath, png, requests, dropCon
     assert.ok(followUp)
     assert.doesNotMatch(JSON.stringify(followUp.messages), /Row 1|image_url|DISCONNECT_AFTER_SEND/)
     await page.reload({ waitUntil: "domcontentloaded" })
-    await page.getByText("Attachment cards", { exact: true }).first().click()
+    await openAttachmentChat(page, threadId, "Attachment cards")
     await chat.getByText("Image history fixture completed.", { exact: true }).first().waitFor()
     assert.equal(await review.count(), 0)
     assert.equal(await chat.locator('[data-message-bubble="user"]').filter({ hasText: question }).count(), 1)
@@ -2717,7 +2731,7 @@ async function verifyAttachmentCards(page, workspacePath, png, requests, dropCon
     await chat.getByText("Image history fixture completed.", { exact: true }).first().waitFor()
     assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /Row 1|image_url|STOP_AFTER_SEND/)
     await page.reload({ waitUntil: "domcontentloaded" })
-    await page.getByText("Attachment cards", { exact: true }).first().click()
+    await openAttachmentChat(page, threadId, "Attachment cards")
     await checkStopped()
     return
   }
@@ -2735,7 +2749,7 @@ async function verifyAttachmentCards(page, workspacePath, png, requests, dropCon
   if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({ path: join(process.env.ATTACHMENT_SCREENSHOTS, "sent.png") })
   await chat.getByText("Image history fixture completed.", { exact: true }).first().waitFor()
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText("Attachment cards", { exact: true }).first().click()
+  await openAttachmentChat(page, threadId, "Attachment cards")
   await check()
   console.log("Attachment draft tiles, readable automatic routing, separate sent cards and reloaded message passed")
 }

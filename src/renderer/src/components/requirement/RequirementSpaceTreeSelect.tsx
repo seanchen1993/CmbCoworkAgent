@@ -8,12 +8,14 @@ export function RequirementSpaceTreeSelect({
   organizationTree,
   selectedOrgId,
   loading,
+  fullWidth = false,
   onSelect
 }: {
   namespaces: KanbanTroopNode[]
   organizationTree: KanbanTroopNode[]
   selectedOrgId: string
   loading: boolean
+  fullWidth?: boolean
   onSelect: (id: string) => void
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
@@ -79,7 +81,7 @@ export function RequirementSpaceTreeSelect({
           aria-controls="requirement-space-tree"
           aria-label="需求列表空间筛选"
           disabled={!namespaces.length}
-          className="flex h-8 w-[200px] items-center justify-between gap-2 rounded-md border border-border bg-background-elevated px-2.5 text-xs font-medium transition-colors hover:border-primary focus:border-primary focus:outline-none disabled:opacity-50"
+          className={`flex ${fullWidth ? "h-10 w-full" : "h-8 w-[200px]"} items-center justify-between gap-2 rounded-md border border-border bg-background-elevated px-2.5 text-xs font-medium transition-colors hover:border-primary focus:border-primary focus:outline-none disabled:opacity-50`}
         >
           <Layers3 className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate text-left" title={selected?.pathName}>

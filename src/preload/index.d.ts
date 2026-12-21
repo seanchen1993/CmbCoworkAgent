@@ -1,6 +1,11 @@
 import type { BotTraceAttribution } from "../shared/bots/telemetry"
+import type {
+  DesignRequirementPageRequest, DesignRequirementPageResult,
+  DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
+} from "../shared/requirement-design-source"
+import type { ConversationSubject } from "../shared/conversation-subject"
 import type { ImageInputLimits } from "../shared/chat-image-budget"
-import type { SidebarGuard, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
+import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
 import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
@@ -342,6 +347,7 @@ interface ElectronAPI {
   getAgentRuntimeSettings: () => Promise<AgentRuntimeSettings>
   getModelRetrySettings: () => Promise<ModelRetrySettings>
   setModelRetrySettings: (value: ModelRetrySettings) => Promise<ModelRetrySettings>
+  setRepetitionGuardEnabled: (value: boolean) => Promise<boolean>
   setAgentToolStrategy: (value: AgentToolStrategy) => Promise<AgentRuntimeSettings>
   setAgentRuntimeRecursionLimit: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>
@@ -1224,13 +1230,7 @@ interface CustomAPI {
     hasCoordinatorWorkerNotifications: (threadId: string) => Promise<boolean>
     onCoordinatorWorkerStream: (
       threadId: string,
-      callback: (event: {
-        type: "stream"
-        mode: "messages" | "values"
-        data: unknown
-        workerTurn?: number
-        valuesSnapshotKind?: "full" | "append" | "tail"
-      }) => void
+      callback: (event: import("../types").IPCStreamEvent) => void
     ) => () => void
     onCoordinatorWorkerHook: (threadId: string, callback: (envelope: unknown) => void) => () => void
     setCoordinatorWorkerStreamFocus: (
@@ -1303,7 +1303,8 @@ interface CustomAPI {
     searchTargetWindow: (request: ThreadSearchOpenRequest) => Promise<ThreadSearchWindow>
     list: () => Promise<Thread[]>
     onSidebarInvalidated: (callback: () => void) => () => void
-    sidebarPreferences: () => Promise<SidebarPreferences>
+    sidebarPreferences: (includeLastChat?: boolean, includeRecent?: boolean) => Promise<SidebarPreferences>
+    rememberSidebarChat: (target: SidebarIdentity, session: string, automatic?: boolean) => Promise<void>
     sidebarChange: (request: SidebarWrite) => Promise<SidebarPreferences>
     sidebarPage: (request: SidebarQuery, session: string) => Promise<ThreadSummaryPage>
     sidebarEnabled: boolean
@@ -2350,7 +2351,7 @@ interface CustomAPI {
     getStatus: () => Promise<BuiltinRobotStatus>
     getRemoteAccess: () => Promise<BuiltinRobotRemoteAccessOverview>
     setThreadRemoteAccess: (
-      threadId: string,
+      threadId: string | ConversationSubject,
       enabled: boolean
     ) => Promise<BuiltinRobotRemoteAccessOverview>
     setFeatureRemoteAccess: (
@@ -2482,6 +2483,8 @@ interface CustomAPI {
       error?: string
     }>
     importPageAssets: (request: DesignImportPageAssetsRequest) => Promise<DesignImportPageAssetsResult>
+    readRequirementDesignPage: (request: DesignRequirementPageRequest) => Promise<DesignRequirementPageResult>
+    recoverRequirementBaseline: (request: DesignRequirementBaselineRecoveryRequest) => Promise<DesignRequirementBaselineRecoveryResult>
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",

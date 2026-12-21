@@ -1,3 +1,4 @@
+import type { ConversationSubject } from "../../shared/conversation-subject"
 /**
  * Tool Orchestrator: approval + sandbox + retry pipeline.
  *
@@ -290,7 +291,7 @@ export class ToolOrchestrator {
     private sandboxEscapeAllowed: boolean = true,
     /** Thread workspace boundary; execute() cwd may be a nested shell directory. */
     private workspacePath?: string,
-    private taskCommit?: { threadId: string; canReview: () => boolean }
+    private taskCommit?: { threadId: string; subject?: ConversationSubject; canReview: () => boolean }
   ) {}
 
   /**
@@ -573,12 +574,12 @@ export class ToolOrchestrator {
       "commit"
     )
     const binding = this.taskCommit
-      ? await (await import("../services/task-commit-binding")).readTaskCommitBinding(this.taskCommit.threadId)
+      ? await (await import("../services/task-commit-binding")).readTaskCommitBinding(this.taskCommit.subject ?? this.taskCommit.threadId)
       : null
     let commitBoundary = workspaceBoundary
     if (gitCommandCwdError && binding && this.taskCommit) {
       const { resolveTaskCommitTarget } = await import("../services/task-commit-target")
-      const target = await resolveTaskCommitTarget(this.taskCommit.threadId, workspaceBoundary,
+      const target = await resolveTaskCommitTarget(this.taskCommit.subject ?? this.taskCommit.threadId, workspaceBoundary,
         gitCommandCwd, binding.version)
       if (!("error" in target) && target.external) commitBoundary = target.gitRoot
     }
@@ -696,6 +697,7 @@ export class ToolOrchestrator {
       const { tryTaskBoundCommit } = await import("../services/task-commit-request")
       const outcome = await tryTaskBoundCommit({
         threadId: this.taskCommit.threadId,
+        subject: this.taskCommit.subject,
         binding,
         target: operationTarget,
         files: suggestedCommitFilePaths,

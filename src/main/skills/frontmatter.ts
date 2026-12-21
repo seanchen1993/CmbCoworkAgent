@@ -1,4 +1,6 @@
-import { parse as parseYaml } from "yaml"
+import { createRequire } from "node:module"
+
+let parseYaml: typeof import("yaml").parse | undefined
 
 export interface ParsedSkillFrontmatter {
   frontmatter: Record<string, unknown>
@@ -12,6 +14,12 @@ export function parseSkillFrontmatter(content: string): ParsedSkillFrontmatter {
   }
 
   const rawYaml = match[1]
+  if (!parseYaml) {
+    // Keep the literal require visible to the standalone CommonJS worker bundler.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const yaml = typeof require === "function" ? require("yaml") : createRequire(import.meta.url)("yaml")
+    parseYaml = (yaml as typeof import("yaml")).parse
+  }
   let frontmatter: Record<string, unknown> = {}
   try {
     const parsed = parseYaml(rawYaml)

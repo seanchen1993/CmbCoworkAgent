@@ -23,6 +23,7 @@ import {
   type CanvasCommand,
   type CanvasCommandValue,
   type CanvasEditorChange,
+  type CanvasImportFocus,
   type CanvasShadow,
   type CanvasVariableType,
   type CanvasOperation,
@@ -32,6 +33,7 @@ import { anchorPageGradient } from "./engine-extensions/page-gradient"
 import { exportSceneJson, loadSceneJson } from "./scene-json"
 import { collectOfflineFontUses, diagnoseFonts, inspectOfflineFonts, loadOfflineFace } from "./offline-fonts"
 import { createFontNotice } from "./font-notice"
+import { createImportViewport, firstImportPage } from "./import-viewport"
 import { canvasRgbHex, readableCanvasColor } from "../../../src/shared/design-canvas-theme"
 import type { CanvasPresentationTheme } from "./theme"
 export { prepareOfflineFonts as prepareCanvasEngine } from "./offline-fonts"
@@ -517,6 +519,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     loadFont: loadOfflineFace,
     state: reactive(createDefaultEditorState(graph.getPages()[0].id))
   })
+  const importViewport = createImportViewport(editor)
   let presentation: CanvasPresentationTheme | undefined
   let pagePaint: {
     fields: SceneNode["source"]["fig"]["rawNodeFields"]
@@ -660,6 +663,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     editor.requestRender()
   }
   const stopSelection = editor.onEditorEvent("selection:changed", () => {
+    if (!ui.replacing) importViewport.cancel()
     clearGradientEdit()
     reportImageSelection()
   })
@@ -667,6 +671,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     if (!ui.replacing) notify?.({ type: "viewport", viewport: { x: panX, y: panY, zoom } })
   }
   const stopPage = editor.onEditorEvent("page:changed", () => {
+    importViewport.cancel()
     clearGradientEdit()
     reportImageSelection()
     reportViewport(editor.state)
@@ -763,6 +768,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   const stopHistory = editor.onEditorEvent("history:changed", (change) => {
     ui.version++
     if (change === "clear") return
+    importViewport.cancel()
     if (!notify || remote) {
       revision += 1
       return
@@ -779,7 +785,10 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
           !isCanvasGradientType(editor.graph.getNode(edit.nodeId)?.[edit.paint][edit.index]?.type))) clearGradientEdit()
     }, { flush: "sync" }
   )
-  const stopViewport = editor.onEditorEvent("viewport:changed", reportViewport)
+  const stopViewport = editor.onEditorEvent("viewport:changed", (viewport) => {
+    if (!importViewport.fitting) importViewport.cancel()
+    reportViewport(viewport)
+  })
   const history = (action: "undo" | "redo") => {
     if (ui.readOnly || editing() || dirty || ui.saving) return
     if (!notify) {
@@ -894,9 +903,11 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     newGraph: SceneGraph,
     pageId: string,
     nextRevision: number,
-    view?: { selectedNodeIds: string[]; viewport?: { panX: number; panY: number; zoom: number } }
+    view?: { selectedNodeIds: string[]; viewport?: { panX: number; panY: number; zoom: number } },
+    fitImport?: CanvasImportFocus
   ): CanvasState {
     const previous = editor.graph
+    importViewport.cancel()
     cancelAnimationFrame(animation)
     dirty = false
     domInsertLocked = false
@@ -912,7 +923,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       editor.state.currentPageId = pageId
       editor.exitContainers()
       if (view?.viewport) Object.assign(editor.state, view.viewport)
-      else editor.zoomToFit()
+      else if (!fitImport) editor.zoomToFit()
       if (view) editor.select(view.selectedNodeIds.filter((id) => isPageLayer(id, pageId)))
       else ui.documentVersion++
       revision = nextRevision
@@ -922,6 +933,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       ui.replacing = false
       ui.saving = false
     }
+    if (fitImport) importViewport.focus(fitImport)
     refresh()
     scheduleFontDiagnosis()
     return state()
@@ -1023,10 +1035,12 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
           loaded.graph,
           pageRetained ? selection.pageId : loaded.pageId,
           command.durable || revision === 0 ? loaded.revision : Math.max(loaded.revision, revision + 1),
-          view
+          view,
+          command.fitImport
         )
       }
       case "set_viewport":
+        importViewport.cancel()
         editor.state.panX = command.viewport.x
         editor.state.panY = command.viewport.y
         editor.state.zoom = command.viewport.zoom
@@ -1057,7 +1071,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
           signal
         })
         signal.throwIfAborted()
-        const page = decoded.getPages()[0]
+        const page = firstImportPage(decoded)
         if (!page) {
           editor.releaseGraphResources(decoded)
           throw new Error("The .fig file contains no editable pages")
@@ -1065,7 +1079,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
         const diagnostics = (await diagnoseFonts(decoded)).map(({ message }) => message)
         signal.throwIfAborted()
         openFontDocument(decoded.rootId)
-        return { state: replace(decoded, page.id, revision + 1), diagnostics }
+        return { state: replace(decoded, page.id, revision + 1, undefined, "page"), diagnostics }
       }
       case "capture_png": {
         await diagnoseFonts(editor.graph)
@@ -1092,6 +1106,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
 
   return {
     editor,
+    importViewport,
     getRenderState,
     setPresentationTheme(theme: CanvasPresentationTheme) {
       presentation = theme
@@ -1109,6 +1124,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     execute,
     dispose() {
       disposed = true
+      importViewport.cancel()
       clearTimeout(fontTimer)
       stopFontUpdates()
       stopFontCreates()

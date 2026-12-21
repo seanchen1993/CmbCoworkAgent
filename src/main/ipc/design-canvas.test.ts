@@ -27,8 +27,8 @@ describe("canvas IPC", () => {
     ).toThrow()
   })
 
-  it("keeps the latest theme, viewport and selection on the lease across renderer recovery", async () => {
-    const head = { source: "blank", revision: 0, cursor: 0, tip: 0 }
+  it("fits an import once and keeps the latest theme, viewport and selection across recovery", async () => {
+    const head = { source: "fig", revision: 0, cursor: 0, tip: 0 }
     const documents = {
       current: () => ({ head }),
       load: async () => ({ head, json: "{}" }),
@@ -90,7 +90,11 @@ describe("canvas IPC", () => {
     expect(host.command.mock.calls.map(([command]) => command.type)).toEqual([
       "load_scene_json", "set_read_only", "load_scene_json", "set_viewport", "set_read_only"
     ])
-    expect(host.command.mock.calls[2][0]).toMatchObject({ restoreSelection: selection })
+    expect(host.command.mock.calls[0][0].fitImport).toBe("page")
+    expect(host.command.mock.calls[2][0]).toMatchObject({
+      restoreSelection: selection,
+      fitImport: undefined
+    })
     expect(host.command.mock.calls[3][0]).toEqual({ type: "set_viewport", viewport })
     await controller.detach(window as never, lease)
   })

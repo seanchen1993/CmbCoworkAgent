@@ -20,6 +20,7 @@ import {
   type CanvasImagePickerResult,
   type CanvasImagePlacement,
   type CanvasImagePlacementTarget,
+  type CanvasImportFocus,
   type CanvasLayerSelection,
   type CanvasOperation,
   type CanvasDomImportCommit,
@@ -159,8 +160,14 @@ export class DesignCanvasController {
     )
   }
 
-  private async load(lease: CanvasLease, message?: string, preserveView = lease.ready) {
+  private async load(
+    lease: CanvasLease,
+    options: { message?: string; fitImport?: CanvasImportFocus } = {}
+  ) {
+    const preserveView = lease.ready
     const { head, json } = await this.documents.load(lease.sessionId)
+    const { message, fitImport } = options
+    const initialImport = head.source !== "blank" && head.revision === 0
     const loaded = await this.host.command({
       type: "load_scene_json",
       json,
@@ -168,7 +175,9 @@ export class DesignCanvasController {
       documentId: `${lease.sessionId}/${lease.attachmentId}`,
       canUndo: head.cursor > 0,
       canRedo: head.cursor < head.tip,
-      message, preserveView,
+      message,
+      preserveView,
+      fitImport: fitImport === "page" && !initialImport ? undefined : fitImport,
       restoreSelection: !preserveView ? lease.layerSelection : undefined
     })
     if (!lease.ready && loaded && "selection" in loaded && Array.isArray(loaded.selection))
@@ -184,9 +193,11 @@ export class DesignCanvasController {
       onChange: (change) => this.onChange(lease, change),
       onClosed: () => this.recover(lease)
     })
-    const head = await this.load(lease)
-    if (lease.lifetime.signal.aborted) lease.lifetime = new AbortController()
     const viewport = lease.lastViewport ?? this.viewState?.read?.(lease.sessionId)
+    const head = await this.load(lease, {
+      fitImport: !this.execution && !viewport && !lease.layerSelection ? "page" : undefined
+    })
+    if (lease.lifetime.signal.aborted) lease.lifetime = new AbortController()
     if (viewport) await this.host.command({ type: "set_viewport", viewport })
     lease.ready = true
     await this.updateReadOnly(lease)
@@ -303,7 +314,7 @@ export class DesignCanvasController {
       if (this.lease !== lease || !lease.ready) return
       const revision = this.revision(lease.sessionId)
       if (lease.displayedRevision !== revision && (lease.readOnly || this.documents.isReadOnly(lease.sessionId))) {
-        await this.load(lease, undefined, true)
+        await this.load(lease)
       }
       await this.updateReadOnly(lease)
     }).catch(() => this.recover(lease))
@@ -585,7 +596,7 @@ export class DesignCanvasController {
         this.schedulePreview(lease, revision)
       } catch (error) {
         this.status(lease, "error", undefined, "编辑未保存，已恢复到上次提交：" + String(error))
-        if (lease.ready) await this.load(lease, "编辑未保存，已恢复到上次提交")
+        if (lease.ready) await this.load(lease, { message: "编辑未保存，已恢复到上次提交" })
       }
     }).catch(() => this.recover(lease))
   }
@@ -633,17 +644,23 @@ export class DesignCanvasController {
           compiled.artboardId ? "dom-insert" : "pixso-insert", request.jobId, compiled.scene,
           ...(compiled.sourcePageId === undefined ? [] : [compiled.sourcePageId])
         ]))
+        // A replay returns its receipt without running the merge and must not move the view again.
+        let insertedRootIds: string[] | undefined
         const result = await this.documents.insertArtboard(lease.sessionId, request.commandId, request.baseRevision,
-          fingerprint, combined, current => {
+          fingerprint, combined, async current => {
             const target = current.graph.rootId && locked.pageId ? { ...current, pageId: locked.pageId } : current
-            return runDomCompiler(compiled.artboardId
+            const merged = await runDomCompiler(compiled.artboardId
               ? { type: "merge", target, imported: { ...compiled, artboardId: compiled.artboardId }, commandId: request.commandId }
               : { type: "merge-roots", target, imported: compiled, commandId: request.commandId, sourcePageId: compiled.sourcePageId },
             combined, compilerOptions)
+            insertedRootIds = merged.insertedRootIds
+            return merged
           }, request.expectedWorkspacePath)
         if (result.status === "inserted" && lease.ready) {
           try {
-            const current = await this.load(lease)
+            const current = await this.load(lease, {
+              fitImport: insertedRootIds ? { nodeIds: insertedRootIds } : undefined
+            })
             this.status(lease, "committed", current.revision)
             this.schedulePreview(lease, current.revision)
           } catch { this.recover(lease) }
@@ -1009,7 +1026,7 @@ export function registerDesignCanvasHandlers(options: {
       : { mode: "new" as const }
     return pixsoImporter.stage(owner, request.requestId, workspace, target, phase => {
       if (!event.sender.isDestroyed()) event.sender.send(CANVAS_API.jobProgress, { jobId: request.requestId, phase })
-    }, assertCurrent)
+    }, assertCurrent, request.file)
   })
   ipcMain.handle(CANVAS_API.commitPixsoImport, async (event, request: CanvasPixsoImportCommit) => {
     if (request?.mode !== "new" && request?.mode !== "insert") throw new Error("无效的 Pixso 导入方式")
@@ -1100,7 +1117,9 @@ export function registerDesignCanvasHandlers(options: {
         workspace: data.workspace, requestId: "dom_" + canvasHash(request.jobId + ":" + request.commandId),
         source: data.source, title: data.title, scene: JSON.stringify(data.compiled.scene),
         preferredModelId: typeof request.preferredModelId === "string" ? request.preferredModelId : undefined,
-        diagnostics: data.compiled.diagnostics, preview: data.preview, designSystem, signal
+        diagnostics: data.compiled.diagnostics, preview: data.preview, designSystem, signal,
+        requirementImport: { origin: data.requirementOrigin, conversion: data.conversion,
+          comparisonScene: data.comparisonScene, packageKind: data.packageKind }
       })
       if (!event.sender.isDestroyed()) options.watch?.(event.sender, snapshot.id)
       return { status: "created" as const, session: snapshot }

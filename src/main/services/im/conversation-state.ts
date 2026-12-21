@@ -30,6 +30,8 @@ export type ImTargetSnapshot =
     }
   | {
       kind: "thread"
+      subjectKind?: "design"
+      workspaceRevision?: number
       targetId: string
       grantId: string
       grantVersion: number
@@ -61,7 +63,8 @@ interface ImConversationRow {
 interface ImTargetRow {
   target_id: string
   conversation_key: string
-  kind: "inbox" | "feature" | "thread"
+  kind: "inbox" | "feature" | "thread" | "design"
+  workspace_revision: number | null
   thread_id: string
   binding_id: string | null
   grant_id: string | null
@@ -121,7 +124,7 @@ function targetSnapshot(row: ImTargetRow): ImTargetSnapshot {
       workspacePath: row.workspace_path
     }
   }
-  if (row.kind === "thread") {
+  if (row.kind === "thread" || row.kind === "design") {
     if (!row.grant_id || !row.grant_version || !row.thread_title) {
       throw new ImConversationStateError(
         "TARGET_IDENTITY_CONFLICT",
@@ -130,6 +133,7 @@ function targetSnapshot(row: ImTargetRow): ImTargetSnapshot {
     }
     return {
       kind: "thread",
+      ...(row.kind === "design" && { subjectKind: "design", workspaceRevision: Number(row.workspace_revision) }),
       targetId: row.target_id,
       grantId: row.grant_id,
       grantVersion: Number(row.grant_version),
@@ -161,7 +165,7 @@ function targetSnapshot(row: ImTargetRow): ImTargetSnapshot {
 
 function sameTarget(row: ImTargetRow, candidate: ImTargetSnapshot): boolean {
   return (
-    row.kind === candidate.kind &&
+    row.kind === (candidate.kind === "thread" && candidate.subjectKind === "design" ? "design" : candidate.kind) &&
     row.target_id === candidate.targetId &&
     row.thread_id === candidate.threadId &&
     row.workspace_path === candidate.workspacePath &&
@@ -169,7 +173,8 @@ function sameTarget(row: ImTargetRow, candidate: ImTargetSnapshot): boolean {
       (candidate.kind === "thread"
         ? row.grant_id === candidate.grantId &&
           Number(row.grant_version) === candidate.grantVersion &&
-          row.thread_title === candidate.title
+          row.thread_title === candidate.title &&
+          (row.workspace_revision ?? undefined) === candidate.workspaceRevision
         : row.binding_id === candidate.bindingId &&
           (row.grant_id ?? undefined) === candidate.grantId &&
           (row.grant_version === null ? undefined : Number(row.grant_version)) ===
@@ -388,15 +393,17 @@ export class ImConversationStateStore {
       if (!existing) {
         database.run(
           `INSERT INTO im_targets (
-             target_id, conversation_key, kind, thread_id, binding_id, grant_id,
+             target_id, conversation_key, kind, subject_kind, workspace_revision, thread_id, binding_id, grant_id,
              grant_version, project_id, feature_slug, project_name, feature_title,
              thread_title, workspace_path, state,
              suspend_reason, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
           [
             target.targetId,
             conversationKey,
-            target.kind,
+            target.kind === "thread" && target.subjectKind === "design" ? "design" : target.kind,
+            target.kind === "thread" ? target.subjectKind ?? "thread" : "thread",
+            target.kind === "thread" ? target.workspaceRevision ?? null : null,
             target.threadId,
             target.kind === "feature" ? target.bindingId : null,
             target.kind === "inbox" ? null : (target.grantId ?? null),
@@ -480,6 +487,7 @@ export class ImConversationStateStore {
     grantId: string
     grantVersion: number
     workspacePath: string
+    workspaceRevision?: number
     title?: string
     activate?: boolean
   }): Promise<ImTargetSnapshot> {
@@ -502,21 +510,22 @@ export class ImConversationStateStore {
         "Inbox target cannot carry a remote grant"
       )
     }
-    if (existing.kind === "thread" && !input.title?.trim()) {
+    if ((existing.kind === "thread" || existing.kind === "design") && !input.title?.trim()) {
       throw new Error("title is required for a Thread target")
     }
     const now = this.dependencies.now()
     withImTransaction(database, () => {
       database.run(
         `UPDATE im_targets
-         SET grant_id = ?, grant_version = ?, thread_title = ?, workspace_path = ?,
+         SET grant_id = ?, grant_version = ?, thread_title = ?, workspace_path = ?, workspace_revision = ?,
              state = 'active', suspend_reason = NULL, updated_at = ?
          WHERE target_id = ?`,
         [
           input.grantId,
           input.grantVersion,
-          existing.kind === "thread" ? input.title!.trim() : existing.thread_title,
+          (existing.kind === "thread" || existing.kind === "design") ? input.title!.trim() : existing.thread_title,
           input.workspacePath,
+          input.workspaceRevision ?? null,
           now,
           input.targetId
         ]
