@@ -51,6 +51,8 @@ const names = [
   "normalizeProjectModeProjectStatus",
   "normalizeProjectModeProjectSort",
   "normalizeProjectModeKeyword",
+  "projectMatchesKeyword",
+  "escapeEsWildcard",
   "normalizeProjectModeAdapterName",
   "normalizeProjectModeAdapterVersion",
   "normalizeProjectModeCreatorKeyword",
@@ -246,6 +248,7 @@ function fixture(featureCount = 1) {
           codeStats: { generatedLines: number }
         }>
       }>
+      projectMatchesKeyword: (project: Record<string, string>, keyword: string) => boolean
       fetchProjectModePageUsage: (...args: unknown[]) => Promise<unknown>
       fetchProjectModeMetricSortedPage: (...args: unknown[]) => Promise<{
         projects: Array<{ projectId: string; attentionMetric: number | null }>
@@ -263,6 +266,75 @@ function fixture(featureCount = 1) {
 }
 
 describe("project list lifetime IPC flow", () => {
+  it("filters by project code, name or system before pagination and metric ranking", async () => {
+    const { api, context, esQuery, ranking } = fixture()
+    runInNewContext(compiledSnapshots, context)
+    esQuery.mockResolvedValueOnce({ hits: { hits: [] } })
+    const options = {
+      keyword: "  t26g  ",
+      status: "archived",
+      adapterName: "研发插件",
+      fromLeanOnly: true,
+      page: 2,
+      pageSize: 10
+    }
+    await api.fetchProjectModeProjectPage(range, options)
+    const body = esQuery.mock.calls[0][1]
+    expect(body).toMatchObject({ from: 10, size: 10, collapse: { field: "properties.projectId" } })
+    const { filter } = (body.query as { bool: { filter: unknown[] } }).bool
+    expect(filter).toEqual(
+      expect.arrayContaining([
+        { term: { upperOrgLv1: "本室" } },
+        { term: { "properties.lifecycleStatus": "archived" } },
+        { term: { "properties.adapterName": "研发插件" } },
+        { term: { "properties.projectFromLean": true } },
+        {
+          bool: {
+            minimum_should_match: 1,
+            should: expect.arrayContaining([
+              { wildcard: { "properties.name": { value: "*t26g*" } } },
+              { wildcard: { "properties.systemName": { value: "*t26g*" } } },
+              { wildcard: { "properties.projectCode": { value: "*T26G*" } } },
+              { wildcard: { "properties.projectCode.keyword": { value: "*t26g*" } } }
+            ])
+          }
+        }
+      ])
+    )
+    await api.fetchProjectModeMetricSortedPage(range, options, {}, "elapsedMs", "asc")
+    expect(ranking).toHaveBeenCalledWith(
+      expect.objectContaining({ snapshotFilters: filter }),
+      "elapsedMs",
+      expect.anything()
+    )
+  })
+
+  it("keeps leading zeros and treats wildcard characters in project codes literally", async () => {
+    const { api, context, esQuery } = fixture()
+    runInNewContext(compiledSnapshots, context)
+    esQuery.mockResolvedValueOnce({ hits: { hits: [] } })
+    await api.fetchProjectModeProjectPage(range, { keyword: "001*?\\" })
+    const { filter } = (esQuery.mock.calls[0][1].query as { bool: { filter: unknown[] } }).bool
+    expect(filter).toContainEqual({
+      bool: {
+        minimum_should_match: 1,
+        should: expect.arrayContaining([
+          { wildcard: { "properties.projectCode": { value: "*001\\*\\?\\\\*" } } }
+        ])
+      }
+    })
+  })
+
+  it("matches partial codes in demo data and still searches projects without codes", () => {
+    const { api } = fixture()
+    const project = { projectId: "internal-id", name: "账户服务", systemName: "统一门户" }
+    expect(api.projectMatchesKeyword({ ...project, projectCode: "T26GIW81" }, "26gi")).toBe(true)
+    expect(api.projectMatchesKeyword(project, "账户")).toBe(true)
+    expect(api.projectMatchesKeyword(project, "门户")).toBe(true)
+    expect(api.projectMatchesKeyword(project, "internal-id")).toBe(false)
+    expect(api.projectMatchesKeyword(project, "")).toBe(true)
+  })
+
   it.each([1, { value: 1, relation: "eq" }])(
     "permits detail drilldown with a matching snapshot and total %j",
     async (total) => {
