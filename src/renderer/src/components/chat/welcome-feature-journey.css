@@ -1,0 +1,8 @@
+.welcome-journey-preview {
+  display: grid;
+  grid-template-rows: 288px;
+  align-content: center;
+  justify-items: center;
+  height: 300px;
+  background: transparent;
+}

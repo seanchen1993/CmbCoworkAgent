@@ -1424,3 +1424,8 @@ body:has([data-welcome-home="true"]) [data-thread-conversation-columns] > main {
 body:has([data-welcome-home="true"]) [data-thread-conversation-columns] > [role="separator"] {
   display: none;
 }
+
+/* The empty conversation welcome page keeps its header clear. */
+[data-thread-floating-chat]:has([data-welcome-home="true"]) [data-bot-task-link-entry] {
+  display: none;
+}

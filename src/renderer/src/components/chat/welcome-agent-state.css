@@ -1,0 +1,80 @@
+/* Scoped tokens and layout from the supplied 000h Agent State demo (MIT). */
+.welcome-agent-state {
+  --agent-base: #95bae8;
+  --agent-light: #f0a4cc;
+  --agent-deep: #86a6cf;
+  --cream-fixed: #f6efe2;
+  --ink-fixed: #26282d;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 288px;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  text-align: center;
+  color: var(--foreground);
+}
+.welcome-agent-state__field {
+  display: block;
+  width: 216px;
+  height: 192px;
+  flex: 0 0 192px;
+  overflow: visible;
+  pointer-events: none;
+}
+.welcome-agent-state__copy {
+  display: grid;
+  width: 100%;
+  height: 96px;
+  min-width: 0;
+  align-content: start;
+  gap: 4px;
+}
+.welcome-agent-state__label {
+  font:
+    600 26px/1.25 ui-sans-serif,
+    system-ui,
+    sans-serif;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+.welcome-agent-state__description {
+  max-width: 100%;
+  margin-inline: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font:
+    400 14px/1.45 ui-sans-serif,
+    system-ui,
+    sans-serif;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+.welcome-agent-state[data-status="working"] {
+  --agent-base: #f0a4cc;
+  --agent-light: #f1d369;
+  --agent-deep: #d693b7;
+}
+.welcome-agent-state[data-status="needs-input"] {
+  --agent-base: #f1d369;
+  --agent-light: #f6efe2;
+  --agent-deep: #d6bc60;
+}
+.welcome-agent-state[data-status="complete"] {
+  --agent-base: #a8bc75;
+  --agent-light: #f1d369;
+  --agent-deep: #96a86a;
+}
+.welcome-agent-state[data-status="idle"] {
+  --agent-base: #f0a4cc;
+  --agent-light: #f1d369;
+  --agent-deep: #d693b7;
+}
+.welcome-agent-state[data-status="error"] {
+  --agent-base: #f0a4cc;
+  --agent-light: #f1d369;
+  --agent-deep: #d7473c;
+}

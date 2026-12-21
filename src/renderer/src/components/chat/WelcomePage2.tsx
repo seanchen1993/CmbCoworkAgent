@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from "react"
-import { Bot, Boxes, ClipboardList } from "lucide-react"
 import { marketApi, type MarketItem } from "../../api/market"
 import { useAppStore } from "@/lib/store"
 import {
@@ -7,6 +6,7 @@ import {
   setRequirementNavigation
 } from "@/lib/requirement-product-store"
 import type { SkillMetadata } from "@/types"
+import { WelcomeFeatureJourney, type FeatureDestination } from "./WelcomeFeatureJourney"
 
 type WelcomePage2Props = {
   skills: SkillMetadata[]
@@ -37,6 +37,7 @@ export function WelcomePage2({
   onComposerSlotChange
 }: WelcomePage2Props) {
   const [marketSkills, setMarketSkills] = useState<MarketItem[]>([])
+  const dashboardAllowed = useAppStore((state) => state.dashboardAllowed === true)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -62,41 +63,35 @@ export function WelcomePage2({
       .slice(0, 11)
   }, [marketSkills, skills])
 
-  const openMode = (mode: "harness" | "design" | "bots") => {
-    if (mode === "design") {
+  const openFeature = (destination: FeatureDestination) => {
+    if (destination === "chat") {
+      document
+        .querySelector<HTMLTextAreaElement>('[data-welcome-home="true"] textarea.composer-textarea')
+        ?.focus()
+      return
+    }
+    if (destination === "design" || destination === "design-mode") {
       initializeRequirementProductState()
+      if (destination === "design-mode") {
+        setRequirementNavigation({ target: "design", entries: [] })
+        return
+      }
       setRequirementNavigation(null)
     }
-    useAppStore.getState().setMainView(mode)
+    useAppStore
+      .getState()
+      .setMainView(
+        destination as Parameters<ReturnType<typeof useAppStore.getState>["setMainView"]>[0]
+      )
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-[920px] flex-col items-center gap-8 px-3 py-8">
-      <h1 className="text-center text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
-        让想法启动，让成果发生
-      </h1>
-
-      <div className="flex flex-wrap items-center justify-center gap-3">
-        {(
-          [
-            { mode: "harness", title: "项目模式", Icon: Boxes },
-            { mode: "design", title: "产品模式", Icon: ClipboardList },
-            { mode: "bots", title: "Bots", Icon: Bot }
-          ] as const
-        ).map(({ mode, title, Icon }) => (
-          <button
-            key={mode}
-            type="button"
-            onClick={() => openMode(mode)}
-            className="inline-flex h-9 items-center justify-center gap-2 rounded-md border-2 border-foreground/70 bg-card px-4 text-xs font-medium text-foreground shadow-[3px_3px_0_var(--foreground)] transition-all hover:translate-x-[3px] hover:translate-y-[3px] hover:shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <Icon className="size-4 shrink-0" aria-hidden="true" />
-            {title}
-          </button>
-        ))}
-      </div>
-
-      <div ref={onComposerSlotChange} className="w-full" />
+    <div className="mx-auto flex w-full max-w-[920px] -translate-y-6 flex-col items-center gap-5 px-3 py-4">
+      <WelcomeFeatureJourney
+        onNavigate={openFeature}
+        dashboardAllowed={dashboardAllowed}
+        onComposerSlotChange={onComposerSlotChange}
+      />
 
       <section
         className="mx-auto flex max-w-[660px] flex-wrap justify-center gap-2"
