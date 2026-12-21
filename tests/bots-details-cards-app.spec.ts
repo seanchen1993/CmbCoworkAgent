@@ -5,11 +5,12 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { _electron, type Locator } from "playwright"
+import { _electron, type Locator, type Page } from "playwright"
 import { botImScopeId } from "../src/main/bots/im-gateway-store"
 import { BotStore } from "../src/main/bots/store"
 import { NativeSqliteAdapter } from "../src/main/db/native-sqlite-adapter"
 import { botTestAppOutput } from "./support/bot-test-app"
+import { openBotChats } from "./support/open-bot-chats.cjs"
 import { waitForBotAppState } from "./support/bot-app-state"
 
 const progressTitle = "核对支付渠道的退款明细、异常交易和本周对账差异，等待财务部门审批"
@@ -180,6 +181,48 @@ async function checkCards(pane: Locator, labels: string[], screenshot: string) {
   console.log("PASS: " + labels.join(" / ") + " (" + Math.round(cards[0].width) + "px)")
 }
 
+async function verifyTaskAssignee(page: Page) {
+  const switcher = page.getByRole("group", { name: "视图切换" })
+  await switcher.getByRole("button", { name: /^任务视图/ }).click()
+  const board = page.getByRole("region", { name: "任务看板", exact: true })
+  await board.getByRole("button", { name: "新建任务", exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "新建任务", exact: true })
+  const goal = dialog.getByRole("textbox", { name: "任务要求" })
+  const submit = dialog.getByRole("button", { name: "创建任务" })
+  const text = "核对本周报表。\n单独列出缺失的记录。"
+  await goal.fill(text)
+  assert.ok(await submit.isDisabled())
+  await dialog.getByRole("button", { name: "选择负责 Bot" }).click()
+  const search = page.getByRole("combobox", { name: "搜索 Bot" })
+  await search.fill("小青")
+  await search.press("Enter")
+  const selected = dialog.getByRole("button", { name: "负责 Bot，小青" })
+  await selected.click()
+  await search.fill("周报助手")
+  await search.press("Enter")
+  const editor = page.getByRole("dialog", { name: "创建新 Bot" })
+  assert.equal(await editor.getByRole("textbox", { name: "Bot 名称" }).inputValue(), "周报助手")
+  await editor.getByRole("button", { name: "取消" }).click()
+  assert.equal(await goal.inputValue(), text)
+  await selected.click()
+  await search.fill("周报助手")
+  await page.getByRole("button", { name: /^新建 Bot.*周报助手/ }).click()
+  await editor.getByRole("button", { name: "创建并选用" }).click()
+  await dialog.getByRole("button", { name: "负责 Bot，周报助手" }).waitFor()
+  assert.equal(await goal.inputValue(), text)
+  await submit.click()
+  await board.getByText("核对本周报表", { exact: true }).waitFor()
+  const saved = await page.evaluate(async () => {
+    const api = window.api.bots.board!
+    const owners = (await api.bots!()).filter(bot => bot.name === "周报助手")
+    const drafts = (await api.query({ scope: "all" })).todo.items.filter(item => item.botId === owners[0]?.id)
+    return { owners: owners.length, drafts: drafts.length, goal: drafts[0] && (await api.get(drafts[0].id)).goal }
+  })
+  assert.deepEqual(saved, { owners: 1, drafts: 1, goal: text })
+  await switcher.getByRole("button", { name: /^Bots/ }).click()
+  console.log("PASS: task creation preserves the draft and uses the new Bot with an automatic title")
+}
+
 async function main() {
   const out = botTestAppOutput()
   const dir = await mkdtemp(join(tmpdir(), "bots-details-cards-"))
@@ -226,11 +269,15 @@ async function main() {
           content: JSON.stringify(target), created_at: now },
         { id: "routine-reply", role: "assistant", content: "例行任务已安排。", created_at: now },
         { id: "feedback-progress", role: "user", content: "反馈里提到最多的是什么？", created_at: now },
-        { id: "feedback-answer", role: "assistant", content: "主要是希望简化导出报表的步骤。", created_at: now }
+        { id: "feedback-answer", role: "assistant", content: "主要是希望简化导出报表的步骤。", created_at: now },
+        ...Array.from({ length: 18 }, (_, i) => ({
+          id: "later-" + i, role: i % 2 ? "assistant" as const : "user" as const,
+          content: i % 2 ? "已记录。" : "后续讨论 " + (i / 2 + 1), created_at: now
+        }))
       ])
       return { id: target.id, name: target.name, initialIds: routines.map(item => item.id) }
     }, { id: bot.id, threadId: bot.threadId })
-    await page.getByText("Bots", { exact: true }).first().click()
+    await openBotChats(page)
     await page.getByRole("group", { name: "视图切换" }).getByRole("button", { name: /^Bots/ }).click()
     const sidebar = page.locator(".bots-sidebar")
     await sidebar.getByText(bot.name, { exact: true }).first().click()
@@ -260,7 +307,19 @@ async function main() {
     await timeline.screenshot({ path: join(artifacts, "bot-recent-timeline.png"), animations: "disabled" })
     const workPreview = page.getByRole("region", { name: "任务预览", exact: true })
     assert.equal(await workPreview.getByRole("button", { name: /返回任务列表|关闭任务预览/ }).count(), 0)
-    await workPreview.getByRole("heading", { name: progressTitle }).click()
+    const previewTitle = workPreview.getByRole("heading", { name: progressTitle })
+    const actions = workPreview.getByRole("group", { name: "任务操作", exact: true })
+    const titleBounds = await previewTitle.boundingBox()
+    for (const name of ["引用任务", "打开聊天"]) {
+      const bounds = await actions.getByRole("button", { name, exact: true }).boundingBox()
+      assert.ok(bounds && titleBounds && bounds.y + bounds.height <= titleBounds.y, "操作区不挤占长标题")
+    }
+    const previewHeight = (await workPreview.boundingBox())!.height
+    await workPreview.getByRole("button", { name: "最近回复" }).click()
+    assert.equal((await workPreview.boundingBox())!.height, previewHeight, "切换内容时预览高度不变")
+    await workPreview.getByRole("button", { name: "任务进展" }).click()
+    await timeline.getByText(progressSummary, { exact: true }).waitFor()
+    await previewTitle.click()
     await workPreview.screenshot({ path: join(artifacts, "bot-progress-preview.png"), animations: "disabled" })
     const composer = page.locator(".bots-conversation").locator('textarea:visible, [contenteditable="true"]:visible').first()
     await composer.click()
@@ -406,6 +465,12 @@ async function main() {
       await recent.getByRole("button", { name: "查看任务：同名周报" }).click()
       await preview.getByRole("button", { name: "任务进展", pressed: true }).waitFor()
       await preview.getByRole("list", { name: "任务动态" }).getByText(current.marker + "已完成", { exact: true }).waitFor()
+      await preview.getByRole("button", { name: "创建任务，引用任务", exact: true }).press("Enter")
+      await preview.waitFor({ state: "detached" })
+      await chip.getByText("同名周报", { exact: true }).waitFor()
+      assert.ok(await origin.isVisible(), "没有主对话锚点时，引用仍留在当前会话")
+      await chip.getByRole("button", { name: "取消引用任务" }).click()
+      await recent.getByRole("button", { name: "查看任务：同名周报" }).click()
       await preview.getByRole("button", { name: "最近回复" }).click()
       await preview.getByText(current.marker + "已完成", { exact: true }).waitFor()
       if (index < 2) await openChatAndReturn()
@@ -438,11 +503,33 @@ async function main() {
         await chip.getByRole("button", { name: "取消引用任务" }).click()
       }
       if (!index) {
+        await composer.click()
+        await page.keyboard.insertText("补充一条建议")
+        const source = origin.locator('[data-chat-message-id="feedback-progress"]')
+        const viewport = origin.locator("[data-chat-scroll] > [data-radix-scroll-area-viewport]")
+        await viewport.evaluate(el => { el.scrollTop = el.scrollHeight })
+        const before = await source.count() ? await source.boundingBox() : null
+        assert.ok(!before || before.y < (await viewport.boundingBox())!.y)
         await recent.getByRole("button", { name: "查看任务：" + work.title }).click()
         await preview.getByText("反馈里提到最多的是什么？", { exact: true }).waitFor()
-        await preview.getByRole("button", { name: "主对话讨论，回到原消息" }).click()
+        await preview.getByRole("button", { name: "主对话讨论，回到原消息并引用任务", exact: true }).click()
         await preview.waitFor({ state: "hidden" })
-        await page.locator("main").getByText("反馈里提到最多的是什么？", { exact: true }).first().waitFor()
+        await chip.getByText(work.title, { exact: true }).waitFor()
+        await page.waitForFunction(() => {
+          const row = document.querySelector('[data-chat-message-id="feedback-progress"]')
+          const viewport = row?.closest("[data-radix-scroll-area-viewport]")
+          if (!row || !viewport) return false
+          const top = row.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+          return top >= 0 && top < viewport.clientHeight / 2
+        })
+        await page.waitForFunction(() => {
+          const input = document.activeElement as HTMLElement
+          return (input instanceof HTMLTextAreaElement ? input.value : input.innerText).trim() === "补充一条建议"
+        })
+        await page.screenshot({ path: join(artifacts, "bot-progress-reference.png"), animations: "disabled" })
+        await page.keyboard.press("Meta+a")
+        await page.keyboard.press("Backspace")
+        await chip.getByRole("button", { name: "取消引用任务" }).click()
         assert.ok(await origin.isVisible())
       }
     }
@@ -545,6 +632,13 @@ async function main() {
     await compactPreview.getByRole("heading", { name: work.title }).click()
     await page.locator(".bot-work-preview-overlay").click({ position: { x: 12, y: 100 } })
     await compactPreview.waitFor({ state: "detached" })
+    await previewButton.click()
+    await compactPreview.getByRole("button", { name: "任务进展" }).click()
+    await compactPreview.getByRole("button", { name: "最新进展，引用任务", exact: true }).click()
+    await compactPreview.waitFor({ state: "detached" })
+    await reference.getByText(work.title, { exact: true }).waitFor()
+    await reference.getByRole("button", { name: "取消引用任务" }).click()
+    await page.getByRole("button", { name: "打开详情", exact: true }).click()
     await page.setViewportSize({ width: 1280, height: 800 })
     console.log("PASS: outside click dismisses desktop and compact previews, Escape restores focus")
     await previewButton.press("Tab")
@@ -569,7 +663,7 @@ async function main() {
     await taskHeader.getByRole("button", { name: "返回 " + bot.name + " 主对话" }).click()
     const addWork = tasks.getByRole("button", { name: "添加任务" })
     await addWork.click()
-    const workName = tasks.getByRole("textbox", { name: "任务名称" })
+    const workName = tasks.getByRole("textbox", { name: "交办目标" })
     await workName.waitFor()
     assert.ok(await workName.evaluate(element => element === document.activeElement))
     await workName.press("Escape")
@@ -699,15 +793,15 @@ async function main() {
     await im.getByText("在群里安排一项定期工作，或点击 + 创建。", { exact: true }).waitFor()
     await groupTasks.getByText(groupWork.title, { exact: true }).waitFor()
     await im.getByRole("button", { name: "添加任务" }).click()
-    await im.getByPlaceholder("留空使用本群默认目录").waitFor()
-    const groupWorkName = im.getByRole("textbox", { name: "任务名称" })
+    assert.equal(await im.locator(".bot-work-directory summary").getAttribute("title"), "工作目录")
+    const groupWorkName = im.getByRole("textbox", { name: "交办目标" })
     assert.ok(await groupWorkName.evaluate(element => element === document.activeElement))
     await groupWorkName.press("Escape")
     await groupWorkName.waitFor({ state: "detached" })
     assert.ok(await im.getByRole("button", { name: "添加任务" }).evaluate(el => el === document.activeElement))
     await groupTasks.getByRole("button", { name: "进入任务：" + groupWork.title }).click()
     const groupReturn = taskHeader.getByRole("button", { name: "返回群聊「" + imTitle + "」" })
-    assert.equal(await groupReturn.innerText(), imTitle)
+    assert.equal(await groupReturn.getAttribute("title"), "返回群聊「" + imTitle + "」")
     assert.equal(await taskHeader.getByRole("button", { name: /^返回/ }).count(), 1)
     await taskHeader.screenshot({ path: join(artifacts, "group-work-header.png"), animations: "disabled" })
     await groupReturn.click()
@@ -732,6 +826,7 @@ async function main() {
     await im.getByRole("button", { name: "前往私人主对话" }).click()
     await settings.getByRole("button", { name: "职责与设置" }).waitFor()
     console.log("PASS: App group settings and member memories, IM scoped actions and return to private chat")
+    await verifyTaskAssignee(page)
     if (process.argv.includes("--keep-open")) {
       await page.bringToFront()
       console.log("READY: private chat and both groups are open for manual testing on the isolated profile")

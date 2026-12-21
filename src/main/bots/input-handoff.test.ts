@@ -344,10 +344,6 @@ it.each([false, true])("sends an unused retained draft after same-thread relink 
   const current = associate("new-link", destination)
   expect(current.id).not.toBe(old.id)
   const input = sendInput(current.id, "draft-request", original, destination)
-  expect(() => f.host.sendDesktopMessage(input)).toThrow("先获取控制权")
-  f.host.changeWorkControl({
-    botId: destination.id, workId: current.id, expectedVersion: current.version, operationId: "take", action: "take"
-  })
   await expect(async () => f.host.sendDesktopMessage(sendInput(current.id, "historic", previouslySent, destination)))
     .rejects.toThrow("未发送草稿")
   await expect(async () => f.host.sendDesktopMessage({ ...input, message: input.message.replace("frozen contents", "forged") }))

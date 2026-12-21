@@ -134,7 +134,6 @@ export class BotWorkConversationJournal {
       input.operationId.length > 128 ||
       !input.title.trim() ||
       input.title.length > 160 ||
-      !input.goal.trim() ||
       input.goal.length > 30000
     )
       throw new BotError("INVALID_INPUT", "任务名称、目标或操作标识无效。")

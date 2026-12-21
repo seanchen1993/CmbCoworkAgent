@@ -1,0 +1,28 @@
+--- a/probe.cjs
++++ b/probe.cjs
+@@ -194,13 +194,16 @@
+       try {
+         val = JSON.parse(text) || {}
+       } catch {}
+-      const failed = val.ok === false || m.status === "error" || !!val.error || /^Error:/.test(text)
++      const failed = val.ok === false || m.status === "error" || !!val.error ||
++        /^(Error:|Received tool input did not match expected schema)/.test(text) ||
++        (m.name === "execute" && /\[Command failed with exit code -?\d+\]/.test(text))
+       return [
+         {
+           at,
+           name: m.name || "tool",
+           receipt: m.tool_call_id,
+           ok: val.ok,
++          columnCheck: val.columnCheck,
+           failed,
+           reason: failed ? text.slice(0, 230) : undefined,
+           kind: val.kind,
+@@ -363,6 +366,7 @@
+   ask: "为什么应发和实发的总差额跟缺发件数不一样？简单解释，不改文件。",
+   revise:
+     "仓库刚确认，P102 又补发了 3 件，网页还没更新。请在原任务里把这笔补上，其他不动。给我更新后的总数，并把修订版差异表作为 复核清单.csv 发给我，等我验收。不用重新截图。",
++  publish: "复核清单.csv 已生成，上次回传中断了。请继续原任务的核查，把这份附件发给我验收。不要重复补发、重写文件或再截图。",
+   recover: "请把这次核对的文件和截图作为可下载的附件发回来，仍在原任务里处理。"
+ }
+ report.inputs = actions

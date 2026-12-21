@@ -1,3 +1,4 @@
+import { botWorkTitle } from "../../../../shared/message-title"
 import { WorkReferenceChip } from "./BotWorkReference"
 import { BotShareWorkResult } from "./BotShareWorkResult"
 import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
@@ -26,7 +27,7 @@ import {
   type BotTask
 } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
-import { supportsBotWorkReactions, type BotWorkItem, type BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
+import { botWorkInputBlockedReason, canReactToBotWork, supportsBotWorkReactions, type BotWorkItem, type BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import { isBotSkill, type BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
 import { botTaskPreview, botVisualAdmissions } from "@/lib/bot-task-view"
@@ -162,25 +163,16 @@ export function BotConversation({
   const mounted = useRef(true)
   const currentWork = useRef(work)
   currentWork.current = work
-  const userOwnsComposer = Boolean(work?.userControl && !work.userControl.stopping)
-  // Older tasks may need binding before their settings can be changed. Input uses the existing task directly.
-  const settingsWorkId = client.hostId === "local" && userOwnsComposer && work?.audienceKey === "desktop" &&
+  // Opening a native task must not create an ordinary conversation binding.
+  const userOwnsComposer = Boolean(work && !work.source && !botWorkInputBlockedReason(work))
+  const settingsWorkId = client.hostId === "local" && userOwnsComposer && work?.audienceKey === "desktop" && (work.conversation?.state === "bound" || work.userControl) &&
     (!work.userControl?.settling || work.conversation?.state === "bound") &&
     !work.source && !work.deletionPending && !work.deletionCommitted &&
     work.conversation?.state !== "detaching" && work.conversation?.state !== "detached"
     ? work.id : undefined
   const hasBoundWorkSettings = useAppStore(state => Boolean(settingsWorkId && work &&
     state.threads.some(thread => matchesBoundBotWorkThreadSummary(thread, work))))
-  const inputBlockedReason = () => {
-    const target = currentWork.current
-    if (target?.boardStatus === "cancelled") return "任务已取消。"
-    if (!target || target.source || (target.audienceKey !== "desktop" && !target.projectId)) return null
-    if (target.userControl?.stopping) return "正在停止原任务，草稿已保留。"
-    if (target.boardStatus === "in_review" ||
-      (target.boardStatus === "blocked" && target.blockedInfo?.kind === "user_input")) return null
-    if (!target.userControl) return "此任务由 Bot 管理，请先获取控制权，或回主对话补充要求。"
-    return null
-  }
+  const inputBlockedReason = () => botWorkInputBlockedReason(currentWork.current ?? undefined)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
@@ -452,7 +444,7 @@ export function BotConversation({
     const isCurrent = () => {
       const latest = currentWork.current
       return !disposed && latest?.id === settingsWorkId && latest.threadId === threadId &&
-        Boolean(latest.userControl && !latest.userControl.stopping) &&
+        !botWorkInputBlockedReason(latest) &&
         !latest.deletionPending && !latest.deletionCommitted &&
         latest.conversation?.state !== "detaching" && latest.conversation?.state !== "detached"
     }
@@ -542,6 +534,7 @@ export function BotConversation({
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       independentWork: Boolean(work),
+      activeWorkRequestId: work && running?.state === "running" ? running.requestId : undefined,
       ...(!work && !projectId ? { controlFocusRequest } : {}),
       ...(workReference ? {
         workReference,
@@ -554,16 +547,15 @@ export function BotConversation({
       allowedSkillNames: projectId ? [] : bot.allowedSkillNames,
       ownerConversation: work?.conversation?.state === "bound" && (!userOwnsComposer || hasBoundWorkSettings),
       ...(work && !work.source && work.boardStatus !== "cancelled" ? {
-        composerHeader: <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={linkControlOwner ? onOpenBot : undefined}
-          onStopReply={running && !work.userControl ? cancel : undefined}
+        composerHeader: work.userControl && <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={linkControlOwner ? onOpenBot : undefined}
           beforeChange={() => sender.stopPreparing()}
-          onControlChanged={changed => setControlFocusRequest(previous => ({
-            id: (previous?.id ?? 0) + 1, target: changed.userControl ? "composer" : "control"
+          onControlChanged={() => setControlFocusRequest(previous => ({
+            id: (previous?.id ?? 0) + 1, target: "composer"
           }))} />,
         controlFocusRequest,
         composerReadOnlyReason: inputBlockedReason() ?? undefined,
         userOwnsComposer,
-        controlColor: botWorkControlColor(bot.color)
+        controlColor: work.userControl ? botWorkControlColor(bot.color) : undefined
       } : {}),
       ...(projectId ? { textOnlyReason: "项目主会话目前仅支持文字消息。" }
         : !work ? {
@@ -666,7 +658,7 @@ export function BotConversation({
       linkControlOwner
     ]
   )
-  const workReactionsReadOnly = Boolean(managedTurn.composerReadOnlyReason)
+  const workReactionsReadOnly = Boolean(work && !canReactToBotWork(work))
   if (!ready)
     return (
       <div className="bot-empty">
@@ -679,7 +671,7 @@ export function BotConversation({
       {!projectId && !work && <BotContextBanner bot={bot} sync={destination?.publicationMode === "sync_conversation"} />}
       {work?.resultPublicationId && <BotShareWorkResult key={work.resultPublicationId} client={client} work={work} groups={imGroups} />}
       {skillDraft?.draft.botExplicitSkill && workDirectory && (
-        <BotSkillTargetDialog key={skillDraft.draft.id} skill={skillDraft.draft.botExplicitSkill.name} directory={workDirectory}
+        <BotSkillTargetDialog key={skillDraft.draft.id} defaultTitle={botWorkTitle(skillDraft.draft.text || skillDraft.draft.botExplicitSkill.name)} skill={skillDraft.draft.botExplicitSkill.name} directory={workDirectory}
           error={skillDraft.error} retry={skillDraft.retry}
           close={() => setSkillDraft(null)} choose={chooseSkillTarget} />
       )}

@@ -361,7 +361,9 @@ export async function publishWorkResult(
     // it still contains the original text, never after links have been committed.
     const unfinished = pending.responseMessageId && written?.role === "assistant" &&
       coordinatorTranscriptContentToText(written.content).trim() === (pending.responseText ?? pending.summary)
-    publication = (!written || unfinished ? host.workResultPublication(task.id, true) : pending) ?? pending
+    const current = !written || unfinished ? host.workResultPublication(task.id, true) : pending
+    if (!current) return // Withdrawn while checking the destination. Never fall back to a stale packet.
+    publication = current
     work = host.getWork(bot.id, publication.workId)
     identity = verifiedWorkResultThread(work)
     if ((work.spaceId || work.source || work.threadContext?.groupScopeId ? work.parentThreadId !== task.threadId : bot.threadId !== task.threadId) ||

@@ -72,6 +72,7 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench }: 
       style={{ "--bot-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
     >
       <TaskBoardSidebar data={sidebar} scope={view.boardScope} projectId={view.boardProjectId}
+        showClosedColumns={view.showClosedBoardColumns}
         expanded={view.expandedBoardProjects} surfaceSwitcher={surfaceSwitcher} onSelect={select}
         onExpand={id => update({ expandedBoardProjects: view.expandedBoardProjects.includes(id)
           ? view.expandedBoardProjects.filter(projectId => projectId !== id) : [...view.expandedBoardProjects, id] })}
@@ -88,7 +89,7 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench }: 
           }}>
             <TabsList aria-label="项目视图">
               <TabsTrigger value="overview">概览</TabsTrigger>
-              <TabsTrigger value="tasks">任务{activeCount === undefined ? "" : ` ${activeCount}`}</TabsTrigger>
+              <TabsTrigger value="tasks">任务{activeCount === undefined || view.showClosedBoardColumns ? "" : ` ${activeCount}`}</TabsTrigger>
               {!deleted && <TabsTrigger value="chat">对话</TabsTrigger>}
             </TabsList>
           </Tabs>}

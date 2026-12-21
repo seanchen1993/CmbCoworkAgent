@@ -64,7 +64,6 @@ vi.mock("../components/bots/BotWorkQuestions", () => ({ BotWorkQuestions: () => 
 
 import { ChatContainer } from "@/components/chat/ChatContainer"
 import { BotConversation } from "../components/bots/BotConversation"
-import { BotWorkControl } from "../components/bots/BotWorkControl"
 import { BotSkillTargetDialog } from "../components/bots/BotSkillTargetDialog"
 import { DialogContent } from "../components/ui/dialog"
 
@@ -180,20 +179,20 @@ it("sends a fresh slash selection through the main host without a destination di
   expect(f.create).not.toHaveBeenCalled()
 })
 
-it.each(["running", "waiting_user"] as const)("enables input in a %s task as soon as control is taken", async state => {
+it.each(["running", "waiting_user"] as const)("allows shared input in a %s task and keeps prior takeovers usable", async state => {
   const f = fixture()
   const running = { id: "active-run", botId: f.work.botId, workId: f.work.id, threadId: f.work.threadId,
     state, origin: { kind: "user" } } as BotTask
   const turn = (work: BotWorkItem) =>
     find<Parameters<typeof ChatContainer>[0]>(f.render(work, [running]), ChatContainer)!.props.managedTurn!
   const managed = turn(f.work)
-  expect(managed.composerReadOnlyReason).toContain("获取控制权")
-  await expect(managed.submitDraft!(f.original)).rejects.toThrow("获取控制权")
-  expect(f.send).not.toHaveBeenCalled()
-  expect(f.queued()).toEqual(f.original)
+  expect(managed.composerReadOnlyReason).toBeUndefined()
+  expect(managed.composerHeader).toBeFalsy()
+  expect(turn({ ...f.work, dispatchStopped: true }).composerReadOnlyReason).toContain("继续处理")
+  expect(turn({ ...f.work, userControl: { settling: true, stopping: true, heldInputs: 0 } }).composerReadOnlyReason).toContain("正在停止")
   expect(turn({ ...f.work, userControl: { settling: true, heldInputs: 0 } }).composerReadOnlyReason).toBeUndefined()
   expect(turn({ ...f.work, userControl: { settling: false, heldInputs: 0 } }).composerReadOnlyReason).toBeUndefined()
-  expect(turn(f.work).composerReadOnlyReason).toContain("获取控制权")
+  expect(turn(f.work).composerReadOnlyReason).toBeUndefined()
 })
 
 it("stops only the running reply from a managed task, preserving the queued follow-up", async () => {
@@ -202,9 +201,8 @@ it("stops only the running reply from a managed task, preserving the queued foll
     workId: f.work.id, message: "Original work", origin: { kind: "user" } } as BotTask
   const queued = { ...running, id: "pending-supplement", state: "queued" as const }
   const chat = find<Parameters<typeof ChatContainer>[0]>(f.render(f.work, [queued, running]), ChatContainer)!
-  const bar = find<Parameters<typeof BotWorkControl>[0]>(chat.props.managedTurn!.composerHeader, BotWorkControl)!
-  expect(bar.props.onStopReply).toBeDefined()
-  await bar.props.onStopReply!()
+  expect(chat.props.managedTurn!.composerHeader).toBeFalsy()
+  await chat.props.managedTurn!.cancel()
   expect(f.cancel).toHaveBeenCalledExactlyOnceWith(running.id)
   expect(f.stopConversation).not.toHaveBeenCalled()
 })
@@ -213,8 +211,8 @@ it("keeps the work busy without offering to stop a reply when only background ac
   const f = fixture()
   const chat = find<Parameters<typeof ChatContainer>[0]>(f.render(f.work, [], true), ChatContainer)!
   expect(chat.props.managedTurn!.busy).toBe(true)
-  const bar = find<Parameters<typeof BotWorkControl>[0]>(chat.props.managedTurn!.composerHeader, BotWorkControl)!
-  expect(bar.props.onStopReply).toBeUndefined()
+  expect(chat.props.managedTurn!.composerHeader).toBeFalsy()
+  expect(chat.props.managedTurn!.stopLabel).toBe("停止后台活动")
 })
 
 it.each([
@@ -293,10 +291,10 @@ it.each(["accepted", "absent"] as const)(
   }
 )
 
-it.each([undefined, { settling: true, stopping: true as const, heldInputs: 1 }])(
-  "keeps managed task drafts intact and refuses direct retry while control is %j", async userControl => {
+it.each([{ dispatchStopped: true }, { userControl: { settling: true, stopping: true as const, heldInputs: 1 } }])(
+  "preserves drafts when a work is stopped or stopping %j", async status => {
     const f = fixture()
-    const task = { ...f.work, userControl }
+    const task = { ...f.work, ...status }
     const props = find<Parameters<typeof ChatContainer>[0]>(f.render(task), ChatContainer)!.props
     expect(props.managedTurn!.composerReadOnlyReason).toBeTruthy()
     expect(props.managedTurn!.userOwnsComposer).toBe(false)
@@ -307,7 +305,7 @@ it.each([undefined, { settling: true, stopping: true as const, heldInputs: 1 }])
   }
 )
 
-it("restores task-local input on takeover and fences a stale sender after return", async () => {
+it("restores task-local input in shared mode and fences a stale sender after stop", async () => {
   const f = fixture()
   const owned = { ...f.work, userControl: { settling: false, heldInputs: 0 } }
   const active = find<Parameters<typeof ChatContainer>[0]>(f.render(owned), ChatContainer)!.props.managedTurn!
@@ -315,11 +313,11 @@ it("restores task-local input on takeover and fences a stale sender after return
   expect(active.userOwnsComposer).toBe(true)
   expect(active.ownerConversation).toBe(false)
   expect(active.validateDraft!(f.original)).toBeNull()
-  f.render(f.work)
-  await expect(active.submitDraft!(f.original)).rejects.toThrow("由 Bot 管理")
+  f.render({ ...f.work, dispatchStopped: true })
+  await expect(active.submitDraft!(f.original)).rejects.toThrow("继续处理")
   expect(f.queued()).toBe(f.original)
   expect(f.send).not.toHaveBeenCalled()
-  const restored = find<Parameters<typeof ChatContainer>[0]>(f.render(owned), ChatContainer)!.props.managedTurn!
+  const restored = find<Parameters<typeof ChatContainer>[0]>(f.render(f.work), ChatContainer)!.props.managedTurn!
   await restored.submitDraft!(f.original)
   expect(f.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: f.original.id, explicitSkill }))
   expect(f.send.mock.calls[0][0]).not.toHaveProperty("skillDraftFromMain")
@@ -436,7 +434,7 @@ it("reopens the real skill chooser after an invalid directory and sends the unch
   hooks.cursor = 0
   const form = BotSkillTargetDialog(dialog)
   hooks.slots = conversationState
-  expect(find<{ value: string }>(form, "input")?.props.value).toBe(invalidDirectory.title)
+  expect(find<{ value: string }>(form, "input")?.props.value).toBe(invalidDirectory.path)
   expect(find<{ value: string }>(form, "select")?.props.value).toBe("directory")
   expect(f.queued()).toMatchObject({ ...f.original, updated_at: expect.any(Date) })
   expect(f.queued()?.botSkillTarget).toBeUndefined()

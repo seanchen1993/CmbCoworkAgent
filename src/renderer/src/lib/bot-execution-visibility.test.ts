@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 import type { Message, ToolCallState } from "@/types"
 import type { BotWorkSummary } from "../../../shared/bots/work"
-import { isBotExecutionTool, projectBotExecution } from "./bot-execution-visibility"
+import { isBotExecutionTool, orderWorkDeliveryRows, projectBotExecution } from "./bot-execution-visibility"
+import { botMessageDate } from "./bot-message-date"
 import { botToolControlReceipt, isBotContinuationReceipt, isBotToolControlError } from "../../../shared/bots/turn-feedback"
 import { botToolResultStatus } from "./bot-tool-result-status"
 import { botWorkCardIds, botWorkReceipt, loadBotWorkCardTitles } from "./bot-work-receipt"
@@ -25,6 +26,57 @@ const result = (id: string, is_error = false, content = "done"): Message => ({
 })
 const details = (messages: Message[]) =>
   projectBotExecution(messages, false, new Set(), null, undefined, undefined, { showExecutionDetails: true })
+
+describe("Bot task delivery order", () => {
+  const prompt: Message = { id: "request", role: "user", content: "核对报表", created_at }
+  const reply: Message = { id: "reply", role: "assistant", content: "已核对三页。", created_at }
+  const delivery = (id: string) => [call(id, "bot_deliver_files"), result(id, false, JSON.stringify({
+    kind: "bot-file-delivery", receiptThread: "thread-" + "a".repeat(64), receiptWorkId: "work",
+    files: [{ name: id + ".png", filePath: id + ".png", size: 23 }]
+  }))]
+  function display(messages: Message[], active?: string, gap?: number, showExecutionDetails = false) {
+    const view = projectBotExecution(messages, !!active, new Set(), null, undefined, "work", { showExecutionDetails })
+    const visible = messages.flatMap((m, i) =>
+      m.role === "tool" || m.id === "quiet" || view.hiddenMessages.has(m.id) ? [] : [i])
+    return orderWorkDeliveryRows(messages, visible, view.deliveryRows, view.foldedTools, active, gap)
+      .map(i => messages[i].id)
+  }
+  it("keeps original file identities and batch order below the reply, with raw execution order in details", () => {
+    const messages = [prompt, ...delivery("first"), ...delivery("second"), call("report", "bot_work_update"), result("report"), reply]
+    const original = messages.slice()
+    expect(display(messages)).toEqual(["request", "reply", "first", "second"])
+    expect(display(messages, undefined, undefined, true)).toEqual(["request", "first", "second", "report", "reply"])
+    expect(messages).toEqual(original)
+  })
+  it("holds the active file row while text streams, and releases file-only or stopped deliveries", () => {
+    const files = [prompt, ...delivery("files")]
+    expect(display(files, "request")).toEqual(["request"])
+    expect(display([...files, reply], "request")).toEqual(["request", "reply"])
+    expect(display(files)).toEqual(["request", "files"])
+    expect(display(files, "another-request")).toEqual(["request", "files"])
+  })
+  it("does not add a time break between a reply and its earlier receipt", () => {
+    const later = { ...reply, created_at: new Date(created_at.getTime() + 5000) }
+    const [files] = delivery("report")
+    expect(botMessageDate(files, later)).toBeNull()
+    expect(botMessageDate(files)).not.toBeNull()
+    expect(botMessageDate(prompt, later)).not.toBeNull()
+  })
+  it("never carries files across a user message, missing history or an interactive row", () => {
+    const files = [prompt, ...delivery("files")]
+    expect(display([...files, { ...prompt, id: "quiet" }, reply])).toEqual(["request", "files", "reply"])
+    expect(display([...files, reply], undefined, files.length)).toEqual(["request", "files", "reply"])
+    expect(display([...files, call("input", "request_user_input"), reply])).toEqual(["request", "files", "input", "reply"])
+    expect(display([...files, { ...prompt, id: "next" }, ...delivery("new"), reply]))
+      .toEqual(["request", "files", "next", "reply", "new"])
+  })
+  it("preserves inline text and failed deliveries, and leaves unverified files hidden", () => {
+    const [files, receipt] = delivery("report")
+    expect(display([prompt, { ...files, content: "第一版" }, receipt, reply])).toEqual(["request", "report", "reply"])
+    expect(display([prompt, files, { ...receipt, is_error: true }, reply])).toEqual(["request", "report", "reply"])
+    expect(display([prompt, files, result("report", false, "invalid"), reply])).toEqual(["request", "reply"])
+  })
+})
 
 describe("Bot execution presentation", () => {
   const a = "38607a85-e47b-4fcb-a144-abcca82a9991"

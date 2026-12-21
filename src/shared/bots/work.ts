@@ -187,8 +187,7 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
     backgroundServicesOnly?: true
     /** Display only: an acknowledged result's required service has stopped. */
     unavailableDependency?: true }
-  /** Absent on existing work: the Bot retains its original management behavior. */
-  /** Presence grants input control immediately. Settling tracks outstanding work from before takeover. */
+  /** Pre-cooperation tasks only. Keep their queued instructions held until explicitly released. */
   userControl?: { settling: boolean; heldInputs: number; stopping?: true }
   version: number
   createdAt: number
@@ -211,6 +210,8 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
   workspace?: BotWorkWorkspace
 }
 export interface BotWorkItem extends BotWorkSummary {
+  /** Display-only receipt. Closing a task does not reopen publication or sharing permissions. */
+  timelinePublication?: { messageId: string; publishedAt: number; summary: string }
   resultConclusion?: NonNullable<BotWorkSummary["resultConclusion"]> & {
     /** Full delivery text when it differs from the preview, included only on detail reads. */
     detail?: string
@@ -218,6 +219,18 @@ export interface BotWorkItem extends BotWorkSummary {
   goal: string
   audienceKey: string
   threadInitialized: boolean
+}
+
+/** The App can contribute without acquiring exclusive control. Channel permissions are checked separately. */
+export function botWorkInputBlockedReason(work?: BotWorkItem): string | undefined {
+  if (!work) return
+  if (work.boardStatus === "cancelled") return "任务已取消。"
+  if (work.deletionPending || work.deletionCommitted) return "任务正在删除或已删除。"
+  if (work.userControl?.stopping) return "正在停止原任务，草稿已保留。"
+  if (work.conversation && work.conversation.state !== "bound") return "任务会话正在关联或已解除。"
+  if (work.state === "completed" || work.dispatchStopped) return "请先继续处理任务。"
+  if (work.boardStatus === "todo") return "请先启动任务。"
+  return undefined
 }
 
 export function isDesktopOrSpaceWork(work: Pick<BotWorkItem, "source" | "audienceKey" | "spaceId">): boolean {
@@ -229,6 +242,12 @@ export function isDesktopOrSpaceWork(work: Pick<BotWorkItem, "source" | "audienc
 /** Private work reactions follow the current audience, even when history came from desktop. */
 export function supportsBotWorkReactions(work: Pick<BotWorkItem, "audienceKey" | "source" | "spaceId" | "conversation">): boolean {
   return isDesktopOrSpaceWork(work) && (!work.conversation || work.conversation.state === "bound")
+}
+
+/** Local reactions only update presentation. They never resume or dispatch work. */
+export function canReactToBotWork(work: BotWorkItem): boolean {
+  return supportsBotWorkReactions(work) && !work.userControl?.stopping && !work.deletionPending &&
+    !work.deletionCommitted && work.boardStatus !== "cancelled"
 }
 
 /** A channel switch preserves an existing native thread’s identity. */

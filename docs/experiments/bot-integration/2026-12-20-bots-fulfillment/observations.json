@@ -1,0 +1,264 @@
+{
+  "observedAt": "2026-12-20T12:49:31.377Z",
+  "source": "Isolated profile only. Selected fields from bot_exchange_records, main log error categories and saved file verification.",
+  "dbrows": [
+    {
+      "kind": "introduction",
+      "thread": "main",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:31:41.119Z",
+      "updatedAt": "2026-12-20T12:32:31.625Z"
+    },
+    {
+      "kind": "user",
+      "thread": "main",
+      "attachment": true,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:31:57.973Z",
+      "updatedAt": "2026-12-20T12:32:34.052Z"
+    },
+    {
+      "kind": "work",
+      "dispatch": "create",
+      "thread": "work",
+      "explicitConfirmation": true,
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:32:33.987Z",
+      "updatedAt": "2026-12-20T12:33:17.247Z"
+    },
+    {
+      "kind": "work_result",
+      "phase": "review",
+      "thread": "main",
+      "previewInWork": true,
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:33:17.252Z",
+      "updatedAt": "2026-12-20T12:33:29.847Z"
+    },
+    {
+      "kind": "work_result",
+      "phase": "confirm",
+      "thread": "work",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:33:29.843Z",
+      "updatedAt": "2026-12-20T12:33:51.458Z"
+    },
+    {
+      "kind": "work_result",
+      "phase": "publish",
+      "thread": "main",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:33:51.456Z",
+      "updatedAt": "2026-12-20T12:33:51.470Z"
+    },
+    {
+      "kind": "user",
+      "thread": "work",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:35:09.063Z",
+      "updatedAt": "2026-12-20T12:35:12.193Z"
+    },
+    {
+      "kind": "user",
+      "thread": "main",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:35:36.343Z",
+      "updatedAt": "2026-12-20T12:35:39.796Z"
+    },
+    {
+      "kind": "work",
+      "dispatch": "follow_up",
+      "thread": "work",
+      "explicitConfirmation": true,
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:35:39.739Z",
+      "updatedAt": "2026-12-20T12:36:20.579Z"
+    },
+    {
+      "kind": "work_result",
+      "phase": "review",
+      "thread": "main",
+      "previewInWork": true,
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:36:20.582Z",
+      "updatedAt": "2026-12-20T12:36:25.798Z"
+    },
+    {
+      "kind": "work_result",
+      "phase": "confirm",
+      "thread": "work",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:36:25.794Z",
+      "updatedAt": "2026-12-20T12:36:51.877Z"
+    },
+    {
+      "kind": "work_result",
+      "phase": "publish",
+      "thread": "main",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:36:51.874Z",
+      "updatedAt": "2026-12-20T12:36:51.889Z"
+    },
+    {
+      "kind": "user",
+      "thread": "work",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:39:46.895Z",
+      "updatedAt": "2026-12-20T12:40:37.791Z"
+    },
+    {
+      "kind": "work_result",
+      "phase": "review",
+      "thread": "main",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:40:37.795Z",
+      "updatedAt": "2026-12-20T12:40:51.795Z"
+    },
+    {
+      "kind": "work_result",
+      "phase": "publish",
+      "thread": "main",
+      "attachment": false,
+      "state": "completed",
+      "createdAt": "2026-12-20T12:40:51.778Z",
+      "updatedAt": "2026-12-20T12:40:51.792Z"
+    }
+  ],
+  "errors": [
+    {
+      "at": "2026-12-20T12:31:15.539Z",
+      "channel": "skills:marketCatalog",
+      "name": "Error",
+      "message": "Market base URL is not configured"
+    },
+    {
+      "at": "2026-12-20T12:31:15.986Z",
+      "channel": "skills:marketCatalog",
+      "name": "Error",
+      "message": "Market base URL is not configured"
+    },
+    {
+      "at": "2026-12-20T12:31:16.033Z",
+      "channel": "skills:marketCatalog",
+      "name": "Error",
+      "message": "Market base URL is not configured"
+    },
+    {
+      "at": "2026-12-20T12:31:16.037Z",
+      "channel": "skills:marketCatalog",
+      "name": "Error",
+      "message": "Market base URL is not configured"
+    },
+    {
+      "at": "2026-12-20T12:35:12.205Z",
+      "channel": "threads:messages-page",
+      "name": "ThreadMessageHydrationRequestCancelledError",
+      "message": "Thread message hydration request was superseded"
+    },
+    {
+      "at": "2026-12-20T12:36:20.631Z",
+      "channel": "threads:messages-page",
+      "name": "ThreadMessageHydrationRequestCancelledError",
+      "message": "Thread message hydration request was superseded"
+    },
+    {
+      "at": "2026-12-20T12:39:21.310Z",
+      "channel": "skills:marketCatalog",
+      "name": "Error",
+      "message": "Market base URL is not configured"
+    },
+    {
+      "at": "2026-12-20T12:39:21.789Z",
+      "channel": "skills:marketCatalog",
+      "name": "Error",
+      "message": "Market base URL is not configured"
+    },
+    {
+      "at": "2026-12-20T12:40:37.825Z",
+      "channel": "threads:messages-page",
+      "name": "ThreadMessageHydrationRequestCancelledError",
+      "message": "Thread message hydration request was superseded"
+    },
+    {
+      "at": "2026-12-20T12:43:56.449Z",
+      "channel": "skills:marketCatalog",
+      "name": "Error",
+      "message": "Market base URL is not configured"
+    }
+  ],
+  "exportsMatched": [
+    {
+      "label": "差异清单.csv",
+      "ok": true
+    },
+    {
+      "label": "网页截图-e270eb9a-d0e9-44f1-bc47-6ee9f39cf47c.png",
+      "ok": true
+    },
+    {
+      "label": "差异清单.csv",
+      "ok": true
+    },
+    {
+      "label": "网页截图-e270eb9a-d0e9-44f1-bc47-6ee9f39cf47c.png",
+      "ok": true
+    },
+    {
+      "label": "复核清单.csv",
+      "ok": true
+    },
+    {
+      "label": "复核清单.csv",
+      "ok": true
+    },
+    {
+      "label": "差异清单.csv",
+      "ok": true
+    },
+    {
+      "label": "复核清单.csv",
+      "ok": true
+    },
+    {
+      "label": "终版差异.csv",
+      "ok": true
+    },
+    {
+      "label": "终版差异.csv",
+      "ok": true
+    },
+    {
+      "label": "终版差异.csv",
+      "ok": true
+    },
+    {
+      "label": "差异清单.csv",
+      "ok": true
+    },
+    {
+      "label": "复核清单.csv",
+      "ok": true
+    },
+    {
+      "label": "网页截图-e270eb9a-d0e9-44f1-bc47-6ee9f39cf47c.png",
+      "ok": true
+    },
+    {
+      "label": "终版差异.csv",
+      "ok": true
+    }
+  ]
+}

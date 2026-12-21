@@ -7,7 +7,6 @@ import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkApproval, BotWorkInteraction, BotWorkItem, BotWorkQuestion } from "../../../../shared/bots/work"
 import type { Thread } from "../../types"
 import { useAppStore } from "../store"
-import { openBotWorkThreadChat, resolveBotWorkThreadForNavigation } from "./work-thread-summary"
 
 const hooks = vi.hoisted(() => ({
   stateIndex: 0,
@@ -77,7 +76,7 @@ function productionWorkspaceHandlers() {
     ts.isFunctionDeclaration(statement) && statement.name?.text === "BotWorkspaceForHost")
   const names = [
     "setDetailOpen", "setDetailTab", "captureWorkNavigation", "approvalNavigation",
-    "dismissWorkPreview", "openWorkPreview", "openWorkApproval"
+    "dismissWorkPreview", "openWorkPreview", "openWorkApproval", "selectWork"
   ]
   const handlers = workspace?.body?.statements.filter(statement =>
     ts.isVariableStatement(statement) && statement.declarationList.declarations.some(declaration =>
@@ -110,7 +109,7 @@ function deferred<T>() {
   return { pending, resolve }
 }
 
-function fixture() {
+function fixture(overlay = false) {
   const pendingQuestions = vi.fn<() => Promise<BotWorkInteraction[]>>().mockResolvedValue([approval, question])
   const get = vi.fn<() => Promise<BotWorkItem>>().mockResolvedValue(work)
   const expose = vi.fn<() => Promise<BotWorkItem>>().mockResolvedValue(work)
@@ -120,14 +119,15 @@ function fixture() {
   const setActiveTab = vi.fn()
   const threadContext = { getThreadActions: vi.fn(() => ({ setActiveTab })) }
   const toast = { info: vi.fn() }
-  const view = { detailOpen: true, detailTab: "details" }
+  const view = { detailOpen: true, detailTab: "details", activeWorkIdByBot: {} as Record<string, string> }
   const scope = {
     client, selected: { id: work.botId }, selectedIm: null, activeWorkId: null,
     currentBotId: work.botId, currentImId: null, canPreviewWork: true, detailOpen: view.detailOpen,
     view, updateView: (patch: Partial<typeof view>) => Object.assign(view, patch),
     document: { activeElement: null }, profileMenuTrigger: { current: null },
     workPreviewNavigation: { current: null }, workPreviewReturn: { current: null },
-    setWorkPreview, useAppStore, resolveBotWorkThreadForNavigation, openBotWorkThreadChat, threadContext, toast,
+    setWorkPreview, useAppStore, threadContext, toast, isBotDetailsOverlay: () => overlay,
+    useBotViewStore: { getState: () => ({ hosts: {} }) },
     useRef: <T,>(current: T) => ({ current }), useCallback: (callback: unknown) => callback
   }
   // Drive the handlers wired by BotsWorkspace, with only React state and IPC substituted.
@@ -167,16 +167,18 @@ beforeEach(() => {
 })
 
 describe("opening the original work approval", () => {
-  it("rechecks the same approval and selects its original chat", async () => {
-    const f = fixture()
+  it.each([false, true])("rechecks the approval and opens its task in Bots (overlay=%s)", async overlay => {
+    const f = fixture(overlay)
     f.click("approval")
     await vi.waitFor(() => expect(f.onOpenApproval).toHaveBeenCalledOnce())
     await f.onOpenApproval.mock.results[0].value
     expect(f.pendingQuestions).toHaveBeenCalledExactlyOnceWith(work.botId)
     expect(f.get).toHaveBeenCalledExactlyOnceWith(work.botId, work.id)
-    expect(f.expose).toHaveBeenCalledExactlyOnceWith(work.botId, work.id)
-    expect(f.setActiveTab).toHaveBeenCalledExactlyOnceWith("agent")
-    expect(store.selectThread).toHaveBeenCalledExactlyOnceWith(work.threadId)
+    expect(f.view.activeWorkIdByBot[work.botId]).toBe(work.id)
+    expect(f.view.detailOpen).toBe(!overlay)
+    expect(f.expose).not.toHaveBeenCalled()
+    expect(f.setActiveTab).not.toHaveBeenCalled()
+    expect(store.selectThread).not.toHaveBeenCalled()
     expect(f.answerQuestion).not.toHaveBeenCalled()
   })
 
@@ -204,9 +206,21 @@ describe("opening the original work approval", () => {
     await first
     current.resolve(work)
     await latest
-    expect(f.expose).toHaveBeenCalledOnce()
-    expect(store.selectThread).toHaveBeenCalledExactlyOnceWith(work.threadId)
+    expect(f.view.activeWorkIdByBot[work.botId]).toBe(work.id)
+    expect(f.expose).not.toHaveBeenCalled()
+    expect(store.selectThread).not.toHaveBeenCalled()
   })
+
+  it.each([{ botId: "another" }, { threadId: "another" }, { id: "another" },
+    { conversation: { ...work.conversation!, state: "detached" as const } }])(
+    "refuses an approval whose resolved owner changed (%j)", async change => {
+      const f = fixture()
+      f.get.mockResolvedValueOnce({ ...work, ...change })
+      await expect(f.onOpenApproval(approval, () => true)).rejects.toThrow("原审批会话已不可用")
+      expect(f.view.activeWorkIdByBot).toEqual({})
+      expect(f.expose).not.toHaveBeenCalled()
+    }
+  )
 
   const inFlight = [
     { name: "pendingQuestions", pause(f: ReturnType<typeof fixture>) {
@@ -218,11 +232,6 @@ describe("opening the original work approval", () => {
       const pending = deferred<BotWorkItem>()
       f.get.mockReturnValueOnce(pending.pending)
       return { entered: f.get, release: () => pending.resolve(work) }
-    } },
-    { name: "expose", pause(f: ReturnType<typeof fixture>) {
-      const pending = deferred<BotWorkItem>()
-      f.expose.mockReturnValueOnce(pending.pending)
-      return { entered: f.expose, release: () => pending.resolve(work) }
     } }
   ]
 
@@ -254,6 +263,7 @@ describe("opening the original work approval", () => {
         release()
         await vi.waitFor(() => expect(f.onOpenApproval).toHaveBeenCalledOnce())
         await f.onOpenApproval.mock.results[0].value
+        expect(f.view.activeWorkIdByBot).toEqual({})
         expect(store.loadThreads).not.toHaveBeenCalled()
         expect(f.setActiveTab).not.toHaveBeenCalled()
         expect(store.selectThread).not.toHaveBeenCalled()

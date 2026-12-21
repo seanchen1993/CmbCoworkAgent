@@ -208,6 +208,12 @@ function boardTurnContext(
   const title = work.title ? `任务标题：${work.title}。` : ""
   const plans = formatTaskWakeups(wakeups)
   const context = [title, plans].filter(Boolean).join("\n")
+  // Live instructions can come from both chats before the model answers. Label
+  // their source on the input itself, without changing stored text or the prefix.
+  if (supplement && isWorkUserRevision(task) && !isBoardCommentTurn(task)) {
+    const source = task.origin.kind === "work" ? "Bot 转达" : "用户直接补充"
+    return [context, `本轮来源：${source}。按收到的顺序合并本轮补充，只有冲突的部分采用后来的更正，其余要求继续有效。交付前按合并后的要求重新核对。`].filter(Boolean).join("\n")
+  }
   if (!allowWorkOutcome) return context ? `\n${context}` : ""
   const source = task.origin.kind === "schedule" ? "定时核查"
     : task.requestId.startsWith("work-start-") ? "首次启动"
@@ -1970,11 +1976,11 @@ export function createLocalBotRunPort(
           if (tracksPreparedInput && !checkpointId && !continueBotTaskCheckpointId)
             getHost().beginInputPreparation(task.id, task.id)
           if (
-            !checkpointId &&
+            !checkpointId && !previewThreadId &&
             (task.origin.kind !== "notification" || task.origin.notificationKind === "command") &&
             task.origin.kind !== "introduction"
           )
-            announceManagedTurnUserMessage(previewThreadId ?? task.threadId, {
+            announceManagedTurnUserMessage(task.threadId, {
               id: task.requestId,
               content:
                 task.origin.kind === "work_result"

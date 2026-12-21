@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { lstat, mkdir, realpath, rename, rm, open } from "node:fs/promises"
+import { link, lstat, mkdir, realpath, rename, rm, open } from "node:fs/promises"
 import { basename, join } from "node:path"
 import type { BrowserContext, Page, Locator, Dialog, Download } from "playwright"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
@@ -1021,9 +1021,14 @@ export class BotBrowserService {
           if (page.url() !== url) throw new BotError("CONFLICT", "截图时网页已跳转，请重新观察后截图")
           if (image.length < 24 || image.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a")
             throw new BotError("CONFLICT", "未取得网页 PNG，请重新截图")
-          const file = `网页截图-${randomUUID()}.png`
-          const temporary = join(directory, `.${file}.part`)
-          const destination = join(directory, file)
+          const now = new Date()
+          const stamp = [now.getMonth() + 1, now.getDate(), now.getHours(), now.getMinutes(), now.getSeconds()]
+            .map(value => String(value).padStart(2, "0")).join("")
+          const unique = randomUUID()
+          const basename = `网页截图-${stamp.slice(0, 4)}-${stamp.slice(4)}`
+          let file = basename + ".png"
+          const temporary = join(directory, `.${unique}.part`)
+          let destination = join(directory, file)
           const handle = await open(temporary, "wx", 0o600)
           let published = false
           try {
@@ -1033,13 +1038,25 @@ export class BotBrowserService {
               await handle.close()
             }
             check()
-            await rename(temporary, destination)
+            // Atomically publish the readable name without replacing an existing screenshot.
+            try {
+              await link(temporary, destination)
+            } catch (error) {
+              if (!["EEXIST", "EPERM", "ENOTSUP", "ENOSYS", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
+              const collision = (error as NodeJS.ErrnoException).code === "EEXIST"
+              file = `${basename}-${collision ? unique.slice(0, 8) : unique}.png`
+              destination = join(directory, file)
+              if (collision) await link(temporary, destination)
+              else await rename(temporary, destination)
+            }
             published = true
+            await rm(temporary, { force: true })
             check()
             return JSON.stringify({ pageId: entry.id, file, mimeType: "image/png", size: image.length,
               deliveryInput: { files: [file] } })
           } catch (error) {
-            await rm(published ? destination : temporary, { force: true }).catch(() => {})
+            if (published) await rm(destination, { force: true }).catch(() => {})
+            await rm(temporary, { force: true }).catch(() => {})
             throw error
           }
         }

@@ -2,6 +2,7 @@ import { waitForBotAppState } from "./support/bot-app-state"
 /** Real beta App/preload/IPC/Store/Thread/Runtime/ChatContainer with an isolated profile and localhost-only model. */
 import assert from "node:assert/strict"
 import { botTestAppOutput } from "./support/bot-test-app"
+import { openBotChats } from "./support/open-bot-chats.cjs"
 import { createServer } from "node:http"
 import { mkdir, mkdtemp, writeFile, readFile, realpath, rm } from "node:fs/promises"
 import { createRequire } from "node:module"
@@ -41,12 +42,14 @@ async function main() {
       const inWork = all.includes("You are ALREADY inside independent task")
       if (inWork) {
         if (!hostSourceChecked) {
-          assert.ok(systemText.includes("M05_CREATE_WORK"),
-            "host-linked original request must reach the initial executor through its system context")
+          const linked = user.split('<bot_runtime_context event="task_execution">')[1] ?? ""
+          assert.ok(linked.includes("## Host-linked original request and context") && linked.includes("M05_CREATE_WORK"),
+            "the host must supply the original request in the initial task's runtime context")
+          assert.ok(!systemText.includes("M05_CREATE_WORK"), "keep user-specific context out of the cached prefix")
           hostSourceChecked = true
         }
         assert.ok(
-          !user.includes("M05_PARENT_EDIT"),
+          !user.split("<bot_runtime_context")[0].includes("M05_PARENT_EDIT"),
           "raw parent revision is host context, not a duplicate user message in task history"
         )
         assert.ok(
@@ -69,7 +72,9 @@ async function main() {
       let reply = "本机专家可以持续讨论并修改文字或文件。",
         call: { name: string; args: Record<string, unknown> } | undefined
       const reporting = /<bot_runtime_context event="task_result(?:_review)?">/.test(user)
-      if (reporting && user.startsWith('{"kind":"host_work_result"')) {
+      if (!body.tools?.length && user.includes("EXISTING PER-FACT FILES:")) {
+        reply = JSON.stringify({ operations: [], memory_md: "" })
+      } else if (reporting && user.startsWith('{"kind":"host_work_result"')) {
         const envelope = JSON.parse(user.split("\n\n<bot_runtime_context")[0])
         assert.equal(envelope.kind, "host_work_result")
         assert.ok(envelope.requests.length)
@@ -143,6 +148,8 @@ async function main() {
           }
         else if (!used.includes("bot_deliver_files"))
           call = { name: "bot_deliver_files", args: { files: ["report.md"] } }
+        else if (!used.includes("bot_work_update"))
+          call = { name: "bot_work_update", args: { status: "in_review", summary: edit ? "第二版安排已修改。" : "第一版安排已写好。" } }
         else
           reply = edit
             ? "已按你的意见更新为**第二版安排**，文件已交付。"
@@ -321,7 +328,7 @@ async function main() {
       undefined,
       { timeout: 90000 }
     )
-    await page.getByText("Bots", { exact: true }).first().click()
+    await openBotChats(page)
     await page.getByText("本机协作专家", { exact: true }).first().click()
     const composer = () => page.locator(".bots-conversation").locator('textarea, [role="textbox"][contenteditable="true"]').last()
     const fillComposer = async (text: string) => {
@@ -452,11 +459,9 @@ async function main() {
     assert.match(firstReport.content, /第一版安排/)
     assert.match(await readFile(join(work.workspace.path, "report.md"), "utf8"), /第一版安排/)
     await page.getByRole("button", { name: "打开 report.md", exact: true }).last().click()
-    await page
-      .getByRole("dialog")
-      .filter({ has: page.getByText("report.md", { exact: true }) })
-      .waitFor()
-    await page.getByRole("dialog").getByText("第一版安排", { exact: false }).first().waitFor()
+    const preview = page.locator("[data-overlay-drawer-panel]").filter({ hasText: "文件预览" })
+    await preview.getByText("report.md", { exact: true }).first().waitFor()
+    await preview.getByText("第一版安排", { exact: false }).first().waitFor()
     await page.screenshot({ path: join(out, "artifacts", "m05-local-work-file-preview.png") })
     await page.keyboard.press("Escape")
     const assignment = page.getByRole("region", { name: "Bot 交办说明", exact: true }).first()
@@ -581,12 +586,9 @@ async function main() {
         path: join(out, "artifacts", `bot-work-result-${count}.png`),
         animations: "disabled"
       })
-      if (reviewed) {
-        await card.click()
-        // Reviewed evidence opens the original workbench thread at the exact result.
-        await page.locator("[data-bot-task-header]").getByRole("button", { name: `返回「${bot.name}」的任务`, exact: true }).click()
-      } else await card.click()
-      await page.locator(`[data-chat-thread-id="${work.threadId}"]`).waitFor()
+      await card.click()
+      await page.locator(`.bots-conversation [data-chat-thread-id="${work.threadId}"]`).waitFor()
+      assert.ok(await page.locator(".bots-sidebar").isVisible(), "原任务结果应留在 Bots")
       assert.equal(
         (
           await page.evaluate(
@@ -597,17 +599,14 @@ async function main() {
         "active"
       )
     }
-    const takeControl = async () => {
-      await page.getByRole("button", { name: /^(获取|归还)控制权$/ }).waitFor()
-      const take = page.getByRole("button", { name: "获取控制权", exact: true })
-      if (await take.count()) await take.click()
-      await page.getByRole("button", { name: "归还控制权", exact: true }).waitFor()
+    const assertSharedComposer = async () => {
       await composer().waitFor()
+      assert.equal(await page.locator("[data-control-state]").count(), 0)
     }
     await checkReturned(1)
     if (explicitWorkspace) {
       // Keep direct task-local edits covered in the explicit-directory variant.
-      await takeControl()
+      await assertSharedComposer()
       await fillComposer("M05_EDIT_WORK：把第一版改为第二版。")
       await send()
     } else {
@@ -627,7 +626,7 @@ async function main() {
       await page.locator(`[data-chat-thread-id="${work.threadId}"]`).waitFor()
       const followUp = page.getByRole("region", { name: "Bot 交办说明", exact: true }).last()
       await followUp.waitFor()
-      assert.ok((await followUp.innerText()).includes("Bot 补充"))
+      assert.ok((await followUp.innerText()).includes(bot.name))
       assert.ok((await followUp.innerText()).includes("M05_EDIT_WORK"))
       assert.ok(!(await page.locator(".bots-conversation").innerText()).includes("M05_PRIVATE_MAIN"))
       await followUp.scrollIntoViewIfNeeded()
@@ -649,14 +648,14 @@ async function main() {
       console.log("PASS: silent dispatch emits one fallback; creation and same-work revision skip post-dispatch model calls; both files and results return")
       return
     }
-    await page.getByRole("button", { name: "完成任务", exact: true }).click()
+    await page.getByRole("button", { name: "确认完成", exact: true }).click()
     await page.getByRole("button", { name: "继续处理", exact: true }).waitFor()
     assert.equal(
       await page.locator(".bots-conversation").locator('textarea:not([disabled]), [role="textbox"][contenteditable="true"]').count(),
       0
     )
     await page.getByRole("button", { name: "继续处理", exact: true }).click()
-    await takeControl()
+    await assertSharedComposer()
     const reopened = await page.evaluate(
       async ({ botId, id }) => (window as any).api.bots.works.get(botId, id),
       { botId: bot.id, id: work.id }

@@ -55,6 +55,12 @@ it("keeps a question in the timeline without replacing or promoting the earlier 
     { time: 1, label: "创建任务" }
   ])
   const updated = { ...work, activity: { ...work.activity!, updatedAt: 30 } }
+  expect(recentWorkEvents(updated, [result, question], "")[1]).toMatchObject({ time: 16, messageId: "published" })
+  const done: BotWorkItem = { ...updated, boardStatus: "done", state: "completed", closedAt: 60,
+    resultConclusion: undefined, resultPublicationId: undefined,
+    timelinePublication: { publishedAt: 16, messageId: "published", summary: "已交付" } }
+  expect(recentWorkEvents(done, [question], "").find(item => item.id === "result"))
+    .toMatchObject({ time: 16, messageId: "published", text: "已交付" })
   expect(recent([question], [updated])[0]).toMatchObject({ time: 30, detail: "已核对 3 个页面" })
   expect(recent([{ ...question, error: "查询失败" }], [updated])[0])
     .toMatchObject({ time: 50, detail: "查询失败", tone: "error" })

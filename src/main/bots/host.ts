@@ -82,7 +82,7 @@ import {
   botWorkBrowserScope,
   GROUP_IMPORT_RECENT_WORK,
   isDesktopOrSpaceWork,
-  isLocalBotWork,
+  isLocalBotWork, botWorkInputBlockedReason,
   isAppGroupWorkRequest,
   type BotSkillWorkspaceTarget,
   type BotWorkWorkspacePort,
@@ -1200,7 +1200,8 @@ export class LocalBotHost {
     if (task.workId) {
       const work = this.store.getWork(task.botId, task.workId)
       this.assertWorkNotDeleting(work)
-      if (!isDesktopOrSpaceWork(work) || work.threadId !== task.threadId || work.spaceId !== task.spaceId ||
+      // Desktop work projects a null space, whereas a non-project execution omits it.
+      if (!isDesktopOrSpaceWork(work) || work.threadId !== task.threadId || work.spaceId !== (task.spaceId ?? null) ||
           (work.conversation && work.conversation.state !== "bound"))
         throw new BotError("CONFLICT", "附件工作授权已失效")
     }
@@ -4488,13 +4489,9 @@ export class LocalBotHost {
         throw new BotError("CONFLICT", "技能草稿的主对话来源或任务目标已变化，请在原主对话重新选择。")
       return
     }
+    const blocked = botWorkInputBlockedReason(work)
+    if (blocked) throw new BotError("CONFLICT", blocked)
     if (work.source || !isLocalBotWork(work)) return
-    if (work.userControl?.stopping)
-      throw new BotError("CONFLICT", "正在停止原任务，草稿已保留。")
-    if (!input.supplementRunId && (work.boardStatus === "in_review" ||
-        (work.boardStatus === "blocked" && work.blockedInfo?.kind === "user_input"))) return
-    if (!work.userControl)
-      throw new BotError("CONFLICT", "此任务由 Bot 管理，请先获取控制权，或在主 Bot 对话补充要求。草稿已保留。")
     if (input.supplementRunId)
       throw new BotError("CONFLICT", "这条补充来自旧版输入框，草稿已保留。请核对后重新发送。")
   }
@@ -4514,9 +4511,6 @@ export class LocalBotHost {
   }
 
   private steerUserMessage(task: BotTask): void {
-    // Automatic results wait for the conversation lease. Never inject or yield
-    // the active user turn, even when its runtime is ready to accept steer.
-    if (task.origin.kind === "work_result" || botFrozenScope(task) || (task.origin.kind === "group" && task.origin.groupInputFiles)) return
     if (task.state === "queued" && task.origin.kind === "user" && !task.workId && !task.mockSource) {
       const introduction = [...this.active.values()].find(({ task: activeTask }) =>
         activeTask.origin.kind === "introduction" &&
@@ -4533,6 +4527,9 @@ export class LocalBotHost {
         )
       )) return
     }
+    // An accepted attachment may dismiss the greeting but still needs its own
+    // turn for permissions and model routing. Never inject it into an active run.
+    if (task.origin.kind === "work_result" || botFrozenScope(task) || (task.origin.kind === "group" && task.origin.groupInputFiles)) return
     if (task.origin.kind === "user" && task.origin.explicitSkill && !task.workId) return
     const controlToken = task.workId ? this.store.workDispatchToken(task.id) : "bot"
     if (controlToken === null) return
@@ -4882,7 +4879,7 @@ export class LocalBotHost {
       const work = this.getWork(botId, workId)
       // The button was shown using an idle foreground snapshot. Never stop a
       // reply that was accepted before that click reached the Host.
-      if (!work.userControl || work.userControl.stopping ||
+      if (!isLocalBotWork(work) || work.source || work.userControl?.stopping ||
           [...this.active.values()].some(({ task }) => task.threadId === work.threadId) ||
           this.store.pendingWorkFamily(botId, workId, true).some(task =>
             task.workId === workId && task.threadId === work.threadId && task.origin.kind === "user"))

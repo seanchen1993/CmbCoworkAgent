@@ -1,0 +1,65 @@
+{
+  "start": "2026-12-18T08:59:31.603Z",
+  "scenario": "merge",
+  "inputs": {
+    "goal": "核对演练清单：甲批17件、乙批26件。用一句话给出算式和总数，提交审核。不读写文件，不发群。",
+    "main": "请马上把更正转达给引用的原任务，让它按新数据重新核对并提交审核，不新建任务。乙批应为28件。",
+    "direct": "补充更正：甲批改为19件，乙批采用主对话最新更正。请按最新数字合计并提交审核。",
+    "expected": 47
+  },
+  "branch": "codex/merge-uat-into-bot-beta",
+  "head": "d99aea59e6e8dd06d0fcb221890451c2dc48024c",
+  "platform": "darwin",
+  "arch": "arm64",
+  "node": "v22.23.5",
+  "electron": "39.8.10",
+  "main": "cf52a3d6c1c2ea5aa6bfcb6efbb432f0afe23c02152724da75d62d5b0c16c8c3",
+  "runner": "dd1974218ae31442b90e3c44c2d50737e54b2083112ce0f8acfd23fa501fe523",
+  "srcDiff": "fa6044d172021e470d5b2879085748f5bbf0983015c72a23715f0a228d9ae983",
+  "policy": "3624dfbeac2d8caa065e2a9c33aeb94c1c7ca352a2acf9aea578216e17942c78",
+  "requests": [
+    {
+      "role": "parent",
+      "at": "2026-12-18T08:59:35.879Z",
+      "http": 200,
+      "tools": "9d720710a91d9e9eeb299414afabd6ee310670acc4c22aec660eb1c6b026373a",
+      "input": "e5406cded3b18c978c9d9ae0214a1ba49f879f2a22732455e145d5394757a742",
+      "released": "2026-12-18T08:59:36.570Z",
+      "done": "2026-12-18T08:59:37.043Z"
+    },
+    {
+      "role": "parent",
+      "at": "2026-12-18T08:59:37.140Z",
+      "http": 200,
+      "tools": "9d720710a91d9e9eeb299414afabd6ee310670acc4c22aec660eb1c6b026373a",
+      "input": "e45a6f0deac6b5736a29b04ebe1e8b7f6b783f1b81a87e22c9001b63d3e30d43",
+      "released": "2026-12-18T08:59:37.538Z",
+      "done": "2026-12-18T08:59:37.779Z"
+    },
+    {
+      "role": "parent",
+      "at": "2026-12-18T08:59:37.932Z",
+      "http": 200,
+      "tools": "bbc49f441a46223aa103317f4489bb368cb4b19a3a4552af42ca2d6b57605365",
+      "input": "4d5ef6e955b8746b3cdd0e55528c21490d33e3b5b0f023bd8f1064df558eda5a",
+      "released": "2026-12-18T08:59:38.083Z",
+      "done": "2026-12-18T08:59:38.537Z"
+    }
+  ],
+  "steps": [],
+  "exitCode": 1,
+  "model": "deepseek-flash",
+  "events": [
+    {
+      "name": "start",
+      "at": "2026-12-18T08:59:35.725Z"
+    },
+    {
+      "name": "worker_timeout",
+      "at": "2026-12-18T08:59:55.829Z"
+    }
+  ],
+  "failure": "no_worker",
+  "where": "probe.cjs:164",
+  "end": "2026-12-18T08:59:55.831Z"
+}

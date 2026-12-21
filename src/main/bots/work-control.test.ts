@@ -52,6 +52,67 @@ async function fixture() {
 }
 
 describe("user control of Bot work", () => {
+  async function sharedWork() {
+    const f = await fixture()
+    f.host.onSteeringReady(f.task.id)
+    const parent = f.host.send({ botId: f.bot.id, requestId: "parent", message: "Use 28" })
+    await vi.waitFor(() => expect(f.starts).toContain(parent.id))
+    f.host.recordPreparedInput(parent.id, parent.id, parent.message)
+    const forward = (key: string, version?: number) =>
+      f.host.sendWork({ taskId: parent.id, callId: key, key }, f.work.id, "Use 28", version)
+    const correct = () => f.host.sendDesktopMessage({
+      botId: f.bot.id, workId: f.work.id, requestId: "manual", message: "Correction: use 32"
+    })
+    const admit = async (item: { id: string; message: string }) => {
+      await vi.waitFor(() => expect(f.injections.has(item.id)).toBe(true))
+      f.host.recordPreparedInput(f.task.id, item.id, item.message)
+      expect(f.injections.get(item.id)!.inject()).toBe(true)
+    }
+    return { ...f, parent, forward, correct, admit }
+  }
+
+  it("accepts both sources into one live execution and preserves the original command receipt", async () => {
+    const f = await sharedWork()
+    const first = f.forward("edit")
+    await f.admit(first)
+    const second = await f.correct()
+    await f.admit(second)
+    expect(f.forward("edit").id).toBe(first.id)
+    expect([first, second].map(t => f.store.getTask(t.id).injectedInto)).toEqual([f.task.id, f.task.id])
+    expect(f.starts).toEqual([f.task.id, f.parent.id])
+    expect(f.store.getWork(f.bot.id, f.work.id).userControl).toBeUndefined()
+  })
+
+  it("cannot revive an older parent request with a fresh operation key or a freshly read version", async () => {
+    const f = await sharedWork()
+    const revision = await f.correct()
+    expect(() => f.forward("late")).toThrow("补充要求")
+    await f.admit(revision)
+    const version = f.store.getWork(f.bot.id, f.work.id).version
+    expect(() => f.forward("reread", version)).toThrow("补充要求")
+    f.host.onSteeringReady(f.parent.id)
+    const fresh = f.host.send({ botId: f.bot.id, requestId: "more", message: "Include the units" })
+    await vi.waitFor(() => expect(f.injections.has(fresh.id)).toBe(true))
+    f.host.recordPreparedInput(f.parent.id, fresh.id, fresh.message)
+    expect(f.injections.get(fresh.id)!.inject()).toBe(true)
+    const more = f.host.sendWork({ taskId: f.parent.id, callId: "more", key: "more" }, f.work.id, fresh.message)
+    await f.admit(more)
+  })
+
+  it("withdraws an unconsumed older forward only after the newer direct message is admitted", async () => {
+    const f = await sharedWork()
+    const old = f.forward("in-flight")
+    await vi.waitFor(() => expect(f.injections.has(old.id)).toBe(true))
+    const revision = await f.correct()
+    expect(f.injections.get(old.id)!.allowed()).toBe(true)
+    await f.admit(revision)
+    expect(f.injections.get(old.id)!.allowed()).toBe(false)
+    expect(f.injections.get(old.id)!.inject()).toBe(false)
+    expect(f.store.getTask(old.id).state).toBe("cancelled")
+    expect(f.store.getTask(revision.id).injectedInto).toBe(f.task.id)
+    expect(f.signals.get(f.task.id)?.aborted).toBe(false)
+  })
+
   it("discusses a reference in the parent before steering the exact live task", async () => {
     const f = await fixture()
     const ref = { botId: f.bot.id, workId: f.work.id, parentThreadId: f.bot.threadId,
@@ -93,11 +154,11 @@ describe("user control of Bot work", () => {
     expect(f.store.getTask(other.id).state).toBe("queued")
   })
 
-  it("requires desktop control even with a live run ID and never replays a legacy supplement into a later run", async () => {
+  it("rejects legacy run-bound drafts in both shared and legacy control modes", async () => {
     const f = await fixture()
     const draft = { botId: f.bot.id, workId: f.work.id, requestId: "live-note", message: "Use the revised heading" }
     const legacy = { ...draft, supplementRunId: f.task.id }
-    expect(() => f.host.sendDesktopMessage(legacy)).toThrow("获取控制权")
+    expect(() => f.host.sendDesktopMessage(legacy)).toThrow("旧版输入框")
     expect(f.control("take").userControl?.settling).toBe(true)
     expect(() => f.host.sendDesktopMessage(legacy)).toThrow("旧版输入框")
     f.finishes.get(f.task.id)!({ state: "completed", result: "Finished" })
@@ -106,7 +167,7 @@ describe("user control of Bot work", () => {
     expect(f.store.recentTasks().some(task => task.requestId === draft.requestId)).toBe(false)
     expect(await f.host.sendDesktopMessage(draft)).toMatchObject({ threadId: f.work.threadId, workId: f.work.id })
     f.control("return")
-    expect(() => f.host.sendDesktopMessage({ ...draft, requestId: "after-return" })).toThrow("获取控制权")
+    expect(await f.host.sendDesktopMessage({ ...draft, requestId: "after-return" })).toMatchObject({ workId: f.work.id })
   })
 
   it("stops a main conversation's retained peer command without stopping an independent work on the same Bot", async () => {
@@ -227,7 +288,6 @@ describe("user control of Bot work", () => {
     const f = await fixture()
     const input = { botId: f.bot.id, workId: f.work.id, requestId: "manual-desktop", message: "Correct the report" }
     const skill = { ...input, requestId: "manual-desktop-skill", explicitSkill: { name: "review", path: "/registered/review/SKILL.md" } }
-    expect(() => f.host.sendDesktopMessage(input)).toThrow("先获取控制权")
     expect(f.control("take").userControl?.settling).toBe(true)
     f.host.onSteeringReady(f.task.id)
     const supplement = await f.host.sendDesktopMessage(input)
@@ -245,7 +305,7 @@ describe("user control of Bot work", () => {
     expect(f.starts).not.toContain(supplement.id)
   })
 
-  it("rechecks takeover after selected-skill attachment verification before admitting the input", async () => {
+  it("allows an authorized skill to continue after returning a legacy takeover during verification", async () => {
     const f = await fixture()
     f.control("take")
     f.finishes.get(f.task.id)!({ state: "completed", result: "Report ready" })
@@ -266,8 +326,8 @@ describe("user control of Bot work", () => {
       expect(verification).toHaveBeenCalledOnce()
       f.control("return")
       finishVerification()
-      await expect(pending).rejects.toThrow("先获取控制权")
-      expect(f.store.recentTasks().some(task => task.requestId === input.requestId)).toBe(false)
+      await expect(pending).resolves.toMatchObject({ workId: f.work.id })
+      expect(f.store.recentTasks().filter(task => task.requestId === input.requestId)).toHaveLength(1)
     } finally {
       finishVerification?.()
       verification.mockRestore()

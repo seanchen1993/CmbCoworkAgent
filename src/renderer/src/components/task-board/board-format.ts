@@ -1,4 +1,4 @@
-import { boardProgress, boardRuntimeLabel, isBoardWorkRunning } from "@/lib/bot/work-status"
+import { BOARD_LABELS, boardProgress, boardRuntimeLabel, isBoardWorkRunning } from "@/lib/bot/work-status"
 import {
   BOT_WORK_BOARD_STATUSES,
   type BotBoardWorkSummary,
@@ -10,7 +10,7 @@ import { formatGmt8Timestamp } from "../../../../shared/gmt8-time"
 
 export const BOARD_COLUMNS = BOT_WORK_BOARD_STATUSES
 export const ACTIVE_BOARD_COLUMNS = ["todo", "in_progress", "in_review", "blocked"] as const
-export { BOARD_LABELS, isBoardWorkRunning } from "@/lib/bot/work-status"
+export { BOARD_LABELS, isBoardWorkRunning }
 export const ORIGIN_LABELS: Record<BotWorkOriginKind, string> = {
   chat: "聊天交办",
   manual: "手动创建",
@@ -51,7 +51,8 @@ export function projectBoardCard(work: BotBoardWorkSummary) {
   const approval = work.pendingApprovalRequestId != null ? "待你批准操作" : null
   const running = isBoardWorkRunning(work)
   const runtime = boardRuntimeLabel(work)
-  const progress = boardProgress(work)
+  const progress = !work.featureSlug && (work.boardStatus === "done" || work.boardStatus === "cancelled")
+    ? BOARD_LABELS[work.boardStatus] : boardProgress(work)
   const stageInSubtitle = !progress && Boolean(work.featureSnapshot?.stageName)
   const subtitle = progress || (work.featureSnapshot?.stageName ?? (work.boardStatus === "todo" && !running ? "尚未开始" : "暂无进展"))
   const nextWakeup = work.boardStatus === "in_progress" && !work.dispatchStopped &&

@@ -513,6 +513,12 @@ export function BotConversationTools({
             throw unavailable()
           if (!work.source && work.audienceKey === "desktop") {
             if (work.conversation && work.conversation.state !== "bound") throw unavailable()
+            if (onOpenWork && initial.mainView === "bots") {
+              if (isThreadDeletionPending(target.threadId) || isThreadRetired(target.threadId)) throw unavailable()
+              request(target)
+              onOpenWork(work.id)
+              return
+            }
             const threadId = await resolveBotWorkThreadForNavigation(client, work, isCurrent)
             if (threadId === target.threadId) await openThread(target)
             return
@@ -727,6 +733,7 @@ export function BotConversationTools({
         return (
           <BotWorkInstruction
             key={message.id}
+            bot={bot}
             label={task.origin.dispatch === "create" ? "Bot 交办" : "Bot 补充"}
             text={attachmentDisplayText(message.content) ?? (usesBotAttachmentLayout(task.origin)
               ? text : cleanUserAttachmentContentForDisplay(text))}
@@ -799,7 +806,7 @@ export function BotConversationTools({
         </button>
       )
     },
-    [taskByMessage, onOpenWork, onPreviewWork, workTitles, publicationGroups, projectMainThreadId, client, botId]
+    [taskByMessage, onOpenWork, onPreviewWork, workTitles, publicationGroups, projectMainThreadId, client, botId, bot]
   )
   const presentFile = useCallback(
     (file: { filePath: string; threadId: string; label: ReactNode; messageId?: string }) => {

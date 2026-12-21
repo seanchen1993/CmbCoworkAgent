@@ -11,6 +11,7 @@ import type {
   BotWorkQuestion
 } from "../../../../shared/bots/work"
 import type { ManagedRunModelSelection } from "../../../../shared/managed-run-model"
+import { botWorkTitle } from "../../../../shared/message-title"
 import type { UserInputResponse } from "@/types"
 import { boardStatusTargets, hasUnfinishedBoardExecution, isAgedChatWork } from "./board-format"
 
@@ -62,10 +63,11 @@ export async function completeAgedBoardWorks(board: Pick<BotBoardClient, "batchC
 }
 
 export function taskDraftFields(title: string, goal: string, botId: string, projectId?: string) {
-  if (!title.trim()) return { error: "请填写任务标题。" } as const
   if (!goal.trim()) return { error: "请填写任务要求。" } as const
   if (!projectId && !botId) return { error: "请选择负责 Bot。" } as const
-  return { input: { title: title.trim(), goal: goal.trim(), ...(projectId ? { projectId } : { botId }) } } as const
+  return { input: {
+    title: title.trim() || botWorkTitle(goal), goal: goal.trim(), ...(projectId ? { projectId } : { botId })
+  } } as const
 }
 
 export type OpenWorkThread = (work: BotBoardWorkItem, target?: "execution" | "parent") => void

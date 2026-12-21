@@ -105,6 +105,15 @@ it("keeps the active project and unread links accessible when compact, and searc
   expect(render("all").match(/class="bot-project-row"/g)).toHaveLength(8)
 })
 
+it("labels active counts when the board also includes completed and cancelled tasks", () => {
+  useBotViewStore.getState().update(client.hostId, { ...DEFAULT_BOT_VIEW, boardScope: "project",
+    boardProjectId: config.projectId, boardProjectTab: "chat", showClosedBoardColumns: true })
+  const text = renderHub().replace(/<[^>]+>/g, "")
+  expect(text).toContain("全部任务未完成 7")
+  expect(text).toContain("非项目任务未完成 3")
+  expect(text).not.toContain("任务 4")
+})
+
 it("UX-② mounts project chat in both tab surfaces and preserves the return tab", () => {
   data.value = { ...config, imChannels: [group] }
   const view = { ...DEFAULT_BOT_VIEW, boardScope: "project" as const, boardProjectId: config.projectId, boardProjectTab: "chat" as const }

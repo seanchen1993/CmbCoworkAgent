@@ -85,10 +85,10 @@ async function verifyBitmapPaste(app, page, editor, png) {
       Object.defineProperty(event, "clipboardData", { value: transfer })
       window.bTrustedBitmap = event.isTrusted
     }, { capture: true, once: true }))
-    await app.evaluate(({ BrowserWindow }) => {
-      const win = BrowserWindow.getAllWindows().find(window => !window.isDestroyed() && window.isVisible())
-      win.webContents.paste()
-    })
+    // Target this exact renderer even if the test window is running offscreen.
+    const win = await app.browserWindow(page)
+    try { await win.evaluate(window => window.webContents.paste()) }
+    finally { await win.dispose() }
   }
   try {
     assert.equal(await page.evaluate(() => window.api.file.clipboardImage()), null)

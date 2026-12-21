@@ -62,9 +62,10 @@ export function projectBotExecution(
     approvalKeys?: ReadonlySet<string>
     showExecutionDetails?: boolean
   } = {}
-): { hiddenMessages: Set<string>; foldedTools: Set<string> } {
+): { hiddenMessages: Set<string>; foldedTools: Set<string>; deliveryRows: Set<string> } {
   const hidden = new Set<string>()
   const foldedTools = new Set<string>()
+  const deliveryRows = new Set<string>()
   // A tool can fail before its receipt arrives or while the agent is correcting
   // its inputs. Wait for the whole turn, including inline questions/approvals.
   let activeStart = messages.length
@@ -99,7 +100,7 @@ export function projectBotExecution(
       if (folded === message.tool_calls.length && !message.content.length && !message.reasoning && !message.content_preview_notice)
         hidden.add(message.id)
     }
-    return { hiddenMessages: hidden, foldedTools }
+    return { hiddenMessages: hidden, foldedTools, deliveryRows }
   }
   // At most one notice per unresolved operation. Only native receipt IDs
   // identify retries. An unrelated successful call must not clear a warning.
@@ -114,6 +115,7 @@ export function projectBotExecution(
   messages.forEach((message, index) => {
     if (message.role !== "assistant") return
     const calls = message.tool_calls ?? []
+    let deliveries = 0
     for (const [toolIndex, tool] of calls.entries()) {
       if (cardCallIds.has(tool.id)) continue
       const key = getWorkerToolUiKey(message.id, tool.id, toolIndex)
@@ -150,13 +152,11 @@ export function projectBotExecution(
         foldedTools.add(key)
         continue
       }
-      if (
-        result &&
-        (tool.name === "bot_deliver_files" && desktopWorkId
-          ? !visibleBotDelivery(result.content, message.botHistoryDeliveryScope, desktopWorkId)
-          : !hasBotProductCard(tool, result))
-      )
-        foldedTools.add(key)
+      if (!result) continue
+      if (tool.name === "bot_deliver_files") {
+        if (visibleBotDelivery(result.content, message.botHistoryDeliveryScope, desktopWorkId)) deliveries++
+        else foldedTools.add(key)
+      } else if (!hasBotProductCard(tool, result)) foldedTools.add(key)
     }
     const blocks =
       typeof message.content === "string"
@@ -168,12 +168,54 @@ export function projectBotExecution(
       )
     )
       return
-    if (
-      calls.every((tool, toolIndex) =>
-        foldedTools.has(getWorkerToolUiKey(message.id, tool.id, toolIndex))
-      )
-    )
-      hidden.add(message.id)
+    const visible = calls.reduce((count, tool, slot) =>
+      foldedTools.has(getWorkerToolUiKey(message.id, tool.id, slot)) ? count : count + 1, 0)
+    if (!visible) hidden.add(message.id)
+    else if (visible === deliveries && !message.is_error && !message.subagent_tool_call_id && !message.content_preview_notice)
+      deliveryRows.add(message.id)
   })
-  return { hiddenMessages: hidden, foldedTools }
+  return { hiddenMessages: hidden, foldedTools, deliveryRows }
+}
+
+/** Keep each receipt's original message identity for file access, replies and reactions.
+ * Only reorder the visible rows of an independent task, never its transcript or tool results. */
+export function orderWorkDeliveryRows(
+  messages: readonly Message[],
+  visible: readonly number[],
+  deliveryRows: ReadonlySet<string>,
+  foldedTools: ReadonlySet<string>,
+  activeRequestId?: string,
+  historyGap?: number
+): readonly number[] {
+  if (!deliveryRows.size) return visible
+  const ordered: number[] = []
+  const pending: number[] = []
+  const flush = () => {
+    for (const index of pending) ordered.push(index)
+    pending.length = 0
+  }
+  let active = false
+  let cursor = 0
+  for (const [index, message] of messages.entries()) {
+    // Hidden user turns and missing history also separate deliveries.
+    if (index === historyGap || (message.role === "user" && !isWorkflowPlumbingTranscriptContent(message.content))) {
+      flush()
+      active = message.role === "user" && message.id === activeRequestId
+    }
+    if (visible[cursor] !== index) continue
+    cursor++
+    if (deliveryRows.has(message.id)) {
+      pending.push(index)
+      continue
+    }
+    // Don't move files past an error, an approval or another interactive card.
+    if (pending.length && (message.role !== "assistant" || message.is_error || message.subagent_tool_call_id ||
+      message.tool_calls?.some((tool, slot) => !foldedTools.has(getWorkerToolUiKey(message.id, tool.id, slot))))) {
+      flush()
+    }
+    ordered.push(index)
+  }
+  // Avoid flashing files above the streaming reply. A file-only turn still shows them at rest.
+  if (!active) flush()
+  return ordered
 }

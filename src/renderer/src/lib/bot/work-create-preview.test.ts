@@ -1,3 +1,4 @@
+import { botWorkTitle } from "../../../../shared/message-title"
 import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
@@ -89,17 +90,17 @@ function workspaceFixture() {
       target: { botId: work.botId, threadId: work.threadId, workId: work.id }
     }
     const pending = deferred<BotWorkApproval[]>()
-    const openBotWorkThreadChat = vi.fn()
+    const selectWork = vi.fn()
     const opening = workspace("openWorkApproval", {
       selected: { id: work.botId }, activeWorkId: null, selectedIm: null,
       captureWorkNavigation,
       client: { hostId: "local", works: { pendingQuestions: () => pending.pending, get: async () => work } },
-      resolveBotWorkThreadForNavigation: async () => work.threadId, openBotWorkThreadChat, threadContext: {}
+      selectWork
     })(approval, () => true)
     return async () => {
       pending.resolve([approval])
       await opening
-      expect(openBotWorkThreadChat).toHaveBeenCalledExactlyOnceWith({}, work.threadId)
+      expect(selectWork).toHaveBeenCalledExactlyOnceWith(work.id)
       expect(preview.current).toBeNull()
     }
   }
@@ -114,16 +115,16 @@ function creationFixture() {
   const result = deferred<typeof receipt>()
   const scope = {
     client: { works: { create: vi.fn(() => result.pending) } }, botId: "bot", saving: false,
-    title: receipt.work.title, goal: "Review", directoryPath: "", command: () => "operation",
+    botWorkTitle, goal: "Review", directoryPath: "", command: () => "operation",
     operation: { current: {} }, controller: { current: { current: { botId: "bot" } }, refresh: vi.fn() },
-    setSaving: vi.fn(), setError: vi.fn(), setEditing: vi.fn(), setTitle: vi.fn(),
+    setSaving: vi.fn(), setError: vi.fn(), setEditing: vi.fn(),
     setGoal: vi.fn(), setDirectoryPath: vi.fn(), createButton: { current: trigger as object | null },
     onPreview: (work: typeof receipt.work, button: object) => openWorkPreview(work.id, button, work.title),
     onSelect: vi.fn(), captureWorkNavigation, canAdd: true, groupId: undefined,
     isCurrentAudience: (): boolean => scope.controller.current.current.botId === "bot"
   }
   const creation = handler("BotWorkPanel.tsx", "BotWorkPanel", "create", scope)()
-  expect(scope.client.works.create).toHaveBeenCalledOnce()
+  expect(scope.client.works.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: "Review", goal: "Review" }))
   const finish = async () => {
     result.resolve(receipt)
     await creation
@@ -197,6 +198,15 @@ async function skillFixture(target: NonNullable<QueuedMessage["botSkillTarget"]>
 }
 
 describe("task creation and skill assignment keep the main Bot chat", () => {
+  it("generates a local task title without copying long content, URLs or explicit credentials", () => {
+    expect(botWorkTitle("  ## 核对清单。仅检查变更项")).toBe("核对清单")
+    expect(botWorkTitle("核对报表\n附加要求")).toBe("核对报表")
+    expect(botWorkTitle("核对 https://example.test/check?id=123")).toBe("核对 网页")
+    expect(botWorkTitle("分析 /tmp/synthetic.csv")).toBe("分析 文件")
+    expect(botWorkTitle("验证 api_key=example")).toBe("新任务")
+    expect(botWorkTitle("审".repeat(49) + "📋" + "查".repeat(50))).toBe("审".repeat(49) + "📋")
+  })
+
   it.each([
     { scope: "desktop", groupScopeId: undefined, bound: false },
     { scope: "linked desktop", groupScopeId: undefined, bound: true },

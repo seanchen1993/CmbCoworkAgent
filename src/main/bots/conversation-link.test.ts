@@ -85,7 +85,7 @@ describe("local conversation ownership journal", () => {
       db.close()
     }
   })
-  it("journals admission without execution, recovers original IDs, and fences detached commands and old receipts", () => {
+  it.each(["Continue this discussion", ""])("journals admission without execution and recovers original IDs with goal %j", (goal) => {
     const directory = mkdtempSync(join(tmpdir(), "bot-link-journal-")),
       path = join(directory, "control.sqlite")
     let db = new NativeSqliteAdapter(new DatabaseSync(path))
@@ -108,7 +108,7 @@ describe("local conversation ownership journal", () => {
         botId: bot.id,
         operationId: "link-one",
         title: "Existing discussion",
-        goal: "Continue this discussion",
+        goal,
         conversation: {
           kind: "local_thread",
           threadId: "original-thread",

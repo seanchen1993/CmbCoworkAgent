@@ -8,7 +8,7 @@ import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
 import { BOT_WORK_FOLLOWUP_MAX_SECONDS } from "./task-wakeup"
 import { COMPATIBILITY_TOOL_METADATA_KEY, MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
-import { WorkUpdateUnavailable } from "./work-update-policy"
+import { WorkInputChanged, WorkUpdateUnavailable } from "./work-update-policy"
 import type { BotToolReferences } from "./input-images"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import type { BotTask } from "../../shared/bots/contracts"
@@ -60,7 +60,7 @@ export function createBotWorkTools(
   ]).optional()
   const delivery = z.object({
     review: z.enum(["independent", "combine"]).optional().describe("Independent second check explicitly requested, or one synthesis across sibling tasks in this dispatch."),
-    confirmBeforeSending: z.boolean().optional().describe("The requester wants to approve the output before publication."),
+    confirmBeforeSending: z.boolean().optional().describe("Omit for ordinary delivery, including “发给我验收”. True only if the user explicitly prohibits sending until they give permission, e.g. “等我确认后再发”."),
     requiredFiles: z.array(z.string().trim().min(1).max(240)).max(64).optional().describe("Filenames the requester actually needs as deliverables, without directories. Omit for a diagnosis, advice, or a skill's working files."),
     allowInterim: z.boolean().optional().describe("The user explicitly asked for an early draft. Include the authorized draft filename in requiredFiles.")
   }).strict().optional().describe("Original user's delivery requirements. Ordinary worker self-checks do not need independent review.")
@@ -138,6 +138,12 @@ export function createBotWorkTools(
       signal.throwIfAborted()
       if (cause instanceof WorkImageSelectionRequired && callId)
         return botToolControlMessage("work_image_selection_required", { id: callId, name }, cause.attachments)
+      if (cause instanceof WorkInputChanged) {
+        // This is a normal race with the task chat. A control response is not an
+        // acceptance receipt and must not trigger the UI's tool-failure banner.
+        return JSON.stringify({ accepted: false, code: "WORK_INPUT_CHANGED", retryable: false,
+          recovery: "The user sent a newer instruction directly to this task. It takes priority. Do not send again, reopen or create a replacement. You may read progress. Acknowledge the newer instruction briefly without claiming your earlier change was applied." })
+      }
       const content = JSON.stringify({
         ok: false,
         error: cause instanceof Error ? cause.message : String(cause),
@@ -270,7 +276,7 @@ export function createBotWorkTools(
       {
         name: "bot_work_update",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
-        description: "Report a material change once: in_progress for progress, blocked for a blocker requiring user action, in_review to submit a delivery. For Q&A reply directly; the host preserves the answer. Omit status for a standalone comment. Submit an authorized revision directly with in_review or use in_progress to start longer work. Deliver requested files with bot_deliver_files before claiming delivery. If reporting is unavailable or a receipt says retryable=false, stop reporting and return existing findings in your final reply. Never redo work to retry a report.",
+        description: "Report a material change once: in_progress for progress, blocked for a blocker requiring user action, in_review to submit a delivery. For Q&A reply directly; the host preserves the answer. Omit status for a standalone comment. Submit an authorized revision directly with in_review or use in_progress to start longer work. Status changes do not deliver files. Stage requested files with bot_deliver_files, including a resend of a prior file. If reporting is unavailable or a receipt says retryable=false, stop reporting and return existing findings in your final reply. Never redo work to retry a report.",
         schema: z.object({
           ...reportFields,
           status: reportStatus.optional(),
@@ -573,7 +579,7 @@ export function createBotWorkTools(
         name: "bot_work_create",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. For a comparison across projects, resolve all targets first, then dispatch one call per project together with delivery.review="combine" on each for one reply. Call directly when the requested work matches a skill description; put that skill\'s name in the goal. The host forwards the original input paths and validates the workspace. The executor inspects the inputs. Include delivery conditions such as separate review or human approval. Reuse requestKey after a lost reply.',
+          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. For a comparison across projects, resolve all targets first, then dispatch one call per project together with delivery.review="combine" on each for one reply. Call directly when the requested work matches a skill description; put that skill\'s name in the goal. The host forwards the original input paths and validates the workspace. The executor inspects the inputs. Only request a send hold if explicitly required before delivery. Return work for acceptance directly. Reuse requestKey after a lost reply.',
         schema: z.object({
           requestKey: key,
           remainingRequest,
@@ -614,7 +620,7 @@ export function createBotWorkTools(
         name: "bot_work_send",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          "Send a new instruction or file correction to the exact same-audience conversation task in its original workspace. Identify it from the current snapshot or look it up if unclear. When the user changes direction while the task waits for a Git commit, forward the instruction here even if the user will commit personally. An accepted revision skips the unconfirmed commit; a status inquiry belongs in bot_work_read. For active work with dispatch open omit expectedVersion, even when lastExecution.state is completed. To revise completed or explicitly stopped work at the user's request, send once with its current version as expectedVersion: the host reopens and enqueues atomically. Give a short correction; the host supplies the original request and applied user corrections. Inside the task itself, execute directly. A queued receipt confirms acceptance; results return automatically.",
+          "Send a new instruction or file correction to the exact same-audience conversation task in its original workspace. Identify it from the current snapshot or look it up if unclear. When the user changes direction while the task waits for a Git commit, forward the instruction here even if the user will commit personally. An accepted revision skips the unconfirmed commit; a status inquiry belongs in bot_work_read. For active work omit expectedVersion. A newer user message in the task takes priority. On WORK_INPUT_CHANGED do not retry this instruction. To revise completed or explicitly stopped work at the user's request, send once with its current version as expectedVersion: the host reopens and enqueues atomically. Give a short correction; the host supplies the original request and applied user corrections. Inside the task itself, execute directly. A queued receipt confirms acceptance; results return automatically.",
         schema: z.object({
           requestKey: key,
           remainingRequest,

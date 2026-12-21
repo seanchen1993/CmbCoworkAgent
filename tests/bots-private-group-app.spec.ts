@@ -1031,8 +1031,8 @@ async function main() {
         threadId = result.work.threadId
         await page.getByRole("button", { name: "进入任务：运行中补充验收任务", exact: true }).click()
         const task = page.locator(`[data-chat-thread-id="${threadId}"]`)
-        await task.getByRole("button", { name: "获取控制权", exact: true }).click()
-        await task.locator('[data-control-state="user"]').waitFor()
+        await task.waitFor()
+        assert.equal(await task.locator("[data-control-state]").count(), 0)
       }
       await fill(`STEER_HOLD_${kind}`)
       await send()

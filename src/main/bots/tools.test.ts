@@ -536,11 +536,14 @@ it("stages two current screenshots as paths even when historical receipts are su
     } })
     expect(invalid.status).toBe("error")
     expect(capture).not.toHaveBeenCalled()
-    const result = await deliver.invoke({ ...call, id: "both", args: { files } })
+    const result = await deliver.invoke({ ...call, id: "both", args: { files, selectionReason: "  " } })
+    expect(capture.mock.calls[0]?.[5]).toBeUndefined()
     const receipt = parseBotFileDelivery(result.content)!
     expect(receipt.map(file => file.name)).toEqual(files)
     expect(await Promise.all(receipt.map(file => readFile(file.attachmentPath!, "utf8")))).toEqual(files)
     expect(capture).toHaveBeenCalledTimes(1)
+    await deliver.invoke({ ...call, id: "variants", args: { files, selectionReason: "待选择版本" } })
+    expect(capture.mock.calls[1]?.[5]).toMatchObject({ selectionReason: "待选择版本" })
   } finally {
     await rm(workspace, { recursive: true, force: true })
   }

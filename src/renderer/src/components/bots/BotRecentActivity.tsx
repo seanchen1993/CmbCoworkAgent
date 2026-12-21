@@ -4,7 +4,7 @@ import type { BotClient, BotTask } from "../../../../shared/bots/contracts"
 import type { BotWorkSummary } from "../../../../shared/bots/work"
 import { ACTIVITY_STEP, ACTIVITY_VISIBLE, botRecentActivity, recentConversationTurns } from "@/lib/bot/recent-activity"
 import { botSidebarTime } from "@/lib/bot-sidebar-view"
-import { BotWorkStatusIcon } from "./BotWorkPanel"
+import { BotWorkStatusIcon } from "./BotWorkStatus"
 import { ReferenceWorkButton, type ReferenceWork } from "./BotWorkReference"
 import { useBotWorks } from "./use-bot-works"
 
@@ -103,7 +103,7 @@ export function BotRecentActivity({ client, botId, threadId, audience, groupId, 
               aria-description={detail === status.label ? detail : status.label + " · " + detail}
               aria-label={`查看任务：${title}`} onClick={event => onOpen(work, event.currentTarget)}>
               {tone === "idle" && work.resultConclusion?.kind === "reported" && !work.dispatchStopped
-                ? <CircleCheck size={15} aria-hidden="true" /> : <BotWorkStatusIcon work={work} status={status} />}
+                ? <CircleCheck size={15} aria-hidden="true" /> : <BotWorkStatusIcon status={status} />}
               <span className="bot-recent-detail">{detail}</span>
               <span className="bot-recent-title">{title}</span>
               <time dateTime={new Date(time).toISOString()}>{botSidebarTime(time)}</time>

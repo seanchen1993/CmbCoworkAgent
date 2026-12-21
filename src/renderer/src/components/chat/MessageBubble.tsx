@@ -1259,7 +1259,11 @@ function MessageBubbleImpl({
   }
 
   return withReplyMenu(
-    <div data-message-bubble="assistant" className="group overflow-hidden space-y-1.5">
+    <div
+      data-message-bubble="assistant"
+      data-file-only={hasDeliveredFiles && !content && message.tool_calls?.every(call => call.name === "bot_deliver_files") || undefined}
+      className="group overflow-hidden space-y-1.5"
+    >
       {shouldShowMessageHead && !compact?.hideAssistantHead && (
         <div data-message-meta className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-4">
           <CmbDevClawLogo className="size-5 shrink-0 object-contain" />

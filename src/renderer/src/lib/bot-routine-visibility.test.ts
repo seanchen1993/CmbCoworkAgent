@@ -7,6 +7,17 @@ import {
   hiddenBotTaskMessageIds
 } from "./bot-routine-visibility"
 
+it("hides the host review envelope before hydration in both chat modes, never literal user JSON", () => {
+  const id = "work-result-review-8875a22e-b531-4e32-b293-f703a6d5c8ad-1"
+  const input = { id, role: "user" as const, content: '{"kind":"host_work_result","requests":[]}', created_at: new Date(0) }
+  const messages = [input, { ...input, id: "human" }, { ...input, id: id + "1", content: "真实问题" },
+    { ...input, id: "answer", role: "assistant" as const }]
+  expect([...hiddenBotTaskMessageIds(messages, new Map())]).toEqual([id])
+  expect([...hiddenBotTaskMessageIds(messages, new Map(), true)]).toEqual([id])
+  const user: BotMessageOrigin = { id: "original", requestId: id, state: "completed", origin: { kind: "user" } }
+  expect(hiddenBotTaskMessageIds(messages, new Map([[id, user]])).size).toBe(0)
+})
+
 const source: BotMessageOrigin = {
   id: "task",
   requestId: "scheduled",

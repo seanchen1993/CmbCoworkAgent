@@ -636,7 +636,7 @@ describe("Bot messages during a user run", () => {
     await vi.waitFor(() => expect(f.store.getTask(child.id).state).toBe("completed"))
     expect(f.acquire).toHaveBeenCalledOnce()
   })
-  it.each([false, true])("starts the first message as its own turn after skipping the welcome (skill=%s)", async (withSkill) => {
+  it.each(["text", "skill", "attachment"])("starts the first message as its own turn after skipping the welcome (%s)", async (kind) => {
     const f = fixture()
     f.host.introduce(f.bot.id)
     await vi.waitFor(() => expect(f.acquire).toHaveBeenCalledOnce())
@@ -650,19 +650,40 @@ describe("Bot messages during a user run", () => {
       return true
     })
     const execute = vi.fn(async () => ({ state: "completed" as const, result: "实际消息已处理" }))
-    f.acquire.mockReturnValue({ execute, release: vi.fn() })
-    const explicitSkill = withSkill ? { name: "review", path: "/registered/review/SKILL.md" } : undefined
+    f.acquire.mockImplementation((_bot, task) => ({
+      execute: () => {
+        if (kind === "attachment") f.host.acceptDesktopImageInput(task.id)
+        return execute()
+      },
+      release: vi.fn()
+    }))
+    const explicitSkill = kind === "skill" ? { name: "review", path: "/registered/review/SKILL.md" } : undefined
+    const userText = "帮我检查这份报告"
+    let inputFileIds: string[] | undefined
+    let attachmentSubmission
+    if (kind === "attachment") {
+      f.store.attachmentEndpoint = () => ({ modelId: "text", capability: "text" })
+      const file = f.store.retainInputFile(f.bot.id, {
+        filename: "orders.csv", filePath: "", content: "id,count\nA,3", mimeType: "text/csv",
+        size: 12, truncated: false, textSource: { firstAuthorOffset: 0 }
+      }, "/held")
+      inputFileIds = [file.botInputId!]
+      const parts = [{ type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: file.botInputId! }]
+      attachmentSubmission = { userText, parts, recipients: f.store.preflightAttachments({
+        botId: f.bot.id, targetBotIds: [f.bot.id], userText, inputIds: inputFileIds
+      }) }
+    }
     const input = await f.host.sendDesktopMessage({
-      botId: f.bot.id,
-      requestId: "first-user",
-      message: "帮我检查这份报告",
-      explicitSkill
+      botId: f.bot.id, requestId: "first-user", message: userText, explicitSkill, inputFileIds, attachmentSubmission
     })
 
     await vi.waitFor(() => expect(f.store.getTask(input.id).state).toBe("completed"))
     expect(f.store.getTask(intro.id).state).toBe("superseded")
     expect(f.store.getTask(input.id).injectedInto).toBeUndefined()
-    expect(f.store.getTask(input.id).origin).toEqual({ kind: "user", ...(explicitSkill ? { explicitSkill } : {}) })
+    expect(f.store.getTask(input.id).origin).toMatchObject({
+      kind: "user", ...(explicitSkill ? { explicitSkill } : {}),
+      ...(inputFileIds ? { inputFileIds, attachmentDelivery: expect.any(Object) } : {})
+    })
     expect(f.skipIntroductionQuestion).toHaveBeenCalledOnce()
     expect(f.steer).not.toHaveBeenCalled()
     expect(execute).toHaveBeenCalledOnce()

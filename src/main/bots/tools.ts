@@ -246,7 +246,7 @@ function createBotFileTools(
     .object({
       ...(receiptWorkId && mode === "private" ? {
         interim: z.boolean().optional().describe("Use only for an early draft explicitly requested by the user."),
-        selectionReason: z.string().trim().min(1).max(600).optional().describe("Only for an unresolved choice between candidate file versions. The host withholds all candidates until the parent explicitly chooses. Omit for normal staging, independent review, and approval to release an already chosen file.")
+        selectionReason: z.string().trim().max(600).optional().describe("Only for an unresolved choice between candidate file versions. The host withholds all candidates until the parent explicitly chooses. Omit for normal staging, independent review, and approval to release an already chosen file.")
       } : {}),
       files: z.array(resolveHistoricalDelivery
         ? z.union([filePath, z.object({
@@ -521,7 +521,7 @@ function createBotFileTools(
           mode === "return"
             ? "Verify existing workspace files and retain their current bytes for the automatic private reply to the delegating Bot. This does not publish attachments or deliver files to the user. Use this for internal drafts and results; the caller owns public delivery. Use bot_deliver_files only for an explicitly authorized public group attachment. Use workspace-relative paths for current files, retaining subdirectories. For a host-verified peer receipt, pass its exact absolute filePath or attachmentPath to privately forward the retained version and its logical identity. The receipt preserves this version but is not proof of content correctness. Never return a directory, another Bot's private file or an unverified path."
             : receiptWorkId && mode === "private"
-            ? 'Stage requested new files as {"files":["one.png","two.png"]}. Use strings from screenshot deliveryInput.files. ' +
+            ? 'Stage requested files, including existing files requested again, as {"files":["one.png","two.png"]}. Use strings from screenshot deliveryInput.files. ' +
               "Stage finished files requested as deliverables for selection by the parent Bot. For a diagnosis or advice, return the answer in chat. Keep skill notes, inputs, logs and intermediate files in the task. Stage a requested report before returning, including when review or approval is required. The host requests release approval once if needed. Use workspace-relative paths or exact retained references. The receipt pins the bytes. Mark an explicitly requested early version with interim."
             : "Deliver actual completed or useful partial files as attachments that can be opened and saved. Screenshots and images can be sent by path without a vision model. Use workspace-relative paths, retaining subdirectories; this verifies existence, ownership and metadata. Each public attachment retains its sent bytes separately from the editable workspace original. The host includes verified references in automatic private collaboration replies and verifies declared outputFiles before completion. Never deliver a directory or an unverified path. The receipt confirms local handoff, not delivery confirmation from an external IM platform. If deliveryScope is returned, it identifies where files were retained and whether onward publication is still pending. " +
               (publicGroup

@@ -11,7 +11,8 @@ import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import { BOT_SCHEDULE_LIMIT, botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { admittedWorkDelivery, groupAttachmentLabels, isBoardCommentTurn } from "./work-result-settlement"
-import { DEFAULT_FEATURE_GOAL, GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
+import { isWorkQuestion, WorkInputChanged } from "./work-update-policy"
+import { DEFAULT_FEATURE_GOAL, GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, canReactToBotWork, isLocalBotWork, botWorkInputBlockedReason, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
   BotBoardActor, BotBoardTimeline, BotBoardWorkItem, BotBoardWorkMeta, BotWorkBoardProjection, BotSpaceEntityType,
   BotBoardWorkSummary, BotProjectConfig, BotWorkBlockedInfo, BotWorkBoardStatus,
@@ -2908,13 +2909,13 @@ export class BotStore {
     const control: WorkControlRecord | undefined = row.control_json == null
       ? undefined : JSON.parse(String(row.control_json))
     const published = typeof row.result_conclusion === "string" && !row.deletion_phase
-      ? JSON.parse(row.result_conclusion) as { kind: "reported" | "ready" | "blocked" | "needs_user"; summary: string; messageId: string;
+      ? JSON.parse(row.result_conclusion) as { kind: "reported" | "ready" | "blocked" | "needs_user"; summary: string; messageId: string; publishedAt?: number;
           backgroundServicesOnly?: number; unavailableDependency?: "reported" | "current" }
       : undefined
     const current = published?.unavailableDependency === "current"
       ? { ...published, summary: describeUnavailableWorkService(published).summary }
       : published
-    const conclusion = !control?.user || current?.kind === "needs_user" || current?.unavailableDependency
+    const conclusion = row.state === "active" && (!control?.user || current?.kind === "needs_user" || current?.unavailableDependency)
       ? current : undefined
     const resultPreview = conclusion ? this.activityPreview(conclusion.summary) : ""
     const resultDetail = includeResultDetail && published && published.summary !== resultPreview
@@ -2937,6 +2938,8 @@ export class BotStore {
         row.deletion_phase ? { deletionPending: true } : {}),
       ...(["executing", "waiting", "checking", "interrupted"].includes(String(row.result_review_state))
         ? { resultReviewState: row.result_review_state as BotWorkItem["resultReviewState"] } : {}),
+      ...(published?.publishedAt && !control?.user && (conclusion || row.board_status === "done")
+        ? { timelinePublication: { messageId: published.messageId, publishedAt: published.publishedAt, summary: this.activityPreview(published.summary) } } : {}),
       ...(conclusion ? { resultPublicationId: conclusion.messageId } : {}),
       ...(conclusion?.kind === "needs_user"
         ? { resultNeedsUser: resultPreview || "请在主对话查看需要确认的事项。" }
@@ -3015,7 +3018,7 @@ export class BotStore {
     }
   }
   /** Bounded metadata projection; no transcript or command output enters the directory. */
-  private workActivityProjection(view: "display" | "model" = "display"): string {
+  private workActivityProjection(view: "display" | "detail" | "model" = "display"): string {
     const preview = "(SELECT preview FROM bot_activity a WHERE a.kind='work' AND a.id=w.id)"
     const backgroundCommand = `${PENDING_WORK_COMMAND}
       AND (c.thread_id=w.thread_id OR json_extract(p.origin_json,'$.rootWorkId')=w.id)`
@@ -3109,13 +3112,17 @@ export class BotStore {
          UNION SELECT json_extract(wf_owner.origin_json,'$.rootWorkId') FROM bot_workflow_refs r CROSS JOIN bot_tasks wf_owner ON wf_owner.id=r.source_task_id
            WHERE r.retired_at IS NULL AND json_extract(wf_owner.origin_json,'$.rootWorkId') IS NOT NULL
        )) AS background_busy
-      ${view === "model" ? "" : `, CASE WHEN w.state='active' AND w.dispatch_stopped=0 AND w.detached=0
+      ${view === "model" ? "" : `, CASE WHEN (w.state='active'${view === "detail" ? " OR w.board_status='done'" : ""})
+        AND w.dispatch_stopped=0 AND w.detached=0
         AND ((w.source_json IS NULL AND (w.audience_key='desktop' OR w.audience_key='space:'||w.space_id))
           OR json_extract(w.source_json,'$.transport')='im')
         AND json_extract(w.work_review_json,'$.phase')='settled'
         AND json_extract(w.work_review_json,'$.resultDecisionSuperseded') IS NOT 1
         THEN (SELECT json_object('kind',json_extract(${preparedPublication},'$.kind'),'messageId',COALESCE(json_extract(${preparedPublication},'$.responseMessageId'),publication.fingerprint),
           'summary',json_extract(${preparedPublication},'$.summary'),
+          ${view === "detail" ? `'publishedAt',(SELECT r.updated_at FROM bot_exchange_records r
+            WHERE r.request_id=publication.fingerprint AND r.bot_id=w.bot_id AND r.thread_id=w.parent_thread_id
+              AND r.state='completed' AND r.audience_key=w.audience_key LIMIT 1),` : ""}
           'unavailableDependency',CASE WHEN json_extract(${preparedPublication},'$.unavailableDependency')=1 THEN 'reported'
             WHEN EXISTS (
             SELECT 1 FROM json_each(${preparedPublication},'$.serviceIds') dependency WHERE NOT EXISTS (
@@ -3155,8 +3162,11 @@ export class BotStore {
             AND NOT EXISTS (
             SELECT 1 FROM bot_tasks execution JOIN bot_tasks newer ON newer.work_id=w.id
               AND newer.rowid>execution.rowid AND newer.state NOT IN ('queued','running','waiting_user')
-              AND NOT (w.board_status='in_review' AND newer.bound_board_status IS 'in_review'
-                AND newer.claimed_board_epoch IS w.board_epoch)
+              AND NOT (newer.bound_board_status IS 'in_review' AND (
+                (w.board_status='in_review' AND newer.claimed_board_epoch IS w.board_epoch)
+                ${view === "detail" ? `OR (w.board_status='done' AND json_extract(newer.origin_json,'$.kind')='user'
+                  AND newer.claimed_board_epoch IS w.board_epoch-1)` : ""}
+              ))
               AND newer.injected_into IS NULL
               AND NOT ${omittedWorkResult("newer")}
             WHERE execution.id=${reviewExecution}
@@ -3205,7 +3215,7 @@ export class BotStore {
 
   private readWork(botId: string, workId: string, includeRecentProgress = false): BotBoardWorkItem {
     this.getBot(botId)
-    this.workDetailSql ??= `SELECT w.*, ${this.workActivityProjection()}
+    this.workDetailSql ??= `SELECT w.*, ${this.workActivityProjection("detail")}
       FROM bot_work_items w WHERE w.bot_id=? AND w.id=?`
     const row = this.rows(this.workDetailSql, [botId, workId])[0]
     if (!row) throw new BotError("NOT_FOUND", "工作不属于当前 Bot")
@@ -4386,6 +4396,22 @@ export class BotStore {
       throw new BotError("CONFLICT", "工作已完成。如需修改，请使用当前任务版本发送补充要求。")
     if (work.userControl)
       throw new BotError("CONFLICT", "任务由用户接管，归还控制权后才能继续自动派工")
+    // Compare actual user submissions across the two threads, not completion times,
+    // model response order, or the work version (which changes for ordinary progress).
+    // The last injected input of this parent turn can itself be a newer correction.
+    // Merely re-reading the latest version never renews an old user request.
+    if (!task.workId && this.rows(`
+      SELECT 1 FROM bot_tasks d
+      WHERE d.work_id=? AND d.bot_id=? AND d.thread_id=? AND d.mock_source_json IS NULL
+        AND d.rowid > (SELECT MAX(rowid) FROM bot_tasks
+          WHERE id=? OR (injected_into=? AND state='running' AND json_extract(origin_json,'$.kind')='user'))
+        AND json_extract(d.origin_json,'$.kind')='user'
+        AND json_extract(d.origin_json,'$.questionOnly') IS NOT 1
+        AND json_extract(d.origin_json,'$.keepBlocked') IS NOT 1
+        AND d.request_id<>? AND (d.state IN ('queued','running','waiting_user') OR
+          (d.work_review_prepared=1 AND d.state NOT IN ('cancelled','superseded')))
+      LIMIT 1`, [work.id, work.botId, work.threadId, task.id, task.id, `work-start-${work.id}`])[0])
+      throw new WorkInputChanged()
   }
   sendWork(
     source: BotWorkDispatchSource,
@@ -5837,7 +5863,7 @@ export class BotStore {
       throw new BotError("CONFLICT", "原任务会话尚未就绪或已解除关联")
     return {
       kind: "thread", id: work?.threadId ?? bot.threadId, botId: bot.id, work,
-      readOnly: Boolean(work && (!work.userControl || work.userControl.stopping))
+      readOnly: Boolean(work && !canReactToBotWork(work))
     }
   }
 
@@ -5991,7 +6017,7 @@ export class BotStore {
     return this.transaction(() => {
       const scope = this.reactionScope(target)
       if (actor === "user" && scope.readOnly)
-        throw new BotError("CONFLICT", "获取任务控制权后才能添加或移除表情。")
+        throw new BotError("CONFLICT", "任务当前不支持修改表情。")
       const roles = this.reactionMessageRoles(scope, [messageId])
       if (!roles.has(messageId) || (actor === "user" && roles.get(messageId) !== "assistant"))
         throw new BotError("NOT_FOUND", "原消息已不可用，无法添加反应")
@@ -6377,7 +6403,7 @@ export class BotStore {
     const target = this.getWork(botId, workId)
     if (target.threadId !== row.thread_id || target.conversation?.state !== "bound" ||
         target.conversation.ref.kind !== "local_thread" || target.conversation.ref.threadId !== row.thread_id ||
-        !target.userControl || target.userControl.stopping)
+        target.source || !isLocalBotWork(target) || botWorkInputBlockedReason(target))
       throw unavailable()
     this.assertWorkNotDeleting(target)
     verifyWorkConversationThread(target, row, JSON.parse(row.metadata || "{}"))
@@ -6580,10 +6606,20 @@ export class BotStore {
 
   /** Only an actually admitted user change supersedes an older, not-yet-published result. */
   private supersedeUnpublishedWorkResults(task: BotTask, body: string): void {
-    if (!task.workId || !body.trim() || !this.rows(`SELECT 1 FROM bot_tasks input
+    if (!task.workId || isWorkQuestion(task) || !body.trim() || !this.rows(`SELECT 1 FROM bot_tasks input
       WHERE input.id=? AND input.state IN ('running','waiting_user') AND input.work_review_prepared=1
       AND ${this.workReviewUserInputSql("input")}`, [task.id]).length) return
     const work = this.getWork(task.botId, task.workId)
+    // Only after a direct correction has passed its hooks and joined a run can
+    // it retire an older, still-unconsumed forward. Never release legacy holds.
+    if (!work.userControl && task.origin.kind === "user") {
+      for (const row of this.rows(`SELECT id FROM bot_tasks WHERE work_id=? AND bot_id=? AND thread_id=?
+        AND state='queued' AND rowid<(SELECT rowid FROM bot_tasks WHERE id=?)
+        AND injected_into IS NULL AND mock_source_json IS NULL
+        AND json_extract(origin_json,'$.kind')='work' AND json_extract(origin_json,'$.dispatch')='follow_up'`,
+        [work.id, work.botId, work.threadId, task.id]))
+        this.transition(String(row.id), "cancelled", "已由任务中的新要求替代")
+    }
     if (work.threadId !== task.threadId || work.boardStatus === "in_review") return
     const prior = this.workResultReview(work.id)
     if (!prior || !this.rows(`SELECT 1 FROM bot_tasks input JOIN bot_tasks original ON original.id=?

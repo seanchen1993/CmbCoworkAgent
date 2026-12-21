@@ -1,3 +1,4 @@
+import { openBotChats } from "./support/open-bot-chats.cjs"
 import { waitForBotAppState } from "./support/bot-app-state"
 /** M05-06 only: real App/Host/Thread/Runtime, independent output/profile and localhost model. */
 import assert from "node:assert/strict"
@@ -30,31 +31,34 @@ async function main() {
       for await (const chunk of req) raw += chunk
       const body = JSON.parse(raw),
         messages = body.messages ?? []
-      const last = [...messages].reverse().find((m) => m.role === "user"),
-        user =
-          typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "")
+      const last = messages.findLast((m: any) => m.role === "user" &&
+        !String(m.content).trimStart().startsWith("<bot_reply_reminder>"))
+      const user = typeof last?.content === "string" ? last.content :
+        (last?.content ?? []).map((part: any) => part.text ?? "").join("\n")
       const all = JSON.stringify(messages)
       calls.push({ path: req.url ?? "", user, all })
-      const reporting = messages.some(
-        (m: any) =>
-          m.role === "system" &&
-          JSON.stringify(m.content).includes("An independent task returned a host-recorded result")
-      )
+      const reporting = /<bot_runtime_context event="task_result(?:_review)?">/.test(user)
       let reply = "本机对话可用。"
       if (reporting) {
-        assert.equal((body.tools ?? []).length, 0)
-        const result = JSON.parse(user)
-        const request = result.requestContext.messages.map((entry: any) => entry.text).join("\n")
-        const expected = result.result.includes("LINK_CHAT_REPLY")
+        const result = JSON.parse(user.split("\n\n<bot_runtime_context")[0])
+        const review = result.kind === "host_work_result"
+        if (review) assert.ok(body.tools.some((t: any) => t.function.name === "bot_work_result_read"))
+        else assert.equal(body.tool_choice, "none")
+        const request = JSON.stringify(review ? result.requests : result.requestContext.messages)
+        const text = review ? result.outcome.text : result.result
+        const expected = text.includes("LINK_CHAT_REPLY")
           ? "LINK_MODIFY_FROM_CHAT"
-          : result.result.includes("LINK_BOT_REPLY")
+          : text.includes("LINK_BOT_REPLY")
             ? "LINK_MODIFY_FROM_BOT"
             : "LINK_NEW_WORK"
         assert.ok(
           request.includes(expected),
           "the report must carry the request from its actual source conversation"
         )
-        reply = "LINK_RETURN：" + result.result
+        reply = "LINK_RETURN：" + text
+      } else if (user.startsWith("SCOPE RULES:")) {
+        // Memory extraction may quote the preceding turn but does not execute it.
+        reply = "[]"
       } else {
         if (user.includes("LINK_INITIAL"))
           reply = "LINK_INITIAL_REPLY：已保留既有讨论，可以继续修改。"
@@ -73,7 +77,7 @@ async function main() {
           message.role === "system" && String(message.content).startsWith("You are a strict evaluator for an autonomous coding agent goal.")))
           reply = JSON.stringify({ verdict: "blocked", blocker_type: "other", reason: "等待核对。" })
       }
-      const linkedTurn = !reporting && /LINK_(MODIFY_FROM_BOT|MODIFY_FROM_CHAT|NEW_WORK)/.test(user)
+      const linkedTurn = !reporting && /^LINK_(MODIFY_FROM_BOT|MODIFY_FROM_CHAT|NEW_WORK)/.test(user)
       const toolNames = (body.tools ?? []).map(
         (entry: { function: { name: string } }) => entry.function.name
       )
@@ -88,9 +92,7 @@ async function main() {
         )
         assert.ok(all.includes("ALREADY inside independent task"))
       }
-      const turnMessages = messages.slice(
-        messages.findLastIndex((entry: { role: string }) => entry.role === "user") + 1
-      )
+      const turnMessages = messages.slice(messages.lastIndexOf(last) + 1)
       const inspectFile =
         linkedTurn &&
         user.includes("LINK_MODIFY_FROM_CHAT") &&
@@ -110,21 +112,26 @@ async function main() {
             }
           ]
         : undefined
-      if (!reporting && user.includes("LINK_HISTORY_QUERY")) {
+      if (linkedTurn && user.startsWith("LINK_NEW_WORK") &&
+          !turnMessages.some((m: any) => m.role === "tool")) {
+        assert.ok(toolNames.includes("bot_work_update"))
+        toolCalls = [{
+          id: "link-new-review",
+          type: "function",
+          function: { name: "bot_work_update", arguments: JSON.stringify({ status: "in_review", summary: reply }) }
+        }]
+      }
+      if (!reporting && user.startsWith("LINK_HISTORY_QUERY")) {
         assert.ok(toolNames.includes("bot_work_search") && toolNames.includes("bot_work_read"))
-        const linkedPrompt = messages.find(
-          (m: any) => m.role === "system" && JSON.stringify(m.content).includes("Recent links:")
-        )
+        const linkedPrompt = user.split("Recent links: ")[1]
         assert.ok(linkedPrompt, "main Bot receives associated-work metadata without a task run")
-        const prompt =
-          typeof linkedPrompt.content === "string"
-            ? linkedPrompt.content
-            : linkedPrompt.content.map((block: any) => block.text ?? "").join("\n")
-        const workId = /"workId":"([^"]+)"/.exec(prompt)?.[1]
+        const workId = /"workId":"([^"]+)"/.exec(linkedPrompt)?.[1]
         assert.ok(workId)
         const receipts = turnMessages
           .filter((m: any) => m.role === "tool")
-          .map((m: any) => JSON.parse(m.content))
+          .map((m: any) => JSON.parse(typeof m.content === "string" ? m.content :
+            m.content.map((part: any) => part.text ?? "").join("\n")))
+        for (const result of receipts) assert.equal(result.kind, "bot-work-receipt", result.error)
         const searched = receipts.find((r: any) => r.operation === "bot_work_search")
         const read = receipts.find((r: any) => r.operation === "bot_work_read")
         if (!searched)
@@ -337,32 +344,30 @@ async function main() {
       )
       await chat().locator('button[type="submit"]').last().click()
     }
-    const takeControl = async (targetThreadId = threadId) => {
-      await page.getByRole("button", { name: /^(获取|归还)控制权$/ }).waitFor()
-      const take = page.getByRole("button", { name: "获取控制权", exact: true })
-      if (await take.count()) await take.click()
-      await page.getByRole("button", { name: "归还控制权", exact: true }).waitFor()
-      await page.locator(`[data-chat-thread-id="${targetThreadId}"] [data-bot-owner-composer]`).waitFor()
+    const sharedComposer = async (targetThreadId = threadId) => {
+      const task = page.locator(`[data-chat-thread-id="${targetThreadId}"]`)
+      await task.locator("[data-bot-owner-composer]").waitFor()
+      assert.equal(await task.locator("[data-control-state]").count(), 0)
+    }
+    const botMenu = page.getByRole("button", { name: "任务更多操作", exact: true })
+    const chatMenu = page.getByRole("button", { name: "更多任务操作", exact: true })
+    const openInChat = async () => {
+      await botMenu.click()
+      await page.getByRole("button", { name: "在对话模式打开", exact: true }).click()
+      await chatMenu.waitFor()
     }
     const returnToTask = async (workId: string, targetThreadId = threadId) => {
-      await page.getByRole("button", { name: /返回 .* 主对话$/ }).first().click()
-      await page.locator(`[data-work-id="${workId}"]`).getByRole("button", { name: /^进入任务：/ }).click()
-      await page.getByRole("button", { name: "打开任务", exact: true }).click()
+      await page.getByRole("button", { name: `返回「${setup.bot.name}」的任务`, exact: true }).click()
+      await page.locator(`[data-work-id="${workId}"][data-current]`).waitFor()
+      await botMenu.waitFor()
       await page.locator(`[data-chat-thread-id="${targetThreadId}"]`).waitFor()
     }
     const composerActions = () => chat().locator("[data-composer-actions]")
-    const assertManagedGoalReadOnly = async () => {
-      await chat().getByRole("button", { name: "获取控制权", exact: true }).waitFor()
-      assert.equal(await editor().count(), 0)
-      assert.equal(await composerActions().count(), 0)
-      assert.equal(await chat().locator("[data-composer-environment]").count(), 0)
-      assert.equal(await chat().getByRole("button", { name: "回复消息", exact: true }).count(), 0)
-      await chat().getByRole("button", { name: "查看 Goal 详情", exact: true }).click()
-      await chat().getByRole("button", { name: "关闭 Goal 详情", exact: true }).waitFor()
-      assert.equal(await chat().getByRole("button", {
-        name: /^(编辑|暂停|继续|清除)( Goal)?$|^刷新状态$/
-      }).count(), 0)
-      await chat().getByRole("button", { name: "关闭 Goal 详情", exact: true }).click()
+    const assertLinkedGoal = async () => {
+      await sharedComposer()
+      await editor().waitFor()
+      await composerActions().waitFor()
+      await chat().getByRole("button", { name: "继续 Goal", exact: true }).waitFor()
     }
     const assertComposerLayout = async () => {
       const composer = page.locator("[data-bot-owner-composer]").last()
@@ -442,15 +447,23 @@ async function main() {
     )
     await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).click()
     const dialog = page.getByRole("dialog")
+    await dialog.getByRole("combobox").selectOption({ label: setup.bot.name })
+    assert.equal(await dialog.getByLabel("任务目标").isVisible(), false)
+    await dialog.screenshot({ path: join(out, "artifacts", "bot-link-existing.png"), animations: "disabled" })
     await dialog.getByLabel("任务名称").fill("原讨论的持续任务")
-    await dialog.getByLabel("任务目标").fill("保留既有讨论与目录继续修改。")
-    await dialog.getByRole("button", { name: "关联此会话", exact: true }).click()
+    if (!process.argv.includes("--attachments")) {
+      await dialog.locator("summary").filter({ hasText: "补充目标" }).click()
+      await dialog.getByLabel("任务目标").fill("保留既有讨论与目录继续修改。")
+    }
+    await dialog.getByRole("button", { name: "关联", exact: true }).click()
     await page.getByRole("button", { name: "更多任务操作", exact: true }).waitFor()
     const linked = await page.evaluate(
       async (id) => (window as any).api.bots.conversations.resolve(id),
       threadId
     )
     assert.equal(linked.work.threadId, threadId)
+    if (process.argv.includes("--attachments")) assert.equal(linked.work.goal, "")
+    else assert.equal(linked.work.goal, "保留既有讨论与目录继续修改。")
     assert.equal(linked.workspacePath, originalWorkspace)
     const taskHeader = page.locator("[data-bot-task-header]")
     assert.ok(!(await taskHeader.innerText()).includes(originalWorkspace))
@@ -483,13 +496,9 @@ async function main() {
     assert.equal(preserved.metadata.memoryEnabled, true)
     assert.equal(preserved.metadata.workspacePath, originalWorkspace)
     console.log("stage: existing-associated-no-execution", threadId, linked.work.id)
-    await assertManagedGoalReadOnly()
+    await assertLinkedGoal()
     if (process.argv.includes("--attachments")) {
-      await takeControl()
-      await assertLinkedDraft()
-      await chat().getByRole("button", { name: "归还控制权", exact: true }).click()
-      await assertManagedGoalReadOnly()
-      await takeControl()
+      await sharedComposer()
       await assertLinkedDraft()
       const reselect = process.argv.includes("--reselect-file")
       const fromBot = reselect || process.argv.includes("--detach-file")
@@ -531,21 +540,19 @@ async function main() {
         assert.doesNotMatch(posted, /input_id=|Unrelated workspace content\.|<attachment\b|Original file retained|\.bot-deliveries/)
         assert.ok(!posted.includes(originalWorkspace))
         console.log("Detached Bot file reached ordinary HTTP as extracted text")
-      } else console.log("Draft position survived link, owner control changes and unlink without a send")
+      } else console.log("Draft position survived link and unlink without a send")
       assert.deepEqual(errors, [])
       return
     }
     await returnToTask(linked.work.id)
-    await assertManagedGoalReadOnly()
+    await assertLinkedGoal()
     // Main chat learns the association and can retrieve pre-link history without running that work.
     await page.locator(".bot-task-parent").click()
     assert.equal(await page.locator("[data-bot-association-notice]").count(), 0)
     await page.locator(`[data-work-id="${linked.work.id}"]`).waitFor()
     await page.locator(`[data-work-id="${linked.work.id}"]`).getByRole("button", { name: /^进入任务：/ }).click()
-    await page.getByRole("button", { name: "打开任务", exact: true }).click()
-    await page.getByRole("button", { name: "任务详情与操作", exact: true }).click()
-    await page.locator(".bot-work-options").getByText("已有会话关联", { exact: true }).waitFor()
-    await page.getByRole("button", { name: "打开原会话", exact: true }).waitFor()
+    await botMenu.click()
+    await page.getByRole("button", { name: "在对话模式打开", exact: true }).waitFor()
     await chat().getByText(/LINK_INITIAL_REPLY/).last().waitFor()
     await page.screenshot({ path: join(out, "artifacts", "bot-unified-task-source.png"), fullPage: true })
     await page.keyboard.press("Escape")
@@ -627,23 +634,19 @@ async function main() {
     console.log(
       "stage: unified task directory -> model history search/read -> exact source reveal without task execution"
     )
+    await returnToTask(linked.work.id)
     await page.getByRole("tab", { name: "资料库", exact: true }).click()
-    await page
-      .getByRole("button", { name: /existing.md/ })
-      .first()
-      .click()
-    await page
-      .getByRole("dialog")
-      .getByText(/Original workspace content/)
-      .waitFor()
-    await page.keyboard.press("Escape")
+    await page.locator("button.bot-file-name").filter({ hasText: "existing.md" }).first().click()
+    await page.getByText(/Original workspace content/).first().waitFor()
+    await page.getByRole("button", { name: "关闭面板", exact: true }).click()
+    const showDetails = page.getByRole("button", { name: "打开详情", exact: true })
+    if (await showDetails.isVisible()) await showDetails.click()
     await page.getByRole("tab", { name: "详情", exact: true }).click()
-    await takeControl()
+    await sharedComposer()
     await assertLinkedDraft()
     await chat().getByRole("button", { name: "继续 Goal", exact: true }).waitFor()
     await fileChip.waitFor()
-    await page.getByRole("button", { name: "打开原会话", exact: true }).click()
-    await page.getByRole("button", { name: "任务选项", exact: true }).waitFor()
+    await openInChat()
     await fileChip.waitFor()
     await assertLinkedDraft()
     await returnToTask(linked.work.id)
@@ -654,12 +657,11 @@ async function main() {
     await originalUserRow.getByRole("button", { name: "回复消息", exact: true }).click()
     const quote = chat().getByRole("button", { name: "跳转到被回复的消息", exact: true })
     await quote.getByText(/LINK_INITIAL/).waitFor()
-    await chat().getByRole("button", { name: "归还控制权", exact: true }).click()
-    await assertManagedGoalReadOnly()
+    await assertLinkedGoal()
     await originalUserRow.getByRole("button", { name: "更多消息操作", exact: true }).click()
-    assert.equal(await page.getByRole("button", { name: "编辑后重新发送", exact: true }).count(), 0)
+    assert.ok(await page.getByRole("button", { name: "编辑后重新发送", exact: true }).isEnabled())
     await page.keyboard.press("Escape")
-    await takeControl()
+    await sharedComposer()
     await assertLinkedDraft()
     await quote.getByText(/LINK_INITIAL/).waitFor()
     await fileChip.waitFor()
@@ -692,8 +694,7 @@ async function main() {
           ["queued", "running", "waiting_user"].includes(t.state)
         )
     )
-    await page.getByRole("button", { name: "打开原会话", exact: true }).click()
-    await page.getByRole("button", { name: /返回 .* 主对话$/ }).first().waitFor()
+    await openInChat()
     await page
       .getByText(/LINK_INITIAL_REPLY/)
       .last()
@@ -718,7 +719,7 @@ async function main() {
       page,
       async (workId) => {
         const rows = (await (window as any).api.bots.snapshot()).tasks.filter(
-          (t: any) => t.origin.kind === "work_result" && t.origin.workId === workId
+          (t: any) => t.origin.kind === "work_result" && t.origin.workId === workId && t.origin.review?.phase !== "review"
         )
         return rows.length === 2 && rows.every((t: any) => t.state === "completed")
       },
@@ -731,7 +732,7 @@ async function main() {
         return {
           rows: (await api.bots.snapshot()).tasks.filter(
             (t: any) =>
-              t.botId === botId && t.origin.kind === "work_result" && t.origin.workId === workId
+              t.botId === botId && t.origin.kind === "work_result" && t.origin.workId === workId && t.origin.review?.phase !== "review"
           ),
           messages: await api.threads.getMessages(mainThread)
         }
@@ -755,10 +756,13 @@ async function main() {
     )
     console.log("stage: both conversation entrances return results to the owning Bot")
     const detailButton = () => page.getByRole("button", { name: /^(查看|收起)执行过程$/ })
+    await chatMenu.click()
     assert.equal(await detailButton().getAttribute("aria-pressed"), "false")
     assert.equal(await chat().getByRole("button", { name: "思考", exact: true }).count(), 0)
     await detailButton().click()
+    await chatMenu.click()
     assert.equal(await detailButton().getAttribute("aria-pressed"), "true")
+    await page.keyboard.press("Escape")
     const thinking = chat().getByRole("button", { name: "思考", exact: true }).last()
     await thinking.waitFor()
     if ((await thinking.getAttribute("aria-expanded")) !== "true") await thinking.click()
@@ -778,23 +782,26 @@ async function main() {
       fullPage: true
     })
     await returnToTask(linked.work.id)
+    await botMenu.click()
     assert.equal(await detailButton().getAttribute("aria-pressed"), "true")
     await detailButton().click()
-    await page.getByRole("button", { name: "打开原会话", exact: true }).click()
-    await page.getByRole("button", { name: /返回 .* 主对话$/ }).first().waitFor()
+    await openInChat()
+    await chatMenu.click()
     assert.equal(await detailButton().getAttribute("aria-pressed"), "false")
+    await page.keyboard.press("Escape")
     assert.equal(await chat().getByRole("button", { name: "思考", exact: true }).count(), 0)
     console.log(
       "stage: linked-task reasoning and tool details toggle stays in sync across entrances"
     )
-    // Takeover restores the ordinary composer toolbar and the bound workspace display.
-    await composerActions().getByRole("button", { name: /执行模式：Solo/ }).waitFor()
+    // Linked tasks share the ordinary toolbar and keep the original workspace.
+    await composerActions().waitFor()
     const environment = chat().locator("[data-composer-environment]")
     await environment.getByRole("button", { name: "original-workspace", exact: true }).click()
     await page.getByText("任务沿用已绑定的工作目录。", { exact: true }).waitFor()
     assert.equal(await page.getByRole("button", { name: "更换文件夹", exact: true }).count(), 0)
     await page.keyboard.press("Escape")
-    await composerActions().getByRole("button", { name: "Original fixture", exact: true }).click()
+    await chatMenu.click()
+    await page.getByRole("button", { name: "切换模型：Original fixture", exact: true }).click()
     await page.getByText("Bot default fixture", { exact: true }).last().click()
     await waitForBotAppState(
       page,
@@ -803,7 +810,8 @@ async function main() {
       threadId
     )
     await returnToTask(linked.work.id)
-    await composerActions().getByRole("button", { name: "Bot default fixture", exact: true }).click()
+    await botMenu.click()
+    await page.getByRole("button", { name: "切换模型：Bot default fixture", exact: true }).click()
     await page.getByText("Original fixture", { exact: true }).last().click()
     await waitForBotAppState(
       page,
@@ -811,11 +819,10 @@ async function main() {
         (await (window as any).api.threads.get(id)).metadata.model === "custom:link-original",
       threadId
     )
-    await page.getByRole("button", { name: "打开原会话", exact: true }).click()
-    await page.getByRole("button", { name: /返回 .* 主对话$/ }).first().waitFor()
-    await page.getByRole("button", { name: "任务选项", exact: true }).click()
+    await openInChat()
+    await chatMenu.click()
     await page.getByRole("button", { name: "完成任务", exact: true }).click()
-    await page.getByRole("button", { name: "任务选项", exact: true }).click()
+    await chatMenu.click()
     await page.getByRole("button", { name: "继续处理", exact: true }).waitFor()
     await page.keyboard.press("Escape")
     const completed = await page.evaluate(
@@ -824,6 +831,9 @@ async function main() {
     )
     assert.equal(completed.work.id, linked.work.id)
     assert.equal(completed.work.state, "completed")
+    await originalUserRow.getByRole("button", { name: "更多消息操作", exact: true }).click()
+    assert.equal(await page.getByRole("button", { name: "编辑后重新发送", exact: true }).count(), 0)
+    await page.keyboard.press("Escape")
     const bypass = await page.evaluate(async (id) => {
       const api = (window as any).api
       return new Promise((resolve) => {
@@ -844,9 +854,9 @@ async function main() {
     }, threadId)
     assert.ok(JSON.stringify(bypass).includes("BOT_WORK_MANAGED_CONVERSATION"))
     assert.ok(!calls.some((c) => c.user.includes("LINK_RAW_BYPASS")))
-    await page.getByRole("button", { name: "任务选项", exact: true }).click()
+    await chatMenu.click()
     await page.getByRole("button", { name: "继续处理", exact: true }).click()
-    await page.getByRole("button", { name: "任务选项", exact: true }).click()
+    await chatMenu.click()
     await page.getByRole("button", { name: "完成任务", exact: true }).waitFor()
     await page.keyboard.press("Escape")
     await chat()
@@ -928,21 +938,18 @@ async function main() {
       created.work.id
     )
     await page.reload()
-    await page.getByText("新建独立任务的对话", { exact: true }).first().click()
-    await page.getByRole("button", { name: "打开任务", exact: true }).click()
-    await page.getByRole("button", { name: /返回 .* 主对话$/ }).first().waitFor()
-    await returnToTask(created.work.id, created.work.threadId)
-    assert.equal(await page.locator(".bot-work-options").getByText("Bot 内新建", { exact: true }).isVisible(), false)
-    await page.getByRole("button", { name: "任务详情与操作", exact: true }).click()
-    await page.locator(".bot-work-options").getByText("Bot 内新建", { exact: true }).waitFor()
-    await page.keyboard.press("Escape")
-    await page.getByRole("button", { name: "在工作台打开", exact: true }).click()
-    await page.getByRole("button", { name: /返回 .* 主对话$/ }).first().waitFor()
+    const sidebar = await openBotChats(page)
+    await sidebar.getByText(setup.bot.name, { exact: true }).first().click()
+    await page.getByRole("button", { name: "进入任务：新建独立任务的对话", exact: true }).click()
+    await botMenu.waitFor()
+    assert.equal(await page.locator("[data-linked-bot-thread]").count(), 0)
+    await openInChat()
     const newLink = await page.evaluate(
       async (id) => (window as any).api.bots.conversations.resolve(id),
       created.work.threadId
     )
     assert.equal(newLink.work.id, created.work.id)
+    assert.equal(newLink.work.conversation.origin, "created")
     const defaultLabel = `${setup.bot.name} · 默认工作区`
     await page.getByRole("button", { name: "更多任务操作", exact: true }).click()
     await page.getByRole("button", { name: `工作目录：${defaultLabel}`, exact: true }).waitFor()
@@ -961,7 +968,7 @@ async function main() {
       !calls.find((c) => c.user.includes("LINK_NEW_WORK"))!.all.includes("LINK_INITIAL_REPLY"),
       "a new task must not import another conversation history"
     )
-    await takeControl(created.work.threadId)
+    await sharedComposer(created.work.threadId)
     await assertComposerLayout()
     await page.screenshot({
       path: join(out, "artifacts", "m05-06-created-conversation.png"),

@@ -54,7 +54,7 @@ import { AttachmentReceipt, MessageImageGallery } from "./MessageImageGallery"
 import type { SnapshotRef } from "../../../../shared/design-capability"
 import { DesignAttachmentChips } from "./DesignAttachmentChips"
 import { QueuedMessageActions } from "./QueuedMessageActions"
-import { projectBotExecution } from "@/lib/bot-execution-visibility"
+import { orderWorkDeliveryRows, projectBotExecution } from "@/lib/bot-execution-visibility"
 import { botMessageHasEntranceBody } from "@/lib/bot-message-entrance"
 import { isMainBotQuestionCall, pendingBotQuestionCallId } from "@/lib/bot-question-history"
 import ReactMarkdown, { type Components } from "react-markdown"
@@ -1066,6 +1066,7 @@ const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGro
 
 export interface ManagedChatTurn {
   independentWork?: boolean
+  activeWorkRequestId?: string
   fileJobScope?: Extract<FileJobScope, { kind: "bot" }>
   fileDraftSaveError?: () => string | null
   /** Host-selected Bot skills; null/omitted keeps the ordinary catalog. */
@@ -4349,7 +4350,7 @@ export function ChatContainer({
       }
     })
 
-  const { hiddenMessages: foldedMessageIds, foldedTools } = useMemo(
+  const { hiddenMessages: foldedMessageIds, foldedTools, deliveryRows } = useMemo(
     () =>
       surface === "bot"
         ? projectBotExecution(
@@ -4361,7 +4362,7 @@ export function ChatContainer({
             desktopWorkId,
             { results: toolResults, approvalKeys: pendingApprovalToolCallKeys, showExecutionDetails }
           )
-        : { hiddenMessages: new Set<string>(), foldedTools: new Set<string>() },
+        : { hiddenMessages: new Set<string>(), foldedTools: new Set<string>(), deliveryRows: new Set<string>() },
     [
       surface,
       showExecutionDetails,
@@ -4385,18 +4386,28 @@ export function ChatContainer({
     orderedDynamicIndexes: orderedDynamicVisibleMessageIndexes,
     dynamicVersion: dynamicVisibilityProjection.version
   })
+  const activeWorkRequestId = presentedApproval || pendingUserInput ? undefined : managedTurn?.activeWorkRequestId
   const visibleMessageIndexes = useMemo(
-    () =>
-      hiddenMessageIds.size || replayAliases.size || (!searchExpandsExecutionDetails && foldedMessageIds.size)
+    () => {
+      const visible = hiddenMessageIds.size || replayAliases.size || (!searchExpandsExecutionDetails && foldedMessageIds.size)
         ? unfilteredVisibleMessageIndexes.filter(
             (index) =>
               !hiddenMessageIds.has(displayMessages[index].id) &&
               !replayAliases.has(displayMessages[index].id) &&
               (searchExpandsExecutionDetails || !foldedMessageIds.has(displayMessages[index].id))
           )
-        : unfilteredVisibleMessageIndexes,
+        : unfilteredVisibleMessageIndexes
+      return managedTurn?.independentWork && deliveryRows.size
+        ? orderWorkDeliveryRows(displayMessages, visible, deliveryRows, foldedTools, activeWorkRequestId, historyGapMessageIndex)
+        : visible
+    },
     [
       unfilteredVisibleMessageIndexes,
+      managedTurn?.independentWork,
+      deliveryRows,
+      foldedTools,
+      activeWorkRequestId,
+      historyGapMessageIndex,
       hiddenMessageIds,
       replayAliases,
       foldedMessageIds,
@@ -5567,7 +5578,10 @@ export function ChatContainer({
   }, [navigation, navigationReady, historyRestorationFailed, historyRestorationPending, retryHistoryRestoration])
 
   const revealDurableMessage = useCallback(
-    async (match: Pick<DurableChatSearchMatch, "messageId" | "ordinal" | "externalNavigation">): Promise<string | void> => {
+    async (
+      match: Pick<DurableChatSearchMatch, "messageId" | "ordinal" | "externalNavigation">,
+      withWorkReference = false
+    ): Promise<string | void> => {
       const request = match.externalNavigation
       if (request) {
         if (!isCurrentThreadSearchNavigation(request.id)) throw new Error("Search navigation superseded")
@@ -5580,14 +5594,18 @@ export function ChatContainer({
       }
       const revealGeneration = durableMessageWindowGenerationRef.current + 1
       durableMessageWindowGenerationRef.current = revealGeneration
-      clearPendingChatSessionAnchor()
-      setPendingDurableRevealMessageId(match.messageId)
-      dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
-      pendingBottomScrollEffectRef.current = null
-      if (bottomScrollFrameRef.current !== null) {
-        cancelAnimationFrame(bottomScrollFrameRef.current)
-        bottomScrollFrameRef.current = null
+      const startReveal = (id: string) => {
+        clearPendingChatSessionAnchor()
+        setPendingDurableRevealMessageId(id)
+        dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
+        pendingBottomScrollEffectRef.current = null
+        if (bottomScrollFrameRef.current !== null) {
+          cancelAnimationFrame(bottomScrollFrameRef.current)
+          bottomScrollFrameRef.current = null
+        }
       }
+      // A missing source should leave the quoted task and scroll position alone.
+      if (!withWorkReference) startReveal(match.messageId)
       const loaded = await loadMessageWindowAround(match, request ? async (residentMessageIds) => {
         const resolved = await window.api.threads.searchTargetWindow({
           ...request.result, target: request.target, navigationTicketId: request.navigationTicketId, residentMessageIds
@@ -5603,7 +5621,7 @@ export function ChatContainer({
         if (resolved.status !== "resolved") return null
         if (request.onProjectAccessResolved) confirmedProjectTargetAccess.current = request.id
         return resolved
-      } : undefined, setPendingDurableRevealMessageId)
+      } : undefined, withWorkReference ? startReveal : setPendingDurableRevealMessageId)
       if (
         !chatViewMountedRef.current ||
         durableMessageWindowGenerationRef.current !== revealGeneration
@@ -5807,7 +5825,7 @@ export function ChatContainer({
     invalidateDurableMessageReveal, scrollParent, trackTranscriptScroll])
 
   const scrollToMessageById = useCallback(
-    (messageId: string, virtualBehavior: "smooth" | "auto" = "smooth"): void => {
+    (messageId: string, behavior?: "smooth" | "auto"): void => {
       const index = getRenderedIndex(messageId)
       if (index === undefined) return
       cancelWidthAnchorRef.current?.(true)
@@ -5822,11 +5840,11 @@ export function ChatContainer({
         const targetRect = targetElement.getBoundingClientRect()
         viewport.scrollTo({
           top: Math.max(0, viewport.scrollTop + targetRect.top - viewportRect.top - topInset - 8),
-          behavior: "smooth"
+          behavior: behavior ?? "smooth"
         })
         return
       }
-      virtuosoRef.current?.scrollToIndex({ index, align: "start", behavior: virtualBehavior, offset: -topInset })
+      virtuosoRef.current?.scrollToIndex({ index, align: "start", behavior: behavior ?? "auto", offset: -topInset })
     },
     [cancelActiveSearchNavigation, dispatchChatScrollEvent, getViewport, invalidateDurableMessageReveal, getRenderedId, getRenderedIndex]
   )
@@ -5880,9 +5898,9 @@ export function ChatContainer({
     sourceNavigationRef.current = { revealSourceBody, scrollToMessageById }
   }, [revealSourceBody, scrollToMessageById])
   const jumpToBotReply = useCallback(
-    (reply: Pick<BotMessageReply, "id" | "ordinal">) => {
+    (reply: Pick<BotMessageReply, "id" | "ordinal">, withWorkReference = false) => {
       invalidateDurableMessageReveal()
-      const revealed = revealDurableMessage({ messageId: reply.id, ordinal: reply.ordinal })
+      const revealed = revealDurableMessage({ messageId: reply.id, ordinal: reply.ordinal }, withWorkReference)
       const generation = durableMessageWindowGenerationRef.current
       void revealed
         .then(async (loaded) => {
@@ -5893,11 +5911,12 @@ export function ChatContainer({
           const id = loaded ?? reply.id
           // A Bot history link can target progress text inside a folded ordinary conversation.
           if (sourceNavigationRef.current.revealSourceBody(id)) await waitForTranscriptCommit()
-          if (isCurrent()) sourceNavigationRef.current.scrollToMessageById(id, "auto")
+          // Adding a task reference resizes the composer and can interrupt a smooth scroll.
+          if (isCurrent()) sourceNavigationRef.current.scrollToMessageById(id, withWorkReference ? "auto" : undefined)
         })
         .catch((error) => {
           if (
-            chatViewMountedRef.current &&
+            !withWorkReference && chatViewMountedRef.current &&
             generation === durableMessageWindowGenerationRef.current
           )
             toast.error(error instanceof Error ? error.message : "无法定位原消息")
@@ -5915,7 +5934,8 @@ export function ChatContainer({
     )
       return
     useChatSourceNavigation.getState().clear()
-    jumpToBotReply({ id: historySourceTarget.messageId, ordinal: historySourceTarget.ordinal })
+    const { messageId, ordinal, withWorkReference } = historySourceTarget
+    jumpToBotReply({ id: messageId, ordinal }, withWorkReference)
   }, [historySourceTarget, threadId, historyLoading, scrollParent, jumpToBotReply])
   const replyInComposer = !historyOnly && allowUserInputInReadOnly ? replySource?.replyInComposer : undefined
   const botReplyActions = useMemo(
@@ -11541,6 +11561,7 @@ export function ChatContainer({
       ref={chatRootRef}
       data-chat-thread-id={threadId}
       data-chat-surface={surface}
+      data-work-results={managedTurn?.independentWork && !showExecutionDetails || undefined}
       data-chat-workspace-read-preview={(surface === "default" || surface === "harness-project" ||
         surface === "harness-feature-session") && !readOnly && !managedTurn &&
         !restoredBotDraft && Boolean(currentThread) && !currentThread?.metadata?.botId &&
@@ -12986,7 +13007,7 @@ export function ChatContainer({
                       data-side-composer={sideComposer || undefined}
                       data-bot-composer={managedTurn ? true : undefined}
                       data-bot-owner-composer={managedTurn?.ownerConversation ? true : undefined}
-                      data-bot-user-control={managedTurn?.userOwnsComposer || undefined}
+                      data-bot-user-control={showBotTaskComposerControls || !!managedTurn?.controlColor || undefined}
                       style={managedTurn?.controlColor ? { borderColor: managedTurn.userOwnsComposer ? managedTurn.controlColor : undefined } : undefined}
                       className={cn(
                         "relative flex-1 min-w-0 flex flex-col rounded-[28px] border border-border/80 shadow-sm transition-colors duration-300",

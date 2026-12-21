@@ -203,11 +203,19 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
     text: startText, messageId: initial?.requestId })
   const latest = activityFor(work)
   const status = latest.status
-  const publishedText = work.resultPublicationId && visible(work.resultNeedsUser || work.resultConclusion?.summary || "")
+  const receipt = work.timelinePublication
+  const messageId = work.resultPublicationId ?? receipt?.messageId
+  const publishedText = messageId && visible(work.resultNeedsUser || work.resultConclusion?.summary || receipt?.summary || "")
   if (publishedText) {
-    events.push({ id: "result", time: work.activity?.updatedAt ?? work.lastExecution?.updatedAt ?? work.updatedAt,
+    // Older hosts may only have a matching parent turn. A new discussion must
+    // not change the timestamp on an existing receipt.
+    const delivery = receipt ? undefined : tasks.find(task => task.requestId === messageId &&
+      task.state === "completed" && belongs(task, work.botId, work.parentThreadId, work.audienceKey) &&
+      task.origin.kind === "work_result" && task.origin.workId === work.id && task.origin.workThreadId === work.threadId)
+    const time = receipt?.publishedAt ?? delivery?.updatedAt ?? work.activity?.updatedAt ?? work.lastExecution?.updatedAt ?? work.updatedAt
+    events.push({ id: "result", time,
       label: work.resultNeedsUser ? "需要确认" : work.resultConclusion?.kind === "blocked" ? "成果待核对" : "已回传主对话",
-      text: publishedText, messageId: work.resultPublicationId })
+      text: publishedText, messageId })
   }
   const update = progress && visible(progress.summary)
   if (progress && update && update !== publishedText) {

@@ -4,11 +4,12 @@ import { cn } from "@/lib/utils"
 import type { BotBoardScope, BotBoardSidebar } from "../../../../shared/bots/work"
 import { BOARD_LABELS } from "./board-format"
 
-export function TaskBoardSidebar({ data, scope, projectId, expanded, surfaceSwitcher, onSelect, onExpand, onPreview, onOpenWorkbench }: {
+export function TaskBoardSidebar({ data, scope, projectId, expanded, showClosedColumns, surfaceSwitcher, onSelect, onExpand, onPreview, onOpenWorkbench }: {
   data?: BotBoardSidebar
   scope: BotBoardScope
   projectId: string | null
   expanded: string[]
+  showClosedColumns?: boolean
   surfaceSwitcher?: ReactNode
   onSelect(scope: BotBoardScope, projectId?: string): void
   onExpand(projectId: string): void
@@ -44,10 +45,19 @@ export function TaskBoardSidebar({ data, scope, projectId, expanded, surfaceSwit
           <button key={next} type="button" aria-current={scope === next ? "page" : undefined}
             className={cn(rowClass, "w-full", scope === next && "bg-muted font-medium")} onClick={() => onSelect(next)}>
             <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
-            {count !== undefined && <span className="ml-auto tabular-nums text-muted-foreground">{count}</span>}
+            {count !== undefined && (
+              <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
+                {showClosedColumns && (next === "all" || next === "unassigned") && <span className="text-xs">未完成 </span>}
+                {count}
+              </span>
+            )}
           </button>
         ))}
-        {Boolean(data?.projects.length) && <h2 className="mt-4 px-2.5 py-2 text-xs font-medium text-muted-foreground">项目</h2>}
+        {Boolean(data?.projects.length) && (
+          <h2 className="mt-4 flex justify-between px-2.5 py-2 text-xs font-medium text-muted-foreground">
+            项目{showClosedColumns && <span>未完成</span>}
+          </h2>
+        )}
         {data?.projects.map(project => {
           const isOpen = expanded.includes(project.projectId)
           const selected = scope === "project" && projectId === project.projectId
@@ -65,7 +75,7 @@ export function TaskBoardSidebar({ data, scope, projectId, expanded, surfaceSwit
                 </button>
               </div>
               {isOpen && <div className="mb-1 ml-[18px] border-l border-border pl-2">
-                {project.activeCount === 0 && <p className="px-2 py-1.5 text-xs text-muted-foreground">没有任务</p>}
+                {project.activeCount === 0 && <p className="px-2 py-1.5 text-xs text-muted-foreground">暂无未完成任务</p>}
                 {project.preview.map(work => (
                   <button key={work.id} type="button" onClick={() => onPreview(project.projectId, work.id)}
                     className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-muted" title={work.title}>

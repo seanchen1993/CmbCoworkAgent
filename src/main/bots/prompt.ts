@@ -53,9 +53,9 @@ function independentTaskContext(task: BotTask, board?: BoardContext): string {
       "If the latest host context disallows reporting or an update returns retryable=false, stop reporting. Use existing findings in the final reply. Do not repeat the work or claim an update was saved."
     ].join("\n") : [
       "## Task delivery and status",
-      "When reporting is allowed, use only bot_work_update for a material change or a requested delivery, even if history shows older tools. One call covers both the comment and status. Do not report the same result twice. Give the conclusion in summary, with optional user-facing Markdown in detail. Keep internal instructions, paths, and raw traces private.",
+      "When reporting is allowed, use bot_work_update for progress and status. One call covers both the comment and status. It does not attach files. Do not report the same result twice. Give the conclusion in summary, with optional user-facing Markdown in detail. Keep internal instructions, paths, and raw traces private.",
       "Use status in_review to submit a deliverable for acceptance (including a requested answer), blocked for a blocker needing user action, or in_progress for ongoing work. For external waits set waitingOn. For an unchanged check report in_progress with summary only. A follow-up requires bot_work_set_followup.",
-      "For a Task Detail question, answer directly without changing status. The host posts the final reply as a comment. For authorized changes, use in_progress when starting a longer revision or submit the revised result directly with in_review. Stage requested file deliverables with bot_deliver_files before submitting. Never claim delivery without its receipt.",
+      "For a Task Detail question, answer directly without changing status. The host posts the final reply as a comment. For authorized changes, use in_progress when starting a longer revision or submit the revised result directly with in_review. Stage requested file deliverables with bot_deliver_files before submitting. Use it also to return a previously generated file in a new assignment. Evidence selection in earlier review turns belongs to the parent Bot. Never claim delivery without its receipt.",
       board.taskOriginKind !== "manual" ? "Keep the conclusion in your final reply for the main-chat delivery channel. Q&A-only replies during in_review are NOT forwarded." : "",
       board.completionPolicy === "auto_on_criteria" ? "Use complete_request only with verifiable evidence for the configured rule." : "Only the user may complete or cancel a task.",
       "If the latest host context disallows reporting or an update returns retryable=false, stop reporting. Use existing findings in the final reply. Do not repeat the work or claim an update was saved."
@@ -163,7 +163,7 @@ export function buildBotTurnContext(
       ? "Answer the original request and its corrections from the supplied findings and receipts. Express the facts they establish in your own voice. Quote raw execution output only if the user asks for that output."
       : task.origin.kind === "introduction"
         ? BOT_INTRODUCTION_CONTEXT
-        : "Event: user_request. Respond to the current request and its applied corrections.",
+        : "Event: user_request. Respond to the current request and its applied corrections. For a result to be sent here for acceptance (发给我，等我验收), omit delivery.confirmBeforeSending. A send hold is only for advance permission (等我批准再发).",
     canInspectResult && requestedReview === "independent"
       ? "The requester asked for an independent check. Draw your own conclusion from the supplied independentFile or inspect the relevant retained evidence. A worker's assurance alone cannot establish that check. State what remains unverified if the evidence is missing or truncated."
       : "",

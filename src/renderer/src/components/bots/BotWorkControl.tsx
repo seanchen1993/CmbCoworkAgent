@@ -3,7 +3,7 @@ import { useRef, useState, type CSSProperties } from "react"
 import { Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
-import { isLocalBotWork, type BotWorkControlInput, type BotWorkControlPending, type BotWorkItem } from "../../../../shared/bots/work"
+import { isLocalBotWork, type BotWorkControlPending, type BotWorkItem } from "../../../../shared/bots/work"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { BotAvatar } from "./BotAvatar"
 import { Button } from "@/components/ui/button"
@@ -12,12 +12,11 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 export const botWorkControlColor = (color: string) => `color-mix(in srgb, ${color} 45%, white)`
 
 /** Displays authoritative work state; a click does not optimistically claim ownership. */
-export function BotWorkControl({ bot, work, client, onOpenBot, onStopReply, beforeChange, onControlChanged }: {
+export function BotWorkControl({ bot, work, client, onOpenBot, beforeChange, onControlChanged }: {
   bot: BotDefinition
   work: BotWorkItem
   client: BotClient
   onOpenBot?(botId: string): void
-  onStopReply?(): Promise<void>
   beforeChange(): void
   onControlChanged?(work: BotWorkItem): void
 }) {
@@ -25,15 +24,15 @@ export function BotWorkControl({ bot, work, client, onOpenBot, onStopReply, befo
   const operationPending = useRef(false)
   const controlButton = useRef<HTMLButtonElement>(null)
   const [pending, setPending] = useState<BotWorkControlPending | null>(null)
-  if (!client.works?.control || work.source || !isLocalBotWork(work) || work.deletionPending || work.boardStatus === "cancelled") return null
-  const owned = Boolean(work.userControl), stopping = work.userControl?.stopping === true
-  const change = async (action: BotWorkControlInput["action"], confirmed?: BotWorkControlPending) => {
+  if (!work.userControl || !client.works?.control || work.source || !isLocalBotWork(work) || work.deletionPending || work.boardStatus === "cancelled") return null
+  const stopping = work.userControl.stopping === true
+  const release = async (confirmed?: BotWorkControlPending) => {
     if (operationPending.current || !client.works?.control) return
     operationPending.current = true
     setBusy(true)
     try {
       beforeChange()
-      if (action === "return" && !confirmed && client.works.controlPending) {
+      if (!confirmed && client.works.controlPending) {
         const current = await client.works.controlPending(bot.id, work.id)
         if (current.items.length) {
           setPending(current)
@@ -42,7 +41,7 @@ export function BotWorkControl({ bot, work, client, onOpenBot, onStopReply, befo
         confirmed = current
       }
       const changed = await client.works.control({ botId: bot.id, workId: work.id,
-        expectedVersion: confirmed?.version ?? work.version, operationId: crypto.randomUUID(), action,
+        expectedVersion: confirmed?.version ?? work.version, operationId: crypto.randomUUID(), action: "return",
         ...(confirmed ? { confirmedTaskIds: confirmed.items.map(item => item.taskId) } : {}) })
       onControlChanged?.(changed)
       setPending(null)
@@ -89,9 +88,9 @@ export function BotWorkControl({ bot, work, client, onOpenBot, onStopReply, befo
     {stopping ? <Loader2 size={18} className="bot-task-control-spinner" aria-hidden="true" /> :
       <BotAvatar color={bot.color} shape={bot.shape} size={24} animated={false} />}
     <span role="status">{stopping ? "正在停止原任务…" :
-      owned ? "您拥有控制权" : <>由 <strong>{bot.name}</strong> 管理</>}</span>
+      "你已接管"}</span>
   </>
-  return <><div className="bot-task-control" data-control-state={stopping ? "stopping" : owned ? "user" : "bot"}
+  return <><div className="bot-task-control" data-control-state={stopping ? "stopping" : "user"}
     style={{ "--bot-control-color": botWorkControlColor(bot.color) } as CSSProperties}>
     <div className="bot-task-control-row">
       {onOpenBot && !stopping ? <button type="button" className="bot-task-control-owner"
@@ -99,11 +98,9 @@ export function BotWorkControl({ bot, work, client, onOpenBot, onStopReply, befo
         {ownerContent}
       </button> : <span className="bot-task-control-owner">{ownerContent}</span>}
       <div className="bot-task-control-actions">
-        {onStopReply && <button type="button" className="bot-task-control-secondary" disabled={busy}
-          onClick={() => void onStopReply().catch(error => toast.error(botErrorMessage(error, "停止回复失败，请重试")))}>停止回复</button>}
         <button ref={controlButton} type="button" className="bot-task-control-action" disabled={busy || bot.archived || bot.deleting}
-          title={owned && work.userControl?.heldInputs ? `核对 ${work.userControl.heldInputs} 条待办后归还` : undefined}
-          onClick={() => void change(owned ? "return" : "take")}>{busy ? "处理中…" : owned ? "归还控制权" : "获取控制权"}</button>
+          title={work.userControl.heldInputs ? `核对 ${work.userControl.heldInputs} 条待办后归还` : undefined}
+          onClick={() => void release()}>{busy ? "处理中…" : "归还控制权"}</button>
       </div>
     </div>
   </div>
@@ -131,7 +128,7 @@ export function BotWorkControl({ bot, work, client, onOpenBot, onStopReply, befo
         </div>
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={() => setPending(null)}>继续接管</Button>
-          <Button disabled={busy} onClick={() => pending && void change("return", pending)}>
+          <Button disabled={busy} onClick={() => pending && void release(pending)}>
             {busy ? "处理中…" : pending?.items.length ? `归还并继续 ${pending.items.length} 条` : "归还控制权"}
           </Button>
         </DialogFooter>

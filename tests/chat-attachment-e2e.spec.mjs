@@ -802,9 +802,11 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   const dialog = page.getByRole("dialog")
   await dialog.getByRole("combobox").selectOption({ label: botName })
   await dialog.getByLabel("任务名称").fill("Linked excerpt work")
+  await dialog.locator("summary").filter({ hasText: "补充目标" }).click()
   await dialog.getByLabel("任务目标").fill("Read the excerpt.")
-  await dialog.getByRole("button", { name: "关联此会话", exact: true }).click()
-  await page.getByRole("button", { name: "获取控制权", exact: true }).click()
+  await dialog.getByRole("button", { name: "关联", exact: true }).click()
+  await chat.locator("[data-bot-owner-composer]").waitFor()
+  assert.equal(await chat.locator("[data-control-state]").count(), 0)
   const editor = linkedWorkEditor(chat)
   const atoms = editor.locator("[data-bot-attachment]")
   await atoms.waitFor({ state: "attached" })
@@ -1811,14 +1813,16 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
     const dialog = page.getByRole("dialog")
     await dialog.getByRole("combobox").selectOption({ label: botName })
     await dialog.getByLabel("任务名称").fill(title)
+    await dialog.locator("summary").filter({ hasText: "补充目标" }).click()
     await dialog.getByLabel("任务目标").fill("Keep the figures visible throughout this conversation.")
-    await dialog.getByRole("button", { name: "关联此会话", exact: true }).click()
+    await dialog.getByRole("button", { name: "关联", exact: true }).click()
     await more.waitFor()
   }
   await associate("Image history work")
   await openQuestionImage(1, message, filename)
 
-  await page.getByRole("button", { name: "获取控制权", exact: true }).click()
+  await chat.locator("[data-bot-owner-composer]").waitFor()
+  assert.equal(await chat.locator("[data-control-state]").count(), 0)
   const editor = linkedWorkEditor(chat)
   const workFilename = "linked-work-figure.png"
   const workQuestion = "Inspect the linked work figure."
@@ -1886,7 +1890,8 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   await associate("New work on the same conversation")
   await openQuestionImage(1, message, filename)
   await openQuestionImage("latest", workMessage, workFilename)
-  await page.getByRole("button", { name: "获取控制权", exact: true }).click()
+  await chat.locator("[data-bot-owner-composer]").waitFor()
+  assert.equal(await chat.locator("[data-control-state]").count(), 0)
   const refusedQuestion = "A2 rejected desktop input from a linked work"
   await submitImage(page, chat.getByRole("button", { name: "添加文件", exact: true }), editor,
     "refused-work.png", bytes, refusedQuestion)

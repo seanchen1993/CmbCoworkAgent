@@ -266,19 +266,25 @@ describe("任务看板交互", () => {
     expect(boardCreationState(undefined, null)).toBe("ready")
   })
 
-  it("极简建卡表单按项目归属校验字段", () => {
-    expect(taskDraftFields(" ", "目标", "bot")).toEqual({ error: "请填写任务标题。" })
+  it("新建任务沿用 Bot 自动标题，保留完整要求与项目归属", () => {
+    expect(taskDraftFields(" ", "  ## 核对订单。附上明细\n按日期排序  ", "bot")).toEqual({
+      input: { title: "核对订单", goal: "## 核对订单。附上明细\n按日期排序", botId: "bot" }
+    })
+    expect(taskDraftFields("", "核对 https://example.test/report", "ignored", "A")).toEqual({
+      input: { title: "核对 网页", goal: "核对 https://example.test/report", projectId: "A" }
+    })
     expect(taskDraftFields("标题", " ", "bot")).toEqual({ error: "请填写任务要求。" })
     expect(taskDraftFields("标题", "目标", "")).toEqual({ error: "请选择负责 Bot。" })
     expect(taskDraftFields(" 标题 ", "目标 ", "", "A")).toEqual({ input: { title: "标题", goal: "目标", projectId: "A" } })
     expect(taskDraftFields("标题", "目标", "bot")).toEqual({ input: { title: "标题", goal: "目标", botId: "bot" } })
     for (const projectId of ["A", undefined]) {
       const markup = renderToStaticMarkup(createElement(TaskCreateDialog, {
-        projectId, bots: [], onClose: vi.fn(), onCreate: vi.fn()
+        client, projectId, bots: [], refreshBots: vi.fn(), onClose: vi.fn(), onCreate: vi.fn()
       }))
-      expect(markup).toContain("任务标题")
-      expect(markup).toContain("任务要求")
-      expect(markup.includes('>负责 Bot</label>')).toBe(!projectId)
+      expect(markup).toContain("自定义任务标题")
+      expect(markup).not.toContain("<input")
+      expect(markup).toContain('aria-label="任务要求"')
+      expect(markup.includes("新建 Bot")).toBe(!projectId)
       expect(markup).not.toMatch(/技能|截止时间|结单策略/)
     }
   })

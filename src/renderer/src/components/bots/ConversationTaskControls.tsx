@@ -1,4 +1,4 @@
-import { getConversationTaskLifecycleAction } from "@/lib/bot/work-status"
+import { getConversationTaskLifecycleAction, resolveBotWorkStatus } from "@/lib/bot/work-status"
 import { ModelSwitcher } from "@/components/chat/ModelSwitcher"
 import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
@@ -6,8 +6,8 @@ import { useAppStore } from "@/lib/store"
 import { useThreadContext } from "@/lib/thread-context"
 import { useBotViewStore } from "./view-store"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
-import { ArrowLeft, Check, Link2, Monitor, Square, MoreHorizontal, Unlink, RotateCcw, Users } from "lucide-react"
-import { resolveBotWorkStatus } from "@/lib/bot/work-status"
+import { ArrowLeft, Check, Link2, Monitor, Square, MoreHorizontal, Unlink, RotateCcw, UsersRound } from "lucide-react"
+import { BotWorkStatus } from "./BotWorkStatus"
 import { BotAvatar } from "./BotAvatar"
 import { BotTaskWorkspaceButton } from "./BotTaskWorkspaceButton"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -80,38 +80,19 @@ export function ConversationTaskTrail({ work, bot, group, originName, backLabel,
   onBack(): void
   children?: ReactNode
 }) {
-  const status = resolveBotWorkStatus(work)
+  // A group or project can have the same Bot as another conversation.
+  const showOrigin = originName && (group || work.projectId || work.spaceId)
   return (
     <div className="workbench-task-trail">
-      <button
-        type="button"
-        className="inline-flex h-7 min-w-0 shrink-0 items-center justify-self-start gap-1.5 rounded-lg border border-border/80 bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring @[22rem]:max-w-[40%]"
-        aria-label={backLabel}
-        title={backLabel}
-        onClick={onBack}
-      >
-        <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
-        <span className="truncate @[22rem]:hidden">返回</span>
-        <span className="hidden truncate @[22rem]:block">{backLabel}</span>
-      </button>
-      <span aria-hidden="true" className="hidden h-4 w-px shrink-0 bg-border @[17rem]:block" />
-      <span className="hidden min-w-0 shrink items-center gap-1.5 text-xs text-muted-foreground @[22rem]:inline-flex @[22rem]:max-w-[26%]">
+      <button type="button" className="bot-task-parent" aria-label={backLabel} title={backLabel} onClick={onBack}>
+        <ArrowLeft size={16} aria-hidden="true" />
         {group
-          ? <Users className="size-3.5 shrink-0" aria-hidden="true" />
-          : <BotAvatar color={bot.color} shape={bot.shape} size={18} animated={false} />}
-        {originName && <span className="truncate">{originName}</span>}
-      </span>
-      {originName && (
-        <span className="hidden shrink-0 text-xs text-muted-foreground/60 @[22rem]:inline" aria-hidden="true">/</span>
-      )}
-      <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground" title={work.title}>
-        {work.title}
-      </h2>
-      <span role="status" title={status.label} className="inline-flex shrink-0 items-center justify-self-end gap-1.5 whitespace-nowrap px-1 text-xs">
-        <span aria-hidden="true" data-tone={status.tone}
-          className="size-1.5 rounded-full bg-muted-foreground/65 data-[tone=active]:bg-status-info data-[tone=attention]:bg-status-warning data-[tone=complete]:bg-status-nominal data-[tone=error]:bg-status-critical" />
-        <span className="sr-only @[10rem]:not-sr-only">{status.label}</span>
-      </span>
+          ? <UsersRound size={18} aria-hidden="true" />
+          : <BotAvatar color={bot.color} shape={bot.shape} size={22} animated={false} />}
+        {showOrigin && <span className="bot-task-origin">{originName}</span>}
+      </button>
+      <h2 className="bot-task-header-title" title={work.title}>{work.title}</h2>
+      <BotWorkStatus status={resolveBotWorkStatus(work)} />
       {children}
     </div>
   )
@@ -140,7 +121,6 @@ export function ConversationTaskControls({
   const formRef = useRef<HTMLFormElement>(null)
   const botError = submitted && !botId ? "请选择所属 Bot。" : null
   const titleError = submitted && !title.trim() ? "请填写任务名称。" : null
-  const goalError = submitted && !goal.trim() ? "请填写任务目标，说明希望完成什么。" : null
   const current = useRef(threadId)
   current.current = threadId
   const operation = useRef<{ fingerprint: string; id: string } | null>(null)
@@ -167,9 +147,9 @@ export function ConversationTaskControls({
       const available = snapshot.bots.filter((b) => !b.archived && !b.deleting)
       if (!available.length) throw new Error("请先在 Bots 中创建一个 Bot，再关联此会话。")
       setBots(available)
-      setBotId(available[0].id)
+      setBotId(available.length === 1 ? available[0].id : "")
       setTitle(
-        useAppStore.getState().threads.find((t) => t.thread_id === target)?.title ?? "会话任务"
+        (useAppStore.getState().threads.find((t) => t.thread_id === target)?.title?.trim() || "会话任务").slice(0, 160)
       )
       setGoal("")
       setSubmitted(false)
@@ -181,8 +161,8 @@ export function ConversationTaskControls({
   const associate = async () => {
     if (saving || !linkTarget || linkTarget.threadId !== threadId) return
     setSubmitted(true)
-    if (!botId || !title.trim() || !goal.trim()) {
-      const field = !botId ? "botId" : !title.trim() ? "title" : "goal"
+    if (!botId || !title.trim()) {
+      const field = !botId ? "botId" : "title"
       const control = formRef.current?.elements.namedItem(field)
       if (control instanceof HTMLElement) control.focus()
       return
@@ -395,11 +375,11 @@ export function ConversationTaskControls({
         />
       )}
       <Dialog open={linkTarget !== null} onOpenChange={(open) => { if (!open) setLinkTarget(null) }}>
-        <DialogContent>
+        <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-md">
           <DialogHeader>
             <DialogTitle>关联为 Bot 任务</DialogTitle>
             <DialogDescription>
-              原会话和设置保留。关联后继续交办，未发送草稿保留。
+              保留原对话和草稿，不会自动执行。
             </DialogDescription>
           </DialogHeader>
           <form
@@ -413,10 +393,7 @@ export function ConversationTaskControls({
           >
             <div className="space-y-1.5">
               <label htmlFor={`${formId}-bot`}>
-                所属 Bot{" "}
-                <span aria-hidden="true" className="text-destructive">
-                  *
-                </span>
+                所属 Bot
               </label>
               <select
                 id={`${formId}-bot`}
@@ -424,11 +401,12 @@ export function ConversationTaskControls({
                 required
                 aria-invalid={Boolean(botError)}
                 aria-describedby={botError ? `${formId}-bot-error` : undefined}
-                className="block w-full rounded border bg-background p-2 aria-invalid:border-destructive"
+                className="block w-full min-w-0 rounded-xl border bg-background px-3 py-2 text-sm aria-invalid:border-destructive"
                 value={botId}
                 disabled={saving}
                 onChange={(e) => setBotId(e.target.value)}
               >
+                {bots.length > 1 && <option value="" disabled>选择 Bot</option>}
                 {bots.map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.name}
@@ -443,10 +421,7 @@ export function ConversationTaskControls({
             </div>
             <div className="space-y-1.5">
               <label htmlFor={`${formId}-title`}>
-                任务名称{" "}
-                <span aria-hidden="true" className="text-destructive">
-                  *
-                </span>
+                任务名称
               </label>
               <input
                 id={`${formId}-title`}
@@ -454,7 +429,7 @@ export function ConversationTaskControls({
                 required
                 aria-invalid={Boolean(titleError)}
                 aria-describedby={titleError ? `${formId}-title-error` : undefined}
-                className="block w-full rounded border bg-background p-2 aria-invalid:border-destructive"
+                className="block w-full min-w-0 rounded-xl border bg-background px-3 py-2 text-sm aria-invalid:border-destructive"
                 value={title}
                 disabled={saving}
                 placeholder="为这项任务起个名称"
@@ -467,40 +442,24 @@ export function ConversationTaskControls({
                 </p>
               )}
             </div>
-            <div className="space-y-1.5">
-              <label htmlFor={`${formId}-goal`}>
-                任务目标{" "}
-                <span aria-hidden="true" className="text-destructive">
-                  *
-                </span>
-              </label>
+            <details className="text-sm">
+              <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                补充目标（选填）
+              </summary>
               <textarea
-                id={`${formId}-goal`}
-                name="goal"
-                required
-                aria-invalid={Boolean(goalError)}
-                aria-describedby={goalError ? `${formId}-goal-error` : undefined}
-                className="block w-full rounded border bg-background p-2 aria-invalid:border-destructive"
-                value={goal}
-                disabled={saving}
-                rows={3}
-                placeholder="描述希望 Bot 持续完成的工作，例如：分析最近提交的改动并整理风险点"
-                maxLength={30000}
-                onChange={(e) => setGoal(e.target.value)}
+                name="goal" aria-label="任务目标"
+                className="mt-2 block w-full resize-y rounded-xl border bg-background px-3 py-2"
+                value={goal} disabled={saving} rows={2} maxLength={30000}
+                placeholder="希望这项任务达成什么？"
+                onChange={e => setGoal(e.target.value)}
               />
-              {goalError && (
-                <p id={`${formId}-goal-error`} role="alert" className="text-xs text-destructive">
-                  {goalError}
-                </p>
-              )}
+            </details>
+            <div className="flex justify-end border-t pt-3">
+              <button type="submit" disabled={saving || !botId || !title.trim()}
+                className="rounded-full bg-foreground px-5 py-2 text-sm font-medium text-background hover:opacity-90 disabled:opacity-40">
+                {saving ? "关联中…" : "关联"}
+              </button>
             </div>
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full rounded border px-3 py-2 hover:bg-muted disabled:cursor-wait disabled:opacity-60"
-            >
-              {saving ? "正在关联…" : "关联此会话"}
-            </button>
           </form>
         </DialogContent>
       </Dialog>

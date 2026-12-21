@@ -45,7 +45,7 @@ function takeWork(store: BotStore, work: { botId: string; id: string }) {
 }
 
 describe("persisted local user message reactions", () => {
-  it("allows task feedback immediately after takeover and saves it without waking the Host", async () => {
+  it("allows feedback in shared and legacy modes without waking or restarting a stopped task", async () => {
     const f = fixture(), id = "native:message.1"
     const { work, task } = f.store.createWork({
       botId: f.bot.id, operationId: "controlled-reaction", title: "Report", goal: "Draft a report"
@@ -53,8 +53,8 @@ describe("persisted local user message reactions", () => {
     const target = { kind: "bot" as const, botId: f.bot.id, workId: work.id }
     f.messages.set(work.threadId, [{ id, role: "assistant", ordinal: 0 }])
     f.store.transition(task.id, "running")
-    expect(f.store.messageReactions(target, [id]).items[0].canReact).toBe(false)
-    expect(() => f.store.setMessageReaction(target, id, "👍", true)).toThrow("控制权")
+    expect(f.store.messageReactions(target, [id]).items[0].canReact).toBe(true)
+    expect(f.store.setMessageReaction(target, id, "👍", true).item.reactions[0].mine).toBe(true)
     const control = (action: "take" | "return") => f.store.changeWorkControl({
       ...target, action, operationId: action, expectedVersion: f.store.getWork(f.bot.id, work.id).version
     })
@@ -82,9 +82,10 @@ describe("persisted local user message reactions", () => {
     expect(f.store.pendingWorkFamily(f.bot.id, work.id)).toEqual([])
     control("return")
     expect(f.store.messageReactions(target, [id]).items[0]).toMatchObject({
-      canReact: false, reactions: [{ emoji: "🎉", mine: true }]
+      canReact: true, reactions: [{ emoji: "🎉", mine: true }]
     })
-    expect(() => host.setMessageReaction(target, id, "🎉", false)).toThrow("控制权")
+    expect(host.setMessageReaction(target, id, "🎉", false).item.reactions).toEqual([])
+    expect(f.store.pendingWorkFamily(f.bot.id, work.id)).toEqual([])
     expect(f.store.getWork(f.bot.id, work.id).dispatchStopped).toBe(true)
   })
 

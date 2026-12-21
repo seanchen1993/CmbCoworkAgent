@@ -144,6 +144,7 @@ import { BotWorkQuestions } from "./BotWorkQuestions"
 import {
   BOT_WORK_DELETION_PENDING_MESSAGE,
   BotWorkPreview,
+  isBotDetailsOverlay,
   isWorkDeletionPending
 } from "./BotWorkPreview"
 import { BotImConversation, BotImConversationDetails } from "./BotImConversation"
@@ -1026,14 +1027,16 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     if (!currentBotId) return
     dismissWorkPreview()
     const prefs = useBotViewStore.getState().hosts[client.hostId]
+    const details = id && isBotDetailsOverlay() ? { detailOpen: false } : {}
     if (currentImId)
       updateView({
+        ...details,
         activeImWorkIdByConversation: {
           ...prefs?.activeImWorkIdByConversation,
           [currentImId]: id
         }
       })
-    else updateView({ activeWorkIdByBot: { ...prefs?.activeWorkIdByBot, [currentBotId]: id } })
+    else updateView({ ...details, activeWorkIdByBot: { ...prefs?.activeWorkIdByBot, [currentBotId]: id } })
   }, [client.hostId, currentBotId, currentImId, updateView, dismissWorkPreview])
   const openWorkPreview = useCallback((workId: string, trigger: HTMLButtonElement | null, title: string, showProgress = false) => {
     // Creation may finish while Settings covers the still-mounted Bots workspace.
@@ -1136,8 +1139,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
         if (work.botId !== target.botId || work.id !== workId || work.threadId !== target.threadId ||
           (work.conversation && work.conversation.state !== "bound"))
           throw new Error("原审批会话已不可用。")
-        const threadId = await resolveBotWorkThreadForNavigation(client, work, isCurrent)
-        if (threadId && isCurrent()) await openBotWorkThreadChat(threadContext, threadId)
+        selectWork(work.id)
         return
       }
       const peer = snapshot?.bots.find(bot => bot.id === target.botId && bot.threadId === target.threadId)
@@ -1157,11 +1159,25 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     group.botId === selected?.id && group.state === "active" && group.contextMode === "connect_current" &&
     group.threadId === selected.threadId && (group.groupScopeId ?? group.id) === groupScopeId) : undefined)
   const parentThreadId = selectedIm ? selectedIm.threadId : selected?.threadId
+  const canJumpToParent = !selectedIm || view.showExecutionDetails ||
+    (selected && !selected.archived && !selected.deleting && client.im?.sendConversation &&
+      (selectedIm.threadId !== selected.threadId || selectedIm.contextMode === "connect_current") &&
+      configurablePublicationMode(selectedIm, !!client.im.setPublicationMode))
+  const returnToParent = (messageId?: string, withWorkReference = false) => {
+    if (messageId && parentThreadId && canJumpToParent) {
+      useChatSourceNavigation.getState().request({ threadId: parentThreadId, messageId, ordinal: 0, withWorkReference })
+    }
+    if (activeWorkId || preview) selectWork(null)
+    else workPreviewNavigation.current = { preview: null }
+    if (detailOpen && isBotDetailsOverlay()) setDetailOpen(false)
+  }
+  const jumpToParent = previewWork && previewWork.parentThreadId === parentThreadId && canJumpToParent
+    ? returnToParent : undefined
   const referenceWork: ReferenceWork | undefined = selected && parentThreadId && !selected.archived &&
     !selected.deleting && client.hostId === "local" && selected.threadContext?.mode !== "reuse_bot_thread" &&
     (!groupScopeId || (referenceGroup?.state === "active" && referenceGroup.bindingVersion &&
       referenceGroup.contextMode !== "reuse_bot_thread" && !referenceGroup.spaceProjectId && client.im?.sendConversation))
-    ? work => {
+    ? (work, sourceMessageId) => {
       if (work.botId !== selected.id || work.parentThreadId !== parentThreadId) {
         toast.error("任务所属对话已变化，请重新选择。")
         return
@@ -1188,21 +1204,10 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
         const error = referenceBotConversationDraft(threadContext, client.hostId, reference)
         if (error) { toast.error(error); return }
       }
-      if (activeWorkId || preview) selectWork(null)
-      else workPreviewNavigation.current = { preview: null }
-      if (window.matchMedia("(max-width: 760px)").matches) setDetailOpen(false)
+      // Commit the scoped draft first. An old source may no longer be in the transcript.
+      returnToParent(sourceMessageId, true)
     } : undefined
   const previewBrowser = previewWork?.execution?.waitingFor.find(item => item.kind === "browser")
-  const canJumpToParent = !selectedIm || view.showExecutionDetails ||
-    (selected && !selected.archived && !selected.deleting && client.im?.sendConversation &&
-      (selectedIm.threadId !== selected.threadId || selectedIm.contextMode === "connect_current") &&
-      configurablePublicationMode(selectedIm, !!client.im.setPublicationMode))
-  const jumpToParent = previewWork && previewWork.parentThreadId === parentThreadId && canJumpToParent
-    ? (messageId: string) => {
-        useChatSourceNavigation.getState().request({ threadId: previewWork.parentThreadId, messageId, ordinal: 0 })
-        selectWork(null)
-        if (window.matchMedia("(max-width: 760px)").matches) setDetailOpen(false)
-      } : undefined
   const recentActivity = selected && parentThreadId && detailOpen ? (
     <BotRecentActivity key={JSON.stringify([client.hostId, selected.id, parentThreadId, conversationAudience, selectedIm?.id])}
       client={client} botId={selected.id} threadId={parentThreadId} groupId={selectedIm?.id}
@@ -2802,12 +2807,10 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   <div className="bot-task-heading">
                     <button type="button" className="bot-task-parent" title={taskParentLabel}
                       aria-label={taskParentLabel} onClick={() => selectWork(null)}>
-                      <ChevronRight size={15} className="rotate-180 shrink-0" aria-hidden="true" />
+                      <ArrowLeft size={16} aria-hidden="true" />
                       {selectedIm ? <UsersRound size={19} className="shrink-0" aria-hidden="true" /> :
-                        <BotAvatar color={selected.color} shape={selected.shape} size={24} animated={false} />}
-                      <span>{selectedIm?.title ?? selected.name}</span>
+                        <BotAvatar color={selected.color} shape={selected.shape} size={22} animated={false} />}
                     </button>
-                    <span className="bot-task-header-divider" aria-hidden="true" />
                     <h2 className="bot-task-header-title" title={activeWorkTitle}>{activeWorkTitle ?? "任务"}</h2>
                   </div>
                 ) : (
@@ -2830,7 +2833,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                 {selectedWork && <BotWorkHeader key={selectedWork.id} client={client} work={selectedWork}
                   captureWorkNavigation={captureWorkNavigation} controller={works}
                   disabled={Boolean(selected.archived || selected.deleting)} />}
-                <BotExecutionDetailsToggle hostId={client.hostId} compact />
+                {!selectedWork && <BotExecutionDetailsToggle hostId={client.hostId} compact />}
                 {approvalReturn?.targetThreadId === selectedThreadId && !selectedIm && (
                   <button className="bot-icon-button" aria-label="返回原交办对话" title="返回原交办对话"
                     onClick={() => openBotMain(approvalReturn.sourceBotId)}>
@@ -2961,7 +2964,8 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   onDismiss={closeWorkPreview}
                   onOpen={() => void openPreviewConversation()}
                   onOpenMain={previewWork && previewWork.parentThreadId === parentThreadId ? () => {
-                    if (previewWork.resultPublicationId && jumpToParent) jumpToParent(previewWork.resultPublicationId)
+                    const messageId = previewWork.resultPublicationId ?? previewWork.timelinePublication?.messageId
+                    if (messageId && jumpToParent) jumpToParent(messageId)
                     else selectWork(null)
                   } : undefined}
                   onRetry={() => { void works.refresh() }}

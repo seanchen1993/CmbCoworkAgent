@@ -10,6 +10,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { _electron, type Page } from "playwright"
 import { botTestAppOutput } from "./support/bot-test-app"
+import { openBotChats } from "./support/open-bot-chats.cjs"
 import { waitForBotAppState } from "./support/bot-app-state"
 
 async function main() {
@@ -34,10 +35,11 @@ async function main() {
       const user = [...body.messages].reverse().find((m: any) => m.role === "user")
       const text = typeof user?.content === "string" ? user.content : JSON.stringify(user?.content)
       // Only the current user instruction holds a turn. Reviews and memory prompts quote earlier instructions.
-      const match = /^STEER_(MANAGED|START|SECOND)_(bot-main|bot-work)\b/.exec(text?.trimStart() ?? "")
+      const match = /^STEER_(PREVIEW|MANAGED|START|SECOND)_(bot-main|bot-work)\b/.exec(text?.trimStart() ?? "")
       const stage = match?.[1],
         kind = match?.[2]
-      const marker = stage === "MANAGED" ? "MANAGED_WORK_IN_PROGRESS" :
+      const marker = stage === "PREVIEW" ? "核对完毕" :
+        stage === "MANAGED" ? "MANAGED_WORK_IN_PROGRESS" :
         match ? `${stage === "START" ? "BEFORE" : "AFTER"}_${kind}` : "READY"
       requests.push(match?.[0] ?? "other")
       const reply = {
@@ -55,6 +57,7 @@ async function main() {
         gates.set(turn, done)
         firstTokens.emit(turn)
       })
+      if (stage === "PREVIEW") frame({ content: "，共两笔。" })
       frame({}, "stop")
       res.end("data: [DONE]\n\n")
     } catch (error) {
@@ -153,7 +156,7 @@ async function main() {
             requestAnimationFrame(() => requestAnimationFrame(() => done()))
           )
       )
-    await page.getByText("Bots", { exact: true }).first().click()
+    await openBotChats(page)
     for (const kind of ["bot-main", "bot-work"]) {
       const bot = await page.evaluate(
         async (name) =>
@@ -169,6 +172,44 @@ async function main() {
       await page.getByText(bot.name, { exact: true }).first().click()
       let threadId = bot.threadId
       if (kind === "bot-work") {
+        // Hold a separate first reply mid-stream. The reply tab must only
+        // transition from its waiting state to the saved message.
+        const previewTask = await page.evaluate((botId) => window.api.bots.works!.create({
+          botId, operationId: crypto.randomUUID(), title: "回复预览验收", goal: "STEER_PREVIEW_bot-work"
+        }), bot.id)
+        await waitForToken("PREVIEW_bot-work")
+        await page.getByRole("button", { name: "预览任务：回复预览验收", exact: true }).press("Enter")
+        const preview = page.locator(".bot-work-preview")
+        await preview.getByRole("button", { name: "任务进展", pressed: true }).waitFor()
+        // Make the timing deterministic: the unfinished text is already
+        // readable from SQLite when the user requests the saved reply.
+        await waitForBotAppState(
+          page,
+          async id => (await window.api.threads.getMessages(id)).some(
+            row => row.role === "assistant" && row.content === "核对完毕"
+          ),
+          previewTask.work.threadId
+        )
+        const replies = preview.getByRole("button", { name: "最近回复" })
+        await replies.press("Enter")
+        await preview.getByText("新回复会自动显示在这里", { exact: true }).waitFor()
+        assert.doesNotMatch(await preview.innerText(), /核对完毕|暂无可预览/)
+        gates.get("PREVIEW_bot-work")!()
+        await idle()
+        // A delivery check can replace the draft. Use the task transcript as
+        // the authority, including when the host requested a second answer.
+        const saved = await page.evaluate(async id => {
+          const messages = await window.api.threads.getMessages(id)
+          return messages.findLast(row => row.role === "assistant")?.content
+        }, previewTask.work.threadId)
+        assert.ok(typeof saved === "string" && saved.trim() && saved !== "核对完毕")
+        await preview.locator(".bot-work-preview-reply").getByText(saved, { exact: true }).waitFor()
+        assert.equal(await replies.getAttribute("aria-pressed"), "true")
+        assert.equal(await preview.locator(".bot-preview-empty").count(), 0)
+        await page.keyboard.press("Escape")
+        await preview.waitFor({ state: "detached" })
+        console.log("PASS preview waits for the saved reply and keeps the selected tab")
+
         const result = await page.evaluate(
           async (botId) =>
             (window as any).api.bots.works.create({
@@ -184,36 +225,28 @@ async function main() {
         await waitForToken("MANAGED_bot-work")
         await page.getByRole("button", { name: "进入任务：流式补充验收任务", exact: true }).click()
         const task = page.locator(`[data-chat-thread-id="${threadId}"]`)
-        const assertReadOnly = async () => {
-          const bar = task.locator('.bot-task-readonly-footer [data-control-state="bot"]')
-          await bar.getByRole("button", { name: "获取控制权", exact: true }).waitFor()
-          assert.equal(await task.locator("form textarea, form [contenteditable=true], [data-composer-actions]").count(), 0)
-          assert.equal(await task.getByRole("button", { name: "停止生成", exact: true }).count(), 0)
+        const editor = task.locator('textarea, [role="textbox"][contenteditable="true"]').last()
+        const assertShared = async () => {
+          await editor.waitFor()
+          assert.equal(await task.locator("[data-control-state]").count(), 0)
+          assert.equal(await editor.isEditable(), true)
         }
-        await assertReadOnly()
+        await assertShared()
         await page.getByRole("button", { name: "任务更多操作", exact: true }).click()
         await page.getByRole("button", { name: "在对话模式打开", exact: true }).click()
         await page.locator("[data-linked-bot-thread]").waitFor()
-        await assertReadOnly()
-        await task.getByRole("button", { name: "停止回复", exact: true }).waitFor()
-        await page.screenshot({ path: join(evidence, "managed-conversation.png") })
-        await task.getByRole("button", { name: "获取控制权", exact: true }).click()
-        const editor = task.locator('textarea, [role="textbox"][contenteditable="true"]').last()
-        await editor.waitFor()
-        assert.equal(await task.getByRole("button", { name: "停止并接管" }).count(), 0)
-        await task.getByRole("button", { name: "归还控制权", exact: true }).click()
-        await assertReadOnly()
+        await assertShared()
+        await page.screenshot({ path: join(evidence, "shared-conversation.png") })
         await page.getByRole("button", { name: `返回「${bot.name}」的任务`, exact: true }).click()
         await page.locator("[data-linked-bot-thread]").waitFor({ state: "detached" })
-        await assertReadOnly()
-        await task.getByRole("button", { name: "获取控制权", exact: true }).click()
-        await editor.fill("接管后补充：只整理今天的记录")
+        await assertShared()
+        await editor.fill("直接补充：只整理今天的记录")
         await editor.press("Enter")
         await task.locator(".bot-composer-queue").getByText("1 条补充待接收").waitFor()
         gates.get("MANAGED_bot-work")!()
         await idle()
         const supplement = await page.evaluate(async thread => (await window.api.bots.snapshot()).tasks.filter(t =>
-          t.threadId === thread && t.message === "接管后补充：只整理今天的记录"), threadId)
+          t.threadId === thread && t.message === "直接补充：只整理今天的记录"), threadId)
         assert.equal(supplement.length, 1)
         assert.equal(supplement[0].injectedInto, result.task.id)
         assert.equal(requests.filter(key => key === "STEER_MANAGED_bot-work").length, 1)
@@ -345,7 +378,7 @@ async function main() {
         { threadId, expected }
       )
       await page.reload()
-      await page.getByText("Bots", { exact: true }).first().click()
+      await openBotChats(page)
       await page.getByText(bot.name, { exact: true }).first().click()
       if (kind === "bot-work")
         await page.getByRole("button", { name: "进入任务：流式补充验收任务", exact: true }).click()
@@ -354,10 +387,9 @@ async function main() {
         assert.equal(await chat.getByText(value, { exact: true }).count(), 1)
       if (kind === "bot-work") {
         await fill("保留的未发送草稿")
-        await chat.getByRole("button", { name: "归还控制权", exact: true }).click()
-        await chat.locator('.bot-task-readonly-footer [data-control-state="bot"]').waitFor()
-        assert.equal(await input.count(), 0)
-        await chat.getByRole("button", { name: "获取控制权", exact: true }).click()
+        await page.getByRole("button", { name: "任务更多操作", exact: true }).click()
+        await page.getByRole("button", { name: "在对话模式打开", exact: true }).click()
+        await page.locator("[data-linked-bot-thread]").waitFor()
         await input.waitFor()
         assert.equal(await input.evaluate(el => el instanceof HTMLTextAreaElement ? el.value : el.textContent), "保留的未发送草稿")
       }

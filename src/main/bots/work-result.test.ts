@@ -111,6 +111,34 @@ describe("private work result settlement", () => {
     expect(f.store.getWorkResultPublication(packets[0].id)).toMatchObject({ summary: "全天共 11 件。", responseMessageId: "parent-final" })
   })
 
+  it("keeps the acknowledged receipt at its original time after a review question and completion", () => {
+    const { store, task, work, bot } = dispatched({})
+    const current = () => store.getWork(bot.id, work.id)
+    store.settle(task.id, "completed", null, "The report is ready")
+    const review = privateReview(store)
+    store.commitWorkResultReview(review.id, null, [], [], undefined,
+      { messageId: "parent-result", finalText: "核对结果已返回。" })
+    store.settle(review.id, "completed", null, "核对结果已返回。")
+    store.flushReplies()
+    const publication = notices(store).find(item => item.state === "queued")!
+    store.transition(publication.id, "running")
+    expect(current().timelinePublication).toBeUndefined()
+    expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
+    store.settle(publication.id, "completed", null)
+    const receipt = current().timelinePublication
+    expect(receipt).toMatchObject({ messageId: "parent-result", publishedAt: expect.any(Number) })
+    if (current().boardStatus === "in_progress")
+      store.transitionBoardStatusWithCas(work.id, current().boardEpoch!, "in_progress", "in_review")
+    expect(current().boardStatus).toBe("in_review")
+    const question = store.enqueue({ botId: bot.id, workId: work.id, requestId: "question", message: "为什么？" })
+    settle(store, question, "completed", "按实际发货量统计。")
+    expect(current().timelinePublication).toEqual(receipt)
+    store.changeWork(bot.id, work.id, current().version, "accept", "complete")
+    expect(current().timelinePublication).toEqual(receipt)
+    expect(current().resultPublicationId).toBeUndefined()
+    expect(store.listWorks(bot.id, undefined, "", "desktop", "model").items[0]).not.toHaveProperty("timelinePublication")
+  })
+
   it("bounds the parent's receipt preview while delivering all twenty explicitly requested files", () => {
     const f = dispatched({ requiredFiles: Array.from({ length: 20 }, (_, i) => `part-${i}.md`) })
     const files = Array.from({ length: 20 }, (_, i) => ({

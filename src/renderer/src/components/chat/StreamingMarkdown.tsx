@@ -163,10 +163,44 @@ export function useThrottledStreamingText(text: string, isStreaming: boolean): s
   return isStreaming ? throttled : text
 }
 
+function BotTable({ children }: { children: ReactNode }) {
+  const wrap = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const el = wrap.current
+    if (!el || typeof ResizeObserver === "undefined") return
+    const update = () => {
+      const overflow = el.scrollWidth - el.clientWidth
+      el.toggleAttribute("data-more-left", el.scrollLeft > 1)
+      el.toggleAttribute("data-more-right", overflow - el.scrollLeft > 1)
+      if (overflow > 1) {
+        el.tabIndex = 0
+        el.setAttribute("aria-label", "表格，可左右滚动")
+        el.title = "左右滚动查看更多"
+      } else {
+        el.removeAttribute("tabindex")
+        el.removeAttribute("aria-label")
+        el.removeAttribute("title")
+      }
+    }
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
+    if (el.firstElementChild) observer.observe(el.firstElementChild)
+    el.addEventListener("scroll", update, { passive: true })
+    return () => {
+      observer.disconnect()
+      el.removeEventListener("scroll", update)
+    }
+  }, [])
+  return <div className="streaming-markdown-table-wrap bot-table" role="group" ref={wrap}>{children}</div>
+}
+
 const MARKDOWN_COMPONENTS: Components = {
   // `node` is destructured out so it isn't spread onto the DOM element.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  table({ node: _node, children, ...props }) {
+  table: function MarkdownTable({ node: _node, children, ...props }) {
+    if (useContext(ChatPresentationContext) === "bot") {
+      return <BotTable><table {...props}>{children}</table></BotTable>
+    }
     return (
       <div className="streaming-markdown-table-wrap">
         <table {...props}>{children}</table>

@@ -148,6 +148,9 @@ describe("Bot work rename through native metadata service", () => {
     f.host.imChannel.importImBinding({ id: route.id, botId: f.bot.id, kind: "dm", label: "Personal",
       channelKey: "channel", version: 1 })
     f.host.setImOnline(f.bot.id, route.id, true)
+    // The IM request to manage the native work must be newer than its direct input.
+    const fromWork = f.store.enqueue({ botId: f.bot.id, workId: f.work.id, requestId: "from-work", message: "继续普通会话" })
+    f.store.injectIntoRun(fromWork.id, f.workTask.id)
     const ingress = f.host.imGateway.receive("realm", "owner", {
       route: { bindingId: "personal", botId: f.bot.id, kind: "dm", label: "Personal", version: 1, senderId: "owner" },
       event: { schemaVersion: 1, eventId: "rename-event", platformMessageId: "rename-message",
@@ -171,8 +174,6 @@ describe("Bot work rename through native metadata service", () => {
     expect(f.host.getWork(f.bot.id, linked.id).dispatchStopped).toBeUndefined()
     f.host.stopWork(f.bot.id, linked.id)
     const stopped = f.host.getWork(f.bot.id, linked.id)
-    const fromWork = f.store.enqueue({ botId: f.bot.id, workId: f.work.id, requestId: "from-work", message: "继续普通会话" })
-    f.store.injectIntoRun(fromWork.id, f.workTask.id)
     expect(() => f.store.sendWork({ taskId: fromWork.id, callId: "sibling-resume", key: "sibling-resume" },
       linked.id, "继续", stopped.version)).toThrow("桌面主对话")
     await expect(f.host.changeWorkFromTool({ ...source, callId: "im-continue-existing" }, linked.id,

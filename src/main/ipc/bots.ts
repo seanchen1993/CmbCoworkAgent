@@ -354,14 +354,14 @@ export function registerBotHandlers(
         (key) => !["botId", "operationId", "title", "goal", "conversation"].includes(key)
       ) ||
       typeof input.title !== "string" ||
-      typeof input.goal !== "string"
+      (input.goal !== undefined && typeof input.goal !== "string")
     )
       throw new BotError("INVALID_INPUT", "关联参数无效")
     return linkExistingConversation(host, {
       botId: botIdentifier(input.botId),
       operationId: botIdentifier(input.operationId),
       title: input.title,
-      goal: input.goal,
+      goal: input.goal ?? "",
       conversation: localWorkConversationRef(input.conversation)
     })
   })

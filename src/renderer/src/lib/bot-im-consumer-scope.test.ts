@@ -151,8 +151,8 @@ describe("Bot conversation scoped consumers", () => {
         expect(card.key).toBe(requestId)
         const rendered = BotWorkInstruction(card.props)
         const [heading, body] = Children.toArray(rendered.props.children) as ReactElement<{ children: string }>[]
-        expect(heading.props.children).toBe(label)
-        expect(body.props.children).toBe(`📎 Report.txt\n\n${instruction}`)
+        expect(find(heading, "span")?.props.children).toBe(label)
+        expect(find(Children.toArray(body.props.children)[0], "div")?.props.children).toBe(`📎 Report.txt\n\n${instruction}`)
       }
     }
   )

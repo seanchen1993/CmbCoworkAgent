@@ -1,6 +1,6 @@
 import { WorkReferenceChip } from "./BotWorkReference"
 import { useEffect, useRef, useState } from "react"
-import { ArrowUp, Check, ChevronDown, FileText, Loader2, Plus, Reply, Send, X } from "lucide-react"
+import { ArrowUp, Check, ChevronDown, FileText, Loader2, Plus, Reply, Send, UsersRound, X } from "lucide-react"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupComposerIntent, BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../../shared/file-attachment"
@@ -45,6 +45,7 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
     if (reference) input.current?.focus({ preventScroll: true })
   }, [reference])
   const mode = intent !== "group" && configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
+  const appGroup = intent === "app" && conversation.contextMode === "connect_current" ? conversation.title : undefined
   const retryIntent = draft.request?.revision === draft.revision ? draft.request?.imIntent : undefined
   const destination = retryIntent ?? (directOnce ? "group" : intent)
   const label = reference ? "询问进展，或补充要求…" : destination === "app" ? `给 ${botName} 发消息…` : `发到「${conversation.title}」`
@@ -132,10 +133,20 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
         }} />
       {mode && <DropdownMenu>
         <DropdownMenuTrigger asChild><button className="bot-im-audience" type="button" aria-label="发群方式"
-          title={publicationModeLabels[mode]} disabled={busy || !!retryIntent}>
+          title={appGroup ? `${publicationModeLabels[mode]} · ${appGroup}` : publicationModeLabels[mode]} disabled={busy || !!retryIntent}>
           {destination === "group" ? "仅本条发群" : destination === "sync" ? "同步到群" : "在 App 讨论"}<ChevronDown size={13}/>
         </button></DropdownMenuTrigger>
         <DropdownMenuContent align="end" side="top" className="bot-im-audience-menu">
+          {appGroup && <>
+            <div className="px-2.5 py-1.5 text-xs text-muted-foreground">
+              <div className="flex items-center gap-1.5 font-medium text-foreground">
+                <UsersRound size={14} aria-hidden="true" />
+                <span className="max-w-56 truncate" title={appGroup}>{appGroup}</span>
+              </div>
+              <p className="mt-1">Bot 回复群消息时可能参考这里的讨论。</p>
+            </div>
+            <DropdownMenuSeparator />
+          </>}
           {(Object.keys(modeHints) as BotGroupPublicationMode[]).map(value => <DropdownMenuItem key={value} onSelect={() => void changeMode(value)}>
             <span><strong>{publicationModeLabels[value]}</strong><small>{modeHints[value]}</small></span>
             {value === mode && !directOnce && <Check size={15} aria-label="已选"/>}

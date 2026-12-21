@@ -2009,6 +2009,23 @@ describe("Bot Runtime integration", () => {
         } else if (variant === "dispatch") {
           expect(reminder).toContain("bot_work_update")
           expect(reminder).toContain("提交验收用 in_review")
+          expect(checkFinalDelivery?.([])).toBeUndefined()
+          for (const [id, origin, label] of [
+            ["direct", { kind: "user" }, "用户直接补充"],
+            ["parent-note", { kind: "work", dispatch: "follow_up", sourceTaskId: "parent" }, "Bot 转达"]
+          ] as const) {
+            fixture.steer.mockImplementationOnce(async request => {
+              expect(request.message.displayContent).toBe(id)
+              expect(request.message.content).toContain(label)
+              expect(request.message.content).toContain("其余要求继续有效")
+              expect(request.message.beforeInject()).toBe(true)
+              return { queued: true }
+            })
+            expect(await lease.steer!({ ...run, id, requestId: id, origin, message: id }, () => true)).toBe(true)
+          }
+          expect(botTurnContext?.text).not.toContain("其余要求继续有效")
+          // The corrections reopen exactly one opportunity to refresh the delivery.
+          expect(checkFinalDelivery?.([])).toContain("bot_work_update")
         } else expect(reminder).toBeUndefined()
         expect(checkFinalDelivery?.([])).toBeUndefined()
       } finally {

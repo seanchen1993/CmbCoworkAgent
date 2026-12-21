@@ -512,7 +512,14 @@ describe("Bot browser ownership and control", () => {
     expect(receipt).toEqual({ pageId, file: expect.stringMatching(/^网页截图-[\da-f-]+\.png$/), mimeType: "image/png", size: png.length,
       deliveryInput: { files: [receipt.file] } })
     expect(readdirSync(directory)).toEqual([receipt.file])
+    const secondImage = Buffer.concat([png, Buffer.from("another capture")])
+    capture.mockResolvedValueOnce(secondImage)
+    const second = JSON.parse(await shot())
+    expect(second.file).toMatch(/^网页截图-\d{4}-\d{6}(?:-[\da-f]{8})?\.png$/)
+    expect(second.file).not.toBe(receipt.file)
+    expect(readdirSync(directory).sort()).toEqual([receipt.file, second.file].sort())
     expect(readFileSync(join(directory, receipt.file))).toEqual(png)
+    expect(readFileSync(join(directory, second.file))).toEqual(secondImage)
   })
 
   it("waits for a retiring host and preserves the last page during a human login", async () => {

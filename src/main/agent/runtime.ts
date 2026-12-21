@@ -6107,12 +6107,17 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         runtimeThreadId: threadId,
         resolve: (decision) => {
           resolveOnce(decision)
-          if (req.operation === "git_commit") {
-            for (const win of BrowserWindow.getAllWindows()) {
-              if (!win.isDestroyed() && !win.webContents.isDestroyed())
-                win.webContents.send(`approval:resolved:${approvalThreadId}`, {
-                  requestId: req.id, decision: decision.type === "approve" ? "approve" : "reject"
-                })
+          // The board and chat share a broker. Retire only this request in all windows.
+          const approved = decision.type === "approve" || decision.type === "approve_session" ||
+            decision.type === "approve_permanent"
+          for (const win of BrowserWindow.getAllWindows()) {
+            if (win.isDestroyed() || win.webContents.isDestroyed()) continue
+            try {
+              win.webContents.send(`approval:resolved:${approvalThreadId}`, {
+                requestId: req.id, decision: approved ? "approve" : "reject"
+              })
+            } catch (error) {
+              console.warn("[Orchestrator] Could not notify window of approval resolution", error)
             }
           }
         }

@@ -51,6 +51,9 @@ it("only the independent executor gets the board delivery contract without confl
   const chatPrompt = buildBotPrompt(bot, { ...task, workId: "w" }, "/tmp", [], undefined, undefined,
     { boardStatus: "in_progress", taskOriginKind: "chat" })
   expect(chatPrompt).toContain("delivery channel")
+  expect(chatPrompt).toContain("It does not attach files")
+  expect(chatPrompt).toContain("previously generated file")
+  expect(chatPrompt).toContain("belongs to the parent Bot")
   expect(chatPrompt).toContain("Q&A-only replies during in_review are NOT forwarded")
   expect(chatPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")
 

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { Message } from "@/types"
 import { BotWorkPreview, projectBotWorkPreviewActivity, projectBotWorkPreviewReply } from "@/components/bots/BotWorkPreview"
 import { restoreBotWorkPreviewPosition } from "@/components/bots/BotsWorkspace"
+import { TooltipProvider } from "@/components/ui/tooltip"
 import { ThreadProvider } from "@/lib/thread-context"
 import type { BotWorkItem } from "../../../../shared/bots/work"
 
@@ -42,7 +43,8 @@ const activeRequest = { id: "task", requestId: "current-request" }
 
 function renderPreview(
   reply: ReturnType<typeof projectBotWorkPreviewReply>, overrides: Partial<BotWorkItem> = {},
-  activeTask?: Parameters<typeof BotWorkPreview>[0]["activeTask"]
+  activeTask?: Parameters<typeof BotWorkPreview>[0]["activeTask"],
+  timeline?: Parameters<typeof BotWorkPreview>[0]["timeline"]
 ): string {
   const work: BotWorkItem = {
     spaceId: null, projectId: null,
@@ -54,11 +56,11 @@ function renderPreview(
   }
   state.previewHistory = { owner: JSON.stringify([work.botId, work.id, work.threadId, work.audienceKey, work.source?.grantVersion, work.conversation?.ref]), reply }
   return renderToStaticMarkup(createElement(ThreadProvider, {
-    children: createElement(BotWorkPreview, {
+    children: createElement(TooltipProvider, null, createElement(BotWorkPreview, {
       client: { markRead: vi.fn() }, foreground: true,
-      work, title: work.title, directoryError: null, activeTask,
-      onDismiss() {}, onOpen() {}, onOpenMain() {}, onRetry() {}
-    })
+      work, title: work.title, directoryError: null, activeTask, timeline,
+      onDismiss() {}, onOpen() {}, onOpenMain() {}, onReference() {}, onRetry() {}
+    }))
   }))
 }
 
@@ -69,7 +71,59 @@ describe("Bot task preview reply", () => {
     expect(html).not.toMatch(/role="dialog"|data-cmb-modal-dialog|bot-work-preview-overlay/)
     expect(html).not.toMatch(/返回任务列表|关闭任务预览/)
     expect(html).toMatch(/<h2[^>]*>Report<\/h2>/)
-    expect(html).toContain("打开聊天")
+    expect(html).toMatch(/<button[^>]*aria-label="引用任务"[^>]*><svg/)
+    expect(html).toMatch(/<button[^>]*aria-label="打开聊天"[^>]*><svg/)
+    expect(html).not.toMatch(/>(引用任务|打开聊天)<\/button>/)
+    expect(html).not.toContain("<footer")
+    const [header, body] = html.split('class="bot-work-preview-content"')
+    expect(header).toContain('aria-label="打开聊天"')
+    expect(header).toContain('aria-label="引用任务"')
+    expect(body).toContain("Progress")
+  })
+
+  it.each(["running", "queued"] as const)("starts on the timeline when a task is %s", executionState => {
+    const html = renderPreview(null, { executionState }, undefined, { startOpen: false, tasks: [], schedules: [] })
+    expect(html).toContain('aria-pressed="true">任务进展')
+    expect(html).toContain("创建任务")
+    expect(html).toContain(executionState === "running" ? "正在执行" : "排队中")
+    expect(html).not.toContain("进行中 · ")
+    expect(html).toContain("Review the data")
+    expect(html).not.toMatch(/暂无可预览|新回复会自动|还没有回复/)
+  })
+
+  it("opens an idle task on the last saved reply unless entered via activity", () => {
+    const reply = { text: "核对完毕", partial: false }
+    const timeline = { startOpen: false, tasks: [], schedules: [] }
+    const html = renderPreview(reply, {}, undefined, timeline)
+    expect(html).toContain('aria-pressed="true">最近回复')
+    expect(html).toContain(reply.text)
+    const activity = renderPreview(reply, {}, undefined, { ...timeline, startOpen: true })
+    expect(activity).toContain('aria-pressed="true">任务进展')
+    expect(activity).not.toContain(reply.text)
+  })
+
+  it("distinguishes a pending first reply from an empty history or a published update", () => {
+    expect(renderPreview(null, { executionState: "running" })).toContain("新回复会自动显示在这里")
+    expect(renderPreview(null, { executionState: "queued" })).toContain("新回复会自动显示在这里")
+    expect(renderPreview(null)).toContain("还没有回复")
+    const summary = renderPreview(null, { resultConclusion: { kind: "ready", summary: "本周清单已核对。" } })
+    expect(summary).toContain("本周清单已核对。")
+    expect(summary).not.toContain("还没有回复")
+    const previous = renderPreview({ text: "上次核对结果", partial: false }, { executionState: "running" })
+    expect(previous).toContain("上次核对结果")
+    expect(previous).not.toContain("新回复会自动显示")
+  })
+
+  it("identifies the approval action instead of offering a generic chat button", () => {
+    const html = renderPreview(null, { execution: {
+      observedAt: 1, businessState: "active", phase: "waiting_approval", label: "等待审批",
+      runActive: true, waitingFor: [{ kind: "approval" }], pendingPeers: 0, lastExecution: null,
+      background: { commands: false, workflow: false, workers: false, pendingResults: false }
+    } })
+    expect(html).toMatch(/<button[^>]*aria-label="前往审批"[^>]*><svg/)
+    expect(html).not.toContain('aria-label="打开聊天"')
+    expect(html).toContain("有操作等你审批")
+    expect(html).not.toMatch(/还没有回复|新回复会自动/)
   })
 
   it("shows the latest user-visible assistant reply and keeps its Markdown", () => {
@@ -126,7 +180,7 @@ describe("Bot task preview reply", () => {
     const reply = projectBotWorkPreviewReply(transcript)
     expect(reply).toEqual({ text: progress, partial: false, progress: "recent" })
     const html = renderPreview(reply, { executionState: "waiting_user" }, {
-      ...activeRequest, threadId: "thread", state: "waiting_user", updatedAt: 100
+      ...activeRequest, threadId: "thread", state: "waiting_user", createdAt: 0, updatedAt: 100
     })
     expect(html).toContain('aria-label="最近进展"')
     expect(html).toContain(progress)
@@ -191,7 +245,7 @@ describe("Bot task preview reply", () => {
     const html = renderPreview(reply)
     expect(html).toContain("已交付附件，打开聊天查看")
     expect(html).not.toContain("The first report found no problems.")
-    expect(html).toMatch(/<button type="button">.*打开聊天<\/button>/)
+    expect(html).toMatch(/<button[^>]*aria-label="打开聊天"/)
   })
 
   it("keeps a newer text reply after a confirmed attachment", () => {
@@ -248,7 +302,7 @@ describe("Bot task preview reply", () => {
     expect(html).toContain('<span title="文件路径暂不可预览">报告</span>')
     expect(html).not.toContain('href="report.md"')
     expect(html).toContain('<a href="https://example.com/source">引用</a>')
-    expect(html).toMatch(/<button type="button">.*打开聊天<\/button>/)
+    expect(html).toMatch(/<button[^>]*aria-label="打开聊天"/)
   })
 })
 
@@ -344,6 +398,41 @@ describe("Bot task preview live activity", () => {
 })
 
 describe("Bot task preview navigation", () => {
+  it("quotes updates without a source and only follows links available in the parent conversation", () => {
+    const work = {
+      resultPublicationId: "published",
+      resultConclusion: { kind: "reported", summary: "已整理材料" },
+      recentProgress: { status: "ready_for_review", checkedAt: 2, summary: "待审核的材料" }
+    } as const
+    const timeline = { startOpen: true, tasks: [], schedules: [] }
+    const html = renderPreview(null, work, undefined, { ...timeline, onSource: vi.fn() })
+    expect(html).toContain('aria-label="已回传主对话，回到原消息并引用任务"')
+    expect(html).toContain('aria-label="待验收，引用任务"')
+    expect(html).toContain('aria-label="创建任务，引用任务"')
+    expect(renderPreview(null, work, undefined, timeline)).toContain('aria-label="已回传主对话，引用任务"')
+  })
+
+  it("does not expose a quote shortcut on a cancelled task, even for a linked event", () => {
+    const html = renderPreview(null, {
+      boardStatus: "cancelled", resultPublicationId: "published",
+      resultConclusion: { kind: "reported", summary: "已整理材料" }
+    }, undefined, { startOpen: true, tasks: [], schedules: [], onSource: vi.fn() })
+    expect(html).toContain('aria-label="已回传主对话，回到原消息"')
+    expect(html).not.toContain("引用任务")
+    expect(html).toContain("<span>创建任务</span>")
+  })
+
+  it("shows a repeated opening line once, keeping the original request and parent navigation", () => {
+    const summary = "三份报表已核对。"
+    const html = renderPreview({ text: summary + "\n\n第二笔订单待确认。", partial: false }, {
+      resultConclusion: { kind: "ready", summary }
+    })
+    expect(html.split(summary)).toHaveLength(2)
+    expect(html).toContain("前往主对话")
+    expect(html).toContain('<details class="bot-work-preview-goal">')
+    expect(html.indexOf("第二笔订单待确认。")).toBeLessThan(html.indexOf("Review the data"))
+  })
+
   it.each(["ready", "blocked"] as const)("shows the published %s conclusion in the task preview", kind => {
     const summary = kind === "ready" ? "源码和测试已核对。" : "缺少要求中的兼容性检查。"
     const html = renderPreview({ text: "Original work claims success", partial: false }, {
@@ -356,13 +445,25 @@ describe("Bot task preview navigation", () => {
     expect(html).not.toContain("服务运行中")
   })
 
+  it("keeps parent acknowledgements on the timeline without pushing down the saved reply", () => {
+    const work = {
+      resultPublicationId: "published",
+      resultConclusion: { kind: "reported" as const, summary: "收到。" }
+    }
+    const answer = { text: "两笔订单待发货。", partial: false }
+    const html = renderPreview(answer, work)
+    expect(html).toContain(answer.text)
+    expect(html).not.toContain("收到。")
+    expect(renderPreview(answer, work, undefined, { startOpen: true, tasks: [], schedules: [] })).toContain("收到。")
+  })
+
   it("shows the published decision alongside both conversation entry points", () => {
     const html = renderPreview({ text: "Original work reply", partial: false }, {
       resultNeedsUser: "请确认要采用哪个发布口径。"
     })
     expect(html).toContain("进行中 · 待你处理")
-    expect(html).toContain("请确认要采用哪个发布口径。")
-    expect(html).toContain("前往主对话")
+    expect(html.split("请确认要采用哪个发布口径。")).toHaveLength(2)
+    expect(html.split("前往主对话")).toHaveLength(2)
     expect(html).toContain("打开聊天")
     expect(html).toContain("Original work reply")
   })
@@ -411,7 +512,10 @@ describe("Bot task preview navigation", () => {
         state: linkState
       } : undefined
     })
-    expect(html).toMatch(new RegExp(`<button type="button"${canOpen ? "" : ' disabled=""'}>.*${label}</button>`))
+    const action = html.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`))?.[0]
+    expect(action).toBeDefined()
+    expect(action?.includes('disabled=""')).toBe(!canOpen)
+    expect(html.includes('aria-label="引用任务"')).toBe(canOpen && linkState !== "detached")
     expect(html.includes("清理尚未完成，可在主对话继续删除此任务。")).toBe(deletionPending)
     expect(html).not.toContain("正在读取任务")
     expect(html.includes("Earlier reply")).toBe(linkState === "bound" && !deletionPending)

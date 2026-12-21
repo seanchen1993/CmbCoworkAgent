@@ -48,7 +48,7 @@ export function ProjectTaskBoard({
     if (onPreferencesChange) onPreferencesChange(patch)
     else setLocalPreferences(current => ({ ...current, ...patch }))
   }
-  const { value: bots } = useBoardBots(client)
+  const { value: bots, error: botsError, refresh: refreshBots } = useBoardBots(client)
   const botById = useMemo(() => new Map(bots?.map(bot => [bot.id, bot] as const)), [bots])
   const config = useProjectBotConfig(client, deletedProject ? undefined : projectId)
   const [settledSearch, setSettledSearch] = useState(search)
@@ -283,7 +283,9 @@ export function ProjectTaskBoard({
         })}
       </div>
       <Suspense fallback={null}>
-        {creating && creation === "ready" && <TaskCreateDialog projectId={projectId} bots={bots ?? []} onClose={() => setCreating(false)}
+        {creating && creation === "ready" && <TaskCreateDialog key={projectId} client={client} projectId={projectId}
+          projectBot={projectId && config.value ? botById.get(config.value.defaultBotId) : undefined}
+          bots={bots} botsError={botsError} refreshBots={refreshBots} onClose={() => setCreating(false)}
           onCreate={async input => {
             await board.createDraft(input)
             query.refresh()

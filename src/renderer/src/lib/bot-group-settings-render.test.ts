@@ -20,6 +20,7 @@ vi.mock("../components/bots/BotAvatar", () => ({ BotAvatar: () => null }))
 import { BotGroupEditor } from "../components/bots/BotGroupEditor"
 import { BotImGroupConnection } from "../components/bots/BotImGroupConnection"
 import { ImGroupComposer } from "../components/bots/ImGroupComposer"
+import { BotContextBanner } from "../components/bots/BotContextBanner"
 import { configurablePublicationMode } from "./bot-group-publication"
 
 afterEach(() => vi.unstubAllGlobals())
@@ -69,6 +70,17 @@ const room: BotImConversation = {
   activity: { kind: "im", id: "payments", version: 1, updatedAt: 1, unread: false, preview: "" }
 }
 const bot = { id: "xiaor", name: "小 R" } as BotDefinition
+
+it("keeps the discussion header clear while retaining sync and legacy sharing notices", () => {
+  const banner = (mode: "connect_current" | "reuse_bot_thread", sync = false) =>
+    renderToStaticMarkup(createElement(BotContextBanner, {
+      bot: { ...bot, threadContext: { threadId: "main", revision: 1, groupLabel: room.title, mode } }, sync
+    }))
+  expect(banner("connect_current")).toBe("")
+  expect(banner("connect_current", true)).toContain("当前交流同步到「支付群」")
+  expect(banner("reuse_bot_thread")).toContain("主对话与「支付群」共享")
+})
+
 const connection = (group: BotImConversation) => renderToStaticMarkup(createElement(BotImGroupConnection, {
   bot, group, status: { connected: true, available: true }, binding: null, busy: false,
   refreshing: false, waitingReceipt: false, onRefresh: vi.fn(), onDisconnect: vi.fn(),
@@ -123,6 +135,7 @@ it.each([
   }))
   expect(html).toContain(`placeholder="${label}"`)
   expect(html.includes('aria-label="发群方式"')).toBe(intent !== "group")
+  if (intent === "app") expect(html).toContain('title="关键更新 · 支付群"')
   expect(html).toContain('aria-label="添加文件"')
   expect(html).not.toContain("<select")
 })

@@ -2,6 +2,13 @@ import { BotError, type BotTask } from "../../shared/bots/contracts"
 import type { BotWorkSummary } from "../../shared/bots/work"
 import { isBoardCommentTurn } from "./work-result-settlement"
 
+/** A task detail edit overtook the parent turn while the latter was planning a dispatch. */
+export class WorkInputChanged extends BotError {
+  constructor() {
+    super("CONFLICT", "用户已在任务中补充要求，请先核对最新消息。")
+  }
+}
+
 export function isWorkQuestion(task: BotTask): boolean {
   return task.origin.kind === "user" && (task.origin.questionOnly === true || task.origin.keepBlocked === true)
 }

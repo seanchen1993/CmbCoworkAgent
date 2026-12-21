@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { ChevronRight, Loader2, MessageCircle, Reply, Wrench } from "lucide-react"
+import { ChevronRight, ClipboardCheck, Loader2, MessageCircle, MessageCircleMore, MessagesSquare, Reply } from "lucide-react"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { BotWorkTimeline, type ActivityContext } from "./BotWorkTimeline"
 import { canReferenceWork, type ReferenceWork } from "./BotWorkReference"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
@@ -10,7 +11,7 @@ import { matchesBotThreadDraftRef } from "@/lib/bot-conversation-draft"
 import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import { mergeBotMessageOrigins, quietBotTurnMessageIds } from "@/lib/bot-routine-visibility"
 import { matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
-import { resolveBotWorkStatus } from "@/lib/bot/work-status"
+import { BOARD_LABELS, boardRuntimeLabel, resolveBotWorkStatus } from "@/lib/bot/work-status"
 import { isVisibleCheckpointTranscriptMessage } from "@/lib/goal-transcript"
 import { liveStreamMessageRole, type LiveStreamMessage } from "@/lib/live-stream-messages"
 import { isThreadDeletionPending } from "@/lib/store"
@@ -29,7 +30,8 @@ import { projectVisibleChatSearchContent } from "../../../../shared/chat-search-
 import { projectCoordinatorTranscriptNoise } from "../../../../shared/internal-notification-turn"
 import { getMessageProviderOccurrenceIdentity } from "../../../../shared/message-role-collision"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
-import { BotWorkStatusIcon, botWorkStatus, botWorkStatusTone } from "./BotWorkPanel"
+import { projectMarkdownVisibleText } from "../../../../shared/markdown-visible-text"
+import { BotWorkStatus } from "./BotWorkStatus"
 
 const PAGE_LIMIT = 16
 const PAGE_BYTES = 96 * 1024
@@ -43,7 +45,7 @@ function subscribePreviewWidth(onChange: () => void): () => void {
   query.addEventListener("change", onChange)
   return () => query.removeEventListener("change", onChange)
 }
-function isNarrowPreview(): boolean {
+export function isBotDetailsOverlay(): boolean {
   return window.matchMedia(NARROW_PREVIEW_QUERY).matches
 }
 
@@ -53,7 +55,7 @@ export function isWorkDeletionPending(work: BotWorkItem | null): boolean {
   return work?.deletionPending === true
 }
 
-type PreviewReply = ({ text: string; partial: boolean; progress?: "current" | "recent" } | { delivered: true }) & { orderUnconfirmed?: true }
+type PreviewReply = ({ text: string; partial: boolean; progress?: "recent" } | { delivered: true }) & { orderUnconfirmed?: true }
 type PreviewTaskIdentity = Pick<BotTask, "id" | "requestId">
 type ActivityMessage = LiveStreamMessage & { role?: Message["role"]; created_at?: Date; subagent_tool_call_id?: string }
 
@@ -129,8 +131,7 @@ export function projectBotWorkPreviewReply(
 
 type PreviewActivity = { text: string; partial: boolean; tool: string | null }
 const NO_ACTIVITY: PreviewActivity = { text: "", partial: false, tool: null }
-const NO_LIVE_ACTIVITY = { ...NO_ACTIVITY, streaming: false }
-const noActivity = () => NO_LIVE_ACTIVITY
+const noActivity = () => NO_ACTIVITY
 const fileTools = new Set(["read_file", "write_file", "edit_file", "grep", "glob"])
 
 function previewToolLabel(call: ToolCall): string {
@@ -212,50 +213,50 @@ export function projectBotWorkPreviewActivity(
   return tool ? { ...NO_ACTIVITY, tool } : NO_ACTIVITY
 }
 
-type ActivePreviewTask = PreviewTaskIdentity & Pick<BotTask, "threadId" | "state" | "updatedAt">
+type ActivePreviewTask = PreviewTaskIdentity & Pick<BotTask, "threadId" | "state" | "createdAt" | "updatedAt">
 
-function useBotWorkPreviewActivity(threadId: string | null, task: ActivePreviewTask | undefined) {
+// useSyncExternalStore requires the same snapshot object while the visible
+// activity is unchanged, even if another tool produced a new event.
+function activitySnapshot(read: () => PreviewActivity) {
+  let previous = NO_ACTIVITY
+  return () => {
+    const next = read()
+    if (next.text !== previous.text || next.partial !== previous.partial || next.tool !== previous.tool)
+      previous = next
+    return previous
+  }
+}
+
+// A live tail can be replaced by tools and retries. Only subscribe inside
+// the current timeline row so it cannot replace a saved reply.
+function CurrentActivity({ task }: { task: ActivePreviewTask }) {
   const context = useThreadContext()
-  const turn = useRef<{ taskId: string; start: number } | null>(null)
-  if (!task) turn.current = null
-  // updatedAt on admission is later than the previous task's output even
-  // when this request was queued before the previous turn finished.
-  else if (turn.current?.taskId !== task.id) turn.current = { taskId: task.id, start: task.updatedAt }
-  const taskId = turn.current?.taskId
-  const turnStart = turn.current?.start
-  const requestId = task?.requestId
-  const waiting = task?.state === "waiting_user"
+  const { threadId, id: taskId, requestId } = task
+  // This row is keyed by task. Later updates must not move the turn boundary.
+  const [turnStart] = useState(task.updatedAt)
   const subscribe = useCallback((listener: () => void) => {
-    if (!threadId) return () => {}
     const state = context.subscribeToThreadState(threadId, listener)
     const stream = context.subscribeToStream(threadId, listener)
     context.initializeThread(threadId)
     return () => { state(); stream() }
   }, [context, threadId])
-  const snapshot = useMemo(() => {
-    let previous = NO_LIVE_ACTIVITY
-    return () => {
-      if (!threadId || !taskId || !requestId || turnStart === undefined || isThreadDeletionPending(threadId)) return NO_LIVE_ACTIVITY
-      const state = context.getThreadState(threadId)
-      const stream = context.getStreamData(threadId)
-      if (!state.scheduledTaskLoading && !stream.isLoading) {
-        // Runtime completion can precede the Host's durable reply update.
-        if (previous.streaming) previous = { ...previous, tool: null, streaming: false }
-        return previous
-      }
-      const next = projectBotWorkPreviewActivity(
-        state.scheduledTaskLoading ? state.messages : stream.liveMessages,
-        Math.max(turnStart, state.activeTurnStartTime ?? 0),
-        state.toolCallStates,
-        !waiting && !state.pendingApproval && !state.pendingUserInput && !state.pendingApprovals.length,
-        { id: taskId, requestId }
-      )
-      if (!previous.streaming || next.text !== previous.text || next.partial !== previous.partial || next.tool !== previous.tool)
-        previous = { ...next, streaming: true }
-      return previous
-    }
-  }, [context, threadId, taskId, requestId, turnStart, waiting])
-  return useSyncExternalStore(subscribe, snapshot, noActivity)
+  const snapshot = useMemo(() => activitySnapshot(() => {
+    if (!requestId || isThreadDeletionPending(threadId)) return NO_ACTIVITY
+    const state = context.getThreadState(threadId)
+    const stream = context.getStreamData(threadId)
+    if (!state.scheduledTaskLoading && !stream.isLoading) return NO_ACTIVITY
+    return projectBotWorkPreviewActivity(
+      state.scheduledTaskLoading ? state.messages : stream.liveMessages,
+      Math.max(turnStart, state.activeTurnStartTime ?? 0),
+      state.toolCallStates,
+      !state.pendingApproval && !state.pendingUserInput && !state.pendingApprovals.length,
+      { id: taskId, requestId }
+    )
+  }), [context, threadId, taskId, requestId, turnStart])
+  const activity = useSyncExternalStore(subscribe, snapshot, noActivity)
+  const text = activity.text && projectMarkdownVisibleText(activity.text).text.trim()
+  if (text) return <span title={text.length > 120 ? text.slice(0, 120) + "…" : text}>{text}</span>
+  return activity.tool && <span className="bot-event-tool" key={activity.tool} title={activity.tool}>{activity.tool}</span>
 }
 
 function matchesPreviewThread(thread: Thread | null, work: BotWorkItem): boolean {
@@ -315,11 +316,13 @@ export function BotWorkPreview({
   onOpenMain?(): void
   onRetry(): void
 }) {
-  const [progress, setProgress] = useState(!!timeline?.startOpen)
+  const [selectedTab, setSelectedTab] = useState<"progress" | "reply" | undefined>(
+    timeline?.startOpen ? "progress" : undefined
+  )
   const floatingPreview = useRef<HTMLElement>(null)
-  const narrow = useSyncExternalStore(subscribePreviewWidth, isNarrowPreview, () => false)
+  const narrow = useSyncExternalStore(subscribePreviewWidth, isBotDetailsOverlay, () => false)
   const currentWork = useRef(work)
-  currentWork.current = work
+  useLayoutEffect(() => { currentWork.current = work }, [work])
   const [history, setHistory] = useState<History | null>(null)
   const [verifiedOwner, setVerifiedOwner] = useState<string | null>(null)
   const [retry, setRetry] = useState(0)
@@ -327,7 +330,20 @@ export function BotWorkPreview({
   const deletionPending = isWorkDeletionPending(work)
   const hasTimeline = timeline && work && !deletionPending && !work.deletionCommitted && !work.spaceId &&
     (!work.conversation || work.conversation.state === "bound")
-  const showingProgress = !!hasTimeline && progress
+  const status = work ? resolveBotWorkStatus(work) : undefined
+  const approving = !!work?.pendingApprovalRequestId || work?.execution?.phase === "waiting_approval" ||
+    work?.execution?.waitingFor.some(wait => wait.kind === "approval")
+  const working = status?.icon === "running" || status?.icon === "queued"
+  // Details may arrive after the dialog mounts. Choose once, even if the run
+  // finishes while someone is reading the timeline.
+  const awaitingAcceptance = work?.boardStatus === "in_review" && !!work.resultPublicationId
+  const tab = selectedTab ?? (working || approving || awaitingAcceptance ? "progress" : "reply")
+  if (hasTimeline && !selectedTab) setSelectedTab(tab)
+  const showingProgress = !!hasTimeline && tab === "progress"
+  const scrollBody = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (scrollBody.current) scrollBody.current.scrollTop = 0
+  }, [showingProgress, work?.id])
   const canRead = Boolean(work?.threadInitialized && isLocalBotWork(work) &&
     !deletionPending && !work.deletionCommitted && (!link || link.state === "bound"))
   const owner = canRead && work
@@ -344,10 +360,9 @@ export function BotWorkPreview({
   useBotReadState(client, work?.activity, foreground && previewReady)
   const task = activeTask && activeTask.threadId === work?.threadId &&
     (activeTask.state === "running" || activeTask.state === "waiting_user") ? activeTask : undefined
-  const liveThreadId = owner && verifiedOwner === owner && task ? task.threadId : null
-  const activity = useBotWorkPreviewActivity(liveThreadId, task)
-  const liveReply = activity.text ? { text: activity.text, partial: activity.partial, progress: "current" as const } : null
-  const reply: PreviewReply | null | undefined = liveReply ?? visibleHistory?.reply
+  const runningRequest = task?.state === "running" ? task.requestId : undefined
+  const requestCreatedAt = task?.createdAt
+  const reply = visibleHistory?.reply
   const rawGoal = work?.goal ?? ""
   const goalKey = JSON.stringify([work?.botId, work?.id, rawGoal])
   const [goalOrigin, setGoalOrigin] = useState<{ key: string; origin?: BotMessageOrigin["origin"]; error?: true } | null>(null)
@@ -418,9 +433,22 @@ export function BotWorkPreview({
       // Progress uses scoped host events. Fetch transcript pages only on the reply tab.
       if (showingProgress) return
       const options = { limit: PAGE_LIMIT, byteBudget: PAGE_BYTES }
-      const page = await window.api.threads.getMessagesPage(work.threadId, options)
+      // Partial responses are checkpointed during streaming. Read backwards
+      // from the active input, even if many pages of tool calls followed it.
+      const page = await window.api.threads.getMessagesPage(work.threadId, {
+        ...options, targetMessageId: runningRequest
+      }).catch(error => {
+        if (disposed || !runningRequest || requestCreatedAt == null ||
+            !String(error).includes("target-window message was not found")) throw error
+        // The input may not have landed yet, or a legacy thread may lack its ID.
+        return window.api.threads.getMessagesPage(work.threadId, options)
+      })
       if (disposed) return
-      let messages = page.messages
+      const cutoff = runningRequest && !page.messages.some(row => row.role === "user" && row.id === runningRequest)
+        ? requestCreatedAt : undefined
+      const stableRows = (rows: Message[]) => cutoff == null ? rows :
+        rows.filter(row => new Date(row.created_at).getTime() < cutoff)
+      let messages = stableRows(page.messages)
       let truncated = page.truncatedMessageIds
       let hasOlderRows = page.hasMore
       // Tool traffic, a provider alias, or a quiet turn's source may be one page back.
@@ -434,7 +462,7 @@ export function BotWorkPreview({
           beforeMessageId: page.beforeMessageId
         })
         if (disposed) return
-        messages = [...previous.messages, ...page.messages]
+        messages = [...stableRows(previous.messages), ...messages]
         truncated = [...(previous.truncatedMessageIds ?? []), ...(page.truncatedMessageIds ?? [])]
         hasOlderRows = previous.hasMore
       }
@@ -452,79 +480,102 @@ export function BotWorkPreview({
       setHistory({ owner, error: true })
     })
     return () => { disposed = true }
-  }, [owner, work?.updatedAt, work?.activity?.version, work?.executionState, task?.id, retry, showingProgress])
+  }, [owner, work?.updatedAt, work?.activity?.version, work?.executionState, task?.id, runningRequest, requestCreatedAt, retry, showingProgress])
 
   const workTitle = work?.title ?? title
-  const conclusion = work ? resolveBotWorkStatus(work).summary : undefined
+  // Keep the header stable across tabs. The timeline has its own runtime row.
+  const runtime = showingProgress && working ? boardRuntimeLabel(work) : undefined
+  const headerStatus = hasTimeline && working
+    ? { ...status, label: BOARD_LABELS[work.boardStatus ?? "in_progress"] }
+    : status
+  const reference = work && onReference && canReferenceWork(work) ? onReference : undefined
+  const conclusion = status?.summary
+  const decision = work?.resultNeedsUser
+  const firstLine = reply && "text" in reply && !reply.partial && !reply.progress && !reply.orderUnconfirmed
+    ? reply.text.trimStart().split("\n", 1)[0].trimEnd() : undefined
+  // A routine acknowledgement in the parent chat belongs on the timeline.
+  // Keep decisions and explicit delivery / blocking assessments beside the reply.
+  const assessment = work?.resultConclusion?.kind
+  const reading = !work || (canRead && !visibleHistory)
+  const showSummary = !reading && !approving && work?.state !== "completed" && conclusion && conclusion !== decision && conclusion !== firstLine &&
+    (!reply || assessment === "ready" || assessment === "blocked" || status?.tone === "attention" || status?.tone === "error")
+  const { icon: OpenIcon, label: openLabel } = link?.state === "detached"
+    ? { icon: MessagesSquare, label: "打开原会话" }
+    : approving
+      ? { icon: ClipboardCheck, label: "前往审批" }
+      : { icon: MessageCircle, label: "打开聊天" }
   const content = <>
       <header className="bot-work-preview-header">
-        <DialogPrimitive.Title asChild><h2 title={workTitle}>{workTitle}</h2></DialogPrimitive.Title>
-      </header>
-      <div className="bot-work-preview-content">
-        {work && (
-          <div className="bot-preview-meta">
-            <span className="bot-work-status" data-tone={botWorkStatusTone(work)}>
-              <BotWorkStatusIcon work={work} />
-              {botWorkStatus(work)}
-              {work.readyServiceState && <small> · 服务运行中</small>}
-            </span>
-            {shareResult}
+        <div className="bot-preview-toolbar">
+          {headerStatus && <BotWorkStatus status={headerStatus} service={!!work?.readyServiceState} />}
+          <div className="bot-preview-actions" role="group" aria-label="任务操作">
+            {work && reference && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button type="button" className="bot-icon-button bot-preview-quote" aria-label="引用任务" onClick={() => reference(work)}>
+                    <Reply size={17} aria-hidden="true" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent className="bot-control-tooltip" side="bottom" sideOffset={6}>引用到主对话</TooltipContent>
+              </Tooltip>
+            )}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button type="button" className="bot-icon-button bot-preview-open" aria-label={openLabel}
+                  disabled={!work || work.deletionCommitted || deletionPending} onClick={onOpen}>
+                  <OpenIcon size={17} aria-hidden="true" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent className="bot-control-tooltip" side="bottom" sideOffset={6}>{openLabel}</TooltipContent>
+            </Tooltip>
           </div>
-        )}
-        {pendingQuestion}
+        </div>
+        <DialogPrimitive.Title asChild><h2 title={workTitle}>{workTitle}</h2></DialogPrimitive.Title>
         {hasTimeline && (
           <div className="bot-preview-switch" role="group" aria-label="任务预览内容">
-            <button type="button" aria-pressed={progress} onClick={() => setProgress(true)}>任务进展</button>
-            <button type="button" aria-pressed={!progress} onClick={() => setProgress(false)}>最近回复</button>
+            <button type="button" aria-pressed={showingProgress} onClick={() => setSelectedTab("progress")}>任务进展</button>
+            <button type="button" aria-pressed={!showingProgress} onClick={() => setSelectedTab("reply")}>最近回复</button>
           </div>
         )}
-        {hasTimeline && progress ? (
-          <BotWorkTimeline client={client} work={work}
+      </header>
+      <div className="bot-work-preview-content" ref={scrollBody}>
+        {work && shareResult}
+        {pendingQuestion}
+        {approving && !showingProgress && !deletionPending && link?.state !== "detached" && (
+          <button type="button" className="bot-preview-approval" onClick={onOpen}>
+            <ClipboardCheck size={16} aria-hidden="true" />
+            <span>有操作等你审批</span>
+            <ChevronRight size={15} aria-hidden="true" />
+          </button>
+        )}
+        {showingProgress ? (
+          <BotWorkTimeline client={client} work={work} onReference={reference} runtime={runtime}
+            currentActivity={owner && verifiedOwner === owner && task?.state === "running" && status?.icon === "running"
+              ? <CurrentActivity key={task.id} task={task} /> : null}
             goal={needsGoalOrigin && (goalOrigin?.key !== goalKey || goalOrigin.error) ? "" : goal} context={timeline} />
         ) : <>
-          {work?.resultNeedsUser && onOpenMain && (
+          {decision && (
             <p className="bot-work-preview-note">
-              <span className="min-w-0 break-words">{work.resultNeedsUser}</span>
-              <button type="button" className="shrink-0" onClick={onOpenMain}>前往主对话</button>
-            </p>
-          )}
-          {conclusion && (
-            <p className="bot-work-preview-note">
-              <span className="min-w-0 line-clamp-3 break-words" title={conclusion}>{conclusion}</span>
+              <span className="min-w-0 break-words">{decision}</span>
               {onOpenMain && <button type="button" className="shrink-0" onClick={onOpenMain}>前往主对话</button>}
             </p>
           )}
-          {needsGoalOrigin && (goalOrigin?.key !== goalKey || goalOrigin.error) ? (
+          {showSummary && (
             <p className="bot-work-preview-note">
-              {goalOrigin?.key === goalKey && goalOrigin.error ? <button onClick={() => setRetry(value => value + 1)}>重试读取任务要求</button> : "正在读取任务要求…"}
-            </p>
-          ) : goal && (
-            <details className="bot-work-preview-goal">
-              <summary>
-                <span>任务要求</span>
-                <ChevronRight size={13} aria-hidden="true" />
-                <span className="bot-work-preview-goal-peek" aria-hidden="true">{goal}</span>
-              </summary>
-              <p>{goal}</p>
-            </details>
-          )}
-          {activity.tool && (
-            <p className="bot-work-preview-tool" role="status">
-              <Wrench size={15} aria-hidden="true" />
-              <span title={activity.tool}>{activity.tool}</span>
+              <span className="min-w-0 line-clamp-3 break-words" title={conclusion}>{conclusion}</span>
             </p>
           )}
           {!work && directoryError ? (
             <p className="bot-work-preview-note" role="alert">
               {directoryError} <button type="button" onClick={onRetry}>重试</button>
             </p>
-          ) : !work || (canRead && !visibleHistory && !liveReply && !activity.tool) ? (
-            <p className="bot-work-preview-note" role="status">
+          ) : reading ? (
+            <p className="bot-work-preview-note bot-preview-loading" role="status">
               <Loader2 size={14} className="animate-spin" aria-hidden="true" /> 正在读取任务…
             </p>
           ) : deletionPending ? (
             <p className="bot-work-preview-note">{BOT_WORK_DELETION_PENDING_MESSAGE}</p>
-          ) : visibleHistory?.error && !liveReply && !activity.tool ? (
+          ) : visibleHistory?.error ? (
             <p className="bot-work-preview-note" role="alert">
               暂时无法读取回复。{" "}
               <button type="button" onClick={() => {
@@ -537,10 +588,10 @@ export function BotWorkPreview({
           ) : reply ? (
             <article className="bot-work-preview-reply" aria-label={
               reply.orderUnconfirmed ? "回复片段" :
-                reply.progress === "current" ? "当前进展" : reply.progress === "recent" ? "最近进展" : "最近回复"
+                reply.progress === "recent" ? "最近进展" : "最近回复"
             }>
               <ChatPresentationContext.Provider value="bot">
-                <StreamingMarkdown isStreaming={Boolean(liveReply && activity.streaming)} botTranscript>{reply.text}</StreamingMarkdown>
+                <StreamingMarkdown isStreaming={false} botTranscript>{reply.text}</StreamingMarkdown>
               </ChatPresentationContext.Provider>
               {reply.orderUnconfirmed ? (
                 <p className="bot-work-preview-note">回复片段。打开聊天查看最近回复。</p>
@@ -548,27 +599,27 @@ export function BotWorkPreview({
                 <p className="bot-work-preview-note">打开聊天查看完整回复。</p>
               )}
             </article>
-          ) : link?.state !== "detached" && !activity.tool && (
-            <p className="bot-work-preview-note">暂无可预览的回复。</p>
+          ) : link?.state !== "detached" && !decision && !showSummary && !approving && (
+            <div className="bot-preview-empty" role="status">
+              <MessageCircleMore size={22} strokeWidth={1.6} aria-hidden="true" />
+              {status?.icon === "waiting" ? "等待你回复" : working ? "新回复会自动显示在这里" : "还没有回复"}
+            </div>
           )}
+          {!reading && <div className="bot-preview-context">
+            {needsGoalOrigin && (goalOrigin?.key !== goalKey || goalOrigin.error) ? (
+              <p className="bot-work-preview-note">
+                {goalOrigin?.key === goalKey && goalOrigin.error ? <button onClick={() => setRetry(value => value + 1)}>重试读取任务要求</button> : "正在读取任务要求…"}
+              </p>
+            ) : goal && (
+              <details className="bot-work-preview-goal">
+                <summary>任务要求<ChevronRight size={13} aria-hidden="true" /></summary>
+                <p>{goal}</p>
+              </details>
+            )}
+            {conclusion && !decision && onOpenMain && <button type="button" onClick={onOpenMain}>前往主对话</button>}
+          </div>}
         </>}
       </div>
-      <footer className="bot-work-preview-footer">
-        {work && onReference && canReferenceWork(work) && (
-          <button type="button" className="bot-preview-quote" onClick={() => onReference(work)}>
-            <Reply size={16} aria-hidden="true" /> 引用任务
-          </button>
-        )}
-        <button
-          type="button"
-          disabled={!work || work.deletionCommitted || deletionPending}
-          onClick={onOpen}
-        >
-          <MessageCircle size={18} aria-hidden="true" />
-          {link?.state === "detached" ? "打开原会话" :
-            work?.execution?.phase === "waiting_approval" ? "前往审批" : "打开聊天"}
-        </button>
-      </footer>
   </>
   return (
     <DialogPrimitive.Root open modal={narrow} onOpenChange={open => { if (!open) onDismiss(false) }}>

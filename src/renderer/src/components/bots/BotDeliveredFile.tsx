@@ -1,6 +1,8 @@
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import { Download, FileText, Loader2, RotateCcw } from "lucide-react"
+import { Download, FileImage, FileSpreadsheet, FileText, Loader2, RotateCcw } from "lucide-react"
+import { botFileLabel } from "../../../../shared/bots/file-delivery"
+import { getFileType } from "@/lib/file-types"
 import { toast } from "sonner"
 import { beginOpenResourcePreviewIntent, emitOpenResourcePreview } from "@/lib/resource-preview-events"
 import type { BotFileDeliveryStatus } from "../../../../shared/bots/mock-channel"
@@ -36,6 +38,8 @@ export function BotDeliveredFile({
   source?: BotDeliveredFileSource
 }) {
   const name = filePath.split(/[\\/]/).pop() || filePath
+  const Icon = getFileType(name).type === "image" ? FileImage :
+    /\.(xlsx?|csv|tsv)$/i.test(name) ? FileSpreadsheet : FileText
   const openedPath = attachmentPath ?? filePath
   const [saving, setSaving] = useState(false)
   const [retrying, setRetrying] = useState(false)
@@ -94,9 +98,9 @@ export function BotDeliveredFile({
         title={filePath}
         onClick={() => void open()}
       >
-        <FileText size={22} strokeWidth={1.5} aria-hidden="true" />
+        <Icon size={20} strokeWidth={1.6} aria-hidden="true" />
         <span className="bot-delivered-file-label">
-          <span className="bot-delivered-file-name">{name}</span>
+          <span className="bot-delivered-file-name">{botFileLabel(name)}</span>
           <span className="bot-delivered-file-description">
             {size === undefined
               ? label

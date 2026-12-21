@@ -1,53 +1,14 @@
 import { ReferenceWorkButton, type ReferenceWork } from "./BotWorkReference"
 import { useId, useRef, useState } from "react"
-import {
-  Plus, Search, ChevronDown, ChevronRight, X, Loader2, Clock3, CirclePause, CircleCheck,
-  CircleAlert, CircleStop, CircleDot, CircleDashed, FolderOpen
-} from "lucide-react"
+import { botWorkTitle } from "../../../../shared/message-title"
+import { Plus, Search, ChevronDown, ChevronRight, X, FolderOpen } from "lucide-react"
+import { BotWorkStatusIcon } from "./BotWorkStatus"
 import { resolveBotWorkStatus } from "@/lib/bot/work-status"
 import { LOCAL_BOT_HOST_ID, type BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkItem, BotWorkSummary } from "../../../../shared/bots/work"
 import type { useBotWorks } from "./use-bot-works"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { BotDetailCard } from "./BotDetailsPane"
-
-export function botWorkStatus(work: BotWorkSummary): string {
-  return resolveBotWorkStatus(work).label
-}
-
-export function botWorkStatusTone(work: BotWorkSummary): string {
-  return resolveBotWorkStatus(work).tone
-}
-
-const botWorkStatusIcons = {
-  running: Loader2,
-  queued: Clock3,
-  waiting: CirclePause,
-  review: CircleDot,
-  blocked: CirclePause,
-  complete: CircleCheck,
-  alert: CircleAlert,
-  stopped: CircleStop,
-  ready: CircleDot,
-  idle: CircleDashed
-}
-
-export function BotWorkStatusIcon({
-  work,
-  status = resolveBotWorkStatus(work)
-}: {
-  work: BotWorkSummary
-  status?: ReturnType<typeof resolveBotWorkStatus>
-}) {
-  const Icon = botWorkStatusIcons[status.icon]
-  return <Icon
-    aria-hidden="true"
-    className={status.icon === "running" ? "bot-work-state-icon motion-safe:animate-spin" : "bot-work-state-icon"}
-    data-tone={status.tone}
-    data-icon={status.icon}
-    size={20}
-  />
-}
 
 export function BotWorkPanel({
   client,
@@ -79,7 +40,6 @@ export function BotWorkPanel({
   disabled: boolean
 }) {
   const [editing, setEditing] = useState(false),
-    [title, setTitle] = useState(""),
     [goal, setGoal] = useState(""),
     [directoryPath, setDirectoryPath] = useState("")
   const [saving, setSaving] = useState(false),
@@ -121,7 +81,8 @@ export function BotWorkPanel({
     return operation.current.id
   }
   const create = async () => {
-    if (!client.works || saving || !canAdd) return
+    if (!client.works || saving || !canAdd || !goal.trim()) return
+    const title = botWorkTitle(goal)
     const trigger = createButton.current
     const isNavigationCurrent = captureWorkNavigation?.()
     setSaving(true)
@@ -141,7 +102,6 @@ export function BotWorkPanel({
       if (!isCurrentAudience()) return
       operation.current = null
       setEditing(false)
-      setTitle("")
       setGoal("")
       setDirectoryPath("")
       if (isNavigationCurrent?.() === false || !trigger || createButton.current !== trigger) return
@@ -203,7 +163,7 @@ export function BotWorkPanel({
             event.preventDefault()
             void create()
           }}
-          className="bot-work-create"
+          className="bot-work-create bot-work-quick"
           onKeyDown={(event) => {
             if (event.key !== "Escape" || event.nativeEvent.isComposing || saving) return
             event.preventDefault()
@@ -211,50 +171,30 @@ export function BotWorkPanel({
             closeCreate()
           }}
         >
-          <label>
-            任务名称
-            <input
-              autoFocus
-              value={title}
-              maxLength={160}
-              onChange={(e) => setTitle(e.target.value)}
-              required
-            />
-          </label>
-          <label>
-            交办目标
-            <textarea
-              value={goal}
-              maxLength={30000}
-              onChange={(e) => setGoal(e.target.value)}
-              required
-              rows={3}
-            />
-          </label>
-          <section className="bot-work-directory">
-            <div>
-              <label htmlFor={directoryId}>工作目录（可选）</label>
-              {client.hostId === LOCAL_BOT_HOST_ID && (
-                <button type="button" disabled={saving} onClick={event => void chooseDirectory(event.currentTarget)}>
-                  <FolderOpen size={14} aria-hidden="true" />选择文件夹
-                </button>
-              )}
-            </div>
-            <input
-              id={directoryId}
-              value={directoryPath}
-              maxLength={4096}
-              onChange={(e) => setDirectoryPath(e.target.value)}
-              placeholder={groupId ? "留空使用本群默认目录" : "留空使用 Bot 默认目录"}
-            />
-          </section>
+          <textarea aria-label="交办目标" autoFocus value={goal}
+            placeholder="希望 Bot 完成什么？" maxLength={30000} required rows={3}
+            disabled={saving} onChange={e => setGoal(e.target.value)} />
           <div>
-            <button type="button" disabled={saving} onClick={closeCreate}>
-              取消
-            </button>
-            <button disabled={disabled || saving || !title.trim() || !goal.trim()} type="submit">
-              交办任务
-            </button>
+            <details className="bot-work-directory">
+              <summary title={directoryPath || "工作目录"} aria-label="工作目录">
+                <FolderOpen size={14} aria-hidden="true" />
+                <span>{directoryPath.split(/[\\/]/).filter(Boolean).pop() || (directoryPath ? directoryPath : "默认目录")}</span>
+                <ChevronDown size={12} aria-hidden="true" />
+              </summary>
+              <div>
+                <input id={directoryId} aria-label="工作目录（可选）" value={directoryPath}
+                  maxLength={4096} disabled={saving} onChange={e => setDirectoryPath(e.target.value)}
+                  placeholder={groupId ? "本群默认目录" : "Bot 默认目录"} />
+                {client.hostId === LOCAL_BOT_HOST_ID && (
+                  <button type="button" disabled={saving} aria-label="选择文件夹" title="选择文件夹"
+                    onClick={event => void chooseDirectory(event.currentTarget)}>
+                    <FolderOpen size={16} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </details>
+            <button type="button" disabled={saving} aria-label="取消" title="取消" onClick={closeCreate}><X size={15} /></button>
+            <button disabled={disabled || saving || !goal.trim()} type="submit">交办任务</button>
           </div>
         </form>
       )}
@@ -291,7 +231,7 @@ export function BotWorkPanel({
                 aria-label={`${onPreview ? "预览任务" : "进入任务"}：${work.title}`}
                 aria-describedby={`bot-work-status-${work.id}`}
                 onClick={event => onPreview ? onPreview(work, event.currentTarget) : onSelect(work.id)}>
-                <BotWorkStatusIcon work={work} status={status} />
+                <BotWorkStatusIcon status={status} />
                 <span className="bot-work-row-copy">
                   <span className="bot-work-row-title" title={work.title}>{work.title}</span>
                   <small id={`bot-work-status-${work.id}`}>{status.label}{work.activity?.unread && <span className="sr-only">，未读</span>}</small>

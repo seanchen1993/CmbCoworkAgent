@@ -83,13 +83,14 @@ function BotSkillProjectPicker({ selected, select }: {
 }
 
 export function BotSkillTargetDialog({
-  skill,
+  defaultTitle, skill,
   directory,
   error,
   retry,
   close,
   choose
 }: {
+  defaultTitle?: string
   skill: string
   directory: ReturnType<typeof useBotWorks>
   error?: string
@@ -103,7 +104,7 @@ export function BotSkillTargetDialog({
   const failedCreate = retry?.kind === "create" ? retry : undefined
   const failedPath = failedCreate && "path" in failedCreate ? failedCreate.path : ""
   const [creating, setCreating] = useState(Boolean(failedCreate))
-  const [title, setTitle] = useState(failedCreate?.title ?? "")
+  const title = failedCreate?.title || defaultTitle || skill
   const [path, setPath] = useState(failedPath)
   const [location, setLocation] = useState(failedCreate && "projectId" in failedCreate
     ? "project" : failedPath ? "directory" : "default")
@@ -143,7 +144,6 @@ export function BotSkillTargetDialog({
             if (location === "project" && project) choose({ ...target, projectId: project.projectId })
             else choose({ ...target, path: location === "directory" ? path.trim() : "" })
           }}>
-            <label>任务名称<input required maxLength={160} value={title} onChange={(event) => setTitle(event.target.value)} /></label>
             <label>工作位置
               <select className="rounded-lg border bg-background px-2 py-2 text-sm" value={location}
                 onChange={(event) => setLocation(event.target.value)}>

@@ -2,7 +2,7 @@ import { CornerDownRight, Reply, X } from "lucide-react"
 import type { BotWorkReference } from "../../../../shared/bots/work-reference"
 import type { BotWorkSummary } from "../../../../shared/bots/work"
 
-export type ReferenceWork = (work: BotWorkSummary) => void
+export type ReferenceWork = (work: BotWorkSummary, sourceMessageId?: string) => void
 
 export function canReferenceWork(work: BotWorkSummary) {
   return !work.spaceId && !work.deletionPending && !work.deletionCommitted &&

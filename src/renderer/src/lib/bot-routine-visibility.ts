@@ -5,7 +5,8 @@ import { splitBotInlineReasoning } from "../../../shared/bots/inline-reasoning"
 import {
   botContinuationTaskId,
   isBotCommandNotificationMessageId,
-  isBotReactionNotificationMessageId
+  isBotReactionNotificationMessageId,
+  isBotWorkReviewInput
 } from "../../../shared/bots/task-continuation"
 
 /** Preserve invisible task boundaries even before source lookup or after history hydration. */
@@ -18,9 +19,12 @@ export function hiddenBotTaskMessageIds(
   for (const message of messages) {
     if (showExecutionDetails && (message.role === "tool" || (message.role === "assistant" && message.tool_calls?.length)))
       hidden.delete(message.id)
+    const origin = origins.get(message.id)?.origin
     if (
       message.role === "user" &&
-      (botContinuationTaskId(message.id) ||
+      ((origin?.kind === "work_result" && origin.review?.previewInWork) ||
+        (!origin && isBotWorkReviewInput(message.id, message.content)) ||
+        botContinuationTaskId(message.id) ||
         isBotCommandNotificationMessageId(message.id) ||
         isBotReactionNotificationMessageId(message.id))
     )
