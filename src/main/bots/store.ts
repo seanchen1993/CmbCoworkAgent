@@ -1045,6 +1045,8 @@ export class BotStore {
       CREATE INDEX IF NOT EXISTS bot_work_history_thread ON bot_work_items(thread_id);
       CREATE INDEX IF NOT EXISTS bot_exchange_input_history_thread ON bot_exchange_archive(thread_id)
         WHERE input_projection IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS bot_exchange_chat_inputs ON bot_exchange_archive(thread_id,bot_id,created_at)
+        WHERE work_id IS NULL AND json_array_length(origin_json,'$.inputFileIds')>0;
       CREATE INDEX IF NOT EXISTS bot_exchange_approved_work_inputs
         ON bot_exchange_archive(thread_id,work_id,bot_id,created_at)
         WHERE audience_key='desktop' AND state='completed'
@@ -6781,28 +6783,37 @@ export class BotStore {
     ).map(row => this.getTask(String(row.id)))]
   }
 
-  /** Resolve an original picker grant in the same local work, including compacted executions. */
-  previousWorkImageInput(task: BotTask, requestId?: string): { requestId: string; files: BotInputFile[] } | undefined {
-    if (!task.workId || task.mockSource || task.threadContext?.groupScopeId || isSpaceGroupRequest(task) ||
-        !(task.origin.kind === "user" || (task.origin.kind === "work" && task.origin.dispatch === "follow_up"))) return
-    const owner = this.rows(`SELECT 1 FROM bot_work_items w JOIN bot_tasks current ON current.work_id=w.id
+  /** Resolve only picker grants owned by this conversation, including compacted executions. */
+  previousBotImageInput(task: BotTask, requestId?: string): { requestId: string; files: BotInputFile[] } | undefined {
+    if (task.mockSource || task.threadContext?.groupScopeId || isSpaceGroupRequest(task) ||
+        task.origin.groupReplySource || task.origin.appGroupBindingId ||
+        !(task.origin.kind === "user" || (task.workId && task.origin.kind === "work" && task.origin.dispatch === "follow_up"))) return
+    const owner = task.workId ? this.rows(`SELECT 1 FROM bot_work_items w JOIN bot_tasks current ON current.work_id=w.id
       WHERE w.id=? AND w.bot_id=? AND w.thread_id=? AND w.audience_key=? AND w.space_id IS ?
         AND w.detached=0 AND w.deleting=0 AND w.source_json IS NULL
         AND json_extract(w.thread_context_json,'$.groupScopeId') IS NULL
         AND (w.conversation_json IS NULL OR json_extract(w.conversation_json,'$.state')='bound')
         AND current.id=? AND current.work_review_prepared=1 AND current.state IN ('running','waiting_user')`,
       [task.workId, task.botId, task.threadId, botTaskAudience(task), task.spaceId ?? null, task.id])[0]
+      : this.rows(`SELECT 1 FROM bot_tasks t JOIN bots b ON b.id=t.bot_id
+        WHERE t.id=? AND t.bot_id=? AND t.thread_id=? AND t.space_id IS ? AND t.work_id IS NULL
+          AND t.mock_source_json IS NULL AND t.work_review_prepared=1 AND t.state IN ('running','waiting_user')
+          AND ((t.space_id IS NULL AND t.thread_id=b.thread_id) OR EXISTS (
+            SELECT 1 FROM bot_spaces s WHERE s.id=t.space_id AND s.default_bot_id=b.id AND s.main_thread_id=t.thread_id))`,
+        [task.id, task.botId, task.threadId, task.spaceId ?? null])[0]
     if (!owner) return
 
-    const args = [task.workId, task.botId, task.threadId]
+    const args = [task.botId, task.threadId, ...(task.workId ? [task.workId] : [])]
     const selected = requestId === undefined ? "" : " AND t.request_id=?"
     const identity = requestId === undefined ? [] : [requestId]
-    const filter = `t.work_id=? AND t.bot_id=? AND t.thread_id=?${selected}
+    const filter = `t.bot_id=? AND t.thread_id=? AND ${task.workId ? "t.work_id=?" : "t.work_id IS NULL"}${selected}
       AND t.state IN ('completed','failed','cancelled','interrupted','outcome_unknown','superseded')
-      AND json_extract(t.origin_json,'$.kind') IN ('user','work')
+      AND json_extract(t.origin_json,'$.kind') IN (${task.workId ? "'user','work'" : "'user'"})
       AND COALESCE(json_extract(t.origin_json,'$.projectGroupRequest'),0)=0
+      AND json_extract(t.origin_json,'$.groupReplySource') IS NULL
+      AND json_extract(t.origin_json,'$.appGroupBindingId') IS NULL
       AND COALESCE(json_extract(t.origin_json,'$.imageAdmission'),'accepted')='accepted'
-      AND ${HAS_WORK_REQUEST_INPUT_FILES}
+      AND json_array_length(t.origin_json,'$.inputFileIds')>0
       AND EXISTS (SELECT 1 FROM json_each(t.origin_json,'$.allowedInputFileIds') grant_id
         JOIN bot_input_files f ON f.id=grant_id.value AND f.bot_id=t.bot_id
         WHERE (json_extract(f.payload,'$.attachment.embeddedImageCount')>0 OR
@@ -6821,7 +6832,7 @@ export class BotStore {
     if (!row) return
     const origin = JSON.parse(String(row.origin_json))
     const files = this.inputFiles(task.botId, origin.allowedInputFileIds).filter(file => hasBotInputImages(file) &&
-      (file.workId === task.workId || (!file.workId && origin.explicitSkill)))
+      (task.workId ? file.workId === task.workId || (!file.workId && origin.explicitSkill) : !file.workId))
     return files.length ? { requestId: String(row.request_id), files } : undefined
   }
 

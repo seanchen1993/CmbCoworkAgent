@@ -5,6 +5,7 @@ import { countTokensApproximately, createMiddleware, SystemMessage } from "langc
 import type { ProviderInputProjection } from "../bots/provider-input-projection"
 import { BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY, botAttachmentOrigin } from "./agent-run-service"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
+import type { SubmittedChatImage } from "../../shared/file-attachment"
 import { resolveImageInputLimits, type ImageInputLimits } from "../../shared/chat-image-budget"
 import { boundChatImageReceipt, getChatImageSize, getUnconfirmedDesktopAttachmentMessageIds, readChatImage } from "../chat-images"
 import {
@@ -47,19 +48,25 @@ function requestPlan(
   if (!scope || (!isDesktopChatImageScope(scope) && !scope.messageId)) return { messages, plan: [] }
   // Only the current run's host-verified selection can supply these refs. Project
   // after history filtering, before both token accounting and materialization.
-  const lookup = !isDesktopChatImageScope(scope) && scope.requestedImages
-  const images = lookup ? lookup() : undefined
-  if (lookup && !images?.length) return { messages, plan: [] }
-  if (images?.length && !isDesktopChatImageScope(scope)) {
-    const index = messages.findLastIndex(message => HumanMessage.isInstance(message) && message.id === scope.messageId)
-    if (index < 0) return { messages, plan: [] }
-    const message = messages[index]
-    const text = typeof message.content === "string" ? message.content : message.text
-    const markers = images.map(chatImageMarker)
-    if (markers.some(marker => text.includes(marker))) throw new Error("图片标记不唯一，请重新添加")
-    messages = messages.slice()
-    messages[index] = new HumanMessage({ ...message.toDict().data, id: message.id,
-      content: [text, ...markers].join("\n\n") })
+  let images: SubmittedChatImage[] | undefined
+  if (!isDesktopChatImageScope(scope) && scope.viewer && scope.messageId) {
+    const extra = scope.viewer.requestedImages()
+    if (!extra.length && !scope.submitted) return { messages, plan: [] }
+    if (extra.length) {
+      const current = scope.submitted ? boundChatImageReceipt(threadId, scope.messageId) : undefined
+      if (scope.submitted && (!current?.images.length || current.source !== "bot"))
+        throw new Error("原 Bot 图片授权不可用，请重新添加")
+      images = [...(current?.images ?? []), ...extra]
+      const index = messages.findLastIndex(message => HumanMessage.isInstance(message) && message.id === scope.messageId)
+      if (index < 0) return { messages, plan: [] }
+      const message = messages[index]
+      const text = typeof message.content === "string" ? message.content : message.text
+      const markers = extra.map(chatImageMarker)
+      if (markers.some(marker => text.includes(marker))) throw new Error("图片标记不唯一，请重新添加")
+      messages = messages.slice()
+      messages[index] = new HumanMessage({ ...message.toDict().data, id: message.id,
+        content: [text, ...markers].join("\n\n") })
+    }
   }
   const counted = SystemMessage.isInstance(context.systemMessage)
     ? [context.systemMessage, ...messages]
@@ -113,11 +120,15 @@ export function estimateChatImageTokens(
   return estimates
 }
 
-function projectRecordedMarkers(text: string, refs: unknown, notice: string) {
+function projectRecordedMarkers(text: string, refs: unknown, notice: string, firstNotice = notice) {
   if (!Array.isArray(refs)) return text
   for (const ref of refs) {
     if (typeof ref?.filename !== "string" || !Number.isSafeInteger(ref.slot)) continue
-    text = text.replace(chatImageMarker(ref), () => ref.filename + notice)
+    text = text.replace(chatImageMarker(ref), () => {
+      const label = ref.filename + firstNotice
+      firstNotice = notice
+      return label
+    })
   }
   return text
 }
@@ -134,7 +145,7 @@ function hasInternalImageMarker(message: BaseMessage) {
 }
 
 /** Only a recorded sidecar identifies a generated marker. Other XML is ordinary user content. */
-export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
+export function textOnlyHistory(threadId: string, original: BaseMessage[], canViewImages = false) {
   return original.map(message => {
     const parts = message.content
     const isPixel = (part: unknown) => typeof part === "object" && part !== null && "type" in part &&
@@ -159,7 +170,10 @@ export function textOnlyHistory(threadId: string, original: BaseMessage[]) {
     // Old checkpoints may retain only a declaration after the original was removed.
     const refs = receipt?.images ?? (Array.isArray(declared) ? declared : [])
     const notice = receipt ? "（历史图片未随本次请求发送）" : "（历史图片不可用）"
-    const projected = projectRecordedMarkers(text, refs, notice)
+    const firstNotice = canViewImages && receipt?.source === "bot"
+      ? '（聊天附件，未附原图。需要查看最近一组图片时调用 view_image(source="previous")，文件名不是本地路径。）'
+      : notice
+    const projected = projectRecordedMarkers(text, refs, notice, firstNotice)
     const additional = { ...message.additional_kwargs }
     let anchorChanged = false
     for (const key of anchorKeys) {
@@ -288,11 +302,15 @@ export async function materializeChatImages(
       : parts.join("")
     messages[index] = new HumanMessage({ id: message.id, content, name: message.name })
   }
-  // The pixel plan skips other owners and non-current Bot turns, including unscoped
-  // follow-ups. Project only untouched V2 inputs, leaving legacy XML and tool images alone.
+  // Label only recorded attachments in the provider projection. Legacy messages
+  // retain their original layout in the checkpoint, including on a later retry.
+  const canViewImages = !desktop && !!scope?.viewer?.requestPrevious
   for (const [index, message] of messages.entries()) {
-    if (message === original[index] && hasInternalImageMarker(message))
-      messages[index] = textOnlyHistory(threadId, [message])[0]
+    if (message !== original[index]) continue
+    const botImage = canViewImages && HumanMessage.isInstance(message) &&
+      message.additional_kwargs.cmb_chat_images_source === "bot" && Array.isArray(message.additional_kwargs.cmb_chat_images)
+    if (botImage || hasInternalImageMarker(message))
+      messages[index] = textOnlyHistory(threadId, [message], canViewImages)[0]
   }
   return messages
 }

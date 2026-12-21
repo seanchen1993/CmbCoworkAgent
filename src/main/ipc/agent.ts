@@ -9770,9 +9770,10 @@ export function registerAgentHandlers(
               chatImageMessageScope: allowDesktopImages ? {
                 source: "desktop", messageId: frozenAttachment || approvedImages.length ? userMessageId : undefined
               } :
-                runExecutionContext.source === "bot" && (frozenAttachment || approvedImages.length || resumingBotImages || runExecutionContext.requestedBotImages) ? {
+                runExecutionContext.source === "bot" && (frozenAttachment || approvedImages.length || resumingBotImages || runExecutionContext.botImageViewer) ? {
                   messageId: resumingBotImages ? botResumeMessageId : userMessageId,
-                  requestedImages: runExecutionContext.requestedBotImages,
+                  viewer: runExecutionContext.botImageViewer,
+                  submitted: !!approvedImages.length || resumingBotImages,
                   validateAccess: runExecutionContext.validateBotChatImageAccess
                 } : undefined,
               validateChatDocument: allowDesktopImages ? runExecutionContext.validateChatDocument : undefined,

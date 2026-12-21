@@ -32,8 +32,8 @@ describe("shared image selection for estimates and requests", () => {
     const current = new HumanMessage({ id: "question", content: "请解释一下" })
     const history = [turn("original"), current]
     const validateAccess = vi.fn()
-    const requestedImages = vi.fn<() => typeof ref[] | undefined>()
-    const scope = { messageId: current.id, requestedImages, validateAccess }
+    const requestedImages = vi.fn(() => [] as typeof ref[])
+    const scope = { messageId: current.id, viewer: { requestedImages, createTool: vi.fn(), requestPrevious: vi.fn() }, validateAccess }
     mocks.receipt.mockReturnValue({ source: "bot", images: [ref] })
     expect(estimateChatImageTokens("thread", history, scope)).toEqual([0, 0])
     await materializeChatImages("thread", history, scope)
@@ -64,6 +64,41 @@ describe("shared image selection for estimates and requests", () => {
     expect(textOnlyHistory("thread", [human])[0].content).toBe(literal + "chart.png（历史图片未随本次请求发送）后")
     await expect(materializeChatImages("thread", [new HumanMessage({ id: "current",
       content: human.text + chatImageMarker(visual) })], { source: "desktop", messageId: "current" })).rejects.toThrow("已改变")
+  })
+
+  it("keeps the current Bot attachment when viewing another image and never persists the extra pixels", async () => {
+    const extra = { ...ref, id: "workspace", layoutVersion: 2 as const }
+    const viewer = { createTool: vi.fn(), requestPrevious: vi.fn(), requestedImages: vi.fn(() => [extra]) }
+    const scope = { messageId: "current", submitted: true, viewer }
+    const original = turn("current")
+    mocks.receipt.mockReturnValue({ source: "bot", images: [ref] })
+    expect(estimateChatImageTokens("thread", [original], scope)).toEqual([2 * ESTIMATED_TOKENS_PER_CHAT_IMAGE])
+    await expect(materializeChatImages("thread", [original], scope, { limits: { maxImages: 1 } })).rejects.toThrow("数量")
+    expect(mocks.read).not.toHaveBeenCalled()
+    await materializeChatImages("thread", [original], scope)
+    expect(mocks.read.mock.calls).toEqual([["thread", ref.id], ["thread", extra.id]])
+    expect(original.content).toEqual(turn("current").content)
+    mocks.receipt.mockReturnValue(undefined)
+    await expect(materializeChatImages("thread", [original], scope)).rejects.toThrow("授权")
+    expect(mocks.read).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([false, true])("labels approved chat images once without sending pixels or rewriting history (v2=%s)", async v2 => {
+    const images = [0, 1].map(slot => ({ ...ref, slot, ...(v2 ? { layoutVersion: 2 as const } : {}) }))
+    const content = images.map(chatImageMarker).join("\n")
+    const old = new HumanMessage({ id: "original", content,
+      additional_kwargs: { cmb_chat_images_source: "bot", cmb_chat_images: images } })
+    const viewer = { createTool: vi.fn(), requestPrevious: vi.fn(), requestedImages: () => [] }
+    const scope = { messageId: "next", viewer }
+    mocks.receipt.mockReturnValue({ source: "bot", images })
+    const [label] = await materializeChatImages("thread", [old], scope)
+    expect(label.text.match(/view_image/g)).toHaveLength(1)
+    expect(old.content).toBe(content)
+    expect(viewer.requestPrevious).not.toHaveBeenCalled()
+    expect(mocks.read).not.toHaveBeenCalled()
+    expect((await materializeChatImages("thread", [old], scope, { textOnly: true }))[0].text).not.toContain("view_image")
+    mocks.receipt.mockReturnValue(undefined)
+    expect((await materializeChatImages("thread", [old], scope))[0].text).not.toContain("view_image")
   })
 
   it.each([

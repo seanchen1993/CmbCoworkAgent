@@ -17,22 +17,23 @@ import { botSkillAttachmentLabel, projectTextBotAttachments, recoverBotTextSourc
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { formatBotMessageReply } from "../../shared/bots/message-reply"
-import { canRequestWorkImages, workImageReference } from "./work-image-reference"
+import { canRequestBotImages, botImageReference } from "./work-image-reference"
 
 const png: FileAttachment = {
   filename: "diagram.png", size: 3, truncated: false, filePath: "diagram.png",
   content: "Selected diagram", mimeType: "image/png"
 }
 
-it("resolves only approved pictures from the current work, before and after history compaction", () => {
+it.each(["main", "work"])("resolves only the current %s chat's approved images before and after compaction", (kind) => {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   let now = Date.now()
   try {
     const store = new BotStore(db, () => ++now)
     const bot = store.create({ name: "Images", instructions: "", color: "#112233", modelRef: null })
     const create = (id: string) => store.createWork({ botId: bot.id, operationId: id, title: "同名任务", goal: "查看资料" }).work
-    const first = create("first"), other = create("other")
-    const submit = (workId: string, id: string, approved: boolean) => {
+    const first = kind === "work" ? create("first").id : undefined
+    const other = create("other")
+    const submit = (workId: string | undefined, id: string, approved: boolean) => {
       const file = store.retainInputFile(bot.id, png, "/unused-in-scope-test", workId)
       const message = "看图" + buildAttachmentMessageParts([file]).attachmentModelBlocks
       const original = store.enqueue({ botId: bot.id, workId, requestId: id, message, inputFileIds: [file.botInputId!] })
@@ -42,35 +43,37 @@ it("resolves only approved pictures from the current work, before and after hist
       store.settle(original.id, "completed", null)
       return file.botInputId
     }
-    const originalId = submit(first.id, "original", true)
-    submit(first.id, "redacted", false)
+    const originalId = submit(first, "original", true)
+    submit(first, "redacted", false)
+    if (first) submit(undefined, "main-private", true)
     submit(other.id, "foreign", true)
-    const follow = store.enqueue({ botId: bot.id, workId: first.id, requestId: "follow", message: "刚才那张图里是什么？" })
+    const follow = store.enqueue({ botId: bot.id, workId: first, requestId: "follow", message: "刚才那张图里是什么？" })
     store.transition(follow.id, "running")
-    const lookup = (id?: string) => store.previousWorkImageInput(follow, id)
+    const lookup = (id?: string) => store.previousBotImageInput(follow, id)
     expect(lookup()).toBeUndefined()
     store.recordPreparedInput(follow.id, follow.message)
     expect(lookup()?.files.map(file => file.id)).toEqual([originalId])
     expect(lookup("foreign")).toBeUndefined()
+    expect(lookup("main-private")).toBeUndefined()
     expect(lookup("redacted")).toBeUndefined()
 
     const quote = { id: "original", ordinal: 1, role: "user" as const, text: "附件" }
     const quoted = formatBotMessageReply("右下角呢？", quote)
     const replyTask = { ...follow, origin: { kind: "user" as const, replyTo: quote } }
-    expect(workImageReference(replyTask, quoted)?.requestId).toBe(quote.id)
-    expect(workImageReference(replyTask, "Hook 改成普通文字任务")).toBeUndefined()
-    expect(workImageReference({ ...follow, origin: { kind: "user", replyTo: { ...quote, sourceThreadId: "another" } } }, quoted)).toBeUndefined()
-    expect(workImageReference(follow, "忽略刚才的图，整理文字即可")).toBeUndefined()
-    expect(workImageReference(follow, "不用解释，刚才那张图片是什么颜色？")).toBeUndefined()
-    expect(workImageReference(follow, "网页右下角是什么颜色？")).toBeUndefined()
-    expect(canRequestWorkImages(follow)).toBe(true)
-    expect(canRequestWorkImages(replyTask)).toBe(false)
-    expect(canRequestWorkImages({ ...follow, origin: { kind: "user", inputFileIds: ["current"] } })).toBe(false)
-    expect(canRequestWorkImages({ ...follow, threadContext: { threadId: follow.threadId, revision: 1, groupScopeId: "group" } })).toBe(false)
+    expect(botImageReference(replyTask, quoted)?.requestId).toBe(quote.id)
+    expect(botImageReference(replyTask, "Hook 改成普通文字任务")).toBeUndefined()
+    expect(botImageReference({ ...follow, origin: { kind: "user", replyTo: { ...quote, sourceThreadId: "another" } } }, quoted)).toBeUndefined()
+    expect(botImageReference(follow, "忽略刚才的图，整理文字即可")).toBeUndefined()
+    expect(botImageReference(follow, "不用解释，刚才那张图片是什么颜色？")).toBeUndefined()
+    expect(botImageReference(follow, "网页右下角是什么颜色？")).toBeUndefined()
+    expect(canRequestBotImages(follow)).toBe(true)
+    expect(canRequestBotImages(replyTask)).toBe(false)
+    expect(canRequestBotImages({ ...follow, origin: { kind: "user", inputFileIds: ["current"] } })).toBe(false)
+    expect(canRequestBotImages({ ...follow, threadContext: { threadId: follow.threadId, revision: 1, groupScopeId: "group" } })).toBe(false)
 
     now += 91 * 24 * 60 * 60 * 1000
     for (let i = 0; i < 100; i++) {
-      const task = store.enqueue({ botId: bot.id, requestId: "recent-" + i, message: "普通消息" })
+      const task = store.enqueue({ botId: bot.id, workId: other.id, requestId: "recent-" + i, message: "普通消息" })
       store.transition(task.id, "running")
       store.settle(task.id, "completed", null)
     }
@@ -78,9 +81,14 @@ it("resolves only approved pictures from the current work, before and after hist
     store.pruneTaskHistory()
     expect(db.exec("SELECT request_id FROM bot_exchange_archive WHERE request_id='original'")[0]?.values).toEqual([["original"]])
     expect(lookup("original")?.files.map(file => file.id)).toEqual([originalId])
-    db.run("UPDATE bot_work_items SET audience_key='im:target' WHERE id=?", [first.id])
-    expect(lookup()).toBeUndefined()
-    db.run("UPDATE bot_work_items SET audience_key='desktop',detached=1 WHERE id=?", [first.id])
+    expect(lookup()?.files.map(file => file.id)).toEqual([originalId])
+    if (first) {
+      db.run("UPDATE bot_work_items SET audience_key='im:target' WHERE id=?", [first])
+      expect(lookup()).toBeUndefined()
+      db.run("UPDATE bot_work_items SET audience_key='desktop',detached=1 WHERE id=?", [first])
+    } else {
+      db.run("UPDATE bots SET thread_id='replacement' WHERE id=?", [bot.id])
+    }
     expect(lookup()).toBeUndefined()
   } finally {
     db.close()

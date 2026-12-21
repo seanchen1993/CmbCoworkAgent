@@ -2866,7 +2866,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       textOnlyHistory(threadId, providerAttachmentHistory(threadId, messages, chatImageBudget)),
       projectArchiveHistory: (messages: BaseMessage[]) =>
         attachmentArchiveHistory(threadId, messages, chatImageBudget?.botHistory?.projections,
-          chatImageMessageScope && !isDesktopChatImageScope(chatImageMessageScope) && !chatImageMessageScope.requestedImages
+          chatImageMessageScope && !isDesktopChatImageScope(chatImageMessageScope) && (!chatImageMessageScope.viewer || chatImageMessageScope.submitted)
             ? chatImageMessageScope.messageId : undefined) }),
     chatImageMessageScope,
     selectHistory: projectGroupHistory,
@@ -6694,6 +6694,10 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
   }
 
   const extraTools: RuntimeTool[] = []
+  if (activeImageScope && !desktopImageScope && activeImageScope.viewer && activeImageScope.messageId &&
+      modelPurpose === "agent" && requestImageMode !== "text" && customConfig.inputModalities?.includes("image")) {
+    extraTools.push(activeImageScope.viewer.createTool(customConfig.imageInputLimits))
+  }
   if (options.enableRequestUserInput) {
     extraTools.push(
       createRequestUserInputTool({

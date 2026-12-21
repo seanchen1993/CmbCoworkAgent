@@ -1232,8 +1232,8 @@ export class LocalBotHost {
     const approved = new Set(task.origin.allowedInputFileIds ?? [])
     return this.inputFilesForTask(taskId).filter(file => approved.has(file.id))
   }
-  previousWorkImageInput(taskId: string, requestId?: string) {
-    return this.store.previousWorkImageInput(this.workToolSource(taskId), requestId)
+  previousBotImageInput(taskId: string, requestId?: string) {
+    return this.store.previousBotImageInput(this.workToolSource(taskId), requestId)
   }
   async verifyInputFilesForRun(runTaskId: string, inputTaskId: string): Promise<void> {
     const run = this.workToolSource(runTaskId), input = this.store.getTask(inputTaskId)

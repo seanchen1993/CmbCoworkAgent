@@ -29,6 +29,7 @@ const COLLAPSED_TOOL_LABELS: Record<string, string> = {
   ...BOT_TOOL_LABELS,
   ...IN_APP_BROWSER_HELPER_TOOL_LABELS,
   read_file: "读取文件",
+  view_image: "查看图片",
   write_file: "写入文件",
   edit_file: "编辑文件",
   execute: "执行命令",

@@ -270,6 +270,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
   let dropConnection
   const skillQuestion = "A2 selected skill attachment inspection"
   const revisitQuestion = "看一下上一份材料，第二个标记是哪种颜色？"
+  const viewQuestion = "再看看上次发的图片。"
   let releaseSkillWorker
   let releasePrivate
   const privateGate = new Promise(resolve => { releasePrivate = resolve })
@@ -310,7 +311,9 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const skillTurn = request.url?.startsWith("/routed/v1/") && body.model === "routed-attachment"
       const revisit = typeof latest === "string" && latest.includes(revisitQuestion) &&
         body.messages.at(-1)?.role === "user" && body.tools?.some(tool => tool.function?.name === "bot_work_input")
-      const dispatch = revisit || (skillTurn && body.tool_choice?.function?.name === "bot_skill_dispatch")
+      const view = typeof latest === "string" && latest.includes(viewQuestion) &&
+        body.messages.at(-1)?.role === "user" && body.tools?.some(tool => tool.function?.name === "view_image")
+      const dispatch = view || revisit || (skillTurn && body.tool_choice?.function?.name === "bot_skill_dispatch")
       if (skillTurn && !dispatch && body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
         await skillWorkerGate
       // A group participant may end its task with (pass); this fixture asks for no public artifact.
@@ -319,7 +322,10 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const content = livePrivate ? "Private card reply completed." : noPublicReply ? "(pass)" : answer
       // Reusing a provider message ID replaces an earlier turn in the tool loop.
       const base = { id: `inline-image-reply-${requestId}`, created: 1, model: body.model }
-      const toolCall = revisit
+      const toolCall = view
+        ? { id: "call-view", type: "function", function: {
+            name: "view_image", arguments: JSON.stringify({ source: "previous" }) } }
+        : revisit
         ? { id: "call-revisit", type: "function", function: {
             name: "bot_work_input", arguments: JSON.stringify({ previousImages: true }) } }
         : { id: "call-attachment-dispatch", type: "function", function: {
@@ -527,7 +533,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     }
     const botName = "Attachment Preview Bot"
     await chat.getByText(answer, { exact: true }).nth(1).waitFor({ timeout: 90_000 })
-    await verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests, revisitQuestion })
+    await verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests, revisitQuestion, viewQuestion })
     const resumed = modelRequests.find(body => JSON.stringify(
       body.messages?.filter(m => m.role === "user").at(-1)?.content
     )?.includes("Ordinary follow-up after unlinking the refused work"))
@@ -553,6 +559,20 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await page.reload({ waitUntil: "domcontentloaded" })
     await openBotChat(page, botName)
     await verifyInlineImage(page, botMessage, botFilename)
+    const beforeLookup = modelRequests.length
+    await botComposer.fill(viewQuestion)
+    await botComposer.press("Enter")
+    const lookup = () => modelRequests.slice(beforeLookup).find(request =>
+      request.messages?.some(message => message.role === "tool" && message.tool_call_id === "call-view"))
+    await expect.poll(() => Boolean(lookup()), { timeout: 30_000 }).toBe(true)
+    const botImages = request => request.messages.flatMap(message => Array.isArray(message.content)
+      ? message.content.filter(part => part.type === "image_url").map(part => part.image_url.url) : [])
+    assert.equal(botImages(modelRequests[beforeLookup]).length, 0)
+    const original = modelRequests.find(request => request.messages?.some(m => m.role === "user" &&
+      Array.isArray(m.content) && m.content.some(part => part.text?.includes(botQuestion))))
+    assert.equal(botImages(original).length, 4)
+    assert.deepEqual(botImages(lookup()), botImages(original))
+    await bot.getByText(answer, { exact: true }).last().waitFor()
     async function verifyBotDocuments(drop, input, row, question) {
       await submitDocuments(page, drop, input, files, question)
       const first = row.getByRole("button", { name: /含 1 张图$/ })
@@ -1817,10 +1837,9 @@ async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
   )
 }
 
-async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests, revisitQuestion }) {
+async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests, revisitQuestion, viewQuestion }) {
   const openQuestionImage = async (number, row, name) => {
-    const marker = number === "latest" ? chat.locator("[data-chat-scroll-marker]").last()
-      : chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true })
+    const marker = chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true })
     await verifyInlineImage(page, row, name, [12, 6], marker)
     return row.getAttribute("data-chat-message-id")
   }
@@ -1867,9 +1886,12 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
     message.content.some(part => part.type === "image_url" && part.image_url.url.startsWith("data:image/webp;base64,"))))
   const originalImages = imageUrls(original)
   assert.equal(originalImages.length, 1)
-  await openQuestionImage("latest", workMessage, workFilename)
-  for (const [question, expected] of [
-    [revisitQuestion, originalImages],
+  // Follow-ups move the latest marker away from the image-bearing question.
+  const workNumber = await chat.locator('[data-chat-scroll-marker=""]').count()
+  await openQuestionImage(workNumber, workMessage, workFilename)
+  for (const [question, expected, callId] of [
+    [revisitQuestion, originalImages, "call-revisit"],
+    [viewQuestion, originalImages, "call-view"],
     ["网页右下角是什么颜色？不要参考之前的附件。", []],
     ["列出本周的文字工作安排。", []]
   ]) {
@@ -1880,10 +1902,11 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
     assert.deepEqual(imageUrls(userRequest(question, since)), [], "No automatic recall from free text")
     if (expected.length) {
       const afterTool = () => modelRequests.slice(since).find(request =>
-        request.messages?.some(message => message.role === "tool" && message.tool_call_id === "call-revisit"))
+        request.messages?.some(message => message.role === "tool" && message.tool_call_id === callId))
       await expect.poll(() => Boolean(afterTool()), { timeout: 30_000 }).toBe(true)
-      const receipt = afterTool().messages.find(message => message.tool_call_id === "call-revisit")
-      assert.equal(JSON.parse(receipt.content).receipt.count, expected.length)
+      const receipt = afterTool().messages.find(message => message.tool_call_id === callId)
+      const result = JSON.parse(receipt.content)
+      assert.equal((result.receipt ?? result).count, expected.length)
       assert.deepEqual(imageUrls(afterTool()), expected, question)
     }
     await expect.poll(() => page.evaluate(async id => (await window.api.bots.snapshot()).tasks.some(task =>
@@ -1895,13 +1918,13 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
   await page.getByRole("button", { name: "确认解除", exact: true }).click()
   await link.waitFor()
-  await openQuestionImage("latest", workMessage, workFilename)
+  await openQuestionImage(workNumber, workMessage, workFilename)
   await page.reload({ waitUntil: "domcontentloaded" })
   const saved = await page.evaluate(id => window.api.threads.get(id), threadId)
   await openAttachmentChat(page, threadId, saved.title)
   const ids = [
     await openQuestionImage(1, message, filename),
-    await openQuestionImage("latest", workMessage, workFilename)
+    await openQuestionImage(workNumber, workMessage, workFilename)
   ]
   assert.ok(ids.every(Boolean))
   const foreignResults = await page.evaluate(async ({ ids, workspacePath }) => {
@@ -1919,7 +1942,7 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   assert.deepEqual(foreignResults, [0, 0], "another thread cannot read these messages' image receipts")
   await associate("New work on the same conversation")
   await openQuestionImage(1, message, filename)
-  await openQuestionImage("latest", workMessage, workFilename)
+  await openQuestionImage(workNumber, workMessage, workFilename)
   await chat.locator("[data-bot-owner-composer]").waitFor()
   assert.equal(await chat.locator("[data-control-state]").count(), 0)
   const refusedQuestion = "A2 rejected desktop input from a linked work"
