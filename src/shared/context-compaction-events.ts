@@ -1,5 +1,21 @@
 export const CONTEXT_COMPACTION_EVENT_TYPE = "context_compaction"
 
+/** null means ordinary text. An empty string requests the default handoff. */
+export function parseCompactCommand(input: string): string | null {
+  const trimmed = input.trim()
+  return /^\/compact(?:\s|$)/i.test(trimmed) ? trimmed.slice("/compact".length).trim() : null
+}
+
+export interface ManualCompactionRequest {
+  threadId: string
+  requestId: string
+  botWorkId?: string
+  modelId: string
+  instructions: string
+}
+
+export type ManualCompactionResult = "completed" | "empty" | "cancelled"
+
 /**
  * LangGraph's messages stream ignores model runs carrying this tag. Keeping the
  * summarizer out of the regular message stream prevents its private handoff
@@ -14,6 +30,7 @@ export type ContextCompactionPhase = "started" | "completed" | "failed"
 
 export interface ContextCompactionLifecycleEvent {
   id: string
+  manualThreadId?: string
   phase: ContextCompactionPhase
   startedAt: number
   finishedAt?: number

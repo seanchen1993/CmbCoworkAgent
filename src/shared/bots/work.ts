@@ -79,6 +79,14 @@ export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey">
     ? work.source.transport === "im" && work.source.audienceKey === work.audienceKey
     : work.audienceKey === "desktop"
 }
+
+/** Only a desktop work whose composer is currently controlled by the user. */
+export function canCompactBotWork(work: BotWorkItem): boolean {
+  return !work.source && work.audienceKey === "desktop" && work.threadInitialized &&
+    work.state === "active" && !work.deletionPending && !work.deletionCommitted &&
+    (!work.conversation || work.conversation.state === "bound") &&
+    !!work.userControl && !work.userControl.stopping && !work.userControl.settling
+}
 /** The parent freezes delivery requirements at dispatch. It cannot choose another audience. */
 export interface BotResultDelivery {
   review?: "independent" | "combine"

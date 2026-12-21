@@ -67,12 +67,19 @@ describe("thread mutation incarnation lease", () => {
       /export async function resolveForkCheckpointForMessage[\s\S]{0,700}requireThreadMutationLease[\s\S]{0,300}withThreadMutationLeaseLock/,
       /"threads:appendMessages"[\s\S]{0,500}captureThreadMutationLease[\s\S]{0,300}withThreadMutationLeaseLock/,
       /"threads:replaceMessageId"[\s\S]{0,700}requireThreadMutationLease[\s\S]{0,300}withThreadMutationLeaseLock/,
-      /"threads:update"[\s\S]{0,700}requireThreadMutationLease[\s\S]{0,300}withThreadMutationLeaseLock/,
       /"threads:mergeThreadValues"[\s\S]{0,500}requireThreadMutationLease[\s\S]{0,300}withThreadMutationLeaseLock/,
       /"threads:persistSubagentTranscripts"[\s\S]{0,500}requireThreadMutationLease[\s\S]{0,300}withThreadMutationLeaseLock/
     ]) {
       expect(source).toMatch(pattern)
     }
+
+    // The Bot rename path sits between lease capture and ordinary updates.
+    // Both branches must use the lease acquired by this handler.
+    const start = source.indexOf('"threads:update"')
+    const update = source.slice(start, source.indexOf("ipcMain.handle(", start))
+    expect(update).toContain("const lease = requireThreadMutationLease(threadId)")
+    expect(update).toContain("host.renameWorkFromDesktop(work, updates.title, lease")
+    expect(update).toContain("withThreadMutationLeaseLock(lease,")
   })
 
   it("marks interrupted forks after committing buffered output and before releasing the run", () => {

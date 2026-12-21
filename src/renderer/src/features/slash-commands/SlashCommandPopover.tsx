@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef } from "react"
-import { Flag, MessageSquareText, Package2 } from "lucide-react"
+import { Flag, MessageSquareText, Minimize2, Package2 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { normalizeSkillId } from "@/lib/skill-ids"
 import type { SkillMetadata } from "@/types"
@@ -104,7 +104,7 @@ export function SlashCommandPopover({
                     />
                   )
                 } else {
-                  const Icon = command.id === "btw" ? MessageSquareText : Flag
+                  const Icon = command.id === "btw" ? MessageSquareText : command.id === "compact" ? Minimize2 : Flag
                   return (
                     <button
                       key={command.id}

@@ -1403,6 +1403,70 @@ Use these exact headings:
 
 Use concise, high-information bullets. Preserve exact user corrections, file paths, symbols, commands, test results, errors, identifiers, configuration values, Git state, and unresolved decisions when they matter. Explicitly preserve unresolved contradictions between user requirements, current source code, tests, compiled artifacts, workflow reports, and claimed verification results. Do not let a later conclusion hide conflicting evidence. Treat any <previous-summary> as authoritative context: retain facts that are still true, update changed facts, and remove stale facts. If the latest request is complete, say so under Next Step instead of inventing work. Preserve the user's language for user-facing details. Do not include private reasoning, generic narrative, a verbatim transcript, or full code unless exact code is essential.`
 
+function createCompactionModels(
+  customConfig: Parameters<typeof getModelInstance>[0],
+  threadId: string,
+  retryHooks?: ModelRetryHooks,
+  maxRetryAttempts?: number
+) {
+  const contextCompactionModel = getModelInstance(
+    customConfig,
+    retryHooks,
+    maxRetryAttempts,
+    "context-compaction",
+    threadId
+  )
+  const recoveryMaxOutputTokens = Math.min(
+    customConfig.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+    CONTEXT_COMPACTION_RECOVERY_MAX_OUTPUT_TOKENS
+  )
+  const contextCompactionOverflowModel = getModelInstance(
+    { ...customConfig, maxOutputTokens: recoveryMaxOutputTokens },
+    retryHooks,
+    maxRetryAttempts,
+    "context-compaction",
+    threadId
+  )
+  return { contextCompactionModel, contextCompactionOverflowModel, recoveryMaxOutputTokens }
+}
+
+export async function manualCompactionOptions(
+  threadId: string,
+  workspacePath: string,
+  modelId: string | undefined,
+  projectHistory: (messages: BaseMessage[]) => BaseMessage[],
+  contextBudgetTokens?: number
+) {
+  const config = modelId ? getModelConfigByRef(modelId) : getAvailableModelConfigOrDefault()
+  if (!config?.apiKey || config.unavailableReason)
+    throw new Error(config?.unavailableReason || "请先选择可用的模型。")
+  const maxInputTokens = config.maxTokens ?? DEFAULT_MAX_TOKENS
+  const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
+  const summaryMaxOutputTokens = Math.min(maxOutputTokens, CONTEXT_COMPACTION_MAX_OUTPUT_TOKENS)
+  const { contextCompactionModel, contextCompactionOverflowModel, recoveryMaxOutputTokens } =
+    createCompactionModels(config, threadId)
+  const historyPathPrefix = path.join(
+    await getProjectThreadDataDirectory(workspacePath, threadId), "conversation_history"
+  )
+  return {
+    model: contextCompactionModel,
+    overflowModel: contextCompactionOverflowModel,
+    backend: new LocalSandbox({ rootDir: workspacePath, virtualMode: false, internalArtifactRoots: [historyPathPrefix] }),
+    historyPathPrefix,
+    projectSummaryHistory: projectHistory,
+    projectArchiveHistory: projectHistory,
+    summaryPrompt: CMB_COWORK_SUMMARY_PROMPT,
+    maxInputTokens,
+    summaryMaxOutputTokens,
+    overflowMaxOutputTokens: recoveryMaxOutputTokens,
+    summaryModelInputBudgetTokens: calculateModelInputBudgetTokens(maxInputTokens, summaryMaxOutputTokens),
+    postCompactionInputBudgetTokens: contextBudgetTokens === undefined
+      ? calculateModelInputBudgetTokens(maxInputTokens, maxOutputTokens)
+      : calculateContextCompactionBudget(maxInputTokens, maxOutputTokens, contextBudgetTokens).inputBudgetTokens,
+    trimTokensToSummarize: calculateSummaryOverflowRetryTargetTokens(maxInputTokens, summaryMaxOutputTokens)
+  }
+}
+
 interface ScopedMcpCapabilityService extends McpCapabilityService {
   invoke(
     idOrAlias: string,
@@ -4109,7 +4173,8 @@ export function consumeSkillNudge(threadId: string): boolean {
 
 async function getCheckpointerInternal(
   threadId: string,
-  waitForPendingClose: boolean
+  waitForPendingClose: boolean,
+  mutationOwner?: AbortSignal
 ): Promise<SqlJsSaver> {
   // Tombstone gate: never create (or hand out) a checkpointer for a deleted
   // thread — SqlJsSaver.setup() persists an empty snapshot, so a late caller
@@ -4135,7 +4200,7 @@ async function getCheckpointerInternal(
   const bornRetireEpoch = retireEpochOf(threadId)
   const releaseCheckpointOpen = pinForegroundCheckpointOpen(threadId)
   try {
-    await preemptBackgroundThreadMutation(threadId)
+    await preemptBackgroundThreadMutation(threadId, mutationOwner)
     if (isRetiredThreadId(threadId) || retireEpochOf(threadId) !== bornRetireEpoch) {
       throw new Error(`[Runtime] Thread was deleted while waiting to open its checkpoint: ${threadId}`)
     }
@@ -4205,7 +4270,8 @@ export async function getCheckpointer(threadId: string): Promise<SqlJsSaver> {
 
 export async function withCheckpointer<T>(
   threadId: string,
-  operation: (checkpointer: SqlJsSaver) => Promise<T>
+  operation: (checkpointer: SqlJsSaver) => Promise<T>,
+  mutationOwner?: AbortSignal
 ): Promise<T> {
   await waitForCheckpointerClose(threadId)
 
@@ -4213,7 +4279,7 @@ export async function withCheckpointer<T>(
   // either precedes us (and was awaited) or observes this pin and waits for it.
   const release = pinCheckpointer(threadId)
   try {
-    const checkpointer = await getCheckpointerInternal(threadId, false)
+    const checkpointer = await getCheckpointerInternal(threadId, false, mutationOwner)
     return await operation(checkpointer)
   } finally {
     release()
@@ -5766,24 +5832,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       confirmed: options.onAttachmentDeliveryConfirmed,
       rejected: options.onAttachmentDeliveryRejected
     } : undefined)
-  const contextCompactionModel = getModelInstance(
-    customConfig,
-    retryHooks,
-    maxRetryAttempts,
-    "context-compaction",
-    threadId
-  )
-  const recoveryMaxOutputTokens = Math.min(
-    customConfig.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
-    CONTEXT_COMPACTION_RECOVERY_MAX_OUTPUT_TOKENS
-  )
-  const contextCompactionOverflowModel = getModelInstance(
-    { ...customConfig, maxOutputTokens: recoveryMaxOutputTokens },
-    retryHooks,
-    maxRetryAttempts,
-    "context-compaction",
-    threadId
-  )
+  const { contextCompactionModel, contextCompactionOverflowModel, recoveryMaxOutputTokens } =
+    createCompactionModels(customConfig, threadId, retryHooks, maxRetryAttempts)
   const projectThreadDataDirectory = await getProjectThreadDataDirectory(workspacePath, threadId)
   const conversationHistoryPathPrefix = path.join(
     projectThreadDataDirectory,

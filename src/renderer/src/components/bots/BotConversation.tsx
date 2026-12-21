@@ -23,7 +23,7 @@ import {
   type BotTask
 } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
-import type { BotWorkApproval, BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
+import { canCompactBotWork, type BotWorkApproval, type BotWorkItem, type BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
 import { botTaskPreview, botVisualAdmissions } from "@/lib/bot-task-view"
@@ -480,6 +480,8 @@ export function BotConversation({
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       allowedSkillNames: bot.allowedSkillNames,
+      manualCompactionWorkId: client.hostId === "local" && work && work.botId === bot.id &&
+        !bot.archived && !bot.deleting && canCompactBotWork(work) ? work.id : undefined,
       ownerConversation: work?.conversation?.state === "bound" && (!userOwnsComposer || hasBoundWorkSettings),
       ...(work && !work.source ? {
         composerHeader: <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={linkControlOwner ? onOpenBot : undefined}

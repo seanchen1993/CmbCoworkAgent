@@ -1653,6 +1653,29 @@ async function testForkInheritsCheckpointSummaries(): Promise<void> {
       async () => new AIMessage("handled")
     )
     assert.equal(summaryCalls, 1, "provider usage from the fork must still drive compaction")
+
+    // The sidebar forks the latest checkpoint without an explicit checkpoint id.
+    const { compactIdleThread } = await import("../src/main/agent/manual-compaction.ts")
+    const { withCheckpointer } = await import("../src/main/agent/runtime.ts")
+    const { LocalSandbox } = await import("../src/main/agent/local-sandbox.ts")
+    const { FakeListChatModel } = await import("@langchain/core/utils/testing")
+    const result = await withCheckpointer(target, saver =>
+      compactIdleThread(saver, target, "", new AbortController().signal, async () => ({
+        model: new FakeListChatModel({ responses: ["MANUAL_HANDOFF"] }),
+        historyPathPrefix: targetHistory,
+        backend: new LocalSandbox({ rootDir: workspacePath, internalArtifactRoots: [targetHistory] })
+      }))
+    )
+    assert.equal(result, "completed")
+    const compactedFork = await forkThread({ sourceThreadId: target })
+    targetThreadIds.push(compactedFork.thread.thread_id)
+    assert.notEqual(compactedFork.sourceCheckpointId, latestId)
+    const compacted = await loadState(compactedFork.thread.thread_id)
+    const handoff = SummarizationEventSchema.parse(compacted._summarizationEvent)
+    assert.equal(handoff.cutoffIndex, latestMessages.length)
+    assert.match(String(handoff.summaryMessage.content), /MANUAL_HANDOFF/)
+    assert(handoff.filePath)
+    assert.match(await readFile(handoff.filePath, "utf8"), /LATEST_TAIL/)
   } finally {
     for (const target of [sourceThreadId, ...targetThreadIds]) {
       if (db.getThread(target)) db.deleteThread(target)

@@ -5,6 +5,7 @@ import type {
 import type { ConversationSubject } from "../shared/conversation-subject"
 import { createFileJobsBridge } from "./file-jobs"
 import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
+import type { ManualCompactionRequest, ManualCompactionResult } from "../shared/context-compaction-events"
 import type { CommitPushTarget } from "../shared/dashboard-commit-push"
 import type { DesignAttachmentApi, DesignAttachmentThreadApi } from "../shared/design-capability"
 import { DESIGN_ATTACHMENT_IPC } from "../shared/design-capability-ipc"
@@ -1230,6 +1231,10 @@ const api = {
     fork: (params: ThreadForkParams): Promise<ThreadForkResponse> => {
       return ipcRenderer.invoke("threads:fork", params)
     },
+    compact: (request: ManualCompactionRequest): Promise<ManualCompactionResult> =>
+      ipcRenderer.invoke("threads:compact", request),
+    cancelCompaction: (threadId: string, requestId: string): Promise<void> =>
+      ipcRenderer.invoke("threads:cancel-compaction", threadId, requestId),
     listForkableCheckpoints: (threadId: string, guard?: SidebarGuard): Promise<ForkableCheckpoint[]> => {
       return ipcRenderer.invoke("threads:list-forkable-checkpoints", threadId, guard)
     },
