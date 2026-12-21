@@ -998,6 +998,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   const error = vi.fn()
   const bindings = {
     input: "/btw What changed?",
+    attachmentQa: { active: false },
     presentedDelivery: { current: undefined },
     surface: "default",
     desktopBtw: true,
@@ -1082,6 +1083,14 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   `)
   return { ...evaluate(...Object.values(bindings), referencedDesignSnapshots), openSideQuestion, error }
 }
+
+it("blocks the ordinary composer and side routing during attachment QA", async () => {
+  const { submit, openSideQuestion } = bindSideSubmit({ attachmentQa: { active: true } })
+  const preventDefault = vi.fn()
+  expect(await submit({ preventDefault })).toBeUndefined()
+  expect(preventDefault).toHaveBeenCalled()
+  expect(openSideQuestion).not.toHaveBeenCalled()
+})
 
 it("shows the restored quote and cancellation control without Bot actions", () => {
   const markup = renderComposer({ draftBotReplyTo: { role: "assistant", id: "old", text: "旧结论" } })

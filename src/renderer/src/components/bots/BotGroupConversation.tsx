@@ -1,4 +1,5 @@
 import { useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
+import { useAttachmentQa } from "@/components/chat/useAttachmentQa"
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { botAttachmentSelections } from "../../../../shared/attachment-selection"
 import type { FileJobScope } from "../../../../shared/file-jobs"
@@ -1232,10 +1233,24 @@ function GroupComposer({
     inputIds: botPreflightFiles(draft.attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
     targetBotIds: targets, mentions: draft.mentions.map(m => ({ ...m, start: m.start - leading, end: m.end - leading })) } })
   const check = useGroupDeliveryCheck(client, requestKey, recipientError)
+  const attachmentQa = useAttachmentQa({
+    owner: draftKey,
+    scope: jobScope,
+    members: members.filter(bot => !bot.archived && !bot.deleting),
+    files: draft.attachments,
+    blocked: attaching || draft.sending || jobs.blocked || retrying,
+    policy: catalogPolicy
+  })
   return (
+    <>
+    {attachmentQa.panel && <div className="mx-auto my-3 w-full min-w-0 max-w-3xl px-4">
+      {attachmentQa.panel}
+    </div>}
     <form
       className="bot-group-composer"
-      onSubmit={send}
+      hidden={attachmentQa.active}
+      inert={attachmentQa.active}
+      onSubmit={attachmentQa.active ? event => event.preventDefault() : send}
       onKeyDown={(event) => {
         if (
           event.key === "Escape" &&
@@ -1324,6 +1339,7 @@ function GroupComposer({
           })}
         </ul>
       )}
+      {attachmentQa.trigger}
       {!retrying && draft.attachments.some(file => file.fairText || file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
         name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       <div
@@ -1398,5 +1414,6 @@ function GroupComposer({
         </p>
       )}
     </form>
+    </>
   )
 }

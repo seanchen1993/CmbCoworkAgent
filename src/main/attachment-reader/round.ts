@@ -18,6 +18,8 @@ export interface GrantedDocument {
 export interface ReaderPolicy {
   text: boolean
   image: boolean
+  /** Desktop allows a separately budgeted image and its bounded wrapper. */
+  desktop?: true
   visionToolResults: boolean
   requireSelectedFigures?: boolean
   limits?: ImageInputLimits
@@ -126,6 +128,7 @@ export class AttachmentReadRound {
   private readonly limits
   private readonly check
   private readonly signal
+  private readonly desktop: boolean
   private remaining: number
   private closed = false
   private busy = false
@@ -133,6 +136,7 @@ export class AttachmentReadRound {
   constructor(documents: readonly GrantedDocument[], policy: ReaderPolicy) {
     this.check = policy.assertCurrent
     this.signal = policy.signal
+    this.desktop = policy.desktop === true
     this.assertActive()
     if (!Number.isSafeInteger(policy.remainingTokens) || policy.remainingTokens <= 0)
       throw new Error(exhausted)
@@ -146,7 +150,7 @@ export class AttachmentReadRound {
         document.figures.every(
           (item) =>
             this.limits.estimatedTokensPerImage + readerImageOverhead(item.number) <=
-            Math.min(callLimit, this.remaining)
+            this.imageBudget(item.number)
         )
       if (policy.requireSelectedFigures) {
         for (const { size } of document.figures) {
@@ -164,8 +168,17 @@ export class AttachmentReadRound {
       const source = freezeGrant(document, policy.text, image)
       this.sources.set(source.directory.ref, source)
     }
-    if (bytes(this.directory()) > Math.min(perDirectory, this.remaining)) throw new Error(exhausted)
+    const directoryBudget = this.desktop ? perRound : perDirectory
+    if (bytes(this.directory()) > Math.min(directoryBudget, this.remaining))
+      throw new Error(exhausted)
     this.signal.addEventListener("abort", this.close, { once: true })
+  }
+
+  private imageBudget(number: number) {
+    const limit = this.desktop
+      ? this.limits.estimatedTokensPerImage + readerImageOverhead(number)
+      : callLimit
+    return Math.min(this.remaining, limit)
   }
 
   /** Any one advertised image must fit as the first tool result. Reserve
@@ -248,7 +261,10 @@ export class AttachmentReadRound {
   ) {
     const source = this.sources.get(request.ref)
     if (!source) throw new Error(denied)
-    const max = Math.min(this.remaining, callLimit)
+    const max =
+      "figureId" in request
+        ? this.imageBudget(request.figureId)
+        : Math.min(this.remaining, callLimit)
     // UTF-8 bytes conservatively bound the text and JSON wrapper for byte-level BPE.
     const wrap = (payload: unknown, positions: number[], imageCost = 0): Result => {
       const content = JSON.stringify(payload)

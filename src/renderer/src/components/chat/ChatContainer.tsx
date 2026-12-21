@@ -1,4 +1,5 @@
 import { releaseDraftDocuments, useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
+import { useAttachmentQa } from "./useAttachmentQa"
 import { appendDesignPrompt, editDesignDraftText, findDesignHandoffSkill, referencedDesignSnapshots, withoutDesignDirectives,
   validateDesignDraft, type DesignComposerHandoff } from "@/lib/design-attachment-handoff"
 import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
@@ -6711,6 +6712,22 @@ export function ChatContainer({
   const draftEndpointPolicy = JSON.stringify([modelPolicy, managedSessionModel, managedTurn?.attachmentRecipient?.modelRef,
     currentThread?.metadata?.botWorkModelRoutingMode, currentThread?.metadata?.model])
   const recipientId = managedTurn?.attachmentRecipient?.id ?? ""
+  const qaAvailable = visible && !deferWorkflowCardReads && !showCustomizeView && !readOnly && !composerReadOnly &&
+    selectionEntry && !scheduledTaskLoading && !scheduledTaskId && threadId !== "heartbeat" &&
+    (importScope?.kind === "bot"
+      ? surface === "bot" && (!importScope.workId ||
+          (managedTurn?.userOwnsComposer && importScope.workId === desktopWorkId))
+      : desktopImageSurface && !managedTurn && !currentThread?.metadata?.botLocalConversation &&
+        !currentThread?.metadata?.botId && !currentThread?.metadata?.botWorkId)
+  const attachmentQa = useAttachmentQa({
+    owner: inlineKey,
+    scope: !qaAvailable ? null : importScope?.kind === "thread"
+      ? { ...importScope, modelId: currentModel || undefined } : importScope,
+    files: attachments,
+    policy: draftEndpointPolicy,
+    blocked: fileJobs.blocked || attachmentLoading,
+    hasReferences: mentionedFiles.length > 0
+  })
   const botPreflight = managedTurn?.preflightAttachments
   const anchorParts = !v2WriteEnabled ? undefined : inlineEnabled ? inline.parts(input) :
     botPreflight ? loadBotEditorLayout("private:" + threadId, input)?.parts : undefined
@@ -7642,6 +7659,7 @@ export function ChatContainer({
     e: Pick<Event, "preventDefault">, defaultText = ""
   ): Promise<void> => {
     e.preventDefault()
+    if (attachmentQa.active) return
     const liveComposerSource = () => {
       const draft = threadContext.getThreadState(threadId)
       return imageComposerSource(draft, inlineEnabled
@@ -10156,7 +10174,7 @@ export function ChatContainer({
   }, [reconcileBotDrafts, botDraftReceiptRevision, queuedMessages, historyLoading, historyOnly])
 
   const handleKeyDown = (e: React.KeyboardEvent | KeyboardEvent): void => {
-    if (managedTurnRef.current?.composerReadOnlyReason) return
+    if (attachmentQa.active || managedTurnRef.current?.composerReadOnlyReason) return
     // IME composing (Chinese/Japanese/Korean) should not trigger submit on Enter
     const isComposing = ("nativeEvent" in e ? e.nativeEvent.isComposing : e.isComposing) || isComposingRef.current
     if (isComposing) return
@@ -12343,6 +12361,7 @@ export function ChatContainer({
               )}
             >
               {!historyOnly && <GitChangeNotice threadId={threadId} />}
+              {attachmentQa.panel}
               {composerReadOnly ? (
                 <div className="bot-task-readonly-footer max-w-3xl mx-auto relative">
                   {historyOnly ? (
@@ -12355,7 +12374,8 @@ export function ChatContainer({
                   ) : managedTurn?.composerHeader}
                 </div>
               ) : (
-              <form onSubmit={handleSubmit} className="max-w-3xl mx-auto relative">
+              <form onSubmit={handleSubmit} className="max-w-3xl mx-auto relative"
+                inert={attachmentQa.active} hidden={attachmentQa.active}>
                 <SlashCommandPopover
                   mode={slash.mode}
                   selectedIdx={slash.selectedIdx}
@@ -13000,6 +13020,11 @@ export function ChatContainer({
                           {totalPendingFileCount >= MAX_ATTACHMENTS && (
                             <span className="text-xs text-status-warning">已达到附件数量上限（{MAX_ATTACHMENTS} 个）</span>
                           )}
+                        </div>
+                      )}
+                      {attachmentQa.trigger && (
+                        <div className={cn("px-4 pt-2", composerRightClearanceClass)}>
+                          {attachmentQa.trigger}
                         </div>
                       )}
                       {(draftHasVisuals || attachments.some(file => file.selection || file.fileInfoOnly || (file.fairText && file.botInputId))) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={previewDelivery}

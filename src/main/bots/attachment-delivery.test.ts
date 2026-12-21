@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
+import { initializeQaHistory, QaHistory, revokeQaHistory } from "../desktop-reader/history"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { LocalBotHost } from "./host"
 import * as registry from "../models/registry"
@@ -48,6 +49,48 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it("revokes saved QA only after the Bot change commits and retries failed cross-DB cleanup", async () => {
+    const { db, store, a, b, c, group } = fixture()
+    const chat = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      chat.run("CREATE TABLE threads(thread_id TEXT PRIMARY KEY)")
+      initializeQaHistory(chat)
+      const records = new QaHistory(chat, {
+        thread: "group", domain: "test", group: group.id, bot: a.id, recipient: b.id
+      })
+      const id = await records.create(
+        [{ name: "one.txt", bytes: Buffer.from("one") }],
+        { model: "test", recipient: b.name, images: false },
+        { route: "route", projection: "same", version: "one" }, "question", () => {}
+      )
+      let unavailable = false
+      store.setQaCleanup(key => {
+        if (unavailable) throw new Error("chat database busy")
+        revokeQaHistory(chat, key)
+      })
+      const remove = () => store.saveGroup({ ...group, memberIds: [a.id, c.id] }, group)
+      db.run(`CREATE TRIGGER fail_late BEFORE UPDATE OF revision ON bot_meta
+        WHEN EXISTS(SELECT 1 FROM bot_qa_revocations)
+        BEGIN SELECT RAISE(ABORT, 'late failure'); END;`)
+      expect(remove).toThrow("late failure")
+      expect(store.getGroup(group.id).memberIds).toContain(b.id)
+      store.flushQaCleanup()
+      expect(await records.restore(id, () => {})).toHaveLength(1)
+      db.run("DROP TRIGGER fail_late")
+      unavailable = true
+      remove()
+      expect(store.getGroup(group.id).memberIds).not.toContain(b.id)
+      expect(() => store.flushQaCleanup()).toThrow("chat database busy")
+      expect(records.list()).toHaveLength(1)
+      const reopened = new BotStore(db)
+      reopened.setQaCleanup(key => revokeQaHistory(chat, key))
+      expect(records.list()).toEqual([])
+      expect(db.exec("SELECT count(*) FROM bot_qa_revocations")[0].values[0][0]).toBe(0)
+    } finally {
+      chat.close()
+      db.close()
+    }
+  })
   it("does not queue a fresh unbound route while the catalog is unavailable", () => {
     const { store, db, request, input, a, tasks } = fixture()
     try {

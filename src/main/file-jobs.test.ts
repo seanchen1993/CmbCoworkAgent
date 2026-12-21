@@ -18,6 +18,7 @@ import { getFileAttachmentParserClient } from "./file-attachment-parser/client"
 import { parseFileBytes } from "./file-parser"
 import * as delivery from "./ordinary-attachment-delivery"
 import * as workspace from "./workspace-chat-image"
+import { DesktopQuestions } from "./desktop-reader/controller"
 import { DraftDocumentSnapshots } from "./draft-document-snapshots"
 import { getDraftExcerpt } from "./draft-excerpts"
 import type { FileAttachment } from "../shared/file-attachment"
@@ -169,6 +170,42 @@ describe("file job IPC with native selection and workspace adapters", () => {
       expect(selectedBotFiles([input], selected.selections, true)).toEqual(selected)
     }
   )
+
+  it.each(["scan.png", "scan.docx"])("revokes the QA image lease with the actual %s draft", async filename => {
+    const local = { kind: "thread", threadId: "thread", workspacePath: root,
+      entry: "ordinary", fairText: true } as const
+    const bytes = Uint8Array.from(filename.endsWith("png") ? png : visualDocx([png])).buffer
+    const item = { attachmentId: crypto.randomUUID(), attempt: 1,
+      source: { kind: "bytes", filename, size: bytes.byteLength } }
+    const id = crypto.randomUUID()
+    database.run("CREATE TABLE chat_attachment_parser_key(id INTEGER PRIMARY KEY, secret BLOB)")
+    try {
+      vi.spyOn(workspace, "captureOrdinaryImageDraft").mockReturnValue({
+        root, identity: adapter.receiptOwner.incarnation, assertCurrent: vi.fn()
+      })
+      vi.spyOn(delivery, "ordinaryAttachmentTextBudget").mockResolvedValue({ chars: 96_000, textOnly: false })
+      vi.spyOn(getFileAttachmentParserClient(), "parse").mockImplementation(
+        (source, limit, _key, pixels, _signal, preview) =>
+          parseFileBytes(source.fileName, source.bytes, limit, pixels, false, undefined, source, preview)
+      )
+      vi.spyOn(images, "stageChatImage").mockResolvedValue({
+        image: { id, filename: "scan.png", width: 1, height: 1 },
+        filename: "scan.png", content: "", filePath: "", size: png.length, truncated: false, mimeType: "image/webp"
+      })
+      vi.spyOn(images, "getChatImageSize").mockReturnValue(png.length)
+      const owners = vi.spyOn(images, "draftChatImageBytes").mockReturnValue(png.length)
+      const publish = vi.spyOn(DesktopQuestions.prototype, "publish")
+      const [ticket] = await call("reserve", local, [item], initial) as FileJobTicket[]
+      await call("activate", ticket)
+      await call("run", ticket, bytes)
+      await call("accept", ticket)
+      const verify = publish.mock.calls[0][2]
+      verify()
+      expect(owners).toHaveBeenCalledWith("thread", [id])
+      owners.mockImplementation(() => { throw new Error("revoked") })
+      expect(verify).toThrow("revoked")
+    } finally { vi.restoreAllMocks() }
+  })
 
   it.each([[0, true], [1, true], [4, true], [0, false]] as const)(
     "checks ordinary auto selection with %i preview characters, image-only=%s",

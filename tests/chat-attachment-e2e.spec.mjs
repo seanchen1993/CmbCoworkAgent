@@ -14,6 +14,7 @@ const { buildAttachmentMessageParts } = requireTypeScript("../src/shared/attachm
 import { visualDocx, visualXlsx, visualPdf, visualPptx } from "./support/document-attachment-fixtures.mjs"
 import { selectDocumentImages, verifyBotJobs, verifyFileJobs, verifyInlineAttachment, verifyProjectJobs } from "./support/file-jobs-e2e.mjs"
 const root = resolve(import.meta.dirname, "..")
+const desktopQa = process.argv.includes("--desktop-qa")
 const botStopEarly = process.argv.includes("--bot-stop-early")
 const botLibrary = process.argv.includes("--bot-library")
 const botInlineOnly = botLibrary || botStopEarly || process.argv.includes("--bot-inline")
@@ -86,7 +87,7 @@ try {
   await page.setViewportSize({ width: 1024, height: 600 })
   await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
   const bytes = await sharp({ create: { width: 12, height: 6, channels: 3, background: "blue" } }).png().toBuffer()
-  if (fairFiles || formats || cardsOnly || largeFiles || onlyFileJobs || inlineOnly || botInlineOnly || botMatrixOnly) await verifySentImageHistory(page, profile, bytes)
+  if (desktopQa || fairFiles || formats || cardsOnly || largeFiles || onlyFileJobs || inlineOnly || botInlineOnly || botMatrixOnly) await verifySentImageHistory(page, profile, bytes)
   else await verifyAllAttachments(page, bytes)
 } finally {
   try {
@@ -292,6 +293,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       for await (const part of request) raw += part
       const body = JSON.parse(raw)
       modelRequests.push(body)
+      if (desktopQa && body.tools?.some(t => ["read_attachment_text", "view_attachment_image"].includes(t.function?.name))) {
+        const { answerQuestion } = await import("./support/desktop-qa-e2e.mjs")
+        answerQuestion(body, response)
+        return
+      }
       const latest = body.messages?.filter(m => m.role === "user").at(-1)?.content
       if (selectionOnly && JSON.stringify(latest ?? "").includes("D42_REDIRECT")) {
         if (request.url === "/forbidden") response.writeHead(400).end()
@@ -383,6 +389,16 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       await api.models.setDefault(model)
       await api.routing.setMode("pinned")
     }, `http://127.0.0.1:${server.address().port}/v1`)
+    if (desktopQa) {
+      const { verifyDesktopQa } = await import("./support/desktop-qa-e2e.mjs")
+      return await verifyDesktopQa({ app, page, workspacePath, png: bytes, requests: modelRequests,
+        baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
+        restart: async () => {
+          await app.close()
+          app = await launchFixture()
+          return app
+        } })
+    }
     if (cardsOnly) {
       await configureTextEndpoint(page, server.address().port)
       await verifyAttachmentCards(page, workspacePath, bytes, modelRequests, () => dropConnection())

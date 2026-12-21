@@ -84,6 +84,7 @@ export interface DraftSearchResult {
 }
 
 export interface FileJobsApi {
+  attachmentQa?: import("./attachment-qa").AttachmentQaApi
   readDraftExcerpt?(scope: FileJobScope, file: FileAttachment): Promise<Omit<DraftExcerpt, "search"> | null>
   searchDraft?(scope: FileJobScope, file: FileAttachment, request: DraftSearchRequest): Promise<DraftSearchResult | null>
   readDraftDocument?(ticket: FileJobTicket): Promise<DraftDocumentSnapshot | null>

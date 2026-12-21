@@ -1,4 +1,5 @@
 import { runSchemaMigration } from "./schema-migration"
+import { initializeQaHistory } from "../desktop-reader/history"
 import { initializeFileJobReceipts } from "./file-job-receipts"
 import { initializeSidebar, forgetThreadPins } from "./sidebar-pins"
 import { DESIGN_PUSH_GRANTS_SCHEMA } from "../services/design/capabilities/push-grant-repository"
@@ -480,6 +481,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     )
   `)
 
+  initializeQaHistory(db)
   db.run(TURN_FILES_SCHEMA)
   db.run(`
     CREATE TABLE IF NOT EXISTS thread_messages (

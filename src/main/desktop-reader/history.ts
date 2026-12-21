@@ -1,0 +1,264 @@
+import { createHash, randomUUID } from "node:crypto"
+import { setImmediate as yieldTask } from "node:timers/promises"
+import type {
+  AttachmentQaRecord,
+  AttachmentQaSummary,
+  AttachmentQaTurn
+} from "../../shared/attachment-qa"
+import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+
+type Db = NativeSqliteAdapter
+export type QaFile = { name: string; bytes: Uint8Array }
+export type QaOwner = {
+  domain: string
+  thread: string
+  bot?: string
+  group?: string
+  work?: string
+  recipient?: string
+  importerAllowed?: (bot: string) => boolean
+}
+export type QaSeal = { route: string; projection: string; version: string }
+const chunk = 512 * 1024
+const limit = 512 * 1024 * 1024
+const lifetime = 30 * 86400000
+const denied = "附件问答已过期、损坏或不属于当前会话"
+export function checksum(bytes: Uint8Array | string) {
+  return createHash("sha256").update(bytes).digest("hex")
+}
+
+export function initializeQaHistory(db: Db) {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS attachment_qa(
+      id TEXT PRIMARY KEY, domain TEXT NOT NULL, thread TEXT NOT NULL,
+      bot TEXT, target TEXT, group_id TEXT, work TEXT,
+      expires INTEGER NOT NULL, size INTEGER NOT NULL, info TEXT NOT NULL,
+      seal TEXT NOT NULL, manifest TEXT NOT NULL, published INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS qa_owner ON attachment_qa(domain, expires);
+    CREATE TABLE IF NOT EXISTS attachment_qa_chunks(
+      id TEXT NOT NULL, file_no INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL,
+      PRIMARY KEY(id, file_no, part)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS attachment_qa_turns(
+      id TEXT NOT NULL, number INTEGER NOT NULL, turn TEXT NOT NULL,
+      PRIMARY KEY(id, number)
+    ) WITHOUT ROWID;
+    CREATE TRIGGER IF NOT EXISTS qa_thread_delete AFTER DELETE ON threads BEGIN
+      DELETE FROM attachment_qa WHERE thread=OLD.thread_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS qa_delete AFTER DELETE ON attachment_qa BEGIN
+      DELETE FROM attachment_qa_chunks WHERE id=OLD.id;
+      DELETE FROM attachment_qa_turns WHERE id=OLD.id;
+    END;
+  `)
+  // Only run on application startup. A staging row never represents a submitted question.
+  db.run("DELETE FROM attachment_qa WHERE published=0 OR expires<=?", [Date.now()])
+}
+
+export type QaRevocation = { bot: string; group?: string } | { group: string } | { work: string }
+
+export function revokeQaHistory(db: Db, key: QaRevocation) {
+  if ("work" in key) db.run("DELETE FROM attachment_qa WHERE work=?", [key.work])
+  else if (!("bot" in key)) db.run("DELETE FROM attachment_qa WHERE group_id=?", [key.group])
+  else if (key.group)
+    db.run("DELETE FROM attachment_qa WHERE group_id=? AND (bot=? OR target=?)", [
+      key.group,
+      key.bot,
+      key.bot
+    ])
+  else db.run("DELETE FROM attachment_qa WHERE bot=? OR target=?", [key.bot, key.bot])
+}
+
+export class QaHistory {
+  constructor(
+    private db: Db,
+    private owner: QaOwner,
+    private now = Date.now
+  ) {}
+
+  private row(id: string) {
+    const row = this.db.exec(
+      "SELECT info,seal,manifest,bot FROM attachment_qa WHERE id=? AND domain=? AND published=1 AND expires>?",
+      [id, this.owner.domain, this.now()]
+    )[0]?.values[0]
+    if (!row || !this.visible(row[3])) throw new Error(denied)
+    return row
+  }
+
+  verify(id: string, seal: QaSeal) {
+    if (this.row(id)[1] !== JSON.stringify(seal))
+      throw new Error("文件解析版本、可读范围或模型配置已改变，请重新添加附件")
+  }
+
+  private visible(importer: unknown) {
+    const allowed = this.owner.importerAllowed
+    return !allowed || (typeof importer === "string" && allowed(importer))
+  }
+
+  list(): AttachmentQaSummary[] {
+    this.db.run("DELETE FROM attachment_qa WHERE expires<=?", [this.now()])
+    return (
+      this.db.exec(
+        "SELECT info,bot FROM attachment_qa WHERE domain=? AND published=1 ORDER BY expires DESC LIMIT 64",
+        [this.owner.domain]
+      )[0]?.values ?? []
+    )
+      .filter(([, bot]) => this.visible(bot))
+      .map(([value]) => JSON.parse(String(value)))
+  }
+
+  read(id: string): AttachmentQaRecord {
+    const summary = JSON.parse(String(this.row(id)[0]))
+    const rows = this.db.exec("SELECT turn FROM attachment_qa_turns WHERE id=? ORDER BY number", [
+      id
+    ])
+    return { ...summary, turns: (rows[0]?.values ?? []).map(([t]) => JSON.parse(String(t))) }
+  }
+
+  remove(id: string) {
+    this.db.run("DELETE FROM attachment_qa WHERE id=? AND domain=?", [id, this.owner.domain])
+  }
+
+  async restore(id: string, check: () => void) {
+    const manifest: { name: string; size: number; sha: string }[] = JSON.parse(
+      String(this.row(id)[2])
+    )
+    const files: QaFile[] = []
+    let total = 0
+    if (!Array.isArray(manifest) || !manifest.length || manifest.length > 8) throw new Error(denied)
+    for (const { name, size, sha } of manifest) {
+      if (
+        !Number.isSafeInteger(size) ||
+        size < 1 ||
+        size > 50 * 1024 * 1024 ||
+        (total += size) > 100 * 1024 * 1024
+      )
+        throw new Error(denied)
+      const bytes = new Uint8Array(size)
+      const hash = createHash("sha256")
+      for (let offset = 0; offset < size; offset += chunk) {
+        check()
+        const data = this.db.exec(
+          "SELECT data FROM attachment_qa_chunks WHERE id=? AND file_no=? AND part=?",
+          [id, files.length, offset / chunk]
+        )[0]?.values[0]?.[0]
+        if (!(data instanceof Uint8Array) || data.length !== Math.min(size - offset, chunk))
+          throw new Error(denied)
+        bytes.set(data, offset)
+        hash.update(data)
+        await yieldTask()
+      }
+      if (hash.digest("hex") !== sha) throw new Error(denied)
+      files.push({ name, bytes })
+    }
+    check()
+    this.row(id)
+    return files
+  }
+
+  // Stage bounded chunks outside the publish transaction. Never hold the main
+  // application's write transaction across a yield or an IPC call.
+  async create(
+    files: readonly QaFile[],
+    details: Pick<AttachmentQaSummary, "model" | "recipient" | "images">,
+    seal: QaSeal,
+    question: string,
+    check: () => void
+  ) {
+    const id = randomUUID()
+    const created = this.now()
+    const info = {
+      ...details,
+      id,
+      files: files.map((f) => f.name),
+      created,
+      expires: created + lifetime
+    }
+    const size = files.reduce((sum, f) => sum + f.bytes.length, 0)
+    const { domain, thread, bot, group, work, recipient } = this.owner
+    check()
+    this.db.run("DELETE FROM attachment_qa WHERE expires<=?", [created])
+    const [used, count, local] = this.db.exec(
+      "SELECT coalesce(sum(size),0),count(*),sum(domain=?) FROM attachment_qa",
+      [domain]
+    )[0].values[0]
+    if (size + Number(used) > limit || Number(count) >= 512 || Number(local) >= 64)
+      throw new Error("附件问答存储已满，请先删除不再需要的问答")
+    this.db.run(
+      `INSERT INTO attachment_qa
+      (id,domain,thread,bot,target,group_id,work,expires,size,info,seal,manifest)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [
+        id,
+        domain,
+        thread,
+        bot ?? null,
+        recipient ?? null,
+        group ?? null,
+        work ?? null,
+        info.expires,
+        size,
+        JSON.stringify(info),
+        JSON.stringify(seal),
+        "[]"
+      ]
+    )
+    try {
+      const manifest: { name: string; size: number; sha: string }[] = []
+      for (const { name, bytes } of files) {
+        const hash = createHash("sha256")
+        for (let offset = 0; offset < bytes.length; offset += chunk) {
+          check()
+          const data = bytes.subarray(offset, offset + chunk)
+          hash.update(data)
+          this.db.run(
+            `INSERT INTO attachment_qa_chunks SELECT id,?,?,? FROM attachment_qa
+            WHERE id=? AND published=0`,
+            [manifest.length, offset / chunk, data, id]
+          )
+          if (!this.db.getRowsModified()) throw new Error(denied)
+          await yieldTask()
+        }
+        manifest.push({ name, size: bytes.length, sha: hash.digest("hex") })
+      }
+      check()
+      this.db.withImmediateWriteTransaction(() => {
+        this.db.run("UPDATE attachment_qa SET published=1,manifest=? WHERE id=? AND published=0", [
+          JSON.stringify(manifest),
+          id
+        ])
+        if (!this.db.getRowsModified()) throw new Error(denied)
+        this.begin(id, question)
+      })
+      return id
+    } catch (error) {
+      this.remove(id)
+      throw error
+    }
+  }
+
+  begin(id: string, question: string) {
+    this.row(id)
+    const count = Number(
+      this.db.exec("SELECT count(*) FROM attachment_qa_turns WHERE id=?", [id])[0].values[0][0]
+    )
+    if (count >= 64) throw new Error("本组问答已达 64 轮，请新建附件问答")
+    this.db.run("INSERT INTO attachment_qa_turns VALUES(?,?,?)", [
+      id,
+      count + 1,
+      JSON.stringify({ question, status: "unknown", evidence: [] })
+    ])
+    return count + 1
+  }
+
+  finish(id: string, number: number, turn: AttachmentQaTurn) {
+    this.row(id)
+    this.db.run("UPDATE attachment_qa_turns SET turn=? WHERE id=? AND number=?", [
+      JSON.stringify(turn),
+      id,
+      number
+    ])
+    if (!this.db.getRowsModified()) throw new Error(denied)
+  }
+}

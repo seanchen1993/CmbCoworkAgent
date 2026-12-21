@@ -2135,6 +2135,16 @@ export class LocalBotHost {
     return budgets.length ? Math.min(...budgets) : 0
   }
 
+  assertDesktopReaderReady() {
+    this.requireRunning()
+    this.store.flushQaCleanup()
+  }
+
+  desktopReaderEndpoint(botId: string, workId?: string) {
+    this.requireRunning()
+    return this.store.attachmentEndpoint!(this.getBot(botId), workId ? this.getWork(botId, workId) : null, false)
+  }
+
   workspaceMentionEndpoint(botId: string, workId?: string) {
     this.requireRunning()
     // The mention preview uses this endpoint only if the whole draft contains images.

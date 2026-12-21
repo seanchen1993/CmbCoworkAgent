@@ -1,7 +1,8 @@
 import { deliveredHistoryInputs } from "./provider-input-projection"
 import { pendingBotSnapshotPaths } from "./file-job-recovery"
 import { sweepBotImageInputs } from "./image-import"
-import { getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
+import { revokeQaHistory } from "../desktop-reader/history"
+import { getDb, getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { createBotNotificationDispatcher } from "./notification-dispatch"
 import { BotError } from "../../shared/bots/contracts"
@@ -319,6 +320,7 @@ export function getLocalBotHost(): LocalBotHost {
         },
         buildEventContext
       )
+    store.setQaCleanup(key => revokeQaHistory(getDb(), key))
     const reclaimImageInputs = () => sweepBotImageInputs(root => [...store.managedImageSnapshotPaths(root), ...pendingBotSnapshotPaths()])
       .catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
     void reclaimImageInputs()

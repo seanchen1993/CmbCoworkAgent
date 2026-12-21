@@ -492,6 +492,43 @@ function checkDesktopFileLimits(files: readonly BotInputFile[], excerpts?: BotAt
 }
 
 export class BotStore {
+  private qaCleanup?: (key: import("../desktop-reader/history").QaRevocation) => void
+  private qaQueued = false
+
+  // The control DB and chat DB are distinct. Never delete chat data until
+  // the outermost control transaction commits. Retry before allowing QA.
+  setQaCleanup(clean: NonNullable<BotStore["qaCleanup"]>) {
+    this.qaCleanup = clean
+    this.tryQaCleanup()
+  }
+
+  revokeAttachmentQa(key: import("../desktop-reader/history").QaRevocation) {
+    this.db.run("INSERT OR IGNORE INTO bot_qa_revocations(scope) VALUES(?)", [JSON.stringify(key)])
+    this.qaQueued = true
+  }
+
+  flushQaCleanup() {
+    if (this.db.inTransaction || !this.qaCleanup)
+      throw new BotError("CONFLICT", "附件问答正在核对访问权限，请稍后重试")
+    for (const row of this.rows("SELECT scope FROM bot_qa_revocations")) {
+      const scope = String(row.scope)
+      this.qaCleanup(JSON.parse(scope))
+      this.db.run("DELETE FROM bot_qa_revocations WHERE scope=?", [scope])
+    }
+  }
+
+  private tryQaCleanup() {
+    if (!this.qaCleanup || this.db.inTransaction) return
+    this.qaQueued = false
+    try {
+      this.flushQaCleanup()
+    } catch {
+      // The command already committed. Leave the revocation durable and
+      // fail closed in the QA adapter until the next successful retry.
+      console.warn("[Bots] 附件问答清理待重试")
+    }
+  }
+
   /** The desktop host supplies the same model catalog policy used at dispatch. */
   attachmentEndpoint?: (bot: BotDefinition, work: BotWorkItem | null, hasImages: boolean,
     frozenModelId?: string) => AttachmentEndpoint
@@ -589,6 +626,7 @@ export class BotStore {
   ) {
     this.transaction(() => {
       db.run(`
+      CREATE TABLE IF NOT EXISTS bot_qa_revocations (scope TEXT PRIMARY KEY NOT NULL);
       CREATE TABLE IF NOT EXISTS bot_meta (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
       INSERT OR IGNORE INTO bot_meta VALUES (1, 0);
       CREATE TABLE IF NOT EXISTS bot_activity (
@@ -1139,15 +1177,17 @@ export class BotStore {
   private transaction<T>(body: () => T): T {
     const savepoint = `bot_control_${++this.transactionSerial}`
     this.db.run(`SAVEPOINT ${savepoint}`)
+    let result: T
     try {
-      const result = body()
+      result = body()
       this.db.run(`RELEASE SAVEPOINT ${savepoint}`)
-      return result
     } catch (error) {
       this.db.run(`ROLLBACK TO SAVEPOINT ${savepoint}`)
       this.db.run(`RELEASE SAVEPOINT ${savepoint}`)
       throw error
     }
+    if (this.qaQueued && this.qaCleanup) this.tryQaCleanup()
+    return result
   }
 
   private changed(): void {
@@ -2067,6 +2107,7 @@ export class BotStore {
         throw new BotError("CONFLICT", "任务删除阶段已变化，请核对原回执。")
       const next = { ...latest, phase }
       if (phase === "deleted") {
+        this.revokeAttachmentQa({ work: record.workId })
         clearBotWorkInputHistory(this.db, record)
         this.db.run("UPDATE bot_work_items SET detached=1,goal='',updated_at=? WHERE id=?", [this.now(), record.workId])
         // Transfers own separate receipts in the receiving work. Main-chat inputs
@@ -3522,6 +3563,7 @@ export class BotStore {
       this.mock.removeBot(id)
       this.im.removeBot(id)
       this.db.run("DELETE FROM bots WHERE id=?", [id])
+      this.revokeAttachmentQa({ bot: id })
       this.db.run("DELETE FROM bot_activity WHERE kind='bot' AND id=?", [id])
       this.changed()
     })
@@ -10851,6 +10893,7 @@ export class BotStore {
         }
         const stoppedHandoffs = new Set<string>()
         for (const id of prior.memberIds.filter((id) => !group.memberIds.includes(id))) {
+          this.revokeAttachmentQa({ group: group.id, bot: id })
           this.db.run(`UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentAccessRevoked',json('true'))
             WHERE bot_id=? AND json_extract(origin_json,'$.groupId')=? AND json_extract(origin_json,'$.groupInputFiles')=1`, [id, group.id])
           this.db.run(`UPDATE bot_group_attachment_attempts SET revoked=1,
@@ -10939,6 +10982,7 @@ export class BotStore {
       this.db.run("DELETE FROM bot_group_image_inputs WHERE group_id=?", [id])
       this.db.run("DELETE FROM bot_group_messages WHERE group_id=?", [id])
       this.db.run("DELETE FROM bot_groups WHERE id=?", [id])
+      this.revokeAttachmentQa({ group: id })
       this.db.run("DELETE FROM bot_group_discussions WHERE group_id=?", [id])
       this.db.run("DELETE FROM bot_activity WHERE kind='group' AND id=?", [id])
       this.changed()

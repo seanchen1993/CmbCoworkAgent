@@ -25,25 +25,44 @@ interface ParserHost {
   sheetRange?: SheetRange
 }
 const invalid = "原件或解析范围无法核实，请重新选择"
-const limit = "附件索引超过安全上限，请缩小范围"
+export const projectionLimit = "附件索引超过安全上限，请缩小范围"
 const pieceUnits = 440 // Reserve room for escaped text, location and tool framing.
 const maxPieces = 100_000
+
+/** One allowance for a serial batch. Discard it on failure. */
+export class ProjectionBudget {
+  private pieces = 0
+  private textBytes = 0
+  private imageBytes = 0
+
+  passage(text: string, location: string) {
+    this.textBytes += Buffer.byteLength(text) + Buffer.byteLength(location) + 256
+    if (++this.pieces > maxPieces || this.textBytes > 128 * 1024 * 1024)
+      throw new Error(projectionLimit)
+  }
+
+  figure(size: number) {
+    if ((this.imageBytes += size) > MAX_ATTACHMENT_EMBEDDED_BYTES) throw new Error(projectionLimit)
+  }
+}
 
 class IndexBuilder implements PassageObserver {
   readonly passages: { number: number; location: string; text: string }[] = []
   private pieces: string[] = []
   private pending = ""
-  private used = 0
   splitTail = false
 
-  constructor(private readonly check: () => void) {}
+  constructor(
+    private readonly check: () => void,
+    private readonly budget: ProjectionBudget
+  ) {}
 
   append(value: string) {
     if (!value) return
     const data = this.pending + value
     let start = 0
     while (data.length - start > pieceUnits) {
-      if (this.pieces.length + this.passages.length >= maxPieces) throw new Error(limit)
+      if (this.pieces.length + this.passages.length >= maxPieces) throw new Error(projectionLimit)
       let end = start + pieceUnits
       if (/[\uD800-\uDBFF]/.test(data[end - 1])) end--
       this.pieces.push(data.slice(start, end))
@@ -62,9 +81,7 @@ class IndexBuilder implements PassageObserver {
         const at = this.splitTail
           ? location + "，字符 " + start + "–" + (start + text.length - 1)
           : location
-        this.used += Buffer.byteLength(text) + Buffer.byteLength(at) + 256
-        if (this.passages.length >= maxPieces || this.used > 128 * 1024 * 1024)
-          throw new Error(limit)
+        this.budget.passage(text, at)
         this.passages.push({ number: this.passages.length + 1, text, location: at })
         start += text.length
       }
@@ -104,7 +121,7 @@ async function normalize(bytes: Uint8Array, extension: string, check: () => void
       .toBuffer()
     if (webp.length <= 2 * 1024 * 1024) return webp
   }
-  throw new Error(limit)
+  throw new Error(projectionLimit)
 }
 
 /** Runs only in the service's isolated, externally time-limited parser. No file
@@ -132,14 +149,55 @@ export async function indexProtectedSource(
     throw new Error(invalid)
   const original = Uint8Array.from(source.original)
   if (createHash("sha256").update(original).digest("hex") !== sha256) throw new Error(invalid)
-  const builder = new IndexBuilder(check)
+  const { missing, ...projection } = await parseSourceProjection(name, original, sha256, {
+    check,
+    budget: new ProjectionBudget(),
+    sheetRange: host.sheetRange,
+    risk(kind) {
+      if (kind === "pdf" && host.allowPdfTextLayer !== true)
+        throw new Error("请先确认允许使用可能含不可见文字的 PDF 文字层")
+      if (kind === "pptx" && host.allowUncroppedSlides !== true)
+        throw new Error("请先确认允许读取幻灯片中的未裁剪图片")
+    }
+  })
+  check()
+  return {
+    snapshot: {
+      name,
+      operation,
+      sha256,
+      consent,
+      parserVersion: "protected-1",
+      original,
+      ...projection
+    },
+    missing
+  }
+}
+
+/** Consumes the parser's private, exact-length buffer. Carries no service identity or grant. */
+export async function parseSourceProjection(
+  name: string,
+  original: Uint8Array<ArrayBuffer>,
+  sha256: string,
+  options: {
+    check(): void
+    risk(kind: "pdf" | "pptx"): void
+    budget: ProjectionBudget
+    sheetRange?: SheetRange
+  }
+) {
+  const { check, budget, sheetRange } = options
+  const builder = new IndexBuilder(check, budget)
   const missing: string[] = []
   const figures: { number: number; webp: Uint8Array }[] = []
   let completeTail = false
   const ext = extname(name).toLowerCase()
-  if (host.sheetRange && ![".xls", ".xlsx"].includes(ext)) throw new Error(invalid)
+  if (sheetRange && ![".xls", ".xlsx"].includes(ext)) throw new Error(invalid)
   if (isChatImagePath(name)) {
-    figures.push({ number: 1, webp: await normalize(original, ext, check) })
+    const webp = await normalize(original, ext, check)
+    budget.figure(webp.length)
+    figures.push({ number: 1, webp })
   } else {
     let excerpt: DraftExcerpt | undefined
     const parsed = await parseFileBytes(
@@ -153,63 +211,39 @@ export async function indexProtectedSource(
       (preview) => {
         excerpt = preview.excerpt
       },
-      host.sheetRange ? undefined : builder
+      sheetRange ? undefined : builder
     )
     check()
     if (parsed.fileInfoOnly || !excerpt || excerpt.sha256 !== sha256) throw new Error(invalid)
-    if (host.sheetRange) {
+    if (sheetRange) {
       // Publish only a selected cell projection. The stored original is never a
       // fallback if the rectangle is invalid, hidden, incomplete or later revoked.
-      const selected = resolveSheetRange(excerpt.workbook, host.sheetRange)
+      const selected = resolveSheetRange(excerpt.workbook, sheetRange)
       builder.append(selected.text)
       builder.end(selected.location, true)
       return {
-        snapshot: {
-          name,
-          operation,
-          sha256,
-          consent,
-          parserVersion: "protected-1",
-          original,
-          passages: builder.passages,
-          figures: [],
-          completeTail: false
-        },
+        passages: builder.passages,
+        figures,
+        completeTail: false,
         missing: ["仅开放 " + selected.location + "，不含其他区域和图片。"]
       }
     }
     const images = parsed.documentImages ?? []
     if (images.length !== (parsed.embeddedImageCount ?? 0)) throw new Error(invalid)
-    if (ext === ".pdf" && builder.passages.length && host.allowPdfTextLayer !== true)
-      throw new Error("请先确认允许使用可能含不可见文字的 PDF 文字层")
-    if (ext === ".pptx" && images.length && host.allowUncroppedSlides !== true)
-      throw new Error("请先确认允许读取幻灯片中的未裁剪图片")
+    if (ext === ".pdf" && builder.passages.length) options.risk("pdf")
+    if (ext === ".pptx" && images.length) options.risk("pptx")
     if (excerpt.unavailable) missing.push(excerpt.unavailable)
     if (builder.splitTail) missing.push("末段跨越多个片段，请按范围读取。")
     completeTail = !!excerpt.tail && !builder.splitTail && builder.passages.length > 0
-    let total = 0
     for (const image of images) {
       if (image.index !== figures.length || image.sourceIndex !== image.index)
         throw new Error(invalid)
       const webp = await normalize(new Uint8Array(image.bytes), image.extension, check)
-      if ((total += webp.length) > MAX_ATTACHMENT_EMBEDDED_BYTES) throw new Error(limit)
+      budget.figure(webp.length)
       figures.push({ number: image.index + 1, webp })
     }
   }
   check()
   if (!builder.passages.length && !figures.length) throw new Error(invalid)
-  return {
-    snapshot: {
-      name,
-      operation,
-      sha256,
-      consent,
-      parserVersion: "protected-1",
-      original,
-      passages: builder.passages,
-      figures,
-      completeTail
-    },
-    missing
-  }
+  return { passages: builder.passages, figures, completeTail, missing }
 }

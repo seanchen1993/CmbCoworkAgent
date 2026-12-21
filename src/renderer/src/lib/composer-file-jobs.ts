@@ -1,4 +1,5 @@
 import { rememberDraftDocument } from "./draft-document-tickets"
+import { rememberQaImport } from "./attachment-qa"
 import { initializeDraftSelection } from "./draft-selection"
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
@@ -451,6 +452,7 @@ export class ComposerFileJobs {
         tagged.draftJobWorkspace = workspacePath
       }
       rememberDraftDocument(tagged, ticket)
+      rememberQaImport(tagged, ticket, scope)
       this.transfers.set(id, () => retract(id))
       ComposerFileJobs.saving.set(this.key, this)
       this.patch(id, { state: "saving", receiptToken: ticket.token, receiptScope: scope })

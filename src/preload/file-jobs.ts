@@ -14,6 +14,15 @@ export function createFileJobsBridge(): FileJobsApi {
     setTimeout(() => { canPaste = false }, 0)
   }, true)
   return {
+    attachmentQa: process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1" ? undefined : {
+      list: target => ipcRenderer.invoke("file-jobs:qa-list", target),
+      read: (target,id) => ipcRenderer.invoke("file-jobs:qa-read", target, id),
+      remove: (target,id) => ipcRenderer.invoke("file-jobs:qa-remove", target, id),
+      prepare: (target,session,source) => ipcRenderer.invoke("file-jobs:qa-prepare", target, session, source),
+      ask: (session,sequence,question,images) => ipcRenderer.invoke("file-jobs:qa-ask", session, sequence, question, images),
+      close: session => ipcRenderer.invoke("file-jobs:qa-close", session),
+      release: ticket => ipcRenderer.invoke("file-jobs:qa-release", ticket)
+    },
     readDraftExcerpt: (scope, file) => ipcRenderer.invoke("file-jobs:read-excerpt", scope, file),
     searchDraft: (scope, file, request) => ipcRenderer.invoke("file-jobs:search-draft", scope, file, request),
     readDraftDocument: ticket => ipcRenderer.invoke("file-jobs:read-document", ticket),

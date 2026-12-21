@@ -774,6 +774,23 @@ export function registerBotFileHandlers(
     return {
       receiptOwner: { threadId, workspacePath: workspace, incarnation: lease.incarnation },
       assertCurrent: assertOwner,
+      qaRecipient(recipient) {
+        assertOwner()
+        host.assertDesktopReaderReady()
+        const target = recipient ?? bot.id
+        const room = group && host.getGroup(group)
+        const member = host.getBot(target)
+        const current = work && host.getWork(bot.id, work.id)
+        if (member.archived || member.deleting || member.hostId !== "local" ||
+            (room ? room.deleting || !room.memberIds.includes(target) || !room.memberIds.includes(bot.id)
+              : target !== bot.id) ||
+            (current && (!current.userControl || current.userControl.stopping ||
+              current.deletionCommitted || current.deletionPending || current.source ||
+              current.audienceKey !== "desktop" ||
+              (current.conversation && current.conversation.state !== "bound"))))
+          throw new Error("请检查当前 Bot 成员和会话控制权")
+        return { name: member.name, endpoint: () => host.desktopReaderEndpoint(target, work?.id) }
+      },
       assertPreviewInput(id) {
         if (!id || !lookupDraftInput(id)) throw new BotError("CONFLICT", "附件已不属于当前会话")
       },

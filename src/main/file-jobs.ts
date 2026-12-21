@@ -1,4 +1,5 @@
 import { getDb } from "./db"
+import { DesktopQuestions } from "./desktop-reader/controller"
 import { fileJobReceiptScope, matchFileJobHandoffs, type FileJobReceiptOwner, type PendingFileJob } from "./db/file-job-receipts"
 import { acceptFileJobs, beginFileJob, recoverPendingFileJobs, rollbackPendingFileJob } from "./file-job-recovery"
 import { draftChatImageBytes, discardChatDraftImage, getChatImageSize, stageChatImage } from "./chat-images"
@@ -33,6 +34,11 @@ export { fitDocumentExcerpt } from "./attachment-allocation"
 
 export interface FileJobAdapter {
   receiptOwner: FileJobReceiptOwner
+  qaRecipient?(recipient?: string): {
+    name: string
+    endpoint: () => import("../shared/attachment-delivery").AttachmentEndpoint
+  }
+  qaModel?(): Promise<() => import("../shared/attachment-delivery").AttachmentEndpoint>
   seal?(file: FileAttachment): string
   assertCurrent(): void
   assertPreviewInput?(id: string | undefined): void
@@ -89,6 +95,21 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
     receiptOwner: { threadId, workspacePath: draft.root, incarnation: draft.identity },
     seal: file => ordinaryDocumentSeal(threadId, draft, file),
     assertCurrent: draft.assertCurrent,
+    async qaModel() {
+      const { ordinaryAttachmentEndpoint } = await import("./ordinary-attachment-delivery")
+      const routing = () => {
+        const metadata = JSON.parse(draft.assertCurrent().metadata || "{}")
+        const entry = metadata.harnessFeature ? "feature" : metadata.harnessProjectSession ? "project" : "ordinary"
+        if (entry !== scope.entry) throw new Error("会话入口已改变")
+        return JSON.stringify([metadata.model, metadata.harnessFeature, metadata.harnessProjectSession])
+      }
+      const key = routing()
+      const endpoint = await ordinaryAttachmentEndpoint(threadId, draft, scope.modelId)
+      return () => {
+        if (key !== routing()) throw new Error("会话模型已变更")
+        return endpoint(false)
+      }
+    },
     async textBudget(images) { return (await this.textPlan!(images)).chars },
     async textPlan(images) {
       const { ordinaryAttachmentTextBudget } = await import("./ordinary-attachment-delivery")
@@ -179,6 +200,11 @@ async function snapshot(location: Location) {
 
 export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | null) {
   const jobs = new FileJobManager()
+  const questions = new DesktopQuestions(ipc, getWindow, (scope, event, check) => {
+    scopeKey(event.sender.id, scope)
+    watch(event)
+    return captureAdapter(scope, event, check)
+  })
   const candidates = new DraftTextCandidates()
   const documents = new DraftDocumentSnapshots()
   type Pick = Awaited<ReturnType<typeof snapshot>> & {
@@ -193,6 +219,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   // Bound reservations while paths are being authorized, before they enter the execution queue.
   let preparing = 0
   const expire = () => {
+    questions.sweep()
     candidates.expire()
     pendingDocumentPreviews.expire()
     documents.expire()
@@ -211,6 +238,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     if (!watched.has(owner)) {
       watched.add(owner)
       const clear = () => {
+        questions.sweep(owner)
         candidates.clearOwner(owner)
         pendingDocumentPreviews.expire(Date.now(), owner)
         documents.expire(Date.now(), owner)
@@ -231,6 +259,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   })
   ipc.handle("file-jobs:release-document", (event, ticket: FileJobTicket) => {
     win(event)
+    questions.release(event.sender.id, ticket)
     documents.release(event.sender.id, ticket)
     draftExcerpts.releaseDocument(event.sender.id, ticket)
   })
@@ -397,7 +426,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         }
         tasks.push({ item, size, imageOnly: isChatImagePath(filename), textBudget: images => adapter.textBudget?.(images) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS,
           publishPreview(ticket, file) {
-            if (!pending || file.image || file.fileInfoOnly) return
             const input = file.botInputId
             const ids = attachmentImages(file).map(ref => ref.id)
             const assertCurrent = () => {
@@ -405,6 +433,10 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               adapter.assertPreviewInput?.(input)
               if (ids.length && scope.kind === "thread") draftChatImageBytes(scope.threadId, ids)
             }
+            // QA also covers standalone images. Revoking the staged image or Bot
+            // input must invalidate its ticket even if renderer release never arrives.
+            questions.publish(ticket, file, assertCurrent)
+            if (!pending || file.image || file.fileInfoOnly) return
             documents.remember(owner, ticket, pending, assertCurrent)
             if (excerpt && selectionEntry) {
               draftExcerpts.remember({ owner, draft, ticket, assertCurrent, entry: selectionEntry,
@@ -429,8 +461,14 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
             return adapter.rollback(file)
           },
           begin: token => beginFileJob({ token, scope, owner: adapter.receiptOwner }),
-          releasePending: token => rollbackPendingFileJob(token, adapter.recoverUnaccepted),
-          recordHandoff: (tickets, durable) => acceptFileJobs({ scope, owner: adapter.receiptOwner }, tickets, durable),
+          releasePending: token => {
+            questions.rollback(token)
+            return rollbackPendingFileJob(token, adapter.recoverUnaccepted)
+          },
+          recordHandoff: (tickets, durable) => {
+            acceptFileJobs({ scope, owner: adapter.receiptOwner }, tickets, durable)
+            questions.accept(tickets)
+          },
           async run(input, maxLength, signal, jobToken, textLimitWithImages) {
             const assertCurrent = () => { signal.throwIfAborted(); check() }
             assertCurrent()
@@ -442,6 +480,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
                 if (fingerprint(opened) !== saved.identity) throw new Error("文件已变更，请重新选择")
                 const raw = await readStableFileHandleBounded(opened, saved.size, signal)
                 assertCurrent()
+                questions.retain(owner, scope, adapter, jobToken, filename, raw)
                 const attachment = await adapter.run({ item, filename, bytes: Uint8Array.from(raw).buffer, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, selectionEntry, onPreview })
                 try {
                   await opened.assertPathIdentity()
@@ -455,6 +494,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               } finally { await opened.close() }
             }
             if (!(input instanceof ArrayBuffer) || input.byteLength !== size) throw new Error("附件大小已变更，请重新选择")
+            questions.retain(owner, scope, adapter, jobToken, filename, new Uint8Array(input))
             return adapter.run({ item, filename, bytes: input, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, selectionEntry, onPreview })
           } })
       }
@@ -493,6 +533,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   return () => {
     clearInterval(timer)
     clearInterval(retryRollback)
+    questions.dispose()
     for (const owner of watched) {
       pendingDocumentPreviews.expire(Date.now(), owner)
       draftExcerpts.expire(Date.now(), owner)
