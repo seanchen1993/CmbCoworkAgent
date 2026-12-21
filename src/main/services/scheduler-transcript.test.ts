@@ -4,10 +4,22 @@ import { tmpdir } from "node:os"
 import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest"
 import type { ScheduledTask } from "../types"
+import { IDLE_MODEL_OUTSIDE_HOURS_MESSAGE } from "../../shared/idle-model-service-window"
 
 const fixture = vi.hoisted(() => ({
   path: "",
   task: {} as ScheduledTask,
+  routingMode: "pinned" as "pinned" | "auto",
+  resolveModel: vi.fn(),
+  ultra: {
+    id: "maodou-ultra",
+    ref: "builtin:maodou-ultra",
+    source: "builtin",
+    model: "ultra",
+    transport: "idle-gateway",
+    idleModelEnvironment: "production",
+    apiKey: "test-key"
+  },
   stream: undefined as
     | undefined
     | ((input: { messages: HumanMessage[] }) => AsyncIterable<unknown>),
@@ -22,7 +34,7 @@ vi.mock("../storage", () => ({
   getMemorySessionOptInMigrationState: () => ({ migrated: true }),
   markMemorySessionOptInMigrated: vi.fn(),
   getScheduledTasks: () => [fixture.task],
-  getGlobalRoutingMode: () => "pinned",
+  getGlobalRoutingMode: () => fixture.routingMode,
   updateScheduledTaskRunResult: fixture.result,
   setScheduledTaskEnabled: vi.fn(),
   addTaskRunRecord: vi.fn(),
@@ -46,14 +58,21 @@ vi.mock("electron", () => ({
     ]
   }
 }))
-vi.mock("../models/registry", () => ({ getModelConfigByRef: () => null }))
+vi.mock("../models/registry", () => ({
+  getModelConfigByRef: (ref: string) => (ref === fixture.ultra.ref ? fixture.ultra : null),
+  getModelConfigs: () => [fixture.ultra],
+  toModelRef: (config: typeof fixture.ultra) => config.ref
+}))
 vi.mock("../routing", () => ({
-  resolveModel: async () => null,
+  resolveModel: fixture.resolveModel,
   rememberRoutingDecision: vi.fn(),
   rememberRoutingFeedback: vi.fn()
 }))
 vi.mock("../agent/trace/collector", () => ({
   TraceCollector: class {
+    setModelId = vi.fn()
+    setModelName = vi.fn()
+    setRoutingTrace = vi.fn()
     finish = async () => {}
   }
 }))
@@ -86,6 +105,9 @@ afterAll(async () => {
 })
 beforeEach(() => {
   vi.restoreAllMocks()
+  fixture.resolveModel.mockReset().mockResolvedValue(null)
+  fixture.routingMode = "pinned"
+  fixture.ultra.idleModelEnvironment = "production"
   fixture.events = []
   fixture.terminalMessages = []
   fixture.result.mockClear()
@@ -112,6 +134,63 @@ function currentThreadId(): string {
     .find((event) => event.channel.startsWith("scheduler:stream:"))!
     .channel.slice("scheduler:stream:".length)
 }
+
+it.each([
+  ["action", "pinned", "production", "21:59:59", false],
+  ["action", "auto", "production", "22:00:00", true],
+  ["reminder", "pinned", "production", "06:59:59", true],
+  ["reminder", "auto", "production", "07:00:00", false],
+  ["action", "auto", "uat", "12:00:00", true]
+] as const)(
+  "checks Ultra on %s execution with %s routing in %s at %s",
+  async (kind, mode, env, time, allowed) => {
+    const routing = await vi.importActual<typeof import("../routing")>("../routing")
+    fixture.resolveModel.mockImplementationOnce(routing.resolveModel)
+    fixture.routingMode = mode
+    fixture.ultra.idleModelEnvironment = env
+    fixture.task.modelId = fixture.ultra.ref
+    fixture.task.taskType = kind
+    fixture.stream = async function* () {
+      yield ["messages", [new AIMessageChunk({ id: "a", content: "done" }), {}]]
+    }
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      vi.setSystemTime(new Date(`2026-11-04T${time}+08:00`))
+      await runTaskNow(fixture.task.id)
+      if (allowed) {
+        expect(fixture.createAgentRuntime).toHaveBeenCalledWith(
+          expect.objectContaining({ modelId: fixture.ultra.ref })
+        )
+        expect(fixture.result).toHaveBeenCalledWith(fixture.task.id, "ok", null)
+      } else {
+        expect(fixture.createAgentRuntime).not.toHaveBeenCalled()
+        expect(fixture.result).toHaveBeenCalledWith(
+          fixture.task.id,
+          "error",
+          IDLE_MODEL_OUTSIDE_HOURS_MESSAGE
+        )
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  }
+)
+
+it.each(["builtin:idle-ultra", "custom:maodou-ultra"])(
+  "keeps global routing for %s",
+  async (modelId) => {
+    fixture.routingMode = "auto"
+    fixture.task.modelId = modelId
+    fixture.stream = async function* () {
+      yield ["messages", [new AIMessageChunk({ id: "a", content: "done" }), {}]]
+    }
+    await runTaskNow(fixture.task.id)
+    expect(fixture.resolveModel).toHaveBeenCalledWith(
+      expect.objectContaining({ routingMode: "auto" })
+    )
+    expect(fixture.result).toHaveBeenCalledWith(fixture.task.id, "ok", null)
+  }
+)
 
 it.each(["complete", "cancel", "error"])(
   "persists displayed answer and reasoning before %s settles an already hydrated task",

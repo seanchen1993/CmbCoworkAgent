@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { FolderOpen } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { scheduledTaskModelSelection } from "@/lib/scheduled-task-models"
 import {
   Dialog,
   DialogContent,
@@ -71,23 +72,17 @@ export function CreateScheduledTaskDialog(props: {
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (open) {
-      Promise.all([window.api.models.list(), window.api.models.getDefault()])
-        .then(([configs, defaultModelId]) => {
-          const list = configs
-            .filter((config) => config.available)
-            .map((config) => ({ id: config.id, name: config.name }))
-          const fallbackModelId =
-            list.find((model) => model.id === defaultModelId)?.id ?? list.at(0)?.id ?? ""
-          setModels(list)
-          if (!editTask) {
-            setModelId(fallbackModelId)
-          } else if (!editTask.modelId || !list.some((model) => model.id === editTask.modelId)) {
-            setModelId(fallbackModelId)
-          }
-        })
-        .catch(console.error)
-    }
+    if (!open) return
+    let cancelled = false
+    Promise.all([window.api.models.list(), window.api.models.getDefault()])
+      .then(([configs, defaultModelId]) => {
+        if (cancelled) return
+        const selection = scheduledTaskModelSelection(configs, defaultModelId, editTask?.modelId)
+        setModels(selection.models)
+        setModelId(selection.modelId)
+      })
+      .catch(console.error)
+    return () => { cancelled = true }
   }, [open, editTask])
 
   useEffect(() => {
