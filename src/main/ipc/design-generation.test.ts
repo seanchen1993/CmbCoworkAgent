@@ -272,6 +272,26 @@ describe("local design import workspace", () => {
       .resolves.toMatchObject({ workspacePath: path.join(workspacePath, "ds_standalone") })
   })
 
+  it("reuses the requirement directory for an empty prompt but protects a saved draft", async () => {
+    const event = openWindow()
+    const destination = createRequirementWorkspaceFixture()
+    const id = setSnapshot(fs.mkdtempSync(path.join(mocks.root, "empty-")))
+    mocks.snapshot!.state.requirementOrigin = { kind: "prompt", generationScope: "full" }
+    mocks.handlers.get("design:session-open")!(event, id, { preserveWorkspace: true })
+    const bind = mocks.handlers.get("design:session-requirement-workspace")!
+    const request = { id, expectedWorkspaceRevision: 0, requirementWorkspace: { source: "last-work-dir" } }
+    mocks.snapshot!.state.inputValue = "保留这份草稿"
+    await expect(bind(event, request)).resolves.toMatchObject({ status: "confirmation-required" })
+    expect(mocks.setWorkspace).not.toHaveBeenCalled()
+    mocks.snapshot!.state.inputValue = ""
+    mocks.setWorkspace.mockImplementationOnce((_id, workspacePath) =>
+      ({ ...mocks.snapshot!, workspacePath, workspaceRevision: 1 }))
+    await expect(bind(event, request)).resolves.toMatchObject({
+      status: "ready", snapshot: { workspacePath: destination, workspaceRevision: 1 }
+    })
+    expect(fs.readFileSync(path.join(destination, "prd.md"), "utf8")).toBe("# Requirement")
+  })
+
   it("checks revision and confirmation before moving a requirement design's context", async () => {
     const event = openWindow()
     const destination = createRequirementWorkspaceFixture()

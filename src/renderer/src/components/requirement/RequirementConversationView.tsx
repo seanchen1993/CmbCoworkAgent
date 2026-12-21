@@ -607,7 +607,9 @@ function RequirementConversationSession({
       const existingEntry = listRequirementDesignEntries(requirement.id).find((entry) =>
         getRequirementDesignFilePaths(entry).includes(designEntry.requirementFilePath)
       )
-      openRequirementDesign(existingEntry ? { ...existingEntry, workspacePath: designEntry.workspacePath } : designEntry)
+      openRequirementDesign(existingEntry ? {
+        ...existingEntry, workspacePath: designEntry.workspacePath, previewThreadId: designEntry.previewThreadId
+      } : designEntry)
     },
     [buildPrototypeDesignEntry, requirement.id]
   )
@@ -703,7 +705,8 @@ function RequirementConversationSession({
               const designEntry = buildPrototypeDesignEntry(functionInfo)
               const existing = existingEntries.get(designEntry.requirementFilePath)
               return existing && !designEntry.preserveDesignWorkspace
-                ? { ...existing, workspacePath: designEntry.workspacePath } : designEntry
+                ? { ...existing, workspacePath: designEntry.workspacePath, previewThreadId: designEntry.previewThreadId }
+                : designEntry
             })
         ].filter(
           (entry, index, entries) =>

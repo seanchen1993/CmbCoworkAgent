@@ -640,6 +640,12 @@ try {
             previewPath: `/templates/${i + 1}.html`,
             previewHtml: `<h1>模板内容 ${i + 1}</h1>`
           })),
+        readRequirementDesignPage: async ({ sessionId }: { sessionId: string }) => ({
+          success: true, pages: [{
+            pageKey: "workspace-page", title: "来源页面", state: "ready", snapshotToken: "token",
+            selector: { kind: "html", sessionId, variationId: null }, generationScope: "full"
+          }]
+        }),
         storeHtml: async () => ({ ok: true }),
         getArtifactPackageInfo: async () => ({ success: true, filePath: "/workspace/design.html", relatedFileCount: 0 }),
         saveArtifact: async (id: string) => ({ success: true, filePath: `/workspace/${id}.html` }),
@@ -723,12 +729,20 @@ try {
         ]
       },
       workspace: {
+        readFilePreview: async ({ source }: { source: { threadId: string; filePath: string; workspacePathKind: string } }) => {
+          if (source.threadId !== "req-thread" || source.workspacePathKind !== "absolute" ||
+              !source.filePath.startsWith("/workspace/requirement-shared/prd/")) throw new Error("需求工作目录不匹配")
+          if (!source.filePath.endsWith("/a.md")) return { success: false, errorCode: "workspace-unavailable" }
+          return { success: true, content: "# PRD", size: 5, contentBytes: 5, hasMore: false }
+        },
         get: async () => { await (window as unknown as { recordChatWorkspaceCall: (method: string) => Promise<void> }).recordChatWorkspaceCall("get"); throw new Error("Design must not read the Chat workspace") },
         select: async () => { await (window as unknown as { recordChatWorkspaceCall: (method: string) => Promise<void> }).recordChatWorkspaceCall("select"); throw new Error("Design must not open the Chat workspace picker") },
         set: async () => { await (window as unknown as { recordChatWorkspaceCall: (method: string) => Promise<void> }).recordChatWorkspaceCall("set"); throw new Error("Design must not write the Chat workspace") }
       },
       requirements: {
         list: async () => [],
+        getWorkDir: async () => "/workspace/previous-requirements",
+        selectWorkDir: async () => ({ success: true, workDir: "/workspace/manual-requirements" }),
         updateFunctionHtml: async (payload: unknown) => {
           importFixture.requirementSyncs.push(payload)
           return { success: true }
@@ -771,7 +785,9 @@ try {
           ]
         }),
         readText: async (path: string) =>
-          path.startsWith(captureWorkspace + "/")
+          path === "/workspace/requirement-shared/prd/a.md"
+            ? { success: false, errorCode: "PROTECTED" }
+            : path.startsWith(captureWorkspace + "/")
             ? (window as unknown as { readFrameFixture: (file: string) => Promise<unknown> }).readFrameFixture(path)
             : path.endsWith(".css")
             ? { success: true, content: "h1{color:rgb(12,34,56)}" }
@@ -1539,6 +1555,7 @@ try {
     }
     const local: RequirementDesignEntry = {
       requirementId: "req-shared-workspace", requirementName: "需求目录回归",
+      previewThreadId: "req-thread",
       functionName: "功能 A", workspacePath: "/workspace/requirement-shared",
       requirementFilePath: "/workspace/requirement-shared/prd/a.md", htmlId: "", prompt: "制作页面"
     }
@@ -1560,6 +1577,8 @@ try {
     const created = manager.list().filter((item) => [local, grouped, full].some(entry => entry.functionName === item.title))
     assert.equal(created.length, 3)
     assert.ok(created.every(({ id }) => manager.get(id).workspacePath === local.workspacePath))
+    const first = manager.get(created.find(item => item.title === local.functionName)!.id)
+    assert.equal(first.state.attachedFiles?.[0].content, "# PRD")
 
     const existing = "ds_required_legacy"
     const original = "/workspace/legacy-design"
@@ -1599,6 +1618,24 @@ try {
     assert.equal(manager.get(existing).workspacePath, local.workspacePath)
     assert.equal(manager.get(existing).state.inputValue, "用户保留的草稿")
     assert.equal((await page.evaluate(id => window.designAssociation(id), existing))?.workspacePath, local.workspacePath)
+
+    const sourceId = "ds_requirement_source"
+    manager.create({
+      id: sourceId, meta: { id: sourceId, title: "来源设计", createdAt: 1, updatedAt: 1 },
+      workspacePath: original, workspacePolicyVersion: 1,
+      state: { ...createDesignState(), generationState: "done", html: "<h1>来源页面</h1>",
+        artifactPath: original + "/.cmb-design/" + sourceId + "_design-main/index.html" }
+    })
+    await enter({ ...local, htmlId: sourceId, preserveDesignWorkspace: true })
+    const generate = page.getByRole("button", { name: "生成需求", exact: true })
+    await generate.click()
+    const dialog = page.getByRole("dialog", { name: "从设计生成需求" })
+    await dialog.getByText(original, { exact: true }).waitFor()
+    await dialog.getByRole("button", { name: "更换目录" }).click()
+    await dialog.getByText("/workspace/manual-requirements", { exact: true }).waitFor()
+    await dialog.getByRole("button", { name: "取消" }).click()
+    await dialog.waitFor({ state: "detached" })
+    assert.equal(manager.get(sourceId).workspacePath, original)
 
     const quick = await page.evaluate(() => window.quickStartDesign())
     assert.equal(quick.workspacePath, lastRequirementDirectory)

@@ -33,7 +33,7 @@ import {
   type ConfiguredRendererRoot
 } from "../services/renderer-file-read-auth"
 import { canonicalPathKey, readPathProvenance, type PathProvenance } from "../services/workspace-metadata"
-import { canonicalRequirementDesignDirectory } from "../services/design/session-workspace"
+import { canonicalRequirementDesignDirectory, designWorkspaceIsInside } from "../services/design/session-workspace"
 import type { DesignRequirementWorkspace } from "../../shared/managed-design-session"
 import {
   isSupportedRequirementBackgroundFileName,
@@ -856,10 +856,18 @@ function validatedDesignWorkspace(directory: string, proof?: PathProvenance): st
   return canonical
 }
 
-function configuredDesignWorkDir(index: RequirementsIndexFile): string | null {
+async function configuredDesignWorkDir(index: RequirementsIndexFile): Promise<string | null> {
   const directory = index.lastWorkDir?.trim()
-  return directory ? validatedDesignWorkspace(directory,
-    readPathProvenance(directory, index.lastWorkDirProvenance)) : null
+  if (!directory) return null
+  // A remembered directory may have disappeared with its parent requirement.
+  // An explicit binding or a replaced directory must still pass validation.
+  try {
+    await fs.lstat(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
+  }
+  return validatedDesignWorkspace(directory, readPathProvenance(directory, index.lastWorkDirProvenance))
 }
 
 function localDesignWorkspace(item: RequirementIndexItem, expected?: string): string {
@@ -913,7 +921,7 @@ export async function resolveRequirementDesignWorkspace(target: DesignRequiremen
           directory = getRequirementWorkspacePath(parent, target.requirementId, target.title)
           if (path.relative(directory, legacy)) throw new Error("无法验证原需求空间工作目录")
         } else {
-          const parent = configuredDesignWorkDir(index)
+          const parent = await configuredDesignWorkDir(index)
           if (!parent) return null
           directory = getRequirementWorkspacePath(parent, target.requirementId, target.title)
           const archive = path.dirname(directory)
@@ -2575,6 +2583,12 @@ async function deleteRequirement(reqId: string, guardWorkspaceDeletion?: (root: 
 
   assertNoDesignTurn(normalizedReqId)
   const workspace = getRequirementDeletionRoot(item)
+  // A design sharing this root can create another requirement under requirements/.
+  // That archive still belongs to the child after the design moves or is deleted.
+  if (list.some((other) => other.reqId !== normalizedReqId &&
+      designWorkspaceIsInside(workspace, getRequirementRoot(other)))) {
+    throw new Error("该工作目录中还有其他需求，请先迁出或删除其中的需求")
+  }
   const releases: Array<() => void> = []
   try {
     if (guardWorkspaceDeletion) releases.push(guardWorkspaceDeletion(workspace))

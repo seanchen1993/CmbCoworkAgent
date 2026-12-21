@@ -244,6 +244,40 @@ describe("DesignPackageService & lifecycle", () => {
     expect(migratedMeta.htmlPath).toBe(migrated.newArtifactPath)
   })
 
+  it("moves only one design between a workspace and its nested requirement archive", async () => {
+    const parent = fs.realpathSync(makeTempDir())
+    const child = path.join(parent, "requirements", "req-child")
+    const html = path.join(".cmb-design", "ds_move_design-main", "index.html")
+    const context = path.join(".cmb-design", "ds_move", "context", "input.md")
+    const sibling = path.join(".cmb-design", "ds_other_design-main", "index.html")
+    const write = (root: string, name: string, content: string) => {
+      const file = path.join(root, name)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, content)
+    }
+    write(parent, html, "page")
+    write(parent, context, "input")
+    write(parent, sibling, "parent design")
+    write(child, sibling, "child design")
+    write(child, "prd/overview.md", "# PRD")
+    const service = new DesignPackageService()
+    for (const [from, to] of [[parent, child], [child, parent]]) {
+      const move = await service.migrateSessionArtifacts({
+        sessionId: "ds_move", oldWorkspacePath: from, newWorkspacePath: to,
+        artifactPath: path.join(from, html), requireVacantDestination: true
+      })
+      await move.commitCleanup()
+      expect(move.newArtifactPath).toBe(path.join(to, html))
+      expect(fs.readFileSync(path.join(to, html), "utf8")).toBe("page")
+      expect(fs.readFileSync(path.join(to, context), "utf8")).toBe("input")
+      expect(fs.existsSync(path.join(from, html))).toBe(false)
+      expect(fs.existsSync(path.join(from, context))).toBe(false)
+      expect(fs.readFileSync(path.join(parent, sibling), "utf8")).toBe("parent design")
+      expect(fs.readFileSync(path.join(child, sibling), "utf8")).toBe("child design")
+      expect(fs.readFileSync(path.join(child, "prd/overview.md"), "utf8")).toBe("# PRD")
+    }
+  })
+
   it.each([false, true])("rebases mixed workspace aliases without removing files (package: %s)", async (packaged) => {
     const workspace = makeTempDir()
     const alias = path.join(makeTempDir(), "workspace-alias")

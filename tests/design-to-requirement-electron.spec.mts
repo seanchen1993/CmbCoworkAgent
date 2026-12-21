@@ -117,6 +117,7 @@ try {
     },
     bundle: true,
     outfile: entry,
+    define: { "import.meta.url": "__filename", "import.meta.env": "{}" },
     platform: "node",
     format: "cjs",
     packages: "external"
@@ -327,6 +328,37 @@ try {
     assert.match(shared.protectedDeletion.error, /仍被设计使用/)
     await assert.rejects(readFile(shared.file))
     assert.equal(await readFile(shared.siblingFile, "utf8"), "ds_forward_sibling")
+    const roundTrip = await page.evaluate(async ({ workDir, state }) => {
+      const invoke = window.electron.ipcRenderer.invoke
+      const inspected = await invoke("design:read-requirement-design-page", {
+        mode: "inspect", sessionId: "ds_handoff"
+      }) as import("../src/shared/requirement-design-source").DesignRequirementSourceInspectResult
+      if (!inspected.success) throw new Error(inspected.error)
+      const { selector, snapshotToken } = inspected.pages[0]
+      const created = await invoke("requirements:create", {
+        systemId: "test", title: "设计生成需求", workDir,
+        source: { type: "text", fileName: "", design: {
+          commandId: "test-round-trip", duplicatePolicy: "create-another", pages: [{ selector, snapshotToken }]
+        } }
+      }) as Awaited<ReturnType<typeof window.api.requirements.create>>
+      if (!created.success || !created.requirement) throw new Error(created.error)
+      const { reqId, requirementPath } = created.requirement
+      const id = "ds_round_trip"
+      const empty = await invoke("design:session-create", {
+        id, meta: { id, kind: "prompt", title: "Empty", createdAt: 1, updatedAt: 1 }, state
+      }) as DesignSessionSnapshot
+      await invoke("design:session-open", id, { preserveWorkspace: true })
+      const bound = await invoke("design:session-requirement-workspace", {
+        id, expectedWorkspaceRevision: empty.workspaceRevision,
+        requirementWorkspace: { source: "local", requirementId: reqId, workspacePath: requirementPath }
+      }) as import("../src/shared/managed-design-session").DesignRequirementWorkspaceResult
+      return { requirementPath, bound, workDir: await invoke("requirements:get-work-dir") }
+    }, { workDir: shared.root.workspacePath!, state: createDesignState() })
+    assert.equal(roundTrip.workDir, shared.root.workspacePath)
+    assert.equal(resolve(roundTrip.requirementPath, "../.."), shared.root.workspacePath)
+    assert.equal(roundTrip.bound.status, "ready")
+    assert.equal(roundTrip.bound.snapshot.workspacePath, roundTrip.requirementPath)
+    assert.match(await readFile(join(roundTrip.requirementPath, "source/design/context.md"), "utf8"), /runs\//)
     await page.evaluate(() => window.electron.ipcRenderer.invoke("fixture:remove-live"))
     const archived = await readPrototype()
     assert(archived.success, archived.success ? undefined : archived.error)

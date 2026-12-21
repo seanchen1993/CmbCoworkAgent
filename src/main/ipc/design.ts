@@ -4053,11 +4053,15 @@ export function registerDesignHandlers(
           probeLegacyDesignWorkspace(id, current.workspacePath, state.artifactPath, app.getPath("userData")) ||
           (current.workspacePath && fs.existsSync(current.workspacePath) &&
             workspaces.assertArtifactDirectories(canonicalDesignDirectory(current.workspacePath), id)))
+        // Every new prompt has an origin, even before the user enters any content.
+        const hasImport = state.requirementOrigin && state.requirementOrigin.kind !== "prompt"
+        const selection = state.creationSelection
+        const hasSelection = selection && (selection.template.mode !== "none" || selection.requirement.mode !== "none")
         const hasContent = hasSavedContent || Boolean(state.canvas || state.html || state.artifactPath ||
           state.artifactPackage || state.draftPreview || state.brief || state.inputValue.trim() ||
           state.attachedFiles?.length || state.attachedImage || state.attachedCanvasImages?.length ||
           state.attachedPageAssets?.length || state.codeContext?.length || state.messages.length ||
-          state.variations.length || state.retryPrompt || state.requirementOrigin)
+          state.variations.length || state.retryPrompt || hasImport || hasSelection)
         if (hasContent && !confirmation)
           return { status: "confirmation-required", destination, seq: current.seq }
         const release = workspaces.beginBinding(destination)

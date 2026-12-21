@@ -1786,6 +1786,29 @@ describe("Requirement Mode design workspaces", () => {
     }
   })
 
+  it("preserves a nested requirement after its source design leaves the shared workspace", async () => {
+    const workDir = realpathSync(mkdtempSync(join(tempHome, "design-nested-")))
+    const create = async (workDir: string, title: string) => {
+      const result = await handlers.get("requirements:create")!(null, {
+        systemId: "test", title, workDir, source: { type: "text", fileName: "" }
+      }) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+      expect(result.success).toBe(true)
+      return result.requirement
+    }
+    const parent = await create(workDir, "原需求")
+    const child = await create(parent.requirementPath, "设计生成的需求")
+    const prd = join(child.requirementPath, "prd", "keep.md")
+    writeFileSync(prd, "# Nested PRD")
+    const remove = handlers.get("requirements:delete")!
+    await expect(remove(null, parent.reqId)).resolves.toMatchObject({
+      success: false, error: expect.stringContaining("其他需求")
+    })
+    expect(readFileSync(prd, "utf8")).toBe("# Nested PRD")
+    await expect(remove(null, child.reqId)).resolves.toMatchObject({ success: true })
+    await expect(remove(null, parent.reqId)).resolves.toMatchObject({ success: true })
+    await expect(requirements.resolveRequirementDesignWorkspace({ source: "last-work-dir" })).resolves.toBeNull()
+  })
+
   it("checks workspace occupancy before requirements:delete touches a PRD", async () => {
     const workDir = realpathSync(mkdtempSync(join(tempHome, "design-delete-")))
     const created = await handlers.get("requirements:create")!(null, {

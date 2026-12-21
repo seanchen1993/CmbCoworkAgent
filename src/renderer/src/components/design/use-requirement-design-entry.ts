@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react"
 import { readStoredRequirementPersona } from "@/components/requirement/requirement-persona"
+import { readRequirementWorkspaceTextFile } from "@/lib/requirement-workspace-text"
+import { MAX_DESIGN_ATTACHMENT_CHARS, MAX_DESIGN_FILE_BYTES } from "../../../../shared/file-attachment"
 
 import {
   getRequirementDesignFilePaths,
@@ -21,8 +23,6 @@ export type ActiveRequirementDesignEntry = RequirementDesignEntry & {
   bindingReady: boolean
 }
 
-const REQUIREMENT_ATTACHMENT_MAX_CHARS = 24_000
-
 type CreateRequirementSession = (
   meta?: Partial<SessionMeta>,
   options?: {
@@ -35,17 +35,29 @@ type CreateRequirementSession = (
   }
 ) => Promise<DesignSessionSnapshot>
 
-// 将功能 PRD 转换为设计模式原有的附件结构，复用既有附件展示与上下文同步流程。
-async function readRequirementAttachment(
+async function readRequirementDocument(
   filePath: string,
-  defaultDirectoryPath?: string
-): Promise<FileAttachment> {
+  entry: RequirementDesignEntry
+): Promise<{ filename?: string; content: string; size?: number; truncated?: boolean }> {
+  // 默认设计目录位于应用数据区。和需求预览一样，使用原需求会话读取其 PRD。
+  const root = entry.workspacePath?.replaceAll("\\", "/").replace(/\/+$/, "")
+  const file = filePath.replaceAll("\\", "/")
+  if (entry.previewThreadId && root && file.startsWith(root + "/prd/") && !file.split("/").includes("..")) {
+    const preview = await readRequirementWorkspaceTextFile(entry.previewThreadId, filePath, {
+      lanePrefix: "requirement-design", workspacePathKind: "absolute"
+    })
+    if (preview.success && preview.content !== undefined) {
+      if (preview.size !== undefined && preview.size > MAX_DESIGN_FILE_BYTES)
+        throw new Error("文件超过 5 MB 限制")
+      return { content: preview.content, size: preview.size, truncated: preview.truncated }
+    }
+  }
   let result = await window.api.file.readText(filePath)
   if (!result.success && result.errorCode === "ACCESS_DENIED") {
     const reauth = await window.api.file.reauthorizePath({
       targetPath: filePath,
       kind: "directory",
-      defaultPath: defaultDirectoryPath
+      defaultPath: entry.workspacePath
     })
     if (reauth.canceled) {
       throw new Error("已取消目录授权，暂时无法读取需求文档")
@@ -58,24 +70,30 @@ async function readRequirementAttachment(
   if (!result.success || result.content == null) {
     throw new Error(result.error || "读取需求文档失败")
   }
-  const content = result.content.slice(0, REQUIREMENT_ATTACHMENT_MAX_CHARS)
+  return { filename: result.filename, content: result.content }
+}
+
+async function readRequirementAttachment(
+  filePath: string,
+  entry: RequirementDesignEntry
+): Promise<FileAttachment> {
+  const result = await readRequirementDocument(filePath, entry)
   return {
     filename: result.filename || filePath.split(/[\\/]/).pop() || "需求文档",
     filePath,
-    content,
+    content: result.content.slice(0, MAX_DESIGN_ATTACHMENT_CHARS),
     mimeType: "text/markdown",
-    size: new TextEncoder().encode(result.content).byteLength,
-    truncated: result.content.length > REQUIREMENT_ATTACHMENT_MAX_CHARS
+    size: result.size ?? new TextEncoder().encode(result.content).byteLength,
+    truncated: Boolean(result.truncated) || result.content.length > MAX_DESIGN_ATTACHMENT_CHARS
   }
 }
 
 async function readRequirementAttachmentsSequentially(
-  filePaths: readonly string[],
-  defaultDirectoryPath?: string
+  entry: RequirementDesignEntry
 ): Promise<FileAttachment[]> {
   const attachments: FileAttachment[] = []
-  for (const filePath of filePaths) {
-    attachments.push(await readRequirementAttachment(filePath, defaultDirectoryPath))
+  for (const filePath of getRequirementDesignFilePaths(entry)) {
+    attachments.push(await readRequirementAttachment(filePath, entry))
   }
   return attachments
 }
@@ -83,14 +101,14 @@ async function readRequirementAttachmentsSequentially(
 function createSpaceRequirementAttachment(entry: RequirementDesignEntry): FileAttachment {
   const content = entry.requirementContent?.trim() || ""
   if (!content) throw new Error("需求文档内容为空，无法开始设计")
-  const clipped = content.slice(0, REQUIREMENT_ATTACHMENT_MAX_CHARS)
+  const clipped = content.slice(0, MAX_DESIGN_ATTACHMENT_CHARS)
   return {
     filename: `${entry.requirementName?.trim() || "需求"}-需求文档.md`,
     filePath: entry.requirementFilePath,
     content: clipped,
     mimeType: "text/markdown",
     size: new TextEncoder().encode(content).byteLength,
-    truncated: content.length > REQUIREMENT_ATTACHMENT_MAX_CHARS
+    truncated: content.length > MAX_DESIGN_ATTACHMENT_CHARS
   }
 }
 
@@ -218,10 +236,7 @@ export function useRequirementDesignEntry({
             const requirementAttachments =
               entry.source === "space"
                 ? [createSpaceRequirementAttachment(entry)]
-                : await readRequirementAttachmentsSequentially(
-                    getRequirementDesignFilePaths(entry),
-                    entry.workspacePath
-                  )
+                : await readRequirementAttachmentsSequentially(entry)
             const prefersCanvas = readStoredRequirementPersona() === "design"
             const useCanvas = prefersCanvas && canUseCanvasAttachments(requirementAttachments)
             if (prefersCanvas && !useCanvas)
