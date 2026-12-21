@@ -651,7 +651,7 @@ async function shouldResumePromise(
       }
     }
   }
-  const event = await runDecisionPolicy(
+  const review = runDecisionPolicy(
     config,
     { policyId: "turn_completion", chars: reply.length },
     { request, tools, reply },
@@ -690,6 +690,11 @@ async function shouldResumePromise(
     },
     signal
   )
+  if (config.features.mode === "shadow") {
+    void review.catch(() => {})
+    return false
+  }
+  const event = await review
   return event.enforced && !signal?.aborted && !config.reviewSignal?.aborted
 }
 

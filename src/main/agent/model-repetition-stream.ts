@@ -113,7 +113,7 @@ export class ModelRepetitionStream {
 
   end = (): void => {
     this.attachDiagnostics = undefined
-    this.detector?.close(this.draft.discarded)
+    this.detector?.close()
     this.detector = undefined
     this.controller = undefined
   }

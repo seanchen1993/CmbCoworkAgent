@@ -1,6 +1,7 @@
 export const DECISION_TIMEOUT_DEFAULT = 5000
 export const DECISION_TIMEOUT_MIN = 200
 export const DECISION_TIMEOUT_MAX = 10000
+export const DECISION_REVIEW_TIMEOUT_MAX = 2500
 
 export interface DecisionModel {
   id: string

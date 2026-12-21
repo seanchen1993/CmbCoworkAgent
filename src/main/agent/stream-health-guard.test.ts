@@ -183,6 +183,94 @@ describe("stream checks", () => {
     expect(JSON.stringify(recentDecisions())).not.toContain("INSERT INTO")
   })
 
+  it.each([
+    ["active", "valid_repetitive_content", 0.85, undefined],
+    ["active", "valid_repetitive_content", 0.84, "repetition"],
+    ["active", "degraded_repetition", 0.84, "repetition"],
+    ["shadow", "valid_repetitive_content", 1, "repetition"]
+  ] as const)(
+    "only defers a busy recheck after an explicit approval (%s, %s, %s)",
+    async (mode, choice, confidence, expected) => {
+      const { guard, decision, confirm } = fixture(mode)
+      const busy = Promise.withResolvers<void>()
+      const send = vi
+        .fn<typeof fetch>(async () => {
+          await busy.promise
+          return Response.json({ model: "flash", answers: [] })
+        })
+        .mockResolvedValueOnce(verdict(choice, confidence))
+      vi.stubGlobal("fetch", send)
+      await guard.observe({ text: sql }, yes)
+      await new Promise((resolve) => setImmediate(resolve))
+      const slots = Array.from({ length: 4 }, () => requestReview(decision, "input", []))
+      try {
+        expect(await guard.observe({ text: sql.slice(0, 1024) }, yes)).toBe(expected)
+        expect(await guard.observe({ reasoning: sql }, yes)).toBe("repetition")
+        expect(guard.observe({ text: broken(32) }, yes)).toBe("garbled")
+        expect(send).toHaveBeenCalledTimes(5)
+      } finally {
+        busy.resolve()
+        await Promise.all(slots)
+      }
+      if (!expected) {
+        send.mockResolvedValueOnce(verdict("degraded_repetition"))
+        await guard.observe({ text: sql.slice(0, 256) }, yes)
+        await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition"))
+      }
+    }
+  )
+
+  it("prioritizes service failure over busy slots after an approval", async () => {
+    const { guard, decision } = fixture()
+    const busy = Promise.withResolvers<void>()
+    const send = vi
+      .fn<typeof fetch>(async () => {
+        await busy.promise
+        return Response.json({ model: "flash", answers: [] })
+      })
+      .mockResolvedValueOnce(verdict("valid_repetitive_content"))
+      .mockResolvedValueOnce(new Response("", { status: 503 }))
+    vi.stubGlobal("fetch", send)
+    await guard.observe({ text: sql }, yes)
+    await new Promise((resolve) => setImmediate(resolve))
+    await requestReview(decision, "input", [])
+    const other = { ...decision, reviewSignal: new AbortController().signal }
+    const slots = Array.from({ length: 4 }, () => requestReview(other, "input", []))
+    try {
+      expect(send).toHaveBeenCalledTimes(6)
+      expect(await guard.observe({ text: sql.slice(0, 1024) }, yes)).toBe("repetition")
+    } finally {
+      busy.resolve()
+      await Promise.all(slots)
+    }
+    expect(await guard.observe({ text: sql.slice(0, 256) }, yes)).toBe("repetition")
+  })
+
+  it.each(["normal", "stop", "disabled", "mode"] as const)(
+    "keeps shadow logging independent of stream completion (%s)",
+    async (action) => {
+      const { guard, confirm, parent, garbled, config } = fixture("shadow")
+      const pending = Promise.withResolvers<Response>()
+      const send = vi.fn<typeof fetch>(() => pending.promise)
+      vi.stubGlobal("fetch", send)
+      expect(guard.observe({ text: broken(8) }, yes)).toBeUndefined()
+      guard.close()
+      if (action === "stop") parent.abort()
+      if (action === "disabled") garbled.abort()
+      if (action === "mode") config.abort()
+      const aborted = send.mock.calls[0][1]?.signal?.aborted
+      pending.resolve(verdict("garbled_output"))
+      await new Promise((done) => setImmediate(done))
+      expect(aborted).toBe(action !== "normal")
+      expect(confirm).not.toHaveBeenCalled()
+      expect(recentDecisions().at(-1)).toMatchObject({
+        mode: "shadow",
+        source: action === "normal" ? "model" : "skipped",
+        enforced: false
+      })
+    }
+  )
+
   it.each(["normal", "stop", "disabled", "mode", "shadow"] as const)(
     "handles pending checks on %s", async action => {
       const { guard, confirm, parent, garbled, config } = fixture(action === "shadow" ? "shadow" : "active")
@@ -193,7 +281,7 @@ describe("stream checks", () => {
       if (action === "stop") parent.abort()
       else if (action === "disabled") garbled.abort()
       else if (action === "mode") config.abort()
-      else guard.close(action === "shadow")
+      else guard.close()
       expect(send.mock.calls[0][1]?.signal?.aborted).toBe(action !== "shadow")
       resolve(verdict("garbled_output"))
       await new Promise(done => setImmediate(done))

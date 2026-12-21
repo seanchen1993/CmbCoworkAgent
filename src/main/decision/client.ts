@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { DECISION_REVIEW_TIMEOUT_MAX } from "../../shared/decision-model"
 import type { DecisionConnection, DecisionTurn } from "./config"
 import type { DecisionInput, Questions } from "./questions"
 
@@ -109,7 +110,6 @@ export function resetReviewCooldown(connection: DecisionConnection): void {
 
 export function reviewUnavailable(turn: DecisionTurn): string | undefined {
   if (turn.reviewSignal?.aborted) return "expired"
-  if (reviews >= 4) return "busy"
   if (
     cooldown &&
     cooldown.signal === turn.reviewSignal &&
@@ -117,6 +117,7 @@ export function reviewUnavailable(turn: DecisionTurn): string | undefined {
     cooldown.endpoint === endpoint(turn.connection)
   )
     return "cooldown"
+  if (reviews >= 4) return "busy"
   return undefined
 }
 
@@ -134,7 +135,7 @@ export async function requestReview(
   reviews++
   try {
     const result = await requestDecision(
-      { ...connection, timeoutMs: Math.min(2500, connection.timeoutMs) },
+      { ...connection, timeoutMs: Math.min(DECISION_REVIEW_TIMEOUT_MAX, connection.timeoutMs) },
       input,
       questions,
       reviewSignal && signal ? AbortSignal.any([signal, reviewSignal]) : reviewSignal ?? signal

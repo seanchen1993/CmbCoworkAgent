@@ -1,4 +1,5 @@
 import { mockDecisionTurn, choiceAnswer } from "../decision/test-fixtures"
+import { recentDecisions } from "../decision/policy"
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
@@ -828,6 +829,35 @@ describe("semantic turn completion", () => {
     mockDecisionTurn("shadow")
     expect(await runGate(reply(promise))).toBeUndefined()
     expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("settles before a shadow review returns and only records its late verdict", async () => {
+    mockDecisionTurn("shadow")
+    const send = review()
+    const pending = Promise.withResolvers<void>()
+    const respond = send.getMockImplementation()!
+    send.mockImplementationOnce(async (...args) => {
+      await pending.promise
+      return respond(...args)
+    })
+    const onRecovery = vi.fn()
+    const gate = runGate(reply(promise), { onRecovery })
+    const first = await Promise.race([
+      gate,
+      new Promise((resolve) => setImmediate(() => resolve("waiting")))
+    ])
+    pending.resolve()
+    await gate
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(first).toBeUndefined()
+    expect(send).toHaveBeenCalledOnce()
+    expect(onRecovery).not.toHaveBeenCalled()
+    expect(recentDecisions().at(-1)).toMatchObject({
+      policyId: "turn_completion",
+      mode: "shadow",
+      verdict: "premature_stop",
+      enforced: false
+    })
   })
 
   it("allows a final reply on timeout", async () => {

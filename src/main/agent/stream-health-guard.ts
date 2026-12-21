@@ -25,6 +25,8 @@ interface Rule {
   signal: AbortSignal
 }
 
+const REVIEW_CONFIDENCE = 0.85
+
 function review(turn: DecisionTurn, streamId: string, detector: DetectorKind, hit: StreamHit, signal: AbortSignal) {
   const { lane, tail } = hit
   return runDecisionPolicy(
@@ -46,7 +48,10 @@ function review(turn: DecisionTurn, streamId: string, detector: DetectorKind, hi
       return {
         verdict: String(health.choice),
         confidence: health.confidence,
-        action: health.choice !== "valid_repetitive_content" && health.confidence >= 0.85 ? "abort" : "allow",
+        action:
+          health.choice !== "valid_repetitive_content" && health.confidence >= REVIEW_CONFIDENCE
+            ? "abort"
+            : "allow",
         reason: "semantic_review"
       }
     },
@@ -60,7 +65,10 @@ export class StreamHealthGuard {
   private readonly rules: Rule[] = []
   private streamId?: string
   private pending?: { controller: AbortController; key: string; local: boolean; signal: AbortSignal }
-  private readonly cooldown = new Map<string, { lane: RepetitionLane; interval: number; remaining: number }>()
+  private readonly cooldown = new Map<
+    string,
+    { lane: RepetitionLane; interval: number; remaining: number; approved: boolean }
+  >()
 
   constructor(
     private readonly checks: StreamChecks,
@@ -88,9 +96,9 @@ export class StreamHealthGuard {
     }
   }
 
-  close(discarded: boolean): void {
-    if (!(discarded && this.checks.decision?.features.mode === "shadow"))
-      this.pending?.controller.abort()
+  close(): void {
+    // Shadow logging can outlive the draft. Stop and configuration signals still apply.
+    if (this.checks.decision?.features.mode !== "shadow") this.pending?.controller.abort()
     this.pending = undefined
   }
 
@@ -140,7 +148,9 @@ export class StreamHealthGuard {
     if (previous && previous.remaining > 0) return shadow ? local : undefined
     // A different hit can be checked again at its next checkpoint.
     if (this.pending) return shadow ? local : undefined
-    if (reviewUnavailable(turn)) return local
+    const unavailable = reviewUnavailable(turn)
+    if (unavailable === "busy" && !shadow && previous?.approved) return
+    if (unavailable) return local
     const controller = new AbortController()
     const combined = AbortSignal.any([this.signal, signal, controller.signal])
     const pending = { controller, key, local: hit.local, signal: combined }
@@ -159,7 +169,9 @@ export class StreamHealthGuard {
         return
       }
       const interval = Math.min(4000, (previous?.interval ?? 512) * 2)
-      this.cooldown.set(key, { lane: hit.lane, interval, remaining: interval })
+      const approved =
+        event.verdict === "valid_repetitive_content" && (event.confidence ?? 0) >= REVIEW_CONFIDENCE
+      this.cooldown.set(key, { lane: hit.lane, interval, remaining: interval, approved })
     })
     return shadow ? local : undefined
   }

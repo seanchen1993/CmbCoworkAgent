@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import {
+  DECISION_REVIEW_TIMEOUT_MAX,
   DECISION_TIMEOUT_DEFAULT,
   DECISION_TIMEOUT_MAX,
   DECISION_TIMEOUT_MIN,
@@ -166,6 +167,9 @@ export function DecisionModelForm({ close }: { close: () => void }): React.JSX.E
               value={draft.timeoutMs || ""}
               onChange={(e) => update({ timeoutMs: e.target.valueAsNumber })}
             />
+            <span className="block text-xs text-muted-foreground">
+              自动复核使用此设置，最长 {DECISION_REVIEW_TIMEOUT_MAX} 毫秒。
+            </span>
           </label>
           {!(
             draft.timeoutMs >= DECISION_TIMEOUT_MIN &&
