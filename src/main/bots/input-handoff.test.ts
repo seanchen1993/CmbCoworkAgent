@@ -196,9 +196,8 @@ it("corrects a missing visual selection before create or send and preserves expl
   const correction = { executed: false, reason: "work_image_selection_required",
     attachments: [{ input_id: image.botInputId, filename: "detail.png" }] }
   const create = { requestKey: "picture", title: "读图", goal: "阅读截图里的错误编号" }
-  for (const [index, choice] of [{}, { inputFileIds: [] }, { inputFileIds: [note.botInputId] }].entries()) {
-    expect(await invoke("bot_work_create", "try-" + index, { ...create, ...choice })).toMatchObject(correction)
-  }
+  expect(await invoke("bot_work_create", "try", create)).toMatchObject(correction)
+  expect(await invoke("bot_work_create", "foreign", { ...create, inputFileIds: [privateImage.botInputId] })).toMatchObject({ ok: false })
   expect(f.store.listWorks(f.bot.id).items).toHaveLength(0)
   const corrected = { ...create, inputFileIds: [image.botInputId] }
   const created = (await invoke("bot_work_create", "with-image", corrected)).receipt
@@ -211,8 +210,11 @@ it("corrects a missing visual selection before create or send and preserves expl
   expect((await invoke("bot_work_send", "send-replay", withImage)).receipt.id).toBe(sent.id)
   expect(f.host.inputFilesForTask(sent.id).map(file => file.file.filename)).toEqual(["detail.png"])
   expect(f.store.recentTasks().filter(task => task.workId === created.work.id)).toHaveLength(2)
+  const noteOnly = (await invoke("bot_work_create", "note", { ...create, requestKey: "note",
+    goal: "分析截图识别功能的文字说明", inputFileIds: [note.botInputId] })).receipt
+  expect(f.host.inputFilesForTask(noteOnly.task.id).map(file => file.file.filename)).toEqual(["note.txt"])
   const text = (await invoke("bot_work_send", "text", { ...send, requestKey: "text",
-    message: "只整理文字要求", inputFileIds: [] })).receipt
+    message: "解释“分析截图”这一功能", inputFileIds: [] })).receipt
   expect(f.host.inputFilesForTask(text.id)).toEqual([])
   const local = (await invoke("bot_work_send", "workspace", { ...send, requestKey: "workspace",
     message: "检查工作目录里的截图", inputFileIds: [] })).receipt

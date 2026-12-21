@@ -11,7 +11,7 @@ import type { SubmittedChatImage } from "../../shared/file-attachment"
 type DesktopChatImageScope = "desktop" | { source: "desktop"; messageId?: string }
 export type ChatImageMessageScope =
   | DesktopChatImageScope
-  | { source?: "bot"; messageId?: string; validateAccess?: () => void }
+  | { source?: "bot"; messageId?: string; validateAccess?: () => void; requestedImages?: () => SubmittedChatImage[] | undefined }
 
 export function isDesktopChatImageScope(
   scope: ChatImageMessageScope | undefined

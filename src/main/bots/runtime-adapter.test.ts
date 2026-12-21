@@ -5883,6 +5883,19 @@ describe("Bot Runtime integration", () => {
     expect(quoted.botTurnContext?.passiveWork).toBeNull()
     expect(fixture.workStatusContext).toHaveBeenCalledTimes(2)
   })
+  it("keeps a selected work as the only target even if another title occurs in the request", async () => {
+    fixture.workStatusContext.mockReturnValue({ items: [], hasMore: true, referencedWorkId: "chosen" })
+    fixture.start.mockImplementation(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      context.onUserPromptPrepared!("说明这项任务和「另一项任务」的区别")
+      context.onFinalAssistant?.({ messageId: "reply", finalText: "已说明。" })
+      context.onRunTerminated?.({ outcome: "success", code: "done" })
+      return { completion: Promise.resolve() }
+    })
+    const lease = port().acquire(bot, task)!
+    await lease.execute(new AbortController().signal, vi.fn())
+    lease.release()
+    expect(fixture.workRecall).not.toHaveBeenCalled()
+  })
   it("passes named matches in the current Bot turn only after input admission", async () => {
     const { formatBotMessageReply } = await import("../../shared/bots/message-reply")
     const reply = { id: "earlier-result", ordinal: 1, role: "assistant" as const, text: "旧的采购任务" }

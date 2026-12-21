@@ -263,6 +263,8 @@ export interface AgentRunExecutionContext {
   /** Revalidate live ownership immediately before a provider request uses a prepared Bot image. */
   resumeBotChatImageMessageId?: string
   recalledBotImageSource?: () => string | undefined
+  /** Task-scoped image lookup. No bytes or additional messages enter the checkpoint. */
+  requestedBotImages?: () => import("../../shared/file-attachment").SubmittedChatImage[] | undefined
   onBotChatImageAdmission?: () => void
   validateBotChatImageAccess?: () => void
   /** Trusted Bot history only. Missing ids stay unchanged; null excludes an unaccepted input. */

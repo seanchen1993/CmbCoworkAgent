@@ -2866,7 +2866,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       textOnlyHistory(threadId, providerAttachmentHistory(threadId, messages, chatImageBudget)),
       projectArchiveHistory: (messages: BaseMessage[]) =>
         attachmentArchiveHistory(threadId, messages, chatImageBudget?.botHistory?.projections,
-          chatImageMessageScope && !isDesktopChatImageScope(chatImageMessageScope) ? chatImageMessageScope.messageId : undefined) }),
+          chatImageMessageScope && !isDesktopChatImageScope(chatImageMessageScope) && !chatImageMessageScope.requestedImages
+            ? chatImageMessageScope.messageId : undefined) }),
     chatImageMessageScope,
     selectHistory: projectGroupHistory,
     stateOwnerConfigKey: "bot_project_history_owner",
@@ -3831,6 +3832,7 @@ export function getSystemPrompt(
   windowsSandbox?: "none" | "unelevated" | "readonly" | "elevated",
   options: {
     botCommunication?: boolean
+    botTaskExecution?: boolean
     includeBackgroundExec?: boolean
     managedForegroundExec?: boolean
     notifiedBackgroundCommands?: boolean
@@ -3955,6 +3957,8 @@ ${options.silentBackgroundServices ? "For a server/daemon needed during this tas
     sandboxSection +
     renderBaseSystemPrompt({
       includeSubagents: options.includeSubagents,
+      // Bot groups and routines also run under the Bot scope without a task event.
+      includeWorkbenchBrowserPriority: !options.botTaskExecution && !isBotRuntime(),
       toolStrategy: effectiveToolStrategy
     }) +
     memorySection
@@ -6353,6 +6357,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // worktree (the sandbox would refuse, so it would just fail confusingly).
   let systemPrompt = options.baseSystemPrompt ?? getSystemPrompt(fileRoot, windowsSandbox, {
     botCommunication: options.botCommunication,
+    botTaskExecution: options.botTaskExecution,
     toolStrategy: windowsSandbox === "readonly" ? "standard" : toolStrategy,
     filesystemAccess: options.filesystemAccess,
     blockedToolNames: runtimeBlockedToolNames,

@@ -163,7 +163,7 @@ export function buildBotTurnContext(
       ? "Answer the original request and its corrections from the supplied findings and receipts. Express the facts they establish in your own voice. Quote raw execution output only if the user asks for that output."
       : task.origin.kind === "introduction"
         ? BOT_INTRODUCTION_CONTEXT
-        : "Event: user_request. Respond to the current request and its applied corrections. For a result to be sent here for acceptance (发给我，等我验收), omit delivery.confirmBeforeSending. A send hold is only for advance permission (等我批准再发).",
+        : "Event: user_request. Respond to the current request and its applied corrections.",
     canInspectResult && requestedReview === "independent"
       ? "The requester asked for an independent check. Draw your own conclusion from the supplied independentFile or inspect the relevant retained evidence. A worker's assurance alone cannot establish that check. State what remains unverified if the evidence is missing or truncated."
       : "",

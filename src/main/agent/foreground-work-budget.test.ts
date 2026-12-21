@@ -51,8 +51,8 @@ describe("main Bot foreground allowance", () => {
     expect(budget.checkFinal()).toBeUndefined()
   })
 
-  it("sends a request with a release condition to an executor before an inline file is exposed", () => {
-    const guard = createForegroundWorkBudget({ yieldCommand: vi.fn(), requiresSeparateExecution: () => true })
+  it("respects a zero-operation budget before any inline file is exposed", () => {
+    const guard = createForegroundWorkBudget({ yieldCommand: vi.fn(), maxOperations: 0 })
     expect(guard.beforeTool("bot_work_list", {})).toBeUndefined()
     expect(guard.beforeTool("bot_deliver_files", {})).toBeDefined()
     expect(guard.beforeTool("execute", {})).toBeDefined()

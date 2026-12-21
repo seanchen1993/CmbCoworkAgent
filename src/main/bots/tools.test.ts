@@ -1379,6 +1379,17 @@ it("imports only host-verified files from this exact peer handoff, preserving or
   }
 })
 
+it("keeps web actions in the task browser when following a skill", () => {
+  const browser = createBotBrowserTools(
+    { id: "private" } as BotDefinition,
+    new BotBrowserService(vi.fn()),
+    new AbortController().signal,
+    vi.fn()
+  ).find(entry => entry.name === "bot_browser")!
+  expect(browser.description).toContain("Follow applicable skills for the workflow")
+  expect(browser.description).toContain("use bot_browser for all webpage interactions")
+})
+
 it("exposes human browser help as a dedicated scope-bound tool with original error and cancellation semantics", async () => {
   const controller = new AbortController(),
     waiting = vi.fn()

@@ -1,0 +1,312 @@
+{
+  "runId": "20261221T025850Z-89f4e66c",
+  "observer": "const fs = require('node:fs'), path = require('node:path')\nconst log = process.env.R + '/' + process.env.QA_RUN + '.jsonl'\nconst append = obj => fs.appendFileSync(log, JSON.stringify({utc:new Date().toISOString(), ...obj}) + '\\n', {mode:0o600})\nconst orig = global.fetch\nlet calls = 0, closed = false\nglobal.fetch = async (url,opts) => {\n  if (!opts?.headers?.Authorization || !String(url).endsWith('/chat/completions')) return orig(url,opts)\n  if (closed || calls >= Number(process.env.QA_MAX)) {append({refused:'local limit or upstream unavailable'});return new Response('{\"error\":{\"message\":\"Test relay paused\"}}',{status:403,headers:{'content-type':'application/json'}})}\n  const id=++calls\n  const body=JSON.parse(opts.body.toString())\n  const messages=body.messages??[], after=messages.slice(messages.findLastIndex(m=>m.role==='user'))\n  const images=messages.flatMap(m=>Array.isArray(m.content)?m.content.filter(t=>t.type==='image_url'):[]).length\n  const toolNames=(body.tools??[]).map(t=>t.function?.name)\n  const ctx=messages.filter(m=>m.role==='user').at(-1)?.content\n  const event=JSON.stringify(ctx||'').match(/bot_runtime_context event=\\\\\"([a-z_]+)/)?.[1]\n  append({id,stage:'start',event,main:toolNames.includes('bot_work_create'),worker:toolNames.includes('bot_work_input'),images,after:after.filter(m=>m.role==='tool').map(m=>m.name??'tool')})\n  try {\n    const resp=await orig(url,opts)\n    append({id,stage:'http',status:resp.status})\n    if ([401,402,403,429].includes(resp.status)) closed=true\n    if (resp.ok) resp.clone().text().then(raw=>{\n      const items=raw.trimStart().startsWith('{')?[JSON.parse(raw)]:raw.split('\\n').filter(s=>s.startsWith('data:')&&s.includes('{')).map(s=>JSON.parse(s.slice(5)))\n      const fragments=[]\n      for (const p of items) {\n        const x=p.choices?.[0]\n        for(const [i,call] of (x?.delta?.tool_calls??x?.message?.tool_calls??[]).entries()){\n          const f=fragments[call.index??i]??={name:'',args:''}\n          f.name+=call.function?.name??''; f.args+=call.function?.arguments??''\n        }\n      }\n      const tools=fragments.map(f=>{\n        let a\n        try{a=JSON.parse(f.args)}catch{return {name:f.name,malformed:true}}\n        return {name:f.name, ...a.delivery&&{delivery:{review:a.delivery.review,hold:a.delivery.confirmBeforeSending,files:a.delivery.requiredFiles?.length}},\n        ...a.inputFileIds&&{selectionCount:a.inputFileIds.length},previousImages:a.previousImages,skillName:a.skillName,\n        ...a.remainingRequest&&{remaining:a.remainingRequest.kind??'legacy'},language:a.confirmation?.language}\n      })\n      append({id,stage:'done',tools})\n    }).catch(()=>append({id,stage:'no-observation'}))\n    return resp\n  }catch(e){append({id,stage:'error',code:e.cause?.code||e.name});closed=true;throw e}\n}\n",
+  "exitCode": 1,
+  "cap": 14,
+  "requests": [
+    {
+      "utc": "2026-12-21T02:58:52.258Z",
+      "id": 1,
+      "stage": "start",
+      "event": "user_request",
+      "main": true,
+      "worker": false,
+      "images": 0,
+      "after": []
+    },
+    {
+      "utc": "2026-12-21T02:58:54.467Z",
+      "id": 1,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:58:56.181Z",
+      "id": 1,
+      "stage": "done",
+      "tools": [
+        {
+          "name": "bot_work_create",
+          "delivery": {
+            "files": 1
+          }
+        }
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:58:56.285Z",
+      "id": 2,
+      "stage": "start",
+      "main": false,
+      "worker": false,
+      "images": 0,
+      "after": []
+    },
+    {
+      "utc": "2026-12-21T02:58:56.359Z",
+      "id": 3,
+      "stage": "start",
+      "event": "task_execution",
+      "main": false,
+      "worker": true,
+      "images": 0,
+      "after": []
+    },
+    {
+      "utc": "2026-12-21T02:58:56.939Z",
+      "id": 2,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:58:57.723Z",
+      "id": 2,
+      "stage": "done",
+      "tools": []
+    },
+    {
+      "utc": "2026-12-21T02:58:58.479Z",
+      "id": 3,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:00.347Z",
+      "id": 3,
+      "stage": "done",
+      "tools": []
+    },
+    {
+      "utc": "2026-12-21T02:59:00.388Z",
+      "id": 4,
+      "stage": "start",
+      "main": false,
+      "worker": true,
+      "images": 0,
+      "after": []
+    },
+    {
+      "utc": "2026-12-21T02:59:01.325Z",
+      "id": 4,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:03.296Z",
+      "id": 4,
+      "stage": "done",
+      "tools": [
+        {
+          "name": "bot_work_update"
+        }
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:03.366Z",
+      "id": 5,
+      "stage": "start",
+      "main": false,
+      "worker": true,
+      "images": 0,
+      "after": [
+        "bot_work_update"
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:04.328Z",
+      "id": 5,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:06.567Z",
+      "id": 5,
+      "stage": "done",
+      "tools": []
+    },
+    {
+      "utc": "2026-12-21T02:59:06.667Z",
+      "id": 6,
+      "stage": "start",
+      "event": "task_result",
+      "main": true,
+      "worker": false,
+      "images": 0,
+      "after": []
+    },
+    {
+      "utc": "2026-12-21T02:59:07.458Z",
+      "id": 6,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:09.908Z",
+      "id": 6,
+      "stage": "done",
+      "tools": []
+    },
+    {
+      "utc": "2026-12-21T02:59:10.015Z",
+      "id": 7,
+      "stage": "start",
+      "event": "task_execution",
+      "main": false,
+      "worker": true,
+      "images": 0,
+      "after": []
+    },
+    {
+      "utc": "2026-12-21T02:59:10.682Z",
+      "id": 7,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:13.191Z",
+      "id": 7,
+      "stage": "done",
+      "tools": [
+        {
+          "name": "ls"
+        }
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:13.247Z",
+      "id": 8,
+      "stage": "start",
+      "event": "task_execution",
+      "main": false,
+      "worker": true,
+      "images": 0,
+      "after": [
+        "ls"
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:13.905Z",
+      "id": 8,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:15.884Z",
+      "id": 8,
+      "stage": "done",
+      "tools": [
+        {
+          "name": "write_file"
+        }
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:15.952Z",
+      "id": 9,
+      "stage": "start",
+      "event": "task_execution",
+      "main": false,
+      "worker": true,
+      "images": 0,
+      "after": [
+        "ls",
+        "write_file"
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:16.792Z",
+      "id": 9,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:17.767Z",
+      "id": 9,
+      "stage": "done",
+      "tools": [
+        {
+          "name": "bot_deliver_files"
+        }
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:17.839Z",
+      "id": 10,
+      "stage": "start",
+      "event": "task_execution",
+      "main": false,
+      "worker": true,
+      "images": 0,
+      "after": [
+        "ls",
+        "write_file",
+        "bot_deliver_files"
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:18.589Z",
+      "id": 10,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:21.456Z",
+      "id": 10,
+      "stage": "done",
+      "tools": [
+        {
+          "name": "bot_work_update"
+        }
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:21.541Z",
+      "id": 11,
+      "stage": "start",
+      "event": "task_execution",
+      "main": false,
+      "worker": true,
+      "images": 0,
+      "after": [
+        "ls",
+        "write_file",
+        "bot_deliver_files",
+        "bot_work_update"
+      ]
+    },
+    {
+      "utc": "2026-12-21T02:59:22.262Z",
+      "id": 11,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:22.687Z",
+      "id": 11,
+      "stage": "done",
+      "tools": []
+    },
+    {
+      "utc": "2026-12-21T02:59:22.801Z",
+      "id": 12,
+      "stage": "start",
+      "event": "task_result",
+      "main": true,
+      "worker": false,
+      "images": 0,
+      "after": []
+    },
+    {
+      "utc": "2026-12-21T02:59:23.429Z",
+      "id": 12,
+      "stage": "http",
+      "status": 200
+    },
+    {
+      "utc": "2026-12-21T02:59:25.393Z",
+      "id": 12,
+      "stage": "done",
+      "tools": []
+    }
+  ]
+}

@@ -429,10 +429,9 @@ export async function validateExplicitSkillReference(
 /** Resolve names within the current Bot catalog; only the host supplies the installation path. */
 export async function resolveNamedBotSkill(input: { name: string } | { name?: string; request: string; original?: string },
   allowedSkillNames?: readonly string[]) {
+  const name = "request" in input ? requestedBotSkill(input.request, input.name) : input.name
+  if ("request" in input && input.original !== undefined) requestedBotSkill(input.original, name)
   const registry = await buildSkillLifecycleRegistryForHooks({ projectMode: false }, allowedSkillNames)
-  const names = "request" in input ? registry?.names() ?? [] : []
-  const name = "request" in input ? requestedBotSkill(input.request, names, input.name) : input.name
-  if ("request" in input && input.original !== undefined) requestedBotSkill(input.original, names, name)
   const matches = registry?.exactNameMatches(name).filter(skill => !isDisabledSkillMatch(skill)) ?? []
   if (matches.length !== 1) throw new Error(matches.length
     ? `存在多个同名技能「${name}」，请先确认唯一的安装项。`

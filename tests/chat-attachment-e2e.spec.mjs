@@ -269,6 +269,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
   const modelRequests = []
   let dropConnection
   const skillQuestion = "A2 selected skill attachment inspection"
+  const revisitQuestion = "看一下上一份材料，第二个标记是哪种颜色？"
   let releaseSkillWorker
   let releasePrivate
   const privateGate = new Promise(resolve => { releasePrivate = resolve })
@@ -280,7 +281,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       let raw = ""
       for await (const part of request) raw += part
       const body = JSON.parse(raw)
-      modelRequests.push(body)
+      const requestId = modelRequests.push(body)
       const latest = body.messages?.filter(m => m.role === "user").at(-1)?.content
       if (unconfirmed && JSON.stringify(latest ?? "").includes(disconnectedQuestion)) {
         // Accept the entire body but drop the connection without an HTTP status or receipt.
@@ -307,17 +308,23 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         message.content.some(part => part.type === "image_url" &&
           part.image_url.url.startsWith("data:image/webp;base64,")))
       const skillTurn = request.url?.startsWith("/routed/v1/") && body.model === "routed-attachment"
-      const dispatch = skillTurn && body.tool_choice?.function?.name === "bot_skill_dispatch"
+      const revisit = typeof latest === "string" && latest.includes(revisitQuestion) &&
+        body.messages.at(-1)?.role === "user" && body.tools?.some(tool => tool.function?.name === "bot_work_input")
+      const dispatch = revisit || (skillTurn && body.tool_choice?.function?.name === "bot_skill_dispatch")
       if (skillTurn && !dispatch && body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
         await skillWorkerGate
       // A group participant may end its task with (pass); this fixture asks for no public artifact.
       const noPublicReply = raw.includes("A2 mixed recipient report") || raw.includes("B mixed file job report") ||
         (fairFiles && raw.includes("D41_GROUP_DELIVERY"))
       const content = livePrivate ? "Private card reply completed." : noPublicReply ? "(pass)" : answer
-      const base = { id: "inline-image-reply", created: 1, model: body.model }
-      const toolCall = { id: "call-attachment-dispatch", type: "function", function: {
-        name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection", confirmation: {
-          kind: "new", text: "I will inspect the selected report." } }) } }
+      // Reusing a provider message ID replaces an earlier turn in the tool loop.
+      const base = { id: `inline-image-reply-${requestId}`, created: 1, model: body.model }
+      const toolCall = revisit
+        ? { id: "call-revisit", type: "function", function: {
+            name: "bot_work_input", arguments: JSON.stringify({ previousImages: true }) } }
+        : { id: "call-attachment-dispatch", type: "function", function: {
+            name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection", confirmation: {
+              kind: "new", text: "I will inspect the selected report." } }) } }
       const message = dispatch ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content }
       const finishReason = dispatch ? "tool_calls" : "stop"
       if (body.stream) {
@@ -520,7 +527,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     }
     const botName = "Attachment Preview Bot"
     await chat.getByText(answer, { exact: true }).nth(1).waitFor({ timeout: 90_000 })
-    await verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests })
+    await verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests, revisitQuestion })
     const resumed = modelRequests.find(body => JSON.stringify(
       body.messages?.filter(m => m.role === "user").at(-1)?.content
     )?.includes("Ordinary follow-up after unlinking the refused work"))
@@ -1810,7 +1817,7 @@ async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
   )
 }
 
-async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests }) {
+async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests, revisitQuestion }) {
   const openQuestionImage = async (number, row, name) => {
     const marker = number === "latest" ? chat.locator("[data-chat-scroll-marker]").last()
       : chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true })
@@ -1862,14 +1869,23 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   assert.equal(originalImages.length, 1)
   await openQuestionImage("latest", workMessage, workFilename)
   for (const [question, expected] of [
-    ["刚才那张图的右下角是什么颜色？", originalImages],
+    [revisitQuestion, originalImages],
+    ["网页右下角是什么颜色？不要参考之前的附件。", []],
     ["列出本周的文字工作安排。", []]
   ]) {
     const since = modelRequests.length
     await editor.fill(question)
     await chat.getByRole("button", { name: "发送消息", exact: true }).click()
     await expect.poll(() => Boolean(userRequest(question, since)), { timeout: 90_000 }).toBe(true)
-    assert.deepEqual(imageUrls(userRequest(question, since)), expected, question)
+    assert.deepEqual(imageUrls(userRequest(question, since)), [], "No automatic recall from free text")
+    if (expected.length) {
+      const afterTool = () => modelRequests.slice(since).find(request =>
+        request.messages?.some(message => message.role === "tool" && message.tool_call_id === "call-revisit"))
+      await expect.poll(() => Boolean(afterTool()), { timeout: 30_000 }).toBe(true)
+      const receipt = afterTool().messages.find(message => message.tool_call_id === "call-revisit")
+      assert.equal(JSON.parse(receipt.content).receipt.count, expected.length)
+      assert.deepEqual(imageUrls(afterTool()), expected, question)
+    }
     await expect.poll(() => page.evaluate(async id => (await window.api.bots.snapshot()).tasks.some(task =>
       task.threadId === id && ["queued", "running", "waiting_user"].includes(task.state)), threadId),
       { timeout: 90_000 }).toBe(false)

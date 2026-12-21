@@ -10,7 +10,7 @@ import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
 import { LocalBotHost } from "./host"
 import { createBotDeliveryTools } from "./tools"
 import { projectWorkResultProcess } from "./work-result-process"
-import { groupAttachmentLabels } from "./work-result-settlement"
+import { groupAttachmentLabels, mergeWorkDelivery } from "./work-result-settlement"
 import type { Message } from "../types"
 import type { BotTask, BotTaskState } from "../../shared/bots/contracts"
 import { parseBotFileDelivery } from "../../shared/bots/file-delivery"
@@ -74,9 +74,9 @@ describe("private work result settlement", () => {
     expect(new Set(noWorkspace).size).toBe(files.length)
     expect(noWorkspace.join(" ")).not.toMatch(/private|其他目录/)
   })
-  function dispatched(delivery: import("../../shared/bots/work").BotResultDelivery) {
+  function dispatched(delivery: import("../../shared/bots/work").BotResultDelivery, message = "Prepare the requested report") {
     const f = fixture()
-    const parent = f.store.enqueue({ botId: f.bot.id, requestId: "request", message: "Prepare the requested report" })
+    const parent = f.store.enqueue({ botId: f.bot.id, requestId: "request", message })
     f.store.transition(parent.id, "running")
     f.store.recordPreparedInput(parent.id, parent.message)
     const child = f.store.createWork({ botId: f.bot.id, operationId: "report", title: "Report", goal: "Deliver report" },
@@ -87,6 +87,48 @@ describe("private work result settlement", () => {
     expect(f.store.armWorkResultReview(child.task.id, "incarnation", false, true)).toBe(true)
     return { ...f, ...child }
   }
+
+  it.each([
+    ["报告直接交付。会议时间等我确认。", {}],
+    ["引用说明「主 Bot 负责核查」，不执行核查。", {}],
+    ["主 Bot 只收集材料，由我复核。", {}],
+    ["Please translate “after I approve”", {}],
+    ["先暂存，到时候我来放行。", { confirmBeforeSending: true }],
+    ["再找一个人独立看一遍。", { review: "independent" as const }]
+  ] as const)("only the dispatch contract sets delivery for %s", (message, delivery) => {
+    const { store, task } = dispatched(delivery, message)
+    store.settle(task.id, "completed", null, "Draft")
+    const review = store.getWorkResultReview(privateReview(store).id)
+    expect(review?.delivery?.confirmBeforeSending ?? false).toBe("confirmBeforeSending" in delivery)
+    expect(review?.delivery?.review).toBe("review" in delivery ? delivery.review : undefined)
+  })
+
+  it("rechecks a saved hold when the parent forwards a correction after a restart", () => {
+    const f = dispatched({ confirmBeforeSending: true, review: "independent" })
+    f.store.settle(f.task.id, "completed", null, "Draft")
+    const store = new BotStore(f.db)
+    const user = store.enqueue({ botId: f.bot.id, requestId: "update", message: "再补一个版本" })
+    store.transition(user.id, "running")
+    store.recordPreparedInput(user.id, user.message)
+    const next = store.sendWork({ taskId: user.id, callId: "revise", key: "revise",
+      delivery: { confirmBeforeSending: false } }, f.work.id, user.message)
+    store.transition(user.id, "completed")
+    store.transition(next.id, "running")
+    store.recordPreparedInput(next.id, next.message)
+    expect(store.armWorkResultReview(next.id, "incarnation", false, true)).toBe(true)
+    store.settle(next.id, "completed", null, "Revision")
+    const report = privateReview(store)
+    expect(store.getWorkResultReview(report.id)?.delivery).toMatchObject({
+      confirmBeforeSending: true, review: "independent"
+    })
+  })
+
+  it("keeps a pending hold across corrections until the release decision", () => {
+    const prior = { confirmBeforeSending: true, review: "independent" as const }
+    expect(mergeWorkDelivery(prior, { confirmBeforeSending: false, requiredFiles: ["new"] }))
+      .toEqual({ ...prior, requiredFiles: ["new"] })
+    expect(mergeWorkDelivery(undefined, {})).toEqual({})
+  })
 
   it.each([false, true])("queues a parent reply behind active user input (independent check=%s)", independent => {
     const f = dispatched(independent ? { review: "independent" } : {})

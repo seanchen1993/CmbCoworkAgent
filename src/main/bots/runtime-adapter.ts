@@ -1,6 +1,6 @@
 import { botTraceForTask } from "./trace-attribution"
 import { botTaskAudience } from "../../shared/bots/contracts"
-import { admittedWorkDelivery, botPublicationLease, isBoardCommentTurn, needsBoardResponse } from "./work-result-settlement"
+import { botPublicationLease, isBoardCommentTurn, needsBoardResponse } from "./work-result-settlement"
 import { isAppGroupWorkRequest, isLocalBotWork, nativeBotWorkAudience, nativeBotWorkSource, matchesBotWorkAudience } from "../../shared/bots/work"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { botWorkInputPrompt, workRoutingMessage } from "./work-input"
@@ -31,7 +31,7 @@ import { boundChatImageReceipt } from "../chat-images"
 import { checkpointDisplayContent } from "../../shared/user-attachment-display"
 import { hasBotInputImages, prepareBotInputImages, botBoundImageIds, botTaskParts, botV2InputIds, compileBotParts, literalBotSkillMarker } from "./input-images"
 import { botInputImageCount } from "../../shared/bots/input-files"
-import { readWorkImageReference, workImageReference } from "./work-image-reference"
+import { canRequestWorkImages, readWorkImageReference, workImageReference } from "./work-image-reference"
 import { startAgentRun, steerAgentRun, type AgentRunTerminal } from "../agent/agent-run-service"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import {
@@ -1097,15 +1097,8 @@ export function createLocalBotRunPort(
           }
           const reporting = task.origin.kind === "work_result"
           const communication = isBotCommunicationTurn(task)
-          // A requested second pair of eyes or a human release needs a private
-          // producer. An inline file/tool result would already be public.
-          const releaseConditions = (body: string) => {
-            const policy = admittedWorkDelivery(body, {})
-            return Boolean(policy.confirmBeforeSending || policy.review)
-          }
-          let requiresPrivateProducer = isBotMainUserTurn(task) && releaseConditions(task.message)
           const foregroundWorkBudget = communication && !reporting
-            ? createForegroundWorkBudget({ requiresSeparateExecution: () => requiresPrivateProducer, yieldCommand: () => {
+            ? createForegroundWorkBudget({ yieldCommand: () => {
                 if (!signal.aborted && interactionWaits === 0)
                   yieldForegroundCommands?.(() => !signal.aborted)
               } }) : undefined
@@ -1813,8 +1806,15 @@ export function createLocalBotRunPort(
           const routingAttachments = !!routingSkill && !!botFrozenScope(task)
           const frozenScope = routingAttachments ? undefined : botFrozenScope(task)
           let admittedImageFileIds: string[] = []
-          const recall = work && isDesktopOrSpaceWork(work) && workImageReference(task, task.message)
+          const localWork = work && isDesktopOrSpaceWork(work) && !frozenScope && !previewThreadId
+          const recall = localWork && workImageReference(task, task.message)
+          // Resume previously bound images by receipt, including turns created before explicit lookup.
+          const resumedRecall = localWork && checkpointId && boundChatImageReceipt(task.threadId, task.requestId)?.recalledFrom
           let recalled: ReturnType<typeof readWorkImageReference>
+          const requestImages = localWork && !resumedRecall && canRequestWorkImages(task) ? () => {
+            recalled ??= readWorkImageReference(getHost(), task)
+            return recalled?.images.length ?? 0
+          } : undefined
           const validateBotChatImageAccess = () => {
             if (frozenScope) getHost().validateFrozenAttachmentAccess(task.id)
             if (frozenScope?.mode === "text") return
@@ -1828,6 +1828,7 @@ export function createLocalBotRunPort(
                 throw new BotError("CONFLICT", "原图的授权已变化，请在这项任务里重新添加图片。")
               return
             }
+            if (requestImages) return
             const current = getHost().imagesForRunningTask(task.id)
             if (checkpointId) {
               const allowed = botBoundImageIds(task, current)
@@ -2207,7 +2208,11 @@ export function createLocalBotRunPort(
                   onBotAttachmentDeliveryConfirmed: () => getHost().attachmentTransportEvent(task.id, "confirmed"),
                   onBotAttachmentDeliveryRejected: (status: number) => getHost().attachmentTransportEvent(task.id, "rejected", status)
                 } : {}),
-                ...(localImages || recall ? {
+                ...(requestImages ? {
+                  requestedBotImages: () => recalled?.images,
+                  validateBotChatImageAccess
+                } : {}),
+                ...(localImages || recall || resumedRecall ? {
                   validateBotChatImageAccess,
                   ...(recall ? { recalledBotImageSource: () => recalled?.requestId } : {}),
                   ...(checkpointId ? { resumeBotChatImageMessageId: task.requestId } : {}),
@@ -2219,9 +2224,9 @@ export function createLocalBotRunPort(
                       activeSignal.throwIfAborted()
                       const reference = workImageReference(task, body)
                       if (!reference || reference.requestId !== recall.requestId) return []
-                      const quoted = reference.requestId ? boundChatImageReceipt(task.threadId, reference.requestId) : undefined
+                      const quoted = boundChatImageReceipt(task.threadId, reference.requestId)
                       recalled = readWorkImageReference(getHost(), task, quoted?.recalledFrom ?? reference.requestId)
-                      if (!recalled && reference.explicit)
+                      if (!recalled && quoted?.source === "bot" && quoted.images.length)
                         throw new BotError("NOT_FOUND", "这项任务里找不到可用的原图，请重新添加图片。")
                       return recalled?.images ?? []
                     }
@@ -2266,7 +2271,6 @@ export function createLocalBotRunPort(
                       return
                     }
                     getHost().recordPreparedInput(task.id, task.id, body)
-                    if (isBotMainUserTurn(task)) requiresPrivateProducer = releaseConditions(body)
                     acceptedMessage = body
                     const forwardedFollowUp = task.origin.kind === "work" && task.origin.dispatch === "follow_up"
                     const assigned = forwardedFollowUp || (task.origin.kind === "work" && task.origin.dispatch === "create") ||
@@ -2280,7 +2284,7 @@ export function createLocalBotRunPort(
                       ? mentionedBotContext(task, getHost())
                       : ""
                     let turnHints = mentionContext
-                    if (workStatus?.hasMore && isBotMainUserTurn(task)) {
+                    if (workStatus?.hasMore && !workStatus.referencedWorkId && isBotMainUserTurn(task)) {
                       const authored = projectBotReplyInput(body, task.origin.kind === "user" ? task.origin.replyTo : undefined)
                       const recall = getHost().workRecall(task.id, cleanUserAttachmentContentForDisplay(authored))
                       if (recall.items.length) turnHints += "\nSame-conversation tasks whose titles occur in this request (candidates only): " + JSON.stringify(recall)
@@ -2433,7 +2437,7 @@ export function createLocalBotRunPort(
                     : checkSubmission,
                 additionalTools: sharedMainTools ?? [...resultTools, ...knowledgeTools, ...copiedHistoryTool, ...(mock
                     ? [
-                        ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences),
+                        ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences, requestImages),
                         ...scopedMemoryTools(),
                         ...(!simulated
                           ? [
@@ -2544,7 +2548,7 @@ export function createLocalBotRunPort(
                           (task.origin.kind === "user" || task.origin.kind === "introduction" || reporting || profileContinuationRequest)
                             ? [...(!work ? [createBotGroupListTool(task, getHost, signal)] : []), createBotGroupMessageTool(task, getHost, signal, () => {})]
                             : []),
-                          ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences),
+                          ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences, requestImages),
                           ...createBotDeliveryTools(workspacePath, signal, captureDeliveredFiles, peerDelivery, false,
                             storageRoot, work?.id, desktopWork
                               ? reference => getHost().acceptedDeliveryInputFile?.(task.id, reference, historyStorage)

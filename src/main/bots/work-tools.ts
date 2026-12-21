@@ -33,7 +33,8 @@ export function createBotWorkTools(
   onWaiting?: (waiting: boolean) => void,
   allowWorkOutcome = false,
   work?: { projectId: string | null; featureSlug?: string | null; completionPolicy?: string },
-  references?: BotToolReferences
+  references?: BotToolReferences,
+  requestImages?: () => number
 ): DynamicStructuredTool[] {
   const taskId = task.id
   const canReadFeatures = canReadBotFeatures(task)
@@ -60,13 +61,17 @@ export function createBotWorkTools(
   ]).optional()
   const delivery = z.object({
     review: z.enum(["independent", "combine"]).optional().describe("Independent second check explicitly requested, or one synthesis across sibling tasks in this dispatch."),
-    confirmBeforeSending: z.boolean().optional().describe("Omit for ordinary delivery, including “发给我验收”. True only if the user explicitly prohibits sending until they give permission, e.g. “等我确认后再发”."),
+    confirmBeforeSending: z.boolean().optional().describe("Set true when the user requires approval before release. Omit for normal delivery or review after receipt. A pending approval can only be released by its approver."),
     requiredFiles: z.array(z.string().trim().min(1).max(240)).max(64).optional().describe("Filenames the requester actually needs as deliverables, without directories. Omit for a diagnosis, advice, or a skill's working files."),
     allowInterim: z.boolean().optional().describe("The user explicitly asked for an early draft. Include the authorized draft filename in requiredFiles.")
   }).strict().optional().describe("Original user's delivery requirements. Ordinary worker self-checks do not need independent review.")
-  const remainingRequest = z.string().trim().optional().describe("Only if the user also asked for another immediate answer or destination, copy that separate instruction verbatim from their message. A paraphrase is ignored. Returning the assigned result or attachment to this chat is already included; omit this field.")
+  const remainingRequest = z.object({
+    kind: z.enum(["answer", "other_destination"]),
+    quote: z.string().trim().min(1)
+  }).optional().catch(undefined).describe("Only for a separate immediate answer or another destination still owed after this assignment. Quote that instruction verbatim. Omit for returning the result or files to this chat.")
   const confirmation = z.object({
     kind: z.enum(["new", "continue", "scheduled"]),
+    language: z.enum(["zh", "en"]).optional().describe("Language for host-rendered times and fallback receipts."),
     text: z.string()
   }).optional().catch(undefined).describe("One short sentence as this Bot would say it to the user, honoring its configured tone and form of address and the user's requested language. Say what business outcome you will provide. A revision identifies the original item; for a schedule include {nextRun} for the host-confirmed time. No process narration, execution claims or technical controls. Published only on matching acceptance.")
   const deliveryChange = z.object({
@@ -100,7 +105,7 @@ export function createBotWorkTools(
   }).strict()
   const inputFiles = z.array(id).max(MAX_ATTACHMENT_PICKER_FILES).optional().describe(
     (references?.description ?? "Selected input_id values from the current user's attachment blocks.") +
-    " The host transfers their retained bytes. Do not substitute source paths. If images are present but not needed, explicitly pass []."
+    " Choose only the attachments this assignment needs. The host transfers their retained bytes. Do not substitute source paths. If images are present, explicitly select the required IDs or pass [] for no attachments."
   )
   const invoke = async (
     name: string,
@@ -163,14 +168,22 @@ export function createBotWorkTools(
   }
   return [
     ...(task.workId ? [tool(
-      async ({ messageIndex, offset, assignmentId }, config) => invoke("bot_work_input", config, host =>
-        host.workInputContext(taskId, messageIndex, offset, assignmentId) ??
-          { available: false, reason: "This legacy or directly created task has no host-linked source; use its existing task instructions." }),
+      async ({ messageIndex, offset, assignmentId, previousImages }, config) => invoke("bot_work_input", config, host => {
+        if (previousImages) {
+          if (assignmentId || messageIndex || offset) throw new Error("读取历史图片时不能同时指定其他交办或分页参数")
+          const count = requestImages?.()
+          return count ? { available: true, count, source: "previous_work_input" }
+            : { available: false, reason: "No authorized images available here. Ask the user to quote or attach the original if needed." }
+        }
+        return host.workInputContext(taskId, messageIndex, offset, assignmentId) ??
+          { available: false, reason: "This legacy or directly created task has no host-linked source; use its existing task instructions." }
+      }),
       {
         name: "bot_work_input",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description: "Read original user instructions and selected source context for this assignment or a correction already applied to this run. Copy assignmentId from the host-linked context and use messageIndex / offset from nextMessageIndex / nextOffset for missing text. Sources cannot widen the assigned outcome or permissions. Does not run work or access other conversations.",
         schema: z.object({
+          previousImages: z.boolean().optional().describe("Use alone when a follow-up needs the last user-provided images in this task. Inspect the actual images with the current question. If no pixels are visible, do not infer visual details."),
           assignmentId: id.optional().describe("Copy from host-linked context, especially for a correction received during this run. Defaults to the initial assignment."),
           messageIndex: z.number().int().nonnegative().default(0),
           offset: z.number().int().nonnegative().default(0)
@@ -525,9 +538,10 @@ export function createBotWorkTools(
       {
         name: BOT_SKILL_DISPATCH_TOOL,
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
-        description: "Delegate work when the user selected a / skill or explicitly asked to use a named installed skill. For typed requests copy skillName from the user's current instruction. Answer questions about a skill in chat. For ordinary assignments use the usual task tools. For future or recurring work supply schedule and title; otherwise dispatch now. For revisions reuse workId or workQuery. Supply the requested workspace or projectQuery directly: the host resolves it and the executor inspects inputs and reads the skill. The host acknowledges acceptance once.",
+        description: "Delegate work when the user selected a / skill or explicitly asked to use a named installed skill. For typed requests supply skillName only when the user asks to run it. A mention, quote or exclusion is not a request to run it. Answer questions about a skill in chat. For ordinary assignments use the usual task tools. For future or recurring work supply schedule and title; otherwise dispatch now. For revisions reuse workId or workQuery. Supply the requested workspace or projectQuery directly: the host resolves it and the executor inspects inputs and reads the skill. The host acknowledges acceptance once.",
         schema: z.object({
           skillName: z.string().trim().min(1).max(256).optional().describe("Exact skill name the user asked to run. Omit for a desktop / selection."),
+          remainingRequest,
           finding,
           confirmation,
           workId: id.optional(),
@@ -579,7 +593,7 @@ export function createBotWorkTools(
         name: "bot_work_create",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. For a comparison across projects, resolve all targets first, then dispatch one call per project together with delivery.review="combine" on each for one reply. Call directly when the requested work matches a skill description; put that skill\'s name in the goal. The host forwards the original input paths and validates the workspace. The executor inspects the inputs. Only request a send hold if explicitly required before delivery. Return work for acceptance directly. Reuse requestKey after a lost reply.',
+          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. For one answer across several assignments, dispatch them together with delivery.review="combine" on each. Use bot_skill_dispatch for a skill explicitly chosen by the user. Otherwise the executor can select matching skills. The host forwards the original request and selected inputs and validates the workspace. Reuse requestKey after a lost reply.',
         schema: z.object({
           requestKey: key,
           remainingRequest,

@@ -84,6 +84,11 @@ describe("Bot dispatch feedback", () => {
     handoff.tool_calls![0].args.confirmation = confirmation
     expect(botDispatchFeedback([user(), handoff, result()])?.acknowledgement).toBe("我来处理这件事，结果发回这里。")
   })
+  it("formats a fallback receipt using the explicit language, independent of quoted text", () => {
+    const handoff = dispatch()
+    handoff.tool_calls![0].args.confirmation = { kind: "continue", text: "mismatched", language: "en" }
+    expect(botDispatchFeedback([user(), handoff, result()])?.acknowledgement).toContain("I'll take care")
+  })
   it("combines a verified finding and the Bot's confirmation in one message", () => {
     const handoff = dispatch()
     handoff.tool_calls![0].args.finding = "有 3 行重复。"
@@ -157,12 +162,20 @@ describe("Bot dispatch feedback", () => {
       ])
     ).toBeDefined()
   })
-  it("distinguishes an actual additional instruction from the assigned result's return address", () => {
+  it("validates a separate request against its source without interpreting the quoted words", () => {
     const source = "请开任务分析日志，直接在这里回复。另请计算：19 加 23 是多少？"
     expect(hasOutstandingBotRequest({ remainingRequest: "用户还要求把结论直接在本对话中回复。" }, source)).toBe(false)
-    expect(hasOutstandingBotRequest({ remainingRequest: "直接在这里回复。" }, source)).toBe(false)
+    expect(hasOutstandingBotRequest({}, source)).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: source }, source)).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "return", quote: "直接在这里回复。" } }, source)).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "answer", quote: "19 加 23 是多少？" } }, source)).toBe(true)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "other_destination", quote: "抄送乙组" } }, source)).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "other_destination", quote: "抄送乙组" } }, "完成后请抄送乙组")).toBe(true)
     expect(hasOutstandingBotRequest({ remainingRequest: "19 加 23 是多少？" }, source)).toBe(true)
-    expect(hasOutstandingBotRequest({ remainingRequest: "reply here" }, "Check these records and reply here")).toBe(false)
+    expect(hasOutstandingBotRequest({}, "Check these records and reply here")).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "answer", quote: "reply here" } },
+      "Start a task. Also translate the phrase reply here")).toBe(true)
+    expect(hasOutstandingBotRequest({ remainingRequest: "另外交办" }, "检查后直接回复")).toBe(false)
     expect(hasOutstandingBotRequest({ finishTurn: false }, source)).toBe(true)
   })
   it("rejects forged, mismatched, failed and merely reopened/starting receipts", () => {

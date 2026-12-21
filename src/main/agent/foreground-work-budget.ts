@@ -59,7 +59,6 @@ export function createForegroundWorkBudget(options: {
   yieldCommand(): void
   now?: () => number
   maxOperations?: number
-  requiresSeparateExecution?: () => boolean
   maxDurationMs?: number
 }): ForegroundWorkBudget {
   const now = options.now ?? Date.now
@@ -78,7 +77,7 @@ export function createForegroundWorkBudget(options: {
       // A synchronous child/workflow blocks the caller for its entire lifetime.
       // Persistent work is the asynchronous executor available to a main Bot.
       const exhausted =
-        options.requiresSeparateExecution?.() || name === "task" ||
+        name === "task" ||
         name === "workflow" ||
         operations >= (options.maxOperations ?? 4) ||
         (started !== undefined && now() - started >= (options.maxDurationMs ?? 30_000))

@@ -132,15 +132,17 @@ export function acceptedBotDispatch(name: string, args: unknown, result: unknown
  * instruction can keep the foreground turn open after native acceptance. */
 export function hasOutstandingBotRequest(args: Record<string, unknown>, userText: string): boolean {
   if (args.finishTurn === false) return true // Historical in-flight tool calls.
-  if (!nonempty(args.remainingRequest)) return false
+  // Feedback sees the original tool arguments, including the old string form.
+  const remaining = args.remainingRequest
+  if (record(remaining) && remaining.kind !== "answer" && remaining.kind !== "other_destination") return false
+  const instruction = record(remaining) ? remaining.quote : remaining
+  if (!nonempty(instruction)) return false
   const normalize = (text: string) => text.normalize("NFKC").replace(/\s+/gu, " ").trim().toLowerCase()
-  const quote = normalize(args.remainingRequest).replace(/^[“「"]|[”」"]$/gu, "")
+  const quote = normalize(instruction).replace(/^[“「"]|[”」"]$/gu, "")
   const source = normalize(userText)
-  if (!quote || source === quote || !source.includes(quote)) return false
-  // Returning the outcome to this chat is part of the native receipt.
-  const replyHere = /^(?:请)?(?:直接)?(?:在这里|在群里|在本群|在本对话中?|在此)?(?:回复|答复|发回|发到)(?:这里|本群|群里|给我)?(?:即可|就行)?[。.!！]?$/u
-  const replyHereEnglish = /^(?:please )?(?:reply|respond|report back|send (?:it|the result)(?: back)?) (?:right )?(?:here|in this (?:chat|group|conversation))[.!]?$/u
-  return !replyHere.test(quote) && !replyHereEnglish.test(quote)
+  // The caller identifies what remains. A quotation only grounds it in the
+  // current request and never grants an action or a destination.
+  return quote.length > 0 && source !== quote && source.includes(quote)
 }
 
 /** Bounded by the latest visible request; a new steer or internal result always needs a fresh model turn. */
@@ -169,8 +171,8 @@ export function botDispatchFeedback(
   const state = currentBotReplyState(messages)
   if (!state?.requestMessageId || state.internalInput) return undefined
   if (calls.some(call => hasOutstandingBotRequest(call.args, state.requestText))) return
-  const english = !/\p{Script=Han}/u.test(state.requestText) && /[A-Za-z]{2}/u.test(state.requestText)
   const first = calls[0]
+  const english = first.args.confirmation?.language === "en"
   const acknowledgement = state.opening || (calls.length === 1
     ? acceptedConfirmation(first, results.get(first.id!)!, english)
     : english ? `I'll take care of these ${calls.length} items and send the results here.` : `这 ${calls.length} 项工作我接下了，结果会发到这里。`)

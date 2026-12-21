@@ -28,6 +28,31 @@ describe("shared image selection for estimates and requests", () => {
       .mockResolvedValue({ type: "image_url", image_url: { url: "data:image/webp;base64,AA==" } })
   })
 
+  it("only projects requested work images for this question, within the same budget and live grant", async () => {
+    const current = new HumanMessage({ id: "question", content: "请解释一下" })
+    const history = [turn("original"), current]
+    const validateAccess = vi.fn()
+    const requestedImages = vi.fn<() => typeof ref[] | undefined>()
+    const scope = { messageId: current.id, requestedImages, validateAccess }
+    mocks.receipt.mockReturnValue({ source: "bot", images: [ref] })
+    expect(estimateChatImageTokens("thread", history, scope)).toEqual([0, 0])
+    await materializeChatImages("thread", history, scope)
+    expect(mocks.read).not.toHaveBeenCalled()
+    requestedImages.mockReturnValue([ref])
+    expect(estimateChatImageTokens("thread", history, scope)).toEqual([0, ESTIMATED_TOKENS_PER_CHAT_IMAGE])
+    await expect(materializeChatImages("thread", history, scope, { inputBudgetTokens: 1 })).rejects.toThrow("超出")
+    await materializeChatImages("thread", history, scope, { textOnly: true })
+    expect(mocks.read).not.toHaveBeenCalled()
+    const sent = await materializeChatImages("thread", history, scope)
+    expect(mocks.read).toHaveBeenCalledExactlyOnceWith("thread", ref.id)
+    expect(sent[1].content).toContainEqual(expect.objectContaining({ type: "image_url" }))
+    expect(current.content).toBe("请解释一下")
+    expect(validateAccess).toHaveBeenCalledTimes(2)
+    validateAccess.mockImplementation(() => { throw new Error("revoked") })
+    await expect(materializeChatImages("thread", history, scope)).rejects.toThrow("revoked")
+    expect(mocks.read).toHaveBeenCalledTimes(1)
+  })
+
   it("sends ordered V2 text/pixels and replays only its recorded slots as text", async () => {
     const visual = { ...ref, layoutVersion: 2 as const }
     mocks.receipt.mockReturnValue({ images: [visual] })

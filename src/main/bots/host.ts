@@ -35,7 +35,6 @@ import { waitForAbort } from "../utils/wait-for-abort"
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
-import { admittedWorkDelivery } from "./work-result-settlement"
 import { isWorkQuestion, workUpdateAccess, WorkUpdateUnavailable } from "./work-update-policy"
 import { lstat, realpath, rm, stat } from "node:fs/promises"
 import type {
@@ -3860,9 +3859,12 @@ export class LocalBotHost {
     target?: CreateBotWorkInput["workspace"]): Promise<BotSchedule> {
     const task = this.workToolSource(source.taskId)
     const selected = this.skillForDispatch(task, source)
+    const current = this.store.namedSkillRequest(task)
+    if (source.namedSkill && current.requestId !== source.namedSkill.requestId)
+      throw new BotError("CONFLICT", "用户请求已更新，请按最新要求处理")
     return this.saveScopedWorkSchedule(input, {
       source, workId, explicitSkill: { name: selected.name, path: selected.path },
-      delivery: admittedWorkDelivery(this.store.namedSkillRequest(task).request, source.delivery ?? {})
+      delivery: source.delivery ?? {}
     }, target)
   }
 

@@ -44,13 +44,30 @@ function requestPlan(
   context: ChatImageRequestContext,
   strict: boolean
 ) {
-  if (!scope || (!isDesktopChatImageScope(scope) && !scope.messageId)) return []
+  if (!scope || (!isDesktopChatImageScope(scope) && !scope.messageId)) return { messages, plan: [] }
+  // Only the current run's host-verified selection can supply these refs. Project
+  // after history filtering, before both token accounting and materialization.
+  const lookup = !isDesktopChatImageScope(scope) && scope.requestedImages
+  const images = lookup ? lookup() : undefined
+  if (lookup && !images?.length) return { messages, plan: [] }
+  if (images?.length && !isDesktopChatImageScope(scope)) {
+    const index = messages.findLastIndex(message => HumanMessage.isInstance(message) && message.id === scope.messageId)
+    if (index < 0) return { messages, plan: [] }
+    const message = messages[index]
+    const text = typeof message.content === "string" ? message.content : message.text
+    const markers = images.map(chatImageMarker)
+    if (markers.some(marker => text.includes(marker))) throw new Error("图片标记不唯一，请重新添加")
+    messages = messages.slice()
+    messages[index] = new HumanMessage({ ...message.toDict().data, id: message.id,
+      content: [text, ...markers].join("\n\n") })
+  }
   const counted = SystemMessage.isInstance(context.systemMessage)
     ? [context.systemMessage, ...messages]
     : messages
   const tools = context.tools?.length ? (context.tools as Record<string, unknown>[]) : null
   const sizes = new Map<string, number | undefined>()
-  return planChatImages(messages, scope, (id) => boundChatImageReceipt(threadId, id), {
+  const plan = planChatImages(messages, scope, (id) => images
+    ? { source: "bot", images } : boundChatImageReceipt(threadId, id), {
     ...options,
     strict,
     omitHistoryImages: context.omitHistoryImages,
@@ -69,6 +86,7 @@ function requestPlan(
       return sizes.get(ref.id)
     }
   })
+  return { messages, plan }
 }
 
 export function estimateChatImageTokens(
@@ -83,10 +101,10 @@ export function estimateChatImageTokens(
   const visible = providerAttachmentHistory(threadId, messages, options)
   const visibleSet = visible === messages ? undefined : new Set(visible)
   const originalIndices = visibleSet && messages.flatMap((message, index) => visibleSet.has(message) ? [index] : [])
-  const plan = requestPlan(threadId, visible, scope, options, context, false)
+  const { messages: projected, plan } = requestPlan(threadId, visible, scope, options, context, false)
   for (const entry of plan) {
     if (entry.action !== "send") continue
-    const message = visible[entry.index]
+    const message = projected[entry.index]
     const text = typeof message.content === "string" ? message.content : message.text
     estimates[originalIndices?.[entry.index] ?? entry.index] =
       entry.refs.filter((ref) => text.includes(chatImageMarker(ref))).length *
@@ -211,8 +229,8 @@ export async function materializeChatImages(
   original = providerAttachmentHistory(threadId, original, options)
   if (options.textOnly) return textOnlyHistory(threadId, original)
   const desktop = isDesktopChatImageScope(scope)
-  const messages = [...original]
-  const plan = requestPlan(threadId, original, scope, options, context, true)
+  const { messages: projected, plan } = requestPlan(threadId, original, scope, options, context, true)
+  const messages = [...projected]
   for (const { index, refs, required, action } of plan) {
     const message = messages[index]
     let text = typeof message.content === "string" ? message.content : message.text

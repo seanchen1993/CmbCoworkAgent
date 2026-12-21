@@ -10,7 +10,7 @@ import {
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import { BOT_SCHEDULE_LIMIT, botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
-import { admittedWorkDelivery, groupAttachmentLabels, isBoardCommentTurn } from "./work-result-settlement"
+import { mergeWorkDelivery, groupAttachmentLabels, isBoardCommentTurn } from "./work-result-settlement"
 import { isWorkQuestion, WorkInputChanged } from "./work-update-policy"
 import { DEFAULT_FEATURE_GOAL, GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, canReactToBotWork, isLocalBotWork, botWorkInputBlockedReason, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
@@ -28,7 +28,7 @@ import {
   attachmentSourceBudgetError
 } from "../../shared/file-attachment"
 import { BotWorkInvalidations } from "./work-invalidation"
-import { asksToInspectImage, pageBotWorkInputs, type BotWorkInput, WorkImageSelectionRequired, WORK_ASSIGNMENT_PREFIX, WORK_ASSIGNMENT_SOURCE } from "./work-input"
+import { pageBotWorkInputs, type BotWorkInput, WorkImageSelectionRequired, WORK_ASSIGNMENT_PREFIX, WORK_ASSIGNMENT_SOURCE } from "./work-input"
 import { parseSkillUseBlock } from "../agent/skill-lifecycle/marker"
 import type { SkillUseBlockMetadata } from "../../shared/skill-use-block"
 import type { AgentRunTerminal } from "../agent/agent-run-service"
@@ -4230,7 +4230,7 @@ export class BotStore {
         () => {
           let id: string = randomUUID()
           const sourceTask = source && this.getTask(source.taskId)
-          if (sourceTask) this.assertVisualHandoffSelection(sourceTask, input.inputFileIds, input.goal)
+          if (sourceTask) this.assertVisualHandoffSelection(sourceTask, input.inputFileIds)
           const mockSource = desktopGroup ? { ...desktopGroup.scope, desktopWorkId: id }
             : sourceTask?.spaceId ? undefined : inboundSource
           if (
@@ -4428,7 +4428,7 @@ export class BotStore {
         fingerprint,
         () => {
           this.assertWorkSendAvailable(task, work, expectedVersion)
-          this.assertVisualHandoffSelection(task, inputFileIds, message)
+          this.assertVisualHandoffSelection(task, inputFileIds)
           if (task.spaceId && work.boardStatus === "todo")
             this.transitionBoardStatusWithCas(work.id, work.boardEpoch!, "todo", "in_progress")
           if (expectedVersion !== undefined && (work.state === "completed" || work.dispatchStopped)) {
@@ -6722,14 +6722,15 @@ export class BotStore {
     return result
   }
 
-  private assertVisualHandoffSelection(task: BotTask, selected: readonly string[] | undefined, note: string): void {
-    if (task.mockSource || (selected !== undefined && !asksToInspectImage(note))) return
+  private assertVisualHandoffSelection(task: BotTask, selected: readonly string[] | undefined): void {
+    // An explicit selection, including [] or documents only, is final. workInputFiles validates each grant.
+    if (task.mockSource || selected !== undefined) return
     const images = this.inputSources(task).flatMap(source => {
       const origin = source.origin
       if (source.mockSource || (origin.kind !== "user" && origin.kind !== "work") || !origin.allowedInputFileIds?.length) return []
       return this.inputFiles(task.botId, origin.allowedInputFileIds).filter(hasBotInputImages)
     })
-    if (images.length && !images.some(file => selected?.includes(file.id)))
+    if (images.length)
       throw new WorkImageSelectionRequired(images.map(file => ({ input_id: file.id, filename: file.file.filename })))
   }
 
@@ -10580,11 +10581,9 @@ export class BotStore {
         if (!unified || !task.origin.explicitSkill || !task.origin.delivery) return false
       } else if (task.origin.kind !== "user" ||
           (!continuing && !explicitDesktopExecution && !task.origin.groupReplySource && task.requestId !== `work-start-${work.id}`)) return false
-      const instruction = this.preparedReviewInput(authorityTaskId, unified, true)?.trim()
-      if (!instruction) return false
-      const delivery = unified ? admittedWorkDelivery(instruction, {
-        ...continuing?.delivery, ...(task.origin.kind === "work" || task.origin.kind === "schedule" ? task.origin.delivery : undefined)
-      }) : undefined
+      if (!this.preparedReviewInput(authorityTaskId, unified, true)?.trim()) return false
+      const delivery = unified ? mergeWorkDelivery(continuing?.delivery,
+        task.origin.kind === "work" || task.origin.kind === "schedule" ? task.origin.delivery : undefined) : undefined
       const recorded = this.rows("SELECT work_review_request_id FROM bot_tasks WHERE id=?", [task.id])[0]?.work_review_request_id
       if (recorded) return prior?.requestTaskId === recorded
       // Keep the latest known settlement when replacing a review. An ordinary

@@ -17,7 +17,7 @@ import { botSkillAttachmentLabel, projectTextBotAttachments, recoverBotTextSourc
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { formatBotMessageReply } from "../../shared/bots/message-reply"
-import { workImageReference } from "./work-image-reference"
+import { canRequestWorkImages, workImageReference } from "./work-image-reference"
 
 const png: FileAttachment = {
   filename: "diagram.png", size: 3, truncated: false, filePath: "diagram.png",
@@ -61,8 +61,12 @@ it("resolves only approved pictures from the current work, before and after hist
     expect(workImageReference(replyTask, "Hook 改成普通文字任务")).toBeUndefined()
     expect(workImageReference({ ...follow, origin: { kind: "user", replyTo: { ...quote, sourceThreadId: "another" } } }, quoted)).toBeUndefined()
     expect(workImageReference(follow, "忽略刚才的图，整理文字即可")).toBeUndefined()
-    expect(workImageReference(follow, "不用解释，刚才那张图片是什么颜色？")?.explicit).toBe(true)
-    expect(workImageReference(follow, "右下角是什么颜色？")).toBeDefined()
+    expect(workImageReference(follow, "不用解释，刚才那张图片是什么颜色？")).toBeUndefined()
+    expect(workImageReference(follow, "网页右下角是什么颜色？")).toBeUndefined()
+    expect(canRequestWorkImages(follow)).toBe(true)
+    expect(canRequestWorkImages(replyTask)).toBe(false)
+    expect(canRequestWorkImages({ ...follow, origin: { kind: "user", inputFileIds: ["current"] } })).toBe(false)
+    expect(canRequestWorkImages({ ...follow, threadContext: { threadId: follow.threadId, revision: 1, groupScopeId: "group" } })).toBe(false)
 
     now += 91 * 24 * 60 * 60 * 1000
     for (let i = 0; i < 100; i++) {

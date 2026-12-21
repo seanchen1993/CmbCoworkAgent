@@ -251,12 +251,13 @@ describe("original submit body receipt", () => {
       skillRoots.mockResolvedValue([sources[0]])
       const selected = { name: "daily", path: join(sources[0], "daily", "SKILL.md") }
       await expect(resolveNamedBotSkill({ name: "daily" }, ["daily"])).resolves.toEqual(selected)
-      await expect(resolveNamedBotSkill({ request: "用 daily 技能生成文件" }, ["daily"])).resolves.toEqual(selected)
-      await expect(resolveNamedBotSkill({ request: "用 daily 技能生成文件", original: "查看报告" }, ["daily"])).rejects.toThrow("明确要求")
+      await expect(resolveNamedBotSkill({ request: "用 daily 技能生成文件" }, ["daily"])).rejects.toThrow("明确要求")
+      await expect(resolveNamedBotSkill({ name: "daily", request: "请借助 daily 完成" }, ["daily"])).resolves.toEqual(selected)
+      await expect(resolveNamedBotSkill({ name: "daily", request: "用 daily 技能生成文件", original: "查看报告" }, ["daily"])).rejects.toThrow("完整的技能名称")
       await expect(resolveNamedBotSkill({ name: "daily", request: "使用 daily" }, [])).rejects.toThrow("可用范围")
       skillRoots.mockResolvedValue(sources)
       await expect(resolveNamedBotSkill({ name: "daily" }, ["daily"])).rejects.toThrow("多个同名技能")
-      await expect(resolveNamedBotSkill({ request: "用 daily 处理" }, ["daily"])).rejects.toThrow("多个同名技能")
+      await expect(resolveNamedBotSkill({ name: "daily", request: "用 daily 处理" }, ["daily"])).rejects.toThrow("多个同名技能")
     } finally {
       skillRoots.mockResolvedValue([])
       rmSync(root, { recursive: true, force: true })
