@@ -1066,6 +1066,14 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     );
     CREATE TRIGGER IF NOT EXISTS delete_task_commit_receipts AFTER DELETE ON threads
     BEGIN DELETE FROM task_commit_receipts WHERE thread_id = OLD.thread_id; END;
+    CREATE TABLE IF NOT EXISTS bot_work_git_roots (
+      thread_id TEXT NOT NULL, path_key TEXT NOT NULL, owner TEXT NOT NULL,
+      root TEXT NOT NULL, checkout TEXT NOT NULL, PRIMARY KEY(thread_id,path_key)
+    );
+    CREATE TRIGGER IF NOT EXISTS delete_bot_work_git_roots AFTER DELETE ON threads
+    BEGIN
+      DELETE FROM bot_work_git_roots WHERE thread_id=OLD.thread_id;
+    END;
     CREATE TABLE IF NOT EXISTS task_commit_bindings (
       thread_id TEXT PRIMARY KEY, incarnation TEXT NOT NULL, workspace TEXT NOT NULL,
       version TEXT NOT NULL, card TEXT, repositories TEXT, dirty_at_selection TEXT, guards TEXT

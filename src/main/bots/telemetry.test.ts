@@ -57,6 +57,118 @@ function fixture(path = ":memory:") {
 }
 
 describe("Bot operational facts", () => {
+  it("preserves the first binding across main thread creation, unlink, rebind and restart", () => {
+    const { store, db, bot, clock, events } = fixture()
+    const peer = store.create({ name: "Peer", instructions: "", color: "#123456", modelRef: null })
+    const project = "first"
+    const initial = store.setProjectConfig(project, bot.id)!
+    const botFirstBoundAt = new Date(initial.createdAt).toISOString()
+    clock.time += 60_000
+    store.ensureProjectMainThread(project, () => {})
+    store.setProjectConfig("second", peer.id)
+    const query = vi.spyOn(db, "prepare")
+    const batch = store.telemetry.projectBindings([project, "second", "never"])
+    expect(query).toHaveBeenCalledTimes(1)
+    query.mockRestore()
+    expect(batch.get(project)).toEqual({ botManaged: true, botId: bot.id, botFirstBoundAt })
+    expect(batch.get("second")?.botId).toBe(peer.id)
+    expect(batch.get("never")).toEqual({ botManaged: false, botId: null, botFirstBoundAt: null })
+    store.setProjectConfig(project, peer.id)
+    expect(store.telemetry.projectBindings([project]).get(project)).toEqual({
+      botManaged: true, botId: peer.id, botFirstBoundAt
+    })
+    store.setProjectConfig(project, null)
+    expect(store.getProjectConfig(project)).toBeNull()
+    expect(store.telemetry.projectBindings([project]).get(project)).toEqual({
+      botManaged: false, botId: null, botFirstBoundAt
+    })
+    const changes = events().filter(e => e.eventName === BOT_EVENTS.bindingChanged)
+    expect(changes).toHaveLength(4)
+    expect(changes[0]).toMatchObject({
+      eventTime: botFirstBoundAt,
+      eventCategory: "bot",
+      sapId: "account-one"
+    })
+    expect(changes[0].properties).toEqual({
+      botMetricsVersion: 1, botEntityType: "harness_project", botEntityId: project,
+      botBindingAction: "bind", previousBotId: null, botId: bot.id
+    })
+    expect(changes[2].properties).toMatchObject({
+      botBindingAction: "rebind", previousBotId: bot.id, botId: peer.id
+    })
+    expect(changes[3].properties).toMatchObject({
+      botBindingAction: "unbind", previousBotId: peer.id, botId: null
+    })
+    const reopened = new BotStore(db, () => ++clock.time)
+    expect(events().filter(e => e.eventName === BOT_EVENTS.bindingChanged)).toEqual(changes)
+    reopened.setProjectConfig(project, bot.id)
+    expect(reopened.telemetry.projectBindings([project]).get(project)).toEqual(batch.get(project))
+    const rebound = events().filter(e => e.eventName === BOT_EVENTS.bindingChanged)
+    expect(rebound).toHaveLength(5)
+    expect(rebound[4].properties).toEqual(changes[0].properties)
+    expect(new Set(rebound.map(event => event.eventId)).size).toBe(5)
+  })
+
+  it("records only committed binding transitions, including repeated changes within one millisecond", () => {
+    const { db, store, bot, events } = fixture()
+    const bindings = () => events().filter(e => e.eventName === BOT_EVENTS.bindingChanged)
+    db.run("BEGIN")
+    store.setProjectConfig("rolled-back", bot.id)
+    db.run("ROLLBACK")
+    expect(bindings()).toHaveLength(0)
+    const fixed = new BotStore(db, () => 1_800_000_010_000)
+    for (const botId of [null, bot.id, bot.id, null, null, bot.id]) {
+      fixed.setProjectConfig("same-ms", botId)
+    }
+    const changes = bindings()
+    expect(changes).toHaveLength(3)
+    expect(new Set(changes.map(e => e.eventId)).size).toBe(3)
+    expect(new Set(changes.map(e => e.eventTime)).size).toBe(1)
+    expect(changes.filter(e => e.properties?.botBindingAction === "bind")).toHaveLength(2)
+    expect(changes.filter(e => e.properties?.botBindingAction === "unbind")).toHaveLength(1)
+    expect(JSON.stringify(changes)).not.toMatch(/Secret|instructions|message|rolled-back/)
+  })
+
+  it("uses the same event for future entity types, even when their IDs coincide", () => {
+    const { store, db, bot, events } = fixture()
+    const { spaceId } = store.setProjectConfig("shared-id", bot.id)!
+    for (const type of ["product_mode", "design"]) {
+      db.run("INSERT INTO bot_space_entities(space_id,entity_type,entity_id,created_at) VALUES(?,?,?,?)",
+        [spaceId, type, "shared-id", 1_800_000_000_010])
+    }
+    const peer = store.create({ name: "Peer", instructions: "", color: "#123456", modelRef: null })
+    store.setProjectConfig("shared-id", peer.id)
+    db.run("DELETE FROM bot_space_entities WHERE space_id=? AND entity_type='design'", [spaceId])
+    store.setProjectConfig("shared-id", null)
+    db.run("DELETE FROM bot_space_entities WHERE space_id=? AND entity_type='product_mode'", [spaceId])
+    const changes = events().filter(e => e.eventName === BOT_EVENTS.bindingChanged)
+    expect(changes).toHaveLength(9)
+    for (const type of ["harness_project", "product_mode", "design"]) {
+      const rows = changes.filter(e => e.properties?.botEntityType === type)
+      expect(rows.every(e => e.properties?.botEntityId === "shared-id")).toBe(true)
+      expect(rows.map(e => e.properties?.botBindingAction).sort()).toEqual(["bind", "rebind", "unbind"])
+    }
+  })
+
+  it("counts a linked Feature once and does not count project binding changes as assignments", () => {
+    const { store, bot, events } = fixture()
+    const project = "project-fixture"
+    store.setProjectConfig(project, bot.id)
+    store.setProjectConfig(project, null)
+    store.setProjectConfig(project, bot.id)
+    store.ensureProjectMainThread(project, () => {})
+    expect(events().filter(e => e.eventName === BOT_EVENTS.bindingChanged)).toHaveLength(3)
+    expect(events().some(e => e.eventName === BOT_EVENTS.workCreated)).toBe(false)
+    const work = store.ensureFeatureWork(project, "demo", "Feature title")
+    expect(store.ensureFeatureWork(project, "demo", "Feature title").id).toBe(work.id)
+    const created = events().filter(e => e.eventName === BOT_EVENTS.workCreated)
+    expect(created).toHaveLength(1)
+    expect(created[0].properties).toMatchObject({ botId: bot.id, botWorkId: work.id })
+    expect(JSON.stringify(created)).not.toContain("Feature title")
+    expect(() => store.setProjectConfig(project, null)).toThrow(/任务历史/)
+    expect(events().filter(e => e.eventName === BOT_EVENTS.bindingChanged)).toHaveLength(3)
+  })
+
   it("commits events with business writes, but does not publish rolled-back or duplicate work", () => {
     const f = fixture()
     f.db.run("BEGIN")
@@ -354,8 +466,10 @@ describe("Bot operational facts", () => {
     const dir = mkdtempSync(join(tmpdir(), "bot-metrics-")),
       path = join(dir, "bots.db")
     closes.push(() => rmSync(dir, { recursive: true, force: true }))
-    const f = fixture(path),
-      event = f.store.telemetry.due(f.clock.time)[0]
+    const f = fixture(path)
+    f.store.setProjectConfig("project-disk", f.bot.id)
+    const [event, binding] = f.store.telemetry.due(f.clock.time)
+    expect(binding.event.eventName).toBe(BOT_EVENTS.bindingChanged)
     f.clock.owner = "account-two"
     f.store.telemetry.settle(
       event.id,
@@ -367,11 +481,20 @@ describe("Bot operational facts", () => {
     // A connection without the new SQL function must still be able to write old tables.
     const oldApp = new DatabaseSync(path)
     oldApp.prepare("UPDATE bots SET name='Changed by older App' WHERE id=?").run(f.bot.id)
+    oldApp.prepare("UPDATE bot_spaces SET default_bot_id=NULL WHERE default_bot_id=?").run(f.bot.id)
     oldApp.close()
     const db = new NativeSqliteAdapter(new DatabaseSync(path))
     closes.push(() => db.close())
     const reloaded = new BotStore(db)
-    const retry = reloaded.telemetry.due(Number.MAX_SAFE_INTEGER)[0]
+    const due = reloaded.telemetry.due(Number.MAX_SAFE_INTEGER)
+    // The old writer has no telemetry triggers. Reopening must neither infer an
+    // unlink nor rewrite the original pending event from the latest project state.
+    expect(due).toHaveLength(2)
+    const pendingBinding = due.find(row => row.id === binding.id)!
+    expect(pendingBinding.event).toEqual(binding.event)
+    expect(reloaded.getProjectConfig("project-disk")).toBeNull()
+    reloaded.telemetry.settle(pendingBinding.id, { ok: true, status: 200 }, 0, Date.now())
+    const retry = due.find(row => row.id === event.id)!
     expect(retry.event).toEqual(event.event)
     expect(retry.event.sapId).toBe("account-one")
     reloaded.telemetry.settle(retry.id, { ok: true, status: 200 }, 1, Date.now())
@@ -438,7 +561,7 @@ describe("Bot event delivery", () => {
     expect(report).toHaveBeenCalledTimes(22)
   })
 
-  it("sends the existing HTTP envelope and retries an ambiguous response with the same eventId", async () => {
+  it.each([BOT_EVENTS.created, BOT_EVENTS.bindingChanged])("sends %s and retries an ambiguous response with the same eventId", async name => {
     const { HttpEventReporter } = await import("../services/event-reporter")
     const received: CoworkEvent[] = []
     const server = createServer(async (req, res) => {
@@ -456,6 +579,11 @@ describe("Bot event delivery", () => {
     )
     const address = server.address() as { port: number },
       f = fixture()
+    if (name === BOT_EVENTS.bindingChanged) {
+      const created = f.store.telemetry.due(f.clock.time)[0]
+      f.store.telemetry.settle(created.id, { ok: true, status: 200 }, 0, f.clock.time)
+      f.store.setProjectConfig("project-http", f.bot.id)
+    }
     let http = new HttpEventReporter(`http://127.0.0.1:${address.port}`)
     const reporter = new BotTelemetryReporter(
       f.store.telemetry,
@@ -473,6 +601,12 @@ describe("Bot event delivery", () => {
     expect(received).toHaveLength(2)
     expect(received[1]).toEqual(received[0])
     expect(received[1].eventCategory).toBe("bot")
+    expect(received[1].eventName).toBe(name)
+    if (name === BOT_EVENTS.bindingChanged) {
+      expect(received[1].properties).toMatchObject({
+        botEntityType: "harness_project", botEntityId: "project-http", botBindingAction: "bind", botId: f.bot.id
+      })
+    }
     expect(f.store.telemetry.due(Number.MAX_SAFE_INTEGER)).toHaveLength(0)
   })
 })

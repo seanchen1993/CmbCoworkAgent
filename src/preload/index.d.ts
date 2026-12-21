@@ -1715,6 +1715,7 @@ interface CustomAPI {
       suggestedCommitMessage?: string
       error?: string
     }>
+    onBotWorkGitChanged: (callback: (threadId: string, catalogChanged: boolean) => void) => () => void
     listGitPanelRepositories: (threadId: string) => Promise<GitPanelRepository[]>
     getManualCommitFiles: (threadId: string, options: ManualCommitScope) => Promise<ManualCommitFiles>
     getGitPanelMeta: (

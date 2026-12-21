@@ -484,6 +484,7 @@ import {
   type GoalJudgeDecision,
   type ThreadGoal
 } from "../agent/goals/types"
+import { createBotWorkGitRecorder } from "../services/bot-work-git-repositories"
 import { scheduleAutoInstallGitHooksForPath } from "../services/git-hook-service"
 import { markHarnessProjectSystemConstraintsLoaded } from "../harness-board/service"
 import {
@@ -1997,6 +1998,7 @@ interface TurnState {
   skillHookKeys: Set<string>
   stopContextCollector: StopHookContextCollector
   autoCommitSnapshot?: AgentGitSnapshot | null
+  botWorkGitRecorder?: ReturnType<typeof createBotWorkGitRecorder>
   runToken: string
   turnId?: string
   userMessageId?: string
@@ -2038,6 +2040,7 @@ function resetTurnStateForNewInvoke(
   delete state.repetition
   delete state.fileChangeTurnId
   delete state.autoCommitSnapshot
+  delete state.botWorkGitRecorder
   clearAdoptionContext(threadId)
 }
 
@@ -4087,7 +4090,7 @@ async function finalizeAutoCommit({
 async function beginAutoCommitTracking(
   threadId: string,
   workspacePath: string | undefined,
-  options: { reuseSnapshot?: boolean; snapshot?: AgentGitSnapshot | null } = {}
+  options: { reuseSnapshot?: boolean; snapshot?: AgentGitSnapshot | null; botWorkGitRecorder?: TurnState["botWorkGitRecorder"] } = {}
 ): Promise<{
   snapshot: AgentGitSnapshot | null
   onFileMutation?: (filePath: string) => void
@@ -4107,7 +4110,7 @@ async function beginAutoCommitTracking(
     onFileMutation: workspacePath
       ? (filePath: string) => {
           recordAgentTouchedFile(threadId, workspacePath, filePath)
-          scheduleAutoInstallGitHooksForPath(workspacePath, filePath)
+          scheduleAutoInstallGitHooksForPath(workspacePath, filePath, options.botWorkGitRecorder)
         }
       : undefined
   }
@@ -9325,7 +9328,12 @@ export function registerAgentHandlers(
             throwIfInvokeAborted()
           }
 
-          const autoCommit = await beginAutoCommitTracking(threadId, workspacePath)
+          const botWorkId = runExecutionContext.source === "bot" && runExecutionContext.botTrace?.botWorkId
+          turnState.botWorkGitRecorder = botWorkId && workspacePath
+            ? createBotWorkGitRecorder(threadId, workspacePath, botWorkId) : undefined
+          const autoCommit = await beginAutoCommitTracking(threadId, workspacePath, {
+            botWorkGitRecorder: turnState.botWorkGitRecorder
+          })
           throwIfInvokeAborted()
           turnState.autoCommitSnapshot = autoCommit.snapshot
 
@@ -12405,6 +12413,7 @@ export function registerAgentHandlers(
         const boundaryGoalActiveWindowId = boundaryGoal?.activeWindowId ?? null
         const autoCommitSetup = await awaitResumeSetup(() =>
           beginAutoCommitTracking(threadId, workspacePath, {
+            botWorkGitRecorder: turnState.botWorkGitRecorder,
             reuseSnapshot: turnState.autoCommitSnapshot !== undefined,
             snapshot: turnState.autoCommitSnapshot
           })
@@ -13643,6 +13652,7 @@ export function registerAgentHandlers(
       let interruptedForkBoundary: PhysicalAgentRunSettlementOptions["interruptedForkBoundary"]
       const autoCommitSetup = await awaitInterruptSetup(() =>
         beginAutoCommitTracking(threadId, workspacePath, {
+          botWorkGitRecorder: turnState.botWorkGitRecorder,
           reuseSnapshot: turnState.autoCommitSnapshot !== undefined,
           snapshot: turnState.autoCommitSnapshot
         })

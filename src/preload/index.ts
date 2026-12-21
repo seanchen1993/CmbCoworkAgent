@@ -1992,6 +1992,11 @@ const api = {
         error?: string
       }>
     },
+    onBotWorkGitChanged: (callback: (threadId: string, catalogChanged: boolean) => void) => {
+      const handler = (_event: unknown, id: string, changed: boolean): void => callback(id, changed)
+      ipcRenderer.on("workspace:bot-work-git-changed", handler)
+      return () => { ipcRenderer.removeListener("workspace:bot-work-git-changed", handler) }
+    },
     listGitPanelRepositories: (threadId: string): Promise<GitPanelRepository[]> =>
       ipcRenderer.invoke("workspace:listGitPanelRepositories", { threadId }),
     getManualCommitFiles: (threadId: string, options: ManualCommitScope): Promise<ManualCommitFiles> =>

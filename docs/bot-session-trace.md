@@ -16,6 +16,56 @@
 
 按调度统计处理轮次时，沿用宿主运行事件，或按 `botTaskId` 去重。查某次执行的模型调用时，可继续展开子代理 Trace。仅投递一条消息或给正在运行的任务补充指令，沿用已有投递记录或执行轮。结果汇报保留原有 `triggerSource=internal_notification`。
 
+## 独立任务的 Git 面板与采纳事件
+
+独立任务成功修改文件后，桌面 Git 面板沿用 Git Hook 的仓库探测结果，按会话和任务保存实际修改过的仓库。重启后仍可查看。任务原有工作区及其权限保持不变，额外发现的仓库仅供查看当前工作树的变更，可能含其他人或其他任务的修改。多仓库可以按名称或路径搜索，切换后才加载所选仓库的差异。历史消息中的路径不会用于补录。
+
+采纳率沿用原来的代码文件范围和行数算法。配置文件如 `.properties` 可以在 Git 面板中预览，但不计入代码生成和采纳。上表的七个归属字段按实际可用值写入 `POST /api/traces/events` 的 `properties`。采纳事件沿用生成时的归属，支持重启后提交。旧的生成记录没有这些字段时保持原样。
+
+| 事件 | 统计方法 |
+| --- | --- |
+| `code_gen`、`code_adopt` | 按生成记录归属，项目 Feature 和 Bot 标记可以同时存在。分析 Bot 采纳时使用这些明细。 |
+| `code_test_gen` | 测试代码单列，保留 Bot 标识，沿用原有的独立统计口径。 |
+| `code_commit_file` | 文件汇总只保留所有生成记录共有的标记。多个 Bot 或普通会话与 Bot 共同生成时，不将整份文件归给某个 Bot。 |
+
+首次为 Feature 建立任务会记录一次 `bot.work.created`，后续沿用同一任务。该事件本身没有项目和 Feature 维度。由 Bot 调度的项目执行轮可通过 Trace 中的 `botId`、`harnessProjectId` 和 `harnessFeatureSlug` 查询。用户在已绑定的项目中自己启动会话时，单凭绑定关系不会增加 Bot 标记。
+
+本地验证基于 `a62ab6123`，使用模拟模型和 8 个临时 Git 仓库。先在对话模式打开尚未写入的任务，首次修改后面板自动显示仓库。后续新增 7 个仓库时保留原选择，搜索、切换和预览配置与 Java 文件均通过。对于同一目录集中触发的 200 个文件变更回调，Git Trace2 记录到一次用于发现仓库的 `git -C … rev-parse --show-toplevel`，两个订阅任务都收到了结果。原有的 Hook 安装和状态检查另计。
+
+`src/main/ipc/bot-work-git.test.ts` 使用临时仓库、真实提交和本地 SQLite，检查跨会话隔离、重启和混合提交。测试在 HTTP 请求发出前截取 JSON 核对字段，未向内网写入数据。Bot 运营的项目关联和 Feature 去重用例见 `src/main/bots/telemetry.test.ts`。
+
+## Bot 绑定变更事件
+
+成功修改负责 Bot 后，App 通过 `POST /api/traces/events` 追加一条 `bot.binding.changed`，事件类别为 `bot`。按 `eventTime` 统计发生时间，按 `eventId` 去重。绑定变更和待发送事件在同一事务中写入，重试沿用原 ID。重复保存相同配置、操作失败、初始化主会话和刷新项目快照都不会增加事件。升级前的绑定历史不补造。
+
+用 `properties.botEntityType` 和 `properties.botEntityId` 共同定位对象。项目模式的类型为 `harness_project`，对象 ID 对应项目快照里的 `projectId`。下表列出其余业务字段。所有标识和动作字段均为 `keyword`，不记录对象名称、目录和聊天内容。
+
+| `botBindingAction` | `previousBotId` | `botId` | 统计含义 |
+| --- | --- | --- | --- |
+| `bind` | 空 | 新 Bot | 未绑定转为已绑定，包括解绑后的再次接入 |
+| `rebind` | 原 Bot | 新 Bot | 直接换绑，只记一次，在绑数量不变 |
+| `unbind` | 原 Bot | 空 | 解除绑定 |
+
+按对象类型统计区间净增时，使用绑定次数减去解绑次数。统计首次接入项目数时，使用下方快照的首次绑定时间。此事件与招乎接入、任务交办、活跃用户等指标分开统计。
+
+后续产品和设计对象可复用 `bot_space_entities` 与 `bot_spaces.default_bot_id`。使用稳定的类型值和对象 ID，绑定事件由本地数据库自动记录。一个空间关联多个对象时，换绑按对象分别记录。已用 `product_mode` 和 `design` 样本验证同 ID 的不同类型能够区分，当前产品和设计页面尚未新增绑定入口。
+
+管理服务仓库的事件索引模板会把 `properties` 中新增的字符串映射为 `keyword`。若部署环境关闭了动态映射，需在事件索引的 `properties` 对象下核对 `botEntityType`、`botEntityId`、`botBindingAction`、`previousBotId` 和已有的 `botId`。这次变更不增加 Trace 索引字段。
+
+## 项目绑定的统计口径
+
+项目绑定沿用事件索引中的 `harness.project.snapshot` 快照，按项目 ID 覆盖更新。以下字段位于 `properties` 中。
+
+| 字段 | ES 类型 | 统计含义 |
+| --- | --- | --- |
+| `botManaged` | `boolean` | 当前是否有负责 Bot。旧快照缺少此字段时，绑定状态未知。 |
+| `botId` | `keyword` | 当前负责的 Bot。解绑后为空。 |
+| `botFirstBoundAt` | `date` | 项目首次绑定时间，使用本机 Bot 空间的创建时间。解绑和换绑均保留，从未绑定时为空。 |
+
+统计当前覆盖率时，分子为已绑定项目，分母为绑定状态已知的项目。统计每日首次接入项目数时，按北京时间对 `botFirstBoundAt` 分桶，包含后来已解绑的项目。快照的 `eventTime` 会随刷新改变，无法用于推算首次绑定时间。快照未记录每一次绑定变更，无法还原历史每天的在绑数量。
+
+绑定、换绑和解绑成功后立即触发快照刷新。常规轮询每 20 分钟批量读取一次绑定关系，活跃项目和最近 7 天有更新的归档项目会随快照补报。长期归档项目沿用原有的跳过规则。管理服务的 `cowork-events-mapping.json` 已声明字段类型，存量事件索引需核对映射。升级管理服务可在 Feature 读取失败时单独更新绑定，也能为没有绑定字段的旧客户端保留已有状态。
+
 ## 部署
 
 1. 在现有 `devclaw_trace` 索引上执行 `PUT /devclaw_trace/_mapping`，请求体使用管理服务仓库的 `src/main/resources/mappings/bot-trace-fields.json`。新建索引使用同目录更新后的 `agent-traces-mapping.json`。

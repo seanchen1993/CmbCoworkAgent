@@ -266,6 +266,7 @@ export interface BotRunPort {
   browser?: boolean
   workspaces?: BotWorkWorkspacePort
   refreshProjectFeatures?(projectId: string): Promise<void>
+  reportProjectBindingChange?(projectId: string): Promise<void>
   boardProjects?(ids?: readonly string[]): Promise<readonly BotBoardProject[]>
   prepareProjectMainThread?(bot: BotDefinition, config: BotProjectConfig, workspace: BotWorkWorkspace): void
   validateSkillSelection?(selection: BotSkillSelection, bot: BotDefinition): Promise<void>
@@ -2675,6 +2676,7 @@ export class LocalBotHost {
       if (previous?.defaultBotId !== botId) {
         this.revokePreviousProjectChannels(previous)
         void this.runtime.refreshProjectFeatures?.(projectId).catch(this.reportError)
+        void this.runtime.reportProjectBindingChange?.(projectId).catch(this.reportError)
       }
       this.changed({ featureTargetsChanged: true })
       return this.store.requireProjectConfig(projectId)
@@ -2688,6 +2690,7 @@ export class LocalBotHost {
     const previous = this.store.getProjectConfig(projectId)
     this.store.setProjectConfig(projectId, null)
     this.revokePreviousProjectChannels(previous)
+    if (previous) void this.runtime.reportProjectBindingChange?.(projectId).catch(this.reportError)
     this.changed({ featureTargetsChanged: true })
   }
 

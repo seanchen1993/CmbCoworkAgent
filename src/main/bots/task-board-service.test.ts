@@ -21,11 +21,13 @@ function setup() {
     { projectId: "archived", name: "已归档", archived: true }
   ]
   const executionProbe = vi.fn()
+  const reportProjectBindingChange = vi.fn<(projectId: string) => Promise<void>>().mockResolvedValue(undefined)
   const waitingHooks = new Map<string, (waiting: boolean) => void>()
   const pendingThreads = new Set<string>()
   const approvalRequests = new Map<string, string>()
   const host = new LocalBotHost(store, {
     boardProjects: async () => projects,
+    reportProjectBindingChange,
     workRuntimeStatus: executionProbe,
     hasPendingWork: async threadIds => threadIds.some(id => pendingThreads.has(id)),
     pendingApproval: (task, ids) => {
@@ -56,8 +58,20 @@ function setup() {
         status === "done" || status === "cancelled" ? "completed" : "active")
     }
   }
-  return { db, store, host, bot, populate, projects, executionProbe, waitingHooks, pendingThreads, approvalRequests }
+  return { db, store, host, bot, populate, projects, executionProbe, waitingHooks, pendingThreads, approvalRequests, reportProjectBindingChange }
 }
+
+it("仅成功改变项目绑定后触发即时快照", async () => {
+  const { store, host, bot, reportProjectBindingChange } = setup()
+  const peer = store.create({ name: "Peer", instructions: "", color: "#112233", modelRef: null })
+  await host.setProjectConfig("one", bot.id)
+  await host.setProjectConfig("one", bot.id)
+  await host.setProjectConfig("one", peer.id)
+  await host.clearProjectConfig("one")
+  await host.clearProjectConfig("one")
+  await expect(host.setProjectConfig("missing", bot.id)).rejects.toThrow()
+  expect(reportProjectBindingChange.mock.calls).toEqual([["one"], ["one"], ["one"]])
+})
 
 it("每个活跃列独立限流与分页，终态列各返回 30 条，游标保留筛选范围", async () => {
   const f = setup()

@@ -1138,6 +1138,7 @@ export class BotStore {
     this.workInvalidations = new BotWorkInvalidations(db, sql => this.rows(sql))
     this.transaction(() => {
       this.upgradeWorkBoard()
+      this.telemetry.observeEntityBindings()
       this.workCommand("migration:repaired-work-board", "v1", () => this.restorePublishedRepairs())
       this.workCommand("migration:m3-feature-board-cutover", "m3", () => {
         const cleanedCount = Number(this.rows("SELECT count(*) AS total FROM bot_feature_follows")[0].total)

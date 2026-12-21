@@ -487,6 +487,7 @@ export function readThreadGitMetadataProjection(
   const metadata: Record<string, unknown> = {}
   for (const key of [
     "workspacePath",
+    "botWorkId",
     "gitRoot",
     "worktreeBranch",
     "worktreeBaseBranch",

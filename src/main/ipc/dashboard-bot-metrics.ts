@@ -2,6 +2,7 @@ import {
   BOT_CHANNELS,
   BOT_EVENTS,
   BOT_METRICS_VERSION,
+  BOT_OVERVIEW_EVENTS,
   BOT_RUN_KINDS,
   type BotActiveUsersPage,
   type BotOverviewData
@@ -80,7 +81,7 @@ export function buildBotMetricsQuery(filters: Record<string, unknown>[]) {
   return {
     size: 0,
     track_total_hits: false,
-    query: botMetricsScope([{ terms: { eventName: Object.values(BOT_EVENTS) } }, ...filters]),
+    query: botMetricsScope([{ terms: { eventName: Object.values(BOT_OVERVIEW_EVENTS) } }, ...filters]),
     aggs: {
       observed: { value_count: { field: "eventId" } },
       created: metric(BOT_EVENTS.created),

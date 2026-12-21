@@ -867,6 +867,7 @@ export class TraceCollector {
       setAdoptionContext(this.threadId, {
         traceId: this.traceId,
         modelId: this.modelId,
+        ...(this.botTrace && { botTrace: this.botTrace }),
         ...this.observability,
         ...(this.harnessFeature
           ? {
