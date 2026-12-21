@@ -2217,6 +2217,21 @@ export function getStoredBotContextBudget(): number {
   }
 }
 
+export function getStoredRepetitionGuard(): boolean {
+  try {
+    return getSettingsStore().get("repetitionGuardEnabled") !== false
+  } catch (error) {
+    console.warn("[Storage] Failed to load repetition guard setting:", error)
+    return true
+  }
+}
+
+export function setStoredRepetitionGuard(value: unknown): boolean {
+  if (typeof value !== "boolean") throw new Error("Invalid repetition guard setting")
+  getSettingsStore().set("repetitionGuardEnabled", value)
+  return value
+}
+
 export function getStoredAgentToolStrategy(): AgentToolStrategy {
   try {
     return normalizeAgentToolStrategy(getSettingsStore().get(AGENT_TOOL_STRATEGY_KEY))

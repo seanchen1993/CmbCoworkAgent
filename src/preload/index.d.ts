@@ -346,6 +346,7 @@ interface ElectronAPI {
   getAgentRuntimeSettings: () => Promise<AgentRuntimeSettings>
   getModelRetrySettings: () => Promise<ModelRetrySettings>
   setModelRetrySettings: (value: ModelRetrySettings) => Promise<ModelRetrySettings>
+  setRepetitionGuardEnabled: (value: boolean) => Promise<boolean>
   setAgentToolStrategy: (value: AgentToolStrategy) => Promise<AgentRuntimeSettings>
   setAgentRuntimeRecursionLimit: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>
@@ -1227,13 +1228,7 @@ interface CustomAPI {
     hasCoordinatorWorkerNotifications: (threadId: string) => Promise<boolean>
     onCoordinatorWorkerStream: (
       threadId: string,
-      callback: (event: {
-        type: "stream"
-        mode: "messages" | "values"
-        data: unknown
-        workerTurn?: number
-        valuesSnapshotKind?: "full" | "append" | "tail"
-      }) => void
+      callback: (event: import("../types").IPCStreamEvent) => void
     ) => () => void
     onCoordinatorWorkerHook: (threadId: string, callback: (envelope: unknown) => void) => () => void
     setCoordinatorWorkerStreamFocus: (

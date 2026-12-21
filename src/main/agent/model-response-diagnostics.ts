@@ -1,3 +1,5 @@
+import { repetitionStream } from "./model-repetition-stream"
+
 const MAX_EVENT_CHARS = 64 * 1024
 
 export interface ModelResponseDiagnostic {
@@ -34,6 +36,8 @@ export function withModelResponseDiagnostics(
     if (!request?.stream) return fetchImpl(input, init)
     const response = await fetchImpl(input, init)
     if (!response.ok) return response
+    const attempt = repetitionStream.getStore()
+    const observer = attempt?.observeResponse() ? attempt : undefined
     const diagnostic: ModelResponseDiagnostic = {
       ...context,
       status: response.status,
@@ -58,29 +62,44 @@ export function withModelResponseDiagnostics(
       }
     }
     if (!response.body) {
+      observer?.end()
       safeReport()
       return response
     }
 
-    const decoder = new TextDecoder()
+    // The OpenAI SDK decodes each SSE line separately. Preserve BOMs here
+    // so an active observer can strip exactly one per line, including line one.
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: !!observer })
     let line = ""
     let event = ""
+    let named = false
     let oversized = false
     let prefix = ""
     let previousWasCR = false
     const finishEvent = (): void => {
-      if (oversized) diagnostic.uninspectedEvents += 1
+      // A named event without data reaches the SDK as invalid JSON.
+      if (named && !event) observer?.end()
+      named = false
+      if (oversized) {
+        observer?.end()
+        diagnostic.uninspectedEvents += 1
+      }
       else if (event) {
         diagnostic.dataEvents += 1
-        if (event.trim() === "[DONE]") diagnostic.doneEvents += 1
+        if (event.trim() === "[DONE]") {
+          observer?.end()
+          diagnostic.doneEvents += 1
+        }
         else {
           try {
             const parsed = JSON.parse(event)
+            observer?.networkEvent(parsed)
             const choice = parsed?.choices?.[0]
             if (choice?.delta) diagnostic.deltaEvents += 1
             if (choice?.message) diagnostic.messageEvents += 1
             if (parsed?.error) diagnostic.errorEvents += 1
           } catch {
+            observer?.end()
             diagnostic.uninspectedEvents += 1
           }
         }
@@ -89,7 +108,14 @@ export function withModelResponseDiagnostics(
       oversized = false
     }
     const consumeLine = (): void => {
-      const value = line
+      const value = observer && line.startsWith("\uFEFF") ? line.slice(1) : line
+      // Chat Completions yields ordinary named deltas unchanged. Thread
+      // events are wrapped by the SDK and cannot be counted the same way.
+      if (observer && value.startsWith("event:")) {
+        named = true
+        if (/^event: ?(?:thread\.|error$)/.test(value)) observer.end()
+      }
+      if (observer && (value === "data" || value === "data:" || value === "data: ")) observer.end()
       if (!value) finishEvent()
       else if (value.startsWith("data:") && !oversized) {
         const data = value.slice(5).replace(/^ /, "")
@@ -123,14 +149,23 @@ export function withModelResponseDiagnostics(
         else oversized = true
       }
     }
+    const inspect = (chunk: Uint8Array): void => {
+      diagnostic.bytes += chunk.byteLength
+      consume(decoder.decode(chunk, { stream: true }))
+      if (observer)
+        observer.partialEvent = !!(named || event || oversized || (line && line[0] !== ":"))
+    }
+    // Attach before reading. The cancellation transform can already hold the
+    // next block while the SDK is processing this one. Scan each block once.
+    const upstream = observer?.attachDiagnostics?.(response.body, inspect)
     const body = response.body.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
-          diagnostic.bytes += chunk.byteLength
-          consume(decoder.decode(chunk, { stream: true }))
+          if (!upstream) inspect(chunk)
           controller.enqueue(chunk)
         },
         flush() {
+          observer?.end()
           consume(decoder.decode())
           if (line) consumeLine()
           if (event || oversized) finishEvent()

@@ -10,8 +10,28 @@ import {
   type BaseMessage
 } from "@langchain/core/messages"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { MemorySaver } from "@langchain/langgraph"
+import {
+  STREAM_MESSAGE_CONTENT_MODE_KEY,
+  STREAM_MESSAGE_REASONING_MODE_KEY,
+  STREAM_TOOL_CALL_ARGS_MODE_KEY
+} from "../../shared/stream-message-wire-mode"
+import { LocalSandbox } from "../agent/local-sandbox"
+import { createDeepAgent, getModelInstance, pendingApprovals } from "../agent/runtime"
+import { configureRepetitionGuard } from "../../shared/agent-runtime-limits"
+import {
+  RepetitionRun,
+  RepetitionTurn,
+  RepetitionRecoveryError,
+  repetitionChannels
+} from "../agent/repetition-recovery"
+import { clearTurnCompletionGateState } from "../agent/turn-completion-integrity"
 import {
   buildModelRetryHooks,
+  createDesktopStreamSerializer,
+  createRepetitionReplay,
+  desktopRepetitionRun,
+  graphStillHasImageWork,
   emitErrorDetail,
   persistAndForwardPhysicalRunStreamChunk,
   resetFailedStreamAttempt,
@@ -51,6 +71,168 @@ function fakeWindow(sent: unknown[]): BrowserWindow {
     }
   } as unknown as BrowserWindow
 }
+
+it("keeps text and completed siblings visible during task preview and clears partial JSON on retry", ({ onTestFinished }) => {
+  const sent: unknown[] = []
+  const window = fakeWindow(sent)
+  setCurrentRunMessageQueueOwner("thread", "preview")
+  onTestFinished(() => clearCurrentRunMessageQueue("thread", "preview"))
+  const run = desktopRepetitionRun(
+    new RepetitionTurn(repetitionChannels()!), window, "agent", "thread", "preview", new AbortController().signal
+  )!
+  const serialize = createDesktopStreamSerializer(run, () =>
+    resetFailedStreamAttempt(window, "agent", "thread", "preview", [], new Set())
+  )
+  const push = (draft: { discarded: boolean; deferTask: boolean }, args: string, first = false, index = 0) => {
+    const chunk = new AIMessageChunk({
+      id: "reply", content: "", tool_call_chunks: [
+        { index, args, ...(first && { name: "task", id: index ? "other" : "call" }), type: "tool_call_chunk" }
+      ]
+    })
+    run.chunks.set(chunk, draft)
+    expect(serialize("messages", [chunk, { langgraph_checkpoint_ns: "model:2" }])).toBeUndefined()
+  }
+  const draft = { discarded: false, deferTask: true }
+  const text = (content: string) => {
+    const chunk = new AIMessageChunk({ id: "reply", content })
+    run.chunks.set(chunk, draft)
+    expect(serialize("messages", [chunk, {}])?.data).toMatchObject([{ kwargs: { content } }, {}])
+  }
+  text("before ")
+  push(draft, "", true)
+  text("during ")
+  expect(sent).toMatchObject([{ deferSubagents: true, data: [
+    { kwargs: { id: "reply", tool_calls: [{ name: "task", id: "call", args: {} }] } },
+    { langgraph_checkpoint_ns: "model:2" }
+  ] }])
+  for (const part of '{"description":"discard') push(draft, part)
+  expect(sent).toHaveLength(1)
+  run.discard({ draft })
+  push(draft, '"}')
+  const next = { discarded: false, deferTask: true }
+  push(next, '{"description":', true)
+  push(next, '"kept"}')
+  push(next, "\n")
+  expect(sent).toHaveLength(4)
+  expect(sent[1]).toMatchObject({ type: "custom", data: { type: "stream_retry_reset" } })
+  expect(sent[3]).toMatchObject({ data: [
+    { kwargs: { id: "reply", tool_calls: [{ id: "call", args: { description: "kept" } }] } }, {}
+  ] })
+  push(next, '{"description":"second"}', true, 1)
+  expect(sent[4]).toMatchObject({ data: [
+    { kwargs: { tool_calls: [{ id: "other", args: { description: "second" } }] } }, {}
+  ] })
+  for (const part of [{ name: "task" }, { id: "  " }, { id: "late-id" }]) {
+    const chunk = new AIMessageChunk({
+      id: "reply", content: "", tool_call_chunks: [{ index: 2, ...part, args: "", type: "tool_call_chunk" }]
+    })
+    run.chunks.set(chunk, next)
+    serialize("messages", [chunk, {}])
+  }
+  expect(sent).toHaveLength(6)
+  expect(sent[5]).toMatchObject({ data: [
+    { kwargs: { tool_calls: [{ id: "late-id", name: "task", args: {} }] } }, {}
+  ] })
+  const sibling = new AIMessageChunk({
+    id: "reply", content: "", tool_call_chunks: [
+      { index: 3, name: "read_file", id: "read", args: '{"file_path":"a"}', type: "tool_call_chunk" }
+    ]
+  })
+  run.chunks.set(sibling, next)
+  serialize("messages", [sibling, {}])
+  expect(sent[6]).toMatchObject({ deferSubagents: true, data: [
+    { kwargs: { tool_calls: [{ id: "read", name: "read_file", args: { file_path: "a" } }] } }, {}
+  ] })
+  run.discard({ draft: next })
+})
+
+it("accounts discarded usage once even when rollback fails or a continuation has no tracer", () => {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {})
+  const recordModelCall = vi.fn()
+  const usage = {
+    prompt_tokens: 10, completion_tokens: 6, total_tokens: 16,
+    prompt_tokens_details: { cached_tokens: 3 }
+  }
+  const totals = { inputTokens: 10, outputTokens: 6, totalTokens: 16, cacheReadTokens: 3 }
+  try {
+    for (const tracer of [{ recordModelCall }, undefined]) {
+      const signal = new AbortController().signal
+      const run = desktopRepetitionRun(
+        new RepetitionTurn(repetitionChannels()!), fakeWindow([]), "agent", "thread", "run", signal, tracer
+      )!
+      run.hooks.active = () => true
+      const chunk = {}
+      const draft = { discarded: false, deferTask: false }
+      run.beginStream(() => { throw new Error("rollback failed") })
+      run.chunks.set(chunk, draft)
+      run.skipFrame("messages", [chunk])
+      expect(() => run.discard({ draft, usage })).toThrow(RepetitionRecoveryError)
+    }
+    expect(recordModelCall).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      tokenUsage: expect.objectContaining(totals)
+    }))
+    expect(info).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.objectContaining(totals))
+  } finally {
+    info.mockRestore()
+  }
+})
+
+it("enables goal activation by default and preserves the turn budget on resume", () => {
+  const resume = (turn: RepetitionTurn, goalId?: string) => desktopRepetitionRun(
+    turn, fakeWindow([]), "agent", "thread", "run", new AbortController().signal, undefined, goalId
+  )
+  const turn = new RepetitionTurn(repetitionChannels("1")!)
+  turn.total = 8
+  turn.step = 1
+  try {
+    vi.stubEnv("CMB_AGENT_REPETITION_GUARD", undefined)
+    const ordinary = new RepetitionTurn(repetitionChannels()!)
+    expect(resume(ordinary, "goal")?.turn).toBe(ordinary)
+    vi.stubEnv("CMB_AGENT_REPETITION_GUARD", "1")
+    expect(resume(ordinary, "goal")?.turn).toBe(ordinary)
+    expect(resume(turn, "goal")?.turn).toMatchObject({ total: 8, step: 1 })
+    vi.stubEnv("CMB_AGENT_REPETITION_GUARD", "text")
+    expect(resume(turn, "goal")).toBeUndefined()
+    expect(resume(new RepetitionTurn(new Set(["text"])))?.streaming).toBe(true)
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+it("keeps only an outstanding resend eligible for settlement on manual reconnect", () => {
+  const turn = new RepetitionTurn(repetitionChannels("1")!)
+  const resume = () => desktopRepetitionRun(turn, fakeWindow([]), "agent", "T", "run", new AbortController().signal)
+  try {
+    configureRepetitionGuard(false)
+    expect(resume()).toBeUndefined()
+    turn.retrying = true
+    expect(resume()?.turn).toBe(turn)
+    configureRepetitionGuard(true)
+    expect(resume()?.turn.enabled).toBe(false)
+    turn.retrying = false
+    expect(resume()).toBeUndefined()
+  } finally {
+    configureRepetitionGuard(true)
+  }
+})
+
+it.each(["T__wf_run_a1", "T__worker__B"])("settles a terminal image despite a separate approval for %s", async runtimeThreadId => {
+  const approval = { runtimeThreadId, threadId: "T", resolve: vi.fn(), request: {} as never, targetWebContentsIds: [] }
+  pendingApprovals.set("child", approval)
+  const check = (next: string[], interrupts: unknown[] = []) =>
+    graphStillHasImageWork("T", async () => ({ next, tasks: [{ interrupts }] }), next.length > 0)
+  try {
+    expect(await check([])).toBe(false)
+    expect(await check(["model_request"])).toBe(false)
+    expect(await check(["model_request"], [{}])).toBe(true)
+    expect(await check(["model_request", "tools"])).toBe(true)
+    expect(approval.resolve).not.toHaveBeenCalled()
+    approval.runtimeThreadId = "T"
+    expect(await check(["model_request"])).toBe(true)
+  } finally {
+    pendingApprovals.delete("child")
+  }
+})
 
 it("ignores late retry events from a previous model candidate", () => {
   const sent: unknown[] = []
@@ -94,6 +276,94 @@ it("forwards queued completion retry notices from the active physical run", () =
   } finally {
     clearCurrentRunMessageQueue(threadId, runToken)
   }
+})
+
+it("replays completed work across hidden revisions only up to the next visible guide", () => {
+  const replay = createRepetitionReplay({ protectsDraft: true })
+  const committed = createSerializedValuesMessageAccumulator()
+  const snapshot = (...messages: BaseMessage[]) =>
+    committed.update(createStreamDataSerializer()("values", { messages }))
+  const human = (id: string) => new HumanMessage({ id, content: id })
+  const reply = (id: string) => new AIMessage({ id, content: id })
+  const receipt = new ToolMessage({ id: "read", tool_call_id: "call", content: "result" })
+  const initial = [human("user"), reply("call"), receipt, reply("answer")]
+  const first = human("revision-1")
+  const second = human("revision-2")
+  replay.beginRevision(first, snapshot(...initial))
+  const revised = [...initial, first, reply("revised")]
+  replay.beginRevision(second, snapshot(...revised))
+  expect(replay.replay(snapshot(...revised, second))).toMatchObject(
+    ["call", "read", "answer", "revised"].map(id => ({ kwargs: { id } }))
+  )
+  const guided = snapshot(...revised, second, human("guide"), reply("guided"))
+  expect(replay.replay(guided)).toMatchObject([{ kwargs: { id: "guided" } }])
+})
+
+it("delivers the same child row id from the first projected chunk and drops late chunks", () => {
+  const run = new RepetitionRun(new RepetitionTurn(new Set(["text"])), {
+    signal: new AbortController().signal, active: () => true, pendingInput: () => false,
+    onRetry: vi.fn(), onChildDiscard: vi.fn()
+  })
+  const rollback = vi.fn()
+  const serialize = createDesktopStreamSerializer(run, rollback)
+  const child = run.child("b")
+  const chunk = new AIMessage({ id: "shared", content: "text" })
+  const draft = { discarded: false, deferTask: false, child: { owner: "b", row: "row-b" } }
+  const frame = [chunk, { cmb_subagent_owner_tool_call_id: "b" }]
+  child.chunks.set(chunk, draft)
+  expect(serialize("messages", frame)?.data).toMatchObject([{}, { cmb_subagent_draft_id: "row-b" }])
+  child.discard({ draft })
+  expect(run.hooks.onChildDiscard).toHaveBeenCalledExactlyOnceWith("b", "row-b")
+  expect(serialize("messages", frame)).toBeUndefined()
+  expect(rollback).not.toHaveBeenCalled()
+})
+
+it("forgets draft prefixes on ID reuse without resending a hidden revision's committed receipts", () => {
+  const run = new RepetitionRun(new RepetitionTurn(new Set(["text"])), {
+    signal: new AbortController().signal,
+    active: () => true,
+    pendingInput: () => false,
+    onRetry: vi.fn()
+  })
+  const rollback = vi.fn()
+  const serialize = createDesktopStreamSerializer(run, rollback)
+  const messages = [
+    new HumanMessage({ id: "user", content: "question" }),
+    new HumanMessage({ id: "revision", content: "revise" }),
+    new AIMessage({ id: "call", content: "", tool_calls: [{ id: "read", name: "read_file", args: {} }] }),
+    new ToolMessage({ id: "receipt", tool_call_id: "read", content: "result" })
+  ]
+  serialize("values", { messages })
+  run.commitValues({ messages })
+  const snapshot = (type: "AIMessageChunk" | "AIMessage", suffix: string) => ({
+    id: ["langchain_core", "messages", type],
+    kwargs: {
+      id: "same",
+      content: "prefix" + suffix,
+      additional_kwargs: { reasoning: "thinking" + suffix },
+      tool_call_chunks: [
+        { id: "lookup", index: 0, args: '{"query":"' + suffix, [STREAM_TOOL_CALL_ARGS_MODE_KEY]: "snapshot" }
+      ]
+    }
+  })
+  const draft = { discarded: false, deferTask: false }
+  const first = snapshot("AIMessageChunk", "")
+  run.chunks.set(first, draft)
+  serialize("messages", [first, {
+    [STREAM_MESSAGE_CONTENT_MODE_KEY]: "snapshot",
+    [STREAM_MESSAGE_REASONING_MODE_KEY]: "snapshot"
+  }])
+  run.discard({ draft })
+  expect(rollback).toHaveBeenCalledOnce()
+  expect(serialize("messages", [first, {}])).toBeUndefined()
+  const retry = snapshot("AIMessage", " again")
+  expect(serialize("messages", [retry, {}])?.data).toMatchObject([retry, {}])
+  const answer = new AIMessage({ id: "same", content: "prefix again" })
+  expect(serialize("values", { messages: [...messages, answer] })).toMatchObject({
+    valuesSnapshotKind: "append",
+    valuesMessageIndexOffset: messages.length,
+    data: { messages: [{ kwargs: { id: "same" } }] }
+  })
 })
 
 it("rolls back provisional rows and partially persisted values before replaying a prior checkpoint", async () => {
@@ -307,7 +577,199 @@ it("keeps an acknowledged steer and its renamed reply when the next attempt fail
   }
 })
 
+it.each([
+  { flushed: false, file: false },
+  { flushed: true, file: false },
+  { flushed: true, file: "cutoff" },
+  { flushed: true, file: "early" }
+])(
+  "recovers only the current model draft across the desktop graph and SQLite (flushed=$flushed, file=$file)",
+  async ({ flushed, file }) => {
+    const directory = mkdtempSync(join(tmpdir(), "cmb-loop-"))
+    storage.dbPath = join(directory, "threads.sqlite")
+    const threadId = "repetition-" + flushed + "-" + file
+    const runToken = "run"
+    const channel = "agent:test"
+    const sent: unknown[] = []
+    const window = fakeWindow(sent)
+    const signal = AbortSignal.timeout(12_000)
+    const turn = new RepetitionTurn(repetitionChannels()!)
+    const run = new RepetitionRun(turn, {
+      signal,
+      active: () => true,
+      pendingInput: () => false,
+      onRetry: vi.fn()
+    })
+    const requests: string[] = []
+    const event = (delta: object, finish: string | null = null) =>
+      "data: " +
+      JSON.stringify({
+        id: "same",
+        model: "test-model",
+        created: 1,
+        object: "chat.completion.chunk",
+        choices: [{ index: 0, delta, finish_reason: finish }]
+      }) +
+      "\n\n"
+    let source: ReadableStreamDefaultController<Uint8Array> | undefined
+    const send = (s: string) => source!.enqueue(new TextEncoder().encode(s))
+    await db.initializeDatabase()
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      requests.push(String(init?.body))
+      const body =
+        requests.length === 1
+          ? new ReadableStream<Uint8Array>({
+              start(controller) {
+                source = controller
+                send(event({ content: "bad draft" }))
+              }
+            })
+          : event({ content: "good answer" }) + event({}, "stop") + "data: [DONE]\n\n"
+      return new Response(body, { headers: { "content-type": "text/event-stream" } })
+    })
+    try {
+      db.createThread(threadId)
+      const prompt = new HumanMessage({ id: "user", content: "question" })
+      db.upsertThreadMessages(threadId, [
+        { id: "user", role: "user", content: "question", created_at: new Date(1) }
+      ])
+      setCurrentRunMessageQueueOwner(threadId, runToken)
+      const model = getModelInstance(
+        {
+          id: "test",
+          model: "test-model",
+          baseUrl: "https://example.test/v1",
+          apiKey: "test"
+        },
+        undefined,
+        1
+      )
+      const agent = createDeepAgent({
+        threadId,
+        model,
+        currentRunMessageQueueOwnerToken: runToken,
+        repetitionRun: run,
+        backend: new LocalSandbox({ rootDir: directory, runId: threadId, windowsSandbox: "none" }),
+        checkpointer: new MemorySaver()
+      })
+      const config = { configurable: { thread_id: threadId }, signal }
+      const stream = await agent.stream(
+        { messages: [prompt] },
+        { ...config, streamMode: ["messages", "values", "custom"] }
+      )
+      const inFlight = new Set<string>()
+      const snapshots = createSerializedValuesMessageAccumulator()
+      let stable: unknown[] = []
+      const serialize = createDesktopStreamSerializer(run, () => {
+        resetFailedStreamAttempt(window, channel, threadId, runToken, stable, inFlight)
+      })
+      let triggered = false
+      for await (const [mode, data] of stream) {
+        const frame = serialize(mode, data)
+        if (!frame) continue
+        if (mode === "values") stable = snapshots.update(frame).messages
+        const id = persistAndForwardPhysicalRunStreamChunk(
+          window,
+          channel,
+          threadId,
+          runToken,
+          signal,
+          mode,
+          frame.data,
+          frame.valuesMessageIndexOffset,
+          frame.valuesSnapshotKind,
+          stable
+        )
+        if (mode === "values") {
+          inFlight.clear()
+          run.commitValues(data)
+        }
+        if (id) inFlight.add(id)
+        if (mode === "messages" && !triggered) {
+          triggered = true
+          if (flushed)
+            await vi.waitFor(() =>
+              expect(
+                db.getThreadMessages(threadId).some((row) => row.content === "bad draft")
+              ).toBe(true)
+            )
+          if (file) {
+            const args = '{"file_path":"not-written.txt","content":"' + "Go. Emit. Now. ".repeat(300)
+            send(event({ tool_calls: [
+              { index: 0, id: "file", type: "function", function: { name: "write_file", arguments: args } }
+            ] }))
+            if (file === "early") {
+              send(event({ tool_calls: [{ index: 0, function: { arguments: "Go. Emit. Now. ".repeat(30) } }] }))
+            } else {
+              send(event({}, "length") + "data: [DONE]\n\n")
+              source!.close()
+            }
+          } else {
+            // Keep repeating without an EOF.
+            send(event({ content: "Go. Emit. Now. ".repeat(270) }))
+            send(event({ content: "Go. Emit. Now. ".repeat(30) }))
+          }
+        }
+      }
+      expect(turn.total).toBe(1)
+      expect(requests).toHaveLength(2)
+      const original = JSON.parse(requests[0])
+      if (file === "cutoff") {
+        original.messages.push(
+          expect.objectContaining({
+            role: "assistant",
+            tool_calls: [{ id: "file", type: "function", function: { name: "write_file", arguments: "{}" } }]
+          }),
+          expect.objectContaining({
+            role: "tool", tool_call_id: "file", content: expect.stringContaining("TRUNCATED")
+          })
+        )
+        expect(requests[1]).not.toContain("bad draft")
+      }
+      expect(JSON.parse(requests[1])).toEqual(original)
+      expect(db.getThreadMessages(threadId).map((row) => row.content)).toEqual([
+        "question",
+        "good answer"
+      ])
+      const state: { values: { messages: BaseMessage[] } } = await agent.getState(config)
+      expect(state.values.messages.map((m: BaseMessage) => m.content)).toEqual([
+        "question",
+        "good answer"
+      ])
+      const reset = sent.findIndex((e) => JSON.stringify(e).includes("stream_retry_reset"))
+      expect(reset).toBeGreaterThan(0)
+      expect(sent[reset]).not.toHaveProperty("data.fileInterrupted")
+      if (file) expect(JSON.stringify(sent[reset])).not.toContain("not-written.txt")
+      expect(JSON.stringify(sent.slice(reset + 1))).not.toContain("bad draft")
+    } finally {
+      fetch.mockRestore()
+      clearCurrentRunMessageQueue(threadId, runToken)
+      clearTurnCompletionGateState(threadId, runToken)
+      await db.closeDatabase()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  },
+  18_000
+)
+
 describe("retryStreamAfterDisconnect", () => {
+  it("does not classify a wrapped repetition failure as a network failure", async () => {
+    const resume = vi.fn()
+    const wrapped = new Error("connection closed", { cause: new RepetitionRecoveryError("复读") })
+    await expect(
+      retryStreamAfterDisconnect(
+        wrapped,
+        0,
+        fakeWindow([]),
+        "test",
+        new AbortController().signal,
+        "test",
+        "test",
+        resume
+      )
+    ).rejects.toBe(wrapped)
+    expect(resume).not.toHaveBeenCalled()
+  })
   afterEach(() => {
     vi.useRealTimers()
   })

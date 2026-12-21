@@ -70,6 +70,7 @@ export interface WorkflowEngineOptions {
   runStore: WorkflowRunStore
   args?: unknown
   tokenBudget?: number | null
+  meterDiscardedTokens?: boolean
   subagentRunner: WorkflowSubagentRunner
   emit: WorkflowProgressEmitter
   signal: AbortSignal
@@ -839,9 +840,15 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
         promptPreview,
         toolStreamKey: liveToolStreamKey
       })
+      let discardedTokens = 0
       try {
         throwIfAborted()
         const result = await context.subagentRunner({
+          // Only live attempts spend budget, including retries that ultimately fail.
+          onDiscardedTokens: context.meterDiscardedTokens ? (tokens) => {
+            discardedTokens += tokens
+            shared.outputTokens += tokens
+          } : undefined,
           prompt: request.prompt,
           schema: request.options.schema,
           model: resolvedModel,
@@ -859,6 +866,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
 
         const text = truncateText(result.text, WORKFLOW_RESULT_MAX_CHARS)
         shared.outputTokens += result.outputTokens
+        const outputTokens = result.outputTokens + discardedTokens
         // Structured payloads can't be truncated without breaking their shape;
         // an oversized one is simply not journaled so the run file stays bounded.
         // With content-based matching, only THIS call re-runs on resume (its hash
@@ -904,7 +912,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
             result: text,
             structured: structuredSafe,
             hasStructured: Boolean(request.options.schema),
-            outputTokens: result.outputTokens
+            outputTokens
           })
         }
         recordAgentState(runStore, {
@@ -912,7 +920,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
           label,
           phase: assignedPhase,
           status: "completed",
-          outputTokens: result.outputTokens,
+          outputTokens,
           resultPreview
         })
         emit({
@@ -922,7 +930,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
           label,
           phase: assignedPhase,
           status: "completed",
-          outputTokens: result.outputTokens,
+          outputTokens,
           durationMs: Date.now() - startedAt,
           resultPreview
         })
@@ -959,7 +967,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
           phase: assignedPhase,
           status: "error",
           error: truncateText(message, 1_000),
-          outputTokens: 0
+          outputTokens: discardedTokens
         })
         emit({
           kind: "agent_end",
@@ -969,7 +977,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
           phase: assignedPhase,
           status: "error",
           reason,
-          outputTokens: 0,
+          outputTokens: discardedTokens,
           durationMs: Date.now() - startedAt,
           error: truncateText(message, 1_000)
         })

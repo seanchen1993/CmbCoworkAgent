@@ -6,6 +6,8 @@ import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import type { FileAttachment } from "../../../shared/file-attachment"
+import { isGoalSlashCommandInput } from "../features/slash-commands/useSlashCommands"
+import { classifyGuidedMessage } from "./queued-message-content"
 import { projectChatSkillCatalog, type SkillCatalogSnapshot } from "./app-catalog-cache"
 
 const chat = source("../components/chat/ChatContainer.tsx")
@@ -63,6 +65,29 @@ const forkStore = (
   ) as ts.PropertyAssignment
 ).initializer
 
+describe("editing a guided workbench draft before it returns to the queue", () => {
+  it.each(["/goal clear", "updated"])("checks the edit before releasing the handoff (%s)", async text => {
+    const message = { id: "draft", text: "original", handoffRequestedAt: new Date(), updated_at: new Date() }
+    const updateQueuedMessage = vi.fn(), toast = { message: vi.fn() }
+    const reconcileCurrentRunQueuedMessages = vi.fn().mockResolvedValue({ pendingIds: [], injectedIds: [], durableIds: [] })
+    const save = compile<() => Promise<void>>(callback("saveEditingQueuedMessage"), chat, {
+      editingQueueId: message.id, editingQueueText: text, getQueuedMessage: () => message,
+      managedTurn: undefined, sideComposer: false, appendBtwReferences, isGoalSlashCommandInput,
+      guidingQueuedMessageIdsRef: { current: new Set() }, MAX_INPUT_CHARS: 1000, toast,
+      queuedEditRequestRef: { current: 0 }, setQueueEdit: vi.fn(), threadId: "thread",
+      window: { api: { agent: { reconcileCurrentRunQueuedMessages } } }, classifyGuidedMessage, updateQueuedMessage
+    })
+    await save()
+    if (text === "/goal clear") {
+      expect(toast.message).toHaveBeenCalledOnce()
+      expect(reconcileCurrentRunQueuedMessages).not.toHaveBeenCalled()
+      expect(updateQueuedMessage).not.toHaveBeenCalled()
+    } else {
+      expect(updateQueuedMessage).toHaveBeenCalledExactlyOnceWith(message.id, { text, handoffRequestedAt: undefined })
+    }
+  })
+})
+
 describe("retained Bot handoff editing after unlink", () => {
   it.each([false, true])("does not edit a Bot handoff through the ordinary queue (managed=%s)", async managed => {
     const message = { id: "draft", text: "original", handoffRequestedAt: new Date(),
@@ -80,15 +105,17 @@ describe("retained Bot handoff editing after unlink", () => {
   })
 
   it("keeps editing an unsent ordinary draft available", async () => {
-    const updateQueuedMessage = vi.fn()
+    const replaceQueuedDraft = vi.fn()
     const save = compile<() => Promise<void>>(callback("saveEditingQueuedMessage"), chat, {
       editingQueueId: "draft", editingQueueText: "updated", sideComposer: false, appendBtwReferences,
+      isGoalSlashCommandInput,
       getQueuedMessage: () => ({ id: "draft", text: "original" }), managedTurn: undefined,
       guidingQueuedMessageIdsRef: { current: new Set() }, MAX_INPUT_CHARS: 1000,
-      setEditingQueueId: vi.fn(), setEditingQueueText: vi.fn(), updateQueuedMessage
+      replaceQueuedDraft
     })
     await save()
-    expect(updateQueuedMessage).toHaveBeenCalledExactlyOnceWith("draft", { text: "updated" })
+    expect(replaceQueuedDraft).toHaveBeenCalledExactlyOnceWith({ id: "draft", text: "original" },
+      { id: "draft", text: "updated", updated_at: expect.any(Date) })
   })
 })
 

@@ -906,6 +906,31 @@ function testExactLiveToolReplayAfterAssistantIsIdempotent(): void {
       ]
     }
   ]
+  const snapshot = afterRepeatedCall.slice(1)
+  const replayWithoutUser = normalizeAppendedLiveStreamMessageIds(afterRepeatedCall, snapshot)
+  assertEqual(
+    mergeLiveStreamMessages(afterRepeatedCall, replayWithoutUser).length,
+    afterRepeatedCall.length,
+    "a cumulative retry snapshot without the local user must not duplicate a tool receipt"
+  )
+  const identicalNextResult = normalizeAppendedLiveStreamMessageIds(afterRepeatedCall, [
+    previous[2]!
+  ])
+  assertEqual(
+    identicalNextResult[0]?.id,
+    buildMessageSameRoleDuplicateId("live-tool-replay-result", "tool", 2),
+    "a new standalone receipt must append even if the result and call ID repeat"
+  )
+  const changed = normalizeAppendedLiveStreamMessageIds(afterRepeatedCall, [
+    snapshot[0]!,
+    { ...snapshot[1]!, content: "result changed" },
+    snapshot[2]!
+  ])
+  assertEqual(
+    changed[1]?.id,
+    buildMessageSameRoleDuplicateId("live-tool-replay-result", "tool", 2),
+    "a prefix match is insufficient to identify a replay without the user"
+  )
   const newResult = normalizeAppendedLiveStreamMessageIds(afterRepeatedCall, [
     {
       id: "live-tool-replay-result",
