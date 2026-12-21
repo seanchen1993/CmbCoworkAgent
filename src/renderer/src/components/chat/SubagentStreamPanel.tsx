@@ -158,6 +158,7 @@ export function SubagentStreamPanel({
         ? "cancelled"
         : subagentFocusView?.status)
   const isRunning = effectiveStatus === "running" && parentIsRunning
+  const awaitingSummary = isRunning && currentSubagent?.taskReturned
   const [projectTranscript] = useState(createSubagentPanelTranscriptProjector)
   const persistedPage =
     hydratedTranscript?.focusKey === focusedSubagentKey
@@ -525,12 +526,12 @@ export function SubagentStreamPanel({
         <span
           className={cn(
             "shrink-0 rounded-full border px-2 py-0.5 text-[11px] leading-none",
-            isRunning
+            isRunning && !awaitingSummary
               ? "border-blue-300/60 bg-blue-500/10 text-blue-700 dark:text-blue-300"
               : "border-border bg-background-interactive/70 text-muted-foreground"
           )}
         >
-          {isRunning ? "实时运行中" : "历史快照"}
+          {awaitingSummary ? "已返回，等待汇总" : isRunning ? "实时运行中" : "历史快照"}
         </span>
       </div>
 
@@ -657,7 +658,7 @@ export function SubagentStreamPanel({
                 </div>
               )
             })}
-            {isRunning && (
+            {isRunning && !awaitingSummary && (
               <div className="flex items-center gap-2 text-sm">
                 <div className="rainbow-spinner" />
                 <span className="thinking-shimmer-text" data-text="子代理继续处理中...">

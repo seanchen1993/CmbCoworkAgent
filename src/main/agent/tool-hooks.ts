@@ -180,6 +180,7 @@ function appendFeedbackToToolMessage(message: ToolMessage, feedback: string): To
     tool_call_id: message.tool_call_id,
     name: message.name,
     status: message.status,
+    additional_kwargs: message.additional_kwargs,
     artifact: message.artifact,
     metadata: {
       ...(message.metadata ?? {}),
@@ -311,7 +312,9 @@ export function createToolHookMiddleware(options: ToolHookMiddlewareOptions) {
         })
         abortSignal?.throwIfAborted()
 
-        const signal = detectToolFailure(toolName, getFailureDetectionInput(result))
+        const childRecoveryFailed = toolName === "task" && ToolMessage.isInstance(result) &&
+          result.additional_kwargs?.cmb_repetition_failure === true
+        const signal = childRecoveryFailed ? null : detectToolFailure(toolName, getFailureDetectionInput(result))
         const alreadyRecordedThrowFailure = Boolean(
           signal && toolCall?.id && hasFailureFired(toolCall.id)
         )
@@ -327,7 +330,7 @@ export function createToolHookMiddleware(options: ToolHookMiddlewareOptions) {
         if (shouldSendFailureFuseNotice(failureFuseDecision)) {
           options.onFailureFuseNotice?.(failureFuseDecision)
         }
-        if (!signal) options.onToolSuccess?.({ toolName, toolArgs })
+        if (!signal && !childRecoveryFailed) options.onToolSuccess?.({ toolName, toolArgs })
         abortSignal?.throwIfAborted()
 
         const postContext: HookContext = {

@@ -222,6 +222,7 @@ function getToolPreviewPath(toolCall: {
 }
 
 const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
+  returned: "已返回，等待汇总",
   result_unloaded: "结果未载入",
   queued: "等待执行",
   awaiting_approval: "等待确认",
@@ -234,6 +235,8 @@ const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
 
 function getToolStatusMeta(status: ToolCallStatus): { label: string; className: string } {
   switch (status) {
+    case "returned":
+      return { label: BOT_TOOL_STATUS_LABELS.returned, className: "text-muted-foreground" }
     case "result_unloaded":
       return { label: "结果未载入", className: "text-muted-foreground" }
     case "completed":

@@ -2697,6 +2697,13 @@ function getThreadSubagentBucketRow(
   }
 }
 
+/** The UI can already have saved the current prompt before dispatch.
+ * Any older bucket or a bucket with replies could belong to a different task. */
+export function hasPriorSubagentTranscript(threadId: string, owner: string, since: number): boolean {
+  const bucket = getThreadSubagentBucketRow(getDb(), threadId, owner)
+  return !!bucket && (bucket.updated_at < since || bucket.message_count > 1)
+}
+
 function getThreadSubagentMessageRowsByIds(
   database: NativeSqliteAdapter,
   threadId: string,
@@ -2955,6 +2962,7 @@ export function appendThreadSubagentManifestTextDeltas(
   if (!existingRow || !isJsonRecord(existing) || existing.role !== "assistant") {
     return undefined
   }
+  if (existing.repetition_interrupted === true) return existing
 
   const next: Record<string, unknown> = {
     ...mergeSubagentTextSnapshots(existing, incoming),
@@ -3128,6 +3136,7 @@ export function patchThreadSubagentManifestPreservingTextJournal(
   if (!existingRow || !isJsonRecord(existing) || existing.role !== "assistant") {
     return undefined
   }
+  if (existing.repetition_interrupted === true) return existing
   const states = new Map<ThreadSubagentTextField, ThreadSubagentTextFragmentStateRow>()
   for (const field of ["content", "reasoning"] as const) {
     const state = getThreadSubagentTextFragmentState(
@@ -3371,8 +3380,17 @@ export function upsertThreadSubagentManifestMessages(
       const orderedTargets = [...targetRows.values()].sort(
         (left, right) => left.ordinal - right.ordinal
       )
+      // A renderer snapshot may have been compacting while the main process
+      // retracted this provisional row. Never resurrect its text or blob refs.
+      const existing = orderedTargets.map(parseSubagentManifestRow)
+      const interrupted = existing.find(row =>
+        isJsonRecord(row) && row.id === messageId && row.repetition_interrupted === true)
+      if (interrupted) {
+        persisted.push(interrupted)
+        continue
+      }
       const mergedTargets = mergeSubagentTranscriptManifestMessages(
-        orderedTargets.map(parseSubagentManifestRow),
+        existing,
         [{ ...incoming, id: messageId }]
       )
       const mergedMessage = mergedTargets.find(

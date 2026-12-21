@@ -488,6 +488,10 @@ const electronAPI = {
     ipcRenderer.invoke(MODEL_RETRY_SETTINGS_GET_CHANNEL),
   setModelRetrySettings: (value: ModelRetrySettings): Promise<ModelRetrySettings> =>
     ipcRenderer.invoke(MODEL_RETRY_SETTINGS_SET_CHANNEL, value),
+  setGarbledGuardEnabled: (value: boolean): Promise<boolean> =>
+    ipcRenderer.invoke("app:set-garbled-guard-enabled", value),
+  setRepetitionGuardEnabled: (value: boolean): Promise<boolean> =>
+    ipcRenderer.invoke("app:set-repetition-guard-enabled", value),
   setAgentToolStrategy: (value: AgentToolStrategy): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(AGENT_TOOL_STRATEGY_SET_CHANNEL, value) as Promise<AgentRuntimeSettings>,
   setDecisionFeatures: (value: DecisionFeatures): Promise<AgentRuntimeSettings> =>
@@ -968,24 +972,12 @@ const api = {
     },
     onCoordinatorWorkerStream: (
       threadId: string,
-      callback: (event: {
-        type: "stream"
-        mode: "messages" | "values"
-        data: unknown
-        workerTurn?: number
-        valuesSnapshotKind?: "full" | "append" | "tail"
-      }) => void
+      callback: (event: import("../types").IPCStreamEvent) => void
     ): (() => void) => {
       const channel = `agent:coordinator-worker-stream:${threadId}`
       const handler = (
         _: unknown,
-        data: {
-          type: "stream"
-          mode: "messages" | "values"
-          data: unknown
-          workerTurn?: number
-          valuesSnapshotKind?: "full" | "append" | "tail"
-        }
+        data: import("../types").IPCStreamEvent
       ): void => {
         callback(data)
       }

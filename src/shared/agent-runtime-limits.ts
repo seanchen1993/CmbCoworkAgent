@@ -31,7 +31,39 @@ export const DECISION_FEATURES_DEFAULT: DecisionFeatures = {
 export type AgentToolStrategy = "standard" | "shell-first" | "shell-first-relaxed"
 export const AGENT_TOOL_STRATEGY_DEFAULT: AgentToolStrategy = "standard"
 
+// Each run captures these signals once. Re-enabling never revives a cancelled check.
+function detectorSwitch(initial: boolean) {
+  let controller = initial ? new AbortController() : undefined
+  return {
+    get: () => controller?.signal,
+    configure(enabled: boolean): boolean {
+      if (enabled) controller ??= new AbortController()
+      else {
+        controller?.abort()
+        controller = undefined
+      }
+      return enabled
+    }
+  }
+}
+
+export const { get: getRepetitionGuard, configure: configureRepetitionGuard } = detectorSwitch(true)
+export const { get: getGarbledGuard, configure: configureGarbledGuard } = detectorSwitch(false)
+
+let automaticReview = new AbortController()
+
+export function getAutomaticReviewSignal(): AbortSignal {
+  return automaticReview.signal
+}
+
+export function invalidateAutomaticReviews(): void {
+  automaticReview.abort()
+  automaticReview = new AbortController()
+}
+
 export interface AgentRuntimeSettings {
+  repetitionGuardEnabled?: boolean
+  garbledGuardEnabled?: boolean
   toolStrategy: AgentToolStrategy
   decisionFeatures: DecisionFeatures
   recursionLimit: number
@@ -78,7 +110,9 @@ export function normalizeDecisionFeatures(value: unknown): DecisionFeatures {
 }
 
 export function configureDecisionFeatures(value: unknown): DecisionFeatures {
-  configuredDecisionFeatures = normalizeDecisionFeatures(value)
+  const features = normalizeDecisionFeatures(value)
+  if (features.mode !== configuredDecisionFeatures.mode) invalidateAutomaticReviews()
+  configuredDecisionFeatures = features
   return configuredDecisionFeatures
 }
 

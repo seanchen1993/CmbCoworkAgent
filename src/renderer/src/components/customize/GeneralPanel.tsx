@@ -77,6 +77,9 @@ export function GeneralPanel({
     null
   )
   const [worktreeRemoveTimeoutDraft, setWorktreeRemoveTimeoutDraft] = useState("")
+  const [guardEnabled, setGuardEnabled] = useState(true)
+  const [garbledEnabled, setGarbledEnabled] = useState(false)
+  const [guardSaving, setGuardSaving] = useState(false)
   const [runtimeSettingsLoading, setRuntimeSettingsLoading] = useState(true)
   const [runtimeSettingsSaving, setRuntimeSettingsSaving] = useState(false)
   const [worktreeTimeoutSaving, setWorktreeTimeoutSaving] = useState(false)
@@ -154,6 +157,8 @@ export function GeneralPanel({
     setWorktreeSettingsError(null)
     try {
       const settings = await window.electron.getAgentRuntimeSettings()
+      setGuardEnabled(settings.repetitionGuardEnabled !== false)
+      setGarbledEnabled(settings.garbledGuardEnabled === true)
       setToolStrategy(settings.toolStrategy ?? AGENT_TOOL_STRATEGY_DEFAULT)
       setDecisionFeatures(settings.decisionFeatures ?? DECISION_FEATURES_DEFAULT)
       setRecursionLimit(settings.recursionLimit)
@@ -208,7 +213,7 @@ export function GeneralPanel({
         const settings = await window.electron.setDecisionFeatures(value)
         // Keep the last saved selection until persistence succeeds.
         setDecisionFeatures(settings.decisionFeatures)
-        toast.success("决策模型设置已保存，下次运行生效")
+        toast.success("决策模型设置已保存")
       } catch (saveError) {
         console.error("[GeneralPanel] Failed to save decision features:", saveError)
         setRuntimeSettingsError("决策模型设置保存失败，原设置未改变，请重试。")
@@ -510,6 +515,53 @@ export function GeneralPanel({
           <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
             <h2 className="text-sm font-semibold text-foreground">任务运行</h2>
           </div>
+          <div className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5">
+            <div className="flex min-w-0 items-start gap-3">
+              <SettingRowIcon icon={TimerReset} />
+              <div>
+                <div className="text-sm font-medium text-foreground">死循环检测与自动恢复</div>
+                <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                  自动检测模型持续重复输出或重复调用工具的情况，并尝试重新生成。生成大量相同内容时可能误判，可关闭后重试。
+                </p>
+              </div>
+            </div>
+            <Switch
+              aria-label="死循环检测与自动恢复"
+              checked={guardEnabled}
+              disabled={guardSaving || runtimeSettingsLoading || recursionLimit === null}
+              onCheckedChange={async (enabled) => {
+                setGuardSaving(true)
+                try {
+                  setGuardEnabled(await window.electron.setRepetitionGuardEnabled(enabled))
+                } catch {
+                  toast.error("死循环检测设置保存失败，请重试")
+                } finally {
+                  setGuardSaving(false)
+                }
+              }}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5">
+            <div className="flex min-w-0 items-center gap-3">
+              <SettingRowIcon icon={AlertCircle} />
+              <div className="text-sm font-medium text-foreground">乱码检测与自动恢复</div>
+            </div>
+            <Switch
+              aria-label="乱码检测与自动恢复"
+              checked={garbledEnabled}
+              disabled={guardSaving || runtimeSettingsLoading || recursionLimit === null}
+              onCheckedChange={async (enabled) => {
+                setGuardSaving(true)
+                try {
+                  setGarbledEnabled(await window.electron.setGarbledGuardEnabled(enabled))
+                } catch {
+                  toast.error("乱码检测设置保存失败，请重试")
+                } finally {
+                  setGuardSaving(false)
+                }
+              }}
+            />
+          </div>
           <div className="flex flex-col gap-4 border-b border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
               <SettingRowIcon icon={Settings2} />
@@ -598,9 +650,9 @@ export function GeneralPanel({
                 </SelectTrigger>
                 <SelectContent className="w-[320px] max-w-[calc(100vw-2rem)]" align="end">
                   {[
-                    ["active", "自动干预", "检测到输出异常或提前停止时自动恢复。"],
-                    ["shadow", "仅观察记录", "记录检测结果，不干预任务运行。"],
-                    ["off", "关闭", "停用运行异常检测。"]
+                    ["active", "自动干预", "复核可疑输出，并检查任务是否提前停止。"],
+                    ["shadow", "仅观察记录", "记录复核结果，仍按本地规则恢复。"],
+                    ["off", "关闭", "仅使用本地检测规则。"]
                   ].map(([value, label, detail]) => (
                     <SelectItem
                       key={value}

@@ -1,4 +1,4 @@
-import { decideForTurn, type Answer } from "./client"
+import { decideForTurn, requestReview, type Answer } from "./client"
 import type { Questions } from "./questions"
 import type { DecisionTurn } from "./config"
 
@@ -38,7 +38,8 @@ interface Context {
   chars: number
   questionCount?: number
   streamId?: string
-  lane?: "text" | "reasoning" | "toolArgs"
+  lane?: "text" | "reasoning" | "tool_input"
+  detector?: string
 }
 
 export function recordDecision(
@@ -47,7 +48,7 @@ export function recordDecision(
   decision: Verdict,
   latencyMs = 0
 ): DecisionObservation {
-  const { policyId, mode, chars, questionCount, streamId, lane } = context
+  const { policyId, mode, chars, questionCount, streamId, lane, detector } = context
   const event: DecisionObservation = Object.freeze({
     timestamp: Date.now(),
     policyId,
@@ -56,7 +57,7 @@ export function recordDecision(
     ...decision,
     latencyMs,
     enforced: mode === "active" && !["allow", "review"].includes(decision.action),
-    inputSummary: JSON.stringify({ chars, questionCount, streamId, lane }).slice(0, 160)
+    inputSummary: JSON.stringify({ chars, questionCount, streamId, lane, detector }).slice(0, 160)
   })
   if (recent.length === 200) recent.shift()
   recent.push(event)
@@ -83,13 +84,16 @@ export async function runDecisionPolicy(
   const context = { ...input, mode }
   const allow = { verdict: "unknown", confidence: null, action: "allow" as const }
   if (mode === "off") return recordDecision(context, "skipped", { ...allow, reason: "off" })
-  const result = await decideForTurn(
+  const request = input.policyId === "stream_health" || input.policyId === "turn_completion"
+    ? requestReview
+    : decideForTurn
+  const result = await request(
     turn,
     [{ role: "user", content: [{ type: "input_json", data: state }] }],
     questions,
     signal
   )
-  if (signal?.aborted) {
+  if (signal?.aborted || turn.reviewSignal?.aborted) {
     return recordDecision(context, "skipped", { ...allow, reason: "expired" }, result.latencyMs)
   }
   if (!result.ok) {

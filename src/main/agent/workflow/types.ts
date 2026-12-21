@@ -301,6 +301,7 @@ export interface WorkflowSubagentResult {
 
 /** Injected executor that runs one subagent. Kept abstract so the engine stays electron-free. */
 export type WorkflowSubagentRunner = (request: {
+  onDiscardedTokens?: (outputTokens: number) => void
   prompt: string
   schema?: Record<string, unknown>
   model?: string

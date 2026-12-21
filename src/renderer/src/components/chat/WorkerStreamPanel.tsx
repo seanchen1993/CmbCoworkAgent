@@ -416,6 +416,29 @@ export function mergeWorkerHistoryWithLiveMessages(
   checkpoint: Message[],
   liveMessages: Message[]
 ): Message[] {
+  // Internal prompts count as new turns in history only. Once history covers the
+  // retained rows, use it directly instead of matching them across turn IDs.
+  const continuation = liveMessages[0]?.worker_before_continuation
+  if (continuation) {
+    const boundary = checkpoint.findIndex(
+      (row) => row.role === "user" && workerTransportRenderId(row) === continuation
+    )
+    if (boundary >= 0) {
+      const retained = liveMessages.filter((row) => row.worker_before_continuation === continuation)
+      liveMessages = liveMessages.filter((row) => row.worker_before_continuation !== continuation)
+      // A bounded checkpoint may start mid-batch. Keep orphaned results with their live calls.
+      let start = 0
+      if (checkpoint[0].role === "tool") {
+        const ids = new Set(retained.map(workerTransportRenderId))
+        while (checkpoint[start].role === "tool" && ids.has(workerTransportRenderId(checkpoint[start]))) {
+          start++
+        }
+      }
+      const covered = new Set(checkpoint.slice(start, boundary).map(workerTransportRenderId))
+      const missing = retained.filter((row) => !covered.has(workerTransportRenderId(row)))
+      if (missing.length || start) checkpoint = [...missing, ...checkpoint.slice(start)]
+    }
+  }
   const baseMessages = enrichWorkerProviderIdentities(checkpoint, liveMessages)
   const earlierAliasToolCalls = new Map<Message, readonly ToolCall[]>()
   if (isCompleteWorkerSnapshotCoveringHistory(baseMessages, liveMessages)) {

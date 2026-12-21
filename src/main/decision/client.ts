@@ -95,6 +95,64 @@ export async function requestDecision(
   }
 }
 
+// Only one model is active at a time. Do not keep credentials or turns in the cooldown.
+let cooldown: { endpoint: string; until: number; signal?: AbortSignal } | undefined
+let reviews = 0
+
+function endpoint(connection: DecisionConnection): string {
+  return JSON.stringify([connection.baseUrl, connection.model])
+}
+
+export function resetReviewCooldown(connection: DecisionConnection): void {
+  if (cooldown?.endpoint === endpoint(connection)) cooldown = undefined
+}
+
+export function reviewUnavailable(turn: DecisionTurn): string | undefined {
+  if (turn.reviewSignal?.aborted) return "expired"
+  if (reviews >= 4) return "busy"
+  if (
+    cooldown &&
+    cooldown.signal === turn.reviewSignal &&
+    Date.now() < cooldown.until &&
+    cooldown.endpoint === endpoint(turn.connection)
+  )
+    return "cooldown"
+  return undefined
+}
+
+// Automatic checks share capacity and outages across workers and turns.
+// Explicit tool and hook requests retain their own timeout and failure state.
+export async function requestReview(
+  turn: DecisionTurn,
+  input: DecisionInput,
+  questions: Questions,
+  signal?: AbortSignal
+) {
+  const reason = reviewUnavailable(turn)
+  if (reason) return { ok: false as const, reason, skipped: true, latencyMs: 0 }
+  const { connection, reviewSignal } = turn
+  reviews++
+  try {
+    const result = await requestDecision(
+      { ...connection, timeoutMs: Math.min(2500, connection.timeoutMs) },
+      input,
+      questions,
+      reviewSignal && signal ? AbortSignal.any([signal, reviewSignal]) : reviewSignal ?? signal
+    )
+    if (
+      !result.ok &&
+      !reviewSignal?.aborted &&
+      result.reason !== "cancelled" &&
+      result.reason !== "input_too_large"
+    ) {
+      cooldown = { endpoint: endpoint(connection), until: Date.now() + 30_000, signal: reviewSignal }
+    }
+    return result
+  } finally {
+    reviews--
+  }
+}
+
 export async function decideForTurn(
   turn: DecisionTurn,
   input: DecisionInput,

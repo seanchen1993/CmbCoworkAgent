@@ -4749,7 +4749,7 @@ import {
   resolveKnowledgeGitWorkspace
 } from "../services/knowledge-base-manager"
 import type { DecisionModelDraft } from "../../shared/decision-model"
-import { requestDecision } from "../decision/client"
+import { requestDecision, resetReviewCooldown } from "../decision/client"
 import type { BuiltinModelOverride, CustomModelConfig, ThinkingEffort } from "../storage"
 import {
   getBuiltinModelPublicConfigs,
@@ -4975,11 +4975,14 @@ export function registerModelHandlers(
   })
   ipcMain.handle("models:decision:test", async (event, draft: DecisionModelDraft) => {
     assertDecisionEditor(event)
-    const result = await requestDecision(resolveDecisionConnection(draft), "今天是星期一。", [
+    const connection = resolveDecisionConnection(draft)
+    const result = await requestDecision(connection, "今天是星期一。", [
       { name: "test", type: "predicate", instructions: "输入是否提到了星期一？" }
     ])
+    const success = result.ok && result.answers[0].type === "predicate"
+    if (success) resetReviewCooldown(connection)
     return {
-      success: result.ok && result.answers[0].type === "predicate",
+      success,
       error: result.ok ? undefined : result.reason,
       latencyMs: result.latencyMs
     }

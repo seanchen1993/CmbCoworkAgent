@@ -43,6 +43,8 @@
 //     failure, never an infinite nag.
 
 import { randomUUID } from "node:crypto"
+import { getConfig } from "@langchain/langgraph"
+import { RepetitionRecoveryError, type RepetitionRun } from "./repetition-recovery"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
@@ -67,6 +69,7 @@ export type TurnCompletionDefect =
 
 export interface TurnCompletionInspection {
   defect: TurnCompletionDefect | null
+  recoveredRepetition?: true
   /** Short machine-ish detail for logs and the user-facing failure reason. */
   detail: string
 }
@@ -139,6 +142,7 @@ const modelsWithObservedFinishSignal = new Set<string>()
 interface GateRunState {
   semanticRetries: number
   awaitingTool: boolean
+  repetition?: RepetitionRun
   retriesUsed: number
   truncationRetryUsed: boolean
   todoNudgesUsed: number
@@ -151,9 +155,14 @@ const gateStateByRun = new Map<string, GateRunState>()
 // Task graphs may inherit the parent's checkpoint thread. A fresh token per
 // invocation keeps concurrent children and resumed worker turns independent.
 export const NESTED_COMPLETION_RUN = "cmb_nested_completion_run"
-export function openNestedCompletionRun() {
+export function nestedRepetitionRun(): RepetitionRun | undefined {
+  const token = getConfig()?.configurable?.[NESTED_COMPLETION_RUN]
+  return typeof token === "string" ? gateStateByRun.get(token)?.repetition : undefined
+}
+
+export function openNestedCompletionRun(repetition?: RepetitionRun) {
   const token = `nested:${randomUUID()}`
-  ensureRunState(token)
+  ensureRunState(token).repetition = repetition
   return { token, close: () => gateStateByRun.delete(token) }
 }
 
@@ -355,13 +364,28 @@ export function containsTextualToolCall(text: string): boolean {
   return DSML_TOOL_LINE_RE.test(dsmlProse) || DSML_TOOL_TAIL_RE.test(dsmlProse)
 }
 
+// Interleaved adapters may close a provider's <think> tag in content only.
+// Compare one visible block per source, never the concatenation of both.
+function singleReasoningTail(message: AIMessage, inline: string): string {
+  const multiple = /^\s*<think>.*<think>/is
+  if (typeof message.content !== "string" || multiple.test(message.content)) return ""
+  let visible = extractVisibleReasoning(message)
+  if (!visible) return inline
+  if (/<\/?think>/i.test(visible)) {
+    const block = splitBotInlineReasoning(visible)
+    if (block.body || multiple.test(visible)) return ""
+    visible = block.reasoning
+  }
+  return inline && visible.trim() !== inline ? "" : visible
+}
+
 // Only reject a length-capped answer with a sustained, exact cycle at its
 // tail. A cutoff partway through a cycle still matches the shifted suffix.
-export function hasRepetitiveTail(text: string, maxPeriod = 128): boolean {
+function hasRepetitiveTail(text: string): boolean {
   const tail = text.trimEnd().slice(-768)
   if (tail.length < 512 || !/[\p{L}\uFFFD]/u.test(tail)) return false
   if (/^\s*(?:[|>]|[-*+] |\d+[.)] )/m.test(tail) || tail.includes("```")) return false
-  for (let period = 1; period <= Math.min(maxPeriod, Math.floor(tail.length / 6)); period++) {
+  for (let period = 1; period <= Math.min(128, Math.floor(tail.length / 6)); period++) {
     if (tail.startsWith(tail.slice(period))) {
       return (text.match(/^[ \t]*(?:`{3,}|~{3,})/gm)?.length ?? 0) % 2 === 0
     }
@@ -370,6 +394,7 @@ export function hasRepetitiveTail(text: string, maxPeriod = 128): boolean {
 }
 
 export interface InspectFinalMessageOptions {
+  streamFinishReason?: string
   /**
    * Whether a model that has already proven it emits finish signals should be
    * held to that. Off in unit tests that assert a single message in isolation.
@@ -419,8 +444,18 @@ export function inspectFinalAssistantMessage(
     }
   }
 
-  if (finishSignal && TRUNCATION_FINISH_REASONS.has(finishSignal) && hasRepetitiveTail(text || reasoning)) {
-    return { defect: "repetitive_truncation", detail: "模型输出持续重复并达到长度上限，已停止自动续写。可重新尝试或切换模型" }
+  // Only supplement the repetitive-tail check. The original signal alone
+  // controls model-wide EOF detection, ordinary cutoffs and retry budgets.
+  if (TRUNCATION_FINISH_REASONS.has(finishSignal ?? options.streamFinishReason ?? "")) {
+    const tail =
+      !finishSignal && !text ? singleReasoningTail(message, inline.reasoning) : text || reasoning
+    if (hasRepetitiveTail(tail)) {
+      return {
+        defect: "repetitive_truncation",
+        detail: "模型输出持续重复并达到长度上限，已停止自动续写。可重新尝试或切换模型",
+        ...(!finishSignal && { recoveredRepetition: true as const })
+      }
+    }
   }
 
   if (!text) {
@@ -532,7 +567,11 @@ export function collectUnfinishedTodos(todos: unknown): string[] {
 /** User-facing reason for a turn the gate refused to call successful. */
 export function describeTurnCompletionFailure(report: TurnCompletionGateReport): string | null {
   if (report.unresolved) {
-    return `模型未能给出有效的最终结果：${report.unresolved.detail}（已重试 ${report.retriesUsed} 次）。本回合按未完成处理。`
+    // Gate retries exclude any automatic resends during generation.
+    const retryCount = report.unresolved.recoveredRepetition
+      ? ""
+      : `（已重试 ${report.retriesUsed} 次）`
+    return `模型未能给出有效的最终结果：${report.unresolved.detail}${retryCount}。本回合按未完成处理。`
   }
   if (report.unfinishedTodos.length > 0) {
     const preview = report.unfinishedTodos.slice(0, 3).join("；")
@@ -561,6 +600,7 @@ export type TurnCompletionRecoveryCallback = (
 export type TurnFinalDeliveryCheck = (messages: readonly BaseMessage[]) => string | undefined
 
 export interface TurnCompletionGateOptions {
+  streamFinishReasons?: WeakMap<object, string>
   /** Foreground run settled by IPC. Nested graphs get their token through configurable. */
   ownerRunToken?: string
   maxRetries?: number
@@ -583,7 +623,7 @@ async function shouldResumePromise(
   signal?: AbortSignal
 ): Promise<boolean> {
   const config = getDecisionTurn()
-  if (!config || config.features.mode === "off" || config.failure) return false
+  if (!config || config.features.mode === "off" || config.reviewSignal?.aborted) return false
   const reply = splitBotInlineReasoning(extractVisibleText(final.content)).body.trim().slice(-1800)
   if (!reply) return false
   let request = ""
@@ -650,7 +690,7 @@ async function shouldResumePromise(
     },
     signal
   )
-  return event.enforced && !signal?.aborted
+  return event.enforced && !signal?.aborted && !config.reviewSignal?.aborted
 }
 
 interface GateGraphState {
@@ -714,7 +754,11 @@ export function createTurnCompletionGateMiddleware(
         }
 
         const runState = ensureRunState(key)
-        let inspection = inspectFinalAssistantMessage(lastMessage)
+        let inspection = inspectFinalAssistantMessage(lastMessage, {
+          streamFinishReason: nested
+            ? runState.repetition?.turn.loopEnabled ? runState.repetition.streamFinishReasons.get(lastMessage) : undefined
+            : options.streamFinishReasons?.get(lastMessage)
+        })
         let deliveryReminder: string | undefined
         if (
           checkFinalDelivery &&
@@ -740,7 +784,11 @@ export function createTurnCompletionGateMiddleware(
             // IPC settles foreground runs from this report to preserve partial output.
             // Children have no IPC settlement; reject before returning an invalid result.
             runState.unresolved = inspection
-            if (nested) throw new Error(describeTurnCompletionFailure(runState)!)
+            if (nested) {
+              const reason = describeTurnCompletionFailure(runState)!
+              if (inspection.recoveredRepetition) throw new RepetitionRecoveryError(reason)
+              throw new Error(reason)
+            }
             console.warn(
               `[TurnCompletionGate] ${threadId} stopped after ${runState.retriesUsed} retries: ${inspection.defect} — ${inspection.detail}`
             )

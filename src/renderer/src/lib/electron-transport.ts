@@ -252,6 +252,7 @@ type StaleWorkerToolCallAccumulator = {
 const SUBAGENT_OWNER_METADATA_KEY = "cmb_subagent_owner_tool_call_id"
 
 interface MessageMetadata {
+  cmb_subagent_draft_id?: string
   langgraph_node?: string
   langgraph_checkpoint_ns?: string
   checkpoint_ns?: string
@@ -296,7 +297,8 @@ function stableStringifyToolValue(value: unknown): string {
 }
 export function transformSerializedValuesMessages(
   messages: SerializedMessageChunk[] | undefined,
-  committedGuides?: ReadonlyMap<string, string>
+  committedGuides?: ReadonlyMap<string, string>,
+  deferSubagents = false
 ): TransformedValuesMessage[] {
   const transformed: TransformedValuesMessage[] = []
   const fallbackIndexes: Record<"ai" | "tool" | "system" | "human", number> = {
@@ -378,7 +380,9 @@ export function transformSerializedValuesMessages(
       content,
       ...providerTuple,
       ...(reasoning && { reasoning }),
-      ...(type === "ai" && kwargs.tool_calls && { tool_calls: kwargs.tool_calls }),
+      ...(type === "ai" && kwargs.tool_calls && {
+        tool_calls: deferSubagents ? kwargs.tool_calls.map(call => markTaskParent(call, id)) : kwargs.tool_calls
+      }),
       ...(type === "tool" && kwargs.tool_call_id && { tool_call_id: kwargs.tool_call_id }),
       ...(type === "tool" && kwargs.name && { name: kwargs.name }),
       ...(type === "tool" && kwargs.status && { status: kwargs.status }),
@@ -387,6 +391,11 @@ export function transformSerializedValuesMessages(
   }
 
   return transformed
+}
+
+// Display only. Null is a preview, a parent ID is an accepted task awaiting its own start.
+function markTaskParent<T extends { name?: string }>(call: T, taskParentId: string | null): T {
+  return call.name === "task" ? { ...call, taskParentId } : call
 }
 
 // Accumulated tool call data (for streaming tool calls)
@@ -623,6 +632,7 @@ function getWorkerSnapshotFallbackIndex(
  */
 export class ElectronIPCTransport implements UseStreamTransport {
   constructor(private readonly options: ElectronIPCTransportOptions = {}) {}
+  protectedStream?: AbortSignal
 
   // Track current message ID for grouping tokens across chunks
   private currentMessageId: string | null = null
@@ -718,7 +728,16 @@ export class ElectronIPCTransport implements UseStreamTransport {
   >()
   private subagentStreamGeneration = 0
   private subagentExecutionIdsByToolCallId = new Map<string, string[]>()
-  private currentSubagentExecutionIdByToolCallId = new Map<string, string>()
+  // Only a committed proposal can wait for a slot. Replace it with the usual
+  // execution ID when its own chain starts (parallel starts need not be FIFO).
+  private currentSubagentByToolCallId = new Map<
+    string, string | { scope: string; parent: string; args: Record<string, unknown> }
+  >()
+
+  private currentSubagentExecutionId(id: string): string | undefined {
+    const current = this.currentSubagentByToolCallId.get(id)
+    return typeof current === "string" ? current : undefined
+  }
   private subagentTaskResultExecutionIdByIdentity = new Map<string, string>()
   // Older persisted transcripts used the raw task tool_call_id (and then
   // `::execution-N`) as bucket IDs. Reserve those IDs during hydration so a
@@ -876,7 +895,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
     this.subagentToolCallCount = 0
     this.subagentSpawnCounter = 0
     this.taskUuidToSubagentToolCallId.clear()
-    this.currentSubagentExecutionIdByToolCallId.clear()
+    this.currentSubagentByToolCallId.clear()
     this.subagentTranscriptToolCallsByMessage.clear()
     this.subagentLogSequence = 0
     this.activeSubagentAssistants.clear()
@@ -951,6 +970,28 @@ export class ElectronIPCTransport implements UseStreamTransport {
       payload.config?.configurable?.legacy_frozen_image_replay === true ? true : undefined,
       payload.config?.configurable?.referenced_design_snapshot_ids as string[] | undefined
     )
+  }
+
+  workerPrefixForReset(event: IPCStreamEvent, messages: Message[]): Message[] {
+    const reset = event.resetWorkerDraft
+    if (!reset?.keepThroughId || event.workerTurn === undefined) return []
+    const id = this.createFocusedWorkerMessageIdForTurn(
+      reset.workerThreadId, reset.keepThroughId, event.workerTurn
+    )
+    // A reused provider ID can put failed deltas anywhere in the prefix.
+    const active = this.workerCurrentMessageIds.get(reset.workerThreadId)
+    let end = messages.findIndex((message) => message.id === id || message.id === active)
+    if (end < 0 || messages[end].id === active) return []
+    // Parallel tool results can arrive in a different order from the snapshot.
+    if (messages[end].role === "tool") {
+      while (messages[end + 1]?.role === "tool") end++
+    }
+    // The committed prefix may have arrived incrementally. Match it to history on reload.
+    return messages.slice(0, end + 1).map((message) => ({
+      ...message,
+      worker_snapshot_identity: true,
+      worker_before_continuation: reset.continuationId
+    }))
   }
 
   convertFocusedCoordinatorWorkerIPCEvent(
@@ -1621,6 +1662,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
           )
     const cleanup = subscribeToIPCEvents((ipcEvent) => {
       if (terminalReceived) return
+      if (ipcEvent.type === "stream" && ipcEvent.protectDraft) this.protectedStream = signal
       if (
         ipcEvent.type === "custom" &&
         (ipcEvent.data as { type?: unknown; mode?: unknown } | undefined)?.type === "agent_mode"
@@ -1736,6 +1778,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
       }
     } finally {
       cleanupOnce()
+      if (this.protectedStream === signal) this.protectedStream = undefined
       this.clearActiveSubagentAssistantState()
       if (this.deferredStreamEventSink === enqueueStreamEvent) {
         this.deferredStreamEventSink = undefined
@@ -1794,7 +1837,11 @@ export class ElectronIPCTransport implements UseStreamTransport {
             subagentId,
             promptFingerprint
           )
-          if (message.subagent_tool_call_id && message.subagent_invocation_scope) {
+          // Older scopes were mutable UI IDs, so only task-v1 identifies a persisted invocation.
+          if (
+            message.subagent_tool_call_id &&
+            message.subagent_invocation_scope?.startsWith("task-v1-")
+          ) {
             this.subagentPromptInvocationIdentityByExecutionId.set(
               subagentId,
               JSON.stringify([
@@ -1866,6 +1913,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
     }
     const data = event.data as Record<string, unknown>
     if (data.type === "subagent_transcript_message") {
+      if (data.discardedLogIds) return undefined
       const subagentId = typeof data.subagentId === "string" ? data.subagentId : ""
       const message = data.subagentMessage
       if (!subagentId || !message || typeof message !== "object") return undefined
@@ -2046,6 +2094,59 @@ export class ElectronIPCTransport implements UseStreamTransport {
       // Custom events (e.g. routing_result) sent directly from main process
       case "custom": {
         const data = event.data
+        if (data?.type === "subagent_started" && typeof data.owner === "string") {
+          const pending = this.currentSubagentByToolCallId.get(data.owner)
+          if (!pending || typeof pending === "string") break
+          const { scope, parent, args } = pending
+          const key = JSON.stringify([data.owner, scope])
+          // Reclaim a restored transcript once. A later live dispatch can reuse the provider ID.
+          const restore = this.seededSubagentExecutionIdsByToolCallId.has(data.owner) &&
+            !this.subagentExecutionIdByInvocation.has(key)
+          const { executionId } = this.registerSubagent(data.owner, args, parent, restore, scope, true)
+          if (!restore) this.setSubagentInvocationMapping(key, executionId)
+          events.push(this.createSubagentEvent({ id: data.owner, parent }))
+          const seed = this.createSubagentPromptSeedEvent(threadId, executionId, args, data.owner, scope)
+          if (seed) events.push(seed)
+          break
+        }
+        if (data?.type === "subagent_returned" && typeof data.owner === "string") {
+          const subagentId = this.currentSubagentExecutionId(data.owner)
+          if (subagentId && this.runningSubagentIds.has(subagentId)) {
+            events.push({ event: "custom", data: { type: "subagent_returned", subagentId } })
+          }
+          break
+        }
+        if (data?.type === "subagent_draft_discard" && typeof data.owner === "string") {
+          const owner = this.currentSubagentExecutionId(data.owner) ?? data.owner
+          const message = data.message as { id: string; content: string }
+          if (this.activeSubagentAssistants.get(owner)?.transcriptMessageId !== message?.id) break
+          const logIds = [message.id]
+          for (const call of this.getSubagentTranscriptToolCalls(message.id)) {
+            const key = this.buildSubagentInnerToolKey(owner, call.id)
+            const log = this.subagentToolLogEntryIds.get(key)
+            if (log) logIds.push(log)
+            this.subagentToolLogEntryIds.delete(key)
+            this.subagentToolCallIds.delete(key)
+            this.subagentToolOwnerIds.get(call.id)?.delete(owner)
+            this.accumulatedToolCalls.delete(this.getAccumulatedToolCallKey(call.id, message.id))
+          }
+          this.sealSubagentAssistant(owner)
+          this.subagentTerminalAssistantCandidates.delete(owner)
+          const sa = this.activeSubagents.get(owner)
+          if (sa?.currentTool && logIds.length > 1) {
+            sa.currentTool = undefined
+            events.push(this.createSubagentPatchEvent(owner, { currentTool: undefined }))
+          }
+          this.subagentToolCallCount = this.subagentToolCallIds.size
+          events.push(this.createSubagentToolCountEvent(), {
+            event: "custom",
+            data: {
+              type: "subagent_transcript_message", subagentId: owner, discardedLogIds: logIds,
+              subagentMessage: { ...message, created_at: new Date() }
+            }
+          })
+          break
+        }
         if (
           data?.type === "message_id_alias" &&
           data.currentRunCompleted === true &&
@@ -2124,6 +2225,9 @@ export class ElectronIPCTransport implements UseStreamTransport {
             }
           }
           this.sealCurrentRunCompletedAssistant(Boolean(completedAssistantId))
+          // Capture the committed prefix before a second guide can replay an
+          // unnumbered tool receipt across the first guide's user boundary.
+          events.push({ event: "custom", data })
           const injectedMessages = Array.isArray(data.messages) ? data.messages : []
           for (const injectedMessage of injectedMessages) {
             if (
@@ -2148,7 +2252,6 @@ export class ElectronIPCTransport implements UseStreamTransport {
               ]
             })
           }
-          events.push({ event: "custom", data })
           break
         }
         if (data?.type === "stream_retry_reset") {
@@ -2157,7 +2260,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
             : []
           const messages = transformSerializedValuesMessages(
             Array.isArray(data.messages) ? (data.messages as SerializedMessageChunk[]) : [],
-            this.currentRunCommittedGuides
+            this.currentRunCommittedGuides,
+            data.deferSubagents === true
           )
           const discardedMessageIds = this.resetMainStreamAttempt(
             requestedDiscardedMessageIds,
@@ -3418,7 +3522,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
     const retainedAssistants = normalizeCompleteMessageIds(stableMessages).filter(
       (message) => message.role === "assistant" || message.type === "ai"
     )
-    const retainedAssistantIds = new Set(retainedAssistants.map((message) => message.id))
+    const retainedAssistantById = new Map(retainedAssistants.map((message) => [message.id, message]))
+    let displacedSource: string | undefined
     const retainedProviderIdentities = new Set(
       retainedAssistants.map((message) =>
         this.mainAssistantProviderIdentityKey(
@@ -3434,16 +3539,32 @@ export class ElectronIPCTransport implements UseStreamTransport {
       // N+1 instead of being merged into the earlier tool-call bubble.
       const providerIdentity = this.mainAssistantProviderIdentityByIndex.get(index)
       if (
-        retainedAssistantIds.has(messageId) ||
-        (providerIdentity &&
-          retainedProviderIdentities.has(
-            this.mainAssistantProviderIdentityKey(
-              providerIdentity.providerSourceId,
-              providerIdentity.providerOccurrence
-            )
-          ))
+        providerIdentity &&
+        retainedProviderIdentities.has(
+          this.mainAssistantProviderIdentityKey(
+            providerIdentity.providerSourceId,
+            providerIdentity.providerOccurrence
+          )
+        )
       )
         continue
+      const retained = retainedAssistantById.get(messageId)
+      if (retained) {
+        // A hidden continuation can reuse the preceding reply's display slot.
+        // Restore it only when the discarded draft supplied the new identity.
+        const source = providerIdentity?.providerSourceId
+        if (
+          index === this.currentMessageIndex && source &&
+          source !== getMessageProviderSourceId(retained) && messageIds.includes(source)
+        ) {
+          displacedSource = source
+          this.rememberMainAssistantProviderIdentity(index, {
+            providerSourceId: getMessageProviderSourceId(retained),
+            providerOccurrence: getMessageProviderOccurrence(retained) ?? 1
+          })
+        }
+        continue
+      }
       discardedAssistantIndexes.add(index)
       this.mainAssistantMessageIdByIndex.delete(index)
       this.streamedMainAssistantIndexes.delete(index)
@@ -3465,11 +3586,15 @@ export class ElectronIPCTransport implements UseStreamTransport {
     }
     this.mainAssistantScopedObservedIds.clear()
     for (const [scope, index] of this.mainAssistantIndexByStreamScope) {
-      if (discardedAssistantIndexes.has(index)) {
+      // Keys are local JSON tuples of [provider id, graph execution namespace].
+      const source = (JSON.parse(scope) as [string, string])[0]
+      if (
+        discardedAssistantIndexes.has(index) ||
+        (index === this.currentMessageIndex && source === displacedSource)
+      ) {
         this.mainAssistantIndexByStreamScope.delete(scope)
       } else {
-        // Keys are local JSON tuples of [provider id, graph execution namespace].
-        this.mainAssistantScopedObservedIds.add((JSON.parse(scope) as [string, string])[0])
+        this.mainAssistantScopedObservedIds.add(source)
       }
     }
     for (const [fromId, toId] of this.mainAssistantMessageIdAliases) {
@@ -3477,7 +3602,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
         this.mainAssistantMessageIdAliases.delete(fromId)
       }
     }
-    if (discardedAssistantIndexes.size > 0) {
+    if (displacedSource || discardedAssistantIndexes.size > 0) {
       this.mainAssistantHighestProviderOccurrence.clear()
       for (const identity of this.mainAssistantProviderIdentityByIndex.values()) {
         this.mainAssistantHighestProviderOccurrence.set(
@@ -3573,7 +3698,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
       const ownerHint = metadata?.[SUBAGENT_OWNER_METADATA_KEY]
       this.currentSubagentRawOwnerHint = ownerHint
       const hintedExecutionId = ownerHint
-        ? (this.currentSubagentExecutionIdByToolCallId.get(ownerHint) ?? ownerHint)
+        ? (this.currentSubagentExecutionId(ownerHint) ?? ownerHint)
         : undefined
       this.currentSubagentOwnerHint =
         hintedExecutionId && this.activeSubagents.has(hintedExecutionId)
@@ -3608,7 +3733,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
         isToolMessage &&
         typeof kwargs.tool_call_id === "string" &&
         !ownerHint &&
-        this.currentSubagentExecutionIdByToolCallId.has(kwargs.tool_call_id) &&
+        this.currentSubagentByToolCallId.has(kwargs.tool_call_id) &&
         (kwargs.name === "task" ||
           (typeof kwargs.name !== "string" && !hasExplicitInnerRoutingEvidence))
       const hasExplicitSubagentToolContext =
@@ -3637,7 +3762,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
             ? mappedTaskResultExecutionId
             : undefined) ??
           (kwargs.tool_call_id
-            ? this.currentSubagentExecutionIdByToolCallId.get(kwargs.tool_call_id)
+            ? this.currentSubagentExecutionId(kwargs.tool_call_id)
             : undefined))
       const isTaskResultMessage =
         isToolMessage && !!taskResultExecutionId && this.activeSubagents.has(taskResultExecutionId)
@@ -3646,7 +3771,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
         !!kwargs.tool_call_id &&
         this.subagentToolOwnerIds.has(kwargs.tool_call_id)
       const isFromSubagent =
-        !isTaskResultMessage &&
+        !isTaskResultMessage && !isKnownParentTaskResult &&
         (!!this.currentSubagentOwnerHint ||
           (this.isSubagentNamespace(checkpointNs) &&
             (this.hasRunningSubagent() || isKnownSubagentToolCall)))
@@ -3662,18 +3787,19 @@ export class ElectronIPCTransport implements UseStreamTransport {
             subagentToolCallId ||
             `unowned:${providerMessageId || checkpointNs || "subagent-thinking"}`
           const previousAssistant = this.activeSubagentAssistants.get(assistantOwnerKey)
+          const row = metadata?.cmb_subagent_draft_id
           if (
             previousAssistant &&
-            providerMessageId &&
-            previousAssistant.providerMessageId &&
-            previousAssistant.providerMessageId !== providerMessageId
+            ((row && row !== previousAssistant.transcriptMessageId) ||
+              (providerMessageId && previousAssistant.providerMessageId &&
+                previousAssistant.providerMessageId !== providerMessageId))
           ) {
             if (subagentToolCallId) {
               events.push(...this.createSubagentAssistantLosslessEvents(assistantOwnerKey))
             }
             this.sealSubagentAssistant(assistantOwnerKey)
           }
-          const assistantState = this.getOrCreateSubagentAssistant(assistantOwnerKey, providerMessageId)
+          const assistantState = this.getOrCreateSubagentAssistant(assistantOwnerKey, providerMessageId, row)
           events.push(
             ...this.processSubagentToolCalls(
               subagentToolCallId,
@@ -3993,7 +4119,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
           this.currentChunkMessageId = msgId
           this.inFlightMainMessageIds.add(msgId)
           const visibleToolCalls = this.hydrateToolCallsWithAccumulatedArgs(
-            this.filterVisibleMainToolCalls(kwargs.tool_calls, isCoordinatorMode)
+            this.filterVisibleMainToolCalls(kwargs.tool_calls, isCoordinatorMode),
+            !event.deferSubagents
           )
           const visibleToolCallChunks = this.filterVisibleMainToolCallChunks(
             kwargs.tool_call_chunks,
@@ -4030,10 +4157,18 @@ export class ElectronIPCTransport implements UseStreamTransport {
             reasoningUpdate !== undefined ||
             visibleToolCalls.length
           ) {
-            if (visibleToolCalls.length) {
-              this.rememberCompletedToolCallsForMessage(msgId, visibleToolCalls)
-            }
             this.rememberEmittedMessage(msgId)
+            if (visibleToolCalls.length) {
+              this.rememberCompletedToolCallsForMessage(msgId, visibleToolCalls, event.deferSubagents)
+              if (event.deferSubagents) {
+                // A display snapshot bypasses the SDK's automatic task registration.
+                events.push(this.createCoordinatorAssistantSnapshotEvent({
+                  id: msgId,
+                  toolCalls: this.getCompletedToolCallsForMessage(msgId).map(call => markTaskParent(call, null))
+                }))
+                return events
+              }
+            }
             if (contentSnapshotUpdate?.kind === "replace") {
               events.push(
                 this.createCoordinatorAssistantSnapshotEvent({
@@ -4496,7 +4631,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
             for (const toolCall of visibleToolCalls) {
               if (toolCall.name === "task" && toolCall.id) {
                 const args = toolCall.args || {}
-                if (args.subagent_type) {
+                if (args.subagent_type || event.deferSubagents) {
                   const invocationScope =
                     taskInvocationScopesByToolCallId.get(toolCall.id)?.shift() ??
                     ((typeof kwargs.id === "string" && kwargs.id) ||
@@ -4510,6 +4645,13 @@ export class ElectronIPCTransport implements UseStreamTransport {
                   const persistedInvocationScope =
                     persistedTaskScopesByToolCallId.get(toolCall.id)?.shift() ??
                     invocationScope
+                  if (event.deferSubagents) {
+                    const known = this.subagentExecutionIdByInvocation.get(JSON.stringify([toolCall.id, persistedInvocationScope]))
+                    if (!known || !this.activeSubagents.has(known)) {
+                      this.currentSubagentByToolCallId.set(toolCall.id, { args, scope: persistedInvocationScope, parent: invocationScope })
+                      continue
+                    }
+                  }
                   const registration = this.registerSubagent(
                     toolCall.id,
                     args,
@@ -4537,11 +4679,25 @@ export class ElectronIPCTransport implements UseStreamTransport {
           }
 
           // Check for ToolMessage (subagent completion)
-          if (
-            className.includes("ToolMessage") &&
-            kwargs.tool_call_id &&
-            this.currentSubagentExecutionIdByToolCallId.has(kwargs.tool_call_id)
-          ) {
+          let current = className.includes("ToolMessage") && kwargs.tool_call_id
+            ? this.currentSubagentByToolCallId.get(kwargs.tool_call_id)
+            : undefined
+          if (current && typeof current !== "string" && kwargs.tool_call_id) {
+            // A denied or invalid task can return a receipt without ever starting.
+            const id = kwargs.tool_call_id
+            this.currentSubagentByToolCallId.delete(id)
+            // A restored task can already have a receipt but no new start event.
+            const key = JSON.stringify([id, current.scope])
+            if (this.subagentExecutionIdByInvocation.has(key) ||
+              this.seededSubagentExecutionIdsByToolCallId.get(id)?.some(child => {
+                const identity = this.subagentPromptInvocationIdentityByExecutionId.get(child)
+                return identity ? identity === key : !this.isToolMessageError(kwargs)
+              })) {
+              current = this.registerSubagent(id, current.args, current.parent, true, current.scope).executionId
+              snapshotExecutionIdByToolCallId.set(id, current)
+            }
+          }
+          if (typeof current === "string" && kwargs.tool_call_id) {
             const resultMessageId = typeof kwargs.id === "string" ? kwargs.id : undefined
             const content = this.extractContent(kwargs.content)
             const isError = this.isToolMessageError(kwargs)
@@ -4561,7 +4717,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
               (mappedExecutionId && this.activeSubagents.has(mappedExecutionId)
                 ? mappedExecutionId
                 : undefined) ??
-              this.currentSubagentExecutionIdByToolCallId.get(kwargs.tool_call_id)!
+              current
             if (resultMessageId) {
               this.subagentTaskResultExecutionIdByIdentity.set(
                 this.buildSubagentTaskResultIdentity(
@@ -4664,6 +4820,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
               (message.type === "ai" &&
                 Array.isArray(message.tool_calls) &&
                 message.tool_calls.length > 0)
+            if (event.deferSubagents && message.tool_calls?.length)
+              return { ...message, content_priority: 1, tool_calls: message.tool_calls.map(call => markTaskParent(call, message.id)) }
             return hasAuthoritativeContent ? { ...message, content_priority: 1 } : message
           })
           valuesData.messages = transformedMessages
@@ -7577,9 +7735,9 @@ export class ElectronIPCTransport implements UseStreamTransport {
         this.subagentExecutionIdsByToolCallId.delete(toolCallId)
       }
     }
-    for (const [toolCallId, executionId] of this.currentSubagentExecutionIdByToolCallId) {
-      if (!this.shouldRetainSubagentExecutionIndex(executionId)) {
-        this.currentSubagentExecutionIdByToolCallId.delete(toolCallId)
+    for (const [toolCallId, executionId] of this.currentSubagentByToolCallId) {
+      if (typeof executionId === "string" && !this.shouldRetainSubagentExecutionIndex(executionId)) {
+        this.currentSubagentByToolCallId.delete(toolCallId)
       }
     }
     for (const executionId of this.subagentPromptInvocationIdentityByExecutionId.keys()) {
@@ -7667,6 +7825,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
             (candidate) =>
               (candidate === toolCallId || /::execution-\d+$/.test(candidate)) &&
               !this.claimedSeededSubagentExecutionIds.has(candidate) &&
+              !this.subagentPromptInvocationIdentityByExecutionId.has(candidate) &&
               !!promptFingerprint &&
               this.seededSubagentPromptFingerprintByExecutionId.get(candidate) ===
                 promptFingerprint
@@ -7742,9 +7901,9 @@ export class ElectronIPCTransport implements UseStreamTransport {
       this.subagentExecutionValuesGenerationById,
       MAX_TRACKED_SUBAGENT_EXECUTIONS
     )
-    this.currentSubagentExecutionIdByToolCallId.set(toolCallId, executionId)
+    this.currentSubagentByToolCallId.set(toolCallId, executionId)
     pruneMapToLimit(
-      this.currentSubagentExecutionIdByToolCallId,
+      this.currentSubagentByToolCallId,
       MAX_TRACKED_SUBAGENT_EXECUTIONS
     )
     const observedLive = !preferSeededLegacyExecution || observedLiveFromSnapshot
@@ -8009,7 +8168,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
 
   private rememberCompletedToolCallsForMessage(
     messageId: string,
-    toolCalls: Array<{ id?: string; name?: string; args?: Record<string, unknown> }>
+    toolCalls: Array<{ id?: string; name?: string; args?: Record<string, unknown> }>,
+    preview = false
   ): void {
     let byToolId = this.completedToolCallsByMessageId.get(messageId)
     if (!byToolId) {
@@ -8018,7 +8178,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
     }
 
     for (const toolCall of toolCalls) {
-      if (!toolCall.id || !toolCall.name || !this.hasToolArgs(toolCall.args)) continue
+      if (!toolCall.id || !toolCall.name || (!preview && !this.hasToolArgs(toolCall.args))) continue
       byToolId.set(toolCall.id, {
         id: toolCall.id,
         name: toolCall.name,
@@ -8259,7 +8419,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
 
   private getOrCreateSubagentAssistant(
     ownerKey: string,
-    providerMessageId?: string
+    providerMessageId?: string,
+    row?: string
   ): ActiveSubagentAssistant {
     let active = this.activeSubagentAssistants.get(ownerKey)
     if (
@@ -8283,7 +8444,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
 
     const next: ActiveSubagentAssistant = {
       ...(providerMessageId && { providerMessageId }),
-      transcriptMessageId: `subagent-assistant-${ownerKey}-${crypto.randomUUID()}`,
+      transcriptMessageId: row ?? `subagent-assistant-${ownerKey}-${crypto.randomUUID()}`,
       contentChunks: [],
       contentLength: 0,
       previewHeadChunks: [],
@@ -8871,11 +9032,12 @@ export class ElectronIPCTransport implements UseStreamTransport {
   /**
    * Create a custom event with current subagent state.
    */
-  private createSubagentEvent(): StreamEvent {
+  private createSubagentEvent(startedTask?: { id: string; parent: string }): StreamEvent {
     return {
       event: "custom",
       data: {
         type: "subagents",
+        ...(startedTask && { startedTask }),
         subagents: Array.from(this.activeSubagents.values())
       }
     }

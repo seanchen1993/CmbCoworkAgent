@@ -232,6 +232,53 @@ describe("final message inspection", () => {
     expect(inspectFinalAssistantMessage(msg).defect).toBe("reasoning_only")
   })
 
+  it("checks a single tagged thought once when only the stream reported length", () => {
+    const loop = "继续核对。".repeat(200)
+    const closed = `<think>${loop}</think>`
+    for (const [content, reasoning] of [
+      ["", closed],
+      [closed, `<think>${loop}`],
+      [closed, closed]
+    ]) {
+      const msg = aiMessage(content, {}, { additional_kwargs: { reasoning } })
+      expect(inspectFinalAssistantMessage(msg, { streamFinishReason: "length" })).toMatchObject({
+        defect: "repetitive_truncation",
+        recoveredRepetition: true
+      })
+      expect(inspectFinalAssistantMessage(msg, { streamFinishReason: "stop" }).defect).toBe(
+        "reasoning_only"
+      )
+      expect(msg.additional_kwargs.reasoning).toBe(reasoning)
+    }
+  })
+
+  it("does not combine or override ambiguous tagged thoughts to infer a loop", () => {
+    const loop = "继续核对。".repeat(200)
+    const closed = `<think>${loop}</think>`
+    const short = `<think>${loop.slice(0, 300)}</think>`
+    for (const [content, reasoning] of [
+      [short, short],
+      ["", `<think>先检查</think>${closed}`],
+      [`<think>先检查</think>${closed}`, ""],
+      ["", `<think>先检查</think>${loop}`],
+      ["<think>其他思考</think>", closed]
+    ]) {
+      const msg = aiMessage(content, {}, { additional_kwargs: { reasoning } })
+      expect(inspectFinalAssistantMessage(msg, { streamFinishReason: "length" }).defect).toBe(
+        "reasoning_only"
+      )
+    }
+    const extra = { additional_kwargs: { reasoning: closed } }
+    const final = aiMessage("已核对。", {}, extra)
+    expect(inspectFinalAssistantMessage(final, { streamFinishReason: "length" }).defect).toBeNull()
+    for (const finish_reason of ["stop", "length"]) {
+      const msg = aiMessage("", { finish_reason }, extra)
+      expect(inspectFinalAssistantMessage(msg, { streamFinishReason: "length" }).defect).toBe(
+        "reasoning_only"
+      )
+    }
+  })
+
   it.each(["<think>considering</think>Done", "Use `<think>` here", "```xml\n<think>sample</think>\n```"])(
     "accepts an actual answer or literal markup", text => {
       expect(inspectFinalAssistantMessage(aiMessage(text)).defect).toBeNull()
@@ -252,6 +299,22 @@ describe("final message inspection", () => {
     }
     expect(inspectFinalAssistantMessage(aiMessage(text, { finish_reason: "stop" })).defect).toBeNull()
   })
+
+  it.each(["message", "stream"])(
+    "keeps original retry counts except for supplemental truncation via %s",
+    async (source) => {
+      const metadata = source === "message" ? { finish_reason: "length" } : {}
+      const msg = aiMessage("重复输出".repeat(150), metadata)
+      await runGate({ messages: [msg] }, {
+        streamFinishReasons: source === "stream" ? new WeakMap([[msg, "length"]]) : undefined
+      })
+      const reason = describeTurnCompletionFailure(readTurnCompletionGateReport(THREAD, RUN)!)
+      expect(reason).toContain("已停止自动续写")
+      expect(reason).toContain("未完成")
+      if (source === "message") expect(reason).toContain("已重试 0 次")
+      else expect(reason).not.toContain("已重试")
+    }
+  )
 
   it("flags a length-truncated answer", () => {
     const inspection = inspectFinalAssistantMessage(
@@ -500,6 +563,7 @@ describe("gate: bounded retries", () => {
     const report = readTurnCompletionGateReport(THREAD, RUN)!
     expect(report.retriesUsed).toBe(2)
     expect(report.unresolved?.defect).toBe("empty_response")
+    expect(describeTurnCompletionFailure(report)).toContain("已重试 2 次")
     expect(describeTurnCompletionFailure(report)).toContain("未完成")
   })
 
@@ -774,7 +838,7 @@ describe("semantic turn completion", () => {
         new Promise((_, reject) => signal?.addEventListener("abort", reject))
     )
     const pending = runGate(reply(promise))
-    await vi.advanceTimersByTimeAsync(5000)
+    await vi.advanceTimersByTimeAsync(2500)
     expect(await pending).toBeUndefined()
   })
 })

@@ -53,6 +53,8 @@ import { readdir, rm, mkdir, readFile, writeFile } from "fs/promises"
 import {
   isAgentGraphRecursionLimit,
   isAgentToolStrategy,
+  getAutomaticReviewSignal,
+  invalidateAutomaticReviews,
   isDecisionFeatures,
   normalizeAgentToolStrategy,
   normalizeDecisionFeatures,
@@ -2047,7 +2049,11 @@ export function getActiveDecisionTurn(): DecisionTurn | undefined {
     if (!selected) return
     const apiKey = parseEnvFile()[decisionKey(selected.id)]
     if (!apiKey) return
-    return { features: getStoredDecisionFeatures(), connection: { ...selected, apiKey } }
+    return {
+      features: getStoredDecisionFeatures(),
+      connection: { ...selected, apiKey },
+      reviewSignal: getAutomaticReviewSignal()
+    }
   } catch {
     console.warn("[Decision] Cannot load the selected model")
     return undefined
@@ -2087,6 +2093,7 @@ export function saveDecisionModel(input: DecisionModelDraft): DecisionCatalog {
     models: input.id ? models.map((m) => (m.id === id ? item : m)) : [...models, item],
     activeId: input.active ? id : activeId === id ? null : activeId
   })
+  if (input.active || activeId === id) invalidateAutomaticReviews()
   return getDecisionCatalog()
 }
 
@@ -2098,6 +2105,7 @@ export function removeDecisionModel(id: string): DecisionCatalog {
     activeId: activeId === id ? null : activeId
   })
   const env = { ...parseEnvFile() }
+  if (activeId === id) invalidateAutomaticReviews()
   delete env[decisionKey(id)]
   writeEnvFile(env)
   return getDecisionCatalog()
@@ -2323,6 +2331,36 @@ export function getStoredDecisionFeatures(): DecisionFeatures {
 export function setStoredDecisionFeatures(value: unknown): DecisionFeatures {
   if (!isDecisionFeatures(value)) throw new Error("Invalid decision features")
   getSettingsStore().set(DECISION_FEATURES_KEY, value)
+  return value
+}
+
+export function getStoredGarbledGuard(): boolean {
+  try {
+    return getSettingsStore().get("garbledGuardEnabled") === true
+  } catch (error) {
+    console.warn("[Storage] Failed to load garbled guard setting:", error)
+    return false
+  }
+}
+
+export function setStoredGarbledGuard(value: unknown): boolean {
+  if (typeof value !== "boolean") throw new Error("Invalid garbled guard setting")
+  getSettingsStore().set("garbledGuardEnabled", value)
+  return value
+}
+
+export function getStoredRepetitionGuard(): boolean {
+  try {
+    return getSettingsStore().get("repetitionGuardEnabled") !== false
+  } catch (error) {
+    console.warn("[Storage] Failed to load repetition guard setting:", error)
+    return true
+  }
+}
+
+export function setStoredRepetitionGuard(value: unknown): boolean {
+  if (typeof value !== "boolean") throw new Error("Invalid repetition guard setting")
+  getSettingsStore().set("repetitionGuardEnabled", value)
   return value
 }
 

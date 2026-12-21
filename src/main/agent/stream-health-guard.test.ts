@@ -1,28 +1,17 @@
-import { mockDecisionTurn, choiceAnswer } from "../decision/test-fixtures"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createAgent } from "langchain"
-import { HumanMessage } from "@langchain/core/messages"
+import { choiceAnswer, mockDecisionTurn } from "../decision/test-fixtures"
 import { recentDecisions } from "../decision/policy"
-import { getModelInstance } from "./runtime"
-import { withModelStreamCancellation } from "./model-stream-cancellation"
-import { withModelResponseDiagnostics } from "./model-response-diagnostics"
-import {
-  createStreamHealthGuard,
-  createStreamHealthRetryMiddleware,
-  StreamDegenerationError
-} from "./stream-health-guard"
+import { decideForTurn, requestReview, resetReviewCooldown } from "../decision/client"
+import { GarbledDetector } from "./garbled-detector"
+import { StreamHealthGuard } from "./stream-health-guard"
+import { ModelRepetitionStream } from "./model-repetition-stream"
+import { configureGarbledGuard, configureRepetitionGuard } from "../../shared/agent-runtime-limits"
+import { captureStreamChecks, repetitionChannels, RepetitionTurn } from "./repetition-recovery"
 
-beforeEach(() => {
-  mockDecisionTurn()
-  vi.spyOn(console, "info").mockImplementation(() => undefined)
-})
-
-afterEach(() => {
-  vi.unstubAllGlobals()
-  vi.unstubAllEnvs()
-  vi.restoreAllMocks()
-})
-
+const channels = new Set(["text", "reasoning", "tool_input"])
+const yes = () => true
+const sql = "INSERT INTO table1 (field1) VALUES ('a');\n".repeat(100).slice(0, 4000)
+const broken = (n: number) => "�".repeat(n).padEnd(192, "x")
 const verdict = (choice: string, confidence = 0.95) =>
   Response.json({
     model: "flash",
@@ -34,221 +23,193 @@ const verdict = (choice: string, confidence = 0.95) =>
       ])
     ]
   })
-const sql = "INSERT INTO table1 (field1, field2) VALUES ('a', 'b');\n".repeat(15)
 
-describe("stream health", () => {
-  it("samples isolated windows every 192 characters and retains only the tail", () => {
-    const rule = vi.fn(() => "none" as const)
-    const guard = createStreamHealthGuard(undefined, [rule])!
-    for (let i = 0; i < 191; i++)
-      guard.delta({
-        content: "a",
-        reasoning_content: "b",
-        tool_calls: [{ index: 0, function: { arguments: "c" } }]
-      })
-    expect(rule).not.toHaveBeenCalled()
-    guard.delta({
-      content: "a",
-      reasoning: "b",
-      tool_calls: [{ index: 0, function: { arguments: "c" } }]
-    })
-    expect(rule.mock.calls).toEqual([["a".repeat(192)], ["b".repeat(192)], ["c".repeat(192)]])
-    guard.delta({ content: "d".repeat(192 * 12) })
-    expect(rule).toHaveBeenCalledTimes(15)
-    expect(rule).toHaveBeenLastCalledWith("d".repeat(2048))
+function fixture(mode: "active" | "shadow" | "off" = "active") {
+  const decision = mockDecisionTurn(mode)
+  const parent = new AbortController()
+  const repetition = new AbortController()
+  const garbled = new AbortController()
+  const config = new AbortController()
+  decision.reviewSignal = config.signal
+  const checks = { repetition: repetition.signal, garbled: garbled.signal, decision }
+  const confirm = vi.fn()
+  const guard = new StreamHealthGuard(checks, channels, parent.signal, confirm)
+  return { guard, confirm, checks, decision, parent, repetition, garbled, config }
+}
+
+beforeEach(() => {
+  vi.spyOn(console, "info").mockImplementation(() => undefined)
+})
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
+
+describe("stream checks", () => {
+  it("keeps independent garbled windows, counts control characters and clips context", () => {
+    const detector = new GarbledDetector(channels)
+    for (let i = 0; i < 191; i++) {
+      expect(detector.observe({ text: "�", reasoning: "\u0001" })).toBeUndefined()
+    }
+    expect(detector.observe({ reasoning: "x" })).toMatchObject({ lane: "reasoning", local: true })
+    expect(detector.observe({ text: "x" })).toMatchObject({ lane: "text", local: true })
+    expect(detector.observe({ text: "\n\r\t".repeat(64) + broken(7) })).toBeUndefined()
+    expect(detector.observe({ text: broken(8) })).toMatchObject({ local: false })
+    expect(detector.observe({ text: "a".repeat(192 * 15) + broken(32) })?.tail).toHaveLength(2048)
+    expect(detector.observe({ tool_calls: [{ function: { arguments: broken(31) } }] }))
+      .toMatchObject({ lane: "tool_input", local: false })
   })
 
-  it.each(["�".repeat(192), "\u0001".repeat(192), "循环".repeat(300)])(
-    "aborts only the dedicated request",
-    (content) => {
-      const parent = new AbortController()
-      const guard = createStreamHealthGuard(parent.signal)!
-      const send = vi.fn()
+  it.each(["off", "active", "shadow"] as const)("keeps both switches independent in %s mode", mode => {
+    const decision = mockDecisionTurn(mode)
+    try {
+      for (const loop of [false, true]) {
+        for (const garbled of [false, true]) {
+          configureRepetitionGuard(loop)
+          configureGarbledGuard(garbled)
+          const checks = captureStreamChecks(decision)
+          const selected = repetitionChannels("1", checks)
+          expect(!!selected).toBe(loop || garbled)
+          expect(!!checks.decision).toBe(mode !== "off")
+          if (!selected) continue
+          const turn = new RepetitionTurn(selected, checks)
+          expect(!!turn.results).toBe(loop)
+          expect(selected.has("batch")).toBe(loop)
+          configureRepetitionGuard(false)
+          configureRepetitionGuard(true)
+          expect(turn.loopEnabled).toBe(false)
+          expect(turn.enabled).toBe(garbled)
+          configureGarbledGuard(false)
+          configureGarbledGuard(true)
+          expect(turn.enabled).toBe(false)
+        }
+      }
+    } finally {
+      configureRepetitionGuard(true)
+      configureGarbledGuard(false)
+    }
+  })
+
+  it.each([
+    ["active", 0.85, true], ["active", 0.84, false], ["shadow", 1, false]
+  ] as const)("respects %s and confidence %s", async (mode, confidence, enforced) => {
+    const { guard, confirm } = fixture(mode)
+    vi.stubGlobal("fetch", async () => verdict("garbled_output", confidence))
+    expect(guard.observe({ text: broken(8) }, yes)).toBeUndefined()
+    await vi.waitFor(() => expect(recentDecisions().at(-1)?.confidence).toBe(confidence))
+    expect(!!confirm.mock.calls.length).toBe(enforced)
+  })
+
+  it("rechecks a released lane after 1024, 2048 and 4000 new characters", async () => {
+    const { guard, confirm } = fixture()
+    const send = vi.fn(async () => verdict("valid_repetitive_content"))
+    vi.stubGlobal("fetch", send)
+    await guard.observe({ text: sql }, yes)
+    for (const [i, length] of [1024, 2048, 4096].entries()) {
+      await new Promise(resolve => setImmediate(resolve))
+      await guard.observe({ text: "a".repeat(length - 256) }, yes)
+      expect(send).toHaveBeenCalledTimes(i + 1)
+      if (i === 2) send.mockImplementationOnce(async () => verdict("degraded_repetition"))
+      await guard.observe({ text: "a".repeat(256) }, yes)
+    }
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition"))
+    expect(send).toHaveBeenCalledTimes(4)
+    expect(JSON.stringify(recentDecisions())).not.toContain("INSERT INTO")
+  })
+
+  it.each(["normal", "stop", "disabled", "mode", "shadow"] as const)(
+    "handles pending checks on %s", async action => {
+      const { guard, confirm, parent, garbled, config } = fixture(action === "shadow" ? "shadow" : "active")
+      let resolve!: (response: Response) => void
+      const send = vi.fn<typeof fetch>(() => new Promise<Response>(done => { resolve = done }))
       vi.stubGlobal("fetch", send)
-      guard.delta({ content })
-      expect(guard.signal.reason).toBeInstanceOf(StreamDegenerationError)
-      expect(parent.signal.aborted).toBe(false)
-      expect(send).not.toHaveBeenCalled()
+      expect(guard.observe({ text: broken(32) }, yes)).toBe(action === "shadow" ? "garbled" : undefined)
+      if (action === "stop") parent.abort()
+      else if (action === "disabled") garbled.abort()
+      else if (action === "mode") config.abort()
+      else guard.close(action === "shadow")
+      expect(send.mock.calls[0][1]?.signal?.aborted).toBe(action !== "shadow")
+      resolve(verdict("garbled_output"))
+      await new Promise(done => setImmediate(done))
+      expect(confirm).toHaveBeenCalledTimes(action === "mode" ? 1 : 0)
+      if (action === "shadow") expect(recentDecisions().at(-1)?.source).toBe("model")
     }
   )
 
-  it.each([
-    sql,
-    "export interface DTO { id: number; label: string }\n".repeat(15),
-    'it("saves input", () => expect(save(1)).toEqual(1))\n'.repeat(15)
-  ])("reviews repetitive structures once and cools down", async (content) => {
-    const send = vi.fn(async () => verdict("valid_repetitive_content"))
+  it("releases the review slot when just one detector is disabled", async () => {
+    const { guard, garbled, confirm } = fixture()
+    const send = vi.fn<typeof fetch>()
+      .mockImplementationOnce((_, init) => new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("cancelled")))
+      }))
+      .mockResolvedValueOnce(verdict("degraded_repetition"))
     vi.stubGlobal("fetch", send)
-    const guard = createStreamHealthGuard()!
-    guard.delta({ content, reasoning_content: sql })
-    await vi.waitFor(() =>
-      expect(recentDecisions().at(-1)?.verdict).toBe("valid_repetitive_content")
-    )
-    guard.delta({ content: sql })
+    guard.observe({ text: broken(32) }, yes)
+    garbled.abort()
+    await guard.observe({ reasoning: sql }, yes)
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition"))
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  it("falls back to each local threshold across turns without disabling explicit calls", async () => {
+    const { decision, checks, guard, confirm, parent } = fixture()
+    const send = vi.fn(async () => new Response("", { status: 429 }))
+    vi.stubGlobal("fetch", send)
+    guard.observe({ text: broken(8) }, yes)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(confirm).not.toHaveBeenCalled()
+    expect(decision.failure).toBeUndefined()
+    const next = new StreamHealthGuard({ ...checks, decision: { ...decision } }, channels, parent.signal, confirm)
+    expect(next.observe({ text: broken(8) }, yes)).toBeUndefined()
+    expect(next.observe({ text: broken(32) }, yes)).toBe("garbled")
+    expect(await next.observe({ reasoning: sql }, yes)).toBe("repetition")
     expect(send).toHaveBeenCalledOnce()
-    expect(guard.signal.aborted).toBe(false)
+    send.mockImplementationOnce(async () => Response.json({ model: "flash", answers: [] }))
+    await expect(decideForTurn(decision, "test", [])).resolves.toMatchObject({ ok: true })
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  it("limits automatic checks to four, falls back at 2500 ms and resets on a successful test", async () => {
+    vi.useFakeTimers()
+    const { decision, guard, confirm } = fixture()
+    const send = vi.fn<typeof fetch>((_, init) => new Promise<Response>((_, reject) =>
+      init?.signal?.addEventListener("abort", () => reject(new Error("cancelled")))))
+    vi.stubGlobal("fetch", send)
+    guard.observe({ text: broken(32) }, yes)
+    const ask = () => requestReview({ ...decision }, "input", [])
+    const pending = [ask(), ask(), ask()]
+    await expect(ask()).resolves.toMatchObject({ reason: "busy" })
+    await vi.advanceTimersByTimeAsync(2499)
+    expect(confirm).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    await Promise.all(pending)
+    expect(confirm).toHaveBeenCalledWith("garbled")
+    await expect(ask()).resolves.toMatchObject({ reason: "cooldown" })
+    expect(send).toHaveBeenCalledTimes(4)
+    resetReviewCooldown(decision.connection)
+    send.mockResolvedValueOnce(Response.json({ model: "flash", answers: [] }))
+    await expect(ask()).resolves.toMatchObject({ ok: true })
   })
 
   it.each([
-    ["active", 0.85, true],
-    ["active", 0.84, false],
-    ["shadow", 1, false]
-  ] as const)("respects mode %s and confidence %s", async (mode, confidence, aborted) => {
-    mockDecisionTurn(mode)
-    vi.stubGlobal("fetch", async () => verdict("degraded_repetition", confidence))
-    const guard = createStreamHealthGuard()!
-    guard.delta({ reasoning_content: sql })
-    await vi.waitFor(() => expect(recentDecisions().at(-1)?.source).toBe("model"))
-    expect(guard.signal.aborted).toBe(aborted)
-    if (mode === "shadow") {
-      guard.delta({ content: "�".repeat(192) })
-      expect(guard.signal.aborted).toBe(false)
-      expect(recentDecisions().at(-1)?.enforced).toBe(false)
-    }
-  })
-
-  it("skips disabled checks and preserves local detection during an outage", () => {
-    mockDecisionTurn("off")
-    expect(createStreamHealthGuard()).toBeUndefined()
-    mockDecisionTurn().failure = "http_429"
-    const send = vi.fn()
+    [{ index: 1 }], [{ index: 0, id: "B" }], [{ index: 0 }, { index: 1 }]
+  ])("cancels live checks on a second tool %j", async (...calls) => {
+    const { checks, parent } = fixture()
+    const send = vi.fn<typeof fetch>(async () => verdict("garbled_output"))
     vi.stubGlobal("fetch", send)
-    const guard = createStreamHealthGuard()!
-    guard.delta({
-      content: sql,
-      tool_calls: [{ index: 0, function: { arguments: "�".repeat(192) } }]
+    const attempt = new ModelRepetitionStream({
+      channels, checks, signal: parent.signal, active: yes, discard: yes, batch: false, retry: false
     })
-    expect(guard.signal.reason).toBeInstanceOf(StreamDegenerationError)
+    attempt.observeResponse()
+    async function* source() {
+      for (const delta of [{ tool_calls: [{ index: 0, id: "A" }] }, { tool_calls: calls }, { content: broken(32) }]) {
+        const chunk = { choices: [{ delta }] } as never
+        attempt.networkEvent(chunk)
+        yield chunk
+      }
+    }
+    for await (const chunk of attempt.monitor(source(), () => "")) expect(chunk).toBeDefined()
     expect(send).not.toHaveBeenCalled()
   })
-
-  it("stops a stalled SSE read when asynchronous review finds degeneration", async () => {
-    const parent = new AbortController()
-    const cancel = vi.fn()
-    const source = new ReadableStream({
-      start(controller) {
-        const event = JSON.stringify({ choices: [{ delta: { content: sql } }] })
-        const bytes = new TextEncoder().encode("data: " + event + "\r\n\r\n")
-        controller.enqueue(bytes.slice(0, 17))
-        controller.enqueue(bytes.slice(17))
-      },
-      cancel
-    })
-    vi.stubGlobal("fetch", async () => verdict("garbled_output"))
-    const guarded = withModelResponseDiagnostics(
-      withModelStreamCancellation(async () => new Response(source)),
-      { model: "test", purpose: "agent" },
-      vi.fn(),
-      createStreamHealthGuard
-    )
-    const response = await guarded("https://model.test", {
-      body: JSON.stringify({ stream: true }),
-      signal: parent.signal
-    })
-    await expect(response.text()).rejects.toBeInstanceOf(StreamDegenerationError)
-    expect(cancel).toHaveBeenCalledOnce()
-    expect(parent.signal.aborted).toBe(false)
-  })
-
-  it("drops an expired review without affecting its successor", async () => {
-    let resolve!: (value: Response) => void
-    vi.stubGlobal(
-      "fetch",
-      () =>
-        new Promise<Response>((done) => {
-          resolve = done
-        })
-    )
-    const guard = createStreamHealthGuard()!
-    guard.delta({ content: sql })
-    guard.close()
-    const next = createStreamHealthGuard()!
-    resolve(verdict("garbled_output"))
-    await vi.waitFor(() => expect(recentDecisions().at(-1)?.reason).toBe("expired"))
-    expect(guard.signal.aborted || next.signal.aborted).toBe(false)
-  })
 })
-
-function streamResponse(broken: boolean): Response {
-  const frames = broken
-    ? [
-        {
-          content: "坏草稿",
-          tool_calls: [
-            {
-              index: 0,
-              id: "unfinished",
-              type: "function",
-              function: { name: "write", arguments: "{" }
-            }
-          ]
-        },
-        { content: "�".repeat(192) }
-      ]
-    : [{ content: "干净结果" }]
-  const body = new ReadableStream({
-    start(controller) {
-      for (const delta of frames) {
-        const chunk = {
-          id: "same-id",
-          object: "chat.completion.chunk",
-          choices: [
-            {
-              index: 0,
-              delta: { role: "assistant", ...delta },
-              finish_reason: broken ? null : "stop"
-            }
-          ]
-        }
-        controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify(chunk) + "\n\n"))
-      }
-      controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"))
-      controller.close()
-    }
-  })
-  return new Response(body, { headers: { "content-type": "text/event-stream" } })
-}
-
-it.each([true, false])(
-  "retries one isolated graph call and discards incomplete tool arguments (second failure %s)",
-  async (twice) => {
-    const send = vi
-      .fn()
-      .mockResolvedValueOnce(streamResponse(true))
-      .mockResolvedValueOnce(streamResponse(twice))
-    vi.stubGlobal("fetch", send)
-    const hooks = { onRetry: vi.fn(), onRetrySuccess: vi.fn() }
-    const model = getModelInstance(
-      { id: "test", model: "test", baseUrl: "https://model.test/v1", apiKey: "synthetic" },
-      hooks
-    )
-    const agent = createAgent({
-      model,
-      tools: [],
-      middleware: [createStreamHealthRetryMiddleware(hooks)]
-    })
-    const parent = new AbortController()
-    const events: unknown[] = []
-    async function run() {
-      const stream = await agent.stream(
-        { messages: [new HumanMessage("go")] },
-        {
-          signal: parent.signal,
-          streamMode: ["values", "messages", "custom"]
-        }
-      )
-      for await (const [mode, data] of stream) {
-        if (mode === "custom" || mode === "values") events.push(data)
-      }
-    }
-    if (twice) await expect(run()).rejects.toThrow("持续重复或乱码")
-    else await run()
-    expect(send).toHaveBeenCalledTimes(2)
-    expect(hooks.onRetry).toHaveBeenCalledOnce()
-    expect(hooks.onRetrySuccess).toHaveBeenCalledOnce()
-    expect(parent.signal.aborted).toBe(false)
-    expect(events).toContainEqual({ type: "stream_health_reset" })
-    expect(JSON.stringify(events)).not.toMatch(/坏草稿|unfinished|�/)
-    if (!twice) expect(JSON.stringify(events)).toContain("干净结果")
-  }
-)
