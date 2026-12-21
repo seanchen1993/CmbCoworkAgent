@@ -68,15 +68,24 @@ export class StreamHealthGuard {
     private readonly signal: AbortSignal,
     private readonly confirm: (kind: DetectorKind) => void
   ) {
-    const { garbled, repetition } = checks
+    const { garbled, repetition, decision } = checks
     if (garbled && !garbled.aborted)
       this.rules.push({ kind: "garbled", signal: garbled, detector: new GarbledDetector(channels) })
-    if (repetition && !repetition.aborted)
+    if (repetition && !repetition.aborted) {
+      const cooldownRemaining = (lane: RepetitionLane) => {
+        if (decision?.reviewSignal?.aborted) return
+        return this.cooldown.get("repetition:" + lane)?.remaining
+      }
       this.rules.push({
         kind: "repetition",
         signal: repetition,
-        detector: new RepetitionDetector(channels, window => isCompressible(window, signal))
+        detector: new RepetitionDetector(
+          channels,
+          (window) => isCompressible(window, signal),
+          decision?.features.mode === "active" ? cooldownRemaining : undefined
+        )
       })
+    }
   }
 
   close(discarded: boolean): void {
@@ -129,7 +138,9 @@ export class StreamHealthGuard {
     }
     const previous = this.cooldown.get(key)
     if (previous && previous.remaining > 0) return shadow ? local : undefined
-    if (this.pending || reviewUnavailable(turn)) return local
+    // A different hit can be checked again at its next checkpoint.
+    if (this.pending) return shadow ? local : undefined
+    if (reviewUnavailable(turn)) return local
     const controller = new AbortController()
     const combined = AbortSignal.any([this.signal, signal, controller.signal])
     const pending = { controller, key, local: hit.local, signal: combined }

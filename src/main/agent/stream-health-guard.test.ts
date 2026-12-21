@@ -101,14 +101,79 @@ describe("stream checks", () => {
     expect(!!confirm.mock.calls.length).toBe(enforced)
   })
 
+  it.each(["same frame", "different lanes", "shadow"] as const)(
+    "does not bypass a pending review on a different hit (%s)",
+    async (scenario) => {
+      const shadow = scenario === "shadow"
+      const { guard, confirm } = fixture(shadow ? "shadow" : "active")
+      let release!: (response: Response) => void
+      const first = new Promise<Response>((resolve) => {
+        release = resolve
+      })
+      const send = vi
+        .fn<typeof fetch>()
+        .mockReturnValueOnce(first)
+        .mockResolvedValueOnce(verdict("degraded_repetition"))
+      vi.stubGlobal("fetch", send)
+      if (scenario === "different lanes") await guard.observe({ reasoning: sql }, yes)
+      const text = scenario === "different lanes" ? sql : broken(8) + sql
+      const result = await guard.observe({ text }, yes)
+      release(verdict("valid_repetitive_content"))
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(result).toBe(shadow ? "repetition" : undefined)
+      expect(send).toHaveBeenCalledOnce()
+      expect(confirm).not.toHaveBeenCalled()
+      if (!shadow) {
+        await guard.observe({ text: "a".repeat(256) }, yes)
+        await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition"))
+        expect(send).toHaveBeenCalledTimes(2)
+      }
+    }
+  )
+
+  it("skips only released checkpoints when a delta crosses the cooldown boundary", async () => {
+    const check = vi.spyOn(await import("./repetition-detector"), "isCompressible")
+    const { guard } = fixture()
+    vi.stubGlobal("fetch", async () => verdict("valid_repetitive_content"))
+    await guard.observe({ text: sql }, yes)
+    await new Promise((resolve) => setImmediate(resolve))
+    check.mockClear()
+    await guard.observe({ text: "a".repeat(1100) }, yes)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(check).toHaveBeenCalledOnce()
+    expect(check.mock.calls[0][0]).toBe(sql.slice(1024) + "a".repeat(1024))
+  })
+
+  it.each(["shadow", "disabled", "other lane"] as const)(
+    "keeps local checks outside the active lane cooldown (%s)",
+    async (scenario) => {
+      const { guard, config } = fixture(scenario === "shadow" ? "shadow" : "active")
+      const send = vi.fn(async () => verdict("valid_repetitive_content"))
+      vi.stubGlobal("fetch", send)
+      await guard.observe({ text: sql }, yes)
+      await new Promise((resolve) => setImmediate(resolve))
+      if (scenario === "disabled") config.abort()
+      if (scenario === "other lane") {
+        await guard.observe({ text: "a".repeat(256), reasoning: sql }, yes)
+        await new Promise((resolve) => setImmediate(resolve))
+        expect(send).toHaveBeenCalledTimes(2)
+      } else {
+        expect(await guard.observe({ text: "a".repeat(256) }, yes)).toBe("repetition")
+        expect(send).toHaveBeenCalledOnce()
+      }
+    }
+  )
+
   it("rechecks a released lane after 1024, 2048 and 4000 new characters", async () => {
     const { guard, confirm } = fixture()
+    const check = vi.spyOn(await import("./repetition-detector"), "isCompressible")
     const send = vi.fn(async () => verdict("valid_repetitive_content"))
     vi.stubGlobal("fetch", send)
     await guard.observe({ text: sql }, yes)
     for (const [i, length] of [1024, 2048, 4096].entries()) {
       await new Promise(resolve => setImmediate(resolve))
-      await guard.observe({ text: "a".repeat(length - 256) }, yes)
+      expect(guard.observe({ text: "a".repeat(length - 256) }, yes)).toBeUndefined()
+      expect(check).toHaveBeenCalledTimes(i + 1)
       expect(send).toHaveBeenCalledTimes(i + 1)
       if (i === 2) send.mockImplementationOnce(async () => verdict("degraded_repetition"))
       await guard.observe({ text: "a".repeat(256) }, yes)

@@ -445,8 +445,6 @@ export function createRepetitionMiddleware(
         }
         return found
       }
-      const batch = turn.loopEnabled && run.channels.has("batch")
-      const files = turn.loopEnabled && run.channels.has("tool_input") && fileTools.length > 0
       const registeredFile = (name: string) =>
         uniquelyRegistered(
           name,
@@ -456,7 +454,12 @@ export function createRepetitionMiddleware(
       for (;;) {
         const retry = turn.retrying
         const live = turn.enabled && run.streaming && turn.canRetry
-        if (!live && !batch && !files && !retry && !run.channels.has("truncation"))
+        const batch = turn.loopEnabled && run.channels.has("batch")
+        const files = turn.loopEnabled && run.channels.has("tool_input") && fileTools.length > 0
+        const truncation = turn.loopEnabled && run.channels.has("truncation")
+        // A later completed reply can renew the step budget when the user steers.
+        const trackStop = turn.enabled && turn.step > 0 && turn.total < MAX_REPETITION_RESENDS
+        if (!live && !batch && !files && !retry && !truncation && !trackStop)
           return acceptReply(run, await handler(request))
         const attempt: ModelRepetitionStream = new ModelRepetitionStream({
           signal: hooks.signal,
@@ -543,7 +546,7 @@ export function createRepetitionMiddleware(
             // An injected guide needs proof of completion even when cutoff recovery is off.
             if (
               attempt.finishReason &&
-              ((turn.loopEnabled && run.channels.has("truncation")) || (turn.step > 0 && attempt.finishReason === "stop"))
+              ((turn.loopEnabled && truncation) || (trackStop && attempt.finishReason === "stop"))
             ) {
               run.streamFinishReasons.set(reply, attempt.finishReason)
             }

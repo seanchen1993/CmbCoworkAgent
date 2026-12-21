@@ -50,7 +50,8 @@ export class RepetitionDetector implements StreamDetector {
 
   constructor(
     private readonly enabled: ReadonlySet<string>,
-    private readonly check: WindowCheck = isCompressible
+    private readonly check: WindowCheck = isCompressible,
+    private readonly cooldownRemaining?: (lane: RepetitionLane) => number | undefined
   ) {}
 
   observe(frame: RepetitionFrame, active: () => boolean): Promise<StreamHit | undefined> | undefined {
@@ -70,6 +71,14 @@ export class RepetitionDetector implements StreamDetector {
     if (lane.text.length > TRIM) {
       lane.next = Math.max(WINDOW, lane.next - (lane.text.length - KEEP))
       lane.text = Buffer.from(lane.text.slice(-KEEP), "utf16le").toString("utf16le")
+    }
+    if (lane.text.length < lane.next) return false
+    // The remaining count is measured at the end of this delta. A large
+    // delta can span both skipped checkpoints and the first eligible one.
+    const remaining = this.cooldownRemaining?.(kind)
+    if (remaining !== undefined) {
+      const resumeAt = lane.text.length + remaining
+      while (lane.next <= lane.text.length && lane.next < resumeAt) lane.next += STRIDE
     }
     return lane.text.length >= lane.next
   }

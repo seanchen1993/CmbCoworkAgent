@@ -1781,6 +1781,39 @@ describe("desktop Chat Completions and the real model middleware", () => {
     }
   )
 
+  it("renews an exhausted garbled-only step after a later completed reply and guide", async () => {
+    const { backend } = await fileFixture()
+    const { queue, onInjected } = prepareGuide()
+    const checks = { garbled: new AbortController().signal }
+    const turn = new RepetitionTurn(repetitionChannels("1", checks)!, checks)
+    turn.step = turn.total = 2
+    const { requests } = await replay([done, unique(done, 2)], {
+      backend,
+      turn,
+      gate: true,
+      connected(source, n) {
+        if (n === 1) queue()
+        source.close()
+      }
+    })
+    expect(onInjected).toHaveBeenCalledOnce()
+    expect(requests).toHaveLength(2)
+    expect(turn).toMatchObject({ step: 0, total: 2 })
+    expect(turn.canRetry).toBe(true)
+  })
+
+  it("drops stale truncation monitoring after disabling loops with no turn retries left", async () => {
+    const loop = new AbortController()
+    const checks = { repetition: loop.signal, garbled: new AbortController().signal }
+    const turn = new RepetitionTurn(repetitionChannels("1", checks)!, checks)
+    turn.step = 2
+    turn.total = MAX_REPETITION_RESENDS
+    loop.abort()
+    const wrap = vi.spyOn(repetitionStream, "run")
+    await replay([done], { turn })
+    expect(wrap).not.toHaveBeenCalled()
+  })
+
   it.each([
     ["beforeModel", ""],
     ["empty reply", end()],
