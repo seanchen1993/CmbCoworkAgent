@@ -67,7 +67,7 @@ describe("Canvas documents", () => {
 
   it("enables a document-only send and prioritizes typed instructions", () => {
     expect(canvasComposerPrompt({ inputValue: " ", attachedFiles: ["PRD.md"] })).toBe(
-      "请根据所附需求文档在画布上起稿。"
+      "请根据所附需求文档在画布上起稿。先规划主屏、独立交互浮层和状态说明卡，不要为每个微状态创建完整页面。"
     )
     expect(canvasComposerPrompt({ inputValue: " 修改 ", attachedFiles: ["PRD.md"] })).toBe("修改")
     expect(canvasComposerPrompt({ inputValue: "", attachedFiles: [] })).toBe("")

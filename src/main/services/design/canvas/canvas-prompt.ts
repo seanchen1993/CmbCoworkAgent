@@ -1,4 +1,5 @@
 import type { CanvasLayoutDiagnostic, CanvasRunProgress, CanvasScenario } from "../../../../shared/design-canvas"
+import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import { canvasTextPrefix, type createCanvasDocumentStore } from "./context-documents"
 
 export type CanvasDocumentManifest = ReturnType<ReturnType<typeof createCanvasDocumentStore>["manifest"]>
@@ -31,6 +32,8 @@ export function buildCanvasPrompt(input: {
   hasReferenceImage?: boolean
   vision: boolean
   resume?: boolean
+  planningProfile?: CanvasPlanningProfile
+  existingArtboardCount?: number
 }) {
   const preferenceText = Array.isArray(input.preferences)
     ? input.preferences.map((item) => item.trim()).filter(Boolean).join("\n")
@@ -58,14 +61,22 @@ export function buildCanvasPrompt(input: {
   }
   if (input.continuation?.referenceNotes)
     continuationLines.push("Reference observations: " + canvasTextPrefix(input.continuation.referenceNotes, 720))
+  const planningRules = input.planningProfile === "requirement-prototype"
+    ? `[Requirement prototype view planning]
+Use canvas_plan_views before creating multiple views. Create real screen artboards for actual pages only. Put validation-copy variants, password visibility, loading, focus rings and inline errors into one compact state_matrix frame per screen using FRAME/TEXT/RECTANGLE and Auto Layout. Never duplicate a full screen for a micro-state.
+Create dialog, drawer, popover and menu as compact standalone artboards with baseScreenId and triggerLabel. Name them like "01 | 登录页 / 弹窗：密码重置（触发：忘记密码）". Use canvas_plan_layout and copy its real pageId, coordinates, dimensions and title into canvas_batch_edit. Create each shell and its initial content in the same batch. $binding only works within that batch. Later batches use returned real nodeId and the latest revision.
+Initial artboards visible: ${input.existingArtboardCount ?? 0}. Preserve existing views during local edits.`
+    : `[View planning]
+Decompose actual screens and interactive overlays deliberately. Consolidate small state variants into compact state_matrix frames. Use canvas_plan_layout coordinates and create each view shell with its initial content atomically in one canvas_batch_edit batch.`
 
   return [
     `[Canvas tool and transaction contract]
 Edit the attached OpenPencil canvas using canvas_* tools. Deliver native editable layers. Report what changed in Chinese; produce no HTML or files.
 Read canvas_get_state for the page and revision before editing. Read selection and node details only for targeted changes. For details use { nodeIds, detail: true } (up to 3 IDs) and page via nextOffset.${input.hasDocuments ? " Use canvas_read_document to read relevant requirements and design rules from the manifest. Use nextCursor in the same section, then nextSection." : ""}
-When adding an artboard, call canvas_locate_space first. For multi-section builds, register stable section IDs with canvas_plan_sections, then commit each logical section atomically in canvas_batch_edit({ sectionId, ... }) (up to 80 ops = 1 undo step, or 25 ops without sectionId). Use "$binding" only after its creation in the same batch. Use a new commandId for changed operations and reuse the original commandId only for exact replay.
+For a new multi-view build, call canvas_plan_views then canvas_plan_layout. Register stable section IDs with the plan, then commit each logical section atomically in canvas_batch_edit({ sectionId, ... }) (up to 80 ops = 1 undo step, or 25 ops without sectionId). Use the real pageId and shell coordinates returned by canvas_plan_layout. Use "$binding" only after its creation in the same batch. Use a new commandId for changed operations and reuse the original commandId only for exact replay.
 Respect selected layers for local edits and preserve unrelated layers. On conflict, re-read canvas_get_state and canvas_get_selection before retrying. On busy, wait and re-read. Stop if cancelled or unavailable.
 Run canvas_check_layout after editing. ${input.vision ? `Use canvas_capture_screenshot for visual verification.${input.hasReferenceImage ? " Use canvas_read_reference_image({ crop }) for fine detail. Include concise visual observations as referenceNotes when planning sections." : ""}` : "This model has no vision input; verify with structured layout diagnostics."} Repair at most two rounds, recheck each, stop when clean, and report intentional or remaining warnings.${input.resume ? " This is a retry: inspect the already committed layers and continue from them." : ""}`,
+    planningRules,
     `[Selected design system and user preferences]
 ${designSection}
 ${canvasTextPrefix(preferenceText, 1600) || "Treat the user's message as the requirements for this run."}`,

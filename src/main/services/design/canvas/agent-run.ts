@@ -3,6 +3,7 @@ import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type {
   CanvasContextDocument, CanvasRunProgress, CanvasScenario
 } from "../../../../shared/design-canvas"
+import type { CanvasLayoutPlan, CanvasPlanningProfile, CanvasViewPlan } from "../../../../shared/design-canvas-plan"
 import { isContextCompactionStreamPayload } from "../../../../shared/context-compaction-events"
 import {
   extractDesignModelReasoning, extractDesignPublicText, DESIGN_LIVE_TOOL_CALL_LIMIT, type CanvasToolCallProgress
@@ -35,6 +36,7 @@ interface CanvasExecutionOptions {
   scenario?: CanvasScenario
   preferences?: string | readonly string[]
   designSystemContext?: string
+  planningProfile?: CanvasPlanningProfile
   emit: (event: DesignRunEvent) => void
   stream: (options: {
     systemPrompt: string
@@ -90,16 +92,23 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
     signal.throwIfAborted()
     const selection = await options.access.inspect({ kind: "selection" }, signal)
     const layout = await options.access.inspect({ kind: "layout" }, signal)
+    const state = await options.access.inspect({ kind: "state" }, signal)
     signal.throwIfAborted()
     if (("status" in selection && selection.status === "unavailable") ||
-      ("status" in layout && layout.status === "unavailable")) throw new Error("当前画布不可用")
+      ("status" in layout && layout.status === "unavailable") ||
+      ("status" in state && state.status === "unavailable")) throw new Error("当前画布不可用")
 
     let plannedSections = options.continuation?.sections?.length ? [...options.continuation.sections] : undefined
     const completedSections = new Set<string>(options.continuation?.completedSections ?? [])
+    let viewPlan: CanvasViewPlan | undefined = options.continuation?.viewPlan
+    let layoutPlan: CanvasLayoutPlan | undefined = options.continuation?.layoutPlan
     let attemptedEdit = false
     let latestRevision = "pageId" in layout ? layout.revision : options.continuation?.latestRevision ?? 0
     const startRevision = latestRevision
     let lastLayoutCheck: { revision: number; complete: boolean } | undefined
+    const hasActiveSelection = "selection" in selection && Boolean(selection.selection?.length)
+    const existingArtboardCount = "artboardCount" in state ? state.artboardCount ?? 0 : 0
+    const requiresInitialViewPlan = options.planningProfile === "requirement-prototype" && existingArtboardCount === 0
 
     const trackedAccess: CanvasAgentAccess = {
       ...options.access,
@@ -121,6 +130,25 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
       vision,
       resolveImage: options.resolveImage,
       documents: documentStore,
+      planningProfile: options.planningProfile,
+      requiresInitialViewPlan,
+      hasActiveSelection,
+      pageId: "pageId" in state ? state.pageId : undefined,
+      initialViewPlan: viewPlan,
+      initialLayoutPlan: layoutPlan,
+      completedSections: () => completedSections,
+      onViewPlan: (plan) => {
+        if (viewPlan && JSON.stringify(viewPlan) === JSON.stringify(plan)) return false
+        viewPlan = plan
+        plannedSections = plan.items.map((item) => item.id)
+        options.emit({ type: "canvas_view_plan", canvasViewPlan: plan, canvasSections: plannedSections })
+        return true
+      },
+      onLayoutPlan: (plan) => {
+        layoutPlan = plan
+        options.emit({ type: "canvas_layout_plan", canvasLayoutPlan: plan })
+        return true
+      },
       onPlan: (sections, referenceNotes) => {
         if (plannedSections?.length) return false
         plannedSections = [...sections]
@@ -137,6 +165,8 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
       selection: "nodes" in selection ? selection.nodes : undefined,
       diagnostics: "layout" in layout ? checkCanvasLayout(layout.layout ?? []) : undefined,
       scenario: options.scenario ?? inferCanvasScenario(options.prompt),
+      planningProfile: options.planningProfile,
+      existingArtboardCount,
       designSystemContext: options.designSystemContext,
       designSystemManifest: documentStore?.manifest("design-system"),
       continuation: options.continuation,
@@ -271,7 +301,7 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
       const checked = await options.access.inspect({ kind: "layout" }, signal)
       signal.throwIfAborted()
       if ("layout" in checked && checked.layout) {
-        const result = scanCanvasLayout(checked.layout, { limit: 1 })
+        const result = scanCanvasLayout(checked.layout, { pageId: checked.pageId, limit: 1, plannedLayout: layoutPlan })
         lastLayoutCheck = { revision: checked.revision,
           complete: !checked.truncated && !result.scanTruncated && result.counts.error === 0 }
       }

@@ -86,7 +86,7 @@ export function buildRequirementDesignPrompt(
   const target = functionName.trim() || "当前功能"
   const coreRequirementFile = requirementFile.trim() || "当前功能需求文档"
   return [
-    `请根据已附加的需求文件「${coreRequirementFile}」，为「${target}」设计高保真交互原型。`
+    `请根据已附加的需求文件「${coreRequirementFile}」，为「${target}」设计高保真交互原型。请按真实页面拆分主屏和弹窗、抽屉、浮层、下拉菜单等交互视图，将校验文案、切换、Loading、焦点等微状态归并到对应页面的状态说明中，不要为每个微状态复制完整页面。`
   ].join("\n")
 }
 

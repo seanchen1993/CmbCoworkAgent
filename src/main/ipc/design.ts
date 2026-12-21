@@ -2548,6 +2548,7 @@ export function registerDesignHandlers(
             referenceImage: references?.image,
             continuation: snapshot.state.canvasRun,
             scenario: request.canvasScenario, resume: request.resumeOnly,
+            planningProfile: request.canvasPlanningProfile ?? snapshot.state.canvasPlanningProfile,
             preferences: request.canvasPreferences,
             vision: model.inputModalities?.includes("image") === true,
             emit,
@@ -3546,6 +3547,7 @@ export function registerDesignHandlers(
       prompt: brief.userPrompt + details,
       modelId: modelId ?? resolveCanvasDefaultModel() ?? undefined,
       canvasScenario: brief.canvasScenario,
+      canvasPlanningProfile: brief.canvasPlanningProfile ?? request.canvasPlanningProfile,
       canvasReferences: references,
       canvasImages: images
     }
@@ -3630,7 +3632,8 @@ export function registerDesignHandlers(
         revision: 0,
         status: "pending",
         prompt: snapshot.state.originalPrompt ?? "",
-        userPrompt: snapshot.state.originalPrompt ?? ""
+        userPrompt: snapshot.state.originalPrompt ?? "",
+        canvasPlanningProfile: snapshot.state.canvasPlanningProfile
       }
       if (!brief.prompt.trim()) throw new Error("请先提供设计要求")
       return startFromBrief(
@@ -3641,7 +3644,8 @@ export function registerDesignHandlers(
           designSessionId: id,
           kind: "agent",
           prompt: brief.prompt,
-          modelId: snapshot.state.selectedModelId ?? brief.modelId
+          modelId: snapshot.state.selectedModelId ?? brief.modelId,
+          canvasPlanningProfile: brief.canvasPlanningProfile ?? snapshot.state.canvasPlanningProfile
         },
         owner,
         command
@@ -3689,7 +3693,8 @@ export function registerDesignHandlers(
         ? state.attachedCanvasImages
         : pending?.canvasImages,
       canvasRevision: state.canvas?.revision,
-      canvasScenario: request.canvasScenario
+      canvasScenario: request.canvasScenario,
+      canvasPlanningProfile: request.canvasPlanningProfile
     }
     if (state.canvas || state.outputMode === "vector") {
       const constraint = designVectorConstraint(state)

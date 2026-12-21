@@ -1,6 +1,7 @@
 import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
 import type { CanvasImageRef, CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
 import type { DesignBrief, DesignOutputMode } from "../../../../shared/managed-design-session"
+import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import type { FileAttachment as BaseFileAttachment } from "@/types"
 import type { DesignTemplateReference } from "../../../../shared/design-template"
@@ -366,6 +367,7 @@ export interface TabState {
   canvas?: CanvasSessionMeta
   canvasRun?: CanvasRunProgress
   canvasPreferences?: string[]
+  canvasPlanningProfile?: CanvasPlanningProfile
   canvasViewport?: CanvasViewportState
   assetBackedPreview?: boolean
   singleVariant?: boolean

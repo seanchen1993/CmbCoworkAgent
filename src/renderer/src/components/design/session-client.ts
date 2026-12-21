@@ -18,6 +18,7 @@ import {
   type SessionMeta,
   type TabState
 } from "../../../../shared/managed-design-session"
+import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import type { DesignTweakCommand } from "../../../../shared/design-tweaks"
 import type { DesignEditCommand, DesignEditableDocument } from "../../../../shared/design-edit"
 import type { FileAttachment } from "./types"
@@ -441,6 +442,7 @@ export async function createPromptDesignSession(input: {
   prompt: string
   attachment?: FileAttachment
   outputMode?: "html" | "vector"
+  canvasPlanningProfile?: CanvasPlanningProfile
   requirementWorkspace?: DesignRequirementWorkspace
 }): Promise<DesignSessionSnapshot> {
   const id = `ds_${crypto.randomUUID().replaceAll("-", "")}`
@@ -449,6 +451,7 @@ export async function createPromptDesignSession(input: {
   state.inputValue = input.prompt
   state.attachedFiles = input.attachment ? [input.attachment] : null
   state.outputMode = input.outputMode ?? "html"
+  state.canvasPlanningProfile = input.canvasPlanningProfile
   return getDesignSessionClient().create({
     id,
     meta: {

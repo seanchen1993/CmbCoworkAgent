@@ -1,5 +1,6 @@
 import { type AgentOutputStyle } from "./agent-output-style"
 import type { CanvasContextDocument, CanvasImageInput, CanvasRunProgress, CanvasRunTarget, CanvasScenario } from "./design-canvas"
+import type { CanvasLayoutPlan, CanvasPlanningProfile, CanvasViewPlan } from "./design-canvas-plan"
 import type { DesignPageAssetRole } from "./design-assets"
 import type { DesignUiPatch } from "./design-ui-patch"
 import type {
@@ -44,6 +45,7 @@ export interface DesignBrief {
   canvasImages?: CanvasImageInput[]
   canvasRevision?: number
   canvasScenario?: CanvasScenario
+  canvasPlanningProfile?: CanvasPlanningProfile
   priorAnswers?: Array<{ question: QuestionDef; answer: AnswerValue }>
   status: "pending" | "confirmed" | "invalidated"
 }
@@ -81,6 +83,7 @@ export interface DesignRunRequest {
   kind: DesignRunKind
   prompt: string
   canvasScenario?: CanvasScenario
+  canvasPlanningProfile?: CanvasPlanningProfile
   canvasTarget?: CanvasRunTarget
   canvasImages?: CanvasImageInput[]
   canvasDocuments?: CanvasContextDocument[]
@@ -142,6 +145,8 @@ export interface DesignRunEvent {
   canvasSummary?: string
   canvasSections?: string[]
   canvasReferenceNotes?: string
+  canvasViewPlan?: CanvasViewPlan
+  canvasLayoutPlan?: CanvasLayoutPlan
   canvasOutcome?: CanvasRunProgress["outcome"]
   errorCode?: string
   preview?: DesignDraftPreview

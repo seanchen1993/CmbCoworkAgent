@@ -10,6 +10,7 @@ import type { CanvasPixsoImportCommit, CanvasPixsoImportRequest, CanvasPixsoImpo
 import type { DesignPageAssetMimeType, DesignPageAssetRole } from "./design-assets"
 import type { CanvasEditorThemeUpdate, CanvasThemeSnapshot, CanvasThemeUpdate } from "./design-canvas-theme"
 import type { CanvasDomImportSummary, CanvasDomPreviewKind } from "./design-canvas-dom-snapshot"
+import type { CanvasLayoutPlan, CanvasViewPlan } from "./design-canvas-plan"
 export const DESIGN_CANVAS_CAPTURE_SCHEME = "design-canvas-capture"
 export const DESIGN_CANVAS_SCHEME = "design-canvas"
 export const DESIGN_CANVAS_HOST = "editor"
@@ -519,6 +520,8 @@ export interface CanvasRunProgress {
   completedSections?: string[]
   referenceObserved?: boolean
   referenceNotes?: string
+  viewPlan?: CanvasViewPlan
+  layoutPlan?: CanvasLayoutPlan
   outcome?: "completed" | "inspection" | "partial"
 }
 

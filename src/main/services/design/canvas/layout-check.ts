@@ -1,9 +1,13 @@
 import type { CanvasBounds, CanvasLayoutDiagnostic, CanvasLayoutNode } from "../../../../shared/design-canvas"
+import type { CanvasLayoutPlan } from "../../../../shared/design-canvas-plan"
+import { CANVAS_ARTBOARD_TITLE_HEIGHT } from "./canvas-space"
 
 interface LayoutOptions {
+  pageId?: string
   nodeId?: string
   limit?: number
   tolerance?: number
+  plannedLayout?: CanvasLayoutPlan
 }
 
 const usable = (bounds: CanvasBounds) =>
@@ -25,6 +29,7 @@ function intersection(a: CanvasBounds, b: CanvasBounds): CanvasBounds {
 
 const CONSTRAINS_CHILDREN = new Set(["FRAME", "COMPONENT", "INSTANCE", "COMPONENT_SET"])
 const IGNORE_OVERLAP = new Set(["CANVAS", "SECTION", "GROUP", "LINE", "CONNECTOR", "BOOLEAN_OPERATION"])
+const ARTBOARD_TYPES = new Set(["FRAME", "COMPONENT", "COMPONENT_SET"])
 
 export function checkCanvasLayout(
   graphOrNodes: readonly CanvasLayoutNode[] | { nodes: readonly CanvasLayoutNode[] },
@@ -66,6 +71,52 @@ export function scanCanvasLayout(
       results.push({ nodeId: node.id, relatedNodeId, kind, severity, bounds, message })
   }
 
+  const pageIds = options.pageId
+    ? [options.pageId]
+    : nodes.filter((node) => node.type === "CANVAS").map((node) => node.id)
+  const plannedLayout = options.plannedLayout
+  if (plannedLayout && pageIds.includes(plannedLayout.pageId)) {
+    const frames = (children.get(plannedLayout.pageId) ?? []).filter((node) =>
+      node.type === "FRAME" && node.visible !== false && usable(node.bounds)
+    )
+    for (const shell of plannedLayout.shells) {
+      if (shell.parentId !== plannedLayout.pageId) continue
+      const node = frames.find((candidate) => candidate.name === shell.title &&
+        (!selected || selected.id === plannedLayout.pageId || selected.id === candidate.id))
+      if (!node) continue
+      const drift = Math.max(
+        Math.abs(node.bounds.x - shell.x),
+        Math.abs(node.bounds.y - shell.y),
+        Math.abs(node.bounds.width - shell.width),
+        Math.abs(node.bounds.height - shell.height)
+      )
+      if (drift > Math.max(2, tolerance))
+        report(node, "overflow", "warning", "画板位置或尺寸偏离已规划的布局", undefined, node.bounds)
+    }
+  }
+
+  for (const pageId of pageIds) {
+    const boards = (children.get(pageId) ?? []).filter((node) =>
+      node.visible !== false && ARTBOARD_TYPES.has(node.type) && usable(node.bounds) &&
+      node.bounds.width > 0 && node.bounds.height > 0
+    ).sort((left, right) => left.bounds.x - right.bounds.x)
+    let compared = 0
+    for (let left = 0; left < boards.length && compared < 20_000; left++) {
+      const a = boards[left]
+      for (let right = left + 1; right < boards.length && compared < 20_000; right++) {
+        const b = boards[right]
+        if (b.bounds.x >= a.bounds.x + a.bounds.width - tolerance) break
+        compared++
+        if (selected && selected.id !== pageId && selected.id !== a.id && selected.id !== b.id) continue
+        const overlap = intersection(a.bounds, b.bounds)
+        // Extending both rectangles upward by the title height adds that height to their vertical intersection.
+        if (overlap.height + CANVAS_ARTBOARD_TITLE_HEIGHT > 0)
+          report(b, "overlap", "warning", "顶层画板或画板标题安全区重叠", a.id)
+      }
+    }
+    scanTruncated ||= compared >= 20_000
+  }
+
   for (let i = 0; i < queue.length; i++) {
     const node = queue[i]
     if (seen.has(node.id) || node.visible === false || !usable(node.bounds)) continue
@@ -101,6 +152,8 @@ export function scanCanvasLayout(
         const b = boxes[right]
         if (b.bounds.x >= a.bounds.x + a.bounds.width - tolerance) break
         compared++
+        if (node.type === "CANVAS" && pageIds.includes(node.id) &&
+            ARTBOARD_TYPES.has(a.child.type) && ARTBOARD_TYPES.has(b.child.type)) continue
         const overlap = intersection(a.bounds, b.bounds)
         const smallerArea = Math.min(a.bounds.width * a.bounds.height, b.bounds.width * b.bounds.height)
         // Full containment is commonly a background rectangle under editable text.

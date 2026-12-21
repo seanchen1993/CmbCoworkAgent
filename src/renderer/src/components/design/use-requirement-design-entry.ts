@@ -30,6 +30,7 @@ type CreateRequirementSession = (
     initialInputValue?: string
     initialAttachedFiles?: FileAttachment[]
     outputMode?: "html" | "vector"
+    canvasPlanningProfile?: "default" | "requirement-prototype"
     requirementWorkspace?: DesignRequirementWorkspace
     activate?: boolean
   }
@@ -248,6 +249,7 @@ export function useRequirementDesignEntry({
                 initialInputValue: entry.prompt,
                 initialAttachedFiles: requirementAttachments,
                 outputMode: useCanvas ? "vector" : "html",
+                canvasPlanningProfile: useCanvas ? "requirement-prototype" : undefined,
                 requirementWorkspace,
                 activate: false
               }

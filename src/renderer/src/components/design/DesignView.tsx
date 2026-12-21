@@ -111,6 +111,7 @@ import {
   type DesignSessionSeed,
   type DesignSessionSnapshot
 } from "../../../../shared/managed-design-session"
+import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import type {
   DesignAssetPreviewTicket,
   DesignPackageStageResult
@@ -2347,6 +2348,7 @@ export function DesignView({
         initialInputValue?: string
         initialAttachedFiles?: FileAttachment[]
         outputMode?: DesignOutputMode
+        canvasPlanningProfile?: CanvasPlanningProfile
         workspaceParentPath?: string
         requirementWorkspace?: DesignRequirementWorkspace
         activate?: boolean
@@ -2365,6 +2367,7 @@ export function DesignView({
         selectedDesignSystemId: selectedForSession?.id ?? null,
         creationSelection: options?.creationSelection ?? null,
         outputMode: options?.creationSelection?.outputMode ?? options?.outputMode ?? "html",
+        canvasPlanningProfile: options?.canvasPlanningProfile,
         attachedFiles:
           options?.initialAttachedFiles ??
           (options?.creationSelection?.requirement.attachment
@@ -4612,6 +4615,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               : "canvas",
             prompt,
             modelId,
+            canvasPlanningProfile: draft.canvasPlanningProfile ?? (requirementEntry ? "requirement-prototype" : undefined),
             firstTurn
           },
           {
@@ -4815,6 +4819,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             prompt: userContent + contextSuffix,
             cleanUserMsg: userContent,
             modelId: selectedModelId,
+            canvasPlanningProfile: stateBeforeSend?.canvasPlanningProfile ?? (requirementEntry ? "requirement-prototype" : undefined),
             skill: skillReference,
             imageData: attachedImage?.base64,
             mimeType: attachedImage?.mimeType

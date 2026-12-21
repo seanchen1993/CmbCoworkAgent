@@ -1157,6 +1157,8 @@ export class DesignRunManager {
       next.state.canvasRun = { runId: run.id, startRevision: revision, latestRevision: revision, committedBatches: 0,
         documentIds: request.canvasDocuments?.map((doc) => doc.documentId) ?? continuation?.documentIds,
         sections: continuation?.sections, completedSections: continuation?.completedSections,
+        viewPlan: previous?.viewPlan ?? continuation?.viewPlan,
+        layoutPlan: previous?.layoutPlan ?? continuation?.layoutPlan,
         referenceObserved: request.resumeOnly ? previous?.referenceObserved : undefined,
         referenceNotes: request.resumeOnly ? previous?.referenceNotes : undefined }
       const prior = next.state.canvasPreferences ?? request.canvasPreferences ?? []
@@ -1318,13 +1320,19 @@ export class DesignRunManager {
 
   private receive(run: ActiveRun, event: DesignRunEvent): void {
     if (this.active.get(run.request.designSessionId) !== run) return
-    if (run.request.kind === "canvas" && (event.type === "canvas_plan" || event.type === "canvas_reference_observed")) {
+    if (run.request.kind === "canvas" && (event.type === "canvas_plan" || event.type === "canvas_view_plan" ||
+      event.type === "canvas_layout_plan" || event.type === "canvas_reference_observed")) {
       const next = this.get(run.request.designSessionId)
       if (next.state.canvasRun?.runId === run.id) {
         next.state.canvasRun = {
           ...next.state.canvasRun,
-          ...(event.type === "canvas_reference_observed" ? { referenceObserved: true } :
-            { sections: event.canvasSections, referenceNotes: event.canvasReferenceNotes ?? next.state.canvasRun.referenceNotes })
+          ...(event.type === "canvas_reference_observed" ? { referenceObserved: true } : {}),
+          ...(event.type === "canvas_plan" ?
+            { sections: event.canvasSections, referenceNotes: event.canvasReferenceNotes ?? next.state.canvasRun.referenceNotes } : {}),
+          ...(event.type === "canvas_view_plan" && event.canvasViewPlan ?
+            { viewPlan: event.canvasViewPlan, sections: event.canvasSections ?? event.canvasViewPlan.items.map((item) => item.id) } : {}),
+          ...(event.type === "canvas_layout_plan" && event.canvasLayoutPlan ?
+            { layoutPlan: event.canvasLayoutPlan } : {})
         }
         this.commit(next, [event])
       }

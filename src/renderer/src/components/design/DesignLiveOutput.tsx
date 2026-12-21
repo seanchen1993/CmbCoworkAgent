@@ -17,6 +17,8 @@ const labels: Record<LiveOutput["phase"], string> = {
 const canvasToolPreparationLabels: Record<string, string> = {
   canvas_batch_edit: "正在准备批量编辑",
   canvas_plan_sections: "正在规划区块",
+  canvas_plan_views: "正在规划视图",
+  canvas_plan_layout: "正在规划画板布局",
   canvas_apply_variables: "正在准备变量操作"
 }
 

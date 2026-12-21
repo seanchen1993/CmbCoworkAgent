@@ -1713,6 +1713,52 @@ describe("managed canvas runs", () => {
     await h.manager.waitForCanvas(h.id)
   })
 
+  it("persists native view and layout plans across a partial retry", async () => {
+    const h = canvasHarness()
+    const first = await h.start("view-plan")
+    first.emit({
+      type: "canvas_view_plan",
+      canvasViewPlan: {
+        version: 1,
+        profile: "requirement-prototype",
+        items: [{ id: "login", title: "登录页", kind: "screen", dedupeKey: "screen:login", width: 1440, height: 900, presentation: "artboard" }]
+      },
+      canvasSections: ["login"]
+    })
+    first.emit({
+      type: "canvas_layout_plan",
+      canvasLayoutPlan: {
+        version: 1,
+        pageId: "page",
+        baseRevision: 0,
+        bounds: { x: 0, y: 0, width: 1440, height: 900 },
+        shells: [{
+          viewId: "login",
+          parentId: "page",
+          title: "登录页",
+          x: 0,
+          y: 0,
+          width: 1440,
+          height: 900,
+          contentBounds: { x: 0, y: 0, width: 1440, height: 900 }
+        }]
+      }
+    })
+    first.emit({ type: "done", canvasOutcome: "partial" })
+    expect(h.manager.get(h.id).state.canvasRun).toMatchObject({
+      viewPlan: { items: [{ id: "login" }] },
+      layoutPlan: { pageId: "page" },
+      sections: ["login"]
+    })
+    h.finishes.get("view-plan")?.()
+    await h.manager.waitForCanvas(h.id)
+    const retry = h.manager.retry(h.id, "view-plan-retry")
+    expect(retry.state.canvasRun).toMatchObject({
+      viewPlan: { items: [{ id: "login" }] },
+      layoutPlan: { pageId: "page" }
+    })
+  })
+
   it("upgrades a legacy document-only request on retry and keeps its normalized copy on subsequent runs", async () => {
     const h = canvasHarness()
     const { emit } = await h.start("legacy-source", {

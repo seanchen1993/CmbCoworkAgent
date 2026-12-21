@@ -134,6 +134,93 @@ describe("in-process canvas agent", () => {
 })
 
 describe("bounded Canvas tools", () => {
+  it("plans native views with real page ids and gates fresh multi-view batches", async () => {
+    const abort = new AbortController()
+    const lease = new AbortController()
+    const access = {
+      signal: lease.signal,
+      inspect: vi.fn<CanvasAgentAccess["inspect"]>(async (query) => ({
+        kind: query.kind,
+        pageId: "real-page",
+        revision: 9,
+        nodeCount: 1,
+        artboardCount: 0,
+        occupiedBounds: []
+      })),
+      applyBatch: vi.fn<CanvasAgentAccess["applyBatch"]>(async () => ({ status: "committed", revision: 10, bindings: {} })),
+      capture: vi.fn<CanvasAgentAccess["capture"]>(async () => ({ bytes: png, revision: 9 }))
+    }
+    let viewPlan: unknown
+    let layoutPlan: unknown
+    const tools = createCanvasAgentTools({
+      access,
+      runId: "run",
+      signal: abort.signal,
+      planningProfile: "requirement-prototype",
+      requiresInitialViewPlan: true,
+      onViewPlan: (plan) => { viewPlan = plan; return true },
+      onLayoutPlan: (plan) => { layoutPlan = plan; return true }
+    })
+    const invoke = (name: string, args: object) => tools.find((tool) => tool.name === name)!
+      .invoke({ type: "tool_call", name, id: name, args })
+    await expect(invoke("canvas_batch_edit", {
+      commandId: "blocked", baseRevision: 9,
+      operations: [
+        { type: "create_frame", parentId: "real-page", properties: { name: "A", x: 0, y: 0, width: 1440, height: 900 } },
+        { type: "create_frame", parentId: "real-page", properties: { name: "B", x: 1536, y: 0, width: 1440, height: 900 } }
+      ]
+    })).rejects.toMatchObject({ code: "tool_arguments" })
+    await invoke("canvas_plan_views", { items: [
+      { id: "screen", title: "01 | 登录页 / 默认", kind: "screen", dedupeKey: "screen:login", width: 1440, height: 900 },
+      { id: "matrix", title: "01 | 登录页 / 状态与交互说明", kind: "state_matrix", baseScreenId: "screen", dedupeKey: "matrix:login", width: 760, height: 360 },
+      { id: "dialog", title: "01 | 登录页 / 弹窗：重置密码（触发：忘记密码）", kind: "dialog", baseScreenId: "screen", triggerLabel: "忘记密码", dedupeKey: "dialog:reset", width: 560, height: 420 }
+    ] })
+    const layout = JSON.parse((await invoke("canvas_plan_layout", {})).content)
+    expect(viewPlan).toMatchObject({ items: expect.any(Array) })
+    expect(layoutPlan).toMatchObject({ pageId: "real-page", baseRevision: 9 })
+    expect(layout.shells[0].parentId).toBe("real-page")
+    expect(layout.shells.find((shell: { viewId: string }) => shell.viewId === "dialog").overlay.anchorLabel)
+      .toBe("忘记密码")
+
+    await invoke("canvas_plan_views", { items: [
+      { id: "menu", title: "语言菜单", kind: "menu", baseScreenId: "screen", triggerLabel: "选择语言" }
+    ] })
+    const commit = {
+      commandId: "screen", baseRevision: 9, sectionId: "screen",
+      operations: [{ type: "create_frame", parentId: "real-page", properties: { name: layout.shells[0].title } }]
+    }
+    await expect(invoke("canvas_batch_edit", commit)).rejects.toThrow("视图 menu 尚未完成当前页面布局")
+    expect(access.applyBatch).not.toHaveBeenCalled()
+
+    // A live board further down the overlay lane takes precedence over its planned position.
+    const main = layout.shells[0]
+    const dialog = layout.shells.find((spec: { viewId: string }) => spec.viewId === "dialog")
+    const occupied = { x: dialog.x, y: dialog.y + dialog.height + 152, width: 560, height: 300 }
+    access.inspect.mockImplementation(async (query) => ({
+      kind: query.kind, pageId: "real-page", revision: 9, occupiedBounds: [main, occupied]
+    }))
+    const updated = JSON.parse((await invoke("canvas_plan_layout", {})).content)
+    expect(updated.shells[0]).toEqual(main)
+    expect(updated.shells.find((spec: { viewId: string }) => spec.viewId === "menu")).toMatchObject({
+      parentId: "real-page", x: dialog.x, y: occupied.y + occupied.height + 152
+    })
+    await invoke("canvas_batch_edit", commit)
+    expect(access.applyBatch).toHaveBeenCalledTimes(1)
+
+    access.inspect.mockImplementation(async (query) => ({
+      kind: query.kind, pageId: "other-page", revision: 10, occupiedBounds: [main]
+    }))
+    await invoke("canvas_get_state", {})
+    await expect(invoke("canvas_batch_edit", {
+      ...commit, baseRevision: 10, operations: [{ type: "create_frame", parentId: "other-page" }]
+    })).rejects.toThrow("请先在当前页面调用")
+    const newPage = JSON.parse((await invoke("canvas_plan_layout", {})).content)
+    expect(newPage).toMatchObject({ status: "ok", pageId: "other-page", baseRevision: 10 })
+    expect(newPage.shells).toHaveLength(4)
+    expect(newPage.shells.every((spec: { parentId: string }) => spec.parentId === "other-page")).toBe(true)
+    expect(newPage.shells[0].x).toBeGreaterThan(main.x)
+  })
+
   it("validates flat wire operations strictly and permits 80 operations in a registered section", async () => {
     const { access, abort } = fixture()
     const tools = createCanvasAgentTools({ access, runId: "run", signal: abort.signal,

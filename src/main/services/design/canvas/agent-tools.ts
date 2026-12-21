@@ -12,7 +12,14 @@ import { scanCanvasLayout } from "./layout-check"
 import { canvasTextPrefix, type createCanvasDocumentStore } from "./context-documents"
 import { REFERENCE_TOOL, SCREENSHOT_TOOL, canvasCropSchema, type createCanvasVisionContext } from "./vision"
 import { DesignContextError } from "../context-meter"
-import { locateCanvasSpace } from "./canvas-space"
+import { locateCanvasLayout, locateCanvasSpace } from "./canvas-space"
+import {
+  normalizeCanvasViewPlan,
+  type CanvasLayoutPlan,
+  type CanvasPlanningProfile,
+  type CanvasViewPlan,
+  type CanvasViewPlanDraftItem
+} from "../../../../shared/design-canvas-plan"
 export { createCanvasVisionContext } from "./vision"
 export { locateCanvasSpace } from "./canvas-space"
 
@@ -111,6 +118,9 @@ export function canvasToolProgressArgs(name: string, args: Record<string, unknow
     return { operationCount: args.operations.length }
   if (name === "canvas_plan_sections" && Array.isArray(args.sections))
     return { sectionCount: args.sections.length }
+  if (name === "canvas_plan_views" && Array.isArray(args.items))
+    return { viewCount: args.items.length }
+  if (name === "canvas_plan_layout") return { layout: true }
   return undefined
 }
 
@@ -153,10 +163,22 @@ export function createCanvasAgentTools(context: {
   resolveImage?: (assetId: string) => Promise<Uint8Array>
   documents?: ReturnType<typeof createCanvasDocumentStore>
   onPlan?: (sections: string[], referenceNotes?: string) => boolean
+  planningProfile?: CanvasPlanningProfile
+  requiresInitialViewPlan?: boolean
+  hasActiveSelection?: boolean
+  pageId?: string
+  initialViewPlan?: CanvasViewPlan
+  initialLayoutPlan?: CanvasLayoutPlan
+  completedSections?: () => ReadonlySet<string>
+  onViewPlan?: (plan: CanvasViewPlan) => boolean
+  onLayoutPlan?: (plan: CanvasLayoutPlan) => boolean
   allowSection?: (sectionId: string) => boolean
   onLayout?: (diagnostics: CanvasLayoutDiagnostic[], revision: number, complete: boolean) => Promise<void> | void
 }): DynamicStructuredTool[] {
   const { access } = context
+  let viewPlan = context.initialViewPlan
+  let layoutPlan = context.initialLayoutPlan
+  let currentPageId = context.pageId
   const signal = (command?: AbortSignal) => AbortSignal.any(
     command ? [access.signal, context.signal, command] : [access.signal, context.signal]
   )
@@ -171,6 +193,21 @@ export function createCanvasAgentTools(context: {
       throw invalid("画布操作批次超出大小限制")
     if (args.sectionId && context.allowSection && !context.allowSection(args.sectionId))
       throw invalid("请先登记区块或使用已登记的区块 ID")
+    const topLevelFrameCount = args.operations.filter((operation) =>
+      operation.type === "create_frame" && Boolean(currentPageId) && operation.parentId === currentPageId
+    ).length
+    const requiresPlan = Boolean(
+      context.requiresInitialViewPlan ||
+      (context.planningProfile === "requirement-prototype" && !context.hasActiveSelection && topLevelFrameCount >= 2)
+    )
+    if (requiresPlan) {
+      if (!viewPlan || !layoutPlan || layoutPlan.pageId !== currentPageId)
+        throw invalid("请先在当前页面调用 canvas_plan_views 和 canvas_plan_layout，再创建多视图画板")
+      const shellIds = new Set(layoutPlan.shells
+        .filter((shell) => shell.parentId === currentPageId).map((shell) => shell.viewId))
+      const missing = viewPlan.items.find((item) => !shellIds.has(item.id))
+      if (missing) throw invalid(`视图 ${missing.id} 尚未完成当前页面布局，请重新调用 canvas_plan_layout`)
+    }
     let assetBytes = 0
     const operations: CanvasOperation[] = []
     for (const [index, operation] of args.operations.entries()) {
@@ -210,15 +247,21 @@ export function createCanvasAgentTools(context: {
         const value = await access.inspect({ kind: "state" }, signal(config?.signal))
         if ("status" in value) return value
         const { pageId, revision, nodeCount, artboardCount, artboards, pages, variables, selection } = value
+        currentPageId = pageId
         const base = { status: "ok", pageId, revision, nodeCount, artboardCount }
         if (list) {
           const items = { pages, artboards, variables: variables?.variables, collections: variables?.collections }[list] ?? []
           const count = list === "collections" ? 1 : 8
           return { ...base, items: items.slice(offset, offset + count), nextOffset: offset + count < items.length ? offset + count : null }
         }
-        return { ...base, artboards: artboards?.slice(0, 6).map((board) => ({ ...board, name: canvasTextPrefix(board.name, 72) })),
+        return { ...base, artboards: artboards?.slice(0, 12).map((board) => ({ ...board, name: canvasTextPrefix(board.name, 72) })),
           selection: selection?.slice(0, 12), pages: pages?.length, variables: variables?.variables.length,
-          collections: variables?.collections.length }
+          collections: variables?.collections.length,
+          plannedViews: viewPlan ? {
+            planned: viewPlan.items.length,
+            completed: viewPlan.items.filter((item) => context.completedSections?.().has(item.id)).length,
+            pending: viewPlan.items.filter((item) => !context.completedSections?.().has(item.id)).map((item) => item.id).slice(0, 24)
+          } : undefined }
       }
     }),
     new DynamicStructuredTool({
@@ -271,9 +314,12 @@ export function createCanvasAgentTools(context: {
         if ("status" in value) return value
         if (nodeId && !value.layout?.some((node) => node.id === nodeId))
           return { status: "not_found", revision: value.revision }
-        const { diagnostics, counts, scanTruncated } = scanCanvasLayout(value.layout ?? [], { nodeId, limit: 6 })
+        const { diagnostics, counts, scanTruncated } = scanCanvasLayout(value.layout ?? [], {
+          pageId: value.pageId, nodeId, limit: 6, plannedLayout: layoutPlan
+        })
         const truncated = Boolean(value.truncated || scanTruncated)
-        await context.onLayout?.(diagnostics, value.revision, !truncated && counts.error === 0)
+        if (!nodeId || nodeId === value.pageId)
+          await context.onLayout?.(diagnostics, value.revision, !truncated && counts.error === 0)
         return { status: "ok", revision: value.revision, counts, truncated,
           diagnosticsTruncated: counts.error + counts.warning > diagnostics.length,
           diagnostics: diagnostics.map(({ nodeId, relatedNodeId, kind, severity, bounds }) => ({
@@ -287,6 +333,57 @@ export function createCanvasAgentTools(context: {
     schema: z.object({ documentId: identifier, section: z.number().int().positive().optional(),
       cursor: z.number().int().nonnegative().optional() }),
     func: async ({ documentId, section, cursor }) => context.documents!.read(documentId, section, cursor)
+  }))
+  if (context.onViewPlan) tools.push(new DynamicStructuredTool({
+    name: "canvas_plan_views",
+    description: "Plan screens, overlays and compact state matrices.",
+    schema: z.object({
+      items: z.array(z.object({
+        id: sectionId,
+        title: z.string().min(1).max(256),
+        kind: z.enum(["screen", "dialog", "drawer", "popover", "menu", "state_matrix", "module"]),
+        baseScreenId: sectionId.optional(),
+        triggerLabel: z.string().max(128).optional(),
+        dedupeKey: z.string().max(256).optional(),
+        width: z.number().positive().max(16_384).optional(),
+        height: z.number().positive().max(16_384).optional(),
+        presentation: z.enum(["artboard", "nested"]).optional()
+      }).strict()).min(1).max(24)
+    }).strict(),
+    func: async ({ items }: { items: CanvasViewPlanDraftItem[] }) => {
+      let plan: CanvasViewPlan
+      try {
+        plan = normalizeCanvasViewPlan({
+          profile: context.planningProfile ?? "default",
+          items,
+          existing: viewPlan
+        })
+      } catch (error) {
+        throw new DesignContextError("tool_arguments", error instanceof Error ? error.message : String(error))
+      }
+      if (!context.onViewPlan!(plan)) return { status: "plan_already_set", items: plan.items.length }
+      viewPlan = plan
+      return { status: "ok", profile: plan.profile, items: plan.items.length, views: plan.items }
+    }
+  }))
+  if (context.onLayoutPlan) tools.push(new DynamicStructuredTool({
+    name: "canvas_plan_layout",
+    description: "Return planned frame specs for canvas_batch_edit.",
+    schema: z.object({}).strict(),
+    func: async (_args, _manager, config) => {
+      if (!viewPlan) throw new DesignContextError("tool_arguments", "请先调用 canvas_plan_views")
+      const value = await access.inspect({ kind: "state" }, signal(config?.signal))
+      if ("status" in value) return value
+      currentPageId = value.pageId
+      const existingShells = layoutPlan?.pageId === value.pageId ? layoutPlan.shells : []
+      const plan = locateCanvasLayout(
+        value.occupiedBounds ?? [], viewPlan.items, value.pageId, value.revision, existingShells
+      )
+      if (!plan) return { status: "no_space", pageId: value.pageId, baseRevision: value.revision }
+      if (!context.onLayoutPlan!(plan)) return { status: "layout_already_set", ...plan }
+      layoutPlan = plan
+      return { status: "ok", ...plan }
+    }
   }))
   if (context.onPlan) tools.push(new DynamicStructuredTool({
     name: "canvas_plan_sections", description: "Register section IDs before multi-section edits.",

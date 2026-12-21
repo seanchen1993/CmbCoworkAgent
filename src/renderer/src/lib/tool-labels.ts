@@ -50,6 +50,8 @@ const TOOL_LABELS: Record<string, string> = {
   edit_file: "编辑文件",
   canvas_batch_edit: "批量编辑画布",
   canvas_plan_sections: "规划区块",
+  canvas_plan_views: "规划视图",
+  canvas_plan_layout: "规划画板布局",
   canvas_check_layout: "检查画布布局",
   canvas_get_state: "读取画布状态",
   canvas_get_selection: "读取选中图层",

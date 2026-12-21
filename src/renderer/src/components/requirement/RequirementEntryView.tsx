@@ -642,6 +642,7 @@ export function RequirementEntryView({
         title: prepared.title,
         prompt,
         outputMode: useCanvas ? "vector" : "html",
+        canvasPlanningProfile: useCanvas ? "requirement-prototype" : undefined,
         requirementWorkspace,
         ...(attachment ? { attachment } : {})
       })
