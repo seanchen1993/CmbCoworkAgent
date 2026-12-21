@@ -63,7 +63,7 @@ import type { ThreadGitContext } from "@/lib/thread-context"
 import type { GitCommitHistoryRecord } from "../../../../shared/git-commit-history"
 import type { TaskCardItem } from "../../../../shared/task-card-types"
 import { useWorkspaceTaskCard } from "@/components/git/use-workspace-task-card"
-import { useAppStore } from "@/lib/store"
+import { selectThreadSummary, useAppStore } from "@/lib/store"
 import { GIT_BRANCH_REFRESH_EVENT, type GitBranchSwitched } from "../../../../shared/git-branches"
 import { WORKSPACE_WATCH_DEBOUNCE_MS } from "../../../../shared/workspace-files-changed"
 import { isSameGitWorkspacePath } from "../../../../shared/workspace-path"
@@ -358,9 +358,12 @@ export function GitPanelView(props: GitPanelViewProps): React.JSX.Element {
 
 function TaskGitPanel(props: GitPanelViewProps & { threadId: string }): React.JSX.Element {
   const { threadId } = props
+  const isBotWork = useAppStore(state => Boolean(selectThreadSummary(state, threadId)?.metadata?.botWorkId))
   const [catalog, setCatalog] = useState<GitPanelRepository[]>([])
   const [catalogError, setCatalogError] = useState("")
-  const [selectedPath, setSelectedPath] = useState<string | null>(null)
+  const [catalogReady, setCatalogReady] = useState(false)
+  const writableCatalog = useMemo(() => catalog.filter(repo => repo.source !== "bot-work"), [catalog])
+  const [selectedPath, setSelectedPath] = useState<string | null>()
   const [allRepositoriesOpen, setAllRepositoriesOpen] = useState(false)
   const [bindingRevision, setBindingRevision] = useState(0)
   const [multiCommit, setMultiCommit] = useState<MultiRepositoryCommitDraft | null>(null)
@@ -373,16 +376,25 @@ function TaskGitPanel(props: GitPanelViewProps & { threadId: string }): React.JS
       if (request.current !== id) return
       setCatalog(repositories)
       setCatalogError("")
-      setSelectedPath((path) => repositories.some((repository) => repository.path === path) ? path : null)
+      setSelectedPath(path => {
+        if (path && repositories.some(repo => repo.path === path)) return path
+        if (path === null && repositories.some(repo => repo.source === "workspace")) return null
+        return repositories.find(repo => repo.source === "bot-work")?.path
+      })
     }).catch((cause: unknown) => {
       if (request.current !== id) return
       setCatalog((repositories) => repositories.filter((repository) => repository.source === "workspace"))
       setCatalogError(cause instanceof Error ? cause.message : "无法读取授权仓库")
+    }).finally(() => {
+      if (request.current === id) setCatalogReady(true)
     })
   }, [threadId])
 
   useEffect(() => {
     reloadCatalog()
+    const stopWatching = window.api.workspace.onBotWorkGitChanged?.((id, changed) => {
+      if (id === threadId && changed) reloadCatalog()
+    })
     const unsubscribe = window.api.taskCommitBinding?.onChanged?.((changedThread) => {
       if (changedThread !== threadId) return
       setCatalog((repositories) => repositories.filter((repository) => repository.source === "workspace"))
@@ -393,6 +405,7 @@ function TaskGitPanel(props: GitPanelViewProps & { threadId: string }): React.JS
     return () => {
       request.current++
       unsubscribe?.()
+      stopWatching?.()
       window.removeEventListener(GIT_BRANCH_REFRESH_EVENT, reloadCatalog)
       void window.api.workspace.cancelGitPanelReads("panel").catch(() => {})
     }
@@ -404,7 +417,24 @@ function TaskGitPanel(props: GitPanelViewProps & { threadId: string }): React.JS
     setAllRepositoriesOpen(false)
     setSelectedPath(repository?.path ?? null)
   }
-  const authorized = selected?.source === "authorized" ? selected : undefined
+  const scoped = selected && selected.source !== "workspace" ? selected : undefined
+  if (isBotWork && !catalog.length) {
+    return (
+      <div className={panelFrame}>
+        <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3 py-2 text-xs">
+          <span className="flex items-center gap-1.5 font-medium"><GitBranch className="size-3.5" />任务仓库</span>
+          <GitRefreshButton loading={!catalogReady} disabled={!catalogReady} onClick={reloadCatalog} />
+        </div>
+        {catalogError ? (
+          <p className="p-3 text-xs text-destructive" role="alert">{catalogError}</p>
+        ) : (
+          <p className="p-3 text-xs leading-5 text-muted-foreground" role="status">
+            {catalogReady ? "任务修改 Git 仓库中的文件后，变更会自动显示在这里。" : "正在读取任务仓库…"}
+          </p>
+        )}
+      </div>
+    )
+  }
   return (
     <div className="flex h-full min-h-0 flex-col">
       {catalogError && (
@@ -415,7 +445,7 @@ function TaskGitPanel(props: GitPanelViewProps & { threadId: string }): React.JS
       )}
       {allRepositoriesOpen ? (
         <GitMultiRepositoryCommitDialog
-          threadId={threadId} workspacePath={props.workspacePath} catalog={catalog}
+          threadId={threadId} workspacePath={props.workspacePath} catalog={writableCatalog}
           bindingRevision={bindingRevision}
           initialDraft={{ cardNumber: "", commitType: "", commitMessage: "", history: [] }}
           onCommitted={reloadCatalog} onRefreshCatalog={reloadCatalog}
@@ -424,19 +454,20 @@ function TaskGitPanel(props: GitPanelViewProps & { threadId: string }): React.JS
           onClose={() => setAllRepositoriesOpen(false)}
         />
       ) : <GitPanelWorkspaceView
-        key={authorized ? JSON.stringify([authorized.path, authorized.branch, bindingRevision]) : "workspace"}
+        key={scoped ? JSON.stringify([scoped.source, scoped.path, scoped.branch, bindingRevision]) : "workspace"}
         {...props}
-        workspacePath={authorized?.path ?? props.workspacePath}
-        authorizedRepository={authorized}
+        workspacePath={scoped?.path ?? props.workspacePath}
+        initialGitContext={scoped ? undefined : props.initialGitContext}
+        scopedRepository={scoped}
         catalog={catalog}
         onOpenMultiCommit={setMultiCommit}
         onSelectAll={() => setAllRepositoriesOpen(true)}
         onReloadCatalog={reloadCatalog}
         onSelectRepository={select}
-        initialRepositoryPath={authorized ? undefined : selected?.path}
+        initialRepositoryPath={scoped ? undefined : selected?.path}
       />}
       {multiCommit && <GitMultiRepositoryCommitDialog
-        threadId={threadId} workspacePath={props.workspacePath} catalog={catalog}
+        threadId={threadId} workspacePath={props.workspacePath} catalog={writableCatalog}
         bindingRevision={bindingRevision} initialDraft={multiCommit}
         onClose={() => setMultiCommit(null)} onCommitted={reloadCatalog}
       />}
@@ -450,7 +481,7 @@ function GitPanelWorkspaceView({
   pushDialogContainer,
   workspacePath,
   initialGitContext,
-  authorizedRepository,
+  scopedRepository,
   onOpenFileFolder,
   catalog = [],
   onReloadCatalog,
@@ -466,22 +497,28 @@ function GitPanelWorkspaceView({
   onSelectAll?: () => void
   onSelectRepository?: (repository: GitPanelRepository | null) => void
   initialRepositoryPath?: string
-  authorizedRepository?: GitPanelRepository
+  scopedRepository?: GitPanelRepository
 }): React.JSX.Element {
-  const authorizedPath = authorizedRepository?.path
+  const previewOnly = scopedRepository?.source === "bot-work"
+  const writableCount = catalog.filter(repo => repo.source !== "bot-work").length
+  const scopedPath = scopedRepository?.path
   const readTarget = useCallback((repo?: GitRepositoryInfo | null) => {
     if (knowledgeBaseId !== undefined) return { knowledgeBaseId }
-    if (authorizedPath) return { worktreePath: authorizedPath, panelRepository: true as const }
+    if (scopedPath) return {
+      worktreePath: scopedPath, panelRepository: true as const,
+      ...(previewOnly ? { botWorkRepository: true } : {})
+    }
     return repo ? { worktreePath: repo.path } : undefined
-  }, [authorizedPath, knowledgeBaseId])
+  }, [scopedPath, knowledgeBaseId, previewOnly])
   const writeTarget = useCallback((repo?: GitRepositoryInfo | null, state?: GitPanelSnapshot | null): GitPanelOperationOptions | undefined => {
+    if (previewOnly) throw new Error("自动发现的任务仓库仅支持查看变更")
     const target = readTarget(repo)
-    if (!authorizedPath) return target
+    if (!scopedPath) return target
     if (!state?.panelBindingVersion || !state.panelRevision) {
       throw new Error("请刷新 Git 面板，重新确认目标仓库后再操作")
     }
     return { ...target, panelBindingVersion: state.panelBindingVersion, panelRevision: state.panelRevision }
-  }, [authorizedPath, readTarget])
+  }, [scopedPath, readTarget, previewOnly])
   const commitSnapshot = useRef<GitPanelSnapshot>({})
   const rejectSnapshot = useRef<GitPanelSnapshot>({})
   const rejectRepositoryPath = useRef<string | null>(null)
@@ -511,7 +548,7 @@ function GitPanelWorkspaceView({
   const [rejectDialogLoading, setRejectDialogLoading] = useState(false)
   const [rejectDialogSelectionSeed, setRejectDialogSelectionSeed] = useState(0)
   const { handleCardNumberChange: persistWorkspaceCardChange, persistNow: persistWorkspaceCard } =
-    useWorkspaceTaskCard(authorizedPath ? null : workspacePath)
+    useWorkspaceTaskCard(scopedPath ? null : workspacePath)
   const [commitCardNumber, setCommitCardNumber] = useState("")
   const [commitType, setCommitType] = useState<CommitType | "">("")
   const [commitMessage, setCommitMessage] = useState("")
@@ -667,8 +704,8 @@ function GitPanelWorkspaceView({
               const nextMeta = await window.api.workspace.getGitPanelMeta(
                 threadId, {
                   ...readTarget(),
-                  refreshHead: Boolean(authorizedPath || scope.diffPendingRoots.size),
-                  includePushability: authorizedPath ? false : undefined
+                  refreshHead: Boolean(scopedPath || scope.diffPendingRoots.size),
+                  includePushability: scopedPath ? false : undefined
                 }
               )
               if (requestId !== metaRequestIdRef.current) return
@@ -726,7 +763,7 @@ function GitPanelWorkspaceView({
 
       await Promise.allSettled(tasks)
     },
-    [threadId, showToast, readTarget, authorizedPath, knowledgeBaseId]
+    [threadId, showToast, readTarget, scopedPath, knowledgeBaseId]
   )
 
   useEffect(() => {
@@ -787,7 +824,7 @@ function GitPanelWorkspaceView({
     return repositories.find((repo) => repo.path === commitRepositoryPath) ?? null
   }, [commitRepositoryPath, hasMultipleRepositories, repositories])
   const checkoutRefreshPending = hasCheckoutRefresh(checkoutRefreshRoots, activeRepository)
-  const activeRepositoryLabel = authorizedPath ?? activeRepository?.displayPath ?? "全部仓库"
+  const activeRepositoryLabel = scopedPath ?? activeRepository?.displayPath ?? "全部仓库"
   const visibleDiffFiles = useMemo(() => {
     const files = diffState?.files ?? []
     if (!activeRepository) return files
@@ -955,7 +992,7 @@ function GitPanelWorkspaceView({
     const requestId = ++pushMetaRequestIdRef.current
     setPushMetaLoading(true)
     setPushMetaState(null)
-    const targetOptions = authorizedPath
+    const targetOptions = scopedPath
       ? { ...readTarget(), includePushability: true, includeSummary: false, refreshHead: true }
       : readTarget(activeRepository)
 
@@ -987,7 +1024,7 @@ function GitPanelWorkspaceView({
     return () => {
       pushMetaRequestIdRef.current += 1
     }
-  }, [activeRepository, authorizedPath, readTarget, showToast, submitAction, threadId])
+  }, [activeRepository, scopedPath, readTarget, showToast, submitAction, threadId])
 
   useEffect(() => {
     if (!diffState?.success) return
@@ -1065,12 +1102,12 @@ function GitPanelWorkspaceView({
     commitMetaRequestIdRef.current += 1
     resetCommitForm()
     commitSnapshot.current = panelWriteSnapshot(diffState)
-    if (authorizedPath && metaState?.panelCardNumber) setCommitCardNumber(metaState.panelCardNumber)
+    if (scopedPath && metaState?.panelCardNumber) setCommitCardNumber(metaState.panelCardNumber)
     setCommitRepositoryPath(inferredRepository?.path ?? null)
     setCommitMetaState(null)
     setCommitMetaLoading(Boolean(inferredRepository))
     setSubmitAction("commit")
-  }, [authorizedPath, diffState, getSelectedOperationPaths, metaState?.panelCardNumber, resetCommitForm, resolveActionRepository])
+  }, [scopedPath, diffState, getSelectedOperationPaths, metaState?.panelCardNumber, resetCommitForm, resolveActionRepository])
 
   const selectCommitRepository = useCallback((repositoryPath: string): void => {
     commitMetaRequestIdRef.current += 1
@@ -1289,6 +1326,9 @@ function GitPanelWorkspaceView({
 
   useEffect(() => {
     if (!threadId || knowledgeBaseId) return
+    const unsubscribe = previewOnly ? window.api.workspace.onBotWorkGitChanged?.((id) => {
+      if (id === threadId) schedulePanelRefresh(false, PANEL_REFRESH_DEBOUNCE_MS)
+    }) : undefined
     const cleanup = window.api.workspace.onFilesChanged((data) => {
       if (!data.threadIds.includes(threadId)) return
       const changedWorkspacePath = data.literalWorkspacePath ?? data.workspacePath
@@ -1300,15 +1340,16 @@ function GitPanelWorkspaceView({
       if (rejectInFlightRef.current || Date.now() < suppressFileChangeRefreshUntilRef.current) {
         return
       }
-      if (authorizedPath && data.changeType === "meta") onReloadCatalog?.()
+      if (scopedPath && data.changeType === "meta") onReloadCatalog?.()
       schedulePanelRefresh(data.changeType === "meta", PANEL_REFRESH_DEBOUNCE_MS)
     })
     return () => {
       if (fileRefreshTimerRef.current) clearTimeout(fileRefreshTimerRef.current)
       fileRefreshTimerRef.current = null
+      unsubscribe?.()
       cleanup()
     }
-  }, [authorizedPath, knowledgeBaseId, onReloadCatalog, threadId, workspacePath, schedulePanelRefresh])
+  }, [scopedPath, previewOnly, knowledgeBaseId, onReloadCatalog, threadId, workspacePath, schedulePanelRefresh])
 
   const captureOperation = useCallback((repository?: GitRepositoryInfo | null) => {
     const scope = operationScope.current
@@ -1723,11 +1764,11 @@ function GitPanelWorkspaceView({
   )
   // Keep the submit entry visible for git repos so users can push right after commit,
   // even if pushability detection lags or temporarily reports false.
-  const canShowSubmit = hasGitRepo
+  const canShowSubmit = hasGitRepo && !previewOnly
   const workspaceName = workspacePath
     ? workspacePath.split(/[\\/]/).filter(Boolean).pop() || workspacePath
     : "未关联路径"
-  const branchName = metaState?.worktreeBranch || authorizedRepository?.branch || "-"
+  const branchName = metaState?.worktreeBranch || scopedRepository?.branch || "-"
   const totalChangedFiles = diffState?.changedFilesTotal ?? metaState?.changedFilesTotal ?? 0
   const omittedFileCount = diffState?.omittedFileCount ?? 0
   const skippedDirs = diffState?.skippedDirs ?? []
@@ -1827,7 +1868,7 @@ function GitPanelWorkspaceView({
     const treeIndent = treeRow ? 8 + treeRow.depth * 18 : 8
     const ignoreKey = `${repo?.path ?? WORKSPACE_REPOSITORY_KEY}:file:${repo ? stripRepositoryPrefix(file.path, repo) : file.path}`
     const isIgnoring = ignoringPath === ignoreKey
-    const showGitignoreAction = !knowledgeBaseId && canShowGitignoreAction(fullDisplayPath, file.status)
+    const showGitignoreAction = !previewOnly && !knowledgeBaseId && canShowGitignoreAction(fullDisplayPath, file.status)
 
     return (
       <div
@@ -1838,7 +1879,7 @@ function GitPanelWorkspaceView({
         )}
         style={{ paddingLeft: treeIndent }}
       >
-        <input
+        {!previewOnly && <input
           type="checkbox"
           checked={isSelected}
           aria-label={`选择文件 ${fullDisplayPath}`}
@@ -1848,7 +1889,7 @@ function GitPanelWorkspaceView({
           }}
           onClick={(e) => e.stopPropagation()}
           className="size-3.5 shrink-0 accent-blue-600"
-        />
+        />}
         <GitPanelFileButton
           file={file}
           repository={repo}
@@ -1910,7 +1951,7 @@ function GitPanelWorkspaceView({
     const showPathChange = change.pathChange && previousDisplayPath
     const ignoreKey = `${repo?.path ?? WORKSPACE_REPOSITORY_KEY}:file:${repo ? stripRepositoryPrefix(file.path, repo) : file.path}`
     const isIgnoring = ignoringPath === ignoreKey
-    const showGitignoreAction = !knowledgeBaseId && canShowGitignoreAction(fullDisplayPath, file.status)
+    const showGitignoreAction = !previewOnly && !knowledgeBaseId && canShowGitignoreAction(fullDisplayPath, file.status)
 
     return (
       <div className="flex h-full min-h-0 flex-col">
@@ -1928,14 +1969,14 @@ function GitPanelWorkspaceView({
                   showToast(message, "error")
                 }}
               />
-              {file.status !== "deleted" && (
+              {!previewOnly && file.status !== "deleted" && (
                 <IconPopoverButton
                   icon={<FolderOpen className="size-3" />}
                   popoverContent="打开文件夹"
                   aria-label="打开文件夹"
                   align="end"
                   stopPropagation
-                  onClick={() => onOpenFileFolder?.(file.path, authorizedPath)}
+                  onClick={() => onOpenFileFolder?.(file.path, scopedPath)}
                 />
               )}
               {showGitignoreAction && (
@@ -1962,7 +2003,7 @@ function GitPanelWorkspaceView({
                   }}
                 />
               )}
-              {!knowledgeBaseId && (
+              {!previewOnly && !knowledgeBaseId && (
                 <Popover
                   open={pendingRevertFile?.path === file.path}
                   onOpenChange={(open) => {
@@ -2164,7 +2205,7 @@ function GitPanelWorkspaceView({
     const treeIndent = 8 + row.depth * 18
     const ignoreKey = `${repo?.path ?? WORKSPACE_REPOSITORY_KEY}:directory:${row.fullPath}`
     const isIgnoring = ignoringPath === ignoreKey
-    const showGitignoreAction = !knowledgeBaseId && row.files.some((file) =>
+    const showGitignoreAction = !previewOnly && !knowledgeBaseId && row.files.some((file) =>
       canShowGitignoreAction(file.path, file.status)
     )
 
@@ -2178,12 +2219,12 @@ function GitPanelWorkspaceView({
           style={{ paddingLeft: treeIndent }}
         >
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <TreeSelectionCheckbox
+            {!previewOnly && <TreeSelectionCheckbox
               checked={allDirectoryFilesSelected}
               indeterminate={someDirectoryFilesSelected}
               ariaLabel={`选择目录 ${row.fullPath}`}
               onChange={() => setFilePathsSelected(filePaths, !allDirectoryFilesSelected)}
-            />
+            />}
             <button
               type="button"
               className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-1 text-left font-medium transition-colors hover:bg-background/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
@@ -2242,11 +2283,11 @@ function GitPanelWorkspaceView({
     isSameGitWorkspacePath(repository.path, activeRepositoryPath)) ??
     (workspaceRepositories.length === 1 ? workspaceRepositories[0] : null)
   const repositoryPicker = !knowledgeBaseId && pickerRepositories.length > 0 && (
-    <GitPanelRepositoryPicker repositories={pickerRepositories} selected={authorizedRepository ?? pickedWorkspace}
+    <GitPanelRepositoryPicker repositories={pickerRepositories} selected={scopedRepository ?? pickedWorkspace}
       onSelectAll={catalog.length ? onSelectAll : undefined}
-      onOpen={() => onReloadCatalog?.()} onSelect={(repository) => {
+      onOpen={() => { if (!previewOnly) onReloadCatalog?.() }} onSelect={(repository) => {
         onSelectRepository?.(repository)
-        if (repository?.source !== "authorized") {
+        if (!repository || repository.source === "workspace") {
           selectActiveRepository(repository?.path ?? ALL_REPOSITORIES_VALUE)
         }
       }} />
@@ -2255,9 +2296,25 @@ function GitPanelWorkspaceView({
   return (
     <div className={panelFrame}>
       <div className="sticky top-0 z-10 shrink-0 border-b border-border/70 bg-background-elevated/90 backdrop-blur">
-        {!hasGitRepo && repositoryPicker && <div className="px-2.5 pt-2">{repositoryPicker}</div>}
+        {!previewOnly && !hasGitRepo && repositoryPicker && <div className="px-2.5 pt-2">{repositoryPicker}</div>}
         <div className="bg-background-elevated px-2.5 py-2">
-          {isInitialMetaLoading ? (
+          {previewOnly ? (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                {repositoryPicker}
+                <GitRefreshButton loading={loading} disabled={loading} onClick={() => {
+                  onReloadCatalog?.()
+                  void refresh({ meta: true, diff: true })
+                }} />
+              </div>
+              <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                <GitBranch className="size-3.5 shrink-0" />
+                <span className="truncate" title={branchName}>{branchName}</span>
+                <span className="shrink-0">{isInitialDiffLoading ? "…" : totalChangedFiles} 个变更</span>
+                <span className="ml-auto shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px]" title="任务在工作区外修改了这个仓库。这里仅展示仓库当前的变更。">只读</span>
+              </div>
+            </div>
+          ) : isInitialMetaLoading ? (
             <>
               <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
                 <Loader2 className="size-3.5 animate-spin text-blue-600 dark:text-blue-400" />
@@ -2275,7 +2332,7 @@ function GitPanelWorkspaceView({
             <>
               <div className="text-[11px] text-muted-foreground truncate flex items-center gap-1 flex-wrap">
                 <span className="font-semibold text-foreground" title={workspacePath ?? undefined}>{workspaceName}</span>
-                {authorizedPath && <span>本任务授权</span>}
+                {scopedPath && <span>本任务授权</span>}
                 <span>•</span>
                 {isInitialDiffLoading ? (
                   <>
@@ -2346,7 +2403,7 @@ function GitPanelWorkspaceView({
                       <div className="flex items-center gap-1">
                         <GitCommitButton
                           onClick={openCommitDialog}
-                          disabled={running !== null || (catalog.length < 2 && (!isDiffReady || !hasPending || (!hasMultipleRepositories && activeRepositoryCheckoutPending)))}
+                          disabled={running !== null || (writableCount < 2 && (!isDiffReady || !hasPending || (!hasMultipleRepositories && activeRepositoryCheckoutPending)))}
                           loading={isInitialDiffLoading}
                           label={isInitialDiffLoading ? "准备中" : "Commit 提交"}
                         />
@@ -2367,7 +2424,7 @@ function GitPanelWorkspaceView({
                       </div>
                     )}
 
-                    {hasPending && isDiffReady && (
+                    {!previewOnly && hasPending && isDiffReady && (
                       <button
                         id={"git-reject-all-button"}
                         onClick={() => {
@@ -2387,7 +2444,7 @@ function GitPanelWorkspaceView({
                       onReloadCatalog?.()
                       void refresh({ meta: true, diff: true })
                     }} />
-                    {!knowledgeBaseId && (
+                    {!previewOnly && !knowledgeBaseId && (
                       <button
                         id="git-pull-button"
                         onClick={() => {
@@ -2435,7 +2492,7 @@ function GitPanelWorkspaceView({
                 </span>
               </div>
             )}
-            {isDiffReady && hasGitRepo && visibleDiffFiles.length > 0 && (
+            {!previewOnly && isDiffReady && hasGitRepo && visibleDiffFiles.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs text-muted-foreground">
                   已选择{" "}
@@ -2482,7 +2539,7 @@ function GitPanelWorkspaceView({
                 </div>
               </div>
             )}
-            {(metaState || diffState) && !hasGitRepo && (
+            {!previewOnly && (metaState || diffState) && !hasGitRepo && (
               <div className="rounded-md border border-border/70 bg-muted/30 p-3 text-xs text-muted-foreground">
                 当前任务未关联 Git 仓库。请先在工作区选择器绑定 Git 仓库路径。
               </div>
@@ -2497,7 +2554,7 @@ function GitPanelWorkspaceView({
                 {skippedDirs.length > 0 && (
                   <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs leading-5 text-amber-700 dark:text-amber-300">
                     <div className="font-medium">
-                      {knowledgeBaseId ? "已跳过未跟踪的大目录" : "已跳过未加入 .gitignore 的大目录；建议加入 .gitignore 文件长期隐藏"}
+                      {knowledgeBaseId || previewOnly ? "已跳过未跟踪的大目录" : "已跳过未加入 .gitignore 的大目录；建议加入 .gitignore 文件长期隐藏"}
                     </div>
                     <div className="mt-1 space-y-1">
                       {skippedDirItems.map((item) => {
@@ -2510,7 +2567,7 @@ function GitPanelWorkspaceView({
                             <span className="min-w-0 truncate font-mono" title={item.dir}>
                               {item.displayPath}
                             </span>
-                            {!knowledgeBaseId && (
+                            {!previewOnly && !knowledgeBaseId && (
                               <IconPopoverButton
                                 icon={
                                   isIgnoring ? (
@@ -2765,8 +2822,8 @@ function GitPanelWorkspaceView({
         commitHistory={commitHistory}
         preferredTaskText={branchName}
         repositories={repositories}
-        currentRepositoryLabel={authorizedPath ?? pickedWorkspace?.path ?? workspacePath ?? undefined}
-        onSelectAllRepositories={catalog.length > 1 ? () => {
+        currentRepositoryLabel={scopedPath ?? pickedWorkspace?.path ?? workspacePath ?? undefined}
+        onSelectAllRepositories={writableCount > 1 ? () => {
           setSubmitAction(null)
           onOpenMultiCommit?.({ cardNumber: commitCardNumber, commitType, commitMessage, history: commitHistory })
         } : undefined}
@@ -2819,7 +2876,7 @@ function GitPanelWorkspaceView({
         container={pushDialogContainer}
         open={!checkoutRefreshPending && submitAction === "push"}
         running={running === "push"}
-        submitDisabled={activeRepositoryCheckoutPending || Boolean(authorizedPath && !pushMetaState?.panelRevision)}
+        submitDisabled={activeRepositoryCheckoutPending || Boolean(scopedPath && !pushMetaState?.panelRevision)}
         loading={pushMetaLoading}
         branch={
           pushMetaState?.worktreeBranch ||
@@ -2828,7 +2885,7 @@ function GitPanelWorkspaceView({
           "-"
         }
         pendingCommits={
-          pushMetaLoading ? undefined : (pushMetaState?.pendingCommits ?? (authorizedPath ? undefined : metaState?.pendingCommits))
+          pushMetaLoading ? undefined : (pushMetaState?.pendingCommits ?? (scopedPath ? undefined : metaState?.pendingCommits))
         }
         onOpenChange={(open) => {
           if (!open) {

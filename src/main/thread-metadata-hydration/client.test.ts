@@ -277,6 +277,7 @@ describe("ThreadMetadataHydrationClient", () => {
       .run(
         JSON.stringify({
           workspacePath: "C:/git-heavy",
+          botWorkId: "work-fixture",
           isWorktree: true,
           worktreeBranch: "codex/perf",
           worktreeBaseCommit: "abc123",
@@ -306,6 +307,7 @@ describe("ThreadMetadataHydrationClient", () => {
     expect(ticks).toBeGreaterThan(1)
     expect(projection.trackedFilesTruncated).toBe(true)
     expect(projection.metadata.workspacePath).toBe("C:/git-heavy")
+    expect(projection.metadata.botWorkId).toBe("work-fixture")
     expect(projection.metadata.gitContext).toMatchObject({ isGitRepo: true })
     expect(projection.metadata.llmModifiedFiles).toHaveLength(512)
     expect(projection.metadata).not.toHaveProperty("llmFileHistory")

@@ -13,6 +13,12 @@ import {
 } from "./dashboard-bot-metrics"
 import { BOT_CHANNELS, BOT_EVENTS, BOT_RUN_KINDS } from "../../shared/bots/telemetry"
 
+function withoutField<T extends object>(source: T, key: keyof T): Partial<T> {
+  const copy: Partial<T> = { ...source }
+  delete copy[key]
+  return copy
+}
+
 function response() {
   const filters = (keys: string[]) => ({
     buckets: Object.fromEntries(keys.map((k) => [k, { doc_count: 0 }]))
@@ -107,7 +113,7 @@ describe("Bot overview ES aggregation", () => {
       /"terms":\{"field"|"script"|"top_hits"|"_source"|"_raw"|"date_histogram"/
     )
     expect(query.query.bool.filter).toContainEqual({
-      terms: { eventName: Object.values(BOT_EVENTS) }
+      terms: { eventName: Object.values(BOT_EVENTS).filter(name => name !== BOT_EVENTS.bindingChanged) }
     })
   })
 
@@ -129,7 +135,7 @@ describe("Bot overview ES aggregation", () => {
     const raw = response()
     raw.aggregations.attachments_sent.doc_count = 0
     expect(parseBotMetrics(raw).attachmentsSent).toBe(0)
-    const { attachments_sent: _, ...olderAggregations } = raw.aggregations
+    const olderAggregations = withoutField(raw.aggregations, "attachments_sent")
     expect(() => parseBotMetrics({ ...raw, aggregations: olderAggregations })).toThrow("不完整")
   })
 
@@ -271,14 +277,14 @@ describe("Bot active user page", () => {
     expect(() => parseBotActiveUsers(page([bucket("01", {}, 4, undefined, 1, 5)]))).toThrow(
       "对话处理轮次无效"
     )
-    const { chat_runs: _chatRuns, ...missingChatRuns } = bucket("01")
+    const missingChatRuns = withoutField(bucket("01"), "chat_runs")
     expect(() =>
       parseBotActiveUsers({ aggregations: { users: { buckets: [missingChatRuns] } } })
     ).toThrow("对话处理轮次无效")
     expect(() => parseBotActiveUsers(page([bucket("01", {}, 4, undefined, -1)]))).toThrow(
       "Bot 数无效"
     )
-    const { bots: _, ...incomplete } = bucket("01")
+    const incomplete = withoutField(bucket("01"), "bots")
     expect(() =>
       parseBotActiveUsers({ aggregations: { users: { buckets: [incomplete] } } })
     ).toThrow("Bot 数无效")

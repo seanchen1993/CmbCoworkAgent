@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { HarnessProjectListItem } from "../../shared/harness-board-types"
+import type { ProjectBotBinding } from "../bots/telemetry-store"
 
 const service = vi.hoisted(() => ({
   listHarnessProjects: vi.fn(),
@@ -33,10 +34,96 @@ beforeEach(() => {
   vi.spyOn(console, "warn").mockImplementation(() => {})
 })
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
   vi.restoreAllMocks()
   vi.clearAllMocks()
+})
+
+describe("project Bot snapshot reporting", () => {
+  const first = "2026-11-10T01:23:45.000Z"
+  const managed = { botManaged: true, botId: "bot-a", botFirstBoundAt: first }
+  const released = { botManaged: false, botId: null, botFirstBoundAt: first }
+  const never = { botManaged: false, botId: null, botFirstBoundAt: null }
+  const body = (index: number) => JSON.parse(fetchMock.mock.calls[index][1].body)
+
+  async function start(bindings: Record<string, ProjectBotBinding>) {
+    vi.resetModules()
+    vi.useFakeTimers()
+    const reporter = await import("./harness-status-reporter")
+    const read = vi.fn((ids: readonly string[]) => new Map(ids.map(id => [id, bindings[id]])))
+    reporter.startHarnessStatusReporter(read)
+    service.listHarnessProjects.mockResolvedValue(
+      Object.keys(bindings).map(projectId => ({ ...project(false), projectId }))
+    )
+    return { read, report: reporter.reportProjectSnapshotNow }
+  }
+
+  it("enriches existing projects with one read per poll, including previously unbound projects", async () => {
+    const { read } = await start({ p1: managed, p2: released, p3: never })
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(read.mock.calls).toEqual([[["p1", "p2", "p3"]]])
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    for (const [i, binding] of [managed, released, never].entries()) {
+      expect(body(i).document.properties).toMatchObject(binding)
+      expect(body(i).document.eventName).toBe("harness.project.snapshot")
+    }
+  })
+
+  it("keeps the latest binding when an immediate report overlaps a delayed poll", async () => {
+    const bindings: Record<string, ProjectBotBinding> = { p1: managed, p2: managed }
+    const { report } = await start(bindings)
+    let release!: (response: Response) => void
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { release = resolve }))
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    bindings.p1 = released
+    bindings.p2 = released
+    const pending = report("p1")
+    await report("p2")
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    release(new Response("{}"))
+    await pending
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    expect(body(0).document.properties).toMatchObject(managed)
+    for (const i of [1, 2, 3]) expect(body(i).document.properties).toMatchObject(released)
+  })
+
+  it("updates only the Bot fields on an empty probe and avoids redundant ES writes", async () => {
+    vi.stubEnv("VITE_API_TRACE_BASE_URL", "")
+    const { report } = await start({ p1: released })
+    const existing = (binding: ProjectBotBinding) => new Response(JSON.stringify({
+      _source: { properties: { featureCount: 8, isTestProject: false, ...binding } }
+    }))
+    fetchMock.mockResolvedValueOnce(existing(managed))
+    await report("p1")
+    expect(fetchMock.mock.calls[0][0]).toContain("properties.botFirstBoundAt")
+    expect(body(1)).toEqual({ doc: { properties: released } })
+    fetchMock.mockResolvedValueOnce(existing(released))
+    await report("p1")
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it("uses the same fields when the relay falls back to direct ES", async () => {
+    const { report } = await start({ p1: managed })
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }))
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }))
+    await report("p1")
+    expect(body(0).document.properties).toMatchObject(managed)
+    expect(body(2).script.params.snapshot.properties).toMatchObject(managed)
+  })
+
+  it("does not report storage failure as an unlink or retry every project", async () => {
+    const { read } = await start({ p1: managed, p2: released })
+    read.mockImplementation(() => { throw new Error("storage unavailable") })
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(body(0).document.properties).not.toHaveProperty("botManaged")
+    expect(body(1).document.properties).not.toHaveProperty("botFirstBoundAt")
+  })
 })
 
 describe("test-project snapshot reporting", () => {

@@ -374,7 +374,7 @@ import { closeSkillPluginCatalogWorker } from "./skill-plugin-catalog/client"
 import { registerMcpHandlers } from "./ipc/mcp"
 import { registerScheduledTaskHandlers } from "./ipc/scheduled-tasks"
 import { registerBotHandlers } from "./ipc/bots"
-import { hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
+import { currentLocalBotHost, hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
 import { registerHeartbeatHandlers } from "./ipc/heartbeat"
 import { registerMemoryHandlers } from "./ipc/memory"
 import { closeMemoryCatalogWorker } from "./memory-catalog/client"
@@ -1209,7 +1209,9 @@ if (browserNativeMessagingHostLaunch) {
     // index. Prefers the backend event service (VITE_API_TRACE_BASE_URL) and
     // falls back to writing ES directly (VITE_ES_NODES); no-ops when neither is
     // configured.
-    if (harnessConfigAvailable) startHarnessStatusReporter()
+    if (harnessConfigAvailable) {
+      startHarnessStatusReporter(ids => currentLocalBotHost()?.telemetry.projectBindings(ids))
+    }
 
     // Initialize database
     await initializeDatabase()

@@ -1,7 +1,7 @@
 import { normalizeConversationSubject, type ConversationSubject } from "../../shared/conversation-subject"
 import { randomUUID } from "node:crypto"
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { realpath } from "node:fs/promises"
+import { access, realpath, stat } from "node:fs/promises"
 import path from "node:path"
 import {
   isOrdinaryTaskCommitThread,
@@ -31,11 +31,26 @@ interface Guards {
   feature?: MappingGuard
 }
 
-function directoryIdentity(root: string): string {
-  const canonical = realpathSync.native(root)
-  const info = statSync(canonical, { bigint: true })
+function encodeDirectoryIdentity(canonical: string, info: import("node:fs").BigIntStats): string {
   if (!info.isDirectory()) throw new Error("仓库目录已更换")
   return JSON.stringify([canonical, String(info.dev), String(info.ino), String(info.birthtimeNs)])
+}
+
+function directoryIdentity(root: string): string {
+  const canonical = realpathSync.native(root)
+  return encodeDirectoryIdentity(canonical, statSync(canonical, { bigint: true }))
+}
+
+/** Cheap asynchronous catalog filter only. Reads still check the complete checkout identity. */
+export async function matchesCheckoutDirectory(root: string, identity: string): Promise<boolean> {
+  try {
+    const [canonical, info] = await Promise.all([
+      realpath(root), stat(root, { bigint: true }), access(path.join(root, ".git"))
+    ])
+    return encodeDirectoryIdentity(canonical, info) === JSON.parse(identity)[0]
+  } catch {
+    return false
+  }
 }
 
 function gitPathFile(file: string): string {

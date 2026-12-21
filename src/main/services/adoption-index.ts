@@ -384,6 +384,8 @@ export interface GenIndexRow {
   workflow_agent_index: number | null
   workflow_phase: string | null
   workflow_agent_label: string | null
+  /** Attribution at generation time. Older rows and ordinary threads have none. */
+  bot_trace_json?: string | null
   /**
    * Added-line share of this generation, `generated / (generated + deleted)`.
    * Persisted raw (not just the derived label) so the bucketing threshold can
@@ -744,6 +746,7 @@ function openAdoptionDatabase(
         workflow_agent_index INTEGER,
         workflow_phase TEXT,
         workflow_agent_label TEXT,
+        bot_trace_json TEXT,
         new_ratio REAL,
         change_kind TEXT
       )
@@ -836,6 +839,7 @@ function openAdoptionDatabase(
       "workflow_agent_index INTEGER",
       "workflow_phase TEXT",
       "workflow_agent_label TEXT",
+      "bot_trace_json TEXT",
       "new_ratio REAL",
       "change_kind TEXT"
     ]) {
@@ -1124,9 +1128,9 @@ export function insertGenEvent(row: GenIndexRow): boolean {
         parent_trace_id, parent_thread_id, parent_span_id, link_type, subagent_kind, subagent_run_id,
         subagent_thread_id, handoff_action, handoff_source_agent, handoff_target_agent,
         coordinator_worker_id, coordinator_worker_turn, coordinator_worker_role, coordinator_worker_workload,
-        workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label,
+        workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label, bot_trace_json,
         new_ratio, change_kind)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         row.event_id,
         row.file_path,
@@ -1176,6 +1180,7 @@ export function insertGenEvent(row: GenIndexRow): boolean {
         row.workflow_agent_index,
         row.workflow_phase,
         row.workflow_agent_label,
+        row.bot_trace_json ?? null,
         row.new_ratio ?? null,
         row.change_kind ?? null
       ]
@@ -1230,7 +1235,7 @@ export function findPendingGensForFile(
             parent_trace_id, parent_thread_id, parent_span_id, link_type, subagent_kind, subagent_run_id,
             subagent_thread_id, handoff_action, handoff_source_agent, handoff_target_agent,
             coordinator_worker_id, coordinator_worker_turn, coordinator_worker_role, coordinator_worker_workload,
-            workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label,
+            workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label, bot_trace_json,
             new_ratio, change_kind,
             tool
        FROM gen_events
@@ -1268,7 +1273,7 @@ export function getGenRowByEventId(eventId: string, withSource = true): GenIndex
             parent_trace_id, parent_thread_id, parent_span_id, link_type, subagent_kind, subagent_run_id,
             subagent_thread_id, handoff_action, handoff_source_agent, handoff_target_agent,
             coordinator_worker_id, coordinator_worker_turn, coordinator_worker_role, coordinator_worker_workload,
-            workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label,
+            workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label, bot_trace_json,
             new_ratio, change_kind,
             tool
        FROM gen_events

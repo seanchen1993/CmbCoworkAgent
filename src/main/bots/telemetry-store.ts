@@ -8,6 +8,12 @@ export type BotTelemetryContext = Omit<
   "eventId" | "eventName" | "eventCategory" | "eventTime" | "properties"
 >
 
+export interface ProjectBotBinding {
+  botManaged: boolean
+  botId: string | null
+  botFirstBoundAt: string | null
+}
+
 /** Same channel used by event snapshots and by children without their own inbound delivery. */
 export function botChannelSql(row: "NEW" | "bot_tasks"): string {
   const source = `json_extract(${row}.mock_source_json,'$.transport')`
@@ -147,6 +153,46 @@ export class BotTelemetryStore {
     )
   }
 
+  /** Installed after the space tables have been created. Any entity using this
+   * relation shares the same contract, including future product and design bindings. */
+  observeEntityBindings(): void {
+    // The first assignment becomes observable when the entity joins its space.
+    // A space can serve multiple entities, so a replacement emits one row per entity.
+    // Generate identity once inside the transaction. Retries reuse the outbox ID,
+    // even when the same entity was bound more than once in one millisecond.
+    const event = BOT_EVENTS.bindingChanged
+    const record = (rows: string) => `
+      INSERT INTO bot_telemetry_outbox(id,event_name,event_time,context_json,properties_json)
+      SELECT '${event}:' || lower(hex(randomblob(16))), '${event}', changed_at, bot_telemetry_context(),
+        json_object('botMetricsVersion',${BOT_METRICS_VERSION},
+          'botEntityType',entity_type,'botEntityId',entity_id,
+          'botBindingAction',CASE WHEN previous_id IS NULL THEN 'bind'
+                                  WHEN current_id IS NULL THEN 'unbind' ELSE 'rebind' END,
+          'previousBotId',previous_id,'botId',current_id)
+      FROM (${rows});`
+    this.db.run(`
+      CREATE TEMP TRIGGER IF NOT EXISTS bot_metrics_v1_binding_insert
+      AFTER INSERT ON bot_space_entities BEGIN
+        ${record(`SELECT NEW.entity_type AS entity_type, NEW.entity_id AS entity_id,
+             NEW.created_at AS changed_at, NULL AS previous_id, default_bot_id AS current_id
+           FROM bot_spaces WHERE id=NEW.space_id AND default_bot_id IS NOT NULL`)}
+      END;
+      CREATE TEMP TRIGGER IF NOT EXISTS bot_metrics_v1_binding_change
+      AFTER UPDATE OF default_bot_id ON bot_spaces WHEN NEW.default_bot_id IS NOT OLD.default_bot_id BEGIN
+        ${record(`SELECT entity_type, entity_id, NEW.updated_at AS changed_at,
+             OLD.default_bot_id AS previous_id, NEW.default_bot_id AS current_id
+           FROM bot_space_entities WHERE space_id=NEW.id`)}
+      END;
+      CREATE TEMP TRIGGER IF NOT EXISTS bot_metrics_v1_binding_detach
+      AFTER DELETE ON bot_space_entities BEGIN
+        ${record(`SELECT OLD.entity_type AS entity_type, OLD.entity_id AS entity_id,
+             CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) AS changed_at,
+             default_bot_id AS previous_id, NULL AS current_id
+           FROM bot_spaces WHERE id=OLD.space_id AND default_bot_id IS NOT NULL`)}
+      END;
+    `)
+  }
+
   private trigger(
     name: string,
     action: string,
@@ -161,6 +207,35 @@ export class BotTelemetryStore {
       .run(`CREATE TEMP TRIGGER IF NOT EXISTS bot_metrics_v1_${name} AFTER ${action} ON ${table} WHEN ${when}
       BEGIN INSERT OR IGNORE INTO bot_telemetry_outbox(id,event_name,event_time,context_json,properties_json)
       VALUES('${event}:'||${id},'${event}',${time},bot_telemetry_context(),json_object('botMetricsVersion',${BOT_METRICS_VERSION},${properties})); END;`)
+  }
+
+  /** A project space is created on first binding and retained on unlink. Do not
+   * filter out unbound spaces or use updated_at, which also changes on first chat. */
+  projectBindings(projectIds: readonly string[]): Map<string, ProjectBotBinding> {
+    const bindings = new Map<string, ProjectBotBinding>()
+    if (!projectIds.length) return bindings
+    const query = this.db.prepare(
+      `SELECT p.value AS project_id, s.default_bot_id, s.created_at
+       FROM json_each(?) p
+       LEFT JOIN bot_space_entities e ON e.entity_type='harness_project' AND e.entity_id=p.value
+       LEFT JOIN bot_spaces s ON s.id=e.space_id`,
+      [JSON.stringify(projectIds)]
+    )
+    try {
+      while (query.step()) {
+        const row = query.getAsObject()
+        const botId = typeof row.default_bot_id === "string" ? row.default_bot_id : null
+        const createdAt = Number(row.created_at)
+        bindings.set(String(row.project_id), {
+          botManaged: botId !== null,
+          botId,
+          botFirstBoundAt: createdAt > 0 ? new Date(createdAt).toJSON() : null
+        })
+      }
+      return bindings
+    } finally {
+      query.free()
+    }
   }
 
   due(now: number, limit = 20): { id: string; event: CoworkEvent; attempts: number }[] {
