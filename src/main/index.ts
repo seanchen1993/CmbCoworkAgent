@@ -80,6 +80,10 @@ import { setAppAttentionHandler } from "./app-attention-events"
 import { APP_ATTENTION_CHANNEL, isRendererAppAttentionPayload } from "../shared/app-attention"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL } from "../shared/startup-view"
 import {
+  NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL,
+  NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL
+} from "../shared/new-thread-model-priority"
+import {
   MODEL_RETRY_SETTINGS_GET_CHANNEL,
   MODEL_RETRY_SETTINGS_SET_CHANNEL
 } from "../shared/model-retry-settings"
@@ -491,6 +495,7 @@ import { startBuiltinModelAvailabilityRefresh, stopBuiltinModelAvailabilityRefre
 import { markFullBackupCleanupReady, runStartupSelfCheck } from "./updater/rollback"
 import {
   getGitChangeNoticeEnabled,
+  getNewThreadModelPriority,
   getOpenworkDir,
   getStartupView,
   getStoredAgentGraphRecursionLimit,
@@ -503,6 +508,7 @@ import {
   getWindowCloseBehavior,
   isKeepAwakeEnabled,
   setGitChangeNoticeEnabled,
+  setNewThreadModelPriority,
   setStartupView,
   setStoredAgentGraphRecursionLimit,
   setStoredAgentToolStrategy,
@@ -1384,6 +1390,20 @@ if (browserNativeMessagingHostLaunch) {
         throw new Error("Startup settings are only available to the main window")
       }
       return setStartupView(view)
+    })
+
+    ipcMain.handle(NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL, (event) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("New thread settings are only available to the main window")
+      }
+      return getNewThreadModelPriority()
+    })
+
+    ipcMain.handle(NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL, (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("New thread settings are only available to the main window")
+      }
+      return setNewThreadModelPriority(value)
     })
 
     ipcMain.handle(GIT_CHANGE_NOTICE_GET_CHANNEL, (event) => {

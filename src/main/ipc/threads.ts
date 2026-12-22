@@ -120,6 +120,7 @@ import {
   deleteThreadCheckpoint,
   deleteThreadWorkerCheckpoints,
   deleteThreadWorkflowCheckpoints,
+  getNewThreadModelPriority,
   getThreadCheckpointPath,
   peekThreadCheckpointPath,
   getDbPath,
@@ -3618,11 +3619,12 @@ export function registerThreadHandlers(
     const beforeCreate = guard === undefined ? undefined :
       () => verifyWorkspaceSource(_event, metadata?.workspacePath, guard)
     beforeCreate?.()
-    if (initialProject == null) return createThreadService(metadata, { preferMaodou: true, beforeCreate })
+    const modelPriority = getNewThreadModelPriority()
+    if (initialProject == null) return createThreadService(metadata, { modelPriority, beforeCreate })
     const project = projectInput(initialProject)
     const path = metadata?.workspacePath
     if (!project || typeof path !== "string" || !path.trim()) throw new Error("新增工作区需要项目编码和目录")
-    const thread = await createThreadService(metadata, { newWorkspaceProject: project, preferMaodou: true, beforeCreate })
+    const thread = await createThreadService(metadata, { newWorkspaceProject: project, modelPriority, beforeCreate })
     publishChatProject({ kind: "workspace", path, project })
     notifyChatProjectEdit()
     return thread

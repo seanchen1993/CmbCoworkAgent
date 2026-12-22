@@ -118,6 +118,11 @@ import {
   type WindowCloseBehavior
 } from "../shared/close-to-tray"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL, type StartupView } from "../shared/startup-view"
+import {
+  NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL,
+  NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL,
+  type NewThreadModelPriority
+} from "../shared/new-thread-model-priority"
 import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
 import {
   MODEL_RETRY_SETTINGS_GET_CHANNEL,
@@ -473,6 +478,10 @@ const electronAPI = {
     ipcRenderer.invoke(STARTUP_VIEW_GET_CHANNEL) as Promise<StartupView>,
   setStartupView: (view: StartupView): Promise<StartupView> =>
     ipcRenderer.invoke(STARTUP_VIEW_SET_CHANNEL, view) as Promise<StartupView>,
+  getNewThreadModelPriority: (): Promise<NewThreadModelPriority> =>
+    ipcRenderer.invoke(NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL),
+  setNewThreadModelPriority: (value: NewThreadModelPriority): Promise<NewThreadModelPriority> =>
+    ipcRenderer.invoke(NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL, value),
   getGitChangeNoticeEnabled: (): Promise<boolean> =>
     ipcRenderer.invoke(GIT_CHANGE_NOTICE_GET_CHANNEL) as Promise<boolean>,
   setGitChangeNoticeEnabled: (enabled: boolean): Promise<boolean> =>
