@@ -13,7 +13,6 @@ import {
   initializeDraftSelection,
   mapDraftRange,
   needsTypedSelectionReview,
-  sentPreviewHint,
   suggestedTailIndex,
   toggleDraftFigure
 } from "./draft-selection"
@@ -27,9 +26,9 @@ const file: FileAttachment = {
 }
 
 describe("local attachment controls", () => {
-  function panel(truncated: boolean, count: number, picked: number[], imageOnly = false) {
+  function panel(truncated: boolean, count: number, picked: number[], imageOnly = false, manual = false) {
     const selection: AttachmentSelection = { entry: "bot-private",
-      text: picked.length ? "none" : "auto", figures: picked }
+      text: picked.length ? "none" : manual ? "head" : "auto", figures: picked }
     return renderToStaticMarkup(createElement(DocumentSelection, {
       file: { ...file, truncated, selection, embeddedImageCount: count,
         textSource: { firstAuthorOffset: imageOnly ? null : 0 } },
@@ -41,18 +40,22 @@ describe("local attachment controls", () => {
   it("offers direct delivery only when the full draft text is verifiable", () => {
     for (const count of [0, 2]) {
       const html = panel(true, count, [])
-      expect(html).toContain("不能直接发送全文")
-      expect(html).toContain("查找选段")
-      expect(html).not.toMatch(/直接发送全部正文|原图文直发/)
+      expect(html).not.toMatch(/额度|附件详情|输入框上方|模型|自动 ·/)
+      expect(html).toContain('aria-expanded="false"')
+      expect(html).toContain("调整发送范围")
+      expect(html).not.toMatch(/查找选段|直接发送全部正文|发送正文和图片/)
+      const expanded = panel(true, count, [], false, true)
+      expect(expanded).toContain("查找选段")
+      expect(expanded).not.toMatch(/直接发送全部正文|发送正文和图片/)
     }
-    expect(panel(false, 0, [])).toContain("直接发送全部正文")
-    expect(panel(false, 2, [])).toContain("原图文直发")
+    expect(panel(false, 0, [], false, true)).toContain("直接发送全部正文")
+    expect(panel(false, 2, [], false, true)).toContain("发送正文和图片")
   })
 
   it("shows what explicit reset would send without silently dropping the final selection", () => {
     const text = panel(false, 2, [1])
     expect(text).toMatch(/disabled=""[^>]*>已选图 1/)
-    expect(text).toContain("恢复自动会按可用额度发送正文")
+    expect(text).toContain("恢复自动后，模型可能读取整份文档。")
     expect(panel(false, 2, [1], true)).toContain("恢复自动会重新选择全部 2 张图")
     expect(panel(false, 2, [1, 2])).toContain("取消选择图 1")
   })
@@ -73,7 +76,7 @@ describe("local attachment controls", () => {
     const scope = { kind: "bot" as const, botId: "a", fairText: true as const, entry }
     const selected = initializeDraftSelection({ ...file, selectionEntry: entry }, scope)
     expect(selected.selection).toEqual({ entry, text: "auto", figures: [] })
-    expect(draftSelectionLabel(selected)).toBe("默认不发 18 张内嵌图")
+    expect(draftSelectionLabel(selected)).toBeUndefined()
     const next = { ...selected, selection: toggleDraftFigure(selected.selection!, 12) }
     expect(next.selection).toEqual({ entry, text: "none", figures: [12] })
     expect(botDraftContentSchema.parse({ text: "", attachments: [next] }).attachments).toEqual([next])
@@ -133,15 +136,7 @@ describe("local attachment controls", () => {
     }))
     expect(panel).toContain("已选图 2")
     expect(panel).toContain("恢复自动会重新选择全部 2 张图")
-    expect(panel).not.toMatch(/不能直接发送全文|原图文直发/)
-  })
-
-  it("requires user reselection when a sent attachment cannot provide more material", () => {
-    expect(sentPreviewHint()).toContain("重新添加原文件")
-    expect(sentPreviewHint({ ...file, selectionLocation: "第 2 段" })).toContain("重新添加原文件")
-    expect(sentPreviewHint({ ...file, truncated: true })).toContain("核对版本")
-    expect(sentPreviewHint(file)).toBeUndefined()
-    expect(sentPreviewHint({ ...file, fileInfoOnly: true, truncated: true })).toBeUndefined()
+    expect(panel).not.toMatch(/不能直接发送全文|发送正文和图片/)
   })
 
   it("suggests only a single unambiguous source in selection order", () => {

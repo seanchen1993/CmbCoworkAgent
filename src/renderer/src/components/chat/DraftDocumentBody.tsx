@@ -182,8 +182,8 @@ export function DraftDocumentBody(props: DocumentProps) {
     <div data-draft-document-body className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       {file.fileInfoOnly ? (
         <div className="space-y-2 overflow-auto px-5 py-4 text-sm leading-6">
-          <p className="font-medium">模型看不到文件内容</p>
-          <p>这个文件无法提取正文，只能发送文件名和大小（{file.size.toLocaleString()} 字节）。</p>
+          <p className="font-medium">暂不支持预览此格式</p>
+          <p>文件大小为 {file.size.toLocaleString()} 字节。</p>
           {/\.(?:zip|rar|7z|tar|gz)$/i.test(file.filename) && (
             <p>请先解压，再添加需要阅读的文件。</p>
           )}

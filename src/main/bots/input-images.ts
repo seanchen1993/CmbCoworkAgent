@@ -1,7 +1,7 @@
 import { botFigureRead } from "../file-attachment-parser/protocol"
 import { createHash } from "node:crypto"
 import { attachmentLabelRanges, fileInfoPositions, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
-import { restrictBotOriginal, taskInputAttachment } from "./input-files"
+import { canRequestWorkOriginal, restrictBotOriginal, taskInputAttachment } from "./input-files"
 import { excerptFile } from "../../shared/bots/attachment-excerpts"
 import { botFrozenScope, canReadGroupOriginal, frozenBotInputs, withoutOriginalReference } from "./attachment-delivery"
 import { hasAuthoredAttachmentText } from "../../shared/attachment-delivery"
@@ -85,7 +85,8 @@ function compileProjectedParts(task: BotTask, parts: AttachmentPartV2[], files: 
     const withheld = textOnly && hasBotInputImages(file)
     if (withheld && (isBotImageInput(file) || !hasAuthoredAttachmentText(inputs[index]))) continue
     const selector = isBotImageInput(file) ? "photo-" + ++photos : "document-" + ++documents
-    if (!restrictBotOriginal(file) && !withheld && (origin.kind === "user" || canReadGroupOriginal(task, file)))
+    if (canRequestWorkOriginal(task, file) ||
+        (!restrictBotOriginal(file) && !withheld && (origin.kind === "user" || canReadGroupOriginal(task, file))))
       selectors.set(selector, file.id)
   }
   // Match the private runtime's literal projection before binding the post-Hook

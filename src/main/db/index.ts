@@ -942,6 +942,9 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
   if (!threadMessageColumns.some(row => row[1] === "desktop_attachment_preview")) {
     db.run("ALTER TABLE thread_messages ADD COLUMN desktop_attachment_preview TEXT")
   }
+  if (!threadMessageColumns.some(row => row[1] === "desktop_preview_figures")) {
+    db.run("ALTER TABLE thread_messages ADD COLUMN desktop_preview_figures TEXT")
+  }
   if (!threadMessageColumns.some((row) => row[1] === "bot_input_projection")) {
     // Private, sparse Fork metadata. Never accepted from renderer messages.
     db.run("ALTER TABLE thread_messages ADD COLUMN bot_input_projection TEXT")
@@ -1206,6 +1209,7 @@ const transcriptColumns = THREAD_TRANSCRIPT_COLUMNS.join(", ")
 
 interface ThreadMessageRow {
   desktop_attachment_preview?: string | null
+  desktop_preview_figures?: string | null
   bot_input_projection?: string | null
   bot_fork_reply_origin?: string | null
   thread_id: string
@@ -6056,7 +6060,8 @@ export function replaceThreadMessageId(
             (source.bot_input_projection != null && target.bot_input_projection != null &&
               source.bot_input_projection !== target.bot_input_projection) ||
             (source.desktop_attachment_preview && target.desktop_attachment_preview &&
-              source.desktop_attachment_preview !== target.desktop_attachment_preview))) return false
+              (source.desktop_attachment_preview !== target.desktop_attachment_preview ||
+                source.desktop_preview_figures !== target.desktop_preview_figures)))) return false
       const bindings = database.exec(
         "SELECT message_id, request_digest, images_json FROM chat_image_messages WHERE thread_id = ? AND message_id IN (?, ?)",
         [threadId, fromId, toId]
@@ -6153,6 +6158,7 @@ export function replaceThreadMessageId(
              end_at = ?, ordinal = ?, recovery_integrity = ?, stream_authority = ?, fork_replay_key = ?,
              bot_input_projection = COALESCE(bot_input_projection, ?),
              desktop_attachment_preview = COALESCE(desktop_attachment_preview, ?),
+             desktop_preview_figures = COALESCE(desktop_preview_figures, ?),
              bot_fork_reply_origin = COALESCE(bot_fork_reply_origin, ?)
          WHERE thread_id = ? AND message_id = ?`,
         [
@@ -6195,6 +6201,9 @@ export function replaceThreadMessageId(
             : null,
           source.role === "user" && target.role === "user"
             ? source.desktop_attachment_preview ?? null
+            : null,
+          source.role === "user" && target.role === "user"
+            ? source.desktop_preview_figures ?? null
             : null,
           source.role === "user" && target.role === "user"
             ? source.bot_fork_reply_origin ?? null

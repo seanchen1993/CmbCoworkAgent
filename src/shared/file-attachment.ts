@@ -236,6 +236,8 @@ export interface FileAttachment {
   draftImageOnly?: true
   /** Bot snapshot parser policy, stored with and covered by the picker receipt. */
   botDocumentVersion?: 1
+  /** Eligible private Bot snapshot. Reading also requires an admitted inline selection. */
+  botInlineReader?: string
   /** Editable on the draft only. Bound to the final delivery proof after projection. */
   selection?: import("./attachment-selection").AttachmentSelection
   selectionLocation?: string
@@ -245,6 +247,10 @@ export interface FileAttachment {
   draftTextToken?: string
   /** One final desktop allocation. Bound by sourceSeal, never a file read grant. */
   previewTextKey?: string
+  /** Ties this signed projection to one main-process original, including identical prefixes. */
+  inlineKey?: string
+  /** Informational only. The main process checks the live ticket and parser proof. */
+  inlineAvailable?: true
   /** D2 chat receipt. Generated descriptions never establish authored content or a tool grant. */
   fileInfoOnly?: true
   /** Local selection identity, independent of display name and retained bytes. */

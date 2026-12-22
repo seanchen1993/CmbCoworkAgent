@@ -256,6 +256,7 @@ try {
             const first = query.parentAttachmentId === "first"
             const content = first ? "第一份报告【图 1】" : "第二份报告【图 1】尾段"
             return { file: { filename: query.filename, content, truncated: false,
+              selectionLocation: first ? "第 1 段" : "首轮按额度附上正文，后续可按需读取",
               figureAnchors: [{ start: 5, end: 10, index: 0 }] } }
           },
           previewMessageFigures: async (request, query) => {
@@ -332,7 +333,8 @@ try {
   await close()
   await page.getByText("仅发文件名和大小", { exact: true }).click()
   const info = page.getByRole("region", { name: "legacy.DOC" })
-  await info.getByText("模型看不到文件内容").waitFor()
+  await info.getByText("暂不支持预览此格式").waitFor()
+  assert.doesNotMatch(await info.innerText(), /模型|发送|额度/)
   await info.getByText(/另存为 .docx/).waitFor()
   assert.doesNotMatch(await info.innerText(), /hidden/)
   await close()
@@ -418,6 +420,7 @@ try {
     const second = page.getByRole("button", { name: /报告.docx.*含 20 张图/ })
     await second.click()
     await panel.getByText("尾段", { exact: true }).waitFor()
+    assert.doesNotMatch(await panel.innerText(), /所选范围|首轮|额度|按需读取|模型|追问/)
     assert.match(await panel.innerText(), /第二份报告[\s\S]*图 1[\s\S]*尾段/)
     assert.equal(await conversation.getByText("下一页").count(), 0)
     await panel.locator('[data-draft-figure="4"]').scrollIntoViewIfNeeded()
@@ -439,7 +442,8 @@ try {
     assert.deepEqual((await queries()).at(-1), { kind: "thumbnail", ids: ["first-0"] })
     await page.evaluate(() => { window.legacyDocument = true })
     await second.click()
-    await panel.getByText(/没有可恢复的正文/).waitFor()
+    await panel.getByText("正文不可用，仅预览图片。").waitFor()
+    await panel.getByRole("button", { name: "预览图片 报告.docx · 图 1", exact: true }).waitFor()
     await page.keyboard.press("Escape")
     await panel.waitFor({ state: "hidden" })
     assert.equal(await conversation.getAttribute("data-workspace-images"), "true")

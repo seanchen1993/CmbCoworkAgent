@@ -29,6 +29,22 @@ export function attachmentRequestImageMode(
   return delivery?.mode
 }
 
+/** V2 markers are opaque. Only the approved receipt supplies a model-facing label.
+ * Older Bot figure labels include an internal input selector after the original ordinal. */
+export function chatImageLabel(ref: SubmittedChatImage, desktop: boolean) {
+  if (ref.layoutVersion !== 2) return ref.filename
+  const botFigure = !desktop && /^(.* · 图 [0-9]+)（[^（）]+）$/s.exec(ref.filename)
+  const kind = ref.group || botFigure ? "文档内嵌图" : "独立图片"
+  const name = botFigure ? botFigure[1] : ref.filename
+  return `\n【直发图片 ${ref.slot + 1} · ${kind} ${JSON.stringify(name)}】\n`
+}
+
+// The opaque marker is already in the text estimate. Reserve only extra label characters.
+export function chatImageLabelTokens(ref: SubmittedChatImage, desktop: boolean) {
+  const extra = chatImageLabel(ref, desktop).length - chatImageMarker(ref).length
+  return Math.max(0, Math.ceil(extra / 4))
+}
+
 type ImageReceipt = { source?: "bot"; images: SubmittedChatImage[] }
 
 export interface ChatImagePlanEntry {
@@ -119,10 +135,17 @@ export function planChatImages(
     const bytes = sizes.reduce<number>((sum, size) => sum + (size ?? 0), 0)
     // Includes data URL/block wrappers and base64 expansion, without loading pixels.
     const encodedBytes = sizes.reduce<number>(
-      (sum, size) => sum + 4 * Math.ceil((size ?? 0) / 3) + 256,
+      (sum, size, index) => {
+        const ref = selectedRefs[index]
+        const labelBytes = ref.layoutVersion === 2
+          ? Buffer.byteLength(JSON.stringify(chatImageLabel(ref, desktop))) : 0
+        return sum + 4 * Math.ceil((size ?? 0) / 3) + 256 + labelBytes
+      },
       0
     )
-    const imageTokens = selectedRefs.length * limits.estimatedTokensPerImage
+    const imageTokens = selectedRefs.reduce(
+      (sum, ref) => sum + limits.estimatedTokensPerImage + chatImageLabelTokens(ref, desktop), 0
+    )
     const exceedsCount = count + selectedRefs.length > limits.maxImages
     const exceedsBytes =
       sizes.some((size) => (size ?? 0) > limits.maxImageBytes) ||

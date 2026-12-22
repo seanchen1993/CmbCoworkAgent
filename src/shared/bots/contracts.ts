@@ -396,6 +396,8 @@ export interface BotGroupMessage {
   hasInputImages?: true
   /** Display labels only. A local message receipt is still required to load a preview. */
   inputFileNames?: string[]
+  /** UTF-16 offsets of generated labels, in card order. Absent on older hosts. */
+  inputLabelStarts?: number[]
   inputFileInfoPositions?: number[]
   attachmentDeliveries?: BotAttachmentDelivery[]
   /** A group transcript entry; answers are read from the exact original Runtime receipt. */

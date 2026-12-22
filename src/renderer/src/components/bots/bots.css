@@ -1927,20 +1927,13 @@ button.bot-json-caret:focus-visible {
     --bot-details-size: 260px;
   }
 }
-@media (max-width: 900px) {
-  .bot-details {
-    position: absolute;
-    right: 0;
-    top: 0;
-    bottom: 0;
-    z-index: 30;
-    --bot-details-size: 300px;
-    background: var(--bot-canvas);
-    box-shadow: -12px 0 40px #0001;
+/* Keep the send button and sent cards outside the details panel on small windows. */
+@media (max-width: 1000px) {
+  .bots-sidebar {
+    max-width: clamp(80px, 100vw - 620px, 260px);
   }
-  .bot-details[data-state="closed"] {
-    background: transparent;
-    box-shadow: none;
+  .bot-details {
+    --bot-details-size: clamp(220px, 28vw, 260px);
   }
 }
 @media (prefers-reduced-motion: reduce) {

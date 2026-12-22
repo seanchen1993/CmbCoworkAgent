@@ -14,7 +14,7 @@ import * as imageImport from "./image-import"
 import { BotStore } from "./store"
 import { botTaskParts, compileBotParts } from "./input-images"
 import { canSteerBotTask } from "./continuation"
-import { botSkillAttachmentLabel, projectTextBotAttachments } from "./attachment-delivery"
+import { botReaderOwner, botSkillAttachmentLabel, projectTextBotAttachments } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import { parseBotAttachmentPreflight, parseSendBotMessage } from "../../shared/bots/validation"
@@ -49,6 +49,79 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it.each(["private", "work"] as const)("limits automatic reading to the admitted %s turn and its follow-ups", kind => {
+    const { db, store, a, b } = fixture()
+    const profile = vi.spyOn(storage, "getUserInfo").mockReturnValue(null)
+    try {
+      const endpoint = { modelId: "model", routeFingerprint: "a".repeat(64), capability: "text" as const }
+      store.attachmentEndpoint = () => endpoint
+      const workId = kind === "work" ? store.createWork({
+        botId: a.id, operationId: "setup", title: "Reports", goal: "Prepare"
+      }).work.id : undefined
+      const changeControl = (action: "take" | "return") => {
+        store.changeWorkControl({ botId: a.id, operationId: action, action, workId: workId!,
+          ...(action === "return" ? { confirmedTaskIds: store.workControlPending(a.id, workId!).items.map(item => item.taskId) } : {}),
+          expectedVersion: store.getWork(a.id, workId!).version })
+        store.finishWorkControlHandoffs(new Set())
+      }
+      if (workId) changeControl("take")
+      const inputId = "input-" + crypto.randomUUID(), userText = "review"
+      const entry = "bot-private" as const
+      const file: FileAttachment = { ...report, fairText: true, selectionEntry: entry, botDocumentVersion: 1 }
+      const selection = { entry, text: "auto" as const, figures: [], inline: true as const }
+      const legacy = store.retainInputFile(a.id, file, "/private/legacy", workId).botInputId!
+      const input = { botId: a.id, workId, inputIds: [inputId], userText, selections: [{ inputId, selection }] }
+      expect(() => store.preflightAttachments({ ...input, inputIds: [legacy],
+        selections: [{ inputId: legacy, selection }] })).toThrow("重新添加")
+      expect(() => parseBotAttachmentPreflight({ ...input, selections: [{
+        inputId, selection: { ...selection, text: "tail" }
+      }] })).toThrow()
+      store.retainInputFile(a.id, { ...file, botInlineReader: botReaderOwner()!(inputId) },
+        "/private/version", workId, inputId)
+      const parts = [{ type: "attachment" as const, attachmentId: inputId },
+        { type: "text" as const, text: userText }]
+      const recipients = store.preflightAttachments(input)
+      const task = store.enqueue(parseSendBotMessage({ botId: a.id, workId, requestId: "doc",
+        message: userText, inputFileIds: [inputId],
+        attachmentSubmission: { userText, parts, recipients, selections: input.selections } }))
+      store.transition(task.id, "running")
+      store.beginInputPreparation(task.id)
+      store.recordPreparedInput(task.id, userText)
+      expect(store.inlineDocumentSource(task.id)).toBeUndefined()
+      const compiled = compileBotParts(task, parts, store.inputFiles(a.id, [inputId]))
+      store.recordPreparedInput(task.id, compiled.message)
+      expect(store.inlineDocumentSource(task.id)).toMatchObject({
+        vision: false, documents: [{ position: 1, file: { attachment: { embeddedImageCount: 20 } } }]
+      })
+      expect(() => store.workInputFiles(task.id, [inputId])).toThrow()
+      store.attachmentTransportEvent(task.id, "attempt")
+      store.attachmentTransportEvent(task.id, "confirmed")
+      store.transition(task.id, "completed")
+      const other = store.enqueue({ botId: workId ? a.id : b.id, requestId: "other", message: "tail" })
+      store.transition(other.id, "running")
+      expect(store.inlineDocumentSource(other.id)).toBeUndefined()
+      const next = store.enqueue({ botId: a.id, workId, requestId: "next", message: "tail" })
+      store.transition(next.id, "running")
+      expect(store.inlineDocumentSource(next.id)?.id).toBe(task.id)
+      profile.mockReturnValue({ sapId: "different" })
+      expect(store.inlineDocumentSource(next.id)).toBeUndefined()
+      profile.mockReturnValue(null)
+      vi.stubEnv("CMB_ATTACHMENT_D41_DISABLED", "1")
+      expect(store.inlineDocumentSource(next.id)).toBeUndefined()
+      vi.stubEnv("CMB_ATTACHMENT_D41_DISABLED", "0")
+      vi.stubEnv("CMB_ATTACHMENT_V2_DISABLED", entry)
+      expect(store.inlineDocumentSource(next.id)).toBeUndefined()
+      vi.unstubAllEnvs()
+      if (workId) {
+        changeControl("return")
+        expect(store.inlineDocumentSource(next.id)).toBeUndefined()
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      profile.mockRestore()
+      db.close()
+    }
+  })
   it("revokes saved QA only after the Bot change commits and retries failed cross-DB cleanup", async () => {
     const { db, store, a, b, c, group } = fixture()
     const chat = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
@@ -369,6 +442,8 @@ describe("frozen Bot attachment delivery", () => {
       const sent = store.groupMessages(group.id).find(m => m.id === f.request.requestId)!
       expect(store.groupMessageImageInputs(group.id, sent.id)).toMatchObject([{ id: chart, cardPosition: 0 }])
       expect(sent.inputFileNames).toEqual(["report.docx", "text.txt"])
+      expect(sent.inputLabelStarts).toEqual([0, "📎 report.docx".length])
+      expect(store.activities().find(item => item.id === group.id)?.preview).toBe("read")
       expect(JSON.stringify(sent)).not.toContain("/private")
       expect(store.groupMessages(group.id, undefined, false).find(m => m.id === sent.id)?.inputFileNames).toBeUndefined()
       const task = f.tasks(b.id)[0]

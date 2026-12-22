@@ -28,6 +28,7 @@ import {
 import { captureThreadIncarnation } from "./services/thread-incarnation"
 import {
   abandonOldWorkspaceChatImages,
+  assertImageInputOwner,
   approveChatImages,
   beginChatImageSubmission,
   bindBotChatImages,
@@ -282,6 +283,89 @@ describe("chat image input", () => {
       expect(() => jobs.allocate(1, threadId, [file], 30, seal)).toThrow()
     } finally { db.deleteThread(threadId) }
   })
+  it.each([24_000, 48_000])("retains local figures for automatic %i text delivery without granting model pixels", async budget => {
+    const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
+    const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+    const { DraftTextCandidates } = await import("./draft-text-candidates")
+    const { pendingDocumentPreviews } = await import("./sent-document")
+    const threadId = crypto.randomUUID(), messageId = crypto.randomUUID(), owner = 232
+    db.createThread(threadId)
+    const scope = captureOrdinaryImageDraft(threadId, null, () => {})
+    const seal = (file: FileAttachment) => ordinaryDocumentSeal(threadId, scope, file)
+    const content = "文".repeat(24_000) + "【图 1】ending"
+    const figureAnchors = [{ index: 0, start: 24_000, end: 24_005 }]
+    const png = await sharp({ create: { width: 1, height: 1, channels: 3, background: "blue" } }).png().toBuffer()
+    const file = await stageOrdinaryDocument(threadId, { filename: "report.docx", filePath: "",
+      size: 91_000, mimeType: "application/test", content, truncated: false, figureAnchors,
+      embeddedImageCount: 1, textSource: { firstAuthorOffset: 0 },
+      documentImages: [{ index: 0, sourceIndex: 0, extension: ".png", bytes: Uint8Array.from(png).buffer }]
+    }, scope)
+    const jobs = new DraftTextCandidates()
+    const { persistPlainAttachmentInput } = await import("./bots/fork-input-projection")
+    const draft = jobs.preview(owner, "draft", {
+      ...file, attachmentId: "doc", selectionEntry: "ordinary"
+    }, budget, seal)
+    const files = jobs.allocate(owner, "draft", [{ ...draft,
+      selection: { entry: "ordinary", text: "auto", figures: [] }
+    }], budget, seal, false, true, pendingDocumentPreviews, undefined,
+      { threadId, check: assertImageInputOwner })
+    const partsV2 = [{ type: "attachment" as const, attachmentId: "doc" }]
+    const inputs = { files, partsV2, userText: "", allowTextOnly: false }
+    const { message, displayMessage, chatImages } = compileAttachmentMessageV2(partsV2, files)
+    const fork = crypto.randomUUID()
+    const row = { id: messageId, role: "user" as const, created_at: new Date(),
+      content: [attachmentDisplayBlock(displayMessage, attachmentLabelRanges(displayMessage, inputs))] }
+    try {
+      db.createThread(fork)
+      expect(chatImages).toHaveLength(0)
+      expect(message).not.toContain("【图 1】")
+      for (const thread of [threadId, fork]) {
+        db.upsertThreadMessages(thread, [row])
+        persistPlainAttachmentInput(thread, messageId, displayMessage, message)
+      }
+      const id = file.embeddedImages![0].id
+      // Queued sends consume the draft before admission. A held file grants no send rights.
+      await discardChatDraftImage(threadId, null, id)
+      expect(pendingDocumentPreviews.holds(threadId, id)).toBe(true)
+      expect(pendingDocumentPreviews.holds(fork, id)).toBe(false)
+      expect(() => assertImageInputOwner(threadId, id)).toThrow()
+      const { PendingDocumentPreviews } = await import("./sent-document")
+      const expired = new PendingDocumentPreviews(100_000, 0)
+      expired.remember(owner, files[0], file, { threadId, check: () => {} })
+      expect(expired.holds(threadId, id)).toBe(false)
+      expect(expired.take(owner, files[0], seal)).toBeUndefined()
+      const revoked = new PendingDocumentPreviews()
+      revoked.remember(owner, files[0], file, { threadId, check: assertImageInputOwner })
+      expect(revoked.holds(threadId, id)).toBe(false)
+      const fallback = revoked.take(owner, files[0], seal)
+      expect(fallback?.content).toBe(content)
+      expect(fallback?.embeddedImages).toBeUndefined()
+      await sweepChatImageStorage()
+      persistMessageDocuments(threadId, messageId, displayMessage, inputs, false, owner)
+      expect(pendingDocumentPreviews.holds(threadId, id)).toBe(false)
+      await copyMessageDocuments(threadId, fork, [messageId])
+      await sweepChatImageStorage()
+      for (const thread of [threadId, fork]) {
+        const document = await previewMessageDocument(thread, messageId, {
+          position: 0, filename: file.filename
+        }, () => {})
+        expect(document?.file).toMatchObject({ content, figureAnchors })
+        expect(document?.figures?.map(ref => ref.id)).toEqual(["local:" + id])
+        const read = () => previewMessageFigures(thread, messageId,
+          { kind: "full", ids: ["local:" + id] }, () => {})
+        expect((await read())[0].url).toMatch(/^data:image/)
+        expect(await previewMessageFigures(thread, messageId, { kind: "manifest" }, () => {})).toEqual([])
+        expect(boundChatImageReceipt(thread, messageId)).toBeFalsy()
+        db.getDb().run("UPDATE thread_messages SET content_json='[]' WHERE thread_id=?", [thread])
+        await expect(read()).rejects.toThrow()
+      }
+    } finally {
+      pendingDocumentPreviews.expire(Date.now(), owner)
+      db.deleteThread(threadId)
+      db.deleteThread(fork)
+      await sweepChatImageStorage()
+    }
+  })
   it.each([24_000, 48_000])("keeps the same signed text and figure beyond a %i model budget", async budget => {
     const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
     const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
@@ -469,7 +553,7 @@ describe("chat image input", () => {
         expect(other?.file.content).toBe("同名无图")
       }
       db.upsertThreadMessages(fork, [row])
-      copyMessageDocuments(threadId, fork, [messageId])
+      await copyMessageDocuments(threadId, fork, [messageId])
       expect(await previewMessageDocument(fork, messageId, query, check)).toBeNull()
       await copyBoundChatImages(threadId, fork, messageId)
       expect(await previewMessageDocument(fork, messageId, query, check)).toEqual(preview)
@@ -512,7 +596,7 @@ describe("chat image input", () => {
       expect((await previewMessageDocument(threadId, messageId, { ...query, position: 1 }, check))?.file.content).toBe("first")
       expect(await previewMessageDocument(threadId, messageId, { ...query, filename: "other" }, check)).toBeNull()
       db.upsertThreadMessages(fork, [row])
-      copyMessageDocuments(threadId, fork, [messageId])
+      await copyMessageDocuments(threadId, fork, [messageId])
       copyForkInputProjections({ sourceThreadId: threadId, targetThreadId: fork, persistedMessages: [row],
         messages: [row], prepared: [] })
       expect((await previewMessageDocument(fork, messageId, query, check))?.file.content).toBe("second")
@@ -557,7 +641,7 @@ describe("chat image input", () => {
       db.getDb().run("UPDATE thread_messages SET content_json='[]' WHERE thread_id=? AND message_id='changed'", [source])
       const bulkRead = vi.spyOn(db.getDb(), "exec")
       try {
-        copyMessageDocuments(source, target, ["missing", ...ids, "first"])
+        await copyMessageDocuments(source, target, ["missing", ...ids, "first"])
         expect(bulkRead.mock.calls.some(([sql]) => sql.includes("desktop_attachment_preview"))).toBe(false)
       } finally {
         bulkRead.mockRestore()
@@ -1131,7 +1215,7 @@ describe("chat image input", () => {
           [new HumanMessage({ id, content: request.message })], { source: "desktop", messageId: id }))
         expect(bodies).toHaveLength(1)
         const content = JSON.parse(bodies[0]).messages.at(-1).content
-        expect(content).toEqual([{ type: "text", text: before },
+        expect(content).toEqual([{ type: "text", text: before + '\n【直发图片 1 · 独立图片 "figure.png"】\n' },
           { type: "image_url", image_url: { url: expect.stringMatching(/^data:image\/webp;base64,/) } },
           { type: "text", text: after }])
         const decoded = await sharp(Buffer.from(content[1].image_url.url.split(",")[1], "base64")).metadata()

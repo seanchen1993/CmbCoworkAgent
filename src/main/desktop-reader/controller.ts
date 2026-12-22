@@ -1,32 +1,29 @@
-import { dialog, type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
+import { randomUUID } from "node:crypto"
+import { type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { z } from "zod"
-import type { AttachmentQaTarget, AttachmentQaTurn } from "../../shared/attachment-qa"
+import type { AttachmentQaTarget } from "../../shared/attachment-qa"
 import type { FileJobScope, FileJobTicket } from "../../shared/file-jobs"
 import type { FileAttachment } from "../../shared/file-attachment"
 import type { FileJobAdapter } from "../file-jobs"
-import type { GrantedDocument } from "../attachment-reader/round"
-import type { ReaderReceipt } from "../attachment-reader/transport"
-import type { ReaderModel } from "./model"
+import { hasNarrowedAttachmentSelection } from "../../shared/attachment-selection"
+import { orderedAttachmentFiles, type AttachmentPartV2 } from "../../shared/attachment-message-v2"
+import type { AttachmentDeliveryScope } from "../../shared/attachment-delivery"
+import { captureOrdinaryImageDraft } from "../workspace-chat-image"
+import { DESKTOP_PROJECTION_VERSION } from "./indexer"
+import { createInlineDocuments } from "./inline"
 import { getDb } from "../db"
 import { fileJobReceiptScope } from "../db/file-job-receipts"
 import { enabledSelectionEntry } from "../draft-excerpts"
 import { assertChatAttachmentWindow } from "../ipc/chat-attachment-window"
 import { getUserInfo } from "../storage"
-import { QaHistory, checksum, type QaFile, type QaSeal } from "./history"
-
-const denied = "附件问答权限或文件版本已变更，请检查会话并重新添加文件"
-const expired = "附件问答已结束，请重新打开"
-const unavailable = "附件问答不可用，请检查会话、文件和模型配置"
+import { QaHistory, checksum, type QaFile } from "./history"
+const denied = "附件权限或文件版本已变更，请检查会话并重新添加文件"
 const id = z
   .string()
   .min(1)
   .max(256)
   .regex(/^[^\0]+$/)
 const ticket = z.strictObject({ token: id, attachmentId: id, attempt: z.int().positive() })
-const source = z.union([
-  z.strictObject({ tickets: z.array(ticket).min(1).max(8) }),
-  z.strictObject({ id: z.uuid() })
-])
 const target = z.strictObject({
   recipient: id.optional(),
   scope: z.object({
@@ -42,7 +39,7 @@ const target = z.strictObject({
     previewOnly: z.literal(false).optional()
   })
 })
-function proof(scope: FileJobScope, adapter: FileJobAdapter) {
+function proof(scope: FileJobScope, adapter: Pick<FileJobAdapter, "receiptOwner">) {
   const user = getUserInfo()
   // An unconfigured local profile has its own domain. A malformed sign-in
   // must not silently acquire that domain.
@@ -73,57 +70,49 @@ type Retained = QaFile & {
   expires: number
   ticket?: FileJobTicket
   accepted?: boolean
-  validate?: () => void
-}
-type Context = ReturnType<DesktopQuestions["context"]>
-type Prepared = {
-  ctx: Context
-  model: ReaderModel
-  check: () => void
-  files: readonly QaFile[]
-  documents: readonly GrantedDocument[]
-  seal: QaSeal
-  missing: string[]
-  record?: string
-  images?: boolean
-  approved?: boolean
-}
-type Session = {
-  key: string
-  owner: number
-  tokens: string[]
-  signal: AbortController
-  expires: number
-  check: () => void
-  data?: Prepared
-  pending?: Promise<unknown>
-  sequence: number
+  validateOwner: () => void
+  validateDraft?: () => void
+  draftToken?: string
+  imageCount?: number
+  pending?: string
+  released?: boolean
 }
 const hour = 3600000
-const maxQuestionLength = 4096
-const clean = (value: string) => value.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 160)
+const desktop: { current?: DesktopQuestions } = {}
 
-function signalError(error: unknown) {
-  // Never forward arbitrary SQLite, provider, parser, or filesystem messages over IPC.
-  if (
-    error instanceof Error &&
-    /^(附件问答|附件索引|附件原始大小合计|无法核实附件正文或图片|文件解析版本|当前模型|模型路线|请检查当前 Bot|未授权|本组问答|请先结束|图片超出模型|该问答|部分附件)/u.test(
-      error.message
-    )
+export function releaseTurnDocuments(owner: number, files: FileAttachment[]) {
+  desktop.current?.discardPending(
+    owner,
+    files.flatMap((f) => (f.inlineKey ? [f.inlineKey] : []))
   )
-    return new Error(error.message.slice(0, 160))
-  return new Error(unavailable)
+}
+
+type Turn = {
+  owner: number
+  threadId: string
+  modelId: string
+  routeFingerprint: string
+  check(): void
+  messageId?: string
+  delivery?: AttachmentDeliveryScope
+  files?: FileAttachment[]
+  parts?: AttachmentPartV2[]
+}
+
+export async function desktopTurnDocuments(turn: Turn) {
+  // A missing optional snapshot must never invalidate a normal message.
+  try {
+    return await desktop.current?.documents(turn)
+  } catch {
+    console.warn("[Attachments] Original unavailable for this turn")
+    return undefined
+  }
 }
 
 export class DesktopQuestions {
   private drafts = new Map<string, Retained>()
   private used = 0
-  private active?: Session
-  private draining?: Promise<void>
-  private recent = new Set<string>()
   private scanning = false
-  private capacityMisses = new Set<string>()
-
   constructor(
     ipc: IpcMain,
     private getWindow: () => BrowserWindow | null,
@@ -137,8 +126,8 @@ export class DesktopQuestions {
         try {
           assertChatAttachmentWindow(event, this.getWindow)
           return await run(event, ...args)
-        } catch (error) {
-          throw signalError(error)
+        } catch {
+          throw new Error("无法访问本机会话附件，请检查会话或重新打开")
         }
       })
     }
@@ -148,35 +137,9 @@ export class DesktopQuestions {
       const ctx = this.context(event, t)
       const id = z.uuid().parse(key)
       ctx.history.read(id)
-      if (this.active?.data?.record === id) void this.stop(this.active)
       ctx.history.remove(id)
     })
-    handle("prepare", (event, t, key, input) =>
-      this.open(event, t, z.uuid().parse(key), source.parse(input))
-    )
-    handle("ask", (event, key, n, q, images) => {
-      const s = this.active
-      if (
-        !s ||
-        s.owner !== event.sender.id ||
-        key !== s.key ||
-        s.pending ||
-        !s.data ||
-        n !== s.sequence + 1 ||
-        typeof q !== "string" ||
-        !q.trim() ||
-        q.length > maxQuestionLength ||
-        typeof images !== "boolean"
-      )
-        throw new Error(expired)
-      s.sequence++
-      return this.run(s, this.ask(s, s.data, q.trim(), images))
-    })
-    handle("close", (event, key) => {
-      const s = this.active
-      if (s && s.key === key && s.owner === event.sender.id) return this.stop(s)
-      return undefined
-    })
+    desktop.current = this
     handle("release", (event, input) => this.release(event.sender.id, ticket.parse(input)))
   }
 
@@ -189,19 +152,20 @@ export class DesktopQuestions {
     bytes: Uint8Array
   ) {
     if (!enabled(scope) || !bytes.length || this.drafts.has(token)) return
-    if (this.drafts.size >= 512 || this.used + bytes.length > 128 * 1024 * 1024) {
-      if (this.capacityMisses.size >= 512)
-        this.capacityMisses.delete(this.capacityMisses.values().next().value!)
-      this.capacityMisses.add(token)
+    if (
+      scope.kind !== "thread" ||
+      this.drafts.size >= 512 ||
+      this.used + bytes.length > 128 * 1024 * 1024
+    )
       return
-    }
     // This optional staging copy must never turn a direct-send job into a failure.
     try {
       const stamp = proof(scope, adapter)
       this.drafts.set(token, {
         owner,
         proof: stamp,
-        validate: () => {
+        validateOwner: () => {
+          adapter.assertCurrent()
           if (!enabled(scope) || proof(scope, adapter) !== stamp) throw new Error(denied)
         },
         name,
@@ -217,13 +181,20 @@ export class DesktopQuestions {
   publish(t: FileJobTicket, file: FileAttachment, check: () => void) {
     const record = this.drafts.get(t.token)
     if (!record) return
-    if (file.fileInfoOnly || file.size !== record.bytes.length) return this.rollback(t.token)
+    if (
+      !file.draftTextToken ||
+      file.image ||
+      file.draftImageOnly ||
+      file.fileInfoOnly ||
+      file.size !== record.bytes.length ||
+      file.filename !== record.name
+    )
+      return this.rollback(t.token)
+    record.imageCount = file.embeddedImageCount ?? file.embeddedImages?.length ?? 0
+    record.draftToken = file.draftTextToken
     record.ticket = t
-    const identity = record.validate
-    record.validate = () => {
-      identity?.()
-      check()
-    }
+    record.validateDraft = check
+    file.inlineAvailable = true
   }
 
   accept(tickets: FileJobTicket[]) {
@@ -245,17 +216,25 @@ export class DesktopQuestions {
       record?.owner === owner &&
       record.ticket?.attachmentId === t.attachmentId &&
       record.ticket.attempt === t.attempt
-    )
-      this.rollback(t.token)
+    ) {
+      if (record.pending) record.released = true
+      else this.rollback(t.token)
+    }
+  }
+
+  discardPending(owner: number, keys: string[]) {
+    for (const [token, item] of this.drafts) {
+      if (item.owner !== owner || !item.pending || !keys.includes(item.pending)) continue
+      if (item.released) this.rollback(token)
+      else item.pending = undefined
+    }
   }
 
   rollback(token: string) {
-    this.capacityMisses.delete(token)
     const record = this.drafts.get(token)
     if (!record) return
     this.used -= record.bytes.length
     this.drafts.delete(token)
-    if (this.active?.tokens.includes(token)) void this.stop(this.active)
   }
 
   // Background tabs can disappear without a renderer release. Scan only
@@ -271,7 +250,8 @@ export class DesktopQuestions {
         const item = this.drafts.get(token)
         if (!item?.accepted) continue
         try {
-          item.validate?.()
+          item.validateOwner()
+          if (!item.pending) item.validateDraft?.()
         } catch {
           this.rollback(token)
         }
@@ -288,21 +268,11 @@ export class DesktopQuestions {
       if (item.owner === owner || item.expires <= Date.now()) this.rollback(token)
     }
     if (owner === undefined) this.scanDrafts()
-    const s = this.active
-    if (s) {
-      try {
-        if (owner === s.owner || s.expires <= Date.now()) throw new Error(expired)
-        s.check()
-      } catch {
-        void this.stop(s)
-      }
-    }
   }
 
   dispose() {
-    if (this.active) void this.stop(this.active)
+    if (desktop.current === this) desktop.current = undefined
     this.drafts.clear()
-    this.capacityMisses.clear()
     this.used = 0
   }
 
@@ -364,283 +334,205 @@ export class DesktopQuestions {
           }
         : undefined
     })
-    return {
-      stamp,
-      history,
-      check: () => {
-        check()
-        if (receiverAdapter !== adapter) receiverAdapter.assertCurrent()
-      },
-      window,
-      label,
-      route: async () => {
-        const current = bot ? () => who()!.endpoint() : await adapter.qaModel?.()
-        if (!current) throw new Error(denied)
-        return current
-      }
-    }
+    return { history }
   }
 
-  private async run<T>(s: Session, pending: Promise<T>) {
-    s.pending = pending
-    try {
-      return await pending
-    } finally {
-      s.pending = undefined
-    }
-  }
-
-  private stop(s: Session) {
-    if (this.active !== s) return this.draining
-    this.active = undefined
-    s.signal.abort()
-    this.draining = s.pending?.then(
-      () => {},
-      () => {}
-    )
-    return this.draining
-  }
-
-  private async open(
-    event: IpcMainInvokeEvent,
-    t: unknown,
-    key: string,
-    input: z.infer<typeof source>
+  // The renderer cannot elevate a projected excerpt with an id or a file name.
+  // The live import ticket and the exact signed parser preview must both match.
+  allocate(
+    owner: number,
+    scope: FileJobScope,
+    adapter: FileJobAdapter,
+    files: FileAttachment[],
+    raw: unknown
   ) {
-    if (this.active || this.recent.has(key)) throw new Error("请先结束已有的附件问答")
-    const ctx = this.context(event, t)
-    const s: Session = {
-      key,
-      owner: event.sender.id,
-      tokens: [],
-      signal: new AbortController(),
-      expires: Date.now() + hour,
-      check: ctx.check,
-      sequence: 0
+    if (!raw || scope.kind !== "thread" || !enabled(scope) || hasNarrowedAttachmentSelection(files))
+      return
+    const tickets = z.array(ticket).max(256).parse(raw)
+    if (!tickets.length || tickets.length > 8) return
+    const keys = new Map<string, string>()
+    for (const t of tickets) {
+      const record = this.drafts.get(t.token)
+      const file = files.find((f) => f.attachmentId === t.attachmentId)
+      if (
+        !record?.accepted ||
+        record.released ||
+        !record.ticket ||
+        !record.draftToken ||
+        record.owner !== owner ||
+        record.ticket.attachmentId !== t.attachmentId ||
+        record.ticket.attempt !== t.attempt ||
+        record.expires <= Date.now() ||
+        file?.draftTextToken !== record.draftToken ||
+        file.selection?.text !== "auto" ||
+        file.selection.figures.length ||
+        file.selection.entry !== scope.entry ||
+        record.proof !== proof(scope, adapter)
+      )
+        continue
+      record.validateOwner()
+      record.validateDraft?.()
+      keys.set(record.draftToken, randomUUID())
     }
-    this.active = s
-    this.recent.add(key)
-    if (this.recent.size > 1024) this.recent.delete(this.recent.values().next().value!)
-    try {
-      return await this.run(s, this.prepare(s, ctx, input))
-    } catch (error) {
-      void this.stop(s)
-      throw error
+    return keys
+  }
+
+  // Called synchronously after both candidate allocation and final input validation.
+  bind(keys?: Map<string, string>) {
+    if (!keys?.size) return
+    for (const record of this.drafts.values()) {
+      const key = record.draftToken && keys.get(record.draftToken)
+      if (key) record.pending = key
     }
   }
 
-  private async prepare(s: Session, ctx: Context, input: z.infer<typeof source>) {
-    const validate: Array<() => void> = []
-    s.check = () => {
-      s.signal.signal.throwIfAborted()
-      if (this.active !== s || Date.now() >= s.expires) throw new Error(expired)
-      ctx.check()
-      for (const check of validate) check()
+  async documents(turn: Turn) {
+    const { threadId, modelId, routeFingerprint, files, delivery, messageId, check } = turn
+    if (!modelId || !routeFingerprint || process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1")
+      return
+    const db = getDb()
+    // Only the most recent submission can grant continued reading. A restricted
+    // replacement, rejected request or removed snapshot cannot revive older files.
+    const latest = () =>
+      db.exec(
+        `SELECT json_extract(images_json,'$.submissionId'),
+      json_extract(images_json,'$.deliveryStatus') FROM chat_image_messages
+      WHERE thread_id=? ORDER BY rowid DESC LIMIT 1`,
+        [threadId]
+      )[0]?.values[0]
+    const row = latest()
+    if (!row || typeof row[0] !== "string") return
+    const submission = row[0]
+    if (
+      files?.length
+        ? !turn.parts ||
+          !delivery ||
+          messageId !== submission ||
+          delivery.modelId !== modelId ||
+          delivery.routeFingerprint !== routeFingerprint ||
+          hasNarrowedAttachmentSelection(files)
+        : delivery || row[1] !== "confirmed"
+    )
+      return
+    const draft = captureOrdinaryImageDraft(threadId, undefined, check)
+    const entry = () => {
+      const meta = JSON.parse(draft.assertCurrent().metadata || "{}")
+      return meta.harnessFeature ? "feature" : meta.harnessProjectSession ? "project" : "ordinary"
     }
-    await this.draining
-    s.check()
-    const [{ resolveReaderModel }, { indexDesktopDocuments, DESKTOP_PROJECTION_VERSION }] =
-      await Promise.all([import("./model"), import("./indexer")])
-    const route = await ctx.route()
-    const model = resolveReaderModel(route())
-    validate.push(() => {
-      if (resolveReaderModel(route()).fingerprint !== model.fingerprint) throw new Error(denied)
+    const scope: FileJobScope = {
+      kind: "thread",
+      threadId,
+      workspacePath: draft.root,
+      fairText: true,
+      entry: entry()
+    }
+    const owner = {
+      receiptOwner: { threadId, workspacePath: draft.root, incarnation: draft.identity }
+    }
+    const stamp = proof(scope, owner)
+    const history = new QaHistory(db, {
+      thread: threadId,
+      domain: checksum(JSON.stringify([stamp, undefined]))
     })
-    s.check()
-    let files: QaFile[]
-    let history
-    if ("id" in input) {
-      history = ctx.history.read(input.id)
-      files = await ctx.history.restore(input.id, s.check)
-    } else {
-      files = input.tickets.map((t) => {
-        const item = this.drafts.get(t.token)
-        if (!item && this.capacityMisses.has(t.token))
-          throw new Error(
-            "附件问答临时空间已满（128 MiB 或 512 份），请先移除不用的草稿附件，再重新添加此文件。仍可直接发送。"
-          )
+    const current = () => {
+      const now = latest()
+      if (
+        !enabled(scope) ||
+        scope.entry !== entry() ||
+        proof(scope, owner) !== stamp ||
+        now?.[0] !== submission ||
+        (now[1] !== "confirmed" && (!files?.length || (now[1] != null && now[1] !== "pending")))
+      )
+        throw new Error(denied)
+    }
+    current()
+    if (files?.length && delivery && turn.parts) {
+      const ordered = orderedAttachmentFiles(turn.parts, files)
+      const records: Retained[] = []
+      const entries: { position: number; imageCount: number }[] = []
+      for (const [i, file] of ordered.entries()) {
+        if (!file.inlineKey || !file.selection?.inline) continue
+        const record = [...this.drafts.values()].find((r) => r.pending === file.inlineKey)
         if (
-          !item?.accepted ||
-          !item.ticket ||
-          !item.validate ||
-          s.tokens.includes(t.token) ||
-          item.ticket.attachmentId !== t.attachmentId ||
-          item.ticket.attempt !== t.attempt ||
-          item.proof !== ctx.stamp ||
-          item.owner !== s.owner
+          !record ||
+          record.proof !== stamp ||
+          record.owner !== turn.owner ||
+          record.expires <= Date.now() ||
+          record.ticket?.attachmentId !== file.attachmentId ||
+          record.name !== file.filename ||
+          record.bytes.length !== file.size ||
+          record.imageCount === undefined ||
+          records.includes(record)
         )
           throw new Error(denied)
-        s.tokens.push(t.token)
-        validate.push(() => {
-          if (this.drafts.get(t.token) !== item || Date.now() >= item.expires)
-            throw new Error(denied)
-          item.validate!()
-        })
-        return { name: item.name, bytes: item.bytes }
-      })
-    }
-    s.check()
-    const indexed = await indexDesktopDocuments(files, s.signal.signal)
-    const seal = {
-      route: model.fingerprint,
-      projection: indexed.commitment,
-      version: DESKTOP_PROJECTION_VERSION
-    }
-    const data: Prepared = {
-      ctx,
-      model,
-      check: s.check,
-      files,
-      seal,
-      documents: indexed.documents,
-      missing: indexed.missing,
-      record: history?.id,
-      images: history?.images
-    }
-    validate.push(() => {
-      if (data.record) ctx.history.verify(data.record, seal)
-    })
-    s.check()
-    s.data = data
-    return {
-      files: files.map((f) => f.name),
-      recipient: ctx.label,
-      model: model.label,
-      vision: model.vision,
-      hasImages: indexed.documents.some((doc) => doc.figures.length > 0),
-      hasText: indexed.documents.every((doc) => doc.passages.length > 0),
-      missing: indexed.missing,
-      history
-    }
-  }
-
-  private async approve(data: Prepared, question: string, images: boolean) {
-    const { ctx, model, documents } = data
-    const materials = documents
-      .map(
-        (doc, i) =>
-          `${i + 1}. ${clean(doc.name)}  [${doc.sha256.slice(0, 10)}]  ${doc.passages.length} 段` +
-          (images ? `、${doc.figures.length} 张图` : "")
+        records.push(record)
+        entries.push({ position: i + 1, imageCount: record.imageCount })
+      }
+      if (
+        !records.length ||
+        records.length > 8 ||
+        records.reduce((sum, r) => sum + r.bytes.length, 0) > 100 * 1024 * 1024
       )
-      .join("\n")
-    const decision = await dialog.showMessageBox(ctx.window(), {
-      type: "question",
-      title: "附件问答",
-      message: "允许当前模型按问题读取以下完整材料？",
-      detail: [
-        clean(ctx.label) +
-          " · " +
-          clean(model.label) +
-          " · " +
-          model.origin +
-          " [" +
-          model.fingerprint.slice(0, 10) +
-          "]",
-        images ? "允许读取全部可提取正文和图片。" : "只允许读取全部可提取正文，不提供图片。",
-        "此授权独立于普通发送的选段。本次问答期间可多次请求，可能计费。",
-        data.record
-          ? "继续已保存的问答，可能附带同一问答中的近期内容。"
-          : "原件和问答将保留在本机 30 天，可在附件问答历史中删除。",
-        materials,
-        ...data.missing.map(clean),
-        "问题：" + question.replace(/[\p{Cc}\p{Cf}]/gu, " ")
-      ].join("\n"),
-      buttons: ["取消", "允许本次问答"],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true
-    })
-    data.check()
-    if (decision.response !== 1) throw new Error("未授权附件问答，未发送问题")
-    data.approved = true
-    data.images = images
-  }
-
-  private async ask(s: Session, data: Prepared, question: string, images: boolean) {
-    const { ctx, documents, model, check } = data
-    check()
-    if (data.images !== undefined && images !== data.images) throw new Error(denied)
-    if (images && (!model.vision || !documents.some((d) => d.figures.length)))
-      throw new Error(denied)
-    if (!images && documents.some((d) => !d.passages.length))
-      throw new Error("部分附件仅有图片，请允许看图并选择视觉模型，或移除此文件")
-    const { askDesktopModel } = await import("./model")
-    check()
-    if (!data.approved) await this.approve(data, question, images)
-    check()
-    s.expires = Date.now() + hour
-    let number = 1
-    const history = data.record ? ctx.history.read(data.record).turns : []
-    if (data.record) number = ctx.history.begin(data.record, question)
-    else {
-      data.record = await ctx.history.create(
-        data.files,
-        { model: model.label, recipient: ctx.label, images },
-        data.seal,
-        question,
-        check
-      )
-    }
-    const id = data.record
-    const log = new Map<number, ReaderReceipt>()
-    const turn: AttachmentQaTurn = { question, status: "unknown", evidence: [] }
-    try {
-      check()
-      turn.answer = await askDesktopModel({
-        model,
-        documents,
-        question,
+        return
+      const images = delivery.capability === "vision" && !delivery.omittedImages
+      const details = {
+        inline: true as const,
+        recipient: "当前会话",
+        model: modelId,
         images,
-        assertCurrent: check,
-        signal: s.signal.signal,
-        history: history.flatMap((turn) =>
-          turn.status === "answered" && turn.answer
-            ? [{ question: turn.question, answer: turn.answer }]
-            : []
-        ),
-        record: (r) => {
-          log.set(r.sequence, r)
-        }
-      })
-      check()
-      turn.status = "answered"
-    } catch {
-      delete turn.answer
-      if (![...log.values()].some((r) => r.status === "attempted" || r.status === "unknown"))
-        turn.status = s.signal.signal.aborted ? "stopped" : "failed"
+        entries,
+        messageId: submission
+      }
+      try {
+        await history.create(
+          records,
+          details,
+          {
+            route: routeFingerprint,
+            version: DESKTOP_PROJECTION_VERSION,
+            projection: checksum(JSON.stringify([submission, entries, images]))
+          },
+          null,
+          current
+        )
+      } finally {
+        for (const r of records) this.rollback(r.ticket!.token)
+      }
     }
-    turn.evidence = evidence(documents, log)
-    ctx.history.finish(id, number, turn)
-    check()
-    return ctx.history.read(id)
-  }
-}
-
-function evidence(documents: readonly GrantedDocument[], log: Map<number, ReaderReceipt>) {
-  const results: string[] = []
-  for (const r of log.values()) {
-    const n = documents.findIndex((d) => d.revision === r.revision)
-    const name =
-      r.kind === "directory" || n < 0
-        ? "文件目录"
-        : "附件 " +
-          (n + 1) +
-          (r.kind === "figure" ? " · 图 " : " · " + (r.partial ? "检索摘录 " : "")) +
-          r.positions
-            .slice(0, 4)
-            .map((pos) =>
-              r.kind === "figure"
-                ? String(pos)
-                : (documents[n].passages[pos - 1]?.location ?? "片段 " + pos)
+    const item = history.inline(submission)
+    if (!item || item.model !== modelId) return
+    const seal = {
+      route: routeFingerprint,
+      version: DESKTOP_PROJECTION_VERSION,
+      projection: checksum(JSON.stringify([submission, item.entries, item.images]))
+    }
+    const assertCurrent = () => {
+      current()
+      history.verify(item.id, seal)
+    }
+    assertCurrent()
+    return createInlineDocuments({
+      threadId,
+      modelId,
+      routeFingerprint,
+      source: "desktop",
+      vision: item.images,
+      assertCurrent,
+      files: item.entries.map((e, i) => ({
+        ...e,
+        name: item.files[i],
+        load: async (signal) =>
+          (
+            await history.restore(
+              item.id,
+              () => {
+                signal.throwIfAborted()
+                assertCurrent()
+              },
+              i
             )
-            .join("、") +
-          (r.positions.length > 4 ? " 等 " + r.positions.length + " 处" : "")
-    const status =
-      r.status === "confirmed" ? "已确认" : r.status === "rejected" ? "已拒绝" : "结果待核对"
-    results.push(name.slice(0, 256) + " · " + status)
+          )[0].bytes
+      }))
+    })
   }
-  if (!results.length) results.push("未发出请求")
-  else if (![...log.values()].some((r) => r.kind !== "directory" && r.positions.length))
-    results.push("未提供正文或图片")
-  return results
 }

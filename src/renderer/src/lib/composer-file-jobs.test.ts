@@ -1,3 +1,5 @@
+import { resolveSubmissionParts } from "./ordered-submission"
+import { getDraftDocumentTicket } from "./draft-document-tickets"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -97,19 +99,56 @@ describe("ordered composer file jobs", () => {
     expect(orderedComposerFileRows(files(), jobs.snapshot())).toEqual([{ file: files()[0], index: 0 }])
   })
 
-  it("limits explicit Bot original consent to one private picker batch", async () => {
+  it.each(["ok", "removed", "cancelled", "failed", "removed-at-accept"])(
+    "replaces a detached card in place only while it is still current (%s)", async scenario => {
+      const { jobs, api, budget } = fixture()
+      const scope = { kind: "bot" as const, botId: "bot", entry: "bot-private" as const, fairText: true as const }
+      const publish = vi.fn()
+      jobs.configure({ key: "current", scope, budget: () => budget, publish, retract: vi.fn() })
+      const old: FileAttachment = { filename: "report.txt", filePath: "", content: "old", size: 3,
+        originalUnavailable: true, attachmentId: crypto.randomUUID(), mimeType: "text/plain", truncated: false }
+      let current = true
+      Object.assign(api, {
+        select: async () => ({ canceled: scenario === "cancelled", files: [{ filePath: "report.txt", grant: "new" }] }),
+        readDraftDocument: vi.fn()
+      })
+      api.runJob.mockImplementation(async () => {
+        if (scenario === "removed") current = false
+        return { ...old, content: "new", originalUnavailable: undefined, botInputId: "fresh",
+          fairText: true, botDocumentVersion: 1, selectionEntry: "bot-private" }
+      })
+      api.acceptJob.mockImplementation(async () => {
+        if (scenario === "failed") throw new Error("not saved")
+        if (scenario === "removed-at-accept") current = false
+      })
+      const result = jobs.pickBotReplacement(old, 100, () => current)
+      if (scenario === "failed") await expect(result).rejects.toThrow("not saved")
+      else if (scenario !== "ok") expect(await result).toEqual([])
+      else {
+        const [picked] = await result
+        expect(picked).toMatchObject({ attachmentId: old.attachmentId, botInputId: "fresh", content: "new" })
+        expect(getDraftDocumentTicket(picked)).toEqual(api.acceptJob.mock.calls[0][0])
+        expect(getDraftDocumentTicket(old)).toBeUndefined()
+        const parts = [{ type: "text" as const, text: "前" },
+          { type: "attachment" as const, attachmentId: old.attachmentId! }, { type: "text" as const, text: "后" }]
+        expect(resolveSubmissionParts(parts, [picked], "前后", [])).toEqual(parts)
+      }
+      expect(api.cancelJob).toHaveBeenCalledTimes(["failed", "removed"].includes(scenario) ? 1 : 0)
+      expect(publish).not.toHaveBeenCalled()
+      expect(old.content).toBe("old")
+    })
+
+
+  it("keeps private selection on every Bot picker batch", async () => {
     const { jobs, api, budget } = fixture()
     const options = { key: "current", budget: () => budget, publish: vi.fn(), retract: vi.fn() }
     const scope = { kind: "bot" as const, botId: "bot", entry: "bot-private" as const, fairText: true as const }
     const picked = { kind: "selected" as const, filePath: "/file", grant: "one" }
     jobs.configure({ ...options, scope })
-    await jobs.add([picked], undefined, undefined, "bot-original")
-    expect(api.reserveJobs.mock.calls[0][0]).toEqual({ kind: "bot", botId: "bot", fairText: true })
+    await jobs.add([picked])
+    expect(api.reserveJobs.mock.calls[0][0]).toEqual(scope)
     await jobs.add([{ ...picked, grant: "two" }])
     expect(api.reserveJobs.mock.calls[1][0]).toEqual(scope)
-    await expect(jobs.add([upload("drop.txt")], undefined, undefined, "bot-original")).rejects.toThrow("私聊")
-    jobs.configure({ ...options, scope: { ...scope, groupId: "g", entry: "bot-group" } })
-    await expect(jobs.add([picked], undefined, undefined, "bot-original")).rejects.toThrow("私聊")
     expect(api.reserveJobs).toHaveBeenCalledTimes(2)
   })
 

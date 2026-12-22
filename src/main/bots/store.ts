@@ -25,10 +25,13 @@ import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
 import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
-import { assertBotParts, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, frozenBotInputs, groupAttachmentQuestion, selectedBotFiles, textBotFileBlock } from "./attachment-delivery"
+import { enabledSelectionEntry } from "../draft-excerpts"
+import { assertBotParts, botReaderOwner, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, frozenBotInputs, groupAttachmentQuestion, selectedBotFiles, textBotFileBlock } from "./attachment-delivery"
 import { botTaskParts, botV2InputIds, compileBotParts } from "./input-images"
 import type { BotAttachmentDelivery, BotAttachmentPreflight } from "../../shared/bots/contracts"
 import {
+  canRequestWorkOriginal,
+  workOriginalCopy,
   inputAttachmentHash,
   retainedInputFileIds,
   literalWorkAttachments,
@@ -470,15 +473,30 @@ function previewLocations(files: BotInputFile[], scope?: AttachmentDeliveryScope
   })
 }
 
-function groupInputNames(names: unknown, parts: unknown) {
+function groupInputNames(names: unknown, parts: unknown, display: string) {
   if (!names) return {}
   const labels = JSON.parse(String(names)) as { id: string; filename: string | null; infoOnly?: number }[]
-  const files = messageCardOrder(labels, parts ? JSON.parse(String(parts)) : undefined)
+  const layout: import("../../shared/attachment-message-v2").AttachmentPartV2[] | undefined =
+    parts ? JSON.parse(String(parts)) : undefined
+  const files = messageCardOrder(labels, layout)
   const inputFileNames = files.map(file => file.filename)
   if (!inputFileNames.length || !inputFileNames.every((name): name is string =>
     typeof name === "string" && !!name && !/[\\/\0\r\n]/.test(name))) return {}
   const inputFileInfoPositions = files.flatMap((file, index) => file.infoOnly === 1 ? [index] : [])
-  return { inputFileNames, ...(inputFileInfoPositions.length ? { inputFileInfoPositions } : {}) }
+  // Only mark labels reconstructed from the persisted editor layout. Never match user prose.
+  const starts: number[] = []
+  let cursor = 0
+  for (const part of layout ?? []) {
+    const value = part.type === "text" ? part.text : "📎 " + inputFileNames[starts.length]
+    if (!display.startsWith(value, cursor)) break
+    if (part.type === "attachment") starts.push(cursor)
+    cursor += value.length
+  }
+  return {
+    inputFileNames,
+    ...(cursor === display.length && starts.length === inputFileNames.length ? { inputLabelStarts: starts } : {}),
+    ...(inputFileInfoPositions.length ? { inputFileInfoPositions } : {})
+  }
 }
 
 function checkDesktopFileLimits(files: readonly BotInputFile[], excerpts?: BotAttachmentPreflight["excerpts"]) {
@@ -2250,7 +2268,8 @@ export class BotStore {
   createWork(
     input: CreateBotWorkInput,
     source?: BotWorkDispatchSource,
-    workspace?: BotWorkWorkspace
+    workspace?: BotWorkWorkspace,
+    originalApproval?: string
   ): BotWorkReceipt {
     return this.transaction(() => {
       const { bot, sourceThread, mockSource: inboundSource, desktopGroup, ids, mentions, fingerprint, commandId } =
@@ -2296,7 +2315,7 @@ export class BotStore {
           if (quote) this.assertMessageReply(bot.id, goal, quote.reply.id)
           this.insertWorkItem(id, bot.id, sourceThread, input.title.trim(), goal, mockSource, workspace)
           const attachments = source
-            ? this.forwardedInput(source.taskId, input.inputFileIds, id)
+            ? this.forwardedInput(source.taskId, input.inputFileIds, id, undefined, originalApproval)
             : { text: input.attachmentSubmission?.parts ? "" : buildAttachmentMessageParts(desktopFiles.map(file => file.attachment!)).attachmentModelBlocks,
                 ids: desktopFiles.map(file => file.id), attachmentDelivery: undefined, attachmentParts: undefined }
           const assignment = source ? this.workAssignment(this.getTask(source.taskId), goal) : goal + contextText
@@ -2397,7 +2416,8 @@ export class BotStore {
     message: string,
     expectedVersion?: number,
     inputFileIds: readonly string[] = [],
-    pinnedInputs?: ReadonlyMap<string, string>
+    pinnedInputs?: ReadonlyMap<string, string>,
+    originalApproval?: string
   ): BotTask {
     return this.transaction(() => {
       const { task, work, fingerprint } = this.workSend(source, workId, message, expectedVersion, inputFileIds)
@@ -2415,7 +2435,7 @@ export class BotStore {
             )
             this.changed()
           }
-          const attachments = this.forwardedInput(task.id, inputFileIds, workId, pinnedInputs)
+          const attachments = this.forwardedInput(task.id, inputFileIds, workId, pinnedInputs, originalApproval)
           const note = literalWorkAttachments(message.trim())
           const assignment = this.workAssignment(task, note)
           return this.enqueue(
@@ -2458,7 +2478,7 @@ export class BotStore {
       this.skillRouteFingerprint(workId, message, inputFileIds, source), source)
   }
   continueSkillWork(source: BotWorkDispatchSource, workId: string, message: string,
-    inputFileIds: readonly string[] = [], pinnedInputs?: ReadonlyMap<string, string>) {
+    inputFileIds: readonly string[] = [], pinnedInputs?: ReadonlyMap<string, string>, originalApproval?: string) {
     return this.transaction(() => {
       const task = this.getTask(source.taskId)
       this.assertWorkAudience(task, workId)
@@ -2470,7 +2490,8 @@ export class BotStore {
           const reopen = { ...source, callId: `skill-reopen-${callSuffix}`, key: `${source.key}:reopen` }
           this.changeWork(task.botId, workId, work.version, reopen.callId, "continue", reopen)
         }
-        const accepted = this.sendWork({ ...source, callId: `skill-send-${callSuffix}`, key: `${source.key}:send` }, workId, message, undefined, inputFileIds, pinnedInputs)
+        const accepted = this.sendWork({ ...source, callId: `skill-send-${callSuffix}`, key: `${source.key}:send` },
+          workId, message, undefined, inputFileIds, pinnedInputs, originalApproval)
         return { work: this.getWork(task.botId, workId), task: accepted }
       }, source)
     })
@@ -4150,13 +4171,76 @@ export class BotStore {
     return this.groupImageInputs(groupId, JSON.parse(String(row.inputs_json)))
   }
 
-  recordGroupInputAccess(task: BotTask, body: string) {
+  recordGroupInputAccess(task: BotTask, body: string, unchanged = false) {
     const files = this.groupImagesForTask(task)
     const readable = files.filter(file => canReadGroupOriginal(task, file))
-    const ordered = botV2InputIds(task, files, body)
+    const parts = botTaskParts(task)
+    const expected = parts && body ? compileBotParts(task, parts, files).message.trim() : ""
+    const ordered = botV2InputIds(task, files, body, expected)
     const ids = ordered ? readable.filter(f => ordered.includes(f.id)).map(f => f.id) : retainedInputFileIds(readable, body, task)
-    this.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.allowedInputFileIds',json(?)) WHERE id=?",
-      [JSON.stringify(ids), task.id])
+    // Unlike an original-file grant, this proof also covers text-only document projections.
+    const admitted = unchanged && !!expected && body.includes(expected) && body.indexOf(expected) === body.lastIndexOf(expected)
+    this.db.run(`UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.allowedInputFileIds',json(?),
+      '$.attachmentDisplayAdmitted',json(?)) WHERE id=?`, [JSON.stringify(ids), JSON.stringify(admitted), task.id])
+  }
+
+  /** Only the newest attachment turn in this exact desktop audience may supply a follow-up.
+   * Check admission after lookup so a denied or manual submission also fences older documents. */
+  inlineDocumentSource(taskId: string) {
+    const run = this.getTask(taskId)
+    const kind = run.origin.kind
+    if (run.mockSource || run.state !== "running" || run.injectedInto ||
+        (kind !== "user" && kind !== "group") || selectedMainBotSkill(run)) return
+    const bot = this.getBot(run.botId)
+    if (bot.hostId !== "local" || bot.deleting || bot.archived) return
+    if (run.workId) {
+      const work = this.getWork(bot.id, run.workId)
+      if (work.threadId !== run.threadId || work.source || work.audienceKey !== "desktop" ||
+          !work.userControl || work.userControl.stopping || work.deletionPending || work.deletionCommitted ||
+          (work.conversation && work.conversation.state !== "bound")) return
+    } else if (kind === "user" && run.threadId !== bot.threadId) return
+
+    const row = this.rows(`SELECT *,json_extract(origin_json,'$.attachmentDisplayAdmitted') AS admitted
+      FROM bot_tasks WHERE bot_id=? AND thread_id=? AND work_id IS ? AND mock_source_json IS NULL
+        AND rowid <= (SELECT rowid FROM bot_tasks WHERE id=?) AND json_extract(origin_json,'$.kind')=?
+        AND (json_type(origin_json,'$.attachmentDelivery')='object'
+          OR json_array_length(origin_json,'$.inputFileIds')>0 OR json_extract(origin_json,'$.groupInputFiles')=1)
+      ORDER BY rowid DESC LIMIT 1`, [run.botId, run.threadId, run.workId ?? null, taskId, kind])[0]
+    if (row?.admitted !== 1) return
+    const source = this.task(row), origin = source.origin
+    if ((origin.kind !== "user" && origin.kind !== "group") || selectedMainBotSkill(source) ||
+        source.injectedInto || (source.id !== run.id &&
+          (source.state !== "completed" || !origin.attachmentDeliveryConfirmed))) return
+    if (origin.kind === "user" && (origin.imageAdmission === "withdrawn" || origin.attachmentTargetTaskId)) return
+    if (origin.kind === "group" && (origin.attachmentAccessRevoked || run.origin.kind !== "group" ||
+        origin.groupId !== run.origin.groupId || run.threadId !== `group-${origin.groupId}-${bot.id}`)) return
+
+    const scope = origin.attachmentDelivery
+    const selections = scope?.textPlan?.selections
+    const parts = botTaskParts(source)
+    if (!scope?.routeFingerprint || !parts || !selections?.some(item => item.selection.inline) ||
+        botHasNarrowedInput(scope)) return
+    const entry = origin.kind === "group" ? "bot-group" : "bot-private"
+    if (!enabledSelectionEntry({ kind: "bot", botId: bot.id, fairText: true, entry, workId: run.workId,
+      groupId: origin.kind === "group" ? origin.groupId : undefined })) return
+    const owner = botReaderOwner()
+    if (!owner) return
+    const files = origin.kind === "group" ? this.groupImagesForTask(source)
+      : this.inputFiles(bot.id, origin.inputFileIds ?? [])
+    const positions = parts.flatMap(part => part.type === "attachment" ? [part.attachmentId] : [])
+    const documents = positions.flatMap((id, index) => {
+      const choice = selections.find(item => item.inputId === id)?.selection
+      if (!choice?.inline || choice.entry !== entry || choice.text !== "auto" || choice.figures.length)
+        return []
+      const file = files.find(item => item.id === id)
+      if (file?.attachment?.botInlineReader !== owner(id) || file.workId !== run.workId ||
+          file.attachment.fileInfoOnly || file.attachment.filePath) return []
+      return [{ file, position: index + 1 }]
+    })
+    if (!documents.length || documents.length > 8 ||
+        documents.length !== selections.filter(item => item.selection.inline).length) return
+    return { id: source.id, threadId: run.threadId, modelId: scope.modelId,
+      routeFingerprint: scope.routeFingerprint, vision: scope.capability === "vision", documents }
   }
 
   groupOriginalForTask(task: BotTask, inputId: string): BotInputFile {
@@ -4561,6 +4645,30 @@ export class BotStore {
   }
 
   /** Only the current run and its actually injected user inputs can provide files to a dispatch. */
+  /** Resolve the exact user turn again at commit. No grant is persisted on the source. */
+  workTransferRequest(taskId: string, ids: readonly string[]) {
+    const selected = parseBotInputFileIds(ids)
+    const task = this.getTask(taskId)
+    const origin = task.origin
+    const candidates = new Map<string, BotInputFile>()
+    if (origin.kind === "user" && origin.attachmentDisplayAdmitted && origin.allowedInputFileIds &&
+        origin.attachmentSubmission?.parts && origin.attachmentDelivery?.textPlan &&
+        !selectedMainBotSkill(task) && this.hasWorkUserRequest(taskId)) {
+      const files = this.inputFiles(task.botId, origin.inputFileIds ?? [])
+      for (const file of frozenBotInputs(task, files)) {
+        if (selected.includes(file.id) && canRequestWorkOriginal(task, file) &&
+            origin.attachmentSubmission.parts.some(p => p.type === "attachment" && p.attachmentId === file.id))
+          candidates.set(file.id, workOriginalCopy(file))
+      }
+    }
+    for (const file of this.workInputFiles(taskId, selected.filter(id => !candidates.has(id))))
+      candidates.set(file.id, file)
+    const files = selected.map(id => candidates.get(id)!)
+    const fingerprint = createHash("sha256").update(JSON.stringify([taskId,
+      files.map(f => [f.id, f.file, f.blockHash])])).digest("hex")
+    return { files, fingerprint }
+  }
+
   workInputFiles(taskId: string, ids: readonly string[]): BotInputFile[] {
     const selected = parseBotInputFileIds(ids)
     if (!selected.length) return []
@@ -4765,9 +4873,13 @@ export class BotStore {
   }
 
   private forwardedInput(
-    taskId: string, ids: readonly string[] = [], workId?: string, pinnedInputs?: ReadonlyMap<string, string>
+    taskId: string, ids: readonly string[] = [], workId?: string, pinnedInputs?: ReadonlyMap<string, string>,
+    originalApproval?: string
   ): { text: string; ids: string[]; attachmentDelivery?: AttachmentDeliveryScope; attachmentParts?: import("../../shared/attachment-message-v2").AttachmentPartV2[] } {
-    const files = this.workInputFiles(taskId, ids)
+    const request = originalApproval ? this.workTransferRequest(taskId, ids) : undefined
+    if (request && request.fingerprint !== originalApproval)
+      throw new BotError("CONFLICT", "待转交的文件已变化，请重新确认")
+    const files = request?.files ?? this.workInputFiles(taskId, ids)
     const parent = this.getTask(taskId)
     const router = parent.origin.kind === "user" && selectedMainBotSkill(parent) ? parent.origin : undefined
     const scope = router?.attachmentDelivery
@@ -11732,7 +11844,7 @@ export class BotStore {
           authorBotId: row.author_bot_id == null ? null : String(row.author_bot_id),
           text: String(row.text),
           ...(row.attachment_layout === 2 ? { attachmentLayoutVersion: 2 as const } : {}),
-          ...groupInputNames(row.input_names, row.input_parts),
+          ...groupInputNames(row.input_names, row.input_parts, String(row.text)),
           ...(row.has_images && row.author_bot_id == null ? { hasInputImages: true as const } : {}),
           ...(row.delivery_json && row.delivery_json !== "[]" ? {
             attachmentDeliveries: JSON.parse(String(row.delivery_json)) as BotAttachmentDelivery[] } : {}),
@@ -11903,6 +12015,7 @@ export class BotStore {
       const recipients = this.attachmentRecipients(group, targets, input.mentions)
       const scopes = new Map<string, import("../../shared/attachment-delivery").AttachmentDeliveryScope>()
       let visibleText = input.text
+      let activityText: string | undefined
       let visibleMentions = mentions
       if (images) {
         const files = this.groupComposerFiles(group.id, input.inputImageIds!)
@@ -11938,6 +12051,8 @@ export class BotStore {
           let displayOffset = 0
           const adjusted: NonNullable<typeof input.mentions> = []
           const labels = new Map(files.map(file => [file.id, "📎 " + file.file.filename]))
+          activityText = raw.trim() || submission.parts.flatMap(part =>
+            part.type === "attachment" ? [labels.get(part.attachmentId)] : []).join("  ")
           visibleText = ""
           for (const part of submission.parts) {
             const text = part.type === "text" ? part.text : labels.get(part.attachmentId)!
@@ -11997,7 +12112,7 @@ export class BotStore {
           input.literalAttachments || input.attachmentSubmission?.parts ? 2 : null
         ]
       )
-      this.noteActivity("group", group.id, visibleText, false)
+      this.noteActivity("group", group.id, activityText ?? visibleText, false)
       const memberNames = new Map(group.memberIds.map((id) => [id, this.getBot(id).name]))
       const recent = this.groupMessages(group.id, undefined, false)
       const currentOrdinal = recent.find((item) => item.id === input.requestId)!.ordinal

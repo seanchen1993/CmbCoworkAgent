@@ -2,6 +2,7 @@ import { prepareBotFileJob, recoverUnacceptedBotFileJob } from "../bots/file-job
 import { managedRoot, BotImageImportBatch, measureBotDraftImages, previewBotDocument, previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
 import type { BotPreviewScope, PreviewQuery, SentDocumentQuery } from "../../shared/attachment-preview"
 import { decodeChatImage } from "../chat-image-decoder"
+import { botReaderOwner } from "../bots/attachment-delivery"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import { fitDocumentExcerpt, registerBotFileJobAdapter } from "../file-jobs"
 
@@ -751,6 +752,8 @@ export function registerBotFileHandlers(
         (work && (work.source || work.audienceKey !== "desktop")))
       throw new BotError("CONFLICT", "附件不属于当前桌面 Bot 会话")
     const lease = requireThreadMutationLease(threadId)
+    const readerOwner = scope.entry && scope.entry !== "bot-new" && !scope.previewOnly
+      ? botReaderOwner() : undefined
     const assertOwner = () => {
       desktopWindow(event)
       const current = validate()
@@ -789,7 +792,7 @@ export function registerBotFileHandlers(
               current.audienceKey !== "desktop" ||
               (current.conversation && current.conversation.state !== "bound"))))
           throw new Error("请检查当前 Bot 成员和会话控制权")
-        return { name: member.name, endpoint: () => host.desktopReaderEndpoint(target, work?.id) }
+        return { name: member.name }
       },
       assertPreviewInput(id) {
         if (!id || !lookupDraftInput(id)) throw new BotError("CONFLICT", "附件已不属于当前会话")
@@ -869,6 +872,7 @@ export function registerBotFileHandlers(
           if (selectionEntry && !attachment.fileInfoOnly) {
             attachment.selectionEntry = selectionEntry
             attachment.botDocumentVersion = 1
+            attachment.botInlineReader = readerOwner?.(prepared.inputId)
           }
           if (textLimitWithImages && attachment.embeddedImageCount) {
             const limit = await textLimitWithImages(attachment.embeddedImageCount)

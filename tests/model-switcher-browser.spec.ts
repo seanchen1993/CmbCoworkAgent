@@ -407,6 +407,74 @@ async function main(): Promise<void> {
     await page.getByText(/128k 上下文窗口由系统管理/).waitFor()
     assert.equal(await page.locator('input[value="128000"]').isDisabled(), true)
     console.log("PASS Maodou models: editable Pro context, locked Ultra context, fixed names")
+
+    const limits = {
+      maxImages: 3,
+      maxImageBytes: 500000,
+      maxRequestBytes: 5000000,
+      estimatedTokensPerImage: 8192
+    }
+    await page.evaluate(
+      (value) =>
+        (window as unknown as FixtureWindow).modelSwitcherFixture.showCustomSettings(value),
+      limits
+    )
+    const capability = page.getByLabel("端点输入能力")
+    await capability.waitFor()
+    assert.equal(await capability.inputValue(), "vision")
+    assert.equal(await page.getByText("图片输入高级限制（可选）").count(), 0)
+    assert.equal(await page.getByLabel("每次请求最多图片数").count(), 0)
+    const saveCustom = async (count: number) => {
+      await page.getByRole("button", { name: "保存", exact: true }).click()
+      await page.waitForFunction(
+        (expected) =>
+          (window as unknown as FixtureWindow).modelSwitcherFixture.readCustomWrites().length ===
+          expected,
+        count
+      )
+      await settle()
+    }
+    await capability.selectOption("text")
+    await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.failNextCustomSave()
+    )
+    await page.getByRole("button", { name: "保存", exact: true }).click()
+    await page.getByText("模拟保存失败", { exact: true }).waitFor()
+    assert.equal(await capability.inputValue(), "text")
+    await saveCustom(1)
+    assert.equal(await page.getByText("模拟保存失败", { exact: true }).count(), 0)
+    await page.getByRole("button", { name: "Legacy" }).click()
+    assert.equal(await capability.inputValue(), "undeclared")
+    await saveCustom(2)
+    await page.getByRole("button", { name: "Vision" }).click()
+    assert.equal(await capability.inputValue(), "text")
+    await capability.selectOption("vision")
+    await saveCustom(3)
+    await page.getByRole("button", { name: "新增", exact: true }).click()
+    assert.equal(await capability.inputValue(), "text")
+    assert.equal(await capability.locator("option").count(), 2)
+    await capability.selectOption("vision")
+    assert.deepEqual(await capability.locator("option:not([hidden])").allTextContents(), [
+      "仅文字",
+      "文字和图片"
+    ])
+    await page.getByPlaceholder("例如：DeepSeek Chat（生产）").fill("New vision")
+    await page.getByPlaceholder("https://api.example.com/v1").fill("https://example.test/v1")
+    await page.getByPlaceholder("gpt-4o, deepseek-chat, ...").fill("new-vision")
+    await page.locator('input[type="password"]').fill("fixture-key")
+    await saveCustom(4)
+    const writes = await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.readCustomWrites()
+    )
+    assert.deepEqual(
+      writes.map((item) => item.inputModalities),
+      [["text"], undefined, ["text", "image"], ["text", "image"]]
+    )
+    assert.deepEqual(
+      writes.map((item) => item.imageInputLimits),
+      [limits, undefined, limits, undefined]
+    )
+    console.log("PASS custom model capability changes preserve per-model image limits")
   } finally {
     await app.close()
   }

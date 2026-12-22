@@ -477,7 +477,8 @@ function App(): React.JSX.Element {
     rightModule: panelModule,
     sidebarWidth: sidebarCollapsed ? 0 : leftWidth,
     sidebarOutsidePanelWidth: renderedMainView === "thread" ? threadSidebarWidth : 0,
-    threadPreviewSidebarWidth: restoreThreadPreview && renderedMainView === "thread"
+    // The project sidebar is inside the split, unlike the ordinary chat sidebar.
+    threadPreviewSidebarWidth: renderedMainView === "harness" || (restoreThreadPreview && renderedMainView === "thread")
       ? threadSidebarWidth + LEFT_RESIZE_HANDLE_WIDTH : undefined,
     // A docked preview uses the same fullscreen layout in both tool displays.
     previewFullscreenScope: restoreThreadPreview || !rightPanelCollapsed
@@ -1656,7 +1657,9 @@ function App(): React.JSX.Element {
             )}
             {documentOpen && !documentInPanel && (
               <OverlayDrawer open title="文件预览" onClose={closeDocumentPanel} nonModal
-                dockedSidebarWidth={renderedMainView === "thread" ? threadSidebarWidth : 0}>
+                dockedSidebarWidth={renderedMainView === "thread" ||
+                  (renderedMainView === "harness" && !isHarnessAgentFocusActive && !browserFullscreen)
+                  ? threadSidebarWidth : 0}>
                 <DocumentPreviewSlot />
               </OverlayDrawer>
             )}

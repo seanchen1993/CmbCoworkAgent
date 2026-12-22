@@ -1,5 +1,6 @@
+import { IconPopoverButton } from "@/components/ui/icon-popover-button"
 import { useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
-import { useAttachmentQa } from "@/components/chat/useAttachmentQa"
+import { changeDocumentSelection, useDocumentImports, withBotDocumentScope } from "@/lib/attachment-qa"
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
 import { botAttachmentSelections } from "../../../../shared/attachment-selection"
 import type { FileJobScope } from "../../../../shared/file-jobs"
@@ -19,6 +20,7 @@ import { type DraftFigureReader } from "@/components/chat/AttachmentImagePreview
 import { BotGroupMentionInput, type BotGroupInputControl } from "./BotGroupMentionInput"
 import {
   displayedGroupMentions,
+  groupCardBody,
   groupMessageRecipients,
   type BotGroupMention
 } from "@/lib/bot-group-mentions"
@@ -754,6 +756,7 @@ export function BotGroupConversation({
                           question.request.requestId === item.question?.request.requestId
                       )
                     const questionHistory = item.question && botGroupQuestionHistory(item.question)
+                    const cardBody = client.previewFigures ? groupCardBody(item) : item
                     const displayText = item.authorBotId
                       ? splitBotInlineReasoning(item.text).body
                       : item.attachmentLayoutVersion === 2 ? item.text : cleanUserAttachmentContentForDisplay(item.text)
@@ -891,10 +894,13 @@ export function BotGroupConversation({
                                     </span>
                                   </button>
                                 )}
-                                {item.attachmentDeliveries?.map(delivery =>
+                                {item.attachmentDeliveries?.filter(delivery =>
+                                  delivery.status !== "succeeded" || delivery.scope.omittedImages ||
+                                  delivery.scope.textPlan?.partial || delivery.attempt > 1
+                                ).map(delivery =>
                                   <div key={delivery.botId} className="text-xs text-muted-foreground">
-                                    {bots.find(bot => bot.id === delivery.botId)?.name ?? delivery.botId} · {describeDelivery(delivery.scope)} · {
-                                      { pending: "待派发", running: "执行中", succeeded: "已确认", failed: "明确失败", unknown: "结果待核对" }[delivery.status]}
+                                    {bots.find(bot => bot.id === delivery.botId)?.name ?? "已移除的 Bot"} · {describeDelivery(delivery.scope)} · {
+                                      { pending: "等待发送", running: "处理中", succeeded: "已发送", failed: "发送失败", unknown: "请核对是否已送达" }[delivery.status]}
                                     {delivery.attempt > 1 && ` · 第 ${delivery.attempt} 次尝试`}
                                     {delivery.status === "failed" && members.some(member => member.id === delivery.botId &&
                                       !member.archived && !member.deleting) && <button type="button" className="ml-2 underline"
@@ -918,8 +924,8 @@ export function BotGroupConversation({
                                   />
                                 )}
                                 <GroupMessageMarkdown
-                                  message={item}
-                                  text={displayText}
+                                  message={cardBody}
+                                  text={cardBody === item ? displayText : cardBody.text}
                                   bots={bots}
                                   onOpenBot={onOpenBot}
                                   threadId={
@@ -1229,28 +1235,16 @@ function GroupComposer({
     ? botSubmissionParts(draftKey, draft.text, draft.attachments) : undefined
   const requestKey = JSON.stringify({ memberPolicy, catalogPolicy, request: {
     groupId: group.id, userText: draft.text.trim(),
-    ...botAttachmentSelections(draft.attachments),
+    ...botAttachmentSelections(withBotDocumentScope(draft.attachments)),
     inputIds: botPreflightFiles(draft.attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
     targetBotIds: targets, mentions: draft.mentions.map(m => ({ ...m, start: m.start - leading, end: m.end - leading })) } })
   const check = useGroupDeliveryCheck(client, requestKey, recipientError)
-  const attachmentQa = useAttachmentQa({
-    owner: draftKey,
-    scope: jobScope,
-    members: members.filter(bot => !bot.archived && !bot.deleting),
-    files: draft.attachments,
-    blocked: attaching || draft.sending || jobs.blocked || retrying,
-    policy: catalogPolicy
-  })
+  useDocumentImports(draftKey, draft.attachments)
   return (
     <>
-    {attachmentQa.panel && <div className="mx-auto my-3 w-full min-w-0 max-w-3xl px-4">
-      {attachmentQa.panel}
-    </div>}
     <form
       className="bot-group-composer"
-      hidden={attachmentQa.active}
-      inert={attachmentQa.active}
-      onSubmit={attachmentQa.active ? event => event.preventDefault() : send}
+      onSubmit={send}
       onKeyDown={(event) => {
         if (
           event.key === "Escape" &&
@@ -1330,7 +1324,7 @@ function GroupComposer({
               onSelect={!retrying ? selection => {
                 const current = useBotGroupDrafts.getState().drafts[draftKey]
                 if (current !== draft || draft.sending || attaching) return
-                editDraft({ attachments: draft.attachments.map(item => item === file ? { ...item, selection } : item) })
+                editDraft({ attachments: draft.attachments.map(item => item === file ? changeDocumentSelection(item, selection) : item) })
               } : undefined}
               onRemove={() => {
                   if (file.attachmentId && inputRef.current?.removeAttachment?.(file.attachmentId)) return
@@ -1339,25 +1333,21 @@ function GroupComposer({
           })}
         </ul>
       )}
-      {attachmentQa.trigger}
-      {!retrying && draft.attachments.some(file => file.fairText || file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
+      {!retrying && draft.attachments.some(file => file.fairText || file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check} documents={draft.attachments}
         name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       <div
         className="bot-group-composer-fields"
         data-expanded={expandedInput || draft.attachments.length > 0}
       >
-        <button
-          type="button"
+        <IconPopoverButton
           className="bot-icon-button"
           aria-label="添加群附件"
-          title={jobScope?.entry ? "群附件会保存在本机，可在文档预览中调整发送范围" : "添加群附件"}
-          disabled={
-            attaching || draft.sending || draft.attachments.length >= MAX_ATTACHMENT_PICKER_FILES
-          }
+          icon={attaching ? <Loader2 size={18} className="animate-spin" /> : <Plus size={20} />}
+          popoverClassName="max-w-64 leading-relaxed"
+          popoverContent="添加群附件"
+          disabled={attaching || draft.sending || draft.attachments.length >= MAX_ATTACHMENT_PICKER_FILES}
           onClick={() => void attach()}
-        >
-          {attaching ? <Loader2 size={18} className="animate-spin" /> : <Plus size={20} />}
-        </button>
+        />
         <BotGroupMentionInput key={draftKey} layoutKey={draftKey} attachments={draft.attachments}
           pendingAttachmentIds={jobs.rows.filter(row => row.state !== "ready").map(row => row.id)}
           updateAttachments={attachments => editDraft({ attachments })}

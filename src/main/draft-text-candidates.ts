@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto"
+import { INLINE_DOCUMENT_LOCATION } from "../shared/attachment-selection"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS, type FileAttachment } from "../shared/file-attachment"
 import { allocateAttachmentText, fitDocumentExcerpt } from "./attachment-allocation"
-import type { PendingDocumentPreviews } from "./sent-document"
+import type { PendingDocumentPreviews, PreviewOwner } from "./sent-document"
 import { draftSelectionPassage, projectSelection, verifySelection } from "./attachment-selection"
 
 type Seal = (file: FileAttachment) => string
@@ -63,9 +64,11 @@ export class DraftTextCandidates {
   }
 
   allocate(owner: number, draft: string, files: FileAttachment[], budget: number, seal: Seal,
-    previewOnly = false, textOnly = false, pending?: PendingDocumentPreviews): FileAttachment[] {
+    previewOnly = false, textOnly = false, pending?: PendingDocumentPreviews,
+    inline?: ReadonlyMap<string, string>, images?: PreviewOwner): FileAttachment[] {
     const seen = new Set<string>()
     const candidates = files.map(file => {
+      if (file.inlineKey !== undefined || file.selection?.inline !== undefined) throw new Error(invalid)
       const token = file.draftTextToken
       if ((file.selectionEntry || file.selection || file.selectionLocation) &&
           (!token || file.selectionLocation !== undefined)) throw new Error(invalid)
@@ -93,12 +96,24 @@ export class DraftTextCandidates {
     return allocateAttachmentText(selected, budget, textOnly).map((file, position) => {
       if (!file.draftTextToken) return file
       const output = { ...file }
+      // Automatic delivery omits embedded images. Preserve the sealed, pre-projection
+      // document for the local viewer only. Never expand an explicit selection.
+      const original = candidates[position]
+      const localFigures = file.selection?.text === "auto" && !file.selection.figures.length &&
+        Boolean(original.embeddedImages?.length)
       delete output.draftImageOnly
       if (!previewOnly) {
+        const key = inline?.get(file.draftTextToken)
+        if (key && output.selection?.text === "auto" && !output.selection.figures.length) {
+          output.inlineKey = key
+          output.selectionLocation = INLINE_DOCUMENT_LOCATION
+          output.selection = { ...output.selection, inline: true }
+        }
+        delete output.inlineAvailable
         delete output.draftTextToken
         delete output.fairText
-        if (pending && selected[position].content !== output.content &&
-            (output.truncated || !output.content)) output.previewTextKey = randomUUID()
+        if (pending && (localFigures || (selected[position].content !== output.content &&
+            (output.truncated || !output.content)))) output.previewTextKey = randomUUID()
         // textView removed parser-owned labels before budgeting. Keep their positions
         // in the admitted prefix without putting the labels back in the model input.
         const anchors = selected[position].figureAnchors
@@ -114,7 +129,8 @@ export class DraftTextCandidates {
         }
       }
       output.sourceSeal = seal(output)
-      if (output.previewTextKey) pending?.remember(owner, output, selected[position])
+      if (output.previewTextKey) pending?.remember(owner, output, localFigures ? original : selected[position],
+        localFigures ? images : undefined)
       return output
     })
   }

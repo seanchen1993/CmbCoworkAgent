@@ -5,6 +5,9 @@ import { tmpdir } from "node:os"
 import { snapshotBotDeliveryFile } from "./file-copy"
 import { createGroupInputReader } from "./group-delivery"
 import { compileBotParts } from "./input-images"
+import { botReaderOwner } from "./attachment-delivery"
+import * as storage from "../storage"
+import * as indexer from "../desktop-reader/indexer"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
@@ -182,6 +185,74 @@ it.each(["vision", "text"] as const)("gates the original illustrated document by
       await expect(read(0)).rejects.toThrow("授权")
     }
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+it.each(["vision", "text"] as const)("keeps automatic group reads private to the admitted %s recipient", async capability => {
+  const f = fixture()
+  const dir = await mkdtemp(join(tmpdir(), "bot-inline-reader-"))
+  const profile = vi.spyOn(storage, "getUserInfo").mockReturnValue(null)
+  const index = vi.spyOn(indexer, "indexDesktopDocuments")
+  try {
+    const other = f.store.create({ name: "Peer", instructions: "", color: "#123456", modelRef: null })
+    const group = f.store.saveGroup({ name: "Reports", memberIds: [f.bot.id, other.id] })
+    const modelId = "model-" + capability, routeFingerprint = "1".repeat(64)
+    f.store.attachmentEndpoint = () => ({ capability, modelId, routeFingerprint })
+    f.store.attachmentTextBudget = () => 1000
+    const original = "<p>Title</p><p>Hidden tail</p>"
+    const filename = "report.html", path = join(dir, filename), root = join(dir, "private")
+    await mkdir(root)
+    await writeFile(path, original)
+    const signal = new AbortController().signal
+    const snapshot = await snapshotBotDeliveryFile(root, path, signal, dir)
+    const inputId = "input-" + crypto.randomUUID(), entry = "bot-group" as const
+    f.store.retainGroupImage(group.id, { filename, filePath: "", mimeType: "text/html",
+      size: snapshot.size, content: "Title", fairText: true, truncated: true, selectionEntry: entry,
+      botDocumentVersion: 1, botInlineReader: botReaderOwner()!(inputId),
+      embeddedImageCount: 1, embeddedImageSources: [0], textSource: { firstAuthorOffset: 0 }
+    }, snapshot.attachmentPath!, inputId)
+    const selections = [{ inputId, selection: { entry, text: "auto" as const, figures: [], inline: true as const } }]
+    const userText = "Read the tail", inputIds = [inputId], targetBotIds = [f.bot.id]
+    const parts = [{ type: "text" as const, text: userText },
+      { type: "attachment" as const, attachmentId: inputId }]
+    const recipients = f.store.preflightAttachments({ groupId: group.id, userText, targetBotIds, inputIds, selections })
+    f.host.sendGroup({ groupId: group.id, requestId: "read", text: userText, targetBotIds,
+      inputImageIds: inputIds, attachmentSubmission: { parts, recipients, selections, userText } })
+    const task = f.store.pendingConversationTasks(f.bot.id, group.id)[0]
+    await vi.waitFor(() => expect(f.store.getTask(task.id).state).toBe("running"))
+    const compiled = compileBotParts(task, parts, f.host.inputFilesForTask(task.id))
+    expect(compiled.chatImages).toHaveLength(0)
+    expect(compiled.message).not.toContain("Hidden tail")
+    f.host.recordGroupInputAccess(task.id, userText)
+    expect(f.host.inlineDocuments(task.id)).toBeUndefined()
+    f.host.recordGroupInputAccess(task.id, "changed: " + compiled.message, false)
+    expect(f.host.inlineDocuments(task.id)).toBeUndefined()
+    f.host.recordGroupInputAccess(task.id, compiled.message, true)
+    const reader = f.host.inlineDocuments(task.id)!
+    expect(reader).toMatchObject({ source: "bot", modelId, routeFingerprint,
+      vision: capability === "vision", files: [{ name: filename, position: 1, imageCount: 1 }] })
+    await expect(f.host.readGroupInput(task.id, inputId, 0, "utf8")).rejects.toThrow("授权")
+    index.mockImplementation(async ([file]) => {
+      expect(Buffer.from(file.bytes).toString()).toBe(original)
+      return { commitment: "fake", missing: [], documents: [{ name: file.name, sha256: "0".repeat(64),
+        revision: crypto.randomUUID(), completeTail: true, assertCurrent: () => signal.throwIfAborted(),
+        passages: [{ number: 1, location: "end", read: async () => "Hidden tail" }],
+        figures: [{ number: 1, size: 12, readWebp: async () => Buffer.from("RIFF0000WEBP") }] }] }
+    })
+    await writeFile(path, "Edited source")
+    expect((await reader.read({ position: 1, op: "tail" }, signal)).text).toContain("Hidden tail")
+    const image = reader.read({ position: 1, op: "image", figureId: 1 }, signal)
+    if (capability === "vision") expect((await image).image).toContain("data:image/webp")
+    else await expect(image).rejects.toThrow()
+    expect(index).toHaveBeenCalledTimes(1)
+    f.store.saveGroup({ ...group, memberIds: [other.id] }, group)
+    f.store.saveGroup(group, f.store.getGroup(group.id))
+    expect(() => reader.assertCurrent()).toThrow()
+    await expect(reader.read({ position: 1, op: "tail" }, signal)).rejects.toThrow()
+  } finally {
+    profile.mockRestore()
+    index.mockRestore()
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 async function running(f: ReturnType<typeof fixture>) {

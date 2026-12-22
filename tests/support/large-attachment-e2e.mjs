@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import sharp from "sharp"
 import { visualDocx, visualPdf, visualPptx } from "./document-attachment-fixtures.mjs"
-import { checkPagedFigures, selectDocumentImages } from "./file-jobs-e2e.mjs"
+import { checkPagedFigures, selectDocumentImages, waitForPreflight } from "./file-jobs-e2e.mjs"
 
 const mib = 1024 * 1024
 
@@ -82,7 +82,7 @@ export async function verifyChatFormats(context) {
   await page.getByText("D2 chat files", { exact: true }).first().click()
   await warnings.nth(2).waitFor({ timeout: 10000 })
   await editor.press("Enter")
-  await chat.getByText(/模型只能看到文件名和大小/).first().waitFor({ timeout: 5000 })
+  await chat.getByText("请先输入问题，或换成可读取的文件。", { exact: true }).waitFor({ timeout: 5000 })
   assert.equal(await warnings.count(), 3)
   assert.equal(requests.length, 0)
   await add(["Dockerfile", "demo.ts", "report.pdf", "slides.pptx"])
@@ -90,13 +90,16 @@ export async function verifyChatFormats(context) {
   await selectDocumentImages(page, chat, "slides.pptx")
   const question = "D2_CHECK_FORMATS"
   await editor.fill(question)
-  await chat.getByRole("status").filter({ hasText: "deck.bin — 只发送文件名和大小" }).first().waitFor()
-  await chat.getByRole("status").filter({ hasText: "slides.pptx — 发送文档内容和 1 张图" }).first().waitFor()
-  await page.getByText(/模型只能看到文件名和大小/).first().waitFor({ state: "hidden", timeout: 8000 })
+  const status = await waitForPreflight(chat)
+  assert.doesNotMatch(await status.textContent(), /slides\.pptx — 发送文档内容|report\.pdf — 发送文档内容/)
+  await chat.getByText("请先输入问题，或换成可读取的文件。", { exact: true }).waitFor({ state: "hidden", timeout: 8000 })
   assert.equal(await warnings.count(), 3)
-  await chat.getByText("3 个文件只发送文件名和大小", { exact: true }).waitFor()
+  assert.doesNotMatch(await status.innerText(), /只发送文件名和大小|仅发文件名和大小/)
+  for (const name of ["reader.bin", "deck.bin", "opaque.dat"]) {
+    await warnings.filter({ hasText: name }).getByText("仅发文件名和大小", { exact: true }).waitFor()
+  }
   await chat.getByRole("button", { name: "查看文件信息 opaque.dat", exact: true }).click()
-  await page.locator("[data-draft-document-body]").filter({ hasText: "模型看不到文件内容" }).waitFor()
+  await page.locator("[data-draft-document-body]").filter({ hasText: "暂不支持预览此格式" }).waitFor()
   if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({
     path: join(process.env.ATTACHMENT_SCREENSHOTS, "formats.png")
   })
@@ -212,7 +215,7 @@ export async function verifyLargeFileJobs(context) {
     await selectDocumentImages(page, chat, "large.docx")
     const question = "D1 payload evidence"
     await editor.fill(question)
-    await chat.getByRole("status").filter({ hasText: "exact.txt — 发送文字和可读附件内容" }).first().waitFor()
+    await waitForPreflight(chat)
     await editor.press("Enter")
     const match = () => requests.filter(r => r.model === "image-history" &&
       JSON.stringify(r.messages?.filter(m => m.role === "user").at(-1)?.content).includes(question))

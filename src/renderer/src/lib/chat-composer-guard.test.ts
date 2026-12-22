@@ -1,3 +1,4 @@
+import { documentTickets, rememberQaImport } from "./attachment-qa"
 import { attachmentV2WriteEnabled, fairTextEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { releaseDraftText } from "./draft-text"
 import { readFileSync } from "node:fs"
@@ -507,7 +508,8 @@ it.each([
 
 it.each(["unknown", "running", "rejected", "cancelled", "stale", "offline"] as const)(
   "rechecks the scoped receipt before acknowledging a disconnected submission (%s)", async result => {
-    const message = { id: "frozen", chatImages: [{ id: "history-asset" }], imageDelivery: {
+    const message = { id: "frozen", attachmentInputs: { files: [{ inlineKey: "saved-doc" }] },
+      chatImages: [{ id: "history-asset" }], imageDelivery: {
       workspacePath: "/work", incarnation: "inc", frozen: { attachmentDelivery: {} }
     } }
     const currentThreadIdRef = { current: "thread" }
@@ -529,15 +531,17 @@ it.each(["unknown", "running", "rejected", "cancelled", "stale", "offline"] as c
       threadContext: { getThreadState: () => ({ draftAttachments: [] }) }, attachmentImages: vi.fn(),
       toast: { error: vi.fn(), message: vi.fn() },
       deleteQueuedMessage: vi.fn((_id: string, callback: () => void) => callback()),
-      window: { api: { file: { chatImageSubmissionStatus: status, updateImageOwners } } }
+      window: { api: { file: { chatImageSubmissionStatus: status, updateImageOwners, releaseDraftText: vi.fn(async () => {}) } } }
     }
-    const script = ts.transpileModule(`const remove = ${findCallback("handleDeleteQueuedMessage")}`, {
+    const script = ts.transpileModule(`const releaseQueuedOriginals = ${findCallback("releaseQueuedOriginals")}
+      const remove = ${findCallback("handleDeleteQueuedMessage")}`, {
       compilerOptions: { target: ts.ScriptTarget.ES2022 }
     }).outputText
     const remove = new Function(...Object.keys(bindings), script + "\nreturn remove")(...Object.values(bindings))
     await remove(message, true)
     const scope = { threadId: "thread", workspacePath: "/work", incarnation: "inc", messageId: message.id }
     expect(status).toHaveBeenCalledExactlyOnceWith(scope)
+    expect(bindings.window.api.file.releaseDraftText.mock.calls).toEqual(result === "unknown" ? [[["saved-doc"]]] : [])
     expect(bindings.editingImageIds.size).toBe(0)
     expect(bindings.setError).not.toHaveBeenCalled()
     if (result === "unknown") {
@@ -873,6 +877,7 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     MAX_ATTACHMENT_PICKER_FILES,
     MAX_ATTACHMENT_TOTAL_CHARS,
     IconPopoverButton,
+    documentScope: null,
     Plus: () => null,
     Reply: () => null, X: () => null, botReplyDisplayText, cancelBotReply: vi.fn(),
     useHarnessNotifications: () => [],
@@ -998,7 +1003,6 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   const error = vi.fn()
   const bindings = {
     input: "/btw What changed?",
-    attachmentQa: { active: false },
     presentedDelivery: { current: undefined },
     surface: "default",
     desktopBtw: true,
@@ -1084,12 +1088,46 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   return { ...evaluate(...Object.values(bindings), referencedDesignSnapshots), openSideQuestion, error }
 }
 
-it("blocks the ordinary composer and side routing during attachment QA", async () => {
-  const { submit, openSideQuestion } = bindSideSubmit({ attachmentQa: { active: true } })
-  const preventDefault = vi.fn()
-  expect(await submit({ preventDefault })).toBeUndefined()
-  expect(preventDefault).toHaveBeenCalled()
-  expect(openSideQuestion).not.toHaveBeenCalled()
+it("uses the import scope and live ticket for final allocation, excluding typed @paths", async () => {
+  let scope = "", allocation = ""
+  function visit(node: ts.Node) {
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === "importScope")
+      scope = node.initializer!.getText(source)
+    if (ts.isTryStatement(node) && node.tryBlock.getText(source).includes("await window.api.file.allocateDraft("))
+      allocation = node.tryBlock.getText(source)
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  const allocateDraft = vi.fn()
+  const window = { api: { file: { attachmentQa: {}, allocateDraft } } }
+  const fileJobScope = { kind: "thread" as const, threadId: "ordinary", workspacePath: null }
+  const expected = { ...fileJobScope, fairText: true as const, entry: "ordinary" as const }
+  const ticket = { token: crypto.randomUUID(), attachmentId: crypto.randomUUID(), attempt: 1 }
+  const file = { attachmentId: ticket.attachmentId, inlineAvailable: true as const, filename: "demo.txt", size: 5, content: "hello",
+    filePath: "", mimeType: "text/plain", truncated: false, fairText: true as const,
+    selectionEntry: expected.entry, selection: { entry: expected.entry, text: "auto" as const, figures: [] } }
+  vi.stubGlobal("window", window)
+  try {
+    rememberQaImport(file, ticket, expected)
+    const bind = new Function("fileJobScope", "window", "documentTickets", `
+      const currentModel = "m", authoredInput = "q", threadId = "ordinary"
+      const threadContext = { getThreadState: () => ({}) }, documentAccess = true
+      const fairText = true, selectionEntry = "ordinary", importScope = ${scope}
+      return async (resolvedAttachments, attachments) => ${allocation}
+    `)(fileJobScope, window, documentTickets)
+    await bind([file], [file])
+    expect(allocateDraft).toHaveBeenCalledWith(expect.objectContaining(expected), [file], [ticket])
+    await bind([file], [])
+    expect(allocateDraft).toHaveBeenLastCalledWith(expect.objectContaining(expected), [file], undefined)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it("keeps one active composer while legacy attachment records are available", async () => {
+  expect(source.text).not.toMatch(/attachmentQa\.active|useAttachmentQa/)
+  const { submit } = bindSideSubmit({ input: "请总结附件" })
+  expect(await submit({ preventDefault: vi.fn() })).toBe("parent")
 })
 
 it("shows the restored quote and cancellation control without Bot actions", () => {

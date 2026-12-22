@@ -89,7 +89,7 @@ export interface FileJobsApi {
   searchDraft?(scope: FileJobScope, file: FileAttachment, request: DraftSearchRequest): Promise<DraftSearchResult | null>
   readDraftDocument?(ticket: FileJobTicket): Promise<DraftDocumentSnapshot | null>
   releaseDraftDocument?(ticket: FileJobTicket): Promise<void>
-  allocateDraft(scope: FileJobScope, files: FileAttachment[]): Promise<FileAttachment[]>
+  allocateDraft(scope: FileJobScope, files: FileAttachment[], tickets?: FileJobTicket[]): Promise<FileAttachment[]>
   releaseDraftText(tokens: string[]): Promise<void>
   reserveJobs(scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget): Promise<FileJobTicket[]>
   activateJob(ticket: FileJobTicket): Promise<void>

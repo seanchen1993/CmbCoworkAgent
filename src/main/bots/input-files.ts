@@ -10,6 +10,8 @@ import { hashBotFile, MAX_BOT_IMPORT_FILE_BYTES, snapshotBotDeliveryFile } from 
 
 export const workInputPinKey = (workId: string): string => `work-${workId}`
 
+export class WorkOriginalDeclined extends Error {}
+
 /** A private snapshot can back admitted figures without allowing original-file tools. */
 export function restrictBotOriginal(file: BotInputFile) {
   return file.attachment?.fileInfoOnly || !!file.attachment?.selectionEntry ||
@@ -17,11 +19,33 @@ export function restrictBotOriginal(file: BotInputFile) {
     isParsedPagedDocument(file.attachment)
 }
 
+/** An identifier may request a decision. It never grants a read in the source chat. */
+export function canRequestWorkOriginal(task: BotTask, file: BotInputFile) {
+  const a = file.attachment
+  return task.origin.kind === "user" && !task.mockSource && !task.workId && !file.workId &&
+    (a?.selectionEntry === "bot-private" || a?.selectionEntry === "bot-new") &&
+    a.botDocumentVersion === 1 && !a.fileInfoOnly && !isParsedPagedDocument(a) &&
+    (a.selection?.text === "auto" || a.selection?.text === "all") &&
+    !(task.origin.attachmentDelivery?.mode === "text" && hasBotInputImages(file))
+}
+
+/** Only the target's new receipt may expose the snapshot. Keep the upstream text budget. */
+export function workOriginalCopy(file: BotInputFile): BotInputFile {
+  const attachment = { ...file.attachment!, filePath: file.file.filePath }
+  delete attachment.selection
+  delete attachment.selectionEntry
+  delete attachment.selectionLocation
+  delete attachment.botInlineReader
+  delete attachment.botDocumentVersion
+  return { ...file, attachment, blockHash: inputAttachmentHash(attachment) }
+}
+
 export function inputAttachmentHash(attachment: FileAttachment): string {
   return createHash("sha256")
     .update(buildAttachmentMessageParts([attachment]).attachmentModelBlocks.trim())
     .update(attachment.figureAnchors ? "\0figures:" + JSON.stringify(attachment.figureAnchors) : "")
     .update(attachment.botDocumentVersion !== undefined ? "\0bot-parser:" + attachment.botDocumentVersion : "")
+    .update(attachment.botInlineReader ? "\0inline-reader:" + attachment.botInlineReader : "")
     .update(attachment.selectionEntry ? "\0selection:" + JSON.stringify([
       attachment.selectionEntry, attachment.selection, attachment.selectionLocation
     ]) : "")

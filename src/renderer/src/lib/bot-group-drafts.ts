@@ -1,3 +1,4 @@
+import { withBotDocumentScope } from "./attachment-qa"
 import { AttachmentSendCancelled } from "./attachment-confirmation"
 import { attachmentVisualCount } from "../../../shared/attachment-delivery"
 import { botAttachmentSelections } from "../../../shared/attachment-selection"
@@ -248,7 +249,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
     if (visual || parts || draft.attachments.some(file => file.fileInfoOnly)) {
       try {
         const userText = draft.text.trim()
-        const selections = botAttachmentSelections(draft.attachments)
+        const selections = botAttachmentSelections(withBotDocumentScope(draft.attachments))
         const check = (allowTextOnly: boolean) => client.preflightAttachments({
           groupId: group.id, inputIds: botPreflightFiles(draft.attachments, parts).flatMap(f => f.botInputId ? [f.botInputId] : []),
           userText, targetBotIds, mentions: sentMentions, allowTextOnly, ...selections

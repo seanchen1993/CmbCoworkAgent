@@ -34,6 +34,7 @@ import { botHistoryDeliveryScope, botHistoryInputProjection, deleteBotThreadHist
 import { parseBotFileDelivery, parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
 import { getPendingUserInputForThread, submitUserInputResponse } from "../services/user-input"
+import { confirmWorkOriginals } from "./feature-window"
 import { botWorkApprovals } from "./work-approvals"
 import { readForkInputProjections } from "./fork-input-projection"
 import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
@@ -334,6 +335,7 @@ export function getLocalBotHost(): LocalBotHost {
           summaries
         ),
         ...botWorkApprovals,
+        confirmWorkOriginals,
         reclaimImageInputs,
         validateSkillSelection: async (selection) => {
           const { validateExplicitSkillReference } = await import("../agent/standard-thread-turn")

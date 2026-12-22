@@ -1,5 +1,5 @@
 import {
-  attachmentSelectionSchema, automaticFigureCount, usesDraftExcerpt, type AttachmentSelection
+  INLINE_DOCUMENT_LOCATION, attachmentSelectionSchema, automaticFigureCount, usesDraftExcerpt, type AttachmentSelection
 } from "../shared/attachment-selection"
 import { resolveSheetRange } from "../shared/sheet-range"
 import { getDraftExcerpt, resolveDraftSearch } from "./draft-excerpts"
@@ -120,7 +120,7 @@ export function projectSelection(
     ...file,
     filePath: "",
     selection,
-    selectionLocation: location,
+    selectionLocation: selection.inline ? INLINE_DOCUMENT_LOCATION : location,
     content,
     textSource: { firstAuthorOffset: first },
     truncated: file.truncated || (text !== "auto" && text !== "all"),

@@ -70,6 +70,17 @@ export function revokeQaHistory(db: Db, key: QaRevocation) {
   else db.run("DELETE FROM attachment_qa WHERE bot=? OR target=?", [key.bot, key.bot])
 }
 
+/** Metadata-only files and legacy envelopes have no image receipt. They still
+ * replace the active batch. Keep the previous originals manageable in the archive. */
+export function endPriorDocumentAccess(db: Db, thread: string) {
+  db.run(
+    `UPDATE attachment_qa SET info=json_remove(info,'$.messageId')
+    WHERE thread=? AND json_extract(info,'$.inline')=1
+    AND json_type(info,'$.messageId')='text'`,
+    [thread]
+  )
+}
+
 export class QaHistory {
   constructor(
     private db: Db,
@@ -87,7 +98,9 @@ export class QaHistory {
   }
 
   verify(id: string, seal: QaSeal) {
-    if (this.row(id)[1] !== JSON.stringify(seal))
+    const row = this.row(id)
+    const info = JSON.parse(String(row[0]))
+    if ((info.inline && !info.messageId) || row[1] !== JSON.stringify(seal))
       throw new Error("文件解析版本、可读范围或模型配置已改变，请重新添加附件")
   }
 
@@ -108,6 +121,19 @@ export class QaHistory {
       .map(([value]) => JSON.parse(String(value)))
   }
 
+  inline(messageId: string) {
+    const row = this.db.exec(
+      `SELECT info FROM attachment_qa WHERE domain=? AND published=1
+      AND expires>? AND json_extract(info,'$.inline')=1 AND json_extract(info,'$.messageId')=?
+      LIMIT 1`,
+      [this.owner.domain, this.now(), messageId]
+    )[0]?.values[0]
+    if (!row) return
+    return JSON.parse(String(row[0])) as AttachmentQaSummary & {
+      entries: { position: number; imageCount: number }[]
+    }
+  }
+
   read(id: string): AttachmentQaRecord {
     const summary = JSON.parse(String(this.row(id)[0]))
     const rows = this.db.exec("SELECT turn FROM attachment_qa_turns WHERE id=? ORDER BY number", [
@@ -120,14 +146,15 @@ export class QaHistory {
     this.db.run("DELETE FROM attachment_qa WHERE id=? AND domain=?", [id, this.owner.domain])
   }
 
-  async restore(id: string, check: () => void) {
+  async restore(id: string, check: () => void, only?: number) {
     const manifest: { name: string; size: number; sha: string }[] = JSON.parse(
       String(this.row(id)[2])
     )
     const files: QaFile[] = []
     let total = 0
     if (!Array.isArray(manifest) || !manifest.length || manifest.length > 8) throw new Error(denied)
-    for (const { name, size, sha } of manifest) {
+    for (const [index, { name, size, sha }] of manifest.entries()) {
+      if (only !== undefined && index !== only) continue
       if (
         !Number.isSafeInteger(size) ||
         size < 1 ||
@@ -141,7 +168,7 @@ export class QaHistory {
         check()
         const data = this.db.exec(
           "SELECT data FROM attachment_qa_chunks WHERE id=? AND file_no=? AND part=?",
-          [id, files.length, offset / chunk]
+          [id, index, offset / chunk]
         )[0]?.values[0]?.[0]
         if (!(data instanceof Uint8Array) || data.length !== Math.min(size - offset, chunk))
           throw new Error(denied)
@@ -154,6 +181,7 @@ export class QaHistory {
     }
     check()
     this.row(id)
+    if (!files.length) throw new Error(denied)
     return files
   }
 
@@ -161,9 +189,13 @@ export class QaHistory {
   // application's write transaction across a yield or an IPC call.
   async create(
     files: readonly QaFile[],
-    details: Pick<AttachmentQaSummary, "model" | "recipient" | "images">,
+    details: Pick<AttachmentQaSummary, "model" | "recipient" | "images"> & {
+      inline?: true
+      messageId?: string
+      entries?: { position: number; imageCount: number }[]
+    },
     seal: QaSeal,
-    question: string,
+    question: string | null,
     check: () => void
   ) {
     const id = randomUUID()
@@ -184,7 +216,7 @@ export class QaHistory {
       [domain]
     )[0].values[0]
     if (size + Number(used) > limit || Number(count) >= 512 || Number(local) >= 64)
-      throw new Error("附件问答存储已满，请先删除不再需要的问答")
+      throw new Error("本机附件存储已满，请先清理已保存的附件")
     this.db.run(
       `INSERT INTO attachment_qa
       (id,domain,thread,bot,target,group_id,work,expires,size,info,seal,manifest)
@@ -229,7 +261,7 @@ export class QaHistory {
           id
         ])
         if (!this.db.getRowsModified()) throw new Error(denied)
-        this.begin(id, question)
+        if (question !== null) this.begin(id, question)
       })
       return id
     } catch (error) {

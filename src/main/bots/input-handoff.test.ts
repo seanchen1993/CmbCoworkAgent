@@ -53,12 +53,14 @@ async function fixture(
   const project = join(root, "project")
   await mkdir(project)
   const finishes = new Map<string, (state: "completed" | "failed" | "outcome_unknown" | "superseded") => void>()
+  const confirm = vi.fn(async () => true)
   const host: LocalBotHost = new LocalBotHost(store, {
+    confirmWorkOriginals: confirm,
     onAvailable: () => () => {},
     workspaces: useLocalWorkspaces ? localBotWorkspaces :
       { resolve: async () => ({ kind: "directory", path: project }), projects: async () => ({ items: [], nextCursor: null }) },
     acquire: (_bot, task) => ({
-      release() {},
+      release: vi.fn(),
       execute: signal => new Promise(resolve => {
         finishes.set(task.id, state => resolve({ state }))
         const abort = () => resolve({ state: "completed" })
@@ -87,7 +89,7 @@ async function fixture(
       content: `Original file retained in your workspace: ${JSON.stringify(source)}.\n\n${content}`,
       mimeType: "text/plain", size: Buffer.byteLength(content), truncated: false }, snapshot.attachmentPath)
   }
-  return { root, project, db, store, bot, host, pick, finishes }
+  return { root, project, db, store, bot, host, pick, finishes, confirm }
 }
 
 it("hands only hook-approved picker files to both new and continued slash-skill work", async () => {
@@ -125,7 +127,100 @@ it("hands only hook-approved picker files to both new and continued slash-skill 
     await expect(readFile(files[0].file.filePath, "utf8")).resolves.toBe("approved input")
   }
   expect((await call(next, "continue-with-skill", { workId: created.work.id })).task.id).toBe(continued.task.id)
+  expect(f.confirm).toHaveBeenCalledTimes(2)
 })
+
+it.each(["allow", "deny", "changed", "stop", "hook", "slice"])("asks only at dispatch for private documents (%s)", async choice => {
+  const f = await fixture()
+  f.store.attachmentEndpoint = () => ({ capability: "text", modelId: "text" })
+  const picked = await f.pick("data.txt", "immutable")
+  const path = f.store.inputFiles(f.bot.id, [picked.botInputId!])[0].file.filePath
+  const entry = "bot-private" as const
+  const id = f.store.retainInputFile(f.bot.id, { ...picked, filePath: "", content: "immutable",
+    fairText: true, textSource: { firstAuthorOffset: 0 }, selectionEntry: entry, botDocumentVersion: 1 }, path).botInputId!
+  const selections = [{ inputId: id, selection: { entry,
+    text: choice === "slice" ? { start: 0, end: 4 } : "auto" as const, figures: [] } }]
+  const userText = "Edit the source", inputIds = [id]
+  const parts = [{ type: "attachment" as const, attachmentId: id }, { type: "text" as const, text: userText }]
+  const recipients = f.store.preflightAttachments({ botId: f.bot.id, inputIds, selections, userText })
+  const source = f.host.send({ botId: f.bot.id, requestId: "source", inputFileIds: inputIds,
+    message: userText, attachmentSubmission: { userText, parts, recipients, selections } })
+  await vi.waitFor(() => expect(f.store.getTask(source.id).state).toBe("running"))
+  const compiled = compileBotParts(source, parts, f.host.inputFilesForTask(source.id))
+  f.host.recordPreparedInput(source.id, source.id, choice === "hook" ? userText : compiled.prefix + compiled.message)
+  expect(f.confirm).not.toHaveBeenCalled()
+  expect(() => f.store.workInputFiles(source.id, inputIds)).toThrow()
+  const handoff = () => f.host.createWork({ botId: f.bot.id, operationId: "create", title: "Edit",
+    goal: "Edit the source", inputFileIds: inputIds }, { taskId: source.id, callId: "create", key: "create" })
+  if (choice === "deny") f.confirm.mockResolvedValue(false)
+  if (choice === "stop") f.confirm.mockImplementation(async () => { f.host.cancel(source.id); return true })
+  if (choice === "changed") f.confirm.mockImplementation(async () => { await writeFile(path, "tampered"); return true })
+  if (choice === "allow") {
+    const receipt = await handoff()
+    expect((await handoff()).work.id).toBe(receipt.work.id)
+    const origin = receipt.task.origin
+    if (origin.kind !== "work") throw new Error("missing work")
+    const [target] = f.store.inputFiles(f.bot.id, origin.inputFileIds!)
+    expect(target.attachment?.filePath).toBe(path)
+    expect(await readFile(path, "utf8")).toBe("immutable")
+    expect(target.attachment?.selectionEntry).toBeUndefined()
+    await vi.waitFor(() => expect(f.store.getTask(receipt.task.id).state).toBe("running"))
+    f.host.recordPreparedInput(receipt.task.id, receipt.task.id, receipt.task.message)
+    expect(f.store.acceptedDesktopInputFile(receipt.task.id, target.id)?.file.filePath).toBe(path)
+    expect(f.store.acceptedDesktopInputFile(source.id, id)).toBeUndefined()
+    expect(() => f.store.workInputFiles(source.id, inputIds)).toThrow()
+    await f.host.sendWorkWithFiles({ taskId: source.id, callId: "again", key: "again" },
+      receipt.work.id, "Edit again", undefined, inputIds)
+    expect(f.confirm).toHaveBeenCalledTimes(2)
+  } else {
+    await expect(handoff()).rejects.toThrow()
+    if (choice === "deny") await expect(handoff()).rejects.toThrow("再次请求")
+    expect(f.confirm).toHaveBeenCalledTimes(choice === "slice" || choice === "hook" ? 0 : 1)
+    expect(f.store.recentTasks().some(task => task.workId)).toBe(false)
+  }
+})
+
+it.each(["deny", "rename", "stop", "foreign"])(
+  "guards existing work at the tool boundary (%s)", async scenario => {
+    const f = await fixture()
+    const selected = await f.pick("note.txt", "SELECTED_SENTINEL")
+    const foreign = await f.pick("note.txt", "FOREIGN_SENTINEL")
+    const source = f.host.send({ botId: f.bot.id, requestId: "request", inputFileIds: [selected.botInputId!],
+      message: "Create an empty task" + buildAttachmentMessageParts([selected]).attachmentModelBlocks })
+    await vi.waitFor(() => expect(f.store.getTask(source.id).state).toBe("running"))
+    f.host.recordPreparedInput(source.id, source.id, source.message)
+    const tools = createBotWorkTools(source, () => f.host, new AbortController().signal)
+    const call = async (name: string, key: string, args: Record<string, unknown>) => {
+      const tool = tools.find(item => item.name === name)!
+      const result = await tool.invoke({ type: "tool_call", id: key, name,
+        args: { requestKey: key, ...args } }) as { content: string }
+      return JSON.parse(result.content)
+    }
+    const { receipt } = await call("bot_work_create", "create", { title: "Existing", goal: "Draft only" })
+    const workId = receipt.work.id
+    expect(receipt.task.workId).toBe(workId)
+    expect(receipt.task.message).not.toContain("SELECTED_SENTINEL")
+    expect(f.confirm).not.toHaveBeenCalled()
+    const inventory = () => f.db.exec("SELECT id FROM bot_input_files ORDER BY id")
+    const before = inventory()
+    const send = (key: string) => call("bot_work_send", key, { workId, message: "Edit the file",
+      inputFileIds: [scenario === "foreign" ? foreign.botInputId : selected.botInputId] })
+    f.confirm.mockImplementation(async () => {
+      if (scenario === "rename") f.db.run("UPDATE bot_work_items SET title=? WHERE id=?", ["Changed", workId])
+      if (scenario === "stop") f.host.cancel(source.id)
+      return scenario !== "deny"
+    })
+    const result = await send("first")
+    expect(result.receipt).toBeUndefined()
+    if (scenario === "deny") {
+      expect(result.kind).toBe("original-transfer-declined")
+      expect(await send("second")).toMatchObject({ kind: "original-transfer-declined", dispatched: false })
+    } else if (scenario === "rename") expect(result.error).toContain("目标任务已变化")
+    else expect(result.ok).toBe(false)
+    expect(f.confirm).toHaveBeenCalledTimes(scenario === "foreign" ? 0 : 1)
+    expect(inventory()).toEqual(before)
+    expect(f.store.recentTasks().filter(task => task.workId === workId).map(task => task.id)).toEqual([receipt.task.id])
+  })
 
 it.each(["v1", "v2"])("passes selected immutable versions through work tools with replay and no project writes (%s)", async version => {
   const f = await fixture()
@@ -174,6 +269,7 @@ it.each(["v1", "v2"])("passes selected immutable versions through work tools wit
   const resent = JSON.parse((await send.invoke({ type: "tool_call", id: "send-retry", name: send.name, args: sendArgs }) as { content: string }).content).receipt
   expect(resent.id).toBe(sent.id)
   expect(f.store.recentTasks().filter(task => task.workId === created.work.id)).toHaveLength(2)
+  expect(f.confirm).toHaveBeenCalledTimes(2)
 })
 
 it("does not forward an unselected attachment at the beginning of the admitted source", async () => {
@@ -759,8 +855,8 @@ it.each([false, true])("retains exact bytes through multi-hop cleanup without cr
   const [retained] = f.host.inputFilesForTask(sent.id)
   expect(retained.id).not.toBe(f.picker.botInputId)
   expect(retained.file.filePath).toContain(workInputPinStorage(target.work))
-  expect(retained.attachment?.content).toContain(retained.file.filePath)
-  expect(retained.attachment?.content).not.toContain(f.snapshot.attachmentPath)
+  expect(retained.attachment?.content).toContain(JSON.stringify(retained.file.filePath))
+  expect(retained.attachment?.content).not.toContain(JSON.stringify(f.snapshot.attachmentPath))
   const before = await stat(retained.file.filePath)
   expect(before.ino).not.toBe((await stat(f.snapshot.attachmentPath)).ino)
   const again = (await submit("other-repeat", target.work.id, "different-operation")).receipt

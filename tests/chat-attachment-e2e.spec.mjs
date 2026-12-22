@@ -12,7 +12,7 @@ const { submittedAttachmentImages } = requireTypeScript("../src/shared/file-atta
 const { buildAttachmentMessageParts } = requireTypeScript("../src/shared/attachment-message-parts.ts", import.meta.url)
 
 import { visualDocx, visualXlsx, visualPdf, visualPptx } from "./support/document-attachment-fixtures.mjs"
-import { selectDocumentImages, verifyBotJobs, verifyFileJobs, verifyInlineAttachment, verifyProjectJobs } from "./support/file-jobs-e2e.mjs"
+import { waitForPreflight, selectDocumentImages, verifyBotJobs, verifyFileJobs, verifyInlineAttachment, verifyProjectJobs } from "./support/file-jobs-e2e.mjs"
 const root = resolve(import.meta.dirname, "..")
 const desktopQa = process.argv.includes("--desktop-qa")
 const botStopEarly = process.argv.includes("--bot-stop-early")
@@ -77,7 +77,7 @@ try {
   launchFixture = () => _electron.launch({
     executablePath: packaged || (process.platform === "win32"
       ? join(root, "tests/support/electron-launcher.cmd") : env.CMB_E2E_ELECTRON_BIN),
-    args: [...(packaged ? [] : [join(root, "out/main/index.js")]),
+    args: [...(packaged ? [] : [join(root, process.env.CMB_E2E_OUT || "out", "main/index.js")]),
       "--disable-gpu", "--proxy-server=http://127.0.0.1:9", "--user-data-dir=" + join(profile, "electron")],
     cwd: root, env, timeout: 60_000
   })
@@ -287,13 +287,16 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
   let finishPrivate
   const privateReplyGate = new Promise(resolve => { finishPrivate = resolve })
   const skillWorkerGate = new Promise(resolve => { releaseSkillWorker = resolve })
+  const dispatchedTransfers = new Set()
   const server = createServer(async (request, response) => {
     try {
       let raw = ""
       for await (const part of request) raw += part
       const body = JSON.parse(raw)
       modelRequests.push(body)
-      if (desktopQa && body.tools?.some(t => ["read_attachment_text", "view_attachment_image"].includes(t.function?.name))) {
+      if (desktopQa && /D6_[A-Z]+/.test(JSON.stringify(body.messages?.findLast(
+        m => m.role === "user" && !String(m.content).startsWith("<bot_reply_reminder>")
+      )))) {
         const { answerQuestion } = await import("./support/desktop-qa-e2e.mjs")
         answerQuestion(body, response)
         return
@@ -336,7 +339,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         message.content.some(part => part.type === "image_url" &&
           part.image_url.url.startsWith("data:image/webp;base64,")))
       const skillTurn = request.url?.startsWith("/routed/v1/") && body.model === "routed-attachment"
-      const dispatch = skillTurn && body.tool_choice?.function?.name === "bot_skill_dispatch"
+      const transfer = botMatrixOnly && JSON.stringify(latest ?? "").match(/TRANSFER_(DENY|ALLOW)/)?.[0]
+      const original = transfer && !dispatchedTransfers.has(transfer) &&
+        body.tools?.some(t => t.function?.name === "bot_work_create")
+      if (original) dispatchedTransfers.add(transfer)
+      const dispatch = original || (skillTurn && body.tool_choice?.function?.name === "bot_skill_dispatch")
       if (skillTurn && !dispatch && body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
         await skillWorkerGate
       // A group participant may end its task with (pass); this fixture asks for no public artifact.
@@ -345,9 +352,12 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         (fairFiles && raw.includes("D41_GROUP_DELIVERY"))
       const content = livePrivate ? "Private card reply completed." : noPublicReply ? "(pass)" : answer
       // A reused assistant ID replaces the previous answer in checkpoint history.
-      const base = { id: selectionOnly ? "selection-reply-" + modelRequests.length : "inline-image-reply",
+      const base = { id: selectionOnly || transfer ? "selection-reply-" + modelRequests.length : "inline-image-reply",
         created: 1, model: body.model }
-      const toolCall = { id: "call-attachment-dispatch", type: "function", function: {
+      const toolCall = original ? { id: "call-" + transfer, type: "function", function: {
+        name: "bot_work_create", arguments: JSON.stringify({ title: "Edit " + transfer,
+          goal: "WORK_ONLY_" + transfer, requestKey: "edit-" + transfer, inputFileIds: ["document-1"] })
+      } } : { id: "call-attachment-dispatch", type: "function", function: {
         name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection", confirmation: {
           kind: "new", text: "I will inspect the selected report." } }) } }
       const message = dispatch ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content }
@@ -393,9 +403,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const { verifyDesktopQa } = await import("./support/desktop-qa-e2e.mjs")
       return await verifyDesktopQa({ app, page, workspacePath, png: bytes, requests: modelRequests,
         baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
-        restart: async () => {
+        restart: async (seed) => {
           await app.close()
+          seed?.(join(env.CMB_COWORK_AGENT_HOME, "cmbcoworkagent.sqlite"))
           app = await launchFixture()
+          page = await app.firstWindow()
           return app
         } })
     }
@@ -445,8 +457,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     }, { title, workspacePath })
     if (botMatrixOnly) {
       await configureTextEndpoint(page, server.address().port)
-      await verifyBotTextDelivery(page, bytes, modelRequests)
-      await verifyLinkedExcerptDelivery(page, workspacePath, bytes, modelRequests)
+      const { withTransferProbe } = await import("./support/bot-transfer-probe.mjs")
+      await withTransferProbe(app, page, async () => {
+        await verifyBotTextDelivery(page, bytes, modelRequests)
+        await verifyLinkedExcerptDelivery(page, workspacePath, bytes, modelRequests)
+      })
       return
     }
     if (botLibrary) {
@@ -740,6 +755,14 @@ async function verifySelectedSkillHandoff(page, requests) {
 }
 
 async function verifyRoutedBotAttachment(page, png, requests, question, releaseWorker) {
+  await app.evaluate(({ dialog }) => {
+    const previous = dialog.showMessageBox
+    dialog.showMessageBox = async (owner, options) => {
+      if (options?.title !== "转交原文件") return previous.call(dialog, owner, options)
+      dialog.showMessageBox = previous
+      return { response: options.detail.includes("routed.png") ? 1 : 0 }
+    }
+  })
   const state = await page.evaluate(async photo => {
     const api = window.api.bots
     const bot = await api.create({ name: "A2 skill routing", modelRef: "custom:routed-attachment",
@@ -964,18 +987,35 @@ async function verifyBotTextDelivery(page, png, requests) {
   const start = requests.length
   const groupQuestion = "A2 mixed recipient report"
   const privateQuestion = "A2 private report"
-  const state = await page.evaluate(async data => {
+  const state = await page.evaluate(async ({ data, seed }) => {
     const api = window.api.bots
     const make = (name, modelRef) => api.create({ name, modelRef, instructions: "Read the synthetic table",
       color: "#168bea", memoryMode: "disabled" })
     const a = await make("A2 visual", "custom:image-history")
+    if (seed) {
+      const attachmentId = crypto.randomUUID()
+      const before = "BEFORE_EXCERPT", after = "AFTER_EXCERPT"
+      const text = before + after
+      localStorage.setItem("cmb-bot-conversation-draft-v1:" + JSON.stringify(["local", a.id]),
+        JSON.stringify({ version: 2, text, mentions: [], attachments: [{
+          filename: "legacy.txt", filePath: "legacy.txt", originalUnavailable: true,
+          content: "STALE_EXCERPT", size: 13, mimeType: "text/plain", truncated: false, attachmentId
+        }] }))
+      const left = { type: "text", text: before }, right = { type: "text", text: after }
+      localStorage.setItem("bot-editor-v2:private:" + a.threadId, JSON.stringify({
+        parts: [left, { type: "attachment", attachmentId }, right], text, mentions: [], from: 1, to: 1,
+        doc: { type: "doc", content: [{ type: "paragraph", content: [
+          left, { type: "botAttachment", attrs: { attachmentId, label: "附件" } }, right
+        ] }] }
+      }))
+    }
     const b = await make("A2 text", "custom:attachment-text")
     const group = await api.saveGroup({ name: "A2 mixed", memberIds: [a.id, b.id] })
     const upload = (botId, groupId) => api.attachFileBytes(botId,
       [{ fileName: "report.docx", bytes: Uint8Array.from(data).buffer }], 1000, groupId)
     return { a: a.id, b: b.id, group: group.id, groupFiles: await upload(a.id, group.id),
       privateFiles: await upload(b.id), groupRequestId: crypto.randomUUID(), privateRequestId: crypto.randomUUID() }
-  }, Array.from(visualDocx([png, png])))
+  }, { data: Array.from(visualDocx([png, png])), seed: botMatrixOnly })
   const groupIds = state.groupFiles.map(f => f.botInputId)
   const privateIds = state.privateFiles.map(f => f.botInputId)
   const groupBody = groupQuestion + buildAttachmentMessageParts(state.groupFiles, true).attachmentModelBlocks
@@ -1060,6 +1100,9 @@ async function verifyBotTextDelivery(page, png, requests) {
     { filename: "report.docx", bytes: Array.from(visualDocx([png], { imageOnly: true })) }
   ])
   await typeWithFiles(page, input, "Inspect the selected files.")
+  // The smaller, image-only third attachment may parse before the first one.
+  const reports = composer.getByRole("button", { name: "预览文档 report.docx", exact: true })
+  await reports.nth(1).waitFor()
   await selectDocumentImages(page, composer, "report.docx", 2)
   const textLines = ["A2 text：", "附件 1 · report.docx — 仅发送正文和表格，省略 2 张图",
     "附件 2 · direct.png — 不发送这张图片", "附件 3 · report.docx — 文档只有图片，不发送（共 1 张）"]
@@ -1077,6 +1120,30 @@ async function verifyBotTextDelivery(page, png, requests) {
   await page.getByRole("button", { name: "A2 visual", exact: true }).click()
   const privateChat = page.locator('[data-chat-surface="bot"]')
   const privateEditor = privateChat.locator('[role="textbox"][contenteditable="true"]')
+  const checkPrivatePrompt = async (stage) => {
+    await privateEditor.waitFor()
+    const result = await privateEditor.evaluate(el => {
+      const line = el.querySelector("p")
+      const rect = line.getBoundingClientRect()
+      const hit = document.elementFromPoint(rect.left + 6, rect.top + rect.height / 2)
+      return {
+        hint: getComputedStyle(line, "::before").content,
+        expected: JSON.stringify(el.getAttribute("aria-placeholder")),
+        editable: el.contains(hit),
+        overlapping: [...el.closest("[data-bot-composer]").querySelectorAll("[data-composer-actions] button")]
+          .filter(button => {
+            const b = button.getBoundingClientRect()
+            return b.width && b.right > rect.left && b.left < rect.right && b.bottom > rect.top && b.top < rect.bottom
+          }).map(button => button.textContent || button.getAttribute("aria-label"))
+      }
+    })
+    assert.equal(result.hint, result.expected, stage)
+    assert.deepEqual(result.overlapping, [], stage)
+    assert.ok(result.editable, stage)
+    if (process.env.ATTACHMENT_SCREENSHOTS) await privateChat.locator("[data-bot-composer]").screenshot({
+      path: join(process.env.ATTACHMENT_SCREENSHOTS, "private-" + stage + ".png")
+    })
+  }
   const quotaText = "A2 private full-budget document."
   const add = privateChat.getByRole("button", { name: "添加文件", exact: true })
   if (botMatrixOnly) {
@@ -1091,9 +1158,44 @@ async function verifyBotTextDelivery(page, png, requests) {
         }
       }, path)
     }
+    const oldCard = privateChat.getByRole("button", { name: "重新选择原文件 legacy.txt" })
+    await oldCard.waitFor()
+    const beforeCancel = await privateEditor.innerText()
+    await app.evaluate(({ dialog }) => {
+      const previous = dialog.showOpenDialog
+      globalThis.cancelledOldPicker = false
+      dialog.showOpenDialog = async () => {
+        dialog.showOpenDialog = previous
+        globalThis.cancelledOldPicker = true
+        return { canceled: true, filePaths: [] }
+      }
+    })
+    await oldCard.click()
+    await oldCard.click({ trial: true })
+    assert.equal(await app.evaluate(() => globalThis.cancelledOldPicker), true)
+    assert.equal(await privateEditor.innerText(), beforeCancel)
+    await pick("replacement.txt", "FRESH_REPLACEMENT")
+    await privateChat.getByRole("button", { name: "重新选择原文件 legacy.txt" }).click()
+    await privateChat.getByRole("button", { name: "移除附件 replacement.txt" }).waitFor()
+    await waitForPreflight(privateChat)
+    await privateChat.getByRole("button", { name: "发送消息", exact: true }).click()
+    const replaced = () => requests.map(r => JSON.stringify(r.messages?.filter(m => m.role === "user").at(-1)?.content))
+      .find(t => t?.includes("FRESH_REPLACEMENT"))
+    for (let i = 0; i < 300 && !replaced(); i++) await page.waitForTimeout(100)
+    assert.equal(replaced().split("FRESH_REPLACEMENT").length, 2)
+    assert.match(replaced() ?? "", /BEFORE_EXCERPT.*FRESH_REPLACEMENT.*AFTER_EXCERPT/)
+    assert.doesNotMatch(replaced(), /STALE_EXCERPT/)
+    // The greeting is already an assistant row. Wait for this submission's receipt
+    // and for the old draft to clear before checking the empty editor's placeholder.
+    await privateChat.locator('[data-chat-message-row][data-message-role="user"]')
+      .filter({ hasText: "replacement.txt" }).getByText(/已发送/).waitFor({ timeout: 15000 })
+    await privateEditor.locator("p").first().filter({ hasText: /^\s*$/ }).waitFor({ timeout: 5000 })
     await pick("explicit-original.txt", "ONLY_FOR_EXPLICIT_ORIGINAL")
-    await privateChat.getByRole("button", { name: "按原工作流添加可转交原件" }).click()
-    await page.getByRole("button", { name: "同意并选择文件" }).click()
+    await checkPrivatePrompt("empty")
+    await add.hover()
+    assert.equal(await page.getByRole("button", { name: /转交原文件/ }).count(), 0)
+    await add.click()
+    assert.equal(await page.locator("[data-attachment-confirmation]").count(), 0)
     await privateChat.getByRole("button", { name: "移除附件 explicit-original.txt" }).click()
     await pick("quota-text.txt", quotaText.padEnd(25_000, "z"))
     await add.click()
@@ -1105,24 +1207,57 @@ async function verifyBotTextDelivery(page, png, requests) {
   await privateChat.getByRole("button", { name: "移除附件 quota-text.txt" }).waitFor()
   await typeWithFiles(page, privateEditor, " @quota-photo", true)
   await privateChat.getByRole("option", { name: /quota-photo\.png/ }).click()
-  const deliveryDetails = privateChat.getByRole("status").filter({ hasText: "quota-photo.png" }).first()
-  await deliveryDetails.waitFor()
-  if (!await deliveryDetails.locator("details").evaluate(el => el.open))
-    await deliveryDetails.locator("summary").click()
-  assert.ok((await deliveryDetails.innerText()).includes("附件 2 · quota-photo.png — 发送独立图片"),
-    JSON.stringify({ details: await deliveryDetails.innerText(),
-      editor: await privateEditor.evaluate(el => el.innerHTML.slice(0, 900)) }))
-  await deliveryDetails.locator("summary").click()
+  // Picking an @ suggestion starts a file job. The text-only preview can still be idle
+  // until the image becomes a draft card and invalidates the previous preflight.
+  await privateChat.getByRole("button", { name: "预览图片 quota-photo.png", exact: true }).waitFor()
+  const deliveryDetails = await waitForPreflight(privateChat)
+  assert.equal(await privateChat.getByRole("button", { name: "发送消息", exact: true }).isEnabled(), true)
+  assert.doesNotMatch(await deliveryDetails.textContent(), /quota-photo\.png — 发送独立图片/)
   await privateEditor.press("Enter")
-  for (let i = 0; i < 900 && !matches("image-history", quotaText).length; i++)
+  const unexpectedReview = page.getByText("请确认发送内容", { exact: true })
+  for (let i = 0; i < 900 && !matches("image-history", quotaText).length; i++) {
+    assert.equal(await unexpectedReview.isVisible(), false, "Unchanged private @image scope prompted for review")
     await new Promise(resolve => setTimeout(resolve, 100))
+  }
   const photoRequest = matches("image-history", quotaText)[0]?.messages.filter(m => m.role === "user").at(-1)?.content
   assert.ok(Array.isArray(photoRequest), "A private Bot must receive the full-budget excerpt and @photo")
   assert.doesNotMatch(JSON.stringify(photoRequest), /ONLY_FOR_EXPLICIT_ORIGINAL/)
   assert.equal(photoRequest.filter(part => part.type === "image_url").length, 1)
   await privateChat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "quota-photo.png" })
     .getByText(/已发送/).waitFor({ timeout: 90_000 })
+  if (botMatrixOnly) await checkPrivatePrompt("sent")
   await verifyTypedBotWorkspaceFiles(privateEditor, requests, "image-history", typedPrivate, "Read the typed private references.")
+  if (botMatrixOnly) {
+    const { verifyTransfer } = await import("./support/bot-transfer-probe.mjs")
+    const waitIdle = async marker => {
+      for (let i = 0; i < 200; i++) {
+        const tasks = await page.evaluate(async id => (await window.api.bots.snapshot()).tasks
+          .filter(t => t.botId === id && !t.workId).map(t => [t.message, t.state]), state.a)
+        if (tasks.some(([message, status]) => message.includes(marker) && status === "completed") &&
+            !tasks.some(([, status]) => ["running", "queued", "waiting_user"].includes(status))) return
+        await page.waitForTimeout(300)
+      }
+      throw new Error("Bot did not finish " + marker)
+    }
+    await waitIdle("Read the typed private references.")
+    for (const [index, marker] of ["TRANSFER_DENY", "TRANSFER_ALLOW"].entries()) {
+      await privateEditor.waitFor()
+      await dropDeliveryFiles(page, add, [
+        { filename: "sample.txt", bytes: Array.from(Buffer.from("SELECTED_" + marker)) },
+        { filename: "other.txt", bytes: Array.from(Buffer.from("CONTROL_" + marker)) }
+      ])
+      for (const name of ["sample.txt", "other.txt"])
+        await privateChat.getByRole("button", { name: "移除附件 " + name }).waitFor()
+      await typeWithFiles(page, privateEditor, "Create a task to edit the first original " + marker, true)
+      await waitForPreflight(privateChat)
+      await verifyTransfer({
+        app, home: env.CMB_COWORK_AGENT_HOME, botId: state.a, marker, index, requests,
+        send: () => privateChat.getByRole("button", { name: "发送消息", exact: true }).click(),
+        idle: waitIdle
+      })
+      assert.doesNotMatch(await privateChat.innerText(), /任务交办遇到问题/)
+    }
+  }
   await verifyNewChatDeliveryReview(page, png, requests)
   console.log("A2 private and mixed group HTTP scopes, itemized confirmation, failed-recipient retry and durable receipts passed")
 }
@@ -1354,12 +1489,9 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
   }, { port, visual })
   const reportNotice = chat.getByRole("status").filter({ hasText: "authored-report.docx" })
   await changeCapability(true)
-  await reportNotice.filter({ hasText: "发送文档内容和 20 张图" }).waitFor()
+  await reportNotice.waitFor({ state: "hidden" })
+  assert.equal(await (await waitForPreflight(chat)).isVisible(), false)
   const disclosure = reportNotice.locator("summary")
-  await disclosure.waitFor()
-  assert.doesNotMatch(await reportNotice.innerText(), /附件 1 ·/)
-  await disclosure.click()
-  assert.match(await reportNotice.innerText(), /发送文档内容和 20 张图/)
   await changeCapability(false)
   await reportNotice.filter({ hasText: "仅发送正文和表格，省略 20 张图" }).waitFor()
   if (!await reportNotice.locator("details[open]").count()) await disclosure.click()
@@ -1371,7 +1503,8 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
     return previous
   }, model)
   try {
-    await reportNotice.filter({ hasText: "发送文档内容和 20 张图" }).waitFor()
+    await chat.getByText(/本次消息将使用.*处理/).first().waitFor()
+    assert.doesNotMatch(await (await waitForPreflight(chat)).textContent(), /省略 20 张图|发送文档内容/)
     await page.evaluate(() => window.api.routing.setMode("pinned"))
     await reportNotice.filter({ hasText: "仅发送正文和表格，省略 20 张图" }).waitFor()
   } finally {
@@ -1431,14 +1564,15 @@ async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, 
     .filter({ hasText: "附件 2 · plan-picture.png — 不发送这张图片" }).waitFor()
   await chat.getByRole("button", { name: "Attachment text", exact: true }).click()
   await page.getByRole("button", { name: /Image history.*支持图片/ }).click()
-  await notice.filter({ hasText: "附件 1 · mention-plan.docx — 发送文档内容和 2 张图" })
-    .filter({ hasText: "附件 2 · plan-picture.png — 发送独立图片" }).waitFor()
+  await notice.filter({ hasText: "plan-picture.png" }).waitFor({ state: "hidden" })
+  assert.equal(await (await waitForPreflight(chat)).isVisible(), false)
   await chat.getByRole("button", { name: "Image history", exact: true }).click()
   await page.getByRole("button", { name: /Attachment text.*自定义/ }).click()
   await chat.getByRole("button", { name: "移除附件 plan-picture.png" }).click()
   await notice.filter({ hasText: "附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
   await changeCapability(true)
-  await notice.filter({ hasText: "附件 1 · mention-plan.docx — 发送文档内容和 2 张图" }).waitFor()
+  await notice.filter({ hasText: "mention-plan.docx" }).waitFor({ state: "hidden" })
+  assert.equal(await (await waitForPreflight(chat)).isVisible(), false)
   await changeCapability(false)
   await notice.filter({ hasText: "附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图" }).waitFor()
   await checkDeliveryConfirmation(page, composer, ["附件 1 · mention-plan.docx — 仅发送正文和表格，省略 2 张图"], true)
@@ -2112,8 +2246,8 @@ async function submitDocuments(page, drop, composer, files, question) {
     await typeWithFiles(page, composer, question)
     await selectDocumentImages(page, page, "illustrated-report.docx", 1)
     await selectDocumentImages(page, page, "illustrated-report.docx", 20, 1)
-    // Each job becomes ready independently. Submit after the last file's scope is visible.
-    await page.getByRole("status").filter({ hasText: /附件 4 · illustrated-report\.docx .*20 张图/ }).first().waitFor()
+    // Wait for preflight after the final selection, even if there is no visible warning.
+    await waitForPreflight(page)
     await composer.press("Enter")
   } finally {
     await dataTransfer.dispose()
@@ -2361,7 +2495,8 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   const sendImage = async (name, question) => {
     await dropFile(name, bytes)
     await typeWithFiles(page, composer, question)
-    await chat.getByRole("status").filter({ hasText: name + " — 发送独立图片" }).first().waitFor()
+    await chat.getByRole("button", { name: "移除附件 " + name }).waitFor()
+    await waitForPreflight(chat)
     await composer.press("Enter")
   }
 
@@ -2699,7 +2834,7 @@ async function verifyAttachmentCards(page, workspacePath, png, requests, dropCon
   await chat.getByRole("button", { name: "预览图片 图文说明.png" }).waitFor()
   const cards = chat.locator("[data-draft-attachment]")
   await cards.nth(2).waitFor()
-  const status = chat.getByRole("status").filter({ hasText: "图文说明.png — 发送独立图片" }).first()
+  const status = chat.getByRole("status").filter({ hasText: /本次消息将使用/ }).first()
   await status.waitFor()
   const question = stopCards ? stopQuestion : unconfirmed ? disconnectedQuestion : "能看到吗"
   await typeWithFiles(page, editor, question)

@@ -121,6 +121,8 @@ import { BotConversationList } from "./BotConversationList"
 import { BotProfileLabel } from "./BotProfileLabel"
 import { BotBrowserPanel } from "./BotBrowserPanel"
 import { BotFilesPanel } from "./BotFilesPanel"
+import { AttachmentArchive } from "@/components/chat/AttachmentQa"
+import { fairTextEnabled } from "@/lib/attachment-write-rollout"
 import { useBots } from "./use-bots"
 import { useBotReadState } from "./use-bot-read-state"
 import { localBotClient } from "./client"
@@ -206,6 +208,7 @@ function GroupDetails({
   const memoryTrigger = useRef<HTMLButtonElement>(null)
   const members = bots.filter(bot => group.memberIds.includes(bot.id) && !bot.deleting)
   const member = members.find(bot => bot.id === memberId) ?? members[0]
+  const recipients = members.filter(bot => !bot.archived).map(bot => bot.id)
   const returnToDetails = () => {
     setMemoryOpen(false)
     requestAnimationFrame(() => memoryTrigger.current?.focus())
@@ -236,6 +239,12 @@ function GroupDetails({
           </>
         ) : (
           <BotDetailCard label="群聊设置">
+            {client.hostId === "local" && recipients.length > 0 && fairTextEnabled("bot-group") && (
+              <AttachmentArchive
+                scope={{ kind: "bot", entry: "bot-group", fairText: true, groupId: group.id, botId: recipients[0] }}
+                members={recipients}
+              />
+            )}
             <BotDetailRow label="群聊设置" icon={<Settings2 size={16} aria-hidden="true" />}
               description={`${group.memberIds.length} 位 Bot 成员`} onClick={onSettings} />
             {member && <BotDetailRow ref={memoryTrigger} label="管理记忆" icon={<Brain size={16} aria-hidden="true" />}
@@ -3077,6 +3086,18 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                   ) : (
                     <div className="bot-detail-cards">
                       <BotDetailCard label="Bot 设置">
+                        {client.hostId === "local" && !selected.archived && !selected.deleting &&
+                          fairTextEnabled("bot-private") && (!activeWorkId || (
+                            selectedWork?.userControl && !selectedWork.userControl.stopping &&
+                            !selectedWork.source && selectedWork.audienceKey === "desktop" &&
+                            !selectedWork.deletionPending && !selectedWork.deletionCommitted
+                          )) && (
+                          <AttachmentArchive scope={{
+                            kind: "bot", botId: selected.id, threadId: selectedThreadId,
+                            ...(activeWorkId ? { workId: activeWorkId } : {}),
+                            entry: "bot-private", fairText: true
+                          }} />
+                        )}
                         <BotDetailRow label="职责与设置" icon={<Settings2 size={16} aria-hidden="true" />}
                           description={selected.instructions?.trim()} onClick={event => openBotEditor(selected, event.currentTarget)} />
                         <BotDetailRow ref={memoryTriggerRef} label="管理记忆" icon={<Brain size={16} aria-hidden="true" />}

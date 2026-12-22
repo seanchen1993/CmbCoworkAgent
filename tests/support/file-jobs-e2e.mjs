@@ -5,14 +5,24 @@ import { setTimeout as delay } from "node:timers/promises"
 import sharp from "sharp"
 import { visualDocx, visualPdf, visualPptx } from "./document-attachment-fixtures.mjs"
 
+export async function waitForPreflight(root) {
+  const status = root.locator('[data-attachment-preflight][aria-busy="false"]')
+    .filter({ hasNotText: "正在核对所选范围" }).first()
+  await status.waitFor({ state: "attached", timeout: 15000 })
+  assert.doesNotMatch(await status.textContent(), /附件详情|自动文档允许|首轮 ·|发送文字和可读附件内容/)
+  return status
+}
+
 export async function selectDocumentImages(page, chat, filename, count = 1, index = 0) {
   const options = { name: "预览文档 " + filename, exact: true }
   const card = chat.locator("[data-draft-attachment]")
     .filter({ has: page.getByRole("button", options) }).nth(index)
-  await card.getByText(`默认不发 ${count} 张内嵌图`, { exact: true }).waitFor()
+  await card.waitFor()
+  assert.equal(await card.getByText(/默认不发.*内嵌图/).count(), 0)
   await card.getByRole("button", options).click()
   const panel = page.locator("[data-attachment-preview]")
-  const direct = panel.getByRole("button", { name: `原图文直发（${count} 张图）`, exact: true })
+  const direct = panel.getByRole("button", { name: `发送正文和图片（${count} 张图）`, exact: true })
+  await panel.getByRole("button", { name: "调整发送范围", expanded: false }).click()
   await direct.click()
   await card.getByText(`直发正文和 ${count} 张图`, { exact: true }).waitFor()
   await direct.press("Escape")
@@ -204,7 +214,7 @@ async function verifyLostHandoffReply({ app, page, workspacePath, png, requests 
     await page.getByText(title, { exact: true }).first().click()
     await chat.getByRole("button", { name: "移除附件 " + filename, exact: true }).waitFor()
     await selectDocumentImages(page, chat, filename)
-    await chat.getByRole("status").filter({ hasText: filename + " — 发送文档内容和 1 张图" }).first().waitFor()
+    await waitForPreflight(chat)
     assert.equal(await editor.inputValue(), question)
     assert.equal(await chat.getByRole("button", { name: "发送消息", exact: true }).isEnabled(), true)
     assert.equal(await chat.getByRole("button", { name: "重新选择 " + filename, exact: true }).count(), 0)
@@ -435,7 +445,7 @@ async function verifyOrdinaryJobs({ app, page, workspacePath: profileRoot, png, 
     await dispatchFiles(page, editor, [["b-mixed.png", Array.from(png), "image/png"]], "BROWSER_TEXT_316")
     await ready("b-mixed.png").waitFor()
     assert.ok((await editor.inputValue()).endsWith(" BROWSER_TEXT_316"))
-    await chat.getByRole("status").filter({ hasText: "附件 7 · b-mixed.png — 发送独立图片" }).first().waitFor()
+    await waitForPreflight(chat)
     await editor.press("Enter")
     const content = await waitForCall(requests, question, "image-history")
     assert.ok(Array.isArray(content))
@@ -515,8 +525,10 @@ async function dropFormats(page, target, chat, png, name, marker) {
   await chat.getByRole("button", { name: "移除附件 " + name }).waitFor()
   await selectDocumentImages(page, chat, "report.pdf")
   await selectDocumentImages(page, chat, "slides.pptx")
-  for (const text of ["payload.bin — 只发送文件名和大小", "report.pdf — 发送文档内容和 1 张图", "slides.pptx — 发送文档内容和 1 张图"])
-    await chat.getByRole("status").filter({ hasText: text }).first().waitFor()
+  const card = chat.locator("[data-draft-attachment]").filter({ hasText: "payload.bin" })
+  await card.getByText("仅发文件名和大小", { exact: true }).waitFor()
+  const status = await waitForPreflight(chat)
+  assert.doesNotMatch(await status.innerText(), /payload\.bin — 只发送文件名和大小/)
 }
 
 // The red PDF page must precede the blue slide. Count alone misses swapped or duplicated pictures.
@@ -573,11 +585,12 @@ export async function verifyProjectJobs({ page, workspacePath, requests, png, la
     await editor.fill(question + " ")
     await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png]))]])
     await selectDocumentImages(page, chat, filename)
-    await chat.getByRole("status").filter({ hasText: filename + " — 发送文档内容和 1 张图" }).first().waitFor()
+    await waitForPreflight(chat)
     if (formats) await dropFormats(page, editor, chat, png, "settings.toml", "D2_PROJECT_CONFIG")
     if (large) {
       await dispatchFiles(page, editor, [["project.txt", { largeExcerpt: "D1_PROJECT" }]])
-      await chat.getByRole("status").filter({ hasText: "project.txt — 发送文字和可读附件内容" }).first().waitFor()
+      await chat.getByRole("button", { name: "移除附件 project.txt" }).waitFor()
+      await waitForPreflight(chat)
     }
     await editor.press("End")
     await page.keyboard.insertText(after)
@@ -640,13 +653,11 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   await privateChat.locator('[data-chat-message-row][data-message-role="assistant"]')
     .getByText("Image history fixture completed.", { exact: true }).waitFor()
   if (formats) {
-    const original = privateChat.getByRole("button", { name: "按原工作流添加可转交原件", disabled: false })
-    await original.waitFor()
-    await original.press("Enter")
-    const dialog = page.locator("[data-attachment-confirmation]")
-    await dialog.getByText(/文件会保存在本机/).waitFor()
+    const plus = privateChat.getByRole("button", { name: "添加文件", exact: true })
+    await plus.focus()
+    await plus.hover()
+    assert.equal(await page.getByRole("button", { name: /转交原文件/ }).count(), 0)
     await page.keyboard.press("Escape")
-    await dialog.waitFor({ state: "hidden" })
     assert.equal(await privateChat.locator("[data-draft-attachment]").count(), 0)
   }
   await privateEditor.click()
@@ -701,7 +712,13 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   await page.getByRole("button", { name: groupTitle, exact: true }).click()
   const group = page.locator(".bot-group-composer")
   const groupQuestion = "B mixed file job report"
-  assert.equal(await group.getByRole("button", { name: "按原工作流添加可转交原件" }).count(), 0)
+  if (formats) {
+    await group.getByRole("button", { name: "添加群附件" }).hover()
+    await page.getByText("添加群附件", { exact: true }).waitFor()
+    assert.equal(await page.getByText(/群附件会保存在本机/).count(), 0)
+    assert.equal(await page.getByRole("button", { name: "允许 Bot 转交原文件…" }).count(), 0)
+    await page.keyboard.press("Escape")
+  }
   await group.getByRole("textbox").fill(groupQuestion)
   await group.getByRole("textbox").press("End")
   await dispatchFiles(page, group, [["b-group.docx", Array.from(visualDocx([png]))]])
@@ -761,7 +778,8 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
       await dispatchFiles(page, group, [["group-guard.txt", "D42_GROUP_OLD_LINE\nD42_GROUP_TAIL", "text/plain"]])
       await group.locator("[data-draft-attachment]").getByRole("button", { name: "预览文档 group-guard.txt" }).click()
       const panel = page.locator("[data-attachment-preview]")
-      await panel.getByRole("button", { name: "首尾", exact: true }).click()
+      await panel.getByRole("button", { name: "调整发送范围", expanded: false }).click()
+      await panel.getByRole("button", { name: "开头与末尾", exact: true }).click()
       const tail = panel.getByRole("button", { name: "只发末尾这段" })
       await tail.click()
       await group.getByText("仅发末尾选段", { exact: true }).waitFor()
@@ -791,7 +809,20 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
     await privateChat.getByRole("button", { name: "预览图片 cancel.png" }).waitFor()
     await privateChat.getByRole("button", { name: "移除附件 cancel.docx" }).waitFor()
     await privateEditor.fill(stopQuestion)
-    await privateChat.getByRole("status").filter({ hasText: "cancel.png — 发送独立图片" }).waitFor()
+    await waitForPreflight(privateChat)
+    await privateChat.evaluate(chat => {
+      const seen = new Set()
+      const capture = () => {
+        for (const marker of ["图片消息正在处理", "附件投递结果待核对", "代理出错"])
+          if (chat.innerText.includes(marker)) seen.add(marker)
+      }
+      const observer = new MutationObserver(capture)
+      observer.observe(chat, { childList: true, subtree: true, characterData: true })
+      globalThis.stopFeedback = () => {
+        observer.disconnect()
+        return { seen: [...seen], connected: chat.isConnected }
+      }
+    })
     const start = Date.now()
     await privateEditor.press("Enter")
     const stop = privateChat.getByRole("button", { name: "停止生成" })
@@ -821,6 +852,9 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
       assert.equal(callsFor(requests, stopQuestion).length, calls)
     }
     await checkStopped()
+    const feedback = await page.evaluate(() => globalThis.stopFeedback())
+    console.log("Bot stop DOM feedback", feedback)
+    assert.deepEqual(feedback, { seen: [], connected: true })
     if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({
       path: join(process.env.ATTACHMENT_SCREENSHOTS, "bot-stopped.png")
     })
@@ -850,7 +884,9 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
       const preview = privateChat.locator("[data-draft-attachment]")
         .getByRole("button", { name: "预览文档 private-guard.txt" })
       await preview.waitFor()
+      await waitForPreflight(privateChat)
       await privateEditor.fill("D42_CONFIRMED_STOP")
+      await privateChat.locator('button[type="submit"][aria-label="发送消息"]:enabled').waitFor()
       await privateEditor.press("Enter")
       const previous = await waitForCall(requests, "D42_CONFIRMED_STOP", "image-history")
       assert.match(JSON.stringify(previous), /D42_OLD_PRIVATE_LINE/)
@@ -860,7 +896,8 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
       await dispatchFiles(page, privateEditor, [document])
       await preview.click()
       const panel = page.locator("[data-attachment-preview]")
-      await panel.getByRole("button", { name: "首尾", exact: true }).click()
+      await panel.getByRole("button", { name: "调整发送范围", expanded: false }).click()
+      await panel.getByRole("button", { name: "开头与末尾", exact: true }).click()
       const tail = panel.getByRole("button", { name: "只发末尾这段" })
       await tail.click()
       await privateChat.getByText("仅发末尾选段", { exact: true }).waitFor()
@@ -942,7 +979,7 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
   } else {
     // Enter before the debounced second selection is displayed can correctly
     // require consent to the change from one to two document images.
-    await composer.getByRole("status").filter({ hasText: "报告二.docx — 发送文档内容和 1 张图" }).waitFor()
+    await waitForPreflight(composer)
   }
   if (process.env.ATTACHMENT_SCREENSHOTS) await composer.screenshot({
     path: join(process.env.ATTACHMENT_SCREENSHOTS, kind + "-typed.png")
@@ -991,12 +1028,14 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
       assert.match(JSON.stringify(body), /Row 1/)
       await check()
       await checkActive("正在等待模型响应")
+      console.log("Private Bot waiting without queue before reply")
       if (process.env.ATTACHMENT_SCREENSHOTS) await page.screenshot({
         path: join(process.env.ATTACHMENT_SCREENSHOTS, "bot-live.png")
       })
     } finally { releasePrivate() }
     try {
       await checkActive("正在生成回复")
+      console.log("Private Bot streaming without queue before completion")
       await check()
     } finally { finishPrivate() }
     await page.locator('[data-chat-surface="bot"]').getByText("Private card reply completed.",
@@ -1092,7 +1131,7 @@ export async function verifyInlineAttachment({ page, threadId, title, png, reque
     await restored.getByRole("button", { name: "移除附件 ordered.png" }).waitFor()
     const restoredEditor = restored.locator("textarea.composer-textarea")
     assert.equal(await restoredEditor.inputValue(), value)
-    await restored.getByRole("status").filter({ hasText: "ordered.png — 发送独立图片" }).first().waitFor()
+    await waitForPreflight(restored)
     await restored.getByRole("button", { name: "发送消息", exact: true }).click()
     console.log("A new Electron process recovered the editable text and its image position")
   } else await editor.press("Enter")

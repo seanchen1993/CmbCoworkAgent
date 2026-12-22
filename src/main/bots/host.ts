@@ -3,6 +3,7 @@ import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared
 import { getThreadCore } from "../db"
 import { assertBotParts, botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
 import { desktopSendReceipt } from "./attachment-projection"
+import { createInlineDocuments } from "../desktop-reader/inline"
 import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode, getStoredBotContextBudget } from "../storage"
@@ -27,7 +28,7 @@ import type {
 import type { AgentRunTerminal } from "../agent/agent-run-service"
 import { botInputImageCount, botPreviewBudget, storedBotFigureSizes } from "../../shared/bots/input-files"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
-import { inputFileSnapshot, pinTransferredBotInputFile, retainedInputFileIds, verifyInputFiles } from "./input-files"
+import { inputFileSnapshot, pinTransferredBotInputFile, retainedInputFileIds, verifyInputFiles, WorkOriginalDeclined } from "./input-files"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import { hashBotFile } from "./file-copy"
 import type { BotHistoricalDeliveryReference, BotHistoricalDeliveryUse } from "./delivery-receipt"
@@ -153,6 +154,9 @@ export interface BotRunLease {
 }
 
 export interface BotRunPort {
+  confirmWorkOriginals?(request: {
+    bot: string; title: string; existing: boolean; files: string[]
+  }, signal: AbortSignal): Promise<boolean>
   reclaimImageInputs?(): Promise<void>
   independentResultPublication?: boolean
   workHistory?: BotWorkHistoryPort
@@ -624,6 +628,7 @@ export class LocalBotHost {
     expectedVersion?: number,
     inputFileIds: readonly string[] = []
   ) {
+    if (inputFileIds.length) throw new BotError("CONFLICT", "转交原文件需要用户确认")
     const task = this.workToolSource(source.taskId)
     if (!this.store.hasWorkUserRequest(task.id))
       throw new BotError("CONFLICT", "只有当前用户明确指令可以转达工作消息")
@@ -647,18 +652,58 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "只有当前用户明确指令可以转达工作消息")
     return this.withVerifiedWorkInputs(source, workId, inputFileIds,
       () => this.store.workSendReceipt(source, workId, message, expectedVersion, inputFileIds),
-      pins => this.store.sendWork(source, workId, message, expectedVersion, inputFileIds, pins),
+      (pins, approval) => this.store.sendWork(source, workId, message, expectedVersion, inputFileIds, pins, approval),
       admitted => this.publishWorkSend(admitted))
   }
+  private readonly originalDecisions = new WeakMap<AbortSignal, { pending: boolean; denied: Set<string> }>()
+
+  private async approveWorkOriginals(task: BotTask, ids: readonly string[], title: string,
+    existing: boolean, signal: AbortSignal) {
+    const request = this.store.workTransferRequest(task.id, ids)
+    const state = this.originalDecisions.get(signal) ?? { pending: false, denied: new Set<string>() }
+    this.originalDecisions.set(signal, state)
+    if (state.pending || ids.some(id => state.denied.has(id)))
+      throw new WorkOriginalDeclined("尚未获得授权，请勿再次请求转交原文件。")
+    state.pending = true
+    let allowed = false
+    try {
+      signal.throwIfAborted()
+      const parts = task.origin.kind === "user" ? task.origin.attachmentSubmission?.parts : undefined
+      const order = parts?.flatMap(part => part.type === "attachment" ? [part.attachmentId] : []) ?? []
+      const files = request.files.map(file => {
+        const position = order.indexOf(file.id)
+        const prefix = position < 0 ? "" : "消息中第 " + (position + 1) + " 个附件　"
+        return prefix + file.file.filename + "（" + file.file.size.toLocaleString() + " 字节）"
+      })
+      allowed = await this.runtime.confirmWorkOriginals?.({
+        bot: this.getBot(task.botId).name, title, existing, files
+      }, signal) === true
+      signal.throwIfAborted()
+      this.workToolSource(task.id)
+      if (!allowed) throw new WorkOriginalDeclined("未转交原文件。请继续聊天，不要重试或改用文件路径。")
+      return request
+    } finally {
+      state.pending = false
+      if (!allowed) for (const id of ids) state.denied.add(id)
+    }
+  }
+
   private async withVerifiedWorkInputs<T>(
     source: BotWorkDispatchSource, workId: string, inputFileIds: readonly string[],
-    replay: () => T | undefined, commit: (pins?: ReadonlyMap<string, string>) => T, onCommit: (receipt: T) => void
+    replay: () => T | undefined, commit: (pins?: ReadonlyMap<string, string>, approval?: string) => T,
+    onCommit: (receipt: T) => void
   ) {
     const task = this.workToolSource(source.taskId)
     const receipt = replay()
     if (receipt) return receipt
     const signal = this.active.get(source.taskId)!.controller.signal
-    const files = this.store.workInputFiles(source.taskId, inputFileIds)
+    const targetTitle = this.getWork(task.botId, workId).title
+    const { files, fingerprint } = await this.approveWorkOriginals(task, inputFileIds, targetTitle, true, signal)
+    const dispatch = (pins?: ReadonlyMap<string, string>) => {
+      if (this.getWork(task.botId, workId).title !== targetTitle)
+        throw new BotError("CONFLICT", "目标任务已变化，请重新确认")
+      return commit(pins, fingerprint)
+    }
     const transfers = new Set(files.filter(file => botInputNeedsLifetimePin(file, workId)).map(file => file.id))
     if (!transfers.size) {
       await verifyInputFiles(files, signal)
@@ -666,7 +711,7 @@ export class LocalBotHost {
       this.workToolSource(source.taskId)
       const prior = replay()
       if (prior) return prior
-      const admitted = commit()
+      const admitted = dispatch()
       onCommit(admitted)
       return admitted
     }
@@ -689,7 +734,7 @@ export class LocalBotHost {
         }
         signal.throwIfAborted()
         this.workToolSource(source.taskId)
-        admitted = commit(pinnedInputs)
+        admitted = dispatch(pinnedInputs)
       } catch (error) {
         await Promise.all([...createdPaths].map(path => realpath(path).then(async actual => {
           if (actual === path) await rm(path, { force: true })
@@ -870,8 +915,8 @@ export class LocalBotHost {
     return task
   }
 
-  recordGroupInputAccess(taskId: string, body: string) {
-    this.store.recordGroupInputAccess(this.runningGroupInputTask(taskId), body)
+  recordGroupInputAccess(taskId: string, body: string, unchanged = false) {
+    this.store.recordGroupInputAccess(this.runningGroupInputTask(taskId), body, unchanged)
   }
 
   async readGroupInput(taskId: string, inputId: string, offset: number, encoding: "utf8" | "base64") {
@@ -896,6 +941,48 @@ export class LocalBotHost {
       return { filename: file.file.filename, size: bytes.length, encoding, offset,
         content: bytes.subarray(offset, end).toString(encoding), nextOffset: end < bytes.length ? end : null }
     } finally { await opened.handle.close() }
+  }
+
+  inlineDocuments(taskId: string) {
+    const run = this.active.get(taskId)
+    if (!run || process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1") return
+    const resolve = () => {
+      this.requireRunning()
+      if (this.active.get(taskId) !== run || run.controller.signal.aborted) return
+      return this.store.inlineDocumentSource(taskId)
+    }
+    try {
+      const source = resolve()
+      if (!source) return
+      const { threadId, modelId, routeFingerprint, vision, documents } = source
+      const files = documents.map(({ file, position }) => {
+        inputFileSnapshot(file)
+        return {
+          name: file.file.filename, position, imageCount: botInputImageCount(file),
+          load: async (signal: AbortSignal) => {
+            const { readVerifiedBotInput } = await import("./image-import")
+            return new Uint8Array(await readVerifiedBotInput(file, signal))
+          }
+        }
+      })
+      return createInlineDocuments({
+        threadId, modelId, routeFingerprint, vision, files, source: "bot",
+        assertCurrent() {
+          const now = resolve()
+          if (!now || now.id !== source.id || now.routeFingerprint !== routeFingerprint ||
+              now.modelId !== modelId || now.vision !== vision || now.threadId !== threadId ||
+              now.documents.length !== documents.length || now.documents.some(({ file, position }, i) => {
+                const original = documents[i].file
+                return position !== documents[i].position || file.id !== original.id ||
+                  file.blockHash !== original.blockHash || file.file.filePath !== original.file.filePath
+              }))
+            throw new BotError("CONFLICT", "此任务的附件读取权限已失效")
+        }
+      })
+    } catch {
+      // A revoked or unavailable previous input cannot block a normal text turn.
+      return
+    }
   }
 
   validateFrozenAttachmentAccess(taskId: string) {
@@ -988,7 +1075,7 @@ export class LocalBotHost {
     this.skillForDispatch(task, source)
     return this.withVerifiedWorkInputs(source, workId, inputFileIds,
       () => this.store.skillRouteReceipt(source, workId, message, inputFileIds),
-      pins => this.store.continueSkillWork(source, workId, message, inputFileIds, pins),
+      (pins, approval) => this.store.continueSkillWork(source, workId, message, inputFileIds, pins, approval),
       receipt => this.publishWorkSend(receipt.task))
   }
   /** Available only while remove() owns the deleting fence; never exposed through renderer reads. */
@@ -1768,8 +1855,12 @@ export class LocalBotHost {
       : await this.runtime.workspaces?.resolve(input.botId, input.workspace)
     this.requireRunning()
     if (source) this.workToolSource(source.taskId)
-    if (source && input.inputFileIds?.length) {
-      await verifyInputFiles(this.store.workInputFiles(source.taskId, input.inputFileIds), this.active.get(source.taskId)!.controller.signal)
+    let originalApproval: string | undefined
+    if (source && task && input.inputFileIds?.length) {
+      const signal = this.active.get(source.taskId)!.controller.signal
+      const request = await this.approveWorkOriginals(task, input.inputFileIds, input.title, false, signal)
+      await verifyInputFiles(request.files, signal)
+      originalApproval = request.fingerprint
       this.workToolSource(source.taskId)
     }
     if (!source && input.explicitSkill && input.inputFileIds?.length) {
@@ -1780,7 +1871,7 @@ export class LocalBotHost {
       await this.runtime.validateSkillSelection(input.explicitSkill)
       this.requireRunning()
     }
-    const receipt = this.store.createWork(input, source, workspace)
+    const receipt = this.store.createWork(input, source, workspace, originalApproval)
     this.changed()
     this.wake()
     return forCaller(receipt)
@@ -2138,11 +2229,6 @@ export class LocalBotHost {
   assertDesktopReaderReady() {
     this.requireRunning()
     this.store.flushQaCleanup()
-  }
-
-  desktopReaderEndpoint(botId: string, workId?: string) {
-    this.requireRunning()
-    return this.store.attachmentEndpoint!(this.getBot(botId), workId ? this.getWork(botId, workId) : null, false)
   }
 
   workspaceMentionEndpoint(botId: string, workId?: string) {

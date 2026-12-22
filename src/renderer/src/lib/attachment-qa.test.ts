@@ -1,11 +1,19 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { AttachmentQaApi, AttachmentQaRecord } from "../../../shared/attachment-qa"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
-import { QaTurns } from "../components/chat/AttachmentQa"
-import { AttachmentQaSession, qaDraft, releaseQaImports, rememberQaImport } from "./attachment-qa"
+import { QaTurns } from "../components/chat/LegacyAttachmentTurns"
+import {
+  listArchiveEntries,
+  changeDocumentSelection,
+  documentBatchWarning,
+  documentTickets,
+  releaseQaImports,
+  rememberQaImport,
+  withBotDocumentScope
+} from "./attachment-qa"
 import { getDraftDocumentTicket, rememberDraftDocument } from "./draft-document-tickets"
 
 const scope: FileJobScope = {
@@ -15,7 +23,7 @@ const scope: FileJobScope = {
   entry: "ordinary",
   fairText: true
 }
-const target = { scope }
+
 const ready = {
   files: ["<img src=hidden>"],
   recipient: "A",
@@ -37,12 +45,15 @@ function draft(fields: Partial<FileAttachment> = {}) {
   const attachmentId = crypto.randomUUID()
   const file: FileAttachment = {
     filename: "同名.txt",
+    inlineAvailable: true,
     filePath: "",
     mimeType: "text/plain",
     size: 12,
     truncated: false,
     content: "不要传输原始内容",
     draftTextToken: crypto.randomUUID(),
+    selectionEntry: "ordinary",
+    selection: { entry: "ordinary", text: "auto", figures: [] },
     attachmentId,
     ...fields
   }
@@ -54,144 +65,157 @@ function mockApi() {
     list: vi.fn(async () => [record]),
     read: vi.fn(async () => record),
     remove: vi.fn(async () => {}),
-    close: vi.fn(async () => {}),
-    release: vi.fn(async () => {}),
-    prepare: vi.fn<AttachmentQaApi["prepare"]>(async () => ready),
-    ask: vi.fn<AttachmentQaApi["ask"]>(async () => record)
+    release: vi.fn(async () => {})
   } satisfies AttachmentQaApi
 }
 afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe("desktop attachment QA draft", () => {
-  it("imports single images by the live ticket and never grants a cloned or restored descriptor", () => {
-    const image = { id: "staged", filename: "同名.png", width: 1, height: 1 }
-    const { file, ticket } = draft({ image, filename: image.filename, draftTextToken: undefined })
-    rememberQaImport(file, ticket, scope)
-    expect(qaDraft([file], "ordinary").tickets).toEqual([ticket])
-    expect(qaDraft([{ ...file }], "ordinary").tickets).toEqual([])
-    const other = draft({ botInputId: "B", filename: image.filename })
-    rememberQaImport(other.file, other.ticket, {
-      kind: "bot",
-      botId: "B",
-      entry: "bot-private",
-      fairText: true
-    })
-    expect(qaDraft([other.file], "bot-private").tickets).toEqual([other.ticket])
-    expect(JSON.stringify(other.file)).not.toContain(other.ticket.token)
+describe("automatic document imports", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", { api: { file: { attachmentQa: mockApi() } } })
   })
 
-  it("revokes on removal or immutable re-selection, even while undo retains preview proofs", () => {
-    const api = mockApi()
-    vi.stubGlobal("window", { api: { file: { attachmentQa: api, readDraftDocument: vi.fn() } } })
+  it("keeps direct delivery when the reader is disabled", () => {
+    vi.stubGlobal("window", { api: { file: {} } })
+    const { file, ticket } = draft()
+    rememberQaImport(file, ticket, scope)
+    expect(documentTickets([file])).toEqual([])
+    expect(documentBatchWarning([file])).toBeUndefined()
+  })
+  it("allows only presented live cards and never serialized, copied or submit-time imports", () => {
     const a = draft(),
       b = draft()
-    for (const { file, ticket } of [a, b]) {
-      rememberDraftDocument(file, ticket)
-      rememberQaImport(file, ticket, scope)
-    }
-    const files = [a.file, b.file]
-    expect(qaDraft(files, "ordinary").tickets).toEqual([a.ticket, b.ticket])
-    releaseQaImports(files, [b.file])
-    expect(api.release).toHaveBeenCalledExactlyOnceWith(a.ticket)
-    expect(qaDraft(files, "ordinary").tickets).toEqual([])
-    expect(qaDraft([b.file], "ordinary").tickets).toEqual([b.ticket])
-    releaseQaImports(
-      [b.file],
-      [{ ...b.file, selection: { text: "tail", figures: [], entry: "ordinary" } }]
-    )
-    expect(api.release).toHaveBeenLastCalledWith(b.ticket)
-    expect(getDraftDocumentTicket(a.file)).toBe(a.ticket)
-    expect(getDraftDocumentTicket(b.file)).toBe(b.ticket)
+    for (const { file, ticket } of [a, b]) rememberQaImport(file, ticket, scope)
+    expect(documentTickets([a.file, b.file], [a.file])).toEqual([a.ticket])
+    expect(documentTickets([{ ...a.file }, JSON.parse(JSON.stringify(b.file))])).toEqual([])
+    expect(JSON.stringify(a.file)).not.toContain(a.ticket.token)
+    expect(documentBatchWarning([a.file])).toBeUndefined()
+    expect(documentBatchWarning([{ ...a.file }])).toBeUndefined()
   })
 
-  it("refuses the entire batch when a card is manual, a transfer, metadata-only or bot-new", () => {
-    const bad: FileAttachment[] = [
-      draft({ fileInfoOnly: true }).file,
-      draft({ botInputId: "legacy" }).file,
-      draft({ selectionEntry: "bot-new" }).file
-    ]
-    for (const text of ["all", "head", "tail", "none", { sheet: 1, range: "A1:B2" }] as const) {
-      const { file, ticket } = draft({
-        selection: { entry: "ordinary", text, figures: text === "none" ? [1] : [] }
-      })
+  it("keeps the first eight eligible documents readable and sends the rest directly", () => {
+    const docs = Array.from({ length: 9 }, () => {
+      const { file, ticket } = draft()
       rememberQaImport(file, ticket, scope)
-      bad.push(file)
+      return file
+    })
+    expect(documentTickets(docs.slice(0, 8))).toHaveLength(8)
+    expect(documentTickets(docs)).toEqual(documentTickets(docs.slice(0, 8)))
+    expect(documentTickets([...docs].reverse(), docs)).toEqual(documentTickets(docs))
+    expect(documentBatchWarning(docs)).toContain("第 9 份「同名.txt」")
+    expect(documentTickets(docs.slice(1)).at(-1)?.attachmentId).toBe(docs[8].attachmentId)
+    expect(documentTickets(docs, docs.slice(1))).toEqual(documentTickets(docs.slice(1)))
+  })
+
+  it("retains the ticket across explicit selection and reset, revokes on removal despite preview undo", () => {
+    const api = mockApi()
+    vi.stubGlobal("window", { api: { file: { attachmentQa: api, readDraftDocument: vi.fn() } } })
+    const { file, ticket } = draft()
+    rememberDraftDocument(file, ticket)
+    rememberQaImport(file, ticket, scope)
+    const manual = changeDocumentSelection(file, { entry: "ordinary", text: "tail", figures: [] })
+    releaseQaImports([file], [manual])
+    expect(documentTickets([file])).toEqual([])
+    expect(documentTickets([manual])).toEqual([])
+    const restored = changeDocumentSelection(manual, file.selection!)
+    releaseQaImports([manual], [restored])
+    expect(api.release).not.toHaveBeenCalled()
+    expect(documentTickets([restored])).toEqual([ticket])
+    releaseQaImports([restored], [])
+    expect(api.release).toHaveBeenCalledExactlyOnceWith(ticket)
+    expect(documentTickets([restored])).toEqual([])
+    expect(getDraftDocumentTicket(restored)).toBe(ticket)
+  })
+
+  it("excludes standalone images, pure scans, manual, info-only, detached or unverified cards", () => {
+    const bad = [
+      { fileInfoOnly: true as const },
+      { draftImageOnly: true as const },
+      { originalUnavailable: true as const },
+      { image: { id: "staged", filename: "a.png", width: 1, height: 1 } },
+      { selection: undefined },
+      { selectionEntry: "bot-new" as const },
+      { selection: { entry: "ordinary" as const, text: "auto" as const, figures: [1] } },
+      { selection: { entry: "ordinary" as const, text: "all" as const, figures: [] } }
+    ]
+    for (const fields of bad) {
+      const { file, ticket } = draft(fields)
+      rememberQaImport(file, ticket, scope)
+      expect(documentTickets([file])).toEqual([])
     }
-    const good = draft()
-    rememberQaImport(good.file, good.ticket, scope)
-    const result = qaDraft([good.file, ...bad], "ordinary")
-    expect(result.tickets).toEqual([])
-    expect(result.problems.filter((problem) => problem.includes("同名.txt"))).toHaveLength(
-      bad.length
-    )
-    expect(qaDraft([], "ordinary").problems[0]).toContain("历史")
+    const a = draft(),
+      b = draft()
+    rememberQaImport(a.file, a.ticket, scope)
+    for (const text of ["head", "tail", "none", { sheet: 1, range: "A1:B2" }] as const) {
+      const manual = changeDocumentSelection(b.file, { entry: "ordinary", text, figures: [] })
+      expect(documentTickets([a.file, manual])).toEqual([])
+      expect(documentBatchWarning([a.file, manual])).toBeUndefined()
+    }
+  })
+
+  it.each(["bot-private", "bot-group"] as const)("limits %s to eight live proofs", (entry) => {
+    const docs = Array.from({ length: 9 }, () => {
+      const { file, ticket } = draft({
+        botInputId: crypto.randomUUID(),
+        botInlineReader: "reader-owner",
+        selectionEntry: entry,
+        selection: { entry, text: "auto", figures: [] }
+      })
+      rememberQaImport(file, ticket, { kind: "bot", botId: "a", fairText: true, entry })
+      return file
+    })
+    const sent = withBotDocumentScope(docs)
+    expect(sent.map((file) => !!file.selection?.inline)).toEqual([...Array(8).fill(true), false])
+    expect(docs.every((file) => !file.selection?.inline)).toBe(true)
+    const limited = changeDocumentSelection(docs[8], { entry, text: "head", figures: [] })
+    expect(documentTickets([...docs.slice(0, 8), limited])).toEqual([])
+  })
+
+  it.each(["bot-private", "bot-group"] as const)("grants %s on a send copy only", (entry) => {
+    const { file, ticket } = draft({
+      botInputId: "input-" + crypto.randomUUID(),
+      botInlineReader: "reader-owner",
+      selectionEntry: entry,
+      selection: { entry, text: "auto", figures: [] }
+    })
+    rememberQaImport(file, ticket, { kind: "bot", botId: "a", fairText: true, entry })
+    const granted = withBotDocumentScope([file])
+    expect(granted[0].selection?.inline).toBe(true)
+    expect(documentBatchWarning([file])).toBeUndefined()
+    expect(withBotDocumentScope([file], [])[0].selection).not.toHaveProperty("inline")
+    expect(withBotDocumentScope(granted)[0].selection).not.toHaveProperty("inline")
+    expect(file.selection).not.toHaveProperty("inline")
+    expect(JSON.stringify(granted)).not.toContain(ticket.token)
+    delete file.botInlineReader
+    expect(withBotDocumentScope([file])[0].selection).not.toHaveProperty("inline")
   })
 })
 
-describe("desktop attachment QA session", () => {
-  it("closes during prepare and waits for close before switching, ignoring the late result", async () => {
+describe("local attachment archive", () => {
+  it("keeps each group record bound to its recipient despite a removed member", async () => {
     const api = mockApi()
-    let finish!: () => void
-    let resolveClose!: () => void
-    api.prepare.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = () => resolve(ready)
-        })
-    )
-    api.close.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveClose = resolve
-        })
-    )
-    const first = new AttachmentQaSession(api)
-    const preparing = first.prepare(target, { id: "old" })
-    await Promise.resolve()
-    expect(await first.ask("not ready", false)).toBeUndefined()
-    first.close()
-    first.close()
-    const second = new AttachmentQaSession(api)
-    const next = second.prepare(target, { id: "new" })
-    await Promise.resolve()
-    expect(api.close).toHaveBeenCalledOnce()
-    expect(api.prepare).toHaveBeenCalledOnce()
-    resolveClose()
-    expect(await next).toBe(ready)
-    finish()
-    expect(await preparing).toBeUndefined()
-    expect(api.prepare.mock.calls[0][1]).not.toEqual(api.prepare.mock.calls[1][1])
-    second.close()
+    api.list.mockRejectedValueOnce(Error("denied"))
+    const targets = ["removed", "active"].map((recipient) => ({ scope, recipient }))
+    const { rows, partial } = await listArchiveEntries(api, targets)
+    expect(partial).toBe(true)
+    expect(rows.map((row) => row.target)).toEqual([targets[1]])
+    expect(api.read).not.toHaveBeenCalled()
   })
 
-  it("numbers single-flight questions in order, with no automatic retry, and drops a late reply", async () => {
+  it("does not present partial group results as an empty archive", async () => {
     const api = mockApi()
-    const session = new AttachmentQaSession(api)
-    await session.prepare(target, { id: record.id })
-    expect(api.ask).not.toHaveBeenCalled()
-    api.ask.mockRejectedValueOnce(new Error("denied"))
-    await expect(session.ask("first", false)).rejects.toThrow("denied")
-    expect(await session.ask("second", false)).toEqual(record)
-    let answer!: () => void
-    api.ask.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          answer = () => resolve(record)
-        })
-    )
-    const late = session.ask("third", false)
-    expect(await session.ask("duplicate", false)).toBeUndefined()
-    session.close()
-    answer()
-    expect(await late).toBeUndefined()
-    expect(await session.ask("closed", false)).toBeUndefined()
-    expect(api.ask.mock.calls.map((call) => call.slice(1))).toEqual([
-      [1, "first", false],
-      [2, "second", false],
-      [3, "third", false]
-    ])
+    const targets = ["first", "second"].map((recipient) => ({ scope, recipient }))
+    api.list.mockRejectedValueOnce(Error("offline")).mockResolvedValue([])
+    await expect(listArchiveEntries(api, targets)).resolves.toEqual({ rows: [], partial: true })
+    await expect(listArchiveEntries(api, targets)).resolves.toEqual({ rows: [], partial: false })
+  })
+
+  it("distinguishes an inaccessible archive from an empty one", async () => {
+    const api = mockApi()
+    api.list.mockRejectedValueOnce(Error("denied"))
+    await expect(listArchiveEntries(api, [{ scope }])).rejects.toThrow("无法读取")
   })
 
   it("renders untrusted answers and evidence as text, including unknown outcomes", () => {

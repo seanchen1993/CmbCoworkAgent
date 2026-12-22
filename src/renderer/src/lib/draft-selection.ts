@@ -11,10 +11,6 @@ export function initializeDraftSelection(file: FileAttachment, scope: FileJobSco
   return { ...file, selection: automaticDraftSelection(file, entry) }
 }
 
-function embeddedCount(file: FileAttachment) {
-  return file.embeddedImages?.length ?? file.embeddedImageCount ?? 0
-}
-
 /** Bot previews share a display budget. Recipient preflight reports the actual text allocation. */
 export function needsTypedSelectionReview(file: FileAttachment) {
   if (!file.selection) return false
@@ -38,19 +34,12 @@ export function toggleDraftFigure(selection: AttachmentSelection, number: number
   return figures.length ? { entry: selection.entry, text: "none", figures } : selection
 }
 
-export function sentPreviewHint(file?: FileAttachment) {
-  if (!file) return "这条消息没有可恢复的正文。请重新添加原文件预览。"
-  if (file.fileInfoOnly || (!file.truncated && !file.selectionLocation)) return
-  return "这里只显示已保留的内容。要查看或发送其他段落、图片，请重新添加原文件并核对版本。"
-}
-
 export function draftSelectionLabel(file: FileAttachment) {
   if (!file.selection) return
   const { text, figures } = file.selection
   if (text === "auto") {
     if (figures.length) return `纯图文档 · 待核对 ${figures.length} 张图`
-    const count = embeddedCount(file)
-    return count ? `默认不发 ${count} 张内嵌图` : undefined
+    return undefined
   }
   if (text === "all") return figures.length ? `直发正文和 ${figures.length} 张图` : "直接发送正文"
   if (text === "none") return `仅发图 ${figures.join("、")}`

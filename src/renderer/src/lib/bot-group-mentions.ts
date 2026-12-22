@@ -1,8 +1,35 @@
-import type { BotGroupMention } from "../../../shared/bots/contracts"
+import type { BotGroupMention, BotGroupMessage } from "../../../shared/bots/contracts"
 export type { BotGroupMention } from "../../../shared/bots/contracts"
 
 type MentionRange = Pick<BotGroupMention, "start" | "end" | "label">
 type MentionToken<T> = T extends MentionRange ? Omit<T, "start" | "end"> : never
+
+/** Drop only verified card labels in the bubble. Preserve the original for copy and replies. */
+export function groupCardBody<T extends Pick<BotGroupMessage,
+  "text" | "mentions" | "inputFileNames" | "inputLabelStarts" | "attachmentLayoutVersion" | "authorBotId">>(
+  message: T
+): T {
+  const { inputLabelStarts: starts, inputFileNames: names, text } = message
+  if (message.authorBotId || message.attachmentLayoutVersion !== 2 || !starts?.length ||
+      starts.length !== names?.length) return message
+  let cursor = 0
+  let body = ""
+  const mentions = message.mentions?.map(mention => ({ ...mention }))
+  for (const [i, start] of starts.entries()) {
+    const label = "📎 " + names[i]
+    if (!Number.isSafeInteger(start) || start < cursor || !text.startsWith(label, start)) return message
+    body += text.slice(cursor, start)
+    cursor = start + label.length
+    for (const [index, mention] of mentions?.entries() ?? []) {
+      const original = message.mentions![index]
+      if (original.start >= cursor) {
+        mention.start -= label.length
+        mention.end -= label.length
+      } else if (original.end > start) return message
+    }
+  }
+  return { ...message, text: body + text.slice(cursor), mentions }
+}
 
 /** Attachment projection prepends file labels; keep only ranges whose visible token still matches. */
 export function displayedGroupMentions<T extends MentionRange>(

@@ -1051,6 +1051,10 @@ export function prepareStandardThreadRuntimeFactory(
       ),
       ...(botContextBudget !== undefined ? { contextBudgetTokens: botContextBudget } : {}),
       designAccess: input.source === "desktop" ? input.designAccess : undefined,
+      // A host-provided document grant cannot cross transport or thread boundaries.
+      inlineDocuments: callerOptions.inlineDocuments?.source === input.source &&
+        callerOptions.inlineDocuments.threadId === callerOptions.threadId &&
+        !callerOptions.selectedTurnId ? callerOptions.inlineDocuments : undefined,
       // Only the foreground desktop caller or the Bot Host can grant media access.
       chatImageMessageScope: (input.source === "desktop" && isDesktopChatImageScope(callerOptions.chatImageMessageScope)) ||
         (input.source === "bot" && !isDesktopChatImageScope(callerOptions.chatImageMessageScope))

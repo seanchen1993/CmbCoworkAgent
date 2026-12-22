@@ -13,6 +13,7 @@ import {
 import { ProjectionBudget } from "../attachment-reader/index-source"
 import { AttachmentReadRound, READ_TEXT } from "../attachment-reader/round"
 import { projectionDigest, type IndexResponse } from "./index-projection"
+import { createInlineDocuments } from "./inline"
 import { indexDesktopDocuments } from "./indexer"
 
 const launch = vi.hoisted(() => vi.fn<(options: WorkerOptions) => Worker>())
@@ -236,5 +237,132 @@ describe("desktop attachment index", () => {
     await expect(indexDesktopDocuments([source], signal)).rejects.toThrow("附件索引任务异常结束")
     const result = await indexDesktopDocuments([source], signal)
     expect(await result.documents[0].passages[0].read()).toBe("test")
+  })
+})
+
+describe("in-chat reading", () => {
+  it("clips oversized ranges separately for same-name short attachments", async () => {
+    const docs = createInlineDocuments({
+      source: "desktop",
+      modelId: "local",
+      routeFingerprint: "route",
+      threadId: "t",
+      vision: false,
+      files: [1, 2].map((position) => ({
+        name: "交接单.txt",
+        position,
+        imageCount: 0,
+        load: async () => Buffer.from(`编号 ${position}\n备注 ${position}`)
+      })),
+      assertCurrent: () => {}
+    })
+    for (const [position, end] of [
+      [1, 20],
+      [2, 5]
+    ]) {
+      const { text } = await docs.read({ position, op: "range", range: [1, end] }, signal)
+      const result = JSON.parse(text)
+      expect(result).toMatchObject({
+        position,
+        records: [
+          { number: 1, text: `编号 ${position}` },
+          { number: 2, text: `备注 ${position}` }
+        ],
+        through: 2,
+        clipped: true
+      })
+      expect(result.cursor).toBeUndefined()
+    }
+  }, 15000)
+
+  it("binds one-use cursors to a turn and document even when the heavy index is evicted", async () => {
+    const text = Array.from({ length: 320 }, (_, i) => "Line " + i + " " + "x".repeat(90)).join(
+      "\n"
+    )
+    const setup = () =>
+      createInlineDocuments({
+        source: "desktop",
+        modelId: "local",
+        routeFingerprint: "route",
+        threadId: "t",
+        vision: false,
+        files: [1, 2].map((position) => ({
+          name: "same.txt",
+          position,
+          imageCount: 0,
+          load: async () => Buffer.from(text)
+        })),
+        assertCurrent: () => {}
+      })
+    const a = setup(),
+      b = setup()
+    const args = { position: 1, op: "directory" as const }
+    const page = JSON.parse((await a.read(args, signal)).text)
+    expect(page.cursor).toBeTruthy()
+    const next = { ...args, cursor: page.cursor }
+    await expect(a.read({ ...next, position: 2 }, signal)).rejects.toThrow()
+    await expect(b.read(next, signal)).rejects.toThrow()
+    const resumed = JSON.parse((await a.read(next, signal)).text)
+    expect(resumed.records[0].number).toBe(page.through + 1)
+    await expect(a.read(next, signal)).rejects.toThrow()
+  }, 15000)
+  it("does not index unrequested files, serializes concurrent reads and rechecks access", async () => {
+    const unused = vi.fn(async () => Buffer.from("private"))
+    let active = true
+    const docs = createInlineDocuments({
+      source: "desktop",
+      modelId: "local",
+      routeFingerprint: "route",
+      threadId: "t",
+      vision: false,
+      files: [
+        { name: "a.txt", position: 1, imageCount: 0, load: unused },
+        {
+          name: "a.txt",
+          position: 2,
+          imageCount: 0,
+          load: async () => Buffer.from("selected tail")
+        }
+      ],
+      assertCurrent: () => {
+        if (!active) throw new Error("expired")
+      }
+    })
+    expect(launch).not.toHaveBeenCalled()
+    await expect(docs.read({ position: 2, op: "image", figureId: 1 }, signal)).rejects.toThrow()
+    const [tail, search] = await Promise.all([
+      docs.read({ position: 2, op: "tail" }, signal),
+      docs.read({ position: 2, op: "search", query: "selected" }, signal)
+    ])
+    expect(tail.text).toContain("selected tail")
+    expect(search.text).toContain("selected")
+    expect(unused).not.toHaveBeenCalled()
+    expect(launch).toHaveBeenCalledTimes(1)
+    active = false
+    await expect(docs.read({ position: 2, op: "directory" }, signal)).rejects.toThrow("expired")
+  })
+  it("cancels before worker creation and never releases original bytes after revocation", async () => {
+    const controller = new AbortController()
+    const docs = createInlineDocuments({
+      source: "bot",
+      modelId: "local",
+      routeFingerprint: "route",
+      threadId: "t",
+      vision: true,
+      files: [
+        {
+          name: "a.txt",
+          position: 1,
+          imageCount: 0,
+          load: async () => {
+            controller.abort()
+            return Buffer.from("secret")
+          }
+        }
+      ],
+      assertCurrent: () => {}
+    })
+    await expect(docs.read({ position: 1, op: "tail" }, controller.signal)).rejects.toThrow()
+    expect(launch).not.toHaveBeenCalled()
   })
 })

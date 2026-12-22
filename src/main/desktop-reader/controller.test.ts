@@ -5,42 +5,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { FileJobAdapter } from "../file-jobs"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
-import { initializeQaHistory, revokeQaHistory } from "./history"
+import { endPriorDocumentAccess, initializeQaHistory } from "./history"
 import { DesktopQuestions } from "./controller"
 
-const h = vi.hoisted(() => ({
-  approve: vi.fn(),
-  send: vi.fn(),
-  account: "one",
-  route: "a",
-  projection: "v1",
-  archived: "",
-  member: true
-}))
+const h = vi.hoisted(() => ({ account: "one", metadata: "{}" }))
 let db: NativeSqliteAdapter
 vi.mock("../db", () => ({ getDb: () => db }))
 vi.mock("../storage", () => ({ getUserInfo: () => ({ sapId: h.account }) }))
-vi.mock("electron", () => ({ dialog: { showMessageBox: h.approve } }))
-vi.mock("./model", () => ({
-  resolveReaderModel: () => ({
-    fingerprint: h.route,
-    vision: true,
-    origin: "https://test.invalid",
-    label: "test"
-  }),
-  askDesktopModel: h.send
-}))
-vi.mock("./indexer", () => ({
-  DESKTOP_PROJECTION_VERSION: "1",
-  indexDesktopDocuments: async (files: { name: string }[]) => ({
-    documents: files.map((f) => ({
-      name: f.name,
-      sha256: "x".repeat(64),
-      figures: [{}],
-      passages: [{}]
-    })),
-    commitment: h.projection,
-    missing: []
+vi.mock("../workspace-chat-image", () => ({
+  captureOrdinaryImageDraft: (_id: string, _workspace: unknown, check: () => void) => ({
+    root: null,
+    identity: { token: "token", legacyCreatedAt: 0 },
+    assertCurrent: () => {
+      check()
+      return { metadata: h.metadata }
+    }
   })
 }))
 const frame = {}
@@ -64,35 +43,59 @@ const scope = {
   entry: "ordinary",
   fairText: true
 } as const
-const key = randomUUID()
 const ticket = { token: randomUUID(), attempt: 1, attachmentId: "123" }
-const session = () => call("prepare", { scope }, key, { tickets: [ticket] })
 const adapter = {
   receiptOwner: {
     threadId: "t",
     workspacePath: null,
     incarnation: { token: "token", legacyCreatedAt: 0 }
   },
-  qaModel: async () => () => ({}),
-  assertCurrent: () => {},
-  qaRecipient: (id: string) => {
-    if (!h.member || h.archived === id) throw new Error("lost access")
-    return { name: id, endpoint: () => ({}) }
-  }
+  assertCurrent: () => {}
 } as unknown as FileJobAdapter
-const file = { size: 5, filename: "a.txt" } as FileAttachment
+const file = {
+  size: 5,
+  filename: "a.txt",
+  attachmentId: "123",
+  draftTextToken: randomUUID(),
+  selection: { entry: "ordinary", text: "auto", figures: [] },
+  embeddedImageCount: 14
+} as unknown as FileAttachment
 let qa: DesktopQuestions
+const turn = { owner: 7, threadId: "t", modelId: "mock", routeFingerprint: "r", check: () => {} }
+const mark = (status: string) =>
+  db.run("UPDATE chat_image_messages SET images_json=?", [
+    JSON.stringify({ submissionId: "m", deliveryStatus: status })
+  ])
+function allocate() {
+  const keys = qa.allocate(7, scope, adapter, [file], [ticket])
+  qa.bind(keys)
+  return keys?.get(file.draftTextToken!)
+}
+function submit(key?: string) {
+  return qa.documents({
+    ...turn,
+    messageId: "m",
+    delivery: {
+      modelId: "mock",
+      mode: "text",
+      capability: "vision",
+      version: 1,
+      omittedImages: 0,
+      routeFingerprint: "r"
+    },
+    files: [{ ...file, inlineKey: key, selection: { ...file.selection!, inline: true } }],
+    parts: [{ type: "attachment", attachmentId: "123" }]
+  })
+}
 beforeEach(() => {
-  h.route = "one"
-  h.member = true
-  h.archived = ""
   h.account = "one"
-  h.projection = "v1"
+  h.metadata = "{}"
   db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   db.run("CREATE TABLE threads(thread_id TEXT PRIMARY KEY)")
+  db.run("CREATE TABLE chat_image_messages(thread_id TEXT,images_json TEXT)")
+  db.run("INSERT INTO chat_image_messages VALUES('t', '{}')")
+  mark("pending")
   initializeQaHistory(db)
-  h.approve.mockReset().mockResolvedValue({ response: 1 })
-  h.send.mockReset().mockResolvedValue("ok")
   qa = new DesktopQuestions(
     ipc,
     () => window,
@@ -106,165 +109,124 @@ afterEach(() => {
   qa.dispose()
   db.close()
 })
-describe("desktop attachment authority", () => {
-  it("requires accepted tickets and a separate first-question approval", async () => {
-    await expect(session()).rejects.toThrow()
+describe("ordinary chat attachments", () => {
+  it("never reserves an original before the projected files pass validation", () => {
     qa.accept([ticket])
-    await expect(
-      call("prepare", { scope }, randomUUID(), { tickets: [{ ...ticket, attempt: 2 }] })
-    ).rejects.toThrow()
-    await call("prepare", { scope }, randomUUID(), { tickets: [ticket] }).then(() => qa.dispose())
-    expect(h.approve).not.toHaveBeenCalled()
-    expect(h.send).not.toHaveBeenCalled()
-  })
-  it("rechecks staged ownership even without renderer release, keeping approved history", async () => {
-    let available = true
-    qa.publish(ticket, file, () => {
-      if (!available) throw new Error("removed")
-    })
-    qa.accept([ticket])
-    await session()
-    const result = (await call("ask", key, 1, "approved", true)) as { id: string }
-    available = false
-    await expect(call("ask", key, 2, "revoked", true)).rejects.toThrow()
-    await call("close", key)
-    await expect(call("prepare", { scope }, randomUUID(), { tickets: [ticket] })).rejects.toThrow()
-    const reopened = randomUUID()
-    await call("prepare", { scope }, reopened, { id: result.id })
-    await call("ask", reopened, 1, "confirmed original", true)
-    expect(h.approve).toHaveBeenCalledTimes(2)
-    expect(h.send).toHaveBeenCalledTimes(2)
-  })
-  it("reclaims invalid background tickets and admits new files after capacity pressure", async () => {
-    let valid = true
-    const tickets = Array.from({ length: 511 }, () => ({ ...ticket, token: randomUUID() }))
-    const add = (t: typeof ticket) => {
-      qa.retain(7, scope, adapter, t.token, "new.txt", Buffer.from("hello"))
-      qa.publish(t, file, () => {
-        if (!valid) throw new Error("thread removed")
-      })
-    }
-    tickets.forEach(add)
-    qa.accept([ticket, ...tickets])
-    const missed = { ...ticket, token: randomUUID() }
-    add(missed)
-    await expect(call("prepare", { scope }, randomUUID(), { tickets: [missed] })).rejects.toThrow(
-      "临时空间已满"
-    )
-    valid = false
-    qa.sweep()
-    await vi.waitFor(() => expect(qa["drafts"].size).toBe(1))
-    expect(qa["used"]).toBe(5)
-    valid = true
-    const next = { ...ticket, token: randomUUID() }
-    add(next)
-    qa.accept([next])
-    await call("prepare", { scope }, randomUUID(), { tickets: [next] })
-    expect(h.send).not.toHaveBeenCalled()
-  })
-  it("invalidates a still-mounted draft after account change even without an active session", async () => {
-    qa.accept([ticket])
-    h.account = "another"
-    qa.sweep()
-    h.account = "one"
-    await expect(session()).rejects.toThrow()
+    expect(qa.allocate(7, scope, adapter, [file], [ticket])?.size).toBe(1)
+    qa.release(7, ticket)
     expect(qa["used"]).toBe(0)
   })
-  it("decline leaves no saved record or request", async () => {
+  it.each([true, false])(
+    "returns pending capacity on cancellation, removal first=%s",
+    async (early) => {
+      qa.accept([ticket])
+      const key = allocate()!
+      if (early) qa.release(7, ticket)
+      qa.discardPending(7, [key])
+      await expect(submit(key)).rejects.toThrow()
+      if (!early) {
+        const retry = allocate()!
+        expect(retry).toBeTruthy()
+        expect(retry).not.toBe(key)
+        qa.discardPending(7, [retry])
+        qa.release(7, ticket)
+      }
+      expect(qa["used"]).toBe(0)
+    }
+  )
+  it("keeps queued originals after draft images are released but discards removed queue entries", async () => {
+    let draft = true
+    qa.publish(ticket, file, () => {
+      if (!draft) throw new Error("draft images released")
+    })
     qa.accept([ticket])
-    await session()
-    h.approve.mockResolvedValueOnce({ response: 0 })
-    await expect(call("ask", key, 1, "question", false)).rejects.toThrow("未授权")
-    expect(h.send).not.toHaveBeenCalled()
+    const key = allocate()!
+    qa.release(7, ticket)
+    draft = false
+    qa.sweep()
+    qa.discardPending(9, [key])
+    expect((await submit(key))?.files[0].imageCount).toBe(14)
+    mark("confirmed")
+    endPriorDocumentAccess(db, "t")
+    expect(await qa.documents(turn)).toBeUndefined()
+    expect(await call("list", { scope })).toHaveLength(1)
+  })
+  it("drops the queued original on explicit removal", async () => {
+    qa.accept([ticket])
+    const key = allocate()!
+    qa.discardPending(7, [key])
+    await expect(submit(key)).rejects.toThrow()
     expect(await call("list", { scope })).toEqual([])
   })
-  it("refuses cross-owner use, repeated sequences, stale selection, switches and late approvals", async () => {
+  it("only exposes archive operations, authorizes a signed matching import, and stores no second transcript", async () => {
+    expect([...handlers.keys()].sort()).toEqual(
+      ["list", "read", "release", "remove"].map((k) => "file-jobs:qa-" + k)
+    )
+    expect(allocate()).toBeUndefined()
     qa.accept([ticket])
-    await session()
-    const pending = Promise.withResolvers<{ response: number }>()
-    h.approve.mockReturnValueOnce(pending.promise)
-    const answer = call("ask", key, 1, "question", false)
-    await vi.waitFor(() => expect(h.approve).toHaveBeenCalled())
-    await expect(call("ask", key, 1, "question", false)).rejects.toThrow()
-    await expect(call("prepare", { scope }, randomUUID(), { tickets: [ticket] })).rejects.toThrow()
-    qa.release(7, ticket)
-    pending.resolve({ response: 1 })
-    await expect(answer).rejects.toThrow()
-    await expect(call("prepare", { scope }, randomUUID(), { tickets: [ticket] })).rejects.toThrow()
-    expect(h.send).not.toHaveBeenCalled()
-  })
-  it("keeps answers for the same owner but verifies projection and route on resume", async () => {
-    qa.accept([ticket])
-    await session()
-    const result = (await call("ask", key, 1, "first", true)) as { id: string }
-    await expect(call("ask", key, 2, "downgrade", false)).rejects.toThrow()
-    await call("ask", key, 3, "second", true)
-    expect(h.approve).toHaveBeenCalledTimes(1)
-    expect(h.send.mock.calls[1][0].history).toEqual([{ question: "first", answer: "ok" }])
-    await call("close", key)
-    qa.release(7, ticket)
-    const another = randomUUID()
-    await call("prepare", { scope }, another, { id: result.id })
-    await call("ask", another, 1, "third", true)
-    expect(h.approve).toHaveBeenCalledTimes(2)
-    h.route = "two"
-    await expect(call("ask", another, 2, "fourth", true)).rejects.toThrow()
-    await call("close", another)
-    await expect(call("prepare", { scope }, randomUUID(), { id: result.id })).rejects.toThrow()
-    h.route = "one"
-    h.projection = "v2"
-    await expect(call("prepare", { scope }, randomUUID(), { id: result.id })).rejects.toThrow()
-    h.account = ""
-    await expect(call("list", { scope })).rejects.toThrow()
-    h.account = "two"
-    expect(await call("list", { scope })).toEqual([])
-    await expect(call("read", { scope }, result.id)).rejects.toThrow()
-    expect(h.send).toHaveBeenCalledTimes(3)
-  })
-  it("checks member access at approval, after restore and on revoke", async () => {
-    const group = {
-      kind: "bot",
-      groupId: "group",
-      botId: "a",
-      fairText: true,
-      entry: "bot-group"
-    } as const
-    const t = { ...ticket, token: randomUUID() }
-    const target = { scope: group, recipient: "b" }
-    qa.retain(7, group, adapter, t.token, "a.txt", Buffer.from("hello"))
-    qa.publish(t, file, () => {})
-    qa.accept([t, ticket])
-    await call("prepare", target, key, { tickets: [t] })
-    const result = (await call("ask", key, 1, "group", false)) as { id: string }
-    expect(await call("list", { ...target, recipient: "a" })).toEqual([])
-    h.member = false
-    await expect(call("ask", key, 2, "again", false)).rejects.toThrow()
-    await call("close", key)
-    await expect(call("read", target, result.id)).rejects.toThrow()
-    h.member = true
-    const reordered = { ...target, scope: { ...group, botId: "b" } }
-    expect(await call("list", reordered)).toHaveLength(1)
-    h.archived = "a"
-    expect(await call("list", reordered)).toEqual([])
-    await expect(call("read", reordered, result.id)).rejects.toThrow()
-    h.archived = ""
-    revokeQaHistory(db, { bot: "a", group: "group" })
-    expect(await call("list", target)).toEqual([])
-    expect(h.send).toHaveBeenCalledTimes(1)
-  })
-  it("rejects stale documents, cross-window tickets and disabled QA", async () => {
-    qa.accept([ticket])
-    await expect(
-      handlers.get("file-jobs:qa-prepare")!(
-        { ...event, senderFrame: null } as IpcMainInvokeEvent,
-        { scope },
-        key,
-        { tickets: [ticket] }
+    expect(qa.allocate(9, scope, adapter, [file], [ticket])?.size).toBe(0)
+    expect(
+      qa.allocate(7, scope, adapter, [{ ...file, draftTextToken: randomUUID() }], [ticket])?.size
+    ).toBe(0)
+    expect(
+      qa.allocate(
+        7,
+        scope,
+        adapter,
+        [{ ...file, selection: { ...file.selection!, text: "head" } }],
+        [ticket]
       )
-    ).rejects.toThrow()
-    await session()
-    vi.stubEnv("CMB_DESKTOP_ATTACHMENT_QA_DISABLED", "1")
-    await expect(call("ask", key, 1, "question", true)).rejects.toThrow()
-    expect(h.approve).not.toHaveBeenCalled()
+    ).toBeUndefined()
+    expect(
+      qa.allocate(7, { ...scope, previewOnly: true }, adapter, [file], [ticket])
+    ).toBeUndefined()
+    const key = allocate()
+    qa.release(7, ticket)
+    const doc = await submit(key)
+    expect(doc?.files).toEqual([{ name: "a.txt", imageCount: 14, position: 1 }])
+    expect(await qa.documents(turn)).toBeUndefined()
+    mark("confirmed")
+    qa.dispose()
+    qa = new DesktopQuestions(
+      ipc,
+      () => window,
+      () => adapter
+    )
+    const restored = await qa.documents(turn)
+    expect(restored?.vision).toBe(true)
+    const [info] = (await call("list", { scope })) as { id: string }[]
+    expect(await call("read", { scope }, info.id)).toMatchObject({ inline: true, turns: [] })
+    await call("remove", { scope }, info.id)
+    expect(() => restored?.assertCurrent()).toThrow()
+    expect(await qa.documents(turn)).toBeUndefined()
+  })
+  it("rejects wrong routes and stops access after a later submission, account change or rejection", async () => {
+    qa.accept([ticket])
+    const doc = await submit(allocate())
+    expect(doc).toBeDefined()
+    mark("rejected")
+    expect(() => doc!.assertCurrent()).toThrow()
+    expect(await qa.documents(turn)).toBeUndefined()
+    mark("confirmed")
+    await expect(qa.documents({ ...turn, routeFingerprint: "new" })).rejects.toThrow()
+    h.account = "two"
+    expect(await qa.documents(turn)).toBeUndefined()
+    expect(() => doc!.assertCurrent()).toThrow()
+    h.account = "one"
+    h.metadata = JSON.stringify({ harnessProjectSession: true })
+    expect(() => doc!.assertCurrent()).toThrow()
+    h.metadata = "{}"
+    db.run("INSERT INTO chat_image_messages VALUES('t',?)", [
+      JSON.stringify({ submissionId: "next", deliveryStatus: "confirmed" })
+    ])
+    expect(await qa.documents(turn)).toBeUndefined()
+    expect(() => doc!.assertCurrent()).toThrow()
+  })
+  it("rejects revoked, mismatched or expired versions", async () => {
+    qa.accept([ticket])
+    await expect(submit(randomUUID())).rejects.toThrow()
+    qa.sweep(7)
+    expect(allocate()).toBeUndefined()
+    expect(await call("list", { scope })).toEqual([])
   })
 })

@@ -4,6 +4,7 @@ import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
+import { WorkOriginalDeclined } from "./input-files"
 import type { BotToolReferences } from "./input-images"
 import { MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
@@ -66,7 +67,9 @@ export function createBotWorkTools(
   }).strict()
   const inputFiles = z.array(id).max(MAX_ATTACHMENT_PICKER_FILES).default([]).describe(
     (references?.description ?? "Selected input_id values from the current user's attachment blocks.") +
-    " The host transfers their retained bytes. Do not substitute source paths. Omit when no attachment is needed."
+    " Request only originals actually needed by the work (e.g. editing the source file). " +
+    "Omit for normal Q&A or when text suffices. The host asks the user before transfer. " +
+    "Never substitute paths or retry a denied transfer."
   )
   const invoke = async (
     name: string,
@@ -99,6 +102,8 @@ export function createBotWorkTools(
       return JSON.stringify(envelope)
     } catch (cause) {
       signal.throwIfAborted()
+      if (cause instanceof WorkOriginalDeclined)
+        return JSON.stringify({ kind: "original-transfer-declined", dispatched: false, reason: cause.message })
       const content = JSON.stringify({
         ok: false,
         error: cause instanceof Error ? cause.message : String(cause),
@@ -454,7 +459,7 @@ export function createBotWorkTools(
         name: "bot_work_create",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          "Start one independent task for a substantive outcome. Call directly when the requested work matches a skill description; put that skill's name in the goal. The host forwards the original input paths and validates a designated workspace on creation. The executor inspects the inputs. Include delivery conditions such as separate review or human approval. Reuse requestKey after a lost reply.",
+          "Start one independent task for a substantive outcome. Call directly when the requested work matches a skill description; put that skill's name in the goal. The host validates the workspace and asks before passing requested originals to the task. The executor inspects the inputs. Include delivery conditions such as separate review or human approval. Reuse requestKey after a lost reply.",
         schema: z.object({
           requestKey: key,
           remainingRequest,

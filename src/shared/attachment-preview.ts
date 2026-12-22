@@ -9,6 +9,8 @@ export interface SentDocumentQuery {
 
 export interface SentDocument {
   file: FileAttachment
+  /** Local-only images omitted from the model submission. */
+  figures?: PreviewFigure[]
   pdf?: ArrayBuffer
 }
 

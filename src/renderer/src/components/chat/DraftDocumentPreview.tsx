@@ -124,22 +124,14 @@ export function DraftDocumentPreview(props: Props) {
         type="button"
         data-file-card
         aria-label={label}
-        title={file.fileInfoOnly ? file.filename + " · 模型只能看到文件名和大小，无法读取内容" : label}
+        title={file.fileInfoOnly ? file.filename : label}
         aria-description={file.fileInfoOnly ? "模型只能看到文件名和大小，无法读取内容" : undefined}
         aria-pressed={selected}
         onClick={open}
         className="relative flex w-[120px] flex-col overflow-hidden rounded-xl border border-border/80 bg-background text-left transition-colors hover:border-foreground/30 focus-visible:ring-2 focus-visible:ring-ring aria-pressed:border-primary"
       >
-        <DocumentFace filename={file.filename} count={figures.length} sent={false} />
-        {file.fileInfoOnly && (
-          <span className="absolute inset-x-0 top-[59px] text-center text-[11px] font-medium text-foreground/80">
-            仅发文件名和大小
-          </span>
-        )}
+        <DocumentFace filename={file.filename} count={figures.length} sent={false} infoOnly={file.fileInfoOnly} />
       </button>
-      {props.scope && props.suggestTail && file.selection?.text === "auto" &&
-        <button type="button" className="self-start text-xs text-primary hover:underline"
-          onClick={open}>核对第 {props.position} 份末尾</button>}
       {target && createPortal(<DocumentContent {...props} />, target)}
     </>
   )

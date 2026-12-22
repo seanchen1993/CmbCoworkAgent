@@ -7,6 +7,7 @@ import {
   type FileAttachment
 } from "./file-attachment"
 
+export const INLINE_DOCUMENT_LOCATION = "首轮按额度附上正文，后续可按需读取"
 export const attachmentSelectionEntrySchema = z.enum([
   "ordinary", "project", "feature", "bot-private", "bot-group", "bot-new"
 ])
@@ -14,6 +15,7 @@ export const attachmentSelectionEntrySchema = z.enum([
 /** The displayed character offsets are UTF-16, and figure numbers are one-based. */
 export const attachmentSelectionSchema = z.strictObject({
   entry: attachmentSelectionEntrySchema,
+  inline: z.literal(true).optional(),
   text: z.union([
     z.enum(["auto", "all", "head", "tail", "none"]),
     z.strictObject({
@@ -33,7 +35,7 @@ export const attachmentSelectionSchema = z.strictObject({
   figures: z.array(z.int().positive().max(MAX_CHAT_IMAGE_REFERENCES))
     .max(MAX_CHAT_IMAGE_REFERENCES)
     .refine(values => values.every((value, i) => !i || value > values[i - 1]))
-})
+}).refine(value => !value.inline || (value.text === "auto" && !value.figures.length))
 
 export type AttachmentSelection = z.infer<typeof attachmentSelectionSchema>
 

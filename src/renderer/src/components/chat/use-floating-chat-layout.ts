@@ -67,7 +67,7 @@ export function useFloatingChatLayout(rootRef: RefObject<HTMLDivElement | null>,
     const dock = chat?.querySelector<HTMLElement>('[data-chat-footer]')
     const viewport = chat?.querySelector<HTMLElement>('[data-chat-scroll] > [data-radix-scroll-area-viewport]')
     if (!chat || !owner || !dock || !viewport) return
-    const header = owner.querySelector<HTMLElement>(':scope > [data-thread-floating-header], :scope > .bot-personal-header')
+    const header = owner.querySelector<HTMLElement>(":scope > .bot-personal-header")
     chat.dataset.floatingChat = "true"
     const setInset = (name: string, value: number) => {
       const next = `${Math.ceil(value)}px`
@@ -97,7 +97,7 @@ export function useFloatingChatLayout(rootRef: RefObject<HTMLDivElement | null>,
         flowChanged = true
       }
       setInset("--chat-composer-inset", expanded ? 0 : height)
-      setInset("--chat-header-inset", headerInset)
+      if (header) setInset("--chat-header-inset", headerInset)
       if (lastWidth !== undefined && width > 0 && width !== lastWidth) resizeInput()
       lastWidth = width
       // A header or dock can move the viewport without resizing it.
@@ -115,7 +115,7 @@ export function useFloatingChatLayout(rootRef: RefObject<HTMLDivElement | null>,
       delete chat.dataset.chatDockExpanded
       chat.style.removeProperty("--chat-composer-inset")
       chat.style.removeProperty("--chat-header-inset")
-      if (owner instanceof HTMLElement) owner.style.removeProperty("--chat-floating-header-height")
+      if (header && owner instanceof HTMLElement) owner.style.removeProperty("--chat-floating-header-height")
     }
   }, [rootRef, threadId, resizeInput])
 }

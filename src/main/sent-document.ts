@@ -4,7 +4,8 @@ import type { OrdinaryAttachmentInputs } from "../shared/ordinary-attachment-del
 import type { SentDocument, SentDocumentQuery } from "../shared/attachment-preview"
 
 type DocumentSnapshot = { parentAttachmentId?: string; file: FileAttachment }
-type PendingEntry = { owner: number; expires: number; preview: FileAttachment }
+export type PreviewOwner = { threadId: string; check: (threadId: string, id: string) => void }
+type PendingEntry = { owner: number; expires: number; preview: FileAttachment; threadId?: string }
 
 /** Main-process handoff from budget allocation to admission. No path, bytes, or renderer lookup. */
 export class PendingDocumentPreviews {
@@ -22,7 +23,7 @@ export class PendingDocumentPreviews {
       if (entry.owner === owner || entry.expires <= now) this.drop(key, entry)
   }
 
-  remember(owner: number, allocated: FileAttachment, source: FileAttachment) {
+  remember(owner: number, allocated: FileAttachment, source: FileAttachment, images?: PreviewOwner) {
     const key = allocated.sourceSeal
     const size = source.content.length
     if (!allocated.previewTextKey || !key || this.entries.has(key) ||
@@ -31,8 +32,27 @@ export class PendingDocumentPreviews {
       if (this.units + size <= this.limit && this.entries.size < 512) break
       this.drop(id, entry)
     }
-    this.entries.set(key, { owner, expires: Date.now() + this.ttl, preview: displayFile(source) })
+    const preview = displayFile(source)
+    if (images && source.embeddedImages?.length) {
+      try {
+        for (const ref of source.embeddedImages) images.check(images.threadId, ref.id)
+        preview.embeddedImages = source.embeddedImages
+      } catch {
+        // A stale draft may still have readable text. Never grant access to unowned pixels.
+      }
+    }
+    this.entries.set(key, { owner, expires: Date.now() + this.ttl, preview, threadId: images?.threadId })
     this.units += size
+  }
+
+  // Only prevent GC between draft consumption and admission. This is not an input grant.
+  holds(threadId: string, id: string) {
+    const now = Date.now()
+    for (const entry of this.entries.values()) {
+      if (entry.threadId === threadId && entry.expires > now &&
+          entry.preview.embeddedImages?.some(ref => ref.id === id)) return true
+    }
+    return false
   }
 
   take(owner: number, file: FileAttachment, seal: (file: FileAttachment) => string) {
@@ -80,7 +100,8 @@ function previewFile(file: FileAttachment) {
 
 /** Positions include standalone images. Their pixels remain in the existing scoped manifest. */
 export function snapshotDocuments(inputs: OrdinaryAttachmentInputs,
-  recover?: (file: FileAttachment) => FileAttachment | undefined): (DocumentSnapshot | null)[] {
+  recover?: (file: FileAttachment) => FileAttachment | undefined,
+  retain?: (position: number, refs: NonNullable<FileAttachment["embeddedImages"]>) => void): (DocumentSnapshot | null)[] {
   const files = inputs.partsV2 ? orderedAttachmentFiles(inputs.partsV2, inputs.files) : inputs.files
   const documents = files.map(file => file.image ? null : {
     parentAttachmentId: file.embeddedImages?.[0]?.id,
@@ -94,7 +115,8 @@ export function snapshotDocuments(inputs: OrdinaryAttachmentInputs,
     const preview = recover?.(files[i])
     if (!preview || preview.content.length > remaining + doc.file.content.length) return
     remaining -= preview.content.length - doc.file.content.length
-    doc.file = preview
+    if (preview.embeddedImages?.length) retain?.(i, preview.embeddedImages)
+    doc.file = displayFile(preview)
   })
   return documents
 }

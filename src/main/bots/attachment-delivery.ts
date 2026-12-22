@@ -1,3 +1,4 @@
+import { getUserInfo } from "../storage"
 import { botDocumentOptions } from "../file-attachment-parser/protocol"
 import type { BotAttachmentRecipient, BotAttachmentSubmission, BotTask } from "../../shared/bots/contracts"
 import { BotError } from "../../shared/bots/contracts"
@@ -20,6 +21,19 @@ import { fileInfoDescription, MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_ATTACHMENT_TOTA
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 
 export { withoutOriginalReference }
+
+/** Capture the desktop profile at import and bind its proof to one private input. */
+export function botReaderOwner() {
+  try {
+    const user = getUserInfo()
+    if (user !== null && ![user.sapId, user.ystId].some(value => typeof value === "string" && value.trim()))
+      return
+    const owner = JSON.stringify([user?.sapId, user?.ystId])
+    return (inputId: string) => createHash("sha256").update(inputId).update(owner).digest("hex")
+  } catch {
+    return
+  }
+}
 
 function verified(file: BotInputFile): FileAttachment {
   if (!file.attachment || !file.blockHash || inputAttachmentHash(file.attachment) !== file.blockHash)
@@ -44,6 +58,8 @@ export function selectedBotFiles(files: readonly BotInputFile[], requests: TextP
       throw new BotError("CONFLICT", "附件缺少已核实的选区，请重新选择")
     const selection = verifySelection(file, item.selection, replay)
     if (!selection) throw new BotError("CONFLICT", "附件选区无效，请重新选择")
+    if (selection.inline && (!file.botInlineReader || file.filePath || file.botDocumentVersion !== 1))
+      throw new BotError("CONFLICT", "请重新添加原文件后再启用自动读取")
     index.delete(input.id)
     const passage = replay ? item.passage :
       draftSelectionPassage({ botInputId: input.id }, selection.text)

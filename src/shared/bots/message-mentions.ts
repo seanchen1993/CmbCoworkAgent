@@ -59,7 +59,12 @@ export function canonicalBotMessageInput(
     canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill),
       submission.userText, !!submission.allowTextOnly,
       ...(submission.parts ? [["parts-v2", submission.parts]] : []),
-      ...(submission.selections ? [["selections", submission.selections]] : []),
+      // A live card appends inline last, whereas IPC parsing puts it after entry.
+      // Give both receipt writers the same order without changing legacy digests.
+      ...(submission.selections ? [["selections", submission.selections.map(item => {
+        const { entry, text, figures, inline } = item.selection
+        return inline ? { inputId: item.inputId, selection: { entry, inline, text, figures } } : item
+      })]] : []),
     [...submission.recipients].sort((a, b) => a.botId.localeCompare(b.botId)).map(({ botId, scope }) =>
       [botId, scope.version, scope.mode, scope.modelId, scope.capability, scope.omittedImages,
         ...(scope.routeFingerprint ? [scope.routeFingerprint] : []),

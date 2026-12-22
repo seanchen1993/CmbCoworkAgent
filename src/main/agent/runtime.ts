@@ -11,6 +11,7 @@ import {
   type ChatImageBudgetOptions,
   type ChatImageRequestContext
 } from "./chat-image-middleware"
+import { bindInlineDocuments } from "./inline-documents"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
 import { observeAttachmentAck } from "../models/attachment-ack"
 import { attachmentRequestImageMode } from "./chat-image-plan"
@@ -2681,6 +2682,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onBotDispatchFeedback,
     chatImageMessageScope,
     chatImageBudget,
+    inlineDocumentMiddleware,
     turnCompletionTodoGateEnabled = true,
     outputStyle,
     toolStrategy = "standard",
@@ -2697,6 +2699,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     checkFinalDelivery?: TurnFinalDeliveryCheck
     chatImageMessageScope?: ChatImageMessageScope
     chatImageBudget?: ChatImageBudgetOptions
+    inlineDocumentMiddleware?: ReturnType<typeof createMiddleware>
     onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
     openingReplyReminder?: boolean
     botResultReport?: boolean
@@ -3587,7 +3590,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       ...(mainAllowedToolNames !== undefined
         ? [createRuntimeToolAllowlistMiddleware(mainAllowedToolNames)]
         : []),
-      ...(sideConversationMiddleware ? [sideConversationMiddleware] : [])
+      ...(sideConversationMiddleware ? [sideConversationMiddleware] : []),
+      ...(inlineDocumentMiddleware ? [inlineDocumentMiddleware] : [])
     ],
     ...(responseFormat != null && { responseFormat }),
     contextSchema,
@@ -4517,6 +4521,7 @@ async function readModelErrorBody(response: Response): Promise<string | undefine
  * happens when SDK-level timeout aborts the shared signal).
  */
 interface FrozenDeliveryObserver {
+  projectingImage?: () => boolean
   previouslyConfirmed?: boolean
   mode?: ReturnType<typeof attachmentRequestImageMode>
   attempt?: () => void
@@ -4544,7 +4549,10 @@ export function createRetryingFetch(
       }) }
       catch { /* Diagnostic hooks must never interfere with the request. */ }
     }
-    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true, capture?.imageInputLimits)
+    const imageRequest = inspectImageRequest(init?.body,
+      capture?.allowImages === true &&
+        (capture.delivery?.mode !== "text" || capture.delivery.projectingImage?.() === true),
+      capture?.imageInputLimits)
     if (imageRequest?.rejection) {
       observe({ attempt: 0, status: 400, elapsedMs: 0, code: "image_request" })
       return imageRequest.rejection
@@ -5173,7 +5181,7 @@ export function getModelInstance(
     retryHooks,
     maxRetryAttempts,
     { threadId: captureThreadId, validateImageAccess, purpose, delivery, imageInputLimits: customConfig.imageInputLimits,
-      allowImages: delivery?.mode !== "text" && purpose === "agent" &&
+      allowImages: purpose === "agent" &&
       customConfig.inputModalities?.includes("image") === true },
     customConfig.transport === "idle-gateway"
       ? () => getIdleModelServiceHoursRejection(customConfig)
@@ -5314,6 +5322,7 @@ export interface CreateAgentRuntimeOptions {
   checkFinalDelivery?: TurnFinalDeliveryCheck
   /** Host opt-in for a user-facing main turn; never inherited by workers or subagents. */
   chatImageMessageScope?: ChatImageMessageScope
+  inlineDocuments?: import("../desktop-reader/inline").InlineDocuments
   attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   onAttachmentDeliveryAttempt?: () => void
   onAttachmentDeliveryConfirmed?: () => void
@@ -5777,6 +5786,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     throw new Error("冻结的投递模型已改变，请核对原提交")
   if (options.attachmentDelivery?.mode === "images" && !customConfig.inputModalities?.includes("image"))
     throw new Error("冻结投递需要原视觉模型，请核对原提交")
+  const inline = sideConversationLifetime ? undefined
+    : bindInlineDocuments(options, customConfig, getModelConfigByRef)
   const activeImageScope = options.chatImageMessageScope
   const requestImageMode = attachmentRequestImageMode(activeImageScope, options.attachmentDelivery)
   const desktopImageScope = isDesktopChatImageScope(activeImageScope)
@@ -5788,8 +5799,10 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     ? () => { validateDocument(); validateMediaScope?.() }
     : validateMediaScope
   // The model ref alone survives edits to the endpoint and credentials.
-  const validateImageAccess = options.attachmentDelivery ? (headers: Headers) => {
+  const validateImageAccess = options.attachmentDelivery || inline ? (headers: Headers) => {
     validateMedia?.()
+    inline?.check(headers)
+    if (!options.attachmentDelivery) return
     const current = getModelConfigByRef(customConfig.ref)
     if (!current || (options.attachmentDelivery?.routeFingerprint !== undefined &&
         (attachmentRouteFingerprint(current) !== options.attachmentDelivery.routeFingerprint ||
@@ -5801,17 +5814,18 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       throw new Error("附件接收端发生变化，请重新确认")
   } : validateMedia
   // A restricted turn cannot continue the gateway's cached full-document session.
-  const modelSession = options.selectedTurnId ? randomUUID() : threadId
+  const modelSession = options.selectedTurnId || inline ? randomUUID() : threadId
   const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, modelSession,
-    validateImageAccess, options.attachmentDelivery ? {
+    validateImageAccess, options.attachmentDelivery || inline ? {
       mode: requestImageMode,
-      previouslyConfirmed: options.attachmentDeliveryPreviouslyConfirmed,
+      projectingImage: inline?.projectingImage,
+      previouslyConfirmed: !options.attachmentDelivery || options.attachmentDeliveryPreviouslyConfirmed,
       attempt: options.onAttachmentDeliveryAttempt,
       confirmed: options.onAttachmentDeliveryConfirmed,
       rejected: options.onAttachmentDeliveryRejected
     } : undefined)
   // Compaction is never proof that the user's primary request was delivered.
-  const summaryGuard = options.attachmentDelivery
+  const summaryGuard = options.attachmentDelivery || inline
     ? { mode: "text" as const, previouslyConfirmed: true } : undefined
   const contextCompactionModel = getModelInstance(
     customConfig,
@@ -8030,11 +8044,13 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     checkFinalDelivery: options.checkFinalDelivery,
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
+    inlineDocumentMiddleware: inline?.middleware(mainModelInputBudget),
     chatImageMessageScope: options.chatImageMessageScope,
     chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
       botHistory: options.botHistory,
       selectedTurnId: options.selectedTurnId,
       desktopHistory: options.desktopHistory,
+      hasPendingImage: inline?.hasPendingImage,
       historyOnly: requestImageMode === "history",
       textOnly: modelPurpose === "bot-skill-dispatch" || requestImageMode === "text" ||
         !customConfig.inputModalities?.includes("image") },

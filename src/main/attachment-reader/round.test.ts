@@ -74,6 +74,65 @@ async function serve(handler: (body: string) => unknown) {
 }
 
 describe("isolated reader", () => {
+  it("clips only the inline upper bound and preserves gaps, tail and page limits", async () => {
+    const read = vi.fn(async () => "x".repeat(2100))
+    const round = new AttachmentReadRound(
+      [
+        {
+          sha256: "a".repeat(64),
+          revision: randomUUID(),
+          name: "report.txt",
+          assertCurrent: vi.fn(),
+          passages: [2, 4, 5].map((number) => ({ number, location: String(number), read })),
+          completeTail: false,
+          figures: []
+        }
+      ],
+      {
+        desktop: true,
+        text: true,
+        image: false,
+        visionToolResults: false,
+        remainingTokens: 5000,
+        assertCurrent: vi.fn(),
+        signal: new AbortController().signal
+      }
+    )
+    closes.push(round.close)
+    const ref = round.directory()[0].ref
+    const request = { ref, op: "range", range: [4, 20] }
+    for (const range of [
+      [1, 2],
+      [2, 20],
+      [6, 20],
+      [5, 4]
+    ]) {
+      await expect(round.invoke(range.join("_"), READ_TEXT, { ...request, range })).rejects.toThrow(
+        "授权"
+      )
+    }
+    await expect(round.invoke("tail", READ_TEXT, { ref, op: "tail" })).rejects.toThrow("授权")
+    expect(read).not.toHaveBeenCalled()
+    const first = await round.invoke("first", READ_TEXT, request)
+    expect(first.positions).toEqual([4])
+    expect(first.cost).toBeLessThanOrEqual(4096)
+    const page = JSON.parse(first.content)
+    expect(page).toMatchObject({ clipped: true, through: 4, cursor: expect.any(String) })
+    const next = await round.invoke("next", READ_TEXT, { ...request, cursor: page.cursor })
+    expect(next.positions).toEqual([5])
+    expect(JSON.parse(next.content)).toMatchObject({ clipped: true, through: 5 })
+    await expect(round.invoke("over", READ_TEXT, { ...request, range: [5, 5] })).rejects.toThrow(
+      "额度"
+    )
+  })
+
+  it("keeps protected sessions strict about the requested end", async () => {
+    const { round, ref } = fixture()
+    await expect(
+      round.invoke("strict", READ_TEXT, { ref, op: "range", range: [100, 101] })
+    ).rejects.toThrow("授权")
+  })
+
   it("binds positions and cursors to the recipient, version, operation and lifetime", async () => {
     const { round, controller, ref } = fixture()
     const other = fixture()

@@ -20,9 +20,15 @@ export function DocumentFace({ filename, count, sent, infoOnly }: {
       </span>
     </span>
   </> : <>
-    <span className="grid h-[86px] w-full place-items-center bg-muted/50">
-      <File className="size-6 text-muted-foreground" strokeWidth={1.5} aria-hidden />
-    </span>
+    {infoOnly ? (
+      <span className="flex min-h-9 w-full items-center bg-muted/50 pl-1 pr-7 text-[11px] font-medium tracking-[-0.5px] text-foreground/80">
+        仅发文件名和大小
+      </span>
+    ) : (
+      <span className="grid h-[86px] w-full place-items-center bg-muted/50">
+        <File className="size-6 text-muted-foreground" strokeWidth={1.5} aria-hidden />
+      </span>
+    )}
     <span className="flex h-8 w-full items-center gap-1.5 border-t border-border/50 px-2 text-xs">
       <Icon className={"size-3.5 shrink-0 " + color} strokeWidth={1.8} aria-hidden />
       <span className="truncate">{filename}</span>

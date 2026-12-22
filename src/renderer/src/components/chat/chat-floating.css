@@ -1,25 +1,8 @@
-/* A single layout for ordinary threads, owned tasks and the Bot main chat.
-   File tabs and project panels opt out. Only the first/last messages reserve
-   space; the transcript itself scrolls behind the floating controls. */
+/* Keep the task header in the flex column, outside the scrolling transcript.
+   A first-message inset alone cannot protect cards after scrolling or resizing. */
 [data-thread-floating-chat="true"] > [data-thread-floating-header] {
-  position: absolute;
-  inset: 0 0 auto;
-  z-index: 20;
-  pointer-events: none;
+  flex-shrink: 0;
 }
-[data-thread-floating-chat="true"] > [data-thread-floating-header] > * { pointer-events: auto; }
-[data-thread-floating-chat="true"] [data-conversation-task-controls] {
-  border: 0;
-  width: fit-content;
-  max-width: calc(100% - 24px);
-  margin: 8px 12px;
-  padding: 4px 8px;
-  border-radius: 24px;
-  background: var(--background);
-  box-shadow: 0 1px 4px #00000008;
-}
-[data-thread-floating-chat="true"] [data-conversation-task-controls][data-linked] { margin-inline: auto; }
-[data-thread-floating-chat="true"] [data-conversation-task-controls] > span { max-width: min(55vw, 480px); }
 [data-floating-chat="true"] [data-chat-message-inset] {
   padding-top: calc(var(--chat-header-inset, 0px) + 16px);
 }
@@ -58,12 +41,6 @@
   background: var(--background);
 }
 [data-chat-dock-expanded="true"] > [data-chat-footer]::before { display: none; }
-
-/* Reserve the header once when a real notice sits outside the transcript.
-   This also covers notices above ChatContainer (e.g. draft recovery). */
-[data-thread-floating-chat="true"] > [data-thread-chat-content]:has([data-chat-notice], .bot-notice, .bot-queue, .bot-empty) {
-  padding-top: var(--chat-floating-header-height, 0px);
-}
 
 /* Compact composer inside the auxiliary pane. */
 [data-side-composer="true"] {

@@ -234,11 +234,15 @@ function boundDocuments(threadId: string, display: string, json: string) {
 }
 
 function writeDocuments(threadId: string, scope: SubmissionScope, messageId: string, display: string,
-  snapshot: Pick<MessageDocuments, "visual" | "documents">) {
-  const json = JSON.stringify({ ...snapshot, binding: submissionDigest([threadId, scope, display]) })
-  getDb().run(`UPDATE thread_messages SET desktop_attachment_preview=? WHERE thread_id=? AND message_id=?
+  snapshot: Pick<MessageDocuments, "visual" | "documents">, figures: PreviewFigure[] = []) {
+  const binding = submissionDigest([threadId, scope, display])
+  const json = JSON.stringify({ ...snapshot, binding })
+  // Keep the small manifest separate so GC and thumbnail pages don't parse document bodies.
+  const local = figures.length ? JSON.stringify({ binding, visual: snapshot.visual, figures }) : null
+  getDb().run(`UPDATE thread_messages SET desktop_attachment_preview=?, desktop_preview_figures=?
+    WHERE thread_id=? AND message_id=?
     AND role='user' AND content_json=? AND desktop_attachment_preview IS NULL`,
-    [json, threadId, messageId, display])
+    [json, local, threadId, messageId, display])
 }
 
 /** Pin the exact V2 transcript row at admission. A renamed row carries its own snapshot. */
@@ -257,34 +261,67 @@ export function persistMessageDocuments(threadId: string, messageId: string, vis
   if (typeof display !== "string") return
   const draft = owner !== undefined && inputs.files.some(file => file.previewTextKey)
     ? captureOrdinaryImageDraft(threadId, undefined, () => {}) : undefined
+  const figures: PreviewFigure[] = []
   const documents = snapshotDocuments(inputs, file => draft && owner !== undefined
     ? pendingDocumentPreviews.take(owner, file, input => ordinaryDocumentSeal(threadId, draft, input))
-    : undefined)
-  writeDocuments(threadId, scope, messageId, display, { visual, documents })
+    : undefined, (cardPosition, refs) => {
+      if (figures.length + refs.length > MAX_CHAT_IMAGE_REFERENCES) return
+      refs.forEach(({ id, filename }, figureIndex) => {
+        figures.push({ id, filename, cardPosition, figureIndex, available: true })
+      })
+    })
+  writeDocuments(threadId, scope, messageId, display, { visual, documents }, figures)
 }
 
 /** Only matching user rows in this fork batch inherit previews. Never copy the source scope. */
-export function copyMessageDocuments(source: string, target: string, ids: string[]) {
+export async function copyMessageDocuments(source: string, target: string, ids: string[]) {
   if (!ids.length) return
   const scope = currentSubmissionScope(target)
   if (!scope) return
   // Validate and rebind one snapshot at a time. Release each cursor before
   // writing the target so a fork never holds a page of preview bodies in JS.
-  const read = getDb().prepare(`SELECT content_json, desktop_attachment_preview FROM thread_messages
+  const read = getDb().prepare(`SELECT content_json, desktop_attachment_preview, desktop_preview_figures FROM thread_messages
     WHERE thread_id=? AND message_id=? AND role='user' AND desktop_attachment_preview IS NOT NULL`)
   try {
     for (const id of new Set(ids)) {
       read.bind([source, id])
       if (!read.step()) continue
-      const { content_json, desktop_attachment_preview } = read.getAsObject()
+      const { content_json, desktop_attachment_preview, desktop_preview_figures } = read.getAsObject()
       read.reset()
       if (typeof content_json !== "string" || typeof desktop_attachment_preview !== "string") continue
       const snapshot = boundDocuments(source, content_json, desktop_attachment_preview)
-      if (snapshot) writeDocuments(target, scope, id, content_json, snapshot)
+      if (!snapshot) continue
+      const local = desktop_preview_figures ? localFigures(source, id) : []
+      if (!local.length) writeDocuments(target, scope, id, content_json, snapshot)
+      else await copyPreviewAssets(source, target, local.map(ref => ({
+        ...ref, unavailable: ref.available ? undefined : true as const
+      })), () => true, copied => {
+        if (JSON.stringify(local) !== JSON.stringify(localFigures(source, id)) ||
+            !matchesSubmissionScope(scope, currentSubmissionScope(target))) throw new Error("分叉消息已变更")
+        writeDocuments(target, scope, id, content_json, snapshot,
+          copied.map(({ unavailable, ...ref }) => ({ ...ref, available: !unavailable })))
+      })
     }
   } finally {
     read.free()
   }
+}
+
+// Preview-only IDs never enter submission manifests, model replay, or draft grants.
+function localFigures(threadId: string, messageId: string): PreviewFigure[] {
+  const row = getDb().exec(`SELECT content_json, desktop_preview_figures, length(bot_input_projection)>0
+    FROM thread_messages WHERE thread_id=? AND message_id=? AND role='user'
+    AND desktop_attachment_preview IS NOT NULL AND desktop_preview_figures IS NOT NULL`,
+    [threadId, messageId])[0]?.values[0]
+  const scope = row && currentSubmissionScope(threadId)
+  if (!row || !scope) return []
+  const local = JSON.parse(String(row[1]))
+  if (local.binding !== submissionDigest([threadId, scope, row[0]]) ||
+      !Array.isArray(local.figures) || local.figures.length > MAX_CHAT_IMAGE_REFERENCES ||
+      local.figures.some((ref: PreviewFigure) => !validId.test(ref.id))) return []
+  const receipt = boundChatImageReceipt(threadId, messageId)
+  if (local.visual ? !receipt?.attachmentDelivery || receipt.source === "bot" : receipt || !row[2]) return []
+  return local.figures
 }
 
 export async function previewMessageDocument(threadId: string, messageId: string, query: SentDocumentQuery,
@@ -306,6 +343,10 @@ export async function previewMessageDocument(threadId: string, messageId: string
       .some(ref => ref.parentAttachmentId === query.parentAttachmentId && ref.group === query.filename)) return null
   } else if (receipt || !row[2]) return null
   const result = readDocumentSnapshot(snapshot.documents, query)
+  if (result && !query.parentAttachmentId) {
+    const figures = localFigures(threadId, messageId).filter(ref => ref.cardPosition === query.position)
+    if (figures.length) result.figures = figures.map(ref => ({ ...ref, id: "local:" + ref.id }))
+  }
   assertCurrent()
   return result
 }
@@ -313,6 +354,20 @@ export async function previewMessageDocument(threadId: string, messageId: string
 export async function previewMessageFigures(threadId: string, messageId: string, query: PreviewQuery,
   assertCurrent: () => void) {
   validatePreviewQuery(query)
+  if (query.kind !== "manifest" && query.ids.some(id => id.startsWith("local:"))) {
+    if (!query.ids.every(id => id.startsWith("local:"))) throw new Error("预览来源不一致")
+    const request = { ...query, ids: query.ids.map(id => id.slice(6)) }
+    return withPreviewRead(async () => {
+      const selected = () => {
+        assertCurrent()
+        return selectPreviewFigures(localFigures(threadId, messageId), request)
+      }
+      const refs = selected()
+      const results = await readSelectedFigures(threadId, refs, query.kind === "thumbnail")
+      if (JSON.stringify(refs) !== JSON.stringify(selected())) throw new Error("图片消息已变更")
+      return results.map(ref => ({ ...ref, id: "local:" + ref.id }))
+    })
+  }
   const authorized = () => {
     assertCurrent()
     const receipt = boundChatImageReceipt(threadId, messageId)
@@ -617,14 +672,18 @@ async function removeUnownedImage(threadId: string, root: string, id: string) {
   const db = getDb()
   const owners = db.exec("SELECT 1 FROM chat_image_input_owners WHERE thread_id=? AND asset_id=? LIMIT 1",
     [threadId, id])[0]?.values.length
-  if (owners || publishingImages.has(join(root, id + ".webp")) || heldImageFiles.has(join(root, id + ".webp")) || [...pendingImageSubmissions.values()].some(item =>
+  if (owners || pendingDocumentPreviews.holds(threadId, id) || publishingImages.has(join(root, id + ".webp")) || heldImageFiles.has(join(root, id + ".webp")) || [...pendingImageSubmissions.values()].some(item =>
     item.threadId === threadId && item.assetIds.includes(id))) return
   const bound = db.exec(`SELECT 1 FROM chat_image_messages, json_each(
     CASE WHEN json_type(images_json) = 'array' THEN images_json
       ELSE coalesce(json_extract(images_json, '$.previewImages'), json_extract(images_json, '$.images')) END
   ) AS image WHERE thread_id=? AND json_extract(image.value, '$.id')=?
     AND json_extract(image.value, '$.unavailable') IS NOT 1 LIMIT 1`, [threadId, id])[0]?.values.length
-  if (!bound) await rm(join(root, id + ".webp"), { force: true })
+  if (bound) return
+  const local = db.exec(`SELECT 1 FROM thread_messages WHERE thread_id=? AND role='user'
+    AND desktop_preview_figures IS NOT NULL AND instr(desktop_preview_figures, ?) > 0 LIMIT 1`,
+    [threadId, '"id":"' + id + '"'])[0]?.values.length
+  if (!local) await rm(join(root, id + ".webp"), { force: true })
 }
 
 export async function discardChatDraftImage(threadId: string, workspace: string | null, id: string) {
@@ -1059,12 +1118,30 @@ export async function copyBoundChatImages(source: string, target: string, messag
     return
   }
   const refs: ChatPreviewImage[] = receipt.previewImages ?? receipt.images
+  const delivered = new Set(receipt.images.map(ref => ref.id))
+  await copyPreviewAssets(source, target, refs,
+    ref => Boolean(receipt.attachmentDelivery && !delivered.has(ref.id)), previews => {
+    if (JSON.stringify(receipt) !== JSON.stringify(chatImageHistoryProjection(source, messageId))) throw new Error("分叉消息已变更")
+    writeImageReceipt(target, messageId, "fork:" + submissionDigest([source, messageId, previews, receipt.attachmentDelivery]), {
+      // Keep local preview ownership, but a fork cannot inherit the prepared
+      // model body of a rejected, interrupted or otherwise unconfirmed request.
+      preparedText: !receipt.attachmentDelivery || receipt.deliveryStatus === "confirmed"
+        ? receipt.preparedText : undefined, images: receipt.images,
+      ...(receipt.attachmentDelivery ? { previewImages: previews, attachmentDelivery: receipt.attachmentDelivery,
+        deliveryStatus: receipt.deliveryStatus } : {}),
+      scope: currentSubmissionScope(target)
+    })
+  })
+}
+
+async function copyPreviewAssets<T extends { id: string; unavailable?: true }>(
+  source: string, target: string, refs: T[], optional: (ref: T) => boolean, commit: (copied: T[]) => void
+) {
   if (refs.some(ref => !validId.test(ref.id))) throw new Error("图片引用无效")
   const assertSource = captureMessageImageHistory(source, undefined, () => {}).assertCurrent
   const assertTarget = captureOrdinaryImageDraft(target, undefined, () => {}).assertCurrent
   const root = scope(target)
-  const delivered = new Set(receipt.images.map(ref => ref.id))
-  const previews: ChatPreviewImage[] = []
+  const previews: T[] = []
   // A startup sweep may run between the first copy and committing the fork's receipt.
   const release: Array<() => Promise<void>> = []
   try {
@@ -1072,7 +1149,7 @@ export async function copyBoundChatImages(source: string, target: string, messag
     for (const ref of refs) {
       assertSource()
       assertTarget()
-      const previewOnly = receipt.attachmentDelivery && !delivered.has(ref.id)
+      const previewOnly = optional(ref)
       if (previewOnly && ref.unavailable) {
         previews.push(ref)
         continue
@@ -1105,16 +1182,7 @@ export async function copyBoundChatImages(source: string, target: string, messag
     }
     assertSource()
     assertTarget()
-    if (JSON.stringify(receipt) !== JSON.stringify(chatImageHistoryProjection(source, messageId))) throw new Error("分叉消息已变更")
-    writeImageReceipt(target, messageId, "fork:" + submissionDigest([source, messageId, previews, receipt.attachmentDelivery]), {
-      // Keep local preview ownership, but a fork cannot inherit the prepared
-      // model body of a rejected, interrupted or otherwise unconfirmed request.
-      preparedText: !receipt.attachmentDelivery || receipt.deliveryStatus === "confirmed"
-        ? receipt.preparedText : undefined, images: receipt.images,
-      ...(receipt.attachmentDelivery ? { previewImages: previews, attachmentDelivery: receipt.attachmentDelivery,
-        deliveryStatus: receipt.deliveryStatus } : {}),
-      scope: currentSubmissionScope(target)
-    })
+    commit(previews)
   } finally {
     await Promise.all(release.map(finish => finish()))
   }

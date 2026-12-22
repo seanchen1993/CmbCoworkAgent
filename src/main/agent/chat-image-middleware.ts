@@ -8,6 +8,8 @@ import { chatImageMarker } from "../../shared/attachment-message-parts"
 import { resolveImageInputLimits, type ImageInputLimits } from "../../shared/chat-image-budget"
 import { boundChatImageReceipt, getChatImageSize, getUnconfirmedDesktopAttachmentMessageIds, readChatImage } from "../chat-images"
 import {
+  chatImageLabel,
+  chatImageLabelTokens,
   isDesktopChatImageScope,
   planChatImages,
   type ChatImageMessageScope
@@ -20,6 +22,7 @@ export interface ChatImageBudgetOptions {
   selectedTurnId?: string
   textOnly?: boolean
   historyOnly?: boolean
+  hasPendingImage?: (messages: BaseMessage[]) => boolean
   desktopHistory?: { currentId?: string }
   botHistory?: {
     currentId?: string
@@ -55,7 +58,7 @@ function requestPlan(
   return planChatImages(messages, scope, (id) => boundChatImageReceipt(threadId, id), {
     ...options,
     strict,
-    omitHistoryImages: context.omitHistoryImages,
+    omitHistoryImages: context.omitHistoryImages || options.hasPendingImage?.(messages),
     textTokens: countTokensApproximately(counted, tools),
     // Message dictionaries include tool calls and text escaping. Reserve framing and
     // provider fields as well; the fetch guard verifies the final serialized body.
@@ -91,8 +94,10 @@ export function estimateChatImageTokens(
     const message = visible[entry.index]
     const text = typeof message.content === "string" ? message.content : message.text
     estimates[originalIndices?.[entry.index] ?? entry.index] =
-      entry.refs.filter((ref) => text.includes(chatImageMarker(ref))).length *
-      resolveImageInputLimits(options.limits).estimatedTokensPerImage
+      entry.refs.filter((ref) => text.includes(chatImageMarker(ref))).reduce(
+        (sum, ref) => sum + resolveImageInputLimits(options.limits).estimatedTokensPerImage +
+          chatImageLabelTokens(ref, isDesktopChatImageScope(scope)), 0
+      )
   }
   return estimates
 }
@@ -261,15 +266,15 @@ export async function materializeChatImages(
         parts.push("\n" + ref.filename + "（历史图片标记不可用）\n")
         continue
       }
-      const title = text.slice(0, position) + (ref.layoutVersion === 2 ? "" : ref.filename)
+      const title = text.slice(0, position)
       try {
         const image = await readChatImage(threadId, ref.id)
-        if (title) parts.push(title)
+        parts.push(title + chatImageLabel(ref, desktop))
         parts.push(image)
         imageCount++
       } catch (error) {
         if (required) throw new Error("本会话无法读取该图片，请重新添加", { cause: error })
-        parts.push(title + (ref.layoutVersion === 2 ? ref.filename : "") + "（历史图片不可用）")
+        parts.push(title + ref.filename + "（历史图片不可用）")
       }
       text = text.slice(position + marker.length)
     }

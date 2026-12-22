@@ -8559,6 +8559,7 @@ export function registerAgentHandlers(
           // activation or the UserPromptSubmit hook, or a plugin could block /
           // rewrite / halt the result-report turn.
           let submittedImagePrompt: string | undefined
+          let originalUserRequest = false
           if (imageAdmission?.recovered) {
             effectiveMessage = imageAdmission.recovered.preparedText!
             routingMessage = effectiveMessage
@@ -8613,6 +8614,7 @@ export function registerAgentHandlers(
               return
             }
             effectiveMessage = preparedPrompt.content
+            originalUserRequest = preparedPrompt.submissionContent === message
             if (imageAdmission || (runExecutionContext.source === "bot" && runExecutionContext.prepareBotChatImages &&
               !runGoalId && !botSkillDispatch)) submittedImagePrompt = preparedPrompt.submissionContent
             if (onBotUserPromptPrepared) {
@@ -9084,6 +9086,12 @@ export function registerAgentHandlers(
             persistPlainAttachmentInput(threadId, userMessageId, visibleTranscriptUserMessage, effectiveMessage)
           }
           const desktopInputs = request.attachmentInputs ?? request.attachmentPresentationV2
+          if (allowDesktopImages && (desktopInputs?.files.length || request.chatImages?.length ||
+              (!orderedInput && message.includes('<attachment filename="') && message.includes("</attachment>")))) {
+            const { endPriorDocumentAccess } = await import("../desktop-reader/history")
+            const { getDb } = await import("../db")
+            endPriorDocumentAccess(getDb(), threadId)
+          }
           if (selectedTurn && !userMessageId) throw new Error("无法确认选段所属消息，请重新选择附件")
           if (runExecutionContext.source === "desktop" && desktopInputs?.files.length && userMessageId &&
               visibleTranscriptUserMessage === originalPresentation && labelRanges) {
@@ -9550,6 +9558,31 @@ export function registerAgentHandlers(
           ) {
             turnState.fileChangeTurnId = turnState.userMessageId ?? userMessageId
           }
+          let inlineDocuments: import("../desktop-reader/inline").InlineDocuments | undefined
+          if (!selectedTurn && !runGoalId && !isInternalNotificationTurn && !resumeCheckpointId &&
+              !continueBotTaskCheckpointId && effectiveAgentMode !== "coordinator") {
+            if (runExecutionContext.source === "bot") {
+              inlineDocuments = runExecutionContext.botInlineDocuments?.()
+            } else if (allowDesktopImages && originalUserRequest && !managedExecution &&
+                effectiveModelId && runExecutionContext.attachmentOwner !== undefined &&
+                runExecutionContext.validateChatDocument && !request.legacyFrozenImageReplay &&
+                (!desktopInputs?.files.length || (imageAdmission && request.attachmentInputs))) {
+              const model = getModelConfigByRef(effectiveModelId)
+              if (model) {
+                const { desktopTurnDocuments } = await import("../desktop-reader/controller")
+                const { attachmentRouteFingerprint } = await import("../models/attachment-route")
+                const validate = runExecutionContext.validateChatDocument
+                inlineDocuments = await desktopTurnDocuments({
+                  owner: runExecutionContext.attachmentOwner, threadId, modelId: model.ref,
+                  routeFingerprint: attachmentRouteFingerprint(model),
+                  check: () => { throwIfInvokeAborted(); validate() },
+                  messageId: userMessageId ?? undefined, delivery: frozenAttachment,
+                  files: desktopInputs?.files, parts: desktopInputs?.partsV2
+                })
+                throwIfInvokeAborted()
+              }
+            }
+          }
           const invokeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: runExecutionContext.source,
             designAccess: invokeDesignAccess,
@@ -9561,6 +9594,7 @@ export function registerAgentHandlers(
               subagentLifecycle: subagentLifecycle.callbacks,
               threadId,
               attachmentDelivery: frozenAttachment,
+              inlineDocuments,
               botHistory: {
                 currentId: runExecutionContext.source === "bot" ? userMessageId : undefined,
                 projections: botInputProjections
@@ -11749,6 +11783,13 @@ export function registerAgentHandlers(
         if (imageWasStopped()) imageAdmission?.finish("cancelled")
       } finally {
         imageAdmission?.release()
+        const owner = runExecutionContext.attachmentOwner
+        const files = request.attachmentInputs?.files
+        if (imageAdmission && owner !== undefined && files?.some(file => file.inlineKey)) {
+          void import("../desktop-reader/controller")
+            .then(({ releaseTurnDocuments }) => releaseTurnDocuments(owner, files))
+            .catch(() => undefined)
+        }
       }
       // Nothing classified this run: an early return, or a throw before the
       // main body ever started. Reporting `unknown` lets a managed caller tell

@@ -50,6 +50,7 @@ function IconPopoverButton({
   const [portalContainer, setPortalContainer] = React.useState<HTMLElement | null>(null)
   const closeTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   const buttonRef = React.useRef<HTMLButtonElement | null>(null)
+  const contentRef = React.useRef<HTMLDivElement | null>(null)
   const open = controlledOpen ?? uncontrolledOpen
 
   const setOpen = React.useCallback(
@@ -105,6 +106,13 @@ function IconPopoverButton({
     (event: React.KeyboardEvent<HTMLButtonElement>) => {
       if (stopPropagation) event.stopPropagation()
       onKeyDown?.(event)
+      // Portal content follows the rest of the app in the browser tab order.
+      if (event.defaultPrevented || event.key !== "Tab" || event.shiftKey) return
+      const first = contentRef.current?.querySelector<HTMLElement>("[data-popover-tab-stop]")
+      if (first) {
+        event.preventDefault()
+        first.focus()
+      }
     },
     [onKeyDown, stopPropagation]
   )
@@ -138,7 +146,7 @@ function IconPopoverButton({
             onFocus?.(event)
           }}
           onBlur={(event) => {
-            if (openOnHover) hidePopover()
+            if (openOnHover && !contentRef.current?.contains(event.relatedTarget)) hidePopover()
             onBlur?.(event)
           }}
           className={cn(
@@ -152,6 +160,7 @@ function IconPopoverButton({
         </button>
       </PopoverAnchor>
       <PopoverContent
+        ref={contentRef}
         side={side}
         align={align}
         sideOffset={sideOffset}

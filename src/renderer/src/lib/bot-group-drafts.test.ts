@@ -1,3 +1,4 @@
+import { rememberQaImport } from "./attachment-qa"
 import { insertGroupMention } from "./bot-group-mentions"
 import { loadBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { groupEditorContent } from "./bot-editor-document"
@@ -47,14 +48,21 @@ describe("durable group drafts", () => {
     size: 12,
     truncated: false
   }
-  it("keeps a same-name file's explicit figure across preflight, ACK loss and recovery", async () => {
+  it.each([true, false])("freezes same-name files through ACK loss and recovery (manual figure %s)", async manual => {
     const notes = [1, 2].map(i => ({
       ...file, filename: "same.docx", filePath: "", attachmentId: crypto.randomUUID(), fairText: true as const,
       botInputId: "input-" + crypto.randomUUID(), embeddedImageCount: 18, selectionEntry: "bot-group" as const,
-      selection: { entry: "bot-group" as const, text: i === 1 ? "auto" as const : "none" as const,
-        figures: i === 1 ? [] : [12] }
+      botInlineReader: "reader-owner" as const,
+      selection: { entry: "bot-group" as const, text: !manual || i === 1 ? "auto" as const : "none" as const,
+        figures: !manual || i === 1 ? [] : [12] }
     }))
-    const selections = notes.map(item => ({ inputId: item.botInputId, selection: item.selection }))
+    vi.stubGlobal("window", { api: { file: { attachmentQa: {} } } })
+    const token = crypto.randomUUID()
+    rememberQaImport(notes[0], { token, attachmentId: notes[0].attachmentId, attempt: 1 }, {
+      kind: "bot", botId: "a", groupId: group.id, fairText: true, entry: "bot-group"
+    })
+    const selections = notes.map((item, i) => ({ inputId: item.botInputId,
+      selection: !manual && i === 0 ? { ...item.selection, inline: true } : item.selection }))
     const recipients = [{ botId: "a", scope: { version: 1, mode: "images", modelId: "v", capability: "vision",
       routeFingerprint: "a".repeat(64), omittedImages: 0 } }]
     const sendGroup = vi.fn().mockRejectedValueOnce(Error("ACK lost")).mockResolvedValue(undefined)
@@ -65,6 +73,7 @@ describe("durable group drafts", () => {
     expect(preflightAttachments.mock.calls[0][0].selections).toEqual(selections)
     const frozen = sendGroup.mock.calls[0][0]
     expect(frozen.attachmentSubmission.selections).toEqual(selections)
+    expect([...values.values()].join("")).not.toContain(token)
     expect(frozen.attachmentSubmission.recipients).toEqual(recipients)
     useBotGroupDrafts.setState({ drafts: {} })
     useBotGroupDrafts.getState().restore(key)

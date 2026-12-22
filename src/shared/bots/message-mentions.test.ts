@@ -3,6 +3,15 @@ import { canonicalBotMessageInput, parseBotMessageMentions } from "./message-men
 import { parseSendBotMessage } from "./validation"
 
 describe("private Bot mention identity", () => {
+  it("matches the queued and IPC-parsed inline receipt, but never a direct-only receipt", () => {
+    const draft = {entry:"bot-private" as const, text:"auto" as const, figures:[]}
+    const hashInput = (selection: typeof draft & {inline?:true})=>canonicalBotMessageInput(
+      "stop",undefined,undefined,undefined,{userText:"stop",allowTextOnly:false,recipients:[],
+        selections:[{inputId:"doc",selection}]})
+    const before=hashInput({...draft,inline:true})
+    expect(before).toBe(hashInput({inline:true,...draft}))
+    expect(before).not.toBe(hashInput(draft))
+  })
   it("retains explicit private group identities without changing legacy Bot digest bytes", () => {
     const group = { start: 3, end: 5, kind: "group" as const, groupId: "group-a", label: "A" }
     expect(parseBotMessageMentions("😀 @A", [group])).toEqual([group])

@@ -758,7 +758,7 @@ async function copyForkedThreadMessages(input: {
       for (const id of getChatImageHistoryProjections(input.sourceThreadId, userIds).keys()) {
         await copyBoundChatImages(input.sourceThreadId, input.targetThreadId, id)
       }
-      copyMessageDocuments(input.sourceThreadId, input.targetThreadId, userIds)
+      await copyMessageDocuments(input.sourceThreadId, input.targetThreadId, userIds)
       copyForkInputProjections({
         sourceThreadId: input.sourceThreadId,
         targetThreadId: input.targetThreadId,

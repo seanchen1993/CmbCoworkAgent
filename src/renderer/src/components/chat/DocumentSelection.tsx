@@ -100,7 +100,7 @@ function SheetSelection(props: Props) {
         {confirmed && ready ? "已选择此范围" : "只发此范围"}
       </button>
       {!confirmed && <p className="text-xs leading-5 text-muted-foreground">
-        点击“只发此范围”后生效，确认前沿用上方显示的发送范围。
+        点击“只发此范围”后，新选区才会生效。
       </p>}
     </>}
   </div>
@@ -168,18 +168,25 @@ export function DocumentSelection(props: Props) {
   views.push("首尾")
   if (figures.length) views.push("选图")
   const auto = selection.text === "auto"
+  const [expanded, setExpanded] = useState(!auto)
   const reset = automaticDraftSelection(file, selection.entry)
   const label = draftSelectionLabel(file)
   return <>
     <div className="max-h-[45%] shrink-0 space-y-2 overflow-auto border-b px-5 py-3 text-xs">
+      <button type="button" className={control} aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}>调整发送范围</button>
+      {suggestTail && !expanded && auto && (
+        <button type="button" className={control} onClick={() => {
+          setView("首尾")
+          setExpanded(true)
+        }}>核对末尾</button>
+      )}
+      {!auto && label && <p role="status" className="break-words leading-5">{label}</p>}
+      {expanded && <>
       <div className="flex flex-wrap gap-1.5">
         {views.map(tab => <button key={tab} type="button" className={control}
-          aria-pressed={tab === view} onClick={() => setView(tab)}>{tab}</button>)}
+          aria-pressed={tab === view} onClick={() => setView(tab)}>{tab === "首尾" ? "开头与末尾" : tab}</button>)}
       </div>
-      <p role="status" className="break-words leading-5">
-        {auto ? (selection.figures.length ? "自动 · 按视觉能力和额度核对图片" : "自动 · 按可用额度发送正文") : "本次附件 · 只发所选内容"}
-        {label && " · " + label}
-      </p>
       <div className="flex flex-wrap gap-1.5">
         {!auto && <button type="button" className={control} disabled={!onSelect}
           onClick={() => onSelect?.(reset)}>恢复自动</button>}
@@ -187,28 +194,26 @@ export function DocumentSelection(props: Props) {
           disabled={!onSelect} onClick={() => onSelect?.({
             entry: selection.entry, text: "all", figures: figures.map((_, i) => i + 1)
           })}>
-          {figures.length ? `原图文直发（${figures.length} 张图）` : "直接发送全部正文"}
+          {figures.length ? `发送正文和图片（${figures.length} 张图）` : "直接发送全部正文"}
         </button>}
       </div>
       {!auto && <p className="leading-5 text-muted-foreground">
         {reset.figures.length ? `恢复自动会重新选择全部 ${reset.figures.length} 张图。`
-          : "恢复自动会按可用额度发送正文，不带文档内图。"}
+          : "恢复自动后，模型可能读取整份文档。"}
       </p>}
-      {file.truncated && !file.draftImageOnly && <p className="leading-5 text-status-warning">
-        当前草稿无法核对完整正文，不能直接发送全文。可查看首尾位置
-        、查找选段{figures.length > 0 && "或单独选图"}。
+      {view !== "预览" && <p className="leading-5 text-muted-foreground">
+        选择只对本次发送生效，不影响历史消息和已有文件权限。
       </p>}
-      <p className="leading-5 text-muted-foreground">
-        基础模式不提供按需读取。选择仅限制本次附件，不能撤回历史内容或隔离已有文件权限。
-        {figures.length > 0 && "直发使用已提取的图片，不发送文档原件。"}
-        {/\.pdf$/i.test(file.filename) && "PDF 文字层可能含不可见文字。"}
-      </p>
+      </>}
+      {/\.pdf$/i.test(file.filename) && <p className="leading-5 text-muted-foreground">
+        PDF 文字层可能含不可见文字。
+      </p>}
     </div>
-    {view === "预览" && props.children}
-    {view === "首尾" && <Passages {...props} />}
-    {view === "表格选区" && <SheetSelection {...props} />}
-    {view === "选图" && <FigureSelection {...props} />}
-    {view === "查找选段" && <DocumentSearch file={file} scope={excerptScope(props.scope, selection.entry)}
+    {(!expanded || view === "预览") && props.children}
+    {expanded && view === "首尾" && <Passages {...props} />}
+    {expanded && view === "表格选区" && <SheetSelection {...props} />}
+    {expanded && view === "选图" && <FigureSelection {...props} />}
+    {expanded && view === "查找选段" && <DocumentSearch file={file} scope={excerptScope(props.scope, selection.entry)}
       key={JSON.stringify([file.draftTextToken, file.botInputId, selection.entry, props.scope.kind,
         props.scope.threadId, props.scope.kind === "thread" ? props.scope.workspacePath :
           [props.scope.botId, props.scope.groupId, props.scope.workId]])}

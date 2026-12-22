@@ -15,11 +15,18 @@ export interface GrantedDocument {
   figures: readonly { number: number; size?: number; readWebp: () => Promise<Uint8Array> }[]
 }
 
+/** Kept by one desktop turn for a single immutable document. No original bytes. */
+export interface DesktopPages {
+  ref: string
+  cursors: Map<string, { key: string; offset: number; match?: number }>
+}
+
 export interface ReaderPolicy {
   text: boolean
   image: boolean
   /** Desktop allows a separately budgeted image and its bounded wrapper. */
   desktop?: true
+  pages?: DesktopPages
   visionToolResults: boolean
   requireSelectedFigures?: boolean
   limits?: ImageInputLimits
@@ -123,7 +130,8 @@ export class FigureBudgetError extends Error {}
 export class AttachmentReadRound {
   private largestSelectedImage = 0
   private readonly sources = new Map<string, Source>()
-  private readonly cursors = new Map<string, { key: string; offset: number; match?: number }>()
+  private readonly cursors: DesktopPages["cursors"]
+  private readonly ownsCursors: boolean
   private readonly calls = new Map<string, { key: string; result: Promise<Result> }>()
   private readonly limits
   private readonly check
@@ -137,6 +145,9 @@ export class AttachmentReadRound {
     this.check = policy.assertCurrent
     this.signal = policy.signal
     this.desktop = policy.desktop === true
+    if (policy.pages && (!this.desktop || documents.length !== 1)) throw new Error(denied)
+    this.ownsCursors = !policy.pages
+    this.cursors = policy.pages?.cursors ?? new Map()
     this.assertActive()
     if (!Number.isSafeInteger(policy.remainingTokens) || policy.remainingTokens <= 0)
       throw new Error(exhausted)
@@ -166,6 +177,7 @@ export class AttachmentReadRound {
         }
       }
       const source = freezeGrant(document, policy.text, image)
+      if (policy.pages) source.directory.ref = policy.pages.ref as typeof source.directory.ref
       this.sources.set(source.directory.ref, source)
     }
     const directoryBudget = this.desktop ? perRound : perDirectory
@@ -204,7 +216,7 @@ export class AttachmentReadRound {
     this.closed = true
     this.sources.clear()
     this.calls.clear()
-    this.cursors.clear()
+    if (this.ownsCursors) this.cursors.clear()
     this.signal.removeEventListener("abort", this.close)
   }
 
@@ -293,19 +305,18 @@ export class AttachmentReadRound {
     }
     if (!source.passages.length) throw new Error(denied)
     if (request.op === "tail" && !source.tail) throw new Error(denied)
-    const entries =
-      request.op === "tail"
-        ? source.passages.slice(-1)
-        : request.op === "range"
-          ? source.passages.filter(
-              (item) => item.number >= request.range[0] && item.number <= request.range[1]
-            )
-          : source.passages
-    if (
-      !entries.length ||
-      (request.op === "range" && entries.length !== request.range[1] - request.range[0] + 1)
-    )
-      throw new Error(denied)
+    let entries = source.passages
+    let clipped = false
+    if (request.op === "tail") entries = entries.slice(-1)
+    if (request.op === "range") {
+      const [start, requestedEnd] = request.range
+      // Inline callers can ask past the readable index. Never skip gaps or infer EOF.
+      const end = this.desktop ? Math.min(requestedEnd, entries.at(-1)!.number) : requestedEnd
+      if (start > end) throw new Error(denied)
+      entries = entries.filter((item) => item.number >= start && item.number <= end)
+      if (entries.length !== end - start + 1) throw new Error(denied)
+      clipped = end < requestedEnd
+    }
     const key = JSON.stringify({ ...request, cursor: undefined })
     let offset = 0,
       match = 0
@@ -420,6 +431,7 @@ export class AttachmentReadRound {
             ref: request.ref,
             records,
             through: item.number,
+            ...(clipped ? { clipped: true } : {}),
             cursor: more ? token : undefined
           },
           records.map((row) => row.number)

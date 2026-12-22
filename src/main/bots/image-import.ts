@@ -90,10 +90,10 @@ async function availableOriginal(path: string, expectedSize: number) {
   return stat.isFile() && stat.size === expectedSize
 }
 
-async function readVerifiedPreview(file: BotInputFile) {
+export async function readVerifiedBotInput(file: BotInputFile, signal?: AbortSignal) {
   const { path, directory, digest } = inputFileSnapshot(file)
   if (!await availableOriginal(path, file.file.size)) throw new Error("原附件已变化")
-  const bytes = await readBotImageSelection(directory, path)
+  const bytes = await readBotImageSelection(directory, path, signal)
   if (bytes.byteLength !== file.file.size || createHash("sha256").update(Buffer.from(bytes)).digest("hex") !== digest)
     throw new Error("原附件已变化")
   return bytes
@@ -115,7 +115,7 @@ export async function previewBotDocument(lookup: () => PreviewInput[], query: Se
 
     let result: SentDocument | null = null
     try {
-      const bytes = await readVerifiedPreview(file)
+      const bytes = await readVerifiedBotInput(file)
       const { getFileAttachmentParserClient } = await import("../file-attachment-parser/client")
       const options = count ? botFigureRead(file.attachment, count).options : botDocumentOptions(file.attachment)
       const sources = file.attachment.embeddedImageSources
@@ -176,7 +176,7 @@ export async function previewBotFigures(lookup: () => PreviewInput[], query: Pre
     for (const file of new Set(selected.map(item => entries.get(item.id)!.file))) {
       const items = selected.filter(item => entries.get(item.id)!.file === file)
       try {
-        const bytes = await readVerifiedPreview(file)
+        const bytes = await readVerifiedBotInput(file)
         const images = isBotImageInput(file) ? [{ index: 0, extension: extname(file.file.filename), bytes }]
           : (await (await import("../file-attachment-parser/client")).getFileAttachmentParserClient("preview")
             .parse({ kind: "bytes", fileName: file.file.filename, bytes,

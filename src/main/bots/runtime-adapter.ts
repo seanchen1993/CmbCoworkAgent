@@ -1628,7 +1628,12 @@ export function createLocalBotRunPort(
                 })
               : originalMessage
           const tracksPreparedInput = tracksBotInputPreparation(task)
-          if (groupOriginals && !checkpointId && !continueBotTaskCheckpointId)
+          const inlineTurn = !mock && !checkpointId && !routingSkill && !selectedInput &&
+            (task.origin.kind === "user" || task.origin.kind === "group")
+          const trackGroupFiles = groupOriginals || (inlineTurn && task.origin.kind === "group" &&
+            !!frozenScope?.textPlan?.selections?.some(item => item.selection.inline))
+          let inlineAdmitted = false
+          if (trackGroupFiles && !checkpointId && !continueBotTaskCheckpointId)
             getHost().recordGroupInputAccess(task.id, "")
           if (tracksPreparedInput && !checkpointId && !continueBotTaskCheckpointId)
             getHost().beginInputPreparation(task.id, task.id)
@@ -1814,6 +1819,9 @@ export function createLocalBotRunPort(
                 source: "bot",
                 botAttachmentInput: hasInputFiles || files.length > 0 || !!requestedScope,
                 ...(selectedInput ? { botSelectedInput: true } : {}),
+                ...(inlineTurn ? {
+                  botInlineDocuments: () => inlineAdmitted ? getHost().inlineDocuments(task.id) : undefined
+                } : {}),
                 ...presentation,
                 ...(frozenScope ? {
                   botAttachmentDelivery: frozenScope, validateBotChatImageAccess,
@@ -1850,6 +1858,7 @@ export function createLocalBotRunPort(
                       throw new BotError("CONFLICT", "原结果或用户请求已变化，未执行旧补修。")
                     }
                     if (receipt?.internalGoalInput) {
+                      inlineAdmitted = false
                       getHost().recordPreparedInput(task.id, task.id, null)
                       // Preserve Goal's original selection context and separate memory lifecycle.
                       const goalMentions = !mock ? mentionedBotContext(task, getHost()) : ""
@@ -1857,6 +1866,7 @@ export function createLocalBotRunPort(
                       return
                     }
                     getHost().recordPreparedInput(task.id, task.id, body)
+                    inlineAdmitted = body.trim() === message.trim()
                     if (isBotMainUserTurn(task)) requiresPrivateProducer = releaseConditions(body)
                     acceptedMessage = body
                     const forwardedFollowUp = task.origin.kind === "work" && task.origin.dispatch === "follow_up"
@@ -1873,9 +1883,11 @@ export function createLocalBotRunPort(
                       ...(mentionContext ? { extraSystemPrompt: mentionContext } : {})
                     }
                   }
-                } : groupOriginals ? {
+                } : trackGroupFiles || inlineTurn ? {
                   onUserPromptPrepared: (body: string, receipt?: { internalGoalInput: true }) => {
-                    getHost().recordGroupInputAccess(task.id, receipt?.internalGoalInput ? "" : body)
+                    inlineAdmitted = !receipt?.internalGoalInput && body.trim() === message.trim()
+                    if (trackGroupFiles)
+                      getHost().recordGroupInputAccess(task.id, receipt?.internalGoalInput ? "" : body, inlineAdmitted)
                     return undefined
                   }
                 } : task.origin.kind === "schedule" && work && (!mock || scheduledDelivery) ? {
