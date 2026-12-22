@@ -1,4 +1,4 @@
-import { parseCompactCommand } from "../../../shared/context-compaction-events"
+import { compactDraftText, parseCompactCommand } from "../../../shared/context-compaction-events"
 import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { releaseDraftText } from "./draft-text"
 import { readFileSync } from "node:fs"
@@ -857,6 +857,12 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     readOnly: false,
     input: "",
     inputPlaceholder: "输入消息",
+    compactDraftText,
+    draftInline: undefined,
+    attachments: [],
+    mentionedFiles: [],
+    selectedSkill: null,
+    selectedBuiltinBrowser: false,
     inputRef: { current: null },
     inline: new InlineComposerSession(),
     attachmentV2WriteEnabled, legacyLiteralAttachmentError, compositionDraft: { current: null }, compositionText: null,
@@ -985,6 +991,9 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     selectedSkill: null,
     selectedBuiltinBrowser: false,
     draftBotReplyTo: null,
+    draftInline: undefined,
+    compactDraftText,
+    mentionedFiles: [],
     managedTurn: undefined,
     managedTurnRef: { current: undefined },
     attachments: [],
@@ -1021,6 +1030,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   }
   const predicateNames = [
     "manualCompactionRunning",
+    "compactDraft",
     "SIDE_COMPOSER_SLASH_COMMANDS",
     "sideComposer",
     "sideParentAvailable",
@@ -1443,6 +1453,37 @@ describe("Chat composer rendered decision guards", () => {
       })
     }
   )
+
+  it("keeps pasted or dropped files out of the text-only command editor", () => {
+    const script = ts.transpileModule(`const guard = ${findCallback("guardCompactTransfer")}`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const guard = new Function("toast", "setDragOver", script + "\nreturn guard")({ info: vi.fn() }, vi.fn())
+    for (const key of ["clipboardData", "dataTransfer"]) {
+      const plain = { files: [], items: [], types: ["text/plain"] }
+      const event = { preventDefault: vi.fn(), stopPropagation: vi.fn() }
+      guard({ ...event, [key]: plain })
+      expect(event.preventDefault).not.toHaveBeenCalled()
+      for (const data of [{ files: [{}] }, { items: [{ kind: "file" }] }, { types: ["image/png", "text/plain"] }]) {
+        guard({ ...event, [key]: { ...plain, ...data } })
+      }
+      expect(event.preventDefault).toHaveBeenCalledTimes(3)
+      expect(event.stopPropagation).toHaveBeenCalledTimes(3)
+    }
+  })
+
+  it("shows only editable instructions after selection and hides the command while compressing", () => {
+    const input = "/compact 保留文件名和待办"
+    const ready = renderComposer({ input })
+    expect(ready).toContain("保留文件名和待办")
+    expect(ready).not.toContain("/compact")
+    expect(ready).toContain('aria-disabled="true"')
+    const running = renderComposer({ input, contextCompaction: { phase: "started", manualThreadId: "thread" } })
+    expectAvailability(running, true)
+    expect(running).not.toContain("保留文件名和待办")
+    expect(renderComposer({ input: "/compactly 保留原文" })).toContain("/compactly 保留原文")
+    expect(renderComposer({ input, surface: "bot", managedTurn: {} })).toContain(input)
+  })
 
   it.each([["/compact", ""], ["/compact 保留文件名和待办", "保留文件名和待办"]])(
     "routes %s to compaction without submitting a chat turn", async (input, focus) => {

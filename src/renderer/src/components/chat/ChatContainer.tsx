@@ -83,6 +83,7 @@ import {
   FilePenLine,
   Plus,
   Loader2,
+  Minimize2,
   Flag,
   CheckCircle2,
   PauseCircle,
@@ -280,7 +281,7 @@ import { DraftAttachmentCard } from "./AttachmentCard"
 import { DEFAULT_IM_CHANNEL_ID } from "../../../../shared/im-gateway-contract"
 import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-events"
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
-import { parseCompactCommand } from "../../../../shared/context-compaction-events"
+import { COMPACT_COMMAND_PREFIX, compactDraftText, parseCompactCommand } from "../../../../shared/context-compaction-events"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { preparePromptHistory } from "@/lib/prompt-history"
 import { THREAD_ATTACHMENT_SURFACES, browserFileBudgetError, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
@@ -2535,6 +2536,7 @@ export function ChatContainer({
     harnessAgentmdLoadStatus,
     currentModel,
     draftInput: input,
+    draftInline,
     pendingDesignHandoffs,
     setDesignHandoff,
     draftPromptHistoryCursor,
@@ -2562,6 +2564,7 @@ export function ChatContainer({
     scheduledTaskId,
     modelRetry,
     contextCompaction,
+    compactionAnchors,
     compactContext,
     activeTurnStartTime,
     setToolCallState,
@@ -2984,7 +2987,15 @@ export function ChatContainer({
   const fairText = (desktopImageSurface || surface === "bot") && fairTextEnabled(writeEntry)
   const inlineKey = JSON.stringify([surface, threadId, workspacePath, currentThread && threadDraftIncarnation(currentThread)])
   const inline = useMemo(() => new InlineComposerSession(), [inlineKey])
+  const manualCompactionRunning = !!contextCompaction?.manualThreadId && contextCompaction.phase === "started"
+  const compactDraft = surface !== "btw" && (!(managedTurn || surface === "bot") || managedTurn?.manualCompactionWorkId) &&
+    !selectedSkill && !selectedBuiltinBrowser && !draftBotReplyTo && !attachments.length && !mentionedFiles.length &&
+    !draftInline?.parts.some(part => part.type !== "text") ? compactDraftText(input) : null
+  const editorInput = manualCompactionRunning ? "" : compactDraft ?? input
+  const compactTextOnly = compactDraft !== null || manualCompactionRunning
   const inlineEnabled = desktopImageSurface && !managedUpload
+  // Keep draft persistence subscribed while editing the plain-text command argument.
+  const editInlineParts = inlineEnabled && compactDraft === null
   const setInput = useCallback<typeof writeInput>((value, cursor, files, layout) => {
     const next = inlineEnabled && !layout && !files
       ? inline.replaceText(threadContext.getThreadState(threadId).draftInput, value)
@@ -3126,7 +3137,20 @@ export function ChatContainer({
   })
   const totalPendingFileCount = attachments.length + mentionedFiles.length + fileJobs.rows.filter(row => row.state !== "ready").length
   const hasPendingFilePayload = totalPendingFileCount > 0
+  // The editor shows only the command argument. File insertion must never replace
+  // the full draft with that visible text, even on the rich Bot editor.
+  const guardCompactTransfer = (event: React.ClipboardEvent | React.DragEvent) => {
+    const data = "clipboardData" in event ? event.clipboardData : event.dataTransfer
+    if (!data.files.length && !Array.from(data.items).some(item => item.kind === "file") &&
+        !data.types.some(type => type.startsWith("image/") || type.startsWith("application/x-cmb-")) &&
+        data.types.includes("text/plain")) return
+    event.preventDefault()
+    event.stopPropagation()
+    setDragOver(false)
+    toast.info("压缩要求只支持文字。")
+  }
   const handleAttachmentInputs = async (inputs: ComposerFileInput[], range?: { start: number; end: number }) => {
+    if (compactTextOnly) return
     try {
       clearError()
       await fileJobs.add(inputs, undefined, inlineEnabled ? ids => {
@@ -3307,10 +3331,10 @@ export function ChatContainer({
     e.preventDefault()
     e.stopPropagation()
     // Only show drag indicator if dragging files (not text)
-    if (e.dataTransfer.types.includes("Files")) {
+    if (!compactTextOnly && e.dataTransfer.types.includes("Files")) {
       setDragOver(true)
     }
-  }, [])
+  }, [compactTextOnly])
 
   const handleDragLeave = useCallback((e: React.DragEvent) => {
     e.preventDefault()
@@ -6616,7 +6640,6 @@ export function ChatContainer({
     () => sideComposer ? findInlineSlashQuery(input, inputCaret) : null,
     [sideComposer, input, inputCaret]
   )
-  const manualCompactionRunning = !!contextCompaction?.manualThreadId && contextCompaction.phase === "started"
   const slash = useSlashCommands({
     input: manualCompactionRunning || managedTurn?.textOnlyReason || composerReadOnly || promptHistory.browsing ? "" :
       sideComposer ? sideSlash?.query ?? "" : input,
@@ -6823,7 +6846,7 @@ export function ChatContainer({
     loadMoreWorkspaceFiles: loadMoreWorkspaceMentionFiles,
     // A side command checks its @ paths before creating a tab. The parent picker
     // would instead claim them as parent attachments when Enter is pressed.
-    disabled: composerReadOnly || promptHistory.browsing || Boolean(managedTurn?.textOnlyReason) ||
+    disabled: compactDraft !== null || composerReadOnly || promptHistory.browsing || Boolean(managedTurn?.textOnlyReason) ||
       isBtwInput || slash.mode.kind === "slash" || !workspacePath ||
       Boolean(managedTurn?.mentionOptions && draftBotMentions?.some((item) => botCaret > item.start && botCaret <= item.end))
   })
@@ -6877,7 +6900,7 @@ export function ChatContainer({
     bizRetryPending
   const effectiveComposerControlsDisabled =
     manualCompactionRunning || composerControlsDisabled || firstSideQuestionPending || sideRestoring || contextReminderPending || readOnly || composerReadOnly || bizRetryPending
-  const attachDisabled = Boolean(managedTurn?.textOnlyReason) ||
+  const attachDisabled = compactDraft !== null || Boolean(managedTurn?.textOnlyReason) ||
     (managedTurn?.attachFiles
       ? effectiveInputDisabled
       : effectiveComposerControlsDisabled) ||
@@ -6900,6 +6923,8 @@ export function ChatContainer({
     return () => cancelAnimationFrame(frame)
   }, [composerReadOnly, managedTurn?.controlFocusRequest, historyLoading])
   const inputPlaceholder = useMemo(() => {
+    if (manualCompactionRunning) return ""
+    if (compactDraft !== null) return "希望保留哪些内容？（选填）"
     if (managedTurn)
       return botQuestionUsesComposer ? "输入你的回答，或聊点别的" : managedTurn.placeholder
     if (bizRetryPending) return "请在决策入口操作"
@@ -6926,7 +6951,7 @@ export function ChatContainer({
     }
     return "输入新问题，或用 /goal <目标> 开始新的长期任务"
   }, [
-    sideComposer, threadMessages.length, bizRetryPending,
+    sideComposer, threadMessages.length, bizRetryPending, compactDraft, manualCompactionRunning,
     contextReminderPending,
     managedTurn,
     botQuestionUsesComposer,
@@ -7262,7 +7287,8 @@ export function ChatContainer({
       requestAnimationFrame(() => {
         const textarea = botInputRef.current ?? inputRef.current
         if (!textarea) return
-        const cursor = nextInput.length
+        const cursor = command.id === "compact" ? 0 : nextInput.length
+        if (command.id === "compact") textarea.focus()
         textarea.setSelectionRange(cursor, cursor)
       })
     },
@@ -7663,7 +7689,7 @@ export function ChatContainer({
         const result = botWorkId
           ? await compactContext(compactInstructions, botWorkId)
           : await compactContext(compactInstructions)
-        if (result === "completed" && threadContext.getThreadState(threadId).draftInput === input)
+        if ((result === "completed" || result === "empty") && threadContext.getThreadState(threadId).draftInput === input)
           setInput("")
         if (result === "empty" && currentThreadIdRef.current === threadId)
           toast.info("没有新的对话内容需要压缩。")
@@ -10205,7 +10231,12 @@ export function ChatContainer({
       }
     }
 
-    if (promptHistory.navigate("nativeEvent" in e ? e.nativeEvent : e)) return
+    if (e.key === "Backspace" && compactDraft === "") {
+      e.preventDefault()
+      setInput("")
+      return
+    }
+    if (compactDraft === null && promptHistory.navigate("nativeEvent" in e ? e.nativeEvent : e)) return
 
     // Backspace at start of empty input removes the selected skill/browser chip.
     // Skip while IME is composing — there Backspace edits the pinyin buffer,
@@ -11873,6 +11904,7 @@ export function ChatContainer({
                     <ChatUserImagePresentationContext.Provider value={presentUserImages}>
                     <ChatToolPresentationContext.Provider value={presentInlineQuestion}>
                       <ChatMessageVirtualList
+                        compactionAnchors={compactionAnchors}
                         turnFileMode={surface === "default" || surface === "btw"
                           ? (readOnly ? "readonly" : "editable")
                           : undefined}
@@ -12861,6 +12893,8 @@ export function ChatContainer({
                             : "bg-background-elevated",
                         dragOver && "border-primary"
                       )}
+                      onDropCapture={compactTextOnly ? guardCompactTransfer : undefined}
+                      onPasteCapture={compactTextOnly ? guardCompactTransfer : undefined}
                       onDrop={handleDrop}
                       onDragOver={handleDragOver}
                       onDragLeave={handleDragLeave}
@@ -12924,14 +12958,17 @@ export function ChatContainer({
                           </span>)}
                         </div>
                       )}
-                      {selectedBuiltinBrowser && (
+                      {(selectedBuiltinBrowser || (compactDraft !== null && !manualCompactionRunning)) && (
                         <div
                           className={cn(
                             "flex items-center gap-1.5 px-3 pt-2.5",
                             composerRightClearanceClass
                           )}
                         >
-                          <BuiltinBrowserChip onRemove={() => setSelectedBuiltinBrowser(false)} />
+                          {selectedBuiltinBrowser
+                            ? <BuiltinBrowserChip onRemove={() => setSelectedBuiltinBrowser(false)} />
+                            : <SkillChip label="压缩上下文" icon={<Minimize2 className="size-3.5" />}
+                                removeLabel="移除压缩命令" onRemove={() => setInput(compactDraft ?? "")} />}
                         </div>
                       )}
                       {appleIntelligenceGlowEnabled && glowVisible && !pendingUserInput && (
@@ -13044,12 +13081,12 @@ export function ChatContainer({
                             if (row) fileJobs.remove(id)
                             return row?.filename }}
                           pendingRestored={(id, name) => fileJobs.controller.restoreUnready(id, name)}
-                          text={input}
+                          text={editorInput}
                           mentions={managedTurn.mentionOptions.filesOnly ? [] : draftBotMentions ?? []}
                           members={managedTurn.mentionOptions.bots}
                           inputRef={botInputRef}
                           placeholder={draftBotReplyTo ? "回复…" : inputPlaceholder}
-                          onEdit={({ text, mentions }) => setDraftBotInput(text, mentions)}
+                          onEdit={({ text, mentions }) => setDraftBotInput(compactDraft === null ? text : COMPACT_COMMAND_PREFIX + text, mentions)}
                           onCancelReply={() => {
                             if (!draftBotReplyTo) return false
                             setDraftBotReplyTo(null)
@@ -13088,18 +13125,19 @@ export function ChatContainer({
                       <textarea
                         ref={inputRef}
                         aria-label={surface === "btw" ? "辅助对话输入框" : undefined}
-                        title={inlineEnabled && inline.current(input).parts.some(part => part.type === "paste")
+                        title={editInlineParts && inline.current(input).parts.some(part => part.type === "paste")
                           ? "双击折叠文本，或将光标移入后按 Alt+Enter 展开全文" : undefined}
-                        value={inlineEnabled && compositionDraft.current?.session === inline ? compositionText ?? input : input}
+                        value={editInlineParts && compositionDraft.current?.session === inline ? compositionText ?? editorInput : editorInput}
                         onBlur={promptHistory.cancelPending}
                         onSelect={e => {
                           if (sideComposer) setSideSelectionEnd(e.currentTarget.selectionStart)
-                          if (inlineEnabled) inline.rememberSelection(e.currentTarget.value, e.currentTarget.selectionStart, e.currentTarget.selectionEnd)
+                          if (editInlineParts) inline.rememberSelection(e.currentTarget.value, e.currentTarget.selectionStart, e.currentTarget.selectionEnd)
                         }}
                         onChange={(e) => {
                           if (sideComposer) setSideSelectionEnd(e.target.selectionStart)
                           promptHistory.cancelPending()
-                          if (!inlineEnabled) setInput(e.target.value)
+                          if (compactDraft !== null) setInput(COMPACT_COMMAND_PREFIX + e.target.value)
+                          else if (!editInlineParts) setInput(e.target.value)
                           else if (isComposingRef.current) setCompositionText(e.target.value)
                           else if (e.target.value === input) return
                           else {
@@ -13108,7 +13146,7 @@ export function ChatContainer({
                           }
                         }}
                         onBeforeInput={event => {
-                          if (!inlineEnabled || isComposingRef.current) return
+                          if (!editInlineParts || isComposingRef.current) return
                           const data = (event.nativeEvent as InputEvent).data
                           if (!data) return
                           const el = event.currentTarget
@@ -13118,18 +13156,19 @@ export function ChatContainer({
                             [{ type: "text", text: data }]), old)
                         }}
                         onCopy={event => {
-                          if (!inlineEnabled) return
+                          if (!editInlineParts) return
                           const el = event.currentTarget
                           event.clipboardData.setData("text/plain", inline.copied(el.value, el.selectionStart, el.selectionEnd))
                           event.preventDefault()
                         }}
                         onPaste={event => {
+                          if (compactTextOnly) return
                           if (managedTurn?.textOnlyReason) {
                             if (event.clipboardData.files.length) setError(managedTurn.textOnlyReason)
                             return
                           }
                           if (!fileJobScope) return
-                          const moved = inlineEnabled && inline.takeCut(event.clipboardData.getData("application/x-cmb-composer-cut"),
+                          const moved = editInlineParts && inline.takeCut(event.clipboardData.getData("application/x-cmb-composer-cut"),
                             id => (retainedInlineFiles.has(id) || retainedInlineJobs.has(id)) &&
                               !attachmentsRef.current.some(file => file.attachmentId === id) &&
                               !inline.current(event.currentTarget.value).parts.some(part => part.type === "attachment" && part.attachmentId === id))
@@ -13140,7 +13179,7 @@ export function ChatContainer({
                             return
                           }
                           const el = event.currentTarget
-                          if (inlineEnabled && el.selectionStart !== el.selectionEnd &&
+                          if (editInlineParts && el.selectionStart !== el.selectionEnd &&
                               (event.clipboardData.files.length || event.clipboardData.types.some(t => t.startsWith("image/"))) &&
                               fileJobs.controller.snapshot().some(job => job.state === "saving" &&
                                 inlineRanges(inline.current(el.value).parts).some(row => row.part.type === "attachment" &&
@@ -13151,11 +13190,11 @@ export function ChatContainer({
                           }
                           const paste = readComposerPaste(event.clipboardData, event.nativeEvent.isTrusted)
                           const pasted = paste.text
-                          const fold = inlineEnabled && pasted.length > 1000 && pasteCharacterCount(pasted) > 1000
-                          const editingInline = inlineEnabled && Boolean(pasted && inline.semanticParts(el.value))
+                          const fold = editInlineParts && pasted.length > 1000 && pasteCharacterCount(pasted) > 1000
+                          const editingInline = editInlineParts && Boolean(pasted && inline.semanticParts(el.value))
                           if (!paste.handled && !fold && !editingInline) return
                           event.preventDefault()
-                          if (inlineEnabled && pasted) {
+                          if (editInlineParts && pasted) {
                             const start = el.selectionStart, end = el.selectionEnd
                             const insert = (ids: string[]) => {
                               const old = inline.current(el.value)
@@ -13186,7 +13225,7 @@ export function ChatContainer({
                             setError(error instanceof Error ? error.message : "读取剪贴板失败"))
                         }}
                         onCut={event => {
-                          if (!inlineEnabled) return
+                          if (!editInlineParts) return
                           const el = event.currentTarget
                           const old = inline.current(el.value)
                           const token = inline.cutToken(el.value, el.selectionStart, el.selectionEnd)
@@ -13196,7 +13235,7 @@ export function ChatContainer({
                           applyInline(inline.edit(el.value, el.selectionStart, el.selectionEnd, [], true), old)
                         }}
                         onDoubleClick={event => {
-                          if (!inlineEnabled) return
+                          if (!editInlineParts) return
                           const el = event.currentTarget
                           const old = inline.current(el.value)
                           const row = inlineRanges(old.parts).find(row => row.part.type === "paste" &&
@@ -13207,7 +13246,7 @@ export function ChatContainer({
                         onCompositionStart={(event) => {
                           promptHistory.cancelPending()
                           isComposingRef.current = true
-                          if (inlineEnabled) compositionDraft.current = { session: inline,
+                          if (editInlineParts) compositionDraft.current = { session: inline,
                             value: event.currentTarget.value, draft: inline.current(event.currentTarget.value),
                             start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd }
                         }}
@@ -13228,7 +13267,7 @@ export function ChatContainer({
                           }
                         }}
                         onKeyDown={event => {
-                          if (inlineEnabled && !isComposingRef.current && event.altKey && event.key === "Enter") {
+                          if (editInlineParts && !isComposingRef.current && event.altKey && event.key === "Enter") {
                             const el = event.currentTarget, old = inline.current(el.value)
                             const row = inlineRanges(old.parts).find(item => item.part.type === "paste" &&
                               item.start <= el.selectionStart && item.end >= el.selectionEnd)
@@ -13238,7 +13277,7 @@ export function ChatContainer({
                               return
                             }
                           }
-                          if (inlineEnabled && !isComposingRef.current && (event.ctrlKey || event.metaKey) &&
+                          if (editInlineParts && !isComposingRef.current && (event.ctrlKey || event.metaKey) &&
                             !event.altKey && ["z", "y"].includes(event.key.toLowerCase())) {
                             const old = inline.current(event.currentTarget.value)
                             const next = inline.undo(event.currentTarget.value, event.shiftKey || event.key.toLowerCase() === "y")

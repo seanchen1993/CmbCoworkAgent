@@ -44,7 +44,12 @@ vi.mock("../db", async (importOriginal) => ({
     thread_id: "thread",
     created_at: 123,
     metadata: JSON.stringify({ workspacePath: state.dir, ...state.metadata })
-  })
+  }),
+  updateThread: (id: string, update: { metadata: string }) => {
+    expect(id).toBe("thread")
+    state.metadata = JSON.parse(update.metadata)
+    return update
+  }
 }))
 vi.mock("../agent/context-history-path", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../agent/context-history-path")>()),
@@ -160,6 +165,20 @@ it("opens a cold checkpoint, submits one non-thinking summary request and saves 
   expect(history).not.toContain(request.instructions)
 })
 
+it("saves only successful display boundaries, without passing the anchor to the model", async () => {
+  const { submit } = await setup()
+  state.metadata = { compactionAnchors: ["older"], title: "Original" }
+  const fetch = mockSummary(() => { state.metadata.title = "Renamed" })
+  await expect(submit({ afterMessageId: "assistant-display-id" })).resolves.toBe("completed")
+  expect(state.metadata).toMatchObject({
+    title: "Renamed", compactionAnchors: ["older", "assistant-display-id"]
+  })
+  expect(fetch.mock.calls[0][1].body).not.toContain("assistant-display-id")
+  await expect(submit({ afterMessageId: "empty-turn" })).resolves.toBe("empty")
+  expect(state.metadata.compactionAnchors).toEqual(["older", "assistant-display-id"])
+  expect(fetch).toHaveBeenCalledOnce()
+})
+
 it.each([
   { remoteState: "historical" },
   { targetKind: "inbox", remoteReadOnly: true },
@@ -205,7 +224,7 @@ it.each(["explicit cancel", "foreground mutation", "shared Bot cancel"])(
       desktopWork()
       delete state.work!.userControl
     }
-    const operation = submit(kind === "shared Bot cancel" ? { botWorkId: "work" } : {})
+    const operation = submit({ afterMessageId: "cancelled", ...(kind === "shared Bot cancel" && { botWorkId: "work" }) })
     const signal = await started
     await expect(submit()).rejects.toThrow("会话仍在运行")
     await cancel("different")
@@ -215,6 +234,7 @@ it.each(["explicit cancel", "foreground mutation", "shared Bot cancel"])(
         ? withThreadRunMutationLock(request.threadId, async () => "acquired")
         : cancel(request.requestId)
     await expect(operation).resolves.toBe("cancelled")
+    expect(state.metadata.compactionAnchors).toBeUndefined()
     expect(signal.aborted).toBe(true)
     expect(getLocalThreadRunLease("thread")).toBeUndefined()
     expect(await laterWrite).toBe(kind === "foreground mutation" ? "acquired" : undefined)
@@ -274,9 +294,10 @@ it.each([
     const fetch = mockSummary(() => {
       expect(getLocalThreadRunLease("thread")?.owner).toBe("bot")
     })
-    await expect(submit({ botWorkId: "work", modelId: "custom:untrusted" })).resolves.toBe(
+    await expect(submit({ botWorkId: "work", modelId: "custom:untrusted", afterMessageId: "bot-reply" })).resolves.toBe(
       "completed"
     )
+    expect(state.metadata.compactionAnchors).toEqual(["bot-reply"])
     expect(budget).not.toHaveBeenCalled()
     await expect(options.mock.results[0].value).resolves.toMatchObject({
       postCompactionInputBudgetTokens: 95000

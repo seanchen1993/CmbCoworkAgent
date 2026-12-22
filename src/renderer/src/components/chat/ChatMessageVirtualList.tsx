@@ -1,5 +1,6 @@
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { ChatPresentationContext } from "./chat-presentation-context"
+import { ContextCompactionMarker } from "./ContextCompactionCard"
 import { botMessageDate } from "@/lib/bot-message-date"
 import { botMessageHasEntranceBody } from "@/lib/bot-message-entrance"
 import { useBotMessageEntrances } from "@/lib/use-bot-message-entrances"
@@ -189,6 +190,7 @@ export interface ChatMessageVirtualListProps {
   messageAttempts?: MessageAttempts
   searchReveal?: ChatSearchReveal | null
   messages: Message[]
+  compactionAnchors?: readonly string[]
   assistantReplayContent?: ReadonlyMap<string, Message["content"]>
   visibleMessageIndexes: readonly number[]
   lastUserMessageIndex: number
@@ -671,6 +673,7 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
   canAnimateMessages = true,
   messageAttempts,
   messages,
+  compactionAnchors,
   assistantReplayContent,
   visibleMessageIndexes,
   compactProjection,
@@ -736,6 +739,9 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
 }: ChatMessageVirtualListProps): React.JSX.Element | null {
   const presentation = useContext(ChatPresentationContext)
   const renderedIndexes = compactProjection?.visibleMessageIndexes ?? visibleMessageIndexes
+  const compactionRows = useMemo(() => new Set(compactionAnchors?.map(id =>
+    compactProjection?.ownerByMessageId.get(id) ?? id
+  )), [compactProjection, compactionAnchors])
   const compactActive = Boolean(compactProjection)
   const reading = useMemo(
     () => compactActive ? compactReading ?? new CompactToolReadingStore() : undefined,
@@ -1174,11 +1180,13 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
               onOpen={onOpenWorkflowDetails}
             />
           ))}
+          {(compactionRows.has(messageIndex) || compactionRows.has(message.id)) && <ContextCompactionMarker />}
         </>
       )
     },
     [
       businessIndexById, compactProjection, compactViews, compactSearchGroup, compactSearchCall, compactGroupChoices,
+      compactionRows,
       renderedIndexes,
       onCompactDisclosure, onDismissCompactSearchGroup, onToggleToolHistory, reading,
       turnFileMode,

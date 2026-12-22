@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react"
 import type { SkillMetadata } from "@/types"
 import { isGoalClearAlias, splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { BUILTIN_BROWSER_COMMAND } from "../builtin-browser/builtin-browser"
+import { COMPACT_COMMAND_PREFIX } from "../../../../shared/context-compaction-events"
 
 export type SlashCommandItem = {
   id: string
@@ -30,7 +31,7 @@ export const BOT_WORK_SLASH_COMMANDS: SlashCommandItem[] = [
     command: "/compact",
     usage: "/compact [压缩要求]",
     description: "整理当前对话，可指定要保留的内容",
-    insertText: "/compact ",
+    insertText: COMPACT_COMMAND_PREFIX,
     keywords: ["compact", "压缩", "上下文", "摘要", "总结"]
   }
 ]

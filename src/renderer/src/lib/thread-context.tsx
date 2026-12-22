@@ -56,6 +56,8 @@ import { isBotMessageReply } from "../../../shared/bots/message-reply"
 import type { MentionedWorkspaceFile } from "@/features/mentions/atFileAttachments"
 import {
   CONTEXT_COMPACTION_EVENT_TYPE,
+  compactionAnchors,
+  isCompactionAnchor,
   parseContextCompactionLifecycleEvent,
   type ManualCompactionResult,
   type ContextCompactionLifecycleEvent
@@ -858,6 +860,8 @@ export interface ThreadState {
   modelRetry: ModelRetryState | null
   /** Ephemeral foreground context-compaction status shown in the chat transcript. */
   contextCompaction: ContextCompactionLifecycleEvent | null
+  /** Persisted UI markers, kept separate from transcript messages and agent input. */
+  compactionAnchors?: string[]
   /** Live dynamic workflow run (workflow mode), built from workflow_progress events. */
   workflowRun: WorkflowRunView | null
 }
@@ -5475,16 +5479,25 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           const state = threadStatesRef.current[threadId]
           if (!state || state.contextCompaction?.phase === "started") return "cancelled"
           const run = { id: crypto.randomUUID(), manualThreadId: threadId, startedAt: Date.now() }
+          const afterMessageId = state.messages.findLast(message => messageHasVisibleRow(message))?.id
           showCompaction(threadId, { ...run, phase: "started" })
           try {
             const result = await window.api.threads.compact({
-              threadId, requestId: run.id, modelId: botWorkId ? "" : state.currentModel, botWorkId, instructions
+              threadId, requestId: run.id, modelId: botWorkId ? "" : state.currentModel, botWorkId, instructions, afterMessageId
             })
             if (threadStatesRef.current[threadId]?.contextCompaction?.id !== run.id) return "cancelled"
             if (result === "completed") {
               // The last provider usage describes the raw input before compression.
-              updateThreadState(threadId, () => ({ tokenUsage: null }))
-              showCompaction(threadId, { ...run, phase: "completed", finishedAt: Date.now() })
+              if (isCompactionAnchor(afterMessageId)) {
+                updateThreadState(threadId, prev => ({
+                  tokenUsage: null,
+                  contextCompaction: null,
+                  compactionAnchors: compactionAnchors(prev.compactionAnchors, afterMessageId)
+                }))
+              } else {
+                updateThreadState(threadId, () => ({ tokenUsage: null }))
+                showCompaction(threadId, { ...run, phase: "completed", finishedAt: Date.now() })
+              }
             } else {
               updateThreadState(threadId, () => ({ contextCompaction: null }))
             }
@@ -7056,6 +7069,11 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           )
           persistedMessageTimeOrder = getMessageTimeOrder(thread.thread_values)
           const metadata = thread.metadata || {}
+          if (Array.isArray(metadata.compactionAnchors)) {
+            updateThreadState(threadId, previous => ({
+              compactionAnchors: compactionAnchors(metadata.compactionAnchors, ...(previous.compactionAnchors ?? []))
+            }))
+          }
           actions.setGitContext(getGitContextFromMetadata(metadata))
           if (metadata.workspacePath) {
             const workspacePath = metadata.workspacePath as string

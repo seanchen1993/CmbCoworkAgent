@@ -2,7 +2,7 @@ import { forkProviderInputProjection, type ProviderInputProjection } from "../bo
 import { withWorkCompaction } from "../bots/work-compaction"
 import { attachmentArchiveHistory } from "../agent/chat-image-middleware"
 import { compactIdleThread } from "../agent/manual-compaction"
-import type { ManualCompactionRequest, ManualCompactionResult } from "../../shared/context-compaction-events"
+import { compactionAnchors, isCompactionAnchor, type ManualCompactionRequest, type ManualCompactionResult } from "../../shared/context-compaction-events"
 import { registerChatSidebar, checkSidebarGuard, checkSession } from "./chat-sidebar"
 import type { SidebarGuard } from "../../shared/chat-sidebar"
 import { captureImageScopeCleanup } from "../chat-images"
@@ -255,6 +255,7 @@ import {
   assertNoActiveAgentModeTransition,
   assertNoTranscriptAgentModeTransition,
   getThreadExecutionMode,
+  mutateLatestThreadMetadata,
   parseThreadMetadata,
   patchLatestThreadMetadata,
   validateRendererThreadMetadataPatch
@@ -3686,11 +3687,26 @@ export function registerThreadHandlers(
           scope.assertCurrent?.()
         }
       ), controller.signal)
-      if (workId) return withWorkCompaction(threadId, workId, row, compact)
-      return compact({
-        modelId: request.modelId || (typeof metadata.model === "string" ? metadata.model : undefined),
-        inputs: forkProviderInputProjection(threadId, row)
-      })
+      const result = workId
+        ? await withWorkCompaction(threadId, workId, row, compact)
+        : await compact({
+            modelId: request.modelId || (typeof metadata.model === "string" ? metadata.model : undefined),
+            inputs: forkProviderInputProjection(threadId, row)
+          })
+      const { afterMessageId } = request
+      if (result === "completed" && isCompactionAnchor(afterMessageId)) {
+        // Display metadata is optional. A failed decoration cannot undo a committed checkpoint.
+        try {
+          const current = getThreadCore(threadId)
+          if (current && matchesThreadIncarnation(current, incarnation))
+            mutateLatestThreadMetadata(threadId, latest => {
+              latest.compactionAnchors = compactionAnchors(latest.compactionAnchors, afterMessageId)
+            })
+        } catch (error) {
+          console.warn("[Compaction] Failed to save transcript marker", error)
+        }
+      }
+      return result
     }, controller)
     if (!operation) throw new Error(busy)
     compactions.set(threadId, { requestId: request.requestId, controller })
