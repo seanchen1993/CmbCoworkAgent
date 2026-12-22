@@ -2,6 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { NativeSqliteAdapter } from "../../db/native-sqlite-adapter"
+import { createDesignState } from "../../../shared/managed-design-session"
+import { DesignRunManager } from "./run-manager"
+import { DesignSessionStore } from "./session-store"
+import { readCapturePreviewFile } from "./capture-preview"
 import { DesignUrlImportService } from "./url-import-service"
 import type { CaptureAssetOptions } from "./capture-assets"
 import type { DesignImportProgress, DesignImportRequest } from "../../../shared/design-url-import"
@@ -385,6 +391,50 @@ describe("design URL import lifecycle", () => {
     expect(await fs.readdir(request.workspacePath)).toEqual([])
   })
 
+  it("keeps frame reads scoped to the owner through preparation, adoption and reopening", async () => {
+    const { service, request, dependencies } = await fixture()
+    request.workspacePath = await fs.realpath(request.workspacePath)
+    const id = "ds_1234abcd"
+    const html = '<iframe data-design-capture-frame="f_1" src="frames/f_1.html"></iframe>'
+    dependencies.localize.mockImplementationOnce(async () => ({
+      html, resources: [], warnings: [], frames: [{ id: "f_1", html: "<p>embedded content</p>" }]
+    }))
+    const captured = await service.run(1, request, vi.fn())
+    expect(captured.success, captured.error).toBe(true)
+    expect(service.preparedPreviewPath(1, id)).toBeUndefined()
+    const prepared = await service.prepareForEditing(1, request.requestId, id)
+    expect(prepared.success, prepared.error).toBe(true)
+    const frame = path.join(path.dirname(prepared.artifactPath!), "frames", "f_1.html")
+    const pending = service.preparedPreviewPath.bind(service)
+    await expect(readCapturePreviewFile(2, frame, "text", pending))
+      .rejects.toMatchObject({ name: "RendererFileAccessDeniedError", reason: "access-denied" })
+    expect((await readCapturePreviewFile(1, frame, "text", pending))?.buffer.toString()).toContain("embedded content")
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new DesignSessionStore(db)
+      const open = () => new DesignRunManager(store, {
+        execute: vi.fn(), abort: vi.fn(), finalize: event => event, publish: vi.fn()
+      })
+      const manager = open()
+      service.adopt(1, request.requestId, ({ editingPath, baseline }) => {
+        if (!editingPath) throw new Error("Missing editable copy")
+        expect(pending(1, id)).toBe(editingPath)
+        manager.create({
+          id, workspacePath: request.workspacePath,
+          meta: { id, title: "Test", createdAt: 1, updatedAt: 1, kind: "import_url" },
+          state: { ...createDesignState(), html, artifactPath: editingPath }
+        }, false, undefined, { kind: "webpage", generationScope: "delta", baseline })
+        expect(manager.capturePreviewPath(id)).toBe(editingPath)
+      })
+      expect(pending(1, id)).toBeUndefined()
+      const reopened = open()
+      const result = await readCapturePreviewFile(1, frame, "text", (_, key) => reopened.capturePreviewPath(key))
+      expect(result?.buffer.toString()).toContain("embedded content")
+    } finally {
+      db.close()
+    }
+  })
+
   it("prepares an editable copy with its resources and retains it after acceptance", async () => {
     const { service, request } = await fixture()
     const captured = await service.run(1, request, vi.fn())
@@ -430,10 +480,12 @@ describe("design URL import lifecycle", () => {
     const captured = await service.run(1, request, vi.fn())
     const prepared = await service.prepareForEditing(1, request.requestId, "ds_1234abcd")
     expect(prepared.success, prepared.error).toBe(true)
+    expect(service.preparedPreviewPath(1, "ds_1234abcd")).toBe(prepared.artifactPath)
     expect((await service.prepareForEditing(1, request.requestId, "ds_5678abcd")).success).toBe(
       false
     )
     await service.finish(1, request.requestId, false)
+    expect(service.preparedPreviewPath(1, "ds_1234abcd")).toBeUndefined()
     await expect(fs.stat(captured.artifactPath!)).rejects.toThrow()
     await expect(fs.stat(prepared.artifactPath!)).rejects.toThrow()
   })
@@ -458,6 +510,7 @@ describe("design URL import lifecycle", () => {
     try {
       const preparing = service.prepareForEditing(1, request.requestId, "ds_1234abcd")
       await copying
+      expect(service.preparedPreviewPath(1, "ds_1234abcd")).toBeUndefined()
       expect(await service.finish(1, request.requestId, true)).toBe(false)
       await service.finish(1, request.requestId, false)
       release()

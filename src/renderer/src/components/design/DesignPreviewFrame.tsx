@@ -14,7 +14,7 @@ import {
 } from "@/lib/design-progressive-preview"
 import { effectiveTweaks, type DesignTweaksState } from "../../../../shared/design-tweaks"
 import type { DesignDraftPreview } from "../../../../shared/design-progressive"
-import { buildDesignHtmlPreviewDocument } from "@/lib/design-html-srcdoc"
+import { buildDesignHtmlPreviewDocument, readDesignPreviewText } from "@/lib/design-html-srcdoc"
 import { createDesignLiveDelta } from "@/lib/design-live-patch"
 import type { DesignAppliedPatch } from "../../../../shared/design-patch"
 import { decorateDesignNodes } from "../../../../shared/design-node-ids"
@@ -71,13 +71,9 @@ export function DesignPreviewFrame(props: Props) {
       resources,
       html: sourceHtml,
       htmlPath: draftPath,
-      readTextFile: async (path) => {
-        const result = await window.api.file.readText(path)
-        if (!cancelled && !result.success && result.errorCode === "ACCESS_DENIED") {
-          onAccessDeniedRef.current?.(path)
-        }
-        return result.success ? (result.content ?? null) : null
-      },
+      readTextFile: (path) => readDesignPreviewText(path, (denied) => {
+        if (!cancelled) onAccessDeniedRef.current?.(denied)
+      }),
       readDataUrlFile: async (path) => {
         const result = await window.api.file.readDataUrl(path)
         if (!cancelled && !result.success && result.errorCode === "ACCESS_DENIED") {

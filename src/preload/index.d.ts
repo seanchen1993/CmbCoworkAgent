@@ -1961,7 +1961,7 @@ interface CustomAPI {
       filename?: string
       content?: string
       error?: string
-      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+      errorCode?: "ACCESS_DENIED" | "PROTECTED" | "TOO_LARGE"
     }>
     readDataUrl: (filePath: string) => Promise<{
       success: boolean

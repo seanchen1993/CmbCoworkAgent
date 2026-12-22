@@ -305,6 +305,13 @@ export class DesignRunManager {
     return clone(this.ensureLoaded(id))
   }
 
+  /** Check the main-process import origin without cloning the whole document for every asset. */
+  capturePreviewPath(id: string): string | undefined {
+    const { state, workspacePath } = this.ensureLoaded(id)
+    if (state.canvas || state.requirementOrigin?.kind !== "webpage") return undefined
+    return editableCapturePath(workspacePath, id, state.artifactPath)
+  }
+
   assertNoPendingEdit(id: string): void {
     if (this.editing.has(id)) throw new Error("直接编辑正在保存，请稍后重试")
   }

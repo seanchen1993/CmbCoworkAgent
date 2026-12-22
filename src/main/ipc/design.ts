@@ -166,6 +166,7 @@ import {
   buildNewDesignPrompt,
   designVectorConstraint,
   firstDesignRunKind,
+  normalizeDesignSkillReference,
   type DesignBrief,
   type DesignBriefAnswer,
   type DesignBriefConfirmation,
@@ -542,16 +543,24 @@ function validateDesignRunModel(
   return config
 }
 
-function getModel(modelId?: string, retryHooks?: ModelRetryHooks, sessionId?: string): ChatOpenAI | null {
+function getModel(
+  modelId?: string,
+  retryHooks?: ModelRetryHooks,
+  sessionId?: string,
+  withReferenceImage = false
+): ChatOpenAI | null {
   const config = getDesignModelConfig(modelId)
   if (!config) return null
   const beforeAttempt = config.transport === "idle-gateway"
     ? () => getIdleModelServiceHoursRejection(config)
     : undefined
+  const imageOptions = withReferenceImage
+    ? { allowImages: config.inputModalities?.includes("image") === true, imageInputLimits: config.imageInputLimits }
+    : undefined
   return createDesignModel(
     config,
     retryHooks
-      ? createRetryingFetch(retryHooks, DESIGN_MODEL_MAX_RETRY_ATTEMPTS, undefined, beforeAttempt)
+      ? createRetryingFetch(retryHooks, DESIGN_MODEL_MAX_RETRY_ATTEMPTS, imageOptions, beforeAttempt)
       : undefined,
     sessionId
   )
@@ -705,6 +714,7 @@ interface DesignExecutionEvent {
 interface DesignSkillReference {
   name?: string
   path?: string
+  source?: "skill" | "template"
 }
 
 interface DesignArtifactSaveParams {
@@ -2116,15 +2126,6 @@ function isPlaceholderDesignFileToolCall(toolCall: { name?: string; args?: Recor
   return typeof rawPath === "string" && isPlaceholderDesignFilePath(rawPath)
 }
 
-function normalizeDesignSkillReference(raw: unknown): { name: string; path: string } | null {
-  if (!raw || typeof raw !== "object") return null
-  const skill = raw as DesignSkillReference
-  const name = typeof skill.name === "string" ? skill.name.trim() : ""
-  const skillPath = typeof skill.path === "string" ? skill.path.trim() : ""
-  if (!name || !skillPath) return null
-  return { name, path: skillPath }
-}
-
 function validateDesignSkillFile(skillPath: string): { resolvedPath?: string; sizeBytes?: number; error?: string } {
   try {
     const resolvedPath = path.resolve(skillPath)
@@ -2229,6 +2230,7 @@ export function registerDesignHandlers(
   getAttachmentWindow?: () => BrowserWindow | null
 ): {
   capabilities: DesignCapabilityService
+  capturePreviewPath(owner: number, id: string): string | undefined
   readRequirementDesignPage: ReturnType<typeof createRequirementDesignReader>["read"]
   inspectRequirementDesignPage: ReturnType<typeof createRequirementDesignReader>["inspect"]
   guardRequirementWorkspaceDeletion(root: string): () => void
@@ -2894,6 +2896,9 @@ export function registerDesignHandlers(
     if (!ids) {
       const senderId = sender.id
       subscribers.set(senderId, (ids = new Set()))
+      const subscribed = ids
+      sender.on("did-navigate", () => subscribed.clear())
+      sender.on("render-process-gone", () => subscribed.clear())
       sender.once("destroyed", () => subscribers.delete(senderId))
     }
     ids.add(id)
@@ -3497,7 +3502,8 @@ export function registerDesignHandlers(
     if (!state.canvas && state.outputMode !== "vector") {
       assertAuthorized?.()
       const image = brief.image
-      const skill = request.skill
+      const skill = request.skill === undefined ? brief.templateSkill : request.skill
+      const generationPrompt = brief.prompt + details
       return manager.start(
         {
           ...submission,
@@ -3507,9 +3513,11 @@ export function registerDesignHandlers(
           imageData: image?.base64,
           mimeType: image?.mimeType,
           prompt:
-            skill || image
-              ? brief.prompt + details
-              : buildNewDesignPrompt(brief.prompt + details, {
+            skill?.source === "template"
+              ? generationPrompt + "\n\nApply the selected template to one standalone HTML page. Do not generate A/B variations."
+              : skill || image
+              ? generationPrompt
+              : buildNewDesignPrompt(generationPrompt, {
                   designSystemId: state.selectedDesignSystemId,
                   singleVariant: isSingleDesignVariant(state, snapshot.meta)
                 })
@@ -3666,7 +3674,13 @@ export function registerDesignHandlers(
     if (!state.canvas) validateSelection(state)
     const userPrompt =
       request.submittedUserMessage?.content ?? request.cleanUserMsg ?? request.prompt
-    const uploaded = state.creationSelection?.requirement.attachment
+    // Older clients submitted only the name and path. An explicit null still clears the selection.
+    const skill = normalizeDesignSkillReference(
+      request.skill === undefined ? state.selectedSkill : request.skill,
+      state.selectedSkill
+    )
+    const requirement = state.creationSelection?.requirement
+    const uploaded = requirement?.mode === "upload" ? requirement.attachment : null
     const pending = state.brief?.status === "pending" ? state.brief : undefined
     const files = state.attachedFiles ?? pending?.files ?? []
     const includesUpload = uploaded && files.some((file) => file.filePath === uploaded.filePath)
@@ -3688,6 +3702,7 @@ export function registerDesignHandlers(
         }
       }),
       requirementSummary: designRequirementSummary(state.creationSelection),
+      templateSkill: skill?.source === "template" ? skill : undefined,
       image: state.attachedImage ?? undefined,
       canvasImages: state.attachedCanvasImages?.length
         ? state.attachedCanvasImages
@@ -3699,13 +3714,11 @@ export function registerDesignHandlers(
     if (state.canvas || state.outputMode === "vector") {
       const constraint = designVectorConstraint(state)
       if (constraint) throw new Error(constraint)
+      if (skill) throw new Error(brief.templateSkill ? "页面模板仅支持 HTML" : "当前技能仅支持 HTML")
     }
     const mode = state.canvas ? "vector" : (state.outputMode ?? "html")
-    if (
-      firstDesignRunKind(mode, userPrompt, { image: !!brief.image, skill: !!request.skill }) !==
-      "questions"
-    )
-      return startFromBrief(snapshot, brief, request, owner)
+    if (firstDesignRunKind(mode, userPrompt, { image: !!brief.image, skill }) !== "questions")
+      return startFromBrief(snapshot, brief, { ...request, skill }, owner)
     const references =
       state.canvas && brief.files?.length
         ? brief.files.map(({ filename, content }) => `### ${filename}\n${content}`).join("\n\n")
@@ -3713,7 +3726,10 @@ export function registerDesignHandlers(
     const prompt = references
       ? `${request.prompt}\n\n[需求参考]\n${canvasTextPrefix(references, MAX_DESIGN_ATTACHMENT_CHARS)}`
       : request.prompt
-    return manager.start({ ...request, kind: "questions", prompt }, true, { brief })
+    return manager.start({
+      ...request, kind: "questions", prompt, skill: null,
+      imageData: brief.image?.base64, mimeType: brief.image?.mimeType
+    }, true, { brief })
   }
 
   ipcMain.handle(
@@ -4156,7 +4172,7 @@ export function registerDesignHandlers(
   )
 
   const urlReferences = new Map<number, Map<string, { id: string; revision?: number }>>()
-  registerDesignUrlImportHandlers(() => workspaces.parent(), (owner, commit, capture) => {
+  const preparedPreviewPath = registerDesignUrlImportHandlers(() => workspaces.parent(), (sender, commit, capture) => {
     if (commit?.mode === "create") {
       const { seed } = commit
       const capturePath = capture.editingPath ?? capture.artifactPath
@@ -4178,17 +4194,20 @@ export function registerDesignHandlers(
       if (capture.editingPath) {
         if (capture.baseline?.kind !== "html") throw new Error("缺少网页原始导入基线")
         const html = fs.readFileSync(capture.editingPath, "utf8")
-        return manager.create({ ...seed, workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION, state: { ...seed.state, html, sourceInfo: {
+        const snapshot = manager.create({ ...seed, workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION, state: { ...seed.state, html, sourceInfo: {
           kind: "import_url", label: seed.state.sourceInfo?.label || seed.meta.title, detail: seed.state.sourceInfo?.detail
         } } }, false, undefined, {
           kind: "webpage", generationScope: "delta", baseline: capture.baseline,
           importedAt: new Date().toISOString(), messageBoundary: seed.state.messages?.length ?? 0
         })
+        // Transfer preview access before adopt() retires the pending capture.
+        subscribeSession(sender, snapshot.id)
+        return snapshot
       }
       return manager.create({ ...seed, workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION }, false, undefined, { kind: "web_reference", generationScope: "full" })
     }
     if (commit?.mode !== "attach" || capture.editingPath ||
-      commit.attachment?.filePath !== capture.artifactPath || !subscribers.get(owner)?.has(commit.sessionId))
+      commit.attachment?.filePath !== capture.artifactPath || !subscribers.get(sender.id)?.has(commit.sessionId))
       throw new Error("网页参考所属会话无效")
     designPackageService.assertSessionAvailable(commit.sessionId)
     const existing = manager.get(commit.sessionId)
@@ -4769,11 +4788,13 @@ export function registerDesignHandlers(
     "design:ask-questions",
     async (
       event,
-      { sessionId, prompt, modelId, designSystemId }: {
+      { sessionId, prompt, modelId, designSystemId, imageData, mimeType }: {
         sessionId: string
         prompt: string
         modelId?: string
         designSystemId?: string
+        imageData?: string
+        mimeType?: string
       }
     ) => {
       const channel = `design:questions:${sessionId}`
@@ -4787,13 +4808,21 @@ export function registerDesignHandlers(
         }
       }
 
+      const withReferenceImage = imageData != null || mimeType != null
+      if (withReferenceImage && (
+        typeof imageData !== "string" || !imageData ||
+        !mimeType || !["image/png", "image/jpeg", "image/webp"].includes(mimeType)
+      )) {
+        send({ type: "error", error: "请选择 PNG、JPEG 或 WebP 参考图" })
+        return
+      }
       const existing = activeSessions.get(sessionId)
       if (existing) existing.abort()
 
       const controller = new AbortController()
       activeSessions.set(sessionId, controller)
 
-      const model = getModel(modelId, buildDesignModelRetryHooks(send), sessionId)
+      const model = getModel(modelId, buildDesignModelRetryHooks(send), sessionId, withReferenceImage)
       if (!model) {
         send({ type: "error", error: "No model configured. Please set up a model in Settings." })
         return
@@ -4809,8 +4838,14 @@ export function registerDesignHandlers(
         const { context, style } = await contextForRun(sessionId, prompt)
         const systemPrompt = buildQuestionsSystemPrompt(designSystemId) + style
         capturePrompt(sessionId, systemPrompt)
+        const userMessage = imageData && mimeType
+          ? new HumanMessage({ content: [
+              { type: "text", text: prompt + context },
+              createModelImageBlock(`data:${mimeType};base64,${imageData}`)
+            ] })
+          : new HumanMessage(prompt + context)
         const stream = await model.stream(
-          [new SystemMessage(systemPrompt), new HumanMessage(prompt + context)],
+          [new SystemMessage(systemPrompt), userMessage],
           { signal: controller.signal }
         )
 
@@ -6448,6 +6483,12 @@ export function registerDesignHandlers(
     }
   )
   return { capabilities, readRequirementDesignPage: requirementReader.read,
+    capturePreviewPath(owner, id) {
+      const pending = preparedPreviewPath(owner, id)
+      if (pending || !subscribers.get(owner)?.has(id)) return pending
+      assertDesignSessionNotDeleting(id)
+      return manager.capturePreviewPath(id)
+    },
     guardRequirementWorkspaceDeletion: (root) => workspaces.beginRequirementDeletion(root, [
       ...sessionStore.listWorkspacePaths(),
       ...sessionStore.listWorkspaceRelocations().map((entry) => entry.oldWorkspace)

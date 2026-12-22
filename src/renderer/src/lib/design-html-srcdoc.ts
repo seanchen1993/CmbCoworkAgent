@@ -19,6 +19,16 @@ export interface DesignHtmlPreviewDocumentOptions {
   readDataUrlFile?: (resolvedPath: string) => Promise<string | null>
 }
 
+export async function readDesignPreviewText(file: string, onAccessDenied?: (file: string) => void) {
+  const result = await window.api.file.readText(file)
+  if (result.success) return result.content ?? null
+  if (result.errorCode === "ACCESS_DENIED") onAccessDenied?.(file)
+  if (result.errorCode === "ACCESS_DENIED" || result.errorCode === "PROTECTED")
+    throw new Error("没有权限读取嵌入页面，请重新抓取或检查文件授权")
+  if (result.errorCode === "TOO_LARGE") throw new Error("嵌入页面超过大小限制，请缩小页面范围")
+  return null
+}
+
 /**
  * 统一路径分隔符为 `/`。
  * 作用：
@@ -413,20 +423,16 @@ export async function buildDesignHtmlPreviewDocument({
   )
 
   const readCache = new Map<string, Promise<string | null>>()
-  /**
-   * 带缓存的文本读取器。
-   * 说明：
-   * - 返回 Promise 而不是原始文本，保证并发调用时可复用同一个进行中的读取任务。
-   * - 读取异常统一转为 `null`，让上层按“该资源不可用”处理即可。
-   */
-  const readWithCache = (resolvedPath: string): Promise<string | null> => {
+  // Cache the original result. Optional dependencies can fail silently, but a
+  // required frame must retain the reason its read failed.
+  const readWithCache = (resolvedPath: string, required = false): Promise<string | null> => {
     if (!readTextFile) return Promise.resolve(null)
-    // 同一个依赖可能被多次引用，做一次缓存避免重复 IPC/磁盘读取。
-    const cached = readCache.get(resolvedPath)
-    if (cached) return cached
-    const request = readTextFile(resolvedPath).catch(() => null)
-    readCache.set(resolvedPath, request)
-    return request
+    let request = readCache.get(resolvedPath)
+    if (!request) {
+      request = readTextFile(resolvedPath)
+      readCache.set(resolvedPath, request)
+    }
+    return required ? request : request.catch(() => null)
   }
 
   const dataUrlCache = new Map<string, Promise<string | null>>()
@@ -529,7 +535,7 @@ export async function buildDesignHtmlPreviewDocument({
       if (!capturedFrameReference(id, src, ancestors.length > 0)) return
       const resolved = resolveLocalAssetPath(htmlPath, src, rootHtmlPath)
       if (!resolved || !readTextFile) throw new Error("嵌入页面路径无效")
-      const child = await readWithCache(resolved)
+      const child = await readWithCache(resolved, true)
       if (child === null) throw new Error("嵌入页面文件缺失")
       const prepared = await buildDesignHtmlPreviewDocument({
         html: decorateDesignNodes(child, { preview: true }),

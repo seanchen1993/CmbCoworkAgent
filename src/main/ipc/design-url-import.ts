@@ -15,7 +15,7 @@ import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
 
 export function registerDesignUrlImportHandlers(
   getWorkspace: () => string,
-  adopt?: (ownerId: number, input: DesignUrlImportCommit,
+  adopt?: (sender: WebContents, input: DesignUrlImportCommit,
     paths: { artifactPath: string; editingPath?: string; baseline?: DesignImportBaselineRef }) => DesignSessionSnapshot,
   isOwner?: (window: BrowserWindow) => boolean,
   workspaces?: {
@@ -26,7 +26,7 @@ export function registerDesignUrlImportHandlers(
     release: (owner: number, requestId: string, committed?: boolean) => void
     releaseOwner: (owner: number) => void
   }
-): void {
+): (owner: number, id: string) => string | undefined {
   const service = new DesignUrlImportService()
   const owners = new Set<number>()
   let recordingOwner: number | undefined
@@ -122,7 +122,7 @@ export function registerDesignUrlImportHandlers(
       throw new Error("导入请求来自无效窗口")
     const adoptCapture = async () => service.adopt(event.sender.id, requestId, (paths) => {
       workspaces?.verify(event.sender.id, requestId, commit)
-      return adopt(event.sender.id, commit, paths)
+      return adopt(event.sender, commit, paths)
     })
     const id = commit.mode === "create" ? commit.seed.id : commit.sessionId
     const snapshot = workspaces ? await withDesignSessionMutationLock(id, adoptCapture) : await adoptCapture()
@@ -162,4 +162,5 @@ export function registerDesignUrlImportHandlers(
       }
     }
   })
+  return (owner, id) => service.preparedPreviewPath(owner, id)
 }

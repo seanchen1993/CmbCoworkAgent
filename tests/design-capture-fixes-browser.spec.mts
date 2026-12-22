@@ -111,6 +111,33 @@ try {
   assert.deepEqual(dashboard.bounds, { x: 0, y: 0, width: 1220, height: 1164 })
   assert.deepEqual(dashboard.centered, { x: -300, y: 0, width: 1400, height: 1164 })
   assert.deepEqual(dashboard.nested, { x: 0, y: 0, width: 800, height: 1264 })
+  const frameErrors = await page.evaluate(async () => {
+    const modulePath = "/app.js"
+    const m = await import(modulePath)
+    const errors: string[] = []
+    const denied: string[] = []
+    for (const errorCode of ["ACCESS_DENIED", "PROTECTED", undefined, "TOO_LARGE"]) {
+      ;(window as unknown as { api: unknown }).api = {
+        file: { readText: async () => ({ success: false, errorCode }) }
+      }
+      const source = '<iframe data-design-capture-frame="f_1" src="frames/f_1.html"></iframe>'
+      try {
+        await m.prepareDesignPreview(source, "/capture/index.html", false, {
+          onAccessDenied: (file: string) => denied.push(file)
+        })
+      } catch (error) { errors.push((error as Error).message) }
+    }
+    const optional = await m.prepareDesignPreview('<link rel="stylesheet" href="missing.css"><p>ok</p>', "/capture/index.html")
+    m.disposePreparedDesignPreviews()
+    return { errors, denied, optional }
+  })
+  assert.deepEqual(frameErrors.denied, ["/capture/frames/f_1.html"])
+  assert.equal(frameErrors.errors.length, 4)
+  assert.match(frameErrors.errors[0], /权限/)
+  assert.match(frameErrors.errors[1], /权限/)
+  assert.equal(frameErrors.errors[2], "嵌入页面文件缺失")
+  assert.match(frameErrors.errors[3], /大小限制/)
+  assert.match(frameErrors.optional, />ok<\/p>/)
   const result = await page.evaluate(async () => {
     const modulePath = "/app.js"
     const m = await import(modulePath)

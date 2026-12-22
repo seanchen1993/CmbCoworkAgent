@@ -1265,7 +1265,8 @@ if (browserNativeMessagingHostLaunch) {
       trustedTaskRenderer
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
-    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, getDesignCapabilities)
+    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, getDesignCapabilities,
+      (owner, id) => design.capturePreviewPath(owner, id))
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
     registerDesignAssetProtocol()

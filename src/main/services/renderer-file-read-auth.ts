@@ -442,6 +442,8 @@ export async function readAuthorizedRendererFile(params: {
   maxBytes: number
   authorizedRoots: readonly string[]
   configuredRoots?: readonly ConfiguredRendererRoot[]
+  /** Require the exact, single-link file directly under an app-managed root. */
+  exactManagedFile?: boolean
 }): Promise<{ filePath: string; buffer: Buffer; size: number }> {
   if (!Number.isSafeInteger(params.senderId)) throw new Error("无效的渲染进程上下文")
   if (!isValidPathSyntax(params.filePath)) throw new Error("文件路径无效")
@@ -465,6 +467,7 @@ export async function readAuthorizedRendererFile(params: {
     if (appRoot && (!matched || appRoot.path.length > matched.path.length)) matched = appRoot
   }
   const appManaged = Boolean(matched)
+  if (params.exactManagedFile && (!appManaged || candidate !== resolved)) throw accessDenied()
   let sessionGrant: PickerGrant | undefined
   if (!matched) {
     if (await isProtectedDataRootPath(resolved, candidate)) throw protectedError()
@@ -512,7 +515,7 @@ export async function readAuthorizedRendererFile(params: {
 
   const opened = await openStableFileHandle(matched.path, resolved, {
     pinnedDirectory: matched.directory,
-    rejectLeafSymlink: sessionGrant?.kind === "file"
+    rejectLeafSymlink: params.exactManagedFile || sessionGrant?.kind === "file"
   }).catch((error: unknown) => {
     if (error instanceof Error && error.message.startsWith("Access denied:")) {
       throw new RendererFileAccessDeniedError(error.message, "access-denied")
@@ -520,6 +523,8 @@ export async function readAuthorizedRendererFile(params: {
     throw error
   })
   try {
+    if (params.exactManagedFile &&
+        (opened.filePath !== resolved || (await opened.handle.stat()).nlink !== 1)) throw accessDenied()
     if (
       isSensitiveFile(opened.filePath) ||
       (!appManaged && (await isProtectedDataRootPath(resolved, opened.filePath)))

@@ -1,4 +1,5 @@
 import { registerRequirementDesignReviewHandlers } from "./requirement-design-review"
+import { readCapturePreviewFile, type CapturePreviewPath } from "../services/design/capture-preview"
 import { getYoloMode } from "../storage"
 import { readDesignConversation, withDesignSessionMutationLock, getDesignApprovalOwner,
   recordDesignPushResult } from "../services/design/conversation-execution"
@@ -4819,7 +4820,8 @@ export function registerModelHandlers(
   getMainWindow: () => BrowserWindow | null = () => null,
   trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false,
   designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
-    "workspaceTransition" | "commitWorkspaceTransition"> | undefined
+    "workspaceTransition" | "commitWorkspaceTransition"> | undefined,
+  capturePreviewPath?: CapturePreviewPath
 ): void {
   registerRequirementDesignReviewHandlers(ipcMain, getMainWindow)
   registerFileJobs(ipcMain, getMainWindow)
@@ -8072,6 +8074,20 @@ export function registerModelHandlers(
     return { fixedRoots, configuredRoots }
   }
 
+  async function readRendererFile(senderId: number, filePath: string, kind: "text" | "data") {
+    if (capturePreviewPath) {
+      const preview = await readCapturePreviewFile(senderId, filePath, kind, capturePreviewPath)
+      if (preview) return preview
+    }
+    const scopes = await collectAuthorizedRendererFileScopes()
+    return readAuthorizedRendererFile({
+      senderId, filePath,
+      maxBytes: kind === "text" ? 5 * 1024 * 1024 : MAX_INLINE_DATA_URL_FILE_SIZE,
+      authorizedRoots: scopes.fixedRoots,
+      configuredRoots: scopes.configuredRoots
+    })
+  }
+
   // Read any file as plain UTF-8 text (for code context)
   ipcMain.handle(
     "file:read-text",
@@ -8083,18 +8099,11 @@ export function registerModelHandlers(
       filename?: string
       content?: string
       error?: string
-      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+      errorCode?: "ACCESS_DENIED" | "PROTECTED" | "TOO_LARGE"
     }> => {
       try {
         assertChatAttachmentWindow(event, getMainWindow)
-        const scopes = await collectAuthorizedRendererFileScopes()
-        const { filePath: resolvedPath, buffer } = await readAuthorizedRendererFile({
-          senderId: event.sender.id,
-          filePath,
-          maxBytes: 5 * 1024 * 1024,
-          authorizedRoots: scopes.fixedRoots,
-          configuredRoots: scopes.configuredRoots
-        })
+        const { filePath: resolvedPath, buffer } = await readRendererFile(event.sender.id, filePath, "text")
         assertChatAttachmentWindow(event, getMainWindow)
         return {
           success: true,
@@ -8113,7 +8122,7 @@ export function registerModelHandlers(
           e instanceof StableBoundedReadError &&
           (e.failure === "initial-too-large" || e.failure === "grew-too-large")
         ) {
-          return { success: false, error: "文件超过 5 MB 限制" }
+          return { success: false, error: "文件超过读取大小限制", errorCode: "TOO_LARGE" }
         }
         return { success: false, error: e instanceof Error ? e.message : "读取文件失败" }
       }
@@ -8135,14 +8144,7 @@ export function registerModelHandlers(
     }> => {
       try {
         assertChatAttachmentWindow(event, getMainWindow)
-        const scopes = await collectAuthorizedRendererFileScopes()
-        const { filePath: resolvedPath, buffer, size } = await readAuthorizedRendererFile({
-          senderId: event.sender.id,
-          filePath,
-          maxBytes: MAX_INLINE_DATA_URL_FILE_SIZE,
-          authorizedRoots: scopes.fixedRoots,
-          configuredRoots: scopes.configuredRoots
-        })
+        const { filePath: resolvedPath, buffer, size } = await readRendererFile(event.sender.id, filePath, "data")
         assertChatAttachmentWindow(event, getMainWindow)
         const mimeType = getDataUrlMimeType(resolvedPath)
         return {

@@ -2470,7 +2470,7 @@ const api = {
       filename?: string
       content?: string
       error?: string
-      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+      errorCode?: "ACCESS_DENIED" | "PROTECTED" | "TOO_LARGE"
     }> => ipcRenderer.invoke("file:read-text", filePath),
     readDataUrl: (
       filePath: string

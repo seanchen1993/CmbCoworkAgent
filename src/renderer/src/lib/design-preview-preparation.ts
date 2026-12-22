@@ -1,4 +1,4 @@
-import { buildDesignHtmlPreviewDocument } from "./design-html-srcdoc"
+import { buildDesignHtmlPreviewDocument, readDesignPreviewText } from "./design-html-srcdoc"
 import { DesignPreviewResources } from "./design-preview-resources"
 
 interface Preparation {
@@ -82,14 +82,10 @@ export function prepareDesignPreview(
               html: decorated,
               htmlPath: path,
               resources,
-              readTextFile: async (file) => {
-                const r = await window.api.file.readText(file)
-                if (!r.success && r.errorCode === "ACCESS_DENIED") {
-                  entry.hadAccessDenied = true
-                  options?.onAccessDenied?.(file)
-                }
-                return r.success ? (r.content ?? null) : null
-              },
+              readTextFile: (file) => readDesignPreviewText(file, (denied) => {
+                entry.hadAccessDenied = true
+                options?.onAccessDenied?.(denied)
+              }),
               readDataUrlFile: async (file) => {
                 const r = await window.api.file.readDataUrl(file)
                 if (!r.success && r.errorCode === "ACCESS_DENIED") {
