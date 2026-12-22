@@ -373,6 +373,7 @@ export class LocalBotHost {
   private admissionExcluded: Set<string> | undefined
   private mockDelivering: Promise<void> | null = null
   private scheduleTimer: ReturnType<typeof setTimeout> | undefined
+  private combinedReviewAt?: number
   private schedulePublicationRetryAt: number | undefined
   private readonly schedulePublicationRetries = new Map<string, { failures: number; at?: number }>()
   private changeRevision = 0
@@ -3967,6 +3968,7 @@ export class LocalBotHost {
       })
       .filter(Number.isFinite)
     if (this.schedulePublicationRetryAt !== undefined) due.push(this.schedulePublicationRetryAt - Date.now())
+    if (this.combinedReviewAt !== undefined) due.push(this.combinedReviewAt - this.store.boardTimestamp())
     if (!due.length) return
     // A rejected queue insertion backs off; no hot retry loop at an expired deadline.
     const delay = Math.max(1000, Math.min(86_400_000, ...due))
@@ -5057,10 +5059,16 @@ export class LocalBotHost {
         this.reportError(error)
       }
     }
-    if (this.store.flushReplies()) this.wake()
+    let nextReview: number | undefined
+    const wakeAt = (at: number) => { nextReview = Math.min(nextReview ?? at, at) }
+    if (this.store.flushReplies(wakeAt)) this.wake()
     this.store.advanceGroupDiscussions()
     // Retiring stale group posts can free capacity without dispatching a task.
-    if (this.store.hasPendingCommandNotifications() && this.store.flushReplies()) this.wake()
+    if (this.store.hasPendingCommandNotifications() && this.store.flushReplies(wakeAt)) this.wake()
+    if (nextReview !== this.combinedReviewAt) {
+      this.combinedReviewAt = nextReview
+      this.armSchedules()
+    }
     this.finishWorkControlHandoffs()
     for (const run of this.active.values()) {
       const { task, controller } = run

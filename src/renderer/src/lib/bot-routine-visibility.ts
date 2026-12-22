@@ -64,7 +64,23 @@ export function quietBotTurnMessageIds(
   let start = -1
   const finish = (end: number) => {
     if (start < 0) return
-    const origin = origins.get(messages[start].id)
+    const input = messages[start]
+    const origin = origins.get(input.id)
+    // A failed execution can trigger a private decision before there is a
+    // report. The approval preview may be in the task thread without origins.
+    if (origin ? origin.origin.kind === "work_result" && origin.origin.review?.phase === "review" &&
+        origin.origin.executionState === "failed" : isBotWorkReviewInput(input.id, input.content)) {
+      const last = messages[end - 1]
+      const body = last.role === "assistant" && !last.tool_calls?.length && typeof last.content === "string"
+        ? splitBotInlineReasoning(last.content).body.trim() : ""
+      if (body === BOT_ROUTINE_SILENT) {
+        for (let i = start; i < end; i++) hidden.add(messages[i].id)
+      } else if (origin && ["queued", "running", "waiting_user"].includes(origin.state)) {
+        hidden.add(input.id)
+        if (body && BOT_ROUTINE_SILENT.startsWith(body)) hidden.add(last.id)
+      }
+      return
+    }
     if (
       origin?.origin.kind !== "schedule" &&
       !(

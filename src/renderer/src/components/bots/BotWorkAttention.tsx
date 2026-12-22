@@ -4,7 +4,7 @@ import { botWorkBrowserScope, type BotWorkSummary, type BotWorkInteraction } fro
 import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { botWorkStatus } from "@/lib/bot-work-status"
 
-/** Runtime facts, independent of whether the main Bot has produced another reply. */
+/** Direct requests take priority. A failed execution may still be handled privately by the parent. */
 export function BotWorkAttention({
   client,
   works,
@@ -26,7 +26,8 @@ export function BotWorkAttention({
         if (wait.kind === "interaction") return !covered.has(`${work.id}:question`) && !covered.has(`${work.id}:approval`)
         return true
       }) ||
-        ["failed", "interrupted", "outcome_unknown"].includes(work.execution?.phase ?? ""))
+        (work.execution?.phase === "failed" && work.resultReviewState !== "waiting" && work.resultReviewState !== "checking") ||
+        work.execution?.phase === "interrupted" || work.execution?.phase === "outcome_unknown")
   )
   if (!waiting.length) return null
   const first =

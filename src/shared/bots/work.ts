@@ -286,6 +286,8 @@ export function canCompactBotWork(work: BotWorkItem): boolean {
 /** The parent freezes delivery requirements at dispatch. It cannot choose another audience. */
 export interface BotResultDelivery {
   review?: "independent" | "combine"
+  /** For combined assignments, keep a single release when the answer needs all results. */
+  waitForAll?: boolean
   /** The requester reserved final acceptance. Separate from permission to send. */
   requireUserReview?: boolean
   confirmBeforeSending?: boolean

@@ -60,7 +60,8 @@ export function createBotWorkTools(
     z.object({ kind: z.literal("project"), projectId: z.string().trim().min(1).max(512) }).strict()
   ]).optional()
   const delivery = z.object({
-    review: z.enum(["independent", "combine"]).optional().describe("Independent second check explicitly requested, or one synthesis across sibling tasks in this dispatch."),
+    review: z.enum(["independent", "combine"]).optional().describe("Independent second check explicitly requested, or grouped reporting for parallel assignments in this dispatch."),
+    waitForAll: z.boolean().optional().describe("With combine, set true on all assignments for a single joint conclusion, interdependent results, or an explicit request to wait. Otherwise ready results may be reported first."),
     requireUserReview: z.boolean().optional().describe("Set true when the user reserves final acceptance or wants to review before closing. Separate from approval before sending."),
     confirmBeforeSending: z.boolean().optional().describe("Set true when the user requires approval before release. Omit for normal delivery or review after receipt. A pending approval can only be released by its approver."),
     requiredFiles: z.array(z.string().trim().min(1).max(240)).max(64).optional().describe("Filenames the requester actually needs as deliverables, without directories. Omit for a diagnosis, advice, or a skill's working files."),
@@ -594,7 +595,7 @@ export function createBotWorkTools(
         name: "bot_work_create",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. For one answer across several assignments, dispatch them together with delivery.review="combine" on each. Use bot_skill_dispatch for a skill explicitly chosen by the user. Otherwise the executor can select matching skills. The host forwards the original request and selected inputs and validates the workspace. Reuse requestKey after a lost reply.',
+          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. Dispatch related parallel assignments together with delivery.review="combine" on each. Set delivery.waitForAll=true for a single joint answer. Use bot_skill_dispatch for a skill explicitly chosen by the user. Otherwise the executor can select matching skills. The host forwards the original request and selected inputs and validates the workspace. Reuse requestKey after a lost reply.',
         schema: z.object({
           requestKey: key,
           remainingRequest,

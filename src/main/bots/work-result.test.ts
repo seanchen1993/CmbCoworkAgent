@@ -14,6 +14,7 @@ import { projectWorkResultProcess } from "./work-result-process"
 import { groupAttachmentLabels, mergeWorkDelivery, workResultLinks } from "./work-result-settlement"
 import type { Message } from "../types"
 import type { BotTask, BotTaskState } from "../../shared/bots/contracts"
+import type { BotResultDelivery } from "../../shared/bots/work"
 import { parseBotFileDelivery } from "../../shared/bots/file-delivery"
 import { BOT_ROUTINE_SILENT } from "../../shared/bots/routine-silence"
 
@@ -23,11 +24,11 @@ afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.stop()))
   dbs.splice(0).forEach((db) => db.close())
 })
-function fixture() {
+function fixture(clock?: () => number) {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   dbs.push(db)
   let now = 1000
-  const store = new BotStore(db, () => ++now)
+  const store = new BotStore(db, clock ?? (() => ++now))
   const bot = store.create({ name: "Owner", instructions: "", color: "#123456", modelRef: null })
   const created = store.createWork({
     botId: bot.id,
@@ -46,6 +47,16 @@ const privateReview = (store: BotStore) => {
   if (!task) throw new Error("Expected a queued private review")
   store.transition(task.id, "running")
   return task
+}
+function deferFailure(store: BotStore, finalText = BOT_ROUTINE_SILENT) {
+  const check = privateReview(store)
+  const context = store.getWorkResultReview(check.id)!
+  expect(context.reportStage?.kind).toBe("failure")
+  expect(store.commitWorkResultReview(check.id, null, [], [], undefined,
+    { messageId: "decision", finalText })).toEqual({ state: "yielded" })
+  store.settle(check.id, "completed", null)
+  store.flushReplies()
+  return context
 }
 function beginVerifiedWork(f: ReturnType<typeof fixture>) {
   f.store.transition(f.task.id, "running")
@@ -422,6 +433,333 @@ describe("private work result settlement", () => {
     expect(notices(f.store).filter(item => item.origin.kind === "work_result" && item.origin.review?.phase === "publish")).toHaveLength(2)
   })
 
+  describe("staged parallel reports", () => {
+    function batch(count = 2, options: BotResultDelivery = {}, clock?: () => number) {
+      const f = fixture(clock)
+      const { store, bot } = f
+      const lifecycle = new BotWorkBoardLifecycle(store)
+      const parent = store.enqueue({ botId: bot.id, requestId: "batch", message: "Collect reports" })
+      store.transition(parent.id, "running")
+      store.recordPreparedInput(parent.id, parent.message)
+      const items = Array.from({ length: count }, (_, index) => {
+        const key = "report-" + index
+        return store.createWork({ botId: bot.id, operationId: key, title: key, goal: "Collect " + key },
+          { taskId: parent.id, callId: key, key, delivery: { review: "combine", ...(index === 0 && options) } })
+      })
+      store.transition(parent.id, "completed")
+      const start = (index: number) => {
+        const { task } = items[index]
+        store.transition(task.id, "running")
+        store.recordPreparedInput(task.id, task.message)
+        expect(store.armWorkResultReview(task.id, "inc-" + index, false, true)).toBe(true)
+      }
+      const finish = (index: number, state: "completed" | "failed" = "completed", task = items[index].task) => {
+        if (store.getTask(task.id).state === "queued") start(index)
+        const failed = state === "failed"
+        store.settleRun(task.id, [], state, failed ? "Failure" : null, failed ? undefined : "Answer " + index,
+          undefined, false, undefined, false,
+          { quietCheck: false, settle: source => lifecycle.settle(source, state, store.boardTimestamp(),
+            failed ? undefined : { status: "in_review", summary: "Result " + index },
+            { reviewPending: store.workResultReviewActiveForExecution(source.id) }) })
+        store.flushReplies()
+      }
+      return { ...f, items, start, finish, works: () => items.map(({ work }) => store.getBoardWork(work.id)) }
+    }
+
+    function publish(store: BotStore, id: string) {
+      const review = privateReview(store)
+      const context = store.getWorkResultReview(review.id)!
+      store.commitWorkResultReview(review.id, null, [], [], undefined,
+        { messageId: id, finalText: "Answer " + id, accepted: context.completionCandidates })
+      store.settle(review.id, "completed", null)
+      store.flushReplies()
+      const delivery = notices(store).find(item => item.state === "queued" &&
+        item.origin.kind === "work_result" && item.origin.review?.phase === "publish")!
+      store.transition(delivery.id, "running")
+      expect(store.acknowledgeWorkResultPublication(delivery.id)).toBe(true)
+      store.settle(delivery.id, "completed", null)
+      store.flushReplies()
+      return context
+    }
+
+    it("reports the second worker first, with separate acceptance and original result links", () => {
+      const { store, items, start, finish, advanceClock, works } = batch()
+      start(0)
+      finish(1)
+      advanceClock(29_000)
+      store.flushReplies()
+      expect(notices(store)).toHaveLength(0)
+      advanceClock(1_100)
+      const early = publish(store, "early")
+      expect(early.reportStage).toEqual({ kind: "partial", pending: [{ title: "report-0", state: "running" }] })
+      expect(early.completionCandidates.map(c => c.workId)).toEqual([items[1].work.id])
+      expect(early.combinedResults).toEqual([])
+      expect(works()[0].boardStatus).not.toBe("done")
+      expect(works()[1].boardStatus).toBe("done")
+      finish(0)
+      const late = publish(store, "late")
+      expect(late.reportStage).toEqual({ kind: "remaining" })
+      expect(late.completionCandidates.map(c => c.workId)).toEqual([items[0].work.id])
+      expect(late.combinedResults).toEqual([])
+      expect(works().map(w => [w.boardStatus, w.timelinePublication?.messageId])).toEqual([
+        ["done", "late"], ["done", "early"]])
+      expect(notices(store).filter(t => t.state === "queued")).toEqual([])
+    })
+
+    it("wakes the parent for the failed worker only and merges its silent retry with the other results", () => {
+      const { store, finish, items, works } = batch(3)
+      finish(0)
+      finish(1, "failed")
+      expect(notices(store)).toHaveLength(1)
+      const check = privateReview(store)
+      const context = store.getWorkResultReview(check.id)!
+      expect(context).toMatchObject({ work: { id: items[1].work.id }, outcome: { state: "failed" },
+        reportStage: { kind: "failure", waitForAll: false }, combinedResults: [], completionCandidates: [] })
+      const retry = store.commitWorkResultReview(check.id, {
+        kind: "repair", gap: "Missing result", instruction: "Resume the authorized check", evidenceIds: []
+      })
+      if (retry.state !== "repair") throw new Error("Expected repair")
+      expect(retry.task.workId).toBe(items[1].work.id)
+      store.settle(check.id, "completed", null)
+      store.transition(retry.task.id, "running")
+      store.recordPreparedInput(retry.task.id, retry.task.message)
+      finish(1, "completed", retry.task)
+      expect(notices(store)).toHaveLength(1)
+      finish(2)
+      expect(publish(store, "all").completionCandidates).toHaveLength(3)
+      expect(works().map(w => w.timelinePublication?.messageId)).toEqual(["all", "all", "all"])
+    })
+
+    it("allows an immediate failure message without spending the normal 30-second window", () => {
+      const { store, finish, advanceClock, works } = batch(3, { requiredFiles: ["report.md"] })
+      finish(0, "failed")
+      expect(publish(store, "blocked").reportStage?.kind).toBe("failure")
+      expect(works()[0].boardStatus).toBe("blocked")
+      finish(1)
+      advanceClock(29_000)
+      store.flushReplies()
+      expect(notices(store)).toHaveLength(2)
+      advanceClock(1_100)
+      const early = publish(store, "early")
+      expect(early.reportStage).toEqual({ kind: "partial", pending: [{ title: "report-2", state: "queued" }] })
+      finish(2)
+      expect(publish(store, "late").reportStage?.kind).toBe("remaining")
+      expect(works().map(w => w.timelinePublication?.messageId)).toEqual(["blocked", "early", "late"])
+    })
+
+    it.each([0, 1])("keeps the original deadline when the last worker (%i) fails and starts a repair", index => {
+      const { store, items, finish, advanceClock } = batch()
+      finish(1 - index)
+      advanceClock(20_000)
+      finish(index, "failed")
+      const check = privateReview(store)
+      const ready = store.getWorkResultReview(check.id)!
+      expect(ready.work.id).toBe(items[index].work.id)
+      expect(ready.combinedResults).toMatchObject([{ workId: items[1 - index].work.id }])
+      const retry = store.commitWorkResultReview(check.id, {
+        kind: "repair", gap: "Missing result", instruction: "Retry the check", evidenceIds: []
+      })
+      if (retry.state !== "repair") throw new Error("Expected repair")
+      store.settle(check.id, "completed", null)
+      store.transition(retry.task.id, "running")
+      store.recordPreparedInput(retry.task.id, retry.task.message)
+      advanceClock(9_000)
+      store.flushReplies()
+      expect(notices(store)).toHaveLength(1)
+      advanceClock(1_100)
+      const early = publish(store, "first")
+      expect(early.work.id).toBe(items[1 - index].work.id)
+      expect(early.reportStage).toEqual({ kind: "partial", pending: [{ title: "report-" + index, state: "running" }] })
+      finish(index, "completed", retry.task)
+      const late = publish(store, "retry")
+      expect(late.work.id).toBe(items[index].work.id)
+      expect(late.combinedResults).toEqual([])
+    })
+
+    it("can defer a failure even after the first report without repeat checks or lost results", () => {
+      const { store, db, finish, advanceClock } = batch(3)
+      finish(1)
+      advanceClock(30_100)
+      publish(store, "first")
+      finish(2, "failed")
+      expect(deferFailure(store).outcome.state).toBe("failed")
+      const reopened = new BotStore(db, () => store.boardTimestamp())
+      advanceClock(90_000)
+      reopened.flushReplies()
+      expect(notices(reopened).filter(t => t.state === "queued")).toEqual([])
+      finish(0)
+      const last = publish(reopened, "last")
+      expect(last.reportStage?.kind).toBe("remaining")
+      expect(last.combinedResults).toMatchObject([{ title: "report-2", state: "failed" }])
+    })
+
+    it.each(["joint", "approval", "legacy"])("wakes privately without bypassing a %s batch", kind => {
+      const { store, finish, advanceClock, db, items } = batch(2,
+        { waitForAll: kind === "joint", confirmBeforeSending: kind === "approval" })
+      if (kind === "legacy") db.run("UPDATE bot_tasks SET origin_json=json_remove(origin_json,'$.delivery.waitForAll') WHERE id=?",
+        [items[0].task.id])
+      finish(1, "failed")
+      expect(notices(store)[0].origin).toMatchObject({ review: { phase: "review", previewInWork: true } })
+      expect(deferFailure(store, "Do not release this draft").reportStage).toMatchObject({ waitForAll: true })
+      advanceClock(60_000)
+      store.flushReplies()
+      expect(notices(store)).toHaveLength(1)
+      finish(0)
+      const final = store.getWorkResultReview(privateReview(store).id)!
+      expect(final.combinedResults).toMatchObject([{ state: "failed" }])
+      expect(!!final.delivery?.confirmBeforeSending).toBe(kind === "approval")
+    })
+
+    it("keeps a single reply when all results arrive in the window", () => {
+      const { store, finish, advanceClock } = batch()
+      finish(1)
+      advanceClock(10_000)
+      finish(0)
+      const context = publish(store, "both")
+      expect(context.reportStage).toBeUndefined()
+      expect(context.completionCandidates).toHaveLength(2)
+      advanceClock(60_000)
+      store.flushReplies()
+      expect(notices(store)).toHaveLength(2)
+    })
+
+    it("refreshes pending status without mixing evidence or overtaking the first review", () => {
+      const { store, items, start, finish, advanceClock } = batch()
+      for (const [index, { task }] of items.entries()) {
+        start(index)
+        const name = "result-" + index + ".md"
+        store.recordWorkResultEvidence(task.id, { callId: "file", assistantMessageId: "card-" + index,
+          files: [{ name, filePath: "/work/" + name, attachmentPath: "/saved/" + name, size: 1 }] })
+      }
+      finish(0)
+      advanceClock(30_100)
+      store.flushReplies()
+      finish(1)
+      expect(notices(store)).toHaveLength(1)
+      const early = publish(store, "early")
+      expect(early.reportStage).toEqual({ kind: "partial", pending: [{ title: "report-1", state: "awaiting_report" }] })
+      expect(early.combinedResults).toEqual([])
+      expect(early.combinedFiles).toEqual([])
+      expect(early.retainedFiles.names).toEqual(["result-0.md"])
+      const late = publish(store, "late")
+      expect(late.outcome.text).toBe("Answer 1")
+      expect(late.retainedFiles.names).toEqual(["result-1.md"])
+    })
+
+    it("keeps manual acceptance independent from the reporting window", () => {
+      const { store, finish, advanceClock, works } = batch(2, { requireUserReview: true })
+      finish(0)
+      advanceClock(30_100)
+      expect(publish(store, "early").completionCandidates).toEqual([])
+      finish(1)
+      expect(publish(store, "late").completionCandidates).toHaveLength(1)
+      expect(works().map(w => w.boardStatus)).toEqual(["in_review", "done"])
+    })
+
+    it("keeps the earliest deadline and only one partial across reloads", () => {
+      const { db, store, finish, advanceClock, items } = batch(4)
+      finish(2)
+      advanceClock(20_000)
+      finish(0)
+      const reopened = new BotStore(db, () => store.boardTimestamp())
+      advanceClock(10_100)
+      const early = publish(reopened, "early")
+      expect(early.completionCandidates.map(c => c.workId)).toEqual([items[0].work.id, items[2].work.id])
+      expect(early.reportStage).toMatchObject({ kind: "partial", pending: [
+        { title: "report-1", state: "queued" }, { title: "report-3", state: "queued" }] })
+      finish(1)
+      advanceClock(90_000)
+      store.flushReplies()
+      expect(notices(store)).toHaveLength(2)
+      finish(3)
+      const late = publish(store, "late")
+      expect(late.reportStage).toEqual({ kind: "remaining" })
+      expect(late.completionCandidates.map(c => c.workId)).toEqual([items[1].work.id, items[3].work.id])
+    })
+
+    it.each(["joint", "approval", "legacy"])("does not split a %s batch even if the protected worker is queued", kind => {
+      const { store, finish, advanceClock, db, items } = batch(2, {
+        waitForAll: kind === "joint", confirmBeforeSending: kind === "approval"
+      })
+      if (kind === "legacy") db.run("UPDATE bot_tasks SET origin_json=json_remove(origin_json,'$.delivery.waitForAll') WHERE id=?",
+        [items[0].task.id])
+      finish(1)
+      advanceClock(60_000)
+      const wake = vi.fn()
+      store.flushReplies(wake)
+      expect(wake).not.toHaveBeenCalled()
+      expect(notices(store)).toHaveLength(0)
+      finish(0)
+      const context = store.getWorkResultReview(privateReview(store).id)!
+      expect(context.reportStage).toBeUndefined()
+      expect(context.combinedResults).toHaveLength(1)
+      expect(!!context.delivery?.confirmBeforeSending).toBe(kind === "approval")
+    })
+
+    it("lets a new user turn run before freezing the first group", () => {
+      const { store, bot, finish, advanceClock } = batch()
+      finish(0)
+      const user = store.enqueue({ botId: bot.id, requestId: "more", message: "Another request" })
+      advanceClock(40_000)
+      store.flushReplies()
+      expect(notices(store)).toHaveLength(0)
+      finish(1)
+      store.transition(user.id, "running")
+      store.transition(user.id, "completed")
+      expect(publish(store, "both").completionCandidates).toHaveLength(2)
+    })
+
+    it("discards the obsolete deadline and respects a new hold on a revised result", () => {
+      const { store, bot, items, finish, advanceClock } = batch()
+      finish(0)
+      advanceClock(25_000)
+      const user = store.enqueue({ botId: bot.id, requestId: "revise", message: "Revise before release" })
+      store.transition(user.id, "running")
+      store.recordPreparedInput(user.id, user.message)
+      const next = store.sendWork({ taskId: user.id, callId: "revise", key: "revise",
+        delivery: { confirmBeforeSending: true } }, items[0].work.id, user.message)
+      store.transition(user.id, "completed")
+      store.transition(next.id, "running")
+      store.recordPreparedInput(next.id, next.message)
+      expect(store.armWorkResultReview(next.id, "inc-0", false, true)).toBe(true)
+      store.settle(next.id, "completed", null, "Revised")
+      advanceClock(60_000)
+      store.flushReplies()
+      expect(notices(store)).toHaveLength(0)
+      finish(1)
+      const review = store.getWorkResultReview(privateReview(store).id)!
+      expect(review.delivery?.confirmBeforeSending).toBe(true)
+      expect(review.outcome.text).toBe("Revised")
+      expect(review.combinedResults).toHaveLength(1)
+    })
+
+    it("surfaces a need for user input without waiting out the window", () => {
+      const { store, start, items, finish } = batch()
+      start(0)
+      store.transition(items[0].task.id, "waiting_user")
+      finish(1)
+      expect(store.getWorkResultReview(privateReview(store).id)?.reportStage).toEqual({
+        kind: "partial", pending: [{ title: "report-0", state: "needs_attention" }]
+      })
+    })
+
+    it("wakes the host at 30 seconds without polling or another runtime event", async () => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+      try {
+        const { store, finish } = batch(2, {}, Date.now)
+        finish(1)
+        const host = new LocalBotHost(store, { onAvailable: () => () => {}, acquire: () => null })
+        hosts.push(host)
+        await vi.advanceTimersByTimeAsync(29_999)
+        expect(notices(store)).toHaveLength(0)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(notices(store)).toHaveLength(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
   function combinedPair(options: { confirm?: boolean; fail?: "second" | "both";
     interrupt?: { index: number; state: "interrupted" | "outcome_unknown" } } = {}) {
     const { store, db, bot } = fixture()
@@ -450,6 +788,7 @@ describe("private work result settlement", () => {
           store.boardTimestamp(), failed ? undefined : { status: "in_review", summary: "Result " + i },
           { reviewPending: store.workResultReviewActiveForExecution(source.id) }) })
       store.flushReplies()
+      if (state === "failed" && i === 0) deferFailure(store)
       if (state === "interrupted" || state === "outcome_unknown") {
         const notice = notices(store).find(t => t.requestId.endsWith("-interrupted"))!
         store.transition(notice.id, "running")
@@ -728,7 +1067,8 @@ describe("private work result settlement", () => {
       else f.store.settle(child.task.id, "completed", null, "Conclusion " + i)
       f.store.flushReplies()
       if (i === 0) {
-        expect(notices(f.store)).toHaveLength(0)
+        if (mode === "failed lead") deferFailure(f.store)
+        expect(notices(f.store).filter(t => t.state === "queued")).toHaveLength(0)
         expect(f.store.getWork(f.bot.id, child.work.id)).toMatchObject({ resultReviewState: "waiting", combiningResults: true })
       }
     }

@@ -9642,6 +9642,8 @@ it.each([false, true])("uses the normal parent result turn and its final receipt
     : metadata()) }))
   const result = { work: linked, incarnation: verifiedWorkResultThread(linked).incarnation,
     requests: [{ id: "original", text: "Prepare report" }], outcome: { state: "completed", text: "Report created", truncated: false },
+    delivery: { review: "combine", waitForAll: false },
+    reportStage: { kind: "partial", pending: [{ title: "Later", state: "running" }] },
     retainedFiles: { names: ["report.md"], hasMore: false },
     requestsOmitted: true, remainingRepairs: 2, services: { items: [], truncated: false },
     combinedResults: [{ workId: "other", title: linked.title, state: "completed", text: "Other report" }],
@@ -9656,7 +9658,8 @@ it.each([false, true])("uses the normal parent result turn and its final receipt
   const [request, , context] = fixture.start.mock.calls[0]
   expect(JSON.parse(request.message)).toMatchObject({ kind: "host_work_result", requests: result.requests,
     requestsOmitted: true, outcome: { ...result.outcome, workId: linked.id }, combinedResults: result.combinedResults,
-    retainedFiles: result.retainedFiles })
+    retainedFiles: result.retainedFiles, reportStage: result.reportStage })
+  expect(context.botTurnContext.text).toContain("reportStage.pending")
   expect(JSON.parse(request.message).completionCandidates).toEqual([{ workId: linked.id, title: linked.title, expectedVersion: 2 }])
   expect(context.botTurnContext.text).toContain("bot_work_complete")
   expect(context.remotePolicy?.allowedToolNames).toBeUndefined()

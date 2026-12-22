@@ -1990,9 +1990,11 @@ export function createLocalBotRunPort(
                       ({ workId, title, expectedVersion }))
                   } : {}),
                   combinedResults: resultContext.combinedResults,
+                  reportStage: resultContext.reportStage,
                   requests: resultContext.requests,
                   requestsOmitted: resultContext.requestsOmitted,
-                  outcome: { ...resultContext.outcome, workId: resultContext.work.id },
+                  outcome: { ...resultContext.outcome, workId: resultContext.work.id,
+                    ...(resultContext.outcome.state === "failed" ? { title: resultContext.work.title } : {}) },
                   remainingFollowUps: resultContext.remainingRepairs,
                   services: resultContext.services
                 })
@@ -2054,11 +2056,12 @@ export function createLocalBotRunPort(
                 JSON.stringify([...copiedChat.messages].reverse()) +
                 (copiedChat.next ? "\nRead other messages in this same copy with bot_group_chat_history." : "")
               : "") +
-            (communication ? buildBotTurnContext(task, promptMemories, undefined, resultContext?.delivery?.review) : "") +
+            (communication ? buildBotTurnContext(task, promptMemories, undefined, resultContext?.delivery?.review,
+              resultContext?.reportStage?.kind) : "") +
             (resultContext?.completionCandidates?.length
               ? "\n\nReview each completionCandidate against the original request and corrections. Before the final answer, call bot_work_complete once for each satisfactory submission using its workId, expectedVersion and a distinct requestKey. The host closes it only after delivery. Leave incomplete, ongoing, uncertain or user-reserved work open. Reporting a result alone never closes a task."
               : "") +
-            (resultAccess?.fileChoices?.length && !resultContext?.selectionReason
+            (resultAccess?.fileChoices?.length && !resultContext?.selectionReason && resultContext?.reportStage?.kind !== "failure"
               ? "\n\nThe files in fileChoices are staged in the task. For attachments the user requested, select their evidenceIds with bot_work_result_select_files before replying. Leave all other files in the task."
               : "") +
             (resultContext?.outcome?.state === "failed" && resultContext.remainingRepairs > 0

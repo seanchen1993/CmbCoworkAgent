@@ -157,14 +157,20 @@ export function buildBotTurnContext(
   task: BotTask,
   memories: readonly BotMemory[] = [],
   now: Date = new Date(),
-  requestedReview?: BotResultDelivery["review"]
+  requestedReview?: BotResultDelivery["review"],
+  reportStage?: "partial" | "remaining" | "failure"
 ): string {
   const result = task.origin.kind === "work_result" ? task.origin : undefined
   const canInspectResult = result?.review?.phase === "review"
   return [
     "## Current Bot event (host context)",
     `Time sampled at the start of this event: ${now.toISOString()}; user timezone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}. Convert dates to that zone when needed. Earlier readings remain historical; do not invent a later time.`,
-    result
+    canInspectResult && reportStage === "failure"
+      ? `One parallel assignment failed. Decide whether this needs the user's attention now. Use bot_work_result_continue only for an authorized, safe correction of this failed assignment. Do not act on the other assignments. After a successful continuation, or to defer this failure to the batch report, reply only ${BOT_ROUTINE_SILENT}.` +
+        (result.review?.previewInWork
+          ? ` This batch requires a joint or approved release. Keep this check private and reply only ${BOT_ROUTINE_SILENT}.`
+          : " If the user needs to act now, briefly explain the blocker and what you need.")
+      : result
       ? "Answer the original request and its corrections from the supplied findings and receipts. Express the facts they establish in your own voice. Quote raw execution output only if the user asks for that output."
       : task.origin.kind === "introduction"
         ? BOT_INTRODUCTION_CONTEXT
@@ -172,10 +178,14 @@ export function buildBotTurnContext(
     canInspectResult && requestedReview === "independent"
       ? "The requester asked for an independent check. Draw your own conclusion from the supplied independentFile or inspect the relevant retained evidence. A worker's assurance alone cannot establish that check. State what remains unverified if the evidence is missing or truncated."
       : "",
-    canInspectResult && requestedReview === "combine"
-      ? "The requester wants one conclusion across these assignments. Use the combined results and explain any material disagreement or missing contribution."
+    canInspectResult && requestedReview === "combine" && reportStage !== "failure"
+      ? reportStage === "partial"
+        ? "Report the available results now. Briefly mention any other assignments in reportStage.pending and their current status. An awaiting_report result will be reported separately. Do not restart, repair, accept or claim results for pending assignments."
+        : reportStage === "remaining"
+          ? "Report only the remaining results in this batch. Do not repeat earlier deliveries or treat those assignments as missing."
+          : "The requester wants one conclusion across these assignments. Use the combined results and explain any material disagreement or missing contribution."
       : "",
-    canInspectResult && result.review?.previewInWork
+    canInspectResult && result.review?.previewInWork && reportStage !== "failure"
       ? "Write the message the requester will read AFTER approving release. The host holds it privately, asks on a separate approval card, and sends these exact words once approved. Write only the substantive answer for that moment: the conclusion, what the attachment contains, and any genuine business decision. Keep the approval question, pending status and preview instructions out of this text. Include the document body only if the user explicitly asked for it inline."
       : "",
     buildBotMemoryPrompt(memories.filter((memory) => botMemoryVisible(memory, botMemoryContext(task))))

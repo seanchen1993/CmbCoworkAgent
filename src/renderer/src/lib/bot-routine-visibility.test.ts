@@ -7,6 +7,23 @@ import {
   hiddenBotTaskMessageIds
 } from "./bot-routine-visibility"
 
+it("keeps a silent failure check private and shows an actual request for help", () => {
+  const id = "work-result-review-8875a22e-b531-4e32-b293-f703a6d5c8ad-1"
+  const input = { id, role: "user" as const, content: '{"kind":"host_work_result","reportStage":{"kind":"failure"}}', created_at: new Date(0) }
+  const reply = { ...input, id: "reply", role: "assistant" as const, content: "BOT_ROUTINE_SILENT" }
+  const origin: BotMessageOrigin = { id: "review", requestId: id, state: "completed",
+    origin: { kind: "work_result", workId: "work", workTitle: "Task", workThreadId: "thread",
+      executionTaskId: "run", executionState: "failed", review: { requestTaskId: "request", phase: "review" } } }
+  const events = new Map([[id, origin]])
+  for (const current of [events, new Map()]) {
+    expect([...hiddenBotTaskMessageIds([input, reply], current)]).toEqual([id, "reply"])
+  }
+  const running = new Map([[id, { ...origin, state: "running" as const }]])
+  expect([...hiddenBotTaskMessageIds([input, { ...reply, content: "BOT_ROUTINE_" }], running)]).toEqual([id, "reply"])
+  expect(hiddenBotTaskMessageIds([input, { ...reply, content: "Need your input" }], events).size).toBe(0)
+  expect(hiddenBotTaskMessageIds([input, { ...reply, content: "BOT_ROUTINE_SILENT is quoted" }], events).size).toBe(0)
+})
+
 it("hides the host review envelope before hydration in both chat modes, never literal user JSON", () => {
   const id = "work-result-review-8875a22e-b531-4e32-b293-f703a6d5c8ad-1"
   const input = { id, role: "user" as const, content: '{"kind":"host_work_result","requests":[]}', created_at: new Date(0) }

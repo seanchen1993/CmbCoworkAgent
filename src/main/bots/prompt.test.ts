@@ -182,6 +182,19 @@ describe("Bot asynchronous assignment guidance", () => {
     expect(ordinary).not.toMatch(/independent check|combined results|task_result_review/)
     expect(buildBotTurnContext(returned, [], undefined, "independent")).toContain("supplied independentFile")
     expect(buildBotTurnContext(returned, [], undefined, "combine")).toContain("combined results")
+    const partial = buildBotTurnContext(returned, [], undefined, "combine", "partial")
+    expect(partial).toContain("reportStage.pending")
+    expect(partial).not.toContain("one conclusion")
+    expect(buildBotTurnContext(returned, [], undefined, "combine", "remaining")).toContain("Do not repeat earlier deliveries")
+    const failure = buildBotTurnContext(returned, [], undefined, "combine", "failure")
+    expect(failure).toContain("bot_work_result_continue")
+    expect(failure).toContain("BOT_ROUTINE_SILENT")
+    expect(failure).not.toMatch(/one conclusion|Report the available results now/)
+    const held: BotTask = { ...source, origin: { ...report, executionState: "failed",
+      review: { phase: "review", requestTaskId: "source", previewInWork: true } } }
+    const check = buildBotTurnContext(held, [], undefined, "combine", "failure")
+    expect(check).toContain("Keep this check private")
+    expect(check).not.toMatch(/AFTER approving release|briefly explain the blocker/)
   })
   const noDispatch: Array<[string, BotTask]> = [
     ["report", { ...task, origin: report }],

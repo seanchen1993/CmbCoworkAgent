@@ -280,7 +280,13 @@ export function requestedWorkFiles<T>(items: Iterable<T>, required: readonly str
 /** The dispatch freezes the delivery contract. A correction cannot approve a pending release. */
 export function mergeWorkDelivery(prior?: BotResultDelivery, next?: BotResultDelivery): BotResultDelivery {
   const delivery = { ...prior, ...next }
+  if (prior?.review === "combine" && prior.waitForAll !== false) delivery.waitForAll = true
   if (prior?.confirmBeforeSending) delivery.confirmBeforeSending = true
   if (prior?.requireUserReview) delivery.requireUserReview = true
   return delivery
+}
+
+/** Stamp only new dispatches. A persisted combine without this flag promised one reply. */
+export function dispatchedWorkDelivery(delivery: BotResultDelivery): BotResultDelivery {
+  return delivery.review === "combine" ? { ...delivery, waitForAll: delivery.waitForAll ?? false } : delivery
 }

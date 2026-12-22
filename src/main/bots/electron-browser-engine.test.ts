@@ -88,6 +88,7 @@ class NativeWindow extends EventEmitter {
     this.emit("closed")
   }
   setControl = vi.fn()
+  presentPendingDialog = vi.fn(() => this.isVisible())
   focus = vi.fn()
   moveTop = vi.fn()
 }
@@ -207,7 +208,9 @@ describe("in-process Bot browser", () => {
     const action = mocks.handle.mock.calls[0][1]
     engine.onToolbarAction!(listener)
     await expect(engine.show(page, -1)).rejects.toThrow("版本")
+    expect(w.presentPendingDialog).not.toHaveBeenCalled()
     await engine.show(page, 3)
+    expect(w.presentPendingDialog).toHaveReturnedWith(true)
     const sender = w.toolbar.webContents
     const event = { sender, senderFrame: sender.mainFrame }
     await action(event, { generation: 3, action: "return" })
