@@ -767,6 +767,11 @@ export class LocalBotHost {
     if (botTaskGroupId(task)) throw new BotError("CONFLICT", "请在私聊主会话中管理独立工作")
     return task
   }
+  assertOrdinaryWorkToolTarget(task: BotTask, workId: string): void {
+    if (!this.store.workFeatureOwner(workId)) return
+    this.store.assertWorkAudience(task, workId)
+    throw new BotError("INVALID_INPUT", "这是项目特性。请通过 bot_feature_list 查找，并用 projectId 和 slug 调用 bot_feature_read 或 bot_feature_update。")
+  }
   async renameWorkFromTool(
     source: { taskId: string; callId: string; key: string },
     workId: string,
@@ -1815,13 +1820,15 @@ export class LocalBotHost {
       // execution time, including after a queued turn or a binding change.
       const ref = task.origin.workReference
       const work = this.store.referencedWork(task.botId, ref, task.origin.appGroupBindingId ?? task.mockSource?.bindingId)
-      const { title } = this.store.projectWorkForModel(work)
-      return {
-        referencedWorkId: work.id, hasMore: false,
-        items: [{ workId: work.id, title, ...this.workStatusForModel(work),
-          ...(work.resultConclusion ? { lastResult: work.resultConclusion.summary } : {}),
-          ...(work.resultNeedsUser ? { needsUser: work.resultNeedsUser } : {}),
-          ...(work.userControl ? { userHasControl: true } : {}) }]
+      if (!work.featureSlug) {
+        const { title } = this.store.projectWorkForModel(work)
+        return {
+          referencedWorkId: work.id, hasMore: false,
+          items: [{ workId: work.id, title, ...this.workStatusForModel(work),
+            ...(work.resultConclusion ? { lastResult: work.resultConclusion.summary } : {}),
+            ...(work.resultNeedsUser ? { needsUser: work.resultNeedsUser } : {}),
+            ...(work.userControl ? { userHasControl: true } : {}) }]
+        }
       }
     }
     const page = this.store.recentWorksForModel(task.botId, botTaskAudience(task))

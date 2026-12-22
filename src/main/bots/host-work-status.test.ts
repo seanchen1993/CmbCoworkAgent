@@ -172,7 +172,7 @@ describe("Bot observes its task through real Host transitions and input registry
   })
 })
 
-it("lists Feature tasks through the same scoped work directory as general project tasks", async () => {
+it("keeps Feature cards out of project work discovery before paging and recall", async () => {
   const f = await fixture()
   f.host.cancel(f.source.id)
   for (const projectId of ["project", "foreign"]) {
@@ -182,17 +182,23 @@ it("lists Feature tasks through the same scoped work directory as general projec
   const draft = (projectId: string, n: number, featureSlug?: string) => f.store.insertBoardDraft({
     projectId, title: `PRD ${n}`, goal: "核对 PRD", requestKey: `${projectId}-${n}`, featureSlug
   })
-  const feature = draft("project", 0, "export")
   const general = draft("project", 1)
+  const feature = draft("project", 0, "export")
   const foreign = draft("foreign", 2, "foreign")
   const mainThread = f.store.requireProjectConfig("project").mainThreadId!
   const turn = f.store.enqueue({ botId: f.bot.id, requestId: "work-directory", message: "查找 PRD" },
     { kind: "user" }, undefined, mainThread)
   await vi.waitFor(() => expect(f.store.getTask(turn.id).state).toBe("running"))
   const result = f.host.taskDirectory(turn.id, undefined, "PRD")
-  expect(result.items.map(item => item.id)).toEqual(expect.arrayContaining([feature.id, general.id]))
-  expect(result.items.map(item => item.id)).not.toContain(foreign.id)
-  expect(f.host.workStatusContext(turn.id)).not.toHaveProperty("projectTasks")
+  expect(result.items.map(item => item.id)).toEqual([general.id])
+  const audience = f.store.getWork(f.bot.id, general.id).audienceKey
+  expect(f.store.listWorks(f.bot.id, undefined, "PRD", audience, 1, "model")).toMatchObject({
+    items: [{ id: general.id }], nextCursor: null
+  })
+  expect(f.store.namedWorksForModel(f.bot.id, audience, [feature.title, general.title, foreign.title]).items)
+    .toMatchObject([{ workId: general.id }])
+  expect(f.host.workStatusContext(turn.id).items).toMatchObject([{ workId: general.id }])
+  expect(f.store.getBoardWork(feature.id)).toMatchObject({ projectId: "project", featureSlug: "export" })
 })
 
 it("includes boardStatus and blockedReason in model work status snapshots", async () => {

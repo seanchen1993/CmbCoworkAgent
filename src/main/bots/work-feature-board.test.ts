@@ -375,14 +375,41 @@ describe("M3 Feature 看板", () => {
     for (const action of ["follow", "complete", "reopen", "continue", "interrupt", "session", "manage"]) {
       expect((update.schema as ZodType).safeParse({ action, projectId: "p", slug, requestKey: action }).success).toBe(false)
     }
-    await expect(runBotFeatureCommand(host, main.id, { action: "list" }))
-      .resolves.toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ projectId: "p", slug, title: features[0].title, activeWorkId: bound.id })]) })
+    const list = tools(main)[0]
+    const listed = await list.invoke({ type: "tool_call", id: "list-features", name: list.name, args: {} })
+    const { items }: { items: Array<{ slug: string }> } = JSON.parse(listed.content as string).receipt
+    expect(items).toEqual(expect.arrayContaining([expect.objectContaining({ projectId: "p", slug, title: features[0].title })]))
+    expect(items.find(item => item.slug === slug)).not.toHaveProperty("activeWorkId")
     await expect(runBotFeatureCommand(host, generalTask.id, { action: "read", projectId: "p", slug: features[2].slug }))
       .resolves.toMatchObject({ projectId: "p", slug: features[2].slug, stageName: "设计" })
     await expect(runBotFeatureCommand(host, main.id, { action: "read", projectId: "other", slug }))
       .rejects.toThrow("无权查看")
     await expect(runBotFeatureCommand(host, generalTask.id, { action: "start", projectId: "p", slug, requestKey: "deny" }))
       .rejects.toThrow("项目的主对话")
+  })
+
+  it("blocks ordinary work tools for Feature cards and still stops ordinary project work", async () => {
+    const { host, store, bot, setup } = fixture(true)
+    const { draft, running } = await setup()
+    const feature = draft()
+    const ordinary = store.insertBoardDraft({ projectId: "p", title: "通用检查", goal: "核对项目", requestKey: "general" })
+    const main = await running(await host.sendProjectMessage("p", { botId: bot.id, requestId: "main", message: "停止任务" }))
+    const tools = createBotWorkTools(main, () => host, new AbortController().signal)
+    const invoke = (name: string, args: Record<string, unknown>, id = name) =>
+      tools.find(tool => tool.name === name)!.invoke({ type: "tool_call", id, name, args })
+
+    const read = await invoke("bot_work_read", { workId: feature.id })
+    expect(read.status).toBe("error")
+    expect(JSON.parse(read.content as string).error).toContain("bot_feature_read")
+    const stop = (work: BotBoardWorkItem, requestKey: string) =>
+      invoke("bot_work_stop", { workId: work.id, expectedVersion: work.version, requestKey }, requestKey)
+    const rejected = await stop(feature, "stop-feature")
+    expect(rejected.status).toBe("error")
+    expect(JSON.parse(rejected.content as string).error).toContain("bot_feature_update")
+    expect(store.getBoardWork(feature.id).dispatchStopped).toBeFalsy()
+    const stopped = await stop(ordinary, "stop-ordinary")
+    expect(JSON.parse(stopped.content as string).receipt).toMatchObject({ id: ordinary.id, stopRequested: true })
+    expect(store.getBoardWork(ordinary.id).dispatchStopped).toBe(true)
   })
 
   it("项目模式会话从运行转为待回答时，刷新目录后仍可从收件箱处理", async () => {

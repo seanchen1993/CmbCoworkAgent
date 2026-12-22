@@ -19,6 +19,7 @@ import { BotImGroupConnection } from "./BotImGroupConnection"
 import { BotImGroupReceipt } from "./BotImGroupReceipt"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { refreshBotImHistory } from "@/lib/bot-im-history"
+import { cn } from "@/lib/utils"
 
 const bindingLabels = {
   pending: "等待绑定",
@@ -649,6 +650,7 @@ export function BotImChannelDialog({
     await onOpenConversation(id)
     onClose()
   })
+  const projectDialogLayer = spaceProject ? "z-[70]" : undefined
   return (
     <Dialog
       open
@@ -658,7 +660,8 @@ export function BotImChannelDialog({
     >
       <DialogContent
         data-bot-settings
-        className="bot-im-connect"
+        className={cn("bot-im-connect", projectDialogLayer)}
+        overlayClassName={projectDialogLayer}
         data-group-connection={group ? "" : undefined}
         data-group-receipt={receipt ? "" : undefined}
         onOpenAutoFocus={(event) => {
