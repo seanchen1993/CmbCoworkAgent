@@ -1229,7 +1229,7 @@ export function CustomModelDialog({
                       {isDefaultModel ? "已设为默认" : "未设为默认"}
                     </div>
                     <p className="text-xs leading-tight text-muted-foreground">
-                      新开的会话会优先选择这个模型
+                      新会话的模型优先级可在「通用 → 聊天」中设置
                     </p>
                   </div>
                   <button

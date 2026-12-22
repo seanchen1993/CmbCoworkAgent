@@ -322,6 +322,7 @@ import type {
   WindowCloseBehavior
 } from "../shared/close-to-tray"
 import type { StartupView } from "../shared/startup-view"
+import type { NewThreadModelPriority } from "../shared/new-thread-model-priority"
 import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
 import type { ModelRetrySettings } from "../shared/model-retry-settings"
 
@@ -343,6 +344,8 @@ interface ElectronAPI {
   onWindowCloseBehaviorChanged: (callback: (behavior: WindowCloseBehavior) => void) => () => void
   getStartupView: () => Promise<StartupView>
   setStartupView: (view: StartupView) => Promise<StartupView>
+  getNewThreadModelPriority: () => Promise<NewThreadModelPriority>
+  setNewThreadModelPriority: (value: NewThreadModelPriority) => Promise<NewThreadModelPriority>
   getGitChangeNoticeEnabled: () => Promise<boolean>
   setGitChangeNoticeEnabled: (enabled: boolean) => Promise<boolean>
   getAgentRuntimeSettings: () => Promise<AgentRuntimeSettings>

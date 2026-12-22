@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Gauge,
   ListCollapse,
+  MessageSquarePlus,
   Loader2,
   PanelTopClose,
   PanelTopOpen,
@@ -22,6 +23,7 @@ import {
   SelectValue
 } from "@/components/ui/select"
 import { isWindowCloseBehavior, type WindowCloseBehavior } from "../../../../shared/close-to-tray"
+import type { NewThreadModelPriority } from "../../../../shared/new-thread-model-priority"
 import { isStartupView, type StartupView } from "../../../../shared/startup-view"
 import {
   AGENT_GRAPH_RECURSION_LIMIT_DEFAULT,
@@ -44,6 +46,94 @@ import { setCompactToolDisplay, useCompactToolDisplay } from "@/lib/compact-tool
 import { useAppStore } from "@/lib/store"
 import { ModelRetryPanel } from "./ModelRetryPanel"
 import { SettingRowIcon } from "./SettingRowIcon"
+
+function ChatSettingChoices<T extends string | boolean>({
+  name, labelId, value, options, disabled, onChange
+}: {
+  name: string
+  labelId: string
+  value: T
+  options: { value: T; title: string }[]
+  disabled?: boolean
+  onChange: (value: T) => void
+}): React.JSX.Element {
+  return (
+    <div role="radiogroup" aria-labelledby={labelId + "-title"} aria-describedby={labelId + "-hint"}
+      className="inline-flex shrink-0 items-center rounded-full border border-border/70 bg-muted/50 p-0.5">
+      {options.map((option) => (
+        <label key={option.title}
+          className="relative cursor-pointer rounded-full px-3 py-1 text-sm text-muted-foreground hover:text-foreground has-disabled:cursor-wait has-checked:bg-background-elevated has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-checked:ring-1 has-checked:ring-border has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring">
+          <input type="radio" name={name} className="sr-only forced-colors:not-sr-only forced-colors:me-1.5 forced-colors:align-middle"
+            checked={value === option.value} disabled={disabled} onChange={() => onChange(option.value)} />
+          {option.title}
+        </label>
+      ))}
+    </div>
+  )
+}
+
+function NewThreadModelSetting(): React.JSX.Element {
+  const [priority, setPriority] = useState<NewThreadModelPriority | null>(null)
+  const [busy, setBusy] = useState(true)
+
+  const load = useCallback(async () => {
+    setBusy(true)
+    try {
+      setPriority(await window.electron.getNewThreadModelPriority())
+    } catch {
+      toast.error("无法读取新会话模型设置，请重试。")
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load])
+
+  const save = async (next: NewThreadModelPriority) => {
+    if (busy || next === priority) return
+    setBusy(true)
+    try {
+      setPriority(await window.electron.setNewThreadModelPriority(next))
+      toast.success("已保存，从下一个新会话开始生效")
+    } catch {
+      toast.error("新会话模型设置保存失败，请重试。")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3 border-t border-border/60 px-5 py-5">
+      <div className="flex min-w-0 flex-[1_1_13rem] items-start gap-3">
+        <SettingRowIcon icon={MessageSquarePlus} />
+        <div>
+          <div id="new-thread-model-title" className="text-sm font-medium text-foreground">新会话模型优先级</div>
+          <p id="new-thread-model-hint" className="mt-1 text-xs leading-5 text-balance text-muted-foreground">
+            {priority === "maodou"
+              ? "优先使用码豆 PRO，额度用尽时尝试切换到默认模型。"
+              : priority === "default"
+                ? "优先使用你设置的默认模型。开启智能路由时，由系统按任务选择模型。"
+                : "仅影响新建会话。"}
+          </p>
+        </div>
+      </div>
+      {priority ? (
+        <ChatSettingChoices<NewThreadModelPriority>
+          name="new-thread-model-priority"
+          labelId="new-thread-model"
+          value={priority}
+          disabled={busy}
+          options={[{ value: "maodou", title: "码豆优先" }, { value: "default", title: "默认模型优先" }]}
+          onChange={save}
+        />
+      ) : busy ? (
+        <Loader2 className="size-4 animate-spin text-muted-foreground" aria-label="正在加载" />
+      ) : (
+        <Button variant="outline" size="sm" onClick={load}>重试</Button>
+      )}
+    </div>
+  )
+}
 
 export function GeneralPanel({
   targetSection
@@ -418,9 +508,7 @@ export function GeneralPanel({
           </div>
           <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3 px-5 py-5">
             <div className="flex min-w-0 flex-[1_1_13rem] items-start gap-3">
-              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
-                <ListCollapse aria-hidden="true" className="size-4" />
-              </div>
+              <SettingRowIcon icon={ListCollapse} />
               <div>
                 <div id="conversation-steps-title" className="text-sm font-medium text-foreground">会话步骤</div>
                 <p id="conversation-steps-hint" className="mt-1 text-xs leading-5 text-balance text-muted-foreground">
@@ -428,28 +516,21 @@ export function GeneralPanel({
                 </p>
               </div>
             </div>
-            <div role="radiogroup" aria-labelledby="conversation-steps-title" aria-describedby="conversation-steps-hint"
-              className="inline-flex shrink-0 items-center rounded-full border border-border/70 bg-muted/50 p-0.5">
-              {[
-                { compact: true, title: "简洁" },
-                { compact: false, title: "详细" }
-              ].map(({ compact, title }) => (
-                <label key={title}
-                  className="relative cursor-pointer rounded-full px-3 py-1 text-sm text-muted-foreground hover:text-foreground has-checked:bg-background-elevated has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-checked:ring-1 has-checked:ring-border has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring">
-                  <input type="radio" name="tool-display-mode" className="sr-only forced-colors:not-sr-only forced-colors:me-1.5 forced-colors:align-middle" checked={compactToolDisplay === compact}
-                    onChange={() => {
-                      try {
-                        setCompactToolDisplay(compact)
-                      } catch {
-                        toast.error("工具展示设置保存失败")
-                      }
-                    }}
-                  />
-                  {title}
-                </label>
-              ))}
-            </div>
+            <ChatSettingChoices
+              name="tool-display-mode"
+              labelId="conversation-steps"
+              value={compactToolDisplay}
+              options={[{ value: true, title: "简洁" }, { value: false, title: "详细" }]}
+              onChange={(compact) => {
+                try {
+                  setCompactToolDisplay(compact)
+                } catch {
+                  toast.error("工具展示设置保存失败")
+                }
+              }}
+            />
           </div>
+          <NewThreadModelSetting />
         </section>
 
         <section

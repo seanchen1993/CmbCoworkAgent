@@ -44,6 +44,23 @@ describe("stored agent runtime settings", () => {
     vi.restoreAllMocks()
   })
 
+  it("defaults new chats to Maodou and persists the priority independently of the saved model", async () => {
+    const settings = new Map<string, unknown>([["defaultModel", "custom:chosen"]])
+    storeMock.get.mockImplementation(key => settings.get(key))
+    storeMock.set.mockImplementation((key, value) => settings.set(key, value))
+    const storage = await import("./storage")
+    expect(storage.getNewThreadModelPriority()).toBe("maodou")
+    settings.set("newThreadModelPriority", "invalid")
+    expect(storage.getNewThreadModelPriority()).toBe("maodou")
+    expect(storage.setNewThreadModelPriority("default")).toBe("default")
+    expect(() => storage.setNewThreadModelPriority(true)).toThrow("Invalid new thread model priority")
+    vi.resetModules()
+    const reopened = await import("./storage")
+    expect(reopened.getNewThreadModelPriority()).toBe("default")
+    expect(reopened.setNewThreadModelPriority("maodou")).toBe("maodou")
+    expect(reopened.getStoredDefaultModelId()).toBe("custom:chosen")
+  })
+
   it("falls back to defaults when the settings store cannot be opened", async () => {
     storeMock.constructorError = new SyntaxError("invalid settings.json")
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
