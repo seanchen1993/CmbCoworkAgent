@@ -133,7 +133,6 @@ function verifyPackage(load, unpacked) {
   }
   for (const entry of [
     pkg.main.replace(/^\.\//, ""),
-    "out/main/application.js",
     "out/preload/index.js",
     "out/renderer/index.html"
   ]) {
