@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks"
+import { AsyncLocalStorageProviderSingleton as langchain } from "@langchain/core/singletons"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -365,6 +367,23 @@ describe("pending notification scheduler", () => {
       expect(startRun).not.toHaveBeenCalled()
     }
   )
+
+  it.each(["coordinator", "workflow"])("isolates %s summaries from the previous stream", async (agentMode) => {
+    if (agentMode === "coordinator") coordinatorOwnedBy("desktop")
+    else pendingRuns(persistedRun({ notificationOwner: "desktop" }))
+    langchain.initializeGlobalInstance(new AsyncLocalStorage())
+    const inherited = vi.fn()
+    const { scheduler } = createHarness({
+      agentMode,
+      runBody: async () => { inherited(langchain.getRunnableConfig()?.callbacks) }
+    })
+    const callbacks = [{ name: "StreamMessagesHandler" }]
+    await langchain.runWithConfig({ callbacks }, async () => {
+      await scheduler.check(THREAD)
+      expect(langchain.getRunnableConfig()?.callbacks).toBe(callbacks)
+    })
+    expect(inherited).toHaveBeenCalledWith(undefined)
+  })
 
   it("keeps ordinary desktop behavior when the optional queue declines a thread", async () => {
     pendingRuns(persistedRun({ notificationOwner: "desktop" }))

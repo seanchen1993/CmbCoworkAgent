@@ -105,6 +105,8 @@ import {
   isAgentGraphRecursionLimit,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
+  configureRepetitionGuard,
+  getRepetitionGuard,
   type AgentRuntimeSettings
 } from "../shared/agent-runtime-limits"
 
@@ -492,6 +494,8 @@ import {
   getOpenworkDir,
   getStartupView,
   getStoredAgentGraphRecursionLimit,
+  getStoredRepetitionGuard,
+  setStoredRepetitionGuard,
   getStoredAgentToolStrategy,
   getStoredModelRetrySettings,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
@@ -1096,6 +1100,7 @@ if (browserNativeMessagingHostLaunch) {
     configureWorkspaceThreadReaders(() => mainWindow, hasActiveWorkspaceWatcher)
     configureAgentGraphRecursionLimit(getStoredAgentGraphRecursionLimit())
     configureAgentToolStrategy(getStoredAgentToolStrategy())
+    configureRepetitionGuard(getStoredRepetitionGuard())
     configureWorkflowWorktreeTimeoutMinutes(getStoredWorkflowWorktreeTimeoutMinutes())
     configureWorkflowWorktreeRemoveTimeoutMinutes(getStoredWorkflowWorktreeRemoveTimeoutMinutes())
 
@@ -1418,6 +1423,12 @@ if (browserNativeMessagingHostLaunch) {
       return setStoredModelRetrySettings(value)
     })
 
+    ipcMain.handle("app:set-repetition-guard-enabled", (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id)
+        throw new Error("Agent runtime settings are only available to the main window")
+      return configureRepetitionGuard(setStoredRepetitionGuard(value))
+    })
+
     ipcMain.handle(AGENT_RUNTIME_SETTINGS_GET_CHANNEL, (event): AgentRuntimeSettings => {
       if (
         !mainWindow ||
@@ -1427,6 +1438,7 @@ if (browserNativeMessagingHostLaunch) {
         throw new Error("Agent runtime settings are only available to the main window")
       }
       return {
+        repetitionGuardEnabled: !!getRepetitionGuard(),
         recursionLimit: getAgentGraphRecursionLimit(),
         toolStrategy: getAgentToolStrategy(),
         workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),

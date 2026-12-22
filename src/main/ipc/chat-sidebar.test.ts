@@ -51,7 +51,8 @@ const page = (id?: string, token?: string) => ({
 type Remember = (
   event: { sender: { id: number } },
   target: SidebarIdentity,
-  session: string
+  session: string,
+  automatic?: boolean
 ) => Promise<void>
 
 it("reuses a confirmed identity and ignores invalidated or superseded worker results", async () => {
@@ -77,7 +78,8 @@ it("reuses a confirmed identity and ignores invalidated or superseded worker res
   )
   const read = handlers.get("threads:sidebar-preferences") as (
     e: typeof event,
-    include: boolean
+    include: boolean,
+    recent?: boolean
   ) => SidebarPreferences
   const remember = handlers.get("threads:sidebar-remember") as Remember
   const lookup = handlers.get("threads:sidebar-page") as (
@@ -94,9 +96,15 @@ it("reuses a confirmed identity and ignores invalidated or superseded worker res
   try {
     worker.mockResolvedValueOnce(page("a", "token"))
     await lookup(event, { sort: "updated", ids: ["a"] }, session)
+    await remember(event, a, session, true)
+    expect(stored()).toEqual(a)
+    expect(read(event, false, true).recent).toEqual([])
     await remember(event, a, session)
     expect(worker).toHaveBeenCalledTimes(1)
     expect(stored()).toEqual(a)
+    expect(read(event, false).recent).toBeUndefined()
+    expect(read(event, false, true).recent).toEqual([a])
+    expect(read(event, false, true).lastChat).toBeUndefined()
 
     worker.mockResolvedValueOnce(page("b"))
     const slow = remember(event, b, session)

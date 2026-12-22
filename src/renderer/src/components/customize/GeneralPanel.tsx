@@ -68,6 +68,8 @@ export function GeneralPanel({
     null
   )
   const [worktreeRemoveTimeoutDraft, setWorktreeRemoveTimeoutDraft] = useState("")
+  const [guardEnabled, setGuardEnabled] = useState(true)
+  const [guardSaving, setGuardSaving] = useState(false)
   const [runtimeSettingsLoading, setRuntimeSettingsLoading] = useState(true)
   const [runtimeSettingsSaving, setRuntimeSettingsSaving] = useState(false)
   const [worktreeTimeoutSaving, setWorktreeTimeoutSaving] = useState(false)
@@ -145,6 +147,7 @@ export function GeneralPanel({
     setWorktreeSettingsError(null)
     try {
       const settings = await window.electron.getAgentRuntimeSettings()
+      setGuardEnabled(settings.repetitionGuardEnabled !== false)
       setToolStrategy(settings.toolStrategy ?? AGENT_TOOL_STRATEGY_DEFAULT)
       setRecursionLimit(settings.recursionLimit)
       setRecursionLimitDraft(String(settings.recursionLimit))
@@ -455,6 +458,32 @@ export function GeneralPanel({
         >
           <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
             <h2 className="text-sm font-semibold text-foreground">任务运行</h2>
+          </div>
+          <div className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5">
+            <div className="flex min-w-0 items-start gap-3">
+              <SettingRowIcon icon={TimerReset} />
+              <div>
+                <div className="text-sm font-medium text-foreground">死循环检测与自动恢复</div>
+                <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                  自动检测模型持续重复输出或重复调用工具的情况，并尝试重新生成。生成大量相同内容时可能误判，可关闭后重试。
+                </p>
+              </div>
+            </div>
+            <Switch
+              aria-label="死循环检测与自动恢复"
+              checked={guardEnabled}
+              disabled={guardSaving || runtimeSettingsLoading || recursionLimit === null}
+              onCheckedChange={async (enabled) => {
+                setGuardSaving(true)
+                try {
+                  setGuardEnabled(await window.electron.setRepetitionGuardEnabled(enabled))
+                } catch {
+                  toast.error("死循环检测设置保存失败，请重试")
+                } finally {
+                  setGuardSaving(false)
+                }
+              }}
+            />
           </div>
           <div className="flex flex-col gap-4 border-b border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">

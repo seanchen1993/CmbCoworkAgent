@@ -39,7 +39,7 @@ import {
 import { releaseSubmitInFlightLock, tryAcquireSubmitInFlightLock } from "./submit-in-flight-lock"
 import { appendBtwReferences, readBtwReferences } from "../../../shared/btw-references"
 import { BUILTIN_BROWSER_COMMAND } from "../features/builtin-browser/builtin-browser"
-import { BTW_SLASH_COMMANDS, buildSlashPopoverMode } from "../features/slash-commands/useSlashCommands"
+import { BTW_SLASH_COMMANDS, buildSlashPopoverMode, isGoalSlashCommandInput } from "../features/slash-commands/useSlashCommands"
 
 vi.mock("@/components/ui/popover", () => ({
   Popover: ({ children }: { children: React.ReactNode }) => children,
@@ -369,13 +369,17 @@ it.each([
   ["accepted", "old-A", "failed", "committed-guide", true, false],
   ["accepted", "old-A", "cancelled", "committed-guide", true, false],
   ["accepted", "old-A", "failed", "committed-guide", false, false],
+  ["failed", undefined, "repetition", undefined, true, false],
+  ["accepted", "old-A", "repetition", "committed-guide", true, false],
+  ["accepted", "old-A", "repetition", "committed-guide", false, false],
+  ["accepted", "old-A", "repetition", "committed-guide", true, false, true],
   ["accepted", "old-A", "hook-halt", "committed-guide", false, false],
   ["accepted", "old-A", "hook-halt", "committed-guide", true, false],
   ["missing", "old-A", "succeeded", undefined, true, true],
   ["accepted", "old-A", "succeeded", undefined, true, false, true],
   ["missing", "old-A", "succeeded", undefined, true, false, true]
 ] as const)("reconciles image receipt %s with frozen model %s and outcome %s (guide %s, starts compact %s, stale design %s, selected %s)", async (initialStatus, modelId, terminal, guideId, startsCompact, staleDesign, selected?: boolean) => {
-  const terminalStatus = terminal === "hook-halt" ? "failed" : terminal
+  const terminalStatus = terminal === "hook-halt" || terminal === "repetition" ? "failed" : terminal
   const now = new Date()
   const attachmentDelivery = selected ? { version: 1, mode: "images", capability: "vision",
     modelId: "old-A", omittedImages: 0, routeFingerprint: "a".repeat(64) } : undefined
@@ -408,6 +412,9 @@ it.each([
             compact = true
           }
           status = terminalStatus
+          // Repetition failure is reported before a normal IPC done. Its late
+          // image receipt must not replace the specific error with a generic one.
+          if (terminal === "repetition") return
           if (terminal === "hook-halt") {
             yield { event: "custom", data: { type: "hook_blocked", action: "halt", reason: "test hook" } }
             return
@@ -424,6 +431,11 @@ it.each([
     validateDesignDraft: vi.fn().mockResolvedValue("设计快照已过期，请续期后重试"),
     setRejectedDesignDraft: vi.fn(),
     threadId: "thread", workspacePath: "/work", currentThread: {}, managedTurn: null, compactEnabled: startsCompact,
+    nextOrdinaryQueuedMessage,
+    threadContext: { getThreadState: () => ({
+      queuedMessages: [current],
+      failedRepetitionMessageId: terminal === "repetition" ? queued.id : undefined
+    }) },
     isBtwSubmissionBlocked: () => false,
     currentThreadIdRef: { current: "thread" }, chatViewMountedRef: { current: true }, readOnlyRef: { current: false },
     managedTurnRef: { current: null }, getQueuedMessage: () => current, stream: { submit: send },
@@ -439,7 +451,7 @@ it.each([
     hasNarrowedAttachmentSelection, hasQueuedSelectionReferences, SELECTION_REFERENCE_ERROR,
     LEGACY_FROZEN_MODEL_ERROR: "legacy frozen model unavailable",
     deleteQueuedMessage: deleted, setActiveTurnStartTime: vi.fn(), syncDurableTranscript: vi.fn(),
-    imageSendPhases: new Map(), editingImageIds: new Set(), setQueuePumpTick: vi.fn(),
+    queueSendPhases: new Map(), editingImageIds: new Set(), setQueuePumpTick: vi.fn(),
     isActiveImageReceipt, setObservedImageReceipt: vi.fn(), setImageQueueError: vi.fn(), markImageReview: vi.fn(),
     clearFinishedWorkflowRun: vi.fn(), setError: vi.fn(), recordCompactTurnOutcome,
     currentModel: "new-B", models: [
@@ -496,7 +508,12 @@ it.each([
     expect(deleted).not.toHaveBeenCalled()
     return
   }
-  if (terminalStatus === "failed") {
+  if (terminal === "repetition") {
+    // The stream has already marked the work owner. The delayed image
+    // receipt only knows the original prompt and must not mark it again.
+    expect(recordCompactTurnOutcome).not.toHaveBeenCalled()
+    expect(bindings.setError).not.toHaveBeenCalled()
+  } else if (terminalStatus === "failed") {
     expect(recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith(guideId ?? queued.id, "failed")
     expect(bindings.setError).toHaveBeenCalledWith("图片消息已接纳，但本次运行失败，请查看会话记录。")
   } else expect(recordCompactTurnOutcome).not.toHaveBeenCalled()
@@ -525,7 +542,7 @@ it.each(["unknown", "running", "rejected", "cancelled", "stale", "offline"] as c
       workspacePath: "/work", workspacePathRef: { current: "/work" }, managedTurnRef: { current: null },
       isSameGitWorkspacePath: (a: string, b: string) => a === b, isActiveImageReceipt,
       readOnlyRef: { current: false }, chatViewMountedRef: { current: true },
-      editingImageIds: new Set(), parkingImageIds: new Set(), imageSendPhases: new Map(),
+      editingImageIds: new Set(), parkingImageIds: new Set(), queueSendPhases: new Map(),
       getQueuedMessage: () => message, setError: vi.fn(), setQueuePumpTick: vi.fn(),
       markImageReview: vi.fn(), setCheckedImageReceiptKey: vi.fn(), clearImageQueueError: vi.fn(),
       threadContext: { getThreadState: () => ({ draftAttachments: [] }) }, attachmentImages: vi.fn(),
@@ -555,6 +572,27 @@ it.each(["unknown", "running", "rejected", "cancelled", "stale", "offline"] as c
     else expect(bindings.toast.error).not.toHaveBeenCalled()
   })
 
+it.each([false, true])("keeps a restored ordinary /goal draft out of automatic submission (attachment first=%s)", async ordered => {
+  const bindings = {
+    threadId: "thread", managedTurn: null, managedTurnRef: { current: null }, isBtwSubmissionBlocked: () => false,
+    stream: { submit: vi.fn() }, referencedDesignSnapshots, models: [], isGoalSlashCommandInput,
+    hasNarrowedAttachmentSelection, getQueuedModelContent, deleteQueuedMessage: vi.fn(), setError: vi.fn()
+  }
+  const script = ts.transpileModule(`const submit = ${findCallback("submitQueuedMessage")};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const submit = new Function(...Object.keys(bindings), script + "\nreturn submit")(...Object.values(bindings))
+  const text = ordered ? "/goal 新的目标" : "/goal clear"
+  const attachmentInputs = ordered ? {
+    files: [{ filename: "test.txt", content: "hello", attachmentId: "a" }], userText: text, allowTextOnly: false,
+    partsV2: [{ type: "attachment", attachmentId: "a" }, { type: "text", text }]
+  } : undefined
+  await submit({ id: "restored", text, attachmentInputs })
+  expect(bindings.setError).toHaveBeenCalledWith(expect.stringContaining("/goal"))
+  expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
+  expect(bindings.stream.submit).not.toHaveBeenCalled()
+})
+
 it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
   "keeps queued text when the replacement model is smaller (V2=%s, chars=%s)", async (ordered, chars) => {
   const file = { filename: "report.txt", content: "x".repeat(chars), attachmentId: "source" }
@@ -569,7 +607,7 @@ it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
     threadId: "thread", workspacePath: "/work", managedTurn: null, managedTurnRef: { current: null },
     isBtwSubmissionBlocked: () => false, stream: { submit: vi.fn() }, currentModel: "small",
     models: [{ id: "small", available: true }], getQueuedMessage: () => queued,
-    getQueuedModelContent: () => file.content, deleteQueuedMessage: vi.fn(), setError: vi.fn(),
+    getQueuedModelContent: () => file.content, isGoalSlashCommandInput, deleteQueuedMessage: vi.fn(), setError: vi.fn(),
     window: { api: { file: { preflightAttachmentDelivery: preflight } } },
     threadContext: { getThreadState: () => ({ tokenUsage: { inputTokens: 12345 } }) }
   }
@@ -616,7 +654,7 @@ describe("ordinary selected text routing", () => {
     }
     const preflight = vi.fn().mockResolvedValue({ modelId: "same", routeFingerprint: current })
     const bindings = {
-      referencedDesignSnapshots, requireAttachmentRouteFingerprint, canClaimQueuedMessage,
+      referencedDesignSnapshots, requireAttachmentRouteFingerprint, canClaimQueuedMessage, isGoalSlashCommandInput,
       COORDINATOR_SELECTION_ERROR, hasNarrowedAttachmentSelection,
       hasQueuedSelectionReferences, SELECTION_REFERENCE_ERROR,
       persistedAgentModeRef: { current: coordinator ? "coordinator" : "normal" },
@@ -629,7 +667,8 @@ describe("ordinary selected text routing", () => {
       },
       getQueuedModelContent, deleteQueuedMessage: vi.fn(), setError: vi.fn(),
       window: { api: { file: { preflightAttachmentDelivery: preflight } } },
-      threadContext: { getThreadState: () => ({}) }, chatViewMountedRef: { current: true },
+      threadContext: { getThreadState: () => ({ queuedMessages: [queued] }) },
+      nextOrdinaryQueuedMessage, chatViewMountedRef: { current: true },
       currentThreadIdRef: { current: "thread" }, readOnlyRef: { current: false },
       latestModelSelection: { current: "same" }, getQueuedDisplayContent,
       guardCoordinatorPlainText: (text: string) => text, agentModeSaveRef: { current: null },
@@ -706,13 +745,23 @@ function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string,
     const guidingQueuedMessageIdsRef = { current: new Set() };
     let editingQueueId = null;
     let editingQueueText = "";
-    const queueLayout = { current: null };
+    let queueEdit;
     const queueSelection = { current: undefined };
-    const setEditingQueueId = id => { editingQueueId = id; };
-    const setEditingQueueText = value => { editingQueueText = value; };
+    const queueSendPhases = new Map();
+    const setQueueEdit = edit => { queueEdit = edit; editingQueueId = edit?.id; editingQueueText = edit?.text ?? ""; };
+    const replaceQueuedDraft = (original, next) => {
+      const patch = { text: next.text };
+      for (const field of Object.keys(next)) {
+        if (field !== "updated_at" && next[field] !== original[field]) patch[field] = next[field];
+      }
+      const error = updateQueuedMessage(original.id, patch);
+      if (!error) setQueueEdit(undefined);
+      return error;
+    };
     ${declarations.join("\n")}
     return {
       open: () => { startEditingQueuedMessage(message); return editingQueueText; },
+      current: () => editingQueueText,
       save: saveEditingQueuedMessage,
       setText: (text, caret = text.length, selection) => {
         queueSelection.current = selection;
@@ -721,11 +770,11 @@ function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string,
     };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   const updateQueuedMessage = vi.fn()
-  const toast = { error: vi.fn() }
+  const toast = { error: vi.fn(), message: vi.fn() }
   const edit = new Function("text", "sideComposer", "appendBtwReferences", "readBtwReferences", "updateQueuedMessage", "toast",
-    "extra", "editQueueLayout", "submissionText", code)
+    "extra", "editQueueLayout", "submissionText", "isGoalSlashCommandInput", code)
   return { ...edit(text, sideComposer, appendBtwReferences, readBtwReferences, updateQueuedMessage, toast,
-    extra, editQueueLayout, submissionText), updateQueuedMessage, toast }
+    extra, editQueueLayout, submissionText, isGoalSlashCommandInput), updateQueuedMessage, toast }
 }
 
 describe("queued auxiliary edits", () => {
@@ -830,6 +879,42 @@ describe("queued auxiliary edits", () => {
       .toEqual(retyped ? [] : [{ ...mention, start: 4, end: 6 }])
   })
 
+  it("does not guide an old draft when editing starts during design validation", async () => {
+    const draft = { id: "design", text: "old" }
+    const state: { queueEdit?: typeof draft } = {}
+    const bindings = {
+      threadId: "thread", isBtwSubmissionBlocked: () => false, hasActiveGoalRunning: false,
+      getQueuedMessage: () => draft, referencedDesignSnapshots: () => ["snapshot"],
+      validateDesignDraft: vi.fn().mockResolvedValue(null),
+      threadContext: { getThreadState: () => state },
+      guidingQueuedMessageIdsRef: { current: new Set() }, updateQueuedMessage: vi.fn()
+    }
+    const script = ts.transpileModule("const guide = " + findCallback("handleGuideQueuedMessage"), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const guide = new Function(...Object.keys(bindings), script + "\nreturn guide")(...Object.values(bindings))
+    const pending = guide(draft)
+    state.queueEdit = { ...draft, text: "new" }
+    await pending
+    expect(bindings.validateDesignDraft).toHaveBeenCalledOnce()
+    expect(bindings.updateQueuedMessage).not.toHaveBeenCalled()
+  })
+
+  it("keeps unsaved edits through a failed save and refuses a change into a goal command", async () => {
+    const edit = bindQueuedEdit("old", false)
+    edit.open()
+    edit.setText("/goal clear")
+    await edit.save()
+    expect(edit.updateQueuedMessage).not.toHaveBeenCalled()
+    expect(edit.current()).toBe("/goal clear")
+    edit.setText("new")
+    edit.updateQueuedMessage.mockReturnValueOnce("not persisted")
+    await edit.save()
+    expect(edit.toast.error).toHaveBeenCalledWith("not persisted")
+    expect(edit.current()).toBe("new")
+    await edit.save()
+    expect(edit.current()).toBe("")
+  })
   it("validates the body separately and preserves long references on save", async () => {
     const body = "问".repeat(12000)
     const refs = [{ text: "甲".repeat(7000) }, { text: "乙".repeat(7000) }]
@@ -1296,7 +1381,7 @@ function bindQueuedReceipt(
     getQueuedMessage: () => next,
     deleteQueuedMessage: vi.fn(),
     appendQueued: vi.fn(),
-    imageSendPhases: new Map(),
+    queueSendPhases: new Map(),
     models: [{ id: next.modelId, available: true }],
     setActiveTurnStartTime: vi.fn(),
     clearFinishedWorkflowRun: vi.fn(),
@@ -1350,17 +1435,17 @@ it.each([false, true])("resumes the main queue after leaving fullscreen preview 
   const bindings = {
     compactEnabled, submitQueuedMessage, submitInFlightRef, tryAcquireSubmitInFlightLock,
     releaseSubmitInFlightLock, nextOrdinaryQueuedMessage, isBtwSubmissionBlocked: () => false,
-    threadId: "main", stream: {}, queuedMessages: [draft], imageSendPhases: new Map(),
+    threadId: "main", stream: {}, queuedMessages: [draft], queueSendPhases: new Map(),
     managedTurn: undefined, sideRestoring: false, queueAutoDrainSuppressed: false,
     pendingApproval: undefined, threadError: null, historyLoading: false, readOnly: false,
     contextReminderPending: false, bizRetryPending: false, hasActiveGoalRunning: false,
     activeImageReceipt: false, imageReceiptCheckPending: false, parkingImageIds: new Set(), editingImageIds: new Set()
   }
-  const code = ts.transpileModule(`const run = (isLoading: boolean) => (${effect.getText(source)})();`, {
+  const code = ts.transpileModule(`const run = (isLoading: boolean, editingQueueId?: string) => (${effect.getText(source)})();`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
   }).outputText
   const drain = new Function(...Object.keys(bindings), `${code}\nreturn run`)(...Object.values(bindings)) as
-    (isLoading: boolean) => void
+    (isLoading: boolean, editingQueueId?: string) => void
   const updateChat = (fullscreen: boolean, isLoading: boolean): void => {
     if (isMounted(false, fullscreen, "thread")) drain(isLoading)
   }
@@ -1368,6 +1453,7 @@ it.each([false, true])("resumes the main queue after leaving fullscreen preview 
   updateChat(false, true)
   updateChat(true, true)
   updateChat(true, false)
+  drain(false, draft.id)
   expect(submitQueuedMessage).not.toHaveBeenCalled()
   updateChat(false, false)
   expect(submitQueuedMessage).toHaveBeenCalledExactlyOnceWith(draft)
@@ -1375,6 +1461,21 @@ it.each([false, true])("resumes the main queue after leaving fullscreen preview 
 })
 
 describe("Chat composer rendered decision guards", () => {
+  it("blocks resuming a paused queue while any visible draft is being edited", () => {
+    const click = source.text.indexOf("onClick={() => resumeRepetitionQueue(")
+    const button = source.text.slice(source.text.lastIndexOf("<button", click),
+      source.text.indexOf("</button>", click) + "</button>".length)
+    const code = ts.transpileModule(`return ${button}`, {
+      compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const render = new Function("React", "visibleQueuedMessages", "editingQueueId", code)
+    const queue = [{ id: "first" }, { id: "second" }]
+    expect(render(React, queue, "first").props.disabled).toBe(true)
+    expect(render(React, queue, "second").props.disabled).toBe(true)
+    expect(render(React, queue, null).props.disabled).toBe(false)
+    expect(render(React, queue, "removed").props.disabled).toBe(false)
+  })
+
   it("keeps the existing decision guards when a Bot adds its composer callbacks", () => {
     const managedTurn = { submitDraft: async () => {}, attachFiles: async () => {} }
     expectAvailability(renderComposer({ managedTurn }), false)

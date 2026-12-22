@@ -28,6 +28,12 @@ export function selectBoundedSidebarWindow<T>(
   }
 }
 
+/** Selection and scroll anchors can extend the prefix, or follow a gap in it. */
+export function contiguousCount<T>(all: readonly T[], visible: readonly T[]): number {
+  const gap = visible.findIndex((item, index) => item !== all[index])
+  return gap < 0 ? visible.length : gap
+}
+
 type WorkspaceLabel = { name: string; path: string | null; isManagedInbox: boolean }
 
 export function pinnedWorkspaceLabel(group: WorkspaceLabel, groups: WorkspaceLabel[]) {

@@ -429,6 +429,7 @@ function createHarness(workspace: string): Harness {
         runStore,
         args: options.args,
         tokenBudget: options.tokenBudget ?? null,
+        meterDiscardedTokens: true,
         subagentRunner: runner,
         emit: (event) => events.push(event),
         signal: options.signal ?? new AbortController().signal,
@@ -3283,6 +3284,23 @@ return { total: budget.total, before, spent: budget.spent(), remaining: budget.r
   const value = result.result as { total: number; before: number; spent: number; remaining: number }
   assert(value.total === 100 && value.before === 100, "budget.total/remaining before")
   assert(value.spent === 10 && value.remaining === 90, "budget.spent/remaining after one agent")
+  for (const failed of [false, true]) {
+    let calls = 0
+    const charged = await createHarness(workspace).run(
+      `export const meta = { name: "meter", description: "meter discarded generations" }
+await agent("a")
+await agent("b")`,
+      async request => {
+        calls++
+        request.onDiscardedTokens?.(15)
+        if (failed) throw new Error("stopped after discard")
+        return echoRunner(request)
+      },
+      { tokenBudget: 15 }
+    )
+    assert(calls === 1 && charged.error?.includes("budget"), "discarded output blocks the next dispatch")
+    assert(charged.stats.outputTokens === (failed ? 15 : 25), "only live, reported output is charged once")
+  }
 }
 
 async function testFireAndForgetDrain(workspace: string): Promise<void> {

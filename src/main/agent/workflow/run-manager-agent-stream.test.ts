@@ -46,6 +46,38 @@ function makeViewer(threadId: string) {
   return { contents, events, frames }
 }
 
+test.each([undefined, 100])("keeps full provider usage for budgeted workflows (budget=%s)", async tokenBudget => {
+  const workspace = await mkdtemp(join(tmpdir(), "wf-meter-"))
+  const threadId = "thread-agent-budget"
+  const runId = generateWorkflowRunId()
+  const script = 'export const meta = { name: "Budget", description: "Test" }; return await agent("Run")'
+  vi.stubEnv("CMB_COWORK_AGENT_HOME", workspace)
+  const channels = new Set(["workflow", "text"])
+  const observed: Array<ReadonlySet<string> | undefined> = []
+  vi.mocked(runWorkflowSubagent).mockImplementationOnce(async deps => {
+    observed.push(deps.repetitionChannels?.())
+    return { text: "done", structured: undefined, outputTokens: 1200 }
+  })
+  try {
+    await workflowRunManager.prepareLaunch(workspace, threadId)
+    const launch = workflowRunManager.launch({
+      threadId, workspacePath: workspace, runId, parsed: validateWorkflowScript(script),
+      script, scriptSha256: sha256Hex(script), tokenBudget,
+      subagentDeps: {
+        parentThreadId: threadId, repetitionChannels: () => channels,
+        createRuntime: async () => { throw new Error("unexpected runtime") },
+        cleanupThread: async () => {}, isResumableStreamFailure: () => false
+      }
+    })
+    await launch.whenInitialPersisted
+    await workflowRunManager.waitForRunLifecycle(threadId, runId)
+    expect(observed).toEqual([tokenBudget == null ? channels : undefined])
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(workspace, { recursive: true, force: true })
+  }
+})
+
 test.each(["unsubscribe", "navigation", "crash", "destroy", "another viewer"] as const)(
   "resuming a workflow agent stream after %s never delivers an older queued frame",
   async (departure) => {

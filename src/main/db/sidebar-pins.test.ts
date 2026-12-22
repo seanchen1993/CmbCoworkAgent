@@ -7,6 +7,7 @@ import {
   readPins,
   savePinChange,
   readLastChat,
+  readRecentChats,
   saveLastChat
 } from "./sidebar-pins"
 import { readThreadSummaryPage } from "../thread-metadata-hydration/reader"
@@ -184,6 +185,22 @@ describe("chat sidebar directory", () => {
 })
 
 describe("sidebar pin transactions", () => {
+  it("bounds visits per account, deduplicates, and keeps automatic restoration separate", () => {
+    for (let i = 0; i < 300; i++) saveLastChat(db, "one", target(String(i)))
+    saveLastChat(db, "one", target("278"))
+    saveLastChat(db, "one", target("auto"), false)
+    saveLastChat(db, "two", target("a"))
+    initializeSidebar(db)
+    expect(readLastChat(db, "one")).toEqual(target("auto"))
+    expect(readRecentChats(db, "one").slice(0, 3)).toEqual(["278", "299", "298"].map(target))
+    expect(readRecentChats(db, "two")).toEqual([target("a")])
+    expect(native.prepare("SELECT COUNT(*) n FROM sidebar_recent_chats").get()?.n).toBe(26)
+    db.withImmediateWriteTransaction(() => forgetThreadPins(db, "278"))
+    expect(readRecentChats(db, "one")).toHaveLength(24)
+    expect(readRecentChats(db, "one")[0]).toEqual(target("299"))
+    expect(readPins(db, "one").revision).toBe(0)
+  })
+
   it("remembers one selection per scope without changing sort, pin revision or activity", () => {
     insert("a", 1, 2)
     savePinChange(db, "one", 0, { action: "sort", sort: "updated" }, allow)

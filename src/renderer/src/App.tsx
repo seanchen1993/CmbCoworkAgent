@@ -535,11 +535,22 @@ function App(): React.JSX.Element {
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(36).slice(2)}`
     let cancelled = false
-    const transport = new ElectronIPCTransport()
+    let transport = new ElectronIPCTransport()
     workerFocusTransportRef.current = transport
 
     const unsubscribe = window.api.agent.onCoordinatorWorkerStream(threadId, (event) => {
       if (workerFocusTransportRef.current !== transport) return
+      if (event.resetWorkerDraft) {
+        const state = useAppStore.getState()
+        if (event.resetWorkerDraft.workerThreadId !== workerThreadId || state.workerFocusView?.workerThreadId !== workerThreadId) return
+        const prefix = transport.workerPrefixForReset(event, state.workerFocusMessages)
+        transport = new ElectronIPCTransport()
+        workerFocusTransportRef.current = transport
+        useAppStore.setState({
+          workerFocusMessages: prefix,
+          workerFocusMessagesContentVersion: state.workerFocusMessagesContentVersion + 1
+        })
+      }
       const messages = transport.convertFocusedCoordinatorWorkerIPCEvent(event, threadId)
       if (messages.length > 0) {
         useAppStore.getState().appendWorkerFocusMessages(workerThreadId, messages, {
