@@ -5,7 +5,8 @@ import {
   type Effect,
   type Fill,
   type SceneNode,
-  type Stroke
+  type Stroke,
+  type VectorVertex
 } from "@open-pencil/scene-graph"
 import { getNodeLocalMatrix, getNodeWorldBounds, localTransformFromWorld } from "@open-pencil/scene-graph/coordinate"
 import { copyFill, copyFills } from "@open-pencil/scene-graph/copy"
@@ -614,21 +615,47 @@ function pixsoSize(source: JsonRecord, world: Mat3): Size {
   return { width: precise(width, box.width), height: precise(height, box.height) }
 }
 
-function instanceVectorGeometry(
+// Pixso may number the editable vertices differently from the SVG path.
+// Follow the segments to verify the same open curve, including its handles.
+function matchesOpenCurve(network: Network, path: Network): boolean {
+  const near = (a: VectorVertex, b: VectorVertex) =>
+    Math.abs(a.x - b.x) <= 0.02 && Math.abs(a.y - b.y) <= 0.02
+  return (
+    network.segments.length === path.segments.length &&
+    network.vertices.length === path.vertices.length &&
+    path.vertices.length === path.segments.length + 1 &&
+    !near(path.vertices[0], path.vertices[path.vertices.length - 1]) &&
+    path.segments.every((segment, i) => {
+      const { start, end, tangentStart, tangentEnd } = network.segments[i]
+      return (
+        segment.start === i && segment.end === i + 1 &&
+        (i === 0 || start === network.segments[i - 1].end) &&
+        near(network.vertices[start], path.vertices[i]) &&
+        near(network.vertices[end], path.vertices[i + 1]) &&
+        near(tangentStart, segment.tangentStart) &&
+        near(tangentEnd, segment.tangentEnd)
+      )
+    })
+  )
+}
+
+function scaledVectorGeometry(
   network: Network,
   path: Network,
   size: Size,
   local: Mat3,
   world: Mat3,
-  source: JsonRecord
-): { network: Network; size: Size } {
+  instanceSource?: JsonRecord
+): { network: Network; size: Size } | null {
   const target = vectorBounds(path)
   const near = (a: number, b: number) => Math.abs(a - b) <= 0.02
   const matches = (width: number, height: number) =>
     near(width, target.width) && near(height, target.height)
-  if (!(target.width > 0) || !(target.height > 0) || !axisOrder(local)) return { network, size }
+  if (!(target.width > 0) || !(target.height > 0) || !axisOrder(local)) return null
+  if (!instanceSource && (!near(target.x, 0) || !near(target.y, 0))) return null
   if (!matches(size.width, size.height)) {
-    const box = record(source.absoluteBoundingBox)
+    if (!instanceSource) return null
+    const box = record(instanceSource.absoluteBoundingBox)
     const swapped =
       (axisOrder(local) === "swapped" && matches(size.height, size.width)) ||
       (axisOrder(world) === "swapped" &&
@@ -643,7 +670,7 @@ function instanceVectorGeometry(
   const sy = target.height / raw.height
   const dx = target.x - raw.x * sx
   const dy = target.y - raw.y * sy
-  // A true instance scale affects both axes. Keep intentional insets and mismatched silhouettes.
+  // A uniform resize affects both axes. Keep intentional insets and mismatched silhouettes.
   if (
     sx < 0.01 ||
     sx > 100 ||
@@ -1111,17 +1138,32 @@ export function restorePixsoScene(
         : Matrix.multiply(parentWorld, fallback))
     const insideInstance = inInstance || /^I[^;]+;/.test(source.id)
     let size = pixsoSize(source, world)
+    let fills = Array.isArray(source.fills) ? paints(source.fills, report, resolveImage) : node.fills
+    const strokeProps = strokes(source, type, report, resolveImage)
     let network: Network | null = null
     if (type === "VECTOR" || type === "BOOLEAN_OPERATION") {
       network = vectorNetwork(source, report, resolveImage)
-      const instanceVector = type === "VECTOR" && insideInstance
-      const path = !network || instanceVector ? vectorPaths(source, report, network !== null) : null
+      // Resized open strokes can also retain their pre-resize network outside instances.
+      const openStroke =
+        network?.regions.length === 0 &&
+        Array.isArray(record(source.vectorNetwork).regions) &&
+        list(source.vectorPaths).length === 1 &&
+        strokeProps.strokes?.some((stroke) => stroke.visible && stroke.opacity > 0 && stroke.weight > 0) &&
+        network.segments.some(({ tangentStart: a, tangentEnd: b }) => a.x || a.y || b.x || b.y)
+      const checkGeometry = type === "VECTOR" && (insideInstance || openStroke)
+      const path = !network || checkGeometry ? vectorPaths(source, report, network !== null) : null
       network ??= path
-      const inverse = instanceVector && path && Matrix.invert(parentWorld)
+      const inverse = checkGeometry && path && Matrix.invert(parentWorld)
       if (network && path && inverse) {
-        const geometry = instanceVectorGeometry(network, path, size, Matrix.multiply(inverse, world), world, source)
-        network = geometry.network
-        size = geometry.size
+        const geometry = scaledVectorGeometry(
+          network, path, size, Matrix.multiply(inverse, world), world, insideInstance ? source : undefined
+        )
+        if (geometry && (insideInstance || matchesOpenCurve(geometry.network, path))) {
+          network = geometry.network
+          size = geometry.size
+          // Skia implicitly closes a filled path. Pixso has no fill region on this stroke.
+          if (!insideInstance) fills = fills.map((fill) => ({ ...fill, visible: false }))
+        }
       }
     }
 
@@ -1156,8 +1198,8 @@ export function restorePixsoScene(
       bottomRightRadius,
       independentCorners: !equalCorners,
       cornerSmoothing: fraction(source.cornerSmoothing, 0),
-      fills: Array.isArray(source.fills) ? paints(source.fills, report, resolveImage) : node.fills,
-      ...strokes(source, type, report, resolveImage),
+      fills,
+      ...strokeProps,
       effects: effects(source.effects, report),
       ...(type === "TEXT" ? textProperties(source, report) : {}),
       ...(type === "VECTOR" || type === "BOOLEAN_OPERATION"

@@ -74,6 +74,28 @@ assert.ok(calendarPaint.at(15, 25)[3] > 240, "calendar bar rim")
 assert.equal(calendarPaint.at(38, 25)[3], 0, "subtracted calendar opening")
 assert.ok(calendarPaint.at(38, 75)[3] > 240, "calendar base survives outer union")
 
+// The open half-ring has a stale editable network and a paint but no Pixso fill region.
+const ring = restore([{
+  id: "ring", type: "FRAME", width: 120, height: 120, fills: [],
+  children: [{
+    id: "half", type: "VECTOR", x: 60, y: 10, width: 50, height: 100,
+    strokes: blue, strokeWeight: 16, strokeAlign: "INSIDE", fills: white,
+    vectorNetwork: {
+      vertices: [{ x: 0, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 200 }],
+      segments: [
+        { start: 0, end: 1, tangentStart: { x: 55.2285, y: 0 }, tangentEnd: { x: 0, y: -55.2285 } },
+        { start: 1, end: 2, tangentStart: { x: 0, y: 55.2285 }, tangentEnd: { x: 55.2285, y: 0 } }
+      ],
+      regions: []
+    },
+    vectorPaths: [{ data: "M0 0 C27.6142 0 50 22.3858 50 50 C50 77.6142 27.6142 100 0 100", windingRule: "EVENODD" }]
+  }]
+}])
+const ringPaint = await pixels(ring, ring.graph.getChildren(ring.page.id)[0])
+assert.equal(ringPaint.at(70, 60)[3], 0, "the open arc leaves the ring interior transparent")
+assert.ok(ringPaint.at(110, 60)[3] > 240, "the arc follows the resized radius")
+assert.equal(ringPaint.at(119, 60)[3], 0, "the stroke stays within the ring frame")
+
 const textInput = {
   id: "glyphs",
   type: "TEXT",

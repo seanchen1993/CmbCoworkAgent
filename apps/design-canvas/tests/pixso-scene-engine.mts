@@ -589,6 +589,45 @@ close(curved.segments[0].tangentStart.y, 16 / 3)
 close(curved.vertices[0].cornerRadius!, 1)
 assert.equal(sourceNode(curves, "malformed-sibling-path").vectorNetwork!.vertices[1].x, 12)
 
+// A resized Pixso ring can retain the old network even outside a component instance.
+const arc = {
+  id: "ring-arc", type: "VECTOR", width: 50.4, height: 50.4,
+  strokeWeight: 16, strokes: [{ type: "SOLID", color: { r: 1 } }],
+  fills: [{ type: "SOLID", color: { g: 1 } }],
+  vectorNetwork: {
+    vertices: [{ x: 0, y: 0, strokeCap: "ROUND" }, { x: 53.76, y: 53.76 }],
+    segments: [{ start: 1, end: 0, tangentStart: { x: -29.69083, y: 0 }, tangentEnd: { x: 0, y: 29.69083 } }],
+    regions: []
+  },
+  vectorPaths: [{ data: "M50.4 50.4 C22.5648 50.4 0 27.8352 0 0", windingRule: "EVENODD" }]
+}
+const rings = restore([
+  arc,
+  { ...arc, id: "current-arc", width: 53.76, height: 53.76,
+    vectorPaths: [{ data: "M53.76 53.76 C24.06917 53.76 0 29.69083 0 0", windingRule: "EVENODD" }] },
+  { ...arc, id: "closed", vectorNetwork: {
+    ...arc.vectorNetwork, segments: [...arc.vectorNetwork.segments, { start: 0, end: 1 }]
+  }, vectorPaths: [{ data: arc.vectorPaths[0].data + " Z" }] },
+  { ...arc, id: "fill-only", strokes: [] },
+  { ...arc, id: "different-curve", vectorPaths: [{ data: "M50.4 50.4 C10 50.4 0 10 0 0" }] },
+  { ...arc, id: "inset", width: 56, height: 56 },
+  { ...arc, id: "bad-path", vectorPaths: [{ data: "M50.4 50.4 C22" }] },
+  { ...arc, id: "no-regions", vectorNetwork: { ...arc.vectorNetwork, regions: undefined } }
+])
+const ringArc = sourceNode(rings, arc.id)
+close(ringArc.vectorNetwork!.vertices[1].x, 50.4)
+close(ringArc.vectorNetwork!.segments[0].tangentStart.x, -27.8352)
+close(ringArc.vectorNetwork!.segments[0].tangentEnd.y, 27.8352)
+assert.equal(ringArc.vectorNetwork!.vertices[0].strokeCap, "ROUND")
+assert.equal(ringArc.strokes[0].weight, 16)
+assert.equal(ringArc.fills[0].color.g, 1)
+assert.equal(ringArc.fills[0].visible, false)
+assert.equal(sourceNode(rings, "current-arc").fills[0].visible, false)
+for (const id of ["closed", "fill-only", "different-curve", "inset", "bad-path", "no-regions"]) {
+  assert.equal(sourceNode(rings, id).vectorNetwork!.vertices[1].x, 53.76)
+  assert.equal(sourceNode(rings, id).fills[0].visible, true)
+}
+
 const paintStyle = {
   id: "style-blue",
   type: "FRAME",
