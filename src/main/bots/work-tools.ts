@@ -134,10 +134,10 @@ export function createBotWorkTools(
       const receipt = await action(host)
       const envelope = { kind: "bot-work-receipt", operation: name, receipt }
       if (attempt?.isRetry) {
-        const outcome = receipt as { operation?: { state?: string; error?: unknown }; continued?: boolean; reviewPaused?: boolean; cleanupPending?: boolean } | null
+        const outcome = receipt as { outcome?: string; continued?: boolean; reviewPaused?: boolean; cleanupPending?: boolean } | null
         let confirmed = outcome != null && outcome.continued !== false && outcome.reviewPaused !== false && !outcome.cleanupPending
         if (isBotHandoffCall({ name, args })) confirmed = acceptedBotDispatch(name, args, JSON.stringify(envelope))
-        else if (name === "bot_feature_update") confirmed = outcome?.operation?.state === "finished" && !outcome.operation.error
+        else if (name === "bot_feature_update") confirmed = outcome?.outcome === "stopped" || outcome?.outcome === "already_idle"
         if (confirmed) return attempt.confirmed(envelope)
       }
       return JSON.stringify(envelope)
@@ -206,12 +206,12 @@ export function createBotWorkTools(
               name: "bot_feature_list",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "List project-mode Features and their active board task IDs. Space conversations default to the Space project. In a private chat, specify a project from bot_work_projects. Use bot_feature_read for live execution status. Continue with nextOffset. Ask if names are ambiguous.",
+                "列出项目特性，空间默认当前项目，私人对话须指定项目。activeOnly=true 筛选托管、预约、已知运行和待办。managed=true 仅表示正在托管。每页 30 项，按 nextOffset 翻完。列表不检查磁盘中的待汇总结果，核实状态请用 bot_feature_read。",
               schema: z.object({
                 projectId: id.optional(),
-                query: z.string().max(160).optional(),
+                activeOnly: z.boolean().optional(),
                 offset: z.number().int().nonnegative().optional()
-              })
+              }).strict()
             }
           ),
           tool(
@@ -226,13 +226,13 @@ export function createBotWorkTools(
               name: "bot_feature_read",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "Read live native stage, managed run, pending gates/questions/approvals and available sessions by projectId and slug. Desktop conversations may supply a returned threadId for recent public conversation text. Group conversations receive status summaries only.",
-              schema: z.object({ projectId: id, slug: id, threadId: id.optional() }).strict()
+                "查询特性阶段、预约、待办和会话。空间默认当前项目，私人对话须指定项目。传 threadId 可读最近正文。特性 managed 表示正在托管，会话 managed 仅表示由当前托管驱动。特性 availableActions 对应省略 threadId，会话 availableActions 对应传入该 threadId。",
+              schema: z.object({ projectId: id.optional(), slug: id, threadId: id.optional() }).strict()
             }
           ),
           ...(canUpdateFeature ? [tool(
             async ({ remainingRequest, finding, confirmation, ...input }, config) => {
-              // Legacy schema fields are intentionally excluded from the native command.
+              // Feedback fields belong to the host, never to the project session.
               void [remainingRequest, finding, confirmation]
               return invoke("bot_feature_update", config, async (host) =>
                 (await import("./feature-command")).runBotFeatureCommand(host, taskId, input)
@@ -242,20 +242,26 @@ export function createBotWorkTools(
               name: "bot_feature_update",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "Directly control a project-mode Feature in this project (the host atomically links or creates its active Feature proxy card without spawning a Bot subsession). manage starts native automated Feature stages (default modelSelection='default', optional 'ultra' or 'idle-ultra'). session opens a native project session and auto-injects the current stage slashSkill. continue steers a running native session at a safe boundary or continues an idle session. stop stops automatic progression; interrupt stops the current turn. Never make human decisions (request_user_input, human_gate, biz_retry, approval, git_commit) on the user's behalf; direct the user to Task Board「收件箱」/ Feature drawer or Zhaohu card. Reuse requestKey for retries.",
+                "按 availableActions 操作当前项目。start 新建会话开启托管，指定 threadId 则复用空闲会话。若返回 completed 或 stopped，告知用户该次托管已完成或已停止，不要宣称正在执行或自动重试。默认 default 默认模型，仅用户指定时选 ultra 码豆模型PRO 或 idle-ultra 闲时模型 Ultra。send 必传 message，仅补充给指定运行轮次，省略会话只发给当前托管会话，queued 尚未送达。stop 省略会话只停托管及关联轮次，明确指定 threadId 才可停普通轮次。人工决策引导至「收件箱」或招乎卡片。重试复用原 requestKey。",
               schema: z.object({
-                action: z.enum(["session", "continue", "manage", "stop", "interrupt"]),
+                action: z.enum(["start", "send", "stop"]),
                 remainingRequest,
                 finding,
                 confirmation,
-                projectId: id,
+                projectId: id.optional(),
                 slug: id,
                 requestKey: key,
                 modelSelection: z.enum(["default", "ultra", "idle-ultra"]).optional(),
                 message: z.string().trim().min(1).max(30000).optional(),
-                threadId: id.optional(),
-                runId: id.optional()
-              }).strict()
+                threadId: id.optional()
+              }).strict().superRefine((input, ctx) => {
+                if (input.action === "send" && !input.message)
+                  ctx.addIssue({ code: "custom", message: "补充要求必须提供 message" })
+                if (input.action !== "start" && input.modelSelection !== undefined)
+                  ctx.addIssue({ code: "custom", message: "仅启动托管可选择模型" })
+                if (input.action === "stop" && input.message !== undefined)
+                  ctx.addIssue({ code: "custom", message: "停止操作不接受 message" })
+              })
             }
           )] : [])
         ]
@@ -432,7 +438,7 @@ export function createBotWorkTools(
         name: "bot_work_list",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          "List tasks in this Bot conversation. Conversation tasks expose their live execution; use bot_work_search/read for history. Feature tasks expose project and last recorded phase; use bot_feature_read with their id for live execution, available sessions and decisions. An active business task need not be running. Continue with nextCursor." +
+          "List tasks in this Bot conversation. Conversation tasks expose their live execution; use bot_work_search/read for history. Feature tasks expose project and last recorded phase; use bot_feature_read with projectId and slug for live execution, available sessions and decisions. An active business task need not be running. Continue with nextCursor." +
           (ordinaryConversationTools
             ? " When a user asks to retry or confirm an earlier operation after a lost response, first look up priorOperation by kind and known targetId or sourceRequestId. If ambiguous, confirm which operation the user meant. To recheck an exact result include its returned receiptId. This reads the original durable operation and actual current status; it never executes again. A missing receipt does not prove that retrying is safe."
             : ""),

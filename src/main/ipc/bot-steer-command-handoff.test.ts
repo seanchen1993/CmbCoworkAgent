@@ -17,7 +17,8 @@ import {
   getLocalThreadRunLease,
   releaseLocalThreadRunLease
 } from "../agent/thread-run-lease"
-import { canDeliverBotFeedback, canSteerBotTask } from "../bots/continuation"
+import { canDeliverBotFeedback, canSteerBotTask, isImWorkReply, isWorkUserRevision, needsPendingCommitToSteer } from "../bots/continuation"
+import { botImageReference } from "../bots/work-image-reference"
 import { botFrozenScope } from "../bots/attachment-delivery"
 import { LocalBotHost, type BotRunLease } from "../bots/host"
 import { BotStore } from "../bots/store"
@@ -181,6 +182,9 @@ async function workFixture(holdPreparation = false, preparation: "accept" | "rej
         "const runtime = {" + botSteerSource + "}", "runtime.steer", {
           task, botFrozenScope, canSteerBotTask, canDeliverBotFeedback, steerAgentRun, tracksBotInputPreparation,
           reviewInputVersion: 0, botWorkInputPrompt, workRoutingMessage,
+          botImageReference, isImWorkReply, isWorkUserRevision, needsPendingCommitToSteer,
+          hasPendingWorkCommit: () => false, pendingCommitInputs: new Map(), approvalRequestIds: new Set(),
+          work: undefined, reminded: false,
           superseded: false, dismissedQuestion: false, interactionWaits: 0,
           reviewOwned: false, interruptModel: undefined, supplementalMessages: new Map(),
           getHost: () => host, getLocalThreadRunLease,
@@ -371,4 +375,32 @@ it.each(["bot", "desktop"] as const)("retains the ordinary %s queue path without
   }
   await expect(drain(threadId, runId)).resolves.toMatchObject({ messages: [{ id: "guide" }] })
   expect(await drain(threadId, runId)).toBeUndefined()
+})
+
+it.each(["desktop", "im", "bot"] as const)("cancels only the requested %s turn and its own sandbox commands", owner => {
+  const registration = extract(new URL("./agent.ts", import.meta.url),
+    "registerActiveAgentRunCanceller((threadId", "registerAgentGoalControlImplementation(executeAgentGoalControl)")
+  const controller = new AbortController()
+  const cancelBackgroundTasks = vi.fn()
+  const state = { runToken: "old" }
+  const cancel = evaluate<(id: string, expected: string) => boolean>(
+    "const cancel = " + registration, "cancel", {
+      registerActiveAgentRunCanceller: (fn: unknown) => fn,
+      activeRuns: new Map([["thread", controller]]),
+      turnStates: new Map([["thread", state]]),
+      getLocalThreadRunLease: () => ({ owner, runId: "current" }),
+      stopDesktopRun: (target: AbortController) => target.abort(),
+      LocalSandbox: { cancelBackgroundTasks },
+      flushPendingStreamTranscriptMessages: vi.fn(),
+      handleAutoModeAgentCancelled: vi.fn()
+    }
+  )
+  expect(cancel("thread", "old")).toBe(false)
+  expect(cancel("thread", "current")).toBe(false)
+  expect(cancelBackgroundTasks).not.toHaveBeenCalled()
+  expect(controller.signal.aborted).toBe(false)
+  state.runToken = "current"
+  expect(cancel("thread", "current")).toBe(true)
+  expect(cancelBackgroundTasks).toHaveBeenCalledExactlyOnceWith("thread", { threadRunOwner: owner })
+  expect(controller.signal.aborted).toBe(true)
 })

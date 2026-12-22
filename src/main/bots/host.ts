@@ -5452,6 +5452,7 @@ export class LocalBotHost {
 
   private releaseRun(task: BotTask, lease: BotRunLease): void {
     this.active.delete(task.id)
+    this.featureTurns.stops.delete(task.id)
     try {
       lease.release()
     } catch (error) {

@@ -572,6 +572,36 @@ describe("pending notification scheduler", () => {
     expect(startRun).toHaveBeenCalledTimes(1)
   })
 
+  it.each(["workflow", "coordinator"] as const)(
+    "honors a stop arriving during %s dispatch, then resumes with new input",
+    async (agentMode) => {
+      if (agentMode === "workflow") pendingRuns(persistedRun({ notificationOwner: "desktop" }))
+      else coordinatorOwnedBy("desktop")
+      const { scheduler, startRun } = createHarness({ agentMode })
+      const dispatch = vi.fn(async () => false).mockImplementationOnce(async () => {
+        scheduler.suppressAfterStop(THREAD)
+        return false
+      })
+      scheduler.setManagedDispatcher(dispatch)
+      expect(await scheduler.check(THREAD)).toEqual({ started: false, reason: "suppressed-after-stop" })
+      expect(startRun).not.toHaveBeenCalled()
+      scheduler.suppressAfterStop(THREAD, false)
+      await vi.waitFor(() => expect(startRun).toHaveBeenCalledOnce())
+    }
+  )
+
+  it("leaves retry timers intact when a turn starts without a previous stop", async () => {
+    coordinatorOwnedBy("desktop")
+    const { scheduler, timers } = createHarness({
+      agentMode: "coordinator",
+      terminal: { outcome: "error", code: "provider_error" }
+    })
+    await scheduler.check(THREAD)
+    expect(timers.pending()).toBe(1)
+    scheduler.suppressAfterStop(THREAD, false)
+    expect(timers.pending()).toBe(1)
+  })
+
   it("does not strand the summary when a new message lifts the hold", async () => {
     coordinatorOwnedBy("desktop")
     const { scheduler, startRun } = createHarness({ agentMode: "coordinator" })

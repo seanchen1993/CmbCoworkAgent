@@ -218,6 +218,17 @@ describe("workflow run storage location", () => {
     expect(getWorkflowRunsDir(workspace, threadId)).toBe(managed)
   })
 
+  test("strict pending checks propagate unreadable workflow history and recover after removal", async () => {
+    const threadId = "thread-broken-index"
+    const dir = getManagedWorkflowRunsDir(workspace, threadId)
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, "wf_corrupt123.json")
+    writeFileSync(file, "{not-json", "utf8")
+    await expect(findUndeliveredTerminalRunAsync(workspace, threadId, undefined, true)).rejects.toThrow("读取不完整")
+    rmSync(file)
+    expect(await findUndeliveredTerminalRunAsync(workspace, threadId, undefined, true)).toBeNull()
+  })
+
   test("a corrupt managed duplicate falls back to the valid legacy run", async () => {
     const threadId = "thread-managed-corrupt"
     const runId = "wf_fallback123"

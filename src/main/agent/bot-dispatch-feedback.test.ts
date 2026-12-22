@@ -198,11 +198,11 @@ describe("Bot dispatch feedback", () => {
       expect(
         acceptedBotDispatch(
           "bot_feature_update",
-          { action: "manage" },
+          { action: "start" },
           JSON.stringify({
             kind: "bot-work-receipt",
             operation: "bot_feature_update",
-            receipt: { operation: { id: "op", action: "manage", state, runId: "run" } }
+            receipt: { operation: { id: "op", action: "start", state, runId: "run" } }
           })
         )
       ).toBe(false)
@@ -210,11 +210,11 @@ describe("Bot dispatch feedback", () => {
     expect(
       acceptedBotDispatch(
         "bot_feature_update",
-        { action: "manage" },
+        { action: "start" },
         JSON.stringify({
           kind: "bot-work-receipt",
           operation: "bot_feature_update",
-          receipt: { operation: { id: "op", action: "manage", state: "active", runId: "run" } }
+          receipt: { action: "start", accepted: true }
         })
       )
     ).toBe(true)
@@ -298,4 +298,15 @@ describe("Bot dispatch feedback", () => {
       clearCurrentRunMessageQueue(thread, run)
     }
   })
+})
+
+it("counts queued Feature input as accepted but leaves the user reply to the model", () => {
+  const name = "bot_feature_update"
+  const args = { action: "send" }
+  const assistant = new AIMessage({ content: "", tool_calls: [{ id: "call", name, args }] })
+  const queued = new ToolMessage({ tool_call_id: "call", name, content: JSON.stringify({
+    kind: "bot-work-receipt", operation: name, receipt: { ...args, accepted: true, deliveryState: "queued" }
+  }) })
+  expect(acceptedBotDispatch(name, args, queued)).toBe(true)
+  expect(botDispatchFeedback([user(), assistant, queued])).toBeUndefined()
 })

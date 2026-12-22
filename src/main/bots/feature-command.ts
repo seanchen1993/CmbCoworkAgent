@@ -7,6 +7,7 @@ import {
   type BotBoardWorkItem
 } from "../../shared/bots/work"
 import type { ManagedRunModelSelection } from "../../shared/managed-run-model"
+import { activeSchedule, checkFeatureInput, hasDecision, readFeatureControl, runningFeature, stopFeatureTarget } from "./feature-control"
 import { steerFeatureTurn } from "./feature-steering"
 import { withCurrentHarnessFeature } from "../harness-board/feature-catalog-lifecycle"
 import { HARNESS_SOURCE } from "../../shared/harness-board-types"
@@ -21,7 +22,6 @@ import {
   stopManagedRun,
   withIdleManagedFeature
 } from "../harness-board/auto-mode-controller"
-import { managedRunStore } from "../harness-board/managed-run-store"
 import {
   prepareManagedAgentRun,
   startPreparedManagedAgentRun
@@ -38,6 +38,9 @@ import { notifyRemoteThreadChanged } from "../agent/renderer-stream-mirror"
 import { prepareBotFeatureSessionMessage } from "./feature-skill"
 import {
   addFeatureSession,
+  buildFeatureSnapshotSync,
+  notifyDiscardedFeatureInput,
+  projectFeatureThread,
   boardFeatureTaskId,
   checkFeatureThread,
   featureDelivery,
@@ -48,23 +51,17 @@ import {
 } from "./feature-service"
 
 export type FeatureCommand =
-  | { action: "list"; projectId?: string; query?: string; offset?: number }
-  | { action: "read"; projectId: string; slug: string; threadId?: string }
+  | { action: "list"; projectId?: string; activeOnly?: boolean; offset?: number }
+  | { action: "read"; projectId?: string; slug: string; threadId?: string }
   | {
-      action: FeatureOperation
-      projectId: string
+      action: "start" | "send" | "stop"
+      projectId?: string
       slug: string
       requestKey: string
       message?: string
       threadId?: string
-      runId?: string
       modelSelection?: ManagedRunModelSelection
     }
-
-function findRunningManagedRun(projectId: string, featureId: string) {
-  const active = managedRunStore.findRunningRun?.(projectId, featureId)
-  return active?.snapshot?.status === "running" ? active.snapshot : null
-}
 
 function isThreadRunning(host: LocalBotHost, threadId: string): boolean {
   if (host.featureTurns.phase(threadId)) return true
@@ -98,7 +95,7 @@ function selectAutoTargetThreadId(
   return threads[0].row.thread_id
 }
 
-async function executeFeatureAction(params: {
+export async function executeFeatureAction(params: {
   host: LocalBotHost
   work: BotBoardWorkItem
   scope: FeatureScope
@@ -113,7 +110,7 @@ async function executeFeatureAction(params: {
   runId?: string
   modelSelection?: ManagedRunModelSelection
   steerOnly?: boolean
-  readOwnerDetail?: () => Promise<unknown>
+  projectCommand?: { args: unknown; expectedRunId?: string; incarnation?: string; managedRunId?: string }
 }) {
   const { host, work, scope, taskId, task, catalog, authorize } = params
   const store = host.featureStore
@@ -152,20 +149,30 @@ async function executeFeatureAction(params: {
           }
         }
       )
-  const readOwnerDetail =
-    params.readOwnerDetail ?? (() => readFeatureSnapshotFull(host, owner.projectId, owner.slug, owner.workId))
-  const selected = params.threadId ? checkFeatureThread(host, owner, params.threadId) : undefined
+  const project = params.projectCommand
+  const readOwnerDetail = () => project ? undefined : readFeatureSnapshotFull(host, owner.projectId, owner.slug, owner.workId)
+  const selected = params.threadId ? checkFeatureThread(host, owner, params.threadId, !!project) : undefined
+  if (project && selected?.incarnation !== project.incarnation) throw new Error("原项目会话已被替换")
   const verifySelected = () => {
     checkProject()
     checkDispatch()
     store.owner(owner.id, scope)
     if (
       params.threadId &&
-      checkFeatureThread(host, owner, params.threadId).incarnation !== selected?.incarnation
+      checkFeatureThread(host, owner, params.threadId, !!project).incarnation !== selected?.incarnation
     )
       throw new Error("原项目会话已被替换")
   }
-  const { fresh, receipt } = store.begin(owner, taskId, params.requestKey, params.action, [
+  if (project) {
+    authorize()
+    verifySelected()
+    if (params.action === "continue" && params.threadId) {
+      checkFeatureInput(host, projectId, slug, params.threadId, project.managedRunId)
+      if (getLocalThreadRunLease(params.threadId)?.runId !== project.expectedRunId)
+        throw new Error("原会话轮次已变化，补充未发送")
+    }
+  }
+  const { fresh, receipt } = store.begin(owner, taskId, params.requestKey, params.action, project?.args ?? [
     params.threadId ?? null,
     params.message ?? null,
     params.runId ?? null,
@@ -196,17 +203,25 @@ async function executeFeatureAction(params: {
           authorize: () => {
             authorize()
             verifySelected()
+            if (project) {
+              const snapshot = buildFeatureSnapshotSync(host, projectId, slug)
+              if (snapshot.sessionRunning || hasDecision(snapshot.attentions))
+                throw new Error("已有执行或人工待办，请重新查看特性")
+            }
           },
           created: (createdRun) => {
-            if (params.threadId) addFeatureSession(host, owner, params.threadId)
+            if (params.threadId) addFeatureSession(host, owner, params.threadId, undefined, !!project)
             store.active(receipt.id, undefined, createdRun.runId)
           }
         }
       )
+      // The initial inspection can finish without launching a turn. Its change event is asynchronous.
+      if (project && (run.status === "completed" || run.status === "cancelled"))
+        store.finish(receipt.id, undefined, run.status === "cancelled" ? "stopped" : undefined)
       if (run.status === "failed" || run.status === "corrupt")
         throw new Error(run.failureReason || "托管启动失败")
     } else if (params.action === "stop") {
-      const runningRunId = findRunningManagedRun(projectId, featureId)?.runId
+      const runningRunId = runningFeature(projectId, featureId)?.runId
       const latestOwnedRunId = store.latestRun(owner.id)
       const targetRunId = params.runId
         ? params.runId === latestOwnedRunId || params.runId === runningRunId
@@ -223,7 +238,7 @@ async function executeFeatureAction(params: {
     } else if (params.action === "interrupt") {
       let targetThreadId = params.threadId
       if (!targetThreadId) {
-        const runningRun = findRunningManagedRun(projectId, featureId)
+        const runningRun = runningFeature(projectId, featureId)
         if (runningRun?.currentSession?.threadId && isThreadRunning(host, runningRun.currentSession.threadId)) {
           targetThreadId = runningRun.currentSession.threadId
         } else {
@@ -256,7 +271,14 @@ async function executeFeatureAction(params: {
           operationId: receipt.id,
           message: rawMessage,
           bindingId: task?.mockSource?.bindingId,
-          verify: verifySelected
+          verify: () => {
+            verifySelected()
+            if (project) checkFeatureInput(host, projectId, slug, params.threadId!, project.managedRunId)
+          },
+          projectInput: project?.expectedRunId ? {
+            runId: project.expectedRunId,
+            discarded: () => notifyDiscardedFeatureInput(host, receipt.id)
+          } : undefined
         })
         if (steered) {
           host.featureChanged(owner)
@@ -321,7 +343,7 @@ export function assertBoardFeatureCommentAllowed(
   targetThreadId?: string
 ): void {
   if (!work.projectId || !work.featureSlug) return
-  const runningRun = findRunningManagedRun(work.projectId, work.featureSlug)
+  const runningRun = runningFeature(work.projectId, work.featureSlug)
   if (!runningRun) return
   const currentThreadId = runningRun.currentSession?.threadId
   if (targetThreadId && targetThreadId !== currentThreadId) {
@@ -342,9 +364,9 @@ export async function startBoardFeatureWork(
   const scope: FeatureScope = { botId: work.botId, audience: work.audienceKey }
   const ownerId = workFeatureOwnerId(work.id)
   const owner = host.featureStore.owner(ownerId, scope)
-  const runningRun = findRunningManagedRun(projectId, slug)
+  const runningRun = runningFeature(projectId, slug)
   const runningSession =
-    runningRun !== null ||
+    !!runningRun ||
     listAccessibleFeatureThreads(host, projectId, slug, owner).some((thread) =>
       isThreadRunning(host, thread.row.thread_id)
     )
@@ -377,7 +399,7 @@ export async function commentBoardFeatureWork(
   const { projectId, featureSlug: slug } = work
   const scope: FeatureScope = { botId: work.botId, audience: work.audienceKey }
   const ownerId = workFeatureOwnerId(work.id)
-  const runningRun = findRunningManagedRun(projectId, slug)
+  const runningRun = runningFeature(projectId, slug)
   if (runningRun) {
     const currentThreadId = runningRun.currentSession?.threadId
     if (input.targetThreadId && input.targetThreadId !== currentThreadId) {
@@ -456,65 +478,48 @@ export async function runBotFeatureCommand(
     isSpaceGroupRequest(task) ||
     Boolean((task.mockSource && !task.mockSource.personal) || task.threadContext?.groupScopeId)
   const catalog = task.mockSource || isGroup ? imFeatureBindingService : desktopFeatureCatalog
-  const readDetail = async (projectId: string, slug: string, workId?: string) => {
-    const detail = await readFeatureSnapshotFull(host, projectId, slug, workId)
+  const projectId = input.projectId ?? (task.spaceId ? host.projectChoices(scope)?.[0] : undefined)
+  if (!projectId) throw new BotError("INVALID_INPUT", "请指定项目")
+  const readable = () => {
     authorize()
     host.assertProjectReadable(scope, projectId)
-    if (!isGroup) return detail
-    return {
-      ...detail,
-      attentions: detail.attentions.map(({ kind, label }) => ({ kind, label })),
-      managedRun: detail.managedRun && { runId: detail.managedRun.runId, status: detail.managedRun.status },
-      sessions: detail.sessions.map(({ threadId, phase, nodeId }) => ({ threadId, phase, nodeId }))
-    }
   }
+  host.assertProjectReadable(scope, projectId)
   if (input.action === "list") {
-    const projectId = input.projectId ?? (task.spaceId ? host.projectChoices(scope)?.[0] : undefined)
-    if (!projectId) throw new BotError("INVALID_INPUT", "请指定项目")
-    host.assertProjectReadable(scope, projectId)
-    const features = await catalog.listRemoteFeatures(projectId)
-    authorize()
-    host.assertProjectReadable(scope, projectId)
+    const features = await catalog.listRemoteFeatures(projectId, { strict: true })
+    readable()
     const active = host.activeFeatureWorkMap(projectId)
-    const items = features.map(({ slug, title }) => ({ projectId, slug, title, activeWorkId: active.get(slug) ?? null }))
-    const query = input.query?.trim().toLowerCase()
-    const filtered = query
-      ? items.filter((item) => (item.title + " " + item.slug).toLowerCase().includes(query))
+    const items = features.map(({ slug, title }) => {
+      const snapshot = buildFeatureSnapshotSync(host, projectId, slug)
+      return { projectId, slug, title, activeWorkId: active.get(slug) ?? null,
+        stageName: snapshot.stageName ?? null, stageStatus: snapshot.stageStatus ?? null,
+        managed: !!runningFeature(projectId, slug), schedule: activeSchedule(projectId, slug),
+        hasRunningSession: !!snapshot.sessionRunning, hasPendingAttention: hasDecision(snapshot.attentions) }
+    })
+    const filtered = input.activeOnly
+      ? items.filter(item => item.managed || item.schedule || item.hasRunningSession || item.hasPendingAttention)
       : items
     const offset = input.offset ?? 0
-    return {
-      items: filtered.slice(offset, offset + 30),
-      nextOffset: offset + 30 < filtered.length ? offset + 30 : undefined
-    }
+    return { items: filtered.slice(offset, offset + 30), nextOffset: offset + 30 < filtered.length ? offset + 30 : undefined }
   }
+  const { slug } = input
+  const work = host.featureWork(projectId, slug)
+  const owner = work && work.boardStatus !== "cancelled" && work.botId === scope.botId && work.audienceKey === scope.audience
+    ? store.owner(workFeatureOwnerId(work.id), scope) : undefined
   if (input.action === "read") {
-    const { projectId, slug } = input
-    host.assertProjectReadable(scope, projectId)
-    if (catalog === imFeatureBindingService) {
-      const access = await catalog.featureAccess(projectId, slug)
-      authorize()
-      if (!access.valid) throw new BotError("CONFLICT", access.message)
-    }
-    if (isGroup && input.threadId)
-      throw new BotError("CONFLICT", "群聊场景仅支持查看特性阶段与进展摘要，不可读取桌面会话正文")
-    const ownWork = task.workId && host.workFeatureOwner(task.workId)
-    const work =
-      ownWork && ownWork.projectId === projectId && ownWork.featureSlug === slug
-        ? ownWork
-        : host.featureWork(projectId, slug)
-    const owner =
-      work && work.boardStatus !== "cancelled" && work.botId === scope.botId && work.audienceKey === scope.audience
-        ? store.owner(workFeatureOwnerId(work.id), scope)
-        : undefined
-    const detail = {
-      ...await readDetail(projectId, slug, owner?.workId),
-      ...(owner && !isGroup ? { goal: work?.goal } : {})
-    }
+    const access = await catalog.featureAccess(projectId, slug)
+    readable()
+    if (!access.valid) throw new BotError("CONFLICT", access.message)
+    const writable = !!task.spaceId && !task.workId && host.getProjectConfig(projectId)?.defaultBotId === task.botId
+    const detail = await readFeatureControl(host, projectId, slug, owner?.workId, !!task.spaceId, writable)
+    readable()
+    detail.title = access.feature.title
     if (!input.threadId) return detail
     const { getThreadMessagesPage } = await import("../db")
     authorize()
     host.assertProjectReadable(scope, projectId)
-    if (owner) checkFeatureThread(host, owner, input.threadId)
+    if (task.spaceId) projectFeatureThread(host, projectId, slug, input.threadId)
+    else if (owner) checkFeatureThread(host, owner, input.threadId)
     else readPublicFeatureThread(host, projectId, slug, input.threadId)
     const { messages } = getThreadMessagesPage(input.threadId, { limit: 20, byteBudget: 24000 })
     const history = messages.flatMap((m) => {
@@ -532,43 +537,81 @@ export async function runBotFeatureCommand(
     return { ...detail, history }
   }
 
-  if (!task.spaceId)
+  if (!task.spaceId || task.workId)
     throw new BotError("CONFLICT", "请在对应项目的主对话或任务看板中执行 Feature 操控")
-  const stopping = input.action === "stop" || input.action === "interrupt"
-  let work: BotBoardWorkItem | undefined
-  if (task.workId) {
-    work = host.workFeatureOwner(task.workId)
-    if (!work || work.projectId !== input.projectId || work.featureSlug !== input.slug)
-      throw new BotError("CONFLICT", "当前任务仅可操控已绑定的 Feature，不可越权操作其他特性")
-    host.assertProjectWritable(scope, input.projectId)
-  } else {
-    host.assertProjectWritable(scope, input.projectId)
-    let featureTitle = input.slug
-    if (!stopping) {
-      const access = await catalog.featureAccess(input.projectId, input.slug)
-      authorize()
-      host.assertProjectWritable(scope, input.projectId)
-      if (!access.valid) throw new BotError("CONFLICT", access.message)
-      featureTitle = access.feature?.title ?? input.slug
-    }
-    work = await host.ensureFeatureWorkForDirectControl(input.projectId, input.slug, featureTitle)
+  const writable = () => {
     authorize()
+    host.assertProjectWritable(scope, projectId)
+  }
+  writable()
+  if (!input.requestKey?.trim() || !slug.trim() || !["start", "send", "stop"].includes(input.action) ||
+      (input.action === "send" && !input.message?.trim()) ||
+      (input.action === "stop" && input.message !== undefined) ||
+      (input.action !== "start" && input.modelSelection !== undefined))
+    throw new BotError("INVALID_INPUT", "请检查操作参数，补充要求必须提供消息")
+  const action = input.action === "start" ? "manage" : input.action === "send" ? "continue"
+    : input.threadId ? "interrupt" : "stop"
+  const args = [projectId, slug, input.action, input.threadId, input.message, input.modelSelection]
+  const stops = host.featureTurns.stops.get(taskId)
+  const cached = stops?.get(input.requestKey)
+  if (cached) {
+    if (cached.input !== JSON.stringify(args)) throw new Error("此请求标识已用于其他 Feature 操作")
+    return cached.result
+  }
+  const accepted = (record: ReturnType<typeof store.receipt>) => {
+    if (record.state === "failed" || record.error) throw new Error(record.error || "该次操作失败")
+    if (record.state === "starting") return { action: input.action, accepted: false, state: "starting" }
+    if (input.action === "start" && record.state === "finished") {
+      const state = record.terminalPhase === "stopped" ? "stopped" : "completed"
+      return { action: input.action, projectId, slug, accepted: false, state }
+    }
+    return { action: input.action, projectId, slug, accepted: true, threadId: record.threadId ?? input.threadId,
+      ...(input.action === "send" ? { deliveryState: record.state === "finished" ? "injected" : "queued" } : {}) }
+  }
+  if (store.findReceipt(store.requestId(taskId, input.requestKey))) {
+    if (!owner) throw new Error("原操作归属已变化")
+    const { receipt } = store.begin(owner, taskId, input.requestKey, action, args)
+    if (input.action === "stop") return { outcome: "unverified", verifiedIdle: false, remainingActivity: "已处理过该请求，请重新查询" }
+    return accepted(receipt)
+  }
+  if (input.action === "stop") {
+    if (input.threadId) projectFeatureThread(host, projectId, slug, input.threadId)
+    const receipt = owner && store.begin(owner, taskId, input.requestKey, action, args).receipt
+    const result = stopFeatureTarget(host, projectId, slug, input.threadId, writable).then(value => {
+      if (receipt) store.finish(receipt.id)
+      return value
+    }, error => {
+      if (receipt) store.finish(receipt.id, error instanceof Error ? error.message : "停止失败")
+      throw error
+    })
+    const requests = stops ?? new Map()
+    requests.set(input.requestKey, { input: JSON.stringify(args), result })
+    host.featureTurns.stops.set(taskId, requests)
+    return result
   }
 
-  return executeFeatureAction({
-    host,
-    work,
-    scope,
-    taskId,
-    task,
-    catalog,
-    authorize,
-    action: input.action,
-    requestKey: input.requestKey,
-    message: input.message,
-    threadId: input.threadId,
-    runId: input.runId,
-    modelSelection: input.modelSelection,
-    readOwnerDetail: () => readDetail(input.projectId, input.slug, work!.id)
+  const access = await catalog.featureAccess(projectId, slug)
+  writable()
+  if (!access.valid) throw new BotError("CONFLICT", access.message)
+  const detail = await readFeatureControl(host, projectId, slug, owner?.workId, true, true)
+  writable()
+  const selected = input.threadId ? detail.sessions.find(s => s.threadId === input.threadId) : undefined
+  if (input.threadId && !selected) throw new Error("所选会话不属于此 Feature 或已被替换")
+  if (!(selected ?? detail).availableActions.includes(input.action))
+    throw new Error(input.action === "start" ? detail.blockedReason ?? "当前无法启动托管"
+      : hasDecision(detail.attentions) ? "请先处理人工待办" : "目标会话当前无法接收补充要求")
+  const threadId = input.threadId ?? (input.action === "send" ? detail.sessions.find(s => s.managed)?.threadId : undefined)
+  const expectedRunId = threadId && input.action === "send" ? getLocalThreadRunLease(threadId)?.runId : undefined
+  if (input.action === "send" && !expectedRunId) throw new Error("目标轮次已结束，补充未发送")
+  const managedRunId = input.action === "send" ? runningFeature(projectId, slug)?.runId : undefined
+  if (input.action === "send" && detail.managed !== !!managedRunId) throw new Error("托管状态已变化，请重新查看")
+  const incarnation = threadId ? projectFeatureThread(host, projectId, slug, threadId).incarnation : undefined
+  const linked = work ?? await host.ensureFeatureWorkForDirectControl(projectId, slug, access.feature.title)
+  writable()
+  const result = await executeFeatureAction({
+    host, work: linked, scope, taskId, task, catalog, authorize: writable,
+    action, requestKey: input.requestKey, message: input.message, threadId, modelSelection: input.modelSelection,
+    steerOnly: true, projectCommand: { args, expectedRunId, incarnation, managedRunId }
   })
+  return accepted(result.operation)
 }

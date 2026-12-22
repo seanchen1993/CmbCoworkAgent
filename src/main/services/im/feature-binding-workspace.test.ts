@@ -119,3 +119,14 @@ describe("IM existing session and feature creation workspace boundaries", () => 
     ).toMatchObject({ valid: false, reasonCode: "REMOTE_WORKSPACE_UNAVAILABLE" })
   })
 })
+
+it("does not present an unreadable project as an empty Feature list to the Bot", async () => {
+  const service = new ImFeatureBindingService({
+    getSettings: () => ({ enabled: true }) as never,
+    projectModeEnabled: async () => true,
+    listProjects: async () => [{ projectId: "p", name: "P", lifecycle: { status: "active" },
+      boardCompatibility: { compatible: true } }] as never,
+    getProjectDetail: async () => ({ error: "unavailable" }) as never
+  })
+  await expect(service.listRemoteFeatures("p", { strict: true })).rejects.toThrow("项目特性目录读取失败")
+})

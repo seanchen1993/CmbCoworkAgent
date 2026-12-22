@@ -1,4 +1,5 @@
 import type { ZodType } from "zod"
+import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BotTask } from "../../shared/bots/contracts"
@@ -31,8 +32,9 @@ vi.mock("../harness-board/service", () => ({
   readHarnessFeatureMetadata: (value: { harnessFeature: unknown }) => value.harnessFeature
 }))
 vi.mock("../harness-board/managed-run-store", () => ({
-  managedRunStore: { getLatestRun: native.run, findRunningRun: native.findRunningRun }
+  managedRunStore: { listProjectRuns: () => [], getLatestRun: native.run, findRunningRun: native.findRunningRun }
 }))
+vi.mock("../harness-board/managed-run-scheduler", () => ({ managedRunScheduler: { get: () => null } }))
 vi.mock("../harness-board/notifications", () => ({ harnessNotifications: { pending: native.notes } }))
 vi.mock("../harness-board/human-gate-service", () => ({ hasPendingHumanGateForThread: () => false }))
 vi.mock("../harness-board/auto-mode-controller", () => ({
@@ -268,9 +270,9 @@ describe("M3 Feature 看板", () => {
     )).rejects.toThrow("bot_feature_update")
 
     const started = await runBotFeatureCommand(host, task.id, {
-      action: "manage", projectId: "p", slug, requestKey: "start-existing", modelSelection: "ultra"
+      action: "start", projectId: "p", slug, requestKey: "start-existing", modelSelection: "ultra"
     })
-    expect(started).toMatchObject({ operation: { followId: workFeatureOwnerId(first.id), state: "active" } })
+    expect(started).toMatchObject({ action: "start", accepted: true })
     expect(store.getBoardWork(first.id)).toMatchObject({ boardStatus: "todo", threadInitialized: false })
     expect(native.startManaged).toHaveBeenCalledWith(
       expect.objectContaining({ projectId: "p", featureId: slug, modelSelection: "ultra" }),
@@ -278,11 +280,11 @@ describe("M3 Feature 看板", () => {
     )
 
     const created = await runBotFeatureCommand(host, task.id, {
-      action: "manage", projectId: "p", slug: features[1].slug, requestKey: "create-fresh"
+      action: "start", projectId: "p", slug: features[1].slug, requestKey: "create-fresh"
     })
     const secondWork = store.activeFeatureWork("p", features[1].slug)!
     expect(secondWork).toMatchObject({ featureSlug: features[1].slug, boardStatus: "todo", threadInitialized: false, completionPolicy: "review_required" })
-    expect(created).toMatchObject({ operation: { followId: workFeatureOwnerId(secondWork.id), state: "active" } })
+    expect(created).toMatchObject({ action: "start", accepted: true })
     expect(store.recentTasks().filter(item => item.workId === first.id || item.workId === secondWork.id)).toEqual([])
     expect(store.activeFeatureWorkMap("p").size).toBe(2)
 
@@ -291,10 +293,10 @@ describe("M3 Feature 看板", () => {
     const done = store.getBoardWork(first.id)
     expect(done.boardStatus).toBe("done")
     expect(await runBotFeatureCommand(host, task.id, { action: "read", projectId: "p", slug }))
-      .toMatchObject({ goal: first.goal })
-    await runBotFeatureCommand(host, task.id, {
-      action: "manage", projectId: "p", slug, requestKey: "manage-done"
-    })
+      .toMatchObject({ blockedReason: "该特性已完成", availableActions: [] })
+    await expect(runBotFeatureCommand(host, task.id, {
+      action: "start", projectId: "p", slug, requestKey: "manage-done"
+    })).rejects.toThrow("已完成")
     expect(host.featureWorkId("p", slug)).toBe(first.id)
     expect(store.getBoardWork(first.id)).toMatchObject({ boardStatus: "done", boardEpoch: done.boardEpoch })
   })
@@ -361,19 +363,26 @@ describe("M3 Feature 看板", () => {
     expect((read.schema as ZodType).safeParse({ projectId: "p", slug, followId: "legacy" }).success).toBe(false)
     const update = tools(main)[2]
     expect((update.schema as ZodType).safeParse({
-      action: "manage", projectId: "p", slug, requestKey: "rk", modelSelection: "ultra"
+      action: "start", projectId: "p", slug, requestKey: "rk", modelSelection: "ultra"
     }).success).toBe(true)
-    for (const action of ["follow", "complete", "reopen"]) {
+    expect(convertToOpenAITool(update).function.parameters).toMatchObject({
+      type: "object", properties: { action: { enum: ["start", "send", "stop"] } }
+    })
+    for (const args of [{ action: "send" }, { action: "stop", message: "x" },
+      { action: "send", message: "x", modelSelection: "ultra" }, { action: "stop", runId: "old" }]) {
+      expect((update.schema as ZodType).safeParse({ ...args, slug, requestKey: "rk" }).success).toBe(false)
+    }
+    for (const action of ["follow", "complete", "reopen", "continue", "interrupt", "session", "manage"]) {
       expect((update.schema as ZodType).safeParse({ action, projectId: "p", slug, requestKey: action }).success).toBe(false)
     }
     await expect(runBotFeatureCommand(host, main.id, { action: "list" }))
-      .resolves.toMatchObject({ items: expect.arrayContaining([{ projectId: "p", slug, title: features[0].title, activeWorkId: bound.id }]) })
+      .resolves.toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ projectId: "p", slug, title: features[0].title, activeWorkId: bound.id })]) })
     await expect(runBotFeatureCommand(host, generalTask.id, { action: "read", projectId: "p", slug: features[2].slug }))
       .resolves.toMatchObject({ projectId: "p", slug: features[2].slug, stageName: "设计" })
     await expect(runBotFeatureCommand(host, main.id, { action: "read", projectId: "other", slug }))
       .rejects.toThrow("无权查看")
-    await expect(runBotFeatureCommand(host, generalTask.id, { action: "manage", projectId: "p", slug, requestKey: "deny" }))
-      .rejects.toThrow("仅可操控")
+    await expect(runBotFeatureCommand(host, generalTask.id, { action: "start", projectId: "p", slug, requestKey: "deny" }))
+      .rejects.toThrow("项目的主对话")
   })
 
   it("项目模式会话从运行转为待回答时，刷新目录后仍可从收件箱处理", async () => {
@@ -426,8 +435,9 @@ describe("M3 Feature 看板", () => {
     const projected = await host.board.get(work.id)
     expect(projected).toMatchObject({ boardStatus: "in_progress", boardEpoch: work.boardEpoch })
     expect(projected.blockedInfo).toBeFalsy()
+    // The runtime approval probe also reports a pending human gate.
     expect(projected.featureSnapshot?.attentions.map(attention => attention.kind))
-      .toEqual(expect.arrayContaining(["human_gate", "biz_retry", "approval", "question", "failed"]))
+      .toEqual(["human_gate", "biz_retry", "question", "failed"])
     native.status.mockResolvedValue({ featureStatus: "not_started" })
     await refreshFeatureStage(host, "p", slug)
     expect(store.getBoardWork(work.id).boardStatus).toBe("todo")

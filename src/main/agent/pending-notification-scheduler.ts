@@ -271,11 +271,11 @@ export class PendingNotificationScheduler {
   suppressAfterStop(threadId: string, suppressed = true): void {
     if (this.clearClosedSideThreadState(threadId)) return
     if (!suppressed) {
-      const wasHeld = this.suppressedThreads.delete(threadId)
+      if (!this.suppressedThreads.delete(threadId)) return
       this.cancelWake(threadId)
       // The held notification is still pending. A new user turn allows the
       // scheduler to check again and defer to that turn's lease if needed.
-      if (wasHeld) this.requestCheck(threadId)
+      this.requestCheck(threadId)
       return
     }
     this.suppressedThreads.add(threadId)
@@ -447,6 +447,7 @@ export class PendingNotificationScheduler {
       })
     if (this.clearClosedSideThreadState(threadId)) return { started: false, reason: "thread-missing" }
     if (managed) return managed
+    if (this.suppressedThreads.has(threadId)) return { started: false, reason: "suppressed-after-stop" }
 
     const existingLease = getLocalThreadRunLease(threadId)
     if (existingLease) {
@@ -669,6 +670,7 @@ export class PendingNotificationScheduler {
       })
     if (this.clearClosedSideThreadState(threadId)) return { started: false, reason: "thread-missing" }
     if (managed) return managed
+    if (this.suppressedThreads.has(threadId)) return { started: false, reason: "suppressed-after-stop" }
 
     const existingLease = getLocalThreadRunLease(threadId)
     if (existingLease) {

@@ -721,3 +721,16 @@ describe("sanitizeModelRequestMessages (input sanitize)", () => {
     expect(out).toHaveLength(4)
   })
 })
+
+it.each([true, false])("reports an unconfirmed Feature update even with a synthetic tool response: %s", filled => {
+  const name = "bot_feature_update"
+  const call = new AIMessage({ content: "", tool_calls: [{ id: "m", name, args: {} }] })
+  const placeholder = new ToolMessage({ name, tool_call_id: "m",
+    content: "Tool call bot_feature_update with id m was cancelled - another message came in before it could be completed." })
+  const messages = [call, ...(filled ? [placeholder] : []), new HumanMessage("进度如何")]
+  const repaired = repairModelRequestToolCallParity(messages)
+  expect(repaired[1].content).toContain("结果未确认，请先调用 bot_feature_read")
+  expect(placeholder.content).toContain("cancelled")
+  const real = [call, new ToolMessage({ name, tool_call_id: "m", content: "accepted" })]
+  expect(repairModelRequestToolCallParity(real)).toBe(real)
+})

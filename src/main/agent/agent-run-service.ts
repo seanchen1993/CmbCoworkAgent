@@ -299,7 +299,14 @@ type AgentRunImplementation = (
 
 type ActiveAgentRunInspector = (threadId: string) => boolean
 
-type ActiveAgentRunCanceller = (threadId: string) => boolean
+type ActiveAgentRunCanceller = (threadId: string, expectedRunId?: string) => boolean
+
+type RunControls = { canSteer: boolean; backgroundShell: boolean; managedRunId?: string }
+let inspectControls: (threadId: string) => RunControls = () => ({ canSteer: false, backgroundShell: false })
+
+export function inspectAgentRunControls(threadId: string): RunControls {
+  return inspectControls(threadId)
+}
 
 type AgentGoalControlImplementation = (
   request: AgentGoalControlRequest,
@@ -346,7 +353,8 @@ export function registerAgentGoalControlImplementation(
   agentGoalControlImplementation = implementation
 }
 
-export function registerActiveAgentRunInspector(inspector: ActiveAgentRunInspector): void {
+export function registerActiveAgentRunInspector(inspector: ActiveAgentRunInspector, controls?: typeof inspectControls): void {
+  if (controls) inspectControls = controls
   activeAgentRunInspector = inspector
 }
 
@@ -369,8 +377,8 @@ export function registerActiveAgentRunCanceller(canceller: ActiveAgentRunCancell
  *
  * Returns whether a run was actually aborted.
  */
-export function cancelActiveAgentRun(threadId: string): boolean {
-  return activeAgentRunCanceller(threadId)
+export function cancelActiveAgentRun(threadId: string, expectedRunId?: string): boolean {
+  return activeAgentRunCanceller(threadId, expectedRunId)
 }
 
 export function createBrowserWindowAgentRunDelivery(window: BrowserWindow): AgentRunDelivery {
