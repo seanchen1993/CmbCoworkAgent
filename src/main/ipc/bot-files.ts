@@ -38,6 +38,7 @@ import { botIdentifier } from "../../shared/bots/validation"
 import { getThreadCore } from "../db"
 import { verifyWorkConversationThread } from "../bots/conversation-link-authority"
 import { prepareBotThread } from "../bots/runtime-adapter"
+import { projectResourceWorkspace } from "../bots/project-resource"
 import { resolveBotWorkspaceFile } from "../bots/workspace-file"
 import {
   botImportDestination, botImportFilename, copyBotFile, copyBotFileBytes, exportBotFile, hashBotFile,
@@ -279,7 +280,8 @@ export function registerBotFileHandlers(
   hostFor: (id: unknown) => LocalBotHost,
   getMainWindow?: () => BrowserWindow | null
 ): void {
-  const context = (hostId: unknown, botId: unknown, groupId: unknown, workId?: unknown, projectMainThreadId?: string) => {
+  const context = (hostId: unknown, botId: unknown, groupId: unknown, workId?: unknown,
+    projectMainThreadId?: string, purpose: "library" | "composer" = "composer") => {
     const host = hostFor(hostId),
       id = botIdentifier(botId)
     const group = groupId === undefined ? undefined : botIdentifier(groupId)
@@ -287,25 +289,8 @@ export function registerBotFileHandlers(
     if (group && workKey) throw new BotError("INVALID_INPUT", "工作与群会话不能混用")
     if (projectMainThreadId) {
       if (group || workKey) throw new BotError("INVALID_INPUT", "项目主会话不能与任务或群聊混用")
-      // Resolve the original workspace on the host. Never import into the Bot's private
-      // workspace or accept a workspace path from the composer.
-      const projectWorkspace = () => {
-        const { spaceId } = host.requireDesktopProjectThread(id, projectMainThreadId)
-        const { workspacePath } = JSON.parse(getThreadCore(projectMainThreadId)?.metadata || "{}")
-        if (typeof workspacePath !== "string" || !workspacePath.trim())
-          throw new BotError("CONFLICT", "项目主会话工作目录无效")
-        const bot = host.getBot(id)
-        const workspace = prepareBotThread(bot, { threadId: projectMainThreadId, spaceId, origin: { kind: "user" } },
-          undefined, undefined, true, { spaceId, workspacePath })
-        return { bot, workspace }
-      }
-      const { bot, workspace } = projectWorkspace()
-      const validate = () => {
-        const current = projectWorkspace()
-        if (current.workspace !== workspace) throw new BotError("CONFLICT", "项目工作区已变化，请重新选择附件")
-        return current.bot
-      }
-      return { host, bot, workspace, group: undefined, work: undefined, validate,
+      return { host, ...projectResourceWorkspace(host, id, projectMainThreadId, purpose),
+        group: undefined, work: undefined,
         storageOwner: { kind: "project-main" as const, threadId: projectMainThreadId } }
     }
     const work = workKey ? host.getWork(id, workKey) : undefined
@@ -313,6 +298,8 @@ export function registerBotFileHandlers(
       if (workKey) {
         const current = host.getWork(id, workKey)
         host.assertWorkNotDeleting?.(current)
+        if (current.spaceId && !current.conversation && !current.workspace?.path)
+          throw new BotError("CONFLICT", "项目任务工作目录不可用")
         if (current.source && current.source.transport !== "im")
           throw new BotError("CONFLICT", "模拟渠道仅支持文字，尚不开放本机文件和附件")
         if (current.conversation) {
@@ -338,7 +325,8 @@ export function registerBotFileHandlers(
       work
     )
     if (work) host.initializeWorkThread(id, work.id)
-    return { host, bot, workspace, group, work, validate, storageOwner: work }
+    const validateLive = work?.spaceId ? () => host.assertProjectWorkspace(id, work.parentThreadId, workspace) : undefined
+    return { host, bot, workspace, group, work, validate, validateLive, storageOwner: work }
   }
   const cleanupOwners = new Set<number>()
   const withAttachmentStorage = <T>(
@@ -409,10 +397,12 @@ export function registerBotFileHandlers(
     event: IpcMainInvokeEvent,
     workspace: string,
     next: unknown,
-    validate: () => unknown = () => undefined
+    validate: () => unknown = () => undefined,
+    validateLive?: () => Promise<void>
   ) => {
     const owner = event.sender.id
     attachCleanup(event)
+    if (validateLive) await validateLive()
     const scan = next == null ? await openWorkspaceFileScan(owner, workspace) : cursor(next)
     try {
       validate()
@@ -421,6 +411,7 @@ export function registerBotFileHandlers(
         scan.scanId,
         "continuation" in scan ? scan.continuation : undefined
       )
+      if (validateLive) await validateLive()
       validate()
       if (page.workspacePath !== workspace) {
         throw new BotError("CONFLICT", "资料分页不属于此 Bot")
@@ -438,6 +429,11 @@ export function registerBotFileHandlers(
       throw error
     }
   }
+  const libraryThread = (event: IpcMainInvokeEvent, value: unknown) => {
+    if (value === undefined) return undefined
+    desktopWindow(event)
+    return botIdentifier(value)
+  }
   ipcMain.handle(
     "bots:files:list",
     async (
@@ -446,10 +442,11 @@ export function registerBotFileHandlers(
       botId: unknown,
       next: unknown,
       groupId: unknown,
-      workId: unknown
+      workId: unknown,
+      projectThread?: unknown
     ) => {
-      const { workspace } = context(hostId, botId, groupId, workId)
-      return listFiles(event, workspace, next)
+      const { workspace, validate, validateLive } = context(hostId, botId, groupId, workId, libraryThread(event, projectThread), "library")
+      return listFiles(event, workspace, next, validate, validateLive)
     }
   )
   ipcMain.handle("bots:files:cancel", async (event, hostId: unknown, value: unknown) => {
@@ -481,7 +478,8 @@ export function registerBotFileHandlers(
       throw new BotError("INVALID_INPUT", "附件字符预算无效")
     const host = hostFor(hostId), id = botIdentifier(botId)
     const im = imBindingId ? host.imAttachmentContext(id, imBindingId) : undefined
-    const { bot, workspace, group, work, validate, storageOwner } = im && imBindingId ? {
+    const { bot, workspace, group, work, validate, validateLive, storageOwner } = im && imBindingId ? {
+      validateLive: undefined,
       bot: host.getBot(id), group: undefined, work: undefined, storageOwner: undefined,
       workspace: botDirectory(join(getCmbCoworkAgentDataRoot(), "bots"), "workspaces", im.workspaceId),
       validate: () => {
@@ -489,12 +487,13 @@ export function registerBotFileHandlers(
           throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
         return host.getBot(id)
       }
-    } : context(hostId, botId, groupId, workId, projectMainThreadId)
+    } : context(hostId, botId, groupId, workId, projectMainThreadId, asAttachments ? "composer" : "library")
     if (bot.archived) throw new BotError("CONFLICT", "请先恢复 Bot")
+    if (!asAttachments && validateLive) await validateLive()
     const window = BrowserWindow.fromWebContents(event.sender)
     if (!window) throw new Error("操作窗口已关闭")
     const selected = await dialog.showOpenDialog(window, {
-      title: `添加工作资料（最多 ${limit} 个文件）`,
+      title: `${projectMainThreadId && !asAttachments ? "复制文件到当前项目目录" : "添加工作资料"}（最多 ${limit} 个文件）`,
       properties: ["openFile", "multiSelections"]
     })
     if (selected.canceled) return []
@@ -510,6 +509,7 @@ export function registerBotFileHandlers(
     if (!asAttachments) {
       const imported: string[] = []
       for (const source of selected.filePaths) {
+        if (validateLive) await validateLive()
         assertCurrent()
         const target = await botImportDestination(workspace, source)
         assertCurrent()
@@ -573,8 +573,9 @@ export function registerBotFileHandlers(
       throw new BotError("INVALID_INPUT", "每条消息最多添加 3 个文件。")
     return importFiles(event, hostId, botId, undefined, count, true, chars, undefined, botIdentifier(bindingId))
   })
-  ipcMain.handle("bots:files:import", (event, hostId, botId, groupId, maxFiles, workId) =>
-    importFiles(event, hostId, botId, groupId, maxFiles, false, DEFAULT_ATTACHMENT_TOTAL_CHARS, workId)
+  ipcMain.handle("bots:files:import", (event, hostId, botId, groupId, maxFiles, workId, projectThread) =>
+    importFiles(event, hostId, botId, groupId, maxFiles, false, DEFAULT_ATTACHMENT_TOTAL_CHARS, workId,
+      undefined, libraryThread(event, projectThread))
   )
   ipcMain.handle("bots:files:attach", (event, hostId, botId, maxFiles, maxChars, groupId, workId, projectThread) =>
     importFiles(event, hostId, botId, groupId, maxFiles, true, maxChars, workId, undefined,
@@ -918,13 +919,15 @@ export function registerBotFileHandlers(
     workspace: string,
     id: unknown,
     validate: () => unknown,
-    suggestedName?: unknown
+    suggestedName?: unknown,
+    validateLive?: () => Promise<void>
   ) => {
     if (suggestedName !== undefined &&
         (typeof suggestedName !== "string" || !suggestedName ||
           suggestedName.length > MAX_ATTACHMENT_FILE_NAME_LENGTH ||
           suggestedName === "." || suggestedName === ".." || /[\0/\\]/.test(suggestedName)))
       throw new BotError("INVALID_INPUT", "保存文件名无效")
+    if (validateLive) await validateLive()
     const source = await resolveBotWorkspaceFile(workspace, fileId(id), { allowAbsolute: true })
     const window = BrowserWindow.fromWebContents(event.sender)
     if (!window) throw new Error("操作窗口已关闭")
@@ -933,6 +936,7 @@ export function registerBotFileHandlers(
       defaultPath: typeof suggestedName === "string" ? suggestedName : basename(source)
     })
     if (destination.canceled || !destination.filePath) return false
+    if (validateLive) await validateLive()
     validate()
     await exportBotFile(workspace, source, destination.filePath)
     return true
@@ -1185,10 +1189,11 @@ export function registerBotFileHandlers(
       id: unknown,
       groupId: unknown,
       workId: unknown,
-      suggestedName?: unknown
+      suggestedName?: unknown,
+      projectThread?: unknown
     ) => {
-      const { workspace, validate } = context(hostId, botId, groupId, workId)
-      return exportFile(event, workspace, id, validate, suggestedName)
+      const { workspace, validate, validateLive } = context(hostId, botId, groupId, workId, libraryThread(event, projectThread), "library")
+      return exportFile(event, workspace, id, validate, suggestedName, validateLive)
     }
   )
   ipcMain.handle(

@@ -160,6 +160,7 @@ export class BotBrowserService {
     status: "requesting" | "active"
     generation: number
     visiblePages: Set<Page>
+    revoked?: boolean
     help?: {
       /** The original target stays fixed even when the user switches tabs. */
       pageId: string
@@ -198,7 +199,7 @@ export class BotBrowserService {
   private readonly downloads = new Map<Download, Promise<void>>()
   constructor(
     private readonly startEngine: () => Promise<BotBrowserEngine>,
-    private readonly workspace?: (botId: string) => string,
+    private readonly workspace?: (botId: string) => string | Promise<string>,
     private readonly personalAudience?: (viewer: string, scope: string) => boolean,
     private readonly idleTimeoutMs = 30_000,
     private readonly deliveryGraceMs = 5 * 60_000,
@@ -628,7 +629,7 @@ export class BotBrowserService {
       void download.cancel().catch(() => {})
     }, 120_000)
     try {
-      const workspace = await realpath(this.workspace!(entry.botId)),
+      const workspace = await realpath(await this.workspace!(entry.botId)),
         directory = join(workspace, "downloads")
       await mkdir(directory, { recursive: true })
       if ((await lstat(directory)).isSymbolicLink()) throw new Error("下载目录不能是链接")
@@ -901,6 +902,7 @@ export class BotBrowserService {
           if (signal.aborted && !request.waiters) await this.releaseCancelledHelp(handoff)
         }
       }
+      if (handoff.revoked) throw new BotError("CONFLICT", "项目绑定已变化，浏览器协助已取消")
       const skippedNote = request?.skipped
         ? "The user skipped your browser help request without confirming the requested step. Treat that step as declined, do not assume it happened, and do not immediately ask for the same step again. Continue without it when possible; otherwise explain what is blocked and wait for the user."
         : undefined
@@ -1054,7 +1056,7 @@ export class BotBrowserService {
         }
         if (action.action === "screenshot") {
           if (!this.workspace) throw new BotError("CONFLICT", "当前任务的工作目录不可用")
-          const directory = await realpath(this.workspace(botId))
+          const directory = await realpath(await this.workspace(botId))
           check()
           const url = page.url()
           const image = await this.engine!.capturePage(page, action.fullPage ? "fullPagePng" : "png")
@@ -1124,7 +1126,7 @@ export class BotBrowserService {
               "上传需要 fileId（当前工作目录内的文件路径，保留子目录）和附件控件的 ref 或精确标签 name。直接调用 upload，无需先点击文件选择按钮。"
             )
           const retained = await resolveRetainedUpload?.(action.fileId)
-          const file = retained ?? await resolveBotWorkspaceFile(this.workspace(botId), action.fileId, {
+          const file = retained ?? await resolveBotWorkspaceFile(await this.workspace(botId), action.fileId, {
             allowAbsolute: true
           })
           if ((await lstat(file)).size > 100 * 1024 * 1024)
@@ -1719,6 +1721,12 @@ export class BotBrowserService {
   removeGroupMember(groupId: string, botId: string): Promise<void> {
     const scope = botGroupBrowserScope(groupId, botId)
     return this.clearPages((owner) => owner === scope)
+  }
+  /** Rebinding the original Bot can reuse its main thread, never its old pages or control lease. */
+  releaseProject(scope: string): Promise<void> {
+    if (this.human?.botId === scope) this.human.revoked = true
+    this.scopeGenerations.set(scope, ++this.generation)
+    return this.clearPages(owner => owner === scope)
   }
   private async clearPages(belongs: (scope: string) => boolean): Promise<void> {
     for (const scope of this.delivered.keys()) if (belongs(scope)) this.forgetDelivery(scope)

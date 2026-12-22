@@ -27,7 +27,7 @@ export function botWorkCardIds(
 
 export function canReferenceWork(work: BotWorkSummary, projectMainThreadId?: string) {
   const inScope = projectMainThreadId
-    ? !!work.spaceId && work.parentThreadId === projectMainThreadId
+    ? !!work.spaceId && work.parentThreadId === projectMainThreadId && work.threadInitialized !== false
     : !work.spaceId
   return inScope && !work.deletionPending && !work.deletionCommitted &&
     work.boardStatus !== "cancelled" && work.boardStatus !== "todo" &&
@@ -43,7 +43,7 @@ export async function loadBotWorkCards(
   const cards = new Map<string, BotWorkCard>()
   for (let offset = 0; offset < ids.length && isCurrent(); offset += 40) {
     const batch = ids.slice(offset, offset + 40)
-    const summaries = await works.summaries(botId, batch, true)
+    const summaries = await works.summaries(botId, batch, true, ...(projectMainThreadId ? [projectMainThreadId] : []))
     for (const summary of summaries) {
       if (summary.botId !== botId || !batch.includes(summary.id)) continue
       if (projectMainThreadId && (!summary.spaceId || summary.parentThreadId !== projectMainThreadId)) continue

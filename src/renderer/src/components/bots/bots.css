@@ -5054,3 +5054,48 @@ button.bot-inline-mention:focus-visible {
 .bot-share-actions button { padding: 7px 15px; border-radius: 8px; }
 .bot-share-actions .bot-share-submit, .bot-share-actions .bot-share-submit:hover { background: var(--foreground); color: var(--background); }
 .bot-share-submit:disabled { opacity: .45; }
+
+/* Project chat is also embedded in the board and the project detail tabs. */
+.bot-project-conversation {
+  min-height: 0;
+}
+.bot-project-conversation > .bots-conversation {
+  container: project-chat / inline-size;
+}
+.bot-title-pill .bot-project-title {
+  padding-right: 10px;
+  border-right: 1px solid var(--bot-line);
+  font-weight: 500;
+}
+.bot-shared-profile-note {
+  max-width: 22em;
+  margin: 4px auto 0;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--bot-muted);
+}
+.bot-project-conversation[data-overlay] > .bot-panel-divider { display: none; }
+.bot-project-conversation[data-overlay] > .bot-details {
+  --bot-details-size: min(300px, 100%);
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 30;
+  background: var(--bot-canvas);
+  box-shadow: -12px 0 40px #0001;
+}
+.bot-project-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 29;
+  background: #0000000a;
+}
+@container project-chat (width < 510px) {
+  .bot-personal-header.bot-chat-header {
+    grid-template-columns: 0 minmax(0, 1fr) auto;
+    padding-inline: 10px;
+    gap: 4px;
+  }
+  .bot-title-pill { justify-self: start; gap: 5px; padding-inline: 6px; }
+  .bot-title-pill .bot-project-title { padding-right: 5px; }
+}

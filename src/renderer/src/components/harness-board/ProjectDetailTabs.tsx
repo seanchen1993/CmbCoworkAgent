@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react"
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardWorkItem } from "../../../../shared/bots/work"
@@ -7,7 +7,8 @@ import { ProjectZhaohuBadge } from "../task-board/ProjectZhaohuBadge"
 import { useProjectActiveCount } from "../task-board/use-task-board"
 import { BoardBotConversation } from "../bots/BoardBotConversation"
 import type { HarnessBoardReturn } from "../bots/view-store"
-import { EMPTY_BOARD_PREFERENCES, type OpenWorkThread } from "../task-board/board-actions"
+import { toast } from "sonner"
+import { EMPTY_BOARD_PREFERENCES, readBoardWork, type OpenWorkThread } from "../task-board/board-actions"
 
 export function featureBoardTaskEntry(projectId: string, selectedWorkId: string): HarnessBoardReturn {
   return { kind: "harness", projectId, tab: "tasks", preferences: { ...EMPTY_BOARD_PREFERENCES, selectedWorkId } }
@@ -26,6 +27,8 @@ export function ProjectDetailTabs({ client, projectId, projectName, featureCount
   const initial = initialBoard?.projectId === projectId ? initialBoard : undefined
   const [tab, setTab] = useState<HarnessBoardReturn["tab"]>(initial?.tab ?? "features")
   const [preferences, setPreferences] = useState(initial?.preferences ?? EMPTY_BOARD_PREFERENCES)
+  const navigation = useRef(0)
+  useLayoutEffect(() => () => { navigation.current++ }, [client, tab, projectId])
   const openBoard = (workId?: string) => {
     setPreferences(current => ({ ...current, selectedWorkId: workId ?? null }))
     setTab("tasks")
@@ -33,6 +36,18 @@ export function ProjectDetailTabs({ client, projectId, projectName, featureCount
   const count = useProjectActiveCount(client, projectId)
   const returnTarget: HarnessBoardReturn = { kind: "harness", projectId, tab, preferences }
   const openProjectChat = () => setTab("chat")
+  const openFromChat = async (workId: string, botId: string) => {
+    if (!client.board) return
+    const intent = ++navigation.current
+    try {
+      const work = await readBoardWork(client.board, workId, projectId, botId)
+      if (intent !== navigation.current) return
+      if (work.threadInitialized) onOpenWork(work, returnTarget, "execution")
+      else openBoard(workId)
+    } catch {
+      if (intent === navigation.current) toast.error("无法打开项目任务，请刷新后重试。")
+    }
+  }
   const tabClass = "h-9 rounded-b-none rounded-t-lg border border-transparent px-4 data-[state=active]:border-border data-[state=active]:border-b-card data-[state=active]:bg-card data-[state=active]:shadow-none"
   if (!client.board) return <div className="flex min-h-0 flex-1 flex-col p-4">{children}</div>
   return (
@@ -55,7 +70,7 @@ export function ProjectDetailTabs({ client, projectId, projectName, featureCount
       </TabsContent>
       <TabsContent value="chat" className="mt-0 min-h-0 min-w-0 flex-1 data-[state=active]:flex">
         <BoardBotConversation embedded projectName={projectName} client={client} destination={{ kind: "project", projectId }}
-          onOpenWork={destination => { if (destination.kind === "work") openBoard(destination.workId) }}
+          onOpenWork={destination => { if (destination.kind === "work") void openFromChat(destination.workId, destination.botId) }}
           onRequestBindBot={onBindBot} />
       </TabsContent>
     </Tabs>

@@ -15,7 +15,7 @@ import { readBotWorkRuntimeStatus } from "./work-runtime-status"
 import { createBotOrdinaryThreads } from "./ordinary-threads"
 import { createBotConversationTools } from "./conversation-tool-management"
 import { selectSpaceGroupHistory } from "./work-im-history"
-import { botWorkBrowserScope, isDesktopOrSpaceWork, type BotWorkItem } from "../../shared/bots/work"
+import { botProjectBrowserScope, botWorkBrowserScope, isDesktopOrSpaceWork, type BotWorkItem } from "../../shared/bots/work"
 import { notifyIfBackground } from "../services/notify"
 import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -601,6 +601,7 @@ export function createLocalBotRunPort(
     conversationTools: createBotConversationTools(getHost, work => browser.hasOpenPages(botWorkBrowserScope(work.id, work.botId))),
     renameWork: (work, commit, lease) => renameBotWorkThread(getHost(), work, commit, lease),
     removeWorkBrowser: (scope) => browser.removeBot(scope),
+    releaseProjectBrowser: (scope) => browser.releaseProject(scope),
     scheduleWorkBrowserRelease: (scope, publicationId, eligible, onDelivered) =>
       browser.scheduleDeliveredPages(scope, publicationId, eligible, onDelivered),
     removeGroupMemberBrowser(groupId, botId) {
@@ -2494,8 +2495,8 @@ export function createLocalBotRunPort(
                                 browser,
                                 signal,
                                 waiting,
-                                work
-                                  ? botWorkBrowserScope(work.id, bot.id)
+                                work ? botWorkBrowserScope(work.id, bot.id)
+                                  : task.spaceId ? botProjectBrowserScope(task.threadId, bot.id)
                                   : mock.source.personal && !task.threadId.startsWith("im-peer-")
                                     ? bot.id
                                     : botImBrowserScope(
@@ -2606,7 +2607,9 @@ export function createLocalBotRunPort(
                             browser,
                             signal,
                             waiting,
-                            work ? botWorkBrowserScope(work.id, bot.id) : scope?.groupScopeId
+                            work ? botWorkBrowserScope(work.id, bot.id)
+                              : task.spaceId ? botProjectBrowserScope(task.threadId, bot.id)
+                              : scope?.groupScopeId
                               ? botImBrowserScope(scope.groupScopeId, bot.id, bot.id,
                                   task.threadId.startsWith("app-peer-") ? task.threadId : undefined)
                               : bot.id,

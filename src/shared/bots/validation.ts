@@ -202,12 +202,12 @@ export function botIdentifier(value: unknown): string {
 export function botBrowserScopeIdentifier(value: unknown): string {
   // IM scope: binding + owner + optional executor + im-peer-{rootTaskId}-{executorId}.
   const id = boundedString(value, "浏览器标识", 3 + 3 * 128 + 6 + 8 + 128 + 1 + 128)
-  const prefix = ["im-", "group-", "work-"].find((item) => id.startsWith(item))
+  const prefix = ["im-", "group-", "work-", "project-"].find((item) => id.startsWith(item))
   if (!prefix) return botIdentifier(id)
   const parts = id.slice(prefix.length).split("--")
   if (
     parts.length < 2 ||
-    parts.length > (prefix === "im-" ? 4 : 2) ||
+    parts.length > (prefix === "im-" ? 4 : prefix === "project-" ? 3 : 2) ||
     parts.some((part) => !part)
   ) throw new BotError("INVALID_INPUT", "浏览器目标格式无效")
   parts.forEach((part, index) => {
@@ -367,11 +367,14 @@ export function parseBotDesktopWorkScheduleBinding(
 ): BotDesktopWorkScheduleBinding | undefined {
   if (input === undefined) return undefined
   const item = record(input)
-  if (Object.keys(item).some((key) => !["workId", "operationId", "imConversationId"].includes(key)))
+  if (Object.keys(item).some((key) => !["workId", "operationId", "imConversationId", "projectMainThreadId"].includes(key)) ||
+      (item.imConversationId !== undefined && item.projectMainThreadId !== undefined))
     throw new BotError("INVALID_INPUT", "工作例行参数无效")
   return { operationId: botIdentifier(item.operationId),
     ...(item.imConversationId !== undefined ? { imConversationId: botIdentifier(item.imConversationId) } : {}),
-    ...(item.workId !== undefined || item.imConversationId === undefined ? { workId: botIdentifier(item.workId) } : {}) }
+    ...(item.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(item.projectMainThreadId) } : {}),
+    ...(item.workId !== undefined || (item.imConversationId === undefined && item.projectMainThreadId === undefined)
+      ? { workId: botIdentifier(item.workId) } : {}) }
 }
 
 export function parseBotWorkScheduleMonitor(input: unknown): BotWorkScheduleMonitorInput {
@@ -490,6 +493,7 @@ export function parseBotScheduleEdit(input: unknown): import("./contracts").BotS
   if (withdrawTaskId && (expiresAt || workMonitor))
     throw new BotError("INVALID_INPUT", "请分别编辑例行和撤回本次执行")
   return { ...existing, ...(expiresAt ? { expiresAt } : {}), ...(workMonitor ? { workMonitor } : {}),
+    ...(item.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(item.projectMainThreadId) } : {}),
     ...(withdrawTaskId ? { withdrawTaskId } : {}) }
 }
 

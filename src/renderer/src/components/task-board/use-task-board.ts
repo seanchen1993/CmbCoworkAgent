@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BoardBotProfile, BotBoardPage, BotBoardQuery, BotWorkBoardStatus } from "../../../../shared/bots/work"
 import { botErrorMessage } from "@/lib/bot-error-message"
+import { readBoardWork } from "./board-actions"
 import { BOARD_COLUMNS } from "./board-format"
 
 const REFRESH_DELAY = 150
@@ -103,8 +104,9 @@ export function useProjectActiveCount(client: BotClient, projectId?: string) {
   return useBoardRead(client, read, "无法读取项目任务数。").value
 }
 
-export function useBoardWork(client: BotClient, workId: string | null) {
-  const read = useMemo(() => client.board && workId ? () => client.board!.get(workId) : null, [client, workId])
+export function useBoardWork(client: BotClient, workId: string | null, projectId?: string) {
+  const read = useMemo(() => client.board && workId
+    ? () => readBoardWork(client.board!, workId, projectId) : null, [client, workId, projectId])
   return useBoardRead(client, read, "无法读取任务详情。")
 }
 
@@ -184,7 +186,7 @@ export function useTaskBoard(client: BotClient, scope: BotBoardQuery["scope"], p
   const { value, error, refresh } = useBoardRead(client, read, "无法读取任务看板。", boardIdentity)
   const page = value?.page
   const filtersPending = value !== undefined && value.query !== query
-  const detail = useBoardWork(client, workId)
+  const detail = useBoardWork(client, workId, scope === "project" ? projectId : undefined)
   const loadingMore = loading?.query === query ? loading.status : null
   const loadMore = (status: BotWorkBoardStatus) => {
     const cursor = page?.[status].nextCursor

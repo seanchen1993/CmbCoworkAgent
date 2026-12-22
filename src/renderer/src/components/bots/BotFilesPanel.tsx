@@ -24,23 +24,29 @@ import type { BotClient, BotDefinition, BotFilePage } from "../../../../shared/b
 
 const relativeId = (path: string) => path.replace(/^\/+/, "")
 const message = (error: unknown) => (error instanceof Error ? error.message : "文件操作失败")
-export function BotFilesPanel({
-  bot,
-  peers,
-  client,
-  group,
-  conversationThreadId,
-  refreshKey = ""
-}: {
+type BotFilesPanelProps = {
   bot?: BotDefinition
-  peers: BotDefinition[]
+  peers?: BotDefinition[]
   client: BotClient
   group?: { id: string; name: string }
   conversationThreadId?: string
+  projectMainThreadId?: string
   refreshKey?: string
-}) {
+}
+
+export function BotFilesPanel(props: BotFilesPanelProps) {
+  // Never reuse a page, scan cursor or open menu across two workspaces of the same Bot.
+  const scope = props.projectMainThreadId ?? props.group?.id ?? props.conversationThreadId ?? props.bot?.id
+  return <WorkspaceFiles key={scope} {...props} />
+}
+
+function WorkspaceFiles({
+  bot, peers = [], client, group, conversationThreadId, projectMainThreadId, refreshKey = ""
+}: BotFilesPanelProps) {
+  const botId = bot?.id
+  const groupId = group?.id
   const threadId =
-    conversationThreadId ?? (group ? `group-files-${group.id}` : (bot?.threadId ?? ""))
+    projectMainThreadId ?? conversationThreadId ?? (group ? `group-files-${group.id}` : (bot?.threadId ?? ""))
   const [page, setPage] = useState<BotFilePage | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -60,12 +66,15 @@ export function BotFilesPanel({
     setError(null)
     void (async () => {
       let next: BotFilePage
-      if (group) {
-        next = await client.listGroupFiles(group.id, cursor)
+      if (projectMainThreadId !== undefined) {
+        if (!botId || groupId) throw new Error("项目资料归属无效")
+        next = await client.listFiles(botId, cursor, undefined, undefined, projectMainThreadId)
+      } else if (groupId) {
+        next = await client.listGroupFiles(groupId, cursor)
       } else {
-        if (!bot) throw new Error("Bot 不存在")
-        await client.open(bot.id)
-        next = await client.listFiles(bot.id, cursor)
+        if (!botId) throw new Error("Bot 不存在")
+        await client.open(botId)
+        next = await client.listFiles(botId, cursor)
       }
       if (disposed) {
         if (next.cursor) await client.cancelFileList(next.cursor)
@@ -75,7 +84,9 @@ export function BotFilesPanel({
       setPage(next)
     })()
       .catch((cause) => {
-        if (!disposed) setError(message(cause))
+        if (disposed) return
+        if (projectMainThreadId !== undefined) setPage(null)
+        setError(message(cause))
       })
       .finally(() => {
         if (!disposed) setLoading(false)
@@ -83,7 +94,7 @@ export function BotFilesPanel({
     return () => {
       disposed = true
     }
-  }, [bot?.id, group?.id, client, cursor, revision])
+  }, [botId, groupId, client, cursor, revision, projectMainThreadId])
   useEffect(
     () => () => {
       if (scan.current) void client.cancelFileList(scan.current).catch(() => {})
@@ -130,11 +141,12 @@ export function BotFilesPanel({
           <button
             className="bot-icon-button"
             aria-label="添加资料"
+            title={projectMainThreadId ? "复制文件到当前项目目录" : "添加资料"}
             disabled={mutating || !bot || bot.archived || bot.deleting}
             onClick={() =>
               void mutate(async () => {
                 if (!bot) return
-                await client.importFiles(bot.id, group?.id)
+                await client.importFiles(bot.id, group?.id, undefined, undefined, projectMainThreadId)
                 await refresh()
               })
             }
@@ -205,14 +217,14 @@ export function BotFilesPanel({
                         void mutate(() =>
                           group
                             ? client.exportGroupFile(group.id, relativeId(file.path))
-                            : client.exportFile(bot!.id, relativeId(file.path))
+                            : client.exportFile(bot!.id, relativeId(file.path), undefined, undefined, undefined, projectMainThreadId)
                         )
                       }
                     >
                       <Download size={14} />
                       保存到本机
                     </button>
-                    <button
+                    {projectMainThreadId === undefined && peers.length > 0 && <button
                       className="flex items-center gap-2 rounded-md p-2 text-sm hover:bg-accent w-full"
                       disabled={!bot}
                       onClick={() => {
@@ -222,7 +234,7 @@ export function BotFilesPanel({
                     >
                       <Share2 size={14} />
                       分享给 Bot
-                    </button>
+                    </button>}
                   </PopoverContent>
                 </Popover>
               </div>

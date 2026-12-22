@@ -61,6 +61,7 @@ import { acceptPanelRequest } from "@/lib/document-preview-panel"
 import { reservePreviewIntent, type OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
 import { botGroupBrowserScope, usesBotAttachmentLayout } from "../../../../shared/bots/contracts"
 import { botImBrowserScope } from "../../../../shared/bots/im-channel"
+import { botProjectBrowserScope } from "../../../../shared/bots/work"
 import { visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import { botProfileEvent } from "@/lib/bot-profile-event"
 import { botScheduleReceipt } from "@/lib/bot-schedule-view"
@@ -98,6 +99,7 @@ export function BotConversationTools({
   onOpenWork,
   onPreviewWork,
   scheduleAudience = imConversationId ? `im:${imConversationId}` : "desktop",
+  projectOwnerThreadId = projectMainThreadId,
   schedulesReadOnly = false,
   allowReplies = true,
   onOpenBot,
@@ -123,6 +125,8 @@ export function BotConversationTools({
   onOpenWork?(workId: string): void
   onPreviewWork?(workId: string, trigger: HTMLButtonElement, title: string): void
   scheduleAudience?: string
+  /** Project main thread for either the project chat or one of its independent tasks. */
+  projectOwnerThreadId?: string
   schedulesReadOnly?: boolean
   allowReplies?: boolean
   onOpenBot?(botId: string): void
@@ -260,7 +264,7 @@ export function BotConversationTools({
     const link = (
       <button type="button" className="bot-exchange-link"
         onClick={event => onOpenWork ? onOpenWork(id) : onPreviewWork?.(id, event.currentTarget, title)}
-        disabled={!onPreviewWork && !onOpenWork}
+        disabled={(!onPreviewWork && !onOpenWork) || (!!projectMainThreadId && !card)}
         aria-label={result ? label + "：" + title : undefined}>
         <span>{label} · {title}</span>
         <ChevronRight size={14} />
@@ -275,7 +279,7 @@ export function BotConversationTools({
         if (error) toast.error(error)
       }} />
     </span>
-  }, [workCards, onOpenWork, onPreviewWork, projectThread, allowReplies, bot?.archived, bot?.deleting, context, client.hostId])
+  }, [workCards, onOpenWork, onPreviewWork, projectMainThreadId, projectThread, allowReplies, bot?.archived, bot?.deleting, context, client.hostId])
   const mentionProjectionWarnings = useRef(new Set<string>())
   useEffect(() => {
     mentionProjectionWarnings.current.clear()
@@ -499,7 +503,7 @@ export function BotConversationTools({
         const workId = parseBotWorkHref(href)
         if (workId) {
           if (imConversationId || client.hostId !== "local" || !onOpenWork || !client.works) throw unavailable()
-          const work = await client.works.get(botId, workId)
+          const work = await client.works.get(botId, workId, ...(projectMainThreadId ? [projectMainThreadId] : []))
           if (!isCurrent()) return
           const inChat = projectMainThreadId
             ? work.parentThreadId === projectMainThreadId && work.spaceId && work.audienceKey === `space:${work.spaceId}`
@@ -535,7 +539,7 @@ export function BotConversationTools({
         }
 
         if (client.hostId === "local" && client.conversations && !imConversationId) {
-          const work = await client.works.get(botId, source.workId)
+          const work = await client.works.get(botId, source.workId, ...(projectMainThreadId ? [projectMainThreadId] : []))
           if (!isCurrent()) return
           if (work.botId !== botId || work.id !== source.workId || work.threadId !== target.threadId)
             throw unavailable()
@@ -588,7 +592,8 @@ export function BotConversationTools({
           <BotBrowserHelpCard
             client={client}
             scopeId={
-              imConversationId
+              projectMainThreadId ? botProjectBrowserScope(projectMainThreadId, botId)
+                : imConversationId
                 ? botImBrowserScope(imConversationId, botId)
                 : groupId
                   ? botGroupBrowserScope(groupId, botId)
@@ -693,7 +698,8 @@ export function BotConversationTools({
             groupId={groupId}
             imConversationId={imConversationId}
             threadId={threadId}
-            assistantMessageId={desktopWorkId ? assistantMessageId : undefined}
+            projectMainThreadId={projectOwnerThreadId}
+            assistantMessageId={desktopWorkId || (projectOwnerThreadId && publicationWorkId) ? assistantMessageId : undefined}
           />
         )
       }
@@ -730,6 +736,9 @@ export function BotConversationTools({
       client,
       groupId,
       imConversationId,
+      projectMainThreadId,
+      projectOwnerThreadId,
+      publicationWorkId,
       botId,
       threadId,
       desktopWorkId,
@@ -823,10 +832,11 @@ export function BotConversationTools({
           botId={botId}
           groupId={groupId}
           imConversationId={imConversationId}
+          projectMainThreadId={projectMainThreadId}
         />
       )
     },
-    [client, botId, groupId, imConversationId, deliveredReferences]
+    [client, botId, groupId, imConversationId, projectMainThreadId, deliveredReferences]
   )
   return (
     <ChatHistorySourceContext.Provider value={groupId ? null : openHistorySource}>
@@ -893,7 +903,7 @@ export function BotConversationTools({
         />
       )}
       {routineEditor && routinesById.has(routineEditor.schedule.id) && (
-        <BotScheduleEditor target={routineEditor} client={client} botId={botId} projectMainThreadId={projectMainThreadId}
+        <BotScheduleEditor target={routineEditor} client={client} botId={botId} projectMainThreadId={projectOwnerThreadId}
           readOnly={schedulesReadOnly} onClose={() => setRoutineEditor(null)} />
       )}
       {exchangeId && (

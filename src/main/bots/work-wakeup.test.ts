@@ -312,17 +312,23 @@ describe("T02 Bot 预约与代次校验", () => {
     expect(f.store.listBoardWorkWakeups(work.id)).toContainEqual(replaced)
   })
 
-  it("不把项目空间、已解除关联或归属不符的计划显示在 Bots 例行任务中", () => {
+  it("私聊与项目分别返回原会话计划，排除已解除关联或归属不符的计划", () => {
     const f = fixture()
     const project = f.work("in_progress", "project-a")
     const projectPlan = f.save(project.id)
     const work = f.work()
     const plan = f.save(work.id)
-    expect(f.host.snapshot().schedules.map(item => item.id)).toEqual([plan.id])
+    const visible = (audience: string) => f.host.snapshot().schedules
+      .filter(item => (item.audienceKey ?? "desktop") === audience).map(item => item.id)
+    expect(visible("desktop")).toEqual([plan.id])
+    expect(visible(project.audienceKey)).toEqual([projectPlan.id])
     expect(f.host.listBoardWorkWakeups(project.id)).toEqual([projectPlan])
     f.db.run("UPDATE bot_work_items SET audience_key='im:other' WHERE id=?", [work.id])
-    expect(f.host.snapshot().schedules).toEqual([])
+    expect(visible("desktop")).toEqual([])
     f.db.run("UPDATE bot_work_items SET audience_key='desktop', detached=1 WHERE id=?", [work.id])
+    expect(visible("desktop")).toEqual([])
+    expect(visible(project.audienceKey)).toEqual([projectPlan.id])
+    f.db.run("UPDATE bot_work_items SET space_id='other' WHERE id=?", [project.id])
     expect(f.host.snapshot().schedules).toEqual([])
   })
 

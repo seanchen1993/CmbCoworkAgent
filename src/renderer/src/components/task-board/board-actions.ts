@@ -190,6 +190,16 @@ export function resolveFeatureOpenThreadId(
   return snapshot.attentions?.find(attention => Boolean(attention.threadId))?.threadId
 }
 
+/** A saved selection or old chat link can outlive the board it was opened from. */
+export async function readBoardWork(
+  board: Pick<BotBoardClient, "get">, workId: string, projectId?: string, botId?: string
+): Promise<BotBoardWorkItem> {
+  const work = await board.get(workId)
+  if (work.id !== workId || (projectId !== undefined && work.projectId !== projectId) ||
+      (botId !== undefined && work.botId !== botId)) throw new Error("当前项目中找不到该任务。")
+  return work
+}
+
 export async function readBoardQuestion(
   client: Pick<BotClient, "board" | "works">, workId: string, botId: string, requestId?: string
 ): Promise<BotWorkQuestion | null> {

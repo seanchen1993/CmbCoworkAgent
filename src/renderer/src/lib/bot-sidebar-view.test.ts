@@ -35,6 +35,9 @@ it("orders projects by the pin grid and resolves same-name projects by Bot id", 
   expect(owners("", true)).toEqual(["小隐藏"])
   expect(owners("审批")).toEqual(["小Z", "小A", "小其他", "小隐藏"])
   expect(owners("其他项目")).toEqual([])
+  const shared = [...projects, { ...projects[0], projectId: "another", threadId: "another-thread" }]
+  expect(projectSidebarRows(shared, bots, ["bot:Z", "bot:A"], ["隐藏"], false, "", ["another"])
+    .map(row => row.project.projectId)).toEqual(["another", "2", "0", "1"])
 })
 
 it("prioritizes pending questions over drafts and drafts over history, with bounded Unicode previews", () => {

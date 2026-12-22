@@ -111,6 +111,8 @@ export function ProjectBotBindingSection(props: BindingProps) {
           portalContainer={portalContainer} triggerClassName={cn(harnessCard && "h-9", triggerClassName)}
           disabled={disabled || saving || locked || !bots || !client.projectConfig ||
             (props.mode === "edit" && config.value === undefined)} />
+        {props.mode === "edit" && value && !locked &&
+          <p className="text-xs text-muted-foreground">更换或解除绑定会保留原 Bot 的项目记忆，重新绑定原 Bot 后可继续管理。</p>}
         {harnessCard && locked && <p className="text-xs text-muted-foreground">该项目已有任务历史，一期暂不支持更换负责 Bot</p>}
         {(botsError || config.error || imError) && <p role="alert" className="text-xs text-destructive">{botsError || config.error || imError}</p>}
       </div>

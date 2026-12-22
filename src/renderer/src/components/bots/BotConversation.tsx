@@ -253,7 +253,7 @@ export function BotConversation({
     let canRetarget = !draft.handoffRequestedAt && !draft.botHandoffTarget
     try {
       if (target.kind === "work") {
-        const destination = await client.works.get(bot.id, target.workId)
+        const destination = await client.works.get(bot.id, target.workId, ...(projectMainThreadId ? [projectMainThreadId] : []))
         if (destination.botId !== bot.id || destination.id !== target.workId || destination.source ||
             (projectId ? destination.parentThreadId !== threadId || destination.projectId !== projectId ||
               destination.audienceKey !== `space:${projectSpaceId}` : destination.audienceKey !== "desktop"))
@@ -760,6 +760,7 @@ export function BotConversation({
           onOpenWork={onOpenWorkConversation ?? onOpenWork}
           onPreviewWork={onPreviewWork}
           scheduleAudience={projectConversation ? `space:${projectConversation.spaceId}` : work?.audienceKey}
+          projectOwnerThreadId={work?.spaceId && work.audienceKey === `space:${work.spaceId}` ? work.parentThreadId : projectMainThreadId}
           schedulesReadOnly={schedulesReadOnly}
           allowReplies={!directGroup || !!imComposer}
           imComposer={imComposer}
@@ -806,7 +807,9 @@ export function BotConversation({
           />
         </BotConversationTools>
       </BotMessageReactionsProvider>
-      <BotMessageFilePreview botId={bot.id} threadId={threadId} name={bot.name} client={client} />
+      <BotMessageFilePreview projectMainThreadId={work?.spaceId ? work.parentThreadId : projectMainThreadId}
+        projectWorkId={work?.spaceId ? work.id : undefined}
+        botId={bot.id} threadId={threadId} name={bot.name} client={client} />
     </>
   )
 }

@@ -10,7 +10,7 @@ import { TaskCard } from "./TaskCard"
 import { TaskCreateDialog } from "./TaskCreateDialog"
 import { ProjectBotBindingSection } from "./ProjectBotBindingSection"
 import { TaskDetailDrawer } from "./TaskDetailDrawer"
-import { answerBoardQuestion, boardCreationState, completeAgedBoardWorks, openBoardExecution, readBoardQuestion, sendBoardProgress, splitBoardColumn, taskDraftFields } from "./board-actions"
+import { readBoardWork, answerBoardQuestion, boardCreationState, completeAgedBoardWorks, openBoardExecution, readBoardQuestion, sendBoardProgress, splitBoardColumn, taskDraftFields } from "./board-actions"
 import { makeBoardQuery, nextBoardQuery } from "./use-task-board"
 
 vi.mock("@radix-ui/react-dialog", async importOriginal => ({
@@ -69,6 +69,16 @@ const multiQuestion: BotWorkQuestion = {
 }
 
 describe("任务看板交互", () => {
+  it("历史链接和缓存选中项必须匹配当前项目与负责 Bot", async () => {
+    const row = { id: "work", projectId: "A", botId: "owner" } as import("../../../../shared/bots/work").BotBoardWorkItem
+    const board = { get: async () => row }
+    await expect(readBoardWork(board, "work", "A", "owner")).resolves.toBe(row)
+    await expect(readBoardWork(board, "work")).resolves.toBe(row)
+    await expect(readBoardWork(board, "work", "B")).rejects.toThrow("当前项目")
+    await expect(readBoardWork(board, "work", "A", "other")).rejects.toThrow("当前项目")
+    await expect(readBoardWork(board, "other", "A", "owner")).rejects.toThrow("当前项目")
+  })
+
   it("T05 在抽屉定时与同步页签显示人类计划、Bot 预约和立即执行一次，并在详情顶部显示下次提醒时间", () => {
     const plan: BotSchedule = {
       id: "human-plan", botId: "bot-a", workId: "work-1", frequency: "weekdays", runAtTime: "09:00",

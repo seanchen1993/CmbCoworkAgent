@@ -155,8 +155,8 @@ export const localBotsApi: BotClient = {
   },
   works: {
     eligibleForGroupImport: (botId, ids) => ipcRenderer.invoke("bots:work:eligible-for-group-import", LOCAL_BOT_HOST_ID, botId, ids),
-    activityPage: (botId, groupId, cursor) =>
-      ipcRenderer.invoke("bots:work:activity-page", LOCAL_BOT_HOST_ID, botId, groupId, cursor),
+    activityPage: (botId, groupId, cursor, projectMainThreadId) =>
+      ipcRenderer.invoke("bots:work:activity-page", LOCAL_BOT_HOST_ID, botId, groupId, cursor, ...(projectMainThreadId ? [projectMainThreadId] : [])),
     recentForGroupImport: (botId) => ipcRenderer.invoke("bots:work:recent-for-group-import", LOCAL_BOT_HOST_ID, botId),
     pendingQuestions: (botId, groupId, workId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId, workId),
     answerQuestion: (botId, taskId, response, groupId) =>
@@ -168,11 +168,12 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:work:source", LOCAL_BOT_HOST_ID, botId, source, projectMainThreadId),
     markAllRead: (botId, version) =>
       ipcRenderer.invoke("bots:work:mark-all-read", LOCAL_BOT_HOST_ID, botId, version),
-    summaries: (botId, workIds, allowMissing) =>
-      ipcRenderer.invoke("bots:work:summaries", LOCAL_BOT_HOST_ID, botId, workIds, allowMissing),
+    summaries: (botId, workIds, allowMissing, projectMainThreadId) =>
+      ipcRenderer.invoke("bots:work:summaries", LOCAL_BOT_HOST_ID, botId, workIds, allowMissing, ...(projectMainThreadId ? [projectMainThreadId] : [])),
     list: (botId, cursor, query, projectMainThreadId) =>
       ipcRenderer.invoke("bots:work:list", LOCAL_BOT_HOST_ID, botId, cursor, query, ...(projectMainThreadId ? [projectMainThreadId] : [])),
-    get: (botId, workId) => ipcRenderer.invoke("bots:work:get", LOCAL_BOT_HOST_ID, botId, workId),
+    get: (botId, workId, projectMainThreadId) =>
+      ipcRenderer.invoke("bots:work:get", LOCAL_BOT_HOST_ID, botId, workId, ...(projectMainThreadId ? [projectMainThreadId] : [])),
     validateSkillWorkspace: (botId, target) =>
       ipcRenderer.invoke("bots:work:validate-skill-workspace", LOCAL_BOT_HOST_ID, botId, target),
     create: (input) => ipcRenderer.invoke("bots:work:create", LOCAL_BOT_HOST_ID, input),
@@ -185,13 +186,13 @@ export const localBotsApi: BotClient = {
     cancelFilePreview: (request) => ipcRenderer.invoke("workspace:filePreviewCancel", request),
     releaseFilePreview: (request) => ipcRenderer.invoke("workspace:filePreviewRelease", request)
   },
-  listFiles: (botId, cursor, groupId, workId) =>
-    ipcRenderer.invoke("bots:files:list", LOCAL_BOT_HOST_ID, botId, cursor, groupId, workId),
+  listFiles: (botId, cursor, groupId, workId, projectMainThreadId) =>
+    ipcRenderer.invoke("bots:files:list", LOCAL_BOT_HOST_ID, botId, cursor, groupId, workId, projectMainThreadId),
   listGroupFiles: (groupId, cursor) =>
     ipcRenderer.invoke("bots:files:list-group", LOCAL_BOT_HOST_ID, groupId, cursor),
   cancelFileList: (cursor) => ipcRenderer.invoke("bots:files:cancel", LOCAL_BOT_HOST_ID, cursor),
-  importFiles: (botId, groupId, maxFiles, workId) =>
-    ipcRenderer.invoke("bots:files:import", LOCAL_BOT_HOST_ID, botId, groupId, maxFiles, workId),
+  importFiles: (botId, groupId, maxFiles, workId, projectMainThreadId) =>
+    ipcRenderer.invoke("bots:files:import", LOCAL_BOT_HOST_ID, botId, groupId, maxFiles, workId, projectMainThreadId),
   attachFiles: (botId, maxFiles, maxChars, groupId, workId, projectMainThreadId) =>
     ipcRenderer.invoke(
       "bots:files:attach",
@@ -224,8 +225,8 @@ export const localBotsApi: BotClient = {
     ipcRenderer.invoke("bots:files:attach-workspace", LOCAL_BOT_HOST_ID, botId, threadId, fileId, maxChars, workId, true, existingBytes),
   attachWorkspaceFile: (botId, threadId, fileId, maxChars, workId) =>
     ipcRenderer.invoke("bots:files:attach-workspace", LOCAL_BOT_HOST_ID, botId, threadId, fileId, maxChars, workId),
-  exportFile: (botId, fileId, groupId, workId, suggestedName) =>
-    ipcRenderer.invoke("bots:files:export", LOCAL_BOT_HOST_ID, botId, fileId, groupId, workId, suggestedName),
+  exportFile: (botId, fileId, groupId, workId, suggestedName, projectMainThreadId) =>
+    ipcRenderer.invoke("bots:files:export", LOCAL_BOT_HOST_ID, botId, fileId, groupId, workId, suggestedName, projectMainThreadId),
   authorizeDeliveredFile: (source) =>
     ipcRenderer.invoke("bots:files:authorize-delivery", LOCAL_BOT_HOST_ID, source),
   exportDeliveredFile: (source) =>
@@ -281,11 +282,14 @@ export const localBotsApi: BotClient = {
   retryGroupAttachment: (groupId, messageId, botId, attempt) =>
     ipcRenderer.invoke("bots:attachments:retry", LOCAL_BOT_HOST_ID, groupId, messageId, botId, attempt),
   open: (id, workId) => ipcRenderer.invoke("bots:open", LOCAL_BOT_HOST_ID, id, workId),
-  listMemory: (id, groupId) =>
-    ipcRenderer.invoke("bots:memory:list", LOCAL_BOT_HOST_ID, id, groupId),
-  writeMemory: (id, input) => ipcRenderer.invoke("bots:memory:write", LOCAL_BOT_HOST_ID, id, input),
-  removeMemory: (botId, id, version) =>
-    ipcRenderer.invoke("bots:memory:remove", LOCAL_BOT_HOST_ID, botId, id, version),
+  listMemory: (id, groupId, projectMainThreadId) =>
+    ipcRenderer.invoke("bots:memory:list", LOCAL_BOT_HOST_ID, id, groupId,
+      ...(projectMainThreadId !== undefined ? [projectMainThreadId] : [])),
+  writeMemory: (id, input, projectMainThreadId) => ipcRenderer.invoke("bots:memory:write", LOCAL_BOT_HOST_ID, id, input,
+      ...(projectMainThreadId !== undefined ? [projectMainThreadId] : [])),
+  removeMemory: (botId, id, version, projectMainThreadId) =>
+    ipcRenderer.invoke("bots:memory:remove", LOCAL_BOT_HOST_ID, botId, id, version,
+      ...(projectMainThreadId !== undefined ? [projectMainThreadId] : [])),
   shareMemory: (botId, id, version, targetBotId) =>
     ipcRenderer.invoke("bots:memory:share", LOCAL_BOT_HOST_ID, botId, id, version, targetBotId),
   saveSchedule: (botId, input, existing, desktopWork) =>
@@ -293,8 +297,9 @@ export const localBotsApi: BotClient = {
       "bots:schedule:save", LOCAL_BOT_HOST_ID, botId, input, existing,
       ...(desktopWork ? [desktopWork] : [])
     ),
-  removeSchedule: (id, version) =>
-    ipcRenderer.invoke("bots:schedule:remove", LOCAL_BOT_HOST_ID, id, version),
+  removeSchedule: (id, version, projectMainThreadId) =>
+    ipcRenderer.invoke("bots:schedule:remove", LOCAL_BOT_HOST_ID, id, version,
+      ...(projectMainThreadId !== undefined ? [projectMainThreadId] : [])),
   snapshot: () => ipcRenderer.invoke("bots:snapshot", LOCAL_BOT_HOST_ID),
   workspaceCatalog: () => ipcRenderer.invoke("bots:workspace-catalog", LOCAL_BOT_HOST_ID),
   hasUnread: () => ipcRenderer.invoke("bots:has-unread", LOCAL_BOT_HOST_ID),

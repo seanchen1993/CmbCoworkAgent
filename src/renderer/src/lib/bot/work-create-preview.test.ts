@@ -108,14 +108,16 @@ function workspaceFixture() {
     captureWorkNavigation, closePreview, openOriginalChat, openApproval, setDetailTab, setDetailOpen, view }
 }
 
-function creationFixture() {
+function creationFixture(projectMainThreadId?: string) {
   const navigation = workspaceFixture()
   const { trigger, openWorkPreview, captureWorkNavigation } = navigation
-  const receipt = { work: { id: "created", title: "新任务" } }
+  const receipt = { work: { id: "created", title: "新任务", botId: "bot", spaceId: projectMainThreadId ? "a" : null,
+    parentThreadId: projectMainThreadId ?? "main" } }
   const result = deferred<typeof receipt>()
   const scope = {
     client: { works: { create: vi.fn(() => result.pending) } }, botId: "bot", saving: false,
-    botWorkTitle, goal: "Review", directoryPath: "", command: () => "operation",
+    botWorkTitle, goal: "Review", directoryPath: projectMainThreadId ? "/old/path" : "", command: () => "operation",
+    projectMainThreadId,
     operation: { current: {} }, controller: { current: { current: { botId: "bot" } }, refresh: vi.fn() },
     setSaving: vi.fn(), setError: vi.fn(), setEditing: vi.fn(),
     setGoal: vi.fn(), setDirectoryPath: vi.fn(), createButton: { current: trigger as object | null },
@@ -182,6 +184,7 @@ async function skillFixture(target: NonNullable<QueuedMessage["botSkillTarget"]>
   })
   const dispatchSkill = handler("BotConversation.tsx", "BotConversation", "dispatchSkill", {
     useCallback: (fn: unknown) => fn, mounted: { current: true }, bot: { id: destination.botId, threadId: "main" },
+    threadId: "main", projectId: undefined, projectMainThreadId: undefined, projectSpaceId: undefined,
     client: { works: { create, get: async () => destination }, send }, queue, sender: { sending: new Set() },
     setSendingRevision: vi.fn(), setError: vi.fn(), validateSkill: async () => true,
     BotDraftSender, botWorkClient, getQueuedBotWorkCreationInput, captureWorkNavigation, onOpenWork
@@ -205,6 +208,15 @@ describe("task creation and skill assignment keep the main Bot chat", () => {
     expect(botWorkTitle("分析 /tmp/synthetic.csv")).toBe("分析 文件")
     expect(botWorkTitle("验证 api_key=example")).toBe("新任务")
     expect(botWorkTitle("审".repeat(49) + "📋" + "查".repeat(50))).toBe("审".repeat(49) + "📋")
+  })
+
+  it("pins a sidebar assignment to its project without forwarding an old folder or group", async () => {
+    const { scope, finish } = creationFixture("project-a")
+    expect(scope.client.works.create).toHaveBeenCalledExactlyOnceWith({
+      botId: "bot", operationId: "operation", projectMainThreadId: "project-a", title: "Review", goal: "Review"
+    })
+    await finish()
+    expect(scope.setEditing).toHaveBeenCalledWith(false)
   })
 
   it.each([
@@ -343,7 +355,9 @@ describe("task creation and skill assignment keep the main Bot chat", () => {
     expect(n.selectWork).not.toHaveBeenCalled()
     const source = readFileSync(new URL("../../components/bots/BotsWorkspace.tsx", import.meta.url), "utf8")
     expect(source).toMatch(/onOpenWork=\{openWork\}\s+captureWorkNavigation=\{captureWorkNavigation\}/)
-    expect(source).toMatch(/onSelect=\{selectWork\}/)
+    expect(source).toMatch(/selectWork=\{selectWork\}/)
+    const details = readFileSync(new URL("../../components/bots/BotConversationDetails.tsx", import.meta.url), "utf8")
+    expect(details).toMatch(/onSelect=\{selectWork\}/)
     expect(source).toMatch(/onOpenWorkConversation=\{selectWork\}/)
   })
 

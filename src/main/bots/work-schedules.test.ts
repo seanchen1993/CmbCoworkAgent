@@ -81,6 +81,27 @@ const interval: BotScheduleInput = {
 }
 const DAY = 24 * 60 * 60 * 1000
 
+it("fires a project panel routine in the same project work after restart without a main-thread or group send", async () => {
+  const workspace = { kind: "project" as const, path: "/workspace/alpha", projectId: "alpha", projectName: "Alpha" }
+  const f = fixture({
+    workspaces: { resolve: async () => workspace, projects: async () => ({ items: [], nextCursor: null }) }
+  })
+  const botId = f.bot.id
+  f.store.setProjectConfig("alpha", botId)
+  const project = f.store.ensureProjectMainThread("alpha", () => {})
+  const schedule = await f.host.saveProjectSchedule(botId, interval,
+    { operationId: "routine-from-panel", projectMainThreadId: project.mainThreadId! })
+  await f.host.stop()
+  const { store } = f.reopen()
+  const work = store.getWork(botId, schedule.workId!)
+  expect(work).toMatchObject({ workspace, parentThreadId: project.mainThreadId, spaceId: project.spaceId })
+  expect(work.syncToGroup).toBeFalsy()
+  const [current] = store.schedules()
+  store.fireSchedule(current, "2030-01-01T00:20:00Z")
+  expect(f.triggers()).toMatchObject([{ workId: work.id, threadId: work.threadId, spaceId: project.spaceId }])
+  expect(f.triggers()[0].mockSource).toBeUndefined()
+})
+
 it.each([false, true])("pins a new project routine to its own workspace without an explicit directory (skill=%s)", async skill => {
   const workspace = { kind: "project" as const, path: "/workspace/alpha", projectId: "alpha", projectName: "Alpha" }
   const f = fixture({

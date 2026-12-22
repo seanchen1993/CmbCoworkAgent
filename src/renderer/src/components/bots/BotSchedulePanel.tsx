@@ -12,6 +12,7 @@ export function BotSchedulePanel({
   botId,
   schedules,
   groupId,
+  projectMainThreadId,
   client,
   work,
   allowCreate = true,
@@ -20,6 +21,7 @@ export function BotSchedulePanel({
 }: {
   botId: string
   groupId?: string
+  projectMainThreadId?: string
   schedules: BotSchedule[]
   client: BotClient
   work?: { id: string; title: string }
@@ -148,6 +150,7 @@ export function BotSchedulePanel({
                     ? client.board!.saveWakeup(editedWakeup(schedule, input))
                     : client.saveSchedule(schedule.botId, input, {
                         id: schedule.id, version: schedule.version,
+                        ...(projectMainThreadId ? { projectMainThreadId } : {}),
                         ...(action === "withdraw" ? { withdrawTaskId: schedule.pendingOccurrenceId } : {})
                       }))
                 }}
@@ -174,6 +177,7 @@ export function BotSchedulePanel({
           botId={editing.schedule === "new" ? botId : editing.schedule.botId}
           target={editing}
           groupId={groupId}
+          projectMainThreadId={projectMainThreadId}
           work={work}
           readOnly={viewOnly(editing.schedule)}
           onClose={() => setEditing(null)}

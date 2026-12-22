@@ -6,11 +6,12 @@ export { canReferenceWork } from "@/lib/bot-work-receipt"
 
 export type ReferenceWork = (work: BotWorkSummary, sourceMessageId?: string) => void
 
-export function ReferenceWorkButton({ work, onReference }: {
+export function ReferenceWorkButton({ work, onReference, projectMainThreadId }: {
   work: BotWorkSummary
   onReference?: ReferenceWork
+  projectMainThreadId?: string
 }) {
-  if (!onReference || !canReferenceWork(work)) return null
+  if (!onReference || !canReferenceWork(work, projectMainThreadId)) return null
   return <WorkReferenceAction title={work.title} onReference={() => onReference(work)} />
 }
 

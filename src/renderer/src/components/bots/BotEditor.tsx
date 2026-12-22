@@ -33,6 +33,7 @@ export function BotEditor({
   onClose,
   onSaved,
   returnFocusTo,
+  sharedProfile = false,
   nameOnly = false,
   createLabel = "创建",
   initialName = ""
@@ -43,6 +44,7 @@ export function BotEditor({
   onClose(): void
   onSaved(bot: BotDefinition): void
   returnFocusTo?: HTMLElement | null
+  sharedProfile?: boolean
   nameOnly?: boolean
   createLabel?: string
   initialName?: string
@@ -131,7 +133,7 @@ export function BotEditor({
           <DialogHeader className={creating ? "bot-create-heading" : undefined}>
             <DialogTitle>{nameOnly ? "重命名 Bot" : bot ? "编辑 Bot" : "创建新 Bot"}</DialogTitle>
             <DialogDescription className={creating ? "sr-only" : undefined}>
-              {nameOnly ? "修改名称不会改变对话和工作资料。" : "为 Bot 起个名字，告诉它负责什么。"}
+              {sharedProfile ? "修改将应用到此 Bot 的所有会话和关联项目。" : nameOnly ? "修改名称不会改变对话和工作资料。" : "为 Bot 起个名字，告诉它负责什么。"}
             </DialogDescription>
           </DialogHeader>
           <form

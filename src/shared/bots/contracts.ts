@@ -507,11 +507,13 @@ export interface BotScheduleInput {
   enabled: boolean
 }
 export interface BotDesktopWorkScheduleBinding {
+  projectMainThreadId?: string
   imConversationId?: string
   workId?: string
   operationId: string
 }
 export interface BotScheduleEditInput {
+  projectMainThreadId?: string
   id: string
   version: number
   /** Explicitly change the saved deadline of a fixed reminder or observation. */
@@ -752,7 +754,7 @@ export interface BotClient {
   readonly board?: import("./work").BotBoardClient
   readonly conversations?: import("./conversation").BotConversationClient
   /** Optional group scope resolves to its shared workspace after validating current membership. */
-  listFiles(botId: string, cursor?: string, groupId?: string, workId?: string): Promise<BotFilePage>
+  listFiles(botId: string, cursor?: string, groupId?: string, workId?: string, projectMainThreadId?: string): Promise<BotFilePage>
   /** User access to a retained group's library does not require an active member. */
   listGroupFiles(groupId: string, cursor?: string): Promise<BotFilePage>
   cancelFileList(cursor: string): Promise<void>
@@ -760,7 +762,8 @@ export interface BotClient {
     botId: string,
     groupId?: string,
     maxFiles?: number,
-    workId?: string
+    workId?: string,
+    projectMainThreadId?: string
   ): Promise<string[]>
   attachFiles(
     botId: string,
@@ -794,7 +797,7 @@ export interface BotClient {
     botId: string, threadId: string, fileId: string, maxChars: number, workId?: string
   ): Promise<import("../file-attachment").FileAttachment>
   /** Accepts a relative file ID or a preview's host path, always confined to this workspace. */
-  exportFile(botId: string, fileId: string, groupId?: string, workId?: string, suggestedName?: string): Promise<boolean>
+  exportFile(botId: string, fileId: string, groupId?: string, workId?: string, suggestedName?: string, projectMainThreadId?: string): Promise<boolean>
   authorizeDeliveredFile?(source: BotDeliveredFileSource): Promise<{
     filePath: string
     grant: string
@@ -813,7 +816,7 @@ export interface BotClient {
     groupId?: string,
     workId?: string
   ): Promise<string>
-  /** Browser methods accept a Bot ID or a host-validated botGroupBrowserScope. */
+  /** Browser methods accept a Bot ID or a host-validated group, project, IM or work scope. */
   browserPreview(botId: string, pageId?: string, mode?: BotBrowserPreviewMode): Promise<BotBrowserState>
   takeOverBrowser(botId: string, pageId?: string): Promise<void>
   giveBackBrowser(botId: string, expectedGeneration?: number, outcome?: "skipped"): Promise<void>
@@ -862,9 +865,9 @@ export interface BotClient {
   markUnread(kind: "bot" | "group", id: string): Promise<void>
   markRead(kind: BotReadKind, id: string, throughVersion: number): Promise<void>
   open(botId: string, workId?: string): Promise<{ threadId: string; threadSummary?: Thread }>
-  listMemory(botId: string, groupId?: string): Promise<BotMemory[]>
-  writeMemory(botId: string, input: WriteBotMemoryInput): Promise<BotMemory>
-  removeMemory(botId: string, id: string, expectedVersion: string): Promise<void>
+  listMemory(botId: string, groupId?: string, projectMainThreadId?: string): Promise<BotMemory[]>
+  writeMemory(botId: string, input: WriteBotMemoryInput, projectMainThreadId?: string): Promise<BotMemory>
+  removeMemory(botId: string, id: string, expectedVersion: string, projectMainThreadId?: string): Promise<void>
   shareMemory(
     botId: string,
     id: string,
@@ -877,7 +880,7 @@ export interface BotClient {
     existing?: BotScheduleEditInput,
     desktopWork?: BotDesktopWorkScheduleBinding
   ): Promise<BotSchedule>
-  removeSchedule(id: string, version: number): Promise<void>
+  removeSchedule(id: string, version: number, projectMainThreadId?: string): Promise<void>
   saveGroup(input: BotGroupInput, existing?: { id: string; version: number }): Promise<BotGroup>
   removeGroup(groupId: string, expectedVersion: number): Promise<void>
   groupMessages(groupId: string, cursor?: BotGroupHistoryCursor): Promise<BotGroupMessage[]>

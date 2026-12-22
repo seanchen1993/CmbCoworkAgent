@@ -67,7 +67,7 @@ export function BotWorkTimeline({
   // A sibling can locate the combined reply but does not own its sharing or file permissions.
   const result = work.resultPublicationId ?? (work.timelinePublication?.combinedCount ? undefined : work.timelinePublication?.messageId)
   useEffect(() => {
-    if (!result || !client.im?.shareDetails) return
+    if (work.spaceId || !result || !client.im?.shareDetails) return
     let active = true
     // Reuse the read-only list of confirmed delivery labels. No file bytes or outbound sends.
     void client.im
@@ -82,7 +82,7 @@ export function BotWorkTimeline({
     return () => {
       active = false
     }
-  }, [client, botId, id, audienceKey, result])
+  }, [client, botId, id, audienceKey, result, work.spaceId])
 
   function eventTitle(label: string, messageId?: string) {
     const locate = messageId && onSource ? () => onSource(messageId) : undefined

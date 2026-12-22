@@ -260,6 +260,7 @@ export function BotScheduleEditor({
         return client.board.saveWakeup(editedWakeup(target, input, input.message))
       }
       const existing: BotScheduleEditInput = { id: target.id, version: target.version }
+      if (projectMainThreadId) existing.projectMainThreadId = projectMainThreadId
       if (
         observation &&
         (observation.workId !== target.workMonitor?.workId ||
@@ -272,18 +273,19 @@ export function BotScheduleEditor({
       if (!Number.isFinite(expires.getTime())) throw new Error("请选择有效的失效时间")
       return client.saveSchedule(botId, input, { ...existing, expiresAt: expires.toISOString() })
     }
-    if (!work && !groupId) return client.saveSchedule(botId, input, undefined)
-    const fingerprint = JSON.stringify([groupId, work?.id, input])
+    if (!work && !groupId && !projectMainThreadId) return client.saveSchedule(botId, input, undefined)
+    const fingerprint = JSON.stringify([projectMainThreadId, groupId, work?.id, input])
     if (creation.current?.fingerprint !== fingerprint)
       creation.current = { fingerprint, operationId: crypto.randomUUID() }
     return client.saveSchedule(botId, input, undefined, {
       ...(work ? { workId: work.id } : {}),
       ...(groupId ? { imConversationId: groupId } : {}),
+      ...(projectMainThreadId ? { projectMainThreadId } : {}),
       operationId: creation.current.operationId
     })
   }
   const remove = (schedule: BotSchedule) => {
-    if (!schedule.taskWakeup) return client.removeSchedule(schedule.id, schedule.version)
+    if (!schedule.taskWakeup) return client.removeSchedule(schedule.id, schedule.version, projectMainThreadId)
     if (!schedule.workId || !client.board) throw new Error("无法删除任务定时计划")
     return client.board.deleteWakeup({
       workId: schedule.workId, scheduleId: schedule.id, expectedVersion: schedule.version
@@ -343,6 +345,7 @@ export function BotScheduleEditor({
                       : editing !== "new" && editing.desktopWork
                         ? "到期在已关联的任务中继续执行。"
                         : ""}
+                {editing === "new" && projectMainThreadId && !work && "仅在当前项目内执行，不自动同步到群聊。"}
                 按本机时区执行，请保持应用在后台运行。
               </>
             )}

@@ -17,6 +17,7 @@ import { buildEventContext, getEventReporter } from "../services/event-reporter"
 import { LocalBotHost } from "./host"
 import { verifyWorkConversationThread } from "./conversation-link-authority"
 import { createLocalBotRunPort, prepareBotThread } from "./runtime-adapter"
+import { projectResourceWorkspace } from "./project-resource"
 import { announceBotResultMessage, persistScheduledBotResultMessage, restoreCombinedResultLinks } from "./work-result-publication"
 import { verifiedWorkResultThread } from "./work-result-thread"
 import { BotMemoryService } from "./memory"
@@ -98,6 +99,11 @@ function createBotBrowserService(store: BotStore): BotBrowserService {
       return startElectronBotBrowser(join(getCmbCoworkAgentDataRoot(), "bots", "browser-profile"))
     },
     (scope) => {
+      if (scope.startsWith("project-")) {
+        const [threadId, botId] = scope.slice(8).split("--")
+        const current = projectResourceWorkspace(getLocalBotHost(), botId, threadId)
+        return current.validateLive().then(() => current.workspace)
+      }
       if (scope.startsWith("work-")) {
         const [workId, botId] = scope.slice(5).split("--")
         const work = getLocalBotHost().getWork(botId, workId),
@@ -107,9 +113,17 @@ function createBotBrowserService(store: BotStore): BotBrowserService {
             throw new BotError("CONFLICT", "原任务会话关联不可用")
           const metadata = JSON.parse(row.metadata || "{}")
           verifyWorkConversationThread(work, row, metadata)
-          return metadata.workspacePath
+          if (!work.spaceId) return metadata.workspacePath
+          if (metadata.workspacePath !== work.workspace?.path)
+            throw new BotError("CONFLICT", "任务工作目录已变化")
         }
-        if (work.workspace) return work.workspace.path
+        if (work.workspace) {
+          const { path } = work.workspace
+          return work.spaceId
+            ? getLocalBotHost().assertProjectWorkspace(botId, work.parentThreadId, path).then(() => path)
+            : path
+        }
+        if (work.spaceId) throw new BotError("CONFLICT", "项目任务工作目录不可用")
         if (work.source) {
           getLocalBotHost().browserScope(scope)
           return botDirectory(

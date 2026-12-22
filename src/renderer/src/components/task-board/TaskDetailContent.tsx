@@ -646,6 +646,8 @@ export function TaskDetailContent({
           client={client}
           botId={botId}
           threadId={work.threadId}
+          projectMainThreadId={work.spaceId ? work.parentThreadId : undefined}
+          projectWorkId={work.spaceId ? work.id : undefined}
           name={work.title}
         />
       )}
