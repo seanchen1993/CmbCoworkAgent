@@ -2968,7 +2968,8 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                     if (messageId && jumpToParent) jumpToParent(messageId)
                     else selectWork(null)
                   } : undefined}
-                  onRetry={() => { void works.refresh() }}
+                  readOnly={selected.archived || selected.deleting || selectedIm?.state === "revoked"}
+                  onRefresh={() => { void works.refresh() }}
                 />
             )}
         {!newChat && !selectedProjectId && selectedIm && selected && (

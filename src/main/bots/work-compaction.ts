@@ -32,7 +32,7 @@ export async function withWorkCompaction<T>(
     const resolve = () => {
       const work = host.conversationLinks.forThread(threadId)
       if (!work || work.id !== workId || work.threadId !== threadId || !canCompactBotWork(work))
-        throw new Error("请确认独立任务仍由你控制，且已完成控制权切换。")
+        throw new Error("任务暂不支持压缩，请检查任务状态或等待控制权切换完成。")
       const bot = host.getBot(work.botId)
       if (bot.archived || bot.deleting || bot.threadId === threadId)
         throw new Error("当前 Bot 任务不可用。")
@@ -45,9 +45,9 @@ export async function withWorkCompaction<T>(
           ? undefined
           : metadata.model
         : (bot.modelRef ?? undefined)
-      return { botId: bot.id, modelId, incarnation }
+      return { botId: bot.id, modelId, incarnation, takenOver: !!work.userControl }
     }
-    const { botId, modelId, incarnation } = resolve()
+    const { botId, modelId, incarnation, takenOver } = resolve()
     return await run({
       modelId,
       contextBudgetTokens: getStoredBotContextBudget(),
@@ -56,6 +56,7 @@ export async function withWorkCompaction<T>(
       ),
       assertCurrent() {
         const current = resolve()
+        if (current.takenOver !== takenOver) throw new Error("任务控制权已变化，请重新压缩。")
         if (
           current.botId !== botId ||
           current.modelId !== modelId ||

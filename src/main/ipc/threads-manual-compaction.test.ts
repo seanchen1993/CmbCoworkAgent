@@ -160,7 +160,32 @@ it("opens a cold checkpoint, submits one non-thinking summary request and saves 
   expect(history).not.toContain(request.instructions)
 })
 
-it.each(["explicit cancel", "foreground mutation"])(
+it.each([
+  { remoteState: "historical" },
+  { targetKind: "inbox", remoteReadOnly: true },
+  { targetKind: "inbox" },
+  { remoteReadOnly: true }
+])("blocks read-only desktop compaction before model access (%j)", async (metadata) => {
+  state.metadata = metadata
+  const { submit, read, checkpoint } = await setup()
+  const fetch = mockSummary()
+  await expect(submit()).rejects.toThrow("只读")
+  expect(fetch).not.toHaveBeenCalled()
+  expect((await read())?.checkpoint.id).toBe(checkpoint.id)
+})
+
+it("discards the summary when a writable remote thread becomes historical", async () => {
+  state.metadata = { remoteState: "active", remoteReadOnly: false }
+  const { submit, read, checkpoint } = await setup()
+  const stage = vi.spyOn(LocalSandbox.prototype, "stageInternalArtifact")
+  const fetch = mockSummary(() => { state.metadata.remoteState = "historical" })
+  await expect(submit()).rejects.toThrow("只读")
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(stage).not.toHaveBeenCalled()
+  expect((await read())?.checkpoint.id).toBe(checkpoint.id)
+})
+
+it.each(["explicit cancel", "foreground mutation", "shared Bot cancel"])(
   "rejects overlap and releases the cold checkpoint lock after %s",
   async (kind) => {
     const { submit, cancel, read, checkpoint } = await setup()
@@ -176,7 +201,11 @@ it.each(["explicit cancel", "foreground mutation"])(
           signal.addEventListener("abort", () => reject(signal.reason), { once: true })
         })
     )
-    const operation = submit()
+    if (kind === "shared Bot cancel") {
+      desktopWork()
+      delete state.work!.userControl
+    }
+    const operation = submit(kind === "shared Bot cancel" ? { botWorkId: "work" } : {})
     const signal = await started
     await expect(submit()).rejects.toThrow("会话仍在运行")
     await cancel("different")
@@ -187,6 +216,7 @@ it.each(["explicit cancel", "foreground mutation"])(
         : cancel(request.requestId)
     await expect(operation).resolves.toBe("cancelled")
     expect(signal.aborted).toBe(true)
+    expect(getLocalThreadRunLease("thread")).toBeUndefined()
     expect(await laterWrite).toBe(kind === "foreground mutation" ? "acquired" : undefined)
     expect((await read())?.checkpoint.id).toBe(checkpoint.id)
   }
@@ -228,11 +258,12 @@ function desktopWork(bound = false) {
   if (bound) state.bot.modelRef = "custom:other"
 }
 
-it.each([false, true])(
-  "compacts only the owned work with its configured model and Bot budget (bound=%s)",
-  async (bound) => {
+it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
+  "uses the owned work's model and Bot budget (bound=%s, legacy takeover=%s)",
+  async (bound, legacy) => {
     const { submit, read } = await setup()
     desktopWork(bound)
+    if (!legacy) delete state.work!.userControl
     const budget = vi.spyOn(storage, "getStoredBotContextBudget").mockReturnValue(16000)
     const fetch = mockSummary(() => {
       expect(getLocalThreadRunLease("thread")?.owner).toBe("bot")
@@ -257,7 +288,12 @@ it.each([
   "group",
   "missing",
   "wrong-work",
-  "not-controlled",
+  "stopped",
+  "cancelled",
+  "todo",
+  "deleted",
+  "space",
+  "returning",
   "switching",
   "im",
   "archived",
@@ -270,7 +306,11 @@ it.each([
   if (kind === "group") state.metadata.botGroupId = "group"
   if (kind === "missing") state.work = null
   if (kind === "wrong-work") state.work!.id = "other"
-  if (kind === "not-controlled") delete state.work!.userControl
+  if (kind === "stopped") state.work!.dispatchStopped = true
+  if (kind === "cancelled" || kind === "todo") state.work!.boardStatus = kind
+  if (kind === "deleted") state.work!.deletionPending = true
+  if (kind === "space") state.work!.spaceId = "space"
+  if (kind === "returning") state.work!.userControl = { stopping: true }
   if (kind === "switching") state.work!.userControl = { settling: true }
   if (kind === "im") state.work!.source = { transport: "im" }
   if (kind === "archived") state.bot.archived = true

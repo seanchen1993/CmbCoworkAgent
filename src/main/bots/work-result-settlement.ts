@@ -1,5 +1,5 @@
 import { isAbsolute, parse, relative, sep } from "node:path"
-import { parseBotWorkAttachmentHref, parseBotWorkHistoryHref } from "../../shared/bots/work-history"
+import { botWorkAttachmentHref, botWorkHistoryHref, botWorkHref, parseBotWorkAttachmentHref, parseBotWorkHistoryHref } from "../../shared/bots/work-history"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
 import type { BotResultDelivery, BotWorkSummary } from "../../shared/bots/work"
 import type { BotTask, BotTaskState } from "../../shared/bots/contracts"
@@ -101,7 +101,13 @@ export interface BotWorkResultReviewRecord {
   redirectedExecutionTaskId?: string
 }
 
+export type BotWorkAcceptance = { workId: string; expectedVersion: number; executionTaskId: string }
+
 export interface BotWorkResultPublication {
+  /** The parent accepted only these submissions. Acknowledgement still checks each live task. */
+  accepted?: BotWorkAcceptance[]
+  /** Frozen local sources in dispatch order, including the lead. One reply still owns delivery. */
+  sources?: BotWorkResultSource[]
   /** Frozen at review. Reconnecting the work cannot make an earlier group result private. */
   groupAudience?: { scopeId: string; reply?: { bindingId: string; grantVersion: number } }
   id: string
@@ -131,9 +137,51 @@ export interface BotWorkResultPublication {
   moreAttachments?: { count: number; messageId?: string }
 }
 
+export type BotWorkResultSource = Pick<BotWorkResultPublication,
+  "workId" | "workThreadId" | "incarnation" | "requestTaskId" | "executionTaskId" | "finalMessageId"> & { title: string }
+
+export function workResultLinks(packet: Pick<BotWorkResultPublication, "sources" | "finalMessageId" | "workId" | "incarnation">) {
+  if (!packet.sources?.length) return packet.finalMessageId
+    ? `[查看原任务结果](${botWorkHistoryHref({ workId: packet.workId, messageId: packet.finalMessageId, incarnation: packet.incarnation })})`
+    : ""
+  return packet.sources.map(({ workId, title, incarnation, finalMessageId }, i) => {
+    const label = title.replace(/\p{Cc}/gu, " ").trim().slice(0, 160).replace(/([\\[\]*_`<>])/g, "\\$1")
+    const href = finalMessageId ? botWorkHistoryHref({ workId, incarnation, messageId: finalMessageId }) : botWorkHref(workId)
+    return `- [${label || "任务 " + (i + 1)}](${href})`
+  }).join("\n")
+}
+
+/** Reconstruct the exact local links from the frozen receipt, including on retry and historical repair. */
+export function workResultFooter(publication: BotWorkResultPublication): string {
+  const historyHref = (messageId: string) =>
+    botWorkHistoryHref({ workId: publication.workId, messageId, incarnation: publication.incarnation })
+  const links = publication.attachments.map((item) => {
+    const owner = item.owner
+    const name = item.file.name
+      .replace(/\p{Cc}/gu, " ")
+      .replace(/([\\[\]])/g, "\\$1")
+      .slice(0, 160)
+    const messageId = item.assistantMessageId ?? item.finalMessageId
+    if (!messageId) return `- [${name}](${botWorkHref(owner?.workId ?? publication.workId)})`
+    const href = publication.attachmentLinkVersion === 1 && item.assistantMessageId
+      ? botWorkAttachmentHref({ workId: owner?.workId ?? publication.workId, messageId: item.assistantMessageId,
+          incarnation: owner?.incarnation ?? publication.incarnation, callId: item.callId, fileIndex: item.fileIndex })
+      : botWorkHistoryHref({ workId: owner?.workId ?? publication.workId, messageId, incarnation: owner?.incarnation ?? publication.incarnation })
+    return `- [${name}](${href})`
+  })
+  const more = publication.moreAttachments
+  const moreHref = more?.messageId ? historyHref(more.messageId) :
+    publication.finalMessageId ? historyHref(publication.finalMessageId) : botWorkHref(publication.workId)
+  return [
+    ...(links.length ? [links.join("\n")] : []),
+    ...(more ? [`[${workResultMoreAttachmentsLabel(more.count)}，点击查看](${moreHref})`] : []),
+    workResultLinks(publication)
+  ].filter(Boolean).join("\n\n")
+}
+
 /** An already reviewed alternative kept only until the first publication is prepared. */
 export type BotWorkResultPublicationChoice = Pick<BotWorkResultPublication,
-  "kind" | "summary" | "serviceIds" | "unavailableDependency" | "attachments" | "moreAttachments">
+  "kind" | "summary" | "serviceIds" | "unavailableDependency" | "attachments" | "moreAttachments" | "accepted">
 
 export function describeUnavailableWorkService(result: Pick<BotWorkResultPublicationChoice, "kind" | "summary">) {
   return { unavailableDependency: true as const, ...(result.kind === "ready"
@@ -233,5 +281,6 @@ export function requestedWorkFiles<T>(items: Iterable<T>, required: readonly str
 export function mergeWorkDelivery(prior?: BotResultDelivery, next?: BotResultDelivery): BotResultDelivery {
   const delivery = { ...prior, ...next }
   if (prior?.confirmBeforeSending) delivery.confirmBeforeSending = true
+  if (prior?.requireUserReview) delivery.requireUserReview = true
   return delivery
 }

@@ -17,7 +17,8 @@ import { buildEventContext, getEventReporter } from "../services/event-reporter"
 import { LocalBotHost } from "./host"
 import { verifyWorkConversationThread } from "./conversation-link-authority"
 import { createLocalBotRunPort, prepareBotThread } from "./runtime-adapter"
-import { announceBotResultMessage, persistScheduledBotResultMessage } from "./work-result-publication"
+import { announceBotResultMessage, persistScheduledBotResultMessage, restoreCombinedResultLinks } from "./work-result-publication"
+import { verifiedWorkResultThread } from "./work-result-thread"
 import { BotMemoryService } from "./memory"
 import { computeNextRunAt } from "../storage"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
@@ -344,6 +345,22 @@ export function getLocalBotHost(): LocalBotHost {
         },
         buildEventContext
       )
+    store.restoreCombinedPublications((parent, packet) => {
+      try {
+        const row = getThreadCore(parent)
+        const metadata = row && JSON.parse(row.metadata || "{}")
+        if (!metadata || metadata.botId !== packet.botId || metadata.botHostId !== "local") return false
+        for (const source of packet.sources ?? []) {
+          const owner = store.getWork(packet.botId, source.workId)
+          if (owner.parentThreadId !== parent || owner.threadId !== source.workThreadId ||
+              verifiedWorkResultThread(owner).incarnation !== source.incarnation) return false
+        }
+        return restoreCombinedResultLinks(parent, packet)
+      } catch {
+        // A removed or changed thread must not prevent the remaining Bots from starting.
+        return false
+      }
+    })
     const reclaimImageInputs = () => sweepBotImageInputs(root => [...store.managedImageSnapshotPaths(root), ...pendingBotSnapshotPaths()])
       .catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
     void reclaimImageInputs()

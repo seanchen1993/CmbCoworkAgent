@@ -102,7 +102,7 @@ export function withoutBotToolNarration(message: AIMessage): AIMessage {
 
 /** Keep schemas stable; automatic result events cannot execute even if a provider ignores none. */
 export const BOT_REVIEW_TOOLS = new Set(["bot_work_result_read", "bot_work_result_select_files",
-  "bot_work_result_keep_service", "bot_work_result_continue"])
+  "bot_work_result_keep_service", "bot_work_result_continue", "bot_work_complete"])
 
 export function createBotResultReportMiddleware(review = false) {
   return createMiddleware({

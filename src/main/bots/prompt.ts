@@ -39,6 +39,11 @@ type BoardContext = Pick<BotWorkSummary, "boardStatus" | "taskOriginKind" | "com
 
 function independentTaskContext(task: BotTask, board?: BoardContext): string {
   if (task.workId) {
+    const completion = board?.completionPolicy === "auto_on_criteria"
+      ? "Use complete_request only with verifiable evidence for the configured rule."
+      : board?.completionPolicy === "bot_review"
+        ? "Submit a finished result with in_review. The parent Bot reviews it for delivery. You cannot close or cancel it yourself."
+        : "Only the user may complete or cancel a task."
     const contract = !board ? "" : task.legacyWorkUpdates ? [
       "## Task delivery when this turn permits reporting",
       "When updates are allowed, users track progress in the Task Detail page and Inbox; they CANNOT see your normal assistant replies or tool outputs there. Any result, answer, or blocker that the user needs to see MUST be posted via bot_work_comment_add before finishing, or the user will not see it. Never post process chatter, internal instructions, paths or raw tool traces." +
@@ -49,7 +54,7 @@ function independentTaskContext(task: BotTask, board?: BoardContext): string {
       "For a change requested during in_review, call bot_work_report_outcome with in_progress BEFORE starting the revision. Submit in_review again when ready.",
       "When reporting is enabled, before ending work call bot_work_report_outcome with one concrete user-facing summary. Delivered for user acceptance: in_review. Partial or recurring work: in_progress. Waiting on others: in_progress with waitingExternal and waitingOn. Cannot proceed without user action: blocked with blockedReason and actionHint.",
       "For an unchanged periodic check skip the comment, report in_progress with waitingExternal=true and summary only. Reporting does not schedule another check. Respect the saved notification conditions.",
-      board.completionPolicy === "auto_on_criteria" ? "Use complete_request only with verifiable evidence for the configured rule." : "Only the user may complete or cancel a task.",
+      completion,
       "If the latest host context disallows reporting or an update returns retryable=false, stop reporting. Use existing findings in the final reply. Do not repeat the work or claim an update was saved."
     ].join("\n") : [
       "## Task delivery and status",
@@ -57,7 +62,7 @@ function independentTaskContext(task: BotTask, board?: BoardContext): string {
       "Use status in_review to submit a deliverable for acceptance (including a requested answer), blocked for a blocker needing user action, or in_progress for ongoing work. For external waits set waitingOn. For an unchanged check report in_progress with summary only. A follow-up requires bot_work_set_followup.",
       "For a Task Detail question, answer directly without changing status. The host posts the final reply as a comment. For authorized changes, use in_progress when starting a longer revision or submit the revised result directly with in_review. Stage requested file deliverables with bot_deliver_files before submitting. Use it also to return a previously generated file in a new assignment. Evidence selection in earlier review turns belongs to the parent Bot. Never claim delivery without its receipt.",
       board.taskOriginKind !== "manual" ? "Keep the conclusion in your final reply for the main-chat delivery channel. Q&A-only replies during in_review are NOT forwarded." : "",
-      board.completionPolicy === "auto_on_criteria" ? "Use complete_request only with verifiable evidence for the configured rule." : "Only the user may complete or cancel a task.",
+      completion,
       "If the latest host context disallows reporting or an update returns retryable=false, stop reporting. Use existing findings in the final reply. Do not repeat the work or claim an update was saved."
     ].filter(Boolean).join("\n")
     const reporting = board?.taskOriginKind === "manual"

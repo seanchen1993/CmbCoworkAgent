@@ -873,7 +873,7 @@ export function createBotBrowserTools(
       {
         name: "bot_request_browser_help",
         description:
-          "Hand your browser to the user for a manual step: signing in, verification, personal confirmation, or when they ask to operate it themselves. First open/observe the target with bot_browser, then call this tool with that pageId and one short instruction. This opens the actual browser window and shows the instruction with a return button in chat. It waits without polling until the user returns control, then returns fresh page evidence so you can finish the task. A prose request alone does not transfer control. Never ask for passwords or verification codes in chat.",
+          "Hand your browser to the user for a manual step: signing in, verification, personal confirmation, or when they ask to operate it themselves. First open/observe the target with bot_browser, then call this tool with that pageId and one short instruction. This shows the instruction in chat with controls to open the browser and return control. It waits without polling until the user returns control, then returns fresh page evidence so you can finish the task. A prose request alone does not transfer control. Never ask for passwords or verification codes in chat.",
         schema: z.object({
           pageId: z.string().min(1).max(128).describe("Exact pageId returned by bot_browser."),
           instruction: z

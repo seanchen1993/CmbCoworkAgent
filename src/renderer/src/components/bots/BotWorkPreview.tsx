@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { ChevronRight, ClipboardCheck, Loader2, MessageCircle, MessageCircleMore, MessagesSquare, Reply } from "lucide-react"
+import { ChevronRight, CircleCheck, ClipboardCheck, Loader2, MessageCircle, MessageCircleMore, MessagesSquare, Reply } from "lucide-react"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { BotWorkTimeline, type ActivityContext } from "./BotWorkTimeline"
 import { canReferenceWork, type ReferenceWork } from "./BotWorkReference"
@@ -11,7 +11,8 @@ import { matchesBotThreadDraftRef } from "@/lib/bot-conversation-draft"
 import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import { mergeBotMessageOrigins, quietBotTurnMessageIds } from "@/lib/bot-routine-visibility"
 import { matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
-import { BOARD_LABELS, boardRuntimeLabel, resolveBotWorkStatus } from "@/lib/bot/work-status"
+import { BOARD_LABELS, boardRuntimeLabel, canCompleteFromPreview, resolveBotWorkStatus } from "@/lib/bot/work-status"
+import { botErrorMessage } from "@/lib/bot-error-message"
 import { isVisibleCheckpointTranscriptMessage } from "@/lib/goal-transcript"
 import { liveStreamMessageRole, type LiveStreamMessage } from "@/lib/live-stream-messages"
 import { isThreadDeletionPending } from "@/lib/store"
@@ -299,9 +300,10 @@ export function BotWorkPreview({
   onDismiss,
   onOpen,
   onOpenMain,
-  onRetry
+  onRefresh,
+  readOnly
 }: {
-  client: Pick<BotClient, "markRead" | "im" | "board">
+  client: Pick<BotClient, "markRead" | "im" | "board" | "works">
   foreground: boolean
   work: BotWorkItem | null
   title: string
@@ -314,8 +316,29 @@ export function BotWorkPreview({
   onDismiss(restoreFocus: boolean): void
   onOpen(): void
   onOpenMain?(): void
-  onRetry(): void
+  onRefresh(): void
+  readOnly?: boolean
 }) {
+  const [completing, setCompleting] = useState(false)
+  const [completionError, setCompletionError] = useState<string>()
+  const completion = useRef<{ version: number; operationId: string } | null>(null)
+  const canComplete = work && client.works && !readOnly && !activeTask && canCompleteFromPreview(work)
+  const complete = async () => {
+    if (!canComplete || !work || !client.works || completing) return
+    setCompleting(true)
+    setCompletionError(undefined)
+    if (completion.current?.version !== work.version)
+      completion.current = { version: work.version, operationId: crypto.randomUUID() }
+    try {
+      await client.works.lifecycle({ botId: work.botId, workId: work.id, expectedVersion: work.version,
+        action: "complete", operationId: completion.current.operationId })
+    } catch (error) {
+      setCompletionError(botErrorMessage(error))
+    } finally {
+      setCompleting(false)
+      onRefresh()
+    }
+  }
   const [selectedTab, setSelectedTab] = useState<"progress" | "reply" | undefined>(
     timeline?.startOpen ? "progress" : undefined
   )
@@ -336,7 +359,7 @@ export function BotWorkPreview({
   const working = status?.icon === "running" || status?.icon === "queued"
   // Details may arrive after the dialog mounts. Choose once, even if the run
   // finishes while someone is reading the timeline.
-  const awaitingAcceptance = work?.boardStatus === "in_review" && !!work.resultPublicationId
+  const awaitingAcceptance = work?.boardStatus === "in_review" && !!(work.resultPublicationId || work.timelinePublication)
   const tab = selectedTab ?? (working || approving || awaitingAcceptance ? "progress" : "reply")
   if (hasTimeline && !selectedTab) setSelectedTab(tab)
   const showingProgress = !!hasTimeline && tab === "progress"
@@ -509,6 +532,18 @@ export function BotWorkPreview({
         <div className="bot-preview-toolbar">
           {headerStatus && <BotWorkStatus status={headerStatus} service={!!work?.readyServiceState} />}
           <div className="bot-preview-actions" role="group" aria-label="任务操作">
+            {canComplete && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button type="button" className="bot-icon-button" aria-label="标记为任务完成"
+                    disabled={completing} onClick={() => void complete()}>
+                    {completing ? <Loader2 size={17} className="animate-spin" aria-hidden="true" /> :
+                      <CircleCheck size={17} aria-hidden="true" />}
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent className="bot-control-tooltip" side="bottom" sideOffset={6}>标记为任务完成</TooltipContent>
+              </Tooltip>
+            )}
             {work && reference && (
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -539,6 +574,7 @@ export function BotWorkPreview({
         )}
       </header>
       <div className="bot-work-preview-content" ref={scrollBody}>
+        {completionError && canComplete && <p className="bot-work-preview-note" role="alert">{completionError}</p>}
         {work && shareResult}
         {pendingQuestion}
         {approving && !showingProgress && !deletionPending && link?.state !== "detached" && (
@@ -567,7 +603,7 @@ export function BotWorkPreview({
           )}
           {!work && directoryError ? (
             <p className="bot-work-preview-note" role="alert">
-              {directoryError} <button type="button" onClick={onRetry}>重试</button>
+              {directoryError} <button type="button" onClick={onRefresh}>重试</button>
             </p>
           ) : reading ? (
             <p className="bot-work-preview-note bot-preview-loading" role="status">

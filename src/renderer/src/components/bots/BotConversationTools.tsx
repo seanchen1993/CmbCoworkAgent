@@ -744,7 +744,9 @@ export function BotConversationTools({
         const origin = task.origin
         const title = workTitles?.get(origin.workId) ?? origin.workTitle
         return (<>
-          <button
+          {origin.combinedCount && origin.combinedCount > 1 ? (
+            <span className="bot-exchange-link">{origin.combinedCount} 项任务汇总</span>
+          ) : <button
             type="button"
             className="bot-exchange-link"
             onClick={(event) => onOpenWork ? onOpenWork(origin.workId) : onPreviewWork?.(origin.workId, event.currentTarget, title)}
@@ -755,7 +757,7 @@ export function BotConversationTools({
               {botWorkResultLabel(origin.executionState)} · {title}
             </span>
             <ChevronRight size={14} />
-          </button>
+          </button>}
           {publicationGroups && !projectMainThreadId && task.state === "completed" && origin.review?.phase === "publish" &&
             <BotShareWorkResult key={task.requestId} client={client} work={{ id: origin.workId, botId, resultPublicationId: task.requestId,
               spaceId: null }} groups={publicationGroups} />}

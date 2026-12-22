@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { BotWorkSummary } from "../../../../shared/bots/work"
-import { boardRuntimeLabel, resolveBotWorkStatus } from "./work-status"
+import { boardRuntimeLabel, canCompleteFromPreview, resolveBotWorkStatus } from "./work-status"
 
 const work: BotWorkSummary = {
   spaceId: null, projectId: null,
@@ -19,6 +19,18 @@ const work: BotWorkSummary = {
 }
 
 describe("resolveBotWorkStatus", () => {
+  it("offers completion only on an idle, open chat assignment", () => {
+    const chat = { ...work, taskOriginKind: "chat" as const, boardStatus: "in_review" as const }
+    expect(canCompleteFromPreview(chat)).toBe(true)
+    expect(canCompleteFromPreview({ ...chat, boardStatus: "in_progress" })).toBe(true)
+    for (const fields of [
+      { taskOriginKind: "manual" }, { featureSlug: "feature" }, { boardStatus: "blocked" },
+      { boardStatus: "done" }, { boardStatus: "cancelled" }, { boardStatus: "todo" }, { dispatchStopped: true },
+      { executionState: "running" }, { pendingApprovalRequestId: "approval" }, { resultReviewState: "checking" },
+      { executionState: "queued" }, { pendingPeers: 1 }, { backgroundBusy: true }, { deletionPending: true }
+    ] satisfies Partial<BotWorkSummary>[]) expect(canCompleteFromPreview({ ...chat, ...fields })).toBe(false)
+  })
+
   it("shows board cancellation ahead of older completion and execution states", () => {
     for (const state of ["active", "completed"] as const) {
       expect(resolveBotWorkStatus({ ...work, state, boardStatus: "cancelled", executionState: "running" }))
@@ -49,8 +61,10 @@ describe("resolveBotWorkStatus", () => {
     [{ executionState: "running" }, "正在执行"],
     [{ pendingPeers: 1 }, "正在执行"],
     [{ backgroundBusy: true }, "正在执行"],
-    [{ resultReviewState: "checking" }, "正在执行"],
-    [{ resultReviewState: "waiting" }, "排队中"],
+    [{ resultReviewState: "checking" }, "核查中"],
+    [{ resultReviewState: "waiting" }, "等待核查"],
+    [{ resultReviewState: "waiting", combiningResults: true }, "等待汇总"],
+    [{ resultReviewState: "checking", combiningResults: true }, "正在汇总"],
     [{ executionState: "queued" }, "排队中"],
     [{ userControl: { settling: false, heldInputs: 1 } }, "排队中"],
     [{ executionState: "waiting_user" }, "待你处理"],

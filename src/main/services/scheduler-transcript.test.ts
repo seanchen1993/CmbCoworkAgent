@@ -60,6 +60,7 @@ vi.mock("electron", () => ({
 }))
 vi.mock("../models/registry", () => ({
   getModelConfigByRef: (ref: string) => (ref === fixture.ultra.ref ? fixture.ultra : null),
+  getModelByTier: (tier: string) => ({ ref: `custom:${tier}` }),
   getModelConfigs: () => [fixture.ultra],
   toModelRef: (config: typeof fixture.ultra) => config.ref
 }))
@@ -149,6 +150,7 @@ it.each([
     fixture.routingMode = mode
     fixture.ultra.idleModelEnvironment = env
     fixture.task.modelId = fixture.ultra.ref
+    fixture.task.modelSource = "user"
     fixture.task.taskType = kind
     fixture.stream = async function* () {
       yield ["messages", [new AIMessageChunk({ id: "a", content: "done" }), {}]]
@@ -176,11 +178,38 @@ it.each([
   }
 )
 
+it.each(["conversation", undefined] as const)(
+  "routes a one-time daytime reminder normally for an inherited or legacy Ultra id (source=%s)",
+  async (modelSource) => {
+    const routing = await vi.importActual<typeof import("../routing")>("../routing")
+    fixture.resolveModel.mockImplementationOnce(routing.resolveModel)
+    fixture.routingMode = "auto"
+    Object.assign(fixture.task, {
+      modelId: fixture.ultra.ref, modelSource, taskType: "reminder", frequency: "once"
+    })
+    fixture.stream = async function* () {
+      yield ["messages", [new AIMessageChunk({ id: "a", content: "done" }), {}]]
+    }
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      vi.setSystemTime(new Date("2026-11-04T09:00:00+08:00"))
+      await runTaskNow(fixture.task.id)
+      expect(fixture.createAgentRuntime).toHaveBeenCalledWith(
+        expect.objectContaining({ modelId: "custom:economy" })
+      )
+      expect(fixture.result).toHaveBeenCalledWith(fixture.task.id, "ok", null)
+    } finally {
+      vi.useRealTimers()
+    }
+  }
+)
+
 it.each(["builtin:idle-ultra", "custom:maodou-ultra"])(
   "keeps global routing for %s",
   async (modelId) => {
     fixture.routingMode = "auto"
     fixture.task.modelId = modelId
+    fixture.task.modelSource = "user"
     fixture.stream = async function* () {
       yield ["messages", [new AIMessageChunk({ id: "a", content: "done" }), {}]]
     }

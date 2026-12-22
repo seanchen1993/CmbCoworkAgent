@@ -319,6 +319,7 @@ export type BotTaskOrigin = {
   | {
       /** Host-recorded result of one independent task turn, delivered to this Bot's main chat. */
       kind: "work_result"
+      combinedCount?: number
       workId: string
       workTitle: string
       workThreadId: string

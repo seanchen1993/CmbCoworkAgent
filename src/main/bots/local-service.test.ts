@@ -13,6 +13,7 @@ const fixture = vi.hoisted(() => ({
   hasPersonalBrowserScope: vi.fn(),
   browserAudience: undefined as ((viewer: string, scope: string) => boolean) | undefined,
   getWork: vi.fn(),
+  restoreCombinedPublications: vi.fn(() => 0),
   desktopDeliveryWorks: vi.fn(),
   inputProjections: vi.fn(),
   browserWorkspace: undefined as ((scope: string) => string) | undefined,
@@ -52,6 +53,7 @@ vi.mock("../db/native-sqlite-adapter", async (importOriginal) => ({
 }))
 vi.mock("./store", () => ({
   BotStore: class {
+    restoreCombinedPublications = fixture.restoreCombinedPublications
     constructor(...args: unknown[]) {
       fixture.readReactions = args[6] as typeof fixture.readReactions
       fixture.readReply = args[3] as typeof fixture.readReply
@@ -131,6 +133,15 @@ beforeEach(() => {
 })
 
 describe("Bot local service shutdown", () => {
+  it("wires shared result recovery once for the local host", async () => {
+    const service = await import("./local-service")
+    try {
+      service.getLocalBotHost()
+      service.getLocalBotHost()
+      expect(fixture.restoreCombinedPublications).toHaveBeenCalledExactlyOnceWith(expect.any(Function))
+    } finally { await service.stopLocalBotHost() }
+  })
+
   it("wires exact installed skill validation into the production Bot Host", async () => {
     const service = await import("./local-service")
     service.getLocalBotHost()

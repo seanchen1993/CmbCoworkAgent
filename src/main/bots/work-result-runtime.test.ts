@@ -507,6 +507,20 @@ it.each(["missing", "changed", "wrong-role"])("refuses a %s normal reply rather 
 })
 
 
+it("binds same-name attachment choices to their own result even if titles match", () => {
+  const host = { workResultReview: () => ({ ...context(), services: { items: [] },
+    retainedFiles: { names: ["report.md"] },
+    defaultAttachments: [{ sourceTaskId: "exec", callId: "lead", fileIndex: 0 }],
+    combinedFiles: [{ owner: { workId: "other" }, sourceTaskId: "second", file: { name: "report.md" }, callId: "other", fileIndex: 0 }],
+    combinedResults: [{ workId: "other", title: work.title }]
+  }) } as unknown as LocalBotHost
+  claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: task.id })
+  const access = createWorkResultEvidenceAccess(host, bot, task, new AbortController().signal)
+  expect(access.fileChoices).toMatchObject([
+    { name: "report.md", workId: work.id }, { name: "report.md", workId: "other" }
+  ])
+})
+
 it("allows optional evidence reads without any private model invocation", async () => {
   const host = { workResultReview: () => ({ ...context(), services: { items: [{ id: "old-ready", ready: true }] } }) } as unknown as LocalBotHost
   claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: task.id })

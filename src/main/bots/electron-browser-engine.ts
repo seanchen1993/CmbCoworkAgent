@@ -246,6 +246,7 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
         target.generation = generation
         target.window.setControl(generation, instruction)
         showBotBrowserWindow(target.window)
+        target.window.presentPendingDialog()
       },
       async hide() {
         for (const target of windows.values()) {

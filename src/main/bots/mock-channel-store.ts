@@ -1146,6 +1146,16 @@ export class BotMockChannelStore {
     return Number(row.delivered) === new Set(ids).size
   }
 
+  /** Stop queued entries and fence a claimed upload at its next pre-send check.
+   * A request already submitted to the gateway can still report its actual outcome. */
+  withdrawReportReceipts(botId: string, ids: readonly string[]): void {
+    this.run(`UPDATE bot_mock_outbox SET reason_code='work_withdrawn',
+      state=CASE WHEN state='pending' THEN 'blocked' ELSE state END
+      WHERE bot_id=? AND id IN (SELECT value FROM json_each(?)) AND state IN ('pending','sending')`,
+      [botId, JSON.stringify(ids)])
+    if (this.db.getRowsModified()) this.changed()
+  }
+
   publishStage(botId: string, target: { bindingId: string; grantVersion: number; conversationId: string },
     source: import("../../shared/bots/im-channel").BotGroupStageSource,
     stage: { taskId: string; summary: string; workspace?: string; groupScopeId?: string; replyBinding?: { id: string; version: number } }): BotGroupDeliveryState {
@@ -1584,11 +1594,11 @@ ${help.instruction.slice(0, 500)}
   }
   mayDeliver(id: string): boolean {
     const row = this.rows(
-      "SELECT o.state,b.revoked,b.online,b.grant_version,o.grant_version AS frozen,bot.archived,bot.deleting FROM bot_mock_outbox o JOIN bot_mock_bindings b ON b.id=o.binding_id JOIN bots bot ON bot.id=o.bot_id WHERE o.id=?",
+      "SELECT o.state,o.reason_code,b.revoked,b.online,b.grant_version,o.grant_version AS frozen,bot.archived,bot.deleting FROM bot_mock_outbox o JOIN bot_mock_bindings b ON b.id=o.binding_id JOIN bots bot ON bot.id=o.bot_id WHERE o.id=?",
       [id]
     )[0]
     const valid =
-      row && !row.revoked && !row.archived && !row.deleting && row.grant_version === row.frozen
+      row && row.reason_code !== "work_withdrawn" && !row.revoked && !row.archived && !row.deleting && row.grant_version === row.frozen
     if (row?.state === "sending" && valid && row.online) return true
     if (row?.state === "sending") {
       this.run("UPDATE bot_mock_outbox SET state=? WHERE id=?", [
@@ -1601,10 +1611,11 @@ ${help.instruction.slice(0, 500)}
   }
   delivered(id: string, state: BotMockOutbox["state"], reason?: string, rejectedText?: BotGroupTextRetry): void {
     this.run(
-      `UPDATE bot_mock_outbox SET state=?,reason_code=?,attempts=attempts+1,
+      `UPDATE bot_mock_outbox SET state=CASE WHEN reason_code='work_withdrawn' AND ?='pending'
+        THEN 'blocked' ELSE ? END,reason_code=?,attempts=attempts+1,
       next_attempt_at=CASE WHEN ?='pending' THEN ?+MIN(300000,5000*(1 << MIN(attempts,6))) ELSE 0 END
       ${rejectedText ? ",text_retry_json=?" : ""} WHERE id=? AND state='sending'`,
-      [state, reason ?? null, state, this.now(), ...(rejectedText ? [JSON.stringify(rejectedText)] : []), id]
+      [state, state, reason ?? null, state, this.now(), ...(rejectedText ? [JSON.stringify(rejectedText)] : []), id]
     )
     this.changed()
   }
@@ -1634,7 +1645,7 @@ ${help.instruction.slice(0, 500)}
         WHERE state='pending' AND attempts=0 AND delivery_kind LIKE 'group_action:user-input-request:%'
         AND EXISTS (${pendingQuestion} AND i.im_progress_json IS NULL)`)
     }
-    this.run("UPDATE bot_mock_outbox SET state=?,attempts=MAX(attempts,1) WHERE state='sending'", [
+    this.run("UPDATE bot_mock_outbox SET state=CASE WHEN reason_code='work_withdrawn' THEN 'unknown' ELSE ? END,attempts=MAX(attempts,1) WHERE state='sending'", [
       this.transport === "im" ? "pending" : "unknown"
     ])
     if (this.db.getRowsModified()) this.changed()

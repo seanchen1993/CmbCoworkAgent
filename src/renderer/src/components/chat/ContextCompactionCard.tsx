@@ -16,6 +16,25 @@ export function ContextCompactionCard({
 }: ContextCompactionCardProps): React.JSX.Element {
   const isRunning = compaction.phase === "started"
   const isComplete = compaction.phase === "completed"
+  const { manualThreadId } = compaction
+  const cancelButton = isRunning && manualThreadId && (
+    <button
+      type="button"
+      className={cn(
+        "shrink-0 rounded text-xs focus-visible:outline-2",
+        surface === "bot"
+          ? "px-1.5 py-1 font-medium text-[var(--bot-text,var(--foreground))] hover:bg-foreground/5"
+          : "ml-auto text-muted-foreground hover:text-foreground"
+      )}
+      onClick={() =>
+        void window.api.threads
+          .cancelCompaction(manualThreadId, compaction.id)
+          .catch(() => toast.error("取消压缩失败，请重试。"))
+      }
+    >
+      取消压缩
+    </button>
+  )
   if (surface === "bot") {
     const text = {
       started: "正在整理较早的对话…",
@@ -24,13 +43,13 @@ export function ContextCompactionCard({
     }[compaction.phase]
     return (
       <p role="status" aria-atomic="true" data-context-compaction-phase={compaction.phase}
-        className="text-center text-xs leading-5 text-[var(--bot-muted,var(--muted-foreground))]">
+        className="flex items-center justify-center gap-1 text-xs leading-5 text-[var(--bot-muted,var(--muted-foreground))]">
         {text}
+        {cancelButton}
       </p>
     )
   }
   const title = isRunning ? "正在压缩上下文" : isComplete ? "上下文压缩完成" : "上下文压缩未完成"
-  const { manualThreadId } = compaction
   const description = manualThreadId
     ? isRunning
       ? "正在整理当前对话，聊天记录会保留。"
@@ -91,19 +110,7 @@ export function ContextCompactionCard({
           </div>
           <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{description}</p>
         </div>
-        {isRunning && manualThreadId && (
-          <button
-            type="button"
-            className="ml-auto shrink-0 text-xs text-muted-foreground hover:text-foreground"
-            onClick={() =>
-              void window.api.threads
-                .cancelCompaction(manualThreadId, compaction.id)
-                .catch(() => toast.error("取消压缩失败，请重试。"))
-            }
-          >
-            取消压缩
-          </button>
-        )}
+        {cancelButton}
       </div>
     </div>
   )

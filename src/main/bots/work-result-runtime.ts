@@ -1,6 +1,5 @@
 import { coordinatorTranscriptContentToText } from "../../shared/internal-notification-turn"
 import { BotError, type BotDefinition, type BotTask } from "../../shared/bots/contracts"
-import { botWorkAttachmentHref, botWorkHistoryHref, botWorkHref } from "../../shared/bots/work-history"
 import { getThreadMessagesByIds } from "../db"
 import { readThreadMessagesPageInWorker } from "../thread-message-hydration/client"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
@@ -11,7 +10,7 @@ import { verifiedWorkResultThread } from "./work-result-thread"
 import { botHistoryMessageBody } from "./work-history"
 import { announceBotResultMessage, persistBotResultMessage, completeBotResultMessage } from "./work-result-publication"
 import { botSnapshotSourceRoot } from "./attachment-storage"
-import { BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT, botPublicationLease, RetryableBotWorkPublicationError, normalWorkResultSummary, hasWorkCommandOutput, workResultMoreAttachmentsLabel, workResultServiceReadAllowance, type BotWorkResultCommandReference, type BotWorkResultAttachmentReference } from "./work-result-settlement"
+import { BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT, botPublicationLease, RetryableBotWorkPublicationError, normalWorkResultSummary, hasWorkCommandOutput, workResultFooter, workResultServiceReadAllowance, type BotWorkResultCommandReference, type BotWorkResultAttachmentReference } from "./work-result-settlement"
 import { isBinaryExtension } from "../ipc/plugin-file-gates"
 
 const MAX_RESULT_TEXT_RECORDS = 3
@@ -300,10 +299,10 @@ export function createWorkResultEvidenceAccess(
   }
   const fileChoices = [
     ...(original.defaultAttachments ?? []).map((ref, i) => ({
-      name: original.retainedFiles.names[i], evidenceId: reader.snapshotId(ref)
+      workId: original.work.id, name: original.retainedFiles.names[i], evidenceId: reader.snapshotId(ref)
     })),
     ...(original.combinedFiles ?? []).slice(0, BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT).map(item => ({
-      name: item.file.name, evidenceId: reader.snapshotId(item),
+      workId: item.owner.workId, name: item.file.name, evidenceId: reader.snapshotId(item),
       task: original.combinedResults?.find(member => member.workId === item.owner.workId)?.title
     }))
   ]
@@ -374,9 +373,7 @@ export async function publishWorkResult(
     if (signal.aborted || error instanceof BotError) throw error
     throw new RetryableBotWorkPublicationError({ cause: error })
   }
-  const historyHref = (messageId: string) =>
-    botWorkHistoryHref({ workId: work.id, messageId, incarnation: identity.incarnation })
-  const links = publication.attachments.map((item) => {
+  for (const item of publication.attachments) {
     const owner = item.owner
     if (owner) {
       const sibling = host.getWork(bot.id, owner.workId)
@@ -384,29 +381,9 @@ export async function publishWorkResult(
           sibling.audienceKey !== work.audienceKey || verifiedWorkResultThread(sibling).incarnation !== owner.incarnation)
         throw new BotError("CONFLICT", "关联成果的原会话已变化。")
     }
-    const name = item.file.name
-      .replace(/\p{Cc}/gu, " ")
-      .replace(/([\\[\]])/g, "\\$1")
-      .slice(0, 160)
-    const messageId = item.assistantMessageId ?? item.finalMessageId
-    if (!messageId) return `- [${name}](${botWorkHref(owner?.workId ?? work.id)})`
-    const href = publication.attachmentLinkVersion === 1 && item.assistantMessageId
-      ? botWorkAttachmentHref({ workId: owner?.workId ?? work.id, messageId: item.assistantMessageId,
-          incarnation: owner?.incarnation ?? identity.incarnation, callId: item.callId, fileIndex: item.fileIndex })
-      : botWorkHistoryHref({ workId: owner?.workId ?? work.id, messageId, incarnation: owner?.incarnation ?? identity.incarnation })
-    return `- [${name}](${href})`
-  })
-  const more = publication.moreAttachments
-  const moreHref = more?.messageId ? historyHref(more.messageId) :
-    publication.finalMessageId ? historyHref(publication.finalMessageId) : botWorkHref(work.id)
+  }
   const summary = publication.responseMessageId ? normalWorkResultSummary(publication.summary, work.id, publication) : publication.summary
-  const suffix = [
-    ...(links.length ? [links.join("\n")] : []),
-    ...(more ? [`[${workResultMoreAttachmentsLabel(more.count)}，点击查看](${moreHref})`] : []),
-    ...(publication.finalMessageId
-      ? [`[查看原任务结果](${historyHref(publication.finalMessageId)})`]
-      : [])
-  ].join("\n\n")
+  const suffix = workResultFooter(publication)
   const withLinks = (text: string) => [text, ...(suffix ? [suffix] : [])].join("\n\n")
   const content = withLinks(summary)
   let boardNotified = false

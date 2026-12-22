@@ -13,7 +13,7 @@ import {
 import { resolveBotWorkspaceFile } from "./workspace-file"
 import type { BotBrowserEngine } from "./browser-engine"
 import { browserResources } from "../browser/core/browser-resources"
-import { OwnedPageAutomation } from "../browser/automation/owned-page"
+import { OwnedPageAutomation, PageChangedDuringObservation } from "../browser/automation/owned-page"
 import { closeReadOnlyBrowserPage, isReadOnlyBrowserPage, restorableBrowserUrl, type WorkBrowserTab, type WorkBrowserTabStorage } from "./browser-page-release"
 
 export type BotBrowserRole =
@@ -87,6 +87,7 @@ interface OwnedPage {
   automation: OwnedPageAutomation
   viewed?: boolean
   dialog?: Dialog
+  alerts: string[]
   pendingInput?: Promise<void>
   keepOpen?: boolean
   clicked?: boolean
@@ -159,6 +160,7 @@ export class BotBrowserService {
     status: "requesting" | "active"
     instruction?: string
     generation: number
+    visiblePages: Set<Page>
     helpSkipped?: boolean
   } | null = null
   private generation = 0
@@ -384,6 +386,7 @@ export class BotBrowserService {
         if (this.context !== context) return
         const entry = [...this.pages.values()].find((candidate) => candidate.page === page)
         const claim = this.human
+        if (claim?.generation === generation) claim.visiblePages.delete(page)
         if (
           !entry ||
           !claim ||
@@ -496,6 +499,7 @@ export class BotBrowserService {
       frameRevision: ++this.frameRevision,
       activeDownloads: 0,
       downloads: [],
+      alerts: [],
       automation: new OwnedPageAutomation(page, revision)
     }
     this.cancelIdleRelease()
@@ -536,6 +540,7 @@ export class BotBrowserService {
         catch { console.warn("[BotBrowser] Could not remove a closed tab from the task") }
       }
       this.pages.delete(entry.id)
+      this.human?.visiblePages.delete(page)
       if (this.delivered.has(botId) && !this.hasOpenPages(botId)) this.forgetDelivery(botId)
       if (
         this.human?.botId === botId &&
@@ -555,13 +560,23 @@ export class BotBrowserService {
       try {
         const child = this.register(botId, popup)
         if (entry.keepOpen || entry.clicked) child.keepOpen = true
-        if (this.human?.botId === botId && this.human.status === "active")
+        if (this.human?.status === "active" && this.human.visiblePages.has(page))
           void this.takeOver(botId, child.id).catch(() => {})
       } catch {
         /* Capacity rejection already closes this popup. */
       }
     })
     page.on("dialog", (dialog) => {
+      // Only an alert has no decision. Keep the notice local to the originating tab.
+      if (dialog.type() === "alert" && !this.human?.visiblePages.has(page)) {
+        if (entry.alerts.length === 4) entry.alerts.shift()
+        entry.alerts.push(dialog.message().slice(0, 500))
+        entry.automation.markChanged()
+        void dialog.accept().catch(() => {
+          // A closing page can retire the dialog before CDP receives the acknowledgment.
+        })
+        return
+      }
       entry.dialog = dialog
       if (entry.retainOnClose && dialog.type() === "beforeunload") {
         entry.retainOnClose = false
@@ -742,8 +757,10 @@ export class BotBrowserService {
     this.returned.add(returned)
     // The native UI and the Bot's dialog action both emit dialogclosed. Waiting
     // for the user is unbounded; each resumed script segment has its own deadline.
-    entry.page.on("dialog", pause)
-    entry.page.on("dialogclosed", resume)
+    const pauseForDecision = () => { if (entry.dialog) pause() }
+    const resumeAfterDecision = () => { if (timer === undefined) resume() }
+    entry.page.on("dialog", pauseForDecision)
+    entry.page.on("dialogclosed", resumeAfterDecision)
     resume()
     try {
       const running = Promise.resolve().then(operation).then(
@@ -753,8 +770,8 @@ export class BotBrowserService {
       await Promise.race([running, deadline])
     } finally {
       pause()
-      entry.page.off("dialog", pause)
-      entry.page.off("dialogclosed", resume)
+      entry.page.off("dialog", pauseForDecision)
+      entry.page.off("dialogclosed", resumeAfterDecision)
       this.returned.delete(returned)
     }
   }
@@ -763,8 +780,10 @@ export class BotBrowserService {
   private async waitForInput(entry: OwnedPage): Promise<void> {
     if (!entry.pendingInput || entry.dialog) return
     let dialogOpened!: () => void
-    const dialog = new Promise<void>((resolve) => { dialogOpened = resolve })
-    entry.page.once("dialog", dialogOpened)
+    const dialog = new Promise<void>((resolve) => {
+      dialogOpened = () => { if (entry.dialog) resolve() }
+    })
+    entry.page.on("dialog", dialogOpened)
     try {
       await Promise.race([entry.pendingInput, dialog])
     } finally {
@@ -824,12 +843,13 @@ export class BotBrowserService {
         throw new BotError("CONFLICT", "请先归还另一 Bot 的浏览器，再继续此任务")
       // An existing manual lease becomes help without changing its identity. The
       // first help instruction wins, including concurrent duplicate requests.
-      if (!this.human) await this.takeOver(botId, entry.id, instruction)
+      const existing = this.human
+      if (!existing) await this.takeOver(botId, entry.id, instruction)
       else {
-        if (this.human.status !== "active")
+        if (existing.status !== "active")
           throw new BotError("CONFLICT", "浏览器控制权正在切换，请刷新后重试")
-        if (!this.human.instruction) {
-          const claim = this.human
+        if (!existing.instruction) {
+          const claim = existing
           claim.instruction = instruction
           try {
             if (claim.pageId !== entry.id) await this.takeOver(botId, entry.id)
@@ -840,10 +860,19 @@ export class BotBrowserService {
         }
       }
       // Reuse the existing abortable control wait. After return, observe instead of replaying input.
-      return this.act(
-        botId, { action: "observe", pageId: entry.id }, signal, waiting,
-        withBrowserFileLock, helpChanged
-      )
+      const requested = this.human
+      try {
+        return await this.act(
+          botId, { action: "observe", pageId: entry.id }, signal, waiting,
+          withBrowserFileLock, helpChanged
+        )
+      } catch (error) {
+        // Do not strand an unopened help card or close a window the user is using.
+        if (!existing && signal.aborted && requested && this.human === requested &&
+            requested.status === "active" && !requested.visiblePages.size)
+          await this.giveBack(botId, requested.generation, "skipped")
+        throw error
+      }
     }
     if (this.human?.botId === botId) {
       const handoff = this.human
@@ -990,6 +1019,19 @@ export class BotBrowserService {
           if (page.isClosed() || this.pages.get(entry.id) !== entry)
             throw new BotError("CONFLICT", "页面已关闭，请重新观察")
         }
+        const reply = (body: object) => JSON.stringify(
+          entry.alerts.length ? { ...body, alerts: entry.alerts.splice(0) } : body
+        )
+        const observe = async (cursor?: string) => {
+          try {
+            return await entry.automation.observe(cursor)
+          } catch (error) {
+            if (cursor || !(error instanceof PageChangedDuringObservation)) throw error
+            // Retry only the read. Never replay an input or reuse a stale cursor.
+            check()
+            return entry.automation.observe()
+          }
+        }
         const run = async (name: string, args: Record<string, unknown>) => {
           const operation = async () => {
             results = await entry.automation.run(name, args, check)
@@ -1005,7 +1047,7 @@ export class BotBrowserService {
               "CONFLICT",
               `操作未执行：页面有待处理的 ${entry.dialog.type()} 弹窗 ${JSON.stringify(entry.dialog.message())}。仅按用户授权调用 dialog 处理；不要通过点击、按键或导航绕过。`
             )
-          return JSON.stringify({
+          return reply({
             pageId: entry.id,
             dialog: { type: entry.dialog.type(), message: entry.dialog.message() },
             note: "A dialog is blocking the page. Use dialog action only as authorized by the user's task."
@@ -1052,7 +1094,7 @@ export class BotBrowserService {
             published = true
             await rm(temporary, { force: true })
             check()
-            return JSON.stringify({ pageId: entry.id, file, mimeType: "image/png", size: image.length,
+            return reply({ pageId: entry.id, file, mimeType: "image/png", size: image.length,
               deliveryInput: { files: [file] } })
           } catch (error) {
             if (published) await rm(destination, { force: true }).catch(() => {})
@@ -1160,7 +1202,7 @@ export class BotBrowserService {
           if (version !== entry.documentVersion || url !== page.url())
             throw new BotError("CONFLICT", "读取时网页已跳转，请重新读取")
           const end = offset + result.text.length
-          return JSON.stringify({ pageId: entry.id, url, title, ...result, textOffset: offset,
+          return reply({ pageId: entry.id, url, title, ...result, textOffset: offset,
             ...(end < result.totalChars ? { nextTextOffset: end } : {}) })
         } else if (action.action === "read_wps_document") {
           let document: Awaited<ReturnType<BotBrowserEngine["readWpsDocument"]>> | undefined
@@ -1173,7 +1215,7 @@ export class BotBrowserService {
             check()
           })
           check()
-          return JSON.stringify({ pageId: entry.id, url: page.url(), ...document })
+          return reply({ pageId: entry.id, url: page.url(), ...document })
         } else if (action.action === "evaluate") {
           await run("browser_evaluate", {
             function: action.function,
@@ -1186,9 +1228,9 @@ export class BotBrowserService {
             throw new BotError("INVALID_INPUT", "请使用页面观察中的角色和名称定位")
           const target: Locator = page.getByRole(action.role, { name: action.name, exact: true })
           if ((await target.count()) !== 1) {
-            const observation = await entry.automation.observe()
+            const observation = await observe()
             check()
-            return JSON.stringify({
+            return reply({
               ok: false,
               pageId: entry.id,
               url: page.url(),
@@ -1205,15 +1247,15 @@ export class BotBrowserService {
           await page.mouse.wheel(0, action.direction === "up" ? -600 : 600)
         } else if (action.action === "close") {
           await page.close({ runBeforeUnload: false })
-          return JSON.stringify({ closed: entry.id })
+          return reply({ closed: entry.id })
         }
         this.check(signal, generation, botId)
         if (entry.dialog)
-          return JSON.stringify({
+          return reply({
             pageId: entry.id,
             dialog: { type: entry.dialog.type(), message: entry.dialog.message() }
           })
-        const observation = await entry.automation.observe(action.cursor)
+        const observation = await observe(action.cursor)
         // Like the original recorder, identify native file inputs rather than infer their
         // type from ARIA's button role. Only labels/constraints, never selected file paths.
         const fileInputs = await page.locator('input[type="file"]').evaluateAll((elements) => ({
@@ -1243,7 +1285,7 @@ export class BotBrowserService {
         // target before returning its observation instead of advancing the shared lease.
         if (page.isClosed() || this.pages.get(entry.id) !== entry)
           throw new BotError("CONFLICT", "页面已关闭，请重新观察")
-        return JSON.stringify({
+        return reply({
           pageId: entry.id,
           url: page.url(),
           generation,
@@ -1436,6 +1478,17 @@ export class BotBrowserService {
     }
   }
 
+  private async showPage(entry: OwnedPage, claim: NonNullable<BotBrowserService["human"]>) {
+    const visible = claim.visiblePages.has(entry.page)
+    claim.visiblePages.add(entry.page)
+    try {
+      await this.engine!.show(entry.page, claim.generation, claim.instruction)
+    } catch (error) {
+      if (!visible) claim.visiblePages.delete(entry.page)
+      throw error
+    }
+  }
+
   async takeOver(botId: string, pageId?: string, instruction?: string): Promise<void> {
     botId = this.viewOwner(botId, pageId)
     this.forgetDelivery(botId)
@@ -1454,7 +1507,7 @@ export class BotBrowserService {
         if (!targetId) throw new BotError("CONFLICT", "当前接管页面已关闭，请明确选择页面")
         const entry = await this.page(botId, targetId)
         entry.keepOpen = true
-        await this.engine!.show(entry.page, claim.generation, claim.instruction)
+        await this.showPage(entry, claim)
         if (this.stopping || this.human !== claim || claim.status !== "active")
           throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
         claim.pageId = entry.id
@@ -1467,6 +1520,7 @@ export class BotBrowserService {
       pageId,
       status: "requesting" as "requesting" | "active",
       instruction,
+      visiblePages: new Set<Page>(),
       generation: ++this.generation
     }
     this.scopeGenerations.set(botId, claim.generation)
@@ -1479,7 +1533,8 @@ export class BotBrowserService {
           throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
         const entry = await this.page(botId, pageId ?? this.viewedPage(botId)?.id)
         entry.keepOpen = true
-        await this.engine!.show(entry.page, claim.generation, claim.instruction)
+        // A help request reserves the page. The help card opens it on user action.
+        if (!instruction) await this.showPage(entry, claim)
         if (this.stopping || this.human !== claim || entry.page.isClosed())
           throw new BotError("CONFLICT", "浏览器已关闭，请重新打开")
         claim.pageId = entry.id
@@ -1555,7 +1610,7 @@ export class BotBrowserService {
       entry.keepOpen = true
       await entry.page.goto(url.href, { waitUntil: "domcontentloaded" })
       if (this.human === claim && claim.status === "active") {
-        await this.engine!.show(entry.page, claim.generation, claim.instruction)
+        await this.showPage(entry, claim)
         claim.pageId = entry.id
         this.rememberViewed(entry)
       }
@@ -1605,7 +1660,7 @@ export class BotBrowserService {
         if (!next) return null
         check()
         next.keepOpen = true
-        await this.engine!.show(next.page, expectedGeneration, claim!.instruction)
+        await this.showPage(next, claim!)
         check()
         claim!.pageId = next.id
         this.rememberViewed(next)
@@ -1619,7 +1674,7 @@ export class BotBrowserService {
       else if (action.action === "reload")
         await entry.page.reload({ waitUntil: "domcontentloaded" })
       check()
-      await this.engine!.show(entry.page, expectedGeneration, claim!.instruction)
+      await this.showPage(entry, claim!)
       check()
       claim!.pageId = entry.id
       this.rememberViewed(entry)

@@ -12,7 +12,7 @@ import {
   type BotWorkFollowupResult
 } from "./task-wakeup"
 import { botTaskAudience } from "../../shared/bots/contracts"
-import { botPublicationLease, type BotWorkResultPublication } from "./work-result-settlement"
+import { botPublicationLease, type BotWorkAcceptance, type BotWorkResultPublication } from "./work-result-settlement"
 import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { getThreadCore } from "../db"
@@ -344,6 +344,7 @@ export class LocalBotHost {
       steeringReady: boolean
       browserHelp?: import("./browser").BotBrowserHelp
       workReviewCommitted?: true
+      acceptedSubmissions?: Map<string, BotWorkAcceptance>
       groupUpdateReviews?: Map<string, Promise<void>>
       lastGroupUpdate?: string
       reportedDeadlineForWait?: boolean
@@ -994,6 +995,16 @@ export class LocalBotHost {
     this.workToolSource(taskId)
     return this.store.getWorkResultReview(taskId)
   }
+  /** A review tool can stage the exact submission, never change the live task directly. */
+  acceptWorkResult(taskId: string, workId: string, expectedVersion: number) {
+    const context = this.workResultReview(taskId)
+    const candidate = context?.completionCandidates.find(item => item.workId === workId && item.expectedVersion === expectedVersion)
+    if (!candidate) return { accepted: false, retryable: false, action: "leave_open" }
+    const run = this.active.get(taskId)!
+    run.acceptedSubmissions ??= new Map()
+    run.acceptedSubmissions.set(workId, { workId, expectedVersion, executionTaskId: candidate.executionTaskId })
+    return { workId, staged: true, pendingDelivery: true }
+  }
   recordWorkResultServiceReady(taskId: string, serviceId: string, reason: string, inspected?: BotWorkResultCommandReference) {
     this.workToolSource(taskId)
     const result = this.store.recordWorkResultServiceReady(taskId, serviceId, reason, inspected)
@@ -1011,7 +1022,9 @@ export class LocalBotHost {
     reportRejectionInCurrentTurn = false
   ) {
     this.workToolSource(taskId)
-    const receipt = this.store.commitWorkResultReview(taskId, decision, selected, inspectedCommands, alternative, response, reportRejectionInCurrentTurn)
+    const accepted = this.active.get(taskId)?.acceptedSubmissions
+    const receipt = this.store.commitWorkResultReview(taskId, decision, selected, inspectedCommands, alternative,
+      response && accepted?.size ? { ...response, accepted: [...accepted.values()] } : response, reportRejectionInCurrentTurn)
     this.active.get(taskId)!.workReviewCommitted = true
     this.changed()
     this.wake()
@@ -1055,20 +1068,9 @@ export class LocalBotHost {
     if (!packet.id.endsWith("-final") || !["ready", "reported"].includes(packet.kind) ||
         packet.unavailableDependency || packet.serviceIds?.length || receipts?.length === 0 ||
         (packet.groupAudience?.reply && !receipts)) return
-    const { botId, workId, workThreadId, id, executionTaskId, requestTaskId, incarnation } = packet
-    const identity = { id, executionTaskId, requestTaskId, incarnation }
+    const { botId } = packet
     const messageId = packet.responseMessageId ?? packet.id
-    this.runtime.scheduleWorkBrowserRelease?.(botWorkBrowserScope(workId, botId), packet.id, () => {
-      if (this.stopping) return false
-      const work = this.store.getWork(botId, workId)
-      return work.threadId === workThreadId && work.resultPublicationId === messageId &&
-        !!work.resultConclusion && ["ready", "reported"].includes(work.resultConclusion.kind) &&
-        !work.resultReviewState && !work.resultNeedsUser && !work.userControl && !work.deletionPending &&
-        !work.deletionCommitted && !work.dispatchStopped && (!work.conversation || work.conversation.state === "bound") &&
-        !["blocked", "in_review", "cancelled"].includes(work.boardStatus ?? "") && !work.nextWakeupAt &&
-        this.workExecutionStatus(work).phase === "idle" && !this.store.getPendingWorkUserInput(workId) &&
-        this.store.workResultSettledForBrowser(work, identity)
-    }, receipts ? start => {
+    const onDelivered = receipts ? (start: () => void) => {
       const ids = new Set(receipts)
       const check = (id: string) => {
         if (ids.has(id) && this.store.im.reportReceiptsDelivered(receipts)) {
@@ -1079,7 +1081,25 @@ export class LocalBotHost {
       this.reportDeliveryListeners.add(check)
       check(receipts[0])
       return () => { this.reportDeliveryListeners.delete(check) }
-    } : undefined)
+    } : undefined
+    // One delivery can settle multiple independent browser scopes.
+    for (const source of packet.sources ?? [packet]) {
+      const { workId, workThreadId, executionTaskId, requestTaskId, incarnation } = source
+      const identity = { id: packet.id, executionTaskId, requestTaskId, incarnation }
+      this.runtime.scheduleWorkBrowserRelease?.(botWorkBrowserScope(workId, botId), packet.id, () => {
+        if (this.stopping) return false
+        const work = this.store.getWork(botId, workId)
+        const delivered = (work.resultPublicationId === messageId && !!work.resultConclusion &&
+          ["ready", "reported"].includes(work.resultConclusion.kind)) ||
+          (work.completionPolicy === "bot_review" && work.boardStatus === "done" && work.timelinePublication?.messageId === messageId)
+        return work.threadId === workThreadId && delivered &&
+          !work.resultReviewState && !work.resultNeedsUser && !work.userControl && !work.deletionPending &&
+          !work.deletionCommitted && !work.dispatchStopped && (!work.conversation || work.conversation.state === "bound") &&
+          !["blocked", "in_review", "cancelled"].includes(work.boardStatus ?? "") && !work.nextWakeupAt &&
+          this.workExecutionStatus(work).phase === "idle" && !this.store.getPendingWorkUserInput(workId) &&
+          this.store.isCurrentWorkResult(work, identity)
+      }, onDelivered)
+    }
   }
   canDispatchWorkResultRepair(taskId: string, incarnation: string): boolean {
     this.workToolSource(taskId)
@@ -2400,7 +2420,7 @@ export class LocalBotHost {
     this.updateImState(() => this.store.im.progress(id, percent))
   }
   settleImFileReceipt(id: string, state: "sent" | "failed" | "unknown", reason?: string, version?: number): void {
-    this.updateImState(() => this.store.im.receipt(id, state, reason, version))
+    this.updateImState(() => this.store.settleImResult(id, () => this.store.im.receipt(id, state, reason, version)))
     if (state === "sent") for (const check of this.reportDeliveryListeners) check(id)
   }
   beginImDelivery(lane?: "text" | "file") {
@@ -2413,7 +2433,7 @@ export class LocalBotHost {
     return this.updateImState(() => this.store.im.mayDeliver(id))
   }
   settleImDelivery(id: string, state: Parameters<BotStore["im"]["delivered"]>[1], reason?: string, rejectedText?: import("../../shared/bots/mock-channel").BotGroupTextRetry): void {
-    this.updateImState(() => this.store.im.delivered(id, state, reason, rejectedText))
+    this.updateImState(() => this.store.settleImResult(id, () => this.store.im.delivered(id, state, reason, rejectedText)))
     if (state === "accepted" || state === "sent") for (const check of this.reportDeliveryListeners) check(id)
   }
   mockBindings(botId: string, before?: string) {

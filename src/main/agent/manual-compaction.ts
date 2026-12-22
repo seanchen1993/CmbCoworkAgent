@@ -10,11 +10,12 @@ import {
 } from "@langchain/langgraph-checkpoint"
 import {
   FORK_DURABLE_TAIL_KEY,
+  checkpointHasPendingGraphWork,
   getForkBoundaryMarker,
   readForkDurableTail,
   readSoleModelRequestError
 } from "../../shared/checkpoint-forkability"
-import { checkpointHasInterrupt } from "../../shared/checkpoint-transcript"
+import { checkpointEndsWithAssistantToolCalls, checkpointHasInterrupt } from "../../shared/checkpoint-transcript"
 import {
   prepareManualCompaction,
   type CmbSummarizationMiddlewareOptions
@@ -23,6 +24,12 @@ import type { LocalSandbox } from "./local-sandbox"
 
 export type ManualCompactionOptions = CmbSummarizationMiddlewareOptions & {
   backend: Pick<LocalSandbox, "stageInternalArtifact">
+}
+
+function isIdleCheckpoint({ checkpoint, metadata, pendingWrites }: CheckpointTuple): boolean {
+  return metadata?.source !== "input" && !pendingWrites?.length &&
+    !checkpointHasInterrupt(checkpoint) && !checkpointHasPendingGraphWork(checkpoint) &&
+    !checkpointEndsWithAssistantToolCalls(checkpoint)
 }
 
 function compactionMetadata(tuple: CheckpointTuple, checkpointId: string): CheckpointMetadata {
@@ -53,7 +60,7 @@ export async function compactIdleThread(
   if (!tuple) return "empty"
   const { checkpoint, pendingWrites } = tuple
   const modelError = readSoleModelRequestError(tuple)
-  if (checkpointHasInterrupt(checkpoint) || (pendingWrites?.length && !modelError))
+  if (!modelError && !isIdleCheckpoint(tuple))
     throw new Error("会话有尚未结束的操作，请处理后再压缩。")
   const state = checkpoint.channel_values
   if (!Array.isArray(state.messages) || !state.messages.length) return "empty"
@@ -71,9 +78,8 @@ export async function compactIdleThread(
     signal.throwIfAborted()
     if (
       latest?.checkpoint.id !== checkpoint.id ||
-      checkpointHasInterrupt(latest.checkpoint) ||
       !isDeepStrictEqual(latest.pendingWrites ?? [], pendingWrites ?? []) ||
-      readSoleModelRequestError(latest) !== modelError
+      (modelError ? readSoleModelRequestError(latest) !== modelError : !isIdleCheckpoint(latest))
     )
       throw new Error("会话内容已变化，请重新压缩。")
     assertCurrent?.()

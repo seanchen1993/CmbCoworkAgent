@@ -979,7 +979,7 @@ describe("M1a 任务看板生命周期", () => {
       botId: f.bot.id, operationId: "chat-assignment", title: "交付检查", goal: "检查审批单"
     }, { taskId: main.id, callId: "dispatch", key: "dispatch" })
     expect(receipt.work).toMatchObject({ projectId: "alpha", spaceId: config.spaceId, entityType: "harness_project", entityId: "alpha", audienceKey: `space:${config.spaceId}`, taskOriginKind: "chat",
-      parentThreadId: main.threadId, completionPolicy: "review_required" })
+      parentThreadId: main.threadId, completionPolicy: "bot_review" })
     expect(f.store.getTask(receipt.task.id).spaceId).toBe(config.spaceId)
     const other = await f.host.sendProjectMessage("beta", { ...input, requestId: "other-request" })
     await vi.waitFor(() => expect(f.controls.has(other.id)).toBe(true))

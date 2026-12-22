@@ -897,7 +897,67 @@ describe("Bot browser ownership and control", () => {
     } finally { run.mockRestore(); vi.useRealTimers() }
   })
 
-  it("returns consecutive script dialogs without trapping the next dialog action behind the scope lock", async () => {
+  it("silently reports delayed alerts on the originating tab once, without blocking further input", async () => {
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const page = context.entries[0]
+    const accept = vi.fn(async () => {})
+    page.emit("dialog", { type: () => "alert", message: () => "Delayed notice", accept })
+    expect(accept).toHaveBeenCalledOnce()
+    expect((await service.preview("a", pageId)).dialogPending).toBe(false)
+    expect(JSON.parse(await service.act("b", { action: "observe" }, signal())).alerts).toBeUndefined()
+    const result = JSON.parse(await service.act("a", {
+      action: "navigate", pageId, url: "https://example.test/next"
+    }, signal()))
+    expect(result.alerts).toEqual(["Delayed notice"])
+    expect(page.goto).toHaveBeenCalledOnce()
+    expect(page.bringToFront).not.toHaveBeenCalled()
+    expect(JSON.parse(await service.act("a", { action: "observe", pageId }, signal())).alerts).toBeUndefined()
+    await service.takeOver("a", pageId)
+    const manual = { type: () => "alert", message: () => "Visible", accept }
+    page.emit("dialog", manual)
+    expect(accept).toHaveBeenCalledOnce()
+    expect((await service.preview("a", pageId)).dialogPending).toBe(true)
+    page.emit("dialogclosed", manual)
+    await service.giveBack("a")
+  })
+
+  it("re-reads a changing snapshot once without replaying the input or retaining stale refs", async () => {
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const page = context.entries[0]
+    page.snapshot.mockClear().mockImplementationOnce(async () => {
+      page.emit("frameattached")
+      return "- button stale [ref=e1]"
+    }).mockResolvedValueOnce("- button current [ref=e2]")
+    const result = JSON.parse(await service.act("a", { action: "click", pageId, role: "button", name: "Go" }, signal()))
+    expect(result.content).toContain("current")
+    expect(result.content).not.toContain("stale")
+    expect(page.click).toHaveBeenCalledOnce()
+    expect(page.snapshot).toHaveBeenCalledTimes(2)
+    page.snapshot.mockClear().mockImplementation(async () => {
+      page.emit("framenavigated")
+      return "still moving"
+    })
+    await expect(service.act("a", { action: "observe", pageId }, signal())).rejects.toThrow("观察期间页面已改变")
+    expect(page.snapshot).toHaveBeenCalledTimes(2)
+  })
+
+  it("does not restart an observation after a takeover or for a stale cursor", async () => {
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const page = context.entries[0]
+    page.snapshot.mockClear()
+    await expect(service.act("a", { action: "observe", pageId, cursor: "expired:3" }, signal())).rejects.toThrow("游标")
+    expect(page.snapshot).not.toHaveBeenCalled()
+    let takeover: Promise<void> | undefined
+    page.snapshot.mockImplementationOnce(async () => {
+      takeover = service.takeOver("a", pageId)
+      return "old"
+    })
+    await expect(service.act("a", { action: "observe", pageId }, signal())).rejects.toThrow("控制权")
+    await takeover
+    expect(page.snapshot).toHaveBeenCalledOnce()
+  })
+
+  it("acknowledges a notice after an authorized decision and waits for the same input to finish", async () => {
     const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
     const page = context.entries[0], finish = deferred()
     const second = { type: () => "alert", message: () => "Second", accept: async () => { page.emit("dialogclosed", second); finish.resolve() } }
@@ -909,8 +969,10 @@ describe("Bot browser ownership and control", () => {
     })
     try {
       expect(JSON.parse(await service.act("a", { action: "evaluate", pageId, function: "() => { confirm('First'); alert('Second'); return 'done' }" }, signal())).dialog.message).toBe("First")
-      expect(JSON.parse(await service.act("a", { action: "dialog", pageId, accept: true }, signal())).dialog.message).toBe("Second")
-      expect(JSON.parse(await service.act("a", { action: "dialog", pageId, accept: true }, signal())).pageId).toBe(pageId)
+      const resumed = JSON.parse(await service.act("a", { action: "dialog", pageId, accept: true }, signal()))
+      expect(resumed).toMatchObject({ pageId, alerts: ["Second"] })
+      expect(resumed.dialog).toBeUndefined()
+      expect(run).toHaveBeenCalledOnce()
       expect(page.closed).toBe(false)
     } finally { run.mockRestore() }
   })
@@ -919,14 +981,14 @@ describe("Bot browser ownership and control", () => {
     const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
     const page = context.entries[0], finish = deferred()
     const first = { type: () => "confirm", message: () => "First" }
-    const second = { type: () => "alert", message: () => "Second" }
+    const second = { type: () => "prompt", message: () => "Second" }
     const run = vi.spyOn(OwnedPageAutomation.prototype, "run").mockImplementationOnce(async () => {
       page.emit("dialog", first)
       await finish.promise
       return []
     })
     try {
-      await service.act("a", { action: "evaluate", pageId, function: "async () => { confirm('First'); await someWork(); alert('Second') }" }, signal())
+      await service.act("a", { action: "evaluate", pageId, function: "async () => { confirm('First'); await someWork(); prompt('Second') }" }, signal())
       page.emit("dialogclosed", first)
       const clicking = service.act("a", { action: "click", pageId, role: "button", name: "Submit" }, signal())
       // Let the requested input reach the previous-operation wait.
@@ -1613,7 +1675,9 @@ describe("Bot browser ownership and control", () => {
           waiting
         )
         await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(true))
-      } else await service.takeOver("a", second.pageId)
+        expect(context.entries[1].bringToFront).not.toHaveBeenCalled()
+      }
+      await service.takeOver("a", second.pageId)
       try {
         const before = await service.preview("a")
         expect(before.pageId).toBe(second.pageId)
@@ -2121,6 +2185,8 @@ describe("Bot browser ownership and control", () => {
     )
     await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(true))
     try {
+      expect(context.entries[1].bringToFront).not.toHaveBeenCalled()
+      await service.takeOver("a", second.pageId)
       expect(context.entries[1].bringToFront).toHaveBeenCalledTimes(1)
       hidden!(context.entries[1], (await service.preview("a", second.pageId)).generation)
       const cardState = await service.preview("a")
@@ -2235,6 +2301,9 @@ describe("Bot browser ownership and control", () => {
       })
     await waiting
     const before = await service.preview("a")
+    expect(context.entries[0].bringToFront).not.toHaveBeenCalled()
+    await service.takeOver("a", pageId)
+    hidden!(context.entries[0], before.generation)
     await service.takeOver("a", pageId)
     const after = await service.preview("a")
     expect(after.generation).toBe(before.generation)
@@ -2322,6 +2391,8 @@ describe("Bot browser ownership and control", () => {
     await expect(
       service.act("b", { action: "request_help", instruction: "另一 Bot" }, signal())
     ).rejects.toThrow()
+    expect(context.entries[0].bringToFront).not.toHaveBeenCalled()
+    await service.takeOver("a", pageId)
     expect(context.entries[0].bringToFront).toHaveBeenCalledTimes(1)
     expect((await service.preview("a")).helpInstruction).toBe("完成合成页面确认")
     context.entries[0].address = "https://example.test/confirmed"
@@ -2372,7 +2443,7 @@ describe("Bot browser ownership and control", () => {
     await service.giveBack("a", lease.generation)
     expect((await service.preview("a")).control).toBe("bot")
   })
-  it("rejects help on foreign targets and aborts the wait without replaying browser input", async () => {
+  it.each([false, true])("cancels help without replaying input or stranding unopened pages (opened=%s)", async (opened) => {
     await expect(
       service.act("a", { action: "request_help", instruction: "确认" }, signal())
     ).rejects.toThrow("先观察")
@@ -2391,13 +2462,15 @@ describe("Bot browser ownership and control", () => {
     )
     const rejected = expect(help).rejects.toThrow("cancel help")
     await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(true))
+    expect(context.entries[0].bringToFront).not.toHaveBeenCalled()
+    if (opened) await service.takeOver("a", pageId)
     controller.abort(new Error("cancel help"))
     await rejected
     expect(waiting).toHaveBeenLastCalledWith(false)
     expect(context.entries[0].click).not.toHaveBeenCalled()
     // Cancellation leaves the user's active browser alone until they explicitly return it.
-    expect((await service.preview("a")).control).toBe("human")
-    await service.giveBack("a")
+    expect((await service.preview("a")).control).toBe(opened ? "human" : "bot")
+    if (opened) await service.giveBack("a")
   })
   it("keeps group member pages separate, restricts uploads to group files and retires the whole group", async () => {
     const group = join(directory, "group-g"),
@@ -2457,7 +2530,7 @@ describe("Bot browser ownership and control", () => {
         new Error("Protocol error (Page.handleJavaScriptDialog): No dialog is showing")
       )
     page.click.mockImplementationOnce(async () => {
-      page.emit("dialog", { type: () => "alert", message: () => "Synthetic", accept })
+      page.emit("dialog", { type: () => "confirm", message: () => "Synthetic", accept })
     })
     const opened = JSON.parse(
       await service.act("a", { action: "click", role: "button", name: "Submit" }, signal())
@@ -3438,6 +3511,8 @@ it.each([undefined, "skipped"] as const)(
       void help.catch(() => {})
       await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(true))
       const direct = await service.preview(botImBrowserScope(dm.id, owner.id))
+      expect(context.entries[1].bringToFront).not.toHaveBeenCalled()
+      await service.takeOver(owner.id, page.pageId)
       hidden!(context.entries[1], direct.generation)
       await new Promise((resolve) => setImmediate(resolve))
       const view = await service.preview(owner.id)

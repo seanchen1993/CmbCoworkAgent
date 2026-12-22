@@ -175,6 +175,33 @@ it("uses the last meaningful update across checks and shows a single progress su
   expect(recentWorkEvents(published, [], "").map(event => event.label)).toEqual(["已回传主对话", "创建任务"])
 })
 
+it("links both timelines to the same combined answer without duplicating the lead's summary", () => {
+  const receipt = { messageId: "published", publishedAt: 19, combinedCount: 2, summary: "First result" }
+  for (const lead of [true, false]) {
+    const summary = lead ? receipt.summary : "Second result"
+    const item: BotWorkItem = { ...work, id: lead ? "w" : "w2", boardStatus: "in_review",
+      resultPublicationId: lead ? receipt.messageId : undefined, timelinePublication: receipt,
+      resultConclusion: lead ? { kind: "reported", summary: receipt.summary } : undefined,
+      lastCheck: { status: "ready_for_review", checkedAt: 19, summary } }
+    expect(recentWorkEvents(item, [], "")).toMatchObject([
+      { label: "已回传主对话", time: 19, messageId: "published", text: undefined },
+      { label: "待验收", text: summary, tone: "review" },
+      { label: "创建任务" }
+    ])
+  }
+})
+
+it("keeps one acceptance event even when the activity preview was clipped", () => {
+  const summary = "完整的交付说明".repeat(30)
+  const submission: BotWorkItem = { ...work, boardStatus: "in_review", resultPublicationId: undefined, resultConclusion: undefined,
+    recentProgress: { status: "ready_for_review", checkedAt: 21, summary: summary.slice(0, 80) },
+    reviewInfo: { kind: "delivery", summary, sinceAt: 21 } }
+  expect(recentWorkEvents(submission, [], "")).toMatchObject([{ label: "待验收", text: summary }, { label: "创建任务" }])
+  expect(recentWorkEvents({ ...submission, completionPolicy: "bot_review", state: "completed", boardStatus: "done",
+    reviewInfo: null, closedAt: 21, recentProgress: { status: "progressed", checkedAt: 21, summary } }, [], ""))
+    .toMatchObject([{ label: "已完成", text: summary }, { label: "创建任务" }])
+})
+
 it("keeps one actionable reason per event and preserves distinct results", () => {
   const blocked: BotWorkItem = { ...work, boardStatus: "blocked", executionState: "failed",
     blockedInfo: { kind: "execution_failed", reason: "需要恢复查询权限", sinceAt: 35 },

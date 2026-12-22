@@ -298,20 +298,21 @@ async function executeTask(taskId: string): Promise<void> {
 
     broadcastToChannel(channel, { type: "started" })
 
-    // An explicit Ultra schedule must run on Ultra. Pinned routing checks the
-    // service window at execution time, including for reminders and Run Now.
-    const scheduledUltra = task.modelId === `builtin:${IDLE_ULTRA_MODEL_ID}`
+    // An inherited Ultra id records the creating conversation, not a model pin.
+    const ultra = task.modelId === `builtin:${IDLE_ULTRA_MODEL_ID}`
+    const routingMode = ultra && task.modelSource === "user" ? "pinned" : getGlobalRoutingMode()
+    const requestedModelId = ultra && routingMode === "auto" ? undefined : task.modelId || undefined
     routingResult = await resolveModel({
       taskSource: schedulerSource,
       message: task.prompt,
       threadId,
-      requestedModelId: task.modelId || undefined,
-      routingMode: scheduledUltra ? "pinned" : getGlobalRoutingMode()
+      requestedModelId,
+      routingMode
     }).catch((error) => {
-      if (scheduledUltra) throw error
+      if (ultra && routingMode === "pinned") throw error
       return null
     })
-    const effectiveModelId = routingResult?.resolvedModelId ?? task.modelId ?? undefined
+    const effectiveModelId = routingResult?.resolvedModelId ?? requestedModelId
 
     // Persist routing decision for thread continuity
     if (routingResult) rememberRoutingDecision(threadId, routingResult)

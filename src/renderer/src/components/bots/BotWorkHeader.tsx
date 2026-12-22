@@ -2,7 +2,7 @@ import { ModelSwitcher } from "@/components/chat/ModelSwitcher"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
-import { resolveBotWorkStatus } from "@/lib/bot/work-status"
+import { isWorkLifecycleBusy, resolveBotWorkStatus } from "@/lib/bot/work-status"
 import { BotWorkStatus } from "./BotWorkStatus"
 import { useRef, useState, type ReactNode } from "react"
 import { ArrowUpRight, Check, MoreHorizontal, Pencil, RotateCcw } from "lucide-react"
@@ -52,14 +52,7 @@ export function BotWorkHeader({
   }
   const [error, setError] = useState<string>()
   const operation = useRef<{ fingerprint: string; id: string } | undefined>(undefined)
-  const busy =
-    ["running", "queued", "waiting_user"].includes(work.executionState ?? "") ||
-    ["checking", "executing", "waiting"].includes(work.resultReviewState ?? "") ||
-    Boolean(work.pendingApprovalRequestId) ||
-    work.backgroundBusy ||
-    work.pendingPeers > 0 ||
-    work.execution?.runActive === true ||
-    Boolean(work.execution && Object.values(work.execution.background).some(Boolean))
+  const busy = isWorkLifecycleBusy(work)
   const confirm = work.boardStatus === "in_review" && !resume && !busy
   const entrance = controller.current.current.audience
   const current = () =>

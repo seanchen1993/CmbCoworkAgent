@@ -32,7 +32,7 @@ export interface BotWorkWorkspacePort {
 export const BOT_WORK_BOARD_STATUSES = ["todo", "in_progress", "in_review", "blocked", "done", "cancelled"] as const
 export type BotWorkBoardStatus = (typeof BOT_WORK_BOARD_STATUSES)[number]
 export type BotWorkActiveBoardStatus = Exclude<BotWorkBoardStatus, "done" | "cancelled">
-export type BotWorkCompletionPolicy = "review_required" | "chat_continuous" | "auto_on_criteria"
+export type BotWorkCompletionPolicy = "review_required" | "bot_review" | "chat_continuous" | "auto_on_criteria"
 export type BotWorkCompletionRule = { kind: "feature_all_done" | "external_verifier"; verifierId?: string; params?: Record<string, unknown> }
 export type BotWorkLastCheck = {
   checkedAt: number
@@ -177,6 +177,7 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
   /** Durable deletion is complete. The row may still be read for historical receipts. */
   deletionCommitted?: boolean
   resultReviewState?: "executing" | "waiting" | "checking" | "interrupted"
+  combiningResults?: boolean
   /** Brief text from the current published result that needs a user decision. */
   resultNeedsUser?: string
   /** Acknowledged message in this work's parent chat, for direct navigation. */
@@ -211,7 +212,7 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
 }
 export interface BotWorkItem extends BotWorkSummary {
   /** Display-only receipt. Closing a task does not reopen publication or sharing permissions. */
-  timelinePublication?: { messageId: string; publishedAt: number; summary: string }
+  timelinePublication?: { messageId: string; publishedAt: number; summary: string; combinedCount?: number }
   resultConclusion?: NonNullable<BotWorkSummary["resultConclusion"]> & {
     /** Full delivery text when it differs from the preview, included only on detail reads. */
     detail?: string
@@ -276,16 +277,17 @@ export function isAppGroupWorkRequest(task: BotTask, work: BotWorkItem): boolean
     task.threadContext?.groupScopeId === scope && work.audienceKey === `im:${scope}`
 }
 
-/** Only a desktop work whose composer is currently controlled by the user. */
+/** Shared desktop work and settled legacy takeovers use the same composer. */
 export function canCompactBotWork(work: BotWorkItem): boolean {
-  return !work.source && work.audienceKey === "desktop" && work.threadInitialized &&
-    work.state === "active" && !work.deletionPending && !work.deletionCommitted &&
-    (!work.conversation || work.conversation.state === "bound") &&
-    !!work.userControl && !work.userControl.stopping && !work.userControl.settling
+  return !work.source && !work.spaceId && work.audienceKey === "desktop" && work.threadInitialized &&
+    work.state === "active" && !botWorkInputBlockedReason(work) && !work.userControl?.settling
 }
+
 /** The parent freezes delivery requirements at dispatch. It cannot choose another audience. */
 export interface BotResultDelivery {
   review?: "independent" | "combine"
+  /** The requester reserved final acceptance. Separate from permission to send. */
+  requireUserReview?: boolean
   confirmBeforeSending?: boolean
   requiredFiles?: string[]
   allowInterim?: boolean

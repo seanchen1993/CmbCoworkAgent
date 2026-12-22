@@ -48,6 +48,50 @@ async function seed(saver: MemorySaver, extra: Record<string, unknown> = {}) {
 }
 
 describe("manual /compact", () => {
+  it.each([
+    "input", "__start__", "branch:to:tools", "branch:to:model_request", "join:tools",
+    "__pregel_tasks", "pending_sends", "tool_calls"
+  ])("refuses unfinished %s even before any pending writes", async (kind) => {
+    const saver = new MemorySaver()
+    const { options, invoke, write } = fixture()
+    const cp = emptyCheckpoint()
+    cp.channel_values = { messages: [new HumanMessage("目标"), new AIMessage("上轮回答")] }
+    if (kind === "__pregel_tasks") cp.channel_values[kind] = [[], [{ node: "tools" }]]
+    else if (kind === "tool_calls")
+      cp.channel_values.messages = [new AIMessage({ content: "", tool_calls: [{ name: "read", args: {}, id: "1" }] })]
+    else if (kind !== "input" && kind !== "pending_sends") cp.channel_values[kind] = null
+    await saver.put(config, cp, { source: kind === "input" ? "input" : "loop", step: 2, parents: {} })
+    if (kind === "pending_sends") {
+      // Current savers drop this legacy top-level field on put. Simulate reading an older row.
+      const legacy = (await saver.getTuple(config))!
+      Object.assign(legacy.checkpoint, { pending_sends: [{ node: "tools" }] })
+      vi.spyOn(saver, "getTuple").mockResolvedValueOnce(legacy)
+    }
+    await expect(
+      compactIdleThread(saver, threadId, "", controller().signal, async () => options)
+    ).rejects.toThrow("尚未结束")
+    expect(invoke).not.toHaveBeenCalled()
+    expect(write).not.toHaveBeenCalled()
+    expect((await saver.getTuple(config))?.checkpoint.id).toBe(cp.id)
+  })
+
+  it("rechecks graph activity before committing an already staged summary", async () => {
+    const saver = new MemorySaver()
+    const id = await seed(saver)
+    const { options, write, rollback } = fixture()
+    write.mockImplementationOnce(async () => {
+      const { checkpoint } = (await saver.getTuple(config))!
+      checkpoint.channel_values.__start__ = { messages: [new HumanMessage("继续")] }
+      await saver.put(config, checkpoint, { source: "input", step: 2, parents: {} })
+      return rollback
+    })
+    await expect(
+      compactIdleThread(saver, threadId, "", controller().signal, async () => options)
+    ).rejects.toThrow("已变化")
+    expect(rollback).toHaveBeenCalledOnce()
+    expect((await saver.getTuple(config))?.checkpoint.id).toBe(id)
+  })
+
   it("keeps a completed turn forkable at the new SQLite checkpoint without duplicating the turn", async () => {
     const dir = await mkdtemp(join(tmpdir(), "manual-fork-"))
     const saver = new SqlJsSaver(join(dir, "checkpoint.db"))

@@ -62,6 +62,7 @@ export function CreateScheduledTaskDialog(props: {
   const [prompt, setPrompt] = useState("")
   const [taskType, setTaskType] = useState<ScheduledTaskType>("action")
   const [modelId, setModelId] = useState<string>("")
+  const [modelChanged, setModelChanged] = useState(false)
   const [workDir, setWorkDir] = useState<string>("")
   const [frequency, setFrequency] = useState<ScheduledTaskFrequency>("manual")
   const [intervalMinutes, setIntervalMinutes] = useState(5)
@@ -73,6 +74,7 @@ export function CreateScheduledTaskDialog(props: {
 
   useEffect(() => {
     if (!open) return
+    setModelChanged(false)
     let cancelled = false
     Promise.all([window.api.models.list(), window.api.models.getDefault()])
       .then(([configs, defaultModelId]) => {
@@ -147,6 +149,7 @@ export function CreateScheduledTaskDialog(props: {
         prompt: prompt.trim(),
         taskType,
         modelId: modelId || null,
+        modelSource: !editTask || modelChanged ? "user" : undefined,
         workDir: workDir || null,
         frequency,
         intervalMinutes: frequency === "interval" ? intervalMinutes : null,
@@ -171,6 +174,7 @@ export function CreateScheduledTaskDialog(props: {
     prompt,
     taskType,
     modelId,
+    modelChanged,
     workDir,
     frequency,
     intervalMinutes,
@@ -261,7 +265,10 @@ export function CreateScheduledTaskDialog(props: {
             </label>
             <select
               value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
+              onChange={(e) => {
+                setModelId(e.target.value)
+                setModelChanged(true)
+              }}
               className={selectClass}
             >
               {models.length === 0 && <option value="">请先在设置中配置模型</option>}

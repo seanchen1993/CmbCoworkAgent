@@ -3006,6 +3006,7 @@ export function upsertScheduledTask(
     prompt: config.prompt.trim(),
     taskType: config.taskType ?? existing?.taskType ?? "action",
     modelId: config.modelId,
+    modelSource: config.modelSource ?? (existing && existing.modelId === config.modelId ? existing.modelSource : undefined),
     workDir: config.workDir,
     imDeliveryContext: config.imDeliveryContext ?? existing?.imDeliveryContext ?? null,
     frequency: config.frequency,

@@ -3153,7 +3153,7 @@ button.bot-json-caret:focus-visible {
   font-size: 13px;
   transition: color 150ms;
 }
-.bot-exchange-link:hover {
+button.bot-exchange-link:hover {
   color: var(--bot-text);
 }
 .bot-routine-event {

@@ -1321,6 +1321,20 @@ async function assertValidForkOverrides(
   }
 }
 
+/** Reading history alone does not authorize summarizing or replacing its checkpoint. */
+function readCompactionThread(threadId: string, workId?: string) {
+  const row = getThreadCore(threadId)
+  if (!row) throw new Error("会话不存在。")
+  const metadata = parseThreadMetadata(row.metadata)
+  if (metadata.remoteState === "historical" || metadata.remoteReadOnly === true || metadata.targetKind === "inbox")
+    throw new Error("只读会话不支持手动压缩。")
+  if (workId && (metadata.botWorkId !== workId || metadata.botGroupId != null))
+    throw new Error("任务和会话不匹配，请重新打开任务。")
+  if (!workId && (metadata.botHostId === "local" || hasBotWorkMetadata(metadata) || findBotWorkThreadOwner(threadId)))
+    throw new Error("当前 Bot 会话不支持手动压缩。")
+  return { row, metadata }
+}
+
 interface ThreadForkBusyInput {
   threadId: string
   workspacePath?: string | null
@@ -3646,14 +3660,9 @@ export function registerThreadHandlers(
     const busy = "会话仍在运行或等待处理，请结束后再压缩。"
     const controller = new AbortController()
     const operation = tryBackgroundThreadMutationLock(threadId, async () => {
-      const row = getThreadCore(threadId)
-      if (!row) throw new Error("会话不存在。")
-      const metadata = parseJsonObject(row.metadata) ?? {}
       const workId = request.botWorkId
-      if (workId && (metadata.botWorkId !== workId || metadata.botGroupId != null))
-        throw new Error("任务和会话不匹配，请重新打开任务。")
-      if (!workId && (metadata.botHostId === "local" || hasBotWorkMetadata(metadata) || findBotWorkThreadOwner(threadId)))
-        throw new Error("当前 Bot 会话不支持手动压缩。")
+      const { row, metadata } = readCompactionThread(threadId, workId)
+      const incarnation = captureThreadIncarnation(row)
       const workspacePath = typeof metadata.workspacePath === "string" ? metadata.workspacePath : undefined
       if (hasActiveAgentRun(threadId) || getActiveAgentRunSettlement(threadId) ||
           isExternallyManagedThreadRunBusy(threadId, metadata) ||
@@ -3669,7 +3678,12 @@ export function registerThreadHandlers(
           if (!workspacePath) throw new Error("请先选择会话的工作目录。")
           return manualCompactionOptions(threadId, workspacePath, scope.modelId,
             messages => attachmentArchiveHistory(threadId, messages, scope.inputs), scope.contextBudgetTokens)
-        }, scope.assertCurrent
+        }, () => {
+          const current = readCompactionThread(threadId, workId)
+          if (!matchesThreadIncarnation(current.row, incarnation) || current.metadata.workspacePath !== workspacePath)
+            throw new Error("会话或工作目录已变化，请重新压缩。")
+          scope.assertCurrent?.()
+        }
       ), controller.signal)
       if (workId) return withWorkCompaction(threadId, workId, row, compact)
       return compact({

@@ -59,7 +59,7 @@ function renderPreview(
     children: createElement(TooltipProvider, null, createElement(BotWorkPreview, {
       client: { markRead: vi.fn() }, foreground: true,
       work, title: work.title, directoryError: null, activeTask, timeline,
-      onDismiss() {}, onOpen() {}, onOpenMain() {}, onReference() {}, onRetry() {}
+      onDismiss() {}, onOpen() {}, onOpenMain() {}, onReference() {}, onRefresh() {}
     }))
   }))
 }

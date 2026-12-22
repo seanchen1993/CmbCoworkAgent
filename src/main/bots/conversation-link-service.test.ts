@@ -224,7 +224,7 @@ describe("trusted local conversation handshake", () => {
     expect(getLocalThreadRunLease(id)).toBeFalsy()
   })
 
-  it("compacts the same controlled work before and after opening it in the workbench", async () => {
+  it.each([false, true])("compacts desktop work before and after opening it in the workbench (legacy takeover=%s)", async (legacy) => {
     const x = fixture()
     const { work, task } = x.store.createWork({
       botId: x.bot.id, operationId: "native", title: "Native work", goal: "Continue"
@@ -242,11 +242,11 @@ describe("trusted local conversation handshake", () => {
       scope.assertCurrent()
       return scope.modelId
     })
-    await expect(compact()).rejects.toThrow("控制")
-    x.host.changeWorkControl({
+    if (legacy) x.host.changeWorkControl({
       botId: work.botId, workId: work.id, action: "take", operationId: "take-work",
       expectedVersion: x.host.getWork(work.botId, work.id).version
     })
+    expect(!!x.host.getWork(work.botId, work.id).userControl).toBe(legacy)
     await expect(compact()).resolves.toBe(x.bot.modelRef)
     await exposeWorkConversation(x.host, work.botId, work.id)
     const boundRow = f.rows.get(threadId)!

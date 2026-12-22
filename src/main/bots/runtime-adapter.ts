@@ -1983,10 +1983,14 @@ export function createLocalBotRunPort(
                   independentFile: resultContext.delivery?.review === "independent" ? await resultAccess?.readIndependentFile() : undefined,
                   missingRequestedFiles: resultContext.missingFiles,
                   selectionReason: resultContext.selectionReason,
-                  combinedResults: resultContext.combinedResults?.map(({ workId: _workId, ...member }) => member),
+                  ...(resultContext.completionCandidates?.length ? {
+                    completionCandidates: resultContext.completionCandidates.map(({ workId, title, expectedVersion }) =>
+                      ({ workId, title, expectedVersion }))
+                  } : {}),
+                  combinedResults: resultContext.combinedResults,
                   requests: resultContext.requests,
                   requestsOmitted: resultContext.requestsOmitted,
-                  outcome: resultContext.outcome,
+                  outcome: { ...resultContext.outcome, workId: resultContext.work.id },
                   remainingFollowUps: resultContext.remainingRepairs,
                   services: resultContext.services
                 })
@@ -2049,6 +2053,9 @@ export function createLocalBotRunPort(
                 (copiedChat.next ? "\nRead other messages in this same copy with bot_group_chat_history." : "")
               : "") +
             (communication ? buildBotTurnContext(task, promptMemories, undefined, resultContext?.delivery?.review) : "") +
+            (resultContext?.completionCandidates?.length
+              ? "\n\nReview each completionCandidate against the original request and corrections. Before the final answer, call bot_work_complete once for each satisfactory submission using its workId, expectedVersion and a distinct requestKey. The host closes it only after delivery. Leave incomplete, ongoing, uncertain or user-reserved work open. Reporting a result alone never closes a task."
+              : "") +
             (resultAccess?.fileChoices?.length && !resultContext?.selectionReason
               ? "\n\nThe files in fileChoices are staged in the task. For attachments the user requested, select their evidenceIds with bot_work_result_select_files before replying. Leave all other files in the task."
               : "") +

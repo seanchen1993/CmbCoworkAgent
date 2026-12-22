@@ -64,7 +64,8 @@ export function BotWorkTimeline({
   const next = nextWorkFollowup(work, schedules)
   const [files, setFiles] = useState<{ message: string; names: string[] }>()
   const { botId, id, audienceKey } = work
-  const result = work.resultPublicationId ?? work.timelinePublication?.messageId
+  // A sibling can locate the combined reply but does not own its sharing or file permissions.
+  const result = work.resultPublicationId ?? (work.timelinePublication?.combinedCount ? undefined : work.timelinePublication?.messageId)
   useEffect(() => {
     if (!result || !client.im?.shareDetails) return
     let active = true

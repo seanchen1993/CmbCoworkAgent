@@ -2245,7 +2245,7 @@ describe("read-only scheduled work observations", () => {
     const waiting = f.store.changeWork(f.bot.id, f.work.id, f.store.getWork(f.bot.id, f.work.id).version,
       source.callId, "continue", source)
     expect(waiting).toMatchObject({ executionState: "interrupted", resultReviewState: "waiting" })
-    expect.soft(resolveBotWorkStatus(waiting).label).toBe("已阻塞 · 排队中")
+    expect.soft(resolveBotWorkStatus(waiting).label).toBe("已阻塞 · 等待核查")
     f.store.settle(user.id, "completed", null)
     f.store.flushReplies()
     const resumed = f.store.nextQueued([])!
@@ -2255,7 +2255,7 @@ describe("read-only scheduled work observations", () => {
     f.store.transition(resumed.id, "running")
     const checking = f.store.getWork(f.bot.id, f.work.id)
     expect(checking).toMatchObject({ executionState: "interrupted", resultReviewState: "checking" })
-    expect.soft(resolveBotWorkStatus(checking).label).toBe("已阻塞 · 正在执行")
+    expect.soft(resolveBotWorkStatus(checking).label).toBe("已阻塞 · 核查中")
     expect(f.store.getWorkResultReview(resumed.id)?.outcome.state).toBe("interrupted")
     const summary = kind === "ready" ? "The saved report checks out" : "The saved report is missing its final page"
     expect(f.store.commitWorkResultReview(resumed.id,

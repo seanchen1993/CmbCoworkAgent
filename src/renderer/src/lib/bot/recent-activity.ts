@@ -205,8 +205,9 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
   const status = latest.status
   const receipt = work.timelinePublication
   const messageId = work.resultPublicationId ?? receipt?.messageId
+  const combined = (receipt?.combinedCount ?? 0) > 1
   const publishedText = messageId && visible(work.resultNeedsUser || work.resultConclusion?.summary || receipt?.summary || "")
-  if (publishedText) {
+  if (publishedText || combined) {
     // Older hosts may only have a matching parent turn. A new discussion must
     // not change the timestamp on an existing receipt.
     const delivery = receipt ? undefined : tasks.find(task => task.requestId === messageId &&
@@ -215,10 +216,14 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
     const time = receipt?.publishedAt ?? delivery?.updatedAt ?? work.activity?.updatedAt ?? work.lastExecution?.updatedAt ?? work.updatedAt
     events.push({ id: "result", time,
       label: work.resultNeedsUser ? "需要确认" : work.resultConclusion?.kind === "blocked" ? "成果待核对" : "已回传主对话",
-      text: publishedText, messageId })
+      // A combined reply has one anchor. Keep each task's own summary in its progress event.
+      text: combined ? undefined : publishedText, messageId })
   }
-  const update = progress && visible(progress.summary)
-  if (progress && update && update !== publishedText) {
+  const reviewing = work.boardStatus === "in_review" && progress?.status === "ready_for_review"
+  // The activity preview can be clipped while the review keeps the complete text of the same submission.
+  const update = progress && visible((reviewing && work.reviewInfo?.summary) || progress.summary)
+  const autoClosed = work.state === "completed" && work.completionPolicy === "bot_review" && progress?.status === "progressed"
+  if (!autoClosed && progress && update && (combined || update !== publishedText)) {
     const label = progress.status === "waiting_external" ? "等待外部处理"
       : progress.status === "ready_for_review" ? "待验收"
       : progress.status === "failed" ? "遇到问题" : "最新进展"
@@ -226,7 +231,7 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
       tone: progress.status === "failed" ? "error" : progress.status === "ready_for_review" ? "review" : "idle" })
   }
   // Keep the linked result when it already conveys the same update or question.
-  const distinctDetail = latest.detail !== status.label && latest.detail !== publishedText && latest.detail !== update
+  const distinctDetail = !reviewing && latest.detail !== status.label && latest.detail !== publishedText && latest.detail !== update
   const needsAction = status.tone === "error" || status.tone === "attention"
   const showStatus = work.state === "completed" || status.tone === "active" ||
     status.icon === "queued" || status.icon === "stopped"
@@ -238,7 +243,7 @@ export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], g
     const time = work.boardStatus === "blocked" && work.blockedInfo?.kind === "execution_failed"
       ? work.blockedInfo.sinceAt : latest.time
     events.push({ id: "state", time, label: status.label, tone: status.icon === "review" ? "review" : status.tone,
-      text: distinctDetail ? latest.detail : undefined })
+      text: autoClosed ? update ?? undefined : distinctDetail ? latest.detail : undefined })
   }
   return events.sort((a, b) => b.time - a.time || Number(a.id === "start") - Number(b.id === "start"))
 }

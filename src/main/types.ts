@@ -682,6 +682,8 @@ export interface ScheduledTask {
   prompt: string
   taskType: ScheduledTaskType // "action" = agent 执行操作, "reminder" = 暖心提醒
   modelId: string | null
+  /** Older schedules lack provenance and retain the global routing policy. */
+  modelSource?: "user" | "conversation"
   workDir: string | null
   imDeliveryContext: ScheduledTaskImDeliveryContext | null
   frequency: ScheduledTaskFrequency
@@ -704,6 +706,7 @@ export interface ScheduledTaskUpsert {
   prompt: string
   taskType?: ScheduledTaskType
   modelId: string | null
+  modelSource?: ScheduledTask["modelSource"]
   workDir: string | null
   imDeliveryContext?: ScheduledTaskImDeliveryContext | null
   frequency: ScheduledTaskFrequency

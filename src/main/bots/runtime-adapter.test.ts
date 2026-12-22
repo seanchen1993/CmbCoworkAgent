@@ -2161,7 +2161,7 @@ describe("Bot Runtime integration", () => {
     } finally { lease.release(); db.close() }
   })
 
-  it.each(["chat_continuous", "review_required", "auto_on_criteria"] as const)(
+  it.each(["chat_continuous", "review_required", "bot_review", "auto_on_criteria"] as const)(
     "keeps outcome-tool registration and the simulated channel allowlist aligned for %s across turns",
     async completionPolicy => {
       const source = { bindingId: "binding", grantVersion: 1, conversationId: "chat", audienceKey: "mock-chat",
@@ -9643,7 +9643,9 @@ it.each([false, true])("uses the normal parent result turn and its final receipt
   const result = { work: linked, incarnation: verifiedWorkResultThread(linked).incarnation,
     requests: [{ id: "original", text: "Prepare report" }], outcome: { state: "completed", text: "Report created", truncated: false },
     retainedFiles: { names: ["report.md"], hasMore: false },
-    requestsOmitted: true, remainingRepairs: 2, services: { items: [], truncated: false } }
+    requestsOmitted: true, remainingRepairs: 2, services: { items: [], truncated: false },
+    combinedResults: [{ workId: "other", title: linked.title, state: "completed", text: "Other report" }],
+    completionCandidates: [{ workId: linked.id, title: linked.title, expectedVersion: 2, executionTaskId: "execution" }] }
   fixture.resultContext.mockReturnValueOnce(result).mockReturnValue(continued ? undefined : result)
   const returned: BotTask = { ...task, origin: { kind: "work_result", workId: linked.id,
     workThreadId: linked.threadId, workTitle: linked.title, executionTaskId: "execution", executionState: "completed",
@@ -9653,7 +9655,10 @@ it.each([false, true])("uses the normal parent result turn and its final receipt
   expect(fixture.start).toHaveBeenCalledTimes(1)
   const [request, , context] = fixture.start.mock.calls[0]
   expect(JSON.parse(request.message)).toMatchObject({ kind: "host_work_result", requests: result.requests,
-    requestsOmitted: true, outcome: result.outcome, retainedFiles: result.retainedFiles })
+    requestsOmitted: true, outcome: { ...result.outcome, workId: linked.id }, combinedResults: result.combinedResults,
+    retainedFiles: result.retainedFiles })
+  expect(JSON.parse(request.message).completionCandidates).toEqual([{ workId: linked.id, title: linked.title, expectedVersion: 2 }])
+  expect(context.botTurnContext.text).toContain("bot_work_complete")
   expect(context.remotePolicy?.allowedToolNames).toBeUndefined()
   expect(context.botTurnContext?.event).toBe("task_result_review")
   expect(context.additionalTools).toEqual(expect.arrayContaining([{ name: "bot_work_result_continue" }, "works"]))

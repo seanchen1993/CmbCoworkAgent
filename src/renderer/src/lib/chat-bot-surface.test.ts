@@ -4,6 +4,9 @@ import { parseCompactCommand } from "../../../shared/context-compaction-events"
 import { attachmentSourceBudgetError } from "../../../shared/file-attachment"
 import { botSubmissionParts, clearBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { readFileSync } from "node:fs"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { ContextCompactionCard } from "../components/chat/ContextCompactionCard"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import type { FileAttachment } from "../../../shared/file-attachment"
@@ -65,6 +68,17 @@ const forkStore = (
     (node) => ts.isPropertyAssignment(node) && node.name.getText(store) === "forkThread"
   ) as ts.PropertyAssignment
 ).initializer
+
+it.each(["bot", "chat"] as const)("allows cancellation only for running manual compaction on %s", surface => {
+  const render = (phase: "started" | "completed" | "failed", manualThreadId?: string) =>
+    renderToStaticMarkup(createElement(ContextCompactionCard, {
+      surface, compaction: { id: "run", phase, manualThreadId, startedAt: Date.now() }
+    }))
+  expect(render("started", "thread")).toContain("取消压缩")
+  expect(render("started")).not.toContain("取消压缩")
+  expect(render("completed", "thread")).not.toContain("取消压缩")
+  expect(render("failed", "thread")).not.toContain("取消压缩")
+})
 
 describe("editing a guided workbench draft before it returns to the queue", () => {
   it.each(["/goal clear", "/compact 保留待办", "updated"])("checks the edit before releasing the handoff (%s)", async text => {

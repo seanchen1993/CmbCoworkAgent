@@ -61,6 +61,7 @@ export function createBotWorkTools(
   ]).optional()
   const delivery = z.object({
     review: z.enum(["independent", "combine"]).optional().describe("Independent second check explicitly requested, or one synthesis across sibling tasks in this dispatch."),
+    requireUserReview: z.boolean().optional().describe("Set true when the user reserves final acceptance or wants to review before closing. Separate from approval before sending."),
     confirmBeforeSending: z.boolean().optional().describe("Set true when the user requires approval before release. Omit for normal delivery or review after receipt. A pending approval can only be released by its approver."),
     requiredFiles: z.array(z.string().trim().min(1).max(240)).max(64).optional().describe("Filenames the requester actually needs as deliverables, without directories. Omit for a diagnosis, advice, or a skill's working files."),
     allowInterim: z.boolean().optional().describe("The user explicitly asked for an early draft. Include the authorized draft filename in requiredFiles.")
@@ -704,6 +705,8 @@ export function createBotWorkTools(
       tool(
         async ({ requestKey, workId, expectedVersion }, config) =>
           invoke(`bot_work_${action}`, config, async (host) => {
+            if (action === "complete" && task.origin?.kind === "work_result")
+              return host.acceptWorkResult(taskId, workId, expectedVersion)
             const work = await host.changeWorkFromTool(
               { taskId, callId: config.toolCall!.id!, key: requestKey },
               workId,
@@ -721,7 +724,7 @@ export function createBotWorkTools(
           metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
           description:
             action === "complete"
-              ? "Mark the exact work completed only on the current user's explicit completion instruction. The host refuses pending work, collaboration, background commands, or completing the currently executing source work. A model result alone is not business completion."
+              ? "During result review, accept only a listed completion candidate whose original request is satisfied. Use the supplied workId and expectedVersion. This stages acceptance until delivery succeeds. Otherwise mark work completed only on the current user's explicit completion instruction."
               : "Reopen the exact work when the user requests a lifecycle change without a new execution instruction. From the original desktop main chat this can also resume an interrupted result review on the same evidence and remaining budget. For a new correction or assignment use bot_work_send directly. The receipt's continued field is false when the work and its review stay in their previous states. This does not rerun interrupted or unknown effects.",
           schema: z.object({
             requestKey: key,

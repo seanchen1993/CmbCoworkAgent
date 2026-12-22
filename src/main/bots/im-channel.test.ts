@@ -1372,6 +1372,7 @@ describe("authenticated IM on the existing Bot host", () => {
     const note = { name: "skill-notes.md", filePath: "/work/skill-notes.md", size: 4, attachmentPath: "/saved/skill-notes.md" }
     const staged = needsReport ? [note, file] : [note]
     f.store.recordWorkResultEvidence(task.id, { callId: "formal", files: staged, assistantMessageId: "card" })
+    f.store.recordBoardReviewIntent(task, "ready_for_review", "Review delivery")
     f.store.settle(task.id, "completed", null, "Final report", staged)
     f.store.flushReplies()
     const publications = () => f.store.recentTasks().filter(t => t.origin.kind === "work_result")
@@ -1383,8 +1384,10 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.store.getWorkResultReview(report.id)).toMatchObject({ outcome: { text: "Final report" }, retainedFiles: { names: staged.map(f => f.name).reverse() } })
     const finalText = needsReport ? "日志报告已整理好，详见附件。" : "调用方传入空批次，建议在提交前校验。"
     const selected = mode === "report" ? [{ sourceTaskId: task.id, callId: "formal", fileIndex: 1 }] : []
+    const accepted = f.store.getWorkResultReview(report.id)!.completionCandidates
+    expect(accepted).toHaveLength(1)
     f.store.commitWorkResultReview(report.id, null, selected, [], undefined, {
-      messageId: "parent-reply", finalText, ...(selected.length ? { filesSelected: true } : {})
+      messageId: "parent-reply", finalText, accepted, ...(selected.length ? { filesSelected: true } : {})
     })
     f.store.settle(report.id, "completed", null, finalText)
     f.store.flushReplies()
@@ -1408,9 +1411,10 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(published).toHaveBeenCalledTimes(1)
     const receiptIds = published.mock.calls[0][1]!
     expect(receiptIds).toHaveLength(needsReport ? 2 : 1)
+    expect(f.store.getBoardWork(work.id).boardStatus).toBe("in_progress")
     expect(f.store.im.reportReceiptsDelivered(receiptIds)).toBe(false)
     const packet = published.mock.calls[0][0]
-    expect(f.store.workResultSettledForBrowser(f.store.getWork(f.bot.id, work.id), packet)).toBe(true)
+    expect(f.store.isCurrentWorkResult(f.store.getWork(f.bot.id, work.id), packet)).toBe(true)
     expect(f.store.im.fileStatuses(f.bot.id, work.threadId, "formal").map(s => s.file.name)).toEqual(needsReport ? ["report.md"] : [])
     expect(f.store.publishedWorkDelivery(f.store.getWork(f.bot.id, work.id))).toMatchObject({
       files: needsReport ? [{ name: "report.md", imState: "pending" }] : [], fileCount: needsReport ? 1 : 0
@@ -1450,16 +1454,102 @@ describe("authenticated IM on the existing Bot host", () => {
       expect(share()).toBe("unknown")
       expect(share([])).toBe("accepted")
     }
-    f.db.run("UPDATE bot_im_outbox SET state='accepted' WHERE id IN (SELECT value FROM json_each(?))",
+    f.db.run("UPDATE bot_im_outbox SET state='sending' WHERE id IN (SELECT value FROM json_each(?))",
       [JSON.stringify(receiptIds)])
+    for (const id of receiptIds) f.host.settleImDelivery(id, "accepted")
     expect(f.store.im.reportReceiptsDelivered(receiptIds)).toBe(!needsReport)
     if (needsReport) {
+      expect(f.store.getBoardWork(work.id).boardStatus).toBe("in_progress")
       f.db.run("UPDATE bot_im_outbox SET state='unknown' WHERE id=?", [receiptIds[1]])
       expect(f.store.im.reportReceiptsDelivered(receiptIds)).toBe(false)
-      f.db.run("UPDATE bot_im_outbox SET state='sent' WHERE id=?", [receiptIds[1]])
+      f.db.run("UPDATE bot_im_outbox SET state='accepted' WHERE id=?", [receiptIds[1]])
+      f.host.settleImFileReceipt(receiptIds[1], "sent")
       expect(f.store.im.reportReceiptsDelivered(receiptIds)).toBe(true)
     }
+    expect(f.store.getBoardWork(work.id).boardStatus).toBe("done")
+    expect(f.db.exec("SELECT count(*) FROM bot_work_commands WHERE command_id GLOB 'im-accept:*'")[0].values[0][0]).toBe(0)
   })
+
+  it.each((["dm", "group"] as const).flatMap(kind =>
+    (["stop", "manual stop", "after text", "claimed", "late success", "retry", "sent", "restart"] as const)
+      .map(mode => ({ kind, mode }))))(
+    "keeps a combined $kind reply tied to both submissions until IM delivery ($mode)", async ({ kind, mode }) => {
+      const f = fixture(undefined, undefined, () => false)
+      const binding = await f.binding(kind)
+      await f.service.receive(f.event(binding, "request", "Combine both reports"))
+      const { store, bot } = f
+      const parent = store.recentTasks().find(t => t.origin.kind === "mock" && !!t.mockSource)!
+      store.transition(parent.id, "running")
+      store.recordPreparedInput(parent.id, parent.message)
+      const pair = ["one", "two"].map(key => store.createWork(
+        { botId: bot.id, operationId: key, title: "Report", goal: key },
+        { taskId: parent.id, callId: key, key, delivery: { review: "combine",
+          ...(key === "two" && { requiredFiles: ["second.md"] }) } }))
+      store.transition(parent.id, "completed")
+      for (const [index, { task }] of pair.entries()) {
+        store.transition(task.id, "running")
+        store.recordPreparedInput(task.id, task.message)
+        store.armWorkResultReview(task.id, "inc-" + index, false, true)
+        if (index === 1) store.recordWorkResultEvidence(task.id, { callId: "file", assistantMessageId: "card",
+          files: [{ name: "second.md", filePath: "/work/second.md", attachmentPath: "/saved/second.md", size: 1 }] })
+        store.recordBoardReviewIntent(task, "ready_for_review", "Ready " + index)
+        store.settle(task.id, "completed", null, "Answer " + index)
+      }
+      const start = (phase: "review" | "publish") => {
+        store.flushReplies()
+        const task = store.recentTasks().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === phase)!
+        store.transition(task.id, "running")
+        return task
+      }
+      const review = start("review")
+      const accepted = mode === "manual stop" ? [] : store.getWorkResultReview(review.id)!.completionCandidates
+      store.commitWorkResultReview(review.id, null, [], [], undefined, { messageId: "answer", finalText: "Both", accepted })
+      store.settle(review.id, "completed", null)
+      const publication = start("publish")
+      expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
+      store.settle(publication.id, "completed", null)
+      const active = mode === "restart" ? new BotStore(f.db) : store
+      const both = () => pair.map(({ work }) => active.getBoardWork(work.id))
+      if (mode === "restart") {
+        active.recover()
+        active.im.setOnline(bot.id, botImScopeId("realm", "owner", binding.id), true)
+      }
+      const second = both()[1]
+      expect(() => active.changeWork(bot.id, second.id, second.version, "mark", "complete")).toThrow(/待处理结果/)
+      if (mode !== "stop" && mode !== "manual stop" && mode !== "restart") {
+        const body = active.im.beginDelivery("text")!
+        expect(body.text).toContain("Both")
+        active.settleImResult(body.id, () => active.im.delivered(body.id, "accepted"))
+        expect(both().every(w => w.state === "active")).toBe(true)
+        const file = mode === "after text" ? null : active.im.beginDelivery("file")!
+        if (mode === "sent") {
+          expect(file?.files?.[0].name).toBe("second.md")
+          const id = file!.id
+          active.settleImResult(id, () => active.im.delivered(id, "accepted"))
+          expect(both().every(w => w.state === "active" && w.resultReviewState === "checking")).toBe(true)
+          active.settleImResult(id, () => active.im.receipt(id, "sent"))
+          for (const w of both()) {
+            expect(w.boardStatus).toBe("done")
+            expect(w.timelinePublication).toMatchObject({ messageId: "answer", combinedCount: 2 })
+          }
+          if (kind === "group") {
+            f.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.groupReplySource.bindingId','other') WHERE id=?",
+              [publication.id])
+            expect(both().every(w => !w.timelinePublication)).toBe(true)
+          }
+          return
+        }
+        active.stopWorkDispatch(bot.id, second.id)
+        if (file && (mode === "late success" || mode === "retry")) {
+          active.settleImResult(file.id, () => active.im.delivered(file.id, mode === "late success" ? "sent" : "pending"))
+          expect(active.im.reportReceiptsDelivered([file.id])).toBe(mode === "late success")
+        } else if (file) expect(active.im.mayDeliver(file.id)).toBe(false)
+        expect(active.im.reportReceiptsDelivered([body.id])).toBe(true)
+      } else active.stopWorkDispatch(bot.id, second.id)
+      expect(active.im.beginDelivery()).toBeNull()
+      expect(both().every(w => w.state === "active" && !w.resultReviewState)).toBe(true)
+      expect(f.db.exec("SELECT count(*) FROM bot_work_commands WHERE command_id GLOB 'im-accept:*'")[0].values[0][0]).toBe(0)
+    })
 
   it("reports a pre-execution failure to the originating group without releasing held material", async () => {
     const f = fixture(undefined, undefined, () => false)
