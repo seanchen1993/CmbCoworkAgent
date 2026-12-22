@@ -1761,44 +1761,25 @@ button.bot-json-caret:focus-visible {
   max-width: min(80%, 560px, calc(100% - 82px));
   background: var(--bot-agent-bubble);
 }
-/* One assistant message still owns copy/reply/search. Only its parsed top-level
-   table presentation becomes separate runs; plain messages keep their bubble. */
+/* One bubble per reply. Keep tables close to their headings inside that bubble. */
 .bots-workspace
-  :is([data-message-body], .bot-group-bubble, .bot-exchange-bubble):has(
-    > .streaming-markdown[data-bot-transcript]
-      > [data-chat-search-text]
-      > .streaming-markdown-table-wrap
-  ) {
-  padding: 0;
-  border-radius: 0;
-  background: transparent;
-}
-.bots-workspace
-  :is([data-message-body], .bot-group-bubble, .bot-exchange-bubble):has(
-    > .streaming-markdown[data-bot-transcript]
-      > [data-chat-search-text]
-      > .streaming-markdown-table-wrap
-  )
+  :is([data-message-body], .bot-group-bubble, .bot-exchange-bubble)
   > .streaming-markdown[data-bot-transcript]
-  > [data-chat-search-text]
-  > :is([data-bot-prose], .streaming-markdown-table-wrap) {
-  max-width: 100%;
-  margin: 0;
-  padding: 7px 12px;
-  border-radius: 18px;
-  background: var(--bot-agent-bubble);
-}
-.bots-workspace
-  :is([data-message-body], .bot-group-bubble, .bot-exchange-bubble):has(
-    > .streaming-markdown[data-bot-transcript]
-      > [data-chat-search-text]
-      > .streaming-markdown-table-wrap
-  )
-  > .streaming-markdown[data-bot-transcript]
-  > [data-chat-search-text]
-  > :is([data-bot-prose], .streaming-markdown-table-wrap)
-  + :is([data-bot-prose], .streaming-markdown-table-wrap) {
-  margin-top: 12px;
+  > [data-chat-search-text] {
+  & > :is(h1, h2, h3, h4, h5, h6) {
+    margin: 16px 0 4px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  & > .streaming-markdown-table-wrap {
+    margin: 4px 0 8px;
+  }
+  & > :first-child {
+    margin-top: 0;
+  }
+  & > :last-child {
+    margin-bottom: 0;
+  }
 }
 .bots-workspace .streaming-markdown[data-bot-transcript] [data-bot-numeric] {
   text-align: end;

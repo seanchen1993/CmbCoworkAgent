@@ -13,17 +13,19 @@ vi.mock("@/lib/thread-context", () => ({
 }))
 
 const table = "| 名称 | 数量 |\n| --- | --- |\n| 一 | 12.50 |\n| 二 | -2 |"
-const markdown = (text: string, enabled = true) =>
-  renderToStaticMarkup(createElement(StreamingMarkdown, { children: text, botTranscript: enabled }))
+function markdown(children: string, botTranscript = true) {
+  const props = { children, botTranscript }
+  return renderToStaticMarkup(createElement(StreamingMarkdown, props))
+}
 const cell = (value: string) => `<td data-bot-numeric="true">${value}</td>`
 
 describe("Bot transcript presentation within the existing Markdown parse", () => {
-  it("keeps one source/search wrapper and groups prose/table/prose without changing content", () => {
+  it("keeps prose and tables in one Markdown flow and one search range", () => {
     const text = `中文 English\n\n- first\n- second\n\n${table}\n\nAfter\n\n\`\`\`python\nprint(1)\n\`\`\``
     const html = markdown(text)
     expect(html.match(/data-chat-search-text/g)).toHaveLength(1)
     expect(html).toContain(`data-chat-search-source-end="${text.length}"`)
-    expect(html.match(/data-bot-prose="true"/g)).toHaveLength(2)
+    expect(html).not.toContain("data-bot-prose")
     expect(html.match(/streaming-markdown-table-wrap/g)).toHaveLength(1)
     expect(html).toContain("中文 English")
     expect(html).toContain("<ul>")
@@ -36,12 +38,13 @@ describe("Bot transcript presentation within the existing Markdown parse", () =>
     expect(normal).toContain("<td>12.50</td>")
   })
 
-  it("does not create empty prose around tables or split code and nested tables", () => {
+  it("preserves consecutive tables and leaves quoted tables and code alone", () => {
     const only = markdown(`${table}\n\n${table}`)
     expect(only).not.toContain("data-bot-prose")
     expect(only.match(/streaming-markdown-table-wrap/g)).toHaveLength(2)
     const nested = markdown(`> ${table.replaceAll("\n", "\n> ")}\n\n\`\`\`text\n${table}\n\`\`\``)
-    expect(nested.match(/data-bot-prose="true"/g)).toHaveLength(1)
+    expect(nested.match(/streaming-markdown-table-wrap/g)).toHaveLength(1)
+    expect(nested).toContain("streaming-markdown-code-copy")
     expect(nested).not.toContain("data-bot-numeric")
     expect(nested).toContain("<blockquote>")
   })
@@ -90,11 +93,11 @@ describe("Bot transcript presentation within the existing Markdown parse", () =>
     }
     const tree: Root = { type: "root", children: [paragraph] }
     rehypeBotTranscript()(tree)
-    expect((tree.children[0] as Element).children[0]).toBe(paragraph)
+    expect(tree.children[0]).toBe(paragraph)
     expect(paragraph.position?.start.offset).toBe(0)
   })
 
-  it("keeps the existing React prose/table keys stable when streaming appends another run", () => {
+  it("keeps paragraph and table keys stable as streaming appends another section", () => {
     const render = (text: string) =>
       ReactMarkdown({
         children: text,
@@ -105,10 +108,10 @@ describe("Bot transcript presentation within the existing Markdown parse", () =>
       Children.toArray(render(text).props.children).filter(isValidElement)
     const initial = elements("Before")
     const withTable = elements(`Before\n\n${table}`)
-    const withTail = elements(`Before\n\n${table}\n\nAfter`)
+    const withTail = elements(`Before\n\n${table}\n\nAfter\n\n## Next\n\n${table}\n\nEnd`)
+    expect(withTail.map((node) => node.type)).toEqual(["p", "table", "p", "h2", "table", "p"])
     expect(initial[0].key).toBe(withTable[0].key)
     expect(initial[0].type).toBe(withTable[0].type)
     expect(withTable.map((node) => node.key)).toEqual(withTail.slice(0, 2).map((node) => node.key))
-    expect(withTail).toHaveLength(3)
   })
 })

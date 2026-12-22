@@ -1,4 +1,4 @@
-import type { Element, ElementContent, Root, RootContent } from "hast"
+import type { Element, ElementContent, Root } from "hast"
 
 // Grok 0.75 clt/hG: missing values do not make a numeric column textual; the
 // first column remains a label. Preserve the source text instead of padding it.
@@ -57,34 +57,11 @@ function markNumericColumns(table: Element): void {
   }
 }
 
-/** Presentation within one existing Markdown parse/message, never new messages. */
+/** Annotate top-level tables without changing the Markdown tree's structure. */
 export function rehypeBotTranscript() {
   return (tree: Root): void => {
-    const children: RootContent[] = []
-    let prose: ElementContent[] = []
-    const flush = () => {
-      if (prose.some((node) => node.type !== "text" || node.value.trim())) {
-        children.push({
-          type: "element",
-          tagName: "div",
-          properties: { "data-bot-prose": "true" },
-          children: prose
-        })
-      }
-      prose = []
-    }
     for (const node of tree.children) {
-      if (node.type === "element" && node.tagName === "table") {
-        flush()
-        markNumericColumns(node)
-        children.push(node)
-      } else if (node.type !== "doctype") {
-        prose.push(node)
-      }
+      if (node.type === "element" && node.tagName === "table") markNumericColumns(node)
     }
-    flush()
-    // Keep the first prose wrapper from the initial streamed paragraph onward.
-    // A later table appends siblings instead of remounting that paragraph.
-    tree.children = children
   }
 }

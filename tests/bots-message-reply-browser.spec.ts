@@ -60,7 +60,16 @@ const noop=()=>{};
 const ids=['first','provider:response/model::cmb-same-role-duplicate:assistant:2','provider:response/model::cmb-same-role-duplicate:assistant:3'];
 const messages=[{id:'user',role:'user',content:'请分段报告',created_at:new Date(1)},...ids.map((id,i)=>({id,ordinal:2+i*2,role:'assistant',content:['第一条已完成','中间这条独立结果','最后一条结果'][i],created_at:new Date(2+i)}))];
 const props={lastUserMessageIndex:0,contentVersion:0,historyHasMore:false,historyPageLoading:false,historyRemainingCount:0,onLoadEarlierHistoryPage:noop,historyGapBeforeMessageId:null,canLoadReleasedHistory:false,onLoadReleasedHistoryWindow:noop,onRestoreLatestHistoryWindow:noop,hookLoggingEnabled:false,hookLogBucketByTurnId:new Map(),detachedHookLogBuckets:[],contentMessageRefs:{current:new Map()},setMessageRef:()=>noop,toolResults:new Map(),toolCallStates:new Map(),pendingApprovalToolCallKeys:new Set(),pendingApproval:null,autoApproveGitPush:false,onApprovalDecision:noop,onEditUserMessage:noop,onSetGoalFromMessage:noop,onForkFromMessage:null,forkingMessageId:null,onOpenHookLogBucket:noop,threadId:'reply-fixture',customScrollParent:document.getElementById('viewport'),virtuosoRef:{current:null},navigatorVirtualRangeRef:{current:null},initialTopMostItemIndex:{index:'LAST',align:'end',behavior:'auto'},onInitialVirtualItemsRendered:noop,onContentHeightChanged:noop,onAtBottomStateChange:noop,footer:null,assistantDurationMsById:new Map(),userSendTimeLabelById:new Map([["user","08:00"]])};
-const state=window.replyFixture={ids,calls:[],mode:'bot',loading:false,runningTool:false,render(mode='bot',loading=false,layout='short',userReaction=true,canReply=true){state.mode=mode;state.loading=loading;state.runningTool=loading;document.getElementById('root').dataset.chatSurface=mode;const shown=messages.map(m=>m.role!=='assistant'||layout==='short'?m:{...m,content:layout==='long'?'长消息正文和不能断开的链接 https://example.com/'+ 'a'.repeat(120)+' 结束。'.repeat(24):'| 项目 | 内容 | 补充 |\\n| --- | --- | --- |\\n| 已完成 | https://example.com/'+ 'a'.repeat(160)+' | 表格内容 |'});const fileLayout=layout==='file'||layout==='failed-file';if(fileLayout){shown.splice(0,shown.length,...messages);shown[1]={...messages[1],content:'',tool_calls:[{id:'file-call',name:'bot_deliver_files',args:{}}]}}const fileResults=fileLayout?new Map([[getWorkerToolUiKey(ids[0],'file-call',0),{content:JSON.stringify({kind:'bot-file-delivery',files:[{name:'report.json',filePath:'/workspace/report.json',size:44}]}),is_error:layout==='failed-file'}]]):props.toolResults;if(loading)shown[shown.length-1]={...shown.at(-1),tool_calls:[{id:'held-execute',name:'execute',args:{command:'held'}}]};const tools=loading?new Map([['held-execute',{status:'running',name:'execute'}]]):props.toolCallStates;root.render(<ChatPresentationContext.Provider value={mode}><ChatReplyActionsContext.Provider value={{canReply,reply:id=>state.calls.push(id),setDraftReply:noop,quoteFor:()=>undefined,jump:noop}}><BotMessageReactionsContext.Provider value={{stateFor:id=>({messageId:id,canReact:true,reactions:id==='user'?(userReaction?[{emoji:"👍",count:1,mine:false,actors:[{botId:"actor-bot",name:"验收 Bot"}]}]:[]):[{emoji:"👍",count:1,mine:true}]}),pending:()=>false,errorFor:()=>undefined,readOnly:false,set:async()=>{},retry:noop}}><ChatMessageVirtualList {...props} isLoading={loading} toolResults={fileResults} toolCallStates={tools} messages={shown} visibleMessageIndexes={shown.map((_,i)=>i)}/></BotMessageReactionsContext.Provider></ChatReplyActionsContext.Provider></ChatPresentationContext.Provider>)} };
+const table='| 项目 | 内容 | 补充 |\\n| --- | --- | --- |\\n| 已完成 | https://example.com/'+ 'a'.repeat(160)+' | 表格内容 |';
+const report=['### 第一部分', '| 项目 | 数量 |\\n| --- | --- |\\n| 甲 | 12 |', '第一部分小结。', '### 第二部分', table].join('\\n\\n');
+const state=window.replyFixture={ids,calls:[],mode:'bot',loading:false,runningTool:false,render(mode='bot',loading=false,layout='short',userReaction=true,canReply=true){state.mode=mode;state.loading=loading;state.runningTool=loading;document.getElementById('root').dataset.chatSurface=mode;
+  const shown=messages.map(m=>{
+    if(m.role!=='assistant'||layout==='short') return m;
+    if(layout==='long') return {...m,content:'长消息正文和不能断开的链接 https://example.com/'+ 'a'.repeat(120)+' 结束。'.repeat(24)};
+    const content=m.id===ids[2]?report+(loading?'':'\\n\\n第二部分小结。'):table;
+    return {...m,content};
+  });
+  const fileLayout=layout==='file'||layout==='failed-file';if(fileLayout){shown.splice(0,shown.length,...messages);shown[1]={...messages[1],content:'',tool_calls:[{id:'file-call',name:'bot_deliver_files',args:{}}]}}const fileResults=fileLayout?new Map([[getWorkerToolUiKey(ids[0],'file-call',0),{content:JSON.stringify({kind:'bot-file-delivery',files:[{name:'report.json',filePath:'/workspace/report.json',size:44}]}),is_error:layout==='failed-file'}]]):props.toolResults;if(loading&&layout!=='table')shown[shown.length-1]={...shown.at(-1),tool_calls:[{id:'held-execute',name:'execute',args:{command:'held'}}]};const tools=loading?new Map([['held-execute',{status:'running',name:'execute'}]]):props.toolCallStates;root.render(<ChatPresentationContext.Provider value={mode}><ChatReplyActionsContext.Provider value={{canReply,reply:id=>state.calls.push(id),setDraftReply:noop,quoteFor:()=>undefined,jump:noop}}><BotMessageReactionsContext.Provider value={{stateFor:id=>({messageId:id,canReact:true,reactions:id==='user'?(userReaction?[{emoji:"👍",count:1,mine:false,actors:[{botId:"actor-bot",name:"验收 Bot"}]}]:[]):[{emoji:"👍",count:1,mine:true}]}),pending:()=>false,errorFor:()=>undefined,readOnly:false,set:async()=>{},retry:noop}}><ChatMessageVirtualList {...props} isLoading={loading} toolResults={fileResults} toolCallStates={tools} messages={shown} visibleMessageIndexes={shown.map((_,i)=>i)}/></BotMessageReactionsContext.Provider></ChatReplyActionsContext.Provider></ChatPresentationContext.Provider>)} };
 state.renderMembers=(width)=>{const m={id:'m',name:'Existing',color:'#999',shape:'circle'},a={...m,id:'a',name:'Available'};root.render(<div style={{width}}><BotGroupMembers group={{id:'g',name:'G',version:1,memberIds:['m']}} bots={[m,a]} client={{saveGroup:async()=>{}}} onOpen={noop}/></div>)};
 state.edits=[];state.draftReplies=[];state.jumps=[];
 state.renderQuote=(imported,editReady=true,mode="bot")=>{
@@ -150,7 +159,7 @@ state.render();`
       (await readFile("src/renderer/src/components/bots/bots.css", "utf8"))
     await writeFile(
       join(dir, "index.html"),
-      '<meta charset="utf-8"><style>' +
+      '<!doctype html><meta charset="utf-8"><style>' +
         productionStyles +
         '</style><style>body{margin:0}#viewport{height:100vh;overflow:auto}#root{display:block;max-width:760px;margin:auto;padding:24px}</style><div id="viewport"><div id="root" class="bots-workspace"></div></div><script>' +
         bundle.outputFiles.find(file => file.path.endsWith(".js"))!.text +
@@ -290,10 +299,46 @@ state.render();`
     for (const width of [960, 360]) {
       await page.setViewportSize({ width, height: 900 })
       for (const layout of ["short", "long", "table"] as const) {
-        await page.evaluate((layout) => window.replyFixture.render("bot", false, layout), layout)
+        const streaming = layout === "table" && width === 360
+        await page.evaluate(
+          ({ layout, streaming }) => window.replyFixture.render("bot", streaming, layout),
+          { layout, streaming }
+        )
         const row = rows.last()
         await row.locator(".bot-assistant-content-row").waitFor()
-        if (layout === "table") await row.locator("table").waitFor()
+        if (layout === "table") {
+          const body = row.locator("[data-message-body]")
+          await body.locator("table").nth(1).waitFor()
+          assert.equal(await body.locator("[data-chat-search-text]").count(), 1)
+          assert.equal(await body.locator("table").count(), 2)
+          assert(await body.evaluate((node) => {
+            const transparent = "rgba(0, 0, 0, 0)"
+            return getComputedStyle(node).backgroundColor !== transparent &&
+              [...node.querySelectorAll("[data-chat-search-text] > *")].every(
+                (block) => getComputedStyle(block).backgroundColor === transparent
+              )
+          }), "both sections share the same message background")
+          const single = rows.first().locator(".streaming-markdown-table-wrap")
+          assert.equal(await single.evaluate((el) => getComputedStyle(el).marginBlock), "0px")
+          if (streaming) {
+            const wide = body.getByRole("group", { name: "表格，可左右滚动" })
+            // Wait for the browser's smooth key scroll to finish before recording its offset.
+            await wide.evaluate((el) => {
+              el.addEventListener("scrollend", () => el.setAttribute("data-scroll-ended", ""), { once: true })
+            })
+            await wide.press("ArrowRight")
+            const scrolled = await body.locator(".bot-table[data-more-left][data-scroll-ended]").elementHandle()
+            const offset = await scrolled.evaluate((el) => el.scrollLeft)
+            assert(offset > 0)
+            await page.evaluate(() => window.replyFixture.render("bot", false, "table"))
+            await body.getByText("第二部分小结。", { exact: true }).waitFor()
+            assert.equal(
+              await scrolled.evaluate((el) => el.isConnected && el.scrollLeft),
+              offset,
+              "appending the conclusion keeps the same table and horizontal scroll position"
+            )
+          }
+        }
         await row.hover()
         const geometry = await row.evaluate((node) => {
           const body = node.querySelector("[data-message-body]")!.getBoundingClientRect()
