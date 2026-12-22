@@ -608,6 +608,8 @@ async function main() {
     const assertSharedComposer = async () => {
       await composer().waitFor()
       assert.equal(await page.locator("[data-control-state]").count(), 0)
+      const task = page.locator(`[data-chat-thread-id="${work.threadId}"]`)
+      assert.equal(await task.locator('[data-composer-environment], [aria-label*="显示环境栏"]').count(), 0)
     }
     await checkReturned(1)
     if (explicitWorkspace) {

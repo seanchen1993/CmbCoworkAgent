@@ -2247,9 +2247,6 @@ button.bot-json-caret:focus-visible {
     transition: none !important;
   }
 }
-[data-chat-surface="bot"] [data-composer-environment]:not([data-bot-user-control]) {
-  display: none;
-}
 [data-chat-surface="bot"] form .composer-textarea {
   min-height: 44px;
 }

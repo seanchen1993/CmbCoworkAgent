@@ -1088,6 +1088,8 @@ export interface ManagedChatTurn {
   mentionOptions?: { bots: BotDefinition[]; groups: readonly import("../../../../shared/bots/im-channel").BotGroupTarget[]; filesOnly?: boolean }
   /** Trusted local task: preserve the Thread's configuration; its model control lives in the task header. */
   ownerConversation?: boolean
+  /** A linked task can also be opened inside Bots, where the composer stays compact. */
+  inChatMode?: boolean
   /** A trusted external work stays text-only even when opened on the desktop. */
   textOnlyReason?: string
   /** Host-owned file selection; returns references to files retained in its workspace. */
@@ -1886,7 +1888,8 @@ export function ChatContainer({
   const readOnly = historyOnly || Boolean(resolvedReadOnlyReason)
   const composerReadOnly = historyOnly || Boolean(managedTurn?.composerReadOnlyReason)
   const showBotTaskComposerControls =
-    managedTurn?.ownerConversation === true && managedTurn.userOwnsComposer === true
+    managedTurn?.inChatMode === true && managedTurn.ownerConversation === true && managedTurn.userOwnsComposer === true
+  const showComposerEnvironment = surface !== "btw" && (surface !== "bot" || showBotTaskComposerControls)
   const managedTurnRef = useRef(managedTurn)
   managedTurnRef.current = managedTurn
   const historyOnlyRef = useRef(historyOnly)
@@ -2076,10 +2079,10 @@ export function ChatContainer({
   const openingCommitSettingsRef = useRef(false)
   const [composerEnvironmentRailCollapsed, setComposerEnvironmentRailCollapsed] = useState(false)
   const remoteAccess = useThreadRemoteAccess(
-    visible && !composerReadOnly && surface !== "btw" ? currentThread : null
+    visible && !composerReadOnly && showComposerEnvironment ? currentThread : null
   )
   const showYoloBadge = yoloMode || yoloModeLoadFailed
-  const composerRightClearanceClass = composerEnvironmentRailCollapsed
+  const composerRightClearanceClass = showComposerEnvironment && composerEnvironmentRailCollapsed
     ? showYoloBadge && remoteAccess?.enabled
       ? "pr-32"
       : showYoloBadge || remoteAccess?.enabled
@@ -12673,10 +12676,9 @@ export function ChatContainer({
                   )}
                   {managedTurn?.composerHeader}
                   {/* Composer environment rail, visually tucked behind the primary input card. */}
-                  {!sideComposer && (
+                  {showComposerEnvironment && (
                   <div
                     data-composer-environment
-                    data-bot-user-control={showBotTaskComposerControls || undefined}
                     aria-hidden={composerEnvironmentRailCollapsed}
                     className={cn(
                       "relative z-0 mx-3 -mb-4 flex min-w-0 items-center gap-1 rounded-t-[28px] bg-background-interactive pb-[13px] pl-3 pr-2 pt-[5px]",
@@ -12847,7 +12849,7 @@ export function ChatContainer({
                       data-side-composer={sideComposer || undefined}
                       data-bot-composer={managedTurn ? true : undefined}
                       data-bot-owner-composer={managedTurn?.ownerConversation ? true : undefined}
-                      data-bot-user-control={showBotTaskComposerControls || !!managedTurn?.controlColor || undefined}
+                      data-bot-user-control={showBotTaskComposerControls || undefined}
                       style={managedTurn?.controlColor ? { borderColor: managedTurn.userOwnsComposer ? managedTurn.controlColor : undefined } : undefined}
                       className={cn(
                         "relative flex-1 min-w-0 flex flex-col rounded-[28px] border border-border/80 shadow-sm transition-colors duration-300",
@@ -12863,7 +12865,7 @@ export function ChatContainer({
                       onDragOver={handleDragOver}
                       onDragLeave={handleDragLeave}
                     >
-                      {composerEnvironmentRailCollapsed && !sideComposer && (
+                      {showComposerEnvironment && composerEnvironmentRailCollapsed && (
                         <TooltipProvider delayDuration={180}>
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -13304,7 +13306,7 @@ export function ChatContainer({
                               <Hand className="size-4" />{yoloModeLoaded ? (yoloMode ? "自动批准" : "变更前确认") : "审批设置"}
                             </span>
                           )}
-                          {!sideComposer && (surface !== "bot" || showBotTaskComposerControls) && !managedTurn?.textOnlyReason && (
+                          {showComposerEnvironment && !managedTurn?.textOnlyReason && (
                             <SandboxModeSwitcher onOpenSettings={handleOpenSandboxSettings} />
                           )}
                           {!sideComposer && !managedTurn && modelAndModeControls}

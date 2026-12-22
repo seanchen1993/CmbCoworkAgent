@@ -364,7 +364,13 @@ async function main() {
       await page.getByRole("button", { name: `返回「${setup.bot.name}」的任务`, exact: true }).click()
       await page.locator(`[data-work-id="${workId}"][data-current]`).waitFor()
       await botMenu.waitFor()
-      await page.locator(`[data-chat-thread-id="${targetThreadId}"]`).waitFor()
+      await sharedComposer(targetThreadId)
+      const task = page.locator(`[data-chat-thread-id="${targetThreadId}"]`)
+      assert.equal(await task.locator('[data-composer-environment], [aria-label*="显示环境栏"]').count(), 0)
+      const actions = task.locator("[data-composer-actions]")
+      assert.equal(await actions.evaluate(el => getComputedStyle(el).position), "absolute")
+      await actions.getByRole("button", { name: "添加文件", exact: true }).waitFor()
+      await actions.locator('button[type="submit"]').last().waitFor()
     }
     const composerActions = () => chat().locator("[data-composer-actions]")
     const assertLinkedGoal = async () => {
@@ -791,6 +797,10 @@ async function main() {
     await botMenu.click()
     assert.equal(await detailButton().getAttribute("aria-pressed"), "true")
     await detailButton().click()
+    const beforeResize = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+    await page.setViewportSize({ width: 1200, height: 700 })
+    await page.screenshot({ path: join(out, "artifacts", "bots-linked-task-compact.png"), animations: "disabled" })
+    await page.setViewportSize(beforeResize)
     await openInChat()
     await chatMenu.click()
     assert.equal(await detailButton().getAttribute("aria-pressed"), "false")
@@ -799,7 +809,7 @@ async function main() {
     console.log(
       "stage: linked-task reasoning and tool details toggle stays in sync across entrances"
     )
-    // Linked tasks share the ordinary toolbar and keep the original workspace.
+    // Only the chat-mode entrance shows the environment toolbar for this same thread.
     await composerActions().waitFor()
     const environment = chat().locator("[data-composer-environment]")
     await environment.getByRole("button", { name: "original-workspace", exact: true }).click()

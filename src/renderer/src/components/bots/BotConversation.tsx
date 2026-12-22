@@ -66,7 +66,7 @@ export function BotConversation({
   onOpenWorkConversation,
   captureWorkNavigation,
   onPreviewWork,
-  linkControlOwner = false,
+  inChatMode = false,
   onOpenBot,
   onOpenGroup
 }: {
@@ -91,7 +91,7 @@ export function BotConversation({
   onOpenWorkConversation?(workId: string): void
   captureWorkNavigation?(): () => boolean
   onPreviewWork?(workId: string, trigger: HTMLButtonElement, title: string): void
-  linkControlOwner?: boolean
+  inChatMode?: boolean
   onOpenBot?(botId: string): void
   onOpenGroup?(groupId: string, source?: "app" | "zhaohu"): void
 }) {
@@ -556,8 +556,9 @@ export function BotConversation({
       manualCompactionWorkId: client.hostId === "local" && work && work.botId === bot.id &&
         !bot.archived && !bot.deleting && canCompactBotWork(work) ? work.id : undefined,
       ownerConversation: work?.conversation?.state === "bound" && (!userOwnsComposer || hasBoundWorkSettings),
+      inChatMode,
       ...(work && !work.source && work.boardStatus !== "cancelled" ? {
-        composerHeader: work.userControl && <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={linkControlOwner ? onOpenBot : undefined}
+        composerHeader: work.userControl && <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={inChatMode ? onOpenBot : undefined}
           beforeChange={() => sender.stopPreparing()}
           onControlChanged={() => setControlFocusRequest(previous => ({
             id: (previous?.id ?? 0) + 1, target: "composer"
@@ -668,7 +669,7 @@ export function BotConversation({
       projectId,
       onConfigureModel,
       onOpenBot,
-      linkControlOwner
+      inChatMode
     ]
   )
   const workReactionsReadOnly = Boolean(work && !canReactToBotWork(work))
