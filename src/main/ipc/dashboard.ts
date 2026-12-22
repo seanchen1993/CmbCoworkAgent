@@ -9937,6 +9937,7 @@ function makeMockProjectMode(range: TimeRange, opts?: OrgFilterOptions): Dashboa
   > = [
     {
       projectId: "proj-cmb-cowork",
+      projectCode: "T26GIW81",
       name: "CmbCowork Agent",
       description: "桌面 AI Agent 主项目",
       systemName: "智能研发平台",
@@ -10103,6 +10104,7 @@ function makeMockProjectMode(range: TimeRange, opts?: OrgFilterOptions): Dashboa
     },
     {
       projectId: "proj-legacy-portal",
+      projectCode: "ARCH-000004",
       name: "门户旧版迁移",
       description: "旧门户下线",
       systemName: "统一门户",
@@ -10157,6 +10159,7 @@ function makeMockProjectMode(range: TimeRange, opts?: OrgFilterOptions): Dashboa
   for (let i = 1; i <= 12; i++) {
     projectDrafts.push({
       projectId: `proj-demo-${i}`,
+      projectCode: i % 2 === 1 ? `LEAN-${String(i).padStart(6, "0")}` : undefined,
       name: `示例项目 ${i}`,
       systemName: "示例平台",
       adapterName: "claude-code",
@@ -12248,6 +12251,7 @@ interface ProjectModeProjectView {
   elapsedMs?: number | null
   lastExecutedAt?: string | null
   projectId: string
+  projectCode?: string
   name: string
   description?: string
   systemName?: string
@@ -12594,6 +12598,7 @@ function projectMatchesKeyword(project: ProjectModeProjectView, keyword: string)
   const normalized = keyword.toLocaleLowerCase("zh-CN")
   return (
     project.name.toLocaleLowerCase("zh-CN").includes(normalized) ||
+    (project.projectCode ?? "").toLocaleLowerCase("zh-CN").includes(normalized) ||
     (project.systemName ?? "").toLocaleLowerCase("zh-CN").includes(normalized)
   )
 }
@@ -12851,6 +12856,7 @@ function parseProjectModeSnapshotHit(hit: unknown): ProjectModeProjectView | nul
   })
   return {
     projectId,
+    projectCode: asOptionalString(props.projectCode),
     name: asString(props.name, projectId),
     description: asOptionalString(props.description),
     systemName: asOptionalString(props.systemName),
@@ -13186,21 +13192,25 @@ function buildProjectModeProjectListFilters(
     status === "archived"
       ? [{ term: { "properties.lifecycleStatus": "archived" } }]
       : [{ bool: { must_not: { term: { "properties.lifecycleStatus": "archived" } } } }]
-  const keywordFilter: Record<string, unknown>[] = keyword
-    ? [
-        {
-          bool: {
-            should: [
-              { wildcard: { "properties.name": { value: `*${escapeEsWildcard(keyword)}*` } } },
-              {
-                wildcard: { "properties.systemName": { value: `*${escapeEsWildcard(keyword)}*` } }
-              }
-            ],
-            minimum_should_match: 1
-          }
-        }
-      ]
-    : []
+  const keywordFilter: Record<string, unknown>[] = []
+  if (keyword) {
+    const value = `*${escapeEsWildcard(keyword)}*`
+    // 兼容不支持 case_insensitive 的旧版 ES，允许用小写输入搜索大写精益编号。
+    const codePatterns = new Set([value, value.toUpperCase(), value.toLowerCase()])
+    keywordFilter.push({
+      bool: {
+        should: [
+          { wildcard: { "properties.name": { value } } },
+          { wildcard: { "properties.systemName": { value } } },
+          ...Array.from(codePatterns).flatMap((pattern) => [
+            { wildcard: { "properties.projectCode": { value: pattern } } },
+            { wildcard: { "properties.projectCode.keyword": { value: pattern } } }
+          ])
+        ],
+        minimum_should_match: 1
+      }
+    })
+  }
   const adapterFilter: Record<string, unknown>[] = adapterName
     ? [{ term: { "properties.adapterName": adapterName } }]
     : []
