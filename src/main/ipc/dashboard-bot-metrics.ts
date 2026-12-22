@@ -7,6 +7,7 @@ import {
   type BotActiveUsersPage,
   type BotOverviewData
 } from "../../shared/bots/telemetry"
+import { HARNESS_PROJECT_SNAPSHOT_EVENT } from "./project-mode-snapshot-filters"
 
 type RecordValue = Record<string, unknown>
 const record = (v: unknown): RecordValue =>
@@ -71,7 +72,16 @@ function completeAggregations(raw: unknown) {
 
 /** One size:0 request. No transcript scans, per-user joins, top-N totals or runtime scripts.
  * Access and selected-org filters are supplied by the authenticated dashboard handler. */
-export function buildBotMetricsQuery(filters: Record<string, unknown>[]) {
+export function buildBotMetricsQuery(scope: RecordValue[], range: { from: string; to: string }) {
+  const period = { gte: range.from, lte: range.to }
+  const activity = { terms: { eventName: Object.values(BOT_OVERVIEW_EVENTS) } }
+  const snapshot = event(HARNESS_PROJECT_SNAPSHOT_EVENT)
+  // The reporter upserts one document per project. Its eventTime is a refresh
+  // timestamp, not the binding time. Only the activity branch has a Bot version.
+  const sources = [
+    botMetricsScope([activity, { range: { eventTime: period } }]),
+    { bool: { filter: [snapshot, { exists: { field: "properties.projectId" } }] } }
+  ] as const
   const ended = {
     completed: outcome(["completed"]),
     failed: outcome(["failed", "interrupted", "outcome_unknown"]),
@@ -81,9 +91,21 @@ export function buildBotMetricsQuery(filters: Record<string, unknown>[]) {
   return {
     size: 0,
     track_total_hits: false,
-    query: botMetricsScope([{ terms: { eventName: Object.values(BOT_OVERVIEW_EVENTS) } }, ...filters]),
+    query: { bool: { filter: scope, should: sources, minimum_should_match: 1 } },
     aggs: {
-      observed: { value_count: { field: "eventId" } },
+      observed: { filter: activity },
+      projects: {
+        filter: snapshot,
+        aggs: {
+          known: {
+            filter: { exists: { field: "properties.botManaged" } },
+            aggs: {
+              first_bound: { filter: { range: { "properties.botFirstBoundAt": period } } },
+              bound: { filter: { term: { "properties.botManaged": true } } }
+            }
+          }
+        }
+      },
       created: metric(BOT_EVENTS.created),
       started: {
         ...metric(BOT_EVENTS.started),
@@ -137,22 +159,36 @@ export function parseBotMetrics(raw: unknown): BotOverviewData {
     kinds = record(record(started.kinds).buckets)
   const completed = count("completed"),
     failed = count("failed")
-  const duration = record(record(aggs.duration).ms).value
-  if (duration !== null) number(duration)
+  // In a snapshot-only period the gateway may strip the null value of an empty average.
+  const ms = record(aggs.duration).ms
+  const value = record(ms).value
+  const duration = value === undefined && ms != null && count("duration") === 0 ? null : value
+  const known = record(record(aggs.projects).known)
+  const projects = count("projects")
+  const reported = number(known.doc_count)
+  const firstBound = number(record(known.first_bound).doc_count)
+  const bound = number(record(known.bound).doc_count)
+  if (
+    ![projects, reported, firstBound, bound].every(Number.isSafeInteger) ||
+    reported > projects || firstBound > reported || bound > reported
+  )
+    throw new Error("项目绑定统计返回数据不完整")
   return {
     source: "es",
-    hasData: number(record(aggs.observed).value) > 0,
+    hasData: count("observed") > 0 || reported > 0,
     activeBots: number(record(started.bots).value),
     activeOwners: number(record(record(started.owners).distinct).value),
     createdBots: count("created"),
+    newProjectBindings: reported ? firstBound : null,
+    boundProjects: reported ? bound : null,
+    unknownProjectBindings: projects - reported,
     started: count("started"),
     completed,
     failed,
     cancelled: count("cancelled"),
     superseded: count("superseded"),
     successRate: completed + failed > 0 ? completed / (completed + failed) : null,
-    avgDurationMs:
-      typeof duration === "number" && Number.isFinite(duration) && duration >= 0 ? duration : null,
+    avgDurationMs: duration === null ? null : number(duration),
     worksCreated: count("works_created"),
     worksCompleted: count("works_completed"),
     worksReopened: count("works_reopened"),
@@ -384,6 +420,9 @@ export function makeMockBotOverview(
     activeBots,
     activeOwners: Math.round(activeBots * 0.7),
     createdBots: Math.min(activeBots, Math.round(3 * days * weight)),
+    newProjectBindings: Math.round(2 * Math.sqrt(days) * weight),
+    boundProjects: Math.round(36 * weight),
+    unknownProjectBindings: 0,
     started,
     completed,
     failed,

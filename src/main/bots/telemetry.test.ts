@@ -482,6 +482,15 @@ describe("Bot operational facts", () => {
     const oldApp = new DatabaseSync(path)
     oldApp.prepare("UPDATE bots SET name='Changed by older App' WHERE id=?").run(f.bot.id)
     oldApp.prepare("UPDATE bot_spaces SET default_bot_id=NULL WHERE default_bot_id=?").run(f.bot.id)
+    // Another project was first bound before the App recorded binding events.
+    const first = f.clock.time + 1_000
+    oldApp.prepare(
+      "INSERT INTO bot_spaces(id,default_bot_id,created_at,updated_at) VALUES('legacy',?,?,?)"
+    ).run(f.bot.id, first, first + 60_000)
+    oldApp.prepare(
+      `INSERT INTO bot_space_entities(space_id,entity_type,entity_id,created_at)
+       VALUES('legacy','harness_project','old-project',?)`
+    ).run(first)
     oldApp.close()
     const db = new NativeSqliteAdapter(new DatabaseSync(path))
     closes.push(() => db.close())
@@ -493,6 +502,13 @@ describe("Bot operational facts", () => {
     const pendingBinding = due.find(row => row.id === binding.id)!
     expect(pendingBinding.event).toEqual(binding.event)
     expect(reloaded.getProjectConfig("project-disk")).toBeNull()
+    const snapshots = reloaded.telemetry.projectBindings(["project-disk", "old-project"])
+    expect(snapshots.get("project-disk")).toEqual({
+      botManaged: false, botId: null, botFirstBoundAt: binding.event.eventTime
+    })
+    expect(snapshots.get("old-project")).toEqual({
+      botManaged: true, botId: f.bot.id, botFirstBoundAt: new Date(first).toISOString()
+    })
     reloaded.telemetry.settle(pendingBinding.id, { ok: true, status: 200 }, 0, Date.now())
     const retry = due.find(row => row.id === event.id)!
     expect(retry.event).toEqual(event.event)

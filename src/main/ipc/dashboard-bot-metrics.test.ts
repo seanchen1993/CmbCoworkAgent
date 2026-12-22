@@ -12,6 +12,9 @@ import {
   parseBotMetrics
 } from "./dashboard-bot-metrics"
 import { BOT_CHANNELS, BOT_EVENTS, BOT_RUN_KINDS } from "../../shared/bots/telemetry"
+import { projectMetricGroupFilter } from "./project-metric-group-scope"
+
+const period = { from: "2026-01-01T00:00:00+08:00", to: "2026-12-31T23:59:59+08:00" }
 
 function withoutField<T extends object>(source: T, key: keyof T): Partial<T> {
   const copy: Partial<T> = { ...source }
@@ -27,7 +30,11 @@ function response() {
     timed_out: false,
     _shards: { failed: 0 },
     aggregations: {
-      observed: { value: 12_000_000 },
+      observed: { doc_count: 12_000_000 },
+      projects: {
+        doc_count: 0,
+        known: { doc_count: 0, first_bound: { doc_count: 0 }, bound: { doc_count: 0 } }
+      },
       created: { doc_count: 90_000 },
       started: {
         doc_count: 4_000_000,
@@ -82,6 +89,9 @@ describe("Bot overview ES aggregation", () => {
       expect(data.source).toBe("mock")
       expect(data.started).toBeGreaterThan(0)
       expect(data.attachmentsSent).toBeGreaterThan(0)
+      expect(data.newProjectBindings).toBeGreaterThan(0)
+      expect(data.boundProjects).toBe(makeMockBotOverview(period).boundProjects)
+      expect(makeMockBotOverview(range, 0.25).boundProjects).toBeLessThan(data.boundProjects!)
       expect(makeMockBotOverview(range, 0).attachmentsSent).toBe(0)
       expect(data.channels.reduce((sum, row) => sum + row.count, 0)).toBe(data.started)
       expect(data.runKinds.reduce((sum, row) => sum + row.count, 0)).toBe(data.started)
@@ -91,17 +101,38 @@ describe("Bot overview ES aggregation", () => {
     expect(() => makeMockBotOverview({ from: "bad", to: "bad" })).toThrow("有效")
   })
   it("applies scope before aggregating and returns no traces, raw messages, or top-N totals", () => {
-    const scope = [
-      { range: { eventTime: { gte: "2026-01-01", lte: "2026-12-31" } } },
-      { term: { upperOrgLv1: "allowed" } }
-    ]
-    const query = buildBotMetricsQuery(scope)
+    const groups = projectMetricGroupFilter([
+      { roomName: "one", groupName: "shared" },
+      { roomName: "two", groupName: "shared" }
+    ], "upperOrgLv1", "upperOrgLv0")!
+    const scope = [{ term: { upperOrgLv1: "one" } }, groups]
+    const query = buildBotMetricsQuery(scope, period)
     expect(query.size).toBe(0)
     expect(query.track_total_hits).toBe(false)
-    expect(query.query.bool.filter).toEqual(expect.arrayContaining(scope))
-    expect(query.query.bool.filter).toContainEqual({ term: { "properties.botMetricsVersion": 1 } })
-    expect(query.query.bool.must_not).toContainEqual({
+    expect(query.query.bool.filter).toEqual(scope)
+    expect(query.query.bool.minimum_should_match).toBe(1)
+    const [activity, snapshots] = query.query.bool.should
+    expect(activity.bool.filter).toContainEqual({ term: { "properties.botMetricsVersion": 1 } })
+    const bounds = { gte: period.from, lte: period.to }
+    expect(activity.bool.filter).toContainEqual({ range: { eventTime: bounds } })
+    expect(activity.bool.must_not).toContainEqual({
       term: { "properties.botChannel": "simulation" }
+    })
+    expect(snapshots.bool.filter).toEqual([
+      { term: { eventName: "harness.project.snapshot" } },
+      { exists: { field: "properties.projectId" } }
+    ])
+    expect(query.aggs.projects).toEqual({
+      filter: { term: { eventName: "harness.project.snapshot" } },
+      aggs: {
+        known: {
+          filter: { exists: { field: "properties.botManaged" } },
+          aggs: {
+            first_bound: { filter: { range: { "properties.botFirstBoundAt": bounds } } },
+            bound: { filter: { term: { "properties.botManaged": true } } }
+          }
+        }
+      }
     })
     expect(Object.keys(query.aggs.started.aggs.channels.filters.filters)).toHaveLength(4)
     expect(Object.keys(query.aggs.started.aggs.kinds.filters.filters)).toHaveLength(5)
@@ -112,9 +143,42 @@ describe("Bot overview ES aggregation", () => {
     expect(JSON.stringify(query.aggs)).not.toMatch(
       /"terms":\{"field"|"script"|"top_hits"|"_source"|"_raw"|"date_histogram"/
     )
-    expect(query.query.bool.filter).toContainEqual({
+    expect(activity.bool.filter).toContainEqual({
       terms: { eventName: Object.values(BOT_EVENTS).filter(name => name !== BOT_EVENTS.bindingChanged) }
     })
+    expect(activity.bool.filter).toContainEqual(query.aggs.observed.filter)
+  })
+
+  it("shows current bindings without in-period activity and retains independent first-bind totals", () => {
+    const raw = response()
+    raw.aggregations.observed.doc_count = 0
+    raw.aggregations.duration = { doc_count: 0, ms: { value: null } }
+    const { projects } = raw.aggregations
+    projects.doc_count = 2_000_123
+    projects.known.doc_count = 2_000_000
+    projects.known.bound.doc_count = 1_100_000
+    const relayed = JSON.parse(JSON.stringify(raw, (_key, value) => value === null ? undefined : value))
+    expect(parseBotMetrics(relayed)).toMatchObject({
+      hasData: true, newProjectBindings: 0, boundProjects: 1_100_000, unknownProjectBindings: 123,
+      avgDurationMs: null
+    })
+    // The period may include more first bindings than remain after unbinding.
+    projects.known.first_bound.doc_count = 1_500_000
+    expect(parseBotMetrics(raw)).toMatchObject({ newProjectBindings: 1_500_000, boundProjects: 1_100_000 })
+  })
+
+  it("distinguishes old snapshots without Bot fields, zero bindings and incomplete aggregations", () => {
+    const raw = response()
+    const { projects } = raw.aggregations
+    projects.doc_count = 4
+    expect(parseBotMetrics(raw)).toMatchObject({
+      newProjectBindings: null, boundProjects: null, unknownProjectBindings: 4
+    })
+    projects.known.doc_count = 4
+    expect(parseBotMetrics(raw)).toMatchObject({ newProjectBindings: 0, boundProjects: 0, unknownProjectBindings: 0 })
+    projects.known.bound.doc_count = 5
+    expect(() => parseBotMetrics(raw)).toThrow("不完整")
+    expect(() => parseBotMetrics({ aggregations: withoutField(raw.aggregations, "projects") })).toThrow("不完整")
   })
 
   it("keeps large aggregate totals, independent completion counts and the ended-event denominator", () => {
@@ -147,13 +211,13 @@ describe("Bot overview ES aggregation", () => {
     expect(parseBotMetrics(raw)).toMatchObject({ successRate: null, avgDurationMs: null })
     raw.aggregations.failed.doc_count = 1
     expect(parseBotMetrics(raw).successRate).toBe(0)
-    raw.aggregations.observed.value = 0
+    raw.aggregations.observed.doc_count = 0
     expect(parseBotMetrics(raw).hasData).toBe(false)
   })
 
   it("rejects truncated, shard-failed or malformed results instead of showing false zeros", () => {
     expect(() => parseBotMetrics({})).toThrow("不完整")
-    expect(() => parseBotMetrics({ aggregations: { observed: { value: 1 } } })).toThrow("不完整")
+    expect(() => parseBotMetrics({ aggregations: { observed: { doc_count: 1 } } })).toThrow("不完整")
     expect(() => parseBotMetrics({ ...response(), timed_out: true })).toThrow("未完整")
     expect(() => parseBotMetrics({ ...response(), _shards: { failed: 1 } })).toThrow("未完整")
     const raw = response()
@@ -185,11 +249,11 @@ describe("Bot active user page", () => {
 
   it("uses the same eligible account scope as the overview and bounds every request", () => {
     const scope = [{ term: { upperOrgLv1: "allowed" } }]
-    const overview = buildBotMetricsQuery(scope)
+    const overview = buildBotMetricsQuery(scope, period)
     const body = buildBotActiveUsersQuery(scope, "000123")
     expect(body.size).toBe(0)
     expect(body.track_total_hits).toBe(false)
-    expect(body.query.bool.must_not).toEqual(overview.query.bool.must_not)
+    expect(body.query.bool.must_not).toEqual(overview.query.bool.should[0].bool.must_not)
     expect(body.query.bool.filter).toEqual(
       expect.arrayContaining([
         { term: { "properties.botMetricsVersion": 1 } },
@@ -525,12 +589,12 @@ describe("Bot overview fetch boundary", () => {
       ReturnType<typeof buildBotActiveUserActivityQuery>,
       unknown
     ]
-    const overview = buildBotMetricsQuery([])
+    const overview = buildBotMetricsQuery([], range)
     expect(index).toBe("devclaw_event")
     expect(options).toEqual({ outputByteLimit: 64 * 1024 })
     expect(body.size).toBe(0)
     expect(body.track_total_hits).toBe(false)
-    expect(body.query.bool.must_not).toEqual(overview.query.bool.must_not)
+    expect(body.query.bool.must_not).toEqual(overview.query.bool.should[0].bool.must_not)
     const groupBindingEvent = {
       bool: {
         filter: [

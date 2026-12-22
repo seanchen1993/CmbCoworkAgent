@@ -3752,9 +3752,9 @@ async function fetchOverview(
 }
 
 async function fetchBotOverview(range: TimeRange, granularity: Granularity, opts?: OrgFilterOptions) {
-  const filters = botOverviewFilters(range, granularity, opts)
+  const scope = botOverviewScope(range, granularity, opts)
   return parseBotMetrics(
-    await esQuery(getEsIndex("event"), buildBotMetricsQuery(filters), {
+    await esQuery(getEsIndex("event"), buildBotMetricsQuery(scope, range), {
       outputByteLimit: 256 * 1024
     })
   )
@@ -3778,6 +3778,11 @@ async function fetchBotActiveUsers(
 }
 
 function botOverviewFilters(range: TimeRange, granularity: Granularity, opts?: OrgFilterOptions) {
+  const scope = botOverviewScope(range, granularity, opts)
+  return [timeRangeFilter("eventTime", range), ...scope]
+}
+
+function botOverviewScope(range: TimeRange, granularity: Granularity, opts?: OrgFilterOptions) {
   const access = requireDashboardAccess()
   const duration = Date.parse(range?.to) - Date.parse(range?.from)
   if (
@@ -3785,7 +3790,7 @@ function botOverviewFilters(range: TimeRange, granularity: Granularity, opts?: O
     !["day", "week", "month", "custom"].includes(granularity)
   )
     throw new Error("请选择有效的统计时间范围（最多 366 天）")
-  const filters = [timeRangeFilter("eventTime", range)]
+  const filters: Record<string, unknown>[] = []
   appendOptionalFilter(filters, buildTraceAccessFilter(access))
   appendOptionalFilter(filters, buildDashboardOrgFilter(opts))
   return filters

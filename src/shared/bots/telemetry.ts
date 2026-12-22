@@ -1,7 +1,7 @@
 /** Versioned Bot properties; never include prompts, Bot/group names, paths or model output.
  * The envelope reuses the existing account/organization metadata of operational events. */
 export const BOT_METRICS_VERSION = 1
-/** Events represented by the current Bot overview, including its empty-state check. */
+/** Append-only Bot activity. Project counts come from the current project snapshots. */
 export const BOT_OVERVIEW_EVENTS = {
   created: "bot.created",
   started: "bot.run.started",
@@ -53,6 +53,11 @@ export interface BotOverviewData {
   activeBots: number
   activeOwners: number
   createdBots: number
+  /** First binding in the selected period and current bindings, respectively.
+   * Null when no visible project has reported its binding state yet. */
+  newProjectBindings: number | null
+  boundProjects: number | null
+  unknownProjectBindings: number
   started: number
   completed: number
   failed: number

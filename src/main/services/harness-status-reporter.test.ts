@@ -71,6 +71,26 @@ describe("project Bot snapshot reporting", () => {
     }
   })
 
+  it("includes archived bindings through day seven and skips them on later polls", async () => {
+    const { read } = await start({ active: managed, recent: released, old: managed })
+    vi.setSystemTime(new Date("2026-12-08T00:00:00.000Z"))
+    const archived = (projectId: string, updateAt: string) => ({
+      ...project(), projectId, lifecycle: { status: "archived", updateAt }
+    })
+    service.listHarnessProjects.mockResolvedValue([
+      { ...project(), projectId: "active" },
+      archived("recent", "2026-12-01T00:01:30.000Z"),
+      archived("old", "2026-11-01T00:00:00.000Z")
+    ])
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(read.mock.calls).toEqual([[["active", "recent"]]])
+    expect(body(1).document.properties).toMatchObject({ projectId: "recent", ...released })
+    await vi.advanceTimersByTimeAsync(20 * 60_000)
+    expect(read.mock.calls[1]).toEqual([["active"]])
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(body(2).document.properties).toMatchObject({ projectId: "active", ...managed })
+  })
+
   it("keeps the latest binding when an immediate report overlaps a delayed poll", async () => {
     const bindings: Record<string, ProjectBotBinding> = { p1: managed, p2: managed }
     const { report } = await start(bindings)
