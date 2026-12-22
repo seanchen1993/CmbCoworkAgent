@@ -1,23 +1,24 @@
 import { CornerDownRight, Reply, X } from "lucide-react"
 import type { BotWorkReference } from "../../../../shared/bots/work-reference"
 import type { BotWorkSummary } from "../../../../shared/bots/work"
+import { canReferenceWork } from "@/lib/bot-work-receipt"
+export { canReferenceWork } from "@/lib/bot-work-receipt"
 
 export type ReferenceWork = (work: BotWorkSummary, sourceMessageId?: string) => void
 
-export function canReferenceWork(work: BotWorkSummary) {
-  return !work.spaceId && !work.deletionPending && !work.deletionCommitted &&
-    work.boardStatus !== "cancelled" && work.boardStatus !== "todo" &&
-    (!work.conversation || work.conversation.state === "bound")
-}
-
-export function ReferenceWorkButton({ work, onReference }: {
+export function ReferenceWorkButton({ work, onReference, projectMainThreadId }: {
   work: BotWorkSummary
   onReference?: ReferenceWork
+  projectMainThreadId?: string
 }) {
-  if (!onReference || !canReferenceWork(work)) return null
+  if (!onReference || !canReferenceWork(work, projectMainThreadId)) return null
+  return <WorkReferenceAction title={work.title} onReference={() => onReference(work)} />
+}
+
+export function WorkReferenceAction({ title, onReference }: { title: string; onReference(): void }) {
   return (
     <button className="bot-reference-action" type="button" title="在主对话中引用"
-      aria-label={`引用任务：${work.title}`} onClick={() => onReference(work)}>
+      aria-label={`引用任务：${title}`} onClick={onReference}>
       <Reply size={15} aria-hidden="true" />
     </button>
   )

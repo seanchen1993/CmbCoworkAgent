@@ -130,6 +130,38 @@ function fixture(execute?: (task: BotTask, host: LocalBotHost, signal: AbortSign
 }
 
 describe("M4 project Zhaohu channels", () => {
+  it("keeps project sidebar assignments local even when a group is connected", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    const project = await f.host.ensureProjectMainThread("alpha")
+    await f.bind("alpha", "群甲", "sidebar-bind")
+    const input = { botId: f.bot.id, operationId: "sidebar", projectMainThreadId: project.mainThreadId!,
+      title: "本地核对", goal: "核对" }
+    const { work, task } = await f.host.createWork(input)
+    expect(task.mockSource).toBeUndefined()
+    expect(f.host.listWorks(f.bot.id, undefined, "", project.mainThreadId!).items.map(w => w.id)).toEqual([work.id])
+    const board = f.store.getBoardWork(work.id)
+    expect(board.syncToGroup).toBe(false)
+    f.transition(board, "in_review")
+    expect(f.database.prepare("SELECT work_id FROM bot_work_im_pushes").all()).toEqual([])
+    expect(f.delivered()).toEqual([])
+    await expect(f.host.createWork({ ...input, operationId: "skill", workspace: { kind: "project", projectId: "alpha" },
+      explicitSkill: { name: "review", path: "/skills/review/SKILL.md" } })).rejects.toThrow("群消息输入框")
+  })
+
+  it("never redirects a project composer draft when a group was bound while editing", async () => {
+    const f = fixture()
+    await f.prepare()
+    const project = await f.host.ensureProjectMainThread("alpha")
+    await f.bind("alpha", "群甲", "bind-while-editing")
+    await expect(f.host.sendProjectMessage("alpha",
+      { botId: f.bot.id, requestId: "private-draft", message: "尚未确认的草稿" },
+      project.mainThreadId!)).rejects.toThrow("群消息输入框")
+    expect(f.delivered()).toEqual([])
+    expect(f.store.pendingTasksForThread(project.mainThreadId!)).toEqual([])
+  })
+
   it("C01 rejects a group established by another Space and replaces the old grant only after proof activation", async () => {
     const f = fixture()
     f.pauseWork()

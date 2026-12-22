@@ -15,6 +15,7 @@ export function BotDeliveredFile({
   botId,
   groupId,
   imConversationId,
+  projectMainThreadId,
   workId,
   threadId,
   filePath,
@@ -28,6 +29,7 @@ export function BotDeliveredFile({
   botId?: string
   groupId?: string
   imConversationId?: string
+  projectMainThreadId?: string
   workId?: string
   threadId: string
   filePath: string
@@ -56,7 +58,8 @@ export function BotDeliveredFile({
         if (!client.im?.exportFile) throw new Error("当前主机不支持 IM 文件导出")
         await client.im.exportFile(botId, imConversationId, openedPath, workId, name)
       } else if (groupId) await client.exportGroupFile(groupId, openedPath, name)
-      else if (botId) await client.exportFile(botId, openedPath, undefined, undefined, name)
+      else if (botId) await client.exportFile(botId, openedPath, undefined, undefined, name,
+        ...(projectMainThreadId === threadId ? [projectMainThreadId] : []))
     } catch (cause) {
       toast.error(botErrorMessage(cause, "文件保存失败，请重试"))
     } finally {
@@ -181,6 +184,7 @@ export function BotDeliveredFiles({
   botId?: string
   groupId?: string
   imConversationId?: string
+  projectMainThreadId?: string
   threadId: string
   callId: string
   assistantMessageId?: string
@@ -248,7 +252,8 @@ export function BotDeliveredFiles({
           attachmentPath={file.attachmentPath}
           size={file.size}
           source={assistantMessageId && file.attachmentPath
-            ? { threadId: props.threadId, assistantMessageId, callId, fileIndex } : undefined}
+            ? { threadId: props.threadId, assistantMessageId, callId, fileIndex,
+              ...(props.projectMainThreadId ? { projectMainThreadId: props.projectMainThreadId } : {}) } : undefined}
           delivery={statuses.find(
             (item) =>
               item.file.attachmentPath === file.attachmentPath &&

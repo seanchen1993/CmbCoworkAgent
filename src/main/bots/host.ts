@@ -79,6 +79,7 @@ import type {
 } from "../../shared/bots/work-history"
 import { AsyncResource } from "node:async_hooks"
 import {
+  botProjectBrowserScope,
   botWorkBrowserScope,
   GROUP_IMPORT_RECENT_WORK,
   isDesktopOrSpaceWork,
@@ -116,6 +117,7 @@ import {
   type SendBotMessageInput,
   type BotRequestCheck,
   type BotScheduleInput,
+  type BotDesktopWorkScheduleBinding,
   type BotSchedule,
   type BotGroup,
   type BotGroupInput,
@@ -278,6 +280,7 @@ export interface BotRunPort {
   cancelBackground?(threadId: string): void | Promise<void>
   /** Retire the exact browser scope of a permanently deleted work. */
   removeWorkBrowser?(scope: string): Promise<void>
+  releaseProjectBrowser?(scope: string): Promise<void>
   scheduleWorkBrowserRelease?(scope: string, publicationId: string, eligible: () => boolean,
     onDelivered?: (start: () => void) => () => void): void
   /** Release only a removed member's browser ownership in this group; rejoining remains allowed. */
@@ -491,18 +494,26 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "Bot 状态未能可靠保存，已暂停新任务；请检查本机存储后重启应用")
   }
 
-  /** Browser scopes are existing private Bots or existing groups, never arbitrary directories. */
+  /** Project panels recheck the binding before accessing an existing task's pages. */
   browserScope(id: string): string {
     this.requireRunning()
-    if (id.startsWith("work-")) {
-      const [workId, botId, extra] = id.slice(5).split("--")
-      if (!workId || !botId || extra) throw new BotError("INVALID_INPUT", "工作浏览器目标无效")
-      const work = this.getWork(botId, workId)
+    if (id.startsWith("project-") || id.startsWith("work-")) {
+      const project = id.startsWith("project-")
+      const [target, botId, task, extra] = id.slice(project ? 8 : 5).split("--")
+      if (!target || !botId || extra !== undefined || (!project && task !== undefined))
+        throw new BotError("INVALID_INPUT", "工作浏览器目标无效")
+      if (project && task === undefined) {
+        this.getBot(botId)
+        this.requireProjectThread(botId, target)
+        return id
+      }
+      const work = this.getWork(botId, task ?? target, project ? target : undefined)
       if (work.deletionPending || work.deletionCommitted)
         throw new BotError("CONFLICT", "任务正在删除或已删除，无法操作浏览器。")
       const { source } = work
       if (source && source.transport !== "im")
         throw new BotError("CONFLICT", "模拟渠道不开放本机浏览器")
+      return botWorkBrowserScope(work.id, botId)
     } else if (id.startsWith("im-")) {
       const [bindingId, botId, executorId, threadId, extra] = id.slice(3).split("--")
       const binding = this.imGateway.binding(bindingId)
@@ -1129,10 +1140,10 @@ export class LocalBotHost {
     return this.store.inputProjections(botId, threadId, messageIds, workIds, purpose)
   }
   retainImageSelection(botId: string, groupId: string | undefined, workId: string | undefined,
-    inputs: import("./image-import").PrivateImageInput[]) {
+    inputs: import("./image-import").PrivateImageInput[], projectMainThreadId?: string) {
     this.requireRunning()
     if (groupId) this.getGroupMember(groupId, botId)
-    return this.store.retainImageSelection(botId, groupId, workId, inputs)
+    return this.store.retainImageSelection(botId, groupId, workId, inputs, projectMainThreadId)
   }
 
   rememberPreviewSizes(file: import("../../shared/bots/input-files").BotInputFile, sizes: (number | null)[]) {
@@ -1145,16 +1156,17 @@ export class LocalBotHost {
     return this.store.groupMessageImageInputs(groupId, messageId, purpose)
   }
 
-  desktopMessagePreviewInputs(botId: string, messageId: string, workId?: string, purpose?: "document") {
+  desktopMessagePreviewInputs(botId: string, messageId: string, workId?: string, purpose?: "document", projectMainThreadId?: string) {
     if (workId) {
       const work = this.getWork(botId, workId)
       this.assertWorkNotDeleting(work)
       if (!isDesktopOrSpaceWork(work)) throw new BotError("CONFLICT", "此工作不能预览桌面输入附件")
     } else this.getBot(botId)
-    return this.store.desktopMessageImageInputs(botId, messageId, workId, purpose)
+    return this.store.desktopMessageImageInputs(botId, messageId, workId, purpose, projectMainThreadId)
   }
 
-  desktopAttachmentPreviewInput(botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string) {
+  desktopAttachmentPreviewInput(botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string, projectMainThreadId?: string) {
+    if (projectMainThreadId && (groupId || workId || messageId)) throw new BotError("CONFLICT", "项目附件归属无效")
     if (groupId) {
       this.getGroupMember(groupId, botId)
       return this.store.groupImageInputs(groupId, [inputId])[0]
@@ -1167,7 +1179,7 @@ export class LocalBotHost {
     }
     if (!workId) this.getBot(botId)
     if (messageId) return this.store.desktopMessageImageInput(botId, inputId, messageId, workId)
-    return this.store.desktopInputFiles(botId, [inputId], workId)[0]
+    return this.store.desktopInputFiles(botId, [inputId], workId, undefined, projectMainThreadId)[0]
   }
   retainGroupImage(groupId: string, memberId: string, attachment: FileAttachment, path: string) {
     this.getGroupMember(groupId, memberId)
@@ -1272,9 +1284,15 @@ export class LocalBotHost {
       this.active.get(runTaskId)!.controller.signal)
     this.workToolSource(runTaskId)
   }
-  getWork(botId: string, workId: string): BotWorkItem {
+  getWork(botId: string, workId: string, projectMainThreadId?: string): BotWorkItem {
     this.getBot(botId)
     const work = this.store.getWork(botId, workId)
+    if (projectMainThreadId) {
+      const project = this.requireProjectThread(botId, projectMainThreadId)
+      if (work.parentThreadId !== projectMainThreadId || work.spaceId !== project.spaceId ||
+          work.audienceKey !== `space:${project.spaceId}`)
+        throw new BotError("NOT_FOUND", "任务不属于当前项目")
+    }
     return { ...work, execution: this.workExecutionStatus(work) }
   }
   async skillDispatchSource(taskId: string, callId: string, name?: string): Promise<BotWorkDispatchSource> {
@@ -1447,9 +1465,9 @@ export class LocalBotHost {
     this.store.markWorksRead(botId, throughVersion)
     this.changed()
   }
-  workSummaries(botId: string, workIds: string[], allowMissing?: true) {
+  workSummaries(botId: string, workIds: string[], allowMissing?: true, projectMainThreadId?: string) {
     this.getBot(botId)
-    return this.store.workSummaries(botId, workIds, allowMissing).map(work => ({ ...work, execution: this.workExecutionStatus(work) }))
+    return this.store.workSummaries(botId, workIds, allowMissing, projectMainThreadId).map(work => ({ ...work, execution: this.workExecutionStatus(work) }))
   }
   private workQuestionScope(bot: BotDefinition, groupId?: string) {
     const threadId = groupId ? this.store.desktopWorkGroup(bot.id, groupId).threadId : bot.threadId
@@ -1765,15 +1783,19 @@ export class LocalBotHost {
     }
     return result.slice(0, GROUP_IMPORT_RECENT_WORK.limit)
   }
-  workActivityPage(botId: string, groupId?: string, cursor?: string) {
-    const { audience } = this.featureScope(botId, groupId)
+  workActivityPage(botId: string, groupId?: string, cursor?: string, projectMainThreadId?: string) {
+    if (projectMainThreadId && groupId) throw new BotError("INVALID_INPUT", "最近活动会话范围冲突")
+    const audience = projectMainThreadId
+      ? `space:${this.requireProjectThread(botId, projectMainThreadId).spaceId}`
+      : this.featureScope(botId, groupId).audience
     return this.withWorkExecution(this.store.workActivityPage(botId, audience, cursor))
   }
-  listWorks(botId: string, cursor?: string, query?: string) {
+  listWorks(botId: string, cursor?: string, query?: string, projectMainThreadId?: string) {
     this.getBot(botId)
-    return this.withWorkExecution(
-      this.store.listWorks(botId, cursor, query, this.featureScope(botId).audience)
-    )
+    const audience = projectMainThreadId
+      ? `space:${this.requireProjectThread(botId, projectMainThreadId).spaceId}`
+      : this.featureScope(botId).audience
+    return this.withWorkExecution(this.store.listWorks(botId, cursor, query, audience))
   }
   workTargets(taskId: string, cursor?: string, query?: string) {
     const task = this.workToolSource(taskId)
@@ -1819,7 +1841,7 @@ export class LocalBotHost {
       // References can be outside the recent page. Resolve only this exact work at
       // execution time, including after a queued turn or a binding change.
       const ref = task.origin.workReference
-      const work = this.store.referencedWork(task.botId, ref, task.origin.appGroupBindingId ?? task.mockSource?.bindingId)
+      const work = this.store.assertWorkAudience(task, ref.workId)
       if (!work.featureSlug) {
         const { title } = this.store.projectWorkForModel(work)
         return {
@@ -2073,6 +2095,9 @@ export class LocalBotHost {
         this.store.setProjectConfig(projectId, null)
         this.revokePreviousProjectChannels(previous)
         this.changed({ featureTargetsChanged: true })
+      } else if (previous) {
+        // Retain the historical binding and independent tasks, but no invisible main-chat lease.
+        this.releaseProjectMainThread(previous)
       }
     }
     if (projectDeleted && this.featureStore.activeFeatureProjects().includes(projectId)) this.featureBoardChanged()
@@ -2496,14 +2521,23 @@ export class LocalBotHost {
     return this.store.workInputContext(taskId, messageIndex, offset, assignmentId)
   }
 
+  private matchesSkillSource(work: BotWorkItem, projectMainThreadId?: string): boolean {
+    if (work.source || (work.conversation && work.conversation.state !== "bound")) return false
+    if (projectMainThreadId && work.parentThreadId !== projectMainThreadId) return false
+    if (!projectMainThreadId)
+      return work.audienceKey === "desktop" && work.parentThreadId === this.getBot(work.botId).threadId
+    const project = this.requireDesktopProjectThread(work.botId, projectMainThreadId)
+    return work.spaceId === project.spaceId &&
+      work.projectId === project.projectId && work.audienceKey === `space:${project.spaceId}`
+  }
+
   async validateSkillWorkspace(botId: string, target: BotSkillWorkspaceTarget): Promise<void> {
     if (this.getBot(botId).archived) throw new BotError("CONFLICT", "请先恢复已归档的 Bot")
     if (target.kind === "work") {
       const work = this.getWork(botId, target.workId)
       this.store.assertWorkNotDeleting(work)
-      if (work.threadId !== target.threadId || work.source || work.audienceKey !== "desktop" ||
-          work.state !== "active" || work.userControl?.settling ||
-          (work.conversation && work.conversation.state !== "bound"))
+      if (work.threadId !== target.threadId || !this.matchesSkillSource(work, target.projectMainThreadId) ||
+          work.state !== "active" || work.userControl?.settling)
         throw new BotError("CONFLICT", "所选任务暂时无法接收消息，请选择其他位置。")
       const path = work.conversation
         ? (await import("./work-result-thread")).verifiedWorkResultThread(work).workspacePath
@@ -2552,15 +2586,20 @@ export class LocalBotHost {
     this.requireRunning()
     input = parseCreateBotWork(input)
     const task = source ? this.workToolSource(source.taskId) : undefined
+    const projectSource = input.projectMainThreadId
+      ? this.requireProjectThread(input.botId, input.projectMainThreadId) : undefined
+    if (projectSource && !input.explicitSkill && !input.workspace)
+      input = { ...input, workspace: { kind: "project", projectId: projectSource.projectId } }
     // Replay before IO: moving a project or deleting a directory must not create a second work.
     const existing = this.store.workCreationReceipt(input, source)
     if (existing) return existing
     const scope = task ? { botId: task.botId, audience: botTaskAudience(task) }
+      : projectSource ? { botId: input.botId, audience: `space:${projectSource.spaceId}` }
       : this.featureScope(input.botId, input.imConversationId)
     const currentContext = () => input.imConversationId
       ? this.threadContexts.forBinding(input.botId, input.imConversationId)
       : this.getBot(input.botId).threadContext
-    const context = !source ? currentContext() : undefined
+    const context = !source && !projectSource ? currentContext() : undefined
     const defaultProjectId = task?.spaceId
       ? (task.workId ? this.store.getWork(task.botId, task.workId).projectId : null) ?? this.store.spaceProjectIds(task.spaceId)[0]
       : undefined
@@ -2582,14 +2621,14 @@ export class LocalBotHost {
       this.workToolSource(source.taskId)
     }
     if (!source && input.explicitSkill && input.inputFileIds?.length) {
-      await verifyInputFiles(this.store.desktopInputFiles(input.botId, input.inputFileIds), AbortSignal.timeout(30_000))
+      await verifyInputFiles(this.store.desktopInputFiles(input.botId, input.inputFileIds, undefined, undefined, input.projectMainThreadId), AbortSignal.timeout(30_000))
       this.requireRunning()
     }
     if (!source && input.explicitSkill && this.runtime.validateSkillSelection) {
       await this.runtime.validateSkillSelection(input.explicitSkill, this.getBot(input.botId))
       this.requireRunning()
     }
-    if (!source) {
+    if (!source && !projectSource) {
       const latest = currentContext()
       if (scope.audience !== this.featureScope(input.botId, input.imConversationId).audience ||
           context?.threadId !== latest?.threadId || context?.revision !== latest?.revision)
@@ -2722,8 +2761,17 @@ export class LocalBotHost {
     this.changed({ featureTargetsChanged: true })
   }
 
+  private releaseProjectMainThread({ defaultBotId, mainThreadId, spaceId }: BotProjectConfig): void {
+    if (!mainThreadId) return
+    for (const task of this.store.pendingTasksForThread(mainThreadId)) {
+      if (task.botId === defaultBotId && task.spaceId === spaceId) this.cancelSingleTask(task.id)
+    }
+    void this.runtime.releaseProjectBrowser?.(botProjectBrowserScope(mainThreadId, defaultBotId)).catch(this.reportError)
+  }
+
   private revokePreviousProjectChannels(previous: BotProjectConfig | null): void {
     if (!previous) return
+    this.releaseProjectMainThread(previous)
     for (const channel of previous.imChannels ?? []) {
       if (!channel.bindingId) continue
       if (channel.channelType === "dm") {
@@ -3101,21 +3149,37 @@ export class LocalBotHost {
     this.changed()
   }
 
-  async sendProjectMessage(projectId: string, input: SendBotMessageInput): Promise<BotTask> {
+  requireProjectThread(botId: string, threadId: string, projectId?: string) {
     this.requireRunning()
-    if (input.workId || input.replyToId || input.inputFileIds?.length ||
-        input.explicitSkill || input.mentions?.length)
-      throw new BotError("INVALID_INPUT", "项目主会话当前只接受直接文本")
+    return this.store.requireProjectThread(botId, threadId, projectId)
+  }
+
+  /** A retained task keeps its historical space even when the live project was removed or moved. */
+  async assertProjectWorkspace(botId: string, threadId: string, path: string): Promise<void> {
+    const { projectId } = this.requireProjectThread(botId, threadId)
+    const current = await this.runtime.workspaces?.resolve(botId, { kind: "project", projectId })
+    this.requireProjectThread(botId, threadId, projectId)
+    if (current?.kind !== "project" || current.projectId !== projectId || current.path !== path)
+      throw new BotError("CONFLICT", "项目目录已变化，无法访问原目录。")
+  }
+
+  requireDesktopProjectThread(botId: string, threadId: string, projectId?: string) {
+    this.requireRunning()
+    return this.store.requireDesktopProjectThread(botId, threadId, projectId)
+  }
+
+  async sendProjectMessage(projectId: string, input: SendBotMessageInput, expectedThreadId?: string): Promise<BotTask> {
+    if (input.workId || input.skillDraftFromMain || input.skillDraftSourceThreadId || input.supplementRunId)
+      throw new BotError("INVALID_INPUT", "请从对应任务对话发送消息。")
     const config = await this.ensureProjectMainThread(projectId)
-    if (config.defaultBotId !== input.botId) throw new BotError("CONFLICT", "项目负责 Bot 已更换")
-    const group = config.imChannels?.find(channel => channel.channelType === "group" && channel.state === "active")
-    if (group?.bindingId) {
-      const receipt = this.store.sendImConversation(input.botId, group.bindingId, input.requestId, input.message)
-      this.changed()
-      this.wake()
-      return this.store.getTask(receipt.targetTaskId)
+    const threadId = expectedThreadId ?? config.mainThreadId!
+    const enqueue = () => {
+      // Recheck after file verification. Only the group composer can authorize a group send.
+      this.requireDesktopProjectThread(input.botId, threadId, projectId)
+      return this.notifyUserMessageAccepted(this.store.enqueue(input, { kind: "user" }, undefined, threadId))
     }
-    return this.notifyUserMessageAccepted(this.store.enqueue(input, { kind: "user" }, undefined, config.mainThreadId!))
+    const task = input.explicitSkill ? await this.sendWithSelectedSkill(input, enqueue, threadId) : enqueue()
+    return this.waitForDesktopImageInput(task)
   }
 
   async reportGroupDeliveryChange(taskId: string, change: GroupDeliveryChange, outcome: BotWorkOutcomeReport) {
@@ -3497,9 +3561,9 @@ export class LocalBotHost {
     this.store.markUnread(kind, id)
     this.changed()
   }
-  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string) {
+  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string, projectMainThreadId?: string) {
     this.requireRunning()
-    return this.store.exchange(botId, taskId, groupId, workId, imConversationId)
+    return this.store.exchange(botId, taskId, groupId, workId, imConversationId, projectMainThreadId)
   }
   exchangeHistory(
     botId: string,
@@ -3507,22 +3571,27 @@ export class LocalBotHost {
     groupId?: string,
     before?: string,
     workId?: string,
-    imConversationId?: string
+    imConversationId?: string,
+    projectMainThreadId?: string
   ) {
     this.requireRunning()
-    return this.store.exchangeHistory(botId, taskId, groupId, before, workId, imConversationId)
+    return this.store.exchangeHistory(botId, taskId, groupId, before, workId, imConversationId, projectMainThreadId)
   }
   messageOrigins(botId: string, messageIds: string[], groupId?: string, workId?: string) {
     this.requireRunning()
     return this.store.messageOrigins(botId, messageIds, groupId, workId)
   }
+  projectMessageOrigins(botId: string, messageIds: string[], threadId: string) {
+    this.requireRunning()
+    return this.store.projectMessageOrigins(botId, messageIds, threadId)
+  }
   imMessageOrigins(botId: string, messageIds: string[], imConversationId: string) {
     this.requireRunning()
     return this.store.messageOrigins(botId, messageIds, undefined, undefined, false, imConversationId)
   }
-  requestReceipts(botId: string, checks: BotRequestCheck[], workId?: string) {
+  requestReceipts(botId: string, checks: BotRequestCheck[], workId?: string, projectMainThreadId?: string) {
     this.requireRunning()
-    return this.store.requestReceipts(botId, checks, workId)
+    return this.store.requestReceipts(botId, checks, workId, projectMainThreadId)
   }
   markRead(kind: BotReadKind, id: string, throughVersion: number): void {
     this.requireRunning()
@@ -3832,6 +3901,21 @@ export class LocalBotHost {
     this.store.recordPeerDelivery(taskId, files, outputBindings, forwardedOutputs)
   }
 
+  findSchedule(id: string) {
+    return this.store.findSchedule(id)
+  }
+
+  async saveProjectSchedule(botId: string, input: BotScheduleInput, binding: BotDesktopWorkScheduleBinding) {
+    if (!binding.projectMainThreadId || binding.imConversationId)
+      throw new BotError("INVALID_INPUT", "项目例行任务缺少有效的主会话")
+    const project = this.requireProjectThread(botId, binding.projectMainThreadId)
+    // A new dedicated work inherits the project directory. Existing work keeps its own.
+    const workspace = binding.workId ? undefined : await this.resolveNewWorkspace(
+      { botId, audience: `space:${project.spaceId}` }, { kind: "project", projectId: project.projectId }
+    )
+    return this.saveSchedule(botId, input, undefined, undefined, { ...binding, workspace })
+  }
+
   saveSchedule(
     botId: string,
     input: BotScheduleInput,
@@ -3905,8 +3989,17 @@ export class LocalBotHost {
     const task = this.workToolSource(execution.source.taskId)
     if (execution.workId && target) throw new BotError("CONFLICT", "定时续办会沿用原任务的目录")
     const scope = { botId: task.botId, audience: botTaskAudience(task) }
-    const workspace = target ? await this.resolveNewWorkspace(scope, target) : undefined
+    // A fresh scheduled assignment has no current work directory to inherit.
+    const project = !execution.workId && task.spaceId && !task.workId && !task.mockSource
+      ? this.requireDesktopProjectThread(task.botId, task.threadId) : undefined
+    const request = target ?? (project ? { kind: "project" as const, projectId: project.projectId } : undefined)
+    const workspace = request ? await this.resolveNewWorkspace(scope, request) : undefined
     this.workToolSource(execution.source.taskId)
+    if (project) {
+      this.requireDesktopProjectThread(task.botId, task.threadId, project.projectId)
+      if (workspace?.kind !== "project" || workspace.projectId !== project.projectId)
+        throw new BotError("CONFLICT", "例行任务需要使用当前项目的工作目录。")
+    }
     if (workspace?.kind === "project") this.assertProjectWritable(scope, workspace.projectId)
     return this.saveSchedule(task.botId, input, undefined, task.mockSource ? task.id : undefined, { ...execution, workspace })
   }
@@ -4318,9 +4411,9 @@ export class LocalBotHost {
     }
   }
 
-  messageReply(botId: string, messageId: string, workId?: string) {
+  messageReply(botId: string, messageId: string, workId?: string, projectMainThreadId?: string) {
     this.requireRunning()
-    return this.store.messageReply(botId, messageId, workId)
+    return this.store.messageReply(botId, messageId, workId, false, projectMainThreadId)
   }
 
   messageReactions(target: BotReactionTarget, messageIds: string[]) {
@@ -4348,9 +4441,8 @@ export class LocalBotHost {
   setBotMessageReaction(taskId: string, emoji: string, present: boolean) {
     this.workToolSource(taskId)
     const before = this.store.revision()
-    const result = this.store.setBotMessageReaction(taskId, emoji, present)
-    if (result.revision !== before)
-      this.changed({ reactionTarget: { kind: "bot", botId: this.store.getTask(taskId).botId } })
+    const { target, ...result } = this.store.setBotMessageReaction(taskId, emoji, present)
+    if (result.revision !== before) this.changed({ reactionTarget: target })
     return result
   }
 
@@ -4367,9 +4459,9 @@ export class LocalBotHost {
     return this.store.discardUnacceptedFileJob(botId, groupId, id, workId, snapshot)
   }
 
-  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string): FileAttachment {
+  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string, projectMainThreadId?: string): FileAttachment {
     this.requireRunning()
-    return this.store.retainInputFile(botId, attachment, snapshotPath, workId)
+    return this.store.retainInputFile(botId, attachment, snapshotPath, workId, undefined, undefined, projectMainThreadId)
   }
 
   async acceptedBrowserInputPath(
@@ -4435,10 +4527,10 @@ export class LocalBotHost {
     this.store.acceptDesktopImageInput(taskId)
     this.changed()
   }
-  cancelQueuedImageInput(botId: string, check: BotRequestCheck, workId?: string): boolean {
+  cancelQueuedImageInput(botId: string, check: BotRequestCheck, workId?: string, projectMainThreadId?: string): boolean {
     this.requireRunning()
     const before = this.store.revision()
-    const removed = this.store.cancelQueuedImageInput(botId, check, workId)
+    const removed = this.store.cancelQueuedImageInput(botId, check, workId, projectMainThreadId)
     if (before !== this.store.revision()) {
       this.changed()
       this.wake()
@@ -4507,7 +4599,11 @@ export class LocalBotHost {
       }
     }
     return input.explicitSkill
-      ? this.sendWithSelectedSkill(input, () => this.assertDesktopWorkInputControl(input))
+      ? this.sendWithSelectedSkill(input, () => {
+          this.assertDesktopWorkInputControl(input)
+          return this.send(input)
+        }, input.skillDraftFromMain && input.skillDraftSourceThreadId !== this.getBot(input.botId).threadId
+          ? input.skillDraftSourceThreadId : undefined)
       : this.send(input)
   }
 
@@ -4518,9 +4614,8 @@ export class LocalBotHost {
     if (input.skillDraftFromMain || input.skillDraftSourceThreadId !== undefined) {
       const bot = this.getBot(input.botId)
       if (!input.explicitSkill || input.skillDraftFromMain !== true ||
-          input.skillDraftSourceThreadId !== bot.threadId || work.parentThreadId !== bot.threadId ||
-          work.botId !== bot.id || work.source || work.audienceKey !== "desktop" ||
-          (work.conversation && work.conversation.state !== "bound"))
+          !input.skillDraftSourceThreadId || work.botId !== bot.id ||
+          !this.matchesSkillSource(work, input.skillDraftSourceThreadId === bot.threadId ? undefined : input.skillDraftSourceThreadId))
         throw new BotError("CONFLICT", "技能草稿的主对话来源或任务目标已变化，请在原主对话重新选择。")
       return
     }
@@ -4531,18 +4626,17 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "这条补充来自旧版输入框，草稿已保留。请核对后重新发送。")
   }
 
-  private async sendWithSelectedSkill(input: SendBotMessageInput, beforeSend: () => void): Promise<BotTask> {
+  private async sendWithSelectedSkill(input: SendBotMessageInput, enqueue: () => BotTask, projectMainThreadId?: string): Promise<BotTask> {
     this.requireRunning()
     if (!input.explicitSkill) throw new BotError("INVALID_INPUT", "请选择技能")
     if (input.inputFileIds?.length) {
-      const files = this.store.desktopInputFiles(input.botId, input.inputFileIds, input.skillDraftFromMain ? undefined : input.workId)
+      const files = this.store.desktopInputFiles(input.botId, input.inputFileIds, input.skillDraftFromMain ? undefined : input.workId, undefined, projectMainThreadId)
       if (input.attachmentSubmission?.parts) assertBotParts(input.attachmentSubmission, files, input.message)
       else if (retainedInputFileIds(files, input.message).length !== files.length)
         throw new BotError("INVALID_INPUT", "技能草稿附件与保留版本不一致，请重新选择")
       await verifyInputFiles(files, AbortSignal.timeout(30_000))
     }
-    beforeSend()
-    return this.send(input)
+    return enqueue()
   }
 
   private steerUserMessage(task: BotTask): void {

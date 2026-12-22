@@ -23,7 +23,7 @@ import { BotStore } from "./store"
 import { LocalBotHost, type BotRunPort } from "./host"
 import { botImBrowserScope } from "../../shared/bots/im-channel"
 import { botGroupBrowserScope } from "../../shared/bots/contracts"
-import { botWorkBrowserScope } from "../../shared/bots/work"
+import { botProjectBrowserScope, botWorkBrowserScope } from "../../shared/bots/work"
 
 const launch = vi.fn()
 class TestPage extends EventEmitter {
@@ -653,6 +653,59 @@ describe("Bot browser ownership and control", () => {
       blocked(b.id, false)
       expect(store.getBoardWork(b.id).boardStatus).toBe("in_progress")
     } finally { db.close() }
+  })
+
+  it.each(["unbind", "replace", "delete", "delete with history"])("releases a project's pending help without retiring the thread on %s", async action => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    const store = new BotStore(db)
+    const cleanup: Promise<void>[] = []
+    const host = new LocalBotHost(store, {
+      acquire: () => null, onAvailable: () => () => {},
+      boardProjects: async () => [{ projectId: "project", name: "A", archived: false }],
+      releaseProjectBrowser(scope) {
+        const pending = service.releaseProject(scope)
+        cleanup.push(pending)
+        return pending
+      }
+    })
+    try {
+      const bot = store.create({ name: "Owner", color: "#123456", instructions: "", modelRef: null })
+      await host.setProjectConfig("project", bot.id)
+      const threadId = store.ensureProjectMainThread("project", () => {}).mainThreadId!
+      const scope = botProjectBrowserScope(threadId, bot.id)
+      const retained = action === "delete with history" ? store.insertBoardDraft({
+        projectId: "project", title: "Retained", goal: "Keep history", requestKey: "retained"
+      }) : null
+      const open = async () => JSON.parse(await service.act(host.browserScope(scope), { action: "observe" }, signal())).pageId
+      const pageId = await open()
+      const waiting = vi.fn()
+      const help = service.act(scope, { action: "request_help", pageId, instruction: "Verify" }, signal(), waiting)
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(true))
+      await host.setProjectConfig("project", bot.id)
+      expect(cleanup).toHaveLength(0)
+      const stopped = expect(help).rejects.toThrow("已取消")
+      if (action === "unbind") await host.clearProjectConfig("project")
+      else if (action === "delete" || retained) host.reconcileProjectFeatures("project", new Set(), true)
+      else {
+        const peer = store.create({ name: "Peer", color: "#123456", instructions: "", modelRef: null })
+        await host.setProjectConfig("project", peer.id)
+      }
+      if (retained) {
+        expect(store.getBoardWork(retained.id).parentThreadId).toBe(threadId)
+        expect(store.getProjectConfig("project")?.mainThreadId).toBe(threadId)
+      } else expect(() => host.browserScope(scope)).toThrow("项目")
+      await service.takeOver(bot.id)
+      await Promise.all([stopped, ...cleanup])
+      expect(waiting).toHaveBeenLastCalledWith(false)
+      expect(service.hasOpenPages(scope)).toBe(false)
+      expect((await service.preview(bot.id)).control).toBe("human")
+      await service.giveBack(bot.id)
+      await host.setProjectConfig("project", bot.id)
+      expect(store.ensureProjectMainThread("project", () => {}).mainThreadId).toBe(threadId)
+      expect(await open()).not.toEqual(pageId)
+      await service.takeOver(scope)
+      await service.giveBack(scope)
+    } finally { await host.stop(); db.close() }
   })
 
   it("checks open pages for the exact work without creating or selecting a page", async () => {

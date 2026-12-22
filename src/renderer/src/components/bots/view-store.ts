@@ -83,6 +83,7 @@ export interface BotViewState {
   accentMode: "neutral" | "bot"
   sidebarWidth: number
   detailWidth: number
+  pinnedProjectIds?: string[]
   pinnedBotIds: string[]
   /** Optional mixed Bot/group order; older preferences retain their existing layout. */
   pinnedConversationIds?: string[]

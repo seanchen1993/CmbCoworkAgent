@@ -8,7 +8,8 @@ import { BoardBotConversation } from "./BoardBotConversation"
 import type { BotConversationDestination } from "./view-store"
 import { askAboutAttachments, AttachmentSendCancelled } from "@/lib/attachment-confirmation"
 import { BotConversation } from "./BotConversation"
-import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
+import { BotConversationHeader } from "./BotConversationHeader"
+import { BotConversationDetails } from "./BotConversationDetails"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { botCreateShortcut } from "@/lib/bot-create-shortcut"
@@ -24,7 +25,6 @@ import {
   MessageCircle,
   MoreHorizontal,
   PanelLeftOpen,
-  PanelRight,
   Pin,
   PinOff,
   Plus,
@@ -59,6 +59,7 @@ import { useAppStore } from "@/lib/store"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import { useThreadContext, useThreadStateSummaries } from "@/lib/thread-context"
 import {
+  BOT_TASK_STATE_LABELS as STATE_LABELS,
   privateBotTasksByBot,
   botConversationState,
   botFileRefreshKey
@@ -109,7 +110,6 @@ import { botWorkBrowserScope, type BotWorkApproval } from "../../../../shared/bo
 import { BotAvatar } from "./BotAvatar"
 import { BotRuntimeAvatar } from "./BotRuntimeAvatar"
 import { botActiveTaskCreatedAt } from "@/lib/bot-avatar-mood"
-import { BotAvatarEditor } from "./BotAppearancePicker"
 import { BotDeleteDialog } from "./BotDeleteDialog"
 import { BotMemoryNavigation, BotMemoryPanel } from "./BotMemoryPanel"
 import { BotSchedulePanel } from "./BotSchedulePanel"
@@ -128,7 +128,6 @@ import {
 } from "@/components/ui/context-menu"
 import { BotRowMenu } from "./BotRowMenu"
 import { BotConversationList } from "./BotConversationList"
-import { BotProfileLabel } from "./BotProfileLabel"
 import { BotBrowserPanel } from "./BotBrowserPanel"
 import { BotFilesPanel } from "./BotFilesPanel"
 import { useBots } from "./use-bots"
@@ -137,9 +136,7 @@ import { localBotClient } from "./client"
 import { botWorkClient } from "@/lib/bot-work-client"
 import { openBotWorkThreadChat, resolveBotWorkThreadForNavigation } from "@/lib/bot/work-thread-summary"
 import { useBotWorks } from "./use-bot-works"
-import { BotWorkPanel } from "./BotWorkPanel"
 import { BotWorkHeader } from "./BotWorkHeader"
-import { BotTaskBrowser } from "./BotTaskBrowser"
 import { BotWorkQuestions } from "./BotWorkQuestions"
 import {
   BOT_WORK_DELETION_PENDING_MESSAGE,
@@ -171,18 +168,6 @@ const openingDialog = <span role="status" className="sr-only">正在打开设置
 
 const PENDING_NEW_CHAT_RECIPIENT =
   "这位 Bot 正在创建，请等待原创建结果后再重试。文字和附件仍可编辑。"
-const STATE_LABELS: Record<BotTask["state"], string> = {
-  queued: "等待执行",
-  running: "正在处理",
-  waiting_user: "等待你确认",
-  completed: "已完成",
-  failed: "执行失败",
-  cancelled: "已停止",
-  interrupted: "已中断",
-  superseded: "已由新消息接续",
-  outcome_unknown: "需要核对结果"
-}
-
 type BotWorkPreviewReturn = {
   trigger: HTMLButtonElement | null
   scroll?: { container: HTMLElement; top: number }
@@ -449,7 +434,6 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     if (detailTab !== view.detailTab) workPreviewNavigation.current = { preview: null }
     updateView({ detailTab })
   }
-  const memoryTriggerRef = useRef<HTMLButtonElement>(null)
   const [query, setQuery] = useState("")
   const [showHidden, setShowHidden] = useState(false)
   const [suppressedRead, setSuppressedRead] = useState<string | null>(null)
@@ -1795,7 +1779,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     snapshot?.groups.map((group) => group.id)
   )
   const projectRows = showArchived ? [] : projectSidebarRows(
-    snapshot?.projectConversations ?? [], botById, pinOrder, hiddenIds, showHidden, query
+    snapshot?.projectConversations ?? [], botById, pinOrder, hiddenIds, showHidden, query, view.pinnedProjectIds
   )
   const hasVisibleConversation = Boolean(
     visible.length || visibleGroups.length || visibleImConversations.length || projectRows.length
@@ -2435,7 +2419,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
               </div>
             )}
             <BotProjectConversationRows
-              rows={projectRows}
+              rows={projectRows} pinnedIds={view.pinnedProjectIds}
               selectedProjectId={newChat ? undefined : selectedProjectId}
               searching={Boolean(query.trim())}
               mode={view.projectListMode}
@@ -2752,8 +2736,13 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
               onClose={closeNewChat}
             />
           ) : selectedProjectId ? (
-            <BoardBotConversation key={selectedProjectId} embedded showProjectOwner client={client}
+            <BoardBotConversation key={selectedProjectId} embedded client={client}
               destination={{ kind: "project", projectId: selectedProjectId }}
+              onOpenBot={openPrivateMain}
+              onOpenGroup={(id, source) => {
+                if (source === "zhaohu") openImConversation(id)
+                else updateView({ groupId: id, selectedId: null, groupDetailTab: "details", destination: null })
+              }}
               onOpenWork={destination => updateView({ destination })}
               onRequestBindBot={() => updateView({ surface: "board", boardEnabled: true, boardScope: "project",
                 boardProjectId: selectedProjectId, boardProjectTab: "overview", destination: null })} />
@@ -2802,8 +2791,9 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
             />
           ) : selected ? (
             <>
-              <header className="bot-chat-header bot-personal-header" data-task={Boolean(activeWorkId) || undefined}>
-                {activeWorkId ? (
+              <BotConversationHeader bot={selected} hostId={client.hostId} open={personalDetailOpen}
+                triggerRef={detailTriggerRef} onToggle={togglePersonalDetail}
+                heading={activeWorkId ? (
                   <div className="bot-task-heading">
                     <button type="button" className="bot-task-parent" title={taskParentLabel}
                       aria-label={taskParentLabel} onClick={() => selectWork(null)}>
@@ -2813,44 +2803,17 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                     </button>
                     <h2 className="bot-task-header-title" title={activeWorkTitle}>{activeWorkTitle ?? "任务"}</h2>
                   </div>
-                ) : (
-                <button
-                  className="bot-title-pill"
-                  aria-label={personalDetailOpen ? "关闭 Bot 详情" : "查看 Bot 详情"}
-                  aria-expanded={personalDetailOpen}
-                  onClick={togglePersonalDetail}
-                >
-                  <BotAvatar
-                    animated={false}
-                    color={selected.color}
-                    shape={selected.shape}
-                    size={28}
-                  />
-                  <span>{selected.name}</span>
-                </button>
-                )}
-                <div className="bot-personal-header-actions">
-                {selectedWork && <BotWorkHeader key={selectedWork.id} client={client} work={selectedWork}
+                ) : undefined}
+                actions={selectedWork ? <BotWorkHeader key={selectedWork.id} client={client} work={selectedWork}
                   captureWorkNavigation={captureWorkNavigation} controller={works}
-                  disabled={Boolean(selected.archived || selected.deleting)} />}
-                {!selectedWork && <BotExecutionDetailsToggle hostId={client.hostId} compact />}
+                  disabled={Boolean(selected.archived || selected.deleting)} /> : undefined}>
                 {approvalReturn?.targetThreadId === selectedThreadId && !selectedIm && (
                   <button className="bot-icon-button" aria-label="返回原交办对话" title="返回原交办对话"
                     onClick={() => openBotMain(approvalReturn.sourceBotId)}>
                     <ChevronRight size={16} className="rotate-180" aria-hidden="true" />
                   </button>
                 )}
-                <button
-                  className="bot-icon-button"
-                  ref={detailTriggerRef}
-                  aria-label={personalDetailOpen ? "关闭详情" : "打开详情"}
-                  aria-expanded={personalDetailOpen}
-                  onClick={togglePersonalDetail}
-                >
-                  <PanelRight size={19} />
-                </button>
-                </div>
-              </header>
+              </BotConversationHeader>
               {personalIm && (
                 <div className="bot-im-context" role="status">
                   <span>
@@ -3062,257 +3025,98 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           </>
         )}
         {!newChat && !selectedProjectId && selected && !selectedIm && (
-          <>
-            {personalDetailOpen && (
-              <BotPanelDivider
-                kind="detail"
-                width={clampBotPanelWidth("detail", view.detailWidth)}
-                onChange={(detailWidth) => updateView({ detailWidth })}
-              />
-            )}
-
-            <BotDetailsPane open={personalDetailOpen} label="Bot 详情" conversationId={activeWorkId ?? selected.id}>
-              <div>
-              <div className="bot-detail-actions">
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <button
-                      ref={profileMenuTrigger}
-                      className="bot-icon-button"
-                      aria-label="更多 Bot 操作"
-                    >
-                      <MoreHorizontal size={20} />
-                    </button>
-                  </PopoverTrigger>
-                  <PopoverContent
-                    data-bot-popup
-                    align="end"
-                    className="bot-workspace-menu rounded-xl p-1.5"
-                    onCloseAutoFocus={event => { if (shareTarget) event.preventDefault() }}
-                  >
-                    {!selected.archived && (
-                      <button
-                        className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
-                        onClick={() => togglePin(selected.id)}
-                      >
-                        {pinnedIds.includes(selected.id) ? (
-                          <PinOff className="mr-2 size-4" />
-                        ) : (
-                          <Pin className="mr-2 size-4" />
-                        )}
-                        {pinnedIds.includes(selected.id) ? "取消置顶" : "置顶 Bot"}
-                      </button>
-                    )}
-                    <button
-                      className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
-                      onClick={() => openBotEditor(selected, profileMenuTrigger.current)}
-                    >
-                      <Settings2 className="mr-2 size-4" />
-                      编辑 Bot
-                    </button>
-                    {client.im && (
-                      <button
-                        className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
-                        onClick={() => setImEntry({ botId: selected.id })}
-                      >
-                        <MessageCircle className="mr-2 size-4" aria-hidden="true" />
-                        招乎接入
-                      </button>
-                    )}
-                    {client.templates && (
-                      <PopoverClose asChild>
-                        <button
-                          type="button"
-                          className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent disabled:opacity-50"
-                          disabled={selected.deleting}
-                          onClick={() => setShareTarget({ bot: selected, trigger: profileMenuTrigger.current })}
-                        >
-                          <Share2 className="mr-2 size-4" />
-                          分享到Bots市场
-                        </button>
-                      </PopoverClose>
-                    )}
-                    <button
-                      className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
-                      onClick={() => void archive(selected)}
-                    >
-                      <Archive className="mr-2 size-4" />
-                      {selected.archived ? "恢复 Bot" : "归档 Bot"}
-                    </button>
-                    <button
-                      className="flex w-full items-center rounded p-2 text-sm text-destructive hover:bg-accent"
-                      onClick={() => {
-                        editorTrigger.current = profileMenuTrigger.current
-                        setDeleting(selected)
-                      }}
-                    >
-                      <Trash2 className="mr-2 size-4" />
-                      {selected.deleting ? "继续删除" : "删除 Bot"}
-                    </button>
-                  </PopoverContent>
-                </Popover>
-                <button
-                  className="bot-icon-button"
-                  aria-label="关闭详情"
-                  onClick={() => setDetailOpen(false)}
-                >
-                  <X size={19} />
-                </button>
-              </div>
-              {activeWorkId ? (
-                <div className="bot-task-detail-owner">
-                  <BotAvatar color={selected.color} shape={selected.shape} size={24} animated={false} />
-                  <span>{selected.name}</span>
-                </div>
-              ) : <div className="bot-profile" key={`profile:${selected.id}`}>
-                <BotAvatarEditor
-                  bot={selected}
-                  client={client}
-                />
-                <div className="bot-profile-identity">
-                  <BotNameInput
-                    name={selected.name}
-                    version={selected.version}
-                    label="Bot 名称"
-                    maxLength={80}
-                    disabled={Boolean(selectedState || selected.deleting)}
-                    onSave={(name, expectedVersion) =>
-                      client.update({ ...selected, name, expectedVersion })
-                    }
-                  />
-                  <BotProfileLabel
-                    bot={selected}
-                    client={client}
-                    disabled={Boolean(selectedState || selected.deleting)}
-                  />
-                </div>
-                {(selectedState || selected.archived) && (
-                  <span>
-                    {selectedState
-                      ? STATE_LABELS[selectedState]
-                      : selected.archived
-                        ? "已归档"
-                        : ""}
-                  </span>
-                )}
-              </div>}
-              <Tabs
-                value={detailTab === "memory" ? "details" : detailTab}
-                onValueChange={(tab) => {
-                  if (tab === "details" || tab === "files" || tab === "computer") setDetailTab(tab)
-                }}
-              >
-                <BotDetailTabs label="Bot 详情导航" tabs={["details", "files", "computer"]}
-                  onDetails={detailTab === "memory" ? () => setDetailTab("details") : undefined} />
-                <TabsContent
-                  value={detailTab === "memory" ? "details" : detailTab}
-                  className="mt-0"
-                >
-                  {activeWorkId &&
-                  !selectedWork &&
-                  (detailTab === "files" || detailTab === "computer") ? (
-                    <div className="bot-detail-section" role="status">
-                      <p>{workDeletionPending
-                        ? "删除待完成"
-                        : works.error ?? "正在读取任务会话，资源面板暂不可用…"}</p>
-                      {!workDeletionPending && <button onClick={() => void works.refresh()}>重试</button>}
-                      <button onClick={() => selectWork(null)}>返回主对话</button>
-                    </div>
-                  ) : selectedWork?.source && selectedWork.source.transport !== "im" &&
-                    (detailTab === "files" || detailTab === "computer") ? (
-                    <div className="bot-detail-section" role="note">
-                      外部接入仅支持文字；此工作无法访问本机资料库和电脑。
-                    </div>
-                  ) : detailTab === "files" ? (
-                    <BotFilesPanel
-                      key={selectedThreadId}
-                      bot={selected}
-                      peers={snapshot?.bots ?? []}
-                      client={conversationClient}
-                      conversationThreadId={selectedThreadId}
-                      refreshKey={botFileRefreshKey(tasks)}
-                    />
-                  ) : detailTab === "computer" ? (
-                    <BotTaskBrowser
-                      key={selected.id}
-                      botId={selected.id}
-                      mainScope={selected.id}
-                      client={client}
-                      works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]}
-                      selectedWork={selectedWork}
-                      onWork={id => selectWork(id)}
-                    />
-                  ) : detailTab === "memory" ? (
-                    <BotMemoryPanel
-                      key={`${client.hostId}:${selected.id}`}
-                      bot={selected}
-                      client={client}
-                      peers={selected.threadContext?.groupScopeId ? [] : snapshot?.bots ?? []}
-                      groupId={selected.threadContext?.groupScopeId}
-                      groupLabels={memoryGroupLabels}
-                      onBack={() => {
-                        setDetailTab("details")
-                        requestAnimationFrame(() => memoryTriggerRef.current?.focus())
-                      }}
-                    />
-                  ) : (
-                    <div className="bot-detail-cards">
-                      <BotDetailCard label="Bot 设置">
-                        <BotDetailRow label="职责与设置" icon={<Settings2 size={16} aria-hidden="true" />}
-                          description={selected.instructions?.trim()} onClick={event => openBotEditor(selected, event.currentTarget)} />
-                        <BotDetailRow ref={memoryTriggerRef} label="管理记忆" icon={<Brain size={16} aria-hidden="true" />}
-                          onClick={() => setDetailTab("memory")} />
-                        {client.im && <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
+          <BotConversationDetails
+            client={client} bot={selected} snapshot={snapshot} tasks={tasks} works={works}
+            scope={{ kind: "personal", threadId: selectedThreadId, audience: conversationAudience,
+              memoryGroupLabels, activeWorkId, selectedWork, desktopScheduleWork, workDeletionPending, conversationClient }}
+            stateLabel={selectedState ? STATE_LABELS[selectedState] : undefined}
+            open={personalDetailOpen} width={view.detailWidth} onResize={detailWidth => updateView({ detailWidth })}
+            detailTab={detailTab} setDetailTab={setDetailTab} onClose={() => setDetailOpen(false)}
+            onEdit={trigger => openBotEditor(selected, trigger)} recentActivity={recentActivity}
+            selectWork={selectWork} referenceWork={referenceWork} captureWorkNavigation={captureWorkNavigation}
+            onPreview={canPreviewWork ? (work, trigger) => openWorkPreview(work.id, trigger, work.title) : undefined}
+            imEntry={client.im && <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
                           onClick={() => setImEntry({ botId: selected.id })} />}
-                      </BotDetailCard>
-                      {recentActivity}
-                      <BotWorkPanel
-                        key={`${client.hostId}:${selected.id}`}
-                        client={client}
-                        botId={selected.id}
-                        controller={works}
-                        selected={selectedWork}
-                        onSelect={selectWork}
-                        onReference={referenceWork}
-                        captureWorkNavigation={captureWorkNavigation}
-                        onPreview={canPreviewWork ? (work, trigger) => openWorkPreview(work.id, trigger, work.title) : undefined}
-                        disabled={Boolean(selected.archived || selected.deleting)}
-                      />
-                      <BotSchedulePanel
-                        key={desktopScheduleWork?.id ?? selected.id}
-                        botId={selected.id}
-                        client={client}
-                        work={desktopScheduleWork}
-                        readOnly={Boolean(selected.archived || selected.deleting)}
-                        allowCreate={
-                          !activeWorkId ||
-                          client.hostId !== "local" ||
-                          Boolean(selectedIm) ||
-                          Boolean(
-                            desktopScheduleWork &&
-                              desktopScheduleWork.state === "active" &&
-                              !desktopScheduleWork.dispatchStopped &&
-                              (!desktopScheduleWork.conversation ||
-                                desktopScheduleWork.conversation.state === "bound")
-                          )
-                        }
-                        schedules={(snapshot?.schedules ?? []).filter(
-                          (item) =>
-                            item.botId === selected.id &&
-                            (item.audienceKey ?? "desktop") ===
-                              (selectedWork?.audienceKey ?? conversationAudience) &&
-                            (!desktopScheduleWork ||
-                              item.workId === desktopScheduleWork.id ||
-                              item.workMonitor?.workId === desktopScheduleWork.id)
-                        )}
-                      />
-                    </div>
+            menu={
+              <Popover>
+                <PopoverTrigger asChild>
+                  <button
+                    ref={profileMenuTrigger}
+                    className="bot-icon-button"
+                    aria-label="更多 Bot 操作"
+                  >
+                    <MoreHorizontal size={20} />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  data-bot-popup
+                  align="end"
+                  className="bot-workspace-menu rounded-xl p-1.5"
+                  onCloseAutoFocus={event => { if (shareTarget) event.preventDefault() }}
+                >
+                  {!selected.archived && (
+                    <button
+                      className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
+                      onClick={() => togglePin(selected.id)}
+                    >
+                      {pinnedIds.includes(selected.id) ? (
+                        <PinOff className="mr-2 size-4" />
+                      ) : (
+                        <Pin className="mr-2 size-4" />
+                      )}
+                      {pinnedIds.includes(selected.id) ? "取消置顶" : "置顶 Bot"}
+                    </button>
                   )}
-                </TabsContent>
-              </Tabs>
-              </div>
-            </BotDetailsPane>
-          </>
+                  <button
+                    className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
+                    onClick={() => openBotEditor(selected, profileMenuTrigger.current)}
+                  >
+                    <Settings2 className="mr-2 size-4" />
+                    编辑 Bot
+                  </button>
+                  {client.im && (
+                    <button
+                      className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
+                      onClick={() => setImEntry({ botId: selected.id })}
+                    >
+                      <MessageCircle className="mr-2 size-4" aria-hidden="true" />
+                      招乎接入
+                    </button>
+                  )}
+                  {client.templates && (
+                    <PopoverClose asChild>
+                      <button
+                        type="button"
+                        className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent disabled:opacity-50"
+                        disabled={selected.deleting}
+                        onClick={() => setShareTarget({ bot: selected, trigger: profileMenuTrigger.current })}
+                      >
+                        <Share2 className="mr-2 size-4" />
+                        分享到Bots市场
+                      </button>
+                    </PopoverClose>
+                  )}
+                  <button
+                    className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
+                    onClick={() => void archive(selected)}
+                  >
+                    <Archive className="mr-2 size-4" />
+                    {selected.archived ? "恢复 Bot" : "归档 Bot"}
+                  </button>
+                  <button
+                    className="flex w-full items-center rounded p-2 text-sm text-destructive hover:bg-accent"
+                    onClick={() => {
+                      editorTrigger.current = profileMenuTrigger.current
+                      setDeleting(selected)
+                    }}
+                  >
+                    <Trash2 className="mr-2 size-4" />
+                    {selected.deleting ? "继续删除" : "删除 Bot"}
+                  </button>
+                </PopoverContent>
+              </Popover>
+            }
+          />
         )}
         {deletingIm?.hostId === client.hostId && (
           <Dialog

@@ -263,7 +263,7 @@ function CurrentActivity({ task }: { task: ActivePreviewTask }) {
 function matchesPreviewThread(thread: Thread | null, work: BotWorkItem): boolean {
   if (!thread || thread.thread_id !== work.threadId) return false
   const metadata = thread.metadata
-  if (!metadata || metadata.botGroupId != null) return false
+  if (!metadata || metadata.botGroupId != null || (metadata.botSpaceId ?? null) !== (work.spaceId ?? null)) return false
   const source = nativeBotWorkSource(work)
   if ((metadata.botMockBindingId ?? null) !== (source?.bindingId ?? null)) return false
   if (source && (metadata.botMockConversationId !== source.conversationId ||
@@ -289,6 +289,8 @@ type History = {
 export function BotWorkPreview({
   client,
   foreground,
+  projectMainThreadId,
+  overlay,
   work,
   title,
   directoryError,
@@ -305,6 +307,8 @@ export function BotWorkPreview({
 }: {
   client: Pick<BotClient, "markRead" | "im" | "board" | "works">
   foreground: boolean
+  projectMainThreadId?: string
+  overlay?: boolean
   work: BotWorkItem | null
   title: string
   directoryError: string | null
@@ -322,7 +326,7 @@ export function BotWorkPreview({
   const [completing, setCompleting] = useState(false)
   const [completionError, setCompletionError] = useState<string>()
   const completion = useRef<{ version: number; operationId: string } | null>(null)
-  const canComplete = work && client.works && !readOnly && !activeTask && canCompleteFromPreview(work)
+  const canComplete = work && (!work.spaceId || work.threadInitialized) && client.works && !readOnly && !activeTask && canCompleteFromPreview(work)
   const complete = async () => {
     if (!canComplete || !work || !client.works || completing) return
     setCompleting(true)
@@ -343,7 +347,7 @@ export function BotWorkPreview({
     timeline?.startOpen ? "progress" : undefined
   )
   const floatingPreview = useRef<HTMLElement>(null)
-  const narrow = useSyncExternalStore(subscribePreviewWidth, isBotDetailsOverlay, () => false)
+  const narrow = useSyncExternalStore(subscribePreviewWidth, isBotDetailsOverlay, () => false) || overlay === true
   const currentWork = useRef(work)
   useLayoutEffect(() => { currentWork.current = work }, [work])
   const [history, setHistory] = useState<History | null>(null)
@@ -351,7 +355,8 @@ export function BotWorkPreview({
   const [retry, setRetry] = useState(0)
   const link = work?.conversation
   const deletionPending = isWorkDeletionPending(work)
-  const hasTimeline = timeline && work && !deletionPending && !work.deletionCommitted && !work.spaceId &&
+  const hasTimeline = timeline && work && !deletionPending && !work.deletionCommitted &&
+    (projectMainThreadId ? !!work.spaceId && work.parentThreadId === projectMainThreadId : !work.spaceId) &&
     (!work.conversation || work.conversation.state === "bound")
   const status = work ? resolveBotWorkStatus(work) : undefined
   const approving = !!work?.pendingApprovalRequestId || work?.execution?.phase === "waiting_approval" ||
@@ -360,7 +365,7 @@ export function BotWorkPreview({
   // Details may arrive after the dialog mounts. Choose once, even if the run
   // finishes while someone is reading the timeline.
   const awaitingAcceptance = work?.boardStatus === "in_review" && !!(work.resultPublicationId || work.timelinePublication)
-  const tab = selectedTab ?? (working || approving || awaitingAcceptance ? "progress" : "reply")
+  const tab = selectedTab ?? (working || approving || awaitingAcceptance || (work?.spaceId && !work.threadInitialized) ? "progress" : "reply")
   if (hasTimeline && !selectedTab) setSelectedTab(tab)
   const showingProgress = !!hasTimeline && tab === "progress"
   const scrollBody = useRef<HTMLDivElement>(null)
@@ -511,7 +516,7 @@ export function BotWorkPreview({
   const headerStatus = hasTimeline && working
     ? { ...status, label: BOARD_LABELS[work.boardStatus ?? "in_progress"] }
     : status
-  const reference = work && onReference && canReferenceWork(work) ? onReference : undefined
+  const reference = work && onReference && canReferenceWork(work, projectMainThreadId) ? onReference : undefined
   const conclusion = status?.summary
   const decision = work?.resultNeedsUser
   const firstLine = reply && "text" in reply && !reply.partial && !reply.progress && !reply.orderUnconfirmed
@@ -557,7 +562,7 @@ export function BotWorkPreview({
             <Tooltip>
               <TooltipTrigger asChild>
                 <button type="button" className="bot-icon-button bot-preview-open" aria-label={openLabel}
-                  disabled={!work || work.deletionCommitted || deletionPending} onClick={onOpen}>
+                  disabled={!work || work.deletionCommitted || deletionPending || (!!work.spaceId && !work.threadInitialized)} onClick={onOpen}>
                   <OpenIcon size={17} aria-hidden="true" />
                 </button>
               </TooltipTrigger>

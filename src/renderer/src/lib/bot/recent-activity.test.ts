@@ -44,6 +44,19 @@ it("does not expose internal events, detached tasks or unrelated groups when a r
   expect(recentWorkEvents({ ...work, conversation: { state: "detached" } } as BotWorkItem, [question], "")).toEqual([])
 })
 
+it("scopes project activities and timeline details to the exact thread and space even for a shared Bot", () => {
+  const project = { ...work, spaceId: "alpha", audienceKey: "space:alpha" }
+  const other = { ...work, spaceId: "beta", audienceKey: "space:beta", id: "other" }
+  const tasks = [question, { ...question, id: "q1", spaceId: "alpha" }, { ...question, id: "q2", spaceId: "beta", updatedAt: 400 }]
+  const turns = recentConversationTurns(tasks, "bot", "main", "space:alpha")
+  expect(turns.map(t => t.task.id)).toEqual(["q1"])
+  expect(botRecentActivity(turns, [work, project, other], "bot", "main", "space:alpha").map(row => row.work)).toEqual([project])
+  expect(botRecentActivity(turns, [project], "bot", "other", "space:alpha")).toEqual([])
+  expect(recent(tasks, [project, other])).toEqual([])
+  expect(recentWorkEvents(project, tasks, "").map(e => e.id)).toEqual(["q1", "result", "start"])
+  expect(recentWorkEvents({ ...project, audienceKey: "desktop" }, tasks, "")).toEqual([])
+})
+
 it("keeps a question in the timeline without replacing or promoting the earlier result", () => {
   const entries = recent([result, question], [work])
   expect(entries).toHaveLength(1)

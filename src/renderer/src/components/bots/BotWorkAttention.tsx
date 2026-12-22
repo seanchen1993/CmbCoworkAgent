@@ -1,6 +1,6 @@
 import { ArrowUpRight } from "lucide-react"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import { botWorkBrowserScope, type BotWorkSummary, type BotWorkInteraction } from "../../../../shared/bots/work"
+import { botProjectBrowserScope, botWorkBrowserScope, type BotWorkSummary, type BotWorkInteraction } from "../../../../shared/bots/work"
 import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { botWorkStatus } from "@/lib/bot-work-status"
 
@@ -45,7 +45,8 @@ export function BotWorkAttention({
         <BotBrowserHelpCard
           key={first.id + browser.instruction}
           client={client}
-          scopeId={botWorkBrowserScope(first.id, first.botId)}
+          scopeId={first.spaceId ? botProjectBrowserScope(first.parentThreadId, first.botId, first.id)
+            : botWorkBrowserScope(first.id, first.botId)}
           instruction={browser.instruction}
         />
       )}

@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { QueuedMessage } from "@/types"
 import type { HarnessBoardCatalogPageResult, HarnessProjectListItem } from "../../../../shared/harness-board-types"
-import type { useBotWorks } from "./use-bot-works"
+import type { BotClient } from "../../../../shared/bots/contracts"
+import { useBotWorks } from "./use-bot-works"
 
 type SelectedProject = Pick<HarnessProjectListItem, "projectId" | "name">
 
@@ -82,9 +83,22 @@ function BotSkillProjectPicker({ selected, select }: {
   )
 }
 
+type ProjectTarget = { projectId: string; threadId: string; spaceId: string }
+
+// Fetch project tasks only while the user is choosing a destination.
+export function ProjectBotSkillTargetDialog({ client, project, botId, revision, ...props }:
+  Omit<Parameters<typeof BotSkillTargetDialog>[0], "directory" | "project"> & {
+    client: BotClient; botId: string; revision: number; project: ProjectTarget
+  }) {
+  const directory = useBotWorks(client, botId, null, revision, "desktop", undefined,
+    `space:${project.spaceId}`, "directory", project.threadId)
+  return <BotSkillTargetDialog {...props} directory={directory} project={project} />
+}
+
 export function BotSkillTargetDialog({
   defaultTitle, skill,
   directory,
+  project: boundProject,
   error,
   retry,
   close,
@@ -93,17 +107,19 @@ export function BotSkillTargetDialog({
   defaultTitle?: string
   skill: string
   directory: ReturnType<typeof useBotWorks>
+  project?: ProjectTarget
   error?: string
   retry?: QueuedMessage["botSkillTarget"]
   close(): void
   choose(target: NonNullable<QueuedMessage["botSkillTarget"]>): void
 }) {
-  const origin = useRef(typeof document !== "undefined" && typeof HTMLElement !== "undefined" && document.activeElement instanceof HTMLElement
-    ? document.activeElement : null)
-  const originThread = useRef(origin.current?.closest<HTMLElement>("[data-chat-thread-id]") ?? null)
+  const active = typeof document !== "undefined" && typeof HTMLElement !== "undefined" && document.activeElement instanceof HTMLElement
+    ? document.activeElement : null
+  const origin = useRef(active)
+  const originThread = useRef(active?.closest<HTMLElement>("[data-chat-thread-id]") ?? null)
   const failedCreate = retry?.kind === "create" ? retry : undefined
   const failedPath = failedCreate && "path" in failedCreate ? failedCreate.path : ""
-  const [creating, setCreating] = useState(Boolean(failedCreate))
+  const [creating, setCreating] = useState(Boolean(failedCreate && !boundProject))
   const title = failedCreate?.title || defaultTitle || skill
   const [path, setPath] = useState(failedPath)
   const [location, setLocation] = useState(failedCreate && "projectId" in failedCreate
@@ -113,6 +129,8 @@ export function BotSkillTargetDialog({
     (location !== "directory" || path.trim()))
   const works = [...new Map([...directory.priority, ...directory.items].map(work => [work.id, work])).values()]
     .filter(work => !work.source && work.state !== "completed" &&
+      (!boundProject || (work.spaceId === boundProject.spaceId && work.parentThreadId === boundProject.threadId &&
+        work.projectId === boundProject.projectId && work.boardStatus !== "todo" && work.boardStatus !== "cancelled")) &&
       !work.deletionPending && (!work.conversation || work.conversation.state === "bound"))
   return (
     <Dialog open onOpenChange={(open) => { if (!open) close() }}>
@@ -134,7 +152,9 @@ export function BotSkillTargetDialog({
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" onClick={() => choose({ kind: "main" })}>在主对话发送</Button>
-          <Button variant="outline" onClick={() => setCreating(!creating)}>新建任务</Button>
+          <Button variant="outline" onClick={() => boundProject
+            ? choose({ kind: "create", title, projectId: boundProject.projectId })
+            : setCreating(!creating)}>新建任务</Button>
         </div>
         {creating ? (
           <form className="bot-work-create" onSubmit={(event) => {
@@ -160,7 +180,7 @@ export function BotSkillTargetDialog({
           </form>
         ) : (
           <>
-            <input className="bot-work-search" aria-label="搜索任务" placeholder="搜索已有任务…" value={directory.query}
+            <input className="bot-work-search" aria-label="搜索任务" placeholder={boundProject ? "搜索本项目任务…" : "搜索已有任务…"} value={directory.query}
               onChange={(event) => directory.setQuery(event.target.value)} />
             {directory.error && <p role="alert">{directory.error}</p>}
             <div className="grid max-h-56 gap-1 overflow-auto">

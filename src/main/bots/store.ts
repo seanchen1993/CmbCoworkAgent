@@ -338,6 +338,16 @@ const WORK_COMMAND_CALLBACK_IDENTITY = `callback.request_id='notification:'||c.t
   AND json_extract(callback.origin_json,'$.key')=c.id
   AND json_extract(callback.origin_json,'$.rootWorkId')=callback.work_id`
 const LEGACY_WORK_INPUT_ORIGIN = `COALESCE(json_extract(origin_json,'$.kind'),'user') IN ('user','work','mock')`
+// A delegated turn runs in the recipient's thread. Scope the sender's history by its
+// caller instead. Legacy rows keep either the exact caller or the returned reply.
+const EXCHANGE_PROJECT_THREAD = `COALESCE(json_extract(e.origin_json,'$.returnProjectThreadId'),
+  (SELECT CASE WHEN p.thread_id GLOB 'bot-space-*' THEN p.thread_id ELSE '' END
+     FROM bot_exchange_records p
+    WHERE p.id=COALESCE(json_extract(e.origin_json,'$.upstreamTaskId'),json_extract(e.origin_json,'$.rootTaskId'))
+      AND p.bot_id=json_extract(e.origin_json,'$.fromBotId') AND p.audience_key='desktop'),
+  (SELECT r.thread_id FROM bot_exchange_records r
+    WHERE r.request_id='reply-'||e.id AND r.bot_id=json_extract(e.origin_json,'$.fromBotId')
+      AND r.thread_id GLOB 'bot-space-*' AND r.audience_key='desktop'), '')`
 /** Keep the correlated lookup on each table's own request or root index. */
 function workCallbackExists(where: string): string {
   return `(EXISTS(SELECT 1 FROM bot_tasks callback WHERE ${where}) OR
@@ -499,7 +509,7 @@ export interface BotWorkflowReference extends WorkflowRunReference {
   suppressed: boolean
 }
 
-export type BotWorkScheduleCreation = BotDesktopWorkScheduleBinding | {
+export type BotWorkScheduleCreation = (BotDesktopWorkScheduleBinding & { workspace?: BotWorkWorkspace }) | {
   workId?: string
   source: BotConversationToolSource
   explicitSkill?: BotSkillSelection
@@ -920,12 +930,12 @@ export class BotStore {
         WHERE json_extract(origin_json,'$.feedbackMessageId') IS NOT NULL`)
       if (!columns.some((column) => column.name === "work_id"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN work_id TEXT")
-      if (
-        !this.rows("PRAGMA table_info(bot_task_receipts)").some(
-          (column) => column.name === "work_id"
-        )
-      )
+      const receiptColumns = this.rows("PRAGMA table_info(bot_task_receipts)")
+      if (!receiptColumns.some(column => column.name === "work_id"))
         db.run("ALTER TABLE bot_task_receipts ADD COLUMN work_id TEXT")
+      // Text-only requests need no archive row. Retain their thread identity without retaining their body.
+      if (!receiptColumns.some(column => column.name === "thread_id"))
+        db.run("ALTER TABLE bot_task_receipts ADD COLUMN thread_id TEXT")
       db.run(`CREATE TABLE IF NOT EXISTS bot_work_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT, work_id TEXT NOT NULL, event_key TEXT NOT NULL,
         kind TEXT NOT NULL, actor TEXT NOT NULL, actor_id TEXT, source_task_id TEXT,
@@ -1686,6 +1696,22 @@ export class BotStore {
 
   projectConfigForThread(threadId: string, botId: string): BotProjectConfig | null {
     return this.projectConfigs("AND s.main_thread_id=? AND s.default_bot_id=?", [threadId, botId])[0] ?? null
+  }
+
+  /** The workspace stays with the project regardless of where messages are published. */
+  requireProjectThread(botId: string, threadId: string, projectId?: string): BotProjectConfig {
+    const config = this.projectConfigForThread(threadId, botId)
+    if (!config || (projectId !== undefined && config.projectId !== projectId))
+      throw new BotError("CONFLICT", "项目主会话归属已变化，请重新打开项目对话。")
+    return config
+  }
+
+  /** A desktop project draft must never follow a rebind into a new thread or a public group. */
+  requireDesktopProjectThread(botId: string, threadId: string, projectId?: string): BotProjectConfig {
+    const config = this.requireProjectThread(botId, threadId, projectId)
+    if (config.imChannels?.some(channel => channel.channelType === "group" && channel.state === "active"))
+      throw new BotError("CONFLICT", "项目已接入招乎群，请在群消息输入框确认后发送。")
+    return config
   }
 
   spaceImChannels(spaceId: string, botId: string): BotSpaceImChannel[] {
@@ -2727,8 +2753,7 @@ export class BotStore {
   // The board records every check. Keep one separate, bounded summary for the Bots
   // list and its cursor, including after a restart or an unchanged check.
   private recentProgressUpdate(workId: string, check: BotWorkLastCheck): string | null {
-    const row = this.rows(`SELECT recent_progress_json,last_check_json FROM bot_work_items
-      WHERE id=? AND space_id IS NULL`, [workId])[0]
+    const row = this.rows(`SELECT recent_progress_json,last_check_json FROM bot_work_items WHERE id=?`, [workId])[0]
     if (!row) return null
     const compact = (item: BotWorkLastCheck) => ({
       checkedAt: item.checkedAt, status: item.status,
@@ -2749,7 +2774,7 @@ export class BotStore {
   }
 
   private addRecentProgress(work: BotWorkSummary, row: Record<string, unknown>): void {
-    if (!row.recent_progress_json || work.deletionPending || work.deletionCommitted || work.spaceId) return
+    if (!row.recent_progress_json || work.deletionPending || work.deletionCommitted) return
     const { checkedAt, status, summary } = JSON.parse(String(row.recent_progress_json)) as BotWorkLastCheck
     work.recentProgress = { checkedAt, status, summary }
   }
@@ -3416,19 +3441,21 @@ export class BotStore {
       this.work(row)
     delete summary.goal
     delete summary.audienceKey
-    delete summary.threadInitialized
+    if (!summary.spaceId) delete summary.threadInitialized
     if (includeRecentProgress) this.addRecentProgress(summary, row)
     return summary
   }
-  workSummaries(botId: string, workIds: string[], allowMissing?: true) {
+  workSummaries(botId: string, workIds: string[], allowMissing?: true, projectMainThreadId?: string) {
     this.getBot(botId)
     if (workIds.length > 40 || new Set(workIds).size !== workIds.length)
       throw new BotError("INVALID_INPUT", "工作摘要批次无效")
     if (!workIds.length) return []
+    const project = projectMainThreadId ? this.requireProjectThread(botId, projectMainThreadId) : undefined
     const rows = this.rows(
       `SELECT w.*,
-      ${this.workActivityProjection()} FROM bot_work_items w WHERE w.bot_id=? AND w.id IN (${workIds.map(() => "?").join(",")})`,
-      [botId, ...workIds]
+      ${this.workActivityProjection()} FROM bot_work_items w WHERE w.bot_id=? AND w.id IN (${workIds.map(() => "?").join(",")})
+      ${project ? "AND w.space_id=? AND w.parent_thread_id=? AND w.audience_key='space:'||w.space_id" : ""}`,
+      [botId, ...workIds, ...(project ? [project.spaceId, project.mainThreadId] : [])]
     )
     if (!allowMissing && rows.length !== workIds.length)
       throw new BotError("NOT_FOUND", "工作摘要不属于当前 Bot")
@@ -3509,10 +3536,10 @@ export class BotStore {
             CASE WHEN json_extract(w.last_check_json,'$.status') IS NOT 'unchanged'
                  THEN json_extract(w.last_check_json,'$.checkedAt') END,0))) AS activity_at
        FROM bot_work_items w JOIN bot_activity a ON a.kind='work' AND a.id=w.id
-       WHERE w.bot_id=? AND w.audience_key=? AND w.detached=0 AND w.space_id IS NULL
+       WHERE w.bot_id=? AND w.audience_key=? AND w.detached=0 AND w.space_id IS ?
          AND (activity_at,w.ordinal)<(?,?)
        ORDER BY activity_at DESC,w.ordinal DESC LIMIT ?`,
-      [botId, audience, time, ordinal, size + 1]
+      [botId, audience, audience.startsWith("space:") ? audience.slice("space:".length) : null, time, ordinal, size + 1]
     )
     const ids = rows.slice(0, size).map(row => String(row.id))
     const summaries = new Map(this.workSummaries(botId, ids).map(work => [work.id, work]))
@@ -3679,7 +3706,7 @@ export class BotStore {
       FROM bot_tasks t JOIN bot_work_commands c ON c.source_task_id=t.id
       JOIN bot_tasks u ON u.id=json_extract(c.operation_json,'$.requestTaskId')
       WHERE t.bot_id=? AND t.thread_id=? AND t.work_id IS NULL
-        AND COALESCE(json_extract(t.mock_source_json,'$.audienceKey'),'desktop')=?
+        AND COALESCE(json_extract(t.mock_source_json,'$.audienceKey'),'space:'||t.space_id,'desktop')=?
         AND u.bot_id=t.bot_id AND u.thread_id=t.thread_id AND u.work_id IS NULL
         AND (u.id=t.id OR u.injected_into=t.id)
         AND json_extract(u.origin_json,'$.kind') IN ('user','mock') AND u.work_review_prepared=1
@@ -3886,7 +3913,13 @@ export class BotStore {
     const desktopGroup = input.imConversationId
       ? this.desktopWorkGroup(bot.id, input.imConversationId)
       : undefined
-    let sourceThread = desktopGroup?.threadId ?? bot.threadId
+    if (input.projectMainThreadId) {
+      if (source || desktopGroup || input.workspace?.kind !== "project")
+        throw new BotError("INVALID_INPUT", "请选择当前项目内的任务。")
+      if (input.explicitSkill) this.requireDesktopProjectThread(bot.id, input.projectMainThreadId, input.workspace.projectId)
+      else this.requireProjectThread(bot.id, input.projectMainThreadId, input.workspace.projectId)
+    }
+    let sourceThread = input.projectMainThreadId ?? desktopGroup?.threadId ?? bot.threadId
     let mockSource: BotMockSource | undefined
     if (source) {
       const task = this.getTask(source.taskId)
@@ -3942,6 +3975,7 @@ export class BotStore {
       ...(input.workspace ? [input.workspace] : []),
       ...(input.featureSlug ? [{ featureSlug: input.featureSlug }] : []),
       ...(input.imConversationId ? [input.imConversationId] : []),
+      ...(input.projectMainThreadId ? [{ projectMainThreadId: input.projectMainThreadId }] : []),
       ...(input.inputFileIds?.length ? [{ inputFileIds: parseBotInputFileIds(input.inputFileIds) }] : []),
       ...(input.explicitSkill ? [[input.explicitSkill.name, input.explicitSkill.path]] : []),
       ...(input.attachmentSubmission ? [canonicalBotMessageInput("", undefined, undefined, undefined, input.attachmentSubmission)] : [])
@@ -4358,7 +4392,7 @@ export class BotStore {
               JSON.stringify(context)
             : ""
           const desktopFiles = !source && input.explicitSkill
-            ? this.desktopInputFiles(bot.id, input.inputFileIds ?? [])
+            ? this.desktopInputFiles(bot.id, input.inputFileIds ?? [], undefined, undefined, input.projectMainThreadId)
             : []
           if (desktopFiles.some(file => !file.attachment))
             throw new BotError("INVALID_INPUT", "原草稿附件已不可用，请重新选择")
@@ -4366,10 +4400,12 @@ export class BotStore {
           // A desktop skill draft carries its quote from the main chat, not
           // from the task being created. Validate only fresh operations here.
           const quote = !source && input.explicitSkill ? parseBotMessageReply(goal) : null
-          if (quote) this.assertMessageReply(bot.id, goal, quote.reply.id)
+          if (quote) this.assertMessageReply(bot.id, goal, quote.reply.id, undefined, undefined, input.projectMainThreadId)
           const project = input.featureSlug && workspace?.kind === "project"
             ? this.requireProjectConfig(workspace.projectId)
             : !mockSource ? this.projectConfigForThread(sourceThread, bot.id) : null
+          if (input.projectMainThreadId && (!project || workspace?.kind !== "project" || workspace.projectId !== project.projectId))
+            throw new BotError("CONFLICT", "项目任务工作目录已变化，请重新打开项目对话。")
           if (input.featureSlug && (!sourceTask || sourceTask.workId || !project ||
               sourceTask.spaceId !== project.spaceId || project.defaultBotId !== bot.id))
             throw new BotError("CONFLICT", "请在所属项目的主对话交办 Feature")
@@ -4380,6 +4416,8 @@ export class BotStore {
             try {
               this.insertWorkItem(id, bot.id, sourceThread, input.title.trim(), goal, mockSource, workspace, {
                 botReview: !!sourceTask && !sourceTask.workId && !source?.delivery?.requireUserReview,
+                // A sidebar assignment is local. It is not permission to publish to a project group.
+                ...(input.projectMainThreadId && !input.explicitSkill ? { syncToGroup: false } : {}),
                 ...(project && { spaceId: project.spaceId, projectId: workspace?.kind === "project" ? workspace.projectId : project.projectId,
                   projectCode, featureSlug: input.featureSlug })
               })
@@ -5528,7 +5566,8 @@ export class BotStore {
     if (ref && workId !== ref.workId)
       throw new BotError("CONFLICT", "选择的任务与本次引用不一致。")
     const work = ref
-      ? this.referencedWork(task.botId, ref, task.origin.appGroupBindingId ?? task.mockSource?.bindingId)
+      ? this.referencedWork(task.botId, ref, task.origin.appGroupBindingId ?? task.mockSource?.bindingId,
+          task.spaceId ? task.threadId : undefined)
       : this.getWork(task.botId, workId)
     if (work.audienceKey !== this.taskWorkAudience(task) ||
         ((task.spaceId || task.mockSource?.transport === "im" && !task.mockSource.personal) && !this.matchesTaskWorkAudience(work, task)))
@@ -5892,19 +5931,24 @@ export class BotStore {
       throw new BotError("CONFLICT", "本群连接已变化，请重新打开对话。")
     return {
       bindingId, bindingVersion: group.scope.grantVersion, threadId: group.threadId,
-      reply: this.readMessageReply(botId, group.threadId, messageId, undefined, bindingId)
+      reply: this.readMessageReply(botId, group.threadId, messageId)
     }
   }
 
-  messageReply(botId: string, messageId: string, workId?: string, legacyDesktopQuote = false): BotMessageReply {
+  messageReply(botId: string, messageId: string, workId?: string, legacyDesktopQuote = false, projectMainThreadId?: string): BotMessageReply {
     const bot = this.getBot(botId)
-    const work = workId ? this.getWork(botId, workId) : undefined
     if (bot.deleting) throw new BotError("NOT_FOUND", "Bot 正在删除")
-    return this.readMessageReply(botId, work?.threadId ?? bot.threadId, messageId, work, undefined, legacyDesktopQuote)
+    if (projectMainThreadId !== undefined) {
+      if (workId) throw new BotError("INVALID_INPUT", "交流会话范围冲突")
+      this.requireDesktopProjectThread(botId, projectMainThreadId)
+      return this.readMessageReply(botId, projectMainThreadId, messageId)
+    }
+    const work = workId ? this.getWork(botId, workId) : undefined
+    return this.readMessageReply(botId, work?.threadId ?? bot.threadId, messageId, work, legacyDesktopQuote)
   }
 
   private readMessageReply(botId: string, threadId: string, messageId: string, work?: BotWorkItem,
-    bindingId?: string, legacyDesktopQuote = false): BotMessageReply {
+    legacyDesktopQuote = false): BotMessageReply {
     const desktopWork = Boolean(work && isDesktopOrSpaceWork(work))
     const source = desktopWork ? this.readReply?.(threadId, messageId, legacyDesktopQuote ? "legacy" : true) :
       this.readReply?.(threadId, messageId)
@@ -5915,7 +5959,7 @@ export class BotStore {
     if (source.role === "user") {
       const admitted = this.inputProjections(botId, threadId, [messageId], undefined, "reply").get(messageId)
       if (admitted === null) throw new BotError("CONFLICT", "原消息未获准发送，无法引用；请取消回复后发送新内容")
-      const origin = this.messageOrigins(botId, [messageId], undefined, work?.id, false, bindingId)[0]?.origin
+      const origin = this.messageOriginsForThread(botId, threadId, [messageId])[0]?.origin
       literal ||= usesBotAttachmentLayout(origin)
       text = this.replyInputBody(admitted ?? text, origin)
     }
@@ -5933,9 +5977,10 @@ export class BotStore {
     return reply
   }
 
-  private assertMessageReply(botId: string, message: string, messageId: string, workId?: string, bindingId?: string): BotMessageReply {
+  private assertMessageReply(botId: string, message: string, messageId: string, workId?: string, bindingId?: string, projectMainThreadId?: string): BotMessageReply {
     const parsed = parseBotMessageReply(message)
-    const reply = bindingId ? this.imMessageReply(botId, bindingId, messageId).reply : this.messageReply(botId, messageId, workId)
+    const reply = bindingId ? this.imMessageReply(botId, bindingId, messageId).reply :
+      this.messageReply(botId, messageId, workId, false, projectMainThreadId)
     if (!parsed || parsed.reply.id !== reply.id || parsed.reply.ordinal !== reply.ordinal || parsed.reply.role !== reply.role)
       throw new BotError("CONFLICT", "引用与原消息不一致，请重新选择原消息")
     if (parsed.reply.text !== reply.text) {
@@ -5957,6 +6002,10 @@ export class BotStore {
     }
     const bot = this.getBot(target.botId)
     if (bot.deleting) throw new BotError("CONFLICT", "Bot 正在删除")
+    if (target.kind === "project") {
+      this.requireDesktopProjectThread(bot.id, target.threadId, target.projectId)
+      return { kind: "thread", id: target.threadId, botId: bot.id }
+    }
     const work = target.workId ? this.getWork(bot.id, target.workId) : undefined
     if (
       work &&
@@ -6010,20 +6059,24 @@ export class BotStore {
           messageIds.flatMap((id) => this.readReply?.(scope.id, id) ?? []))
   }
 
-  /** Model reactions address only the latest real user input of this live private run. */
+  /** Model reactions address only the latest real user input of this live desktop run. */
   reactionUserMessage(taskId: string): string {
+    return this.liveUserReaction(taskId).messageId
+  }
+
+  private liveUserReaction(taskId: string) {
     const task = this.getTask(taskId),
       bot = this.getBot(task.botId)
     if (
       task.state !== "running" ||
       task.mockSource ||
       task.workId ||
-      task.threadId !== bot.threadId ||
+      (!task.spaceId && task.threadId !== bot.threadId) ||
       bot.archived ||
       bot.deleting ||
       (task.origin.kind !== "user" && task.origin.kind !== "introduction")
     )
-      throw new BotError("CONFLICT", "仅当前本机私聊用户消息可以由 Bot 添加反应")
+      throw new BotError("CONFLICT", "仅当前本机主会话用户消息可以由 Bot 添加反应")
     const injectedId = this.injectedUserRequestId(task)
     const source = injectedId ? this.getTask(injectedId) : task
     if (
@@ -6031,11 +6084,19 @@ export class BotStore {
       source.mockSource ||
       source.workId ||
       source.botId !== bot.id ||
-      source.threadId !== bot.threadId
+      source.threadId !== task.threadId ||
+      source.spaceId !== task.spaceId
     )
       throw new BotError("CONFLICT", "当前执行没有可回应的本机用户消息")
     const messageId = parseBotReactionMessageId(source.requestId)
-    const scope = this.reactionScope({ kind: "bot", botId: bot.id })
+    let target: BotReactionTarget = { kind: "bot", botId: bot.id }
+    if (task.spaceId) {
+      const config = this.requireDesktopProjectThread(bot.id, task.threadId)
+      if (!this.currentProjectMainSource(source.id, bot.id, task.threadId))
+        throw new BotError("CONFLICT", "项目主会话归属已变化")
+      target = { kind: "project", botId: bot.id, projectId: config.projectId, threadId: task.threadId }
+    }
+    const scope: ReactionScope = { kind: "thread", id: task.threadId, botId: bot.id }
     if (
       !this.reactionMessages(scope, [messageId]).some(
         (message) =>
@@ -6046,7 +6107,7 @@ export class BotStore {
       )
     )
       throw new BotError("NOT_FOUND", "原用户消息已不可用，无法添加反应")
-    return messageId
+    return { messageId, target }
   }
 
   messageReactions(target: BotReactionTarget, values: string[]): BotMessageReactions {
@@ -6096,17 +6157,10 @@ export class BotStore {
     return this.setActorMessageReaction(target, value, emojiValue, presentValue, "user")
   }
 
-  setBotMessageReaction(taskId: string, emoji: string, present: boolean): BotMessageReactionUpdate {
+  setBotMessageReaction(taskId: string, emoji: string, present: boolean) {
     return this.transaction(() => {
-      const messageId = this.reactionUserMessage(taskId),
-        task = this.getTask(taskId)
-      return this.setActorMessageReaction(
-        { kind: "bot", botId: task.botId },
-        messageId,
-        emoji,
-        present,
-        `bot:${task.botId}`
-      )
+      const { messageId, target } = this.liveUserReaction(taskId)
+      return { ...this.setActorMessageReaction(target, messageId, emoji, present, `bot:${target.botId}`), target }
     })
   }
 
@@ -6179,7 +6233,9 @@ export class BotStore {
                   text: text || "[Attachment or non-text message]"
                 })
             },
-            { kind: "notification", notificationKind: "reaction", key: messageId }
+            { kind: "notification", notificationKind: "reaction", key: messageId },
+            undefined,
+            target.kind === "project" ? scope.id : undefined
           )
         }
       }
@@ -6253,7 +6309,7 @@ export class BotStore {
   }
 
   /** Called only after the main-process picker/drop handler has retained the selected bytes. */
-  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string, inputId?: string, imScope?: string): FileAttachment {
+  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string, inputId?: string, imScope?: string, projectMainThreadId?: string): FileAttachment {
     return this.transaction(() => {
       const bot = this.getBot(botId)
       if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "Bot 已不可用")
@@ -6263,12 +6319,17 @@ export class BotStore {
           throw new BotError("CONFLICT", "此工作不能保留桌面输入附件")
         this.assertWorkNotDeleting(work)
       }
+      if (projectMainThreadId) {
+        if (workId || imScope) throw new BotError("CONFLICT", "项目附件归属无效")
+        this.requireDesktopProjectThread(botId, projectMainThreadId)
+      }
       const id = inputId ?? `input-${randomUUID()}`
       const retained = { ...attachment, botInputId: id }
       const { filename, mimeType, size } = attachment
       this.db.run("INSERT INTO bot_input_files(id,bot_id,payload) VALUES(?,?,?)",
         [id, botId, JSON.stringify({ filename, filePath: snapshotPath, mimeType, size,
-          attachment: retained, blockHash: inputAttachmentHash(retained), ...(workId ? { workId } : {}), ...(imScope ? { imScope } : {}) })])
+          attachment: retained, blockHash: inputAttachmentHash(retained), ...(workId ? { workId } : {}),
+          ...(imScope ? { imScope } : {}), ...(projectMainThreadId ? { projectMainThreadId } : {}) })])
       return retained
     })
   }
@@ -6312,10 +6373,10 @@ export class BotStore {
   }
 
   retainImageSelection(botId: string, groupId: string | undefined, workId: string | undefined,
-    inputs: import("./image-import").PrivateImageInput[]): FileAttachment[] {
+    inputs: import("./image-import").PrivateImageInput[], projectMainThreadId?: string): FileAttachment[] {
     return this.transaction(() => inputs.map(({ attachment, path, inputId }) => groupId
       ? this.retainGroupImage(groupId, attachment, path, inputId)
-      : this.retainInputFile(botId, attachment, path, workId, inputId)))
+      : this.retainInputFile(botId, attachment, path, workId, inputId, undefined, projectMainThreadId)))
   }
 
   retainGroupImage(groupId: string, attachment: FileAttachment, snapshotPath: string, inputId?: string): FileAttachment {
@@ -6427,9 +6488,10 @@ export class BotStore {
   }
 
   /** Only the desktop draft send path may look up the previous owner of a picker ID. */
-  desktopDraftInputFiles(ids: readonly string[]): BotInputFile[] {
+  desktopDraftInputFiles(ids: readonly string[], projectMainThreadId?: string): BotInputFile[] {
     const files = this.readInputFiles(ids)
-    if (files.some(file => file.imScope)) throw new BotError("CONFLICT", "请选择当前会话的附件。")
+    if (files.some(file => file.imScope || file.projectMainThreadId !== projectMainThreadId))
+      throw new BotError("CONFLICT", "请选择当前会话的附件。")
     return files
   }
 
@@ -6442,13 +6504,17 @@ export class BotStore {
     if (rows.length !== requested.length)
       throw new BotError("INVALID_INPUT", "附件不属于当前 Bot，或原附件已不可用")
     return rows.map(row => {
-      const { attachment, blockHash, workId, imScope, ...file } = JSON.parse(String(row.payload))
-      return { id: String(row.id), botId: String(row.bot_id), file, ...(imScope ? { imScope } : {}), ...(attachment ? { attachment, blockHash } : {}), ...(workId ? { workId } : {}) }
+      const { attachment, blockHash, workId, imScope, projectMainThreadId, ...file } = JSON.parse(String(row.payload))
+      return { id: String(row.id), botId: String(row.bot_id), file, ...(imScope ? { imScope } : {}),
+        ...(projectMainThreadId ? { projectMainThreadId } : {}), ...(attachment ? { attachment, blockHash } : {}), ...(workId ? { workId } : {}) }
     })
   }
 
-  desktopMessageImageInputs(botId: string, messageId: string, workId?: string, purpose?: "document"): BotInputFile[] {
-    const threadId = workId ? this.getWork(botId, workId).threadId : this.getBot(botId).threadId
+  desktopMessageImageInputs(botId: string, messageId: string, workId?: string, purpose?: "document", projectMainThreadId?: string): BotInputFile[] {
+    if (projectMainThreadId && (workId || !this.projectConfigForThread(projectMainThreadId, botId)))
+      throw new BotError("CONFLICT", "项目主会话归属已变化")
+    const work = workId ? this.getWork(botId, workId) : undefined
+    const threadId = work?.threadId ?? projectMainThreadId ?? this.getBot(botId).threadId
     const row = this.rows(`SELECT origin_json FROM bot_exchange_records WHERE bot_id=? AND thread_id=?
       AND work_id IS ? AND request_id=? AND audience_key='desktop'
       AND json_extract(origin_json,'$.kind')='user'
@@ -6459,7 +6525,8 @@ export class BotStore {
     const ids = parseBotInputFileIds(origin.inputFileIds ?? [])
     const visual = new Set(parseBotInputFileIds(origin.visualInputFileIds ?? ids))
     const files = this.inputFiles(botId, purpose === "document" ? ids : ids.filter(id => visual.has(id)))
-    if (files.some(file => file.workId !== workId && !(workId && !file.workId && origin.explicitSkill)))
+    if (files.some(file => file.workId === workId ? file.projectMainThreadId !== projectMainThreadId :
+        !(work && !file.workId && origin.explicitSkill && file.projectMainThreadId === (work.spaceId ? work.parentThreadId : undefined))))
       throw new BotError("INVALID_INPUT", "此附件不属于当前会话")
     const parts = origin.attachmentSubmission?.parts
     if (purpose !== "document") {
@@ -6492,9 +6559,10 @@ export class BotStore {
     return file
   }
 
-  desktopInputFiles(botId: string, ids: readonly string[], workId?: string, imScope?: string): BotInputFile[] {
+  desktopInputFiles(botId: string, ids: readonly string[], workId?: string, imScope?: string, projectMainThreadId?: string): BotInputFile[] {
+    if (projectMainThreadId) this.requireDesktopProjectThread(botId, projectMainThreadId)
     const files = this.inputFiles(botId, ids)
-    if (files.some(file => file.workId !== workId || file.imScope !== imScope))
+    if (files.some(file => file.workId !== workId || file.imScope !== imScope || file.projectMainThreadId !== projectMainThreadId))
       throw new BotError("INVALID_INPUT", "附件不属于此会话的本机输入。")
     return files
   }
@@ -7147,12 +7215,19 @@ export class BotStore {
   }
 
   /** Only the original parent may discuss a work. Never select by title or resume on admission. */
-  referencedWork(botId: string, ref: BotWorkReference, bindingId?: string): BotWorkItem {
+  referencedWork(botId: string, ref: BotWorkReference, bindingId?: string, projectMainThreadId?: string): BotWorkItem {
     const work = this.getWork(botId, ref.workId)
     if (ref.botId !== botId || work.threadId !== ref.threadId || work.parentThreadId !== ref.parentThreadId ||
-        work.spaceId || !isLocalBotWork(work) || work.conversation?.state === "detached" || bindingId !== ref.group?.id)
+        !isLocalBotWork(work) || work.conversation?.state === "detached" || bindingId !== ref.group?.id)
       throw new BotError("CONFLICT", "任务所属对话已变化，请重新引用。")
     this.assertWorkNotDeleting(work)
+    if (projectMainThreadId !== undefined) {
+      const config = this.requireDesktopProjectThread(botId, projectMainThreadId)
+      if (bindingId || work.spaceId !== config.spaceId || work.parentThreadId !== projectMainThreadId)
+        throw new BotError("CONFLICT", "请从任务所属的项目主对话中引用。")
+      return work
+    }
+    if (work.spaceId) throw new BotError("CONFLICT", "请从任务所属的项目主对话中引用。")
     if (ref.group) {
       const group = this.appGroup(botId, ref.group.id)
       const scope = this.contexts.forBinding(botId, ref.group.id)?.groupScopeId ?? ref.group.id
@@ -7179,10 +7254,10 @@ export class BotStore {
     return this.transaction(() => {
       const targetWork = input.workId ? this.getWork(input.botId, input.workId) : null
       if (input.workReference) {
-        if (targetWork || projectThreadId || origin.kind !== "user" || input.skillDraftFromMain ||
+        if (targetWork || origin.kind !== "user" || input.skillDraftFromMain ||
             input.supplementRunId || (mockSource && (mockSource.transport !== "im" || !mockSource.desktopMessageId)))
           throw new BotError("INVALID_INPUT", "请在原主对话中引用任务。")
-        const selected = this.referencedWork(input.botId, input.workReference, origin.appGroupBindingId ?? mockSource?.bindingId)
+        const selected = this.referencedWork(input.botId, input.workReference, origin.appGroupBindingId ?? mockSource?.bindingId, projectThreadId)
         origin = { ...origin, workReference: { ...input.workReference, title: selected.title } }
       }
       if (targetWork) this.assertWorkNotDeleting(targetWork)
@@ -7278,7 +7353,8 @@ export class BotStore {
         throw new BotError("INVALID_INPUT", "此附件引用只属于原私聊请求")
       const files = inputFileIds.length
         ? this.desktopInputFiles(input.botId, inputFileIds, input.skillDraftFromMain ? undefined : input.workId,
-            desktopGroupBinding ? this.imAttachmentContext(input.botId, desktopGroupBinding).scope : undefined) : []
+            desktopGroupBinding ? this.imAttachmentContext(input.botId, desktopGroupBinding).scope : undefined,
+            input.skillDraftFromMain && targetWork?.spaceId ? targetWork.parentThreadId : projectThreadId) : []
       if (files.reduce((total, file) => total + botInputImageCount(file), 0) > MAX_CHAT_IMAGE_REFERENCES)
         throw new BotError("INVALID_INPUT", `图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
       if (!input.attachmentSubmission) checkDesktopFileLimits(files)
@@ -7383,7 +7459,8 @@ export class BotStore {
         const scope = source.origin.attachmentDelivery
         // A text-only handoff can omit the parent's visual originals.
         const endpoint = this.attachmentEndpoint?.(bot, work, scope.mode === "images" || scope.omittedImages > 0)
-        if (mockSource || work.audienceKey !== "desktop" || source.botId !== bot.id ||
+        if (mockSource || !isDesktopOrSpaceWork(work) || source.botId !== bot.id ||
+            (source.spaceId ?? null) !== work.spaceId || source.threadId !== work.parentThreadId ||
             source.origin.attachmentTargetTaskId || !source.origin.allowedInputFileIds ||
             endpoint?.modelId !== scope.modelId || (scope.mode === "images" && endpoint.capability !== "vision"))
           throw new BotError("CONFLICT", "目标任务的模型或附件授权与已冻结范围不一致，请核对后重新发送")
@@ -7450,7 +7527,7 @@ export class BotStore {
       if (input.replyToId !== undefined) {
         if (origin.kind !== "user")
           throw new BotError("INVALID_INPUT", "仅用户消息可以引用私聊历史")
-        const reply = this.assertMessageReply(bot.id, input.message, input.replyToId, input.workId, desktopGroupBinding)
+        const reply = this.assertMessageReply(bot.id, input.message, input.replyToId, input.workId, desktopGroupBinding, projectThreadId)
         // Keep the quote body only in the original transcript payload, not a second history.
         origin = {
           ...origin,
@@ -7462,9 +7539,10 @@ export class BotStore {
         // reply target inside the receiving task. Reuse the original quote body.
         const quote = parseBotMessageReply(input.message)
         if (quote) {
-          const reply = this.assertMessageReply(bot.id, input.message, quote.reply.id)
+          const projectParent = targetWork?.spaceId ? targetWork.parentThreadId : undefined
+          const reply = this.assertMessageReply(bot.id, input.message, quote.reply.id, undefined, undefined, projectParent)
           origin = { ...origin, replyTo: {
-            id: reply.id, ordinal: reply.ordinal, role: reply.role, sourceThreadId: bot.threadId
+            id: reply.id, ordinal: reply.ordinal, role: reply.role, sourceThreadId: projectParent ?? bot.threadId
           } }
         }
       }
@@ -7598,7 +7676,7 @@ export class BotStore {
           !reviewProgress && origin.kind !== "user",
           mockSource
         )
-      } else if (project?.mainThreadId) {
+      } else if (project?.mainThreadId && !(origin.kind === "notification" && origin.notificationKind === "reaction")) {
         this.noteActivity("project", project.mainThreadId, input.message, origin.kind === "mock")
       } else if (mockSource?.transport === "im" && !mockSource.personal)
         this.noteActivity("im", mockSource.bindingId, input.message, true)
@@ -8012,10 +8090,12 @@ export class BotStore {
     })
   }
   /** Read the inbox authority, including compacted receipts, without reading any transcript. */
-  requestReceipts(botId: string, input: BotRequestCheck[], workId?: string): BotRequestReceipt[] {
+  requestReceipts(botId: string, input: BotRequestCheck[], workId?: string, projectMainThreadId?: string): BotRequestReceipt[] {
     const bot = this.getBot(botId)
     if (bot.deleting) throw new BotError("NOT_FOUND", "Bot 正在删除")
     if (workId) this.getWork(botId, workId)
+    if (projectMainThreadId && (workId || !this.projectConfigForThread(projectMainThreadId, botId)))
+      throw new BotError("CONFLICT", "项目消息回执归属已变化。")
     const checks = parseBotRequestChecks(input)
     if (!checks.length) return []
     const placeholders = checks.map(() => "?").join(",")
@@ -8023,8 +8103,8 @@ export class BotStore {
     // A single SQLite read sees task pruning and receipt insertion atomically.
     const rows = this.rows(
       `SELECT request_id,bot_id,COALESCE(json_extract(origin_json,'$.groupId'),'') AS group_id,
-        message,NULL AS message_hash,work_id,origin_json,state FROM bot_tasks WHERE request_id IN (${placeholders})
-       UNION ALL SELECT r.request_id,r.bot_id,COALESCE(r.group_id,''),NULL,r.message_hash,r.work_id,a.origin_json,a.state
+        message,NULL AS message_hash,work_id,origin_json,state,thread_id FROM bot_tasks WHERE request_id IN (${placeholders})
+       UNION ALL SELECT r.request_id,r.bot_id,COALESCE(r.group_id,''),NULL,r.message_hash,r.work_id,a.origin_json,a.state,COALESCE(r.thread_id,a.thread_id)
         FROM bot_task_receipts r LEFT JOIN bot_exchange_archive a ON a.request_id=r.request_id AND a.bot_id=r.bot_id
         WHERE r.request_id IN (${placeholders})`,
       [...ids, ...ids]
@@ -8041,7 +8121,9 @@ export class BotStore {
       if (!matches) return { requestId, state: "absent" }
       const ownsAll = matches.every(
         (row) =>
-          row.bot_id === botId && row.group_id === "" && (row.work_id ?? null) === (workId ?? null)
+          row.bot_id === botId && row.group_id === "" && (row.work_id ?? null) === (workId ?? null) &&
+          (workId !== undefined || (row.thread_id == null ? !projectMainThreadId :
+            row.thread_id === (projectMainThreadId ?? bot.threadId)))
       )
       const sameMessage = matches.some((row) => {
         const origin = row.origin_json
@@ -8085,9 +8167,9 @@ export class BotStore {
   }
 
   /** A durable tombstone rejects late retries without disturbing the active task. */
-  cancelQueuedImageInput(botId: string, check: BotRequestCheck, workId?: string): boolean {
+  cancelQueuedImageInput(botId: string, check: BotRequestCheck, workId?: string, projectMainThreadId?: string): boolean {
     return this.transaction(() => {
-      const [receipt] = this.requestReceipts(botId, [check], workId)
+      const [receipt] = this.requestReceipts(botId, [check], workId, projectMainThreadId)
       if (receipt.state === "withdrawn") return true
       if (receipt.state !== "queued") return false
       const row = this.rows(`SELECT id FROM bot_tasks
@@ -8103,7 +8185,12 @@ export class BotStore {
     })
   }
 
-  private exchangeScope(botId: string, groupId?: string, workId?: string, imConversationId?: string) {
+  private exchangeScope(botId: string, groupId?: string, workId?: string, imConversationId?: string, projectMainThreadId?: string) {
+    if (projectMainThreadId) {
+      if (groupId || workId || imConversationId) throw new BotError("INVALID_INPUT", "交流会话范围冲突")
+      this.requireDesktopProjectThread(botId, projectMainThreadId)
+      return { audienceKey: "desktop", threadId: projectMainThreadId }
+    }
     if (imConversationId) {
       if (groupId || workId) throw new BotError("INVALID_INPUT", "交流会话范围冲突")
       this.requireImGroup(botId, imConversationId)
@@ -8155,10 +8242,10 @@ export class BotStore {
     }
   }
 
-  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string): BotExchange {
+  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string, projectMainThreadId?: string): BotExchange {
     const viewer = this.getBot(botId)
-    const scope = this.exchangeScope(botId, groupId, workId, imConversationId)
-    const row = this.rows("SELECT * FROM bot_exchange_records WHERE id=?", [taskId])[0]
+    const scope = this.exchangeScope(botId, groupId, workId, imConversationId, projectMainThreadId)
+    const row = this.rows(`SELECT e.*,${EXCHANGE_PROJECT_THREAD} AS project_thread FROM bot_exchange_records e WHERE e.id=?`, [taskId])[0]
     if (!row) throw new BotError("NOT_FOUND", "任务不存在")
     const task = this.task(row)
     if (
@@ -8169,7 +8256,7 @@ export class BotStore {
       (task.origin.fromBotId !== botId && task.botId !== botId) ||
       botTaskGroupId(task) !== groupId ||
       (task.origin.fromBotId === botId
-        ? (task.origin.returnWorkId ?? null) !== (workId ?? null)
+        ? (task.origin.returnWorkId ?? null) !== (workId ?? null) || row.project_thread !== (projectMainThreadId ?? "")
         : task.threadId !== scope.threadId)
     )
       throw new BotError("NOT_FOUND", "当前会话没有这条协作记录")
@@ -8281,6 +8368,11 @@ export class BotStore {
       .map(row => String(row.request_id))
   }
 
+  projectMessageOrigins(botId: string, messageIds: string[], threadId: string): BotMessageOrigin[] {
+    this.requireDesktopProjectThread(botId, threadId)
+    return this.messageOriginsForThread(botId, threadId, messageIds)
+  }
+
   messageOrigins(
     botId: string,
     messageIds: string[],
@@ -8300,6 +8392,12 @@ export class BotStore {
     const threadId = imConversationId
       ? this.exchangeScope(botId, groupId, workId, imConversationId).threadId
       : work?.threadId ?? (groupId ? `group-${groupId}-${botId}` : bot.threadId)
+    return this.messageOriginsForThread(botId, threadId, messageIds, groupId, includeHistoricalEdits ? work : undefined)
+  }
+
+  private messageOriginsForThread(
+    botId: string, threadId: string, messageIds: string[], groupId?: string, work?: BotWorkItem
+  ): BotMessageOrigin[] {
     if (!messageIds.length) return []
     if (messageIds.length > 100) throw new BotError("INVALID_INPUT", "消息来源查询过多")
     const aliases = new Map(messageIds.map((id) => [id, botContinuationTaskId(id)]))
@@ -8316,7 +8414,7 @@ export class BotStore {
     const missing = messageIds.filter(id => !byRequest.has(id) && !byId.has(aliases.get(id) ?? ""))
     const inherited = new Map<string, BotMessageOrigin["attachmentDeliveryStatus"]>()
     const link = work?.conversation
-    if (includeHistoricalEdits && missing.length && !groupId && work && !work.source && work.audienceKey === "desktop" &&
+    if (missing.length && !groupId && work && !work.source && work.audienceKey === "desktop" &&
         link?.state === "bound" && link.ref.kind === "local_thread" && link.ref.threadId === threadId &&
         this.conversations.forThread(threadId)?.id === work.id && !this.workDeletionRecord(botId, work.id)) {
       for (const item of this.historicalMessageOrigins(threadId, link.ref.incarnation, missing)) {
@@ -8357,22 +8455,24 @@ export class BotStore {
     groupId?: string,
     before?: string,
     workId?: string,
-    imConversationId?: string
+    imConversationId?: string,
+    projectMainThreadId?: string
   ): BotExchangePage {
-    const scope = this.exchangeScope(botId, groupId, workId, imConversationId)
-    const anchor = this.exchange(botId, taskId, groupId, workId, imConversationId)
+    const scope = this.exchangeScope(botId, groupId, workId, imConversationId, projectMainThreadId)
+    const anchor = this.exchange(botId, taskId, groupId, workId, imConversationId, projectMainThreadId)
     const pair = [anchor.sender.id, anchor.recipient.id].sort()
-    const cursor = before ? this.exchange(botId, before, groupId, workId, imConversationId) : undefined
+    const cursor = before ? this.exchange(botId, before, groupId, workId, imConversationId, projectMainThreadId) : undefined
     if (cursor && [cursor.sender.id, cursor.recipient.id].sort().join(":") !== pair.join(":"))
       throw new BotError("INVALID_INPUT", "交流历史游标不属于当前会话")
     const rows = this.rows(
-      `SELECT id FROM bot_exchange_records
+      `SELECT id FROM bot_exchange_records e
        WHERE json_extract(origin_json,'$.kind')='bot' AND json_extract(origin_json,'$.expectsReply')=1
          AND audience_key=?
          AND min(bot_id,json_extract(origin_json,'$.fromBotId'))=?
          AND max(bot_id,json_extract(origin_json,'$.fromBotId'))=?
          AND COALESCE(json_extract(origin_json,'$.groupId'),'')=?
-         AND ((json_extract(origin_json,'$.fromBotId')=? AND COALESCE(json_extract(origin_json,'$.returnWorkId'),'')=?) OR (bot_id=? AND thread_id=?))
+         AND ((json_extract(origin_json,'$.fromBotId')=? AND COALESCE(json_extract(origin_json,'$.returnWorkId'),'')=?
+               AND ${EXCHANGE_PROJECT_THREAD}=?) OR (bot_id=? AND thread_id=?))
          ${cursor ? "AND (created_at,id)<(?,?)" : ""}
        ORDER BY created_at DESC,id DESC LIMIT 31`,
       [
@@ -8381,6 +8481,7 @@ export class BotStore {
         groupId ?? "",
         botId,
         workId ?? "",
+        projectMainThreadId ?? "",
         botId,
         scope.threadId,
         ...(cursor ? [cursor.createdAt, cursor.taskId] : [])
@@ -8727,7 +8828,8 @@ export class BotStore {
           )).digest("hex"),
           row.updated_at,
           row.work_id ?? null,
-          row.mock_source_json ?? null
+          row.mock_source_json ?? null,
+          row.thread_id
         )
         if (task.origin.kind === "schedule") {
           const receiptId = task.origin.observation ? `schedule-observation:${task.id}`
@@ -8739,8 +8841,8 @@ export class BotStore {
       if (expired.length) {
         const ids = expired.map(row => row.id)
         const keys = ids.map(() => "?").join(",")
-        this.db.run(`INSERT OR IGNORE INTO bot_task_receipts(request_id,bot_id,group_id,message_hash,finished_at,work_id,mock_source_json)
-          VALUES ${ids.map(() => "(?,?,?,?,?,?,?)").join(",")}`, receiptBindings)
+        this.db.run(`INSERT OR IGNORE INTO bot_task_receipts(request_id,bot_id,group_id,message_hash,finished_at,work_id,mock_source_json,thread_id)
+          VALUES ${ids.map(() => "(?,?,?,?,?,?,?,?)").join(",")}`, receiptBindings)
         this.db.run(`DELETE FROM bot_im_local_execution WHERE task_id IN (${keys})`, ids)
         this.db.run(`DELETE FROM bot_im_continuations WHERE task_id IN (${keys})`, ids)
         this.db.run(`DELETE FROM bot_workflow_refs WHERE source_task_id IN (${keys}) AND retired_at IS NOT NULL`, ids)
@@ -10033,6 +10135,7 @@ export class BotStore {
           rootTaskId,
           ...(source.mockSource?.transport === "im" || source.origin.appGroupBindingId ? { sourceTaskId: source.id } : {}),
           ...(source.workId ? { returnWorkId: source.workId } : {}),
+          ...(source.spaceId && !source.workId && !source.mockSource ? { returnProjectThreadId: source.threadId } : {}),
           ...(botTaskWorkFamily(source) ? { rootWorkId: botTaskWorkFamily(source) } : {}),
           ...(workReviewScopeId ? { workReviewScopeId } : {}),
           ...(source.origin.kind === "bot" || (source.origin.kind === "notification" && source.origin.rootTaskId)
@@ -13522,7 +13625,8 @@ export class BotStore {
     const all = this.schedules()
     const ids = all.flatMap(item => item.taskWakeup && item.workId ? [item.workId] : [])
     const owners = new Map((ids.length ? this.rows(`SELECT id,bot_id,audience_key,title,board_status
-      FROM bot_work_items WHERE id IN (SELECT value FROM json_each(?)) AND space_id IS NULL
+      FROM bot_work_items WHERE id IN (SELECT value FROM json_each(?))
+        AND (space_id IS NULL OR audience_key='space:'||space_id)
         AND detached=0 AND deleting=0 AND (conversation_json IS NULL OR json_extract(conversation_json,'$.state')='bound')`,
       [JSON.stringify(ids)]) : []).map(row => [String(row.id), row]))
     const schedules = all.filter(schedule => {
@@ -13933,6 +14037,7 @@ export class BotStore {
         this.im.mirrorPersonal({ ...task, createdAt: publication.sourceCreatedAt }, text)
       if (task.mockSource && !task.mockSource.personal)
         this.noteActivity("im", task.mockSource.bindingId, text, true)
+      else if (task.spaceId) this.noteActivity("project", task.threadId, text, true)
       else if (!task.threadId.startsWith("bot-space-")) this.noteActivity("bot", task.botId, text, true)
       this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [taskId])
       this.changed()
@@ -13966,12 +14071,13 @@ export class BotStore {
 
   private scheduleToolUserRequest(bot: BotDefinition, source: BotConversationToolSource): BotTask {
     const task = this.getTask(source.taskId)
-    if (task.botId !== bot.id || !this.isWorkManagementTurn(task))
+    if (task.botId !== bot.id || !this.isWorkManagementTurn(task) ||
+        (task.spaceId && !task.mockSource && !this.currentProjectMainSource(task.id, bot.id, task.threadId)))
       throw new BotError("CONFLICT", "请在例行任务所属的主对话中明确交办")
     return task
   }
 
-  private findSchedule(id: string, botId?: string): BotSchedule | undefined {
+  findSchedule(id: string, botId?: string): BotSchedule | undefined {
     const row = this.rows("SELECT bot_id,payload FROM bot_schedules WHERE id=?", [id])[0]
     if (!row || (botId !== undefined && row.bot_id !== botId)) return
     return JSON.parse(String(row.payload)) as BotSchedule
@@ -13999,19 +14105,20 @@ export class BotStore {
   }
 
   private bindRoutineWork(schedule: BotSchedule, bot: BotDefinition, source?: BotTask, workspace?: BotWorkWorkspace,
-    group?: ReturnType<BotStore["desktopWorkGroup"]>): BotSchedule {
+    group?: ReturnType<BotStore["desktopWorkGroup"]>, projectThread?: string): BotSchedule {
     if (schedule.workId || schedule.workMonitor || schedule.fixedReminder) return schedule
     // A peer in a shared room or IM continuation must run in that same conversation.
     if (source?.origin.kind === "bot" && source.origin.requestedRoutine && (source.mockSource || source.origin.groupId))
       return schedule
     // A legacy routine can be edited while its old main-thread turn is still active.
-    const parentThread = group?.threadId ?? source?.threadId ?? bot.threadId
+    const parentThread = projectThread ?? group?.threadId ?? source?.threadId ?? bot.threadId
     if (schedule.version > 1 && this.hasPendingScheduleTurn(schedule.id, parentThread)) return schedule
     const workId = randomUUID()
     const project = !group && !source?.mockSource ? this.projectConfigForThread(parentThread, bot.id) : null
     this.insertWorkItem(workId, bot.id, parentThread, schedule.name, schedule.message,
       group ? { ...group.scope, desktopWorkId: workId } : source?.mockSource, workspace,
-      { spaceId: project?.spaceId, projectId: project?.projectId, routine: true })
+      { spaceId: project?.spaceId, projectId: project?.projectId, routine: true,
+        ...(projectThread ? { syncToGroup: false } : {}) })
     return { ...schedule, workId, dedicatedWork: true }
   }
 
@@ -14058,6 +14165,12 @@ export class BotStore {
       const imSource = source?.mockSource
       const group = execution && "imConversationId" in execution && execution.imConversationId
         ? this.desktopWorkGroup(botId, execution.imConversationId) : undefined
+      // Resolve again in the transaction, after the host has resolved the directory.
+      const projectThread = execution && "projectMainThreadId" in execution ? execution.projectMainThreadId : undefined
+      const project = projectThread ? this.requireProjectThread(botId, projectThread) : undefined
+      if (project && (group || source || followUpRequest || existing ||
+          (!execution?.workId && (execution?.workspace?.kind !== "project" || execution.workspace.projectId !== project.projectId))))
+        throw new BotError("CONFLICT", "例行任务需要使用当前项目的工作目录。")
       const requested = followUpRequest?.input
       const requestedReminder = requested && "kind" in requested ? requested : undefined
       const toolExecution = execution && "source" in execution ? execution : undefined
@@ -14135,11 +14248,12 @@ export class BotStore {
       const toolSource = toolExecution?.source ?? followUpRequest?.source ?? toolEdit?.source
       const userRequest = source ?? (toolSource ? this.scheduleToolUserRequest(bot, toolSource) : undefined)
       const scopeThreadId = prior ? this.scheduleThread(prior, bot.threadId)
-        : peerRoutine && source ? source.threadId : group?.threadId ?? (imSource ? this.external(imSource).thread(imSource) : userRequest?.threadId ?? bot.threadId)
+        : peerRoutine && source ? source.threadId : projectThread ?? group?.threadId ?? (imSource ? this.external(imSource).thread(imSource) : userRequest?.threadId ?? bot.threadId)
       const scheduleContext = this.contexts.get(botId, scopeThreadId)
       if (prior && input.enabled && (scheduleContext?.revision ?? 0) !== (prior.contextRevision ?? 0))
         throw new BotError("CONFLICT", "原例行任务的会话范围已变化，请在目标会话重新创建。")
       const audience = prior?.audienceKey ?? (peerGroup ? `group:${peerGroup}` : userRequest ? this.taskWorkAudience(userRequest)
+        : project ? `space:${project.spaceId}`
         : scheduleContext?.groupScopeId ? `im:${scheduleContext.groupScopeId}` : group?.scope.audienceKey ?? "desktop")
       const originalSourceTaskId = prior ? prior.sourceTaskId : userRequest?.id
       const workId = prior ? prior.workId : execution?.workId ?? source?.workId
@@ -14242,8 +14356,9 @@ export class BotStore {
           },
           bot,
           prior ? (prior.sourceTaskId ? this.getTask(prior.sourceTaskId) : undefined) : userRequest,
-          toolExecution?.workspace,
-          group
+          execution?.workspace,
+          group,
+          projectThread
         )
         this.db.run("INSERT OR REPLACE INTO bot_schedules (id,bot_id,payload,work_id) VALUES (?,?,?,?)",
           [schedule.id, schedule.botId, JSON.stringify(schedule), schedule.workId ?? null])
@@ -14262,7 +14377,7 @@ export class BotStore {
       }
       if (!execution && !followUpRequest && !toolEdit) return save()
       const fingerprint = toolEdit?.fingerprint ?? createHash("sha256").update(JSON.stringify(execution
-        ? [execution.workId, input, ...(group ? [group.scope.bindingId] : []), ...(toolExecution?.explicitSkill ? [toolExecution.explicitSkill, toolExecution.workspace] : toolExecution?.workspace ? [toolExecution.workspace] : []),
+        ? [execution.workId, input, ...(projectThread ? [projectThread] : []), ...(group ? [group.scope.bindingId] : []), ...(toolExecution?.explicitSkill ? [toolExecution.explicitSkill, toolExecution.workspace] : toolExecution?.workspace ? [toolExecution.workspace] : []),
           ...(toolExecution?.delivery && Object.keys(toolExecution.delivery).length ? [toolExecution.delivery] : [])]
         : [followUpRequest?.input, existing?.id, input])).digest("hex")
       const command = toolSource ? `tool:${toolSource.taskId}:${toolSource.callId}`
@@ -14380,6 +14495,13 @@ export class BotStore {
       let fixedReminderTaskId: string | undefined
       let observationTaskId: string | undefined
       const source = latest.sourceTaskId ? this.getTask(latest.sourceTaskId) : undefined
+      // Reminders can outlive an unbind/rebind to the same Bot and physical thread.
+      if (!latest.workId && !source?.mockSource && latest.audienceKey?.startsWith("space:") &&
+          (!source || latest.audienceKey !== botTaskAudience(source) ||
+            !this.currentProjectMainSource(source.id, bot.id, source.threadId))) {
+        this.pauseUnavailableWorkSchedule(latest)
+        return
+      }
       const peerGroup = source?.origin.kind === "bot" && source.origin.requestedRoutine ? source.origin.groupId : undefined
       if (peerGroup) {
         const room = this.getGroup(peerGroup)
@@ -15608,7 +15730,12 @@ export class BotStore {
     const work = input.workId ? this.getWork(bot.id, input.workId) : null
     if (work && !isDesktopOrSpaceWork(work))
       throw new BotError("CONFLICT", "目标工作不支持桌面附件")
-    const files = this.desktopDraftInputFiles(input.inputIds)
+    if (input.projectMainThreadId) {
+      const project = this.requireDesktopProjectThread(bot.id, input.projectMainThreadId)
+      if (work && (work.spaceId !== project.spaceId || work.parentThreadId !== input.projectMainThreadId))
+        throw new BotError("CONFLICT", "目标任务不属于当前项目")
+    }
+    const files = this.desktopDraftInputFiles(input.inputIds, input.projectMainThreadId)
     if (files.some(file => file.botId !== bot.id || (file.workId && file.workId !== work?.id))) {
       if (!targetRow || !work) throw new BotError("CONFLICT", "附件不属于目标对话，请重新选择")
       this.desktopDraftInputTransfers({ botId: bot.id, workId: work.id, requestId: "preflight",

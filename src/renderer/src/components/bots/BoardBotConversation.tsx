@@ -1,29 +1,28 @@
 import { useEffect, useMemo, useState } from "react"
-import { FolderOpen } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { botWorkClient } from "@/lib/bot-work-client"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkItem } from "../../../../shared/bots/work"
-import { BotAvatar } from "./BotAvatar"
+import { ProjectBotConversation } from "./ProjectBotConversation"
 import { ConversationTaskTrail, returnToBotTask } from "./ConversationTaskControls"
 import { BotConversation } from "./BotConversation"
 import { useBots } from "./use-bots"
 import { projectConversationSelection, useBotViewStore, DEFAULT_BOT_VIEW, type BotConversationDestination } from "./view-store"
 import { useBoardRead, useProjectBotConfig } from "../task-board/use-task-board"
-import { ProjectZhaohuBadge } from "../task-board/ProjectZhaohuBadge"
 
 export function BoardBotConversation({
-  client, destination, onOpenWork, onReturn, returnLabel, embedded, hideProjectHeader, showProjectOwner, projectName, onRequestBindBot
+  client, destination, onOpenWork, onOpenBot, onOpenGroup, onReturn, returnLabel, embedded, hideProjectHeader, projectName, onRequestBindBot
 }: {
   client: BotClient
   destination: BotConversationDestination
   onOpenWork(destination: BotConversationDestination): void
+  onOpenBot?(botId: string): void
+  onOpenGroup?(groupId: string, source?: "app" | "zhaohu"): void
   onReturn?: () => void
   returnLabel?: string
   embedded?: boolean
   hideProjectHeader?: boolean
-  showProjectOwner?: boolean
   projectName?: string
   onRequestBindBot?: () => void
 }) {
@@ -35,9 +34,6 @@ export function BoardBotConversation({
   const configuredBotId = config.value?.defaultBotId
   const projectConversation = snapshot?.projectConversations?.find(item => item.projectId === projectId)
   const projectActivity = projectConversation?.activity
-  const groupChannel = config.value?.imChannels?.find(channel => channel.channelType === "group" && channel.state === "active")
-  const projectGroup = groupChannel?.bindingId
-    ? snapshot?.imConversations?.find(conversation => conversation.id === groupChannel.bindingId) : undefined
   useEffect(() => {
     if (!projectActivity?.unread || !projectActivity.version) return
     void client.markRead("project", projectActivity.id, projectActivity.version).catch(() => {})
@@ -49,7 +45,7 @@ export function BoardBotConversation({
   const workProjectId = destination.kind === "work" ? destination.projectId : undefined
   const readWork = useMemo(() => workId && workBotId && client.works ? async () => {
     const item = await client.works!.get(workBotId, workId)
-    if (workProjectId && item.projectId !== workProjectId)
+    if (item.id !== workId || item.botId !== workBotId || (workProjectId && item.projectId !== workProjectId))
       throw new Error("任务会话不属于当前项目。")
     return item
   } : null, [client, workId, workBotId, workProjectId])
@@ -59,7 +55,8 @@ export function BoardBotConversation({
     let disposed = false
     void client.projectConfig.ensureMainThread(projectId).then(next => {
       if (disposed) return
-      if (next.defaultBotId !== configuredBotId || !next.mainThreadId)
+      if (next.projectId !== projectId || next.spaceId !== config.value?.spaceId ||
+          next.defaultBotId !== configuredBotId || !next.mainThreadId)
         throw new Error("项目负责 Bot 已变化，请重新打开项目对话。")
       setThread({ projectId, spaceId: next.spaceId, botId: configuredBotId, threadId: next.mainThreadId })
       setThreadError(undefined)
@@ -70,10 +67,12 @@ export function BoardBotConversation({
       if (!disposed) setThreadError({ botId: configuredBotId, message: botErrorMessage(cause, "无法打开项目主会话。") })
     })
     return () => { disposed = true }
-  }, [client, projectId, configuredBotId, attempt])
+  }, [client, projectId, configuredBotId, config.value?.spaceId, config.value?.mainThreadId, attempt])
 
   const item: BotWorkItem | undefined = work.value
-  const project = thread?.projectId === projectId && thread?.botId === configuredBotId ? thread : undefined
+  const project = projectId && thread?.projectId === projectId && thread.botId === configuredBotId &&
+    thread.spaceId === config.value?.spaceId && config.value.projectId === projectId &&
+    (!config.value.mainThreadId || thread.threadId === config.value.mainThreadId) ? thread : undefined
   const threadId = item?.threadId ?? project?.threadId
   const botId = item?.botId ?? project?.botId
   const bot = snapshot?.bots.find(candidate => candidate.id === botId)
@@ -94,7 +93,9 @@ export function BoardBotConversation({
   if (error || !threadId || !bot || !snapshot) {
     return (
       <div className="bot-empty" role={error ? "alert" : "status"}>
-        {onReturn && <Button size="sm" variant="ghost" onClick={onReturn}>← {returnLabel}</Button>}
+        {onReturn ? <Button size="sm" variant="ghost" onClick={onReturn}>← {returnLabel}</Button> :
+          workProjectId && <Button size="sm" variant="ghost"
+            onClick={() => onOpenWork({ kind: "project", projectId: workProjectId })}>返回项目对话</Button>}
         <p>{error || "正在打开对话…"}</p>
         {error && <Button size="sm" variant="outline" onClick={() => {
           work.refresh()
@@ -106,10 +107,16 @@ export function BoardBotConversation({
       </div>
     )
   }
+  if (project && config.value) return (
+    <ProjectBotConversation key={JSON.stringify([client.hostId, project.spaceId, project.threadId, bot.id])}
+      client={client} bot={bot} snapshot={snapshot} project={project} config={config.value}
+      title={projectName || projectConversation?.projectName || "项目主会话"} hideProjectHeader={hideProjectHeader}
+      onOpenBot={onOpenBot} onOpenGroup={onOpenGroup} onSettings={onRequestBindBot} onBound={config.refresh}
+      onOpenWork={id => onOpenWork({ kind: "work", workId: id, botId: bot.id, projectId: project.projectId })} />
+  )
   const groupId = item?.threadContext?.groupScopeId ?? item?.source?.bindingId
   const imConversation = groupId ? snapshot.imConversations?.find(conversation =>
     conversation.groupScopeId === groupId || conversation.bindingId === groupId) : undefined
-  const projectTitle = projectName || projectConversation?.projectName || "项目主会话"
   return (
     <div className="bots-workspace flex min-h-0 min-w-0 flex-1 flex-col">
       {item && (
@@ -126,38 +133,10 @@ export function BoardBotConversation({
           </div>
         </>
       )}
-      {!item && !hideProjectHeader && (
-        <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2">
-          {showProjectOwner ? (
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <FolderOpen size={17} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-              <h2 className="truncate text-sm font-medium" title={projectTitle}>{projectTitle}</h2>
-              <span className="bot-project-owner border-l border-border pl-2" title={`负责 Bot：${bot.name}`}>
-                <BotAvatar color={bot.color} shape={bot.shape} size={18} animated={false} />
-                <span className="truncate">{bot.name}</span>
-              </span>
-            </div>
-          ) : (
-            <>
-              <BotAvatar color={bot.color} shape={bot.shape} size={28} />
-              <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{projectTitle}</h2>
-              {!embedded && <span className="truncate text-xs text-muted-foreground">{bot.name}</span>}
-            </>
-          )}
-          {projectId && (
-            <ProjectZhaohuBadge
-              client={client}
-              projectId={projectId}
-              projectName={projectName || projectConversation?.projectName}
-              onOpenOverview={onRequestBindBot}
-            />
-          )}
-        </header>
-      )}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        <BotConversation key={threadId} bot={bot} work={item} projectConversation={project}
+        <BotConversation key={threadId} bot={bot} work={item}
           client={conversationClient} workRevision={snapshot.revision} bots={snapshot.bots}
-          projectGroup={projectGroup} projectGroupBound={Boolean(groupChannel)}
+          groups={snapshot.groups} imGroups={snapshot.imConversations} onOpenBot={onOpenBot} onOpenGroup={onOpenGroup}
           schedules={snapshot.schedules} tasks={snapshot.tasks.filter(task => task.threadId === threadId)}
           backgroundBusy={snapshot.backgroundThreads?.includes(threadId) === true}
           collaborationPending={snapshot.collaborationThreads?.includes(threadId) === true}

@@ -44,6 +44,61 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
+  it("keeps project attachments on the original main thread through preflight, preview and skill dispatch", () => {
+    const { store, a, db } = fixture()
+    try {
+      const bind = (projectId: string) => {
+        store.setProjectConfig(projectId, a.id)
+        return store.ensureProjectMainThread(projectId, () => {}).mainThreadId!
+      }
+      const projectMainThreadId = bind("alpha"), other = bind("beta")
+      const [file] = store.retainImageSelection(a.id, undefined, undefined,
+        [{ attachment: report, path: join(tmpdir(), ".bot-deliveries", "a".repeat(64), "report.docx") }], projectMainThreadId)
+      const inputIds = [file.botInputId!], userText = "Review"
+      const parts = [{ type: "text" as const, text: userText },
+        { type: "attachment" as const, attachmentId: inputIds[0] }]
+      const input = parseBotAttachmentPreflight({ botId: a.id, inputIds, userText, projectMainThreadId })
+      const recipients = store.preflightAttachments(input)
+      expect(recipients[0].scope.mode).toBe("images")
+      const message = { botId: a.id, requestId: "project-doc", message: userText, inputFileIds: inputIds,
+        attachmentSubmission: { userText, parts, recipients } }
+      for (const otherThread of [undefined, other]) {
+        expect(() => store.preflightAttachments({ ...input, projectMainThreadId: otherThread })).toThrow("会话")
+        expect(() => store.enqueue(message, { kind: "user" }, undefined, otherThread)).toThrow("会话")
+        expect(() => store.desktopMessageImageInputs(a.id, message.requestId, undefined, undefined, otherThread)).toThrow()
+      }
+      const privateFile = store.retainInputFile(a.id, report, "/snapshot/private")
+      expect(() => store.preflightAttachments({ ...input, inputIds: [privateFile.botInputId!] })).toThrow("会话")
+      const task = store.enqueue(message, { kind: "user" }, undefined, projectMainThreadId)
+      expect(task.threadId).toBe(projectMainThreadId)
+      expect(store.desktopMessageImageInputs(a.id, message.requestId, undefined, undefined, projectMainThreadId))
+        .toMatchObject([{ id: inputIds[0], projectMainThreadId }])
+      const workspace = { kind: "project" as const, projectId: "alpha" }
+      const skill = { name: "review", path: "/skills/review" }
+      const result = store.createWork({ botId: a.id, operationId: "project-skill", goal: userText, title: userText,
+        projectMainThreadId, explicitSkill: skill, workspace, inputFileIds: inputIds, attachmentSubmission: message.attachmentSubmission },
+        undefined, { ...workspace, projectName: "Alpha", path: tmpdir() })
+      expect(result.work.parentThreadId).toBe(projectMainThreadId)
+      expect(store.preflightAttachments({ ...input, workId: result.work.id })).toMatchObject(recipients)
+      expect(store.desktopMessageImageInputs(a.id, result.task.requestId, result.work.id)).toMatchObject([{ id: inputIds[0] }])
+      const existing = store.enqueue({ ...message, requestId: "existing-project-skill", workId: result.work.id,
+        explicitSkill: skill, skillDraftFromMain: true, skillDraftSourceThreadId: projectMainThreadId })
+      expect(existing.threadId).toBe(result.work.threadId)
+      expect(store.desktopMessageImageInputs(a.id, existing.requestId, result.work.id)).toMatchObject([{ id: inputIds[0] }])
+      expect(() => store.enqueue({ ...message, requestId: "project-work-direct", workId: result.work.id })).toThrow("会话")
+      const otherWork = store.insertBoardDraft({ requestKey: "other", projectId: "beta", title: "Other", goal: "Review" })
+      expect(() => store.preflightAttachments({ ...input, workId: otherWork.id })).toThrow("当前项目")
+      const parent = store.enqueue({ ...message, requestId: "main-skill", explicitSkill: skill },
+        { kind: "user" }, undefined, projectMainThreadId)
+      store.transition(parent.id, "running")
+      store.beginInputPreparation(parent.id)
+      store.recordPreparedInput(parent.id, userText + store.inputFiles(a.id, inputIds).map(botSkillAttachmentLabel).join(""))
+      const dispatched = store.createWork({ botId: a.id, operationId: "dispatch", title: userText, goal: userText, inputFileIds: inputIds },
+        { taskId: parent.id, callId: "dispatch", key: "skill:main-skill" }, { ...workspace, projectName: "Alpha", path: tmpdir() })
+      expect(dispatched.work.parentThreadId).toBe(projectMainThreadId)
+      expect(dispatched.task.origin).toMatchObject({ kind: "work", attachmentDelivery: recipients[0].scope })
+    } finally { db.close() }
+  })
   it("uses all ten text units even when the other selected document has a figure only", () => {
     const f = fixture()
     try {

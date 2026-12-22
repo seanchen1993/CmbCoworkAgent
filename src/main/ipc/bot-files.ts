@@ -38,6 +38,7 @@ import { botIdentifier } from "../../shared/bots/validation"
 import { getThreadCore } from "../db"
 import { verifyWorkConversationThread } from "../bots/conversation-link-authority"
 import { prepareBotThread } from "../bots/runtime-adapter"
+import { projectResourceWorkspace } from "../bots/project-resource"
 import { resolveBotWorkspaceFile } from "../bots/workspace-file"
 import {
   botImportDestination, botImportFilename, copyBotFile, copyBotFileBytes, exportBotFile, hashBotFile,
@@ -279,17 +280,26 @@ export function registerBotFileHandlers(
   hostFor: (id: unknown) => LocalBotHost,
   getMainWindow?: () => BrowserWindow | null
 ): void {
-  const context = (hostId: unknown, botId: unknown, groupId: unknown, workId?: unknown) => {
+  const context = (hostId: unknown, botId: unknown, groupId: unknown, workId?: unknown,
+    projectMainThreadId?: string, purpose: "library" | "composer" = "composer") => {
     const host = hostFor(hostId),
       id = botIdentifier(botId)
     const group = groupId === undefined ? undefined : botIdentifier(groupId)
     const workKey = workId === undefined ? undefined : botIdentifier(workId)
     if (group && workKey) throw new BotError("INVALID_INPUT", "工作与群会话不能混用")
+    if (projectMainThreadId) {
+      if (group || workKey) throw new BotError("INVALID_INPUT", "项目主会话不能与任务或群聊混用")
+      return { host, ...projectResourceWorkspace(host, id, projectMainThreadId, purpose),
+        group: undefined, work: undefined,
+        storageOwner: { kind: "project-main" as const, threadId: projectMainThreadId } }
+    }
     const work = workKey ? host.getWork(id, workKey) : undefined
     const validate = () => {
       if (workKey) {
         const current = host.getWork(id, workKey)
         host.assertWorkNotDeleting?.(current)
+        if (current.spaceId && !current.conversation && !current.workspace?.path)
+          throw new BotError("CONFLICT", "项目任务工作目录不可用")
         if (current.source && current.source.transport !== "im")
           throw new BotError("CONFLICT", "模拟渠道仅支持文字，尚不开放本机文件和附件")
         if (current.conversation) {
@@ -315,7 +325,8 @@ export function registerBotFileHandlers(
       work
     )
     if (work) host.initializeWorkThread(id, work.id)
-    return { host, bot, workspace, group, work, validate }
+    const validateLive = work?.spaceId ? () => host.assertProjectWorkspace(id, work.parentThreadId, workspace) : undefined
+    return { host, bot, workspace, group, work, validate, validateLive, storageOwner: work }
   }
   const cleanupOwners = new Set<number>()
   const withAttachmentStorage = <T>(
@@ -386,10 +397,12 @@ export function registerBotFileHandlers(
     event: IpcMainInvokeEvent,
     workspace: string,
     next: unknown,
-    validate: () => unknown = () => undefined
+    validate: () => unknown = () => undefined,
+    validateLive?: () => Promise<void>
   ) => {
     const owner = event.sender.id
     attachCleanup(event)
+    if (validateLive) await validateLive()
     const scan = next == null ? await openWorkspaceFileScan(owner, workspace) : cursor(next)
     try {
       validate()
@@ -398,6 +411,7 @@ export function registerBotFileHandlers(
         scan.scanId,
         "continuation" in scan ? scan.continuation : undefined
       )
+      if (validateLive) await validateLive()
       validate()
       if (page.workspacePath !== workspace) {
         throw new BotError("CONFLICT", "资料分页不属于此 Bot")
@@ -415,6 +429,11 @@ export function registerBotFileHandlers(
       throw error
     }
   }
+  const libraryThread = (event: IpcMainInvokeEvent, value: unknown) => {
+    if (value === undefined) return undefined
+    desktopWindow(event)
+    return botIdentifier(value)
+  }
   ipcMain.handle(
     "bots:files:list",
     async (
@@ -423,10 +442,11 @@ export function registerBotFileHandlers(
       botId: unknown,
       next: unknown,
       groupId: unknown,
-      workId: unknown
+      workId: unknown,
+      projectThread?: unknown
     ) => {
-      const { workspace } = context(hostId, botId, groupId, workId)
-      return listFiles(event, workspace, next)
+      const { workspace, validate, validateLive } = context(hostId, botId, groupId, workId, libraryThread(event, projectThread), "library")
+      return listFiles(event, workspace, next, validate, validateLive)
     }
   )
   ipcMain.handle("bots:files:cancel", async (event, hostId: unknown, value: unknown) => {
@@ -442,7 +462,8 @@ export function registerBotFileHandlers(
     asAttachments: boolean,
     maxChars: unknown = DEFAULT_ATTACHMENT_TOTAL_CHARS,
     workId?: unknown,
-    imBindingId?: string
+    imBindingId?: string,
+    projectMainThreadId?: string
   ): Promise<string[] | FileAttachment[]> => {
     const limit = maxFiles === undefined ? 20 : maxFiles
     const maxLimit = asAttachments ? MAX_ATTACHMENT_PICKER_FILES : 20
@@ -457,20 +478,22 @@ export function registerBotFileHandlers(
       throw new BotError("INVALID_INPUT", "附件字符预算无效")
     const host = hostFor(hostId), id = botIdentifier(botId)
     const im = imBindingId ? host.imAttachmentContext(id, imBindingId) : undefined
-    const { bot, workspace, group, work, validate } = im && imBindingId ? {
-      bot: host.getBot(id), group: undefined, work: undefined,
+    const { bot, workspace, group, work, validate, validateLive, storageOwner } = im && imBindingId ? {
+      validateLive: undefined,
+      bot: host.getBot(id), group: undefined, work: undefined, storageOwner: undefined,
       workspace: botDirectory(join(getCmbCoworkAgentDataRoot(), "bots"), "workspaces", im.workspaceId),
       validate: () => {
         if (host.imAttachmentContext(id, imBindingId).scope !== im.scope)
           throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
         return host.getBot(id)
       }
-    } : context(hostId, botId, groupId, workId)
+    } : context(hostId, botId, groupId, workId, projectMainThreadId, asAttachments ? "composer" : "library")
     if (bot.archived) throw new BotError("CONFLICT", "请先恢复 Bot")
+    if (!asAttachments && validateLive) await validateLive()
     const window = BrowserWindow.fromWebContents(event.sender)
     if (!window) throw new Error("操作窗口已关闭")
     const selected = await dialog.showOpenDialog(window, {
-      title: `添加工作资料（最多 ${limit} 个文件）`,
+      title: `${projectMainThreadId && !asAttachments ? "复制文件到当前项目目录" : "添加工作资料"}（最多 ${limit} 个文件）`,
       properties: ["openFile", "multiSelections"]
     })
     if (selected.canceled) return []
@@ -486,6 +509,7 @@ export function registerBotFileHandlers(
     if (!asAttachments) {
       const imported: string[] = []
       for (const source of selected.filePaths) {
+        if (validateLive) await validateLive()
         assertCurrent()
         const target = await botImportDestination(workspace, source)
         assertCurrent()
@@ -513,7 +537,7 @@ export function registerBotFileHandlers(
     try {
       const storage = group && selected.filePaths.some(source => !botImageMime(source, 1))
         ? await images.createSelectionDirectory() : workspace
-      return await withAttachmentStorage(retain ? work : undefined, storage, validate, async batch => {
+      return await withAttachmentStorage(retain ? storageOwner : undefined, storage, validate, async batch => {
         const staged: StagedAttachment[] = []
         for (const [index, source] of selected.filePaths.entries()) {
           if (!work?.source && botImageMime(source, 1)) {
@@ -526,7 +550,7 @@ export function registerBotFileHandlers(
           assertCurrent()
           const item = await stageSelectedAttachment({
             batch, index, name: source, maxChars: remainingChars, visualOnly: maxChars === 0,
-            owner: event.sender.id, group: Boolean(group), retain, snapshotReference: Boolean(im || work && retain),
+            owner: event.sender.id, group: Boolean(group), retain, snapshotReference: Boolean(im || storageOwner && retain),
             assertCurrent, assertVisualInput: work?.source ? undefined : () => imageWindow(event),
             source: { path: source }
           })
@@ -538,7 +562,7 @@ export function registerBotFileHandlers(
           if (inputs.some(({ attachment }) => attachment.embeddedImageCount ||
               botImageMime(attachment.filename, attachment.size))) imageWindow(event)
           return im && imBindingId ? host.retainImSelection(id, imBindingId, im.scope, inputs)
-            : host.retainImageSelection(bot.id, group, work?.id, inputs)
+            : host.retainImageSelection(bot.id, group, work?.id, inputs, projectMainThreadId)
         })
       })
     } finally { await images.close() }
@@ -549,11 +573,13 @@ export function registerBotFileHandlers(
       throw new BotError("INVALID_INPUT", "每条消息最多添加 3 个文件。")
     return importFiles(event, hostId, botId, undefined, count, true, chars, undefined, botIdentifier(bindingId))
   })
-  ipcMain.handle("bots:files:import", (event, hostId, botId, groupId, maxFiles, workId) =>
-    importFiles(event, hostId, botId, groupId, maxFiles, false, DEFAULT_ATTACHMENT_TOTAL_CHARS, workId)
+  ipcMain.handle("bots:files:import", (event, hostId, botId, groupId, maxFiles, workId, projectThread) =>
+    importFiles(event, hostId, botId, groupId, maxFiles, false, DEFAULT_ATTACHMENT_TOTAL_CHARS, workId,
+      undefined, libraryThread(event, projectThread))
   )
-  ipcMain.handle("bots:files:attach", (event, hostId, botId, maxFiles, maxChars, groupId, workId) =>
-    importFiles(event, hostId, botId, groupId, maxFiles, true, maxChars, workId)
+  ipcMain.handle("bots:files:attach", (event, hostId, botId, maxFiles, maxChars, groupId, workId, projectThread) =>
+    importFiles(event, hostId, botId, groupId, maxFiles, true, maxChars, workId, undefined,
+      projectThread === undefined ? undefined : botIdentifier(projectThread))
   )
   ipcMain.handle("bots:files:attach-workspace", async (event, hostId: unknown, botId: unknown,
     threadId: unknown, value: unknown, maxChars: unknown, workId: unknown, inspectOnly?: boolean, existingBytes?: number) => {
@@ -567,12 +593,15 @@ export function registerBotFileHandlers(
     const host = hostFor(hostId)
     const owner = host.getBot(botIdentifier(botId))
     const selectedWork = workId === undefined ? undefined : host.getWork(owner.id, botIdentifier(workId))
-    if (typeof threadId !== "string" || threadId !== (selectedWork?.threadId ?? owner.threadId) || owner.archived ||
-        (selectedWork && !isDesktopOrSpaceWork(selectedWork)))
+    if (typeof threadId !== "string" || owner.archived ||
+        (selectedWork && (threadId !== selectedWork.threadId || !isDesktopOrSpaceWork(selectedWork))))
+      throw new BotError("CONFLICT", "文件不属于当前桌面 Bot 会话")
+    const projectMainThreadId = !selectedWork && threadId !== owner.threadId ? botIdentifier(threadId) : undefined
+    if (projectMainThreadId && !host.projectConfigForThread?.(projectMainThreadId, owner.id))
       throw new BotError("CONFLICT", "文件不属于当前桌面 Bot 会话")
     assertCanAttachWithoutText(maxChars, [id], true)
     const lease = requireThreadMutationLease(threadId)
-    const { bot, workspace, work, validate } = context(hostId, botId, undefined, workId)
+    const { bot, workspace, work, validate, storageOwner } = context(hostId, botId, undefined, workId, projectMainThreadId)
     if (inspectOnly === true) return withBotImagePreview(async () => {
       const validateInspection = () => {
         desktopWindow(event)
@@ -597,8 +626,8 @@ export function registerBotFileHandlers(
           validateInspection()
           return { filename, mimeType: mime, size, chars: 0, firstAuthorOffset: null, imageCount: 1, endpoint }
         }
-        const managed = usesManagedWorkAttachmentStorage(work)
-        const path = work ? join(workAttachmentStorage(workspace, work, false) ?? workspace, ".bot-deliveries",
+        const managed = usesManagedWorkAttachmentStorage(storageOwner)
+        const path = storageOwner ? join(workAttachmentStorage(workspace, storageOwner, false) ?? workspace, ".bot-deliveries",
           "0".repeat(64), filename) : join(workspace, id)
         const prefix = isPagedChatDocument(filename) ? "" : retainedAttachmentReference(path, managed)
         const prefixLength = prefix ? prefix.length + 2 : 0
@@ -623,7 +652,7 @@ export function registerBotFileHandlers(
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
     event.sender.once("destroyed", cancel)
     try {
-      return await withAttachmentStorage(work, workspace, validate, async batch => {
+      return await withAttachmentStorage(storageOwner, workspace, validate, async batch => {
         signal.throwIfAborted()
         if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
         const source = await resolveBotWorkspaceFile(workspace, id)
@@ -635,14 +664,14 @@ export function registerBotFileHandlers(
               signal.throwIfAborted()
               imageWindow(event)
               if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
-              return host.retainImageSelection(bot.id, undefined, work?.id, inputs)
+              return host.retainImageSelection(bot.id, undefined, work?.id, inputs, projectMainThreadId)
             })[0]
           } finally { await images.close() }
         }
         const root = batch.staging
         const snapshot = await snapshotBotDeliveryFile(root, source, signal, workspace,
           MAX_ATTACHMENT_DOCUMENT_BYTES)
-        const path = work ? join(batch.storage, relative(batch.staging, snapshot.attachmentPath)) : join(workspace, id)
+        const path = storageOwner ? join(batch.storage, relative(batch.staging, snapshot.attachmentPath)) : join(workspace, id)
         const opened = await openStableFileHandle(root, snapshot.attachmentPath)
         const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES, signal)
           .finally(() => opened.handle.close())
@@ -658,7 +687,7 @@ export function registerBotFileHandlers(
             await images.addManaged(0, attachment, Uint8Array.from(bytes).buffer)
             signal.throwIfAborted()
             if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
-            return images.commit([], inputs => host.retainImageSelection(bot.id, undefined, work?.id, inputs))[0]
+            return images.commit([], inputs => host.retainImageSelection(bot.id, undefined, work?.id, inputs, projectMainThreadId))[0]
           } finally { await images.close() }
         }
         if (attachment.embeddedImageCount) imageWindow(event)
@@ -671,7 +700,7 @@ export function registerBotFileHandlers(
           signal.throwIfAborted()
           if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
           return host.retainInputFile(bot.id,
-            work ? finalSnapshotReference(attachment, published, batch.managed) : attachment, published, work?.id)
+            storageOwner ? finalSnapshotReference(attachment, published, batch.managed) : attachment, published, work?.id, projectMainThreadId)
         })
       }, lease)
     } finally {
@@ -687,7 +716,8 @@ export function registerBotFileHandlers(
       values: unknown,
       maxChars: unknown,
       groupId: unknown,
-      workId: unknown
+      workId: unknown,
+      projectThread?: unknown
     ) => {
       if (
         !Array.isArray(values) ||
@@ -718,7 +748,8 @@ export function registerBotFileHandlers(
       })
       const budgetError = attachmentSourceBudgetError(files.map(file => ({ size: file.bytes.byteLength })))
       if (budgetError) throw new BotError("INVALID_INPUT", budgetError)
-      const { host, bot, workspace, group, work, validate } = context(hostId, botId, groupId, workId)
+      const projectMainThreadId = projectThread === undefined ? undefined : botIdentifier(projectThread)
+      const { host, bot, workspace, group, work, validate, storageOwner } = context(hostId, botId, groupId, workId, projectMainThreadId)
       if (bot.archived) throw new BotError("CONFLICT", "请先恢复 Bot")
       assertCanAttachWithoutText(maxChars, files.map(file => file.fileName), !work?.source)
       if (!work?.source && files.some(file => botImageMime(file.fileName, file.bytes.byteLength)))
@@ -733,7 +764,7 @@ export function registerBotFileHandlers(
       try {
         const storage = group && files.some(file => !botImageMime(file.fileName.replace(/[. ]+$/, ""), file.bytes.byteLength))
           ? await images.createSelectionDirectory() : workspace
-        return await withAttachmentStorage(retain ? work : undefined, storage, validate, async batch => {
+        return await withAttachmentStorage(retain ? storageOwner : undefined, storage, validate, async batch => {
           const staged: StagedAttachment[] = []
           for (const [index, { fileName, bytes }] of files.entries()) {
             const imageName = fileName.replace(/[. ]+$/, "")
@@ -745,7 +776,7 @@ export function registerBotFileHandlers(
             assertCurrent()
             const item = await stageSelectedAttachment({
               batch, index, name: fileName, maxChars: remainingChars, visualOnly: maxChars === 0,
-              owner: event.sender.id, group: Boolean(group), retain, snapshotReference: Boolean(work && retain),
+              owner: event.sender.id, group: Boolean(group), retain, snapshotReference: Boolean(storageOwner && retain),
               assertCurrent, assertVisualInput: work?.source ? undefined : () => imageWindow(event),
               source: { bytes }
             })
@@ -755,7 +786,7 @@ export function registerBotFileHandlers(
           return publishSelection(batch, staged, images, validate, inputs => {
             if (inputs.some(({ attachment }) => attachment.embeddedImageCount ||
                 botImageMime(attachment.filename, attachment.size))) imageWindow(event)
-            return host.retainImageSelection(bot.id, group, work?.id, inputs)
+            return host.retainImageSelection(bot.id, group, work?.id, inputs, projectMainThreadId)
           })
         })
       } finally { await images.close() }
@@ -763,8 +794,11 @@ export function registerBotFileHandlers(
   )
   registerBotFileJobAdapter((scope, event) => {
     desktopWindow(event)
-    const { host, bot, workspace, group, work, validate } = context("local", scope.botId, scope.groupId, scope.workId)
-    const threadId = group ? `group-${group}-${bot.id}` : work?.threadId ?? bot.threadId
+    const projectMainThreadId = !scope.groupId && !scope.workId && scope.threadId &&
+      scope.threadId !== hostFor("local").getBot(scope.botId).threadId ? botIdentifier(scope.threadId) : undefined
+    const { host, bot, workspace, group, work, validate, storageOwner } =
+      context("local", scope.botId, scope.groupId, scope.workId, projectMainThreadId)
+    const threadId = group ? `group-${group}-${bot.id}` : storageOwner?.threadId ?? bot.threadId
     if ((scope.threadId !== undefined && scope.threadId !== threadId) ||
         (work && !isDesktopOrSpaceWork(work)))
       throw new BotError("CONFLICT", "附件不属于当前桌面 Bot 会话")
@@ -774,6 +808,7 @@ export function registerBotFileHandlers(
       const current = validate()
       if (current.archived || current.deleting || !isThreadMutationLeaseCurrent(lease))
         throw new BotError("CONFLICT", "附件所属会话或工作区已变更，请重新选择")
+      if (projectMainThreadId) return // validate() already verified this exact project thread and workspace.
       const currentWork = work && host.getWork(bot.id, work.id)
       if (currentWork && (!isDesktopOrSpaceWork(currentWork) || currentWork.audienceKey !== work?.audienceKey ||
           currentWork.threadId !== threadId || currentWork.workspace?.path !== work?.workspace?.path))
@@ -787,7 +822,7 @@ export function registerBotFileHandlers(
     const lookupDraftInput = (id: string) => {
       assertOwner()
       imageWindow(event)
-      return host.desktopAttachmentPreviewInput(bot.id, botIdentifier(id), group, work?.id)
+      return host.desktopAttachmentPreviewInput(bot.id, botIdentifier(id), group, work?.id, undefined, projectMainThreadId)
     }
     return {
       receiptOwner: { threadId, workspacePath: workspace, incarnation: lease.incarnation },
@@ -833,14 +868,14 @@ export function registerBotFileHandlers(
           : undefined
         check()
         const privateInput = directImage || !!group || isPagedChatDocument(filename) || !!document?.fileInfoOnly
-        const locked = <T>(op: () => Promise<T>): Promise<T> => work
+        const locked = <T>(op: () => Promise<T>): Promise<T> => storageOwner
           ? withThreadMutationLeaseLock(lease, async () => { check(); return op() }) : op()
-        const managed = usesManagedWorkAttachmentStorage(work)
+        const managed = usesManagedWorkAttachmentStorage(storageOwner)
         const storage = privateInput ? await managedRoot(true)
-          : await locked(async () => workAttachmentStorage(workspace, work) ?? workspace)
+          : await locked(async () => workAttachmentStorage(workspace, storageOwner) ?? workspace)
         const prepared = await prepareBotFileJob(jobToken, storage, name, bytes,
           { privateInput, editable: !privateInput && !managed && item.source.kind !== "workspace" }, signal)
-        const reference = privateInput ? "" : work ? prepared.snapshot : item.source.kind === "workspace"
+        const reference = privateInput ? "" : storageOwner ? prepared.snapshot : item.source.kind === "workspace"
           ? join(workspace, item.source.filePath) : prepared.editableId
         let attachment: FileAttachment
         if (document?.fileInfoOnly) {
@@ -872,7 +907,7 @@ export function registerBotFileHandlers(
         return locked(async () => {
           await prepared.publish(check)
           return host.retainImageSelection(bot.id, group, work?.id, [{ attachment, path: prepared.snapshot,
-            inputId: prepared.inputId }])[0]
+            inputId: prepared.inputId }], projectMainThreadId)[0]
         })
       },
       recoverUnaccepted: job => recoverUnacceptedBotFileJob(job, host),
@@ -884,13 +919,15 @@ export function registerBotFileHandlers(
     workspace: string,
     id: unknown,
     validate: () => unknown,
-    suggestedName?: unknown
+    suggestedName?: unknown,
+    validateLive?: () => Promise<void>
   ) => {
     if (suggestedName !== undefined &&
         (typeof suggestedName !== "string" || !suggestedName ||
           suggestedName.length > MAX_ATTACHMENT_FILE_NAME_LENGTH ||
           suggestedName === "." || suggestedName === ".." || /[\0/\\]/.test(suggestedName)))
       throw new BotError("INVALID_INPUT", "保存文件名无效")
+    if (validateLive) await validateLive()
     const source = await resolveBotWorkspaceFile(workspace, fileId(id), { allowAbsolute: true })
     const window = BrowserWindow.fromWebContents(event.sender)
     if (!window) throw new Error("操作窗口已关闭")
@@ -899,6 +936,7 @@ export function registerBotFileHandlers(
       defaultPath: typeof suggestedName === "string" ? suggestedName : basename(source)
     })
     if (destination.canceled || !destination.filePath) return false
+    if (validateLive) await validateLive()
     validate()
     await exportBotFile(workspace, source, destination.filePath)
     return true
@@ -929,7 +967,8 @@ export function registerBotFileHandlers(
         return host.groupMessageImageInputs(botIdentifier(scope.groupId), botIdentifier(scope.messageId), "document")
       if (scope?.kind !== "message") throw new BotError("INVALID_INPUT", "无效的消息文档预览来源")
       const work = scope.workId === undefined ? undefined : botIdentifier(scope.workId)
-      return host.desktopMessagePreviewInputs(botIdentifier(scope.botId), botIdentifier(scope.messageId), work, "document")
+      return host.desktopMessagePreviewInputs(botIdentifier(scope.botId), botIdentifier(scope.messageId), work, "document",
+        scope.projectMainThreadId === undefined ? undefined : botIdentifier(scope.projectMainThreadId))
     }, query)
   })
   ipcMain.handle("bots:files:preview-figures", (event, hostId, scope: BotPreviewScope, query: PreviewQuery) => {
@@ -940,12 +979,13 @@ export function registerBotFileHandlers(
       if (scope?.kind === "group-message")
         return host.groupMessageImageInputs(botIdentifier(scope.groupId), botIdentifier(scope.messageId))
       const work = scope?.workId === undefined ? undefined : botIdentifier(scope.workId)
+      const project = scope?.projectMainThreadId === undefined ? undefined : botIdentifier(scope.projectMainThreadId)
       if (scope?.kind === "message")
-        return host.desktopMessagePreviewInputs(botIdentifier(scope.botId), botIdentifier(scope.messageId), work)
+        return host.desktopMessagePreviewInputs(botIdentifier(scope.botId), botIdentifier(scope.messageId), work, undefined, project)
       if (scope?.kind !== "draft") throw new BotError("INVALID_INPUT", "无效的附件预览来源")
       const group = scope.groupId === undefined ? undefined : botIdentifier(scope.groupId)
       if (group && work) throw new BotError("INVALID_INPUT", "工作与群会话不能混用")
-      return [host.desktopAttachmentPreviewInput(botIdentifier(scope.botId), botIdentifier(scope.inputId), group, work)]
+      return [host.desktopAttachmentPreviewInput(botIdentifier(scope.botId), botIdentifier(scope.inputId), group, work, undefined, project)]
     }, query, (file, sizes) => hostFor(hostId).rememberPreviewSizes(file, sizes), scope?.kind === "draft")
   })
   ipcMain.handle("bots:files:read-group-message-images", async (
@@ -1149,10 +1189,11 @@ export function registerBotFileHandlers(
       id: unknown,
       groupId: unknown,
       workId: unknown,
-      suggestedName?: unknown
+      suggestedName?: unknown,
+      projectThread?: unknown
     ) => {
-      const { workspace, validate } = context(hostId, botId, groupId, workId)
-      return exportFile(event, workspace, id, validate, suggestedName)
+      const { workspace, validate, validateLive } = context(hostId, botId, groupId, workId, libraryThread(event, projectThread), "library")
+      return exportFile(event, workspace, id, validate, suggestedName, validateLive)
     }
   )
   ipcMain.handle(

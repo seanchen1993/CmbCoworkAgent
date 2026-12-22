@@ -21,6 +21,7 @@ import {
   BOT_CONVERSATION_DRAFT_PREFIX,
   ORDINARY_IMAGE_DRAFT_PREFIX,
   botConversationDraftKey,
+  projectBotDraftId,
   botThreadDraftKey,
   botDraftContentSchema,
   draftImageRef,
@@ -470,15 +471,18 @@ function restoreDraft(context: DraftContext, threadId: string, load: () => Retur
 }
 
 export function referenceBotConversationDraft(
-  context: DraftContext, hostId: string, ref: BotWorkReference
+  context: DraftContext, hostId: string, ref: BotWorkReference, projectMainThreadId?: string
 ): string | null {
   const { botId, parentThreadId } = ref
+  if (projectMainThreadId && (ref.group || parentThreadId !== projectMainThreadId))
+    return "任务所属项目已变化，请重新选择。"
+  const draftId = projectMainThreadId ? projectBotDraftId(projectMainThreadId) : undefined
   if (isThreadRetired(parentThreadId)) return "原对话已不可用。"
-  const error = restoreBotConversationDraft(context, hostId, botId, parentThreadId)
+  const error = restoreBotConversationDraft(context, hostId, botId, parentThreadId, draftId)
   if (error) return error
   const { draft, hasContent } = composerDraft(context, parentThreadId)
   const switched = switchReferencedDraft<z.infer<typeof schema>>(
-    botConversationDraftKey(hostId, botId), schema, draft, { version: 2, text: "", attachments: [] }, hasContent, ref
+    botConversationDraftKey(hostId, botId, draftId), schema, draft, { version: 2, text: "", attachments: [] }, hasContent, ref
   )
   if (!switched.draft) return switched.error
   const next = switched.draft

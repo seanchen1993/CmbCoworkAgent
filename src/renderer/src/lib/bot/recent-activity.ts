@@ -22,7 +22,7 @@ function topic(task: BotTask) {
 }
 
 function belongs(task: BotTask, botId: string, threadId: string, audience: string) {
-  return task.botId === botId && task.threadId === threadId && !task.spaceId && botTaskAudience(task) === audience
+  return task.botId === botId && task.threadId === threadId && botTaskAudience(task) === audience
 }
 
 // A question happened when it was sent. Its completion time belongs to the parent
@@ -34,7 +34,7 @@ function turnTime(task: BotTask) {
 export function recentConversationTurns(tasks: readonly BotTask[], botId: string, threadId: string, audience: string) {
   const latest = new Map<string, ActivityTurn>()
   for (const task of tasks) {
-    if (task.botId !== botId || task.spaceId || task.injectedInto || botTaskAudience(task) !== audience) continue
+    if (task.botId !== botId || task.injectedInto || botTaskAudience(task) !== audience) continue
     // Resolve the referenced work even off-page. Only actual dispatches, results
     // and errors may promote it, not questions, timers or internal repairs.
     const workId = task.threadId === threadId ? topic(task)?.workId :
@@ -120,9 +120,9 @@ export function botRecentActivity(
   const candidates: { work: BotWorkSummary; time: number; priority: boolean; turn?: BotTask }[] = []
   for (const work of works) {
     const scope = work.threadContext?.groupScopeId
-    const owner = scope ? "im:" + scope : work.source?.audienceKey ?? "desktop"
+    const owner = work.spaceId ? `space:${work.spaceId}` : scope ? "im:" + scope : work.source?.audienceKey ?? "desktop"
     if (work.botId !== botId || work.parentThreadId !== threadId || owner !== audience ||
-        ("audienceKey" in work && work.audienceKey !== audience) || work.spaceId ||
+        ("audienceKey" in work && work.audienceKey !== audience) ||
         seen.has(work.id) || work.deletionCommitted || work.conversation?.state === "detached") continue
     seen.add(work.id)
     const candidate = latest.get(work.id)
@@ -150,7 +150,7 @@ export type WorkEvent = {
 
 /** Use only host-linked turns in this audience. Never show workers' hidden instructions or review prompts. */
 export function recentWorkEvents(work: BotWorkItem, tasks: readonly BotTask[], goal: string): WorkEvent[] {
-  if (work.deletionCommitted || work.deletionPending || work.spaceId ||
+  if (work.deletionCommitted || work.deletionPending || (work.spaceId && work.audienceKey !== `space:${work.spaceId}`) ||
       (work.conversation && work.conversation.state !== "bound")) return []
   const events: WorkEvent[] = []
   const parent = new Map<string, BotTask>()

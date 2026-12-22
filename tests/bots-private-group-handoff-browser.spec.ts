@@ -19,7 +19,7 @@ import React,{useState,useRef,useContext} from 'react';
 import {createRoot} from 'react-dom/client';
 import {BotPrivateMentionInput} from './src/renderer/src/components/bots/BotGroupMentionInput';
 import {BotConversationTools} from './src/renderer/src/components/bots/BotConversationTools';
-import {ChatToolPresentationContext} from './src/renderer/src/components/chat/chat-presentation-context';
+import {ChatToolPresentationContext,ChatMessagePresentationContext,ChatReplySourceContext} from './src/renderer/src/components/chat/chat-presentation-context';
 window.electron={process:{platform:'darwin'}};
 const groups=[
  {id:'app-room',source:'app',name:'产品协作群',description:'产品助手、研发助手',available:true},
@@ -30,6 +30,23 @@ const bot={id:'private',threadId:'private-thread',name:'私人助手',hostId:'lo
 const client={hostId:'local',messageOrigins:async()=>[]};
 const root=createRoot(document.getElementById('root'));
 const state=window.fixture={draft:{text:'',mentions:[]},opened:[],generation:0,receipt:false};
+const work={botId:bot.id,id:'review',parentThreadId:'project-main',threadId:'review-thread',
+ spaceId:'project-space',title:'项目核对'.repeat(30)};
+const projectClient={...client,
+ messageOrigins:async(...args)=>{
+  state.origins=args;
+  return [{id:'result',requestId:'result',state:'completed',
+    origin:{kind:'work_result',workId:work.id,workTitle:'旧名称',executionState:'completed'}}];
+ },
+ messageReply:async(...args)=>{state.resolved=args},
+ works:{summaries:async()=>[work]}
+};
+function ProjectReceipt(){
+ const render=useContext(ChatMessagePresentationContext), reply=useContext(ChatReplySourceContext);
+ return <div>{render?.({role:'user',id:'result'})}
+  <button onClick={()=>reply.resolve('message')}>引用原消息</button>
+ </div>
+}
 function Receipt(){
  const render=useContext(ChatToolPresentationContext);
  const tool={id:'send-call',name:'bot_send_message',args:{groupId:'im-room',groupSource:'zhaohu',content:'请沿用群内讨论整理清单'}};
@@ -40,6 +57,9 @@ function Fixture(){
  return <main className="bots-workspace" style={{display:'block',height:'100vh'}}>
   <div style={{maxWidth:740,margin:'auto',padding:'42px 32px'}}>
    <header style={{display:'flex',alignItems:'center',justifyContent:'center',gap:10}}><span style={{width:32,height:32,borderRadius:20,background:'#188e87'}}/><span>私人助手</span></header>
+   {state.project && <BotConversationTools client={projectClient} botId={bot.id} bots={[bot]} tasks={[]}
+    projectMainThreadId="project-main" conversationThreadId="project-main"
+    onOpenWork={id=>state.openedWork=id}><ProjectReceipt/></BotConversationTools>}
    <div style={{marginTop:60,color:'var(--bot-muted)',fontSize:13}}>本地交互验收 · 示例群聊</div>
    <div style={{marginTop:20,padding:'16px 20px',background:'var(--bot-hover)',borderRadius:20,maxWidth:500}}>可以交给 App 群里的多个 Bot 协作，也可以交给招乎群的服务 Bot，沿用群内讨论继续处理。</div>
    {state.receipt && <div style={{marginTop:24}}><BotConversationTools client={client} botId={bot.id} bots={[bot]} tasks={[]} groups={groups} executionDetails={false} onOpenGroup={(...args)=>state.opened.push(args)}><Receipt/></BotConversationTools></div>}
@@ -85,7 +105,14 @@ state.render();`
             loader: "tsx",
             contents:
               args.path === "threads"
-                ? "const state={messages:[]};const context={getThreadState:()=>state};export const useThreadContext=()=>context;export const useThreadStateSelector=(_id,select)=>select(state);"
+                ? `const state={messages:[]},project={messages:[{id:'result',role:'user',content:'report'}],
+                    draftInput:'',draftAttachments:[],draftMentionedWorkspaceFiles:[]};
+                   const read=id=>id==='project-main'?project:state;
+                   const context={initializeThread(){},getThreadState:read,getThreadActions:id=>({
+                     setDraftBotWorkReference(ref){read(id).draftBotWorkReference=ref;window.fixture.reference={id,ref}}
+                   })};
+                   export const useCurrentThread=()=>null,useThreadStream=()=>null;
+                   export const useThreadContext=()=>context;export const useThreadStateSelector=(id,select)=>select(read(id));`
                 : args.path === "navigation"
                   ? "export const useChatSourceNavigation=()=>({open:()=>{}});"
                   : "export const BotHistorySources=()=>null,BotExchangePanel=()=>null,BotBrowserHelpCard=()=>null,BotDeliveredFile=()=>null,BotDeliveredFiles=()=>null,BotQuestionHistory=()=>null,BotActivity=()=>null;"
@@ -136,7 +163,7 @@ state.render();`
     })
     page.setDefaultTimeout(5000)
     const errors: string[] = []
-    page.on("pageerror", (error) => errors.push(error.message))
+    page.on("pageerror", error => { errors.push(error.message); console.error(error) })
     await page.goto(`http://127.0.0.1:${address.port}`)
     const editor = page.getByRole("textbox", { name: "私聊消息" })
     await editor.fill("@")
@@ -189,9 +216,37 @@ state.render();`
       () => (window as any).fixture.draft.mentions[0]?.groupSource === "app"
     )
     assert.equal(await editor.locator(".bot-mention-source").innerText(), "App")
+    await page.evaluate(() => {
+      const s = Reflect.get(window, "fixture")
+      s.project = true
+      s.receipt = false
+      s.generation++
+      s.render()
+    })
+    const workLink = page.getByRole("button", { name: /^任务有新结果：项目核对/ })
+    const cite = page.getByRole("button", { name: /^引用任务：项目核对/ })
+    await workLink.waitFor()
+    await workLink.click()
+    assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").openedWork), "review")
+    await page.getByRole("button", { name: "引用原消息" }).click()
+    assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").resolved[3]), "project-main")
+    assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").origins[5]), "project-main")
+    for (const width of [1100, 380]) {
+      await page.setViewportSize({ width, height: 760 })
+      await workLink.focus()
+      await page.keyboard.press("Tab")
+      assert.ok(await cite.evaluate(button => document.activeElement === button &&
+        button.getBoundingClientRect().right <= window.innerWidth))
+      await page.keyboard.press("Enter")
+      const topic = await page.evaluate(() => Reflect.get(window, "fixture").reference)
+      assert.equal(topic.id, "project-main")
+      assert.equal(topic.ref.workId, "review")
+      assert.equal(topic.ref.parentThreadId, "project-main")
+      await page.screenshot({ path: `/tmp/bot-group-handoff-ui/project-reference-${width}.png` })
+    }
     assert.deepEqual(errors, [])
     console.log(
-      "PASS: same-name channel picker, offline guard, typed brief, restored source chip, receipt navigation, App keyboard selection"
+      "PASS: same-name channel picker, offline guard, typed brief, restored source chip, receipt navigation, App keyboard selection, scoped project reply and task references"
     )
   } finally {
     await browser.close()

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
@@ -963,6 +965,115 @@ describe("M1a 任务看板生命周期", () => {
     await f.host.startWork(op(auto, "auto"))
     await f.settle(await f.ready(auto), complete)
     expect(f.store.getBoardWork(auto.id)).toMatchObject({ boardStatus: "in_progress", state: "active" })
+  })
+
+  it("keeps explicit skills, mentions, retries and their receipts in the originating project", async () => {
+    const { host, bot, store, db } = fixture({ acquire: false })
+    const peer = store.create({ name: "Peer", instructions: "", color: "#112233", modelRef: null })
+    await host.setProjectConfig("alpha", bot.id)
+    await host.setProjectConfig("beta", bot.id)
+    const a = await host.ensureProjectMainThread("alpha")
+    const b = await host.ensureProjectMainThread("beta")
+    const input = { botId: bot.id, requestId: "project-mention", message: "@Peer 核对",
+      mentions: [{ start: 0, end: 5, botId: peer.id, label: "Peer" }],
+      explicitSkill: { name: "review", path: "/skills/review/SKILL.md" } }
+    const task = await host.sendProjectMessage("alpha", input, a.mainThreadId!)
+    expect(task).toMatchObject({ threadId: a.mainThreadId, spaceId: a.spaceId,
+      origin: { kind: "user", mentions: input.mentions, explicitSkill: input.explicitSkill } })
+    expect((await host.sendProjectMessage("alpha", input, a.mainThreadId!)).id).toBe(task.id)
+    const check = { requestId: input.requestId, messageHash: createHash("sha256").update(
+      canonicalBotMessageInput(input.message, input.mentions, undefined, input.explicitSkill)).digest("hex") }
+    expect(host.requestReceipts(bot.id, [check], undefined, a.mainThreadId!)[0].state).toBe("accepted")
+    expect(host.requestReceipts(bot.id, [check], undefined, b.mainThreadId!)[0].state).toBe("conflict")
+    expect(host.requestReceipts(bot.id, [check])[0].state).toBe("conflict")
+    await expect(host.sendProjectMessage("beta", { ...input, requestId: "stale" }, a.mainThreadId!)).rejects.toThrow("归属")
+    await expect(host.sendProjectMessage("alpha", { ...input, workId: "mixed" })).rejects.toThrow("任务对话")
+
+    // Plain text is pruned without needing a copy in bot_exchange_archive.
+    const text = await host.sendProjectMessage("alpha", { botId: bot.id, requestId: "simple-text", message: "核对" })
+    const textCheck = { requestId: text.requestId, messageHash: createHash("sha256").update(text.message).digest("hex") }
+    for (const row of [task, text]) {
+      store.transition(row.id, "running")
+      store.settle(row.id, "completed", null)
+    }
+    db.run("UPDATE bot_tasks SET updated_at=? WHERE id IN (?,?)", [now - 31 * 86400000, task.id, text.id])
+    for (let index = 0; index < 100; index++) {
+      const tail = store.enqueue({ botId: bot.id, requestId: `recent-${index}`, message: "recent" })
+      store.transition(tail.id, "cancelled")
+    }
+    expect(store.pruneTaskHistory()).toBe(2)
+    const checks = [check, textCheck]
+    expect(host.requestReceipts(bot.id, checks, undefined, a.mainThreadId!).map(r => r.state)).toEqual(["accepted", "accepted"])
+    expect(host.requestReceipts(bot.id, checks).map(r => r.state)).toEqual(["conflict", "conflict"])
+  })
+
+  it("scopes project sidebar assignments, previews, search and activity cursors to the active project", async () => {
+    const { host, bot, store } = fixture({ acquire: false })
+    await host.setProjectConfig("alpha", bot.id)
+    await host.setProjectConfig("beta", bot.id)
+    const a = (await host.ensureProjectMainThread("alpha")).mainThreadId!
+    const b = (await host.ensureProjectMainThread("beta")).mainThreadId!
+    const input = { botId: bot.id, operationId: "sidebar", projectMainThreadId: a, title: "目录核对", goal: "检查" }
+    const { work, task } = await host.createWork(input)
+    expect(work).toMatchObject({ parentThreadId: a, projectId: "alpha", workspace: { kind: "project", projectId: "alpha" } })
+    expect(task).toMatchObject({ workId: work.id, botId: bot.id, spaceId: work.spaceId })
+    expect(store.getBoardWork(work.id)).toMatchObject({ syncToGroup: false, completionPolicy: "review_required" })
+    expect((await host.createWork(input)).work.id).toBe(work.id)
+    await expect(host.createWork({ ...input, projectMainThreadId: b })).rejects.toThrow()
+    await expect(host.createWork({ ...input, operationId: "mismatch", workspace: { kind: "project", projectId: "beta" } })).rejects.toThrow()
+    await expect(host.createWork({ ...input, operationId: "foreign", projectMainThreadId: bot.threadId })).rejects.toThrow("归属")
+    const other = await host.createWork({ ...input, projectMainThreadId: b, operationId: "another" })
+    expect(host.getWork(bot.id, work.id, a).id).toBe(work.id)
+    expect(() => host.getWork(bot.id, work.id, b)).toThrow("当前项目")
+    const wakeups = [work, other.work].map(item => host.saveBoardWorkWakeup({
+      workId: item.id, frequency: "interval", intervalMinutes: 5, mode: "check_in", enabled: true
+    }))
+    const snapshot = host.snapshot().schedules
+    for (const [i, item] of [work, other.work].entries()) {
+      expect(snapshot.filter(s => s.audienceKey === item.audienceKey))
+        .toMatchObject([{ id: wakeups[i].id, workId: item.id, workTitle: item.title }])
+    }
+    expect(host.workSummaries(bot.id, [work.id], true, a)[0].threadInitialized).toBe(work.threadInitialized)
+    const ids = [work.id, other.work.id]
+    expect(host.workSummaries(bot.id, ids, true, a).map(w => w.id)).toEqual([work.id])
+    expect(() => host.workSummaries(bot.id, ids, undefined, b)).toThrow()
+    expect(host.listWorks(bot.id, undefined, "目录", a).items.map(w => w.id)).toEqual([work.id])
+    expect(host.listWorks(bot.id).items).toEqual([])
+    for (let i = 0; i < 15; i++) await host.createWork({ ...input, operationId: `page-${i}` })
+    const first = host.workActivityPage(bot.id, undefined, undefined, a)
+    expect(first.items).toHaveLength(15)
+    expect(first.nextCursor).toBeTruthy()
+    const second = host.workActivityPage(bot.id, undefined, first.nextCursor!, a)
+    expect(second.items.map(w => w.id)).toEqual([work.id])
+    expect(() => host.workActivityPage(bot.id, undefined, first.nextCursor!, b)).toThrow("游标")
+    expect(() => host.workActivityPage(bot.id, "group", undefined, a)).toThrow("冲突")
+    expect(host.workActivityPage(bot.id, undefined, undefined, b).items.map(w => w.id)).toEqual([other.work.id])
+    expect(host.workActivityPage(bot.id).items).toEqual([])
+  })
+
+  it("limits the skill destination list, new task and existing task to the current project", async () => {
+    const { host, bot } = fixture({ acquire: false })
+    await host.setProjectConfig("alpha", bot.id)
+    await host.setProjectConfig("beta", bot.id)
+    const a = await host.ensureProjectMainThread("alpha")
+    const b = await host.ensureProjectMainThread("beta")
+    const input = { botId: bot.id, operationId: "project-create", title: "设计核对", goal: "核对",
+      projectMainThreadId: a.mainThreadId!, workspace: { kind: "project" as const, projectId: "alpha" },
+      explicitSkill: { name: "review", path: "/skills/review/SKILL.md" } }
+    const { work, task } = await host.createWork(input)
+    expect(work).toMatchObject({ parentThreadId: a.mainThreadId, spaceId: a.spaceId, projectId: "alpha" })
+    expect(task.origin).toMatchObject({ kind: "user", explicitSkill: input.explicitSkill })
+    expect((await host.createWork(input)).work.id).toBe(work.id)
+    expect(host.listWorks(bot.id, undefined, "设计", a.mainThreadId!).items.map(w => w.id)).toEqual([work.id])
+    expect(host.listWorks(bot.id, undefined, "", b.mainThreadId!).items).toEqual([])
+    expect(host.listWorks(bot.id).items).toEqual([])
+    await expect(host.createWork({ ...input, operationId: "mismatch", projectMainThreadId: b.mainThreadId! })).rejects.toThrow()
+    await expect(host.createWork({ ...input, operationId: "no-project", workspace: undefined })).rejects.toThrow()
+    const next = { botId: bot.id, requestId: "retarget", workId: work.id, message: "继续",
+      explicitSkill: input.explicitSkill, skillDraftFromMain: true as const, skillDraftSourceThreadId: a.mainThreadId! }
+    expect(await host.sendDesktopMessage(next)).toMatchObject({ workId: work.id, spaceId: a.spaceId })
+    for (const skillDraftSourceThreadId of [b.mainThreadId!, bot.threadId])
+      expect(() => host.sendDesktopMessage({ ...next, skillDraftSourceThreadId })).toThrow("来源")
   })
 
   it("S01 项目主会话交办继承项目身份，请求回执与任务查询隔离", async () => {

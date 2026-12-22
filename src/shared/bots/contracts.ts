@@ -226,6 +226,7 @@ export interface BotAttachmentSubmission {
 }
 
 export interface BotAttachmentPreflight {
+  projectMainThreadId?: string
   displayOnly?: boolean
   excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
   botId?: string
@@ -340,6 +341,8 @@ export type BotTaskOrigin = {
       sourceTaskId?: string
       /** Host-captured return route; a peer cannot choose another private conversation. */
       returnWorkId?: string
+      /** Originating desktop project conversation, retained after the parent task is pruned. */
+      returnProjectThreadId?: string
       /** Trusted work lineage shared by all async collaborators, separate from the return hop. */
       rootWorkId?: string
       /** Host-owned source turn for this private handoff; never a peer-selected return route. */
@@ -504,11 +507,13 @@ export interface BotScheduleInput {
   enabled: boolean
 }
 export interface BotDesktopWorkScheduleBinding {
+  projectMainThreadId?: string
   imConversationId?: string
   workId?: string
   operationId: string
 }
 export interface BotScheduleEditInput {
+  projectMainThreadId?: string
   id: string
   version: number
   /** Explicitly change the saved deadline of a fixed reminder or observation. */
@@ -749,7 +754,7 @@ export interface BotClient {
   readonly board?: import("./work").BotBoardClient
   readonly conversations?: import("./conversation").BotConversationClient
   /** Optional group scope resolves to its shared workspace after validating current membership. */
-  listFiles(botId: string, cursor?: string, groupId?: string, workId?: string): Promise<BotFilePage>
+  listFiles(botId: string, cursor?: string, groupId?: string, workId?: string, projectMainThreadId?: string): Promise<BotFilePage>
   /** User access to a retained group's library does not require an active member. */
   listGroupFiles(groupId: string, cursor?: string): Promise<BotFilePage>
   cancelFileList(cursor: string): Promise<void>
@@ -757,14 +762,16 @@ export interface BotClient {
     botId: string,
     groupId?: string,
     maxFiles?: number,
-    workId?: string
+    workId?: string,
+    projectMainThreadId?: string
   ): Promise<string[]>
   attachFiles(
     botId: string,
     maxFiles: number,
     maxChars: number,
     groupId?: string,
-    workId?: string
+    workId?: string,
+    projectMainThreadId?: string
   ): Promise<import("../file-attachment").FileAttachment[]>
   /** Dropped file bytes are retained on the owning host; no renderer filesystem path is accepted. */
   attachFileBytes(
@@ -772,7 +779,8 @@ export interface BotClient {
     files: Array<{ fileName: string; bytes: ArrayBuffer }>,
     maxChars: number,
     groupId?: string,
-    workId?: string
+    workId?: string,
+    projectMainThreadId?: string
   ): Promise<import("../file-attachment").FileAttachment[]>
   previewDocument?(scope: import("../attachment-preview").BotPreviewScope,
     query: import("../attachment-preview").SentDocumentQuery): Promise<import("../attachment-preview").SentDocument | null>
@@ -789,7 +797,7 @@ export interface BotClient {
     botId: string, threadId: string, fileId: string, maxChars: number, workId?: string
   ): Promise<import("../file-attachment").FileAttachment>
   /** Accepts a relative file ID or a preview's host path, always confined to this workspace. */
-  exportFile(botId: string, fileId: string, groupId?: string, workId?: string, suggestedName?: string): Promise<boolean>
+  exportFile(botId: string, fileId: string, groupId?: string, workId?: string, suggestedName?: string, projectMainThreadId?: string): Promise<boolean>
   authorizeDeliveredFile?(source: BotDeliveredFileSource): Promise<{
     filePath: string
     grant: string
@@ -808,7 +816,7 @@ export interface BotClient {
     groupId?: string,
     workId?: string
   ): Promise<string>
-  /** Browser methods accept a Bot ID or a host-validated botGroupBrowserScope. */
+  /** Browser methods accept a Bot ID or a host-validated group, project, IM or work scope. */
   browserPreview(botId: string, pageId?: string, mode?: BotBrowserPreviewMode): Promise<BotBrowserState>
   takeOverBrowser(botId: string, pageId?: string): Promise<void>
   giveBackBrowser(botId: string, expectedGeneration?: number, outcome?: "skipped"): Promise<void>
@@ -822,15 +830,16 @@ export interface BotClient {
   snapshot(): Promise<BotSnapshot>
   /** Whether any conversation or work has unread activity on this host. */
   hasUnread?(): Promise<boolean>
-  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string): Promise<BotExchange>
+  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string, projectMainThreadId?: string): Promise<BotExchange>
   messageOrigins(
     botId: string,
     messageIds: string[],
     groupId?: string,
     workId?: string,
-    imConversationId?: string
+    imConversationId?: string,
+    projectMainThreadId?: string
   ): Promise<BotMessageOrigin[]>
-  messageReply(botId: string, messageId: string, workId?: string): Promise<BotMessageReply>
+  messageReply(botId: string, messageId: string, workId?: string, projectMainThreadId?: string): Promise<BotMessageReply>
   messageReactions(target: BotReactionTarget, messageIds: string[]): Promise<BotMessageReactions>
   setMessageReaction(
     target: BotReactionTarget,
@@ -841,7 +850,8 @@ export interface BotClient {
   requestReceipts(
     botId: string,
     checks: BotRequestCheck[],
-    workId?: string
+    workId?: string,
+    projectMainThreadId?: string
   ): Promise<BotRequestReceipt[]>
   exchangeHistory(
     botId: string,
@@ -849,14 +859,15 @@ export interface BotClient {
     groupId?: string,
     before?: string,
     workId?: string,
-    imConversationId?: string
+    imConversationId?: string,
+    projectMainThreadId?: string
   ): Promise<BotExchangePage>
   markUnread(kind: "bot" | "group", id: string): Promise<void>
   markRead(kind: BotReadKind, id: string, throughVersion: number): Promise<void>
   open(botId: string, workId?: string): Promise<{ threadId: string; threadSummary?: Thread }>
-  listMemory(botId: string, groupId?: string): Promise<BotMemory[]>
-  writeMemory(botId: string, input: WriteBotMemoryInput): Promise<BotMemory>
-  removeMemory(botId: string, id: string, expectedVersion: string): Promise<void>
+  listMemory(botId: string, groupId?: string, projectMainThreadId?: string): Promise<BotMemory[]>
+  writeMemory(botId: string, input: WriteBotMemoryInput, projectMainThreadId?: string): Promise<BotMemory>
+  removeMemory(botId: string, id: string, expectedVersion: string, projectMainThreadId?: string): Promise<void>
   shareMemory(
     botId: string,
     id: string,
@@ -869,7 +880,7 @@ export interface BotClient {
     existing?: BotScheduleEditInput,
     desktopWork?: BotDesktopWorkScheduleBinding
   ): Promise<BotSchedule>
-  removeSchedule(id: string, version: number): Promise<void>
+  removeSchedule(id: string, version: number, projectMainThreadId?: string): Promise<void>
   saveGroup(input: BotGroupInput, existing?: { id: string; version: number }): Promise<BotGroup>
   removeGroup(groupId: string, expectedVersion: number): Promise<void>
   groupMessages(groupId: string, cursor?: BotGroupHistoryCursor): Promise<BotGroupMessage[]>
@@ -880,13 +891,13 @@ export interface BotClient {
   create(input: CreateBotInput): Promise<BotDefinition>
   update(input: UpdateBotInput): Promise<BotDefinition>
   remove(botId: string, expectedVersion: number): Promise<void>
-  send(input: SendBotMessageInput, projectId?: string): Promise<BotTask>
+  send(input: SendBotMessageInput, projectId?: string, projectMainThreadId?: string): Promise<BotTask>
   /** Stops private conversation work from the inbox authority, including unseen accepted requests. */
   stopConversation(botId: string, groupId?: string, workId?: string, scope?: "background"): Promise<void>
   /** Stops this group's work and its peer owners, preserving members' other conversations. */
   stopGroup(groupId: string): Promise<void>
   /** Withdraw only the matching local visual input while the Host still owns it as queued. */
-  cancelQueuedImageInput?(botId: string, check: BotRequestCheck, workId?: string): Promise<boolean>
+  cancelQueuedImageInput?(botId: string, check: BotRequestCheck, workId?: string, projectMainThreadId?: string): Promise<boolean>
   cancel(taskId: string): Promise<void>
   subscribe(listener: (event: BotChangeEvent) => void): () => void
 }

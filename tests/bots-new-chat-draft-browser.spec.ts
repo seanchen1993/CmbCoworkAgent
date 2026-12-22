@@ -196,7 +196,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
           b.onResolve(
             {
               filter:
-                /(?:^@\/lib\/(?:store|thread-context)$|^\.\/use-bots$|^\.\/use-bot-read-state$|^\.\/use-bot-works$|^\.\/client$|^\.\/Bot[A-Z]|^@\/components\/chat\/CustomModelDialog$)/
+                /(?:^@\/lib\/(?:store|thread-context)$|^\.\/use-bots$|^\.\/use-bot-read-state$|^\.\/use-bot-works$|^\.\/client$|^\.\/BoardBotConversation$|^\.\/Bot[A-Z]|^@\/components\/chat\/CustomModelDialog$)/
             },
             (a) => {
               if (["./BotNewChat", "./BotChatRecipientPicker", "./BotEditor", "./BotSkillSelect", "./BotGroupMentionInput", "./BotMentionLabel"].includes(a.path))
@@ -223,7 +223,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
               contents =
                 "export const BotConversation=({onConfigureModel})=><button onClick={onConfigureModel}>Configure synthetic profile</button>;"
             else if (a.path === "./BotWorkPreview")
-              contents = 'export const BotWorkPreview=()=>null;export const isWorkDeletionPending=()=>false;export const BOT_WORK_DELETION_PENDING_MESSAGE="删除待完成";'
+              contents = 'export const BotWorkPreview=()=>null,isBotDetailsOverlay=()=>false;export const isWorkDeletionPending=()=>false;export const BOT_WORK_DELETION_PENDING_MESSAGE="删除待完成";'
             else if (a.path === "./BotWorkspaceMenu")
               contents =
                 "export const BotWorkspaceMenu=({onWorkbench})=><button onClick={onWorkbench}>Synthetic workbench menu</button>;"
@@ -245,6 +245,14 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
                 "BotNameInput",
                 "BotGroupMembers",
                 "BotGroupConversation",
+                "BotConversationHeader",
+                "BotConversationDetails",
+                "BoardBotConversation",
+                "BotProjectConversationRows",
+                "BotBrowserHelpCard",
+                "BotRecentActivity",
+                "BotShareWorkResult",
+                "BotTemplateLibrary",
                 "BotDetailsPane",
                 "BotDetailCard",
                 "BotDetailTabs",
@@ -1291,7 +1299,15 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await draft.click()
     await draft.press("End")
     await draft.press("ArrowLeft")
-    await page.locator('input[type="file"]').setInputFiles(inside)
+    // Chromium can fire a synthetic file change before the editor sees selectionchange.
+    // Wait for the cursor between 左 and 右, then use the same picker as the user.
+    await page.waitForFunction(() => {
+      const editor = Reflect.get(document.activeElement!, "editor")
+      return editor?.state.selection.empty && editor.state.selection.from === 2
+    })
+    const addInside = page.waitForEvent("filechooser")
+    await page.getByRole("button", { name: "添加新聊天附件", exact: true }).click()
+    await (await addInside).setFiles(inside)
     await draft.press("End")
     await draft.press("!")
     assert.deepEqual(JSON.parse((await sourceStorage())[2]!).parts.map(
@@ -1323,14 +1339,14 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     const removeInside = page.getByLabel("移除附件 inside.txt", { exact: true })
     await removeInside.click()
     await removeInside.waitFor({ state: "detached" })
-    await draft.press("Control+z")
+    await draft.press("ControlOrMeta+z")
     await removeInside.waitFor()
     assert.deepEqual(JSON.parse((await sourceStorage())[2]!).parts.map(
       (part: { text?: string }) => part.text ?? "[file]"
     ), ["左", "[file]", "右!"])
-    await draft.press("Control+y")
+    await draft.press("ControlOrMeta+Shift+z")
     await removeInside.waitFor({ state: "detached" })
-    await draft.press("Control+z")
+    await draft.press("ControlOrMeta+z")
     await removeInside.waitFor()
     await recipients.fill("Local mentioned")
     await page.getByRole("option", { name: "Local mentioned", exact: true }).click()

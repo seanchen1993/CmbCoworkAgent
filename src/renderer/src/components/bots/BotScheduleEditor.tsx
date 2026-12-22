@@ -44,6 +44,8 @@ function ObservationFields({
   botId,
   client,
   groupId,
+  projectMainThreadId,
+  audience,
   original,
   value,
   disabled,
@@ -52,6 +54,8 @@ function ObservationFields({
   botId: string
   client: BotClient
   groupId?: string
+  projectMainThreadId?: string
+  audience?: string
   original: BotWorkScheduleMonitor
   value: ObservationEdit
   disabled: boolean
@@ -59,12 +63,14 @@ function ObservationFields({
 }) {
   const [choosing, setChoosing] = useState(false)
   const [title, setTitle] = useState(original.lastSuccessful?.title ?? "当前任务")
-  const directory = useBotWorks(client, choosing ? botId : undefined, null, 0, groupId)
+  const directory = useBotWorks(client, choosing ? botId : undefined, null, 0,
+    groupId, undefined, projectMainThreadId ? audience : undefined, "directory", projectMainThreadId)
   const tasks = [
     ...new Map([...directory.priority, ...directory.items].map((work) => [work.id, work])).values()
   ].filter(
     (work) =>
-      (groupId ? work.source?.transport === "im" && work.source.bindingId === groupId : !work.source || work.source.personal === true) &&
+      (projectMainThreadId ? work.spaceId && `space:${work.spaceId}` === audience && work.parentThreadId === projectMainThreadId :
+        groupId ? work.source?.transport === "im" && work.source.bindingId === groupId : !work.source || work.source.personal === true) &&
       !work.deletionPending &&
       !work.deletionCommitted &&
       (!work.conversation || work.conversation.state === "bound")
@@ -170,6 +176,7 @@ export function BotScheduleEditor({
   botId,
   client,
   groupId,
+  projectMainThreadId,
   work,
   readOnly = false,
   onClose
@@ -178,6 +185,7 @@ export function BotScheduleEditor({
   botId: string
   client: BotClient
   groupId?: string
+  projectMainThreadId?: string
   work?: { id: string; title: string }
   readOnly?: boolean
   onClose(): void
@@ -252,6 +260,7 @@ export function BotScheduleEditor({
         return client.board.saveWakeup(editedWakeup(target, input, input.message))
       }
       const existing: BotScheduleEditInput = { id: target.id, version: target.version }
+      if (projectMainThreadId) existing.projectMainThreadId = projectMainThreadId
       if (
         observation &&
         (observation.workId !== target.workMonitor?.workId ||
@@ -264,18 +273,19 @@ export function BotScheduleEditor({
       if (!Number.isFinite(expires.getTime())) throw new Error("请选择有效的失效时间")
       return client.saveSchedule(botId, input, { ...existing, expiresAt: expires.toISOString() })
     }
-    if (!work && !groupId) return client.saveSchedule(botId, input, undefined)
-    const fingerprint = JSON.stringify([groupId, work?.id, input])
+    if (!work && !groupId && !projectMainThreadId) return client.saveSchedule(botId, input, undefined)
+    const fingerprint = JSON.stringify([projectMainThreadId, groupId, work?.id, input])
     if (creation.current?.fingerprint !== fingerprint)
       creation.current = { fingerprint, operationId: crypto.randomUUID() }
     return client.saveSchedule(botId, input, undefined, {
       ...(work ? { workId: work.id } : {}),
       ...(groupId ? { imConversationId: groupId } : {}),
+      ...(projectMainThreadId ? { projectMainThreadId } : {}),
       operationId: creation.current.operationId
     })
   }
   const remove = (schedule: BotSchedule) => {
-    if (!schedule.taskWakeup) return client.removeSchedule(schedule.id, schedule.version)
+    if (!schedule.taskWakeup) return client.removeSchedule(schedule.id, schedule.version, projectMainThreadId)
     if (!schedule.workId || !client.board) throw new Error("无法删除任务定时计划")
     return client.board.deleteWakeup({
       workId: schedule.workId, scheduleId: schedule.id, expectedVersion: schedule.version
@@ -335,6 +345,7 @@ export function BotScheduleEditor({
                       : editing !== "new" && editing.desktopWork
                         ? "到期在已关联的任务中继续执行。"
                         : ""}
+                {editing === "new" && projectMainThreadId && !work && "仅在当前项目内执行，不自动同步到群聊。"}
                 按本机时区执行，请保持应用在后台运行。
               </>
             )}
@@ -386,6 +397,8 @@ export function BotScheduleEditor({
                   botId={botId}
                   client={client}
                   groupId={groupId}
+                  projectMainThreadId={projectMainThreadId}
+                  audience={editing.audienceKey}
                   original={editing.workMonitor}
                   value={observation}
                   disabled={busy}

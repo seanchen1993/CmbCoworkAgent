@@ -11,7 +11,7 @@ export type BotWorkWorkspaceRequest =
   | { kind: "project"; projectId: string }
 export type BotSkillWorkspaceTarget =
   | BotWorkWorkspaceRequest
-  | { kind: "work"; workId: string; threadId: string }
+  | { kind: "work"; workId: string; threadId: string; projectMainThreadId?: string }
 export type BotWorkWorkspace = (
   | { kind: "default" | "directory"; path: string }
   | { kind: "project"; path: string; projectId: string; projectName: string }
@@ -168,6 +168,8 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
   botId: string
   threadId: string
   parentThreadId: string
+  /** Project summaries include readiness. Older directories may omit it. */
+  threadInitialized?: boolean
   title: string
   state: "active" | "completed"
   /** Explicit work-level Stop. Reading, renaming and result receipts do not clear it. */
@@ -494,6 +496,8 @@ export type BotNamedSkill = import("./skill-selection").BotSkillSelection & {
   requestId: string
 }
 export interface CreateBotWorkInput {
+  /** Project main conversation that owns the sidebar assignment or skill draft. */
+  projectMainThreadId?: string
   featureSlug?: string
   attachmentSubmission?: import("./contracts").BotAttachmentSubmission
   botId: string
@@ -572,7 +576,7 @@ export type BotWorkInteraction = BotWorkQuestion | BotWorkApproval
 export const GROUP_IMPORT_RECENT_WORK = { limit: 3, days: 30 } as const
 
 export interface BotWorkClient {
-  activityPage?(botId: string, groupId?: string, cursor?: string): Promise<BotWorkPage>
+  activityPage?(botId: string, groupId?: string, cursor?: string, projectMainThreadId?: string): Promise<BotWorkPage>
   recentForGroupImport?(botId: string): Promise<string[]>
   eligibleForGroupImport?(botId: string, workIds: string[]): Promise<string[]>
   pendingQuestions?(botId: string, groupId?: string, workId?: string): Promise<BotWorkInteraction[]>
@@ -582,11 +586,11 @@ export interface BotWorkClient {
   associations?(botId: string): Promise<{ items: import("./work-history").BotWorkAssociation[]; hasMore: boolean }>
   resolveSource?(botId: string, source: import("./work-history").BotWorkHistorySource, projectMainThreadId?: string): Promise<import("./work-history").BotWorkHistoryTarget>
 
-  list(botId: string, cursor?: string, query?: string): Promise<BotWorkPage>
-  get(botId: string, workId: string): Promise<BotWorkItem>
+  list(botId: string, cursor?: string, query?: string, projectMainThreadId?: string): Promise<BotWorkPage>
+  get(botId: string, workId: string, projectMainThreadId?: string): Promise<BotWorkItem>
   markAllRead(botId: string, throughVersion: number): Promise<void>
   /** Historical cards may refer to work that has since been deleted. */
-  summaries(botId: string, workIds: string[], allowMissing?: true): Promise<BotWorkSummary[]>
+  summaries(botId: string, workIds: string[], allowMissing?: true, projectMainThreadId?: string): Promise<BotWorkSummary[]>
   validateSkillWorkspace?(botId: string, target: BotSkillWorkspaceTarget): Promise<void>
   create(input: CreateBotWorkInput): Promise<BotWorkReceipt>
   /** Stop this work and persist the decision to stop automatic dispatch. */
@@ -601,4 +605,9 @@ export interface BotWorkClient {
 }
 export function botWorkBrowserScope(workId: string, botId: string): string {
   return `work-${workId}--${botId}`
+}
+
+/** Project task requests resolve on the host to the task's existing, durable page owner. */
+export function botProjectBrowserScope(threadId: string, botId: string, workId?: string): string {
+  return `project-${threadId}--${botId}${workId === undefined ? "" : `--${workId}`}`
 }

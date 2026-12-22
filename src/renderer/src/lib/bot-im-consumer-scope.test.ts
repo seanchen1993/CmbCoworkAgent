@@ -261,6 +261,7 @@ describe("precise Bot history sources", () => {
 
   function setup() {
     stateWrites.length = 0
+    navigation.route.mainView = "bots"
     navigation.route.showCustomizeView = false
     navigation.threads = []
     navigation.getThread.mockReset().mockResolvedValue(row)
@@ -421,6 +422,7 @@ describe("precise Bot history sources", () => {
     const exactTarget = kind === "detached" ? { ...target, detached: true as const } : target
     f.resolveSource.mockResolvedValueOnce(exactTarget)
     if (kind === "bound") {
+      navigation.route.mainView = "thread"
       navigation.getThread.mockResolvedValueOnce({ ...row, metadata: {
         ...row.metadata, botHostId: "local", botId: "bot", botWorkId: work.id,
         botLocalConversation: true, botAudienceKey: "desktop", botWorkOrigin: "existing"
@@ -447,6 +449,19 @@ describe("precise Bot history sources", () => {
       expect(f.get).not.toHaveBeenCalled()
       expect(f.expose).not.toHaveBeenCalled()
     }
+  })
+
+  it.each(["desktop", "project"])("keeps %s task links in Bots and publishes their exact anchor", async kind => {
+    const f = setup()
+    const projectMainThreadId = kind === "project" ? "project-main" : undefined
+    if (projectMainThreadId) f.get.mockResolvedValueOnce({ ...work, spaceId: "alpha",
+      parentThreadId: projectMainThreadId, audienceKey: "space:alpha", conversation: undefined })
+    await f.openSource({ conversationThreadId: projectMainThreadId, projectMainThreadId })(botWorkHistoryHref(source))
+    expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source, projectMainThreadId)
+    expect(f.onOpenWork).toHaveBeenCalledExactlyOnceWith(source.workId)
+    expect(useChatSourceNavigation.getState().target).toEqual(target)
+    expect(navigation.selectThread).not.toHaveBeenCalled()
+    expect(f.expose).not.toHaveBeenCalled()
   })
 
   it.each(["remote", "im"])("retains the original work navigation for %s", async (kind) => {

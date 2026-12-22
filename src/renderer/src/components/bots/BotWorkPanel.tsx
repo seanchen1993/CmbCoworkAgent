@@ -21,6 +21,7 @@ export function BotWorkPanel({
   captureWorkNavigation,
   disabled,
   groupId,
+  projectMainThreadId,
   readOnlyGroup = false,
   heading = "任务"
 }: {
@@ -33,6 +34,7 @@ export function BotWorkPanel({
   onReference?: ReferenceWork
   captureWorkNavigation?(): () => boolean
   groupId?: string
+  projectMainThreadId?: string
   readOnlyGroup?: boolean
   heading?: string
   backLabel?: string
@@ -65,7 +67,8 @@ export function BotWorkPanel({
   const canAdd = !disabled && !readOnlyGroup
   const isCurrentAudience = () =>
     controller.current.current.botId === botId &&
-    controller.current.current.audience === (groupId ?? "desktop")
+    controller.current.current.audience === (groupId ?? "desktop") &&
+    controller.current.current.projectMainThreadId === projectMainThreadId
   const chooseDirectory = async (trigger: HTMLButtonElement) => {
     try {
       const path = await window.api.terminal.selectDir()
@@ -90,16 +93,18 @@ export function BotWorkPanel({
     try {
       const receipt = await client.works.create({
         botId,
-        operationId: command(JSON.stringify([botId, groupId, title, goal, directoryPath.trim()])),
-        ...(groupId ? { imConversationId: groupId } : {}),
+        operationId: command(JSON.stringify([botId, groupId, projectMainThreadId, title, goal, directoryPath.trim()])),
+        ...(projectMainThreadId ? { projectMainThreadId } : groupId ? { imConversationId: groupId } : {}),
         title,
         goal,
-        ...(directoryPath.trim()
+        ...(!projectMainThreadId && directoryPath.trim()
           ? { workspace: { kind: "directory" as const, path: directoryPath.trim() } }
           : {})
       })
       void controller.refresh()
       if (!isCurrentAudience()) return
+      if (projectMainThreadId && (receipt.work.botId !== botId || !receipt.work.spaceId ||
+          receipt.work.parentThreadId !== projectMainThreadId)) throw new Error("任务归属已变化，请刷新项目。")
       operation.current = null
       setEditing(false)
       setGoal("")
@@ -175,7 +180,11 @@ export function BotWorkPanel({
             placeholder="希望 Bot 完成什么？" maxLength={30000} required rows={3}
             disabled={saving} onChange={e => setGoal(e.target.value)} />
           <div>
-            <details className="bot-work-directory">
+            {projectMainThreadId ? (
+              <span className="bot-work-directory flex items-center gap-1 text-xs">
+                <FolderOpen size={14} aria-hidden="true" />本项目
+              </span>
+            ) : <details className="bot-work-directory">
               <summary title={directoryPath || "工作目录"} aria-label="工作目录">
                 <FolderOpen size={14} aria-hidden="true" />
                 <span>{directoryPath.split(/[\\/]/).filter(Boolean).pop() || (directoryPath ? directoryPath : "默认目录")}</span>
@@ -192,7 +201,7 @@ export function BotWorkPanel({
                   </button>
                 )}
               </div>
-            </details>
+            </details>}
             <button type="button" disabled={saving} aria-label="取消" title="取消" onClick={closeCreate}><X size={15} /></button>
             <button disabled={disabled || saving || !goal.trim()} type="submit">交办任务</button>
           </div>
@@ -239,8 +248,8 @@ export function BotWorkPanel({
                 {work.activity?.unread && <span className="bot-work-unread" aria-hidden="true" />}
                 {!onPreview && <ChevronRight size={14} className="bot-work-row-chevron" aria-hidden="true" />}
               </button>
-              {canAdd && <ReferenceWorkButton work={work} onReference={onReference} />}
-              {onPreview && (
+              {canAdd && <ReferenceWorkButton work={work} onReference={onReference} projectMainThreadId={projectMainThreadId} />}
+              {onPreview && !(projectMainThreadId && (work.boardStatus === "todo" || work.threadInitialized === false)) && (
                 <button type="button" className="bot-work-open-action"
                   aria-label={`进入任务：${work.title}`} title="进入任务对话"
                   aria-current={selected?.id === work.id || undefined} onClick={() => onSelect(work.id)}>

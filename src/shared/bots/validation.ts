@@ -109,6 +109,7 @@ export function parseBotAttachmentPreflight(value: unknown): import("./contracts
   if (input.excerpts && (!input.workId || input.groupId)) throw new BotError("INVALID_INPUT", "附件摘要不属于目标工作")
   const common = { inputIds, userText, ...(input.displayOnly === true ? { displayOnly: true } : {}), ...parseBotExcerpts(input.excerpts), ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
   if (!input.groupId) return { ...common, botId: botIdentifier(input.botId),
+    ...(input.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(input.projectMainThreadId) } : {}),
     ...(input.workId ? { workId: botIdentifier(input.workId) } : {}) }
   const checked = parseGroupMessage({ groupId: input.groupId, targetBotIds: input.targetBotIds,
     mentions: input.mentions, requestId: "attachment-preflight", text: userText || "附件" })
@@ -201,12 +202,12 @@ export function botIdentifier(value: unknown): string {
 export function botBrowserScopeIdentifier(value: unknown): string {
   // IM scope: binding + owner + optional executor + im-peer-{rootTaskId}-{executorId}.
   const id = boundedString(value, "浏览器标识", 3 + 3 * 128 + 6 + 8 + 128 + 1 + 128)
-  const prefix = ["im-", "group-", "work-"].find((item) => id.startsWith(item))
+  const prefix = ["im-", "group-", "work-", "project-"].find((item) => id.startsWith(item))
   if (!prefix) return botIdentifier(id)
   const parts = id.slice(prefix.length).split("--")
   if (
     parts.length < 2 ||
-    parts.length > (prefix === "im-" ? 4 : 2) ||
+    parts.length > (prefix === "im-" ? 4 : prefix === "project-" ? 3 : 2) ||
     parts.some((part) => !part)
   ) throw new BotError("INVALID_INPUT", "浏览器目标格式无效")
   parts.forEach((part, index) => {
@@ -366,11 +367,14 @@ export function parseBotDesktopWorkScheduleBinding(
 ): BotDesktopWorkScheduleBinding | undefined {
   if (input === undefined) return undefined
   const item = record(input)
-  if (Object.keys(item).some((key) => !["workId", "operationId", "imConversationId"].includes(key)))
+  if (Object.keys(item).some((key) => !["workId", "operationId", "imConversationId", "projectMainThreadId"].includes(key)) ||
+      (item.imConversationId !== undefined && item.projectMainThreadId !== undefined))
     throw new BotError("INVALID_INPUT", "工作例行参数无效")
   return { operationId: botIdentifier(item.operationId),
     ...(item.imConversationId !== undefined ? { imConversationId: botIdentifier(item.imConversationId) } : {}),
-    ...(item.workId !== undefined || item.imConversationId === undefined ? { workId: botIdentifier(item.workId) } : {}) }
+    ...(item.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(item.projectMainThreadId) } : {}),
+    ...(item.workId !== undefined || (item.imConversationId === undefined && item.projectMainThreadId === undefined)
+      ? { workId: botIdentifier(item.workId) } : {}) }
 }
 
 export function parseBotWorkScheduleMonitor(input: unknown): BotWorkScheduleMonitorInput {
@@ -489,6 +493,7 @@ export function parseBotScheduleEdit(input: unknown): import("./contracts").BotS
   if (withdrawTaskId && (expiresAt || workMonitor))
     throw new BotError("INVALID_INPUT", "请分别编辑例行和撤回本次执行")
   return { ...existing, ...(expiresAt ? { expiresAt } : {}), ...(workMonitor ? { workMonitor } : {}),
+    ...(item.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(item.projectMainThreadId) } : {}),
     ...(withdrawTaskId ? { withdrawTaskId } : {}) }
 }
 
@@ -497,7 +502,7 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
   if (
     Object.keys(item).some(
       (key) =>
-        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId", "featureSlug", "attachmentSubmission"].includes(key)
+        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId", "featureSlug", "attachmentSubmission", "projectMainThreadId"].includes(key)
     )
   )
     throw new BotError("INVALID_INPUT", "工作参数包含不支持字段")
@@ -518,6 +523,7 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
     operationId: botIdentifier(item.operationId),
     title: boundedString(item.title, "工作标题", 160),
     goal,
+    ...(item.projectMainThreadId === undefined ? {} : { projectMainThreadId: botIdentifier(item.projectMainThreadId) }),
     ...(item.featureSlug === undefined ? {} : { featureSlug: boundedString(item.featureSlug, "Feature 标识", 160) }),
     ...(item.imConversationId === undefined ? {} : { imConversationId: botIdentifier(item.imConversationId) }),
     ...(Array.isArray(ids) ? { contextMessageIds: ids.map(botIdentifier) } : {}),
@@ -545,10 +551,11 @@ export function parseBotWorkWorkspace(input: unknown): import("./work").BotWorkW
 export function parseBotSkillWorkspaceTarget(input: unknown): import("./work").BotSkillWorkspaceTarget {
   const item = record(input)
   if (item.kind !== "work") return parseBotWorkWorkspace(item)
-  if (Object.keys(item).some(key => !["kind", "workId", "threadId"].includes(key)) ||
+  if (Object.keys(item).some(key => !["kind", "workId", "threadId", "projectMainThreadId"].includes(key)) ||
       !isBotThreadMessageId(item.threadId) || item.threadId.length > 256)
     throw new BotError("INVALID_INPUT", "技能任务目标无效")
-  return { kind: "work", workId: botIdentifier(item.workId), threadId: item.threadId }
+  return { kind: "work", workId: botIdentifier(item.workId), threadId: item.threadId,
+    ...(item.projectMainThreadId === undefined ? {} : { projectMainThreadId: botIdentifier(item.projectMainThreadId) }) }
 }
 export function parseBotWorkLifecycle(input: unknown) {
   const item = record(input)
