@@ -11,7 +11,7 @@ export type BotWorkWorkspaceRequest =
   | { kind: "project"; projectId: string }
 export type BotSkillWorkspaceTarget =
   | BotWorkWorkspaceRequest
-  | { kind: "work"; workId: string; threadId: string }
+  | { kind: "work"; workId: string; threadId: string; projectMainThreadId?: string }
 export type BotWorkWorkspace = (
   | { kind: "default" | "directory"; path: string }
   | { kind: "project"; path: string; projectId: string; projectName: string }
@@ -494,6 +494,8 @@ export type BotNamedSkill = import("./skill-selection").BotSkillSelection & {
   requestId: string
 }
 export interface CreateBotWorkInput {
+  /** Project composer that handed this skill draft to a new task. */
+  projectMainThreadId?: string
   featureSlug?: string
   attachmentSubmission?: import("./contracts").BotAttachmentSubmission
   botId: string
@@ -582,7 +584,7 @@ export interface BotWorkClient {
   associations?(botId: string): Promise<{ items: import("./work-history").BotWorkAssociation[]; hasMore: boolean }>
   resolveSource?(botId: string, source: import("./work-history").BotWorkHistorySource, projectMainThreadId?: string): Promise<import("./work-history").BotWorkHistoryTarget>
 
-  list(botId: string, cursor?: string, query?: string): Promise<BotWorkPage>
+  list(botId: string, cursor?: string, query?: string, projectMainThreadId?: string): Promise<BotWorkPage>
   get(botId: string, workId: string): Promise<BotWorkItem>
   markAllRead(botId: string, throughVersion: number): Promise<void>
   /** Historical cards may refer to work that has since been deleted. */

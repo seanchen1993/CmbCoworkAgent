@@ -148,11 +148,12 @@ function fixture(mentions?: BotMessageMention[], attachments = [pickerAttachment
     loading: false, error: null, refresh: async () => {}, more: async () => {},
     current: { current: { botId: bot.id, selectedId: null, audience: "desktop" } }
   }
-  const render = (task?: BotWorkItem, tasks: BotTask[] = [], backgroundBusy = false, withDirectory = true) => {
+  const render = (task?: BotWorkItem, tasks: BotTask[] = [], backgroundBusy = false, withDirectory = true,
+    projectConversation?: Parameters<typeof BotConversation>[0]["projectConversation"]) => {
     hooks.cursor = 0
     hooks.effects = []
     return BotConversation({
-      bot, bots: [bot], tasks, schedules: [], backgroundBusy,
+      bot, bots: [bot], tasks, schedules: [], backgroundBusy, projectConversation,
       client: task ? botWorkClient(client, task) : client,
       workDirectory: withDirectory ? workDirectory : undefined,
       ...(task ? { work: task } : {}),
@@ -170,6 +171,23 @@ function fixture(mentions?: BotMessageMention[], attachments = [pickerAttachment
     validateSkillWorkspace, create, get, send, requestReceipts, messageReply, onOpenWork, expose, cancel, stopConversation,
     error: () => hooks.slots[1] }
 }
+
+it("keeps the project composer interactive and sends slash selections to the project thread", async () => {
+  const f = fixture(undefined, [])
+  const project = { projectId: "alpha", threadId: "project-main", spaceId: "project-space" }
+  f.bot.allowedSkillNames = ["review"]
+  const tree = f.render(undefined, [], false, false, project)
+  const managed = find<Parameters<typeof ChatContainer>[0]>(tree, ChatContainer)!.props.managedTurn!
+  expect(managed.textOnlyReason).toBeUndefined()
+  expect(managed.mentionOptions).toBeDefined()
+  expect(managed.allowedSkillNames).toEqual(["review"])
+  expect(managed.chooseSkillTarget).toBeTypeOf("function")
+  f.send.mockImplementationOnce(async input => ({ ...input, ...project,
+    origin: { kind: "user", explicitSkill: input.explicitSkill, inputFileIds: input.inputFileIds } }))
+  await managed.submitDraft!(f.original)
+  expect(f.send).toHaveBeenCalledWith(expect.objectContaining({ explicitSkill }), project.projectId, project.threadId)
+  expect(f.queued()).toBeUndefined()
+})
 
 it("sends a fresh slash selection through the main host without a destination dialog", async () => {
   const f = fixture()

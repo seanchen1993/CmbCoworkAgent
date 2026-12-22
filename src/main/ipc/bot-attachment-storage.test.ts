@@ -130,15 +130,102 @@ async function createFileJobStorage() {
   const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
   const ipc = { handle: (key: string, handler: Parameters<IpcMain["handle"]>[1]) => handlers.set(key, handler) } as unknown as IpcMain
   const frame = {}
-  const sender = { id: 8013, mainFrame: frame, isDestroyed: () => false, on: vi.fn(), once: vi.fn() }
+  const sender = { id: 8013, mainFrame: frame, isDestroyed: () => false, on: vi.fn(), once: vi.fn(), removeListener: vi.fn() }
   const window = { webContents: sender, isDestroyed: () => false } as unknown as import("electron").BrowserWindow
   const invoke = async (key: string, ...args: unknown[]) => handlers.get("file-jobs:" + key)!(
     { sender, senderFrame: frame } as unknown as IpcMainInvokeEvent, ...args)
+  const files = async (key: string, ...args: unknown[]) => handlers.get("bots:files:" + key)!(
+    { sender, senderFrame: frame } as unknown as IpcMainInvokeEvent, "local", ...args)
   const { registerFileJobs } = await import("../file-jobs")
   registerBotFileHandlers(ipc, () => host, () => window)
   const close = registerFileJobs(ipc, () => window)
-  return { database, store, host, invoke, close }
+  return { database, store, host, invoke, files, close }
 }
+
+it("scopes project picker, paste, workspace and file jobs to their main thread without writing into the checkout", async () => {
+  const { database, store, host, invoke, files, close } = await createFileJobStorage()
+  try {
+    const bot = store.create({ name: "File owner", color: "#123456", instructions: "", modelRef: null })
+    const bind = (projectId: string) => {
+      store.setProjectConfig(projectId, bot.id)
+      const project = store.ensureProjectMainThread(projectId, () => {})
+      db.createThread(project.mainThreadId!, { workspacePath: fixtures.workspace, botId: bot.id,
+        botHostId: "local", botSpaceId: project.spaceId })
+      return project.mainThreadId!
+    }
+    const threadId = bind("alpha"), other = bind("beta")
+    const budget = { count: 0, bytes: 0, chars: 0, images: 0 }
+    const scope = { kind: "bot", botId: bot.id, threadId }
+    const source = { kind: "bytes", filename: "job.txt", size: 2 }
+    const items = [{ attachmentId: "note", attempt: 1, source }]
+    const bytes = Uint8Array.of(52, 50).buffer
+    await writeFile(fixtures.picked, new Uint8Array(bytes))
+    await writeFile(join(fixtures.workspace, "mention.txt"), new Uint8Array(bytes))
+    const before = await readdir(fixtures.workspace)
+    const [ticket] = await invoke("reserve", scope, items, budget)
+    await invoke("activate", ticket)
+    const job = await invoke("run", ticket, bytes, 2000)
+    await invoke("accept", ticket, true)
+    expect(await invoke("accepted", scope, [ticket])).toEqual(["note"])
+    expect(await invoke("accepted", { ...scope, threadId: other }, [ticket])).toEqual([])
+    const [picked] = await files("attach", bot.id, 1, 2000, undefined, undefined, threadId)
+    const [pasted] = await files("attach-bytes", bot.id, [{ fileName: "paste.txt", bytes }], 2000, undefined, undefined, threadId)
+    const mention = await files("attach-workspace", bot.id, threadId, "mention.txt", 2000)
+    expect(await readdir(fixtures.workspace)).toEqual(before)
+    for (const attachment of [job, picked, pasted, mention]) {
+      const id = attachment.botInputId
+      const input = host.desktopAttachmentPreviewInput(bot.id, id, undefined, undefined, undefined, threadId)
+      expect(input.projectMainThreadId).toBe(threadId)
+      expect(input.file.filePath).toContain(join(threadId, "attachments"))
+      expect(await readFile(input.file.filePath, "utf8")).toBe("42")
+      expect(() => host.desktopAttachmentPreviewInput(bot.id, id)).toThrow()
+      expect(() => host.desktopAttachmentPreviewInput(bot.id, id, undefined, undefined, undefined, other)).toThrow()
+    }
+    const [pending] = await invoke("reserve", scope, items, budget)
+    await invoke("activate", pending)
+    store.setProjectConfig("alpha", null)
+    await expect(invoke("run", pending, bytes, 2000)).rejects.toThrow()
+    await invoke("cancel", pending)
+    await expect(files("attach-bytes", bot.id, [{ fileName: "stale.txt", bytes }], 2000,
+      undefined, undefined, threadId)).rejects.toThrow("项目")
+  } finally { close(); await host.stop(); database.close() }
+})
+
+it("previews a real project PNG both in the draft and on its sent message, never in the Bot's other threads", async () => {
+  const { database, store, host, files, close } = await createFileJobStorage()
+  try {
+    const bot = store.create({ name: "Photo owner", color: "#123456", instructions: "", modelRef: null })
+    store.attachmentEndpoint = () => ({ modelId: "image-model", capability: "vision" })
+    const bind = (project: string) => {
+      store.setProjectConfig(project, bot.id)
+      return store.ensureProjectMainThread(project, () => {}).mainThreadId!
+    }
+    const threadId = bind("photo"), otherThread = bind("other")
+    db.createThread(threadId, { workspacePath: fixtures.workspace, botId: bot.id, botHostId: "local",
+      botSpaceId: store.getProjectConfig("photo")!.spaceId })
+    const png = await sharp({ create: { width: 3, height: 2, channels: 3, background: "red" } }).png().toBuffer()
+    const [photo] = await files("attach-bytes", bot.id, [{ fileName: "photo.png", bytes: Uint8Array.from(png).buffer }],
+      2000, undefined, undefined, threadId)
+    const inputId = photo.botInputId
+    const target = { botId: bot.id, projectMainThreadId: threadId }
+    const draft = { ...target, kind: "draft", inputId }
+    const [item] = await files("preview-figures", draft, { kind: "manifest" })
+    expect(item).toMatchObject({ filename: "photo.png", available: true })
+    const inputIds = [inputId], userText = "Review", requestId = "photo-send"
+    const recipients = await host.preflightAttachments({ ...target, inputIds, userText })
+    const parts = [{ type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: inputId }]
+    store.enqueue({ botId: bot.id, message: userText, requestId, inputFileIds: inputIds,
+      attachmentSubmission: { userText, recipients, parts } }, { kind: "user" }, undefined, threadId)
+    const message = { ...target, kind: "message", messageId: requestId }
+    for (const owner of [draft, message]) {
+      const [view] = await files("preview-figures", owner, { kind: "full", ids: [item.id] })
+      expect(view.url).toMatch(/^data:image\//)
+      for (const projectMainThreadId of [undefined, otherThread]) {
+        await expect(files("preview-figures", { ...owner, projectMainThreadId }, { kind: "manifest" })).rejects.toThrow()
+      }
+    }
+  } finally { close(); await host.stop(); database.close() }
+})
 
 it("binds Bot file jobs to the workspace and removes only the cancelled selection's authorized original", async () => {
   const { database, store, host, invoke, close } = await createFileJobStorage()
@@ -493,7 +580,7 @@ it.each([false, true])("signs workspace @file against the original thread and ke
   expect(attachment).toMatchObject({ filename: "report.txt", size: original.length, botInputId: "input-id", truncated: true })
   expect(attachment.content).toHaveLength(1000)
   expect(attachment.content).toContain("first report")
-  expect(retainInputFile).toHaveBeenCalledExactlyOnceWith("bot", expect.any(Object), expect.any(String), work?.id)
+  expect(retainInputFile).toHaveBeenCalledExactlyOnceWith("bot", expect.any(Object), expect.any(String), work?.id, undefined)
   const snapshot = retainInputFile.mock.calls[0][2]
   expect(attachment.filePath).toBe(managed ? snapshot : source)
   expect(snapshot).toContain(createHash("sha256").update(original).digest("hex"))

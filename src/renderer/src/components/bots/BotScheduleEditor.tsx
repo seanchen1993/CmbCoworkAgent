@@ -44,6 +44,8 @@ function ObservationFields({
   botId,
   client,
   groupId,
+  projectMainThreadId,
+  audience,
   original,
   value,
   disabled,
@@ -52,6 +54,8 @@ function ObservationFields({
   botId: string
   client: BotClient
   groupId?: string
+  projectMainThreadId?: string
+  audience?: string
   original: BotWorkScheduleMonitor
   value: ObservationEdit
   disabled: boolean
@@ -59,12 +63,14 @@ function ObservationFields({
 }) {
   const [choosing, setChoosing] = useState(false)
   const [title, setTitle] = useState(original.lastSuccessful?.title ?? "当前任务")
-  const directory = useBotWorks(client, choosing ? botId : undefined, null, 0, groupId)
+  const directory = useBotWorks(client, choosing ? botId : undefined, null, 0,
+    groupId, undefined, projectMainThreadId ? audience : undefined, "directory", projectMainThreadId)
   const tasks = [
     ...new Map([...directory.priority, ...directory.items].map((work) => [work.id, work])).values()
   ].filter(
     (work) =>
-      (groupId ? work.source?.transport === "im" && work.source.bindingId === groupId : !work.source || work.source.personal === true) &&
+      (projectMainThreadId ? work.spaceId && `space:${work.spaceId}` === audience && work.parentThreadId === projectMainThreadId :
+        groupId ? work.source?.transport === "im" && work.source.bindingId === groupId : !work.source || work.source.personal === true) &&
       !work.deletionPending &&
       !work.deletionCommitted &&
       (!work.conversation || work.conversation.state === "bound")
@@ -170,6 +176,7 @@ export function BotScheduleEditor({
   botId,
   client,
   groupId,
+  projectMainThreadId,
   work,
   readOnly = false,
   onClose
@@ -178,6 +185,7 @@ export function BotScheduleEditor({
   botId: string
   client: BotClient
   groupId?: string
+  projectMainThreadId?: string
   work?: { id: string; title: string }
   readOnly?: boolean
   onClose(): void
@@ -386,6 +394,8 @@ export function BotScheduleEditor({
                   botId={botId}
                   client={client}
                   groupId={groupId}
+                  projectMainThreadId={projectMainThreadId}
+                  audience={editing.audienceKey}
                   original={editing.workMonitor}
                   value={observation}
                   disabled={busy}

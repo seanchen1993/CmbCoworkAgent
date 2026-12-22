@@ -69,7 +69,7 @@ function scopeKey(owner: number, scope: FileJobScope) {
   if (scope?.kind === "bot" && validId(scope.botId) && [scope.groupId, scope.workId, scope.threadId]
     .every(id => id === undefined || validId(id)) && !(scope.groupId && scope.workId)) {
     // A group draft has one budget even when a different member handles the import.
-    return JSON.stringify([owner, "bot", scope.groupId ?? scope.botId, scope.workId ?? null, !!scope.groupId])
+    return JSON.stringify([owner, "bot", scope.groupId ?? scope.botId, scope.workId ?? (scope.groupId ? null : scope.threadId ?? null), !!scope.groupId])
   }
   throw new Error("附件草稿归属无效")
 }

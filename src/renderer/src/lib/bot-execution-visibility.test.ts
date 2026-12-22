@@ -5,7 +5,7 @@ import { isBotExecutionTool, orderWorkDeliveryRows, projectBotExecution } from "
 import { botMessageDate } from "./bot-message-date"
 import { botToolControlReceipt, isBotContinuationReceipt, isBotToolControlError } from "../../../shared/bots/turn-feedback"
 import { botToolResultStatus } from "./bot-tool-result-status"
-import { botWorkCardIds, botWorkReceipt, loadBotWorkCardTitles } from "./bot-work-receipt"
+import { botWorkCardIds, botWorkReceipt, loadBotWorkCards } from "./bot-work-receipt"
 import { getWorkerToolUiKey } from "./worker-tool-result-key"
 const created_at = new Date(2026, 9, 14)
 
@@ -291,9 +291,22 @@ describe("Bot execution presentation", () => {
       { id: "renamed", botId: "owner", title: "New title" },
       { id: "deleted", botId: "another-bot", title: "Unrelated title" }
     ] as BotWorkSummary[])
-    const titles = await loadBotWorkCardTitles({ summaries }, "owner", ids, () => true)
+    const cards = await loadBotWorkCards({ summaries }, "owner", ids, () => true)
     expect(summaries).toHaveBeenCalledWith("owner", ["deleted", "renamed"], true)
-    expect([...titles]).toEqual([["renamed", "New title"]])
+    expect([...cards]).toEqual([["renamed", { title: "New title" }]])
+  })
+  it("offers references only on available cards from this project thread", async () => {
+    const source = { id: "mine", threadId: "child", parentThreadId: "alpha", botId: "owner", spaceId: "space", title: "同名" }
+    const summaries = vi.fn(async () => [source, { ...source, id: "old", boardStatus: "cancelled" },
+      { ...source, id: "beta", parentThreadId: "beta" }, { ...source, id: "private", spaceId: null }] as BotWorkSummary[])
+    const cards = await loadBotWorkCards({ summaries }, "owner", ["mine", "old", "beta", "private"], () => true, "alpha")
+    expect(summaries).toHaveBeenCalledOnce()
+    expect([...cards]).toEqual([
+      ["mine", { title: "同名", reference: {
+        botId: "owner", workId: "mine", threadId: "child", parentThreadId: "alpha", title: "同名"
+      } }],
+      ["old", { title: "同名" }]
+    ])
   })
   it("keeps usable history sources visible and folds empty search results", () => {
     const message = call("history", "bot_work_search")

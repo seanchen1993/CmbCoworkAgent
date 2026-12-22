@@ -109,6 +109,7 @@ export function parseBotAttachmentPreflight(value: unknown): import("./contracts
   if (input.excerpts && (!input.workId || input.groupId)) throw new BotError("INVALID_INPUT", "附件摘要不属于目标工作")
   const common = { inputIds, userText, ...(input.displayOnly === true ? { displayOnly: true } : {}), ...parseBotExcerpts(input.excerpts), ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
   if (!input.groupId) return { ...common, botId: botIdentifier(input.botId),
+    ...(input.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(input.projectMainThreadId) } : {}),
     ...(input.workId ? { workId: botIdentifier(input.workId) } : {}) }
   const checked = parseGroupMessage({ groupId: input.groupId, targetBotIds: input.targetBotIds,
     mentions: input.mentions, requestId: "attachment-preflight", text: userText || "附件" })
@@ -497,7 +498,7 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
   if (
     Object.keys(item).some(
       (key) =>
-        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId", "featureSlug", "attachmentSubmission"].includes(key)
+        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId", "featureSlug", "attachmentSubmission", "projectMainThreadId"].includes(key)
     )
   )
     throw new BotError("INVALID_INPUT", "工作参数包含不支持字段")
@@ -518,6 +519,7 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
     operationId: botIdentifier(item.operationId),
     title: boundedString(item.title, "工作标题", 160),
     goal,
+    ...(item.projectMainThreadId === undefined ? {} : { projectMainThreadId: botIdentifier(item.projectMainThreadId) }),
     ...(item.featureSlug === undefined ? {} : { featureSlug: boundedString(item.featureSlug, "Feature 标识", 160) }),
     ...(item.imConversationId === undefined ? {} : { imConversationId: botIdentifier(item.imConversationId) }),
     ...(Array.isArray(ids) ? { contextMessageIds: ids.map(botIdentifier) } : {}),
@@ -545,10 +547,11 @@ export function parseBotWorkWorkspace(input: unknown): import("./work").BotWorkW
 export function parseBotSkillWorkspaceTarget(input: unknown): import("./work").BotSkillWorkspaceTarget {
   const item = record(input)
   if (item.kind !== "work") return parseBotWorkWorkspace(item)
-  if (Object.keys(item).some(key => !["kind", "workId", "threadId"].includes(key)) ||
+  if (Object.keys(item).some(key => !["kind", "workId", "threadId", "projectMainThreadId"].includes(key)) ||
       !isBotThreadMessageId(item.threadId) || item.threadId.length > 256)
     throw new BotError("INVALID_INPUT", "技能任务目标无效")
-  return { kind: "work", workId: botIdentifier(item.workId), threadId: item.threadId }
+  return { kind: "work", workId: botIdentifier(item.workId), threadId: item.threadId,
+    ...(item.projectMainThreadId === undefined ? {} : { projectMainThreadId: botIdentifier(item.projectMainThreadId) }) }
 }
 export function parseBotWorkLifecycle(input: unknown) {
   const item = record(input)

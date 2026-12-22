@@ -19,7 +19,8 @@ export function useBotWorks(
   audience = "desktop",
   previewId?: string,
   workAudience = audience === "desktop" ? audience : `im:${audience}`,
-  source: "directory" | "activity" = "directory"
+  source: "directory" | "activity" = "directory",
+  projectMainThreadId?: string
 ) {
   const [items, setItems] = useState<BotWorkSummary[]>([])
   const [priority, setPriority] = useState<BotWorkSummary[]>([])
@@ -32,7 +33,7 @@ export function useBotWorks(
   const [query, setQuery] = useState("")
   // The App main conversation can share a group's tasks. Keep the read endpoint
   // (audience) distinct from the ownership key carried by task change events.
-  const scope = JSON.stringify([client.hostId, botId, audience, workAudience, query])
+  const scope = JSON.stringify([client.hostId, botId, audience, workAudience, query, projectMainThreadId])
   const [loadedScope, setLoadedScope] = useState("")
   const pending = useRef<Promise<void> | null>(null),
     dirty = useRef(false),
@@ -48,11 +49,12 @@ export function useBotWorks(
   const current = useRef({ botId, selectedId, audience })
   current.current = { botId, selectedId, audience }
   const listPage = useCallback((id: string, cursor?: string) => {
+    if (projectMainThreadId) return client.works!.list(id, cursor, query, projectMainThreadId)
     if (source === "activity") return client.works!.activityPage!(id, audience === "desktop" ? undefined : audience, cursor)
     if (audience === "desktop") return client.works!.list(id, cursor, query)
     if (!client.im?.conversationWorks) throw new BotError("UNSUPPORTED_HOST", "当前主机不支持查看招乎群任务")
     return client.im.conversationWorks(id, audience, cursor, query)
-  }, [client, audience, query, source])
+  }, [client, audience, query, source, projectMainThreadId])
   const load = useCallback(
     async (changed: Set<string> | null) => {
       const token = ++generation.current
@@ -196,7 +198,7 @@ export function useBotWorks(
     return () => {
       generation.current++
     }
-  }, [client, botId, audience, workAudience, query])
+  }, [client, botId, audience, workAudience, query, projectMainThreadId])
   useEffect(() => {
     setSelected(null)
   }, [botId, selectedId])

@@ -60,6 +60,7 @@ const fixture = vi.hoisted(() => ({
   exchange: vi.fn(),
   exchangeHistory: vi.fn(),
   messageOrigins: vi.fn(),
+  projectMessageOrigins: vi.fn(),
   messageReply: vi.fn(),
   messageReactions: vi.fn(),
   setMessageReaction: vi.fn(),
@@ -601,7 +602,7 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.sendDesktopMessage).toHaveBeenCalledExactlyOnceWith(input)
     expect(fixture.createWork).toHaveBeenCalledExactlyOnceWith(create)
   })
-  it("requires completed takeover for direct desktop work sends, including skill and retry requests", async () => {
+  it("keeps desktop follow-ups and skill retries scoped to their work across changes of control", async () => {
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     const store = new BotStore(db)
     const bot = store.create({ name: "Desk", instructions: "", color: "#abcdef", modelRef: null })
@@ -617,12 +618,14 @@ describe("Bot IPC boundaries", () => {
       const skill = { ...input, requestId: "manual-skill", explicitSkill: { name: "review", path: "/registered/review/SKILL.md" } }
       const queued = () => store.recentTasks().map(task => task.id)
       expect(() => foreign("bots:send", "local", input)).toThrow("本机桌面")
-      expect(() => call("bots:send", "local", input)).toThrow("先获取控制权")
-      expect(() => call("bots:send", "local", skill)).toThrow("先获取控制权")
       expect(() => call("bots:send", "local", { ...skill, skillDraftFromMain: true })).toThrow("技能草稿")
       expect(() => call("bots:send", "local", { ...skill, skillDraftFromMain: true,
         skillDraftSourceThreadId: work.threadId })).toThrow("主对话来源或任务目标已变化")
       expect(queued()).toEqual([start.id])
+      expect(call("bots:send", "local", { ...input, requestId: "shared-input" }))
+        .toMatchObject({ workId: work.id, threadId: work.threadId })
+      expect(await call("bots:send", "local", { ...skill, requestId: "shared-skill" }))
+        .toMatchObject({ workId: work.id, origin: { explicitSkill: skill.explicitSkill } })
       expect(call("bots:send", "local", { botId: bot.id, requestId: "main-user", message: "Continue the review" }))
         .toMatchObject({ botId: bot.id, threadId: bot.threadId })
       const mainSkill = { ...skill, requestId: "main-selected-skill", skillDraftFromMain: true,
@@ -649,8 +652,8 @@ describe("Bot IPC boundaries", () => {
       host.changeWorkControl({ botId: bot.id, workId: work.id, expectedVersion: held.version,
         operationId: "return", action: "return", confirmedTaskIds: held.items.map(item => item.taskId) })
       const beforeRetry = queued()
-      expect(() => call("bots:send", "local", input)).toThrow("先获取控制权")
-      expect(() => call("bots:send", "local", skill)).toThrow("先获取控制权")
+      expect(call("bots:send", "local", input)).toEqual(accepted)
+      expect(await call("bots:send", "local", skill)).toMatchObject({ requestId: skill.requestId, workId: work.id })
       expect(queued()).toEqual(beforeRetry)
       expect(host.requestReceipts(bot.id, [{ requestId: input.requestId,
         messageHash: createHash("sha256").update(input.message).digest("hex") }], work.id))
@@ -1215,7 +1218,7 @@ describe("Bot IPC boundaries", () => {
       fixture.getHost.mockReturnValue(host)
       const call = register(), target = { kind: "bot", botId: bot.id, workId: work.id }
       expect(call("bots:message-reactions", "local", target, [message.id])).toMatchObject({
-        items: [{ messageId: message.id, canReact: false, reactions: [] }]
+        items: [{ messageId: message.id, canReact: true, reactions: [] }]
       })
       expect(readReply).toHaveBeenLastCalledWith(work.threadId, message.id)
       store.changeWorkControl({ botId: bot.id, workId: work.id, expectedVersion: work.version,
@@ -1323,6 +1326,20 @@ describe("Bot IPC boundaries", () => {
     const providerId = "provider/response:segment::cmb-same-role-duplicate:assistant:2"
     call("bots:message-reply", "local", "bot", providerId, "work")
     expect(fixture.messageReply).toHaveBeenLastCalledWith("bot", providerId, "work")
+  })
+  it("keeps desktop project replies and origins scoped to the same main thread", () => {
+    const frame = {}
+    const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+    const thread = "bot-space-alpha"
+    expect(() => call("bots:message-reply", "local", "bot", "m", "work", thread)).toThrow("范围冲突")
+    expect(() => call("bots:message-reply", "local", "bot", "m", undefined, "../bad")).toThrow()
+    expect(() => call("bots:message-origins", "local", "bot", ["m"], undefined, undefined, "group", thread)).toThrow("范围冲突")
+    expect(() => call("bots:message-origins", "remote", "bot", ["m"], undefined, undefined, undefined, thread)).toThrow()
+    call("bots:message-reply", "local", "bot", "m", undefined, thread)
+    call("bots:message-origins", "local", "bot", ["m"], undefined, undefined, undefined, thread)
+    expect(fixture.messageReply).toHaveBeenCalledExactlyOnceWith("bot", "m", undefined, thread)
+    expect(fixture.projectMessageOrigins).toHaveBeenCalledExactlyOnceWith("bot", ["m"], thread)
+    expect(fixture.messageOrigins).not.toHaveBeenCalled()
   })
 
   it("validates exact same-group history targets and retains numeric backward cursors", () => {
@@ -1541,6 +1558,15 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.exchangeHistory).toHaveBeenCalledWith("a", "task", "group", "cursor", undefined, undefined)
     call("bots:exchange-history", "local", "a", "task", undefined, "cursor", undefined, "im-one")
     expect(fixture.exchangeHistory).toHaveBeenLastCalledWith("a", "task", undefined, "cursor", undefined, "im-one")
+    const frame = {}
+    const desktop = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+    const project = ["local", "a", "task", undefined, undefined, undefined, "bot-space-alpha"]
+    expect(() => call("bots:exchange", ...project)).toThrow("本机桌面")
+    desktop("bots:exchange", ...project)
+    expect(fixture.exchange).toHaveBeenLastCalledWith("a", "task", undefined, undefined, undefined, "bot-space-alpha")
+    desktop("bots:exchange-history", "local", "a", "task", undefined, "cursor", undefined, undefined, "bot-space-alpha")
+    expect(fixture.exchangeHistory).toHaveBeenLastCalledWith("a", "task", undefined, "cursor", undefined, undefined, "bot-space-alpha")
+    expect(() => desktop("bots:exchange-history", "local", "a", "task", undefined, undefined, undefined, undefined, "../thread")).toThrow()
   })
 
   it("returns a local unread boolean from existing activity without loading or marking conversations", () => {

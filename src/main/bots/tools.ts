@@ -896,7 +896,8 @@ export function createBotScheduleTools(
   getHost: () => LocalBotHost,
   signal: AbortSignal
 ): DynamicStructuredTool[] {
-  const localMain = !task.mockSource && !task.workId && task.threadId === bot.threadId &&
+  const projectMain = !task.mockSource && !task.workId && Boolean(task.spaceId)
+  const localMain = !task.mockSource && !task.workId && (task.threadId === bot.threadId || projectMain) &&
     (task.origin.kind === "user" || task.origin.kind === "introduction" || task.origin.kind === "work_result")
   const imMain = task.mockSource?.transport === "im" && !task.workId &&
     ["mock", "user", "work_result"].includes(task.origin.kind)
@@ -916,6 +917,11 @@ export function createBotScheduleTools(
           assertParentBot(config)
           if (task.origin.kind === "work_result") throw new Error("结果回合不能创建或更改例行任务。")
           const host = getHost()
+          if (projectMain) {
+            host.requireDesktopProjectThread(bot.id, task.threadId)
+            if (input.action === "save" && !input.id && !config.toolCall?.id)
+              throw new Error("项目例行任务需要当前调用标识。")
+          }
           if (input.action === "recover") {
             if (!scheduleMain || !config.toolCall?.id)
               throw new Error("请在发起例行任务的主对话中核对回执")
@@ -1053,6 +1059,7 @@ export function createBotScheduleTools(
           }
           if (input.projectId)
             return saved(await host.saveScopedWorkSchedule(schedule, execution, { kind: "project", projectId: input.projectId }))
+          if (projectMain) return saved(await host.saveScopedWorkSchedule(schedule, execution))
           return saved(host.saveSchedule(bot.id, schedule, undefined, scopedSource, execution))
         } catch (cause) {
           // Match the existing Bot memory/browser contract; preserve cancellation

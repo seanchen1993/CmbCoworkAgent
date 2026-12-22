@@ -3134,6 +3134,15 @@ button.bot-json-caret:focus-visible {
 button.bot-exchange-link:hover {
   color: var(--bot-text);
 }
+.bot-project-work-link {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 4px;
+}
+.bot-project-work-link > .bot-exchange-link { min-width: 0; }
+.bot-project-work-link > .bot-exchange-link > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-project-work-link > .bot-exchange-link > svg { flex: none; }
 .bot-routine-event {
   margin-block: 12px;
   color: var(--bot-muted);
@@ -4209,7 +4218,7 @@ button.bot-inline-mention:focus-visible {
 }
 .bot-recent-entry:has(> .bot-reference-action) time { padding-right: 32px; }
 @media (hover: hover) {
-  :is(.bot-recent-entry, .bot-work-entry):not(:hover, :focus-within) > .bot-reference-action { opacity: 0; }
+  :is(.bot-recent-entry, .bot-work-entry, .bot-project-work-link):not(:hover, :focus-within) > .bot-reference-action { opacity: 0; }
   .bot-recent-entry:has(> .bot-reference-action) time { padding-right: 0; min-width: 28px; text-align: right; }
   .bot-recent-entry:has(> .bot-reference-action):is(:hover, :focus-within) time { visibility: hidden; }
 }
@@ -4748,6 +4757,12 @@ button.bot-inline-mention:focus-visible {
 /* Private chat uses the same atomic mention editor inside the original composer. */
 .bot-private-input {
   line-height: 22px;
+}
+.bot-private-input .bot-mention-options {
+  /* The private composer already spans the attachment button. */
+  left: 0;
+  width: min(340px, 100%);
+  box-sizing: border-box;
 }
 .bot-private-input .bot-group-editor {
   /* Keep the entire input row clickable, including the space beside the buttons. */

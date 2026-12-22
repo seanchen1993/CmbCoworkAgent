@@ -130,6 +130,18 @@ function fixture(execute?: (task: BotTask, host: LocalBotHost, signal: AbortSign
 }
 
 describe("M4 project Zhaohu channels", () => {
+  it("never redirects a project composer draft when a group was bound while editing", async () => {
+    const f = fixture()
+    await f.prepare()
+    const project = await f.host.ensureProjectMainThread("alpha")
+    await f.bind("alpha", "群甲", "bind-while-editing")
+    await expect(f.host.sendProjectMessage("alpha",
+      { botId: f.bot.id, requestId: "private-draft", message: "尚未确认的草稿" },
+      project.mainThreadId!)).rejects.toThrow("群消息输入框")
+    expect(f.delivered()).toEqual([])
+    expect(f.store.pendingTasksForThread(project.mainThreadId!)).toEqual([])
+  })
+
   it("C01 rejects a group established by another Space and replaces the old grant only after proof activation", async () => {
     const f = fixture()
     f.pauseWork()

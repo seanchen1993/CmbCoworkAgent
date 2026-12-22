@@ -1,6 +1,7 @@
 import type { Message, ToolCall, ToolResult } from "@/types"
 import type { BotMessageOrigin } from "../../../shared/bots/contracts"
-import type { BotWorkClient } from "../../../shared/bots/work"
+import type { BotWorkClient, BotWorkSummary } from "../../../shared/bots/work"
+import type { BotWorkReference } from "../../../shared/bots/work-reference"
 import { buildToolResultAssociations, getWorkerToolUiKey } from "./worker-tool-result-key"
 
 /** Only work links in the loaded message window need current titles. */
@@ -24,18 +25,35 @@ export function botWorkCardIds(
   return [...ids]
 }
 
-export async function loadBotWorkCardTitles(
-  works: Pick<BotWorkClient, "summaries">, botId: string, ids: readonly string[], isCurrent: () => boolean
-): Promise<Map<string, string>> {
-  const titles = new Map<string, string>()
+export function canReferenceWork(work: BotWorkSummary, projectMainThreadId?: string) {
+  const inScope = projectMainThreadId
+    ? !!work.spaceId && work.parentThreadId === projectMainThreadId
+    : !work.spaceId
+  return inScope && !work.deletionPending && !work.deletionCommitted &&
+    work.boardStatus !== "cancelled" && work.boardStatus !== "todo" &&
+    (!work.conversation || work.conversation.state === "bound")
+}
+
+export type BotWorkCard = { title: string; reference?: BotWorkReference }
+
+export async function loadBotWorkCards(
+  works: Pick<BotWorkClient, "summaries">, botId: string, ids: readonly string[], isCurrent: () => boolean,
+  projectMainThreadId?: string
+): Promise<Map<string, BotWorkCard>> {
+  const cards = new Map<string, BotWorkCard>()
   for (let offset = 0; offset < ids.length && isCurrent(); offset += 40) {
     const batch = ids.slice(offset, offset + 40)
     const summaries = await works.summaries(botId, batch, true)
     for (const summary of summaries) {
-      if (summary.botId === botId && batch.includes(summary.id)) titles.set(summary.id, summary.title)
+      if (summary.botId !== botId || !batch.includes(summary.id)) continue
+      if (projectMainThreadId && (!summary.spaceId || summary.parentThreadId !== projectMainThreadId)) continue
+      const { id, threadId, parentThreadId, title } = summary
+      const reference = projectMainThreadId && canReferenceWork(summary, projectMainThreadId)
+        ? { botId, workId: id, threadId, parentThreadId, title } : undefined
+      cards.set(id, { title, reference })
     }
   }
-  return titles
+  return cards
 }
 
 /** Only verified Runtime tool results produce a work navigation card, never assistant prose. */

@@ -22,8 +22,9 @@ afterEach(() => vi.unstubAllGlobals())
 it.each([
   { selectedOld: true, failed: false },
   { selectedOld: false, failed: false },
-  { selectedOld: false, failed: true }
-])("refreshes loaded old results without inserting unloaded history: %o", async ({ selectedOld, failed }) => {
+  { selectedOld: false, failed: true },
+  { selectedOld: false, failed: false, projectThread: "bot-space-alpha" }
+])("refreshes loaded old results without inserting unloaded history: %o", async ({ selectedOld, failed, projectThread }) => {
   hooks.states = []
   hooks.index = 0
   vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })
@@ -43,7 +44,7 @@ it.each([
     exchangeHistory: history, exchange,
     subscribe: (callback: () => void) => { changed = callback; return () => {} }
   } as unknown as BotClient
-  const hook = useBotExchange(client, "a", selectedOld ? "old" : "new-0")
+  const hook = useBotExchange(client, "a", selectedOld ? "old" : "new-0", undefined, undefined, projectThread)
   const cleanup = hooks.effect!()
   try {
     await vi.waitFor(() => expect(hooks.states[2]).toBe(false))
@@ -55,6 +56,7 @@ it.each([
     await vi.waitFor(() => expect(hooks.states[0].messages.find((m: { id: string }) => m.id === "old:1")?.message).toBe("LATE_FINAL"))
     expect(hooks.states[0].messages.filter((m: { id: string }) => m.id === "old:0")).toHaveLength(1)
     expect(history).toHaveBeenCalledTimes(selectedOld ? 3 : 4)
+    for (const call of history.mock.calls) expect(call.at(-1)).toBe(projectThread)
     expect(exchange).not.toHaveBeenCalled()
   } finally { cleanup?.() }
 })

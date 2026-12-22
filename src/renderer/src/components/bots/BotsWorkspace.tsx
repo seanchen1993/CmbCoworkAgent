@@ -2754,6 +2754,11 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           ) : selectedProjectId ? (
             <BoardBotConversation key={selectedProjectId} embedded showProjectOwner client={client}
               destination={{ kind: "project", projectId: selectedProjectId }}
+              onOpenBot={openPrivateMain}
+              onOpenGroup={(id, source) => {
+                if (source === "zhaohu") openImConversation(id)
+                else updateView({ groupId: id, selectedId: null, groupDetailTab: "details", destination: null })
+              }}
               onOpenWork={destination => updateView({ destination })}
               onRequestBindBot={() => updateView({ surface: "board", boardEnabled: true, boardScope: "project",
                 boardProjectId: selectedProjectId, boardProjectTab: "overview", destination: null })} />

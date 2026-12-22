@@ -30,7 +30,7 @@ import {
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "./bot-conversation-draft"
-import { botThreadDraftKey, clearBotWorkDrafts, FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
+import { botThreadDraftKey, clearBotWorkDrafts, FILE_JOB_DRAFT_PREFIX, projectBotDraftId } from "./bot-draft-storage"
 import { ComposerFileJobs, holdsFileJob, matchesDraftJob } from "./composer-file-jobs"
 import { imageComposerSource } from "./image-outbox"
 import { InlineComposerSession } from "./inline-composer-session"
@@ -1477,6 +1477,30 @@ it("parks text, files, mentions and skill atomically when switching quoted work 
   expect(cold.state()).toMatchObject({ draftInput: "", draftAttachments: [] })
   expect(referenceBotConversationDraft(cold.context, "local", b)).toBeNull()
   expect(cold.state().draftInput).toBe("B 的补充")
+})
+
+it("parks project references under their project thread without touching the same Bot's private drafts", () => {
+  const a = { botId: "b", workId: "a", parentThreadId: "p", threadId: "ta", title: "A" }
+  const b = { ...a, workId: "b", threadId: "tb", title: "B" }
+  const personal = fixture()
+  personal.actions.setDraftInput("个人草稿")
+  saveBotConversationDraft(personal.context, "local", "b", "personal")
+  const project = fixture()
+  const key = projectBotDraftId("p")
+  const leave = bindBotConversationDraft(project.context, "local", "b", "p", vi.fn(), key)
+  expect(referenceBotConversationDraft(project.context, "local", a, "p")).toBeNull()
+  expect(project.state().draftInput).toBe("")
+  project.actions.setDraftInput("项目草稿 A")
+  expect(referenceBotConversationDraft(project.context, "local", b, "p")).toBeNull()
+  project.actions.setDraftInput("项目草稿 B")
+  leave()
+  pruneBotConversationDrafts("local", ["b"])
+  expect(loadBotConversationDraft("local", "b", key).draft).toMatchObject({ text: "项目草稿 B", workReference: b })
+  const cold = fixture()
+  expect(referenceBotConversationDraft(cold.context, "local", a, "another")).toContain("所属项目")
+  expect(referenceBotConversationDraft(cold.context, "local", a, "p")).toBeNull()
+  expect(cold.state()).toMatchObject({ draftInput: "项目草稿 A", draftBotWorkReference: a })
+  expect(loadBotConversationDraft("local", "b").draft).toMatchObject({ text: "个人草稿" })
 })
 
 it("does not clear the editor if parking a reference fails", () => {

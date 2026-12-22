@@ -14,11 +14,13 @@ import { useBoardRead, useProjectBotConfig } from "../task-board/use-task-board"
 import { ProjectZhaohuBadge } from "../task-board/ProjectZhaohuBadge"
 
 export function BoardBotConversation({
-  client, destination, onOpenWork, onReturn, returnLabel, embedded, hideProjectHeader, showProjectOwner, projectName, onRequestBindBot
+  client, destination, onOpenWork, onOpenBot, onOpenGroup, onReturn, returnLabel, embedded, hideProjectHeader, showProjectOwner, projectName, onRequestBindBot
 }: {
   client: BotClient
   destination: BotConversationDestination
   onOpenWork(destination: BotConversationDestination): void
+  onOpenBot?(botId: string): void
+  onOpenGroup?(groupId: string, source?: "app" | "zhaohu"): void
   onReturn?: () => void
   returnLabel?: string
   embedded?: boolean
@@ -70,10 +72,11 @@ export function BoardBotConversation({
       if (!disposed) setThreadError({ botId: configuredBotId, message: botErrorMessage(cause, "无法打开项目主会话。") })
     })
     return () => { disposed = true }
-  }, [client, projectId, configuredBotId, attempt])
+  }, [client, projectId, configuredBotId, config.value?.spaceId, attempt])
 
   const item: BotWorkItem | undefined = work.value
-  const project = thread?.projectId === projectId && thread?.botId === configuredBotId ? thread : undefined
+  const project = projectId && thread?.projectId === projectId && thread.botId === configuredBotId &&
+    thread.spaceId === config.value?.spaceId ? thread : undefined
   const threadId = item?.threadId ?? project?.threadId
   const botId = item?.botId ?? project?.botId
   const bot = snapshot?.bots.find(candidate => candidate.id === botId)
@@ -157,6 +160,7 @@ export function BoardBotConversation({
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <BotConversation key={threadId} bot={bot} work={item} projectConversation={project}
           client={conversationClient} workRevision={snapshot.revision} bots={snapshot.bots}
+          groups={snapshot.groups} imGroups={snapshot.imConversations} onOpenBot={onOpenBot} onOpenGroup={onOpenGroup}
           projectGroup={projectGroup} projectGroupBound={Boolean(groupChannel)}
           schedules={snapshot.schedules} tasks={snapshot.tasks.filter(task => task.threadId === threadId)}
           backgroundBusy={snapshot.backgroundThreads?.includes(threadId) === true}
