@@ -487,6 +487,7 @@ try {
 
   // Scenario 3: Creation page with uploaded requirement attachment + Market Overlay download + form preservation
   await page.getByRole("button", { name: "进入新建设计", exact: true }).click()
+  await page.getByRole("button", { name: "高级设置" }).click()
   await page.getByRole("button", { name: "上传需求文件", exact: true }).click()
   await page.getByRole("button", { name: "选择文件", exact: true }).click()
   await page.getByText("需求规格.md", { exact: true }).waitFor()
@@ -572,6 +573,7 @@ try {
 
   // Selecting repaired v1.2.0 in creation view -> uninstalling it in overlay clears stale selection
   await page.getByRole("button", { name: "进入新建设计", exact: true }).click()
+  await page.getByRole("button", { name: "高级设置" }).click()
   const repairedV120 = localStore.listAllSystemInfos().find((s) => s.marketVersion === "1.2.0")!
   const pickerSelect = page.getByLabel("测试直接切换系统版本")
   await pickerSelect.locator(`option[value="${repairedV120.id}"]`).waitFor({ state: "attached" })

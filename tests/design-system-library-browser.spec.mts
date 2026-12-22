@@ -120,6 +120,7 @@ try {
   })
   const address = server.address() as import("node:net").AddressInfo
   await page.goto(`http://127.0.0.1:${address.port}`)
+  await page.getByRole("button", { name: "高级设置" }).click()
   await page.getByRole("button", { name: "选择设计系统", exact: true }).click()
   await page.getByRole("button", { name: "复制到我的并编辑", exact: true }).click()
   await page.getByRole("textbox", { name: "名称", exact: true }).fill("我的品牌规范")

@@ -40,6 +40,7 @@ interface CanvasImportFixture {
   navigation: string[]
   interactions: string[]
   picks: number
+  figRequest?: Record<string, unknown>
   stages: Array<{ requestId: string; source: CanvasDomSource; workspacePath?: string; workspaceParentPath?: string; split?: { mode: string } }>
   commits: CanvasDomImportCommit[]
   cancelled: string[]
@@ -558,6 +559,10 @@ try {
           onStatus: () => () => {},
           onJobProgress: () => () => {},
           cancelJob: async () => {},
+          stageImport: async (request: Record<string, unknown>) => {
+            canvasImport.figRequest = request
+            return null // Cancel the native picker.
+          },
           stagePixsoImport: async ({ requestId, file }: CanvasPixsoImportRequest) => {
             if (!file || new TextDecoder().decode(file.bytes) !== "[]") throw new Error("Missing Pixso file bytes")
             return {
@@ -1364,6 +1369,8 @@ try {
       await page.getByRole("button", { name: "新建设计" }).first().click()
     }
     const chooseSystem = async () => {
+      await page.getByRole("radio", { name: "增量设计" }).check()
+      await page.getByRole("button", { name: "高级设置" }).click()
       await page.getByRole("button", { name: /^(选择|更换)设计系统$/ }).click()
       await page.getByRole("dialog", { name: "选择设计系统" }).getByRole("button", { name: /财富管理/ }).click()
       await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
@@ -2308,7 +2315,9 @@ try {
     console.log("CREATION BODY", (await page.locator("body").innerText()).slice(-1800)); throw error
   })
   assert.equal(await page.getByText("选择新建设计方式").count(), 0, "new designs use a full page")
-  await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
+  await page.getByRole("button", { name: "高级设置" }).click()
+  await page.getByText("暂不使用设计系统", { exact: true }).waitFor()
+  await page.getByRole("button", { name: "选择设计系统", exact: true }).click()
   await page.getByRole("dialog", { name: "选择设计系统", exact: true }).getByRole("button", { name: /财富管理/ }).click()
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
   await page.getByRole("button", { name: "选择目录", exact: true }).click()
@@ -2318,9 +2327,23 @@ try {
   await page.getByRole("button", { name: "下一页模板" }).click()
   await page.getByRole("button", { name: "选择模板 5模板预览", exact: true }).click()
   await page.getByRole("button", { name: "上一页模板" }).click()
+  const format = page.getByRole("group", { name: "输出格式" })
+  assert.equal(await format.getByRole("button", { name: "矢量图" }).isDisabled(), true)
+  await page.getByRole("radio", { name: "增量设计" }).check()
+  assert.equal(await format.count(), 0)
+  await page.getByRole("button", { name: /Figma 设计稿/ }).click()
+  const figRequest = await page.evaluate(() => window.canvasImport.figRequest)
+  assert.deepEqual(Object.keys(figRequest!).sort(), ["requestId", "workspaceParentPath"])
+  assert.equal(figRequest?.workspaceParentPath, "/workspace/selected")
+  await page.getByRole("button", { name: /导入 HTML \/ ZIP/ }).click()
+  await page.getByRole("dialog", { name: "确认导入 HTML / ZIP" })
+    .getByRole("button", { name: "取消", exact: true }).click()
+  assert.equal(manager.list().length, originalCount, "cancelled imports do not create sessions")
+  assert.equal(await page.getByRole("button", { name: "进入设计", exact: true }).count(), 0)
   await page.getByRole("button", { name: "从网页导入", exact: false }).click()
   await page.getByRole("textbox", { name: "浏览器地址栏" }).waitFor()
   await page.getByRole("region", { name: "选择当前网页的用途" }).getByRole("button", { name: "取消", exact: true }).click()
+  await page.getByRole("radio", { name: "纯新增" }).check()
   assert.equal(
     await page.getByText("模板：模板 5", { exact: false }).count(),
     1,
@@ -2331,6 +2354,9 @@ try {
     console.log("REQUIREMENT FILE BODY", (await page.locator("body").innerText()).slice(-2500))
     throw error
   })
+  const settings = page.getByRole("button", { name: "高级设置" })
+  await settings.click()
+  assert.match(await settings.innerText(), /财富管理.*模板：模板 5.*需求：.*目录：selected/)
   await page.getByRole("button", { name: "进入设计", exact: false }).click()
   await page.locator("textarea").first().waitFor()
   const createdId = await page.evaluate(() => localStorage.getItem("design_last_session"))
@@ -2431,6 +2457,7 @@ try {
   // Opening the browser only presents confirmation. Capture requires the primary action.
   await page.getByTitle("返回历史记录").click()
   await page.getByRole("button", { name: "新建设计" }).first().click()
+  await page.getByRole("radio", { name: "增量设计" }).check()
   const beforeCancelledImport = manager.list().length
   const openReference = async () => {
     await page.getByRole("button", { name: /从网页导入/ }).click()
@@ -2839,9 +2866,11 @@ try {
   if (process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
   await page.getByTitle("返回历史记录").click()
   await page.getByRole("button", { name: "新建设计" }).first().click()
-  await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
+  await page.getByRole("button", { name: "高级设置" }).click()
+  await page.getByRole("button", { name: "选择设计系统", exact: true }).click()
   await page.getByRole("dialog", { name: "选择设计系统", exact: true }).getByRole("button", { name: /财富管理/ }).click()
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
+  await page.getByRole("radio", { name: "增量设计" }).check()
   await page.getByRole("button", { name: /导入 HTML/ }).click()
   const htmlImport = page.getByRole("dialog", { name: "确认导入 HTML / ZIP" })
   assert.equal(await htmlImport.getByRole("textbox", { name: "设计稿名称" }).inputValue(), "fixture")
@@ -2875,6 +2904,7 @@ try {
   assert.equal(manager.get(originalHtmlId).state.html, originalHtml.state.html)
   await page.getByTitle("返回历史记录").click()
   await page.getByRole("button", { name: "新建设计" }).first().click()
+  await page.getByRole("radio", { name: "增量设计" }).check()
   await page.getByRole("button", { name: "原型压缩包", exact: false }).click()
   const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
   const dropZone = pixso.getByRole("button", { name: "拖拽文件到此处，或点击选择" })
@@ -2897,6 +2927,7 @@ try {
   await page.getByTestId("design-canvas-host").waitFor()
   const pixsoId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   assert.equal(manager.get(pixsoId).state.canvas?.source, "pixso_zip")
+  assert.equal(manager.get(pixsoId).state.selectedDesignSystemId, null, "a new import must not inherit the previous design system")
   assert.equal(manager.get(pixsoId).meta.kind, "canvas")
   assert.equal(manager.get(pixsoId).meta.title, "Pixso 导入稿")
   await page.getByRole("button", { name: "插入 Pixso 设计", exact: true }).click()
@@ -2908,15 +2939,18 @@ try {
   await insertPixso.waitFor({ state: "hidden" })
   await page.getByTitle("返回历史记录").click()
   await page.getByRole("button", { name: "新建设计" }).first().click()
-  await page.getByRole("button", { name: "返回设计历史", exact: true }).click()
+  await page.getByRole("radio", { name: "增量设计" }).check()
+  await page.getByRole("button", { name: /从设计历史继续/ }).click()
   await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
   await page.reload()
   await page.getByRole("heading", { name: "新建设计", exact: true }).waitFor().catch(async (error) => {
     console.log("RELOAD BODY", (await page.locator("body").innerText()).slice(-1800));
     console.log("LAST", await page.evaluate(() => localStorage.getItem("design_last_session"))); throw error
   })
+  await page.getByRole("button", { name: "高级设置" }).click()
   await page.getByRole("button", { name: "上传模板", exact: true }).click()
   await page.getByRole("button", { name: "选择 HTML / ZIP", exact: true }).click()
+  await page.getByRole("button", { name: "选择已有需求", exact: true }).click()
   await page.getByRole("combobox").filter({ hasText: "请选择命名空间" }).click()
   await page
     .getByRole("option", { name: /Mock 开发组 A/ })
@@ -2928,17 +2962,21 @@ try {
   await page.locator("textarea").first().waitFor()
   const uploadId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   const uploadSelection = manager.get(uploadId).state.creationSelection!
+  assert.equal(uploadSelection.designSystemId, null, "loading the catalog must not select a design system")
   assert.equal(uploadSelection.template.mode, "upload")
   assert.match(uploadSelection.template.html!, /HTML 导入页面/)
   assert.equal(uploadSelection.requirement.namespaceId, "ns-wplus")
   assert.equal(uploadSelection.requirement.requirement?.code, "P2603-2406")
   await page.getByTitle("返回历史记录").click()
   await page.getByRole("button", { name: "新建设计" }).first().click()
+  await page.getByRole("button", { name: "高级设置" }).click()
   await page.getByRole("button", { name: "不选模板", exact: true }).click()
   await page.getByRole("button", { name: "不绑定需求", exact: true }).click()
   await page.getByRole("button", { name: "进入设计", exact: false }).click()
   await page.locator("textarea").first().waitFor()
   const blankId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+  assert.equal(manager.get(blankId).state.selectedDesignSystemId, null)
+  assert.equal(manager.get(blankId).meta.designSystemId, null)
   assert.equal(manager.get(blankId).state.creationSelection?.template.html, null)
   assert.equal(manager.get(blankId).state.creationSelection?.requirement.requirement, null)
   assert.equal(manager.get(blankId).state.attachedFiles, null)

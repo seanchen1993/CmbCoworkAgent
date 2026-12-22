@@ -266,14 +266,6 @@ function compareDesignSystemsForDisplay(a: DesignSystemInfo, b: DesignSystemInfo
   return a.name.localeCompare(b.name, "zh-CN")
 }
 
-function getDefaultDesignSystemId(systems: DesignSystemInfo[]): string | null {
-  return (
-    systems.find((system) => system.id === "neutral-modern" && !system.removedFromPicker)?.id ??
-    systems.find((system) => !system.removedFromPicker && system.isLatest !== false)?.id ??
-    null
-  )
-}
-
 function getSessionKindLabel(
   kind: DesignSessionKind | DesignSourceInfo["kind"] | undefined
 ): string {
@@ -1356,7 +1348,6 @@ export function DesignView({
   const [modelDialogSelectedId, setModelDialogSelectedId] = useState<string | undefined>(undefined)
   const [allSkills, setAllSkills] = useState<SkillInfo[]>([])
   const [designSystems, setDesignSystems] = useState<DesignSystemInfo[]>([])
-  const designSystemsLoaded = useRef(false)
   const [systemLibrary, setSystemLibrary] = useState<{
     mode: DesignSystemLibraryMode
     id?: string | null
@@ -2025,13 +2016,10 @@ export function DesignView({
   const loadDesignSystems = useCallback(async (): Promise<void> => {
     try {
       const systems = await window.api.design.listSystems()
-      const initializeSelection = !designSystemsLoaded.current
-      designSystemsLoaded.current = true
       setDesignSystems(systems)
-      setCreateDesignSystemId((prev) => {
-        if (prev && systems.some((system) => system.id === prev && !system.removedFromPicker)) return prev
-        return initializeSelection ? getDefaultDesignSystemId(systems) : null
-      })
+      setCreateDesignSystemId((prev) =>
+        systems.some((system) => system.id === prev && !system.removedFromPicker) ? prev : null
+      )
     } catch {
       setDesignSystems([])
       setCreateDesignSystemId(null)
@@ -2051,7 +2039,7 @@ export function DesignView({
     setCurrentSessionId(null)
     setWorkspaceParentPath(undefined)
     setCreationPageOpen(true)
-    if (pending.systemLocalId) setCreateDesignSystemId(pending.systemLocalId)
+    setCreateDesignSystemId(pending.systemLocalId ?? null)
     refreshMarketAssets()
   }, [designMarketCreateNonce, refreshMarketAssets, setCurrentSessionId])
 
@@ -5663,6 +5651,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     return (
       <>
         <DesignCreationPage
+          hasHistory={sessionIndex.length > 0}
           onBack={() => { canvasCreation.current = null; setCanvasBusy(false); cancelImports(); setCreationPageOpen(false) }}
           workspaceParentPath={workspaceParentPath ?? null}
           workspaceLoading={workspaceLoading}
@@ -5676,7 +5665,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             setMarketOverlay({ open: true, initialSystemId: systemId ?? null })
           }
           catalogRevision={catalogRevision}
-          importingSource={pixsoProgress !== null ? "prototype_zip" : importingSource}
+          importingSource={
+            pixsoProgress !== null ? "prototype_zip" : browserImport.busy ? "url" : importingSource
+          }
           onEnterDesign={(selection) => {
             if (creatingPrompt) return
             setCreatingPrompt(true)
@@ -5691,7 +5682,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           onImportPrototypeZip={() => openPixsoImport("gallery")}
           onCreateCanvas={() => void createOfflineCanvas()}
           onImportFig={() => void stageOfflineFig()}
-          canvasBusy={canvasBusy || Boolean(figJob) || browserImport.busy}
+          canvasBusy={canvasBusy || Boolean(figJob)}
         />
         <CanvasFigImportModal stage={figStage} pendingJob={figJob} busy={figCommitting} error={figError}
           onCancel={() => clearFigImport()} onCommit={title => void confirmOfflineFig(title)} />
@@ -5720,7 +5711,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           initialPosition={galleryPosition}
           onSavePosition={setGalleryPosition}
           onOpen={openSession}
-          onNew={() => { setWorkspaceParentPath(undefined); setCreationPageOpen(true) }}
+          onNew={() => {
+            setWorkspaceParentPath(undefined)
+            setCreateDesignSystemId(null)
+            setCreationPageOpen(true)
+          }}
           onManageSystems={() => setSystemLibrary({ mode: "manage" })}
           onBrowseMarket={() => setMarketOverlay({ open: true, initialSystemId: null })}
           onDelete={deleteSession}

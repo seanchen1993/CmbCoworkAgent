@@ -30,9 +30,10 @@ const fixture = await build({
       window.themeEvents = []
       window.blockAttach = true
       window.api = {
+        file: { select: async () => ({ error: "无法读取测试需求文件" }) },
         design: {
           sessions: {},
-          listTemplates: async () => [],
+          listTemplates: async () => [{ path: "demo", name: "首页", previewHtml: "<p>首页</p>", previewImageDataUrl: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E" }],
           listImportedTemplates: async () => [],
           canvas: {
             attach: async (value) => {
@@ -63,6 +64,7 @@ const fixture = await build({
       let releaseDrawer
       function Fixture() {
         const [screen, setScreen] = useState("create")
+        const [importing, setImporting] = useState(null)
         const [session, setSession] = useState(null)
         const [modal, setModal] = useState(false)
         const [menu, setMenu] = useState(false)
@@ -85,14 +87,16 @@ const fixture = await build({
             onBack={() => setScreen("gallery")} onEnterDesign={(selection) => { window.creationSelection = selection }}
             workspaceParentPath="/local" workspaceLoading={false} onSelectWorkspace={() => {}}
             designSystemGroups={[]} selectedDesignSystemId={null} onDesignSystemChange={() => {}}
-            onOpenSystemLibrary={() => {}} importingSource={null}
-            onImportUrl={() => {}} onImportHtml={() => {}} onImportPrototypeZip={() => setPixso(true)}
+            onOpenSystemLibrary={() => {}} importingSource={importing}
+            onImportUrl={(...args) => { window.importArgs = args; setImporting("url") }}
+            onImportHtml={() => {}} onImportPrototypeZip={() => setPixso(true)}
             onImportFig={() => setModal(true)}
             onCreateCanvas={() => {
               setSession({ id:"ds_canvas_fixture", kind:"canvas", title:"本地组件", createdAt:1, updatedAt:1,
                 canvas:{ source:"blank", revision:1, previewRevision:1 } })
               setScreen("canvas")
             }} />}
+          {importing && <button onClick={() => setImporting(null)}>取消模拟导入</button>}
           {screen === "gallery" && <DesignGallery sessionIndex={session ? [session] : []}
             onOpen={() => setScreen("canvas")} onNew={() => setScreen("create")} onDelete={() => {}}
             workspaceParentPath="/local" workspaceLoading={false} onSelectWorkspace={() => {}} onManageSystems={() => {}} />}
@@ -150,6 +154,21 @@ async function verifyCanvas(page: Page): Promise<void> {
   })
   await page.goto(origin)
   const output = page.getByRole("group", { name: "输出格式" })
+  const advanced = page.getByRole("button", { name: "高级设置" })
+  const fresh = page.getByRole("radio", { name: "纯新增" })
+  const incremental = page.getByRole("radio", { name: "增量设计" })
+  const enter = page.getByRole("button", { name: "进入设计", exact: true })
+  assert.equal(await fresh.isChecked(), true)
+  assert.equal(await advanced.getAttribute("aria-expanded"), "false")
+  assert.equal(await output.count(), 0)
+  assert.equal(await page.getByRole("button", { name: /从网页导入/ }).count(), 0)
+  await enter.click()
+  const initial = await page.evaluate(() => Reflect.get(window, "creationSelection"))
+  assert.equal(initial.outputMode, "html")
+  assert.equal(initial.template.mode, "none")
+  assert.equal(initial.requirement.mode, "none")
+  await advanced.press("Space")
+  assert.equal(await advanced.getAttribute("aria-expanded"), "true")
   await output.getByRole("button", { name: "矢量图" }).click()
   assert.equal(
     await output.getByRole("button", { name: "矢量图" }).getAttribute("aria-pressed"),
@@ -160,12 +179,55 @@ async function verifyCanvas(page: Page): Promise<void> {
     await page.evaluate(() => Reflect.get(window, "creationSelection").outputMode),
     "vector"
   )
+  await page.getByRole("button", { name: "选择模板", exact: true }).click()
+  await page.getByRole("button", { name: "选择首页模板预览" }).click()
+  assert.equal(await output.getByRole("button", { name: "矢量图" }).isDisabled(), true)
+  await enter.click()
+  assert.equal(
+    await page.evaluate(() => Reflect.get(window, "creationSelection").outputMode),
+    "html"
+  )
+  await page.getByRole("button", { name: "不选模板" }).click()
+  assert.equal(
+    await output.getByRole("button", { name: "矢量图" }).getAttribute("aria-pressed"),
+    "true"
+  )
   await output.getByRole("button", { name: "HTML" }).click()
   await page.getByRole("button", { name: "进入设计", exact: true }).click()
   assert.equal(
     await page.evaluate(() => Reflect.get(window, "creationSelection").outputMode),
     "html"
   )
+  await page.getByRole("button", { name: "上传需求文件" }).click()
+  await page.getByRole("button", { name: "选择文件", exact: true }).click()
+  await advanced.click()
+  await page.getByRole("alert").filter({ hasText: "无法读取测试需求文件" }).waitFor()
+  await advanced.click()
+  await page.getByRole("button", { name: "不绑定需求" }).click()
+  await page.getByRole("button", { name: "上传模板" }).click()
+  await advanced.press("Enter")
+  assert.equal(await enter.isDisabled(), true)
+  assert.equal(await page.getByRole("button", { name: "新建空白画布" }).isEnabled(), true)
+  await page.getByRole("alert").filter({ hasText: "选择模板" }).waitFor()
+  await fresh.press("ArrowRight")
+  assert.equal(await incremental.isChecked(), true)
+  assert.equal(await page.getByRole("alert").count(), 0)
+  assert.equal(await page.getByRole("button", { name: /从设计历史继续/ }).count(), 0)
+  assert.equal(await enter.count(), 0)
+  const web = page.getByRole("button", { name: /从网页导入/ })
+  await web.click()
+  assert.deepEqual(await page.evaluate(() => Reflect.get(window, "importArgs")), [])
+  assert.equal(await web.getAttribute("aria-busy"), "true")
+  const back = page.getByRole("button", { name: "返回设计历史" })
+  assert.equal(await back.isDisabled(), true)
+  assert.equal(await fresh.isDisabled(), true)
+  assert.equal(await page.getByRole("button", { name: /导入 HTML/ }).isDisabled(), true)
+  await page.getByRole("button", { name: "取消模拟导入" }).click()
+  assert.equal(await back.isEnabled(), true)
+  await incremental.press("ArrowLeft")
+  assert.equal(await enter.isDisabled(), true)
+  assert.equal(await advanced.getAttribute("aria-expanded"), "false")
+  await incremental.check()
   await page.getByRole("button", { name: /原型压缩包/ }).click()
   const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
   await pixso.getByText("支持 Pixso 导出的 .zip 压缩包或 .json 文件。").waitFor()
@@ -202,9 +264,11 @@ async function verifyCanvas(page: Page): Promise<void> {
   assert.equal(await gradient.getByRole("button", { name: /删除色标/ }).count(), 3)
   await page.getByRole("button", { name: "关闭 HTML 渐变测试", exact: true }).click()
   await gradient.waitFor({ state: "detached" })
+  await incremental.check()
   await page.getByRole("button", { name: /导入 .fig 到画布/ }).click()
   await page.getByRole("dialog").waitFor()
   await page.getByRole("button", { name: "关闭对话框" }).click()
+  await fresh.check()
   await page.getByRole("button", { name: /新建空白画布/ }).click()
   const host = page.getByTestId("design-canvas-host").and(page.locator(".design-chrome-canvas-preview"))
   await host.waitFor()
