@@ -23,18 +23,18 @@ export type PopoverMode =
       skills: SkillMetadata[]
     }
 
-export const BOT_WORK_SLASH_COMMANDS: SlashCommandItem[] = [
-  BUILTIN_BROWSER_COMMAND,
-  {
-    id: "compact",
-    title: "压缩上下文",
-    command: "/compact",
-    usage: "/compact [压缩要求]",
-    description: "整理当前对话，可指定要保留的内容",
-    insertText: COMPACT_COMMAND_PREFIX,
-    keywords: ["compact", "压缩", "上下文", "摘要", "总结"]
-  }
-]
+const COMPACT_COMMAND: SlashCommandItem = {
+  id: "compact",
+  title: "压缩上下文",
+  command: "/compact",
+  usage: "/compact [压缩要求]",
+  description: "整理当前对话，可指定要保留的内容",
+  insertText: COMPACT_COMMAND_PREFIX,
+  keywords: ["compact", "压缩", "上下文", "摘要", "总结"]
+}
+
+// Bot-managed threads use bot_browser. The workbench browser shortcut is desktop-only.
+export const BOT_WORK_SLASH_COMMANDS = [COMPACT_COMMAND]
 
 const GENERAL_SLASH_COMMANDS: SlashCommandItem[] = [
   {
@@ -46,7 +46,8 @@ const GENERAL_SLASH_COMMANDS: SlashCommandItem[] = [
     insertText: "/goal ",
     keywords: ["goal", "目标", "长期任务", "自动续跑", "完成条件"]
   },
-  ...BOT_WORK_SLASH_COMMANDS
+  BUILTIN_BROWSER_COMMAND,
+  COMPACT_COMMAND
 ]
 
 export const BTW_SLASH_COMMANDS: SlashCommandItem[] = [

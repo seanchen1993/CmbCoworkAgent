@@ -8,6 +8,7 @@ import { BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PRE
  */
 
 import {
+  BOT_WORK_SLASH_COMMANDS,
   buildSlashPopoverMode,
   findInlineSlashQuery,
   isBareGoalSlashCommandInput,
@@ -114,14 +115,14 @@ function testManagedSurfaceKeepsSkillsWithoutDesktopControlCommands(): void {
     input: "/",
     skills,
     skillSelected: false,
-    generalCommands: [BUILTIN_BROWSER_COMMAND]
+    generalCommands: BOT_WORK_SLASH_COMMANDS
   })
   assertEqual(mode.kind, "slash", "managed composer still supports slash selection")
   if (mode.kind !== "slash") return
   assertArrayEqual(
     mode.commands.map((item) => item.id),
-    [BUILTIN_BROWSER_COMMAND_ID],
-    "managed commands must not expose the desktop Goal control plane"
+    ["compact"],
+    "Bot tasks support compaction without desktop Goal or browser commands"
   )
   assertEqual(mode.skills.length, 3, "managed composer retains available skills")
 }

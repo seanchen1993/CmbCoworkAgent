@@ -6650,7 +6650,7 @@ export function ChatContainer({
     generalCommands: managedTurn?.textOnlyReason
       ? []
       : managedTurn || surface === "bot"
-        ? managedTurn?.manualCompactionWorkId ? BOT_WORK_SLASH_COMMANDS : [BUILTIN_BROWSER_COMMAND]
+        ? managedTurn?.manualCompactionWorkId ? BOT_WORK_SLASH_COMMANDS : []
         : surface === "btw" ? SIDE_COMPOSER_SLASH_COMMANDS : btwAvailable ? BTW_SLASH_COMMANDS : undefined
   })
   const loadMoreWorkspaceMentionFiles = useCallback(

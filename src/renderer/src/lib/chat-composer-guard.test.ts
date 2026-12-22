@@ -1507,7 +1507,7 @@ describe("Chat composer rendered decision guards", () => {
     }
     const surface = "bot"
     expect(bindSideSubmit({ surface, managedTurn, input: "/" }).slashMode).toMatchObject({
-      kind: "slash", commands: [{ id: BUILTIN_BROWSER_COMMAND.id }, { id: "compact" }]
+      kind: "slash", commands: [{ id: "compact" }]
     })
     const chat = bindSideSubmit({
       input, surface, managedTurn, compactContext, setInput,
@@ -1519,9 +1519,21 @@ describe("Chat composer rendered decision guards", () => {
     expect(setInput).toHaveBeenCalledExactlyOnceWith("")
   })
 
+  it.each([undefined, {}, { ownerConversation: true }, { manualCompactionWorkId: "work-1" },
+    { manualCompactionWorkId: "work-1", ownerConversation: true }])(
+    "does not offer the workbench browser on Bot surfaces: %j", managedTurn => {
+      for (const input of ["/browser", "/内置浏览器", "/网页操作"]) {
+        const { slashMode } = bindSideSubmit({ surface: "bot", managedTurn, input })
+        expect(slashMode).toMatchObject({ kind: "slash", commands: [] })
+      }
+    }
+  )
+
   it.each([{}, { ownerConversation: true }, { mentionOptions: { bots: [], groups: [] } }])(
     "keeps /compact out of other Bot composers: %j", async managedTurn => {
       const compactContext = vi.fn()
+      expect(bindSideSubmit({ surface: "bot", managedTurn, input: "/" }).slashMode)
+        .toMatchObject({ kind: "slash", commands: [] })
       const chat = bindSideSubmit({ surface: "bot", managedTurn, input: "/compact", compactContext })
       expect(chat.slashMode).toMatchObject({ kind: "slash", commands: [] })
       expect(await chat.submit({ preventDefault: vi.fn() })).toBeUndefined()
