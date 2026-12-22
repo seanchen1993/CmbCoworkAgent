@@ -43,7 +43,7 @@ async function pending(multiple: boolean, group = false, resultConfirmation = fa
   const question = { id: "format", header: "格式", question: "选择格式", allowMultiple: multiple || undefined,
     options: [{ label: "CSV", description: "数据" }, { label: "JSON", description: "结构" }] }
   const result = requestUserInput({ threadId, questions: [question], allowDeferredRenderer: true,
-    ...(resultConfirmation ? { kind: "bot_result_confirmation" as const, originalGroupSenderOnly: true } : {}) })
+    ...(resultConfirmation ? { kind: "bot_result_confirmation" as const, originalGroupSenderOnly: group } : {}) })
   void result.catch(() => {})
   await vi.waitFor(() => expect(notices).toHaveLength(1))
   const request = getPendingUserInputForThread(threadId)!
@@ -80,6 +80,28 @@ it.each([false, true])("accepts one or several real Bot multi choices through ca
     expect(ctx.submitted).toHaveLength(1)
     ctx.service.dispose()
   }
+})
+
+it("skips a blank submitted private question but keeps malformed choices and result approvals open", async () => {
+  const ctx = await pending(true)
+  expect(await ctx.card("1,1")).toContain("不重复")
+  expect(await ctx.service.resolveCardAnswers({
+    principalId: "p", conversationKey: "c", requestId: ctx.request.requestId,
+    feedback: [{ key: "unrelated", value: "1" }]
+  })).toContain("无法识别")
+  expect(getPendingUserInputForThread(ctx.request.threadId)).toEqual(ctx.request)
+  expect(await ctx.card("  ", "  ")).toContain("已全部跳过")
+  await expect(ctx.result).resolves.toMatchObject({ ignored: true, answers: {} })
+  expect(await ctx.answer("1")).toContain("不存在")
+  expect(ctx.submitted).toHaveLength(1)
+  ctx.service.dispose()
+
+  const approval = await pending(false, false, true)
+  expect(await approval.card("")).toContain("没有作答")
+  expect(approval.submitted).toHaveLength(0)
+  expect(getPendingUserInputForThread(approval.request.threadId)).toEqual(approval.request)
+  expect(await approval.card("0")).toContain("任务将继续")
+  await approval.result
 })
 
 it("rejects malformed multi answers without consuming the pending request or short code", async () => {

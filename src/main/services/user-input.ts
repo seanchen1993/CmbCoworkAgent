@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto"
+import { canSkipBlankQuestions } from "../../shared/user-input-options"
 import { BrowserWindow } from "electron"
 import type { UserInputQuestion, UserInputRequest, UserInputResponse } from "../types"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
@@ -383,7 +384,7 @@ function validMultipleChoiceResponse(
   if (!record(answers)) return false
   if (
     !request.questions.some((q) => q.allowMultiple) &&
-    !Object.values(answers).some((answer) => record(answer) && answer.type === "options")
+    !Object.values(answers).some((answer) => record(answer) && (answer.type === "options" || answer.type === "skipped"))
   )
     return true
   if (response.ignored) return Object.keys(answers).length === 0
@@ -391,6 +392,7 @@ function validMultipleChoiceResponse(
   return request.questions.every((question) => {
     const answer = answers[question.id]
     if (!record(answer) || answer.questionId !== question.id) return false
+    if (answer.type === "skipped") return canSkipBlankQuestions(request)
     if (answer.type === "other") return typeof answer.text === "string" && !!answer.text.trim()
     const matches = (option: unknown): boolean => {
       if (!record(option) || !Number.isInteger(option.optionIndex)) return false

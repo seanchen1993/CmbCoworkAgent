@@ -14,6 +14,8 @@ import {
 import { handleBotImInteractionCommand } from "./bot-interaction-command"
 import { botInteractionRoutes } from "./bot-interaction-route"
 import { imCardPublisher } from "./card-publisher"
+import { ImCardReceiptRouter } from "./card-receipt-router"
+import { createRequestUserInputTool } from "../../agent/tools/user-input-tool"
 import { imConversationStateStore } from "./conversation-state"
 import { unavailableImGatewayClient } from "./gateway-client"
 import { imRemoteUserInputService } from "./remote-user-input-service"
@@ -54,6 +56,7 @@ it("switches a group task between card and short-code answers through the Bot co
       cards.push(card)
       return { state: "accepted" as const }
     },
+    acknowledgeCardReceipt: vi.fn(async () => {}),
     updateCard: vi.fn(async () => ({ state: "accepted" as const })),
     submitReply: async (reply: RemoteImReplyV1) => {
       replies.push(reply)
@@ -174,6 +177,50 @@ it("switches a group task between card and short-code answers through the Bot co
     expect(await imRemoteUserInputService.resolveCardAnswers({
       principalId: "owner", conversationKey: group, requestId: desktopId, feedback: []
     })).toMatch(/不存在|不再/)
+
+    // A pending card alone must never release the waiting tool. The authenticated
+    // submit can omit an entire question, including both of its optional fields.
+    const router = new ImCardReceiptRouter()
+    const tool = createRequestUserInputTool({ threadId, enableBotQuestionOptions: true, allowDeferredRenderer: true })
+    for (const partial of [true, false]) {
+      const count = cards.length
+      const waiting = tool.invoke({ questions })
+      await vi.waitFor(() => expect(cards).toHaveLength(count + 1))
+      const card = cards[count]
+      expect(JSON.stringify(card.content)).toContain("提交后将跳过未填写的问题")
+      expect(card.content.at(-1)).toMatchObject({ submitButton: { submitText: "提交并继续" } })
+      const id = getPendingUserInputForThread(threadId)!.requestId
+      const receipt = {
+        schemaVersion: 1 as const, receiptId: randomUUID(), tag: card.tag, kind: card.kind,
+        interactionId: card.interactionId, principalId: "owner", conversationKey: group,
+        occurredAt: new Date().toISOString(),
+        feedback: partial ? [{ key: "q1", value: "1,2" }] : []
+      }
+      await router.handle({ ...receipt, receiptId: randomUUID(), conversationKey: "other-group" })
+      expect(getPendingUserInputForThread(threadId)?.requestId).toBe(id)
+      gateway.updateCard.mockClear()
+      await router.handle(receipt)
+      await router.handle(receipt)
+      expect(getPendingUserInputForThread(threadId)).toBeNull()
+      const response = JSON.parse(String(await waiting))
+      expect(response.requestId).toBe(id)
+      expect(gateway.updateCard).toHaveBeenCalledOnce()
+      const terminal = JSON.stringify(gateway.updateCard.mock.calls)
+      expect(terminal).not.toContain("interactive")
+      if (partial) {
+        expect(response).toMatchObject({ status: "submitted", answers: {
+          format: { type: "skipped", questionId: "format" },
+          scope: { type: "options", options: [{ label: "昨天" }, { label: "今天" }] }
+        }, message: expect.stringContaining("no selection or consent") })
+        expect(terminal).toContain("已回答 1 项，跳过 1 项")
+        expect(terminal).toContain("已跳过")
+        expect(terminal).toContain("昨天、今天")
+      } else {
+        expect(response.status).toBe("ignored")
+        expect(response.answers).toEqual({})
+        expect(terminal).toContain("已全部跳过")
+      }
+    }
   } finally {
     cancelUserInputsForThread(threadId, "测试结束")
     unregister()

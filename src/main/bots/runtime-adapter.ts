@@ -231,7 +231,9 @@ function resumedWorkInputMessage(input: NonNullable<Extract<BotTask["origin"], {
     answer: input.response.answers[question.id]
   }))
   return [
-    "用户已在任务看板回答应用重启前的问题。用以下回答继续当前任务，避免重复追问。",
+    input.response.ignored || answers.some(({ answer }) => answer?.type === "skipped")
+      ? "用户跳过了部分或全部问题。只使用已提供的回答，跳过不代表选择或授权。尽量继续任务，避免重复追问。"
+      : "用户已在任务看板回答应用重启前的问题。用以下回答继续当前任务，避免重复追问。",
     "重启前任何外部操作的完成状态须先核对，不得自动重新提交。",
     JSON.stringify(answers)
   ].join("\n")

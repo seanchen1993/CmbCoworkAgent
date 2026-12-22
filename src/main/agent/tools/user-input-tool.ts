@@ -212,7 +212,10 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
             status: "submitted",
             requestId: response.requestId,
             submittedAt: response.submittedAt,
-            answers: response.answers
+            answers: response.answers,
+            ...(Object.values(response.answers).some(answer => answer.type === "skipped")
+              ? { message: "Use the supplied answers. Skipped questions provide no selection or consent. Continue where possible without repeating them." }
+              : {})
           },
           null,
           2

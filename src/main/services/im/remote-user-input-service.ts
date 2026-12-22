@@ -1,3 +1,4 @@
+import { canSkipBlankQuestions } from "../../../shared/user-input-options"
 import { botInteractionRoutes, type WorkInputImReference } from "./bot-interaction-route"
 import { botImCardRoute, type BotImBinding } from "../../../shared/bots/im-channel"
 import { randomBytes } from "node:crypto"
@@ -348,37 +349,41 @@ export class ImRemoteUserInputService {
   }
 
   /**
-   * Submits a fully answered session. Shared by the short-code path and the
+   * Submits a completed session. Shared by the short-code path and the
    * card form so a card can never reach the runtime through weaker checks than
    * a typed answer.
    */
-  private finalizeSession(session: RemoteUserInputSession): string {
+  private finalizeSession(session: RemoteUserInputSession, closeRecovered?: (outcome: string) => void): string {
+    const skipped = Object.values(session.answers).filter(answer => answer.type === "skipped").length
+    const answered = session.request.questions.length - skipped
+    const outcome = !skipped ? "已回答" : !answered ? "已全部跳过" : `已回答 ${answered} 项，跳过 ${skipped} 项`
     const response: UserInputResponse = {
       requestId: session.request.requestId,
-      answers: { ...session.answers },
+      ...(answered ? { answers: { ...session.answers } } : { ignored: true, answers: {} }),
       submittedAt: new Date(this.dependencies.now()).toISOString()
     }
     // Claimed before the call, not after: submitResponse closes the card through
     // its synchronous removal listener while still on the stack below.
-    session.pendingCardOutcome = "已回答"
+    session.pendingCardOutcome = outcome
     const submitted = session.recovered
       ? botInteractionRoutes.workInputs?.answerRecovered?.(response, session.route.principalId, session.route.conversationKey)
       : this.dependencies.submitResponse(response, {
       notifyRenderer: true,
       ...(session.request.kind === "bot_result_confirmation" && session.route.kind === "group" ? { verifiedGroupSender: true as const } : {}),
-      reason: "已从招乎完成补充输入。"
+      reason: skipped ? `招乎提问${outcome}。` : "已从招乎完成补充输入。"
     })
     if (!submitted) {
       session.pendingCardOutcome = undefined
       this.removeSession(session.request.requestId)
       return "这项补充输入已在桌面处理或不再有效。"
     }
-    this.resolveCardFor(session, "已回答")
+    if (session.recovered) closeRecovered?.(outcome)
+    else this.resolveCardFor(session, outcome)
 
     const notice: ImRemoteUserInputAnswerNotice = {
       requestId: session.request.requestId,
       threadId: session.route.threadId,
-      message: remoteUserInputDesktopNotice()
+      message: skipped ? `招乎提问${outcome}。` : remoteUserInputDesktopNotice()
     }
     for (const listener of this.answerListeners) {
       try {
@@ -387,7 +392,7 @@ export class ImRemoteUserInputService {
         this.dependencies.warn("Remote user-input answer listener failed.", error)
       }
     }
-    return "已从招乎提交回答，任务将继续执行。"
+    return skipped ? `${outcome}，任务将继续执行。` : "已从招乎提交回答，任务将继续执行。"
   }
 
   private resolveCardFor(session: RemoteUserInputSession, outcome: string): void {
@@ -411,7 +416,7 @@ export class ImRemoteUserInputService {
                   ? answer.label
                   : answer.type === "options"
                     ? answer.options.map((option) => option.label).join("、")
-                    : answer.text
+                    : answer.type === "skipped" ? "已跳过" : answer.text
             }
           ]
         })
@@ -447,6 +452,7 @@ export class ImRemoteUserInputService {
     principalId: string
     conversationKey: string
     feedback: ReadonlyArray<{ key: string; value: string }>
+    closeRecovered?: (outcome: string) => void
   }): Promise<string> {
     // The typed path checks this first; a card must not become a way around a
     // switch the operator turned off.
@@ -474,6 +480,12 @@ export class ImRemoteUserInputService {
     if (session.request.kind === "bot_result_confirmation" && session.route.kind === "group")
       return "请由发起人使用群内的回答指令确认发送。"
     const submitted = new Map(input.feedback.map((entry) => [entry.key, entry.value]))
+    const allowSkip = canSkipBlankQuestions(session.request)
+    // Missing controls are normal on mobile. A different form must never skip this one.
+    if (allowSkip && submitted.size && !session.request.questions.some((_, index) => {
+      const key = ImRemoteUserInputService.questionKey(index)
+      return submitted.has(key) || submitted.has(key + QUESTION_OTHER_SUFFIX)
+    })) return "无法识别这次提交，请检查提问卡片。"
     const staged: Record<string, UserInputAnswer> = {}
     const missing: string[] = []
     for (const [index, question] of session.request.questions.entries()) {
@@ -486,7 +498,8 @@ export class ImRemoteUserInputService {
         ? question.allowMultiple ? selected : String(Number(selected) + 1)
         : ""
       if (!raw) {
-        missing.push(`${index + 1}. ${question.header}`)
+        if (allowSkip) staged[question.id] = { type: "skipped", questionId: question.id }
+        else missing.push(`${index + 1}. ${question.header}`)
         continue
       }
       const resolved = answerFor(question, raw)
@@ -504,7 +517,7 @@ export class ImRemoteUserInputService {
     if (this.codes.get(session.code) === session) this.codes.delete(session.code)
     Object.assign(session.answers, staged)
     session.questionIndex = session.request.questions.length
-    return this.finalizeSession(session)
+    return this.finalizeSession(session, input.closeRecovered)
   }
 
   /**
@@ -787,6 +800,7 @@ export class ImRemoteUserInputService {
       targetLabel: session.route.prefix.replace(/[\u3010\u3011]/gu, "").trim(),
       build: (tag) =>
         buildQuestionCard({
+          allowSkip: canSkipBlankQuestions(session.request),
           group: session.route.kind === "group",
           targetLabel: session.route.prefix.replace(/[\u3010\u3011]/gu, "").trim(),
           questions: this.cardQuestions(session),

@@ -233,6 +233,7 @@ export interface QuestionCardQuestion {
 }
 
 export interface QuestionCardInput {
+  allowSkip?: boolean
   group?: boolean
   targetLabel: string
   questions: ReadonlyArray<QuestionCardQuestion>
@@ -245,20 +246,8 @@ const LIST_SELECT_CUSTOM_OPTIONS = 1
 /**
  * multiSubmit: 0-单次（默认） 1-不限次数。
  *
- * Unlimited on purpose. The desktop refuses a submit for reasons the client
- * cannot see — a question left blank, the request already answered from the
- * desktop, remote answering switched off — and it says so in a message rather
- * than by replacing the card. Under the default the form is spent by that
- * first attempt, so the one reader who most needs it, the one who missed a
- * question, would be left with a dead form and only the short code.
- *
- * Safe once a submit succeeds, too: the session is gone by then, so a second
- * press is told the request is no longer waiting, and the form has already
- * been replaced by its answered card.
- *
- * 备注写的是「PC客户端支持」。A mobile client that ignores this keeps the form
- * single-use, which is what we have today — the short code stays printed under
- * every card either way.
+ * Allow another attempt on supporting clients (PC), e.g. for an invalid
+ * multi-choice number. A successful submit consumes the pending request.
  */
 const MULTI_SUBMIT_UNLIMITED = 1
 
@@ -386,6 +375,7 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
   }
 
   if (controls.length > 0) {
+    if (input.allowSkip) components.push(contentComponent(["可按需回答，提交后将跳过未填写的问题。"], 1))
     components.push({
       type: "interactive",
       id: FORM_COMPONENT_ID,
@@ -393,7 +383,7 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
       submitStatus: 0,
       multiSubmit: MULTI_SUBMIT_UNLIMITED,
       submitButton: {
-        submitText: "提交",
+        submitText: input.allowSkip ? "提交并继续" : "提交",
         actionLink: cardReceiptActionLink(input.tag)
       }
     })

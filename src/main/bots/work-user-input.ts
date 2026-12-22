@@ -1,3 +1,4 @@
+import { canSkipBlankQuestions } from "../../shared/user-input-options"
 import type { UserInputRequest, UserInputResponse } from "../types"
 import type { WorkInputProgress } from "../services/im/bot-interaction-route"
 
@@ -37,6 +38,7 @@ export function validWorkUserInputResponse(request: UserInputRequest, response: 
   return count === request.questions.length && request.questions.every(question => {
     const answer = response.answers[question.id]
     if (!answer || answer.questionId !== question.id) return false
+    if (answer.type === "skipped") return canSkipBlankQuestions(request)
     if (answer.type === "other") return Boolean(answer.text.trim())
     const matches = (option: { optionIndex: number; label: string; description: string }) => {
       const saved = question.options[option.optionIndex]

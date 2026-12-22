@@ -122,7 +122,7 @@ afterEach(() => {
 
 describe("Bot work result runtime", () => {
 
-  it.each(["option", "options", "long", "options-long", "legacy", "mismatch", "ignored"])("retains only submitted option descriptions within the existing budget (%s)", kind => {
+  it.each(["option", "options", "long", "options-long", "legacy", "mismatch", "ignored", "partial"])("retains only submitted option descriptions within the existing budget (%s)", kind => {
     const options = [
       { label: "方式 A", description: kind.includes("long") ? "CSV无表头".repeat(40) : "输出 CSV，不含标题行" },
       { label: "方式 B", description: "附上失败记录" },
@@ -135,9 +135,12 @@ describe("Bot work result runtime", () => {
     const process = projectWorkResultProcess({ messages: [
       { id: "request", role: "user", content: "Original task", created_at: new Date(1) },
       { id: "ask", role: "assistant", content: "", created_at: new Date(2), tool_calls: [{ id: "question", name: "request_user_input",
-        args: { questions: [{ id: "format", question: "交付格式？", options }] } }] },
+        args: { questions: [{ id: "format", question: "交付格式？", options },
+          ...(kind === "partial" ? [{ id: "extra", question: "其他要求？", options }] : [])] } }] },
       { id: "answer", role: "tool", tool_call_id: "question", name: "request_user_input", created_at: new Date(3),
-        content: JSON.stringify({ status: kind === "ignored" ? "ignored" : "submitted", requestId: "request-question", answers: { format: answer } }) },
+        content: JSON.stringify({ status: kind === "ignored" ? "ignored" : "submitted", requestId: "request-question", answers: {
+          format: answer, ...(kind === "partial" ? { extra: { type: "skipped", questionId: "extra" } } : {})
+        } }) },
       { id: "final", role: "assistant", content: "Finished", created_at: new Date(4) }
     ], hasMore: false, beforeOrdinal: null, beforeMessageId: null, total: 4 }, {
       taskId: "execution", requestId: "request", finalMessageId: "final", supplementRequestIds: [], earlierExecutions: false
@@ -147,6 +150,7 @@ describe("Bot work result runtime", () => {
       expect(interaction.answers).toEqual([])
       return
     }
+    expect(interaction.answers).toHaveLength(1)
     const projected = interaction.answers[0].answer
     if (kind === "legacy" || kind === "mismatch") {
       expect(projected).toBe("方式 A · 使用 UTF-8")

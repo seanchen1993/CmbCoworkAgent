@@ -1278,6 +1278,8 @@ export interface UserInputRequest {
 }
 
 export type UserInputAnswer =
+  /** A blank field in a submitted question card. A wholly skipped request uses ignored. */
+  | { type: "skipped"; questionId: string }
   | {
       type: "options"
       questionId: string

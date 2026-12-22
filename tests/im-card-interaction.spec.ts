@@ -479,8 +479,8 @@ function testTheQuestionFormMirrorsTheTextEscapeHatch(): void {
 /**
  * A refused submit must leave the form usable.
  *
- * The desktop rejects a submit for things the client cannot check — a blank
- * question, a request already answered from the desktop, remote answering
+ * The desktop rejects a submit for things the client cannot check — an invalid
+ * multi-choice number, a request already answered from the desktop, remote answering
  * switched off — and answers with a message, not by replacing the card. Under
  * `multiSubmit`'s default of 单次 that first refusal spends the form, so the
  * reader who most needs it is the one who loses it.

@@ -5940,7 +5940,7 @@ describe("desktop messages to a Zhaohu group", () => {
     ])
   })
 
-  it.each(["text", "card", "app", "rebound"] as const)("restores the original group question and resumes exactly once (%s)", async kind => {
+  it.each(["text", "card", "partial", "app", "rebound"] as const)("restores the original group question and resumes exactly once (%s)", async kind => {
     const dir = await mkdtemp(join(tmpdir(), "bot-group-question-"))
     const path = join(dir, "restart.sqlite")
     const option = { label: "五月", description: "核对五月账单" }
@@ -5976,7 +5976,8 @@ describe("desktop messages to a Zhaohu group", () => {
       pendingUserInput: task => getPendingUserInputForThread(task.threadId),
       subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges, bindWorkUserInputResponse
     })
-    Object.assign(f.client, { supportsBotCards: () => kind === "card" })
+    const useCard = kind === "card" || kind === "partial"
+    Object.assign(f.client, { supportsBotCards: () => useCard })
     const group = await f.binding(), other = await f.binding()
     room = group.conversationKey!
     bindingId = botImScopeId("realm", "owner", group.id)
@@ -6011,7 +6012,8 @@ describe("desktop messages to a Zhaohu group", () => {
       store.im.recoverInterruptedBatch()
       expect(db.exec("SELECT text FROM bot_im_outbox WHERE source_task_id=? AND delivery_kind='final'", [taskId])[0].values).toEqual([])
       const response = { requestId: first.requestId, answers: { month: next.answers.month,
-        repeat: { type: "option" as const, questionId: "repeat", optionIndex: 0, ...option } } }
+        repeat: kind === "partial" ? { type: "skipped" as const, questionId: "repeat" } :
+          { type: "option" as const, questionId: "repeat", optionIndex: 0, ...option } } }
       const resume = () => store.pendingTasksForThread(first.request.threadId)
         .filter(item => item.requestId === `work-input-resume-${first.requestId}`)
       const text = (overrides = {}) => after!.resolveAnswer({ ...command, argument: next.code + " 1", ...overrides })
@@ -6028,20 +6030,21 @@ describe("desktop messages to a Zhaohu group", () => {
         expect(resume()).toEqual([])
         return
       }
-      if (kind === "card") {
+      if (useCard) {
         const replies = vi.fn(async () => [])
         const closeForgotten = vi.fn()
         const router = new ImCardReceiptRouter({ cards: { interactions: new ImCardInteractionStore(),
           acknowledgeReceipt: vi.fn(), closeForgotten } as never, events: { enqueueProactiveReplies: replies }, userInput: after })
         const receipt = { schemaVersion: 1 as const, receiptId: "clicked", kind: "user_input" as const, tag: savedTag,
           interactionId: "card", principalId: "owner", conversationKey: room,
-          feedback: [{ key: "q1", value: "0" }], occurredAt: "2026-12-02T00:00:00Z" }
+          feedback: kind === "partial" ? [] : [{ key: "q1", value: "0" }], occurredAt: "2026-12-02T00:00:00Z" }
         expect(savedTag).toBeTruthy()
         await router.handle({ ...receipt, receiptId: "other-group", conversationKey: other.conversationKey! })
         expect(closeForgotten).not.toHaveBeenCalled()
         await router.handle(receipt)
         expect(replies).toHaveBeenCalledWith([expect.objectContaining({ message: { type: "text", content: expect.stringContaining("任务将继续执行") } })])
         expect(closeForgotten).toHaveBeenCalledOnce()
+        if (kind === "partial") expect(JSON.stringify(closeForgotten.mock.calls)).toContain("已回答 1 项，跳过 1 项")
         await router.handle(receipt)
       } else if (kind === "app") restored.answerWorkQuestion(f.bot.id, taskId, response, bindingId)
       else expect(await text()).toContain("任务将继续执行")

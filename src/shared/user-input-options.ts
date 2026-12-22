@@ -10,3 +10,8 @@ export function isFreeformUserInputOption(label: string): boolean {
     /^(以上都不|以上均不|都不是|无上述|没有合适)/u.test(compact)
   )
 }
+
+/** Only ordinary questions can be skipped by submitting blank IM controls. */
+export function canSkipBlankQuestions(request: { kind?: string; originalGroupSenderOnly?: boolean }): boolean {
+  return !request.kind && !request.originalGroupSenderOnly
+}

@@ -24,19 +24,19 @@ export function BotQuestionHistory({
           key={question.id}
           className="bot-question-card"
           role="group"
-          aria-label={`${question.question}，${statusLabels[history.status]}`}
+          aria-label={`${question.question}，${question.skipped ? "已跳过" : statusLabels[history.status]}`}
         >
           <header>
             <span>{question.question}</span>
             <span
               className={
                 (history.status === "ignored" && question.options?.length) ||
-                (group && history.status === "submitted")
+                (group && history.status === "submitted" && !question.skipped)
                   ? "sr-only"
                   : "bot-question-status"
               }
             >
-              {statusLabels[history.status]}
+              {question.skipped ? "已跳过" : statusLabels[history.status]}
             </span>
           </header>
           {history.status === "ignored" && Boolean(question.options?.length) && (
