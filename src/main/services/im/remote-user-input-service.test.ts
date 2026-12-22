@@ -98,6 +98,10 @@ it("skips a blank submitted private question but keeps malformed choices and res
 
   const approval = await pending(false, false, true)
   expect(await approval.card("")).toContain("没有作答")
+  expect(await approval.service.resolveCardAnswers({
+    principalId: "p", conversationKey: "c", requestId: approval.request.requestId,
+    feedback: [{ key: "q0", value: "1" }, { key: "q0", value: "0" }]
+  })).toContain("无法识别")
   expect(approval.submitted).toHaveLength(0)
   expect(getPendingUserInputForThread(approval.request.threadId)).toEqual(approval.request)
   expect(await approval.card("0")).toContain("任务将继续")

@@ -43,6 +43,8 @@ it("only the independent executor gets the board delivery contract without confl
   expect(manualPrompt).toContain("When reporting is allowed")
   expect(manualPrompt).toContain("The host posts the final reply as a comment")
   expect(manualPrompt).toContain("bot_deliver_files")
+  expect(manualPrompt).toContain("help card with controls to open the browser")
+  expect(manualPrompt).not.toContain("This opens the browser")
   expect(manualPrompt).not.toContain("Current board status")
   expect(manualPrompt).toContain("without changing status")
   expect(manualPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")

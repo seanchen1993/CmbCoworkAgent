@@ -3,7 +3,12 @@ import { tmpdir } from "node:os"
 import { DatabaseSync } from "node:sqlite"
 import { expect, it, vi } from "vitest"
 import type { BotImEvent } from "../../../shared/bots/im-channel"
-import type { RemoteImCardSendV1, RemoteImReplyV1 } from "../../../shared/im-gateway-contract"
+import {
+  assertRemoteImCardReceiptV1,
+  type RemoteImCardReceiptV1,
+  type RemoteImCardSendV1,
+  type RemoteImReplyV1
+} from "../../../shared/im-gateway-contract"
 import { NativeSqliteAdapter } from "../../db/native-sqlite-adapter"
 import {
   cancelUserInputsForThread,
@@ -120,11 +125,34 @@ it("switches a group task between card and short-code answers through the Bot co
     expect(match).not.toBeNull()
     return match![1]
   }
+  const router = new ImCardReceiptRouter()
+  const makeReceipt = (card: RemoteImCardSendV1, feedback: RemoteImCardReceiptV1["feedback"]) => {
+    const receipt = {
+      schemaVersion: 1 as const, receiptId: randomUUID(), tag: card.tag, kind: card.kind,
+      interactionId: card.interactionId, principalId: "owner", conversationKey: group,
+      occurredAt: new Date().toISOString(), feedback
+    }
+    assertRemoteImCardReceiptV1(receipt)
+    return receipt
+  }
   try {
     const result = ask()
     await vi.waitFor(() => expect(cards).toHaveLength(1))
     expect(cards[0]).toMatchObject({ conversationKey: group, botBindingRef: "binding:test:1" })
     const request = getPendingUserInputForThread(threadId)!
+    const rejectReceipt = async (feedback: RemoteImCardReceiptV1["feedback"]) => {
+      const receipt = makeReceipt(cards[0], feedback)
+      await router.handle(receipt)
+      await outbox.sendPending()
+      const reply = replies.find((r) => r.deliveryId === `card-receipt:${receipt.receiptId}`)
+      expect(reply?.message.content).toContain("无法识别")
+      expect(getPendingUserInputForThread(threadId)).toEqual(request)
+      expect(gateway.updateCard).not.toHaveBeenCalled()
+    }
+    await rejectReceipt([{ key: "q0", value: "0" }, { key: "q1", value: "1" }, { key: "q1", value: "" }])
+    await rejectReceipt([{ key: "q0", value: "" }, { key: "q2", value: "1" }])
+    await rejectReceipt([{ key: "q0", value: "" }, { key: "q0", value: "1" }])
+    await rejectReceipt([{ key: "q0", value: "0" }, { key: "unrelated", value: "额外内容" }])
     const noticeId = `user-input-request:${request.requestId}:0`
     const notices = () => replies.filter((r) => r.deliveryId === noticeId)
     await send("/文字模式 开", "group-B")
@@ -140,6 +168,8 @@ it("switches a group task between card and short-code answers through the Bot co
     expect(second).not.toBe(first)
     expect(next).toContain("统计哪些日期")
     expect(await send(`/回答 ${first} 1`)).toContain("不存在")
+    // A bad form must preserve the first answer and the live code for the second.
+    await rejectReceipt([{ key: "q1__other", value: "本月" }, { key: "q1__other", value: "上月" }])
     expect(await send(`/回答 ${second} 1，2`)).toContain("任务将继续")
     expect((await result).answers).toMatchObject({
       format: { type: "option", optionIndex: 1 },
@@ -180,7 +210,6 @@ it("switches a group task between card and short-code answers through the Bot co
 
     // A pending card alone must never release the waiting tool. The authenticated
     // submit can omit an entire question, including both of its optional fields.
-    const router = new ImCardReceiptRouter()
     const tool = createRequestUserInputTool({ threadId, enableBotQuestionOptions: true, allowDeferredRenderer: true })
     for (const partial of [true, false]) {
       const count = cards.length
@@ -190,12 +219,9 @@ it("switches a group task between card and short-code answers through the Bot co
       expect(JSON.stringify(card.content)).toContain("提交后将跳过未填写的问题")
       expect(card.content.at(-1)).toMatchObject({ submitButton: { submitText: "提交并继续" } })
       const id = getPendingUserInputForThread(threadId)!.requestId
-      const receipt = {
-        schemaVersion: 1 as const, receiptId: randomUUID(), tag: card.tag, kind: card.kind,
-        interactionId: card.interactionId, principalId: "owner", conversationKey: group,
-        occurredAt: new Date().toISOString(),
-        feedback: partial ? [{ key: "q1", value: "1,2" }] : []
-      }
+      const receipt = makeReceipt(card, partial ? [
+        { key: "q1", value: "1,2" }, { key: "q1", value: " 1,2 " }, { key: "unused", value: " " }
+      ] : [])
       await router.handle({ ...receipt, receiptId: randomUUID(), conversationKey: "other-group" })
       expect(getPendingUserInputForThread(threadId)?.requestId).toBe(id)
       gateway.updateCard.mockClear()

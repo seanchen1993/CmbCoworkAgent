@@ -158,10 +158,16 @@ export class BotBrowserService {
     botId: string
     pageId?: string
     status: "requesting" | "active"
-    instruction?: string
     generation: number
     visiblePages: Set<Page>
-    helpSkipped?: boolean
+    help?: {
+      /** The original target stays fixed even when the user switches tabs. */
+      pageId: string
+      instruction: string
+      /** Only a lease created by request_help belongs to its waiting callers. */
+      waiters?: number
+      skipped?: boolean
+    }
   } | null = null
   private generation = 0
   private readonly scopeGenerations = new Map<string, number>()
@@ -392,7 +398,7 @@ export class BotBrowserService {
           !claim ||
           claim.botId !== entry.botId ||
           claim.generation !== generation ||
-          claim.instruction
+          claim.help
         )
           return
         const release = () => {
@@ -402,7 +408,7 @@ export class BotBrowserService {
             this.human === claim &&
             claim.status === "active" &&
             claim.pageId === entry.id &&
-            !claim.instruction
+            !claim.help
           )
             void this.giveBack(entry.botId, generation).catch(() => {})
         }
@@ -494,7 +500,7 @@ export class BotBrowserService {
       saved,
       botId,
       page,
-      keepOpen: this.human?.botId === botId,
+      keepOpen: this.human?.botId === botId && this.human.visiblePages.size > 0,
       documentVersion: 0,
       frameRevision: ++this.frameRevision,
       activeDownloads: 0,
@@ -841,44 +847,32 @@ export class BotBrowserService {
         throw new BotError("CONFLICT", "请先观察此 Bot 的页面，再请求用户接管")
       if (this.human && this.human.botId !== botId)
         throw new BotError("CONFLICT", "请先归还另一 Bot 的浏览器，再继续此任务")
-      // An existing manual lease becomes help without changing its identity. The
-      // first help instruction wins, including concurrent duplicate requests.
+      // An existing manual lease becomes help without changing its identity.
       const existing = this.human
       if (!existing) await this.takeOver(botId, entry.id, instruction)
       else {
         if (existing.status !== "active")
           throw new BotError("CONFLICT", "浏览器控制权正在切换，请刷新后重试")
-        if (!existing.instruction) {
-          const claim = existing
-          claim.instruction = instruction
+        if (!existing.help) {
+          existing.help = { pageId: entry.id, instruction }
           try {
-            if (claim.pageId !== entry.id) await this.takeOver(botId, entry.id)
+            if (existing.pageId !== entry.id) await this.takeOver(botId, entry.id)
           } catch (error) {
-            if (this.human === claim) claim.instruction = undefined
+            if (this.human === existing) existing.help = undefined
             throw error
           }
         }
       }
-      // Reuse the existing abortable control wait. After return, observe instead of replaying input.
-      const requested = this.human
-      try {
-        return await this.act(
-          botId, { action: "observe", pageId: entry.id }, signal, waiting,
-          withBrowserFileLock, helpChanged
-        )
-      } catch (error) {
-        // Do not strand an unopened help card or close a window the user is using.
-        if (!existing && signal.aborted && requested && this.human === requested &&
-            requested.status === "active" && !requested.visiblePages.size)
-          await this.giveBack(botId, requested.generation, "skipped")
-        throw error
-      }
+      const request = this.human?.help
+      if (request?.pageId !== entry.id || request.instruction !== instruction)
+        throw new BotError("CONFLICT", "另一项浏览器协助正在进行，请在归还后重新观察页面")
     }
     if (this.human?.botId === botId) {
       const handoff = this.human
-      const help = handoff.instruction
-        ? { generation: handoff.generation, instruction: handoff.instruction }
-        : undefined
+      // Other browser actions wait for control, but do not participate in the user's decision.
+      const request = action.action === "request_help" ? handoff.help : undefined
+      const help = request && { generation: handoff.generation, instruction: request.instruction }
+      if (request?.waiters !== undefined) request.waiters++
       waiting(true)
       if (help) helpChanged?.(true, help)
       try {
@@ -902,15 +896,20 @@ export class BotBrowserService {
       } finally {
         waiting(false)
         if (help) helpChanged?.(false, help)
+        if (request?.waiters !== undefined) {
+          request.waiters--
+          if (signal.aborted && !request.waiters) await this.releaseCancelledHelp(handoff)
+        }
       }
-      const skippedNote = handoff.helpSkipped
+      const skippedNote = request?.skipped
         ? "The user skipped your browser help request without confirming the requested step. Treat that step as declined, do not assume it happened, and do not immediately ask for the same step again. Continue without it when possible; otherwise explain what is blocked and wait for the user."
         : undefined
       // Old targets are stale after takeover. Return fresh evidence without replaying the requested input.
-      const target = action.pageId ? this.pages.get(action.pageId) : undefined
+      const targetId = request?.pageId ?? action.pageId
+      const target = targetId ? this.pages.get(targetId) : undefined
       if (target && target.botId !== botId) throw new BotError("CONFLICT", "页面不属于此 Bot")
       const helpTargetClosed =
-        handoff.instruction && action.pageId && (!target || target.page.isClosed())
+        handoff.help && targetId && (!target || target.page.isClosed())
       if (
         helpTargetClosed ||
         ![...this.pages.values()].some((entry) => entry.botId === botId && !entry.page.isClosed())
@@ -922,10 +921,10 @@ export class BotBrowserService {
           : []
         this.check(signal, this.scopeGeneration(botId), botId)
         return JSON.stringify({
-          closed: action.pageId ?? null,
+          closed: targetId ?? null,
           pages,
           control: "bot",
-          ...(handoff.helpSkipped ? { helpSkipped: true } : {}),
+          ...(request?.skipped ? { helpSkipped: true } : {}),
           note: [
             skippedNote,
             "The browser page was closed during human control. No replacement page was opened and no action was replayed. Do not assume the requested user action was completed. Report what remains unfinished unless you can verify completion. Reopen only if the current user request allows it."
@@ -943,7 +942,7 @@ export class BotBrowserService {
       return JSON.stringify({
         ...observed,
         control: "bot",
-        ...(handoff.helpSkipped ? { helpSkipped: true } : {}),
+        ...(request?.skipped ? { helpSkipped: true } : {}),
         note: [
           observed.note,
           skippedNote,
@@ -1474,15 +1473,28 @@ export class BotBrowserService {
           : null,
       ...(current && !current.dialog && captureError ? { captureError } : {}),
       dialogPending: Boolean(current?.dialog),
-      helpInstruction: this.human?.botId === botId ? this.human.instruction : undefined
+      helpInstruction: this.human?.botId === botId ? this.human.help?.instruction : undefined
     }
+  }
+
+  private async releaseCancelledHelp(claim: NonNullable<BotBrowserService["human"]>) {
+    const release = async () => {
+      if (this.human === claim && claim.status === "active" && claim.help?.waiters === 0 &&
+          !claim.visiblePages.size) await this.giveBack(claim.botId, claim.generation)
+    }
+    // showPage may still roll back visibility. Let cancellation finish now and
+    // recheck outside the lock, which giveBack needs to acquire itself.
+    if (this.lock.has("browser"))
+      void this.lock.withKey("browser", async () => {}).then(release).catch(() => {})
+    else await release()
   }
 
   private async showPage(entry: OwnedPage, claim: NonNullable<BotBrowserService["human"]>) {
     const visible = claim.visiblePages.has(entry.page)
     claim.visiblePages.add(entry.page)
     try {
-      await this.engine!.show(entry.page, claim.generation, claim.instruction)
+      await this.engine!.show(entry.page, claim.generation, claim.help?.instruction)
+      entry.keepOpen = true
     } catch (error) {
       if (!visible) claim.visiblePages.delete(entry.page)
       throw error
@@ -1506,7 +1518,6 @@ export class BotBrowserService {
         const targetId = pageId ?? claim.pageId
         if (!targetId) throw new BotError("CONFLICT", "当前接管页面已关闭，请明确选择页面")
         const entry = await this.page(botId, targetId)
-        entry.keepOpen = true
         await this.showPage(entry, claim)
         if (this.stopping || this.human !== claim || claim.status !== "active")
           throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
@@ -1515,11 +1526,10 @@ export class BotBrowserService {
       }))
       return
     }
-    const claim = {
+    const claim: NonNullable<BotBrowserService["human"]> = {
       botId,
       pageId,
-      status: "requesting" as "requesting" | "active",
-      instruction,
+      status: "requesting",
       visiblePages: new Set<Page>(),
       generation: ++this.generation
     }
@@ -1532,9 +1542,9 @@ export class BotBrowserService {
         if (this.stopping || this.human !== claim || claim.status !== "requesting")
           throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
         const entry = await this.page(botId, pageId ?? this.viewedPage(botId)?.id)
-        entry.keepOpen = true
         // A help request reserves the page. The help card opens it on user action.
-        if (!instruction) await this.showPage(entry, claim)
+        if (instruction) claim.help = { pageId: entry.id, instruction, waiters: 0 }
+        else await this.showPage(entry, claim)
         if (this.stopping || this.human !== claim || entry.page.isClosed())
           throw new BotError("CONFLICT", "浏览器已关闭，请重新打开")
         claim.pageId = entry.id
@@ -1561,7 +1571,7 @@ export class BotBrowserService {
     const claim = this.human
     if (outcome !== undefined && outcome !== "skipped")
       throw new BotError("INVALID_INPUT", "浏览器归还方式无效")
-    if (outcome === "skipped" && !claim.instruction)
+    if (outcome === "skipped" && !claim.help)
       throw new BotError("CONFLICT", "当前没有可跳过的浏览器协助请求")
     claim.status = "requesting"
     try {
@@ -1575,7 +1585,7 @@ export class BotBrowserService {
       throw error
     }
     if (this.human === claim) {
-      if (outcome === "skipped") claim.helpSkipped = true
+      if (outcome === "skipped" && claim.help) claim.help.skipped = true
       this.human = null
       for (const entry of this.pages.values())
         if (entry.botId === botId) entry.automation.invalidate()

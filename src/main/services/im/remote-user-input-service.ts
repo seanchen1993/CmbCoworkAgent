@@ -6,7 +6,7 @@ import { existsSync, realpathSync, statSync } from "node:fs"
 import { parseStandardThreadMetadata } from "../../agent/standard-thread-turn"
 import { getThread } from "../../db"
 import { getBuiltinRobotSettings } from "../../storage"
-import type { RemoteImReplyV1 } from "../../../shared/im-gateway-contract"
+import type { RemoteImCardReceiptV1, RemoteImReplyV1 } from "../../../shared/im-gateway-contract"
 import type {
   UserInputAnswer,
   UserInputQuestion,
@@ -439,6 +439,32 @@ export class ImRemoteUserInputService {
     botInteractionRoutes.workInputs?.reserveReference(session.request.requestId, { code: session.code }, resumeInGroup ? session.answers : undefined)
   }
 
+  private static normalizeCardFeedback(
+    questions: readonly UserInputQuestion[],
+    feedback: RemoteImCardReceiptV1["feedback"]
+  ): Map<string, string> | null {
+    const fields = new Set<string>()
+    for (const index of questions.keys()) {
+      const key = ImRemoteUserInputService.questionKey(index)
+      fields.add(key)
+      fields.add(key + QUESTION_OTHER_SUFFIX)
+    }
+    const submitted = new Map<string, string>()
+    for (const { key, value } of feedback) {
+      const text = value.trim()
+      if (!fields.has(key)) {
+        if (text) return null
+        continue
+      }
+      // An empty value and a selection conflict regardless of their order.
+      if (submitted.has(key) && submitted.get(key) !== text) return null
+      submitted.set(key, text)
+    }
+    // Mobile can omit every blank control. A different form cannot skip this one.
+    if (feedback.length > 0 && submitted.size === 0) return null
+    return submitted
+  }
+
   /**
    * Applies a whole card form at once.
    *
@@ -451,7 +477,7 @@ export class ImRemoteUserInputService {
     requestId: string
     principalId: string
     conversationKey: string
-    feedback: ReadonlyArray<{ key: string; value: string }>
+    feedback: RemoteImCardReceiptV1["feedback"]
     closeRecovered?: (outcome: string) => void
   }): Promise<string> {
     // The typed path checks this first; a card must not become a way around a
@@ -479,20 +505,19 @@ export class ImRemoteUserInputService {
 
     if (session.request.kind === "bot_result_confirmation" && session.route.kind === "group")
       return "请由发起人使用群内的回答指令确认发送。"
-    const submitted = new Map(input.feedback.map((entry) => [entry.key, entry.value]))
+    const submitted = ImRemoteUserInputService.normalizeCardFeedback(
+      session.request.questions,
+      input.feedback
+    )
+    if (!submitted) return "无法识别这次提交，问题仍在等待回答。请重新提交卡片，或切换到文字模式回答。"
     const allowSkip = canSkipBlankQuestions(session.request)
-    // Missing controls are normal on mobile. A different form must never skip this one.
-    if (allowSkip && submitted.size && !session.request.questions.some((_, index) => {
-      const key = ImRemoteUserInputService.questionKey(index)
-      return submitted.has(key) || submitted.has(key + QUESTION_OTHER_SUFFIX)
-    })) return "无法识别这次提交，请检查提问卡片。"
     const staged: Record<string, UserInputAnswer> = {}
     const missing: string[] = []
     for (const [index, question] of session.request.questions.entries()) {
       if (index < session.questionIndex) continue
       const key = ImRemoteUserInputService.questionKey(index)
-      const custom = submitted.get(`${key}${QUESTION_OTHER_SUFFIX}`)?.trim() ?? ""
-      const selected = submitted.get(key)?.trim() ?? ""
+      const custom = submitted.get(key + QUESTION_OTHER_SUFFIX) ?? ""
+      const selected = submitted.get(key) ?? ""
       // Free text wins: someone who filled it in meant none of the options.
       const raw = custom ? `其他 ${custom}` : selected
         ? question.allowMultiple ? selected : String(Number(selected) + 1)

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { FolderOpen } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { scheduledTaskModelSelection } from "@/lib/scheduled-task-models"
+import { scheduledTaskModelChoices } from "@/lib/scheduled-task-models"
 import {
   Dialog,
   DialogContent,
@@ -61,30 +61,30 @@ export function CreateScheduledTaskDialog(props: {
   const [description, setDescription] = useState("")
   const [prompt, setPrompt] = useState("")
   const [taskType, setTaskType] = useState<ScheduledTaskType>("action")
-  const [modelId, setModelId] = useState<string>("")
-  const [modelChanged, setModelChanged] = useState(false)
+  const [models, setModels] = useState<ReturnType<typeof scheduledTaskModelChoices> | null>(null)
   const [workDir, setWorkDir] = useState<string>("")
   const [frequency, setFrequency] = useState<ScheduledTaskFrequency>("manual")
   const [intervalMinutes, setIntervalMinutes] = useState(5)
   const [runAtTime, setRunAtTime] = useState("09:00")
   const [weekday, setWeekday] = useState(1)
-  const [models, setModels] = useState<Array<{ id: string; name: string }>>([])
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
-    setModelChanged(false)
+    setModels(null)
     let cancelled = false
     Promise.all([window.api.models.list(), window.api.models.getDefault()])
       .then(([configs, defaultModelId]) => {
         if (cancelled) return
-        const selection = scheduledTaskModelSelection(configs, defaultModelId, editTask?.modelId)
-        setModels(selection.models)
-        setModelId(selection.modelId)
+        setModels(scheduledTaskModelChoices(configs, defaultModelId, editTask))
       })
-      .catch(console.error)
-    return () => { cancelled = true }
+      .catch(() => {
+        if (!cancelled) setError("无法读取模型列表，请重新打开定时任务。")
+      })
+    return () => {
+      cancelled = true
+    }
   }, [open, editTask])
 
   useEffect(() => {
@@ -93,7 +93,6 @@ export function CreateScheduledTaskDialog(props: {
       setDescription(editTask.description)
       setPrompt(editTask.prompt)
       setTaskType(editTask.taskType ?? "action")
-      setModelId(editTask.modelId ?? "")
       setWorkDir(editTask.workDir ?? "")
       setFrequency(editTask.frequency)
       setIntervalMinutes(editTask.intervalMinutes ?? 5)
@@ -104,7 +103,6 @@ export function CreateScheduledTaskDialog(props: {
       setDescription("")
       setPrompt("")
       setTaskType("action")
-      setModelId("")
       setWorkDir("")
       setFrequency("manual")
       setIntervalMinutes(5)
@@ -128,7 +126,7 @@ export function CreateScheduledTaskDialog(props: {
       setError("请填写所有必填字段")
       return
     }
-    if (!modelId) {
+    if (!models?.selected) {
       setError("请选择模型")
       return
     }
@@ -148,8 +146,8 @@ export function CreateScheduledTaskDialog(props: {
         description: description.trim(),
         prompt: prompt.trim(),
         taskType,
-        modelId: modelId || null,
-        modelSource: !editTask || modelChanged ? "user" : undefined,
+        modelId: models.selected.modelId,
+        modelSource: models.selected.modelSource,
         workDir: workDir || null,
         frequency,
         intervalMinutes: frequency === "interval" ? intervalMinutes : null,
@@ -173,8 +171,7 @@ export function CreateScheduledTaskDialog(props: {
     description,
     prompt,
     taskType,
-    modelId,
-    modelChanged,
+    models,
     workDir,
     frequency,
     intervalMinutes,
@@ -188,7 +185,7 @@ export function CreateScheduledTaskDialog(props: {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-xl">
+      <DialogContent className="max-h-[95dvh] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{editTask ? "编辑定时任务" : "新建定时任务"}</DialogTitle>
           <DialogDescription>
@@ -196,7 +193,7 @@ export function CreateScheduledTaskDialog(props: {
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 py-2">
+        <div className="min-h-0 space-y-4 overflow-y-auto px-1 py-2">
           <div>
             <label className="text-xs font-medium">
               名称 <span className="text-red-500">*</span>
@@ -260,21 +257,33 @@ export function CreateScheduledTaskDialog(props: {
           </div>
 
           <div>
-            <label className="text-xs font-medium">
+            <label htmlFor="scheduled-task-model" className="text-xs font-medium">
               模型 <span className="text-red-500">*</span>
             </label>
             <select
-              value={modelId}
-              onChange={(e) => {
-                setModelId(e.target.value)
-                setModelChanged(true)
-              }}
+              id="scheduled-task-model"
+              value={models?.selected?.value ?? ""}
+              title={models?.selected?.label}
+              disabled={!models?.options.length}
+              onChange={(e) =>
+                models &&
+                setModels({
+                  ...models,
+                  selected: models.options.find((option) => option.value === e.target.value)
+                })
+              }
               className={selectClass}
             >
-              {models.length === 0 && <option value="">请先在设置中配置模型</option>}
-              {models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
+              {!models && <option value="">{error ? "无法读取模型" : "正在读取模型…"}</option>}
+              {models?.options.length === 0 && <option value="">请先在设置中配置模型</option>}
+              {models && models.options.length > 0 && !models.selected && (
+                <option value="" disabled>
+                  原任务未指定模型，请选择
+                </option>
+              )}
+              {models?.options.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
                 </option>
               ))}
             </select>
@@ -369,7 +378,7 @@ export function CreateScheduledTaskDialog(props: {
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
             取消
           </Button>
-          <Button onClick={handleSubmit} disabled={submitting}>
+          <Button onClick={handleSubmit} disabled={submitting || !models?.selected}>
             {submitting ? "保存中..." : "保存"}
           </Button>
         </DialogFooter>

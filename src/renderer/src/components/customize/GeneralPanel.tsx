@@ -62,9 +62,10 @@ function ChatSettingChoices<T extends string | boolean>({
       className="inline-flex shrink-0 items-center rounded-full border border-border/70 bg-muted/50 p-0.5">
       {options.map((option) => (
         <label key={option.title}
-          className="relative cursor-pointer rounded-full px-3 py-1 text-sm text-muted-foreground hover:text-foreground has-disabled:cursor-wait has-checked:bg-background-elevated has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-checked:ring-1 has-checked:ring-border has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring">
+          className="relative cursor-pointer rounded-full px-3 py-1 text-sm text-muted-foreground hover:text-foreground has-aria-disabled:cursor-wait has-checked:bg-background-elevated has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-checked:ring-1 has-checked:ring-border has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring">
           <input type="radio" name={name} className="sr-only forced-colors:not-sr-only forced-colors:me-1.5 forced-colors:align-middle"
-            checked={value === option.value} disabled={disabled} onChange={() => onChange(option.value)} />
+            checked={value === option.value} aria-disabled={disabled}
+            onChange={() => { if (!disabled) onChange(option.value) }} />
           {option.title}
         </label>
       ))}

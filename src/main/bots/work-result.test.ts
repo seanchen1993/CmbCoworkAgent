@@ -482,6 +482,215 @@ describe("private work result settlement", () => {
       return context
     }
 
+    function startFileRepair(store: BotStore) {
+      const check = privateReview(store)
+      const retry = store.commitWorkResultReview(check.id, null, [], [], undefined,
+        { messageId: "draft", finalText: "Results" })
+      if (retry.state !== "repair") throw new Error("Expected a repair for the first submission")
+      store.settle(check.id, "completed", null)
+      store.transition(retry.task.id, "running")
+      store.beginInputPreparation(retry.task.id)
+      store.recordPreparedInput(retry.task.id, retry.task.message)
+      return retry.task
+    }
+
+    function acknowledgeNotice(store: BotStore) {
+      store.flushReplies()
+      const notice = notices(store).find(t => t.state === "queued" &&
+        t.origin.kind === "work_result" && t.origin.review?.phase === "publish")!
+      store.transition(notice.id, "running")
+      const packet = store.getWorkResultPublication(notice.id)!
+      expect(packet.sources).toBeUndefined()
+      expect(store.acknowledgeWorkResultPublication(notice.id)).toBe(true)
+      store.settle(notice.id, "completed", null)
+      return packet
+    }
+
+    it.each(["interrupted", "outcome_unknown", "restart", "missing", "approval", "partial"] as const)(
+      "keeps submitted siblings deliverable if a repair cannot publish the group (%s)", mode => {
+        const partial = mode === "partial"
+        const { store, db, finish, works, advanceClock } = batch(partial ? 4 : 3, {
+          requiredFiles: ["only-first.md"], confirmBeforeSending: mode === "approval"
+        })
+        finish(0)
+        finish(1)
+        finish(2)
+        if (partial) advanceClock(30_100)
+        const repair = startFileRepair(store)
+        if (mode === "restart") store.recover()
+        else if (mode === "missing" || mode === "approval") {
+          finish(0, "completed", repair)
+          const second = privateReview(store)
+          const result = store.commitWorkResultReview(second.id, null, [], [], undefined,
+            { messageId: "unverified", finalText: "Results" })
+          expect(result).toMatchObject({ state: "publish", publication: { kind: "blocked" } })
+          store.settle(second.id, "completed", null)
+        } else store.settle(repair.id, partial ? "interrupted" : mode, "Interrupted")
+        acknowledgeNotice(store)
+        const reopened = new BotStore(db)
+        reopened.recover()
+        const [lead, b, c] = works()
+        expect([b, c].every(work => work.boardStatus !== "blocked" && !canCompleteFromPreview(work))).toBe(true)
+        if (mode === "approval") {
+          const pending = privateReview(reopened)
+          expect(reopened.getWorkResultReview(pending.id)?.delivery?.confirmBeforeSending).toBe(true)
+          reopened.commitWorkResultReview(pending.id, null, [], [], undefined, { messageId: "held", finalText: "Held" })
+          reopened.settle(pending.id, "completed", null)
+          reopened.flushReplies()
+          expect(notices(reopened).find(t => t.state === "queued")?.origin).toMatchObject({ review: { phase: "confirm" } })
+          return
+        }
+        const context = publish(reopened, "siblings")
+        expect(context.completionCandidates.map(item => item.workId)).toEqual([b.id, c.id])
+        expect(works().slice(1, 3).map(w => [w.boardStatus, w.resultReviewState])).toEqual([
+          ["done", undefined], ["done", undefined]])
+        expect(works()[0].boardStatus).toBe(lead.boardStatus)
+        if (mode === "missing") expect(lead.boardStatus).toBe("blocked")
+        if (partial) {
+          finish(3)
+          expect(publish(store, "last").combinedResults).toEqual([])
+        }
+        reopened.flushReplies()
+        expect(notices(reopened).filter(t => t.state === "queued")).toEqual([])
+      })
+
+    it.each(["pause lead", "pause sibling", "take sibling"])("honors user control after a repair interruption (%s)", mode => {
+      const { store, bot, items, works, start, finish } = batch(3, { requiredFiles: ["only-first.md"] })
+      const pause = (index: number) => {
+        const user = store.enqueue({ botId: bot.id, requestId: "pause", message: "Pause further checks" })
+        store.transition(user.id, "running")
+        expect(store.controlWorkResultReview(user.id, items[index].work.id, "pause")).toBe(true)
+        store.settle(user.id, "completed", null)
+      }
+      start(1)
+      if (mode === "pause sibling") pause(1)
+      finish(1)
+      finish(2)
+      finish(0)
+      startFileRepair(store)
+      if (mode === "pause lead") pause(0)
+      if (mode === "take sibling") {
+        store.changeWorkControl({ botId: bot.id, workId: items[1].work.id,
+          expectedVersion: works()[1].version, action: "take", operationId: "take" })
+        store.finishWorkControlHandoffs(new Set())
+      }
+      store.recover()
+      expect(acknowledgeNotice(store).kind).toBe("interrupted")
+      if (mode === "pause sibling") expect(acknowledgeNotice(store).workId).toBe(items[1].work.id)
+      const ready = publish(store, "after-restart")
+      expect(ready.completionCandidates.map(c => c.workId)).toEqual(
+        (mode === "pause lead" ? items.slice(1) : items.slice(2)).map(i => i.work.id))
+      expect(works().map(w => w.resultReviewState)).toEqual([
+        mode === "pause lead" ? undefined : "interrupted", undefined, undefined])
+    })
+
+    it("recovers previously stranded submissions only once, without re-running a historical repair", () => {
+      const { db, store, items, finish, works } = batch(2, { requiredFiles: ["only-first.md"] })
+      finish(0)
+      finish(1)
+      const repair = startFileRepair(store)
+      // Pre-fix state: the interrupted notification was handled, the submission is still locked.
+      store.transition(repair.id, "interrupted")
+      db.run(`UPDATE bot_work_items SET work_review_json=json_set(work_review_json,
+        '$.phase','interrupted','$.executionTaskId',?,'$.outcome.state','interrupted') WHERE id=?`,
+        [repair.id, items[0].work.id])
+      const reopened = new BotStore(db)
+      reopened.recover()
+      reopened.recover()
+      expect(publish(reopened, "restored").work.id).toBe(items[1].work.id)
+      reopened.recover()
+      reopened.flushReplies()
+      expect(works()[1].boardStatus).toBe("done")
+      expect(reopened.getTask(repair.id).state).toBe("interrupted")
+      expect(notices(reopened).filter(t => t.state === "queued")).toEqual([])
+    })
+
+    it("preserves the final packet when a resumed interrupted result was handed over during review", () => {
+      const { store, db, bot, items, start, finish, works } = batch()
+      start(0)
+      store.settle(items[0].task.id, "interrupted", "Interrupted")
+      acknowledgeNotice(store)
+      const user = store.enqueue({ botId: bot.id, requestId: "resume", message: "Continue review" })
+      store.transition(user.id, "running")
+      store.recordPreparedInput(user.id, user.message)
+      expect(store.controlWorkResultReview(user.id, items[0].work.id, "resume")).toBe(true)
+      store.settle(user.id, "completed", null)
+      finish(1)
+      const review = privateReview(store)
+      store.changeWorkControl({ botId: bot.id, workId: items[0].work.id, expectedVersion: works()[0].version,
+        action: "take", operationId: "take" })
+      store.finishWorkControlHandoffs(new Set([review.threadId]))
+      store.commitWorkResultReview(review.id, null, [], [], undefined, { messageId: "result", finalText: "Combined" })
+      store.settle(review.id, "completed", null)
+      store.flushReplies()
+      const queued = notices(store).find(t => t.state === "queued")!
+      const reopened = new BotStore(db)
+      reopened.recover()
+      reopened.flushReplies()
+      reopened.transition(queued.id, "running")
+      expect(reopened.getWorkResultPublication(queued.id)?.sources).toHaveLength(2)
+      expect(reopened.acknowledgeWorkResultPublication(queued.id)).toBe(true)
+      expect(notices(reopened).filter(t => t.state === "queued")).toEqual([])
+    })
+
+    it.each(["partial", "remaining"] as const)("protects a single %s result through publication and restart", stage => {
+      const { store, db, bot, items, start, finish, advanceClock } = batch(2, { requiredFiles: ["A.md"] })
+      start(0)
+      store.recordWorkResultEvidence(items[0].task.id, { callId: "file", assistantMessageId: "file-card",
+        files: [{ name: "A.md", filePath: "/work/A.md", attachmentPath: "/saved/A.md", size: 17 }] })
+      if (stage === "remaining") {
+        finish(1)
+        advanceClock(30_100)
+        publish(store, "first")
+      }
+      finish(0)
+      advanceClock(30_100)
+      const check = privateReview(store)
+      const context = store.getWorkResultReview(check.id)!
+      expect(context.reportStage?.kind).toBe(stage)
+      store.commitWorkResultReview(check.id, null, [], [], undefined,
+        { messageId: "with-file", finalText: "Attached", accepted: context.completionCandidates })
+      store.settle(check.id, "completed", null)
+      const checkPending = (s: BotStore) => {
+        const work = s.getWork(bot.id, items[0].work.id)
+        expect(canCompleteFromPreview(work)).toBe(false)
+        expect(() => s.changeWork(bot.id, work.id, work.version, "early-close", "complete")).toThrow("待处理结果")
+      }
+      checkPending(store)
+      store.flushReplies()
+      checkPending(store)
+      db.run("UPDATE bot_work_items SET work_review_json=json_remove(work_review_json,'$.combinedLeadId') WHERE id=?",
+        [items[0].work.id])
+      const reopened = new BotStore(db)
+      reopened.recover()
+      checkPending(reopened)
+      const delivery = notices(reopened).find(t => t.state === "queued")!
+      reopened.transition(delivery.id, "running")
+      expect(reopened.getWorkResultPublication(delivery.id)?.attachments.map(item => item.file.name)).toEqual(["A.md"])
+      expect(reopened.acknowledgeWorkResultPublication(delivery.id)).toBe(true)
+      reopened.settle(delivery.id, "completed", null)
+      const delivered = reopened.getBoardWork(items[0].work.id)
+      expect(delivered.boardStatus).toBe("done")
+      expect(delivered.resultReviewState).toBeUndefined()
+    })
+
+    it("scans each parallel dispatch only once per flush, without caching across flushes", () => {
+      const { store, db, start, finish, advanceClock } = batch(12)
+      start(0)
+      for (let i = 1; i < 12; i++) finish(i)
+      const statements = vi.spyOn(db, "prepare")
+      const scans = () => statements.mock.calls.filter(([sql]) => sql.includes("FROM bot_work_commands c JOIN bot_tasks t"))
+      try {
+        store.flushReplies()
+        expect(scans()).toHaveLength(1)
+        expect(notices(store)).toHaveLength(0)
+        advanceClock(30_100)
+        store.flushReplies()
+        expect(scans()).toHaveLength(2)
+        expect(notices(store)).toHaveLength(1)
+      } finally { statements.mockRestore() }
+    })
+
     it("reports the second worker first, with separate acceptance and original result links", () => {
       const { store, items, start, finish, advanceClock, works } = batch()
       start(0)
@@ -1002,6 +1211,18 @@ describe("private work result settlement", () => {
       expect(work.timelinePublication?.combinedCount).toBe(2)
       expect(work.resultReviewState).toBeUndefined()
     }
+  })
+
+  it("does not copy a legacy combined blocker onto a successful sibling or silently accept it", () => {
+    const { db, store, works, commit } = combinedPair()
+    const delivery = commit()
+    db.run("UPDATE bot_work_commands SET receipt=json_set(receipt,'$.kind','blocked') WHERE command_id=?",
+      ["publication:" + delivery.requestId])
+    store.transition(delivery.id, "running")
+    expect(store.getWorkResultPublication(delivery.id)?.kind).toBe("blocked")
+    expect(store.acknowledgeWorkResultPublication(delivery.id)).toBe(true)
+    store.settle(delivery.id, "completed", null)
+    expect(works().map(item => item.boardStatus)).toEqual(["blocked", "in_review"])
   })
 
   it("rechecks the sibling at the publication boundary even if the old frozen packet survived cancellation", () => {

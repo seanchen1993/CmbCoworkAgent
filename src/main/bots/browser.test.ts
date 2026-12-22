@@ -2106,7 +2106,8 @@ describe("Bot browser ownership and control", () => {
         return value
       })
     const first = help("Confirm this exact form")
-    const duplicate = help("A later instruction must not replace it")
+    await expect(help("A later instruction must not replace it")).rejects.toThrow("另一项浏览器协助")
+    const duplicate = help("Confirm this exact form")
     await vi.waitFor(() => expect(waiting).toHaveBeenCalledTimes(2))
     expect(await service.preview("a", pageId)).toMatchObject({
       generation: lease.generation,
@@ -2385,7 +2386,7 @@ describe("Bot browser ownership and control", () => {
     expect((await service.preview("b")).helpInstruction).toBeUndefined()
     const duplicate = service.act(
       "a",
-      { action: "request_help", pageId, instruction: "重复请求" },
+      { action: "request_help", pageId, instruction: "完成合成页面确认" },
       signal()
     )
     await expect(
@@ -2442,6 +2443,144 @@ describe("Bot browser ownership and control", () => {
     expect((await service.preview("a")).control).toBe("human")
     await service.giveBack("a", lease.generation)
     expect((await service.preview("a")).control).toBe("bot")
+  })
+  async function startHelp(scope: string, pageId: string) {
+    const controller = new AbortController(), started = deferred()
+    const waiting = vi.fn((active: boolean) => { if (active) started.resolve() })
+    const response = service.act(scope, { action: "request_help", pageId, instruction: "Inspect" },
+      controller.signal, waiting)
+    await Promise.race([started.promise, response])
+    return { controller, waiting, response }
+  }
+  it("shares a help decision only with matching requests for the original tab, even after switching tabs", async () => {
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const other = JSON.parse(await service.act("a", {
+      action: "navigate", newTab: true, url: "https://example.test/other"
+    }, signal()))
+    const first = await startHelp("a", pageId)
+    const waiting = vi.fn()
+    const request = (target: string, instruction: string) =>
+      service.act("a", { action: "request_help", pageId: target, instruction }, signal(), waiting)
+    await expect(request(other.pageId, "Inspect")).rejects.toThrow("另一项浏览器协助")
+    await expect(request(pageId, "Sign in")).rejects.toThrow("另一项浏览器协助")
+    expect(await service.preview("a")).toMatchObject({ pageId, helpInstruction: "Inspect" })
+    await service.takeOver("a", other.pageId)
+    await expect(request(other.pageId, "Inspect")).rejects.toThrow("另一项浏览器协助")
+    expect(waiting).not.toHaveBeenCalled()
+    const duplicate = await startHelp("a", pageId)
+    const ordinary = service.act("a", { action: "observe", pageId: other.pageId }, signal())
+    first.controller.abort(new Error("cancelled"))
+    await expect(first.response).rejects.toThrow("cancelled")
+    await service.giveBack("a", (await service.preview("a")).generation, "skipped")
+    expect(JSON.parse(await duplicate.response)).toMatchObject({ pageId, helpSkipped: true })
+    const observed = JSON.parse(await ordinary)
+    expect(observed.pageId).toBe(other.pageId)
+    expect(observed.helpSkipped).toBeUndefined()
+    expect(observed.note).not.toContain("declined")
+  })
+  it.each([false, true])("rechecks a cancelled request after the window finishes opening (success=%s)", async success => {
+    service = new BotBrowserService(launch, () => directory, undefined, 30_000, 100)
+    const scope = botWorkBrowserScope("reports", "bot")
+    const { pageId } = JSON.parse(await service.act(scope, {
+      action: "navigate", url: "https://example.test/report"
+    }, signal()))
+    const engine = (await launch.mock.results[0].value) as BotBrowserEngine
+    const entered = deferred(), finish = deferred()
+    engine.show = async () => {
+      entered.resolve()
+      await finish.promise
+      if (!success) throw new Error("show failed")
+    }
+    const help = await startHelp(scope, pageId)
+    const opening = service.takeOver(scope, pageId)
+    await entered.promise
+    help.controller.abort(new Error("cancelled"))
+    await expect(help.response).rejects.toThrow("cancelled")
+    finish.resolve()
+    if (success) {
+      await opening
+      expect((await service.preview(scope)).control).toBe("human")
+      await service.giveBack(scope)
+    } else {
+      await expect(opening).rejects.toThrow("show failed")
+      await vi.waitFor(async () => expect((await service.preview(scope, pageId, "status")).control).toBe("bot"))
+    }
+    vi.useFakeTimers()
+    try {
+      service.scheduleDeliveredPages(scope, "report", () => true)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(context.entries[0].closed).toBe(!success)
+    } finally { vi.useRealTimers() }
+  })
+  it.each(["returned", "skipped", "cancelled"] as const)(
+    "keeps an unopened help request alive when the first caller cancels, until the last is %s",
+    async (outcome) => {
+      const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+      const first = await startHelp("a", pageId)
+      const lease = await service.preview("a")
+      const second = await startHelp("a", pageId)
+      first.controller.abort(new Error("first cancelled"))
+      await expect(first.response).rejects.toThrow("first cancelled")
+      expect(await service.preview("a")).toMatchObject({
+        control: "human", generation: lease.generation, helpInstruction: "Inspect"
+      })
+      expect(second.waiting.mock.calls).toEqual([[true]])
+      if (outcome === "cancelled") {
+        second.controller.abort(new Error("second cancelled"))
+        await expect(second.response).rejects.toThrow("second cancelled")
+      } else {
+        await service.giveBack("a", lease.generation, outcome === "skipped" ? "skipped" : undefined)
+        const result = JSON.parse(await second.response)
+        expect(Boolean(result.helpSkipped)).toBe(outcome === "skipped")
+      }
+      expect(second.waiting.mock.calls).toEqual([[true], [false]])
+      expect((await service.preview("a")).control).toBe("bot")
+      expect(context.entries[0].bringToFront).not.toHaveBeenCalled()
+    }
+  )
+  it("does not report an aborted help request as a user decision to waiting browser actions", async () => {
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const help = await startHelp("a", pageId)
+    const pending = service.act("a", { action: "observe", pageId }, signal())
+    help.controller.abort(new Error("cancelled"))
+    await expect(help.response).rejects.toThrow("cancelled")
+    const result = JSON.parse(await pending)
+    expect(result.helpSkipped).toBeUndefined()
+    expect(result.note).not.toContain("declined")
+  })
+  it("reclaims unopened help pages after delivery and keeps opened pages and drafts", async () => {
+    service = new BotBrowserService(launch, () => directory, undefined, 30_000, 100)
+    const scope = botWorkBrowserScope("reports", "bot")
+    const popup = new TestPage()
+    popup.address = "https://example.test/popup"
+    for (const kind of ["skipped", "cancelled", "opened", "draft"]) {
+      const { pageId } = JSON.parse(await service.act(scope, {
+        action: "navigate", newTab: true, url: `https://example.test/${kind}`
+      }, signal()))
+      if (kind === "draft")
+        await service.act(scope, { action: "fill", pageId, role: "textbox", name: "Name", text: "draft" }, signal())
+      const help = await startHelp(scope, pageId)
+      if (kind === "cancelled") {
+        help.controller.abort(new Error("cancelled"))
+        await expect(help.response).rejects.toThrow("cancelled")
+      } else {
+        if (kind === "skipped") context.entries[0].emit("popup", popup)
+        if (kind === "opened") await service.takeOver(scope, pageId)
+        await service.giveBack(scope, (await service.preview(scope, pageId, "status")).generation, "skipped")
+        await help.response
+      }
+    }
+    vi.useFakeTimers()
+    try {
+      service.scheduleDeliveredPages(scope, "report", () => true)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(context.entries.map(page => page.closed)).toEqual([true, true, false, false])
+      expect(popup.closed).toBe(true)
+      const list = await service.preview(scope, undefined, "list")
+      expect(list.pages.map(page => page.url)).toEqual(
+        ["skipped", "popup", "cancelled", "opened", "draft"].map(kind => `https://example.test/${kind}`)
+      )
+    } finally { vi.useRealTimers() }
   })
   it.each([false, true])("cancels help without replaying input or stranding unopened pages (opened=%s)", async (opened) => {
     await expect(

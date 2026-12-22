@@ -9238,22 +9238,45 @@ export class BotStore {
         )
       this.mock.recover()
       this.im.recover()
+      // Older builds could strand a submitted sibling when a repair was interrupted.
+      // Limit recovery to intact, still-locked groups. Never replay the interrupted worker.
+      for (const row of this.rows(`SELECT id,bot_id,work_review_json FROM bot_work_items
+        WHERE json_extract(work_review_json,'$.combinedLeadId')=id
+          AND (json_extract(work_review_json,'$.phase')='interrupted' OR
+            (json_extract(work_review_json,'$.phase')='settled' AND json_extract(work_review_json,'$.deliveryOnly')=1
+              AND json_extract(work_review_json,'$.outcome.state') IN ('interrupted','outcome_unknown')))`)) {
+        const review = JSON.parse(String(row.work_review_json)) as StoredWorkResultReview
+        // A resumed review can submit a real final reply even if its original
+        // execution was interrupted. Its frozen receipt still owns the group.
+        const id = `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-final`
+        if (this.rows("SELECT 1 FROM bot_work_commands WHERE command_id=? AND fingerprint=?", ["publication:" + id, id])[0])
+          continue
+        const lead = this.reviewSettlementTarget(String(row.bot_id), String(row.id))
+        if (!lead) continue
+        this.releaseCombinedSubmissions(lead, review)
+        this.saveWorkResultReview(lead.id, review)
+      }
       // Older versions settled sibling executions without linking their pending delivery.
       // Only inspect outstanding turns. Published history is never reopened.
-      for (const row of this.rows(`SELECT DISTINCT origin_json FROM (
-          SELECT origin_json FROM bot_tasks WHERE state='queued'
-          UNION ALL SELECT origin_json FROM bot_reply_outbox WHERE blocked=0)
+      for (const row of this.rows(`SELECT DISTINCT request_id,origin_json FROM (
+          SELECT request_id,origin_json FROM bot_tasks WHERE state='queued'
+          UNION ALL SELECT task_id,origin_json FROM bot_reply_outbox WHERE blocked=0)
           WHERE json_extract(origin_json,'$.kind')='work_result'
             AND json_extract(origin_json,'$.review.phase') IN ('review','confirm','publish')`)) {
         const origin = JSON.parse(String(row.origin_json)) as BotWorkResultOrigin
         const review = this.workResultReview(origin.workId)
-        if (!review?.combined?.length || review.combinedLeadId || review.requestTaskId !== origin.review?.requestTaskId ||
+        if (!review?.combined || review.combinedLeadId || review.requestTaskId !== origin.review?.requestTaskId ||
             review.executionTaskId !== origin.executionTaskId || !["checking", "settled"].includes(review.phase)) continue
         const id = `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-final`
+        // Draft and interruption notices share the execution but never own the final release.
+        if (origin.review.phase === "review") {
+          if (review.phase !== "checking" || row.request_id !== `work-result-review-${review.requestTaskId}-${review.attempts}`) continue
+        } else if (review.phase !== "settled" || (row.request_id !== id &&
+            !(origin.review.phase === "confirm" && row.request_id === "confirm:" + id))) continue
         if (this.workCommandReceipt<boolean>("published:" + id, id) ||
             this.workCommandReceipt<boolean>("confirmed:" + id, id) === false) continue
         this.setCombinedPending(origin.workId, review, true)
-        if (review.phase !== "settled") continue
+        if (review.phase !== "settled" || !review.combined.length) continue
         const packet = this.workCommandReceipt<BotWorkResultPublication>("publication:" + id, id)
         if (!packet || packet.sources || packet.workId !== origin.workId) continue
         const lead = this.reviewSettlementTarget(packet.botId, packet.workId)
@@ -10615,7 +10638,9 @@ export class BotStore {
   /** Only the exact executions in this synthesis can be locked or released together. */
   private setCombinedPending(leadId: string, review: StoredWorkResultReview, pending: boolean,
     notice?: string, source?: BotTask["mockSource"]): void {
-    if (!review.combined?.length) return
+    // An empty array is a frozen single-result batch. It still owns a pending
+    // publication until release, rejection, cancellation or delivery failure.
+    if (!review.combined) return
     for (const ref of [{ workId: leadId, requestTaskId: review.requestTaskId, executionTaskId: review.executionTaskId },
       ...review.combined]) {
       const current = this.workResultReview(ref.workId)
@@ -11584,12 +11609,15 @@ export class BotStore {
 
   private queueUnverifiedWorkReviewPublication(
     work: BotWorkItem,
-    review: BotWorkResultReviewRecord,
+    review: StoredWorkResultReview,
     kind: "reported" | "blocked" | "interrupted",
     summary: string,
     responseMessageId?: string,
     serviceIds?: string[]
   ) {
+    // A fallback about this execution is not a delivery of its siblings.
+    if (kind !== "interrupted" && review.outcome?.state !== "cancelled" && review.combined?.length)
+      this.releaseCombinedSubmissions(work, review, true)
     return this.queueWorkReviewPublication(work, review, { kind, summary, attachments: [] }, undefined, responseMessageId, serviceIds)
   }
 
@@ -11922,7 +11950,7 @@ export class BotStore {
             [packet.id, packet.botId, packet.summary, JSON.stringify(origin)])
         } else {
           const review = this.workResultReview(packet.workId)
-          if (review?.combined?.length) this.setCombinedPending(packet.workId, review, false, "已保留成果，未发送", task.mockSource)
+          if (review?.combined) this.setCombinedPending(packet.workId, review, false, "已保留成果，未发送", task.mockSource)
           else this.noteWorkActivity(packet.workId, "已保留成果，未发送", true, task.mockSource)
         }
         this.changed()
@@ -12249,7 +12277,11 @@ export class BotStore {
       const summary = failed ? work.blockedInfo!.reason : intent?.summary || "已汇总到主对话"
       const attachments = packet.attachments.filter(item => item.owner?.workId === work.id &&
         item.owner.threadId === work.threadId && item.owner.incarnation === source.incarnation)
-      const member = { ...packet, ...source, summary, attachments }
+      // Older combined fallback packets may describe only the lead's blocker.
+      // Preserve the member's own intent without accepting an undelivered result.
+      const member = { ...packet, ...source, summary, attachments,
+        ...(packet.kind === "blocked" && review.outcome.state === "completed"
+          ? { kind: "reported" as const, accepted: undefined } : {}) }
       if (restoredAt === undefined) this.noteWorkActivity(work.id, summary, true, destination)
       else {
         // Preserve the original delivery time and read state without advancing the Bot's activity clock.
@@ -12371,7 +12403,7 @@ export class BotStore {
           this.noteActivity("bot", task.botId, summary, true)
         this.noteWorkActivity(publication.workId, activityText, true, destination)
         const owner = this.workResultReview(publication.workId)
-        if (owner?.combined?.length && owner.requestTaskId === publication.requestTaskId &&
+        if (owner?.combined && owner.requestTaskId === publication.requestTaskId &&
             owner.executionTaskId === publication.executionTaskId && publication.id.endsWith("-final"))
           this.setCombinedPending(publication.workId, owner, false)
         const work = this.getBoardWorkIfAttached(publication.workId)
@@ -12449,6 +12481,7 @@ export class BotStore {
         attachmentFailure ?? "输入检查未通过，本轮未执行。请查看原任务。")
       updated.phase = "settled"
     } else if (task.state === "interrupted" || task.state === "outcome_unknown") {
+      this.releaseCombinedSubmissions(work, updated)
       this.queueUnverifiedWorkReviewPublication(work, updated, "interrupted", "执行结果未确认，已有成果待核验。请查看原任务。")
       updated.phase = review.deliveryOnly ? "settled" : "interrupted"
     }
@@ -12508,10 +12541,10 @@ export class BotStore {
 
   /** Only dispatches admitted from this exact parent turn and user input belong
    * to the same synthesis. The source-command index avoids scanning task history. */
-  private combinedWorkResults(work: BotWorkItem, review: StoredWorkResultReview, wakeAt?: (at: number) => void) {
+  private readCombinedBatch(work: BotWorkItem, review: StoredWorkResultReview) {
     const members: { work: BotWorkItem; review: StoredWorkResultReview }[] = []
     const original = this.getTask(review.requestTaskId)
-    if (original.origin.kind !== "work") return { members }
+    if (original.origin.kind !== "work") return null
     const source = this.getTask(original.origin.sourceTaskId)
     if (["queued", "running", "waiting_user"].includes(source.state)) return undefined
     const batch = createHash("sha256").update(JSON.stringify([
@@ -12519,7 +12552,8 @@ export class BotStore {
     ])).digest("hex")
     const key = "combined-first-report:" + batch
     const first = this.workCommandReceipt<{ requestIds: string[] }>(key, batch)
-    if (first?.requestIds.includes(review.requestTaskId)) return undefined
+    const firstIds = new Set(first?.requestIds)
+    if (firstIds.has(review.requestTaskId)) return undefined
     const pending: PendingWorkReport[] = []
     let waitForAll = false
     let urgent = false
@@ -12534,12 +12568,10 @@ export class BotStore {
       if (!input.workId || input.origin.kind !== "work" ||
           JSON.stringify(input.origin.sourceMessageIds) !== JSON.stringify(original.origin.sourceMessageIds) ||
           !this.matchesTaskWorkAudience(work, input)) continue
-      if (first?.requestIds.includes(input.id)) {
+      if (firstIds.has(input.id)) {
         // Keep the follow-up behind a queued or in-flight first review, including a yielded retry.
-        if (input.id === first.requestIds[0]) {
-          const lead = this.workResultReview(input.workId)
-          waitingForFirst = lead?.requestTaskId === input.id && (lead.phase === "waiting" || lead.phase === "checking")
-        }
+        const lead = this.workResultReview(input.workId)
+        waitingForFirst ||= lead?.requestTaskId === input.id && (lead.phase === "waiting" || lead.phase === "checking")
         continue
       }
       const other = this.reviewSettlementTarget(work.botId, input.workId)
@@ -12572,14 +12604,29 @@ export class BotStore {
     // handled immediately without freezing siblings or spending the timed report.
     const failure = members.find(({ review: item }) => item.outcome?.state === "failed" &&
       item.deferredFailureId !== item.executionTaskId && !item.deliveryOnly)
+    return { members, failure, first, pending, waitForAll, waitingForFirst, reported, urgent, batch, key }
+  }
+
+  private combinedWorkResults(work: BotWorkItem, review: StoredWorkResultReview,
+    groups: Map<string, ReturnType<BotStore["readCombinedBatch"]>>, wakeAt?: (at: number) => void) {
+    const group = groups.get(review.requestTaskId) ?? this.readCombinedBatch(work, review)
+    if (group === null) return { members: [] }
+    if (!group) return undefined
+    const { members, failure, first, pending, waitForAll, waitingForFirst, reported, urgent, batch, key } = group
+    const lead = failure ?? members[0]
+    // The indexed scan can encounter a sibling before the lead. Reserve the
+    // snapshot for the lead alone, so its own input and ownership checks still run.
+    if (!groups.has(review.requestTaskId)) {
+      for (const member of members) groups.set(member.review.requestTaskId, member === lead ? group : null)
+      if (lead && lead.work.id !== work.id) return undefined
+    }
     if (pending.length && failure) {
-      if (failure.work.id !== work.id) return undefined
       for (const sibling of members) {
         if (sibling !== failure) pending.push({ workId: sibling.work.id, requestTaskId: sibling.review.requestTaskId })
       }
       return { members: [failure], reportStage: { kind: "failure" as const, waitForAll, pending } }
     }
-    if (waitingForFirst || (members.length && (failure ?? members[0]).work.id !== work.id)) return undefined
+    if (waitingForFirst) return undefined
     if (!pending.length) return {
       members: failure ? [failure, ...members.filter(item => item !== failure)] : members,
       reportStage: reported ? { kind: "remaining" as const } : undefined
@@ -12610,10 +12657,34 @@ export class BotStore {
     })
   }
 
+  /** Keep the original batch boundary, including a partial already reserved
+   * for delivery. Only exact, still-bound submissions can be reviewed again. */
+  private releaseCombinedSubmissions(work: BotWorkItem, review: StoredWorkResultReview, pendingNotice = false): void {
+    if (review.combinedLeadId !== work.id) return
+    const [next, ...others] = this.combinedEvidence(work, review).filter(({ work: member, review: sibling }) =>
+      (!member.userControl || sibling.deliveryOnly) && sibling.combinedLeadId === work.id &&
+        !sibling.combinedPublicationId && !sibling.resultDecisionSuperseded)
+    this.setCombinedPending(work.id, review, false)
+    review.combined = []
+    review.combinedLeadId = pendingNotice ? work.id : undefined
+    if (!next) return
+    const remaining: StoredWorkResultReview = {
+      ...next.review, phase: "waiting", combinedLeadId: undefined, reportStage: review.reportStage,
+      delivery: { ...next.review.delivery, confirmBeforeSending: !!(review.delivery?.confirmBeforeSending ||
+        next.review.delivery?.confirmBeforeSending) },
+      combined: others.map(item => ({ workId: item.work.id, requestTaskId: item.review.requestTaskId,
+        executionTaskId: item.review.executionTaskId }))
+    }
+    this.saveWorkResultReview(next.work.id, remaining)
+    this.setCombinedPending(next.work.id, remaining, true)
+  }
+
   private advanceWorkResultReviews(wakeAt?: (at: number) => void): void {
+    const groups = new Map<string, ReturnType<BotStore["readCombinedBatch"]>>()
     for (const row of this.rows(`SELECT id,bot_id,work_review_json FROM bot_work_items
       WHERE json_extract(work_review_json,'$.phase') IN ('waiting','checking','executing')`)) {
       let review = JSON.parse(String(row.work_review_json)) as StoredWorkResultReview
+      if (groups.get(review.requestTaskId) === null) continue
       if (this.isHeldWorkReviewRepair(String(row.id), review)) continue
       const work = review.deliveryOnly ? this.reviewSettlementTarget(String(row.bot_id), String(row.id)) :
         this.reviewTarget(String(row.bot_id), String(row.id), true)
@@ -12632,7 +12703,7 @@ export class BotStore {
       const background = this.workReviewBackground(work, review)
       if (background === "waiting" || this.newerWorkReviewUser(work, review)) continue
       if (review.delivery?.review === "combine" && !review.combined) {
-        const group = this.combinedWorkResults(work, review, wakeAt)
+        const group = this.combinedWorkResults(work, review, groups, wakeAt)
         if (!group) continue
         const { members, reportStage } = group
         review = { ...review, reportStage, combined: reportStage?.kind === "failure" ? undefined : members.slice(1).map(member => ({ workId: member.work.id,
@@ -12641,7 +12712,7 @@ export class BotStore {
             members.some(item => item.review.delivery?.confirmBeforeSending) } }
         this.saveWorkResultReview(work.id, review)
       }
-      if (review.combined?.length && !review.combinedLeadId) {
+      if (review.combined && !review.combinedLeadId) {
         this.setCombinedPending(work.id, review, true)
         review.combinedLeadId = work.id
       }
