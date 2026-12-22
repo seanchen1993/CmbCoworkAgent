@@ -133,6 +133,12 @@ async function main() {
             }
           }
         else throw Error("Accepted creation must not ask the model for a second acknowledgement")
+      } else if (inWork && user.includes("M05_COMPLETED_FOLLOWUP")) {
+        if (!used.includes("read_file")) call = { name: "read_file", args: { file_path: "report.md" } }
+        else {
+          assert.ok(turn.some((m: any) => m.role === "tool" && text(m.content).includes("第二版安排")))
+          reply = "核对过文件了，标题是第二版安排。"
+        }
       } else if ((inWork && all.includes("M05_WORK_GOAL")) || user.includes("M05_EDIT_WORK")) {
         const edit = user.includes("M05_EDIT_WORK")
         if (!used.includes(edit ? "edit_file" : "write_file"))
@@ -650,16 +656,31 @@ async function main() {
     }
     await page.getByRole("button", { name: "确认完成", exact: true }).click()
     await page.getByRole("button", { name: "继续处理", exact: true }).waitFor()
-    assert.equal(
-      await page.locator(".bots-conversation").locator('textarea:not([disabled]), [role="textbox"][contenteditable="true"]').count(),
-      0
-    )
-    await page.getByRole("button", { name: "继续处理", exact: true }).click()
-    await assertSharedComposer()
-    const reopened = await page.evaluate(
+    const readWork = () => page.evaluate(
       async ({ botId, id }) => (window as any).api.bots.works.get(botId, id),
       { botId: bot.id, id: work.id }
     )
+    const completed = await readWork()
+    assert.equal(completed.state, "completed")
+    await assertSharedComposer()
+    await fillComposer("M05_COMPLETED_FOLLOWUP：读一下 report.md，确认现在的标题。")
+    await send()
+    const completedReply = page.locator(".bots-conversation").getByText("核对过文件了，标题是第二版安排。", { exact: true })
+    await completedReply.waitFor({ timeout: 90000 })
+    await waitSettled(3)
+    const afterFollowUp = await readWork()
+    assert.equal(afterFollowUp.threadId, work.threadId)
+    assert.equal(afterFollowUp.state, "completed")
+    assert.equal(afterFollowUp.boardStatus, "done")
+    assert.equal(afterFollowUp.boardEpoch, completed.boardEpoch)
+    assert.equal(afterFollowUp.closedAt, completed.closedAt)
+    await assertSharedComposer()
+    await completedReply.scrollIntoViewIfNeeded()
+    await page.screenshot({ path: join(out, "artifacts", "bot-completed-followup.png"), animations: "disabled" })
+    await page.getByRole("button", { name: "继续处理", exact: true }).click()
+    await assertSharedComposer()
+    await page.getByRole("button", { name: "继续处理", exact: true }).waitFor({ state: "detached" })
+    const reopened = await readWork()
     assert.equal(reopened.threadId, work.threadId)
     assert.equal(reopened.state, "active")
     assert.deepEqual(reopened.workspace, work.workspace)

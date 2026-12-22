@@ -715,6 +715,35 @@ describe("private work result settlement", () => {
       expect(notices(store).filter(t => t.state === "queued")).toEqual([])
     })
 
+    it.each(["completed", "failed"] as const)("retains a published result after a %s chat on the closed task", state => {
+      const { store, bot, finish, works, task: unrelated } = batch()
+      finish(0)
+      finish(1)
+      publish(store, "receipt")
+      const [original] = works()
+      expect(original).toMatchObject({ boardStatus: "done", timelinePublication: { messageId: "receipt" } })
+      const before = notices(store).map(t => t.id)
+      const task = store.enqueue({
+        botId: bot.id, workId: original.id, requestId: "closed-chat", message: "Explain the report"
+      })
+      expect(store.nextQueued([unrelated.threadId])?.id).toBe(task.id)
+      store.transition(task.id, "running")
+      store.recordPreparedInput(task.id, task.message)
+      expect(store.armWorkResultReview(task.id, "post-close", false, true)).toBe(false)
+      finish(0, state, task)
+      const [after] = works()
+      expect(after).toMatchObject({
+        state: "completed", boardStatus: "done", version: original.version + 1,
+        boardEpoch: original.boardEpoch, closedAt: original.closedAt,
+        timelinePublication: original.timelinePublication
+      })
+      expect(after.resultConclusion).toEqual(original.resultConclusion)
+      expect(store.workHistoryCommands(bot.id, original.id, "inc-0")).toEqual({
+        coverage: "unavailable", commands: []
+      })
+      expect(notices(store).map(t => t.id)).toEqual(before)
+    })
+
     it("wakes the parent for the failed worker only and merges its silent retry with the other results", () => {
       const { store, finish, items, works } = batch(3)
       finish(0)

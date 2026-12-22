@@ -10,6 +10,7 @@ import * as registry from "../models/registry"
 import * as storage from "../storage"
 import * as imageImport from "./image-import"
 import { BotStore } from "./store"
+import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
 import { botTaskParts, compileBotParts } from "./input-images"
 import { botSkillAttachmentLabel, projectTextBotAttachments } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
@@ -532,6 +533,101 @@ describe("frozen Bot attachment delivery", () => {
       await host.stop()
       f.db.close()
     }
+  })
+
+  it("uses the model window for work uploads, preview and admission, including linked and project work", async () => {
+    const { store, a, group, db } = fixture()
+    const model: registry.ResolvedModelConfig = { id: "long", name: "long", model: "long",
+      source: "custom", ref: "custom:long", apiKey: "fixture", baseUrl: "https://example.test",
+      inputModalities: ["text", "image"], maxTokens: 1_000_000, maxOutputTokens: 4_000,
+      imageInputLimits: { estimatedTokensPerImage: 16_000 } }
+    const resolve = vi.spyOn(registry, "getModelConfigByRef").mockReturnValue(model)
+    const limit = vi.spyOn(storage, "getStoredBotContextBudget").mockReturnValue(500_000)
+    const readThread = vi.spyOn(await import("../db"), "getThreadCore").mockReturnValue(null)
+    const host = new LocalBotHost(store, { onAvailable: () => () => {}, acquire: () => null })
+    store.attachmentEndpoint = () => ({ modelId: model.ref, capability: "vision" })
+    try {
+      expect(host.attachmentTextBudget(a.id, undefined, undefined, 20)).toBe(77_952)
+      expect(host.attachmentTextBudget(a.id, group.id, undefined, 20)).toBe(77_952)
+      const native = store.createWork({ botId: a.id, operationId: "work", title: "Task", goal: "Review" }).work
+      const ref = { kind: "local_thread" as const, threadId: "linked", incarnation: { token: "native", legacyCreatedAt: 1 } }
+      const linked = store.conversations.prepare({ botId: a.id, operationId: "link", conversation: ref,
+        title: "Linked", goal: "Review" })
+      store.conversations.bound(a.id, linked.id, ref)
+      store.setProjectConfig("alpha", a.id)
+      store.ensureProjectMainThread("alpha", () => {})
+      const draft = store.insertBoardDraft({ requestKey: "project", projectId: "alpha", title: "Project", goal: "Review" })
+      const project = new BotWorkBoardLifecycle(store).startWork({ workId: draft.id,
+        expectedVersion: draft.version, operationId: "start" })
+      limit.mockClear()
+      expect(host.attachmentTextBudget(a.id, undefined, native.id, 45)).toBe(73_952)
+      for (const work of [native, linked, project]) {
+        expect(host.attachmentTextBudget(a.id, undefined, work.id, 20)).toBe(96_000)
+        const file = store.retainInputFile(a.id, { ...report, fairText: true, content: "x".repeat(90_000) },
+          "/private/report", work.id)
+        const input = { botId: a.id, workId: work.id, inputIds: [file.botInputId!], userText: "Read" }
+        const preview = await host.preflightAttachments({ ...input, displayOnly: true })
+        expect(preview[0].scope.textPlan).toMatchObject({ chars: 90_000, partial: false })
+        const recipients = await host.preflightAttachments(input)
+        expect(recipients).toEqual(preview)
+        const task = store.enqueue({ botId: a.id, workId: work.id, requestId: "read-" + work.id,
+          inputFileIds: input.inputIds, message: input.userText, attachmentSubmission: {
+            userText: input.userText, recipients, parts: [{ type: "attachment", attachmentId: file.botInputId! },
+              { type: "text", text: input.userText }]
+          } })
+        expect(task.origin).toMatchObject({ attachmentDelivery: preview[0].scope })
+      }
+      limit.mockReturnValue(16_000)
+      const fixed = store.retainInputFile(a.id, { filename: "old.txt", filePath: "", mimeType: "text/plain",
+        content: "x".repeat(15_000), size: 15_000, truncated: false }, "/private/old", native.id)
+      const ids = [fixed.botInputId!], userText = "Read"
+      const input = { botId: a.id, workId: native.id, inputFileIds: ids,
+        message: userText + buildAttachmentMessageParts([fixed]).attachmentModelBlocks }
+      const recipients = await host.preflightAttachments({ ...input, inputIds: ids, userText })
+      store.enqueue({ ...input, requestId: "fixed", attachmentSubmission: { userText, recipients } })
+      store.enqueue({ ...input, requestId: "legacy" })
+      expect(limit).not.toHaveBeenCalled()
+      resolve.mockReturnValue({ ...model, maxTokens: 20_000 })
+      expect(() => store.enqueue({ ...input, requestId: "smaller-model" })).toThrow("A 当前模型")
+    } finally {
+      readThread.mockRestore()
+      limit.mockRestore()
+      resolve.mockRestore()
+      await host.stop()
+      db.close()
+    }
+  })
+
+  it("keeps a main-chat skill draft's confirmed excerpt when creating work with a larger window", () => {
+    const { store, a, db } = fixture()
+    try {
+      const file = store.retainInputFile(a.id, { filename: "notes.txt", filePath: "", mimeType: "text/plain",
+        content: "HEAD-HIDDEN", size: 11, truncated: false, textSource: { firstAuthorOffset: 0 }, fairText: true },
+        "/private/notes")
+      const inputIds = [file.botInputId!], userText = "Read"
+      const parts = [{ type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: inputIds[0] }]
+      store.attachmentTextBudget = () => 4
+      const recipients = store.preflightAttachments({ botId: a.id, inputIds, userText })
+      const request = { botId: a.id, operationId: "skill-create", title: "Read", goal: userText,
+        inputFileIds: inputIds, explicitSkill: { name: "review", path: "/skills/review" },
+        attachmentSubmission: { userText, parts, recipients } }
+      store.attachmentTextBudget = () => 3
+      expect(() => store.createWork(request)).toThrow("范围已变化")
+      store.attachmentTextBudget = (_endpoint, _images, _chars, workId) => workId ? 96_000 : 0
+      const tampered = structuredClone(request)
+      tampered.attachmentSubmission.recipients[0].scope.textPlan!.digest = "0".repeat(64)
+      expect(() => store.createWork(tampered)).toThrow("范围已变化")
+      const { task, work } = store.createWork(request)
+      expect(task.origin).toMatchObject({ attachmentDelivery: recipients[0].scope })
+      const compiled = compileBotParts(task, parts, store.inputFiles(a.id, inputIds))
+      expect(compiled.message).toContain("HEAD")
+      expect(compiled.message).not.toContain("HIDDEN")
+      expect(store.createWork(request).task.id).toBe(task.id)
+      // Existing work has its own preflight and must still reject a stale main-chat plan.
+      expect(() => store.enqueue({ botId: a.id, workId: work.id, requestId: "followup", message: userText,
+        inputFileIds: inputIds, explicitSkill: request.explicitSkill, skillDraftFromMain: true,
+        skillDraftSourceThreadId: a.threadId, attachmentSubmission: request.attachmentSubmission })).toThrow("范围已变化")
+    } finally { db.close() }
   })
 
   it("checks the combined size of all retained, independently authorized documents before delivery", () => {

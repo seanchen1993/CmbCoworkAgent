@@ -19,7 +19,8 @@ import { getThreadCore } from "../db"
 import { assertBotParts, botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
 import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
-import { getGlobalRoutingMode, getStoredBotContextBudget } from "../storage"
+import { getGlobalRoutingMode } from "../storage"
+import { botContextBudgetForRun } from "./context-budget"
 import { modelAttachmentTextBudget } from "../models/attachment-text-budget"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
@@ -436,8 +437,8 @@ export class LocalBotHost {
         getGlobalRoutingMode() === "pinned"
       return resolveAttachmentEndpoint(requested, pinned, hasImages)
     }
-    store.attachmentTextBudget = (endpoint, images, userTextChars) =>
-      modelAttachmentTextBudget(endpoint, images, userTextChars, undefined, getStoredBotContextBudget())
+    store.attachmentTextBudget = (endpoint, images, userTextChars, workId) =>
+      modelAttachmentTextBudget(endpoint, images, userTextChars, undefined, botContextBudgetForRun(workId))
     store.recover()
     for (const id of store.contexts.disconnectedMainBots()) store.contexts.releaseDisconnectedMain(store.getBot(id))
     if (runtime.scheduleObservationPublication) store.settleQueuedScheduledWorkObservations()
@@ -3691,7 +3692,7 @@ export class LocalBotHost {
     const budgets = bots.map(bot => {
       try {
         const endpoint = this.store.attachmentEndpoint!(bot, work, images > 0)
-        return this.store.attachmentTextBudget!(endpoint, images, userTextChars)
+        return this.store.attachmentTextBudget!(endpoint, images, userTextChars, work?.id)
       } catch {
         // Import remains usable while the model catalog is unavailable. Send checks the actual audience.
         return DEFAULT_ATTACHMENT_TOTAL_CHARS

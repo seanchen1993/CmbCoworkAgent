@@ -151,6 +151,8 @@ export interface AgentGoalControlResult {
 export interface AgentRunExecutionContext {
   /** Assigned by the Bot host, never accepted from an invoke payload. */
   botTrace?: BotTraceAttribution
+  /** Work executing this turn. A result reported to the main Bot has only a trace reference. */
+  botRunWorkId?: string
   /** Real renderer transports revalidate their originating document before sending pixels. */
   validateChatDocument?: () => void
   /** Captured from the invoking desktop frame, never from request data or a transport shim. */

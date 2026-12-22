@@ -1451,8 +1451,7 @@ export async function manualCompactionOptions(
   threadId: string,
   workspacePath: string,
   modelId: string | undefined,
-  projectHistory: (messages: BaseMessage[]) => BaseMessage[],
-  contextBudgetTokens?: number
+  projectHistory: (messages: BaseMessage[]) => BaseMessage[]
 ) {
   const config = modelId ? getModelConfigByRef(modelId) : getAvailableModelConfigOrDefault()
   if (!config?.apiKey || config.unavailableReason)
@@ -1477,9 +1476,7 @@ export async function manualCompactionOptions(
     summaryMaxOutputTokens,
     overflowMaxOutputTokens: recoveryMaxOutputTokens,
     summaryModelInputBudgetTokens: calculateModelInputBudgetTokens(maxInputTokens, summaryMaxOutputTokens),
-    postCompactionInputBudgetTokens: contextBudgetTokens === undefined
-      ? calculateModelInputBudgetTokens(maxInputTokens, maxOutputTokens)
-      : calculateContextCompactionBudget(maxInputTokens, maxOutputTokens, contextBudgetTokens).inputBudgetTokens,
+    postCompactionInputBudgetTokens: calculateModelInputBudgetTokens(maxInputTokens, maxOutputTokens),
     trimTokensToSummarize: calculateSummaryOverflowRetryTargetTokens(maxInputTokens, summaryMaxOutputTokens)
   }
 }

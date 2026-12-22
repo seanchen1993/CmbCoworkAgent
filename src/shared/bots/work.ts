@@ -229,7 +229,10 @@ export function botWorkInputBlockedReason(work?: BotWorkItem): string | undefine
   if (work.deletionPending || work.deletionCommitted) return "任务正在删除或已删除。"
   if (work.userControl?.stopping) return "正在停止原任务，草稿已保留。"
   if (work.conversation && work.conversation.state !== "bound") return "任务会话正在关联或已解除。"
-  if (work.state === "completed" || work.dispatchStopped) return "请先继续处理任务。"
+  // A closed local task still accepts chat. Board transitions and automatic dispatch have their own guards.
+  if (work.dispatchStopped || (work.state === "completed" &&
+      (work.boardStatus !== "done" || !isDesktopOrSpaceWork(work) || work.featureSlug || work.userControl?.settling)))
+    return "请先继续处理任务。"
   if (work.boardStatus === "todo") return "请先启动任务。"
   return undefined
 }
@@ -280,7 +283,7 @@ export function isAppGroupWorkRequest(task: BotTask, work: BotWorkItem): boolean
 /** Shared desktop work and settled legacy takeovers use the same composer. */
 export function canCompactBotWork(work: BotWorkItem): boolean {
   return !work.source && !work.spaceId && work.audienceKey === "desktop" && work.threadInitialized &&
-    work.state === "active" && !botWorkInputBlockedReason(work) && !work.userControl?.settling
+    !botWorkInputBlockedReason(work) && !work.userControl?.settling
 }
 
 /** The parent freezes delivery requirements at dispatch. It cannot choose another audience. */

@@ -3673,13 +3673,12 @@ export function registerThreadHandlers(
       const compact = (scope: {
         modelId?: string
         inputs: ProviderInputProjection
-        contextBudgetTokens?: number
         assertCurrent?: () => void
       }) => withCheckpointer(threadId, saver => compactIdleThread(
         saver, threadId, request.instructions, controller.signal, async () => {
           if (!workspacePath) throw new Error("请先选择会话的工作目录。")
           return manualCompactionOptions(threadId, workspacePath, scope.modelId,
-            messages => attachmentArchiveHistory(threadId, messages, scope.inputs), scope.contextBudgetTokens)
+            messages => attachmentArchiveHistory(threadId, messages, scope.inputs))
         }, () => {
           const current = readCompactionThread(threadId, workId)
           if (!matchesThreadIncarnation(current.row, incarnation) || current.metadata.workspacePath !== workspacePath)

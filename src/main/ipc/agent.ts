@@ -9799,6 +9799,7 @@ export function registerAgentHandlers(
           )
           const invokeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: runExecutionContext.source,
+            botRunWorkId: runExecutionContext.botRunWorkId,
             designAccess: invokeDesignAccess,
             runLease: {
               owner: runExecutionContext.localRunLease?.owner ?? "desktop",

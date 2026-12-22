@@ -283,12 +283,24 @@ const BOARD_TASK_ORIGIN = `COALESCE(w.task_origin_kind,CASE WHEN NULLIF(w.featur
 
 // Host-recorded terminal facts, not model instructions. These turns did not
 // replace the work's result. Missing markers keep legacy history conservative.
-function omittedWorkResult(alias: string): string {
+function silentWorkTurn(alias: string): string {
   return `((${alias}.state='cancelled' AND json_extract(${alias}.origin_json,'$.workInputWithdrawn') IS 1)
     OR (${alias}.state='completed' AND (json_extract(${alias}.origin_json,'$.kind')='schedule'
       OR (json_extract(${alias}.origin_json,'$.kind')='notification'
         AND json_extract(${alias}.origin_json,'$.notificationKind')='command'))
       AND json_extract(${alias}.origin_json,'$.workResultSilent') IS 1))`
+}
+
+// A post-completion chat has its own execution history but cannot replace
+// the accepted delivery. Keep live turns visible for stop and progress controls.
+function omittedWorkResult(alias: string): string {
+  return `((${alias}.bound_board_status IS 'done' AND ${alias}.state NOT IN ('queued','running','waiting_user'))
+    OR ${silentWorkTurn(alias)})`
+}
+
+function assertWorkCanReceiveCallback(source: BotTask): void {
+  if (source.workId && source.boundBoardStatus === "done")
+    throw new BotError("CONFLICT", "如需后台回传或其他 Bot 协作，请先选择「继续处理」。")
 }
 
 function unconfirmedAttachmentResult(origin: BotTaskOrigin): string | undefined {
@@ -559,13 +571,13 @@ function checkDesktopFileLimits(files: readonly BotInputFile[], excerpts?: BotAt
 export class BotStore {
   /** The desktop host supplies the same model catalog policy used at dispatch. */
   attachmentEndpoint?: (bot: BotDefinition, work: BotWorkItem | null, hasImages: boolean) => AttachmentEndpoint
-  attachmentTextBudget?: (endpoint: AttachmentEndpoint, images: number, userTextChars: number) => number
-  private checkAttachmentText(bot: BotDefinition, endpoint: AttachmentEndpoint, images: number,
+  attachmentTextBudget?: (endpoint: AttachmentEndpoint, images: number, userTextChars: number, workId: string | undefined) => number
+  private checkAttachmentText(bot: BotDefinition, work: BotWorkItem | null, endpoint: AttachmentEndpoint, images: number,
     files: BotInputFile[], questionChars: number, excerpts?: BotAttachmentPreflight["excerpts"]) {
     const chars = files.reduce((sum, file) => sum + (file.attachment?.content.length ?? 0), 0)
       + (excerpts ?? []).reduce((sum, file) => sum + file.content.length, 0)
     if (chars > 0) {
-      const budget = this.attachmentTextBudget?.(endpoint, images, questionChars) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
+      const budget = this.attachmentTextBudget?.(endpoint, images, questionChars, work?.id) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
       if (chars > Math.min(budget, MAX_ATTACHMENT_TOTAL_CHARS))
         throw new BotError("CONFLICT", `附件正文超过 ${bot.name} 当前模型可用额度，请调整模型或重新选择附件。`)
     }
@@ -588,12 +600,13 @@ export class BotStore {
       // Legacy runtime admission still owns unavailable-model and visual errors.
       endpoint = { modelId: "", capability: "catalog-unavailable" }
     }
-    this.checkAttachmentText(bot, endpoint, images, files, question.length)
+    this.checkAttachmentText(bot, work, endpoint, images, files, question.length)
   }
 
   private planBotAttachments(bot: BotDefinition, work: BotWorkItem | null, files: BotInputFile[],
     userText: string, allowTextOnly?: boolean, excerpts?: BotAttachmentPreflight["excerpts"], displayOnly = false,
-    submission?: Pick<import("../../shared/bots/contracts").BotAttachmentSubmission, "parts" | "userText">) {
+    submission?: Pick<import("../../shared/bots/contracts").BotAttachmentSubmission, "parts" | "userText">,
+    frozenDraftChars = MAX_ATTACHMENT_TOTAL_CHARS) {
     if (excerpts?.length && (!work || !isDesktopOrSpaceWork(work)))
       throw new BotError("CONFLICT", "附件摘要不属于目标工作")
     if (bot.archived || bot.deleting || !this.attachmentEndpoint)
@@ -607,10 +620,11 @@ export class BotStore {
       // Private mentions are removed for the authored-question check only. Reserve
       // the same space as preflight for the complete text that will go on the wire.
       const chars = submission?.userText.length ?? userText.length
-      const budget = this.attachmentTextBudget?.(endpoint, images, chars) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
-      return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts, budget, submission?.parts)
+      const budget = this.attachmentTextBudget?.(endpoint, images, chars, work?.id) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
+      return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts,
+        Math.min(budget, frozenDraftChars), submission?.parts)
     }
-    this.checkAttachmentText(bot, endpoint, images, files, userText.length, excerpts)
+    this.checkAttachmentText(bot, work, endpoint, images, files, userText.length, excerpts)
     return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts)
   }
 
@@ -4429,6 +4443,8 @@ export class BotStore {
     workId: string, message: string, expectedVersion?: number, inputFileIds: readonly string[] = []
   ) {
     const task = this.getTask(source.taskId)
+    if (task.workId === workId && task.boundBoardStatus === "done")
+      throw new BotError("CONFLICT", "请在当前任务中直接回复，重新开启请使用「继续处理」。")
     if (
       !this.hasWorkUserRequest(task.id) ||
       !ACTIVE_STATES.includes(task.state as (typeof ACTIVE_STATES)[number]) ||
@@ -6695,7 +6711,7 @@ export class BotStore {
 
   /** Only an actually admitted user change supersedes an older, not-yet-published result. */
   private supersedeUnpublishedWorkResults(task: BotTask, body: string): void {
-    if (!task.workId || isWorkQuestion(task) || !body.trim() || !this.rows(`SELECT 1 FROM bot_tasks input
+    if (!task.workId || task.boundBoardStatus === "done" || isWorkQuestion(task) || !body.trim() || !this.rows(`SELECT 1 FROM bot_tasks input
       WHERE input.id=? AND input.state IN ('running','waiting_user') AND input.work_review_prepared=1
       AND ${this.workReviewUserInputSql("input")}`, [task.id]).length) return
     const work = this.getWork(task.botId, task.workId)
@@ -7383,12 +7399,20 @@ export class BotStore {
           ? groupAttachmentQuestion(submission.userText, mentions.filter(m => m.start >= offset)
               .map(m => ({ start: m.start - offset, end: m.end - offset })))
           : submission.userText
+        // Only createWork admits a main-chat skill draft before a work ID was available for
+        // preflight. Preserve its confirmed excerpt without exceeding the new model budget.
+        const frozenDraftChars = input.skillDraftFromMain && input.skillDraftSourceThreadId === undefined && !submission.excerpts?.length
+          ? submission.recipients.find(item => item.botId === bot.id)?.scope.textPlan?.chars : undefined
         const planned = this.planBotAttachments(bot, work, files, question,
-          submission.allowTextOnly, submission.excerpts, false, submission)
+          submission.allowTextOnly, submission.excerpts, false, submission, frozenDraftChars)
         assertFrozenBotRecipients(input.attachmentSubmission, [planned], files, input.message)
         origin = { ...origin, attachmentDelivery: planned.scope, attachmentSubmission: input.attachmentSubmission, imageAdmission: "pending" }
       }
-      if (work?.state === "completed") throw new BotError("CONFLICT", "工作已完成，请先继续处理")
+      // A direct follow-up inherits the closed board status and epoch. It may run
+      // in the original thread without renewing the completed assignment.
+      if (work?.state === "completed" && (origin.kind !== "user" || mockSource ||
+          input.skillDraftFromMain || origin.boardComment || botWorkInputBlockedReason(work)))
+        throw new BotError("CONFLICT", "工作已完成，请先继续处理")
       // Direct user input and existing result settlement keep their original paths.
       // New automatic assignments must not silently undo an explicit work Stop.
       if (work?.dispatchStopped && (origin.kind === "work" || origin.kind === "schedule"))
@@ -8811,7 +8835,14 @@ export class BotStore {
           )
       ))
       AND (t.work_id IS NULL OR EXISTS(SELECT 1 FROM bot_work_items own
-        WHERE own.id=t.work_id AND own.bot_id=t.bot_id AND own.state='active' AND own.detached=0
+        WHERE own.id=t.work_id AND own.bot_id=t.bot_id AND own.detached=0
+        AND (own.state='active' OR (
+          own.state='completed' AND own.board_status='done' AND own.dispatch_stopped=0 AND own.deleting=0
+          AND own.source_json IS NULL AND NULLIF(own.feature_slug,'') IS NULL
+          -- Pre-board queues may have a backfilled status and epoch, but no work update version.
+          AND t.work_update_version IS NOT NULL
+          AND t.bound_board_status='done' AND t.claimed_board_epoch=own.board_epoch
+          AND t.mock_source_json IS NULL AND json_extract(t.origin_json,'$.kind')='user'))
         AND (own.conversation_json IS NULL OR json_extract(own.conversation_json,'$.state')='bound')
         AND NOT (own.board_status='blocked' AND json_extract(own.blocked_info_json,'$.kind') IS 'user_input'
           AND json_extract(t.origin_json,'$.kind') IN ('user','work'))))
@@ -9338,6 +9369,7 @@ export class BotStore {
   acceptWorkflow(sourceTaskId: string, run: WorkflowRunReference): void {
     this.transaction(() => {
       const source = this.getTask(sourceTaskId), bot = this.getBot(source.botId)
+      assertWorkCanReceiveCallback(source)
       if (!ACTIVE_STATES.includes(source.state as (typeof ACTIVE_STATES)[number]) ||
           source.threadId !== run.threadId || bot.archived || bot.deleting || this.taskRootCancelled(source))
         throw new BotError("CONFLICT", "任务已停止，workflow 未启动")
@@ -9410,6 +9442,7 @@ export class BotStore {
   ): void {
     this.transaction(() => {
       const source = this.getTask(sourceTaskId)
+      if (command.notifyOnComplete !== false) assertWorkCanReceiveCallback(source)
       // Only inherited peer handoffs retain workflow-summary commands. Keep the
       // same ownership rule as Runtime before admitting their partial results.
       if (continueSource && source.origin.kind === "notification" &&
@@ -9904,6 +9937,7 @@ export class BotStore {
         throw new BotError("CONFLICT", "原群连接已变化，请从当前群重新交办。")
       if (!ACTIVE_STATES.includes(source.state as (typeof ACTIVE_STATES)[number]))
         throw new BotError("CONFLICT", "当前任务已结束，不能继续交办")
+      assertWorkCanReceiveCallback(source)
       if (source.origin.kind === "discussion" && !feedbackForTaskId)
         throw new BotError("CONFLICT", "后续讨论请直接在本群回复，由群轮次交给其他成员")
       if (targetBotId === source.botId) throw new BotError("INVALID_INPUT", "不能向自己交办任务")
@@ -10706,7 +10740,7 @@ export class BotStore {
       const task = this.getTask(taskId)
       const personalIm = task.mockSource?.transport === "im" && task.mockSource.personal === true
       const authenticated = unified && task.mockSource?.transport === "im"
-      if (!task.workId || (task.mockSource && !personalIm && !authenticated) || task.state !== "running" || !incarnation ||
+      if (!task.workId || task.boundBoardStatus === "done" || (task.mockSource && !personalIm && !authenticated) || task.state !== "running" || !incarnation ||
           !this.preparedReviewInput(taskId, authenticated || personalIm)?.trim()) return false
       const work = this.reviewSettlementTarget(task.botId, task.workId)
       if (!work || work.taskOriginKind === "manual" || work.boardStatus === "in_review" || work.threadId !== task.threadId ||
@@ -10971,7 +11005,7 @@ export class BotStore {
       return unavailable
     const row = this.rows(`SELECT t.* FROM bot_tasks t
       WHERE t.bot_id=? AND t.work_id=? AND t.thread_id=? AND t.injected_into IS NULL
-      AND NOT ${omittedWorkResult("t")}
+      AND NOT ${silentWorkTurn("t")}
       ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`, [botId, workId, work.threadId])[0]
     if (!row || row.mock_source_json || row.state === "queued") return unavailable
     const task = this.task(row)
@@ -12919,6 +12953,7 @@ export class BotStore {
 
   /** Share only this turn's outcome; the independent conversation still owns the full transcript. */
   private recordWorkResult(task: BotTask, result?: string, files?: BotDeliveredFile[], includeRequestContext = true): void {
+    if (task.boundBoardStatus === "done") return
     if (this.settleWorkReviewExecution(task, result, false)) return
     if (
       !task.workId ||
@@ -13662,7 +13697,7 @@ export class BotStore {
             AND (c.continuation_result_json IS NULL OR c.state IN ('accepted','cancelled'))) OR
           ${WITHDRAWN_WORK_PEER_RESULT} OR ${PENDING_OBSERVED_EXECUTION}) AS launcher_without_result
         FROM bot_tasks t WHERE bot_id=? AND work_id=? AND thread_id=? AND ${OBSERVABLE_WORK_RESULT}
-        AND t.state!='cancelled'
+        AND t.state!='cancelled' AND t.bound_board_status IS NOT 'done'
         ${before.length ? "AND (t.updated_at,t.rowid)<(?,?)" : ""}
         ORDER BY updated_at DESC,rowid DESC LIMIT ?`, [work.botId, work.id, work.threadId, ...before, before.length ? 32 : 1])
       const row = candidates.shift()

@@ -2,14 +2,12 @@ import { randomUUID } from "node:crypto"
 import { botWorkFollowsGlobalModel } from "../../shared/bots/model-policy"
 import { canCompactBotWork } from "../../shared/bots/work"
 import { claimLocalThreadRunLease, releaseLocalThreadRunLease } from "../agent/thread-run-lease"
-import { getStoredBotContextBudget } from "../storage"
 import type { ThreadIncarnationRow } from "../services/thread-incarnation"
 import { providerInputProjection, type ProviderInputProjection } from "./provider-input-projection"
 import { verifiedWorkResultThread } from "./work-result-thread"
 
 interface WorkCompactionScope {
   modelId: string | undefined
-  contextBudgetTokens: number
   inputs: ProviderInputProjection
   assertCurrent: () => void
 }
@@ -50,7 +48,6 @@ export async function withWorkCompaction<T>(
     const { botId, modelId, incarnation, takenOver } = resolve()
     return await run({
       modelId,
-      contextBudgetTokens: getStoredBotContextBudget(),
       inputs: providerInputProjection(threadId, row, { botId, workId }, (ids) =>
         host.inputProjections(botId, threadId, ids, [workId])
       ),

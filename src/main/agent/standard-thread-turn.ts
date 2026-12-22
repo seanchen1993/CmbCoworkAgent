@@ -1,4 +1,5 @@
 import { templateSkills, templateSkillFilter } from "../bots/template-scope"
+import { botContextBudgetForRun } from "../bots/context-budget"
 import type { TraceConversation } from "./trace/types"
 import { getProjectThreadSearchRoute } from "../../shared/thread-search-scope"
 import { getDefaultModelConfig, getModelConfigByRef, toModelRef } from "../models/registry"
@@ -26,8 +27,7 @@ import {
   getDisabledSkillDirs,
   getEnabledPluginSkillSourceMetadata,
   getEnabledSkillsSources,
-  getGlobalRoutingMode,
-  getStoredBotContextBudget
+  getGlobalRoutingMode
 } from "../storage"
 import {
   isSkillVisibleForProjectMode,
@@ -976,6 +976,7 @@ export interface RemoteTurnPolicy {
 
 export interface StandardThreadRuntimeFactoryInput {
   source: StandardTurnSource
+  botRunWorkId?: string
   runLease: { owner: LocalThreadRunOwner; runId: string }
   baseOptions:
     | Omit<CreateAgentRuntimeOptions, "modelId">
@@ -1047,7 +1048,7 @@ export function prepareStandardThreadRuntimeFactory(
   input: StandardThreadRuntimeFactoryInput
 ): PreparedThreadRuntimeFactory {
   // Snapshot once per run so a file edit cannot change the budget during model failover.
-  const botContextBudget = input.source === "bot" ? getStoredBotContextBudget() : undefined
+  const botContextBudget = input.source === "bot" ? botContextBudgetForRun(input.botRunWorkId) : undefined
   const optionsForModel = (modelId?: string): CreateAgentRuntimeOptions => {
     const callerOptions =
       typeof input.baseOptions === "function" ? input.baseOptions() : input.baseOptions

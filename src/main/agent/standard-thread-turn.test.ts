@@ -58,6 +58,7 @@ import {
 import { prepareStandardUserPrompt, resolveNamedBotSkill, validateExplicitSkillReference } from "./standard-thread-turn"
 import { IdleModelServiceHoursError } from "../../shared/idle-model-service-window"
 import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import { calculateContextCompactionBudget } from "../../shared/model-token-budget"
 import * as registry from "../models/registry"
 import { createHookScope } from "../hooks/scope"
 import { createSkillUseTracker } from "./skill-lifecycle/tracker"
@@ -666,6 +667,26 @@ describe("Bot context budget routing", () => {
     expect(active.optionsForModel("fallback-model").contextBudgetTokens).toBe(400000)
     expect(createFactory().optionsForModel().contextBudgetTokens).toBe(600000)
     expect(budgetMock).toHaveBeenCalledTimes(2)
+  })
+
+  it("uses each model's own window for independent work, including on failover", () => {
+    budgetMock.mockReturnValue(16000)
+    const work = prepareStandardThreadRuntimeFactory({
+      source: "bot",
+      botRunWorkId: "work",
+      runLease: { owner: "bot", runId: "run" },
+      baseOptions: { threadId: "existing-thread", workspacePath: "/fixture" }
+    })
+    for (const window of [1_000_000, 128_000]) {
+      const { contextBudgetTokens } = work.optionsForModel(`custom:${window}`)
+      expect(contextBudgetTokens).toBeUndefined()
+      expect(calculateContextCompactionBudget(window, 8192, contextBudgetTokens)).toEqual({
+        triggerTokens: window * 0.75,
+        keepTokens: window * 0.1,
+        inputBudgetTokens: window - 8192 - 1000
+      })
+    }
+    expect(budgetMock).not.toHaveBeenCalled()
   })
 
   it.each(["desktop", "im", "scheduler", "heartbeat"] as const)(

@@ -70,6 +70,10 @@ async function main() {
           assert.ok(all.includes("LINK_BOT_REPLY"))
           reply = "LINK_CHAT_REPLY：两个入口使用同一会话。"
         }
+        if (user.startsWith("LINK_COMPLETED_FOLLOWUP")) {
+          assert.ok(all.includes("LINK_CHAT_REPLY"))
+          reply = "LINK_FOLLOWUP_REPLY：刚才讨论的是两个入口共享的会话。"
+        }
         if (user.includes("LINK_NEW_WORK")) reply = "LINK_NEW_REPLY：新任务也有同一个本机会话入口。"
         if (user.includes("LINK_UNLINKED")) reply = "LINK_UNLINKED_REPLY：普通会话继续保留。"
         if (user.includes("memory") && !user.includes("LINK_")) reply = "[]"
@@ -77,7 +81,7 @@ async function main() {
           message.role === "system" && String(message.content).startsWith("You are a strict evaluator for an autonomous coding agent goal.")))
           reply = JSON.stringify({ verdict: "blocked", blocker_type: "other", reason: "等待核对。" })
       }
-      const linkedTurn = !reporting && /^LINK_(MODIFY_FROM_BOT|MODIFY_FROM_CHAT|NEW_WORK)/.test(user)
+      const linkedTurn = !reporting && /^LINK_(MODIFY_FROM_BOT|MODIFY_FROM_CHAT|COMPLETED_FOLLOWUP|NEW_WORK)/.test(user)
       const toolNames = (body.tools ?? []).map(
         (entry: { function: { name: string } }) => entry.function.name
       )
@@ -634,7 +638,9 @@ async function main() {
     console.log(
       "stage: unified task directory -> model history search/read -> exact source reveal without task execution"
     )
-    await returnToTask(linked.work.id)
+    // A source link from main chat opens the original task directly in Bots.
+    await page.locator(`[data-work-id="${linked.work.id}"][data-current]`).waitFor()
+    await botMenu.waitFor()
     await page.getByRole("tab", { name: "资料库", exact: true }).click()
     await page.locator("button.bot-file-name").filter({ hasText: "existing.md" }).first().click()
     await page.getByText(/Original workspace content/).first().waitFor()
@@ -831,9 +837,37 @@ async function main() {
     )
     assert.equal(completed.work.id, linked.work.id)
     assert.equal(completed.work.state, "completed")
+    await sharedComposer()
+    await assertComposerLayout()
     await originalUserRow.getByRole("button", { name: "更多消息操作", exact: true }).click()
-    assert.equal(await page.getByRole("button", { name: "编辑后重新发送", exact: true }).count(), 0)
+    assert.ok(await page.getByRole("button", { name: "编辑后重新发送", exact: true }).isEnabled())
     await page.keyboard.press("Escape")
+    const originalSize = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+    // Minimum supported desktop window, with both sidebars open.
+    await page.setViewportSize({ width: 1200, height: 700 })
+    await assertComposerLayout()
+    await editor().fill("LINK_COMPLETED_FOLLOWUP：刚才说的「两个入口」指什么？")
+    await chat().locator('button[type="submit"]:enabled').last().waitFor()
+    await editor().press("Enter")
+    const completedReply = chat().getByText(/LINK_FOLLOWUP_REPLY/).last()
+    await completedReply.waitFor({ timeout: 90000 })
+    await waitForBotAppState(page, async (id) =>
+      (await (window as any).api.bots.snapshot()).tasks.some((t: any) =>
+        t.threadId === id && t.message.startsWith("LINK_COMPLETED_FOLLOWUP") && t.state === "completed"
+      ), threadId)
+    const afterFollowUp = await page.evaluate(
+      async (id) => (window as any).api.bots.conversations.resolve(id),
+      threadId
+    )
+    assert.equal(afterFollowUp.work.id, linked.work.id)
+    assert.equal(afterFollowUp.work.state, "completed")
+    assert.equal(afterFollowUp.work.boardStatus, "done")
+    assert.equal(afterFollowUp.work.boardEpoch, completed.work.boardEpoch)
+    assert.equal(afterFollowUp.work.closedAt, completed.work.closedAt)
+    await assertComposerLayout()
+    await completedReply.scrollIntoViewIfNeeded()
+    await page.screenshot({ path: join(out, "artifacts", "linked-completed-followup-compact.png"), animations: "disabled" })
+    await page.setViewportSize(originalSize)
     const bypass = await page.evaluate(async (id) => {
       const api = (window as any).api
       return new Promise((resolve) => {

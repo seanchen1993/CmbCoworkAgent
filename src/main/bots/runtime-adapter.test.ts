@@ -657,6 +657,7 @@ describe("Bot Runtime integration", () => {
       await lease.execute(new AbortController().signal, vi.fn())
       const options = fixture.start.mock.calls[0][2]
       expect(options.botTrace).toMatchObject({ botId: current.botId, botTaskId: current.id })
+      expect(options.botRunWorkId).toBeUndefined()
       expect(options.remotePolicy).toMatchObject({
         sharedTaskContext: true,
         disableMemoryInjection: true
@@ -1790,6 +1791,7 @@ describe("Bot Runtime integration", () => {
       expect(personalBinding).not.toHaveBeenCalled()
       expect(botInteractionRoutes.get(threadId)).toBeNull()
       const turn = fixture.start.mock.calls.at(-1)?.[2]
+      expect(turn?.botRunWorkId).toBe(work?.id)
       expect(turn?.additionalTools?.map(tool => tool.name)).toContain("bot_project_knowledge")
       expect(turn?.botTurnContext?.text).toContain("catalog")
       expect(turn?.extraSystemPrompt).not.toContain("kb-a")
@@ -2420,6 +2422,8 @@ describe("Bot Runtime integration", () => {
     expect(context.remotePolicy?.disableMcpTools).not.toBe(true)
     expect(context.botCommunication).toBe(true)
     expect(context.botTurnContext?.event).toBe("task_result")
+    expect(context.botTrace.botWorkId).toBe(linked.id)
+    expect(context.botRunWorkId).toBeUndefined()
     expect(context.botTurnContext?.text).toContain("supplied findings and receipts")
     expect(fixture.memoryTools).toHaveBeenCalledWith(expect.objectContaining({ id: bot.id }), expect.anything(), expect.any(AbortSignal), "schema-only", {})
     expect(context.extraSystemPrompt).not.toContain("supplied findings and receipts")
@@ -3980,6 +3984,7 @@ describe("Bot Runtime integration", () => {
         threadId: "existing"
       })
       const context = fixture.start.mock.calls[0][2] as AgentRunExecutionContext
+      expect(context.botRunWorkId).toBe(linked.id)
       expect(context.extraSystemPrompt).toContain("This user-linked task continues in its original conversation")
       expect(context.extraSystemPrompt).not.toContain(linked.title)
       expect(context.extraSystemPrompt).not.toContain(linked.goal)
@@ -9634,7 +9639,11 @@ it("rechecks Team metadata at the existing execution authorization boundary", as
 })
 
 
-it.each([false, true])("uses the normal parent result turn and its final receipt (already continued=%s)", async continued => {
+it.each([
+  { continued: false, previewInWork: false },
+  { continued: true, previewInWork: false },
+  { continued: false, previewInWork: true }
+])("uses the result turn's actual checkpoint and final receipt (continued=$continued, preview=$previewInWork)", async ({ continued, previewInWork }) => {
   const linked = { id: "work", botId: bot.id, threadId: "worker", parentThreadId: bot.threadId,
     audienceKey: "desktop", title: "Report", state: "active" } as BotWorkItem
   fixture.thread.mockImplementation((id: string) => ({ created_at: 1, metadata: JSON.stringify(id === linked.threadId
@@ -9642,20 +9651,23 @@ it.each([false, true])("uses the normal parent result turn and its final receipt
     : metadata()) }))
   const result = { work: linked, incarnation: verifiedWorkResultThread(linked).incarnation,
     requests: [{ id: "original", text: "Prepare report" }], outcome: { state: "completed", text: "Report created", truncated: false },
-    delivery: { review: "combine", waitForAll: false },
+    delivery: { review: "combine", waitForAll: false, confirmBeforeSending: previewInWork },
     reportStage: { kind: "partial", pending: [{ title: "Later", state: "running" }] },
     retainedFiles: { names: ["report.md"], hasMore: false },
     requestsOmitted: true, remainingRepairs: 2, services: { items: [], truncated: false },
     combinedResults: [{ workId: "other", title: linked.title, state: "completed", text: "Other report" }],
     completionCandidates: [{ workId: linked.id, title: linked.title, expectedVersion: 2, executionTaskId: "execution" }] }
   fixture.resultContext.mockReturnValueOnce(result).mockReturnValue(continued ? undefined : result)
+  if (previewInWork) fixture.activeLease.mockReturnValueOnce(undefined)
   const returned: BotTask = { ...task, origin: { kind: "work_result", workId: linked.id,
     workThreadId: linked.threadId, workTitle: linked.title, executionTaskId: "execution", executionState: "completed",
-    review: { requestTaskId: "original", phase: "review" } } }
+    review: { requestTaskId: "original", phase: "review", ...(previewInWork && { previewInWork: true as const }) } } }
   await expect(port(linked).acquire(bot, returned)!.execute(new AbortController().signal, vi.fn()))
     .resolves.toMatchObject({ state: "completed" })
   expect(fixture.start).toHaveBeenCalledTimes(1)
   const [request, , context] = fixture.start.mock.calls[0]
+  expect(request.threadId).toBe(previewInWork ? linked.threadId : bot.threadId)
+  expect(context.botRunWorkId).toBe(previewInWork ? linked.id : undefined)
   expect(JSON.parse(request.message)).toMatchObject({ kind: "host_work_result", requests: result.requests,
     requestsOmitted: true, outcome: { ...result.outcome, workId: linked.id }, combinedResults: result.combinedResults,
     retainedFiles: result.retainedFiles, reportStage: result.reportStage })

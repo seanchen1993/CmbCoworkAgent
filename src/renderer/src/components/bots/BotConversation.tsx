@@ -161,10 +161,22 @@ export function BotConversation({
     retry?: QueuedMessage["botSkillTarget"]
   } | null>(null)
   const mounted = useRef(true)
-  const currentWork = useRef(work)
-  currentWork.current = work
+  const workInputReason = botWorkInputBlockedReason(work ?? undefined)
+  const completedChat = client.hostId === "local" && work?.state === "completed" && !workInputReason
+  const readOnlyReason = work?.boardStatus === "cancelled" ? "任务已取消。"
+    : directGroup ? "请使用上方输入框。"
+    : bot.archived ? "Bot 已归档，恢复后可以继续对话。"
+    : bot.deleting ? "Bot 正在删除。"
+    : completedChat ? null
+    : work?.boardStatus === "done" && !workDirectory ? "任务已完成。可在任务看板重新打开。"
+    : work?.state === "completed" ? "任务已完成。请选择「继续处理」。"
+    : null
+  // Drafts and queued retries must respect the latest task and Bot state.
+  const blocked = work ? workInputReason ?? readOnlyReason ?? undefined : undefined
+  const currentWork = useRef({ work, blocked })
+  currentWork.current = { work, blocked }
   // Opening a native task must not create an ordinary conversation binding.
-  const userOwnsComposer = Boolean(work && !work.source && !botWorkInputBlockedReason(work))
+  const userOwnsComposer = Boolean(work && !work.source && !blocked)
   const settingsWorkId = client.hostId === "local" && userOwnsComposer && work?.audienceKey === "desktop" && (work.conversation?.state === "bound" || work.userControl) &&
     (!work.userControl?.settling || work.conversation?.state === "bound") &&
     !work.source && !work.deletionPending && !work.deletionCommitted &&
@@ -172,7 +184,6 @@ export function BotConversation({
     ? work.id : undefined
   const hasBoundWorkSettings = useAppStore(state => Boolean(settingsWorkId && work &&
     state.threads.some(thread => matchesBoundBotWorkThreadSummary(thread, work))))
-  const inputBlockedReason = () => botWorkInputBlockedReason(currentWork.current ?? undefined)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
@@ -329,7 +340,7 @@ export function BotConversation({
   }, [bot.id, bot.threadId, captureWorkNavigation, client, onOpenWork, queue, sender, validateSkill])
   const submitDraft = useCallback<NonNullable<ManagedChatTurn["submitDraft"]>>(
     async (draft) => {
-      const blocked = inputBlockedReason()
+      const { blocked } = currentWork.current
       if (blocked) {
         // A lost acknowledgement can still be recovered while details are
         // read-only. Reconciliation never dispatches the retained draft.
@@ -438,15 +449,12 @@ export function BotConversation({
   const refreshWorks = workDirectory?.refresh
   useEffect(() => {
     if (!ready || !settingsWorkId || hasBoundWorkSettings) return
-    const target = currentWork.current
+    const { work: target } = currentWork.current
     if (!target || target.id !== settingsWorkId || target.threadId !== threadId) return
     let disposed = false
     const isCurrent = () => {
-      const latest = currentWork.current
-      return !disposed && latest?.id === settingsWorkId && latest.threadId === threadId &&
-        !botWorkInputBlockedReason(latest) &&
-        !latest.deletionPending && !latest.deletionCommitted &&
-        latest.conversation?.state !== "detaching" && latest.conversation?.state !== "detached"
+      const { work: latest, blocked } = currentWork.current
+      return !disposed && latest?.id === settingsWorkId && latest.threadId === threadId && !blocked
     }
     setWorkSettingsError(null)
     void (async () => {
@@ -487,7 +495,7 @@ export function BotConversation({
         setError("此请求不能作为 Bot 消息发送，请从当前审批卡片操作。")
         return
       }
-      const blocked = inputBlockedReason()
+      const { blocked } = currentWork.current
       if (blocked) throw new Error(blocked)
       const visibleId = options?.config?.configurable?.hook_turn_id
       const requestId = typeof visibleId === "string" ? visibleId : crypto.randomUUID()
@@ -555,7 +563,7 @@ export function BotConversation({
             id: (previous?.id ?? 0) + 1, target: "composer"
           }))} />,
         controlFocusRequest,
-        composerReadOnlyReason: inputBlockedReason() ?? undefined,
+        composerReadOnlyReason: blocked,
         userOwnsComposer,
         controlColor: work.userControl ? botWorkControlColor(bot.color) : undefined
       } : {}),
@@ -583,7 +591,7 @@ export function BotConversation({
         if (draft.botExplicitSkill && !draft.botSkillTarget && !draft.handoffRequestedAt && !draft.botHandoffTarget && queue.getQueuedMessage(draft.id) === draft) setSkillDraft({ draft })
       } : undefined,
       discardDraft: (draft) => { void sender.discard(draft, visualAdmissions.get(draft.id) === "queued") },
-      validateDraft: draft => inputBlockedReason() ?? validateBotDraft(draft),
+      validateDraft: draft => currentWork.current.blocked ?? validateBotDraft(draft),
       reconcileDrafts,
       activeAttachmentDraftId: running?.origin.kind === "user" ? running.requestId : undefined,
       sendingDraftIds: new Set([...sender.sending, ...Array.from(visualAdmissions).flatMap(([id, state]) =>
@@ -615,7 +623,8 @@ export function BotConversation({
       ...(!projectId && (!workId || userOwnsComposer) && !running && backgroundBusy ? { stopLabel: "停止后台活动" } : {}),
       busySubmitLabel: "发送消息",
       canReplyToQuestionsInComposer: Boolean(running && botTaskAcceptsUserInput(running)),
-      placeholder: work || workReference ? "询问进展，或补充要求…" : `给 ${bot.name} 发消息…`
+      placeholder: completedChat ? "追问或补充要求，任务仍为「已完成」"
+        : work || workReference ? "询问进展，或补充要求…" : `给 ${bot.name} 发消息…`
     }),
     [
       submit,
@@ -623,6 +632,8 @@ export function BotConversation({
       bots,
       mentionGroups,
       work,
+      blocked,
+      completedChat,
       bot.hostId,
       preflightAttachments,
       inspectWorkspaceMention,
@@ -772,14 +783,7 @@ export function BotConversation({
                 </div>
               )}
             </>}
-            readOnlyReason={
-              work?.boardStatus === "cancelled" ? "任务已取消。"
-                : directGroup ? "请使用上方输入框。"
-                : bot.archived ? "Bot 已归档，恢复后可以继续对话。"
-                : work?.boardStatus === "done" && !workDirectory ? "任务已完成。可在任务看板重新打开。"
-                : work?.state === "completed" ? "任务已完成。打开任务菜单，选择「继续处理」。"
-                : null
-            }
+            readOnlyReason={readOnlyReason}
           />
         </BotConversationTools>
       </BotMessageReactionsProvider>

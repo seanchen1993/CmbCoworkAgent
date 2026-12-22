@@ -8,6 +8,7 @@ import { botInputFileIds } from "../../../shared/bots/input-files"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import type { QueuedMessage, SkillMetadata, Thread } from "../types"
 import type { ThreadActions } from "./thread-context"
+import { botWorkClient } from "./bot-work-client"
 import { formatSkillUseBlock } from "../../../shared/skill-use-block"
 import { resolveAtFileAttachments } from "../features/mentions/atFileAttachments"
 import { configureAppCatalogLoaders, invalidateSkillCatalog, resetAppCatalogCacheForTests,
@@ -147,12 +148,13 @@ function fixture(mentions?: BotMessageMention[], attachments = [pickerAttachment
     loading: false, error: null, refresh: async () => {}, more: async () => {},
     current: { current: { botId: bot.id, selectedId: null, audience: "desktop" } }
   }
-  const render = (task?: BotWorkItem, tasks: BotTask[] = [], backgroundBusy = false) => {
+  const render = (task?: BotWorkItem, tasks: BotTask[] = [], backgroundBusy = false, withDirectory = true) => {
     hooks.cursor = 0
     hooks.effects = []
     return BotConversation({
-      bot, bots: [bot], tasks, schedules: [], backgroundBusy, client,
-      workDirectory,
+      bot, bots: [bot], tasks, schedules: [], backgroundBusy,
+      client: task ? botWorkClient(client, task) : client,
+      workDirectory: withDirectory ? workDirectory : undefined,
       ...(task ? { work: task } : {}),
       onOpenWork
     })
@@ -164,7 +166,7 @@ function fixture(mentions?: BotMessageMention[], attachments = [pickerAttachment
     if (queued?.botSkillTarget || queued?.handoffRequestedAt || queued?.botHandoffTarget) return sendDefault()
     return find<Parameters<typeof ChatContainer>[0]>(render(), ChatContainer)!.props.managedTurn!.chooseSkillTarget!(queued!)
   }
-  return { queued: () => queued, submit, sendDefault, dialog, render, work, original,
+  return { queued: () => queued, submit, sendDefault, dialog, render, bot, work, original,
     validateSkillWorkspace, create, get, send, requestReceipts, messageReply, onOpenWork, expose, cancel, stopConversation,
     error: () => hooks.slots[1] }
 }
@@ -193,6 +195,44 @@ it.each(["running", "waiting_user"] as const)("allows shared input in a %s task 
   expect(turn({ ...f.work, userControl: { settling: true, heldInputs: 0 } }).composerReadOnlyReason).toBeUndefined()
   expect(turn({ ...f.work, userControl: { settling: false, heldInputs: 0 } }).composerReadOnlyReason).toBeUndefined()
   expect(turn(f.work).composerReadOnlyReason).toBeUndefined()
+})
+
+it.each(["chat", "manual", "linked"] as const)("keeps the completed %s task composer and sends its queued draft to the same work", async entry => {
+  const f = fixture()
+  const work: BotWorkItem = {
+    ...f.work, state: "completed", boardStatus: "done", threadInitialized: true,
+    taskOriginKind: entry === "manual" ? "manual" : "chat",
+    ...(entry === "manual" && { spaceId: "project-space", audienceKey: "space:project-space" })
+  }
+  if (entry === "linked") work.conversation = {
+    state: "bound", origin: "existing", ref: {
+      kind: "local_thread", threadId: work.threadId, incarnation: { token: "same-thread", legacyCreatedAt: 1 }
+    }
+  }
+  const props = find<Parameters<typeof ChatContainer>[0]>(f.render(work, [], false, entry === "chat"), ChatContainer)!.props
+  const turn = props.managedTurn!
+  expect(props.readOnlyReason).toBeNull()
+  expect(turn.userOwnsComposer).toBe(true)
+  expect(turn.composerReadOnlyReason).toBeUndefined()
+  expect(turn.validateDraft!(f.original)).toBeNull()
+  await turn.submitDraft!(f.original)
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    workId: work.id, requestId: f.original.id, explicitSkill, inputFileIds
+  }))
+  expect(f.queued()).toBeUndefined()
+})
+
+it.each(["archived", "deleting"] as const)("blocks retries from an open completed composer when the Bot is %s", async status => {
+  const f = fixture()
+  const task: BotWorkItem = { ...f.work, state: "completed", boardStatus: "done" }
+  const render = () => find<Parameters<typeof ChatContainer>[0]>(f.render(task), ChatContainer)!.props
+  const previous = render().managedTurn!
+  f.bot[status] = true
+  expect(render().readOnlyReason).toBeTruthy()
+  expect(previous.validateDraft!(f.original)).toBeTruthy()
+  await expect(previous.submitDraft!(f.original)).rejects.toThrow()
+  expect(f.queued()).toBe(f.original)
+  expect(f.send).not.toHaveBeenCalled()
 })
 
 it("stops only the running reply from a managed task, preserving the queued follow-up", async () => {

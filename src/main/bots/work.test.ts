@@ -156,6 +156,50 @@ describe("durable local independent works", () => {
     expect(() => store.workCreationReceipt({ ...retry, title: "Different work" })).toThrow("工作命令标识")
   })
 
+  it("runs direct messages on the closed project thread without reopening it or changing its delivery", () => {
+    const { store, work, bot, peer } = completedWorkFixture()
+    const input = { botId: bot.id, workId: work.id, requestId: "after-close", message: "Edit" }
+    const task = store.enqueue(input)
+    expect(store.nextQueued([])).toMatchObject({
+      id: task.id, threadId: work.threadId, boundBoardStatus: "done", claimedBoardEpoch: work.boardEpoch
+    })
+    store.transition(task.id, "running")
+    store.recordPreparedInput(task.id, task.message)
+    expect(() => store.sendWork({ taskId: task.id, key: "self", callId: "self" },
+      work.id, "Revise", work.version)).toThrow("继续处理")
+    expect(() => store.delegate(task.id, peer.id, "Review", "late")).toThrow("继续处理")
+    expect(() => store.acceptCommand(task.id, {
+      id: "background", threadId: work.threadId, command: "report", cwd: "/fixture", startedAt: 1000
+    })).toThrow("继续处理")
+    expect(() => store.acceptWorkflow(task.id, {
+      threadId: work.threadId, runId: "verify", workspacePath: "/fixture", startedAt: "2026-10-31T12:00:00.000Z"
+    })).toThrow("继续处理")
+    expect(store.armWorkResultReview(task.id, "after-close", false, true)).toBe(false)
+    store.settle(task.id, "completed", null, "Updated the draft")
+    store.flushReplies()
+    expect(store.enqueue(input).id).toBe(task.id)
+    expect(store.nextQueued([])).toBeNull()
+    expect(store.getWork(bot.id, work.id)).toMatchObject({
+      state: "completed", boardStatus: "done", boardEpoch: work.boardEpoch, version: work.version + 1,
+      threadId: work.threadId, closedAt: work.closedAt, workspace: work.workspace
+    })
+  })
+
+  it("resumes only fresh desktop chat on a historical completed work, never stale queued input", () => {
+    const { store, db, work, bot } = completedWorkFixture()
+    const input = { botId: bot.id, workId: work.id, message: "Explain the result" }
+    const stale = store.enqueue({ ...input, requestId: "before-upgrade" })
+    db.run("UPDATE bot_tasks SET work_update_version=NULL,claimed_board_epoch=NULL,bound_board_status=NULL WHERE id=?", [stale.id])
+    db.run("UPDATE bot_work_items SET board_epoch=1 WHERE id=?", [work.id])
+    const restored = new BotStore(db)
+    expect(restored.nextQueued([])).toBeNull()
+    const fresh = restored.enqueue({ ...input, requestId: "new-request" })
+    expect(restored.nextQueued([])?.id).toBe(fresh.id)
+    restored.stopWorkDispatch(bot.id, work.id)
+    expect(restored.nextQueued([])).toBeNull()
+    expect(() => restored.enqueue({ ...input, requestId: "after-stop" })).toThrow("继续处理")
+  })
+
   it("atomically reopens completed work with one follow-up and replays its receipt without reopening again", () => {
     const f = completedWorkFixture()
     const sent = f.store.sendWork(f.command, f.work.id, "Revise the draft", f.work.version)
@@ -821,9 +865,7 @@ describe("durable local independent works", () => {
     expect(f.store.changeWork(f.bot.id, r.work.id, current.version, "done", "complete")).toEqual(
       done
     )
-    expect(() =>
-      f.store.enqueue({ botId: f.bot.id, workId: r.work.id, requestId: "late", message: "Edit" })
-    ).toThrow()
+    expect(f.store.getWork(f.bot.id, r.work.id).state).toBe("completed")
     const resumed = f.store.changeWork(f.bot.id, r.work.id, done.version, "resume", "continue")
     expect(resumed.threadId).toBe(r.work.threadId)
     expect(f.store.recentTasks()).toHaveLength(1)

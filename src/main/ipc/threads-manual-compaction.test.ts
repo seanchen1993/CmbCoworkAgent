@@ -222,16 +222,16 @@ it.each(["explicit cancel", "foreground mutation", "shared Bot cancel"])(
   }
 )
 
-function desktopWork(bound = false) {
+function desktopWork(origin?: "created" | "existing") {
   state.metadata = {
     botHostId: "local",
     botWorkId: "work",
     botId: "bot",
     botAudienceKey: "desktop",
-    model: bound ? "custom:chosen" : "custom:stale",
-    ...(bound && {
+    model: origin ? "custom:chosen" : "custom:stale",
+    ...(origin && {
       botLocalConversation: true,
-      botWorkOrigin: "created",
+      botWorkOrigin: origin,
       botWorkModelRoutingMode: "pinned"
     })
   }
@@ -243,9 +243,9 @@ function desktopWork(bound = false) {
     state: "active",
     audienceKey: "desktop",
     userControl: { settling: false, heldInputs: 0 },
-    ...(bound && {
+    ...(origin && {
       conversation: {
-        origin: "created",
+        origin,
         state: "bound",
         ref: {
           kind: "local_thread",
@@ -255,23 +255,32 @@ function desktopWork(bound = false) {
       }
     })
   }
-  if (bound) state.bot.modelRef = "custom:other"
+  if (origin) state.bot.modelRef = "custom:other"
 }
 
-it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
-  "uses the owned work's model and Bot budget (bound=%s, legacy takeover=%s)",
-  async (bound, legacy) => {
+it.each([
+  [undefined, false, false], ["created", false, false], ["existing", false, false],
+  [undefined, true, false], ["created", true, false], ["existing", true, false],
+  [undefined, false, true], ["existing", false, true]
+] as const)(
+  "uses the owned work's full model budget (link origin=%s, legacy takeover=%s, done=%s)",
+  async (origin, legacy, done) => {
     const { submit, read } = await setup()
-    desktopWork(bound)
+    desktopWork(origin)
     if (!legacy) delete state.work!.userControl
+    if (done) Object.assign(state.work!, { state: "completed", boardStatus: "done" })
     const budget = vi.spyOn(storage, "getStoredBotContextBudget").mockReturnValue(16000)
+    const options = vi.spyOn(await import("../agent/runtime"), "manualCompactionOptions")
     const fetch = mockSummary(() => {
       expect(getLocalThreadRunLease("thread")?.owner).toBe("bot")
     })
     await expect(submit({ botWorkId: "work", modelId: "custom:untrusted" })).resolves.toBe(
       "completed"
     )
-    expect(budget).toHaveBeenCalledOnce()
+    expect(budget).not.toHaveBeenCalled()
+    await expect(options.mock.results[0].value).resolves.toMatchObject({
+      postCompactionInputBudgetTokens: 95000
+    })
     expect(fetch).toHaveBeenCalledOnce()
     const body = JSON.parse(String(fetch.mock.calls[0][1].body))
     expect(body.model).toBe("deepseek-test")
@@ -301,7 +310,7 @@ it.each([
   "stale-link"
 ])("blocks %s without sending model input or changing the checkpoint", async (kind) => {
   const { submit, read, checkpoint } = await setup()
-  desktopWork(kind === "stale-link")
+  desktopWork(kind === "stale-link" ? "created" : undefined)
   if (kind === "private") state.metadata = { botHostId: "local", botId: "bot" }
   if (kind === "group") state.metadata.botGroupId = "group"
   if (kind === "missing") state.work = null

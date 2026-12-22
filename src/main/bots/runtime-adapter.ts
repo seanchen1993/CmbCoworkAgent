@@ -2232,6 +2232,8 @@ export function createLocalBotRunPort(
               {
                 source: "bot",
                 botTrace: botTraceForTask(task),
+                // A pre-send draft runs on the worker checkpoint even though its reviewer is the parent.
+                botRunWorkId: historyWorkId,
                 botAttachmentInput: hasInputFiles || files.length > 0 || !!botFrozenScope(task),
                 ...presentation,
                 ...(frozenScope ? {
