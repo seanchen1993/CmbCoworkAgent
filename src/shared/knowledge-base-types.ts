@@ -39,6 +39,13 @@ export interface KnowledgeBaseStateItem {
   workspaces: KnowledgeWorkspaceState[]
 }
 
+export function knowledgeCredentialTarget(item: KnowledgeBaseStateItem): URL | null {
+  return item.visibility === "visible" &&
+    item.workspaces.some((workspace) => workspace.status === "failed")
+    ? knowledgeLoginUrl(item.repoUrl)
+    : null
+}
+
 export interface KnowledgeBaseState {
   schemaVersion: 1
   knowledgeBases: KnowledgeBaseStateItem[]
@@ -81,6 +88,7 @@ export interface KnowledgeBaseSyncResult {
   idKey: string
   status: "downloaded" | "up_to_date" | "paused" | "partial" | "failed" | "cancelled"
   message: string
+  credentialsNotSaved?: true
   workspaces: KnowledgeWorkspaceSyncResult[]
 }
 

@@ -10,7 +10,7 @@ import type {
   KnowledgeWorkspaceState,
   KnowledgeWorkspaceSyncResult
 } from "../../shared/knowledge-base-types"
-import { knowledgeLoginUrl } from "../../shared/knowledge-base-types"
+import { knowledgeCredentialTarget, knowledgeLoginUrl } from "../../shared/knowledge-base-types"
 import { join, resolve } from "node:path"
 import { readdir, realpath, rm } from "node:fs/promises"
 import { isGitWorktreeWriting } from "./git-worktree-write-gate"
@@ -588,21 +588,16 @@ export async function syncKnowledgeBase(
     const item = state?.knowledgeBases.find((entry) => entry.idKey === normalizedId)
     if (!state || !item) throw new Error("知识库配置不存在")
     if (item.visibility !== "visible") throw new Error("该知识库当前不可见，不能同步")
-    if (login) {
-      if (
-        item.repoUrl !== login.repoUrl ||
-        !knowledgeLoginUrl(item.repoUrl) ||
-        !item.workspaces.some((workspace) => workspace.authIssue)
-      ) {
-        throw new Error("知识库登录目标或状态已变化，请刷新后重试")
-      }
+    if (login && (item.repoUrl !== login.repoUrl || !knowledgeCredentialTarget(item))) {
+      throw new Error("知识库登录目标或状态已变化，请刷新后重试")
     }
-    const result = login
+    const { result, credentialsNotSaved } = login
       ? await withKnowledgeLogin(login, item.gitRef, (prepare) =>
           syncStateItem(item, prepare, login.signal)
         )
-      : await syncStateItem(item)
+      : { result: await syncStateItem(item), credentialsNotSaved: false }
     if (hasSuccessfulSync(result)) {
+      if (credentialsNotSaved) result.credentialsNotSaved = true
       await cleanOldCheckouts(state)
     }
     return result

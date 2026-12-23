@@ -8,9 +8,13 @@ import { promisify } from "util"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { withoutGitRepositoryOverrides } from "./git-environment"
 import { resolvePrivateGitExecutable } from "./git-push-executable"
-import { gitAuthEnvironment } from "./git-auth-environment"
+import { knowledgeGitAuthEnvironment } from "./git-auth-environment"
 import { runGitProcessTree } from "./git-graph-process"
-import { formatKnowledgeSyncError, isKnowledgeFileBusy } from "./knowledge-sync-error"
+import {
+  formatKnowledgeSyncError,
+  isKnowledgeFileBusy,
+  knowledgeAuthIssue
+} from "./knowledge-sync-error"
 import type { KnowledgeGitLogin, KnowledgeWorkspaceRole } from "../../shared/knowledge-base-types"
 import { knowledgeDirectory } from "./knowledge-base-state"
 
@@ -129,7 +133,7 @@ async function git(
     const command = [...gitConfig(), "-c", "core.askPass=", ...args]
     const { stdout } = await execFileAsync("git", command, {
       cwd,
-      env: gitAuthEnvironment(withoutGitRepositoryOverrides(process.env), "quiet"),
+      env: knowledgeGitAuthEnvironment(withoutGitRepositoryOverrides(process.env), "quiet"),
       ...(options?.useExecTimeout === false ? {} : { timeout }),
       maxBuffer: 1024 * 1024,
       windowsHide: true,
@@ -420,11 +424,14 @@ async function runWithLogin(
     if (effective !== repoUrl) {
       throw new KnowledgeLoginError("本机 Git 重写了仓库地址，请检查 Git 地址替换配置后重试。")
     }
-    const env = gitAuthEnvironment(
-      withoutGitRepositoryOverrides(process.env),
-      mode,
-      login.parentHwnd
-    )
+    const terminalGit =
+      mode === "terminal" && process.platform === "linux"
+        ? await resolvePrivateGitExecutable(cwd)
+        : undefined
+    const env = knowledgeGitAuthEnvironment(withoutGitRepositoryOverrides(process.env), mode, {
+      hwnd: login.parentHwnd,
+      terminalGit
+    })
     const args = ["-C", cwd, ...gitConfig(), ...command]
     if (mode === "system") {
       await runGitProcessTree(args, {
@@ -461,12 +468,36 @@ async function runWithLogin(
 
 export class KnowledgeLoginError extends Error {}
 
+async function knowledgeCredentialsMissing(
+  cwd: string,
+  login: KnowledgeLoginRequest
+): Promise<boolean> {
+  const { repoUrl, signal } = login
+  try {
+    await runGitProcessTree(["-C", cwd, "credential", "fill"], {
+      cwd,
+      env: knowledgeGitAuthEnvironment(withoutGitRepositoryOverrides(process.env), "quiet"),
+      input: `url=${new URL(repoUrl).href}\n\n`,
+      // Git writes the secret on stdout. Do not retain or forward it.
+      consume: () => {},
+      signal,
+      trustedGit: true,
+      timeout: HTTPS_REMOTE_CHECK_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+      operation: "检查知识库凭据"
+    })
+    return false
+  } catch (error) {
+    return !signal.aborted && knowledgeAuthIssue(formatKnowledgeSyncError(error)) === "required"
+  }
+}
+
 // Share only fetched commits between existing checkouts. Never copy a user's working tree.
 export async function withKnowledgeLogin<T>(
   login: KnowledgeLoginRequest,
   ref: string,
   sync: (prepare: KnowledgeCheckout) => Promise<T>
-): Promise<T> {
+): Promise<{ result: T; credentialsNotSaved: boolean }> {
   const root = join(getCmbCoworkAgentDataRoot(), "knowledge")
   await mkdir(root, { recursive: true })
   const temporary = await mkdtemp(join(root, ".login-"))
@@ -493,7 +524,7 @@ export async function withKnowledgeLogin<T>(
   // Share the promise, including a cancelled or failed prompt, for the entire login.
   let authenticated: ReturnType<typeof authenticate> | undefined
   try {
-    return await sync(async (checkout, existing = false) => {
+    const result = await sync(async (checkout, existing = false) => {
       const { signal } = login
       signal.throwIfAborted()
       authenticated ??= authenticate(checkout, existing)
@@ -528,6 +559,10 @@ export async function withKnowledgeLogin<T>(
       const actual = await git(["rev-parse", "--verify", "FETCH_HEAD^{commit}"], checkout, signal)
       if (actual !== commit) throw new Error("本次获取未更新目标分支")
     })
+    const completed = await authenticated?.catch(() => undefined)
+    // Ordinary branch checks resolve credentials from the managed knowledge root.
+    const credentialsNotSaved = completed ? await knowledgeCredentialsMissing(root, login) : false
+    return { result, credentialsNotSaved }
   } finally {
     if (loginRepository) {
       await git(["update-ref", "-d", loginRef], loginRepository).catch(() => undefined)

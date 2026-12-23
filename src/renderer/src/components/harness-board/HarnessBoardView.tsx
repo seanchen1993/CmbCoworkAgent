@@ -8973,6 +8973,12 @@ export function HarnessBoardView({
         if (result.status === "cancelled") toast.info(result.message)
         else if (!login && result.workspaces.every((workspace) => workspace.authIssue)) return
         else if (result.status === "failed") toast.error(result.message)
+        else if (result.credentialsNotSaved)
+          toast.warning(
+            result.status === "partial"
+              ? `${result.message}。凭据未保存。`
+              : "本次更新成功，凭据未保存"
+          )
         else if (result.status === "paused" || result.status === "partial")
           toast.warning(result.message)
         else toast.success(result.message)

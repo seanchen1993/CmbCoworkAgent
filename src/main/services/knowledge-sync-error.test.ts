@@ -38,6 +38,7 @@ describe("friendly knowledge synchronization errors", () => {
     ["fatal: Cannot prompt because user interactivity has been disabled.", "未获取到 Git 凭据"],
     ["Logon failed, use ctrl+c to cancel basic credential prompt.", "未获取到 Git 凭据"],
     ["remote: HTTP 403 Forbidden", "当前账号无权访问"],
+    ["remote: Error Code: git023\nfatal: HTTP 403 Forbidden", "仓库认证失败"],
     ["remote: Access deined", "当前账号无权访问"],
     ["git@example.test: Permission denied (publickey).", "仓库认证失败"],
     ["Host key verification failed", "仓库服务器身份校验失败"],

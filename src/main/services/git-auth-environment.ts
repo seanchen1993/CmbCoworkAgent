@@ -30,3 +30,26 @@ export function gitAuthEnvironment(
   if (mode === "terminal-basic") overrides.push(["credential.helper", ""])
   return appendGitConfig(env, overrides)
 }
+
+export function knowledgeGitAuthEnvironment(
+  source: NodeJS.ProcessEnv,
+  mode: GitAuthMode,
+  options: { hwnd?: string; terminalGit?: string } = {}
+): NodeJS.ProcessEnv {
+  const env = gitAuthEnvironment(source, mode, options.hwnd)
+  // Git Credential Manager for Windows 1.x doesn't recognize "0" or GCM_GUI_PROMPT.
+  env.GCM_INTERACTIVE = mode === "quiet" ? "never" : "always"
+  env.GCM_MODAL_PROMPT = mode === "system" ? "true" : "false"
+  if (!options.terminalGit) return env
+
+  // On Linux let Git read fresh input, then delegate only an accepted credential
+  // to the user's configured helpers. Reset these per-command overrides in the delegate.
+  env.CMB_KNOWLEDGE_TERMINAL_GIT = options.terminalGit
+  return appendGitConfig(env, [
+    ["credential.helper", ""],
+    [
+      "credential.helper",
+      '!f() { if [ "$1" = store ]; then GIT_CONFIG_COUNT=0 "$CMB_KNOWLEDGE_TERMINAL_GIT" credential approve; fi; }; f'
+    ]
+  ])
+}

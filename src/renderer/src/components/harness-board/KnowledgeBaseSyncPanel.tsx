@@ -10,7 +10,7 @@ import {
   Trash2
 } from "lucide-react"
 import { toast } from "sonner"
-import { knowledgeLoginUrl } from "../../../../shared/knowledge-base-types"
+import { knowledgeCredentialTarget } from "../../../../shared/knowledge-base-types"
 import type { HarnessKnowledgePreviewResult } from "../../../../shared/harness-board-types"
 import type {
   KnowledgeBaseListItem,
@@ -178,8 +178,7 @@ export function KnowledgeBaseSyncPanel({
             const historical = item.visibility !== "visible"
             const writeWorkspace = item.workspaces.find((workspace) => workspace.role === "write")
             const status = knowledgeStatus(item, syncing)
-            const authIssue = item.workspaces.find((workspace) => workspace.authIssue)?.authIssue
-            const loginUrl = authIssue && !historical ? knowledgeLoginUrl(item.repoUrl) : null
+            const loginUrl = knowledgeCredentialTarget(item)
             const login = (mode?: KnowledgeGitLogin["mode"]): void => {
               if (!mode || operationBusy) return
               void onSync(item.idKey, {
@@ -353,24 +352,39 @@ export function KnowledgeBaseSyncPanel({
                   </div>
                 </div>
                 {loginUrl && (
-                  <GitCredentialDialog
-                    key={item.repoUrl}
-                    operation="update"
-                    disabled={operationBusy}
-                    onClose={login}
-                    trigger={
-                      <Button
-                        variant="link"
-                        size="sm"
-                        className="h-6 px-0"
-                        disabled={operationBusy}
-                      >
-                        配置 Git 凭据
-                      </Button>
-                    }
-                  >
-                    {item.name} · {loginUrl.host}
-                  </GitCredentialDialog>
+                  <div className="flex flex-wrap items-center gap-x-3">
+                    <GitCredentialDialog
+                      key={item.repoUrl}
+                      operation="update"
+                      disabled={operationBusy}
+                      onClose={login}
+                      trigger={
+                        <Button
+                          variant="link"
+                          size="sm"
+                          className="h-6 px-0"
+                          disabled={operationBusy}
+                        >
+                          配置 Git 凭据
+                        </Button>
+                      }
+                    >
+                      {item.name} · {loginUrl.host}
+                    </GitCredentialDialog>
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="sm"
+                      className="h-6 px-0"
+                      onClick={() => {
+                        void window.electron
+                          .openExternal("https://doc.cmbchina.com/f/v?id=_4b5eDZ")
+                          .catch(() => toast.error("无法打开配置指南，请稍后重试"))
+                      }}
+                    >
+                      配置指南
+                    </Button>
+                  </div>
                 )}
                 {expanded && (
                   <KnowledgePreviewPanel

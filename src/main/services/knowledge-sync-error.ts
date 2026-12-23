@@ -14,7 +14,7 @@ const MESSAGES = {
   disk: "本机磁盘空间不足，请释放空间后重试。",
   longPath: "本地文件路径过长，请联系知识库维护人员缩短仓库内的路径。",
   localAccess: "无法读写本地知识库目录，请检查目录权限或文件是否被其他程序占用。",
-  unknown: "知识库更新失败，请稍后重试；持续失败时请联系维护人员。"
+  unknown: "知识库更新失败，请稍后重试。暂时无法确认是否与 Git 凭据有关。"
 }
 
 const ERROR_CODES: Record<string, string> = {
@@ -102,10 +102,6 @@ export function formatKnowledgeSyncError(error: unknown): string {
     return MESSAGES.repository
   }
   if (
-    /\b403\b|forbidden|not allowed to (?:access|download)|权限不足|无权访问/i.test(text)
-  )
-    return MESSAGES.permission
-  if (
     /could not read (?:username|password)|terminal prompts disabled|interactiv(?:ity|e).*disabled|cannot prompt|unable to get password from user|logon failed, use ctrl\+c to cancel basic/i.test(
       text
     )
@@ -118,6 +114,9 @@ export function formatKnowledgeSyncError(error: unknown): string {
     )
   ) {
     return MESSAGES.authentication
+  }
+  if (/\b403\b|forbidden|not allowed to (?:access|download)|权限不足|无权访问/i.test(text)) {
+    return MESSAGES.permission
   }
   if (
     /permission denied\s*\(publickey|no supported authentication methods|no more authentication methods/i.test(

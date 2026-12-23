@@ -12,6 +12,8 @@ import {
   withKnowledgeLogin
 } from "./knowledge-repository"
 import { runPrivateGitTerminal } from "./git-push-terminal"
+import { knowledgeGitAuthEnvironment } from "./git-auth-environment"
+import { resolvePrivateGitExecutable } from "./git-push-executable"
 
 vi.mock("./git-push-terminal", () => ({ runPrivateGitTerminal: vi.fn() }))
 
@@ -55,6 +57,52 @@ describe("knowledge repository synchronization", () => {
     webContentsId: 17,
     signal: new AbortController().signal
   }
+
+  it("uses the requested Windows login surface and asks legacy GCM for fresh credentials", () => {
+    expect(knowledgeGitAuthEnvironment({}, "system")).toMatchObject({
+      GCM_INTERACTIVE: "always",
+      GCM_GUI_PROMPT: "1",
+      GCM_MODAL_PROMPT: "true",
+      GIT_TERMINAL_PROMPT: "0"
+    })
+    expect(knowledgeGitAuthEnvironment({}, "terminal")).toMatchObject({
+      GCM_INTERACTIVE: "always",
+      GCM_GUI_PROMPT: "0",
+      GCM_MODAL_PROMPT: "false",
+      GIT_TERMINAL_PROMPT: "1"
+    })
+  })
+
+  it("keeps fresh Linux terminal input separate from cached credentials and saves accepted input", async () => {
+    const executable = await resolvePrivateGitExecutable(remote)
+    const credentialsFile = join(root, "test-credentials").replaceAll("\\", "/")
+    const globalConfig = join(root, "gitconfig")
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: "1" }
+    execFileSync(
+      executable,
+      ["config", "--global", "credential.helper", `store --file="${credentialsFile}"`],
+      { cwd: remote, env }
+    )
+    const quiet = knowledgeGitAuthEnvironment(env, "quiet")
+    const terminal = knowledgeGitAuthEnvironment(env, "terminal", { terminalGit: executable })
+    const context = `url=${login.repoUrl}\n`
+    const run = (operation: string, input: string, env: NodeJS.ProcessEnv): string =>
+      execFileSync(executable, ["credential", operation], {
+        cwd: remote,
+        env,
+        input: `${input}\n`,
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"]
+      })
+
+    run("approve", `${context}username=demo\npassword=old-test-password\n`, quiet)
+    expect(run("fill", context, quiet)).toContain("password=old-test-password")
+    expect(() => run("fill", context, { ...terminal, GIT_TERMINAL_PROMPT: "0" })).toThrow()
+    run("reject", `${context}username=demo\npassword=wrong-input\n`, terminal)
+    expect(run("fill", context, quiet)).toContain("password=old-test-password")
+    run("approve", `${context}username=demo\npassword=new-test-password\n`, terminal)
+    expect(run("fill", context, quiet)).toContain("password=new-test-password")
+  })
 
   it("uses one interactive clone for two independent workspaces without saving credentials", async () => {
     const source = { idKey: "login", url: login.repoUrl, ref: "main" }

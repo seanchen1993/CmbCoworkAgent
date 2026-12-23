@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import type { KnowledgeWorkspaceRole } from "../../shared/knowledge-base-types"
+import { knowledgeCredentialTarget } from "../../shared/knowledge-base-types"
 
 const mocks = vi.hoisted(() => ({
   getUserInfo: vi.fn(),
@@ -951,12 +952,32 @@ it.each(["user", "user:secret"])("explains unsupported URLs without exposing %s"
   expect(result.workspaces.every((w) => !w.authIssue)).toBe(true)
 })
 
-it("does not offer login for explicit permission failures", async () => {
+it("keeps permission failures distinct from rejected credentials", async () => {
   await seed()
   mocks.syncKnowledgeRepository.mockRejectedValue(new Error("HTTP 403 Forbidden"))
   const result = await syncKnowledgeBase(item.idKey)
   expect(result.message).toContain("无权访问")
   expect(result.workspaces.every((w) => !w.authIssue)).toBe(true)
+})
+
+it("allows an explicit login after a failure whose cause could not be classified", async () => {
+  await seed()
+  const failure = new Error("fatal: unexpected remote response")
+  mocks.syncKnowledgeRepository.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure)
+  const result = await syncKnowledgeBase(item.idKey)
+  expect(result.message).toContain("暂时无法确认是否与 Git 凭据有关")
+  expect(result.workspaces.every((workspace) => !workspace.authIssue)).toBe(true)
+  const [failed] = (await listKnowledgeBases()).knowledgeBases
+  expect(knowledgeCredentialTarget(failed)?.href).toBe(item.repoUrl)
+
+  await expect(
+    syncKnowledgeBase(item.idKey, {
+      mode: "terminal",
+      repoUrl: item.repoUrl,
+      signal: new AbortController().signal,
+      webContentsId: 17
+    })
+  ).resolves.toMatchObject({ status: "downloaded" })
 })
 
 it("stores a single friendly description from the first underlying failure and deduplicates the toast", async () => {
