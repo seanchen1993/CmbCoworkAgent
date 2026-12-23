@@ -1,3 +1,5 @@
+import { Readable } from "node:stream"
+import fs from "node:fs/promises"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -8,6 +10,7 @@ import { ApprovalStore } from "./approval-store"
 import { ToolOrchestrator } from "./tool-orchestrator"
 import { AsyncRWLock } from "./async-lock"
 import * as fileOperations from "./file-operation-lock"
+import { clearOnceStateForSession, runHooks } from "../hooks/runner"
 import { runWorkflowEngine } from "./workflow/engine"
 import { createWorkflowRunStore, generateWorkflowRunId, sha256Hex } from "./workflow/run-store"
 import { validateWorkflowScript } from "./workflow/script"
@@ -38,7 +41,11 @@ async function fixture() {
 }
 function holdEdit(sandbox: LocalSandbox, truncate = false) {
   const target = sandbox as unknown as {
-    writeFileEncoded: (file: string, content: string, encoding: string) => Promise<void>
+    writeFileEncoded: (
+      file: string,
+      content: string,
+      encoding: string
+    ) => Promise<{ evidence?: Promise<void> }>
   }
   const original = target.writeFileEncoded.bind(target)
   const entered = deferred()
@@ -48,17 +55,301 @@ function holdEdit(sandbox: LocalSandbox, truncate = false) {
     if (truncate) await writeFile(args[0], "")
     entered.resolve()
     await release.promise
-    await original(...args)
+    return original(...args)
   })
   return { entered, release }
 }
 afterEach(async () => {
+  vi.useRealTimers()
   releases.splice(0).forEach((release) => release())
   vi.restoreAllMocks()
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
 
+describe("failed file inspection", () => {
+  it("propagates disk errors from the source and closes the handle", async () => {
+    const { first, file } = await fixture()
+    const target = first as unknown as {
+      formatReadRangeFromStream: (...args: unknown[]) => Promise<unknown>
+    }
+    const close = vi.fn()
+    const stream = new Readable({ read() { this.destroy(new Error("EIO")) } })
+    vi.spyOn(fs, "open").mockResolvedValueOnce({
+      createReadStream: () => stream,
+      close
+    } as unknown as Awaited<ReturnType<typeof fs.open>>)
+    await expect(target.formatReadRangeFromStream(file, "utf8", 0, 2, {}, new AbortController().signal))
+      .rejects.toThrow("EIO")
+    expect(close).toHaveBeenCalledOnce()
+    expect(stream.destroyed).toBe(true)
+  })
+
+  it("never starts rg after a delayed stat exhausts the inspection budget", async () => {
+    const { first, file } = await fixture()
+    const entered = deferred()
+    const resume = deferred()
+    const stat = await fs.lstat(file)
+    vi.useFakeTimers()
+    vi.spyOn(fs, "lstat").mockImplementationOnce(async () => {
+      entered.resolve()
+      await resume.promise
+      return stat
+    })
+    const rg = vi.spyOn(first as unknown as { ripgrepSearch: () => Promise<null> }, "ripgrepSearch")
+    const failure = expect(first.grepRaw("zero", file)).rejects.toThrow("two minutes")
+    await entered.promise
+    await vi.advanceTimersByTimeAsync(120_000)
+    await failure
+    resume.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(rg).not.toHaveBeenCalled()
+  })
+
+  it("bounds canonical read validation before opening a file", async () => {
+    const { root, file } = await fixture()
+    const sandbox = new LocalSandbox({ rootDir: root, validateFileRead: () => undefined })
+    const target = sandbox as unknown as { validateCanonicalFileRead: () => Promise<undefined> }
+    const stalled = Promise.withResolvers<undefined>()
+    vi.spyOn(target, "validateCanonicalFileRead").mockReturnValue(stalled.promise)
+    vi.useFakeTimers()
+    const result = sandbox.read(file)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(await result).toContain("two minutes")
+    stalled.resolve(undefined)
+  })
+
+  it("releases a stalled grep without starting a late fallback search", async () => {
+    const { first, file, second } = await fixture()
+    vi.useFakeTimers()
+    const stalled = Promise.withResolvers<null>()
+    const entered = deferred()
+    const target = first as unknown as {
+      ripgrepSearch: () => Promise<null>
+      encodingAwareLiteralSearch: () => Promise<unknown>
+    }
+    vi.spyOn(target, "ripgrepSearch").mockImplementationOnce(() => {
+      entered.resolve()
+      return stalled.promise
+    })
+    const fallback = vi.spyOn(target, "encodingAwareLiteralSearch")
+    const failure = expect(first.grepRaw("zero", file)).rejects.toThrow("two minutes")
+    await entered.promise
+    await vi.advanceTimersByTimeAsync(120000)
+    await failure
+    vi.useRealTimers()
+    await second.edit(file, "zero", "one")
+    stalled.resolve(null)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(fallback).not.toHaveBeenCalled()
+    expect(await readFile(file, "utf8")).toBe("one")
+  })
+})
+
+describe("Windows command admission", () => {
+  // Exercise the platform-independent gate directly, including on non-Windows CI.
+  const gate = LocalSandbox as unknown as {
+    _executionGates: Map<string, unknown>
+    runExecutionWithConcurrency: (
+      key: string,
+      mode: "shared" | "exclusive",
+      task: (budget: fileOperations.WorkspaceAdmission) => Promise<void>,
+      signal?: AbortSignal
+    ) => Promise<void>
+  }
+  const run = gate.runExecutionWithConcurrency
+
+  it.each(["abort", "expiry"])("removes a queued writer on %s and drains readers", async (kind) => {
+    const key = "writer-" + kind
+    const writer = vi.fn(async () => {})
+    const controller = new AbortController()
+    await run(key, "shared", async (budget) => {
+      budget.dispose()
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+      const pending = run(key, "exclusive", writer, controller.signal).catch((e) => e)
+      if (kind === "expiry") await vi.advanceTimersByTimeAsync(60_000)
+      const reader = vi.fn(async () => {})
+      const after = run(key, "shared", reader)
+      expect(reader).not.toHaveBeenCalled()
+      if (kind === "abort") {
+        controller.abort()
+        expect(await pending).toBe(controller.signal.reason)
+      } else {
+        await vi.advanceTimersByTimeAsync(fileOperations.WORKSPACE_ADMISSION_MS - 60_000)
+        expect(await pending).toMatchObject({ stage: "command" })
+      }
+      await after
+      expect(reader).toHaveBeenCalledOnce()
+    })
+    expect(writer).not.toHaveBeenCalled()
+    expect(gate._executionGates.has(key)).toBe(false)
+  })
+
+  it("rechecks cancellation between grant and start", async () => {
+    const controller = new AbortController()
+    const task = vi.fn(async () => {})
+    const pending = run("race", "exclusive", task, controller.signal)
+    controller.abort()
+    await expect(pending).rejects.toBe(controller.signal.reason)
+    expect(task).not.toHaveBeenCalled()
+    expect(gate._executionGates.has("race")).toBe(false)
+  })
+
+  it("does not start after expiry even before the timer callback gets a turn", async () => {
+    const task = vi.fn(async () => {})
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0)
+    const pending = run("late", "exclusive", task)
+    clock.mockReturnValue(fileOperations.WORKSPACE_ADMISSION_MS)
+    await expect(pending).rejects.toMatchObject({ stage: "command" })
+    expect(task).not.toHaveBeenCalled()
+    expect(gate._executionGates.has("late")).toBe(false)
+  })
+
+  it("uses only the remaining command budget at workspace admission", async () => {
+    const { root, secondSignal } = await fixture()
+    const task = vi.fn(async () => {})
+    await fileOperations.withWorkspaceExecution(root, "write", async () => {
+      const queued = vi.spyOn(fileOperations.WorkspaceAdmission.prototype, "enterWorkspace")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+      let pending!: Promise<unknown>
+      await run(root, "exclusive", async (holder) => {
+        holder.dispose()
+        pending = run(
+          root,
+          "shared",
+          (budget) =>
+            fileOperations.withWorkspaceExecution(root, "read", task, secondSignal, budget),
+          secondSignal
+        ).catch((e) => e)
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      await vi.waitFor(() => expect(queued).toHaveBeenCalledOnce())
+      await vi.advanceTimersByTimeAsync(fileOperations.WORKSPACE_ADMISSION_MS - 60_000)
+      expect(await pending).toMatchObject({ stage: "workspace" })
+    })
+    expect(task).not.toHaveBeenCalled()
+    expect(gate._executionGates.has(root)).toBe(false)
+  })
+})
+
 describe("sandbox resource concurrency", () => {
+  it("returns busy for both read_file and grep behind a command and recovers", async () => {
+    const { root, file, second } = await fixture()
+    const target = second as unknown as { ripgrepSearch: () => Promise<null> }
+    const search = vi.spyOn(target, "ripgrepSearch").mockResolvedValue(null)
+    await fileOperations.withWorkspaceExecution(root, "write", async () => {
+      const queued = vi.spyOn(fileOperations.WorkspaceAdmission.prototype, "enterWorkspace")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+      const requests = Promise.allSettled([second.read(file), second.grepRaw("zero", root)])
+      await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(2))
+      await vi.advanceTimersByTimeAsync(fileOperations.WORKSPACE_ADMISSION_MS)
+      for (const result of await requests) {
+        expect(result).toMatchObject({ status: "rejected", reason: { stage: "workspace" } })
+      }
+    })
+    expect(search).not.toHaveBeenCalled()
+    expect(await second.read(file)).toContain("zero")
+    expect(await second.grepRaw("zero", file)).toHaveLength(1)
+  })
+
+  it("stops fallback grep on abort even if a per-file read also failed", async () => {
+    const { root, file } = await fixture()
+    const controller = new AbortController()
+    const sandbox = new LocalSandbox({ rootDir: root, abortSignal: controller.signal })
+    const target = sandbox as unknown as {
+      ripgrepSearch: () => Promise<null>
+      readResolvedFileBuffer: () => Promise<never>
+    }
+    vi.spyOn(target, "ripgrepSearch").mockResolvedValue(null)
+    vi.spyOn(target, "readResolvedFileBuffer").mockImplementation(async () => {
+      controller.abort(new Error("cancel grep"))
+      throw new Error("unreadable")
+    })
+    await expect(sandbox.grepRaw("zero", file)).rejects.toThrow("cancel grep")
+    await fileOperations.withWorkspaceExecution(root, "write", async () => {}, undefined, 0)
+  })
+
+  it("fails closed for pre hooks, keeps post receipts and preserves monitor polling", async () => {
+    const { root } = await fixture()
+    const hook = {
+      id: "check",
+      enabled: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      command: "echo executed"
+    }
+    const sandbox = new LocalSandbox({
+      rootDir: root,
+      hooks: [{ ...hook, event: "PostToolUse" }]
+    })
+    await fileOperations.withWorkspaceExecution(root, "write", async () => {
+      const queued = vi.spyOn(fileOperations.WorkspaceAdmission.prototype, "enterWorkspace")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+      const abortSignal = new AbortController().signal
+      const context = { workspacePath: root, toolName: "read_file", abortSignal }
+      const pre = (["PreToolUse", "PreSkillUse", "UserPromptSubmit"] as const).map((event) =>
+        runHooks([{ ...hook, event }], event, context)
+      )
+      const post = sandbox.applyPostToolUseHookToText("edit_file", {}, "saved", undefined, {
+        abortSignal
+      })
+      const poll = sandbox
+        .applyPostToolUseHookToText("task_output", {}, "done", undefined, { abortSignal })
+        .catch((e) => e)
+      await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(5))
+      await vi.advanceTimersByTimeAsync(fileOperations.WORKSPACE_ADMISSION_MS)
+      for (const result of await Promise.all(pre)) {
+        expect(result).toMatchObject({ blocked: true, stdout: expect.stringContaining("工作区忙") })
+      }
+      expect(await post).toMatch(/saved[\s\S]*勿重复执行/)
+      expect(await poll).toBeInstanceOf(fileOperations.WorkspaceExecutionLockUnavailableError)
+    })
+  })
+
+  it.each(["Stop", "PostSkillUse"] as const)(
+    "preserves %s forced outcomes across busy hooks without consuming once",
+    async (event) => {
+      const { root } = await fixture()
+      const context = { workspacePath: root, sessionId: root, workspaceLockDeadline: 0 }
+      const common = {
+        event,
+        enabled: true,
+        once: true,
+        command: "echo check",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z"
+      }
+      const first = { ...common, id: "first", forcedReason: "must check" }
+      const last = { ...common, id: "last" }
+      const recorded = vi.fn()
+      try {
+        await fileOperations.withWorkspaceExecution(root, "write", async () => {
+          for (const forcedOutcome of ["always-halt", "always-revise"] as const) {
+            const result = await runHooks(
+              [{ ...first, forcedOutcome }, last],
+              event,
+              context,
+              recorded
+            )
+            expect(result).toMatchObject(
+              forcedOutcome === "always-halt"
+                ? { continue: false, stopReason: "must check" }
+                : { decision: "block", reason: "must check" }
+            )
+          }
+          expect(recorded).toHaveBeenCalledTimes(4)
+          for (const [, , result] of recorded.mock.calls) {
+            expect(result).toMatchObject({
+              exitCode: 1,
+              stderr: expect.stringContaining("Workspace busy")
+            })
+          }
+        })
+      } finally {
+        clearOnceStateForSession(root)
+      }
+    }
+  )
+
   it("keeps isolated background process lifetimes out of file admission", async () => {
     const { root, file } = await fixture()
     const sandbox = new LocalSandbox({
@@ -100,7 +391,7 @@ describe("sandbox resource concurrency", () => {
   })
 
   it("excludes another edit throughout a synchronous formatter hook", async () => {
-    const { root, file, second, secondSignal } = await fixture()
+    const { root, file, second } = await fixture()
     const ready = join(root, "ready")
     const gate = join(root, "release")
     const script = join(root, "formatter.cjs")
@@ -138,14 +429,9 @@ main().catch(() => process.exit(1))`
     let secondEdit: ReturnType<LocalSandbox["edit"]> | undefined
     try {
       await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 8_000 })
-      const queued = deferred()
-      const original = secondSignal.addEventListener.bind(secondSignal)
-      vi.spyOn(secondSignal, "addEventListener").mockImplementation((...args) => {
-        original(...args)
-        if (args[0] === "abort") queued.resolve()
-      })
+      const queued = vi.spyOn(fileOperations.WorkspaceAdmission.prototype, "enterWorkspace")
       secondEdit = second.edit(file, "one", "two")
-      await queued.promise
+      await vi.waitFor(() => expect(queued).toHaveBeenCalledOnce())
       expect(await readFile(file, "utf8")).toBe("one")
     } finally {
       await writeFile(gate, "release")
@@ -179,6 +465,69 @@ main().catch(() => process.exit(1))`
     await edit
     expect(await reading).toContain("updated")
   })
+
+  it.each(["write", "edit"] as const)(
+    "rejects %s if a directory is redirected during approval",
+    async (action) => {
+      const { root, first } = await fixture()
+      const target = join(root, "target")
+      const other = join(root, "other")
+      const file = join(target, "draft.txt")
+      await fs.mkdir(target)
+      await fs.mkdir(other)
+      if (action === "edit") {
+        await writeFile(file, "before")
+        await writeFile(join(other, "draft.txt"), "before")
+      }
+      first.setOrchestrator(
+        new ToolOrchestrator(
+          new ApprovalStore(),
+          vi.fn(),
+          async () => {
+            await fs.rename(target, join(root, "original"))
+            await fs.symlink(other, target, process.platform === "win32" ? "junction" : "dir")
+            return { type: "approve", tool_call_id: "redirect" }
+          },
+          () => false
+        )
+      )
+      const result =
+        action === "edit"
+          ? await first.edit(file, "before", "after")
+          : await first.write(file, "after")
+      expect(result.error).toContain("Access denied")
+      if (action === "edit") expect(await readFile(file, "utf8")).toBe("before")
+      else expect(existsSync(file)).toBe(false)
+    }
+  )
+
+  it.each(["write", "edit"] as const)(
+    "rechecks %s policy after approval even for an unchanged destination",
+    async (action) => {
+      const { root, first, file } = await fixture()
+      let blocked = false
+      const policy = first as unknown as { isMemoryStorageWritePath: () => boolean }
+      vi.spyOn(policy, "isMemoryStorageWritePath").mockImplementation(() => blocked)
+      first.setOrchestrator(
+        new ToolOrchestrator(
+          new ApprovalStore(),
+          vi.fn(),
+          async () => {
+            blocked = true
+            return { type: "approve", tool_call_id: "policy" }
+          },
+          () => false
+        )
+      )
+      const result =
+        action === "edit"
+          ? await first.edit(file, "zero", "one")
+          : await first.write(join(root, "new.txt"), "one")
+      expect(result.error).toContain("Access denied")
+      expect(await readFile(file, "utf8")).toBe("zero")
+      expect(existsSync(join(root, "new.txt"))).toBe(false)
+    }
+  )
 
   it("awaits approval before taking file resources and re-reads the approved target", async () => {
     const { file, first, second } = await fixture()
@@ -231,7 +580,7 @@ main().catch(() => process.exit(1))`
     const original = fileOperations.withWorkspaceExecution
     vi.spyOn(fileOperations, "withWorkspaceExecution").mockImplementation(function observe<T>(
       workspace: string,
-      access: "read" | "write",
+      access: "read" | "write" | "search",
       operation: () => Promise<T>,
       signal?: AbortSignal
     ) {
@@ -330,17 +679,12 @@ ${access === "read" ? 'return await readFile("a.txt")' : 'await writeFile("a.txt
   )
 
   it.each(["shell", "grep"] as const)("keeps %s out of a truncated file write", async (kind) => {
-    const { file, first, second, secondSignal } = await fixture()
+    const { file, first, second } = await fixture()
     const hold = holdEdit(first, true)
     const edit = first.edit(file, "zero", "one")
     await hold.entered.promise
     expect(await readFile(file, "utf8")).toBe("")
-    const queued = deferred()
-    const addListener = secondSignal.addEventListener.bind(secondSignal)
-    vi.spyOn(secondSignal, "addEventListener").mockImplementation((...args) => {
-      addListener(...args)
-      if (args[0] === "abort") queued.resolve()
-    })
+    const queued = vi.spyOn(fileOperations.WorkspaceAdmission.prototype, "enterWorkspace")
     const target = second as unknown as {
       executeRawUnserialized: () => Promise<{
         output: string
@@ -358,7 +702,7 @@ ${access === "read" ? 'return await readFile("a.txt")' : 'await writeFile("a.txt
       [file]: [[1, await readFile(file, "utf8")]]
     }))
     const reading = kind === "shell" ? second.execute("cat a.txt") : second.grepRaw("one", file)
-    await queued.promise
+    await vi.waitFor(() => expect(queued).toHaveBeenCalledOnce())
     expect(shellRead).not.toHaveBeenCalled()
     expect(grepRead).not.toHaveBeenCalled()
     hold.release.resolve()

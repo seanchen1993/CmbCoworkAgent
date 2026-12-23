@@ -3276,7 +3276,7 @@ describe("Bot Runtime integration", () => {
         operation: () => Promise<string>
       ) => Promise<string>
       await withUpload(upload)
-      expect(fixture.fileLock).toHaveBeenCalledWith(context.toolConcurrencyQueueId, upload)
+      expect(fixture.fileLock).toHaveBeenCalledWith(context.toolConcurrencyQueueId, upload, expect.any(AbortSignal))
       expect(upload).toHaveBeenCalledTimes(1)
       expect(fixture.update).not.toHaveBeenCalled()
       fixture.thread.mockReturnValue({
@@ -5678,7 +5678,7 @@ describe("Bot Runtime integration", () => {
       operation: typeof upload
     ) => Promise<string>
     expect(await withFileLock(upload)).toBe("attached")
-    expect(fixture.fileLock).toHaveBeenCalledWith('bot-group:["g","a"]', upload)
+    expect(fixture.fileLock).toHaveBeenCalledWith('bot-group:["g","a"]', upload, expect.any(AbortSignal))
     expect(upload).toHaveBeenCalledTimes(1)
     expect(fixture.announce).not.toHaveBeenCalled()
     expect(fixture.summary).not.toHaveBeenCalled()

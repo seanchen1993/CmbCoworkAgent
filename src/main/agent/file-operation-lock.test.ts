@@ -13,7 +13,15 @@ import fsPromises from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { AsyncRWLock } from "./async-lock"
 import {
+  isResumableStreamFailure,
+  isRetryableApiError,
+  isRetryableManagedProviderError
+} from "./failover"
+import {
+  WORKSPACE_ADMISSION_MS,
+  WorkspaceAdmission,
   withFileOperation,
   withWorkspaceExecution,
   withWorkspaceFileWrites,
@@ -34,11 +42,187 @@ function deferred() {
   return { promise, resolve }
 }
 afterEach(async () => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
 
 describe("shared file resources", () => {
+  it("hands off an exclusive command without trapping reads behind a queued writer", async () => {
+    const root = await fixture()
+    const file = join(root, "file")
+    const promotion = new AbortController()
+    const entered = deferred(),
+      finish = deferred()
+    const holder = withWorkspaceExecution(
+      root,
+      "write",
+      async () => {
+        entered.resolve()
+        await finish.promise
+      },
+      undefined,
+      undefined,
+      undefined,
+      promotion.signal
+    )
+    await entered.promise
+    const signal = new AbortController().signal
+    const queued = vi.spyOn(WorkspaceAdmission.prototype, "enterWorkspace")
+    const mutate = vi.fn(async () => {})
+    try {
+      const writer = withFileOperation(root, file, "write", mutate, signal)
+      await vi.waitFor(() => expect(queued).toHaveBeenCalledOnce())
+      const read = withFileOperation(root, file, "read", async () => "live", signal)
+      await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(2))
+      promotion.abort()
+      await expect(writer).rejects.toMatchObject({ stage: "background" })
+      expect(await read).toBe("live")
+      await expect(withWorkspaceFileWrites(root, [file], mutate)).rejects.toMatchObject({
+        stage: "background"
+      })
+      await expect(withWorkspaceExecution(root, "read", mutate)).rejects.toMatchObject({
+        stage: "background"
+      })
+    } finally {
+      finish.resolve()
+      await holder
+    }
+    expect(mutate).not.toHaveBeenCalled()
+    await withWorkspaceExecution(root, "write", mutate, undefined, 0)
+    expect(mutate).toHaveBeenCalledOnce()
+  })
+
+  it("expires an ordinary read and scan together without granting either behind an exclusive command", async () => {
+    const root = await fixture()
+    const acquired = deferred()
+    const release = deferred()
+    const holder = withWorkspaceExecution(root, "write", async () => {
+      acquired.resolve()
+      await release.promise
+    })
+    await acquired.promise
+    const operation = vi.fn(async () => undefined)
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {})
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+    try {
+      const signal = new AbortController().signal
+      const queued = vi.spyOn(WorkspaceAdmission.prototype, "enterWorkspace")
+      const requests = Promise.allSettled([
+        withFileOperation(root, join(root, "file"), "read", operation, signal),
+        withWorkspaceExecution(root, "read", operation, signal)
+      ])
+      await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(2))
+      await vi.advanceTimersByTimeAsync(WORKSPACE_ADMISSION_MS)
+      for (const item of await requests) {
+        expect(item).toMatchObject({ status: "rejected", reason: { stage: "workspace" } })
+        if (item.status !== "rejected") throw new Error("Unexpected admission")
+        expect(isRetryableApiError(item.reason)).toBe(false)
+        expect(isRetryableManagedProviderError(item.reason)).toBe(false)
+        expect(isResumableStreamFailure(item.reason)).toBe(false)
+      }
+      expect(warning).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ active: expect.objectContaining({ exclusive: 1 }) })
+      )
+      expect(JSON.stringify(warning.mock.calls)).not.toContain(root)
+      expect(vi.getTimerCount()).toBe(0)
+      await expect(
+        withWorkspaceExecution(root, "read", operation, undefined, 0)
+      ).rejects.toBeInstanceOf(WorkspaceExecutionLockUnavailableError)
+    } finally {
+      release.resolve()
+      await holder
+    }
+    expect(operation).not.toHaveBeenCalled()
+    await withWorkspaceExecution(root, "write", operation)
+    expect(operation).toHaveBeenCalledOnce()
+  })
+
+  it.each(["path", "inode"])("charges workspace and %s queues to one budget", async (stage) => {
+    const root = await fixture()
+    const file = join(root, "file")
+    const alias = stage === "inode" ? join(root, "alias") : file
+    await writeFile(file, "intact")
+    if (file !== alias) await link(file, alias)
+    const entered = deferred()
+    const release = deferred()
+    // An independently rooted writer holds the same physical file.
+    const writer = withFileOperation(tmpdir(), file, "write", async () => {
+      entered.resolve()
+      await release.promise
+    })
+    await entered.promise
+    const operation = vi.fn(async () => undefined)
+    const acquire = vi.spyOn(AsyncRWLock.prototype, "write")
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+    try {
+      let pending!: Promise<unknown>
+      await withWorkspaceExecution(root, "read", async () => {
+        const signal = new AbortController().signal
+        const queued = vi.spyOn(WorkspaceAdmission.prototype, "enterWorkspace")
+        pending = withFileOperation(root, alias, "write", operation, signal).catch((error) => error)
+        await vi.waitFor(() => expect(queued).toHaveBeenCalledOnce())
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(stage === "inode" ? 2 : 1))
+      await vi.advanceTimersByTimeAsync(WORKSPACE_ADMISSION_MS - 60_000)
+      expect(await pending).toMatchObject({ stage })
+      // The timed-out writer must also give back its workspace slot.
+      await withWorkspaceExecution(root, "read", async () => undefined, undefined, 0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      release.resolve()
+      await writer
+    }
+    expect(operation).not.toHaveBeenCalled()
+    await withFileOperation(root, alias, "write", operation)
+    expect(operation).toHaveBeenCalledOnce()
+  })
+
+  it("never times out or releases a write that has already started", async () => {
+    const root = await fixture()
+    const file = join(root, "file")
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+    await withFileOperation(root, file, "write", async () => {
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(WORKSPACE_ADMISSION_MS * 2)
+      await expect(
+        withWorkspaceExecution(root, "read", async () => {}, undefined, 0)
+      ).rejects.toBeInstanceOf(WorkspaceExecutionLockUnavailableError)
+      await writeFile(file, "committed")
+    })
+    expect(
+      await withWorkspaceExecution(root, "read", () => readFile(file, "utf8"), undefined, 0)
+    ).toBe("committed")
+  })
+
+  it("abandons only the stalled identity lookup and never starts a late write", async () => {
+    const root = await fixture()
+    const file = join(root, "file")
+    await writeFile(file, "intact")
+    const original = fsPromises.realpath
+    const stalled = deferred()
+    const operation = vi.fn(async () => undefined)
+    let lookups = 0
+    vi.spyOn(fsPromises, "realpath").mockImplementation(async (target) => {
+      if (target === file && ++lookups === 2) await stalled.promise
+      return original(target)
+    })
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+    try {
+      const pending = withFileOperation(root, file, "write", operation).catch((error) => error)
+      await vi.waitFor(() => expect(lookups).toBe(2))
+      await vi.advanceTimersByTimeAsync(WORKSPACE_ADMISSION_MS)
+      expect(await pending).toMatchObject({ stage: "identity" })
+      await withFileOperation(root, file, "write", async () => undefined)
+    } finally {
+      stalled.resolve()
+    }
+    await readFile(file)
+    expect(operation).not.toHaveBeenCalled()
+  })
+
   it("coordinates new files reached through a dangling directory link", async () => {
     const root = await fixture()
     const target = join(root, "missing")
@@ -46,13 +230,7 @@ describe("shared file resources", () => {
     await symlink(target, alias, process.platform === "win32" ? "junction" : "dir")
     const entered = deferred()
     const release = deferred()
-    const queued = deferred()
     const controller = new AbortController()
-    const original = controller.signal.addEventListener.bind(controller.signal)
-    vi.spyOn(controller.signal, "addEventListener").mockImplementation((...args) => {
-      original(...args)
-      if (args[0] === "abort") queued.resolve()
-    })
     const holder = withFileOperation(root, join(target, "new"), "write", async () => {
       entered.resolve()
       await release.promise
@@ -60,10 +238,12 @@ describe("shared file resources", () => {
       await writeFile(join(target, "new"), "created")
     })
     await entered.promise
+    const acquire = vi.spyOn(AsyncRWLock.prototype, "write")
     const handler = vi.fn(async () => undefined)
     const pending = withFileOperation(root, join(alias, "new"), "write", handler, controller.signal)
     try {
-      await queued.promise
+      await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce())
+      expect(acquire.mock.instances[0]).toMatchObject({ writerQueue: [expect.anything()] })
       expect(handler).not.toHaveBeenCalled()
     } finally {
       release.resolve()
@@ -80,22 +260,19 @@ describe("shared file resources", () => {
     await link(file, alias)
     const entered = deferred()
     const release = deferred()
-    const queued = deferred()
     const controller = new AbortController()
-    const original = controller.signal.addEventListener.bind(controller.signal)
-    vi.spyOn(controller.signal, "addEventListener").mockImplementation((...args) => {
-      original(...args)
-      if (args[0] === "abort") queued.resolve()
-    })
     const holder = withFileOperation(root, file, "write", async () => {
       entered.resolve()
       await release.promise
     })
     await entered.promise
+    const acquire = vi.spyOn(AsyncRWLock.prototype, access)
     const handler = vi.fn(async () => undefined)
     const pending = withFileOperation(root, alias, access, handler, controller.signal)
     try {
-      await queued.promise
+      await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(2))
+      const queue = access === "read" ? "readerQueue" : "writerQueue"
+      expect(acquire.mock.instances[1]).toMatchObject({ [queue]: [expect.anything()] })
       expect(handler).not.toHaveBeenCalled()
     } finally {
       release.resolve()
@@ -115,13 +292,7 @@ describe("shared file resources", () => {
     await writeFile(staged, "before the first turn")
     const published = deferred()
     const release = deferred()
-    const queued = deferred()
     const controller = new AbortController()
-    const addListener = controller.signal.addEventListener.bind(controller.signal)
-    vi.spyOn(controller.signal, "addEventListener").mockImplementation((...args) => {
-      addListener(...args)
-      if (args[0] === "abort") queued.resolve()
-    })
     const rewind = withWorkspaceFileWrites(root, [target], async () => {
       await rename(target, backup)
       await link(staged, target)
@@ -130,6 +301,7 @@ describe("shared file resources", () => {
       await unlink(staged)
     })
     await published.promise
+    const acquire = vi.spyOn(AsyncRWLock.prototype, "write")
     const writer = withFileOperation(
       workspace,
       target,
@@ -141,9 +313,8 @@ describe("shared file resources", () => {
       controller.signal
     )
     try {
-      expect(
-        await Promise.race([queued.promise.then(() => "queued"), writer.then(() => "entered")])
-      ).toBe("queued")
+      await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce())
+      expect(acquire.mock.instances[0]).toMatchObject({ writerQueue: [expect.anything()] })
     } finally {
       release.resolve()
       await Promise.all([rewind, writer])
@@ -359,15 +530,18 @@ describe("shared file resources", () => {
       })
       await started.promise
       const handler = vi.fn(async () => undefined)
-      const enqueued = deferred()
-      const addListener = controller.signal.addEventListener.bind(controller.signal)
-      vi.spyOn(controller.signal, "addEventListener").mockImplementation((...args) => {
-        addListener(...args)
-        if (args[0] === "abort") enqueued.resolve()
-      })
+      const enqueued = kind === "bounded workspace"
+        ? vi.spyOn(controller.signal, "addEventListener")
+        : vi.spyOn(WorkspaceAdmission.prototype, "enterWorkspace")
+      const acquire = vi.spyOn(AsyncRWLock.prototype, "write")
       const pending = run(handler, controller.signal)
       const canceled = expect(pending).rejects.toMatchObject({ name: "AbortError" })
-      await enqueued.promise
+      if (kind === "file") {
+        await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce())
+        expect(acquire.mock.instances[0]).toMatchObject({ writerQueue: [expect.anything()] })
+      } else {
+        await vi.waitFor(() => expect(enqueued).toHaveBeenCalledOnce())
+      }
       controller.abort()
       await canceled
       expect(handler).not.toHaveBeenCalled()
@@ -414,17 +588,11 @@ describe("shared file resources", () => {
       const root = await fixture()
       const entered = deferred()
       const release = deferred()
-      const observed = deferred()
       const controller = new AbortController()
       const compatible =
         first !== "exclusive" &&
         second !== "exclusive" &&
         !([first, second].includes("scan") && [first, second].includes("file-write"))
-      const addListener = controller.signal.addEventListener.bind(controller.signal)
-      vi.spyOn(controller.signal, "addEventListener").mockImplementation((...args) => {
-        addListener(...args)
-        if (args[0] === "abort") observed.resolve()
-      })
       let holding = true
       const holder = runMode(root, first, "a", async () => {
         entered.resolve()
@@ -432,13 +600,13 @@ describe("shared file resources", () => {
         holding = false
       })
       await entered.promise
+      const queued = vi.spyOn(WorkspaceAdmission.prototype, "enterWorkspace")
       const handler = vi.fn(async () => {
         expect(holding).toBe(compatible)
-        observed.resolve()
       })
       const pending = runMode(root, second, "b", handler, controller.signal)
       try {
-        await observed.promise
+        await vi.waitFor(() => expect(compatible ? handler : queued).toHaveBeenCalledOnce())
         expect(handler).toHaveBeenCalledTimes(compatible ? 1 : 0)
       } finally {
         release.resolve()
@@ -451,31 +619,20 @@ describe("shared file resources", () => {
     const root = await fixture()
     const entered = deferred()
     const release = deferred()
-    const scanQueued = deferred()
-    const writerQueued = deferred()
     const scanController = new AbortController()
     const writerController = new AbortController()
-    for (const [signal, queued] of [
-      [scanController.signal, scanQueued],
-      [writerController.signal, writerQueued]
-    ] as const) {
-      const original = signal.addEventListener.bind(signal)
-      vi.spyOn(signal, "addEventListener").mockImplementation((...args) => {
-        original(...args)
-        if (args[0] === "abort") queued.resolve()
-      })
-    }
     const holder = runMode(root, "file-write", "a", async () => {
       entered.resolve()
       await release.promise
     })
     await entered.promise
+    const queued = vi.spyOn(WorkspaceAdmission.prototype, "enterWorkspace")
     const scan = runMode(root, "scan", "a", async () => undefined, scanController.signal)
     const canceled = expect(scan).rejects.toMatchObject({ name: "AbortError" })
-    await scanQueued.promise
+    await vi.waitFor(() => expect(queued).toHaveBeenCalledOnce())
     const handler = vi.fn(async () => undefined)
     const writer = runMode(root, "file-write", "b", handler, writerController.signal)
-    await writerQueued.promise
+    await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(2))
     expect(handler).not.toHaveBeenCalled()
     scanController.abort()
     await canceled

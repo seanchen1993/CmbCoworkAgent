@@ -9,6 +9,7 @@ import {
 } from "../../services/stable-file-handle"
 import { runWorkflowScriptInSandbox } from "./sandbox"
 import { withFileOperation } from "../file-operation-lock"
+import { AsyncSemaphore } from "../async-lock"
 import { validateWorkflowScript, MAX_WORKFLOW_SCRIPT_BYTES } from "./script"
 import { sha256Hex, type WorkflowRunStore } from "./run-store"
 import { resolveExistingWorkspacePath, resolveWorkspaceWritePath } from "./paths"
@@ -107,7 +108,7 @@ export interface WorkflowEngineResult {
 }
 
 interface SharedRuntime {
-  limiter: <T>(fn: () => Promise<T>) => Promise<T>
+  limiter: <T>(fn: () => Promise<T>, signal: AbortSignal) => Promise<T>
   pendingAgentRuns: Set<Promise<unknown>>
   /** Total agent() invocations including failed/parked ones (drain/loop backstop). */
   invocations: number
@@ -131,12 +132,9 @@ interface SharedRuntime {
 // multiple concurrent workflow runs cannot sum past the cap and overwhelm a
 // rate-limited backend. A per-run maxConcurrency only NARROWS a run's own limiter;
 // it can never raise this global ceiling. Lazy-init so the env knob is read once.
-let globalConcurrencyLimiter: ReturnType<typeof createLimiter> | null = null
-function getGlobalConcurrencyLimiter(): ReturnType<typeof createLimiter> {
-  if (!globalConcurrencyLimiter) {
-    globalConcurrencyLimiter = createLimiter(getWorkflowMaxConcurrency())
-  }
-  return globalConcurrencyLimiter
+let globalConcurrencyLimiter: AsyncSemaphore | undefined
+function getGlobalConcurrencyLimiter(): AsyncSemaphore {
+  return globalConcurrencyLimiter ??= new AsyncSemaphore(getWorkflowMaxConcurrency())
 }
 
 export async function runWorkflowEngine(
@@ -150,10 +148,10 @@ export async function runWorkflowEngine(
   // concurrent runs can't collectively exceed the global cap. Order matters —
   // take the per-run slot FIRST, then the global slot, so a per-run-saturated run
   // doesn't hold a global slot while it queues.
-  const perRunLimiter = createLimiter(options.maxConcurrency ?? getWorkflowMaxConcurrency())
+  const perRunLimiter = new AsyncSemaphore(options.maxConcurrency ?? getWorkflowMaxConcurrency())
   const shared: SharedRuntime = {
-    limiter: <T>(fn: () => Promise<T>): Promise<T> =>
-      perRunLimiter(() => getGlobalConcurrencyLimiter()(fn)),
+    limiter: <T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> =>
+      perRunLimiter.run(() => getGlobalConcurrencyLimiter().run(fn, signal), signal),
     pendingAgentRuns: new Set(),
     invocations: 0,
     invocationCapHit: false,
@@ -985,7 +983,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
         // resolves to null and the script decides how to proceed.
         return null
       }
-    })
+    }, signal)
     return execution
   }
 
@@ -1500,41 +1498,6 @@ async function readBoundedChildWorkflowScript(
 
 function defaultAgentLabel(phase: string | null, index: number): string {
   return phase ? `${phase} · agent ${index}` : `agent ${index}`
-}
-
-function createLimiter(limit: number): <T>(fn: () => Promise<T>) => Promise<T> {
-  let active = 0
-  const queue: Array<() => void> = []
-  // Direct slot hand-off: on release, transfer the slot to the next waiter
-  // WITHOUT dropping `active` to limit-1 first. The naive "active--; wake next"
-  // briefly exposes a free slot that a synchronously-arriving call can grab
-  // while the woken waiter also takes it — overshooting the cap. Handing off
-  // keeps `active` pinned at the limit through the transfer, so concurrency
-  // never exceeds `limit`.
-  const acquire = async (): Promise<void> => {
-    if (active < limit) {
-      active += 1
-      return
-    }
-    await new Promise<void>((resolveSlot) => queue.push(resolveSlot))
-    // Woken by release(), which kept our slot reserved — do not re-increment.
-  }
-  const release = (): void => {
-    const next = queue.shift()
-    if (next) {
-      next()
-    } else {
-      active -= 1
-    }
-  }
-  return async <T>(fn: () => Promise<T>): Promise<T> => {
-    await acquire()
-    try {
-      return await fn()
-    } finally {
-      release()
-    }
-  }
 }
 
 /** Converts vm-realm values into plain JSON-safe host values (drops functions/cycles). */

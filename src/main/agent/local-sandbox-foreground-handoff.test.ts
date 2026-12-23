@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from "no
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { LocalSandbox, readOnlyShellExecutionContext } from "./local-sandbox"
+import { withWorkspaceExecution } from "./file-operation-lock"
 import { ApprovalStore } from "./approval-store"
 import { ToolOrchestrator } from "./tool-orchestrator"
 import type { ExecuteResponse } from "deepagents"
@@ -221,13 +222,22 @@ describe("Bot foreground command handoff", () => {
     f.controller.abort() // the completed model turn no longer owns the transferred process
     expect(f.signal().aborted).toBe(false)
     f.raw.resolve(result)
+    const write = vi.fn(async () => {})
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      await expect(withWorkspaceExecution(tmpdir(), "write", write)).rejects.toMatchObject({
+        stage: "background"
+      })
+      expect(write).not.toHaveBeenCalled()
+      expect(f.post).not.toHaveBeenCalled()
+      expect(f.release).not.toHaveBeenCalled()
+    } finally {
+      termination.resolve()
+      hook.resolve(null)
+    }
     await vi.waitFor(() => expect(f.post).toHaveBeenCalledOnce())
-    expect(f.settled).not.toHaveBeenCalled()
-    expect(f.release).not.toHaveBeenCalled()
-    hook.resolve(null)
-    await Promise.resolve()
-    expect(f.settled).not.toHaveBeenCalled()
-    termination.resolve()
+    await withWorkspaceExecution(tmpdir(), "write", write)
+    expect(write).toHaveBeenCalledOnce()
     await vi.waitFor(() => expect(f.settled).toHaveBeenCalledOnce())
     expect(f.execute).toHaveBeenCalledOnce()
     expect(f.release).toHaveBeenCalledOnce()
@@ -367,8 +377,9 @@ describe("Bot foreground command handoff", () => {
       )
       threads.push(id)
       try {
-        const running = sandbox.execute(`"${process.execPath}" "${script}"`)
-        await vi.waitFor(() => expect(existsSync(starts)).toBe(true))
+        // A quoted executable alone is a string expression in Windows PowerShell.
+        const running = sandbox.execute("node job.cjs")
+        await vi.waitFor(() => expect(existsSync(starts)).toBe(true), { timeout: 5000 })
         const pid = Number(readFileSync(starts, "utf8").trim())
         expect(() => process.kill(pid, 0)).not.toThrow()
         expect(LocalSandbox.yieldForegroundCommands(controller.signal)).toBe(1)
@@ -392,7 +403,7 @@ describe("Bot foreground command handoff", () => {
       } finally {
         controller.abort()
         await LocalSandbox.cancelBackgroundTasksAndWait(id)
-        rmSync(root, { recursive: true, force: true })
+        rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
       }
     },
     15_000

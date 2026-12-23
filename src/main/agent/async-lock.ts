@@ -38,6 +38,23 @@ export class AsyncRWLock {
   private writerQueue: Waiter[] = []
   private readerQueue: Waiter[] = []
 
+  /** An explicit permit for a tool which can pause at a human decision boundary. */
+  async take(mode: "read" | "write", signal?: AbortSignal): Promise<() => void> {
+    await (mode === "read" ? this.acquireRead(signal) : this.acquireWrite(signal))
+    let held = true
+    return () => {
+      if (!held) return
+      held = false
+      this.release(mode)
+    }
+  }
+
+  private release(mode: "read" | "write"): void {
+    if (mode === "read") this.readers--
+    else this.writerHeld = false
+    this.drain()
+  }
+
   async read<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     await this.acquireRead(signal)
     try {
@@ -46,8 +63,7 @@ export class AsyncRWLock {
       signal?.throwIfAborted()
       return await task()
     } finally {
-      this.readers--
-      this.drain()
+      this.release("read")
     }
   }
 
@@ -57,8 +73,7 @@ export class AsyncRWLock {
       signal?.throwIfAborted()
       return await task()
     } finally {
-      this.writerHeld = false
-      this.drain()
+      this.release("write")
     }
   }
 

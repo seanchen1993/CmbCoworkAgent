@@ -1,4 +1,5 @@
 import { tool } from "langchain"
+import { userInputTools } from "../tool-admission"
 import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { requestUserInput, UserInputRequestRejectedError } from "../../services/user-input"
@@ -124,7 +125,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
     allowAutoResolution ? baseSchema.extend(autoResolutionSchema) : baseSchema
   ).superRefine(validateQuestionIds)
 
-  return tool(
+  const question = tool(
     async (input) => {
       const waitId = randomUUID()
       let waitStarted = false
@@ -247,4 +248,6 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
       schema
     }
   )
+  userInputTools.add(question)
+  return question
 }

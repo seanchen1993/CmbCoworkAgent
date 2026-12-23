@@ -51,6 +51,13 @@ import { randomUUID } from "crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { TurnTraceRecorder } from "./trace/turn-trace-recorder"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
+import {
+  runAdmittedTool,
+  waitForToolApproval,
+  ToolQueueBusy,
+  userInputTools,
+  retainToolPermitForHumanGate
+} from "./tool-admission"
 import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import { filterTaskSubagentTools } from "./runtime-tool-catalog"
 /* eslint-disable @typescript-eslint/no-unused-vars */
@@ -560,7 +567,11 @@ import {
 } from "./failover"
 import { resolveModel } from "../routing"
 import { patchRuntimeReadFileTool, resolveReadFileTraceContext } from "./read-file-tool"
-import { createWorkflowTool, formatActiveWorkflowError } from "./workflow/tool"
+import {
+  createWorkflowTool,
+  formatActiveWorkflowError,
+  pendingWorkflowLaunchError
+} from "./workflow/tool"
 import { workflowRunManager } from "./workflow/run-manager"
 import { WORKFLOW_MODE_SYSTEM_PROMPT, AUTOMATIC_WORKFLOW_SYSTEM_PROMPT } from "./workflow/prompts"
 import {
@@ -727,8 +738,8 @@ coordinatorWorkerManager.setWorkerApprovalProbe(hasPendingApprovalForRuntimeThre
 //   - exclusive (write lock): side-effecting tools that must run alone
 //   - bypass: task orchestration, bounded separately from resource access
 //
-// This gate covers the handler, including its hooks/approvals. File tools share
-// it and acquire their per-file resource lock only AFTER approval in the backend.
+// Pause only at trusted human decision points. File tools take their resource
+// locks after approval, once they have regained admission.
 
 type ToolConcurrencyTier = "exclusive" | "shared" | "bypass"
 
@@ -782,6 +793,7 @@ const BOT_BROWSER_ACTIONS = new Set([
   "upload",
   "dialog",
   "request_help",
+  "read_wps_document",
   "hover",
   "drag",
   "select",
@@ -865,15 +877,10 @@ function classifyToolConcurrency(
   return "exclusive"
 }
 
-function shouldFastRejectActiveWorkflow(
-  threadId: string,
-  toolCall: { name?: string; args?: unknown } | undefined
-): boolean {
-  // A second workflow launch while one is already active should fail fast with the
-  // workflow tool's own active-run error. If we wait for the exclusive tool lock
-  // first, a long-running workflow subagent command can delay that user-facing
-  // rejection until the command finishes.
-  return toolCall?.name === "workflow" && workflowRunManager.isActive(threadId)
+function duplicateWorkflowError(threadId: string): string | undefined {
+  return workflowRunManager.isActive(threadId)
+    ? formatActiveWorkflowError(workflowRunManager.activeRunId(threadId))
+    : pendingWorkflowLaunchError(threadId)
 }
 
 const toolConcurrencyLocks = new Map<string, AsyncRWLock>()
@@ -899,8 +906,12 @@ function getToolConcurrencyLock(queueId: string): AsyncRWLock {
 }
 
 /** Reuse the same workspace mutex when a trusted tool locks only its file-I/O phase. */
-export function withToolFileWriteLock<T>(queueId: string, operation: () => Promise<T>): Promise<T> {
-  return getToolConcurrencyLock(queueId).write(operation)
+export function withToolFileWriteLock<T>(
+  queueId: string,
+  operation: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  return runAdmittedTool(getToolConcurrencyLock(queueId), "write", operation, signal)
 }
 
 /**
@@ -952,27 +963,32 @@ function createGradedToolConcurrencyMiddleware(
       const toolCall = request.toolCall as
         | { id?: string; name?: string; args?: unknown }
         | undefined
-      if (toolCall?.id && shouldFastRejectActiveWorkflow(workflowThreadId, toolCall)) {
-        request.runtime?.signal?.throwIfAborted()
-        // Reject before hooks: calling the inner handler without the lock
-        // lets their side effects run before the workflow tool's duplicate guard.
+      // A workflow may start or yield for approval while this call is queued.
+      // Reject both before waiting and before invoking any downstream hooks.
+      const duplicate = () => {
+        if (!toolCall?.id || toolCall.name !== "workflow") return
+        const error = duplicateWorkflowError(workflowThreadId)
+        if (!error) return
         return new ToolMessage({
-          content: `Tool execution failed: ${formatActiveWorkflowError(workflowRunManager.activeRunId(workflowThreadId))}\nPlease adjust your approach and try again if appropriate.`,
+          content: `Tool execution failed: ${error}\nPlease adjust your approach and try again if appropriate.`,
           tool_call_id: toolCall.id,
           name: toolCall.name,
           status: "error"
         })
       }
+      const rejected = duplicate()
+      if (rejected) return rejected
       if (
-        (request.tool && shellMonitors?.has(request.tool)) ||
+        (request.tool && (shellMonitors?.has(request.tool) || userInputTools.has(request.tool))) ||
         (userInputWithoutToolLock &&
           (toolCall?.name === "bot_send_message" ||
             (toolCall?.name !== undefined && BOT_WORK_COORDINATION_TOOLS.has(toolCall.name)) ||
             toolCall?.name === "request_user_input" ||
-            toolCall?.name === "bot_request_browser_help" ||
             (toolCall?.name === "bot_browser" &&
               isRecord(toolCall.args) &&
               toolCall.args.action === "request_help"))) ||
+        ((userInputWithoutToolLock || botBrowserToolsOwnFileLock) &&
+          toolCall?.name === "bot_request_browser_help") ||
         (botBrowserToolsOwnFileLock &&
           toolCall?.name === "bot_browser" &&
           isRecord(toolCall.args) &&
@@ -982,35 +998,30 @@ function createGradedToolConcurrencyMiddleware(
         return handler(request)
       }
       const tier = classifyToolConcurrency(toolCall)
-      if (tier === "bypass") {
-        // A task waits for its entire child run. Holding a resource lock here
-        // would block parent tools and deadlock children sharing this queue.
-        return taskLimiter.run(async () => handler(request), signal)
-      }
-      const label = `${toolCall?.name ?? "unknown"}:${toolCall?.id ?? "no-id"}`
-      const waitStart = Date.now()
-      if (tier === "shared") {
-        const runSharedTool = () =>
-          lock.read(async () => {
-            // Cancellation may happen while queued. Do not invoke an already
-            // cancelled tool wrapper: it may never settle and retain this lock.
-            request.runtime?.signal?.throwIfAborted()
-            const waited = Date.now() - waitStart
-            if (waited > 50)
-              console.log(`[Runtime] shared-lock acquired ${label} after ${waited}ms`)
-            signal?.throwIfAborted()
-            return handler(request)
-          }, signal)
-
-        return runSharedTool()
-      }
-      return lock.write(async () => {
-        request.runtime?.signal?.throwIfAborted()
-        const waited = Date.now() - waitStart
-        if (waited > 50) console.log(`[Runtime] exclusive-lock acquired ${label} after ${waited}ms`)
+      // A task can legitimately wait for long-running children. Only cancellation ends its wait.
+      if (tier === "bypass") return taskLimiter.run(async () => handler(request), signal)
+      try {
+        const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec"].includes(
+          toolCall?.name ?? ""
+        )
+        return await runAdmittedTool(
+          lock,
+          tier === "shared" ? "read" : "write",
+          async () => duplicate() ?? handler(request),
+          signal,
+          interactive
+        )
+      } catch (error) {
         signal?.throwIfAborted()
-        return handler(request)
-      }, signal)
+        // This gate is outside toolErrorMiddleware. Return a receipt for this call only.
+        if (!(error instanceof ToolQueueBusy) || !toolCall?.id) throw error
+        return new ToolMessage({
+          content: error.message,
+          tool_call_id: toolCall.id,
+          name: toolCall.name,
+          status: "error"
+        })
+      }
     }
   })
 }
@@ -3301,7 +3312,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId: threadId }
   )
   const subagentToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
-    toolConcurrencyQueueId, shellMonitors, { workflowThreadId: threadId }
+    toolConcurrencyQueueId,
+    shellMonitors,
+    { botBrowserToolsOwnFileLock, workflowThreadId: threadId }
   )
 
   const childTodos = todoListMiddleware()
@@ -6059,7 +6072,10 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     hookScope,
     onHookResult,
     onFailureFuseNotice,
-    requestHumanGate,
+    requestHumanGate: (input) => {
+      retainToolPermitForHumanGate()
+      return requestHumanGate(input)
+    },
     humanGateThreadId: approvalThreadId,
     hookTurnId,
     pluginOutputDir,
@@ -6144,6 +6160,13 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   const requestApproval = async (
     req: ApprovalRequest,
     signal = options.abortSignal
+  ): Promise<ApprovalDecision> => {
+    return waitForToolApproval(req, () => awaitApproval(req, signal))
+  }
+
+  const awaitApproval = async (
+    req: ApprovalRequest,
+    signal?: AbortSignal
   ): Promise<ApprovalDecision> => {
     // IPC fires immediately; the renderer owns the queue (pendingApprovals[]).
     // Multiple concurrent tool calls each register their own resolver here —
@@ -6236,6 +6259,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         runtimeThreadId: threadId,
         resolve: (decision) => pendingApprovals.get(req.id)?.resolve(decision)
       })
+      if (settled) return
       signal?.addEventListener("abort", onAbort, { once: true })
       if (signal?.aborted) {
         onAbort()
@@ -6286,8 +6310,13 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         notificationContext,
         onHookResult
       ).catch((e) => console.warn("[Hooks] Notification hook error:", e))
+      // IM and reloaded renderers can resolve pending approvals without a live window.
       for (const win of BrowserWindow.getAllWindows()) {
-        win.webContents.send(`approval:request:${approvalThreadId}`, req)
+        try {
+          win.webContents.send(`approval:request:${approvalThreadId}`, req)
+        } catch {
+          console.warn("[Orchestrator] Approval renderer unavailable")
+        }
       }
     })
     if (!options.abortSignal?.aborted) {
@@ -6767,7 +6796,7 @@ The workspace root is: ${fileRoot}`
         // Share admission with file tools; the engine and backend acquire the
         // same per-file lock. Unknown tools/shell still exclude both paths.
         runExclusiveFileWrite: <T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> =>
-          getToolConcurrencyLock(options.toolConcurrencyQueueId ?? threadId).read(fn, signal),
+          runAdmittedTool(getToolConcurrencyLock(options.toolConcurrencyQueueId ?? threadId), "read", fn, signal),
         agentProfiles: workflowAgentProfiles,
         subagentDeps: {
           traceContext,

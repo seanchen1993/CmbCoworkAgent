@@ -1,0 +1,126 @@
+import { afterEach, describe, expect, it, vi } from "vitest"
+import type { ApprovalRequest } from "../types"
+import { AsyncRWLock } from "./async-lock"
+import {
+  runAdmittedTool,
+  TOOL_QUEUE_WAIT_MS,
+  retainToolPermitForHumanGate,
+  waitForToolApproval
+} from "./tool-admission"
+import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+describe("tool admission lifecycle", () => {
+  const approval: ApprovalRequest = {
+    id: "shell",
+    operation: "execute",
+    tool_call: { id: "call", name: "execute", args: {} },
+    cwd: process.cwd(),
+    safety_level: "needs_approval",
+    allowed_decisions: ["approve", "reject"],
+    allowed_approval_types: ["approve", "reject"]
+  }
+
+  it("keeps the Feature gate exclusive through a second shell approval", async () => {
+    vi.useFakeTimers()
+    const lock = new AsyncRWLock()
+    const gate = Promise.withResolvers<void>()
+    const shell = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    const waiting = Promise.withResolvers<void>()
+    const first = runAdmittedTool(lock, "write", async () => {
+      retainToolPermitForHumanGate()
+      entered.resolve()
+      await gate.promise
+      await waitForToolApproval(approval, () => {
+        waiting.resolve()
+        return shell.promise
+      })
+    }, undefined, true)
+
+    await entered.promise
+    const conflict = vi.fn(async () => {})
+    const canceled = new AbortController()
+    const queued = runAdmittedTool(lock, "write", conflict, canceled.signal)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(conflict).not.toHaveBeenCalled()
+    canceled.abort()
+    await expect(queued).rejects.toBe(canceled.signal.reason)
+    gate.resolve()
+    await waiting.promise
+    const expired = expect(runAdmittedTool(lock, "write", conflict))
+      .rejects.toMatchObject({ stage: "tool" })
+    await vi.advanceTimersByTimeAsync(TOOL_QUEUE_WAIT_MS)
+    await expired
+    shell.resolve()
+    await first
+    await lock.write(async () => {})
+    expect(conflict).not.toHaveBeenCalled()
+  })
+
+  it("never mutates after resuming an approved call times out", async () => {
+    vi.useFakeTimers()
+    const lock = new AsyncRWLock()
+    const entered = Promise.withResolvers<void>()
+    const answer = Promise.withResolvers<string>()
+    const mutate = vi.fn()
+    const run = runAdmittedTool(
+      lock,
+      "write",
+      async () => {
+        await waitForToolApproval(approval, () => {
+          entered.resolve()
+          return answer.promise
+        })
+        mutate()
+      },
+      undefined,
+      true
+    )
+    await entered.promise
+    const release = await lock.take("write")
+    await vi.advanceTimersByTimeAsync(7 * 3600_000)
+    answer.resolve("approved")
+    const failure = expect(run).rejects.toMatchObject({ stage: "resume" })
+    await vi.advanceTimersByTimeAsync(TOOL_QUEUE_WAIT_MS)
+    await failure
+    release()
+    await lock.write(async () => {})
+    expect(mutate).not.toHaveBeenCalled()
+  })
+
+  it("cancels immediately after grant without leaking a writer or running the handler", async () => {
+    const lock = new AsyncRWLock()
+    const controller = new AbortController()
+    const handler = vi.fn()
+    const run = runAdmittedTool(lock, "write", handler, controller.signal)
+    controller.abort()
+    await expect(run).rejects.toBe(controller.signal.reason)
+    await lock.read(async () => {})
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it("removes a cancelled keyed waiter without letting a follower pass the holder", async () => {
+    const lock = new AsyncKeyedLock({ maxWaitersTotal: 1 })
+    const hold = Promise.withResolvers<void>()
+    const first = lock.withKey("key", () => hold.promise)
+    const controller = new AbortController()
+    const skip = vi.fn()
+    const queued = lock.withKey("key", skip, controller.signal)
+    controller.abort()
+    await expect(queued).rejects.toBe(controller.signal.reason)
+    expect(lock.waitingCount).toBe(0)
+    const next = vi.fn()
+    const last = lock.withKey("key", next)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(next).not.toHaveBeenCalled()
+    hold.resolve()
+    await Promise.all([first, last])
+    expect(next).toHaveBeenCalledOnce()
+    expect(skip).not.toHaveBeenCalled()
+    expect(lock.has("key")).toBe(false)
+  })
+})
