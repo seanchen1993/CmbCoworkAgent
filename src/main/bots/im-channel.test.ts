@@ -1,3 +1,4 @@
+import { createBotGroupMessageTool, createGroupMemberSearchTool } from "./group-delivery"
 import { ImDeliveryOrder, nextImDeliveryOrder } from "../services/im/delivery-order"
 import { ImEventStore } from "../services/im/event-store"
 import { ensureImServiceSchema } from "../services/im/schema"
@@ -5466,6 +5467,114 @@ it("cancels unsent browser notices on return and blocks revoked audiences", asyn
   const source = task.mockSource!
   f.host.revokeImBinding(task.botId, source.bindingId, source.grantVersion)
   expect(f.host.beginImDelivery("text")).toBeNull()
+})
+
+describe("Zhaohu member mentions", () => {
+  const refs = ["a".repeat(64), "b".repeat(64)]
+  const members = refs.map(memberRef => ({ memberRef, name: "王宁", role: "member" as const }))
+  const scoped = (binding: BotImBinding) => botImScopeId("realm", "owner", binding.id)
+  const enable = (client: BotImGatewayClient) => Object.assign(client, {
+    supportsGroupMentions: () => true, searchGroupMembers: vi.fn(async () => ({ members, hasMore: false }))
+  })
+
+  it("persists the exact selection once, does not mention on later segments, and rejects unsupported sends", async () => {
+    const f = fixture()
+    const group = await f.binding()
+    const id = scoped(group)
+    const post = (to: string[], intent: "group" | "app" = "group") =>
+      f.host.sendImConversation(f.bot.id, id, "one-post", "分段".repeat(2000), intent, [], undefined, undefined, to, to.map(() => "王宁"))
+    expect(() => post(refs)).toThrow("未启用")
+    const directory = enable(f.client)
+    expect(() => post(refs, "app")).toThrow("请选择发送")
+    expect(() => post([refs[0],refs[0]])).toThrow("不重复")
+    expect(() => post(["姓名"])).toThrow()
+    await expect(f.service.searchGroupMembers(scoped(await f.binding("dm")), "")).rejects.toThrow("连接已变化")
+    expect(directory.searchGroupMembers).not.toHaveBeenCalled()
+    post(refs)
+    post(refs)
+    expect(() => post([refs[1]])).toThrow("另一条")
+    await eventually(() => f.client.submitReply.mock.calls.length >= 3)
+    const sent = f.client.submitReply.mock.calls.map(([reply]) => reply)
+    expect(f.host.imConversationHistory(f.bot.id, id).items.find(item => item.fromApp)?.mentionLabels).toEqual(["王宁","王宁"])
+    expect(sent[0].segment.count).toBeGreaterThan(1)
+    expect(sent[0].message.mentionMemberRefs).toEqual(refs)
+    expect(sent.slice(1).every(reply => !reply.message.mentionMemberRefs)).toBe(true)
+    expect(sent.every(reply => reply.conversationKey === group.conversationKey)).toBe(true)
+    expect(f.db.exec("SELECT mention_refs_json FROM bot_im_outbox WHERE delivery_kind='app_message'")[0].values)
+      .toEqual([[JSON.stringify({ mentionMemberRefs: refs, labels: ["王宁","王宁"] })]])
+  })
+
+  it("fails explicitly when a selected member has left instead of sending the message as plain text", async () => {
+    const f = fixture()
+    enable(f.client)
+    const group = await f.binding()
+    const id = scoped(group)
+    f.client.submitReply.mockRejectedValueOnce(new ImGatewayCommandError("member left", {
+      reasonCode: "GROUP_MEMBER_NOT_FOUND", permanent: true
+    }))
+    f.host.sendImConversation(f.bot.id, id, "member-left", "请核对", "group", [], undefined, undefined, refs)
+    const record = () => f.host.imConversationHistory(f.bot.id, id).items.find(item => item.fromApp)
+    await eventually(() => record()?.state === "blocked")
+    expect(record()?.mentionError).toContain("未发送")
+    const body = f.client.submitReply.mock.calls.filter(([reply]) => reply.message.content.includes("来自 App 的消息"))
+    expect(body).toHaveLength(1)
+    expect(body[0][0].message.mentionMemberRefs).toEqual(refs)
+  })
+
+  it.each([true, false])("notifies only the originating member on published task results, negotiated=%s", async negotiated => {
+    const f = fixture(undefined, undefined, () => false)
+    if (negotiated) enable(f.client)
+    const binding = await f.binding()
+    const target = scoped(binding)
+    const e = f.event(binding, "report-event")
+    e.route.senderId = refs[0]
+    const source = f.store.imGateway.receive("realm", "owner", e)
+    const scope = f.store.desktopWorkGroup(f.bot.id, target).scope
+    const packet = { id: "report", botId: f.bot.id, workId: "work", workThreadId: "thread",
+      incarnation: "original", requestTaskId: "request", executionTaskId: "run", sourceCreatedAt: 1,
+      kind: "reported" as const, summary: "报告", attachments: [] }
+    f.store.im.publishGroupPacket(packet, { ...scope, eventId: source.id }, "任务已完成", "request", null)
+    f.store.im.publishGroupPacket({ ...packet, id: "manual", executionTaskId: "next" }, scope, "手动分享", undefined, null)
+    await eventually(() => f.client.submitReply.mock.calls.length === 2)
+    const [report, shared] = f.client.submitReply.mock.calls.map(([reply]) => reply.message)
+    if (negotiated) expect(report).toMatchObject({ mentionMemberRefs: [refs[0]], mentionOriginEventId: "report-event" })
+    else expect(report).toEqual({ type: "text", content: "任务已完成" })
+    expect(shared).toEqual({ type: "text", content: "手动分享" })
+  })
+
+  it.each(["group","private"])("searches and sends through scoped tools from %s without a second directed delivery", async kind => {
+    let destination = "", other = ""
+    const posted: unknown[] = []
+    const f = fixture(async (task, host, signal) => {
+      if (kind === "private" && task.mockSource) return { state: "completed", result: "群内处理完毕" }
+      const here = kind === "group"
+      const search = createGroupMemberSearchTool(task, () => host, signal, here)
+      const lookup = await search.invoke({ keyword: "王宁", ...(here ? {} : { groupId: destination }) })
+      expect(JSON.parse(String(lookup)).members).toEqual(members)
+      if (here) {
+        await expect(host.searchGroupMembers(task.id, other, "", 0)).rejects.toThrow("当前招乎群")
+        expect(() => host.publishGroupMessage(task.id, "other", "消息", other, "zhaohu", refs)).toThrow("当前招乎群")
+      }
+      const send = createBotGroupMessageTool(task, () => host, signal, () => {}, here)
+      const args = { content: "请核对", mentionMemberRefs: [refs[1]], ...(here ? {} : { groupId: destination, groupSource: "zhaohu" as const }) }
+      const call = { type: "tool_call" as const, id: "send", name: send.name, args }
+      for (let i = 0; i < 2; i++) posted.push((await send.invoke(call)).content)
+      return { state: "completed", result: "已提交提醒" }
+    })
+    const dir = enable(f.client)
+    const group = await f.binding()
+    destination = scoped(group)
+    other = scoped(await f.binding())
+    if (kind === "group") await f.service.receive(f.event(group, "mention", "请提醒王宁"))
+    else f.host.send({ botId: f.bot.id, requestId: "private-mention", message: "请在群里提醒王宁" })
+    await eventually(() => posted.length === 2 && f.client.submitReply.mock.calls.some(([r]) => !!r.message.mentionMemberRefs))
+    expect(dir.searchGroupMembers).toHaveBeenCalledExactlyOnceWith(group.id, group.version, "王宁", 0)
+    const marked = f.client.submitReply.mock.calls.map(([r]) => r).filter(r => r.message.mentionMemberRefs)
+    expect(marked).toHaveLength(1)
+    expect(marked[0]).toMatchObject({ conversationKey: group.conversationKey, message: { mentionMemberRefs: [refs[1]] } })
+    expect(f.calls.filter(task => task.mockSource)).toHaveLength(1)
+    expect(f.errors).toEqual([])
+  })
 })
 
 describe("desktop messages to a Zhaohu group", () => {

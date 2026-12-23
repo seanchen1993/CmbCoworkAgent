@@ -20,12 +20,13 @@ import { create } from "zustand"
 import type { BotClient, BotGroup, SendBotGroupMessageInput } from "../../../shared/bots/contracts"
 import { attachmentFallbackText, type FileAttachment } from "../../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
-import { loadGroupDraft, saveGroupDraft, pruneSavedGroupDrafts, switchGroupReference } from "./bot-group-draft-storage"
+import { type ImMentionSelection, loadGroupDraft, saveGroupDraft, pruneSavedGroupDrafts, switchGroupReference } from "./bot-group-draft-storage"
 import { parseGroupMessage } from "../../../shared/bots/validation"
 
 interface GroupDraft {
   workReference?: BotWorkReference
   imReply?: BotImMessageReply
+  imMembers?: ImMentionSelection
   text: string
   targets: string[] | null
   mentions: BotGroupMention[]
@@ -41,6 +42,7 @@ interface GroupDraft {
     targets: string
     inputFileIds?: string[]
     imIntent?: BotGroupComposerIntent
+    mentionMemberRefs?: string[]
     imReply?: BotImMessageReply
     workReference?: BotWorkReference
     referenceInParent?: true
@@ -79,7 +81,7 @@ export const useBotGroupDrafts = create<{
   restore(key: string): void
   edit(
     key: string,
-    patch: Partial<Pick<GroupDraft, "workReference" | "text" | "targets" | "attachments" | "mentions" | "replyTo" | "imReply">>
+    patch: Partial<Pick<GroupDraft, "workReference" | "text" | "targets" | "attachments" | "mentions" | "replyTo" | "imReply" | "imMembers">>
   ): void
   prune(hostId: string, groupIds: readonly string[]): void
 }>()((set) => ({
@@ -319,7 +321,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
 export const imDraftKey = (hostId: string, bindingId: string, intent: BotGroupComposerIntent) =>
   groupDraftKey(hostId, intent === "group" ? bindingId : bindingId + ":" + intent)
 
-export async function sendImGroupDraft(client: BotClient, botId: string, bindingId: string, intent: BotGroupComposerIntent = "group", directOnce = false): Promise<void> {
+export async function sendImGroupDraft(client: BotClient, botId: string, bindingId: string, intent: BotGroupComposerIntent = "group", directOnce = false, bindingVersion?: number): Promise<void> {
   const send = client.im?.sendConversation
   const key = imDraftKey(client.hostId, bindingId, intent)
   const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
@@ -329,20 +331,33 @@ export async function sendImGroupDraft(client: BotClient, botId: string, binding
     ...(draft.attachments.length ? { inputFileIds: draft.attachments.map(file => file.botInputId!) } : {}),
     id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision, imIntent: directOnce ? "group" as const : intent,
     ...(draft.imReply ? { imReply: draft.imReply } : {}),
+    ...(draft.imMembers ? { mentionMemberRefs: draft.imMembers.members.map(m => m.memberRef) } : {}),
     ...(draft.workReference ? { workReference: draft.workReference, referenceInParent: true as const } : {})
   }
   const destination = request.imIntent ?? intent
   const reference = request.workReference
-  if (reference || request.imReply) {
+  if (reference || request.imReply || request.mentionMemberRefs || draft.imMembers) {
     return deliverGroupDraft(key, draft, request, async () => {
       // An older pending direct send never consented to publishing a group message.
       if (reference && !request.referenceInParent)
         throw new Error("旧版引用消息的发送结果待确认，请核对原任务后重新引用。")
       if (reference && (reference.botId !== botId || reference.group?.id !== bindingId))
         throw new Error("引用的任务不属于本群，请重新选择。")
+      if (request.imReply && request.imReply.bindingId !== bindingId)
+        throw new Error("引用的消息不属于本群，请重新选择。")
+      if (request.mentionMemberRefs || draft.imMembers) {
+        const chosen = draft.imMembers
+        if (destination === "app") throw new Error("在 App 讨论不会提醒群成员，请先选择发到群。")
+        if (!client.im?.searchGroupMembers) throw new Error("当前版本不支持 @ 招乎群成员。")
+        if (!request.text) throw new Error("请填写要发给群成员的消息。")
+        if (!chosen || chosen.bindingId !== bindingId || chosen.bindingVersion !== bindingVersion ||
+            !request.mentionMemberRefs?.length || request.mentionMemberRefs.length !== chosen.members.length ||
+            request.mentionMemberRefs.some((ref, index) => chosen.members[index].memberRef !== ref))
+          throw new Error("群连接或提醒对象已变化，请移除后重新选择。")
+        return send(botId, bindingId, request.id, request.text, destination, request.inputFileIds,
+          reference, request.imReply, request.mentionMemberRefs, chosen.members.map(m => m.name))
+      }
       if (request.imReply) {
-        if (request.imReply.bindingId !== bindingId)
-          throw new Error("引用的消息不属于本群，请重新选择。")
         return send(botId, bindingId, request.id, request.text, destination, request.inputFileIds, reference, request.imReply)
       }
       await send(botId, bindingId, request.id, request.text, destination, request.inputFileIds, reference)
@@ -383,6 +398,7 @@ async function deliverGroupDraft(
           error,
           workReference: !error && current.revision === request.revision ? undefined : current.workReference,
           imReply: !error && current.revision === request.revision ? undefined : current.imReply,
+          imMembers: !error && current.imMembers === draft.imMembers ? undefined : current.imMembers,
           text: !error && current.revision === request.revision ? "" : current.text,
           mentions: !error && current.revision === request.revision ? [] : current.mentions,
           replyTo: !error && current.revision === request.revision ? null : current.replyTo,

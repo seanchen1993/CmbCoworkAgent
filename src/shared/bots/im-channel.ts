@@ -245,6 +245,7 @@ export interface BotQuestionGroupShare {
 }
 
 export interface BotImClient {
+  searchGroupMembers?(bindingId: string, keyword: string, offset?: number): Promise<import("./im-mentions").BotImGroupMemberPage>
   questionGroupShare?(taskId: string, requestId: string, send: boolean): Promise<BotQuestionGroupShare | null>
   fileStatuses?(
     botId: string,
@@ -258,7 +259,7 @@ export interface BotImClient {
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
   attachFiles?(botId: string, bindingId: string, count: number, chars: number): Promise<import("../file-attachment").FileAttachment[]>
   messageReply?(botId: string, bindingId: string, messageId: string): Promise<BotImMessageReply>
-  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent, inputFileIds?: string[], workReference?: import("./work-reference").BotWorkReference, quote?: BotImMessageReply): Promise<void>
+  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent, inputFileIds?: string[], workReference?: import("./work-reference").BotWorkReference, quote?: BotImMessageReply, mentionMemberRefs?: string[], mentionLabels?: string[]): Promise<void>
   setPublicationMode?(botId: string, bindingId: string, mode: BotGroupPublicationMode): Promise<void>
   dismissPublicationUpgrade?(botId: string, bindingId: string): Promise<void>
   stageDetails?(botId: string, source: BotGroupStageSource): Promise<BotStageShareDetails>

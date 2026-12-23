@@ -8438,7 +8438,7 @@ export class BotStore {
           ["command", "reaction"].includes(origin.notificationKind)
         ) &&
         !(origin.kind === "user" && (origin.workReference || origin.attachmentLayoutVersion === 2 || origin.replyTo || origin.explicitSkill ||
-          origin.mentions?.length || origin.inputFileIds?.length))
+          origin.mentions?.length || origin.mentionLabels?.length || origin.inputFileIds?.length))
       )
         return []
       const state = row.state as BotTaskState
@@ -14895,7 +14895,7 @@ export class BotStore {
   }
 
   /** A private request forwards only its explicit brief into the target group's own thread. */
-  handoffImGroup(taskId: string, callId: string, groupId: string, text: string) {
+  handoffImGroup(taskId: string, callId: string, groupId: string, text: string, mentionMemberRefs?: string[]) {
     if (!callId || callId.length > 512 || !text.trim() || text.length > 30_000)
       throw new BotError("INVALID_INPUT", "群交办内容或调用标识无效")
     return this.transaction(() => {
@@ -14908,7 +14908,7 @@ export class BotStore {
         (!this.hasDirectUserRequest(taskId) && !this.profileContinuationRequest(taskId))
       )
         throw new BotError("CONFLICT", "请从私人主对话交办群消息")
-      return this.queueDesktopGroupMessage(this.getBot(parent.botId), taskId, callId, groupId, text, false)
+      return this.queueDesktopGroupMessage(this.getBot(parent.botId), taskId, callId, groupId, text, false, false, [], undefined, undefined, mentionMemberRefs)
     })
   }
 
@@ -14943,7 +14943,7 @@ export class BotStore {
     return { message, files }
   }
 
-  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync", ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply) {
+  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync", ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mentionMemberRefs?: string[], mentionLabels?: string[]) {
     ids = parseBotInputFileIds(ids)
     if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的消息。")
@@ -14953,26 +14953,27 @@ export class BotStore {
         return this.enqueue({ botId, requestId: botIdentifier(requestId), message: this.imMessageInput(botId, group, text, ids, quote).message,
           inputFileIds: ids, workReference, replyToId: quote?.reply.id },
           { kind: "user", appGroupBindingId: bindingId, appGroupGrantVersion: group.scope.grantVersion })
-      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids, workReference, quote)
+      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids, workReference, quote, mentionMemberRefs, mentionLabels)
       return this.getTask(receipt.targetTaskId)
     })
   }
-  sendImConversation(botId: string, bindingId: string, requestId: string, text: string, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply) {
+  sendImConversation(botId: string, bindingId: string, requestId: string, text: string, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mentionMemberRefs?: string[], mentionLabels?: string[]) {
     ids = parseBotInputFileIds(ids)
     if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30_000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的群消息")
     return this.transaction(() => {
       this.requireImGroup(botId, bindingId)
       return this.queueDesktopGroupMessage(
-        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids, workReference, quote
+        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids, workReference, quote, mentionMemberRefs, mentionLabels
       )
     })
   }
 
   /** Freeze one destination and persist both the public post and the group's turn atomically. */
-  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply) {
+  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mentionMemberRefs?: string[], mentionLabels?: string[]) {
     const fingerprint = createHash("sha256")
       .update(JSON.stringify([groupId, text, ...(ids.length ? [ids] : []),
+        ...(mentionMemberRefs ? [{ mentionMemberRefs }] : []),
         ...(quote ? [quote.threadId, quote.bindingVersion, quote.reply.id, quote.reply.ordinal, quote.reply.role, quote.reply.text] : []),
         ...(workReference ? [workReference.workId, workReference.threadId, workReference.parentThreadId, workReference.group?.version] : [])]))
       .digest("hex")
@@ -15029,8 +15030,8 @@ export class BotStore {
       throw new BotError("INVALID_INPUT", "单个文件超过招乎的 50 MiB 上限，请缩小文件后再发群。")
     const task = this.enqueue(
       { botId: target.id, requestId: `im-handoff-${id}`, message: input?.message ?? message, inputFileIds: ids, workReference, replyToId: quote?.reply.id },
-      sync ? { kind: "user", appGroupBindingId: groupId, groupReplySource: source }
-        : { kind: "user", ...(direct ? {} : { traceSourceTaskId: taskId }) },
+      { kind: "user", ...(mentionLabels ? { mentionLabels } : {}),
+        ...(sync ? { appGroupBindingId: groupId, groupReplySource: source } : direct ? {} : { traceSourceTaskId: taskId }) },
       sync ? undefined : source
     )
     const receipt = {
@@ -15047,7 +15048,7 @@ export class BotStore {
       JSON.stringify(receipt),
       id
     ])
-    this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : direct ? "app_message" : "handoff")
+    this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : direct ? "app_message" : "handoff", mentionMemberRefs)
     if (input?.files.length) this.im.publishFiles(task, "desktop-input", input.files.map(({file}) => ({
       filePath: file.filePath, attachmentPath: file.filePath, name: file.filename, size: file.size
     })))

@@ -1,3 +1,4 @@
+import { ImMentionLabels } from "./ImMentionLabels"
 import { useCallback, useEffect, useId, useRef, useState } from "react"
 import {
   ArrowRight,
@@ -625,9 +626,9 @@ export function BotImChannelDialog({
               <article key={entry.id} className="bot-im-connect-record">
                 <header>
                   <span>{entry.fromApp ? "我 · App" : entry.kind === "bot" ? bot.name : "IM 消息"}</span>
-                  <span>{states[entry.state] ?? entry.state}</span>
+                  <span>{entry.mentionError ?? states[entry.state] ?? entry.state}</span>
                 </header>
-                <p>{entry.text}</p>
+                <p><ImMentionLabels labels={entry.mentionLabels} />{entry.text}</p>
                 {entry.workId && (
                   <button
                     className="bot-im-connect-link"

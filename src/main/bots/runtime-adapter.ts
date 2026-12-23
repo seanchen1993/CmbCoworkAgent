@@ -120,7 +120,7 @@ import { isBotGroupPass } from "../../shared/bots/group-discussion"
 import { withCheckpointer, hasPendingApprovalForRuntimeThread } from "../agent/runtime"
 import { botContinuationMessageId, canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isWorkUserRevision, isImWorkReply, needsPendingCommitToSteer } from "./continuation"
 import { mergeBotDeliveryFiles, parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
-import { createBotGroupDeliveryCheck, createBotGroupMessageTool, createBotGroupListTool, createGroupInputReader } from "./group-delivery"
+import { createBotGroupDeliveryCheck, createBotGroupMessageTool, createBotGroupListTool, createGroupMemberSearchTool, createGroupInputReader } from "./group-delivery"
 import { createBotIntroductionDeliveryCheck } from "./introduction-delivery"
 import { verifyWorkConversationThread } from "./conversation-link-authority"
 import { localBotWorkspaces } from "./workspace"
@@ -1408,6 +1408,15 @@ export function createLocalBotRunPort(
           const knowledgeTools = projectIds.length
             ? [createBotProjectKnowledgeTool(projectIds, false, checkKnowledgeGrant)]
             : []
+          const mentionSource = task.mockSource ?? task.origin.groupReplySource
+          const memberSearch = botInteractionRoutes.members?.supported() === true
+          const groupMentionTools = memberSearch && !sharedMain && !task.spaceId && !reporting &&
+            !botTaskGroupId(task) && mentionSource?.transport === "im" && !mentionSource.personal &&
+            ["user", "mock", "work", "schedule"].includes(task.origin.kind) &&
+            (!task.workId || host.imGateway.publicationMode(mentionSource.bindingId) !== "manual")
+              ? [createGroupMemberSearchTool(task, getHost, signal, true),
+                 createBotGroupMessageTool(task, getHost, signal, () => {}, true)]
+              : []
           const sharedMainTools = sharedMain
             ? [
                 ...resultTools,
@@ -2470,7 +2479,7 @@ export function createLocalBotRunPort(
                   : foregroundWorkBudget || introductionDeliveryCheck
                     ? (messages) => foregroundWorkBudget?.checkFinal() ?? introductionDeliveryCheck?.(messages)
                     : checkSubmission,
-                additionalTools: sharedMainTools ?? [...resultTools, ...knowledgeTools, ...copiedHistoryTool, ...(mock
+                additionalTools: sharedMainTools ?? [...resultTools, ...knowledgeTools, ...copiedHistoryTool, ...groupMentionTools, ...(mock
                     ? [
                         ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences, viewer?.requestPrevious),
                         ...scopedMemoryTools(),
@@ -2579,9 +2588,13 @@ export function createLocalBotRunPort(
                           ...(reactionEligible
                             ? createBotReactionTools(task.id, getHost, signal)
                             : []),
-                          ...(!scope?.groupScopeId && !work?.source &&
+                          ...(!groupMentionTools.length && !scope?.groupScopeId && !work?.source &&
                           (task.origin.kind === "user" || task.origin.kind === "introduction" || reporting || profileContinuationRequest)
-                            ? [...(!work ? [createBotGroupListTool(task, getHost, signal)] : []), createBotGroupMessageTool(task, getHost, signal, () => {})]
+                            ? [...(!work ? [createBotGroupListTool(task, getHost, signal)] : []),
+                                ...(memberSearch && !work && !reporting && !task.spaceId && task.origin.kind === "user" &&
+                                  !task.origin.appGroupBindingId && !mentionSource
+                                  ? [createGroupMemberSearchTool(task, getHost, signal)] : []),
+                                createBotGroupMessageTool(task, getHost, signal, () => {})]
                             : []),
                           ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences, viewer?.requestPrevious),
                           ...createBotDeliveryTools(workspacePath, signal, captureDeliveredFiles, peerDelivery, false,

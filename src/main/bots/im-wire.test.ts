@@ -101,6 +101,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
         body = frame.payload
       if (frame.type === "HELLO") {
         expect(body.protocolExtensions).toContain("bot-channel-v1")
+        expect(body.protocolExtensions).toContain("bot-group-mentions-v1")
         send(
           peer,
           "WELCOME",
@@ -109,7 +110,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
             principalId: "owner",
             serverTime: new Date().toISOString(),
             heartbeatIntervalSeconds: 60,
-            ...(offerBot ? { protocolExtensions: ["bot-channel-v1", "bot-cards-v1", "bot-files-v1", ...(kind === "dm" ? ["bot-quit-v1"] : [])] } : {})
+            ...(offerBot ? { protocolExtensions: ["bot-channel-v1", "bot-cards-v1", "bot-files-v1", ...(kind === "dm" ? ["bot-quit-v1"] : ["bot-group-mentions-v1"])] } : {})
           },
           frame.commandId
         )
@@ -123,6 +124,11 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
           },
           frame.commandId
         )
+      else if (frame.type === "BOT_GROUP_MEMBER_SEARCH") {
+        expect(body).toEqual({ schemaVersion: 1, bindingId: binding.id, expectedVersion: 1, keyword: "小林", offset: 20 })
+        send(peer, "BOT_GROUP_MEMBER_SEARCH_RESULT", {schemaVersion: 1, hasMore: false,
+          members: [{ memberRef: "a".repeat(64), name: "林一", nickname: "小林", role: "member" }] }, frame.commandId)
+      }
       else if (frame.type === "BOT_BINDING_COMMAND" && body.action === "app_quit")
         quitMessages.push(body.targets)
       else if (frame.type === "BOT_BINDING_COMMAND")
@@ -265,8 +271,15 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
     expect(runs).toBe(2)
     expect(errors).toEqual([])
     unsubscribe()
+    const page = await service.searchGroupMembers(before.id, "小林", 20)
+    expect(page.members).toEqual([{ memberRef: "a".repeat(64), name: "林一", nickname: "小林", role: "member" }])
+    host.sendImConversation(bot.id, before.id, "address-member", "请帮忙核对", "group", [], undefined, undefined, [page.members[0].memberRef])
+    await wait(() => replies.length === 4 && fileDeliveries === 3)
+    expect(replies[2].message.mentionMemberRefs).toEqual(["a".repeat(64)])
+    expect(replies[3].message.mentionMemberRefs).toBeUndefined()
   }
   if (kind === "dm") {
+    await expect(client.searchGroupMembers(binding.id, 1, "", 0)).rejects.toThrow("未启用")
     host.send({ botId: bot.id, requestId: "app-input", message: "App 主对话" })
     await wait(() => replies.length === 2)
     await wait(() => fileDeliveries === 2)
@@ -292,6 +305,8 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
   client.reconnect()
   await wait(() => client.isAuthenticated() && !client.supportsBotChannel())
   expect(client.supportsBotCards()).toBe(false)
+  expect(client.supportsGroupMentions()).toBe(false)
+  await expect(client.searchGroupMembers(binding.id, 1, "", 0)).rejects.toThrow("未启用")
   expect(client.supportsBotFiles()).toBe(false)
   await expect(client.botFileCommand({ action: "abort", uploadId: "old" })).rejects.toThrow("升级网关")
   await expect(client.botBindingCommand({ action: "list", botId: bot.id })).rejects.toThrow()

@@ -1,3 +1,4 @@
+import { ImMentionLabels } from "./ImMentionLabels"
 import { BotConversationTitle } from "./BotConversationHeader"
 import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
@@ -453,7 +454,8 @@ export function BotImConversation({
           let stateLabel = stateLabels[entry.state]
           if (entry.fromApp && entry.state === "pending") stateLabel = "等待发送"
           if (entry.fromApp && entry.state === "sending") stateLabel = "正在发送"
-          if (entry.retrying) stateLabel = "正在重试发送"
+          if (entry.mentionError) stateLabel = entry.mentionError
+          else if (entry.retrying) stateLabel = "正在重试发送"
           else if (entry.canRetryText === false) stateLabel = "旧记录未注明哪一段发送失败，请先在招乎群核对。"
           else if ((entry.fromApp || entry.kind === "bot") && entry.state === "failed") stateLabel = "发送失败，请检查招乎连接"
           const date = new Date(entry.createdAt).toLocaleDateString()
@@ -482,6 +484,7 @@ export function BotImConversation({
                   </div>
                   {entry.text && (
                     <div className="bot-group-bubble bot-im-bubble">
+                      <ImMentionLabels labels={entry.mentionLabels} />
                       {entry.fromApp ? <span className="bot-im-app-text">{entry.text}</span> : <ReactMarkdown
                         remarkPlugins={[remarkGfm]}
                         components={{

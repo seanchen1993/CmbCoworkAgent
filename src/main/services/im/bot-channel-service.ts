@@ -1,3 +1,4 @@
+import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../../shared/bots/im-mentions"
 import { BotError } from "../../../shared/bots/contracts"
 import type { BotGroupContextSelection } from "../../../shared/bots/im-channel"
 import { deliverBotImFile } from "./bot-file-delivery"
@@ -33,6 +34,8 @@ export type BotImGatewayClient = Pick<
       | "deliveryOrder"
       | "supportsMarkdownReplies"
       | "supportsBotCards"
+      | "supportsGroupMentions"
+      | "searchGroupMembers"
       | "supportsWorkRestart"
       | "supportsBotFiles"
       | "supportsParallelBotFiles"
@@ -92,6 +95,10 @@ export class BotImChannelService {
         this.client.supportsBotCards?.() === true &&
         this.client.getStatus().principalId === principal
     )
+    this.releaseMembers = botInteractionRoutes.setGroupMembers({
+      supported: () => !this.stopped && this.client.supportsGroupMentions?.() === true,
+      search: (id, keyword, offset) => this.searchGroupMembers(id, keyword, offset)
+    })
     this.releaseWorkInputs = botInteractionRoutes.setWorkInputs({
       feedback: (key, principal, conversation) => this.getHost().workUserInputImFeedback(key, principal, conversation),
       reserveReference: (requestId, reference, answers) => this.getHost().reserveWorkUserInputImReference(requestId, reference, answers),
@@ -107,6 +114,29 @@ export class BotImChannelService {
   }
   private readonly releaseTransport: () => void
   private readonly releaseWorkInputs: () => void
+  private readonly releaseMembers: () => void
+
+  async searchGroupMembers(id: string, keyword: string, offset = 0) {
+    if (!this.client.supportsGroupMentions?.() || !this.client.searchGroupMembers)
+      throw new Error(IM_GROUP_MENTIONS_UNAVAILABLE)
+    if (typeof keyword !== "string" || keyword.length > 80 || !Number.isSafeInteger(offset) || offset < 0 || offset > 2147483647)
+      throw new Error("群成员查询条件无效。")
+    const principal = this.identity()
+    const epoch = this.epoch
+    const activeGroup = () => {
+      const route = this.getHost().imGateway.binding(id)
+      if (epoch !== this.epoch || principal !== this.identity() || route?.realm !== this.realm ||
+          route.principal !== principal || route.binding.kind !== "group" ||
+          route.binding.state !== "active" || !route.binding.conversationKey)
+        throw new Error("当前招乎群连接已变化，请重新选择群聊。")
+      return route.binding
+    }
+    const { id: bindingId, version } = activeGroup()
+    const page = await this.client.searchGroupMembers(bindingId, version, keyword.trim(), offset)
+    const current = activeGroup()
+    if (current.id !== bindingId || current.version !== version) throw new Error("群绑定已变化，请重新选择成员。")
+    return page
+  }
 
   headDeliveryOrder(conversationKey: string): number | null {
     const principal = this.client.getStatus().principalId
@@ -1061,6 +1091,15 @@ export class BotImChannelService {
             format: reply.fromApp ? "text" : "markdown"
           })
         : []
+      // A retry can start after an accepted first segment. Never move its mention to a later segment.
+      const implicit = reply.mentionOriginEventId
+      const mentions = reply.textRetry?.firstSegmentAccepted || (implicit && !this.client.supportsGroupMentions?.())
+        ? undefined : reply.mentionMemberRefs
+      if (mentions && (registered.binding.kind !== "group" || !validMentionRefs(mentions) ||
+          !messages.length || !this.client.supportsGroupMentions?.()))
+        throw new ImGatewayCommandError(IM_GROUP_MENTIONS_UNAVAILABLE, {
+          permanent: true, reasonCode: "BOT_GROUP_MENTIONS_DISABLED"
+        })
       for (; segmentIndex < messages.length; segmentIndex++) {
         const message = messages[segmentIndex]
         if (this.stopped || epoch !== this.epoch) throw new Error("IM 连接已变化")
@@ -1070,7 +1109,9 @@ export class BotImChannelService {
           !this.usesTextReplies(registered.binding.conversationKey)
         const result = await submitFormattedImReply(this.client, {
           ...message,
-          message: { ...message.message, type: markdown ? "markdown" : "text" }
+          message: { ...message.message, type: markdown ? "markdown" : "text",
+            ...(mentions && segmentIndex === 0 ? { mentionMemberRefs: mentions,
+              ...(implicit ? { mentionOriginEventId: implicit } : {}) } : {}) }
         })
         if (result.state === "platform_unknown") {
           host.settleImDelivery(reply.id, "unknown")
@@ -1148,7 +1189,9 @@ export class BotImChannelService {
         error instanceof ImGatewayCommandError ? error.reasonCode : undefined,
         groupText && error instanceof ImGatewayCommandError && error.permanent && !error.resultUnknown &&
           error.reasonCode === "PLATFORM_PERMANENT_FAILURE" && segmentIndex < messages.length
-          ? { attempt: reply.textRetry?.attempt ?? 0, segments: messages.slice(segmentIndex).map(message => message.message.content) }
+          ? { attempt: reply.textRetry?.attempt ?? 0, segments: messages.slice(segmentIndex).map(message => message.message.content),
+              ...(reply.mentionMemberRefs && (segmentIndex > 0 || reply.textRetry?.firstSegmentAccepted)
+                ? { firstSegmentAccepted: true as const } : {}) }
           : undefined
       )
       this.reportError(error)
@@ -1217,6 +1260,7 @@ export class BotImChannelService {
   stop(): void {
     this.stopped = true
     this.releaseTransport()
+    this.releaseMembers()
     this.releaseWorkInputs()
     this.unsubscribeOutbox?.()
     if (this.deliveryWake) clearImmediate(this.deliveryWake)

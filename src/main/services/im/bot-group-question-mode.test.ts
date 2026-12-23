@@ -54,8 +54,10 @@ it("switches a group task between card and short-code answers through the Bot co
   const threadId = "independent-work-thread"
   const cards: RemoteImCardSendV1[] = []
   const replies: RemoteImReplyV1[] = []
+  let mentions = false
   const gateway = {
     ...unavailableImGatewayClient,
+    supportsGroupMentions: () => mentions,
     isAuthenticated: () => true,
     sendCard: async (card: RemoteImCardSendV1) => {
       cards.push(card)
@@ -71,7 +73,7 @@ it("switches a group task between card and short-code answers through the Bot co
   imCardPublisher.setGateway(gateway)
   const outbox = new ImReplyClient(gateway)
   const disconnect = botInteractionRoutes.setTransport(() => true)
-  const unregister = botInteractionRoutes.register({
+  let unregister = botInteractionRoutes.register({
     threadId,
     realm: "test",
     principalId: "owner",
@@ -208,6 +210,27 @@ it("switches a group task between card and short-code answers through the Bot co
       principalId: "owner", conversationKey: group, requestId: desktopId, feedback: []
     })).toMatch(/不存在|不再/)
 
+    unregister()
+    const releaseEvent = botInteractionRoutes.register({
+      threadId, realm: "test", principalId: "owner", conversationKey: group, kind: "group",
+      prefix: "【独立任务】", senderId: "a".repeat(64), botEventId: "origin", isCurrent: () => true
+    })
+    try {
+      for (const enabled of [false, true]) {
+        mentions = enabled
+        const count = cards.length
+        const answer = ask()
+        await vi.waitFor(() => expect(cards).toHaveLength(count + 1))
+        expect(cards[count].mentionMemberRefs).toEqual(mentions ? ["a".repeat(64)] : undefined)
+        const requestId = getPendingUserInputForThread(threadId)!.requestId
+        expect(submitUserInputResponse({ requestId, ignored: true, answers: {} })).toBe(true)
+        await answer
+      }
+    } finally { releaseEvent() }
+    unregister = botInteractionRoutes.register({
+      threadId, realm: "test", principalId: "owner", conversationKey: group, kind: "group",
+      prefix: "【独立任务】", botBindingRef: "binding:test:1", isCurrent: () => true
+    })
     // A pending card alone must never release the waiting tool. The authenticated
     // submit can omit an entire question, including both of its optional fields.
     const tool = createRequestUserInputTool({ threadId, enableBotQuestionOptions: true, allowDeferredRenderer: true })

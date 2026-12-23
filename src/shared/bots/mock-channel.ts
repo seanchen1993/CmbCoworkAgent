@@ -78,6 +78,8 @@ export interface BotMockEventReceipt {
   reason: string | null
 }
 export interface BotMockOutbox {
+  mentionMemberRefs?: string[]
+  mentionOriginEventId?: string
   fromApp?: true
   id: string
   botId: string
@@ -99,10 +101,13 @@ export interface BotMockOutbox {
   createdAt: number
 }
 export interface BotGroupTextRetry {
+  firstSegmentAccepted?: true
   attempt: number
   segments: string[]
 }
 export interface BotMockFeedEntry {
+  mentionError?: string
+  mentionLabels?: string[]
   /** A desktop user sent this message to the group through its Bot. */
   fromApp?: true
   retrying?: true

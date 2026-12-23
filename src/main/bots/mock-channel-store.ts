@@ -1,3 +1,4 @@
+import { isMemberRef } from "../../shared/bots/im-mentions"
 import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import type { BotWorkResultPublication } from "./work-result-settlement"
 import { botImReplyText } from "../services/im/bot-reply-text"
@@ -128,6 +129,8 @@ export class BotMockChannelStore {
         "CREATE INDEX IF NOT EXISTS bot_mock_outbox_legacy_files ON bot_mock_outbox(created_at,id) WHERE files_json IS NOT NULL AND file_delivery_id IS NULL"
       )
       if (this.transport === "im") {
+        if (!columns.some(row => row.name === "mention_refs_json"))
+          this.run("ALTER TABLE bot_im_outbox ADD COLUMN mention_refs_json TEXT")
         if (!columns.some(row => row.name === "text_retry_json"))
           this.run("ALTER TABLE bot_im_outbox ADD COLUMN text_retry_json TEXT")
         if (!columns.some(row => row.name === "publication_parent"))
@@ -809,14 +812,14 @@ export class BotMockChannelStore {
       return receipt
     })
   }
-  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "app_sync" | "handoff"): void {
+  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "app_sync" | "handoff", mentionMemberRefs?: string[]): void {
     const source = kind === "app_sync" ? task.origin.groupReplySource : task.mockSource
     if (this.transport !== "im" || !source?.desktopMessageId)
       throw new BotError("CONFLICT", "群交办来源缺失")
     if (kind === "app_sync") this.validateSource(source, task.botId)
     else this.execution(task)
     this.enqueue(
-      "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,text,state,created_at,delivery_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+      "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,text,state,created_at,delivery_kind,mention_refs_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
       [
         source.desktopMessageId,
         task.botId,
@@ -828,7 +831,10 @@ export class BotMockChannelStore {
         kind === "handoff" ? text : APP_GROUP_MESSAGE_PREFIX + text,
         "pending",
         this.now(),
-        kind
+        kind,
+        mentionMemberRefs ? JSON.stringify({ mentionMemberRefs,
+          ...(task.origin.kind === "user" && task.origin.mentionLabels ? { labels: task.origin.mentionLabels } : {})
+        }) : null
       ]
     )
     this.changed()
@@ -933,7 +939,7 @@ export class BotMockChannelStore {
     // A user can share a saved reply before this turn settles. Keep one text delivery
     // and let the normal finalization path deliver any newly available attachments.
     const sharedTexts = this.transport === "im" && !source.personal && state === "completed" ?
-      this.rows(`SELECT text FROM bot_im_outbox WHERE source_task_id=? AND delivery_kind GLOB 'stage:*'
+      this.rows(`SELECT text FROM bot_im_outbox WHERE source_task_id=? AND (delivery_kind GLOB 'stage:*' OR delivery_kind GLOB 'mention:*')
         AND binding_id=? AND grant_version=?`, [task.id, source.bindingId, source.grantVersion]) : []
     const publicText = sharedTexts.length ? botImReplyText(output, files, task.workId ?
       [this.owner.getWork(task.botId, task.workId).workspace?.path ?? ""] : []) : undefined
@@ -958,6 +964,11 @@ export class BotMockChannelStore {
         this.now()
       ]
     )
+    if (this.transport === "im" && !source.personal && !alreadyShared && (task.workId || state === "failed")) {
+      const mention = this.reportMention(source)
+      if (mention) this.run("UPDATE bot_im_outbox SET mention_refs_json=? WHERE id=? AND state='pending' AND attempts=0",
+        [mention, `mock-reply-${task.id}`])
+    }
     this.freezeFiles(`mock-reply-${task.id}`, files)
     receiptIds?.push(`mock-reply-${task.id}`)
     this.changed()
@@ -1089,9 +1100,19 @@ export class BotMockChannelStore {
     }
     return { bindingId, conversationId, messageId, version, state }
   }
+  /** Authoritative sender_ref comes from the wire event. Local source IDs include the account scope. */
+  private reportMention(target: { bindingId: string; grantVersion: number; eventId?: string }): string | null {
+    if (!target.eventId || this.transport !== "im") return null
+    const event = this.owner.imGateway.event(target.eventId)
+    if (!event || !/^[A-Za-z0-9_-]{1,64}$/.test(event.payload.event.eventId) ||
+        event.bindingId !== target.bindingId || event.payload.route.kind !== "group" ||
+        event.payload.route.version !== target.grantVersion || !isMemberRef(event.payload.route.senderId)) return null
+    return JSON.stringify({ mentionMemberRefs: [event.payload.route.senderId], mentionOriginEventId: event.payload.event.eventId })
+  }
+
   /** Queue the immutable, already approved packet. Each selected attachment has its own receipt. */
   publishGroupPacket(packet: BotWorkResultPublication, target: {
-    bindingId: string; conversationId: string; grantVersion: number
+    bindingId: string; conversationId: string; grantVersion: number; eventId?: string
   }, text: string, replyTo?: string, publicWorkId: string | null = packet.workId, receiptIds: string[] = []): BotGroupDeliveryState {
     const { bindingId, conversationId, grantVersion } = target
     const binding = this.get(packet.botId, bindingId)
@@ -1114,8 +1135,9 @@ export class BotMockChannelStore {
         AND delivery_kind LIKE 'group_update:%'`, [packet.executionTaskId, bindingId, grantVersion])
     receiptIds.push(bodyId)
     this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
-      (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, [bodyId, ...base, packet.executionTaskId, publicWorkId, text.slice(0,60000), state, queuedAt, `report:${key}`])
+      (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,mention_refs_json)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, [bodyId, ...base, packet.executionTaskId, publicWorkId, text.slice(0,60000), state, queuedAt, `report:${key}`,
+        replyTo && text.trim() ? this.reportMention(target) : null])
     for (const item of packet.attachments) {
       const oldFile = `im-file-${createHash("sha256").update(`${item.sourceTaskId}:${item.callId}:${item.fileIndex}`).digest("hex")}`
       const identity = createHash("sha256").update(JSON.stringify([bindingId,grantVersion,item.sourceTaskId,item.callId,item.fileIndex])).digest("hex")
@@ -1214,6 +1236,32 @@ export class BotMockChannelStore {
     this.changed()
     return true
   }
+  /** A directed notification in an already running group must not create another Bot turn. */
+  publishMention(task: BotTask, callId: string, text: string, refs: string[]) {
+    return this.transaction(() => {
+      const target = this.deliveryTarget(task, true)
+      if (this.transport !== "im" || !target || target.state !== "pending" || task.state !== "running")
+        throw new BotError("CONFLICT", "当前群已断开。")
+      if (!callId || callId.length > 512 || !text.trim() || text.length > 30000)
+        throw new BotError("INVALID_INPUT", "群消息或调用标识无效。")
+      const key = createHash("sha256").update(JSON.stringify([task.id, callId])).digest("hex")
+      const id = "im-mention-" + key
+      const recipients = JSON.stringify({ mentionMemberRefs: refs })
+      const prior = this.rows("SELECT binding_id,grant_version,text,mention_refs_json,state FROM bot_im_outbox WHERE id=?", [id])[0]
+      if (prior) {
+        if (prior.binding_id !== target.bindingId || prior.grant_version !== target.version ||
+            prior.text !== text || prior.mention_refs_json !== recipients)
+          throw new BotError("CONFLICT", "该调用已用于另一条群消息。")
+      } else {
+        this.enqueue(`INSERT INTO bot_im_outbox
+          (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,mention_refs_json)
+          VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?)`, [id, this.continuationOwner(task), target.bindingId, target.version,
+          target.conversationId, target.messageId, task.id, task.workId ?? null, text, this.now(), "mention:" + key, recipients])
+      }
+      return { groupId: target.bindingId, groupSource: "zhaohu" as const, messageId: id, state: prior?.state ?? "queued" }
+    })
+  }
+
   groupInteraction(task: BotTask, requestId: string, text: string): boolean {
     if (!isBotGroupInteraction(task) || !["running","waiting_user"].includes(task.state) || !this.groupReplyAllowed(task)) return false
     const destination = this.deliveryTarget(task, true)
@@ -1535,6 +1583,8 @@ ${help.instruction.slice(0, 500)}
     ])
   }
   outbox(row: Record<string, unknown>): BotMockOutbox {
+    const mentions = row.mention_refs_json ? JSON.parse(String(row.mention_refs_json)) as
+      Pick<BotMockOutbox, "mentionMemberRefs" | "mentionOriginEventId"> : undefined
     return {
       id: String(row.id),
       botId: String(row.bot_id),
@@ -1544,6 +1594,8 @@ ${help.instruction.slice(0, 500)}
       sourceTaskId: String(row.source_task_id),
       ...((row.delivery_kind === "app_message" || row.delivery_kind === "app_sync") ? { fromApp: true as const } : {}),
       ...(row.receipt_version != null ? { receiptVersion: Number(row.receipt_version) } : {}),
+      ...(mentions ? { mentionMemberRefs: mentions.mentionMemberRefs,
+        ...(mentions.mentionOriginEventId ? { mentionOriginEventId: mentions.mentionOriginEventId } : {}) } : {}),
       ...(row.text_retry_json ? { textRetry: JSON.parse(String(row.text_retry_json)) as BotGroupTextRetry } : {}),
       ...(row.file_delivery_id
         ? {
@@ -1727,9 +1779,11 @@ ${help.instruction.slice(0, 500)}
       }
     const rows = this.rows(
       `SELECT * FROM (
-        SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested,0 AS can_retry_text,NULL AS grant_version
+        SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested,0 AS can_retry_text,NULL AS grant_version,NULL AS mention_labels
           FROM bot_mock_events e LEFT JOIN bot_tasks t ON t.id=e.task_id WHERE e.binding_id=? AND (e.created_at<? OR (e.created_at=? AND 'event-'||e.event_id<?)) ORDER BY e.created_at DESC,e.event_id DESC LIMIT 41)
-        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind IN ('app_message','app_sync') THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested,(${textRetryStatus}),grant_version FROM bot_mock_outbox WHERE binding_id=? AND COALESCE(reason_code,'') NOT IN ('app_sync_disabled','optional_withdrawn','actionable_question','action_resolved') AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
+        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind IN ('app_message','app_sync') THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested,(${textRetryStatus}),grant_version,
+          ${this.transport === "im" ? "json_extract(mention_refs_json,'$.labels')" : "NULL"}
+          FROM bot_mock_outbox WHERE binding_id=? AND COALESCE(reason_code,'') NOT IN ('app_sync_disabled','optional_withdrawn','actionable_question','action_resolved') AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
       ) ORDER BY created_at DESC,id DESC LIMIT 41`,
       [bindingId, time, time, key, bindingId, time, time, key]
     )
@@ -1741,6 +1795,10 @@ ${help.instruction.slice(0, 500)}
         id: String(row.id),
         kind: row.kind === "app" ? "user" : row.kind as "user" | "bot",
         ...(row.kind === "app" ? { fromApp: true as const } : {}),
+        ...(row.reason_code === "GROUP_MEMBER_NOT_FOUND" ? { mentionError: "成员已变化，未发送，请重新选择。" }
+          : row.reason_code === "BOT_GROUP_MENTIONS_DISABLED" ? { mentionError: "网关未启用 @，消息未发送。" }
+          : row.reason_code === "BOT_GROUP_ROUTE_INVALID" ? { mentionError: "群连接已变化，消息未发送。" } : {}),
+        ...(row.mention_labels ? { mentionLabels: JSON.parse(String(row.mention_labels)) as string[] } : {}),
         ...(row.files_json
           ? {
               files: parseBotFileDelivery(row.files_json) ?? [],

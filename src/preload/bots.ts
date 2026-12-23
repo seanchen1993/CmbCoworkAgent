@@ -109,6 +109,8 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:conversation:unlink", LOCAL_BOT_HOST_ID, botId, workId, version)
   },
   im: {
+    searchGroupMembers: (bindingId, keyword, offset) =>
+      ipcRenderer.invoke("bots:im:group-members", LOCAL_BOT_HOST_ID, bindingId, keyword, offset),
     fileStatuses: (botId, threadId, callId) => ipcRenderer.invoke("bots:im:file-statuses", LOCAL_BOT_HOST_ID, botId, threadId, callId),
     retryFile: (botId, id, bindingId) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id, bindingId),
     retryGroupText: (botId, bindingId, id) => ipcRenderer.invoke("bots:im:group-text-retry", LOCAL_BOT_HOST_ID, botId, bindingId, id),
@@ -120,9 +122,9 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:im:attach-files", LOCAL_BOT_HOST_ID, botId, id, count, chars),
     messageReply: (botId, id, messageId) =>
       ipcRenderer.invoke("bots:im:message-reply", LOCAL_BOT_HOST_ID, botId, id, messageId),
-    sendConversation: (botId, id, requestId, text, intent, inputFileIds, reference, quote) =>
+    sendConversation: (botId, id, requestId, text, intent, inputFileIds, reference, quote, mentionMemberRefs, mentionLabels) =>
       ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent, inputFileIds,
-        ...(quote ? [reference, quote] : reference ? [reference] : [])),
+        ...(mentionMemberRefs ? [reference, quote, mentionMemberRefs, mentionLabels] : quote ? [reference, quote] : reference ? [reference] : [])),
     setPublicationMode: (botId, id, mode) => ipcRenderer.invoke("bots:im:publication-mode", LOCAL_BOT_HOST_ID, botId, id, mode),
     dismissPublicationUpgrade: (botId, id) => ipcRenderer.invoke("bots:im:publication-seen", LOCAL_BOT_HOST_ID, botId, id),
     questionGroupShare: (taskId, requestId, send) =>

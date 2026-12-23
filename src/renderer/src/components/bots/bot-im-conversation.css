@@ -467,3 +467,46 @@
 .bot-im-compose-files > span { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; background: var(--bot-hover); border-radius: 10px; padding: 5px 8px; font-size: 12px; }
 .bot-im-compose-files span > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bot-im-compose-files svg { flex: none; }
+
+.bot-im-compose-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.bot-im-compose-actions:empty { display: none; }
+.bot-im-compose-actions button:disabled { opacity: .45; }
+.bot-im-compose-actions button[data-state="open"] { background: var(--bot-hover); color: var(--bot-text); }
+.bot-im-mentions {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  gap: 5px;
+  max-height: 70px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 3px 5px;
+}
+.bot-im-mentions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(100%, 210px);
+  padding: 3px 8px;
+  border-radius: 14px;
+  background: var(--bot-hover);
+  color: var(--bot-text);
+  font-size: 12px;
+}
+.bot-im-mentions button > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.bot-im-mentions button small { color: var(--bot-muted); font-size: 11px; }
+.bot-im-mentions button > svg { flex-shrink: 0; color: var(--bot-muted); }
+.bot-im-mentions button:hover > svg { color: var(--bot-text); }
+
+/* Leave room for the message when both destination and member controls are present. */
+.bot-im-compose[data-mention-toolbar] { container: im-composer / inline-size; }
+@container im-composer (width < 365px) {
+  .bot-im-compose textarea { grid-column: 1 / -1; padding: 4px 8px 0; }
+  .bot-im-compose-actions, .bot-im-compose .bot-group-send { order: 1; }
+  .bot-im-compose .bot-im-audience { order: 1; grid-column: 3; }
+  .bot-im-compose > p { order: 2; }
+}

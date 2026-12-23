@@ -1,3 +1,4 @@
+import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
 import { canReadBotFeatures } from "./mock-runtime-policy"
 import { observeHarnessFeatureCatalogReads, onHarnessFeatureCatalogChange, type CatalogFeature } from "../harness-board/feature-catalog-lifecycle"
@@ -661,14 +662,22 @@ export class LocalBotHost {
   }
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
     intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[],
-    workReference?: BotWorkReference, quote?: import("../../shared/bots/message-reply").BotImMessageReply) {
+    workReference?: BotWorkReference, quote?: import("../../shared/bots/message-reply").BotImMessageReply,
+    mentionMemberRefs?: string[], mentionLabels?: string[]) {
     this.requireRunning()
+    if (mentionLabels !== undefined && (!Array.isArray(mentionLabels) || mentionLabels.length !== mentionMemberRefs?.length ||
+        !mentionLabels.every(label => typeof label === "string" && label.trim() && label.length <= 256)))
+      throw new BotError("INVALID_INPUT", "群成员名称已变化，请重新选择。")
+    if (mentionMemberRefs !== undefined) {
+      if (intent === "app") throw new BotError("INVALID_INPUT", "请选择发送到招乎群后再 @ 群成员。")
+      this.checkGroupMentions(mentionMemberRefs)
+    }
     if (intent === "app" || intent === "sync") {
-      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference, quote))
+      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference, quote, mentionMemberRefs, mentionLabels))
       return
     }
     if (intent !== "group") throw new BotError("INVALID_INPUT", "请选择消息的发送位置。")
-    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds, workReference, quote)
+    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds, workReference, quote, mentionMemberRefs, mentionLabels)
     this.changed()
     this.wake()
   }
@@ -3719,13 +3728,58 @@ export class LocalBotHost {
     ]
   }
 
-  publishGroupMessage(taskId: string, callId: string, text: string, targetGroupId?: string, source: "app" | "zhaohu" = "app") {
+  private checkGroupMentions(refs: string[]) {
+    if (!validMentionRefs(refs)) throw new BotError("INVALID_INPUT", "请选择有效且不重复的招乎群成员。")
+    if (!botInteractionRoutes.members?.supported()) throw new BotError("CONFLICT", IM_GROUP_MENTIONS_UNAVAILABLE)
+  }
+
+  /** A group can address only its own members. Private turns reuse the existing handoff targets. */
+  private mentionDestination(taskId: string, groupId?: string) {
+    this.requireRunning()
+    const run = this.active.get(taskId)
+    if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前对话已结束。")
+    const task = this.store.getTask(taskId)
+    const proof = task.mockSource ?? task.origin.groupReplySource
+    if (proof || task.threadContext?.groupScopeId || task.origin.appGroupBindingId) {
+      if (proof?.transport !== "im" || proof.personal || (groupId && groupId !== proof.bindingId) ||
+          !this.groupReplyAllowed(task) || task.state !== "running" || task.spaceId ||
+          !["user", "mock", "work", "schedule"].includes(task.origin.kind) ||
+          (task.workId && this.store.imGateway.publicationMode(proof.bindingId) === "manual"))
+        throw new BotError("CONFLICT", "只能在已授权的当前招乎群中选择成员。")
+      return { task, id: proof.bindingId, current: true }
+    }
+    if (!groupId || !this.groupTargets(taskId).some(group =>
+      group.source === "zhaohu" && group.available && group.id === groupId))
+      throw new BotError("CONFLICT", "请选择已连接的招乎群。")
+    return { task, id: groupId, current: false }
+  }
+
+  async searchGroupMembers(taskId: string, groupId: string | undefined, keyword: string, offset: number) {
+    const members = botInteractionRoutes.members
+    if (!members?.supported()) throw new BotError("CONFLICT", IM_GROUP_MENTIONS_UNAVAILABLE)
+    const { id } = this.mentionDestination(taskId, groupId)
+    const page = await members.search(id, keyword, offset)
+    this.mentionDestination(taskId, id)
+    return page
+  }
+
+  publishGroupMessage(taskId: string, callId: string, text: string, targetGroupId?: string, source: "app" | "zhaohu" = "app", mentionMemberRefs?: string[]) {
     this.requireRunning()
     const run = this.active.get(taskId)
     if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前群任务已结束")
+    if (mentionMemberRefs !== undefined) {
+      if (source !== "zhaohu") throw new BotError("INVALID_INPUT", "仅招乎群支持 @ 招乎成员。")
+      this.checkGroupMentions(mentionMemberRefs)
+      const target = this.mentionDestination(taskId, targetGroupId)
+      if (target.current) {
+        const receipt = this.store.im.publishMention(target.task, callId, text, mentionMemberRefs)
+        this.changed()
+        return receipt
+      }
+    }
     if (source === "zhaohu") {
       if (!targetGroupId) throw new BotError("INVALID_INPUT", "请选择交办的招乎群")
-      const receipt = this.store.handoffImGroup(taskId,callId,targetGroupId,text)
+      const receipt = this.store.handoffImGroup(taskId,callId,targetGroupId,text,mentionMemberRefs)
       this.changed()
       this.wake()
       return receipt

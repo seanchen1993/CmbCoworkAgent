@@ -1,0 +1,128 @@
+/** Production group composer and draft persistence with a synthetic Zhaohu directory. */
+import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import { mkdir, readFile } from "node:fs/promises"
+import { resolve, join } from "node:path"
+import { build } from "esbuild"
+import { chromium } from "playwright"
+import { compile } from "@tailwindcss/node"
+import { Scanner } from "@tailwindcss/oxide"
+
+async function main() {
+  const renderer = resolve("src/renderer/src")
+  const stylesheet = await compile(await readFile(join(renderer, "index.css"), "utf8"), { base: renderer, onDependency() {} })
+  const files = ["bots/ImGroupComposer", "bots/ImGroupMemberPicker", "ui/popover", "ui/dropdown-menu"]
+  const styles = stylesheet.build(new Scanner({}).scanFiles(await Promise.all(files.map(async name => ({
+    content: await readFile(join(renderer, "components", name + ".tsx"), "utf8"), extension: "tsx"
+  }))))) + await readFile(join(renderer, "components/bots/bots.css"), "utf8") +
+    await readFile(join(renderer, "components/bots/bot-im-conversation.css"), "utf8")
+  const bundle = await build({
+    stdin: { resolveDir: renderer, loader: "tsx", contents: `
+      import { createRoot } from "react-dom/client"
+      import { ImGroupComposer } from "./components/bots/ImGroupComposer"
+      const root = createRoot(document.getElementById("root"))
+      const people = Array.from({length: 43}, (_, i) => ({
+        memberRef: (i+1).toString(16).padStart(64, '0'),
+        name: ["李明", "李明", "林夏", "周晓芸", "测试超长名称".repeat(10), "吴晓", "郑佩珊"][i] || "协作成员 " + (i + 1),
+        role: i === 2 ? "owner" : i === 3 ? "admin" : "member",
+        nickname: ["开发一组", "测试组"][i]
+      }))
+      const state = window.fixture = {searches:[], sent:[], unavailable:false}
+      const client = {hostId: "host", im: {
+        searchGroupMembers: async (id, keyword, offset) => {
+          state.searches.push({id, keyword, offset})
+          if (state.unavailable) throw Error("当前网关未启用招乎群成员 @ 功能，请升级或联系管理员。")
+          const list = people.filter(m => m.name.includes(keyword) || m.nickname?.includes(keyword))
+          return {members: list.slice(offset, offset + 20), hasMore: list.length > offset + 20}
+        },
+        sendConversation: async (...args) => state.sent.push(args),
+        attachFiles: async () => [], setPublicationMode: async () => {}
+      }}
+      state.render = (id="room", intent="sync", version=1) => root.render(<ImGroupComposer
+        client={client} key={JSON.stringify([id, intent, version])}
+        conversation={{id, botId:"bot", bindingVersion:version, connected:true, state:"active",
+          title:"产品协作群", publicationMode:intent === "sync" ? "sync_conversation" : "manual"}}
+        intent={intent}
+      />)
+      state.render()
+    ` },
+    bundle: true, write: false, jsx: "automatic", alias: { "@": renderer },
+    define: { "process.env.NODE_ENV": '"production"' }
+  })
+  const browser = await chromium.launch({ headless: true, ...(!existsSync(chromium.executablePath()) && { channel: "chrome" }) })
+  try {
+    const shots = process.env.BOT_MENTION_SCREENSHOTS
+    if (shots) await mkdir(shots, { recursive: true })
+    for (const width of [850, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 555 }, deviceScaleFactor: 1.5 })
+      page.setDefaultTimeout(5000)
+      const errors: string[] = []
+      page.on("pageerror", e => errors.push(e.message))
+      await page.route("**/*", r => r.abort())
+      await page.route("https://fixture.test/", r => r.fulfill({contentType:"text/html",body:
+        '<!doctype html><html lang="zh-CN"><body><main class="bot-work-question-dialog"><div style="display:flex;flex-direction:column;justify-content:flex-end;height:100vh" id="root"></div></main></body></html>'}))
+      await page.goto("https://fixture.test/")
+      await page.addStyleTag({ content: styles })
+      await page.addScriptTag({ content: bundle.outputFiles[0].text })
+      const text = page.locator("textarea")
+      const trigger = page.getByRole("button", {name:"提醒招乎群成员"})
+      const search = page.getByRole("combobox")
+      const options = page.getByRole("option")
+      const done = page.getByRole("button", {name:"完成"})
+      await text.fill("请核对上线清单 ")
+      assert.equal(await page.evaluate(() => (window as any).fixture.searches.length),0)
+      await text.press("@")
+      await options.first().waitFor()
+      await search.press("ArrowDown")
+      await search.press("Enter")
+      await page.getByRole("button", {name:"已选 1/10"}).waitFor()
+      assert.equal(await options.nth(0).getAttribute("aria-selected"), "true")
+      assert.equal(await options.nth(1).getAttribute("aria-selected"), "false")
+      await page.mouse.move(0,0)
+      if (shots) await page.screenshot({ path: join(shots, "picker-"+width+".png"), animations:"disabled" })
+      await page.getByRole("button", {name:"下一页"}).click()
+      await options.filter({hasText:"协作成员 21"}).click()
+      await search.fill("成员 43")
+      await options.filter({hasText:"协作成员 43"}).click()
+      await page.getByRole("button", {name:"已选 3/10"}).click()
+      assert.equal(await options.count(),3)
+      await options.nth(1).click()
+      await done.click()
+      await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA")
+      assert.equal((await text.inputValue()).includes("@"),false)
+      if (shots) await page.screenshot({ path: join(shots, "chosen-"+width+".png"), animations:"disabled" })
+      await page.getByRole("button", {name:"取消提醒 协作成员 43"}).click()
+      await text.press("Enter")
+      await page.waitForFunction(() => (window as any).fixture.sent.length === 1)
+      assert.deepEqual(await page.evaluate(() => (window as any).fixture.sent[0][8]), ["1".padStart(64, "0")])
+      assert.deepEqual(await page.evaluate(() => (window as any).fixture.sent[0][9]), ["李明"])
+      assert.equal(await page.getByRole("group", {name:"提醒对象"}).count(), 0)
+      await trigger.click()
+      await options.first().waitFor()
+      for (let i=0;i<10;i++) await options.nth(i).click()
+      assert.equal(await options.nth(10).isDisabled(),true)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+      await page.keyboard.press("Escape")
+      await page.evaluate(() => (window as any).fixture.render("other", "app"))
+      await page.getByText("在 App 讨论").waitFor()
+      assert.equal(await trigger.count(),0)
+      assert.equal(await page.getByRole("group", {name:"提醒对象"}).count(),0)
+      await page.getByRole("button", {name:"发群方式"}).click()
+      await page.getByRole("menuitem", {name:/仅这条发到群/}).click()
+      await page.evaluate(() => (window as any).fixture.unavailable = true)
+      await trigger.click()
+      await page.getByText(/当前网关未启用/).waitFor()
+      await page.keyboard.press("Escape")
+      await page.evaluate(() => (window as any).fixture.render("room", "sync", 2))
+      await page.getByText(/群连接已变化/).waitFor()
+      await page.getByRole("button", { name: "取消提醒 李明 · 开发一组" }).click()
+      await page.getByText(/群连接已变化/).waitFor()
+      await text.fill("换群后重新选择")
+      assert.equal(await page.locator('button[type="submit"]').isDisabled(),true)
+      assert.deepEqual(errors, [])
+      await page.close()
+    }
+    console.log("PASS: Zhaohu mentions, search, page selection, cap, keyboard, draft isolation, unavailability and stale bindings")
+  } finally { await browser.close() }
+}
+main().catch(error => { console.error(error); process.exitCode = 1 })

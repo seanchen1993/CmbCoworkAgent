@@ -1,3 +1,5 @@
+import { ImGroupMemberPicker } from "./ImGroupMemberPicker"
+import type { BotImGroupMember } from "../../../../shared/bots/im-mentions"
 import { WorkReferenceChip } from "./BotWorkReference"
 import { useEffect, useRef, useState } from "react"
 import { ArrowUp, Check, ChevronDown, FileText, Loader2, Plus, Reply, Send, UsersRound, X } from "lucide-react"
@@ -23,7 +25,9 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const [directOnce, setDirectOnce] = useState(false)
+  const form = useRef<HTMLFormElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
+  const [picker, setPicker] = useState<{ at?: number } | null>(null)
   const mounted = useRef(false)
   useEffect(() => {
     mounted.current = true
@@ -51,11 +55,32 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
   const label = reference ? "询问进展，或补充要求…" : destination === "app" ? `给 ${botName} 发消息…` : `发到「${conversation.title}」`
   const offline = destination === "group" && !conversation.connected
   const busy = saving || draft.sending
-  const canSend = !busy && !offline && !staleQuote && (!!draft.text.trim() || !!draft.attachments.length)
+  const selection = draft.imMembers
+  const search = client.im?.searchGroupMembers
+  const staleMembers = selection && (selection.bindingId !== conversation.id || selection.bindingVersion !== conversation.bindingVersion)
+  const memberError = !selection ? "" : staleMembers ? "群连接已变化，请移除后重新选择提醒对象。"
+    : destination === "app" ? "在 App 讨论不会提醒群成员。请先选择“仅这条发到群”，或移除提醒对象。"
+    : !search ? "当前版本不支持 @ 招乎群成员，请升级或移除提醒对象。"
+    : !draft.text.trim() && draft.attachments.length ? "请填写要发给群成员的消息。" : ""
+  const canSend = !busy && !offline && !staleQuote && !memberError && (!!draft.text.trim() || !!draft.attachments.length)
+  const canPick = destination !== "app" && conversation.connected && !staleMembers && !busy && !!search
+
+  function selectMembers(members: BotImGroupMember[]) {
+    const at = picker?.at
+    // Keep a literal @ on dismissal. Only an explicit choice creates a recipient.
+    const consume = at !== undefined && draft.text[at] === "@"
+    useBotGroupDrafts.getState().edit(key, {
+      imMembers: members.length ? {
+        ...(selection ?? { bindingId: conversation.id, bindingVersion: conversation.bindingVersion }), members
+      } : undefined,
+      ...(consume ? { text: draft.text.slice(0, at) + draft.text.slice(at + 1) } : {})
+    })
+    if (consume) setPicker({})
+  }
   async function send() {
     if (!canSend) return
     setError("")
-    await sendImGroupDraft(client, conversation.botId, conversation.id, intent, directOnce)
+    await sendImGroupDraft(client, conversation.botId, conversation.id, intent, directOnce, conversation.bindingVersion)
     if (mounted.current && !useBotGroupDrafts.getState().drafts[key]?.error) {
       setDirectOnce(false)
     }
@@ -89,7 +114,8 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
     finally { if (mounted.current) { setSaving(false); input.current?.focus() } }
   }
   return (
-    <form className="bot-group-composer bot-im-compose" aria-label={label}
+    <form ref={form} className="bot-group-composer bot-im-compose" aria-label={label}
+      data-mention-toolbar={!!mode && !!search && destination !== "app" || undefined}
       onSubmit={event => { event.preventDefault(); void send() }}>
       {reference && <WorkReferenceChip reference={reference} disabled={busy || !!retryIntent} onClear={() => {
         useBotGroupDrafts.getState().edit(key, { workReference: undefined })
@@ -121,10 +147,34 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
             onClick={() => useBotGroupDrafts.getState().edit(key, {attachments: draft.attachments.filter((_, n) => n !== i)})}><X size={14}/></button>
         </span>)}
       </div>}
-      {client.im?.attachFiles && <button className="bot-icon-button" type="button" aria-label="添加文件" title="添加文件"
-        disabled={busy || draft.attachments.length >= MAX_ATTACHMENT_PICKER_FILES} onClick={() => void attach()}><Plus size={19}/></button>}
+      {selection && <div className="bot-im-mentions" aria-label="提醒对象" role="group">
+        {selection.members.map(member => <button key={member.memberRef} type="button" disabled={busy}
+          title={member.nickname ? member.name + " · " + member.nickname : member.name}
+          aria-label={`取消提醒 ${member.name}${member.nickname ? " · " + member.nickname : ""}`}
+          onClick={() => selectMembers(selection.members.filter(m => m.memberRef !== member.memberRef))}>
+          <span>@{member.name}{member.nickname && member.nickname !== member.name && <small> · {member.nickname}</small>}</span>
+          <X size={12} aria-hidden />
+        </button>)}
+      </div>}
+      <div className="bot-im-compose-actions">
+        {client.im?.attachFiles && <button className="bot-icon-button" type="button" aria-label="添加文件" title="添加文件"
+          disabled={busy || draft.attachments.length >= MAX_ATTACHMENT_PICKER_FILES} onClick={() => void attach()}><Plus size={19}/></button>}
+        {destination !== "app" && search && <ImGroupMemberPicker
+          anchor={form} bindingId={conversation.id} search={search} selected={selection?.members ?? []}
+          disabled={!canPick} open={!!picker && canPick} onChange={selectMembers}
+          onOpenChange={open => setPicker(open ? {} : null)}
+          onDone={() => input.current?.focus({ preventScroll: true })} />}
+      </div>
       <textarea ref={input} rows={1} maxLength={30000} aria-label={label} placeholder={offline ? "招乎离线，可以先写草稿" : label}
-        value={draft.text} onChange={event => useBotGroupDrafts.getState().edit(key, { text: event.target.value })}
+        value={draft.text} onChange={event => {
+          const { value, selectionStart } = event.target
+          const at = selectionStart - 1
+          const native = event.nativeEvent as InputEvent
+          if (canPick && !native.isComposing && native.data === "@" &&
+              (at === 0 || !/[a-zA-Z0-9._+-]/.test(value[at - 1])) && !value.slice(selectionStart).trim())
+            setPicker({ at })
+          useBotGroupDrafts.getState().edit(key, { text: value })
+        }}
         onKeyDown={event => {
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
             event.preventDefault()
@@ -152,13 +202,14 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
             {value === mode && !directOnce && <Check size={15} aria-label="已选"/>}
           </DropdownMenuItem>)}
           {intent === "app" && <><DropdownMenuSeparator/><DropdownMenuItem disabled={!conversation.connected}
-            onSelect={() => { setDirectOnce(!directOnce); input.current?.focus() }}><Send size={15}/>{directOnce ? "取消本条发群" : "仅这条发到群"}</DropdownMenuItem></>}
+            onSelect={() => { setDirectOnce(!directOnce); input.current?.focus() }}><Send size={15}/><span>{directOnce ? "取消本条发群" : "仅这条发到群"}
+              {search && !directOnce && <small>可 @ 招乎群成员</small>}</span></DropdownMenuItem></>}
         </DropdownMenuContent>
       </DropdownMenu>}
       <button className="bot-group-send" type="submit" aria-label={label} title={label} disabled={!canSend}>
         {draft.sending ? <Loader2 size={17} className="animate-spin"/> : <ArrowUp size={18}/>}
       </button>
-      {(draft.error || draft.storageError || error) && <p role="alert">{error || draft.error || draft.storageError}</p>}
+      {(memberError || draft.error || draft.storageError || error) && <p role="alert">{memberError || error || draft.error || draft.storageError}</p>}
       {destination === "sync" && !conversation.connected && <p role="status">连接恢复后，消息和附件会同步到群。</p>}
     </form>
   )

@@ -1,3 +1,4 @@
+import { MAX_GROUP_MENTIONS, isMemberRef } from "../../../shared/bots/im-mentions"
 import { botWorkReferenceSchema, type BotWorkReference } from "../../../shared/bots/work-reference"
 import { isBotImMessageReply, type BotImMessageReply } from "../../../shared/bots/message-reply"
 import { z } from "zod"
@@ -15,10 +16,22 @@ import {
 
 const identifier = z.string().min(1).max(128)
 const imReply = z.custom<BotImMessageReply>(isBotImMessageReply).optional()
+const memberRef = z.custom<string>(isMemberRef)
+const imMembers = z.object({
+  bindingId: z.string().min(1),
+  bindingVersion: z.number().int().positive().optional(),
+  members: z.array(z.object({
+    memberRef, name: z.string().min(1).max(256), nickname: z.string().max(256).optional(),
+    role: z.enum(["owner", "admin", "member"])
+  })).min(1).max(MAX_GROUP_MENTIONS)
+})
+export type ImMentionSelection = z.infer<typeof imMembers>
+
 const savedDraft = botDraftContentSchema.extend({
-  version: z.literal(1),
+  version: z.union([z.literal(1), z.literal(2)]),
   workReference: botWorkReferenceSchema.optional(),
   imReply,
+  imMembers: imMembers.optional(),
   targets: z.array(identifier).max(8).nullable(),
   replyTo: z
     .object({
@@ -50,6 +63,7 @@ const savedDraft = botDraftContentSchema.extend({
       workReference: botWorkReferenceSchema.optional(),
       imReply,
       referenceInParent: z.literal(true).optional(),
+      mentionMemberRefs: z.array(memberRef).min(1).max(MAX_GROUP_MENTIONS).optional(),
       imIntent: z.enum(["app", "sync", "group"]).optional(),
       literalAttachments: z.literal(true).optional(),
       attachmentSubmission: z.object({
@@ -79,12 +93,17 @@ const savedDraft = botDraftContentSchema.extend({
 })
 export type SavedGroupDraft = Omit<z.input<typeof savedDraft>, "version">
 
+// Older clients must not restore a mention draft as an ordinary unaddressed post.
+function draftVersion(draft: SavedGroupDraft): 1 | 2 {
+  return draft.imMembers || draft.request?.mentionMemberRefs?.length ? 2 : 1
+}
+
 export function switchGroupReference(key: string, current: SavedGroupDraft, target: BotWorkReference) {
   const revision = current.revision
-  const active = { ...current, version: 1 as const, request: null }
+  const active = { ...current, version: draftVersion(current), request: null }
   const empty = { version: 1 as const, text: "", attachments: [], mentions: [], replyTo: null, targets: null, request: null, revision }
   return switchReferencedDraft<z.input<typeof savedDraft>>(prefix + key, savedDraft, active, empty,
-    Boolean(current.text || current.attachments.length || current.replyTo || current.imReply), target)
+    Boolean(current.text || current.attachments.length || current.replyTo || current.imReply || current.imMembers), target)
 }
 
 /** Same per-conversation local storage strategy as the original pending-message queue.
@@ -94,13 +113,13 @@ export function switchGroupReference(key: string, current: SavedGroupDraft, targ
 export function saveGroupDraft(key: string, draft: SavedGroupDraft): string | null {
   return saveBotDraftRecord(
     prefix + key,
-    { ...draft, version: 1 as const },
+    { ...draft, version: draftVersion(draft) },
     savedDraft,
     !draft.text &&
       !draft.attachments.length &&
       draft.targets === null &&
       !draft.request &&
-      !draft.workReference && !draft.replyTo && !draft.imReply
+      !draft.workReference && !draft.replyTo && !draft.imReply && !draft.imMembers
   )
 }
 

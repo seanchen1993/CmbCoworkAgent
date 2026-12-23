@@ -1,3 +1,4 @@
+import { isMemberRef } from "../../../shared/bots/im-mentions"
 import { canSkipBlankQuestions } from "../../../shared/user-input-options"
 import { botInteractionRoutes, type WorkInputImReference } from "./bot-interaction-route"
 import { botImCardRoute, type BotImBinding } from "../../../shared/bots/im-channel"
@@ -706,6 +707,13 @@ export class ImRemoteUserInputService {
       if (this.isStillPending(session)) route.onQuestionUndeliverable?.(request.requestId)
       return
     }
+    // The answer can arrive before the send acknowledgement, while the gateway is resolving a mention.
+    // In that case questionIndex is already past the last question and no fallback should be sent.
+    if (session.pendingCardOutcome || !this.isStillPending(session)) {
+      if (carded) this.resolveCardFor(session, session.pendingCardOutcome ?? "已在桌面处理")
+      this.removeSession(request.requestId)
+      return
+    }
     const notice = buildImProactiveReplies({
       deliveryId: `user-input-request:${request.requestId}:0`,
       conversationKey: route.conversationKey,
@@ -812,6 +820,8 @@ export class ImRemoteUserInputService {
     const interaction = await this.dependencies.cards.publish({
       kind: "user_input",
       botEventId: session.route.botEventId,
+      ...(session.route.kind === "group" && session.route.botEventId && !session.request.kind && isMemberRef(session.route.senderId)
+        ? { mentionMemberRefs: [session.route.senderId] } : {}),
       botBindingRef: session.route.botBindingRef,
       threadId: session.route.threadId,
       principalId: session.route.principalId,

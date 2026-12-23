@@ -272,6 +272,8 @@ export type BotTaskOrigin = {
         sourceThreadId?: string
       }
       mentions?: BotMessageMention[]
+      /** Display snapshots only. Only the binding-scoped outbox references address a notification. */
+      mentionLabels?: string[]
       /** Exact picker/drop receipts accepted with this request; text alone grants nothing. */
       inputFileIds?: string[]
       /** Visual receipts selected by the desktop user, including documents with embedded images. */

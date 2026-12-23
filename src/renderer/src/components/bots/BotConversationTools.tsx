@@ -1,3 +1,4 @@
+import { ImMentionLabels } from "./ImMentionLabels"
 import { isBotContinuationReceipt } from "../../../../shared/bots/turn-feedback"
 import { botGroupReceipt } from "@/lib/bot-group-receipt"
 import { AttachmentReceipt, MessageImageGallery } from "@/components/chat/MessageImageGallery"
@@ -344,6 +345,8 @@ export function BotConversationTools({
     (message: Message, text: string, cards?: boolean) => {
       if (groupId) return text
       const origin = taskByMessage.get(message.id)?.origin
+      if (originBindingId && origin?.kind === "user" && origin.mentionLabels?.length)
+        return <><ImMentionLabels labels={origin.mentionLabels} />{text}</>
       if (origin?.kind !== "user" || !origin.mentions?.length) return text
       const { mentions, reason } = projectPrivateBotMentions(origin, message.content, text, cards)
       if (reason && !mentionProjectionWarnings.current.has(message.id)) {
@@ -393,7 +396,7 @@ export function BotConversationTools({
       nodes.push(text.slice(offset))
       return <>{nodes}</>
     },
-    [groupId, taskByMessage, bots, groups, onOpenBot, onOpenGroup]
+    [groupId, originBindingId, taskByMessage, bots, groups, onOpenBot, onOpenGroup]
   )
   const deliveredReferences = useMemo(
     () => botDeliveredFileReferences(threadId ? context.getThreadState(threadId).messages : []),

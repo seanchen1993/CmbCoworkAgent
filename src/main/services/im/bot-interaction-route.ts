@@ -48,7 +48,18 @@ interface ThreadRoutes {
   route?: BotInteractionRoute
   forQuestion?: () => BotInteractionRoute | undefined
 }
+interface GroupMembers {
+  supported: () => boolean
+  search: (bindingId: string, keyword: string, offset: number) => Promise<import("../../../shared/bots/im-mentions").BotImGroupMemberPage>
+}
+
 class BotInteractionRoutes {
+  members?: GroupMembers
+  setGroupMembers(handler: GroupMembers): () => void {
+    this.members = handler
+    return () => { if (this.members === handler) this.members = undefined }
+  }
+
   private bindingListeners = new Set<(bindingId: string, spaceId?: string) => void>()
   onBindingInvalidated(listener: (bindingId: string, spaceId?: string) => void): () => void {
     this.bindingListeners.add(listener)

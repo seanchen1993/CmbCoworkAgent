@@ -121,6 +121,7 @@ export class ImCardPublisher {
     expiresAt?: number
     botEventId?: string
     botBindingRef?: string
+    mentionMemberRefs?: string[]
     onRegistered?: (tag: string) => void
     build: (tag: string) => CardComponent[]
   }): Promise<ImCardInteraction | null> {
@@ -164,6 +165,8 @@ export class ImCardPublisher {
         tag: interaction.tag,
         kind: input.kind,
         ...(input.botEventId ? { botEventId: input.botEventId } : {}),
+        ...(input.mentionMemberRefs && this.dependencies.gateway.supportsGroupMentions?.()
+          ? { mentionMemberRefs: input.mentionMemberRefs } : {}),
         ...(input.botBindingRef ? { botBindingRef: input.botBindingRef } : {}),
         content: input.build(interaction.tag)
       }
