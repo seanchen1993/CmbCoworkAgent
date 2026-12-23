@@ -33,10 +33,8 @@ it("only overrides the gateway, preserving the Bot data root and Electron profil
   }
 })
 
-it("binds and exchanges group and DM text over the desktop protocol, retaining rooms after restarting dev", async () => {
-  const root = await mkdtemp(join(tmpdir(), "zhaohu-dev-"))
-  cleanup.push(() => rm(root, { recursive: true, force: true }))
-  const connect = async () => {
+function devConnector(root: string) {
+  return async () => {
     const mock = await startDevZhaohu(root)
     const received: string[] = []
     let busy = true
@@ -85,6 +83,12 @@ it("binds and exchanges group and DM text over the desktop protocol, retaining r
       )
     return { client, platform, received, mock }
   }
+}
+
+it("binds and exchanges group and DM text over the desktop protocol, retaining rooms after restarting dev", async () => {
+  const root = await mkdtemp(join(tmpdir(), "zhaohu-dev-"))
+  cleanup.push(() => rm(root, { recursive: true, force: true }))
+  const connect = devConnector(root)
   const { client, platform, received, mock } = await connect()
   expect((await fetch(mock.url)).status).toBe(200)
   expect((await platform("payments", "hello", "https://unrelated.invalid")).status).toBe(403)
@@ -131,4 +135,65 @@ it("binds and exchanges group and DM text over the desktop protocol, retaining r
   })
   expect((await next.platform("payments", "已解绑")).status).toBe(400)
   expect((await (await next.platform("payments")).json()).messages).toHaveLength(4)
+})
+
+it("creates a mock group without a pairing code, keeps it selectable after restart and routes only to that group", async () => {
+  const root = await mkdtemp(join(tmpdir(), "zhaohu-create-"))
+  cleanup.push(() => rm(root, { recursive: true, force: true }))
+  const connect = devConnector(root)
+  const { client, platform, mock, received } = await connect()
+  expect(client.supportsGroupCreation()).toBe(true)
+  const base = { action: "create", kind: "group", label: "需求助手", botId: "sample" } as const
+  const reservation = { ...base, provision: true } as const
+  const pending = (await client.botBindingCommand(reservation, "create-new")) as BotImBinding
+  expect(pending.instruction).toBeUndefined()
+  expect(await client.botBindingCommand(reservation, "create-new")).toEqual(pending)
+  const manual = (await client.botBindingCommand(base, "manual")) as BotImBinding
+  expect(manual.instruction).toBeTruthy()
+  const create = {
+    action: "create_group" as const,
+    bindingId: pending.id,
+    expectedVersion: pending.version,
+    groupName: "客户经营报表协作群",
+    members: [{ name: "同事", openId: "test-member" }]
+  }
+  await expect(client.botBindingCommand({ ...create, bindingId: manual.id })).rejects.toThrow()
+  await expect(client.botBindingCommand({ ...create, members: [{ name: "同事", openId: "" }] })).rejects.toThrow()
+  await expect(client.botBindingCommand({ ...create, expectedVersion: 2 })).rejects.toThrow()
+  const active = (await client.botBindingCommand(create)) as BotImBinding
+  expect(active).toMatchObject({ id: pending.id, state: "active", kind: "group", peerLabel: create.groupName })
+  await expect(client.botBindingCommand(create)).rejects.toThrow()
+  const room = active.conversationKey!
+  const list = async (url: string) => (await fetch(url + "rooms")).json()
+  expect(await list(mock.url)).toContainEqual([room, create.groupName])
+  expect(JSON.stringify(await list(mock.url))).not.toContain("test-member")
+  const welcome = {
+    schemaVersion: 1 as const,
+    deliveryId: "welcome",
+    idempotencyKey: "welcome:reply:0",
+    conversationKey: room,
+    segment: { index: 0, count: 1 },
+    message: { type: "markdown" as const, content: "大家好，我是需求助手 👋" }
+  }
+  await client.submitReply(welcome)
+  await client.submitReply(welcome)
+  expect((await platform(room, "今天进展如何")).ok).toBe(true)
+  const expected = [
+    { sender: "Bot", text: welcome.message.content },
+    { sender: "群成员", text: "今天进展如何" },
+    { sender: "Bot", text: "已收到：今天进展如何" }
+  ]
+  await vi.waitFor(async () => {
+    expect((await (await platform(room)).json()).messages).toEqual(expected)
+  }, { timeout: 3500 })
+  expect(received).toEqual(["今天进展如何"])
+  expect((await (await platform("dm")).json()).messages).toEqual([])
+  expect((await (await platform("payments")).json()).messages).toEqual([])
+  await cleanup.pop()!()
+  const next = await connect()
+  expect(await list(next.mock.url)).toContainEqual([room, create.groupName])
+  expect((await (await next.platform(room)).json()).messages).toEqual(expected)
+  await next.client.botBindingCommand({ action: "revoke", bindingId: active.id, expectedVersion: active.version })
+  expect((await next.platform(room, "已解绑")).ok).toBe(false)
+  expect((await next.platform(room, manual.instruction)).ok).toBe(true)
 })

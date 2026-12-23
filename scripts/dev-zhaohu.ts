@@ -7,15 +7,13 @@ import { WebSocketServer, type WebSocket } from "ws"
 import { MockImGateway } from "../src/main/services/im/mock-gateway"
 import { assertRemoteImReplyV1 } from "../src/shared/im-gateway-contract"
 import { BOT_IM_FILE_EXTENSION, BOT_IM_FILE_MAX_BYTES, BOT_IM_FILE_CHUNK_BYTES, type BotImFileCommand } from "../src/shared/bots/im-file"
-import type { BotImBinding, BotImCommand } from "../src/shared/bots/im-channel"
+import { BOT_IM_EXTENSION, type BotImBinding, type BotImCommand } from "../src/shared/bots/im-channel"
+import { BOT_GROUP_CREATE_EXTENSION, GROUP_OPEN_ID, MAX_GROUP_INVITEES } from "../src/shared/bots/im-create-group"
 import { getCmbCoworkAgentDataRoot } from "../src/main/app-data-root"
 
 const principal = "zhaohu-dev-owner"
-const rooms = new Map([
-  ["dm", "本人私聊"],
-  ["payments", "支付协作群 · 模拟"],
-  ["operations", "运营协作群 · 模拟"]
-])
+const validName = (s: unknown): s is string =>
+  typeof s === "string" && !!s.trim() && s.length <= 100 && !/\p{Cc}/u.test(s)
 
 /** Development process only. The Electron desktop still speaks its normal gateway protocol. */
 export async function startDevZhaohu(root: string) {
@@ -26,6 +24,19 @@ export async function startDevZhaohu(root: string) {
     CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY, room TEXT, sender TEXT, text TEXT, receipt TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS files(receipt TEXT PRIMARY KEY, room TEXT NOT NULL, name TEXT NOT NULL, bytes BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS messages_room ON messages(room,seq);`)
+  // A simulated room survives disconnection and may be bound again. Only load
+  // room names and keys from this profile, never copy private member identities.
+  const rooms = new Map([
+    ["payments", "支付协作群 · 模拟"],
+    ["operations", "运营协作群 · 模拟"],
+    ["dm", "本人私聊"]
+  ])
+  for (const row of db.prepare(
+    "SELECT json_extract(data,'$.conversationKey') AS room, json_extract(data,'$.peerLabel') AS name " +
+    "FROM bindings WHERE json_extract(data,'$.conversationKey') GLOB 'dev-group-*' ORDER BY seq"
+  ).iterate()) {
+    if (typeof row.room === "string" && validName(row.name)) rooms.set(row.room, row.name)
+  }
   const key = randomBytes(24).toString("hex")
   const token = randomBytes(24).toString("hex")
   const leases = new MockImGateway()
@@ -57,8 +68,15 @@ export async function startDevZhaohu(root: string) {
       }
     }
     if (c.action === "create") {
+      if (c.provision !== undefined && (c.provision !== true || c.kind !== "group"))
+        throw new Error("仅群聊支持自动接入")
       const prior = decode(db.prepare("SELECT data FROM bindings WHERE operation=?").get(op))
-      if (prior) return prior
+      if (prior) {
+        if (prior.botId !== c.botId || prior.kind !== c.kind || prior.label !== c.label ||
+            (prior.state === "pending" && (prior.instruction === undefined) !== Boolean(c.provision)))
+          throw new Error("绑定请求与原操作不一致")
+        return prior
+      }
       const b: BotImBinding = {
         id: randomUUID(),
         kind: c.kind,
@@ -69,7 +87,7 @@ export async function startDevZhaohu(root: string) {
         conversationKey: null,
         createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 600000).toISOString(),
-        instruction: "/绑定Bot " + randomBytes(18).toString("base64url")
+        ...(c.provision ? {} : { instruction: "/绑定Bot " + randomBytes(18).toString("base64url") })
       }
       db.prepare("INSERT INTO bindings(operation,id,bot,data) VALUES(?,?,?,?)").run(
         op,
@@ -80,6 +98,21 @@ export async function startDevZhaohu(root: string) {
       return b
     }
     const b = lookup(c.bindingId)
+    if (c.action === "create_group") {
+      // Only a fresh, code-less group reservation can be activated this way.
+      if (!b || b.kind !== "group" || b.instruction !== undefined || b.state !== "pending" ||
+          b.version !== c.expectedVersion || Date.parse(b.expiresAt) <= Date.now())
+        throw new Error("建群请求已失效")
+      if (!validName(c.groupName) || !Array.isArray(c.members) || c.members.length > MAX_GROUP_INVITEES ||
+          c.members.some(m => typeof m?.openId !== "string" || !GROUP_OPEN_ID.test(m.openId) || !validName(m.name)))
+        throw new Error("请检查群名称及成员信息")
+      const room = "dev-group-" + b.id
+      const name = c.groupName.trim()
+      const group: BotImBinding = { ...b, state: "active", conversationKey: room, peerLabel: name }
+      save(group)
+      rooms.set(room, name)
+      return group
+    }
     if (c.action !== "revoke" || !b) throw new Error("绑定不存在")
     if (b.state === "revoked" && b.version === c.expectedVersion + 1) return b
     if (b.version !== c.expectedVersion) throw new Error("绑定已变更")
@@ -176,6 +209,7 @@ export async function startDevZhaohu(root: string) {
     flushInbound()
   }
   connections.on("connection", (peer) => {
+    let canCreateGroup = false
     if (active) active.peer.terminate()
     const { session } = leases.connectSession({ principalId: principal })
     active = { peer, sessionId: session.sessionId }
@@ -234,17 +268,22 @@ export async function startDevZhaohu(root: string) {
         const result = (type: string, body: unknown) => send(peer, type, body, commandId)
         switch (frame.type) {
           case "HELLO":
+            canCreateGroup = Array.isArray(p.protocolExtensions) && p.protocolExtensions.includes(BOT_IM_EXTENSION)
+              && p.protocolExtensions.includes(BOT_GROUP_CREATE_EXTENSION)
             return result("WELCOME", {
               sessionId: session.sessionId,
               principalId: principal,
               serverTime: new Date().toISOString(),
               heartbeatIntervalSeconds: 30,
-              protocolExtensions: ["bot-channel-v1", "markdown-reply-v1", BOT_IM_FILE_EXTENSION]
+              protocolExtensions: [BOT_IM_EXTENSION, "markdown-reply-v1", BOT_IM_FILE_EXTENSION,
+                ...(canCreateGroup ? [BOT_GROUP_CREATE_EXTENSION] : [])]
             })
           case "SYNC_REQUEST":
             result("SYNC_STATE", { routes: [] })
             return flushInbound()
           case "BOT_BINDING_COMMAND":
+            if (!canCreateGroup && (p.action === "create_group" || p.provision !== undefined))
+              return result("ERROR", { reasonCode: "BOT_GROUP_CREATE_DISABLED", message: "未协商建群能力" })
             return result("BOT_BINDING_RESULT", bindingCommand(p, frame.commandId))
           case "BOT_FILE_COMMAND": return result("BOT_FILE_RESULT", fileCommand(p))
           case "EVENT_ACK":
@@ -325,6 +364,10 @@ export async function startDevZhaohu(root: string) {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(page)
       return
     }
+    if (req.method === "GET" && url.pathname === base + "rooms") {
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify([...rooms]))
+      return
+    }
     const room = url.searchParams.get("room") || ""
     if (req.method === "GET" && rooms.has(room) && url.pathname === base + "file") {
       const file = db.prepare("SELECT name,bytes FROM files WHERE room=? AND receipt=?").get(room, url.searchParams.get("id"))
@@ -367,7 +410,7 @@ export async function startDevZhaohu(root: string) {
         .reverse()
       res
         .writeHead(200, { "Content-Type": "application/json" })
-        .end(JSON.stringify({ connected: !!active, bot: byRoom(room)?.label, messages }))
+        .end(JSON.stringify({ connected: !!active, bot: byRoom(room)?.label, roomCount: rooms.size, messages }))
     } catch (e) {
       res.writeHead(400).end(e instanceof Error ? e.message : "发送失败")
     }
