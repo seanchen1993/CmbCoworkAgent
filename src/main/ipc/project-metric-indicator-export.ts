@@ -383,12 +383,17 @@ export function projectMetricIndicatorSheets(
         ]
       : []),
     ["项目阶段", filters.phaseStatuses?.join("、") || "全部"],
+    ...(filters.featureTypes?.length ? [["特性类型", filters.featureTypes.join("、")]] : []),
     ["功能点区间", `${filters.functionPointMin ?? "不限"}～${filters.functionPointMax ?? "不限"}`],
     ["智能化项目插件", filters.adapterName || "全部"],
-    [
-      "智能化项目累计Token区间",
-      `${filters.tokenConsumptionMin ?? "不限"}～${filters.tokenConsumptionMax ?? "不限"}`
-    ],
+    ...(filters.tokenConsumptionMin != null || filters.tokenConsumptionMax != null
+      ? [
+          [
+            "智能化项目累计Token区间",
+            `${filters.tokenConsumptionMin ?? "不限"}～${filters.tokenConsumptionMax ?? "不限"}`
+          ]
+        ]
+      : []),
     ["项目数据保留起点", "2026-06-01 00:00:00"],
     ["导出时间（GMT+8）", data.exportedAt]
   ]

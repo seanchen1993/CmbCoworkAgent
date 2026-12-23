@@ -29,6 +29,7 @@ import {
 } from "../efficiency-filter-styles"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
+import { FeatureTypeFilter } from "./FeatureTypeFilter"
 import { MetricHint } from "./MetricHint"
 import { ProjectMetricOverview } from "./ProjectMetricOverview"
 import { ProjectDateMetric } from "./ProjectDateMetric"
@@ -296,7 +297,6 @@ function SummaryComparison({
   loading,
   error,
   adapterName,
-  tokenConsumptionFiltered,
   percentile,
   onPercentileChange,
   onSelectSample
@@ -305,7 +305,6 @@ function SummaryComparison({
   loading: boolean
   error: string | null
   adapterName: string
-  tokenConsumptionFiltered: boolean
   percentile: ProjectMetricPercentile | null
   onPercentileChange: (percentile: ProjectMetricPercentile | null) => void
   onSelectSample: (sample: ProjectMetricSampleSelection) => void
@@ -440,13 +439,9 @@ function SummaryComparison({
 
   return (
     <div>
-      {adapterName || tokenConsumptionFiltered ? (
+      {adapterName ? (
         <div className="mb-3 rounded-md bg-status-warning/10 px-3 py-2 text-xs leading-relaxed text-status-warning-foreground">
-          CMBDevClaw 侧已按
-          {[adapterName ? "插件" : "", tokenConsumptionFiltered ? "Token 消耗" : ""]
-            .filter(Boolean)
-            .join("和")}
-          收窄；非 CMBDevClaw 侧不受筛选影响，两侧样本范围不对称。
+          插件筛选作用于 CMBDevClaw 项目，两侧样本范围可能不同。
         </div>
       ) : null}
       {error ? (
@@ -812,14 +807,11 @@ export function ProjectMetricsSection({
   const [indicatorExporting, setIndicatorExporting] = useState(false)
   const [retry, setRetry] = useState(0)
   const [phaseStatuses, setPhaseStatuses] = useState<string[]>([])
+  const [featureTypes, setFeatureTypes] = useState<string[]>([])
   const [functionPointMin, setFunctionPointMin] = useState("")
   const [functionPointMax, setFunctionPointMax] = useState("")
   const [debouncedFunctionPointMin, setDebouncedFunctionPointMin] = useState("")
   const [debouncedFunctionPointMax, setDebouncedFunctionPointMax] = useState("")
-  const [tokenConsumptionMin, setTokenConsumptionMin] = useState("")
-  const [tokenConsumptionMax, setTokenConsumptionMax] = useState("")
-  const [debouncedTokenConsumptionMin, setDebouncedTokenConsumptionMin] = useState("")
-  const [debouncedTokenConsumptionMax, setDebouncedTokenConsumptionMax] = useState("")
   const [adapterName, setAdapterName] = useState("")
   const [developmentMode, setDevelopmentMode] = useState<ProjectMetricDevelopmentFilter>("all")
   const [activeSample, setActiveSample] = useState<ProjectMetricSampleSelection | null>(null)
@@ -861,11 +853,9 @@ export function ProjectMetricsSection({
     const timer = setTimeout(() => {
       setDebouncedFunctionPointMin(functionPointMin)
       setDebouncedFunctionPointMax(functionPointMax)
-      setDebouncedTokenConsumptionMin(tokenConsumptionMin)
-      setDebouncedTokenConsumptionMax(tokenConsumptionMax)
     }, 300)
     return () => clearTimeout(timer)
-  }, [functionPointMax, functionPointMin, tokenConsumptionMax, tokenConsumptionMin])
+  }, [functionPointMax, functionPointMin])
 
   const trendFilters = useMemo<ProjectMetricTrendFilters>(
     () => ({
@@ -874,18 +864,16 @@ export function ProjectMetricsSection({
       dateBasis,
       factRefreshKey: refreshKey,
       phaseStatuses,
+      featureTypes,
       functionPointMin: nullableNumber(debouncedFunctionPointMin),
       functionPointMax: nullableNumber(debouncedFunctionPointMax),
-      tokenConsumptionMin: nullableNumber(debouncedTokenConsumptionMin),
-      tokenConsumptionMax: nullableNumber(debouncedTokenConsumptionMax),
       adapterName: adapterName || null
     }),
     [
       adapterName,
       debouncedFunctionPointMax,
       debouncedFunctionPointMin,
-      debouncedTokenConsumptionMax,
-      debouncedTokenConsumptionMin,
+      featureTypes,
       phaseStatuses,
       refreshKey,
       dateBasis,
@@ -1120,7 +1108,11 @@ export function ProjectMetricsSection({
             {warning}
           </p>
         ))}
-      <div className="mt-4 flex flex-wrap items-center gap-2">
+      <div
+        role="group"
+        aria-label="项目筛选"
+        className="-mx-1 mt-4 flex items-center gap-2 overflow-x-auto px-1 py-1 *:shrink-0"
+      >
         <PhaseFilter
           value={phaseStatuses}
           onChange={(value) => {
@@ -1154,6 +1146,14 @@ export function ProjectMetricsSection({
             ))}
           </SelectContent>
         </Select>
+        <FeatureTypeFilter
+          options={summary?.featureTypeOptions ?? []}
+          value={featureTypes}
+          onChange={(types) => {
+            setFeatureTypes(types)
+            setPage(1)
+          }}
+        />
         <Input
           type="number"
           min="0"
@@ -1177,31 +1177,6 @@ export function ProjectMetricsSection({
           placeholder="功能点上限"
           className={cn(EFFICIENCY_FILTER_CONTROL, "w-28")}
         />
-        <Input
-          type="number"
-          min="0"
-          value={tokenConsumptionMin}
-          disabled={developmentMode === "non_devclaw"}
-          onChange={(event) => {
-            setTokenConsumptionMin(event.target.value)
-            setPage(1)
-          }}
-          placeholder="Token 消耗下限"
-          className={cn(EFFICIENCY_FILTER_CONTROL, "w-32")}
-        />
-        <span className="text-xs text-muted-foreground">至</span>
-        <Input
-          type="number"
-          min="0"
-          value={tokenConsumptionMax}
-          disabled={developmentMode === "non_devclaw"}
-          onChange={(event) => {
-            setTokenConsumptionMax(event.target.value)
-            setPage(1)
-          }}
-          placeholder="Token 消耗上限"
-          className={cn(EFFICIENCY_FILTER_CONTROL, "w-32")}
-        />
       </div>
 
       <div className="mt-5">
@@ -1210,10 +1185,6 @@ export function ProjectMetricsSection({
           loading={summaryLoading}
           error={summaryError}
           adapterName={adapterName}
-          tokenConsumptionFiltered={
-            nullableNumber(debouncedTokenConsumptionMin) !== null ||
-            nullableNumber(debouncedTokenConsumptionMax) !== null
-          }
           percentile={percentile}
           onPercentileChange={changePercentile}
           onSelectSample={selectSample}
@@ -1251,13 +1222,7 @@ export function ProjectMetricsSection({
               onValueChange={(value: ProjectMetricDevelopmentFilter) => {
                 setActiveSample(null)
                 setDevelopmentMode(value)
-                if (value === "non_devclaw") {
-                  setAdapterName("")
-                  setTokenConsumptionMin("")
-                  setTokenConsumptionMax("")
-                  setDebouncedTokenConsumptionMin("")
-                  setDebouncedTokenConsumptionMax("")
-                }
+                if (value === "non_devclaw") setAdapterName("")
                 setPage(1)
               }}
             >

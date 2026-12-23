@@ -64,7 +64,10 @@ import {
   peekCachedProjectMetricFacts,
   readCachedProjectMetricFacts
 } from "./project-metric-fact-cache"
-import { DEFAULT_FEATURE_IMPL_INDEX } from "../../shared/feature-delivery"
+import {
+  DEFAULT_FEATURE_IMPL_INDEX,
+  UNCLASSIFIED_FEATURE_TYPE
+} from "../../shared/feature-delivery"
 
 type RecordValue = Record<string, unknown>
 type Query = (
@@ -409,6 +412,11 @@ function validateFilters(filters: ProjectMetricFilters): void {
     (!Array.isArray(filters.upperOrgLv1) || filters.upperOrgLv1.some((v) => typeof v !== "string"))
   )
     throw new Error("室筛选无效")
+  if (
+    filters.featureTypes !== undefined &&
+    (!Array.isArray(filters.featureTypes) || filters.featureTypes.some((type) => !string(type)))
+  )
+    throw new Error("特性类型筛选无效")
   validateProjectMetricGroups(filters.selectedGroups)
 }
 function roomsFor(filters: ProjectMetricFilters, deps: ProjectMetricDependencies): string[] | null {
@@ -564,16 +572,21 @@ function parseFact(source: RecordValue, state: Snapshot): ProjectMetricProjectIt
 }
 async function readFeatureMetadata(
   codes: string[],
-  deps: ProjectMetricDependencies
+  deps: ProjectMetricDependencies,
+  refreshKey?: number
 ): Promise<Map<string, RecordValue>> {
   const result = new Map<string, RecordValue>()
+  const index = deps.featureIndex ?? DEFAULT_FEATURE_IMPL_INDEX
   for (const batch of chunks(codes)) {
-    const rows = await facts(
-      deps,
-      [{ terms: { featureCode: batch } }],
-      ["featureCode", "featureName", "approvedDate", "syncBatchNo", "syncedAt"],
-      deps.featureIndex ?? DEFAULT_FEATURE_IMPL_INDEX,
-      FEATURE_IMPL_SORT_FIELDS
+    const key = JSON.stringify(["project-feature-metadata", index, batch, refreshKey ?? 0])
+    const rows = await readCachedProjectMetricFacts(deps.query, key, () =>
+      facts(
+        deps,
+        [{ terms: { featureCode: batch } }],
+        ["featureCode", "featureName", "type", "approvedDate", "syncBatchNo", "syncedAt"],
+        index,
+        FEATURE_IMPL_SORT_FIELDS
+      )
     )
     for (const row of rows) {
       const code = string(row.featureCode)
@@ -591,22 +604,41 @@ async function readFeatureMetadata(
   return result
 }
 
+function applyProjectFeatureDetails(
+  projects: ProjectMetricProjectItem[],
+  metadata: Map<string, RecordValue>
+): void {
+  for (const project of projects) {
+    const types = new Set<string>()
+    project.features = project.featureCodes.map((featureCode) => {
+      const feature = metadata.get(featureCode)
+      if (feature) types.add(string(feature.type) || UNCLASSIFIED_FEATURE_TYPE)
+      return { featureCode, featureName: string(feature?.featureName) || null }
+    })
+    project.featureTypes = [...types]
+  }
+}
+
+async function loadProjectFeatureDetails(
+  projects: ProjectMetricProjectItem[],
+  deps: ProjectMetricDependencies,
+  refreshKey?: number
+): Promise<Map<string, RecordValue>> {
+  const codes = strings(projects.flatMap((project) => project.featureCodes))
+  const metadata = await readFeatureMetadata(codes, deps, refreshKey)
+  applyProjectFeatureDetails(projects, metadata)
+  return metadata
+}
+
 async function fillProjectFeatureNames(
   selected: ProjectMetricProjectItem[],
   deps: ProjectMetricDependencies,
-  warnings: string[]
+  warnings: string[],
+  refreshKey?: number
 ): Promise<void> {
   if (selected.some((p) => p.featureCodes.length)) {
     try {
-      const names = await readFeatureMetadata(
-        strings(selected.flatMap((p) => p.featureCodes)),
-        deps
-      )
-      for (const p of selected)
-        p.features = p.featureCodes.map((featureCode) => ({
-          featureCode,
-          featureName: string(names.get(featureCode)?.featureName) || null
-        }))
+      await loadProjectFeatureDetails(selected, deps, refreshKey)
     } catch (error) {
       warnings.push(`特性名称暂不可用：${failure(error)}`)
     }
@@ -882,7 +914,17 @@ export async function fetchProjectMetricSummary(
   filters: ProjectMetricFilters,
   deps: ProjectMetricDependencies
 ): Promise<ProjectMetricSummaryData> {
-  return summarize(await context(filters, deps), filters)
+  const ctx = await context(filters, deps)
+  try {
+    await loadProjectFeatureDetails(ctx.items, deps, filters.factRefreshKey)
+  } catch (error) {
+    if (filters.featureTypes?.length) throw error
+    ctx.warnings.push(`特性类型暂不可用：${failure(error)}`)
+  }
+  return {
+    ...summarize(ctx, filters),
+    featureTypeOptions: strings(ctx.items.flatMap((project) => project.featureTypes ?? []))
+  }
 }
 function recentMonths(): Array<{ month: string; range: ProjectMetricFilters["range"] }> {
   const now = formatProjectDate(Date.now()).slice(0, 7)
@@ -902,6 +944,8 @@ export async function fetchProjectMetricTrend(
     { ...filters, range: { from: months[0].range.from, to: months[5].range.to } },
     deps
   )
+  if (filters.featureTypes?.length)
+    await loadProjectFeatureDetails(ctx.items, deps, filters.factRefreshKey)
   return {
     months: months.map(({ month, range }) => ({
       month,
@@ -949,8 +993,11 @@ export async function fetchProjectMetricProjects(
   )
     throw new Error("项目开发方式无效")
   const ctx = await context(filters, deps)
+  if (filters.featureTypes?.length)
+    await loadProjectFeatureDetails(ctx.items, deps, filters.factRefreshKey)
   const selected = selectProjectMetricProjects(ctx.items, filters, options)
-  await fillProjectFeatureNames(selected.items, deps, ctx.warnings)
+  if (!filters.featureTypes?.length)
+    await fillProjectFeatureNames(selected.items, deps, ctx.warnings, filters.factRefreshKey)
   return { ...selected, truncated: false, warnings: ctx.warnings }
 }
 function validateMetricSample(options: ProjectMetricListOptions): void {
@@ -1405,12 +1452,11 @@ export async function fetchProjectMetricIndicatorExport(
       )
   const visibleByCode = new Map(visibleProjects.map(({ project }) => [project.prjCode, project]))
   const featureCodes = strings(visibleProjects.flatMap(({ project }) => project.featureCodes))
-  const featureRecords = await readFeatureMetadata(featureCodes, deps)
-  for (const { project } of visibleProjects)
-    project.features = project.featureCodes.map((featureCode) => ({
-      featureCode,
-      featureName: string(featureRecords.get(featureCode)?.featureName) || null
-    }))
+  const featureRecords = await loadProjectFeatureDetails(
+    visibleProjects.map(({ project }) => project),
+    deps,
+    filters.factRefreshKey
+  )
   const evidence: ProjectMetricIndicatorExportData["evidence"] = {
     projects: visibleProjects,
     features: featureCodes.map((featureCode) => {
@@ -1623,14 +1669,8 @@ function mockItems(): ProjectMetricProjectItem[] {
     snapshot.byCode.set(row.prjCode, [
       { harnessProjectId: `mock-${row.prjCode}`, prjCode: row.prjCode, adapterName: "CMBDevClaw" }
     ])
-  return PROJECT_METRIC_MOCK_PROJECTS.map((fact) => {
+  const items = PROJECT_METRIC_MOCK_PROJECTS.map((fact) => {
     const project = parseFact(fact, snapshot)
-    project.features = project.featureCodes.map((featureCode) => ({
-      featureCode,
-      featureName: PROJECT_METRIC_MOCK_FEATURES.find(
-        (feature) => feature.featureCode === featureCode
-      )!.featureName
-    }))
     const telemetry = PROJECT_METRIC_MOCK_TELEMETRY.find((row) => row.prjCode === project.prjCode)
     if (telemetry) {
       project.totalInputTokens = telemetry.input
@@ -1642,6 +1682,11 @@ function mockItems(): ProjectMetricProjectItem[] {
     }
     return project
   })
+  applyProjectFeatureDetails(
+    items,
+    new Map(PROJECT_METRIC_MOCK_FEATURES.map((feature) => [feature.featureCode, feature]))
+  )
+  return items
 }
 function mockSummary(
   items: ProjectMetricProjectItem[],
@@ -1729,7 +1774,15 @@ function mockOverview(
 export function makeMockProjectMetricSummary(
   filters: ProjectMetricFilters
 ): ProjectMetricSummaryData {
-  return mockSummary(mockItems(), filters)
+  const items = mockItems()
+  const scoped = items.filter(
+    (project) =>
+      !projectCandidateReason(project, filters) || !projectCandidateReason(project, filters, true)
+  )
+  return {
+    ...mockSummary(items, filters),
+    featureTypeOptions: strings(scoped.flatMap((project) => project.featureTypes ?? []))
+  }
 }
 export function makeMockProjectMetricProjects(
   filters: ProjectMetricFilters,
@@ -1807,15 +1860,17 @@ export function makeMockProjectMetricIndicatorExport(
         factAvailable: true,
         eligibleBindingCount: project.developmentMode === "devclaw" ? 1 : 0
       })),
-      features: PROJECT_METRIC_MOCK_FEATURES.map((feature) => ({
-        ...feature,
+      features: PROJECT_METRIC_MOCK_FEATURES.map(({ featureCode, featureName, approvedDate }) => ({
+        featureCode,
+        featureName,
+        approvedDate,
         syncedAt: "2026-11-16 16:46:28",
         syncBatchNo: "mock-20261116",
         projectCodes: projects
-          .filter((project) => project.featureCodes.includes(feature.featureCode))
+          .filter((project) => project.featureCodes.includes(featureCode))
           .map((project) => project.prjCode),
-        intelligent: allProjects.some((p) =>
-          p.developmentMode === "devclaw" && p.featureCodes.includes(feature.featureCode)
+        intelligent: allProjects.some(
+          (p) => p.developmentMode === "devclaw" && p.featureCodes.includes(featureCode)
         ),
         classificationComplete: true
       })),

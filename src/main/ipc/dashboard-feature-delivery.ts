@@ -4,6 +4,7 @@ import {
   FEATURE_DELIVERY_DATE_LABELS,
   FEATURE_DELIVERY_PHASES,
   FEATURE_DELIVERY_STATES,
+  UNCLASSIFIED_FEATURE_TYPE,
   featureDeliveryPhaseDates,
   isFeatureDeliveryPhaseComplete,
   type FeatureDeliveryDurationStats,
@@ -66,7 +67,7 @@ function text(value: unknown): string {
 }
 
 function featureType(row: Fact): string {
-  return text(row.type) || "未分类"
+  return text(row.type) || UNCLASSIFIED_FEATURE_TYPE
 }
 
 function selectDetailRows(

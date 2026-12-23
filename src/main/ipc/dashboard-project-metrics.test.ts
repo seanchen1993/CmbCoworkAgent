@@ -376,6 +376,80 @@ describe("普通对话的精益项目归属", () => {
 })
 
 describe("研发效能统一项目口径", () => {
+  it("按任一关联特性类型筛选两类项目，汇总、趋势、明细和导出按项目去重", async () => {
+    const { deps } = fixture({
+      projects: [
+        project("P1", { featureCodes: ["F1", "F2"], phaseStatus: "上线完成" }),
+        project("P2", { featureCodes: ["F2"], phaseStatus: "开发中" }),
+        project("P3", { featureCodes: ["F3"], phaseStatus: "上线完成" }),
+        project("P4", { featureCodes: ["F4"], phaseStatus: "上线完成" }),
+        project("P5", { featureCodes: ["F5"], phaseStatus: "上线完成" })
+      ],
+      featureFacts: [
+        { featureCode: "F1", type: "报表类", approvedDate: "2026-07-01 00:00:00" },
+        { featureCode: "F2", type: "技术类" },
+        { featureCode: "F3", type: "业务类" },
+        { featureCode: "F5", type: "" }
+      ]
+    })
+    const filters = { ...october, featureTypes: ["报表类", "技术类"] }
+    const summary = await fetchProjectMetricSummary(filters, deps)
+    expect(new Set(summary.featureTypeOptions)).toEqual(
+      new Set(["报表类", "技术类", "业务类", "未分类"])
+    )
+    expect(summary.groups.map(({ projectCount }) => projectCount)).toEqual([1, 1])
+    expect(summary.groups[0].throughputFeatureCount).toBe(2)
+
+    const projects = await fetchProjectMetricProjects(filters, { exportAll: true }, deps)
+    expect(projects.items.map(({ prjCode }) => prjCode).sort()).toEqual(["P1", "P2"])
+    const byPhase = await fetchProjectMetricProjects(
+      { ...filters, phaseStatuses: ["开发中"] },
+      {},
+      deps
+    )
+    expect(byPhase.items.map(({ prjCode }) => prjCode)).toEqual(["P2"])
+    const unclassified = await fetchProjectMetricProjects(
+      { ...october, featureTypes: ["未分类"] },
+      {},
+      deps
+    )
+    expect(unclassified.items.map(({ prjCode }) => prjCode)).toEqual(["P5"])
+
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-16T00:00:00Z"))
+    try {
+      const trend = await fetchProjectMetricTrend({ featureTypes: filters.featureTypes }, deps)
+      const month = trend.months.find(({ month }) => month === "2026-10")
+      expect(month?.groups.map(({ projectCount }) => projectCount)).toEqual([1, 1])
+    } finally {
+      now.mockRestore()
+    }
+
+    const overview = await fetchProjectMetricOverview(october, deps)
+    const exported = await fetchProjectMetricIndicatorExport(filters, deps)
+    expect(exported.team?.overview.features).toEqual(overview.features)
+    expect(exported.team?.summary.groups).toEqual(summary.groups)
+    const sheets = projectMetricIndicatorSheets(exported, filters)
+    const workbook = XLSX.read(await buildDashboardExcelBuffer(sheets), { type: "buffer" })
+    expect(
+      workbookTable(workbook, "项目依据", "项目编号").rows.map((row) => row["项目编号"])
+    ).toEqual(["P1", "P2"])
+    expect(sheets.find((sheet) => sheet.name === "项目依据")?.summaryRows).toContainEqual([
+      "特性类型",
+      "报表类、技术类"
+    ])
+  })
+
+  it("特性查询失败时仍可查看未按类型筛选的指标，已选类型时报告错误", async () => {
+    const { deps } = fixture({ nameError: true })
+    const summary = await fetchProjectMetricSummary(october, deps)
+    expect(summary.groups[0].projectCount).toBe(1)
+    expect(summary.featureTypeOptions).toEqual([])
+    expect(summary.warnings).toContain("特性类型暂不可用：名称查询失败")
+    const filters = { ...october, featureTypes: ["报表类"] }
+    await expect(fetchProjectMetricSummary(filters, deps)).rejects.toThrow("名称查询失败")
+    await expect(fetchProjectMetricProjects(filters, {}, deps)).rejects.toThrow("名称查询失败")
+  })
+
   it("多特性项目工时只加一次；汇总分子分母，保留原有缺陷、类别和累计遥测指标", async () => {
     const { deps } = fixture({
       projects: [
@@ -2057,7 +2131,7 @@ describe("2026年10月完整mock", () => {
     ).toHaveLength(6)
     expect(data.evidence.code).toHaveLength(7)
     expect(data.rooms.map((room) => room.roomName)).toEqual(["测试 1 部", "开发二部", "平台三部"])
-    expect(data.team?.summary).toEqual(makeMockProjectMetricSummary(october))
+    expect(data.team?.summary.groups).toEqual(makeMockProjectMetricSummary(october).groups)
     expect(data.team?.summary.groups.map((group) => group.projectCount)).toEqual([5, 6])
     expect(data.team?.overview).toEqual(makeMockProjectMetricOverview(october))
     expect(data.team?.overview.features).toEqual({ total: 12, intelligent: 8, rate: 8 / 12 })
@@ -2068,7 +2142,7 @@ describe("2026年10月完整mock", () => {
     })
     for (const room of data.rooms) {
       const filters = { ...october, upperOrgLv1: [room.roomName] }
-      expect(room.summary).toEqual(makeMockProjectMetricSummary(filters))
+      expect(room.summary.groups).toEqual(makeMockProjectMetricSummary(filters).groups)
       expect(room.overview).toEqual(makeMockProjectMetricOverview(filters))
       expect(room.overview.monthly?.totalPushedLines).toBeGreaterThan(0)
     }

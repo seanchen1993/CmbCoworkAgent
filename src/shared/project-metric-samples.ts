@@ -70,6 +70,9 @@ export function advancedProjectReason(
 ): string | null {
   if (filters.phaseStatuses?.length && !filters.phaseStatuses.includes(item.phaseStatus))
     return "项目阶段不符合筛选"
+  const featureTypes = filters.featureTypes
+  if (featureTypes?.length && !item.featureTypes?.some((type) => featureTypes.includes(type)))
+    return "关联特性类型不符合筛选"
   if (
     filters.functionPointMin != null &&
     (item.notAdjustFuns === null || item.notAdjustFuns < filters.functionPointMin)

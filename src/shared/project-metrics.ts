@@ -57,6 +57,7 @@ export interface ProjectMetricFilters {
   upperOrgLv1?: string[]
   selectedGroups?: ProjectMetricGroup[]
   phaseStatuses?: string[]
+  featureTypes?: string[]
   functionPointMin?: number | null
   functionPointMax?: number | null
   tokenConsumptionMin?: number | null
@@ -170,6 +171,7 @@ export interface ProjectMetricSummaryGroup {
 export interface ProjectMetricSummaryData {
   groups: ProjectMetricSummaryGroup[]
   pluginOptions: string[]
+  featureTypeOptions?: string[]
   truncated: boolean
   warnings: string[]
 }
@@ -189,6 +191,7 @@ export interface ProjectMetricProjectItem {
   teamName: string
   devWorkHours: number | null
   featureCodes: string[]
+  featureTypes?: string[]
   features: Array<{ featureCode: string; featureName: string | null }>
   syncBatchNo: string | null
   syncedAt: string | null

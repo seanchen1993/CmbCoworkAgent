@@ -4,19 +4,6 @@ import { PROJECT_METRIC_MOCK_FEATURES, PROJECT_METRIC_MOCK_ROOMS } from "./proje
 
 const HOUR_MS = 3_600_000
 const DAY_MS = 24 * HOUR_MS
-const MOCK_FEATURE_TYPES = [
-  "业务类",
-  "报表类",
-  "数据应用类",
-  "指标类",
-  "入湖类",
-  "模型算法类",
-  "技术类",
-  "技术类特性",
-  "非开发类",
-  "专项类",
-  "" // 缺失类型在看板中显示为「未分类」。
-]
 
 export function makeMockFeatureDeliveryFacts(now = Date.now()) {
   const today = projectDateMillis(formatProjectDate(now).slice(0, 10))!
@@ -38,12 +25,12 @@ export function makeMockFeatureDeliveryFacts(now = Date.now()) {
         const featureIndex = room * 4 + featureNumber
         const featureKey = `${dateKey}-${room + 1}-${featureNumber + 1}`
         const prjCode = phase === 0 ? null : `MOCK-P-${dateKey}-${room + 1}-${slot + 1}`
-        const { featureName } =
+        const { featureName, type } =
           PROJECT_METRIC_MOCK_FEATURES[featureIndex % PROJECT_METRIC_MOCK_FEATURES.length]
         features.push({
           featureCode: `MOCK-F-${featureKey}`,
           featureName,
-          type: MOCK_FEATURE_TYPES[featureIndex % MOCK_FEATURE_TYPES.length],
+          type,
           featureExecuteTeam: PROJECT_METRIC_TEAM,
           featureExecuteRoom: roomName,
           featureDevGroupCode: `MOCK-G-${room + 1}-${group + 1}`,
