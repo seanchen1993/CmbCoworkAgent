@@ -41,6 +41,8 @@ export interface DesignBrief {
   modelId?: string
   files?: FileAttachment[]
   requirementSummary?: string
+  /** Slash-menu templates use a SKILL.md file, but are applied only after clarification. */
+  templateSkill?: DesignSkillReference
   image?: NonNullable<TabState["attachedImage"]>
   canvasImages?: CanvasImageInput[]
   canvasRevision?: number
@@ -65,10 +67,13 @@ export interface DesignBriefAnswer {
 }
 
 export function designVectorConstraint(
-  state: Pick<TabState, "creationSelection" | "selectedSkill" | "codeContext">
+  state: Pick<TabState, "creationSelection" | "selectedSkill" | "codeContext" | "brief">
 ) {
   const template = state.creationSelection?.template
   if (template?.mode !== "none" && (template?.html || template?.package))
+    return "页面模板仅支持 HTML"
+  if (state.selectedSkill?.source === "template" ||
+    (state.brief?.status === "pending" && state.brief.templateSkill))
     return "页面模板仅支持 HTML"
   if (state.selectedSkill) return "当前技能仅支持 HTML"
   if (state.codeContext?.length) return "关联代码仅支持 HTML"
@@ -378,14 +383,29 @@ export function shouldSkipDesignQuestions(prompt: string): boolean {
   return DIRECT_DESIGN_REQUEST_PATTERN.test(prompt)
 }
 
+export function normalizeDesignSkillReference(
+  raw: unknown,
+  draft?: DesignSkillReference | null
+): DesignSkillReference | null {
+  if (!raw || typeof raw !== "object") return null
+  const skill = raw as Partial<DesignSkillReference>
+  const name = typeof skill.name === "string" ? skill.name.trim() : ""
+  const path = typeof skill.path === "string" ? skill.path.trim() : ""
+  if (!name || !path) return null
+  const source = skill.source ?? (typeof draft?.path === "string" && draft.path.trim() === path ? draft.source : undefined)
+  return source === "template" ? { name, path, source } : { name, path }
+}
+
 export function firstDesignRunKind(
   mode: DesignOutputMode,
   prompt: string,
-  options: { image?: boolean; skill?: boolean } = {}
+  options: { image?: boolean; skill?: DesignSkillReference | null } = {}
 ): "questions" | "canvas" | "image" | "agent" {
-  if (!options.image && !options.skill && !shouldSkipDesignQuestions(prompt)) return "questions"
+  const { image, skill } = options
+  if ((!skill || skill.source === "template") && !shouldSkipDesignQuestions(prompt))
+    return "questions"
   if (mode === "vector") return "canvas"
-  return options.image && !options.skill ? "image" : "agent"
+  return image && !skill ? "image" : "agent"
 }
 
 const MULTI_VARIATION_INSTRUCTION =

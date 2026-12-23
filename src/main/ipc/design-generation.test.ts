@@ -94,7 +94,8 @@ vi.mock("../services/design/model-config", () => ({
   }),
   getDesignModelConfig: (modelId?: string) => ({ ...modelConfig,
     ref: modelId === "custom:vision-alias" ? "custom:vision-id" : modelId,
-    inputModalities: modelId === "custom:vision-alias" ? ["text", "image"] : ["text"]
+    inputModalities: modelId === "custom:vision-alias" || modelId === "custom:limited-vision" ? ["text", "image"] : ["text"],
+    imageInputLimits: modelId === "custom:limited-vision" ? { maxImageBytes: 1 } : undefined
   })
 }))
 vi.mock("../agent/approval-decision-broker", () => ({
@@ -333,33 +334,160 @@ describe("local design import workspace", () => {
     )
   })
 
-  it("passes the Skill reference through a first-turn HTML bypass", async () => {
+  it.each(["request", "draft", "with screenshot", "with references"] as const)(
+    "uses the selected skill without a first-turn questionnaire (%s)",
+    async (source) => {
+      const event = openWindow()
+      const id = setSnapshot(null)
+      const skill = { name: "销售报表", path: path.join(mocks.root, "sales-report", "SKILL.md"), description: "" }
+      const prompt = "制作销售简报"
+      const state = mocks.snapshot!.state
+      state.outputMode = "html"
+      if (source === "draft")
+        state.selectedSkill = { ...skill, name: " 销售报表 ", description: "报表", content: "草稿内容" }
+      if (source === "with screenshot")
+        state.attachedImage = { base64: referenceImageData, mimeType: "image/webp", previewUrl: "" }
+      if (source === "with references") {
+        state.selectedDesignSystemId = "wealth"
+        state.codeContext = [{ filename: "page.ts", content: "export const title = '销售'" }]
+        state.selectedSkill = skill
+      }
+      mocks.start.mockReturnValue(mocks.snapshot)
+      mocks.handlers.get("design:session-open")!(event, id)
+
+      await mocks.handlers.get("design:session-start")!(event, {
+        designSessionId: id,
+        requestId: "first-html-skill",
+        kind: "questions",
+        firstTurn: true,
+        prompt,
+        skill: source === "draft" ? undefined : skill
+      })
+
+      expect(mocks.start).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ kind: "agent", prompt, skill: { name: skill.name, path: skill.path } }),
+        true,
+        expect.objectContaining({ brief: expect.objectContaining({ status: "confirmed" }) })
+      )
+      if (state.attachedImage) expect(mocks.start.mock.lastCall![0].imageData).toBe(referenceImageData)
+    }
+  )
+
+  it("respects a cleared skill and empty selections when asking about a text-only prompt", async () => {
     const event = openWindow()
     const id = setSnapshot(null)
-    const skill = { name: "销售报表", path: path.join(mocks.root, "sales-report", "SKILL.md") }
-    const prompt = "制作销售简报"
-    mocks.snapshot!.state.outputMode = "html"
+    const state = mocks.snapshot!.state
+    state.selectedSkill = { name: "旧技能", path: "old/SKILL.md", description: "" }
+    state.creationSelection = {
+      method: "prompt", workspacePath: mocks.root, designSystemId: null,
+      template: { mode: "none", name: null, path: null, html: null },
+      requirement: {
+        mode: "select", namespaceId: null, pathName: null, requirement: null,
+        implementationDetails: [], path: null
+      }
+    }
     mocks.start.mockReturnValue(mocks.snapshot)
     mocks.handlers.get("design:session-open")!(event, id)
-
     await mocks.handlers.get("design:session-start")!(event, {
-      designSessionId: id,
-      requestId: "first-html-skill",
-      kind: "agent",
-      firstTurn: true,
-      prompt,
-      skill
+      designSessionId: id, requestId: "cleared", firstTurn: true, kind: "agent",
+      prompt: "制作销售简报", skill: null
     })
-
-    expect(mocks.start).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ kind: "agent", prompt, skill }),
-      true,
-      expect.objectContaining({ brief: expect.objectContaining({ status: "confirmed" }) })
-    )
+    expect(mocks.start.mock.lastCall![0]).toMatchObject({ kind: "questions", skill: null })
   })
 
+  async function confirmPending(event: ReturnType<typeof openWindow>, id: string, trigger = "manual") {
+    const [request, , { brief }] = mocks.start.mock.lastCall!
+    expect(request.kind).toBe("questions")
+    expect(brief.status).toBe("pending")
+    const state = mocks.snapshot!.state
+    state.brief = brief
+    state.selectedSkill = null
+    state.attachedImage = null
+    state.attachedFiles = null
+    state.questions = [{ id: "scope", label: "范围", type: "text" }]
+    state.answers = { scope: "日报" }
+    const command = {
+      sessionId: id, requestId: "confirm", expectedBriefId: brief.id,
+      expectedBriefRevision: brief.revision, skip: trigger !== "manual"
+    }
+    if (trigger === "automatic") await mocks.deps!.continueBrief!(command)
+    else await mocks.handlers.get("design:session-confirm-brief")!(event, command)
+    expect(mocks.start.mock.lastCall![0].prompt).toContain("范围：日报")
+  }
+
+  it.each(["design system", "code", "file", "webpage"] as const)(
+    "clarifies a first-turn %s reference before using it for generation",
+    async (source) => {
+      const event = openWindow()
+      const id = setSnapshot(null)
+      const state = mocks.snapshot!.state
+      const text = "制作销售报表"
+      const content = source === "code" ? "export const title = '销售'" : "直接生成筛选项"
+      if (source === "design system") state.selectedDesignSystemId = "neutral-modern"
+      if (source === "code") state.codeContext = [{ filename: "page.ts", content }]
+      if (source === "file" || source === "webpage") state.attachedFiles = [{
+        filename: "需求.md", filePath: "/reference/需求.md", mimeType: "text/markdown",
+        content, size: Buffer.byteLength(content), truncated: false,
+        sourceUrl: source === "webpage" ? "https://example.com/report" : undefined
+      }]
+      mocks.start.mockReturnValue(mocks.snapshot)
+      mocks.handlers.get("design:session-open")!(event, id)
+      await mocks.handlers.get("design:session-start")!(event, {
+        designSessionId: id, requestId: "reference", firstTurn: true, kind: "agent",
+        cleanUserMsg: text, prompt: source === "design system" ? text : text + "\n" + content
+      })
+      if (state.attachedFiles) expect(mocks.start.mock.lastCall![2].brief.files).toEqual(state.attachedFiles)
+      await confirmPending(event, id)
+      const [request] = mocks.start.mock.lastCall!
+      expect(request.kind).toBe("agent")
+      expect(request.prompt).toContain(source === "design system" ? "ONE canonical design" : content)
+    }
+  )
+
+  it("preserves the page template through clarification", async () => {
+    const event = openWindow()
+    const id = setSnapshot(null)
+    const html = "<main>报表模板</main>"
+    mocks.snapshot!.state.creationSelection = {
+      method: "prompt", workspacePath: null, designSystemId: null,
+      template: { mode: "select", name: "报表", path: null, html },
+      requirement: {
+        mode: "none", namespaceId: null, pathName: null, requirement: null,
+        implementationDetails: [], path: null
+      }
+    }
+    mocks.start.mockReturnValue(mocks.snapshot)
+    mocks.handlers.get("design:session-open")!(event, id)
+    await mocks.handlers.get("design:session-start")!(event, {
+      designSessionId: id, requestId: "template", firstTurn: true, kind: "agent",
+      prompt: "制作销售简报\n" + html, cleanUserMsg: "制作销售简报"
+    })
+    expect(mocks.start.mock.lastCall![0].prompt).toContain(html)
+    await confirmPending(event, id)
+    expect(mocks.start.mock.lastCall![0]).toMatchObject({ kind: "agent", prompt: expect.stringContaining(html) })
+  })
+
+  it.each(["manual", "skip", "automatic"])(
+    "applies a slash template only after clarification (%s)", async (trigger) => {
+      const event = openWindow()
+      const id = setSnapshot(null)
+      const ref = { name: "报表模板", path: "/templates/report/SKILL.md" }
+      const template = { ...ref, source: "template" as const }
+      mocks.snapshot!.state.selectedSkill = { ...template, description: "报表" }
+      mocks.start.mockReturnValue(mocks.snapshot)
+      mocks.handlers.get("design:session-open")!(event, id)
+      await mocks.handlers.get("design:session-start")!(event, {
+        designSessionId: id, requestId: "slash", firstTurn: true, kind: "agent",
+        prompt: "制作报表", skill: trigger === "manual" ? ref : template
+      })
+      expect(mocks.start.mock.lastCall![0].skill).toBeNull()
+      await confirmPending(event, id, trigger)
+      expect(mocks.start.mock.lastCall![0]).toMatchObject({ kind: "agent", skill: template })
+    }
+  )
+
   it.each(["html", "vector"] as const)(
-    "bypasses clarification for screenshot restoration in %s",
+    "keeps the screenshot and answers through clarification in %s",
     async (outputMode) => {
       const event = openWindow()
       const id = setSnapshot(null)
@@ -380,10 +508,15 @@ describe("local design import workspace", () => {
       await mocks.handlers.get("design:session-start")!(event, {
         designSessionId: id,
         requestId: "screenshot",
-        kind: "questions",
+        kind: "image",
         firstTurn: true,
+        modelId: "custom:vision-alias",
         prompt: "参考这张图"
       })
+      expect(mocks.start.mock.lastCall![0]).toMatchObject({
+        kind: "questions", imageData: state.attachedImage.base64, mimeType: "image/jpeg"
+      })
+      await confirmPending(event, id)
       const [request, , transition] = mocks.start.mock.lastCall!
       if (outputMode === "html") {
         expect(request).toMatchObject({ kind: "image", mimeType: "image/jpeg" })
@@ -500,8 +633,9 @@ describe("local design import workspace", () => {
       requestId: "uploaded-brief",
       kind: "questions",
       firstTurn: true,
-      prompt: "直接生成报表"
+      prompt: "制作报表"
     })
+    await confirmPending(event, id)
     expect(mocks.start.mock.lastCall?.[0].canvasReferences.documents).toEqual([
       { filename: "需求.md", text: "保留报表筛选" }
     ])
@@ -673,7 +807,7 @@ async function executeRealPatch(options: PatchExecutorOptions) {
   return actual.executeDesignPatch(options)
 }
 
-function captureModelRequests() {
+function captureModelRequests(questions = false) {
   const bodies: Array<{
     max_tokens?: number
     max_completion_tokens?: number
@@ -684,14 +818,19 @@ function captureModelRequests() {
     bodies.push(body)
     for (const { content } of body.messages) {
       if (!Array.isArray(content) || !content.some((block) => block.type === "image_url")) continue
-      if (content[0]?.type !== "text" || !content[0]?.text ||
+      if (
+        content[0]?.type !== "text" || !content[0]?.text ||
         content.some((block) => block.type === "image_url" && "detail" in block.image_url) ||
-        (body.max_completion_tokens ?? body.max_tokens) !== modelConfig.maxOutputTokens) {
+        (!questions && (body.max_completion_tokens ?? body.max_tokens) !== modelConfig.maxOutputTokens)
+      ) {
         return Response.json({ error: { message: "Unsupported vision request shape" } }, { status: 400 })
       }
     }
+    const content = questions
+      ? '<question-form>{"questions":[{"id":"scope","type":"text","label":"页面范围"}]}</question-form>'
+      : baseline.replace("原页面", "测试".repeat(1400))
     const chunk = { id: "test", object: "chat.completion.chunk", model: "test", created: 1,
-      choices: [{ index: 0, delta: { role: "assistant", content: baseline.replace("原页面", "测试".repeat(1400)) }, finish_reason: "stop" }]
+      choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: "stop" }]
     }
     return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
       headers: { "content-type": "text/event-stream" }
@@ -746,6 +885,38 @@ it.each(["initial", "stream"] as const)("honors zero HTTP retries on a %s design
 })
 
 describe("design screenshot delivery", () => {
+  it("sends the screenshot during clarification only within the selected model's image limits", async () => {
+    const { images, bodies } = captureModelRequests(true)
+    const request = {
+      requestId: "visual-brief", designSessionId: "ds_iteration", kind: "questions" as const,
+      prompt: "参考这张图", imageData: referenceImageData, mimeType: "image/webp"
+    }
+    expect(() => mocks.deps!.validateRequest!({ ...request, modelId: "custom:text" }))
+      .toThrow("当前模型不支持图片输入")
+    const rejected = await run({ ...request, modelId: "custom:text" }, "")
+    expect(rejected).toContainEqual(expect.objectContaining({
+      type: "error", error: expect.stringContaining("当前模型不支持图片输入")
+    }))
+    const limited = await run({ ...request, modelId: "custom:limited-vision" }, "")
+    expect(limited).toContainEqual(expect.objectContaining({
+      type: "error", error: expect.stringContaining("单张图片大小超过")
+    }))
+    const invalid = await run({ ...request, modelId: "custom:vision-alias", mimeType: "text/html" }, "")
+    expect(invalid).toContainEqual(expect.objectContaining({
+      type: "error", error: expect.stringContaining("PNG、JPEG 或 WebP")
+    }))
+    expect(bodies).toHaveLength(0)
+
+    const events = await run({ ...request, modelId: "custom:vision-alias" }, "")
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "question", question: expect.objectContaining({ id: "scope" })
+    }))
+    expect(bodies).toHaveLength(1)
+    expect(images()).toEqual([{ type: "image_url", image_url: {
+      url: `data:image/webp;base64,${referenceImageData}`
+    } }])
+  })
+
   it("identifies the selected endpoint after an upstream 400 without retrying or disclosing the response", async () => {
     const fetch = vi.fn(async () => Response.json({
       error: { type: "invalid_request_error", message: `invalid param, echoed image: ${referenceImageData}` }
@@ -1055,6 +1226,21 @@ describe("existing page generation", () => {
     expect((await run({ prompt: "创建一个页面" }, "")).some((event) => event.type === "done")).toBe(
       true
     )
+  })
+
+  it("instructs the design agent to apply the selected skill without another questionnaire", async () => {
+    const skill = { name: "销售报表", path: path.join(mocks.root, "SKILL.md") }
+    fs.writeFileSync(skill.path, "先询问页面布局，默认双栏。")
+    onTurn = async (turn) => {
+      expect(turn.options.allowedSkillNames).toEqual([skill.name])
+      expect(turn.options.extraSystemPrompt).toContain("Skip any design questionnaire in the skill")
+      expect(turn.message).toContain(skill.path)
+      fs.writeFileSync(turn.draft, baseline)
+      turn.options.onFileMutation!(turn.draft, "write")
+    }
+    const events = await run({ prompt: "设计销售看板", skill }, "")
+    expect(turns).toHaveLength(1)
+    expect(events).toContainEqual(expect.objectContaining({ type: "done" }))
   })
 
   it("creates a new design from reference inputs without seeding or freezing the reference page", async () => {

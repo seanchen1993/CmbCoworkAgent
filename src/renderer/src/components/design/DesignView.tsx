@@ -105,6 +105,7 @@ import { isChatImagePath, skippedDocumentImagesNotice } from "../../../../shared
 import {
   designVectorConstraint,
   firstDesignRunKind,
+  normalizeDesignSkillReference,
   type DesignRunRequest,
   type DesignRequirementWorkspace,
   type DesignOutputMode,
@@ -355,6 +356,29 @@ function needsDesignBrief(state: TabState): boolean {
   )
 }
 
+function designComposerPrompt(state: TabState, input = state.inputValue): string {
+  const text = input.trim()
+  if (text) return text
+  if (state.canvas) {
+    const prompt = canvasComposerPrompt({ ...state, inputValue: input })
+    if (prompt) return prompt
+  } else {
+    if (state.attachedPageAssets?.length) return "请将所附页面图片放到合适位置。"
+    if (state.attachedFiles?.some((file) => file.sourceUrl)) return "请参考链接页面，生成可编辑设计。"
+    if (state.attachedImage) return "请参考截图，生成改进版设计。"
+  }
+  if (!needsDesignBrief(state)) return ""
+  const { template, requirement } = state.creationSelection ?? {}
+  if (state.attachedFiles?.length || state.codeContext?.some((file) => file.content.trim()) ||
+    (requirement?.mode === "select" && requirement.requirement))
+    return "请根据所附参考资料创建设计。"
+  const skill = normalizeDesignSkillReference(state.selectedSkill)
+  if (skill?.source === "template" || (template?.mode !== "none" && (template?.html?.trim() || template?.package)))
+    return "请根据所选模板创建设计。"
+  if (skill) return "请使用所选技能创建设计。"
+  return state.selectedDesignSystemId?.trim() ? "请根据所选设计系统创建设计。" : ""
+}
+
 function canChangePageTemplate(state: TabState | undefined): boolean {
   return (
     !hasExistingDesignArtifact(state) &&
@@ -485,7 +509,7 @@ function promptLooksLikeFileOperation(prompt: string): boolean {
 }
 
 function getWorkspaceRequirementReason(options: {
-  selectedSkill: SkillInfo | null
+  selectedSkill: DesignSkillReference | null
   codeContext: Array<{ filename: string; content: string }> | null
   prompt: string
 }): string | null {
@@ -4573,9 +4597,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const submission = { sessionId: origin.sessionId, requestId: uuid(), inputRevision: inputRevisionRef.current }
     const isCurrent = () => origin.isCurrent() && pendingSendRef.current === submission &&
       composerRevisionRef.current === composerRevision
-    if (draft?.canvas) {
-      const prompt = canvasComposerPrompt(draft)
-      if (!prompt || draft.generationState === "generating") return
+    const prompt = designComposerPrompt(draft)
+    if (!prompt) return
+    if (draft.canvas) {
       const modelId = normalizeDesignModelId(draft.selectedModelId) ?? undefined
       if (!modelId) {
         showToast("请先选择已配置的模型")
@@ -4599,7 +4623,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         await startManagedRun(
           {
             kind: firstTurn
-              ? firstDesignRunKind("vector", prompt, { image: !!draft.attachedImage })
+              ? firstDesignRunKind("vector", prompt)
               : "canvas",
             prompt,
             modelId,
@@ -4623,17 +4647,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const pinnedComments = attachedPageAssets.length ? draft?.comments ?? [] : []
     const pageAssets = [...attachedPageAssets, ...pinnedComments.flatMap((comment) => comment.pageAssets ?? [])]
     const selectedModelId = normalizeDesignModelId(draft?.selectedModelId) ?? undefined
-    const selectedSkill = draft?.selectedSkill ?? null
+    const selectedSkill = normalizeDesignSkillReference(draft.selectedSkill)
     const codeContext = draft?.codeContext ?? null
     const attachedFiles =
       draft.attachedFiles ??
       (draft.brief?.status === "pending" ? (draft.brief.files ?? null) : null)
-    const prompt = (draft?.inputValue ?? "").trim() ||
-      (attachedPageAssets.length ? "请将所附页面图片放到合适位置。" : attachedFiles?.some((file) => file.sourceUrl) ? "请参考链接页面，直接生成可编辑设计。" : "")
-    if (!prompt && !attachedImage) return
-    const state = draft?.generationState ?? "idle"
-    if (state === "asking" || state === "generating") return
-
     const selectedModel = selectedModelId
       ? findDesignCatalogModel(availableModels, selectedModelId)
       : availableModels.find((model) => model.available === true)
@@ -4673,6 +4691,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       const stateBeforeSend = tabStatesRef.current[activeTabId]
       const hasExistingDesign = hasExistingDesignArtifact(stateBeforeSend)
       const hasDesignProgress = hasExistingDesign || Boolean(stateBeforeSend?.retryPrompt)
+      const firstTurn = stateBeforeSend && needsDesignBrief(stateBeforeSend)
+      const templateForBrief = firstTurn && selectedSkill?.source === "template"
+      const useSkillContext = selectedSkill && !templateForBrief
       // Build context suffixes — included in generation prompt but not displayed in chat
       const designOutputConstraint =
         `IMPORTANT: Regardless of what the skill says about output format, you MUST output a complete standalone ` +
@@ -4683,7 +4704,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         `For new pages include declarative v2 Tweaks JSON (defaults, schema, bindings) as required by the system prompt; the host supplies its panel and runtime. Preserve the existing protocol when iterating legacy pages. ` +
         `Apply the skill's design tokens and patterns inside that HTML file. ` +
         `始终使用中文回答。`
-      const skillContext = selectedSkill ? `\n\n---\n${designOutputConstraint}` : ""
+      const skillContext = templateForBrief
+        ? `\n\n[所选页面模板] ${selectedSkill.name}`
+        : useSkillContext ? `\n\n---\n${designOutputConstraint}` : ""
       const inlineCodeSuffix =
         codeContext && codeContext.length > 0
           ? "\n\n---\n[Code context — " +
@@ -4727,7 +4750,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           lines.join("\n")
         )
       })()
-      const workspaceFileSummarySuffix = selectedSkill
+      const workspaceFileSummarySuffix = useSkillContext
         ? (() => {
             const lines: string[] = []
             if (codeContext && codeContext.length > 0) {
@@ -4770,13 +4793,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         skillContext +
         workspaceFilesSuffix +
         workspaceFileSummarySuffix +
-        (selectedSkill ? "" : inlineCodeSuffix) +
-        (selectedSkill ? "" : inlineFilesSuffix)
-      const skillReference = selectedSkill
-        ? { name: selectedSkill.name, path: selectedSkill.path }
-        : undefined
-
-      const userContent = prompt || "请参考截图，生成改进版设计。"
+        (useSkillContext ? "" : inlineCodeSuffix) +
+        (useSkillContext ? "" : inlineFilesSuffix)
       const runOrigin: DesignRunOrigin = {
         ...origin,
         isCurrent,
@@ -4784,7 +4802,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           requestId: submission.requestId,
           submittedUserMessage: {
             role: "user",
-            content: userContent,
+            content: prompt,
             skillName: selectedSkill?.name,
             attachments: messageAttachments.length > 0 ? messageAttachments : undefined,
             imageUrl: attachedImage?.previewUrl
@@ -4795,20 +4813,20 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         ? makeIterationRollbackSnapshot(stateBeforeSend, getDesignSessionClient().get(origin.sessionId)?.state)
         : undefined
 
-      if (stateBeforeSend && needsDesignBrief(stateBeforeSend)) {
-        const kind = firstDesignRunKind(stateBeforeSend.outputMode ?? "html", userContent, {
+      if (firstTurn) {
+        const kind = firstDesignRunKind(stateBeforeSend.outputMode ?? "html", prompt, {
           image: !!attachedImage,
-          skill: !!selectedSkill
+          skill: selectedSkill
         })
         await startManagedRun(
           {
             kind,
             firstTurn: true,
-            prompt: userContent + contextSuffix,
-            cleanUserMsg: userContent,
+            prompt: prompt + contextSuffix,
+            cleanUserMsg: prompt,
             modelId: selectedModelId,
             canvasPlanningProfile: stateBeforeSend?.canvasPlanningProfile ?? (requirementEntry ? "requirement-prototype" : undefined),
-            skill: skillReference,
+            skill: selectedSkill,
             imageData: attachedImage?.base64,
             mimeType: attachedImage?.mimeType
           },
@@ -4817,18 +4835,18 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       } else if (attachedImage) {
         if (selectedSkill || hasExistingDesign) {
           await startGeneration(
-            userContent + contextSuffix, activeTabId, hasExistingDesign, selectedModelId, userContent,
-            attachedImage, skillReference, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot,
+            prompt + contextSuffix, activeTabId, hasExistingDesign, selectedModelId, prompt,
+            attachedImage, selectedSkill, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot,
             pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })), runOrigin, pageAssets
           )
         } else {
           await startManagedRun({
             kind: "image",
-            prompt: userContent + contextSuffix,
+            prompt: prompt + contextSuffix,
             modelId: selectedModelId,
             imageData: attachedImage.base64,
             mimeType: attachedImage.mimeType,
-            cleanUserMsg: userContent
+            cleanUserMsg: prompt
           }, runOrigin)
         }
       } else if (!hasExistingDesign) {
@@ -4839,7 +4857,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           selectedModelId,
           prompt,
           undefined,
-          skillReference,
+          selectedSkill,
           undefined,
           false,
           undefined,
@@ -4853,7 +4871,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         const iterationPrompt = `User follow-up instruction: ${prompt}${variantNote}${pinPrompt}\n\n始终使用中文回答。`
         await startGeneration(
           iterationPrompt + contextSuffix, activeTabId, true, selectedModelId, prompt, undefined,
-          skillReference, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot,
+          selectedSkill, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot,
           pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })), runOrigin, pageAssets
         )
       }
@@ -5070,8 +5088,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     ts.brief?.status === "pending" &&
     ["error", "cancelled", "interrupted"].includes(ts.generationState)
   const vectorConstraint = designVectorConstraint(ts)
-  const canSend = Boolean(isVectorCanvas ? canvasComposerPrompt({ ...ts, inputValue }) :
-    inputValue.trim() || ts.attachedImage || ts.attachedPageAssets?.length || ts.attachedFiles?.some((file) => file.sourceUrl))
+  const canSend = Boolean(designComposerPrompt(ts, inputValue))
   const showPageTemplate =
     !isVectorCanvas &&
     ts.outputMode !== "vector" &&
@@ -6319,8 +6336,20 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         statusColor="var(--status-info)"
                         onRemove={() =>
                           updateTs(activeTabId, (prev) => {
-                            const remaining = (prev.attachedFiles ?? []).filter((_, i) => i !== idx)
-                            return { attachedFiles: remaining.length > 0 ? remaining : null }
+                            // An explicit [] prevents a pending brief from restoring removed files on send.
+                            const attachedFiles = (prev.attachedFiles ?? []).filter((_, i) => i !== idx)
+                            const selection = prev.creationSelection
+                            if (!prev.canvas && selection?.requirement.mode === "upload" &&
+                              f.filePath && selection.requirement.attachment?.filePath === f.filePath) {
+                              return {
+                                attachedFiles,
+                                creationSelection: {
+                                  ...selection,
+                                  requirement: { ...selection.requirement, mode: "none", path: null, attachment: null }
+                                }
+                              }
+                            }
+                            return { attachedFiles }
                           })
                         }
                       />

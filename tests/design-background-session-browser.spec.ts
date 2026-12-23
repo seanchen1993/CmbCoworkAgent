@@ -817,9 +817,13 @@ try {
     const selectBatch = (paths: string[]) => page.evaluate((files) => {
       window.designAttachmentBatch = files.map((filePath) => ({ filePath, grant: "test-grant" }))
     }, paths)
+    const selectScreenshot = async (paths: string[]) => {
+      await selectBatch(paths)
+      await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
+      await page.getByRole("menuitem", { name: "参考截图（视觉参考）", exact: true }).click()
+    }
     await input.waitFor()
-    await selectBatch(["/workspace/delayed.png"])
-    await upload.click()
+    await selectScreenshot(["/workspace/delayed.png"])
     await page.waitForFunction(() => typeof window.releaseDesignImage === "function")
     await input.fill("解析中不能发送")
     await send.click()
@@ -837,6 +841,7 @@ try {
     await selectBatch(["/workspace/requirement.md", "/workspace/mixed.png"])
     await upload.click()
     await page.getByText("requirement.md", { exact: true }).waitFor()
+    await selectScreenshot(["/workspace/mixed.png"])
     await screenshot.waitFor()
     const firstDocument = manager.get(sessionId).state.attachedFiles?.[0]
     assert.ok(firstDocument, "the mixed batch retains its document")
@@ -846,8 +851,7 @@ try {
     manager.patch(sessionId, { attachedFiles: docs, attachedImage: null })
     await page.getByText("limit-3.md", { exact: true }).waitFor()
     await screenshot.waitFor({ state: "detached" })
-    await selectBatch(["/workspace/skipped.md", "/workspace/replacement.png", "/workspace/extra.jpg"])
-    await upload.click()
+    await selectScreenshot(["/workspace/skipped.md", "/workspace/replacement.png", "/workspace/extra.jpg"])
     await page.getByText("已附加：replacement.png", { exact: false }).waitFor()
     await screenshot.waitFor()
     assert.equal(manager.get(sessionId).state.attachedFiles?.length, 3)
@@ -861,7 +865,7 @@ try {
     rejectComposerFlush = true
     await input.fill("编辑未保存时保留截图")
     await send.click()
-    await page.getByText("编辑尚未保存：模拟保存失败", { exact: false }).waitFor()
+    await page.getByText(/(?:启动设计失败|保存设计失败).*模拟保存失败/).waitFor()
     rejectComposerFlush = false
     assert.equal(await input.inputValue(), "编辑未保存时保留截图")
     await screenshot.waitFor()
@@ -896,9 +900,11 @@ try {
     await screenshot.waitFor()
 
     await send.click()
-    await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
+    await page.getByRole("button", { name: "跳过并生成", exact: true }).waitFor()
     assert.equal(requests.length, 1)
-    assert.equal(requests[0].kind, "image")
+    assert.equal(requests[0].kind, "questions")
+    assert.match(requests[0].prompt, /需求附件内容/)
+    assert.ok(requests[0].imageData)
     assert.equal(requests[0].modelId, "custom:draft")
     assert.equal(requests[0].mimeType, "image/webp")
     assert.equal(manager.get(sessionId).state.messages.filter((message) => message.role === "user").length, 1)
@@ -1048,20 +1054,6 @@ try {
     console.log("PASS: nested capture supports text edit, moving, undo/redo, reload, comment and draw")
   }
   const verifyPromptClarification = async () => {
-    const id = "ds_stream_questions"
-    manager.create({
-      id,
-      meta: { id, title: "逐题刷新", createdAt: 1, updatedAt: 1 },
-      state: {
-        ...createDesignState(),
-        selectedModelId: "custom:test",
-        selectedDesignSystemId: "neutral-modern"
-      },
-      workspacePath: "/workspace"
-    })
-    await page.evaluate((id) => localStorage.setItem("design_last_session", id), id)
-    await page.reload()
-
     const chat = page.getByRole("region", { name: "设计对话", exact: true })
     const canvas = page.getByRole("region", { name: "设计页面", exact: true })
     const workspace = page.getByTestId("design-workspace")
@@ -1075,7 +1067,84 @@ try {
     const confirm = chat.getByRole("button", { name: "确认并生成", exact: true })
     const skip = chat.getByRole("button", { name: "跳过并生成", exact: true })
     const answer = chat.getByPlaceholder("输入你的回答...", { exact: true })
+    const send = chat.getByRole("button", { name: "▶ 发送", exact: true })
 
+    const newDesign = async (uploadRequirement = false) => {
+      await page.getByTitle("返回历史记录").click()
+      await page.getByRole("button", { name: "新建设计" }).first().click()
+      if (uploadRequirement) {
+        await page.getByRole("button", { name: "高级设置" }).click()
+        await page.getByRole("button", { name: "上传需求文件", exact: true }).click()
+        await page.getByRole("button", { name: "选择文件", exact: true }).click()
+      }
+      await page.getByRole("button", { name: "进入设计" }).click()
+      await input.waitFor()
+      return (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+    }
+    const selectSkill = async () => {
+      await input.fill("/草稿技能")
+      await chat.getByText("草稿技能", { exact: true }).click()
+      await chat.getByText("已加载", { exact: true }).waitFor()
+    }
+    const stopGeneration = async () => {
+      await waiting.getByRole("button", { name: "停止生成" }).click()
+      await waiting.waitFor({ state: "detached" })
+      completions.at(-1)!()
+    }
+    for (const withDocument of [false, true]) {
+      await newDesign(withDocument)
+      await selectSkill()
+      const before = requests.length
+      if (withDocument) await input.fill("创建销售看板")
+      await send.click()
+      await waiting.waitFor()
+      assert.equal(requests.length, before + 1)
+      assert.equal(requests.at(-1)?.kind, "agent")
+      assert.deepEqual(requests.at(-1)?.skill, { name: "草稿技能", path: "/skills/draft/SKILL.md" })
+      assert.equal(await skip.count(), 0)
+      await stopGeneration()
+    }
+
+    for (const source of ["document", "system", "template", "template with document"]) {
+      const sessionId = await newDesign(source.includes("document"))
+      if (source === "system") {
+        await page.getByRole("button", { name: "更换设计风格：未选择", exact: true }).click()
+        const dialog = page.getByRole("dialog", { name: "选择设计系统", exact: true })
+        await dialog.getByRole("button", { name: /财富管理/ }).click()
+        await dialog.getByRole("button", { name: "用于本次设计", exact: true }).click()
+      }
+      if (source.includes("template")) {
+        await input.fill("/模板")
+        await chat.getByText("模板 1", { exact: true }).click()
+      }
+      assert.equal(await input.inputValue(), "")
+      await send.click()
+      await skip.waitFor()
+      const request = requests.at(-1)!
+      assert.equal(request.kind, "questions", source)
+      if (source === "system") assert.equal(manager.get(sessionId).state.selectedDesignSystemId, "wealth")
+      if (source.includes("document")) assert.match(request.prompt, /需求附件内容/)
+      if (source.includes("template")) {
+        assert.equal(request.skill?.source, "template")
+        assert.match(request.prompt, /模板 1/)
+        assert.doesNotMatch(request.prompt, /you MUST output a complete standalone/)
+      }
+      const finishQuestions = completions.at(-1)!
+      await skip.click()
+      await waiting.waitFor()
+      finishQuestions()
+      assert.equal(requests.at(-1)?.kind, "agent")
+      await stopGeneration()
+    }
+
+    const id = await newDesign(true)
+    const remove = chat.locator(".design-composer-box").getByRole("button", { name: "×", exact: true })
+    await chat.getByText("requirement.md", { exact: true }).waitFor()
+    await remove.click()
+    assert.equal(await send.isDisabled(), true)
+    await selectSkill()
+    await remove.click()
+    assert.equal(await send.isDisabled(), true)
     await input.fill("创建销售看板")
     await selectOutput("矢量图")
     await selectOutput("HTML")
@@ -1090,6 +1159,9 @@ try {
     const questionEmit = emitters.at(-1)!
     const questionFinish = completions.at(-1)!
     assert.equal(requests.at(-1)?.kind, "questions")
+    assert.equal(requests.at(-1)?.skill, null)
+    assert.equal(manager.get(id).state.creationSelection?.requirement.attachment, null)
+    assert.doesNotMatch(requests.at(-1)!.prompt, /需求附件内容/)
     const progress = page.getByTestId("design-live-output")
     const responseStatus = progress.getByLabel("模型响应状态")
     const questionCount = progress.getByLabel("问题生成进度")
@@ -1203,6 +1275,35 @@ try {
     manager.stop(id)
     completions.at(-1)!()
     console.log("PASS blank canvas questions stay in the conversation and skip starts Canvas")
+
+    const importedId = "ds_imported_canvas_edit"
+    const imported = { source: "pixso_zip" as const, revision: 0 }
+    manager.create({
+      id: importedId, meta: { id: importedId, title: "导入画板", createdAt: 1, updatedAt: 1, kind: "canvas", canvas: imported },
+      state: { ...createDesignState(), selectedModelId: "builtin:test", canvas: imported }, workspacePath: "/workspace"
+    }, false, { ...imported, baseRevision: null, sha256: "import", cursor: 0, tip: 0, previewRevision: null })
+    await page.evaluate((id) => localStorage.setItem("design_last_session", id), importedId)
+    await page.reload()
+    await host.waitFor()
+    await input.fill("修复画板上的标题截断")
+    const submitted: DesignRunRequest[] = []
+    interceptStart = async (request) => {
+      submitted.push(request)
+      return manager.start(request)
+    }
+    try {
+      await input.press("Enter")
+      await chat.getByRole("button", { name: "■ 停止" }).waitFor()
+    } finally {
+      interceptStart = undefined
+    }
+    assert.deepEqual(submitted.map(({ firstTurn }) => firstTurn), [false])
+    assert.equal(requests.at(-1)?.kind, "canvas")
+    assert.equal(requests.at(-1)?.designSessionId, importedId)
+    assert.equal(await chat.getByRole("button", { name: "跳过并生成" }).count(), 0)
+    manager.stop(importedId)
+    completions.at(-1)!()
+    console.log("PASS edits on imported artboards bypass clarification even at revision zero")
   }
   const verifyCanvasLiveOutput = async () => {
     const id = "ds_canvas_live_output"

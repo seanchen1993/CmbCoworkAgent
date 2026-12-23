@@ -4,6 +4,7 @@ import { NativeSqliteAdapter } from "../../db/native-sqlite-adapter"
 import {
   createDesignState,
   firstDesignRunKind,
+  normalizeDesignSkillReference,
   type DesignBrief,
   type DesignRunEvent,
   type DesignRunRequest,
@@ -79,10 +80,32 @@ describe("background design conversations", () => {
     expect(firstDesignRunKind(mode, "制作销售面板")).toBe("questions")
     expect(firstDesignRunKind(mode, "请参考链接页面，直接生成可编辑设计。")).toBe(agent)
     expect(firstDesignRunKind(mode, "跳过澄清")).toBe(agent)
-    expect(firstDesignRunKind(mode, "还原截图", { image: true })).toBe(
+    expect(firstDesignRunKind(mode, "还原截图", { image: true })).toBe("questions")
+    expect(firstDesignRunKind(mode, "直接生成截图页面", { image: true })).toBe(
       mode === "vector" ? "canvas" : "image"
     )
-    if (mode === "html") expect(firstDesignRunKind(mode, "使用技能", { skill: true })).toBe("agent")
+  })
+
+  it("distinguishes a slash-menu template from a skill even after a questionnaire retry", async () => {
+    const ref = { name: "销售", path: "/sales/SKILL.md" }
+    const templateSkill = normalizeDesignSkillReference({ ...ref, source: "template" })!
+    expect(normalizeDesignSkillReference(ref, { ...templateSkill, path: ` ${ref.path} ` })).toEqual(templateSkill)
+    expect(firstDesignRunKind("html", "制作报表", { skill: ref })).toBe("agent")
+    expect(firstDesignRunKind("html", "制作报表", { skill: templateSkill })).toBe("questions")
+    expect(firstDesignRunKind("html", "直接生成报表", { skill: templateSkill })).toBe("agent")
+    expect(normalizeDesignSkillReference({ ...ref, path: " " })).toBeNull()
+    const h = harness()
+    h.create()
+    h.manager.start({
+      designSessionId: "ds_a", requestId: "template", kind: "questions", prompt: pendingBrief.prompt
+    }, true, { brief: { ...pendingBrief, templateSkill } })
+    await Promise.resolve()
+    h.emitters.get("template")!({ type: "error", error: "问答中断" })
+    h.finishes.get("template")!()
+    await Promise.resolve()
+    h.manager.retry("ds_a", "template-retry")
+    expect(h.store.get("ds_a")!.state.brief?.templateSkill).toEqual(templateSkill)
+    expect(() => h.manager.setOutputMode("ds_a", "vector")).toThrow("页面模板仅支持 HTML")
   })
 
   it.each(["html", "vector"] as const)(
