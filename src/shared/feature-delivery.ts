@@ -29,8 +29,9 @@ export type FeatureDeliveryFilters = Pick<
   ProjectMetricFilters,
   "range" | "upperOrgLv1" | "selectedGroups" | "factRefreshKey"
 > & {
-  featureType?: string
+  featureTypes?: string[]
   detailState?: FeatureDeliveryState
+  detailKeyword?: string
   detailSort?: { phase: FeatureDeliveryPhase; order: "asc" | "desc" }
 }
 

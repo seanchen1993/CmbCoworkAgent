@@ -121,6 +121,21 @@ describe("feature delivery", () => {
       range: { from: "2026-12-11", to: "2026-12-11" }
     }
     const report = await fetchFeatureDelivery(today, deps, 1, 20)
+    expect(new Set(report.featureTypes)).toEqual(
+      new Set([
+        "业务类",
+        "报表类",
+        "数据应用类",
+        "指标类",
+        "入湖类",
+        "模型算法类",
+        "技术类",
+        "技术类特性",
+        "非开发类",
+        "专项类",
+        "未分类"
+      ])
+    )
     expect(report.summary.counts).toEqual({
       待立项: 6,
       开发中: 6,
@@ -131,6 +146,7 @@ describe("feature delivery", () => {
     expect(report.rows).toHaveLength(20)
     expect((await fetchFeatureDelivery(today, deps, 2, 20)).rows).toHaveLength(10)
     expect(report.rows[0].featureCode).toBe(report.rows[1].featureCode)
+    expect(report.rows[0].type).toBe(report.rows[1].type)
     expect(report.rows[0].groupCode).not.toBe(report.rows[1].groupCode)
 
     const options = await featureDeliveryOrgOptions(today, deps)
@@ -270,7 +286,7 @@ describe("feature delivery", () => {
 
   it("applies type to the whole report and progress only to the detail rows and pagination", async () => {
     const deps = mockDependencies()
-    const byType = { ...filters, featureType: "业务类" }
+    const byType = { ...filters, featureTypes: ["业务类"] }
     const selected = { ...byType, detailState: "待立项" as const }
     const full = await fetchFeatureDelivery(byType, deps, 1, 20)
     const result = await fetchFeatureDelivery(selected, deps, 2, 20)
@@ -293,6 +309,69 @@ describe("feature delivery", () => {
     expect(sheets[0].summaryRows).not.toContainEqual(["特性进展", "待立项"])
     expect(sheets[1].summaryRows).toContainEqual(["特性进展", "待立项"])
     expect(sheets[1].rows.map((row) => row[7])).toEqual(["待立项", "待立项"])
+  })
+
+  it("searches all four identity fields before pagination and applies the same search to exported details", async () => {
+    const deps = {
+      ...mockDependencies(),
+      mockFacts: {
+        features: [
+          ...Array.from({ length: 20 }, (_, index) => feature(`F${index}`, "甲室", "A1", null)),
+          { ...feature("FEAT-XYZ", "甲室", "A1", "PRJ-ABC"), featureName: "客户标签检索" }
+        ],
+        projects: [{ prjCode: "PRJ-ABC", prjName: "客户画像项目", createDate: "2026-11-30" }]
+      }
+    }
+    const full = await fetchFeatureDelivery(filters, deps, 1, 20)
+    expect(full.rows.map((row) => row.featureCode)).not.toContain("FEAT-XYZ")
+
+    for (const detailKeyword of ["xyz", "标签", "  abc  ", "画像"]) {
+      const matched = await fetchFeatureDelivery({ ...filters, detailKeyword }, deps, 1, 20)
+      expect(matched.rows.map((row) => row.featureCode)).toEqual(["FEAT-XYZ"])
+      expect(matched.detailTotal).toBe(1)
+      expect(matched.summary).toEqual(full.summary)
+    }
+
+    const selected = { ...filters, detailKeyword: "画像" }
+    const [summary, detail] = await exportFeatureDelivery(selected, deps)
+    expect(summary.rows.at(-1)?.[6]).toBe(21)
+    expect(summary.summaryRows).not.toContainEqual(["搜索关键词", "画像"])
+    expect(detail.summaryRows).toContainEqual(["搜索关键词", "画像"])
+    expect(detail.rows.map((row) => row[0])).toEqual(["FEAT-XYZ"])
+
+    const pending = await fetchFeatureDelivery({ ...selected, detailState: "待立项" }, deps, 1, 20)
+    expect(pending.detailTotal).toBe(0)
+    const cleared = await fetchFeatureDelivery({ ...selected, detailKeyword: " " }, deps, 1, 20)
+    expect(cleared.detailTotal).toBe(full.detailTotal)
+  })
+
+  it("uses the union of selected types in the summary, detail and export", async () => {
+    const deps = {
+      ...mockDependencies(),
+      mockFacts: {
+        features: [
+          { ...feature("F1", "甲室", "A1", null), type: "入湖类" },
+          { ...feature("F2", "甲室", "A1", null), type: "非开发类" },
+          { ...feature("F3", "甲室", "A1", null), type: "" }
+        ],
+        projects: []
+      }
+    }
+    const selected = { ...filters, featureTypes: ["入湖类", "非开发类"] }
+    const result = await fetchFeatureDelivery(selected, deps, 1, 20)
+
+    expect(result.featureTypes).toEqual(expect.arrayContaining(["入湖类", "非开发类", "未分类"]))
+    expect(result.summary.total).toBe(2)
+    expect(result.detailTotal).toBe(2)
+    expect(result.rows.map((row) => row.type).sort()).toEqual(["入湖类", "非开发类"])
+
+    const [summary, detail] = await exportFeatureDelivery(selected, deps)
+    expect(summary.summaryRows).toContainEqual(["特性类型", "入湖类、非开发类"])
+    expect(summary.rows.at(-1)?.[6]).toBe(2)
+    expect(detail.rows.map((row) => row[2]).sort()).toEqual(["入湖类", "非开发类"])
+
+    const cleared = await fetchFeatureDelivery({ ...filters, featureTypes: [] }, deps, 1, 20)
+    expect(cleared.summary.total).toBe(3)
   })
 
   it("filters and exports projects awaiting release using the UAT end when ST has not started", async () => {

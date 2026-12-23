@@ -33,6 +33,9 @@ describe("feature tracking", () => {
     expect(html).not.toContain("项目视角")
     expect(html).not.toContain("特性视角")
     expect(html.indexOf('aria-label="特性类型"')).toBeLessThan(html.indexOf("交付概况"))
+    const searchIndex = html.indexOf('aria-label="搜索项目或特性编号、名称"')
+    expect(searchIndex).toBeGreaterThan(html.indexOf(">特性明细<"))
+    expect(searchIndex).toBeLessThan(html.indexOf('aria-label="特性进展"'))
     expect(html.indexOf('aria-label="特性进展"')).toBeGreaterThan(html.indexOf(">特性明细<"))
   })
 

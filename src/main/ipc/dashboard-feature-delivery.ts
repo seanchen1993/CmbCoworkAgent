@@ -71,9 +71,21 @@ function featureType(row: Fact): string {
 
 function selectDetailRows(
   rows: FeatureDeliveryRow[],
-  { detailState, detailSort }: FeatureDeliveryFilters
+  { detailState, detailKeyword, detailSort }: FeatureDeliveryFilters
 ) {
-  const matched = detailState ? rows.filter((row) => row.state === detailState) : rows
+  const keyword = text(detailKeyword).toLowerCase()
+  const matched =
+    detailState || keyword
+      ? rows.filter((row) => {
+          if (detailState && row.state !== detailState) return false
+          return (
+            !keyword ||
+            [row.prjCode, row.prjName, row.featureCode, row.featureName].some((value) =>
+              value.toLowerCase().includes(keyword)
+            )
+          )
+        })
+      : rows
   if (!detailSort) return matched
   const { phase, order } = detailSort
   return [...matched].sort((a, b) => {
@@ -320,10 +332,15 @@ async function readRelatedProjects(
 }
 
 async function readReport(filters: FeatureDeliveryFilters, deps: Dependencies) {
-  if (filters.featureType !== undefined && !text(filters.featureType))
+  if (
+    filters.featureTypes !== undefined &&
+    (!Array.isArray(filters.featureTypes) || filters.featureTypes.some((type) => !text(type)))
+  )
     throw new Error("特性类型筛选无效")
   if (filters.detailState !== undefined && !FEATURE_DELIVERY_STATES.includes(filters.detailState))
     throw new Error("特性进展筛选无效")
+  if (filters.detailKeyword !== undefined && typeof filters.detailKeyword !== "string")
+    throw new Error("特性明细搜索无效")
   const sort = filters.detailSort
   if (
     sort !== undefined &&
@@ -335,8 +352,9 @@ async function readReport(filters: FeatureDeliveryFilters, deps: Dependencies) {
   const featureTypes = [...new Set(candidates.map(featureType))].sort((a, b) =>
     a.localeCompare(b, "zh-CN")
   )
-  const features = filters.featureType
-    ? candidates.filter((row) => featureType(row) === filters.featureType)
+  const selectedTypes = new Set(filters.featureTypes)
+  const features = selectedTypes.size
+    ? candidates.filter((row) => selectedTypes.has(featureType(row)))
     : candidates
   const codes = [...new Set(features.map((row) => text(row.prjCode)).filter(Boolean))].sort()
   const projects = new Map<string, Fact>()
@@ -400,6 +418,7 @@ export async function exportFeatureDelivery(
   deps: Dependencies
 ): Promise<DashboardExcelSheet[]> {
   const { rows, selectedRooms, roomScope, asOf } = await readReport(filters, deps)
+  const detailKeyword = text(filters.detailKeyword)
   const hasRoomFilter = Boolean(filters.upperOrgLv1?.length)
   const selectedGroups = (filters.selectedGroups ?? []).filter(
     (group) => roomScope === null || roomScope.includes(group.roomName.trim())
@@ -444,7 +463,11 @@ export async function exportFeatureDelivery(
       )
       summaryRows.push(["实施组筛选", [...labels].join("、") || "无符合条件的实施组"])
     }
-    if (filters.featureType) summaryRows.push(["特性类型", filters.featureType])
+    if (filters.featureTypes?.length)
+      summaryRows.push(["特性类型", filters.featureTypes.join("、")])
+    const detailSummaryRows = [...summaryRows]
+    if (filters.detailState) detailSummaryRows.push(["特性进展", filters.detailState])
+    if (detailKeyword) detailSummaryRows.push(["搜索关键词", detailKeyword])
     sheets.push(
       {
         name: sheetName(label, "概况"),
@@ -475,9 +498,7 @@ export async function exportFeatureDelivery(
       },
       {
         name: sheetName(label, "明细"),
-        summaryRows: filters.detailState
-          ? [...summaryRows, ["特性进展", filters.detailState]]
-          : summaryRows,
+        summaryRows: detailSummaryRows,
         header: [
           "特性编号",
           "特性名称",
@@ -525,7 +546,7 @@ export async function exportFeatureDelivery(
     header: ["项目", "统计口径"],
     rows: [
       ["日期和计数", `按特性审批通过日期筛选，含起止两天。${FEATURE_DELIVERY_COUNT_RULE}`],
-      ["筛选范围", "特性类型筛选同时作用于概况和明细。特性进展筛选用于明细。"],
+      ["筛选范围", "特性类型筛选同时作用于概况和明细。特性进展筛选和关键词搜索用于明细。"],
       ["统计时间", "进行中的耗时以本工作簿标注的统计时间为准，可能与页面统计时间不同。"],
       [
         "测试时间取值",
