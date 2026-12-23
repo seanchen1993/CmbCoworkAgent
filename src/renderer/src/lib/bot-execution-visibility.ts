@@ -10,6 +10,7 @@ import { botQuestionHistory } from "./bot-question-history"
 import { botBrowserHelpHistory } from "./bot-browser-help-history"
 import { delegatedTaskReceipt } from "./bot-exchange-view"
 import { parseBotWorkReceipt } from "./bot-work-receipt"
+import { parseBotFeatureStopReceipt } from "./bot-feature-receipt"
 import { parseBotFileDelivery, parseBotHistoryFileDelivery } from "../../../shared/bots/file-delivery"
 import { isBotContinuationReceipt, isBotToolControlError } from "../../../shared/bots/turn-feedback"
 import { isWorkflowPlumbingTranscriptContent } from "../../../shared/transcript-visibility"
@@ -42,6 +43,7 @@ function hasBotProductCard(tool: ToolCall, result: Pick<ToolResult, "content" | 
     botBrowserHelpHistory(tool, result) ||
     botProfileEvent(tool, result) ||
     parseBotWorkReceipt(tool, result) ||
+    parseBotFeatureStopReceipt(tool, result) ||
     botHistoryReceipt(tool, result)?.entries.length ||
     (schedule && schedule.action !== "list") ||
     (tool.name === "bot_deliver_files" && parseBotFileDelivery(result.content)) ||

@@ -3561,13 +3561,14 @@ export class BotStore {
   private workDirectoryRows(botId: string, audience: string | undefined, query: string, before: number,
     pageSize: number, view: "display" | "model", recent: boolean) {
     const title = view === "model" ? `CASE WHEN (w.omit_result_title & ${OMIT_ORIGINAL_WORK_GOAL | OMIT_DERIVED_WORK_TITLE})!=0 AND (w.omit_result_title & ${WORK_TITLE_EXPLICITLY_RENAMED})=0 THEN '原任务' ELSE w.title END` : "w.title"
+    const ordinaryWork = view === "model" ? "AND w.feature_slug IS NULL" : ""
     const words = [...new Set(query.trim().split(/\s+/u).filter(Boolean))]
     const filter = words.map(() => `AND instr(lower(${title}),lower(?))>0`).join(" ")
     const order = recent ? "w.updated_at DESC,w.ordinal DESC" : "w.ordinal DESC"
     const rows = this.rows(
       `SELECT w.*,${title} AS title,
       ${this.workActivityProjection(view)}
-      FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? ${audience === undefined ? "" : "AND w.audience_key=?"} ${recent ? "" : "AND w.ordinal<?"} ${filter} ORDER BY ${order} LIMIT ?`,
+      FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? ${audience === undefined ? "" : "AND w.audience_key=?"} ${recent ? "" : "AND w.ordinal<?"} ${ordinaryWork} ${filter} ORDER BY ${order} LIMIT ?`,
       [botId, ...(audience === undefined ? [] : [audience]), ...(recent ? [] : [before]), ...words, pageSize + 1]
     )
     // Command-first CROSS JOINs below prevent SQLite from scanning all task/work
@@ -3578,7 +3579,7 @@ export class BotStore {
       priority: this.rows(
         `SELECT w.*,${title} AS title,
         ${this.workActivityProjection(view)} FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? AND 1=1 ${audience === undefined ? "" : "AND w.audience_key=?"} AND w.state='active'
-        ${filter} AND w.id IN (
+        ${ordinaryWork} ${filter} AND w.id IN (
           SELECT work_id FROM bot_tasks WHERE work_id IS NOT NULL AND state IN ('queued','running','waiting_user')
           UNION SELECT json_extract(origin_json,'$.rootWorkId') FROM bot_tasks WHERE state IN ('queued','running','waiting_user') AND json_extract(origin_json,'$.rootWorkId') IS NOT NULL
           UNION SELECT a.id FROM bot_activity a WHERE a.kind='work' AND a.attention_version>a.seen_version
@@ -3599,7 +3600,7 @@ export class BotStore {
        FROM json_each(?) term CROSS JOIN bot_work_items w
        WHERE w.ordinal IN (
          SELECT x.ordinal FROM bot_work_items x
-         WHERE ${space ? "x.space_id=?" : "x.bot_id=? AND x.audience_key=?"} AND x.detached=0 AND x.title COLLATE NOCASE=term.value
+         WHERE ${space ? "x.space_id=?" : "x.bot_id=? AND x.audience_key=?"} AND x.detached=0 AND x.feature_slug IS NULL AND x.title COLLATE NOCASE=term.value
            AND ((x.omit_result_title & ${OMIT_ORIGINAL_WORK_GOAL | OMIT_DERIVED_WORK_TITLE})=0 OR (x.omit_result_title & ${WORK_TITLE_EXPLICITLY_RENAMED})!=0)
            AND NOT EXISTS (SELECT 1 FROM bot_work_commands c WHERE c.command_id='work-delete:'||x.id
              AND json_extract(c.receipt,'$.phase') IS NOT NULL)

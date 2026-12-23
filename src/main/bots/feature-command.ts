@@ -488,10 +488,9 @@ export async function runBotFeatureCommand(
   if (input.action === "list") {
     const features = await catalog.listRemoteFeatures(projectId, { strict: true })
     readable()
-    const active = host.activeFeatureWorkMap(projectId)
     const items = features.map(({ slug, title }) => {
       const snapshot = buildFeatureSnapshotSync(host, projectId, slug)
-      return { projectId, slug, title, activeWorkId: active.get(slug) ?? null,
+      return { projectId, slug, title,
         stageName: snapshot.stageName ?? null, stageStatus: snapshot.stageStatus ?? null,
         managed: !!runningFeature(projectId, slug), schedule: activeSchedule(projectId, slug),
         hasRunningSession: !!snapshot.sessionRunning, hasPendingAttention: hasDecision(snapshot.attentions) }
@@ -571,7 +570,9 @@ export async function runBotFeatureCommand(
   if (store.findReceipt(store.requestId(taskId, input.requestKey))) {
     if (!owner) throw new Error("原操作归属已变化")
     const { receipt } = store.begin(owner, taskId, input.requestKey, action, args)
-    if (input.action === "stop") return { outcome: "unverified", verifiedIdle: false, remainingActivity: "已处理过该请求，请重新查询" }
+    if (input.action === "stop") return {
+      action: "stop", projectId, slug, outcome: "unverified", verifiedIdle: false, remainingActivity: "已处理过该请求，请重新查询"
+    }
     return accepted(receipt)
   }
   if (input.action === "stop") {
