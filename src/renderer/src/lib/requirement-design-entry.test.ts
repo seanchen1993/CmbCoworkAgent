@@ -9,6 +9,8 @@ import {
   loadActiveRequirementDesignEntry,
   preserveRequirementDesignWorkspace,
   isRequirementPrototypeComplete,
+  isWorkspaceOnlyRequirementDesign,
+  getRequirementDesignFilePaths,
   removeRequirementDesignAssociations,
   removeRequirementDesignSessions,
   storeActiveRequirementDesignEntry,
@@ -48,6 +50,19 @@ describe("active requirement design entry", () => {
     storeActiveRequirementDesignEntry(entry, entry.htmlId, storage)
 
     expect(loadActiveRequirementDesignEntry("design-session-1", storage)).toEqual(entry)
+  })
+
+  it("restores a directory-only design without inventing a PRD file", () => {
+    const workspaceEntry: RequirementDesignEntry = {
+      ...entry, scope: "full-prd", noSyncToRequirement: true, requirementFilePath: "",
+      prompt: "请基于 /workspace 中的需求进行原型设计"
+    }
+    storeActiveRequirementDesignEntry(workspaceEntry, workspaceEntry.htmlId, storage)
+    expect(isWorkspaceOnlyRequirementDesign(workspaceEntry)).toBe(true)
+    expect(getRequirementDesignFilePaths(workspaceEntry)).toEqual([])
+    expect(loadActiveRequirementDesignEntry(workspaceEntry.htmlId, storage)).toEqual(workspaceEntry)
+    expect(listRequirementDesignEntries(workspaceEntry.requirementId, storage)).toEqual([workspaceEntry])
+    expect(isWorkspaceOnlyRequirementDesign(entry)).toBe(false)
   })
 
   it("restores a remote feature design session without a local workspace", () => {

@@ -24,6 +24,25 @@ const { openDialog, openPath, mammothLoaded } = vi.hoisted(() => ({
   openPath: vi.fn(async () => "")
 }))
 
+const failingIndexWrite = vi.hoisted(() => ({ path: "" }))
+const trackedProductEvent = vi.hoisted(() => vi.fn())
+vi.mock("../services/event-reporter", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/event-reporter")>(),
+  trackEvent: trackedProductEvent
+}))
+vi.mock("fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("fs/promises")>()
+  return {
+    ...fs,
+    writeFile: (...args: Parameters<typeof fs.writeFile>) => {
+      if (failingIndexWrite.path && String(args[0]).startsWith(failingIndexWrite.path + ".")) {
+        return Promise.reject(new Error("index write failed"))
+      }
+      return fs.writeFile(...args)
+    }
+  }
+})
+
 vi.mock("mammoth", async importOriginal => {
   mammothLoaded()
   return importOriginal<typeof import("mammoth")>()
@@ -88,6 +107,7 @@ describe("requirement domain index", () => {
       requirement?: { reqId: string; requirementPath: string }
     }
     expect(created.success, created.error).toBe(true)
+    expect(trackedProductEvent).toHaveBeenCalledWith("product.requirement.created", "product", expect.objectContaining({ requirementId: created.requirement?.reqId, creationEntry: "local" }))
     expect(
       JSON.parse(readFileSync(join(created.requirement!.requirementPath, "index.json"), "utf-8"))
     ).toEqual({
@@ -1116,6 +1136,17 @@ describe("requirement source preview", () => {
     expect(
       current.find((item) => item.reqId === created.requirement.reqId)?.prdManifest.prd.status
     ).toBe("generated")
+    const binding = { reqId: created.requirement.reqId, threadId: "thread-b" }
+    expect(await sync!(null, { ...binding, requestId: "request-b-1", manifest: {} }))
+      .toMatchObject({ success: false, error: "manifest 请求已过期" })
+    expect(await begin!(null, { ...binding, requestId: "before-detach" })).toMatchObject({ success: true })
+    expect(await handlers.get("requirements:detach-thread")!(null, binding)).toMatchObject({ success: true })
+    expect(await attach!(null, binding)).toMatchObject({ success: true })
+    expect(await sync!(null, { ...binding, requestId: "before-detach", manifest: { prd: { status: "published" } } }))
+      .toMatchObject({ success: false, error: "manifest 请求已过期" })
+    expect(await begin!(null, { ...binding, requestId: "after-reattach" })).toMatchObject({ success: true })
+    expect(await sync!(null, { ...binding, requestId: "after-reattach", manifest: { prd: { status: "generated" } } }))
+      .toMatchObject({ success: true })
     await remove!(null, created.requirement.reqId)
   })
 
@@ -1734,5 +1765,105 @@ describe("design-backed requirement generations", () => {
     expect((await t.call("delete", reqId)).success).toBe(true)
     expect(existsSync(join(getOpenworkDir(), "requirements", "design-review", reqId))).toBe(false)
     expect(existsSync(page.page.htmlFile)).toBe(true)
+  })
+})
+
+
+describe("draft requirement workspace", () => {
+  it("binds draft metadata only after the requirement index is saved, and permits retry", async () => {
+    // The fixture must never open the real user's database.
+    const storage = await import("../storage")
+    expect(storage.getDbPath().startsWith(tempHome + "/")).toBe(true)
+    const db = await import("../db")
+    await db.initializeDatabase()
+    const parent = join(tempHome, "draft-bind-workspace")
+    mkdirSync(parent, { recursive: true })
+    const create = handlers.get("requirements:create")!
+    const attach = handlers.get("requirements:attach-thread")!
+    const remove = handlers.get("requirements:delete")!
+    const result = await create(null, { creationEntry: "draft", systemId: "sys", title: "新需求草稿", workDir: parent, source: { type: "text", fileName: "" } }) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+    expect(result.success).toBe(true)
+    const { reqId, requirementPath } = result.requirement
+    const createdFacts = () => trackedProductEvent.mock.calls.filter(([event, , properties]) => event === "product.requirement.created" && properties.requirementId === reqId)
+    expect(createdFacts()).toHaveLength(0)
+    const threadId = "draft-bind-fixture"
+    db.createThread(threadId, { title: "新需求草稿", productDraftInit: true, workspacePath: requirementPath })
+    try {
+      failingIndexWrite.path = join(storage.getOpenworkDir(), "requirements", "index.json")
+      try {
+        expect(await attach(null, { reqId, threadId })).toMatchObject({ success: false })
+      } finally { failingIndexWrite.path = "" }
+      expect(JSON.parse(db.getThreadCore(threadId)!.metadata!)).toMatchObject({ productDraftInit: true })
+      expect(createdFacts()).toHaveLength(0)
+      expect(await attach(null, { reqId, threadId })).toMatchObject({ success: true })
+      expect(JSON.parse(db.getThreadCore(threadId)!.metadata!)).toMatchObject({
+        productDraftInit: false, requirementId: reqId, requirementSkillPolicy: "all"
+      })
+      expect(await attach(null, { reqId, threadId })).toMatchObject({ success: true })
+      expect(createdFacts()).toHaveLength(1)
+      expect(createdFacts()[0]).toMatchObject(["product.requirement.created", "product", { requirementId: reqId, creationEntry: "draft", requirementName: "新需求草稿" }])
+      const sync = handlers.get("requirements:sync-manifest")!
+      expect(await sync(null, { reqId, manifest: { prd: { status: "generated", name: "规范需求" } } })).toMatchObject({ success: true })
+      expect(await sync(null, { reqId, manifest: { prd: { status: "published", name: "规范需求", prDetailUrl: "https://example.test/requirement" } } })).toMatchObject({ success: true })
+      expect(createdFacts()).toHaveLength(1)
+      for (const event of ["product.prd.generated", "product.requirement.published"]) {
+        expect(trackedProductEvent).toHaveBeenCalledWith(event, "product", expect.objectContaining({ requirementId: reqId, creationEntry: "draft" }))
+      }
+    } finally {
+      db.deleteThread(threadId)
+      await remove(null, reqId)
+      await db.closeDatabase()
+    }
+  })
+
+  it("renames a draft requirement and only its selected conversation without moving workspace files", async () => {
+    const storage = await import("../storage")
+    expect(storage.getDbPath().startsWith(tempHome + "/")).toBe(true)
+    const db = await import("../db")
+    await db.initializeDatabase()
+    const parent = join(tempHome, "draft-rename-workspace")
+    mkdirSync(parent, { recursive: true })
+    const create = handlers.get("requirements:create")!
+    const attach = handlers.get("requirements:attach-thread")!
+    const rename = handlers.get("requirements:rename")!
+    const remove = handlers.get("requirements:delete")!
+    const result = await create(null, { creationEntry: "draft", systemId: "sys", title: "原名称", workDir: parent, source: { type: "text", fileName: "" } }) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+    expect(result.success).toBe(true)
+    const { reqId, requirementPath } = result.requirement
+    const ids = ["rename-draft-active", "rename-draft-other", "rename-unrelated"]
+    for (const id of ids) db.createThread(id, { title: id, requirementId: id === ids[2] ? "other" : reqId, workspacePath: requirementPath })
+    try {
+      for (const threadId of ids.slice(0, 2)) expect(await attach(null, { reqId, threadId })).toMatchObject({ success: true })
+      expect(await rename(null, { reqId, title: "错误改名", threadId: ids[2] })).toMatchObject({ success: false })
+      expect(await rename(null, { reqId, title: "  新名称  ", threadId: ids[0] })).toMatchObject({ success: true, threadUpdatedAt: expect.any(Number), requirement: { title: "新名称", requirementPath } })
+      expect(db.getThreadCore(ids[0])?.title).toBe("新名称")
+      expect(JSON.parse(db.getThreadCore(ids[0])!.metadata!)).toMatchObject({ requirementTitle: "新名称", requirementId: reqId })
+      expect(db.getThreadCore(ids[1])?.title).toBe(ids[1])
+      expect(db.getThreadCore(ids[2])?.title).toBe(ids[2])
+      expect(existsSync(requirementPath)).toBe(true)
+    } finally {
+      for (const id of ids) db.deleteThread(id)
+      await remove(null, reqId)
+      await db.closeDatabase()
+    }
+  })
+
+  it("remembers the selected parent without creating a requirement, then allocates a draft-only directory name on create", async () => {
+    const parent = join(tempHome, "draft-workspace-parent")
+    mkdirSync(parent, { recursive: true })
+    const select = handlers.get("requirements:select-work-dir")!
+    const get = handlers.get("requirements:get-work-dir")!
+    const create = handlers.get("requirements:create")!
+    const remove = handlers.get("requirements:delete")!
+    openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [parent] })
+    expect(await select(null)).toEqual({ success: true, workDir: parent })
+    expect(await get(null)).toBe(parent)
+    expect(readdirSync(parent)).toEqual([])
+    const result = await create(null, { creationEntry: "draft", systemId: "sys", title: "新需求草稿", workDir: parent, source: { type: "text", fileName: "" } }) as { success: boolean; error?: string; requirement: { reqId: string; requirementPath: string } }
+    expect(result.success, result.error).toBe(true)
+    expect(result.requirement.requirementPath).toBe(join(parent, "requirements", `draft-${result.requirement.reqId}`))
+    expect(existsSync(join(result.requirement.requirementPath, "prd"))).toBe(true)
+    expect(await get(null)).toBe(parent)
+    await remove(null, result.requirement.reqId)
   })
 })

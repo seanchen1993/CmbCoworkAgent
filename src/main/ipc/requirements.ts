@@ -1,3 +1,4 @@
+import { registerRequirementSidebar } from "./requirement-sidebar"
 import type {
   BindRequirementDesignPrototypeRequest, CreateRequirementDesignSourceRequest, DesignPendingGeneration,
   DesignPageSelector, DesignRequirementSourceErrorCode, RequirementDesignSourceStatusResult,
@@ -52,6 +53,7 @@ function reportRequirementEvent(
     schemaVersion: 1,
     requirementId: item.reqId,
     requirementOrigin: "local",
+    ...(item.creationEntry ? { creationEntry: item.creationEntry } : {}),
     systemId: item.systemId,
     ...properties
   })
@@ -109,6 +111,7 @@ export type RequirementSource = {
 
 export type RequirementIndexItem = {
   reqId: string
+  creationEntry?: "draft" | "local"
   domainIndexManaged?: boolean
   allowedSkillNames?: string[]
   threadIds: string[]
@@ -182,6 +185,7 @@ type SaveRequirementFilesPayload = {
 type RequirementDomainSelection = { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string }
 
 type CreateRequirementPayload = {
+  creationEntry?: "draft" | "local"
   domainSelection?: RequirementDomainSelection
   systemId: string
   title: string
@@ -400,8 +404,8 @@ function getRequirementRoot(item: RequirementIndexItem): string {
     : getDefaultRequirementRoot(item.reqId)
 }
 
-function getRequirementWorkspacePath(workDir: string, reqId: string, title: string): string {
-  return path.join(workDir, REQUIREMENTS_DIRNAME, safeSegment(`${reqId}-${title}`, "requirement"))
+function getRequirementWorkspacePath(workDir: string, reqId: string, title: string, draft = false): string {
+  return path.join(workDir, REQUIREMENTS_DIRNAME, safeSegment(draft ? `draft-${reqId}` : `${reqId}-${title}`, "requirement"))
 }
 
 function getRequirementSourcePath(item: RequirementIndexItem): string {
@@ -1268,9 +1272,10 @@ async function createRequirement(
 
   const now = new Date().toISOString()
   const reqId = `req-${Date.now()}-${randomUUID().slice(0, 8)}`
-  const requirementPath = getRequirementWorkspacePath(workDir, reqId, title)
+  const requirementPath = getRequirementWorkspacePath(workDir, reqId, title, payload.creationEntry === "draft")
   const item: RequirementIndexItem = {
     reqId,
+    creationEntry: payload.creationEntry === "draft" ? "draft" : "local",
     allowedSkillNames: [
       ...new Set(
         (payload.allowedSkillNames ?? REQUIREMENT_DEFAULT_SKILL_NAMES).filter(
@@ -1402,7 +1407,8 @@ async function createRequirement(
       }
     })
     committed = true
-    reportRequirementEvent(PRODUCT_EVENTS.created, item, { requirementName: item.title })
+    // Draft creation is complete only when the provisional conversation is bound.
+    if (item.creationEntry !== "draft") reportRequirementEvent(PRODUCT_EVENTS.created, item, { requirementName: item.title })
     return await toRuntimeRequirement(item)
   } finally {
     if (createdRoot && !committed) {
@@ -1426,6 +1432,35 @@ async function attachRequirementThread(
   const item = list[index]
   const currentThreadIds = getRequirementThreadIds(item)
   const currentDevelopmentThreadIds = getRequirementDevelopmentThreadIds(item)
+  let bindDraftThread: (() => void) | undefined
+  if (item.creationEntry === "draft" && normalizedThreadId) {
+    const { getThreadCore, updateThread } = await import("../db")
+    const readMetadata = (): Record<string, unknown> => {
+      const row = getThreadCore(normalizedThreadId)
+      if (!row) throw new Error("需求会话不存在")
+      return row.metadata ? JSON.parse(row.metadata) as Record<string, unknown> : {}
+    }
+    const assertWorkspace = (metadata: Record<string, unknown>): void => {
+      if (typeof metadata.workspacePath !== "string" || !item.requirementPath ||
+          canonicalPathKey(metadata.workspacePath) !== canonicalPathKey(item.requirementPath))
+        throw new Error("需求会话工作区不匹配")
+    }
+    const metadata = readMetadata()
+    if (metadata.productDraftInit === true) {
+      assertWorkspace(metadata)
+      bindDraftThread = () => {
+        const current = readMetadata()
+        assertWorkspace(current)
+        if (current.productDraftInit !== true || !updateThread(normalizedThreadId, { metadata: JSON.stringify({
+          ...current,
+          requirementId: item.reqId,
+          requirementSkillPolicy: "all",
+          requirementTitle: item.title,
+          productDraftInit: false
+        }) })) throw new Error("需求会话已变更")
+      }
+    }
+  }
   if (development && item.source.design?.pendingGeneration?.threadId === normalizedThreadId)
     throw new RequirementDesignSourceError("INVALID_REQUEST", "生成需求的会话不能标记为开发会话")
   if (bindDesignGenerationId !== undefined) {
@@ -1453,7 +1488,18 @@ async function attachRequirementThread(
         : currentDevelopmentThreadIds
   }
   list[index] = next
+  // Complete potentially failing preview/status reads before committing the association.
+  const runtime = await toRuntimeRequirement(next)
   await writeRequirementIndex(next)
+  try {
+    bindDraftThread?.()
+  } catch (error) {
+    await writeRequirementIndex(item)
+    throw error
+  }
+  if (bindDraftThread && currentThreadIds.length === 0) {
+    reportRequirementEvent(PRODUCT_EVENTS.created, next, { requirementName: item.title })
+  }
   if (
     development &&
     normalizedThreadId &&
@@ -1464,7 +1510,7 @@ async function attachRequirementThread(
       entrySurface: "local_requirement"
     })
   }
-  return toRuntimeRequirement(next)
+  return runtime
 }
 
 async function detachRequirementThread(
@@ -1500,6 +1546,9 @@ async function detachRequirementThread(
   }
   list[index] = next
   await writeRequirementIndex(next)
+  if (latestManifestRequestByRequirement.get(normalizedReqId)?.threadId === normalizedThreadId) {
+    latestManifestRequestByRequirement.delete(normalizedReqId)
+  }
   if (wasDevelopment) {
     reportRequirementEvent(PRODUCT_EVENTS.developmentUnlinked, next, {
       developmentThreadId: normalizedThreadId,
@@ -1537,17 +1586,39 @@ async function resetRequirementDevelopment(
   return { requirement: await toRuntimeRequirement(next), threadIds: developmentThreadIds }
 }
 
-async function renameRequirement(reqId: string, title: string): Promise<RequirementRuntimeItem> {
+async function renameRequirement(reqId: string, title: string, threadId?: string): Promise<{ requirement: RequirementRuntimeItem; threadUpdatedAt?: number }> {
   const normalizedReqId = reqId?.trim()
   const normalizedTitle = title?.trim()
   if (!normalizedReqId || !normalizedTitle) throw new Error("需求编号和名称不能为空")
   const list = await readRequirementIndex()
   const index = list.findIndex((item) => item.reqId === normalizedReqId)
   if (index < 0) throw new Error(`需求不存在：${normalizedReqId}`)
-  const next = { ...list[index], title: normalizedTitle, updatedAt: new Date().toISOString() }
-  list[index] = next
+  const previous = list[index]
+  const db = threadId !== undefined ? await import("../db") : undefined
+  const readThread = () => {
+    if (!db || !threadId || !getRequirementThreadIds(previous).includes(threadId) || getRequirementDevelopmentThreadIds(previous).includes(threadId))
+      throw new Error("会话不属于此需求")
+    const row = db.getThreadCore(threadId)
+    const metadata = row?.metadata ? JSON.parse(row.metadata) as Record<string, unknown> : {}
+    if (!row || metadata.requirementId !== normalizedReqId) throw new Error("会话不属于此需求")
+    return metadata
+  }
+  if (db) readThread()
+  const next = { ...previous, title: normalizedTitle, updatedAt: new Date().toISOString() }
   await writeRequirementIndex(next)
-  return toRuntimeRequirement(next)
+  let threadUpdatedAt: number | undefined
+  try {
+    if (db && threadId !== undefined) {
+      const metadata = readThread()
+      const updated = db.updateThread(threadId, { title: normalizedTitle, metadata: JSON.stringify({ ...metadata, requirementTitle: normalizedTitle }) })
+      if (!updated) throw new Error("会话不存在")
+      threadUpdatedAt = updated.updated_at
+    }
+  } catch (error) {
+    await writeRequirementIndex(previous)
+    throw error
+  }
+  return { requirement: await toRuntimeRequirement(next), threadUpdatedAt }
 }
 
 async function updateRequirementSystem(
@@ -2372,6 +2443,8 @@ async function syncRequirementManifest(
 
     const item = list[index]
     const latest = latestManifestRequestByRequirement.get(normalizedReqId)
+    // A validated renderer request is single-use; later refreshes obtain a new token.
+    if (normalizedThreadId) latestManifestRequestByRequirement.delete(normalizedReqId)
     if (item.source.design) {
       const generation = getBoundDesignWork(item)
       const receipt = normalizedThreadId ? latest?.receipt : undefined
@@ -2450,6 +2523,7 @@ async function deleteRequirement(reqId: string): Promise<void> {
     if (index.designCommands) index.designCommands = Object.fromEntries(Object.entries(index.designCommands)
       .filter(([, receipt]) => receipt.reqId !== normalizedReqId && !receipt.existingRequirementIds?.includes(normalizedReqId)))
   })
+  latestManifestRequestByRequirement.delete(normalizedReqId)
   reportRequirementEvent(PRODUCT_EVENTS.deleted, item)
 }
 
@@ -2685,6 +2759,7 @@ export function registerRequirementHandlers(
   getMainWindow?: () => BrowserWindow | null,
   designReader?: RequirementHandlerDesignReader
 ): void {
+  registerRequirementSidebar(ipcMain, event => { requireTrustedRequirementWindow(event, getMainWindow) })
   ipcMain.handle("requirements:list", async () => listRequirements())
   ipcMain.handle("requirements:get-work-dir", async () => getLastRequirementWorkDir())
   ipcMain.handle(
@@ -2855,9 +2930,14 @@ export function registerRequirementHandlers(
   })
   ipcMain.handle(
     "requirements:rename",
-    async (_event, { reqId, title }: { reqId: string; title: string }) => {
+    async (_event, { reqId, title, threadId }: { reqId: string; title: string; threadId?: string }) => {
       try {
-        return { success: true, requirement: await enqueueManifestOperation(reqId, () => renameRequirement(reqId, title)) }
+        const rename = () => enqueueManifestOperation(reqId, () => renameRequirement(reqId, title, threadId))
+        if (threadId !== undefined) {
+          const { requireThreadMutationLease, withThreadMutationLeaseLock } = await import("./thread-run-mutation-lock")
+          return { success: true, ...await withThreadMutationLeaseLock(requireThreadMutationLease(threadId), rename) }
+        }
+        return { success: true, ...await rename() }
       } catch (error) {
         return { success: false, error: error instanceof Error ? error.message : "重命名需求失败" }
       }

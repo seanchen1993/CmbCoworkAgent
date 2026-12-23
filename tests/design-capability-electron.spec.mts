@@ -739,13 +739,15 @@ try {
   // Reload after the direct IPC fixtures so the real sidebar and Skill catalog see them.
   await browser.reload()
   const composer = browser.locator("textarea.composer-textarea:visible")
-  await browser.getByRole("tab", { name: "对话模式" }).click()
+  await browser.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  await browser.getByRole("option", { name: "对话模式", exact: true }).click()
   await browser.locator(`[data-sidebar-thread-id="${existingThread}"]`).click()
   await composer.fill("保留已有草稿")
 
   async function openCanvasCodegen(): Promise<Locator> {
-    await browser.getByRole("tab", { name: "产品模式" }).click()
-    await browser.getByRole("button", { name: "原型设计", exact: true }).click()
+    await browser.getByRole("combobox", { name: "工作模式", exact: true }).click()
+    await browser.getByRole("option", { name: "产品模式", exact: true }).click()
+    await browser.getByRole("button", { name: "设计模式", exact: true }).click()
     await browser.locator(`[data-design-session-id="${attachment.sessionId}"]`).click()
     const entry = browser.getByRole("button", { name: "生成代码", exact: true })
     await entry.waitFor()

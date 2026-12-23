@@ -1,3 +1,5 @@
+import type { SidebarQuery } from "../shared/chat-sidebar"
+import type { ThreadSummaryPage } from "../main/types"
 import type {
   BindRequirementDesignPrototypeRequest, CreateRequirementDesignSourceRequest, DesignRequirementPageSummary,
   DesignRequirementSourceErrorCode, RefreshRequirementDesignSourceRequest, RequirementDesignSourceStatusRequest,
@@ -19,7 +21,10 @@ type RequirementManifestResult = RequirementResult & {
 
 export interface RequirementsApi {
   list: () => Promise<RequirementRuntimeItem[]>
+  sidebarSession: () => Promise<string>
+  sidebarPage: (query: SidebarQuery, session: string) => Promise<ThreadSummaryPage>
   create: (payload: {
+    creationEntry?: "draft" | "local"
     systemId: string
     domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string }
     title: string
@@ -80,7 +85,7 @@ export interface RequirementsApi {
     success: boolean
     error?: string
   }>
-  rename: (payload: { reqId: string; title: string }) => Promise<RequirementResult>
+  rename: (payload: { reqId: string; title: string; threadId?: string }) => Promise<RequirementResult & { threadUpdatedAt?: number }>
   updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string } }) => Promise<RequirementResult>
   saveDesignState: (payload: {
     reqId: string

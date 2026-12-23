@@ -405,7 +405,7 @@ it.each([
   const bindings = { referencedDesignSnapshots,
     validateDesignDraft: vi.fn().mockResolvedValue("设计快照已过期，请续期后重试"),
     setRejectedDesignDraft: vi.fn(),
-    threadId: "thread", workspacePath: "/work", currentThread: {}, managedTurn: null, compactEnabled: startsCompact,
+    threadId: "thread", workspacePath: "/work", currentThread: {}, hasDefaultTitle: false, managedTurn: null, compactEnabled: startsCompact,
     nextOrdinaryQueuedMessage,
     threadContext: { getThreadState: () => ({
       queuedMessages: [current],
@@ -849,6 +849,7 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     totalPendingFileChars: 0,
     hasPendingFilePayload: false,
     composerRightClearanceClass: "",
+    isDraftCreation: false,
     cn: (...values: unknown[]) => values.filter((value) => typeof value === "string").join(" "),
     ...overrides
   }
@@ -940,6 +941,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   const openSideQuestion = vi.fn()
   const error = vi.fn()
   const bindings = {
+    submissionBlocked: false,
     input: "/btw What changed?",
     presentedDelivery: { current: undefined },
     surface: "default",
@@ -1011,7 +1013,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   }
   visit(source)
   if (!submit || !ts.isBlock(submit.body)) throw new Error("Composer submit handler was not found")
-  const parentStart = submit.body.statements.findIndex(statement => statement.getText(source).startsWith("const submittedHistoryWorkspace"))
+  const parentStart = submit.body.statements.findIndex(statement => /^(?:const|let) submittedHistoryWorkspace\b/.test(statement.getText(source)))
   if (parentStart < 0) throw new Error("Ordinary submission boundary was not found")
   const routing = submit.body.statements.slice(0, parentStart).map(statement => statement.getText(source))
   const evaluate = new Function(...Object.keys(bindings), "referencedDesignSnapshots", `
@@ -1253,6 +1255,13 @@ it.each([false, true])("resumes the main queue after leaving fullscreen preview 
 })
 
 describe("Chat composer rendered decision guards", () => {
+  it("blocks keyboard submission while draft skills are preparing without disabling input", async () => {
+    const pending = bindSideSubmit({ input: "我的需求", submissionBlocked: true })
+    expect(await pending.submit({ preventDefault: vi.fn() })).toBeUndefined()
+    expect(pending.openSideQuestion).not.toHaveBeenCalled()
+    const ready = bindSideSubmit({ input: "我的需求", submissionBlocked: false })
+    expect(await ready.submit({ preventDefault: vi.fn() })).toBe("parent")
+  })
   it("blocks resuming a paused queue while any visible draft is being edited", () => {
     const click = source.text.indexOf("onClick={() => resumeRepetitionQueue(")
     const button = source.text.slice(source.text.lastIndexOf("<button", click),

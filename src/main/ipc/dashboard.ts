@@ -16892,7 +16892,7 @@ async function fetchProductModeEvents(filter: Record<string, unknown>[]): Promis
       _source: [
         "eventName", "eventTime", "userName", "sapId", "orgName", "pathName", "upperOrgLv1", "upperOrgLv2",
         "properties.requirementId", "properties.requirementName", "properties.requirementOrigin",
-        "properties.prototypeId", "properties.entrySurface", "properties.systemId"
+        "properties.prototypeId", "properties.entrySurface", "properties.systemId", "properties.creationEntry"
       ],
       ...(after ? { search_after: after } : {})
     })) as {
@@ -16961,7 +16961,10 @@ function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions
         properties: { requirementId, ...extra }
       })
     }
-    fact(PRODUCT_EVENTS.created, { requirementName: "本地示例需求 " + (index + 1) })
+    fact(PRODUCT_EVENTS.created, {
+      requirementName: "本地示例需求 " + (index + 1),
+      ...(index % 8 === 0 ? {} : { creationEntry: index % 3 === 0 ? "local" : "draft" })
+    })
     if (index % 5 !== 0) fact(PRODUCT_EVENTS.prd)
     if (index % 3 !== 0) fact(PRODUCT_EVENTS.published)
     if (index % 4 !== 0) {

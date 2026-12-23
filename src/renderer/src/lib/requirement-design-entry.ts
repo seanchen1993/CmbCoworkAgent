@@ -16,6 +16,7 @@ export type RequirementDesignEntry = {
   functionName?: string
   workspacePath?: string
   preserveDesignWorkspace?: boolean
+  noSyncToRequirement?: boolean
   designWorkspacePath?: string
   designPageKey?: string
   canvasPageId?: string
@@ -50,6 +51,11 @@ export function preserveRequirementDesignWorkspace(
 
 export function storeUploadedRequirementHtml(entry: RequirementDesignEntry): void {
   storeActiveRequirementDesignEntry({ ...entry, origin: "uploaded" }, entry.htmlId)
+}
+
+export function isWorkspaceOnlyRequirementDesign(entry: RequirementDesignEntry): boolean {
+  return entry.noSyncToRequirement === true && entry.scope === "full-prd" &&
+    Boolean(entry.workspacePath) && !entry.requirementFilePath
 }
 
 export function getRequirementDesignFilePaths(entry: RequirementDesignEntry): string[] {
@@ -324,7 +330,10 @@ export function listRequirementDesignEntries(
   const entriesByFunction = new Map<string, RequirementDesignEntry>()
   const entries = getRequirementRelations(storage).requirements[requirementId]?.designSessions ?? {}
   for (const entry of Object.values(entries)) {
-    for (const filePath of getRequirementDesignFilePaths(entry)) {
+    const keys = isWorkspaceOnlyRequirementDesign(entry)
+      ? [`workspace:${entry.workspacePath}:${entry.previewThreadId ?? ""}`]
+      : getRequirementDesignFilePaths(entry)
+    for (const filePath of keys) {
       const existing = entriesByFunction.get(filePath)
       if (
         !existing ||
@@ -372,7 +381,7 @@ function readRequirementDesignAssociations(
         entry?.htmlId === id &&
         entry.requirementId &&
         (entry.source === "space" || entry.source === "remote" || entry.workspacePath) &&
-        entry.requirementFilePath
+        (entry.requirementFilePath || isWorkspaceOnlyRequirementDesign(entry))
       ) {
         valid[id] = entry
       }

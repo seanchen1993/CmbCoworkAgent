@@ -36,6 +36,7 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
 import {
+  getRequirementPrototypeStatus,
   isRequirementGenerated,
   isRequirementPublished,
   type RequirementRecord,
@@ -319,16 +320,12 @@ export function RequirementHistoryList({
                     ? "in-progress"
                     : "not-started"
                 const standardized = item.origin === "space" || isRequirementGenerated(item)
-                const hasPrototype =
-                  item.origin === "space"
-                    ? Boolean(spaceDesign?.htmlFile?.trim())
-                    : Boolean(item.prdManifest.prd.htmlFile?.trim()) ||
-                      item.prdManifest.functions.some((entry) => Boolean(entry.htmlFile?.trim()))
-                const hasPrototypeDesignSession =
-                  item.origin === "space"
-                    ? Boolean(spaceDesign?.htmlId?.trim())
-                    : Boolean(item.prdManifest.prd.htmlId?.trim()) ||
-                      item.prdManifest.functions.some((entry) => Boolean(entry.htmlId?.trim()))
+                const { hasPrototype, hasPrototypeDesignSession } = item.origin === "space"
+                  ? {
+                      hasPrototype: Boolean(spaceDesign?.htmlFile?.trim()),
+                      hasPrototypeDesignSession: Boolean(spaceDesign?.htmlId?.trim())
+                    }
+                  : getRequirementPrototypeStatus(item, requirementRelations[item.id]?.designSessions)
                 const published = item.origin === "space" || isRequirementPublished(item)
                 const description =
                   item.prdManifest.prd.description ||

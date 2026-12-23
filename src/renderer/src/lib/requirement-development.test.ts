@@ -7,6 +7,7 @@ import {
   normalizeRequirementPrdFilePath,
   removeRequirementDevelopmentAssociation,
   resolveRequirementPrdFilePath,
+  resolveRequirementDevelopmentThreadId,
   resolveRequirementDevelopmentHandoff,
   storeRequirementDevelopmentAssociation,
   type RequirementDevelopmentMetadata
@@ -33,6 +34,17 @@ function metadata(requirementId: string): RequirementDevelopmentMetadata {
 }
 
 describe("requirement development associations", () => {
+  it("uses the existing development thread, then indexed thread or stored association", () => {
+    const storage = createStorage()
+    const requirement = { id: "req-1", developmentThreadIds: [] as string[] }
+    expect(resolveRequirementDevelopmentThreadId(requirement, [], storage)).toBeNull()
+    storeRequirementDevelopmentAssociation("stored", metadata(requirement.id), storage)
+    expect(resolveRequirementDevelopmentThreadId(requirement, [], storage)).toBe("stored")
+    requirement.developmentThreadIds = ["indexed"]
+    expect(resolveRequirementDevelopmentThreadId(requirement, [], storage)).toBe("indexed")
+    expect(resolveRequirementDevelopmentThreadId(requirement, [{ thread_id: "live" }] as Parameters<typeof resolveRequirementDevelopmentThreadId>[1], storage)).toBe("live")
+  })
+
   it("resolves a manifest PRD filename inside the requirement prd directory", () => {
     const workspace = String.raw`D:\my-projects\requirements\req-1-简单表格`
 

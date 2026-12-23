@@ -1130,6 +1130,14 @@ interface ChatContainerProps {
   deferWorkflowCardReads?: boolean
   visible?: boolean
   hideWelcomeSkillTabs?: boolean
+  /** Present only for the initial draft requirement composer; ordinary chat uses its existing path. */
+  draftCreation?: {
+    header: React.ReactNode
+    footer: React.ReactNode
+    workspacePicker: React.ReactNode
+    submissionBlocked: boolean
+    resolveSubmitWorkspace: () => Promise<string>
+  }
   readOnlyReason?: string | null
   historyOnly?: boolean
   /** Group execution records may answer existing requests while their composer stays read-only. */
@@ -1844,6 +1852,7 @@ export function ChatContainer({
   visible = true,
   deferWorkflowCardReads = false,
   hideWelcomeSkillTabs = false,
+  draftCreation,
   readOnlyReason = null,
   historyOnly = false,
   allowUserInputInReadOnly = false,
@@ -1859,6 +1868,17 @@ export function ChatContainer({
     const { thread_id, created_at, metadata, status, title } = row
     return { thread_id, created_at, metadata, status, title }
   }))
+  const isDraftCreation = Boolean(draftCreation)
+  const isRequirementChat = isDraftCreation || surface === "requirement-session" ||
+    (surface === "default" && !managedTurn && !currentThread?.metadata?.botId &&
+      (typeof currentThread?.metadata?.requirementId === "string" || currentThread?.metadata?.requirementSkillPolicy === "all"))
+  const isDraftRequirement = isDraftCreation ||
+    (isRequirementChat && currentThread?.metadata?.requirementSkillPolicy === "all")
+  const hasDefaultTitle = Boolean(currentThread?.title?.startsWith("Thread ") ||
+    (isDraftRequirement && currentThread?.title === "新需求草稿"))
+  const submissionBlocked = draftCreation?.submissionBlocked ?? false
+  const resolveSubmitWorkspace = draftCreation?.resolveSubmitWorkspace
+  const ComposerFrame = isDraftCreation ? "div" : React.Fragment
   const setGitWorkspaceStatus = useAppStore((state) => state.setGitWorkspaceStatus)
   const remoteThreadInfo = useMemo(() => getRemoteThreadDisplayInfo(currentThread), [currentThread])
   const resolvedReadOnlyReason =
@@ -1886,8 +1906,8 @@ export function ChatContainer({
   const readOnlyRef = useRef(readOnly)
   readOnlyRef.current = readOnly
   const canAnswerUserInput = !readOnly || (surface === "bot" && allowUserInputInReadOnly)
-  const shouldShowWelcomeHeadline = surfaceConfig.showWelcomeHeadline
-  const shouldShowWelcomeSkillTabs = surfaceConfig.showWelcomeSkillTabs && !hideWelcomeSkillTabs
+  const shouldShowWelcomeHeadline = surfaceConfig.showWelcomeHeadline && !isDraftRequirement
+  const shouldShowWelcomeSkillTabs = surfaceConfig.showWelcomeSkillTabs && !hideWelcomeSkillTabs && !isDraftRequirement
   const shouldShowHarnessDialogTips = surfaceConfig.showHarnessDialogTips && !readOnly
   const modelTrigger = useRef<HTMLButtonElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -7605,10 +7625,12 @@ export function ChatContainer({
     inputRef.current?.form?.requestSubmit()
   })
 
+  const currentSubmissionWorkspace = workspacePath
   const handleSubmit = async (
     e: Pick<Event, "preventDefault">, defaultText = ""
   ): Promise<void> => {
     e.preventDefault()
+    if (submissionBlocked) return
     const liveComposerSource = () => {
       const draft = threadContext.getThreadState(threadId)
       return imageComposerSource(draft, inlineEnabled
@@ -7644,7 +7666,8 @@ export function ChatContainer({
     }
     const isGoalSlashInput = /^\/goal(?:\s|$)/i.test(trimmedInput)
     const submitsSideReferences = !defaultText && !isGoalSlashInput && sideReferences.length > 0
-    const submittedHistoryWorkspace = defaultText ? null : historyWorkspace
+    let submittedHistoryWorkspace = defaultText ? null : historyWorkspace
+    let workspacePath = currentSubmissionWorkspace
     let selectedBotMentions = !defaultText && managedTurn?.mentionOptions && !managedTurn.mentionOptions.filesOnly
       ? parseBotMessageMentions(trimmedInput, draftBotMentions, input.length - input.trimStart().length)
       : []
@@ -7805,7 +7828,7 @@ export function ChatContainer({
       return
     }
     const queuedSubmitFocus = willEnqueueWhileBusy || queueRestoredDraft ? document.activeElement : null
-    const history = preparePromptHistory(submittedHistoryWorkspace, trimmedInput)
+    let history = preparePromptHistory(submittedHistoryWorkspace, trimmedInput)
     const stagedMentionImages: string[] = []
     let releaseImageSource: (() => void) | undefined
 
@@ -7853,6 +7876,20 @@ export function ChatContainer({
           return
         }
 
+        if (!workspacePath && resolveSubmitWorkspace) {
+          const source = liveComposerSource()
+          try {
+            workspacePath = await resolveSubmitWorkspace()
+          } catch (error) {
+            setError(error instanceof Error ? error.message : "准备工作区失败")
+            return
+          }
+          if (!chatViewMountedRef.current || currentThreadIdRef.current !== threadId || liveComposerSource() !== source) return
+          if (!defaultText && !submittedHistoryWorkspace) {
+            submittedHistoryWorkspace = normalizeGitWorkspacePathKey(workspacePath) || "/"
+            history = preparePromptHistory(submittedHistoryWorkspace, trimmedInput)
+          }
+        }
         if (!workspacePath) {
           setError("请先选择一个工作区文件夹再发送消息。")
           return
@@ -8069,6 +8106,7 @@ export function ChatContainer({
           }
         }
         const attachWorkspaceFile = managedTurn?.attachWorkspaceFile
+        const imageWorkspacePath = workspacePath
         atFileResolution = atFileRequestToken ? await resolveAtFileAttachments({
           rawMessage,
           protectedRanges,
@@ -8081,7 +8119,7 @@ export function ChatContainer({
           // preview-only reads bounded without shrinking the draft's accepted files.
           maxTotalChars: Math.max(DEFAULT_ATTACHMENT_TOTAL_CHARS,
             claimedAttachments.reduce((sum, file) => sum + file.content.length, 0)),
-          ...(allowWorkspaceImages && workspacePath ? {
+          ...(allowWorkspaceImages && imageWorkspacePath ? {
             readWorkspaceImage: async (filePath: string, maxLength: number) => {
               const assertCurrent = () => {
                 if (!chatViewMountedRef.current || currentThreadIdRef.current !== threadId ||
@@ -8089,7 +8127,7 @@ export function ChatContainer({
                   throw new Error("@图片所属会话或工作区已变更，请重新选择。")
               }
               assertCurrent()
-              const attachment = await window.api.file.attachWorkspaceImage({ threadId, workspacePath, filePath, maxLength })
+              const attachment = await window.api.file.attachWorkspaceImage({ threadId, workspacePath: imageWorkspacePath, filePath, maxLength })
               stagedMentionImages.push(...attachmentImages(attachment).map(image => image.id))
               assertCurrent()
               return attachment
@@ -8576,7 +8614,6 @@ export function ChatContainer({
         (!isGoalSlashInput || shouldGenerateTitleForGoalSet)
 
       if (shouldGenerateTitleForFirstMessage) {
-        const hasDefaultTitle = currentThread?.title?.startsWith("Thread ")
         if (hasDefaultTitle) {
           // skill-only sends have empty userText. Fall back to the skill name so
           // the sidebar shows something meaningful instead of the raw thread id.
@@ -9349,7 +9386,7 @@ export function ChatContainer({
                   const display = guardCoordinatorPlainText(getQueuedDisplayContent(entry, true))
                   void appendVisibleUserMessageWithTime(display, { id, controls: entry.attachmentInputs?.partsV2 ? entry : undefined, layoutV2: entry.attachmentInputs,
                     hasChatImages: Boolean(entry.chatImages?.length), attachmentDelivery: request.attachmentDelivery })
-                  if (!threadMessages.length && currentThread?.title?.startsWith("Thread ")) {
+                  if (!threadMessages.length && hasDefaultTitle) {
                     const title = entry.text.trim() || entry.skillName
                     if (title) generateTitleForFirstMessage(threadId, title, entry.skillName, entry.skillDescription)
                   }
@@ -9619,7 +9656,6 @@ export function ChatContainer({
         return
       }
       if (isFirstMessage) {
-        const hasDefaultTitle = currentThread?.title?.startsWith("Thread ")
         const titleSource = queued.text.trim() || (queued.skillBlock ? "使用技能" : "")
         if (hasDefaultTitle && titleSource) {
           generateTitleForFirstMessage(
@@ -9702,6 +9738,7 @@ export function ChatContainer({
       disableCoordinatorModeOption,
       disableWorkflowModeOption,
       generateTitleForFirstMessage,
+      hasDefaultTitle,
       getQueuedMessage,
       loadResolvedAgentMode,
       managedTurn,
@@ -11558,7 +11595,7 @@ export function ChatContainer({
       />
 
       <Dialog
-        open={!historyOnly && !!messageForkTarget && !showCustomizeView}
+        open={!isRequirementChat && !historyOnly && !!messageForkTarget && !showCustomizeView}
         onOpenChange={(open) => {
           if (!open && !isMessageForkBusy) resetMessageForkDialog()
         }}
@@ -11845,7 +11882,7 @@ export function ChatContainer({
                         onEditUserMessage={composerReadOnly || surface === "btw" ? undefined : handleEditUserMessage}
                         onSetGoalFromMessage={historyOnly || managedTurn || surface === "btw" ? undefined : handleSetGoalFromMessage}
                         onForkFromMessage={
-                          historyOnly || surface === "btw" || (managedTurn && !managedTurn.ownerConversation)
+                          isRequirementChat || historyOnly || surface === "btw" || (managedTurn && !managedTurn.ownerConversation)
                             ? undefined
                             : handleForkFromMessage
                         }
@@ -12263,9 +12300,12 @@ export function ChatContainer({
               className={cn(
                 sideComposer ? "px-[22px] pb-4" : "px-4 pb-4",
                 goalUi.goal ? "pt-1" : "pt-0",
-                reserveLeftSpace && "md:pl-[20px]"
+                reserveLeftSpace && "md:pl-[20px]",
+                isDraftCreation && "absolute inset-0 flex flex-col overflow-y-auto py-6"
               )}
             >
+              <ComposerFrame {...(isDraftCreation ? { className: "my-auto w-full" } : {})}>
+              {draftCreation?.header}
               {!historyOnly && <GitChangeNotice threadId={threadId} />}
               {composerReadOnly ? (
                 <div className="bot-task-readonly-footer max-w-3xl mx-auto relative">
@@ -12592,14 +12632,12 @@ export function ChatContainer({
                   >
                     {/* Scrollable environment context. */}
                     <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-                      <WorkspacePicker
+                      {draftCreation?.workspacePicker ?? <WorkspacePicker
                         threadId={threadId}
                         environmentRailCollapsed={composerEnvironmentRailCollapsed}
-                        workspaceLockedReason={
-                          managedTurn?.userOwnsComposer ? "任务沿用已绑定的工作目录。" : undefined
-                        }
+                        workspaceLockedReason={managedTurn?.userOwnsComposer ? "任务沿用已绑定的工作目录。" : undefined}
                         onGitStatusChange={setGitWorkspaceStatus}
-                      />
+                      />}
                       <TaskCommitBindingControl
                         surface={surface}
                         threadId={threadId}
@@ -13165,7 +13203,7 @@ export function ChatContainer({
                           composerRightClearanceClass
                         )}
                         rows={managedTurn && !showBotTaskComposerControls ? 1 : 2}
-                        style={{ minHeight: "44px", maxHeight: "200px" }}
+                        style={{ minHeight: isDraftCreation ? "120px" : "44px", maxHeight: "200px" }}
                       />
                       )}
                       {/* Bottom bar: primary execution controls left, send button right */}
@@ -13232,7 +13270,7 @@ export function ChatContainer({
                                       ? !input.trim() && totalPendingFileCount === 0
                                       : !isBtwInput && goalSendButtonDisabledWhileLoading)
                                   }
-                                  title={!stream ? "会话准备中，请稍后发送" : undefined}
+                                  title={!stream || submissionBlocked ? "会话准备中，请稍后发送" : undefined}
                                   aria-label={
                                     managedTurn
                                       ? (managedTurn.busySubmitLabel ?? "加入待办")
@@ -13281,7 +13319,7 @@ export function ChatContainer({
                                 type="submit"
                                 aria-label="发送消息"
                                 disabled={
-                                  !stream || fileJobs.blocked ||
+                                  !stream || fileJobs.blocked || submissionBlocked ||
                                   effectiveInputDisabled ||
                                   (!input.trim() &&
                                     !hasPendingFilePayload && !sideReferences.length &&
@@ -13343,6 +13381,8 @@ export function ChatContainer({
                 </div>
               </form>
               )}
+              {draftCreation?.footer}
+              </ComposerFrame>
             </div>
             </div>
           </>

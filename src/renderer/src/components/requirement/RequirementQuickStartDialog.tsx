@@ -1,38 +1,16 @@
-import { useEffect, useRef, useState } from "react"
-import {
-  ArrowRight,
-  Check,
-  ChevronLeft,
-  FileText,
-  Link,
-  Plus,
-  Sparkles,
-  Upload
-} from "lucide-react"
-import businessRoleImage from "@/assets/requirement-roles/business.avif"
-import designerRoleImage from "@/assets/requirement-roles/designer.avif"
-import developerRoleImage from "@/assets/requirement-roles/developer.png"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle
-} from "@/components/ui/dialog"
+import { useEffect, useState } from "react"
+import { ArrowRight, ArrowUpRight, Check } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { useRequirementProductStore } from "@/lib/requirement-product-store"
 import {
   readStoredRequirementPersona,
   REQUIREMENT_PERSONA_CHANGED_EVENT,
-  readSkipRequirementPersonaSelection,
+  REQUIREMENT_PERSONA_IMAGES,
   saveRequirementPersonaSettings,
   type RequirementPersona
 } from "./requirement-persona"
 
-export type RequirementQuickStartSelection = {
-  source: "text" | "space" | "file" | "link"
-  target: "conversation" | "design" | "development" | "space"
-}
-export const REQUIREMENT_QUICK_START_EVENT = "requirement:quick-start"
+export type RequirementQuickStartSelection = "prd" | "space" | "design" | "development"
 export const REQUIREMENT_PERSONA_SELECT_EVENT = "requirement:select-persona"
 
 const personas: Array<{
@@ -45,9 +23,9 @@ const personas: Array<{
 }> = [
   {
     value: "business",
-    title: "业务人员",
+    title: "产品经理",
     description: "从 0 到 1 梳理并创建新的业务需求",
-    image: businessRoleImage,
+    image: REQUIREMENT_PERSONA_IMAGES.business,
     featureColorLight: "#e8b49e",
     tagClassName: "bg-status-warning text-primary-foreground shadow-sm"
   },
@@ -55,7 +33,7 @@ const personas: Array<{
     value: "development",
     title: "开发人员",
     description: "创建技术需求，原型设计，代码开发",
-    image: developerRoleImage,
+    image: REQUIREMENT_PERSONA_IMAGES.development,
     featureColorLight: "var(--status-info)",
     tagClassName: "bg-status-info text-primary-foreground shadow-sm"
   },
@@ -63,156 +41,94 @@ const personas: Array<{
     value: "design",
     title: "设计人员",
     description: "基于已有特性 需求澄清，UI设计",
-    image: designerRoleImage,
+    image: REQUIREMENT_PERSONA_IMAGES.design,
     featureColorLight: "#beb2e8",
     tagClassName: "bg-primary text-primary-foreground shadow-sm"
   }
 ]
 
-function initialStep(): "persona" | "source" {
-  const persona = readStoredRequirementPersona()
-  return readSkipRequirementPersonaSelection() && persona && persona !== "business"
-    ? "source"
-    : "persona"
-}
-
-const quickStartItems: Array<{
-  source: RequirementQuickStartSelection["source"]
-  title: string
-  description: string
-  actions: Array<{ label: string; target: RequirementQuickStartSelection["target"] }>
-  icon: typeof Plus
-}> = [
+const quickStartItems: Array<{ target: RequirementQuickStartSelection; title: string; description: string }> = [
   {
-    source: "text",
-    title: "新建技术需求 / 需求澄清",
-    description: "白纸起步，边聊边把需求梳理清楚",
-    actions: [{ label: "新建", target: "conversation" }],
-    icon: Plus
+    target: "prd",
+    title: "已有草稿，快速生成发布PRD",
+    description: "导入需求材料，分析澄清并生成规范 PRD。"
   },
   {
-    source: "space",
-    title: "使用需求空间3.0已有的需求",
-    description: "直接选择一条已沉淀的需求，进行开发or设计",
-    actions: [{ label: "去 Tab", target: "space" }],
-    icon: FileText
+    target: "space",
+    title: "选择需求空间3.0需求",
+    description: "直接选择一条已沉淀的需求，进行开发或设计"
   },
   {
-    source: "file",
-    title: "上传需求文件",
-    description: "docx / md / txt，读取全文后开始",
-    actions: [
-      { label: "设计原型", target: "design" },
-      { label: "直接开发", target: "development" }
-    ],
-    icon: Upload
+    target: "design",
+    title: "导入需求，去设计原型",
+    description: "上传需求文件或粘贴需求链接，开始设计"
   },
   {
-    source: "link",
-    title: "粘贴线上的需求链接",
-    description: "内置浏览器整篇读取，读取全文后开始",
-    actions: [
-      { label: "设计原型", target: "design" },
-      { label: "直接开发", target: "development" }
-    ],
-    icon: Link
+    target: "development",
+    title: "导入需求，直接开发",
+    description: "上传需求文件或粘贴需求链接，开始开发"
   }
 ]
 
-const designerRequirementClarificationItem: (typeof quickStartItems)[number] = {
-  source: "text",
-  title: "需求澄清",
-  description: "边聊边把业务需求梳理清楚",
-  actions: [{ label: "新建", target: "conversation" }],
-  icon: Plus
+function getRequirementQuickStartItems(persona: RequirementPersona | null) {
+  if (!persona) return []
+  if (persona === "business") return quickStartItems.filter(item => item.target === "prd")
+  if (persona === "development") return quickStartItems
+  return quickStartItems.filter(item => item.target === "space" || item.target === "design")
 }
 
-export function RequirementQuickStartDialog({
-  open,
-  onOpenChange,
-  onSelect
-}: {
+export function RequirementQuickStartLinks({ onSelect }: {
+  onSelect: (selection: RequirementQuickStartSelection) => void
+}): React.JSX.Element | null {
+  const persona = useRequirementProductStore(state => state.settings.quickStart.persona)
+  const items = getRequirementQuickStartItems(persona)
+  if (!items.length) return null
+  return (
+    <div className="mx-auto mt-6 flex max-w-3xl flex-col items-start gap-2.5">
+      {items.map(item => (
+        <button key={item.target} type="button"
+          className="flex max-w-full items-center gap-3 rounded-full border border-primary/20 bg-primary/[0.07] px-4 py-2 text-left text-sm text-foreground transition-colors hover:border-primary/35 hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          title={item.description}
+          onClick={() => onSelect(item.target)}>
+          <span className="truncate">{item.title}</span>
+          <ArrowUpRight className="size-4 shrink-0" />
+        </button>
+      ))}
+    </div>
+  )
+}
+
+export function RequirementQuickStartDialog({ open, onOpenChange }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  onSelect: (selection: RequirementQuickStartSelection) => void
-}): React.JSX.Element {
-  const [step, setStep] = useState<"persona" | "source">(() => initialStep())
-  const manualPersonaSelectionRef = useRef(false)
-  const [persona, setPersona] = useState<RequirementPersona | null>(() =>
-    readStoredRequirementPersona()
-  )
-  const [skipPersonaSelection, setSkipPersonaSelection] = useState(() =>
-    readSkipRequirementPersonaSelection()
-  )
+}): React.JSX.Element | null {
+  const [persona, setPersona] = useState<RequirementPersona | null>(readStoredRequirementPersona)
 
   useEffect(() => {
     const openPersonaSelection = (): void => {
-      manualPersonaSelectionRef.current = true
       setPersona(readStoredRequirementPersona())
-      setStep("persona")
       onOpenChange(true)
     }
     window.addEventListener(REQUIREMENT_PERSONA_SELECT_EVENT, openPersonaSelection)
     return () => window.removeEventListener(REQUIREMENT_PERSONA_SELECT_EVENT, openPersonaSelection)
   }, [onOpenChange])
 
-  useEffect(() => {
-    if (
-      !open ||
-      manualPersonaSelectionRef.current ||
-      !readSkipRequirementPersonaSelection() ||
-      readStoredRequirementPersona() !== "business"
-    )
-      return
-    onOpenChange(false)
-    onSelect({ source: "text", target: "conversation" })
-  }, [onOpenChange, onSelect, open])
-
   const changeOpen = (nextOpen: boolean): void => {
     if (!nextOpen) {
-      manualPersonaSelectionRef.current = false
-      const storedPersona = readStoredRequirementPersona()
-      setStep(
-        readSkipRequirementPersonaSelection() && storedPersona && storedPersona !== "business"
-          ? "source"
-          : "persona"
-      )
-      setPersona(storedPersona)
-      setSkipPersonaSelection(readSkipRequirementPersonaSelection())
+      setPersona(readStoredRequirementPersona())
     }
     onOpenChange(nextOpen)
   }
 
-  const selectSource = (selection: RequirementQuickStartSelection): void => {
-    changeOpen(false)
-    onSelect(selection)
-  }
-
   const continueWithPersona = (): void => {
     if (!persona) return
-    saveRequirementPersonaSettings(persona, skipPersonaSelection)
+    saveRequirementPersonaSettings(persona)
     window.dispatchEvent(new Event(REQUIREMENT_PERSONA_CHANGED_EVENT))
-    if (persona === "business") {
-      selectSource({ source: "text", target: "conversation" })
-      return
-    }
-    setStep("source")
+    changeOpen(false)
   }
 
-  const availableItems = [
-    ...(persona === "design" ? [designerRequirementClarificationItem] : []),
-    ...quickStartItems.filter((item) => persona === "development" || item.source !== "text")
-  ].map((item) => ({
-    ...item,
-    actions:
-      persona === "design"
-        ? item.actions.filter((action) => action.target !== "development")
-        : item.actions
-  }))
-
+  if (!open) return null
   return (
-    <>
-      {open && step === "persona" ? (
         <section className="fixed inset-0 z-40 flex min-h-0 flex-col overflow-auto bg-background">
           <div className="flex flex-1 items-center justify-center px-6 py-12">
             <div className="w-full max-w-6xl">
@@ -299,7 +215,7 @@ export function RequirementQuickStartDialog({
                     onClick={() => changeOpen(false)}
                     className="min-w-28 rounded-xl border border-border bg-background px-6 py-3 text-sm font-semibold text-muted-foreground transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/60 hover:bg-primary/5 hover:text-primary"
                   >
-                    关闭
+                    取消
                   </button>
                   <button
                     type="button"
@@ -307,103 +223,15 @@ export function RequirementQuickStartDialog({
                     onClick={continueWithPersona}
                     className="group flex min-w-40 items-center justify-center gap-2 rounded-xl bg-primary px-7 py-3 text-sm font-semibold text-primary-foreground shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:bg-primary/90 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:translate-y-0"
                   >
-                    下一步
-                    <ArrowRight className="size-4 transition-transform group-hover:translate-x-0.5" />
+                    确定
                   </button>
-                  <label className="ml-2 flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      checked={skipPersonaSelection}
-                      onChange={(event) => setSkipPersonaSelection(event.target.checked)}
-                      className="size-4 rounded border-border accent-primary"
-                    />
-                    <span>下次直接使用此角色，无需展示</span>
-                  </label>
                 </div>
                 <p className="text-[11px] text-muted-foreground">
-                  角色会保存在本机，下次将自动为你选中
+                  角色会保存在本机，下次将自动使用此角色
                 </p>
               </div>
             </div>
           </div>
         </section>
-      ) : null}
-
-      <Dialog open={open && step === "source"} onOpenChange={changeOpen}>
-        <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[520px]">
-          <DialogHeader className="border-b border-border/70 px-5 pb-4 pt-5 text-left">
-            <div className="flex items-center gap-2">
-              <span className="flex size-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                <Sparkles className="size-4" />
-              </span>
-              <div>
-                <DialogTitle className="flex items-center gap-1 text-base">
-                  <button
-                    type="button"
-                    aria-label="返回选择角色"
-                    onClick={() => setStep("persona")}
-                    className="-ml-1 rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  >
-                    <ChevronLeft className="size-4" />
-                  </button>
-                  快速开始一个新任务
-                </DialogTitle>
-                <DialogDescription className="mt-1 text-xs">
-                  选择需求来源，后续流程将沿用当前已实现的能力
-                </DialogDescription>
-              </div>
-            </div>
-          </DialogHeader>
-
-          <div className="space-y-1.5 p-3">
-            {availableItems.map((item) => {
-              const Icon = item.icon
-              return (
-                <div
-                  key={item.source}
-                  className={cn(
-                    "group flex w-full items-center gap-3 rounded-xl border border-transparent px-3 py-3 text-left",
-                    "transition-colors hover:border-primary/30 hover:bg-primary/5"
-                  )}
-                >
-                  <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary transition-colors group-hover:bg-primary/15">
-                    <Icon className="size-[18px]" strokeWidth={1.8} />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-semibold text-foreground">
-                      {item.title}
-                    </span>
-                    <span className="mt-0.5 block text-xs leading-5 text-muted-foreground">
-                      {item.description}
-                    </span>
-                  </span>
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    {item.actions.map((action) => (
-                      <button
-                        key={action.target}
-                        type="button"
-                        onClick={() => selectSource({ source: item.source, target: action.target })}
-                        className={cn(
-                          "rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                          action.target === "development"
-                            ? "border-border bg-background-elevated text-foreground hover:border-primary hover:text-primary"
-                            : "border-primary/30 bg-primary/10 text-primary hover:bg-primary hover:text-primary-foreground"
-                        )}
-                      >
-                        {action.label}
-                      </button>
-                    ))}
-                  </span>
-                </div>
-              )
-            })}
-          </div>
-
-          <p className="border-t border-border/70 px-5 py-3 text-[11px] text-muted-foreground">
-            选择来源后进入对应的现有流程，已实现的提示词、归档与会话能力保持不变。
-          </p>
-        </DialogContent>
-      </Dialog>
-    </>
   )
 }

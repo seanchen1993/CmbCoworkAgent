@@ -105,7 +105,9 @@ const tokenProjection = `CASE WHEN json_type(${metadata}, '$.${THREAD_INCARNATIO
 const tokenOversized = `json_type(${metadata}, '$.${THREAD_INCARNATION_METADATA_KEY}') = 'text'
   AND octet_length(${token}) > 4096`
 // Match the ordinary sidebar scope, including its linked Bot work conversations.
-const ordinaryThreadPredicate = `NOT (
+const ordinaryThreadPredicate = `json_type(${metadata}, '$.productDraftInit') IS NOT 'true'
+  AND json_type(${metadata}, '$.requirementId') IS NOT 'text'
+  AND NOT (
     json_type(${metadata}, '$.harnessFeature.projectId') IS 'text'
     AND json_type(${metadata}, '$.harnessFeature.slug') IS 'text'
   ) AND NOT (

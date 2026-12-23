@@ -3,6 +3,7 @@ import { readStoredRequirementPersona } from "@/components/requirement/requireme
 
 import {
   getRequirementDesignFilePaths,
+  isWorkspaceOnlyRequirementDesign,
   storeRequirementDesignEntries,
   type RequirementDesignEntry
 } from "@/lib/requirement-design-entry"
@@ -129,7 +130,7 @@ export function useRequirementDesignEntry({
           entries.some(
             (entry) =>
               !entry.requirementId ||
-              !entry.requirementFilePath ||
+              (!entry.requirementFilePath && !isWorkspaceOnlyRequirementDesign(entry)) ||
               (entry.source !== "space" && !entry.workspacePath)
           )
         ) {
@@ -178,7 +179,7 @@ export function useRequirementDesignEntry({
             )
             await client.waitUntilReady(sessionId)
             readyEntry = { ...entry, htmlId: sessionId, bindingReady: true }
-            if (entry.source !== "space") {
+            if (entry.source !== "space" && !isWorkspaceOnlyRequirementDesign(entry)) {
               const requirementFilePaths = getRequirementDesignFilePaths(entry)
               const updated = await window.api.requirements.updateFunctionHtml({
                 reqId: entry.requirementId,

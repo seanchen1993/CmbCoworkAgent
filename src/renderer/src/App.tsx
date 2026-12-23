@@ -18,18 +18,15 @@ import { PageEntryGuide } from "@/components/guides/PageEntryGuide"
 import projectModeGuideImage from "@/assets/guides/feature-create-guide-v5.png"
 import {
   Briefcase,
-  ClipboardList,
   Eye,
   GitBranch,
   Globe2,
   GripVertical,
   Loader2,
-  MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
-  PanelRightOpen,
-  Workflow
+  PanelRightOpen
 } from "lucide-react"
 import { ThreadSidebar } from "@/components/sidebar/ThreadSidebar"
 import { SettingsOverlay } from "@/components/customize/SettingsOverlay"
@@ -43,7 +40,6 @@ import { WorkerStreamPanel } from "@/components/chat/WorkerStreamPanel"
 import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { WorkflowAgentStreamPanel } from "@/components/chat/WorkflowAgentStreamPanel"
 import { ProductModeView } from "@/components/requirement/ProductModeView"
-import { openProductRequirementHistory } from "@/components/requirement/useProductModeController"
 const BotsWorkspace = lazy(() => import("@/components/bots/BotsWorkspace").then(m => ({ default: m.BotsWorkspace })))
 const KanbanView = lazy(() =>
   import("@/components/kanban").then((m) => ({ default: m.KanbanView }))
@@ -83,7 +79,6 @@ import { PetStateBridge } from "@/components/pet/PetStateBridge"
 import { DEFAULT_BROWSER_CDP_CONFIG, initializeStartupWorkspace, observeLastChat, useAppStore } from "@/lib/store"
 import { useGitChangeNoticeListener } from "@/components/git/GitChangeNotice"
 import { ThreadProvider } from "@/lib/thread-context"
-import { openConversationMode } from "@/lib/conversation-mode-navigation"
 import { BotConversationTransitions } from "@/components/bots/BotConversationTransitions"
 import { ElectronIPCTransport } from "@/lib/electron-transport"
 import { getThemeDefinition } from "@/lib/theme-registry"
@@ -110,6 +105,7 @@ import {
   configureAppCatalogLoaders,
   ensureDisabledSkillsChangedInvalidationSource,
   ensureSkillsChangedInvalidationSource,
+  invalidateMarketSkillCatalog,
   revalidateSkillCatalog
 } from "@/lib/app-catalog-cache"
 import { loadPluginCatalogPages, loadSkillCatalogPages } from "@/lib/skill-plugin-catalog"
@@ -273,7 +269,6 @@ function App(): React.JSX.Element {
     setRightModule,
     setBrowserCdpConfig,
     setPendingEvolution,
-    setMainView,
     workerFocusView,
     subagentFocusView,
     workflowAgentFocusView,
@@ -303,7 +298,6 @@ function App(): React.JSX.Element {
       setRightModule: state.setRightModule,
       setBrowserCdpConfig: state.setBrowserCdpConfig,
       setPendingEvolution: state.setPendingEvolution,
-      setMainView: state.setMainView,
       workerFocusView: state.workerFocusView,
       subagentFocusView: state.subagentFocusView,
       workflowAgentFocusView: state.workflowAgentFocusView,
@@ -322,6 +316,7 @@ function App(): React.JSX.Element {
     () =>
       window.api.models.onUserInfoChanged(() => {
         // Discard only account-owned pages/requests; workspace and drafts stay intact.
+        invalidateMarketSkillCatalog()
         useAppStore.setState((state) => ({
           accountRevision: state.accountRevision + 1,
           dashboardAllowed: null
@@ -397,11 +392,6 @@ function App(): React.JSX.Element {
   const moduleInactiveClass = "text-foreground hover:bg-muted/45"
   const sidebarToggleText = sidebarCollapsed ? "显示侧边栏" : "隐藏侧边栏"
   const rightPanelToggleText = rightPanelCollapsed ? "显示右侧面板" : "隐藏右侧面板"
-  const projectModeEnabled = true
-  const selectDesignProjectMode = useCallback(() => {
-    if (!projectModeEnabled) return
-    setMainView("harness")
-  }, [projectModeEnabled, setMainView])
   // Keep the route consumed by the expensive center/right surfaces atomic. A
   // task click updates the lightweight sidebar immediately, while React may
   // finish the old surface and yield before committing the new task/mode as a
@@ -1129,7 +1119,7 @@ function App(): React.JSX.Element {
         <div
           className={`${renderedMainView === "bots" && !showCustomizeView ? "hidden" : "flex"} h-9 w-full shrink-0 app-drag-region items-center border-b border-border`}
         >
-          {/* Left: sidebar toggle, conversation search, and mode navigation */}
+          {/* Left: sidebar toggle and conversation search */}
           <div
             className="flex flex-1 h-9 min-w-0 items-center"
             style={{ marginLeft: "var(--titlebar-inset-left, 0px)" }}
@@ -1167,50 +1157,6 @@ function App(): React.JSX.Element {
                 />
               </div>
             )}
-            <div role="tablist" aria-label="工作模式" className="ml-1 flex h-9 items-center gap-1">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mainView === "thread"}
-                onClick={openConversationMode}
-                className={`${panelToggleBaseClass} ${
-                  mainView === "thread" ? moduleActiveClass : moduleInactiveClass
-                }`}
-              >
-                <MessageSquare size={16} className="shrink-0" strokeWidth={1.8} />
-                <span>对话模式</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mainView === "harness"}
-                aria-disabled={!projectModeEnabled}
-                onClick={selectDesignProjectMode}
-                title={projectModeEnabled ? "切换到项目模式" : "项目模式暂未开放"}
-                className={`${panelToggleBaseClass} ${
-                  projectModeEnabled
-                    ? mainView === "harness"
-                      ? moduleActiveClass
-                      : moduleInactiveClass
-                    : "cursor-not-allowed text-muted-foreground/50"
-                }`}
-              >
-                <Workflow size={16} className="shrink-0" strokeWidth={1.8} />
-                <span>项目模式</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mainView === "design"}
-                onClick={openProductRequirementHistory}
-                className={`${panelToggleBaseClass} ${
-                  mainView === "design" ? moduleActiveClass : moduleInactiveClass
-                }`}
-              >
-                <ClipboardList size={16} className="shrink-0" strokeWidth={1.8} />
-                <span>产品模式</span>
-              </button>
-            </div>
           </div>
           {/* Center: logo + title */}
           <div
@@ -1495,7 +1441,7 @@ function App(): React.JSX.Element {
               </div>
             ) : null}
 
-            {renderedMainView === "design" && <ProductModeView />}
+            {renderedMainView === "design" && <ProductModeView sidebarWidth={leftWidth} sidebarCollapsed={sidebarCollapsed} onSidebarResize={handleLeftResize} />}
 
             {/* Dashboard 面板 */}
             {renderedMainView === "dashboard" && dashboardAllowed === true && (

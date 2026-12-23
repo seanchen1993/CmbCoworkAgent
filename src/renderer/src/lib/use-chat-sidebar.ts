@@ -5,14 +5,16 @@ import { observeSidebarChanges } from "./chat-sidebar-events"
 import { useAppStore } from "./store"
 
 let shared: SidebarDirectory | undefined
-let subscribers = 0
-let unsubscribe: (() => void) | undefined
+const connections = new Map<SidebarDirectory, { subscribers: number; unsubscribe?: () => void }>()
 
-function connect(directory: SidebarDirectory) {
-  if (!subscribers++) {
+function connect(directory: SidebarDirectory, onPinInvalidated?: (callback: () => void) => () => void) {
+  const connection: { subscribers: number; unsubscribe?: () => void } =
+    connections.get(directory) ?? { subscribers: 0 }
+  connections.set(directory, connection)
+  if (!connection.subscribers++) {
     const off = observeSidebarChanges(directory.invalidate)
     const changed = window.api.threads.onThreadsChanged(directory.reload)
-    const pins = window.api.threads.onSidebarInvalidated(directory.reload)
+    const pins = onPinInvalidated?.(directory.reload)
     const project = window.api.threads.onChatProjectChanged((change) => {
       if (change.kind === "thread") directory.invalidate(change.id)
     })
@@ -23,10 +25,10 @@ function connect(directory: SidebarDirectory) {
       }
     })
     window.addEventListener("focus", directory.reload)
-    unsubscribe = () => {
+    connection.unsubscribe = () => {
       off()
       changed()
-      pins()
+      pins?.()
       project()
       account()
       window.removeEventListener("focus", directory.reload)
@@ -34,28 +36,30 @@ function connect(directory: SidebarDirectory) {
     directory.reload()
   }
   return () => {
-    if (!--subscribers) {
-      unsubscribe?.()
+    if (!--connection.subscribers) {
+      connection.unsubscribe?.()
+      connections.delete(directory)
       directory.reset()
     }
   }
 }
 
-function getDirectory() {
-  return (shared ??= new SidebarDirectory(window.api.threads))
-}
-
-export function useChatSidebar(enabled: boolean, currentId: string | null) {
-  const directory = getDirectory()
+export function useSidebarDirectory(directory: SidebarDirectory, enabled: boolean, currentId: string | null, onPinInvalidated?: (callback: () => void) => () => void) {
   const view = useSyncExternalStore(directory.subscribe, directory.snapshot)
-  const account = useAppStore((state) => state.accountRevision)
+  const account = useAppStore(state => state.accountRevision)
   useEffect(() => {
-    if (enabled) return connect(directory)
+    if (enabled) return connect(directory, onPinInvalidated)
     return undefined
-  }, [directory, enabled])
+  }, [directory, enabled, onPinInvalidated])
   useEffect(() => {
     if (enabled && currentId) directory.invalidate(currentId)
   }, [directory, enabled, currentId, account, view.preferences?.sort])
+  return { directory, view }
+}
+
+export function useChatSidebar(enabled: boolean, currentId: string | null) {
+  const directory = shared ??= new SidebarDirectory(window.api.threads)
+  const { view } = useSidebarDirectory(directory, enabled, currentId, window.api.threads.onSidebarInvalidated)
   const local = useChatVisits((state) =>
     enabled && state.session === view.preferences?.session ? state.visits : undefined
   )

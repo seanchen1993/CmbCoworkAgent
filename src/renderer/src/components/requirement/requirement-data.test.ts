@@ -3,10 +3,22 @@ import {
   deleteOwnedRequirementDesignSessions,
   fromPersistedRequirement,
   getRequirementSourceDocumentFiles,
+  getRequirementPrototypeStatus,
   normalizeRequirementSpaceManifest
 } from "./requirement-data"
 
 describe("design-backed requirement details", () => {
+  it("derives prototype status from the manifest or an existing directory-only design association", () => {
+    const draft = { prdManifest: normalizeRequirementSpaceManifest({ prd: { status: "generated" } }) }
+    expect(getRequirementPrototypeStatus(draft)).toEqual({ hasPrototype: false, hasPrototypeDesignSession: false })
+    expect(getRequirementPrototypeStatus(draft, { ds: { htmlId: "ds" } }))
+      .toEqual({ hasPrototype: false, hasPrototypeDesignSession: true })
+    expect(getRequirementPrototypeStatus(draft, { ds: { htmlId: "ds", htmlFile: "/prototype.html" } }))
+      .toEqual({ hasPrototype: true, hasPrototypeDesignSession: true })
+    const existing = { prdManifest: normalizeRequirementSpaceManifest({ functions: [{ fr: "FR1", htmlId: "other", htmlFile: "/old.html" }] }) }
+    expect(getRequirementPrototypeStatus(existing)).toEqual({ hasPrototype: true, hasPrototypeDesignSession: true })
+  })
+
   it("hides the design material tree with either separator without hiding ordinary uploads", () => {
     const paths = [
       "/source/design",
