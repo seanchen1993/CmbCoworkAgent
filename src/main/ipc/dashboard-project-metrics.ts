@@ -10,6 +10,7 @@ import {
   type ProjectMetricDevClawSource,
   type ProjectMetricProjectItem,
   type ProjectMetricProjectsData,
+  type ProjectMetricComparisonData,
   type ProjectMetricSummaryData,
   type ProjectMetricTrendData,
   type ProjectMetricTrendFilters,
@@ -38,7 +39,11 @@ import {
   projectMetricSampleReasons,
   PROJECT_METRIC_SAMPLE_KEYS
 } from "../../shared/project-metric-samples"
-import { projectInPeriod, projectMetricGroups } from "./dashboard-project-metric-calculations"
+import {
+  projectInPeriod,
+  projectMetricComparison,
+  projectMetricGroups
+} from "./dashboard-project-metric-calculations"
 import {
   PROJECT_METRIC_BY_KEY,
   readProjectMetricPercentileSample
@@ -913,7 +918,7 @@ function summarize(ctx: Context, filters: ProjectMetricFilters): ProjectMetricSu
 export async function fetchProjectMetricSummary(
   filters: ProjectMetricFilters,
   deps: ProjectMetricDependencies
-): Promise<ProjectMetricSummaryData> {
+): Promise<ProjectMetricComparisonData> {
   const ctx = await context(filters, deps)
   try {
     await loadProjectFeatureDetails(ctx.items, deps, filters.factRefreshKey)
@@ -922,8 +927,11 @@ export async function fetchProjectMetricSummary(
     ctx.warnings.push(`特性类型暂不可用：${failure(error)}`)
   }
   return {
-    ...summarize(ctx, filters),
-    featureTypeOptions: strings(ctx.items.flatMap((project) => project.featureTypes ?? []))
+    ...projectMetricComparison(ctx.items, filters),
+    pluginOptions: ctx.snapshot.pluginOptions,
+    featureTypeOptions: strings(ctx.items.flatMap((project) => project.featureTypes ?? [])),
+    truncated: false,
+    warnings: ctx.warnings
   }
 }
 function recentMonths(): Array<{ month: string; range: ProjectMetricFilters["range"] }> {
@@ -1773,15 +1781,18 @@ function mockOverview(
 }
 export function makeMockProjectMetricSummary(
   filters: ProjectMetricFilters
-): ProjectMetricSummaryData {
+): ProjectMetricComparisonData {
   const items = mockItems()
   const scoped = items.filter(
     (project) =>
       !projectCandidateReason(project, filters) || !projectCandidateReason(project, filters, true)
   )
   return {
-    ...mockSummary(items, filters),
-    featureTypeOptions: strings(scoped.flatMap((project) => project.featureTypes ?? []))
+    ...projectMetricComparison(items, filters),
+    pluginOptions: ["CMBDevClaw"],
+    featureTypeOptions: strings(scoped.flatMap((project) => project.featureTypes ?? [])),
+    truncated: false,
+    warnings: [PROJECT_CALENDAR_NOTE]
   }
 }
 export function makeMockProjectMetricProjects(

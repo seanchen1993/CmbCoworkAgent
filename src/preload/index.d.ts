@@ -264,7 +264,7 @@ import type {
   ProjectMetricListOptions,
   ProjectMetricProjectsData,
   ProjectMetricOverviewData,
-  ProjectMetricSummaryData,
+  ProjectMetricComparisonData,
   ProjectMetricTrendData,
   ProjectMetricTrendFilters
 } from "../shared/project-metrics"
@@ -3137,7 +3137,7 @@ interface CustomAPI {
     ) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>
     projectMetricSummary: (
       filters: ProjectMetricFilters
-    ) => Promise<{ success: boolean; data?: ProjectMetricSummaryData; error?: string }>
+    ) => Promise<{ success: boolean; data?: ProjectMetricComparisonData; error?: string }>
     projectMetricTrend: (
       filters: ProjectMetricTrendFilters
     ) => Promise<{ success: boolean; data?: ProjectMetricTrendData; error?: string }>

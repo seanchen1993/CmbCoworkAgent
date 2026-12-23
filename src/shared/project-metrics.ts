@@ -1,4 +1,5 @@
 export type ProjectMetricDevelopmentMode = "devclaw" | "non_devclaw"
+export type ProjectMetricComparisonMode = "all" | ProjectMetricDevelopmentMode
 
 export const PROJECT_METRIC_DEVELOPMENT_LABELS = {
   non_devclaw: "非智能化项目",
@@ -139,8 +140,10 @@ export interface ProjectMetricCalculation {
   multiplier: number
 }
 
-export interface ProjectMetricSummaryGroup {
-  developmentMode: ProjectMetricDevelopmentMode
+export interface ProjectMetricSummaryGroup<
+  Mode extends ProjectMetricComparisonMode = ProjectMetricDevelopmentMode
+> {
+  developmentMode: Mode
   projectCount: number
   calculations: Record<ProjectMetricValueKey, ProjectMetricCalculation>
   percentiles?: Partial<Record<ProjectMetricValueKey, ProjectMetricDistribution>>
@@ -174,6 +177,10 @@ export interface ProjectMetricSummaryData {
   featureTypeOptions?: string[]
   truncated: boolean
   warnings: string[]
+}
+
+export interface ProjectMetricComparisonData extends ProjectMetricSummaryData {
+  allProjects: ProjectMetricSummaryGroup<"all">
 }
 
 export type ProjectMetricTrendFilters = Omit<ProjectMetricFilters, "range">

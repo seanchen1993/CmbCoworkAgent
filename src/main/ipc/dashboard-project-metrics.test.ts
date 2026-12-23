@@ -376,6 +376,61 @@ describe("普通对话的精益项目归属", () => {
 })
 
 describe("研发效能统一项目口径", () => {
+  it("全部项目按合并样本重算汇总和分位数，点击同一指标可看到相同的项目", async () => {
+    const { deps } = fixture({
+      projects: [
+        project("P1", { featureCodes: ["F1"], notAdjustFuns: 150, devWorkHours: 152.25 }),
+        project("P2", { featureCodes: ["F1", "F2"], notAdjustFuns: 20, devWorkHours: 304.5 }),
+        project("P3", { featureCodes: ["F2"], notAdjustFuns: 70, devWorkHours: 152.25 })
+      ],
+      cumulativeTotals: { "h-P1": { lines: 100, input: 500, output: 100 } }
+    })
+    const { allProjects, groups } = await fetchProjectMetricSummary(october, deps)
+    expect(
+      groups.map(({ projectCount, functionPointsPerPersonMonth }) => [
+        projectCount,
+        functionPointsPerPersonMonth
+      ])
+    ).toEqual([
+      [1, 150],
+      [2, 30]
+    ])
+    expect(allProjects).toMatchObject({
+      developmentMode: "all",
+      projectCount: 3,
+      functionPointsPerPersonMonth: 60,
+      throughputFeatureCount: 2,
+      featuresPerPersonMonth: 0.5,
+      avgInputTokens: 500,
+      samples: { productivity: 3, throughput: 3, token: 1 }
+    })
+    expect(allProjects.percentiles?.functionPointsPerPersonMonth).toEqual({
+      sampleCount: 3,
+      values: { 50: 70, 80: 118, 90: 134 }
+    })
+
+    const percentileDetails = await fetchProjectMetricProjects(
+      october,
+      {
+        developmentMode: "all",
+        metricSample: "productivity",
+        percentileMetric: "functionPointsPerPersonMonth"
+      },
+      deps
+    )
+    expect(percentileDetails.total).toBe(
+      allProjects.percentiles?.functionPointsPerPersonMonth?.sampleCount
+    )
+    expect(percentileDetails.items.map(({ prjCode }) => prjCode).sort()).toEqual(["P1", "P2", "P3"])
+    const tokenDetails = await fetchProjectMetricProjects(
+      october,
+      { developmentMode: "all", metricSample: "token" },
+      deps
+    )
+    expect(tokenDetails.total).toBe(allProjects.samples.token)
+    expect(tokenDetails.items.map(({ prjCode }) => prjCode)).toEqual(["P1"])
+  })
+
   it("按任一关联特性类型筛选两类项目，汇总、趋势、明细和导出按项目去重", async () => {
     const { deps } = fixture({
       projects: [
@@ -398,6 +453,7 @@ describe("研发效能统一项目口径", () => {
       new Set(["报表类", "技术类", "业务类", "未分类"])
     )
     expect(summary.groups.map(({ projectCount }) => projectCount)).toEqual([1, 1])
+    expect(summary.allProjects.projectCount).toBe(2)
     expect(summary.groups[0].throughputFeatureCount).toBe(2)
 
     const projects = await fetchProjectMetricProjects(filters, { exportAll: true }, deps)

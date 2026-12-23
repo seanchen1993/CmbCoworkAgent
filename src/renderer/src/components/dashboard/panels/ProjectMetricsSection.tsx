@@ -53,13 +53,14 @@ import {
   PROJECT_METRIC_PERCENTILES,
   PROJECT_METRIC_DEVELOPMENT_LABELS,
   projectMetricDevelopmentLabels,
+  type ProjectMetricComparisonData,
+  type ProjectMetricComparisonMode,
   type ProjectMetricDevelopmentFilter,
   type ProjectMetricFilters,
   type ProjectMetricListOptions,
   type ProjectMetricPercentile,
   type ProjectMetricProjectsData,
   type ProjectMetricProjectItem,
-  type ProjectMetricSummaryData,
   type ProjectMetricSummaryGroup,
   type ProjectMetricTrendFilters,
   type ProjectMetricValueKey
@@ -79,6 +80,33 @@ const PHASE_OPTIONS = [
 ]
 
 const ALL_VALUE = "__all__"
+
+const COMPARISON_COLUMN_STYLES = {
+  all: {
+    label: "全部项目",
+    header: "border-green-500/15 bg-green-500/10 text-green-800 dark:text-green-200",
+    dot: "bg-green-500",
+    value: "text-green-700 dark:text-green-300",
+    count: "text-green-700 dark:text-green-300",
+    cell: "border-green-500/10 bg-green-500/[0.025]"
+  },
+  devclaw: {
+    label: "CMBDevClaw",
+    header: "border-sky-500/15 bg-sky-500/10 text-sky-800 dark:text-sky-200",
+    dot: "bg-sky-500",
+    value: "text-sky-700 dark:text-sky-300",
+    count: "text-sky-700/70 dark:text-sky-300/70",
+    cell: "border-sky-500/10 bg-sky-500/[0.025]"
+  },
+  non_devclaw: {
+    label: "非 CMBDevClaw 项目",
+    header: "border-amber-500/15 bg-amber-500/10 text-amber-900 dark:text-amber-200",
+    dot: "bg-amber-500",
+    value: "text-amber-800 dark:text-amber-300",
+    count: "text-amber-800/70 dark:text-amber-300/70",
+    cell: "border-amber-500/10 bg-amber-500/[0.025]"
+  }
+} as const
 
 function nullableNumber(value: string): number | null {
   if (!value.trim()) return null
@@ -101,13 +129,6 @@ function formatCompact(value: number | null): string {
   return String(Math.round(value))
 }
 
-function summaryGroup(
-  data: ProjectMetricSummaryData | null,
-  mode: "devclaw" | "non_devclaw"
-): ProjectMetricSummaryGroup | null {
-  return data?.groups.find((group) => group.developmentMode === mode) ?? null
-}
-
 function SummaryValue({
   value,
   sample,
@@ -117,16 +138,14 @@ function SummaryValue({
   value: number | null
   sample?: React.ReactNode
   formatter?: (value: number | null) => string
-  tone: "devclaw" | "non_devclaw"
+  tone: ProjectMetricComparisonMode
 }): React.JSX.Element {
   return (
     <div>
       <div
         className={cn(
           "text-base font-semibold tabular-nums",
-          tone === "devclaw"
-            ? "text-sky-700 dark:text-sky-300"
-            : "text-amber-800 dark:text-amber-300"
+          COMPARISON_COLUMN_STYLES[tone].value
         )}
       >
         {formatter(value)}
@@ -145,7 +164,7 @@ function SummaryTokenPerLineValue({
   input: number | null
   output: number | null
   sample?: React.ReactNode
-  tone: "devclaw" | "non_devclaw"
+  tone: ProjectMetricComparisonMode
 }): React.JSX.Element {
   if (input === null && output === null) {
     return <SummaryValue value={null} sample={sample} tone={tone} />
@@ -155,9 +174,7 @@ function SummaryTokenPerLineValue({
       <div
         className={cn(
           "space-y-0.5 text-sm font-semibold tabular-nums",
-          tone === "devclaw"
-            ? "text-sky-700 dark:text-sky-300"
-            : "text-amber-800 dark:text-amber-300"
+          COMPARISON_COLUMN_STYLES[tone].value
         )}
       >
         <div>输入 Token/行 {formatCompact(input)}</div>
@@ -180,7 +197,7 @@ interface ProjectMetricSampleSelection {
   key: NonNullable<ProjectMetricListOptions["metricSample"]>
   percentileMetric?: ProjectMetricValueKey
   label: string
-  developmentMode: "devclaw" | "non_devclaw"
+  developmentMode: ProjectMetricComparisonMode
 }
 
 function SummaryMetricValue({
@@ -192,8 +209,8 @@ function SummaryMetricValue({
   sampleDisabled
 }: {
   row: SummaryMetricRow
-  group: ProjectMetricSummaryGroup | null
-  tone: "devclaw" | "non_devclaw"
+  group: ProjectMetricSummaryGroup<ProjectMetricComparisonMode> | null
+  tone: ProjectMetricComparisonMode
   percentile: ProjectMetricPercentile | null
   onSelectSample: (sample: ProjectMetricSampleSelection) => void
   sampleDisabled: boolean
@@ -206,7 +223,7 @@ function SummaryMetricValue({
         type="button"
         className="block text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:no-underline disabled:opacity-50"
         disabled={sampleDisabled}
-        aria-label={`查看${row.label}的${tone === "devclaw" ? "CMBDevClaw" : "非CMBDevClaw"}有效样本`}
+        aria-label={`查看${row.label}的${COMPARISON_COLUMN_STYLES[tone].label}有效样本`}
         onClick={() =>
           onSelectSample({
             key: row.sample,
@@ -246,17 +263,14 @@ function SummaryMetricCell({
   sampleDisabled
 }: {
   row: SummaryMetricRow
-  group: ProjectMetricSummaryGroup | null
-  tone: "devclaw" | "non_devclaw"
+  group: ProjectMetricSummaryGroup<ProjectMetricComparisonMode> | null
+  tone: ProjectMetricComparisonMode
   percentile: ProjectMetricPercentile | null
-  issueGroups: ProjectMetricSummaryGroup[]
+  issueGroups: ProjectMetricSummaryGroup<ProjectMetricComparisonMode>[]
   onSelectSample: (sample: ProjectMetricSampleSelection) => void
   sampleDisabled: boolean
 }): React.JSX.Element {
-  const cellClassName =
-    tone === "devclaw"
-      ? "border-l border-sky-500/10 bg-sky-500/[0.025]"
-      : "border-l border-amber-500/10 bg-amber-500/[0.025]"
+  const cellClassName = cn("border-l", COMPARISON_COLUMN_STYLES[tone].cell)
   const value = (
     <SummaryMetricValue
       row={row}
@@ -301,7 +315,7 @@ function SummaryComparison({
   onPercentileChange,
   onSelectSample
 }: {
-  data: ProjectMetricSummaryData | null
+  data: ProjectMetricComparisonData | null
   loading: boolean
   error: string | null
   adapterName: string
@@ -309,11 +323,14 @@ function SummaryComparison({
   onPercentileChange: (percentile: ProjectMetricPercentile | null) => void
   onSelectSample: (sample: ProjectMetricSampleSelection) => void
 }): React.JSX.Element {
-  const devclaw = summaryGroup(data, "devclaw")
-  const nonDevclaw = summaryGroup(data, "non_devclaw")
-  const issueGroups = [devclaw, nonDevclaw].filter(
-    (group): group is ProjectMetricSummaryGroup => group !== null
-  )
+  const columns = (["all", "devclaw", "non_devclaw"] as const).map((mode) => ({
+    mode,
+    group:
+      mode === "all"
+        ? (data?.allProjects ?? null)
+        : (data?.groups.find((group) => group.developmentMode === mode) ?? null)
+  }))
+  const issueGroups = columns.flatMap(({ group }) => (group ? [group] : []))
   const rows: SummaryMetricRow[] = [
     ...PROJECT_METRIC_INDICATORS.slice(0, 4).map(
       (metric): SummaryMetricRow => ({
@@ -447,11 +464,15 @@ function SummaryComparison({
       {error ? (
         <div className="mb-3 text-xs text-destructive">刷新失败，当前展示上一次结果：{error}</div>
       ) : null}
-      <div className="overflow-hidden rounded-lg border border-border bg-background shadow-sm">
-        <table className="w-full min-w-[620px] text-sm">
+      <div className="overflow-x-auto rounded-lg border border-border bg-background shadow-sm">
+        <table className="w-full min-w-[880px] table-fixed text-sm">
+          <colgroup>
+            <col className="w-[32%]" />
+            <col span={3} />
+          </colgroup>
           <thead className="text-left text-xs">
             <tr>
-              <th className="w-[38%] bg-muted/40 px-4 py-3 font-medium text-muted-foreground">
+              <th className="bg-muted/40 px-4 py-3 font-medium text-muted-foreground">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span>对比指标</span>
                   <Select
@@ -479,23 +500,20 @@ function SummaryComparison({
                   </span>
                 </div>
               </th>
-              <th className="border-l border-sky-500/15 bg-sky-500/10 px-4 py-3">
-                <div className="flex items-center gap-2 font-semibold text-sky-800 dark:text-sky-200">
-                  <span className="size-2 rounded-full bg-sky-500" />
-                  CMBDevClaw
-                  <span className="ml-auto font-normal tabular-nums text-sky-700/70 dark:text-sky-300/70">
-                    {formatCount(devclaw?.projectCount ?? null)} 项目
-                  </span>
-                </div>
-              </th>
-              <th className="border-l border-amber-500/15 bg-amber-500/10 px-4 py-3">
-                <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-200">
-                  <span className="size-2 rounded-full bg-amber-500" />非 CMBDevClaw 项目
-                  <span className="ml-auto font-normal tabular-nums text-amber-800/70 dark:text-amber-300/70">
-                    {formatCount(nonDevclaw?.projectCount ?? null)} 项目
-                  </span>
-                </div>
-              </th>
+              {columns.map(({ mode, group }) => {
+                const style = COMPARISON_COLUMN_STYLES[mode]
+                return (
+                  <th key={mode} scope="col" className={cn("border-l px-4 py-3", style.header)}>
+                    <div className="flex items-center gap-2 whitespace-nowrap font-semibold">
+                      <span className={cn("size-2 shrink-0 rounded-full", style.dot)} />
+                      {style.label}
+                      <span className={cn("ml-auto font-normal tabular-nums", style.count)}>
+                        {formatCount(group?.projectCount ?? null)} 项目
+                      </span>
+                    </div>
+                  </th>
+                )
+              })}
             </tr>
           </thead>
           <tbody className="divide-y divide-border/70">
@@ -507,24 +525,18 @@ function SummaryComparison({
                     <MetricHint label={row.label}>{row.hint}</MetricHint>
                   </div>
                 </td>
-                <SummaryMetricCell
-                  row={row}
-                  group={devclaw}
-                  tone="devclaw"
-                  percentile={percentile}
-                  issueGroups={issueGroups}
-                  onSelectSample={onSelectSample}
-                  sampleDisabled={loading || Boolean(error)}
-                />
-                <SummaryMetricCell
-                  row={row}
-                  group={nonDevclaw}
-                  tone="non_devclaw"
-                  percentile={percentile}
-                  issueGroups={issueGroups}
-                  onSelectSample={onSelectSample}
-                  sampleDisabled={loading || Boolean(error)}
-                />
+                {columns.map(({ mode, group }) => (
+                  <SummaryMetricCell
+                    key={mode}
+                    row={row}
+                    group={group}
+                    tone={mode}
+                    percentile={percentile}
+                    issueGroups={issueGroups}
+                    onSelectSample={onSelectSample}
+                    sampleDisabled={loading || Boolean(error)}
+                  />
+                ))}
               </tr>
             ))}
           </tbody>
@@ -830,7 +842,7 @@ export function ProjectMetricsSection({
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(20)
   const [sortBy, setSortBy] = useState<ProjectMetricSortKey>("deliveryDays")
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc")
-  const [summary, setSummary] = useState<ProjectMetricSummaryData | null>(null)
+  const [summary, setSummary] = useState<ProjectMetricComparisonData | null>(null)
   const [projects, setProjects] = useState<ProjectMetricProjectsData | null>(null)
   const [summaryLoading, setSummaryLoading] = useState(false)
   const [projectsLoading, setProjectsLoading] = useState(false)
@@ -1272,7 +1284,9 @@ export function ProjectMetricsSection({
               {activeSample.percentileMetric ? "分位数样本" : "有效样本"}：{activeSample.label} ·{" "}
               {activeSample.developmentMode === "devclaw"
                 ? "项目模式和对话模式"
-                : PROJECT_METRIC_DEVELOPMENT_LABELS.non_devclaw}
+                : activeSample.developmentMode === "all"
+                  ? "全部项目"
+                  : PROJECT_METRIC_DEVELOPMENT_LABELS.non_devclaw}
             </span>
             <Button
               variant="ghost"
