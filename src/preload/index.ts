@@ -315,6 +315,7 @@ import type {
   ProjectMetricGroup,
   ProjectMetricGroupOptions,
   DashboardOrgScope,
+  DashboardPluginScope,
   DashboardOverviewTab,
   ProjectMetricListOptions,
   ProjectMetricTrendFilters
@@ -4416,7 +4417,7 @@ const api = {
     pluginAggregate: (
       adapterName: string,
       range: { from: string; to: string },
-      scope?: DashboardOrgScope
+      scope?: DashboardPluginScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:pluginAggregate", adapterName, range, scope),
     projectModeFeatureCommits: (

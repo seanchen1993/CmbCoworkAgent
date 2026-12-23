@@ -1960,11 +1960,11 @@ async function stageFilesForCommit(
  * successful commit's index is installed. A rejected native commit leaves the
  * actual index byte-for-byte unchanged, including partially staged files.
  */
-async function commitAuthorizedPanelSelection(
+async function commitPanelSelectionWithIndexLock(
   worktreePath: string,
   files: string[],
   message: string,
-  assertCurrent: () => Promise<void>,
+  assertCurrent: (() => Promise<void>) | undefined,
   manualSelection = false
 ): Promise<{ sha: string; warning?: string }> {
   const gitIndex = (await runGit(worktreePath, ["rev-parse", "--git-path", "index"], { silent: true }))
@@ -1999,27 +1999,34 @@ async function commitAuthorizedPanelSelection(
     let commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--", ...files]
     let executable: string | undefined
     let commitEnv: NodeJS.ProcessEnv = env
-    if (manualSelection) {
-      const root = await getGitRootForPath(worktreePath)
-      if (!root) throw new Error("目标仓库已不可用")
+    const usePathspecFile = exceedsGitPathspecBudget(files)
+    if (manualSelection || usePathspecFile) {
       temporary = await createTemporaryDirectory(path.dirname(index), "manual-commit-")
-      const hooks = path.resolve(root, (await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })).trimEnd())
-      const config = await prepareManualCommitHooks(hooks, temporary)
-      commitEnv = { ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks }
-      if (exceedsGitPathspecBudget(files)) {
-        const pathspecGit = await gitForCommitPathspecFile(root)
+      if (usePathspecFile) {
+        const pathspecGit = await gitForCommitPathspecFile(worktreePath)
         if (pathspecGit) {
           executable = pathspecGit
           const input = path.join(temporary, "selection")
           await fs.writeFile(input, files.join("\0") + "\0", { flag: "wx" })
-          commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--pathspec-from-file=" + input, "--pathspec-file-nul"]
+          commitArgs = [
+            "--literal-pathspecs", "commit", "-m", message,
+            "--pathspec-from-file=" + input, "--pathspec-file-nul"
+          ]
         } else {
           legacyPathspecArgv = true
         }
       }
-      commitArgs = [...config, ...commitArgs]
+      if (manualSelection) {
+        const root = await getGitRootForPath(worktreePath)
+        if (!root) throw new Error("目标仓库已不可用")
+        const hookPath = await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })
+        const hooks = path.resolve(root, hookPath.trimEnd())
+        const config = await prepareManualCommitHooks(hooks, temporary)
+        commitEnv = { ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks }
+        commitArgs = [...config, ...commitArgs]
+      }
     }
-    await assertCurrent()
+    await assertCurrent?.()
     if (!(await ownsLock())) throw new Error("暂存区锁已更换，请刷新后重试")
     await runGit(worktreePath, commitArgs, { env: commitEnv, executable })
     committed = true
@@ -3607,9 +3614,7 @@ async function getHeadTrackedPaths(
   if (candidates.length === 0) return new Set()
   const tracked = new Set<string>()
   const pathContext = await createGitStatusPathContext(worktreePath)
-  const batchSize = 32
-  for (let index = 0; index < candidates.length; index += batchSize) {
-    const batch = candidates.slice(index, index + batchSize)
+  for (const batch of chunkGitPathspecs(candidates)) {
     let output: string
     try {
       output = await runGitWithLiteralPathspecs(
@@ -7103,11 +7108,14 @@ export function registerModelHandlers(
           } catch (error) {
             console.warn("[GitPanel] failed to clear published file evidence", commitSha, error)
           }
-        } else if (manualSelection || authorized) {
+        } else if (
+          manualSelection || authorized ||
+          (explicitFilePaths && exceedsGitPathspecBudget(filesToCommit))
+        ) {
           branch = await readCurrentBranch(worktreePath, true).catch(() => null)
-          const result = await commitAuthorizedPanelSelection(
+          const result = await commitPanelSelectionWithIndexLock(
             worktreePath, filesToCommit, message,
-            manualSelection ? assertManualCurrent : authorized!.assertCurrent,
+            manualSelection ? assertManualCurrent : authorized?.assertCurrent,
             manualSelection
           )
           commitSha = result.sha

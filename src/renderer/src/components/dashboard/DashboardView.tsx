@@ -2889,18 +2889,25 @@ function DashboardContent({
     [selectedOrgLv1List, selectedGroups]
   )
 
-  // 插件聚合的按阶段细分，跟随面板当前时间范围（range 变化即得到新回调，展开中的细分会重拉）。
+  // 阶段细分与插件汇总共用时间、组织及项目范围。按版本展开时再限定当前版本。
   const loadPluginAggregateNodes = useCallback(
-    async (adapterName: string): Promise<DashboardProjectModeFeatureNode[]> => {
+    async (
+      adapterName: string,
+      adapterVersion?: string
+    ): Promise<DashboardProjectModeFeatureNode[]> => {
       const res = await window.api.dashboard.pluginAggregate(adapterName, range, {
         upperOrgLv1: selectedOrgLv1List,
-        selectedGroups
+        selectedGroups,
+        fromLeanOnly: fromLeanProjectsOnly,
+        createdInRangeOnly: createdInRangeProjectsOnly,
+        adapterVersion
       })
       if (!res.success) throw new Error(res.error ?? "获取阶段数据失败")
       const data = res.data as DashboardPluginAggregate | undefined
-      return Array.isArray(data?.byNode) ? data.byNode : []
+      if (!Array.isArray(data?.byNode)) throw new Error("阶段数据未完整返回，请重试")
+      return data.byNode
     },
-    [range, selectedOrgLv1List, selectedGroups]
+    [range, selectedOrgLv1List, selectedGroups, fromLeanProjectsOnly, createdInRangeProjectsOnly]
   )
 
   // 插件「项目数」点击弹窗复用「项目列表」组件，需一个按当前时间范围的分页拉取器（返回整页数据）。

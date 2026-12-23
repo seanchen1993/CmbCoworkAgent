@@ -25,6 +25,13 @@ export interface DashboardOrgScope {
   selectedGroups?: ProjectMetricGroup[]
 }
 
+export interface DashboardPluginScope extends DashboardOrgScope {
+  fromLeanOnly?: boolean | null
+  createdInRangeOnly?: boolean | null
+  /** 不传表示按插件汇总，空串只匹配未上报版本的记录。 */
+  adapterVersion?: string
+}
+
 export type DashboardOverviewTab = "overview" | "project-mode" | "knowledge"
 
 export function projectMetricGroupKey(group: ProjectMetricGroup): string {
