@@ -113,6 +113,9 @@ function fixture() {
   const context = {
     Date,
     getDashboardRequestSignal: () => undefined,
+    isAwardRequest: vi.fn(() => false),
+    readForAward: vi.fn((read: () => Promise<unknown>) => read()),
+    fetch: vi.fn(),
     requireDashboardProjectModeAccess: requireAccess,
     buildProjectModeOrgFilter: (opts?: { upperOrgLv1?: string[] }) => ({
       term: { upperOrgLv1: access.admin ? (opts?.upperOrgLv1?.[0] ?? "all") : access.upperOrgLv1 }
@@ -162,6 +165,24 @@ function fixture() {
 }
 
 describe("knowledge detail scope and query reuse", () => {
+  it("only disables the user detail timeout for awards requests", async () => {
+    const f = fixture()
+    await f.api.fetchKnowledgeUserDetails()
+    expect(f.fetchUserDetails).toHaveBeenCalledExactlyOnceWith("http://kb.test", null, undefined)
+    expect(f.readForAward).not.toHaveBeenCalled()
+
+    f.isAwardRequest.mockReturnValue(true)
+    await f.api.fetchKnowledgeUserDetails()
+    expect(f.readForAward).toHaveBeenCalledTimes(1)
+    expect(f.fetchUserDetails).toHaveBeenLastCalledWith(
+      "http://kb.test",
+      null,
+      undefined,
+      f.fetch,
+      0
+    )
+  })
+
   it("matches knowledge members by room and resolves older records with only a group ID", async () => {
     const f = fixture()
     f.fetchUserDetails.mockResolvedValue([
