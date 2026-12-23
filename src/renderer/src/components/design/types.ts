@@ -264,6 +264,7 @@ export interface SkillInfo {
 export interface DesignSkillReference {
   name: string
   path: string
+  source?: "skill" | "template"
 }
 
 export interface FloatingPanelPosition {
