@@ -3,7 +3,7 @@ import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared
 import { getThreadCore } from "../db"
 import { assertBotParts, botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
 import { desktopSendReceipt } from "./attachment-projection"
-import { createInlineDocuments } from "../desktop-reader/inline"
+import { createInlineDocuments, type InlineDocuments } from "../desktop-reader/inline"
 import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode, getStoredBotContextBudget } from "../storage"
@@ -943,13 +943,28 @@ export class LocalBotHost {
     } finally { await opened.handle.close() }
   }
 
+  groupDocumentQuestion(taskId: string) {
+    return this.store.groupDocumentQuestion(this.store.getTask(taskId))
+  }
+
+  hasDocumentHistory(taskId: string) {
+    return this.active.has(taskId) && this.store.hasDocumentHistory(taskId)
+  }
+
   inlineDocuments(taskId: string) {
+    return this.resolveDocuments(taskId)
+  }
+  private reopenSource(id: string) {
+    return async (check: () => void) => this.resolveDocuments(id, check)
+  }
+  private resolveDocuments(taskId: string, preview?: () => void): InlineDocuments | undefined {
     const run = this.active.get(taskId)
-    if (!run || process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1") return
+    if ((!preview && !run) || process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1") return
     const resolve = () => {
       this.requireRunning()
-      if (this.active.get(taskId) !== run || run.controller.signal.aborted) return
-      return this.store.inlineDocumentSource(taskId)
+      if (preview) preview()
+      else if (!run || this.active.get(taskId) !== run || run.controller.signal.aborted) return
+      return this.store.inlineDocumentSource(taskId, !!preview)
     }
     try {
       const source = resolve()
@@ -967,6 +982,8 @@ export class LocalBotHost {
       })
       return createInlineDocuments({
         threadId, modelId, routeFingerprint, vision, files, source: "bot",
+        incompleteBatch: source.incompleteBatch, groupReply: source.groupReply,
+        reopen: preview ? undefined : this.reopenSource(source.id),
         assertCurrent() {
           const now = resolve()
           if (!now || now.id !== source.id || now.routeFingerprint !== routeFingerprint ||

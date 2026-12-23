@@ -2,7 +2,7 @@ import { documentBatchWarning, documentTickets } from "@/lib/attachment-qa"
 import { presentationImageNotice, type FileAttachment } from "../../../../shared/file-attachment"
 import { ChevronRight, Info } from "lucide-react"
 import { useEffect, useLayoutEffect, useState } from "react"
-import { attachmentModelName, describeRecipientDelivery, inspectAttachmentDelivery, type DeliveryCheck } from "@/lib/attachment-preflight"
+import { attachmentModelName, describeRecipientDelivery, hasTextGap, inspectAttachmentDelivery, type DeliveryCheck } from "@/lib/attachment-preflight"
 import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 
 /** Submission and dequeue query the Host again before freezing. */
@@ -37,7 +37,7 @@ export function AttachmentDeliveryNotice({ check, name, onPresented, models, sel
   const recipients = current?.recipients ?? []
   const skipped = recipients.filter(item => item.scope.omittedImages)
   const first = recipients[0]
-  const partial = recipients.some(item => item.scope.textPlan?.partial)
+  const partial = recipients.some(item => hasTextGap(item.scope, item.fileSummaries))
   const missingOriginal = recipients.some(item => item.fileSummaries?.some(file => file.excerptOnly))
   const automaticSlides = documents && recipients.some(r => r.scope.capability === "vision") &&
     documentTickets(documents).some(ticket => documents.some(file =>

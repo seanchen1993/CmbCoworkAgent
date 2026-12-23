@@ -12,6 +12,7 @@ import {
   type ChatImageRequestContext
 } from "./chat-image-middleware"
 import { bindInlineDocuments } from "./inline-documents"
+import { chapterReceipt } from "./document-chapters"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
 import { observeAttachmentAck } from "../models/attachment-ack"
 import { attachmentRequestImageMode } from "./chat-image-plan"
@@ -5207,7 +5208,7 @@ async function runWorkerStopHooksWithRevision({
   return false
 }
 
-type ModelInstancePurpose = "agent" | "context-compaction" | "bot-skill-dispatch"
+type ModelInstancePurpose = "agent" | "context-compaction" | "bot-skill-dispatch" | "attachment-review"
 
 function localCompactionTokenCount(content: unknown): number {
   let text: string
@@ -5307,14 +5308,14 @@ export function getModelInstance(
     // Keep the established agent protocol unchanged. Context compaction uses a
     // separate model instance because its invoke() must consume SSE internally.
     ...(purpose === "context-compaction" ? { streaming: true } : {}),
-    ...(purpose === "bot-skill-dispatch" ? { disableStreaming: true } : {}),
+    ...(purpose === "bot-skill-dispatch" || purpose === "attachment-review" ? { disableStreaming: true } : {}),
     maxTokens: maxOutputTokens,
     ...samplingFields(customConfig),
     // The SDK otherwise aborts the entire fetch after ten minutes, including backoff.
     timeout: MODEL_RETRY_SDK_TIMEOUT_MS,
     maxRetries: 0,
     modelKwargs: {
-      parallel_tool_calls: purpose !== "bot-skill-dispatch",
+      parallel_tool_calls: purpose !== "bot-skill-dispatch" && purpose !== "attachment-review",
       ...topKModelKwargs(customConfig.topK),
       chat_template_kwargs: {
         enable_thinking: enableThinking,
@@ -5901,6 +5902,11 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     throw new Error("冻结投递需要原视觉模型，请核对原提交")
   const inline = sideConversationLifetime ? undefined
     : bindInlineDocuments(options, customConfig, getModelConfigByRef)
+  if (options.inlineDocuments && !inline) {
+    const { incompleteReview, unavailableText } = await import("../desktop-reader/review-pages")
+    if (options.inlineDocuments.fullReview) throw new Error(incompleteReview)
+    options.inlineDocuments.notice?.(unavailableText)
+  }
   const activeImageScope = options.chatImageMessageScope
   const requestImageMode = attachmentRequestImageMode(activeImageScope, options.attachmentDelivery)
   const desktopImageScope = isDesktopChatImageScope(activeImageScope)
@@ -5928,14 +5934,31 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   } : validateMedia
   // A restricted turn cannot continue the gateway's cached full-document session.
   const modelSession = options.selectedTurnId || inline ? randomUUID() : threadId
+  // A chapter has its own isolated text-only request, but its receipt belongs
+  // to this submission. Only the primary response acknowledges the whole turn.
+  const previouslyConfirmed = !options.attachmentDelivery || options.attachmentDeliveryPreviouslyConfirmed
+  const receipt = chapterReceipt(options)
+  const reviewChapter = options.inlineDocuments?.fullReview && inline
+    ? async (prompt: string, signal: AbortSignal) => {
+        const reader = getModelInstance({
+          ...customConfig, maxOutputTokens: Math.min(customConfig.maxOutputTokens ?? 1024, 1024)
+        }, undefined, 1, "attachment-review", randomUUID(), validateImageAccess, {
+          mode: "text", previouslyConfirmed, ...receipt.part
+        })
+        const result = await reader.invoke(prompt, {
+          signal, callbacks: [], tags: ["langsmith:hidden"]
+        })
+        if (result.response_metadata.finish_reason !== "stop" ||
+            result.tool_calls?.length || typeof result.content !== "string")
+          throw new Error("分段核对未正常完成")
+        return result.content
+      } : undefined
   const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, modelSession,
     validateImageAccess, options.attachmentDelivery || inline ? {
       mode: requestImageMode,
       projectingImage: inline?.projectingImage,
-      previouslyConfirmed: !options.attachmentDelivery || options.attachmentDeliveryPreviouslyConfirmed,
-      attempt: options.onAttachmentDeliveryAttempt,
-      confirmed: options.onAttachmentDeliveryConfirmed,
-      rejected: options.onAttachmentDeliveryRejected
+      previouslyConfirmed,
+      ...receipt.primary
     } : undefined)
   // Compaction is never proof that the user's primary request was delivered.
   const summaryGuard = options.attachmentDelivery || inline
@@ -8189,7 +8212,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     checkFinalDelivery: options.checkFinalDelivery,
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
-    inlineDocumentMiddleware: inline?.middleware(mainModelInputBudget),
+    inlineDocumentMiddleware: inline?.middleware(mainModelInputBudget, reviewChapter),
     chatImageMessageScope: options.chatImageMessageScope,
     chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
       botHistory: options.botHistory,

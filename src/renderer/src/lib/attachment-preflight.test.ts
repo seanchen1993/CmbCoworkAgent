@@ -249,3 +249,20 @@ it("warns about uncropped PowerPoint images only for visual recipients, includin
   expect(describe("images")).toContain("裁剪")
   expect(describe("text")).not.toContain("裁剪")
 })
+
+it("suppresses a prefix warning only for the particular readable document and recipient", async () => {
+  const scope = { ...text, omittedImages: 0, routeFingerprint: "a".repeat(64),
+    textPlan: { chars: 2, digest: "b".repeat(64), partial: true } }
+  const file = { filename: "same.txt", content: "ab", filePath: "", mimeType: "text/plain",
+    size: 10, truncated: true, selection: { entry: "bot-private" as const, text: "auto" as const,
+      figures: [], inline: true as const } }
+  const warn = vi.fn()
+  const good = { botId: "one", scope, fileSummaries: summarizeAttachmentFiles([file], scope) }
+  await presentDraftDelivery(undefined, [good], warn)
+  expect(warn).not.toHaveBeenCalled()
+  const mixed = { botId: "two", scope, fileSummaries: summarizeAttachmentFiles([
+    file, { ...file, selection: undefined }], scope) }
+  await presentDraftDelivery(undefined, [good, mixed], warn)
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("附件 2 · same.txt — 仅发送部分正文"))
+  expect(warn.mock.calls[0][0]).not.toContain("附件 1 · same.txt — 仅发送部分正文")
+})

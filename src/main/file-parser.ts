@@ -238,7 +238,12 @@ async function parseAttachmentBuffer(
         encoding = declared && iconv.encodingExists(declared) ? declared : detectEncoding(buffer)
       }
       const source = iconv.decode(buffer, encoding)
-      content = extractHtmlText(source, src => images.htmlSource(src), textSource, noteClip)
+      content = extractHtmlText(source, src => {
+        const label = images.htmlSource(src)
+        // In the desktop text index, omit only parser-generated image labels.
+        // Authored text resembling a missing-image notice must stay literal.
+        return observer?.desktopIndex && !label.startsWith(figurePrefix) ? "\n" : label
+      }, textSource, noteClip)
       if (!content.trim()) {
         if (!allowHtmlSource) throw new Error("HTML 缺少静态正文，可用 @文件 分析源码")
         content = source
@@ -247,7 +252,7 @@ async function parseAttachmentBuffer(
       if (passages) {
         if (observer && (clipped || source.includes("\ufffd"))) throw new Error("无法核实 HTML 正文。")
         if (clipped || source.includes("\ufffd")) unavailable = "HTML 正文被截断或编码异常，无法核对末段。"
-        else passages.write(content.replace(new RegExp(figurePrefix + "\\d+;", "g"), ""))
+        else passages.write(content.replace(new RegExp(figurePrefix + "\\d+;", "g"), observer?.desktopIndex ? "\n" : ""))
       }
       break
     }
@@ -289,7 +294,7 @@ async function parseAttachmentBuffer(
       embeddedImageCount: page.count, documentImages: images.images }
   }
 
-  if (observer && images.notice) throw new Error("部分图片位置无法核实，请检查原件。")
+  if (observer && images.notice && !(observer.desktopIndex && textSource.firstAuthorOffset !== null)) throw new Error("部分图片位置无法核实，请检查原件。")
   // Only parser events carry the nonce. Identical-looking authored text stays literal.
   const anchors: NonNullable<FileAttachment["figureAnchors"]> = []
   let removed = 0
@@ -494,6 +499,36 @@ async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment
     ordinals = visibility.ordinals
     onNotice?.(visibility.notice)
     if (visibility.partial) onClip?.()
+    if (observer?.desktopIndex && !visibility.partial) {
+      // prepareWorkbook verified sheet identity and removed uncached values.
+      // Visit populated rows only. Never expand a sparse !ref into a rectangle.
+      let remaining = 4_000_000
+      for (const name of workbook.SheetNames) {
+        const sheet = workbook.Sheets[name]
+        if (!sheet["!ref"]) continue
+        const { s, e } = XLSX.utils.decode_range(sheet["!ref"])
+        const rows = new Set<number>()
+        for (const key in sheet) {
+          if (!Object.hasOwn(sheet, key) || key.startsWith("!")) continue
+          const { r, c } = XLSX.utils.decode_cell(key)
+          if (r >= s.r && r <= e.r && c >= s.c && c <= e.c && sheet[key].v != null)
+            rows.add(r)
+        }
+        const oneRow = Object.create(sheet)
+        for (const r of [...rows].sort((a, b) => a - b)) {
+          checkCancelled?.()
+          if ((remaining -= e.c - s.c + 1) < 0) throw new Error("工作表索引过大，请拆分工作表")
+          const from = XLSX.utils.encode_cell({ r, c: s.c })
+          const to = XLSX.utils.encode_cell({ r, c: e.c })
+          oneRow["!ref"] = from + ":" + to
+          const record = XLSX.utils.sheet_to_csv(oneRow)
+          if (firstCellValue(record) < 0) continue
+          observer.append(record)
+          observer.end(name + " " + oneRow["!ref"], true)
+        }
+      }
+      return ""
+    }
   }
 
   const parts: string[] = []

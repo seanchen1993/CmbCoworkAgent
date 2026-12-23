@@ -18,6 +18,7 @@ import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
 import { inputAttachmentHash, inputFileSnapshot, restrictBotOriginal, taskInputAttachment } from "./input-files"
 import { createHash } from "node:crypto"
 import { fileInfoDescription, MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_ATTACHMENT_TOTAL_CHARS, isVisualDocumentPath } from "../../shared/file-attachment"
+import { DESKTOP_PROJECTION_VERSION } from "../desktop-reader/index-projection"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 
 export { withoutOriginalReference }
@@ -28,7 +29,7 @@ export function botReaderOwner() {
     const user = getUserInfo()
     if (user !== null && ![user.sapId, user.ystId].some(value => typeof value === "string" && value.trim()))
       return
-    const owner = JSON.stringify([user?.sapId, user?.ystId])
+    const owner = JSON.stringify([user?.sapId, user?.ystId, DESKTOP_PROJECTION_VERSION])
     return (inputId: string) => createHash("sha256").update(inputId).update(owner).digest("hex")
   } catch {
     return
@@ -147,7 +148,11 @@ export function botDeliveryPlan(botId: string, files: readonly BotInputFile[], u
   const scope = planAttachmentDelivery(ordered, userText, endpoint, !!allowTextOnly)
   if (projection) scope.textPlan = { ...projection.textPlan,
     ...(parts && selections?.length ? { selections } : {}) }
-  return { botId, scope, fileSummaries: summarizeAttachmentFiles(ordered, scope) }
+  const fileSummaries = summarizeAttachmentFiles(ordered, scope)
+  if (scope.textPlan?.partial && fileSummaries.some(file => file.textCoverage === "on-demand") &&
+      fileSummaries.every(file => !file.excerptOnly && file.textCoverage !== "none" && file.textCoverage !== "partial"))
+    scope.textPlan.readableRemainder = true
+  return { botId, scope, fileSummaries }
 }
 
 export async function recoverBotTextSource(file: BotInputFile) {
@@ -232,6 +237,15 @@ export function assertPreparedBotExcerpts(submission: BotAttachmentSubmission, b
 }
 
 /** Mentions select recipients. A standalone mention cannot replace a question for a text-only image delivery. */
+export function privateAttachmentQuestion(message: string, text: string,
+  mentions?: readonly { start: number; end: number }[]) {
+  const wire = message.trimEnd()
+  if (!mentions?.length || !wire.endsWith(text)) return text
+  const offset = wire.length - text.length
+  return groupAttachmentQuestion(text, mentions.filter(m => m.start >= offset)
+    .map(m => ({ start: m.start - offset, end: m.end - offset })))
+}
+
 export function groupAttachmentQuestion(text: string, mentions?: readonly { start: number; end: number }[]) {
   for (const mention of [...(mentions ?? [])].reverse()) text = text.slice(0, mention.start) + text.slice(mention.end)
   return text.trim()

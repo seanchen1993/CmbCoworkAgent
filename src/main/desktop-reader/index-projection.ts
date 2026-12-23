@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import type { parseSourceProjection } from "../attachment-reader/index-source"
 
 // Bump for a change to parsing or projection semantics, even if output happens to match.
-export const DESKTOP_PROJECTION_VERSION = "desktop-1"
+export const DESKTOP_PROJECTION_VERSION = "desktop-2"
 
 export type IndexRequest = { name: string; bytes: Uint8Array<ArrayBuffer> }
 type Projection = Awaited<ReturnType<typeof parseSourceProjection>> & {
@@ -11,7 +11,7 @@ type Projection = Awaited<ReturnType<typeof parseSourceProjection>> & {
 }
 export type IndexResponse =
   | { error: "limit" | "invalid" }
-  | { projection: Projection; digest: string }
+  | { projection: Projection; digest: string; textComplete?: boolean }
 
 /** Hash a sequence of JSON records, keeping the largest intermediate string small.
  * Newlines inside each field are escaped. Ephemeral revision IDs never enter history. */

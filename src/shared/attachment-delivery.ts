@@ -20,6 +20,8 @@ export type AttachmentDeliveryScope = AttachmentEndpoint & {
     chars: number
     digest: string
     partial: boolean
+    /** Display only. Never accepted as proof of access or used for replay. */
+    readableRemainder?: true
     /** Host-only replay data. The preflight IPC returns the digest, never the passage. */
     selections?: Array<{
       inputId: string
@@ -66,7 +68,7 @@ export interface AttachmentFileSummary {
   imageCount: number
   excerptOnly?: true
   /** Preflight only. The replay budget cannot tell whether a complete character fit. */
-  textCoverage?: "none" | "partial" | "full"
+  textCoverage?: "none" | "partial" | "full" | "on-demand"
 }
 
 export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope: AttachmentDeliveryScope): AttachmentFileSummary[] {
@@ -83,7 +85,8 @@ export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope:
         (mode === "omitted" ? file.truncated : scope.textPlan?.partial)) {
       // Detached excerpts are sent even if they cannot establish A2 authorship.
       const sendsText = imageCount ? hasAuthoredAttachmentText(file) : file.content.length > 0
-      textCoverage = !sendsText ? "none" : file.truncated ? "partial" : "full"
+      textCoverage = file.truncated && file.selection?.inline && !file.originalUnavailable &&
+        scope.routeFingerprint ? "on-demand" : !sendsText ? "none" : file.truncated ? "partial" : "full"
     }
     return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount,
       ...("selectionLocation" in file && file.selectionLocation && file.selection?.text !== "auto" &&

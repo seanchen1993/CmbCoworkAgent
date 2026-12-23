@@ -22,11 +22,11 @@ import type { AttachmentDeliveryScope, AttachmentEndpoint } from "../../shared/a
 import { displayAttachmentScope, displayRecipient, displayTaskOrigin } from "./attachment-projection"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
-import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
+import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, isBotImageInput, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { enabledSelectionEntry } from "../draft-excerpts"
-import { assertBotParts, botReaderOwner, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, frozenBotInputs, groupAttachmentQuestion, selectedBotFiles, textBotFileBlock } from "./attachment-delivery"
+import { assertBotParts, botReaderOwner, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, frozenBotInputs, groupAttachmentQuestion, privateAttachmentQuestion, selectedBotFiles, textBotFileBlock } from "./attachment-delivery"
 import { botTaskParts, botV2InputIds, compileBotParts } from "./input-images"
 import type { BotAttachmentDelivery, BotAttachmentPreflight } from "../../shared/bots/contracts"
 import {
@@ -4184,12 +4184,56 @@ export class BotStore {
       '$.attachmentDisplayAdmitted',json(?)) WHERE id=?`, [JSON.stringify(ids), JSON.stringify(admitted), task.id])
   }
 
+  groupDocumentQuestion(task: BotTask) {
+    if (task.origin.kind !== "group") return ""
+    const row = this.rows(
+      "SELECT text,mentions_json FROM bot_group_messages WHERE id=? AND group_id=? AND author_bot_id IS NULL",
+      [task.origin.messageId, task.origin.groupId]
+    )[0]
+    if (typeof row?.text !== "string") return ""
+    const mentions: NonNullable<BotGroupMessage["mentions"]> = row.mentions_json
+      ? JSON.parse(String(row.mentions_json)) : []
+    const parts = task.origin.attachmentParts
+    if (!parts) return groupAttachmentQuestion(row.text, mentions)
+    const authored = parts.map(p => p.type === "text" ? p.text : "").join("")
+    if (!mentions.length) return authored.trim()
+    // Saved mention positions refer to the displayed row, including file labels.
+    // Remove only verified labels and identity ranges, never a literal @name.
+    const inputs = this.groupImagesForTask(task)
+    const ranges: { start: number; end: number }[] = [...mentions]
+    let visible = ""
+    for (const part of parts) {
+      if (part.type === "text") visible += part.text
+      else {
+        const file = inputs.find(input => input.id === part.attachmentId)
+        if (!file) return ""
+        const start = visible.length
+        visible += "📎 " + file.file.filename
+        ranges.push({ start, end: visible.length })
+      }
+    }
+    return visible === row.text ? groupAttachmentQuestion(visible, ranges.sort((a, b) => a.start - b.start)) : ""
+  }
+
+  private latestDocumentTurn(run: BotTask, preview: boolean) {
+    return this.rows(`SELECT *,json_extract(origin_json,'$.attachmentDisplayAdmitted') AS admitted
+      FROM bot_tasks WHERE bot_id=? AND thread_id=? AND work_id IS ? AND mock_source_json IS NULL
+        AND (?=1 OR rowid <= (SELECT rowid FROM bot_tasks WHERE id=?)) AND json_extract(origin_json,'$.kind')=?
+        AND (json_type(origin_json,'$.attachmentDelivery')='object'
+          OR json_array_length(origin_json,'$.inputFileIds')>0 OR json_extract(origin_json,'$.groupInputFiles')=1)
+      ORDER BY rowid DESC LIMIT 1`, [run.botId, run.threadId, run.workId ?? null, preview ? 1 : 0, run.id, run.origin.kind])[0]
+  }
+
+  hasDocumentHistory(taskId: string) {
+    return !!this.latestDocumentTurn(this.getTask(taskId), false)
+  }
+
   /** Only the newest attachment turn in this exact desktop audience may supply a follow-up.
    * Check admission after lookup so a denied or manual submission also fences older documents. */
-  inlineDocumentSource(taskId: string) {
+  inlineDocumentSource(taskId: string, preview = false) {
     const run = this.getTask(taskId)
     const kind = run.origin.kind
-    if (run.mockSource || run.state !== "running" || run.injectedInto ||
+    if (run.mockSource || (run.state !== "running" && !(preview && run.state === "completed")) || run.injectedInto ||
         (kind !== "user" && kind !== "group") || selectedMainBotSkill(run)) return
     const bot = this.getBot(run.botId)
     if (bot.hostId !== "local" || bot.deleting || bot.archived) return
@@ -4200,16 +4244,11 @@ export class BotStore {
           (work.conversation && work.conversation.state !== "bound")) return
     } else if (kind === "user" && run.threadId !== bot.threadId) return
 
-    const row = this.rows(`SELECT *,json_extract(origin_json,'$.attachmentDisplayAdmitted') AS admitted
-      FROM bot_tasks WHERE bot_id=? AND thread_id=? AND work_id IS ? AND mock_source_json IS NULL
-        AND rowid <= (SELECT rowid FROM bot_tasks WHERE id=?) AND json_extract(origin_json,'$.kind')=?
-        AND (json_type(origin_json,'$.attachmentDelivery')='object'
-          OR json_array_length(origin_json,'$.inputFileIds')>0 OR json_extract(origin_json,'$.groupInputFiles')=1)
-      ORDER BY rowid DESC LIMIT 1`, [run.botId, run.threadId, run.workId ?? null, taskId, kind])[0]
-    if (row?.admitted !== 1) return
+    const row = this.latestDocumentTurn(run, preview)
+    if (row?.admitted !== 1 || (preview && row.id !== taskId)) return
     const source = this.task(row), origin = source.origin
     if ((origin.kind !== "user" && origin.kind !== "group") || selectedMainBotSkill(source) ||
-        source.injectedInto || (source.id !== run.id &&
+        (preview && !origin.attachmentDeliveryConfirmed) || source.injectedInto || (source.id !== run.id &&
           (source.state !== "completed" || !origin.attachmentDeliveryConfirmed))) return
     if (origin.kind === "user" && (origin.imageAdmission === "withdrawn" || origin.attachmentTargetTaskId)) return
     if (origin.kind === "group" && (origin.attachmentAccessRevoked || run.origin.kind !== "group" ||
@@ -4239,7 +4278,9 @@ export class BotStore {
     })
     if (!documents.length || documents.length > 8 ||
         documents.length !== selections.filter(item => item.selection.inline).length) return
-    return { id: source.id, threadId: run.threadId, modelId: scope.modelId,
+    return { id: source.id, threadId: run.threadId, modelId: scope.modelId, groupReply: kind === "group",
+      // Positions also include detached excerpt-* cards absent from the input-file table.
+      incompleteBatch: positions.length > documents.length + files.filter(isBotImageInput).length,
       routeFingerprint: scope.routeFingerprint, vision: scope.capability === "vision", documents }
   }
 
@@ -5056,10 +5097,8 @@ export class BotStore {
         const submission = input.attachmentSubmission
         // Mention offsets include any quote and browser prefix. V2's verified
         // question occupies the suffix, with no file envelopes after it.
-        const offset = input.message.trimEnd().length - submission.userText.length
-        const question = submission.parts && mentions.length
-          ? groupAttachmentQuestion(submission.userText, mentions.filter(m => m.start >= offset)
-              .map(m => ({ start: m.start - offset, end: m.end - offset })))
+        const question = submission.parts
+          ? privateAttachmentQuestion(input.message, submission.userText, mentions)
           : submission.userText
         const planned = this.planBotAttachments(bot, work, files, question,
           submission.allowTextOnly, submission.excerpts, false, submission)

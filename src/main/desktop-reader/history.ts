@@ -130,6 +130,7 @@ export class QaHistory {
     )[0]?.values[0]
     if (!row) return
     return JSON.parse(String(row[0])) as AttachmentQaSummary & {
+      incompleteBatch?: boolean
       entries: { position: number; imageCount: number }[]
     }
   }
@@ -192,6 +193,7 @@ export class QaHistory {
     details: Pick<AttachmentQaSummary, "model" | "recipient" | "images"> & {
       inline?: true
       messageId?: string
+      incompleteBatch?: boolean
       entries?: { position: number; imageCount: number }[]
     },
     seal: QaSeal,

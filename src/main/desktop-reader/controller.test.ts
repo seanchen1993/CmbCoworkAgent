@@ -7,6 +7,7 @@ import type { FileAttachment } from "../../shared/file-attachment"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { endPriorDocumentAccess, initializeQaHistory } from "./history"
 import { DesktopQuestions } from "./controller"
+import { issueCitationSource } from "./citations"
 
 const h = vi.hoisted(() => ({ account: "one", metadata: "{}" }))
 let db: NativeSqliteAdapter
@@ -158,9 +159,9 @@ describe("ordinary chat attachments", () => {
     await expect(submit(key)).rejects.toThrow()
     expect(await call("list", { scope })).toEqual([])
   })
-  it("only exposes archive operations, authorizes a signed matching import, and stores no second transcript", async () => {
+  it("exposes only archive and citation operations, authorizes a signed matching import, and stores no second transcript", async () => {
     expect([...handlers.keys()].sort()).toEqual(
-      ["list", "read", "release", "remove"].map((k) => "file-jobs:qa-" + k)
+      ["citation", "list", "read", "release", "remove"].map((k) => "file-jobs:qa-" + k)
     )
     expect(allocate()).toBeUndefined()
     qa.accept([ticket])
@@ -194,10 +195,13 @@ describe("ordinary chat attachments", () => {
     )
     const restored = await qa.documents(turn)
     expect(restored?.vision).toBe(true)
+    const cite = issueCitationSource(restored!)!
+    cite.include(1, 1, 1)
     const [info] = (await call("list", { scope })) as { id: string }[]
     expect(await call("read", { scope }, info.id)).toMatchObject({ inline: true, turns: [] })
     await call("remove", { scope }, info.id)
     expect(() => restored?.assertCurrent()).toThrow()
+    await expect(call("citation", "t", cite.prefix + "1-1")).rejects.toThrow()
     expect(await qa.documents(turn)).toBeUndefined()
   })
   it("rejects wrong routes and stops access after a later submission, account change or rejection", async () => {

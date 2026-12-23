@@ -1196,7 +1196,7 @@ it("uses the import scope and live ticket for final allocation, excluding typed 
     rememberQaImport(file, ticket, expected)
     const bind = new Function("fileJobScope", "window", "documentTickets", `
       const currentModel = "m", authoredInput = "q", threadId = "ordinary"
-      const threadContext = { getThreadState: () => ({}) }, documentAccess = true
+      const threadContext = { getThreadState: () => ({}) }, canUseReader = true
       const fairText = true, selectionEntry = "ordinary", importScope = ${scope}
       return async (resolvedAttachments, attachments) => ${allocation}
     `)(fileJobScope, window, documentTickets)

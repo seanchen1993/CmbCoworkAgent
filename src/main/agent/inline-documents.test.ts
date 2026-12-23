@@ -56,6 +56,9 @@ function setup(source: "bot" | "desktop" = "desktop") {
 
 type Call = { name: string; args: Record<string, unknown> }
 function mockResponses(...calls: Call[]) {
+  return responseFixture("done", ...calls)
+}
+function responseFixture(answer: string, ...calls: Call[]) {
   const requests: Array<{
     messages: Array<{ role: string; content: unknown }>
     tools: Array<{ function: { name: string; parameters: Record<string, unknown> } }>
@@ -77,7 +80,7 @@ function mockResponses(...calls: Call[]) {
               }
             ]
           }
-        : { role: "assistant", content: "done" }
+        : { role: "assistant", content: answer }
       return Response.json({
         id: "fixture" + requests.length,
         object: "chat.completion",
@@ -271,4 +274,60 @@ it("enforces model token limits before projecting pixels", async () => {
   expect(requests).toHaveLength(2)
   expect(JSON.stringify(requests[1])).not.toContain(image)
   expect(requests[1].messages.at(-1)?.content).toContain("未发送图片")
+})
+
+it.each(["desktop", "bot"] as const)("verifies %s full text before projection and keeps raw pages out of history", async source => {
+  const f = setup(source)
+  const requests = mockResponses()
+  f.documents.fullReview = true
+  f.documents.review = vi.fn(async () => [
+    { position: 2, first: 1, last: 1, total: 2, continuation: false, text: "PRIVATE-FULL-" },
+    { position: 2, first: 2, last: 2, total: 2, continuation: true, text: "CODE" }
+  ])
+  const result = await graph(f).invoke({ messages: [new HumanMessage("逐段核对全文")] })
+  expect(requests).toHaveLength(1)
+  expect(JSON.stringify(requests[0])).toContain("PRIVATE-FULL-CODE")
+  expect(JSON.stringify(result.messages)).not.toContain("PRIVATE-FULL")
+})
+
+it.each(["gap", "over-budget", "missing"] as const)("never sends an unverified sweep (%s)", async mode => {
+  const f = setup()
+  const requests = mockResponses()
+  f.documents.fullReview = true
+  f.documents.review = async () => mode === "missing" ? [] : [
+    { position: 2, first: 1, last: 1, total: mode === "gap" ? 2 : 1, continuation: false, text: "文".repeat(30000) }
+  ]
+  await expect(graph(f, 1000).invoke({ messages: [new HumanMessage("核对全文")] })).rejects.toThrow("未能核对")
+  expect(requests).toHaveLength(0)
+})
+
+it.each(["desktop","bot"] as const)("links %s tool evidence without persisting a raw passage", async source => {
+  const f = setup(source)
+  f.documents.reopen = async () => f.documents
+  f.documents.read = vi.fn(async () => ({
+    text: JSON.stringify({ records: [{ number: 42, text: "PRIVATE-EXCERPT" }] })
+  }))
+  const requests = mockResponses({ name: readText, args: { position: 2, op: "tail" } })
+  const result = await graph(f).invoke({ messages: [new HumanMessage("tail")] })
+  expect(JSON.stringify(requests[1].messages)).toMatch(/#doc-[a-f0-9]{20}-2-42/)
+  expect(result.messages.at(-1)?.content).toMatch(/#doc-[a-f0-9]{20}-2-42/)
+  expect(JSON.stringify(result.messages)).not.toContain("PRIVATE-EXCERPT")
+})
+
+it.each(["[1,2]", "[]", "[false]", '{"answer":1}', "123"])("keeps structured evidence answers intact (%s)", async answer => {
+  const f = setup()
+  f.documents.reopen = async () => f.documents
+  f.documents.read = async () => ({ text: '{"records":[{"number":1,"text":"data"}]}' })
+  responseFixture(answer, { name: readText, args: { position: 2, op: "tail" } })
+  const result = await graph(f).invoke({ messages: [new HumanMessage("tail")] })
+  expect(result.messages.at(-1)?.content).toBe(answer)
+})
+
+it("does not attach evidence for an empty result", async () => {
+  const f = setup()
+  f.documents.reopen = async () => f.documents
+  f.documents.read = async () => ({ text: '{"records":[]}' })
+  mockResponses({ name: readText, args: { position: 2, op: "search", query: "unknown" } })
+  const result = await graph(f).invoke({ messages: [new HumanMessage("search")] })
+  expect(result.messages.at(-1)?.content).toBe("done")
 })

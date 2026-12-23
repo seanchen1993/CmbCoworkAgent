@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { setImmediate as yieldTask } from "node:timers/promises"
 import type { Worker } from "node:worker_threads"
 import {
   attachmentFileLimitError,
@@ -64,29 +65,77 @@ async function parse(worker: Worker, file: File, signal: AbortSignal) {
   }
 }
 
+// Only cache raw parser output. Each consumer must restore and verify its own
+// bytes first and receives a new document revision, round and cursor state.
+type Parsed = Exclude<IndexResponse, { error: string }>
+const parsedLimit = 16 * 1024 * 1024
+const parsed = new Map<string, { result: Parsed; size: number; timer: NodeJS.Timeout }>()
+
+function evict(key: string) {
+  const previous = parsed.get(key)
+  if (previous) clearTimeout(previous.timer)
+  parsed.delete(key)
+}
+
+function remember(key: string, result: Parsed) {
+  const { passages, figures, missing } = result.projection
+  let size = 1024
+  for (const p of passages) size += 192 + (p.text.length + p.location.length) * 2
+  for (const f of figures) size += 128 + f.webp.byteLength
+  for (const note of missing) size += 128 + note.length * 2
+  if (size > parsedLimit) return
+  evict(key)
+  for (const old of parsed.keys()) {
+    if (parsed.size < 4 && Array.from(parsed.values()).reduce((n, v) => n + v.size, size) <= parsedLimit) break
+    evict(old)
+  }
+  const timer = setTimeout(() => evict(key), 45000)
+  timer.unref()
+  parsed.set(key, { result, size, timer })
+}
+
+async function keyOf(file: File, signal: AbortSignal) {
+  const hash = createHash("sha256")
+  const step = 1024 * 1024
+  for (let i = 0; i < file.bytes.length; i += step) {
+    if (i) await yieldTask()
+    signal.throwIfAborted()
+    hash.update(file.bytes.subarray(i, i + step))
+  }
+  return JSON.stringify([DESKTOP_PROJECTION_VERSION, file.name, hash.digest("hex")])
+}
+
 /** The desktop session owner reserves the single active group and verifies authority.
  * This adapter only sees the retained bytes. No original or filesystem path is returned. */
-export async function indexDesktopDocuments(files: readonly File[], signal: AbortSignal) {
+export async function indexDesktopDocuments(files: readonly File[], signal: AbortSignal, reuse = false) {
   signal.throwIfAborted()
   validate(files)
+  const key = reuse && files.length === 1 ? await keyOf(files[0], signal) : undefined
+  const hit = key ? parsed.get(key)?.result : undefined
   const { default: launch } = await import("./index-worker?nodeWorker")
   signal.throwIfAborted()
-  const worker = launch({
+  const worker = hit ? undefined : launch({
     name: "desktop-attachment-index",
     resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 }
   })
   // Keep the error listener until termination, including cancellation between jobs.
   const failed = new AbortController()
   const fail = () => failed.abort(new Error("附件索引任务异常结束"))
-  worker.on("error", fail)
-  worker.once("exit", fail)
+  worker?.on("error", fail)
+  worker?.once("exit", fail)
   const parsing = AbortSignal.any([signal, failed.signal])
-  const documents: GrantedDocument[] = []
+  const documents: (GrantedDocument & { textComplete: boolean })[] = []
   const missing: string[] = []
   const digests: string[] = []
   try {
     for (const file of files) {
-      const { projection, digest } = await parse(worker, file, parsing)
+      const value = hit ?? await parse(worker!, file, parsing)
+      const { projection, digest, textComplete } = value
+      if (key && !hit) {
+        if (key !== JSON.stringify([DESKTOP_PROJECTION_VERSION, file.name, projection.sha256]))
+          throw new Error("附件内容已变更，请重新添加")
+        remember(key, value)
+      }
       const { name, sha256, passages, figures, completeTail } = projection
       const ordinal = documents.length + 1
       for (const note of projection.missing) missing.push("附件 " + ordinal + "：" + note)
@@ -97,6 +146,7 @@ export async function indexDesktopDocuments(files: readonly File[], signal: Abor
         revision: randomUUID(),
         assertCurrent: () => signal.throwIfAborted(),
         completeTail,
+        textComplete: textComplete === true,
         passages: passages.map(({ number, location, text }) => ({
           number,
           location,
@@ -105,12 +155,12 @@ export async function indexDesktopDocuments(files: readonly File[], signal: Abor
         figures: figures.map(({ number, webp }) => ({
           number,
           size: webp.byteLength,
-          readWebp: async () => webp
+          readWebp: async () => reuse ? Uint8Array.from(webp) : webp
         }))
       })
     }
   } finally {
-    await worker.terminate()
+    await worker?.terminate()
   }
   signal.throwIfAborted()
   const commitment = createHash("sha256")

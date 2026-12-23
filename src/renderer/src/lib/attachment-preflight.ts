@@ -27,8 +27,16 @@ export function ordinarySubmissionFile(file: FileAttachment): FileAttachment {
   return { attachmentId, filename, content, mimeType, size, truncated, filePath: "", originalUnavailable: true }
 }
 
+/** A frozen text plan describes the first request. Never change it to acknowledge a warning. */
+export function hasTextGap(scope: AttachmentDeliveryScope, files?: BotAttachmentRecipient["fileSummaries"]) {
+  if (!scope.textPlan?.partial) return false
+  if (files?.length) return !files.some(file => file.textCoverage === "on-demand") ||
+    files.some(file => file.textCoverage === "partial" || file.textCoverage === "none" || file.excerptOnly)
+  return !scope.routeFingerprint || !scope.textPlan.readableRemainder
+}
+
 export function describeDelivery(scope: AttachmentDeliveryScope, files?: BotAttachmentRecipient["fileSummaries"]): string {
-  const text = scope.textPlan?.partial
+  const text = hasTextGap(scope, files)
     ? files?.some(file => file.textCoverage === "partial" || file.textCoverage === "full") ? "仅发送部分正文"
       : files?.some(file => file.textCoverage === "none") ? "未发送附件正文" : "附件正文未完整发送"
     : undefined
@@ -67,6 +75,9 @@ export function describeRecipientDelivery(recipient: BotAttachmentRecipient, nam
       lines.push(`${label} — 只发送文件名和大小，模型看不到内容`)
     } else if (file.selectionLocation) {
       lines.push(`${label} — ${file.selectionLocation}`)
+    } else if (file.textCoverage === "on-demand") {
+      const omitted = file.imageCount && file.mode !== "images" ? `，省略 ${file.imageCount} 张图` : ""
+      lines.push(`${label} — 可按需查阅正文${omitted}`)
     } else if (file.mode === "omitted" && file.textCoverage === "none") {
       lines.push(`${label} — 不发送正文，省略 ${file.imageCount} 张图`)
     } else if (file.mode === "omitted") {
@@ -140,7 +151,7 @@ export async function reviewAttachmentChange(prior: readonly BotAttachmentRecipi
   actual: BotAttachmentRecipient[], name?: (id: string) => string, compareFiles = true) {
   assertStableAttachmentRoute(prior, actual)
   if (prior ? sameRecipientDelivery(prior, actual, compareFiles) :
-    actual.every(item => item.scope.mode === "images" && !item.scope.textPlan?.partial)) return
+    actual.every(item => item.scope.mode === "images" && !hasTextGap(item.scope, item.fileSummaries))) return
   const accepted = await askAboutAttachments({
     title: "请确认发送内容",
     description: "附件的发送范围有变化，请核对后再发送。",
@@ -160,7 +171,7 @@ export async function presentDraftDelivery(prior: readonly BotAttachmentRecipien
     return reviewAttachmentChange(prior, actual, name)
   }
   assertStableAttachmentRoute(prior, actual)
-  const partial = actual.filter(item => item.scope.textPlan?.partial)
+  const partial = actual.filter(item => hasTextGap(item.scope, item.fileSummaries))
   if (partial.length && !(prior && sameRecipientDelivery(prior, actual, false)))
     warn(partial.flatMap(item => describeRecipientDelivery(item, name)).join("\n"))
 }

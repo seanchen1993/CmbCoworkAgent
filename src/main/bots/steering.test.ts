@@ -227,6 +227,7 @@ it.each(["vision", "text"] as const)("keeps automatic group reads private to the
     f.host.recordGroupInputAccess(task.id, "changed: " + compiled.message, false)
     expect(f.host.inlineDocuments(task.id)).toBeUndefined()
     f.host.recordGroupInputAccess(task.id, compiled.message, true)
+    expect(f.host.hasDocumentHistory(task.id)).toBe(true)
     const reader = f.host.inlineDocuments(task.id)!
     expect(reader).toMatchObject({ source: "bot", modelId, routeFingerprint,
       vision: capability === "vision", files: [{ name: filename, position: 1, imageCount: 1 }] })
@@ -234,7 +235,7 @@ it.each(["vision", "text"] as const)("keeps automatic group reads private to the
     index.mockImplementation(async ([file]) => {
       expect(Buffer.from(file.bytes).toString()).toBe(original)
       return { commitment: "fake", missing: [], documents: [{ name: file.name, sha256: "0".repeat(64),
-        revision: crypto.randomUUID(), completeTail: true, assertCurrent: () => signal.throwIfAborted(),
+        revision: crypto.randomUUID(), completeTail: true, textComplete: true, assertCurrent: () => signal.throwIfAborted(),
         passages: [{ number: 1, location: "end", read: async () => "Hidden tail" }],
         figures: [{ number: 1, size: 12, readWebp: async () => Buffer.from("RIFF0000WEBP") }] }] }
     })

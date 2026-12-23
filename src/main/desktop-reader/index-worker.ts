@@ -16,8 +16,10 @@ async function index({ name, bytes }: IndexRequest) {
     const deadline = performance.now() + FILE_ATTACHMENT_PARSE_TIMEOUT_MS
     const sha256 = createHash("sha256").update(bytes).digest("hex")
     const risks: string[] = []
+    let textComplete = false
     const parsed = await parseSourceProjection(name, bytes, sha256, {
       budget,
+      desktopCoverage(complete) { textComplete = complete },
       check() {
         if (performance.now() > deadline) throw new Error("timeout")
       },
@@ -38,7 +40,7 @@ async function index({ name, bytes }: IndexRequest) {
     })
     const projection = { ...parsed, name, sha256 }
     const digest = projectionDigest(projection)
-    port.postMessage({ projection, digest } satisfies IndexResponse, transfers)
+    port.postMessage({ projection, digest, textComplete } satisfies IndexResponse, transfers)
     port.once("message", index)
   } catch (error) {
     const limit = error instanceof Error && error.message === projectionLimit

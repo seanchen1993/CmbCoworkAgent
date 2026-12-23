@@ -94,7 +94,7 @@ import { BOT_TEAM_UNSUPPORTED } from "../../shared/bots/team-policy"
 import { getGlobalMcpCapabilityService } from "../mcp/capability-service"
 import { createBotWorkTools, createBotWorkResultTools } from "./work-tools"
 import { projectSkillWorkInput, retainedInputFileIds, verifyInputFiles } from "./input-files"
-import { botFrozenScope, botSkillAttachmentLabel, canReadGroupOriginal, projectTextBotAttachments } from "./attachment-delivery"
+import { botFrozenScope, botSkillAttachmentLabel, canReadGroupOriginal, privateAttachmentQuestion, projectTextBotAttachments } from "./attachment-delivery"
 import type { BotMockExecution } from "../../shared/bots/mock-channel"
 import {
   botMockMetadataSafe,
@@ -1820,6 +1820,10 @@ export function createLocalBotRunPort(
                 botAttachmentInput: hasInputFiles || files.length > 0 || !!requestedScope,
                 ...(selectedInput ? { botSelectedInput: true } : {}),
                 ...(inlineTurn ? {
+                  botDocumentHistory: () => getHost().hasDocumentHistory(task.id),
+                  botDocumentQuestion: () => task.origin.kind === "user"
+                    ? privateAttachmentQuestion(task.message, parts ? wireText : memoryUserText(task), task.origin.mentions)
+                    : getHost().groupDocumentQuestion(task.id),
                   botInlineDocuments: () => inlineAdmitted ? getHost().inlineDocuments(task.id) : undefined
                 } : {}),
                 ...presentation,

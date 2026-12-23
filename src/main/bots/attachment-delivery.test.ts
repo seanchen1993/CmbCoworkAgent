@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
+import { reviewFiles, reviewTarget } from "../desktop-reader/review-pages"
 import { initializeQaHistory, QaHistory, revokeQaHistory } from "../desktop-reader/history"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { LocalBotHost } from "./host"
@@ -14,7 +15,7 @@ import * as imageImport from "./image-import"
 import { BotStore } from "./store"
 import { botTaskParts, compileBotParts } from "./input-images"
 import { canSteerBotTask } from "./continuation"
-import { botReaderOwner, botSkillAttachmentLabel, projectTextBotAttachments } from "./attachment-delivery"
+import { botReaderOwner, botSkillAttachmentLabel, privateAttachmentQuestion, projectTextBotAttachments } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import { parseBotAttachmentPreflight, parseSendBotMessage } from "../../shared/bots/validation"
@@ -49,13 +50,13 @@ function fixture(clock?: () => number, path = ":memory:") {
 }
 
 describe("frozen Bot attachment delivery", () => {
-  it.each(["private", "work"] as const)("limits automatic reading to the admitted %s turn and its follow-ups", kind => {
+  it.each(["private", "work", "mixed"] as const)("limits automatic reading to the admitted %s turn and its follow-ups", kind => {
     const { db, store, a, b } = fixture()
     const profile = vi.spyOn(storage, "getUserInfo").mockReturnValue(null)
     try {
       const endpoint = { modelId: "model", routeFingerprint: "a".repeat(64), capability: "text" as const }
       store.attachmentEndpoint = () => endpoint
-      const workId = kind === "work" ? store.createWork({
+      const workId = kind !== "private" ? store.createWork({
         botId: a.id, operationId: "setup", title: "Reports", goal: "Prepare"
       }).work.id : undefined
       const changeControl = (action: "take" | "return") => {
@@ -70,7 +71,10 @@ describe("frozen Bot attachment delivery", () => {
       const file: FileAttachment = { ...report, fairText: true, selectionEntry: entry, botDocumentVersion: 1 }
       const selection = { entry, text: "auto" as const, figures: [], inline: true as const }
       const legacy = store.retainInputFile(a.id, file, "/private/legacy", workId).botInputId!
-      const input = { botId: a.id, workId, inputIds: [inputId], userText, selections: [{ inputId, selection }] }
+      const mixed = kind === "mixed"
+      const excerpts = mixed ? [{ position: 2, filename: "archived.txt", mimeType: "text/plain",
+        size: 9000, content: "saved prefix", truncated: true }] : undefined
+      const input = { botId: a.id, workId, inputIds: [inputId], userText, selections: [{ inputId, selection }], excerpts }
       expect(() => store.preflightAttachments({ ...input, inputIds: [legacy],
         selections: [{ inputId: legacy, selection }] })).toThrow("重新添加")
       expect(() => parseBotAttachmentPreflight({ ...input, selections: [{
@@ -80,18 +84,20 @@ describe("frozen Bot attachment delivery", () => {
         "/private/version", workId, inputId)
       const parts = [{ type: "attachment" as const, attachmentId: inputId },
         { type: "text" as const, text: userText }]
+      if (mixed) parts.push({ type: "attachment", attachmentId: "excerpt-2" })
       const recipients = store.preflightAttachments(input)
       const task = store.enqueue(parseSendBotMessage({ botId: a.id, workId, requestId: "doc",
         message: userText, inputFileIds: [inputId],
-        attachmentSubmission: { userText, parts, recipients, selections: input.selections } }))
+        attachmentSubmission: { userText, parts, recipients, selections: input.selections, excerpts } }))
       store.transition(task.id, "running")
       store.beginInputPreparation(task.id)
-      store.recordPreparedInput(task.id, userText)
+      if (mixed) expect(() => store.recordPreparedInput(task.id, userText)).toThrow("冻结的附件摘要")
+      else store.recordPreparedInput(task.id, userText)
       expect(store.inlineDocumentSource(task.id)).toBeUndefined()
       const compiled = compileBotParts(task, parts, store.inputFiles(a.id, [inputId]))
       store.recordPreparedInput(task.id, compiled.message)
       expect(store.inlineDocumentSource(task.id)).toMatchObject({
-        vision: false, documents: [{ position: 1, file: { attachment: { embeddedImageCount: 20 } } }]
+        vision: false, incompleteBatch: mixed, documents: [{ position: 1, file: { attachment: { embeddedImageCount: 20 } } }]
       })
       expect(() => store.workInputFiles(task.id, [inputId])).toThrow()
       store.attachmentTransportEvent(task.id, "attempt")
@@ -102,7 +108,14 @@ describe("frozen Bot attachment delivery", () => {
       expect(store.inlineDocumentSource(other.id)).toBeUndefined()
       const next = store.enqueue({ botId: a.id, workId, requestId: "next", message: "tail" })
       store.transition(next.id, "running")
-      expect(store.inlineDocumentSource(next.id)?.id).toBe(task.id)
+      const active = store.inlineDocumentSource(next.id)!
+      expect(active.id).toBe(task.id)
+      expect(active.incompleteBatch).toBe(mixed)
+      if (mixed) {
+        const directory = active.documents.map(d => ({ name: d.file.file.filename, position: d.position }))
+        expect(() => reviewFiles(directory, reviewTarget("请逐段核对所有附件")!, active.incompleteBatch)).toThrow("请重新添加")
+        expect(reviewFiles(directory, reviewTarget("核对附件1全文")!, active.incompleteBatch)).toEqual(directory)
+      }
       profile.mockReturnValue({ sapId: "different" })
       expect(store.inlineDocumentSource(next.id)).toBeUndefined()
       profile.mockReturnValue(null)
@@ -1076,6 +1089,15 @@ describe("frozen Bot attachment delivery", () => {
       const row = f.store.groupMessages(f.group.id).find(m => m.id === request.requestId)!
       expect(row.text).toBe("  📎 " + f.file.filename + userText)
       expect(row.text.slice(row.mentions![0].start, row.mentions![0].end)).toBe("@A")
+      const current = f.store.pendingConversationTasks(f.a.id, f.group.id)[0]
+      expect(f.store.groupDocumentQuestion(current)).toBe("take a look")
+      expect(privateAttachmentQuestion("quote: " + userText, userText, [{ start: 7, end: 9 }])).toBe("take a look")
+      expect(privateAttachmentQuestion(userText, userText)).toBe(userText)
+      const follow = "@A 请核对附件 1 全文"
+      f.store.sendGroup({ groupId: f.group.id, targetBotIds, requestId: "mention-next", text: follow, mentions })
+      const next = f.store.pendingConversationTasks(f.a.id, f.group.id)
+        .find(t => t.origin.kind === "group" && t.origin.messageId === "mention-next")!
+      expect(reviewTarget(f.store.groupDocumentQuestion(next))).toEqual({ kind: "number", position: 1 })
     } finally { f.db.close() }
   })
 

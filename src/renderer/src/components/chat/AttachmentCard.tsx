@@ -4,7 +4,7 @@ import type { DraftSelectionProps } from "./DraftDocumentPreview"
 import type { FileAttachment } from "../../../../shared/file-attachment"
 import { AttachmentImagePreview, type DraftFigureReader } from "./AttachmentImagePreview"
 
-export function DraftAttachmentCard({ file, read, onRemove, disabled, onReselect, reselectDisabled, pendingText, textPreview, ...options }: DraftSelectionProps & {
+export function DraftAttachmentCard({ file, read, onRemove, disabled, onReselect, reselectDisabled, pendingText, canReadMore, textPreview, ...options }: DraftSelectionProps & {
   file: FileAttachment
   textPreview?: FileAttachment
   read: DraftFigureReader
@@ -13,6 +13,7 @@ export function DraftAttachmentCard({ file, read, onRemove, disabled, onReselect
   onReselect?: () => void
   reselectDisabled?: boolean
   pendingText?: boolean
+  canReadMore?: boolean
 }) {
   const excerpt = !file.fileInfoOnly && file.originalUnavailable && !file.botInputId
   // A Bot draft has a shared preview. Only the recipient preflight knows each delivered length.
@@ -20,7 +21,7 @@ export function DraftAttachmentCard({ file, read, onRemove, disabled, onReselect
   const text = file.attachmentId && file.draftTextToken &&
     textPreview?.attachmentId === file.attachmentId && textPreview.draftTextToken === file.draftTextToken
     ? textPreview : file
-  const partial = !pendingText && text.truncated && !file.draftImageOnly &&
+  const partial = !canReadMore && !pendingText && text.truncated && !file.draftImageOnly &&
     !(file.fairText && file.botInputId) &&
     (!file.selection || file.selection.text === "auto")
   const label = draftSelectionLabel(file)

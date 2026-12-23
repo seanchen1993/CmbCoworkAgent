@@ -1,10 +1,15 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { randomUUID } from "node:crypto"
+import { isBotGroupPass } from "../../shared/bots/group-discussion"
+import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { countTokensApproximately, createMiddleware, tool } from "langchain"
 import { z } from "zod"
 import { resolveImageInputLimits } from "../../shared/chat-image-budget"
+import { issueCitationSource } from "../desktop-reader/citations"
+import { reviewInContext, type ReviewChapter } from "./document-chapters"
+import { incompleteReview, reviewPageUnits, unavailableText } from "../desktop-reader/review-pages"
 import type { InlineDocuments } from "../desktop-reader/inline"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
 import { createModelImageBlock, inspectImageRequest } from "../models/image-request"
@@ -82,10 +87,53 @@ export function bindInlineDocuments(
   const projectingImage = new AsyncLocalStorage<boolean>()
   const issued = new Map<string, string>()
   const receipts = new Map<string, Receipt>()
+  const source = issueCitationSource(docs)
+  const evidence = new Map<number, number>()
+  const reviewed = new Map<number, number>()
+  function withEvidence(answer: string) {
+    if (!source || !answer.trim() ||
+        isBotGroupPass(answer) || isBotRoutineSilent(answer)) return answer
+    if (/^\s*[[{"\d-]|^\s*(true|false|null)\s*$/.test(answer)) {
+      try {
+        JSON.parse(answer)
+        return answer
+      } catch {
+        // Markdown links and numbered paragraphs can also begin with [ or a digit.
+      }
+    }
+    // Some providers insert a "cite:" scheme or angle brackets. Only
+    // normalize links whose target was verified within this exact turn.
+    let cited = false
+    const normalized = answer.replace(/\]\(\s*<?(?:cite:\s*)?(#doc-[a-f0-9]+-\d+-\d+)>?\s*\)/gi,
+      (original: string, href: string) => {
+        if (!source.valid(href)) return original
+        cited = true
+        return "](" + href + ")"
+      })
+    if (cited || (!evidence.size && !reviewed.size)) return normalized
+    // These are the actual reads, not a claim that the model's answer is correct.
+    const links = [...evidence].slice(-3).map(([position, number]) =>
+      "[原文 · 附件 " + position + " 片段 " + number + "](" + source.prefix + position + "-" + number + ")")
+    if (!links.length) {
+      for (const [position, last] of reviewed) {
+        const prefix = source.prefix + position + "-"
+        links.push("[附件 " + position + (last > 1 ? " 开头" : " 原文") + "](" + prefix + "1)")
+        if (last > 1) links.push("[附件 " + position + " 末尾](" + prefix + last + ")")
+      }
+    }
+    const reply = answer + "\n\n" + links.join(" ")
+    return reply.length <= 60000 ? reply : answer
+  }
+  let noticeSent = false
+  function warn(message: string) {
+    if (!noticeSent) docs?.notice?.(message)
+    noticeSent = true
+  }
   const read = async (args: ReadArgs, id?: string, signal?: AbortSignal) => {
     const name = args.op === "image" ? viewImage : readText
     if (!id || issued.get(id) !== name) return denied
     issued.delete(id)
+    if (!docs.files.some(file => file.position === args.position)) return denied
     const cancellation = AbortSignal.any([
       ...(signal ? [signal] : []),
       ...(options.abortSignal ? [options.abortSignal] : [])
@@ -103,6 +151,17 @@ export function bindInlineDocuments(
         return denied
       const marker = "附件读取回执（内容仅本轮可见）" + randomUUID()
       let text = result.text
+      if (source && !result.image && args.op !== "directory") {
+        const data = JSON.parse(text)
+        for (const record of data.records ?? []) {
+          if (!record.text || !Number.isSafeInteger(record.number)) continue
+          const from = args.op === "search" && Number.isSafeInteger(record.from) ? record.from : record.number
+          source.include(args.position, from, record.number, args.op === "search")
+          evidence.set(args.position, record.number)
+          record.cite = source.prefix + args.position + "-" + record.number
+        }
+        text = JSON.stringify(data)
+      }
       if (result.image) {
         const file = docs.files.find((item) => item.position === args.position)
         if (!file || !args.figureId) return denied
@@ -110,9 +169,13 @@ export function bindInlineDocuments(
       }
       receipts.set(id, { ...result, text, marker })
       return marker
-    } catch {
+    } catch (error) {
       cancellation.throwIfAborted()
-      return args.op === "tail" ? "无法单独核实末段。请用 directory 查看可读段号，再用 range 读取末尾几段。" : denied
+      check()
+      const reason = error instanceof Error && /^(附件索引超过安全上限|本轮附件读取已达上限|本轮附件读取额度不足|附件索引超时|无法核实附件正文或图片)/.test(error.message)
+        ? error.message : "这次未能读取指定内容，请确认文件、段号或重新添加原件。"
+      warn(reason)
+      return reason + " 不得据此推断文档不存在相关内容或声称已阅读全文。"
     }
   }
   const textTool = tool(
@@ -152,10 +215,32 @@ export function bindInlineDocuments(
     (tools.includes(imageTool)
       ? "若还要求查看文档第 N 张图片的内容，请调用 view_attachment_image，position 取目录中的文档编号，figureId 取 N（从 1 开始），无需先定位正文。"
       : "") +
-    "要核实正文请使用附件工具，无需猜测路径。\n" +
+    "随消息附上的正文可能只是开头节选。核实正文请使用附件工具，无需猜测路径。" +
+    "查找具体内容用 search，最终结论或末尾用 tail。lastPassage 是可读的末段编号。" +
+    (source ? "引用核对过的证据时在结论后加 Markdown 链接 [原文](cite)，将 cite 替换为工具返回的 cite 值。整份核对时可按实际段号构造链接 " +
+        source.prefix + "附件编号-段号。编号均为正整数。段号不确定时先检索，不编造来源。别在非引用处输出链接。\n" : "") +
+    "搜索命中或局部读取不能证明已通读全文。读取失败时说明缺失范围，不猜测未读内容。\n" +
     JSON.stringify(
       docs.files.map(({ position, name, imageCount }) => ({ position, name, imageCount }))
     )
+
+  let sweep: Promise<string> | undefined
+  async function review(inputBudget: number, remaining: number, run?: ReviewChapter) {
+    if (!docs?.review) throw new Error(incompleteReview)
+    const signal = options.abortSignal ?? new AbortController().signal
+    const pages = await docs.review(signal, docs.files.map(file => file.position), reviewPageUnits(inputBudget)).catch(() => {
+      signal.throwIfAborted()
+      check()
+      throw new Error(incompleteReview)
+    })
+    const context = await reviewInContext({
+      pages, inputBudget, remaining, signal, run, check,
+      question: docs.reviewQuestion ?? "", files: docs.files, progress: docs.notice
+    })
+    for (const page of pages) reviewed.set(page.position, page.total)
+    for (const [position, total] of reviewed) source?.include(position, 1, total)
+    return context
+  }
 
   return {
     check,
@@ -169,14 +254,20 @@ export function bindInlineDocuments(
           !!receipts.get(message.tool_call_id)?.image
       )
     },
-    middleware: (inputBudget: number) =>
+    middleware: (inputBudget: number, run?: ReviewChapter) =>
       createMiddleware({
         name: "inlineDocuments",
         tools,
         wrapModelCall: async (request, handler) => {
           check()
           const visible = new Set(request.tools.map((tool) => tool.name))
-          if (!visible.has(readText) && !visible.has(viewImage)) return handler(request)
+          if (!visible.has(readText)) {
+            if (docs.fullReview) throw new Error(incompleteReview)
+            warn(unavailableText)
+            return handler(request)
+          }
+          let context = directory
+          check()
           const anchor = request.messages.findLastIndex((message) =>
             HumanMessage.isInstance(message)
           )
@@ -220,8 +311,8 @@ export function bindInlineDocuments(
               ...user,
               content:
                 !pixels.length && typeof user.content === "string"
-                  ? user.content + directory
-                  : [...content, { type: "text", text: directory }, ...pixels]
+                  ? user.content + context
+                  : [...content, { type: "text", text: context }, ...pixels]
             })
             const counted = request.systemMessage ? [request.systemMessage, ...messages] : messages
             const imageCount = messages.reduce(
@@ -238,6 +329,11 @@ export function bindInlineDocuments(
             return { messages, counted, tokens, hasImages: pixels.length > 0 }
           }
           // Preserve directly submitted images. The final fetch guard also checks the exact body.
+          if (docs.fullReview) {
+            const remaining = inputBudget - project(false).tokens - 128
+            context += await (sweep ??= review(inputBudget, remaining, run))
+            check()
+          }
           let projected = project(true)
           if (
             projected.hasImages &&
@@ -253,6 +349,7 @@ export function bindInlineDocuments(
               )?.rejection)
           )
             projected = project(false)
+          if (docs.fullReview && projected.tokens > inputBudget) throw new Error(incompleteReview)
           if (projected.tokens > inputBudget)
             throw new Error("附件读取后超出模型上下文（context_length_exceeded），请缩小读取范围")
           const result = await projectingImage.run(projected.hasImages, () =>
@@ -260,7 +357,16 @@ export function bindInlineDocuments(
           )
           issued.clear()
           if (AIMessage.isInstance(result)) {
+            if (!result.tool_calls?.length && typeof result.content === "string" && !docs.groupReply) {
+              const content = withEvidence(result.content)
+              if (content !== result.content) return new AIMessage({ ...result, content })
+            }
             for (const call of result.tool_calls ?? []) {
+              // Only a reply to the current app group can receive this group's
+              // evidence. Never change routing, delegation or private handoffs.
+              if (docs.groupReply && call.name === "bot_send_message" &&
+                  Object.keys(call.args).length === 1 && typeof call.args.content === "string")
+                call.args.content = withEvidence(call.args.content)
               if (
                 call.id &&
                 visible.has(call.name) &&

@@ -9810,6 +9810,34 @@ export function registerAgentHandlers(
               }
             }
           }
+          const textPlan = frozenAttachment?.textPlan
+          const clipped = desktopInputs?.files.filter(file => file.truncated && !file.fileInfoOnly &&
+            (!file.selection || file.selection.text === "auto")) ?? []
+          const expectedReader = clipped.some(file => file.inlineKey) ||
+            (textPlan?.partial && textPlan.selections?.some(item => item.selection.inline))
+          const question = runExecutionContext.source === "bot"
+            ? runExecutionContext.botDocumentQuestion?.() ?? ""
+            : controls?.userText ?? request.attachmentInputs?.userText ?? (desktopInputs ? "" : message)
+          const attached = !!(desktopInputs?.files.length || textPlan || runExecutionContext.botAttachmentInput)
+          if (!selectedTurn && (inlineDocuments || expectedReader || clipped.length || textPlan?.partial ||
+              ((originalUserRequest || runExecutionContext.botDocumentQuestion) && question))) {
+            const { activeReview, reviewFiles, unavailableText } = await import("../desktop-reader/review-pages")
+            const review = activeReview(question, attached, inlineDocuments?.files, () =>
+              runExecutionContext.source === "bot" ? !!runExecutionContext.botDocumentHistory?.() :
+                !!getDb().exec(`SELECT 1 FROM thread_messages
+                  WHERE thread_id=? AND role='user' AND desktop_attachment_preview IS NOT NULL LIMIT 1`,
+                [threadId])[0]?.values.length)
+            const missingText = clipped.some(file => !file.inlineKey) ||
+              (textPlan?.partial && (!textPlan.selections?.length ||
+                textPlan.selections.some(item => !item.selection.inline)))
+            if (review && !inlineDocuments && (!attached || missingText || expectedReader))
+              throw new Error(unavailableText)
+            if (inlineDocuments) {
+              const files = review ? reviewFiles(inlineDocuments.files, review,
+                !!(inlineDocuments.incompleteBatch || missingText)) : inlineDocuments.files
+              inlineDocuments = { ...inlineDocuments, files, fullReview: !!review, reviewQuestion: review ? question : undefined, notice: sendHookNotice }
+            } else if (expectedReader) sendHookNotice(unavailableText)
+          }
           repetitionRun = desktopRepetitionRun(
             turnState.repetition, window, channel, threadId, runToken, abortController.signal,
             tracer, runGoalId, effectiveAgentMode

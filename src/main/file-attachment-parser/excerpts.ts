@@ -4,12 +4,13 @@ import { DraftSearchBuilder } from "../draft-search"
 
 // The boundary samples remain available independently of the bounded search index.
 export const MAX_PASSAGE_CHARS = 6 * 1024
-const tooLong = "末段过长，无法完整保留，请改选较短的范围。"
+export const longTailNotice = "末段过长，无法完整保留，请改选较短的范围。"
 
 type WordNode = { type: string; children?: WordNode[]; value?: string }
 
 /** Internal protected parser only. No callback can be supplied over the file-job protocol. */
 export interface PassageObserver {
+  readonly desktopIndex?: boolean
   append(value: string): void
   end(location: string, authored: boolean): void
 }
@@ -56,7 +57,7 @@ export class PassageCollector {
       if (!this.seen) this.head = passage
       this.seen = true
       this.tail = passage
-      this.reason = this.overflow ? tooLong : undefined
+      this.reason = this.overflow ? longTailNotice : undefined
       this.pageHasText = true
     }
     this.record = ""

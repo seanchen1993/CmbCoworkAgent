@@ -727,12 +727,12 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   if (formats) await dropFormats(page, group, group, png, "main.go", "D2_GROUP_SOURCE")
   if (large) {
     await dispatchFiles(page, group, [["group.txt", { largeExcerpt: "D1_GROUP" }]])
-    const notice = group.getByRole("status").filter({ hasText: "group.txt — 仅发送部分正文" }).first()
+    const notice = group.getByRole("status").filter({ hasText: "group.txt — 可按需查阅正文" }).first()
     await notice.waitFor()
     if (!await notice.locator("details[open]").count()) await notice.locator("summary").click()
     const details = await notice.innerText()
-    assert.match(details, /B file job visual：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，发送 1 张图\n附件 2 · group\.txt — 仅发送部分正文/)
-    assert.match(details, /B file job text：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，省略 1 张图\n附件 2 · group\.txt — 仅发送部分正文/)
+    assert.match(details, /B file job visual：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，发送 1 张图\n附件 2 · group\.txt — 可按需查阅正文/)
+    assert.match(details, /B file job text：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，省略 1 张图\n附件 2 · group\.txt — 可按需查阅正文/)
   }
   await group.getByRole("textbox").press("End")
   await page.keyboard.insertText(" group trailing question")

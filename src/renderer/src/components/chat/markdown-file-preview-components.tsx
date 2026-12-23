@@ -1,15 +1,14 @@
+import { MarkdownFilePreviewLink } from "./MarkdownFilePreviewLink"
+import { DocumentCitation } from "./DocumentCitation"
 import { isValidElement, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import type { Components } from "react-markdown"
 import { ArrowUpRight } from "lucide-react"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
-import { openResourcePanelOverlay } from "@/lib/resource-panel-overlay-events"
 import {
   decodePreviewFileHref,
   isLocalFileLikeHref,
   normalizePreviewFileHref
 } from "@/lib/markdown-file-preview-links"
 import { resolveResourcePreviewPaths } from "@/lib/resource-preview-paths"
-import { emitOpenResourcePreview } from "@/lib/resource-preview-events"
 import { useThreadStateSelector } from "@/lib/thread-context"
 import { parseBotWorkAttachmentHref } from "../../../../shared/bots/work-history"
 import type { FileInfo } from "@/types"
@@ -167,57 +166,6 @@ function resolveInlinePreviewPath(
   return filePreviewIndex.get(candidate) ?? null
 }
 
-function MarkdownFilePreviewLink({
-  href,
-  previewPath,
-  threadId,
-  children
-}: {
-  href: string
-  previewPath: string
-  threadId: string
-  children: ReactNode
-}): React.JSX.Element {
-  const link = (
-    <a
-      href={href}
-      className="cursor-pointer font-medium transition-opacity hover:opacity-80"
-      style={{ color: "var(--primary)", textDecoration: "none" }}
-      onClick={(event) => {
-        event.preventDefault()
-        event.stopPropagation()
-        event.nativeEvent.stopImmediatePropagation()
-        try {
-          // Let the overlay coordinator choose between the standard right panel
-          // and the resource drawer. Updating the collapsed state directly here
-          // can unmount the only request listener before it consumes this event.
-          openResourcePanelOverlay("preview")
-          emitOpenResourcePreview({
-            threadId,
-            filePath: previewPath,
-            workspacePathKind: "absolute"
-          })
-        } catch (error) {
-          console.error("[MarkdownFilePreviewLink] Failed to open file preview:", error)
-        }
-      }}
-    >
-      {children}
-    </a>
-  )
-
-  return (
-    <TooltipProvider delayDuration={150}>
-      <Tooltip>
-        <TooltipTrigger asChild>{link}</TooltipTrigger>
-        <TooltipContent side="top" className="max-w-80 break-all text-xs">
-          完整路径是：{previewPath}，你可以点击查看内容
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  )
-}
-
 export function useMarkdownFilePreviewComponents({
   baseComponents,
   threadId: messageThreadId,
@@ -251,34 +199,26 @@ export function useMarkdownFilePreviewComponents({
       shouldResolveInlineFiles ? metadataThreadId : null,
       (state) => state.workspaceFiles
     ) ?? EMPTY_WORKSPACE_FILES
-  const [filePreviewIndex, setFilePreviewIndex] =
-    useState<Map<string, string>>(EMPTY_FILE_PREVIEW_INDEX)
+  const [resolved, setResolved] = useState<{
+    files: typeof workspaceFiles
+    path: typeof workspacePath
+    index: Map<string, string>
+  }>()
+  const cached = workspaceFilePreviewIndexCache.get(workspaceFiles)
+  const filePreviewIndex = shouldResolveInlineFiles
+    ? (resolved?.files === workspaceFiles && resolved.path === workspacePath ? resolved.index :
+        cached?.workspacePath === workspacePath ? cached?.index : undefined) ?? EMPTY_FILE_PREVIEW_INDEX
+    : EMPTY_FILE_PREVIEW_INDEX
 
   useEffect(() => {
-    if (!shouldResolveInlineFiles) {
-      setFilePreviewIndex(EMPTY_FILE_PREVIEW_INDEX)
-      return
-    }
-
+    if (!shouldResolveInlineFiles) return
     let cancelled = false
-    const cached = workspaceFilePreviewIndexCache.get(workspaceFiles)
-    if (cached?.workspacePath === workspacePath && cached.index) {
-      setFilePreviewIndex(cached.index)
-      return
-    }
-
-    setFilePreviewIndex(EMPTY_FILE_PREVIEW_INDEX)
     void buildWorkspaceFilePreviewIndex(workspacePath, workspaceFiles)
-      .then((index) => {
-        if (!cancelled) setFilePreviewIndex(index)
+      .then(index => {
+        if (!cancelled) setResolved({ files: workspaceFiles, path: workspacePath, index })
       })
-      .catch(() => {
-        if (!cancelled) setFilePreviewIndex(EMPTY_FILE_PREVIEW_INDEX)
-      })
-
-    return () => {
-      cancelled = true
-    }
+      .catch(() => { /* The empty index still permits explicit workspace links. */ })
+    return () => { cancelled = true }
   }, [shouldResolveInlineFiles, workspaceFiles, workspacePath])
 
   return useMemo<Components>(
@@ -291,6 +231,11 @@ export function useMarkdownFilePreviewComponents({
           return <span>{children}</span>
         }
 
+        if (href.startsWith("#doc-")) {
+          return messageThreadId && /^#doc-[a-f0-9]{20}-[1-9]\d{0,2}-[1-9]\d{0,5}$/.test(href)
+            ? <DocumentCitation thread={messageThreadId} href={href}>{children}</DocumentCitation>
+            : <span>{children}</span>
+        }
         if (href.startsWith("#bot-history/") || href.startsWith("#bot-thread-history/") || href.startsWith("#bot-work/")) {
           return openHistorySource ? (
             <button
@@ -359,7 +304,8 @@ export function useMarkdownFilePreviewComponents({
           </MarkdownFilePreviewLink>
         )
       },
-      code({ node: _node, className, children, ...props }) {
+      code({ node, className, children, ...props }) {
+        void node
         const rawCode = getMarkdownNodeText(children)
         const language = getMarkdownLanguageLabel(className)
         const isBlock = !!language || rawCode.includes("\n")
@@ -399,6 +345,7 @@ export function useMarkdownFilePreviewComponents({
       filePreviewIndex,
       fileWorkspace,
       renderCodeBlock,
+      messageThreadId,
       threadId,
       workspacePath
     ]

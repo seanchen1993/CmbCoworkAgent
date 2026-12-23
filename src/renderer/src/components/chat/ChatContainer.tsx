@@ -6714,6 +6714,10 @@ export function ChatContainer({
       : desktopImageSurface && !managedTurn && !currentThread?.metadata?.botLocalConversation &&
         !currentThread?.metadata?.botId && !currentThread?.metadata?.botWorkId)
   useDocumentImports(inlineKey, attachments)
+  const canUseReader = documentAccess && agentMode !== "coordinator"
+  const readableDraftIds = useMemo(() => new Set(canUseReader
+    ? documentTickets(attachments).map(ticket => ticket.attachmentId)
+    : []), [canUseReader, attachments])
   const documentScope = !documentAccess ? null : importScope?.kind === "thread"
     ? { ...importScope, modelId: currentModel || undefined } : importScope
   const botPreflight = managedTurn?.preflightAttachments
@@ -8253,7 +8257,7 @@ export function ChatContainer({
         botText?.trim() ?? legacyInput
       if (importScope?.kind === "thread" && resolvedAttachments.some(file => file.draftTextToken || file.fairText)) {
         try {
-          const tickets = documentAccess ? documentTickets(resolvedAttachments, attachments) : []
+          const tickets = canUseReader ? documentTickets(resolvedAttachments, attachments) : []
           resolvedAttachments = await window.api.file.allocateDraft({
             ...importScope, modelId: currentModel, userTextChars: authoredInput.length,
             usedInputTokens: threadContext.getThreadState(threadId).tokenUsage?.inputTokens
@@ -8266,9 +8270,9 @@ export function ChatContainer({
         if (!chatViewMountedRef.current || uploadDraftRef.current !== uploadDraft ||
             latestModelSelection.current !== currentModel ||
             (imageSource !== undefined && liveComposerSource() !== imageSource)) return
-        if (resolvedAttachments.some(file => file.truncated && (!file.selection || file.selection.text === "auto") &&
-          !textPreview?.result?.some(shown =>
-          shown.attachmentId === file.attachmentId && shown.truncated && shown.content === file.content)))
+        if (resolvedAttachments.some(file => file.truncated && !file.inlineKey && (!file.selection || file.selection.text === "auto") &&
+          (readableDraftIds.has(file.attachmentId ?? "") || !textPreview?.result?.some(shown =>
+          shown.attachmentId === file.attachmentId && shown.truncated && shown.content === file.content))))
           toast.warning("本次只能发送部分附件正文，可调整附件或切换模型。")
       }
       selectedBotMentions = projectBotMentions(selectedBotMentions, atFileResolution.textEdits, botText)
@@ -13049,7 +13053,8 @@ export function ChatContainer({
                                 onReselect={id => void handleAttachClick(undefined, id)} />
                               const { file: att, index: idx } = row
                               return <DraftAttachmentCard key={att.attachmentId ?? att.filename + idx}
-                                file={att} textPreview={att.draftTextToken ? textPreview?.result?.[idx] : undefined}
+                                file={att} canReadMore={!!att.attachmentId && readableDraftIds.has(att.attachmentId)}
+                                textPreview={att.draftTextToken ? textPreview?.result?.[idx] : undefined}
                                 position={idx + 1} suggestTail={idx === suggestedTail}
                                 scope={selectionEntry && fileJobScope ? fileJobScope : undefined}
                                 restoreFocus={() => (botInputRef.current ?? inputRef.current)?.focus()}

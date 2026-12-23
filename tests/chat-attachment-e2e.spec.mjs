@@ -294,6 +294,10 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       for await (const part of request) raw += part
       const body = JSON.parse(raw)
       modelRequests.push(body)
+      if (desktopQa) {
+        const { replyToReview } = await import("./support/document-review-e2e.mjs")
+        if (await replyToReview(body, response)) return
+      }
       if (desktopQa && /D6_[A-Z]+/.test(JSON.stringify(body.messages?.findLast(
         m => m.role === "user" && !String(m.content).startsWith("<bot_reply_reminder>")
       )))) {
@@ -855,6 +859,10 @@ async function verifyTypedBotWorkspaceFiles(
   assert.equal(await contents(), draft)
   // Private chat names may contain spaces. Work has no such candidates and must allow Enter.
   if (!filesOnly) await editor.press("Escape")
+  // A sent receipt precedes the end of the Bot turn. Do not press Enter
+  // while the form still shows the preceding turn's stop control.
+  await editor.locator("xpath=ancestor::form[1]").getByRole("button", { name: "发送消息", exact: true })
+    .click({ trial: true, timeout: 20000 })
   await editor.press("Enter")
   const findTurn = () => requests.slice(start).filter(body => body.model === model)
     .map(body => JSON.stringify(body.messages?.filter(m => m.role === "user").at(-1)?.content))
@@ -951,7 +959,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.deepEqual(await atoms.allTextContents(), ["", "", ""])
   assert.doesNotMatch(await editor.innerText(), /@budget-mention/)
   const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 不发送这张图片",
-    "附件 3 · budget-mention.docx — 未发送附件正文"]
+    "附件 3 · budget-mention.docx — 可按需查阅正文"]
   for (const line of lines) await chat.getByRole("status").filter({ hasText: line }).first().waitFor()
   await checkDeliveryConfirmation(page, editor, lines, true)
   const request = () => requests.find(body => body.model === "attachment-text" && body.messages.some(m =>

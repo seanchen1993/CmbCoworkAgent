@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { DESKTOP_PROJECTION_VERSION } from "./index-projection"
 import { QaHistory, initializeQaHistory, revokeQaHistory } from "./history"
 
 let db: NativeSqliteAdapter
@@ -31,6 +32,12 @@ beforeEach(() => {
 afterEach(() => db.close())
 
 describe("scoped desktop records", () => {
+  it("keeps prior desktop records visible but never reuses a legacy parser grant", async () => {
+    const id = await store.create(files, details, { ...seal, version: "desktop-1" }, "question", check)
+    expect(store.read(id).turns[0].question).toBe("question")
+    expect(() => store.verify(id, { ...seal, version: DESKTOP_PROJECTION_VERSION })).toThrow()
+  })
+
   it("restores the correct original after a restart, never replays a pending question", async () => {
     const id = await save()
     initializeQaHistory(db)

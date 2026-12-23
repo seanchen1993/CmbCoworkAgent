@@ -10,7 +10,8 @@ import { orderedAttachmentFiles, type AttachmentPartV2 } from "../../shared/atta
 import type { AttachmentDeliveryScope } from "../../shared/attachment-delivery"
 import { captureOrdinaryImageDraft } from "../workspace-chat-image"
 import { DESKTOP_PROJECTION_VERSION } from "./indexer"
-import { createInlineDocuments } from "./inline"
+import { createInlineDocuments, type InlineDocuments } from "./inline"
+import { readCitation } from "./citations"
 import { getDb } from "../db"
 import { fileJobReceiptScope } from "../db/file-job-receipts"
 import { enabledSelectionEntry } from "../draft-excerpts"
@@ -99,6 +100,12 @@ type Turn = {
   parts?: AttachmentPartV2[]
 }
 
+function reopenDesktop(threadId: string, modelId: string, routeFingerprint: string, owner: number, expected: string) {
+  return async (check: () => void) => desktop.current?.documents({
+    owner, threadId, modelId, routeFingerprint, check
+  }, expected)
+}
+
 export async function desktopTurnDocuments(turn: Turn) {
   // A missing optional snapshot must never invalidate a normal message.
   try {
@@ -131,6 +138,8 @@ export class DesktopQuestions {
         }
       })
     }
+    handle("citation", (event, thread, href) =>
+      readCitation(id.parse(thread), id.parse(href), () => assertChatAttachmentWindow(event, this.getWindow)))
     handle("list", (event, t) => this.context(event, t).history.list())
     handle("read", (event, t, key) => this.context(event, t).history.read(z.uuid().parse(key)))
     handle("remove", (event, t, key) => {
@@ -386,7 +395,7 @@ export class DesktopQuestions {
     }
   }
 
-  async documents(turn: Turn) {
+  async documents(turn: Turn, expected?: string): Promise<InlineDocuments | undefined> {
     const { threadId, modelId, routeFingerprint, files, delivery, messageId, check } = turn
     if (!modelId || !routeFingerprint || process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1")
       return
@@ -475,7 +484,9 @@ export class DesktopQuestions {
       )
         return
       const images = delivery.capability === "vision" && !delivery.omittedImages
+      const incompleteBatch = ordered.some(file => !file.image && !file.selection?.inline)
       const details = {
+        incompleteBatch,
         inline: true as const,
         recipient: "当前会话",
         model: modelId,
@@ -490,7 +501,7 @@ export class DesktopQuestions {
           {
             route: routeFingerprint,
             version: DESKTOP_PROJECTION_VERSION,
-            projection: checksum(JSON.stringify([submission, entries, images]))
+            projection: checksum(JSON.stringify([submission, entries, images, incompleteBatch]))
           },
           null,
           current
@@ -500,11 +511,11 @@ export class DesktopQuestions {
       }
     }
     const item = history.inline(submission)
-    if (!item || item.model !== modelId) return
+    if (!item || item.model !== modelId || (expected && expected !== item.id)) return
     const seal = {
       route: routeFingerprint,
       version: DESKTOP_PROJECTION_VERSION,
-      projection: checksum(JSON.stringify([submission, item.entries, item.images]))
+      projection: checksum(JSON.stringify([submission, item.entries, item.images, item.incompleteBatch]))
     }
     const assertCurrent = () => {
       current()
@@ -516,7 +527,9 @@ export class DesktopQuestions {
       modelId,
       routeFingerprint,
       source: "desktop",
+      reopen: expected ? undefined : reopenDesktop(threadId, modelId, routeFingerprint, turn.owner, item.id),
       vision: item.images,
+      incompleteBatch: item.incompleteBatch,
       assertCurrent,
       files: item.entries.map((e, i) => ({
         ...e,

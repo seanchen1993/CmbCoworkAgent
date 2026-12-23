@@ -1968,13 +1968,14 @@ describe("Bot Runtime integration", () => {
         await vi.waitFor(
           () => {
             expect(vi.mocked(client.botFileCommand!).mock.calls.filter(([request]) => request.action === "finish")).toHaveLength(16)
+            // The reply is a separate async step after the final file acknowledgement.
+            expect(client.submitReply).toHaveBeenCalledWith(
+              expect.objectContaining({ conversationKey: binding.conversationKey })
+            )
           },
           { timeout: 3000 }
         )
         expect(Buffer.concat(chunks)).toEqual(Buffer.concat(names.map(() => bytes)))
-        expect(client.submitReply).toHaveBeenCalledWith(
-          expect.objectContaining({ conversationKey: binding.conversationKey })
-        )
         expect(errors).toEqual([])
         expect(fixture.publishFiles).not.toHaveBeenCalled()
         // Repeated polling must not resend an accepted attachment.

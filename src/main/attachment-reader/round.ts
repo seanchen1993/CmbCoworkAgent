@@ -81,9 +81,9 @@ interface Result {
 // IndexBuilder gives physical slices of a single logical record the same
 // authenticated source label and consecutive, 1-based UTF-16 offsets. Older
 // or unrelated labels are hard boundaries, even for adjacent passage IDs.
-function continuesRecord(
-  previous: GrantedDocument["passages"][number] | undefined,
-  current: GrantedDocument["passages"][number]
+export function continuesRecord(
+  previous: Pick<GrantedDocument["passages"][number], "number" | "location"> | undefined,
+  current: Pick<GrantedDocument["passages"][number], "number" | "location">
 ) {
   if (!previous || previous.number + 1 !== current.number) return false
   const slice = /^(.+)，字符 (\d+)–(\d+)$/u
@@ -253,7 +253,8 @@ export class AttachmentReadRound {
     }
     // A round permits one in-flight read. Parallel calls cannot race its reservation.
     if (this.busy || this.calls.size >= 8 || this.remaining < 1) throw new Error(exhausted)
-    if (Array.from(this.calls.values()).some((value) => value.key === key)) throw new Error(denied)
+    if ((!this.desktop || ("cursor" in parsed.data && parsed.data.cursor) || name === VIEW_IMAGE) &&
+        Array.from(this.calls.values()).some((value) => value.key === key)) throw new Error(denied)
     this.busy = true
     try {
       const result = this.read(id, parsed.data)

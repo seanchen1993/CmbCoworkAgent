@@ -29,7 +29,15 @@ export interface AttachmentQaRecord extends AttachmentQaSummary {
   turns: AttachmentQaTurn[]
 }
 
+export interface AttachmentCitation {
+  name: string
+  location: string
+  number: number
+  text: string
+}
+
 export interface AttachmentQaApi {
+  citation?(thread: string, href: string): Promise<AttachmentCitation>
   list(target: AttachmentQaTarget): Promise<AttachmentQaSummary[]>
   read(target: AttachmentQaTarget, id: string): Promise<AttachmentQaRecord>
   remove(target: AttachmentQaTarget, id: string): Promise<void>

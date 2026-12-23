@@ -10,7 +10,7 @@ import {
 } from "../../shared/file-attachment"
 import { resolveSheetRange, type SheetRange } from "../../shared/sheet-range"
 import type { DraftExcerpt } from "../../shared/file-jobs"
-import type { PassageObserver } from "../file-attachment-parser/excerpts"
+import { longTailNotice, type PassageObserver } from "../file-attachment-parser/excerpts"
 import { FILE_ATTACHMENT_PARSE_TIMEOUT_MS } from "../file-attachment-parser/protocol"
 import { parseFileBytes } from "../file-parser"
 import type { VaultSnapshot } from "./vault"
@@ -54,7 +54,8 @@ class IndexBuilder implements PassageObserver {
 
   constructor(
     private readonly check: () => void,
-    private readonly budget: ProjectionBudget
+    private readonly budget: ProjectionBudget,
+    readonly desktopIndex = false
   ) {}
 
   append(value: string) {
@@ -183,12 +184,13 @@ export async function parseSourceProjection(
   options: {
     check(): void
     risk(kind: "pdf" | "pptx"): void
+    desktopCoverage?(complete: boolean): void
     budget: ProjectionBudget
     sheetRange?: SheetRange
   }
 ) {
   const { check, budget, sheetRange } = options
-  const builder = new IndexBuilder(check, budget)
+  const builder = new IndexBuilder(check, budget, !!options.desktopCoverage)
   const missing: string[] = []
   const figures: { number: number; webp: Uint8Array }[] = []
   let completeTail = false
@@ -232,7 +234,11 @@ export async function parseSourceProjection(
     if (images.length !== (parsed.embeddedImageCount ?? 0)) throw new Error(invalid)
     if (ext === ".pdf" && builder.passages.length) options.risk("pdf")
     if (ext === ".pptx" && images.length) options.risk("pptx")
-    if (excerpt.unavailable) missing.push(excerpt.unavailable)
+    // A long record can overflow the preview sample even though the index
+    // observed all of its slices. Other extraction gaps still block a sweep.
+    const splitOnly = builder.splitTail && excerpt.unavailable === longTailNotice
+    options.desktopCoverage?.(builder.passages.length > 0 && (!!excerpt.tail || splitOnly))
+    if (excerpt.unavailable && !(options.desktopCoverage && splitOnly)) missing.push(excerpt.unavailable)
     if (builder.splitTail) missing.push("末段跨越多个片段，请按范围读取。")
     completeTail = !!excerpt.tail && !builder.splitTail && builder.passages.length > 0
     for (const image of images) {

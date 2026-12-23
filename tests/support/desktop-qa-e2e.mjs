@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { seedLegacy, verifyLegacy, verifyPartial } from "./archive-regression.mjs"
 import { writeFile, unlink } from "node:fs/promises"
 import { join } from "node:path"
+import { verifyLongReview } from "./document-review-e2e.mjs"
 import { setupChatFiles } from "./large-attachment-e2e.mjs"
 import { dispatchFiles, waitForPreflight } from "./file-jobs-e2e.mjs"
 import { visualDocx, visualPptx } from "./document-attachment-fixtures.mjs"
@@ -161,6 +162,10 @@ export async function verifyDesktopQa(context) {
   const send = async (editor, question, expected) => {
     const n = requests.length
     await editor.fill(question)
+    // A restored thread can already show its messages while the stream is still starting.
+    await editor.locator("xpath=ancestor::form[1]").getByRole("button", {
+      name: "发送消息", exact: true
+    }).click({ trial: true, timeout: 12000 })
     await editor.press("Enter")
     try {
       await page
@@ -232,6 +237,7 @@ export async function verifyDesktopQa(context) {
   await chat.getByRole("button", { name: "添加文件", exact: true }).click()
   await chat.getByRole("button", { name: "移除附件 long.txt" }).waitFor()
   await waitForPreflight(chat)
+  assert.doesNotMatch(await chat.innerText(), /仅发送部分正文|部分正文不会随消息发送/)
   const sent = await send(editor, "D6_SEARCH", /MATCH_VERY_LATE/)
   assert.equal(sent.length, 2)
   assert.doesNotMatch(JSON.stringify(sent[0].messages), /MATCH_VERY_LATE/)
@@ -288,6 +294,20 @@ export async function verifyDesktopQa(context) {
   await page.getByText("暂无本机保存的附件").waitFor()
   await page.keyboard.press("Escape")
   await send(reopened, "D6_AFTER")
+  const beforeRemovedReview = requests.length
+  await reopened.fill("刚才文件结尾的编号是什么？")
+  await reopened.press("Enter")
+  await page.getByText(/无法继续读取原件/).first().waitFor({ timeout: 12000 })
+  assert.ok(!requests.slice(beforeRemovedReview).some(r => JSON.stringify(r.messages).includes("刚才文件结尾的编号是什么")))
+  await page.getByRole("button", { name: "Dismiss error" }).click()
+  await page.getByText(/无法继续读取原件/).first().waitFor({ state: "hidden" })
+  await reopened.fill("请核对附件 1 全文")
+  await reopened.press("Enter")
+  // Loss of access says nothing about how much text was already delivered.
+  await page.getByText("无法继续读取原件。如需核对全文，请重新添加文件或按章节发送。")
+    .first().waitFor({ timeout: 12000 })
+  assert.ok(!requests.slice(beforeRemovedReview).some(r => JSON.stringify(r.messages).includes("请核对附件 1 全文")))
+  console.log("Explicit review of removed document stopped before model delivery")
   await page.evaluate(
     async (baseUrl) =>
       window.api.models.setCustomConfig({
@@ -349,6 +369,7 @@ export async function verifyDesktopQa(context) {
   assert.ok(!savedNames.includes(names[8]))
   await page.keyboard.press("Escape")
   console.log("Nine documents: direct ninth and retained first eight verified")
+  await verifyLongReview(page, text.chat, text.editor, "ORDINARY")
   const mixed = visualDocx([png])
   const threads = await page.evaluate(async (workspacePath) => {
     const result = []
@@ -386,6 +407,7 @@ export async function verifyDesktopQa(context) {
     await editor.waitFor()
     const view = thread === threads[2] ? "feature" : "project"
     await capture(view + "-empty")
+    if (thread === threads[1]) await verifyLongReview(page, root, editor, "PROJECT")
     await add(editor, root, "mixed.docx", mixed)
     await expectQuiet(root)
     if (thread === threads[0]) {
@@ -441,6 +463,7 @@ export async function verifyDesktopQa(context) {
   await page.locator("summary:visible").filter({ hasText: "会话附件" }).click({ timeout: 5000 })
   await page.getByText("暂无本机保存的附件").waitFor({ timeout: 5000 })
   await page.locator("summary:visible").filter({ hasText: "会话附件" }).click()
+  await verifyLongReview(page, root, box, "PRIVATE")
   await add(box, root, "mixed.docx", mixed)
   await expectQuiet(root)
   await capture("private-ready")
@@ -495,6 +518,7 @@ export async function verifyDesktopQa(context) {
   await page.locator("summary:visible").filter({ hasText: "会话附件" }).click({ timeout: 5000 })
   await page.getByText("暂无本机保存的附件").waitFor({ timeout: 5000 })
   await page.locator("summary:visible").filter({ hasText: "会话附件" }).click()
+  await verifyLongReview(page, group, group.getByRole("textbox"), "GROUP")
   await add(group, group, "mixed.docx", mixed)
   await expectQuiet(group)
   const start = requests.length

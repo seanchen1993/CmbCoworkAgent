@@ -5,7 +5,8 @@ import type { BotAttachmentRecipient, BotTask, BotTaskOrigin } from "../../share
 export function displayAttachmentScope(scope: AttachmentDeliveryScope): AttachmentDeliveryScope {
   if (!scope.textPlan) return scope
   const { chars, digest, partial } = scope.textPlan
-  return { ...scope, textPlan: { chars, digest, partial } }
+  return { ...scope, textPlan: { chars, digest, partial,
+    ...(scope.textPlan.readableRemainder ? { readableRemainder: true as const } : {}) } }
 }
 
 export function displayRecipient(recipient: BotAttachmentRecipient): BotAttachmentRecipient {

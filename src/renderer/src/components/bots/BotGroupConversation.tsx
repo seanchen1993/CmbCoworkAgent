@@ -11,7 +11,7 @@ import { FileJobChip } from "@/components/chat/FileJobChip"
 import { browserFileBudgetError, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
 import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
-import { assertStableAttachmentRoute, presentDraftDelivery, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
+import { assertStableAttachmentRoute, presentDraftDelivery, confirmTextDelivery, describeDelivery, hasTextGap } from "@/lib/attachment-preflight"
 import { toast } from "sonner"
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
@@ -896,7 +896,7 @@ export function BotGroupConversation({
                                 )}
                                 {item.attachmentDeliveries?.filter(delivery =>
                                   delivery.status !== "succeeded" || delivery.scope.omittedImages ||
-                                  delivery.scope.textPlan?.partial || delivery.attempt > 1
+                                  hasTextGap(delivery.scope) || delivery.attempt > 1
                                 ).map(delivery =>
                                   <div key={delivery.botId} className="text-xs text-muted-foreground">
                                     {bots.find(bot => bot.id === delivery.botId)?.name ?? "已移除的 Bot"} · {describeDelivery(delivery.scope)} · {
