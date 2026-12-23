@@ -213,8 +213,7 @@ import {
 import { getChatScrollSessionStore, type ChatScrollSessionAnchor } from "./chat-scroll-session-store"
 import { captureReadingAnchor, trackChatWidthAnchor } from "./chat-scroll-width-anchor"
 import { WelcomeSkills } from "./WelcomeSkills"
-import { WelcomePage2 } from "./WelcomePage2"
-import { createPortal } from "react-dom"
+import { Homepage3 } from "./Homepage3"
 import { SkillCreateConfirmDialog, type SkillConfirmRequest } from "./SkillCreateConfirmDialog"
 import { UserInputRequestDialog, type UserInputRequestDialogLayout } from "./UserInputRequestDialog"
 import { AgentGitCommitDialog, type AgentCommitOutcome } from "./AgentGitCommitDialog"
@@ -1927,9 +1926,6 @@ export function ChatContainer({
   const initialPendingDurableRevealMessageId = initialChatScrollView.pendingRevealMessageId
   const readOnly = historyOnly || Boolean(resolvedReadOnlyReason)
   const composerReadOnly = historyOnly || Boolean(managedTurn?.composerReadOnlyReason)
-  const [welcomeComposerSlot, setWelcomeComposerSlot] = useState<HTMLDivElement | null>(null)
-  const placeComposer = (content: React.ReactNode) =>
-    welcomeComposerSlot ? createPortal(content, welcomeComposerSlot) : content
   const showBotTaskComposerControls =
     managedTurn?.ownerConversation === true && managedTurn.userOwnsComposer === true
   const managedTurnRef = useRef(managedTurn)
@@ -9981,17 +9977,6 @@ export function ChatContainer({
     [setShowCustomizeView]
   )
 
-  const handleViewMoreFeaturedSkills = useCallback((): void => {
-    useAppStore.setState({
-      marketInitialTab: "skill",
-      marketInitialSkillCategory: null,
-      marketInitialSkillFilters: ["featured"],
-      marketInitialSkillSearchQuery: null,
-      marketInitialSkillDetailName: null
-    })
-    setShowCustomizeView(true, "market")
-  }, [setShowCustomizeView])
-
   const handleOpenOrganizationSkillMarket = useCallback(
     (skillName?: string): void => {
       useAppStore.setState({
@@ -10676,6 +10661,14 @@ export function ChatContainer({
       setMenuTokenCaret(current => current === token ? null : current)
     })
   }
+  const showHomepage3 = surface === "default" && !sideComposer && !managedTurn &&
+    visible && !showCustomizeView && !deferWorkflowCardReads &&
+    !restoredBotDraft && !restoredBotDraftError &&
+    !currentThread?.metadata?.botId && !currentThread?.metadata?.requirementId &&
+    !currentThread?.metadata?.botWorkId && !currentThread?.metadata?.botLocalConversation &&
+    displayMessages.length === 0 && !isLoading && !historyLoading && !historyRestorationPending &&
+    !composerReadOnly && !pendingApproval && !pendingUserInput && !goalUi.goal
+
   return React.createElement(
     ChatReplyActionsContext.Provider,
     { value: botReplyActions },
@@ -10683,6 +10676,7 @@ export function ChatContainer({
       ref={chatRootRef}
       data-chat-thread-id={threadId}
       data-chat-surface={surface}
+      data-homepage3={showHomepage3 ? "true" : undefined}
       data-chat-workspace-read-preview={(surface === "default" || surface === "harness-project" ||
         surface === "harness-feature-session") && !readOnly && !managedTurn &&
         !restoredBotDraft && Boolean(currentThread) && !currentThread?.metadata?.botId &&
@@ -10974,7 +10968,7 @@ export function ChatContainer({
               ref={scrollRef}
             >
               <div data-chat-message-inset data-welcome-home={surface === "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly} className={cn("px-4 pt-4", surface === "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly && "flex flex-1 flex-col justify-center pb-4", reserveLeftSpace && !sideComposer && "md:pl-[20px]")}>
-                <div className={cn("mx-auto w-full space-y-4", surface === "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly ? "max-w-[960px] space-y-0" : "max-w-3xl")}>
+                <div className={cn("max-w-3xl mx-auto w-full space-y-4", surface === "default" && displayMessages.length === 0 && !isLoading && !historyLoading && "space-y-0")}>
                   {historyLoading && displayMessages.length === 0 && (
                     <div
                       className="flex min-h-[42vh] items-center justify-center px-4"
@@ -10996,12 +10990,7 @@ export function ChatContainer({
                       </div>
                     </div>
                   )}
-                  {surface === "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly
-                    ? <WelcomePage2 onComposerSlotChange={setWelcomeComposerSlot} skills={enabledSkillsForSlash} onViewMoreSkills={handleViewMoreFeaturedSkills} onUseSkill={(skill) => {
-                        applySkillSelection(skill)
-                        requestAnimationFrame(() => (botInputRef.current ?? inputRef.current)?.focus())
-                      }} />
-                    : welcomePane}
+                  {!showHomepage3 && welcomePane}
                   {surface !== "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly && (
                     <WelcomeSkills
                       skills={skills}
@@ -11504,13 +11493,15 @@ export function ChatContainer({
               </div>
             )}
             {/* Input */}
-            {placeComposer(<div
+            <div
               className={cn(
                 sideComposer ? "px-[22px] pb-4" : "px-4 pb-4",
                 goalUi.goal ? "pt-1" : "pt-0",
-                reserveLeftSpace && "md:pl-[20px]"
+                reserveLeftSpace && "md:pl-[20px]",
+                showHomepage3 && "my-auto w-full pt-4"
               )}
             >
+              <Homepage3 active={showHomepage3} hasMessages={threadMessages.length > 0} threadId={threadId}>
               {!historyOnly && <GitChangeNotice threadId={threadId} />}
               {composerReadOnly ? (
                 <div className="bot-task-readonly-footer max-w-3xl mx-auto relative">
@@ -11524,7 +11515,7 @@ export function ChatContainer({
                   ) : managedTurn?.composerHeader}
                 </div>
               ) : (
-              <form onSubmit={handleSubmit} className={cn("mx-auto relative", welcomeComposerSlot ? "w-full max-w-none" : "max-w-3xl")}>
+              <form onSubmit={handleSubmit} className={cn("mx-auto relative", showHomepage3 ? "max-w-4xl" : "max-w-3xl")}>
                 <SlashCommandPopover
                   mode={slash.mode}
                   selectedIdx={slash.selectedIdx}
@@ -12346,8 +12337,8 @@ export function ChatContainer({
                           hasPendingFilePayload && "pt-1.5",
                           composerRightClearanceClass
                         )}
-                        rows={managedTurn && !showBotTaskComposerControls ? 1 : welcomeComposerSlot ? 4 : 2}
-                        style={{ minHeight: welcomeComposerSlot ? "112px" : "44px", maxHeight: welcomeComposerSlot ? "280px" : "200px" }}
+                        rows={managedTurn && !showBotTaskComposerControls ? 1 : 2}
+                        style={{ minHeight: "var(--homepage3-textarea-min-height, 44px)", maxHeight: "200px" }}
                       />
                       )}
                       {/* Bottom bar: primary execution controls left, send button right */}
@@ -12525,7 +12516,8 @@ export function ChatContainer({
                 </div>
               </form>
               )}
-            </div>)}
+              </Homepage3>
+            </div>
             </div>
           </>
         )}

@@ -81,3 +81,28 @@
   background: var(--foreground);
   color: var(--background);
 }
+
+/* Homepage3 only: keep the empty transcript mounted and center the real composer. */
+[data-homepage3="true"] { --homepage3-textarea-min-height: 140px; }
+[data-homepage3="true"] > [data-chat-scroll] {
+  flex: 0 0 0;
+  min-height: 0;
+  visibility: hidden;
+}
+[data-homepage3="true"] > [data-chat-footer] {
+  position: relative;
+  inset: auto;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow-y: auto;
+  background: transparent;
+  pointer-events: auto;
+  padding-top: calc(var(--chat-header-inset, 0px) + 16px);
+  padding-bottom: clamp(16px, 9vh, 88px);
+}
+[data-homepage3="true"] > [data-chat-footer]::before { display: none; }
+
+/* An unlinked task has no Bot relationship to display on the empty homepage. */
+[data-thread-floating-chat="true"]:has([data-homepage3="true"]) > [data-thread-floating-header] > [data-bot-task-link-entry] { display: none; }

@@ -86,7 +86,7 @@ export function WelcomePage2({
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-[920px] -translate-y-6 flex-col items-center gap-5 px-3 py-4">
+    <div data-welcome-page2 className="mx-auto flex w-full max-w-[920px] -translate-y-6 flex-col items-center gap-5 px-3 py-4">
       <WelcomeFeatureJourney
         onNavigate={openFeature}
         dashboardAllowed={dashboardAllowed}

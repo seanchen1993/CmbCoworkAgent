@@ -1,11 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 import { Bot, Boxes, ClipboardList } from "lucide-react"
 import { marketApi, type MarketItem } from "../../api/market"
-import { useAppStore } from "@/lib/store"
-import {
-  initializeRequirementProductState,
-  setRequirementNavigation
-} from "@/lib/requirement-product-store"
+import { openWelcomeMode } from "./welcome-home-actions"
 import type { SkillMetadata } from "@/types"
 
 // Start downloading the scene alongside the chat UI. The module promise is reused
@@ -74,13 +70,6 @@ export function WelcomePage({ skills, onUseSkill, onViewMoreSkills }: WelcomePag
       .slice(0, 11)
   }, [marketSkills, skills])
 
-  const openMode = (mode: "harness" | "design" | "bots") => {
-    if (mode === "design") {
-      initializeRequirementProductState()
-      setRequirementNavigation(null)
-    }
-    useAppStore.getState().setMainView(mode)
-  }
 
   return (
     <div className="mx-auto w-full max-w-[720px] px-3 pb-5 pt-4">
@@ -109,7 +98,7 @@ export function WelcomePage({ skills, onUseSkill, onViewMoreSkills }: WelcomePag
           <button
             key={mode}
             type="button"
-            onClick={() => openMode(mode)}
+            onClick={() => openWelcomeMode(mode)}
             className="inline-flex h-9 items-center justify-center gap-2 rounded-md border-2 border-foreground/70 bg-card px-4 text-xs font-medium text-foreground shadow-[3px_3px_0_var(--foreground)] transition-all hover:translate-x-[3px] hover:translate-y-[3px] hover:shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Icon className="size-4 shrink-0" aria-hidden="true" />

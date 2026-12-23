@@ -1413,19 +1413,19 @@ button {
 }
 
 /* The second welcome layout uses the full conversation width. */
-body:has([data-welcome-home="true"]) [data-home-right-panel] {
+body:has([data-welcome-page2]) [data-home-right-panel] {
   display: none;
 }
-body:has([data-welcome-home="true"]) [data-thread-conversation-columns] > main {
+body:has([data-welcome-page2]) [data-thread-conversation-columns] > main {
   flex: 1 1 auto !important;
   width: 100% !important;
   max-width: none !important;
 }
-body:has([data-welcome-home="true"]) [data-thread-conversation-columns] > [role="separator"] {
+body:has([data-welcome-page2]) [data-thread-conversation-columns] > [role="separator"] {
   display: none;
 }
 
 /* The empty conversation welcome page keeps its header clear. */
-[data-thread-floating-chat]:has([data-welcome-home="true"]) [data-bot-task-link-entry] {
+[data-thread-floating-chat]:has([data-welcome-page2]) [data-bot-task-link-entry] {
   display: none;
 }
