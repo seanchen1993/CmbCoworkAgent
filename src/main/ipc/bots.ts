@@ -1,3 +1,4 @@
+import { parseCreateZhaohuGroup, parseImGroupSelection } from "./bot-group-creation"
 import { botWorkReferenceSchema } from "../../shared/bots/work-reference"
 import type { BuiltinRobotManager } from "../services/im/manager"
 import { botThreadOwners } from "../bots/work-owners"
@@ -509,6 +510,14 @@ export function registerBotHandlers(
     if (kind !== "dm" && kind !== "group") throw new BotError("INVALID_INPUT", "IM 受众无效")
     return imChannel().replacementTargets(kind)
   })
+  ipcMain.handle("bots:im:create-group", (event, hostId, raw) => {
+    const host = desktopHost(event, hostId)
+    const input = parseCreateZhaohuGroup(raw)
+    host.getBot(input.botId)
+    if (input.expectedScope !== im?.botChannelStatus().scope)
+      throw new BotError("CONFLICT", "招乎账号已变化，请重新确认建群信息。")
+    return imChannel().createGroup(input)
+  })
   ipcMain.handle("bots:im:create", (event, hostId, botId, kind, operationId, replace, selection, conversationId) => {
     const host = desktopHost(event, hostId)
     host.getBot(botIdentifier(botId))
@@ -531,39 +540,8 @@ export function registerBotHandlers(
       }
       host.getBot(target.botId)
     }
-    let choice: import("../../shared/bots/im-channel").BotGroupContextSelection | undefined
-    if (selection !== undefined) {
-      if (kind !== "group" || !selection || typeof selection !== "object" || Array.isArray(selection))
-        throw new BotError("INVALID_INPUT","群上下文选择无效")
-      if (selection.includeWorkspaceFiles !== undefined && selection.includeWorkspaceFiles !== true)
-        throw new BotError("INVALID_INPUT", "工作空间文件选项无效")
-      const workspace = selection.includeWorkspaceFiles === true ? { includeWorkspaceFiles: true as const } : {}
-      if (selection.mode === "independent" && Object.keys(selection).every(k => ["mode","includeWorkspaceFiles"].includes(k)))
-        choice = { mode: "independent", ...workspace }
-      else if ((selection.mode === "copy_private_history" || selection.mode === "copy_tasks") && Object.keys(selection).every(k => ["mode","workIds","includeTaskWorkspaces","useOriginalTaskWorkspaces","includeWorkspaceFiles"].includes(k)) && Array.isArray(selection.workIds)) {
-        const workIds: string[] = selection.workIds.map((id: unknown) => botIdentifier(id))
-        if (new Set(workIds).size !== workIds.length) throw new BotError("INVALID_INPUT", "任务选择重复")
-        if (selection.includeTaskWorkspaces !== undefined && (selection.includeTaskWorkspaces !== true || !workIds.length))
-          throw new BotError("INVALID_INPUT", "任务工作目录选项无效")
-        if (selection.useOriginalTaskWorkspaces !== undefined &&
-            (selection.useOriginalTaskWorkspaces !== true || !workIds.length || selection.includeTaskWorkspaces))
-          throw new BotError("INVALID_INPUT", "任务工作目录选项无效")
-        if (selection.mode === "copy_tasks" && !selection.includeTaskWorkspaces && !selection.useOriginalTaskWorkspaces)
-          throw new BotError("INVALID_INPUT", "请选择要带入的任务及其工作目录")
-        choice = { mode: selection.mode, workIds,
-          ...(selection.includeTaskWorkspaces ? { includeTaskWorkspaces: true as const } : {}),
-          ...(selection.useOriginalTaskWorkspaces ? { useOriginalTaskWorkspaces: true as const } : {}), ...workspace }
-      }
-      else if (selection.mode === "connect_current" && Object.keys(selection).length === 1)
-        choice = { mode: "connect_current" }
-      else if (selection.mode === "space_connect" && Object.keys(selection)
-        .every(key => ["mode", "spaceId", "projectId", "replaceBindingId"].includes(key)))
-        choice = { mode: "space_connect", spaceId: botIdentifier(selection.spaceId), projectId: botIdentifier(selection.projectId),
-          ...(selection.replaceBindingId === undefined ? {} : { replaceBindingId: botImExternalId(selection.replaceBindingId) }) }
-      else if (selection.mode === "reconnect" && Object.keys(selection).length === 2)
-        choice = {mode:selection.mode, previousBindingId:botImExternalId(selection.previousBindingId)}
-      else throw new BotError("INVALID_INPUT","群上下文选择无效")
-    }
+    if (kind !== "group" && selection !== undefined) throw new BotError("INVALID_INPUT", "群上下文选择无效")
+    const choice = parseImGroupSelection(selection)
     return imChannel().create(botId, kind, botIdentifier(operationId), target, choice,
       conversationId === undefined ? undefined : botIdentifier(conversationId))
   })

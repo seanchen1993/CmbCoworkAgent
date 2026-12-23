@@ -105,7 +105,9 @@ export function botImCardRoute(binding: Pick<BotImBinding, "id" | "kind" | "vers
 
 export type BotImCommand =
   | { action: "resume_work"; bindingId: string; expectedVersion: number; eventId: string }
-  | { action: "create"; botId: string; kind: "dm" | "group"; label: string }
+  | { action: "create"; botId: string; kind: "dm" | "group"; label: string; provision?: true }
+  | { action: "create_group"; bindingId: string; expectedVersion: number; groupName: string
+      members: import("./im-create-group").ZhaohuGroupMember[] }
   | { action: "list"; botId: string; before?: string }
   | { action: "revoke"; bindingId: string; expectedVersion: number }
 export interface BotImBindingPage {
@@ -245,6 +247,7 @@ export interface BotQuestionGroupShare {
 }
 
 export interface BotImClient {
+  createGroup?(input: import("./im-create-group").CreateZhaohuGroupInput): Promise<import("./im-create-group").CreateZhaohuGroupResult>
   searchGroupMembers?(bindingId: string, keyword: string, offset?: number): Promise<import("./im-mentions").BotImGroupMemberPage>
   questionGroupShare?(taskId: string, requestId: string, send: boolean): Promise<BotQuestionGroupShare | null>
   fileStatuses?(
@@ -284,7 +287,7 @@ export interface BotImClient {
     bindingId: string,
     before?: string
   ): Promise<{ items: import("./mock-channel").BotMockFeedEntry[]; before: string | null }>
-  status(): Promise<{ connected: boolean; available: boolean; scope?: string; simulatorUrl?: string }>
+  status(): Promise<{ connected: boolean; available: boolean; groupCreation?: boolean; scope?: string; simulatorUrl?: string }>
   /** The local conversation identifies the original group and account, including for a reconnect receipt. */
   conversationBinding(botId: string, conversationId: string, receiptId?: string): Promise<BotImBinding | null>
   list(botId: string, before?: string): Promise<BotImBindingPage>

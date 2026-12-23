@@ -112,7 +112,7 @@ function fixture(
       acquire: (_bot, task) =>
         available()
           ? {
-              release() {},
+              release: () => undefined,
               execute: async (signal, waiting) => {
                 calls.push(task)
                 if (task.mockSource) host.mockExecution(task)
@@ -134,6 +134,7 @@ function fixture(
     getStatus: () => ({ principalId: "owner" }) as ReturnType<BotImGatewayClient["getStatus"]>,
     supportsBotChannel: () => true,
     supportsMarkdownReplies: vi.fn(() => false),
+    supportsGroupCreation: vi.fn(() => false),
     botBindingCommand: vi.fn<BotImGatewayClient["botBindingCommand"]>(
       async (command, operationId) => {
         if (command.action === "list")
@@ -141,6 +142,16 @@ function fixture(
             items: [...remote.values()].filter((binding) => binding.botId === command.botId),
             before: null
           }
+        if (command.action === "create_group") {
+          const prior = remote.get(command.bindingId)!
+          if (prior.instruction || prior.state !== "pending" || prior.version !== command.expectedVersion)
+            throw new Error("Unexpected grant")
+          const group: BotImBinding = {
+            ...prior, state: "active", peerLabel: command.groupName, conversationKey: "group-" + command.bindingId
+          }
+          remote.set(group.id, group)
+          return group
+        }
         if (command.action === "resume_work") return remote.get(command.bindingId)!
         if (command.action === "revoke") {
           const result = {
@@ -164,7 +175,7 @@ function fixture(
           conversationKey: null,
           createdAt: new Date().toISOString(),
           expiresAt: new Date(Date.now() + 600000).toISOString(),
-          instruction: "/绑定Bot abcdefghijklmnopqrstuvwx"
+          ...(command.provision ? {} : { instruction: "/绑定Bot abcdefghijklmnopqrstuvwx" })
         }
         remote.set(binding.id, binding)
         if (operationId) createOperations.set(operationId, binding.id)
@@ -331,6 +342,165 @@ describe("Bot conversation foundation", () => {
       }
     }
   }
+  function newGroup(botId: string) {
+    return {
+      botId, expectedScope: "owner-scope", operationId: "create-real", groupName: "报表协作群",
+      members: [{ name: "测试成员", openId: "MEMBER_1" }],
+      selection: { mode: "independent" as const },
+      openingMessage: "大家好，我是经营助手 👋",
+      businessContext: { title: "仅作群背景的标题", description: "仅供 Bot 参考" }
+    }
+  }
+
+  it.each(["independent", "copy_private_history", "connect_current"] as const)(
+    "creates a real group and sends exactly one opening without a model call (%s)", async mode => {
+      const f = setup()
+      f.client.supportsGroupCreation.mockReturnValue(true)
+      f.client.supportsMarkdownReplies.mockReturnValue(true)
+      const input = { ...newGroup(f.bot.id), selection: mode === "copy_private_history" ? { mode, workIds: [] } : { mode } }
+      const result = await f.service.createGroup(input)
+      expect(result).toMatchObject({ status: "connected", botId: f.bot.id })
+      const binding = f.remote.get(result.bindingId!)!
+      expect(binding.state).toBe("active")
+      expect(result.conversationId).toBe(botImScopeId("realm", "owner", binding.id))
+      const channel = f.host.threadContexts.forBinding(f.bot.id, result.conversationId!)!
+      expect(channel.threadId === f.bot.threadId).toBe(mode === "connect_current")
+      expect(f.host.threadContexts.copiedHistory(f.bot.id, channel.threadId).messages.length)
+        .toBe(mode === "copy_private_history" ? 1 : 0)
+      expect(f.calls).toEqual([])
+      expect(f.client.submitReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        conversationKey: binding.conversationKey, message: { type: "markdown", content: input.openingMessage }
+      }))
+      expect(f.client.botBindingCommand.mock.calls.map(([command]) => command)).toEqual([
+        { action: "create", provision: true, kind: "group", label: f.bot.name, botId: f.bot.id },
+        { action: "create_group", bindingId: binding.id, expectedVersion: 1, groupName: input.groupName, members: input.members }
+      ])
+      expect((await f.service.createGroup(input)).status).toBe("failed")
+      await f.service.list(f.bot.id)
+      expect(f.remote.size).toBe(1)
+      expect(f.client.submitReply).toHaveBeenCalledTimes(1)
+      await f.service.receive(f.event(binding, "first-question", "请介绍需求"))
+      await eventually(() => f.calls.length > 0)
+      expect(f.host.threadContexts.groupBackground(f.calls[0])).toEqual(input.businessContext)
+      expect(f.calls[0].message).not.toContain("MEMBER_1")
+    }
+  )
+
+  it("disables creation on legacy gateways and supports a silent group without a business background", async () => {
+    const f = setup()
+    const input = { ...newGroup(f.bot.id), businessContext: undefined, openingMessage: undefined }
+    expect((await f.service.createGroup(input)).status).toBe("failed")
+    expect(f.client.botBindingCommand).not.toHaveBeenCalled()
+    f.client.supportsGroupCreation.mockReturnValue(true)
+    const [created, duplicate] = await Promise.all([f.service.createGroup(input), f.service.createGroup(input)])
+    expect(created.status).toBe("connected")
+    expect(duplicate.status).toBe("failed")
+    expect(f.client.submitReply).not.toHaveBeenCalled()
+    expect(f.calls).toHaveLength(0)
+    expect(f.host.threadContexts.intent(created.conversationId!)?.target.businessContext).toBeUndefined()
+  })
+
+  it.each([
+    ["GROUP_CREATE_TIMEOUT", "failed", "超时"],
+    ["GROUP_CREATED_NOT_BOUND", "pending", "无需重新建群"],
+    ["GROUP_CREATED_ROBOT_MISSING", "pending", "邀请"],
+    ["GROUP_CREATE_FAILED", "failed", "拒绝"]
+  ])("does not retry or send greetings after %s", async (reasonCode, status, hint) => {
+    const f = setup()
+    f.client.supportsGroupCreation.mockReturnValue(true)
+    const original = f.client.botBindingCommand.getMockImplementation()!
+    f.client.botBindingCommand.mockImplementation((request, operationId) => {
+      if (request.action === "create_group") throw new ImGatewayCommandError("failed", { reasonCode })
+      return original(request, operationId)
+    })
+    const result = await f.service.createGroup(newGroup(f.bot.id))
+    expect(result).toMatchObject({ status, message: expect.stringContaining(hint) })
+    await eventually(() => [...f.remote.values()].every(item => item.state === "revoked"))
+    expect(f.client.botBindingCommand.mock.calls.filter(([cmd]) => cmd.action === "create_group")).toHaveLength(1)
+    expect(f.client.submitReply).not.toHaveBeenCalled()
+    expect(f.calls).toHaveLength(0)
+  })
+
+  it("keeps the original DM when the shared conversation changes during group creation", async () => {
+    const f = setup()
+    const dm = await f.binding("dm")
+    f.client.supportsGroupCreation.mockReturnValue(true)
+    const original = f.client.botBindingCommand.getMockImplementation()!
+    f.client.botBindingCommand.mockImplementation((request, operationId) => {
+      if (request.action === "create_group") f.advance()
+      return original(request, operationId)
+    })
+    const result = await f.service.createGroup({ ...newGroup(f.bot.id), selection: { mode: "connect_current" } })
+    expect(result.status).toBe("pending")
+    await eventually(() => [...f.remote.values()].some(item => item.kind === "group" && item.state === "revoked"))
+    expect(f.remote.get(dm.id)?.state).toBe("active")
+    expect(f.host.getBot(f.bot.id).threadContext?.groupScopeId).toBeUndefined()
+    expect(f.client.submitReply).not.toHaveBeenCalled()
+  })
+
+  it("reports welcome delivery failure separately from binding and never redirects to DM", async () => {
+    const f = setup()
+    const dm = await f.binding("dm")
+    f.client.supportsGroupCreation.mockReturnValue(true)
+    f.client.submitReply.mockRejectedValueOnce(new Error("gateway unavailable"))
+    const result = await f.service.createGroup(newGroup(f.bot.id))
+    expect(result).toMatchObject({ status: "connected", message: expect.stringContaining("开场白") })
+    expect(f.remote.get(dm.id)?.state).toBe("active")
+    expect(f.client.submitReply.mock.calls[0][0].conversationKey).not.toBe(dm.conversationKey)
+    expect(f.client.submitReply.mock.calls[0][0].message.type).toBe("text")
+    expect(f.client.submitReply).toHaveBeenCalledTimes(1)
+  })
+
+
+  it.each(["independent", "copy_private_history", "connect_current"] as const)(
+    "keeps the business background inside the verified group, including App discussions (%s)", async mode => {
+      const f = setup(), id = f.bot.id, contexts = f.host.threadContexts
+      const background = { title: "月报优化", description: "按月汇总", links: ["https://example.test/doc"] }
+      const pending = await f.service.create(id, "group", "group-op", undefined,
+        mode === "copy_private_history" ? { mode, workIds: [] } : { mode })
+      const key = botImScopeId("realm", "owner", pending.id)
+      contexts.setGroupBackground(key, background)
+      contexts.setGroupBackground(key, background)
+      expect(() => contexts.setGroupBackground(key, { title: "另一需求" })).toThrow(/不同/)
+      const group = await f.active(pending, "目标群")
+      expect(f.calls).toHaveLength(0)
+      expect(f.host.imConversationHistory(id, key).items).toEqual([])
+      await f.service.receive(f.event(group, "inbound", "招乎提问"))
+      f.host.sendImConversation(id, key, "local", "本地讨论", "app")
+      await eventually(() => f.calls.length === 2)
+      for (const task of f.calls) {
+        expect(contexts.groupBackground(task)).toEqual(background)
+        expect(task.message).not.toContain(background.title)
+        expect(contexts.groupBackground({ ...task, botId: "other" })).toBeUndefined()
+        expect(contexts.groupBackground({ ...task, threadId: "other" })).toBeUndefined()
+      }
+      const first = f.calls[0]
+      expect(new BotStore(f.db).contexts.groupBackground(first)).toEqual(background)
+      await f.service.revoke(id, group.id, group.version)
+      expect(contexts.groupBackground(first)).toBeUndefined()
+      const next = await f.active(await f.service.create(id, "group", "next-group"), "其他群")
+      await f.service.receive(f.event(next, "next", "另一群提问"))
+      await eventually(() => f.calls.length === 3)
+      expect(contexts.groupBackground(f.calls[2])).toBeUndefined()
+      expect(contexts.groupBackground({ ...f.calls[2], threadContext: first.threadContext, threadId: first.threadId })).toBeUndefined()
+      const restored = await f.active(await f.service.create(id, "group", "restore-background", undefined,
+        { mode: "reconnect", previousBindingId: group.id }), "目标群")
+      expect(restored.localError).toBeUndefined()
+      await f.service.receive(f.event(restored, "restored", "原群恢复"))
+      await eventually(() => f.calls.length === 4)
+      expect(contexts.groupBackground(f.calls[3])).toEqual(background)
+      expect(contexts.groupBackground(first)).toBeUndefined()
+    }
+  )
+  it("discards an unused business background along with its expired group grant", async () => {
+    const f = setup()
+    const pending = await f.service.create(f.bot.id, "group", "expire-background")
+    const key = botImScopeId("realm", "owner", pending.id)
+    f.host.threadContexts.setGroupBackground(key, { title: "本群专用" })
+    f.remote.set(pending.id, { ...pending, state: "expired", instruction: undefined })
+    await f.service.list(f.bot.id)
+    expect(f.host.threadContexts.intent(key)?.target.businessContext).toBeUndefined()
+  })
   it("prepares workspace files only on opt-in, pins retries, and never publishes an expired copy", async () => {
     const files = { prepare: vi.fn(async (_bot: string, _thread: string) => ({ count: 3, works: [] })), install: vi.fn(() => "/fixture/group"), discard: vi.fn(async () => {}) }
     const f = setup(false, undefined, files), id = f.bot.id
@@ -4422,7 +4592,7 @@ describe("authenticated IM on the existing Bot host", () => {
       host = new LocalBotHost(reopened, {
         onAvailable: () => () => {},
         acquire: (_bot, task) => ({
-          release() {},
+          release: () => undefined,
           execute: async () => {
             executed.push(task.id)
             if (task.mockSource) reopened.external(task.mockSource).execution(task)

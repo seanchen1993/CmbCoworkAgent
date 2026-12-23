@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
-import { BotError, type BotDefinition } from "../../shared/bots/contracts"
+import { BotError, type BotDefinition, type BotTask } from "../../shared/bots/contracts"
 import { usesBotMainThread, type BotGroupContextSelection, type BotThreadContext } from "../../shared/bots/im-channel"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import type { BotGroupBusinessContext } from "../../shared/bots/im-create-group"
 
 /** A group owns these copies. Neither the native source thread nor its grants are used on read. */
 export interface BotGroupCopiedWork {
@@ -44,6 +45,7 @@ export interface GroupIntent {
   preparingFiles?: boolean
   expectedGroup?: string
   command?: { operationId: string; label: string }
+  businessContext?: BotGroupBusinessContext
 }
 function conflict(message: string): never {
   throw new BotError("CONFLICT", message)
@@ -411,6 +413,37 @@ export class BotThreadContexts {
       }
     )
   }
+  /** Keep the confirmed snapshot in the local intent. It never travels with the binding or Bot profile. */
+  setGroupBackground(bindingId: string, background: BotGroupBusinessContext) {
+    const intent = this.intent(bindingId)
+    if (!intent || intent.target.spaceConnect || intent.target.expectedGroup)
+      conflict("群接入已变化，请重新选择。")
+    if (intent.target.businessContext) {
+      if (JSON.stringify(intent.target.businessContext) !== JSON.stringify(background))
+        conflict("此群接入已有不同的业务背景。")
+      return
+    }
+    if (intent.ready) conflict("群聊已接入，不能更改建群时的业务背景。")
+    this.db.run("UPDATE bot_group_context_intents SET target=json_set(target,'$.businessContext',json(?)) WHERE binding_id=? AND ready=0",
+      [JSON.stringify(background), bindingId])
+  }
+  /** A restored connection has a new live grant, while the snapshot belongs to its original scope. */
+  groupBackground(task: BotTask, parentThreadId = task.threadId): BotGroupBusinessContext | undefined {
+    const scopeId = task.threadContext?.groupScopeId
+    const proof = task.mockSource ?? task.origin.groupReplySource
+    if (task.spaceId || !scopeId || (proof && (proof.transport !== "im" || proof.personal))) return
+    const bindingId = proof?.bindingId ?? task.origin.appGroupBindingId
+    const version = proof?.grantVersion ?? task.origin.appGroupGrantVersion
+    if (!bindingId || !version) return
+    const row = this.rows(`SELECT json_extract(i.target,'$.businessContext') AS background
+      FROM bot_group_context_intents i
+      JOIN bot_thread_contexts ctx ON ctx.scope_id=i.binding_id AND ctx.bot_id=i.bot_id
+      JOIN bot_im_bindings b ON b.bot_id=ctx.bot_id AND b.channel_key=ctx.group_key
+      WHERE i.binding_id=? AND i.bot_id=? AND i.ready=1 AND ctx.thread_id=?
+        AND b.id=? AND b.grant_version=? AND b.kind='group' AND b.revoked=0`,
+      [scopeId, task.botId, parentThreadId, bindingId, version])[0]
+    return row?.background ? JSON.parse(String(row.background)) : undefined
+  }
   /** Only an activated, group-owned thread can read its archive. Cursors page newest first. */
   copiedHistory(botId: string, threadId: string, after = 0, offset = 0, query = "") {
     const rows = this.rows(`SELECT h.ordinal,h.role,substr(h.body,?,8000) AS text,length(h.body) AS size
@@ -459,6 +492,8 @@ export class BotThreadContexts {
   }
   discardPending(bindingId: string) {
     const intent = this.intent(bindingId)
+    if (intent?.target.businessContext && !intent.ready)
+      this.db.run("UPDATE bot_group_context_intents SET target=json_remove(target,'$.businessContext') WHERE binding_id=? AND ready=0", [bindingId])
     if (!intent || intent.ready || (intent.target.copiedWorkCount === undefined && intent.target.copiedWorkspaceFileCount === undefined)) return
     return this.atomic(() => {
       const { threadId } = intent.target

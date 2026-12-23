@@ -1,5 +1,5 @@
 import {
-  DEFAULT_BOT_VIEW, boardWorkConversation, restoreBoardReturn, useBotViewStore, type HarnessBoardReturn
+  DEFAULT_BOT_VIEW, botMainConversationSelection, boardWorkConversation, restoreBoardReturn, useBotViewStore, type HarnessBoardReturn
 } from "@/components/bots/view-store"
 import type { OpenWorkThread } from "@/components/task-board/board-actions"
 import { BtwPane, BTW_LAUNCHER_TAB } from "./components/panels/BtwPane"
@@ -93,6 +93,7 @@ import { ElectronIPCTransport } from "@/lib/electron-transport"
 import { getThemeDefinition } from "@/lib/theme-registry"
 import { getThemePreference, subscribeThemePreference } from "@/lib/theme-preference"
 import { initMMJ, updateMMJUserInfo } from "../js/mmjUtils"
+import { useZhaohuGroupRequest } from "@/lib/create-zhaohu-group"
 import { AttachmentConfirmationDialog } from "@/components/chat/AttachmentConfirmationDialog"
 import { toast, Toaster } from "sonner"
 import { useShallow } from "zustand/react/shallow"
@@ -249,6 +250,23 @@ function AnimatedThreadSidebar({
       </div>
       <ResizeHandle onDrag={onResize} />
     </div>
+  )
+}
+
+const ZhaohuGroupDialog = lazy(() => import("@/components/bots/ZhaohuGroupDialog"))
+
+function ZhaohuGroupDialogHost() {
+  const request = useZhaohuGroupRequest(state => state.pending)
+  if (!request) return null
+  return (
+    <Suspense fallback={null}>
+      <ZhaohuGroupDialog key={request.id} client={window.api.bots} request={request} onOpen={(botId, conversationId) => {
+        const hostId = window.api.bots.hostId
+        const views = useBotViewStore.getState()
+        views.update(hostId, { ...botMainConversationSelection(views.hosts[hostId], botId, conversationId), showArchived: false })
+        useAppStore.getState().setMainView("bots")
+      }} />
+    </Suspense>
   )
 }
 
@@ -1752,6 +1770,7 @@ function App(): React.JSX.Element {
         accountRevision={accountRevision}
         enabled={dashboardAllowed === true}
       />
+      <ZhaohuGroupDialogHost />
       <AttachmentConfirmationDialog />
       <Toaster position="top-center" richColors duration={2200} theme={toastTheme} />
     </ThreadProvider>

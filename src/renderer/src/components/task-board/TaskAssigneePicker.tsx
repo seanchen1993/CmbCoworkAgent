@@ -20,7 +20,7 @@ export function TaskAssigneePicker({ bots, selected, disabled, onSelect, onCreat
   selected?: BoardBotProfile
   disabled: boolean
   onSelect(botId: string): void
-  onCreate(name: string): void
+  onCreate?(name: string): void
 }) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
@@ -36,14 +36,14 @@ export function TaskAssigneePicker({ bots, selected, disabled, onSelect, onCreat
   const pick = (bot?: BoardBotProfile) => {
     setOpen(false)
     if (bot) onSelect(bot.id)
-    else onCreate(name)
+    else onCreate?.(name)
   }
   useEffect(() => {
     if (open) list.current?.children[index]?.scrollIntoView({ block: "nearest" })
   }, [open, index, query])
 
   const trigger = "inline-flex h-9 min-w-0 max-w-[60%] items-center gap-2 rounded-full bg-[var(--bot-hover)]/70 px-3 text-[13px] font-medium transition-colors hover:bg-[var(--bot-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground/40 disabled:opacity-50"
-  if (!bots.length) return (
+  if (!bots.length && onCreate) return (
     <button type="button" className={trigger} onClick={() => onCreate("")} disabled={disabled}>
       <Plus size={16} aria-hidden="true" />新建 Bot
     </button>
@@ -72,7 +72,7 @@ export function TaskAssigneePicker({ bots, selected, disabled, onSelect, onCreat
           <input role="combobox" aria-label="搜索 Bot" aria-expanded={open} aria-controls={listId}
             aria-autocomplete="list" aria-activedescendant={index >= 0 ? listId + "-" + index : undefined}
             className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground"
-            autoComplete="off" placeholder="搜索 Bot，或输入新名字" maxLength={80} value={query}
+            autoComplete="off" placeholder={onCreate ? "搜索 Bot，或输入新名字" : "搜索 Bot"} maxLength={80} value={query}
             onChange={event => { setQuery(event.target.value); setActive(0); setLimit(PAGE_SIZE) }}
             onKeyDown={event => {
               if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -104,14 +104,14 @@ export function TaskAssigneePicker({ bots, selected, disabled, onSelect, onCreat
           ))}
           {!matches.length && <p role="status" className="py-5 text-center text-xs text-muted-foreground">没有匹配的 Bot</p>}
         </div>
-        <div className="shrink-0 border-t pt-1">
+        {onCreate && <div className="shrink-0 border-t pt-1">
           <button type="button" onClick={() => pick()} title={name ? "新建 Bot「" + name + "」" : undefined}
             className="flex h-9 w-full items-center gap-2.5 rounded-xl px-2.5 text-left font-medium hover:bg-background-interactive focus-visible:bg-background-interactive">
             <Plus size={18} className="shrink-0" aria-hidden="true" />
             <span className="shrink-0">新建 Bot</span>
             {name && <span className="truncate text-muted-foreground">「{name}」</span>}
           </button>
-        </div>
+        </div>}
       </PopoverContent>
     </Popover>
   )

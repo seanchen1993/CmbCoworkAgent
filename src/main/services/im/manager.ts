@@ -112,6 +112,7 @@ export class BuiltinRobotManager {
     return {
       connected: this.client?.isAuthenticated() ?? false,
       available: this.client?.supportsBotChannel() ?? false,
+      ...(this.client?.supportsGroupCreation?.() ? { groupCreation: true } : {}),
       scope: botImScopeId(botGatewayIdentity(), this.gatewayStatus.principalId ?? ""),
       simulatorUrl: localSimulator()?.page
     }

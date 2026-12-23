@@ -1,5 +1,6 @@
+import type { CreateZhaohuGroupInput, CreateZhaohuGroupResult } from "../../../shared/bots/im-create-group"
 import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../../shared/bots/im-mentions"
-import { BotError } from "../../../shared/bots/contracts"
+import { BotError, type BotDefinition } from "../../../shared/bots/contracts"
 import type { BotGroupContextSelection } from "../../../shared/bots/im-channel"
 import { deliverBotImFile } from "./bot-file-delivery"
 import { botImReplyText } from "./bot-reply-text"
@@ -34,6 +35,7 @@ export type BotImGatewayClient = Pick<
       | "deliveryOrder"
       | "supportsMarkdownReplies"
       | "supportsBotCards"
+      | "supportsGroupCreation"
       | "supportsGroupMentions"
       | "searchGroupMembers"
       | "supportsWorkRestart"
@@ -407,6 +409,157 @@ export class BotImChannelService {
       intent.target.expectedGroup !== botImScopeId(this.realm, principal, source.conversationKey)) return null
     return this.findRemoteBinding(botId, receiptId)
   }
+  private readonly creatingGroups = new Set<string>()
+
+  /** The reserved binding has no usable pairing code. Only create_group calls the platform. */
+  async createGroup(input: CreateZhaohuGroupInput): Promise<CreateZhaohuGroupResult> {
+    const { operationId, botId, groupName, members, selection } = input
+    const receipt = { botId, operationId }
+    if (!this.client.supportsGroupCreation?.())
+      return { ...receipt, status: "failed", message: "当前网关不支持创建招乎群，请使用绑定指令。" }
+    if (selection.mode === "space_connect" || selection.mode === "reconnect" || selection.mode === "reuse_bot_thread")
+      throw new BotError("INVALID_INPUT", "请选择新群的上下文。")
+
+    const epoch = this.epoch, principal = this.identity(), host = this.getHost()
+    const key = botImScopeId(this.realm, principal, "create-group", operationId)
+    if (this.creatingGroups.has(key) || host.threadContexts.saved(key, botId, selection))
+      return { ...receipt, status: "failed", message: "已提交过这次建群请求，请先在招乎确认。" }
+
+    this.creatingGroups.add(key)
+    let reservation: BotImBinding | undefined
+    let stage: "prepare" | "create" | "activate" = "prepare"
+    const current = () => epoch === this.epoch && !this.stopped && this.client.supportsGroupCreation?.() &&
+      this.client.getStatus().principalId === principal
+    try {
+      const bot = host.getBot(botId)
+      if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "请先恢复 Bot。")
+      const pending = await this.client.botBindingCommand({
+        action: "create", kind: "group", botId, label: bot.name.slice(0, 100), provision: true
+      }, key)
+      if (!current() || "items" in pending || pending.botId !== botId || pending.kind !== "group" ||
+          pending.state !== "pending" || pending.instruction || pending.conversationKey !== null)
+        throw new BotError("CONFLICT", "未能确认新群接入，请检查招乎账号和绑定记录。")
+      reservation = pending
+      const conversationId = botImScopeId(this.realm, principal, pending.id)
+      // Record the exact scope before any group can send an event. Do not store invitees
+      // or schedule the manual-command recovery path for non-idempotent group creation.
+      await this.reserveGroupContext(bot, selection, key, epoch, principal)
+      host.threadContexts.attach(key, conversationId)
+      if (input.businessContext) host.threadContexts.setGroupBackground(conversationId, input.businessContext)
+      await this.register(pending, principal)
+      await host.prepareGroupCopy(botId, key)
+      const latest = host.getBot(botId)
+      if (!current() || latest.deleting || latest.archived || latest.version !== bot.version ||
+          host.imGateway.binding(conversationId)?.binding.state !== "pending" || Date.parse(pending.expiresAt) <= Date.now())
+        throw new BotError("CONFLICT", "Bot 或招乎接入已变化，请重新确认。")
+
+      stage = "create"
+      const active = await this.client.botBindingCommand({
+        action: "create_group", bindingId: pending.id, expectedVersion: pending.version, groupName, members
+      })
+      stage = "activate"
+      if (!current() || "items" in active || active.id !== pending.id || active.botId !== botId ||
+          active.kind !== "group" || active.state !== "active" || !active.conversationKey ||
+          active.version !== pending.version) throw new Error("群接入回执不匹配")
+      const registered = await this.register(active, principal)
+      if (!current() || registered.state !== "active" || !host.threadContexts.intent(conversationId)?.ready)
+        throw new Error("群接入状态已变化")
+      const result = { ...receipt, status: "connected" as const, bindingId: active.id, conversationId }
+      if (input.openingMessage) {
+        const sent = await this.sendGroupOpening(conversationId, active, input.openingMessage)
+        if (!sent) return { ...result, message: "群聊已创建并接入，开场白未确认送达，请在招乎查看。" }
+      }
+      return result
+    } catch (error) {
+      if (reservation && current()) {
+        const id = botImScopeId(this.realm, principal, reservation.id)
+        if (!host.threadContexts.intent(id)?.ready)
+          void this.releaseGroupReservation(reservation, principal, epoch).catch(this.reportError)
+      }
+      const code = error instanceof ImGatewayCommandError ? error.reasonCode : undefined
+      if (stage === "activate" || code === "GROUP_CREATED_NOT_BOUND" || code === "GROUP_CREATED_ROBOT_MISSING")
+        return { ...receipt, status: "pending", message: code === "GROUP_CREATED_ROBOT_MISSING"
+          ? "群聊已创建，请在招乎邀请 @CMBDevClaw Bot 入群，再使用绑定指令接入。"
+          : "群聊已创建，Bot 接入未确认。请查看招乎接入记录，必要时使用绑定指令接入，无需重新建群。" }
+      if (stage === "prepare") throw error
+      const reasons: Record<string, string> = {
+        GROUP_CREATE_TIMEOUT: "创建请求超时，请先在招乎确认群聊是否已创建。",
+        GROUP_CREATE_FAILED: "招乎拒绝创建群聊，请检查成员和机器人建群权限。",
+        GROUP_CREATOR_UNAVAILABLE: "无法确认建群人，请重新登录招乎。",
+        BOT_GROUP_CREATE_DISABLED: "当前网关不支持建群，请使用绑定指令。",
+        INVALID_PAYLOAD: "建群信息无效，请检查群名及成员信息。"
+      }
+      return { ...receipt, status: "failed", message: reasons[code ?? ""] ??
+        "创建请求失败，请先在招乎确认群聊是否已创建，避免重复建群。" }
+    } finally {
+      this.creatingGroups.delete(key)
+    }
+  }
+
+  private async releaseGroupReservation(reservation: BotImBinding, principal: string, epoch: number) {
+    const result = await this.client.botBindingCommand({
+      action: "revoke", bindingId: reservation.id, expectedVersion: reservation.version
+    })
+    if (epoch === this.epoch && !this.stopped && this.client.getStatus().principalId === principal &&
+        !("items" in result) && result.id === reservation.id && result.botId === reservation.botId &&
+        result.kind === "group" && result.state === "revoked") await this.register(result, principal)
+  }
+
+  /** A plain proactive delivery, never an agent input. One idempotency key per binding. */
+  private async sendGroupOpening(id: string, active: BotImBinding, text: string): Promise<boolean> {
+    try {
+      const route = this.currentGroup(active.botId, id, this.identity())
+      if (!route?.conversationKey || route.state !== "active" || route.version !== active.version ||
+          route.conversationKey !== active.conversationKey) return false
+      const markdown = this.client.supportsMarkdownReplies?.() && !this.usesTextReplies(route.conversationKey)
+      const [reply] = buildImProactiveSegments("group-opening-" + active.id, route.conversationKey,
+        [text], markdown ? "markdown" : "text")
+      return (await submitFormattedImReply(this.client, reply)).state === "accepted"
+    } catch {
+      return false
+    }
+  }
+
+
+  private async reserveGroupContext(
+    bot: BotDefinition,
+    choice: Exclude<BotGroupContextSelection, { mode: "space_connect" }>,
+    key: string,
+    epoch: number,
+    principal: string,
+    command?: { operationId: string; label: string }
+  ) {
+    const host = this.getHost()
+    if (choice.mode === "connect_current") {
+      const dm = host.imGateway.personalGrant(bot.id)
+      if (dm && (dm.realm !== this.realm || dm.principal !== principal))
+        throw new BotError("CONFLICT", "请使用已接入此 Bot 的招乎账号进行切换。")
+    }
+    if ("workIds" in choice && choice.useOriginalTaskWorkspaces && choice.workIds.length) {
+      const eligible = await host.eligibleWorksForGroupImport(bot.id, choice.workIds)
+      if (eligible.length !== choice.workIds.length)
+        throw new BotError("CONFLICT", "所选任务已不可用或使用项目目录。请重新选择可带入本群的任务。")
+    }
+    if (choice.mode === "copy_private_history") await host.preparePrivateHistory(bot)
+    if (choice.mode === "reuse_bot_thread")
+      throw new BotError("INVALID_INPUT", "新版接群使用独立对话，请重新选择群聊的开始方式。")
+    const prev =
+      choice.mode === "reconnect"
+        ? botImScopeId(this.realm, principal, choice.previousBindingId)
+        : undefined
+    const threadId = prev ? host.threadContexts.prior(bot.id, prev).threadId : bot.threadId
+    const capture = (watermark?: string) => {
+      if (epoch !== this.epoch || principal !== this.identity())
+        throw new BotError("CONFLICT", "登录身份已变化，请重试。")
+      if (choice.mode === "reconnect" || choice.mode === "connect_current") host.threadContexts.assertIdle(bot.id, threadId, true)
+      const current = host.getBot(bot.id)
+      if (current.archived || current.deleting) throw new BotError("CONFLICT", "请先恢复 Bot。")
+      return host.threadContexts.reserve(key, current, choice, watermark, prev, command, "workIds" in choice ? () => host.groupChatCopy(current, choice) : undefined)
+    }
+    if (choice.mode !== "reconnect" && choice.mode !== "connect_current") capture()
+    else await host.withContextTransition(bot, threadId, capture, true)
+  }
+
   async create(
     botId: string,
     kind: "dm" | "group",
@@ -451,38 +604,8 @@ export class BotImChannelService {
         commandLabel = `${host.projectName(choice.projectId)} · ${bot.name}`.slice(0, 100)
         host.threadContexts.reserve(key, bot, choice, undefined, undefined, { operationId, label: commandLabel },
           undefined, { threadId: config.mainThreadId, replaceBindingId: old?.id })
-      } else if (!saved) {
-        if (choice.mode === "connect_current") {
-          const dm = host.imGateway.personalGrant(bot.id)
-          if (dm && (dm.realm !== this.realm || dm.principal !== principal))
-            throw new BotError("CONFLICT", "请使用已接入此 Bot 的招乎账号进行切换。")
-        }
-        if ("workIds" in choice && choice.useOriginalTaskWorkspaces && choice.workIds.length) {
-          const eligible = await host.eligibleWorksForGroupImport(bot.id, choice.workIds)
-          if (eligible.length !== choice.workIds.length)
-            throw new BotError("CONFLICT", "所选任务已不可用或使用项目目录。请重新选择可带入本群的任务。")
-        }
-        if (choice.mode === "copy_private_history") await host.preparePrivateHistory(bot)
-        if (choice.mode === "reuse_bot_thread")
-          throw new BotError("INVALID_INPUT", "新版接群使用独立对话，请重新选择群聊的开始方式。")
-        const prev =
-          choice.mode === "reconnect"
-            ? botImScopeId(this.realm, principal, choice.previousBindingId)
-            : undefined
-        const threadId = prev ? host.threadContexts.prior(bot.id, prev).threadId : bot.threadId
-        const capture = (watermark?: string) => {
-          if (epoch !== this.epoch || principal !== this.identity())
-            throw new BotError("CONFLICT", "登录身份已变化，请重试。")
-          if (choice.mode === "reconnect" || choice.mode === "connect_current") host.threadContexts.assertIdle(bot.id, threadId, true)
-          const current = host.getBot(bot.id)
-          if (current.archived || current.deleting) throw new BotError("CONFLICT", "请先恢复 Bot。")
-          return host.threadContexts.reserve(key, current, choice, watermark, prev, {
-            operationId,
-            label: bot.name.slice(0, 100)
-          }, "workIds" in choice ? () => host.groupChatCopy(current, choice) : undefined)
-        }
-        if (choice.mode !== "reconnect" && choice.mode !== "connect_current") capture()
-        else await host.withContextTransition(bot, threadId, capture, true)
+      } else if (!saved && choice.mode !== "space_connect") {
+        await this.reserveGroupContext(bot, choice, key, epoch, principal, { operationId, label: commandLabel })
       }
       if ("workIds" in choice || (choice.mode === "independent" && choice.includeWorkspaceFiles)) {
         await host.prepareGroupCopy(bot.id, key)
@@ -545,7 +668,8 @@ export class BotImChannelService {
         throw new Error("连接已变化，请刷新绑定")
     }
     const registered = await this.register(value, principal)
-    const { contextMode: _mode, ...wireBinding } = registered
+    const wireBinding = { ...registered }
+    delete wireBinding.contextMode
     return {
       ...wireBinding,
       ...(replace && value.state === "pending" ? { replacedBindingId: replace.bindingId } : {})

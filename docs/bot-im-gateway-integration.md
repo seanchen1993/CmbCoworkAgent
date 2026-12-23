@@ -128,3 +128,38 @@ flowchart LR
 回复按绑定/会话持久化的机器人指纹选择身份；未绑定提示也持久化身份与个人/群目标。关闭、撤销、配置变化和失败重试不能转用旧机器人。之前同机器人试验的绑定不自动迁移，使用新身份重新绑定。
 
 部署前须执行 V4，即使 Bot 开关关闭。具体环境变量、SecretPort 注入和回滚要求见网关仓库 `BOT_IM_INTEGRATION.md`。本次不更改用户现有配置，真实凭据和平台注册留待申请后完成。
+
+## 从业务页面创建招乎协作群
+
+Bot 详情的「招乎接入」窗口提供「创建招乎群」。项目页和产品页可在用户点击建群按钮时调用同一个弹窗。调用方负责提供候选人及其真实招乎 OpenID。一次选择一个服务 Bot，群主和平台机器人由网关补入。调用方不需要生成或发送绑定码。
+
+```ts
+import { openCreateZhaohuGroup } from "@/lib/create-zhaohu-group"
+
+const result = await openCreateZhaohuGroup({
+  source: { type: "product_mode", id: requirement.id },
+  groupName: "【需求】" + requirement.title,
+  suggestedBotId: currentBot.id,
+  candidates: participants.map(person => ({
+    openId: person.openId,
+    name: person.userName,
+    employeeId: person.employeeId,
+    role: person.role,
+    selected: person.isOwner
+  })),
+  defaultContextMode: "blank",
+  businessContext: {
+    title: requirement.title,
+    description: requirement.description,
+    links: [requirement.url]
+  }
+})
+```
+
+- 项目入口可传入 `source: { type: "harness_project", id: project.id }`。来源只用于界面提示，不授予项目访问权限，不改变负责 Bot 或项目主对话的群连接。
+- 默认从空白开始。可选 `import` 或 `current`，用户确认后才生效。接入当前对话可能解除原招乎私聊连接。切换 Bot 后需重新选择带入的内容。
+- 候选人通过 OpenID 去重，姓名、工号、角色用于展示及搜索。每次最多选 100 人。工号不能代替 OpenID。未提供候选人时，默认邀请本人和平台机器人。
+- `businessContext` 可省略。用户勾选后，背景留在本地，作为群内提问的参考。链接仅支持 HTTP 或 HTTPS。材料不会自动发到群里，但 Bot 回答时可能引用。
+- `openingMessage` 可传入自定义文本或 Markdown，最多 2800 个 UTF-16 码元。省略时预填默认开场白，传 `false` 默认不发。用户可更改预览内容或取消发送。默认文案使用 Bot 名和已确认的主题，不带入背景正文、链接或文件。群接入成功后通过消息接口发送，不调用模型。
+- `result.status` 为 `connected` 时，`bindingId` 是网关绑定标识，`conversationId` 是本地会话标识。开场白投递未确认时仍返回已接入并附带提示。`pending` 表示群已创建但接入未确认，请使用已有群的接入流程。`failed` 和 `cancelled` 分别表示操作失败和用户取消。超时不重试，请先在招乎确认是否已建群。
+- 需要网关协商 `bot-group-create-v1`。旧版仍可通过指令绑定已有招乎群。隔离联调请参阅网关仓库的 `BOT_IM_INTEGRATION.md`。

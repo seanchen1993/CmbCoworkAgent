@@ -102,6 +102,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
       if (frame.type === "HELLO") {
         expect(body.protocolExtensions).toContain("bot-channel-v1")
         expect(body.protocolExtensions).toContain("bot-group-mentions-v1")
+        expect(body.protocolExtensions).toContain("bot-group-create-v1")
         send(
           peer,
           "WELCOME",
@@ -110,7 +111,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
             principalId: "owner",
             serverTime: new Date().toISOString(),
             heartbeatIntervalSeconds: 60,
-            ...(offerBot ? { protocolExtensions: ["bot-channel-v1", "bot-cards-v1", "bot-files-v1", ...(kind === "dm" ? ["bot-quit-v1"] : ["bot-group-mentions-v1"])] } : {})
+            ...(offerBot ? { protocolExtensions: ["bot-channel-v1", "bot-cards-v1", "bot-files-v1", ...(kind === "dm" ? ["bot-quit-v1"] : ["bot-group-mentions-v1", "bot-group-create-v1"])] } : {})
           },
           frame.commandId
         )
@@ -212,6 +213,13 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
   client.start()
   await wait(() => client.supportsBotChannel())
   expect(client.supportsBotCards()).toBe(true)
+  expect(client.supportsGroupCreation()).toBe(kind === "group")
+  if (kind === "dm") {
+    await expect(client.botBindingCommand({action: "create", kind: "group", botId: bot.id,
+      label: bot.name, provision: true})).rejects.toMatchObject({reasonCode: "BOT_GROUP_CREATE_DISABLED"})
+    await expect(client.botBindingCommand({action: "create_group", bindingId: binding.id,
+      groupName: "群聊", expectedVersion: 1, members: []})).rejects.toMatchObject({reasonCode: "BOT_GROUP_CREATE_DISABLED"})
+  }
   await service.create(bot.id, kind, "create")
   const event = {
     schemaVersion: 1,
@@ -306,6 +314,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
   await wait(() => client.isAuthenticated() && !client.supportsBotChannel())
   expect(client.supportsBotCards()).toBe(false)
   expect(client.supportsGroupMentions()).toBe(false)
+  expect(client.supportsGroupCreation()).toBe(false)
   await expect(client.searchGroupMembers(binding.id, 1, "", 0)).rejects.toThrow("未启用")
   expect(client.supportsBotFiles()).toBe(false)
   await expect(client.botFileCommand({ action: "abort", uploadId: "old" })).rejects.toThrow("升级网关")

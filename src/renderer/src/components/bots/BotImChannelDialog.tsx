@@ -15,7 +15,9 @@ import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts
 import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding, type BotImConversation, type BotImReplacement } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
-import { BotGroupChatStart, groupStartDraft } from "./BotGroupChatStart"
+import { openCreateZhaohuGroup } from "@/lib/create-zhaohu-group"
+import { BotGroupChatStart } from "./BotGroupChatStart"
+import { groupStartDraft, useGroupStartSelection } from "./use-group-start-selection"
 import { BotImGroupConnection } from "./BotImGroupConnection"
 import { BotImGroupReceipt } from "./BotImGroupReceipt"
 import { botErrorMessage } from "@/lib/bot-error-message"
@@ -45,7 +47,6 @@ const states: Record<string, string> = {
 }
 const button = "bot-im-connect-button"
 const zhaohuBotMention = "@CMBDevClaw Bot"
-const importListFormat = new Intl.ListFormat("zh-CN")
 function importSummary(history: boolean, workCount: number, workspace: boolean) {
   return [workCount ? `${workCount} 项任务` : "", history ? "私聊记录" : "", workspace ? "私聊工作空间" : ""]
     .filter(Boolean).join("、")
@@ -94,6 +95,7 @@ export function BotImChannelDialog({
   const [status, setStatus] = useState<{
     connected: boolean
     available: boolean
+    groupCreation?: boolean
     scope?: string
     simulatorUrl?: string
   } | null>(null)
@@ -115,7 +117,6 @@ export function BotImChannelDialog({
     spaceProject ? spaceProject.initialKind ?? "group" : group || bot.threadContext?.mode === "connect_current" ? "group" : "dm"
   )
   const [groupStart, setGroupStart] = useState(() => groupStartDraft())
-  const [recentWorks, setRecentWorks] = useState<{ key: string; ids: string[] | null }>()
   const [followingGroupId, setFollowingGroupId] = useState<string | null>(savedReceipt)
   const [clipboardError, setClipboardError] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(savedReceipt)
@@ -289,37 +290,13 @@ export function BotImChannelDialog({
   }
   const createKey = groupKey ?? `bot-im-create:${client.hostId}:${status?.scope ?? "default"}:${bot.id}:${kind}` +
     (spaceProject ? `:${spaceProject.projectId}:${spaceProject.replaceBindingId ?? ""}` : "")
-  const importing = !spaceGroup && kind === "group" && groupStart.start === "import"
-  const shared = usesBotMainThread(bot.threadContext?.mode)
-  const privateHistoryAfter = bot.threadContext?.privateHistoryAfter
-  const includeHistory = importing && groupStart.includeHistory && !shared
-  const includeWorkspaceFiles = importing && groupStart.includeWorkspaceFiles && !shared && privateHistoryAfter === undefined
-  const recentKey = JSON.stringify([createKey, bot.threadId, privateHistoryAfter])
-  const useRecent = importing && groupStart.workIds === undefined && !!client.works?.recentForGroupImport && !shared && !retryOperation && !groupId
-  const recent = useRecent && recentWorks?.key === recentKey ? recentWorks : undefined
-  const awaitingRecent = useRecent && !recent?.ids
-  const workIds = importing ? groupStart.workIds ?? recent?.ids ?? [] : []
-  const needsImport = importing && !awaitingRecent && !includeHistory && !includeWorkspaceFiles && !workIds.length && !retryOperation
-  const importItems = [
-    includeHistory && (privateHistoryAfter === undefined ? "私聊记录" : "恢复私聊后的聊天记录"),
-    includeWorkspaceFiles && "工作区文件",
-    workIds.length > 0 && `${useRecent ? "最近运行的 " : ""}${workIds.length} 项任务`
-  ].filter((item): item is string => typeof item === "string")
-  const recentFailed = recent?.ids === null
-  const retrySelection = retryOperation?.selection
-  const legacyTaskRetry = !!(retrySelection && "workIds" in retrySelection && retrySelection.workIds.length &&
-    !retrySelection.useOriginalTaskWorkspaces)
-  const summary = awaitingRecent ? (recentFailed ? "" : "正在读取最近运行的任务…")
-    : importItems.length ? `${importListFormat.format(importItems)}会带入群聊。${workIds.length && !legacyTaskRetry ? "有专用目录的任务沿用原目录，修改会影响原文件。" : "之后两边各自聊天。"}` : ""
-  useEffect(() => {
-    if (!useRecent || recent || !client.works?.recentForGroupImport) return
-    let active = true
-    client.works.recentForGroupImport(bot.id).then(
-      ids => { if (active) setRecentWorks({ key: recentKey, ids }) },
-      () => { if (active) setRecentWorks({ key: recentKey, ids: null }) }
-    )
-    return () => { active = false }
-  }, [useRecent, recent, recentKey, client.works, bot.id])
+  const {
+    selection: startSelection, shared, needsImport, awaitingRecent, includeWorkspaceFiles,
+    legacyTaskRetry, setRecentWorks, picker
+  } = useGroupStartSelection({
+    bot, works: client.works, groupStart, createKey, enabled: !spaceGroup && kind === "group",
+    reconnecting: !!groupId, retrying: !!retryOperation, retrySelection: retryOperation?.selection
+  })
   const target = targets.find((binding) => binding.id === targetId)
   const loadTargets = useCallback(async () => {
     const generation = ++targetGeneration.current
@@ -394,16 +371,12 @@ export function BotImChannelDialog({
       const operationKey = restore && !groupKey ? `bot-im-create:${client.hostId}:${status?.scope ?? "default"}:${bot.id}:group` : createKey
       const replacement = operationKind === "group" && !restore ? target : undefined
       if (restore) setKind("group")
-      const workspace = includeWorkspaceFiles ? { includeWorkspaceFiles: true as const } : {}
       const groupSelection: BotGroupContextSelection | undefined = restore
         ? { mode: "reconnect", previousBindingId: restore }
         : operationKind !== "group" ? undefined
         : spaceProject ? { mode: "space_connect", spaceId: spaceProject.spaceId, projectId: spaceProject.projectId,
             ...(spaceProject.replaceBindingId ? { replaceBindingId: spaceProject.replaceBindingId } : {}) }
-        : groupStart.start === "current" ? { mode: "connect_current" } : includeHistory || workIds.length
-          ? { mode: includeHistory ? "copy_private_history" : "copy_tasks", workIds,
-              ...(workIds.length ? { useOriginalTaskWorkspaces: true as const } : {}), ...workspace }
-          : { mode: "independent", ...workspace }
+        : startSelection
       const operation = retryOperation ?? {
         operationId: crypto.randomUUID(),
         selection: groupSelection,
@@ -772,7 +745,20 @@ export function BotImChannelDialog({
               </p>
             ) : (
               <fieldset className="bot-im-connect-field">
-                <legend>接入位置</legend>
+                <legend className="w-full">
+                  <span className="flex items-center justify-between gap-2">
+                    接入位置
+                    {status?.available && status.groupCreation && api.createGroup && !bot.archived && (
+                      <button type="button" className="bot-im-connect-link font-normal" disabled={busy}
+                        onClick={() => {
+                          onClose()
+                          void openCreateZhaohuGroup({ suggestedBotId: bot.id, groupName: bot.name + "协作群" })
+                        }}>
+                        创建招乎群 <ArrowRight size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                  </span>
+                </legend>
                 <div className="bot-im-connect-choices">
                   {(["dm", "group"] as const).map((value) => (
                     <label key={value} className="bot-im-connect-choice">
@@ -809,10 +795,7 @@ export function BotImChannelDialog({
               retryOperation?.selection?.mode === "reconnect" ? (
                 <p className="bot-im-connect-hint">重新接入原群后，可以接着上次的群对话聊。</p>
               ) : (
-                <BotGroupChatStart key={createKey + bot.threadId} bot={bot} works={client.works}
-                  draft={groupStart} workIds={workIds} summary={summary} noRecentRuns={recent?.ids?.length === 0}
-                  recentFailed={recentFailed} onRetry={() => setRecentWorks(undefined)}
-                  disabled={busy || !!retryOperation} legacyTaskRetry={legacyTaskRetry}
+                <BotGroupChatStart key={createKey + bot.threadId} {...picker} disabled={busy || !!retryOperation}
                   onChange={next => { closePreviousInstruction(); setGroupStart(next) }} />
               )
             )}

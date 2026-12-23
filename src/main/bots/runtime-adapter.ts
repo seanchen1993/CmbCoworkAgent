@@ -14,7 +14,7 @@ import { createLocalBotWorkHistory } from "./work-history"
 import { readBotWorkRuntimeStatus } from "./work-runtime-status"
 import { createBotOrdinaryThreads } from "./ordinary-threads"
 import { createBotConversationTools } from "./conversation-tool-management"
-import { selectSpaceGroupHistory } from "./work-im-history"
+import { groupBackgroundProjection, selectSpaceGroupHistory } from "./work-im-history"
 import { botProjectBrowserScope, botWorkBrowserScope, isDesktopOrSpaceWork, type BotWorkItem } from "../../shared/bots/work"
 import { notifyIfBackground } from "../services/notify"
 import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
@@ -2144,6 +2144,12 @@ export function createLocalBotRunPort(
           } : undefined
           // Input preparation may yield while a project gets reassigned.
           for (const projectId of projectIds) checkKnowledgeGrant(projectId)
+          const userMessageId = continueBotTaskCheckpointId
+            ? botContinuationMessageId(task.id, continueBotTaskCheckpointId)
+            : task.requestId
+          const groupBackground = scope?.groupScopeId && !task.spaceId && !scopedPeerThread &&
+            (isBotMainUserTurn(task) || (work && (task.origin.kind === "user" || task.origin.kind === "work")))
+            ? host.threadContexts.groupBackground(task, work?.parentThreadId) : undefined
           const { withBotTemplate } = await import("./template-scope")
           const handle = await withBotTemplate(bot, () => AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
             foregroundCommandEvidence.run(capture, () =>
@@ -2151,9 +2157,7 @@ export function createLocalBotRunPort(
               {
                 threadId: previewThreadId ?? task.threadId,
                 message,
-                userMessageId: continueBotTaskCheckpointId
-                  ? botContinuationMessageId(task.id, continueBotTaskCheckpointId)
-                  : task.requestId,
+                userMessageId,
                 modelId: frozenScope ? frozenScope.modelId : work?.conversation
                   ? botWorkFollowsGlobalModel(workMetadata)
                     ? defaultBotModelId()
@@ -2289,6 +2293,7 @@ export function createLocalBotRunPort(
                   }
                 } : {}),
                 persistedUserInputProjections: inputProjection,
+                ...(groupBackground ? { projectGroupHistory: groupBackgroundProjection(userMessageId, groupBackground) } : {}),
                 ...(!work && task.spaceId && task.threadId.startsWith("bot-space-") ? {
                   projectHistoryOwner: task.mockSource?.bindingId ?? `desktop:${task.spaceId}`,
                   ...(task.mockSource?.transport === "im" && !task.mockSource.personal ? {

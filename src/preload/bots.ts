@@ -143,6 +143,7 @@ export const localBotsApi: BotClient = {
     history: (botId, id, before) =>
       ipcRenderer.invoke("bots:im:history", LOCAL_BOT_HOST_ID, botId, id, before),
     status: () => ipcRenderer.invoke("bots:im:status", LOCAL_BOT_HOST_ID),
+    createGroup: input => ipcRenderer.invoke("bots:im:create-group", LOCAL_BOT_HOST_ID, input),
     conversationBinding: (botId, id, receiptId) =>
       ipcRenderer.invoke("bots:im:conversation-binding", LOCAL_BOT_HOST_ID, botId, id, receiptId),
     list: (botId, before) => ipcRenderer.invoke("bots:im:list", LOCAL_BOT_HOST_ID, botId, before),

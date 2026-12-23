@@ -1,3 +1,4 @@
+import { BOT_GROUP_CREATE_EXTENSION } from "../../../shared/bots/im-create-group"
 import { BOT_GROUP_MENTIONS_EXTENSION, IM_GROUP_MENTIONS_UNAVAILABLE, readGroupMemberPage, type BotImGroupMemberPage } from "../../../shared/bots/im-mentions"
 import { ImDeliveryOrder, nextImDeliveryOrder } from "./delivery-order"
 import { BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION, type BotImFileCommand, type BotImFileResult } from "../../../shared/bots/im-file"
@@ -202,6 +203,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
   private parallelBotFiles = false
   private botFileReceipts = false
   private groupMentions = false
+  private groupCreation = false
   private readonly memberCommands = new Map<string, PendingCommand<BotImGroupMemberPage>>()
   private botFiles = false
   private readonly fileCommands = new Map<string, PendingCommand<BotImFileResult>>()
@@ -262,6 +264,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
 
   supportsBotFiles(): boolean { return this.supportsBotChannel() && this.botFiles }
 
+  supportsGroupCreation(): boolean { return this.supportsBotChannel() && this.groupCreation }
   supportsGroupMentions(): boolean { return this.supportsBotChannel() && this.groupMentions }
 
   async searchGroupMembers(bindingId: string, expectedVersion: number, keyword: string, offset: number): Promise<BotImGroupMemberPage> {
@@ -326,14 +329,22 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
           reasonCode: "BOT_CHANNEL_UNAVAILABLE"
         })
       )
+    if ((request.action === "create_group" || (request.action === "create" && request.provision)) &&
+        !this.supportsGroupCreation()) {
+      return Promise.reject(new ImGatewayCommandError("当前网关不支持创建招乎群，请使用绑定指令。", {
+        reasonCode: "BOT_GROUP_CREATE_DISABLED"
+      }))
+    }
     if (this.botCommands.has(commandId)) return Promise.reject(new Error("该绑定操作正在处理中"))
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.botCommands.delete(commandId)
         reject(
-          new ImGatewayCommandError("绑定操作结果尚未确认，请刷新后重试", { resultUnknown: true })
+          request.action === "create_group"
+            ? new ImGatewayCommandError("创建招乎群超时", { reasonCode: "GROUP_CREATE_TIMEOUT", resultUnknown: true })
+            : new ImGatewayCommandError("绑定操作结果尚未确认，请刷新后重试", { resultUnknown: true })
         )
-      }, COMMAND_TIMEOUT_MS)
+      }, request.action === "create_group" ? 30_000 : COMMAND_TIMEOUT_MS)
       this.botCommands.set(commandId, { resolve, reject, timer, request })
       try {
         this.sendCommand(
@@ -378,6 +389,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     this.botChannel = false
     this.botCards = false
     this.groupMentions = false
+    this.groupCreation = false
     this.botFiles = false
     this.parallelBotFiles = false
     this.botFileReceipts = false
@@ -740,6 +752,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     this.botChannel = false
     this.botCards = false
     this.groupMentions = false
+    this.groupCreation = false
     this.botFiles = false
     this.parallelBotFiles = false
     this.botFileReceipts = false
@@ -820,7 +833,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
         protocolExtensions: [
           DEFAULT_ROUTE_SYNC_EXTENSION,
           IM_MARKDOWN_REPLY_EXTENSION,
-          ...(this.options.onBotEvent ? [BOT_IM_EXTENSION, BOT_GROUP_MENTIONS_EXTENSION, "bot-quit-v1", "bot-cards-v1", BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION] : [])
+          ...(this.options.onBotEvent ? [BOT_IM_EXTENSION, BOT_GROUP_MENTIONS_EXTENSION, BOT_GROUP_CREATE_EXTENSION, "bot-quit-v1", "bot-cards-v1", BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION] : [])
         ]
       })
     })
@@ -979,6 +992,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
           Array.isArray(extensions) &&
           extensions.includes(BOT_IM_EXTENSION)
         )
+        this.groupCreation = this.botChannel && Array.isArray(extensions) && extensions.includes(BOT_GROUP_CREATE_EXTENSION)
         this.groupMentions = this.botChannel && Array.isArray(extensions) && extensions.includes(BOT_GROUP_MENTIONS_EXTENSION)
         this.quitNotice = this.botChannel && Array.isArray(extensions) && extensions.includes("bot-quit-v1")
         this.parallelBotFiles = Array.isArray(extensions) && extensions.includes(BOT_IM_FILE_PARALLEL_EXTENSION)
