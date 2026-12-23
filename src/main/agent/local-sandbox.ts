@@ -1,6 +1,7 @@
 import {
   decodeMarketContent,
   findProtectedMarketRoot,
+  findProtectedMarketRootAsync,
   prepareMarketCommand,
   resolveMarketRuntimePath,
   MARKET_CONTENT_DENIED
@@ -143,7 +144,7 @@ import {
   type TurnFileWrite
 } from "../services/turn-file-schema"
 import { TurnFileVerificationTimeoutError, verifyTurnFileCapture, withHistoryDeadline } from "../services/turn-file-store"
-import { isMemoryStoragePath } from "../memory/paths"
+import { includesMemoryStoragePath, isMemoryStoragePath } from "../memory/paths"
 import {
   isCodeFile,
   recordGen as recordAdoptionGen,
@@ -2996,6 +2997,10 @@ export class LocalSandbox
     filePath: string,
     realpathCache: Map<string, string | null> = new Map()
   ): boolean {
+    return Array.from(this.memoryWriteCandidates(filePath, realpathCache)).some(isMemoryStoragePath)
+  }
+
+  private memoryWriteCandidates(filePath: string, realpathCache: Map<string, string | null>) {
     const candidates = new Set<string>([filePath])
     try {
       const resolved = this._resolvePath(filePath)
@@ -3008,7 +3013,7 @@ export class LocalSandbox
       const realFallback = this.realpathDeepestExistingCached(fallback, realpathCache)
       if (realFallback) candidates.add(realFallback)
     }
-    return Array.from(candidates).some((candidate) => isMemoryStoragePath(candidate))
+    return candidates
   }
 
   private memoryStorageWriteError(filePath: string, action: string): string {
@@ -4680,18 +4685,25 @@ export class LocalSandbox
     resolvedPath: string,
     displayPath: string,
     maxBytes?: number,
-    capture = false
+    capture = false,
+    signal?: AbortSignal
   ): Promise<{ buffer: Buffer; resolvedPath: string; identity?: FileIdentity }> {
     if (this._validateFileRead) {
       const canonical = await fs.realpath(resolvedPath)
+      signal?.throwIfAborted()
       const denial = this._validateFileRead(canonical)
       if (denial) throw new Error(`Access denied — ${denial}`)
       const opened = await openStableFileHandle(path.dirname(canonical), canonical, { rejectLeafSymlink: true })
       try {
+        signal?.throwIfAborted()
         const openedDenial = this._validateFileRead(opened.filePath)
         if (openedDenial) throw new Error(`Access denied — ${openedDenial}`)
         if ((await opened.handle.stat()).nlink !== 1) throw new Error("Access denied — linked file")
-        const buffer = await readStableFileHandleBounded(opened, maxBytes ?? this._maxFileSizeBytes)
+        const buffer = await readStableFileHandleBounded(
+          opened,
+          maxBytes ?? this._maxFileSizeBytes,
+          signal
+        )
         return { buffer, resolvedPath: opened.filePath }
       } finally {
         await opened.close()
@@ -4707,6 +4719,7 @@ export class LocalSandbox
     }
 
     const entry = await fs.lstat(resolvedPath)
+    signal?.throwIfAborted()
     if (!LocalSandbox.SUPPORTS_NOFOLLOW && entry.isSymbolicLink()) {
       throw new Error(`Symlinks are not allowed: ${displayPath}`)
     }
@@ -4717,9 +4730,11 @@ export class LocalSandbox
     )
     let closeAfterEvidence = false
     try {
+      signal?.throwIfAborted()
       const initial = capture ? await fd.stat({ bigint: true }) : undefined
       assertReadableRegularFile(initial ?? await fd.stat())
-      const raw = await LocalSandbox.readFileHandleBuffer(fd, displayPath, maxBytes)
+      signal?.throwIfAborted()
+      const raw = await LocalSandbox.readFileHandleBuffer(fd, displayPath, maxBytes, signal)
       const buffer = decodeMarketContent(raw)
       let identity: FileIdentity | undefined
       if (initial && buffer === raw && buffer.length <= MAX_IMAGE_BYTES) {
@@ -4767,7 +4782,8 @@ export class LocalSandbox
   private static async readFileHandleBuffer(
     fd: Awaited<ReturnType<typeof fs.open>>,
     filePath: string,
-    maxBytes?: number
+    maxBytes?: number,
+    signal?: AbortSignal
   ): Promise<Buffer> {
     if (maxBytes === undefined) {
       return await fd.readFile()
@@ -4775,7 +4791,7 @@ export class LocalSandbox
 
     const chunks: Buffer[] = []
     let total = 0
-    const stream = fd.createReadStream({ start: 0, end: maxBytes, autoClose: false })
+    const stream = fd.createReadStream({ start: 0, end: maxBytes, autoClose: false, signal })
     try {
       for await (const chunk of stream) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
@@ -5063,15 +5079,22 @@ export class LocalSandbox
   private async writeTargetBlocked(
     filePath: string,
     canonicalPath: string,
+    physicalPath: string,
     approvedTarget: string | undefined
   ): Promise<boolean> {
-    return (
-      (approvedTarget !== undefined && approvedTarget !== canonicalPath) ||
-      this.isBlockedBySandbox(filePath) ||
-      this.isMemoryStorageWritePath(filePath) ||
-      (await this.isWorktreeFileWriteBlocked(filePath)) ||
-      (await this.isWriteBlocked(filePath))
-    )
+    if (approvedTarget !== undefined && approvedTarget !== canonicalPath) return true
+    return boundedInspection(this.abortSignal, async (signal) => {
+      const resolved = path.resolve(this._resolvePath(filePath))
+      // Check the locked destination, then re-resolve the caller's path after the async checks.
+      const cache = new Map([[resolved, physicalPath]])
+      if (this.isBlockedBySandbox(filePath, cache)) return true
+      if (await includesMemoryStoragePath(this.memoryWriteCandidates(filePath, cache))) return true
+      signal.throwIfAborted()
+      if (await this.isWorktreeFileWriteBlocked(filePath, physicalPath)) return true
+      if (await this.isWriteBlocked(filePath, { physicalPath, signal })) return true
+      signal.throwIfAborted()
+      return (await getWorkspaceExecutionKey(resolved)) !== canonicalPath
+    })
   }
 
   /**
@@ -5083,8 +5106,15 @@ export class LocalSandbox
    * Uses realpath to resolve symlinks and toLowerCase for Windows
    * case-insensitive path comparison.
    */
-  private async isWriteBlocked(filePath: string): Promise<boolean> {
-    if (findProtectedMarketRoot(this._resolvePath(filePath))) return true
+  private async isWriteBlocked(
+    filePath: string,
+    locked?: { physicalPath: string; signal: AbortSignal }
+  ): Promise<boolean> {
+    const resolvedPath = this._resolvePath(filePath)
+    const protectedRoot = locked
+      ? await findProtectedMarketRootAsync(resolvedPath, locked.physicalPath, locked.signal)
+      : findProtectedMarketRoot(resolvedPath)
+    if (protectedRoot) return true
     if (this.windowsSandbox !== "readonly") return false
     if (!(await LocalSandbox.getElevationState())) return true
     if (await this.resolveEditableWorkflowScriptPath(filePath)) return false
@@ -5116,7 +5146,7 @@ export class LocalSandbox
    * sandbox. Resolve the existing target (or its parent for a create) so a
    * symlinked directory cannot turn a workspace-relative write into a write to
    * the source checkout or another worktree. Uncertainty fails closed. */
-  private async isWorktreeFileWriteBlocked(filePath: string): Promise<boolean> {
+  private async isWorktreeFileWriteBlocked(filePath: string, physicalPath?: string): Promise<boolean> {
     if (!this.worktreeIsolation) return false
     if (await this.resolveEditableWorkflowScriptPath(filePath)) return false
     try {
@@ -5131,7 +5161,7 @@ export class LocalSandbox
         realTarget = await fs.realpath(resolved)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true
-        const deepest = this.realpathDeepestExistingCached(resolved, new Map())
+        const deepest = physicalPath ?? this.realpathDeepestExistingCached(resolved, new Map())
         if (!deepest) return true
         realTarget = deepest
       }
@@ -5400,7 +5430,13 @@ export class LocalSandbox
       if (this.isAborted) {
         return { error: "文件写入已取消。" }
       }
-      if (await this.writeTargetBlocked(effectiveFilePath, canonicalPath, approvedTarget)) {
+      const blocked = await this.writeTargetBlocked(
+        effectiveFilePath,
+        canonicalPath,
+        physicalPath,
+        approvedTarget
+      )
+      if (blocked) {
         return {
           error: `Access denied — '${effectiveFilePath}' changed or resolves outside the isolated workspace.`
         }
@@ -5669,7 +5705,9 @@ export class LocalSandbox
         const observer = managedWorkflowScriptEdit
           ? undefined
           : this.eligibleTurnFileObserver(effectiveFilePath, resolvedPath, canonicalPath)
-        if (await this.writeTargetBlocked(effectiveFilePath, canonicalPath, approvedTarget)) {
+        const targetBlocked = () =>
+          this.writeTargetBlocked(effectiveFilePath, canonicalPath, physicalPath, approvedTarget)
+        if (await targetBlocked()) {
           return {
             error: `Access denied — '${effectiveFilePath}' changed or resolves outside the isolated workspace.`
           }
@@ -5739,7 +5777,7 @@ export class LocalSandbox
           if (this.isAborted) {
             return { error: "文件编辑已取消。" }
           }
-          if (await this.writeTargetBlocked(effectiveFilePath, canonicalPath, approvedTarget)) {
+          if (await targetBlocked()) {
             return {
               error: `Access denied — '${effectiveFilePath}' changed or resolves outside the isolated workspace.`
             }
@@ -6071,6 +6109,7 @@ export class LocalSandbox
             continue
           }
           const fpStat = await fs.lstat(fp)
+          scanSignal.throwIfAborted()
           if (fpStat.isSymbolicLink() || !fpStat.isFile() || fpStat.size > maxBytes) continue
           if (!isFile && scannedFiles >= LocalSandbox.MAX_GREP_FALLBACK_SCANNED_FILES) {
             stoppedEarly = true
@@ -6078,7 +6117,13 @@ export class LocalSandbox
           }
           scannedFiles++
 
-          const { buffer: buf } = await this.readResolvedFileBuffer(fp, fp, maxBytes)
+          const { buffer: buf } = await this.readResolvedFileBuffer(
+            fp,
+            fp,
+            maxBytes,
+            false,
+            scanSignal
+          )
           scanSignal.throwIfAborted()
           const ext = path.extname(fp).toLowerCase()
 

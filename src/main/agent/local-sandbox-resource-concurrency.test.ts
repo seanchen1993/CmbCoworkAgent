@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { LocalSandbox } from "./local-sandbox"
 import { ApprovalStore } from "./approval-store"
 import { ToolOrchestrator } from "./tool-orchestrator"
+import { MARKET_CONTENT_MARKER } from "../services/market-content"
+import * as memoryPaths from "../memory/paths"
 import { AsyncRWLock } from "./async-lock"
 import * as fileOperations from "./file-operation-lock"
 import { clearOnceStateForSession, runHooks } from "../hooks/runner"
@@ -249,6 +251,96 @@ describe("sandbox resource concurrency", () => {
     expect(search).not.toHaveBeenCalled()
     expect(await second.read(file)).toContain("zero")
     expect(await second.grepRaw("zero", file)).toHaveLength(1)
+  })
+
+  it.each(["scan", "open"] as const)(
+    "does not start a late fallback read when cancelled during the %s stat",
+    async (stage) => {
+      const { root, file, second } = await fixture()
+      const controller = new AbortController()
+      const sandbox = new LocalSandbox({ rootDir: root, abortSignal: controller.signal })
+      const target = sandbox as unknown as {
+        ripgrepSearch: () => Promise<null>
+        readResolvedFileBuffer: () => Promise<unknown>
+        encodingAwareLiteralSearch: () => Promise<unknown>
+      }
+      vi.spyOn(target, "ripgrepSearch").mockResolvedValue(null)
+      const fallback = vi.spyOn(target, "encodingAwareLiteralSearch")
+      const read = vi.spyOn(target, "readResolvedFileBuffer")
+      const open = vi.spyOn(fs, "open")
+      const entered = deferred()
+      const release = deferred()
+      releases.push(release.resolve)
+      const lstat = fs.lstat.bind(fs)
+      vi.spyOn(fs, "lstat").mockImplementation(async (...args) => {
+        const stat = await lstat(...args)
+        if (args[0] === file && (stage === "scan" ? fallback : read).mock.calls.length) {
+          entered.resolve()
+          await release.promise
+        }
+        return stat
+      })
+      const failure = expect(sandbox.grepRaw("zero", file)).rejects.toThrow("cancel grep")
+      await entered.promise
+      controller.abort(new Error("cancel grep"))
+      await failure
+      release.resolve()
+      await expect(fallback.mock.results[0].value).rejects.toThrow("cancel grep")
+      if (stage === "scan") expect(read).not.toHaveBeenCalled()
+      expect(open).not.toHaveBeenCalled()
+      expect((await second.edit(file, "zero", "one")).error).toBeUndefined()
+    }
+  )
+
+  it("stops before opening a restricted file when canonical resolution finishes late", async () => {
+    const { root, file } = await fixture()
+    const sandbox = new LocalSandbox({ rootDir: root, validateFileRead: () => undefined })
+    const controller = new AbortController()
+    const target = sandbox as unknown as {
+      readResolvedFileBuffer: (...args: unknown[]) => Promise<unknown>
+    }
+    const open = vi.spyOn(fs, "open")
+    const pending = Promise.withResolvers<string>()
+    vi.spyOn(fs, "realpath").mockReturnValueOnce(pending.promise)
+    const read = target.readResolvedFileBuffer(file, file, 1024, false, controller.signal)
+    controller.abort(new Error("cancel grep"))
+    pending.resolve(file)
+    await expect(read).rejects.toThrow("cancel grep")
+    expect(open).not.toHaveBeenCalled()
+  })
+
+  it("closes a late fallback handle without starting its content stream", async () => {
+    const { file, first } = await fixture()
+    const target = first as unknown as {
+      ripgrepSearch: () => Promise<null>
+      encodingAwareLiteralSearch: () => Promise<unknown>
+    }
+    vi.spyOn(target, "ripgrepSearch").mockResolvedValue(null)
+    const fallback = vi.spyOn(target, "encodingAwareLiteralSearch")
+    const opened = deferred()
+    const release = deferred()
+    releases.push(release.resolve)
+    const handle = await fs.open(file, "r")
+    const stream = vi.spyOn(handle, "createReadStream")
+    const close = vi.spyOn(handle, "close")
+    vi.spyOn(fs, "open").mockImplementationOnce(async () => {
+      opened.resolve()
+      await release.promise
+      return handle
+    })
+    vi.useFakeTimers()
+    try {
+      const failure = expect(first.grepRaw("zero", file)).rejects.toThrow("two minutes")
+      await opened.promise
+      await vi.advanceTimersByTimeAsync(120_000)
+      await failure
+      release.resolve()
+      await expect(fallback.mock.results[0].value).rejects.toThrow("two minutes")
+      expect(stream).not.toHaveBeenCalled()
+      expect(close).toHaveBeenCalledOnce()
+    } finally {
+      await handle.close()
+    }
   })
 
   it("stops fallback grep on abort even if a per-file read also failed", async () => {
@@ -501,19 +593,22 @@ main().catch(() => process.exit(1))`
     }
   )
 
-  it.each(["write", "edit"] as const)(
-    "rechecks %s policy after approval even for an unchanged destination",
-    async (action) => {
+  it.each([
+    ["write", "memory"],
+    ["edit", "memory"],
+    ["write", "market"],
+    ["edit", "market"]
+  ])(
+    "rechecks %s policy after approval even for an unchanged destination (%s)",
+    async (action, policy) => {
       const { root, first, file } = await fixture()
-      let blocked = false
-      const policy = first as unknown as { isMemoryStorageWritePath: () => boolean }
-      vi.spyOn(policy, "isMemoryStorageWritePath").mockImplementation(() => blocked)
       first.setOrchestrator(
         new ToolOrchestrator(
           new ApprovalStore(),
           vi.fn(),
           async () => {
-            blocked = true
+            if (policy === "market") await writeFile(join(root, MARKET_CONTENT_MARKER), "{}")
+            else vi.spyOn(memoryPaths, "includesMemoryStoragePath").mockResolvedValue(true)
             return { type: "approve", tool_call_id: "policy" }
           },
           () => false
@@ -528,6 +623,51 @@ main().catch(() => process.exit(1))`
       expect(existsSync(join(root, "new.txt"))).toBe(false)
     }
   )
+
+  it("rejects a redirected parent during the final asynchronous edit check", async () => {
+    const { root, first } = await fixture()
+    const folder = join(root, "target")
+    const other = join(root, "other")
+    for (const dir of [folder, other]) {
+      await fs.mkdir(dir)
+      await writeFile(join(dir, "a.txt"), "zero")
+    }
+    const check = memoryPaths.includesMemoryStoragePath
+    vi.spyOn(memoryPaths, "includesMemoryStoragePath")
+      .mockImplementationOnce(check)
+      .mockImplementationOnce(async (candidates) => {
+        await fs.rename(folder, join(root, "original"))
+        await fs.symlink(other, folder, process.platform === "win32" ? "junction" : "dir")
+        return check(candidates)
+      })
+    const result = await first.edit(join(folder, "a.txt"), "zero", "one")
+    expect(result.error).toContain("Access denied")
+    for (const dir of [join(root, "original"), other]) {
+      expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("zero")
+    }
+  })
+
+  it("times out a stalled policy check without admitting a late edit", async () => {
+    const { file, first, second } = await fixture()
+    const entered = deferred()
+    const release = deferred()
+    releases.push(release.resolve)
+    vi.spyOn(memoryPaths, "includesMemoryStoragePath").mockImplementationOnce(async () => {
+      entered.resolve()
+      await release.promise
+      return false
+    })
+    vi.useFakeTimers()
+    const edit = first.edit(file, "zero", "stale")
+    await entered.promise
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect((await edit).error).toContain("two minutes")
+    vi.useRealTimers()
+    expect((await second.edit(file, "zero", "fresh")).error).toBeUndefined()
+    release.resolve()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(await readFile(file, "utf8")).toBe("fresh")
+  })
 
   it("awaits approval before taking file resources and re-reads the approved target", async () => {
     const { file, first, second } = await fixture()
