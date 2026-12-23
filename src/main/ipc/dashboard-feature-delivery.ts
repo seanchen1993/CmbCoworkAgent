@@ -36,7 +36,7 @@ const FEATURE_FIELDS = [
   ...FEATURE_IMPL_SORT_FIELDS,
   "featureName",
   "type",
-  "approvedDate",
+  "receiveFeatureTime",
   "syncedAt",
   "featureExecuteRoom",
   "featureDevGroupName"
@@ -127,7 +127,7 @@ function featureScope(filters: FeatureDeliveryFilters, deps: Dependencies) {
     period,
     clauses: [
       { term: { featureExecuteTeam: PROJECT_METRIC_TEAM } },
-      { range: { approvedDate: period } },
+      { range: { receiveFeatureTime: period } },
       ...terms("featureExecuteRoom", rooms),
       ...(groups ? [groups] : [])
     ]
@@ -141,12 +141,12 @@ function featureFacts(
 ) {
   if (deps.mockFacts) {
     return deps.mockFacts.features.filter((row) => {
-      const approved = text(row.approvedDate)
+      const received = text(row.receiveFeatureTime)
       const roomName = text(row.featureExecuteRoom)
       const groupName = text(row.featureDevGroupName)
       return (
-        approved >= period.gte &&
-        approved < period.lt &&
+        received >= period.gte &&
+        received < period.lt &&
         (rooms === null || rooms.includes(roomName)) &&
         matchesProjectMetricGroups({ roomName, groupName }, filters.selectedGroups)
       )
@@ -216,7 +216,7 @@ function days(
 
 function deliveryRow(feature: Fact, project: Fact | undefined, asOf: string): FeatureDeliveryRow {
   const issues: string[] = []
-  const approvedDate = normalizedDate(feature.approvedDate)
+  const receiveFeatureTime = normalizedDate(feature.receiveFeatureTime)
   const createDate = normalizedDate(project?.createDate, true)
   const onlineDate = normalizedDate(project?.firstOnlineDate, true)
   const stStartDate = normalizedDate(project?.firstStStartDate)
@@ -231,7 +231,14 @@ function deliveryRow(feature: Fact, project: Fact | undefined, asOf: string): Fe
     else if (testDate) state = "测试中"
     else state = "开发中"
   }
-  const dates = { state, approvedDate, createDate, testDate, testEndDate, onlineDate } as const
+  const dates = {
+    state,
+    receiveFeatureTime,
+    createDate,
+    testDate,
+    testEndDate,
+    onlineDate
+  } as const
   const phaseDays = (phase: FeatureDeliveryPhase): number | null => {
     const endpoints = featureDeliveryPhaseDates(dates, phase, asOf)
     return endpoints ? days(endpoints.start.value, endpoints.end.value, phase, issues) : null
@@ -446,7 +453,7 @@ export async function exportFeatureDelivery(
     const summaryRows = [
       ["统计范围", label],
       [
-        "审批通过日期范围",
+        "收到特性日期范围",
         `${period.gte.slice(0, 10)} 至 ${formatProjectDate(projectDateMillis(period.lt)! - 1).slice(0, 10)}`
       ],
       ["特性数据最近同步时间", latestSync || "—"],
@@ -546,7 +553,7 @@ export async function exportFeatureDelivery(
     name: "口径说明",
     header: ["项目", "统计口径"],
     rows: [
-      ["日期和计数", `按特性审批通过日期筛选，含起止两天。${FEATURE_DELIVERY_COUNT_RULE}`],
+      ["日期和计数", `按收到特性的日期筛选，含起止两天。${FEATURE_DELIVERY_COUNT_RULE}`],
       ["筛选范围", "特性类型筛选同时作用于概况和明细。特性进展筛选和关键词搜索用于明细。"],
       ["统计时间", "进行中的耗时以本工作簿标注的统计时间为准，可能与页面统计时间不同。"],
       [
@@ -557,7 +564,7 @@ export async function exportFeatureDelivery(
         "状态",
         "无项目编号或未查到项目为待立项。有首次上线日期为已交付。尚未上线时，已记录所选测试的结束时间为待上线，已发起所选测试且没有结束时间为测试中，其余为开发中。"
       ],
-      [FEATURE_DELIVERY_PHASES.pendingDays, "从审批通过到项目立项。仍待立项时算到统计时间。"],
+      [FEATURE_DELIVERY_PHASES.pendingDays, "从实施组收到特性到项目立项。仍待立项时算到统计时间。"],
       [
         FEATURE_DELIVERY_PHASES.developmentDays,
         "从项目立项到所选测试的发起时间。仍在开发时算到统计时间。"

@@ -174,9 +174,9 @@ export function PersonalEfficiencyDetail({
                           "缺陷数",
                           "缺陷密度",
                           "非功能问题数",
-                          "特性最早审批",
+                          "最早收到特性时间",
                           "开发完成",
-                          "特性审批完成到开发完成耗时"
+                          "收到特性到开发完成耗时"
                         ].map((label) => (
                           <th key={label} className="p-2 font-medium">
                             {label}
@@ -217,7 +217,7 @@ export function PersonalEfficiencyDetail({
                           >
                             {formatPersonalMetric(project.kenanIssueCount)}
                           </td>
-                          <td className="p-2">{project.approvedDate || "—"}</td>
+                          <td className="p-2">{project.receiveFeatureTime || "—"}</td>
                           <td className="p-2">
                             {project.firstStStartDate || project.firstUatStartDate || "—"}
                           </td>

@@ -43,7 +43,8 @@ function feature(featureCode: string, room: string, groupCode: string, prjCode: 
     featureCode,
     featureName: featureCode,
     featureExecuteTeam: PROJECT_METRIC_TEAM,
-    approvedDate: "2026-11-30 18:00:00",
+    approvedDate: "2026-10-30 15:00:00",
+    receiveFeatureTime: "2026-11-30 18:00:00",
     featureExecuteRoom: room,
     featureDevGroupName: "应用开发组",
     featureDevGroupCode: groupCode,
@@ -55,12 +56,25 @@ function feature(featureCode: string, room: string, groupCode: string, prjCode: 
 function mockDependencies(allowedRoomNames: string[] | null = null) {
   const implementations = [
     feature("F1", "甲室", "A1", "P1"),
-    { ...feature("F1", "乙室", "B1", "P2"), type: "技术类特性" },
+    {
+      ...feature("F1", "乙室", "B1", "P2"),
+      type: "技术类特性",
+      receiveFeatureTime: "2026-11-30 16:00:00"
+    },
     feature("F2", "甲室", "A1", "P3"),
     feature("F3", "甲室", "A1", "missing"),
     { ...feature("F4", "甲室", "A2", null), featureDevGroupName: "基础组" },
     { ...feature("F5", "甲室", "A2", "P4"), featureDevGroupName: "基础组" },
-    { ...feature("out-of-range", "甲室", "A2", null), approvedDate: "2026-12-01 00:00:00" }
+    {
+      ...feature("out-of-range", "甲室", "A2", null),
+      approvedDate: "2026-11-30 18:00:00",
+      receiveFeatureTime: "2026-12-01 00:00:00"
+    },
+    {
+      ...feature("missing-receive-time", "甲室", "A2", null),
+      approvedDate: "2026-11-30 18:00:00",
+      receiveFeatureTime: undefined
+    }
   ]
   const projects = [
     {
@@ -169,7 +183,7 @@ describe("feature delivery", () => {
     expect(query).not.toHaveBeenCalled()
   })
 
-  it("retains cross-group rows and uses approval dates with project dates outside the period", async () => {
+  it("retains cross-group rows and uses receive times with project dates outside the period", async () => {
     const deps = mockDependencies()
     const report = await fetchFeatureDelivery(filters, deps, 1, 20)
     expect(report.summary.counts).toEqual({
@@ -182,6 +196,7 @@ describe("feature delivery", () => {
     expect(report.rows.filter((row) => row.featureCode === "F1")).toHaveLength(2)
     expect(report.rows[0]).toMatchObject({
       state: "已交付",
+      receiveFeatureTime: "2026-11-30 18:00:00",
       createDate: "2026-11-30",
       onlineDate: "2026-12-03",
       testDate: "2026-12-02 10:00:00",
@@ -193,11 +208,16 @@ describe("feature delivery", () => {
     expect(report.rows[0].testingDays).toBeCloseTo(4 / 24)
     expect(report.rows.find((row) => row.prjCode === "P2")).toMatchObject({
       state: "测试中",
+      receiveFeatureTime: "2026-11-30 16:00:00",
       testDate: "2026-12-02 10:00:00",
       testEndDate: "",
       releaseDays: null
     })
-    expect(deps.query.mock.calls.find(([index]) => index === "features")?.[1].sort).toEqual([
+    const featureRequest = deps.query.mock.calls.find(([index]) => index === "features")?.[1]
+    expect(featureRequest?._source).toEqual({
+      includes: expect.arrayContaining(["receiveFeatureTime"])
+    })
+    expect(featureRequest?.sort).toEqual([
       { featureCode: "asc" },
       { featureDevGroupCode: "asc" },
       { prjCode: "asc" }
@@ -245,7 +265,7 @@ describe("feature delivery", () => {
     expect(selected[1].header.slice(12, 19)).toEqual([
       "项目编号",
       "项目名称",
-      "特性审批完成日期",
+      "收到特性时间",
       "立项日期",
       "首次发起 ST/UAT 时间",
       "首次 ST/UAT 结束时间",
@@ -556,7 +576,7 @@ describe("feature delivery", () => {
       mockFacts: {
         features: Array.from({ length: 21 }, (_, index) => ({
           ...feature(`F${index}`, "甲室", "A1", null),
-          approvedDate: `2026-11-30 ${String(20 - index).padStart(2, "0")}:00:00`
+          receiveFeatureTime: `2026-11-30 ${String(20 - index).padStart(2, "0")}:00:00`
         })),
         projects: []
       }

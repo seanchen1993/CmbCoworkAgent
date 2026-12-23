@@ -386,8 +386,8 @@ function SummaryComparison({
       formatter: formatDays
     },
     {
-      label: "平均特性上线耗时",
-      hint: "项目首次上线日期 - 特性审批通过日期",
+      label: "收到特性到首次上线的平均耗时",
+      hint: "从最早收到关联特性到项目首次上线的平均工作日",
       key: "avgDeliveryDays",
       sample: "delivery",
       formatter: formatDays
@@ -709,9 +709,9 @@ function ProjectRow({ item }: { item: ProjectMetricProjectItem }): React.JSX.Ele
       <td className="px-3 py-2 text-right">
         <ProjectDateMetric
           value={item.approvalDevelopmentDays}
-          label="特性审批完成到开发完成耗时"
+          label="收到特性到开发完成耗时"
           dates={[
-            { label: "最早特性审批", value: item.approvedDate },
+            { label: "最早收到特性时间", value: item.receiveFeatureTime },
             {
               label: item.firstStStartDate ? "ST发起" : "UAT发起",
               value: item.firstStStartDate || item.firstUatStartDate
@@ -722,9 +722,9 @@ function ProjectRow({ item }: { item: ProjectMetricProjectItem }): React.JSX.Ele
       <td className="px-3 py-2 text-right">
         <ProjectDateMetric
           value={item.approvalCreationDays}
-          label="特性审批完成到立项完成耗时"
+          label="收到特性到立项完成耗时"
           dates={[
-            { label: "最早特性审批", value: item.approvedDate },
+            { label: "最早收到特性时间", value: item.receiveFeatureTime },
             { label: "立项", value: item.createDate }
           ]}
         />
@@ -775,9 +775,9 @@ function ProjectRow({ item }: { item: ProjectMetricProjectItem }): React.JSX.Ele
       <td className="px-3 py-2 text-right tabular-nums">
         <ProjectDateMetric
           value={item.deliveryDays}
-          label="特性上线耗时"
+          label="收到特性到首次上线耗时"
           dates={[
-            { label: "特性审批通过时间", value: item.approvedDate },
+            { label: "最早收到特性时间", value: item.receiveFeatureTime },
             { label: "项目首次上线日期", value: item.firstOnlineDate }
           ]}
         />
@@ -1341,8 +1341,8 @@ export function ProjectMetricsSection({
                 <th className="px-3 py-2 font-medium">部门</th>
                 <th className="px-3 py-2 text-left font-medium">关联特性编号及名称</th>
                 <th className="px-3 py-2 text-right font-medium">开发报工工时</th>
-                <th className="px-3 py-2 text-right font-medium">特性审批完成到开发完成耗时</th>
-                <th className="px-3 py-2 text-right font-medium">特性审批完成到立项完成耗时</th>
+                <th className="px-3 py-2 text-right font-medium">收到特性到开发完成耗时</th>
+                <th className="px-3 py-2 text-right font-medium">收到特性到立项完成耗时</th>
                 <SortableProjectMetricTh
                   label="缺陷数"
                   sortKey="bugNum"
@@ -1368,12 +1368,12 @@ export function ProjectMetricsSection({
                 <th className="px-3 py-2 text-right font-medium">发起 ST 耗时</th>
                 <th className="px-3 py-2 text-right font-medium">发起 UAT 耗时</th>
                 <SortableProjectMetricTh
-                  label="特性上线耗时"
+                  label="收到特性到首次上线耗时"
                   sortKey="deliveryDays"
                   activeKey={sortBy}
                   order={sortOrder}
                   onSort={cycleSort}
-                  title="按特性上线耗时排序"
+                  title="按收到特性到首次上线耗时排序"
                 />
                 <th className="px-3 py-2 text-right font-medium">Token</th>
                 <SortableProjectMetricTh

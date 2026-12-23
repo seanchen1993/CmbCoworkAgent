@@ -16,7 +16,7 @@ export const FEATURE_DELIVERY_PHASES = {
 export type FeatureDeliveryPhase = keyof typeof FEATURE_DELIVERY_PHASES
 
 export const FEATURE_DELIVERY_DATE_LABELS = {
-  approvedDate: "特性审批完成日期",
+  receiveFeatureTime: "收到特性时间",
   createDate: "立项日期",
   testDate: "首次发起 ST/UAT 时间",
   testEndDate: "首次 ST/UAT 结束时间",
@@ -47,7 +47,7 @@ export interface FeatureDeliveryRow {
   prjName: string
   pm: string
   state: FeatureDeliveryState
-  approvedDate: string
+  receiveFeatureTime: string
   syncedAt: string
   createDate: string
   testDate: string
@@ -84,7 +84,7 @@ export interface FeatureDeliveryPage {
 }
 
 const PHASE_ENDPOINTS = {
-  pendingDays: ["approvedDate", "createDate", "待立项"],
+  pendingDays: ["receiveFeatureTime", "createDate", "待立项"],
   developmentDays: ["createDate", "testDate", "开发中"],
   testingDays: ["testDate", "testEndDate", "测试中"],
   releaseDays: ["testEndDate", "onlineDate", "待上线"]

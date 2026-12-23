@@ -14,8 +14,8 @@ export function makeMockFeatureDeliveryFacts(now = Date.now()) {
 
   // 当天的五个状态都可见，往前切日期也有不同批次供筛选。
   for (const age of [0, 1, 3, 7, 14, 30]) {
-    const approvalDay = today - age * DAY_MS
-    const dateKey = formatProjectDate(approvalDay).slice(0, 10).replaceAll("-", "")
+    const receiveDay = today - age * DAY_MS
+    const dateKey = formatProjectDate(receiveDay).slice(0, 10).replaceAll("-", "")
     for (const [room, roomName] of PROJECT_METRIC_MOCK_ROOMS.entries()) {
       for (let slot = 0; slot < 10; slot++) {
         const phase = slot % 5
@@ -36,12 +36,12 @@ export function makeMockFeatureDeliveryFacts(now = Date.now()) {
           featureDevGroupCode: `MOCK-G-${room + 1}-${group + 1}`,
           featureDevGroupName: group === 0 ? `示例开发组${room + 1}` : `示例交付组${room + 1}`,
           prjCode,
-          approvedDate: dateAt(approvalDay, 8 + (featureNumber % 3)),
+          receiveFeatureTime: dateAt(receiveDay, 8 + (featureNumber % 3)),
           syncedAt: formatProjectDate(now)
         })
 
         if (!prjCode) continue
-        const created = Math.min(today, approvalDay + (slot % 3) * DAY_MS)
+        const created = Math.min(today, receiveDay + (slot % 3) * DAY_MS)
         const testStarted = Math.min(today, created + (1 + (slot % 4)) * DAY_MS)
         const testEnded = Math.min(today, testStarted + DAY_MS)
         const online = Math.min(today, testEnded + (1 + (slot % 3)) * DAY_MS)

@@ -152,7 +152,7 @@ const FACT_FIELDS = [
   "firstStEndDate",
   "firstUatStartDate",
   "firstOnlineDate",
-  "approvedDate",
+  "receiveFeatureTime",
   "featureCodes",
   "devWorkHours",
   "syncBatchNo",
@@ -519,7 +519,7 @@ function parseFact(source: RecordValue, state: Snapshot): ProjectMetricProjectIt
   if (state.chatByCode.get(prjCode)?.length) devclawSources.push("devclaw_chat")
   const smart = devclawSources.length > 0
   const date = (key: string): string | null => string(source[key]) || null
-  const approvedDate = date("approvedDate")
+  const receiveFeatureTime = date("receiveFeatureTime")
   const createDate = date("createDate")
   const st = date("firstStStartDate")
   const uat = date("firstUatStartDate")
@@ -556,16 +556,16 @@ function parseFact(source: RecordValue, state: Snapshot): ProjectMetricProjectIt
     featureCodes,
     features: featureCodes.map((featureCode) => ({ featureCode, featureName: null })),
     createDate,
-    approvedDate,
+    receiveFeatureTime,
     firstStStartDate: st,
     firstStEndDate: date("firstStEndDate"),
     firstUatStartDate: uat,
     firstOnlineDate: date("firstOnlineDate"),
     testLeadDays: projectWorkingDays(createDate, st),
     uatLeadDays: projectWorkingDays(createDate, uat),
-    deliveryDays: projectWorkingDays(approvedDate, date("firstOnlineDate")),
-    approvalDevelopmentDays: projectWorkingDays(approvedDate, st || uat),
-    approvalCreationDays: projectWorkingDays(approvedDate, createDate),
+    deliveryDays: projectWorkingDays(receiveFeatureTime, date("firstOnlineDate")),
+    approvalDevelopmentDays: projectWorkingDays(receiveFeatureTime, st || uat),
+    approvalCreationDays: projectWorkingDays(receiveFeatureTime, createDate),
     defectDensityPer100Fp: bug !== null && fp !== null && fp > 0 ? (bug * 100) / fp : null,
     pushedAdoptedLines: smart ? 0 : null,
     totalInputTokens: smart ? 0 : null,
@@ -575,12 +575,17 @@ function parseFact(source: RecordValue, state: Snapshot): ProjectMetricProjectIt
     tokensPerAdoptedLine: null
   }
 }
+
+interface ProjectFeatureMetadata extends RecordValue {
+  receiveTimesByProject: Map<string, number>
+}
+
 async function readFeatureMetadata(
   codes: string[],
   deps: ProjectMetricDependencies,
   refreshKey?: number
-): Promise<Map<string, RecordValue>> {
-  const result = new Map<string, RecordValue>()
+): Promise<Map<string, ProjectFeatureMetadata>> {
+  const result = new Map<string, ProjectFeatureMetadata>()
   const index = deps.featureIndex ?? DEFAULT_FEATURE_IMPL_INDEX
   for (const batch of chunks(codes)) {
     const key = JSON.stringify(["project-feature-metadata", index, batch, refreshKey ?? 0])
@@ -588,7 +593,15 @@ async function readFeatureMetadata(
       facts(
         deps,
         [{ terms: { featureCode: batch } }],
-        ["featureCode", "featureName", "type", "approvedDate", "syncBatchNo", "syncedAt"],
+        [
+          "featureCode",
+          "featureName",
+          "type",
+          "prjCode",
+          "receiveFeatureTime",
+          "syncBatchNo",
+          "syncedAt"
+        ],
         index,
         FEATURE_IMPL_SORT_FIELDS
       )
@@ -599,10 +612,21 @@ async function readFeatureMetadata(
       const previous = result.get(code)
       const latest = !previous || string(row.syncedAt) > string(previous.syncedAt) ? row : previous
       const other = latest === row ? previous : row
+      const receiveTimesByProject = previous?.receiveTimesByProject ?? new Map<string, number>()
+      const prjCode = string(row.prjCode)
+      const receivedAt = projectDateMillis(string(row.receiveFeatureTime))
+      const previousReceivedAt = receiveTimesByProject.get(prjCode)
+      if (
+        prjCode &&
+        receivedAt !== null &&
+        (previousReceivedAt === undefined || receivedAt < previousReceivedAt)
+      ) {
+        receiveTimesByProject.set(prjCode, receivedAt)
+      }
       result.set(code, {
         ...latest,
         featureName: string(latest.featureName) || string(other?.featureName),
-        approvedDate: string(latest.approvedDate) || string(other?.approvedDate)
+        receiveTimesByProject
       })
     }
   }
@@ -628,7 +652,7 @@ async function loadProjectFeatureDetails(
   projects: ProjectMetricProjectItem[],
   deps: ProjectMetricDependencies,
   refreshKey?: number
-): Promise<Map<string, RecordValue>> {
+): Promise<Map<string, ProjectFeatureMetadata>> {
   const codes = strings(projects.flatMap((project) => project.featureCodes))
   const metadata = await readFeatureMetadata(codes, deps, refreshKey)
   applyProjectFeatureDetails(projects, metadata)
@@ -1468,17 +1492,25 @@ export async function fetchProjectMetricIndicatorExport(
   const evidence: ProjectMetricIndicatorExportData["evidence"] = {
     projects: visibleProjects,
     features: featureCodes.map((featureCode) => {
-      const raw = featureRecords.get(featureCode)
+      const metadata = featureRecords.get(featureCode)
       const associated = featureProjects.get(featureCode) ?? []
       return {
         featureCode,
-        featureName: string(raw?.featureName) || null,
-        approvedDate: string(raw?.approvedDate) || null,
-        syncedAt: string(raw?.syncedAt) || null,
-        syncBatchNo: string(raw?.syncBatchNo) || null,
+        featureName: string(metadata?.featureName) || null,
+        syncedAt: string(metadata?.syncedAt) || null,
+        syncBatchNo: string(metadata?.syncBatchNo) || null,
         classificationComplete: completeRelations.has(featureCode),
         intelligent: intelligentFeatures.has(featureCode),
-        projectCodes: associated.filter((code) => visibleByCode.has(code)).sort()
+        projects: associated
+          .filter((code) => visibleByCode.has(code))
+          .sort()
+          .map((prjCode) => {
+            const receivedAt = metadata?.receiveTimesByProject.get(prjCode)
+            return {
+              prjCode,
+              receiveFeatureTime: receivedAt === undefined ? null : formatProjectDate(receivedAt)
+            }
+          })
       }
     }),
     code: [...codeByProject.values()]
@@ -1871,20 +1903,21 @@ export function makeMockProjectMetricIndicatorExport(
         factAvailable: true,
         eligibleBindingCount: project.developmentMode === "devclaw" ? 1 : 0
       })),
-      features: PROJECT_METRIC_MOCK_FEATURES.map(({ featureCode, featureName, approvedDate }) => ({
-        featureCode,
-        featureName,
-        approvedDate,
-        syncedAt: "2026-11-16 16:46:28",
-        syncBatchNo: "mock-20261116",
-        projectCodes: projects
-          .filter((project) => project.featureCodes.includes(featureCode))
-          .map((project) => project.prjCode),
-        intelligent: allProjects.some(
-          (p) => p.developmentMode === "devclaw" && p.featureCodes.includes(featureCode)
-        ),
-        classificationComplete: true
-      })),
+      features: PROJECT_METRIC_MOCK_FEATURES.map(
+        ({ featureCode, featureName, receiveFeatureTime }) => ({
+          featureCode,
+          featureName,
+          syncedAt: "2026-11-16 16:46:28",
+          syncBatchNo: "mock-20261116",
+          projects: projects
+            .filter((project) => project.featureCodes.includes(featureCode))
+            .map(({ prjCode }) => ({ prjCode, receiveFeatureTime })),
+          intelligent: allProjects.some(
+            (p) => p.developmentMode === "devclaw" && p.featureCodes.includes(featureCode)
+          ),
+          classificationComplete: true
+        })
+      ),
       code,
       monthly: records.map((row) => ({ ...row, month: row.timeRange }))
     },

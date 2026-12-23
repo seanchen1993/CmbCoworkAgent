@@ -29,10 +29,10 @@ export const PROJECT_METRIC_MOCK_FEATURES = [
   ["BU135598-F16206", "名单导入校验", "2026-10-13 14:00:00"],
   ["BU135598-F16207", "接口访问审计", "2026-10-15 09:00:00"],
   ["BU135598-F16208", "任务进度通知", "2026-10-15 15:00:00"]
-].map(([featureCode, featureName, approvedDate], index) => ({
+].map(([featureCode, featureName, receiveFeatureTime], index) => ({
   featureCode,
   featureName,
-  approvedDate,
+  receiveFeatureTime,
   type: MOCK_FEATURE_TYPES[index % MOCK_FEATURE_TYPES.length]
 }))
 
@@ -194,10 +194,11 @@ export const PROJECT_METRIC_MOCK_PROJECTS = [
   groupName: `示例开发组${room + 1}`,
   pm: `示例负责人${room + 1}/MOCK000${room + 1}`,
   phaseStatus: project.firstOnlineDate.startsWith("2026-10") ? "结项完成" : "开发中",
-  approvedDate: project.featureCodes
+  receiveFeatureTime: project.featureCodes
     .map(
       (code) =>
-        PROJECT_METRIC_MOCK_FEATURES.find((feature) => feature.featureCode === code)!.approvedDate
+        PROJECT_METRIC_MOCK_FEATURES.find((feature) => feature.featureCode === code)!
+          .receiveFeatureTime
     )
     .sort()[0],
   kenanIssueCount: index % 3,

@@ -145,9 +145,9 @@ export function projectMetricSampleReasons(
       normal,
       durationReason(
         item.approvalDevelopmentDays,
-        item.approvedDate,
+        item.receiveFeatureTime,
         item.firstStStartDate || item.firstUatStartDate,
-        "最早特性审批日期",
+        "最早收到特性时间",
         "开发完成日期"
       )
     ),
@@ -155,9 +155,9 @@ export function projectMetricSampleReasons(
       normal,
       durationReason(
         item.approvalCreationDays,
-        item.approvedDate,
+        item.receiveFeatureTime,
         item.createDate,
-        "最早特性审批日期",
+        "最早收到特性时间",
         "立项日期"
       )
     ),
@@ -193,9 +193,9 @@ export function projectMetricSampleReasons(
       normal,
       durationReason(
         item.deliveryDays,
-        item.approvedDate,
+        item.receiveFeatureTime,
         item.firstOnlineDate,
-        "最早特性审批日期",
+        "最早收到特性时间",
         "首次上线日期"
       )
     ),

@@ -221,7 +221,7 @@ export interface ProjectMetricProjectItem {
   firstStEndDate: string | null
   firstUatStartDate: string | null
   firstOnlineDate: string | null
-  approvedDate: string | null
+  receiveFeatureTime: string | null
   testLeadDays: number | null
   uatLeadDays: number | null
   deliveryDays: number | null
@@ -328,10 +328,9 @@ export interface ProjectMetricFeatureEvidence {
   classificationComplete: boolean
   featureCode: string
   featureName: string | null
-  approvedDate: string | null
   syncedAt: string | null
   syncBatchNo: string | null
-  projectCodes: string[]
+  projects: Array<{ prjCode: string; receiveFeatureTime: string | null }>
 }
 
 export interface ProjectMetricCodeEvidence {
