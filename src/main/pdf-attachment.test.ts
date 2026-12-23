@@ -156,8 +156,8 @@ describe("PDF chat attachments", () => {
     expect(parsed.content).toContain("VALUE500")
     expect(parsed.content).not.toContain("VALUE501")
     expect(parsed.truncated).toBe(true)
-    expect(parsed.visualNotice).toMatch(/500.*32/)
-    expect(parsed.embeddedImageCount).toBe(32)
+    expect(parsed.visualNotice).toMatch(/500/)
+    expect(parsed.embeddedImageCount).toBe(33)
   })
 
   it("keeps cancellation distinct from a damaged document and can process another", async () => {

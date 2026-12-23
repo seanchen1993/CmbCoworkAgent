@@ -20,6 +20,16 @@ describe("document image admission budget", () => {
     expect(images.images.map(item => item.index)).toEqual([12, 13])
   })
 
+  it("reserves source positions before a Word omission and propagates ZIP integrity failures", async () => {
+    const images = new DocumentImages()
+    await images.addAsync("image/png", async () => "尺寸超限", true)
+    await images.addAsync("image/png", async () => Buffer.from([5]), true)
+    expect(images.images[0]).toMatchObject({ index: 0, sourceIndex: 1 })
+    const corrupt = async () => { throw new Error("CRC mismatch") }
+    await expect(images.addAsync("image/png", corrupt, true)).rejects.toThrow("CRC mismatch")
+    expect(images.images).toHaveLength(1)
+  })
+
   it("rejects an empty embedded image with a distinct reason", () => {
     const images = new DocumentImages()
     images.add("image/png", () => Buffer.alloc(0))

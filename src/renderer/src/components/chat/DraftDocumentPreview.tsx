@@ -1,75 +1,68 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { closeDocumentPanel, useDocumentPortal } from "@/lib/document-preview-panel"
-import { fairTextEnabled } from "@/lib/attachment-write-rollout"
-import type { AttachmentSelection } from "../../../../shared/attachment-selection"
-import { getDraftDocumentTicket } from "@/lib/draft-document-tickets"
-import type { PixelReader } from "@/lib/load-visible-message-images"
-import { withoutOriginalReference } from "../../../../shared/attachment-message-parts"
-import type { PreviewFigure } from "../../../../shared/attachment-preview"
-import type { FileAttachment } from "../../../../shared/file-attachment"
-import type { DraftDocumentSnapshot, FileJobScope } from "../../../../shared/file-jobs"
+import { getDraftDocumentTicket, openDraftOriginal } from "@/lib/draft-document-tickets"
+import type { LocalFilePreview } from "../../../../shared/attachment-preview"
+import { readableAttachmentName, type FileAttachment } from "../../../../shared/file-attachment"
+import type { FileJobScope } from "../../../../shared/file-jobs"
 import { DocumentFace } from "./DocumentFace"
 
-const Body = lazy(() =>
-  import("./DraftDocumentBody").then((module) => ({ default: module.DraftDocumentBody }))
+const FileViewer = lazy(() =>
+  import("@/components/tabs/FileViewer").then((module) => ({ default: module.FileViewer }))
 )
 
-const Selection = lazy(() =>
-  import("./DocumentSelection").then(module => ({ default: module.DocumentSelection }))
-)
-
-export interface DraftSelectionProps {
+export interface DraftPreviewProps {
   position?: number
-  suggestTail?: boolean
   scope?: FileJobScope
-  onSelect?: (selection: AttachmentSelection) => void
   restoreFocus?: () => void
 }
 
-interface Props extends DraftSelectionProps {
+interface Props extends DraftPreviewProps {
   file: FileAttachment
-  fallback: FileAttachment
-  figures: PreviewFigure[]
-  read: PixelReader
 }
 
-function DocumentContent({ file, fallback, figures, read, position, suggestTail, scope, onSelect }: Props) {
+function DocumentContent({ file, position, scope }: Props) {
   const ticket = getDraftDocumentTicket(file)
   const panel = useRef<HTMLElement>(null)
   useEffect(() => { panel.current?.focus({ preventScroll: true }) }, [])
-  const [snapshot, setSnapshot] = useState<DraftDocumentSnapshot | null>()
+  const [preview, setPreview] = useState<LocalFilePreview | null>()
+  // Keep one read per card even when the composer renders a fresh scope object.
+  const [source] = useState(() => ({ file, scope }))
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
-    if (!ticket) return
-    let active = true
-    void window.api.file.readDraftDocument!(ticket).then(
-      (data) => {
-        if (active) setSnapshot(data)
-      },
-      () => {
-        if (active) setSnapshot(null)
-      }
-    )
-    return () => {
-      active = false
-    }
-  }, [ticket])
-  const text = useMemo(
-    () =>
-      snapshot
-        ? { ...file, ...snapshot }
-        : fallback.botInputId
-          ? withoutOriginalReference(fallback)
-          : fallback,
-    [file, fallback, snapshot]
-  )
+    if (source.file.fileInfoOnly) return
+    return openDraftOriginal(ticket, source.scope, source.file, setPreview)
+  }, [ticket, attempt, source])
   const loading = (
     <p role="status" className="p-5 text-sm text-muted-foreground">
       正在读取文档…
     </p>
   )
-  const body = <Body file={text} figures={figures} read={read} pdf={snapshot?.pdf} />
-  const selection = file.selection
+  const displayName = readableAttachmentName(file.filename)
+  const retry = <button type="button" className="self-start text-sm text-primary hover:underline"
+    onClick={() => { setPreview(undefined); setAttempt(n => n + 1) }}>重试预览</button>
+  const body = file.fileInfoOnly ? (
+    <div data-draft-document-body className="space-y-2 overflow-auto px-5 py-4 text-sm leading-6">
+      <p className="font-medium">暂不支持预览此格式</p>
+      <p>文件大小为 {file.size.toLocaleString()} 字节。</p>
+      {/\.(?:zip|rar|7z|tar|gz)$/i.test(file.filename) && (
+        <p>请先解压，再添加需要阅读的文件。</p>
+      )}
+      {/\.doc$/i.test(file.filename) && (
+        <p>请用 Word 或 WPS 将文档另存为 .docx 后重新添加。直接修改后缀无效。</p>
+      )}
+    </div>
+  ) : preview === undefined ? loading : preview === null ? (
+    <div role="status" className="space-y-3 p-5 text-sm text-muted-foreground">
+      <p>找不到原文件或文件已更改，请重新添加文件。</p>
+      {retry}
+    </div>
+  ) : (
+    <div data-draft-document-body className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <FileViewer filePath={displayName} localPreview={preview} />
+      {preview.unavailable && <div className="px-5">{retry}</div>}
+    </div>
+  )
   return (
     <section
       ref={panel} tabIndex={-1}
@@ -82,57 +75,46 @@ function DocumentContent({ file, fallback, figures, read, position, suggestTail,
         }
       }}
       onPaste={event => event.stopPropagation()}
-      aria-label={file.filename}
+      aria-label={displayName}
       data-attachment-preview
       className="flex h-full min-h-0 min-w-0 flex-col text-foreground"
     >
       <h2
         className="shrink-0 truncate border-b px-5 py-3 text-sm font-medium"
-        title={file.filename}
+        title={displayName}
       >
-        {position && <span className="mr-2 text-muted-foreground">附件 {position}</span>}{file.filename}
+        {position && <span className="mr-2 text-muted-foreground">附件 {position}</span>}{displayName}
       </h2>
-      {ticket && snapshot === undefined ? (
-        loading
-      ) : (
-        <Suspense fallback={loading}>
-          {snapshot === null && (
-            <p className="px-5 pt-3 text-xs text-muted-foreground">
-              原预览已失效，当前显示草稿中保留的内容。重新添加可刷新预览。
-            </p>
-          )}
-          {selection && scope && fairTextEnabled(selection.entry) ? (
-            <Selection file={file} scope={scope} figures={figures} read={read}
-              selection={selection} onSelect={onSelect} suggestTail={suggestTail}>
-              {body}
-            </Selection>
-          ) : body}
-        </Suspense>
-      )}
+      <Suspense fallback={loading}>{body}</Suspense>
     </section>
   )
 }
 
 export function DraftDocumentPreview(props: Props) {
-  const { file, figures } = props
+  const { file } = props
   const { selected, show, target } = useDocumentPortal()
+  const displayName = readableAttachmentName(file.filename)
   const open = () => show(props.restoreFocus)
-  const label = (file.fileInfoOnly ? "查看文件信息 " : "预览文档 ") + file.filename
+  const label = (file.fileInfoOnly ? "查看文件信息 " : "预览文档 ") + displayName
   return (
     <>
       <button
         type="button"
         data-file-card
         aria-label={label}
-        title={file.fileInfoOnly ? file.filename : label}
+        title={file.fileInfoOnly ? displayName : label}
         aria-description={file.fileInfoOnly ? "模型只能看到文件名和大小，无法读取内容" : undefined}
         aria-pressed={selected}
         onClick={open}
         className="relative flex w-[120px] flex-col overflow-hidden rounded-xl border border-border/80 bg-background text-left transition-colors hover:border-foreground/30 focus-visible:ring-2 focus-visible:ring-ring aria-pressed:border-primary"
       >
-        <DocumentFace filename={file.filename} count={figures.length} sent={false} infoOnly={file.fileInfoOnly} />
+        <DocumentFace filename={displayName} count={0} sent={false} infoOnly={file.fileInfoOnly} />
       </button>
-      {target && createPortal(<DocumentContent {...props} />, target)}
+      {target && createPortal(<DocumentContent key={JSON.stringify([
+        getDraftDocumentTicket(file)?.token, file.attachmentId, file.botInputId,
+        file.sourceSeal, file.draftTextToken, file.filename, file.size, props.scope?.threadId,
+        ...(props.scope?.kind === "bot" ? [props.scope.botId, props.scope.groupId, props.scope.workId] : [])
+      ])} {...props} />, target)}
     </>
   )
 }

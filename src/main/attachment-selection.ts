@@ -3,7 +3,7 @@ import {
 } from "../shared/attachment-selection"
 import { resolveSheetRange } from "../shared/sheet-range"
 import { getDraftExcerpt, resolveDraftSearch } from "./draft-excerpts"
-import type { FileAttachment } from "../shared/file-attachment"
+import { documentFigureNumber, isWordDrawingOrder, type FileAttachment } from "../shared/file-attachment"
 import type { DraftExcerpt } from "../shared/file-jobs"
 
 const invalid = "附件选区与原始版本不一致，请重新选择"
@@ -24,7 +24,10 @@ export function verifySelection(
       disabled?.includes("all") || disabled?.includes(entry)))
     throw new Error("当前入口不支持选段，请保留草稿或重新选择")
   const count = file.embeddedImageCount ?? file.embeddedImages?.length ?? 0
-  if (figures.some(n => n > count) || (text === "none" && !figures.length) ||
+  if (file.documentFigureNumbers !== undefined ||
+      (file.wordDrawingOrder !== undefined && (!isWordDrawingOrder(file.wordDrawingOrder) ||
+        file.wordDrawingOrder.filter(reason => reason === null).length !== count)) ||
+      figures.some(n => n > count) || (text === "none" && !figures.length) ||
       (text === "all" && figures.length !== count) ||
       (text === "auto" && figures.length !== automaticFigureCount(file)))
     throw new Error(invalid)
@@ -36,7 +39,7 @@ export function verifySelection(
           anchor.start >= text.start && anchor.end <= text.end))))))
     throw new Error("无法验证所选图片是否在正文选区内，请单独选择图片")
   if (text === "all" && file.truncated)
-    throw new Error("无法确认完整正文，请改选可用段落或接受部分发送")
+    throw new Error("无法确认完整正文，请重新添加原文件")
   return parsed.data
 }
 
@@ -63,7 +66,8 @@ function splitsCharacter(value: string, offset: number) {
 export function projectSelection(
   file: FileAttachment,
   selection: AttachmentSelection,
-  passage?: DraftExcerpt["tail"]
+  passage?: DraftExcerpt["tail"],
+  separateOmittedFigures = false
 ): FileAttachment {
   const { text, figures } = selection
   const indices = figures.map(n => n - 1)
@@ -100,21 +104,29 @@ export function projectSelection(
     for (const anchor of file.figureAnchors ?? []) {
       if (anchor.end <= start || anchor.start >= end) continue
       if (anchor.start < cursor || anchor.end > end)
-        throw new Error("选区切断了文档图片标记，请调整范围")
+        throw new Error("选区切断了文档图片标记，请重新添加原文件")
       append(cursor, anchor.start)
       const index = indices.indexOf(anchor.index)
       if (index >= 0) {
         const at = content.length
         content += file.content.slice(anchor.start, anchor.end)
         anchors.push({ index, start: at, end: content.length })
+      } else if (separateOmittedFigures && anchor.end < end &&
+          /\S$/u.test(content) && /\S/u.test(file.content[anchor.end])) {
+        // Never turn adjacent "3" and "2" into "32" when omitting a picture.
+        // Old receipt projections retain their original byte representation.
+        content += "\n"
       }
       cursor = anchor.end
     }
     append(cursor, end)
   }
   if (typeof text === "object" && !content.trim() && !figures.length)
-    throw new Error("所选位置没有正文，请调整范围")
-  if (figures.length) location += " · 图 " + figures.join("、")
+    throw new Error("所选位置没有正文，请重新添加原文件")
+  const documentFigureNumbers = file.wordDrawingOrder && indices.length
+    ? indices.map(index => documentFigureNumber(file.wordDrawingOrder, index))
+    : undefined
+  if (figures.length) location += " · 图 " + (documentFigureNumbers ?? figures).join("、")
   else if (file.embeddedImageCount || file.embeddedImages?.length) location += " · 不含文档内图"
   return {
     ...file,
@@ -125,6 +137,7 @@ export function projectSelection(
     textSource: { firstAuthorOffset: first },
     truncated: file.truncated || (text !== "auto" && text !== "all"),
     figureAnchors: anchors,
+    ...(documentFigureNumbers ? { documentFigureNumbers } : {}),
     embeddedImageCount: indices.length,
     embeddedImages: file.embeddedImages && indices.length
       ? indices.map(i => file.embeddedImages![i]) : undefined,

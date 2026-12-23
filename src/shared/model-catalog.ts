@@ -63,7 +63,23 @@ export function isModelSelectable(
  * Only baseUrl and model are required. Every other field falls back to the
  * client-side preset for that model.
  */
+/** Explicit tool-result support, independent of direct image inputs. */
+export type DocumentTools = "none" | "text" | "image"
+
+/** Only the tested OpenAI-compatible route. Never grant tool pixels based on a display name. */
+export function automaticDocumentTools(baseUrl: string, model: string): DocumentTools {
+  return model.trim() === "deepseek-v4-flash" &&
+    /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/i.test(baseUrl.trim())
+    ? "image" : "none"
+}
+
+export function declaredDocumentTools(value: unknown) {
+  return value === "text" || value === "image" || value === "none"
+    ? { documentTools: value as DocumentTools } : {}
+}
+
 export interface RemoteModelCatalogItem {
+  documentTools?: DocumentTools
   imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
   id?: string

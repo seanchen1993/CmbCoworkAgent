@@ -1,11 +1,12 @@
-import { withBotDocumentScope } from "./attachment-qa"
+import { releaseDraftDocuments } from "./draft-document-tickets"
+import { assertBotDocumentSubmission, withBotDocumentScope } from "./attachment-qa"
 import { AttachmentSendCancelled } from "./attachment-confirmation"
 import { attachmentVisualCount } from "../../../shared/attachment-delivery"
 import { botAttachmentSelections } from "../../../shared/attachment-selection"
 import { hasPendingComposerFileJobs } from "./composer-file-jobs"
 import { attachmentV2WriteEnabled, botPreviewFallbackError, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { botPreflightFiles, botSubmissionParts, clearBotEditorLayout } from "./bot-editor-layout"
-import { authorizeAttachmentDelivery, confirmTextDelivery } from "./attachment-preflight"
+import { authorizeAttachmentDelivery, confirmTextDelivery, reviewBotDocumentDelivery } from "./attachment-preflight"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 import { botAttachmentIdentity } from "../../../shared/bots/input-files"
 import {
@@ -113,6 +114,9 @@ export const useBotGroupDrafts = create<{
           [key]: persistDraft(key, {
             ...previous,
             ...patch,
+            // Preflight errors describe only the previous draft. A missing ACK
+            // still belongs to its frozen request, even after further edits.
+            error: previous.request ? previous.error : null,
             mentions,
             revision: previous.revision + 1
           })
@@ -149,7 +153,8 @@ export function hasUnchangedGroupRequest(draft: Pick<GroupDraft, "request" | "re
 /** Keep the in-flight lock and retry identity outside the mounted conversation. */
 export async function sendGroupDraft(client: BotClient, group: BotGroup,
   confirm: (recipients: BotAttachmentRecipient[]) => boolean | Promise<boolean> = confirmTextDelivery,
-  showPlan?: (recipients: BotAttachmentRecipient[]) => void | Promise<void>, entry: "bot-group" | "bot-new" = "bot-group"): Promise<void> {
+  showPlan?: (recipients: BotAttachmentRecipient[]) => void | Promise<void>, entry: "bot-group" | "bot-new" = "bot-group",
+  memberName?: (id: string) => string): Promise<void> {
   const key = groupDraftKey(client.hostId, group.id)
   const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
   if (draft.sending) return
@@ -248,6 +253,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
     let attachmentSubmission: SendBotGroupMessageInput["attachmentSubmission"]
     if (visual || parts || draft.attachments.some(file => file.fileInfoOnly)) {
       try {
+        assertBotDocumentSubmission(draft.attachments, entry)
         const userText = draft.text.trim()
         const selections = botAttachmentSelections(withBotDocumentScope(draft.attachments))
         const check = (allowTextOnly: boolean) => client.preflightAttachments({
@@ -256,9 +262,11 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
         })
         const outcome = await authorizeAttachmentDelivery(check, recipients =>
           useBotGroupDrafts.getState().drafts[key] === draft && confirm(recipients), async recipients => {
-            if ((visual || recipients.some(r => r.scope.textPlan?.partial ||
-                (entry === "bot-group" && r.scope.routeFingerprint))) &&
-              useBotGroupDrafts.getState().drafts[key] === draft) await showPlan?.(recipients)
+            if (useBotGroupDrafts.getState().drafts[key] !== draft) return
+            if (draft.attachments.some(file => file.deferredDocument))
+              return reviewBotDocumentDelivery(recipients, memberName, entry === "bot-new")
+            if (visual || recipients.some(r => r.scope.textPlan?.partial ||
+                (entry === "bot-group" && r.scope.routeFingerprint))) await showPlan?.(recipients)
           })
         if (useBotGroupDrafts.getState().drafts[key] !== draft) return
         attachmentSubmission = { userText, ...(parts ? { parts } : {}), ...selections,
@@ -311,6 +319,10 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
     const current = state.drafts[key]
     // A deleted group must not be resurrected by a late response.
     if (!current || current.request?.id !== request.id) return state
+    // A newly created group can send before its composer ever mounts.
+    if (!error && entry === "bot-new") releaseDraftDocuments(
+      draft.attachments.filter(file => file.botInputId && request.inputImageIds?.includes(file.botInputId)), []
+    )
     if (!error && current.revision === request.revision) clearBotEditorLayout(key)
     return {
       drafts: {

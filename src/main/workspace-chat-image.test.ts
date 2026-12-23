@@ -59,6 +59,22 @@ describe("ordinary workspace image attachment", () => {
     { harnessFeature: { projectId: "project", slug: "feature" } }
   ]
 
+  it.each([{}, ...projectScopes])("only inspects metadata while typing a document mention %j", async project => {
+    thread.mockReturnValue({ created_at: 1, metadata: JSON.stringify({ workspacePath: root, ...project }) })
+    await writeFile(join(root, "broken.docx"), "invalid")
+    const mention = { ...request(), filePath: "/broken.docx" }
+    vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+    try {
+      await expect(stageWorkspaceChatImage(mention, sender, { modelId: "text" }))
+        .resolves.toMatchObject({ deferredDocument: true, filename: "broken.docx", size: 7, chars: 0 })
+      await expect(stageWorkspaceChatImage({ ...mention, existingBytes: 100 * 1024 * 1024 }, sender, {}))
+        .rejects.toThrow("100 MiB")
+      expect(stage).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it.each([{}, ...projectScopes])("inspects each authorized draft without publishing pixels %j", async project => {
     thread.mockReturnValue({ created_at: 1, metadata: JSON.stringify({ workspacePath: root, ...project }) })
     for (const modelId of ["text", "vision"]) {

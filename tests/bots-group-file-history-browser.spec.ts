@@ -18,8 +18,7 @@ async function main() {
     "ChatContainer",
     "ChatSearchContext",
     "BotJsonFilePreview",
-    "DraftDocumentBody",
-    "BotOfficeFilePreview"
+    "OfficeFilePreview"
   ]
   const bundle = await build({
     stdin: {
@@ -87,7 +86,7 @@ state.render('removed');`
           b.onResolve(
             {
               filter:
-                /(?:BotGroupQuestion|BotQuestionHistory|BotGroupQuestionAnswer|BotGroupSearch|BotConversationTools|BotExchangePanel|ChatContainer|ChatSearchContext|thread-context|use-group-questions|FileViewer|BotJsonFilePreview|DraftDocumentBody|BotOfficeFilePreview)$/
+                /(?:BotGroupQuestion|BotQuestionHistory|BotGroupQuestionAnswer|BotGroupSearch|BotConversationTools|BotExchangePanel|ChatContainer|ChatSearchContext|thread-context|use-group-questions|FileViewer|BotJsonFilePreview|OfficeFilePreview)$/
             },
             (args) => ({ path: args.path.split("/").pop()!, namespace: "fixture" })
           )

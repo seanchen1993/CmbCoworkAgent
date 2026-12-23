@@ -9,6 +9,7 @@ import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import sharp from "sharp"
 import ts from "typescript"
+import { visualPdf } from "./support/document-attachment-fixtures.mjs"
 
 const root = resolve(import.meta.dirname, "..")
 const sourcePath = join(root, "src/renderer/src/components/chat/ChatContainer.tsx")
@@ -124,24 +125,23 @@ try {
         </OverlayDrawer>}
       </main>
     }
-    const prefix = 'Original file retained at "/private".\\n\\n第二份报告'
     const showPanel = () => {}
     const draftFiles = [
-      { filename: "报告.docx", content: "第一份报告", embeddedImages: [{ id: "first" }] },
-      { filename: "报告.docx", botInputId: "second", embeddedImageCount: 20, filePath: "/private",
-        content: prefix + "【图 1】原文【图 1】" + "正文".repeat(20000), truncated: true,
-        figureAnchors: [{ start: prefix.length, end: prefix.length + 5, index: 0 }] },
+      { filename: "报告.docx", content: "private", attachmentId: "first", sourceSeal: "proof", embeddedImages: [{ id: "first" }] },
+      { filename: "报告.docx", botInputId: "second", attachmentId: "second", deferredDocument: true,
+        content: "", truncated: false, fairText: true,
+        selection: { entry: "bot-new", text: "auto", figures: [] } },
       { filename: "photo.png", content: "", image: { id: "photo" } },
-      { filename: "notes.txt", content: "<img src=x>原样文本" },
+      { filename: "notes.txt", content: "private", attachmentId: "notes", sourceSeal: "proof" },
       { filename: "legacy.DOC", fileInfoOnly: true, size: 238, content: "hidden" },
-      { filename: "scan.pdf", botInputId: "scan", content: "", embeddedImageCount: 1 },
+      { filename: "scan.pdf", botInputId: "scan", attachmentId: "scan", content: "", embeddedImageCount: 1 },
       { filename: "short.txt", content: "", attachmentId: "a", draftTextToken: "t", truncated: true }
     ]
     const scoped = ["left", "right"].map(id => ({
       filename: "same.txt", attachmentId: id, draftTextToken: "proof-" + id,
       content: "excerpt-" + id, size: 2048
     }))
-    if (location.search === "?draft") for (const file of scoped) {
+    if (location.search === "?draft") for (const file of [draftFiles[1], ...scoped]) {
       rememberDraftDocument(file, { token: file.attachmentId, attachmentId: file.attachmentId, attempt: 1 })
     }
     import { beginOpenResourcePreviewIntent, emitOpenResourcePreview } from "/src/renderer/src/lib/resource-preview-events"
@@ -157,16 +157,20 @@ try {
       window.requestFile = threadId => emitOpenResourcePreview({ threadId, filePath: "new.md",
         workspacePathKind: "relative" })
       const [live, setLive] = useState(scoped)
+      const second = draftFiles[1]
       window.removeScoped = () => setLive([scoped[0]])
-      useDraftDocumentLifetime("fixture", live)
+      useDraftDocumentLifetime("fixture", [second, ...live])
       const [projection, setProjection] = useState()
       window.project = setProjection
       const open = useDocumentPanel("bots", false, "work", showPanel)
       return <main className="relative flex h-screen">
         <div className="flex-1 min-w-0 overflow-auto">
         <textarea aria-label="输入草稿" />
-        {[...draftFiles, ...live].map((file, index) => <section key={index} data-draft={index}>
-        <DraftAttachmentCard file={file} textPreview={index === 6 ? projection : undefined} onRemove={() => {}} read={window.readDraftPreview} />
+        {[draftFiles[0], second, ...draftFiles.slice(2), ...live].map((file, index) => <section key={index} data-draft={index}>
+        <DraftAttachmentCard file={file} scope={file.botInputId
+            ? { kind: "bot", botId: "bot", threadId: "private", workId: "private-work" }
+            : { kind: "thread", threadId: "fixture", workspacePath: null }}
+          textPreview={index === 6 ? projection : undefined} onRemove={() => {}} read={window.readDraftPreview} />
       </section>)}
         </div>
         {open && <OverlayDrawer open title="文件预览" nonModal dockedSidebarWidth={0} onClose={() => {}}>
@@ -231,23 +235,46 @@ try {
     console.error("Preview renderer error:", error)
   })
   await page.addInitScript(
-    ({ url }) => {
+    ({ url, webp, pdf }) => {
       window.imageReads = []
       window.draftReads = []
+      window.originalReads = []
+      window.selectionReads = []
+      window.closedDrafts = []
       window.previewQueries = []
       window.readDraftPreview = async (file, query) => {
         const id = file.botInputId ?? file.image?.id ?? file.embeddedImages[0].id
         window.draftReads.push(id)
-        if (id === "second" && query.kind === "thumbnail" && !window.autoRead) return new Promise(resolve => {
-          window.finishDraftRead = () => resolve(query.ids.map(id => ({ id, url })))
-        })
         return query.ids.map(id => ({ id, url }))
       }
+      const reportPreview = (second) => {
+        const images = Array.from({ length: second ? 20 : 1 }, () => Uint8Array.from(webp).buffer)
+        const slot = index => '<span data-office-image="' + index + '"></span>'
+        const html = second
+          ? "<h1>第二份报告</h1><p>" + slot(0) + "原文【图 1】" + "正文".repeat(20000) +
+            "</p>" + images.slice(1).map((_, i) => slot(i + 1)).join("") + "<p>尾段</p>"
+          : "<h1>第一份报告</h1>" + slot(0)
+        return { office: { kind: "docx", html, images } }
+      }
       window.api = {
+        disabledAttachmentD41: false,
         file: {
-          readDraftDocument: async ({ token }) => token === "left"
-            ? new Promise(resolve => { window.finishSnapshot = () => resolve({ content: "late snapshot" }) })
-            : { content: "full snapshot" },
+          previewOriginal: async (ticket, scope, file) => {
+            window.originalReads.push({ token: ticket?.token, scope, id: file.attachmentId })
+            if (ticket?.token === "left") return new Promise(resolve => {
+              window.finishSnapshot = () => resolve({ text: "late snapshot" })
+            })
+            if (ticket?.token === "right") return { text: "full snapshot" }
+            if (file.filename === "notes.txt") return { text: "<img src=x>原样文本", truncated: true }
+            if (file.filename === "scan.pdf") return { pdf: Uint8Array.from(pdf).buffer }
+            if (window.unsupported) return { unavailable: "暂不支持预览此格式" }
+            if (file.filename === "报告.docx") return reportPreview(ticket?.token === "second")
+            return null
+          },
+          readDraftDocument: async () => window.selectionReads.push("document"),
+          readDraftFigures: async () => window.selectionReads.push("figures"),
+          readDraftExcerpt: async () => window.selectionReads.push("excerpt"),
+          closeDraftPreview: async ({ token }) => { window.closedDrafts.push(token) },
           releaseDraftDocument: async ({ token }) => { window.released = token },
           previewMessageDocument: async (request, query) => {
             window.sentReads = (window.sentReads ?? 0) + 1
@@ -255,7 +282,8 @@ try {
             if (window.legacyDocument) return null
             const first = query.parentAttachmentId === "first"
             const content = first ? "第一份报告【图 1】" : "第二份报告【图 1】尾段"
-            return { file: { filename: query.filename, content, truncated: false,
+            return { preview: first || window.restrictedDocument ? undefined : reportPreview(true),
+              file: { filename: query.filename, content, truncated: false,
               selectionLocation: first ? "第 1 段" : "首轮按额度附上正文，后续可按需读取",
               figureAnchors: [{ start: 5, end: 10, index: 0 }] } }
           },
@@ -276,7 +304,7 @@ try {
         }
       }
     },
-    { url }
+    { url, webp: Array.from(await sharp(pixels).webp().toBuffer()), pdf: Array.from(visualPdf(1, true)) }
   )
   const origin = server.resolvedUrls.local[0]
   const path = relative(root, join(fixture, "index.html")).replaceAll("\\", "/")
@@ -291,37 +319,42 @@ try {
   await page.getByRole("button", { name: "预览图片 photo.png", exact: true }).waitFor()
   assert.deepEqual(await page.evaluate(() => window.draftReads), ["photo"])
   await toggle.click()
-  await dialog.getByText("仅预览部分正文").waitFor()
-  assert.match(await dialog.innerText(), /第二份报告/)
-  assert.doesNotMatch(await dialog.innerText(), /第一份报告|private/)
-  await page.waitForFunction(() => window.draftReads.length === 2)
+  const office = dialog.getByRole("document", { name: "报告.docx" })
+  await office.getByRole("heading", { name: "第二份报告" }).waitFor()
+  assert.doesNotMatch(await dialog.innerText(), /第一份报告|private|仅供选段/)
+  assert.deepEqual(await page.evaluate(() => window.selectionReads), [])
+  assert.deepEqual(await page.evaluate(() => window.draftReads), ["photo"])
+  assert.equal(await office.locator("img").count(), 20)
+  assert.equal(await page.getByRole("dialog").count(), 0)
+  assert.match(await office.textContent(), /第二份报告原文【图 1】正文/)
+  await office.locator('[data-draft-figure="4"]').scrollIntoViewIfNeeded()
+  await office.getByRole("button", { name: "预览图片 报告.docx · 第 5 张" }).click()
+  await page.getByRole("dialog", { name: "报告.docx" }).getByRole("img", { name: "报告.docx" }).waitFor()
+  await page.keyboard.press("Escape")
+  await office.waitFor()
   await close()
-  await toggle.click()
-  await page.evaluate(() => new Promise(resolve =>
-    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
-  await page.evaluate(() => window.finishDraftRead("current.png"))
-  await dialog.getByRole("button", { name: "预览图片 报告.docx · 图片 1", exact: true }).waitFor()
-  assert.deepEqual(await page.evaluate(() => window.draftReads), ["photo", "second"])
-  await close()
+  assert.deepEqual(await page.evaluate(() => window.closedDrafts), ["second"])
   assert.equal(await report.locator("img").count(), 0)
   await toggle.click()
-  await page.waitForFunction(() => window.draftReads.length === 3)
+  await office.waitFor()
+  assert.deepEqual(await page.evaluate(() => window.selectionReads), [])
+  const noSendingControls = async () => {
+    assert.doesNotMatch(await dialog.innerText(), /调整发送范围|核对末尾|选图|选段|表格选区|只发|恢复自动/)
+    assert.equal(await dialog.locator("select, textarea, input").count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.selectionReads), [])
+    assert.deepEqual(await page.evaluate(() => window.draftReads), ["photo"])
+  }
+  await noSendingControls()
+  assert.deepEqual(await page.evaluate(() => window.originalReads.map(row => row.token)), ["second", "second"])
   await close()
-  await page.evaluate(() => window.finishDraftRead("stale.png"))
+  await page.evaluate(() => { window.unsupported = true })
   await toggle.click()
-  await page.waitForFunction(() => window.draftReads.length === 4)
-  await page.evaluate(() => window.finishDraftRead("fresh.png"))
-  await dialog.getByRole("button", { name: "预览图片 报告.docx · 图片 1", exact: true }).waitFor()
-  assert.equal(await dialog.locator("img").count(), 1)
-  assert.equal(await page.getByRole("dialog").count(), 0)
-  const text = await dialog.locator("article").textContent()
-  assert.match(text, /第二份报告图 1原文【图 1】正文/)
-  await page.evaluate(() => { window.autoRead = true })
-  await dialog.locator('[data-draft-figure="4"]').scrollIntoViewIfNeeded()
-  await dialog.getByRole("button", { name: "预览图片 报告.docx · 图片 5" }).click()
-  await page.getByRole("dialog", { name: "报告.docx · 图片 5" }).getByRole("img", { name: "报告.docx · 图片 5" }).waitFor()
-  await page.keyboard.press("Escape")
-  await dialog.getByText("仅预览部分正文").waitFor()
+  await dialog.getByText("暂不支持预览此格式").waitFor()
+  await noSendingControls()
+  await page.evaluate(() => { window.unsupported = false })
+  await dialog.getByRole("button", { name: "重试预览" }).click()
+  await office.waitFor()
+  await noSendingControls()
   await close()
   await page.locator('[data-draft="0"] [data-file-card]').click()
   await dialog.getByText("第一份报告").waitFor()
@@ -329,6 +362,7 @@ try {
   await page.getByRole("button", { name: "预览文档 notes.txt" }).press("Enter")
   const plain = page.getByRole("region", { name: "notes.txt" })
   await plain.getByText("<img src=x>原样文本").waitFor()
+  await plain.getByText("仅预览部分正文").waitFor()
   assert.equal(await plain.locator("img").count(), 0)
   await close()
   await page.getByText("仅发文件名和大小", { exact: true }).click()
@@ -339,18 +373,24 @@ try {
   assert.doesNotMatch(await info.innerText(), /hidden/)
   await close()
   await page.getByRole("button", { name: "预览文档 scan.pdf" }).click()
-  await page.getByRole("region", { name: "scan.pdf" }).getByRole("button", { name: /预览图片/ }).waitFor()
+  const object = page.getByRole("region", { name: "scan.pdf" }).locator('object[type="application/pdf"]')
+  await object.waitFor()
+  assert.match(await object.getAttribute("data"), /^blob:/)
   await close()
-  assert.deepEqual(await page.evaluate(() => window.draftReads.filter(id => id !== "second")), ["photo", "first", "scan"])
+  assert.deepEqual(await page.evaluate(() => window.originalReads.filter(row => !row.token).map(row => row.id)),
+    ["first", "notes", "scan"])
   await page.getByRole("button", { name: "预览文档 short.txt" }).click()
   const short = page.getByRole("region", { name: "short.txt" })
-  await short.getByText("这份文档的正文预览受限。").waitFor()
+  await short.getByText("找不到原文件或文件已更改，请重新添加文件。").waitFor()
+  await short.getByRole("button", { name: "重试预览" }).click()
+  await short.getByText("找不到原文件或文件已更改，请重新添加文件。").waitFor()
+  assert.equal(await page.evaluate(() => window.originalReads.filter(row => row.id === "a").length), 2)
   for (const [attachmentId, draftTextToken] of [["b", "t"], ["a", "other"], ["a", "t"]]) {
     await page.evaluate(async ([attachmentId, draftTextToken]) => {
       window.project({ attachmentId, draftTextToken, filename: "short.txt", content: "短文完整正文" })
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
     }, [attachmentId, draftTextToken])
-    assert.equal((await short.innerText()).includes("短文完整正文"), attachmentId === "a" && draftTextToken === "t")
+    assert.equal((await short.innerText()).includes("短文完整正文"), false, "never use projected text without an original")
   }
   await close()
   await page.evaluate(() => window.delayWorkspace())
@@ -420,13 +460,44 @@ try {
     const second = page.getByRole("button", { name: /报告.docx.*含 20 张图/ })
     await second.click()
     await panel.getByText("尾段", { exact: true }).waitFor()
+    await panel.getByRole("document", { name: "报告.docx" }).waitFor()
     assert.doesNotMatch(await panel.innerText(), /所选范围|首轮|额度|按需读取|模型|追问/)
-    assert.match(await panel.innerText(), /第二份报告[\s\S]*图 1[\s\S]*尾段/)
+    assert.match(await panel.innerText(), /第二份报告[\s\S]*尾段/)
+    assert.equal(await panel.locator("figcaption").count(), 0)
+    await panel.getByRole("button", { name: "查找正文", exact: true }).click()
+    const searchText = panel.getByLabel("已提取正文", { exact: true })
+    assert.equal(await searchText.isEditable(), false)
+    assert.equal(await panel.getByRole("button", { name: /只发|选图|选段|调整发送范围/ }).count(), 0)
+    const query = panel.getByRole("searchbox")
+    await query.fill("尾段")
+    await query.press("Enter")
+    await page.waitForFunction(() => {
+      const input = document.querySelector('[data-sent-document] textarea')
+      return input?.value.slice(input.selectionStart, input.selectionEnd) === "尾段"
+    }, undefined, { timeout: 3500 })
+    assert.match(await searchText.inputValue(), /^第二份报告\s+原文【图 1】正文[\s\S]+尾段$/)
+    await panel.getByRole("button", { name: "返回预览", exact: true }).click()
+    await panel.locator('[data-draft-figure="4"]').scrollIntoViewIfNeeded()
+    await panel.getByRole("button", { name: "预览图片 报告.docx · 第 5 张" }).click()
+    await page.getByRole("dialog").getByRole("img", { name: "报告.docx" }).waitFor()
+    await page.keyboard.press("Escape")
+    await page.getByRole("dialog").waitFor({ state: "hidden" })
+    assert.equal((await queries()).length, 3, "Office images must not invoke the message image reader")
+    await page.keyboard.press("Escape")
+    await panel.waitFor({ state: "hidden" })
+    // A restricted message has only saved text and the authorized image slots.
+    await page.evaluate(() => { window.restrictedDocument = true })
+    await second.click()
+    await panel.getByRole("button", { name: "查找正文", exact: true }).click()
+    assert.equal(await searchText.inputValue(), "第二份报告【图片\u2009】尾段")
+    await panel.getByRole("button", { name: "返回预览", exact: true }).click()
+    await panel.getByText("第二份报告【图片\u2009】尾段", { exact: true }).waitFor()
+    assert.equal(await panel.getByRole("document").count(), 0)
     assert.equal(await conversation.getByText("下一页").count(), 0)
     await panel.locator('[data-draft-figure="4"]').scrollIntoViewIfNeeded()
-    await panel.getByText("报告.docx · 图 3（图片不可用）", { exact: true }).waitFor()
-    await panel.getByRole("button", { name: "预览图片 报告.docx · 图 5" }).click()
-    await page.getByRole("dialog").getByRole("img", { name: "报告.docx · 图 5" }).waitFor()
+    await panel.locator('[data-draft-figure="2"]').getByText("图片不可用", { exact: true }).waitFor()
+    await panel.locator('[data-draft-figure="4"]').getByRole("button", { name: "预览图片 报告.docx", exact: true }).click()
+    await page.getByRole("dialog").getByRole("img", { name: "报告.docx" }).waitFor()
     const reads = await queries()
     assert.ok(reads.filter(q => q.kind === "thumbnail").every(q =>
       q.ids.length <= 4 && !q.ids.includes("second-2") && !q.ids.includes("second-19")))
@@ -437,13 +508,13 @@ try {
     await panel.getByText("重新读取").waitFor()
     await page.evaluate(() => { window.failDocument = false })
     await panel.getByText("重新读取").click()
-    await panel.getByText("第一份报告", { exact: true }).waitFor()
-    await panel.getByRole("button", { name: "预览图片 报告.docx · 图 1", exact: true }).waitFor()
+    await panel.getByText("第一份报告【图片\u2009】", { exact: true }).waitFor()
+    await panel.getByRole("button", { name: "预览图片 报告.docx", exact: true }).first().waitFor()
     assert.deepEqual((await queries()).at(-1), { kind: "thumbnail", ids: ["first-0"] })
     await page.evaluate(() => { window.legacyDocument = true })
     await second.click()
-    await panel.getByText("正文不可用，仅预览图片。").waitFor()
-    await panel.getByRole("button", { name: "预览图片 报告.docx · 图 1", exact: true }).waitFor()
+    await panel.getByText("找不到原文件或文件已更改，请重新添加文件。").waitFor()
+    assert.equal(await panel.locator("article, img, textarea").count(), 0)
     await page.keyboard.press("Escape")
     await panel.waitFor({ state: "hidden" })
     assert.equal(await conversation.getAttribute("data-workspace-images"), "true")
@@ -494,7 +565,9 @@ try {
     "Preview fixture state:",
     await page
       ?.evaluate(() => ({
-        body: document.body.innerText.slice(-3000),
+        body: document.body.innerText.slice(0, 500),
+        originals: window.originalReads,
+        selections: window.selectionReads,
         reads: window.imageReads,
         gallery: document.querySelector('[data-testid="message-image-gallery"]')?.outerHTML
       }))

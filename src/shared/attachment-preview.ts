@@ -1,5 +1,14 @@
 import type { FileAttachment } from "./file-attachment"
 
+/** Only display data crosses the bridge. No disk paths or model request are needed. */
+export interface LocalFilePreview {
+  office?: import("./workspace-file-preview").WorkspaceOfficePreviewData
+  pdf?: ArrayBuffer
+  text?: string
+  truncated?: boolean
+  unavailable?: string
+}
+
 /** Card position includes direct images. A label alone never grants file access. */
 export interface SentDocumentQuery {
   position: number
@@ -8,6 +17,7 @@ export interface SentDocumentQuery {
 }
 
 export interface SentDocument {
+  preview?: LocalFilePreview
   file: FileAttachment
   /** Local-only images omitted from the model submission. */
   figures?: PreviewFigure[]

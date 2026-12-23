@@ -1,11 +1,11 @@
 import type { AttachmentQaApi, AttachmentQaTarget } from "../../../shared/attachment-qa"
+import { botOnDemandEnabled } from "./attachment-write-rollout"
 import { useLayoutEffect, useRef } from "react"
 import {
   automaticFigureCount,
-  hasNarrowedAttachmentSelection,
-  type AttachmentSelection
+  hasNarrowedAttachmentSelection
 } from "../../../shared/attachment-selection"
-import type { FileAttachment } from "../../../shared/file-attachment"
+import { readableAttachmentName, type FileAttachment } from "../../../shared/file-attachment"
 import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 
 // Only the live card has a proof. Never recover one from a persisted descriptor,
@@ -16,19 +16,13 @@ export function rememberQaImport(file: FileAttachment, ticket: FileJobTicket, sc
   if (
     window.api.file?.attachmentQa &&
     scope.entry &&
-    scope.entry !== "bot-new" &&
+    (scope.entry !== "bot-new" || (scope.kind === "bot" && scope.botId &&
+      file.botDocumentVersion === 2 && file.deferredDocument && file.botInlineReader)) &&
     scope.fairText &&
-    (scope.kind === "bot" || file.inlineAvailable) &&
+    (scope.kind === "bot" || file.inlineAvailable || file.deferredDocument) &&
     !file.fileInfoOnly
   )
     proofs.set(file, ticket)
-}
-
-export function changeDocumentSelection(file: FileAttachment, selection: AttachmentSelection) {
-  const next = { ...file, selection }
-  const ticket = proofs.get(file)
-  if (ticket) proofs.set(next, ticket)
-  return next
 }
 
 export function releaseQaImports(
@@ -53,15 +47,26 @@ export function useDocumentImports(owner: string, files: readonly FileAttachment
   }, [owner, files])
 }
 
-// A typed @path can be imported during submit. Only cards already presented
-// in the composer may request more than the direct excerpt.
+// Only live deferred imports may use this path. A label restored from storage
+// or undo has no authority to send a document, even as a direct excerpt.
+export function assertLiveDeferredImports(files: readonly FileAttachment[]) {
+  for (const file of files) {
+    if (file.deferredDocument && (!file.attachmentId || proofs.get(file)?.attachmentId !== file.attachmentId))
+      throw new Error("文档原件已失效，草稿已保留。请移除后重新添加。")
+  }
+}
+
 const maxAutomaticDocuments = 8
 
 function eligibleDocumentTickets(files: readonly FileAttachment[], shown = files) {
   if (hasNarrowedAttachmentSelection(files)) return []
   // Rank by the visible draft, even when submission parts reorder inline anchors.
   const submitted = new Set(files)
-  return shown.flatMap((file) => {
+  // A typed @path is first imported during submit. Unlike legacy excerpts,
+  // deferred cards need a live proof even if they haven't rendered yet.
+  const candidates = shown === files ? shown :
+    [...shown, ...files.filter(file => file.deferredDocument && !shown.includes(file))]
+  return candidates.flatMap((file) => {
     const ticket = proofs.get(file)
     const selection = file.selection
     if (
@@ -86,7 +91,25 @@ function eligibleDocumentTickets(files: readonly FileAttachment[], shown = files
 
 export function documentTickets(files: readonly FileAttachment[], shown = files) {
   const tickets = eligibleDocumentTickets(files, shown)
-  return tickets.slice(0, maxAutomaticDocuments)
+  // Main excludes complete small texts before enforcing the automatic limit.
+  // Trimming here would silently change the ninth document's delivery.
+  return files.some(file => file.deferredDocument) ? tickets : tickets.slice(0, maxAutomaticDocuments)
+}
+
+/** Check the live import before projecting any selections onto the real send. */
+export function assertBotDocumentSubmission(
+  files: readonly FileAttachment[], entry: "bot-new" | "bot-group" | "bot-private"
+) {
+  assertLiveDeferredImports(files)
+  for (const file of files) {
+    if (!file.deferredDocument && file.botDocumentVersion !== 2) continue
+    const original = file.selectionEntry
+    if (!file.deferredDocument || file.botDocumentVersion !== 2 || !file.botInlineReader ||
+        !file.botInputId || file.filePath || !file.selection || file.selection.entry !== original ||
+        (original !== entry && original !== "bot-new") ||
+        !botOnDemandEnabled(entry) || !botOnDemandEnabled(original))
+      throw new Error("当前聊天无法核实按需文档的发送范围，草稿已保留。请移除后重新添加。")
+  }
 }
 
 export function withBotDocumentScope(
@@ -105,12 +128,13 @@ export function withBotDocumentScope(
 }
 
 export function documentBatchWarning(files: readonly FileAttachment[]) {
+  if (files.some(file => file.deferredDocument)) return
   const overflow = eligibleDocumentTickets(files).slice(maxAutomaticDocuments)
   if (!overflow.length) return
   const ids = new Set(overflow.map((ticket) => ticket.attachmentId))
   const names = files.flatMap((file, index) =>
     file.attachmentId && ids.has(file.attachmentId)
-      ? [`第 ${index + 1} 份「${file.filename}」`]
+      ? [`第 ${index + 1} 份「${readableAttachmentName(file.filename)}」`]
       : []
   )
   return `一次最多可继续查阅 ${maxAutomaticDocuments} 份文档。${names.slice(0, 2).join("、")}${names.length > 2 ? `等 ${names.length} 份` : ""}仅随本次消息发送，需要追问时请单独添加。`

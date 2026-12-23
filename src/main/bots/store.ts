@@ -4,7 +4,8 @@ import {
   MAX_CHAT_IMAGE_REFERENCES,
   attachmentFallbackText,
   attachmentFileLimitError,
-  attachmentSourceBudgetError
+  attachmentSourceBudgetError,
+  readableAttachmentName
 } from "../../shared/file-attachment"
 import { admittedWorkDelivery } from "./work-result-settlement"
 import { isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
@@ -26,7 +27,10 @@ import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBot
 import type { FileAttachment } from "../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { enabledSelectionEntry } from "../draft-excerpts"
-import { assertBotParts, botReaderOwner, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, frozenBotInputs, groupAttachmentQuestion, privateAttachmentQuestion, selectedBotFiles, textBotFileBlock } from "./attachment-delivery"
+import { documentToolsFor } from "../models/document-tools"
+import { assertActiveBotDraft } from "./draft-session"
+import { deferredBotInput, deferredPlan, DeferredBotPlans, hasDeferredDirectory, invalidPlan, matchesReader } from "./deferred-plans"
+import { assertBotParts, botReaderOwner, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, fitBotProjections, frozenBotInputs, groupAttachmentQuestion, privateAttachmentQuestion, selectedBotFiles, textBotFileBlock } from "./attachment-delivery"
 import { botTaskParts, botV2InputIds, compileBotParts } from "./input-images"
 import type { BotAttachmentDelivery, BotAttachmentPreflight } from "../../shared/bots/contracts"
 import {
@@ -465,23 +469,51 @@ function messageCardOrder<T extends { id: string }>(
 /** Only the common, user-selected upper bound belongs on a shared preview. */
 function previewLocations(files: BotInputFile[], scope?: AttachmentDeliveryScope) {
   const choices = scope?.textPlan?.selections
-  if (!choices?.length) return files
-  const locations = new Map(choices.map(choice => [choice.inputId, choice.location]))
+  const locations = new Map(choices?.map(choice => [choice.inputId, choice]))
   return files.map(file => {
-    const selectionLocation = locations.get(file.id)
-    return selectionLocation ? { ...file, selectionLocation } : file
+    const choice = locations.get(file.id)
+    if (!choice && deferredBotInput(file)) throw invalidPlan()
+    if (!choice) return file
+    const { text } = choice.selection
+    // Rebuild a narrowed preview from the persisted selection, never a renderer request.
+    const shown = !deferredBotInput(file) && (text === "auto" || text === "all")
+      ? file : selectedBotFiles([file], [choice], true).files[0]
+    return { ...shown, selectionLocation: choice.location }
   })
+}
+
+function groupFileName(file: BotInputFile) {
+  return file.attachment?.botDocumentVersion === 2
+    ? readableAttachmentName(file.file.filename) : file.file.filename
+}
+
+// A saved mention offset belongs to the exact displayed row. Older rows used raw names.
+// Compare the whole layout so control characters in authored prose cannot alter the choice.
+function displayedGroupNames(
+  display: string,
+  parts: readonly import("../../shared/attachment-message-v2").AttachmentPartV2[],
+  names: { id: string; raw: string; label: string }[]
+) {
+  const labels = new Map(names.map(file => [file.id, file.label]))
+  if (names.every(file => file.label === file.raw)) return labels
+  const clean = parts.map(part => part.type === "text"
+    ? part.text : "📎 " + labels.get(part.attachmentId)).join("")
+  return display === clean ? labels : new Map(names.map(file => [file.id, file.raw]))
 }
 
 function groupInputNames(names: unknown, parts: unknown, display: string) {
   if (!names) return {}
-  const labels = JSON.parse(String(names)) as { id: string; filename: string | null; infoOnly?: number }[]
+  const labels = JSON.parse(String(names)) as { id: string; filename: string | null; version?: number; infoOnly?: number }[]
   const layout: import("../../shared/attachment-message-v2").AttachmentPartV2[] | undefined =
     parts ? JSON.parse(String(parts)) : undefined
   const files = messageCardOrder(labels, layout)
-  const inputFileNames = files.map(file => file.filename)
-  if (!inputFileNames.length || !inputFileNames.every((name): name is string =>
+  const rawNames = files.map(file => file.filename)
+  if (!rawNames.length || !rawNames.every((name): name is string =>
     typeof name === "string" && !!name && !/[\\/\0\r\n]/.test(name))) return {}
+  const displayed = displayedGroupNames(display, layout ?? [], rawNames.map((raw, i) => ({
+    id: files[i].id, raw, label: files[i].version === 2 ? readableAttachmentName(raw) : raw
+  })))
+  const inputFileNames = files.map(file => displayed.get(file.id)!)
   const inputFileInfoPositions = files.flatMap((file, index) => file.infoOnly === 1 ? [index] : [])
   // Only mark labels reconstructed from the persisted editor layout. Never match user prose.
   const starts: number[] = []
@@ -582,25 +614,129 @@ export class BotStore {
     this.checkAttachmentText(bot, endpoint, images, files, question.length)
   }
 
+  private readonly deferredPlans = new DeferredBotPlans()
+
+  setDeferredCleanup(reclaim: (() => Promise<void>) | undefined) {
+    this.deferredPlans.reclaim = reclaim
+  }
+
+  clearDeferredAttachments(ids?: string[]) {
+    this.deferredPlans.release(ids)
+  }
+
+  /** A skill retry must go through enqueue's canonical receipt comparison
+   * without reading its prior draft. Fresh sends require a live picker grant. */
+  shouldVerifySkillDraft(files: BotInputFile[], requestId: string) {
+    if (!files.some(deferredBotInput)) return true
+    if (this.rows("SELECT 1 FROM bot_tasks WHERE request_id=?", [requestId]).length) return false
+    this.assertDraftAvailable(files)
+    return true
+  }
+
+  /** Reject re-authorizing a submitted draft. Archive pruning and a separate
+   * renderer draft cannot turn a sent selection back into a whole document. */
+  assertDraftAvailable(files: BotInputFile[], groupId?: string, commit?: AttachmentDeliveryScope) {
+    const ids = files.filter(deferredBotInput).map(file => file.id)
+    if (!ids.length) return
+    for (const id of ids) assertActiveBotDraft(id, !!commit)
+    const table = groupId ? "bot_group_image_inputs" : "bot_input_files"
+    const where = "id IN (SELECT value FROM json_each(?)) AND json_type(payload,'$.submitted') IS NULL"
+    const args = [JSON.stringify(ids)]
+    const count = commit
+      ? this.db.run(`UPDATE ${table} SET payload=json_set(payload,'$.submitted',1) WHERE ${where}`, args)
+        .getRowsModified()
+      : this.rows(`SELECT id FROM ${table} WHERE ${where}`, args).length
+    if (count !== ids.length) throw invalidPlan()
+    if (!commit) return
+    // Publish only the selected payload. The original becomes unreferenced
+    // inside the same transaction, including for a shared group receipt.
+    const column = groupId ? "$.file.filePath" : "$.filePath"
+    for (const id of ids) {
+      const choice = commit.textPlan?.selections?.find(item => item.inputId === id)
+      if (!choice?.deferredProjection) throw invalidPlan()
+      const path = this.deferredPlans.restrictedPath(choice.deferredProjection)
+      if (!path) continue
+      const original = files.find(file => file.id === id)!
+      // A group card is read without loading per-recipient projections. Keep the
+      // display bit outside the signed draft and commit it with the selected path.
+      const info = groupId && choice.deferredProjection.fileInfoOnly ? ",'$.submittedInfoOnly',1" : ""
+      const update = this.db.run(`UPDATE ${table} SET payload=json_set(payload,'${column}',?${info})
+        WHERE id=? AND json_extract(payload,'${column}')=? AND json_extract(payload,'$.blockHash')=?`,
+        [path, id, original.file.filePath, original.blockHash!])
+      if (update.getRowsModified() !== 1) throw invalidPlan()
+    }
+    this.deferredPlans.release(ids)
+  }
+
+  private deferredTarget(bot: BotDefinition, work: BotWorkItem | null, groupId: string | undefined,
+    files: BotInputFile[], request: Pick<BotAttachmentPreflight, "userText" | "selections">,
+    newSkillWork = false) {
+    if (!this.attachmentEndpoint || bot.hostId !== "local" || bot.archived || bot.deleting) throw invalidPlan()
+    checkDesktopFileLimits(files)
+    this.assertDraftAvailable(files, groupId)
+    // A new desktop skill work only gets its ID inside createWork. Its private
+    // draft preflight must still match the newly resolved endpoint exactly.
+    return deferredPlan(files, request, bot.id, newSkillWork ? undefined : work?.id, groupId, botReaderOwner(),
+      images => this.attachmentEndpoint!(bot, work, images))
+  }
+
+  async prepareDeferredAttachments(input: BotAttachmentPreflight, signal: AbortSignal,
+    current: () => ReturnType<BotStore["preflightAttachmentSources"]>) {
+    const { files, bots, work } = current()
+    if (input.displayOnly || !files.some(deferredBotInput)) return
+    const errors: string[] = []
+    for (const bot of bots) {
+      try {
+        const plan = this.deferredTarget(bot, work, input.groupId, files, input)
+        const budget = plan.question
+          ? this.attachmentTextBudget?.(plan.endpoint, plan.images, input.userText.length) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
+          : MAX_ATTACHMENT_TOTAL_CHARS
+        const reserved = input.excerpts?.reduce((sum, e) => sum + e.content.length, 0) ?? 0
+        await this.deferredPlans.prepare(plan, signal, () => {
+          signal.throwIfAborted()
+          const now = current()
+          const recipient = now.bots.find(item => item.id === bot.id)
+          if (!recipient || now.bots.length !== bots.length ||
+              this.deferredTarget(recipient, now.work, input.groupId, now.files, input).key !== plan.key)
+            throw invalidPlan()
+        }, Math.min(budget, MAX_ATTACHMENT_TOTAL_CHARS) - reserved)
+      } catch (error) {
+        signal.throwIfAborted()
+        const message = error instanceof Error && !("path" in error || "syscall" in error)
+          ? error.message : "原附件已不可用，请重新添加。"
+        errors.push(bot.name + "：" + message)
+      }
+    }
+    if (errors.length) throw new BotError("CONFLICT", errors.join("\n"))
+  }
+
   private planBotAttachments(bot: BotDefinition, work: BotWorkItem | null, files: BotInputFile[],
     userText: string, allowTextOnly?: boolean, excerpts?: BotAttachmentPreflight["excerpts"], displayOnly = false,
-    submission?: Pick<import("../../shared/bots/contracts").BotAttachmentSubmission, "parts" | "userText" | "selections">) {
+    submission?: Pick<import("../../shared/bots/contracts").BotAttachmentSubmission, "parts" | "userText" | "selections">,
+    groupId?: string, newSkillWork = false) {
     if (excerpts?.length && (!work || work.source || work.audienceKey !== "desktop"))
       throw new BotError("CONFLICT", "附件摘要不属于目标工作")
     if (bot.archived || bot.deleting || !this.attachmentEndpoint)
       throw new BotError("CONFLICT", "Bot 或模型不可用，请重新选择")
-    const projected = selectedBotFiles(files, submission?.selections)
+    const originals = files
+    const deferred = files.some(deferredBotInput) && submission
+      ? this.deferredTarget(bot, work, groupId, files, submission, newSkillWork) : undefined
+    const projected = selectedBotFiles(files, submission?.selections, false,
+      deferred ? this.deferredPlans.resolve(deferred, displayOnly) : undefined)
     files = projected.files
     if (!displayOnly && botPreviewBudget(files) > MAX_MODEL_REQUEST_IMAGE_BYTES)
       throw new BotError("CONFLICT", "草稿图片累计超过 24 MiB，请调整附件后重试")
     checkDesktopFileLimits(files, excerpts)
     const images = files.reduce((sum, file) => sum + botInputImageCount(file), 0)
-    const endpoint = this.attachmentEndpoint(bot, work, images > 0)
+    const endpoint = deferred?.endpoint ?? this.attachmentEndpoint(bot, work, images > 0)
     if (files.some(file => file.attachment?.fairText)) {
       // Private mentions are removed for the authored-question check only. Reserve
       // the same space as preflight for the complete text that will go on the wire.
       const chars = submission?.userText.length ?? userText.length
       const budget = this.attachmentTextBudget?.(endpoint, images, chars) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
+      if (deferred && !displayOnly) fitBotProjections(originals, projected,
+        Math.min(MAX_ATTACHMENT_TOTAL_CHARS, budget) - (excerpts ?? []).reduce((sum, e) => sum + e.content.length, 0),
+        endpoint.capability !== "vision", deferred, submission?.parts)
       return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts, budget,
         submission?.parts, projected.selections)
     }
@@ -2342,7 +2478,8 @@ export class BotStore {
                     ...(assignment !== goal ? { routingNoteLength: goal.length } : {}) }
                 }
               : { kind: "user" },
-            mockSource
+            mockSource,
+            !source && !!input.explicitSkill
           )
           return { work: this.getWork(bot.id, id), task }
         },
@@ -3254,7 +3391,15 @@ export class BotStore {
         const projection = this.inputProjection(row)
         if (projection === null) throw new BotError("CONFLICT", "交办来源尚未获准，请重新发送")
         const origin = JSON.parse(String(row.origin_json || "{}")) as BotTaskOrigin
-        let text = this.replyInputBody(projection ?? String(row.message), origin, true)
+        // The prepared V2 prompt includes provider-only passages and image
+        // slots. A separate work request is entitled only to the authored
+        // message and the inputs admitted by the explicit transfer decision.
+        const structured = origin.kind === "user" && origin.attachmentSubmission?.parts &&
+          origin.attachmentDelivery?.textPlan?.selections?.some(item => item.deferredProjection)
+        const body = structured
+          ? origin.attachmentDisplayAdmitted || origin.explicitSkill ? String(row.message) : ""
+          : projection ?? String(row.message)
+        let text = this.replyInputBody(body, origin, true)
         // Files cross workspaces only through the verified input-file grant below the routing note.
         if (origin.kind === "user" && origin.inputFileIds?.length) {
           for (const file of this.inputFiles(source.botId, origin.inputFileIds)) {
@@ -4036,22 +4181,67 @@ export class BotStore {
     })
   }
 
-  /** Called only for the unpublished input id held by a main-process file job. */
+  /** Accepted drafts outlive file_job_pending, but their registration is local
+   * to one login and process. Run before the startup sweep or on revocation. */
+  releaseInactiveBotDrafts(inputId?: string): boolean {
+    const filter = `${inputId === undefined ? "" : "id=? AND "}
+      json_extract(payload,'$.attachment.botDocumentVersion')=2
+      AND json_extract(payload,'$.attachment.deferredDocument')=1
+      AND json_type(payload,'$.submitted') IS NULL`
+    const rows = this.rows(`SELECT id,bot_id,NULL AS group_id,json_extract(payload,'$.workId') AS work_id
+      FROM bot_input_files WHERE ${filter}
+      UNION ALL SELECT id,NULL,group_id,NULL FROM bot_group_image_inputs WHERE ${filter}`,
+      inputId === undefined ? [] : [inputId, inputId])
+    let released = false
+    for (const row of rows) {
+      const id = String(row.id)
+      try { assertActiveBotDraft(id) }
+      catch {
+        if (this.discardUnacceptedFileJob(String(row.bot_id ?? row.group_id),
+          row.group_id == null ? undefined : String(row.group_id), id,
+          row.work_id == null ? undefined : String(row.work_id))) released = true
+      }
+    }
+    return released
+  }
+
+  private referencedInput(id: string, groupId?: string) {
+    return groupId
+      ? this.rows("SELECT 1 FROM bot_group_message_images WHERE group_id=? AND instr(inputs_json,?)>0 LIMIT 1",
+        [groupId, id]).length > 0
+      : this.rows(`SELECT 1 FROM bot_exchange_records WHERE instr(origin_json,?)>0
+          UNION ALL SELECT 1 FROM bot_work_commands WHERE instr(receipt,?)>0 LIMIT 1`, [id, id]).length > 0
+  }
+
+  assertPreviewDraft(files: BotInputFile[], groupId?: string) {
+    this.assertDraftAvailable(files, groupId)
+    // V1 did not mark inputs submitted. A sent document must use its message
+    // projection even when the caller still knows its old draft input id.
+    for (const file of files) {
+      if (file.attachment && !file.attachment.image && !deferredBotInput(file) &&
+          this.referencedInput(file.id, groupId)) throw invalidPlan()
+    }
+  }
+
+  /** A late rollback or expiry cannot remove a submitted or transferred input. */
   discardUnacceptedFileJob(botId: string, groupId: string | undefined, id: string, workId?: string, snapshot?: string): boolean {
     return this.transaction(() => {
       if (groupId) {
-        const row = this.rows("SELECT group_id,json_extract(payload,'$.file.filePath') AS path FROM bot_group_image_inputs WHERE id=?", [id])[0]
-        if (row && (row.group_id !== groupId || (snapshot && row.path !== snapshot))) return false
-        if (this.rows("SELECT 1 FROM bot_group_message_images WHERE group_id=? AND instr(inputs_json,?)>0 LIMIT 1",
-          [groupId, id]).length) return false
+        const row = this.rows(`SELECT group_id,json_extract(payload,'$.file.filePath') AS path,
+          json_type(payload,'$.submitted') AS submitted FROM bot_group_image_inputs WHERE id=?`, [id])[0]
+        if (row && (row.submitted || row.group_id !== groupId || (snapshot && row.path !== snapshot))) return false
+        if (this.referencedInput(id, groupId)) return false
         this.db.run("DELETE FROM bot_group_image_inputs WHERE id=? AND group_id=?", [id, groupId])
       } else {
-        const row = this.rows("SELECT bot_id, json_extract(payload,'$.workId') AS work_id, json_extract(payload,'$.filePath') AS path FROM bot_input_files WHERE id=?", [id])[0]
-        if (row && (row.bot_id !== botId || (row.work_id ?? undefined) !== workId || (snapshot && row.path !== snapshot))) return false
-        if (this.rows("SELECT 1 FROM bot_exchange_records WHERE instr(origin_json,?)>0 LIMIT 1", [id]).length)
-          return false
+        const row = this.rows(`SELECT bot_id, json_extract(payload,'$.workId') AS work_id,
+          json_extract(payload,'$.filePath') AS path, json_type(payload,'$.submitted') AS submitted
+          FROM bot_input_files WHERE id=?`, [id])[0]
+        if (row && (row.submitted || row.bot_id !== botId || (row.work_id ?? undefined) !== workId ||
+            (snapshot && row.path !== snapshot))) return false
+        if (this.referencedInput(id)) return false
         this.db.run("DELETE FROM bot_input_files WHERE id=? AND bot_id=?", [id, botId])
       }
+      this.deferredPlans.release([id])
       return true
     })
   }
@@ -4145,10 +4335,10 @@ export class BotStore {
       WHERE i.group_id=? AND i.message_id=? AND m.author_bot_id IS NULL`, [groupId, messageId])[0]
     const files = row ? this.groupImageInputs(groupId, JSON.parse(String(row.inputs_json))) : []
     const ordered = messageCardOrder(files, row?.parts_json ? JSON.parse(String(row.parts_json)) : undefined)
-    if (purpose !== "document") return ordered.filter(hasBotInputImages)
     const scope = this.rows(`SELECT scope_json FROM bot_group_attachment_attempts
       WHERE group_id=? AND message_id=? AND attempt=1 LIMIT 1`, [groupId, messageId])[0]
-    return previewLocations(ordered, scope && JSON.parse(String(scope.scope_json)))
+    const previews = previewLocations(ordered, scope && JSON.parse(String(scope.scope_json)))
+    return purpose === "document" ? previews : previews.filter(hasBotInputImages)
   }
 
   groupImagesForTask(task: BotTask): BotInputFile[] {
@@ -4200,19 +4390,46 @@ export class BotStore {
     // Saved mention positions refer to the displayed row, including file labels.
     // Remove only verified labels and identity ranges, never a literal @name.
     const inputs = this.groupImagesForTask(task)
+    const names = displayedGroupNames(row.text, parts, inputs.map(file => ({
+      id: file.id, raw: file.file.filename, label: groupFileName(file)
+    })))
     const ranges: { start: number; end: number }[] = [...mentions]
     let visible = ""
     for (const part of parts) {
       if (part.type === "text") visible += part.text
       else {
-        const file = inputs.find(input => input.id === part.attachmentId)
-        if (!file) return ""
+        const name = names.get(part.attachmentId)
+        if (!name) return ""
         const start = visible.length
-        visible += "📎 " + file.file.filename
+        visible += "📎 " + name
         ranges.push({ start, end: visible.length })
       }
     }
     return visible === row.text ? groupAttachmentQuestion(visible, ranges.sort((a, b) => a.start - b.start)) : ""
+  }
+
+  /** Unlike a frozen legacy direct send, a directory may never silently
+   * pin a superseded Bot model. Repeat the live grant checks on queue
+   * admission, each tool lookup and every call into the model. */
+  checkDeferredRoute(task: BotTask, files: BotInputFile[]) {
+    const { origin, botId, workId } = task
+    if (!files.some(deferredBotInput)) return
+    if (task.mockSource || (origin.kind !== "user" && origin.kind !== "group")) throw invalidPlan()
+    const scope = origin.attachmentDelivery
+    const bot = this.getBot(botId)
+    const work = workId ? this.getWork(botId, workId) : null
+    if (!this.attachmentEndpoint || !scope?.routeFingerprint || !scope.textPlan?.selections ||
+        bot.archived || bot.deleting || bot.hostId !== "local" ||
+        (work && (work.threadId !== task.threadId || work.source || work.audienceKey !== "desktop" ||
+          work.deletionPending || work.deletionCommitted ||
+          (work.conversation && work.conversation.state !== "bound")))) throw invalidPlan()
+    const plan = deferredPlan(files, { selections: scope.textPlan.selections, userText: "" }, botId,
+      workId, origin.kind === "group" ? origin.groupId : undefined, botReaderOwner(),
+      images => this.attachmentEndpoint!(bot, work, images))
+    const { endpoint } = plan
+    if (endpoint.modelId !== scope.modelId || endpoint.routeFingerprint !== scope.routeFingerprint ||
+        endpoint.capability !== scope.capability || (hasDeferredDirectory(scope) && plan.direct))
+      throw invalidPlan()
   }
 
   private latestDocumentTurn(run: BotTask, preview: boolean) {
@@ -4266,22 +4483,35 @@ export class BotStore {
     if (!owner) return
     const files = origin.kind === "group" ? this.groupImagesForTask(source)
       : this.inputFiles(bot.id, origin.inputFileIds ?? [])
+    const deferred = files.some(deferredBotInput)
+    let projected: readonly BotInputFile[] = files
+    if (deferred) {
+      try {
+        this.checkDeferredRoute(source, files)
+        projected = frozenBotInputs(source, files)
+      } catch { return }
+    }
     const positions = parts.flatMap(part => part.type === "attachment" ? [part.attachmentId] : [])
     const documents = positions.flatMap((id, index) => {
       const choice = selections.find(item => item.inputId === id)?.selection
-      if (!choice?.inline || choice.entry !== entry || choice.text !== "auto" || choice.figures.length)
-        return []
-      const file = files.find(item => item.id === id)
-      if (file?.attachment?.botInlineReader !== owner(id) || file.workId !== run.workId ||
+      if (!choice?.inline || (choice.entry !== entry && !(deferred && choice.entry === "bot-new")) ||
+          choice.text !== "auto" || choice.figures.length) return []
+      const file = projected.find(item => item.id === id)
+      if (!file?.attachment || !matchesReader(file, owner) || file.workId !== run.workId ||
           file.attachment.fileInfoOnly || file.attachment.filePath) return []
-      return [{ file, position: index + 1 }]
+      return [{ file, position: index + 1, legacyWord: file.attachment.botInlineReader === owner(id) }]
     })
     if (!documents.length || documents.length > 8 ||
         documents.length !== selections.filter(item => item.selection.inline).length) return
+    const current = source.id === run.id && deferred && !preview
+      ? positions.flatMap(id => projected.find(item => item.id === id)?.attachment ?? []) : []
     return { id: source.id, threadId: run.threadId, modelId: scope.modelId, groupReply: kind === "group",
+      botCurrentBatch: current.length === positions.length ? current : undefined,
       // Positions also include detached excerpt-* cards absent from the input-file table.
       incompleteBatch: positions.length > documents.length + files.filter(isBotImageInput).length,
-      routeFingerprint: scope.routeFingerprint, vision: scope.capability === "vision", documents }
+      routeFingerprint: scope.routeFingerprint,
+      vision: scope.capability === "vision" && (!deferred || documentToolsFor(scope.modelId) === "image"),
+      documents }
   }
 
   groupOriginalForTask(task: BotTask, inputId: string): BotInputFile {
@@ -4311,6 +4541,7 @@ export class BotStore {
       throw new BotError("INVALID_INPUT", "附件不属于当前 Bot，或原附件已不可用")
     return rows.map(row => {
       const { attachment, blockHash, workId, ...file } = JSON.parse(String(row.payload))
+      delete file.submitted
       return { id: String(row.id), botId: String(row.bot_id), file, ...(attachment ? { attachment, blockHash } : {}), ...(workId ? { workId } : {}) }
     })
   }
@@ -4332,7 +4563,8 @@ export class BotStore {
     const parts = origin.attachmentSubmission?.parts
     if (purpose !== "document") {
       const excerptIds = origin.attachmentSubmission?.excerpts?.map(e => "excerpt-" + e.position) ?? []
-      return messageCardOrder(files.filter(hasBotInputImages), parts, [...ids, ...excerptIds])
+      const ordered = messageCardOrder(files, parts, [...ids, ...excerptIds])
+      return previewLocations(ordered, origin.attachmentDelivery).filter(hasBotInputImages)
     }
     if (files.some(file => hasBotInputImages(file) && !visual.has(file.id))) return []
     // Excerpt-only drafts consume a card position but never grant access to an original.
@@ -4356,7 +4588,7 @@ export class BotStore {
     // A skill dispatched from the private composer may retain its original private receipt.
     if (file.workId !== workId && !(workId && !file.workId && JSON.parse(String(row.origin_json)).explicitSkill))
       throw new BotError("INVALID_INPUT", "此附件不属于当前会话")
-    return file
+    return previewLocations([file], JSON.parse(String(row.origin_json)).attachmentDelivery)[0]
   }
 
   desktopInputFiles(botId: string, ids: readonly string[], workId?: string): BotInputFile[] {
@@ -4553,8 +4785,10 @@ export class BotStore {
     }).map(file => file.id) : botV2InputIds(task, files, body ?? "", compiledBody) ?? retainedInputFileIds(files, body ?? "", task)
     // Submission identity survives for display and retry. It does not grant access to opaque bytes.
     // Images still need internal approval after hooks. Tools check restrictBotOriginal independently.
+    const allowedFigures = new Set(origin.attachmentDelivery?.textPlan?.selections
+      ?.filter(item => item.deferredProjection?.embeddedImageCount).map(item => item.inputId))
     const excluded = new Set(files.filter(file => restrictBotOriginal(file) &&
-      (routing || !hasBotInputImages(file))).map(file => file.id))
+      (routing || (!hasBotInputImages(file) && !allowedFigures.has(file.id)))).map(file => file.id))
     const allowedInputFileIds = admitted.filter(id => !excluded.has(id))
     this.transaction(() => {
       this.db.run("UPDATE bot_tasks SET origin_json=?,work_review_prepared=? WHERE id=?",
@@ -4696,6 +4930,7 @@ export class BotStore {
         origin.attachmentSubmission?.parts && origin.attachmentDelivery?.textPlan &&
         !selectedMainBotSkill(task) && this.hasWorkUserRequest(taskId)) {
       const files = this.inputFiles(task.botId, origin.inputFileIds ?? [])
+      this.checkDeferredRoute(task, files)
       for (const file of frozenBotInputs(task, files)) {
         if (selected.includes(file.id) && canRequestWorkOriginal(task, file) &&
             origin.attachmentSubmission.parts.some(p => p.type === "attachment" && p.attachmentId === file.id))
@@ -4969,7 +5204,8 @@ export class BotStore {
   enqueue(
     input: SendBotMessageInput,
     origin: BotTaskOrigin = { kind: "user" },
-    mockSource?: BotMockSource
+    mockSource?: BotMockSource,
+    newSkillWork = false
   ): BotTask {
     return this.transaction(() => {
       const targetWork = input.workId ? this.getWork(input.botId, input.workId) : null
@@ -5101,8 +5337,11 @@ export class BotStore {
           ? privateAttachmentQuestion(input.message, submission.userText, mentions)
           : submission.userText
         const planned = this.planBotAttachments(bot, work, files, question,
-          submission.allowTextOnly, submission.excerpts, false, submission)
+          submission.allowTextOnly, submission.excerpts, false, submission, undefined, newSkillWork)
         assertFrozenBotRecipients(input.attachmentSubmission, [planned], files, input.message)
+        if (hasDeferredDirectory(planned.scope) && explicitSkill && (!work || input.skillDraftFromMain))
+          throw new BotError("CONFLICT", "请在 Bot 私聊中说明要交给技能处理的文件和任务，确认转交原文件后再试。")
+        this.assertDraftAvailable(files, undefined, planned.scope)
         origin = { ...origin, attachmentDelivery: planned.scope, attachmentSubmission: input.attachmentSubmission, imageAdmission: "pending" }
       }
       if (origin.kind === "user" && botHasNarrowedInput(origin.attachmentDelivery) &&
@@ -5132,7 +5371,9 @@ export class BotStore {
       }
       if (origin.kind === "user" && mentions.length) origin = { ...origin, mentions }
       if (origin.kind === "user" && inputFileIds.length) {
-        const visualInputFileIds = files.filter(hasBotInputImages).map(file => file.id)
+        const figures = origin.attachmentDelivery?.textPlan?.selections
+        const visualInputFileIds = files.filter(file => hasBotInputImages(file) ||
+          figures?.some(item => item.inputId === file.id && item.deferredProjection?.embeddedImageCount)).map(file => file.id)
         origin = { ...origin, inputFileIds, visualInputFileIds }
       }
       if (origin.kind === "user" && explicitSkill) origin = { ...origin, explicitSkill }
@@ -5362,10 +5603,13 @@ export class BotStore {
       !(current.origin.kind === "work" && current.workId)
     )
       return []
+    // A stopped-task hint is not a second delivery channel. Even after the provider
+    // acknowledged a request, prepared_input can contain the previous document body.
     const tasks = this.rows(
       `SELECT id,state,origin_json,
        CASE WHEN json_extract(origin_json,'$.attachmentDelivery') IS NOT NULL
-         AND json_extract(origin_json,'$.attachmentDeliveryConfirmed') IS NOT 1 THEN ''
+         OR json_array_length(origin_json,'$.allowedInputFileIds')>0
+         OR json_array_length(origin_json,'$.inputFileIds')>0 THEN ''
        WHEN json_extract(origin_json,'$.kind') IN ('user','work')
          AND (mock_source_json IS NULL OR (json_extract(mock_source_json,'$.transport')='im' AND json_extract(mock_source_json,'$.personal')=1))
          AND json_extract(origin_json,'$.allowedInputFileIds') IS NULL THEN ''
@@ -11830,7 +12074,9 @@ export class BotStore {
       `WITH page AS (SELECT * FROM bot_group_messages WHERE group_id=? AND ordinal${targeted ? "<=" : "<"}? ${includeQuestions ? "" : "AND question_json IS NULL"} ORDER BY ordinal DESC LIMIT 50)
        SELECT m.*, i.has_images, COALESCE(d.id,da.id,r.id,ra.id) AS exchange_id,
         ${includeQuestions ? `(SELECT json_group_array(json_object('id',s.value,'filename',json_extract(f.payload,'$.file.filename'),
-          'infoOnly',json_extract(f.payload,'$.attachment.fileInfoOnly')) ORDER BY s.key)
+          'version',json_extract(f.payload,'$.attachment.botDocumentVersion'),
+          'infoOnly',coalesce(json_extract(f.payload,'$.submittedInfoOnly'),
+            json_extract(f.payload,'$.attachment.fileInfoOnly'))) ORDER BY s.key)
           FROM json_each(i.inputs_json) s LEFT JOIN bot_group_image_inputs f ON f.group_id=i.group_id AND f.id=s.value
           WHERE m.author_bot_id IS NULL) AS input_names,
         (SELECT a.parts_json FROM bot_group_attachment_attempts a
@@ -11947,8 +12193,19 @@ export class BotStore {
   preflightAttachments(input: BotAttachmentPreflight, row?: ThreadIncarnationRow & { thread_id: string }) {
     const { files, work, bots } = this.preflightAttachmentSources(input, row)
     const question = groupAttachmentQuestion(input.userText, input.mentions)
-    return bots.map(bot => displayRecipient(this.planBotAttachments(bot, work, files, question,
-      input.allowTextOnly, input.excerpts, input.displayOnly, input)))
+    const errors: string[] = []
+    const recipients = bots.flatMap(bot => {
+      try {
+        return [displayRecipient(this.planBotAttachments(bot, work, files, question,
+          input.allowTextOnly, input.excerpts, input.displayOnly, input, input.groupId))]
+      } catch (error) {
+        if (!files.some(deferredBotInput)) throw error
+        errors.push(bot.name + "：" + (error instanceof Error ? error.message : "无法核对附件"))
+        return []
+      }
+    })
+    if (errors.length) throw new BotError("CONFLICT", errors.join("\n"))
+    return recipients
   }
 
   queryGroupAttachmentSubmission(groupId: string, requestId: string): "accepted" | "absent" {
@@ -11992,6 +12249,11 @@ export class BotStore {
         { kind: "group", groupId, messageId, groupInputFiles: true, attachmentDelivery: scope,
           ...(last.parts_json ? { attachmentParts: JSON.parse(String(last.parts_json)) } : {}) })
       this.recordGroupAttachmentAttempt(task, attempt + 1)
+      if (scope.textPlan?.selections?.some(item => item.deferredProjection)) {
+        const files = this.groupImagesForTask(task)
+        this.checkDeferredRoute(task, files)
+        frozenBotInputs(task, files)
+      }
       this.changed()
     })
   }
@@ -12071,8 +12333,9 @@ export class BotStore {
           }
           const question = groupAttachmentQuestion(submission.userText, input.mentions)
           const actual = recipients.map(id => this.planBotAttachments(this.getBot(id), null, files, question,
-            submission.allowTextOnly, undefined, false, submission))
+            submission.allowTextOnly, undefined, false, submission, group.id))
           assertFrozenBotRecipients(submission, actual, files, input.text)
+          this.assertDraftAvailable(files, group.id, actual[0].scope)
           for (const recipient of actual) scopes.set(recipient.botId, recipient.scope)
         } else if (checkImageRecipient && files.some(hasBotInputImages)) {
           for (const id of recipients) checkImageRecipient(this.getBot(id))
@@ -12089,7 +12352,7 @@ export class BotStore {
           let sourceOffset = raw.trimStart().length - raw.length
           let displayOffset = 0
           const adjusted: NonNullable<typeof input.mentions> = []
-          const labels = new Map(files.map(file => [file.id, "📎 " + file.file.filename]))
+          const labels = new Map(files.map(file => [file.id, "📎 " + groupFileName(file)]))
           activityText = raw.trim() || submission.parts.flatMap(part =>
             part.type === "attachment" ? [labels.get(part.attachmentId)] : []).join("  ")
           visibleText = ""
@@ -12116,7 +12379,8 @@ export class BotStore {
         }
         this.db.run(`INSERT INTO bot_group_message_images
           (message_id,group_id,inputs_json,request_hash,has_images) VALUES(?,?,?,?,?)`,
-          [input.requestId, group.id, images, inputHash, Number(files.some(hasBotInputImages))])
+          [input.requestId, group.id, images, inputHash, Number(files.some(hasBotInputImages) ||
+            !!submission?.selections?.some(item => item.selection.figures.length))])
       }
       // Legacy retries retain their original wire identity. A fresh message may not publish an
       // unbound picker block (including its excerpt) or derive a permission from its text.

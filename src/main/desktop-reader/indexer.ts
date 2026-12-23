@@ -1,15 +1,18 @@
 import { createHash, randomUUID } from "node:crypto"
-import { setImmediate as yieldTask } from "node:timers/promises"
 import type { Worker } from "node:worker_threads"
 import {
   attachmentFileLimitError,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
   MAX_ATTACHMENT_TOTAL_BYTES
 } from "../../shared/file-attachment"
+import type { FileAttachment } from "../../shared/file-attachment"
 import type { GrantedDocument } from "../attachment-reader/round"
 import { FILE_ATTACHMENT_PARSE_TIMEOUT_MS } from "../file-attachment-parser/protocol"
 import {
   DESKTOP_PROJECTION_VERSION,
+  wordTextVersion,
+  type WordLayer,
+  type FigureRecord,
   type IndexRequest,
   type IndexResponse
 } from "./index-projection"
@@ -36,7 +39,14 @@ function validate(files: readonly File[]) {
   }
 }
 
-async function parse(worker: Worker, file: File, signal: AbortSignal) {
+async function parse(
+  worker: Worker,
+  file: File,
+  signal: AbortSignal,
+  usage?: IndexRequest["usage"],
+  target?: IndexRequest["target"],
+  word?: WordLayer
+) {
   signal.throwIfAborted()
   const result = Promise.withResolvers<IndexResponse>()
   const abort = () => result.reject(signal.reason)
@@ -48,15 +58,20 @@ async function parse(worker: Worker, file: File, signal: AbortSignal) {
   try {
     // Never detach the retained original or send unrelated bytes from a pooled Buffer.
     const bytes = Uint8Array.from(file.bytes)
-    worker.postMessage({ name: file.name, bytes } satisfies IndexRequest, [bytes.buffer])
+    worker.postMessage({ name: file.name, bytes, usage, target, word } satisfies IndexRequest, [
+      bytes.buffer
+    ])
     const response = await result.promise
     if (performance.now() > deadline) throw new Error("附件索引超时，请缩小范围")
-    if ("error" in response)
-      throw new Error(
-        response.error === "limit"
-          ? "附件索引超过安全上限，请缩小范围"
-          : "无法核实附件正文或图片，请检查格式、编码、隐藏内容或选择其他文件"
-      )
+    if ("error" in response) {
+      if (response.error === "changed") throw new Error("附件内容已变更，请重新添加")
+      if (response.error === "limit") throw new Error("附件索引超过安全上限，请缩小范围")
+      if (target)
+        throw new UnavailableFigure(
+          response.error === "dimensions" ? "尺寸超限" : "无法核实原件或解码图片"
+        )
+      throw new Error("无法核实附件正文或图片，请检查格式、编码、隐藏内容或选择其他文件")
+    }
     return response
   } finally {
     clearTimeout(timer)
@@ -65,76 +80,102 @@ async function parse(worker: Worker, file: File, signal: AbortSignal) {
   }
 }
 
-// Only cache raw parser output. Each consumer must restore and verify its own
-// bytes first and receives a new document revision, round and cursor state.
-type Parsed = Exclude<IndexResponse, { error: string }>
-const parsedLimit = 16 * 1024 * 1024
-const parsed = new Map<string, { result: Parsed; size: number; timer: NodeJS.Timeout }>()
+export class UnavailableFigure extends Error {}
 
-function evict(key: string) {
-  const previous = parsed.get(key)
-  if (previous) clearTimeout(previous.timer)
-  parsed.delete(key)
+export type DeferredIndex = {
+  legacyWord?: boolean
+  word?: WordLayer
+  usage: NonNullable<IndexRequest["usage"]>
+  load(signal: AbortSignal): Promise<Uint8Array>
+  check(): void
 }
 
-function remember(key: string, result: Parsed) {
-  const { passages, figures, missing } = result.projection
-  let size = 1024
-  for (const p of passages) size += 192 + (p.text.length + p.location.length) * 2
-  for (const f of figures) size += 128 + f.webp.byteLength
-  for (const note of missing) size += 128 + note.length * 2
-  if (size > parsedLimit) return
-  evict(key)
-  for (const old of parsed.keys()) {
-    if (parsed.size < 4 && Array.from(parsed.values()).reduce((n, v) => n + v.size, size) <= parsedLimit) break
-    evict(old)
-  }
-  const timer = setTimeout(() => evict(key), 45000)
-  timer.unref()
-  parsed.set(key, { result, size, timer })
-}
-
-async function keyOf(file: File, signal: AbortSignal) {
-  const hash = createHash("sha256")
-  const step = 1024 * 1024
-  for (let i = 0; i < file.bytes.length; i += step) {
-    if (i) await yieldTask()
-    signal.throwIfAborted()
-    hash.update(file.bytes.subarray(i, i + step))
-  }
-  return JSON.stringify([DESKTOP_PROJECTION_VERSION, file.name, hash.digest("hex")])
-}
-
-/** The desktop session owner reserves the single active group and verifies authority.
- * This adapter only sees the retained bytes. No original or filesystem path is returned. */
-export async function indexDesktopDocuments(files: readonly File[], signal: AbortSignal, reuse = false) {
-  signal.throwIfAborted()
-  validate(files)
-  const key = reuse && files.length === 1 ? await keyOf(files[0], signal) : undefined
-  const hit = key ? parsed.get(key)?.result : undefined
+async function withWorker<T>(
+  signal: AbortSignal,
+  run: (worker: Worker, parsing: AbortSignal) => Promise<T>
+) {
   const { default: launch } = await import("./index-worker?nodeWorker")
   signal.throwIfAborted()
-  const worker = hit ? undefined : launch({
+  const worker = launch({
     name: "desktop-attachment-index",
     resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 }
   })
   // Keep the error listener until termination, including cancellation between jobs.
   const failed = new AbortController()
   const fail = () => failed.abort(new Error("附件索引任务异常结束"))
-  worker?.on("error", fail)
-  worker?.once("exit", fail)
+  worker.on("error", fail)
+  worker.once("exit", fail)
   const parsing = AbortSignal.any([signal, failed.signal])
-  const documents: (GrantedDocument & { textComplete: boolean })[] = []
+  try {
+    return await run(worker, parsing)
+  } finally {
+    await worker.terminate()
+  }
+}
+
+// Capture only verified coordinates and a grant-bound loader, never the raw index request.
+function deferredFigure(
+  grant: DeferredIndex,
+  name: string,
+  sha256: string,
+  count: number,
+  row: FigureRecord
+) {
+  const index = row.candidate
+  return {
+    number: row.figureId,
+    async readWebp(signal?: AbortSignal) {
+      if (!signal || index === undefined || row.unavailable) throw new Error("图片不可用")
+      signal.throwIfAborted()
+      grant.check()
+      const bytes = await grant.load(signal)
+      signal.throwIfAborted()
+      grant.check()
+      validate([{ name, bytes }])
+      const result = await withWorker(signal, (worker, parsing) => {
+        grant.check()
+        return parse(worker, { name, bytes }, parsing, grant.usage, { sha256, index, count })
+      })
+      signal.throwIfAborted()
+      grant.check()
+      if (!("pixels" in result)) throw new Error("图片不可用")
+      return result.pixels
+    }
+  }
+}
+
+/** Only the current grant may retain a parsed projection, even for identical input. */
+export async function indexDesktopDocuments(
+  files: readonly File[],
+  signal: AbortSignal,
+  deferred?: DeferredIndex
+) {
+  signal.throwIfAborted()
+  validate(files)
+  if (deferred && files.length !== 1) throw new Error("无法核实附件来源")
+  const documents: (GrantedDocument & {
+    textComplete: boolean
+    structure?: FigureRecord[]
+    structurePartial?: boolean
+    visibleSheetCount?: number
+    wordDrawingOrder?: FileAttachment["wordDrawingOrder"]
+  })[] = []
   const missing: string[] = []
   const digests: string[] = []
-  try {
+  await withWorker(signal, async (worker, parsing) => {
     for (const file of files) {
-      const value = hit ?? await parse(worker!, file, parsing)
+      deferred?.check()
+      const word = deferred && !deferred.legacyWord && wordTextVersion(file.name)
+        ? (deferred.word ??= { spent: new Int32Array(new SharedArrayBuffer(4)) })
+        : undefined
+      const value = await parse(worker, file, parsing, deferred?.usage, undefined, word)
+      if (!("projection" in value)) throw new Error("无法核实附件来源")
       const { projection, digest, textComplete } = value
-      if (key && !hit) {
-        if (key !== JSON.stringify([DESKTOP_PROJECTION_VERSION, file.name, projection.sha256]))
-          throw new Error("附件内容已变更，请重新添加")
-        remember(key, value)
+      // Another recipient may evict the single heavy index between two tool calls.
+      // Retain only verified text for this grant, never the inflated vector pages.
+      if (word && value.texts?.size) {
+        deferred?.check()
+        word.cached = { sha256: projection.sha256, texts: value.texts }
       }
       const { name, sha256, passages, figures, completeTail } = projection
       const ordinal = documents.length + 1
@@ -147,21 +188,28 @@ export async function indexDesktopDocuments(files: readonly File[], signal: Abor
         assertCurrent: () => signal.throwIfAborted(),
         completeTail,
         textComplete: textComplete === true,
+        wordDrawingOrder: projection.wordDrawingOrder,
         passages: passages.map(({ number, location, text }) => ({
           number,
           location,
           read: async () => text
         })),
-        figures: figures.map(({ number, webp }) => ({
-          number,
-          size: webp.byteLength,
-          readWebp: async () => reuse ? Uint8Array.from(webp) : webp
-        }))
+        structure: projection.structure,
+        structurePartial: projection.structurePartial,
+        visibleSheetCount: projection.visibleSheetCount,
+        figures:
+          deferred && projection.structure
+            ? projection.structure.map((row) =>
+                deferredFigure(deferred, name, sha256, projection.candidates!, row)
+              )
+            : figures.map(({ number, webp }) => ({
+                number,
+                size: webp.byteLength,
+                readWebp: async () => webp
+              }))
       })
     }
-  } finally {
-    await worker?.terminate()
-  }
+  })
   signal.throwIfAborted()
   const commitment = createHash("sha256")
     .update(JSON.stringify([DESKTOP_PROJECTION_VERSION, digests]))

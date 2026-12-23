@@ -4,6 +4,35 @@ import * as XLSX from "xlsx"
 import { parseFileBytes } from "../file-parser"
 import type { CaptureDraftPreview } from "./protocol"
 
+it("reads visible horizontal and vertical labels once without requiring a workbook edit", async () => {
+  const file = XLSX.utils.book_new()
+  const grid = XLSX.utils.aoa_to_sheet([
+    ["Region", "COVERED", "Amount"],
+    ["North", "January", 0],
+    ["COVERED", "February", 2]
+  ])
+  grid["!merges"] = ["A1:B1", "A2:A3"].map(ref => XLSX.utils.decode_range(ref))
+  grid.C2 = { t: "n", f: "1-1", v: 0 }
+  XLSX.utils.book_append_sheet(file, grid, "Report")
+  const data: Buffer = XLSX.write(file, { type: "buffer", bookType: "xlsx" })
+  for (const localExcerpt of [true, undefined] as const) {
+    const result = await parseFileBytes("report.xlsx", Uint8Array.from(data).buffer,
+      96000, false, false, undefined, { chatFile: true, fairText: true, localExcerpt })
+    expect(result.content).toContain("Region,,Amount")
+    expect(result.content).toContain("North,January,0")
+    expect(result.content).not.toMatch(/COVERED|1-1/)
+    expect(result.visualNotice).toBeUndefined()
+    expect(result.truncated).toBe(false)
+  }
+  const { parseOfficeFilePreview } = await import("../workspace-file-preview/office-preview")
+  const preview = await parseOfficeFilePreview(data, "report.xlsx", () => {})
+  if (preview.kind !== "spreadsheet") throw new Error("expected workbook")
+  expect(preview.sheets[0].rows).toEqual([
+    ["Region", "", "Amount"], ["North", "January", "0"], ["", "February", "2"]
+  ])
+  expect(preview.notice).toBeFalsy()
+})
+
 const workbook = "xl/workbook.xml"
 const rels = "xl/_rels/workbook.xml.rels"
 const sheet = "xl/worksheets/sheet1.xml"
@@ -40,6 +69,8 @@ function read(path: string, before: string, after: string, preview: CaptureDraft
 
 it.each([
   [sheet, 'hidden="1"', "hidden='1'"],
+  [sheet, 'hidden="1"', 'ht="0" hidden="1"'],
+  [sheet, 'hidden="true"', 'width="0" hidden="1"'],
   [workbook, 'state="hidden"', "state='veryHidden'"],
   [
     workbook,
@@ -62,6 +93,9 @@ it.each([
 )
 
 it.each([
+  [sheet, 'hidden="1"', 'ht="0" hidden="0"'],
+  [sheet, 'hidden="true"', 'width="0" hidden="false"'],
+  [sheet, 'hidden="true"', 'width="-1" hidden="1"'],
   [sheet, 'hidden="1"', 'hidden=\t"1"'],
   [sheet, 'hidden="1"', 'hidden=\r\n"1"'],
   [sheet, 'hidden="1"', 'hidden="&#49;"'],

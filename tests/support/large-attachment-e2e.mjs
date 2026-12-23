@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import sharp from "sharp"
 import { visualDocx, visualPdf, visualPptx } from "./document-attachment-fixtures.mjs"
-import { checkPagedFigures, selectDocumentImages, waitForPreflight } from "./file-jobs-e2e.mjs"
+import { imageOnlySlides, checkPagedFigures, previewDocumentImages, waitForPreflight } from "./file-jobs-e2e.mjs"
 
 const mib = 1024 * 1024
 
@@ -52,6 +52,8 @@ export async function verifyChatFormats(context) {
   await writeFile(join(workspacePath, "demo.ts"), "let D2_SOURCE = true")
   await writeFile(join(workspacePath, "report.pdf"), visualPdf())
   await writeFile(join(workspacePath, "slides.pptx"), visualPptx(context.png))
+  await writeFile(join(workspacePath, "scan.pdf"), visualPdf(1, true))
+  await writeFile(join(workspacePath, "photo.pptx"), imageOnlySlides(context.png))
   const inspect = (filePath, current = false) => page.evaluate(async ({ scope, filePath, current }) => {
     if (current) scope = { ...scope, entry: "ordinary", fairText: true }
     const api = window.api.file
@@ -85,9 +87,9 @@ export async function verifyChatFormats(context) {
   await chat.getByText("请先输入问题，或换成可读取的文件。", { exact: true }).waitFor({ timeout: 5000 })
   assert.equal(await warnings.count(), 3)
   assert.equal(requests.length, 0)
-  await add(["Dockerfile", "demo.ts", "report.pdf", "slides.pptx"])
-  await selectDocumentImages(page, chat, "report.pdf")
-  await selectDocumentImages(page, chat, "slides.pptx")
+  await add(["Dockerfile", "demo.ts", "report.pdf", "slides.pptx", "scan.pdf", "photo.pptx"])
+  await previewDocumentImages(page, chat, "report.pdf")
+  await previewDocumentImages(page, chat, "slides.pptx")
   const question = "D2_CHECK_FORMATS"
   await editor.fill(question)
   const status = await waitForPreflight(chat)
@@ -116,7 +118,7 @@ export async function verifyChatFormats(context) {
   assert.doesNotMatch(text, /BINARY_SECRET|D3_HIDDEN|\.bot-deliveries/)
   assert.ok(!text.includes(workspacePath))
   const bubble = chat.locator('[data-message-bubble="user"]').filter({ hasText: question }).last()
-  await bubble.locator("[data-file-card]").nth(6).waitFor()
+  await bubble.locator("[data-file-card]").nth(8).waitFor()
   assert.equal(await bubble.locator("[data-file-card]").filter({ hasText: "仅发文件名和大小" }).count(), 3)
   assert.doesNotMatch(await bubble.innerText(), /D2_BUILD_IMAGE|BINARY_SECRET|D2_SOURCE|D3_PAGE_1|D3_SLIDE_1/)
   const start = requests.length
@@ -212,7 +214,7 @@ export async function verifyLargeFileJobs(context) {
       importTimes.push(Date.now() - start)
     }
     assert.equal(await editor.inputValue(), "")
-    await selectDocumentImages(page, chat, "large.docx")
+    await previewDocumentImages(page, chat, "large.docx")
     const question = "D1 payload evidence"
     await editor.fill(question)
     await waitForPreflight(chat)
@@ -224,7 +226,7 @@ export async function verifyLargeFileJobs(context) {
     const body = match()[0]
     const content = body.messages.filter(m => m.role === "user").at(-1).content
     const text = content.filter(p => p.type === "text").map(p => p.text).join("")
-    assert.equal(content.filter(p => p.type === "image_url").length, 2)
+    assert.equal(content.filter(p => p.type === "image_url").length, 1)
     assert.ok(text.includes("Row 1") && text.includes("D1_START") && text.includes("D1_AFTER_24K"))
     assert.ok(!text.includes("D1_PAST_EXCERPT") && text.length < 50000)
     const requestBytes = Buffer.byteLength(JSON.stringify(body))

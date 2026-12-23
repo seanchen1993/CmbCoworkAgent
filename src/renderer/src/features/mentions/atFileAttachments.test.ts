@@ -19,6 +19,16 @@ afterEach(() => {
 })
 
 describe("bounded @file attachment reads", () => {
+  it("keeps deferred text and Office metadata even before author text or images are known", async () => {
+    const pending = await inspectDraftWorkspaceMentions([], ["notes.txt", "report.docx"], false,
+      async filename => ({
+        filename, size: 1024, chars: 0, imageCount: 0, firstAuthorOffset: null, deferredDocument: true,
+        mimeType: "application/octet-stream", endpoint: { modelId: "model", capability: "text" }
+      }), true)
+    expect(pending.map(file => file.filename)).toEqual(["notes.txt", "report.docx"])
+    expect(pending.every(file => file.deferredDocument)).toBe(true)
+  })
+
   it("does not admit hidden image jobs for typed text-only workspace references", async () => {
     const workspace = "/work"
     const files = ["x.png", "source.html", "notes.txt"].map(path => ({ path, is_dir: false, size: 11 })) as FileInfo[]

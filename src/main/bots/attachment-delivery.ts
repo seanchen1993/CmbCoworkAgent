@@ -17,8 +17,11 @@ import { parseBotMessageReply } from "../../shared/bots/message-reply"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
 import { inputAttachmentHash, inputFileSnapshot, restrictBotOriginal, taskInputAttachment } from "./input-files"
 import { createHash } from "node:crypto"
-import { fileInfoDescription, MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_ATTACHMENT_TOTAL_CHARS, isVisualDocumentPath } from "../../shared/file-attachment"
+import { readableAttachmentName, fileInfoDescription, MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_ATTACHMENT_TOTAL_CHARS, isVisualDocumentPath } from "../../shared/file-attachment"
 import { DESKTOP_PROJECTION_VERSION } from "../desktop-reader/index-projection"
+import { documentToolsFor } from "../models/document-tools"
+import { checkDeferredOwner, deferredBotInput, invalidPlan, type DeferredPlan } from "./deferred-plans"
+import { botDirectoryProjection } from "./deferred-projection"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 
 export { withoutOriginalReference }
@@ -46,7 +49,7 @@ type TextPlan = NonNullable<AttachmentDeliveryScope["textPlan"]>
 
 /** Resolve selections after checking the immutable input. Renderer data never supplies a passage. */
 export function selectedBotFiles(files: readonly BotInputFile[], requests: TextPlan["selections"],
-  replay = false) {
+  replay = false, prepared?: Map<string, FileAttachment>) {
   const index = new Map(requests?.map(item => [item.inputId, item]))
   const selections: NonNullable<TextPlan["selections"]> = []
   if (index.size !== (requests?.length ?? 0))
@@ -57,6 +60,23 @@ export function selectedBotFiles(files: readonly BotInputFile[], requests: TextP
     const file = verified(input)
     if (file.selection || !item || !file.selectionEntry?.startsWith("bot-"))
       throw new BotError("CONFLICT", "附件缺少已核实的选区，请重新选择")
+    if (deferredBotInput(input)) {
+      checkDeferredOwner(input, botReaderOwner())
+      const attachment = replay ? item.deferredProjection : prepared?.get(input.id)
+      const selection = attachment?.selection
+      if (!attachment || !selection || attachment.botDocumentVersion !== 2 ||
+          attachment.botInputId !== input.id || attachment.botInlineReader !== file.botInlineReader ||
+          attachment.filename !== file.filename || attachment.size !== file.size || attachment.filePath ||
+          selection.entry !== file.selectionEntry || (replay && (attachment.deferredDocument ||
+            JSON.stringify(selection) !== JSON.stringify(item.selection) ||
+            !!selection.inline !== !!attachment.onDemand))) throw invalidPlan()
+      index.delete(input.id)
+      selections.push({ inputId: input.id, selection, location: attachment.selectionLocation,
+        deferredProjection: attachment })
+      return { ...input, attachment, blockHash: inputAttachmentHash(attachment) }
+    }
+    if (item.deferredProjection || (file.botDocumentVersion !== undefined && file.botDocumentVersion !== 1))
+      throw invalidPlan()
     const selection = verifySelection(file, item.selection, replay)
     if (!selection) throw new BotError("CONFLICT", "附件选区无效，请重新选择")
     if (selection.inline && (!file.botInlineReader || file.filePath || file.botDocumentVersion !== 1))
@@ -96,10 +116,46 @@ function botTextProjection(files: readonly BotInputFile[], budget: number, textO
   for (const [i, file] of ordered.entries()) {
     const excerpt = selected[i]
     digest.update(JSON.stringify([file.id, file.blockHash, excerpt.content.length, inputAttachmentHash(excerpt)]))
+    if (deferredBotInput(file)) digest.update(inputFileSnapshot(file).digest)
     byId.set(file.id, excerpt)
   }
   const textPlan = { chars, digest: digest.digest("hex"), partial: selected.some(file => file.truncated) }
   return { textPlan, attachments: files.map(file => byId.get(file.id)!) }
+}
+
+/** Never clip a new draft. Small auto texts which lose their fair share
+ * can only switch to a directory on an already-authorized tool route. */
+export function fitBotProjections(
+  original: BotInputFile[], projected: ReturnType<typeof selectedBotFiles>,
+  budget: number, textOnly: boolean, plan: DeferredPlan,
+  parts?: readonly AttachmentPartV2[]
+) {
+  const { files, selections } = projected
+  const trial = botTextProjection(files, budget, textOnly, parts)
+  for (const [i, file] of files.entries()) {
+    const candidate = file.attachment!
+    if (!deferredBotInput(file)) {
+      if ((candidate.selection?.inline && plan.direct) ||
+          (trial.attachments[i].truncated && (!candidate.selection || candidate.selection.text === "auto")))
+        throw new BotError("CONFLICT", "旧版草稿无法完整投递，请拆批或重新添加。")
+      continue
+    }
+    if (trial.attachments[i].content === candidate.content) continue
+    if (plan.direct || candidate.selection?.text !== "auto")
+      throw new BotError("CONFLICT", "「" + readableAttachmentName(candidate.filename) + "」正文超出当前可用额度，请分批发送或更换模型。")
+    const choice = selections.find(item => item.inputId === file.id)!
+    const attachment = botDirectoryProjection(original[i], plan.choices.get(file.id)!)
+    files[i] = { ...file, attachment, blockHash: inputAttachmentHash(attachment) }
+    choice.selection = attachment.selection!
+    choice.location = attachment.selectionLocation
+    choice.deferredProjection = attachment
+  }
+  const ids = parts?.flatMap(part => part.type === "attachment" ? [part.attachmentId] : []) ??
+    files.map(file => file.id)
+  const ninth = ids.flatMap(id => files.filter(file =>
+    file.id === id && file.attachment?.selection?.inline))[8]
+  if (ninth)
+    throw new BotError("CONFLICT", "「" + readableAttachmentName(ninth.file.filename) + "」超出每批 8 份自动读取文档的上限，请分批发送。")
 }
 
 function sameTextPlan(a?: TextPlan, b?: TextPlan) {
@@ -149,6 +205,18 @@ export function botDeliveryPlan(botId: string, files: readonly BotInputFile[], u
   if (projection) scope.textPlan = { ...projection.textPlan,
     ...(parts && selections?.length ? { selections } : {}) }
   const fileSummaries = summarizeAttachmentFiles(ordered, scope)
+  for (const [i, file] of ordered.entries()) {
+    if (file.botDocumentVersion !== 2) continue
+    if (file.onDemand) {
+      fileSummaries[i].textCoverage = "on-demand"
+      fileSummaries[i].selectionLocation = isVisualDocumentPath(file.filename) &&
+        endpoint.capability === "vision" && documentToolsFor(endpoint.modelId) === "image"
+        ? "按需读取正文和图片" : "按需读取正文"
+    } else if (file.content && !file.truncated) {
+      fileSummaries[i].textCoverage = "full"
+      fileSummaries[i].selectionLocation = file.selectionLocation
+    }
+  }
   if (scope.textPlan?.partial && fileSummaries.some(file => file.textCoverage === "on-demand") &&
       fileSummaries.every(file => !file.excerptOnly && file.textCoverage !== "none" && file.textCoverage !== "partial"))
     scope.textPlan.readableRemainder = true

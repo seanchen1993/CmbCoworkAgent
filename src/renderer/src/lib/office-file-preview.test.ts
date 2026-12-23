@@ -2,7 +2,7 @@ import sharp from "sharp"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { BotOfficeFilePreview } from "../components/bots/BotOfficeFilePreview"
+import { OfficeFilePreview } from "../components/tabs/OfficeFilePreview"
 import {
   OFFICE_PREVIEW_MAX_COLUMNS,
   OFFICE_PREVIEW_MAX_NODES,
@@ -24,7 +24,7 @@ function element(
     getAttribute: (name: string) => attributes[name] ?? null
   } as unknown as ChildNode
 }
-function renderNodes(nodes: ChildNode[], images?: ArrayBuffer[]) {
+function renderNodes(nodes: ChildNode[], images?: ArrayBuffer[], kind: "docx" | "pptx" = "docx") {
   vi.stubGlobal(
     "DOMParser",
     class {
@@ -34,28 +34,29 @@ function renderNodes(nodes: ChildNode[], images?: ArrayBuffer[]) {
     }
   )
   const html = renderToStaticMarkup(
-    createElement(BotOfficeFilePreview, {
-      filePath: "核对报告.docx",
-      preview: { kind: "docx", html: "<p>fixture</p>", images }
+    createElement(OfficeFilePreview, {
+      filePath: "核对报告." + kind,
+      preview: { kind, html: "<p>fixture</p>", images }
     })
   )
   return { html, truncated: html.includes("仅展示部分内容") }
 }
 function renderWorkbook(
   sheets: Extract<WorkspaceOfficePreviewData, { kind: "spreadsheet" }>["sheets"],
-  truncated = false
+  truncated = false,
+  images?: ArrayBuffer[]
 ) {
   return renderToStaticMarkup(
-    createElement(BotOfficeFilePreview, {
+    createElement(OfficeFilePreview, {
       filePath: "核对报告.xlsx",
-      preview: { kind: "spreadsheet", sheets, truncated }
+      preview: { kind: "spreadsheet", sheets, truncated, images }
     })
   )
 }
 
 afterEach(() => vi.unstubAllGlobals())
 
-describe("Bot Office safe content projection", () => {
+describe("Office safe content projection", () => {
   it("retains Chinese headings, lists, table cells and safe spans while discarding source attributes", () => {
     const { html, truncated } = renderNodes([
       element("h1", [text("核对报告")], { style: "position:fixed", onclick: "alert(1)" }),
@@ -100,10 +101,69 @@ describe("Bot Office safe content projection", () => {
       ],
       [Uint8Array.from(raster).buffer, new TextEncoder().encode("<svg />").buffer]
     )
-    expect(html).toMatch(/图前<img [^>]*alt="图 1"[^>]*loading="lazy"[^>]*>图后/)
+    expect(html).toMatch(
+      /图前<span [^>]*data-draft-figure="0"[^>]*><button [^>]*><img [^>]*alt="第 1 张图片"[^>]*loading="lazy"[^>]*><\/button><\/span>图后/
+    )
     expect(html.match(/<img /g)).toHaveLength(1)
     expect(html.match(/图片不可用/g)).toHaveLength(5)
     expect(html).not.toMatch(/src=|secret|alert|fixed|invalid|onerror/)
+    const many = renderNodes([slot("100"), slot("255"), slot("256")],
+      Array(257).fill(Uint8Array.from(raster).buffer))
+    expect(many.html.match(/<img /g)).toHaveLength(2)
+    expect(many.html.match(/图片不可用/g)).toHaveLength(1)
+  })
+
+  it("labels compact Office pixels by their original positions and rejects invalid ordinals", async () => {
+    const raster = await sharp({ create: { width: 3, height: 2, channels: 3, background: "blue" } })
+      .webp()
+      .toBuffer()
+    const ordinals = ["4", "0", "-1", "1.5", String(OFFICE_PREVIEW_MAX_NODES + 1), "x", "0x4"]
+    const { html } = renderNodes(
+      ordinals.map((ordinal, index) =>
+        element("span", [], {
+          "data-office-image": String(index),
+          "data-office-ordinal": ordinal
+        })
+      ),
+      ordinals.map(() => Uint8Array.from(raster).buffer)
+    )
+    expect(html).toContain('alt="第 4 张图片"')
+    expect(html).toContain('aria-label="第 4 张图片"')
+    expect(html).toContain('aria-label="预览图片 核对报告.docx · 第 4 张"')
+    expect(html.replace(/<[^>]+>/g, "")).not.toMatch(/核对报告|第 4 张/)
+    expect(html.match(/<img /g)).toHaveLength(1)
+    expect(html.match(/图片不可用/g)).toHaveLength(6)
+  })
+
+  it("preserves authored slide and table order without adding captions or following links", async () => {
+    const raster = await sharp({ create: { width: 3, height: 2, channels: 3, background: "blue" } })
+      .webp()
+      .toBuffer()
+    const { html } = renderNodes(
+      [
+        element("h2", [text("第 1 张幻灯片")]),
+        element("table", [
+          element("tbody", [
+            element("tr", [
+              element("td", [
+                text("前"),
+                element("span", [], { "data-office-image": "0", "data-office-ordinal": "4" }),
+                text("后")
+              ])
+            ])
+          ])
+        ]),
+        element("h2", [text("第 2 张幻灯片")]),
+        element("a", [text("来源")], { href: "file:///x" })
+      ],
+      [Uint8Array.from(raster).buffer],
+      "pptx"
+    )
+    expect(html).toMatch(
+      /第 1 张幻灯片.*<td[^>]*>前.*核对报告.pptx · 第 4 张.*后<\/td>.*第 2 张幻灯片.*来源/
+    )
+    expect(html).not.toMatch(/figcaption|href=|file:|src=/)
+    expect(html.replace(/<[^>]+>/g, "")).toBe("第 1 张幻灯片前后第 2 张幻灯片来源")
   })
 
   it("removes executable/resource subtrees and turns links into escaped plain content", () => {
@@ -168,7 +228,7 @@ describe("Bot Office safe content projection", () => {
       }
     )
     const html = renderToStaticMarkup(
-      createElement(BotOfficeFilePreview, {
+      createElement(OfficeFilePreview, {
         filePath: "来源.docx",
         preview: {
           kind: "docx",
@@ -199,7 +259,56 @@ describe("Bot Office safe content projection", () => {
   })
 })
 
-describe("Bot spreadsheet content preview", () => {
+describe("Shared spreadsheet content preview", () => {
+  it("interleaves validated drawings after each row, including sheet-only drawings", async () => {
+    const raster = await sharp({ create: { width: 3, height: 2, channels: 3, background: "blue" } })
+      .webp()
+      .toBuffer()
+    const images = [Uint8Array.from(raster).buffer, Uint8Array.from(raster).buffer]
+    const html = renderWorkbook(
+      [
+        {
+          name: "明细",
+          rows: [["表头"], ["第一行"], ["第二行"]],
+          truncated: false,
+          drawings: [
+            { row: 0, column: 1, reason: "<img src=bad>" },
+            { row: 1, column: 0, image: 0, ordinal: 4 },
+            { row: 1, column: 1, image: 0 },
+            { row: 3, column: 0, image: 1, ordinal: 6 }
+          ]
+        },
+        {
+          name: "未打开",
+          rows: [],
+          truncated: false,
+          drawings: [{ row: 0, column: 0, image: 1, ordinal: 7 }]
+        }
+      ],
+      false,
+      images
+    )
+    expect(html).toMatch(
+      /表头.*&lt;img src=bad&gt;.*第一行.*核对报告.xlsx · 第 4 张.*图片不可用.*第二行.*第 6 张图片/
+    )
+    expect(html).not.toMatch(/第 7 张|<img src=bad/)
+    expect(html.match(/<img /g)).toHaveLength(2)
+    const only = renderWorkbook(
+      [
+        {
+          name: "图",
+          rows: [],
+          truncated: false,
+          drawings: [{ row: 0, column: 0, image: 1, ordinal: 7 }]
+        }
+      ],
+      false,
+      images
+    )
+    expect(only).toContain("第 7 张图片")
+    expect(only).not.toContain("工作表为空")
+  })
+
   it("uses workbook tabs and escapes cell content without calculating formulas", () => {
     const html = renderWorkbook([
       {
@@ -237,6 +346,22 @@ describe("Bot spreadsheet content preview", () => {
     expect(html.match(/role="tab"/g)).toHaveLength(OFFICE_PREVIEW_MAX_SHEETS)
     expect(html).not.toContain(`column-${OFFICE_PREVIEW_MAX_COLUMNS}`)
     expect(html).toContain("仅展示部分行、列或工作表")
+  })
+
+  it("renders workbook limitations as escaped text next to the sheet", () => {
+    const html = renderToStaticMarkup(
+      createElement(OfficeFilePreview, {
+        filePath: "报告.xlsx",
+        preview: {
+          kind: "spreadsheet",
+          sheets: [{ name: "明细", rows: [["数据"]], truncated: false }],
+          truncated: false,
+          notice: "已省略 <隐藏行>"
+        }
+      })
+    )
+    expect(html).toContain("已省略 &lt;隐藏行&gt;")
+    expect(html).toContain("数据")
   })
 
   it("shows empty sheets and upstream truncation without inventing data", () => {

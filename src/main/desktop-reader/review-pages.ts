@@ -1,3 +1,5 @@
+import { botImageMime } from "../../shared/bots/input-files"
+import { attachmentLabelName, readableAttachmentName, type FileAttachment } from "../../shared/file-attachment"
 import { continuesRecord, type GrantedDocument } from "../attachment-reader/round"
 
 export const unavailableText = "无法继续读取原件。如需核对全文，请重新添加文件或按章节发送。"
@@ -73,10 +75,14 @@ export function requiresOriginal(question: string) {
     /\b(?:end|last|first|page|tail|content|find|summari[sz]e|figure)\b/i.test(q)
 }
 
+function reviewName(file: { name: string; unscanned?: boolean }) {
+  return file.unscanned ? readableAttachmentName(file.name) : file.name
+}
+
 // "之前的文件" can be a workspace file. Consult only the presence of a
 // document turn, never a preview body, before claiming the original is lost.
 export function activeReview(
-  question: string, attached: boolean, files?: readonly { name: string; position?: number }[],
+  question: string, attached: boolean, files?: readonly { name: string; position?: number; unscanned?: boolean }[],
   history?: () => boolean
 ) {
   const target = reviewTarget(question)
@@ -96,7 +102,7 @@ export function activeReview(
   if (!target) return
   if (attached) return target
   if (target.kind === "current") return
-  if (target.kind === "name") return files?.some(file => file.name === target.name) ? target : undefined
+  if (target.kind === "name") return files?.some(file => reviewName(file) === target.name) ? target : undefined
   // A numbered file or report can be a workspace item. An ordinal by itself
   // does not associate an otherwise unrelated request with chat history.
   if (/附件|刚才|刚上传|刚发|之前|上次|上一轮|先前|\battachments?\b/i.test(question))
@@ -112,13 +118,43 @@ export function reviewFiles<T extends { name: string; position: number }>(
   if (incompleteBatch && target.kind === "name") throw new Error(clarify)
   if (target.kind === "number" || target.kind === "name") {
     const matches = files.filter(f => target.kind === "number"
-      ? f.position === target.position : f.name === target.name)
+      ? f.position === target.position : reviewName(f) === target.name)
     if (matches.length !== 1) throw new Error(clarify)
     return matches
   }
   if (incompleteBatch || !files.length) throw new Error(unavailableText)
   if (files.length === 1 || target.kind === "all") return files
   throw new Error(clarify)
+}
+
+/** Resolve the question against all current document positions. A short,
+ * complete document is already in the verified user message. It participates
+ * in name disambiguation but must not get an original-file tool or a new grant.
+ * Historical turns cannot claim the direct text is still present. */
+export function reviewCurrentBatch<T extends { name: string; position: number }>(
+  tools: readonly T[], target: Target, incomplete: boolean, current?: readonly FileAttachment[]
+): readonly T[] {
+  if (!current?.some(file => file.deferredDelivery || file.botDocumentVersion === 2))
+    return reviewFiles(tools, target, incomplete)
+  const directory = new Map(tools.map(file => [file.position, file]))
+  const direct: { name: string; position: number }[] = []
+  let missing = false
+  current.forEach((file, i) => {
+    const position = i + 1
+    if (file.image || directory.has(position)) return
+    if (file.botInputId && !file.fileInfoOnly && file.mimeType &&
+        botImageMime(file.filename, file.size) === file.mimeType) return
+    if ((file.deferredDelivery || file.botDocumentVersion === 2) && !file.fileInfoOnly &&
+        !file.onDemand && !file.inlineKey && !file.truncated &&
+        file.content.trim() && (file.selection?.text === "auto" || file.selection?.text === "all"))
+      direct.push({ position, name: attachmentLabelName(file) })
+    else missing = true
+  })
+  const selected = reviewFiles([...tools, ...direct], target, missing)
+  return selected.flatMap(file => {
+    const tool = directory.get(file.position)
+    return tool ? [tool] : []
+  })
 }
 
 export type ReviewPage = {

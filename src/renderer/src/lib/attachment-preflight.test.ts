@@ -1,6 +1,6 @@
 import { askAboutAttachments, useAttachmentConfirmation } from "./attachment-confirmation"
 import { describe, expect, it, vi } from "vitest"
-import { ordinarySubmissionFile, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery, presentDraftDelivery,
+import { reviewBotDocumentDelivery, ordinarySubmissionFile, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery, presentDraftDelivery,
   inspectAttachmentDelivery, reviewAttachmentChange, sameDeliveryScope } from "./attachment-preflight"
 import { summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
 
@@ -51,6 +51,25 @@ it("sends detached Bot text beside an ordinary image without carrying the Bot's 
 })
 
 describe("renderer attachment delivery decisions", () => {
+  it("compares delivery rather than model identities and asks about first-send metadata once", async () => {
+    const file = { filename: "source.txt", position: 1, kind: "document" as const, mode: "text" as const,
+      imageCount: 0, textCoverage: "on-demand" as const, selectionLocation: "按需读取正文" }
+    const recipients = ["one", "two"].map(botId => ({ botId, scope: {
+      ...text, omittedImages: 0, modelId: botId, routeFingerprint: botId.repeat(10)
+    }, fileSummaries: [file] }))
+    await reviewBotDocumentDelivery(recipients, id => id, true)
+    expect(useAttachmentConfirmation.getState().pending).toBeNull()
+    const mixed = recipients.map(member => ({ ...member,
+      fileSummaries: [file, { ...file, filename: "unknown.bin", position: 2, mode: "info" as const }] }))
+    const review = reviewBotDocumentDelivery(mixed, id => id, true)
+    const pending = useAttachmentConfirmation.getState().pending!
+    expect(pending.groups).toHaveLength(2)
+    expect(pending.groups[1][2]).toContain("只发送文件名和大小")
+    pending.answer(false)
+    await expect(review).rejects.toThrow("未发送")
+    expect(useAttachmentConfirmation.getState().pending).toBeNull()
+  })
+
   it("never copies host-only replay passages into a queued preflight receipt", () => {
     const textPlan = { digest: "a".repeat(64), chars: 15, partial: true }
     const result = deliveryScope({ ...text, textPlan: { ...textPlan, selections: [{
@@ -94,6 +113,16 @@ describe("renderer attachment delivery decisions", () => {
     const second = { ...empty, position: 2, filename: "short.txt", textCoverage: "full" as const }
     expect(describeRecipientDelivery({ ...recipient, fileSummaries: [empty, second] })[0]).toBe("m：仅发送部分正文")
   })
+  it("uses readable recipient labels without changing the signed filename", () => {
+    const filename = "memo\u202etxt.docx"
+    const fileSummaries = summarizeAttachmentFiles([
+      { filename, mimeType: "application/docx", filePath: "", size: 1, truncated: false, content: "a" }
+    ], text)
+    const lines = describeRecipientDelivery({ botId: "b", scope: text, fileSummaries })
+    expect(lines[1]).toContain("附件 1 · memotxt.docx")
+    expect(fileSummaries[0].filename).toBe(filename)
+  })
+
   it("distinguishes partial, full and empty same-name excerpts for a single recipient", () => {
     const doc = { filename: "same.txt", mimeType: "text/plain", filePath: "", size: 90,
       truncated: true, content: "12345678" }

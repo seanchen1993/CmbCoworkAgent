@@ -3,21 +3,30 @@ import { fileURLToPath } from "node:url"
 import { Worker, type WorkerOptions } from "node:worker_threads"
 import { buildSync } from "esbuild"
 import sharp from "sharp"
+import AdmZip from "adm-zip"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import * as XLSX from "xlsx"
 import {
+  croppedWord,
+  mixedSheetDrawings,
+  mixedWorkbook,
+  mixedWordDrawings,
   visualDocx,
   visualPdf,
-  visualPptx
+  visualPptx,
+  visualXlsx
 } from "../../../tests/support/document-attachment-fixtures.mjs"
+import { wordEmfBudget } from "../word-emf-text"
+import { parseFileBytes } from "../file-parser"
 import { ProjectionBudget } from "../attachment-reader/index-source"
 import { AttachmentReadRound, READ_TEXT } from "../attachment-reader/round"
 import { projectionDigest, type IndexResponse } from "./index-projection"
+import { localDocumentSearch } from "../local-document-search"
 import { createInlineDocuments } from "./inline"
 import { issueCitationSource, readCitation } from "./citations"
 import { reviewInContext } from "../agent/document-chapters"
 import { activeReview, requiresOriginal, reviewFiles, reviewTarget, reviewPageUnits } from "./review-pages"
-import { indexDesktopDocuments } from "./indexer"
+import { indexDesktopDocuments, type DeferredIndex } from "./indexer"
 
 const launch = vi.hoisted(() => vi.fn<(options: WorkerOptions) => Worker>())
 vi.mock("./index-worker?nodeWorker", () => ({ default: launch }))
@@ -78,6 +87,54 @@ describe("desktop attachment index", () => {
     expect((await round.invoke("tail", READ_TEXT, { ref, op: "tail" })).content).toContain("末尾")
     stop.abort()
     expect(documents[0].assertCurrent).toThrow()
+  })
+
+  it.each((["desktop", "bot"] as const).flatMap(source =>
+    (["small", "single", "total"] as const).map(mode => ({ source, mode }))
+  ))("reads original Word ordinals across gaps for $source ($mode)", async ({ source, mode }) => {
+    const red = await png("red"), blue = await png("blue")
+    const bytes = mixedWordDrawings(red, blue, mode)
+    const docs = createInlineDocuments({
+      source, modelId: "local", routeFingerprint: "route", threadId: "t", vision: true,
+      files: [{ name: "mixed.docx", position: 1, imageCount: 2,
+        wordDrawingOrder: [null, "EMF", "尺寸超限", null], load: async () => bytes }],
+      assertCurrent: vi.fn()
+    })
+    const read = (figureId: number) => docs.read({ position: 1, op: "image", figureId }, signal)
+    const missing = await read(2)
+    expect(missing.image).toBeUndefined()
+    expect(missing.text).toContain("EMF")
+    expect((await read(3)).text).toContain("尺寸超限")
+    const last = await read(4)
+    expect(JSON.parse(last.text).figureId).toBe(4)
+    const pixel = await sharp(Buffer.from(last.image!.split(",")[1], "base64")).raw().toBuffer()
+    expect(pixel[2]).toBeGreaterThan(pixel[0])
+    await expect(read(5)).rejects.toThrow()
+    const swapped = createInlineDocuments({
+      source, modelId: "local", routeFingerprint: "route", threadId: "t", vision: true,
+      files: [{ name: "mixed.docx", position: 1, imageCount: 2,
+        wordDrawingOrder: [null, null, "尺寸超限", "EMF"], load: async () => bytes }],
+      assertCurrent: vi.fn()
+    })
+    await expect(swapped.read({ position: 1, op: "image", figureId: 2 }, signal)).rejects.toThrow()
+  })
+
+  it.each([0, 6])("reads past a large vector and a valid giant PNG (compression %i)", async compressionLevel => {
+    const zip = new AdmZip(mixedWordDrawings(await png("red"), await png("blue"), "small"))
+    zip.updateFile("word/media/p1.emf", Buffer.alloc(33 * 1024 * 1024, 1))
+    zip.updateFile("word/media/p2.png", await sharp({
+      create: { width: 4001, height: 4001, channels: 3, background: "green" }
+    }).png({ compressionLevel }).toBuffer())
+    const bytes = zip.toBuffer()
+    const doc = createInlineDocuments({
+      source: "desktop", modelId: "local", routeFingerprint: "route", threadId: "t", vision: true,
+      files: [{ name: "valid.docx", position: 1, imageCount: 2,
+        wordDrawingOrder: [null, "EMF", compressionLevel ? "尺寸超限" : "文件过大", null], load: async () => bytes }],
+      assertCurrent: vi.fn()
+    })
+    const last = await doc.read({ position: 1, op: "image", figureId: 4 }, signal)
+    const pixel = await sharp(Buffer.from(last.image!.split(",")[1], "base64")).raw().toBuffer()
+    expect(pixel[2]).toBeGreaterThan(pixel[0])
   })
 
   it("preserves page, slide, paragraph, row and normalized figure order, including risks", async () => {
@@ -142,7 +199,8 @@ describe("desktop attachment index", () => {
     expect(restored.commitment).toBe(commitment)
     expect(restored.documents[0].revision).not.toBe(documents[0].revision)
     sheet["!rows"] = [{ hidden: true }]
-    await expect(indexDesktopDocuments([workbook()], signal)).rejects.toThrow("无法核实")
+    const filtered = await indexDesktopDocuments([workbook()], signal)
+    expect(await Promise.all(filtered.documents[0].passages.map(item => item.read()))).toEqual(["second"])
   }, 15000)
 
   it("commits to ordered documents, original hash, gaps, tail, text, location, figure id and pixels", async () => {
@@ -571,12 +629,12 @@ it("indexes sparse visible rows beyond the CSV preview and continues to later sh
   expect((await docs.review!(signal))[0].text).toMatch(/FIRST[\s\S]*ENDCAP[\s\S]*SECOND/)
 })
 
-it("still reads slide 33 when the embedded image count is capped at 32", async () => {
+it("reads slide 33 without exposing its pixels to a text-only model", async () => {
   const bytes = visualPptx(await png("red"), 33)
   const docs = createInlineDocuments({
     threadId: "slides", modelId: "local", routeFingerprint: "route", source: "desktop",
     vision: false, assertCurrent: () => {},
-    files: [{ position: 1, name: "slides.pptx", imageCount: 32, load: async () => bytes }]
+    files: [{ position: 1, name: "slides.pptx", imageCount: 33, load: async () => bytes }]
   })
   const result = await docs.read(endRequest, signal)
   expect(result.text).toContain("D3_SLIDE_33")
@@ -649,7 +707,7 @@ it.runIf(process.env.CMB_READER_STRESS === "1")("profiles cold and warm long doc
       })
       const count = launch.mock.calls.length
       const group = await sample(() => Promise.all([tail(b), tail(a), tail(b), tail(a)]))
-      expect(launch.mock.calls.length - count).toBe(0)
+      expect(launch.mock.calls.length - count).toBe(1)
       console.log("READER_BENCH", JSON.stringify({ length, cold, warm, search, review, group,
         indexes: launch.mock.calls.length - count, peakDeltaMiB: Math.round((peak - base) / 1048576) }))
     }
@@ -658,15 +716,15 @@ it.runIf(process.env.CMB_READER_STRESS === "1")("profiles cold and warm long doc
   }
 }, 120000)
 
-it("reuses a verified parse across recipients but not a grant, revision, or changed input", async () => {
+it("isolates parsed data across recipients and rechecks changed input", async () => {
   const body = txt("immutable-source-18")
-  const a = await indexDesktopDocuments([body], signal, true)
-  const b = await indexDesktopDocuments([body], signal, true)
-  expect(launch).toHaveBeenCalledTimes(1)
+  const a = await indexDesktopDocuments([body], signal)
+  const b = await indexDesktopDocuments([body], signal)
+  expect(launch).toHaveBeenCalledTimes(2)
   expect(a.documents[0].revision).not.toBe(b.documents[0].revision)
   expect(a.commitment).toBe(b.commitment)
-  const c = await indexDesktopDocuments([txt("updated-source-18")], signal, true)
-  expect(launch).toHaveBeenCalledTimes(2)
+  const c = await indexDesktopDocuments([txt("updated-source-18")], signal)
+  expect(launch).toHaveBeenCalledTimes(3)
   expect(await c.documents[0].passages[0].read()).toBe("updated-source-18")
   const denied = vi.fn(async () => { throw new Error("revoked") })
   await expect(documentFixture(body.name, body.bytes, denied).read(endRequest, signal)).rejects.toThrow("revoked")
@@ -743,4 +801,826 @@ it.each([8000, 16000])("reflows 20k Chinese characters for a %i token input wind
   expect(sent.length).toBeGreaterThan(1)
   expect(sent.join("")).toBe(text)
   expect(result).toContain("交叉检查")
+})
+
+function unscanned(name: string, bytes: Buffer, vision = true) {
+  const load = vi.fn(async () => bytes)
+  const check = vi.fn()
+  const docs = createInlineDocuments({
+    threadId: "document", modelId: "local", routeFingerprint: "route", source: "desktop",
+    vision, assertCurrent: check,
+    files: [{ position: 1, name, imageCount: 0, unscanned: true, size: bytes.length, load }]
+  })
+  const image = (figureId: number, stop = signal) => docs.read({ position: 1, op: "image", figureId }, stop)
+  const structure = async (query?: string, cursor?: string) =>
+    JSON.parse((await docs.read({ position: 1, op: "structure", query, cursor }, signal)).text)
+  return { docs, load, check, image, structure }
+}
+
+const directPreview = (name: string, bytes: Buffer) =>
+  parseFileBytes(name, Uint8Array.from(bytes).buffer, undefined, false, false, undefined,
+    { chatFile: true, fairText: true, deferredPreview: true })
+
+it.each(["footnotes", "endnotes", "comments", "styles", "numbering"])(
+  "does not send conflicting fallback text from the Word %s part", async kind => {
+    const zip = new AdmZip(visualDocx([]))
+    const body = "word/document.xml"
+    const part = "word/_rels/document.xml.rels"
+    const ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+    const path = kind === "endnotes" ? "custom123" : kind
+    zip.updateFile(body, Buffer.from(zip.readAsText(body).replace("<w:body>",
+      '<w:body><w:p><w:r><w:t>BodyText</w:t><w:footnoteReference w:id="1"/></w:r></w:p>')))
+    zip.updateFile(part, Buffer.from(zip.readAsText(part).replace("</Relationships>",
+      '<Relationship Id="a" Type="' + ns + kind + '" Target="' + path + '.xml"/></Relationships>')))
+    const item = kind.slice(0, -1)
+    zip.addFile("word/" + path + ".xml", Buffer.from(
+      '<w:' + kind + ' xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ' +
+      'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:' + item +
+      ' w:id="1"><w:p><w:r><mc:AlternateContent><mc:Choice Requires="w"><w:t>VISIBLE</w:t>' +
+      '</mc:Choice><mc:Fallback><w:t>FALLBACK_ONLY</w:t></mc:Fallback></mc:AlternateContent>' +
+      '</w:r></w:p></w:' + item + '></w:' + kind + '>'))
+    const bytes = zip.toBuffer()
+    await expect(directPreview("notes.docx", bytes)).rejects.toThrow("兼容")
+    await expect(unscanned("notes.docx", bytes).structure()).rejects.toThrow("无法核实")
+  }
+)
+
+it.each(["styles", "comments", "footnotes", "endnotes", "numbering", "officeDocument"])(
+  "verifies the actual Word %s relationship target", async kind => {
+    const zip = new AdmZip(visualDocx([await png("red")]))
+    const name = kind + "1.xml"
+    const ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+    const relation = '<Relationship Id="custom" Type="' + ns + kind + '" Target="' +
+      (kind === "officeDocument" ? "word/" : "") + name + '"/>'
+    zip.addFile("word/" + name, Buffer.from(
+      '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+      '<w:style w:type="character" w:styleId="private"><w:rPr><w:vanish/></w:rPr></w:style></w:styles>'))
+    const part = "word/_rels/document.xml.rels"
+    const body = "word/document.xml"
+    zip.updateFile(body, Buffer.from(zip.readAsText(body).replace("<w:r>",
+      '<w:r><w:rPr><w:rStyle w:val="private"/></w:rPr><w:t>SECRET</w:t></w:r><w:r>')))
+    if (kind === "officeDocument") zip.addFile("_rels/.rels", Buffer.from(
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        relation + "</Relationships>"))
+    else zip.updateFile(part, Buffer.from(zip.readAsText(part)
+      .replace("</Relationships>", relation + "</Relationships>")))
+    const bytes = zip.toBuffer()
+    const message = kind === "officeDocument" ? "无法解析" : "隐藏"
+    await expect(directPreview("styles.docx", bytes)).rejects.toThrow(message)
+    await expect(unscanned("styles.docx", bytes).structure()).rejects.toThrow("无法核实")
+  }
+)
+
+it.each(["vanish", "webHidden", "picture", "style"])("rejects hidden Word content: %s", async kind => {
+  const part = "word/document.xml"
+  for (const flag of ["true", "1", "0", "false"]) {
+    const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+    if (kind === "style") {
+      zip.addFile("word/styles.xml", Buffer.from(
+        '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+        '<w:style w:type="paragraph" w:styleId="a"><w:rPr><w:vanish w:val="' +
+        flag + '"/></w:rPr></w:style></w:styles>'))
+    } else {
+      const xml = zip.readAsText(part)
+      zip.updateFile(part, Buffer.from(kind === "picture"
+        ? xml.replace("<wp:docPr ", '<wp:docPr hidden="' + flag + '" ')
+        : xml.replace("<w:r>", '<w:r><w:rPr><w:' + kind + ' w:val="' + flag +
+          '"/></w:rPr><w:t>SECRET</w:t></w:r><w:r>')))
+    }
+    const bytes = zip.toBuffer()
+    const { structure, image } = unscanned("hidden.docx", bytes)
+    if (flag === "1" || flag === "true") {
+      await expect(directPreview("hidden.docx", bytes)).rejects.toThrow("隐藏")
+      await expect(structure()).rejects.toThrow("隐藏")
+      await expect(image(1)).rejects.toThrow("隐藏")
+    } else {
+      expect((await directPreview("hidden.docx", bytes)).content).toContain("Row 1")
+      expect((await structure()).originalImageCount).toBe(2)
+    }
+  }
+}, 20000)
+
+it.each(["hidden", 'style="display: none"', 'style="visibility:HIDDEN!important"'])(
+  "excludes static hidden HTML from both projections: %s", async attr => {
+    const data = (await png("red")).toString("base64")
+    const bytes = Buffer.from('<title hidden>PRIVATE</title><p>PUBLIC</p><div ' + attr + '>SECRET<img src="data:image/png;base64,' + data + '"></div>')
+    expect((await directPreview("page.html", bytes)).content.trim()).toBe("PUBLIC")
+    const { structure, docs } = unscanned("page.html", bytes)
+    expect((await structure()).originalImageCount).toBe(0)
+    const read = await docs.read({ position: 1, op: "tail" }, signal)
+    expect(read.text).toContain("PUBLIC")
+    expect(read.text).not.toContain("SECRET")
+  }
+)
+
+it.each(["image", "text", "equal"])("checks Word Choice and Fallback content (%s)", async kind => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+  const part = "word/document.xml"
+  const xml = zip.readAsText(part)
+  const match = kind === "text" ? /<w:t>Row 1<\/w:t>/u : /<w:drawing>.*?<\/w:drawing>/u
+  zip.updateFile(part, Buffer.from(xml.replace(match, value =>
+    '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+    '<mc:Choice Requires="pic">' + value + '</mc:Choice><mc:Fallback>' +
+    (kind === "equal" ? value : value.replace("pic0", "pic1").replace("Row 1", "Other")) +
+    "</mc:Fallback></mc:AlternateContent>")))
+  const bytes = zip.toBuffer()
+  const { structure, image } = unscanned("branches.docx", bytes)
+  if (kind === "equal") {
+    expect((await structure()).originalImageCount).toBe(2)
+    const first = await image(1)
+    const rgb = await sharp(Buffer.from(first.image!.split(",")[1], "base64")).raw().toBuffer()
+    expect(rgb[0]).toBeGreaterThan(rgb[2])
+  } else {
+    await expect(directPreview("branches.docx", bytes)).rejects.toThrow("兼容")
+    await expect(structure()).rejects.toThrow("无法核实")
+    await expect(image(1)).rejects.toThrow("无法核实")
+  }
+})
+
+it.each(["gif", "missing", "empty", "external", "shared"])(
+  "counts only present referenced PPTX resources without inflating media (%s)", async kind => {
+    const blue = await png("blue")
+    const zip = new AdmZip(visualPptx(blue, 2))
+    const part = "ppt/slides/_rels/slide1.xml.rels"
+    const image = "ppt/media/image1.png"
+    if (kind === "missing" || kind === "empty") zip.deleteFile(image)
+    if (kind === "empty") zip.addFile(image, Buffer.alloc(0))
+    if (kind === "gif") {
+      zip.addFile("ppt/media/image1.gif", await sharp(blue).gif().toBuffer())
+      zip.updateFile(part, Buffer.from(zip.readAsText(part).replace("image1.png", "image1.gif")))
+      const types = "[Content_Types].xml"
+      zip.updateFile(types, Buffer.from(zip.readAsText(types).replace("</Types>",
+        '<Default Extension="gif" ContentType="image/gif"/></Types>')))
+    }
+    if (kind === "external") zip.updateFile(part, Buffer.from(zip.readAsText(part)
+      .replace('Target="../media/image1.png"', 'TargetMode="External" Target="https://invalid.test/a.png"')))
+    const file = { name: "slides.pptx", bytes: zip.toBuffer() }
+    const usage = new Int32Array(new SharedArrayBuffer(8))
+    await indexDesktopDocuments([file], signal, { usage, check: vi.fn(), load: async () => file.bytes })
+    expect(usage[1]).toBe(0)
+    const { structure, image: read } = unscanned(file.name, file.bytes)
+    const result = await structure()
+    const absent = kind === "missing" || kind === "empty"
+    expect(result.originalImageCount).toBe(2)
+    expect(result.uniqueResourceCount).toBe(absent ? 0 : kind === "gif" ? 2 : 1)
+    expect(result.records.map((r: { figureId: number }) => r.figureId)).toEqual([1, 2])
+    if (kind !== "shared") expect(result.records[0].unavailable).toContain(
+      absent ? "缺失" : kind === "gif" ? "格式不支持" : "外部链接")
+    if (!absent) expect((await read(2)).image).toContain("data:image/webp")
+  }
+)
+
+it.each(["branch", "missing"])("rejects uncertain slide ordinals before projection: %s", async kind => {
+  const zip = new AdmZip(visualPptx(await png("blue")))
+  const part = "ppt/slides/slide1.xml"
+  const extra = kind === "branch"
+    ? '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+      '<mc:Fallback><p:pic><p:blipFill><a:blip r:embed="img"/></p:blipFill></p:pic></mc:Fallback></mc:AlternateContent>'
+    : "<p:pic><p:blipFill/></p:pic>"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part).replace("<p:spTree>", "<p:spTree>" + extra)))
+  const bytes = zip.toBuffer()
+  await expect(directPreview("gap.pptx", bytes)).rejects.toThrow("核实")
+  const { structure, image } = unscanned("gap.pptx", bytes)
+  await expect(structure()).rejects.toThrow("核实")
+  await expect(image(1)).rejects.toThrow("核实")
+})
+
+describe("deferred desktop reads", () => {
+  it("indexes cropped text in body and table order, without granting pixels or inventing captions", async () => {
+    const bytes = croppedWord(["图 90 首段", "甲".repeat(432) + "查找跨块信息", "最后一段"])
+    const { docs, structure, image, load, check } = unscanned("a.docx", bytes)
+    expect(load).not.toHaveBeenCalled()
+    const report = await structure()
+    expect(report.records.map((r: { textRange: number[] }) => r.textRange)).toEqual(
+      [[1, 1], [2, 3], [4, 4]])
+    expect(report.records[0].caption).toBeUndefined()
+    expect((await structure("图 90")).matchCount).toBe(0)
+    const range = await docs.read({ position: 1, op: "range", range: [1, 4] }, signal)
+    expect(range.text).toMatch(/Row 1.*图 90 首段.*Row 2.*Row 3.*最后一段/)
+    expect(range.text).not.toMatch(/MATRIX_HIDDEN_VALUE|PRIVATE/)
+    const gap = await image(2)
+    expect(gap.image).toBeUndefined()
+    expect(JSON.parse(gap.text)).toMatchObject({ textRange: [2, 3], figureId: 2 })
+    expect((await docs.read(endRequest, signal)).text).toContain("最后一段")
+    expect(load).toHaveBeenCalledTimes(1)
+    check.mockImplementation(() => { throw new Error("revoked") })
+    await expect(docs.read(endRequest, signal)).rejects.toThrow()
+    const next = unscanned("a.docm", bytes, false)
+    const search = (query: string) => next.docs.read({ position: 1, op: "search", query }, signal)
+    const hits = JSON.parse((await search("查找跨块信息")).text).records
+    expect(hits[0]).toMatchObject({ from: 2, number: 3 })
+    expect(JSON.parse((await search("MATRIX_HIDDEN_VALUE")).text).records).toEqual([])
+    await expect(next.image(2)).rejects.toThrow()
+  })
+
+  it("reuses only verified text for an evicted grant and checks the original again", async () => {
+    const file = { name: "one.docx", bytes: croppedWord(["KEY_REOPEN"]) }
+    const grant: DeferredIndex = {
+      usage: new Int32Array(new SharedArrayBuffer(8)),
+      load: async () => file.bytes,
+      check: vi.fn()
+    }
+    const first = await indexDesktopDocuments([file], signal, grant)
+    const charged = grant.word!.spent[0]
+    expect(charged).toBeGreaterThan(0)
+    const second = await indexDesktopDocuments([file], signal, grant)
+    expect(grant.word!.spent[0]).toBe(charged)
+    expect(second.commitment).toBe(first.commitment)
+    expect(await second.documents[0].passages[0].read()).toContain("KEY_REOPEN")
+    const changed = { ...file, bytes: croppedWord(["CHANGED"]) }
+    await expect(indexDesktopDocuments([changed], signal, grant)).rejects.toThrow()
+  })
+
+  it.each(["docx", "docm"])("keeps no-tool long %s search within direct text scope", async ext => {
+    const source = { bytes: croppedWord(["ONLY_IN_EMF"]), signal, check: vi.fn() }
+    const search = (query: string) => localDocumentSearch("one." + ext, source, query, 3000)
+    expect(await search("ONLY_IN_EMF")).toBeUndefined()
+    const first = await search("首段")
+    expect(first).toContain("Row 1")
+    expect(first).not.toMatch(/ONLY_IN_EMF|MATRIX_HIDDEN_VALUE/)
+  })
+
+  it("does not expand previous grants or index corrupt EMF runs", async () => {
+    for (const legacyWord of [false, true]) {
+      const bytes = croppedWord(["unapproved"], !legacyWord)
+      const docs = createInlineDocuments({
+        threadId: "old", modelId: "local", routeFingerprint: "route", source: "bot",
+        vision: false, assertCurrent: vi.fn(),
+        files: [{ position: 1, name: "old.docx", imageCount: 0, unscanned: true,
+          legacyWord, load: async () => bytes }]
+      })
+      const text = (await docs.read(endRequest, signal)).text
+      expect(text).toContain("Row 1")
+      expect(text).not.toMatch(/unapproved|PRIVATE|MATRIX_HIDDEN_VALUE/)
+    }
+  })
+
+  it("enforces separate per-object and cumulative Word inflation limits across worker reopens", () => {
+    const usage = new Int32Array(new SharedArrayBuffer(4))
+    const reserve = wordEmfBudget(usage)
+    const mib = 1024 * 1024
+    expect(reserve(48 * mib + 1)).toBe(false)
+    for (let n = 0; n < 5; n++) expect(reserve(48 * mib)).toBe(true)
+    expect(wordEmfBudget(usage)(16 * mib + 1)).toBe(false)
+    expect(wordEmfBudget(usage)(16 * mib)).toBe(true)
+    expect(reserve(100)).toBe(false)
+  })
+
+  it.each(["small", "single", "total"] as const)("reads only the requested non-vector in %s", async mode => {
+    const bytes = mixedWordDrawings(await png("red"), await png("blue"), mode)
+    const original = createHash("sha256").update(bytes).digest("hex")
+    const { docs, load, structure, image } = unscanned("a.docx", bytes)
+    expect(load).not.toHaveBeenCalled()
+    expect(await structure()).toMatchObject({
+      position: 1, originalImageCount: 4, uniqueResourceCount: 4,
+      records: [
+        { figureId: 1, format: "PNG", status: "unchecked" },
+        { figureId: 2, format: "EMF", status: "unavailable", location: "第 2 段" },
+        { figureId: 3, status: "unchecked" },
+        { figureId: 4, status: "unchecked" }
+      ]
+    })
+    expect((await docs.read(endRequest, signal)).text).toContain("Row 4")
+    expect((await image(2)).text).toContain("EMF")
+    expect(load).toHaveBeenCalledTimes(1)
+    expect((await image(3)).text).toContain("尺寸超限")
+    const last = await image(4)
+    const pixel = await sharp(Buffer.from(last.image!.split(",")[1], "base64")).raw().toBuffer()
+    expect(pixel[2]).toBeGreaterThan(pixel[0])
+    expect((await structure()).records.map((r: { status: string }) => r.status))
+      .toEqual(["unchecked", "unavailable", "unavailable", "decoded"])
+    expect(load).toHaveBeenCalledTimes(3)
+    await expect(image(5)).rejects.toThrow()
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(original)
+  }, 15000)
+
+  it("resolves exact caption numbers, counts duplicate resources and paginates by grant", async () => {
+    const red = await png("red")
+    const zip = new AdmZip(visualDocx(Array(40).fill(red)))
+    const doc = "word/document.xml"
+    const rels = "word/_rels/document.xml.rels"
+    zip.updateFile(rels, Buffer.from(zip.readAsText(rels).replace("p1.png", "p0.png")))
+    zip.updateFile(doc, Buffer.from(zip.readAsText(doc)
+      .replace("Row 1", "图 4-1 折线").replace("Row 2", "图 4-1 柱形")
+      .replace("Row 4", "图 3 蓝色").replace("Row 5", "图 30 电路")))
+    const bytes = zip.toBuffer()
+    const { structure, image } = unscanned("a.docx", bytes, false)
+    await expect(image(4)).rejects.toThrow()
+    expect(await structure("图3")).toMatchObject({ originalImageCount: 40,
+      uniqueResourceCount: 39, matchCount: 1, ambiguous: false,
+      records: [{ figureId: 4, caption: "图 3 蓝色" }] })
+    expect(await structure("图 4")).toMatchObject({ matchCount: 0 })
+    expect(await structure("图 4-1")).toMatchObject({ matchCount: 2, ambiguous: true })
+    const first = await structure()
+    expect(first.cursor).toBeTruthy()
+    await expect(unscanned("a.docx", bytes).structure(undefined, first.cursor)).rejects.toThrow()
+    const second = await structure(undefined, first.cursor)
+    expect(second.records[0].figureId).toBe(first.records.length + 1)
+    await expect(structure(undefined, first.cursor)).rejects.toThrow()
+  }, 15000)
+
+  it("opens unknown figures directly, rechecks bytes and stops publication after revocation", async () => {
+    const red = visualDocx([await png("red")])
+    const { image, load, check } = unscanned("a.docx", red)
+    expect((await image(1)).image).toContain("data:image/webp")
+    load.mockResolvedValueOnce(visualDocx([await png("blue")]))
+    await expect(image(1)).rejects.toThrow("已变更")
+    check.mockImplementation(() => { throw new Error("revoked") })
+    await expect(image(1)).rejects.toThrow("revoked")
+  }, 15000)
+
+  it("charges failed and successful inflations across workers and does not inflate unused media", async () => {
+    const blue = await png("blue")
+    const file = { name: "source.docx", bytes: visualDocx([Buffer.from("invalid"), blue]) }
+    const usage = new Int32Array(new SharedArrayBuffer(8))
+    const grant = { usage, check: vi.fn(), load: async () => file.bytes }
+    const { documents: [doc] } = await indexDesktopDocuments([file], signal, grant)
+    expect(usage[1]).toEqual(0)
+    const xml = usage[0]
+    expect(xml).toBeGreaterThan(0)
+    await expect(doc.figures[0].readWebp(signal)).rejects.toThrow()
+    expect([...usage]).toEqual([xml * 2 + 7, 1])
+    await doc.figures[1].readWebp(signal)
+    expect([...usage]).toEqual([xml * 3 + 7 + blue.length, 2])
+    usage[0] = 64 * 1024 * 1024 - xml - blue.length + 1
+    await expect(doc.figures[1].readWebp(signal)).rejects.toThrow("上限")
+    expect(usage[1]).toBe(2)
+  }, 15000)
+
+  it("keeps pages, slides, cells and static HTML text separate from image extraction", async () => {
+    const blue = await png("blue")
+    for (const [name, bytes, last, count] of [
+      ["p.pdf", visualPdf(2), "D3_PAGE_2", 2],
+      ["p.pptx", visualPptx(blue, 2), "D3_SLIDE_2", 2],
+      ["p.xlsx", visualXlsx(blue), "147", 1],
+      ["p.html", Buffer.from('<img src="data:image/png;base64,' + blue.toString("base64") + '"><p>END</p>'), "END", 1]
+    ] as const) {
+      const { docs, structure, image } = unscanned(name, bytes)
+      const result = await structure().catch(error => { throw new Error(name, { cause: error }) })
+      if (name.endsWith("pdf")) {
+        expect(result).toMatchObject({
+          originalImageCount: null, indexedRenderablePageCount: count, partial: false
+        })
+        expect(result.records[1].location).toBe("第 2 页（整页渲染）")
+      } else expect(result.originalImageCount, name).toBe(count)
+      expect(JSON.stringify(result), name).not.toContain(last)
+      if (name.endsWith("pptx")) expect(result.uniqueResourceCount).toBe(1)
+      expect((await docs.read(endRequest, signal)).text, name).toContain(last)
+      expect((await image(count)).image, name).toContain("data:image/webp")
+    }
+  }, 30000)
+})
+
+async function captionedWord(large: boolean) {
+  const red = await png("red"), blue = await png("blue")
+  const vectors = new Set([2, 4, 6, 8, 10, 12, 14, 16, 18])
+  const zip = new AdmZip(visualDocx(Array.from({ length: 23 }, (_, index) =>
+    vectors.has(index) ? null : index === 3 ? blue : red)))
+  const doc = "word/document.xml"
+  const rels = "word/_rels/document.xml.rels"
+  const types = "[Content_Types].xml"
+  zip.updateFile(types, Buffer.from(zip.readAsText(types).replace("</Types>",
+    '<Default Extension="emf" ContentType="image/x-emf"/></Types>')))
+  let count = 0
+  zip.updateFile(doc, Buffer.from(zip.readAsText(doc).replace(/Row (\d+)/g, (_, n) =>
+    vectors.has(Number(n) - 1) ? "向量" : "图 " + ++count + " 文件内题注")))
+  let links = zip.readAsText(rels)
+  for (const index of vectors) {
+    const base = "p" + index
+    links = links.replace(base + ".png", base + ".emf")
+    zip.addFile("word/media/" + base + ".emf", Buffer.from("ignored"))
+  }
+  zip.updateFile(rels, Buffer.from(links))
+  if (large) {
+    // Unselected media have a large total declaration. Never inflate these payloads.
+    const padding = Buffer.alloc(34 * 1024 * 1024)
+    let seed = 123456789
+    for (let i = 0; i < padding.length; i++) {
+      seed ^= seed << 13
+      seed ^= seed >>> 17
+      seed ^= seed << 5
+      padding[i] = seed & 255
+    }
+    zip.addFile("word/media/unused.bin", padding)
+  }
+  for (const entry of zip.getEntries()) entry.header.time = new Date(2026, 0, 1)
+  const bytes = zip.toBuffer()
+  if (large) {
+    for (const index of vectors) {
+      const name = Buffer.from("word/media/p" + index + ".emf")
+      const header = bytes.lastIndexOf(name) - 46
+      expect(bytes.readUInt32LE(header)).toBe(0x02014b50)
+      bytes.writeUInt32LE(Math.floor(170 * 1024 * 1024 / vectors.size), header + 24)
+    }
+  }
+  return bytes
+}
+
+it.each([false, true])("maps caption 3 past a vector to object 4 with 14 captions and 9 EMFs (large %s)", async large => {
+  const bytes = await captionedWord(large)
+  const hash = createHash("sha256").update(bytes).digest("hex")
+  const { structure, image, load } = unscanned("report.docx", bytes)
+  const report = await structure("图 3")
+  expect(report).toMatchObject({
+    originalImageCount: 23, uniqueResourceCount: 23, matchCount: 1, ambiguous: false,
+    records: [{ figureId: 4, location: "第 4 段", status: "unchecked" }]
+  })
+  expect((await image(3)).text).toContain("EMF")
+  expect(load).toHaveBeenCalledTimes(1)
+  const target = await image(4)
+  const pixel = await sharp(Buffer.from(target.image!.split(",")[1], "base64")).raw().toBuffer()
+  expect(pixel[2]).toBeGreaterThan(pixel[0])
+  expect(createHash("sha256").update(bytes).digest("hex")).toBe(hash)
+}, 30000)
+
+it("finds bounded tool-less excerpts across fragments without silently sending a prefix", async () => {
+  const source = { bytes: Buffer.from("a".repeat(438) + "CrossBoundary\n" +
+    "b".repeat(5000) + "\n销售额 124\n" + "z".repeat(5000) + "\n结论确认"), signal, check: vi.fn() }
+  const search = (question: string) => localDocumentSearch("a.txt", source, question, 2000)
+  const result = await search("CrossBoundary，请查询销售额是多少？结尾")
+  expect(result).toMatch(/未提供全文[\s\S]*Cr[\s\S]*ossBoundary[\s\S]*销售额 124[\s\S]*结论确认/)
+  expect(result!.length).toBeLessThanOrEqual(2000)
+  expect(await search("unrelated")).toBeUndefined()
+  source.check.mockImplementation(() => { throw new Error("revoked") })
+  await expect(search("CrossBoundary")).rejects.toThrow("revoked")
+})
+
+it("does not claim text-only RTF has zero pictures", async () => {
+  const hex = (await png("red")).toString("hex")
+  const bytes = Buffer.from(String.raw`{\rtf1\ansi Hello{\pict\pngblip ${hex}}done}`)
+  const { structure } = unscanned("note.rtf", bytes)
+  expect(await structure()).toMatchObject({
+    originalImageCount: null, indexedImageCount: 0, note: expect.stringContaining("未统计")
+  })
+})
+
+it("resolves an exact slide page or sheet row without treating ordinals as keywords", async () => {
+  const search = (filename: string, bytes: Buffer, question: string) =>
+    localDocumentSearch(filename, { bytes, signal, check: () => {} }, question, 2200)
+  const slides = visualPptx(await png("red"), 16)
+  expect(await search("a.pptx", slides, "第7页")).toContain("D3_SLIDE_7")
+  const book = XLSX.utils.book_new()
+  const cells = Array.from({ length: 16 }, (_, i) => ["price" + String.fromCharCode(65 + i) + " 71"])
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(cells), "Sales")
+  for (const bookType of ["xlsx", "xlsb"] as const) {
+    const bytes = XLSX.write(book, { type: "buffer", bookType })
+    expect(await search("a." + bookType, bytes, "第7行")).toContain("priceG")
+    expect(await search("a." + bookType, bytes, "第71行")).toBeUndefined()
+  }
+}, 15000)
+
+it("uses real XLSB cell coordinates, never a row number pasted into a value", async () => {
+  const book = XLSX.utils.book_new()
+  const rows = Array.from({ length: 7 }, (_, i) => ["item" + i, "value" + i])
+  rows[0][0] = "ordinary text\nR71C1\tvalue from row one"
+  rows[6][1] = "z".repeat(490) + "last value"
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), "Sales")
+  const bytes = XLSX.write(book, { type: "buffer", bookType: "xlsb" })
+  const search = (question: string) =>
+    localDocumentSearch("a.xlsb", { bytes, signal, check: vi.fn() }, question, 2400)
+  const match = await search("第7行")
+  expect(match).toContain("【Sales R7C1】")
+  expect(match).toContain("【Sales R7C2，字符 441–500】")
+  expect(match).toContain("last value")
+  expect(await search("第71行")).toBeUndefined()
+  const first = await search("第1行")
+  expect(first).toContain("【Sales R1C1】\nordinary text\nR71C1\tvalue from row one")
+})
+
+it("tells a model how many visible sheets exist and provides verified example cells", async () => {
+  const book = XLSX.utils.book_new()
+  for (const name of ["One", "Private", "Three", "Four"])
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([[name + "_example"]]), name)
+  XLSX.utils.book_set_sheet_visibility(book, 1, 1)
+  const bytes = XLSX.write(book, { type: "buffer", bookType: "xlsx" })
+  const { docs } = unscanned("table.xlsx", bytes)
+  const res = await docs.read({ position: 1, op: "range", range: [1, 3] }, signal)
+  expect(JSON.parse(res.text).visibleSheetCount).toBe(3)
+  expect(res.text).toContain("One_example")
+  expect(res.text).not.toContain("Private")
+  const local = await localDocumentSearch("table.xlsx", {bytes, signal, check: () => {}}, "能读这个表吗", 3000)
+  expect(local).toContain("可见工作表共 3 张")
+  expect(local).not.toContain("Private")
+})
+
+it("reports a page limit as partial and charges calls through the eighth read", async () => {
+  const { structure } = unscanned("slides.pptx", visualPptx(await png("red"), 257))
+  expect(await structure()).toMatchObject({
+    originalImageCount: null, indexedImageCount: 256, uniqueResourceCount: null
+  })
+  const { image, load } = unscanned("mixed.docx",
+    mixedWordDrawings(await png("red"), await png("blue"), "small"))
+  for (let i = 0; i < 8; i++) expect((await image(2)).text).toContain("EMF")
+  await expect(image(2)).rejects.toThrow("上限")
+  expect(load).toHaveBeenCalledTimes(1)
+})
+
+it("isolates cancellation while reading pixels from a cached text index", async () => {
+  const data = visualDocx([await png("red")])
+  const { docs, image, load } = unscanned("report.docx", data)
+  const first = new AbortController()
+  await docs.read(endRequest, first.signal)
+  const stop = new AbortController()
+  load.mockImplementationOnce(async () => {
+    first.abort()
+    stop.abort()
+    return data
+  })
+  await expect(image(1, stop.signal)).rejects.toMatchObject({ name: "AbortError" })
+  expect((await image(1)).image).toContain("data:image/webp")
+})
+
+it("counts unavailable figure receipts against the same budget as cached text", async () => {
+  const setup = () => createInlineDocuments({
+    threadId: "t", source: "desktop", modelId: "local", routeFingerprint: "route",
+    vision: true, assertCurrent: vi.fn(),
+    files: [
+      { name: "long.txt", imageCount: 0, position: 1, unscanned: true,
+        load: async () => Buffer.from("x".repeat(3140)) },
+      { name: "old.docx", imageCount: 0, position: 2, wordDrawingOrder: ["EMF"],
+        load: async () => { throw new Error("must not load") } }
+    ]
+  })
+  for (const gaps of [false, true]) {
+    const docs = setup()
+    const range = () => docs.read({ position: 1, op: "range", range: [1, 8] }, signal)
+    for (let i = 0; i < 3; i++) expect(JSON.parse((await range()).text).cursor).toBeUndefined()
+    if (gaps) {
+      for (let i = 0; i < 4; i++)
+        expect((await docs.read({ position: 2, op: "image", figureId: 1 }, signal)).text).toContain("EMF")
+      await expect(range()).rejects.toThrow("上限")
+    } else expect((await range()).text).toContain("xxxx")
+  }
+})
+
+it("links the next caption paragraph, excludes unrelated prose and rejects absent relationships", async () => {
+  const red = await png("red")
+  const zip = new AdmZip(visualDocx([red, red]))
+  const doc = "word/document.xml"
+  zip.updateFile(doc, Buffer.from(zip.readAsText(doc)
+    .replace("</w:p>", "</w:p><w:p><w:r><w:t>图 3 2024年度曲线</w:t></w:r></w:p>")
+    .replace("</w:body>", "<w:p><w:r><w:t>另起段落</w:t></w:r></w:p>" +
+      "<w:p><w:r><w:t>图 5 其他内容</w:t></w:r></w:p></w:body>")))
+  const { structure } = unscanned("report.docx", zip.toBuffer())
+  expect(await structure("图 3")).toMatchObject({
+    matchCount: 1, records: [{ figureId: 1, caption: "图 3 2024年度曲线" }]
+  })
+  expect(await structure("图 5")).toMatchObject({ matchCount: 0, ambiguous: true })
+  const missing = unscanned("missing.docx", visualDocx([red, red], { missingRelationship: true }))
+  await expect(missing.image(1)).rejects.toThrow("无法核实")
+})
+
+it.each(["emf", "external", "missing", "missing-part"] as const)(
+  "keeps an unavailable XLSX drawing at C2 ahead of the blue PNG at C5 (%s)", async first => {
+    const bytes = mixedSheetDrawings(await png("blue"), first)
+    const { structure, image, load } = unscanned("drawing.xlsx", bytes)
+    const gap = await image(1)
+    expect(gap.image).toBeUndefined()
+    expect(JSON.parse(gap.text).unavailable).toBeTruthy()
+    expect(load).toHaveBeenCalledTimes(1)
+    const report = await structure()
+    expect(report).toMatchObject({
+      originalImageCount: 2, uniqueResourceCount: first === "emf" ? 2 : 1,
+      records: [
+        { figureId: 1, location: expect.stringContaining("C2"), status: "unavailable" },
+        { figureId: 2, location: expect.stringContaining("C5"), status: "unchecked" }
+      ]
+    })
+    if (first === "emf") expect(report.records[0].format).toBe("EMF")
+    expect(JSON.stringify(report)).not.toContain("example.invalid")
+    const target = await image(2)
+    expect(JSON.parse(target.text).location).toContain("C5")
+    const pixel = await sharp(Buffer.from(target.image!.split(",")[1], "base64")).raw().toBuffer()
+    expect(pixel[2]).toBeGreaterThan(pixel[0])
+    await expect(image(3)).rejects.toThrow()
+  }, 15000
+)
+
+it.each(["broken", "duplicate"] as const)("refuses uncertain drawing positions (%s)", async first => {
+  const bytes = mixedSheetDrawings(await png("blue"), first)
+  await expect(unscanned("drawing.xlsx", bytes).image(1)).rejects.toThrow("无法核实")
+})
+
+it("keeps an external HTML object before an embedded PNG without fetching the link", async () => {
+  const blue = await png("blue")
+  const html = '<img src="https://example.invalid/ignored.png"><img src="data:image/png;base64,' +
+    blue.toString("base64") + '"><p>END</p>'
+  const { structure, image } = unscanned("images.html", Buffer.from(html))
+  expect((await image(1)).image).toBeUndefined()
+  expect(await structure()).toMatchObject({ originalImageCount: 2 })
+  expect((await image(2)).image).toContain("webp")
+})
+
+it("does not infer a PDF image count and can render page 33", async () => {
+  const { structure, image } = unscanned("pages.pdf", visualPdf(33, true))
+  expect(await structure()).toMatchObject({
+    originalImageCount: null, indexedRenderablePageCount: 33, partial: false
+  })
+  expect(JSON.parse((await image(33)).text).location).toContain("第 33 页")
+}, 15000)
+
+it("distinguishes text-only sheets from a missing drawing tree", async () => {
+  const workbook = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([["text"]]), "Sheet")
+  const plain = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" })
+  expect((await unscanned("book.xlsx", plain).structure()).originalImageCount).toBe(0)
+  const malformed = new AdmZip(visualXlsx(await png("blue")))
+  for (const entry of malformed.getEntries())
+    if (/^xl\/(?:drawings|media)\//.test(entry.entryName)) malformed.deleteFile(entry)
+  await expect(unscanned("drawing.xlsx", malformed.toBuffer()).structure()).rejects.toThrow("无法核实")
+})
+
+it("returns both drawings when a second caption on the first repeats the next drawing's number", async () => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+  const part = "word/document.xml"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part)
+    .replace("Row 1", "图 1 属性")
+    .replace("</w:p>", "</w:p><w:p><w:r><w:t>图 3 说明甲</w:t></w:r></w:p>")
+    .replace("Row 2", "图 3 说明乙")))
+  const { structure, load } = unscanned("conflict.docx", zip.toBuffer())
+  expect(await structure("图 3")).toMatchObject({
+    matchCount: 2, ambiguous: true, records: [
+      { figureId: 1, caption: "图 3 说明甲", ambiguous: true },
+      { figureId: 2, caption: "图 3 说明乙", ambiguous: true }
+    ]
+  })
+  expect(await structure("图1")).toMatchObject({
+    matchCount: 1, ambiguous: true, records: [{ figureId: 1, caption: "图 1 属性" }]
+  })
+  expect((await structure()).records[0].captions).toEqual(["图 1 属性", "图 3 说明甲"])
+  expect(load).toHaveBeenCalledTimes(1)
+})
+
+it("matches each same-paragraph caption once per object, including repeated numbers", async () => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+  const part = "word/document.xml"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part)
+    .replace("Row 1", "图 3 甲、图 4－1 乙")
+    .replace("Row 2", "图 30 首 图30 末")))
+  const { structure } = unscanned("multi.docx", zip.toBuffer())
+  expect(await structure("图 3")).toMatchObject({
+    matchCount: 1, ambiguous: true, records: [{ figureId: 1 }]
+  })
+  expect(await structure("图 4-1")).toMatchObject({
+    matchCount: 1, ambiguous: true, records: [{ figureId: 1, caption: "图 4－1 乙" }]
+  })
+  expect(await structure("图 4")).toMatchObject({ matchCount: 0, ambiguous: true })
+  expect(await structure("图 30")).toMatchObject({
+    matchCount: 1, ambiguous: true, records: [{ figureId: 2, captions: ["图 30 首", "图30 末"] }]
+  })
+})
+
+it.each([".", "．"])("recognizes a caption delimiter %s without shortening subnumbers", async dot => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue"), await png("green")]))
+  const part = "word/document.xml"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part)
+    .replace("Row 1", "图 3" + dot + " 红")
+    .replace("Row 2", "图 3 蓝")
+    .replace("Row 3", "图 3" + dot + "1 绿")))
+  const { structure } = unscanned("dot.docx", zip.toBuffer())
+  expect(await structure("图 3")).toMatchObject({
+    matchCount: 2, ambiguous: true, records: [{ figureId: 1 }, { figureId: 2 }]
+  })
+})
+
+it("reports an unknown total for rich data outside the XLSX drawing tree", async () => {
+  const zip = new AdmZip(visualXlsx(await png("red")))
+  zip.addFile("xl/richData/rdrichvalue.xml", Buffer.from("<rvData/>"))
+  expect(await unscanned("rich.xlsx", zip.toBuffer()).structure()).toMatchObject({
+    originalImageCount: null, uniqueResourceCount: null, indexedImageCount: 1
+  })
+})
+
+it("indexes only public XLSX cells and preserves unavailable slots before visible images", async () => {
+  const { docs, image, structure } = unscanned("mixed.xlsx", await mixedWorkbook())
+  const tail = await docs.read(endRequest, signal)
+  expect(tail.text).toContain("PUBLIC_TAIL")
+  expect(tail.text).not.toContain("SECRET_")
+  expect((await structure()).records.map((row: { status: string }) => row.status))
+    .toEqual(["unavailable", "unavailable", "unavailable", "unchecked"])
+  for (const n of [1, 2, 3]) expect((await image(n)).image).toBeUndefined()
+  const blue = await image(4)
+  const pixel = await sharp(Buffer.from(blue.image!.split(",")[1], "base64")).raw().toBuffer()
+  expect(pixel[2]).toBeGreaterThan(pixel[0])
+})
+
+it.each(["1", "true", "0", "false"])("checks XLSX picture and group hidden=%s", async hidden => {
+  for (const group of [true, false]) {
+    const zip = new AdmZip(visualXlsx(await png("red")))
+    const part = "xl/drawings/drawing1.xml"
+    const props = '<xdr:cNvPr id="2" name="pic" hidden="' + hidden + '"/>'
+    const xml = zip.readAsText(part)
+    zip.updateFile(part, Buffer.from(group
+      ? xml.replace("<xdr:pic>", "<xdr:grpSp><xdr:nvGrpSpPr>" + props + "</xdr:nvGrpSpPr><xdr:pic>")
+        .replace("</xdr:pic>", "</xdr:pic></xdr:grpSp>")
+      : xml.replace("<xdr:pic>", "<xdr:pic><xdr:nvPicPr>" + props + "</xdr:nvPicPr>")))
+    const { structure, image } = unscanned("private.xlsx", zip.toBuffer())
+    if (hidden === "1" || hidden === "true") {
+      expect((await structure()).records[0]).toMatchObject({ status: "unavailable" })
+      const result = await image(1)
+      expect(result.image).toBeUndefined()
+      expect(result.text).toContain("隐藏")
+    } else expect((await image(1)).image).toBeTruthy()
+  }
+})
+
+it.each(["styled", "plain", "clipped", "separated"])(
+  "checks a standalone caption above the first drawing (%s)", async kind => {
+    const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+    const part = "word/document.xml"
+    const caption = (label: string) => "<w:p>" +
+      (kind === "styled" ? '<w:pPr><w:pStyle w:val="Caption"/></w:pPr>' : "") +
+      "<w:r><w:t>" + label + "</w:t></w:r></w:p>"
+    const above = kind === "clipped" ? "图" + " ".repeat(170) + "3 红色" : "图 3 红色"
+    zip.updateFile(part, Buffer.from(zip.readAsText(part)
+      .replace(/<\/?w:(?:tbl|tr|tc)>/gu, "")
+      .replace(/<w:t>Row [12]<\/w:t>/gu, "")
+      .replace("<w:body>", "<w:body>" + caption(above) + (kind === "separated" ? caption("普通段落") : ""))
+      .replace("</w:body>", caption("图 3 蓝色") + "</w:body>")))
+    const { structure } = unscanned("above.docx", zip.toBuffer())
+    const result = await structure("图 3")
+    if (kind === "separated") {
+      expect(result).toMatchObject({ ambiguous: false, matchCount: 1, records: [{ figureId: 2 }] })
+    } else if (kind === "clipped") {
+      expect(result).toMatchObject({ ambiguous: true })
+    } else {
+      expect(result).toMatchObject({ ambiguous: true, matchCount: 2, records: [
+        { figureId: 1, caption: "图 3 红色" }, { figureId: 2, caption: "图 3 蓝色" }
+      ] })
+    }
+  }
+)
+
+it.each(["line break", "paragraph", "trailing prose", "trailing caption"])("keeps both neighbours of a caption across a %s", async kind => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+  const part = "word/document.xml"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part)
+    .replace(/<\/?w:(?:tbl|tr|tc)>/gu, "")
+    .replace("<w:t>Row 1</w:t>", "")
+    .replace(/<\/w:drawing>(?=<\/w:r><\/w:p><\/w:body>)/u, "</w:drawing>" +
+      (kind === "trailing prose" ? "<w:br/><w:t>After</w:t>"
+        : kind === "trailing caption" ? "<w:br/><w:t>图 4 蓝色</w:t>" : ""))
+    .replace("<w:t>Row 2</w:t>", "<w:t>图 3 红色</w:t>" +
+      (kind === "line break" ? "<w:br/>" : "</w:r></w:p><w:p><w:r>"))))
+  const { structure } = unscanned("between.docx", zip.toBuffer())
+  if (kind === "trailing caption")
+    expect(await structure("图 4")).toMatchObject({ matchCount: 1, ambiguous: true })
+  expect(await structure("图 3")).toMatchObject({
+    ambiguous: true, matchCount: 2, records: [
+      { figureId: 1, ambiguous: true }, { figureId: 2, ambiguous: true }
+    ]
+  })
+})
+
+it.each(["indent", "gap", "split run", "line heading"])("does not assume uniqueness after a long %s", async kind => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+  const part = "word/document.xml"
+  const pad = " ".repeat(170)
+  const label = kind === "line heading" ? "标题</w:t><w:br/><w:t>图 3 红"
+    : kind === "gap" ? "图" + pad + "3 红"
+    : pad + (kind === "indent" ? "" : "</w:t><w:tab/><w:t>") + "图 3 红"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part)
+    .replace("<w:t>Row 1", '<w:t xml:space="preserve">' + label)
+    .replace("Row 2", "图 3 蓝")))
+  const { structure } = unscanned("indented.docx", zip.toBuffer())
+  expect(await structure("图 3")).toMatchObject({
+    ambiguous: true, matchCount: kind === "gap" ? 1 : 2
+  })
+})
+
+it.each(["2 个样本", "-1 项说明", "－1 项说明"])("does not join a number across a drawing: %s", async after => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+  const part = "word/document.xml"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part)
+    .replace("Row 1", "图</w:t><w:t> 3")
+    .replace("</w:drawing>", "</w:drawing><w:t>" + after + "</w:t>")
+    .replace("Row 2", "图 3 蓝色")))
+  const { structure, docs } = unscanned("boundary.docx", zip.toBuffer())
+  expect(await structure("图 3")).toMatchObject({ matchCount: 2, ambiguous: true })
+  expect(await structure("图 32")).toMatchObject({ matchCount: 0 })
+  expect(await structure("图 3-1")).toMatchObject({ matchCount: 0 })
+  const read = await docs.read({ position: 1, op: "range", range: [1, 1] }, signal)
+  expect(read.text).toContain(after)
+  expect(read.text).not.toContain("图 3" + after)
+})
+
+it.each([128, 160, 161, 1024])("does not infer uniqueness beyond %i characters", async length => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+  const part = "word/document.xml"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part)
+    .replace("Row 1", "x".repeat(length) + "</w:t><w:br/><w:t>图 3 红")
+    .replace("Row 2", "图 3 蓝")))
+  const { structure } = unscanned("continuation.docx", zip.toBuffer())
+  expect(await structure("图 3")).toMatchObject({ ambiguous: true })
+})
+
+it("keeps structure bounded without asserting uniqueness past a clipped caption prefix", async () => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue")]))
+  const part = "word/document.xml"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part)
+    .replace("Row 1", "图 1 " + "甲".repeat(20000) + " 图 3 隐藏候选")
+    .replace("Row 2", "图 3 说明乙")))
+  const { structure } = unscanned("long-caption.docx", zip.toBuffer())
+  expect(await structure("图 3")).toMatchObject({ ambiguous: true })
+  expect((await structure()).records[0].caption.length).toBeLessThan(160)
 })

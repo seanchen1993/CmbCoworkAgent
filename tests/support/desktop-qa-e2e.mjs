@@ -1,33 +1,151 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import sharp from "sharp"
 import { seedLegacy, verifyLegacy, verifyPartial } from "./archive-regression.mjs"
 import { writeFile, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import { verifyLongReview } from "./document-review-e2e.mjs"
 import { setupChatFiles } from "./large-attachment-e2e.mjs"
 import { dispatchFiles, waitForPreflight } from "./file-jobs-e2e.mjs"
-import { visualDocx, visualPptx } from "./document-attachment-fixtures.mjs"
+import { mixedWordDrawings, visualDocx, visualPptx } from "./document-attachment-fixtures.mjs"
+
+export async function verifyBlueFigure(url) {
+  if (typeof url !== "string") url = await url.evaluate(async node => {
+    await node.decode()
+    if (!node.src.startsWith("blob:")) return node.src
+    const blob = await (await fetch(node.src)).blob()
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(reader.result)
+      reader.onerror = reject
+      reader.readAsDataURL(blob)
+    })
+  })
+  assert.match(url, /^data:image\/webp;base64,/)
+  const data = Buffer.from(url.split(",")[1], "base64")
+  const { channels } = await sharp(data).stats()
+  // WebP is lossy. Every pixel of the fourth image must still be blue.
+  const [red, green, blue] = channels
+  assert.ok(red.max < 20 && green.max < 20 && blue.min > 235, "Expected blue Word figure 4")
+  return channels.slice(0, 3).map((channel) => Math.round(channel.mean))
+}
+
+export function verifySingleBlueRequest({ model, messages }) {
+  assert.equal(model, "image-history")
+  assert.equal(JSON.stringify(messages).match(/data:image/g)?.length, 1)
+  const content = messages.findLast((message) => message.role === "user").content
+  const images = content.filter((part) => part.type === "image_url")
+  assert.equal(images.length, 1)
+  return verifyBlueFigure(images[0].image_url.url)
+}
+
+export async function verifyWordSelection(context, word, add, send, capture) {
+  const { page, requests } = context
+  const { chat, editor } = context.selectionTarget ?? await setupChatFiles(context, "D6 Word preview")
+  const before = requests.length
+  const start = performance.now()
+  await add(editor, chat, "mixed.docx", word)
+  if (!process.argv.includes("--demand")) await waitForPreflight(chat)
+  const ready = performance.now()
+  await chat.getByRole("button", { name: "预览文档 mixed.docx", exact: true }).click()
+  const draft = page.locator("[data-attachment-preview]")
+  const fourth = draft.locator('[data-draft-figure][aria-label="第 4 张图片"]')
+  await fourth.scrollIntoViewIfNeeded()
+  await fourth.locator("img").waitFor()
+  const preview = performance.now()
+  assert.equal(await draft.locator("figcaption, article [data-chat-search-text]").count(), 0)
+  assert.doesNotMatch(await draft.locator("article").textContent(), /mixed\.docx/)
+  assert.match(await draft.innerText(), /Row 1[\s\S]*Row 2[\s\S]*Row 3[\s\S]*Row 4/)
+  const expanding = performance.now()
+  await fourth.getByRole("button", { name: "预览图片 mixed.docx · 第 4 张", exact: true }).click()
+  const full = page.getByRole("dialog", { name: "mixed.docx", exact: true })
+  await full.locator("img").waitFor()
+  const enlarged = performance.now()
+  await verifyBlueFigure(full.locator("img"))
+  await page.keyboard.press("Escape")
+  await full.waitFor({ state: "hidden" })
+
+  assert.doesNotMatch(await draft.innerText(), /调整发送范围|核对末尾|选图|选段|表格选区|只发|恢复自动/)
+  assert.equal(await draft.locator("select, textarea, input").count(), 0)
+  const rgb = await verifyBlueFigure(fourth.locator("img"))
+  await capture("ordinary-word-preview")
+  await draft.press("Escape")
+  await draft.waitFor({ state: "hidden" })
+  assert.equal(requests.length, before, "Preview contacted the model")
+
+  const calls = await send(editor, "D6_DEFAULT")
+  assert.equal(calls.length, 1)
+  const raw = JSON.stringify(calls[0].messages)
+  assert.match(raw, /mixed\.docx/)
+  assert.doesNotMatch(raw, /data:image/)
+  assert.ok(calls[0].tools.some(t => t.function.name === "read_attachment_text"))
+  assert.ok(calls[0].tools.some(t => t.function.name === "view_attachment_image"))
+  if (process.argv.includes("--demand")) assert.doesNotMatch(raw, /Row [1-4]/)
+  else assert.match(raw, /originalImageCount\\?":4/)
+
+  const opening = performance.now()
+  await chat.getByRole("button", { name: /预览文档 mixed\.docx/ }).click()
+  const book = page.locator("[data-sent-document]")
+  const figure = book.locator('[data-draft-figure][aria-label="第 4 张图片"]')
+  await figure.locator("img").waitFor()
+  const history = performance.now()
+  await book.locator('[data-draft-figure][aria-label="第 1 张图片"] img').waitFor()
+  assert.equal(await book.locator("figcaption, article [data-chat-search-text]").count(), 0)
+  assert.match(await book.innerText(), /Row 1[\s\S]*Row 4/)
+  await verifyBlueFigure(figure.locator("img"))
+  await capture("ordinary-word-history")
+  const uploadedImage = figure.getByRole("button")
+  assert.equal(await uploadedImage.getAttribute("aria-label"),
+    "预览图片 mixed.docx · 第 4 张")
+  await uploadedImage.press("Escape")
+  await book.waitFor({ state: "hidden" })
+  console.log(
+    context.bot ? "R3 W02 Bot Word" : context.selectionTarget ? "R2 W02 project Word" : "R0 W02 P00 ordinary Word",
+    JSON.stringify({
+      bytes: word.length,
+      sha256: createHash("sha256").update(word).digest("hex"),
+      rgb,
+      addMs: Math.round(ready - start),
+      previewMs: Math.round(preview - ready),
+      fullMs: Math.round(enlarged - expanding),
+      historyMs: Math.round(history - opening)
+    })
+  )
+}
 
 export function answerQuestion(body, response) {
   const latest = body.messages.findLastIndex((m) =>
     m.role === "user" && !String(m.content).startsWith("<bot_reply_reminder>"))
   const question = JSON.stringify(body.messages[latest])
-    .match(/D6_[A-Z]+/g)
-    .at(-1)
+    .match(/D6_[A-Z]+/g)?.at(-1) ?? "D6_EMPTY"
   const replies = body.messages.slice(latest + 1).filter(m => m.role === "tool")
-  const publish = question === "D6_GROUPBATCH" && replies.length === 2
-  const name = publish ? "bot_send_message" :
-    question === "D6_IMAGE" ? "view_attachment_image" : "read_attachment_text"
+  if (question === "D6_HOLD" && process.argv.includes("--stress")) return
+  const room = question.startsWith("D6_ROOM")
+  const peer = room && JSON.stringify(body.messages[latest]).includes("ACCEPTED_" + question)
+  const publish = room ? !peer && replies.length === (body.model === "plain" ? 0 : 1)
+    : question === "D6_GROUPBATCH" && replies.length === 2
+  const image = question === "D6_IMAGE" || question === "D6_FOURTH"
+  const name = publish
+    ? "bot_send_message"
+    : image
+      ? "view_attachment_image"
+      : "read_attachment_text"
   const nine = ["D6_PRIVATEBATCH", "D6_GROUPBATCH"].includes(question)
-  const call = (publish || replies.length === 0) &&
+  const call =
+    (publish || replies.length === 0) &&
     body.tools?.some((t) => t.function?.name === name) &&
-    (nine || ["D6_SEARCH", "D6_IMAGE", "D6_TAIL"].includes(question))
-  const args = publish ? { content: "ACCEPTED_" + question + "_" + body.model } :
-    nine ? { position: 8, op: "tail" } :
-    question === "D6_IMAGE"
-      ? { position: 1, figureId: 1 }
-      : question === "D6_SEARCH"
-        ? { position: 1, op: "search", query: "MATCH_VERY_LATE" }
-        : { position: 1, op: "tail" }
+    (room || nine || image || ["D6_SEARCH", "D6_TAIL", "D6_STRUCTURE"].includes(question))
+  const args = publish
+    ? { content: "ACCEPTED_" + question + "_" + body.model }
+    : nine
+      ? { position: 8, op: "tail" }
+      : image
+        ? { position: 1, figureId: question === "D6_FOURTH" ? 4 : 1 }
+        : question === "D6_ROOMBATCH" ? { position: 8, op: "tail" }
+        : room || question === "D6_STRUCTURE" ? { position: 1, op: "structure" }
+        : question === "D6_SEARCH"
+          ? { position: 1, op: "search", query: "MATCH_VERY_LATE" }
+          : { position: 1, op: "tail" }
   const base = { id: crypto.randomUUID(), model: body.model, created: 1 }
   const message = call
     ? {
@@ -38,8 +156,10 @@ export function answerQuestion(body, response) {
           function: { name, arguments: JSON.stringify(input) }
         }))
       }
-    : { role: "assistant", content: "ACCEPTED_" + question }
+    : { role: "assistant", content: peer ? "(pass)" : "ACCEPTED_" + question }
   const finish = call ? "tool_calls" : "stop"
+  if (!call && process.argv.includes("--stress"))
+    Object.defineProperty(body, "answerTime", { value: Date.now() })
   if (body.stream) {
     response.writeHead(200, { "Content-Type": "text/event-stream" })
     const delta = call
@@ -354,6 +474,22 @@ export async function verifyDesktopQa(context) {
   await capture("ordinary-info")
   await send(text.editor, "D6_INFO")
   await send(text.editor, "D6_FENCE")
+  const red = await sharp({
+    create: { width: 12, height: 6, channels: 3, background: "red" }
+  })
+    .png()
+    .toBuffer()
+  const word = mixedWordDrawings(red, png)
+  await add(text.editor, text.chat, "mixed.docx", word)
+  await text.chat.getByText(/原文 4 张图，2 张未读取/).first().waitFor()
+  const [drawingRequest] = await send(text.editor, "有几张图，第 2 张是什么 D6_DRAWINGS")
+  assert.match(JSON.stringify(drawingRequest.messages), /originalImageCount\\?":4/)
+  assert.match(JSON.stringify(drawingRequest.messages), /figureId\\?":2,\\?"reason\\?":\\?"EMF/)
+  await text.chat.getByRole("button", { name: /预览文档 mixed\.docx/ }).click()
+  await book.locator('[data-draft-figure][aria-label="第 4 张图片"]').waitFor({ state: "attached" })
+  assert.match(await book.innerText(), /EMF 矢量图未读取/)
+  await book.getByRole("button", { name: "查找正文" }).press("Escape")
+  await book.waitFor({ state: "hidden" })
 
   const names = Array.from({ length: 9 }, (_, i) => "batch-" + (i + 1) + ".txt")
   await dispatchFiles(page, text.editor, names.map((name, i) => [name, "BATCH_FILE_" + (i + 1)]))
@@ -370,6 +506,33 @@ export async function verifyDesktopQa(context) {
   await page.keyboard.press("Escape")
   console.log("Nine documents: direct ninth and retained first eight verified")
   await verifyLongReview(page, text.chat, text.editor, "ORDINARY")
+  await verifyWordSelection({ ...context, app, page }, word, add, send, capture)
+  // Exercise a separate automatic thread with no preview reads before restart.
+  const automatic = await setupChatFiles({ ...context, app, page }, "D6 Word automatic")
+  await add(automatic.editor, automatic.chat, "mixed.docx", word)
+  await waitForPreflight(automatic.chat)
+  await send(automatic.editor, "D6_AUTOWORD", /originalImageCount\\?":4/)
+  const id = automatic.scope.threadId
+  await page.waitForFunction(async (id) => (await window.api.threads.get(id)).status === "idle", id)
+  app = await context.restart()
+  page = await app.firstWindow()
+  await page.setViewportSize({ width: 1280, height: 780 })
+  await page
+    .locator('[data-sidebar-thread-id="' + id + '"]:visible')
+    .first()
+    .click()
+  const restored = page.locator('[data-chat-thread-id="' + id + '"]')
+  await restored.getByText("ACCEPTED_D6_AUTOWORD", { exact: true }).waitFor()
+  const followUp = await send(
+    restored.locator("textarea.composer-textarea"),
+    "刚才文件第 4 张图是什么 D6_FOURTH",
+    /按需读取的文档内嵌图 4/
+  )
+  assert.equal(followUp.length, 2)
+  const tool = followUp[1].messages.findLast((message) => message.tool_calls?.length).tool_calls[0]
+  assert.equal(tool.function.name, "view_attachment_image")
+  assert.deepEqual(JSON.parse(tool.function.arguments), { position: 1, figureId: 4 })
+  console.log("R0 W02 automatic Word after restart RGB", await verifySingleBlueRequest(followUp[1]))
   const mixed = visualDocx([png])
   const threads = await page.evaluate(async (workspacePath) => {
     const result = []

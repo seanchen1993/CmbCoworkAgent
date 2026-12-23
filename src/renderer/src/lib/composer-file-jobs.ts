@@ -1,6 +1,7 @@
 import { rememberDraftDocument } from "./draft-document-tickets"
 import { rememberQaImport } from "./attachment-qa"
 import { initializeDraftSelection } from "./draft-selection"
+import { cleanIpcError } from "./harness-ipc-error"
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
@@ -60,6 +61,51 @@ export function matchesDraftJob(file: FileAttachment, id: string, attempt?: numb
 export function holdsFileJob(files: readonly FileAttachment[], ticket: FileJobTicket) {
   return files.some(file => matchesDraftJob(file, ticket.attachmentId, ticket.attempt))
 }
+export function canAwaitFiles(rows: readonly ComposerFileRow[]) {
+  return rows.some(row => row.state !== "ready") &&
+    rows.every(row => row.state !== "failed" && row.state !== "cancelled")
+}
+
+/** An import can start inside Send (typed @path or a newly bound Bot).
+ * Release the submit lock on Stop without discarding the still-running import. */
+export function waitForFilePreparation<T>(pending: Promise<T>, signal: AbortSignal) {
+  const stop = Promise.withResolvers<undefined>()
+  const cancel = () => stop.resolve(undefined)
+  if (signal.aborted) cancel()
+  else signal.addEventListener("abort", cancel, { once: true })
+  return Promise.race([pending, stop.promise]).finally(() => signal.removeEventListener("abort", cancel))
+}
+
+/** Wait only for the exact attempts present when Send was pressed. No retry,
+ * edit, persisted draft or replacement can inherit this one-shot intent. */
+export function waitForComposerFiles(
+  rows: readonly ComposerFileRow[], files: readonly FileAttachment[], version: string
+) {
+  const pending = rows.filter(row => row.state !== "ready")
+  let live = canAwaitFiles(rows)
+  return {
+    cancel() { live = false },
+    check(current: readonly ComposerFileRow[], attachments: readonly FileAttachment[], key: string) {
+      if (!live) return "cancel" as const
+      live = false
+      if (key !== version || current.length !== rows.length ||
+          current.some((row, i) => row.id !== rows[i].id || row.attempt !== rows[i].attempt ||
+            row.state === "failed" || row.state === "cancelled") ||
+          files.some(file => !attachments.includes(file)) ||
+          attachments.some(file => !files.includes(file) && (
+            (file.selection && file.selection.text !== "auto") ||
+            !pending.some(row => matchesDraftJob(file, row.id, row.attempt))
+          ))) return "cancel" as const
+      if (canAwaitFiles(current)) {
+        live = true
+        return "waiting" as const
+      }
+      return pending.every(row => attachments.some(file => matchesDraftJob(file, row.id, row.attempt)))
+        ? "send" as const : "cancel" as const
+    }
+  }
+}
+
 interface JobOptions {
   scope: FileJobScope | null
   key: string
@@ -408,7 +454,10 @@ export class ComposerFileJobs {
       const nextBudget = paths.length ? botMentionTextBudgets(paths, remaining) : undefined
       const tickets = await window.api.file.reserveJobs({ ...scope, ...this.options().context?.() }, current.map(row => ({
         attachmentId: row.id, attempt: row.attempt, source: source(this.inputs.get(row.id)!)
-      })), budget())
+      })), budget(), current.map(row => {
+        const input = this.inputs.get(row.id)
+        return input?.kind === "file" ? input.file : null
+      }))
       let priorText = Promise.resolve()
       await Promise.all(tickets.map(async ticket => {
         if (!this.current(ticket.attachmentId, ticket.attempt)) {
@@ -446,7 +495,8 @@ export class ComposerFileJobs {
     if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
     const canRetry = input?.kind === "file" || input?.kind === "workspace"
     if (!canRetry) this.inputs.delete(id)
-    this.patch(id, { state: "failed", error: error instanceof Error ? error.message : "文件解析失败", canRetry, receiptToken: undefined })
+    const message = error instanceof Error ? cleanIpcError(error).split(/\r?\n/, 1)[0] : ""
+    this.patch(id, { state: "failed", error: message || "文件准备失败", canRetry, receiptToken: undefined })
   }
   private async run(ticket: FileJobTicket, scope: FileJobScope) {
     const { attachmentId: id, attempt } = ticket

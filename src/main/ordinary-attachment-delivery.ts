@@ -34,7 +34,7 @@ import {
 } from "./chat-images"
 import { modelAttachmentTextBudget } from "./models/attachment-text-budget"
 import { resolveAttachmentEndpoint } from "./models/image-candidates"
-import { ordinaryDocumentSeal } from "./ordinary-attachment-provenance"
+import { deliveryDomain, ordinaryDocumentSeal } from "./ordinary-attachment-provenance"
 import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
 import { getGlobalRoutingMode } from "./storage"
 import type { AgentInvokeParams } from "./types"
@@ -143,6 +143,7 @@ export async function ordinaryAttachmentTextBudget(
     return { chars: DEFAULT_ATTACHMENT_TOTAL_CHARS, textOnly: true }
   }
   return { chars: modelAttachmentTextBudget(endpoint, images, hints.userTextChars, hints.usedInputTokens),
+    modelId: endpoint.modelId, routeFingerprint: endpoint.routeFingerprint,
     textOnly: endpoint.capability !== "vision" }
 }
 
@@ -154,6 +155,8 @@ async function prepare(
   managedExecution = false
 ) {
   validateOrdinaryAttachmentInputs(request)
+  if (request.files.some(file => file.deferredDocument))
+    throw new Error("这份附件还未准备好发送。请保留草稿，稍后重试。")
   if (
     (request.workspacePath !== null && typeof request.workspacePath !== "string") ||
     (request.modelId !== undefined && typeof request.modelId !== "string") ||
@@ -168,14 +171,37 @@ async function prepare(
     : submittedAttachmentImages(request.files)
   if (new Set(refs.map((ref) => ref.id)).size !== refs.length) throw new Error(invalid)
   const endpoint = currentEndpoint(refs.length > 0)
+  const allocated = request.files.filter(file => file.deferredDelivery)
+  if (allocated.length) {
+    const { isDeferredDocumentEnabled } = await import("./draft-excerpts")
+    if (allocated.some(file => file.deferredRoute !== endpoint.routeFingerprint))
+      throw new Error("附件接收端发生变化，请重新确认")
+    if (!request.partsV2 || allocated.some(file => !isDeferredDocumentEnabled({
+      kind: "thread", threadId: request.threadId, workspacePath: scope.root,
+      entry: file.selectionEntry, fairText: true
+    }))) throw new Error("附件发送方式已变更，请重新添加。")
+    if (endpoint.capability !== "vision" && allocated.some(file => file.selection?.figures.length))
+      throw new Error("当前模型无法接收所选图片，请移除图片或更换模型。")
+  }
+  const references = request.files.filter(file => file.onDemand)
+  if (references.length) {
+    const { documentToolsFor } = await import("./models/document-tools")
+    if (!request.partsV2 || references.length > 8 || managedExecution ||
+        hasNarrowedAttachmentSelection(request.files) ||
+        documentToolsFor(endpoint.modelId) === "none")
+      throw new Error("当前会话或模型无法按需读取这批文档，请重新确认附件。")
+  }
   if (frozen && !recovered && (endpoint.capability === "catalog-unavailable" ||
       (!frozen.routeFingerprint && request.files.some(file => file.selection))))
     throw new Error("无法核实附件接收端，请重新确认")
   if ((request.routeFingerprint !== undefined && request.routeFingerprint !== endpoint.routeFingerprint) ||
       (frozen?.routeFingerprint !== undefined && frozen.routeFingerprint !== endpoint.routeFingerprint))
     throw new Error("附件接收端发生变化，请重新确认")
+  const domain = allocated.length ? deliveryDomain(scope) : undefined
   const assertOwnership = () => {
     scope.assertCurrent()
+    if (domain && domain !== deliveryDomain(scope))
+      throw new Error("登录状态或项目已变化，请重新添加附件。")
     if (recovered) {
       const current =
         request.messageId && chatImageSubmissionReceipt(request.threadId, request.messageId)

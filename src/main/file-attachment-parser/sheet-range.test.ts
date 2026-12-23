@@ -39,7 +39,7 @@ function book() {
     ["OUTSIDE", "id", "SECRET-COL", "amount", "flag", "units", "OUTSIDE"],
     ["OUTSIDE", "line\n2", "SECRET-COL", 7, null, 5, "OUTSIDE"],
     ["OUTSIDE", "SECRET-ROW", "SECRET-COL", 71, 7, 0, "OUTSIDE"],
-    ["MERGED-SECRET", "MERGED-SECRET", "SECRET-COL", 8, null, 1, "OUTSIDE"]
+    ["VISIBLE-MERGED-HEADING", "MERGED-SECRET", "SECRET-COL", 8, null, 1, "OUTSIDE"]
   ])
   sheet["!rows"] = [{}, {}, { hidden: true }]
   sheet["!cols"] = [{}, {}, { hidden: true }]
@@ -64,6 +64,7 @@ describe("verified worksheet rectangles", () => {
   it("keeps original positions without reading another column, hidden row or merged value", async () => {
     const { file, excerpt } = await parse(book())
     const workbook = excerpt.workbook!
+    expect(file.content.match(/VISIBLE-MERGED-HEADING/g)).toHaveLength(1)
     expect(workbook.sheets.map((sheet) => sheet.sheet)).toEqual([1, 3])
     expect(JSON.stringify({ file, excerpt })).not.toMatch(/SECRET|PRIVATE|UNREADABLE|FALSE/)
     expect(excerpt.search?.marks.some(([, at]) => at === "第 3 张表，A2:G2")).toBe(true)
@@ -75,7 +76,7 @@ describe("verified worksheet rectangles", () => {
     expect(result.text).toContain("E2 （公式无可读缓存）")
     expect(result.text).toContain("B4 （合并，已排除）")
     expect(result.text).toContain("E4 （空）")
-    expect(result.text).not.toMatch(/OUTSIDE|OTHER|SECRET|PRIVATE|UNREADABLE|FALSE/)
+    expect(result.text).not.toMatch(/VISIBLE-MERGED-HEADING|OUTSIDE|OTHER|SECRET|PRIVATE|UNREADABLE|FALSE/)
     expect(boundedDraftPreview({ content: file.content, truncated: true, excerpt })).toBe(true)
     for (const invalid of [
       { ...workbook, sheets: [...workbook.sheets, ...workbook.sheets] },

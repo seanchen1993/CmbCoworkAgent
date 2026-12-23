@@ -1,5 +1,7 @@
 import * as React from "react"
 import { toast } from "sonner"
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { ImageViewer } from "./ImageViewer"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
@@ -36,10 +38,89 @@ const tagClasses: Record<string, string> = {
   th: "border border-border bg-muted px-3 py-2 text-left font-medium"
 }
 
-/** Project inert nodes into React; no source attributes or resource elements are copied. */
-function projectOfficeNodes(nodes: ArrayLike<ChildNode>, images: ArrayBuffer[] = []) {
+function OfficeFigure({
+  image,
+  index,
+  ordinal,
+  fileName
+}: {
+  image: ArrayBuffer
+  index: number
+  ordinal: number
+  fileName: string
+}) {
+  const [source, setSource] = React.useState<{ image: ArrayBuffer; url: string }>()
+  const mount = React.useCallback(
+    (node: HTMLImageElement | null) => {
+      if (!node) return
+      const url = URL.createObjectURL(new Blob([image], { type: "image/webp" }))
+      node.src = url
+      setSource({ image, url })
+      return () => URL.revokeObjectURL(url)
+    },
+    [image]
+  )
+  const label = `第 ${ordinal} 张图片`
+  // Word and slide images may be inline inside a paragraph or table cell.
+  return (
+    <span role="figure" aria-label={label} data-draft-figure={index} className="my-3 block">
+      <Dialog>
+        <DialogTrigger asChild>
+          <button
+            type="button"
+            aria-label={`预览图片 ${fileName} · 第 ${ordinal} 张`}
+            className="mx-auto flex min-h-10 min-w-10 max-w-full cursor-zoom-in items-center justify-center rounded-md focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <img
+              ref={mount}
+              alt={label}
+              className="block max-h-[60vh] max-w-full rounded-md object-contain"
+              loading="lazy"
+              draggable={false}
+            />
+          </button>
+        </DialogTrigger>
+        <DialogContent
+          aria-describedby={undefined}
+          className="flex h-[85vh] w-[calc(100%-2rem)] max-w-5xl flex-col gap-0 p-2 pt-10"
+        >
+          <DialogTitle className="sr-only">{fileName}</DialogTitle>
+          {source?.image === image && <ImageViewer filePath={fileName} sourceUrl={source.url} />}
+        </DialogContent>
+      </Dialog>
+    </span>
+  )
+}
+
+// Apply the same per-view image limits to document slots and spreadsheet drawings.
+function createFigureRenderer(fileName: string, images: ArrayBuffer[] = []) {
   const used = new Set<number>()
   let imageBytes = 0
+  return function renderFigure(key: string, index: number, ordinal = index + 1) {
+    const image = index >= 0 && index < OFFICE_PREVIEW_MAX_IMAGES ? images[index] : undefined
+    if (
+      !isOfficePreviewImage(image) ||
+      !Number.isSafeInteger(ordinal) ||
+      ordinal < 1 ||
+      ordinal > OFFICE_PREVIEW_MAX_NODES ||
+      used.has(index) ||
+      imageBytes + image.byteLength > OFFICE_PREVIEW_MAX_TOTAL_IMAGE_BYTES
+    ) {
+      return "（图片不可用，请保存原文件查看）"
+    }
+    used.add(index)
+    imageBytes += image.byteLength
+    return (
+      <OfficeFigure key={key} fileName={fileName} image={image} index={index} ordinal={ordinal} />
+    )
+  }
+}
+
+/** Project inert nodes into React; no source attributes or resource elements are copied. */
+function projectOfficeNodes(
+  nodes: ArrayLike<ChildNode>,
+  figure: ReturnType<typeof createFigureRenderer>
+) {
   let remaining = OFFICE_PREVIEW_MAX_NODES
   let truncated = false
   const visit = (
@@ -65,31 +146,13 @@ function projectOfficeNodes(nodes: ArrayLike<ChildNode>, images: ArrayBuffer[] =
       const key = `${path}-${index}`
       const slot = tag === "span" ? element.getAttribute("data-office-image") : null
       if (slot !== null && !element.childNodes.length) {
-        const index = /^(?:0|[1-9]\d?)$/.test(slot) ? Number(slot) : -1
-        const image = index >= 0 && index < OFFICE_PREVIEW_MAX_IMAGES ? images[index] : undefined
-        if (
-          !isOfficePreviewImage(image) ||
-          used.has(index) ||
-          imageBytes + image.byteLength > OFFICE_PREVIEW_MAX_TOTAL_IMAGE_BYTES
-        ) {
-          result.push("（图片不可用，请保存原文件查看）")
-          continue
-        }
-        used.add(index)
-        imageBytes += image.byteLength
+        const index = /^(?:0|[1-9]\d{0,2})$/.test(slot) ? Number(slot) : -1
+        const original = element.getAttribute("data-office-ordinal")
+        const ordinal = original === null ? undefined : Number(original)
         result.push(
-          <img
-            key={key}
-            alt={`图 ${index + 1}`}
-            className="my-3 block h-auto max-w-full rounded-md"
-            loading="lazy"
-            ref={(node) => {
-              if (!node) return
-              const url = URL.createObjectURL(new Blob([image], { type: "image/webp" }))
-              node.src = url
-              return () => URL.revokeObjectURL(url)
-            }}
-          />
+          original !== null && String(ordinal) !== original
+            ? "（图片不可用，请保存原文件查看）"
+            : figure(key, index, ordinal)
         )
         continue
       }
@@ -116,30 +179,66 @@ function projectOfficeNodes(nodes: ArrayLike<ChildNode>, images: ArrayBuffer[] =
   return { nodes: projected, truncated }
 }
 
-function projectOfficeHtml(html: string, images?: ArrayBuffer[]) {
+function projectOfficeHtml(html: string, fileName: string, images?: ArrayBuffer[]) {
   // Template descendants stay inert, including images. Prevent input closing our wrapper.
   const document = new DOMParser().parseFromString(
     `<template>${html.replace(/<\/template/gi, "&lt;/template")}</template>`,
     "text/html"
   )
-  return projectOfficeNodes(document.querySelector("template")?.content.childNodes ?? [], images)
+  return projectOfficeNodes(
+    document.querySelector("template")?.content.childNodes ?? [],
+    createFigureRenderer(fileName, images)
+  )
 }
 
 type Cell = { row: number; column: number }
 type CellRange = { anchor: Cell; focus: Cell }
 
+type Workbook = Extract<WorkspaceOfficePreviewData, { kind: "spreadsheet" }>
+
 function SpreadsheetTable({
   preview,
-  sheet
+  sheet,
+  fileName
 }: {
-  preview: WorkspaceOfficePreviewData
-  sheet: { name: string; rows: string[][] } | undefined
+  preview: Workbook
+  sheet: Workbook["sheets"][number] | undefined
+  fileName: string
 }) {
   const rows = sheet?.rows.slice(0, OFFICE_PREVIEW_MAX_ROWS) ?? []
   const columns = Math.min(
     OFFICE_PREVIEW_MAX_COLUMNS,
     rows.reduce((count, row) => Math.max(count, row.length), 0)
   )
+  const drawings = React.useMemo(() => {
+    const byRow = new Map<number, React.ReactNode[]>()
+    const figure = createFigureRenderer(fileName, preview.images)
+    for (const drawing of sheet?.drawings?.slice(0, OFFICE_PREVIEW_MAX_NODES) ?? []) {
+      if (drawing.row < 0 || drawing.row > rows.length) continue
+      const row = byRow.get(drawing.row) ?? []
+      const key = `drawing-${drawing.row}-${row.length}`
+      row.push(
+        drawing.image === undefined ? (
+          <p key={key} className="text-muted-foreground">
+            {drawing.reason || "图片不可用"}
+          </p>
+        ) : (
+          figure(key, drawing.image, drawing.ordinal)
+        )
+      )
+      byRow.set(drawing.row, row)
+    }
+    return byRow
+  }, [fileName, preview.images, rows.length, sheet])
+  // Drawings follow the anchored row. Keep them outside sticky headers, selection and copy.
+  const drawingRow = (row: number) =>
+    drawings.has(row) && (
+      <tr>
+        <td colSpan={columns + 1} className="border border-border px-3 py-2">
+          <div className="sticky left-0 w-fit max-w-[min(36rem,70vw)]">{drawings.get(row)}</div>
+        </td>
+      </tr>
+    )
   // A long first cell is still readable in full; repeating it in every row's
   // accessible name must not multiply the bounded preview payload.
   const columnLabels = Array.from({ length: columns }, (_, column) => {
@@ -301,7 +400,7 @@ function SpreadsheetTable({
       {range && (
         <div
           className="shrink-0 border-b border-border bg-muted/40 px-4 py-2"
-          role="region"
+          role="group"
           aria-label="所选单元格"
         >
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -376,28 +475,35 @@ function SpreadsheetTable({
               </tr>
             </thead>
             <tbody>
+              {drawingRow(0)}
               {rows.slice(1).map((_, index) => (
-                <tr key={index}>
-                  <th
-                    scope="row"
-                    className="border border-border bg-muted/40 px-2 text-right text-xs font-normal text-muted-foreground"
-                  >
-                    {index + 2}
-                  </th>
-                  {Array.from({ length: columns }, (_, column) => (
-                    <td
-                      key={column}
-                      role="gridcell"
-                      aria-selected={selected({ row: index + 1, column })}
-                      className="border border-border"
+                <React.Fragment key={index}>
+                  <tr>
+                    <th
+                      scope="row"
+                      className="border border-border bg-muted/40 px-2 text-right text-xs font-normal text-muted-foreground"
                     >
-                      {cellButton({ row: index + 1, column })}
-                    </td>
-                  ))}
-                </tr>
+                      {index + 2}
+                    </th>
+                    {Array.from({ length: columns }, (_, column) => (
+                      <td
+                        key={column}
+                        role="gridcell"
+                        aria-selected={selected({ row: index + 1, column })}
+                        className="border border-border"
+                      >
+                        {cellButton({ row: index + 1, column })}
+                      </td>
+                    ))}
+                  </tr>
+                  {drawingRow(index + 1)}
+                </React.Fragment>
               ))}
+              {drawingRow(rows.length)}
             </tbody>
           </table>
+        ) : drawings.size ? (
+          Array.from(drawings.values())
         ) : (
           <p className="text-muted-foreground">工作表为空。</p>
         )}
@@ -406,7 +512,7 @@ function SpreadsheetTable({
   )
 }
 
-export function BotOfficeFilePreview({
+export function OfficeFilePreview({
   preview,
   filePath
 }: {
@@ -416,14 +522,21 @@ export function BotOfficeFilePreview({
   const [selection, setSelection] = React.useState({ preview, index: 0 })
   const selectedSheet = selection.preview === preview ? selection.index : 0
   if (selection.preview !== preview) setSelection({ preview, index: 0 })
-  const document = React.useMemo(
-    () => (preview.kind === "docx" ? projectOfficeHtml(preview.html, preview.images) : null),
-    [preview]
-  )
   const fileName = filePath.split(/[\\/]/).pop() ?? filePath
+  const document = React.useMemo(
+    () =>
+      preview.kind === "spreadsheet"
+        ? null
+        : projectOfficeHtml(preview.html, fileName, preview.images),
+    [fileName, preview]
+  )
   if (document) {
     return (
-      <div className="min-h-0 flex-1 overflow-auto p-6" role="document" aria-label={fileName}>
+      <article
+        className="right-panel-scroll min-h-0 flex-1 select-text overflow-auto p-6 [overflow-wrap:anywhere]"
+        role="document"
+        aria-label={fileName}
+      >
         <div className="space-y-4 break-words">{document.nodes}</div>
         {!document.nodes.length && <p className="text-muted-foreground">文档没有可预览的内容。</p>}
         {document.truncated && (
@@ -431,7 +544,7 @@ export function BotOfficeFilePreview({
             内容较多，仅展示部分内容。请下载查看完整文档。
           </p>
         )}
-      </div>
+      </article>
     )
   }
   if (preview.kind !== "spreadsheet") return null
@@ -442,6 +555,7 @@ export function BotOfficeFilePreview({
     preview.truncated ||
     preview.sheets.length > sheets.length ||
     sheet?.truncated ||
+    (sheet?.drawings?.length ?? 0) > OFFICE_PREVIEW_MAX_NODES ||
     (sheet?.rows.length ?? 0) > rows.length ||
     rows.some((row) => row.length > OFFICE_PREVIEW_MAX_COLUMNS)
   return (
@@ -466,7 +580,12 @@ export function BotOfficeFilePreview({
         value={String(selectedSheet)}
         className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden focus-visible:ring-inset"
       >
-        <SpreadsheetTable key={selectedSheet} preview={preview} sheet={sheet} />
+        {preview.notice && (
+          <p role="status" className="shrink-0 px-4 py-2 text-sm text-muted-foreground">
+            {preview.notice}
+          </p>
+        )}
+        <SpreadsheetTable fileName={fileName} key={selectedSheet} preview={preview} sheet={sheet} />
         {truncated && (
           <p role="status" className="shrink-0 px-4 py-2 text-sm text-muted-foreground">
             内容较多，仅展示部分行、列或工作表。请下载查看完整工作簿。

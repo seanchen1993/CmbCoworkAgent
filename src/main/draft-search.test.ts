@@ -8,10 +8,9 @@ import {
 } from "./draft-search"
 import { PassageCollector } from "./file-attachment-parser/excerpts"
 import { boundedDraftPreview } from "./file-attachment-parser/protocol"
-import { mapDraftRange } from "../renderer/src/lib/draft-selection"
 
 describe("bounded draft search", () => {
-  it("finds literal, cross-block text and round-trips display selections including CRLF", () => {
+  it("finds literal, cross-block text and resolves legacy offsets including CRLF", () => {
     const source = new PassageCollector(true)
     source.write('one\r\n2,"[]\r')
     source.write('\n🌍"\r')
@@ -27,7 +26,7 @@ describe("bounded draft search", () => {
     expect(find(false, first.end)).toEqual(second)
     expect(find(true, first.start)).toEqual(second)
     expect(find(false, second.end)).toEqual(first)
-    const span = mapDraftRange(first.content, 7, 12)!
+    const span = { start: first.start, end: first.end + "\r\n🌍".length }
     expect(resolveDraftSearch(excerpt, span)).toEqual({
       text: "[]\r\n🌍",
       location: expect.stringContaining("第 2–3 行")

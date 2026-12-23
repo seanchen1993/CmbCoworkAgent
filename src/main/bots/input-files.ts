@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { lstat } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import type { BotTask } from "../../shared/bots/contracts"
-import { isParsedPagedDocument, type FileAttachment } from "../../shared/file-attachment"
+import { isPagedChatDocument, isParsedPagedDocument, type FileAttachment } from "../../shared/file-attachment"
 import { hasBotInputImages, isBotImageInput, type BotInputFile } from "../../shared/bots/input-files"
 import { compileTextAttachmentParts } from "../../shared/attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
@@ -24,7 +24,11 @@ export function canRequestWorkOriginal(task: BotTask, file: BotInputFile) {
   const a = file.attachment
   return task.origin.kind === "user" && !task.mockSource && !task.workId && !file.workId &&
     (a?.selectionEntry === "bot-private" || a?.selectionEntry === "bot-new") &&
-    a.botDocumentVersion === 1 && !a.fileInfoOnly && !isParsedPagedDocument(a) &&
+    !restrictedPath(file.file.filePath) &&
+    (a.botDocumentVersion === 1 ||
+      (a.botDocumentVersion === 2 && !!a.botInlineReader && !a.deferredDocument &&
+        !isPagedChatDocument(a.filename) && a.selection?.text === "auto" && !a.selection.figures.length)) &&
+    !a.fileInfoOnly && !isParsedPagedDocument(a) &&
     (a.selection?.text === "auto" || a.selection?.text === "all") &&
     !(task.origin.attachmentDelivery?.mode === "text" && hasBotInputImages(file))
 }
@@ -37,6 +41,13 @@ export function workOriginalCopy(file: BotInputFile): BotInputFile {
   delete attachment.selectionLocation
   delete attachment.botInlineReader
   delete attachment.botDocumentVersion
+  delete attachment.botSelectionDigest
+  delete attachment.deferredDocument
+  delete attachment.onDemand
+  delete attachment.deferredDelivery
+  delete attachment.deferredRoute
+  delete attachment.inlineKey
+  delete attachment.inlineAvailable
   return { ...file, attachment, blockHash: inputAttachmentHash(attachment) }
 }
 
@@ -44,7 +55,16 @@ export function inputAttachmentHash(attachment: FileAttachment): string {
   return createHash("sha256")
     .update(buildAttachmentMessageParts([attachment]).attachmentModelBlocks.trim())
     .update(attachment.figureAnchors ? "\0figures:" + JSON.stringify(attachment.figureAnchors) : "")
+    .update(attachment.wordDrawingOrder ? "\0word-drawings:" + JSON.stringify(attachment.wordDrawingOrder) : "")
+    .update(attachment.documentFigureNumbers ? "\0projected-figures:" + JSON.stringify(attachment.documentFigureNumbers) : "")
     .update(attachment.botDocumentVersion !== undefined ? "\0bot-parser:" + attachment.botDocumentVersion : "")
+    .update(attachment.askOnEmpty ? "\0ask-on-empty" : "")
+    .update(attachment.botDocumentVersion === 2 ? "\0bot-deferred:" + JSON.stringify([
+      attachment.filename, attachment.mimeType, attachment.size, attachment.truncated, attachment.fileInfoOnly,
+      attachment.deferredDocument, attachment.onDemand, attachment.deferredDelivery, attachment.deferredRoute,
+      attachment.previewImageBytes
+    ]) : "")
+    .update(attachment.botSelectionDigest ? "\0bot-pixels:" + attachment.botSelectionDigest : "")
     .update(attachment.botInlineReader ? "\0inline-reader:" + attachment.botInlineReader : "")
     .update(attachment.selectionEntry ? "\0selection:" + JSON.stringify([
       attachment.selectionEntry, attachment.selection, attachment.selectionLocation
@@ -131,26 +151,51 @@ export function literalWorkAttachments(message: string): string {
 export async function verifyInputFiles(files: readonly BotInputFile[], signal: AbortSignal): Promise<void> {
   for (const file of files) {
     signal.throwIfAborted()
-    const { path, directory, digest } = inputFileSnapshot(file)
-    if (await hashBotFile(directory, path, signal) !== digest)
+    const { path, directory, digest, restricted } = inputFileSnapshot(file)
+    if (restricted === "text") continue
+    if (await hashBotFile(directory, path, signal) !== (restricted || digest))
       throw new Error("所选附件的保存版本不可用或已变化，请重新选择附件")
   }
+}
+
+function restrictedPath(path: string) {
+  if (/^selection:[a-f0-9]{64}$/.test(path)) return "text"
+  return /^selected-([a-f0-9]{64})\.bot-selection$/.exec(basename(path))?.[1]
+}
+
+function matchesSelection(file: FileAttachment, restricted: string) {
+  if (file.botDocumentVersion !== 2 || file.onDemand || file.filePath) return false
+  // The shared picker row is a blank card. The checked per-recipient receipt
+  // supplies a separate projection for display, dispatch and replay.
+  if (file.deferredDocument)
+    return !file.selection && !file.content && !file.embeddedImageCount && !file.botSelectionDigest
+  if (!file.selection || file.selection.text === "auto") return false
+  if (restricted === "text") return !file.selection.figures.length && !file.botSelectionDigest
+  return !!file.selection.figures.length && file.botSelectionDigest === restricted
 }
 
 export function inputFileSnapshot(file: BotInputFile) {
   const path = file.file.filePath
   const directory = dirname(dirname(path))
-  const digest = basename(dirname(path))
-  if (!file.attachment || !file.blockHash || !isAbsolute(path) ||
-      (!isBotImageInput(file) && inputAttachmentHash(file.attachment) !== file.blockHash) ||
-      basename(directory) !== ".bot-deliveries" || !/^[a-f0-9]{64}$/.test(digest))
+  const restricted = restrictedPath(path)
+  const digest = restricted === "text" ? path.slice("selection:".length) : basename(dirname(path))
+  const attachment = file.attachment
+  if (!attachment || !file.blockHash ||
+      (restricted !== "text" && (!isAbsolute(path) || basename(directory) !== ".bot-deliveries")) ||
+      (restricted && !matchesSelection(attachment, restricted)) ||
+      (attachment.botDocumentVersion === 2 && (attachment.botInputId !== file.id ||
+        attachment.size !== file.file.size || attachment.filename !== file.file.filename ||
+        isBotImageInput(file))) ||
+      (!isBotImageInput(file) && inputAttachmentHash(attachment) !== file.blockHash) ||
+      !/^[a-f0-9]{64}$/.test(digest))
     throw new Error("所选附件的保存版本不可用或已变化，请重新选择附件")
-  return { path, directory, digest }
+  return { path, directory, digest, restricted }
 }
 
 /** Pin only an exact picker version, reusing the snapshot when the owner already holds it. */
 export async function pinBotInputFile(file: BotInputFile, destination: string, signal: AbortSignal) {
-  const { path, directory, digest } = inputFileSnapshot(file)
+  const { path, directory, digest, restricted } = inputFileSnapshot(file)
+  if (restricted) throw new Error("选区不可用作原件")
   if (dirname(directory) === destination) {
     await verifyInputFiles([file], signal)
     return { attachmentPath: path, size: file.file.size }
@@ -163,7 +208,8 @@ export async function pinBotInputFile(file: BotInputFile, destination: string, s
 export async function pinTransferredBotInputFile(
   file: BotInputFile, destination: string, signal: AbortSignal, createdPaths: Set<string>
 ): Promise<string> {
-  const { path, digest } = inputFileSnapshot(file)
+  const { path, digest, restricted } = inputFileSnapshot(file)
+  if (restricted) throw new Error("选区不可用作原件")
   const candidate = join(destination, ".bot-deliveries", digest, basename(path))
   await lstat(candidate).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error

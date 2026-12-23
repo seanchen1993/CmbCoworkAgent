@@ -1,10 +1,16 @@
+import { Worker, type WorkerOptions } from "node:worker_threads"
+import { fileURLToPath } from "node:url"
+import { buildSync } from "esbuild"
+import sharp from "sharp"
+import AdmZip from "adm-zip"
+import { mixedWordDrawings, visualPdf } from "../../../tests/support/document-attachment-fixtures.mjs"
 import { HumanMessage } from "@langchain/core/messages"
 import { createAgent } from "langchain"
 import { afterEach, expect, it, vi } from "vitest"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import * as chatImages from "../chat-images"
 import { createChatImageMiddleware } from "./chat-image-middleware"
-import type { InlineDocuments } from "../desktop-reader/inline"
+import { createInlineDocuments, type InlineDocuments } from "../desktop-reader/inline"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
 import type { ResolvedModelConfig } from "../models/registry"
 import { bindInlineDocuments } from "./inline-documents"
@@ -238,6 +244,18 @@ it.each(["desktop", "bot"] as const)("distinguishes %s document figures from a s
   expect(JSON.stringify(result.messages)).not.toMatch(/直发图片|按需读取的文档内嵌图|data:image/)
 })
 
+it("distinguishes the Word drawing total from the available image count", async () => {
+  const f = setup()
+  f.documents.files = [{ name: "mixed.docx", position: 2, imageCount: 2,
+    wordDrawingOrder: [null, "EMF", "尺寸超限", null] }]
+  const requests = mockResponses()
+  await graph(f).invoke({ messages: [new HumanMessage("有几张图，第 2 张是什么？")] })
+  const content = requests[0].messages[0].content
+  expect(content).toContain('"originalImageCount":4')
+  expect(content).toContain('"imageCount":2')
+  expect(content).toContain('"figureId":2,"reason":"EMF"')
+})
+
 it("preserves direct images and reports when there is no space for another figure", async () => {
   const f = setup()
   f.options.attachmentDelivery!.mode = "images"
@@ -331,3 +349,109 @@ it("does not attach evidence for an empty result", async () => {
   const result = await graph(f).invoke({ messages: [new HumanMessage("search")] })
   expect(result.messages.at(-1)?.content).toBe("done")
 })
+
+vi.mock("../desktop-reader/index-worker?nodeWorker", () => {
+  const code = buildSync({
+    entryPoints: [fileURLToPath(new URL("../desktop-reader/index-worker.ts", import.meta.url))],
+    platform: "node",
+    bundle: true,
+    format: "cjs",
+    packages: "external",
+    write: false,
+    define: { "import.meta.url": JSON.stringify(import.meta.url) }
+  }).outputFiles[0].text
+  return { default: (options: WorkerOptions) => new Worker(code, { ...options, eval: true }) }
+})
+
+it.each([true, false])("projects only the requested structure and figure through the model adapter (vision %s)", async vision => {
+  const f = setup()
+  const png = (background: string) =>
+    sharp({ create: { width: 20, height: 20, channels: 3, background } }).png().toBuffer()
+  const zip = new AdmZip(mixedWordDrawings(await png("red"), await png("blue"), "small"))
+  const doc = "word/document.xml"
+  zip.updateFile(doc, Buffer.from(zip.readAsText(doc)
+    .replace("Row 1", "PRIVATE_BODY")
+    .replace("Row 4", "图 3 CAPTION_ONLY")))
+  const bytes = zip.toBuffer()
+  const load = vi.fn(async () => bytes)
+  f.options.inlineDocuments = createInlineDocuments({
+    ...f.documents, vision,
+    files: [{ name: "defe\u202erred.docx", imageCount: 0, size: bytes.length, position: 2, unscanned: true, load }]
+  })
+  const requests = mockResponses(
+    { name: readText, args: { position: 2, op: "structure", query: "图 3" } },
+    ...(vision ? [{ name: viewImage, args: { position: 2, figureId: 4 } }] : [])
+  )
+  const response = await graph(f).invoke({ messages: [new HumanMessage("图 3")] })
+  expect(requests[0].tools.map(t => t.function.name)).toEqual(vision ? [readText, viewImage] : [readText])
+  expect(requests[0].messages[0].content).toContain('"imageCount":null')
+  expect(requests[0].messages[0].content).toContain('"size":' + bytes.length)
+  expect(JSON.stringify(requests[0])).not.toMatch(/PRIVATE_BODY|CAPTION_ONLY|data:image/)
+  const result = requests[1].messages.find(message => message.role === "tool")
+  expect(JSON.parse(String(result?.content))).toMatchObject({
+    position: 2, matchCount: 1, originalImageCount: 4, records: [{ caption: "图 3 CAPTION_ONLY", figureId: 4 }]
+  })
+  expect(JSON.stringify(requests[1])).not.toMatch(/PRIVATE_BODY|data:image/)
+  expect(load).toHaveBeenCalledTimes(vision ? 2 : 1)
+  expect(JSON.stringify(response.messages)).not.toMatch(/PRIVATE_BODY|CAPTION_ONLY|data:image/)
+  expect(JSON.stringify(requests)).not.toContain("\u202e")
+  expect(JSON.stringify(requests[0])).toContain("deferred.docx")
+  if (vision) {
+    const url = /data:image\/webp;base64,([a-zA-Z0-9+/=]+)/.exec(JSON.stringify(requests[2]))
+    const pixel = await sharp(Buffer.from(url![1], "base64")).raw().toBuffer()
+    expect(pixel[2]).toBeGreaterThan(pixel[0])
+  }
+}, 15000)
+
+it.each(["too-small", "no-room", "direct-limit", "byte-limit", "image-limit"] as const)(
+  "withholds unscanned image tools before an unfulfillable call and denies spoofed IDs (%s)",
+  async reason => {
+    const f = setup()
+    const direct = reason === "direct-limit"
+    if (direct) {
+      f.options.attachmentDelivery!.mode = "images"
+      f.config.imageInputLimits = { maxImages: 1 }
+    }
+    if (reason === "byte-limit") f.config.imageInputLimits = { maxRequestBytes: 2048 }
+    if (reason === "image-limit") f.config.imageInputLimits = { maxImageBytes: 10 }
+    const load = vi.fn(async () => Buffer.from("never load"))
+    f.options.inlineDocuments = createInlineDocuments({
+      ...f.documents, routeFingerprint: attachmentRouteFingerprint(f.config),
+      files: [{ name: "report.docx", position: 2, unscanned: true, imageCount: 0, load }]
+    })
+    const requests = mockResponses({ name: viewImage, args: { position: 2, figureId: 1 } })
+    const message = direct ? new HumanMessage({ content: [
+      { type: "text", text: "image" }, { type: "image_url", image_url: { url: image } }
+    ] }) : new HumanMessage("image")
+    const budget = reason === "too-small" ? 2500 : reason === "no-room" ? 4100 : 16000
+    await graph(f, budget).invoke({ messages: [message] })
+    expect(requests[0].tools.map(t => t.function.name)).toEqual([readText])
+    expect(JSON.stringify(requests[0].messages)).not.toContain(viewImage)
+    expect(JSON.stringify(requests[0].messages)).toContain("structure")
+    expect(load).not.toHaveBeenCalled()
+    expect(requests[1].tools.map(t => t.function.name)).toEqual([readText])
+    expect(JSON.stringify(requests[1].messages)).not.toContain("never load")
+  }
+)
+
+it("describes an actual PDF page render without claiming an embedded picture count", async () => {
+  const f = setup()
+  const bytes = visualPdf(2)
+  f.options.inlineDocuments = createInlineDocuments({
+    ...f.documents,
+    files: [{ name: "pages.pdf", imageCount: 0, size: bytes.length, position: 2, unscanned: true, load: async () => bytes }]
+  })
+  const requests = mockResponses(
+    { name: readText, args: { position: 2, op: "structure" } },
+    { name: viewImage, args: { position: 2, figureId: 2 } }
+  )
+  await graph(f).invoke({ messages: [new HumanMessage("PDF 第二页")] })
+  expect(requests[0].messages[0].content).toContain("整页渲染候选")
+  expect(JSON.parse(String(requests[1].messages.at(-1)?.content))).toMatchObject({
+    originalImageCount: null, indexedRenderablePageCount: 2
+  })
+  const final = JSON.stringify(requests[2].messages)
+  expect(final).toContain("PDF 整页渲染候选 2")
+  expect(final).toContain("第 2 页（整页渲染）")
+  expect(final).not.toContain("按需读取的文档内嵌图")
+}, 15000)

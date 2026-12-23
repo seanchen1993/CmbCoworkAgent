@@ -150,6 +150,38 @@ describe("ordinary composer workspace changes", () => {
     restored.stop()
   })
 
+  it.each(["ordinary", "project", "feature"] as const)(
+    "restores only an empty %s preview card and blocks transfer to a Bot", entry => {
+      const session = fixture()
+      const original = open(session, "/a")
+      const candidate = {
+        ...selected, sourceSeal: "e".repeat(64), draftTextToken: crypto.randomUUID(),
+        fairText: true as const, deferredDocument: true as const, filePath: "", content: "",
+        textSource: { firstAuthorOffset: null }, selectionEntry: entry,
+        selection: { entry, text: "auto" as const, figures: [] }
+      }
+      const layout = original.inline.edit("", 0, 0, [anchor])
+      for (const text of ["none", { start: 2, end: 12 }] as const) {
+        const selected = { ...candidate, selection: { entry, text, figures: [] } }
+        session.actions.setDraftInput("", undefined, [selected], layout)
+        expect([...values.values()].map(value => JSON.parse(value).attachments[0])).toEqual([selected])
+      }
+      const draft = { ...candidate, deferredFigures: [{ id: "private-pixels" }], ticket: "private-ticket" }
+      session.actions.setDraftInput("", undefined, [draft], layout)
+      original.stop()
+      expect(original.errors).toEqual([])
+      expect([...values.values()].join("")).not.toMatch(/private-pixels|private-ticket/)
+      const cold = fixture()
+      const restored = open(cold, "/a")
+      expect(cold.state().draftAttachments).toEqual([candidate])
+      expect(restored.inline.parts("")).toEqual([anchor])
+      expect(() => preserveLinkComposerDraft(cold.context, {
+        kind: "local_thread", threadId: row.thread_id, incarnation: { token: null, legacyCreatedAt: 1 }
+      }, "/a")).toThrow("无法转交给 Bot")
+      restored.stop()
+    }
+  )
+
   it("clears the remounted file-only editor when an earlier instance consumes the same draft", () => {
     const session = fixture()
     const original = open(session, "/a")

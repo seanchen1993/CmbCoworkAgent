@@ -1,6 +1,6 @@
 import { askAboutAttachments, AttachmentSendCancelled } from "./attachment-confirmation"
 import { attachmentVisualCount, type AttachmentDeliveryScope, type AttachmentReceiptStatus } from "../../../shared/attachment-delivery"
-import { presentationImageNotice, type FileAttachment } from "../../../shared/file-attachment"
+import { presentationImageNotice, readableAttachmentName, type FileAttachment } from "../../../shared/file-attachment"
 import { withoutOriginalReference } from "../../../shared/attachment-message-parts"
 import type { BotAttachmentRecipient } from "../../../shared/bots/contracts"
 
@@ -67,10 +67,10 @@ export function attachmentModelName(ref: string, models?: readonly { id: string;
 export function describeRecipientDelivery(recipient: BotAttachmentRecipient, name?: (id: string) => string) {
   const summary = describeDelivery(recipient.scope, recipient.fileSummaries)
   const lines = [`${name?.(recipient.botId) ?? attachmentModelName(recipient.scope.modelId)}：${summary}`]
-  if (recipient.fileSummaries?.some(file => file.mode === "images" && /\.pptx$/i.test(file.filename)))
+  if (recipient.fileSummaries?.some(file => file.mode === "images" && /\.pp[ts][xm]$/i.test(file.filename)))
     lines[0] += " · " + presentationImageNotice
   for (const file of recipient.fileSummaries ?? []) {
-    const label = `附件 ${file.position} · ${file.filename}`
+    const label = `附件 ${file.position} · ${readableAttachmentName(file.filename)}`
     if (file.mode === "info") {
       lines.push(`${label} — 只发送文件名和大小，模型看不到内容`)
     } else if (file.selectionLocation) {
@@ -195,6 +195,26 @@ export async function authorizeAttachmentDelivery(check: DeliveryCheck,
   if (!outcome.allowTextOnly) await present?.(outcome.recipients)
   return { allowTextOnly: outcome.allowTextOnly,
     recipients: outcome.recipients.map(({ botId, scope }) => ({ botId, scope: deliveryScope(scope) })) }
+}
+
+/** A deferred draft has no recipient plan until the actual send. Compare what
+ * each member receives, ignoring model keys and route-specific receipt IDs. */
+export async function reviewBotDocumentDelivery(
+  recipients: BotAttachmentRecipient[], name?: (id: string) => string, firstSend = false
+) {
+  const plans = new Set(recipients.map(({ fileSummaries }) => JSON.stringify(
+    fileSummaries?.map(file => [file.mode, file.textCoverage, file.selectionLocation, file.imageCount])
+  )))
+  const partial = recipients.some(item => hasTextGap(item.scope, item.fileSummaries))
+  const info = firstSend && recipients.some(item => item.fileSummaries?.some(file => file.mode === "info"))
+  if (plans.size <= 1 && !partial && !info) return
+  const accepted = await askAboutAttachments({
+    title: plans.size > 1 ? "群成员收到的附件内容不同" : "请确认附件发送范围",
+    description: "请核对本次发送的内容。返回修改可保留草稿。",
+    action: "确认发送",
+    groups: recipients.map(item => describeRecipientDelivery(item, name))
+  })
+  if (!accepted) throw new AttachmentSendCancelled()
 }
 
 export function confirmTextDelivery(recipients: BotAttachmentRecipient[], name?: (botId: string) => string) {

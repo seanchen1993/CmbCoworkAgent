@@ -1,3 +1,4 @@
+import type { FileAttachment } from "../../shared/file-attachment"
 import { createHash, randomUUID } from "node:crypto"
 import { setImmediate as yieldTask } from "node:timers/promises"
 import type {
@@ -8,6 +9,17 @@ import type {
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 
 type Db = NativeSqliteAdapter
+export type QaEntry = {
+  position: number
+  imageCount: number
+  wordDrawingOrder?: FileAttachment["wordDrawingOrder"]
+  unscanned?: true
+  wordText?: "word-text-2"
+  size?: number
+  name?: string
+  sha256?: string
+  project?: string
+}
 export type QaFile = { name: string; bytes: Uint8Array }
 export type QaOwner = {
   domain: string
@@ -16,15 +28,36 @@ export type QaOwner = {
   group?: string
   work?: string
   recipient?: string
+  project?: string
   importerAllowed?: (bot: string) => boolean
 }
 export type QaSeal = { route: string; projection: string; version: string }
 const chunk = 512 * 1024
 const limit = 512 * 1024 * 1024
 const lifetime = 30 * 86400000
+export const PENDING_DOCUMENT_LIFETIME = 60 * 60 * 1000
 const denied = "附件问答已过期、损坏或不属于当前会话"
 export function checksum(bytes: Uint8Array | string) {
   return createHash("sha256").update(bytes).digest("hex")
+}
+
+// A fully written original can still await a delivery receipt. Only confirmed
+// on-demand submissions earn the full lifetime. Older archives and Bot-owned
+// copies have independent receipt and retention rules.
+function expireHistory(db: Db, now: number) {
+  db.run("DELETE FROM attachment_qa WHERE expires<=?", [now])
+  // On first install this initializer precedes the chat receipt schema.
+  const table = db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_image_messages'")
+  if (!table[0]?.values.length) return
+  db.run(`DELETE FROM attachment_qa
+    WHERE published=1 AND bot IS NULL AND group_id IS NULL AND work IS NULL AND target IS NULL
+    AND json_valid(info) AND json_extract(info,'$.inline')=1
+    AND json_type(info,'$.previewSubmission')='text' AND json_extract(info,'$.created')<=?
+    AND NOT EXISTS (
+      SELECT 1 FROM chat_image_messages c WHERE c.thread_id=attachment_qa.thread
+      AND json_extract(c.images_json,'$.submissionId')=json_extract(attachment_qa.info,'$.previewSubmission')
+      AND json_extract(c.images_json,'$.deliveryStatus')='confirmed'
+    )`, [now - PENDING_DOCUMENT_LIFETIME])
 }
 
 export function initializeQaHistory(db: Db) {
@@ -53,7 +86,8 @@ export function initializeQaHistory(db: Db) {
     END;
   `)
   // Only run on application startup. A staging row never represents a submitted question.
-  db.run("DELETE FROM attachment_qa WHERE published=0 OR expires<=?", [Date.now()])
+  db.run("DELETE FROM attachment_qa WHERE published=0")
+  expireHistory(db, Date.now())
 }
 
 export type QaRevocation = { bot: string; group?: string } | { group: string } | { work: string }
@@ -97,10 +131,10 @@ export class QaHistory {
     return row
   }
 
-  verify(id: string, seal: QaSeal) {
+  verify(id: string, seal: QaSeal, preview = false) {
     const row = this.row(id)
     const info = JSON.parse(String(row[0]))
-    if ((info.inline && !info.messageId) || row[1] !== JSON.stringify(seal))
+    if ((!preview && info.inline && !info.messageId) || row[1] !== JSON.stringify(seal))
       throw new Error("文件解析版本、可读范围或模型配置已改变，请重新添加附件")
   }
 
@@ -109,8 +143,17 @@ export class QaHistory {
     return !allowed || (typeof importer === "string" && allowed(importer))
   }
 
+  private summary(raw: unknown): AttachmentQaSummary | undefined {
+    const info = JSON.parse(String(raw)) as AttachmentQaSummary & { entries?: QaEntry[] }
+    if (this.owner.project && info.entries?.some(entry =>
+      entry.unscanned && entry.project !== this.owner.project)) return
+    // Only the main process needs the manifest hashes and submission binding.
+    const { id, files, recipient, model, images, created, expires, inline } = info
+    return { id, files, recipient, model, images, created, expires, ...(inline ? { inline } : {}) }
+  }
+
   list(): AttachmentQaSummary[] {
-    this.db.run("DELETE FROM attachment_qa WHERE expires<=?", [this.now()])
+    expireHistory(this.db, this.now())
     return (
       this.db.exec(
         "SELECT info,bot FROM attachment_qa WHERE domain=? AND published=1 ORDER BY expires DESC LIMIT 64",
@@ -118,25 +161,26 @@ export class QaHistory {
       )[0]?.values ?? []
     )
       .filter(([, bot]) => this.visible(bot))
-      .map(([value]) => JSON.parse(String(value)))
+      .flatMap(([value]) => this.summary(value) ?? [])
   }
 
-  inline(messageId: string) {
+  inline(messageId: string, preview = false) {
     const row = this.db.exec(
       `SELECT info FROM attachment_qa WHERE domain=? AND published=1
-      AND expires>? AND json_extract(info,'$.inline')=1 AND json_extract(info,'$.messageId')=?
+      AND expires>? AND json_extract(info,'$.inline')=1 AND json_extract(info,'$.${preview ? 'previewSubmission' : 'messageId'}')=?
       LIMIT 1`,
       [this.owner.domain, this.now(), messageId]
     )[0]?.values[0]
     if (!row) return
     return JSON.parse(String(row[0])) as AttachmentQaSummary & {
       incompleteBatch?: boolean
-      entries: { position: number; imageCount: number }[]
+      entries: QaEntry[]
     }
   }
 
   read(id: string): AttachmentQaRecord {
-    const summary = JSON.parse(String(this.row(id)[0]))
+    const summary = this.summary(this.row(id)[0])
+    if (!summary) throw new Error(denied)
     const rows = this.db.exec("SELECT turn FROM attachment_qa_turns WHERE id=? ORDER BY number", [
       id
     ])
@@ -194,16 +238,21 @@ export class QaHistory {
       inline?: true
       messageId?: string
       incompleteBatch?: boolean
-      entries?: { position: number; imageCount: number }[]
+      entries?: QaEntry[]
     },
     seal: QaSeal,
     question: string | null,
     check: () => void
   ) {
+    if (!files.length || files.length > 8 ||
+        files.some(f => !f.bytes.length || f.bytes.length > 50 * 1024 * 1024) ||
+        files.reduce((total, f) => total + f.bytes.length, 0) > 100 * 1024 * 1024)
+      throw new Error(denied)
     const id = randomUUID()
     const created = this.now()
     const info = {
       ...details,
+      ...(details.entries?.some(entry => entry.unscanned) ? { previewSubmission: details.messageId } : {}),
       id,
       files: files.map((f) => f.name),
       created,
@@ -212,7 +261,7 @@ export class QaHistory {
     const size = files.reduce((sum, f) => sum + f.bytes.length, 0)
     const { domain, thread, bot, group, work, recipient } = this.owner
     check()
-    this.db.run("DELETE FROM attachment_qa WHERE expires<=?", [created])
+    expireHistory(this.db, created)
     const [used, count, local] = this.db.exec(
       "SELECT coalesce(sum(size),0),count(*),sum(domain=?) FROM attachment_qa",
       [domain]
@@ -257,6 +306,10 @@ export class QaHistory {
         manifest.push({ name, size: bytes.length, sha: hash.digest("hex") })
       }
       check()
+      if (details.entries?.some((entry, index) => entry.unscanned &&
+          (entry.sha256 !== manifest[index]?.sha || entry.size !== manifest[index]?.size ||
+          entry.name !== manifest[index]?.name)))
+        throw new Error(denied)
       this.db.withImmediateWriteTransaction(() => {
         this.db.run("UPDATE attachment_qa SET published=1,manifest=? WHERE id=? AND published=0", [
           JSON.stringify(manifest),

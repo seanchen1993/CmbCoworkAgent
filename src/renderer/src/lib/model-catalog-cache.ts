@@ -31,7 +31,7 @@ function publish(next: ModelCatalogSnapshot): void {
   snapshot = next
   attachmentPolicy = JSON.stringify([next.routingMode, next.defaultModelId,
     next.models.map(model => [model.id, model.model, model.available, model.inputModalitiesDeclared,
-      model.inputModalities, model.maxTokens, model.maxOutputTokens, model.imageInputLimits?.estimatedTokensPerImage])])
+      model.inputModalities, model.documentTools, model.maxTokens, model.maxOutputTokens, model.imageInputLimits?.estimatedTokensPerImage])])
   for (const listener of listeners) listener()
 }
 

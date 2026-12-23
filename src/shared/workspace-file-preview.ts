@@ -15,7 +15,7 @@ export const OFFICE_PREVIEW_MAX_ROWS = 200
 export const OFFICE_PREVIEW_MAX_COLUMNS = 50
 export const OFFICE_PREVIEW_MAX_SHEETS = 20
 // Re-encoded pixels travel separately from the 64 KiB semantic document.
-export const OFFICE_PREVIEW_MAX_IMAGES = 32
+export const OFFICE_PREVIEW_MAX_IMAGES = 256
 export const OFFICE_PREVIEW_MAX_IMAGE_BYTES = 256 * 1024
 export const OFFICE_PREVIEW_MAX_TOTAL_IMAGE_BYTES = 4 * 1024 * 1024
 export const OFFICE_PREVIEW_IMAGE_EDGE = 1024
@@ -147,11 +147,28 @@ export type ToolFilePreviewGrantResult =
       error: string
     }
 
+export interface WorkspaceSheetDrawing {
+  /** Zero-based coordinates relative to the projected rows. rows.length means after the table. */
+  row: number
+  column: number
+  ordinal?: number
+  image?: number
+  reason?: string
+}
+
 export type WorkspaceOfficePreviewData =
   | { kind: "docx"; html: string; images?: ArrayBuffer[] }
+  | { kind: "pptx"; html: string; images?: ArrayBuffer[] }
   | {
       kind: "spreadsheet"
-      sheets: { name: string; rows: string[][]; truncated: boolean }[]
+      notice?: string
+      images?: ArrayBuffer[]
+      sheets: {
+        name: string
+        rows: string[][]
+        truncated: boolean
+        drawings?: WorkspaceSheetDrawing[]
+      }[]
       truncated: boolean
     }
 

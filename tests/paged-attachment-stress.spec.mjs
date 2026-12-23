@@ -8,7 +8,7 @@ import AdmZip from "adm-zip"
 import XLSX from "xlsx"
 import { visualPdf, visualPptx } from "./support/document-attachment-fixtures.mjs"
 
-const dir = new URL("../out/main/", import.meta.url)
+const dir = new URL("../" + (process.env.CMB_E2E_OUT || "out") + "/main/", import.meta.url)
 const built = readdirSync(dir).filter(name => /^worker-.*\.js$/.test(name) &&
   readFileSync(new URL(name, dir), "utf8").includes("File attachment parser worker requires parentPort"))
 assert.equal(built.length, 1, "Build the app before running the paged attachment stress test")
@@ -100,11 +100,11 @@ try {
     assert.ok(full.ok, full.error?.message)
     const { content, truncated, visualNotice, documentImages } = full.attachment
     assert.ok(truncated && content.includes(marker + 500) && !content.includes(marker + 501))
-    assert.ok(visualNotice.includes("500") && visualNotice.includes("32"))
-    assert.equal(documentImages.length, 32)
-    const selected = await parse(name, data, { indices: [31], count: 32, sources: documentImages.map(i => i.sourceIndex) })
+    assert.ok(visualNotice.includes("500") && visualNotice.includes("256"))
+    assert.equal(documentImages.length, 256)
+    const selected = await parse(name, data, { indices: [255], count: 256, sources: documentImages.map(i => i.sourceIndex) })
     assert.ok(selected.ok, selected.error?.message)
-    assert.deepEqual(selected.attachment.documentImages, [documentImages[31]])
+    assert.deepEqual(selected.attachment.documentImages, [documentImages[255]])
   }
   const oversized = await parse("oversized.pdf", Buffer.alloc(50 * 1024 * 1024 + 1))
   assert.equal(oversized.ok, false)

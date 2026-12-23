@@ -41,10 +41,10 @@ export function AttachmentDeliveryNotice({ check, name, onPresented, models, sel
   const missingOriginal = recipients.some(item => item.fileSummaries?.some(file => file.excerptOnly))
   const automaticSlides = documents && recipients.some(r => r.scope.capability === "vision") &&
     documentTickets(documents).some(ticket => documents.some(file =>
-      file.attachmentId === ticket.attachmentId && /\.pptx$/i.test(file.filename) &&
+      file.attachmentId === ticket.attachmentId && /\.pp[ts][xm]$/i.test(file.filename) &&
       (file.embeddedImageCount || file.embeddedImages?.length)))
   const pptx = automaticSlides || recipients.some(item => item.fileSummaries?.some(file =>
-    file.mode === "images" && /\.pptx$/i.test(file.filename)))
+    file.mode === "images" && /\.pp[ts][xm]$/i.test(file.filename)))
   const blocked = current?.error?.includes("没有可发送的正文或表格")
   const infoOnly = current?.error?.includes("附件仅含文件信息")
   const switched = !name && selectedModel && first && selectedModel !== first.scope.modelId

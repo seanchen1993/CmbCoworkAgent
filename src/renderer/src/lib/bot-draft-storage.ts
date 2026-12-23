@@ -1,6 +1,12 @@
 import { z } from "zod"
 import { attachmentSelectionEntrySchema, attachmentSelectionSchema } from "../../../shared/attachment-selection"
-import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
+import {
+  isWordDrawingOrder,
+  MAX_ATTACHMENT_PICKER_FILES,
+  MAX_ATTACHMENT_TOTAL_CHARS,
+  MAX_CHAT_IMAGE_REFERENCES,
+  type FileAttachment
+} from "../../../shared/file-attachment"
 import { BOT_INPUT_FILE_ID_PATTERN } from "../../../shared/bots/input-files"
 
 export const BOT_CONVERSATION_DRAFT_PREFIX = "cmb-bot-conversation-draft-v1:"
@@ -47,6 +53,7 @@ export const botDraftContentSchema = z.object({
         figureAnchors: z.array(z.object({ index: z.number().int().nonnegative(), start: z.number().int().nonnegative(),
           end: z.number().int().nonnegative() })).max(MAX_CHAT_IMAGE_REFERENCES).optional(),
         embeddedImageSources: z.array(z.number().int().nonnegative()).max(MAX_CHAT_IMAGE_REFERENCES).optional(),
+        wordDrawingOrder: z.custom<NonNullable<FileAttachment["wordDrawingOrder"]>>(isWordDrawingOrder).optional(),
         draftJobId: z.string().uuid().optional(),
         draftJobAttempt: z.number().int().positive().optional(),
         draftWorkspaceJob: z.string().max(32_768).optional(),
@@ -66,11 +73,16 @@ export const botDraftContentSchema = z.object({
         textSource: z.object({ firstAuthorOffset: z.number().int().nonnegative().nullable() }).optional(),
         embeddedImageCount: z.number().int().min(1).max(MAX_CHAT_IMAGE_REFERENCES).optional(),
         visualNotice: z.string().max(1024).optional(),
+        // Save the descriptor for display, never the live reader proof.
+        deferredDocument: z.literal(true).optional(),
+        botDocumentVersion: z.union([z.literal(1), z.literal(2)]).optional(),
         botInputId: z.string().regex(BOT_INPUT_FILE_ID_PATTERN).optional(),
         originalUnavailable: z.literal(true).optional()
       // The Host retains originals for all private group inputs under their stable IDs.
       }).refine(file => Boolean(file.filePath || file.botInputId || (file.fileInfoOnly && !file.content &&
         file.mimeType === "application/octet-stream" && file.textSource?.firstAuthorOffset === null)))
+        .refine(file => !file.wordDrawingOrder ||
+          file.wordDrawingOrder.filter(reason => reason === null).length === (file.embeddedImageCount ?? 0))
     )
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })

@@ -809,7 +809,7 @@ function App(): React.JSX.Element {
     if (documentInPanel) setRightModule("preview")
   }, [documentInPanel, setRightModule])
   const documentOpen = useDocumentPanel(
-    JSON.stringify([mainView, activeRightPanelThreadId, showCustomizeView]),
+    JSON.stringify([mainView, activeRightPanelThreadId, showCustomizeView, accountRevision]),
     documentInPanel, panelModule, showDocument
   )
   const sideFull = showBtwTabs && fullSideView?.parentId === renderedThreadId

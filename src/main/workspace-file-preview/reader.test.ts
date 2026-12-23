@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto"
 import sharp from "sharp"
 import { MAX_ATTACHMENT_DOCUMENT_BYTES } from "../../shared/file-attachment"
-import { visualDocx } from "../../../tests/support/document-attachment-fixtures.mjs"
+import { visualDocx, visualPptx } from "../../../tests/support/document-attachment-fixtures.mjs"
 import { mkdtemp, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises"
 import { dirname, join, posix, win32 } from "node:path"
 import { tmpdir } from "node:os"
@@ -74,6 +74,30 @@ describe("workspace file preview reader", () => {
     expect(office.result.nextOffset).toBeNull()
   })
 
+  it("previews PPTX through the same authorized reader and rejects renamed ZIPs as binary Office files", async () => {
+    const png = await sharp({ create: { width: 2, height: 3, channels: 3, background: "red" } })
+      .png()
+      .toBuffer()
+    const data = visualPptx(png, 1)
+    const filePath = await tempFile("deck.PPTX", data)
+    const { result } = await readPreviewTextPage(
+      workspaceSource("deck.PPTX", "relative"),
+      dirname(filePath),
+      0,
+      cancellation(),
+      true
+    )
+    expect(result.office).toMatchObject({
+      kind: "pptx",
+      html: expect.stringMatching(/D3_SLIDE_1.*data-office-image="0"/)
+    })
+    expect(result.office?.images).toHaveLength(1)
+    const legacy = await tempFile("old.ppt", data)
+    await expect(
+      readPreviewTextPage(externalSource(legacy), undefined, 0, cancellation(), true)
+    ).rejects.toThrow(/Office 文档无法解析/)
+  })
+
   it("keeps Office reads behind the original workspace boundary and offset validation", async () => {
     const filePath = await tempFile("outside.xlsx", Buffer.from("not read"))
     await expect(
@@ -91,7 +115,31 @@ describe("workspace file preview reader", () => {
     const textPath = await tempFile("ordinary.txt", "unchanged")
     await expect(
       readPreviewTextPage(externalSource(textPath), undefined, 0, cancellation(), true)
-    ).rejects.toThrow(/DOCX、XLSX/)
+    ).rejects.toThrow(/Office 预览仅支持/)
+  })
+
+  it("rejects a workspace preview when conversion silently drops a preceding image", async () => {
+    const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: "blue" } })
+      .png().toBuffer()
+    const zip = new AdmZip(visualDocx([png, png]))
+    const part = "word/document.xml"
+    zip.updateFile(part, Buffer.from(zip.readAsText(part)
+      .replace("<w:r>", "<w:customXml><w:r>").replace("</w:r>", "</w:r></w:customXml>")))
+    const path = await tempFile("gap.docx", zip.toBuffer())
+    await expect(readPreviewTextPage(
+      workspaceSource("gap.docx", "relative"), dirname(path), 0, cancellation(), true
+    )).rejects.toThrow("图片位置无法核实")
+  })
+
+  it("refuses an empty Word picture container before numbering workspace figures", async () => {
+    const zip = new AdmZip(visualDocx([Buffer.of(1), Buffer.of(2)]))
+    const part = "word/document.xml"
+    zip.updateFile(part, Buffer.from(zip.readAsText(part).replace(/<a:graphicData>.*?<\/a:graphicData>/,
+      '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"/>')))
+    const path = await tempFile("broken.docx", zip.toBuffer())
+    await expect(readPreviewTextPage(
+      workspaceSource("broken.docx", "relative"), dirname(path), 0, cancellation(), true
+    )).rejects.toThrow("无法解析 Word")
   })
 
   it("previews a 9,368,059-byte workspace DOCX with re-encoded images in paragraphs and tables", async () => {
@@ -145,7 +193,7 @@ describe("workspace file preview reader", () => {
     const expanded = await tempFile("large-entry.docx", data)
     await expect(
       readPreviewTextPage(externalSource(expanded), undefined, 0, cancellation(), true)
-    ).rejects.toThrow(/32MB/)
+    ).rejects.toThrow(/32 MiB/)
 
     // A forged small declaration must not let the Office parser inflate unchecked bytes.
     data.writeUInt32LE(0, centralHeader + 24)
@@ -259,10 +307,18 @@ describe("workspace file preview reader", () => {
     expect(external.result).not.toHaveProperty("canonicalWorkspacePath")
     expect(external.result).not.toHaveProperty("canonicalWorkspaceRoot")
     const outside = await tempFile("private.txt", "unrelated data")
-    await symlink(outside, join(dirname(filePath), "escape.txt"))
+    let escape = "escape.txt"
+    try {
+      await symlink(outside, join(dirname(filePath), escape))
+    } catch (error) {
+      // Windows without the file symlink privilege still supports junctions.
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error
+      await symlink(dirname(outside), join(dirname(filePath), "escape"), "junction")
+      escape = join("escape", "private.txt")
+    }
     await expect(
       readPreviewTextPage(
-        workspaceSource(join(alias, "escape.txt"), "absolute"),
+        workspaceSource(join(alias, escape), "absolute"),
         dirname(filePath),
         0,
         cancellation()

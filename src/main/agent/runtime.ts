@@ -5902,6 +5902,12 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     throw new Error("冻结投递需要原视觉模型，请核对原提交")
   const inline = sideConversationLifetime ? undefined
     : bindInlineDocuments(options, customConfig, getModelConfigByRef)
+  if (options.inlineDocuments?.files.some(file => file.unscanned)) {
+    const { documentToolsFor } = await import("../models/document-tools")
+    const tools = documentToolsFor(customConfig.ref)
+    if (!inline || tools === "none" || (options.inlineDocuments.vision && tools !== "image"))
+      throw new Error("当前模型已无法使用文档读取工具，请检查模型后重试。")
+  }
   if (options.inlineDocuments && !inline) {
     const { incompleteReview, unavailableText } = await import("../desktop-reader/review-pages")
     if (options.inlineDocuments.fullReview) throw new Error(incompleteReview)

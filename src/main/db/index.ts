@@ -6933,6 +6933,7 @@ export function deleteThread(threadId: string): void {
     database.run("DELETE FROM thread_goal_events WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM thread_goals WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM file_job_handoffs WHERE thread_id = ?", [threadId])
+    database.run("DELETE FROM file_job_origins WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM chat_image_messages WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM chat_image_input_owners WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM turn_file_changes WHERE thread = ?", [threadId])

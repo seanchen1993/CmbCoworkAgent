@@ -1,9 +1,23 @@
+import type { WordTextLayer } from "./word-emf-text"
 import * as path from "path"
 import { createHash, randomUUID } from "node:crypto"
-import { inflateRawSync } from "node:zlib"
-import * as chardet from "jschardet"
+import { decodeDocumentText, detectEncoding, decodeTextFileAutoEncoding } from "./text-decoding"
 import * as iconv from "iconv-lite"
-import AdmZip from "adm-zip"
+import {
+  assertBoundedOfficeArchive,
+  checkedOfficeData,
+  checkOfficeDirectory,
+  MAX_ATTACHMENT_ARCHIVE_ENTRY_BYTES,
+  openOfficeArchive,
+  prepareOfficeDocument,
+  sizeError
+} from "./office-archive"
+export {
+  MAX_ATTACHMENT_ARCHIVE_ENTRIES,
+  MAX_ATTACHMENT_ARCHIVE_ENTRY_BYTES,
+  MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES,
+  prepareOfficeDocument
+} from "./office-archive"
 import { PagedDocument, UnreadableDocument } from "./paged-document"
 // Keep both decoder call sites visible to the bundler. With two dynamic imports
 // the production worker specialized the decoder for validation only and removed
@@ -12,30 +26,43 @@ import { assertTextOrWorkbook, readChatDocument } from "./chat-document"
 import { PassageCollector, type PassageObserver } from "./file-attachment-parser/excerpts"
 import { checkWorkbook, prepareWorkbook } from "./file-attachment-parser/sheet-passages"
 import { MAX_DRAFT_PREVIEW_CHARS, type DraftPreviewText, type LegacyDocumentOptions } from "./file-attachment-parser/protocol"
-import { DocumentImages, spreadsheetImageLabels, type DocumentImage, type DocumentPreviewPage } from "./document-attachment-images"
+import { DocumentImages, spreadsheetImageLabels, type DocumentImage, type DocumentPreviewPage, type FigureDescription, type FigureObserver } from "./document-attachment-images"
 import {
   attachmentExtensions,
   attachmentFormatLabel,
   attachmentMimeTypes,
-  presentationMime,
+  chatOfficeExtension,
+  chatDocumentMime,
   isSupportedAttachmentExtension,
   attachmentFileLimitError,
+  documentFigureNumber,
+  MAX_ATTACHMENT_IMAGE_BYTES,
   DEFAULT_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_TOTAL_CHARS,
+  MAX_CHAT_IMAGE_REFERENCES,
   MAX_ATTACHMENT_FILE_NAME_LENGTH
 } from "../shared/file-attachment"
 
 /** Parsed result returned to the renderer. */
 import type { FileAttachment } from "../shared/file-attachment"
 export type ParsedAttachment = FileAttachment
-export type ParsedDocument = FileAttachment & { documentImages?: DocumentImage[] }
+export type ParsedDocument = FileAttachment & {
+  documentImages?: DocumentImage[]
+  structurePartial?: true
+}
+type ParseOptions = LegacyDocumentOptions & {
+  chatFile?: true
+  fairText?: true
+  localExcerpt?: true
+  deferredPreview?: true
+  // Internal to the desktop index worker, never accepted over renderer IPC.
+  describeFigure?: FigureObserver
+  wordLayer?: WordTextLayer
+  chargeEntry?: (size: number, media: boolean) => void
+}
 
 /** Local hard ceiling. Each submission may ask for a smaller context-aware excerpt. */
 export const MAX_ATTACHMENT_TEXT_LENGTH = MAX_ATTACHMENT_TOTAL_CHARS
-export const MAX_ATTACHMENT_ARCHIVE_ENTRIES = 4_096
-export const MAX_ATTACHMENT_ARCHIVE_ENTRY_BYTES = 32 * 1024 * 1024
-export const MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES = 64 * 1024 * 1024
-
 const SUPPORTED_EXTENSIONS = new Set(attachmentExtensions)
 // Only legacy receipts with omitted candidates need an index rebuilt from their immutable original.
 const legacyPreviewIndices = new Map<string, number[]>()
@@ -83,7 +110,7 @@ export async function parseFileBytes(
   includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false,
   checkCancelled?: () => void,
-  legacy?: LegacyDocumentOptions & { chatFile?: true; fairText?: true; localExcerpt?: true },
+  legacy?: ParseOptions,
   onPreview?: (preview: DraftPreviewText) => void,
   observer?: PassageObserver
 ): Promise<ParsedDocument> {
@@ -108,7 +135,7 @@ async function parseAttachmentBuffer(
   includeImageBytes: boolean | DocumentPreviewPage = false,
   allowHtmlSource = false,
   checkCancelled?: () => void,
-  legacy?: LegacyDocumentOptions & { chatFile?: true; fairText?: true; localExcerpt?: true },
+  legacy?: ParseOptions,
   onPreview?: (preview: DraftPreviewText) => void,
   observer?: PassageObserver
 ): Promise<ParsedDocument> {
@@ -123,7 +150,11 @@ async function parseAttachmentBuffer(
   if (limitError) throw new Error(limitError)
   const limit = Math.min(maxLength ?? DEFAULT_ATTACHMENT_TOTAL_CHARS, MAX_ATTACHMENT_TEXT_LENGTH)
   const retainLimit = onPreview ? MAX_DRAFT_PREVIEW_CHARS : limit
-  const ext = path.extname(filename).toLowerCase()
+  const rawExt = path.extname(filename).toLowerCase()
+  const ext = legacy?.chatFile ? chatOfficeExtension(rawExt) : rawExt
+  const binaryOffice = legacy?.chatFile && (ext === ".rtf" || (ext === ".doc" || ext === ".ppt") &&
+    buffer.toString("hex", 0, 8) === "d0cf11e0a1b11ae1" ||
+    ext === ".xlsb" && buffer.toString("hex", 0, 4) === "504b0304")
   const collect = legacy?.chatFile && legacy.fairText && legacy.localExcerpt &&
     typeof includeImageBytes !== "object"
   // Spreadsheet boundary samples are not a complete row stream. Observe real rows below.
@@ -139,13 +170,13 @@ async function parseAttachmentBuffer(
     filename, filePath: "", mimeType: "application/octet-stream", size: buffer.byteLength,
     fileInfoOnly: true, textSource: { firstAuthorOffset: null }, content: "", truncated: false
   })
-  if (legacy?.chatFile && !paged && ![".html", ".htm", ".docx", ".xlsx", ".xls"].includes(ext)) {
+  if (legacy?.chatFile && !binaryOffice && !paged && ![".html", ".htm", ".docx", ".xlsx", ".xls"].includes(ext)) {
     let text = readChatDocument(buffer, ext, known, limit, checkCancelled, retainLimit,
       passages ? block => passages!.write(block) : undefined)
     if (text === null) return metadata()
     // A recognized legacy encoding still gets the same bounded, scalar-safe candidate.
     if (text === undefined && legacy.fairText) {
-      if (observer) throw new Error("无法核实文本编码，请另存为 UTF-8 后重新选择。")
+      if (observer || legacy.deferredPreview) throw new Error("无法核实文本编码，请另存为 UTF-8 后重新选择。")
       // A heuristic decoder cannot prove an exact passage. Discard even the apparently
       // valid initial chunks when the final fatal decode failed.
       if (passages) {
@@ -164,38 +195,76 @@ async function parseAttachmentBuffer(
         ...excerpt, textSource: { firstAuthorOffset: first < 0 ? null : first } }
     }
   }
-  if (!known && !paged) {
+  if (!known && !paged && !binaryOffice) {
     throw new Error(`不支持的文件类型: ${ext}，仅支持 ${attachmentFormatLabel}`)
   }
   const officeZip = ext === ".docx" || ext === ".xlsx" ||
     (ext === ".xls" && buffer.length >= 4 && buffer.readUInt32LE(0) === 0x04034b50)
-  const archive = officeZip ? assertBoundedOfficeArchive(buffer) : undefined
   const page = typeof includeImageBytes === "object" ? includeImageBytes : undefined
-  const legacyKey = page && !page.sources
+  const deferred = legacy?.deferredPreview === true
+  if (deferred && (includeImageBytes === true || (page && !page.sources)))
+    throw new Error("预览只能按已核实的图片位置读取")
+  const office = officeZip
+    ? await prepareOfficeDocument(buffer, {
+        word: ext === ".docx",
+        page: !!page,
+        check: checkCancelled,
+        deferred,
+        chargeEntry: legacy?.chargeEntry,
+        wordLayer: deferred && !page && observer?.desktopIndex && legacy?.describeFigure
+          ? legacy.wordLayer : undefined
+      })
+    : undefined
+  const archive = office?.archive
+  const legacyKey = page && ext !== ".docx" && !page.sources
     ? [ext, page.count, legacy?.legacyImageLimit, legacy?.legacyEmbeddedBytes, createHash("sha256").update(buffer).digest("hex")].join(":")
     : undefined
   const sources = page?.sources ?? (legacyKey ? legacyPreviewIndices.get(legacyKey) : undefined)
-  // Office libraries use their own ZIP readers. Validate actual output before they expand
-  // XML. For previews, only the selected media may be inflated.
-  if (archive) verifyOfficeEntries(archive, Boolean(page), checkCancelled)
   const figurePrefix = `cmb-figure-${randomUUID()}-`
-  const images = new DocumentImages(page ? new Map(page.indices.map(i => [sources?.[i] ?? i, i])) : undefined,
-    checkCancelled, index => `${figurePrefix}${index};`, legacy?.legacyImageLimit, legacy?.legacyEmbeddedBytes)
+  const selected = page ? new Map(page.indices.map(i => [sources?.[i] ?? i, i])) : undefined
+  const images = new DocumentImages(selected,
+    checkCancelled, index => `${figurePrefix}${index};`, legacy?.legacyImageLimit,
+    legacy?.legacyEmbeddedBytes, deferred, legacy?.describeFigure)
 
   let content: string
   // Some readers also cap a single HTML text node or a sheet traversal before
   // truncating the final excerpt. Never mark that intermediate copy as complete.
   let clipped = false
   let sheetNotice = ""
+  let wordDrawingOrder: FileAttachment["wordDrawingOrder"]
   const noteClip = () => { clipped = true }
   const textSource: NonNullable<FileAttachment["textSource"]> = { firstAuthorOffset: null }
-  const mimeType = ext === ".pdf" ? "application/pdf" : ext === ".pptx"
-    ? presentationMime
-    : attachmentMimeTypes[ext]
+  const mimeType = chatDocumentMime(ext)
   const pages = paged ? new PagedDocument(images, checkCancelled ?? (() => {}), !!page,
     onPreview ? retainLimit : undefined, passages) : undefined
   const isLineBased = [".csv", ".xls", ".xlsx", ".jsonl", ".log", ".tsv"].includes(ext)
   switch (ext) {
+    case ".rtf": {
+      const { parseRtfText } = await import("./rtf-text")
+      content = parseRtfText(buffer, checkCancelled)
+      textSource.firstAuthorOffset = content.search(/\S/u)
+      passages?.write(content)
+      break
+    }
+    case ".xlsb": {
+      const { parseBinaryWorkbook } = await import("./binary-workbook")
+      const cells = observer?.desktopIndex ? passages : undefined
+      content = parseBinaryWorkbook(buffer, checkCancelled, legacy?.chargeEntry,
+        () => observer?.visibleSheet?.(), cells && ((value, location) => cells.row(value, location)))
+      textSource.firstAuthorOffset = content.indexOf("\t") + 1
+      if (!cells) passages?.write(content)
+      break
+    }
+    case ".doc":
+    case ".ppt": {
+      const { parseLegacyOffice } = await import("./legacy-office")
+      content = parseLegacyOffice(buffer, ext, checkCancelled)
+      const first = content.search(/\S/u)
+      if (first < 0) throw new Error("没有可读取的 Office 正文，请另存为新版格式。")
+      textSource.firstAuthorOffset = first
+      passages?.write(content)
+      break
+    }
     case ".pdf":
     case ".pptx": {
       if (!pages) throw new Error("仅聊天附件可读取分页文档")
@@ -206,7 +275,21 @@ async function parseAttachmentBuffer(
         } else {
           const { parsePptx } = await import("./pptx-attachment")
           if (buffer.length < 4 || buffer.readUInt32LE(0) !== 0x04034b50) throw new UnreadableDocument()
-          await parsePptx(assertBoundedOfficeArchive(buffer, true), pages)
+          if (deferred) {
+            const slides = openOfficeArchive(buffer, true)
+            const entries = slides.getEntries()
+            checkOfficeDirectory(buffer, entries)
+            if (!legacy.chargeEntry) {
+              const error = sizeError(entries.filter(entry => !entry.entryName.startsWith("ppt/media/")))
+              if (error) throw new Error(error)
+            }
+            await parsePptx(slides, pages, entry => {
+              legacy.chargeEntry?.(entry.header.size, entry.entryName.startsWith("ppt/media/"))
+              return checkedOfficeData(entry, buffer)
+            })
+          } else {
+            await parsePptx(assertBoundedOfficeArchive(buffer, true), pages)
+          }
         }
       } catch (error) {
         checkCancelled?.()
@@ -226,7 +309,7 @@ async function parseAttachmentBuffer(
     case ".html":
     case ".htm": {
       const { extractHtmlText, htmlEncodingDeclaration } = await import("./html-attachment")
-      let encoding: string
+      let encoding: string | undefined
       if (buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
         encoding = "utf8"
       } else if (buffer[0] === 0xff && buffer[1] === 0xfe) {
@@ -235,36 +318,52 @@ async function parseAttachmentBuffer(
         encoding = "utf16be"
       } else {
         const declared = htmlEncodingDeclaration(buffer.toString("latin1", 0, 4096))
-        encoding = declared && iconv.encodingExists(declared) ? declared : detectEncoding(buffer)
+        if (declared && iconv.encodingExists(declared)) encoding = declared
       }
-      const source = iconv.decode(buffer, encoding)
+      const source = encoding ? iconv.decode(buffer, encoding) :
+        (legacy?.chatFile && decodeDocumentText(buffer, true, true, buffer.length, checkCancelled)) ||
+        iconv.decode(buffer, detectEncoding(buffer))
+      if (deferred && source.includes("\uFFFD"))
+        throw new Error("无法核实 HTML 编码，请另存为 UTF-8 后重新选择。")
       content = extractHtmlText(source, src => {
         const label = images.htmlSource(src)
         // In the desktop text index, omit only parser-generated image labels.
         // Authored text resembling a missing-image notice must stay literal.
         return observer?.desktopIndex && !label.startsWith(figurePrefix) ? "\n" : label
-      }, textSource, noteClip)
+      }, textSource, noteClip, deferred)
       if (!content.trim()) {
-        if (!allowHtmlSource) throw new Error("HTML 缺少静态正文，可用 @文件 分析源码")
+        if (deferred || !allowHtmlSource) throw new Error("HTML 缺少静态正文，可用 @文件 分析源码")
         content = source
         textSource.firstAuthorOffset = source.search(/\S/u)
       }
       if (passages) {
         if (observer && (clipped || source.includes("\ufffd"))) throw new Error("无法核实 HTML 正文。")
         if (clipped || source.includes("\ufffd")) unavailable = "HTML 正文被截断或编码异常，无法核对末段。"
-        else passages.write(content.replace(new RegExp(figurePrefix + "\\d+;", "g"), observer?.desktopIndex ? "\n" : ""))
+        else passages.write(content.replace(new RegExp(figurePrefix + "\\d+;", "g"), observer?.desktopIndex || deferred ? "\n" : ""))
       }
       break
     }
     case ".docx":
-      content = await parseDocx(buffer, archive!, images, textSource, noteClip, passages, checkCancelled)
+      wordDrawingOrder = legacy?.legacyWordOrder || legacy?.legacyEmbeddedBytes ||
+        legacy?.legacyImageLimit || page ? undefined : []
+      content = await parseDocx(office!, images, textSource, noteClip, passages,
+        checkCancelled, wordDrawingOrder, page, selected, !!legacy?.legacyWordOrder)
       break
     case ".xlsx":
     case ".xls":
       {
-        const visibility = passages && checkWorkbook(buffer, archive, checkCancelled)
-        const labels = ext === ".xlsx" && archive ? spreadsheetImageLabels(archive, images) : undefined
-        content = page ? "" : await parseExcel(buffer, textSource, labels, checkCancelled,
+        // Page reads and legacy direct imports are separate requests. Recheck
+        // sheet and anchor visibility even when no excerpt was requested.
+        // BIFF8 has no ZIP metadata. Direct chat and @file must still apply
+        // the same sheet/row/column filter as the on-demand reader.
+        if (legacy?.chatFile && !archive && !page && !passages) passages = new PassageCollector()
+        const visibility = (passages || archive) ? checkWorkbook(buffer, archive, checkCancelled) : undefined
+        if (!page && !passages && visibility?.some(s =>
+          s.hidden || s.rows.length || s.columns.length || s.merges.length || s.uncached.size))
+          passages = new PassageCollector()
+        const labels = ext === ".xlsx" && archive && visibility
+          ? spreadsheetImageLabels(archive, images, visibility, office?.readMedia, office?.mediaSize) : undefined
+        content = page ? "" : await parseExcel(office?.bytes ?? buffer, textSource, labels, checkCancelled,
           legacy?.legacySheetLayout, noteClip, passages, notice => { sheetNotice = notice }, observer, visibility)
         if (clipped) passages?.searchPartial()
         if (observer && clipped) throw new Error("工作表包含不可核实的范围，请缩小范围后重新选择。")
@@ -294,14 +393,18 @@ async function parseAttachmentBuffer(
       embeddedImageCount: page.count, documentImages: images.images }
   }
 
-  if (observer && images.notice && !(observer.desktopIndex && textSource.firstAuthorOffset !== null)) throw new Error("部分图片位置无法核实，请检查原件。")
+  // The deferred worker verifies every candidate against the separate structure table.
+  // A chart or header omission can coexist with valid sheet rows and picture anchors.
+  if (observer && images.notice &&
+      !(observer.desktopIndex && (legacy?.describeFigure || textSource.firstAuthorOffset !== null)))
+    throw new Error("部分图片位置无法核实，请检查原件。")
   // Only parser events carry the nonce. Identical-looking authored text stays literal.
   const anchors: NonNullable<FileAttachment["figureAnchors"]> = []
   let removed = 0
   const author = textSource.firstAuthorOffset
   content = content.replace(new RegExp(`${figurePrefix}(\\d+);`, "g"), (token, digits: string, offset: number) => {
     const index = Number(digits)
-    const label = `【图 ${index + 1}】`
+    const label = `【图 ${documentFigureNumber(wordDrawingOrder, index)}】`
     const start = offset - removed
     removed += token.length - label.length
     if (author !== null && offset < author) textSource.firstAuthorOffset = author - removed
@@ -314,8 +417,11 @@ async function parseAttachmentBuffer(
   const retainedAnchors = anchors.filter(anchor => anchor.end <= finalContent.length)
   const hasUnmappedImages = truncated &&
     retainedAnchors.length < images.count
+  const wordNotice = !wordDrawingOrder?.some(reason => reason !== null) ? "" : deferred
+    ? "部分图片无法显示，原因见原文位置。"
+    : `原文 ${wordDrawingOrder.length} 张图，${wordDrawingOrder.length - images.count} 张未读取，位置和原因见预览。`
   const visualNotice = [
-    ...(pages?.notices ?? []), sheetNotice, images.notice, hasUnmappedImages ? "正文已截断，部分图片没有对应的正文位置。" : undefined
+    ...(pages?.notices ?? []), sheetNotice, wordNotice, images.notice, hasUnmappedImages ? "正文已截断，部分图片没有对应的正文位置。" : undefined
   ].filter(Boolean).join(" ")
 
   if (onPreview && (truncated || clipped || passages)) {
@@ -326,14 +432,15 @@ async function parseAttachmentBuffer(
       content: body.content,
       truncated: body.truncated || clipped || !!pages?.truncated,
       figureAnchors: anchors.filter(anchor => anchor.end <= body.content.length),
-      visualNotice: [...(pages?.notices ?? []), sheetNotice, images.notice].filter(Boolean).join(" ") || undefined
+      visualNotice: [...(pages?.notices ?? []), sheetNotice, wordNotice, images.notice].filter(Boolean).join(" ") || undefined
     })
   }
 
   const retainedAuthor = textSource.firstAuthorOffset !== null && textSource.firstAuthorOffset >= 0 &&
     textSource.firstAuthorOffset < finalContent.length ? textSource.firstAuthorOffset : null
-  if (!images.count && images.notice && retainedAuthor === null)
-    throw new Error("文档没有可用正文或图片。" + images.notice)
+  if (!images.count && (images.notice || wordNotice) && retainedAuthor === null &&
+      !(deferred && wordNotice))
+    throw new Error("文档没有可用正文或图片。" + (wordNotice || images.notice))
 
   return {
     filename,
@@ -348,125 +455,181 @@ async function parseAttachmentBuffer(
       figureAnchors: retainedAnchors,
       ...(includeImageBytes ? { documentImages: images.images } : {})
     } : {}),
+    ...(legacy?.describeFigure && (pages?.structurePartial || images.structurePartial) ? { structurePartial: true } : {}),
+    ...(wordNotice ? { wordDrawingOrder } : {}),
     ...(visualNotice ? { visualNotice } : {})
   }
-}
-
-export function assertBoundedOfficeArchive(buffer: Buffer, allowUnreadable = false): AdmZip {
-  let archive: AdmZip
-  let entries: ReturnType<AdmZip["getEntries"]>
-  try {
-    archive = new AdmZip(buffer)
-    // Avoid allocating thousands of entry objects for oversized central directories.
-    const count = archive.getEntryCount()
-    if (allowUnreadable && !count) throw new UnreadableDocument()
-    entries = count <= MAX_ATTACHMENT_ARCHIVE_ENTRIES ? archive.getEntries() : []
-  } catch {
-    if (allowUnreadable) throw new UnreadableDocument()
-    throw new Error("Office 附件不是有效的 ZIP 文档")
-  }
-  if (entries.length === 0 || entries.length > MAX_ATTACHMENT_ARCHIVE_ENTRIES) {
-    throw new Error(`Office 附件条目数超过 ${MAX_ATTACHMENT_ARCHIVE_ENTRIES} 个上限`)
-  }
-  let totalBytes = 0
-  for (const entry of entries) {
-    const entryBytes = Number(entry.header.size)
-    if (!Number.isSafeInteger(entryBytes) || entryBytes < 0) {
-      throw new Error("Office 附件包含无效条目")
-    }
-    if (entryBytes > MAX_ATTACHMENT_ARCHIVE_ENTRY_BYTES) {
-      throw new Error("Office 附件单个解压条目超过 32MB 上限")
-    }
-    totalBytes += entryBytes
-    if (totalBytes > MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES) {
-      throw new Error("Office 附件解压总量超过 64MB 上限")
-    }
-  }
-  return archive
-}
-
-export function verifyOfficeEntries(archive: AdmZip, page: boolean, checkCancelled?: () => void) {
-  for (const entry of archive.getEntries()) {
-    checkCancelled?.()
-    const { size, method } = entry.header
-    // AdmZip caps inflation at the declared size, except when the header says zero.
-    if (page && size > 0 && /^(?:xl|word)\/media\//i.test(entry.entryName)) continue
-    const compressed = entry.getCompressedData()
-    if (method === 0 && compressed.length === size) continue
-    if (method !== 8) throw new Error("Office 附件压缩方式或条目长度无效")
-    try {
-      const bytes = inflateRawSync(compressed, { maxOutputLength: Math.max(1, size) })
-      if (bytes.length !== size) throw new Error("解压长度不匹配")
-    } catch (cause) {
-      throw new Error("Office 附件实际解压长度与声明不一致或数据已损坏", { cause })
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Encoding detection (reuses jschardet + iconv-lite from local-sandbox)
-// ---------------------------------------------------------------------------
-
-/** Sample first 8KB for encoding detection (sufficient for accuracy, avoids scanning entire file) */
-const ENCODING_SAMPLE_SIZE = 8192
-
-function detectEncoding(buffer: Buffer): string {
-  const sample = buffer.length > ENCODING_SAMPLE_SIZE ? buffer.subarray(0, ENCODING_SAMPLE_SIZE) : buffer
-  const detected = chardet.detect(sample)
-  if (detected && detected.encoding && iconv.encodingExists(detected.encoding)) {
-    if (detected.encoding.toLowerCase() === "ascii") return "utf-8"
-    return detected.encoding
-  }
-  return "utf-8"
-}
-
-function decodeTextFileAutoEncoding(buffer: Buffer, limit: number, checkCancelled?: () => void) {
-  // One additional character distinguishes an exact fit from a truncated excerpt.
-  // Stateful encodings and partial multibyte sequences are handled by the decoder.
-  const decoder = iconv.getDecoder(detectEncoding(buffer))
-  const chunkBytes = 32 * 1024
-  let prefix = ""
-  for (let start = 0; start < buffer.length; start += chunkBytes) {
-    checkCancelled?.()
-    prefix += decoder.write(buffer.subarray(start, start + chunkBytes))
-    if (prefix.length > limit) return prefix
-  }
-  return prefix + (decoder.end() ?? "")
 }
 
 // ---------------------------------------------------------------------------
 // Format-specific parsers
 // ---------------------------------------------------------------------------
 
-async function parseDocx(buffer: Buffer, archive: AdmZip, images: DocumentImages,
-  textSource: NonNullable<FileAttachment["textSource"]>, onClip: () => void,
-  passages?: PassageCollector, checkCancelled?: () => void): Promise<string> {
+async function parseDocx(
+  office: Awaited<ReturnType<typeof prepareOfficeDocument>>,
+  images: DocumentImages,
+  textSource: NonNullable<FileAttachment["textSource"]>,
+  onClip: () => void,
+  passages?: PassageCollector,
+  checkCancelled?: () => void,
+  order?: FileAttachment["wordDrawingOrder"],
+  page?: DocumentPreviewPage,
+  selected?: Map<number, number>,
+  legacy = false
+): Promise<string> {
+  const { bytes: buffer, archive, drawings } = office
   const mammoth = await import("mammoth")
   const { extractHtmlText } = await import("./html-attachment")
-  const labels = new Map<string, string>()
+  const events: { mime: string; part: string }[] = []
+  // Use the text index's paragraph order. A standalone caption can sit directly
+  // above or below an image. Do not carry candidates across intervening paragraphs.
+  type Position = Pick<FigureDescription, "location" | "caption" | "captions" | "ambiguous">
+  const positions: Position[] = []
+  const byNumber = new Map<string, Position>()
+  let incompleteCaptions = false
+  let preceding = 0
+  let above: { heading: string; clipped: boolean } | undefined
+  const describeParagraph = (number: number, prefix: string, count: number, beforeImage: string) => {
+    if (positions.length + count > MAX_CHAT_IMAGE_REFERENCES)
+      throw new Error("Word 正文图片过多，请拆分文档。")
+    for (let i = 0; i < count; i++) positions.push({ location: "第 " + number + " 段" })
+    // An intervening heading can belong to either adjacent drawing. A line
+    // break before a picture also prevents assigning the heading to it alone.
+    const sample = prefix.trim()
+    const startOfLabel = sample.search(/^[^\S\r\n]*图[^\S\r\n]*\d/mu)
+    const current = startOfLabel > 0 ? sample.slice(startOfLabel).trimStart() : sample
+    // A standalone heading can precede even the very first drawing. When it
+    // also follows another drawing, both are candidates. Preserve uncertainty
+    // if a clipped prefix could hide another number.
+    const previousLine = count && !beforeImage.trim() ? above : undefined
+    const headings = previousLine ? [previousLine.heading, current] : [current]
+    const clipped = prefix.length === 160
+    above = !count && (clipped || /^图\s*\d/u.test(current)) ? { heading: current, clipped } : undefined
+    const targets = count && /[\r\n]/u.test(beforeImage) ? preceding + count : count || preceding
+    if ((targets && clipped) || previousLine?.clipped) incompleteCaptions = true
+    for (const heading of headings) {
+      if (!targets || !/^图\s*\d/u.test(heading)) continue
+      const labels = [...heading.matchAll(/图[^\S\r\n]*\d+(?:[^\S\r\n]*[-－–][^\S\r\n]*\d+)*(?!\d|[^\S\r\n]*[-－–.．][^\S\r\n]*\d)/gu)]
+      const group = positions.slice(-targets)
+      for (const [index, label] of labels.entries()) {
+        const key = label[0].replace(/\s+/gu, "").replace(/[－–]/gu, "-")
+        const start = label.index + label[0].length
+        const end = Math.min(labels[index + 1]?.index ?? heading.length, start + 100)
+        const caption = label[0] + heading.slice(start, end).split(/[\r\n]/u, 1)[0].trimEnd()
+        for (const item of group) {
+          const previous = byNumber.get(key)
+          if (previous) previous.ambiguous = true
+          if (previous || item.caption || targets > 1) item.ambiguous = true
+          if (item.caption) (item.captions ??= [item.caption]).push(caption)
+          else item.caption = caption
+          byNumber.set(key, item)
+        }
+      }
+    }
+    preceding = count
+  }
   const doc = await mammoth.convertToHtml({ buffer }, {
     externalFileAccess: false,
     includeEmbeddedStyleMap: false,
     ...(passages ? { transformDocument: (doc: Parameters<PassageCollector["word"]>[0]) =>
-      passages.word(doc, checkCancelled) } : {}),
+      passages.word(doc, checkCancelled, images.describe ? describeParagraph : undefined,
+        images.deferredPreview, office.drawingText) } : {}),
     convertImage: mammoth.images.imgElement(async image => {
-      const supported = ["image/png", "image/jpeg", "image/webp"].includes(image.contentType)
-      const label = supported ? await images.addAsync(image.contentType, () => image.readAsBuffer()) :
-        images.omit("图片格式不支持")
-      const src = String(labels.size)
-      labels.set(src, label)
+      checkCancelled?.()
+      const part = (await image.readAsBuffer()).toString("utf8")
+      const src = String(events.length)
+      events.push({ part, mime: image.contentType })
       return { src }
     })
   }).catch(error => {
     throw new Error("无法解析 Word 文档，图片关联或文档结构可能已损坏", { cause: error })
   })
-  // Mammoth converts the body. Header/footer drawings need their own position model.
-  if (archive.getEntries().some(entry => /^word\/(?:header|footer)\d+\.xml$/i.test(entry.entryName) &&
-      /<(?:\w+:)?(?:drawing|pict)\b/.test(entry.getData().toString("utf8"))))
-    images.omit("页眉或页脚中的图片")
-  if (doc.messages.some(message => /image|blip/i.test(message.message)))
+  checkCancelled?.()
+  if (events.length !== drawings.length || events.some((event, i) => event.part !== drawings[i]))
+    throw new Error("无法解析 Word 文档，图片位置无法核实。")
+
+  if (images.describe && positions.length !== events.length)
+    throw new Error("无法解析 Word 文档，图片段落无法核实。")
+  if (incompleteCaptions)
+    for (const item of positions) if (item.caption) item.ambiguous = true
+  const supported = (mime: string) => ["image/png", "image/jpeg", "image/webp"].includes(mime)
+  const mismatch = "文档图片清单与原件不一致"
+  if (page && selected) {
+    const sizes = events.filter(event => supported(event.mime))
+      .map(event => archive.getEntry(event.part)?.header.size ?? 0)
+    const sources = page.sources ?? images.legacyWordSources(sizes)
+    if (sources.length !== page.count || sources.some((index, i) =>
+      !Number.isSafeInteger(index) || index < 0 || index >= sizes.length ||
+      (i > 0 && sources[i - 1] >= index)) ||
+      page.indices.some(i => !Number.isSafeInteger(i) || i < 0 || i >= page.count))
+      throw new Error(mismatch)
+    selected.clear()
+    for (const i of page.indices) selected.set(sources[i], i)
+  }
+
+  const labels: string[] = []
+  for (const [i, { mime, part }] of events.entries()) {
+    if (images.describe) {
+      const entry = archive.getEntry(part)
+      const format = /^image\/(?:x-)?([a-z0-9]{1,12})$/i.exec(mime)?.[1].toUpperCase() ?? "未知"
+      const unavailable = office.drawingText?.has(i)
+        ? "EMF 文字已编入所在段落，可用正文工具读取，无法查看画面"
+        : !entry || !entry.header.size ? "缺少图片原件"
+        : !supported(mime) || /\.(emf|wmf)$/i.test(part) ? format + " 格式不支持"
+        : entry.header.size > MAX_ATTACHMENT_IMAGE_BYTES ? "文件过大" : undefined
+      images.describe({ ...positions[i], format, ...(unavailable ? { unavailable } : {}),
+        ...(office.drawingText?.has(i) ? { indexedText: true } : {}) },
+        entry ? part : undefined)
+    }
+    const before = images.count
+    let reason: NonNullable<FileAttachment["wordDrawingOrder"]>[number] = null
+    let label: string
+    if (order && i >= MAX_CHAT_IMAGE_REFERENCES) {
+      label = images.omit("超过客户端图片处理上限")
+    } else if (!supported(mime)) {
+      const vector = /^image\/(?:x-)?(emf|wmf)$/i.exec(mime)?.[1].toLowerCase() ??
+        /\.(emf|wmf)$/i.exec(part)?.[1].toLowerCase()
+      reason = vector === "emf" ? "EMF" : vector === "wmf" ? "WMF" : "无法读取"
+      label = order && vector ? "" : images.omit("图片格式不支持")
+    } else {
+      label = await images.addAsync(mime, async () => {
+        const entry = archive.getEntry(part)
+        if (!entry || /\.(emf|wmf)$/i.test(part)) return images.omit("图片原件无法读取")
+        // The candidate has a position, but its declared content cannot be admitted.
+        // Leave it compressed. A forged smaller declaration still goes through bounded inflation.
+        if (page && entry.header.size > MAX_ATTACHMENT_ARCHIVE_ENTRY_BYTES)
+          throw new Error("所选图片解压后超过 32 MiB，无法读取。")
+        if (entry.header.size > MAX_ATTACHMENT_IMAGE_BYTES)
+          return order ? "文件过大" : images.omit("单张内嵌图片超过 20 MiB")
+        const data = office.read(entry)
+        if ((order || (page && !legacy)) && mime === "image/png" && data.length >= 24 &&
+            data.readUInt32BE(0) === 0x89504e47 &&
+            data.readUInt32BE(16) * data.readUInt32BE(20) > 16_000_000) {
+          if (page && images.deferredPreview) throw new Error("尺寸超限")
+          return "尺寸超限"
+        }
+        return data
+      }, true)
+    }
+    if (order && i < MAX_CHAT_IMAGE_REFERENCES) {
+      if (images.count === before) {
+        reason ??= label === "尺寸超限" || label === "文件过大" ? label : "无法读取"
+        const detail = reason === "尺寸超限" ? "超过 1600 万像素" :
+          reason === "文件过大" ? "图片文件超过 20 MiB" : reason
+        label = "【原文第 " + (i + 1) + " 张图未读取：" + detail + "】"
+      }
+      order.push(reason)
+    }
+    labels.push(label)
+  }
+  if (page && images.count !== page.indices.length) throw new Error(mismatch)
+  if (order && events.length > MAX_CHAT_IMAGE_REFERENCES && order.some(reason => reason !== null))
+    throw new Error("Word 正文图片过多，请拆分文档。")
+  if (office.headerImage) images.omit("页眉或页脚中的图片")
+  if (doc.messages.some(message => /image|blip/i.test(message.message) &&
+      !(order && /^Image of type .* is unlikely to display in web browsers/.test(message.message))))
     images.omit("部分 Word 图片原件无法读取")
-  const text = extractHtmlText(doc.value, src => labels.get(src) ?? images.omit("图片原件无法读取"), textSource, onClip)
+  const text = extractHtmlText(doc.value, src => labels[Number(src)] ?? images.omit("图片原件无法读取"), textSource, onClip)
   return text || images.notice || ""
 }
 
@@ -495,15 +658,19 @@ async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment
     ...(passages ? { cellStyles: true, cellFormula: false, cellHTML: false } : {}) })
   let ordinals: Map<string, number> | undefined
   if (passages) {
-    const visibility = prepareWorkbook(workbook, XLSX.utils, passages, !!imageLabels?.size, checkCancelled, proof)
+    const visibility = prepareWorkbook(workbook, XLSX.utils, passages, checkCancelled, proof)
     ordinals = visibility.ordinals
     onNotice?.(visibility.notice)
-    if (visibility.partial) onClip?.()
-    if (observer?.desktopIndex && !visibility.partial) {
+    // Verified hidden cells are outside the readable sheet. Preserve strict
+    // completeness checks for archived readers, which cannot report omissions.
+    const partial = visibility.hidden && !!observer && !observer.desktopIndex
+    if (partial) onClip?.()
+    if (observer?.desktopIndex && !partial) {
       // prepareWorkbook verified sheet identity and removed uncached values.
       // Visit populated rows only. Never expand a sparse !ref into a rectangle.
       let remaining = 4_000_000
       for (const name of workbook.SheetNames) {
+        observer.visibleSheet?.()
         const sheet = workbook.Sheets[name]
         if (!sheet["!ref"]) continue
         const { s, e } = XLSX.utils.decode_range(sheet["!ref"])

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import sharp from "sharp"
+import AdmZip from "adm-zip"
 import { visualDocx, visualPdf, visualPptx } from "./document-attachment-fixtures.mjs"
 
 export async function waitForPreflight(root) {
@@ -13,7 +14,7 @@ export async function waitForPreflight(root) {
   return status
 }
 
-export async function selectDocumentImages(page, chat, filename, count = 1, index = 0) {
+export async function previewDocumentImages(page, chat, filename, count = 1, index = 0) {
   const options = { name: "预览文档 " + filename, exact: true }
   const card = chat.locator("[data-draft-attachment]")
     .filter({ has: page.getByRole("button", options) }).nth(index)
@@ -21,12 +22,29 @@ export async function selectDocumentImages(page, chat, filename, count = 1, inde
   assert.equal(await card.getByText(/默认不发.*内嵌图/).count(), 0)
   await card.getByRole("button", options).click()
   const panel = page.locator("[data-attachment-preview]")
-  const direct = panel.getByRole("button", { name: `发送正文和图片（${count} 张图）`, exact: true })
-  await panel.getByRole("button", { name: "调整发送范围", expanded: false }).click()
-  await direct.click()
-  await card.getByText(`直发正文和 ${count} 张图`, { exact: true }).waitFor()
-  await direct.press("Escape")
+  if (/\.pdf$/i.test(filename)) {
+    await panel.locator('object[type="application/pdf"][data^="blob:"]').waitFor({ state: "attached" })
+  } else {
+    const figures = panel.locator("article [data-draft-figure]")
+    await figures.nth(count - 1).waitFor({ state: "attached" })
+    assert.equal(await figures.count(), count)
+    const first = figures.first().locator("img")
+    await first.scrollIntoViewIfNeeded()
+    assert.ok(await first.evaluate(async img => { await img.decode(); return img.naturalWidth }))
+  }
+  assert.doesNotMatch(await panel.innerText(), /调整发送范围|开头与末尾|表格选区|查找选段|选图|发送正文和图片/)
+  await page.keyboard.press("Escape")
   await panel.waitFor({ state: "hidden" })
+}
+
+export async function scrollTextPreviewToEnd(region, firstLine) {
+  await region.getByText(firstLine, { exact: true }).first().waitFor({ timeout: 8000 })
+  await region.locator("[data-draft-document-body]").evaluate(root => {
+    const list = Array.from(root.querySelectorAll("*")).find(node =>
+      node.scrollHeight > 100000 && /auto|scroll/.test(getComputedStyle(node).overflowY))
+    if (!list) throw new Error("Missing virtual text viewport")
+    list.scrollTop = list.scrollHeight
+  })
 }
 
 function callsFor(requests, question, model) {
@@ -43,8 +61,50 @@ export async function waitForCall(requests, question, model) {
   throw new Error(`No HTTP delivery for ${model}: ${question}`)
 }
 
+let fixtureRoot
+export function useDiskAttachments(directory) {
+  fixtureRoot = directory
+}
+
+// Chromium must create a real File backed by the isolated test directory. A synthetic
+// new File() has no original path, which is a separate failure case.
+export async function diskTransfer(page, files, pastedText) {
+  const paths = []
+  for (const [name, data] of files) {
+    assert.ok(name && name === basename(name) && name !== "." && name !== ".." && !name.includes(":"))
+    const path = join(await mkdtemp(join(fixtureRoot, "drop-")), name)
+    await writeFile(path, data?.largeExcerpt
+      ? data.largeExcerpt.padEnd(30000, "x").concat("D1_LONG_BODY").padEnd(6 * 1024 * 1024, "z")
+      : typeof data === "string" ? data : Buffer.from(data))
+    paths.push(path)
+  }
+  const input = await page.evaluateHandle(() => {
+    const el = document.createElement("input")
+    el.type = "file"
+    el.multiple = true
+    el.hidden = true
+    document.body.append(el)
+    return el
+  })
+  try {
+    await input.setInputFiles(paths)
+    return await input.evaluateHandle((el, text) => {
+      const data = new DataTransfer()
+      for (const file of el.files) data.items.add(file)
+      if (text !== undefined) {
+        data.setData("text/plain", text)
+        data.setData("text/html", '<p>HTML copy</p><img src="https://invalid.example/b-remote.png">')
+      }
+      return data
+    }, pastedText)
+  } finally {
+    await input.evaluate(el => el.remove())
+    await input.dispose()
+  }
+}
+
 export async function dispatchFiles(page, target, files, pastedText, requireFocusedEditor = false) {
-  const data = await page.evaluateHandle(({ files, pastedText }) => {
+  const data = fixtureRoot && !requireFocusedEditor ? await diskTransfer(page, files, pastedText) : await page.evaluateHandle(({ files, pastedText }) => {
     const transfer = new DataTransfer()
     for (const [name, data, type] of files) {
       const bytes = data?.largeExcerpt
@@ -182,7 +242,7 @@ async function verifyLostHandoffReply({ app, page, workspacePath, png, requests 
   })
   try {
     await editor.fill(question)
-    await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png]))]])
+    await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png], { imageOnly: true }))]])
     let ticket
     for (let i = 0; i < 300 && !ticket; i++) {
       ticket = await app.evaluate(() => globalThis.bHandoffReply.ticket)
@@ -213,7 +273,7 @@ async function verifyLostHandoffReply({ app, page, workspacePath, png, requests 
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText(title, { exact: true }).first().click()
     await chat.getByRole("button", { name: "移除附件 " + filename, exact: true }).waitFor()
-    await selectDocumentImages(page, chat, filename)
+    await previewDocumentImages(page, chat, filename)
     await waitForPreflight(chat)
     assert.equal(await editor.inputValue(), question)
     assert.equal(await chat.getByRole("button", { name: "发送消息", exact: true }).isEnabled(), true)
@@ -223,7 +283,7 @@ async function verifyLostHandoffReply({ app, page, workspacePath, png, requests 
     await editor.press("Enter")
     const parts = await waitForCall(requests, question, "image-history")
     const body = parts.filter(part => part.type === "text").map(part => part.text).join("\n")
-    assert.ok(body.includes(question) && body.includes(filename) && body.includes("Row 1"))
+    assert.ok(body.includes(question) && body.includes(filename))
     const photos = parts.filter(part => part.type === "image_url")
     assert.equal(photos.length, 1)
     const { data, info } = await sharp(Buffer.from(photos[0].image_url.url.split(",")[1], "base64")).removeAlpha().raw().toBuffer({ resolveWithObject: true })
@@ -517,14 +577,26 @@ async function verifyJobLifetime({ page, app, workspacePath }) {
   console.log("Host rejected the used grant, replaced original, full budget, old workspace and pre-reload ticket")
 }
 
+// Mixed documents deliver their text automatically. Include two image-only originals
+// alongside them so a first-turn HTTP assertion can distinguish all four documents.
+export function imageOnlySlides(png) {
+  const slides = new AdmZip(visualPptx(png))
+  const path = "ppt/slides/slide1.xml"
+  const xml = slides.readAsText(path)
+  assert.ok(xml.includes("D3_SLIDE_1"))
+  slides.updateFile(path, Buffer.from(xml.replace("D3_SLIDE_1", "")))
+  return slides.toBuffer()
+}
+
 async function dropFormats(page, target, chat, png, name, marker) {
   await dispatchFiles(page, target, [
     ["payload.bin", "BINARY_SENTINEL\0"], [name, marker],
-    ["report.pdf", Array.from(visualPdf())], ["slides.pptx", Array.from(visualPptx(png))]
+    ["report.pdf", Array.from(visualPdf())], ["slides.pptx", Array.from(visualPptx(png))],
+    ["scan.pdf", Array.from(visualPdf(1, true))], ["photo.pptx", Array.from(imageOnlySlides(png))]
   ])
   await chat.getByRole("button", { name: "移除附件 " + name }).waitFor()
-  await selectDocumentImages(page, chat, "report.pdf")
-  await selectDocumentImages(page, chat, "slides.pptx")
+  await previewDocumentImages(page, chat, "report.pdf")
+  await previewDocumentImages(page, chat, "slides.pptx")
   const card = chat.locator("[data-draft-attachment]").filter({ hasText: "payload.bin" })
   await card.getByText("仅发文件名和大小", { exact: true }).waitFor()
   const status = await waitForPreflight(chat)
@@ -583,8 +655,9 @@ export async function verifyProjectJobs({ page, workspacePath, requests, png, la
     const question = "B ordered file in " + thread.kind
     const after = "C following the figure in " + thread.kind
     await editor.fill(question + " ")
-    await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png]))]])
-    await selectDocumentImages(page, chat, filename)
+    await dispatchFiles(page, editor, [[filename, Array.from(visualDocx([png]))],
+      ["project.png", Array.from(png), "image/png"]])
+    await previewDocumentImages(page, chat, filename)
     await waitForPreflight(chat)
     if (formats) await dropFormats(page, editor, chat, png, "settings.toml", "D2_PROJECT_CONFIG")
     if (large) {
@@ -721,9 +794,10 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   }
   await group.getByRole("textbox").fill(groupQuestion)
   await group.getByRole("textbox").press("End")
-  await dispatchFiles(page, group, [["b-group.docx", Array.from(visualDocx([png]))]])
-  await selectDocumentImages(page, group, "b-group.docx")
-  await group.getByRole("status").filter({ hasText: "仅发送正文和表格，省略 1 张图" }).first().waitFor()
+  await dispatchFiles(page, group, [["b-group.docx", Array.from(visualDocx([png]))],
+    ["b-group.png", Array.from(png), "image/png"]])
+  await previewDocumentImages(page, group, "b-group.docx")
+  await group.getByRole("status").filter({ hasText: "b-group.png — 不发送这张图片" }).first().waitFor()
   if (formats) await dropFormats(page, group, group, png, "main.go", "D2_GROUP_SOURCE")
   if (large) {
     await dispatchFiles(page, group, [["group.txt", { largeExcerpt: "D1_GROUP" }]])
@@ -731,8 +805,8 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
     await notice.waitFor()
     if (!await notice.locator("details[open]").count()) await notice.locator("summary").click()
     const details = await notice.innerText()
-    assert.match(details, /B file job visual：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，发送 1 张图\n附件 2 · group\.txt — 可按需查阅正文/)
-    assert.match(details, /B file job text：[^\n]*\n附件 1 · b-group\.docx — 发送全部已提取正文，省略 1 张图\n附件 2 · group\.txt — 可按需查阅正文/)
+    assert.match(details, /B file job visual：[\s\S]*b-group\.png — 发送独立图片\n附件 3 · group\.txt — 可按需查阅正文/)
+    assert.match(details, /B file job text：[\s\S]*b-group\.png — 不发送这张图片\n附件 3 · group\.txt — 可按需查阅正文/)
   }
   await group.getByRole("textbox").press("End")
   await page.keyboard.insertText(" group trailing question")
@@ -757,10 +831,10 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   }
   if (large) {
     // Both models reserve output, safety, history and the minimum question allowance.
-    // Only the vision recipient pays for the image and its parser-owned figure label.
+    // Only the vision recipient pays for the independent image.
     const available = Math.floor((64_000 - 2048 - 1000) * 0.8) - 2048
     const length = body => JSON.stringify(body).match(/D1_GROUPx+D1_LONG_BODYz+/)?.[0].length
-    assert.equal(length(visual), available - 128 - "Row 1【图 1】".length)
+    assert.equal(length(visual), available - 128 - "Row 1".length)
     assert.equal(length(text), available - "Row 1".length)
     console.log("Large group HTTP text units", length(visual), length(text))
   }
@@ -778,25 +852,20 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
       await dispatchFiles(page, group, [["group-guard.txt", "D42_GROUP_OLD_LINE\nD42_GROUP_TAIL", "text/plain"]])
       await group.locator("[data-draft-attachment]").getByRole("button", { name: "预览文档 group-guard.txt" }).click()
       const panel = page.locator("[data-attachment-preview]")
-      await panel.getByRole("button", { name: "调整发送范围", expanded: false }).click()
-      await panel.getByRole("button", { name: "开头与末尾", exact: true }).click()
-      const tail = panel.getByRole("button", { name: "只发末尾这段" })
-      await tail.click()
-      await group.getByText("仅发末尾选段", { exact: true }).waitFor()
-      await tail.press("Escape")
+      await panel.getByText(/D42_GROUP_TAIL/).first().waitFor()
+      assert.doesNotMatch(await panel.innerText(), /调整发送范围|只发末尾|开头与末尾/)
+      await page.keyboard.press("Escape")
       await panel.waitFor({ state: "hidden" })
-      const question = "D42_GROUP_SELECTED"
+      const question = "D42_GROUP_AUTO"
       await group.getByRole("textbox").fill(question)
       await group.getByRole("textbox").press("Enter")
       for (const model of ["image-history", "b-job-text"]) {
-        await waitForCall(requests, question, model)
-        const outgoing = callsFor(requests, question, model)
-        assert.equal(outgoing.length, 1)
-        assert.match(JSON.stringify(outgoing), /D42_GROUP_TAIL/)
-        assert.doesNotMatch(JSON.stringify(outgoing),
-          /D42_GROUP_OLD_LINE|B mixed file job report|LITERAL_GROUP_1207|Shared group context|Latest public room activity/)
+        const latest = await waitForCall(requests, question, model)
+        assert.equal(callsFor(requests, question, model).length, 1)
+        assert.match(JSON.stringify(latest), /D42_GROUP_OLD_LINE[\s\S]*D42_GROUP_TAIL/)
+        assert.doesNotMatch(JSON.stringify(latest), /D42_OLD_PRIVATE_LINE|PRIVATE_SOURCE_318/)
       }
-      console.log("Both group recipients received the selected tail without previous room activity")
+      console.log("Both group recipients received the unmodified document without private Bot content")
     }
     await verifyBotCardInput(page, group, png, requests, "group")
     await page.locator("button[data-bot-row-key]").and(page.getByRole("button", {
@@ -893,24 +962,39 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
       await privateChat.locator(".bot-activity").filter({ hasText: "正在生成回复" }).waitFor()
       await stop.click()
       await stop.waitFor({ state: "hidden" })
-      await dispatchFiles(page, privateEditor, [document])
+      await dispatchFiles(page, privateEditor, [["private-guard.txt", "D42_NEW_PRIVATE_LINE\nD42_NEW_PRIVATE_TAIL", "text/plain"]])
       await preview.click()
       const panel = page.locator("[data-attachment-preview]")
-      await panel.getByRole("button", { name: "调整发送范围", expanded: false }).click()
-      await panel.getByRole("button", { name: "开头与末尾", exact: true }).click()
-      const tail = panel.getByRole("button", { name: "只发末尾这段" })
-      await tail.click()
-      await privateChat.getByText("仅发末尾选段", { exact: true }).waitFor()
-      await tail.press("Escape")
+      await panel.getByText(/D42_NEW_PRIVATE_TAIL/).first().waitFor()
+      assert.doesNotMatch(await panel.innerText(), /调整发送范围|只发末尾|开头与末尾|D42_OLD_PRIVATE_LINE/)
+      await page.keyboard.press("Escape")
       await panel.waitFor({ state: "hidden" })
-      await privateEditor.fill("D42_SELECTED_FOLLOWUP")
+      await privateEditor.fill("D42_AUTOMATIC_FOLLOWUP")
+      await waitForPreflight(privateChat)
       await privateEditor.press("Enter")
-      await waitForCall(requests, "D42_SELECTED_FOLLOWUP", "image-history")
-      const outgoing = callsFor(requests, "D42_SELECTED_FOLLOWUP", "image-history")
+      const latest = await waitForCall(requests, "D42_AUTOMATIC_FOLLOWUP", "image-history")
+      const outgoing = callsFor(requests, "D42_AUTOMATIC_FOLLOWUP", "image-history")
       assert.equal(outgoing.length, 1)
-      assert.match(JSON.stringify(outgoing), /D42_AUTHORIZED_TAIL/)
-      assert.doesNotMatch(JSON.stringify(outgoing), /D42_OLD_PRIVATE_LINE|D42_CONFIRMED_STOP|D42_PRIVATE_REPLY|Host-recorded stopped work/)
-      console.log("Confirmed then stopped Bot input excluded from subsequent selected-turn HTTP")
+      assert.match(JSON.stringify(latest), /D42_NEW_PRIVATE_LINE[\s\S]*D42_NEW_PRIVATE_TAIL/)
+      // A confirmed turn may remain once in its original user history row. The new
+      // question, host metadata and any other role must not reinsert the old document.
+      const messages = outgoing[0].messages
+      const previousInput = /D42_OLD_PRIVATE_LINE|D42_CONFIRMED_STOP|D42_AUTHORIZED_TAIL/
+      assert.doesNotMatch(JSON.stringify(latest), previousInput)
+      assert.doesNotMatch(JSON.stringify(latest), /D42_PRIVATE_REPLY/)
+      const history = messages.filter(message => previousInput.test(JSON.stringify(message.content)))
+      assert.ok(history.length <= 1, "confirmed input was duplicated")
+      if (history.length) {
+        const [previous] = history
+        assert.equal(previous.role, "user")
+        assert.ok(messages.indexOf(previous) < messages.findLastIndex(message => message.role === "user"))
+        const [question, ...host] = JSON.stringify(previous.content).split("<bot_runtime_context")
+        assert.match(question, /D42_OLD_PRIVATE_LINE[\s\S]*D42_AUTHORIZED_TAIL[\s\S]*D42_CONFIRMED_STOP/)
+        assert.doesNotMatch(host.join(""), previousInput)
+      }
+      // This earlier stop had no confirmed delivery. It cannot appear anywhere, even in history.
+      assert.doesNotMatch(JSON.stringify(messages), /STOP_AFTER_SEND|cancel\.docx|cancel\.png/)
+      console.log("After stopping, the same-name follow-up attached only the new document")
     }
   }
 }
@@ -925,6 +1009,7 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await editor.press("Control+z")
     await preview.click({ timeout: 10000 })
+    await scrollTextPreviewToEnd(region, "1234567890")
     await region.getByText(/UNDO_TAIL/).first().waitFor({ timeout: 8000 })
     await composer.getByRole("button", { name: "移除附件 " + longName }).click()
     await region.waitFor({ state: "hidden" })
@@ -947,9 +1032,9 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
   await cards.nth(1).getByRole("button", { name: "预览文档 报告二.docx" }).waitFor()
   assert.equal(await composer.locator("[data-file-job-state]").count(), 0)
   assert.equal(await focused(), true, kind + ": dropping files focuses the editor")
-  await selectDocumentImages(page, composer, "报告一.docx")
-  await selectDocumentImages(page, composer, "报告二.docx")
-  assert.equal(await focused(), true, kind + ": closing a selection restores the editor")
+  await previewDocumentImages(page, composer, "报告一.docx")
+  await previewDocumentImages(page, composer, "报告二.docx")
+  assert.equal(await focused(), true, kind + ": closing a preview restores the editor")
   assert.equal(await prompt(), JSON.stringify(await editor.getAttribute("aria-placeholder")))
   if (process.env.ATTACHMENT_SCREENSHOTS) await composer.screenshot({
     path: join(process.env.ATTACHMENT_SCREENSHOTS, kind + "-ready.png")
@@ -975,10 +1060,8 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
   assert.equal(await prompt(), "none")
   assert.equal(await editor.locator("[data-bot-attachment]").count(), 3)
   if (kind === "group") {
-    await composer.getByRole("status").filter({ hasText: "省略 3 张图" }).waitFor()
+    await composer.getByRole("status").filter({ hasText: "省略 1 张图" }).waitFor()
   } else {
-    // Enter before the debounced second selection is displayed can correctly
-    // require consent to the change from one to two document images.
     await waitForPreflight(composer)
   }
   if (process.env.ATTACHMENT_SCREENSHOTS) await composer.screenshot({
@@ -1002,12 +1085,15 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
   await page.keyboard.press("Enter")
   if (kind === "group") {
     await confirmation.waitFor({ timeout: 10000 })
-    assert.match(await confirmation.innerText(), /省略 3 张图/)
+    assert.match(await confirmation.innerText(), /省略 1 张图/)
     await confirmation.getByRole("button", { name: /确认发送|不带图片发送/ }).click()
   }
   const body = await waitForCall(requests, question, "image-history")
-  assert.equal(body.filter(part => part.type === "image_url").length, 3)
-  assert.ok(body.at(-1).text.includes(question))
+  assert.equal(body.filter(part => part.type === "image_url").length, 1)
+  const image = body.findIndex(part => part.type === "image_url")
+  assert.match(JSON.stringify(body.slice(0, image)), /Row 1[\s\S]*Row 1/)
+  assert.ok(body.slice(image + 1).some(part => part.text?.includes(question)),
+    "typed question must follow the independent picture, before any tool hints")
   if (kind === "private") {
     const bubble = page.locator('[data-chat-surface="bot"] [data-message-bubble="user"]')
       .filter({ hasText: question }).last()

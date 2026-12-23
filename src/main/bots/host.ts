@@ -286,6 +286,7 @@ export class LocalBotHost {
       (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16)
     )
       throw new Error("Invalid Bot concurrency")
+    store.setDeferredCleanup(runtime.reclaimImageInputs?.bind(runtime))
     store.attachmentEndpoint = (bot, work, hasImages, frozenModelId) => {
       if (frozenModelId) return resolveAttachmentEndpoint(frozenModelId, true, hasImages)
       const metadata = work?.conversation ? JSON.parse(getThreadCore(work.threadId)?.metadata || "{}") : undefined
@@ -884,7 +885,9 @@ export class LocalBotHost {
   desktopAttachmentPreviewInput(botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string) {
     if (groupId) {
       this.getGroupMember(groupId, botId)
-      return this.store.groupImageInputs(groupId, [inputId])[0]
+      const files = this.store.groupImageInputs(groupId, [inputId])
+      this.store.assertPreviewDraft(files, groupId)
+      return files[0]
     }
     if (workId) {
       const work = this.getWork(botId, workId)
@@ -894,7 +897,9 @@ export class LocalBotHost {
     }
     if (!workId) this.getBot(botId)
     if (messageId) return this.store.desktopMessageImageInput(botId, inputId, messageId, workId)
-    return this.store.desktopInputFiles(botId, [inputId], workId)[0]
+    const files = this.store.desktopInputFiles(botId, [inputId], workId)
+    this.store.assertPreviewDraft(files)
+    return files[0]
   }
   retainGroupImage(groupId: string, memberId: string, attachment: FileAttachment, path: string) {
     this.getGroupMember(groupId, memberId)
@@ -970,10 +975,12 @@ export class LocalBotHost {
       const source = resolve()
       if (!source) return
       const { threadId, modelId, routeFingerprint, vision, documents } = source
-      const files = documents.map(({ file, position }) => {
+      const files = documents.map(({ file, position, legacyWord }) => {
         inputFileSnapshot(file)
         return {
           name: file.file.filename, position, imageCount: botInputImageCount(file),
+          ...(file.attachment?.onDemand ? { unscanned: true as const, size: file.file.size, legacyWord } : {}),
+          wordDrawingOrder: file.attachment?.wordDrawingOrder,
           load: async (signal: AbortSignal) => {
             const { readVerifiedBotInput } = await import("./image-import")
             return new Uint8Array(await readVerifiedBotInput(file, signal))
@@ -983,6 +990,7 @@ export class LocalBotHost {
       return createInlineDocuments({
         threadId, modelId, routeFingerprint, vision, files, source: "bot",
         incompleteBatch: source.incompleteBatch, groupReply: source.groupReply,
+        botCurrentBatch: source.botCurrentBatch,
         reopen: preview ? undefined : this.reopenSource(source.id),
         assertCurrent() {
           const now = resolve()
@@ -1008,7 +1016,11 @@ export class LocalBotHost {
     const bot = this.store.getBot(task.botId)
     if (!run || run.controller.signal.aborted || bot.deleting || bot.archived || task.mockSource || !botFrozenScope(task))
       throw new BotError("CONFLICT", "附件任务授权已失效")
-    if (task.origin.kind === "group") return this.store.groupImagesForTask(task)
+    if (task.origin.kind === "group") {
+      const files = this.store.groupImagesForTask(task)
+      this.store.checkDeferredRoute(task, files)
+      return files
+    }
     this.workToolSource(taskId)
     if (task.workId) {
       const work = this.store.getWork(task.botId, task.workId)
@@ -1021,9 +1033,13 @@ export class LocalBotHost {
       if (parent.botId !== task.botId || parent.origin.kind !== "user" || parent.origin.attachmentTargetTaskId !== taskId ||
           !parent.origin.attachmentDelivery || !parent.origin.allowedInputFileIds)
         throw new BotError("CONFLICT", "原任务的技能附件授权已失效")
-      return [...this.store.inputFiles(parent.botId, parent.origin.inputFileIds ?? []), ...this.inputFilesForTask(taskId)]
+      const files = this.store.inputFiles(parent.botId, parent.origin.inputFileIds ?? [])
+      this.store.checkDeferredRoute(parent, files)
+      return [...files, ...this.inputFilesForTask(taskId)]
     }
-    return this.inputFilesForTask(taskId)
+    const files = this.inputFilesForTask(taskId)
+    this.store.checkDeferredRoute(task, files)
+    return files
   }
   imagesForRunningTask(taskId: string) {
     this.requireRunning()
@@ -1881,7 +1897,9 @@ export class LocalBotHost {
       this.workToolSource(source.taskId)
     }
     if (!source && input.explicitSkill && input.inputFileIds?.length) {
-      await verifyInputFiles(this.store.desktopInputFiles(input.botId, input.inputFileIds), AbortSignal.timeout(30_000))
+      const files = this.store.desktopInputFiles(input.botId, input.inputFileIds)
+      this.store.assertDraftAvailable(files)
+      await verifyInputFiles(files, AbortSignal.timeout(30_000))
       this.requireRunning()
     }
     if (!source && input.explicitSkill && this.runtime.validateSkillSelection) {
@@ -2262,7 +2280,7 @@ export class LocalBotHost {
     }
     const { files } = this.store.preflightAttachmentSources(input, row())
     for (const file of files) {
-      if (file.attachment?.textSource) continue
+      if (file.attachment?.textSource || file.attachment?.deferredDocument) continue
       let source
       try { source = await recoverBotTextSource(file) }
       catch { throw new BotError("CONFLICT", "旧附件正文来源无法核对，请重新选择") }
@@ -2287,7 +2305,20 @@ export class LocalBotHost {
         (file, sizes) => this.rememberPreviewSizes(file, sizes))
     }
     assertSender?.()
-    return this.store.preflightAttachments(input, row())
+    if (input.displayOnly || !files.some(file => file.attachment?.deferredDocument))
+      return this.store.preflightAttachments(input, row())
+    try {
+      await this.store.prepareDeferredAttachments(input, this.lifecycle.signal, () => {
+        this.requireRunning()
+        assertSender?.()
+        return this.store.preflightAttachmentSources(input, row())
+      })
+      assertSender?.()
+      return this.store.preflightAttachments(input, row())
+    } catch (error) {
+      this.store.clearDeferredAttachments(input.inputIds)
+      throw error
+    }
   }
   queryGroupAttachmentSubmission(groupId: string, requestId: string) {
     this.requireRunning()
@@ -2868,6 +2899,10 @@ export class LocalBotHost {
 
   fileJobPathRetained(path: string) { return this.store.fileJobPathRetained(path) }
 
+  async releaseBotDraft(id: string): Promise<void> {
+    if (this.store.releaseInactiveBotDrafts(id)) await this.runtime.reclaimImageInputs?.()
+  }
+
   discardUnacceptedFileJob(botId: string, groupId: string | undefined, id: string, workId?: string, snapshot?: string): boolean {
     return this.store.discardUnacceptedFileJob(botId, groupId, id, workId, snapshot)
   }
@@ -3006,6 +3041,7 @@ export class LocalBotHost {
         const lease = requireThreadMutationLease(work.threadId)
         return withThreadMutationLeaseLock(lease, async row => {
           const transfers = this.store.desktopDraftInputTransfers(input, row)
+          this.store.assertDraftAvailable(files)
           await verifyInputFiles(input.explicitSkill ? files : transfers, AbortSignal.timeout(30_000))
           this.assertDesktopWorkInputControl(input)
           return this.notifyUserMessageAccepted(this.store.enqueueWithDesktopDraftInputs(input, row, transfers))
@@ -3047,7 +3083,8 @@ export class LocalBotHost {
       if (input.attachmentSubmission?.parts) assertBotParts(input.attachmentSubmission, files, input.message)
       else if (retainedInputFileIds(files, input.message).length !== files.length)
         throw new BotError("INVALID_INPUT", "技能草稿附件与保留版本不一致，请重新选择")
-      await verifyInputFiles(files, AbortSignal.timeout(30_000))
+      if (this.store.shouldVerifySkillDraft(files, input.requestId))
+        await verifyInputFiles(files, AbortSignal.timeout(30_000))
     }
     beforeSend()
     return this.send(input)
@@ -3939,6 +3976,7 @@ export class LocalBotHost {
       if (this.mockRecoveryTimer) clearTimeout(this.mockRecoveryTimer)
       this.mockRecoveryTimer = undefined
       this.lifecycle.abort()
+      this.store.clearDeferredAttachments()
       this.featureTurns.cancel()
       clearTimeout(this.scheduleTimer)
       this.unsubscribe()

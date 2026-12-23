@@ -2,6 +2,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import zlib from "node:zlib"
+import { computeCrc32 } from "../../zip-crc32"
 import { Writable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import iconv from "iconv-lite"
@@ -58,25 +59,6 @@ export const DEFAULT_PACKAGE_SIZE_LIMITS: PackageSizeLimits = {
 }
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
-
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256)
-  for (let i = 0; i < 256; i++) {
-    let c = i
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
-    table[i] = c >>> 0
-  }
-  return table
-})()
-
-function computeCrc32(chunk: Buffer, previous = 0): number {
-  if (typeof zlib.crc32 === "function") return zlib.crc32(chunk, previous) >>> 0
-  let crc = (previous ^ 0xffffffff) >>> 0
-  for (let i = 0; i < chunk.length; i++) {
-    crc = CRC_TABLE[(crc ^ chunk[i]) & 0xff] ^ (crc >>> 8)
-  }
-  return (crc ^ 0xffffffff) >>> 0
-}
 
 /** Normalize and strictly validate a package-relative POSIX path, allowing common leading `./` prefixes. */
 export function normalizePackageRelativePath(raw: string): string {

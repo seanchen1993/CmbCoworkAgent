@@ -5,6 +5,7 @@ import AdmZip from "adm-zip"
 import sharp from "sharp"
 import * as XLSX from "xlsx"
 import {
+  mixedWordDrawings,
   visualDocx,
   visualPdf,
   visualPptx
@@ -36,6 +37,16 @@ const png = (background: string) =>
     .toBuffer()
 
 describe("protected source parser", () => {
+  it.each(["small", "single", "total"] as const)(
+    "refuses Word drawing gaps that protected-1 cannot bind (%s)",
+    async (mode) => {
+      const bytes = mixedWordDrawings(await png("red"), await png("blue"), mode)
+      await expect(indexProtectedSource(source("mixed.docx", bytes), host)).rejects.toThrow(
+        "原件或解析范围无法核实"
+      )
+    }
+  )
+
   it("joins only physical slices and resumes repeated hits inside a record", async () => {
     const vault = new AttachmentVault(new DatabaseSync(":memory:"), {
       key: randomBytes(32),

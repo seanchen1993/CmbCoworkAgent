@@ -7,6 +7,11 @@ import {
   type FileAttachment
 } from "./file-attachment"
 
+// Thread previews can display a later range than the per-message text budget.
+// The main process additionally checks the actual captured preview length.
+const maxPreviewOffset = 1024 * 1024
+
+export const ON_DEMAND_LOCATION = "按需读取"
 export const INLINE_DOCUMENT_LOCATION = "首轮按额度附上正文，后续可按需读取"
 export const attachmentSelectionEntrySchema = z.enum([
   "ordinary", "project", "feature", "bot-private", "bot-group", "bot-new"
@@ -20,8 +25,8 @@ export const attachmentSelectionSchema = z.strictObject({
     z.enum(["auto", "all", "head", "tail", "none"]),
     z.strictObject({
       start: z.int().nonnegative(),
-      end: z.int().positive().max(MAX_ATTACHMENT_TOTAL_CHARS)
-    }).refine(range => range.start < range.end),
+      end: z.int().positive().max(maxPreviewOffset)
+    }).refine(range => range.start < range.end && range.end - range.start <= MAX_ATTACHMENT_TOTAL_CHARS),
     z.strictObject({
       kind: z.literal("search"),
       start: z.int().nonnegative(),
@@ -35,7 +40,9 @@ export const attachmentSelectionSchema = z.strictObject({
   figures: z.array(z.int().positive().max(MAX_CHAT_IMAGE_REFERENCES))
     .max(MAX_CHAT_IMAGE_REFERENCES)
     .refine(values => values.every((value, i) => !i || value > values[i - 1]))
-}).refine(value => !value.inline || (value.text === "auto" && !value.figures.length))
+}).refine(({ entry, text }) => !entry.startsWith("bot-") || typeof text !== "object" ||
+  !("start" in text) || "kind" in text || text.end <= MAX_ATTACHMENT_TOTAL_CHARS)
+  .refine(value => !value.inline || (value.text === "auto" && !value.figures.length))
 
 export type AttachmentSelection = z.infer<typeof attachmentSelectionSchema>
 

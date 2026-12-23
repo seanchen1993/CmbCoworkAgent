@@ -18,6 +18,7 @@ const workerClient = readFileSync(
 const parserProtocol = readFileSync(
   new URL("../file-attachment-parser/protocol.ts", import.meta.url), "utf8"
 )
+const archive = readFileSync(new URL("../office-archive.ts", import.meta.url), "utf8")
 const parser = readFileSync(new URL("../file-parser.ts", import.meta.url), "utf8")
 
 describe("attachment read authorization boundary", () => {
@@ -76,6 +77,9 @@ describe("attachment read authorization boundary", () => {
     expect(workerClient).toContain("FILE_ATTACHMENT_PARSE_TIMEOUT_MS")
     expect(workerClient).toContain("await worker.terminate()")
     expect(parser).toContain("MAX_ATTACHMENT_ARCHIVE_TOTAL_BYTES")
-    expect(parser).toContain("assertBoundedOfficeArchive(buffer)")
+    expect(parser).toContain("await prepareOfficeDocument(buffer,")
+    expect(archive).toContain("checkOfficeDirectory(bytes, entries)")
+    expect(archive).toContain("return checkedOfficeData(entry, bytes)")
+    expect(parser).toContain("assertBoundedOfficeArchive(buffer, true)")
   })
 })

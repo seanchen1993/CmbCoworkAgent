@@ -1,7 +1,58 @@
 import { describe, expect, it } from "vitest"
-import { draftDocumentParts, draftTableRows } from "./draft-document-parts"
+import { draftDocumentParts, draftSearchDisplay, draftTableRows } from "./draft-document-parts"
 
 describe("draft document body", () => {
+  it("keeps search offsets and author text when replacing a projected drawing marker", () => {
+    const content = "前🙂【图 14】图 4-1 原题注\r\n【图 14】"
+    const file = { content, documentFigureNumbers: [14], figureAnchors: [{ index: 0, start: 3, end: 9 }] }
+    const visible = draftSearchDisplay(file)
+    expect(visible).toBe("前🙂【图片\u2009\u2009】图 4-1 原题注\r\n【图 14】")
+    expect(visible.indexOf("】") + 1).toBe(file.figureAnchors[0].end)
+    expect(visible.indexOf("原题注")).toBe(content.indexOf("原题注"))
+    expect(draftSearchDisplay({ ...file, documentFigureNumbers: [4] })).toBe(content)
+    expect(draftSearchDisplay({ content })).toBe(content)
+  })
+
+  it("matches original Word numbers, preserving authored lookalikes and legacy compact labels", () => {
+    const content = "【图 2】和【图 4】"
+    const anchor = { index: 1, start: 6, end: 11 }
+    expect(
+      draftDocumentParts(
+        {
+          content,
+          figureAnchors: [anchor],
+          wordDrawingOrder: [null, "EMF", "尺寸超限", null]
+        },
+        2
+      )
+    ).toEqual({ parts: ["【图 2】和", 1], unplaced: [0] })
+    expect(
+      draftDocumentParts(
+        {
+          content,
+          figureAnchors: [{ ...anchor, index: 0 }],
+          documentFigureNumbers: [4]
+        },
+        1
+      )
+    ).toEqual({ parts: ["【图 2】和", 0], unplaced: [] })
+    const first = { index: 1, start: 0, end: 5 }
+    expect(
+      draftDocumentParts(
+        {
+          content,
+          figureAnchors: [first],
+          wordDrawingOrder: [null, "EMF", "尺寸超限", null]
+        },
+        2
+      )
+    ).toEqual({ parts: [content], unplaced: [0, 1] })
+    expect(draftDocumentParts({ content, figureAnchors: [first] }, 2).parts).toEqual([
+      1,
+      "和【图 4】"
+    ])
+  })
+
   it("keeps authored lookalikes, surrogate pairs and the source order of drawing anchors", () => {
     const content = "🍐【图 1】\n开头【图 2】表格【图 1】结尾"
     const second = content.indexOf("【图 2】")

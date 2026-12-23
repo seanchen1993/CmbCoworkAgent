@@ -22,6 +22,35 @@ type Grant = {
   assertCurrent(): void
 }
 
+export function desktopAttachmentEnabled(scope: FileJobScope) {
+  return (
+    process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED !== "1" &&
+    scope.entry !== "bot-new" &&
+    !scope.previewOnly &&
+    !!enabledSelectionEntry(scope)
+  )
+}
+
+export function isDeferredDocumentEnabled(scope: FileJobScope): boolean {
+  return (
+    scope.kind === "thread" &&
+    scope.fairText === true &&
+    process.env.CMB_ATTACHMENT_ON_DEMAND === "1" &&
+    desktopAttachmentEnabled(scope)
+  )
+}
+
+/** A new Bot's private snapshot may be prepared before the first message.
+ * Only a bound task may later obtain model access to it. */
+export function isDeferredBotEnabled(scope: FileJobScope): boolean {
+  return scope.kind === "bot" && process.env.CMB_ATTACHMENT_ON_DEMAND === "1" &&
+    process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED !== "1" && !scope.previewOnly &&
+    scope.fairText === true && !!enabledSelectionEntry(scope) &&
+    (scope.entry !== "bot-new" || !!enabledSelectionEntry({
+      ...scope, entry: scope.groupId ? "bot-group" : "bot-private"
+    }))
+}
+
 export function enabledSelectionEntry(scope: FileJobScope) {
   const entry = scope.entry
   if (!entry || !scope.fairText || process.env.CMB_ATTACHMENT_D41_DISABLED === "1") return

@@ -8,19 +8,19 @@ import { setupChatFiles } from "./large-attachment-e2e.mjs"
 
 export async function verifySelection(context) {
   const { page, workspacePath, png, requests } = context
-  const { chat, editor, select, scope } = await setupChatFiles(context, "D4.2 attachment selection")
-  await editor.fill("PREVIOUS_OUT_OF_SCOPE")
+  const { chat, editor, select, scope } = await setupChatFiles(context, "Automatic document previews")
+  await editor.fill("PREVIOUS_AUTHORIZED_TURN")
   await editor.press("Enter")
   const answers = chat.getByText("Image history fixture completed.", { exact: true })
   await answers.first().waitFor({ timeout: 30000 })
   const before = requests.length
   const paths = []
   for (const side of ["FIRST", "SECOND"]) {
-    const zip = new AdmZip(visualDocx(Array(18).fill(png)))
+    const zip = new AdmZip(visualDocx(Array(2).fill(png)))
     const doc = "word/document.xml"
     const paragraph = text => "<w:p><w:r><w:t>" + text + "</w:t></w:r></w:p>"
     const content = zip.readAsText(doc).replace("</w:body>",
-      paragraph(side + "_HIDDEN_BODY_" + "x".repeat(98000)) +
+      paragraph(side + "_DOC_BODY_" + "x".repeat(2500)) +
       paragraph(side + "_TAIL_MARKER") + "</w:body>")
     zip.updateFile(doc, Buffer.from(content))
     await mkdir(join(workspacePath, side))
@@ -32,62 +32,49 @@ export async function verifySelection(context) {
   await chat.getByRole("button", { name: "添加文件", exact: true }).click()
   const cards = chat.locator("[data-draft-attachment]")
   await cards.nth(1).locator("[data-file-card]").waitFor({ timeout: 25000 })
-  const question = "第二份最后一段是什么 D42_QUERY"
-  await editor.fill("[coordinator] " + question)
+  const question = "比较两份文件 D42_QUERY"
+  await editor.fill(question)
   const panel = page.locator("[data-attachment-preview]")
   for (const index of [0, 1]) {
     await cards.nth(index).locator("[data-file-card]").click()
-    await panel.getByRole("button", { name: "调整发送范围", expanded: false }).click()
-    await panel.getByRole("button", { name: "开头与末尾", exact: true }).click()
-    await panel.getByText((index ? "SECOND" : "FIRST") + "_TAIL_MARKER", { exact: true }).waitFor()
-    const button = panel.getByRole("button", { name: index ? "只发末尾这段" : "只发开头这段" })
-    await button.click()
-    await panel.locator('button[aria-pressed="true"]').filter({
-      hasText: index ? "只发末尾这段" : "只发开头这段"
-    }).waitFor()
+    const own = index ? "SECOND" : "FIRST"
+    const other = index ? "FIRST" : "SECOND"
+    const doc = panel.getByRole("document", { name: "report.docx" })
+    await doc.getByText(own + "_TAIL_MARKER", { exact: true }).waitFor()
+    assert.ok((await doc.textContent()).includes(own + "_DOC_BODY_"))
+    assert.ok(!(await doc.textContent()).includes(other + "_DOC_BODY_"))
+    assert.equal(await doc.locator("img").count(), 2)
+    await assertPreviewOnly(panel)
     if (index === 1 && process.env.ATTACHMENT_SCREENSHOTS)
-      await page.screenshot({ path: join(process.env.ATTACHMENT_SCREENSHOTS, "selection.png") })
-    await button.press("Escape")
+      await page.screenshot({ path: join(process.env.ATTACHMENT_SCREENSHOTS, "same-name-preview.png") })
+    await panel.press("Escape")
     await panel.waitFor({ state: "hidden" })
   }
   assert.equal(requests.length, before)
-  await editor.press("Enter")
-  await page.getByText(/Agent Team 无法隔离以往的协作记录/).first().waitFor()
-  assert.ok((await editor.inputValue()).includes("[coordinator] " + question))
+  assert.equal(await editor.inputValue(), question)
   assert.equal(await cards.count(), 2)
-  assert.equal(requests.length, before, "restricted coordinator turn must not contact the model")
-  await editor.fill(question)
   await editor.press("Enter")
   await answers.nth(1).waitFor({ timeout: 30000 })
   if (process.env.ATTACHMENT_SCREENSHOTS)
-    await page.screenshot({ path: join(process.env.ATTACHMENT_SCREENSHOTS, "selection-sent.png") })
+    await page.screenshot({ path: join(process.env.ATTACHMENT_SCREENSHOTS, "same-name-sent.png") })
   const matching = requests.filter(r => JSON.stringify(r.messages).includes("D42_QUERY"))
   assert.equal(matching.length, 1)
   const sent = JSON.stringify(matching[0].messages)
-  assert.match(sent, /SECOND_TAIL_MARKER/)
-  assert.doesNotMatch(sent, /PREVIOUS_OUT_OF_SCOPE|FIRST_TAIL_MARKER|HIDDEN_BODY|image_url|base64,/)
-  console.log("F01 local same-name selection verified against loopback HTTP")
+  assert.match(sent, /FIRST_DOC_BODY_[\s\S]*FIRST_TAIL_MARKER[\s\S]*SECOND_DOC_BODY_[\s\S]*SECOND_TAIL_MARKER/)
+  console.log("F01 same-name originals and default delivery verified against loopback HTTP")
 
-  // Beyond the saved preview and across a UTF-8 decoder block. Only the hit,
-  // not its neighbours, should reach the recipient or the saved user turn.
+  // Preview across a UTF-8 decoder boundary without changing the draft.
   const marker = "SEARCH_MATCH_🌏"
-  const prefix = "SEARCH_HEAD_PRIVATE\r\n".padEnd(33 * 32768 - 3, "x")
-  await writeFile(join(workspacePath, "search.txt"), prefix + marker + "_SEARCH_TAIL_PRIVATE")
+  const prefix = "SEARCH_HEAD\r\n".padEnd(32768 - 3, "x")
+  await writeFile(join(workspacePath, "search.txt"), prefix + marker + "_SEARCH_TAIL")
   await select(["search.txt"])
   await chat.getByRole("button", { name: "添加文件", exact: true }).click()
   await cards.first().locator("[data-file-card]").click()
-  await panel.getByRole("button", { name: "调整发送范围", expanded: false }).click()
-  await panel.getByRole("button", { name: "查找选段", exact: true }).click()
-  const query = panel.getByRole("searchbox", { name: "查找已提取正文" })
-  await query.fill(marker)
-  await query.press("Enter")
-  await panel.getByText(/命中位置 · 第 2 行/).waitFor()
-  const selection = panel.getByRole("button", {
-    name: "只发选段（第 " + (prefix.length + 1) + "–" + (prefix.length + marker.length) + " 字符）"
-  })
-  await selection.click()
-  await panel.getByText(/仅发查找选段/).waitFor()
-  await selection.press("Escape")
+  await panel.getByText(/SEARCH_HEAD/).first().waitFor()
+  assert.ok((await panel.textContent()).includes(marker + "_SEARCH_TAIL"))
+  await assertPreviewOnly(panel)
+  assert.equal(requests.filter(r => JSON.stringify(r.messages).includes("D42_QUERY")).length, 1)
+  await panel.press("Escape")
   await panel.waitFor({ state: "hidden" })
   await editor.fill("D42_INDEX_HIT")
   await editor.press("Enter")
@@ -95,9 +82,8 @@ export async function verifySelection(context) {
   const hitRequest = requests.filter(r => JSON.stringify(r.messages).includes("D42_INDEX_HIT"))
   assert.equal(hitRequest.length, 1)
   const hitMessages = JSON.stringify(hitRequest[0].messages)
-  assert.ok(hitMessages.includes(marker))
-  assert.doesNotMatch(hitMessages, /SEARCH_HEAD_PRIVATE|SEARCH_TAIL_PRIVATE|xxxxSEARCH_MATCH|image_url/)
-  console.log("Cross-block search and selected text verified against loopback HTTP")
+  assert.match(hitMessages, /SEARCH_HEAD/)
+  console.log("Cross-block text preview and default HTTP delivery verified")
 
   await writeFile(join(workspacePath, "guarded.txt"), "PRIVATE_TEXT_BODY")
   await select(["guarded.txt"])
@@ -157,9 +143,14 @@ export async function verifySelection(context) {
   await verifySheetRange(context)
 }
 
+async function assertPreviewOnly(panel) {
+  assert.doesNotMatch(await panel.innerText(), /调整发送范围|核对末尾|选图|选段|表格选区|只发|恢复自动/)
+  assert.equal(await panel.locator("select, textarea, input").count(), 0)
+}
+
 async function verifySheetRange(context) {
   const { page, workspacePath, requests } = context
-  const { chat, editor, select } = await setupChatFiles(context, "F05 worksheet selection")
+  const { chat, editor, select } = await setupChatFiles(context, "F05 worksheet preview")
   const files = []
   for (const label of ["FIRST", "SECOND"]) {
     const book = XLSX.utils.book_new()
@@ -185,25 +176,16 @@ async function verifySheetRange(context) {
   const panel = page.locator("[data-attachment-preview]")
   for (const index of [0, 1]) {
     await cards.nth(index).locator("[data-file-card]").click({ timeout: 25000 })
-    await panel.getByRole("button", { name: "调整发送范围", expanded: false }).click()
-    await panel.getByRole("button", { name: "表格选区", exact: true }).click()
-    await panel.getByLabel("工作表和可选范围").selectOption("2")
-    const input = panel.getByLabel("单元格或矩形范围")
-    const confirm = panel.getByRole("button", { name: "只发此范围", exact: true })
-    const hint = panel.getByText("点击“只发此范围”后，新选区才会生效。", { exact: true })
-    await hint.waitFor()
-    assert.doesNotMatch(await panel.innerText(), /上方显示|附件详情|额度/)
-    await input.fill("B1:F3")
-    await panel.getByText(/超出可核对的工作表范围/).waitFor()
-    assert.ok(await confirm.isDisabled())
-    await input.fill("B1:D3")
-    await panel.locator("pre").filter({ hasText: "_F05_VALUE" }).waitFor()
-    await confirm.click()
-    await panel.getByRole("button", { name: "已选择此范围" }).waitFor()
-    await hint.waitFor({ state: "hidden" })
+    await panel.getByText("F05_OTHER", { exact: true }).waitFor()
+    await panel.getByRole("tab", { name: "Sales" }).click()
+    await panel.getByText((index ? "SECOND" : "FIRST") + "_F05_VALUE", { exact: true }).waitFor()
+    await assertPreviewOnly(panel)
+    assert.doesNotMatch(await panel.innerText(), /F05_(COLUMN|ROW|FORMULA)|附件详情|额度/)
+    await panel.getByRole("tab", { name: "Summary" }).click()
+    await panel.getByText("F05_OTHER", { exact: true }).waitFor()
     if (index && process.env.ATTACHMENT_SCREENSHOTS)
-      await page.screenshot({ path: join(process.env.ATTACHMENT_SCREENSHOTS, "sheet-range.png") })
-    await input.press("Escape")
+      await page.screenshot({ path: join(process.env.ATTACHMENT_SCREENSHOTS, "sheet-preview.png") })
+    await panel.press("Escape")
     await panel.waitFor({ state: "hidden" })
   }
   assert.equal(requests.length, before)
@@ -213,8 +195,8 @@ async function verifySheetRange(context) {
   const sent = requests.slice(before).filter(r => JSON.stringify(r.messages).includes("F05_COMPARE"))
   assert.equal(sent.length, 1)
   const body = JSON.stringify(sent[0].messages)
-  for (const marker of ["FIRST_F05_VALUE", "SECOND_F05_VALUE", "B1:D3", "Sales", "公式缓存"])
+  for (const marker of ["FIRST_F05_VALUE", "SECOND_F05_VALUE", "F05_OTHER", "Sales", "F05_OUTSIDE"])
     assert.ok(body.includes(marker), marker)
-  assert.doesNotMatch(body, /F05_(OTHER|COLUMN|ROW|FORMULA|OUTSIDE|MERGE)/)
-  console.log("F05 worksheet rectangles verified against loopback HTTP")
+  assert.doesNotMatch(body, /F05_FORMULA/)
+  console.log("F05 switching tabs did not restrict automatic workbook delivery verified against loopback HTTP")
 }

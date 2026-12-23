@@ -11,6 +11,7 @@ type WordNode = { type: string; children?: WordNode[]; value?: string }
 /** Internal protected parser only. No callback can be supplied over the file-job protocol. */
 export interface PassageObserver {
   readonly desktopIndex?: boolean
+  visibleSheet?(): void
   append(value: string): void
   end(location: string, authored: boolean): void
 }
@@ -122,9 +123,27 @@ export class PassageCollector {
 
   // Use the same body tree as the HTML conversion. Paragraphs in table cells
   // count in document order. Images, links' targets, notes and comments are not text runs.
-  word(document: WordNode, checkCancelled?: () => void) {
+  word(document: WordNode, checkCancelled?: () => void,
+    onParagraph?: (number: number, prefix: string, pictures: number,
+      beforeImage: string) => void, separateImages = false,
+    drawingText?: ReadonlyMap<number, string>) {
+    let drawing = 0
+    let pictures = 0
+    let beforeImage = ""
+    let imageBoundary = false
+    let prefix = ""
     let paragraph = 0
-    const append = (value: string) => {
+    const append = (value: string, caption = true) => {
+      // Adjacent Word runs can split a word. A drawing between them cannot:
+      // keep the same hard boundary for text, search and caption extraction.
+      if (imageBoundary) {
+        value = "\n" + value
+        imageBoundary = false
+      }
+      if (caption && onParagraph && prefix.length < 160) {
+        // Long indentation and tabs must not push a heading outside the sample.
+        prefix += (prefix ? value : value.trimStart()).slice(0, 160 - prefix.length)
+      }
       this.search?.append(value)
       this.append(value)
     }
@@ -135,11 +154,28 @@ export class PassageCollector {
         paragraph++
         this.search?.begin("第 " + paragraph + " 段")
       }
+      if (node.type === "image") {
+        if (pictures++ === 0) beforeImage = prefix
+        if (separateImages && this.authored) imageBoundary = true
+        const text = drawingText?.get(drawing++)
+        if (text) {
+          // Text inside a picture is part of the passage, never its author caption.
+          append(text, false)
+          imageBoundary = true
+        }
+      }
       if (node.type === "text" && node.value) append(node.value)
       if (node.type === "tab") append("\t")
       if (node.type === "break") append("\n")
       if (node.children) for (const child of node.children) visit(child, depth + 1)
-      if (node.type === "paragraph") this.end("第 " + paragraph + " 段")
+      if (node.type === "paragraph") {
+        onParagraph?.(paragraph, prefix, pictures, beforeImage)
+        beforeImage = ""
+        imageBoundary = false
+        prefix = ""
+        pictures = 0
+        this.end("第 " + paragraph + " 段")
+      }
     }
     visit(document, 0)
     return document

@@ -29,6 +29,19 @@ describe("stored model token budgets", () => {
     await rm(tempHome, { recursive: true, force: true })
   })
 
+  it("keeps document tool declarations only on the same custom route", async () => {
+    const storage = await import("./storage")
+    const base = { id: "demo", name: "Demo", baseUrl: "http://127.0.0.1:3210/v1", model: "demo" }
+    storage.upsertCustomModelConfig({ ...base, inputModalities: ["image"], documentTools: "text" })
+    expect(storage.getCustomModelPublicConfigById(base.id)?.documentTools).toBe("text")
+    storage.upsertCustomModelConfig(base)
+    vi.resetModules()
+    const again = await import("./storage")
+    expect(again.getCustomModelPublicConfigById(base.id)?.documentTools).toBe("text")
+    again.upsertCustomModelConfig({ ...base, model: "changed" })
+    expect(again.getCustomModelPublicConfigById(base.id)?.documentTools).toBeUndefined()
+  })
+
   it("rejects new non-UI configurations that leave no room for retained context", async () => {
     const storage = await import("./storage")
 

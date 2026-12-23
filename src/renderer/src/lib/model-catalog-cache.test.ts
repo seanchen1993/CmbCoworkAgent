@@ -77,6 +77,20 @@ describe("application model catalog", () => {
     expect(readAttachmentModelPolicy()).not.toBe(second)
   })
 
+  it("invalidates an attachment waiting to send when only the document tool capability changes", async () => {
+    const catalog = snapshot("same")
+    const policies = new Set<string>()
+    const getCatalog = vi.fn()
+    vi.stubGlobal("window", { api: { models: { getCatalog } } })
+    for (const documentTools of ["none", "text", "image", "image"]) {
+      const model = { ...catalog.models[0], inputModalities: ["text", "image"], documentTools }
+      getCatalog.mockResolvedValueOnce({ ...catalog, models: [model] })
+      await revalidateModelCatalog(true)
+      policies.add(readAttachmentModelPolicy())
+    }
+    expect(policies.size).toBe(3)
+  })
+
   it("does not let an invalidated request replace the latest snapshot", async () => {
     let resolveFirst!: (value: ReturnType<typeof snapshot>) => void
     const first = new Promise<ReturnType<typeof snapshot>>((resolve) => {

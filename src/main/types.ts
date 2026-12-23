@@ -156,6 +156,7 @@ export interface Provider {
 
 // Model configuration
 export interface ModelConfig {
+  documentTools?: import("../shared/model-catalog").DocumentTools
   imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
   inputModalitiesDeclared?: boolean

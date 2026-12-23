@@ -7,7 +7,11 @@ import { join } from "node:path"
 import { BotStore } from "./store"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { snapshotBotDeliveryFile } from "./file-copy"
-import { projectSkillWorkInput } from "./input-files"
+import { canRequestWorkOriginal, inputAttachmentHash, projectSkillWorkInput,
+  restrictBotOriginal, workOriginalCopy } from "./input-files"
+import type { BotTask } from "../../shared/bots/contracts"
+import type { FileAttachment } from "../../shared/file-attachment"
+import { botDocumentOptions } from "../file-attachment-parser/protocol"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import { parseSendBotMessage } from "../../shared/bots/validation"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
@@ -184,3 +188,79 @@ it.each(["new", "existing"] as const)("uses the retained main-chat bytes for a s
   restarted.recordPreparedInput(task.id, projected)
   expect(restarted.acceptedDesktopInputFile(task.id, attachmentPath)?.id).toBe(selection.botInputId)
 })
+
+it("binds original and selected Word positions while retaining the old parser for legacy receipts", () => {
+  const doc = { filename: "test.docx", filePath: "", content: "a", size: 7,
+    mimeType: "application/octet-stream", truncated: false }
+  expect(botDocumentOptions(doc)).toMatchObject({ legacyWordOrder: true })
+  const mixed = { ...doc, wordDrawingOrder: [null, "EMF" as const, null] }
+  expect(botDocumentOptions(mixed)).not.toHaveProperty("legacyWordOrder")
+  const hash = inputAttachmentHash(mixed)
+  expect(hash).not.toBe(inputAttachmentHash(doc))
+  expect(hash).not.toBe(inputAttachmentHash({ ...mixed, wordDrawingOrder: ["EMF", null, null] }))
+  expect(hash).not.toBe(inputAttachmentHash({ ...mixed, documentFigureNumbers: [3] }))
+})
+
+it("binds deferred policy and never transfers a draft, selected range, group or paged document", () => {
+  const task = { origin: { kind: "user" } } as BotTask
+  const file: FileAttachment = { ...attachment(""), content: "", botDocumentVersion: 2,
+    fairText: true, selectionEntry: "bot-private", botInlineReader: "owner", onDemand: true,
+    selection: { text: "auto", entry: "bot-private", figures: [], inline: true } }
+  const input = (overrides: Partial<FileAttachment>) => {
+    const a = { ...file, ...overrides }
+    return { id: "input", botId: "bot", file: { ...a, filePath: "managed" },
+      attachment: a, blockHash: inputAttachmentHash(a) }
+  }
+  const authorized = input({})
+  expect(restrictBotOriginal(authorized)).toBe(true)
+  expect(canRequestWorkOriginal(task, authorized)).toBe(true)
+  for (const patch of [
+    { botInlineReader: undefined }, { selectionEntry: "bot-group" }, { fileInfoOnly: true },
+    { deferredDocument: true }, { filename: "old.pdf" }, { filename: "report.pptx" },
+    { selection: { ...file.selection!, text: "none", figures: [1] } }
+  ] as Partial<FileAttachment>[]) {
+    const denied = input(patch)
+    expect(denied.blockHash).not.toBe(authorized.blockHash)
+    expect(canRequestWorkOriginal(task, denied)).toBe(false)
+  }
+  expect(input({ onDemand: undefined }).blockHash).not.toBe(authorized.blockHash)
+  const copy = workOriginalCopy(authorized)
+  expect(copy.attachment).toMatchObject({ filePath: "managed", content: "" })
+  for (const key of ["botDocumentVersion", "botInlineReader", "onDemand", "selection", "selectionEntry"])
+    expect(copy.attachment).not.toHaveProperty(key)
+  expect(copy.blockHash).toBe(inputAttachmentHash(copy.attachment!))
+})
+
+it.each(["none", "head", "all"] as const)(
+  "uses no file for a committed %s selection and cannot grant original access on replay", async text => {
+    const { inputFileSnapshot, pinBotInputFile, verifyInputFiles } = await import("./input-files")
+    const { prepareRestrictedInput } = await import("./restricted-input")
+    const { previewBotDocument, readVerifiedBotInput } = await import("./image-import")
+    const { store, bot } = fixture()
+    const id = "input-11111111-1111-1111-1111-111111111111"
+    const digest = "a".repeat(64)
+    const path = join(tmpdir(), ".bot-deliveries", digest, "source.md")
+    const draft: FileAttachment = { ...attachment(""), content: "", botDocumentVersion: 2,
+      fairText: true, selectionEntry: "bot-private", botInlineReader: "owner", deferredDocument: true }
+    store.retainInputFile(bot.id, draft, path, undefined, id)
+    const [source] = store.inputFiles(bot.id, [id])
+    const projection: FileAttachment = { ...source.attachment!, deferredDocument: undefined,
+      selection: { entry: "bot-private", text, figures: [] },
+      ...(text === "none" ? { fileInfoOnly: true } : { content: "approved" }) }
+    const signal = new AbortController().signal
+    const lease = await prepareRestrictedInput(source, projection, signal, () => {})
+    const saved = { ...source, file: { ...source.file, filePath: lease.path } }
+    const view = { ...saved, attachment: projection, blockHash: inputAttachmentHash(projection) }
+    expect(lease.path).toBe("selection:" + digest)
+    expect(inputFileSnapshot(view).digest).toBe(digest)
+    await verifyInputFiles([saved, view], signal)
+    await expect(readVerifiedBotInput(saved)).rejects.toThrow("原件")
+    await expect(pinBotInputFile(view, tmpdir(), signal)).rejects.toThrow("原件")
+    const forged = { ...projection, selection: { ...projection.selection!, text: "auto" as const } }
+    expect(() => inputFileSnapshot({ ...view, attachment: forged, blockHash: inputAttachmentHash(forged) })).toThrow()
+    const preview = await previewBotDocument(() => [view], { position: 0, filename: projection.filename })
+    if (text === "none") expect(preview?.file).toMatchObject({ content: "", filePath: "", fileInfoOnly: true })
+    else expect(preview).toBeNull() // a restricted delivery copy has no local original
+    lease.release()
+  }
+)

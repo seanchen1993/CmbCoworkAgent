@@ -19,7 +19,7 @@ interface WorkspaceFilePreviewWorkerRequestBase {
 
 export interface WorkspaceFilePreviewReadWorkerRequest extends WorkspaceFilePreviewWorkerRequestBase {
   type: "read-text"
-  source: WorkspaceFilePreviewWorkerSource
+  source: WorkspaceFilePreviewWorkerSource | { originalBytes: ArrayBuffer; filename: string }
   workspacePath?: string
   offset: number
   officePreview?: true

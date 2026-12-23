@@ -307,7 +307,7 @@ export async function inspectDraftWorkspaceMentions(files: readonly FileAttachme
     const error = attachmentSourceBudgetError([result], existingBytes)
     if (error) throw new Error(error)
     existingBytes += result.size
-    if (!bot && !visual && result.firstAuthorOffset === null) continue
+    if (!bot && !visual && result.firstAuthorOffset === null && !result.deferredDocument) continue
     if (visual && budget === 0 && !result.imageCount) throw new Error("附件内容已达上限，请调整附件后重试。")
     inspections.push(result)
     remaining -= result.chars

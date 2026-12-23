@@ -1,4 +1,5 @@
-import { documentTickets, rememberQaImport } from "./attachment-qa"
+import { assertLiveDeferredImports, documentTickets, rememberQaImport } from "./attachment-qa"
+import { cleanIpcError } from "./harness-ipc-error"
 import { attachmentV2WriteEnabled, fairTextEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { releaseDraftText } from "./draft-text"
 import { readFileSync } from "node:fs"
@@ -13,7 +14,7 @@ import { canDismissImageReview, canReplayLegacyImageModel, runFrozenImageOutbox,
 import { referencedDesignSnapshots } from "./design-attachment-handoff"
 import { requireAttachmentRouteFingerprint, validateOrdinaryAttachmentInputs } from "../../../shared/ordinary-attachment-delivery"
 import { createElectronStream } from "./electron-stream"
-import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
+import { THREAD_ATTACHMENT_SURFACES, canAwaitFiles, waitForComposerFiles } from "./composer-file-jobs"
 import { InlineComposerSession } from "./inline-composer-session"
 import { editQueueLayout, submissionText } from "./ordered-submission"
 import { validateBotDraft } from "./bot-draft-sender"
@@ -603,7 +604,7 @@ it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
   const queued = { id: "long", text: "summary", modelId: "removed", attachmentInputs: inputs }
   const preflight = vi.fn().mockRejectedValue(new Error("当前模型的上下文不足"))
   const bindings = {
-    referencedDesignSnapshots, hasNarrowedAttachmentSelection,
+    referencedDesignSnapshots, hasNarrowedAttachmentSelection, cleanIpcError,
     threadId: "thread", workspacePath: "/work", managedTurn: null, managedTurnRef: { current: null },
     isBtwSubmissionBlocked: () => false, stream: { submit: vi.fn() }, currentModel: "small",
     models: [{ id: "small", available: true }], getQueuedMessage: () => queued,
@@ -629,6 +630,11 @@ describe("ordinary selected text routing", () => {
   it.each([
     [original, original, true],
     [original, original, false, true],
+    [original, original, true, false, undefined, "ready"],
+    [original, "b".repeat(64), false, false, undefined, "ready"],
+    [original, original, false, true, undefined, "ready"],
+    [original, original, false, false, undefined, "disabled"],
+    [original, original, false, false, undefined, "wrong-entry"],
     [original, original, true, false, "assistant"],
     [original, original, true, false, "user"],
     [original, original, true, false, "side"],
@@ -637,24 +643,31 @@ describe("ordinary selected text routing", () => {
     [undefined, original, false],
     ["malformed", "malformed", false]
   ] as const)("checks the frozen endpoint before claiming a queued selection (%s -> %s, send=%s, coordinator=%s, reference=%s)", async (
-    saved, current, send, coordinator?: boolean, reference?: "assistant" | "user" | "side"
+    saved, current, send, coordinator?: boolean, reference?: "assistant" | "user" | "side",
+    deferred?: "ready" | "disabled" | "wrong-entry"
   ) => {
-    const file = { filename: "report.txt", content: "excerpt", attachmentId: "source",
+    const file = deferred ? {
+      filename: "report.txt", content: "", attachmentId: "source", mimeType: "text/plain",
+      filePath: "", size: 100_000, truncated: false, onDemand: true as const,
+      selection: { entry: "ordinary" as const, text: "auto" as const, figures: [], inline: true as const },
+      inlineKey: crypto.randomUUID(), deferredRoute: original
+    } : { filename: "report.txt", content: "excerpt", attachmentId: "source",
       mimeType: "text/plain", filePath: "", size: 7, truncated: false,
       selection: { entry: "ordinary" as const, text: "tail" as const, figures: [] } }
+    const question = deferred ? "" : "summary"
     const inputs: QueuedMessage["attachmentInputs"] = {
-      files: [file], userText: "summary", allowTextOnly: false, routeFingerprint: saved,
-      partsV2: [{ type: "text", text: "summary" }, { type: "attachment", attachmentId: "source" }] }
+      files: [file], userText: question, allowTextOnly: false, routeFingerprint: saved,
+      partsV2: [{ type: "text", text: question }, { type: "attachment", attachmentId: "source" }] }
     const side = [{ text: "previous answer" }]
     let queued: QueuedMessage = {
       id: "excerpt", modelId: "same", attachmentInputs: inputs, created_at: new Date(), updated_at: new Date(),
-      text: reference === "side" ? appendBtwReferences("summary", side) : "summary",
+      text: reference === "side" ? appendBtwReferences("summary", side) : question,
       ...(reference === "side" ? { attachmentSideReferences: side } : reference
         ? { botReplyTo: { role: reference, id: "old", ordinal: 1, text: "previous answer" } } : {})
     }
     const preflight = vi.fn().mockResolvedValue({ modelId: "same", routeFingerprint: current })
     const bindings = {
-      referencedDesignSnapshots, requireAttachmentRouteFingerprint, canClaimQueuedMessage, isGoalSlashCommandInput,
+      referencedDesignSnapshots, requireAttachmentRouteFingerprint, canClaimQueuedMessage, isGoalSlashCommandInput, cleanIpcError,
       COORDINATOR_SELECTION_ERROR, hasNarrowedAttachmentSelection,
       hasQueuedSelectionReferences, SELECTION_REFERENCE_ERROR,
       persistedAgentModeRef: { current: coordinator ? "coordinator" : "normal" },
@@ -666,7 +679,9 @@ describe("ordinary selected text routing", () => {
         onPersist(null)
       },
       getQueuedModelContent, deleteQueuedMessage: vi.fn(), setError: vi.fn(),
-      window: { api: { file: { preflightAttachmentDelivery: preflight } } },
+      window: { api: { file: { preflightAttachmentDelivery: preflight, attachmentQa: {} } } },
+      selectionEntry: deferred === "wrong-entry" ? "project" : "ordinary",
+      fairTextEnabled: () => deferred !== "disabled",
       threadContext: { getThreadState: () => ({ queuedMessages: [queued] }) },
       nextOrdinaryQueuedMessage, chatViewMountedRef: { current: true },
       currentThreadIdRef: { current: "thread" }, readOnlyRef: { current: false },
@@ -695,7 +710,7 @@ describe("ordinary selected text routing", () => {
       bindings.setError.mockClear()
     }
     await submit(queued)
-    if (coordinator) {
+    if (coordinator || (deferred && deferred !== "ready")) {
       expect(bindings.setError).toHaveBeenCalledWith(expect.stringContaining("消息已保留在队列中"))
       expect(preflight).not.toHaveBeenCalled()
       expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
@@ -706,7 +721,11 @@ describe("ordinary selected text routing", () => {
     if (send) {
       expect(bindings.setError).not.toHaveBeenCalled()
       expect(bindings.stream.submit.mock.calls[0][1].config.configurable.attachment_inputs).toEqual(inputs)
-      expect(bindings.stream.submit.mock.calls[0][0].messages[0].content).toBe("summary\n\nreport.txt\nexcerpt")
+      const content = bindings.stream.submit.mock.calls[0][0].messages[0].content
+      if (deferred) {
+        expect(content).toContain("用户仅附文件")
+        expect(content).not.toContain(file.inlineKey)
+      } else expect(content).toBe("summary\n\nreport.txt\nexcerpt")
     } else {
       expect(bindings.setError).toHaveBeenCalledWith(expect.stringContaining("接收端"))
       expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
@@ -1173,7 +1192,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   return { ...evaluate(...Object.values(bindings), referencedDesignSnapshots), openSideQuestion, error }
 }
 
-it("uses the import scope and live ticket for final allocation, excluding typed @paths", async () => {
+it("allocates live deferred @paths on submit while excluding legacy typed excerpts", async () => {
   let scope = "", allocation = ""
   function visit(node: ts.Node) {
     if (ts.isVariableDeclaration(node) && node.name.getText(source) === "importScope")
@@ -1194,20 +1213,63 @@ it("uses the import scope and live ticket for final allocation, excluding typed 
   vi.stubGlobal("window", window)
   try {
     rememberQaImport(file, ticket, expected)
-    const bind = new Function("fileJobScope", "window", "documentTickets", `
+    const bind = new Function("fileJobScope", "window", "documentTickets", "assertLiveDeferredImports", `
       const currentModel = "m", authoredInput = "q", threadId = "ordinary"
       const threadContext = { getThreadState: () => ({}) }, canUseReader = true
       const fairText = true, selectionEntry = "ordinary", importScope = ${scope}
-      return async (resolvedAttachments, attachments) => ${allocation}
-    `)(fileJobScope, window, documentTickets)
+      return async (resolvedAttachments, attachments, coordinatorBlocksSelection = () => false) => ${allocation}
+    `)(fileJobScope, window, documentTickets, assertLiveDeferredImports)
     await bind([file], [file])
     expect(allocateDraft).toHaveBeenCalledWith(expect.objectContaining(expected), [file], [ticket])
     await bind([file], [])
     expect(allocateDraft).toHaveBeenLastCalledWith(expect.objectContaining(expected), [file], undefined)
+    const lazy = { ...file, inlineAvailable: undefined, deferredDocument: true as const, content: "" }
+    rememberQaImport(lazy, ticket, expected)
+    await bind([lazy], [])
+    expect(allocateDraft).toHaveBeenLastCalledWith(expect.objectContaining(expected), [lazy], [ticket])
+    await bind([lazy], [lazy], () => true)
+    expect(allocateDraft).toHaveBeenLastCalledWith(expect.objectContaining(expected), [lazy], undefined)
+    await expect(bind([{ ...lazy }], [lazy])).rejects.toThrow("重新添加")
+    expect(allocateDraft).toHaveBeenCalledTimes(4)
   } finally {
     vi.unstubAllGlobals()
   }
 })
+
+it.each(["ready", "edit", "hidden", "stop", "new-model", "bot", "bot-edit", "bot-composing"])(
+  "only resubmits the unchanged visible draft after a pending file handoff (%s)", async change => {
+    const row = { id: "a", attempt: 1, filename: "report.pdf", state: "reading" as const }
+    const setWaitingForFiles = vi.fn()
+    const draft = bindSideSubmit({
+      input: "检查", hasPendingFilePayload: true, mayWaitForFiles: true,
+      fileJobs: { hasUnresolved: () => true, controller: { snapshot: () => [row] } },
+      queuedDraftPreparationLock: { current: new Set() }, fileSubmitVersion: () => "v",
+      canAwaitFiles, waitForComposerFiles, setWaitingForFiles
+    })
+    expect(await draft.submit({ preventDefault: vi.fn() })).toBeUndefined()
+    const waitingForFiles = setWaitingForFiles.mock.calls[0][0]
+    if (change === "stop") waitingForFiles.cancel()
+    const requestSubmit = vi.fn()
+    const attachments = [{ draftJobId: "a", draftJobAttempt: 1 }]
+    const bindings = {
+      waitingForFiles, setWaitingForFiles, mayWaitForFiles: change !== "hidden", threadId: "t",
+      inputRef: { current: change.startsWith("bot") ? null :
+        { form: { requestSubmit }, value: change === "edit" ? "新草稿" : "检查" } },
+      botInputRef: { current: { form: { requestSubmit }, composing: change === "bot-composing",
+        value: change === "bot-edit" ? "新草稿" : "检查" } },
+      compositionDraft: { current: null }, input: "检查", attachments,
+      threadContext: { getThreadState: () => ({ draftAttachments: attachments }) },
+      fileJobs: { controller: { snapshot: () => [{ ...row, state: "ready" }] } },
+      fileSubmitVersion: () => change === "new-model" ? "v2" : "v"
+    }
+    const effect = new Function(...Object.keys(bindings),
+      `return ${findLayoutEffectContaining("waitingForFiles.check")}`)(...Object.values(bindings))
+    effect()
+    effect()
+    expect(requestSubmit).toHaveBeenCalledTimes(change === "ready" || change === "bot" ? 1 : 0)
+    expect(setWaitingForFiles).toHaveBeenLastCalledWith(undefined)
+  }
+)
 
 it("keeps one active composer while legacy attachment records are available", async () => {
   expect(source.text).not.toMatch(/attachmentQa\.active|useAttachmentQa/)
@@ -1219,6 +1281,20 @@ it("shows the restored quote and cancellation control without Bot actions", () =
   const markup = renderComposer({ draftBotReplyTo: { role: "assistant", id: "old", text: "旧结论" } })
   expect(markup).toContain("旧结论")
   expect(markup).toContain('aria-label="取消回复"')
+})
+
+it.each(["ordinary", "project", "feature"])("routes a %s document without a question only when the entry is enabled", async entry => {
+  const fields = {
+    input: "", hasPendingFilePayload: true, selectionEntry: entry,
+    attachments: [{ deferredDocument: true, selection: { entry, text: "auto", figures: [] } }]
+  }
+  const draft = bindSideSubmit(fields)
+  expect(await draft.submit({ preventDefault: vi.fn() })).toBe("parent")
+  expect(draft.error).not.toHaveBeenCalled()
+  expect(draft.openSideQuestion).not.toHaveBeenCalled()
+  const disabled = bindSideSubmit({ ...fields, fairTextEnabled: () => false })
+  expect(await disabled.submit({ preventDefault: vi.fn() })).toBeUndefined()
+  expect(disabled.error).toHaveBeenCalledWith(expect.stringContaining("草稿已保留"))
 })
 
 it.each(["reply", "side"])("keeps a narrowed ordinary draft until the %s reference is removed", async kind => {

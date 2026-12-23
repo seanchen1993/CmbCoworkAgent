@@ -33,6 +33,24 @@ parentPort.on("message", (request: WorkspaceFilePreviewWorkerRequest) => {
     const cancellation = new Int32Array(request.cancellationBuffer)
     try {
       if (request.type === "read-text") {
+        if ("originalBytes" in request.source) {
+          const { originalBytes, filename } = request.source
+          const { parseOfficeFilePreview } = await import("./office-preview")
+          const check = () => {
+            if (Atomics.load(cancellation, 0)) throw new Error("预览已关闭")
+          }
+          const office = await parseOfficeFilePreview(Buffer.from(originalBytes), filename, check)
+          check()
+          parentPort?.postMessage({
+            type: "read-text-result", requestId: request.requestId, ok: true, resolvedPath: "",
+            result: {
+              success: true, content: "", contentBytes: 0, size: originalBytes.byteLength,
+              modified_at: "", offset: 0, nextOffset: null, hasMore: false, hasPrevious: false,
+              truncated: false, lineCount: 0, office
+            }
+          } satisfies WorkspaceFilePreviewWorkerResponse)
+          return
+        }
         const page = await readPreviewTextPage(
           request.source,
           request.workspacePath,

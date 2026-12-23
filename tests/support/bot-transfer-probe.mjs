@@ -54,7 +54,7 @@ function snapshot(home, botId) {
   } finally { db.close() }
 }
 
-export async function verifyTransfer({ app, home, botId, marker, index, requests, send, idle }) {
+export async function verifyTransfer({ app, home, botId, marker, index, requests, send, idle, name = "A2 visual" }) {
   const read = () => snapshot(home, botId)
   const before = read()
   const start = requests.length
@@ -84,7 +84,7 @@ export async function verifyTransfer({ app, home, botId, marker, index, requests
   assert.equal(prompt.defaultId, 0)
   assert.equal(prompt.cancelId, 0)
   assert.match(prompt.detail, /消息中第 1 个附件/)
-  for (const text of ["A2 visual", "sample.txt", "Edit " + marker]) assert.ok(prompt.detail.includes(text))
+  for (const text of [name, "sample.txt", "Edit " + marker]) assert.ok(prompt.detail.includes(text))
   assert.doesNotMatch(prompt.detail, /other.txt|quota-text|explicit-original|bot-deliveries/)
   const sources = read().tasks.filter(t => !t.work_id && t.origin.kind === "user" && t.message.includes(marker) &&
     !before.tasks.some(old => old.id === t.id))

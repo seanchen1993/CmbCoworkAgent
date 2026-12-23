@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { getDb } from "./db"
 import {
   beginPendingFileJob, fileJobReceiptScope, recordFileJobHandoffs, type PendingFileJob
@@ -32,6 +33,7 @@ async function rollbackFileJob(token: string, recoverBot?: RecoverBotJob) {
     await rollback(job)
   }
   // A crash during rollback leaves the exact plan in place for another pass.
+  db.run("DELETE FROM file_job_origins WHERE job=?", [createHash("sha256").update(token).digest("hex")])
   db.run("DELETE FROM file_job_pending WHERE token=?", [token])
 }
 

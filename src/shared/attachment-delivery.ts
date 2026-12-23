@@ -28,6 +28,7 @@ export type AttachmentDeliveryScope = AttachmentEndpoint & {
       selection: import("./attachment-selection").AttachmentSelection
       location?: string
       passage?: import("./file-jobs").DraftExcerpt["tail"]
+      deferredProjection?: FileAttachment
     }>
   }
 }
@@ -78,10 +79,11 @@ export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope:
       ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))
     const mode = file.fileInfoOnly ? "info" : !imageCount ? "text" : scope.mode === "images" ? "images" :
       hasAuthoredAttachmentText(file) ? "text" : "omitted"
-    let textCoverage: AttachmentFileSummary["textCoverage"]
+    let textCoverage: AttachmentFileSummary["textCoverage"] =
+      "onDemand" in file && file.onDemand ? "on-demand" : undefined
     // An empty, clipped document does not prove the original was image-only.
     // Ordinary and project submissions do not carry a Bot replay plan.
-    if (!directImage && !file.fileInfoOnly && !(inspectedMention in file) &&
+    if (textCoverage !== "on-demand" && !directImage && !file.fileInfoOnly && !(inspectedMention in file) &&
         (mode === "omitted" ? file.truncated : scope.textPlan?.partial)) {
       // Detached excerpts are sent even if they cannot establish A2 authorship.
       const sendsText = imageCount ? hasAuthoredAttachmentText(file) : file.content.length > 0
@@ -108,7 +110,8 @@ export function planAttachmentDelivery(files: readonly PlannableFile[], userText
     throw new Error("旧附件缺少正文来源，请重新选择文档后发送")
   if (!userText.trim() && files.every(file => file.fileInfoOnly))
     throw new Error("附件仅含文件信息，请输入问题后发送。")
-  if (!userText.trim() && !files.some(hasAuthoredAttachmentText))
+  if (!userText.trim() && !files.some(hasAuthoredAttachmentText) &&
+      !files.some(file => "onDemand" in file && file.onDemand))
     throw new Error("没有可发送的正文或表格，草稿已保留。请添加问题或更换视觉模型。")
   if (!count) return scope
   const reason = endpoint.capability === "text" ? "当前模型仅支持文字" :

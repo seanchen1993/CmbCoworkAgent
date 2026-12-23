@@ -1,12 +1,14 @@
-import { rememberDraftDocument } from "./draft-document-tickets"
+import { AttachmentSendCancelled } from "./attachment-confirmation"
+import { releaseDraftDocuments, rememberDraftDocument } from "./draft-document-tickets"
 import type { BotClient } from "../../../shared/bots/contracts"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { botDraftContentSchema } from "./bot-draft-storage"
-import { fairTextEnabled } from "./attachment-write-rollout"
+import { rememberQaImport } from "./attachment-qa"
+import { botOnDemandEnabled, fairTextEnabled } from "./attachment-write-rollout"
 import { initializeDraftSelection } from "./draft-selection"
 import { loadBotEditorLayout, restoreTransferredBotLayout, type BotEditorLayout } from "./bot-editor-layout"
-import { browserFileBudgetError, draftFigureBudget, fileJobId, type ComposerFileInput } from "./composer-file-jobs"
+import { browserFileBudgetError, draftFigureBudget, fileJobId, waitForFilePreparation, type ComposerFileInput } from "./composer-file-jobs"
 import {
   presentationImageNotice,
   isChatImagePath,
@@ -209,11 +211,19 @@ export function isNewChatVisualFile(file: NewChatFile): boolean {
   return isChatImagePath(retainedName) || isVisualDocumentPath(retainedName)
 }
 
+export function needsNewChatReview(
+  hostId: string, files: readonly NewChatFile[], target: "bot-private" | "bot-group"
+) {
+  const deferred = hostId === "local" && botOnDemandEnabled("bot-new") && botOnDemandEnabled(target)
+  return files.some(file => isNewChatVisualFile(file) &&
+    (!deferred || isChatImagePath(file.name.replace(/[. ]+$/, ""))))
+}
+
 /** Only the parsed receipt knows whether a new chat can send the content. */
 export function newChatInfoNotice(files: readonly FileAttachment[]) {
   const names = files.filter(file => file.fileInfoOnly).map(file => file.filename)
   const notices: string[] = []
-  if (files.some(file => /\.pptx$/i.test(file.filename) && file.embeddedImageCount))
+  if (files.some(file => /\.pp[ts][xm]$/i.test(file.filename) && file.embeddedImageCount))
     notices.push(presentationImageNotice)
   if (names.length) notices.push("以下文件仅发送文件名和大小，模型看不到文件内容。\n" + names.join("\n"))
   return notices.length ? notices.join("\n") : undefined
@@ -277,6 +287,9 @@ export class BotDraftFileTransfer {
   private retained = new Map<NewChatFile, FileAttachment>()
   private states = new Map<NewChatFile, TransferState>()
   private retryContext?: { userTextChars: number; client: BotClient; botId: string; groupId?: string; existing: readonly FileAttachment[]; isCurrent: () => boolean }
+  private waiting?: AbortController
+  get waitingForFiles() { return !!this.waiting }
+  stopWaiting() { this.waiting?.abort() }
   private revision = 0
   private listeners = new Set<() => void>()
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
@@ -291,7 +304,7 @@ export class BotDraftFileTransfer {
   private begin(file: NewChatFile): TransferState {
     const last = this.states.get(file)
     const state: TransferState = {
-      id: last?.id ?? crypto.randomUUID(), attempt: (last?.attempt ?? 0) + 1,
+      id: last?.id ?? labelId(file), attempt: (last?.attempt ?? 0) + 1,
       phase: "waiting", controller: new AbortController()
     }
     this.states.set(file, state)
@@ -304,8 +317,11 @@ export class BotDraftFileTransfer {
   cancel(file: NewChatFile) {
     const state = this.states.get(file)
     if (!state || this.accepting.has(file)) return
+    this.stopWaiting()
     state.phase = "cancelled"
     state.controller.abort()
+    const removed = this.retained.get(file)
+    if (state.ticket && removed) releaseDraftDocuments([removed], [])
     this.retained.delete(file)
     const ticket = state.ticket
     if (ticket) {
@@ -372,6 +388,7 @@ export class BotDraftFileTransfer {
   }
 
   close(): void {
+    this.stopWaiting()
     this.retryContext = undefined
     for (const [file, state] of this.states) {
       if (this.accepting.has(file)) continue
@@ -423,7 +440,21 @@ export class BotDraftFileTransfer {
     // Removed files must not keep their blobs alive for the rest of the workspace session.
     this.keep(files)
     this.retryContext = { client, botId, groupId, existing, isCurrent, userTextChars }
-    return this.prepare(client, botId, groupId, files, existing, isCurrent, userTextChars)
+    const pending = this.prepare(client, botId, groupId, files, existing, isCurrent, userTextChars)
+    if (!files.length || client.hostId !== "local" || !botOnDemandEnabled("bot-new") ||
+        !botOnDemandEnabled(groupId ? "bot-group" : "bot-private")) return pending
+    // Stop only this handoff. The user can keep editing while the same inputs
+    // finish preparing. A later send must explicitly reclaim the ready cards.
+    this.waiting = new AbortController()
+    this.notify()
+    try {
+      const ready = await waitForFilePreparation(pending, this.waiting.signal)
+      if (!ready || this.waiting.signal.aborted) throw new AttachmentSendCancelled()
+      return ready
+    } finally {
+      this.waiting = undefined
+      this.notify()
+    }
   }
 
   private async prepare(client: BotClient, botId: string, groupId: string | undefined, files: readonly NewChatFile[],
@@ -506,7 +537,7 @@ export class BotDraftFileTransfer {
         tickets = await api.reserveJobs(scope, needed.map((file,i) => ({
           attachmentId: states[i].id, attempt: states[i].attempt,
           source: { kind: "bytes", filename: file.name, size: file.size }
-        })), budget())
+        })), budget(), needed.map(file => "kind" in file ? null : file))
       } catch (error) {
         for (const state of states) if (state.phase !== "cancelled") state.phase = "failed"
         for (const finish of completion) finish()
@@ -533,6 +564,7 @@ export class BotDraftFileTransfer {
           check()
           const tagged = { ...initializeDraftSelection(result, scope), attachmentId: labelId(file) }
           rememberDraftDocument(tagged, ticket)
+          if (tagged.deferredDocument) rememberQaImport(tagged, ticket, scope)
           this.retained.set(file, tagged)
           state.phase = "ready"
         } catch (error) {

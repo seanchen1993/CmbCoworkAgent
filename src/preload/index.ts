@@ -1,3 +1,4 @@
+import type { DocumentTools } from "../shared/model-catalog"
 import type {
   DesignRequirementPageRequest, DesignRequirementPageResult,
   DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
@@ -516,7 +517,12 @@ const electronAPI = {
     once: (channel: string, listener: (...args: unknown[]) => void) => {
       ipcRenderer.once(channel, (_event, ...args) => listener(...args))
     },
-    invoke: (channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args)
+    invoke: (channel: string, ...args: unknown[]) => {
+      // Only createFileJobsBridge can attach OS paths from Electron-backed files.
+      if (typeof channel !== "string" || (channel === "file-jobs:reserve" && args.length > 3))
+        return Promise.reject(new Error("附件来源无效"))
+      return ipcRenderer.invoke(channel, ...args)
+    }
   },
   process: {
     platform: process.platform,
@@ -667,6 +673,7 @@ async function invokeProjectAgent<T>(
 const api = {
   disabledAttachmentV2Writes: process.env.CMB_ATTACHMENT_V2_DISABLED ?? "",
   disabledAttachmentD41: process.env.CMB_ATTACHMENT_D41_DISABLED === "1",
+  attachmentOnDemand: process.env.CMB_ATTACHMENT_ON_DEMAND === "1",
   bots: localBotsApi,
   uiGuides: {
     getState: (config: UiGuideConfig): Promise<UiGuideState> =>
@@ -1520,6 +1527,7 @@ const api = {
         model: string
         inputModalities?: ("text" | "image")[]
         inputModalitiesDeclared?: boolean
+        documentTools?: DocumentTools
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1541,6 +1549,7 @@ const api = {
           model: string
           inputModalities?: ("text" | "image")[]
           inputModalitiesDeclared?: boolean
+          documentTools?: DocumentTools
           hasApiKey: boolean
           maxTokens: number
           maxOutputTokens: number
@@ -1564,6 +1573,7 @@ const api = {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
@@ -1583,6 +1593,7 @@ const api = {
         model: string
         inputModalities?: ("text" | "image")[]
         inputModalitiesDeclared?: boolean
+        documentTools?: DocumentTools
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1658,6 +1669,7 @@ const api = {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1674,6 +1686,7 @@ const api = {
     },
     upsertCustomConfig: (config: {
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       inputModalities?: ("text" | "image")[]
       id?: string
       name: string

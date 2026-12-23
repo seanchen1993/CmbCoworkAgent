@@ -362,12 +362,15 @@ describe("file attachment parser worker", () => {
     await expect(second).resolves.toMatchObject({ content: "second" })
   })
 
-  it("times out only the running parser and runs its queued neighbour on a fresh worker", async () => {
+  it.each(["timeout", "exit", "oom"])("recovers a queued neighbour after worker %s", async mode => {
     let workerCount = 0
     const client = new FileAttachmentParserClient(async () => {
       workerCount += 1
       if (workerCount === 1) {
-        return new Worker("while (true) {}", {
+        const script = mode === "timeout" ? "while (true) {}" : mode === "exit"
+          ? "process.exit(42)"
+          : 'throw Object.assign(new Error("oom"), { code: "ERR_WORKER_OUT_OF_MEMORY" })'
+        return new Worker(script, {
           eval: true,
           name: "file-attachment-parser-timeout-test",
           resourceLimits: { maxOldGenerationSizeMb: 128 }
@@ -395,7 +398,7 @@ describe("file attachment parser worker", () => {
         `,
         { eval: true, name: "file-attachment-parser-recovery-test" }
       )
-    }, 250)
+    }, mode === "timeout" ? 500 : 5000)
     clients.push(client)
 
     const blocked = client.parse(
@@ -408,7 +411,9 @@ describe("file attachment parser worker", () => {
         1_000,
         "sender:2"
       )
-    await expect(blocked).rejects.toMatchObject({ name: FILE_ATTACHMENT_PARSE_TIMEOUT })
+    if (mode === "timeout") await expect(blocked).rejects.toMatchObject({ name: FILE_ATTACHMENT_PARSE_TIMEOUT })
+    else if (mode === "oom") await expect(blocked).rejects.toThrow("附件解析超过内存上限")
+    else await expect(blocked).rejects.toThrow()
     await expect(recovered).resolves.toMatchObject({ content: "recovered" })
     expect(workerCount).toBe(2)
   })

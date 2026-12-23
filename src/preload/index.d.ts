@@ -1,3 +1,4 @@
+import type { DocumentTools } from "../shared/model-catalog"
 import type {
   DesignRequirementPageRequest, DesignRequirementPageResult,
   DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
@@ -1144,6 +1145,7 @@ interface DashboardPluginAggregate {
 interface CustomAPI {
   disabledAttachmentV2Writes?: string
   disabledAttachmentD41?: boolean
+  attachmentOnDemand?: boolean
   bots: import("../shared/bots/contracts").BotClient
   uiGuides: {
     getState(config: UiGuideConfig): Promise<UiGuideState>
@@ -1474,6 +1476,7 @@ interface CustomAPI {
         model: string
         inputModalities?: ("text" | "image")[]
         inputModalitiesDeclared?: boolean
+        documentTools?: DocumentTools
         imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
@@ -1495,6 +1498,7 @@ interface CustomAPI {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       imageInputLimits?: ImageInputLimits
       hasApiKey: boolean
       maxTokens: number
@@ -1561,6 +1565,7 @@ interface CustomAPI {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
@@ -1582,6 +1587,7 @@ interface CustomAPI {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number

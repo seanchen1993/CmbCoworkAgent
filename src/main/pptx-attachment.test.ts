@@ -181,9 +181,9 @@ describe("PPTX chat attachments", () => {
     const result = await parse(deck(501))
     expect(result.content).toContain("D3_SLIDE_500")
     expect(result.content).not.toContain("D3_SLIDE_501")
-    expect(result.documentImages).toHaveLength(32)
+    expect(result.documentImages).toHaveLength(256)
     expect(result.truncated).toBe(true)
-    expect(result.visualNotice).toMatch(/500.*32/)
+    expect(result.visualNotice).toMatch(/500.*256/)
   }, 15000)
 
   it("enforces XML size, complexity and nesting limits", async () => {

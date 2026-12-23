@@ -30,9 +30,31 @@ export function isChatImagePath(filePath: string): boolean {
   return chatImageExtensions.includes(filename.slice(filename.lastIndexOf(".")).toLowerCase())
 }
 
+// Only chat import and preview use these aliases. They never authorize original-file transfer.
+export function chatOfficeExtension(ext: string) {
+  switch (ext) {
+    case ".docm": return ".docx"
+    case ".xlsm": return ".xlsx"
+    case ".pptm":
+    case ".ppsx":
+    case ".ppsm": return ".pptx"
+    default: return ext
+  }
+}
+
+export function chatDocumentMime(ext: string) {
+  const kind = chatOfficeExtension(ext)
+  if (kind === ".xlsb") return "application/vnd.ms-excel.sheet.binary.macroEnabled.12"
+  if (kind === ".doc") return "application/msword"
+  if (kind === ".ppt") return "application/vnd.ms-powerpoint"
+  if (kind === ".pdf") return "application/pdf"
+  if (kind === ".pptx") return presentationMime
+  return attachmentMimeTypes[kind] ?? "text/plain"
+}
+
 /** Chat-only readers. Never extend the generic file/preview allowlist with these. */
 export function isPagedChatDocument(filename: string): boolean {
-  return /\.(?:pdf|pptx)$/i.test(filename)
+  return /\.(?:pdf|pp[ts][xm])$/i.test(filename)
 }
 
 export const presentationImageNotice = "幻灯片使用嵌入原图，可能包含裁剪区域之外的内容。"
@@ -45,11 +67,12 @@ export function isParsedPagedDocument(file?: FileAttachment) {
 }
 
 export function isVisualDocumentPath(filename: string): boolean {
-  return /\.(?:docx|xlsx|html?)$/i.test(filename) || isPagedChatDocument(filename)
+  return /\.(?:doc[xm]|xls[xm]|html?)$/i.test(filename) || isPagedChatDocument(filename)
 }
 
 /** Display-only inspection of an authorized reference. No staged image IDs or file grants. */
 export interface WorkspaceMentionInspection {
+  deferredDocument?: true
   fileInfoOnly?: true
   filename: string
   mimeType: string
@@ -126,6 +149,32 @@ export interface DraftChatImageRequest {
 
 /** Client metadata/decoding work guard, independent of model image capabilities. */
 export const MAX_CHAT_IMAGE_REFERENCES = 256
+export function isWordDrawingOrder(value: unknown): value is NonNullable<FileAttachment["wordDrawingOrder"]> {
+  return Array.isArray(value) && value.length > 0 && value.length <= MAX_CHAT_IMAGE_REFERENCES &&
+    value.every(reason => [null, "EMF", "WMF", "尺寸超限", "文件过大", "无法读取"].includes(reason))
+}
+
+/** Storage and selection use zero-based compact slots. Labels use original body positions. */
+export function documentFigureNumber(order: FileAttachment["wordDrawingOrder"], index: number): number {
+  if (order) {
+    let slot = 0
+    for (let n = 0; n < order.length; n++) {
+      if (order[n] === null && slot++ === index) return n + 1
+    }
+  }
+  return index + 1
+}
+
+export function displayedFigureNumber(
+  file: Pick<FileAttachment, "documentFigureNumbers" | "wordDrawingOrder" | "selection" | "selectionLocation">,
+  index: number
+): number {
+  const number = file.documentFigureNumbers?.[index]
+  if (number !== undefined) return number
+  const slot = file.selectionLocation ? file.selection?.figures[index] : undefined
+  return documentFigureNumber(file.wordDrawingOrder, slot === undefined ? index : slot - 1)
+}
+
 // Source bytes, extracted image bytes and the final model request have separate budgets.
 const MIB = 1024 * 1024
 export const MAX_ATTACHMENT_DOCUMENT_BYTES = 50 * MIB
@@ -220,8 +269,20 @@ export interface ParsedInlineImage {
   size: number
 }
 
+/** Do not allow a file to reverse the surrounding text. Keep the source name
+ * unchanged for local lookup, signed receipts and legacy transcript replay. */
+export function readableAttachmentName(name: string) {
+  return name.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "") || "未命名文件"
+}
+
+export function attachmentLabelName(file: FileAttachment) {
+  return file.botDocumentVersion === 2 || file.onDemand || file.deferredDelivery || file.deferredDocument
+    ? readableAttachmentName(file.filename) : file.filename
+}
+
 export function attachmentDisplayName(file: FileAttachment): string {
-  return file.fileInfoOnly ? "仅文件信息 · " + file.filename : file.filename
+  const name = attachmentLabelName(file)
+  return file.fileInfoOnly ? "仅文件信息 · " + name : name
 }
 
 export function fileInfoDescription(size: number): string {
@@ -234,8 +295,19 @@ export interface FileAttachment {
   selectionEntry?: import("./attachment-selection").AttachmentSelection["entry"]
   /** A clipped preview of a complete image-only parse. Signed on ordinary drafts. */
   draftImageOnly?: true
+  /** Signed draft only. The original remains in the main process until an authorized read. */
+  deferredDocument?: true
+  /** Final signed, tool-only receipt. Never a draft or a grant by itself. */
+  onDemand?: true
+  /** Final allocation under this login and project. Not a grant to read the original. */
+  deferredDelivery?: string
+  /** V2 standalone images created under the on-demand policy. No access rights. */
+  askOnEmpty?: true
+  deferredRoute?: string
   /** Bot snapshot parser policy, stored with and covered by the picker receipt. */
-  botDocumentVersion?: 1
+  botDocumentVersion?: 1 | 2
+  /** Host-only digest of the restricted Bot image snapshot. */
+  botSelectionDigest?: string
   /** Eligible private Bot snapshot. Reading also requires an admitted inline selection. */
   botInlineReader?: string
   /** Editable on the draft only. Bound to the final delivery proof after projection. */
@@ -247,6 +319,8 @@ export interface FileAttachment {
   draftTextToken?: string
   /** One final desktop allocation. Bound by sourceSeal, never a file read grant. */
   previewTextKey?: string
+  /** Opaque import identity, bound to the host signature. Never a path or a read grant. */
+  previewOrigin?: string
   /** Ties this signed projection to one main-process original, including identical prefixes. */
   inlineKey?: string
   /** Informational only. The main process checks the live ticket and parser proof. */
@@ -258,6 +332,10 @@ export interface FileAttachment {
   image?: ChatImageRef
   embeddedImages?: ChatImageRef[]
   embeddedImageCount?: number
+  /** Word body order. Null entries are readable, other entries explain a gap. */
+  wordDrawingOrder?: Array<null | "EMF" | "WMF" | "尺寸超限" | "文件过大" | "无法读取">
+  /** Original body positions of a projected subset, in display order. */
+  documentFigureNumbers?: number[]
   /** Source ordinals in the immutable Bot original, recorded by the main-process parser. */
   embeddedImageSources?: number[]
   /** UTF-16 ranges of parser-generated figure labels in content. */

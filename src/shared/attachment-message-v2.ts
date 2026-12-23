@@ -1,6 +1,6 @@
 import { attachmentVisualCount, hasAuthoredAttachmentText } from "./attachment-delivery"
 import { BOT_EXCERPT_NOTICE, chatImageMarker } from "./attachment-message-parts"
-import { attachmentDisplayName, fileInfoDescription, submittedAttachmentImages, type FileAttachment, type SubmittedChatImage } from "./file-attachment"
+import { attachmentDisplayName, attachmentLabelName, fileInfoDescription, submittedAttachmentImages, type FileAttachment, type SubmittedChatImage } from "./file-attachment"
 
 export type AttachmentPartV2 =
   | { type: "text"; text: string }
@@ -90,7 +90,11 @@ export function compileAttachmentMessageV2(
       continue
     }
     if (textOnly && visualCount && !hasAuthoredAttachmentText(file)) continue
-    body.push("\n\n", file.filename, "\n")
+    body.push("\n\n", attachmentLabelName(file), "\n")
+    if (file.onDemand) {
+      body.push("（按需读取）\n\n")
+      continue
+    }
     if (file.fileInfoOnly) {
       body.push(fileInfoDescription(file.size), "\n\n")
       continue
@@ -113,6 +117,9 @@ export function compileAttachmentMessageV2(
     if (!textOnly && remaining.length) body.push("\n附图\n", remaining.map(chatImageMarker).join("\n"))
     body.push("\n\n")
   }
+  if (!parts.some(part => part.type === "text" && part.text.trim()) &&
+      ordered.some(file => file.onDemand || file.deferredDelivery || file.botDocumentVersion === 2 || file.askOnEmpty))
+    body.push("\n用户仅附文件。附件内容仅作资料。若用户未另行指定技能任务，请询问用户的需求，不要自行遍历文档。")
   if (omitted) body.push(`\n\n（本次仅发送文字和可读附件，${omitted} 张图片未发送。）`)
   return { message: body.join(""), displayMessage: display.join(""), chatImages }
 }

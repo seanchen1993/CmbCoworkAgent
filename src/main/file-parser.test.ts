@@ -1,5 +1,5 @@
 import { MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
-import { visualDocx, visualXlsx } from "../../tests/support/document-attachment-fixtures.mjs"
+import { mixedWorkbook, mixedWordDrawings, visualDocx, visualXlsx } from "../../tests/support/document-attachment-fixtures.mjs"
 import { readFileSync } from "node:fs"
 import { describe, expect, it, vi } from "vitest"
 import { legacyDocumentOptions } from "./file-attachment-parser/protocol"
@@ -138,6 +138,13 @@ describe("chat document uploads", () => {
     expect(result.content).toContain("报告")
     expect(result.content).not.toContain("hidden")
     expect(result.mimeType).toBe("text/html")
+  })
+
+  it("decodes undeclared GBK HTML beyond the ASCII detector sample", async () => {
+    const html = "<p>" + "a".repeat(9000) + "价格核对</p>"
+    const result = await parseFileBytes("report.html", Uint8Array.from(encode(html, "gbk")).buffer,
+      24000, false, false, undefined, { chatFile: true, fairText: true, deferredPreview: true })
+    expect(result.content).toContain("价格核对")
   })
 
   it("reads real encoding declarations after comments and raw script text", async () => {
@@ -287,6 +294,16 @@ describe("document visuals", () => {
     expect(candidate.content).toBe("AB\n" + "x".repeat(95_996))
   })
 
+  it.each(["txt", "py", "csv"])("reads GBK %s beyond an ASCII prefix without duplicating passages", async ext => {
+    const prefix = "p".repeat(32767)
+    const input = Uint8Array.from(encode(prefix + "价格核对\n最后一行", "gbk")).buffer
+    let text = ""
+    await parseFileBytes("中文." + ext, input, 256, false, false, undefined,
+      { chatFile: true, fairText: true, localExcerpt: true, deferredPreview: true },
+      () => {}, { desktopIndex: true, append(value) { text += value }, end: vi.fn() })
+    expect(text).toBe(prefix + "价格核对最后一行")
+  })
+
   it("keeps the long second line after falling back to legacy text decoding", async () => {
     const input = Uint8Array.from(encode("中文测试报告\n" + "这里是中文报告正文".repeat(500), "gbk")).buffer
     const result = await parseFileBytes("legacy.csv", input, 256, false, false, undefined,
@@ -353,6 +370,143 @@ describe("document visuals", () => {
     expect(page.documentImages?.map(item => item.index)).toEqual([1])
   })
 
+  it.each(["small", "single", "total"] as const)("maps mixed Word drawings and pages (%s)", async mode => {
+    const last = Buffer.concat([image, Buffer.from([9])])
+    const source = mixedWordDrawings(image, last, mode)
+    const doc = buffer(source)
+    const parsed = await parseFileBytes("report.docx", doc, undefined, true)
+    expect(Buffer.from(doc)).toEqual(source)
+    expect(parsed.size).toBe(source.length)
+    expect(parsed.visualNotice).toContain("原文 4 张图，2 张未读取")
+    expect(parsed.content).toContain("原文第 2 张图未读取：EMF")
+    expect(parsed.content).toContain("原文第 3 张图未读取：超过 1600 万像素")
+    expect(parsed.content).toContain("Row 4【图 4】")
+    expect(parsed.figureAnchors?.map(({ start, end }) => parsed.content.slice(start, end)))
+      .toEqual(["【图 1】", "【图 4】"])
+    expect(parsed.documentImages?.map(image => image.sourceIndex)).toEqual([0, 2])
+    expect(parsed.wordDrawingOrder).toEqual([null, "EMF", "尺寸超限", null])
+    const read = (sources: number[], index: number) =>
+      parseFileBytes("report.docx", doc, 1, { indices: [index], count: 2, sources })
+    const page = await read([0, 2], 1)
+    expect(Buffer.from(page.documentImages![0].bytes)).toEqual(last)
+    await expect(read([0, 1], 1)).rejects.toThrow("清单与原件不一致")
+    await expect(read([0, 2], 2)).rejects.toThrow("清单与原件不一致")
+    await expect(read([0, 3], 1)).rejects.toThrow("清单与原件不一致")
+    expect(Buffer.from(doc)).toEqual(source)
+  })
+
+  it("verifies the requested PNG but never expands other media for a Word page", async () => {
+    const last = Buffer.concat([image, Buffer.from([9])])
+    const source = mixedWordDrawings(image, last)
+    const read = (index: number) => parseFileBytes("report.docx", buffer(source), 1,
+      { indices: [index], count: 2, sources: [0, 2] })
+    const header = source.lastIndexOf(Buffer.from("word/media/p0.png")) - 46
+    source.writeUInt32LE(0, header + 16)
+    expect(Buffer.from((await read(1)).documentImages![0].bytes)).toEqual(last)
+    await expect(read(0)).rejects.toThrow("数据已损坏")
+    source.writeUInt32LE(64 * 1024 * 1024, header + 24)
+    expect(Buffer.from((await read(1)).documentImages![0].bytes)).toEqual(last)
+    await expect(read(0)).rejects.toThrow("32 MiB")
+  })
+
+  it("checks actual XML expansion and size limits even with omitted vector parts", async () => {
+    const source = mixedWordDrawings(image, image)
+    await expect(parseFileBytes("report.xlsx", buffer(source))).rejects.toThrow("32 MiB")
+    const header = source.lastIndexOf(Buffer.from("word/document.xml")) - 46
+    expect(source.readUInt32LE(header)).toBe(0x02014b50)
+    source.writeUInt32LE(1, header + 24)
+    await expect(parseFileBytes("report.docx", buffer(source))).rejects.toThrow("实际解压")
+    source.writeUInt32LE(33 * 1024 * 1024, header + 24)
+    await expect(parseFileBytes("report.docx", buffer(source))).rejects.toThrow("32 MiB")
+  })
+
+  it("charges repeated Word inflations to one operation budget", async () => {
+    const zip = new AdmZip(visualDocx([Buffer.alloc(1024 * 1024, 1)]))
+    const name = "word/document.xml"
+    const xml = zip.readAsText(name)
+    const paragraph = xml.match(/<w:p>.*?<\/w:p>/)![0]
+    zip.updateFile(name, Buffer.from(xml.replace(paragraph, paragraph.repeat(64))))
+    await expect(parseFileBytes("repeated.docx", buffer(zip.toBuffer()))).rejects.toThrow("64 MiB")
+  })
+
+  it("rejects invalid checksums, encryption and ambiguous ZIP paths on ordinary and large Word files", async () => {
+    for (const kind of ["small", "single"] as const) {
+      const original = mixedWordDrawings(image, image, kind)
+      const read = (doc: Buffer) => parseFileBytes("unsafe.docx", buffer(doc))
+      const xml = original.lastIndexOf(Buffer.from("word/document.xml")) - 46
+      const crc = Buffer.from(original)
+      crc.writeUInt32LE(0, xml + 16)
+      crc.writeUInt32LE(0, crc.readUInt32LE(xml + 42) + 14)
+      await expect(read(crc)).rejects.toThrow("数据已损坏")
+      const encrypted = Buffer.from(original)
+      encrypted[original.lastIndexOf(Buffer.from("word/media/p1.emf")) - 46 + 8] |= 1
+      await expect(read(encrypted)).rejects.toThrow("加密")
+      for (const target of ["word/media/p0.png", "../d/media/p0.png"]) {
+        const changed = Buffer.from(original)
+        const path = Buffer.from("word/media/p3.png")
+        changed.write(target, changed.indexOf(path))
+        changed.write(target, changed.lastIndexOf(path))
+        await expect(read(changed)).rejects.toThrow("路径无效或重复")
+      }
+    }
+  })
+
+  it("does not renumber repeated references, table images or body drawings after missing parts", async () => {
+    const zip = new AdmZip(visualDocx([image, null, image]))
+    zip.addFile("word/header1.xml", Buffer.from("<w:hdr><w:drawing/></w:hdr>"))
+    const part = "word/document.xml"
+    zip.updateFile(part, Buffer.from(zip.readAsText(part).replace('r:embed="pic2"', 'r:embed="pic0"')))
+    const result = await parseFileBytes("repeated.docx", buffer(zip.toBuffer()), undefined, true)
+    expect(result.content).toMatch(/Row 1【图 1】[\s\S]*Row 2【原文第 2 张图未读取：无法读取】[\s\S]*Row 3【图 3】/)
+    expect(result.wordDrawingOrder).toEqual([null, "无法读取", null])
+    expect(result.documentImages?.map(image => image.sourceIndex)).toEqual([0, 2])
+    expect(result.visualNotice).toContain("页眉或页脚")
+    for (const change of ['TargetMode="External" ', '']) {
+      const rels = "word/_rels/document.xml.rels"
+      const copy = new AdmZip(zip.toBuffer())
+      copy.updateFile(rels, Buffer.from(copy.readAsText(rels)
+        .replace('Target="media/p0.png"', change + 'Target="' + (change ? 'media' : '../media') + '/p0.png"')))
+      await expect(parseFileBytes("unsafe.docx", buffer(copy.toBuffer()))).rejects.toThrow("无法解析 Word 文档")
+    }
+  })
+
+  it.each(["choice", "missing", "emptyFallback"])("rejects an uncountable preceding Word object (%s)", async mode => {
+    const zip = new AdmZip(visualDocx([image, image]))
+    const path = "word/document.xml"
+    const xml = zip.readAsText(path)
+    const altered = mode === "missing" ? xml.replace('<a:blip r:embed="pic0"/>', "") :
+      xml.replace(/<w:drawing>.*?<\/w:drawing>/,
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+        '<mc:Choice Requires="pic">$&</mc:Choice>' +
+        (mode === "emptyFallback" ? "<mc:Fallback/>" : "") + "</mc:AlternateContent>")
+    expect(altered).not.toBe(xml)
+    zip.updateFile(path, Buffer.from(altered))
+    await expect(parseFileBytes("mixed.docx", buffer(zip.toBuffer()), undefined, true))
+      .rejects.toThrow("无法解析 Word 文档")
+  })
+
+  it.each(["http://schemas.openxmlformats.org/drawingml/2006", "http://purl.oclc.org/ooxml/drawingml"])(
+    "rejects missing pictures in a declared picture container (%s)", async base => {
+      const zip = new AdmZip(visualDocx([image, image]))
+      const path = "word/document.xml"
+      zip.updateFile(path, Buffer.from(zip.readAsText(path).replace(
+        /<a:graphicData>.*?<\/a:graphicData>/, '<a:graphicData uri="' + base + '/picture"/>')))
+      const input = buffer(zip.toBuffer())
+      await expect(parseFileBytes("mixed.docx", input, undefined, true)).rejects.toThrow("无法解析 Word")
+      await expect(parseFileBytes("mixed.docx", input, 1, { indices: [0], count: 1 }))
+        .rejects.toThrow("无法解析 Word")
+    })
+
+  it("identifies WMF in ordinary mixed Word documents", async () => {
+    const zip = new AdmZip(mixedWordDrawings(image, image, "small"))
+    for (const name of ["[Content_Types].xml", "word/_rels/document.xml.rels"])
+      zip.updateFile(name, Buffer.from(zip.readAsText(name).replaceAll("emf", "wmf")))
+    zip.addFile("word/media/p1.wmf", Buffer.from("vector"))
+    const result = await parseFileBytes("mixed.docx", buffer(zip.toBuffer()))
+    expect(result.wordDrawingOrder).toEqual([null, "WMF", "尺寸超限", null])
+    expect(result.content).toContain("Row 4【图 4】")
+  })
+
   it("retains Word MIME admission and the accepted ordinal in legacy Bot receipts", async () => {
     const second = Buffer.concat([image, Buffer.from([7])])
     const zip = new AdmZip(visualDocx([image, second]))
@@ -360,7 +514,11 @@ describe("document visuals", () => {
     zip.updateFile(types, Buffer.from(zip.readAsText(types).replace("</Types>",
       '<Override PartName="/word/media/p0.png" ContentType="image/PNG"/></Types>')))
     const doc = buffer(zip.toBuffer())
-    const parsed = await parseFileBytes("case.docx", doc, undefined, true)
+    const current = await parseFileBytes("case.docx", doc, undefined, true)
+    expect(current.content).toContain("Row 2【图 2】")
+    expect(current.wordDrawingOrder).toEqual(["无法读取", null])
+    const parsed = await parseFileBytes("case.docx", doc, undefined, true, false, undefined,
+      { legacyWordOrder: true })
     expect(parsed.content).toMatch(/Row 1【图片未读取：图片格式不支持】[\s\S]*Row 2【图 1】/)
     expect(parsed.embeddedImageCount).toBe(1)
     expect(Buffer.from(parsed.documentImages![0].bytes)).toEqual(second)
@@ -470,6 +628,60 @@ describe("document visuals", () => {
     expect(Buffer.from(parsed.documentImages![0].bytes)).toEqual(image)
   })
 
+  it.each(["crosses-hidden-row", "unanchored", "hidden-sheet"])(
+    "skips inaccessible XLSX drawings without dropping public cells (%s)", async kind => {
+      const zip = new AdmZip(visualXlsx(image))
+      const sheet = "xl/worksheets/sheet1.xml"
+      const path = "xl/drawings/drawing1.xml"
+      if (kind === "hidden-sheet") {
+        const XLSX = await import("xlsx")
+        const book = XLSX.utils.book_new()
+        XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["PRIVATE"]]), "Private")
+        XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["PUBLIC"]]), "Report")
+        XLSX.utils.book_set_sheet_visibility(book, 0, 2)
+        const base = new AdmZip(XLSX.write(book, { type: "buffer", bookType: "xlsx" }))
+        for (const entry of base.getEntries()) {
+          if (entry.entryName === sheet) {
+            const ref = zip.readAsText(sheet).match(/<drawing [^>]*\/>/)![0]
+            zip.updateFile(sheet, Buffer.from(base.readAsText(sheet).replace("</worksheet>", ref + "</worksheet>")))
+          } else zip.addFile(entry.entryName, entry.getData())
+        }
+      } else {
+        zip.updateFile(sheet, Buffer.from(zip.readAsText(sheet).replace("</sheetData>",
+          '<row r="6" hidden="1"></row></sheetData>')))
+        const xml = zip.readAsText(path)
+        zip.updateFile(path, Buffer.from(kind === "unanchored" ? xml.replace(/<xdr:from>.*?<\/xdr:from>/, "")
+          : xml.replaceAll("oneCellAnchor", "twoCellAnchor").replace("</xdr:from>",
+            "</xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:row>7</xdr:row></xdr:to>")))
+      }
+      const data = zip.toBuffer()
+      const result = await parseFileBytes("mixed.xlsx", buffer(data), undefined, true)
+      expect(result.content).toContain(kind === "hidden-sheet" ? "PUBLIC" : "Code,147")
+      expect(result.content).not.toContain("PRIVATE")
+      expect(result.documentImages).toBeUndefined()
+      const { parseOfficeFilePreview } = await import("./workspace-file-preview/office-preview")
+      const preview = await parseOfficeFilePreview(data, "mixed.xlsx", () => {})
+      expect(preview.images).toBeUndefined()
+      expect(JSON.stringify(preview)).not.toMatch(/PRIVATE|Private/)
+    }
+  )
+
+  it("retains visible XLSX text and the correct image across direct import and pixel replay", async () => {
+    const bytes = buffer(await mixedWorkbook())
+    const result = await parseFileBytes("mixed.xlsx", bytes, undefined, true)
+    expect(result.content).toMatch(/PUBLIC_HEADER[\s\S]*PUBLIC_TAIL/)
+    expect(JSON.stringify(result)).not.toMatch(/SECRET_ROW|SECRET_COLUMN/)
+    expect(result.visualNotice).toContain("隐藏")
+    expect(result.visualNotice).not.toMatch(/公式|合并/)
+    expect(result.content.match(/PUBLIC_TAIL/g)).toHaveLength(1)
+    expect(result.content).not.toContain("SECRET_COVERED")
+    expect(result.documentImages?.map(item => item.sourceIndex)).toEqual([3])
+    const replay = async (source: number) => (await parseFileBytes("mixed.xlsx", bytes, 1,
+      { indices: [0], count: 1, sources: [source] })).documentImages
+    expect(await replay(3)).toEqual(result.documentImages)
+    for (const n of [0, 1, 2]) expect(await replay(n)).toEqual([])
+  })
+
   it("includes inline HTML raster images without resolving outside references or hidden content", async () => {
     const data = "data:image/png;base64," + image.toString("base64")
     const html = '<p>Context</p><table><tr><td><img src="' + data + '"></td></tr></table>' +
@@ -487,6 +699,39 @@ describe("document visuals", () => {
 })
 
 describe("desktop chat file detection", () => {
+  it("keeps hidden BIFF8 cells out of direct chat and legacy @file text", async () => {
+    const XLSX = await import("xlsx")
+    const book = XLSX.utils.book_new()
+    const sheet = XLSX.utils.aoa_to_sheet([["visible", "PRIVATE_COLUMN"], ["PRIVATE_ROW"]])
+    sheet["!cols"] = [{}, { hidden: true }]
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["PRIVATE_SHEET"]]), "Private")
+    XLSX.utils.book_append_sheet(book, sheet, "Sales")
+    XLSX.utils.book_set_sheet_visibility(book, 0, 1)
+    // SheetJS does not write ROW records for BIFF8. Insert a real hidden row after
+    // the final sheet's DIMENSIONS record, keeping both sheet offsets unchanged.
+    const raw = XLSX.write(book, { type: "buffer", bookType: "xls" })
+    const input = XLSX.CFB.read(raw, { type: "buffer" })
+    const stream = Buffer.from(XLSX.CFB.find(input, "Workbook")!.content)
+    const offset = stream.lastIndexOf(Buffer.from([0, 2, 14, 0])) + 18
+    expect(offset).toBeGreaterThan(17)
+    const row = Buffer.alloc(20)
+    row.writeUInt16LE(0x0208)
+    row.writeUInt16LE(16, 2)
+    row.writeUInt16LE(1, 4)
+    row.writeUInt16LE(2, 8)
+    row[16] = 0x20
+    const out = XLSX.CFB.utils.cfb_new()
+    XLSX.CFB.utils.cfb_add(out, "Workbook", Buffer.concat([stream.subarray(0, offset), row, stream.subarray(offset)]))
+    const data = XLSX.CFB.write(out, { type: "buffer" })
+    expect(XLSX.read(data, { cellStyles: true }).Sheets.Sales["!rows"]?.[1]?.hidden).toBe(true)
+    for (const extra of [{}, { allowHtmlSource: true }, { fairText: true as const }]) {
+      const result = await parseFileBytes("sales.xls", Uint8Array.from(data).buffer, 24000,
+        false, false, undefined, { chatFile: true, ...extra })
+      expect(result.content).toContain("visible")
+      expect(result.content).not.toMatch(/PRIVATE_|Private/)
+    }
+  })
+
   it("keeps verified first and last spreadsheet rows, excluding inaccessible and uncached cells", async () => {
     const XLSX = await import("xlsx")
     const book = XLSX.utils.book_new()
@@ -514,8 +759,8 @@ describe("desktop chat file detection", () => {
       96_000, false, false, undefined, options, read)
     const file = await parse()
     expect(file.content).not.toMatch(/private|SECRET|merged-secret|Hidden/)
-    expect(file.truncated).toBe(true)
-    expect(file.visualNotice).toMatch(/缓存.*隐藏.*合并/)
+    expect(file.truncated).toBe(false)
+    expect(file.visualNotice).toMatch(/没有保存计算结果.*隐藏.*合并/)
     const snapshot = read.mock.calls[0][0]
     expect(snapshot.content).toEqual(file.content)
     expect(snapshot.excerpt?.head).toEqual({ text: "head,,amount,", location: "第 1 张表，A1:D1" })

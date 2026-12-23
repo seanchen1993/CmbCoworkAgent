@@ -1,9 +1,18 @@
+import { hasNarrowedAttachmentSelection } from "../shared/attachment-selection"
 import { orderedAttachmentFiles } from "../shared/attachment-message-v2"
-import { attachmentDisplayName, MAX_ATTACHMENT_TOTAL_CHARS, type FileAttachment } from "../shared/file-attachment"
+import {
+  attachmentDisplayName,
+  attachmentLabelName,
+  displayedFigureNumber,
+  isWordDrawingOrder,
+  MAX_ATTACHMENT_TOTAL_CHARS,
+  MAX_CHAT_IMAGE_REFERENCES,
+  type FileAttachment
+} from "../shared/file-attachment"
 import type { OrdinaryAttachmentInputs } from "../shared/ordinary-attachment-delivery"
 import type { SentDocument, SentDocumentQuery } from "../shared/attachment-preview"
 
-type DocumentSnapshot = { parentAttachmentId?: string; file: FileAttachment }
+type DocumentSnapshot = { originalView?: boolean; origin?: string; parentAttachmentId?: string; label?: string; file: FileAttachment }
 export type PreviewOwner = { threadId: string; check: (threadId: string, id: string) => void }
 type PendingEntry = { owner: number; expires: number; preview: FileAttachment; threadId?: string }
 
@@ -71,10 +80,21 @@ export const pendingDocumentPreviews = new PendingDocumentPreviews()
 /** Keep the bounded selection, never the original path, parser grants or any hook output. */
 export function displayFile(file: FileAttachment): FileAttachment {
   const { filename, content, mimeType, size, truncated } = file
+  // A projected image may now be slot zero. Keep its original number without
+  // persisting the unselected drawings or changing legacy delivery seals.
+  const numbers = file.documentFigureNumbers ??
+    (file.selectionLocation && !file.wordDrawingOrder ? file.selection?.figures : undefined)
   return {
     filename, filePath: "", content, mimeType, size, truncated,
+    ...(file.onDemand ? { onDemand: true as const } : {}),
     ...(file.selectionLocation ? { selectionLocation: file.selectionLocation } : {}),
     ...(file.fileInfoOnly ? { fileInfoOnly: true } : {}),
+    ...(Array.isArray(numbers) && numbers.length && numbers.length <= MAX_CHAT_IMAGE_REFERENCES &&
+      numbers.every((n, i) => Number.isSafeInteger(n) && n > (numbers[i - 1] ?? 0) &&
+        n <= MAX_CHAT_IMAGE_REFERENCES)
+      ? { documentFigureNumbers: [...numbers] } : {}),
+    ...(isWordDrawingOrder(file.wordDrawingOrder) && !file.selectionLocation && !numbers
+      ? { wordDrawingOrder: [...file.wordDrawingOrder] } : {}),
     ...(file.figureAnchors?.length ? {
       figureAnchors: file.figureAnchors.map(({ index, start, end }) => ({ index, start, end }))
     } : {})
@@ -90,7 +110,7 @@ function previewFile(file: FileAttachment) {
   for (const [index, offset] of file.previewFigureOffsets) {
     content += file.content.slice(cursor, offset)
     const start = content.length
-    content += "【图 " + (index + 1) + "】"
+    content += "【图 " + displayedFigureNumber(preview, index) + "】"
     preview.figureAnchors.push({ index, start, end: content.length })
     cursor = offset
   }
@@ -101,11 +121,23 @@ function previewFile(file: FileAttachment) {
 /** Positions include standalone images. Their pixels remain in the existing scoped manifest. */
 export function snapshotDocuments(inputs: OrdinaryAttachmentInputs,
   recover?: (file: FileAttachment) => FileAttachment | undefined,
-  retain?: (position: number, refs: NonNullable<FileAttachment["embeddedImages"]>) => void): (DocumentSnapshot | null)[] {
+  retain?: (position: number, refs: NonNullable<FileAttachment["embeddedImages"]>) => void,
+  origin?: (file: FileAttachment) => string | undefined): (DocumentSnapshot | null)[] {
   const files = inputs.partsV2 ? orderedAttachmentFiles(inputs.partsV2, inputs.files) : inputs.files
-  const documents = files.map(file => file.image ? null : {
-    parentAttachmentId: file.embeddedImages?.[0]?.id,
-    file: previewFile(file)
+  const documents = files.map(file => {
+    if (file.image) return null
+    // The direct delivery proof is stripped by displayFile. Keep only the
+    // visible name when it differs from the immutable source name.
+    const label = attachmentLabelName(file)
+    return {
+      // Automatic, unscoped and verified full-document submissions allow preview. A narrowed
+      // receipt always stays limited to its committed text and selected pictures.
+      originalView: !hasNarrowedAttachmentSelection([file]),
+      origin: origin?.(file),
+      parentAttachmentId: file.embeddedImages?.[0]?.id,
+      ...(label !== file.filename ? { label } : {}),
+      file: previewFile(file)
+    }
   })
   // Always reserve every selected document's fallback before expanding any one file.
   let remaining = 4 * MAX_ATTACHMENT_TOTAL_CHARS -
@@ -127,6 +159,7 @@ export function readDocumentSnapshot(
   const snapshot = snapshots[query.position]
   if (!snapshot || snapshot.parentAttachmentId !== query.parentAttachmentId) return null
   const { file } = snapshot
-  if (file.filename !== query.filename && attachmentDisplayName(file) !== query.filename) return null
+  if (file.filename !== query.filename && snapshot.label !== query.filename &&
+      attachmentDisplayName(file) !== query.filename) return null
   return { file: displayFile(file) }
 }

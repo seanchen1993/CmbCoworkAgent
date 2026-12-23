@@ -34,6 +34,12 @@ export function initializeFileJobReceipts(db: NativeSqliteAdapter) {
     attempt INTEGER NOT NULL, accepted_at INTEGER NOT NULL
   )`)
   db.run("CREATE INDEX IF NOT EXISTS file_job_handoffs_thread ON file_job_handoffs(thread_id)")
+  // Host-only original locations. Neither transcript reads nor model inputs include this table.
+  db.run(`CREATE TABLE IF NOT EXISTS file_job_origins (
+    id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, card TEXT NOT NULL UNIQUE,
+    job TEXT NOT NULL, source TEXT NOT NULL
+  )`)
+  db.run("CREATE INDEX IF NOT EXISTS file_job_origins_thread ON file_job_origins(thread_id)")
 }
 
 const retainedLimit = 32_768

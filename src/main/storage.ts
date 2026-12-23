@@ -1,5 +1,5 @@
 import { normalizeImageInputLimits, type ImageInputLimits } from "../shared/chat-image-budget"
-import { modelInputModalities, type ModelInputModality } from "../shared/model-catalog"
+import { declaredDocumentTools, modelInputModalities, type ModelInputModality } from "../shared/model-catalog"
 import {
   readContentFileSync,
   encodeMarketContent,
@@ -1622,6 +1622,7 @@ export async function syncSkillsToClaudeDir(workDir: string): Promise<void> {
 
 // Custom model configurations stored as JSON in ~/.cmbcoworkagent/custom-models.json
 export interface CustomModelConfig {
+  documentTools?: import("../shared/model-catalog").DocumentTools
   inputModalitiesDeclared?: boolean
   imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
@@ -1699,6 +1700,7 @@ export type ThinkingEffort = "low" | "high" | "max"
 export const DEFAULT_THINKING_EFFORT: ThinkingEffort = "high"
 
 export interface CustomModelPublicConfig {
+  documentTools?: import("../shared/model-catalog").DocumentTools
   inputModalitiesDeclared?: boolean
   imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
@@ -1720,6 +1722,7 @@ export interface CustomModelPublicConfig {
 }
 
 interface StoredCustomModelRecord {
+  documentTools?: import("../shared/model-catalog").DocumentTools
   inputModalitiesDeclared?: boolean
   imageInputLimits?: ImageInputLimits
   samplingConfigured?: true
@@ -2454,6 +2457,7 @@ function migrateLegacyCustomModel(): void {
 function storedModalities(record: StoredCustomModelRecord) {
   const inputModalities = modelInputModalities(record.inputModalities)
   return {
+    ...declaredDocumentTools(record.documentTools),
     inputModalities,
     inputModalitiesDeclared: inputModalities.includes("image") ||
       (record.inputModalitiesDeclared === true && Array.isArray(record.inputModalities) &&
@@ -2616,7 +2620,10 @@ export function upsertCustomModelConfig(
     config.enableThinking,
     config.interleavedThinking
   )
+  const priorRoute = items.find(item => item.id === targetId && item.model === normalizedModel &&
+    item.baseUrl === validatedBaseUrl)
   const nextRecord: StoredCustomModelRecord = {
+    ...declaredDocumentTools(config.documentTools ?? priorRoute?.documentTools),
     id: targetId,
     samplingConfigured: true,
     name: normalizedName,

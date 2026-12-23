@@ -1,8 +1,11 @@
-import { visualDocx, visualPdf, visualPptx } from "../../../tests/support/document-attachment-fixtures.mjs"
+import { registerTestOriginal } from "../../../tests/support/preview-origin"
+import { mixedWordDrawings, visualDocx, visualPdf, visualPptx } from "../../../tests/support/document-attachment-fixtures.mjs"
 import { parseFileBytes } from "../file-parser"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import * as appDatabase from "../db"
+import { initializeFileJobReceipts } from "../db/file-job-receipts"
 import { DatabaseSync } from "node:sqlite"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createHash } from "node:crypto"
@@ -13,7 +16,11 @@ import { BotStore } from "./store"
 import { MAX_CHAT_IMAGE_REFERENCES, attachmentFallbackText } from "../../shared/file-attachment"
 import { botBoundImageIds, botTaskParts, compileBotParts, isBotImageInput, prepareBotInputImages } from "./input-images"
 import { inputAttachmentHash, projectWorkInputAttachment } from "./input-files"
-import { previewBotDocument } from "./image-import"
+import sharp from "sharp"
+import { Worker, type WorkerOptions } from "node:worker_threads"
+import { buildSync } from "esbuild"
+import { fileURLToPath } from "node:url"
+import { previewBotDocument, previewBotFigures } from "./image-import"
 import { botSkillAttachmentLabel, projectTextBotAttachments, recoverBotTextSource } from "./attachment-delivery"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { FileAttachment } from "../../shared/file-attachment"
@@ -22,6 +29,17 @@ const png: FileAttachment = {
   filename: "diagram.png", size: 3, truncated: false, filePath: "diagram.png",
   content: "Selected diagram", mimeType: "image/png"
 }
+
+let originDb: NativeSqliteAdapter
+beforeEach(() => {
+  originDb = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  initializeFileJobReceipts(originDb)
+  vi.spyOn(appDatabase, "getDb").mockReturnValue(originDb)
+})
+afterEach(() => {
+  vi.mocked(appDatabase.getDb).mockRestore()
+  originDb.close()
+})
 
 it("preserves blank user text for pure Bot images and the existing fallback for documents", () => {
   expect(attachmentFallbackText([{ ...png, filePath: "", botInputId: "user-selection" }])).toBe("")
@@ -269,6 +287,23 @@ it("acknowledges and withdraws an exact visual request while another private tur
   }
 })
 
+vi.mock("../chat-image-worker?nodeWorker", () => ({
+  default(options: WorkerOptions) {
+    const code = buildSync({
+      entryPoints: [fileURLToPath(new URL("../chat-image-worker.ts", import.meta.url))],
+      platform: "node", bundle: true, packages: "external", write: false
+    }).outputFiles[0].text
+    return new Worker(code, { ...options, eval: true })
+  }
+}))
+
+vi.mock("../workspace-file-preview/client", () => ({
+  getWorkspaceFilePreviewClient: () => ({
+    readOfficeBytes: async (name: string, bytes: ArrayBuffer) =>
+      (await import("../workspace-file-preview/office-preview")).parseOfficeFilePreview(Buffer.from(bytes), name, () => {})
+  })
+}))
+
 vi.mock("../file-attachment-parser/client", () => ({
   getFileAttachmentParserClient: () => ({
     parse: async (source: import("../file-attachment-parser/protocol").FileAttachmentParserSource,
@@ -324,11 +359,17 @@ it("replays the signed workbook policy for sent, group and transitional Bot rece
     store.enqueue({ botId: bot.id, requestId: "sheet", message: userText, inputFileIds: inputIds,
       attachmentSubmission: { parts, selections, recipients, userText } })
     const history = () => store.desktopMessageImageInputs(bot.id, "sheet", undefined, "document")
+    expect(await previewBotDocument(history, query)).toBeNull()
+    await registerTestOriginal(root, undefined, current, bytes)
+    expect(() => store.assertPreviewDraft(store.inputFiles(bot.id, [inputId]))).toThrow()
     const sent = await previewBotDocument(history, query)
     expect(sent?.file.content).toBe(parsed.content)
     expect(sent?.file.content).toContain("tail")
     expect(sent?.file.content).not.toMatch(/private|merged-secret|Hidden/)
-    expect(sent?.file.visualNotice).toMatch(/隐藏.*合并/)
+    expect(sent?.preview?.office?.kind).toBe("spreadsheet")
+    expect(JSON.stringify(sent?.preview)).toContain("tail")
+    expect(JSON.stringify(sent?.preview)).not.toMatch(/private|merged-secret|Hidden/)
+    expect(JSON.stringify(sent?.preview)).toMatch(/隐藏.*合并/)
     const [retained] = history()
     expect(retained.attachment?.botDocumentVersion).toBe(1)
     const stripped = { ...retained.attachment!, botDocumentVersion: undefined }
@@ -338,11 +379,15 @@ it("replays the signed workbook policy for sent, group and transitional Bot rece
     const group = store.saveGroup({ name: "Group", memberIds: [bot.id] })
     const transition = store.retainGroupImage(group.id, { ...attachment, selectionEntry: "bot-group" }, path)
     const lookup = () => store.groupImageInputs(group.id, [transition.botInputId!])
+    expect(() => store.assertPreviewDraft(lookup(), group.id)).not.toThrow()
+    await registerTestOriginal(root, undefined, transition, bytes)
     expect((await previewBotDocument(lookup, query))?.file.content).toBe(parsed.content)
     const legacy = await parse()
-    expect(legacy.content).not.toEqual(parsed.content)
+    expect(legacy.content).toEqual(parsed.content)
+    expect(legacy.content).not.toMatch(/private|merged-secret|Hidden/)
     const older = store.retainInputFile(bot.id, { ...legacy, filePath: "", fairText: true }, path)
     const old = () => store.inputFiles(bot.id, [older.botInputId!])
+    await registerTestOriginal(root, undefined, older, bytes)
     expect((await previewBotDocument(old, query))?.file.content).toBe(legacy.content)
   } finally {
     db.close()
@@ -384,14 +429,18 @@ it.each(["legacy.docx", "literal.html"])("recovers author offsets without changi
   }
 })
 
-it("stages just the selected Word figure and never offers the original as a tool", async () => {
+it.each([false, true])("stages just the selected Word figure with gaps=%s and denies the original", async gaps => {
+  const ordinal = gaps ? 4 : 2
+  const allowed = await sharp({ create: { width: 6, height: 6, channels: 3, background: "blue" } }).png().toBuffer()
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   const root = await mkdtemp(join(tmpdir(), "bot-selected-figure-"))
   try {
     const store = new BotStore(db)
     const bot = store.create({ name: "Reader", instructions: "", color: "#112233", modelRef: null })
     store.attachmentEndpoint = (_, __, images) => ({ modelId: "vision", capability: images ? "vision" : "text" })
-    const data = visualDocx(["private", "allowed", "other"].map(value => Buffer.from(value)))
+    const data = gaps
+      ? mixedWordDrawings(Buffer.from("89504e470d0a1a0a0000000d494844520000000100000001", "hex"), allowed)
+      : visualDocx([Buffer.from("private"), allowed, Buffer.from("other")])
     const dir = join(root, ".bot-deliveries", createHash("sha256").update(data).digest("hex"))
     await mkdir(dir, { recursive: true })
     const path = join(dir, "report.docx")
@@ -400,7 +449,7 @@ it("stages just the selected Word figure and never offers the original as a tool
       undefined, true, false, undefined, { chatFile: true })
     const file = store.retainInputFile(bot.id, { ...parsed, filePath: "", fairText: true,
       selectionEntry: "bot-private", embeddedImageSources: documentImages!.map(image => image.sourceIndex),
-      previewImageBytes: [7, 7, 5] }, path)
+      previewImageBytes: gaps ? [24, 30] : [7, 7, 5] }, path)
     const inputId = file.botInputId!, inputIds = [inputId], userText = "read"
     const selection = { entry: "bot-private" as const, text: "none" as const, figures: [2] }
     const selections = [{ inputId, selection }]
@@ -420,19 +469,38 @@ it("stages just the selected Word figure and never offers the original as a tool
     const task = store.enqueue(request)
     const files = store.inputFiles(bot.id, inputIds)
     expect(store.desktopMessageImageInputs(bot.id, "selected", undefined, "document")[0])
-      .toMatchObject({ selectionLocation: "不含正文 · 图 2" })
+      .toMatchObject({ selectionLocation: "不含正文 · 图 " + ordinal })
+    const selected = store.desktopMessageImageInputs(bot.id, "selected")[0]
+    expect(selected.attachment?.embeddedImageSources).toEqual([gaps ? 2 : 1])
+    const lookup = () => store.desktopMessageImageInputs(bot.id, "selected")
+    const remember = vi.fn()
+    const manifest = await previewBotFigures(lookup, { kind: "manifest" }, remember)
+    expect(manifest).toHaveLength(1)
+    expect(manifest[0].filename).toBe("report.docx · 图片 " + ordinal)
+    const [full] = await previewBotFigures(lookup, { kind: "full", ids: [manifest[0].id] }, remember)
+    expect(full.filename).toBe(manifest[0].filename)
+    expect(full.available).toBe(true)
+    const rgb = await sharp(Buffer.from(full.url!.split(",")[1], "base64")).raw().toBuffer()
+    expect(rgb[2]).toBeGreaterThan(rgb[0])
+    expect(remember).not.toHaveBeenCalled()
+    await registerTestOriginal(root, undefined, file, data)
+    const snapshot = await previewBotDocument(
+      () => store.desktopMessageImageInputs(bot.id, "selected", undefined, "document"),
+      { position: 0, filename: "report.docx", parentAttachmentId: inputId }
+    )
+    expect(snapshot?.file).toMatchObject({ content: "", documentFigureNumbers: [ordinal] })
     const { message, toolReferences, chatImages } = compileBotParts(task, parts, files)
     expect(toolReferences.description).toContain("none")
     expect(chatImages).toHaveLength(1)
     expect(message).not.toContain("【图")
     expect([...botBoundImageIds(task, files)]).toEqual([chatImages[0].id])
     const stage = vi.fn(async (_thread: string, filename: string, bytes: ArrayBuffer) => {
-      expect(Buffer.from(bytes).toString()).toBe("allowed")
+      expect(Buffer.from(bytes)).toEqual(allowed)
       return { ...png, image: { id: chatImages[0].id, filename, width: 1, height: 1 } }
     })
     const result = await prepareBotInputImages(task, task.threadId, message, files,
       new AbortController().signal, stage)
-    expect(result[0].filename).toContain("图 2")
+    expect(result[0].filename).toContain("图 " + ordinal)
     expect(stage).toHaveBeenCalledTimes(1)
     store.transition(task.id, "running")
     store.beginInputPreparation(task.id)
@@ -441,6 +509,133 @@ it("stages just the selected Word figure and never offers the original as a tool
     expect(() => store.workInputFiles(task.id, inputIds)).toThrow("不能转交原件")
   } finally {
     db.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it("opens an automatic Bot Word locally and reopens only blue figure 4 for a narrowed receipt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "bot-deferred-figures-"))
+  const base = vi.spyOn(await import("../app-data-root"), "getCmbCoworkAgentDataRoot").mockReturnValue(root)
+  try {
+    const { prepareRestrictedInput, readRestrictedImages } = await import("./restricted-input")
+    const { managedRoot, readBotAttachmentImages, readVerifiedBotInput, sweepBotImageInputs } = await import("./image-import")
+    const { inputFileSnapshot, pinBotInputFile, verifyInputFiles } = await import("./input-files")
+    const raster = (background: string) => sharp({ create: {
+      width: 6, height: 6, channels: 3, background
+    } }).png().toBuffer()
+    const blue = await raster("blue")
+    const data = mixedWordDrawings(await raster("red"), blue)
+    const dir = join(root, ".bot-deliveries", createHash("sha256").update(data).digest("hex"))
+    await mkdir(dir, { recursive: true })
+    const filename = "memo\u202etxt.docx", path = join(dir, "source.docx")
+    await writeFile(path, data)
+    const id = "input-11111111-1111-1111-1111-111111111111"
+    const draft: FileAttachment = { filename, filePath: "", mimeType: "application/octet-stream",
+      content: "", size: data.length, truncated: false, botInputId: id, botDocumentVersion: 2,
+      botInlineReader: "owner", fairText: true, selectionEntry: "bot-private", deferredDocument: true }
+    const input = (attachment: FileAttachment) => ({
+      id, botId: "bot", attachment, blockHash: inputAttachmentHash(attachment),
+      file: { filename, filePath: path, size: data.length, mimeType: draft.mimeType }
+    })
+    const { prepareBotProjection } = await import("./deferred-projection")
+    const signal = new AbortController().signal
+    const automatic = await prepareBotProjection(input(draft),
+      { entry: "bot-private", text: "auto", inline: true, figures: [] }, false, signal, () => {})
+    const auto = () => [input(automatic)]
+    const query = { position: 0, filename }
+    const originalPath = await registerTestOriginal(root, undefined, draft, data)
+    expect(await previewBotDocument(() => [input(draft)], query)).toBeNull()
+    const direct = await prepareBotProjection(input(draft),
+      { entry: "bot-private", text: "auto", figures: [] }, true, signal, () => {})
+    expect(direct.onDemand).toBeUndefined()
+    expect(automatic.onDemand).toBe(true)
+    for (const file of [automatic, direct]) {
+      const read = () => [input(file)]
+      const display = buildAttachmentMessageParts([file], true).attachmentDisplayPrefix
+      expect(display).toBe("📎 memotxt.docx")
+      const card = { position: 0, filename: display.slice("📎 ".length) }
+      expect(JSON.stringify((await previewBotDocument(read, card))?.preview?.office)).toContain("EMF")
+      expect(await previewBotDocument(read, { ...card, filename: "other.docx" })).toBeNull()
+      expect(await previewBotDocument(read, { ...card, parentAttachmentId: id })).toBeNull()
+      expect(await previewBotDocument(read, { ...card, position: 1 })).toBeNull()
+    }
+    const local = await previewBotDocument(auto, query)
+    expect(local?.preview?.office?.kind).toBe("docx")
+    const office = local?.preview?.office
+    if (office?.kind !== "docx") throw new Error("missing document")
+    expect(office.html).toMatch(/Row 1[\s\S]*EMF[\s\S]*Row 4/)
+    expect(office.images).toHaveLength(2)
+    const [red, , bluePixel] = (await sharp(Buffer.from(office.images![1])).stats()).channels
+    expect(bluePixel.mean).toBeGreaterThan(red.mean)
+    const mixed = () => [{ id: "independent", botId: "bot", file: png }, ...auto()]
+    const second = await previewBotDocument(mixed, { ...query, position: 1 })
+    expect(second?.preview?.office).toEqual(office)
+    expect(await previewBotDocument(auto, { ...query, position: 1 })).toBeNull()
+    const full = { kind: "full" as const, ids: ["bot-source:0:2"] }
+    await expect(previewBotFigures(auto, full, vi.fn())).rejects.toThrow("不属于")
+    let pixels: import("../document-attachment-images").DocumentImage[] | undefined
+    const selected = await prepareBotProjection(input(draft),
+      { entry: "bot-private", text: "none", figures: [3] }, false, signal, () => {},
+      images => { pixels = images })
+    expect(selected).toMatchObject({ content: "", embeddedImageSources: [2], documentFigureNumbers: [4] })
+    const prepare = (check = () => {}) => prepareRestrictedInput(input(draft), selected, signal, check, pixels)
+    let checks = 0
+    await expect(prepare(() => { if (++checks === 4) throw new Error("revoked") })).rejects.toThrow("revoked")
+    const storage = await managedRoot(false)
+    expect(await readdir(storage)).toEqual([])
+    const lease = await prepare(), cancelled = await prepare()
+    expect(lease.path).not.toBe(cancelled.path)
+    await sweepBotImageInputs(() => [])
+    const persisted = await readFile(lease.path)
+    expect(persisted.length).toBe(blue.byteLength + 45)
+    expect(persisted.subarray(-blue.byteLength)).toEqual(blue)
+    lease.release()
+    cancelled.release()
+    await sweepBotImageInputs(() => [lease.path])
+    await expect(readFile(cancelled.path)).rejects.toMatchObject({ code: "ENOENT" })
+    const saved = (file: FileAttachment) => {
+      const value = input(file)
+      value.file.filePath = lease.path
+      return value
+    }
+    const lookup = () => [saved(selected)]
+    await rm(path)
+    await verifyInputFiles([saved(draft), saved(selected)], signal)
+    expect(inputFileSnapshot(saved(draft)).digest).toBe(inputFileSnapshot(input(draft)).digest)
+    await expect(readVerifiedBotInput(saved(draft))).rejects.toThrow("原件")
+    await expect(pinBotInputFile(saved(selected), root, signal)).rejects.toThrow("原件")
+    await expect(readRestrictedImages(saved({ ...selected, documentFigureNumbers: [5] }))).rejects.toThrow()
+    expect(() => inputFileSnapshot(saved({ ...selected, botSelectionDigest: "f".repeat(64) }))).toThrow()
+    expect((await readBotAttachmentImages(saved(selected), "replay"))[0].filename).toContain("图片 4")
+    expect(await previewBotDocument(lookup, query)).toBeNull()
+    await expect(previewBotFigures(lookup, full, vi.fn())).rejects.toThrow("不属于")
+    const only = await previewBotDocument(lookup, { ...query, parentAttachmentId: id })
+    expect(only?.file).toMatchObject({ content: "", documentFigureNumbers: [4] })
+    expect(only?.figures).toBeUndefined()
+    const manifest = await previewBotFigures(lookup, { kind: "manifest" }, vi.fn())
+    expect(manifest.map(item => item.filename)).toEqual([filename + " · 图片 4"])
+    const picture = await previewBotFigures(lookup, { kind: "full", ids: [manifest[0].id] }, vi.fn())
+    const rgb = await sharp(Buffer.from(picture[0].url!.split(",")[1], "base64")).raw().toBuffer()
+    expect(rgb[2]).toBeGreaterThan(rgb[0])
+    const task = { origin: { kind: "work" }, requestId: "selected" } as import("../../shared/bots/contracts").BotTask
+    const stage = vi.fn(async (_thread: string, name: string, bytes: ArrayBuffer) => {
+      expect(Buffer.from(bytes)).toEqual(blue)
+      return { ...png, image: { id: "selected", filename: name, width: 1, height: 1 } }
+    })
+    const body = buildAttachmentMessageParts([selected], true).attachmentModelBlocks
+    const sent = await prepareBotInputImages(task, "thread", body, lookup(), signal, stage)
+    expect(sent[0].filename).toContain("图 4")
+    expect(stage).toHaveBeenCalledOnce()
+    await writeFile(lease.path, Buffer.alloc(persisted.length))
+    await expect(prepareBotInputImages(task, "thread", body, lookup(), signal, stage)).rejects.toThrow()
+    await expect(verifyInputFiles([saved(draft)], signal)).rejects.toThrow()
+    expect(stage).toHaveBeenCalledOnce()
+    // The delivery lease is unusable, but the separately authorized local file is intact.
+    expect(JSON.stringify((await previewBotDocument(auto, query))?.preview?.office)).toContain("EMF")
+    await rm(originalPath)
+    expect(await previewBotDocument(auto, query)).toBeNull()
+  } finally {
+    base.mockRestore()
     await rm(root, { recursive: true, force: true })
   }
 })

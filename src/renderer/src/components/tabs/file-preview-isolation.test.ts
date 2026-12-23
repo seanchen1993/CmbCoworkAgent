@@ -20,7 +20,7 @@ const previewReader = readFileSync(
   new URL("../../../../main/workspace-file-preview/reader.ts", import.meta.url),
   "utf8"
 )
-const rightPanel = readFileSync(new URL("../panels/RightPanel.tsx", import.meta.url), "utf8")
+const rightPanel = readFileSync(new URL("../panels/RightPanel.tsx", import.meta.url), "utf8").replaceAll("\r\n", "\n")
 const resourcePreviewRequestHook = readFileSync(
   new URL("../../lib/use-resource-preview-request.ts", import.meta.url),
   "utf8"
@@ -148,7 +148,7 @@ describe("persisted active file preview isolation", () => {
         expect(runInNewContext(revealCondition!, { ...scope, botDeliveryMarkdown: undefined })).toBe(inWorkspace || authorized)
       }
     }
-    const saveBody = rightPanel.match(/const saveDelivery = async \(\) => \{([\s\S]*?)\n  \}\n/)?.[1]
+    const saveBody = rightPanel.match(/const saveDelivery = async \(\) => \{([\s\S]*?)\n {2}\}\n/)?.[1]
     expect(saveBody).toBeDefined()
     let finish!: () => void
     const save = vi.fn(() => new Promise<void>(resolve => { finish = resolve }))
@@ -220,7 +220,7 @@ describe("persisted active file preview isolation", () => {
     expect(rightPanel).not.toContain("onRequestBrowserMode")
     expect(rightPanel).not.toContain("browserPreviewUrl")
     const filePreviewRequest = resourcePanelOverlay.match(
-      /const handlePreviewRequest = useCallback\(([\s\S]*?)\n  \}, \[[^\]]*\]\)/
+      /const handlePreviewRequest = useCallback\(([\s\S]*?)\n {2}\}, \[[^\]]*\]\)/
     )?.[1]
     expect(filePreviewRequest).toContain('setMode("preview")')
     expect(filePreviewRequest).not.toContain('setMode("browser")')
@@ -251,15 +251,16 @@ describe("persisted active file preview isolation", () => {
 
   it("keeps an explicit overlay file request until the drawer closes", () => {
     const handledRequest = resourcePanelOverlay.match(
-      /const clearHandledPreviewRequest = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[preview\.clear\]\)/
+      /const clearHandledPreviewRequest = useCallback\(\(\) => \{([\s\S]*?)\n {2}\}, \[clearPreview\]\)/
     )?.[1]
     const closeOverlay = resourcePanelOverlay.match(
-      /const close = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[detachBrowser, parentPreview\.clear, sidePreview\.clear\]\)/
+      /const close = useCallback\(\(\) => \{([\s\S]*?)\n {2}\}, \[detachBrowser, parentPreview\.clear, sidePreview\.clear\]\)/
     )?.[1]
 
     expect(handledRequest).toBeDefined()
     expect(handledRequest).not.toContain("setFilePreview(null)")
-    expect(handledRequest).toContain("preview.clear()")
+    expect(resourcePanelOverlay).toContain("const { clear: clearPreview } = preview")
+    expect(handledRequest).toContain("clearPreview()")
     expect(closeOverlay).toBeDefined()
     expect(closeOverlay).toContain("setFilePreview(null)")
     expect(closeOverlay).toContain("setFilePreviewThreadId(null)")
@@ -326,12 +327,15 @@ describe("persisted active file preview isolation", () => {
     expect(resourcePanelOverlay).toContain("if (!usePreviewDrawer) return null")
     expect(resourcePanelOverlay).toContain("if (!usePreviewDrawer || !drawerInScope) close()")
     const directModeSelection = resourcePanelOverlay.match(
-      /if \(standardRightPanelMounted[^\n]*\{([\s\S]*?)\n      \}/
+      /if \(standardRightPanelMounted[^\n]*\{([\s\S]*?)\n {6}\}/
     )?.[1]
     expect(directModeSelection).toContain("close()")
     expect(directModeSelection).toContain("setRightModule(nextMode)")
     expect(resourcePanelOverlay).toContain("setOpen(false)")
-    expect(resourcePanelOverlay).toContain("parentPreview.clear()")
+    expect(resourcePanelOverlay).toContain("const { clear: clearParentPreview } = parentPreview")
+    expect(resourcePanelOverlay).toContain("const { clear: clearSidePreview } = sidePreview")
+    expect(resourcePanelOverlay).toContain("clearParentPreview()")
+    expect(resourcePanelOverlay).toContain("clearSidePreview()")
     expect(resourcePanelOverlay).toMatch(
       /const close = useCallback\(\(\) => \{[\s\S]*?setOpen\(false\)[\s\S]*?detachBrowser\(\)/
     )

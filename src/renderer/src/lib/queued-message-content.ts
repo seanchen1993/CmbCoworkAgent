@@ -25,7 +25,7 @@ import {
 // live (non-queued) send composes, so a drained draft is byte-identical to typing
 // and sending it directly.
 
-export const SELECTION_REFERENCE_ERROR = "只发选段或选图时不能附带历史引用，请先移除引用。"
+export const SELECTION_REFERENCE_ERROR = "此草稿仅发送部分附件内容，不能附带历史引用。请先移除引用。"
 
 export function hasQueuedSelectionReferences(message: QueuedMessage): boolean {
   return Boolean((message.botReplyTo || message.attachmentSideReferences?.length) &&

@@ -1,3 +1,5 @@
+import { localFilePreview } from "./workspace-file-preview/local-file"
+import { canPreviewOriginal, readPreviewOriginal, sentOrigin } from "./preview-origin"
 import { createHash, randomUUID } from "node:crypto"
 import { lstatSync } from "node:fs"
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises"
@@ -259,7 +261,7 @@ export function persistMessageDocuments(threadId: string, messageId: string, vis
     AND json_extract(content_json,'$[0].attachmentLabelRanges')=?
     AND json_extract(content_json,'$[0].text')=?`, [threadId, messageId, JSON.stringify(ranges), visible])[0]?.values[0]?.[0]
   if (typeof display !== "string") return
-  const draft = owner !== undefined && inputs.files.some(file => file.previewTextKey)
+  const draft = inputs.files.some(file => file.previewOrigin || (owner !== undefined && file.previewTextKey))
     ? captureOrdinaryImageDraft(threadId, undefined, () => {}) : undefined
   const figures: PreviewFigure[] = []
   const documents = snapshotDocuments(inputs, file => draft && owner !== undefined
@@ -269,8 +271,19 @@ export function persistMessageDocuments(threadId: string, messageId: string, vis
       refs.forEach(({ id, filename }, figureIndex) => {
         figures.push({ id, filename, cardPosition, figureIndex, available: true })
       })
+    }, file => {
+      // Plain V2 rows can be unsigned. Only a verified, finalized projection
+      // can bind its exact import. Never resolve an old card to a new job.
+      if (!draft || !file.previewOrigin || !file.sourceSeal || file.draftTextToken ||
+          file.deferredDocument || file.sourceSeal !== ordinaryDocumentSeal(threadId, draft, file))
+        return undefined
+      return file.previewOrigin === sentOrigin(threadId, file.attachmentId) ? file.previewOrigin : undefined
     })
   writeDocuments(threadId, scope, messageId, display, { visual, documents }, figures)
+  for (const doc of documents) {
+    if (doc?.origin && !doc.originalView)
+      db.run("UPDATE file_job_origins SET source=json_set(source,'$.restricted',1) WHERE id=?", [doc.origin])
+  }
 }
 
 /** Only matching user rows in this fork batch inherit previews. Never copy the source scope. */
@@ -324,9 +337,7 @@ function localFigures(threadId: string, messageId: string): PreviewFigure[] {
   return local.figures
 }
 
-export async function previewMessageDocument(threadId: string, messageId: string, query: SentDocumentQuery,
-  assertCurrent: () => void): Promise<SentDocument | null> {
-  validateSentDocumentQuery(query)
+function authorizedSnapshot(threadId: string, messageId: string, assertCurrent: () => void) {
   assertCurrent()
   const row = getDb().exec(`SELECT content_json, desktop_attachment_preview, length(bot_input_projection)>0
     FROM thread_messages WHERE thread_id=? AND message_id=? AND role='user'
@@ -339,10 +350,67 @@ export async function previewMessageDocument(threadId: string, messageId: string
   const receipt = boundChatImageReceipt(threadId, messageId)
   if (snapshot.visual) {
     if (!receipt?.attachmentDelivery || receipt.source === "bot") return null
-    if (query.parentAttachmentId && !(receipt.previewImages ?? receipt.images)
-      .some(ref => ref.parentAttachmentId === query.parentAttachmentId && ref.group === query.filename)) return null
   } else if (receipt || !row[2]) return null
-  const result = readDocumentSnapshot(snapshot.documents, query)
+  return { snapshot, receipt }
+}
+
+function sendingDocument(threadId: string, submission: string) {
+  const key = imageSubmissionKey(threadId, submission)
+  return pendingImageSubmissions.has(key) || continuingImageSubmissions.has(key)
+}
+
+export async function previewMessageDocument(threadId: string, messageId: string, query: SentDocumentQuery,
+  assertCurrent: () => void): Promise<SentDocument | null> {
+  validateSentDocumentQuery(query)
+  const read = () => {
+    const row = authorizedSnapshot(threadId, messageId, assertCurrent)
+    if (!row) return
+    const { snapshot, receipt } = row
+    if (snapshot.visual && query.parentAttachmentId && !(receipt?.previewImages ?? receipt?.images ?? [])
+      .some(ref => ref.parentAttachmentId === query.parentAttachmentId && ref.group === query.filename)) return
+    const result = readDocumentSnapshot(snapshot.documents, query)
+    const card = snapshot.documents[query.position]
+    return result ? { result, origin: card?.origin, originalView: card?.originalView,
+      submission: receipt?.submissionId } : undefined
+  }
+  const first = read()
+  if (!first) return null
+  if (first.result.file.fileInfoOnly) return first.result
+  if (!await canPreviewOriginal(first.origin)) return null
+  // A message or receipt can change while the filesystem request is in flight.
+  const current = read()
+  if (!current || current.origin !== first.origin) return null
+  const { result } = current
+  if (result.file.onDemand || current.originalView) {
+    return withPreviewRead(async () => {
+      const valid = () => {
+        const latest = read()
+        return latest && latest.origin === current.origin && latest.submission === current.submission &&
+          latest.originalView === current.originalView && latest.result.file.onDemand === result.file.onDemand
+      }
+      if (!valid()) return null
+      const original = () => readPreviewOriginal(current.origin)
+      let bytes: Uint8Array
+      let check: (() => void) | undefined
+      if (result.file.onDemand) {
+        const { submission } = current
+        if (!submission) return null
+        const { restoreSentSource } = await import("./desktop-reader/controller")
+        const source = await restoreSentSource(threadId, submission, query.position + 1,
+          result.file.filename, assertCurrent, original, () => sendingDocument(threadId, submission) && !!valid())
+        bytes = source.bytes
+        check = source.check
+      } else {
+        bytes = await original()
+      }
+      if (!valid()) return null
+      const preview = await localFilePreview(result.file.filename, bytes)
+      if (!await canPreviewOriginal(current.origin) || !valid()) return null
+      check?.()
+      result.preview = preview
+      return result
+    })
+  }
   if (result && !query.parentAttachmentId) {
     const figures = localFigures(threadId, messageId).filter(ref => ref.cardPosition === query.position)
     if (figures.length) result.figures = figures.map(ref => ({ ...ref, id: "local:" + ref.id }))
@@ -1020,9 +1088,8 @@ export function getChatImageHistoryProjections(threadId: string, ids: readonly s
   for (const [id, json] of rows) {
     const record = parseStoredReceipt(json)
     const receipt = approvedHistory(record, current)
-    const key = imageSubmissionKey(threadId, receipt?.submissionId ?? String(id))
     let projected: ChatImageHistoryReceipt | null = receipt
-    if (receipt?.attachmentDelivery && !pendingImageSubmissions.has(key) && !continuingImageSubmissions.has(key)) {
+    if (receipt?.attachmentDelivery && !sendingDocument(threadId, receipt.submissionId ?? String(id))) {
       if (receipt.deliveryStatus === "pending")
         projected = { ...receipt, deliveryStatus: record.phase === "cancelled" ? "stopped-unconfirmed" : "unknown" }
       else if (!receipt.deliveryStatus && record.phase !== "awaiting")

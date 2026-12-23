@@ -564,7 +564,7 @@ import {
 } from "../agent/bot-checkpoint-resume"
 import { isManagedTransportWindow } from "../agent/managed-transport-delivery"
 import { chatAttachmentBudgetError } from "../../shared/attachment-message-parts"
-import { attachmentDisplayBlock, attachmentLabelRanges, fileInfoPositions } from "../../shared/attachment-message-v2"
+import { attachmentDisplayBlock, attachmentLabelRanges, fileInfoPositions, orderedAttachmentFiles } from "../../shared/attachment-message-v2"
 
 const MIN_CHARS_FOR_MEMORY = 200
 const MAX_STOP_HOOK_REVISIONS = 2
@@ -9810,6 +9810,12 @@ export function registerAgentHandlers(
               }
             }
           }
+          const requiredDocuments = runExecutionContext.source === "bot"
+            ? frozenAttachment?.textPlan?.selections?.filter(item => item.deferredProjection?.onDemand) ?? []
+            : desktopInputs?.files.filter(file => file.onDemand) ?? []
+          if (requiredDocuments.length && (!inlineDocuments ||
+              inlineDocuments.files.filter(file => file.unscanned).length !== requiredDocuments.length))
+            throw new Error("无法核对这批文档的读取权限，请重新添加后再试。")
           const textPlan = frozenAttachment?.textPlan
           const clipped = desktopInputs?.files.filter(file => file.truncated && !file.fileInfoOnly &&
             (!file.selection || file.selection.text === "auto")) ?? []
@@ -9821,7 +9827,7 @@ export function registerAgentHandlers(
           const attached = !!(desktopInputs?.files.length || textPlan || runExecutionContext.botAttachmentInput)
           if (!selectedTurn && (inlineDocuments || expectedReader || clipped.length || textPlan?.partial ||
               ((originalUserRequest || runExecutionContext.botDocumentQuestion) && question))) {
-            const { activeReview, reviewFiles, unavailableText } = await import("../desktop-reader/review-pages")
+            const { activeReview, reviewCurrentBatch, unavailableText } = await import("../desktop-reader/review-pages")
             const review = activeReview(question, attached, inlineDocuments?.files, () =>
               runExecutionContext.source === "bot" ? !!runExecutionContext.botDocumentHistory?.() :
                 !!getDb().exec(`SELECT 1 FROM thread_messages
@@ -9833,9 +9839,12 @@ export function registerAgentHandlers(
             if (review && !inlineDocuments && (!attached || missingText || expectedReader))
               throw new Error(unavailableText)
             if (inlineDocuments) {
-              const files = review ? reviewFiles(inlineDocuments.files, review,
-                !!(inlineDocuments.incompleteBatch || missingText)) : inlineDocuments.files
-              inlineDocuments = { ...inlineDocuments, files, fullReview: !!review, reviewQuestion: review ? question : undefined, notice: sendHookNotice }
+              const current = review && requiredDocuments.length && desktopInputs?.partsV2
+                ? orderedAttachmentFiles(desktopInputs.partsV2, desktopInputs.files) : inlineDocuments.botCurrentBatch
+              const files = review ? reviewCurrentBatch(inlineDocuments.files, review,
+                !!(inlineDocuments.incompleteBatch || missingText), current) : inlineDocuments.files
+              inlineDocuments = files.length ? { ...inlineDocuments, files, fullReview: !!review,
+                reviewQuestion: review ? question : undefined, notice: sendHookNotice } : undefined
             } else if (expectedReader) sendHookNotice(unavailableText)
           }
           repetitionRun = desktopRepetitionRun(

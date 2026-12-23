@@ -14,7 +14,12 @@ import { Input } from "@/components/ui/input"
 import { ToggleThumb } from "@/components/ui/toggle-thumb"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
-import type { BuiltinModelLockedField } from "../../../../shared/model-catalog"
+import {
+  automaticDocumentTools,
+  declaredDocumentTools,
+  type BuiltinModelLockedField,
+  type DocumentTools
+} from "../../../../shared/model-catalog"
 import {
   calculateSummarizationKeepTokens,
   calculateSummarizationTriggerTokens,
@@ -48,6 +53,7 @@ interface CustomConfig {
   topPInput: string
   topKInput: string
   imageInputLimits?: ImageInputLimits
+  documentTools?: DocumentTools
   imageInput: boolean
   inputDeclared: boolean
   interleavedThinking: boolean
@@ -90,6 +96,7 @@ interface CustomModelItem {
   topP?: number
   topK?: number
   imageInputLimits?: ImageInputLimits
+  documentTools?: DocumentTools
   inputModalities?: ("text" | "image")[]
   inputModalitiesDeclared?: boolean
   interleavedThinking?: boolean
@@ -198,6 +205,8 @@ function configFromItem(item: CustomModelItem, limits: TokenLimits): CustomConfi
     imageInput: item.inputModalities?.includes("image") === true,
     inputDeclared: item.inputModalitiesDeclared ?? Boolean(item.inputModalities?.includes("image")),
     imageInputLimits: item.imageInputLimits,
+    documentTools: item.documentTools === "image" && !item.inputModalities?.includes("image")
+      ? "text" : declaredDocumentTools(item.documentTools).documentTools,
     interleavedThinking:
       defaultInterleavedThinkingForModel(item.model) && (item.interleavedThinking ?? true),
     enableThinking: item.enableThinking === true,
@@ -428,6 +437,8 @@ export function CustomModelDialog({
     }
   }, [open])
 
+  const autoDocuments = automaticDocumentTools(config.baseUrl, config.model) !== "none"
+  const showDocumentTools = config.source === "custom" && window.api.attachmentOnDemand === true
   const selectedConfigKey = config.id ? `${config.source}:${config.id}` : ""
 
   async function selectConfigToEdit(id: string, source: "builtin" | "custom"): Promise<void> {
@@ -583,6 +594,7 @@ export function CustomModelDialog({
       } else {
         const result = await window.api.models.upsertCustomConfig({
           id: config.id,
+          ...(showDocumentTools ? declaredDocumentTools(config.documentTools) : {}),
           inputModalities: config.imageInput ? ["text", "image"] : config.inputDeclared ? ["text"] : undefined,
           // Preserve provider limits even while image input is disabled.
           imageInputLimits: config.imageInputLimits,
@@ -817,7 +829,7 @@ export function CustomModelDialog({
                   value={config.baseUrl}
                   disabled={config.source === "builtin"}
                   onChange={(e) => {
-                    setConfig((c) => ({ ...c, baseUrl: e.target.value }))
+                    setConfig((c) => ({ ...c, baseUrl: e.target.value, documentTools: c.documentTools === "none" ? "none" : undefined }))
                     setTestResult(null)
                   }}
                   placeholder="https://api.example.com/v1"
@@ -846,6 +858,7 @@ export function CustomModelDialog({
                       return {
                         ...c,
                         model: nextModel,
+                        documentTools: c.documentTools === "none" ? "none" : undefined,
                         interleavedThinking:
                           nextInterleavedDefault &&
                           (c.interleavedThinking === currentInterleavedDefault
@@ -924,6 +937,8 @@ export function CustomModelDialog({
                     onChange={(event) =>
                       setConfig({
                         ...config,
+                        documentTools: event.target.value !== "vision" && config.documentTools === "image"
+                          ? "text" : config.documentTools,
                         imageInput: event.target.value === "vision",
                         inputDeclared: event.target.value !== "undeclared"
                       })
@@ -938,6 +953,29 @@ export function CustomModelDialog({
                     <option value="vision">文字和图片</option>
                   </select>
                 </label>
+              )}
+
+              {showDocumentTools && (
+                <div className="space-y-1">
+                  <label className="flex items-center gap-2 text-sm">
+                    文档工具
+                    <select
+                      className="rounded border bg-background px-2 py-1"
+                      value={config.documentTools ?? (autoDocuments ? (config.imageInput ? "image" : "text") : "none")}
+                      onChange={(event) => setConfig({
+                        ...config,
+                        documentTools: declaredDocumentTools(event.target.value).documentTools
+                      })}
+                    >
+                      <option value="none">不启用</option>
+                      <option value="text">返回文字</option>
+                      {config.imageInput && <option value="image">返回文字和图片</option>}
+                    </select>
+                  </label>
+                  <p className="text-xs text-muted-foreground">
+                    {autoDocuments && !config.documentTools ? "已自动识别此模型的文档读取能力，可在上方关闭。" : "选用支持工具调用的模型。返回图片还需要模型支持查看工具提供的图片。"}
+                  </p>
+                </div>
               )}
 
               <details className="space-y-2" key={config.id ?? "new-model"}>

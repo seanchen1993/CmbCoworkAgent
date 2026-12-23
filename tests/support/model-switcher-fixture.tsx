@@ -59,14 +59,17 @@ type CustomModel = {
   id: string
   name: string
   inputModalities?: string[]
+  documentTools?: "text" | "image" | "none"
   imageInputLimits?: Record<string, number>
 }
 let customModels: CustomModel[] = []
 let failNextSave = false
+let attachmentOnDemand = false
 const customWrites: CustomModel[] = []
 
 const fixture = {
-  showCustomSettings(limits: Record<string, number>) {
+  showCustomSettings(limits: Record<string, number>, enabled = false) {
+    attachmentOnDemand = enabled
     customModels = [
       {
         id: "vision",
@@ -138,6 +141,7 @@ const fixture = {
 Object.assign(window, {
   modelSwitcherFixture: fixture,
   api: {
+    get attachmentOnDemand() { return attachmentOnDemand },
     routing: { setMode: store.persistRoutingMode },
     models: {
       onChanged: (listener: () => void) => {

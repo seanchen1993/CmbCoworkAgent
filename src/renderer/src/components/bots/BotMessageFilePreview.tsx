@@ -1,13 +1,9 @@
-import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { useDocumentPortal } from "@/lib/document-preview-panel"
 import { Download, Loader2 } from "lucide-react"
 import { toast } from "sonner"
-import {
-  FileViewer,
-  type OfficeFilePreviewAdapter,
-  type TextFilePreviewAdapter
-} from "@/components/tabs/FileViewer"
+import { FileViewer, type TextFilePreviewAdapter } from "@/components/tabs/FileViewer"
 import { useResourcePreviewRequest } from "@/lib/use-resource-preview-request"
 import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
 import { isHarnessPluginRunArtifactGrantFresh } from "@/lib/harness-plugin-run-artifacts"
@@ -18,18 +14,6 @@ const botJsonFilePreview: TextFilePreviewAdapter = {
   extensions: ["json"],
   component: BotJsonFilePreview,
   readBudget: { maxBytes: 1024 * 1024, maxPages: 32 }
-}
-
-const OfficePreview = lazy(() =>
-  import("./BotOfficeFilePreview").then((module) => ({ default: module.BotOfficeFilePreview }))
-)
-const botOfficeFilePreview: OfficeFilePreviewAdapter = {
-  extensions: ["docx", "xlsx"],
-  component: (props) => (
-    <Suspense fallback={<div className="p-6 text-muted-foreground">正在加载文档…</div>}>
-      <OfficePreview {...props} />
-    </Suspense>
-  )
 }
 
 type BotFilePreviewProps = {
@@ -182,7 +166,6 @@ export function BotFileDeliveryPreview({
               : `bot-message:${client.hostId}:${threadId}`}
             htmlPreviewPolicy="workspace-scripted"
             textPreview={botJsonFilePreview}
-            officePreview={botOfficeFilePreview}
           />
         </div>
       </section>

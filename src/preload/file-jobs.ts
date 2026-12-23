@@ -1,7 +1,7 @@
-import { ipcRenderer } from "electron"
+import { ipcRenderer, webUtils } from "electron"
 import { readFileJobBytes } from "../shared/read-file-job"
 import type { FileJobsApi } from "../shared/file-jobs"
-import { MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_TOTAL_BYTES } from "../shared/file-attachment"
+import { MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_BYTES } from "../shared/file-attachment"
 
 /** Keep the OS clipboard in the isolated world. The page can claim a bitmap once,
  * during a real paste, and receives its bytes only after the host reserves its size. */
@@ -21,13 +21,27 @@ export function createFileJobsBridge(): FileJobsApi {
       remove: (target,id) => ipcRenderer.invoke("file-jobs:qa-remove", target, id),
       release: ticket => ipcRenderer.invoke("file-jobs:qa-release", ticket)
     },
-    readDraftExcerpt: (scope, file) => ipcRenderer.invoke("file-jobs:read-excerpt", scope, file),
-    searchDraft: (scope, file, request) => ipcRenderer.invoke("file-jobs:search-draft", scope, file, request),
-    readDraftDocument: ticket => ipcRenderer.invoke("file-jobs:read-document", ticket),
+    previewOriginal: (ticket, scope, file) => ipcRenderer.invoke("file-jobs:preview-original", ticket, scope, file),
+    closeDraftPreview: ticket => ipcRenderer.invoke("file-jobs:close-preview", ticket),
     releaseDraftDocument: ticket => ipcRenderer.invoke("file-jobs:release-document", ticket),
     allocateDraft: (scope, files, tickets) => ipcRenderer.invoke("file-jobs:allocate", scope, files, tickets),
     releaseDraftText: tokens => ipcRenderer.invoke("file-jobs:release-text", tokens),
-    reserveJobs: (scope, items, existing) => ipcRenderer.invoke("file-jobs:reserve", scope, items, existing),
+    reserveJobs: (scope, items, existing, files) => {
+      // Only Electron-backed File objects have an OS path. A synthetic File cannot supply one.
+      let paths: string[] | undefined
+      if (files !== undefined) {
+        if (!Array.isArray(files) || !Array.isArray(items) || files.length !== items.length ||
+            files.length > MAX_ATTACHMENT_PICKER_FILES)
+          return Promise.reject(new Error("附件来源无效"))
+        paths = []
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i]
+          try { paths.push(file ? webUtils.getPathForFile(file) : "") }
+          catch { paths.push("") }
+        }
+      }
+      return ipcRenderer.invoke("file-jobs:reserve", scope, items, existing, paths)
+    },
     activateJob: ticket => ipcRenderer.invoke("file-jobs:activate", ticket),
     runJob: (ticket, bytes, maxLength, existing) => ipcRenderer.invoke("file-jobs:run", ticket, bytes, maxLength, existing),
     cancelJob: ticket => {

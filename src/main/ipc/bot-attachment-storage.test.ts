@@ -37,6 +37,7 @@ vi.mock("electron", () => ({
 }))
 vi.mock("../app-data-root", () => ({ getCmbCoworkAgentDataRoot: () => join(fixtures.root, "app") }))
 vi.mock("../storage", () => ({
+  getUserInfo: () => null,
   getDbPath: () => join(fixtures.root, "threads.sqlite"),
   getOpenworkDir: () => join(fixtures.root, "app"),
   getBuiltinRobotSettings: () => ({ enabled: false }),
@@ -121,6 +122,50 @@ beforeAll(async () => {
 afterAll(async () => {
   await db.closeDatabase()
   await rm(fixtures.root, { recursive: true, force: true })
+})
+
+it("uses full live card order for linked and detached Bot documents, never for the pixel gallery", async () => {
+  const { threadIncarnationKey } = await import("../../shared/thread-incarnation")
+  const history = await import("../bots/history-input-projection")
+  const images = await import("../bots/image-import")
+  const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
+  const ipc = { handle: (key: string, handler: Parameters<IpcMain["handle"]>[1]) => handlers.set(key, handler) } as unknown as IpcMain
+  const frame = {}
+  const sender = { mainFrame: frame, isDestroyed: () => false }
+  const window = { webContents: sender, isDestroyed: () => false } as unknown as import("electron").BrowserWindow
+  const event = { sender, senderFrame: frame } as unknown as IpcMainInvokeEvent
+  const threadId = "linked-document-pixels"
+  const row = db.createThread(threadId, { workspacePath: fixtures.workspace })
+  const request = { threadId, messageId: "mixed", workspacePath: fixtures.workspace,
+    incarnation: threadIncarnationKey(captureThreadIncarnation(row)) }
+  registerWorkspaceFilePreviewHandlers(ipc, () => window)
+  const read = (id: string) => handlers.get("workspace:previewMessageFigures")!(event, request,
+    { kind: "full", ids: [id] })
+  const image = { id: "single", botId: "b", file: { filename: "i.png", mimeType: "image/png", size: 1, filePath: "" } }
+  const doc = { ...image, id: "word", file: { ...image.file, filename: "w.docx" } }
+  const selection = vi.spyOn(history, "historicalMessageImageSelection")
+    .mockReturnValue({ botId: "b", workId: "w", ids: [image.id] })
+  const gallery = vi.spyOn(history, "historicalMessageImageInputs").mockReturnValue([image])
+  const documents = vi.spyOn(history, "historicalMessageDocumentInputs").mockReturnValue([image, doc])
+  const pixels = vi.spyOn(images, "previewBotFigures").mockResolvedValue([])
+  const open = vi.spyOn(images, "previewBotDocument").mockResolvedValue(null)
+  const view = (position: number) => handlers.get("workspace:previewMessageDocument")!(event, request,
+    { position, filename: doc.file.filename })
+  try {
+    await view(1)
+    const lookup = open.mock.calls[0][0]
+    expect(lookup()).toEqual([image, doc])
+    documents.mockReturnValue([])
+    expect(lookup()).toEqual([])
+    await read("single")
+    expect(pixels.mock.calls[0][0]()).toEqual([image])
+    selection.mockReturnValue(undefined)
+    documents.mockReturnValue([doc])
+    await view(0)
+    expect(open.mock.calls[1][0]()).toEqual([doc])
+  } finally {
+    for (const spy of [selection, gallery, documents, pixels, open]) spy.mockRestore()
+  }
 })
 
 async function createFileJobStorage() {
@@ -215,6 +260,51 @@ it("binds Bot file jobs to the workspace and removes only the cancelled selectio
     expect((await pending).filename).toBe("slow-job.txt")
     await invoke("accept", slow)
   } finally { close(); await host.stop(); database.close() }
+})
+
+it("keeps deferred Bot drafts outside the library, even for @file, and discards cancelled private inputs", async () => {
+  const { database, store, host, invoke, close } = await createFileJobStorage()
+  const old = process.env.CMB_ATTACHMENT_ON_DEMAND
+  try {
+    process.env.CMB_ATTACHMENT_ON_DEMAND = "1"
+    await mkdir(join(fixtures.root, "app"), { recursive: true })
+    const bot = store.create({ name: "Private", color: "#123456", instructions: "", modelRef: null })
+    db.createThread(bot.threadId, { workspacePath: fixtures.workspace })
+    const scope = { kind: "bot", botId: bot.id, threadId: bot.threadId, fairText: true, entry: "bot-private" }
+    const budget = { count: 0, bytes: 0, chars: 0, images: 0 }
+    const original = join(fixtures.workspace, "bad.txt")
+    await writeFile(original, "BEFORE")
+    const before = await readdir(fixtures.workspace, { recursive: true })
+    const [draft, info] = await invoke("reserve", scope, [
+      { attachmentId: "source", attempt: 1, source: { kind: "workspace", filePath: "bad.txt" } },
+      { attachmentId: "info", attempt: 1, source: { kind: "bytes", filename: "unknown.bin", size: 6 } }
+    ], budget)
+    await invoke("activate", draft)
+    // The fixture parser rejects bad.txt. Registration must never invoke it.
+    const source = await invoke("run", draft, undefined, 0)
+    expect(source).toMatchObject({ filePath: "", deferredDocument: true, content: "" })
+    await invoke("activate", info)
+    const meta = await invoke("run", info, new TextEncoder().encode("SECRET").buffer)
+    expect(meta).toMatchObject({ size: 6, fileInfoOnly: true, content: "" })
+    const [snapshot, placeholder] = store.inputFiles(bot.id, [source.botInputId, meta.botInputId])
+    expect((await stat(placeholder.file.filePath)).size).toBe(0)
+    expect(snapshot.file.filePath.startsWith(join(fixtures.root, "app", "bot-image-inputs") + sep)).toBe(true)
+    expect(await readdir(fixtures.workspace, { recursive: true })).toEqual(before)
+    await writeFile(original, "AFTER!")
+    expect(await readFile(snapshot.file.filePath, "utf8")).toBe("BEFORE")
+    await invoke("cancel", info)
+    await invoke("cancel", draft)
+    for (const item of [snapshot, placeholder])
+      await expect(stat(item.file.filePath)).rejects.toMatchObject({ code: "ENOENT" })
+    expect(await readFile(original, "utf8")).toBe("AFTER!")
+    await rm(original)
+  } finally {
+    if (old === undefined) delete process.env.CMB_ATTACHMENT_ON_DEMAND
+    else process.env.CMB_ATTACHMENT_ON_DEMAND = old
+    close()
+    await host.stop()
+    database.close()
+  }
 })
 
 it("reopens durable Bot job preparations and retains only adopted inputs or changed physical files", async () => {

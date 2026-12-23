@@ -364,10 +364,10 @@ export function registerWorkspaceFilePreviewHandlers(
       await import("../bots/history-input-projection")
     const selection = () => historicalMessageImageInputs(request.threadId, assertCurrent(), request.messageId)
     const historical = () => historicalMessageImageSelection(request.threadId, assertCurrent(), request.messageId)
+    const inputs = () => historicalMessageDocumentInputs(request.threadId, assertCurrent(), request.messageId)
     if (document) {
       const { validateSentDocumentQuery } = await import("../attachment-preview")
       validateSentDocumentQuery(document)
-      const inputs = () => historicalMessageDocumentInputs(request.threadId, assertCurrent(), request.messageId)
       if (inputs().length) {
         const { previewBotDocument } = await import("../bots/image-import")
         return previewBotDocument(inputs, document)

@@ -1473,6 +1473,29 @@ describe("frozen Bot attachment delivery", () => {
     } finally { f.db.close() }
   })
 
+  it.each(["cancelled", "interrupted"] as const)(
+    "keeps a confirmed %s attachment out of the next turn's stopped-task preview", state => {
+      const { store, b, db } = fixture()
+      try {
+        const file = store.retainInputFile(b.id, report, "/private/report.docx")
+        const ids = [file.botInputId!]
+        const message = buildAttachmentMessageParts([file]).attachmentModelBlocks.trim()
+        const recipients = store.preflightAttachments({ botId: b.id, inputIds: ids, userText: "" })
+        const task = store.enqueue({ botId: b.id, requestId: "confirmed", inputFileIds: ids,
+          message, attachmentSubmission: { userText: "", recipients } })
+        store.transition(task.id, "running")
+        store.recordPreparedInput(task.id, message)
+        store.attachmentTransportEvent(task.id, "attempt")
+        store.attachmentTransportEvent(task.id, "confirmed")
+        store.transition(task.id, state)
+        const next = store.enqueue({ botId: b.id, requestId: "followup", message: "hello" })
+        expect(store.stoppedTaskContext(next.id)).toEqual([
+          { taskId: task.id, state, source: "user", messagePreview: "" }
+        ])
+      } finally { db.close() }
+    }
+  )
+
   it.each(["unknown", "stopped-unsent", "stopped-unconfirmed", "rejected"] as const)(
     "separates private outbox ownership from the transport receipt after %s", outcome => {
     const f = fixture()

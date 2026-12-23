@@ -10,6 +10,7 @@ import { botInputImageCount, hasBotInputImages, isBotImageInput, type BotInputFi
 export { botImageMime, hasBotInputImages, isBotImageInput } from "../../shared/bots/input-files"
 import {
   attachmentFileByteLimit,
+  displayedFigureNumber,
   attachmentSourceBudgetError,
   MAX_CHAT_IMAGE_REFERENCES,
   type SubmittedChatImage
@@ -17,6 +18,7 @@ import {
 import { stageChatImage, holdBotImageStage, chatImageIdForKey } from "../chat-images"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import { inputFileSnapshot, retainedInputFileIds } from "./input-files"
+import { readRestrictedImages } from "./restricted-input"
 import { parseSkillUseBlock, SKILL_USE_TAG_NAME } from "../../shared/skill-use-block"
 
 export function literalBotSkillMarker(text: string): string {
@@ -149,26 +151,26 @@ export async function prepareBotInputImages(
   const refs: SubmittedChatImage[] = []
   for (const file of files) {
     signal.throwIfAborted()
-    const { path, directory, digest } = inputFileSnapshot(file)
-    const opened = await openStableFileHandle(directory, path)
+    const { path, directory, digest, restricted } = inputFileSnapshot(file)
+    const opened = restricted ? undefined : await openStableFileHandle(directory, path)
     try {
-      const bytes = await readStableFileHandleBounded(opened, attachmentFileByteLimit(file.file.filename), signal)
-      if (bytes.byteLength !== file.file.size || createHash("sha256").update(bytes).digest("hex") !== digest)
+      const bytes = opened &&
+        await readStableFileHandleBounded(opened, attachmentFileByteLimit(file.file.filename), signal)
+      if (bytes && (bytes.byteLength !== file.file.size || createHash("sha256").update(bytes).digest("hex") !== digest))
         throw new Error("图片原件已变化，请重新选择")
       signal.throwIfAborted()
       const direct = isBotImageInput(file)
-      const input = Uint8Array.from(bytes).buffer
-      const images = direct ? [{ index: 0, name: file.file.filename, filename: file.file.filename, bytes: input }]
+      const input = bytes && Uint8Array.from(bytes).buffer
+      const images = direct && input ? [{ index: 0, name: file.file.filename, filename: file.file.filename, bytes: input }]
         : await (async () => {
-            const [{ getFileAttachmentParserClient }, { documentImageLabel }] = await Promise.all([
-              import("../file-attachment-parser/client"), import("../document-attachment-images")
-            ])
-            const key = "bot-visual:" + botStageKey(task, file)
-            const client = getFileAttachmentParserClient()
+            const { documentImageLabel } = await import("../document-attachment-images")
             const read = botFigureRead(file.attachment, botInputImageCount(file))
             const page = read.page
-            const parsed = await client.parse({ kind: "bytes", fileName: file.file.filename, bytes: input,
-              ...read.options }, undefined, key, page ?? true, signal)
+            const parsed = input
+              ? await (await import("../file-attachment-parser/client")).getFileAttachmentParserClient()
+                .parse({ kind: "bytes", fileName: file.file.filename, bytes: input,
+                  ...read.options }, undefined, "bot-visual:" + botStageKey(task, file), page ?? true, signal)
+              : { documentImages: await readRestrictedImages(file, signal) }
             if (parsed.documentImages?.length !== botInputImageCount(file) ||
                 (page && parsed.documentImages.some((image, index) =>
                   image.index !== index || page.sources[index] !== image.sourceIndex)))
@@ -176,7 +178,9 @@ export async function prepareBotInputImages(
             return parsed.documentImages.map(image => ({
               ...image, name: "embedded" + image.extension,
               filename: documentImageLabel(file.file.filename.slice(0, 430),
-                (file.attachment?.selection?.figures[image.index] ?? image.index + 1) - 1) + "（" + file.id + "）"
+                (file.attachment?.wordDrawingOrder || file.attachment?.documentFigureNumbers
+                  ? displayedFigureNumber(file.attachment, image.index)
+                  : file.attachment?.selection?.figures[image.index] ?? image.index + 1) - 1) + "（" + file.id + "）"
             }))
           })()
       for (const image of images) {
@@ -191,7 +195,7 @@ export async function prepareBotInputImages(
           ...(parts ? { layoutVersion: 2 as const } : {}) })
       }
     } finally {
-      await opened.handle.close()
+      await opened?.handle.close()
     }
   }
   return refs

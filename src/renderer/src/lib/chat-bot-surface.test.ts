@@ -175,6 +175,19 @@ describe("replacing a text-only Bot draft attachment", () => {
     }
   })
 
+  it("keeps the replacement proof on the same live card and rejects a changed editor position", async () => {
+    const f = fixture()
+    const excerpt = { ...original, attachmentId: crypto.randomUUID() }
+    const live = { ...selected, attachmentId: excerpt.attachmentId, deferredDocument: true as const,
+      filePath: "", content: "", botDocumentVersion: 2 as const }
+    f.draft.draftAttachments = [excerpt]
+    await f.add(async () => [{ ...live, attachmentId: crypto.randomUUID() }], excerpt)
+    expect(f.setAttachments).not.toHaveBeenCalled()
+    expect(f.setError).toHaveBeenCalledWith(expect.stringContaining("位置已变化"))
+    await f.add(async () => [live], excerpt)
+    expect(f.setAttachments.mock.calls[0][0][0]).toBe(live)
+  })
+
   it("retains the original on cancellation, failure, concurrent draft edits or conversation switch", async () => {
     const f = fixture()
     await f.add(async () => [], original)

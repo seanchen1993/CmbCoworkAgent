@@ -31,6 +31,7 @@ const fixture = vi.hoisted(() => ({
   getGroupMember: vi.fn(),
   getGroup: vi.fn(),
   getWork: vi.fn(),
+  workspaceMentionEndpoint: vi.fn(),
   imGateway: { binding: vi.fn() },
   initializeWorkThread: vi.fn(),
   prepare: vi.fn(),
@@ -68,6 +69,7 @@ vi.mock("../bots/paths", () => ({
 }))
 vi.mock("../bots/workspace-file", () => ({ resolveBotWorkspaceFile: fixture.resolve }))
 vi.mock("../bots/file-copy", () => ({
+  botImportFilename: (name: string) => name,
   botImportDestination: fixture.destination,
   copyBotFile: fixture.copy,
   exportBotFile: fixture.exportCopy,
@@ -87,6 +89,13 @@ vi.mock("../workspace-file-scan/manager", () => ({
   readWorkspaceFileScanPage: fixture.page,
   cancelWorkspaceFileScan: fixture.cancel,
   cancelWorkspaceFileScansForOwner: vi.fn()
+}))
+// The origin registry has its own stable-handle integration tests. Keep a
+// separate, observable boundary here for ownership and digest failures.
+vi.mock("../preview-origin", () => ({
+  botOrigin: (id: string) => "original:" + id,
+  canPreviewOriginal: async () => true,
+  readPreviewOriginal: (id: string) => fixture.stableRead(id)
 }))
 vi.mock("../services/stable-file-handle", () => ({
   openStableFileHandle: fixture.stableOpen,
@@ -224,7 +233,7 @@ it("checks the desktop window and revalidates group ownership before returning m
   await expect(invoke("read-group-message-images", "g", "msg")).rejects.toThrow("已变更")
 })
 
-it("reads one exact sent document in display order, preserving parser anchors but no private fields", async () => {
+it("reads one exact original in display order, without model parsing or private fields", async () => {
   const root = await mkdtemp(join(tmpdir(), "bot-sent-document-"))
   try {
     const image = Buffer.from(await pngBytes()).toString("base64")
@@ -241,12 +250,6 @@ it("reads one exact sent document in display order, preserving parser anchors bu
     fixture.groupMessageImageInputs.mockReturnValue(files)
     fixture.desktopMessagePreviewInputs.mockReturnValue(files)
     fixture.stableRead.mockResolvedValue(bytes)
-    const { parseFileBytes } = await import("../file-parser")
-    fixture.parse.mockImplementation(async (source, limit, _lane, images, _signal, capture) => {
-      const parsed = await parseFileBytes(source.fileName, source.bytes, limit, images, false, undefined, source)
-      capture({ ...parsed, sourceSeal: "private" })
-      return parsed
-    })
     const query = { position: 1, filename, parentAttachmentId: "second" }
     const group = { kind: "group-message", groupId: "g", messageId: "msg" }
     const work = { kind: "message", botId: "b", messageId: "msg", workId: "w" }
@@ -268,10 +271,12 @@ it("reads one exact sent document in display order, preserving parser anchors bu
       { kind: "manifest" }) as unknown[]
     expect(draft[0]).not.toHaveProperty("cardPosition")
     const result = await invoke("preview-document", group, query) as { file: FileAttachment }
-    expect(result).toEqual({ file: { ...file, filePath: "", content: expect.stringMatching(/before.*【图 1】.*after/s),
-      figureAnchors: [{ index: 0, start: expect.any(Number), end: expect.any(Number) }], truncated: false } })
-    const [anchor] = result.file.figureAnchors!
-    expect(result.file.content.slice(anchor.start, anchor.end)).toBe("【图 1】")
+    expect(result).toEqual({
+      file: { ...file, filePath: "", content: "old excerpt", truncated: true },
+      preview: { text: bytes.toString(), truncated: false }
+    })
+    expect(fixture.stableRead).toHaveBeenCalledWith("original:second")
+    expect(fixture.parse).not.toHaveBeenCalled()
     expect(fixture.groupMessageImageInputs).toHaveBeenCalledWith("g", "msg", "document")
     expect(await invoke("preview-document", work, query)).toEqual(result)
     expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "msg", "w", "document")
@@ -281,10 +286,54 @@ it("reads one exact sent document in display order, preserving parser anchors bu
     await expect(invoke("preview-document", work, query)).rejects.toThrow("无法读取消息文档，请稍后重试")
     expect(await invoke("preview-document", work, query)).toEqual(result)
     fixture.stableRead.mockResolvedValueOnce(Buffer.alloc(bytes.length))
-    await expect(invoke("preview-document", work, query)).rejects.toThrow("无法读取消息文档")
-    attachment.embeddedImageSources = [1]
     await expect(invoke("preview-document", work, query)).resolves.toBeNull()
+    // Model-only image indices have no effect on the independent original.
+    attachment.embeddedImageSources = [1]
+    expect(await invoke("preview-document", work, query)).toEqual(result)
+    receipt.blockHash = "invalid"
+    await expect(invoke("preview-document", work, query)).rejects.toThrow("无法读取消息文档")
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it("binds the Bot original to its owner and denies obsolete pixel identifiers", async () => {
+  const storage = await import("../storage")
+  const owner = vi.spyOn(storage, "getUserInfo").mockReturnValue(null)
+  const root = await mkdtemp(join(tmpdir(), "sent-bot-private-"))
+  try {
+    const { botReaderOwner } = await import("../bots/attachment-delivery")
+    const bytes = Buffer.from("secret")
+    const dir = join(root, ".bot-deliveries", createHash("sha256").update(bytes).digest("hex"))
+    await mkdir(dir, { recursive: true })
+    const filename = "example.txt", id = "input-11111111-1111-1111-1111-111111111111"
+    const file = { filename, filePath: join(dir, filename), size: bytes.length, mimeType: "application/octet-stream" }
+    await writeFile(file.filePath, bytes)
+    const attachment: FileAttachment = { ...file, filePath: "", content: "", truncated: false,
+      onDemand: true, botDocumentVersion: 2, botInlineReader: botReaderOwner()!(id), botInputId: id,
+      selectionEntry: "bot-group", selection: { entry: "bot-group", text: "auto", figures: [], inline: true },
+      fairText: true }
+    const receipt = { id, file, attachment, blockHash: inputAttachmentHash(attachment) }
+    fixture.groupMessageImageInputs.mockImplementation((_id, _msg, purpose) =>
+      purpose === "document" ? [receipt] : [])
+    fixture.stableRead.mockResolvedValue(bytes)
+    const scope = { kind: "group-message", groupId: "group", messageId: "message" }
+    const invoke = register()
+    expect(await invoke("preview-figures", scope, { kind: "manifest" })).toEqual([])
+    const doc = await invoke("preview-document", scope, { position: 0, filename }) as
+      import("../../shared/attachment-preview").SentDocument
+    expect(doc.preview).toEqual({ text: "secret", truncated: false })
+    expect(doc.figures).toBeUndefined()
+    expect(fixture.parse).not.toHaveBeenCalled()
+    const query = { kind: "thumbnail", ids: ["bot-source:0:0"] }
+    await expect(invoke("preview-figures", scope, query)).rejects.toThrow("不属于")
+    const reads = fixture.stableRead.mock.calls.length
+    owner.mockReturnValue({ sapId: "new" })
+    await expect(invoke("preview-figures", scope, query)).rejects.toThrow("不属于")
+    await expect(invoke("preview-document", scope, { position: 0, filename })).rejects.toThrow("当前用户")
+    expect(fixture.stableRead).toHaveBeenCalledTimes(reads)
+  } finally {
+    owner.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 it("rejects excerpt-only and unbound originals and never reads metadata-only files", async () => {
@@ -1410,6 +1459,84 @@ it("checks selected source sizes before copying a batch and accepts the expanded
   expect(fixture.copy).not.toHaveBeenCalled()
   expect(fixture.retainImageSelection).not.toHaveBeenCalled()
 })
+
+it.each(["bot-private", "bot-group", "bot-new"] as const)(
+  "registers %s as a private deferred input without a parser, workspace copy or preflight", async entry => {
+    const leases = await import("./thread-run-mutation-lock")
+    const jobs = await import("../file-jobs")
+    const recovery = await import("../bots/file-job-recovery")
+    const storage = await import("../storage")
+    const { botReaderOwner } = await import("../bots/attachment-delivery")
+    const root = await mkdtemp(join(tmpdir(), "bot-deferred-job-"))
+    const old = process.env.CMB_ATTACHMENT_ON_DEMAND
+    const acquire = vi.spyOn(leases, "requireThreadMutationLease")
+      .mockReturnValue({ threadId: "private-b" } as import("./thread-run-mutation-lock").ThreadMutationLease)
+    const current = vi.spyOn(leases, "isThreadMutationLeaseCurrent").mockReturnValue(true)
+    const user = vi.spyOn(storage, "getUserInfo").mockReturnValue(null)
+    const capture = vi.spyOn(jobs, "registerBotFileJobAdapter")
+    const inputId = "input-11111111-1111-1111-1111-111111111111"
+    const prepare = vi.spyOn(recovery, "prepareBotFileJob")
+      .mockImplementation(async (_token, storage, name, bytes) => ({
+        inputId, size: bytes.byteLength, path: name, editableId: "", snapshot: join(storage, name),
+        staging: "", publish: async check => check()
+      }))
+    try {
+      process.env.CMB_ATTACHMENT_ON_DEMAND = "1"
+      fixture.dataRoot.mockReturnValue(root)
+      fixture.retainImageSelection.mockImplementation((_bot, _group, _work, inputs) =>
+        inputs.map((input: { attachment: FileAttachment }) => ({ ...input.attachment, botInputId: inputId })))
+      const invoke = register()
+      const groupId = entry === "bot-group" ? "g" : undefined
+      const threadId = groupId ? "group-g-b" : "private-b"
+      const frame = {}
+      const adapter = capture.mock.calls[0][0]({ kind: "bot", botId: "b", entry, fairText: true, groupId, threadId },
+        { sender: { mainFrame: frame }, senderFrame: frame } as unknown as import("electron").IpcMainInvokeEvent)
+      expect(adapter.deferDocuments).toBe(true)
+      const add = async (filename: string, content: string) => {
+        const bytes = new TextEncoder().encode(content)
+        return adapter.run({ filename, bytes: bytes.buffer, maxLength: 100, jobToken: "job",
+          fairText: true, selectionEntry: entry, assertCurrent: adapter.assertCurrent,
+          signal: new AbortController().signal, item: { attachmentId: filename, attempt: 1,
+            source: { kind: "bytes", filename, size: bytes.length } } })
+      }
+      for (const filename of ["a.txt", "b.docx", "c.pptx", "d.pdf", "e.xlsx", "noext"]) {
+        const card = await add(filename, "PRIVATE")
+        const readerId = filename === "b.docx" ? inputId + "\0word-text-2" : inputId
+        expect(card).toMatchObject({ filename, size: 7, content: "", filePath: "", botDocumentVersion: 2,
+          deferredDocument: true, botInlineReader: botReaderOwner()!(readerId), selectionEntry: entry,
+          selection: { entry, text: "auto", figures: [] }, botInputId: inputId })
+        expect(card.embeddedImageCount).toBeUndefined()
+        expect(fixture.retainImageSelection.mock.calls.at(-1)![3][0].attachment.selection).toBeUndefined()
+      }
+      const info = await add("dump.bin", "PRIVATE")
+      expect(info).toMatchObject({ fileInfoOnly: true, size: 7, filePath: "" })
+      expect(info).not.toHaveProperty("deferredDocument")
+      expect(prepare.mock.calls.at(-1)![3].byteLength).toBe(0)
+      for (const [, storage, , , options] of prepare.mock.calls) {
+        expect(storage).toBe(join(await realpath(root), "bot-image-inputs"))
+        expect(options).toEqual({ privateInput: true, editable: false })
+      }
+      if (entry === "bot-private") {
+        await expect(invoke("attach-workspace", "b", threadId, "dir/note.txt", 0, undefined, true))
+          .resolves.toMatchObject({ deferredDocument: true, chars: 0, size: 12 })
+        expect(fixture.stableRead).not.toHaveBeenCalled()
+      }
+      expect(fixture.parse).not.toHaveBeenCalled()
+      expect(fixture.copy).not.toHaveBeenCalled()
+      process.env.CMB_ATTACHMENT_ON_DEMAND = "0"
+      expect(() => adapter.assertCurrent()).toThrow("授权已变化")
+    } finally {
+      if (old === undefined) delete process.env.CMB_ATTACHMENT_ON_DEMAND
+      else process.env.CMB_ATTACHMENT_ON_DEMAND = old
+      acquire.mockRestore()
+      current.mockRestore()
+      user.mockRestore()
+      capture.mockRestore()
+      prepare.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+)
 
 it("refuses an over-budget Bot workspace mention before reading any document bytes", async () => {
   const leases = await import("./thread-run-mutation-lock")

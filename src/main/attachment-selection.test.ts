@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from "vitest"
-import { hasNarrowedAttachmentSelection } from "../shared/attachment-selection"
+import { MAX_DRAFT_PREVIEW_CHARS } from "./file-attachment-parser/protocol"
+import { attachmentSelectionSchema, hasNarrowedAttachmentSelection } from "../shared/attachment-selection"
 import { compileAttachmentMessageV2 } from "../shared/attachment-message-v2"
-import { planAttachmentDelivery } from "../shared/attachment-delivery"
+import { planAttachmentDelivery, summarizeAttachmentFiles } from "../shared/attachment-delivery"
+import { draftDocumentParts } from "../shared/draft-document-parts"
 import type { FileAttachment } from "../shared/file-attachment"
 import { DraftTextCandidates } from "./draft-text-candidates"
 import { draftExcerpts } from "./draft-excerpts"
+import { PendingDocumentPreviews, readDocumentSnapshot, snapshotDocuments } from "./sent-document"
 
 const report: FileAttachment = {
   filename: "report.docx", filePath: "private", attachmentId: "file", size: 30,
@@ -25,6 +28,22 @@ describe("basic attachment selections", () => {
     ({ ...draft, selection: { entry: "project" as const, figures, text } })
   const send = (file: FileAttachment, budget = 100) =>
     jobs.allocate(3, "draft", [file], budget, seal)[0]
+
+  it("bounds thread preview offsets separately from selection length and legacy Bot offsets", () => {
+    const valid = (entry: string, start: number, end: number) =>
+      attachmentSelectionSchema.safeParse({ entry, text: { start, end }, figures: [] }).success
+    const last = MAX_DRAFT_PREVIEW_CHARS
+    for (const entry of ["ordinary", "project", "feature"]) {
+      expect(valid(entry, last - 96_000, last)).toBe(true)
+      expect(valid(entry, last - 96_001, last)).toBe(false)
+      expect(valid(entry, last, last + 1)).toBe(false)
+    }
+    for (const entry of ["bot-private", "bot-group", "bot-new"]) {
+      expect(valid(entry, 95_999, 96_000)).toBe(true)
+      expect(valid(entry, 96_000, 96_001)).toBe(false)
+    }
+    expect(() => send(choose({ start: 96_000, end: 96_001 }))).toThrow()
+  })
 
   it("isolates explicit selections while keeping automatic and full coordinator turns unchanged", () => {
     const ordinary = [report, choose("auto"), choose("all", [1, 2])]
@@ -64,6 +83,101 @@ describe("basic attachment selections", () => {
     expect(() => send(choose("all", [2]))).toThrow("不一致")
     expect(() => send(choose("all"))).toThrow("不一致")
     expect(send(choose("all", [1, 2])).embeddedImages).toHaveLength(2)
+  })
+
+  it("keeps the original Word number on selected images without retaining other drawings in history", () => {
+    const source: FileAttachment = {
+      ...report,
+      content: report.content.replace("【图 2】", "【图 4】"),
+      wordDrawingOrder: [null, "EMF", "尺寸超限", null],
+      embeddedImageSources: [0, 3]
+    }
+    const preview = jobs.preview(3, "draft", source, 3, seal)
+    const selected = send({ ...preview, selection: { entry: "project", text: "none", figures: [2] } })
+    expect(selected).toMatchObject({
+      content: "", selectionLocation: "不含正文 · 图 4", wordDrawingOrder: source.wordDrawingOrder,
+      documentFigureNumbers: [4], embeddedImageSources: [3], embeddedImages: [{ id: "blue" }]
+    })
+    const scope = planAttachmentDelivery([selected], "", { capability: "vision", modelId: "vision" })
+    expect(summarizeAttachmentFiles([selected], scope)[0]).toMatchObject({
+      selectionLocation: "不含正文 · 图 4", imageCount: 1
+    })
+    expect(() => send({ ...preview, selection: { entry: "project", text: "none", figures: [4] } }))
+      .toThrow("不一致")
+    const chosen: FileAttachment = {
+      ...jobs.preview(3, "draft", source, 100, seal),
+      selection: { entry: "project", text: "none", figures: [2] }
+    }
+    expect(() => send({ ...chosen, wordDrawingOrder: [null, "EMF"] })).toThrow("不一致")
+    expect(() => send({ ...chosen, documentFigureNumbers: [1, 2] })).toThrow("不一致")
+
+    const snapshots = snapshotDocuments({ files: [selected], userText: "", allowTextOnly: false })
+    const query = { position: 0, filename: source.filename, parentAttachmentId: "blue" }
+    const history = readDocumentSnapshot(JSON.parse(JSON.stringify(snapshots)), query)
+    expect(history?.file).toEqual({
+      filename: report.filename, mimeType: report.mimeType, size: report.size, filePath: "",
+      content: "", truncated: true, documentFigureNumbers: [4], selectionLocation: "不含正文 · 图 4"
+    })
+    expect(readDocumentSnapshot(snapshots, { ...query, parentAttachmentId: "red" })).toBeNull()
+    const prose = send({ ...preview, selection: { entry: "project", text: { start: 0, end: 3 }, figures: [] } })
+    const restricted = snapshotDocuments({ files: [prose], userText: "", allowTextOnly: false })[0]!.file
+    expect(restricted.wordDrawingOrder).toBeUndefined()
+    expect(restricted.documentFigureNumbers).toBeUndefined()
+  })
+
+  it("reopens sent cards by their displayed name without carrying delivery proofs into history", () => {
+    const filename = "memo\u202etxt.docx"
+    const direct = { ...report, filename, deferredDelivery: "private-proof",
+      embeddedImages: undefined, figureAnchors: undefined, content: "direct" }
+    const visible = compileAttachmentMessageV2(parts, [direct]).displayMessage.slice("📎 ".length)
+    expect(visible).toBe("memotxt.docx")
+    const files = [direct, { ...direct, filename: visible, content: "other" },
+      { ...direct, onDemand: true as const, content: "" }, { ...report, filename }]
+    const saved = JSON.stringify(snapshotDocuments({ files, userText: "", allowTextOnly: false }))
+    expect(saved).not.toContain("private-proof")
+    const snapshots = JSON.parse(saved)
+    const query = { position: 0, filename: visible }
+    expect(readDocumentSnapshot(snapshots, query)?.file.content).toBe("direct")
+    expect(readDocumentSnapshot(snapshots, { ...query, filename })?.file.content).toBe("direct")
+    expect(readDocumentSnapshot(snapshots, { ...query, position: 1 })?.file.content).toBe("other")
+    expect(readDocumentSnapshot(snapshots, { ...query, position: 2 })?.file.onDemand).toBe(true)
+    expect(readDocumentSnapshot(snapshots, { ...query, filename: "other" })).toBeNull()
+    expect(readDocumentSnapshot(snapshots, { ...query, parentAttachmentId: "red" })).toBeNull()
+    const legacy = { ...query, position: 3, parentAttachmentId: "red" }
+    expect(readDocumentSnapshot(snapshots, legacy)).toBeNull()
+    expect(readDocumentSnapshot(snapshots, { ...legacy, filename })?.file.content).toBe(report.content)
+  })
+
+  it("recovers Word anchors in both the automatic preview and the text-only fallback", () => {
+    const source: FileAttachment = {
+      ...report, content: report.content.replace("【图 2】", "【图 4】"),
+      wordDrawingOrder: [null, "EMF", "尺寸超限", null]
+    }
+    const pending = new PendingDocumentPreviews()
+    const draft = jobs.preview(3, "draft", source, 3, seal)
+    const [automatic] = jobs.allocate(3, "draft", [
+      { ...draft, selection: { entry: "project", text: "auto", figures: [] } }
+    ], 100, seal, false, false, pending, undefined, { threadId: "t", check: vi.fn() })
+    const inputs = { files: [automatic], userText: "", allowTextOnly: false }
+    const snapshots = snapshotDocuments(inputs, file => pending.take(3, file, seal))
+    const local = readDocumentSnapshot(snapshots, { position: 0, filename: report.filename })!.file
+    expect(local.wordDrawingOrder).toEqual(source.wordDrawingOrder)
+    expect(draftDocumentParts(local, 2).parts).toEqual(["头🙂", 0, "中", 1, "尾【图 1】"])
+
+    const [selected] = jobs.allocate(3, "draft", [
+      { ...draft, selection: { entry: "project", text: { start: 8, end: 15 }, figures: [2] } }
+    ], 100, seal, false, true)
+    expect(selected).toMatchObject({ content: "中尾", previewFigureOffsets: [[0, 1]] })
+    const fallback = snapshotDocuments({ ...inputs, files: [selected] })[0]!.file
+    expect(fallback.content).toBe("中【图 4】尾")
+    expect(draftDocumentParts(fallback, 1).parts).toEqual(["中", 0, "尾"])
+  })
+
+  it("uses a verified compact selection in presentation only for a document without gaps", () => {
+    const selected = send(choose("none", [2]))
+    expect(selected.documentFigureNumbers).toBeUndefined()
+    const snapshot = snapshotDocuments({ files: [selected], userText: "", allowTextOnly: false })
+    expect(snapshot[0]?.file.documentFigureNumbers).toEqual([2])
   })
 
   it("retains A2 delivery only for a verified image-only document", () => {

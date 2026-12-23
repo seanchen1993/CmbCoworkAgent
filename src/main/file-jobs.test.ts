@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite"
+import { createHash } from "node:crypto"
 import { NativeSqliteAdapter } from "./db/native-sqlite-adapter"
 import { initializeFileJobReceipts } from "./db/file-job-receipts"
 import type { DraftSearchResult, FileJobTicket } from "../shared/file-jobs"
@@ -8,7 +9,8 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { visualDocx } from "../../tests/support/document-attachment-fixtures.mjs"
+import * as capabilities from "./models/document-tools"
+import { mixedWordDrawings, visualDocx, visualXlsx } from "../../tests/support/document-attachment-fixtures.mjs"
 import { initializeDraftSelection } from "../renderer/src/lib/draft-selection"
 import { botAttachmentSelections } from "../shared/attachment-selection"
 import { selectedBotFiles } from "./bots/attachment-delivery"
@@ -17,10 +19,11 @@ import * as images from "./chat-images"
 import { getFileAttachmentParserClient } from "./file-attachment-parser/client"
 import { parseFileBytes } from "./file-parser"
 import * as delivery from "./ordinary-attachment-delivery"
+import * as storage from "./storage"
 import * as workspace from "./workspace-chat-image"
 import { DesktopQuestions } from "./desktop-reader/controller"
 import { DraftDocumentSnapshots } from "./draft-document-snapshots"
-import { getDraftExcerpt } from "./draft-excerpts"
+import { getDraftExcerpt, isDeferredBotEnabled } from "./draft-excerpts"
 import type { FileAttachment } from "../shared/file-attachment"
 import { registerBotFileJobAdapter, registerFileJobs, type FileJobAdapter } from "./file-jobs"
 import { trackChatDocumentNavigation } from "./ipc/chat-attachment-window"
@@ -35,7 +38,25 @@ const sender = Object.assign(new EventEmitter(), { id: 42, mainFrame: frame, isD
 const event = { sender, senderFrame: frame } as unknown as IpcMainInvokeEvent
 const window = { webContents: sender, isDestroyed: () => false } as unknown as BrowserWindow
 const channel = new Map<string, (...args: unknown[]) => unknown>()
-const call = async (action: string, ...args: unknown[]) => channel.get("file-jobs:" + action)!(event, ...args)
+const invoke = async (action: string, ...args: unknown[]) => channel.get("file-jobs:" + action)!({ ...event }, ...args)
+// Mirror real file drops. Explicit pathless cases use invoke instead.
+const disk = new Map<string, string>()
+const call = async (action: string, ...args: unknown[]) => {
+  if (action === "reserve" && Array.isArray(args[1])) {
+    const files = await Promise.all(args[1].map(async ({ source }) =>
+      source?.kind === "bytes" && typeof source.filename === "string" &&
+      source.filename === path.basename(source.filename) && ![".", ".."].includes(source.filename)
+        ? path.join(await mkdtemp(path.join(root, "drop-")), source.filename) : ""))
+    const jobs = await invoke(action, ...args, files) as FileJobTicket[]
+    jobs.forEach((t, i) => { if (files[i]) disk.set(t.token, files[i]) })
+    return jobs
+  }
+  if (action === "run" && args[1] instanceof ArrayBuffer) {
+    const file = disk.get((args[0] as FileJobTicket)?.token)
+    if (file) await writeFile(file, new Uint8Array(args[1]))
+  }
+  return invoke(action, ...args)
+}
 let database: NativeSqliteAdapter
 vi.mock("./db", async original => ({ ...await original<typeof import("./db")>(), getDb: () => database }))
 let stopSweep: () => void
@@ -65,6 +86,7 @@ describe("file job IPC with native selection and workspace adapters", () => {
     registerBotFileJobAdapter(() => adapter)
   })
   afterEach(async () => {
+    disk.clear()
     stopSweep()
     sender.emit("destroyed")
     sender.removeAllListeners()
@@ -76,6 +98,584 @@ describe("file job IPC with native selection and workspace adapters", () => {
     "base64"
   )
   const full = { ...initial, count: 1, chars: 96_000, bytes: 96_000, jobIds: ["long"] }
+
+  describe("on-demand thread registration", () => {
+    let metadata = "{}"
+    const local = (entry: "ordinary" | "project" | "feature" = "ordinary") => ({
+      kind: "thread", threadId: "thread", workspacePath: root, entry, fairText: true
+    } as const)
+    const reserve = async (filename: string, size: number, target = local()) => {
+      const item = { attachmentId: crypto.randomUUID(), attempt: 1,
+        source: { kind: "bytes", filename, size } }
+      const [ticket] = await call("reserve", target, [item], initial) as FileJobTicket[]
+      await call("activate", ticket)
+      return ticket
+    }
+    beforeEach(() => {
+      metadata = "{}"
+      vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+      vi.spyOn(capabilities, "documentToolsFor").mockImplementation(id => id === "tools" ? "text" : "none")
+      database.run("CREATE TABLE chat_attachment_parser_key(id INTEGER PRIMARY KEY, secret BLOB)")
+      vi.spyOn(storage, "getUserInfo").mockReturnValue(null)
+      vi.spyOn(workspace, "captureOrdinaryImageDraft").mockReturnValue({
+        root, identity: adapter.receiptOwner.incarnation, assertCurrent: vi.fn(() => {
+          if (!allowed) throw new Error("workspace changed")
+          return { metadata }
+        }) as unknown as ReturnType<typeof workspace.captureOrdinaryImageDraft>["assertCurrent"]
+      })
+      vi.spyOn(delivery, "ordinaryAttachmentTextBudget").mockResolvedValue({ chars: 0, textOnly: true })
+      vi.spyOn(getFileAttachmentParserClient(), "parse").mockRejectedValue(new Error("unexpected parse"))
+      vi.spyOn(getFileAttachmentParserClient("preview"), "parse").mockImplementation(
+        async (source, _limit, _key, _pixels, _signal, preview) => {
+          const content = new TextDecoder().decode(source.bytes)
+          preview?.({ content, truncated: false })
+          return { filename: source.fileName, size: source.bytes.byteLength,
+            mimeType: "text/plain", filePath: "", content, truncated: false }
+        }
+      )
+    })
+    afterEach(() => {
+      vi.unstubAllEnvs()
+      vi.restoreAllMocks()
+    })
+
+    it("revokes both the picker and a retained draft across an unobserved account round trip", async () => {
+      const { resolveSidebarSession } = await import("./services/sidebar-session")
+      const filePath = path.join(root, "draft.txt")
+      await writeFile(filePath, "hello")
+      select.mockResolvedValue({ canceled: false, filePaths: [filePath] })
+      const { files } = await call("select", local()) as { files: { filePath: string; grant: string }[] }
+      const items = [{ attachmentId: "login", attempt: 1, source: { kind: "selected", ...files[0] } }]
+      const t = await reserve("unopened.txt", 5)
+      await call("run", t, new TextEncoder().encode("draft").buffer)
+      await call("accept", t)
+      resolveSidebarSession({ sapId: "12345678" })
+      resolveSidebarSession(null)
+      await expect(call("reserve", local(), items, initial)).rejects.toThrow("变更")
+      await expect(call("read-document", t)).rejects.toThrow("变更")
+      expect(await call("read-document", t)).toBeNull()
+      expect(getFileAttachmentParserClient("preview").parse).not.toHaveBeenCalled()
+    })
+
+    it("pins the registration policy and rejects forged preview and fair-text options", async () => {
+      const filePath = path.join(root, "r1.docx")
+      await writeFile(filePath, "PK-RETAIN")
+      select.mockResolvedValue({ canceled: false, filePaths: [filePath] })
+      const { files } = await call("select", local()) as { files: { filePath: string; grant: string }[] }
+      const items = [{ attachmentId: "r1", attempt: 1, source: { kind: "selected", ...files[0] } }]
+      for (const flags of [{ previewOnly: true }, { fairText: "true" }, { fairText: 1 }]) {
+        const forged = { ...local(), ...flags }
+        await expect(call("select", forged)).rejects.toThrow("注册参数")
+        await expect(call("reserve", forged, items, initial)).rejects.toThrow("注册参数")
+      }
+      vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "0")
+      await expect(call("reserve", local(), items, initial)).rejects.toThrow("选择已失效")
+      expect(getFileAttachmentParserClient().parse).not.toHaveBeenCalled()
+    })
+
+    it.each(["ordinary", "project", "feature"] as const)(
+      "retains and seals %s documents without parsing, sending or disclosing bytes", async entry => {
+        metadata = JSON.stringify(entry === "feature" ? { harnessFeature: { projectId: "p", slug: "a" } }
+          : entry === "project" ? { harnessProjectSession: { projectId: "p", kind: "chat" } } : {})
+        const target = local(entry)
+        const files: FileAttachment[] = []
+        const tickets: FileJobTicket[] = []
+        for (const filename of ["a.docx", "b.xlsx", "c.xls", "d.pptx", "e.pdf", "f.txt", "code"]) {
+          const header = filename.endsWith(".pdf") ? "%PDF-" : /\.(docx|pptx|xlsx?)$/.test(filename)
+            ? "PK\x03\x04" : ""
+          const bytes = new TextEncoder().encode(header + "PRIVATE_🌐")
+          const ticket = await reserve(filename, bytes.length, target)
+          const file = initializeDraftSelection(await call("run", ticket, bytes.buffer, 0) as FileAttachment, target)
+          expect(file).toMatchObject({ deferredDocument: true, filePath: "", content: "",
+            truncated: false, textSource: { firstAuthorOffset: null }, fairText: true,
+            selection: { entry, text: "auto", figures: [] }, draftTextToken: expect.any(String),
+            sourceSeal: expect.stringMatching(/^[a-f0-9]{64}$/) })
+          expect(file.inlineAvailable).toBeUndefined()
+          expect(file.embeddedImageCount).toBeUndefined()
+          expect(await call("read-document", ticket)).toBeNull()
+          await call("accept", ticket, true)
+          bytes.fill(0)
+          files.push(file)
+          tickets.push(ticket)
+        }
+        const preview = { ...target, previewOnly: true, fairText: undefined }
+        expect(await call("allocate", preview, files)).toEqual(files)
+        vi.mocked(delivery.ordinaryAttachmentTextBudget).mockResolvedValue({
+          chars: 96_000, textOnly: true, modelId: "tools", routeFingerprint: "a".repeat(64)
+        })
+        const output = await call("allocate", target, files, tickets) as FileAttachment[]
+        expect(output.slice(0, 5).every(file => file.onDemand && file.selection?.inline &&
+          file.inlineKey && file.deferredRoute === "a".repeat(64) && !file.content &&
+          !file.filePath && !file.truncated)).toBe(true)
+        expect(output.slice(5).map(file => file.content)).toEqual(["PRIVATE_🌐", "PRIVATE_🌐"])
+        expect(output.slice(5).every(file => !file.inlineKey)).toBe(true)
+        expect(output.every(file => !file.deferredDocument && !file.draftTextToken &&
+          !file.fairText && file.deferredDelivery && file.deferredRoute === "a".repeat(64) && file.sourceSeal)).toBe(true)
+        await call("release-text", output.slice(0, 5).map(file => file.inlineKey))
+        await expect(call("allocate", preview, [{ ...files[0], filename: "bad.docx" }])).rejects.toThrow()
+        await expect(call("allocate", preview, [files[0], files[0]])).rejects.toThrow()
+        await expect(call("allocate", preview, [{ ...files[0], deferredDocument: undefined }])).rejects.toThrow()
+        expect(getFileAttachmentParserClient().parse).not.toHaveBeenCalled()
+        expect(getFileAttachmentParserClient("preview").parse).not.toHaveBeenCalled()
+        expect(JSON.stringify(files)).not.toContain("PRIVATE_")
+        expect(database.exec("SELECT count(*) FROM file_job_pending")[0].values).toEqual([[0]])
+        expect(database.exec("SELECT count(*) FROM file_job_handoffs")[0].values).toEqual([[files.length]])
+        sender.id++
+        expect(await call("read-document", tickets[0])).toBeNull()
+        await expect(call("allocate", preview, files)).rejects.toThrow()
+        sender.id--
+        expect(await call("read-document", { ...tickets[0], attempt: 2 })).toBeNull()
+        expect(await call("read-document", tickets[0])).toMatchObject({ content: "PK\x03\x04PRIVATE_🌐" })
+        expect(getFileAttachmentParserClient("preview").parse).toHaveBeenCalledOnce()
+        await call("close-preview", tickets[0])
+        expect(await call("read-document", tickets[0])).toMatchObject({ content: "PK\x03\x04PRIVATE_🌐" })
+        await call("release-document", tickets[0])
+        expect(await call("read-document", tickets[0])).toBeNull()
+        await expect(call("allocate", preview, files)).rejects.toThrow()
+        const previous = metadata
+        metadata = JSON.stringify({ harnessFeature: { projectId: "p", slug: "other" } })
+        await expect(call("read-document", tickets[1])).rejects.toThrow("变更")
+        metadata = previous
+        expect(await call("read-document", tickets[1])).toBeNull()
+        vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "0")
+        await expect(call("read-document", tickets[2])).rejects.toThrow("变更")
+        vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+        expect(await call("read-document", tickets[2])).toBeNull()
+      }
+    )
+
+    it("keeps a pathless document usable for delivery without opening a saved preview", async () => {
+      const item = { attachmentId: "bytes", attempt: 1, source: { kind: "bytes", filename: "x.txt", size: 3 } }
+      const [ticket] = await invoke("reserve", local(), [item], initial) as FileJobTicket[]
+      await invoke("activate", ticket)
+      const file = await invoke("run", ticket, Uint8Array.of(65, 66, 67).buffer)
+      await invoke("accept", ticket)
+      expect(file).toMatchObject({ filename: "x.txt", deferredDocument: true })
+      expect(await invoke("read-document", ticket)).toBeNull()
+    })
+
+    it("requires the original version for picker and workspace previews", async () => {
+      const filePath = path.join(root, "same.txt")
+      await writeFile(filePath, "original")
+      select.mockResolvedValue({ canceled: false, filePaths: [filePath] })
+      const { files } = await call("select", local()) as { files: { filePath: string; grant: string }[] }
+      const items = [{ attachmentId: "pick", attempt: 1, source: { kind: "selected", ...files[0] } },
+        { attachmentId: "workspace", attempt: 1, source: { kind: "workspace", filePath: "same.txt" } }]
+      const cards: FileAttachment[] = []
+      const tickets: FileJobTicket[] = []
+      for (const item of items) {
+        const [t] = await call("reserve", local(), [item], initial) as FileJobTicket[]
+        await call("activate", t)
+        const card = await call("run", t) as FileAttachment
+        expect(card).toMatchObject({ filePath: "", filename: "same.txt", size: 8, content: "" })
+        await call("accept", t)
+        cards.push(card)
+        tickets.push(t)
+        expect(await call("read-document", t)).toMatchObject({ content: item === items[0] ? "original" : "replaced" })
+        if (item === items[0]) await writeFile(filePath, "replaced")
+        expect(await call("read-document", tickets[0])).toBeNull()
+      }
+      await rm(filePath)
+      expect(cards[0].draftTextToken).not.toEqual(cards[1].draftTextToken)
+      expect(await call("read-document", tickets[0])).toBeNull()
+      expect(await call("read-document", tickets[1])).toBeNull()
+      sender.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false })
+      expect(await call("read-document", tickets[1])).toBeNull()
+    })
+
+    it("rejects protected drops before reserving a job, with and without a disk path", async () => {
+      const retain = vi.spyOn(DesktopQuestions.prototype, "retain")
+      await expect(reserve(".env", 16)).rejects.toThrow("受保护")
+      for (const [filename, dropped] of [
+        [".env.test", ""], ["secret.txt", path.join(root, ".ssh", "secret.txt")],
+        ["note.png", path.join(root, ".aws", "note.png")]
+      ]) {
+        const source = { kind: "bytes", filename, size: 16 }
+        const items = [{ attachmentId: crypto.randomUUID(), attempt: 1, source }]
+        await expect(invoke("reserve", local(), items, initial, [dropped])).rejects.toThrow("受保护")
+      }
+      expect(retain).not.toHaveBeenCalled()
+    })
+
+    it("bypasses original storage for empty or opaque files and keeps the image validator", async () => {
+      const retain = vi.spyOn(DesktopQuestions.prototype, "retain")
+      const info: FileAttachment[] = []
+      for (const [name, data] of [["old.doc", "old"], ["empty.txt", ""],
+        ["archive.ts", "PK\x03\x04"], ["mystery", "abc\x00"], ["opaque", "\x01\x02"]]) {
+        const bytes = new TextEncoder().encode(data)
+        const t = await reserve(name, bytes.length)
+        const card = await call("run", t, bytes.buffer) as FileAttachment
+        expect(card).toMatchObject({ fileInfoOnly: true, content: "", filePath: "" })
+        expect(card.deferredDocument).toBeUndefined()
+        await call("accept", t)
+        expect(await call("read-document", t)).toBeNull()
+        info.push(card)
+      }
+      const image = vi.spyOn(images, "stageChatImage").mockRejectedValue(new Error("invalid image"))
+      const t = await reserve("spoof.png", 4)
+      await expect(call("run", t, new ArrayBuffer(4))).rejects.toThrow("invalid image")
+      expect(image).toHaveBeenCalledOnce()
+      expect(retain).not.toHaveBeenCalled()
+      const bytes = Uint8Array.from([255, 254, 65, 0])
+      const text = await reserve("code", bytes.length)
+      const card = initializeDraftSelection(await call("run", text, bytes.buffer) as FileAttachment, local())
+      expect(card.deferredDocument).toBe(true)
+      await call("accept", text)
+      expect(retain).toHaveBeenCalledOnce()
+      const mixed = [info[0], card, ...info.slice(1)]
+      expect(await call("allocate", { ...local(), previewOnly: true }, mixed)).toEqual(mixed)
+      await expect(call("allocate", local(), mixed)).rejects.toThrow("核对当前模型")
+      plan(0, "plain")
+      await expect(call("allocate", local(), mixed)).rejects.toThrow("可用额度")
+      plan(1, "plain")
+      const result = await call("allocate", local(), mixed) as FileAttachment[]
+      expect(result[1]).toMatchObject({ content: "A", truncated: false })
+      expect(result.filter(file => file.fileInfoOnly)).toEqual(info)
+      expect(getFileAttachmentParserClient().parse).not.toHaveBeenCalled()
+      expect(getFileAttachmentParserClient("preview").parse).not.toHaveBeenCalled()
+    })
+
+    const add = async (filename: string, input: Buffer) => {
+      const ticket = await reserve(filename, input.length)
+      const file = initializeDraftSelection(
+        await call("run", ticket, Uint8Array.from(input).buffer) as FileAttachment, local()
+      )
+      await call("accept", ticket)
+      return { ticket, file }
+    }
+    it("opens only the bound original and cancels an in-flight read without invoking the model parser", async () => {
+      const { ticket, file } = await add("viewer.txt", Buffer.from("原件 <image:3>"))
+      const open = () => call("preview-original", ticket, local(), file)
+      expect(await call("preview-original", undefined, local(), file)).toBeNull()
+      expect(await call("preview-original", ticket, local(), { ...file, filename: "alias.txt" })).toBeNull()
+      expect(await call("preview-original", { ...ticket, attempt: 2 }, local(), file)).toBeNull()
+      const pending = open()
+      await call("close-preview", ticket)
+      expect(await pending).toBeNull()
+      expect(await open()).toEqual({ text: "原件 <image:3>", truncated: false })
+      await rm(disk.get(ticket.token)!)
+      expect(await open()).toBeNull()
+      expect(getFileAttachmentParserClient().parse).not.toHaveBeenCalled()
+      expect(getFileAttachmentParserClient("preview").parse).not.toHaveBeenCalled()
+    })
+
+    const plan = (chars: number, modelId = "tools", textOnly = true) =>
+      vi.mocked(delivery.ordinaryAttachmentTextBudget).mockResolvedValue({
+        chars, textOnly, modelId, routeFingerprint: "b".repeat(64)
+      })
+    const parsePreview = () => vi.mocked(getFileAttachmentParserClient("preview").parse).mockImplementation(
+      async (source, limit, _key, pixels, _signal, preview) => {
+        let captured = false
+        const result = await parseFileBytes(source.fileName, source.bytes, limit, pixels, false,
+          undefined, source, preview && (view => { captured = true; preview(view) }))
+        if (!captured) preview?.(result)
+        return result
+      }
+    )
+
+    it.each(["ordinary", "project", "feature"] as const)(
+      "builds %s search and boundary samples only from a verified preview and sends selected text without re-parsing",
+      async entry => {
+        metadata = JSON.stringify(entry === "feature" ? { harnessFeature: { projectId: "p", slug: "a" } }
+          : entry === "project" ? { harnessProjectSession: { projectId: "p", kind: "chat" } } : {})
+        const scope = local(entry)
+        const parse = parsePreview()
+        plan(128)
+        const marker = "SEARCH_🌐"
+        const prefix = "PRIVATE_HEAD\r\n".padEnd(33 * 32768 - 3, "x")
+        const bytes = new TextEncoder().encode(prefix + marker + "PRIVATE_OTHER\nPRIVATE_TAIL")
+        const ticket = await reserve("long.txt", bytes.length, scope)
+        const file = initializeDraftSelection(await call("run", ticket, bytes.buffer) as FileAttachment, scope)
+        await call("accept", ticket)
+        const find = async () => await call("search-draft", scope, file,
+          { query: marker, backward: false }) as DraftSearchResult | null
+        const selected = async (text: NonNullable<FileAttachment["selection"]>["text"]) =>
+          (await call("allocate", scope, [{ ...file, selection: { entry, text, figures: [] } }]) as FileAttachment[])[0]
+        expect(await find()).toBeNull()
+        await expect(selected("tail")).rejects.toThrow("失效")
+        expect(parse).not.toHaveBeenCalled()
+        const snapshot = await call("read-document", ticket)
+        expect(JSON.stringify(snapshot)).not.toContain(marker)
+        expect(snapshot).not.toHaveProperty("excerpt")
+        expect(parse.mock.calls[0][0].localExcerpt).toBe(true)
+        await call("close-preview", ticket)
+        const excerpt = await call("read-excerpt", scope, file)
+        expect(excerpt).toMatchObject({ head: { text: "PRIVATE_HEAD" }, tail: { text: "PRIVATE_TAIL" } })
+        expect(excerpt).not.toHaveProperty("search")
+        expect(await call("read-excerpt", scope, { ...file, filename: "other.txt" })).toBeNull()
+        sender.id++
+        expect(await find()).toBeNull()
+        sender.id--
+        const { start, end, location } = (await find())!.hit!
+        expect(start).toBe(prefix.length)
+        const hit = await selected({ kind: "search", start, end })
+        expect(hit).toMatchObject({ content: marker, selectionLocation: location, filePath: "" })
+        expect(JSON.stringify(hit)).not.toMatch(/PRIVATE_|draftTextToken|searchIndex|inlineKey/)
+        expect((await selected("head")).content).toBe("PRIVATE_HEAD")
+        expect((await selected("tail")).content).toBe("PRIVATE_TAIL")
+        await expect(selected({ kind: "search", start, end: end - 1 })).rejects.toThrow()
+        await call("release-document", ticket)
+        expect(getDraftExcerpt(file)).toBeNull()
+        expect(await find()).toBeNull()
+        await expect(selected("head")).rejects.toThrow()
+        expect(parse).toHaveBeenCalledOnce()
+      }
+    )
+
+    it("uses only authorized workbook cells after closing the deferred preview", async () => {
+      const parse = parsePreview()
+      plan(128)
+      const { ticket, file } = await add("sheet.xlsx", visualXlsx(png))
+      await call("read-document", ticket)
+      await call("close-preview", ticket)
+      const excerpt = await call("read-excerpt", local(), file)
+      expect(excerpt).toMatchObject({ workbook: { sheets: [{ sheet: 1, name: "Report" }] } })
+      const send = async (sheet: number, range: string) => (await call("allocate", local(),
+        [{ ...file, selection: { ...file.selection!, text: { sheet, range } } }]) as FileAttachment[])[0]
+      const cell = await send(1, "B1")
+      expect(cell.content).toContain('B1 "147"')
+      expect(JSON.stringify(cell)).not.toMatch(/Code|workbook|inlineKey/)
+      await expect(send(1, "C1")).rejects.toThrow("范围")
+      await expect(send(2, "A1")).rejects.toThrow("范围")
+      await call("release-text", [file.draftTextToken])
+      await expect(send(1, "B1")).rejects.toThrow("失效")
+      expect(parse).toHaveBeenCalledOnce()
+    })
+
+    it("cancels an opening during the original check without cancelling a later reopen", async () => {
+      const parse = parsePreview()
+      const { ticket, file } = await add("close.txt", Buffer.from("allowed"))
+      const first = call("read-document", ticket)
+      await call("close-preview", ticket)
+      expect(await first).toBeNull()
+      expect(parse).not.toHaveBeenCalled()
+      expect(getDraftExcerpt(file)).toBeNull()
+      const stale = call("read-document", ticket)
+      await call("close-preview", ticket)
+      const current = call("read-document", ticket)
+      expect(await stale).toBeNull()
+      expect(await current).toMatchObject({ content: "allowed" })
+      expect(parse).toHaveBeenCalledOnce()
+      const pending = call("read-document", ticket)
+      await call("release-document", ticket)
+      expect(await pending).toBeNull()
+      expect(getDraftExcerpt(file)).toBeNull()
+    })
+
+    it("never publishes a failed or stale excerpt, including a worker result after panel closure", async () => {
+      const parse = parsePreview()
+      const { ticket, file } = await add("same.txt", Buffer.from("allowed"))
+      parse.mockImplementationOnce(async (source, _limit, _key, _pixels, _signal, preview) => {
+        preview?.({ content: "wrong", truncated: false, excerpt: {
+          parserVersion: 1, sha256: "0".repeat(64), tail: { text: "wrong", location: "1" }
+        } })
+        return { filename: source.fileName, content: "wrong", truncated: false, filePath: "",
+          mimeType: "text/plain", size: source.bytes.byteLength }
+      })
+      await expect(call("read-document", ticket)).rejects.toThrow("选区")
+      expect(getDraftExcerpt(file)).toBeNull()
+      const waiting = Promise.withResolvers<void>()
+      const done = Promise.withResolvers<void>()
+      parse.mockImplementationOnce(async (source, limit, _key, pixels, _signal, preview) => {
+        const result = await parseFileBytes(source.fileName, source.bytes, limit, pixels, false,
+          undefined, source, preview)
+        waiting.resolve()
+        await done.promise
+        return result
+      })
+      const opening = call("read-document", ticket)
+      await waiting.promise
+      await call("close-preview", ticket)
+      done.resolve()
+      await expect(opening).rejects.toThrow()
+      expect(getDraftExcerpt(file)).toBeNull()
+      await call("read-document", ticket)
+      expect(getDraftExcerpt(file)?.tail?.text).toBe("allowed")
+      const { invalidateSidebarSession } = await import("./services/sidebar-session")
+      invalidateSidebarSession()
+      expect(getDraftExcerpt(file)).toBeNull()
+      expect(await call("read-document", ticket)).toBeNull()
+    })
+
+    it("only grants eight automatic readers after admitting complete small texts", async () => {
+      const inputs: Awaited<ReturnType<typeof add>>[] = []
+      for (let i = 0; i < 9; i++) inputs.push(await add("d" + i + ".pdf", Buffer.from("%PDF-")))
+      const short = await add("source", Buffer.alloc(16 * 1024, 65))
+      const items = [short, ...inputs]
+      const allocate = async (n: number) => await call("allocate", local(),
+        items.slice(0, n).map(item => item.file), items.slice(0, n).map(item => item.ticket)) as FileAttachment[]
+      plan(16384)
+      await expect(allocate(10)).rejects.toThrow(/d8.pdf.*8 份/)
+      const result = await allocate(9)
+      expect(result[0].content.length).toBe(16384)
+      expect(result.filter(file => file.onDemand)).toHaveLength(8)
+      await call("release-text", result.flatMap(file => file.inlineKey ? [file.inlineKey] : []))
+      plan(16383)
+      await expect(allocate(9)).rejects.toThrow(/d7.pdf.*8 份/)
+      expect((await allocate(8)).every(file => file.onDemand)).toBe(true)
+      expect(getFileAttachmentParserClient("preview").parse).not.toHaveBeenCalled()
+    })
+
+    it.each([0, 1])("rejects a legacy / deferred pair when card %i is narrowed", async index => {
+      plan(96_000)
+      vi.mocked(getFileAttachmentParserClient().parse).mockImplementation(
+        (source, limit, _key, pixels, _signal, preview) =>
+          parseFileBytes(source.fileName, source.bytes, limit, pixels, false, undefined, source, preview)
+      )
+      const bytes = Buffer.from("ONLY-PRIVATE")
+      vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "0")
+      const old = await add("old.txt", bytes)
+      vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+      const items = [old, await add("renamed.txt", bytes)]
+      items[index].file.selection = { entry: "ordinary", text: { start: 0, end: 4 }, figures: [] }
+      await expect(call("allocate", local(), items.map(o => o.file), items.map(o => o.ticket)))
+        .rejects.toThrow("旧草稿")
+    })
+
+    it.each(["bad.txt", "bad.html"])("never sends malformed %s as complete text", async name => {
+      parsePreview()
+      plan(96_000, "plain")
+      const raw = Buffer.concat([Buffer.from("A".repeat(8192)), Buffer.from([0xf0, 0x9f])])
+      const { file, ticket } = await add(name, raw)
+      await expect(call("allocate", local(), [file], [ticket])).rejects.toThrow()
+      const bom = await add("valid.txt", Buffer.from("\uFEFF中文和🌐", "utf16le"))
+      const result = await call("allocate", local(), [bom.file], [bom.ticket])
+      expect(result).toMatchObject([{ content: "中文和🌐", truncated: false }])
+    })
+
+    it("counts mixed legacy tickets after small-text delivery and preserves the old signed projection", async () => {
+      vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "0")
+      plan(96_000)
+      vi.mocked(getFileAttachmentParserClient().parse).mockImplementation(
+        (source, limit, _key, pixels, _signal, preview) =>
+          parseFileBytes(source.fileName, source.bytes, limit, pixels, false, undefined, source, preview)
+      )
+      const old = await add("old.txt", Buffer.from("legacy"))
+      expect(old.file.inlineAvailable).toBe(true)
+      vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+      const inputs = [old, await add("short.ts", Buffer.from("small"))]
+      for (let i = 0; i < 7; i++) inputs.push(await add(i + ".docx", Buffer.from("PK")))
+      const output = await call("allocate", local(), inputs.map(item => item.file),
+        inputs.map(item => item.ticket)) as FileAttachment[]
+      expect(output[0]).toMatchObject({ content: "legacy", inlineKey: expect.any(String) })
+      expect(output[0].onDemand).toBeUndefined()
+      expect(output[1].content).toBe("small")
+      expect(output.filter(file => file.inlineKey)).toHaveLength(8)
+      expect(output.filter(file => file.onDemand)).toHaveLength(7)
+    })
+
+    it("rejects missing or mismatched grants without parsing a container or leaking partial text", async () => {
+      const a = await add("a.ts", Buffer.alloc(16385, 65))
+      const b = await add("b.docx", Buffer.from("FAKE-PACKAGE"))
+      plan(96_000)
+      for (const tickets of [[], [{ ...a.ticket, attempt: 2 }], [b.ticket]]) {
+        await expect(call("allocate", local(), [a.file], tickets)).rejects.toThrow("授权")
+      }
+      const output = await call("allocate", local(), [a.file, b.file], [a.ticket, b.ticket]) as FileAttachment[]
+      expect(output.every(file => !file.content && file.onDemand)).toBe(true)
+      await expect(call("allocate", local(), [a.file], [a.ticket])).rejects.toThrow("重复提交")
+      await expect(call("allocate", local(), output, [a.ticket, b.ticket])).rejects.toThrow()
+      expect(getFileAttachmentParserClient("preview").parse).not.toHaveBeenCalled()
+    })
+
+    it("requires complete direct delivery without tools and keeps selected content isolated", async () => {
+      const parse = parsePreview()
+      const a = await add("author.txt", Buffer.from("ONLY-HIDDEN" + "x".repeat(18000)))
+      const b = await add("b.txt", Buffer.from("other"))
+      const pass = (text: "none" | { start: number; end: number }) =>
+        ({ ...a.file, selection: { ...a.file.selection!, text } })
+      plan(64, "unknown")
+      await expect(call("allocate", local(), [a.file], [a.ticket])).rejects.toThrow("正文超出当前可用额度。请分批发送或更换模型。")
+      plan(96_000, "unknown")
+      const [full] = await call("allocate", local(), [a.file], [a.ticket]) as FileAttachment[]
+      expect(full.content).toBe("ONLY-HIDDEN" + "x".repeat(18000))
+      expect(full.inlineKey).toBeUndefined()
+      plan(64)
+      const selected = await call("allocate", local(), [pass({ start: 0, end: 4 }), b.file],
+        [a.ticket, b.ticket]) as FileAttachment[]
+      expect(selected.map(file => file.content)).toEqual(["ONLY", "other"])
+      expect(JSON.stringify(selected)).not.toContain("HIDDEN")
+      expect(selected.every(file => !file.inlineKey && !file.onDemand && file.sourceSeal)).toBe(true)
+      const duplicate = await add("renamed.txt", Buffer.from(full.content))
+      await expect(call("allocate", local(), [pass("none"), duplicate.file],
+        [a.ticket, duplicate.ticket])).rejects.toThrow("相同")
+      parse.mockClear()
+      const [info] = await call("allocate", local(), [pass("none")]) as FileAttachment[]
+      expect(info).toMatchObject({ fileInfoOnly: true, content: "", sourceSeal: expect.any(String),
+        selectionLocation: "仅文件名和大小", selection: { text: "none", figures: [] } })
+      expect(parse).not.toHaveBeenCalled()
+      await expect(call("allocate", local(), [pass({ start: 0, end: 20000 })])).rejects.toThrow()
+    })
+
+    it("delivers exact preview offsets beyond the first 96k without expanding the delivery ceiling", async () => {
+      parsePreview()
+      plan(12)
+      const { file } = await add("large.txt", Buffer.from("hidden".repeat(20_000) + "final🌐"))
+      const range = (start: number, end: number) => call("allocate", local(),
+        [{ ...file, selection: { ...file.selection!, text: { start, end } } }])
+      const [part] = await range(120_000, 120_007) as FileAttachment[]
+      expect(part.content).toBe("final🌐")
+      expect(part.inlineKey).toBeUndefined()
+      await expect(range(120_000, 120_006)).rejects.toThrow()
+      await expect(range(120_000, 120_008)).rejects.toThrow()
+      await expect(range(0, 120_000)).rejects.toThrow()
+    })
+
+    it("stages only the requested Word object and refuses text-only routes before reading", async () => {
+      const parse = parsePreview()
+      const bytes = mixedWordDrawings(png, png, "small")
+      const header = bytes.lastIndexOf(Buffer.from("word/media/p0.png")) - 46
+      bytes.writeUInt32LE(0, header + 16)
+      const { file } = await add("order.docx", bytes)
+      const selected = { ...file, selection: { ...file.selection!, text: "none", figures: [3] } }
+      const stage = vi.spyOn(images, "stageChatImage").mockResolvedValue({
+        image: { id: crypto.randomUUID(), filename: "scan.png", width: 1, height: 1 },
+        filename: "scan.png", content: "", filePath: "", size: png.length, truncated: false, mimeType: "image/webp"
+      })
+      plan(100)
+      await expect(call("allocate", local(), [selected])).rejects.toThrow("图片")
+      expect(parse).not.toHaveBeenCalled()
+      plan(100, "none", false)
+      const [out] = await call("allocate", local(), [selected]) as FileAttachment[]
+      expect(out).toMatchObject({ content: "", documentFigureNumbers: [4],
+        embeddedImages: [{ filename: "order.docx · 图 4" }] })
+      expect(out.inlineKey).toBeUndefined()
+      expect(JSON.stringify(out)).not.toContain("Row 1")
+      expect(stage).toHaveBeenCalledOnce()
+      expect(Buffer.from(stage.mock.calls[0][2])).toEqual(png)
+      expect(parse.mock.calls[1][3]).toEqual({ indices: [2], count: 3, sources: [0, 1, 2] })
+    })
+
+    it("rolls back retention failure and refuses a revoked handoff without parsing", async () => {
+      const bytes = new TextEncoder().encode("PRIVATE")
+      const t = await reserve("x.txt", bytes.length)
+      vi.spyOn(DesktopQuestions.prototype, "retain").mockReturnValueOnce(undefined)
+      await expect(call("run", t, bytes.buffer)).rejects.toThrow("减少草稿附件")
+      await expect(call("accept", t)).rejects.toThrow("失效")
+      const next = await reserve("x.txt", bytes.length)
+      await call("run", next, bytes.buffer)
+      await call("release-document", next)
+      await expect(call("accept", next, true)).rejects.toThrow("变更")
+      expect(database.exec("SELECT count(*) FROM file_job_pending")[0].values).toEqual([[0]])
+      expect(database.exec("SELECT count(*) FROM file_job_handoffs")[0].values).toEqual([[0]])
+      expect(getFileAttachmentParserClient().parse).not.toHaveBeenCalled()
+    })
+
+    it("denies mislabelled entry and account changes before staging the bytes", async () => {
+      await expect(reserve("x.txt", 1, local("project"))).rejects.toThrow("变更")
+      const t = await reserve("x.txt", 1)
+      vi.mocked(storage.getUserInfo).mockReturnValue({ sapId: "other" })
+      await expect(call("run", t, new ArrayBuffer(1))).rejects.toThrow("变更")
+      expect(await call("read-document", t)).toBeNull()
+    })
+
+    it("keeps the old parser when desktop reading is disabled", async () => {
+      vi.stubEnv("CMB_DESKTOP_ATTACHMENT_QA_DISABLED", "1")
+      const t = await reserve("legacy.txt", 4)
+      await expect(call("run", t, new ArrayBuffer(4))).rejects.toThrow("unexpected parse")
+      expect(getFileAttachmentParserClient().parse).toHaveBeenCalledOnce()
+    })
+  })
 
   it.each(["ordinary", "project", "feature"] as const)(
     "searches past the saved preview and commits only an authenticated %s hit", async entry => {
@@ -317,7 +917,9 @@ describe("file job IPC with native selection and workspace adapters", () => {
     await call("release-document", first)
     sender.id--
     expect(await call("read-document", first)).toEqual(snapshot)
+    const pending = call("read-document", first)
     valid = false
+    expect(await pending).toBeNull()
     expect(await call("read-document", first)).toBeNull()
     valid = true
     expect(await call("read-document", first)).toBeNull()
@@ -353,6 +955,115 @@ describe("file job IPC with native selection and workspace adapters", () => {
     cache.expire(Date.now(), 1)
     expect(cache.read(1, first)).toBeNull()
   })
+
+  it("requires the enabled Bot entry and the eventual owner before preparing on demand", () => {
+    const names = ["CMB_ATTACHMENT_ON_DEMAND", "CMB_ATTACHMENT_D41_DISABLED",
+      "CMB_ATTACHMENT_V2_DISABLED", "CMB_DESKTOP_ATTACHMENT_QA_DISABLED"]
+    const before = names.map(key => process.env[key])
+    try {
+      for (const key of names) delete process.env[key]
+      const local = { kind: "bot", botId: "bot", fairText: true, entry: "bot-new" } as const
+      expect(isDeferredBotEnabled(local)).toBe(false)
+      process.env.CMB_ATTACHMENT_ON_DEMAND = "1"
+      expect(isDeferredBotEnabled(local)).toBe(true)
+      expect(isDeferredBotEnabled({ ...local, previewOnly: true })).toBe(false)
+      expect(isDeferredBotEnabled({ ...local, workId: "work" })).toBe(false)
+      expect(isDeferredBotEnabled({ ...local, entry: "bot-group" })).toBe(false)
+      expect(isDeferredBotEnabled({ ...local, fairText: undefined })).toBe(false)
+      for (const key of ["CMB_ATTACHMENT_D41_DISABLED", "CMB_DESKTOP_ATTACHMENT_QA_DISABLED"]) {
+        process.env[key] = "1"
+        expect(isDeferredBotEnabled(local)).toBe(false)
+        delete process.env[key]
+      }
+      for (const disabled of ["all", "bot-new", "ordinary, bot-private"]) {
+        process.env.CMB_ATTACHMENT_V2_DISABLED = disabled
+        expect(isDeferredBotEnabled(local)).toBe(false)
+      }
+      expect(isDeferredBotEnabled({ ...local, groupId: "group" })).toBe(true)
+      process.env.CMB_ATTACHMENT_V2_DISABLED = "bot-group"
+      expect(isDeferredBotEnabled({ ...local, groupId: "group" })).toBe(false)
+    } finally {
+      names.forEach((key, index) => {
+        if (before[index] === undefined) delete process.env[key]
+        else process.env[key] = before[index]
+      })
+    }
+  })
+
+  it.each(["bot-private", "bot-group", "bot-new"] as const)(
+    "opens %s only from an accepted Bot receipt and revokes its excerpt with the ticket", async entry => {
+      const local = { ...scope, fairText: true, entry, ...(entry === "bot-group" ? { groupId: "group" } : {}) }
+      const bytes = new TextEncoder().encode("private second line")
+      const source = { kind: "bytes", filename: "same.txt", size: bytes.length }
+      const item = { attachmentId: "item", attempt: 1, source }
+      const id = "input-11111111-1111-1111-1111-111111111111"
+      const excerpt = { parserVersion: 1 as const,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        tail: { location: "第 1 行", text: "private second line" } }
+      const open = vi.fn(async () => bytes)
+      adapter.deferDocuments = true
+      adapter.loadBotPreview = open
+      const { assertActiveBotDraft } = await import("./bots/draft-session")
+      const release = vi.fn(async () => {})
+      adapter.releaseBotDraft = release
+      adapter.textBudget = vi.fn(() => { throw new Error("unexpected model lookup") })
+      run.mockResolvedValue({ filename: source.filename, size: bytes.length, filePath: "", content: "",
+        truncated: false, botInputId: id, botDocumentVersion: 2, deferredDocument: true,
+        selectionEntry: entry, mimeType: "text/plain", fairText: true })
+      const parse = vi.spyOn(getFileAttachmentParserClient("preview"), "parse")
+        .mockImplementation(async (input, _size, _lane, images, _signal, capture) => {
+          expect(input.deferredPreview).toBe(true)
+          expect(images).toBe(false)
+          const file = { filename: source.filename, mimeType: "text/plain", size: bytes.length,
+            filePath: "", content: new TextDecoder().decode(input.bytes), truncated: false }
+          capture?.({ ...file, excerpt })
+          return file
+        })
+      const retain = vi.spyOn(DesktopQuestions.prototype, "retain")
+      const publish = vi.spyOn(DesktopQuestions.prototype, "publish")
+      try {
+        const [ticket] = await call("reserve", local, [item], initial) as FileJobTicket[]
+        await call("activate", ticket)
+        const card = await call("run", ticket, bytes.buffer, 0) as FileAttachment
+        expect(card.botInputId).toBe(id)
+        expect(() => assertActiveBotDraft(id)).toThrow("失效")
+        if (entry === "bot-new") expect(() => assertActiveBotDraft(id, false)).not.toThrow()
+        else expect(() => assertActiveBotDraft(id, false)).toThrow()
+        expect(card.content).toBe("")
+        expect(await call("read-document", ticket)).toBeNull()
+        await call("accept", ticket)
+        expect(() => assertActiveBotDraft(id)).not.toThrow()
+        expect(await call("read-document", { ...ticket, attempt: 2 })).toBeNull()
+        expect(await call("read-excerpt", local, card)).toBeNull()
+        expect(retain).not.toHaveBeenCalled()
+        expect(publish).not.toHaveBeenCalled()
+        const opening = call("read-document", ticket)
+        await call("close-preview", ticket)
+        expect(await opening).toBeNull()
+        expect(await call("read-excerpt", local, card)).toBeNull()
+        expect(open).not.toHaveBeenCalled()
+        expect(parse).not.toHaveBeenCalled()
+        const view = await call("read-document", ticket)
+        expect(view).toMatchObject({ content: "private second line", deferredFigures: [] })
+        expect(view).not.toHaveProperty("excerpt")
+        expect(open).toHaveBeenCalledWith(id)
+        await call("close-preview", ticket)
+        expect(await call("read-excerpt", local, card)).toEqual(excerpt)
+        expect(await call("read-excerpt", { ...local, botId: "other" }, card)).toBeNull()
+        allowed = false
+        await expect(call("read-document", ticket)).rejects.toThrow("失效")
+        allowed = true
+        expect(await call("read-document", ticket)).toBeNull()
+        expect(getDraftExcerpt(card)).toBeNull()
+        expect(() => assertActiveBotDraft(id)).toThrow("失效")
+        expect(release).toHaveBeenCalledExactlyOnceWith(id)
+      } finally {
+        parse.mockRestore()
+        retain.mockRestore()
+        publish.mockRestore()
+      }
+    }
+  )
 
   it("binds local passages to the importing window, recipient, entry and live version", async () => {
     const input = new TextEncoder().encode("first\nsecond")

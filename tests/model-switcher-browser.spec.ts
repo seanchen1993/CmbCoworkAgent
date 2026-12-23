@@ -422,6 +422,8 @@ async function main(): Promise<void> {
     const capability = page.getByLabel("端点输入能力")
     await capability.waitFor()
     assert.equal(await capability.inputValue(), "vision")
+    const documentTools = page.getByLabel("文档工具")
+    assert.equal(await documentTools.count(), 0)
     assert.equal(await page.getByText("图片输入高级限制（可选）").count(), 0)
     assert.equal(await page.getByLabel("每次请求最多图片数").count(), 0)
     const saveCustom = async (count: number) => {
@@ -474,7 +476,38 @@ async function main(): Promise<void> {
       writes.map((item) => item.imageInputLimits),
       [limits, undefined, limits, undefined]
     )
+    assert.ok(writes.every(item => item.documentTools === undefined))
     console.log("PASS custom model capability changes preserve per-model image limits")
+
+    await page.evaluate(
+      (value) =>
+        (window as unknown as FixtureWindow).modelSwitcherFixture.showCustomSettings(value, true),
+      limits
+    )
+    await documentTools.waitFor()
+    await page.getByRole("button", { name: "Vision" }).click()
+    assert.equal(await documentTools.inputValue(), "none")
+    await documentTools.selectOption("image")
+    await saveCustom(5)
+    await page.getByRole("button", { name: "Legacy" }).click()
+    assert.equal(await documentTools.inputValue(), "none")
+    assert.equal(await documentTools.locator("option[value=image]").count(), 0)
+    await page.getByRole("button", { name: "Vision" }).click()
+    assert.equal(await documentTools.inputValue(), "image")
+    await capability.selectOption("text")
+    assert.equal(await documentTools.inputValue(), "text")
+    await saveCustom(6)
+    await page.getByPlaceholder("gpt-4o, deepseek-chat, ...").fill("other-model")
+    assert.equal(await documentTools.inputValue(), "none")
+    await documentTools.selectOption("text")
+    await page.getByPlaceholder("https://api.example.com/v1").fill("https://other.test/v1")
+    assert.equal(await documentTools.inputValue(), "none")
+    await saveCustom(7)
+    const tools = await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.readCustomWrites().slice(4)
+    )
+    assert.deepEqual(tools.map(item => item.documentTools), ["image", "text", "none"])
+    console.log("PASS document tool declarations are opt-in and bound to custom endpoints")
   } finally {
     await app.close()
   }

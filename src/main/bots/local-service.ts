@@ -322,8 +322,21 @@ export function getLocalBotHost(): LocalBotHost {
         buildEventContext
       )
     store.setQaCleanup(key => revokeQaHistory(getDb(), key))
-    const reclaimImageInputs = () => sweepBotImageInputs(root => [...store.managedImageSnapshotPaths(root), ...pendingBotSnapshotPaths()])
-      .catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
+    // A single expiry may release hundreds of drafts. Coalesce a burst and
+    // serialize later sweeps so one deletion cannot race another's file checks.
+    let reclaiming = Promise.resolve()
+    let scheduled = false
+    const reclaimImageInputs = () => {
+      if (!scheduled) {
+        scheduled = true
+        reclaiming = reclaiming.then(() => {
+          scheduled = false
+          return sweepBotImageInputs(root => [...store.managedImageSnapshotPaths(root), ...pendingBotSnapshotPaths()])
+        }).catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
+      }
+      return reclaiming
+    }
+    store.releaseInactiveBotDrafts()
     void reclaimImageInputs()
     host = new LocalBotHost(
       store,

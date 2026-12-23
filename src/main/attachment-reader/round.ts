@@ -12,7 +12,7 @@ export interface GrantedDocument {
   name: string
   passages: readonly { number: number; location: string; read: () => Promise<string> }[]
   completeTail: boolean
-  figures: readonly { number: number; size?: number; readWebp: () => Promise<Uint8Array> }[]
+  figures: readonly { number: number; size?: number; readWebp: (signal?: AbortSignal) => Promise<Uint8Array> }[]
 }
 
 /** Kept by one desktop turn for a single immutable document. No original bytes. */
@@ -57,7 +57,7 @@ const callLimit = 4096
 const perRound = 16384
 const perDirectory = 2048
 const callIdLimit = 128
-function toolCost(id: string, content: string) {
+export function toolCost(id: string, content: string) {
   return bytes({ role: "tool", tool_call_id: id, content })
 }
 
@@ -293,7 +293,7 @@ export class AttachmentReadRound {
         [figure.number],
         this.limits.estimatedTokensPerImage + imageFraming
       )
-      const pixels = Buffer.from(await figure.readWebp())
+      const pixels = Buffer.from(await figure.readWebp(this.signal))
       this.assertActive()
       if (
         pixels.length > this.limits.maxImageBytes ||

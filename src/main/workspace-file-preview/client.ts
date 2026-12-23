@@ -139,7 +139,7 @@ export class WorkspaceFilePreviewClient {
 
   private async request(
     kind: RequestKind,
-    source: WorkspaceFilePreviewWorkerSource,
+    source: import("./protocol").WorkspaceFilePreviewReadWorkerRequest["source"],
     workspacePath: string | undefined,
     latestKey: string,
     offset = 0,
@@ -198,7 +198,7 @@ export class WorkspaceFilePreviewClient {
             offset,
             officePreview,
             cancellationBuffer
-          })
+          }, "originalBytes" in source ? [source.originalBytes] : [])
         } else {
           worker.postMessage({
             type: "inspect",
@@ -216,6 +216,13 @@ export class WorkspaceFilePreviewClient {
         reject(error instanceof Error ? error : new Error(String(error)))
       }
     })
+  }
+
+  /** The main process already verified the handle. Transfer the bytes rather than reopening a path. */
+  async readOfficeBytes(filename: string, originalBytes: ArrayBuffer, key: string) {
+    const page = await this.request("read-text", { filename, originalBytes }, undefined, key)
+    if (!("result" in page) || !page.result.office) throw new Error("Office 预览不可用")
+    return page.result.office
   }
 
   async readText(

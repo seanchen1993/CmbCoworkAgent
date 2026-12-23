@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { attachmentSelectionSchema } from "../../../shared/attachment-selection"
 import { LOCAL_BOT_HOST_ID, type BotMessageMention } from "../../../shared/bots/contracts"
 import type { BotWorkConversationResolution } from "../../../shared/bots/conversation"
 import type { BotOrdinaryThreadRef } from "../../../shared/bots/thread-history"
@@ -76,18 +77,35 @@ const threadSchema = z.object({
   draft: schema
 })
 
-const ordinaryImageFile = z.object({
-  image: draftImageRef,
+const ordinaryFile = z.object({
   attachmentId: z.string().uuid().optional(),
   draftJobId: z.string().uuid().optional(), draftJobAttempt: z.number().int().positive().optional(),
   draftWorkspaceJob: z.string().max(32_768).optional(),
   draftJobWorkspace: z.string().max(32_768).optional(),
-  previewImageBytes: z.array(z.number().int().nonnegative().nullable()).max(1).optional(),
   filename: z.string().min(1).max(512), filePath: z.literal(""), content: z.literal(""),
-  mimeType: z.literal("image/webp"), size: z.number().int().nonnegative(), truncated: z.literal(false)
+  size: z.number().int().nonnegative(), truncated: z.literal(false)
 })
+const ordinaryImageFile = ordinaryFile.extend({
+  image: draftImageRef,
+  previewImageBytes: z.array(z.number().int().nonnegative().nullable()).max(1).optional(),
+  mimeType: z.literal("image/webp")
+})
+// A cold draft may restore the card, never its in-memory preview ticket or snapshot.
+const deferredEntry = z.enum(["ordinary", "project", "feature"])
+const deferredFile = ordinaryFile.extend({
+  attachmentId: z.string().uuid(),
+  deferredDocument: z.literal(true),
+  draftTextToken: z.string().uuid(),
+  sourceSeal: z.string().regex(/^[a-f0-9]{64}$/),
+  mimeType: z.string().max(256),
+  fairText: z.literal(true),
+  textSource: z.object({ firstAuthorOffset: z.null() }),
+  selectionEntry: deferredEntry,
+  selection: attachmentSelectionSchema
+}).refine(({ selection, selectionEntry }) =>
+  selection.entry === selectionEntry && !selection.inline)
 const ordinaryImageDraft = schema.safeExtend({
-  attachments: z.array(z.union([ordinaryImageFile, botDraftContentSchema.shape.attachments.element
+  attachments: z.array(z.union([ordinaryImageFile, deferredFile, botDraftContentSchema.shape.attachments.element
     .safeExtend({ sourceSeal: z.string().max(256).optional(), draftTextToken: z.string().uuid().optional(),
       embeddedImages: z.array(draftImageRef).max(MAX_CHAT_IMAGE_REFERENCES).optional() })]))
     .max(MAX_ATTACHMENT_PICKER_FILES)
@@ -355,6 +373,8 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
   const saved = previous.draft?.draft ?? cold?.draft
   if (current.empty && !saved) return
   const draft = current.empty && saved ? { ...saved, attachments: saved.attachments as FileAttachment[] } : current.draft
+  if (draft.attachments.some(file => file.deferredDocument))
+    throw new Error("草稿中的按需文档无法转交给 Bot。请先发送或移除文档，再关联 Bot。")
   if (draft.attachments.some(file => file.selection && !file.botInputId &&
       (file.selection.text !== "auto" || file.selection.figures.length || file.embeddedImageCount)))
     throw new Error("此草稿的附件发送范围无法转交给 Bot。请先发送或移除附件，再关联 Bot。")

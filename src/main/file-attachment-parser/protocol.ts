@@ -48,12 +48,14 @@ export interface LegacyDocumentOptions {
   legacyImageLimit?: 3
   legacyEmbeddedBytes?: true
   legacySheetLayout?: true
+  legacyWordOrder?: true
 }
 
 /** Rebuild the admitted representation before comparing it to an unmodified old receipt. */
 export function legacyDocumentOptions(file?: FileAttachment): LegacyDocumentOptions {
   if (!file) return {}
   const options: LegacyDocumentOptions = {}
+  if (/\.doc[xm]$/i.test(file.filename) && !file.wordDrawingOrder) options.legacyWordOrder = true
   // A pre-D1 receipt may already have source ordinals but still omit figures above 5 MiB.
   if (file.visualNotice?.startsWith("部分文档视觉内容未读取：") &&
       file.visualNotice.includes("内嵌图片合计超过上限")) options.legacyEmbeddedBytes = true
@@ -69,24 +71,41 @@ export function legacyDocumentOptions(file?: FileAttachment): LegacyDocumentOpti
  * Early selection receipts already bind selectionEntry in their hash. Older fairText
  * receipts alone do not imply the filtered workbook layout. */
 export function botDocumentOptions(file?: FileAttachment) {
+  if (file?.botDocumentVersion === 2 && file.fairText &&
+      ["bot-private", "bot-group", "bot-new"].includes(file.selectionEntry ?? "") &&
+      (file.deferredDocument || file.selection?.entry === file.selectionEntry)) {
+    return { chatFile: true, fairText: true, deferredPreview: true,
+      ...(/\.xls[xm]?$/i.test(file.filename) ? { localExcerpt: true as const } : {})
+    } as const
+  }
   if (file?.botDocumentVersion === undefined && file?.selectionEntry === undefined && !file?.selection)
     return isParsedPagedDocument(file) ? { chatFile: true as const } : legacyDocumentOptions(file)
   if ((file?.botDocumentVersion !== undefined && file.botDocumentVersion !== 1) ||
       !file?.fairText || !["bot-private", "bot-group", "bot-new"].includes(file.selectionEntry ?? ""))
     throw new Error("无法核实文档解析版本，请重新选择")
-  return { chatFile: true, fairText: true, localExcerpt: true } as const
+  return { chatFile: true, fairText: true, localExcerpt: true,
+    ...(/\.doc[xm]$/i.test(file.filename) && !file.wordDrawingOrder ? { legacyWordOrder: true as const } : {})
+  } as const
 }
 
 /** Called only after validating the stored Bot snapshot's digest. */
 export function botFigureRead(file: FileAttachment | undefined, count: number) {
   const options = botDocumentOptions(file)
   const paged = isParsedPagedDocument(file)
-  if (!paged && !("localExcerpt" in options)) return { options }
+  if (!paged && file?.botDocumentVersion !== 2 && !("localExcerpt" in options)) return { options }
   const sources = file?.embeddedImageSources
   if (!sources || sources.length !== count || sources.some((index, i) =>
     !Number.isSafeInteger(index) || index < 0 || (paged && index >= MAX_FIGURES) ||
     (i > 0 && sources[i - 1] >= index)))
     throw new Error("文档图片清单与原件不一致")
+  if (file?.botDocumentVersion === 2) {
+    const numbers = file.documentFigureNumbers, selected = file.selection?.figures
+    if (selected?.length !== count || numbers?.length !== count || sources.some((index, i) =>
+      index >= MAX_CHAT_IMAGE_REFERENCES || index + 1 !== selected[i] ||
+      !Number.isSafeInteger(numbers[i]) || numbers[i] < index + 1 ||
+      numbers[i] > MAX_CHAT_IMAGE_REFERENCES || (i > 0 && numbers[i] <= numbers[i - 1])))
+      throw new Error("文档图片清单与原件不一致")
+  }
   return {
     options,
     page: { indices: sources.map((_, i) => i), count, sources }
@@ -100,6 +119,8 @@ export type FileAttachmentParserSource = LegacyDocumentOptions & {
   chatFile?: true
   fairText?: true
   localExcerpt?: true
+  /** Internal preview only. A manifest records candidates without reading their pixels. */
+  deferredPreview?: true
   allowHtmlSource?: true
 }
 

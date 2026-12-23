@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react"
-import { usesDraftExcerpt } from "../../../shared/attachment-selection"
+import type { LocalFilePreview } from "../../../shared/attachment-preview"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import type { FileJobTicket } from "../../../shared/file-jobs"
+import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import type { QueuedMessage } from "../types"
 
 // Never serialize a preview capability into a draft, queue, or outgoing prompt.
@@ -29,7 +29,7 @@ function release(key: string) {
 
 export function rememberDraftDocument(file: FileAttachment, ticket: FileJobTicket) {
   const key = identity(file, ticket)
-  if (!key || !window.api.file.readDraftDocument) return
+  if (!key || !window.api.file.previewOriginal) return
   if (tickets.has(key)) release(key)
   if (tickets.size >= 512) release(tickets.keys().next().value!)
   tickets.set(key, ticket)
@@ -39,6 +39,26 @@ export function rememberDraftDocument(file: FileAttachment, ticket: FileJobTicke
 export function getDraftDocumentTicket(file: FileAttachment) {
   const key = identity(file)
   return key ? tickets.get(key) : undefined
+}
+
+/** Read the original only. A restored draft may have scope and proof but no live ticket. */
+export function openDraftOriginal(
+  ticket: FileJobTicket | undefined,
+  scope: FileJobScope | undefined,
+  file: FileAttachment,
+  publish: (preview: LocalFilePreview | null) => void
+) {
+  const api = window.api.file
+  let active = true
+  const complete = (preview: LocalFilePreview | null) => {
+    if (active) publish(getDraftDocumentTicket(file) === ticket ? preview : null)
+  }
+  const request = api.previewOriginal?.(ticket, scope, file)
+  void (request ?? Promise.resolve(null)).then(complete, () => complete(null))
+  return () => {
+    active = false
+    if (ticket) void api.closeDraftPreview?.(ticket).catch(() => undefined)
+  }
 }
 
 // ProseMirror owns a separate, bounded undo cache. A temporarily removed card
@@ -76,11 +96,12 @@ export function useDraftDocumentLifetime(
   useEffect(() => {
     const keys = new Set(files.flatMap((file) => identity(file) ?? []))
     // The private Bot composer clears before the Host can verify and freeze a
-    // passage. Keep that local ticket until the matching queue item leaves.
+    // submission. Keep the grant through preflight and the durable handoff.
     if (queue?.length) {
-      const pending = new Set(queue.flatMap(item => item.botAttachmentSubmission?.selections
-        ?.filter(({ selection }) => usesDraftExcerpt(selection.text))
-        .map(({ inputId }) => inputId) ?? []))
+      const pending = new Set(queue.flatMap(item => [
+        ...(item.botInputFileIds ?? []),
+        ...(item.botAttachmentSubmission?.selections?.map(({ inputId }) => inputId) ?? [])
+      ]))
       if (pending.size) {
         for (const [key, ticket] of tickets) {
           const inputId = botInputs.get(ticket)
@@ -89,6 +110,8 @@ export function useDraftDocumentLifetime(
       }
     }
     for (const file of undo?.values() ?? []) {
+      // Undo may restore a deferred card's label, never the removed original.
+      if (file.deferredDocument) continue
       const key = identity(file)
       if (key) keys.add(key)
     }

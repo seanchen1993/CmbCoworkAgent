@@ -1534,8 +1534,13 @@ export function createLocalBotRunPort(
             if (admittedImageFileIds.some(id => !allowed.has(id)))
               throw new BotError("CONFLICT", "图片授权已发生变化")
           }
+          // Deferred drafts have zero image slots until a verified, explicit
+          // selection introduces them for this recipient.
+          const selectedFigures = new Set(frozenScope?.textPlan?.selections
+            ?.filter(item => item.deferredProjection?.embeddedImageCount).map(item => item.inputId))
+          const visual = (file: (typeof files)[number]) => hasBotInputImages(file) || selectedFigures.has(file.id)
           const localImages = !routingAttachments && frozenScope?.mode !== "text" && !task.mockSource && !work?.source &&
-            files.some(hasBotInputImages)
+            files.some(visual)
           if (hasInputFiles || frozenScope || groupOriginals)
             await verifyInputFiles(frozenScope && task.origin.kind === "work" ? getHost().validateFrozenAttachmentAccess(task.id)
               : task.origin.kind === "work" || frozenScope ? files : files.filter(file => file.blockHash), signal)
@@ -1841,7 +1846,7 @@ export function createLocalBotRunPort(
                   } : {}),
                   prepareBotChatImages: async (body: string, activeSignal: AbortSignal) => {
                     const current = getHost().imagesForRunningTask(task.id)
-                    const authorized = parts ? [...current.filter(hasBotInputImages), ...files.filter(f => !hasBotInputImages(f))] : current
+                    const authorized = parts ? [...current.filter(visual), ...files.filter(f => !visual(f))] : current
                     admittedImageFileIds = parts ? (botV2InputIds(task, authorized, body) ?? []).filter(id => current.some(f => f.id === id)) : retainedInputFileIds(current.filter(hasBotInputImages), body, task)
                     const result = await prepareBotInputImages(task, previewThreadId ?? task.threadId,
                       body, authorized, activeSignal, undefined, imageStages)

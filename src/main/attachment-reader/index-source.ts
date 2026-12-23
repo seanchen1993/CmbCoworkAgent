@@ -1,9 +1,13 @@
+import type { WordTextLayer } from "../word-emf-text"
 import { createHash } from "node:crypto"
 import { extname } from "node:path"
 import sharp from "sharp"
 import {
   attachmentFileLimitError,
+  chatOfficeExtension,
   isChatImagePath,
+  isWordDrawingOrder,
+  type FileAttachment,
   MAX_ATTACHMENT_EMBEDDED_BYTES,
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_FILE_NAME_LENGTH
@@ -13,6 +17,7 @@ import type { DraftExcerpt } from "../../shared/file-jobs"
 import { longTailNotice, type PassageObserver } from "../file-attachment-parser/excerpts"
 import { FILE_ATTACHMENT_PARSE_TIMEOUT_MS } from "../file-attachment-parser/protocol"
 import { parseFileBytes } from "../file-parser"
+import type { FigureObserver } from "../document-attachment-images"
 import type { VaultSnapshot } from "./vault"
 
 type Source = Pick<VaultSnapshot, "name" | "original" | "sha256" | "operation" | "consent">
@@ -51,6 +56,8 @@ class IndexBuilder implements PassageObserver {
   private pieces: string[] = []
   private pending = ""
   splitTail = false
+  visibleSheetCount = 0
+  visibleSheet() { this.visibleSheetCount++ }
 
   constructor(
     private readonly check: () => void,
@@ -176,6 +183,27 @@ export async function indexProtectedSource(
   }
 }
 
+export type DeferredScan = {
+  wordLayer?: WordTextLayer
+  describeFigure: FigureObserver
+  chargeEntry(size: number, media: boolean): void
+}
+
+/** One new-format image, from an already verified original and immutable candidate index. */
+export async function parseDesktopFigure(
+  name: string, original: Uint8Array<ArrayBuffer>, index: number, count: number,
+  chargeEntry: DeferredScan["chargeEntry"], check: () => void
+) {
+  const parsed = await parseFileBytes(name, original.buffer, 1, {
+    indices: [index], count, sources: Array.from({ length: count }, (_, i) => i)
+  }, false, check, { chatFile: true, deferredPreview: true, chargeEntry })
+  check()
+  const image = parsed.documentImages?.[0]
+  if (!image || parsed.documentImages?.length !== 1 || image.index !== index ||
+      image.sourceIndex !== index) throw new Error(invalid)
+  return normalize(new Uint8Array(image.bytes), image.extension, check)
+}
+
 /** Consumes the parser's private, exact-length buffer. Carries no service identity or grant. */
 export async function parseSourceProjection(
   name: string,
@@ -185,16 +213,22 @@ export async function parseSourceProjection(
     check(): void
     risk(kind: "pdf" | "pptx"): void
     desktopCoverage?(complete: boolean): void
+    deferred?: DeferredScan
     budget: ProjectionBudget
     sheetRange?: SheetRange
   }
 ) {
-  const { check, budget, sheetRange } = options
+  const { check, budget, sheetRange, deferred } = options
+  if (deferred && (!options.desktopCoverage || sheetRange || isChatImagePath(name)))
+    throw new Error(invalid)
   const builder = new IndexBuilder(check, budget, !!options.desktopCoverage)
   const missing: string[] = []
   const figures: { number: number; webp: Uint8Array }[] = []
   let completeTail = false
-  const ext = extname(name).toLowerCase()
+  let candidates = 0
+  let structurePartial = false
+  let wordDrawingOrder: FileAttachment["wordDrawingOrder"]
+  const ext = chatOfficeExtension(extname(name).toLowerCase())
   if (sheetRange && ![".xls", ".xlsx"].includes(ext)) throw new Error(invalid)
   if (isChatImagePath(name)) {
     const webp = await normalize(original, ext, check)
@@ -206,10 +240,11 @@ export async function parseSourceProjection(
       name,
       original.buffer,
       MAX_ATTACHMENT_TOTAL_CHARS,
-      true,
+      !deferred,
       false,
       check,
-      { chatFile: true, fairText: true, localExcerpt: true },
+      { chatFile: true, fairText: true, localExcerpt: true,
+        ...(deferred ? { deferredPreview: true, ...deferred } : {}) },
       (preview) => {
         excerpt = preview.excerpt
       },
@@ -231,18 +266,41 @@ export async function parseSourceProjection(
       }
     }
     const images = parsed.documentImages ?? []
-    if (images.length !== (parsed.embeddedImageCount ?? 0)) throw new Error(invalid)
+    candidates = parsed.embeddedImageCount ?? 0
+    structurePartial = !!parsed.structurePartial
+    if (images.length !== (deferred ? 0 : candidates)) throw new Error(invalid)
+    if (deferred && parsed.visualNotice) missing.push(parsed.visualNotice)
+    // protected-1 stores only consecutive figure numbers. A desktop caller can
+    // bind the verified body order separately, but protected-1 cannot represent gaps.
+    wordDrawingOrder = parsed.wordDrawingOrder
+    if (
+      wordDrawingOrder &&
+      (ext !== ".docx" ||
+        !options.desktopCoverage ||
+        !isWordDrawingOrder(wordDrawingOrder) ||
+        wordDrawingOrder.filter((reason) => reason === null).length !== candidates)
+    )
+      throw new Error(invalid)
     if (ext === ".pdf" && builder.passages.length) options.risk("pdf")
-    if (ext === ".pptx" && images.length) options.risk("pptx")
+    if (ext === ".pptx" && candidates) options.risk("pptx")
     // A long record can overflow the preview sample even though the index
     // observed all of its slices. Other extraction gaps still block a sweep.
     const splitOnly = builder.splitTail && excerpt.unavailable === longTailNotice
     options.desktopCoverage?.(builder.passages.length > 0 && (!!excerpt.tail || splitOnly))
-    if (excerpt.unavailable && !(options.desktopCoverage && splitOnly)) missing.push(excerpt.unavailable)
+    if (excerpt.unavailable && !(options.desktopCoverage && splitOnly))
+      missing.push(excerpt.unavailable)
     if (builder.splitTail) missing.push("末段跨越多个片段，请按范围读取。")
     completeTail = !!excerpt.tail && !builder.splitTail && builder.passages.length > 0
     for (const image of images) {
-      if (image.index !== figures.length || image.sourceIndex !== image.index)
+      if (
+        !Number.isSafeInteger(image.sourceIndex) ||
+        image.index !== figures.length ||
+        (wordDrawingOrder
+          ? image.sourceIndex < image.index ||
+            image.sourceIndex >= wordDrawingOrder.length ||
+            (image.index > 0 && image.sourceIndex <= images[image.index - 1].sourceIndex)
+          : image.sourceIndex !== image.index)
+      )
         throw new Error(invalid)
       const webp = await normalize(new Uint8Array(image.bytes), image.extension, check)
       budget.figure(webp.length)
@@ -250,6 +308,15 @@ export async function parseSourceProjection(
     }
   }
   check()
-  if (!builder.passages.length && !figures.length) throw new Error(invalid)
-  return { passages: builder.passages, figures, completeTail, missing }
+  if (!builder.passages.length && !figures.length && !(deferred && (candidates || wordDrawingOrder)))
+    throw new Error(invalid)
+  return {
+    passages: builder.passages,
+    figures,
+    completeTail,
+    missing,
+    ...(deferred ? { candidates, structurePartial } : {}),
+    ...(options.desktopCoverage && builder.visibleSheetCount ? { visibleSheetCount: builder.visibleSheetCount } : {}),
+    ...(wordDrawingOrder ? { wordDrawingOrder } : {})
+  }
 }
