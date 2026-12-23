@@ -121,7 +121,7 @@ export function BoardBotConversation({
     <div className="bots-workspace flex min-h-0 min-w-0 flex-1 flex-col">
       {item && (
         <>
-          {!embedded && <div className="app-drag-region h-9 shrink-0" />}
+          {!embedded && <div className="app-drag-region h-[var(--titlebar-inset-top,0px)] shrink-0" aria-hidden="true" />}
           <div className="@container shrink-0 border-b border-border/60 text-muted-foreground" data-bot-task-header="">
             <ConversationTaskTrail work={item} bot={bot} group={Boolean(item.source)}
               originName={item.workspace?.kind === "project" ? item.workspace.projectName : bot.name}

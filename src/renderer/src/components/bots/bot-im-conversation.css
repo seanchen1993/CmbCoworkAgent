@@ -2,7 +2,7 @@
   margin-top: 22px;
 }
 .bot-chat-header.bot-im-header {
-  grid-template-columns: 70px minmax(0, 1fr) 70px;
+  grid-template-columns: 70px minmax(0, 1fr) minmax(70px, max-content);
 }
 .bot-im-header-actions {
   grid-column: 1;
@@ -10,8 +10,30 @@
   display: flex;
   gap: 2px;
 }
-.bot-im-header > .bot-icon-button {
+.bot-im-header-tools {
+  grid-column: 3;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
   justify-self: end;
+  gap: 2px;
+}
+.bot-im-header > .bot-title-pill { max-width: calc(100% - 8px); }
+.bot-im-header-mode { display: none; }
+@container bot-connected-header (width >= 320px) {
+  .bot-im-header-tools .bot-icon-button:has(.bot-im-header-mode) {
+    width: auto;
+    border-radius: 8px;
+  }
+  .bot-im-header-mode {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding-inline: 8px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .bot-im-header-mode + svg { display: none; }
 }
 .bot-im-list > h3 {
   display: flex;
@@ -157,41 +179,6 @@
   font-size: 12px;
   color: var(--bot-text);
   background: var(--bot-panel);
-}
-.bot-im-context {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: 8px;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 30px 12px;
-  color: var(--bot-muted);
-  font-size: 11px;
-}
-.bot-im-context > span {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-.bot-im-context > button {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  padding: 5px;
-  border-radius: 8px;
-}
-.bot-im-context > button:hover {
-  background: var(--bot-hover);
-  color: var(--bot-text);
-}
-.bot-im-connection-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--bot-muted);
-}
-.bot-im-connection-dot[data-online="true"] {
-  background: var(--bot-online);
 }
 .bot-im-transcript {
   flex: 1;

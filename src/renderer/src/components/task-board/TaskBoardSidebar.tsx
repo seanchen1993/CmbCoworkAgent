@@ -26,7 +26,7 @@ export function TaskBoardSidebar({ data, scope, projectId, expanded, showClosedC
   const rowClass = "flex min-w-0 flex-1 items-center gap-3 rounded-xl px-2.5 py-2.5 text-left text-sm transition-colors hover:bg-muted"
   return (
     <aside aria-label="任务看板导航" className="bots-sidebar [--muted-foreground:var(--bot-muted)]">
-      <div className="app-drag-region h-10 shrink-0" />
+      <div className="app-drag-region bot-hub-top-inset" aria-hidden="true" />
       <div className="bot-hub-toolbar">
         <button type="button" className="bot-icon-button bot-toolbar-action bot-toolbar-back"
           title="返回工作台" aria-label="返回工作台" onClick={onOpenWorkbench}>

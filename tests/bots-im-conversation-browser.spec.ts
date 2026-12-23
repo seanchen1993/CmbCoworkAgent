@@ -99,9 +99,36 @@ async function verifyPrivateSidebar(page: Page) {
   assert.equal(await page.getByTestId("private-conversation").innerText(), "私人主对话")
   await privateDot.waitFor({ state: "detached" })
   assert.equal(await page.evaluate(() => (window as any).fixture.workActivity[0].unread), true)
-  const connection = page.getByRole("status").filter({ hasText: "已连接招呼" })
-  await connection.locator('[data-online="true"]').waitFor()
-  assert.equal(await connection.innerText(), "已连接招呼")
+  const header = page.locator(".bot-personal-header")
+  const title = header.locator(".bot-title-pill")
+  const connection = title.locator(".bot-title-connection")
+  await title.locator('[data-connection="online"]').waitFor()
+  assert.equal(await connection.innerText(), "招乎")
+  assert.equal(await header.getByRole("status").innerText(), "已连接招乎")
+  assert.equal(await title.getAttribute("aria-describedby"), await header.getByRole("status").getAttribute("id"))
+  assert.equal(await page.locator(".bot-im-context").count(), 0)
+  const layout = () => header.evaluate(node => ({
+    height: node.getBoundingClientRect().height,
+    transcript: node.nextElementSibling?.getBoundingClientRect().top
+  }))
+  const connectedLayout = await layout()
+  const compact = await header.evaluate(node => {
+    const el = node as HTMLElement
+    const button = el.querySelector<HTMLElement>(".bot-title-pill")!
+    const indicator = button.querySelector<HTMLElement>(".bot-title-connection")!
+    const name = indicator.previousElementSibling!
+    el.style.width = "270px"
+    const result = {
+      labelHidden: getComputedStyle(indicator.firstElementChild!).display === "none",
+      visibleName: name.getBoundingClientRect().width > 24,
+      withinTitle: indicator.getBoundingClientRect().right <= button.getBoundingClientRect().right,
+      tooltip: button.title
+    }
+    el.style.removeProperty("width")
+    return result
+  })
+  assert.ok(compact.labelHidden && compact.visibleName && compact.withinTitle)
+  assert.match(compact.tooltip, /已连接招乎/)
   await page.locator('[data-bot-row-key="im:group-b"]').click()
   await page.evaluate(() => {
     const f = (window as any).fixture
@@ -114,13 +141,21 @@ async function verifyPrivateSidebar(page: Page) {
   await privateDot.waitFor()
   await privateRow.click()
   await privateDot.waitFor({ state: "detached" })
-  await page.getByRole("status").filter({ hasText: "招呼已离线" }).locator('[data-online="false"]').waitFor()
+  await title.locator('[data-connection="offline"]').waitFor()
+  assert.equal(await connection.innerText(), "离线")
+  assert.ok(await connection.evaluate(node =>
+    getComputedStyle(node, "::before").backgroundColor === getComputedStyle(node).color
+  ))
+  assert.equal(await header.getByRole("status").innerText(), "招乎已离线")
+  assert.deepEqual(await layout(), connectedLayout)
   await page.evaluate(() => {
     const f = (window as any).fixture
     f.personalIm = []
     f.bump()
   })
-  await page.getByText("招呼已离线", { exact: true }).waitFor({ state: "detached" })
+  await connection.waitFor({ state: "detached" })
+  assert.equal(await title.getAttribute("aria-describedby"), null)
+  assert.deepEqual(await layout(), connectedLayout)
   console.log("PASS: pinned and unpinned Bot overview read cursors and personal connection status")
 }
 
@@ -156,6 +191,8 @@ async function main() {
                 if (
                   [
                     "./BotImConversation",
+                    "./BotConversationHeader",
+                    "./BotConversationDetails",
                     "./BotImConversationRows",
                     "./BotDeliveredFile",
                     "./BotBrowserPanel",
@@ -176,6 +213,7 @@ async function main() {
                     "./BotConversationList",
                     "./BotPanelDivider",
                     "./BotWorkPanel",
+                    "./BotWorkStatus",
                     "./BotEditor",
                     "./BotWorkHeader",
                     "./BotWorkAttention",
@@ -217,11 +255,11 @@ async function main() {
               else if (a.path === "./BotConversationTools")
                 contents = `export const BotConversationTools=({children,conversationThreadId,executionDetails})=><div data-testid="execution-tools" data-thread={conversationThreadId} data-details={executionDetails}>{children}</div>;`
               else if (a.path === "./BotWorkPreview")
-                contents = `export const BotWorkPreview=({work,onOpen})=><button disabled={!work} onClick={onOpen}>打开任务对话</button>;export const isWorkDeletionPending=()=>false;export const BOT_WORK_DELETION_PENDING_MESSAGE="删除待完成";`
+                contents = `export const isBotDetailsOverlay=()=>false; export const BotWorkPreview=({work,onOpen})=><button disabled={!work} onClick={onOpen}>打开任务对话</button>;export const isWorkDeletionPending=()=>false;export const BOT_WORK_DELETION_PENDING_MESSAGE="删除待完成";`
               else if (a.path === "./BotMessageFilePreview")
                 contents = `export const BotMessageFilePreview=()=>null;`
               else if (a.path === "./BotConversation")
-                contents = `export const BotConversation=({work})=><div data-testid="private-conversation"><span>{work?.id==='work-a'?'任务对话：演示准备清单':'私人主对话'}</span></div>;`
+                contents = `export const BotConversation=({work})=><div className="bot-conversation-content" data-testid="private-conversation"><span>{work?.id==='work-a'?'任务对话：演示准备清单':'私人主对话'}</span></div>;`
               else
                 contents = [
                   "BotSkillSelect", "BotUnlinkDialog", "BotWorkPreview",
@@ -805,7 +843,8 @@ async function main() {
     await details.getByText("演示约定", { exact: true }).waitFor()
     await details.getByText("体验组约定", { exact: true }).waitFor()
     assert.equal(await details.getByText("私人偏好", { exact: true }).count(), 0)
-    await page.getByText("离线 · 保留本地记录", { exact: true }).first().waitFor()
+    await page.locator('.bot-im-header [data-connection="offline"]').getByText("离线", { exact: true }).waitFor()
+    assert.equal(await page.locator(".bot-im-header").getByRole("status").innerText(), "离线 · 保留本地记录")
     await details.getByRole("button", { name: "返回详情", exact: true }).click()
     await page.evaluate(() => { (window as any).fixture.gatewayAvailable = false })
     const listsBefore = await page.evaluate(() => (window as any).fixture.bindingListReads)

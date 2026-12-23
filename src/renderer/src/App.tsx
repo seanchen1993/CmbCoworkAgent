@@ -705,8 +705,12 @@ function App(): React.JSX.Element {
   // Set platform-specific titlebar insets and track zoom
   useLayoutEffect(() => {
     const platform = window.electron?.process?.platform
+    const TRAFFIC_LIGHT_BOTTOM_SCREEN = 40
 
     const updateInsets = (zoom: number): void => {
+      // Only the macOS window controls overlap the top of the web content.
+      const topInset = platform === "darwin" ? Math.ceil(TRAFFIC_LIGHT_BOTTOM_SCREEN / zoom) : 0
+      document.documentElement.style.setProperty("--titlebar-inset-top", `${topInset}px`)
       if (platform === "darwin") {
         const TRAFFIC_LIGHT_X = 16
         const TRAFFIC_LIGHT_WIDTH = 70
@@ -729,7 +733,6 @@ function App(): React.JSX.Element {
       if (detectedZoom > 0.5 && detectedZoom < 3) {
         setZoomLevel(detectedZoom)
 
-        const TRAFFIC_LIGHT_BOTTOM_SCREEN = 40
         const TITLEBAR_HEIGHT_CSS = 36
         const titlebarScreenHeight = TITLEBAR_HEIGHT_CSS * detectedZoom
         const extraPaddingScreen = Math.max(0, TRAFFIC_LIGHT_BOTTOM_SCREEN - titlebarScreenHeight)

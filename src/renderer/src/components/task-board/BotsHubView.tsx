@@ -79,7 +79,7 @@ function TaskBoardWorkspace({ client, view, surfaceSwitcher, onOpenWorkbench }: 
         onPreview={(id, workId) => select("project", id, workId)}
         onOpenWorkbench={onOpenWorkbench} />
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div className="app-drag-region h-10 shrink-0" />
+        <div className="app-drag-region bot-hub-top-inset" aria-hidden="true" />
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border px-4 pb-3">
           <h2 className="min-w-0 truncate py-1.5 font-semibold">{project?.name ??
             ({ all: "全部任务", running: "会话运行中", attention: "收件箱", unassigned: "非项目任务",

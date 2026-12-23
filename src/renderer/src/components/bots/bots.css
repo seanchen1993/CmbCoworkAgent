@@ -551,6 +551,10 @@
 .bot-search-expand {
   display: none;
 }
+/* Keep the board heading and both surface switchers aligned below the window controls. */
+.bot-hub-top-inset {
+  flex: 0 0 max(16px, var(--titlebar-inset-top, 0px));
+}
 /* Search replaces the view switcher without moving the conversation list. */
 .bot-hub-toolbar {
   --hub-action-size: 28px;
@@ -836,6 +840,46 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+.bot-chat-header:has(.bot-title-connection) {
+  container: bot-connected-header / inline-size;
+}
+.bot-title-connection {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-inline-start: 9px;
+  border-inline-start: 1px solid var(--bot-line);
+  color: var(--bot-muted);
+  font-size: 11px;
+  line-height: 14px;
+}
+.bot-title-connection::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.bot-title-connection[data-connection="online"]::before {
+  background: var(--bot-online);
+}
+.bot-title-connection[data-connection="revoked"]::before {
+  height: 2px;
+  border-radius: 1px;
+}
+@container bot-connected-header (width < 460px) {
+  .bot-title-connection { padding-inline-start: 0; border: 0; }
+  .bot-title-connection-label { display: none; }
+}
+@container bot-connected-header (width < 380px) {
+  /* Reclaim the empty left column when centering would hide the Bot name. */
+  .bot-personal-header > .bot-title-pill {
+    grid-column: 1 / 3;
+    justify-self: start;
+  }
+  .bot-title-pill { padding-inline: 6px 10px; gap: 5px; }
 }
 /* Float over the transcript only. Notices between the header and chat keep their own row. */
 [data-bot-floating-chat="true"] > .bot-personal-header:has(+ .bot-conversation-content:not([hidden])) {

@@ -1,3 +1,4 @@
+import { BotConversationTitle } from "./BotConversationHeader"
 import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
 import { BotDeliveredFile } from "./BotDeliveredFile"
@@ -329,38 +330,28 @@ export function BotImConversation({
             <ArrowLeft size={19} />
           </button>
         </div>
-        <button
-          className="bot-title-pill"
-          onClick={onDetails}
-          aria-label="查看招乎群详情"
-          aria-expanded={detailOpen}
-        >
-          <UsersRound size={22} strokeWidth={1.6} />
+        <BotConversationTitle title={conversation.title} label="查看招乎群详情" open={detailOpen}
+          onToggle={onDetails} connection={{
+            state: conversation.state === "revoked" ? "revoked" : conversation.connected ? "online" : "offline",
+            label: imConversationStatus(conversation)
+          }}>
+          <UsersRound size={22} strokeWidth={1.6} className="shrink-0" aria-hidden="true" />
           <span>{conversation.title}</span>
-        </button>
-        <button
-          className="bot-icon-button"
-          onClick={onDetails}
-          aria-label={detailOpen ? "关闭群详情" : "打开群详情"}
-          aria-expanded={detailOpen}
-        >
-          <PanelRight size={19} />
-        </button>
+        </BotConversationTitle>
+        <div className="bot-im-header-tools">
+          <button type="button" onClick={onManage} aria-haspopup="dialog"
+            className="bot-icon-button"
+            title={headerMode ? `发群方式：${headerMode}` : "管理群接入"}
+            aria-label={headerMode ? `发群方式：${headerMode}，管理群接入` : "管理群接入"}>
+            {headerMode && <span className="bot-im-header-mode">{headerMode}<ChevronDown size={13} aria-hidden="true" /></span>}
+            <MoreHorizontal size={17} aria-hidden="true" />
+          </button>
+          <button type="button" className="bot-icon-button" onClick={onDetails}
+            aria-label={detailOpen ? "关闭群详情" : "打开群详情"} aria-expanded={detailOpen}>
+            <PanelRight size={19} />
+          </button>
+        </div>
       </header>
-      <div className="bot-im-context">
-        <span>
-          <span
-            className="bot-im-connection-dot"
-            data-online={conversation.state === "active" && conversation.connected}
-          />
-          {imConversationStatus(conversation)}
-        </span>
-        <button onClick={onManage} aria-haspopup="dialog" aria-label={headerMode ? `发群方式：${headerMode}，管理群接入` : "管理群接入"}>
-          {headerMode
-            ? <>发群方式 · {headerMode}<ChevronDown size={13} aria-hidden="true" /></>
-            : <MoreHorizontal size={17} aria-hidden="true" />}
-        </button>
-      </div>
       {appView && <BotGroupPublicationNotice key={conversation.id} client={client} group={conversation} />}
       {controlError && (
         <div className="bot-notice" role="alert">

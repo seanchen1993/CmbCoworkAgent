@@ -12,6 +12,8 @@ async function main() {
       contents: `
 import React,{useState} from 'react';import {createRoot} from 'react-dom/client';
 import {BotsWorkspace} from './src/renderer/src/components/bots/BotsWorkspace';
+import {BotSurfaceSwitcher} from './src/renderer/src/components/task-board/BotSurfaceSwitcher';
+import {TaskBoardSidebar} from './src/renderer/src/components/task-board/TaskBoardSidebar';
 import {useBotViewStore} from './src/renderer/src/components/bots/view-store';
 import {useBotGroupDrafts,sendGroupDraft} from './src/renderer/src/lib/bot-group-drafts';
 import {BotDraftFileTransfer,pendingNewChatHandoff,newChatFileLabels,newChatFileText} from './src/renderer/src/lib/bot-new-chat-files';
@@ -177,7 +179,13 @@ f.nativeAbortProbe = async () => {
         delete api.file
       }
 };
-function Fixture(){const [view,setView]=useState('bots'),[host,setHost]=useState('synthetic');f.change=setView;f.host=setHost;return <div data-fixture-host={host}>{view==='bots'?<BotsWorkspace client={clients[host]}/>:<button onClick={()=>setView('bots')}>Return synthetic Bots</button>}</div>}
+function Fixture(){
+  const [view,setView]=useState('bots'),[host,setHost]=useState('synthetic'),[hub,setHub]=useState(null);
+  f.change=setView;f.host=setHost;f.hub=setHub;
+  const switcher=hub && <BotSurfaceSwitcher surface={hub} preference="remember" onSelectSurface={setHub} onChangePreference={()=>{}}/>;
+  if(hub==="board")return <div className="bots-workspace"><TaskBoardSidebar scope="all" expanded={[]} surfaceSwitcher={switcher}/></div>;
+  return <div data-fixture-host={host}>{view==='bots'?<BotsWorkspace client={clients[host]} surfaceSwitcher={switcher}/>:<button onClick={()=>setView('bots')}>Return synthetic Bots</button>}</div>
+}
 createRoot(document.getElementById('root')).render(<Fixture/>);
 `
     },
@@ -361,6 +369,28 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await toolbarLayout(264, 86)
     await page.getByRole("button", { name: "返回工作台", exact: true }).click()
     await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
+    // Both hub surfaces reserve the same space, including during search and at reduced macOS zoom.
+    await page.evaluate(() => Reflect.get(window, "fixture").hub("bots"))
+    const hubTop = (inset: number) =>
+      page.locator(".bot-hub-toolbar").evaluate((toolbar, top) => {
+        const sidebar = toolbar.closest<HTMLElement>(".bots-sidebar")!
+        sidebar.style.setProperty("--titlebar-inset-top", top + "px")
+        return toolbar.getBoundingClientRect().top - sidebar.getBoundingClientRect().top
+      }, inset)
+    assert.equal(await hubTop(0), 16)
+    await page.getByRole("button", { name: "搜索 Bot", exact: true }).click()
+    const hubSearch = page.getByRole("textbox", { name: "搜索 Bot" })
+    await hubSearch.waitFor()
+    assert.equal(await hubTop(0), 16)
+    await hubSearch.press("Escape")
+    await hubSearch.waitFor({ state: "detached" })
+    assert.equal(await hubTop(40), 40)
+    assert.equal(await hubTop(54), 54)
+    await page.getByRole("button", { name: "任务视图", exact: true }).click()
+    await page.getByLabel("任务看板导航").waitFor()
+    assert.equal(await hubTop(0), 16)
+    assert.equal(await hubTop(40), 40)
+    await page.evaluate(() => Reflect.get(window, "fixture").hub(null))
     await toolbarStyles.evaluate((node) => node.remove())
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
 

@@ -2192,7 +2192,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           }}
         >
           {!hasReturn && !surfaceSwitcher && <div className="bot-sidebar-safe-area" aria-hidden="true" />}
-          {surfaceSwitcher && <div className="app-drag-region h-10 shrink-0" />}
+          {surfaceSwitcher && <div className="app-drag-region bot-hub-top-inset" aria-hidden="true" />}
           <div className={surfaceSwitcher ? "bot-hub-toolbar" : "bots-sidebar-toolbar"}>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -2792,7 +2792,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           ) : selected ? (
             <>
               <BotConversationHeader bot={selected} hostId={client.hostId} open={personalDetailOpen}
-                triggerRef={detailTriggerRef} onToggle={togglePersonalDetail}
+                triggerRef={detailTriggerRef} onToggle={togglePersonalDetail} personalImConnected={personalIm?.connected}
                 heading={activeWorkId ? (
                   <div className="bot-task-heading">
                     <button type="button" className="bot-task-parent" title={taskParentLabel}
@@ -2814,14 +2814,6 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   </button>
                 )}
               </BotConversationHeader>
-              {personalIm && (
-                <div className="bot-im-context" role="status">
-                  <span>
-                    <span className="bot-im-connection-dot" data-online={personalIm.connected} aria-hidden="true" />
-                    {personalIm.connected ? "已连接招呼" : "招呼已离线"}
-                  </span>
-                </div>
-              )}
               {!activeWorkId && <BotWorkQuestions key={selected.id} client={client} botId={selected.id}
                 tasks={snapshot?.tasks ?? []} works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]}
                 onWork={id => selectWork(id)} onOpenApproval={openWorkApproval} />}
