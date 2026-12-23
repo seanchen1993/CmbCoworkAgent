@@ -260,6 +260,7 @@ import type {
   ProjectMetricGroup,
   ProjectMetricGroupOptions,
   DashboardOrgScope,
+  DashboardPluginScope,
   DashboardOverviewTab,
   ProjectMetricListOptions,
   ProjectMetricProjectsData,
@@ -3211,7 +3212,7 @@ interface CustomAPI {
     pluginAggregate: (
       adapterName: string,
       range: { from: string; to: string },
-      scope?: DashboardOrgScope
+      scope?: DashboardPluginScope
     ) => Promise<{ success: boolean; data?: DashboardPluginAggregate; error?: string }>
     projectModeFeatureCommits: (
       projectId: string,

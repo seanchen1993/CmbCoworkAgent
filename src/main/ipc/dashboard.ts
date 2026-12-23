@@ -87,6 +87,7 @@ import {
   assertProjectModeResultComplete
 } from "./project-mode-query-scope"
 import { ProjectModePageCache } from "./project-mode-page-cache"
+import { collectDashboardCompositeBuckets } from "./dashboard-composite"
 import { fetchProjectModeCommitIds } from "./project-mode-commit-ids"
 import {
   featureExecutionAggs,
@@ -271,6 +272,7 @@ import {
   computeUnmeasuredRatio,
   makeMockEfficiency,
   mergeEfficiencyAdoptionResults,
+  mergeDashboardCodeStats,
   normalizeChangeKindBuckets,
   normalizeNewRatioHistogram,
   type DashboardEfficiencyData
@@ -350,6 +352,7 @@ import type {
   ProjectMetricListOptions,
   ProjectMetricTrendFilters,
   DashboardOrgScope,
+  DashboardPluginScope,
   DashboardOverviewTab,
   ProjectMetricGroup,
   ProjectMetricGroupOptions
@@ -9672,9 +9675,13 @@ function splitMockCodeStatsAcrossFeatures(
   }
   const weights = Array.from({ length: count }, (_, i) => count - i)
   const weightSum = weights.reduce((acc, w) => acc + w, 0)
+  let cumulative = 0
   return weights.map((weight) => {
-    const frac = weight / weightSum
-    const scale = (value: number): number => Math.round(value * frac)
+    // 分摊整数时用相邻累计值的差，保证每个原始计数都能加回汇总。
+    const previous = cumulative
+    cumulative += weight
+    const scale = (value: number): number =>
+      Math.round((value * cumulative) / weightSum) - Math.round((value * previous) / weightSum)
     return makeDashboardCodeStats({
       generatedLines: scale(stats.generatedLines),
       deletedLines: scale(stats.deletedLines),
@@ -9695,9 +9702,10 @@ function makeMockStageBuckets(
   conversationCount: number
 ): DashboardStageBuckets {
   // Deterministic fractions across [plugin_constrained, vibecoding, unattributed].
-  const fractions = [0.45, 0.45, 0.1]
+  const first = Math.round(conversationCount * 0.45)
+  const attributed = Math.round(conversationCount * 0.9)
+  const conv = [first, attributed - first, conversationCount - attributed]
   const [code0, code1, code2] = splitMockCodeStatsAcrossFeatures(codeStats, 3)
-  const conv = fractions.map((f) => Math.round(conversationCount * f))
   return {
     pluginConstrained: { conversationCount: conv[0] ?? 0, codeStats: code0 ?? null },
     vibecoding: { conversationCount: conv[1] ?? 0, codeStats: code1 ?? null },
@@ -10368,66 +10376,68 @@ function makeMockProjectMode(range: TimeRange, opts?: OrgFilterOptions): Dashboa
         pushedCommitCount: scaleMockMetricNumber(34, aggScale)
       })
     },
-    adapters: deepScaleMockMetrics(
-      (
-        [
-          {
-            name: "claude-code",
-            version: "1.4.2",
-            projectCount: 1,
-            featureCount: 3,
-            conversationCount: 128,
-            userCount: 18,
-            allVersionsUserCount: 24,
-            codeStats: makeDashboardCodeStats({
-              generatedLines: 5200,
-              deletedLines: 800,
-              measuredGeneratedLines: 4800,
-              effectiveGeneratedLines: 4200,
-              adoptedLines: 3100,
-              pushedMeasuredGeneratedLines: 4000,
-              pushedEffectiveGeneratedLines: 3600,
-              pushedAdoptedLines: 2700,
-              pushedCommitCount: 42
-            })
-          },
-          {
-            name: "claude-code",
-            version: "1.4.0",
-            projectCount: 1,
-            featureCount: 2,
-            conversationCount: 47,
-            userCount: 10,
-            allVersionsUserCount: 24,
-            codeStats: makeDashboardCodeStats({
-              generatedLines: 1800,
-              deletedLines: 200,
-              measuredGeneratedLines: 1600,
-              effectiveGeneratedLines: 1400,
-              adoptedLines: 900,
-              pushedMeasuredGeneratedLines: 1200,
-              pushedEffectiveGeneratedLines: 1000,
-              pushedAdoptedLines: 650,
-              pushedCommitCount: 14
-            })
-          },
-          {
-            name: "codex",
-            version: "0.9.1",
-            projectCount: 1,
-            featureCount: 1,
-            conversationCount: 0,
-            userCount: 0,
-            allVersionsUserCount: 0,
-            codeStats: null
-          }
-        ] as Array<Omit<ProjectModeAdapterView, "stageBuckets">>
-      ).map((adapter) => ({
+    adapters: (
+      [
+        {
+          name: "claude-code",
+          version: "1.4.2",
+          projectCount: 1,
+          featureCount: 3,
+          conversationCount: 128,
+          userCount: 18,
+          allVersionsUserCount: 24,
+          codeStats: makeDashboardCodeStats({
+            generatedLines: 5200,
+            deletedLines: 800,
+            measuredGeneratedLines: 4800,
+            effectiveGeneratedLines: 4200,
+            adoptedLines: 3100,
+            pushedMeasuredGeneratedLines: 4000,
+            pushedEffectiveGeneratedLines: 3600,
+            pushedAdoptedLines: 2700,
+            pushedCommitCount: 42
+          })
+        },
+        {
+          name: "claude-code",
+          version: "1.4.0",
+          projectCount: 1,
+          featureCount: 2,
+          conversationCount: 47,
+          userCount: 10,
+          allVersionsUserCount: 24,
+          codeStats: makeDashboardCodeStats({
+            generatedLines: 1800,
+            deletedLines: 200,
+            measuredGeneratedLines: 1600,
+            effectiveGeneratedLines: 1400,
+            adoptedLines: 900,
+            pushedMeasuredGeneratedLines: 1200,
+            pushedEffectiveGeneratedLines: 1000,
+            pushedAdoptedLines: 650,
+            pushedCommitCount: 14
+          })
+        },
+        {
+          name: "codex",
+          version: "0.9.1",
+          projectCount: 1,
+          featureCount: 1,
+          conversationCount: 0,
+          userCount: 0,
+          allVersionsUserCount: 0,
+          codeStats: null
+        }
+      ] as Array<Omit<ProjectModeAdapterView, "stageBuckets">>
+    ).map((row) => {
+      const adapter = deepScaleMockMetrics(row, aggScale)
+      const codeStats = adapter.codeStats && makeDashboardCodeStats(adapter.codeStats)
+      return {
         ...adapter,
-        stageBuckets: makeMockStageBuckets(adapter.codeStats, adapter.conversationCount)
-      })),
-      aggScale
-    ),
+        codeStats,
+        stageBuckets: makeMockStageBuckets(codeStats, adapter.conversationCount)
+      }
+    }),
     topSkills: deepScaleMockMetrics(
       [
         { skill: "代码审查", count: 58 },
@@ -12520,12 +12530,25 @@ interface DashboardProjectModeTracesData {
 /** Time-range filter over the trace index, plus an `exists harnessProjectId` clause. */
 function projectModeTraceFilters(
   range: TimeRange | null,
-  orgFilterClause: Record<string, unknown> | null
+  orgFilterClause: Record<string, unknown> | null,
+  projectIds?: string[]
 ): Record<string, unknown>[] {
   return [
     ...projectModeMetricTimeFilters("startedAt", range),
     { exists: { field: "harnessProjectId" } },
-    ...(orgFilterClause ? [orgFilterClause] : [])
+    ...(orgFilterClause ? [orgFilterClause] : []),
+    ...(projectIds ? [{ terms: { harnessProjectId: projectIds } }] : [])
+  ]
+}
+
+function projectModeCodeEventFilters(
+  orgFilterClause: Record<string, unknown> | null,
+  projectIds?: string[]
+): Record<string, unknown>[] {
+  return [
+    ...(orgFilterClause ? [orgFilterClause] : []),
+    { exists: { field: "properties.harnessProjectId" } },
+    ...(projectIds ? [{ terms: { "properties.harnessProjectId": projectIds } }] : [])
   ]
 }
 
@@ -13517,10 +13540,12 @@ async function fetchProjectModeFilteredProjectIds(
       ids: { terms: { field: "properties.projectId", size: PROJECT_MODE_PROJECT_ID_LIMIT } }
     }
   })) as EsSearchResponse
+  assertProjectModeResultComplete(raw)
   const idsAgg = asRecord(asRecord(raw.aggregations).ids)
   const buckets = idsAgg.buckets
-  if (!Array.isArray(buckets)) return { ids: [], truncated: false }
-  const ids = buckets.map((bucket) => asString(asRecord(bucket).key)).filter(Boolean)
+  if (!Array.isArray(buckets)) throw new Error("项目筛选范围未完整返回，请重试")
+  const ids = buckets.map((bucket) => asString(asRecord(bucket).key))
+  if (ids.some((id) => !id)) throw new Error("项目筛选范围包含无效项目 ID")
   // Snapshots are a deterministic one-doc-per-project upsert, so the terms agg's
   // `sum_other_doc_count` is exactly the number of matching projects that did not
   // fit under the cap. > 0 means the project set was truncated, so the caller's
@@ -13600,6 +13625,59 @@ function parseProjectModeTopUserBuckets(raw: unknown): ProjectModeTopUser[] {
   return result
 }
 
+/**
+ * 通常一次 terms 查询就能取齐。仅对超过版本上限的插件分页重查，整组替换，不能叠加前 50 条。
+ * 版本缺失与空串同属“未上报版本”，单独过滤统计，既能跨两种记录去重人数，也不会产生空游标。
+ */
+async function completePluginVersions(
+  index: "trace" | "event",
+  query: Record<string, unknown>,
+  buckets: unknown,
+  metrics: Record<string, unknown>
+): Promise<void> {
+  if (!Array.isArray(buckets)) throw new Error("插件汇总未完整返回，请重试")
+  const prefix = index === "trace" ? "" : "properties."
+  const field = prefix + "harnessAdapterVersion"
+  for (const bucket of buckets) {
+    const adapter = asRecord(bucket)
+    const versions = asRecord(adapter.by_version)
+    if (asNumber(versions.sum_other_doc_count) <= 0) continue
+    const nameFilter = { term: { [prefix + "harnessAdapterName"]: adapter.key } }
+    let unversioned: Record<string, unknown> | undefined
+    const rows = await collectDashboardCompositeBuckets(
+      {
+        size: 0,
+        query: { bool: { filter: [query, nameFilter] } },
+        aggs: {
+          unversioned: { filter: pluginVersionFilters(field, "")[0], aggs: metrics },
+          versions: {
+            composite: { size: 100, sources: [{ version: { terms: { field } } }] },
+            aggs: metrics
+          }
+        }
+      },
+      "versions",
+      (body) => esQuery(getEsIndex(index), body),
+      (raw, key) => {
+        assertProjectModeResultComplete(raw)
+        const aggs = asRecord(asRecord(raw).aggregations)
+        unversioned ??= asRecord(aggs.unversioned)
+        return asRecord(aggs[key])
+      }
+    )
+    if (!unversioned || !Number.isSafeInteger(unversioned.doc_count)) {
+      throw new Error("未上报版本数据未完整返回，请重试")
+    }
+    versions.buckets = [
+      ...rows.flatMap((row) => {
+        const version = asRecord(row.key).version
+        return version === "" ? [] : [{ ...row, key: version }]
+      }),
+      ...(asNumber(unversioned.doc_count) ? [{ ...unversioned, key: "" }] : [])
+    ]
+  }
+}
+
 /** Aggregate project-mode usage from the trace index over the selected range. */
 async function fetchProjectModeUsage(
   range: TimeRange,
@@ -13634,10 +13712,7 @@ async function fetchProjectModeUsage(
     size: 0,
     query: {
       bool: {
-        filter: [
-          ...projectModeTraceFilters(range, orgFilterClause),
-          ...(leanProjectIds ? [{ terms: { harnessProjectId: leanProjectIds } }] : [])
-        ]
+        filter: projectModeTraceFilters(range, orgFilterClause, leanProjectIds)
       }
     },
     aggs: {
@@ -13682,6 +13757,7 @@ async function fetchProjectModeUsage(
     }
   }
   const raw = (await queryToolUsage(body)) as EsSearchResponse
+  assertProjectModeResultComplete(raw)
   const aggs = asRecord(raw.aggregations)
 
   const totalInputTokens = asNumber(asRecord(aggs.total_input_tokens).value)
@@ -13694,6 +13770,7 @@ async function fetchProjectModeUsage(
 
   const adapters = new Map<string, ProjectModeAdapterView>()
   const adapterBuckets = asRecord(aggs.by_adapter).buckets
+  await completePluginVersions("trace", body.query, adapterBuckets, adapterConversationAggs)
   if (Array.isArray(adapterBuckets)) {
     for (const bucket of adapterBuckets) {
       const b = asRecord(bucket)
@@ -14112,53 +14189,32 @@ function buildProjectModeCodeAggs(
   return { codeGenFilters, codeAdoptFilters, perBucketAggs }
 }
 
-/**
- * Map the nested `harnessAdapterName → harnessAdapterVersion` bucket tree → code
- * stats keyed by `adapterKey(name, version)`. Mirrors the usage-side adapter
- * merge: read version-level stats when versions exist, else the name-level bucket.
- */
-function parseAdapterCodeStatsBuckets(buckets: unknown): Map<string, DashboardCodeStats> {
-  const map = new Map<string, DashboardCodeStats>()
-  if (!Array.isArray(buckets)) return map
-  for (const bucket of buckets) {
-    const b = asRecord(bucket)
-    const name = asString(b.key)
-    if (!name) continue
-    const rawVersions = asRecord(b.by_version).buckets
-    const versions = Array.isArray(rawVersions) ? rawVersions : []
-    if (versions.length === 0) {
-      map.set(adapterKey(name), normalizeCodeStatsFromContainer(b))
-      continue
-    }
-    for (const vb of versions) {
-      const v = asRecord(vb)
-      const version = asOptionalString(v.key)
-      map.set(adapterKey(name, version), normalizeCodeStatsFromContainer(v))
-    }
-  }
-  return map
+interface AdapterCodeBucket {
+  name: string
+  version?: string
+  codeStats: DashboardCodeStats
+  stages: Record<StageBucket, DashboardCodeStats>
 }
 
-/** Same adapter bucket tree as parseAdapterCodeStatsBuckets, but reads the stage×skill sub-aggs. */
-function parseAdapterStageBucketsBuckets(
-  buckets: unknown
-): Map<string, Record<StageBucket, DashboardCodeStats>> {
-  const map = new Map<string, Record<StageBucket, DashboardCodeStats>>()
+/** 保留代码事件自己的插件和版本，即使该版本没有 Trace 或当前项目快照。 */
+function parseAdapterCodeStatsBuckets(buckets: unknown): Map<string, AdapterCodeBucket> {
+  const map = new Map<string, AdapterCodeBucket>()
   if (!Array.isArray(buckets)) return map
   for (const bucket of buckets) {
     const b = asRecord(bucket)
     const name = asString(b.key)
     if (!name) continue
-    const rawVersions = asRecord(b.by_version).buckets
-    const versions = Array.isArray(rawVersions) ? rawVersions : []
-    if (versions.length === 0) {
-      map.set(adapterKey(name), parseStageBucketCodeStats(b))
-      continue
-    }
-    for (const vb of versions) {
-      const v = asRecord(vb)
-      const version = asOptionalString(v.key)
-      map.set(adapterKey(name, version), parseStageBucketCodeStats(v))
+    const versions = asRecord(b.by_version).buckets
+    const hasVersions = Array.isArray(versions) && versions.length > 0
+    for (const row of hasVersions ? versions : [b]) {
+      const v = asRecord(row)
+      const version = hasVersions ? asOptionalString(v.key) : undefined
+      map.set(adapterKey(name, version), {
+        name,
+        version,
+        codeStats: normalizeCodeStatsFromContainer(v),
+        stages: parseStageBucketCodeStats(v)
+      })
     }
   }
   return map
@@ -14174,9 +14230,7 @@ type ProjectModeCodeStatsResult = {
   /** 仅由 Skill 生成的代码（code 事件带非空 usedSkills）整体汇总。 */
   skillOverall: DashboardCodeStats
   byProject: Map<string, DashboardCodeStats>
-  byAdapter: Map<string, DashboardCodeStats>
-  /** 每个 adapter 的 stage×skill 三桶代码拆分，键同 byAdapter。 */
-  byAdapterStage: Map<string, Record<StageBucket, DashboardCodeStats>>
+  byAdapter: Map<string, AdapterCodeBucket>
   bySkill: DashboardSkillCodeAdoptionStats[]
   /**
    * 当前项目模式范围内（org/时间过滤后）出现过的外部上报来源列表（`properties.source`
@@ -14247,7 +14301,16 @@ async function fetchProjectModeCodeAggs(
     },
     aggs: buildAggs(perBucketAggs, scopedProjectIds)
   }
-  return esQuery(getEsIndex("event"), body)
+  const raw = await esQuery(getEsIndex("event"), body)
+  if (body.aggs.by_adapter) {
+    assertProjectModeResultComplete(raw)
+    const adapters = asRecord(asRecord(raw).aggregations).by_adapter
+    await completePluginVersions("event", body.query, asRecord(adapters).buckets, {
+      ...perBucketAggs,
+      ...stageBucketCodeAggs(perBucketAggs)
+    })
+  }
+  return raw
 }
 
 async function fetchProjectModeAggregateCodeStats(
@@ -14266,11 +14329,7 @@ async function fetchProjectModeAggregateCodeStats(
   // 否则会把平台全量代码事件也算进来，导致与「平台运营概览」数值一致。
   // 注意：source 枚举（by_source）必须用「不含 source 过滤」的 extraFilters，否则选定 source 后
   // 候选会塌缩成单值。统计口径才叠加 sourceClause（statExtraFilters / statSkillOnlyFilters）。
-  const extraFilters = [
-    ...(orgFilterClause ? [orgFilterClause] : []),
-    { exists: { field: "properties.harnessProjectId" } },
-    ...(leanProjectIds ? [{ terms: { "properties.harnessProjectId": leanProjectIds } }] : [])
-  ]
+  const extraFilters = projectModeCodeEventFilters(orgFilterClause, leanProjectIds)
   const sourceClause = buildCodeSourceFilterClause(source)
   const statExtraFilters = sourceClause ? [...extraFilters, sourceClause] : extraFilters
   // source 枚举只在「未按 source 收窄」时做：此时 statExtraFilters 不含 sourceClause，
@@ -14303,7 +14362,7 @@ async function fetchProjectModeAggregateCodeStats(
           aggs: {
             ...perBucketAggs,
             by_version: {
-              terms: { field: "properties.harnessAdapterVersion", size: 50 },
+              terms: { field: "properties.harnessAdapterVersion", size: 50, missing: "" },
               aggs: { ...perBucketAggs, ...stageBucketCodeAggs(perBucketAggs) }
             },
             ...stageBucketCodeAggs(perBucketAggs)
@@ -14337,7 +14396,6 @@ async function fetchProjectModeAggregateCodeStats(
     skillOverall: normalizeCodeStatsFromAggs(skillOverallRaw),
     byProject: new Map<string, DashboardCodeStats>(),
     byAdapter: parseAdapterCodeStatsBuckets(asRecord(adapterAggs.by_adapter).buckets),
-    byAdapterStage: parseAdapterStageBucketsBuckets(asRecord(adapterAggs.by_adapter).buckets),
     bySkill: combineSkillCodeAdoptionStats(
       normalizeSkillCodeAdoptionBuckets({ aggregations: skillAggs }, "by_skill"),
       normalizeSkillCodeAdoptionBuckets({ aggregations: skillAggs }, "by_skill_source")
@@ -15287,6 +15345,60 @@ async function fetchDashboardEfficiency(
   }
 }
 
+/** 版本可能只出现在对话、快照或代码其中一侧，三方取并集。 */
+function mergeProjectModeAdapters(
+  usage: Map<string, ProjectModeAdapterView>,
+  snapshots: Map<string, ProjectModeSnapshotAdapterCount>,
+  code: Map<string, AdapterCodeBucket>
+): ProjectModeAdapterView[] {
+  const adapters = new Map<string, ProjectModeAdapterView>()
+  for (const [key, row] of usage) adapters.set(key, { ...row })
+  for (const [key, row] of [...snapshots, ...code]) {
+    if (adapters.has(key)) continue
+    adapters.set(key, {
+      name: row.name,
+      version: row.version,
+      projectCount: 0,
+      featureCount: 0,
+      conversationCount: 0,
+      userCount: 0,
+      allVersionsUserCount: 0,
+      codeStats: null,
+      stageBuckets: emptyStageBuckets()
+    })
+  }
+  for (const [key, adapter] of adapters) {
+    const snapshot = snapshots.get(key)
+    const stats = code.get(key)
+    adapter.projectCount = snapshot?.projectCount ?? 0
+    adapter.featureCount = snapshot?.featureCount ?? 0
+    adapter.codeStats = stats?.codeStats ?? null
+    adapter.stageBuckets = withStageBucketsCode(adapter.stageBuckets, stats?.stages)
+  }
+  return [...adapters.values()].sort(
+    (a, b) =>
+      b.projectCount - a.projectCount ||
+      b.conversationCount - a.conversationCount ||
+      a.name.localeCompare(b.name) ||
+      (a.version ?? "").localeCompare(b.version ?? "")
+  )
+}
+
+/** 汇总、阶段细分和来源切换共用同一快照范围。undefined 表示不限定，[] 表示没有匹配项目。 */
+async function resolveProjectModeProjectScope(
+  range: TimeRange,
+  opts: OrgFilterOptions | undefined,
+  access: DashboardAccessContext
+): Promise<{ ids?: string[]; truncated: boolean }> {
+  if (!projectModeNarrowingEnabled(opts)) return { truncated: false }
+  return fetchProjectModeFilteredProjectIds(
+    projectModeSnapshotFilters(
+      buildProjectModeOrgFilter(opts, access),
+      ...projectModeSnapshotFilterArgs(opts, range)
+    )
+  )
+}
+
 /** Overview payload: snapshot aggregates + trace usage + code adoption + first list page. */
 async function fetchProjectMode(
   range: TimeRange,
@@ -15300,24 +15412,11 @@ async function fetchProjectMode(
     projectModeCommitIdCache.clear()
   }
 
-  // 「仅精益项目」/「仅本期新建」：这两个条件都只存在于自愈快照上（projectFromLean、
-  // lifecycleCreatedAt），trace / code 事件里没有，所以先把命中的项目 id 集解析出来，用于圈定
-  // 遥测汇总；快照聚合与项目列表自己就在快照上，直接按条件过滤即可，不需要 id 集。两个开关
-  // 同时打开时，这里拿到的天然是交集——条件都拼在同一个 filter 数组里。
-  // id 集超过 PROJECT_MODE_PROJECT_ID_LIMIT 时截断，leanTruncated 透传给前端做守卫提示。空集表示
-  // 没有项目命中 → 遥测 terms IN [] 命中 0 条，汇总为 0（语义正确）。
-  let scopedProjectIds: string[] | undefined
-  let leanTruncated = false
-  if (projectModeNarrowingEnabled(opts)) {
-    const resolved = await fetchProjectModeFilteredProjectIds(
-      projectModeSnapshotFilters(
-        buildProjectModeOrgFilter(opts, access),
-        ...projectModeSnapshotFilterArgs(opts, range)
-      )
-    )
-    scopedProjectIds = resolved.ids
-    leanTruncated = resolved.truncated
-  }
+  const { ids: scopedProjectIds, truncated: leanTruncated } = await resolveProjectModeProjectScope(
+    range,
+    opts,
+    access
+  )
 
   // 总览与列表解耦：快照口径走 size:0 聚合、不回拉文档；列表第一页走 ES 分页。四条并行。
   const [snap, usage, code, projectPage] = await Promise.all([
@@ -15342,40 +15441,7 @@ async function fetchProjectMode(
         )
   ])
 
-  // Adapter rows: usage carries conversation counts, snapshot aggs carry project /
-  // feature counts, code aggs carry adoption — union by adapterKey.
-  const adapters = new Map<string, ProjectModeAdapterView>()
-  for (const [key, view] of usage.adapters) adapters.set(key, { ...view })
-  for (const [key, snapAdapter] of snap.adapters) {
-    const existing = adapters.get(key)
-    if (existing) {
-      existing.projectCount += snapAdapter.projectCount
-      existing.featureCount += snapAdapter.featureCount
-    } else {
-      adapters.set(key, {
-        name: snapAdapter.name,
-        version: snapAdapter.version,
-        projectCount: snapAdapter.projectCount,
-        featureCount: snapAdapter.featureCount,
-        conversationCount: 0,
-        userCount: 0,
-        allVersionsUserCount: 0,
-        codeStats: null,
-        stageBuckets: emptyStageBuckets()
-      })
-    }
-  }
-  for (const [key, adapter] of adapters) {
-    adapter.codeStats = code.byAdapter.get(key) ?? null
-    adapter.stageBuckets = withStageBucketsCode(adapter.stageBuckets, code.byAdapterStage.get(key))
-  }
-  const adapterList = [...adapters.values()].sort(
-    (a, b) =>
-      b.projectCount - a.projectCount ||
-      b.conversationCount - a.conversationCount ||
-      a.name.localeCompare(b.name) ||
-      (a.version ?? "").localeCompare(b.version ?? "")
-  )
+  const adapterList = mergeProjectModeAdapters(usage.adapters, snap.adapters, code.byAdapter)
 
   return {
     summary: {
@@ -15419,18 +15485,7 @@ async function fetchProjectModeCodeStatsBySource(
   source: string | null | undefined
 ): Promise<{ codeStats: DashboardCodeStats; skillCodeStats: DashboardCodeStats }> {
   const access = requireDashboardProjectModeAccess()
-  // 与 fetchProjectMode 一致：开关收窄时先解析命中的项目 id 集，用于圈定 code 事件。
-  // 这里换的是同一块数，口径必须跟着走，否则切 source 会把开关的效果抹掉。
-  let scopedProjectIds: string[] | undefined
-  if (projectModeNarrowingEnabled(opts)) {
-    const resolved = await fetchProjectModeFilteredProjectIds(
-      projectModeSnapshotFilters(
-        buildProjectModeOrgFilter(opts, access),
-        ...projectModeSnapshotFilterArgs(opts, range)
-      )
-    )
-    scopedProjectIds = resolved.ids
-  }
+  const { ids: scopedProjectIds } = await resolveProjectModeProjectScope(range, opts, access)
   const code = await fetchProjectModeAggregateCodeStats(
     range,
     opts,
@@ -16211,13 +16266,13 @@ function harnessNodeNameTraceFilterClause(nodeName: string): Record<string, unkn
 }
 
 /** Trace-side `by_node` agg (conversations per stage) with nested status + stage-bucket sub-aggs. */
-function traceNodeStatusAgg(): Record<string, unknown> {
+function traceNodeStatusAgg(missing: string = UNATTRIBUTED_NODE_NAME): Record<string, unknown> {
   return {
     by_node: {
       terms: {
         field: "harnessNodeName",
         size: PROJECT_MODE_FEATURE_SLUG_LIMIT,
-        missing: UNATTRIBUTED_NODE_NAME
+        missing
       },
       aggs: {
         by_status: { terms: { field: "harnessNodeStatus", size: NODE_STATUS_TERMS_SIZE } },
@@ -16228,13 +16283,16 @@ function traceNodeStatusAgg(): Record<string, unknown> {
 }
 
 /** Event-side `by_node` agg (code stats per stage) with nested status + stage-bucket sub-aggs carrying the same code stats. */
-function codeNodeStatusAgg(perBucketAggs: Record<string, unknown>): Record<string, unknown> {
+function codeNodeStatusAgg(
+  perBucketAggs: Record<string, unknown>,
+  missing: string = UNATTRIBUTED_NODE_NAME
+): Record<string, unknown> {
   return {
     by_node: {
       terms: {
         field: "properties.harnessNodeName",
         size: PROJECT_MODE_FEATURE_SLUG_LIMIT,
-        missing: UNATTRIBUTED_NODE_NAME
+        missing
       },
       aggs: {
         ...perBucketAggs,
@@ -16629,90 +16687,140 @@ interface DashboardPluginAggregate {
   byNode: ProjectModeFeatureNode[]
 }
 
-/**
- * Aggregate one plugin's project-mode usage across users: conversations + distinct
- * projects (trace index) and code adoption (event index), both overall and per
- * workflow node (stage). Keyed on harnessAdapterName so it merges plugin versions.
- */
+/** 按版本展开时，空串与 terms.missing 的空版本桶对应。按插件展开不加版本限制。 */
+function pluginVersionFilters(field: string, version?: string): Record<string, unknown>[] {
+  if (version === undefined) return []
+  if (version) return [{ term: { [field]: version } }]
+  return [
+    {
+      bool: {
+        should: [{ term: { [field]: "" } }, { bool: { must_not: { exists: { field } } } }],
+        minimum_should_match: 1
+      }
+    }
+  ]
+}
+
 async function fetchPluginAggregate(
   adapterName: string,
   range: TimeRange,
-  scope?: DashboardOrgScope
+  scope?: DashboardPluginScope
 ): Promise<DashboardPluginAggregate> {
   const access = requireDashboardProjectModeAccess()
-  const normalizedAdapterName = adapterName.trim()
+  const name = adapterName.trim()
   const empty: DashboardPluginAggregate = {
-    adapterName: normalizedAdapterName,
+    adapterName: name,
     conversationCount: 0,
     projectCount: 0,
     codeStats: null,
     byNode: []
   }
-  if (!normalizedAdapterName) return empty
+  if (!name) return empty
 
-  const orgFilterClause = buildProjectModeOrgFilter(scope, access)
-  // Event side mirrors fetchProjectModeAggregateCodeStats: only project-mode code
-  // events (those carrying properties.harnessProjectId), scoped to this adapter.
-  const adapterEventFilters = [
-    ...(orgFilterClause ? [orgFilterClause] : []),
-    { exists: { field: "properties.harnessProjectId" } },
-    { term: { "properties.harnessAdapterName": normalizedAdapterName } }
-  ]
-
-  const [traceRaw, overallCodeRaw, nodeCodeRaw] = await Promise.all([
+  const { ids } = await resolveProjectModeProjectScope(range, scope, access)
+  if (ids?.length === 0) return empty
+  const org = buildProjectModeOrgFilter(scope, access)
+  const version = scope?.adapterVersion
+  const [traceRaw, codeRaw] = await Promise.all([
     esQuery(getEsIndex("trace"), {
       size: 0,
       query: {
         bool: {
           filter: [
-            ...projectModeTraceFilters(range, orgFilterClause),
-            { term: { harnessAdapterName: normalizedAdapterName } }
+            ...projectModeTraceFilters(range, org, ids),
+            { term: { harnessAdapterName: name } },
+            ...pluginVersionFilters("harnessAdapterVersion", version)
           ]
         }
       },
       aggs: {
-        // 对话数与阶段细分同项目列表口径：主动触发的主 Agent root trace。
-        // project_count 留在外层不收窄：它回答「这个插件被多少项目用过」，
-        // 按项目存在性算，不该受轮次归属影响。
-        ...mainAgentConversationAggs({
-          conversation_count: { value_count: { field: "traceId" } },
-          ...traceNodeStatusAgg()
-        }),
+        ...mainAgentConversationAggs(traceNodeStatusAgg("")),
         project_count: { cardinality: { field: "harnessProjectId" } }
       }
     }) as Promise<EsSearchResponse>,
-    fetchProjectModeCodeAggs(null, range, (perBucketAggs) => perBucketAggs, adapterEventFilters),
-    fetchProjectModeCodeAggs(null, range, codeNodeStatusAgg, adapterEventFilters)
+    fetchProjectModeCodeAggs(
+      null,
+      range,
+      (perBucketAggs) => ({ ...perBucketAggs, ...codeNodeStatusAgg(perBucketAggs, "") }),
+      [
+        ...projectModeCodeEventFilters(org, ids),
+        { term: { "properties.harnessAdapterName": name } },
+        ...pluginVersionFilters("properties.harnessAdapterVersion", version)
+      ]
+    )
   ])
-
+  assertProjectModeResultComplete(traceRaw)
+  assertProjectModeResultComplete(codeRaw)
   const traceAggs = asRecord(traceRaw.aggregations)
-  const mainAgentTraceAggs = readMainAgentConversations(traceAggs)
-  const conversationCount = asNumber(asRecord(mainAgentTraceAggs.conversation_count).value)
-  const projectCount = asNumber(asRecord(traceAggs.project_count).value)
-  const traceParsed = parseTraceNodeBuckets(mainAgentTraceAggs)
-  const codeStats = overallCodeRaw ? normalizeCodeStatsFromAggs(overallCodeRaw) : null
-  const codeParsed = parseCodeNodeBuckets(asRecord(nodeCodeRaw).aggregations)
-  const byNode = buildFeatureNodeBreakdown(traceParsed, codeParsed)
-
-  return { adapterName: normalizedAdapterName, conversationCount, projectCount, codeStats, byNode }
+  const main = readMainAgentConversations(traceAggs)
+  const code = asRecord(asRecord(codeRaw).aggregations)
+  for (const agg of [main, code]) {
+    const stages = asRecord(agg.by_node)
+    if (!Array.isArray(stages.buckets) || asNumber(stages.sum_other_doc_count) > 0) {
+      throw new Error("插件阶段未完整返回，请缩小筛选范围后重试")
+    }
+    // 旧数据的空串和缺失字段在 ES 里先归入同一桶，再给共用解析器传入展示名。
+    for (const entry of stages.buckets) {
+      const bucket = asRecord(entry)
+      if (bucket.key === "") bucket.key = UNATTRIBUTED_NODE_NAME
+    }
+  }
+  return {
+    adapterName: name,
+    conversationCount: asNumber(main.doc_count),
+    projectCount: asNumber(asRecord(traceAggs.project_count).value),
+    codeStats: normalizeCodeStatsFromContainer(code),
+    byNode: buildFeatureNodeBreakdown(parseTraceNodeBuckets(main), parseCodeNodeBuckets(code))
+  }
 }
 
-/** DEV mock: a deterministic plugin aggregate derived from the adapter name seed. */
-function makeMockPluginAggregate(adapterName: string): DashboardPluginAggregate {
-  const byNode = makeMockProjectModeFeatureNodes(adapterName, "plugin-aggregate")
-  const conversationCount = byNode.reduce((sum, n) => sum + n.conversationCount, 0)
-  const codeStats = makeDashboardCodeStats({
-    generatedLines: 800,
-    deletedLines: 0,
-    measuredGeneratedLines: 800,
-    effectiveGeneratedLines: 800,
-    adoptedLines: 520,
-    pushedMeasuredGeneratedLines: 800,
-    pushedEffectiveGeneratedLines: 800,
-    pushedAdoptedLines: 410,
-    pushedCommitCount: 12
+/** DEV 也从同一份已筛选的插件行分摊，避免展开时凭空多出对话或代码。 */
+function makeMockPluginAggregate(
+  adapterName: string,
+  range: TimeRange,
+  scope?: DashboardPluginScope
+): DashboardPluginAggregate {
+  const rows = makeMockProjectMode(range, scope).adapters.filter(
+    (row) =>
+      row.name === adapterName &&
+      (scope?.adapterVersion === undefined || (row.version ?? "") === scope.adapterVersion)
+  )
+  const conversationCount = rows.reduce((sum, row) => sum + row.conversationCount, 0)
+  const projectCount = rows.reduce((sum, row) => sum + row.projectCount, 0)
+  const stats = rows.flatMap((row) => (row.codeStats ? [row.codeStats] : []))
+  const codeStats = stats.length ? mergeDashboardCodeStats(stats) : null
+  const names = ["Dev-行为规格", "Dev-技术设计", "Dev-代码实现", "Dev-单元测试"]
+  const split = splitMockCodeStatsAcrossFeatures(codeStats, names.length)
+  const byNode = names.map((nodeName, i) => {
+    const count =
+      Math.round((conversationCount * (i + 1)) / names.length) -
+      Math.round((conversationCount * i) / names.length)
+    const nodeCode = split[i]
+    const [active, done] = splitMockCodeStatsAcrossFeatures(nodeCode, 2)
+    return {
+      nodeName,
+      conversationCount: count,
+      codeStats: nodeCode,
+      systemConstraintReads: null,
+      hookExecutions: null,
+      byStatus: [
+        {
+          status: STAGE_IN_PROGRESS_LABEL,
+          conversationCount: Math.ceil(count / 2),
+          codeStats: active
+        },
+        { status: STAGE_DONE_LABEL, conversationCount: Math.floor(count / 2), codeStats: done }
+      ],
+      stageBuckets: makeMockStageBuckets(nodeCode, count)
+    }
   })
-  return { adapterName, conversationCount, projectCount: 3, codeStats, byNode }
+  return {
+    adapterName,
+    conversationCount,
+    projectCount,
+    codeStats,
+    byNode: rows.length ? byNode : []
+  }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -18115,17 +18223,19 @@ export function registerDashboardHandlers(
   registerLatestDashboardHandler(
     _ipcMain,
     "dashboard:pluginAggregate",
-    async (_, adapterName: string, range: TimeRange, scope?: DashboardOrgScope) => {
-      if (import.meta.env.DEV) return { success: true, data: makeMockPluginAggregate(adapterName) }
+    async (_, adapterName: string, range: TimeRange, scope?: DashboardPluginScope) => {
       try {
-        requireDashboardProjectModeAccess()
+        if (import.meta.env.DEV) {
+          return { success: true, data: makeMockPluginAggregate(adapterName, range, scope) }
+        }
         return { success: true, data: await fetchPluginAggregate(adapterName, range, scope) }
       } catch (e) {
         logDashboardRequestError("pluginAggregate", e)
         return { success: false, error: e instanceof Error ? e.message : String(e) }
       }
     },
-    (adapterName) => `dashboard:pluginAggregate:${adapterName.slice(0, 256)}`
+    (adapterName, _range, scope) =>
+      `dashboard:pluginAggregate:${JSON.stringify([adapterName, scope?.adapterVersion])}`
   )
 
   registerScopedDashboardHandler(
