@@ -1,3 +1,4 @@
+import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
 import { afterEach, expect, it, vi } from "vitest"
 import { recentDecisions } from "../../decision/policy"
 import { decisionCheckSchema } from "../../decision/check"
@@ -25,6 +26,35 @@ const input = { input: "secret body", questions }
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+})
+
+it("shows the model how to pass input and provides a valid example", () => {
+  const definition = convertToOpenAITool(createDecisionCheckTool()).function
+  expect(definition.description).toContain("plain string")
+  expect(definition.parameters).toMatchObject({
+    properties: {
+      input: { description: expect.stringContaining("array") },
+      questions: { description: expect.stringContaining("same input") }
+    }
+  })
+  const example = definition.description?.split("Example: ")[1]
+  expect(decisionCheckSchema.parse(JSON.parse(example!)).input).toEqual(expect.any(String))
+})
+
+it("explains how to correct a single message before calling the service", async () => {
+  mockDecisionTurn()
+  const send = vi.fn()
+  vi.stubGlobal("fetch", send)
+  const tool = createDecisionCheckTool()
+  const message = { role: "user", content: "Test connectivity: is this a simple yes/no check?" }
+  const args = { input: message, questions: [predicate] }
+  await expect(tool.invoke({ type: "tool_call", name: tool.name, args })).rejects.toThrow(
+    /string.*array.*single message/
+  )
+  expect(send).not.toHaveBeenCalled()
+  for (const input of [message.content, [message]]) {
+    expect(decisionCheckSchema.safeParse({ ...args, input }).success).toBe(true)
+  }
 })
 
 it("validates supported Decisions questions without timeout or vendor overrides", () => {
