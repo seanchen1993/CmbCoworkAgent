@@ -84,6 +84,7 @@ import {
   readWorkspaceFileScanPage
 } from "../workspace-file-scan/manager"
 import { currentGitReadSignal, throwIfGitReadCancelled } from "../services/git-read-context"
+import { gitParentHwnd as gitPushParentHwnd } from "./git-parent-window"
 import { redactPossiblyTruncatedSensitiveText } from "../log-redaction"
 import {
   type PreparedGitPublication,
@@ -2396,16 +2397,6 @@ function isGitPushRequest(value: unknown): value is GitPushRequest {
   return [operationId, retryId].every((id) =>
     id === undefined || (typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id))
   ) && (mode === undefined || mode === "system" || mode === "terminal" || mode === "terminal-basic")
-}
-
-function gitPushParentHwnd(event: IpcMainInvokeEvent): string | undefined {
-  if (process.platform !== "win32") return undefined
-  const parent = BrowserWindow.fromWebContents(event.sender)
-  if (!parent || parent.isDestroyed()) return undefined
-  const handle = parent.getNativeWindowHandle()
-  if (handle.length === 8) return handle.readBigUInt64LE().toString()
-  if (handle.length === 4) return handle.readUInt32LE().toString()
-  return undefined
 }
 
 function isGitRebaseConflictError(error: unknown): boolean {

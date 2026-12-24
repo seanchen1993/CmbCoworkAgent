@@ -298,6 +298,7 @@ import type {
 import type {
   KnowledgeBaseListResult,
   KnowledgeBaseSyncResult,
+  KnowledgeGitLogin,
   KnowledgeDepositionWorkspace
 } from "../shared/knowledge-base-types"
 import {
@@ -4792,11 +4793,17 @@ const api = {
       targetId?: string
     ): Promise<KnowledgeDepositionWorkspace> =>
       ipcRenderer.invoke("harnessBoard:prepareKnowledgeDeposition", projectId, targetId),
-    syncKnowledgeBase: (idKey: string): Promise<KnowledgeBaseSyncResult> =>
+    syncKnowledgeBase: (
+      idKey: string,
+      login?: KnowledgeGitLogin
+    ): Promise<KnowledgeBaseSyncResult> =>
       ipcRenderer.invoke(
         "harnessBoard:syncKnowledgeBase",
-        idKey
+        idKey,
+        login
       ) as Promise<KnowledgeBaseSyncResult>,
+    cancelKnowledgeLogin: (operationId: string): void =>
+      ipcRenderer.send("harnessBoard:cancelKnowledgeLogin", operationId),
     getKnowledgePreview: (idKey: string): Promise<HarnessKnowledgePreviewResult> =>
       ipcRenderer.invoke(
         "harnessBoard:getKnowledgePreview",

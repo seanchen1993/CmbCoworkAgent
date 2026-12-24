@@ -252,6 +252,7 @@ import type {
 import type {
   KnowledgeBaseListResult,
   KnowledgeBaseSyncResult,
+  KnowledgeGitLogin,
   KnowledgeDepositionWorkspace
 } from "../shared/knowledge-base-types"
 import type {
@@ -263,7 +264,7 @@ import type {
   ProjectMetricListOptions,
   ProjectMetricProjectsData,
   ProjectMetricOverviewData,
-  ProjectMetricSummaryData,
+  ProjectMetricComparisonData,
   ProjectMetricTrendData,
   ProjectMetricTrendFilters
 } from "../shared/project-metrics"
@@ -3136,7 +3137,7 @@ interface CustomAPI {
     ) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>
     projectMetricSummary: (
       filters: ProjectMetricFilters
-    ) => Promise<{ success: boolean; data?: ProjectMetricSummaryData; error?: string }>
+    ) => Promise<{ success: boolean; data?: ProjectMetricComparisonData; error?: string }>
     projectMetricTrend: (
       filters: ProjectMetricTrendFilters
     ) => Promise<{ success: boolean; data?: ProjectMetricTrendData; error?: string }>
@@ -3477,7 +3478,11 @@ interface CustomAPI {
       projectId: string,
       targetId?: string
     ) => Promise<KnowledgeDepositionWorkspace>
-    syncKnowledgeBase: (idKey: string) => Promise<KnowledgeBaseSyncResult>
+    syncKnowledgeBase: (
+      idKey: string,
+      login?: KnowledgeGitLogin
+    ) => Promise<KnowledgeBaseSyncResult>
+    cancelKnowledgeLogin: (operationId: string) => void
     getKnowledgePreview: (idKey: string) => Promise<HarnessKnowledgePreviewResult>
     cancelKnowledgePreviewRequests: () => Promise<void>
     getDefaultProjectDirectoryPreview: (projectId: string) => Promise<string>

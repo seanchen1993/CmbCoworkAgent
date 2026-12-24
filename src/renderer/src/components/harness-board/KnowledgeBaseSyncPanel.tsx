@@ -10,11 +10,14 @@ import {
   Trash2
 } from "lucide-react"
 import { toast } from "sonner"
+import { knowledgeCredentialTarget } from "../../../../shared/knowledge-base-types"
 import type { HarnessKnowledgePreviewResult } from "../../../../shared/harness-board-types"
 import type {
   KnowledgeBaseListItem,
-  KnowledgeBaseListResult
+  KnowledgeBaseListResult,
+  KnowledgeGitLogin
 } from "../../../../shared/knowledge-base-types"
+import { GitCredentialDialog } from "@/components/panels/GitCredentialDialog"
 import { Button } from "@/components/ui/button"
 import { Badge, badgeVariants, type BadgeProps } from "@/components/ui/badge"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -73,7 +76,7 @@ export function KnowledgeBaseSyncPanel({
   loadingPreviewIds: Set<string>
   selectedPreviewPaths: Record<string, string | null>
   onRefreshAll: () => void | Promise<void>
-  onSync: (idKey: string) => void | Promise<void>
+  onSync: (idKey: string, login?: KnowledgeGitLogin) => void | Promise<void>
   onDeleted: (idKey: string) => void | Promise<void>
   formatError: (error: unknown) => string
   onTogglePreview: (idKey: string) => void
@@ -103,12 +106,8 @@ export function KnowledgeBaseSyncPanel({
     onArchiveNavigationHandled()
   }, [archivedKnowledgeBaseId, gitWorkspaceAvailable, onArchiveNavigationHandled])
 
-  const operationBusy =
-    loading ||
-    deleting ||
-    Boolean(result?.refreshing || result?.deletingId) ||
-    syncingIds.size > 0 ||
-    (result?.syncingIds.length ?? 0) > 0
+  const listBusy = loading || deleting || Boolean(result?.refreshing || result?.deletingId)
+  const operationBusy = listBusy || syncingIds.size > 0 || (result?.syncingIds.length ?? 0) > 0
   const currentDelete = items.find((item) => item.idKey === pendingDelete?.idKey) ?? pendingDelete
   const deleteBlocked =
     operationBusy || currentDelete?.workspaces.some((entry) => entry.inUse) === true
@@ -179,6 +178,15 @@ export function KnowledgeBaseSyncPanel({
             const historical = item.visibility !== "visible"
             const writeWorkspace = item.workspaces.find((workspace) => workspace.role === "write")
             const status = knowledgeStatus(item, syncing)
+            const loginUrl = knowledgeCredentialTarget(item)
+            const login = (mode?: KnowledgeGitLogin["mode"]): void => {
+              if (!mode || operationBusy) return
+              void onSync(item.idKey, {
+                mode,
+                repoUrl: item.repoUrl,
+                operationId: crypto.randomUUID()
+              })
+            }
             const owner = [item.ownerName, item.ownerId].filter((value) => value.trim()).join("/")
             const commonError =
               item.workspaces[0]?.lastError &&
@@ -268,14 +276,16 @@ export function KnowledgeBaseSyncPanel({
                         .map((workspace) => (
                           <div
                             key={workspace.role}
-                            className="mt-1 break-words text-xs text-status-critical"
+                            className={`mt-1 break-words text-xs ${workspace.status === "blocked" ? "text-muted-foreground" : "text-status-critical"}`}
                           >
                             {workspace.role === "read" ? "读取内容" : "沉淀工作区"}：
                             {workspace.lastError}
                           </div>
                         ))}
                     {commonError && (
-                      <div className="mt-1 break-words text-xs text-status-critical">
+                      <div
+                        className={`mt-1 break-words text-xs ${item.workspaces.every((entry) => entry.status === "blocked") ? "text-muted-foreground" : "text-status-critical"}`}
+                      >
                         {commonError}
                       </div>
                     )}
@@ -305,7 +315,7 @@ export function KnowledgeBaseSyncPanel({
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={historical || operationBusy || !writeWorkspace?.localValid}
+                      disabled={historical || listBusy || syncing || !writeWorkspace?.localValid}
                       onClick={() => setGitTargetId(item.idKey)}
                     >
                       <GitBranch className="size-3.5" />
@@ -341,6 +351,41 @@ export function KnowledgeBaseSyncPanel({
                     </Button>
                   </div>
                 </div>
+                {loginUrl && (
+                  <div className="flex flex-wrap items-center gap-x-3">
+                    <GitCredentialDialog
+                      key={item.repoUrl}
+                      operation="update"
+                      disabled={operationBusy}
+                      onClose={login}
+                      trigger={
+                        <Button
+                          variant="link"
+                          size="sm"
+                          className="h-6 px-0"
+                          disabled={operationBusy}
+                        >
+                          配置 Git 凭据
+                        </Button>
+                      }
+                    >
+                      {item.name} · {loginUrl.host}
+                    </GitCredentialDialog>
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="sm"
+                      className="h-6 px-0"
+                      onClick={() => {
+                        void window.electron
+                          .openExternal("https://doc.cmbchina.com/f/v?id=_4b5eDZ")
+                          .catch(() => toast.error("无法打开配置指南，请稍后重试"))
+                      }}
+                    >
+                      配置指南
+                    </Button>
+                  </div>
+                )}
                 {expanded && (
                   <KnowledgePreviewPanel
                     knowledgeBaseId={item.idKey}

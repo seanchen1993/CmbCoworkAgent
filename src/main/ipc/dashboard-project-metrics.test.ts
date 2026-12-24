@@ -83,7 +83,8 @@ function project(code: string, extra: Doc = {}): Doc {
     createDate: "2026-10-12 00:00:00",
     firstStStartDate: "2026-10-19 09:15:47",
     firstOnlineDate: "2026-10-14 00:00:00",
-    approvedDate: "2026-10-09 17:29:27",
+    approvedDate: "2026-09-29 11:00:00",
+    receiveFeatureTime: "2026-10-09 17:29:27",
     devWorkHours: 217,
     notAdjustFuns: 214.72,
     bugNum: 2,
@@ -112,7 +113,12 @@ function fixture({
   tokenError = false,
   nameError = false,
   featureFacts = [
-    { featureCode: "F1", featureName: "产品需求一", approvedDate: "2026-10-09 17:29:27" }
+    {
+      featureCode: "F1",
+      featureName: "产品需求一",
+      prjCode: "P1",
+      receiveFeatureTime: "2026-10-09 17:29:27"
+    }
   ] as Doc[],
   cumulativeTotals = {} as Record<string, { lines: number; input: number; output: number }>,
   periodCodes = null as ProjectMetricPeriodCode[] | null,
@@ -376,6 +382,136 @@ describe("普通对话的精益项目归属", () => {
 })
 
 describe("研发效能统一项目口径", () => {
+  it("全部项目按合并样本重算汇总和分位数，点击同一指标可看到相同的项目", async () => {
+    const { deps } = fixture({
+      projects: [
+        project("P1", { featureCodes: ["F1"], notAdjustFuns: 150, devWorkHours: 152.25 }),
+        project("P2", { featureCodes: ["F1", "F2"], notAdjustFuns: 20, devWorkHours: 304.5 }),
+        project("P3", { featureCodes: ["F2"], notAdjustFuns: 70, devWorkHours: 152.25 })
+      ],
+      cumulativeTotals: { "h-P1": { lines: 100, input: 500, output: 100 } }
+    })
+    const { allProjects, groups } = await fetchProjectMetricSummary(october, deps)
+    expect(
+      groups.map(({ projectCount, functionPointsPerPersonMonth }) => [
+        projectCount,
+        functionPointsPerPersonMonth
+      ])
+    ).toEqual([
+      [1, 150],
+      [2, 30]
+    ])
+    expect(allProjects).toMatchObject({
+      developmentMode: "all",
+      projectCount: 3,
+      functionPointsPerPersonMonth: 60,
+      throughputFeatureCount: 2,
+      featuresPerPersonMonth: 0.5,
+      avgInputTokens: 500,
+      samples: { productivity: 3, throughput: 3, token: 1 }
+    })
+    expect(allProjects.percentiles?.functionPointsPerPersonMonth).toEqual({
+      sampleCount: 3,
+      values: { 50: 70, 80: 118, 90: 134 }
+    })
+
+    const percentileDetails = await fetchProjectMetricProjects(
+      october,
+      {
+        developmentMode: "all",
+        metricSample: "productivity",
+        percentileMetric: "functionPointsPerPersonMonth"
+      },
+      deps
+    )
+    expect(percentileDetails.total).toBe(
+      allProjects.percentiles?.functionPointsPerPersonMonth?.sampleCount
+    )
+    expect(percentileDetails.items.map(({ prjCode }) => prjCode).sort()).toEqual(["P1", "P2", "P3"])
+    const tokenDetails = await fetchProjectMetricProjects(
+      october,
+      { developmentMode: "all", metricSample: "token" },
+      deps
+    )
+    expect(tokenDetails.total).toBe(allProjects.samples.token)
+    expect(tokenDetails.items.map(({ prjCode }) => prjCode)).toEqual(["P1"])
+  })
+
+  it("按任一关联特性类型筛选两类项目，汇总、趋势、明细和导出按项目去重", async () => {
+    const { deps } = fixture({
+      projects: [
+        project("P1", { featureCodes: ["F1", "F2"], phaseStatus: "上线完成" }),
+        project("P2", { featureCodes: ["F2"], phaseStatus: "开发中" }),
+        project("P3", { featureCodes: ["F3"], phaseStatus: "上线完成" }),
+        project("P4", { featureCodes: ["F4"], phaseStatus: "上线完成" }),
+        project("P5", { featureCodes: ["F5"], phaseStatus: "上线完成" })
+      ],
+      featureFacts: [
+        { featureCode: "F1", type: "报表类", receiveFeatureTime: "2026-07-01 00:00:00" },
+        { featureCode: "F2", type: "技术类" },
+        { featureCode: "F3", type: "业务类" },
+        { featureCode: "F5", type: "" }
+      ]
+    })
+    const filters = { ...october, featureTypes: ["报表类", "技术类"] }
+    const summary = await fetchProjectMetricSummary(filters, deps)
+    expect(new Set(summary.featureTypeOptions)).toEqual(
+      new Set(["报表类", "技术类", "业务类", "未分类"])
+    )
+    expect(summary.groups.map(({ projectCount }) => projectCount)).toEqual([1, 1])
+    expect(summary.allProjects.projectCount).toBe(2)
+    expect(summary.groups[0].throughputFeatureCount).toBe(2)
+
+    const projects = await fetchProjectMetricProjects(filters, { exportAll: true }, deps)
+    expect(projects.items.map(({ prjCode }) => prjCode).sort()).toEqual(["P1", "P2"])
+    const byPhase = await fetchProjectMetricProjects(
+      { ...filters, phaseStatuses: ["开发中"] },
+      {},
+      deps
+    )
+    expect(byPhase.items.map(({ prjCode }) => prjCode)).toEqual(["P2"])
+    const unclassified = await fetchProjectMetricProjects(
+      { ...october, featureTypes: ["未分类"] },
+      {},
+      deps
+    )
+    expect(unclassified.items.map(({ prjCode }) => prjCode)).toEqual(["P5"])
+
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-16T00:00:00Z"))
+    try {
+      const trend = await fetchProjectMetricTrend({ featureTypes: filters.featureTypes }, deps)
+      const month = trend.months.find(({ month }) => month === "2026-10")
+      expect(month?.groups.map(({ projectCount }) => projectCount)).toEqual([1, 1])
+    } finally {
+      now.mockRestore()
+    }
+
+    const overview = await fetchProjectMetricOverview(october, deps)
+    const exported = await fetchProjectMetricIndicatorExport(filters, deps)
+    expect(exported.team?.overview.features).toEqual(overview.features)
+    expect(exported.team?.summary.groups).toEqual(summary.groups)
+    const sheets = projectMetricIndicatorSheets(exported, filters)
+    const workbook = XLSX.read(await buildDashboardExcelBuffer(sheets), { type: "buffer" })
+    expect(
+      workbookTable(workbook, "项目依据", "项目编号").rows.map((row) => row["项目编号"])
+    ).toEqual(["P1", "P2"])
+    expect(sheets.find((sheet) => sheet.name === "项目依据")?.summaryRows).toContainEqual([
+      "特性类型",
+      "报表类、技术类"
+    ])
+  })
+
+  it("特性查询失败时仍可查看未按类型筛选的指标，已选类型时报告错误", async () => {
+    const { deps } = fixture({ nameError: true })
+    const summary = await fetchProjectMetricSummary(october, deps)
+    expect(summary.groups[0].projectCount).toBe(1)
+    expect(summary.featureTypeOptions).toEqual([])
+    expect(summary.warnings).toContain("特性类型暂不可用：名称查询失败")
+    const filters = { ...october, featureTypes: ["报表类"] }
+    await expect(fetchProjectMetricSummary(filters, deps)).rejects.toThrow("名称查询失败")
+    await expect(fetchProjectMetricProjects(filters, {}, deps)).rejects.toThrow("名称查询失败")
+  })
+
   it("多特性项目工时只加一次；汇总分子分母，保留原有缺陷、类别和累计遥测指标", async () => {
     const { deps } = fixture({
       projects: [
@@ -653,7 +789,10 @@ describe("研发效能组筛选", () => {
     expect(selected.rooms).toEqual([])
     expect(selected.groups?.[0].overview.features).toEqual(overview.features)
     expect(selected.evidence.projects.map((p) => p.project.prjCode)).toEqual(["P1"])
-    expect(selected.evidence.features[0]).toMatchObject({ intelligent: true, projectCodes: ["P1"] })
+    expect(selected.evidence.features[0]).toMatchObject({
+      intelligent: true,
+      projects: [{ prjCode: "P1", receiveFeatureTime: "2026-10-09 17:29:27" }]
+    })
     expect(projectMetricIndicatorSheets(selected, groupFilters).map((sheet) => sheet.name))
       .toEqual(["组级指标", "项目依据", "特性依据", "代码入库依据"])
 
@@ -777,14 +916,18 @@ describe("有效样本明细筛选", () => {
       .toEqual([10, 20, 40])
   })
 
-  it("同日审批晚于日期精度的立项仍以零耗时计入，跨日倒置继续排除", async () => {
+  it("同日接收晚于日期精度的立项仍以零耗时计入，跨日倒置继续排除", async () => {
     const { deps } = fixture({
       projects: [
-        project("P1", { approvedDate: "2026-10-12 17:00:00", createDate: "2026-10-12" }),
-        project("P2", { approvedDate: "2026-10-13 09:00:00", createDate: "2026-10-12" }),
-        project("P3", { approvedDate: "2026-10-12 17:00:00", createDate: "2026-10-12 09:00:00" })
+        project("P1", { receiveFeatureTime: "2026-10-12 17:00:00", createDate: "2026-10-12" }),
+        project("P2", { receiveFeatureTime: "2026-10-13 09:00:00", createDate: "2026-10-12" }),
+        project("P3", {
+          receiveFeatureTime: "2026-10-12 17:00:00",
+          createDate: "2026-10-12 09:00:00"
+        }),
+        project("P4", { receiveFeatureTime: null })
       ],
-      snapshots: [harness("P1"), harness("P2"), harness("P3")]
+      snapshots: [harness("P1"), harness("P2"), harness("P3"), harness("P4")]
     })
     const summary = await fetchProjectMetricSummary(october, deps)
     expect(summary.groups[0].samples).toMatchObject({ approvalCreation: 2, approvalDevelopment: 3 })
@@ -807,8 +950,15 @@ describe("有效样本明细筛选", () => {
       { type: "buffer" }
     )
     const rows = workbookTable(workbook, "项目依据", "项目编号").rows
-    expect(rows.find((row) => row["项目编号"] === "P1")?.["特性审批完成到立项完成耗时"]).toBe(0)
-    expect(rows.find((row) => row["项目编号"] === "P2")?.["特性审批完成到立项完成耗时"]).toBe("—")
+    expect(rows.find((row) => row["项目编号"] === "P1")?.["收到特性到立项完成耗时"]).toBe(0)
+    expect(rows.find((row) => row["项目编号"] === "P2")?.["收到特性到立项完成耗时"]).toBe("—")
+    expect(rows.find((row) => row["项目编号"] === "P4")).toMatchObject({
+      项目最早收到特性时间: "—",
+      收到特性到立项完成耗时: "—",
+      收到特性到开发完成耗时: "—",
+      收到特性到首次上线耗时: "—",
+      "立项至首次 ST 发起耗时": expect.any(Number)
+    })
   })
   it("各指标各分组的明细总数与汇总样本数一致，筛选在分页前完成，吞吐独立按上线日期", async () => {
     const facts = Array.from({ length: 60 }, (_, index) =>
@@ -1231,14 +1381,21 @@ describe("特性覆盖、月度占比和导出", () => {
     const all = await fetchPersonalEfficiencyProjectContext(october, deps)
     const detail = await fetchPersonalEfficiencyProjectContext(october, deps, "8002")
     expect(all.projects).toHaveLength(2)
-    expect(detail.projects.map(({ prjCode }) => prjCode)).toEqual(["P2"])
+    const { projectWorkingDays } = await import("../../shared/project-metric-calendar")
+    expect(detail.projects).toMatchObject([
+      {
+        prjCode: "P2",
+        receiveFeatureTime: "2026-10-09 17:29:27",
+        approvalDevelopmentDays: projectWorkingDays("2026-10-09 17:29:27", "2026-10-19 09:15:47")
+      }
+    ])
     expect(queries.filter(({ index }) => index === "projects")).toHaveLength(1)
   })
 
   it("超过10000条的快照及事实完整分页，工作日排序先全量计算再分页", async () => {
     const projects = Array.from({ length: 10003 }, (_, i) =>
       project(`P${String(i).padStart(5, "0")}`, {
-        approvedDate: "2026-10-12 00:00:00",
+        receiveFeatureTime: "2026-10-12 00:00:00",
         firstOnlineDate: i % 2 ? "2026-10-14 00:00:00" : null
       })
     )
@@ -1342,7 +1499,7 @@ function workbookTable(workbook: XLSX.WorkBook, name: string, firstHeader: strin
 describe("五Sheet指标追溯", () => {
   it("23项指标从共用原始数据复算，跨室分类、上线样本、缺字段和多关联均与汇总一致", async () => {
     const base = {
-      approvedDate: "2026-10-12 00:00:00",
+      receiveFeatureTime: "2026-10-12 00:00:00",
       createDate: "2026-10-13 00:00:00",
       firstStStartDate: "2026-10-15 00:00:00",
       firstOnlineDate: "2026-10-16 00:00:00"
@@ -1385,7 +1542,7 @@ describe("五Sheet指标追溯", () => {
       project("P004", {
         ...base,
         featureCodes: ["F003"],
-        approvedDate: "2026-09-28 00:00:00",
+        receiveFeatureTime: "2026-09-28 00:00:00",
         createDate: "2026-09-29 00:00:00",
         firstStStartDate: "2026-09-30 00:00:00",
         firstOnlineDate: "2026-10-21 00:00:00",
@@ -1428,9 +1585,21 @@ describe("五Sheet指标追溯", () => {
         harness("P004")
       ],
       featureFacts: [
-        { featureCode: "F001", featureName: "客户资料优化", approvedDate: "2026-10-12 00:00:00" },
-        { featureCode: "F002", featureName: "客户查询优化", approvedDate: "2026-10-12 00:00:00" },
-        { featureCode: "F003", featureName: "存量功能优化", approvedDate: "2026-09-28 00:00:00" }
+        {
+          featureCode: "F001",
+          featureName: "客户资料优化",
+          receiveFeatureTime: "2026-10-12 00:00:00"
+        },
+        {
+          featureCode: "F002",
+          featureName: "客户查询优化",
+          receiveFeatureTime: "2026-10-12 00:00:00"
+        },
+        {
+          featureCode: "F003",
+          featureName: "存量功能优化",
+          receiveFeatureTime: "2026-09-28 00:00:00"
+        }
       ],
       cumulativeTotals: {
         "h-P002": { input: 12000, output: 2400, lines: 200 },
@@ -1476,15 +1645,15 @@ describe("五Sheet指标追溯", () => {
       "AI代码入库率",
       "每人月产出功能点",
       "每人月上线特性数",
-      "特性审批完成到开发完成耗时",
-      "特性审批完成到立项完成耗时",
+      "收到特性到开发完成耗时",
+      "收到特性到立项完成耗时",
       "平均缺陷数",
       "平均非功能问题数",
       "平均功能点",
       "平均缺陷密度",
       "平均发起 ST 耗时",
       "平均发起 UAT 耗时",
-      "平均特性上线耗时",
+      "收到特性到首次上线的平均耗时",
       "平均输入 Token",
       "平均输出 Token",
       "平均代码行数",
@@ -1613,14 +1782,14 @@ describe("五Sheet指标追溯", () => {
     expect(projectRows.find((r) => r["项目编号"] === "P003")).toMatchObject({
       "开发报工小时（功能点产出）": "—",
       "开发报工小时（特性吞吐）": 152.25,
-      特性审批完成到开发完成耗时: 3
+      收到特性到开发完成耗时: 3
     })
     expect(projectRows.find((r) => r["项目编号"] === "P004")).toMatchObject({
       功能点: "—",
       "开发报工小时（特性吞吐）": 76.125
     })
     const projectHeader = workbookTable(workbook, "项目依据", "项目编号").header
-    expect(projectHeader.some((label) => /参与|命中|核对|同步|最早审批特性编号/.test(label))).toBe(
+    expect(projectHeader.some((label) => /参与|命中|核对|同步|最早接收特性编号/.test(label))).toBe(
       false
     )
     expect(projectHeader.length).toBeLessThan(40)
@@ -1632,13 +1801,13 @@ describe("五Sheet指标追溯", () => {
       "功能点",
       "开发报工小时（功能点产出）",
       "开发报工小时（特性吞吐）",
-      "特性审批完成到开发完成耗时",
-      "特性审批完成到立项完成耗时",
+      "收到特性到开发完成耗时",
+      "收到特性到立项完成耗时",
       "缺陷数",
       "非功能问题数",
       "立项至首次 ST 发起耗时",
       "立项至首次 UAT 发起耗时",
-      "特性审批至首次上线耗时",
+      "收到特性到首次上线耗时",
       "累计输入 Token",
       "累计输出 Token",
       "累计已 Push 采纳行数",
@@ -1648,7 +1817,7 @@ describe("五Sheet指标追溯", () => {
       "已 Push 采纳行数（输出 Token 单行消耗）"
     ])
     expect(projectHeader.slice(-6)).toEqual([
-      "项目最早特性审批完成日期",
+      "项目最早收到特性时间",
       "立项日期",
       "首次ST发起日期",
       "首次UAT发起日期",
@@ -1665,7 +1834,7 @@ describe("五Sheet指标追溯", () => {
         "累计已 Push 采纳行数",
         "立项至首次 ST 发起耗时",
         "立项至首次 UAT 发起耗时",
-        "特性审批至首次上线耗时"
+        "收到特性到首次上线耗时"
       ])
     )
     const codeTable = workbookTable(workbook, "代码入库依据", "统计层级")
@@ -1698,7 +1867,7 @@ describe("五Sheet指标追溯", () => {
       "对每人月上线特性数分子贡献（智能化项目）",
       "对每人月上线特性数分子贡献（常规项目）",
       "应用研发智能化特性占比分类（按全部关联项目判断）",
-      "特性审批完成日期"
+      "该特性在关联项目中的最早接收时间"
     ])
     expect(featureHeaders).toEqual(
       expect.arrayContaining([
@@ -1742,7 +1911,7 @@ describe("五Sheet指标追溯", () => {
     ).toBe(25)
   })
   it("同组多条实施记录跨页时，组织效能导出和项目明细读取完整的特性信息", async () => {
-    const { deps } = fixture()
+    const { deps } = fixture({ projects: [project("P1"), project("P2")] })
     const earlier = { featureCode: "F1", featureName: "原特性名称", syncedAt: "2026-10-10 09:00:00" }
     const implementations = [
       ...Array.from({ length: 499 }, (_, index) => ({
@@ -1750,16 +1919,32 @@ describe("五Sheet指标追溯", () => {
         featureDevGroupCode: `G${String(index).padStart(3, "0")}`,
         prjCode: null
       })),
-      { ...earlier, featureDevGroupCode: "G499", prjCode: "P1" },
+      {
+        ...earlier,
+        featureDevGroupCode: "G499",
+        prjCode: "P1",
+        receiveFeatureTime: "2026-10-10 11:00:00"
+      },
       {
         ...earlier,
         featureDevGroupCode: "G499",
         prjCode: "P2",
         featureName: "更新后的特性名称",
-        approvedDate: "2026-10-09 17:29:27",
+        receiveFeatureTime: "2026-10-09 17:29:27",
         syncedAt: "2026-10-11 09:00:00"
       },
-      { ...earlier, featureDevGroupCode: "G499", prjCode: null }
+      {
+        ...earlier,
+        featureDevGroupCode: "G499",
+        prjCode: null,
+        receiveFeatureTime: "2026-10-08 08:00:00"
+      },
+      {
+        ...earlier,
+        featureDevGroupCode: "G500",
+        prjCode: "P1",
+        receiveFeatureTime: "2026-10-10 09:00:00"
+      }
     ]
     const queryFeatures = vi.fn(async (body: Doc) => {
       const sortFields = (body.sort as Doc[]).map((entry) => Object.keys(entry)[0])
@@ -1787,25 +1972,42 @@ describe("五Sheet指标追溯", () => {
     const data = await fetchProjectMetricIndicatorExport(october, withPagedFeatures)
     expect(queryFeatures.mock.calls[1][0].search_after).toEqual(["F1", "G499", "P1"])
     expect(data.evidence.features).toMatchObject([
-      { featureCode: "F1", featureName: "更新后的特性名称", approvedDate: "2026-10-09 17:29:27" }
+      {
+        featureCode: "F1",
+        featureName: "更新后的特性名称",
+        projects: [
+          { prjCode: "P1", receiveFeatureTime: "2026-10-10 09:00:00" },
+          { prjCode: "P2", receiveFeatureTime: "2026-10-09 17:29:27" }
+        ]
+      }
     ])
     const workbook = XLSX.read(
       await buildDashboardExcelBuffer(projectMetricIndicatorSheets(data, october)),
       { type: "buffer" }
     )
     expect(workbookTable(workbook, "特性依据", "统计层级").rows).toEqual(
-      expect.arrayContaining([expect.objectContaining({ 特性名称: "更新后的特性名称" })])
+      expect.arrayContaining([
+        expect.objectContaining({
+          特性名称: "更新后的特性名称",
+          关联项目编号: "P1",
+          该特性在关联项目中的最早接收时间: "2026-10-10 09:00:00"
+        }),
+        expect.objectContaining({
+          关联项目编号: "P2",
+          该特性在关联项目中的最早接收时间: "2026-10-09 17:29:27"
+        })
+      ])
     )
     const details = await fetchProjectMetricProjects(october, {}, withPagedFeatures)
     expect(details.items[0].features).toEqual([
       { featureCode: "F1", featureName: "更新后的特性名称" }
     ])
   })
-  it("仅有周期代码的项目保留在代码依据，审批日期仍使用项目事实，未填报不补零", async () => {
+  it("仅有周期代码的项目保留在代码依据，接收时间使用项目事实，未填报不补零", async () => {
     const { deps } = fixture({
       snapshots: [harness("P1"), harness("OLD")],
       featureFacts: [
-        { featureCode: "F1", featureName: "产品需求一", approvedDate: "2026-10-01 00:00:00" }
+        { featureCode: "F1", featureName: "产品需求一", receiveFeatureTime: "2026-10-01 00:00:00" }
       ],
       periodCodes: [
         {
@@ -1832,7 +2034,7 @@ describe("五Sheet指标追溯", () => {
     )
     const rows = workbookTable(workbook, "项目依据", "项目编号").rows
     expect(rows.some((r) => r["项目编号"] === "OLD")).toBe(false)
-    expect(rows.find((r) => r["项目编号"] === "P1")?.["项目最早特性审批完成日期"]).toBe(
+    expect(rows.find((r) => r["项目编号"] === "P1")?.["项目最早收到特性时间"]).toBe(
       "2026-10-09 17:29:27"
     )
     const code = workbookTable(workbook, "代码入库依据", "统计层级").rows
@@ -2057,7 +2259,7 @@ describe("2026年10月完整mock", () => {
     ).toHaveLength(6)
     expect(data.evidence.code).toHaveLength(7)
     expect(data.rooms.map((room) => room.roomName)).toEqual(["测试 1 部", "开发二部", "平台三部"])
-    expect(data.team?.summary).toEqual(makeMockProjectMetricSummary(october))
+    expect(data.team?.summary.groups).toEqual(makeMockProjectMetricSummary(october).groups)
     expect(data.team?.summary.groups.map((group) => group.projectCount)).toEqual([5, 6])
     expect(data.team?.overview).toEqual(makeMockProjectMetricOverview(october))
     expect(data.team?.overview.features).toEqual({ total: 12, intelligent: 8, rate: 8 / 12 })
@@ -2068,7 +2270,7 @@ describe("2026年10月完整mock", () => {
     })
     for (const room of data.rooms) {
       const filters = { ...october, upperOrgLv1: [room.roomName] }
-      expect(room.summary).toEqual(makeMockProjectMetricSummary(filters))
+      expect(room.summary.groups).toEqual(makeMockProjectMetricSummary(filters).groups)
       expect(room.overview).toEqual(makeMockProjectMetricOverview(filters))
       expect(room.overview.monthly?.totalPushedLines).toBeGreaterThan(0)
     }

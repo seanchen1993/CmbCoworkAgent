@@ -33,8 +33,8 @@ export function KnowledgeBaseDeleteDialog({
         <DialogHeader>
           <DialogTitle>删除公共系统约束</DialogTitle>
           <DialogDescription>
-            将删除[{name}]。公共系统约束沉淀产生的未提交的改动将会一并删除。
-            如果该公共系统约束对您仍然可见，一段时间后将自动重新下载。
+            将删除「{name}」的读取副本和沉淀工作区。请先备份未提交或未推送的改动。
+            如果仍有访问权限，下次检查更新时会自动重新下载。
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

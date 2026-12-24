@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import type { GitPushOutcome, GitPushRequest } from "../../shared/git-push-recovery"
 import { runGitProcessTree } from "./git-graph-process"
+import { gitAuthEnvironment as pushEnvironment } from "./git-auth-environment"
 import { runPrivateGitTerminal } from "./git-push-terminal"
 import { preparePinnedPushHooks } from "./git-push-hooks"
 import { appendGitConfig, gitDirIncludeKey } from "./git-push-scoped-config"
@@ -91,36 +92,6 @@ const interactiveTimeout = 10 * 60_000
 const recoveryLifetime = 15 * 60_000
 const legacyLoginMessage =
   "当前 Git 版本无法锁定交互推送地址。请先在系统 Git 中登录后重新推送，或升级到 Git 2.46 及以上版本。"
-
-type PushMode = "quiet" | NonNullable<GitPushRequest["mode"]>
-
-function pushEnvironment(
-  source: NodeJS.ProcessEnv,
-  mode: PushMode,
-  hwnd?: string
-): NodeJS.ProcessEnv {
-  const terminal = mode === "terminal" || mode === "terminal-basic"
-  const env = { ...source }
-  for (const name of Object.keys(env)) {
-    if (/^(GIT_TRACE.*|GIT_CURL_VERBOSE|GCM_TRACE.*|GCM_MODAL_PARENTHWND)$/i.test(name))
-      delete env[name]
-  }
-  env.LC_ALL = "C"
-  env.GIT_TERMINAL_PROMPT = terminal ? "1" : "0"
-  env.GCM_INTERACTIVE = mode === "quiet" ? "0" : "auto"
-  env.GCM_GUI_PROMPT = mode === "system" ? "1" : "0"
-  if (mode !== "system") {
-    env.GIT_ASKPASS = ""
-    env.SSH_ASKPASS = ""
-    env.SSH_ASKPASS_REQUIRE = "never"
-  } else if (process.platform === "win32" && hwnd && /^\d+$/.test(hwnd)) {
-    env.GCM_MODAL_PARENTHWND = hwnd
-  }
-  const overrides = [["credential.interactive", mode === "quiet" ? "false" : "true"]]
-  if (mode !== "system") overrides.push(["core.askPass", ""])
-  if (mode === "terminal-basic") overrides.push(["credential.helper", ""])
-  return appendGitConfig(env, overrides)
-}
 
 function gitOutputLines(output: string): string[] {
   return output ? output.replace(/\r?\n$/, "").split(/\r?\n/) : []

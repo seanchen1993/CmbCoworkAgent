@@ -5,10 +5,12 @@ import {
   ArrowUpDown,
   ChevronLeft,
   ChevronRight,
-  Loader2
+  Loader2,
+  Search
 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { Select, SelectValue } from "@/components/ui/select"
 import { cn } from "@/lib/utils"
 import {
@@ -16,7 +18,9 @@ import {
   EfficiencySelectItem,
   EfficiencySelectTrigger
 } from "../EfficiencyFilterSelect"
+import { EFFICIENCY_FILTER_CONTROL } from "../efficiency-filter-styles"
 import { FeatureDeliveryOverview } from "./FeatureDeliveryOverview"
+import { FeatureTypeFilter } from "./FeatureTypeFilter"
 import { ProjectDateMetric } from "./ProjectDateMetric"
 import {
   FEATURE_DELIVERY_DATE_FIELDS,
@@ -53,16 +57,19 @@ function DetailIdentityCell({ name, code }: { name: string; code: string }) {
 }
 
 export function FeatureDeliverySection({ filters }: { filters: FeatureDeliveryFilters }) {
-  const [featureType, setFeatureType] = useState<string>()
+  const [selectedTypes, setSelectedTypes] = useState<string[]>([])
   const [detailState, setDetailState] = useState<FeatureDeliveryState>()
+  const [searchInput, setSearchInput] = useState("")
+  const [detailKeyword, setDetailKeyword] = useState("")
   const [detailSort, setDetailSort] = useState<FeatureDeliveryFilters["detailSort"]>()
+  const searchTerm = searchInput.trim()
   const requestFilters = useMemo(
-    () => ({ ...filters, featureType, detailState, detailSort }),
-    [filters, featureType, detailState, detailSort]
+    () => ({ ...filters, featureTypes: selectedTypes, detailState, detailKeyword, detailSort }),
+    [filters, selectedTypes, detailState, detailKeyword, detailSort]
   )
   const scopeKey = JSON.stringify(filters)
-  const summaryKey = JSON.stringify([scopeKey, featureType])
-  const filterKey = JSON.stringify([summaryKey, detailState, detailSort])
+  const summaryKey = JSON.stringify([scopeKey, selectedTypes])
+  const filterKey = JSON.stringify([summaryKey, detailState, detailKeyword, detailSort])
   const [pagination, setPagination] = useState({ filterKey, page: 1 })
   const page = pagination.filterKey === filterKey ? pagination.page : 1
   const [retry, setRetry] = useState(0)
@@ -75,6 +82,18 @@ export function FeatureDeliverySection({ filters }: { filters: FeatureDeliveryFi
     error?: string
   }>()
   const [exporting, setExporting] = useState(false)
+
+  useEffect(() => {
+    if (searchTerm === detailKeyword) return
+    const timeout = window.setTimeout(
+      () => {
+        setDetailKeyword(searchTerm)
+        setPagination((current) => ({ ...current, page: 1 }))
+      },
+      searchTerm ? 250 : 0
+    )
+    return () => window.clearTimeout(timeout)
+  }, [searchTerm, detailKeyword])
 
   useEffect(() => {
     let active = true
@@ -103,7 +122,10 @@ export function FeatureDeliverySection({ filters }: { filters: FeatureDeliveryFi
   const exportReport = async (): Promise<void> => {
     setExporting(true)
     try {
-      const response = await window.api.dashboard.featureDeliveryExport(requestFilters)
+      const response = await window.api.dashboard.featureDeliveryExport({
+        ...requestFilters,
+        detailKeyword: searchTerm
+      })
       if (response.success) toast.success("已导出特性交付明细")
       else if (!response.canceled) throw new Error(response.error || "导出特性交付明细失败")
     } catch (error) {
@@ -117,10 +139,6 @@ export function FeatureDeliverySection({ filters }: { filters: FeatureDeliveryFi
   const data = current?.data
   const summaryData = result?.summaryKey === summaryKey ? result.data : undefined
   const featureTypes = result?.scopeKey === scopeKey ? (result.data?.featureTypes ?? []) : []
-  const typeOptions =
-    featureType && !featureTypes.includes(featureType)
-      ? [featureType, ...featureTypes]
-      : featureTypes
   const pageCount = data ? Math.max(1, Math.ceil(data.detailTotal / data.pageSize)) : 1
   const selectDetailState = (state?: FeatureDeliveryState): void => {
     setDetailState(state)
@@ -137,25 +155,14 @@ export function FeatureDeliverySection({ filters }: { filters: FeatureDeliveryFi
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label="特性跟踪筛选">
-        <Select
-          value={featureType ? `type:${featureType}` : ALL}
-          onValueChange={(value) => {
-            setFeatureType(value === ALL ? undefined : value.slice(5))
+        <FeatureTypeFilter
+          options={featureTypes}
+          value={selectedTypes}
+          onChange={(types) => {
+            setSelectedTypes(types)
             setPagination({ filterKey, page: 1 })
           }}
-        >
-          <EfficiencySelectTrigger className="w-40" aria-label="特性类型">
-            <SelectValue>{featureType ?? "全部特性类型"}</SelectValue>
-          </EfficiencySelectTrigger>
-          <EfficiencySelectContent>
-            <EfficiencySelectItem value={ALL}>全部特性类型</EfficiencySelectItem>
-            {typeOptions.map((type) => (
-              <EfficiencySelectItem key={type} value={`type:${type}`}>
-                {type}
-              </EfficiencySelectItem>
-            ))}
-          </EfficiencySelectContent>
-        </Select>
+        />
       </div>
       <FeatureDeliveryOverview
         summary={summaryData?.summary}
@@ -172,6 +179,20 @@ export function FeatureDeliverySection({ filters }: { filters: FeatureDeliveryFi
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-semibold text-foreground">特性明细</h2>
           <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-56 max-w-full">
+              <Search
+                aria-hidden="true"
+                className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
+              />
+              <Input
+                type="search"
+                aria-label="搜索项目或特性编号、名称"
+                placeholder="搜索项目或特性编号、名称"
+                value={searchInput}
+                onChange={(event) => setSearchInput(event.target.value)}
+                className={cn(EFFICIENCY_FILTER_CONTROL, "pl-8")}
+              />
+            </div>
             <Select
               value={detailState ?? ALL}
               onValueChange={(value) =>
@@ -353,7 +374,9 @@ export function FeatureDeliverySection({ filters }: { filters: FeatureDeliveryFi
             </nav>
           </>
         ) : data ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">所选范围内暂无特性记录</p>
+          <p className="py-6 text-center text-sm text-muted-foreground">
+            {detailKeyword ? "没有匹配的特性记录" : "所选范围内暂无特性记录"}
+          </p>
         ) : current?.error && summaryData ? (
           <div className="flex items-center gap-2 text-sm text-destructive" role="alert">
             {current.error}
