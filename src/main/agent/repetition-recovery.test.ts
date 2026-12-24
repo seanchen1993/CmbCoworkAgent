@@ -41,7 +41,7 @@ import * as lsp from "../lsp"
 import { createMemoryGetTool, createMemorySearchTool } from "../memory/tools"
 import * as savedTools from "../code-exec/saved-tool-store"
 import * as examples from "../mcp/tool-example-store"
-import { createDeepAgent, getModelInstance } from "./runtime"
+import { createDeepAgent, getModelInstance, withToolFileWriteLock } from "./runtime"
 import { runWorkflowSubagent, type WorkflowSubagentRuntime } from "./workflow/subagent"
 import {
   clearTurnCompletionGateState,
@@ -656,6 +656,29 @@ describe("recovery after user input", () => {
   const tools = [createRequestUserInputTool({ threadId: "replay" })]
   const db = { type: "option" as const, questionId: "db", optionIndex: 0, ...options[0] }
   const submitted = { requestId: "submitted-id", answers: { db } }
+
+  it("allows a peer through the same queue during a real user question", async () => {
+    const pending = Promise.withResolvers<void>()
+    const answer = Promise.withResolvers<typeof submitted>()
+    vi.spyOn(userInput, "requestUserInput").mockImplementation(async () => {
+      pending.resolve()
+      return answer.promise
+    })
+    const { backend } = await fileFixture()
+    const run = replay([ask(1), unique(done, 2)], { backend, tools })
+    await Promise.race([
+      pending.promise,
+      run.then(() => {
+        throw new Error("Missing question")
+      })
+    ])
+    try {
+      await withToolFileWriteLock("default", async () => {}, AbortSignal.timeout(1500))
+    } finally {
+      answer.resolve(submitted)
+      await run
+    }
+  })
 
   it.each(adapters.map((Adapter) => ({ Adapter, name: Adapter.name })))(
     "retains one submitted answer through both resends with $name",

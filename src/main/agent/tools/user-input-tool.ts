@@ -1,4 +1,6 @@
 import { tool } from "langchain"
+import { userInputTools } from "../tool-admission"
+import { AsyncKeyedLock } from "../../ipc/async-keyed-lock"
 import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { requestUserInput, UserInputRequestRejectedError } from "../../services/user-input"
@@ -117,6 +119,20 @@ interface RequestUserInputToolContext {
   enableBotQuestionOptions?: boolean
 }
 
+// The renderer has one pending question per thread. Queue only the trusted
+// prompt, without holding a runtime tool permit or starting its answer timer.
+const questions = new AsyncKeyedLock()
+
+function queueQuestion(
+  context: RequestUserInputToolContext,
+  caller: AbortSignal | undefined,
+  ask: (signal?: AbortSignal) => Promise<string>
+): Promise<string> {
+  const owner = context.abortSignal
+  const signal = owner && caller ? AbortSignal.any([owner, caller]) : owner ?? caller
+  return questions.withKey(context.threadId, () => ask(signal), signal)
+}
+
 export function createRequestUserInputTool(context: RequestUserInputToolContext) {
   const allowAutoResolution = context.requestUserInputConfig?.allowAutoResolution !== false
   const baseSchema = context.enableBotQuestionOptions ? botQuestionsSchema : questionsSchema
@@ -124,8 +140,8 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
     allowAutoResolution ? baseSchema.extend(autoResolutionSchema) : baseSchema
   ).superRefine(validateQuestionIds)
 
-  return tool(
-    async (input) => {
+  const question = tool(
+    (input, config) => queueQuestion(context, config?.signal, async signal => {
       const waitId = randomUUID()
       let waitStarted = false
       try {
@@ -156,7 +172,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
             type: autoResolutionType,
             message: userMessage
           },
-          abortSignal: context.abortSignal,
+          abortSignal: signal,
           allowDeferredRenderer: context.allowDeferredRenderer
         })
         if (!context.abortSignal?.aborted) {
@@ -236,7 +252,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
           })
         }
       }
-    },
+    }),
     {
       name: "request_user_input",
       description: `${
@@ -247,4 +263,6 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
       schema
     }
   )
+  userInputTools.add(question)
+  return question
 }

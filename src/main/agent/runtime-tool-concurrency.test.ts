@@ -2,6 +2,9 @@ import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
+import { ToolMessage } from "@langchain/core/messages"
+import { ApprovalDecisionBroker } from "./approval-decision-broker"
+import * as admission from "./tool-admission"
 import { classifyCommandConcurrency } from "./exec-policy"
 import { DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
 
@@ -49,15 +52,21 @@ function createHarness() {
   }).outputText
   const activeWorkflows = new Set<string>()
   const load = new Function(
+    "admission",
+    "ToolMessage",
     "AsyncRWLock",
     "AsyncSemaphore",
     "createMiddleware",
     "classifyCommandConcurrency",
     "workflowRunManager",
     "DESIGN_CAPABILITY_TOOL_NAMES",
-    `${compiled}\nreturn { create: createGradedToolConcurrencyMiddleware, classifyToolConcurrency }`
+    `const {runAdmittedTool, ToolQueueBusy, userInputTools} = admission;
+    const pendingWorkflowLaunchError = () => undefined;
+    ${compiled}\nreturn { create: createGradedToolConcurrencyMiddleware, classifyToolConcurrency }`
   )
   const { create, classifyToolConcurrency } = load(
+    admission,
+    ToolMessage,
     AsyncRWLock,
     AsyncSemaphore,
     (middleware: ConcurrencyMiddleware) => middleware,
@@ -68,7 +77,33 @@ function createHarness() {
     create: (queueId: string) => ConcurrencyMiddleware
     classifyToolConcurrency: (call: ToolRequest["toolCall"]) => string
   }
-  return { create, activeWorkflows, classifyToolConcurrency }
+  function approvals(
+    windows: { webContents: { id: number; send: () => void } }[],
+    allowDeferredUserInputRenderer = false
+  ) {
+    const broker = new ApprovalDecisionBroker()
+    // The application only hosts the approval UI in the trusted main document.
+    broker.getDesktopRecipient = () => windows[0]?.webContents ?? null
+    const pendingApprovals = new Map()
+    const code = ts.transpileModule([
+      section("function createApprovalSettlement(", "export function hasPendingWorkflowApproval"),
+      section("const APPROVAL_TIMEOUT_MS:", "const approvalStore = getOrCreateApprovalStore")
+    ].join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+    const ask = new Function(
+      "approvalDecisionBroker", "pendingApprovals", "BrowserWindow", "waitForToolApproval",
+      `const options = { allowDeferredUserInputRenderer: ${allowDeferredUserInputRenderer} },
+        approvalThreadId = "parent", threadId = "child",
+        getYoloMode = () => false, emitAppAttention = () => {},
+        runHooks = async () => {}, resolveHooksForContext = () => [];
+       let workspacePath, agentId, hookTurnId, pluginOutputDir, systemId, pluginWorkspace,
+        featureId, harnessProjectId, harnessAdapterName, harnessAdapterVersion, harnessNodeName,
+        harnessNodeStatus, projectCode, projectDir, isolatedWorkspaceHookContext, onHookResult;
+       ${code}
+       return requestApproval`
+    )(broker, pendingApprovals, { getAllWindows: () => windows }, admission.waitForToolApproval)
+    return { broker, pendingApprovals, ask }
+  }
+  return { create, activeWorkflows, classifyToolConcurrency, approvals }
 }
 
 it("classifies all read-only design capability tools as shared", () => {
@@ -79,6 +114,256 @@ it("classifies all read-only design capability tools as shared", () => {
 })
 
 describe("graded tool concurrency cancellation", () => {
+  it.each(["git_commit", "execute", "git_push"])("settles undeliverable desktop %s approvals", async operation => {
+    const { approvals, create } = createHarness()
+    const auxiliary = vi.fn()
+    const { ask, broker, pendingApprovals } = approvals(operation === "git_push" ? [] : [
+      operation === "execute"
+        ? { get webContents(): never { throw new Error("destroyed") } }
+        : { webContents: { id: 1, send() { throw new Error("closed") } } },
+      { webContents: { id: 2, send: auxiliary } }
+    ])
+    const controller = new AbortController()
+    const gate = create("queue")
+    const job = gate.wrapToolCall(request("execute"), () => ask({
+      id: "approval", operation, tool_call: { name: "execute", id: "call" }
+    }, controller.signal))
+    const outcome = job.catch(error => String(error))
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(pendingApprovals.size).toBe(0)
+      expect(broker.list()).toHaveLength(0)
+      expect(await outcome).toContain("审批请求未送达")
+      expect(auxiliary).not.toHaveBeenCalledWith("approval:request:parent", expect.anything())
+      expect(await gate.wrapToolCall(request("read_file"), async () => "ok")).toBe("ok")
+    } finally {
+      controller.abort()
+      await outcome
+    }
+  })
+
+  it("keeps a push pulled by the trusted desktop while remote publication fails", async () => {
+    const { ask, broker, pendingApprovals } = createHarness().approvals([])
+    const published = deferred<boolean>()
+    const registered = deferred()
+    broker.subscribePending(entry => {
+      entry.trackRemoteDelivery?.(published.promise)
+      registered.resolve()
+    })
+    const result = ask({ id: "push", operation: "git_push" })
+    await registered.promise
+    const source = readFileSync(new URL("../ipc/sandbox.ts", import.meta.url), "utf8")
+    const ipc = source.slice(source.indexOf('ipcMain.handle("sandbox:getPendingApprovals"'),
+      source.indexOf('ipcMain.handle("sandbox:checkElevatedSetup"'))
+    const pull = new Function("approvalDecisionBroker", "pendingApprovals",
+      "const ipcMain = { handle: (_, fn) => fn }; return " + ts.transpileModule(ipc, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022 }
+      }).outputText)(broker, pendingApprovals)
+    const main = { id: 7, send: vi.fn(), mainFrame: {} }
+    broker.getDesktopRecipient = () => main
+    expect(await pull({ sender: main, senderFrame: {} }, "parent")).toEqual([])
+    expect(await pull({ sender: { id: 8 }, senderFrame: main.mainFrame }, "parent")).toEqual([])
+    expect(pendingApprovals.get("push").targetWebContentsIds).toEqual([])
+    const event = { sender: main, senderFrame: main.mainFrame }
+    expect(await pull(event, "other")).toHaveLength(0)
+    expect(await pull(event, "parent")).toHaveLength(1)
+    expect(pendingApprovals.get("push").targetWebContentsIds).toEqual([7])
+    published.resolve(false)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    broker.get("push")!.resolve({ type: "reject", tool_call_id: "push" })
+    await expect(result).resolves.toMatchObject({ type: "reject" })
+    expect(pendingApprovals.size).toBe(0)
+  })
+
+  it.each(["success", "failure", "abort", "decision"])("settles remote fallback on %s with no desktop recipient", async mode => {
+    const { ask, broker, pendingApprovals } = createHarness().approvals([])
+    const published = Promise.withResolvers<boolean>()
+    const registered = deferred()
+    broker.subscribePending(entry => {
+      entry.trackRemoteDelivery?.(published.promise)
+      registered.resolve()
+    })
+    const controller = new AbortController()
+    const result = ask({ id: "approval", operation: "execute" }, controller.signal)
+    const failure = mode === "failure" ? expect(result).rejects.toThrow("审批请求未送达") : undefined
+    await registered.promise
+    expect(broker.list()).toHaveLength(1)
+    if (mode === "abort") {
+      controller.abort()
+      await expect(result).resolves.toMatchObject({ type: "reject" })
+    } else if (mode === "decision") {
+      broker.get("approval")!.resolve({ type: "approve", tool_call_id: "call" })
+      controller.abort()
+      await expect(result).resolves.toMatchObject({ type: "approve" })
+    }
+    published.resolve(mode === "success")
+    await new Promise<void>(resolve => setImmediate(resolve))
+    if (mode === "success") {
+      broker.get("approval")!.resolve({ type: "approve", tool_call_id: "call" })
+      await expect(result).resolves.toMatchObject({ type: "approve" })
+    } else await failure
+    expect(pendingApprovals.size).toBe(0)
+    expect(broker.list()).toHaveLength(0)
+  })
+
+  it.each(["im", "abort"])("keeps approvals reachable across renderer loss until %s", async mode => {
+    const { approvals, create } = createHarness()
+    const send = vi.fn()
+    const { ask, broker, pendingApprovals } = approvals(mode === "im" ? [] : [
+      { webContents: { id: 2, send } },
+      { webContents: { id: 1, send: () => { throw new Error("closed") } } }
+    ], mode === "im")
+    const controller = new AbortController()
+    const pending = deferred()
+    broker.subscribePending(() => pending.resolve())
+    const gate = create("queue")
+    const result = gate.wrapToolCall(request("execute"), () => ask({
+      id: "approval", operation: "execute", tool_call: { name: "execute", id: "call" },
+      allowed_approval_types: ["approve", "reject"]
+    }, controller.signal))
+    await pending.promise
+    expect(broker.get("approval")).toMatchObject({ threadId: "parent", runtimeThreadId: "child" })
+    for (const name of ["read_file", "grep"]) {
+      expect(await gate.wrapToolCall(request(name), async () => "ok")).toBe("ok")
+    }
+    if (mode === "im") {
+      expect(broker.decide({
+        source: { kind: "im", principalId: "user", conversationKey: "conversation" },
+        requestId: "approval",
+        decision: { type: "approve", tool_call_id: "call" }
+      }).accepted).toBe(true)
+    } else {
+      expect(send).toHaveBeenCalledOnce()
+      controller.abort()
+    }
+    expect(await result).toMatchObject({ type: mode === "im" ? "approve" : "reject" })
+    expect(pendingApprovals.size).toBe(0)
+    expect(broker.list()).toHaveLength(0)
+  })
+
+  it.each(["execute", "edit_file", "write_file", "workflow", "code_exec"] as const)(
+    "yields %s during approval and reacquires before continuing",
+    async (name) => {
+      const { create } = createHarness()
+      const ready = deferred(), answer = deferred(), peer = deferred(), release = deferred()
+      const mutation = vi.fn(async () => "done")
+      const first = create("thread").wrapToolCall(request(name), async () => {
+        await admission.waitForToolApproval({
+          operation: name === "workflow" ? undefined : name,
+          tool_call: { id: name, name, args: {} },
+          id: name,
+          cwd: process.cwd(),
+          safety_level: "needs_approval",
+          allowed_approval_types: ["approve"],
+          allowed_decisions: ["approve"]
+        }, async () => {
+          ready.resolve()
+          await answer.promise
+        })
+        return mutation()
+      })
+      await ready.promise
+      const writer = create("thread").wrapToolCall(request("invoke_deferred_tool"), async () => "ok")
+      const reader = create("thread").wrapToolCall(request("grep"), async () => "ok")
+      expect(await Promise.all([writer, reader])).toEqual(["ok", "ok"])
+      const other = create("thread").wrapToolCall(request("execute"), async () => {
+        peer.resolve()
+        await release.promise
+        return "ok"
+      })
+      await peer.promise
+      answer.resolve()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(mutation).not.toHaveBeenCalled()
+      release.resolve()
+      await other
+      expect(await first).toBe("done")
+    }
+  )
+
+  it.each(["git_commit", "git_push"])("keeps the permit while a %s dialog can mutate", async operation => {
+    const { approvals, create } = createHarness()
+    const { ask, broker } = approvals([{ webContents: { id: 1, send: vi.fn() } }])
+    const pending = deferred()
+    broker.subscribePending(() => pending.resolve())
+    const gate = create("queue")
+    const dialog = gate.wrapToolCall(request("execute"), () =>
+      ask({ id: "git", operation, tool_call: { name: "workflow", id: "call" } })
+    )
+    await pending.promise
+    const handler = vi.fn(async () => "ok")
+    const peer = gate.wrapToolCall(request("grep"), handler)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(handler).not.toHaveBeenCalled()
+    broker.get("git")!.resolve({ type: "reject", tool_call_id: "call" })
+    await dialog
+    expect(await peer).toBe("ok")
+  })
+
+  it("allows peer read_file and grep during a trusted question only", async () => {
+    const { create } = createHarness()
+    const tool = {}
+    admission.userInputTools.add(tool)
+    const answer = deferred()
+    const asking = create("thread").wrapToolCall({ ...request("request_user_input"), tool } as ToolRequest, async () => {
+      await answer.promise
+      return "ok"
+    })
+    try {
+      for (const name of ["read_file", "grep"]) {
+        expect(await create("thread").wrapToolCall(request(name), async () => "ok")).toBe("ok")
+      }
+    } finally {
+      answer.resolve()
+      await asking
+    }
+  })
+
+  it("keeps a fourth legitimate task queued beyond the tool lock deadline", async () => {
+    const gate = createHarness().create("thread")
+    const release = deferred()
+    vi.useFakeTimers()
+    try {
+      const held = Array.from({ length: 3 }, () =>
+        gate.wrapToolCall(request("task"), async () => {
+          await release.promise
+          return "ok"
+        })
+      )
+      const next = vi.fn(async () => "ready")
+      const queued = gate.wrapToolCall(request("task"), next)
+      await vi.advanceTimersByTimeAsync(admission.TOOL_QUEUE_WAIT_MS + 1)
+      expect(next).not.toHaveBeenCalled()
+      release.resolve()
+      await Promise.all(held)
+      expect(await queued).toBe("ready")
+    } finally {
+      release.resolve()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(["read_file", "grep", "execute", "request_user_input"])("returns a %s queue receipt without starting stale work", async name => {
+    const { create } = createHarness()
+    const release = deferred()
+    const held = create("thread").wrapToolCall(request("execute"), async () => {
+      await release.promise
+      return "ok"
+    })
+    const handler = vi.fn(async () => "late")
+    vi.useFakeTimers()
+    try {
+      const queued = create("thread").wrapToolCall(request(name), handler)
+      await vi.advanceTimersByTimeAsync(admission.TOOL_QUEUE_WAIT_MS)
+      expect(await queued).toMatchObject({ status: "error", tool_call_id: name, name })
+    } finally {
+      release.resolve()
+      await held
+      vi.useRealTimers()
+    }
+    expect(handler).not.toHaveBeenCalled()
+  })
+
   it("lets a task child acquire its parent's queue without holding a parent read lock", async () => {
     const { create } = createHarness()
     const parent = create("shared-thread")

@@ -19,6 +19,35 @@ beforeEach(() => {
 })
 
 describe("Original user-input option normalization", () => {
+  it.each(["owner", "caller"])("queues same-thread questions and skips a cancelled %s", async mode => {
+    const input = { questions: [{
+      id: "q", header: "Test", question: "Choose",
+      options: ["Yes", "No"].map(label => ({ label, description: label }))
+    }] }
+    const hold = Promise.withResolvers<Awaited<ReturnType<typeof fixture.request>>>()
+    fixture.request.mockReturnValueOnce(hold.promise)
+    const ask = (threadId: string, abortSignal?: AbortSignal) =>
+      createRequestUserInputTool({ threadId, abortSignal }).invoke(input)
+    const first = ask("same")
+    await vi.waitFor(() => expect(fixture.request).toHaveBeenCalledOnce())
+    const stop = new AbortController()
+    const cancelled = createRequestUserInputTool({
+      threadId: "same",
+      abortSignal: mode === "owner" ? stop.signal : new AbortController().signal
+    }).invoke(input, { signal: mode === "caller" ? stop.signal : undefined }).catch(() => "cancelled")
+    const next = ask("same")
+    try {
+      await ask("other")
+      expect(fixture.request.mock.calls.map(([req]) => req.threadId)).toEqual(["same", "other"])
+      stop.abort()
+      await cancelled
+    } finally {
+      hold.resolve({ requestId: "first", ignored: true, answers: {} })
+      await Promise.all([first, next])
+    }
+    expect(fixture.request.mock.calls.map(([req]) => req.threadId)).toEqual(["same", "other", "same"])
+  })
+
   it("offers native multi and one-to-six choices only for trusted Bot callers", async () => {
     const question = {
       id: "formats",
