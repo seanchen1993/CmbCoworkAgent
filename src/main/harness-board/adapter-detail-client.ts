@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import type { Worker } from "node:worker_threads"
 import { normalizeHarnessAdapterDetailBatch } from "./adapter-detail-normalizer"
 import type {
@@ -87,6 +88,7 @@ function makeTransferableBuffer(buffer: Buffer): Buffer {
 }
 
 export class HarnessAdapterDetailClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private workerPromise: Promise<Worker> | null = null
   private nextRequestId = 1
@@ -147,14 +149,22 @@ export class HarnessAdapterDetailClient {
     this.latestByScope.clear()
   }
 
-  private attachWorker(worker: Worker): Worker {
+  private async attachWorker(worker: Worker): Promise<Worker> {
     if (this.closing) {
-      void worker.terminate()
+      await worker.terminate()
       throw new HarnessAdapterDetailWorkerUnavailableError(
         "Harness adapter detail client is closing"
       )
     }
     this.worker = worker
+    this.idle.watch(worker, () => {
+      if (this.worker !== worker || this.closing || this.latestByScope.size > 0 || this.pending.size > 0) {
+        return false
+      }
+      this.worker = null
+      this.workerPromise = null
+      return true
+    })
     worker.on("message", this.handleResponse)
     worker.on("error", (error) => this.handleWorkerFailure(worker, error))
     worker.on("exit", (code) => {
@@ -172,7 +182,7 @@ export class HarnessAdapterDetailClient {
   private getWorker(): Promise<Worker> {
     if (this.worker) return Promise.resolve(this.worker)
     if (this.workerPromise) return this.workerPromise
-    this.workerPromise = this.workerFactory()
+    this.workerPromise = this.idle.open(this.workerFactory)
       .then((worker) => this.attachWorker(worker))
       .catch((error) => {
         this.workerPromise = null
@@ -337,16 +347,17 @@ export class HarnessAdapterDetailClient {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.idle.stop()
     const unavailable = new HarnessAdapterDetailWorkerUnavailableError(
       "Harness adapter detail worker is shutting down"
     )
     for (const request of this.pending.values()) request.reject(unavailable)
     this.pending.clear()
     this.latestByScope.clear()
-    const worker = this.worker
+    const worker = this.worker ?? (await this.workerPromise?.catch(() => null))
     this.worker = null
     this.workerPromise = null
-    if (!worker) return
+    if (!worker) return this.idle.waitForRetirement()
     await new Promise<void>((resolve) => {
       let settled = false
       const finish = (): void => {

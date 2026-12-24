@@ -1,4 +1,5 @@
 import type { Thread } from "@/types"
+import { recentChats, useChatVisits } from "./chat-visits"
 import type { ThreadSummaryPage } from "../../../main/types"
 import {
   compareCursors,
@@ -47,12 +48,13 @@ export function orderSidebarRows(rows: Iterable<Thread>, sort: SidebarSort) {
 
 type Api = {
   sidebarPage(query: SidebarQuery, session: string): Promise<ThreadSummaryPage>
-  sidebarPreferences(): Promise<SidebarPreferences>
-  sidebarChange(request: SidebarWrite): Promise<SidebarPreferences>
+  sidebarPreferences(includeLastChat?: boolean, includeRecent?: boolean): Promise<SidebarPreferences>
+  sidebarChange?(request: SidebarWrite): Promise<SidebarPreferences>
 }
 
 interface View {
   rows: Thread[]
+  recent: SidebarIdentity[]
   preferences?: SidebarPreferences
   error?: string
   loadMoreError?: string
@@ -67,6 +69,7 @@ interface View {
 
 const empty = (): View => ({
   rows: [],
+  recent: [],
   preferences: undefined,
   error: undefined,
   preferenceError: false,
@@ -96,7 +99,7 @@ export class SidebarDirectory {
   private editingView?: View
   private timer?: ReturnType<typeof setTimeout>
 
-  constructor(private api: Api) {}
+  constructor(private api: Api, private idsOnly = false) {}
 
   pauseEditing(value: boolean) {
     // Freeze only the visible snapshot. Reads already in flight may safely finish
@@ -137,11 +140,15 @@ export class SidebarDirectory {
     this.publish(empty())
   }
 
+  private wantsRow(id: string): boolean {
+    return !this.idsOnly || this.visible.has(id)
+  }
+
   private commit(rows: Thread[], requested: string[], version: number, sort: SidebarSort) {
     let dirty = false
     const found = new Set(rows.map((row) => row.thread_id))
     for (const id of requested) {
-      if ((this.changed.get(id) ?? 0) > version) continue
+      if (!this.wantsRow(id) || (this.changed.get(id) ?? 0) > version) continue
       this.checked.add(id)
       if (!found.has(id)) {
         this.changed.set(id, version)
@@ -150,7 +157,7 @@ export class SidebarDirectory {
     }
     for (const row of rows) {
       const id = row.thread_id
-      if ((this.changed.get(id) ?? 0) > version) continue
+      if (!this.wantsRow(id) || (this.changed.get(id) ?? 0) > version) continue
       this.changed.set(id, version)
       this.checked.add(id)
       const old = this.rows.get(id)
@@ -214,13 +221,24 @@ export class SidebarDirectory {
 
   setVisible(ids: string[]) {
     this.visible = new Set(ids)
+    if (this.idsOnly) {
+      // ID-only rows are only summaries of the currently expanded groups.
+      for (const cache of [this.rows, this.checked, this.changed, this.requested]) {
+        for (const id of cache.keys()) if (!this.wantsRow(id)) cache.delete(id)
+      }
+      if (this.view.rows.length !== this.rows.size) this.publish({ rows: this.view.rows.filter(row => this.rows.has(row.thread_id)) })
+    }
     for (const id of ids) if (!this.checked.has(id)) this.requested.add(id)
     if (this.requested.size) this.schedule()
   }
 
   invalidate = (id: string, deleted = false) => {
+    if (this.idsOnly && !this.visible.has(id) && !this.rows.has(id) && !this.requested.has(id)) return
     this.changed.set(id, ++this.version)
     if (deleted) {
+      if (this.view.recent.some(row => row.id === id)) {
+        this.publish({ recent: this.view.recent.filter(row => row.id !== id) })
+      }
       if (this.rows.delete(id))
         this.publish({ rows: this.view.rows.filter((r) => r.thread_id !== id) })
       this.requested.delete(id)
@@ -255,7 +273,7 @@ export class SidebarDirectory {
     let failed = false
     try {
       const previous = this.view.preferences
-      const prefs = full || !previous ? await this.api.sidebarPreferences() : previous
+      const prefs = full || !previous ? await this.api.sidebarPreferences(false, !this.idsOnly) : previous
       hasPreferences = true
       if (generation !== this.generation) return
       if (previous && (prefs.session !== previous.session || prefs.sort !== previous.sort)) {
@@ -267,6 +285,11 @@ export class SidebarDirectory {
         this.checked.clear()
         for (const id of this.visible) this.requested.add(id)
         for (const pin of prefs.pins) this.requested.add(pin.id)
+        const recent = prefs.recent ?? []
+        const local = useChatVisits.getState()
+        const visits = local.session === prefs.session ? local.visits : []
+        if (!this.idsOnly) for (const row of recentChats(visits, recent, prefs.pins)) this.requested.add(row.id)
+        if (JSON.stringify(this.view.recent) !== JSON.stringify(recent)) this.publish({ recent })
         if (
           !previous ||
           previous.unavailable !== prefs.unavailable ||
@@ -290,7 +313,7 @@ export class SidebarDirectory {
       for (const id of batch) this.requested.delete(id)
       const unresolved = new Set<string>()
       const [front, lookup] = await Promise.allSettled([
-        full ? this.api.sidebarPage({ sort: prefs.sort }, prefs.session) : undefined,
+        full && !this.idsOnly ? this.api.sidebarPage({ sort: prefs.sort }, prefs.session) : undefined,
         this.byId(batch, prefs, unresolved).then((rows) => {
           if (generation === this.generation) {
             this.commit(rows, batch, version, prefs.sort)
@@ -308,7 +331,8 @@ export class SidebarDirectory {
       ])
       if (generation !== this.generation) return
       if (lookup.status === "fulfilled") {
-        for (const pin of prefs.pins) {
+        if (this.idsOnly && !this.view.ready) this.publish({ ready: true })
+        for (const pin of this.idsOnly || !this.api.sidebarChange ? [] : prefs.pins) {
           if (
             !unresolved.has(pin.id) &&
             batch.includes(pin.id) &&
@@ -326,14 +350,14 @@ export class SidebarDirectory {
               )
             )
               continue
-            const updated = await this.api.sidebarChange({
+            const updated = await this.api.sidebarChange?.({
               session: prefs.session,
               revision: latest.revision,
               action: "unpin",
               target: pin
             })
             if (generation !== this.generation) return
-            this.publish({ preferences: updated })
+            if (updated) this.publish({ preferences: updated })
           }
         }
       }
@@ -432,6 +456,7 @@ export class SidebarDirectory {
   }
 
   async change(change: SidebarChange, expected: SidebarPreferences, currentId: string | null) {
+    if (!this.api.sidebarChange) throw new Error("当前列表不支持修改排序或置顶")
     if (
       this.view.saving ||
       this.view.preferenceError ||
@@ -445,29 +470,30 @@ export class SidebarDirectory {
     const requestVersion = ++this.version
     this.publish({ saving: true })
     try {
-      const front = switching
+      const front = switching && !this.idsOnly
         ? await this.api.sidebarPage({ sort: change.sort }, expected.session)
         : undefined
       if (generation !== this.generation) return
-      const updated = await this.api.sidebarChange({
-        session: expected.session,
-        revision: expected.revision,
-        ...change
-      })
+      const write = { session: expected.session, revision: expected.revision, ...change }
+      const updated = await this.api.sidebarChange(write)
       if (generation !== this.generation) return
       if (front) {
-        const keep = [currentId, ...updated.pins.map((pin) => pin.id)]
+        const recent = this.view.recent
+        const local = useChatVisits.getState()
+        const visits = local.session === updated.session ? local.visits : []
+        const shortcuts = recentChats(visits, recent, updated.pins)
+        const keep = new Set([currentId, ...[...updated.pins, ...shortcuts].map(row => row.id)])
         const pending = [...this.requested]
         const valid = front.threads.filter(
           (row) => (this.changed.get(row.thread_id) ?? 0) <= requestVersion
         )
-        const retained = this.view.rows.filter((row) => keep.includes(row.thread_id))
+        const retained = this.view.rows.filter((row) => keep.has(row.thread_id))
         this.reset()
         this.tail = this.head = front.sidebar?.cursor ?? undefined
         this.commit(retained, [], ++this.version, updated.sort)
         this.commit(valid, [], ++this.version, updated.sort)
         for (const id of pending) this.requested.add(id)
-        this.publish({ ready: true, hasMore: front.hasMore, preferences: updated })
+        this.publish({ ready: true, hasMore: front.hasMore, preferences: updated, recent })
         this.reload()
       } else {
         this.publish({ preferences: updated })

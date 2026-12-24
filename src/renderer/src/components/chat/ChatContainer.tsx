@@ -246,6 +246,7 @@ import {
   BTW_SLASH_COMMANDS,
   findInlineSlashQuery,
   isBareGoalSlashCommandInput,
+  isGoalSlashCommandInput,
   isGoalSlashControlCommandInput,
   isGoalSlashResumeCommandInput,
   isGoalSlashTransportSensitiveControlCommandInput,
@@ -299,7 +300,7 @@ import {
 import { attachmentDisplayText, cleanUserAttachmentContentForDisplay, displayControls } from "../../../../shared/user-attachment-display"
 import { buildAttachmentMessageParts } from "../../../../shared/attachment-message-parts"
 import { attachmentDisplayBlock, attachmentLabelRanges, fileInfoPositions, compileAttachmentMessageV2, type AttachmentPartV2 } from "../../../../shared/attachment-message-v2"
-import { editQueueLayout, resolveSubmissionParts, submissionText, type QueueEditLayout } from "../../lib/ordered-submission"
+import { editQueueLayout, resolveSubmissionParts, submissionText } from "../../lib/ordered-submission"
 import { InlineComposerSession } from "../../lib/inline-composer-session"
 import { inlineDisplay, inlineRanges, pasteCharacterCount, type InlineDraft } from "../../lib/inline-composer"
 import { attachmentVisualCount, compileTextAttachmentParts, mentionForDisplay, planAttachmentDelivery, summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../../shared/attachment-delivery"
@@ -1129,6 +1130,14 @@ interface ChatContainerProps {
   deferWorkflowCardReads?: boolean
   visible?: boolean
   hideWelcomeSkillTabs?: boolean
+  /** Present only for the initial draft requirement composer; ordinary chat uses its existing path. */
+  draftCreation?: {
+    header: React.ReactNode
+    footer: React.ReactNode
+    workspacePicker: React.ReactNode
+    submissionBlocked: boolean
+    resolveSubmitWorkspace: () => Promise<string>
+  }
   readOnlyReason?: string | null
   historyOnly?: boolean
   /** Group execution records may answer existing requests while their composer stays read-only. */
@@ -1235,7 +1244,7 @@ const MAX_INPUT_CHARS = 24_000
 // new message racing a pump before isLoading updates should still be queued.
 // Keep the marker across composer unmounts and tab switches.
 const liveSubmitPreparingThreads = new Set<string>()
-const imageSendPhases = new Map<string, ImageSendPhase>()
+const queueSendPhases = new Map<string, ImageSendPhase>()
 const imageQueueErrors = new Map<string, { id: string; message: string; preflightModel?: string }>()
 const REJECTED_IMAGE_QUEUE_ERROR = "附件投递未成功。原文与图片已保留，可编辑草稿，或选择模型后重新发送。"
 const LEGACY_IMAGE_RECEIPT_ERROR = "旧图片草稿缺少完整提交记录，请核对会话后移除草稿。"
@@ -1843,6 +1852,7 @@ export function ChatContainer({
   visible = true,
   deferWorkflowCardReads = false,
   hideWelcomeSkillTabs = false,
+  draftCreation,
   readOnlyReason = null,
   historyOnly = false,
   allowUserInputInReadOnly = false,
@@ -1858,6 +1868,17 @@ export function ChatContainer({
     const { thread_id, created_at, metadata, status, title } = row
     return { thread_id, created_at, metadata, status, title }
   }))
+  const isDraftCreation = Boolean(draftCreation)
+  const isRequirementChat = isDraftCreation || surface === "requirement-session" ||
+    (surface === "default" && !managedTurn && !currentThread?.metadata?.botId &&
+      (typeof currentThread?.metadata?.requirementId === "string" || currentThread?.metadata?.requirementSkillPolicy === "all"))
+  const isDraftRequirement = isDraftCreation ||
+    (isRequirementChat && currentThread?.metadata?.requirementSkillPolicy === "all")
+  const hasDefaultTitle = Boolean(currentThread?.title?.startsWith("Thread ") ||
+    (isDraftRequirement && currentThread?.title === "新需求草稿"))
+  const submissionBlocked = draftCreation?.submissionBlocked ?? false
+  const resolveSubmitWorkspace = draftCreation?.resolveSubmitWorkspace
+  const ComposerFrame = isDraftCreation ? "div" : React.Fragment
   const setGitWorkspaceStatus = useAppStore((state) => state.setGitWorkspaceStatus)
   const remoteThreadInfo = useMemo(() => getRemoteThreadDisplayInfo(currentThread), [currentThread])
   const resolvedReadOnlyReason =
@@ -1885,8 +1906,8 @@ export function ChatContainer({
   const readOnlyRef = useRef(readOnly)
   readOnlyRef.current = readOnly
   const canAnswerUserInput = !readOnly || (surface === "bot" && allowUserInputInReadOnly)
-  const shouldShowWelcomeHeadline = surfaceConfig.showWelcomeHeadline
-  const shouldShowWelcomeSkillTabs = surfaceConfig.showWelcomeSkillTabs && !hideWelcomeSkillTabs
+  const shouldShowWelcomeHeadline = surfaceConfig.showWelcomeHeadline && !isDraftRequirement
+  const shouldShowWelcomeSkillTabs = surfaceConfig.showWelcomeSkillTabs && !hideWelcomeSkillTabs && !isDraftRequirement
   const shouldShowHarnessDialogTips = surfaceConfig.showHarnessDialogTips && !readOnly
   const modelTrigger = useRef<HTMLButtonElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -2116,9 +2137,6 @@ export function ChatContainer({
   const agentModeSaveRef = useRef<Promise<void>>(Promise.resolve())
   // Draft-queue UI state: inline edit, drag-reorder, and a retry tick for
   // authoritative handoff reconciliation.
-  const [editingQueueId, setEditingQueueId] = useState<string | null>(null)
-  const [editingQueueText, setEditingQueueText] = useState("")
-  const queueLayout = useRef<QueueEditLayout | null>(null)
   const queueSelection = useRef<{ start: number; end: number } | undefined>(undefined)
   const [draggingQueueId, setDraggingQueueId] = useState<string | null>(null)
   const queuedEditRequestRef = useRef(0)
@@ -2500,8 +2518,10 @@ export function ChatContainer({
     messages: threadMessages,
     messagesContentVersion,
     queuedMessages,
+    queueEdit,
     queueAutoDrainSuppressed,
     stoppingImage,
+    repetitionPause,
     compactTurnOutcomes,
     toolCallStates,
     pendingApprovals,
@@ -2570,11 +2590,14 @@ export function ChatContainer({
     prependQueuedMessage,
     getQueuedMessage,
     updateQueuedMessage,
+    setQueueEdit,
+    replaceQueuedDraft,
     deleteQueuedMessage,
     reorderQueuedMessages,
     promoteQueuedMessage,
     setQueueAutoDrainSuppressed,
     markImageStopping,
+    resumeRepetitionQueue,
     recordCompactTurnOutcome,
     refreshGoalUi,
     setError,
@@ -2592,6 +2615,8 @@ export function ChatContainer({
     draftBuiltinBrowser: selectedBuiltinBrowser,
     setDraftBuiltinBrowser: setSelectedBuiltinBrowser
   } = useCurrentThread(threadId)
+  const editingQueueId = queueEdit?.id
+  const editingQueueText = queueEdit?.text ?? ""
   const autoApproveGitPush = pendingApproval?.operation === "git_push" && yoloModeLoaded && yoloMode
   const workspacePathRef = useRef(workspacePath)
   workspacePathRef.current = workspacePath
@@ -4114,7 +4139,7 @@ export function ChatContainer({
         )
         const orderedToolCalls: Array<{
           key: string
-          call: { id: string; name: string; args: Record<string, unknown> }
+          call: { id: string; name: string; args: Record<string, unknown>; taskParentId?: string | null }
           historicalStatus?: ToolCallStatus
           beforeGap: boolean
         }> = []
@@ -4169,7 +4194,8 @@ export function ChatContainer({
 
         for (const { key, call: toolCall, historicalStatus, beforeGap } of orderedToolCalls) {
           const baseState =
-            lastOccurrenceKeyByCallId.get(toolCall.id) === key
+            lastOccurrenceKeyByCallId.get(toolCall.id) === key &&
+            (toolCall.taskParentId === undefined || toolCallStates[toolCall.id]?.taskParentId === toolCall.taskParentId)
               ? toolCallStates[toolCall.id]
               : undefined
           const mergedArgs = mergeToolCallArgs(baseState?.args, toolCall.args)
@@ -4193,6 +4219,8 @@ export function ChatContainer({
           } else if (!isLoading || beforeGap) {
             // An older-page call cannot be the active one, and must not flip state with the live run.
             status = "interrupted"
+          } else if (toolCall.taskParentId !== undefined) {
+            status = baseState?.status !== "running" ? "queued" : baseState.taskReturned ? "returned" : "running"
           } else if (!activeAssigned) {
             status = "running"
             activeAssigned = true
@@ -7578,9 +7606,11 @@ export function ChatContainer({
     if (threadContext.getThreadState(threadId).error === saved.message) clearError()
   }, [clearError, markImageReview, threadContext, threadId])
   const reportQueuedImageFailure = useCallback((queuedId: string, attributedId?: string) => {
+    const failedId = threadContext.getThreadState(threadId).failedRepetitionMessageId
+    if (failedId && (failedId === queuedId || failedId === attributedId)) return
     if (attributedId || compactEnabled) recordCompactTurnOutcome(attributedId ?? queuedId, "failed")
     setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
-  }, [compactEnabled, recordCompactTurnOutcome, setError])
+  }, [compactEnabled, recordCompactTurnOutcome, setError, threadContext, threadId])
 
   // Submit from the next render so @file positions, preview, and guards all see the edited draft.
   const pendingDesignRetry = useRef<{ threadId: string; source: string; workspace: typeof workspacePath } | null>(null)
@@ -7595,10 +7625,12 @@ export function ChatContainer({
     inputRef.current?.form?.requestSubmit()
   })
 
+  const currentSubmissionWorkspace = workspacePath
   const handleSubmit = async (
     e: Pick<Event, "preventDefault">, defaultText = ""
   ): Promise<void> => {
     e.preventDefault()
+    if (submissionBlocked) return
     const liveComposerSource = () => {
       const draft = threadContext.getThreadState(threadId)
       return imageComposerSource(draft, inlineEnabled
@@ -7634,7 +7666,8 @@ export function ChatContainer({
     }
     const isGoalSlashInput = /^\/goal(?:\s|$)/i.test(trimmedInput)
     const submitsSideReferences = !defaultText && !isGoalSlashInput && sideReferences.length > 0
-    const submittedHistoryWorkspace = defaultText ? null : historyWorkspace
+    let submittedHistoryWorkspace = defaultText ? null : historyWorkspace
+    let workspacePath = currentSubmissionWorkspace
     let selectedBotMentions = !defaultText && managedTurn?.mentionOptions && !managedTurn.mentionOptions.filesOnly
       ? parseBotMessageMentions(trimmedInput, draftBotMentions, input.length - input.trimStart().length)
       : []
@@ -7687,7 +7720,8 @@ export function ChatContainer({
     const willEnqueueWhileBusy =
       !managedTurn &&
       !isGoalSlashInput &&
-      (isLoading || imageReceiptCheckPending || Boolean(activeImageReceipt) || Boolean(pendingApproval) || approvalQueue.length > 0 || shouldQueueBehindSubmit)
+      (isLoading || imageReceiptCheckPending || Boolean(activeImageReceipt) || Boolean(pendingApproval) || approvalQueue.length > 0 || shouldQueueBehindSubmit ||
+        (!queueAutoDrainSuppressed && !!editingQueueId && nextOrdinaryQueuedMessage(queuedMessages)?.id === editingQueueId))
     if (
       (!trimmedInput && !hasPendingFilePayload && !sideReferences.length && !selectedSkill && !selectedBuiltinBrowser) ||
       historyLoading ||
@@ -7794,7 +7828,7 @@ export function ChatContainer({
       return
     }
     const queuedSubmitFocus = willEnqueueWhileBusy || queueRestoredDraft ? document.activeElement : null
-    const history = preparePromptHistory(submittedHistoryWorkspace, trimmedInput)
+    let history = preparePromptHistory(submittedHistoryWorkspace, trimmedInput)
     const stagedMentionImages: string[] = []
     let releaseImageSource: (() => void) | undefined
 
@@ -7842,6 +7876,20 @@ export function ChatContainer({
           return
         }
 
+        if (!workspacePath && resolveSubmitWorkspace) {
+          const source = liveComposerSource()
+          try {
+            workspacePath = await resolveSubmitWorkspace()
+          } catch (error) {
+            setError(error instanceof Error ? error.message : "准备工作区失败")
+            return
+          }
+          if (!chatViewMountedRef.current || currentThreadIdRef.current !== threadId || liveComposerSource() !== source) return
+          if (!defaultText && !submittedHistoryWorkspace) {
+            submittedHistoryWorkspace = normalizeGitWorkspacePathKey(workspacePath) || "/"
+            history = preparePromptHistory(submittedHistoryWorkspace, trimmedInput)
+          }
+        }
         if (!workspacePath) {
           setError("请先选择一个工作区文件夹再发送消息。")
           return
@@ -8058,6 +8106,7 @@ export function ChatContainer({
           }
         }
         const attachWorkspaceFile = managedTurn?.attachWorkspaceFile
+        const imageWorkspacePath = workspacePath
         atFileResolution = atFileRequestToken ? await resolveAtFileAttachments({
           rawMessage,
           protectedRanges,
@@ -8070,7 +8119,7 @@ export function ChatContainer({
           // preview-only reads bounded without shrinking the draft's accepted files.
           maxTotalChars: Math.max(DEFAULT_ATTACHMENT_TOTAL_CHARS,
             claimedAttachments.reduce((sum, file) => sum + file.content.length, 0)),
-          ...(allowWorkspaceImages && workspacePath ? {
+          ...(allowWorkspaceImages && imageWorkspacePath ? {
             readWorkspaceImage: async (filePath: string, maxLength: number) => {
               const assertCurrent = () => {
                 if (!chatViewMountedRef.current || currentThreadIdRef.current !== threadId ||
@@ -8078,7 +8127,7 @@ export function ChatContainer({
                   throw new Error("@图片所属会话或工作区已变更，请重新选择。")
               }
               assertCurrent()
-              const attachment = await window.api.file.attachWorkspaceImage({ threadId, workspacePath, filePath, maxLength })
+              const attachment = await window.api.file.attachWorkspaceImage({ threadId, workspacePath: imageWorkspacePath, filePath, maxLength })
               stagedMentionImages.push(...attachmentImages(attachment).map(image => image.id))
               assertCurrent()
               return attachment
@@ -8473,7 +8522,8 @@ export function ChatContainer({
         // any Stop-driven pause so this (and any earlier still-queued) draft can
         // auto-drain once idle. Cleared here (not merely "past the guards") so a
         // FAILED submit attempt right after Stop can't accidentally un-suppress.
-        setQueueAutoDrainSuppressed(false)
+        if (repetitionPause && !queuedMessages.length) resumeRepetitionQueue(repetitionPause)
+        else setQueueAutoDrainSuppressed(false)
         if (sideComposer && !chatViewMountedRef.current) drainHiddenBtwQueue(threadId, threadContext)
         requestAnimationFrame(() => {
           // Attachment preparation can finish after the user moves to the other chat.
@@ -8564,7 +8614,6 @@ export function ChatContainer({
         (!isGoalSlashInput || shouldGenerateTitleForGoalSet)
 
       if (shouldGenerateTitleForFirstMessage) {
-        const hasDefaultTitle = currentThread?.title?.startsWith("Thread ")
         if (hasDefaultTitle) {
           // skill-only sends have empty userText. Fall back to the skill name so
           // the sidebar shows something meaningful instead of the raw thread id.
@@ -8597,7 +8646,8 @@ export function ChatContainer({
       // early-return guards (a later failed attempt, e.g. MAX_INPUT_CHARS or a
       // held lock, would otherwise un-suppress without anything having sent).
       if (!sideComposer && !keepDesignDraft) clearSubmittedReply()
-      setQueueAutoDrainSuppressed(false)
+      if (repetitionPause && !queuedMessages.length) resumeRepetitionQueue(repetitionPause)
+      else setQueueAutoDrainSuppressed(false)
       // Payload preparation and the optimistic bubble are committed. A later
       // Enter is now new input and should queue behind the held run lock even
       // before useStream propagates isLoading.
@@ -8683,22 +8733,27 @@ export function ChatContainer({
     }
   }
 
-  const startEditingQueuedMessage = useCallback((message: QueuedMessage): void => {
-    setEditingQueueId(message.id)
-    // Display text can include normalized @file paths or omit edge whitespace.
-    const parts = message.attachmentInputs?.partsV2 ?? message.botAttachmentSubmission?.parts
+  const startEditingQueuedMessage = useCallback((message: QueuedMessage, edited?: ReturnType<typeof editDesignDraftText>): void => {
+    if (editingQueueId) {
+      toast.message("请先保存或取消正在编辑的消息。")
+      return
+    }
+    if (getQueuedMessage(message.id) !== message || queueSendPhases.has(message.id) ||
+        guidingQueuedMessageIdsRef.current.has(message.id)) return
+    // Keep the ordered parts and mention offsets with the draft across tab switches.
+    const parts = edited?.attachmentInputs?.partsV2 ?? message.attachmentInputs?.partsV2 ?? message.botAttachmentSubmission?.parts
     const body = parts ? submissionText(parts)
-      : sideComposer ? readBtwReferences(message.text).body : message.text
+      : edited?.text ?? (sideComposer ? readBtwReferences(message.text).body : message.text)
     const leading = body.length - body.trimStart().length
     queueSelection.current = undefined
-    queueLayout.current = parts ? {
+    const layout = parts ? {
       parts: [...parts],
       mentions: message.botMentions?.map(item => ({
         ...item, start: item.start + leading, end: item.end + leading
       }))
-    } : null
-    setEditingQueueText(body)
-  }, [sideComposer])
+    } : undefined
+    setQueueEdit({ id: message.id, text: body, layout })
+  }, [editingQueueId, getQueuedMessage, setQueueEdit, sideComposer])
 
   const resumeParkedQueuedMessage = async (draft: QueuedMessage): Promise<void> => {
     const stillParked = () => !managedTurnRef.current && !readOnly &&
@@ -8740,29 +8795,28 @@ export function ChatContainer({
   }
 
   const changeEditingQueueText = useCallback((text: string, caret: number) => {
-    setEditingQueueText(text)
+    if (!queueEdit) return
     // Each native edit has its own unchanged suffix. The final string alone
     // cannot identify edits on opposite sides of a hidden attachment.
-    if (queueLayout.current)
-      queueLayout.current = editQueueLayout(queueLayout.current, text, caret, queueSelection.current)
+    const layout = queueEdit.layout && editQueueLayout(queueEdit.layout, text, caret, queueSelection.current)
+    setQueueEdit({ id: queueEdit.id, text, layout })
     queueSelection.current = undefined
-  }, [])
+  }, [queueEdit, setQueueEdit])
 
   const cancelEditingQueuedMessage = useCallback((): void => {
-    queueLayout.current = null
-    setEditingQueueId(null)
-    setEditingQueueText("")
-  }, [])
+    setQueueEdit(undefined)
+  }, [setQueueEdit])
 
   const replaceImageDraft = useCallback(async (message: QueuedMessage, updated: QueuedMessage, requireRejection = false) => {
     if (!message.imageDelivery || managedTurnRef.current || readOnlyRef.current) return
-    if (parkingImageIds.has(message.id) || imageSendPhases.has(message.id) || editingImageIds.has(message.id)) {
+    if (parkingImageIds.has(message.id) || queueSendPhases.has(message.id) || editingImageIds.has(message.id)) {
       toast.message("图片消息正在发送，请稍后编辑。")
       return
     }
     const { workspacePath, incarnation } = message.imageDelivery
     const scope = { threadId, workspacePath, incarnation, messageId: message.id }
     editingImageIds.add(message.id)
+    setQueuePumpTick(tick => tick + 1)
     try {
       const replaced = await replaceEditableImageOutbox(message, updated, requireRejection, {
         status: () => window.api.file.chatImageSubmissionStatus(scope),
@@ -8772,7 +8826,7 @@ export function ChatContainer({
         pin: async id => { await window.api.file.updateImageOwners({ action: "pin", ...scope, messageId: id,
           previousMessageId: message.id, ids: (message.chatImages ?? []).map(image => image.id) }) },
         unpin: async id => { await window.api.file.updateImageOwners({ action: "unpin", ...scope, messageId: id }) },
-        replace: entry => threadContext.getThreadActions(threadId).replaceQueuedImage(message, entry)
+        replace: entry => replaceQueuedDraft(message, entry, editingQueueId === message.id)
       })
       if (replaced) {
         clearImageQueueError(message.id)
@@ -8789,15 +8843,13 @@ export function ChatContainer({
       setQueuePumpTick(tick => tick + 1)
     }
   }, [clearError, clearImageQueueError, getQueuedMessage, rejectedDesignDraft?.queuedId, setError,
-    setQueueAutoDrainSuppressed, threadContext, threadId])
+    setQueueAutoDrainSuppressed, editingQueueId, replaceQueuedDraft, threadId])
 
   const saveEditingQueuedMessage = useCallback(async (): Promise<void> => {
     if (!editingQueueId) return
     const message = getQueuedMessage(editingQueueId)
     if (!message) {
-      queueLayout.current = null
-      setEditingQueueId(null)
-      setEditingQueueText("")
+      setQueueEdit(undefined)
       return
     }
     if ((message.botHandoffTarget && !(managedTurn?.submitDraft && message.botAttachmentSubmission && !message.handoffRequestedAt)) ||
@@ -8811,6 +8863,12 @@ export function ChatContainer({
     }
     const parts = message.attachmentInputs?.partsV2 ?? message.botAttachmentSubmission?.parts
     const nextBody = parts ? editingQueueText : editingQueueText.trim()
+    // A guided draft can return to the ordinary queue if the run never consumed it.
+    if (!managedTurn && isGoalSlashCommandInput(nextBody) &&
+        !isGoalSlashCommandInput(message.text)) {
+      toast.message("请从主输入框发送 /goal 命令。")
+      return
+    }
     const quotes = sideComposer ? readBtwReferences(message.text).quotes : []
     // A reference, attachment, or skill can supply the entire draft payload.
     const hasNonTextPayload =
@@ -8834,7 +8892,7 @@ export function ChatContainer({
       return
     }
     const edited = appendBtwReferences(nextBody, quotes.map(text => ({ text })))
-    const layout = parts ? queueLayout.current : null
+    const layout = parts ? queueEdit?.layout : undefined
     const nextParts = layout?.parts
     if (parts && (!nextParts || submissionText(nextParts) !== nextBody)) {
       toast.error("附件位置已变化，请重新打开编辑。")
@@ -8849,27 +8907,25 @@ export function ChatContainer({
     const nextText = !changed ? message.text
       : message.botAttachmentSubmission?.parts ? nextBody.trim() || "📎 附件" : edited
     const updatedMessage = { ...message, text: nextText,
+      ...(changed && mentions ? { botMentions: mentions } : {}),
       ...(message.attachmentInputs && changed ? { attachmentInputs: { ...message.attachmentInputs, userText: nextBody, allowTextOnly: false,
         ...(message.attachmentInputs.partsV2 ? { partsV2: nextParts } : {}) },
-        attachmentConsent: undefined } : {}) }
-    setEditingQueueId(null)
-    setEditingQueueText("")
-    if (parts) queueLayout.current = null
+        attachmentConsent: undefined } : {}),
+      ...(message.botAttachmentSubmission && changed ? { botAttachmentSubmission: {
+        ...message.botAttachmentSubmission, userText: nextBody.trim(), allowTextOnly: false,
+        ...(message.botAttachmentSubmission.parts ? { parts: nextParts } : {}) } } : {}) }
 
     if (message.imageDelivery) {
       await replaceImageDraft(message, updatedMessage)
       return
     }
     if (!message.handoffRequestedAt) {
-      updateQueuedMessage(message.id, { text: nextText,
-        ...(changed && mentions ? { botMentions: mentions } : {}),
-        ...(changed && updatedMessage.attachmentInputs ? { attachmentInputs: updatedMessage.attachmentInputs, attachmentConsent: undefined } : {}),
-        ...(message.botAttachmentSubmission && changed ? { botAttachmentSubmission: {
-          ...message.botAttachmentSubmission, userText: nextBody.trim(), allowTextOnly: false,
-          ...(message.botAttachmentSubmission.parts ? { parts: nextParts } : {}) } } : {}) })
+      const error = replaceQueuedDraft(message, { ...updatedMessage, updated_at: new Date() })
+      if (error) toast.error(error)
       return
     }
 
+    setQueueEdit(undefined)
     const requestId = ++queuedEditRequestRef.current
     const originalUpdatedAt = message.updated_at.getTime()
     const isCurrentRequest = (): boolean => requestId === queuedEditRequestRef.current
@@ -8946,10 +9002,12 @@ export function ChatContainer({
     editingQueueId,
     editingQueueText,
     replaceImageDraft,
+    queueEdit,
+    setQueueEdit,
+    replaceQueuedDraft,
     clearError,
     setError,
     setQueueAutoDrainSuppressed,
-    threadContext,
     getQueuedMessage,
     managedTurn,
     sideComposer,
@@ -8986,7 +9044,7 @@ export function ChatContainer({
       }
       if (message.imageDelivery) {
         if (editingImageIds.has(message.id)) return
-        const phase = imageSendPhases.get(message.id)
+        const phase = queueSendPhases.get(message.id)
         if (phase === "submitted" || phase === "accepted") {
           toast.message("图片消息已开始发送，可停止生成。")
           return
@@ -9089,7 +9147,7 @@ export function ChatContainer({
       const ids = referencedDesignSnapshots(current.text)
       if (ids.length) {
         const problem = await validateDesignDraft(threadId, ids)
-        if (getQueuedMessage(current.id) !== current) return
+        if (getQueuedMessage(current.id) !== current || threadContext.getThreadState(threadId).queueEdit?.id === current.id) return
         if (problem) {
           setRejectedDesignDraft({ threadId, ids, text: current.text, queuedId: current.id })
           setError(problem)
@@ -9187,6 +9245,7 @@ export function ChatContainer({
       promoteQueuedMessage,
       setQueueAutoDrainSuppressed,
       setError,
+      threadContext,
       threadMessages,
       threadId,
       updateQueuedMessage
@@ -9207,6 +9266,11 @@ export function ChatContainer({
         return
       }
       if (!stream) return
+      // Editing and reordering can start while model or attachment checks await IPC.
+      const stillHead = (entry: QueuedMessage) => {
+        const state = threadContext.getThreadState(threadId)
+        return state.queueEdit?.id !== entry.id && nextOrdinaryQueuedMessage(state.queuedMessages) === entry
+      }
       const designReferences = referencedDesignSnapshots(queued.text)
       const validateQueuedDesign = async () => {
         const problem = await validateDesignDraft(threadId, designReferences)
@@ -9273,7 +9337,7 @@ export function ChatContainer({
         const canSend = () => {
           const current = getQueuedMessage(entry.id)
           const liveThread = useAppStore.getState().threads.find(thread => thread.thread_id === threadId)
-          return current === entry && canClaimQueuedMessage(entry, current) && !editingImageIds.has(entry.id) &&
+          return current === entry && canClaimQueuedMessage(entry, current) && stillHead(entry) && !editingImageIds.has(entry.id) &&
             chatViewMountedRef.current && currentThreadIdRef.current === threadId &&
             !readOnlyRef.current && !managedTurnRef.current &&
             isSameGitWorkspacePath(imageScope.workspacePath, workspacePathRef.current) &&
@@ -9281,7 +9345,7 @@ export function ChatContainer({
         }
         if (!canSend()) return
         const setPhase = (phase: ImageSendPhase) => {
-          imageSendPhases.set(entry.id, phase)
+          queueSendPhases.set(entry.id, phase)
           setQueuePumpTick(tick => tick + 1)
         }
         let acknowledged = false
@@ -9322,7 +9386,7 @@ export function ChatContainer({
                   const display = guardCoordinatorPlainText(getQueuedDisplayContent(entry, true))
                   void appendVisibleUserMessageWithTime(display, { id, controls: entry.attachmentInputs?.partsV2 ? entry : undefined, layoutV2: entry.attachmentInputs,
                     hasChatImages: Boolean(entry.chatImages?.length), attachmentDelivery: request.attachmentDelivery })
-                  if (!threadMessages.length && currentThread?.title?.startsWith("Thread ")) {
+                  if (!threadMessages.length && hasDefaultTitle) {
                     const title = entry.text.trim() || entry.skillName
                     if (title) generateTitleForFirstMessage(threadId, title, entry.skillName, entry.skillDescription)
                   }
@@ -9420,6 +9484,12 @@ export function ChatContainer({
           attachmentModelBlocks: verified.textAttachmentBlocks ?? compileTextAttachmentParts(inputs.files) }
       }
       const fullMessage = getQueuedModelContent(draftForSubmission, "workbench", verifiedLayout?.message)
+      // Older drafts can predate the edit guard. Image goals use this queue intentionally.
+      const commandText = frozenInputs?.partsV2 ? frozenInputs.userText : fullMessage
+      if (!delivery && isGoalSlashCommandInput(commandText)) {
+        setError("排队消息已保留，请从主输入框发送 /goal 命令。")
+        return
+      }
       if (!fullMessage.trim()) {
         deleteQueuedMessage(queued.id)
         return
@@ -9548,7 +9618,7 @@ export function ChatContainer({
       // check and deletion, so the claim is atomic on the renderer event loop.
       if (designReferences.length && !await validateQueuedDesign()) return
       const currentQueued = getQueuedMessage(queued.id)
-      if (isBtwSubmissionBlocked(threadId) || !canClaimQueuedMessage(queued, currentQueued)) return
+      if (isBtwSubmissionBlocked(threadId) || !canClaimQueuedMessage(queued, currentQueued) || !stillHead(queued)) return
       if (draftForSubmission !== queued && (currentQueued !== queued || !chatViewMountedRef.current ||
           currentThreadIdRef.current !== threadId || readOnlyRef.current || managedTurnRef.current)) return
       const isFirstMessage = threadMessages.length === 0
@@ -9568,6 +9638,7 @@ export function ChatContainer({
         return
       }
       if (!designReferences.length) deleteQueuedMessage(queued.id)
+      else queueSendPhases.set(queued.id, "submitted") // Kept visible until the design is accepted.
       // Reuse the draft's own id for the optimistic bubble. If stream.submit below
       // throws, the catch re-parks this same draft and the pump retries it — without
       // a stable id, each retry would call appendMessage with a FRESH uuid and leave
@@ -9585,7 +9656,6 @@ export function ChatContainer({
         return
       }
       if (isFirstMessage) {
-        const hasDefaultTitle = currentThread?.title?.startsWith("Thread ")
         const titleSource = queued.text.trim() || (queued.skillBlock ? "使用技能" : "")
         if (hasDefaultTitle && titleSource) {
           generateTitleForFirstMessage(
@@ -9668,6 +9738,7 @@ export function ChatContainer({
       disableCoordinatorModeOption,
       disableWorkflowModeOption,
       generateTitleForFirstMessage,
+      hasDefaultTitle,
       getQueuedMessage,
       loadResolvedAgentMode,
       managedTurn,
@@ -9682,6 +9753,7 @@ export function ChatContainer({
       setImageQueueError,
       sideComposer,
       stream,
+      threadContext,
       threadId,
       threadMessages.length,
       updateQueuedMessage,
@@ -9737,7 +9809,7 @@ export function ChatContainer({
       let retry = false
       let deferred = false
       let live: typeof observedImageReceipt = null
-      const isLocal = (id: string) => imageSendPhases.has(id) || editingImageIds.has(id)
+      const isLocal = (id: string) => queueSendPhases.has(id) || editingImageIds.has(id)
       for (const entry of imageReceiptCandidates) {
         if (disposed) return
         if (getQueuedMessage(entry.id) !== entry) continue
@@ -9916,12 +9988,12 @@ export function ChatContainer({
     // only the queue head. Draining any ordinary item first could append it
     // before a previously injected guided turn whose acknowledgement is late.
     const next = nextOrdinaryQueuedMessage(queuedMessages)
-    if (!next || activeImageReceipt || imageReceiptCheckPending ||
+    if (!next || next.id === editingQueueId || activeImageReceipt || imageReceiptCheckPending ||
         parkingImageIds.has(next.id) || editingImageIds.has(next.id)) return
 
     if (!tryAcquireSubmitInFlightLock(submitInFlightRef, true, threadId)) return
     if (next.chatImages?.length) {
-      imageSendPhases.set(next.id, "preparing")
+      queueSendPhases.set(next.id, "preparing")
       setQueuePumpTick(tick => tick + 1)
     }
     const recoverQueuedSubmission = async (message?: string) => {
@@ -9986,12 +10058,13 @@ export function ChatContainer({
         error => recoverQueuedSubmission(error instanceof Error ? error.message : String(error))
       )
       .finally(() => {
-        imageSendPhases.delete(next.id)
+        queueSendPhases.delete(next.id)
         releaseSubmitInFlightLock(submitInFlightRef, true, threadId)
       })
   }, [
     activeImageReceipt,
     imageReceiptCheckPending,
+    editingQueueId,
     bizRetryPending,
     contextReminderPending,
     currentModel,
@@ -10224,7 +10297,7 @@ export function ChatContainer({
       // phase. A recovered receipt can also be stopped without a local stream.
       const imageId = isLoading
         ? imageReceiptCandidates.find(entry => {
-            const phase = imageSendPhases.get(entry.id)
+            const phase = queueSendPhases.get(entry.id)
             return phase === "submitted" || phase === "accepted"
           })?.id
         : activeImageReceipt?.id
@@ -10232,11 +10305,17 @@ export function ChatContainer({
       try {
         const trackCompactStop = compactEnabled || Boolean(stream?.getActiveUserMessageId())
         let stoppedBeforeGuideReplyOrigin: string | undefined
+        // Preserve the normal unsubscribe-before-cancel order. Only protected
+        // streams need to start and await the same IPC before unsubscribing.
+        let cancellation: Promise<boolean | void> | undefined
+        const cancel = () => (cancellation ??= window.api.agent.cancel(
+          threadId, trackCompactStop ? { reportForeground: true } : undefined
+        ))
         const [stoppedUserMessageId, cancelled] = await Promise.all([
           trackCompactStop
-            ? stream?.stopWithOutcome((_id, originId) => { stoppedBeforeGuideReplyOrigin = originId })
-            : stream?.stop(),
-          window.api.agent.cancel(threadId, trackCompactStop ? { reportForeground: true } : undefined)
+            ? stream?.stopWithOutcome((_id, originId) => { stoppedBeforeGuideReplyOrigin = originId }, cancel)
+            : stream?.stop(cancel),
+          cancel()
         ])
         if (cancelled && stoppedUserMessageId) {
           // A guide without a reply has no forkable checkpoint to restore this label.
@@ -11148,18 +11227,30 @@ export function ChatContainer({
       return next
     })
   }, [threadId])
+  const retryInLoadingSlot =
+    modelRetry?.retryKind === "repetition" &&
+    isLoading &&
+    !activityPresentation &&
+    contextCompaction?.phase !== "started"
+  const loadingLabel = retryInLoadingSlot
+    ? modelRetry.reason
+    : THINKING_MESSAGES[thinkingMessageIndex]
   const chatMessageListFooter = (
     <div
       data-chat-message-footer
       className="space-y-4 pt-4 pb-4"
     >
       {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
-      {modelRetry && (modelRetry.retryKind === "completion_gate" ? (
-        <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
-          <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />
-          <span>{modelRetry.reason}</span>
-        </div>
-      ) : <ModelRetryProgress retry={modelRetry} />)}
+      {modelRetry &&
+        !retryInLoadingSlot &&
+        (modelRetry.retryKind === "completion_gate" || modelRetry.retryKind === "repetition" ? (
+          <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
+            <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />
+            <span>{modelRetry.reason}</span>
+          </div>
+        ) : (
+          <ModelRetryProgress retry={modelRetry} />
+        ))}
       {surface === "bot" && canAnswerUserInput && (
         <UserInputRequestDialog
           key={pendingUserInput?.requestId ?? "idle"}
@@ -11181,11 +11272,8 @@ export function ChatContainer({
             (activityPresentation ?? (
               <div className="flex items-center gap-2 text-sm">
                 <div className="rainbow-spinner" />
-                <span
-                  className="thinking-shimmer-text"
-                  data-text={THINKING_MESSAGES[thinkingMessageIndex]}
-                >
-                  {THINKING_MESSAGES[thinkingMessageIndex]}
+                <span className="thinking-shimmer-text" data-text={loadingLabel}>
+                  {loadingLabel}
                 </span>
                 {streamData.isLoading && (
                   <ProcessingDuration
@@ -11291,11 +11379,8 @@ export function ChatContainer({
                   const queued = getQueuedMessage(queuedId)
                   if (!queued || queued.text !== text) return
                   const edited = editDesignDraftText(text, ids, queued.attachmentInputs)
-                  if (queued.imageDelivery) {
-                    startEditingQueuedMessage(queued)
-                    const parts = edited.attachmentInputs?.partsV2
-                    if (queueLayout.current && parts) queueLayout.current.parts = parts
-                    setEditingQueueText(parts ? submissionText(parts) : edited.text)
+                  if (queued.imageDelivery || queued.id === editingQueueId) {
+                    startEditingQueuedMessage(queued, edited)
                     return
                   }
                   if (edited.text || queued.attachmentInputs?.files.length || queued.attachmentModelBlocks ||
@@ -11359,7 +11444,7 @@ export function ChatContainer({
     return {
       message,
       presentation: activeImageReceipt?.id === message.id ? "hidden" : imageQueuePresentation(
-        message, managedTurn ? undefined : imageSendPhases.get(message.id), message === immediateQueueHead, receipt)
+        message, managedTurn ? undefined : queueSendPhases.get(message.id), message === immediateQueueHead && message.id !== editingQueueId, receipt)
     }
   })
   const pendingImage = presentedQueue.find(item =>
@@ -11510,7 +11595,7 @@ export function ChatContainer({
       />
 
       <Dialog
-        open={!historyOnly && !!messageForkTarget && !showCustomizeView}
+        open={!isRequirementChat && !historyOnly && !!messageForkTarget && !showCustomizeView}
         onOpenChange={(open) => {
           if (!open && !isMessageForkBusy) resetMessageForkDialog()
         }}
@@ -11797,7 +11882,7 @@ export function ChatContainer({
                         onEditUserMessage={composerReadOnly || surface === "btw" ? undefined : handleEditUserMessage}
                         onSetGoalFromMessage={historyOnly || managedTurn || surface === "btw" ? undefined : handleSetGoalFromMessage}
                         onForkFromMessage={
-                          historyOnly || surface === "btw" || (managedTurn && !managedTurn.ownerConversation)
+                          isRequirementChat || historyOnly || surface === "btw" || (managedTurn && !managedTurn.ownerConversation)
                             ? undefined
                             : handleForkFromMessage
                         }
@@ -12215,9 +12300,12 @@ export function ChatContainer({
               className={cn(
                 sideComposer ? "px-[22px] pb-4" : "px-4 pb-4",
                 goalUi.goal ? "pt-1" : "pt-0",
-                reserveLeftSpace && "md:pl-[20px]"
+                reserveLeftSpace && "md:pl-[20px]",
+                isDraftCreation && "absolute inset-0 flex flex-col overflow-y-auto py-6"
               )}
             >
+              <ComposerFrame {...(isDraftCreation ? { className: "my-auto w-full" } : {})}>
+              {draftCreation?.header}
               {!historyOnly && <GitChangeNotice threadId={threadId} />}
               {composerReadOnly ? (
                 <div className="bot-task-readonly-footer max-w-3xl mx-auto relative">
@@ -12322,7 +12410,7 @@ export function ChatContainer({
                     </div>
                   ))}
                   {visibleQueuedMessages.length > 0 && (
-                    <div className="px-1 py-1">
+                    <div className="rounded-2xl border border-border bg-background-elevated p-2 shadow-sm">
                       <div className="flex items-center gap-2 pb-1 text-[11px] text-muted-foreground">
                         <ListEnd className="size-3.5" />
                         <span>
@@ -12330,6 +12418,16 @@ export function ChatContainer({
                             managedTurn.queuedVisualDraftIds?.has(message.id)) ? "待确认" : "排队中"} {visibleQueuedMessages.length}{" "}
                           条
                         </span>
+                        {repetitionPause && !readOnly && !managedTurn && (
+                          <button
+                            type="button"
+                            className="ml-auto rounded-md px-2 py-1 font-medium text-foreground enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+                            disabled={visibleQueuedMessages.some(message => message.id === editingQueueId)}
+                            onClick={() => resumeRepetitionQueue(repetitionPause)}
+                          >
+                            继续队列
+                          </button>
+                        )}
                       </div>
                       <div data-chat-queued-list className="space-y-1.5">
                         {visibleQueuedMessages.map((queued) => {
@@ -12374,6 +12472,7 @@ export function ChatContainer({
                                 <div className="space-y-2">
                                   <textarea
                                     value={editingQueueText}
+                                    disabled={editingImageIds.has(queued.id)}
                                     onSelect={({ currentTarget: el }) => {
                                       queueSelection.current = { start: el.selectionStart, end: el.selectionEnd }
                                     }}
@@ -12395,6 +12494,7 @@ export function ChatContainer({
                                     <button
                                       type="button"
                                       onClick={cancelEditingQueuedMessage}
+                                      disabled={editingImageIds.has(queued.id)}
                                       className="flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted"
                                     >
                                       <X className="size-3.5" />
@@ -12403,6 +12503,7 @@ export function ChatContainer({
                                     <button
                                       type="button"
                                       onClick={saveEditingQueuedMessage}
+                                      disabled={editingImageIds.has(queued.id)}
                                       className="flex h-7 items-center gap-1 rounded-md bg-button px-2 text-xs text-button-foreground hover:bg-button/90"
                                     >
                                       <Check className="size-3.5" />
@@ -12531,14 +12632,12 @@ export function ChatContainer({
                   >
                     {/* Scrollable environment context. */}
                     <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-                      <WorkspacePicker
+                      {draftCreation?.workspacePicker ?? <WorkspacePicker
                         threadId={threadId}
                         environmentRailCollapsed={composerEnvironmentRailCollapsed}
-                        workspaceLockedReason={
-                          managedTurn?.userOwnsComposer ? "任务沿用已绑定的工作目录。" : undefined
-                        }
+                        workspaceLockedReason={managedTurn?.userOwnsComposer ? "任务沿用已绑定的工作目录。" : undefined}
                         onGitStatusChange={setGitWorkspaceStatus}
-                      />
+                      />}
                       <TaskCommitBindingControl
                         surface={surface}
                         threadId={threadId}
@@ -13104,7 +13203,7 @@ export function ChatContainer({
                           composerRightClearanceClass
                         )}
                         rows={managedTurn && !showBotTaskComposerControls ? 1 : 2}
-                        style={{ minHeight: "44px", maxHeight: "200px" }}
+                        style={{ minHeight: isDraftCreation ? "120px" : "44px", maxHeight: "200px" }}
                       />
                       )}
                       {/* Bottom bar: primary execution controls left, send button right */}
@@ -13171,7 +13270,7 @@ export function ChatContainer({
                                       ? !input.trim() && totalPendingFileCount === 0
                                       : !isBtwInput && goalSendButtonDisabledWhileLoading)
                                   }
-                                  title={!stream ? "会话准备中，请稍后发送" : undefined}
+                                  title={!stream || submissionBlocked ? "会话准备中，请稍后发送" : undefined}
                                   aria-label={
                                     managedTurn
                                       ? (managedTurn.busySubmitLabel ?? "加入待办")
@@ -13220,7 +13319,7 @@ export function ChatContainer({
                                 type="submit"
                                 aria-label="发送消息"
                                 disabled={
-                                  !stream || fileJobs.blocked ||
+                                  !stream || fileJobs.blocked || submissionBlocked ||
                                   effectiveInputDisabled ||
                                   (!input.trim() &&
                                     !hasPendingFilePayload && !sideReferences.length &&
@@ -13282,6 +13381,8 @@ export function ChatContainer({
                 </div>
               </form>
               )}
+              {draftCreation?.footer}
+              </ComposerFrame>
             </div>
             </div>
           </>

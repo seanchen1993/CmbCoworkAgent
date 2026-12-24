@@ -914,7 +914,8 @@ export function createCurrentRunMessageQueueMiddleware(
   ownerRunToken?: string,
   onModelRequestState?: (active: boolean) => void,
   loadGraphProviderOccurrence?: GraphProviderOccurrenceLoader,
-  prepareScopedProviderHistory?: (threadId: string, scopedTurn: boolean) => Promise<void> | undefined
+  prepareScopedProviderHistory?: (threadId: string, scopedTurn: boolean) => Promise<void> | undefined,
+  onUserInjection?: (completedReply?: AIMessage) => void
 ): ReturnType<typeof createMiddleware> {
   return createMiddleware({
     name: "currentRunMessageQueue",
@@ -985,6 +986,7 @@ export function createCurrentRunMessageQueueMiddleware(
         "beforeModel",
         { anchorMessage }
       )
+      if (injection) onUserInjection?.()
       return injection ? { messages: injection.messages } : undefined
     },
     afterModel: {
@@ -1040,6 +1042,7 @@ export function createCurrentRunMessageQueueMiddleware(
           }
         }
         if (!injection) return undefined
+        onUserInjection?.(completedAssistantMessage ? lastMessage : undefined)
         // Persist a new object for the renamed reply. The checkpoint saver uses
         // immutable message-prefix reuse; mutating its previous object alone
         // keeps the old provider ID on disk and duplicates the reply on reload.

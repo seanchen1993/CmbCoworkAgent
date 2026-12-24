@@ -40,6 +40,7 @@ export type RequirementPrdManifest = RequirementPrdManifestDesignExtension & {
 
 export type RequirementRecord = {
   id: string
+  creationEntry?: "draft" | "local"
   allowedSkillNames?: string[]
   threadIds: string[]
   developmentThreadIds: string[]
@@ -68,6 +69,11 @@ export type RequirementRecord = {
   owner?: RequirementUser
   readOnly?: boolean
   functionCount?: number
+}
+
+export function getAssignedRequirementSystem(requirement: Pick<RequirementRecord, "systemId" | "system">): string | null {
+  const name = requirement.system.trim()
+  return requirement.systemId.trim() && name && name !== "未分类需求" ? name : null
 }
 
 export type RequirementUser = {
@@ -122,6 +128,7 @@ export function fromPersistedRequirement(
   const abnormal = item.coreFilesMissing || item.workspaceMissing
   return {
     id: item.reqId,
+    creationEntry: item.creationEntry === "draft" ? "draft" : "local",
     allowedSkillNames: item.allowedSkillNames,
     threadIds: getRequirementThreadIds(item),
     developmentThreadIds: [...new Set(item.developmentThreadIds ?? [])],
@@ -188,6 +195,17 @@ export function getRequirementPrototypeFunctionKey(functionInfo: {
 export function isRequirementGenerated(requirement: RequirementRecord): boolean {
   const status = requirement.prdManifest.prd.status.trim().toLowerCase()
   return status === "generated" || status === "published"
+}
+
+export function getRequirementPrototypeStatus(
+  requirement: Pick<RequirementRecord, "prdManifest">,
+  designSessions: Record<string, { htmlId?: string; htmlFile?: string }> = {}
+): { hasPrototype: boolean; hasPrototypeDesignSession: boolean } {
+  const entries = [requirement.prdManifest.prd, ...requirement.prdManifest.functions, ...Object.values(designSessions)]
+  return {
+    hasPrototype: entries.some((entry) => Boolean(entry.htmlFile?.trim())),
+    hasPrototypeDesignSession: entries.some((entry) => Boolean(entry.htmlId?.trim()))
+  }
 }
 
 function getRequirementUpdatedAtTimestamp(requirement: RequirementRecord): number {

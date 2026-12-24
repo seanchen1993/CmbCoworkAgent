@@ -18,7 +18,6 @@ import {
   PanelRightClose,
   RotateCcw,
   Send,
-  Trash2,
   WandSparkles
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -59,6 +58,7 @@ import {
 import { RequirementFunctionWorkspace } from "./RequirementFunctionWorkspace"
 import { RequirementPrdSummaryCard } from "./RequirementPrdSummaryCard"
 import { RequirementStatusTags } from "./RequirementStatusTags"
+import { RequirementResetDialog } from "./RequirementResetDialog"
 import { RequirementDevelopmentActions } from "./RequirementDevelopmentActions"
 import { REQUIREMENT_ACTION_HINTS, RequirementActionButton } from "./RequirementActionButton"
 import { REQUIREMENT_SPACE_LIST_EVENT } from "./requirement-navigation"
@@ -1430,64 +1430,10 @@ export function RequirementDetailsPanel({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <Dialog
-        open={clearDialogOpen}
-        onOpenChange={(open) => {
-          if (!clearStarting) setClearDialogOpen(open)
-        }}
-      >
-        <DialogContent className="rounded-2xl sm:max-w-[460px]">
-          <DialogHeader>
-            <DialogTitle>
-              {clearTargetFunction ? "确认重置这个功能的设计？" : "确认重置全部设计？"}
-            </DialogTitle>
-            <DialogDescription className="pt-2 leading-6">
-              {requirement.designSource ? "清除当前需求的原型关联，来源设计及其历史记录会保留。" : clearTargetFunction
-                ? "重置后将删除工作区中与这个功能原型相关的文件和文件夹，同时删除关联的设计会话及全部历史记录。此操作不可恢复。"
-                : "重置后将删除工作区中与当前需求原型相关的文件和文件夹，同时删除所有关联的设计会话及全部历史记录。此操作不可恢复。"}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={clearStarting}
-              onClick={() => setClearDialogOpen(false)}
-            >
-              取消
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={clearStarting}
-              onClick={() => {
-                setClearStarting(true)
-                void Promise.resolve(
-                  clearTargetFunction
-                    ? clearPrototypeFunction(clearTargetFunction)
-                    : clearPrototypeDesign()
-                )
-                  .then(() => {
-                    setClearDialogOpen(false)
-                    toast.success("设计已重置")
-                  })
-                  .catch((error) => {
-                    console.error("[RequirementDetailsPanel] Failed to clear design:", error)
-                    toast.error(error instanceof Error ? error.message : "重置设计失败")
-                  })
-                  .finally(() => setClearStarting(false))
-              }}
-            >
-              {clearStarting ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="size-3.5" />
-              )}
-              确认重置
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RequirementResetDialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}
+        kind="design" functionOnly={Boolean(clearTargetFunction)} preserveDesign={Boolean(requirement.designSource)}
+        onBusyChange={setClearStarting}
+        onReset={() => clearTargetFunction ? clearPrototypeFunction(clearTargetFunction) : clearPrototypeDesign()} />
     </aside>
   )
 }

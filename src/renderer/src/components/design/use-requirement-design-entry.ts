@@ -5,6 +5,7 @@ import { MAX_DESIGN_ATTACHMENT_CHARS, MAX_DESIGN_FILE_BYTES } from "../../../../
 
 import {
   getRequirementDesignFilePaths,
+  isWorkspaceOnlyRequirementDesign,
   storeRequirementDesignEntries,
   updateRequirementDesignWorkspace,
   type RequirementDesignEntry
@@ -214,7 +215,7 @@ export function useRequirementDesignEntry({
           entries.some(
             (entry) =>
               !entry.requirementId ||
-              !entry.requirementFilePath ||
+              (!entry.requirementFilePath && !isWorkspaceOnlyRequirementDesign(entry)) ||
               (entry.source !== "space" && entry.source !== "remote" && !entry.workspacePath)
           )
         ) {
@@ -260,8 +261,9 @@ export function useRequirementDesignEntry({
               }
             )
             const sessionId = snapshot.id
+            await client.waitUntilReady(sessionId)
             readyEntry = { ...entry, htmlId: sessionId, designWorkspacePath: snapshot.workspacePath ?? undefined, bindingReady: true }
-            if (entry.source !== "space" && entry.source !== "remote") {
+            if (entry.source !== "space" && entry.source !== "remote" && !isWorkspaceOnlyRequirementDesign(entry) && !entry.noSyncToRequirement) {
               const requirementFilePaths = getRequirementDesignFilePaths(entry)
               const updated = await window.api.requirements.updateFunctionHtml({
                 reqId: entry.requirementId,

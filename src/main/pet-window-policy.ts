@@ -17,13 +17,13 @@ export type PetWindowRefreshAction = "none" | "close" | "create" | "recreate"
 
 export type PetWindowDismissTarget = {
   isDestroyed: () => boolean
-  hide: () => void
+  destroy: () => void
 }
 
-/** User dismissal hides the auxiliary window without entering Electron's close lifecycle. */
-export function hidePetWindowForSession(window: PetWindowDismissTarget | null): void {
+/** User dismissal releases the auxiliary window and its renderer process. */
+export function destroyPetWindowForSession(window: PetWindowDismissTarget | null): void {
   if (!window || window.isDestroyed()) return
-  window.hide()
+  window.destroy()
 }
 
 export function getPetWindowPlatformPolicy(platform: NodeJS.Platform): PetWindowPlatformPolicy {

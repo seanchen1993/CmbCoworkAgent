@@ -338,6 +338,7 @@ describe("project overview test-project scope", () => {
       (node) => isFunctionDeclaration(node) && ["esQuery", "esQueryOnce"].includes(node.name?.text ?? "")
     )
     const sent: Record<string, unknown>[] = []
+    const timeouts: number[] = []
     const ctx: Record<string, unknown> = {
       excludeTestProjectsFromQuery,
       isAwardRequest,
@@ -346,7 +347,8 @@ describe("project overview test-project scope", () => {
       getEsAuth: () => null,
       nodeIndex: 0,
       getDashboardRequestSignal: () => undefined,
-      queryDashboardEsInWorker: async (request: { bodyText: string }) => {
+      queryDashboardEsInWorker: async (request: { bodyText: string; timeoutMs: number }) => {
+        timeouts.push(request.timeoutMs)
         sent.push(JSON.parse(request.bodyText))
         return {}
       }
@@ -357,7 +359,11 @@ describe("project overview test-project scope", () => {
       }).outputText,
       ctx
     )
-    const query = ctx.query as (index: string, body: Record<string, unknown>) => Promise<unknown>
+    const query = ctx.query as (
+      index: string,
+      body: Record<string, unknown>,
+      options?: { timeoutMs: number }
+    ) => Promise<unknown>
     const body = { size: 0, query: { term: { harnessProjectId: "normal" } } }
     await query(TRACE, body)
     await withProjectModeTestExclusion(options(), async () => {
@@ -371,5 +377,11 @@ describe("project overview test-project scope", () => {
       true
     )
     expect(sent[3]).toEqual(body)
+    expect(timeouts).toEqual([120_000, 120_000, 120_000, 120_000])
+
+    await query(TRACE, body, { timeoutMs: 45_000 })
+    await query(EVENT, body, { timeoutMs: 0 })
+    expect(timeouts.slice(4)).toEqual([45_000, 0])
+    expect(sent.slice(4)).toEqual([body, body])
   })
 })

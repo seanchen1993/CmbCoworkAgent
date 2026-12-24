@@ -38,7 +38,7 @@ const bundle = await build({
   platform: "browser",
   format: "iife",
   jsx: "automatic",
-  loader: { ".png": "dataurl", ".avif": "dataurl" },
+  loader: { ".png": "dataurl", ".avif": "dataurl", ".svg": "dataurl" },
   alias: { "@": resolve("src/renderer/src") },
   define: {
     "process.env.NODE_ENV": '"test"',

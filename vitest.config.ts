@@ -71,7 +71,7 @@ export default defineConfig({
       "src/renderer/src/components/harness-board/feature-create-utils.test.ts",
       "src/renderer/src/components/harness-board/knowledge-dialog-utils.test.ts",
       "src/renderer/src/components/tabs/file-preview-isolation.test.ts",
-      "src/renderer/src/components/sidebar/thread-sidebar-window.test.ts",
+      "src/renderer/src/components/sidebar/*.test.ts",
       "src/renderer/src/lib/bounded-chat-search-text.test.ts",
       "src/renderer/src/lib/apple-intelligence-glow.test.ts",
       "tests/close-to-tray.spec.ts"

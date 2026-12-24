@@ -1816,9 +1816,13 @@ test("workflow subagent hard-stops a hung stream via raceWithAbort", () => {
     /signal\.addEventListener\("abort", onAbort, \{ once: true \}\)/,
     "raceWithAbort registers the abort listener on the lifetime signal"
   )
-  // BOTH the main turn and the structured-nudge turn must be wrapped.
-  const wrapped = workflowSubagentSource.match(/raceWithAbort\(\s*\(async \(\) =>/g) || []
-  assert.equal(wrapped.length, 2, "both stream consumptions are wrapped in raceWithAbort")
+  // Initial, structured-nudge and resumed streams share the same abort race.
+  assert.match(workflowSubagentSource, /const consume = .*=> raceWithAbort\(\s*\(async \(\) => consumeValuesStream\(\s*await runtime\.stream\(input, streamConfig\)/)
+  assert.match(workflowSubagentSource, /return await consume\(\{ messages \}\)/)
+  assert.match(workflowSubagentSource, /await generate\(\[promptMessage\]\)/)
+  assert.match(workflowSubagentSource, /await generate\(\[\.\.\.repairMessages, retryMessage\]\)/)
+  assert.match(workflowSubagentSource, /return consume\(null\)/)
+  assert.match(workflowSubagentSource, /raceWithAbort\(runtime\.getState\(streamConfig\), controller\.signal\)/)
 })
 
 test("workflow persists the explicit resumed flag at launch (survives reload)", () => {
@@ -2956,12 +2960,12 @@ test("workflow state gates switch-to-normal, and thread delete clears tool-concu
   // especially), bounded by MAX_RUNS so an impossible schema can't loop.
   assert.match(
     workflowSubagentSource,
-    /const schemaRetry =\s+request\.schema !== undefined &&\s+\(isStructuredOutputRetryableError\(error\) \|\| isStructuredOutputFailure\(error\)\)/,
-    "subagent retries a structured-output failure (explicit retryable marker OR failure message) once on a fresh session"
+    /const schemaRetry =\s+request\.schema !== undefined &&\s+\(isStructuredOutputRetryableError\(error\) \|\| isWorkflowStructuredOutputFatalError\(error\)\)/,
+    "subagent retries a structured-output failure (retryable or terminal structured error) once on a fresh session"
   )
   assert.match(
     workflowSubagentSource,
-    /if \(\(!retryable && !schemaRetry\) \|\| attempt >= WORKFLOW_SUBAGENT_MAX_RUNS\) break/,
+    /if \(\(!retryable && !schemaRetry\) \|\| attempts\.used >= WORKFLOW_SUBAGENT_MAX_RUNS\) break/,
     "schema retry shares the bounded MAX_RUNS budget (one extra attempt)"
   )
   // #9: thread delete drops the thread's tool-concurrency locks so the module-level

@@ -107,7 +107,7 @@ export function RequirementDesignContextBar({
             filePath: designEntry.requirementFilePath
           }
         ]
-    return files.map((file, index) => (
+    return files.filter(file => file.filePath).map((file, index) => (
       <span key={file.filePath} className="inline-flex items-center">
         {previewButton(
           file.filePath,
@@ -256,7 +256,7 @@ export function RequirementDesignContextBar({
               <FileText className="size-3" />
             </a>
           )}
-          {!isRemote &&
+          {!isRemote && (isFullPrd ? entry.requirementFilePath : entry.requirementOverviewFilePath) &&
             previewButton(
               isFullPrd ? entry.requirementFilePath : entry.requirementOverviewFilePath,
               isFullPrd ? "完整 PRD" : "需求文件"
@@ -389,7 +389,7 @@ export function RequirementDesignContextBar({
       </div>
 
       <div className="ml-3 flex shrink-0 items-center gap-2 border-l border-slate-200 pl-3 dark:border-border">
-        <TooltipProvider delayDuration={200}>
+        {!entry.noSyncToRequirement && <TooltipProvider delayDuration={200}>
           <Tooltip>
             <TooltipTrigger asChild>
               <span
@@ -417,7 +417,7 @@ export function RequirementDesignContextBar({
               <TooltipContent side="bottom">{effectiveDisabledReason}</TooltipContent>
             ) : null}
           </Tooltip>
-        </TooltipProvider>
+        </TooltipProvider>}
         <button
           type="button"
           onClick={() => returnToRequirementConversation(entry.requirementId)}

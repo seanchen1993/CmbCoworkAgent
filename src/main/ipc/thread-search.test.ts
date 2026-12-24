@@ -40,7 +40,7 @@ vi.mock("../thread-search/thread-search-worker?nodeWorker", async () => {
     default: () => {
       const worker = Object.assign(new EventEmitter(), {
         unref: () => {},
-        terminate: async () => 1,
+        terminate: vi.fn(async () => 1),
         postMessage(this: EventEmitter, command: SearchCommand) {
           if (command.type === "cancel" || command.type === "shutdown") return
           const page: ThreadSearchPage = {
@@ -446,6 +446,27 @@ describe("thread search window ownership", () => {
     } finally {
       clock.mockRestore()
       first.emit("destroyed")
+    }
+  })
+
+  it("retires a completed search worker while keeping the result handle until its TTL", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+    const { first, request } = fixture()
+    try {
+      const page = await request(first, "start", { query: "saved" }) as ThreadSearchPage
+      const worker = workers[0] as EventEmitter & { terminate(): Promise<number> }
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(worker.terminate).not.toHaveBeenCalled()
+      await request(first, "continue", page.nextCursor)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(worker.terminate).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(4 * 60_000)
+      await expect(request(first, "continue", page.nextCursor)).rejects.toThrow("SEARCH_CURSOR_EXPIRED")
+      await request(first, "start", { query: "next" })
+      expect(workers).toHaveLength(2)
+    } finally {
+      first.emit("destroyed")
+      vi.useRealTimers()
     }
   })
 

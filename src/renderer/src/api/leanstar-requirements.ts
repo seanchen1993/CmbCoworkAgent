@@ -11,6 +11,8 @@ import {
   getRequirementSpaceMockItem
 } from "./leanstar-requirements.mock"
 
+import { limitOrganizationTree } from "@/lib/requirement-organization-tree"
+
 const LEANSTAR_GATEWAY_URL = import.meta.env.VITE_LEANSTAR_REVIEW_GATEWAY_URL?.trim() || ""
 
 export type ProductRequirement = {
@@ -262,7 +264,7 @@ async function requestFile(path: string, body: unknown): Promise<Blob> {
 export const leanstarRequirementsApi = {
   getKanbanTroops(userId = ""): Promise<KanbanTroopsResponse> {
     if (REQUIREMENT_SPACE_MOCK_ENABLED) {
-      return Promise.resolve({ kanbanUserOrgList: REQUIREMENT_SPACE_MOCK_KANBAN_TREE })
+      return Promise.resolve({ kanbanUserOrgList: limitOrganizationTree(REQUIREMENT_SPACE_MOCK_KANBAN_TREE) })
     }
     if (!DELIVERY_PLANNING_BASE_URL) return Promise.reject(new Error("未配置交付规划服务地址"))
     if (userId && typeof window !== "undefined") {
@@ -270,7 +272,12 @@ export const leanstarRequirementsApi = {
         const cached = window.localStorage.getItem(`${KANBAN_TROOPS_CACHE_PREFIX}${userId}`)
         if (cached) {
           const parsed = JSON.parse(cached) as KanbanTroopsResponse
-          if (Array.isArray(parsed?.kanbanUserOrgList)) return Promise.resolve(parsed)
+          if (Array.isArray(parsed?.kanbanUserOrgList)) {
+            return Promise.resolve({
+              ...parsed,
+              kanbanUserOrgList: limitOrganizationTree(parsed.kanbanUserOrgList)
+            })
+          }
         }
       } catch {
         // Invalid or unavailable storage does not prevent loading the organizations.
@@ -281,17 +288,18 @@ export const leanstarRequirementsApi = {
         if (!Array.isArray(result.kanbanUserOrgList)) {
           throw new Error("组织列表返回数据无效")
         }
+        const tree = { ...result, kanbanUserOrgList: limitOrganizationTree(result.kanbanUserOrgList) }
         if (userId && typeof window !== "undefined") {
           try {
             window.localStorage.setItem(
               `${KANBAN_TROOPS_CACHE_PREFIX}${userId}`,
-              JSON.stringify(result)
+              JSON.stringify(tree)
             )
           } catch {
             // Storage may be unavailable or full.
           }
         }
-        return result
+        return tree
       }
     )
   },
@@ -530,51 +538,12 @@ export async function listRequirementDigitalProducts(): Promise<RequirementDomai
   return (result.body?.content ?? []).map(({ id, name }) => ({ id, name, type: "DIGITAL_PRODUCT" }))
 }
 
-async function loadRequirementItGroups(): Promise<{
-  groups: RequirementDomain[]
-  current?: RequirementDomain
-}> {
-  const userInfo = await window.api.models.getUserInfo()
-  if (import.meta.env.DEV) {
-    const groups: RequirementDomain[] = [
-      { id: "mock-org-001", type: "IT_GROUP", name: "甲一组" },
-      { id: "mock-org-002", type: "IT_GROUP", name: "甲二组" }
-    ]
-    return { groups, current: groups[userInfo?.originOrgId === "mock-org-002" ? 1 : 0] }
-  }
-  const tree = await leanstarRequirementsApi.getNamespaceTree(
-    userInfo?.sapId?.trim() || userInfo?.ystId?.trim() || ""
-  )
-  const groups: RequirementDomain[] = []
-  let current: RequirementDomain | undefined
-  const visit = (nodes: NamespaceTreeNode[]): void => {
-    for (const node of nodes) {
-      if (node.namespaceType === "IT_GROUP" && node.namespaceId && node.accessible !== false) {
-        const group: RequirementDomain = {
-          id: String(node.originOrgId || node.namespaceId),
-          type: "IT_GROUP",
-          name: node.pathName
-        }
-        groups.push(group)
-        if (userInfo?.originOrgId?.trim() && String(node.originOrgId) === userInfo.originOrgId.trim())
-          current = group
-      }
-      visit(node.children ?? [])
-    }
-  }
-  visit(tree.namespaceTreeList ?? [])
-  return { groups, current }
-}
-
-export async function listRequirementItGroups(): Promise<RequirementDomain[]> {
-  const { groups, current } = await loadRequirementItGroups()
-  return current ? [current, ...groups.filter((group) => group.id !== current.id)] : groups
-}
-
 export async function getCurrentRequirementItGroup(): Promise<RequirementDomain> {
-  const { current } = await loadRequirementItGroups()
-  if (!current) throw new Error("当前用户机构没有对应的技改组")
-  return current
+  const userInfo = await window.api.models.getUserInfo()
+  // 原匹配规则要求机构 ID 完全相同，直接使用登录信息即可，无需查询组织树。
+  const id = userInfo?.originOrgId?.trim() || (import.meta.env.DEV ? "mock-org-001" : "")
+  if (!id) throw new Error("登录用户缺少机构 ID")
+  return { id, type: "IT_GROUP", name: userInfo?.pathName?.trim() || userInfo?.orgName?.trim() || id }
 }
 
 export async function listRequirement2gTroops(): Promise<RequirementDomain[]> {
@@ -614,6 +583,21 @@ export async function listRequirement2gEpics(
   return (result.result ?? []).map((item) => ({ code: item.key, title: item.title }))
 }
 
+// 专题接口返回所有状态，只展示需求空间 3.0 允许选择的状态。
+const SELECTABLE_EPIC_STATUSES = new Set([
+  "CREATED",
+  "IN_ANALYSIS",
+  "CHECKING",
+  "CHECKED_FAILURE",
+  "CHECKED_SUCCESS",
+  "PROJECT_INITIATING",
+  "PROJECT_REJECTED",
+  "IN_OPERATION",
+  "PARTIALLY_RELEASED",
+  "RELEASED",
+  "COMPLETED"
+])
+
 export async function listRequirementEpics(
   domain: RequirementDomain
 ): Promise<Array<{ code: string; title: string }>> {
@@ -630,7 +614,7 @@ export async function listRequirementEpics(
   const result = await request<{
     returnCode?: string
     errorMsg?: string
-    body?: { content?: Array<{ code: string; title: string }> }
+    body?: { content?: Array<{ code: string; title: string; status?: string }> }
   }>("/api/requirement/epic-requirements/page", {
     method: "POST",
     body: JSON.stringify({
@@ -640,5 +624,7 @@ export async function listRequirementEpics(
     })
   })
   if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取专题列表失败")
-  return result.body?.content ?? []
+  return (result.body?.content ?? []).filter((item) =>
+    SELECTABLE_EPIC_STATUSES.has(item.status ?? "")
+  )
 }

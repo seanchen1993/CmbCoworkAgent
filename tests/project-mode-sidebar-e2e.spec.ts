@@ -112,7 +112,8 @@ async function main(): Promise<void> {
         await window.api.uiGuides.acknowledge(guide)
       }
     })
-    await page.getByRole("tab", { name: "项目模式", exact: true }).click()
+    await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+    await page.getByRole("option", { name: "项目模式", exact: true }).click()
     await page.getByText("暂无项目", { exact: true }).waitFor()
     assert.equal(await page.locator("#harness-sidebar-portal").count(), 1)
     await page
@@ -128,6 +129,7 @@ async function main(): Promise<void> {
     await page.getByRole("button", { name: "自定义设置", exact: true }).click()
     await page.getByRole("button", { name: "返回应用", exact: true }).waitFor()
     assert.equal(await page.locator("[data-workspace-surface]").getAttribute("inert"), "")
+    assert.equal(await page.locator(".app-drag-region").getByRole("combobox", { name: "工作模式" }).count(), 0)
 
     await page.getByRole("button", { name: "返回应用", exact: true }).click()
     await page.locator("[data-workspace-surface][inert]").waitFor({ state: "detached" })
@@ -144,25 +146,35 @@ async function main(): Promise<void> {
     pass("project mode exposes settings button, single portal host, and focus restoration after settings")
 
     // 2. Mode switches & showDesignView: false resets
-    await page.getByRole("tab", { name: "产品模式", exact: true }).click()
-    await page.getByRole("button", { name: "需求特性", exact: true }).waitFor()
-    const designTabButton = page.getByRole("button", { name: "原型设计", exact: true })
+    await page.evaluate(() => localStorage.setItem("requirement:user-settings", JSON.stringify({
+      version: 1, selectedSystemId: null, lastSelectedSkillNames: [], customSystems: [],
+      quickStart: { persona: "design", skipPersonaSelection: true }
+    })))
+    await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+    await page.getByRole("option", { name: "产品模式", exact: true }).click()
+    await page.getByRole("button", { name: "创建草稿需求", exact: true }).waitFor()
+    const designTabButton = page.getByRole("button", { name: "设计模式", exact: true })
     await designTabButton.click()
-    assert.equal(await designTabButton.getAttribute("aria-pressed"), "true")
+    await designTabButton.waitFor()
+    assert.equal(await designTabButton.getAttribute("aria-current"), "page")
 
-    await page.getByRole("tab", { name: "项目模式", exact: true }).click()
+    await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+
+    await page.getByRole("option", { name: "项目模式", exact: true }).click()
     await page.getByText("暂无项目", { exact: true }).waitFor()
     assert.equal(await page.locator("#harness-sidebar-portal").count(), 1)
-    assert.equal(await page.getByRole("button", { name: "需求特性", exact: true }).count(), 0)
+    assert.equal(await page.getByRole("button", { name: "创建草稿需求", exact: true }).count(), 0)
 
-    await page.getByRole("tab", { name: "对话模式", exact: true }).click()
+    await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+
+    await page.getByRole("option", { name: "对话模式", exact: true }).click()
     await page.getByRole("button", { name: "新任务", exact: true }).waitFor()
-    assert.equal(await page.getByRole("button", { name: "需求特性", exact: true }).count(), 0)
+    assert.equal(await page.getByRole("button", { name: "创建草稿需求", exact: true }).count(), 0)
 
     const scheduledButton = page.getByRole("button", { name: "自动化", exact: true })
     await scheduledButton.click()
     assert.equal(await scheduledButton.getAttribute("aria-current"), "page")
-    assert.equal(await page.getByRole("button", { name: "需求特性", exact: true }).count(), 0)
+    assert.equal(await page.getByRole("button", { name: "创建草稿需求", exact: true }).count(), 0)
     pass("mode transitions preserve portal isolation and clear design view state")
 
     // 3. Preload + Main IPC file:read-text errorCode contract

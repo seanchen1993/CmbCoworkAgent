@@ -7,7 +7,7 @@ import {
 import { requireCompleteHarnessDeployUnitContext } from "./context-integrity"
 import { HARNESS_DEPLOY_UNIT_MAPPING_MAX_ENTRIES } from "./context-integrity"
 import { randomUUID } from "node:crypto"
-import { stat } from "node:fs/promises"
+import { mkdir, open, rename, stat, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import type {
   HarnessDeployUnitConfig,
@@ -185,6 +185,26 @@ export async function initializeHarnessConfigV2(root: string): Promise<void> {
   }
 }
 
+// Fresh profiles only write these two fixed-size records. Legacy migrations still use the
+// bounded codec worker. Both paths publish a synced temporary file by atomic rename.
+async function writeEmptyConfig(root: string, path: string, field: "mappings" | "bindings") {
+  await mkdir(root, { recursive: true })
+  const temp = path + "." + randomUUID() + ".tmp"
+  const handle = await open(temp, "wx", 0o600)
+  try {
+    try {
+      await handle.writeFile(JSON.stringify({ version: 2, [field]: [] }, null, 2) + "\n", "utf8")
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    await rename(temp, path)
+  } catch (error) {
+    await unlink(temp).catch(() => undefined)
+    throw error
+  }
+}
+
 async function initializeStores(root: string): Promise<void> {
   for (const [legacy, name, field, convert] of [
     ["harness-deployUnitId-mapping.json", DEPLOY_UNIT_V2_FILE, "mappings", migrateDeployUnitV1],
@@ -225,8 +245,11 @@ async function initializeStores(root: string): Promise<void> {
         }))
       )
         throw new Error(`${legacy} 内容为空或无效`)
-      const next = old === null ? { version: 2, [field]: [] } : convert(old)
-      await writeHarnessJsonFileAtomic(path, next, HARNESS_CONFIG_V2_STORE_MAX_BYTES, name)
+      if (old === null) {
+        await writeEmptyConfig(root, path, field)
+      } else {
+        await writeHarnessJsonFileAtomic(path, convert(old), HARNESS_CONFIG_V2_STORE_MAX_BYTES, name)
+      }
     })
   }
 }

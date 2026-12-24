@@ -67,7 +67,7 @@ import {
   type DesignEditCommand,
   type DesignEditableDocument
 } from "../../../shared/design-edit"
-import { sourceHash, verifyDesignPatchDependencies } from "./document-index"
+import { sourceHash, verifyDesignPatchDependencies } from "./document-source"
 import {
   CAPTURE_FRAME_ATTRIBUTE,
   frameNodeId,

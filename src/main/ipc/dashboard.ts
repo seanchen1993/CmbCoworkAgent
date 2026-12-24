@@ -516,7 +516,7 @@ async function esQuery(
   body: Record<string, unknown>,
   options?: DashboardEsOptions
 ): Promise<unknown> {
-  // Keep the cancellation signal, but don't impose the interactive 15s timer on a report.
+  // Award reports remain cancellable without a per-node timer.
   if (isAwardRequest())
     return readForAward(() => esQueryOnce(index, body, { ...options, timeoutMs: 0 }))
   return esQueryOnce(index, body, options)
@@ -544,6 +544,8 @@ async function esQueryOnce(
   const startIdx = nodeIndex
   const orderedNodes = nodes.map((_, offset) => nodes[(startIdx + offset) % nodes.length])
   nodeIndex = (startIdx + 1) % nodes.length
+  // One timeout per ES node, shared by the worker and the main-process fallback.
+  const timeoutMs = options?.timeoutMs ?? 120_000
   const signal = getDashboardRequestSignal()
   const { method, path, bodyText } =
     options?.operation === "field_caps"
@@ -557,7 +559,7 @@ async function esQueryOnce(
       path,
       headers,
       bodyText,
-      timeoutMs: options?.timeoutMs ?? 15_000,
+      timeoutMs,
       signal,
       outputByteLimit: options?.outputByteLimit,
       projection: options?.projection
@@ -586,7 +588,7 @@ async function esQueryOnce(
       method,
       headers,
       bodyText,
-      options?.timeoutMs ?? 15_000,
+      timeoutMs,
       signal
     )
     const value = options?.projection ? projectDashboardEsResponse(raw, options.projection) : raw
@@ -9935,6 +9937,7 @@ function makeMockProjectMode(range: TimeRange, opts?: OrgFilterOptions): Dashboa
   > = [
     {
       projectId: "proj-cmb-cowork",
+      projectCode: "T26GIW81",
       name: "CmbCowork Agent",
       description: "桌面 AI Agent 主项目",
       systemName: "智能研发平台",
@@ -10101,6 +10104,7 @@ function makeMockProjectMode(range: TimeRange, opts?: OrgFilterOptions): Dashboa
     },
     {
       projectId: "proj-legacy-portal",
+      projectCode: "ARCH-000004",
       name: "门户旧版迁移",
       description: "旧门户下线",
       systemName: "统一门户",
@@ -10155,6 +10159,7 @@ function makeMockProjectMode(range: TimeRange, opts?: OrgFilterOptions): Dashboa
   for (let i = 1; i <= 12; i++) {
     projectDrafts.push({
       projectId: `proj-demo-${i}`,
+      projectCode: i % 2 === 1 ? `LEAN-${String(i).padStart(6, "0")}` : undefined,
       name: `示例项目 ${i}`,
       systemName: "示例平台",
       adapterName: "claude-code",
@@ -12246,6 +12251,7 @@ interface ProjectModeProjectView {
   elapsedMs?: number | null
   lastExecutedAt?: string | null
   projectId: string
+  projectCode?: string
   name: string
   description?: string
   systemName?: string
@@ -12592,6 +12598,7 @@ function projectMatchesKeyword(project: ProjectModeProjectView, keyword: string)
   const normalized = keyword.toLocaleLowerCase("zh-CN")
   return (
     project.name.toLocaleLowerCase("zh-CN").includes(normalized) ||
+    (project.projectCode ?? "").toLocaleLowerCase("zh-CN").includes(normalized) ||
     (project.systemName ?? "").toLocaleLowerCase("zh-CN").includes(normalized)
   )
 }
@@ -12849,6 +12856,7 @@ function parseProjectModeSnapshotHit(hit: unknown): ProjectModeProjectView | nul
   })
   return {
     projectId,
+    projectCode: asOptionalString(props.projectCode),
     name: asString(props.name, projectId),
     description: asOptionalString(props.description),
     systemName: asOptionalString(props.systemName),
@@ -13184,21 +13192,25 @@ function buildProjectModeProjectListFilters(
     status === "archived"
       ? [{ term: { "properties.lifecycleStatus": "archived" } }]
       : [{ bool: { must_not: { term: { "properties.lifecycleStatus": "archived" } } } }]
-  const keywordFilter: Record<string, unknown>[] = keyword
-    ? [
-        {
-          bool: {
-            should: [
-              { wildcard: { "properties.name": { value: `*${escapeEsWildcard(keyword)}*` } } },
-              {
-                wildcard: { "properties.systemName": { value: `*${escapeEsWildcard(keyword)}*` } }
-              }
-            ],
-            minimum_should_match: 1
-          }
-        }
-      ]
-    : []
+  const keywordFilter: Record<string, unknown>[] = []
+  if (keyword) {
+    const value = `*${escapeEsWildcard(keyword)}*`
+    // 兼容不支持 case_insensitive 的旧版 ES，允许用小写输入搜索大写精益编号。
+    const codePatterns = new Set([value, value.toUpperCase(), value.toLowerCase()])
+    keywordFilter.push({
+      bool: {
+        should: [
+          { wildcard: { "properties.name": { value } } },
+          { wildcard: { "properties.systemName": { value } } },
+          ...Array.from(codePatterns).flatMap((pattern) => [
+            { wildcard: { "properties.projectCode": { value: pattern } } },
+            { wildcard: { "properties.projectCode.keyword": { value: pattern } } }
+          ])
+        ],
+        minimum_should_match: 1
+      }
+    })
+  }
   const adapterFilter: Record<string, unknown>[] = adapterName
     ? [{ term: { "properties.adapterName": adapterName } }]
     : []
@@ -16880,7 +16892,7 @@ async function fetchProductModeEvents(filter: Record<string, unknown>[]): Promis
       _source: [
         "eventName", "eventTime", "userName", "sapId", "orgName", "pathName", "upperOrgLv1", "upperOrgLv2",
         "properties.requirementId", "properties.requirementName", "properties.requirementOrigin",
-        "properties.prototypeId", "properties.entrySurface", "properties.systemId"
+        "properties.prototypeId", "properties.entrySurface", "properties.systemId", "properties.creationEntry"
       ],
       ...(after ? { search_after: after } : {})
     })) as {
@@ -16949,7 +16961,10 @@ function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions
         properties: { requirementId, ...extra }
       })
     }
-    fact(PRODUCT_EVENTS.created, { requirementName: "本地示例需求 " + (index + 1) })
+    fact(PRODUCT_EVENTS.created, {
+      requirementName: "本地示例需求 " + (index + 1),
+      ...(index % 8 === 0 ? {} : { creationEntry: index % 3 === 0 ? "local" : "draft" })
+    })
     if (index % 5 !== 0) fact(PRODUCT_EVENTS.prd)
     if (index % 3 !== 0) fact(PRODUCT_EVENTS.published)
     if (index % 4 !== 0) {

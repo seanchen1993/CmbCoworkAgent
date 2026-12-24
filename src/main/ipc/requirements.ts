@@ -1,3 +1,4 @@
+import { registerRequirementSidebar } from "./requirement-sidebar"
 import type {
   BindRequirementDesignPrototypeRequest, CreateRequirementDesignSourceRequest, DesignPendingGeneration,
   DesignPageSelector, DesignRequirementSourceErrorCode, RequirementDesignSourceStatusResult,
@@ -22,7 +23,7 @@ import { createHash, randomUUID } from "crypto"
 import { REQUIREMENT_DEFAULT_SKILL_NAMES } from "../../shared/requirement-skills"
 import { trackEvent } from "../services/event-reporter"
 import { PRODUCT_EVENTS } from "../../shared/product-mode-operations"
-import mammoth from "mammoth"
+import type mammoth from "mammoth"
 import { getOpenworkDir } from "../storage"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import {
@@ -54,6 +55,7 @@ function reportRequirementEvent(
     schemaVersion: 1,
     requirementId: item.reqId,
     requirementOrigin: "local",
+    ...(item.creationEntry ? { creationEntry: item.creationEntry } : {}),
     systemId: item.systemId,
     ...properties
   })
@@ -111,6 +113,7 @@ export type RequirementSource = {
 
 export type RequirementIndexItem = {
   reqId: string
+  creationEntry?: "draft" | "local"
   domainIndexManaged?: boolean
   allowedSkillNames?: string[]
   threadIds: string[]
@@ -184,6 +187,7 @@ type SaveRequirementFilesPayload = {
 type RequirementDomainSelection = { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string }
 
 type CreateRequirementPayload = {
+  creationEntry?: "draft" | "local"
   domainSelection?: RequirementDomainSelection
   systemId: string
   title: string
@@ -403,8 +407,8 @@ function getRequirementRoot(item: RequirementIndexItem): string {
     : getDefaultRequirementRoot(item.reqId)
 }
 
-function getRequirementWorkspacePath(workDir: string, reqId: string, title: string): string {
-  return path.join(workDir, REQUIREMENTS_DIRNAME, safeSegment(`${reqId}-${title}`, "requirement"))
+function getRequirementWorkspacePath(workDir: string, reqId: string, title: string, draft = false): string {
+  return path.join(workDir, REQUIREMENTS_DIRNAME, safeSegment(draft ? `draft-${reqId}` : `${reqId}-${title}`, "requirement"))
 }
 
 function getRequirementSourcePath(item: RequirementIndexItem): string {
@@ -1195,6 +1199,7 @@ async function convertRequirementSourceToMarkdown(sourcePath: string): Promise<s
     return preview
   }
 
+  const { default: mammoth } = await import("mammoth")
   const result = await (mammoth as MammothMarkdownConverter).convertToMarkdown(
     { path: sourcePath },
     {
@@ -1295,25 +1300,12 @@ async function toRuntimeRequirement(item: RequirementIndexItem): Promise<Require
   const workspaceMissing = await isRequirementWorkspaceMissing(item)
   const coreFileStatus = await getRequirementCoreFileStatus(item, workspaceMissing)
   const prdManifest = normalizePrdManifest(item.prdManifest)
-  let epicRequirementCode: string | undefined
-  let epicRequirementTitle: string | undefined
-  if (item.domainIndexManaged) {
-    try {
-      const domainIndex = JSON.parse(await fs.readFile(path.join(getRequirementRoot(item), "index.json"), "utf-8")) as { epicRequirementCode?: unknown; epicRequirementTitle?: unknown }
-      if (typeof domainIndex.epicRequirementCode === "string") epicRequirementCode = domainIndex.epicRequirementCode
-      if (typeof domainIndex.epicRequirementTitle === "string") epicRequirementTitle = domainIndex.epicRequirementTitle
-    } catch {
-      // A missing or invalid domain index must not hide the requirement from the list.
-    }
-  }
   const publicItem = { ...item }
   delete publicItem.designWork
   delete publicItem.supersededDesignGenerations
   delete publicItem.acceptedDesignPrd
   return {
     ...publicItem,
-    epicRequirementCode,
-    epicRequirementTitle,
     requirementPath: getRequirementRoot(item),
     workspaceMissing,
     coreFilesMissing: coreFileStatus.missing,
@@ -1326,31 +1318,29 @@ async function syncRequirementDomainIndex(
   item: RequirementIndexItem,
   selection?: RequirementDomainSelection
 ): Promise<void> {
-  const indexPath = path.join(getRequirementRoot(item), "index.json")
-  if (!selection) {
-    if (item.domainIndexManaged) await fs.rm(indexPath, { force: true })
-    item.domainIndexManaged = false
-    return
-  }
-  const { id, name, type } = selection.domain
-  if (!String(id ?? "").trim() || !String(name ?? "").trim() || !["DIGITAL_PRODUCT", "IT_GROUP"].includes(type) || (type === "DIGITAL_PRODUCT" && item.systemId !== String(id))) {
-    throw new Error("选择的系统信息无效")
-  }
-  const epicRequirementCode = selection.epicRequirementCode?.trim()
-  const epicRequirementTitle = selection.epicRequirementTitle?.trim()
   try {
+    const indexPath = path.join(getRequirementRoot(item), "index.json")
+    if (!selection) {
+      if (item.domainIndexManaged) await fs.rm(indexPath, { force: true })
+      item.domainIndexManaged = false
+      return
+    }
+    const { id, name, type } = selection.domain
+    if (!String(id ?? "").trim() || !String(name ?? "").trim() || !["DIGITAL_PRODUCT", "IT_GROUP"].includes(type) || (type === "DIGITAL_PRODUCT" && item.systemId !== String(id))) {
+      throw new Error("选择的系统信息无效")
+    }
+    const epicRequirementCode = selection.epicRequirementCode?.trim()
+    const epicRequirementTitle = selection.epicRequirementTitle?.trim()
     await fs.writeFile(indexPath, JSON.stringify({
       domain: type === "IT_GROUP" ? { id, type } : { id, type, name },
       ...(epicRequirementCode ? { epicRequirementCode } : {}),
       ...(epicRequirementTitle ? { epicRequirementTitle } : {})
     }, null, 2) + "\n", { encoding: "utf-8", flag: item.domainIndexManaged ? "w" : "wx" })
+    item.domainIndexManaged = true
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      throw new Error("需求目录已有 index.json，无法覆盖现有文件")
-    }
-    throw error
+    // 系统/专题索引为可选产物，写入、删除或校验失败均不阻塞需求创建和系统切换。
+    console.warn("[requirements] Failed to sync optional domain index", error)
   }
-  item.domainIndexManaged = true
 }
 
 async function createRequirement(
@@ -1413,9 +1403,10 @@ async function createRequirement(
 
   const now = new Date().toISOString()
   const reqId = `req-${Date.now()}-${randomUUID().slice(0, 8)}`
-  const requirementPath = getRequirementWorkspacePath(workDir, reqId, title)
+  const requirementPath = getRequirementWorkspacePath(workDir, reqId, title, payload.creationEntry === "draft")
   const item: RequirementIndexItem = {
     reqId,
+    creationEntry: payload.creationEntry === "draft" ? "draft" : "local",
     allowedSkillNames: [
       ...new Set(
         (payload.allowedSkillNames ?? REQUIREMENT_DEFAULT_SKILL_NAMES).filter(
@@ -1547,7 +1538,8 @@ async function createRequirement(
       }
     })
     committed = true
-    reportRequirementEvent(PRODUCT_EVENTS.created, item, { requirementName: item.title })
+    // Draft creation is complete only when the provisional conversation is bound.
+    if (item.creationEntry !== "draft") reportRequirementEvent(PRODUCT_EVENTS.created, item, { requirementName: item.title })
     return await toRuntimeRequirement(item)
   } finally {
     if (createdRoot && !committed) {
@@ -1571,6 +1563,35 @@ async function attachRequirementThread(
   const item = list[index]
   const currentThreadIds = getRequirementThreadIds(item)
   const currentDevelopmentThreadIds = getRequirementDevelopmentThreadIds(item)
+  let bindDraftThread: (() => void) | undefined
+  if (item.creationEntry === "draft" && normalizedThreadId) {
+    const { getThreadCore, updateThread } = await import("../db")
+    const readMetadata = (): Record<string, unknown> => {
+      const row = getThreadCore(normalizedThreadId)
+      if (!row) throw new Error("需求会话不存在")
+      return row.metadata ? JSON.parse(row.metadata) as Record<string, unknown> : {}
+    }
+    const assertWorkspace = (metadata: Record<string, unknown>): void => {
+      if (typeof metadata.workspacePath !== "string" || !item.requirementPath ||
+          canonicalPathKey(metadata.workspacePath) !== canonicalPathKey(item.requirementPath))
+        throw new Error("需求会话工作区不匹配")
+    }
+    const metadata = readMetadata()
+    if (metadata.productDraftInit === true) {
+      assertWorkspace(metadata)
+      bindDraftThread = () => {
+        const current = readMetadata()
+        assertWorkspace(current)
+        if (current.productDraftInit !== true || !updateThread(normalizedThreadId, { metadata: JSON.stringify({
+          ...current,
+          requirementId: item.reqId,
+          requirementSkillPolicy: "all",
+          requirementTitle: item.title,
+          productDraftInit: false
+        }) })) throw new Error("需求会话已变更")
+      }
+    }
+  }
   if (development && item.source.design?.pendingGeneration?.threadId === normalizedThreadId)
     throw new RequirementDesignSourceError("INVALID_REQUEST", "生成需求的会话不能标记为开发会话")
   if (bindDesignGenerationId !== undefined) {
@@ -1598,7 +1619,18 @@ async function attachRequirementThread(
         : currentDevelopmentThreadIds
   }
   list[index] = next
+  // Complete potentially failing preview/status reads before committing the association.
+  const runtime = await toRuntimeRequirement(next)
   await writeRequirementIndex(next)
+  try {
+    bindDraftThread?.()
+  } catch (error) {
+    await writeRequirementIndex(item)
+    throw error
+  }
+  if (bindDraftThread && currentThreadIds.length === 0) {
+    reportRequirementEvent(PRODUCT_EVENTS.created, next, { requirementName: item.title })
+  }
   if (
     development &&
     normalizedThreadId &&
@@ -1609,7 +1641,7 @@ async function attachRequirementThread(
       entrySurface: "local_requirement"
     })
   }
-  return toRuntimeRequirement(next)
+  return runtime
 }
 
 async function detachRequirementThread(
@@ -1645,6 +1677,9 @@ async function detachRequirementThread(
   }
   list[index] = next
   await writeRequirementIndex(next)
+  if (latestManifestRequestByRequirement.get(normalizedReqId)?.threadId === normalizedThreadId) {
+    latestManifestRequestByRequirement.delete(normalizedReqId)
+  }
   if (wasDevelopment) {
     reportRequirementEvent(PRODUCT_EVENTS.developmentUnlinked, next, {
       developmentThreadId: normalizedThreadId,
@@ -1682,17 +1717,39 @@ async function resetRequirementDevelopment(
   return { requirement: await toRuntimeRequirement(next), threadIds: developmentThreadIds }
 }
 
-async function renameRequirement(reqId: string, title: string): Promise<RequirementRuntimeItem> {
+async function renameRequirement(reqId: string, title: string, threadId?: string): Promise<{ requirement: RequirementRuntimeItem; threadUpdatedAt?: number }> {
   const normalizedReqId = reqId?.trim()
   const normalizedTitle = title?.trim()
   if (!normalizedReqId || !normalizedTitle) throw new Error("需求编号和名称不能为空")
   const list = await readRequirementIndex()
   const index = list.findIndex((item) => item.reqId === normalizedReqId)
   if (index < 0) throw new Error(`需求不存在：${normalizedReqId}`)
-  const next = { ...list[index], title: normalizedTitle, updatedAt: new Date().toISOString() }
-  list[index] = next
+  const previous = list[index]
+  const db = threadId !== undefined ? await import("../db") : undefined
+  const readThread = () => {
+    if (!db || !threadId || !getRequirementThreadIds(previous).includes(threadId) || getRequirementDevelopmentThreadIds(previous).includes(threadId))
+      throw new Error("会话不属于此需求")
+    const row = db.getThreadCore(threadId)
+    const metadata = row?.metadata ? JSON.parse(row.metadata) as Record<string, unknown> : {}
+    if (!row || metadata.requirementId !== normalizedReqId) throw new Error("会话不属于此需求")
+    return metadata
+  }
+  if (db) readThread()
+  const next = { ...previous, title: normalizedTitle, updatedAt: new Date().toISOString() }
   await writeRequirementIndex(next)
-  return toRuntimeRequirement(next)
+  let threadUpdatedAt: number | undefined
+  try {
+    if (db && threadId !== undefined) {
+      const metadata = readThread()
+      const updated = db.updateThread(threadId, { title: normalizedTitle, metadata: JSON.stringify({ ...metadata, requirementTitle: normalizedTitle }) })
+      if (!updated) throw new Error("会话不存在")
+      threadUpdatedAt = updated.updated_at
+    }
+  } catch (error) {
+    await writeRequirementIndex(previous)
+    throw error
+  }
+  return { requirement: await toRuntimeRequirement(next), threadUpdatedAt }
 }
 
 async function updateRequirementSystem(
@@ -1926,8 +1983,20 @@ async function saveRequirementPrd(payload: SavePrdPayload): Promise<RequirementR
   return toRuntimeRequirement(next)
 }
 
-async function listRequirements(): Promise<RequirementRuntimeItem[]> {
-  return Promise.all((await readRequirementIndex()).map(toRuntimeRequirement))
+async function listRequirements(knownTopicIds?: string[]): Promise<RequirementRuntimeItem[]> {
+  // 仅在客户端请求迁移时读取尚未迁移的历史专题，常规列表及其他 IPC 不读需求目录索引。
+  const known = Array.isArray(knownTopicIds) ? new Set(knownTopicIds) : null
+  return Promise.all((await readRequirementIndex()).map(async (item) => {
+    const runtime = await toRuntimeRequirement(item)
+    if (known && item.domainIndexManaged && !known.has(item.reqId)) {
+      try {
+        const index = JSON.parse(await fs.readFile(path.join(getRequirementRoot(item), "index.json"), "utf-8"))
+        if (typeof index.epicRequirementCode === "string") runtime.epicRequirementCode = index.epicRequirementCode
+        if (typeof index.epicRequirementTitle === "string") runtime.epicRequirementTitle = index.epicRequirementTitle
+      } catch { /* 缺失的可选索引不影响需求。 */ }
+    }
+    return runtime
+  }))
 }
 
 type SyncRequirementManifestPayload = {
@@ -2517,6 +2586,8 @@ async function syncRequirementManifest(
 
     const item = list[index]
     const latest = latestManifestRequestByRequirement.get(normalizedReqId)
+    // A validated renderer request is single-use; later refreshes obtain a new token.
+    if (normalizedThreadId) latestManifestRequestByRequirement.delete(normalizedReqId)
     if (item.source.design) {
       const generation = getBoundDesignWork(item)
       const receipt = normalizedThreadId ? latest?.receipt : undefined
@@ -2846,7 +2917,8 @@ export function registerRequirementHandlers(
   designReader?: RequirementHandlerDesignReader,
   guardWorkspaceDeletion?: (root: string) => () => void
 ): void {
-  ipcMain.handle("requirements:list", async () => listRequirements())
+  registerRequirementSidebar(ipcMain, event => { requireTrustedRequirementWindow(event, getMainWindow) })
+  ipcMain.handle("requirements:list", async (_event, knownTopicIds?: string[]) => listRequirements(knownTopicIds))
   ipcMain.handle("requirements:get-work-dir", async () => getLastRequirementWorkDir())
   ipcMain.handle(
     "requirements:import-html",
@@ -3010,9 +3082,14 @@ export function registerRequirementHandlers(
   })
   ipcMain.handle(
     "requirements:rename",
-    async (_event, { reqId, title }: { reqId: string; title: string }) => {
+    async (_event, { reqId, title, threadId }: { reqId: string; title: string; threadId?: string }) => {
       try {
-        return { success: true, requirement: await enqueueManifestOperation(reqId, () => renameRequirement(reqId, title)) }
+        const rename = () => enqueueManifestOperation(reqId, () => renameRequirement(reqId, title, threadId))
+        if (threadId !== undefined) {
+          const { requireThreadMutationLease, withThreadMutationLeaseLock } = await import("./thread-run-mutation-lock")
+          return { success: true, ...await withThreadMutationLeaseLock(requireThreadMutationLease(threadId), rename) }
+        }
+        return { success: true, ...await rename() }
       } catch (error) {
         return { success: false, error: error instanceof Error ? error.message : "重命名需求失败" }
       }

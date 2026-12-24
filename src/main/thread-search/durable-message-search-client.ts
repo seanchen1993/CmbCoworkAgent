@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import type { Worker } from "node:worker_threads"
 import { isBtwThreadId } from "../../shared/btw-chat"
 import { getDbPath } from "../storage"
@@ -25,6 +26,7 @@ interface PendingSearch {
 
 const pending = new Map<string, PendingSearch>()
 let nextId = 0
+const idle = new WorkerIdleRetirement()
 let worker: Promise<Worker> | undefined
 
 function finish(owner: string, request: PendingSearch) {
@@ -33,6 +35,7 @@ function finish(owner: string, request: PendingSearch) {
 }
 
 export async function closeDurableMessageSearchWorker() {
+  idle.stop()
   const closing = worker
   worker = undefined
   for (const [owner, request] of pending) {
@@ -41,11 +44,13 @@ export async function closeDurableMessageSearchWorker() {
     request.reject(new Error("Durable search unavailable"))
   }
   await closing?.then((instance) => instance.terminate()).catch(() => {})
+  await idle.waitForRetirement()
 }
 
 function getWorker(): Promise<Worker> {
   if (worker) return worker
-  const opening = import("./durable-message-search-worker?nodeWorker").then(({ default: spawn }) => {
+  const opening: Promise<Worker> = idle.open(() => import("./durable-message-search-worker?nodeWorker").then(({ default: spawn }) => {
+    if (worker !== opening) throw new Error("Durable search unavailable")
     const instance = spawn({ name: "durable-message-search", workerData: { databasePath: getDbPath() },
       resourceLimits: { maxOldGenerationSizeMb: 256 } })
     const unavailable = () => {
@@ -61,9 +66,14 @@ function getWorker(): Promise<Worker> {
       if ("error" in reply) request.reject(new Error(reply.error))
       else request.resolve(reply.page)
     })
+    idle.watch(instance, () => {
+      if (worker !== opening || pending.size > 0) return false
+      worker = undefined
+      return true
+    })
     instance.unref()
     return instance
-  })
+  }))
   worker = opening
   void opening.catch(() => {
     if (worker === opening) void closeDurableMessageSearchWorker()

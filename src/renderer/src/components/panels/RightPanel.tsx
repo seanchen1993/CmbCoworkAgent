@@ -1,3 +1,4 @@
+import { ExpandedFileTreeList } from "./ExpandedFileTreeList"
 import { DocumentPreviewSlot } from "./DocumentPreviewSlot"
 import { ProjectPluginDevelopmentGuide } from "@/components/customize/ProjectPluginDevelopmentGuide"
 import {
@@ -2938,11 +2939,15 @@ function previewTreeRelativePath(filePath: string): string | undefined {
 export function FilesContent({
   threadId,
   visible,
-  preview
+  preview,
+  onFileSelect,
+  defaultExpandAll = false
 }: {
   threadId: string | null
   visible: boolean
   preview?: FileTreePreviewNavigation
+  onFileSelect?: (relativePath: string) => void
+  defaultExpandAll?: boolean
 }): React.JSX.Element {
   const liveFiles = useThreadStateSelector(threadId, (state) => visible ? state.workspaceFiles : null)
   const [retainedFiles, setRetainedFiles] = useState(liveFiles)
@@ -3141,6 +3146,11 @@ export function FilesContent({
     }
   }, [continuationLoading, setWorkspaceFiles, threadId, workspaceFiles.length, workspacePath])
 
+  const selectWorkspaceFile = useCallback((path: string) => {
+    const relative = previewTreeRelativePath(path)
+    if (relative) onFileSelect?.(relative)
+  }, [onFileSelect])
+
   const refresh = () => {
     if (!threadId || !workspacePath) return
     markWorkspaceFilesStale(threadId, workspacePath)
@@ -3220,7 +3230,8 @@ export function FilesContent({
       {emptyState ?? (
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="py-1 overflow-auto flex-1">
-            <FileTree files={workspaceFiles} threadId={threadId} visible={visible} />
+            <FileTree files={workspaceFiles} threadId={threadId} visible={visible}
+              onFileSelect={onFileSelect ? selectWorkspaceFile : undefined} defaultExpandAll={defaultExpandAll} />
           </div>
           {loadBoundaryFooter}
         </div>
@@ -4320,7 +4331,8 @@ export const FileTree = memo(function FileTree({
   statuses,
   selectedPath,
   onFileSelect,
-  initialExpandedPaths = []
+  initialExpandedPaths = [],
+  defaultExpandAll = false
 }: {
   files: FileInfo[]
   threadId: string | null
@@ -4330,6 +4342,7 @@ export const FileTree = memo(function FileTree({
   selectedPath?: string | null
   onFileSelect?: (path: string) => void
   initialExpandedPaths?: string[]
+  defaultExpandAll?: boolean
 }): React.JSX.Element {
   const openWorkspaceTab = useThreadActions(threadId)?.openFile
   const selectPreviewFile = useRef(preview?.onSelect)
@@ -4355,7 +4368,8 @@ export const FileTree = memo(function FileTree({
     setDisplayedTree({ threadId, workspacePath, tree: projectedTree })
   }
   const tree = projectedTree ?? retainedTree
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(initialExpandedPaths))
+  // When expanded by default, the Set stores only manually collapsed paths.
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(defaultExpandAll ? [] : initialExpandedPaths))
   const previousActiveTreePath = useRef<string | undefined>(undefined)
 
   useEffect(() => {
@@ -4364,9 +4378,10 @@ export const FileTree = memo(function FileTree({
     if (!activeTreePath) return
     const parts = activeTreePath.split("/")
     const parents = parts.slice(2).map((_, index) => parts.slice(0, index + 2).join("/"))
-    setExpanded((current) => parents.some((parent) => !current.has(parent))
-      ? new Set([...current, ...parents]) : current)
-  }, [activeTreePath])
+    setExpanded((current) => defaultExpandAll
+      ? parents.some(parent => current.has(parent)) ? new Set([...current].filter(path => !parents.includes(path))) : current
+      : parents.some(parent => !current.has(parent)) ? new Set([...current, ...parents]) : current)
+  }, [activeTreePath, defaultExpandAll])
 
   useEffect(() => {
     if (!visible || projectedTree) return
@@ -4403,7 +4418,14 @@ export const FileTree = memo(function FileTree({
 
   return (
     <div className="select-none">
-      <FileTreeNodeList
+      {defaultExpandAll ? <ExpandedFileTreeList nodes={tree} fileSnapshot={files} collapsed={expanded} activePath={activeTreePath} pageSize={FILE_TREE_NODE_PAGE_SIZE}
+        renderRow={(node, depth) => <FileTreeNode key={node.path} node={node}
+          revision={node.is_dir && !isFileTreePathExpanded(expanded, node.path, defaultExpandAll) ? node.children.length > 0 : node.revision}
+          depth={depth} expanded={expanded} flat defaultExpandAll onToggle={toggleExpand}
+          openFile={preview ? openPreviewFile : openWorkspaceTab} selectedPath={selectedPath} onFileSelect={onFileSelect}
+          workspacePath={workspacePath} renderPreviewFileIcon={preview && (preview.renderFileIcon ?? defaultPreviewFileIcon)}
+          activePath={node.path === activeTreePath ? activePath : undefined} activeTreePath={node.path === activeTreePath ? activeTreePath : undefined} statuses={statuses} />}
+      /> : <FileTreeNodeList
         nodes={tree}
         depth={0}
         expanded={expanded}
@@ -4416,12 +4438,14 @@ export const FileTree = memo(function FileTree({
         activePath={activePath}
         activeTreePath={activeTreePath}
         statuses={statuses}
-      />
+      />}
     </div>
   )
 })
 
 const FILE_TREE_NODE_PAGE_SIZE = 200
+const isFileTreePathExpanded = (expanded: ReadonlySet<string>, path: string, defaultExpandAll = false): boolean =>
+  expanded.has(path) !== defaultExpandAll
 
 function FileTreeNodeList({
   nodes,
@@ -4529,6 +4553,8 @@ const FileTreeNode = memo(
     node,
     depth,
     expanded,
+    flat = false,
+    defaultExpandAll = false,
     onToggle,
     openFile,
     selectedPath,
@@ -4543,6 +4569,8 @@ const FileTreeNode = memo(
     revision: number | boolean
     depth: number
     expanded: Set<string>
+    flat?: boolean
+    defaultExpandAll?: boolean
     onToggle: (path: string) => void
     openFile?: (path: string, name: string) => void
     selectedPath?: string | null
@@ -4570,7 +4598,7 @@ const FileTreeNode = memo(
       ),
       () => 0
     )
-    const isExpanded = expanded.has(node.path)
+    const isExpanded = (!defaultExpandAll || node.is_dir) && isFileTreePathExpanded(expanded, node.path, defaultExpandAll)
     const hasChildren = node.children.length > 0
     const preview = Boolean(renderPreviewFileIcon)
     const compactTree = preview && renderPreviewFileIcon !== defaultPreviewFileIcon
@@ -4651,7 +4679,7 @@ const FileTreeNode = memo(
         </Row>
 
         {/* Children */}
-        {node.is_dir && isExpanded && (
+        {!flat && node.is_dir && isExpanded && (
           <FileTreeNodeList
             nodes={node.children}
             depth={depth + 1}
@@ -4671,8 +4699,8 @@ const FileTreeNode = memo(
     )
   },
   (prevProps, nextProps) => {
-    const wasExpanded = prevProps.expanded.has(prevProps.node.path)
-    const isExpanded = nextProps.expanded.has(nextProps.node.path)
+    const wasExpanded = (!prevProps.defaultExpandAll || prevProps.node.is_dir) && isFileTreePathExpanded(prevProps.expanded, prevProps.node.path, prevProps.defaultExpandAll)
+    const isExpanded = (!nextProps.defaultExpandAll || nextProps.node.is_dir) && isFileTreePathExpanded(nextProps.expanded, nextProps.node.path, nextProps.defaultExpandAll)
     const statusPath = nextProps.renderPreviewFileIcon && !nextProps.node.is_dir && nextProps.statuses !== prevProps.statuses
       ? previewTreeRelativePath(nextProps.node.file?.path ?? nextProps.node.path) : undefined
     return (
@@ -4680,9 +4708,11 @@ const FileTreeNode = memo(
         prevProps.node.path === nextProps.node.path && prevProps.node.file?.path === nextProps.node.file?.path &&
         isMissingPreviewFile(prevProps.node.file) === isMissingPreviewFile(nextProps.node.file))) &&
       prevProps.revision === nextProps.revision &&
+      prevProps.defaultExpandAll === nextProps.defaultExpandAll &&
+      prevProps.flat === nextProps.flat &&
       wasExpanded === isExpanded &&
       // Expanded nodes render children that need the latest Set reference
-      (!isExpanded || prevProps.expanded === nextProps.expanded) &&
+      (!isExpanded || nextProps.flat || prevProps.expanded === nextProps.expanded) &&
       prevProps.openFile === nextProps.openFile &&
       prevProps.selectedPath === nextProps.selectedPath &&
       prevProps.onFileSelect === nextProps.onFileSelect &&
@@ -4691,7 +4721,7 @@ const FileTreeNode = memo(
       prevProps.renderPreviewFileIcon === nextProps.renderPreviewFileIcon &&
       prevProps.activePath === nextProps.activePath &&
       prevProps.activeTreePath === nextProps.activeTreePath &&
-      (!isExpanded || prevProps.statuses === nextProps.statuses) &&
+      (!isExpanded || nextProps.flat || prevProps.statuses === nextProps.statuses) &&
       (!statusPath || previewStatusAt(prevProps.statuses, statusPath) === previewStatusAt(nextProps.statuses, statusPath)) &&
       prevProps.depth === nextProps.depth
     )

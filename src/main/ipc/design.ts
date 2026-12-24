@@ -76,13 +76,9 @@ import { CanvasDocumentService } from "../services/design/canvas/document-servic
 import { checkCanvasId } from "../services/design/canvas/document-store"
 import { decodeInlineChatImage } from "../chat-image-decoder"
 import { designRequirementSummary } from "../../shared/design-requirement-context"
-import { sourceHash } from "../services/design/document-index"
+import { sourceHash } from "../services/design/document-source"
 import type { DesignPageAssetRef, DesignPageAssetRole } from "../../shared/design-assets"
-import { validateDesignPageAssetReferences } from "../services/design/page-asset-references"
-import {
-  inspectDesignPageImages,
-  type DesignImageCheck
-} from "../services/design/artifact-validator"
+import { inspectDesignPageImages, type DesignImageCheck } from "../services/design/artifact-validator"
 import type { DesignPreviewVariationId } from "../../shared/design-package"
 import { assertDesignPackagePath } from "../services/design/design-package"
 import {
@@ -1814,8 +1810,8 @@ async function exportDesignArtifactPackage(options: {
   const release = acquireExportRoot(info.dirPath)
   try {
     const rawName = (options.suggestedName || path.basename(info.dirPath)).trim()
-    // eslint-disable-next-line no-control-regex
     const safeName =
+      // eslint-disable-next-line no-control-regex
       rawName.replace(/[<>:"/\\|?*\u0000-\u001f]+/g, "-").replace(/^-+|-+$/g, "") || "design"
     const finalHtml =
       options.tweaks || options.htmlOverride !== undefined
@@ -4360,7 +4356,10 @@ export function registerDesignHandlers(
       { id, patch, meta }: { id: string; patch: Partial<TabState>; meta?: Partial<SessionMeta> }
     ) => {
       if (meta) {
-        const { groupId: _group, groupPosition: _position, pinned: _pinned, ...editable } = meta
+        const editable = { ...meta }
+        delete editable.groupId
+        delete editable.groupPosition
+        delete editable.pinned
         meta = Object.keys(editable).length ? editable : undefined
       }
       if (meta && "titleOverride" in meta) throw new Error("请通过设计稿改名接口更新名称")
@@ -8499,12 +8498,10 @@ export function registerDesignHandlers(
           let pageImages: DesignImageCheck[] | undefined
           if (assetRun) {
             try {
-              pageImages = validateDesignPageAssetReferences(
-                iterationSourceHtml,
-                artifactHtml,
-                assetRun.assets,
-                true
+              const { validateDesignPageAssetReferences } = await import(
+                "../services/design/page-asset-references"
               )
+              pageImages = validateDesignPageAssetReferences(iterationSourceHtml, artifactHtml, assetRun.assets, true)
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error)
               sendValidationEvent(showFailureResult ? "error" : "running", message)

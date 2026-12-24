@@ -40,6 +40,8 @@ export type RequirementUserSettings = {
   }
 }
 
+type RequirementTopic = Pick<RequirementDomainSelection, "epicRequirementCode" | "epicRequirementTitle">
+
 export type RequirementRelations = {
   version: 1
   requirements: Record<
@@ -48,6 +50,7 @@ export type RequirementRelations = {
       designSessions: Record<string, RequirementDesignEntry>
       developmentThreads: Record<string, RequirementDevelopmentAssociation>
       remoteFeatureId?: string
+      topic?: RequirementTopic | null
     }
   >
 }
@@ -126,7 +129,7 @@ function readSettings(storage: Storage): RequirementUserSettings {
         lastSelection?.domain &&
         typeof lastSelection.domain.id === "string" &&
         typeof lastSelection.domain.name === "string" &&
-        ["DIGITAL_PRODUCT", "IT_GROUP"].includes(lastSelection.domain.type)
+        ["DIGITAL_PRODUCT", "IT_GROUP", "TROOP"].includes(lastSelection.domain.type)
           ? lastSelection
           : undefined,
       domainHistory: Array.isArray(current.domainHistory)
@@ -349,7 +352,23 @@ export function removeRequirementRelations(requirementId: string) {
   })
 }
 
-export function linkRemoteFeatureToRequirement(requirementId: string, featureId: string) {
+/** 需求对应的专题与设计、开发关联共用本地关系表；null 表示已明确无专题。 */
+export function storeRequirementTopics(entries: Array<RequirementTopic & { reqId: string }>, onlyMissing = false): Promise<void> {
+  return commitRequirementRelations((current) => {
+    let requirements = current.requirements
+    for (const { reqId, epicRequirementCode, epicRequirementTitle } of entries) {
+      const existing = requirements[reqId]
+      if (onlyMissing && existing?.topic !== undefined) continue
+      const topic = epicRequirementCode ? { epicRequirementCode, epicRequirementTitle } : null
+      if (existing?.topic !== undefined && existing.topic?.epicRequirementCode === topic?.epicRequirementCode && existing.topic?.epicRequirementTitle === topic?.epicRequirementTitle) continue
+      if (requirements === current.requirements) requirements = { ...requirements }
+      requirements[reqId] = { ...(existing ?? { designSessions: {}, developmentThreads: {} }), topic }
+    }
+    return requirements === current.requirements ? current : { ...current, requirements }
+  })
+}
+
+export function linkRemoteFeatureToRequirement(requirementId: string, featureId: string): Promise<void> {
   return commitRequirementRelations((current) => {
     const existing = current.requirements[requirementId] ?? {
       designSessions: {},

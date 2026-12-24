@@ -54,6 +54,87 @@ describe("aggregateProductOperations", () => {
     expect(result.orgDetails[0].prototypes).toBe(1)
   })
 
+  it("splits creation entries once per requirement without counting later milestones as new requests", () => {
+    const event = (name: string, id: string, day: string, creationEntry?: string) =>
+      at(name, id, day, {
+        ...(creationEntry ? { creationEntry } : {}),
+        requirementName: "同名需求"
+      })
+    const result = aggregateProductOperations(
+      [
+        event("product.requirement.created", "draft", "2026-12-02", "draft"),
+        event("product.requirement.created", "draft", "2026-12-02", "draft"),
+        // The original creation entry wins even if a later duplicate has inconsistent metadata.
+        event("product.requirement.created", "draft", "2026-12-03", "local"),
+        { ...event("product.requirement.created", "local", "2026-12-02", "local"), sapId: "u2" },
+        event("product.requirement.created", "legacy", "2026-12-03"),
+        { ...event("product.requirement.created", "no-sap", "2026-12-04", "draft"), sapId: "" },
+        event("product.prd.generated", "draft", "2026-12-05", "draft"),
+        event("product.requirement.published", "draft", "2026-12-06", "draft"),
+        at("product.design.linked", "draft", "2026-12-07", { entrySurface: "local_requirement" }),
+        at("product.development.linked", "draft", "2026-12-07", {
+          entrySurface: "local_requirement"
+        }),
+        event("product.prd.generated", "older", "2026-12-08", "draft"),
+        at("product.design.linked", "space:1", "2026-12-08", { entrySurface: "requirement_space" })
+      ],
+      range
+    )
+    expect(result.totals).toMatchObject({
+      created: 4,
+      draftCreated: 2,
+      prdCreated: 1,
+      prd: 2,
+      published: 1,
+      localDesign: 1,
+      localDevelopment: 1,
+      spaceDesign: 1
+    })
+    expect(result.orgDetails[0]).toMatchObject({ created: 4, draftCreated: 2, prdCreated: 1 })
+    expect(result.userDetails).toMatchObject([
+      { id: "u1", created: 2, draftCreated: 1, prdCreated: 0 },
+      { id: "u2", created: 1, draftCreated: 0, prdCreated: 1 }
+    ])
+    const rows = Object.fromEntries(result.localRequirementDetails.map((row) => [row.id, row]))
+    expect(rows.draft).toMatchObject({
+      creationEntry: "draft",
+      prd: true,
+      published: true,
+      designed: true,
+      developed: true
+    })
+    expect(rows.local.creationEntry).toBe("local")
+    expect(rows.legacy.creationEntry).toBeNull()
+    expect(rows.older.creationEntry).toBe("draft")
+    expect(result.spaceRequirementDetails[0]).not.toHaveProperty("creationEntry")
+  })
+
+  it("enriches older requirement entries from scoped creation events without incrementing the current period count", () => {
+    const result = aggregateProductOperations(
+      [
+        at("product.design.linked", "historical-draft", "2026-12-07", {
+          entrySurface: "local_requirement"
+        }),
+        at("product.prd.generated", "historical-unknown", "2026-12-08")
+      ],
+      range
+    )
+    const filled = fillProductRequirementCreations(result.localRequirementDetails, [
+      at("product.requirement.created", "historical-draft", "2026-11-01", {
+        creationEntry: "draft",
+        requirementName: "历史草稿"
+      }),
+      at("product.requirement.created", "historical-unknown", "2026-11-02", {
+        requirementName: "历史未知"
+      })
+    ])
+    expect(result.totals).toMatchObject({ created: 0, draftCreated: 0, prdCreated: 0 })
+    expect(filled).toMatchObject([
+      { id: "historical-unknown", creationEntry: null },
+      { id: "historical-draft", creationEntry: "draft", name: "历史草稿", designed: true }
+    ])
+  })
+
   it("ranks users and organizations separately for each requirement milestone", () => {
     const event = (name: string, id: string, user: string, org: string): ProductEventFact => ({
       ...at(name, id, "2026-12-02"),
@@ -127,6 +208,8 @@ describe("aggregateProductOperations", () => {
         id: "u1",
         name: "甲",
         created: 1,
+        draftCreated: 0,
+        prdCreated: 0,
         prd: 1,
         published: 1,
         prototypes: 2,
@@ -139,6 +222,8 @@ describe("aggregateProductOperations", () => {
         id: "u2",
         name: "甲",
         created: 1,
+        draftCreated: 0,
+        prdCreated: 0,
         prd: 0,
         published: 0,
         prototypes: 0,
@@ -151,6 +236,8 @@ describe("aggregateProductOperations", () => {
         id: "u3",
         name: "甲",
         created: 0,
+        draftCreated: 0,
+        prdCreated: 0,
         prd: 0,
         published: 0,
         prototypes: 1,

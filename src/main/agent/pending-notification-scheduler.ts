@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
 import { WORKFLOW_NOTIFICATION_TURN_PROMPT } from "../../shared/checkpoint-transcript"
 import { COORDINATOR_NOTIFICATION_PROMPT } from "../../shared/internal-notification-turn"
 import {
@@ -554,7 +555,7 @@ export class PendingNotificationScheduler {
   ): Promise<AgentRunTerminal> {
     let terminal: AgentRunTerminal | undefined
     let cancelled = false
-    const handle = await this.dependencies.startRun(request, this.dependencies.getDelivery(), {
+    const startSummary = () => this.dependencies.startRun(request, this.dependencies.getDelivery(), {
       source: "desktop",
       // The lease is released here rather than by the run body, and the summary
       // is owed to the desktop rather than to a transport. Those are different
@@ -577,6 +578,9 @@ export class PendingNotificationScheduler {
         terminal = reported
       }
     })
+    // A worker can wake us from a tool whose parent stream has already closed.
+    // The summary owns a new stream and must not inherit that tool's callbacks.
+    const handle = await AsyncLocalStorageProviderSingleton.getInstance().run(undefined, startSummary)
     await handle.completion
     if (cancelled) return { outcome: "error", code: "cancelled" }
     // The body's own finally reports `unknown` for anything it did not

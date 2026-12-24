@@ -12,6 +12,8 @@ import {
   loadActiveRequirementDesignEntry,
   preserveRequirementDesignWorkspace,
   isRequirementPrototypeComplete,
+  isWorkspaceOnlyRequirementDesign,
+  getRequirementDesignFilePaths,
   removeRequirementDesignAssociations,
   removeRequirementDesignSessions,
   storeActiveRequirementDesignEntry,
@@ -53,7 +55,20 @@ describe("active requirement design entry", () => {
     expect(loadActiveRequirementDesignEntry("design-session-1", storage)).toEqual(entry)
   })
 
-  it("restores a remote feature design session without a local workspace", () => {
+  it("restores a directory-only design without inventing a PRD file", async () => {
+    const workspaceEntry: RequirementDesignEntry = {
+      ...entry, scope: "full-prd", noSyncToRequirement: true, requirementFilePath: "",
+      prompt: "请基于 /workspace 中的需求进行原型设计"
+    }
+    await storeActiveRequirementDesignEntry(workspaceEntry, workspaceEntry.htmlId, storage)
+    expect(isWorkspaceOnlyRequirementDesign(workspaceEntry)).toBe(true)
+    expect(getRequirementDesignFilePaths(workspaceEntry)).toEqual([])
+    expect(loadActiveRequirementDesignEntry(workspaceEntry.htmlId, storage)).toEqual(workspaceEntry)
+    expect(listRequirementDesignEntries(workspaceEntry.requirementId, storage)).toEqual([workspaceEntry])
+    expect(isWorkspaceOnlyRequirementDesign(entry)).toBe(false)
+  })
+
+  it("restores a remote feature design session without a local workspace", async () => {
     const remoteEntry: RequirementDesignEntry = {
       source: "remote",
       requirementId: "remote:feature-1",
@@ -62,13 +77,13 @@ describe("active requirement design entry", () => {
       prompt: "设计原型",
       htmlId: "remote-design-1"
     }
-    storeActiveRequirementDesignEntry(remoteEntry, remoteEntry.htmlId, storage)
+    await storeActiveRequirementDesignEntry(remoteEntry, remoteEntry.htmlId, storage)
 
     expect(findRequirementDesignEntry(remoteEntry.requirementId, storage)).toEqual(remoteEntry)
     expect(loadActiveRequirementDesignEntry(remoteEntry.htmlId, storage)).toEqual(remoteEntry)
   })
 
-  it("resets a remote design without removing design created from the local requirement", () => {
+  it("resets a remote design without removing design created from the local requirement", async () => {
     const remoteEntry: RequirementDesignEntry = {
       ...entry,
       source: "remote",
@@ -77,10 +92,10 @@ describe("active requirement design entry", () => {
       htmlId: "remote-design-1",
       workspacePath: undefined
     }
-    storeActiveRequirementDesignEntry(entry, entry.htmlId, storage)
-    storeActiveRequirementDesignEntry(remoteEntry, remoteEntry.htmlId, storage)
+    await storeActiveRequirementDesignEntry(entry, entry.htmlId, storage)
+    await storeActiveRequirementDesignEntry(remoteEntry, remoteEntry.htmlId, storage)
 
-    removeRequirementDesignAssociations([remoteEntry.htmlId], storage)
+    await removeRequirementDesignAssociations([remoteEntry.htmlId], storage)
 
     expect(findRequirementDesignEntry(remoteEntry.requirementId, storage)).toBeNull()
     expect(loadActiveRequirementDesignEntry(entry.htmlId, storage)).toEqual(entry)

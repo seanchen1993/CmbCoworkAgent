@@ -44,6 +44,7 @@ import {
 } from "./user-input-answer"
 import { rebaseGroupMentions } from "./bot-group-mentions"
 import { shouldRetainImageReview } from "./image-outbox"
+import type { QueueEditLayout } from "./ordered-submission"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import {
   LOCAL_BOT_HOST_ID,
@@ -179,7 +180,11 @@ import {
   publishMessageDiscard,
   type MessageAttempts
 } from "./message-discard-events"
-import { resolveDiscardedLiveMessageIds } from "./message-discard-identities"
+import {
+  captureCommittedGuide,
+  resolveDiscardedLiveMessageIds,
+  type CommittedGuide
+} from "./message-discard-identities"
 import {
   applySchedulerAssistantSnapshot,
   mergeSchedulerReasoning
@@ -307,6 +312,7 @@ type LiveStreamAccumulator = {
   active: boolean
   baselineIds: Set<string>
   messages: LiveStreamMessage[]
+  committedGuide?: CommittedGuide
   normalizeMessageIds: LiveStreamMessageIdNormalizer
   mergeMessages: LiveStreamMessageMerger
   projectCumulativeFrame: LiveStreamCumulativeFrameProjector
@@ -592,15 +598,14 @@ export interface RoutingResultState {
 }
 
 // Model retry indicator — shown inline in chat while the current turn is being
-// retried, by either the fetch layer (transient model error) or the completion
-// gate (invalid final message). Cleared when the retry resolves.
+// retried. Cleared when the retry resolves.
 export interface ModelRetryState extends ModelRetryInfo {
   /**
    * 谁触发的重试。传输层（空响应 / 断流，主进程 retryStreamAfterDisconnect）和
    * 完成门禁（模型给了无效终局，turn-completion-integrity）共用这一个横幅，
    * 差别只在文案：门禁那边的 reason 已经是一句完整的话，直接原样渲染。
    */
-  retryKind: "transport" | "completion_gate"
+  retryKind: "transport" | "completion_gate" | "repetition"
   startedAt: Date
 }
 
@@ -746,6 +751,8 @@ export interface ThreadState {
    * view switch doesn't lose queued input.
    */
   queuedMessages: QueuedMessage[]
+  // Keep unfinished edits across view changes, separate from the persisted queue.
+  queueEdit?: { id: string; text: string; layout?: QueueEditLayout }
   /**
    * Set when the user hits Stop; makes the queue auto-drain effect skip firing
    * the next queued draft so Stop actually stops. Not persisted to localStorage
@@ -758,6 +765,10 @@ export interface ThreadState {
   queueAutoDrainSuppressed: boolean
   /** Renderer only. A submitted attachment can outlive its stopped foreground stream. */
   stoppingImage?: { id: string }
+  /** Only the user who saw this pause may resume it. Keep the failed id for
+   * the image receipt, which can arrive after the queue has resumed. */
+  repetitionPause?: { reason: string }
+  failedRepetitionMessageId?: string
   /** Recent per-user-turn outcomes observed by this renderer, kept across tab switches. */
   compactTurnOutcomes?: ReadonlyMap<string, CompactTurnOutcome>
   goalUi: GoalUiState
@@ -1034,11 +1045,13 @@ export interface ThreadActions {
     replaceRejectedBotId?: true
   ) => void
   deleteQueuedMessage: (messageId: string, onPersist?: (error: string | null) => void) => void
-  replaceQueuedImage: (original: QueuedMessage, replacement: QueuedMessage) => string | null
+  setQueueEdit: (edit: ThreadState["queueEdit"]) => void
+  replaceQueuedDraft: (original: QueuedMessage, replacement: QueuedMessage, editing?: boolean) => string | null
   reorderQueuedMessages: (orderedIds: string[]) => void
   promoteQueuedMessage: (messageId: string) => void
   setQueueAutoDrainSuppressed: (suppressed: boolean) => void
   markImageStopping: (id: string) => () => void
+  resumeRepetitionQueue: (pause: NonNullable<ThreadState["repetitionPause"]>) => void
   recordCompactTurnOutcome: (userMessageId: string, outcome: CompactTurnOutcome | undefined) => void
   setGoalUi: (goalUi: GoalUiState) => void
   refreshGoalUi: (options?: { includeEvents?: boolean }) => Promise<void>
@@ -1713,7 +1726,10 @@ const ThreadContext = createContext<ThreadContextValue | null>(null)
 
 // Custom event types from the stream
 interface CustomEventData {
+  startedTask?: { id: string; parent: string }
   runId?: string
+  userMessageId?: string
+  workUserMessageId?: string
   type?: string
   compaction?: unknown
   request?: HITLRequest
@@ -1742,6 +1758,7 @@ interface CustomEventData {
   subagentId?: string
   subagentPatch?: Partial<Pick<Subagent, "currentTool" | "lastActivityAt">>
   subagentMessage?: Message
+  discardedLogIds?: string[]
   subagentMessages?: Message[]
   notification?: string
   suppressNotificationAutoRun?: boolean
@@ -1765,7 +1782,7 @@ interface CustomEventData {
   routeReason?: string
   modelSwitchNotice?: Message
   // model_retry fields
-  retryKind?: "transport" | "completion_gate"
+  retryKind?: ModelRetryState["retryKind"]
   attempt?: number
   maxRetries?: number
   phase?: ModelRetryInfo["phase"]
@@ -2345,6 +2362,10 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         return
       }
       let nextState = { ...current, ...updates }
+      if (updates.queuedMessages && nextState.queueEdit &&
+          !updates.queuedMessages.some(item => item.id === nextState.queueEdit?.id)) {
+        nextState.queueEdit = undefined
+      }
       if (nextState.draftPromptHistoryCursor && updates.workspacePath !== undefined &&
           nextState.draftPromptHistoryCursor.workspace !==
             (updates.workspacePath && (normalizeGitWorkspacePathKey(updates.workspacePath) || "/"))) {
@@ -2951,6 +2972,16 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           completedAt
         )
 
+        // Stopping before the model commits a batch must not persist its preview.
+        if (streamMessage.tool_calls?.some(call => "taskParentId" in call)) {
+          const tool_calls = streamMessage.tool_calls.flatMap(call => {
+            if (!("taskParentId" in call)) return [call]
+            const { taskParentId, ...tool } = call
+            return taskParentId === null ? [] : [tool]
+          })
+          if (!tool_calls.length && !streamMessage.content && !streamMessage.reasoning) return
+          streamMessage = { ...streamMessage, tool_calls }
+        }
         const storeMessage = liveStreamMessageToStoreMessage(streamMessage, trackedTime)
 
         accumulator.baselineIds.add(sourceId)
@@ -3004,6 +3035,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
 
       if (options.keepActive) {
         accumulator.active = true
+        accumulator.committedGuide = undefined
         accumulator.messages = []
         accumulator.normalizeMessageIds = createLiveStreamMessageIdNormalizer()
         accumulator.mergeMessages = createLiveStreamMessageMerger()
@@ -3329,6 +3361,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           accumulator.baselineIds = nextBaselineIds
           seedLiveStreamBaselineFromMessages(threadId, streamDataRef.current[threadId]?.messages)
         }
+        accumulator.committedGuide = undefined
         accumulator.messages = []
         accumulator.normalizeMessageIds = createLiveStreamMessageIdNormalizer()
         accumulator.mergeMessages = createLiveStreamMessageMerger()
@@ -4550,13 +4583,31 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             data.rendererOnlyAlias === true
           )
           break
+        case "current_run_user_injected": {
+          const accumulator = liveStreamAccumulatorsRef.current[threadId]
+          if (accumulator?.active) {
+            accumulator.committedGuide = captureCommittedGuide(
+              accumulator.committedGuide,
+              accumulator.messages,
+              data.messages
+            )
+          }
+          break
+        }
         case "stream_retry_reset": {
           const accumulator = getOrCreateLiveStreamAccumulator(threadId)
-          const stableMessages = Array.isArray(data.messages) ? data.messages : []
+          const tail = Array.isArray(data.messages) ? data.messages : []
+          const guide = accumulator.committedGuide
+          const stableMessages =
+            guide &&
+            guide.id === data.workUserMessageId &&
+            !tail.some((m) => m.type === "human" && m.id === guide.id)
+              ? guide.messages.concat(tail)
+              : tail
           const discardedMessageIds = resolveDiscardedLiveMessageIds(
             new Set(Array.isArray(data.discardedMessageIds) ? data.discardedMessageIds : []),
             accumulator.messages,
-            stableMessages as LiveStreamMessage[],
+            stableMessages,
             getLiveStreamTranscriptIndex(threadStatesRef.current[threadId]?.messages ?? [])
               .messageIdentities
           )
@@ -4596,21 +4647,28 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           accumulator.mergeMessages = createLiveStreamMessageMerger()
           accumulator.projectCumulativeFrame = createLiveStreamCumulativeFrameProjector()
           accumulator.projectTimedMessages = createTimedLiveStreamMessageProjector()
-          accumulator.messageTimes = {}
+          accumulator.messageTimes = Object.fromEntries(
+            stableMessages.filter(hasMessageId).map(({ id }) => [id, accumulator.messageTimes[id]])
+          )
           accumulator.lastStartedAtMs = undefined
           for (const messageId of discardedMessageIds) {
             accumulator.baselineIds.delete(messageId)
           }
 
           const current = streamDataRef.current[threadId] ?? defaultStreamData
-          const messageAttempts = advanceMessageAttempts(
-            current.messageAttempts,
-            discardedMessageIds
-          )
+          const messageAttempts = advanceMessageAttempts(current.messageAttempts, discardedMessageIds)
+          // A terminal reset may have no next delta. Show confirmed work immediately.
+          const liveMessages =
+            accumulator.active && stableMessages.length
+              ? accumulateLiveStreamMessages(
+                  threadId,
+                  stableMessages.filter((m) => !m.id || !persistedDiscards.has(m.id))
+                )
+              : []
           streamDataRef.current[threadId] = {
             ...current,
             messages: stableMessages as StreamData["messages"],
-            liveMessages: [],
+            liveMessages,
             messageAttempts
           }
           publishMessageDiscard(threadId, discardedMessageIds, messageAttempts.revision)
@@ -4679,6 +4737,15 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
               status: (subagent.status || "running") as Subagent["status"]
             }))
             updateThreadState(threadId, (prev) => ({
+              ...(data.startedTask && {
+                toolCallStates: {
+                  ...prev.toolCallStates,
+                  [data.startedTask.id]: {
+                    id: data.startedTask.id, taskParentId: data.startedTask.parent,
+                    name: "task", status: "running" as const, updatedAt: new Date()
+                  }
+                }
+              }),
               subagents: mergeSubagentSnapshotWithHistory(prev.subagents, incomingSubagents, {
                 parentStreamHasStopped,
                 parentStreamIsActive,
@@ -4686,6 +4753,21 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
               })
             }))
           }
+          break
+        case "subagent_returned":
+          updateThreadState(threadId, (prev) => {
+            const index = prev.subagents.findIndex(child => child.id === data.subagentId)
+            const child = prev.subagents[index]
+            if (child?.status !== "running" || child.taskReturned || !child.toolCallId) return {}
+            const subagents = prev.subagents.slice()
+            subagents[index] = { ...child, taskReturned: true }
+            const task = prev.toolCallStates[child.toolCallId]
+            if (!task?.taskParentId || task.status !== "running") return { subagents }
+            return {
+              subagents,
+              toolCallStates: { ...prev.toolCallStates, [child.toolCallId]: { ...task, taskReturned: true } }
+            }
+          })
           break
         case "subagent_delta":
           if (data.subagentId && data.subagentPatch) {
@@ -4762,6 +4844,13 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           break
         case "subagent_transcript_message": {
           const subagentId = data.subagentId
+          const discarded = data.discardedLogIds
+          if (subagentId && discarded?.length) {
+            updateThreadState(threadId, prev => ({
+              subagentInternalLogs: prev.subagentInternalLogs.filter(entry =>
+                entry.subagentToolCallId !== subagentId || !discarded.includes(entry.id))
+            }))
+          }
           if (subagentId && data.subagentMessages?.length) {
             appendSubagentTranscriptMessages(threadId, subagentId, data.subagentMessages, {
               completeSnapshot: true
@@ -4869,11 +4958,26 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             )
           }
           break
+        case "repetition_failed": {
+          const { userMessageId, workUserMessageId = userMessageId, reason } = data
+          if (!reason) break
+          updateThreadState(threadId, () => ({
+            error: reason,
+            errorDetail: null,
+            modelRetry: null,
+            queueAutoDrainSuppressed: true,
+            repetitionPause: { reason },
+            failedRepetitionMessageId: userMessageId
+          }))
+          if (workUserMessageId) recordCompactTurnOutcome(threadId, workUserMessageId, "failed")
+          break
+        }
         case "model_retry":
           if (typeof data.attempt === "number" && typeof data.maxRetries === "number") {
             updateThreadState(threadId, () => ({
               modelRetry: {
-                retryKind: data.retryKind === "completion_gate" ? "completion_gate" : "transport",
+                retryKind: data.retryKind === "completion_gate" || data.retryKind === "repetition"
+                  ? data.retryKind : "transport",
                 attempt: data.attempt!,
                 maxRetries: data.maxRetries!,
                 reason: data.reason ?? "",
@@ -5325,6 +5429,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     },
     [
       acceptLiveDurableNotice,
+      accumulateLiveStreamMessages,
       applyCoordinatorAssistantSnapshotMessage,
       applyMessageIdAlias,
       flushGoalSubturnComplete,
@@ -5333,6 +5438,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       notifyHookLogSubscribers,
       notifyStreamSubscribers,
       appendSubagentTranscriptMessages,
+      recordCompactTurnOutcome,
       refreshGoalUi,
       scheduleCoordinatorNotificationTurn,
       updateThreadState
@@ -6111,13 +6217,15 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           })
           onPersist?.(error)
         },
-        replaceQueuedImage: (original, replacement) => {
-          let error: string | null = "图片消息已变更，请重新打开编辑。"
+        setQueueEdit: queueEdit => updateThreadState(threadId, () => ({ queueEdit })),
+        replaceQueuedDraft: (original, replacement, editing = true) => {
+          let error: string | null = "排队消息已变更，请重新打开编辑。"
           updateThreadState(threadId, state => {
-            if (!state.queuedMessages.includes(original)) return {}
+            // Retrying an image with a different model does not open the inline editor.
+            if ((state.queueEdit?.id === original.id) !== editing || !state.queuedMessages.includes(original)) return {}
             const next = state.queuedMessages.map(item => item === original ? replacement : item)
             error = persistQueuedMessages(threadId, next)
-            return error ? {} : { queuedMessages: next }
+            return error ? {} : { queuedMessages: next, queueEdit: editing ? undefined : state.queueEdit }
           })
           return error
         },
@@ -6162,7 +6270,20 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           }
         },
         setQueueAutoDrainSuppressed: (suppressed: boolean) => {
-          updateThreadState(threadId, () => ({ queueAutoDrainSuppressed: suppressed }))
+          // Editing, a guide fallback and old async uploads cannot lift a failure pause.
+          updateThreadState(threadId, state =>
+            !suppressed && state.repetitionPause ? {} : { queueAutoDrainSuppressed: suppressed }
+          )
+        },
+        resumeRepetitionQueue: (pause) => {
+          updateThreadState(threadId, state => {
+            if (pause !== state.repetitionPause) return {}
+            return {
+              queueAutoDrainSuppressed: false,
+              repetitionPause: undefined,
+              ...(state.error === pause.reason && { error: null, errorDetail: null })
+            }
+          })
         },
         recordCompactTurnOutcome: (userMessageId, outcome) => {
           recordCompactTurnOutcome(threadId, userMessageId, outcome)

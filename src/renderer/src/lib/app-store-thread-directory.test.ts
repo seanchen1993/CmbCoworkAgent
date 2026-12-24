@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ThreadSummaryPage } from "../../../main/types"
 import type { Thread } from "../types"
+import { useChatVisits } from "./chat-visits"
 import {
   admitSidebarThread,
   adoptThreadSearchSummary,
@@ -891,6 +892,7 @@ describe("app startup destination", () => {
   })
 
   it.each([true, false])("keeps anonymous startup usable with empty directory %s", async (empty) => {
+    useChatVisits.setState({ session: undefined, visits: [] })
     const { sidebarPreferences, preferences, sidebarPage, rememberSidebarChat } = sidebar([])
     sidebarPreferences.mockResolvedValue({ ...preferences, temporary: true, lastChat: undefined })
     sidebarPage.mockResolvedValue(createPage(empty ? [] : [createThread("a")]))
@@ -898,6 +900,10 @@ describe("app startup destination", () => {
     try {
       await initializeStartupWorkspace(() => true)
       expect(useAppStore.getState().currentThreadId).toBe(empty ? "new" : "a")
+      expect(useChatVisits.getState().visits).toEqual([])
+      await useAppStore.getState().selectThread(empty ? "new" : "a")
+      await Promise.resolve()
+      expect(useChatVisits.getState().visits.map(row => row.id)).toEqual([empty ? "new" : "a"])
       expect(rememberSidebarChat).not.toHaveBeenCalled()
     } finally {
       stop?.()

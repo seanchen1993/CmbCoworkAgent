@@ -4,6 +4,7 @@ import type { TraceCollectorOptions } from "./collector"
 import {
   createTraceCollectorSafely,
   finishTraceInBackground,
+  recordDiscardedUsage,
   runTraceSideEffect,
   type TraceCollector
 } from "./collector"
@@ -286,6 +287,13 @@ export class SoloTaskTraceManager {
   /** True after child middleware observed the owner, including while deferred finish is pending. */
   hasCapturedTask(ownerId: string | undefined): boolean {
     return Boolean(ownerId && this.observedOwnerIds.has(ownerId))
+  }
+
+  recordDiscardedUsage(ownerId: string, usage: Parameters<typeof recordDiscardedUsage>[1]): boolean {
+    const entry = this.active.get(ownerId)
+    if (!entry) return false
+    recordDiscardedUsage(entry.tracer, usage)
+    return true
   }
 
   /**

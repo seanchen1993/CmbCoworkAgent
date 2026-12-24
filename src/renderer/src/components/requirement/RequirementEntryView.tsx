@@ -1,12 +1,13 @@
+import { DraftWorkspacePicker } from "./DraftWorkspacePicker"
 import type { RequirementConversationIntent } from "@/lib/requirement-product-store"
 import type { RequirementDomainSelection } from "@/api/leanstar-requirements"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { NewRequirementDialog } from "./NewRequirementDialog"
 import type { UploadSource } from "./NewRequirementDialog"
 import {
   RequirementQuickStartDialog,
-  REQUIREMENT_QUICK_START_EVENT,
+  RequirementQuickStartLinks,
   type RequirementQuickStartSelection
 } from "./RequirementQuickStartDialog"
 import {
@@ -14,6 +15,9 @@ import {
   type QuickStartPreparedInput
 } from "./RequirementQuickStartPreparationDialog"
 import { RequirementConversationView } from "./RequirementConversationView"
+import { ChatContainer } from "@/components/chat/ChatContainer"
+import { useProductModeController } from "./useProductModeController"
+import { NewRequirementChatWelcome } from "./NewRequirementChatWelcome"
 import { RequirementHistoryView } from "./RequirementHistoryView"
 import {
   REQUIREMENT_SPACE_STATUS_GROUPS,
@@ -30,13 +34,15 @@ import { SystemSelectionDialog } from "./SystemSelectionDialog"
 import { RequirementWorkDirDialog } from "./RequirementWorkDirPicker"
 import {
   fromPersistedRequirement,
+  getAssignedRequirementSystem,
   getRequirementThreadIds,
   getRequirementConversationThreadIds,
   sortRequirementsByUpdatedAt,
   type RequirementRecord
 } from "./requirement-data"
 import { ensureRequirementSessionCapabilities } from "./requirement-session-capabilities"
-import { createRequirementWithSkills } from "./requirement-creation"
+import { createRequirementWithSkills, ensureProductDraftSkill } from "./requirement-creation"
+import { useThreadContext, useThreadStateSelector, type ThreadState } from "@/lib/thread-context"
 import {
   getRequirementSystemName,
   getSelectedRequirementSystem,
@@ -45,6 +51,8 @@ import {
 import { useAppStore } from "@/lib/store"
 import {
   getRequirementSettings,
+  getRequirementRelations,
+  storeRequirementTopics,
   updateRequirementSettings,
   setRequirementNavigation,
   removeRequirementRelations,
@@ -73,6 +81,7 @@ import {
   type KanbanTroopNode,
   type RichComponent
 } from "@/api/leanstar-requirements"
+import { leafTroops } from "@/lib/requirement-organization-tree"
 import {
   buildRequirementDevelopmentPrompt,
   findRequirementDevelopmentThreads,
@@ -90,7 +99,7 @@ import {
   shouldAutoOpenRequirementQuickStart
 } from "./requirement-persona"
 
-type EntryScreen = "history" | "system" | "conversation" | "space-detail"
+type EntryScreen = "init" | "history" | "system" | "conversation" | "space-detail"
 
 const REMOTE_LIST_SELECTION_KEY = "requirement:remote-list-selection"
 const REQUIREMENT_LIST_SELECTION_KEY = "requirement:list-selection"
@@ -214,33 +223,71 @@ function fromRequirementSpaceItem(
   }
 }
 
-function leafTroops(roots: KanbanTroopNode[]): KanbanTroopNode[] {
-  const visit = (nodes: KanbanTroopNode[]): KanbanTroopNode[] =>
-    nodes.flatMap((node) => {
-      const children = node.subOrganizationWithSpaces ?? []
-      return children.length ? visit(children) : node.deptCode ? [node] : []
-    })
-  return roots.flatMap((root) => visit(root.subOrganizationWithSpaces ?? []))
-}
+const selectHasUserMessage = (state: ThreadState): boolean => state.messages.some((message) => message.role === "user")
 
 export function RequirementEntryView({
-  onListVisibilityChange
+  onListVisibilityChange,
+  onRequirementsChange,
+  sidebarUpdate,
+  onSidebarUpdateConsumed,
+  onActiveThreadChange,
+  initialRequirements = null,
+  loadLocalRequirements,
+  initialSourceFilter = "local",
+  openCreateOnMount = false
 }: {
   onListVisibilityChange?: (visible: boolean) => void
+  onRequirementsChange?: (requirements: RequirementRecord[]) => void
+  sidebarUpdate?: { requirement: RequirementRecord; deletedThreadId?: string } | null
+  onSidebarUpdateConsumed?: () => void
+  onActiveThreadChange?: (threadId: string | null) => void
+  initialRequirements?: RequirementRecord[] | null
+  loadLocalRequirements?: (load: () => Promise<RequirementRecord[]>) => Promise<RequirementRecord[]>
+  initialSourceFilter?: "local" | "space"
+  openCreateOnMount?: boolean
 }): React.JSX.Element {
-  const [screen, setScreen] = useState<EntryScreen>("history")
+  const navigation = useRequirementProductStore((state) => state.navigation)
+  const [screen, setScreen] = useState<EntryScreen>(openCreateOnMount && !navigation ? "init" : "history")
+  const [initThreadId, setInitThreadId] = useState<string | null>(null)
+  const [initError, setInitError] = useState(false)
+  const [initAttempt, setInitAttempt] = useState(0)
+  const [skillAttempt, setSkillAttempt] = useState(0)
+  const [skillError, setSkillError] = useState(false)
+  const [skillReadyThreadId, setSkillReadyThreadId] = useState<string | null>(null)
+  const initThreadRef = useRef<{ id?: string; cancelled: boolean; attached: boolean; preparing: boolean } | null>(null)
+  const [draftWorkDir, setDraftWorkDir] = useState<string | null>(null)
+  const [draftWorkspacePreparing, setDraftWorkspacePreparing] = useState(false)
+  useEffect(() => {
+    if (screen !== "init") return
+    let cancelled = false
+    void window.api.requirements.getWorkDir().then(path => {
+      if (!cancelled && path) setDraftWorkDir(current => current ?? path)
+    }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [screen])
+  const initHasUserMessage = useThreadStateSelector(screen === "init" ? initThreadId : null, selectHasUserMessage)
+  useEffect(() => {
+    if (screen === "init" && initThreadRef.current?.attached && initHasUserMessage) setScreen("conversation")
+  }, [screen, initHasUserMessage])
   const [selectedRequirement, setSelectedRequirement] = useState<RequirementRecord | null>(null)
   const [selectedRequirementThreadId, setSelectedRequirementThreadId] = useState<string | null>(
     null
   )
+  useEffect(() => {
+    onActiveThreadChange?.(screen === "conversation" ? selectedRequirementThreadId : null)
+  }, [onActiveThreadChange, screen, selectedRequirementThreadId])
   const openRequirementRequestRef = useRef(0)
   const [draftPrefill, setDraftPrefill] = useState<{ threadId: string; prompt: string } | null>(null)
   const consumeDraftPrefill = useCallback(() => setDraftPrefill(null), [])
   const ensuringThread = useRef(new Map<string, Promise<{ requirement: RequirementRecord; threadId: string }>>())
   const [autoGeneratePrd, setAutoGeneratePrd] = useState(false)
   const [decideWithoutQuestions, setDecideWithoutQuestions] = useState(false)
-  const [requirements, setRequirements] = useState<RequirementRecord[]>([])
-  const [requirementsLoaded, setRequirementsLoaded] = useState(false)
+  const [requirements, setRequirements] = useState<RequirementRecord[]>(() => initialRequirements ?? [])
+  const [requirementsLoaded, setRequirementsLoaded] = useState(initialRequirements !== null)
+  const personaAutoChecked = useRef(false)
+  useEffect(() => {
+    if (requirementsLoaded) onRequirementsChange?.(requirements.filter((item) => item.origin !== "space"))
+  }, [onRequirementsChange, requirements, requirementsLoaded])
   const [requirementSpaceLoading, setRequirementSpaceLoading] = useState(false)
   const [requirementSpaceTotal, setRequirementSpaceTotal] = useState(0)
   const [requirementSpaceError, setRequirementSpaceError] = useState<string | null>(null)
@@ -262,16 +309,16 @@ export function RequirementEntryView({
   const sourceFilter = useRequirementStore((state) => state.listSourceFilter)
   const setSourceFilter = useRequirementStore((state) => state.setListSourceFilter)
   useEffect(() => {
-    setSourceFilter("local")
-  }, [setSourceFilter])
+    setSourceFilter(initialSourceFilter)
+  }, [initialSourceFilter, setSourceFilter])
   const [currentUser, setCurrentUser] = useState<CurrentRequirementUser | null>(null)
   const [currentUserOriginOrgId, setCurrentUserOriginOrgId] = useState("")
   const [userInfoLoaded, setUserInfoLoaded] = useState(false)
   const [currentUserOrgName, setCurrentUserOrgName] = useState("")
   const requirementSpaceLoadedRef = useRef(false)
   const spaceTreeAttemptRef = useRef(false)
-  const [spaceOrganizationTree, setSpaceOrganizationTree] = useState<KanbanTroopNode[]>([])
-  const spaceNamespaces = useMemo(() => leafTroops(spaceOrganizationTree), [spaceOrganizationTree])
+  const [{ roots: spaceOrganizationTree, leaves: spaceNamespaces }, setSpaceOrganization] =
+    useState<{ roots: KanbanTroopNode[]; leaves: KanbanTroopNode[] }>({ roots: [], leaves: [] })
   const [selectedSpaceOrgId, setSelectedSpaceOrgId] = useState("")
   const [spaceTreeLoading, setSpaceTreeLoading] = useState(false)
 
@@ -314,56 +361,110 @@ export function RequirementEntryView({
   const [pendingDevelopmentRequirement, setPendingDevelopmentRequirement] =
     useState<RequirementRecord | null>(null)
   const [newRequirementSource, setNewRequirementSource] = useState<UploadSource>("file")
-  const [quickStartPreparation, setQuickStartPreparation] = useState<{
-    source: "file" | "link"
-    target: "design" | "development"
-  } | null>(null)
+  const [quickStartPreparation, setQuickStartPreparation] = useState<"design" | "development" | null>(null)
   const setSelectedSystemId = useRequirementStore((state) => state.setSelectedSystemId)
   const setSystemList = useRequirementStore((state) => state.setSystemList)
   const draftSystem = useRequirementStore(() => getSelectedRequirementSystem(draftSystemId))
   const createThread = useAppStore((state) => state.createThread)
+  const threadContext = useThreadContext()
   const deleteThread = useAppStore((state) => state.deleteThread)
   const selectThread = useAppStore((state) => state.selectThread)
   const setShowHarnessBoardView = useAppStore((state) => state.setShowHarnessBoardView)
 
   useEffect(() => {
-    onListVisibilityChange?.(screen === "history")
-  }, [onListVisibilityChange, screen])
+    if (screen !== "init" || navigation) return
+    const draft: NonNullable<typeof initThreadRef.current> = { cancelled: false, attached: false, preparing: false }
+    initThreadRef.current = draft
+    setInitThreadId(null)
+    setInitError(false)
+    let selected = false
+    void createThread(
+      { title: "新需求草稿", productDraftInit: true, workspacePath: null },
+      { preserveView: true, selectIf: () => (selected = !draft.cancelled && !useRequirementProductStore.getState().navigation) }
+    )
+      .then(async (thread) => {
+        if (!selected || draft.cancelled) {
+          await deleteThread(thread.thread_id)
+          return
+        }
+        draft.id = thread.thread_id
+        setInitThreadId(thread.thread_id)
+      })
+      .catch((error) => {
+        if (!draft.cancelled) {
+          if (draft.id) {
+            void deleteThread(draft.id).catch(console.warn)
+            draft.id = undefined
+          }
+          setInitError(true)
+          toast.error(error instanceof Error ? error.message : "初始化需求会话失败")
+        }
+      })
+    return () => {
+      draft.cancelled = true
+      if (initThreadRef.current === draft) initThreadRef.current = null
+      if (draft.id && !draft.attached && !draft.preparing) void deleteThread(draft.id).catch(console.warn)
+    }
+  }, [createThread, deleteThread, screen, navigation, initAttempt])
 
   useEffect(() => {
-    const openQuickStart = (): void => setQuickStartDialogOpen(true)
-    window.addEventListener(REQUIREMENT_QUICK_START_EVENT, openQuickStart)
-    return () => window.removeEventListener(REQUIREMENT_QUICK_START_EVENT, openQuickStart)
-  }, [])
+    const draft = initThreadRef.current
+    if (screen !== "init" || navigation || !initThreadId || draft?.id !== initThreadId) return
+    let cancelled = false
+    setSkillError(false)
+    // Show the composer first; the market request must not block typing.
+    void ensureProductDraftSkill().then(skill => {
+      if (cancelled || draft.cancelled) return
+      if (!threadContext.getThreadState(initThreadId).draftSkill) threadContext.getThreadActions(initThreadId).setDraftSkill(skill)
+      setSkillReadyThreadId(initThreadId)
+    }).catch(error => {
+      if (cancelled || draft.cancelled) return
+      setSkillError(true)
+      toast.error(error instanceof Error ? error.message : "初始化需求技能失败")
+    })
+    return () => { cancelled = true }
+  }, [screen, navigation, initThreadId, threadContext, skillAttempt])
+
+  useEffect(() => {
+    onListVisibilityChange?.(screen === "history" || screen === "init" || screen === "conversation")
+  }, [onListVisibilityChange, screen])
 
   const loadRequirements = useCallback(async (): Promise<RequirementRecord[]> => {
     // 需求列表与系统列表并行加载，互不影响
     // 系统列表加载后缓存到 store，SystemSelectionDialog 打开时若已有数据则跳过请求
+    const accountRevision = useAppStore.getState().accountRevision
     const systemsPromise = window.api.design
       .listSystems()
       .then((systems) => {
-        setSystemList(systems)
+        if (useAppStore.getState().accountRevision === accountRevision) setSystemList(systems)
       })
       .catch((error: unknown) => {
         console.error("加载系统列表失败", error)
       })
 
+    const knownTopicIds = new Set(Object.entries(getRequirementRelations().requirements)
+      .filter(([, relation]) => relation.topic !== undefined).map(([id]) => id))
     const [persistedRequirements] = await Promise.all([
-      window.api.requirements.list(),
+      window.api.requirements.list([...knownTopicIds]),
       systemsPromise
     ])
+    // 历史版本只在需求目录索引中记录专题：缺少本地映射时迁移一次。
+    if (Array.isArray(persistedRequirements)) {
+      const domainHistory = getRequirementSettings().domainHistory ?? []
+      await storeRequirementTopics(persistedRequirements.filter((item) => item?.domainIndexManaged && !knownTopicIds.has(item.reqId)).map((item) => ({
+        reqId: item.reqId,
+        epicRequirementCode: item.epicRequirementCode,
+        epicRequirementTitle: item.epicRequirementTitle || domainHistory.find((entry) => entry.epicRequirementCode === item.epicRequirementCode &&
+          (entry.domain.id === item.systemId || entry.domain.type === "IT_GROUP" || entry.domain.type === "TROOP"))?.epicRequirementTitle
+      })), true)
+    }
     // 逐项容错：某条数据异常时跳过，避免整列加载失败
-    const domainHistory = getRequirementSettings().domainHistory ?? []
+    const relations = getRequirementRelations().requirements
     const validRequirements = Array.isArray(persistedRequirements)
       ? persistedRequirements.flatMap((item) => {
           try {
-            const savedDomain = domainHistory.find(
-              (entry) => entry.epicRequirementCode === item.epicRequirementCode &&
-                (entry.domain.id === item.systemId || entry.domain.type === "IT_GROUP" || entry.domain.type === "TROOP")
-            )
-            const systemName = item.epicRequirementCode
-              ? item.epicRequirementTitle || savedDomain?.epicRequirementTitle || item.epicRequirementCode
-              : getRequirementSystemName(item.systemId)
+            const topic = relations[item.reqId]?.topic
+            const systemName = topic?.epicRequirementTitle || topic?.epicRequirementCode || getRequirementSystemName(item.systemId)
             return [fromPersistedRequirement(item, systemName)]
           } catch (error) {
             console.error("解析需求项失败，已跳过", item?.reqId, error)
@@ -414,7 +515,7 @@ export function RequirementEntryView({
         if (cancelled) return
         const roots = tree.kanbanUserOrgList ?? []
         const accessible = leafTroops(roots)
-        setSpaceOrganizationTree(roots)
+        setSpaceOrganization({ roots, leaves: accessible })
         setSelectedSpaceOrgId((current) =>
           accessible.some((node) => node.deptCode === current)
             ? current
@@ -542,7 +643,16 @@ export function RequirementEntryView({
     sourceFilter
   ])
 
-  const startNewRequirement = (source: UploadSource = "file"): void => {
+  const startNewRequirement = useCallback((source: UploadSource = "file"): void => {
+    if (openCreateOnMount) {
+      if (screen !== "init") {
+        ++openRequirementRequestRef.current
+        setInitThreadId(null)
+        setDraftWorkspacePreparing(false)
+        setScreen("init")
+      }
+      return
+    }
     setNewRequirementSource(source)
     const { selectedSystemId, systemList } = useRequirementStore.getState()
     const selectedSystem = systemList.find((system) => system.id === selectedSystemId)
@@ -556,7 +666,14 @@ export function RequirementEntryView({
     setDraftDomainSelection(domainSelection)
     setSystemDialogOpen(needsSystemSelection)
     setRequirementDialogOpen(!needsSystemSelection)
-  }
+  }, [openCreateOnMount, screen])
+
+  useEffect(() => {
+    if (!requirementsLoaded || screen !== "history" || initialSourceFilter !== "local" || openCreateOnMount) return
+    if (!useProductModeController.getState().openPrdCreate) return
+    useProductModeController.setState({ openPrdCreate: false })
+    startNewRequirement()
+  }, [requirementsLoaded, screen, initialSourceFilter, openCreateOnMount, startNewRequirement])
 
   const createRemoteRequirement = async (feature: RemoteFeature): Promise<void> => {
     const url = feature.reqDocUrl?.match(/https?:\/\/[^\s)\]]+/)?.[0]
@@ -595,24 +712,17 @@ export function RequirementEntryView({
     setAutoGeneratePrd(true)
   }
 
-  const selectQuickStartSource = (selection: RequirementQuickStartSelection): void => {
-    if (selection.target === "space") {
-      setSourceFilter("space")
+  const selectQuickStartSource = (target: RequirementQuickStartSelection): void => {
+    if (target === "prd" || target === "space") {
+      useProductModeController.getState().selectProductModeTab(target === "prd" ? "local" : "space", target === "prd")
       return
     }
-    if (
-      (selection.source === "file" || selection.source === "link") &&
-      (selection.target === "design" || selection.target === "development")
-    ) {
-      setQuickStartPreparation({ source: selection.source, target: selection.target })
-      return
-    }
-    startNewRequirement("text")
+    setQuickStartPreparation(target)
   }
 
   const completeQuickStart = async (
     prepared: QuickStartPreparedInput,
-    target: "design" | "development" = quickStartPreparation?.target ?? "development",
+    target: "design" | "development" = quickStartPreparation ?? "development",
     onDesignCreated?: (snapshot: Awaited<ReturnType<typeof createPromptDesignSession>>, prompt: string) => Promise<void>,
     linkedRequirementId?: string,
     requirementWorkspace: DesignRequirementWorkspace = { source: "last-work-dir" }
@@ -747,17 +857,34 @@ export function RequirementEntryView({
   }
 
   const replaceRequirement = useCallback((requirement: RequirementRecord): void => {
+    // These records are JSON data returned by explicit disk/status syncs, not stream tokens.
+    let serialized: string | undefined
+    const unchanged = (current: RequirementRecord): boolean =>
+      current === requirement || JSON.stringify(current) === (serialized ??= JSON.stringify(requirement))
     setRequirements((current) => {
       const existingIndex = current.findIndex((item) => item.id === requirement.id)
       if (existingIndex >= 0) {
+        if (unchanged(current[existingIndex])) return current
         const next = [...current]
         next[existingIndex] = requirement
         return sortRequirementsByUpdatedAt(next)
       }
       return sortRequirementsByUpdatedAt([...current, requirement])
     })
-    setSelectedRequirement((current) => (current?.id === requirement.id ? requirement : current))
+    setSelectedRequirement((current) => current?.id === requirement.id && !unchanged(current) ? requirement : current)
   }, [])
+
+  useEffect(() => {
+    if (!sidebarUpdate) return
+    replaceRequirement(sidebarUpdate.requirement)
+    const deletedId = sidebarUpdate.deletedThreadId
+    const activeId = screen === "conversation" ? selectedRequirementThreadId : screen === "init" ? initThreadId : null
+    onSidebarUpdateConsumed?.()
+    if (deletedId && deletedId === activeId) {
+      onActiveThreadChange?.(null)
+      useProductModeController.getState().selectProductModeTab("create")
+    }
+  }, [sidebarUpdate, replaceRequirement, selectedRequirementThreadId, initThreadId, screen, onSidebarUpdateConsumed, onActiveThreadChange])
 
   const startSpaceRequirementDevelopment = useCallback(
     async (requirement: RequirementRecord, selectedWorkDir?: string): Promise<boolean> => {
@@ -877,8 +1004,9 @@ export function RequirementEntryView({
       await ensureRequirementSessionCapabilities()
       const thread = await createThread(
         {
-          title: `PRD 沟通 · ${requirement.title}`,
+          title: requirement.title,
           requirementId: requirement.id,
+          ...(requirement.creationEntry === "draft" ? { requirementSkillPolicy: "all" } : {}),
           allowedSkillNames: requirement.allowedSkillNames,
           requirementTitle: requirement.title,
           requirementSystem: requirement.system,
@@ -886,7 +1014,7 @@ export function RequirementEntryView({
           requirementSourceName: requirement.sourceName,
           ...(requirement.requirementPath ? { workspacePath: requirement.requirementPath } : {})
         },
-        { preserveView: true }
+        { preserveView: true, selectIf: () => false }
       )
       const result = await window.api.requirements.attachThread({
         reqId: requirement.id,
@@ -950,59 +1078,67 @@ export function RequirementEntryView({
   }, [ensureRequirementThread, replaceRequirement, selectThread])
 
   useEffect(() => {
+    if (requirementsLoaded) return
     let cancelled = false
-    void loadRequirements()
+    void (loadLocalRequirements ? loadLocalRequirements(loadRequirements) : loadRequirements())
       .then((nextRequirements) => {
         if (cancelled) return
         setRequirements(nextRequirements)
-        const navigation = useRequirementProductStore.getState().navigation
-        if (navigation?.target === "remote") setSourceFilter("local")
-        const returnRequirementId =
-          navigation?.target === "requirement" ? navigation.requirementId : null
-        const returningToSpaceRequirement = returnRequirementId?.startsWith("space:") ?? false
-        if (returnRequirementId) {
-          setRequirementListSelection((current) =>
-            returningToSpaceRequirement
-              ? { ...current, spaceId: returnRequirementId }
-              : { ...current, localId: returnRequirementId }
-          )
-        }
-        if (returningToSpaceRequirement) setSourceFilter("space")
-        else setRequirementNavigation(null)
-        const initialRequirement =
-          returnRequirementId && !returningToSpaceRequirement
-            ? (nextRequirements.find((item) => item.id === returnRequirementId) ?? null)
-            : null
-        if (returnRequirementId && !returningToSpaceRequirement && !initialRequirement) {
-          toast.error("未找到关联的需求会话")
-        }
-        if (initialRequirement) {
-          setSourceFilter("local")
-          const target = navigation?.target === "requirement" ? navigation : undefined
-          void openRequirement(initialRequirement, target?.threadId, target)
-        }
-        if (
-          !returnRequirementId &&
-          shouldAutoOpenRequirementQuickStart(
-            nextRequirements.length,
-            readStoredRequirementPersona()
-          )
-        ) {
-          setQuickStartDialogOpen(true)
-        }
-        setRequirementsLoaded(true)
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          toast.error(error instanceof Error ? error.message : "加载需求历史失败")
-          setRequirementsLoaded(true)
-        }
+        if (!cancelled) toast.error(error instanceof Error ? error.message : "加载需求历史失败")
       })
-    return () => {
-      cancelled = true
-    }
-  }, [loadRequirements, openRequirement, setSourceFilter])
+      .finally(() => {
+        if (!cancelled) setRequirementsLoaded(true)
+      })
+    return () => { cancelled = true }
+  }, [loadRequirements, loadLocalRequirements, requirementsLoaded])
 
+  useEffect(() => {
+    if (!requirementsLoaded || personaAutoChecked.current) return
+    personaAutoChecked.current = true
+    if (!useRequirementProductStore.getState().navigation &&
+        shouldAutoOpenRequirementQuickStart(requirements.filter(item => item.origin !== "space").length, readStoredRequirementPersona())) {
+      setQuickStartDialogOpen(true)
+    }
+  }, [requirementsLoaded, requirements])
+
+  useEffect(() => () => { ++openRequirementRequestRef.current }, [])
+
+  useEffect(() => {
+    if (!requirementsLoaded || !navigation) return
+    if (navigation.target === "remote") {
+      ++openRequirementRequestRef.current
+      setSourceFilter("local")
+      setScreen("history")
+      setRequirementNavigation(null)
+      return
+    }
+    if (navigation.target !== "requirement") return
+    const id = navigation.requirementId
+    const returningToSpace = id.startsWith("space:")
+    setRequirementListSelection((current) => returningToSpace
+      ? { ...current, spaceId: id }
+      : { ...current, localId: id })
+    setSourceFilter(returningToSpace ? "space" : "local")
+    const requirement = sidebarUpdate?.requirement.id === id
+      ? sidebarUpdate.requirement
+      : requirements.find((item) => item.id === id)
+    if (!requirement && returningToSpace) {
+      ++openRequirementRequestRef.current
+      if (screen !== "history" || sourceFilter !== "space") requirementSpaceLoadedRef.current = false
+      setScreen("history")
+      return // The space list request resolves this navigation.
+    }
+    setRequirementNavigation(null)
+    if (requirement) {
+      if (screen === "init") setScreen("history")
+      void openRequirement(requirement, navigation.threadId, navigation)
+    } else {
+      toast.error("未找到关联的需求会话")
+      setScreen("history")
+    }
+  }, [navigation, requirementsLoaded, requirements, screen, sourceFilter, openRequirement, setSourceFilter, sidebarUpdate])
 
   const designSpaceRequirement = useCallback(
     async (requirement: RequirementRecord, suppliedContent?: string): Promise<void> => {
@@ -1179,6 +1315,7 @@ export function RequirementEntryView({
       if (!result.success || !result.requirement) {
         throw new Error(result.error || "更换需求系统失败")
       }
+      await storeRequirementTopics([{ reqId: requirement.id, ...domainSelection }])
       await Promise.allSettled(
         getRequirementThreadIds(requirement).map((threadId) =>
           useAppStore.getState().patchThreadMetadata(threadId, {
@@ -1195,12 +1332,77 @@ export function RequirementEntryView({
     }
   }
 
-  if (!requirementsLoaded) {
+  if (!requirementsLoaded && screen !== "init") {
     return <RequirementListLoading />
   }
 
   return (
     <>
+      {screen === "init" && (
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          {!initThreadId && <NewRequirementChatWelcome />}
+          {skillError && <button type="button" className="mx-auto mt-4 text-sm underline" onClick={() => setSkillAttempt(value => value + 1)}>技能准备失败，点击重试</button>}
+          {initError && <button type="button" className="mx-auto mt-4 text-sm underline" onClick={() => setInitAttempt(value => value + 1)}>初始化失败，点击重试</button>}
+          {initThreadId && <ChatContainer threadId={initThreadId} draftCreation={{
+            header: <NewRequirementChatWelcome centeredComposer />,
+            footer: <RequirementQuickStartLinks onSelect={selectQuickStartSource} />,
+            workspacePicker: <DraftWorkspacePicker threadId={initThreadId} parent={draftWorkDir} preparing={draftWorkspacePreparing} onParentSelected={(workDir) => setDraftWorkDir(workDir)} />,
+            submissionBlocked: draftWorkspacePreparing || !requirementsLoaded || skillReadyThreadId !== initThreadId,
+            resolveSubmitWorkspace: async () => {
+              const draft = initThreadRef.current
+              if (!draft || draft.id !== initThreadId || draft.cancelled) throw new Error("草稿会话已关闭")
+              const existingPath = threadContext.getThreadState(initThreadId).workspacePath
+              if (draft.attached && existingPath) return existingPath
+              if (draft.preparing) throw new Error("正在创建需求工作区")
+              if (!draftWorkDir) throw new Error("请先选择需求工作区")
+              const workDir = draftWorkDir
+              let createdId: string | null = null
+              draft.preparing = true
+              setDraftWorkspacePreparing(true)
+              try {
+                const system = useRequirementStore.getState().addCustomSystem("未分类需求")
+                const { requirement: persisted } = await createRequirementWithSkills({
+                  creationEntry: "draft",
+                  systemId: system.id,
+                  title: "新需求草稿",
+                  workDir,
+                  source: { type: "text", fileName: "", initialDescription: "" }
+                }, { draftSkillPrepared: true })
+                const created = fromPersistedRequirement(persisted, system.name)
+                createdId = created.id
+                if (draft.cancelled) throw new Error("草稿会话已关闭")
+                const boundPath = await window.api.workspace.set(initThreadId, created.requirementPath)
+                if (boundPath !== created.requirementPath) throw new Error("绑定需求工作区失败")
+                if (draft.cancelled) throw new Error("草稿会话已关闭")
+                const attached = await window.api.requirements.attachThread({ reqId: created.id, threadId: initThreadId })
+                if (!attached.success || !attached.requirement) throw new Error(attached.error || "绑定需求会话失败")
+                if (draft.cancelled) throw new Error("草稿会话已关闭")
+                const requirement = fromPersistedRequirement(attached.requirement, system.name)
+                const updatedThread = await window.api.threads.get(initThreadId).catch(console.warn)
+                if (draft.cancelled) throw new Error("草稿会话已关闭")
+                draft.attached = true
+                if (updatedThread) useAppStore.getState().addThreadSummary(updatedThread)
+                threadContext.getThreadActions(initThreadId).setWorkspacePath(boundPath)
+                replaceRequirement(requirement)
+                setSelectedRequirement(requirement)
+                setSelectedRequirementThreadId(initThreadId)
+                setAutoGeneratePrd(false)
+                return boundPath
+              } catch (error) {
+                if (createdId && !draft.attached) {
+                  await window.api.workspace.set(initThreadId, null).catch(() => undefined)
+                  await window.api.requirements.delete(createdId)
+                }
+                throw error
+              } finally {
+                draft.preparing = false
+                if (draft.cancelled && !draft.attached) await deleteThread(initThreadId).catch(console.warn)
+                if (initThreadRef.current === draft) setDraftWorkspacePreparing(false)
+              }
+            }
+          }} />}
+        </div>
+      )}
       {screen === "history" && (
         <RequirementHistoryView
           requirements={requirements}
@@ -1272,13 +1474,6 @@ export function RequirementEntryView({
             requirementSpaceLoadedRef.current = false
             setRequirementSpacePage(page)
           }}
-          onSourceFilterChange={(filter) => {
-            if (filter === "space") {
-              requirementSpaceLoadedRef.current = false
-              setRequirementSpacePage(0)
-            }
-            setSourceFilter(filter)
-          }}
           onNew={() => startNewRequirement()}
           onOpenRequirement={openRequirement}
           onDeleteRequirement={deleteRequirement}
@@ -1299,12 +1494,10 @@ export function RequirementEntryView({
         <RequirementConversationView
           requirement={selectedRequirement}
           selectedThreadId={selectedRequirementThreadId}
-          requirements={requirements}
           onSelectRequirement={openRequirement}
           onRequirementUpdated={replaceRequirement}
-          onDeleteRequirement={deleteRequirement}
+          onChangeRequirementSystem={setSystemChangeTarget}
           onBack={() => setScreen("history")}
-          onNew={() => startNewRequirement()}
           draftPrefill={draftPrefill}
           onConsumeDraftPrefill={consumeDraftPrefill}
           autoGeneratePrd={autoGeneratePrd}
@@ -1363,17 +1556,12 @@ export function RequirementEntryView({
       <RequirementQuickStartDialog
         open={quickStartDialogOpen}
         onOpenChange={setQuickStartDialogOpen}
-        onSelect={selectQuickStartSource}
       />
 
       {quickStartPreparation ? (
         <RequirementQuickStartPreparationDialog
-          source={quickStartPreparation.source}
-          target={quickStartPreparation.target}
-          onBack={() => {
-            setQuickStartPreparation(null)
-            setQuickStartDialogOpen(true)
-          }}
+          target={quickStartPreparation}
+          onBack={() => setQuickStartPreparation(null)}
           onPrepared={completeQuickStart}
         />
       ) : null}
@@ -1405,16 +1593,16 @@ export function RequirementEntryView({
 
       {systemChangeTarget ? (
         <SystemSelectionDialog
-          initialSystemId={systemChangeTarget.systemId}
+          initialSystemId={getAssignedRequirementSystem(systemChangeTarget) ? systemChangeTarget.systemId : null}
           onCancel={() => setSystemChangeTarget(null)}
           onConfirm={(systemId, domainSelection) => {
             void changeRequirementSystem(systemChangeTarget, systemId, domainSelection).catch(
               (error) => toast.error(error instanceof Error ? error.message : "更换需求系统失败")
             )
           }}
-          title="更换系统"
+          title={getAssignedRequirementSystem(systemChangeTarget) ? "更换系统" : "选择系统"}
           description={`为「${systemChangeTarget.title}」选择或输入新的系统。需求内容和关联会话会保留。`}
-          confirmLabel="确认更换"
+          confirmLabel={getAssignedRequirementSystem(systemChangeTarget) ? "确认更换" : "确认选择"}
         />
       ) : null}
 
@@ -1441,6 +1629,7 @@ export function RequirementEntryView({
           }}
         />
       )}
+
     </>
   )
 }

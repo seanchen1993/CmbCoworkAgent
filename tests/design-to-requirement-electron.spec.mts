@@ -139,7 +139,9 @@ try {
       import { ProductModeView } from "./src/renderer/src/components/requirement/ProductModeView"
       import { useProductModeController } from "./src/renderer/src/components/requirement/useProductModeController"
       useProductModeController.setState({ activeModeTab: "design", productNavigationVisible: false })
-      createRoot(document.getElementById("root")).render(<ProductModeView />)
+      createRoot(document.getElementById("root")).render(
+        <ProductModeView sidebarWidth={260} sidebarCollapsed={false} onSidebarResize={() => {}} />
+      )
     `
     },
     bundle: true,
@@ -158,10 +160,10 @@ try {
         setup(builder) {
           builder.onLoad({ filter: /\/lib\/store\.ts$/ }, () => ({
             contents: `
-          export const useAppStore = {
-            subscribe: () => () => {},
-            getState: () => ({ setMainView: () => {} })
-          }
+          const appState = { accountRevision: 0, setMainView: () => {} }
+          export const useAppStore = (selector) => selector(appState)
+          useAppStore.subscribe = () => () => {}
+          useAppStore.getState = () => appState
         `
           }))
           builder.onLoad({ filter: /\/ProductModeNavigation\.tsx$/ }, () => ({

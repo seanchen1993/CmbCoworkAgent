@@ -105,6 +105,8 @@ import {
   isAgentGraphRecursionLimit,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
+  configureRepetitionGuard,
+  getRepetitionGuard,
   type AgentRuntimeSettings
 } from "../shared/agent-runtime-limits"
 
@@ -353,6 +355,7 @@ import { onTurnFileCapturesRecovered } from "./services/turn-file-sidecars"
 import { ownsSideHistory } from "./ipc/btw-chat"
 import { registerWorkspaceFilePreviewHandlers } from "./ipc/file-preview"
 import { trackChatDocumentNavigation, trustedChatDocumentWindow } from "./ipc/chat-attachment-window"
+import { closeBrowserProfileImportWorker } from "./browser/chrome/browser-profile-import-worker-client"
 import { closeWorkspaceFilePreviewWorker } from "./workspace-file-preview/client"
 import { closeFileAttachmentParserWorker } from "./file-attachment-parser/client"
 import {
@@ -461,7 +464,8 @@ import { closeThreadMessageHydrationWorker } from "./thread-message-hydration/cl
 import { closeCheckpointRuntimeProjectionWorker } from "./checkpointer/runtime-projection-client"
 import { closeThreadMetadataHydrationWorker } from "./thread-metadata-hydration/client"
 import { closeAllWorkspaceFileScans } from "./workspace-file-scan/manager"
-import { stopAllWatching } from "./services/workspace-watcher"
+import { hasActiveWorkspaceWatcher, stopAllWatching } from "./services/workspace-watcher"
+import { configureWorkspaceThreadReaders } from "./services/workspace-thread-readers"
 import { closeLegacySubagentTranscriptMigrations } from "./legacy-subagent-migration/coordinator"
 import { closeSubagentTranscriptStartupWorker } from "./subagent-transcript-startup/client"
 import {
@@ -490,6 +494,8 @@ import {
   getOpenworkDir,
   getStartupView,
   getStoredAgentGraphRecursionLimit,
+  getStoredRepetitionGuard,
+  setStoredRepetitionGuard,
   getStoredAgentToolStrategy,
   getStoredModelRetrySettings,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
@@ -514,6 +520,7 @@ import { createManagedTransportAgentRunDelivery } from "./agent/managed-transpor
 import {
   configurePetWindow,
   createPetWindow,
+  consumePetDismissalWindowAllClosed,
   getPetWindowDebugInfo,
   markPetStartupReady,
   registerPetHandlers
@@ -1090,8 +1097,10 @@ if (browserNativeMessagingHostLaunch) {
   })
 
   app.whenReady().then(async () => {
+    configureWorkspaceThreadReaders(() => mainWindow, hasActiveWorkspaceWatcher)
     configureAgentGraphRecursionLimit(getStoredAgentGraphRecursionLimit())
     configureAgentToolStrategy(getStoredAgentToolStrategy())
+    configureRepetitionGuard(getStoredRepetitionGuard())
     configureWorkflowWorktreeTimeoutMinutes(getStoredWorkflowWorktreeTimeoutMinutes())
     configureWorkflowWorktreeRemoveTimeoutMinutes(getStoredWorkflowWorktreeRemoveTimeoutMinutes())
 
@@ -1415,6 +1424,12 @@ if (browserNativeMessagingHostLaunch) {
       return setStoredModelRetrySettings(value)
     })
 
+    ipcMain.handle("app:set-repetition-guard-enabled", (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id)
+        throw new Error("Agent runtime settings are only available to the main window")
+      return configureRepetitionGuard(setStoredRepetitionGuard(value))
+    })
+
     ipcMain.handle(AGENT_RUNTIME_SETTINGS_GET_CHANNEL, (event): AgentRuntimeSettings => {
       if (
         !mainWindow ||
@@ -1424,6 +1439,7 @@ if (browserNativeMessagingHostLaunch) {
         throw new Error("Agent runtime settings are only available to the main window")
       }
       return {
+        repetitionGuardEnabled: !!getRepetitionGuard(),
         recursionLimit: getAgentGraphRecursionLimit(),
         toolStrategy: getAgentToolStrategy(),
         workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
@@ -1790,6 +1806,7 @@ if (browserNativeMessagingHostLaunch) {
       platform: process.platform,
       pet: getPetWindowDebugInfo()
     })
+    if (consumePetDismissalWindowAllClosed() && !isAppQuitting()) return
     if (process.platform !== "darwin" || isAppQuitting()) {
       app.quit()
     }
@@ -1911,6 +1928,9 @@ if (browserNativeMessagingHostLaunch) {
         .catch((err) => console.warn("[Main] stop built-in robot error:", err)),
       stopAllLsp().catch((err) => console.warn("[Main] stopAllLsp error:", err)),
       closeRuntime().catch((err) => console.warn("[Main] closeRuntime error:", err)),
+      closeBrowserProfileImportWorker().catch((err) =>
+        console.warn("[Main] close browser profile import worker error:", err)
+      ),
       closeThreadSearchWorker(),
       closeDurableMessageSearchWorker(),
       closeThreadMessageHydrationWorker().catch((err) =>

@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Check, Copy, FilePlus2, FileText, Send, PanelsTopLeft } from "lucide-react"
 import type {
   LocalProductRequirementDetail,
   ProductRequirementDetail,
   ProductOperationCounts,
   ProductOperationsData,
-  ProductRankingMetric
+  ProductRankingMetric,
+  ProductCreationEntry
 } from "../../../../../shared/product-mode-operations"
 import { InfoHint } from "./dashboard-shared"
 
@@ -15,7 +16,9 @@ const DETAIL_PAGE_SIZE = 10
 const detailMetrics: ReadonlyArray<
   readonly [key: keyof ProductOperationCounts, label: string, explanation: string]
 > = [
-  ["created", "新建需求", "成功创建的本地需求数，按需求 ID 去重。"],
+  ["created", "新建需求", "成功创建的本地需求数，按需求 ID 去重。包含历史未记录入口的需求。"],
+  ["draftCreated", "草稿创建", "从创建草稿需求入口新建的需求数，按需求 ID 去重。"],
+  ["prdCreated", "PRD 创建", "从本地 PRD 需求入口新建的需求数，按需求 ID 去重。"],
   ["prd", "形成 PRD", "首次形成规范 PRD 的需求数，按需求 ID 去重。"],
   ["prototypes", "绑定原型", "绑定到需求的原型数，按原型 ID 去重。"],
   ["published", "发布到需求空间 3.0", "首次发布到需求空间 3.0 的需求数，按需求 ID 去重。"],
@@ -37,13 +40,25 @@ const count = (value: number): string => value.toLocaleString("zh-CN")
 const percent = (value: number | null): string =>
   value == null ? "—" : `${(value * 100).toFixed(1)}%`
 
+type CreationEntry = ProductCreationEntry | "unknown"
+const entryLabels: Record<CreationEntry, string> = {
+  draft: "草稿创建",
+  local: "PRD 创建",
+  unknown: "未记录"
+}
+const rowEntry = (row: ProductRequirementDetail): CreationEntry =>
+  isLocalRequirement(row) ? (row.creationEntry ?? "unknown") : "unknown"
+
+const splitCount = (value: number | undefined): string => (value == null ? "—" : count(value))
+
 function Stat({
   label,
   value,
   description,
   icon: Icon,
   color,
-  sub
+  sub,
+  breakdown
 }: {
   label: string
   value: number
@@ -51,6 +66,7 @@ function Stat({
   icon: typeof FileText
   color: string
   sub?: string
+  breakdown?: string
 }): React.JSX.Element {
   return (
     <div className="flex items-center gap-3 rounded-xl border border-border bg-card px-4 py-4">
@@ -66,6 +82,7 @@ function Stat({
           {count(value)}
           {sub && <span className="ml-2 text-xs font-normal text-muted-foreground">{sub}</span>}
         </div>
+        {breakdown && <div className="mt-1 text-[11px] text-muted-foreground">{breakdown}</div>}
       </div>
     </div>
   )
@@ -115,6 +132,7 @@ export function ProductModeOperationsPanel({
     )
   if (!data) return <div className="p-4 text-sm text-muted-foreground">暂无产品模式数据</div>
   const t = data.totals
+  const unclassified = t.created - t.draftCreated - t.prdCreated
   const users = data.usersByMetric[userMetric]
   const orgs = data.orgsByMetric[orgMetric]
   const currentUserPage = Math.min(userPage, Math.max(1, Math.ceil(users.length / PAGE_SIZE)))
@@ -123,6 +141,11 @@ export function ProductModeOperationsPanel({
   const maxOrg = orgs[0]?.count || 1
   return (
     <div className="space-y-5">
+      {t.draftCreated === undefined && (
+        <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          请重启应用加载创建入口统计。
+        </div>
+      )}
       <section className="space-y-3">
         <div className="text-sm font-semibold">需求产出</div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -132,6 +155,7 @@ export function ProductModeOperationsPanel({
             description="所选日期内成功创建的本地需求，按需求 ID 去重。"
             icon={FilePlus2}
             color="bg-blue-500"
+            breakdown={`草稿创建 ${splitCount(t.draftCreated)} · PRD 创建 ${splitCount(t.prdCreated)}${unclassified > 0 ? ` · 未记录 ${count(unclassified)}` : ""}`}
           />
           <Stat
             label="形成规范 PRD 的需求个数"
@@ -387,11 +411,19 @@ function RequirementDetailsTable(
     | { kind: "space"; rows: ProductRequirementDetail[] }
 ): React.JSX.Element {
   const local = props.kind === "local"
+  const [entryFilter, setEntryFilter] = useState<CreationEntry | "all">("all")
+  const rows = useMemo(
+    () =>
+      local && entryFilter !== "all"
+        ? props.rows.filter((row) => rowEntry(row) === entryFilter)
+        : props.rows,
+    [local, props.rows, entryFilter]
+  )
   const timeLabel = local ? "创建时间" : "最近操作时间"
   const labels = [
     local ? "创建时需求名称" : "需求名称",
     ...(local
-      ? ["形成 PRD", "发布至 3.0", "从本地进入设计", "从本地进入开发"]
+      ? ["创建入口", "形成 PRD", "发布至 3.0", "从本地进入设计", "从本地进入开发"]
       : ["从 3.0 进入设计", "从 3.0 进入开发"]),
     "绑定原型数",
     timeLabel,
@@ -400,13 +432,31 @@ function RequirementDetailsTable(
   ]
   return (
     <PaginatedDetailTable<ProductRequirementDetail>
+      key={entryFilter}
+      headerAction={
+        local ? (
+          <div className="flex flex-wrap gap-1" aria-label="筛选创建入口">
+            {(["all", "draft", "local", "unknown"] as const).map((entry) => (
+              <button
+                key={entry}
+                type="button"
+                aria-pressed={entryFilter === entry}
+                onClick={() => setEntryFilter(entry)}
+                className={`rounded-md px-2.5 py-1 text-[11px] ${entryFilter === entry ? "bg-primary/10 font-medium text-primary" : "text-muted-foreground hover:bg-muted"}`}
+              >
+                {entry === "all" ? "全部" : entryLabels[entry]}
+              </button>
+            ))}
+          </div>
+        ) : undefined
+      }
       title={local ? "本地需求明细" : "需求空间 3.0 明细"}
       description={`按${timeLabel}从新到旧排序。动作和原型数仅统计所选期间的记录。${
         local ? "未记录创建时间的需求排在末尾。" : "仅显示在应用内有操作记录的需求。"
       }`}
       columns={labels.map((label) => ({ label }))}
       sortedBy={timeLabel}
-      rows={props.rows}
+      rows={rows}
       rowKey={(row) => row.id}
       renderCells={(row) => (
         <>
@@ -423,6 +473,13 @@ function RequirementDetailsTable(
           </td>
           {isLocalRequirement(row) && (
             <>
+              <td className="px-3 py-2 whitespace-nowrap">
+                <span
+                  className={`rounded px-2 py-0.5 text-[11px] ${rowEntry(row) === "draft" ? "bg-blue-500/10 text-blue-600 dark:text-blue-400" : rowEntry(row) === "local" ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" : "bg-muted text-muted-foreground"}`}
+                >
+                  {entryLabels[rowEntry(row)]}
+                </span>
+              </td>
               <td className="px-3 py-2 whitespace-nowrap">{operationRecorded(row.prd)}</td>
               <td className="px-3 py-2 whitespace-nowrap">{operationRecorded(row.published)}</td>
             </>
@@ -487,7 +544,7 @@ function OperationsDetailTable({
             </td>
             {detailMetrics.map(([metric]) => (
               <td key={metric} className="px-3 py-2 tabular-nums">
-                {count(row[metric])}
+                {splitCount(row[metric])}
               </td>
             ))}
           </>
@@ -504,7 +561,8 @@ function PaginatedDetailTable<Row>({
   sortedBy,
   rows,
   rowKey,
-  renderCells
+  renderCells,
+  headerAction
 }: {
   title: string
   description: string
@@ -513,6 +571,7 @@ function PaginatedDetailTable<Row>({
   rows: readonly Row[]
   rowKey: (row: Row) => string
   renderCells: (row: Row) => React.ReactNode
+  headerAction?: React.ReactNode
 }): React.JSX.Element {
   const [page, setPage] = useState(1)
   const currentPage = Math.min(page, Math.max(1, Math.ceil(rows.length / DETAIL_PAGE_SIZE)))
@@ -522,9 +581,12 @@ function PaginatedDetailTable<Row>({
   )
   return (
     <section aria-label={title} className="rounded-xl border border-border bg-card">
-      <div className="space-y-1 p-4">
-        <h3 className="text-xs font-medium">{title}</h3>
-        <p className="text-[11px] text-muted-foreground">{description}</p>
+      <div className="flex flex-wrap items-center justify-between gap-2 p-4">
+        <div className="space-y-1">
+          <h3 className="text-xs font-medium">{title}</h3>
+          <p className="text-[11px] text-muted-foreground">{description}</p>
+        </div>
+        {headerAction}
       </div>
       <div className="overflow-x-auto">
         <table className="w-full text-xs">

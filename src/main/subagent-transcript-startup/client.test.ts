@@ -217,6 +217,32 @@ describe("subagent transcript startup worker", () => {
     expect(typeof message.content === "string" && message.content.length).toBeLessThan(1_000)
   }, 30_000)
 
+  it("resolves a known-empty read without a Worker and supersedes only its own scope", async () => {
+    const workers: FakeStartupWorker[] = []
+    const client = new SubagentTranscriptStartupClient(async () => {
+      const worker = new FakeStartupWorker()
+      workers.push(worker)
+      return worker as unknown as Worker
+    })
+    const first = client.read("old", { scope: "window:1" }).catch((error) => error)
+    const other = client.read("other", { scope: "window:2" }).catch((error) => error)
+    try {
+      while (workers.length < 2 || workers[1].postCount === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      await expect(client.read("empty", { scope: "window:1", knownEmpty: true })).resolves.toEqual({})
+      expect(await first).toBeInstanceOf(SubagentTranscriptStartupCancelledError)
+      expect(workers).toHaveLength(2)
+      expect(workers[1].terminated).toBe(false)
+      await expect(client.read("x".repeat(32_769), { knownEmpty: true })).rejects.toThrow("string limit")
+      await expect(client.read("empty", { knownEmpty: true, signal: AbortSignal.abort() }))
+        .rejects.toBeInstanceOf(SubagentTranscriptStartupCancelledError)
+    } finally {
+      await client.close()
+      await other
+    }
+  })
+
   it("cancels a superseded task read and releases its SQLite worker handle", async () => {
     const client = createClient(createDatabase())
     const first = client.read("huge", { scope: "window:1" })

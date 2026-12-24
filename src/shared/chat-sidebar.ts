@@ -2,12 +2,16 @@ import { isLocalWorkConversation, isRegularChatThread } from "./thread-search-sc
 import type { ThreadIncarnationSnapshot } from "./thread-incarnation"
 
 export const MAX_CHAT_PINS = 20
+export const RECENT_CHAT_LIMIT = 5
+// Even if every pin was opened last, retain five ordinary conversations.
+export const CHAT_HISTORY_LIMIT = MAX_CHAT_PINS + RECENT_CHAT_LIMIT
 export type SidebarSort = "created" | "updated"
 export interface SidebarCursor {
   time: number
   id: string
 }
 export interface SidebarQuery {
+  mode?: "product"
   sort: SidebarSort
   before?: SidebarCursor
   ids?: string[]
@@ -44,6 +48,7 @@ export interface SidebarPreferences {
   temporary: boolean
   unavailable?: boolean
   lastChat?: SidebarIdentity
+  recent?: SidebarIdentity[]
   revision: number
   sort: SidebarSort
   pins: SidebarIdentity[]
@@ -69,6 +74,11 @@ export function sidebarWorkBinding(metadata?: Record<string, unknown>) {
 export function isSidebarChat(id: string, metadata: Record<string, unknown>) {
   const row = { thread_id: id, metadata }
   return isRegularChatThread(row) && (!metadata.botId || isLocalWorkConversation(row))
+}
+
+export function isProductSidebarChat(id: string, metadata: Record<string, unknown>) {
+  return typeof metadata.requirementId === "string" && Boolean(metadata.requirementId.trim()) &&
+    metadata.productDraftInit !== true && isSidebarChat(id, { ...metadata, requirementId: undefined })
 }
 
 const encoder = new TextEncoder()
@@ -112,6 +122,8 @@ export function changePinOrder(
 
 export const SIDEBAR_EXACT_FIELDS = [
   "cmb_thread_incarnation",
+  "productDraftInit",
+  "requirementId",
   "workspacePath",
   "botId",
   "botHostId",
