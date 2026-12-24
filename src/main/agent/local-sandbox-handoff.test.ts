@@ -59,10 +59,12 @@ describe("LocalSandbox execute handoff", () => {
       [
         'const fs = require("node:fs")',
         'fs.appendFileSync("launches", process.pid + "\\n")',
+        'fs.writeFileSync("generated.txt", "building")',
         'console.log("phase-before")',
         "const keepAlive = setInterval(() => {",
         '  if (!fs.existsSync("release")) return',
         "  clearInterval(keepAlive)",
+        '  fs.writeFileSync("generated.txt", "finished")',
         '  console.log("phase-after", process.pid)',
         "}, 25)",
         ""
@@ -80,6 +82,7 @@ describe("LocalSandbox execute handoff", () => {
     if (command.status !== "background") throw new Error(command.result.output)
     const { taskId } = command
     expect(command.output).toContain(taskId)
+    expect(command.output).toContain("before relying on generated files")
     expect(LocalSandbox.hasActiveBackgroundTasks(sandbox.runId)).toBe(true)
     expect(sandbox.getTaskOutput(taskId)).toBeNull()
     expect(sandbox.getTaskOutput(taskId, ownerId)).toMatchObject({ completed: false })
@@ -98,6 +101,7 @@ describe("LocalSandbox execute handoff", () => {
       { timeout: 10_000 }
     )
     const firstLaunch = (await readFile(path.join(root, "launches"), "utf8")).trim()
+    expect(await sandbox.read("generated.txt")).toContain("building")
     const terminal = sandbox.waitForTaskOutput(taskId, { ownerId, timeoutMs: 15_000 })
     originTurn.abort()
 
@@ -109,6 +113,7 @@ describe("LocalSandbox execute handoff", () => {
     if (!("result" in result)) throw new Error(result.status)
     expect(result.result.output).toContain("phase-before")
     expect(result.result.output).toContain("phase-after " + firstLaunch)
+    expect(await sandbox.read("generated.txt")).toContain("finished")
     expect((await readFile(path.join(root, "launches"), "utf8")).trim()).toBe(firstLaunch)
     await expect(sandbox.execute("node --version")).resolves.toMatchObject({ exitCode: 0 })
     await vi.waitFor(() => expect(LocalSandbox.hasActiveBackgroundTasks(sandbox.runId)).toBe(false))

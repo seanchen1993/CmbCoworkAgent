@@ -77,8 +77,13 @@ function createHarness() {
     create: (queueId: string) => ConcurrencyMiddleware
     classifyToolConcurrency: (call: ToolRequest["toolCall"]) => string
   }
-  function approvals(windows: { webContents: { id: number; send: () => void } }[]) {
+  function approvals(
+    windows: { webContents: { id: number; send: () => void } }[],
+    allowDeferredUserInputRenderer = false
+  ) {
     const broker = new ApprovalDecisionBroker()
+    // The application only hosts the approval UI in the trusted main document.
+    broker.getDesktopRecipient = () => windows[0]?.webContents ?? null
     const pendingApprovals = new Map()
     const code = ts.transpileModule([
       section("function createApprovalSettlement(", "export function hasPendingWorkflowApproval"),
@@ -86,7 +91,8 @@ function createHarness() {
     ].join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
     const ask = new Function(
       "approvalDecisionBroker", "pendingApprovals", "BrowserWindow", "waitForToolApproval",
-      `const options = {}, approvalThreadId = "parent", threadId = "child",
+      `const options = { allowDeferredUserInputRenderer: ${allowDeferredUserInputRenderer} },
+        approvalThreadId = "parent", threadId = "child",
         getYoloMode = () => false, emitAppAttention = () => {},
         runHooks = async () => {}, resolveHooksForContext = () => [];
        let workspacePath, agentId, hookTurnId, pluginOutputDir, systemId, pluginWorkspace,
@@ -108,13 +114,105 @@ it("classifies all read-only design capability tools as shared", () => {
 })
 
 describe("graded tool concurrency cancellation", () => {
+  it.each(["git_commit", "execute", "git_push"])("settles undeliverable desktop %s approvals", async operation => {
+    const { approvals, create } = createHarness()
+    const auxiliary = vi.fn()
+    const { ask, broker, pendingApprovals } = approvals(operation === "git_push" ? [] : [
+      operation === "execute"
+        ? { get webContents(): never { throw new Error("destroyed") } }
+        : { webContents: { id: 1, send() { throw new Error("closed") } } },
+      { webContents: { id: 2, send: auxiliary } }
+    ])
+    const controller = new AbortController()
+    const gate = create("queue")
+    const job = gate.wrapToolCall(request("execute"), () => ask({
+      id: "approval", operation, tool_call: { name: "execute", id: "call" }
+    }, controller.signal))
+    const outcome = job.catch(error => String(error))
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(pendingApprovals.size).toBe(0)
+      expect(broker.list()).toHaveLength(0)
+      expect(await outcome).toContain("审批请求未送达")
+      expect(auxiliary).not.toHaveBeenCalledWith("approval:request:parent", expect.anything())
+      expect(await gate.wrapToolCall(request("read_file"), async () => "ok")).toBe("ok")
+    } finally {
+      controller.abort()
+      await outcome
+    }
+  })
+
+  it("keeps a push pulled by the trusted desktop while remote publication fails", async () => {
+    const { ask, broker, pendingApprovals } = createHarness().approvals([])
+    const published = deferred<boolean>()
+    const registered = deferred()
+    broker.subscribePending(entry => {
+      entry.trackRemoteDelivery?.(published.promise)
+      registered.resolve()
+    })
+    const result = ask({ id: "push", operation: "git_push" })
+    await registered.promise
+    const source = readFileSync(new URL("../ipc/sandbox.ts", import.meta.url), "utf8")
+    const ipc = source.slice(source.indexOf('ipcMain.handle("sandbox:getPendingApprovals"'),
+      source.indexOf('ipcMain.handle("sandbox:checkElevatedSetup"'))
+    const pull = new Function("approvalDecisionBroker", "pendingApprovals",
+      "const ipcMain = { handle: (_, fn) => fn }; return " + ts.transpileModule(ipc, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022 }
+      }).outputText)(broker, pendingApprovals)
+    const main = { id: 7, send: vi.fn(), mainFrame: {} }
+    broker.getDesktopRecipient = () => main
+    expect(await pull({ sender: main, senderFrame: {} }, "parent")).toEqual([])
+    expect(await pull({ sender: { id: 8 }, senderFrame: main.mainFrame }, "parent")).toEqual([])
+    expect(pendingApprovals.get("push").targetWebContentsIds).toEqual([])
+    const event = { sender: main, senderFrame: main.mainFrame }
+    expect(await pull(event, "other")).toHaveLength(0)
+    expect(await pull(event, "parent")).toHaveLength(1)
+    expect(pendingApprovals.get("push").targetWebContentsIds).toEqual([7])
+    published.resolve(false)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    broker.get("push")!.resolve({ type: "reject", tool_call_id: "push" })
+    await expect(result).resolves.toMatchObject({ type: "reject" })
+    expect(pendingApprovals.size).toBe(0)
+  })
+
+  it.each(["success", "failure", "abort", "decision"])("settles remote fallback on %s with no desktop recipient", async mode => {
+    const { ask, broker, pendingApprovals } = createHarness().approvals([])
+    const published = Promise.withResolvers<boolean>()
+    const registered = deferred()
+    broker.subscribePending(entry => {
+      entry.trackRemoteDelivery?.(published.promise)
+      registered.resolve()
+    })
+    const controller = new AbortController()
+    const result = ask({ id: "approval", operation: "execute" }, controller.signal)
+    const failure = mode === "failure" ? expect(result).rejects.toThrow("审批请求未送达") : undefined
+    await registered.promise
+    expect(broker.list()).toHaveLength(1)
+    if (mode === "abort") {
+      controller.abort()
+      await expect(result).resolves.toMatchObject({ type: "reject" })
+    } else if (mode === "decision") {
+      broker.get("approval")!.resolve({ type: "approve", tool_call_id: "call" })
+      controller.abort()
+      await expect(result).resolves.toMatchObject({ type: "approve" })
+    }
+    published.resolve(mode === "success")
+    await new Promise<void>(resolve => setImmediate(resolve))
+    if (mode === "success") {
+      broker.get("approval")!.resolve({ type: "approve", tool_call_id: "call" })
+      await expect(result).resolves.toMatchObject({ type: "approve" })
+    } else await failure
+    expect(pendingApprovals.size).toBe(0)
+    expect(broker.list()).toHaveLength(0)
+  })
+
   it.each(["im", "abort"])("keeps approvals reachable across renderer loss until %s", async mode => {
     const { approvals, create } = createHarness()
     const send = vi.fn()
     const { ask, broker, pendingApprovals } = approvals(mode === "im" ? [] : [
-      { webContents: { id: 1, send: () => { throw new Error("closed") } } },
-      { webContents: { id: 2, send } }
-    ])
+      { webContents: { id: 2, send } },
+      { webContents: { id: 1, send: () => { throw new Error("closed") } } }
+    ], mode === "im")
     const controller = new AbortController()
     const pending = deferred()
     broker.subscribePending(() => pending.resolve())
@@ -185,7 +283,7 @@ describe("graded tool concurrency cancellation", () => {
 
   it.each(["git_commit", "git_push"])("keeps the permit while a %s dialog can mutate", async operation => {
     const { approvals, create } = createHarness()
-    const { ask, broker } = approvals([])
+    const { ask, broker } = approvals([{ webContents: { id: 1, send: vi.fn() } }])
     const pending = deferred()
     broker.subscribePending(() => pending.resolve())
     const gate = create("queue")

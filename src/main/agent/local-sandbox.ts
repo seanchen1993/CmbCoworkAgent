@@ -776,8 +776,9 @@ function artifactLockFailure(error: unknown): WriteResult {
 interface ExecutionGate {
   activeShared: number
   exclusiveHeld: boolean
-  sharedQueue: Array<() => void>
-  exclusiveQueue: Array<() => void>
+  promoted: number
+  sharedQueue: Array<(busy?: boolean) => void>
+  exclusiveQueue: Array<(busy?: boolean) => void>
 }
 
 interface WorkspaceSwitchPreparationResult {
@@ -1418,6 +1419,7 @@ export class LocalSandbox
       gate = {
         activeShared: 0,
         exclusiveHeld: false,
+        promoted: 0,
         sharedQueue: [],
         exclusiveQueue: []
       }
@@ -1427,6 +1429,14 @@ export class LocalSandbox
   }
 
   private static drainExecutionGate(gate: ExecutionGate, sharedLimit: number): void {
+    // A handed-off process still owns its Windows slot. Reject only requests
+    // that would need it to exit; keep any spare parallel-safe capacity usable.
+    if (gate.promoted > 0) {
+      for (const wait of gate.exclusiveQueue.splice(0)) wait(true)
+      if (gate.exclusiveHeld || gate.promoted >= sharedLimit) {
+        for (const wait of gate.sharedQueue.splice(0)) wait(true)
+      }
+    }
     if (gate.exclusiveHeld) return
 
     if (gate.activeShared === 0 && gate.exclusiveQueue.length > 0) {
@@ -1489,8 +1499,12 @@ export class LocalSandbox
         // A cancelled writer may have been the only barrier to parallel reads.
         LocalSandbox.drainExecutionGate(gate, sharedLimit)
       }
-      const grant = () => {
+      const grant = (busy = false) => {
         signal.removeEventListener("abort", cancel)
+        if (busy) {
+          reject(new WorkspaceExecutionLockUnavailableError("background"))
+          return
+        }
         resolve(() => LocalSandbox.releaseExecutionGate(key, gate, mode, sharedLimit))
       }
       queue.push(grant)
@@ -1503,11 +1517,18 @@ export class LocalSandbox
     key: string,
     mode: ExecutionConcurrencyMode,
     task: (admission: WorkspaceAdmission) => Promise<T>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    handoff?: AbortSignal
   ): Promise<T> {
     const admission = new WorkspaceAdmission(signal)
     admission.stage = "command"
     let release: (() => void) | undefined
+    let promotedGate: ExecutionGate | undefined
+    const promote = () => {
+      promotedGate = LocalSandbox.getExecutionGate(key)
+      promotedGate.promoted++
+      LocalSandbox.drainExecutionGate(promotedGate, LocalSandbox.PARALLEL_SAFE_EXECUTION_LIMIT)
+    }
     try {
       release = await LocalSandbox.acquireExecutionGate(
         key,
@@ -1516,8 +1537,12 @@ export class LocalSandbox
         admission.signal
       )
       admission.check()
+      if (handoff?.aborted) promote()
+      else handoff?.addEventListener("abort", promote, { once: true })
       return await task(admission)
     } finally {
+      handoff?.removeEventListener("abort", promote)
+      if (promotedGate) promotedGate.promoted--
       admission.dispose()
       release?.()
     }
@@ -1526,17 +1551,19 @@ export class LocalSandbox
   private static async runSerializedExecution<T>(
     key: string,
     task: (admission: WorkspaceAdmission) => Promise<T>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    handoff?: AbortSignal
   ): Promise<T> {
-    return LocalSandbox.runExecutionWithConcurrency(key, "exclusive", task, signal)
+    return LocalSandbox.runExecutionWithConcurrency(key, "exclusive", task, signal, handoff)
   }
 
   private static async runParallelSafeExecution<T>(
     key: string,
     task: (admission: WorkspaceAdmission) => Promise<T>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    handoff?: AbortSignal
   ): Promise<T> {
-    return LocalSandbox.runExecutionWithConcurrency(key, "shared", task, signal)
+    return LocalSandbox.runExecutionWithConcurrency(key, "shared", task, signal, handoff)
   }
 
   static prewarmForWorkspace(
@@ -4938,6 +4965,9 @@ export class LocalSandbox
       if (error instanceof TurnFileVerificationTimeoutError) closeAfterEvidence = true
       if (mayHaveWritten) await capture?.complete(undefined, undefined)
       else await capture?.cancel()
+      if (!mayHaveWritten && error instanceof TurnFileVerificationTimeoutError) {
+        throw new Error("验证文件状态超时，本次未写入，请重新读取文件后重试。", { cause: error })
+      }
       throw error
     } finally {
       if (!closed) await LocalSandbox.closeEvidenceHandle(fd, closeAfterEvidence)
@@ -5111,7 +5141,7 @@ export class LocalSandbox
       // Only absolute names identify a target here. A raw relative input would probe app cwd.
       const candidates = new Set([resolved, physicalPath])
       if (path.isAbsolute(filePath)) candidates.add(filePath)
-      if (await includesMemoryStoragePath(candidates)) return true
+      if (await includesMemoryStoragePath(candidates, physicalPath)) return true
       signal.throwIfAborted()
       if (await this.isWorktreeFileWriteBlocked(filePath, physicalPath)) return true
       if (await this.isWriteBlocked(filePath, { physicalPath, signal })) return true
@@ -7615,7 +7645,8 @@ export class LocalSandbox
 
   private static backgroundTaskStartedMessage(id: string): string {
     return (
-      "Background task started (id: " + id + "). Use monitor with this id to wait for its result."
+      "Background task started (id: " + id + "). Use monitor with this id to wait for its result. " +
+      "Files may still be changing. Wait for completion before relying on generated files."
     )
   }
 
@@ -8275,7 +8306,7 @@ export class LocalSandbox
       ownerSignal.removeEventListener("abort", abortWithOwner)
       LocalSandbox.foregroundHandoffs.get(ownerSignal)?.delete(handoff)
       resolveHandoff({
-        output: `The foreground wait has ended. The existing command continues in the background (id: ${task.id}); it was not restarted. Keep the conversation available instead of waiting here. Completion will be delivered automatically; do not poll or repeat the command. This ID is not a process PID.`,
+        output: `The foreground wait has ended. The existing command continues in the background (id: ${task.id}); it was not restarted. Keep the conversation available instead of waiting here. Completion will be delivered automatically; do not poll or repeat the command. This ID is not a process PID. Files may still be changing. Wait for completion before relying on generated files.`,
         exitCode: null,
         truncated: false
       })
@@ -9334,6 +9365,7 @@ export class LocalSandbox
     }
     const commandConcurrency = classifyCommandConcurrency(command)
     const signal = overrideAbortSignal ?? this.abortSignal
+    const handoff = options?.handoff?.promoted ?? adoptable?.promoted
     // Classify the effective post-hook command here, including unsandboxed
     // execution. Runtime classification alone cannot protect against hook rewrites
     // or another workflow agent using its own LocalSandbox instance.
@@ -9349,7 +9381,7 @@ export class LocalSandbox
         signal,
         admission,
         undefined,
-        options?.handoff?.promoted ?? adoptable?.promoted
+        handoff
       )
     }
     if (
@@ -9367,10 +9399,10 @@ export class LocalSandbox
       effectiveSandboxMode
     )
     if (commandConcurrency === "parallel_safe") {
-      return LocalSandbox.runParallelSafeExecution(queueKey, runUnserialized, signal)
+      return LocalSandbox.runParallelSafeExecution(queueKey, runUnserialized, signal, handoff)
     }
 
-    return LocalSandbox.runSerializedExecution(queueKey, runUnserialized, signal)
+    return LocalSandbox.runSerializedExecution(queueKey, runUnserialized, signal, handoff)
   }
 
   /**

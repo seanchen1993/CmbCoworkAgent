@@ -375,7 +375,7 @@ export async function runWorkflowEngine(
       : `Workflow aborted after ${Math.round(inactivityWindowMs / 60000)} min with no progress (hung script)`
 
   try {
-    // Emit `started` BEFORE building globals: buildWorkflowGlobals syncs the
+    // Emit `started` BEFORE building globals: runWorkflowBody syncs the
     // default phase and fires a `phase` event for it (top-level and child). If
     // `started` (which resets the live currentPhase to null) ran AFTER that, it
     // would clobber the highlight for a top-level run's first declared phase (P3
@@ -390,7 +390,7 @@ export async function runWorkflowEngine(
       resumed,
       worktrees: options.runStore.state.worktrees
     })
-    const globals = buildWorkflowGlobals({
+    const scriptResult = await runWorkflowBody({
       ...options,
       agentProfiles,
       emit: emitWithHeartbeat,
@@ -398,11 +398,6 @@ export async function runWorkflowEngine(
       shared,
       availableByHash,
       runId
-    })
-    const scriptResult = await runWorkflowScriptInSandbox({
-      body: options.parsed.body,
-      globals,
-      signal: lifetime.signal
     })
     // The script body has returned; any agent() still settling during the drain is
     // fire-and-forget, so a fatal from it should fail the run (see shared.fatalError).
@@ -459,9 +454,7 @@ export async function runWorkflowEngine(
     clearInterval(inactivityTimer)
     clearTimeout(runtimeDeadlineTimer)
     options.signal.removeEventListener("abort", onCallerAbort)
-    // Run settled — abort the lifetime so buildWorkflowGlobals cancels any timer
-    // the script left pending. Normal completion does NOT abort on its own, so
-    // without this a stray setTimeout would leak and keep the event loop alive.
+    // End the shared lifetime as well, including any unfinished child scripts.
     lifetime.abort()
   }
 }
@@ -486,8 +479,10 @@ interface GlobalsContext extends WorkflowEngineOptions {
  */
 const WORKFLOW_MAX_SCRIPT_TIMER_MS = 5 * 60 * 1000
 
-function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> {
+async function runWorkflowBody(context: GlobalsContext): ReturnType<typeof runWorkflowScriptInSandbox> {
   const { shared, runId, emit, signal, runStore } = context
+  let closed = false
+  const bodyEnded = () => closed || shared.scriptReturned || signal.aborted
   const meta = context.parsed.meta
   const tokenBudget = context.tokenBudget ?? null
   // Load the agent registry ONCE per run — a fan-out of agentType calls must not
@@ -1063,7 +1058,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
   }
 
   const workflowFn = async (nameOrRef: unknown, childArgs?: unknown): Promise<unknown> => {
-    if (signal.aborted) return parkForever()
+    if (bodyEnded()) return parkForever()
     // Nesting is a property of THIS call's context, not of the whole parent run.
     // A run may legitimately start several sibling child workflows via parallel();
     // a shared counter would misclassify the second sibling as a child of the first.
@@ -1071,6 +1066,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
       throw new WorkflowFatalError("workflow() cannot be called from within a child workflow")
     }
     const { source, name } = await loadChildWorkflowSource(context.workspacePath, nameOrRef)
+    if (bodyEnded()) return parkForever()
     let parsedChild: ParsedWorkflowScript
     try {
       parsedChild = validateWorkflowScript(source)
@@ -1080,7 +1076,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
       )
     }
     log(`running child workflow ${parsedChild.meta.name}`)
-    const childGlobals = buildWorkflowGlobals({
+    const child = await runWorkflowBody({
       ...context,
       parsed: parsedChild,
       args: childArgs,
@@ -1091,13 +1087,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     })
     // A child workflow's return value is consumed by the parent script; its
     // value is already vm-serialized plain JSON (no hostile getters survive).
-    return (
-      await runWorkflowScriptInSandbox({
-        body: parsedChild.body,
-        globals: childGlobals,
-        signal
-      })
-    ).value
+    return child.value
   }
 
   // Guest file IO (read/write/glob/exists), workspace-jailed. Lets the script
@@ -1260,7 +1250,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
   const pendingTimers = new Map<number, ReturnType<typeof setTimeout>>()
   let timerSeq = 0
   const scriptSetTimeout = (callback: unknown, delay: unknown, ...args: unknown[]): unknown => {
-    if (typeof callback !== "function") return undefined
+    if (bodyEnded() || typeof callback !== "function") return undefined
     // Coerce delay only for primitives (number/string) — never call Number() on an
     // OBJECT, whose valueOf/toString runs host-side with no timeout after the first
     // await (the host-side coercion DoS class, same as log()/agent opts). A hostile
@@ -1272,7 +1262,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     const timerId = (timerSeq += 1)
     const handle = setTimeout(() => {
       pendingTimers.delete(timerId)
-      if (signal.aborted) return
+      if (bodyEnded()) return
       try {
         // Forward extra args like the host setTimeout: `setTimeout(cb, ms, a, b)`
         // invokes `cb(a, b)`, so `new Promise(r => setTimeout(r, ms, value))`
@@ -1299,16 +1289,14 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     clearTimeout(handle)
     pendingTimers.delete(timerId as number)
   }
-  signal.addEventListener(
-    "abort",
-    () => {
-      for (const handle of pendingTimers.values()) clearTimeout(handle)
-      pendingTimers.clear()
-    },
-    { once: true }
-  )
+  const closeBody = () => {
+    closed = true
+    for (const handle of pendingTimers.values()) clearTimeout(handle)
+    pendingTimers.clear()
+  }
+  signal.addEventListener("abort", closeBody, { once: true })
 
-  return {
+  const globals = {
     agent,
     parallel: suppressUnhandled(parallel),
     pipeline: suppressUnhandled(pipeline),
@@ -1320,7 +1308,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     clearTimeout: scriptClearTimeout,
     readFile: suppressUnhandled(readFile),
     writeFile: (path: unknown, content: unknown) => {
-      if (signal.aborted) return parkForever()
+      if (bodyEnded()) return parkForever()
       // Let queued work and pure stat stop on abort. Once mkdir/writeFile starts,
       // retain the file lock and drain the actual mutation before publishing status.
       const pending = writeFile(path, content)
@@ -1332,6 +1320,14 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     glob: suppressUnhandled(glob),
     exists: suppressUnhandled(exists),
     args: toJsonSafe(context.args)
+  }
+  try {
+    return await runWorkflowScriptInSandbox({ body: context.parsed.body, globals, signal })
+  } finally {
+    // Scope the boundary to this script. Its already-started writes and agents
+    // keep their original run signal and finish under the shared drain.
+    signal.removeEventListener("abort", closeBody)
+    closeBody()
   }
 }
 

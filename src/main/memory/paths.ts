@@ -192,7 +192,10 @@ function underMemoryRoot(target: string, normalizedRoot: string): boolean {
 }
 
 /** Resolve the root once per write check. A missing destination still needs a lexical check. */
-export async function includesMemoryStoragePath(paths: Iterable<string>): Promise<boolean> {
+export async function includesMemoryStoragePath(
+  paths: Iterable<string>,
+  lockedPhysicalPath?: string
+): Promise<boolean> {
   async function identity(value: string): Promise<string> {
     const absolute = resolve(value)
     const real = await realpathAsync(absolute).catch((error: NodeJS.ErrnoException) => {
@@ -203,7 +206,12 @@ export async function includesMemoryStoragePath(paths: Iterable<string>): Promis
   }
   const root = await identity(MEMORY_ROOT_DIR)
   for (const candidate of paths) {
-    if (underMemoryRoot(await identity(candidate), root)) return true
+    // Only the exact path supplied by the file lock is already resolved. Aliases
+    // and the memory root must be resolved afresh, even on a second edit check.
+    const target = candidate === lockedPhysicalPath
+      ? process.platform === "win32" ? candidate.toLowerCase() : candidate
+      : await identity(candidate)
+    if (underMemoryRoot(target, root)) return true
   }
   return false
 }

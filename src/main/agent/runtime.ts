@@ -5512,7 +5512,7 @@ export interface CreateAgentRuntimeOptions {
   enableRequestUserInput?: boolean
   /** Trusted Bot presentation only; ordinary callers retain the original question schema. */
   enableBotQuestionOptions?: boolean
-  /** Keep request_user_input pending when a renderer is temporarily absent. */
+  /** Keep questions and approvals pending for transports supporting deferred rendering. */
   allowDeferredUserInputRenderer?: boolean
   /**
    * Transport-owned barrier around approvals and structured input. Desktop
@@ -6179,6 +6179,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       threadId: approvalThreadId
     }
     await options.interactionWaitHooks?.onWaitStart(waitEvent)
+    let deliveryFailed = false
     const decision = await new Promise<ApprovalDecision>((resolve) => {
       let settled = false
       const settlement = createApprovalSettlement(req.operation)
@@ -6241,6 +6242,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         timeoutId = setTimeout(() => rejectPending("timeout"), APPROVAL_TIMEOUT_MS)
       }
 
+      const targetWebContentsIds: number[] = []
       pendingApprovals.set(req.id, {
         resolve: (decision: ApprovalDecision) => {
           resolveOnce(decision)
@@ -6252,12 +6254,14 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         // The runtime's own thread (subagent `__wf_…` for a workflow leaf), so
         // hasPendingWorkflowApproval can tell which workflow run is blocked.
         runtimeThreadId: threadId,
-        targetWebContentsIds: BrowserWindow.getAllWindows().map((w) => w.webContents.id)
+        targetWebContentsIds
       })
+      let remoteDelivery: Promise<boolean> | undefined
       approvalDecisionBroker.register({
         request: req,
         threadId: approvalThreadId,
         runtimeThreadId: threadId,
+        trackRemoteDelivery: (delivery) => { remoteDelivery = delivery },
         resolve: (decision) => pendingApprovals.get(req.id)?.resolve(decision)
       })
       if (settled) return
@@ -6311,18 +6315,33 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         notificationContext,
         onHookResult
       ).catch((e) => console.warn("[Hooks] Notification hook error:", e))
-      // IM and reloaded renderers can resolve pending approvals without a live window.
-      for (const win of BrowserWindow.getAllWindows()) {
-        try {
-          win.webContents.send(`approval:request:${approvalThreadId}`, req)
-        } catch {
-          console.warn("[Orchestrator] Approval renderer unavailable")
+      try {
+        const contents = approvalDecisionBroker.getDesktopRecipient()
+        if (contents) {
+          const id = contents.id
+          contents.send(`approval:request:${approvalThreadId}`, req)
+          targetWebContentsIds.push(id)
         }
+      } catch {
+        console.warn("[Orchestrator] Approval renderer unavailable")
+      }
+      if (!settled && !targetWebContentsIds.length && !options.allowDeferredUserInputRenderer) {
+        const failDelivery = () => {
+          // A trusted reloaded document can fetch the request during publication.
+          if (settled || targetWebContentsIds.length) return
+          deliveryFailed = true
+          rejectPending("abort")
+        }
+        // A desktop-origin thread can also have an active IM approval route.
+        // Do not await publication inside the abort or decision paths.
+        if (remoteDelivery) void remoteDelivery.then(ok => { if (!ok) failDelivery() }, failDelivery)
+        else failDelivery()
       }
     })
     if (!options.abortSignal?.aborted) {
       await options.interactionWaitHooks?.onWaitEnd(waitEvent)
     }
+    if (deliveryFailed) throw new Error("审批请求未送达，请重新打开会话后重试。")
     return decision
   }
 
@@ -6828,6 +6847,7 @@ The workspace root is: ${fileRoot}`
               agentId: subagentOptions.agentId,
               actionStationarityTurnId: subagentOptions.threadId,
               approvalThreadId: threadId,
+              allowDeferredUserInputRenderer: options.allowDeferredUserInputRenderer,
               shellParentThreadId: threadId,
               workspacePath,
               ...(worktreeIsolation ? { worktreeIsolation } : {}),
@@ -7480,6 +7500,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolStrategy,
             actionStationarityTurnId: workerActionStationarityTurnId,
             approvalThreadId: workerInput.parentThreadId,
+            allowDeferredUserInputRenderer: options.allowDeferredUserInputRenderer,
             shellParentThreadId: workerInput.parentThreadId,
             workspacePath,
             managedExecution,
@@ -7561,6 +7582,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolStrategy,
             actionStationarityTurnId: workerActionStationarityTurnId,
             approvalThreadId: workerInput.parentThreadId,
+            allowDeferredUserInputRenderer: options.allowDeferredUserInputRenderer,
             shellParentThreadId: workerInput.parentThreadId,
             workspacePath,
             managedExecution,
@@ -7626,6 +7648,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
             threadId: workerInput.workerThreadId,
             actionStationarityTurnId: workerActionStationarityTurnId,
             approvalThreadId: workerInput.parentThreadId,
+            allowDeferredUserInputRenderer: options.allowDeferredUserInputRenderer,
             shellParentThreadId: workerInput.parentThreadId,
             workspacePath,
             managedExecution,

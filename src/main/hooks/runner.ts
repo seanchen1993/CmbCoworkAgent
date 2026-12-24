@@ -1378,7 +1378,9 @@ async function executeSyncHook(
         throw error
       }
       if (event === "PreToolUse" || event === "PreSkillUse" || event === "UserPromptSubmit") {
-        const reason = "工作区忙，前置检查未能取得执行权限，本次操作已阻止。"
+        const reason = error.stage === "background"
+          ? "工作区忙，后台命令仍在运行，前置检查未执行。本次操作已阻止，请等任务结束后重试。"
+          : "工作区忙，前置检查未能取得执行权限，本次操作已阻止。"
         result = { exitCode: 1, stdout: reason, stderr: "", blocked: true, reason }
       } else if (event === "PostToolUse") {
         // Keep the actual result, and do not mark this once-only hook as completed.

@@ -216,6 +216,7 @@ describe("Bot foreground command handoff", () => {
     expect(response.output).toContain("was not restarted")
     // Budget-triggered transfer uses this same path without any new user input.
     expect(response.output).toContain("The foreground wait has ended")
+    expect(response.output).toContain("before relying on generated files")
     expect(response.output).not.toContain("new message")
     const id = f.accepted.mock.calls[0][0].id
     expect(f.sandbox.getTaskOutput(id)?.partialOutput).toBe("partial")

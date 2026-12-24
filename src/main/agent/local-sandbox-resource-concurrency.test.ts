@@ -16,6 +16,7 @@ import { clearOnceStateForSession, runHooks } from "../hooks/runner"
 import { runWorkflowEngine } from "./workflow/engine"
 import { createWorkflowRunStore, generateWorkflowRunId, sha256Hex } from "./workflow/run-store"
 import { validateWorkflowScript } from "./workflow/script"
+import { TurnFileVerificationTimeoutError } from "../services/turn-file-store"
 
 const roots: string[] = []
 const releases: Array<() => void> = []
@@ -111,6 +112,17 @@ describe("failed file inspection", () => {
     expect(opened.mock.calls.filter(([target]) => target === file)).toHaveLength(stage === "stat" ? 0 : 1)
     expect(samples).toBe(stage === "sample" ? 1 : 0)
     expect(stream).not.toHaveBeenCalled()
+  })
+
+  it("reuses the locked physical path but still verifies the final target", async () => {
+    const { first, file } = await fixture()
+    const resolve = vi.spyOn(fs, "realpath")
+    const calls = () => resolve.mock.calls.filter(([path]) => path === file).length
+    const check = vi.spyOn(memoryPaths, "includesMemoryStoragePath")
+    expect((await first.edit(file, "zero", "one")).error).toBeUndefined()
+    expect(check.mock.calls.map(([, physical]) => physical)).toEqual([file, file])
+    expect(calls()).toBeGreaterThanOrEqual(2)
+    expect(await readFile(file, "utf8")).toBe("one")
   })
 
   it.each(["edit", "write"])("limits %s memory checks to actual workspace targets", async action => {
@@ -218,10 +230,95 @@ describe("Windows command admission", () => {
       key: string,
       mode: "shared" | "exclusive",
       task: (budget: fileOperations.WorkspaceAdmission) => Promise<void>,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      handoff?: AbortSignal
     ) => Promise<void>
   }
   const run = gate.runExecutionWithConcurrency
+
+  it.runIf(process.platform === "win32")("reports a live background owner through the Windows command and hook paths", async () => {
+    const { root, file } = await fixture()
+    const sandbox = new LocalSandbox({ rootDir: root, runId: "same", windowsSandbox: "readonly" })
+    const started = deferred()
+    const finish = deferred()
+    const promoted = new AbortController()
+    const target = sandbox as unknown as {
+      executeRawUnserialized: () => Promise<{ output: string; exitCode: number; truncated: boolean }>
+    }
+    const execute = vi.spyOn(target, "executeRawUnserialized").mockImplementation(async () => {
+      started.resolve()
+      await finish.promise
+      return { output: "done", exitCode: 0, truncated: false }
+    })
+    const command = sandbox.executeRaw("node build.js", "readonly", undefined, undefined, {
+      handoff: { promoted: promoted.signal, onSpawn: () => undefined, onPromote: () => {} }
+    })
+    try {
+      await started.promise
+      promoted.abort()
+      await expect(sandbox.executeRaw("node later.js")).rejects.toMatchObject({ stage: "background" })
+      expect(execute).toHaveBeenCalledOnce()
+      expect(await sandbox.read(file)).toContain("zero")
+      const hook = {
+        id: "pre", event: "PreToolUse" as const, enabled: true, command: "echo checked",
+        createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z"
+      }
+      const reader = new LocalSandbox({ rootDir: root, hooks: [hook] })
+      expect(await reader.read(file)).toContain("后台命令仍在运行")
+    } finally {
+      finish.resolve()
+      await command
+    }
+    expect((await sandbox.executeRaw("node later.js")).exitCode).toBe(0)
+    expect(execute).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(["exclusive", "shared"] as const)("rejects conflicting Windows waiters on %s handoff", async mode => {
+    const key = "promoted-" + mode
+    const handoff = new AbortController()
+    const blocked = vi.fn(async () => {})
+    const compatible = vi.fn(async () => {})
+    await run(key, mode, async budget => {
+      budget.dispose()
+      const waiting = run(key, "exclusive", blocked).catch(e => e)
+      const shared = run(key, "shared", compatible).catch(e => e)
+      handoff.abort()
+      await expect(waiting).resolves.toMatchObject({ stage: "background" })
+      await expect(run(key, "exclusive", blocked)).rejects.toMatchObject({ stage: "background" })
+      if (mode === "exclusive") {
+        expect(await shared).toMatchObject({ stage: "background" })
+      } else {
+        await shared
+        expect(compatible).toHaveBeenCalledOnce()
+      }
+      expect(blocked).not.toHaveBeenCalled()
+    }, undefined, handoff.signal)
+    await run(key, "exclusive", blocked)
+    expect(blocked).toHaveBeenCalledOnce()
+    expect(gate._executionGates.has(key)).toBe(false)
+  }, 2000)
+
+  it("rejects shared waiters only when both Windows slots have transferred", async () => {
+    const key = "both-transferred"
+    const first = new AbortController()
+    const second = new AbortController()
+    const reader = vi.fn(async () => {})
+    await run(key, "shared", async () => {
+      first.abort()
+      await run(key, "shared", async () => {
+        const pending = run(key, "shared", reader).catch(error => error)
+        expect(reader).not.toHaveBeenCalled()
+        second.abort()
+        expect(await pending).toMatchObject({ stage: "background" })
+        expect(reader).not.toHaveBeenCalled()
+      }, undefined, second.signal)
+      await run(key, "shared", reader)
+      await expect(run(key, "exclusive", reader)).rejects.toMatchObject({ stage: "background" })
+    }, undefined, first.signal)
+    await run(key, "exclusive", reader)
+    expect(reader).toHaveBeenCalledTimes(2)
+    expect(gate._executionGates.has(key)).toBe(false)
+  })
 
   it.each(["abort", "expiry"])("removes a queued writer on %s and drains readers", async (kind) => {
     const key = "writer-" + kind
@@ -718,17 +815,20 @@ main().catch(() => process.exit(1))`
     }
   )
 
-  it("does not truncate when the write handle cannot confirm the version", async () => {
+  it.each([
+    [new Error("version unavailable"), "version unavailable"],
+    [new TurnFileVerificationTimeoutError(), "本次未写入，请重新读取文件后重试"]
+  ] as const)("does not truncate when the write handle cannot confirm the version (%s)", async (error, hint) => {
     const { file, first } = await fixture()
     const open = fs.open.bind(fs)
     const spy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
       const fd = await open(...args)
       if (args[0] === file && typeof args[1] === "number" && (args[1] & constants.O_WRONLY)) {
-        vi.spyOn(fd, "stat").mockRejectedValueOnce(new Error("version unavailable"))
+        vi.spyOn(fd, "stat").mockRejectedValueOnce(error)
       }
       return fd
     })
-    expect((await first.edit(file, "zero", "one")).error).toContain("version unavailable")
+    expect((await first.edit(file, "zero", "one")).error).toContain(hint)
     expect(await readFile(file, "utf8")).toBe("zero")
     spy.mockRestore()
     expect((await first.edit(file, "zero", "one")).error).toBeUndefined()
@@ -892,6 +992,85 @@ main().catch(() => process.exit(1))`
     })
     return { workflow, store }
   }
+
+  it("closes child timers independently while allowing the parent to keep writing", async () => {
+    const { root, file } = await fixture()
+    await writeFile(join(root, "child.workflow.js"), `
+      export const meta = { name: "child", description: "test" }
+      await writeFile("child.txt", "saved")
+      setTimeout(() => writeFile("late.txt", "unexpected"), 10)
+    `)
+    const { workflow } = runFileScript(root, `
+      export const meta = { name: "files", description: "test" }
+      await workflow({ scriptPath: "child.workflow.js" })
+      await new Promise(resolve => setTimeout(resolve, 60))
+      await writeFile("a.txt", "parent")
+    `, new AbortController().signal)
+    expect((await workflow).status).toBe("completed")
+    expect(await readFile(file, "utf8")).toBe("parent")
+    expect(await readFile(join(root, "child.txt"), "utf8")).toBe("saved")
+    expect(existsSync(join(root, "late.txt"))).toBe(false)
+  })
+
+  it("drains a detached child's first write without accepting more after the parent returns", async () => {
+    const { root, file } = await fixture()
+    const entered = deferred()
+    const release = deferred()
+    releases.push(release.resolve)
+    await writeFile(join(root, "child.workflow.js"), `
+      export const meta = { name: "child", description: "test" }
+      await writeFile("a.txt", "child")
+      await writeFile("late.txt", "unexpected")
+    `)
+    const write = fs.writeFile.bind(fs)
+    vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+      if (args[0] === file) {
+        entered.resolve()
+        await release.promise
+      }
+      return write(...args)
+    })
+    const { workflow } = runFileScript(root, `
+      export const meta = { name: "files", description: "test" }
+      workflow({ scriptPath: "child.workflow.js" })
+      while (!(await exists("ready.txt"))) await new Promise(resolve => setTimeout(resolve, 5))
+    `, new AbortController().signal)
+    await entered.promise
+    await writeFile(join(root, "ready.txt"), "return")
+    await new Promise(resolve => setTimeout(resolve, 80))
+    release.resolve()
+    expect((await workflow).status).toBe("completed")
+    expect(await readFile(file, "utf8")).toBe("child")
+    expect(existsSync(join(root, "late.txt"))).toBe(false)
+  })
+
+  it("stops new script timers and writes on return while draining work already started", async () => {
+    const { root, file } = await fixture()
+    const entered = deferred(), release = deferred()
+    releases.push(release.resolve)
+    const write = fs.writeFile.bind(fs)
+    const seen: unknown[] = []
+    vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+      if (args[0] === file) {
+        entered.resolve()
+        await release.promise
+      }
+      if (String(args[0]).endsWith(".txt")) seen.push(args[0])
+      return write(...args)
+    })
+    const { workflow } = runFileScript(root, `
+      export const meta = { name: "files", description: "test" }
+      await new Promise(resolve => setTimeout(resolve, 1))
+      setTimeout(() => writeFile("late.txt", "unexpected"), 25)
+      writeFile("a.txt", "saved").then(() => writeFile("later.txt", "unexpected"))
+    `, new AbortController().signal)
+    await entered.promise
+    await new Promise(resolve => setTimeout(resolve, 80))
+    release.resolve()
+    expect((await workflow).status).toBe("completed")
+    expect(seen).toEqual([file])
+    expect(await readFile(file, "utf8")).toBe("saved")
+  })
 
   it.each(["read", "write"] as const)("does not start workflow %s after a late stat", async access => {
     const { root, file } = await fixture()
