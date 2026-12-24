@@ -11,6 +11,14 @@ import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
 import { LocalBotHost } from "./host"
 import type { BotImBinding } from "../../shared/bots/im-channel"
+import { groupCreationReason } from "../../shared/bots/im-create-group"
+
+it("only accepts known group creation diagnostics from the gateway", () => {
+  expect(groupCreationReason("GROUP_CREATOR_NAME_MISSING")).toBe("GROUP_CREATOR_NAME_MISSING")
+  for (const value of [undefined, "", "FUTURE_CODE", "__proto__", "constructor", { reason: "raw" }]) {
+    expect(groupCreationReason(value)).toBe("GROUP_CREATE_NOT_NEGOTIATED")
+  }
+})
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -103,6 +111,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
         expect(body.protocolExtensions).toContain("bot-channel-v1")
         expect(body.protocolExtensions).toContain("bot-group-mentions-v1")
         expect(body.protocolExtensions).toContain("bot-group-create-v1")
+        expect(body.protocolExtensions).toContain("bot-group-create-diagnostics-v1")
         send(
           peer,
           "WELCOME",
@@ -111,6 +120,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
             principalId: "owner",
             serverTime: new Date().toISOString(),
             heartbeatIntervalSeconds: 60,
+            ...(offerBot && kind === "dm" ? { groupCreationUnavailableReason: "GROUP_CREATOR_IDENTITY_MISMATCH" } : {}),
             ...(offerBot ? { protocolExtensions: ["bot-channel-v1", "bot-cards-v1", "bot-files-v1", ...(kind === "dm" ? ["bot-quit-v1"] : ["bot-group-mentions-v1", "bot-group-create-v1"])] } : {})
           },
           frame.commandId
@@ -214,7 +224,12 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
   await wait(() => client.supportsBotChannel())
   expect(client.supportsBotCards()).toBe(true)
   expect(client.supportsGroupCreation()).toBe(kind === "group")
+  expect(client.groupCreationUnavailableReason()).toBe(kind === "group" ? undefined : "GROUP_CREATOR_IDENTITY_MISMATCH")
   if (kind === "dm") {
+    const denial = await service.createGroup({ operationId: "unavailable", expectedScope: "test",
+      botId: bot.id, groupName: "测试群", members: [], selection: {mode:"independent"} })
+    expect(denial).toMatchObject({status:"failed", unavailableReason:"GROUP_CREATOR_IDENTITY_MISMATCH",
+      message:expect.stringContaining("账号不一致")})
     await expect(client.botBindingCommand({action: "create", kind: "group", botId: bot.id,
       label: bot.name, provision: true})).rejects.toMatchObject({reasonCode: "BOT_GROUP_CREATE_DISABLED"})
     await expect(client.botBindingCommand({action: "create_group", bindingId: binding.id,
@@ -315,6 +330,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
   expect(client.supportsBotCards()).toBe(false)
   expect(client.supportsGroupMentions()).toBe(false)
   expect(client.supportsGroupCreation()).toBe(false)
+  expect(client.groupCreationUnavailableReason()).toBe("GROUP_CREATE_NOT_NEGOTIATED")
   await expect(client.searchGroupMembers(binding.id, 1, "", 0)).rejects.toThrow("未启用")
   expect(client.supportsBotFiles()).toBe(false)
   await expect(client.botFileCommand({ action: "abort", uploadId: "old" })).rejects.toThrow("升级网关")

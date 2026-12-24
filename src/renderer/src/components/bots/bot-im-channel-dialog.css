@@ -291,6 +291,16 @@
   padding: 14px 28px;
   border-top: 1px solid var(--im-line);
 }
+.bot-im-create-issue {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: var(--foreground);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.bot-im-create-issue svg { flex: none; margin-top: 2px; color: var(--destructive); }
 .bot-im-create-footer fieldset:has(textarea),
 .bot-im-create-actions { grid-column-end: -1; }
 .bot-im-create-footer fieldset:has(textarea) {

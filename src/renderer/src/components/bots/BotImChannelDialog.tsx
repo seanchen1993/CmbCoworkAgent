@@ -96,13 +96,7 @@ export function BotImChannelDialog({
   const [groupBinding, setGroupBinding] = useState<BotImBinding | null>()
   const titleRef = useRef<HTMLHeadingElement>(null)
   const formId = useId()
-  const [status, setStatus] = useState<{
-    connected: boolean
-    available: boolean
-    groupCreation?: boolean
-    scope?: string
-    simulatorUrl?: string
-  } | null>(null)
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof api.status>> | null>(null)
   const [targets, setTargets] = useState<BotImBinding[]>([])
   const [targetId, setTargetId] = useState("")
   const [targetLoading, setTargetLoading] = useState(false)
@@ -125,10 +119,13 @@ export function BotImChannelDialog({
   const [created, setCreated] = useState<GroupCreationOutcome>()
   const creation = useZhaohuGroupDraft(bot.name, { groupName: bot.name + "协作群" })
   const resetCreation = creation.reset
-  const canCreateGroup = Boolean(status?.available && status.scope && status.groupCreation &&
-    api.createGroup && !bot.archived && !bot.deleting)
-  const chooseMethod = !spaceProject && !group && kind === "group" && !retryOperation
-  const creating = chooseMethod && newGroup
+  // Availability is checked by the main process before it reserves a binding.
+  const chooseMethod = !spaceProject && !group && kind === "group"
+  const creating = chooseMethod && newGroup && !retryOperation
+  const creationBlock = bot.archived || bot.deleting ? "请先恢复 Bot，再创建群聊。"
+    : !api.createGroup ? "当前版本不支持创建招乎群，请更新 App。"
+    : !status?.connected || !status.scope ? "连接招乎后即可创建群聊。"
+    : !status.available ? "当前连接未开启 Bot 接入，请联系管理员。" : undefined
   const [receiptId, setReceiptId] = useState<string | null>(savedReceipt)
   const [copyFeedback, setCopyFeedback] = useState<{
     id: string
@@ -819,19 +816,15 @@ export function BotImChannelDialog({
                     </label>
                   ))}
                 </div>
-                {kind === "dm" ? (
+                {kind === "dm" && (
                   <p className="bot-im-connect-channel-note">
                     招乎私聊与 App 主对话共用聊天记录和任务。{sharingNote}
-                  </p>
-                ) : chooseMethod && !canCreateGroup && !creating && status?.available && !bot.archived && (
-                  <p className="bot-im-connect-channel-note">
-                    当前仅支持接入已有群。如需新群，请先在招乎创建，再用下方指令接入。
                   </p>
                 )}
               </fieldset>
             )}
-            {chooseMethod && (canCreateGroup || creating) && (
-              <ZhaohuGroupMethod create={creating} available={canCreateGroup} disabled={busy}
+            {chooseMethod && (
+              <ZhaohuGroupMethod create={creating} disabled={busy || !!retryOperation}
                 onChange={next => {
                   setSelected(null)
                   setSwitchNotice(null)
@@ -859,7 +852,7 @@ export function BotImChannelDialog({
             {creating ? (
               <>
                 {needsImport && <p role="alert" className="bot-im-connect-error">请至少选一项要带入的内容。</p>}
-                {!canCreateGroup && <p role="alert" className="bot-im-connect-error">当前无法新建群聊，请检查 Bot 和招乎连接。</p>}
+                {creationBlock && <p role="status" className="bot-im-connect-hint">{creationBlock}</p>}
               </>
             ) : <>
             {retryOperation?.replace && (
@@ -1114,7 +1107,8 @@ export function BotImChannelDialog({
             busy={busy}
             onBusy={setBusy}
             onCancel={onClose}
-            disabled={!canCreateGroup || needsImport || awaitingRecent}
+            key={status?.groupCreationUnavailableReason ?? String(status?.groupCreation)}
+            disabled={!!creationBlock || needsImport || awaitingRecent}
             input={{ botId: bot.id, expectedScope: status?.scope ?? "", selection: startSelection, members: [] }}
             onResult={outcome => {
               if (!live.current || connectionScope.current !== status?.scope) return

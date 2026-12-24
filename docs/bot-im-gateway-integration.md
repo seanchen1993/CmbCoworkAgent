@@ -131,7 +131,7 @@ flowchart LR
 
 ## 从业务页面创建招乎协作群
 
-在 Bot 详情中打开「招乎接入」→「招乎群聊」。默认「接入已有群」沿用绑定指令。支持建群的网关还可选择「创建新群」，直接使用当前 Bot。两种方式共用对话带入设置。创建时可预览、编辑或关闭开场白，成功后可直接打开群聊。
+在 Bot 详情中打开「招乎接入」→「招乎群聊」。默认「接入已有群」沿用绑定指令。「创建新群」始终显示，直接使用当前 Bot。两种方式共用对话带入设置。创建时可预览、编辑或关闭开场白，成功后可直接打开群聊。
 
 项目页和产品页可调用独立的建群弹窗，复用同一套建群控件。调用方负责提供候选人及其真实招乎 OpenID。一次选择一个服务 Bot，群主和平台机器人由网关补入。调用方不需要生成或发送绑定码。
 
@@ -165,3 +165,9 @@ const result = await openCreateZhaohuGroup({
 - `openingMessage` 可传入自定义文本或 Markdown，最多 2800 个 UTF-16 码元。省略时预填默认开场白，传 `false` 默认不发。用户可更改预览内容或取消发送。默认文案使用 Bot 名和已确认的主题，不带入背景正文、链接或文件。群接入成功后通过消息接口发送，不调用模型。
 - `result.status` 为 `connected` 时，`bindingId` 是网关绑定标识，`conversationId` 是本地会话标识。开场白投递未确认时仍返回已接入并附带提示。`pending` 表示群已创建但接入未确认，请使用已有群的接入流程。`failed` 和 `cancelled` 分别表示操作失败和用户取消。超时不重试，请先在招乎确认是否已建群。
 - 需要网关协商 `bot-group-create-v1`。旧版仍可通过指令绑定已有招乎群。隔离联调请参阅网关仓库的 `BOT_IM_INTEGRATION.md`。
+
+### 建群不可用时排查
+
+- 在桌面控制台执行 `await window.api.bots.im.status()`。`connected` 代表连接已认证，`available` 代表 Bot 通道可用。建群另看 `groupCreation === true`。通道可用但未取得建群能力时，表单仍可填写，提交后显示原因并保留草稿，不预留绑定。
+- 新版 App 在 HELLO 声明 `bot-group-create-diagnostics-v1`。网关可通过 WELCOME 返回 `groupCreationUnavailableReason`。常见原因包括缺少姓名 `GROUP_CREATOR_NAME_MISSING`、当前绑定与登录账号不符 `GROUP_CREATOR_IDENTITY_MISMATCH`、网关关闭建群 `BOT_GROUP_CREATE_DISABLED`。旧网关未提供建群能力且没有原因码，或返回未知原因时，App 使用 `GROUP_CREATE_NOT_NEGOTIATED`，仍可接入已有群。
+- App 日志搜索 `[IM] Bot capabilities`，按同一 `sessionId` 对照网关的 `WSS Bot capabilities`。调整身份或网关配置后，需重新建立招乎连接才能重新协商，弹窗内刷新只读取当前连接状态。

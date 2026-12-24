@@ -3,6 +3,7 @@ import { Check, CircleAlert, ChevronDown, Link2, Loader2, Plus } from "lucide-re
 import { DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import {
+  groupCreationMessages,
   MAX_GROUP_OPENING,
   type CreateZhaohuGroupInput,
   type CreateZhaohuGroupResult
@@ -12,12 +13,10 @@ import type { BotImClient } from "../../../../shared/bots/im-channel"
 
 export function ZhaohuGroupMethod({
   create,
-  available,
   disabled,
   onChange
 }: {
   create: boolean
-  available: boolean
   disabled: boolean
   onChange(create: boolean): void
 }) {
@@ -37,7 +36,6 @@ export function ZhaohuGroupMethod({
             name={id}
             value={value}
             checked={create === (value === "new")}
-            disabled={value === "new" && !available}
             aria-labelledby={id + value}
             aria-describedby={id + value + "-note"}
             onChange={() => onChange(value === "new")}
@@ -165,11 +163,13 @@ export function ZhaohuGroupFooter({
   onResult(outcome: GroupCreationOutcome): void
 }) {
   const lock = useRef(false)
+  const [issue, setIssue] = useState<string>()
   const blocked =
     disabled || busy || draft.invalid || !input.botId || !input.expectedScope || !api?.createGroup
   async function submit() {
     if (blocked || lock.current || !api?.createGroup) return
     lock.current = true
+    setIssue(undefined)
     onBusy(true)
     const operationId = crypto.randomUUID()
     const groupName = draft.name.trim()
@@ -192,11 +192,17 @@ export function ZhaohuGroupFooter({
       lock.current = false
       onBusy(false)
     }
+    // No binding was reserved. Keep the draft and selection intact for reconnect or retry.
+    if (result.status === "failed" && result.unavailableReason) {
+      setIssue(groupCreationMessages[result.unavailableReason])
+      return
+    }
     onResult({ result, groupName, useMain: input.selection.mode === "connect_current" })
   }
 
   return (
     <footer className="bot-im-create-footer">
+      {issue && <p role="alert" className="bot-im-create-issue"><CircleAlert size={15} aria-hidden="true" />{issue}</p>}
       <fieldset className="bot-im-connect-field" disabled={busy}>
         <ZhaohuGroupOpening draft={draft} compact={compact} />
       </fieldset>

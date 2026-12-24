@@ -1,6 +1,29 @@
 import type { BotGroupContextSelection } from "./im-channel"
 
 export const BOT_GROUP_CREATE_EXTENSION = "bot-group-create-v1"
+export const BOT_GROUP_CREATE_DIAGNOSTICS = "bot-group-create-diagnostics-v1"
+
+export const groupCreationMessages = {
+  BOT_CHANNEL_NOT_REQUESTED: "当前连接未请求 Bot 接入，请重新连接招乎。",
+  BOT_CHANNEL_DISABLED: "网关未开启 Bot 接入，请联系管理员。",
+  GROUP_CREATE_NOT_REQUESTED: "当前连接未请求建群，请重新连接招乎。",
+  GROUP_CREATE_SERVICE_UNAVAILABLE: "网关的建群服务暂不可用，请联系管理员。",
+  BOT_GROUP_CREATE_DISABLED: "网关未开启建群功能。可先在招乎建群，再选择「接入已有群」。",
+  GROUP_CREATOR_OPEN_ID_MISSING: "当前账号缺少招乎身份信息，请联系管理员核对登录配置。",
+  GROUP_CREATOR_IDENTITY_MISMATCH: "登录账号与当前绑定的招乎账号不一致。请核对账号绑定，或使用「接入已有群」。",
+  GROUP_CREATOR_NAME_MISSING: "登录信息中缺少建群所需的姓名，请联系管理员核对账号信息。",
+  GROUP_CREATE_NOT_NEGOTIATED: "当前连接未提供建群能力。请重新连接招乎，或先在招乎建群再接入。"
+} as const
+
+export type GroupCreationUnavailableReason = keyof typeof groupCreationMessages
+
+/** Never display or log arbitrary strings from a different gateway version. */
+export function groupCreationReason(value: unknown): GroupCreationUnavailableReason {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(groupCreationMessages, value)
+    ? (value as GroupCreationUnavailableReason)
+    : "GROUP_CREATE_NOT_NEGOTIATED"
+}
+
 export const MAX_GROUP_INVITEES = 100
 export const MAX_GROUP_OPENING = 2800
 export const GROUP_OPEN_ID = /^[A-Za-z0-9:_-]{1,128}$/
@@ -53,6 +76,7 @@ export interface CreateZhaohuGroupResult {
   bindingId?: string
   conversationId?: string
   message?: string
+  unavailableReason?: GroupCreationUnavailableReason
 }
 
 export function defaultZhaohuOpening(

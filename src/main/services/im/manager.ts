@@ -109,10 +109,12 @@ export class BuiltinRobotManager {
     this.getBotHost = resolver
   }
   botChannelStatus(): Awaited<ReturnType<import("../../../shared/bots/im-channel").BotImClient["status"]>> {
+    const reason = this.client?.groupCreationUnavailableReason?.()
     return {
       connected: this.client?.isAuthenticated() ?? false,
       available: this.client?.supportsBotChannel() ?? false,
       ...(this.client?.supportsGroupCreation?.() ? { groupCreation: true } : {}),
+      ...(reason ? { groupCreationUnavailableReason: reason } : {}),
       scope: botImScopeId(botGatewayIdentity(), this.gatewayStatus.principalId ?? ""),
       simulatorUrl: localSimulator()?.page
     }

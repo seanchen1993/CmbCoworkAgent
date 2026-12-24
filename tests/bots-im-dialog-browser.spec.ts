@@ -18,6 +18,7 @@ type CreationWindow = typeof window & {
     mainOpened: number
     close: number
     createError?: string
+    reason?: string
     pending?: boolean
     scope: string
   }
@@ -41,8 +42,9 @@ import {BotGroupImportWorkPicker} from './src/renderer/src/components/bots/BotGr
 window.setFixtureTheme=applyThemePreference;applyThemePreference('cmbdevclaw-white');
 const state=window.fixture={connected:false,available:false,settingsOpened:0,attempts:[],selections:[],bindings:[],opened:[],historyReads:0,openedGroups:[],mainOpened:0,close:0,lost:true,targets:[],replacements:[],scope:'test-environment'};
 Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text=>{if(state.clipboardDenied)throw Error('denied');state.clipboard=text}}});
-const api={status:async()=>({connected:state.connected,available:state.available,scope:state.scope,groupCreation:state.groupCreation}),replacementTargets:async(kind)=>state.targets.filter(b=>b.kind===kind),
+const api={status:async()=>({connected:state.connected,available:state.available,scope:state.scope,groupCreation:state.groupCreation,groupCreationUnavailableReason:state.reason}),replacementTargets:async(kind)=>state.targets.filter(b=>b.kind===kind),
 createGroup:async input=>{
+  if(!state.groupCreation)return {status:'failed', unavailableReason:state.reason??'GROUP_CREATE_NOT_NEGOTIATED'};
   state.newGroups.push(input);
   if(state.createError)throw Error(state.createError);
   if(state.pending)return {status:'pending',message:'请在已创建的群中完成接入。'};
@@ -191,7 +193,28 @@ window.showDialog();`
     assert.equal(await groupProject.count(), 0)
     await groupChat.check()
     assert(await blank.isChecked())
-    assert.equal(await newGroup.count(), 0, "older gateways only support binding by instruction")
+    assert(await newGroup.isEnabled(), "the new group option stays visible even on older gateways")
+    await newGroup.check()
+    const draftName = page.getByPlaceholder("输入群聊名称")
+    await draftName.fill("保留的群名")
+    await page.getByRole("button", { name: "预览和编辑" }).click()
+    const draftGreeting = page.getByRole("textbox", { name: "群开场白", exact: true })
+    await draftGreeting.fill("保留开场白")
+    const submitDraft = page.getByRole("button", { name: "创建并接入", exact: true })
+    await submitDraft.click()
+    await page.getByRole("alert").filter({ hasText: "当前连接未提供建群能力" }).waitFor()
+    assert.equal(await draftName.inputValue(), "保留的群名")
+    assert.equal(await draftGreeting.inputValue(), "保留开场白")
+    await page.evaluate(() => { (window as CreationWindow).fixture.reason = "GROUP_CREATOR_IDENTITY_MISMATCH" })
+    await page.getByRole("button", { name: "刷新", exact: true }).click()
+    await page.getByText(/当前连接未提供建群能力/).waitFor({state:"hidden"})
+    await submitDraft.click()
+    await page.getByRole("alert").filter({hasText:"招乎账号不一致"}).waitFor()
+    assert.equal(await draftName.inputValue(), "保留的群名")
+    await page.getByRole("radio", {name:"接入已有群", exact:true}).check()
+    assert.equal(await page.getByRole("alert").count(), 0)
+    assert(await copyGroup.isEnabled())
+    await page.evaluate(() => { delete (window as CreationWindow).fixture.reason })
     const current = page.getByRole("radio", { name: "将群接到当前 Bot 对话", exact: true })
     await current.check()
     assert(await page.getByRole("button", { name: "确认并复制接入指令" }).isEnabled())

@@ -47,9 +47,8 @@ export default function ZhaohuGroupDialog({
       const api = client.im
       if (!api?.createGroup) throw new Error("当前版本暂不支持创建招乎群。")
       const status = await api.status()
-      if (!status.available || !status.scope) throw new Error("请先登录并连接招乎。")
-      if (!status.groupCreation)
-        throw new Error("当前网关暂不支持建群，可在招乎建群后使用绑定指令接入。")
+      if (!status.connected || !status.scope) throw new Error("请先登录并连接招乎。")
+      if (!status.available) throw new Error("当前连接未开启 Bot 接入，请联系管理员。")
       const bots = (await client.snapshot()).bots.filter((bot) => !bot.archived && !bot.deleting)
       if (!bots.length) throw new Error("暂无可用的 Bot，请先新建或恢复一个 Bot。")
       if (live) setReady({ bots, scope: status.scope })

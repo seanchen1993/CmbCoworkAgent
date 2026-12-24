@@ -287,7 +287,14 @@ export interface BotImClient {
     bindingId: string,
     before?: string
   ): Promise<{ items: import("./mock-channel").BotMockFeedEntry[]; before: string | null }>
-  status(): Promise<{ connected: boolean; available: boolean; groupCreation?: boolean; scope?: string; simulatorUrl?: string }>
+  status(): Promise<{
+    connected: boolean
+    available: boolean
+    groupCreation?: boolean
+    groupCreationUnavailableReason?: import("./im-create-group").GroupCreationUnavailableReason
+    scope?: string
+    simulatorUrl?: string
+  }>
   /** The local conversation identifies the original group and account, including for a reconnect receipt. */
   conversationBinding(botId: string, conversationId: string, receiptId?: string): Promise<BotImBinding | null>
   list(botId: string, before?: string): Promise<BotImBindingPage>

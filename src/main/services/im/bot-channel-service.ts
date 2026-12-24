@@ -1,4 +1,4 @@
-import type { CreateZhaohuGroupInput, CreateZhaohuGroupResult } from "../../../shared/bots/im-create-group"
+import { groupCreationMessages, type CreateZhaohuGroupInput, type CreateZhaohuGroupResult } from "../../../shared/bots/im-create-group"
 import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../../shared/bots/im-mentions"
 import { BotError, type BotDefinition } from "../../../shared/bots/contracts"
 import type { BotGroupContextSelection } from "../../../shared/bots/im-channel"
@@ -36,6 +36,7 @@ export type BotImGatewayClient = Pick<
       | "supportsMarkdownReplies"
       | "supportsBotCards"
       | "supportsGroupCreation"
+      | "groupCreationUnavailableReason"
       | "supportsGroupMentions"
       | "searchGroupMembers"
       | "supportsWorkRestart"
@@ -417,8 +418,10 @@ export class BotImChannelService {
   async createGroup(input: CreateZhaohuGroupInput): Promise<CreateZhaohuGroupResult> {
     const { operationId, botId, groupName, members, selection } = input
     const receipt = { botId, operationId }
-    if (!this.client.supportsGroupCreation?.())
-      return { ...receipt, status: "failed", message: "当前网关不支持创建招乎群，请使用绑定指令。" }
+    if (!this.client.supportsGroupCreation?.()) {
+      const unavailableReason = this.client.groupCreationUnavailableReason?.() ?? "GROUP_CREATE_NOT_NEGOTIATED"
+      return { ...receipt, status: "failed", unavailableReason, message: groupCreationMessages[unavailableReason] }
+    }
     if (selection.mode === "space_connect" || selection.mode === "reconnect" || selection.mode === "reuse_bot_thread")
       throw new BotError("INVALID_INPUT", "请选择新群的上下文。")
 
@@ -483,12 +486,13 @@ export class BotImChannelService {
         return { ...receipt, status: "pending", message: code === "GROUP_CREATED_ROBOT_MISSING"
           ? "群聊已创建，请在招乎邀请 @CMBDevClaw Bot 入群，再使用绑定指令接入。"
           : "群聊已创建，Bot 接入未确认。请查看招乎接入记录，必要时使用绑定指令接入，无需重新建群。" }
+      if (code === "BOT_GROUP_CREATE_DISABLED")
+        return { ...receipt, status: "failed", unavailableReason: code, message: groupCreationMessages[code] }
       if (stage === "prepare") throw error
       const reasons: Record<string, string> = {
         GROUP_CREATE_TIMEOUT: "创建请求超时，请先在招乎确认群聊是否已创建。",
         GROUP_CREATE_FAILED: "招乎拒绝创建群聊，请检查成员和机器人建群权限。",
         GROUP_CREATOR_UNAVAILABLE: "无法确认建群人，请重新登录招乎。",
-        BOT_GROUP_CREATE_DISABLED: "当前网关不支持建群，请使用绑定指令。",
         INVALID_PAYLOAD: "建群信息无效，请检查群名及成员信息。"
       }
       return { ...receipt, status: "failed", message: reasons[code ?? ""] ??

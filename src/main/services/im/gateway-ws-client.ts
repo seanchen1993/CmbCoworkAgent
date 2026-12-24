@@ -1,4 +1,7 @@
-import { BOT_GROUP_CREATE_EXTENSION } from "../../../shared/bots/im-create-group"
+import {
+  BOT_GROUP_CREATE_EXTENSION, BOT_GROUP_CREATE_DIAGNOSTICS, groupCreationReason,
+  type GroupCreationUnavailableReason
+} from "../../../shared/bots/im-create-group"
 import { BOT_GROUP_MENTIONS_EXTENSION, IM_GROUP_MENTIONS_UNAVAILABLE, readGroupMemberPage, type BotImGroupMemberPage } from "../../../shared/bots/im-mentions"
 import { ImDeliveryOrder, nextImDeliveryOrder } from "./delivery-order"
 import { BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION, type BotImFileCommand, type BotImFileResult } from "../../../shared/bots/im-file"
@@ -204,6 +207,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
   private botFileReceipts = false
   private groupMentions = false
   private groupCreation = false
+  private groupCreateReason?: GroupCreationUnavailableReason
   private readonly memberCommands = new Map<string, PendingCommand<BotImGroupMemberPage>>()
   private botFiles = false
   private readonly fileCommands = new Map<string, PendingCommand<BotImFileResult>>()
@@ -265,6 +269,9 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
   supportsBotFiles(): boolean { return this.supportsBotChannel() && this.botFiles }
 
   supportsGroupCreation(): boolean { return this.supportsBotChannel() && this.groupCreation }
+  groupCreationUnavailableReason(): GroupCreationUnavailableReason | undefined {
+    return this.isAuthenticated() ? this.groupCreateReason : undefined
+  }
   supportsGroupMentions(): boolean { return this.supportsBotChannel() && this.groupMentions }
 
   async searchGroupMembers(bindingId: string, expectedVersion: number, keyword: string, offset: number): Promise<BotImGroupMemberPage> {
@@ -390,6 +397,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     this.botCards = false
     this.groupMentions = false
     this.groupCreation = false
+    this.groupCreateReason = undefined
     this.botFiles = false
     this.parallelBotFiles = false
     this.botFileReceipts = false
@@ -753,6 +761,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     this.botCards = false
     this.groupMentions = false
     this.groupCreation = false
+    this.groupCreateReason = undefined
     this.botFiles = false
     this.parallelBotFiles = false
     this.botFileReceipts = false
@@ -833,7 +842,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
         protocolExtensions: [
           DEFAULT_ROUTE_SYNC_EXTENSION,
           IM_MARKDOWN_REPLY_EXTENSION,
-          ...(this.options.onBotEvent ? [BOT_IM_EXTENSION, BOT_GROUP_MENTIONS_EXTENSION, BOT_GROUP_CREATE_EXTENSION, "bot-quit-v1", "bot-cards-v1", BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION] : [])
+          ...(this.options.onBotEvent ? [BOT_IM_EXTENSION, BOT_GROUP_MENTIONS_EXTENSION, BOT_GROUP_CREATE_EXTENSION, BOT_GROUP_CREATE_DIAGNOSTICS, "bot-quit-v1", "bot-cards-v1", BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION] : [])
         ]
       })
     })
@@ -960,7 +969,8 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
             "principalId",
             "serverTime",
             "heartbeatIntervalSeconds",
-            "protocolExtensions"
+            "protocolExtensions",
+            "groupCreationUnavailableReason"
           ],
           "WELCOME payload"
         )
@@ -993,6 +1003,11 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
           extensions.includes(BOT_IM_EXTENSION)
         )
         this.groupCreation = this.botChannel && Array.isArray(extensions) && extensions.includes(BOT_GROUP_CREATE_EXTENSION)
+        this.groupCreateReason = this.options.onBotEvent && !this.groupCreation
+          ? groupCreationReason(payload.groupCreationUnavailableReason) : undefined
+        if (this.options.onBotEvent) {
+          console.log(`[IM] Bot capabilities: sessionId=${sessionId}, botChannel=${this.botChannel}, groupCreateNegotiated=${this.groupCreation}, groupCreateReason=${this.groupCreateReason ?? "OK"}`)
+        }
         this.groupMentions = this.botChannel && Array.isArray(extensions) && extensions.includes(BOT_GROUP_MENTIONS_EXTENSION)
         this.quitNotice = this.botChannel && Array.isArray(extensions) && extensions.includes("bot-quit-v1")
         this.parallelBotFiles = Array.isArray(extensions) && extensions.includes(BOT_IM_FILE_PARALLEL_EXTENSION)

@@ -389,7 +389,15 @@ describe("Bot conversation foundation", () => {
   it("disables creation on legacy gateways and supports a silent group without a business background", async () => {
     const f = setup()
     const input = { ...newGroup(f.bot.id), businessContext: undefined, openingMessage: undefined }
-    expect((await f.service.createGroup(input)).status).toBe("failed")
+    expect(await f.service.createGroup(input)).toMatchObject({
+      status: "failed", unavailableReason: "GROUP_CREATE_NOT_NEGOTIATED",
+      message: expect.stringContaining("当前连接未提供建群能力")
+    })
+    Object.assign(f.client, {groupCreationUnavailableReason: () => "GROUP_CREATOR_NAME_MISSING"})
+    expect(await f.service.createGroup(input)).toMatchObject({
+      status: "failed", unavailableReason: "GROUP_CREATOR_NAME_MISSING",
+      message: expect.stringContaining("姓名")
+    })
     expect(f.client.botBindingCommand).not.toHaveBeenCalled()
     f.client.supportsGroupCreation.mockReturnValue(true)
     const [created, duplicate] = await Promise.all([f.service.createGroup(input), f.service.createGroup(input)])
