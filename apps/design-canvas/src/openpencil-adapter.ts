@@ -826,6 +826,20 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     }
   }
 
+  const runEdit = <T>(label: string, edit: () => T): T | undefined => {
+    if (ui.readOnly || editing() || dirty || ui.saving || ui.replacing) return undefined
+    try {
+      const result = editor.recordEdit({ label, ownStep: true, restoresSelection: true }, edit)
+      editor.runLayoutForNode(editor.state.currentPageId)
+      pruneSelection()
+      editor.requestRender()
+      return result
+    } catch (error) {
+      ui.message = String(error)
+      return undefined
+    }
+  }
+
   const state = (): CanvasState => ({
     revision,
     pageId: editor.state.currentPageId,
@@ -1132,6 +1146,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     isLayerLocked,
     selectLayer,
     mutate,
+    runEdit,
     history,
     execute,
     dispose() {

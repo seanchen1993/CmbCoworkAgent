@@ -1,0 +1,16 @@
+import assert from "node:assert/strict"
+import { colorToHex, formatTextLength, hexToColor, parseInspectorNumber, parseOpacity, parseTextLength } from "../src/components/inspector/inspector-format"
+assert.equal(parseOpacity("50%"), .5)
+assert.equal(parseOpacity("50"), .5)
+assert.equal(parseOpacity("0.5"), .5)
+assert.equal(parseOpacity("0"), 0)
+assert.equal(parseOpacity("1"), .01)
+assert.equal(parseOpacity("100"), 1)
+assert.equal(parseInspectorNumber("100+24", { current: 0 }), 124)
+assert.equal(parseInspectorNumber("200/2", { current: 0 }), 100)
+assert.equal(colorToHex(hexToColor("abc")!), "#aabbcc")
+assert.deepEqual(parseTextLength("12px", null), { value: 12, unit: "PIXELS" })
+assert.deepEqual(parseTextLength("120%", null), { value: 120, unit: "PERCENT" })
+assert.equal(parseTextLength("自动", { value: 12, unit: "PIXELS" }), null)
+assert.equal(formatTextLength(null), "自动")
+console.log("inspector-number-format: ok")
