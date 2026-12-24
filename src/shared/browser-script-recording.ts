@@ -137,7 +137,6 @@ const ROLE_PATTERNS: Array<{ pattern: RegExp; role: LocatorRole }> = [
   { pattern: /\bmenu item\b|\bmenuitem\b|\b菜单项\b/iu, role: "menuitem" },
   { pattern: /\boption\b|\b选项\b/iu, role: "option" }
 ]
-const WINDOWS_FAKEPATH_PATTERN = /^[a-z]:\\fakepath\\(.+)$/iu
 
 function quote(value: unknown): string {
   return JSON.stringify(value)
@@ -764,57 +763,6 @@ function parseScriptActionValue(expression: string): {
   }
 }
 
-function extractFakePathFileName(value: string | undefined): string | undefined {
-  if (!value) return undefined
-  return value.match(WINDOWS_FAKEPATH_PATTERN)?.[1]
-}
-
-function normalizeLegacyFileUploadPaths(value: string): string[] {
-  return [extractFakePathFileName(value) ?? value]
-}
-
-function shouldTreatFillAsLegacyFileUpload(
-  locator: BrowserLocatorMetadata,
-  target: string | undefined,
-  value: string | undefined
-): boolean {
-  if (!extractFakePathFileName(value)) return false
-
-  if (
-    isFileInputLocatorSource({
-      tagName: locator.tagName,
-      inputType: locator.inputType,
-      selector: locator.selector
-    })
-  ) {
-    return true
-  }
-
-  const targetText = [
-    locator.accessibleName,
-    locator.label,
-    locator.target,
-    locator.textContent,
-    target
-  ]
-    .filter((item): item is string => Boolean(item))
-    .join(" ")
-
-  return locator.role === "button" || /choose file|upload|文件|上传/iu.test(targetText)
-}
-
-function preservedFileUploadLocator(
-  locator: BrowserLocatorMetadata
-): BrowserLocatorMetadata | undefined {
-  return isFileInputLocatorSource({
-    tagName: locator.tagName,
-    inputType: locator.inputType,
-    selector: locator.selector
-  })
-    ? locator
-    : undefined
-}
-
 function extractVariableIdentifierFromExpression(expression: string): string | undefined {
   return expression.match(/变量_[\p{L}\p{N}_]+/u)?.[0]
 }
@@ -1036,37 +984,6 @@ function parseRecordedScriptActions(
       continue
     }
 
-    if (/^const\s+fileChooserPromise\d+\s*=\s*page\.waitForEvent\("filechooser"\);$/u.test(line)) {
-      continue
-    }
-
-    const fileChooserSetFilesMatch = /^await\s+fileChooser\d+\.setFiles\(\s*(.+)\s*\);$/u.exec(line)
-    if (fileChooserSetFilesMatch) {
-      const value = parseScriptActionValue(fileChooserSetFilesMatch[1]!)
-      const declaredDefault = value.identifier
-        ? variableDeclarations.get(value.identifier)?.defaultValue
-        : undefined
-      const paths =
-        value.values ??
-        (value.value
-          ? [value.value]
-          : Array.isArray(declaredDefault)
-            ? declaredDefault
-            : declaredDefault
-              ? [declaredDefault]
-              : [])
-      if (paths.length > 0 || value.identifier) {
-        pushAction(
-          {
-            kind: "fileUpload",
-            paths: paths.length > 0 ? paths : value.identifier ? [value.identifier] : []
-          },
-          value.identifier
-        )
-      }
-      continue
-    }
-
     const setInputFilesMatch = /^await\s+(.+)\.setInputFiles\(\s*(.+)\s*\);$/u.exec(line)
     if (setInputFilesMatch) {
       const locator = parseLocatorExpression(setInputFilesMatch[1]!)
@@ -1157,14 +1074,6 @@ function parseRecordedScriptActions(
         const declaredDefault = value.identifier
           ? variableDeclarations.get(value.identifier)?.defaultValue
           : undefined
-        if (shouldTreatFillAsLegacyFileUpload(locator, actionTarget, value.value)) {
-          pushAction({
-            kind: "fileUpload",
-            paths: normalizeLegacyFileUploadPaths(value.value!),
-            locator: preservedFileUploadLocator(locator)
-          })
-          break
-        }
         pushAction(
           {
             kind: "fill",
@@ -1389,21 +1298,6 @@ function generateScriptRecordingActionLines(
   return lines
 }
 
-export function extractScriptRecordingVariableNames(script: string): string[] {
-  const variableNames = new Set<string>(
-    extractScriptRecordingVariables(script).map((variable) => `变量-${variable.displayName}`)
-  )
-
-  for (const match of script.matchAll(/变量(?:_[\p{L}\p{N}_]+|\d+)/gu)) {
-    const identifier = match[0]
-    variableNames.add(
-      identifier.startsWith("变量_") ? toPromptVariableName(identifier) : identifier
-    )
-  }
-
-  return Array.from(variableNames)
-}
-
 export function extractScriptRecordingVariables(script: string): ScriptRecordingVariable[] {
   const variables: ScriptRecordingVariable[] = []
   const seenIdentifiers = new Set<string>()
@@ -1467,7 +1361,6 @@ export function generateScriptRecording(
   actions: BrowserRecordedAction[],
   options: ScriptRecordingOptions = {}
 ): string {
-  const source = options.source ?? actions[0]?.source ?? "script"
   const scriptedActions = actions
   const variableDescriptorMap = buildVariableDescriptorMap(
     scriptedActions,
@@ -1489,8 +1382,6 @@ export function generateScriptRecording(
     lines.length > 0
       ? lines.map((line) => `  ${line}`).join("\n")
       : "  // No supported Playwright browser actions were recorded."
-  const testName = source === "script" ? "recorded script flow" : "legacy recorded flow"
-
   const deviceViewportMetadata = options.deviceViewport
     ? `\n// cmb-browser-device-viewport: ${Math.round(options.deviceViewport.width)}x${Math.round(options.deviceViewport.height)}`
     : ""
@@ -1499,7 +1390,7 @@ export function generateScriptRecording(
 
 ${variableDeclarations ? `${variableDeclarations}\n` : ""}
 
-test(${quote(testName)}, async ({ page }) => {
+test("recorded script flow", async ({ page }) => {
   // Review generated locators before committing this test.
 ${body}
 });
@@ -1516,31 +1407,6 @@ export function stabilizeDynamicElementUiOverlayLocators(script: string): string
   )
 }
 
-export function buildScriptExecutableScript(script: string): string {
-  const normalizedScript = stabilizeDynamicElementUiOverlayLocators(script).replace(
-    /^(\s*const\s+变量_[\p{L}\p{N}_]+)\s*:\s*string\[\](\s*=\s*.+;\s*\/\/\s*变量[-_].*)$/gmu,
-    "$1$2"
-  )
-  const lines = normalizedScript.split(/\r?\n/u).filter((line) => !/^\s*import\s+/u.test(line))
-  const testStartIndex = lines.findIndex((line) => /^\s*test\s*\(/u.test(line))
-  if (testStartIndex === -1) {
-    return collapseRedundantChoiceClickLines(lines.join("\n")).trimStart().trimEnd()
-  }
-
-  let testEndIndex = -1
-  for (let index = lines.length - 1; index > testStartIndex; index -= 1) {
-    if (/^\s*\}\);\s*$/u.test(lines[index]!)) {
-      testEndIndex = index
-      break
-    }
-  }
-
-  if (testEndIndex === -1) {
-    return collapseRedundantChoiceClickLines(lines.join("\n")).trimStart().trimEnd()
-  }
-  return collapseRedundantChoiceClickLines(
-    [...lines.slice(0, testStartIndex), ...lines.slice(testStartIndex + 1, testEndIndex)].join("\n")
-  )
-    .trimStart()
-    .trimEnd()
+export function normalizeScriptForPlaywrightTest(script: string): string {
+  return collapseRedundantChoiceClickLines(stabilizeDynamicElementUiOverlayLocators(script))
 }

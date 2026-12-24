@@ -86,7 +86,9 @@ export function BrowserPlaybackControl({
     : shouldShowPlaybackSummary(playbackState, preferFallbackStatusWhenPlaybackInactive)
   const playbackStatusActive = playbackState.status === "running"
   const playbackDetailLabel = getPlaybackStatusDetail(playbackState)
-  const playbackStepLabel = `${Math.max(0, playbackState.completedSteps ?? 0)}/${Math.max(0, playbackState.totalSteps ?? 0)} 步`
+  const playbackStepLabel = playbackState.totalSteps === undefined
+    ? ""
+    : ` - 执行步骤 ${Math.max(0, playbackState.completedSteps ?? 0)}/${Math.max(0, playbackState.totalSteps)} 步`
   const playbackScriptLabel =
     playbackLabelOverride?.trim() || playbackState.label?.trim() || playbackState.fileName?.trim()
   const startedAtMs = playbackState.startedAt ? Date.parse(playbackState.startedAt) : Number.NaN
@@ -106,6 +108,7 @@ export function BrowserPlaybackControl({
   }, [playbackState.endedAt, playbackState.error, playbackState.startedAt, playbackState.status])
   const playbackErrorMessage =
     playbackState.status === "error" ? (playbackState.error?.trim() ?? "") : ""
+  const playbackErrorSummary = playbackErrorMessage.split(/\r?\n/u).slice(0, 2)
   const showPlaybackError =
     playbackModeActive &&
     Boolean(playbackErrorKey) &&
@@ -114,7 +117,7 @@ export function BrowserPlaybackControl({
   const statusDotClassName = playbackHasOutput
     ? getPlaybackStatusDotClassName(playbackState.status)
     : fallbackDotClassName
-  const playbackStatusDetail = `${getPlaybackStatusText(playbackState)} - ${playbackDetailLabel} - 执行步骤 ${playbackStepLabel} - 耗时 ${formatPlaybackDuration(playbackDurationMs)}`
+  const playbackStatusDetail = `${getPlaybackStatusText(playbackState)} - ${playbackDetailLabel}${playbackStepLabel} - 耗时 ${formatPlaybackDuration(playbackDurationMs)}`
   const statusLine = playbackHasOutput
     ? playbackModeActive && playbackScriptLabel
       ? `“${playbackScriptLabel}”操作 - ${playbackStatusDetail}`
@@ -152,13 +155,15 @@ export function BrowserPlaybackControl({
       <div className={"w-full"}>
         {showPlaybackError ? (
           <div
-            className="flex min-w-0 items-center gap-1 overflow-hidden text-[10px] leading-none text-destructive"
+            className="flex min-w-0 items-center gap-1 overflow-hidden text-[11px] leading-tight text-destructive"
             role="alert"
             aria-live="polite"
           >
             <AlertTriangle className="size-3 shrink-0" strokeWidth={1.8} />
-            <span className="min-w-0 flex-1 truncate" title={playbackErrorMessage}>
-              {playbackErrorMessage}
+            <span className="min-w-0 flex-1" title={playbackErrorMessage}>
+              {playbackErrorSummary.map((line, index) => (
+                <span key={index} className="block truncate">{line}</span>
+              ))}
             </span>
             <Button
               type="button"

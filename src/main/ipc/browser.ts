@@ -36,6 +36,7 @@ import {
   isBrowserScriptExecutionCancelledError,
   onBrowserScriptExecutionStateChange
 } from "../browser/record/common/browser-script-execution-service"
+import { disposeSharedBrowserScriptExecutionConnection } from "../browser/record/common/browser-connection-service"
 import {
   deleteBrowserScriptLibraryEntry,
   listBrowserScriptLibraryEntries,
@@ -45,11 +46,11 @@ import {
 } from "../browser/record/common/browser-script-library-service"
 import {
   getScriptRecording,
-  installScriptRecorderForSubtree,
   onScriptRecordingChange,
   pauseScriptRecording,
   resumeScriptRecording,
   startScriptRecording,
+  startUpstreamScriptRecording,
   stopScriptRecording,
   updateScriptRecordingDraft
 } from "../browser/record/script-record/script-recording-service"
@@ -57,6 +58,16 @@ import { invalidateGlobalMcpCapabilityService } from "../mcp/capability-service"
 import { getBrowserCdpConfigAsync, saveBrowserCdpConfigAsync } from "../storage"
 
 const BROWSER_SERVICE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[BrowserService]`
+let rendererUnloadCleanup: Promise<void> = Promise.resolve()
+
+async function stopBrowserAutomation(): Promise<void> {
+  await cancelRecordingScriptExecutionInBuiltinBrowser()
+  try {
+    await stopScriptRecording()
+  } finally {
+    await disposeSharedBrowserScriptExecutionConnection()
+  }
+}
 
 export type GetMainWindow = () => BrowserWindow | null
 
@@ -94,20 +105,22 @@ function registerBrowserRendererLifecycleIpc({
       return
     }
 
-    browserService.disposeAll()
+    rendererUnloadCleanup = stopBrowserAutomation()
+      .catch((error) => console.warn(`${BROWSER_SERVICE_LOG_PREFIX} Renderer unload cleanup failed`, error))
+      .then(() => { browserService.disposeAll() })
+      .catch((error) => console.warn(`${BROWSER_SERVICE_LOG_PREFIX} Browser view disposal failed`, error))
   })
 }
 
 function registerBrowserControlIpc({ browserService, ipcMain }: BrowserIpcContext): void {
-  ipcMain.handle("browser:attach", (_event, options?: BrowserAttachOptions) => {
+  ipcMain.handle("browser:attach", async (_event, options?: BrowserAttachOptions) => {
+    await rendererUnloadCleanup
     return browserService.attach(options)
   })
 
   ipcMain.handle("browser:detach", async () => {
-    // detach is the Browser workspace reset boundary. Make playback shutdown
-    // authoritative in the main process so no renderer caller can accidentally
-    // leave a script driving a disposed/recreated BrowserView.
-    await cancelRecordingScriptExecutionInBuiltinBrowser()
+    await rendererUnloadCleanup
+    await stopBrowserAutomation()
     return browserService.detach()
   })
 
@@ -151,18 +164,17 @@ function registerBrowserControlIpc({ browserService, ipcMain }: BrowserIpcContex
   )
 }
 
-async function installScriptRecorderOnActiveBrowser(browserService: BrowserService): Promise<void> {
-  const webContents = browserService.getWebContents()
-  if (!webContents) return
-  await installScriptRecorderForSubtree(webContents.mainFrame)
-}
-
-function registerBrowserScriptRecordingIpc({ browserService, ipcMain }: BrowserIpcContext): void {
+function registerBrowserScriptRecordingIpc({ ipcMain }: BrowserIpcContext): void {
   ipcMain.handle(
     "browser:startScriptRecording",
     async (_event, options?: ScriptRecordingStartOptions): Promise<BrowserRecordingSession> => {
       const session = startScriptRecording(options)
-      await installScriptRecorderOnActiveBrowser(browserService)
+      try {
+        await startUpstreamScriptRecording()
+      } catch (error) {
+        await stopScriptRecording()
+        throw error
+      }
       return session
     }
   )
@@ -180,7 +192,6 @@ function registerBrowserScriptRecordingIpc({ browserService, ipcMain }: BrowserI
 
   ipcMain.handle("browser:resumeScriptRecording", async (): Promise<BrowserRecordingSession> => {
     const session = resumeScriptRecording()
-    await installScriptRecorderOnActiveBrowser(browserService)
     return session
   })
 

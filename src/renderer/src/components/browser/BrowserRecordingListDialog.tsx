@@ -30,8 +30,9 @@ import {
 } from "@/components/ui/dialog"
 import { MAX_BROWSER_SCRIPT_LIBRARY_ENTRIES } from "../../../../shared/browser-types"
 import type { BrowserScriptLibraryEntry } from "../../../../shared/browser-types"
-import { countTextLines } from "@/lib/browser-script-text"
+import { countTextLines, hasRecordedFileUpload } from "@/lib/browser-script-text"
 import { BrowserScriptEditor } from "./BrowserScriptEditor"
+import { BrowserUploadPathReminderDialog } from "./BrowserUploadPathReminderDialog"
 import {
   formatPlaybackDuration,
   type BrowserPlaybackHistoryEntry
@@ -201,6 +202,7 @@ export function BrowserRecordingListDialog({
   const [detailInitialDisplayName, setDetailInitialDisplayName] = useState("")
   const [detailCopied, setDetailCopied] = useState(false)
   const [detailLoading, setDetailLoading] = useState(false)
+  const [pendingUploadSaveAction, setPendingUploadSaveAction] = useState<"save" | "saveAs" | null>(null)
   const [currentPage, setCurrentPage] = useState(
     initialSelectedEntryIndex >= 0 ? Math.floor(initialSelectedEntryIndex / PAGE_SIZE) + 1 : 1
   )
@@ -386,9 +388,13 @@ export function BrowserRecordingListDialog({
   const isLibraryFull = entries.length >= MAX_BROWSER_SCRIPT_LIBRARY_ENTRIES
   const saveAsNameConflict = hasBrowserRecordingNameConflict(entries, detailDisplayNameValue)
 
-  const handleSaveDetailScript = async (): Promise<void> => {
+  const handleSaveDetailScript = async (confirmed = false): Promise<void> => {
     const displayName = detailDisplayNameValue.trim()
     if (!selectedEntry || !detailDirty || !detailScriptValue.trim() || !displayName) return
+    if (!confirmed && hasRecordedFileUpload(detailScriptValue)) {
+      setPendingUploadSaveAction("save")
+      return
+    }
     await onSaveScript(selectedEntry, detailScriptValue, displayName)
     setDetailInitialScript(detailScriptValue)
     setDetailDisplayName(displayName)
@@ -402,11 +408,15 @@ export function BrowserRecordingListDialog({
     )
   }
 
-  const handleSaveAsScript = async (): Promise<void> => {
+  const handleSaveAsScript = async (confirmed = false): Promise<void> => {
     const displayName = detailDisplayNameValue.trim()
     if (!selectedEntry || !detailScriptValue.trim() || !displayName) return
     if (saveAsNameConflict) {
       toast.error("另存为必须使用新的操作名称")
+      return
+    }
+    if (!confirmed && hasRecordedFileUpload(detailScriptValue)) {
+      setPendingUploadSaveAction("saveAs")
       return
     }
     const savedEntry = await onSaveAsScript(selectedEntry, detailScriptValue, displayName)
@@ -429,8 +439,8 @@ export function BrowserRecordingListDialog({
     await onContinueRecording(selectedEntry, detailScriptValue)
   }
 
+  // 设置只遮住弹层，不改变 open，避免触发上面的草稿重置和文件重读。
   return (
-    // 设置只遮住弹层，不改变 open，避免触发上面的草稿重置和文件重读。
     <Dialog open={open && visible} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[calc(100vh-2rem)] w-[calc(100vw-2rem)] max-w-[1300px] flex-col gap-0 overflow-hidden border-border/70 p-0 shadow-2xl sm:max-h-[88vh]">
         <DialogHeader className="shrink-0 border-b border-border/70 bg-[linear-gradient(180deg,color-mix(in_srgb,var(--primary)_7%,transparent),transparent)] px-5 pt-2 pb-1">
@@ -1053,6 +1063,16 @@ export function BrowserRecordingListDialog({
             )}
           </div>
         )}
+        <BrowserUploadPathReminderDialog
+          open={pendingUploadSaveAction !== null}
+          onOpenChange={(open) => { if (!open) setPendingUploadSaveAction(null) }}
+          onContinue={() => {
+            const action = pendingUploadSaveAction
+            setPendingUploadSaveAction(null)
+            if (action === "save") void handleSaveDetailScript(true)
+            if (action === "saveAs") void handleSaveAsScript(true)
+          }}
+        />
       </DialogContent>
     </Dialog>
   )

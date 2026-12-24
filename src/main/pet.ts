@@ -825,6 +825,8 @@ export function createPetWindow(): void {
 <head>
   <meta charset="utf-8" />
   <style>
+    /* Keep Playwright's context-wide recorder toolbar out of the Pet window. */
+    x-pw-glass { display: none !important; }
     html, body {
       width: 100%;
       height: 100%;

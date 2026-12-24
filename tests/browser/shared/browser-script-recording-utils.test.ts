@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
   applyScriptRecordingVariableValues,
-  buildScriptExecutableScript,
+  normalizeScriptForPlaywrightTest,
   extractScriptRecordingDeviceViewport,
   extractScriptRecordingVariables,
   generateScriptRecording,
@@ -123,25 +123,6 @@ test("recorded script flow", async ({ page }) => {
     )
   })
 
-  it("strips the Playwright test wrapper for built-in browser execution", () => {
-    const script = `import { test } from "@playwright/test";
-
-const username = "alice";
-
-test("recorded script flow", async ({ page }) => {
-  await page.goto("https://example.com");
-  await page.getByRole("button", { name: "Save" }).click();
-});
-`
-
-    expect(buildScriptExecutableScript(script)).toBe(
-      `const username = "alice";
-
-  await page.goto("https://example.com");
-  await page.getByRole("button", { name: "Save" }).click();`
-    )
-  })
-
   it("stabilizes saved Element UI overlay locators before playback", () => {
     const script = `import { test } from "@playwright/test";
 
@@ -154,37 +135,21 @@ test("recorded script flow", async ({ page }) => {
 });
 `
 
-    expect(buildScriptExecutableScript(script)).toContain(
+    expect(normalizeScriptForPlaywrightTest(script)).toContain(
       `page.locator('[id^="el-popover-"]:visible').getByText('Merge（推荐）').click()`
     )
-    expect(buildScriptExecutableScript(script)).toContain(
+    expect(normalizeScriptForPlaywrightTest(script)).toContain(
       `page.locator("[id^='el-tooltip-']:visible").getByText("帮助").click()`
     )
-    expect(buildScriptExecutableScript(script)).toContain(
+    expect(normalizeScriptForPlaywrightTest(script)).toContain(
       `page.locator('[id^="at-popover-"]:visible').getByText('Confirm').click()`
     )
-    expect(buildScriptExecutableScript(script)).toContain(
+    expect(normalizeScriptForPlaywrightTest(script)).toContain(
       `page.locator('[id^="custom-menu-popover-"]:visible').getByText('Deploy').click()`
     )
     expect(stabilizeDynamicElementUiOverlayLocators(script)).toContain(
       `page.locator('#merge-popover').getByText('保持不变').click()`
     )
-  })
-
-  it("strips generated TypeScript array annotations for built-in browser execution", () => {
-    const script = `import { test } from "@playwright/test";
-
-const 变量_上传文件路径: string[] = []; // 变量-上传文件路径
-
-test("recorded script flow", async ({ page }) => {
-  await page.locator("input[type=\\"file\\"]").setInputFiles(变量_上传文件路径);
-});
-`
-
-    const executableScript = buildScriptExecutableScript(script)
-
-    expect(executableScript).toContain("const 变量_上传文件路径 = []; // 变量-上传文件路径")
-    expect(executableScript).not.toContain(": string[]")
   })
 
   it("drops a redundant legacy choice click before the visible label click", () => {
@@ -196,8 +161,8 @@ test("recorded script flow", async ({ page }) => {
 });
 `
 
-    expect(buildScriptExecutableScript(script)).toBe(
-      'await page.locator("label:has(input[name=\\"role\\"][value=\\"designer\\"])").click();'
+    expect(normalizeScriptForPlaywrightTest(script)).not.toContain(
+      'await page.getByLabel("🎨 设计师 做设计的人").click();'
     )
   })
 
@@ -271,44 +236,6 @@ test("recorded script flow", async ({ page }) => {
     expect(script).toContain(
       `await page.locator('input[name="avatar"]').setInputFiles('think.webp');`
     )
-  })
-
-  it("migrates legacy fakepath fills on choose-file buttons into file uploads", () => {
-    const script = `import { test } from "@playwright/test";
-
-test("recorded script flow", async ({ page }) => {
-  await page.getByRole("button", { name: "Choose File" }).click();
-  await page.getByRole("button", { name: "Choose File" }).fill("C:\\\\fakepath\\\\think.webp");
-});
-`
-
-    const parsed = parseScriptRecordingScript(script, "script")
-
-    expect(parsed.actions).toEqual([
-      expect.objectContaining({
-        kind: "click",
-        target: "Choose File"
-      }),
-      expect.objectContaining({
-        kind: "fileUpload",
-        paths: ["think.webp"]
-      })
-    ])
-
-    const regenerated = generateScriptRecording(parsed.actions, {
-      source: "script",
-      variableActionIds: parsed.variableActionIds,
-      variableActionNames: parsed.variableActionNames
-    })
-
-    expect(regenerated).toContain(
-      "await page.getByRole('button', { name: 'Choose File' }).click();"
-    )
-    expect(regenerated).toContain(
-      "await page.locator('input[type=file]').setInputFiles('think.webp');"
-    )
-    expect(regenerated).not.toContain("fakepath")
-    expect(regenerated).not.toContain(".fill('")
   })
 
   it("preserves file-input locators when round-tripping setInputFiles scripts", () => {

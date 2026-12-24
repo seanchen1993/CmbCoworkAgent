@@ -1,3 +1,4 @@
+import { useState } from "react"
 import { Download, FileCode2, Loader2, Play, Save, Sparkles } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -11,7 +12,9 @@ import {
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
+import { hasRecordedFileUpload } from "@/lib/browser-script-text"
 import { BrowserScriptEditor } from "./BrowserScriptEditor"
+import { BrowserUploadPathReminderDialog } from "./BrowserUploadPathReminderDialog"
 import type {
   BrowserRecordedAction,
   BrowserRecordingSession
@@ -193,8 +196,16 @@ export function BrowserScriptRecordingResultDialog({
   onConfirmSave
 }: BrowserScriptRecordingResultDialogProps): React.JSX.Element {
   const actionCount = scriptRecording.actions.length
+  const [uploadPathReminderOpen, setUploadPathReminderOpen] = useState(false)
   const scriptReady = draftScript.trim().length > 0
   const scriptLineCount = scriptReady ? draftScript.split(/\r?\n/).length : 0
+  const confirmSave = (): void => {
+    if (hasRecordedFileUpload(draftScript)) {
+      setUploadPathReminderOpen(true)
+      return
+    }
+    onConfirmSave()
+  }
   const showDraftSaveControls = scriptRecording.status === "paused"
   const showExistingLibraryUpdateControls =
     scriptRecording.status === "completed" && Boolean(scriptRecording.libraryFileName?.trim())
@@ -422,7 +433,7 @@ export function BrowserScriptRecordingResultDialog({
                           size="sm"
                           className="h-9 shrink-0 rounded-lg"
                           disabled={baseSaveDisabled}
-                          onClick={onConfirmSave}
+                          onClick={confirmSave}
                         >
                           {isSaveSubmitting ? (
                             <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} />
@@ -459,7 +470,7 @@ export function BrowserScriptRecordingResultDialog({
                           size="sm"
                           className="h-9 shrink-0 rounded-lg"
                           disabled={saveDisabled}
-                          onClick={onConfirmSave}
+                          onClick={confirmSave}
                         >
                           {isSaveSubmitting ? (
                             <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} />
@@ -552,6 +563,14 @@ export function BrowserScriptRecordingResultDialog({
             </div>
           </div>
         </div>
+        <BrowserUploadPathReminderDialog
+          open={uploadPathReminderOpen}
+          onOpenChange={setUploadPathReminderOpen}
+          onContinue={() => {
+            setUploadPathReminderOpen(false)
+            onConfirmSave()
+          }}
+        />
       </DialogContent>
     </Dialog>
   )
