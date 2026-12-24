@@ -59,6 +59,13 @@ describe("request-local repetition checkpoints", () => {
     )
   })
 
+  it("reports the original checkpoint after trimming and ignores trailing data in the delta", async () => {
+    const detector = new RepetitionDetector(all, async () => true)
+    await detector.observe({ text: "a".repeat(16000) }, yes)
+    const hit = await detector.observe({ text: "b".repeat(500) }, yes)
+    expect(hit?.observedChars).toBe(4000 + 47 * 256)
+  })
+
   it("honors cancellation and keeps normal data", async () => {
     const signal = AbortSignal.abort()
     expect(await repeatsIncompleteFile(loop, signal)).toBe(false)

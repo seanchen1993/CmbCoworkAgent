@@ -332,7 +332,7 @@ describe("stream checks", () => {
     expect(info).not.toHaveBeenCalled()
     guard.observe({ text: broken(32) }, yes)
     guard.close()
-    checks.log.finish()
+    checks.log.finish("cancelled")
     const other = new StreamHealthLog({ threadId: "other", runId: "next" }, "off")
     other.finish()
     expect(info.mock.calls.map(([, e]) => e.event)).toEqual(["local_hit", "review_started"])
@@ -346,10 +346,16 @@ describe("stream checks", () => {
       "review_result",
       "turn_summary"
     ])
-    expect(events[0]).toMatchObject({ brokenChars: 32, localWouldAbort: true, windowChars: 192 })
+    expect(events[0]).toMatchObject({
+      brokenChars: 32,
+      localWouldAbort: true,
+      windowChars: 192,
+      observedChars: 384
+    })
     expect(events[2]).toMatchObject({ enforced: false, action: "abort" })
     expect(events[3]).toMatchObject({
       ...checks.log.ids,
+      outcome: "cancelled",
       garbledHits: 1,
       discards: 0,
       modelAborts: 1

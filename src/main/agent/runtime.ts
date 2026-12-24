@@ -3682,7 +3682,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
               const finish = readFinishSignal(reply) ?? repetition.streamFinishReasons.get(reply)
               if (finish !== "stop") return
               if (splitBotInlineReasoning(extractVisibleText(reply.content)).body.trim()) {
-                repetition.turn.step = 0
+                repetition.turn.resetStep("user_input")
               }
             }
           : undefined

@@ -2197,8 +2197,20 @@ export function disposeAllAgentThreadStates(): void {
   clearActionStationarityState()
 }
 
-function disposeTurnRuntimeState(threadId: string, state: TurnState): void {
-  state.repetition?.checks.log?.finish()
+function disposeTurnRuntimeState(
+  threadId: string,
+  state: TurnState,
+  terminal?: AutoModeTerminal,
+  cancelled = false
+): void {
+  const log = state.repetition?.checks.log
+  if (log) {
+    const code = terminal?.endReason.code
+    if (cancelled) log.finish("cancelled")
+    else if (terminal?.outcome === "success") log.finish("completed")
+    else if (code === "provider_error" || code === "hook_halt") log.finish("failed")
+    else log.finish("incomplete")
+  }
   if (state.turnId) clearActionStationarityTurn(threadId, state.turnId)
   state.skillUseTracker = createSkillUseTracker()
   state.skillHookKeys = new Set<string>()
@@ -7702,6 +7714,7 @@ export function registerAgentHandlers(
           activeRunSettledPromise,
           resolveActiveRunSettled
         } = replacement
+        const turnStartedAt = Date.now()
         if (imageAdmission) imageRunSignal = abortController.signal
         const externalSignal = runExecutionContext.signal
         const abortFromExternalSignal = (): void => {
@@ -9737,7 +9750,8 @@ export function registerAgentHandlers(
               if (channels) {
                 checks.log = new StreamHealthLog(
                   { threadId, runId: runToken },
-                  reviewMode(checks.decision, "streamReview")
+                  reviewMode(checks.decision, "streamReview"),
+                  turnStartedAt
                 )
                 turnState.repetition = new RepetitionTurn(channels, checks)
               }
@@ -11084,7 +11098,7 @@ export function registerAgentHandlers(
               lastFinalText = undefined
               sendGoalNotice(outcome.notice)
               // Only an accepted continuation starts a new step, not a reconnect.
-              if (repetitionRun) repetitionRun.turn.step = 0
+              repetitionRun?.turn.resetStep("goal_continuation")
               const continued = await consumeGoalContinuationWithFailover(
                 goalContinuationInput,
                 outcome.goal
@@ -11970,7 +11984,13 @@ export function registerAgentHandlers(
             },
             turnStateShouldDispose,
             terminalCode: imageAwaitingContinuation === false ? autoModeTerminal?.endReason.code : undefined,
-            disposeTurnState: () => disposeTurnRuntimeState(threadId, turnState)
+            disposeTurnState: () =>
+              disposeTurnRuntimeState(
+                threadId,
+                turnState,
+                autoModeTerminal,
+                abortController.signal.aborted || !!interruptedForkBoundary
+              )
           })
           // SessionEnd is NOT fired here — it belongs to thread lifecycle (delete / app quit),
           // not turn completion. See fireSessionEnd call in threads:delete handler.
@@ -13418,7 +13438,13 @@ export function registerAgentHandlers(
             },
             turnStateShouldDispose,
             terminalCode: resumeImagePending === false ? resumeAutoModeTerminal?.endReason.code : undefined,
-            disposeTurnState: () => disposeTurnRuntimeState(threadId, turnState)
+            disposeTurnState: () =>
+              disposeTurnRuntimeState(
+                threadId,
+                turnState,
+                resumeAutoModeTerminal,
+                abortController.signal.aborted || !!interruptedForkBoundary
+              )
           })
         }
       } catch (error) {
@@ -14643,7 +14669,13 @@ export function registerAgentHandlers(
           },
           turnStateShouldDispose,
           terminalCode: interruptImagePending === false ? interruptAutoModeTerminal?.endReason.code : undefined,
-          disposeTurnState: () => disposeTurnRuntimeState(threadId, turnState)
+          disposeTurnState: () =>
+            disposeTurnRuntimeState(
+              threadId,
+              turnState,
+              interruptAutoModeTerminal,
+              abortController.signal.aborted || !!interruptedForkBoundary
+            )
         })
       }
     } catch (error) {

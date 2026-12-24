@@ -144,6 +144,7 @@ export class StreamHealthGuard {
     const fields = { streamId: this.streamId, detector: kind, lane: hit.lane }
     log?.record("local_hit", {
       ...fields,
+      observedChars: hit.observedChars,
       windowChars: kind === "garbled" ? GARBLED_WINDOW : hit.tail.length,
       ...(kind === "garbled"
         ? { brokenChars: hit.brokenChars }

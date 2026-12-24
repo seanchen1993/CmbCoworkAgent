@@ -1756,10 +1756,25 @@ describe("desktop Chat Completions and the real model middleware", () => {
   it("resets only the step budget on execution, never repeats completed work", async () => {
     const reader = vi.fn(() => "first")
     const response = unique(done, 3)
-    const { turn, requests, retry } = await replay(
+    const turn = desktopTurn()
+    turn.checks.log = new StreamHealthLog({ threadId: "replay", runId: "steps" }, "off")
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined)
+    const { requests, retry } = await replay(
       [textLoop, textLoop, read("A", 1), textLoop, response],
-      { reader }
+      { reader, turn }
     )
+    const resets = info.mock.calls.filter(
+      ([tag, e]) => tag === "[Decision]" && e.event === "step_reset"
+    )
+    expect(resets).toHaveLength(1)
+    expect(resets[0][1]).toMatchObject({
+      reason: "tool_calls",
+      previousStepRetries: 2,
+      stepRetries: 0,
+      turnRetries: 2,
+      toolCallCount: 1,
+      invalidToolCallCount: 0
+    })
     expect(reader).toHaveBeenCalledOnce()
     expect(turn.step).toBe(1)
     expect(turn.total).toBe(3)
@@ -2650,6 +2665,7 @@ describe("desktop Chat Completions and the real model middleware", () => {
     expect(events.at(-1)).toMatchObject({
       ...ids,
       event: "turn_summary",
+      outcome: "retry_exhausted",
       repetitionHits: attempts,
       discards: attempts,
       retries: attempts - 1,
@@ -2998,7 +3014,7 @@ describe("stream reviews through the model middleware", () => {
     turn.checks.decision!.trace = ids
     const info = vi.spyOn(console, "info").mockImplementation(() => undefined)
     const result = await replay([textLoop, done], { turn })
-    turn.checks.log.finish()
+    turn.checks.log.finish("completed")
     const events = info.mock.calls.filter(([tag]) => tag === "[Decision]").map(([, data]) => data)
     // Both local hits are logged even while the same review is pending.
     expect(events.map((e) => e.event)).toEqual([
@@ -3008,16 +3024,27 @@ describe("stream reviews through the model middleware", () => {
       "review_result",
       "discard",
       "retry",
-      "recovered",
+      "retry_accepted",
       "turn_summary"
     ])
     for (const e of events.slice(0, 6)) {
       expect(e).toMatchObject({ ...ids, streamId: events[0].streamId })
     }
     expect(events[4].actionSource).toBe("model")
+    expect(events[0].observedChars).toBe(4000)
     expect(events[6].streamId).not.toBe(events[0].streamId)
+    expect(events[6]).toMatchObject({
+      finishReason: "stop",
+      elapsedMs: expect.any(Number),
+      textChars: 4,
+      reasoningChars: 0,
+      toolCallCount: 0,
+      invalidToolCallCount: 0
+    })
     expect(events.at(-1)).toMatchObject({
       ...ids,
+      outcome: "completed",
+      durationMs: expect.any(Number),
       repetitionHits: 2,
       modelReviews: 1,
       modelAborts: 1,

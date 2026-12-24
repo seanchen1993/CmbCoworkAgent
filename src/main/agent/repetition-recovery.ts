@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from "node:util"
 import { randomUUID } from "node:crypto"
 import { AIMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { createMiddleware } from "langchain"
+import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
+import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import { stableJson } from "../../shared/subagent-invocation-identity"
 import { getGarbledGuard, getRepetitionGuard } from "../../shared/agent-runtime-limits"
 import {
@@ -76,6 +78,25 @@ export class RepetitionTurn {
     readonly checks = captureStreamChecks()
   ) {
     if (this.loopEnabled && channels.has("results")) this.results = new RepeatedToolResults()
+  }
+
+  resetStep(
+    reason: "tool_calls" | "user_input" | "goal_continuation",
+    reply?: AIMessage,
+    streamId?: string
+  ): void {
+    if (!this.step) return
+    const previousStepRetries = this.step
+    this.step = 0
+    this.checks.log?.record("step_reset", {
+      streamId,
+      reason,
+      previousStepRetries,
+      stepRetries: this.step,
+      turnRetries: this.total,
+      toolCallCount: reply?.tool_calls?.length ?? 0,
+      invalidToolCallCount: reply?.invalid_tool_calls?.length ?? 0
+    })
   }
 
   get canRetry(): boolean {
@@ -387,11 +408,11 @@ async function isRepeatedFileCutoff(
   return repeatsIncompleteFile(chunk.args, signal)
 }
 
-function acceptReply(run: RepetitionRun, reply: AIMessage): AIMessage {
+function acceptReply(run: RepetitionRun, reply: AIMessage, streamId?: string): AIMessage {
   // A tool batch ends this step even if validation or a hook rejects every
   // call before it reaches the tool observer. Only real receipts can match.
   if ((reply.tool_calls?.length || reply.invalid_tool_calls?.length) && run.turn.enabled) {
-    run.turn.step = 0
+    run.turn.resetStep("tool_calls", reply, streamId)
     run.results?.record(undefined)
   }
   return reply
@@ -487,6 +508,7 @@ export function createRepetitionMiddleware(
             row: `subagent-assistant-${run.owner}-${randomUUID()}`
           }
         }
+        const startedAt = retry ? Date.now() : 0
         let reply: AIMessage | undefined
         try {
           reply = await repetitionStream.run(attempt, () => handler(nextRequest))
@@ -555,16 +577,30 @@ export function createRepetitionMiddleware(
             ) {
               run.streamFinishReasons.set(reply, attempt.finishReason)
             }
-            if (retry) {
-              turn.checks.log?.record("recovered", {
+            if (retry && turn.checks.log) {
+              const { body, reasoning } = splitBotInlineReasoning(reply.text ?? "")
+              const finish = attempt.finishReason ?? reply.response_metadata?.finish_reason
+              turn.checks.log.record("retry_accepted", {
                 streamId: attempt.streamId,
+                elapsedMs: Date.now() - startedAt,
+                finishReason:
+                  typeof finish === "string" &&
+                  ["stop", "length", "tool_calls", "content_filter", "function_call"].includes(
+                    finish
+                  )
+                    ? finish
+                    : "unknown",
+                textChars: body.length,
+                reasoningChars: reasoning.length + extractVisibleReasoning(reply).length,
+                toolCallCount: reply.tool_calls?.length ?? 0,
+                invalidToolCallCount: reply.invalid_tool_calls?.length ?? 0,
                 stepRetries: turn.step,
                 turnRetries: turn.total
               })
             }
             turn.retrying = false
             if (attempt.draft.child) attempt.draft.child.accepted = true
-            return acceptReply(run, reply)
+            return acceptReply(run, reply, attempt.streamId)
           }
           run.discard(attempt)
           // Keep the tool guard's correction for this resend only. Never submit

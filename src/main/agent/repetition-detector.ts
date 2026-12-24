@@ -47,6 +47,7 @@ export interface StreamHit {
   tail: string
   local: boolean
   brokenChars?: number
+  observedChars: number
 }
 
 export interface StreamDetector {
@@ -55,7 +56,8 @@ export interface StreamDetector {
 
 /** One SDK response. No promise or zlib work below the next checkpoint. */
 export class RepetitionDetector implements StreamDetector {
-  private lanes: Partial<Record<RepetitionLane, { text: string; next: number }>> = {}
+  private lanes: Partial<Record<RepetitionLane, { text: string; next: number; trimmed: number }>> =
+    {}
 
   constructor(
     private readonly enabled: ReadonlySet<string>,
@@ -75,9 +77,10 @@ export class RepetitionDetector implements StreamDetector {
 
   private append(kind: RepetitionLane, delta?: string): boolean {
     if (!delta || !this.enabled.has(kind)) return false
-    const lane = (this.lanes[kind] ??= { text: "", next: WINDOW })
+    const lane = (this.lanes[kind] ??= { text: "", next: WINDOW, trimmed: 0 })
     lane.text += delta
     if (lane.text.length > TRIM) {
+      lane.trimmed += lane.text.length - KEEP
       lane.next = Math.max(WINDOW, lane.next - (lane.text.length - KEEP))
       lane.text = Buffer.from(lane.text.slice(-KEEP), "utf16le").toString("utf16le")
     }
@@ -104,7 +107,9 @@ export class RepetitionDetector implements StreamDetector {
           // to be submitted again on the next small increment.
           if (lane.next <= lane.text.length)
             lane.next += (Math.floor((lane.text.length - lane.next) / STRIDE) + 1) * STRIDE
-          return active() ? { lane: kind, tail, local: true } : undefined
+          return active()
+            ? { lane: kind, tail, local: true, observedChars: lane.trimmed + end }
+            : undefined
         }
       }
     }
