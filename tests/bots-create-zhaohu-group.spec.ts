@@ -9,6 +9,8 @@ import { LocalBotHost } from "../src/main/bots/host"
 import { ImGatewayWsClient } from "../src/main/services/im/gateway-ws-client"
 import { BotImChannelService } from "../src/main/services/im/bot-channel-service"
 import { parseCreateZhaohuGroup } from "../src/main/ipc/bot-group-creation"
+import { searchDirectory } from "../src/main/services/im/user-directory"
+import { USER_DIRECTORY_PATH } from "../src/shared/user-directory"
 import { defaultZhaohuOpening } from "../src/shared/bots/im-create-group"
 
 async function wait(condition: () => boolean | Promise<boolean>, label: string) {
@@ -28,6 +30,19 @@ async function main() {
     return response.json()
   }
   assert(Array.isArray(await platform("groups")))
+  let members = [{ openId: "local-member-open", name: "测试用户" }]
+  if (process.env.BOT_IM_TEST_DIRECTORY === "1") {
+    const url = base + USER_DIRECTORY_PATH
+    const form = new FormData()
+    form.set("key", "测试用户")
+    assert.equal((await fetch(url, { method: "POST", body: form })).status, 401)
+    const { users } = await searchDirectory("测试用户", () => ({
+      url, token: "local-test-identity-only", scope: "local-test"
+    }))
+    assert.equal(users[0].employeeId, "00000123")
+    members = users.map(user => ({ openId: user.openId, name: user.userName }))
+    console.log("PASS: authenticated HTTP directory search before opening a socket")
+  }
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   const store = new BotStore(db)
   const bot = store.create({
@@ -84,7 +99,7 @@ async function main() {
       operationId: randomUUID(),
       expectedScope: "local-test",
       groupName,
-      members: [{ openId: "local-member-open", name: "测试用户" }],
+      members,
       selection: { mode: "independent" },
       businessContext: background,
       openingMessage

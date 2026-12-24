@@ -165,7 +165,7 @@ export function ZhaohuGroupFooter({
   const lock = useRef(false)
   const [issue, setIssue] = useState<string>()
   const blocked =
-    disabled || busy || draft.invalid || !input.botId || !input.expectedScope || !api?.createGroup
+    disabled || busy || draft.invalid || !input.botId || !api?.createGroup
   async function submit() {
     if (blocked || lock.current || !api?.createGroup) return
     lock.current = true
@@ -175,8 +175,18 @@ export function ZhaohuGroupFooter({
     const groupName = draft.name.trim()
     let result: CreateZhaohuGroupResult
     try {
+      const status = await api.status().catch(() => undefined)
+      if (!status?.connected || !status.scope || !status.available) {
+        setIssue(status?.connected ? "当前连接未开启 Bot 接入，请联系管理员。" : "请先连接招乎，再点击「创建并接入」。")
+        return
+      }
+      if (input.expectedScope && input.expectedScope !== status.scope) {
+        setIssue("招乎账号已变化，请重新打开建群窗口。")
+        return
+      }
       result = await api.createGroup({
         ...input,
+        expectedScope: status.scope,
         operationId,
         groupName,
         ...(draft.welcome ? { openingMessage: draft.opening.trim() } : {})

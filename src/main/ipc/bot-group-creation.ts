@@ -112,6 +112,7 @@ const body = (max: number) =>
 const groupRequest = z
   .object({
     expectedScope: z.string().min(1).max(128),
+    directoryScope: z.string().regex(/^im-[a-f0-9]{64}$/).optional(),
     operationId: z.string(),
     botId: z.string(),
     groupName: label,

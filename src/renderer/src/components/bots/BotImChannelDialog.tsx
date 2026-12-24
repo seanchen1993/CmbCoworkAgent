@@ -19,6 +19,8 @@ import {
   ZhaohuGroupMethod, ZhaohuGroupName, ZhaohuGroupFooter,
   ZhaohuGroupResult, type GroupCreationOutcome
 } from "./ZhaohuGroupCreation"
+import { ZhaohuGroupMembers } from "./ZhaohuGroupMembers"
+import { useGroupInvitees } from "./use-group-invitees"
 import { useZhaohuGroupDraft } from "./use-zhaohu-group-draft"
 import { BotGroupChatStart } from "./BotGroupChatStart"
 import { groupStartDraft, useGroupStartSelection } from "./use-group-start-selection"
@@ -118,7 +120,13 @@ export function BotImChannelDialog({
   const [newGroup, setNewGroup] = useState(false)
   const [created, setCreated] = useState<GroupCreationOutcome>()
   const creation = useZhaohuGroupDraft(bot.name, { groupName: bot.name + "协作群" })
-  const resetCreation = creation.reset
+  const invitees = useGroupInvitees()
+  const resetDraft = creation.reset
+  const { setSelected: setInvitees } = invitees
+  const resetCreation = useCallback(() => {
+    resetDraft()
+    setInvitees([])
+  }, [resetDraft, setInvitees])
   // Availability is checked by the main process before it reserves a binding.
   const chooseMethod = !spaceProject && !group && kind === "group"
   const creating = chooseMethod && newGroup && !retryOperation
@@ -834,7 +842,7 @@ export function BotImChannelDialog({
             )}
             {creating && <fieldset className="bot-im-connect-field bot-im-create-name" disabled={busy}>
               <ZhaohuGroupName draft={creation} />
-              <p className="bot-im-connect-channel-note">你将成为群主，{zhaohuBotMention} 自动入群。可在招乎邀请其他成员。</p>
+              <div className="mt-4"><ZhaohuGroupMembers invitees={invitees} disabled={busy} /></div>
             </fieldset>}
             {kind === "dm" && targets.length > 0 && !retryOperation && (
               <p className="bot-im-connect-hint bot-im-connect-replacement">
@@ -1108,8 +1116,8 @@ export function BotImChannelDialog({
             onBusy={setBusy}
             onCancel={onClose}
             key={status?.groupCreationUnavailableReason ?? String(status?.groupCreation)}
-            disabled={!!creationBlock || needsImport || awaitingRecent}
-            input={{ botId: bot.id, expectedScope: status?.scope ?? "", selection: startSelection, members: [] }}
+            disabled={!!creationBlock || invitees.invalid || needsImport || awaitingRecent}
+            input={{ botId: bot.id, expectedScope: status?.scope ?? "", selection: startSelection, ...invitees.input }}
             onResult={outcome => {
               if (!live.current || connectionScope.current !== status?.scope) return
               setError(null)

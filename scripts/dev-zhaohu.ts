@@ -9,11 +9,24 @@ import { assertRemoteImReplyV1 } from "../src/shared/im-gateway-contract"
 import { BOT_IM_FILE_EXTENSION, BOT_IM_FILE_MAX_BYTES, BOT_IM_FILE_CHUNK_BYTES, type BotImFileCommand } from "../src/shared/bots/im-file"
 import { BOT_IM_EXTENSION, type BotImBinding, type BotImCommand } from "../src/shared/bots/im-channel"
 import { BOT_GROUP_CREATE_EXTENSION, GROUP_OPEN_ID, MAX_GROUP_INVITEES } from "../src/shared/bots/im-create-group"
+import { DIRECTORY_PAGE_SIZE, USER_DIRECTORY_PATH, validDirectoryKey } from "../src/shared/user-directory"
 import { getCmbCoworkAgentDataRoot } from "../src/main/app-data-root"
 
 const principal = "zhaohu-dev-owner"
 const validName = (s: unknown): s is string =>
   typeof s === "string" && !!s.trim() && s.length <= 100 && !/\p{Cc}/u.test(s)
+
+// Synthetic identities only. This HTTP endpoint stays available without a WebSocket.
+const directory = Array.from({ length: 32 }, (_, index) => {
+  const n = index + 1
+  const orgName = ["产品体验组", "应用研发组", "数据分析组"][index % 3]
+  return {
+    userName: ["林夏", "陈晓", "陈晓", "许言", "测试群主", "模拟机器人"][index] ?? "测试成员" + n,
+    employeeId: String(81000000 + n), ystId: String(100000 + n),
+    openId: "dev-employee-" + n, orgName, pathName: "模拟招乎/协作中心/" + orgName,
+    ...(n === 5 ? { isSelf: true } : n === 6 ? { isRobot: true } : {})
+  }
+})
 
 /** Development process only. The Electron desktop still speaks its normal gateway protocol. */
 export async function startDevZhaohu(root: string) {
@@ -356,6 +369,36 @@ export async function startDevZhaohu(root: string) {
     }
     const url = new URL(req.url || "/", origin),
       base = "/" + key + "/"
+    if (url.pathname === USER_DIRECTORY_PATH) {
+      if (req.method !== "POST" || req.headers.authorization !== "Bearer " + token) {
+        res.writeHead(401).end()
+        return
+      }
+      try {
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of req) {
+          size += chunk.length
+          if (size > 4096) throw new Error()
+          chunks.push(chunk)
+        }
+        const form = await new Response(Buffer.concat(chunks), {
+          headers: { "Content-Type": req.headers["content-type"] ?? "" }
+        }).formData()
+        const term = form.get("key")
+        if (typeof term !== "string" || !validDirectoryKey(term.trim())) throw new Error()
+        const exact = directory.filter(user => user.ystId === term.trim() || user.employeeId === term.trim())
+        const matches = exact.length ? exact : directory.filter(user =>
+          [user.userName, user.ystId, user.employeeId].some(s => s.includes(term.trim())))
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+          success: true, code: "success", result: "操作成功",
+          data: matches.slice(0, DIRECTORY_PAGE_SIZE), hasMore: matches.length > DIRECTORY_PAGE_SIZE
+        }))
+      } catch {
+        res.writeHead(400).end()
+      }
+      return
+    }
     if (!url.pathname.startsWith(base)) {
       res.writeHead(404).end()
       return

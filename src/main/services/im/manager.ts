@@ -29,6 +29,8 @@ import { imCardReceiptRouter } from "./card-receipt-router"
 import { imConversationStateStore } from "./conversation-state"
 import { imEventStore } from "./event-store"
 import { ImGatewayWsClient, type ImGatewayWsStatus } from "./gateway-ws-client"
+import { directoryEndpoint, searchDirectory, type DirectoryContext } from "./user-directory"
+import { USER_DIRECTORY_PATH } from "../../../shared/user-directory"
 import { normalizeImGatewayUrlOverride } from "./gateway-url"
 import { ImUnifiedBotService } from "./service"
 import { imFeatureBindingService } from "./feature-binding-service"
@@ -83,6 +85,27 @@ function diagnosticGatewayUrl(): string | null {
   }
 }
 
+function directoryContext(): DirectoryContext {
+  const simulator = localSimulator()
+  if (simulator) {
+    return {
+      url: new URL(USER_DIRECTORY_PATH, simulator.page).href,
+      token: simulator.token,
+      scope: botImScopeId("local-dev-zhaohu", simulator.token)
+    }
+  }
+  const gateway = configuredGatewayUrl()
+  const url = directoryEndpoint(
+    gateway, import.meta.env.MAIN_VITE_IM_DIRECTORY_HTTP_URL, import.meta.env.MAIN_VITE_IM_DIRECTORY_ST_HTTP_URL
+  )
+  if (!url) throw new Error("当前招乎环境未配置通讯录，可先建群再邀请成员。")
+  let user: ReturnType<typeof getUserInfo>
+  try { user = getUserInfo() } catch { throw new Error("登录信息异常，请重新登录。") }
+  const token = user?.ystIdToken?.trim()
+  if (!token) throw new Error("请先登录 App 再查询通讯录。")
+  return { url, token, scope: botImScopeId(url, gateway ?? "", user?.ystId || user?.sapId || token) }
+}
+
 function currentIdentity(): { token: string | null; error: string | null } {
   const simulator = localSimulator()
   if (simulator) return { token: simulator.token, error: null }
@@ -119,6 +142,15 @@ export class BuiltinRobotManager {
       simulatorUrl: localSimulator()?.page
     }
   }
+  // Directory access is independent of the IM socket and enabled/connected switches.
+  searchUsers(keyword: unknown) {
+    return searchDirectory(keyword, directoryContext)
+  }
+
+  directoryScope(): string {
+    return directoryContext().scope
+  }
+
   requireBotChannel(): BotImChannelService {
     if (!this.botChannel || !this.client?.supportsBotChannel())
       throw new Error("请在内置机器人设置中连接支持 Bot 接入的网关")

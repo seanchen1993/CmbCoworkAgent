@@ -60,6 +60,8 @@ export interface CreateZhaohuGroupOptions {
 /** Only confirmed recipients and content cross IPC. Omitted opening means do not send. */
 export interface CreateZhaohuGroupInput {
   expectedScope: string
+  /** Desktop only, checked before a binding is reserved. */
+  directoryScope?: string
   operationId: string
   botId: string
   groupName: string

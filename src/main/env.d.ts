@@ -6,6 +6,8 @@ interface ImportMetaEnv {
   readonly MAIN_VITE_IDLE_MODEL_UAT_BASE_URL?: string
   readonly MAIN_VITE_IDLE_MODEL_UAT_API_KEY?: string
   readonly VITE_UNIFIED_IM_GATEWAY_WS_URL?: string
+  readonly MAIN_VITE_IM_DIRECTORY_HTTP_URL?: string
+  readonly MAIN_VITE_IM_DIRECTORY_ST_HTTP_URL?: string
   readonly VITE_API_BASE_URL?: string
   readonly VITE_QUALITY_CONS_SERVICE_URL?: string
   readonly VITE_ENTERPRISE_PROJECT_QUERY_URL?: string

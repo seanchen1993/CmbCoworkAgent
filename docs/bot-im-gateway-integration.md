@@ -129,11 +129,30 @@ flowchart LR
 
 部署前须执行 V4，即使 Bot 开关关闭。具体环境变量、SecretPort 注入和回滚要求见网关仓库 `BOT_IM_INTEGRATION.md`。本次不更改用户现有配置，真实凭据和平台注册留待申请后完成。
 
+## 企业通讯录查询和选人
+
+主窗口可在用户主动搜索时调用 `window.api.userDirectory.search(keyword)`。接口返回 `{ users, hasMore, scope }`，其中 `scope` 标识当前账号和环境。每个用户包含 `openId`、`userName`、`employeeId`、`ystId`、`orgName` 和 `pathName`。保留编号的前导零，不用工号推算 OpenID。不要把查询记录或用户明细写入日志。
+
+```tsx
+import { useState } from "react"
+import { UserPicker, type UserOption } from "@/components/user-directory/UserPicker"
+
+function Participants() {
+  const [people, setPeople] = useState<UserOption[]>([])
+  return <UserPicker value={people} onChange={setPeople} label="参与人" max={20} />
+}
+```
+
+- 传 `multiple={false}` 启用单选。可传 `candidates`、`excludeOpenIds`、`excludeSelf` 和 `excludeRobot`。组件按 OpenID 合并候选人和远程搜索结果。调用方应在切换账号、环境或业务对象时清空选择。
+- 姓名、员工号或一号通至少输入两个字或数字，最多 80 个字符。组件等待 300 毫秒后再查，忽略过期响应。通讯录最多返回 20 人，`hasMore` 为真时需缩小查询范围。
+- 主进程从登录信息获取凭证，直接以 HTTP POST 请求 IM 网关的 `/basepermission/userMsgSearch`，仅传表单字段 `key`。生产基址 `MAIN_VITE_IM_DIRECTORY_HTTP_URL` 保留 `/devclawim` 前缀，ST 使用 `MAIN_VITE_IM_DIRECTORY_ST_HTTP_URL`。根据当前招乎环境选择预设地址，不向自定义域名发送登录信息。开发模式使用本地模拟通讯录，可用「陈晓」验证同名选择。
+- 搜索不要求 WebSocket 在线。超时为 10 秒，不会自动重试。旧网关或查询失败时保留已选人员，仍可从传入的候选人中选择，或先建群再邀请。提交建群需要连接招乎，主进程会复核账号和环境。
+
 ## 从业务页面创建招乎协作群
 
 在 Bot 详情中打开「招乎接入」→「招乎群聊」。默认「接入已有群」沿用绑定指令。「创建新群」始终显示，直接使用当前 Bot。两种方式共用对话带入设置。创建时可预览、编辑或关闭开场白，成功后可直接打开群聊。
 
-项目页和产品页可调用独立的建群弹窗，复用同一套建群控件。调用方负责提供候选人及其真实招乎 OpenID。一次选择一个服务 Bot，群主和平台机器人由网关补入。调用方不需要生成或发送绑定码。
+项目页和产品页可调用独立的建群弹窗，复用同一套建群控件。调用方可省略候选人，由用户搜索通讯录，也可传入带真实招乎 OpenID 的候选人。一次选择一个服务 Bot，群主和平台机器人由网关补入。调用方不需要生成或发送绑定码。
 
 ```ts
 import { openCreateZhaohuGroup } from "@/lib/create-zhaohu-group"
@@ -160,7 +179,7 @@ const result = await openCreateZhaohuGroup({
 
 - 项目入口可传入 `source: { type: "harness_project", id: project.id }`。来源只用于界面提示，不授予项目访问权限，不改变负责 Bot 或项目主对话的群连接。
 - 默认从空白开始。可选 `import` 或 `current`，用户确认后才生效。接入当前对话可能解除原招乎私聊连接。切换 Bot 后需重新选择带入的内容。
-- 候选人通过 OpenID 去重，姓名、工号、角色用于展示及搜索。每次最多选 100 人。工号不能代替 OpenID。未提供候选人时，默认邀请本人和平台机器人。
+- 候选人通过 OpenID 去重，姓名、工号、角色用于展示及搜索。每次最多选 100 人。工号不能代替 OpenID。未选择成员时，默认只邀请本人和平台机器人。
 - `businessContext` 可省略。用户勾选后，背景留在本地，作为群内提问的参考。链接仅支持 HTTP 或 HTTPS。材料不会自动发到群里，但 Bot 回答时可能引用。
 - `openingMessage` 可传入自定义文本或 Markdown，最多 2800 个 UTF-16 码元。省略时预填默认开场白，传 `false` 默认不发。用户可更改预览内容或取消发送。默认文案使用 Bot 名和已确认的主题，不带入背景正文、链接或文件。群接入成功后通过消息接口发送，不调用模型。
 - `result.status` 为 `connected` 时，`bindingId` 是网关绑定标识，`conversationId` 是本地会话标识。开场白投递未确认时仍返回已接入并附带提示。`pending` 表示群已创建但接入未确认，请使用已有群的接入流程。`failed` 和 `cancelled` 分别表示操作失败和用户取消。超时不重试，请先在招乎确认是否已建群。

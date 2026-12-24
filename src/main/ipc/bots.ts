@@ -52,7 +52,7 @@ import { matchesThreadIncarnation } from "../services/thread-incarnation"
 import { attachmentDisplayText, admittedTranscriptContent, cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
 import { projectVisibleChatSearchContent } from "../../shared/chat-search-visible-content"
 import type { ThreadDeletionService } from "./threads"
-import { assertChatAttachmentWindow } from "./chat-attachment-window"
+import { assertChatAttachmentWindow, chatWindowForSender } from "./chat-attachment-window"
 import { registerBotFileHandlers } from "./bot-files"
 import { configureBotFeatureWindow } from "../bots/feature-window"
 import { isUserInputResponse } from "./user-input"
@@ -98,7 +98,8 @@ function boardQuestionTaskIdentifier(value: unknown): string {
 export function registerBotHandlers(
   ipcMain: IpcMain,
   deleteThread?: ThreadDeletionService,
-  im?: Pick<BuiltinRobotManager, "setBotHostResolver" | "botChannelStatus" | "requireBotChannel">,
+  im?: Pick<BuiltinRobotManager, "setBotHostResolver" | "botChannelStatus" | "requireBotChannel"> &
+    Partial<Pick<BuiltinRobotManager, "searchUsers" | "directoryScope">>,
   getFeatureWindow?: () => BrowserWindow | null,
   getChatWindow = getFeatureWindow
 ): void {
@@ -106,6 +107,13 @@ export function registerBotHandlers(
   setBotConversationDeletionService(deleteThread)
   initializeBotNotificationDispatch()
   im?.setBotHostResolver(getLocalBotHost)
+  ipcMain.handle("userDirectory:search", async (event, keyword) => {
+    if (!getChatWindow || !im?.searchUsers || !chatWindowForSender(event, getChatWindow))
+      throw new Error("请在 App 主窗口查询通讯录。")
+    const page = await im.searchUsers(keyword)
+    if (!chatWindowForSender(event, getChatWindow)) throw new Error("窗口已变化，请重新查询通讯录。")
+    return page
+  })
   const imChannel = () => {
     if (!im) throw new BotError("CONFLICT", "IM 接入尚未初始化")
     return im.requireBotChannel()
@@ -514,6 +522,8 @@ export function registerBotHandlers(
     const host = desktopHost(event, hostId)
     const input = parseCreateZhaohuGroup(raw)
     host.getBot(input.botId)
+    if (input.directoryScope && input.directoryScope !== im?.directoryScope?.())
+      throw new BotError("CONFLICT", "登录账号或招乎环境已变化，请重新选择群成员。")
     if (input.expectedScope !== im?.botChannelStatus().scope)
       throw new BotError("CONFLICT", "招乎账号已变化，请重新确认建群信息。")
     return imChannel().createGroup(input)

@@ -1,18 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { ChevronDown } from "lucide-react"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { botErrorMessage } from "@/lib/bot-error-message"
-import { prepareCandidates, type ZhaohuGroupRequest } from "@/lib/create-zhaohu-group"
+import type { ZhaohuGroupRequest } from "@/lib/create-zhaohu-group"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
-import {
-  MAX_GROUP_INVITEES,
-  type CreateZhaohuGroupOptions
-} from "../../../../shared/bots/im-create-group"
+import type { CreateZhaohuGroupOptions } from "../../../../shared/bots/im-create-group"
 import { usesBotMainThread } from "../../../../shared/bots/im-channel"
 import { TaskAssigneePicker } from "../task-board/TaskAssigneePicker"
 import { BotGroupChatStart } from "./BotGroupChatStart"
 import { groupStartDraft, useGroupStartSelection } from "./use-group-start-selection"
 import { ZhaohuGroupMembers } from "./ZhaohuGroupMembers"
+import { useGroupInvitees } from "./use-group-invitees"
 import {
   ZhaohuGroupName,
   ZhaohuGroupFooter,
@@ -46,12 +44,11 @@ export default function ZhaohuGroupDialog({
     async function load() {
       const api = client.im
       if (!api?.createGroup) throw new Error("当前版本暂不支持创建招乎群。")
-      const status = await api.status()
-      if (!status.connected || !status.scope) throw new Error("请先登录并连接招乎。")
-      if (!status.available) throw new Error("当前连接未开启 Bot 接入，请联系管理员。")
+      // Search and edit the draft even when the IM socket is offline.
+      const status = await api.status().catch(() => undefined)
       const bots = (await client.snapshot()).bots.filter((bot) => !bot.archived && !bot.deleting)
       if (!bots.length) throw new Error("暂无可用的 Bot，请先新建或恢复一个 Bot。")
-      if (live) setReady({ bots, scope: status.scope })
+      if (live) setReady({ bots, scope: status?.available ? status.scope ?? "" : "" })
     }
     void load().catch((error) => {
       if (live)
@@ -148,10 +145,7 @@ export function ZhaohuGroupForm({
   onResult(outcome: GroupCreationOutcome): void
 }) {
   const { bots, scope } = ready
-  const directory = useMemo(() => prepareCandidates(options.candidates), [options.candidates])
-  const [selected, setSelected] = useState(
-    () => new Set(directory.candidates.filter((item) => item.selected).map((item) => item.openId))
-  )
+  const invitees = useGroupInvitees(options.candidates)
   const [botId, setBotId] = useState(
     options.suggestedBotId ?? (bots.length === 1 ? bots[0].id : undefined)
   )
@@ -181,7 +175,7 @@ export function ZhaohuGroupForm({
           disabled={busy}
         >
           <ZhaohuGroupName draft={creation} />
-          <ZhaohuGroupMembers selected={selected} onSelect={setSelected} directory={directory} />
+          <ZhaohuGroupMembers invitees={invitees} disabled={busy} />
           <div className="flex items-center justify-between gap-3">
             <strong className="text-sm font-semibold">服务 Bot</strong>
             <TaskAssigneePicker
@@ -243,14 +237,12 @@ export function ZhaohuGroupForm({
         busy={busy}
         onBusy={onBusy}
         onResult={onResult}
-        disabled={awaitingRecent || needsImport || selected.size > MAX_GROUP_INVITEES}
+        disabled={awaitingRecent || needsImport || invitees.invalid}
         input={{
           expectedScope: scope,
           botId: bot?.id ?? "",
           selection,
-          members: directory.candidates
-            .filter((item) => selected.has(item.openId))
-            .map(({ openId, name }) => ({ openId, name })),
+          ...invitees.input,
           ...(background ? { businessContext: background } : {})
         }}
       />

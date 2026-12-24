@@ -182,6 +182,38 @@ beforeEach(() => {
   vi.clearAllMocks()
   fixture.getHost.mockImplementation(() => fixture)
 })
+it("allows directory search without a Bot socket, only from the current main document", async () => {
+  const frame = {}
+  const sender = { mainFrame: frame, isDestroyed: () => false }
+  const getWindow = () => ({ webContents: sender, isDestroyed: () => false } as unknown as import("electron").BrowserWindow)
+  const searchUsers = vi.fn(async () => ({ users: [], hasMore: false, scope: "directory" }))
+  const im = {
+    searchUsers, setBotHostResolver: vi.fn(), requireBotChannel: vi.fn(),
+    botChannelStatus: () => ({ connected: false, available: false })
+  }
+  await expect(register(undefined, { sender, senderFrame: {} }, im, getWindow)(
+    "userDirectory:search", "测试")).rejects.toThrow()
+  expect(searchUsers).not.toHaveBeenCalled()
+  const call = register(undefined, { sender, senderFrame: frame }, im, getWindow)
+  await expect(call("userDirectory:search", "测试")).resolves.toMatchObject({ users: [] })
+  expect(searchUsers).toHaveBeenCalledExactlyOnceWith("测试")
+  expect(im.requireBotChannel).not.toHaveBeenCalled()
+})
+
+it("does not reserve a group with members picked under a different login", () => {
+  const frame = {}
+  const im = {
+    setBotHostResolver: vi.fn(), requireBotChannel: vi.fn(), directoryScope: () => "im-" + "b".repeat(64),
+    botChannelStatus: () => ({ connected: true, available: true, scope: "current" })
+  }
+  const call = register(undefined, { sender: { mainFrame: frame }, senderFrame: frame }, im)
+  expect(() => call("bots:im:create-group", "local", {
+    operationId: "new", botId: "bot", expectedScope: "current", directoryScope: "im-" + "a".repeat(64),
+    groupName: "测试群", members: [{ openId: "member", name: "成员" }], selection: { mode: "independent" }
+  })).toThrow("重新选择群成员")
+  expect(im.requireBotChannel).not.toHaveBeenCalled()
+})
+
 it("forwards batch completion only from the local desktop frame", () => {
   const frame = {}
   const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })

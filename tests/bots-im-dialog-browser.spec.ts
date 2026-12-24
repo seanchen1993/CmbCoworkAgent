@@ -10,6 +10,8 @@ import type { CreateZhaohuGroupInput } from "../src/shared/bots/im-create-group"
 
 type CreationWindow = typeof window & {
   fixture: {
+    queries: string[]
+    finishDirectory(): void
     newGroups: CreateZhaohuGroupInput[]
     openedGroups: string[]
     attempts: string[]
@@ -22,6 +24,9 @@ type CreationWindow = typeof window & {
     pending?: boolean
     scope: string
   }
+  prepareDirectory(): void
+  showPicker(multiple: boolean): void
+  setFixtureTheme(theme: string): void
   showDialog(): void
 }
 
@@ -36,6 +41,8 @@ async function main() {
         contents: `
 import {createRoot} from 'react-dom/client';
 import {BotImChannelDialog} from './src/renderer/src/components/bots/BotImChannelDialog';
+import {UserPicker} from './src/renderer/src/components/user-directory/UserPicker';
+import {useState} from 'react';
 import {BotContextBanner} from './src/renderer/src/components/bots/BotContextBanner';
 import {applyThemePreference} from './src/renderer/src/lib/theme-preference';
 import {BotGroupImportWorkPicker} from './src/renderer/src/components/bots/BotGroupImportWorkPicker';
@@ -90,6 +97,36 @@ window.showAfterSplit=()=>{bot.threadContext={threadId:bot.threadId,revision:2,p
 window.showOlderDesktop=()=>{delete client.works.recentForGroupImport;bot.threadContext={threadId:bot.threadId,revision:3};window.showDialog()};
 window.showLargeSelection=()=>root.render(<BotGroupImportWorkPicker works={client.works} bot={bot}
   selected={choices.filter(w=>w.id.startsWith('choice-')).map(w=>w.id)} onSelect={()=>{}} includePrivateWorkspace={false} legacyTaskRetry={false} noRecentRuns={false}/>);
+function Picker({multiple}) {
+  const candidates = Array.from({length: 41}, (_,i) => ({openId:'p'+i,name:'候选成员'+i,role:i===40?'方案评审':'开发'}))
+  const [value, setValue] = useState([candidates[0]])
+  return <UserPicker multiple={multiple} value={value} onChange={setValue} candidates={candidates}
+    max={3} excludeOpenIds={['p1']} />
+}
+window.showPicker = multiple => root.render(<Picker key={String(multiple)} multiple={multiple}/>);
+window.prepareDirectory = () => {
+  const w = window
+  Object.assign(w.fixture, { connected: false, available: false, pending: false, queries: [] })
+  const user = (openId: string, userName: string, employeeId: string, org: string) =>
+    ({ openId, userName, employeeId, pathName: "协作中心/" + org, orgName: org })
+  w.api = { userDirectory: { search: async (key: string) => {
+    w.fixture.queries.push(key)
+    if (key === "慢查询") await new Promise(resolve => { w.fixture.finishDirectory = resolve })
+    if (key === "故障" && !w.fixture.retried) {
+      w.fixture.retried = true
+      throw new Error("通讯录查询超时，请重试。")
+    }
+    if (key === "旧版") throw new Error("当前网关未提供通讯录，可先建群，再到招乎邀请成员。")
+    const users = key === "陈晓" ? [
+      user("a", "陈晓", "81000002", "产品体验组"), user("b", "陈晓", "81000003", "数据分析组"),
+      { ...user("me", "本人", "81000005", "产品体验组"), isSelf: true },
+      { ...user("robot", "机器人", "81000006", "产品体验组"), isRobot: true }
+    ] : key === "慢查询" ? [user("late", "迟到的成员", "1", "研发组")]
+      : key === "测试" ? [user("long", "测试".repeat(42), "81000004", "超长部门".repeat(40))]
+      : [user("c", "林夏", "81000001", "应用研发组")]
+    return { users, scope: "im-" + "a".repeat(64), hasMore: key === "测试" }
+  }}}
+}
 window.showDialog();`
       },
       bundle: true,
@@ -831,6 +868,81 @@ window.showDialog();`
     console.log("PASS: group receipts from pending to active, expiry, revocation or local import error; group navigation, lazy delivery log, compact and dark layout")
     console.log("PASS: opt-in defaults, one advanced control, lazy reads, history-only and workspace-only choices, delayed defaults cannot overwrite manual edits, legacy sharing and empty recent list")
     console.log("PASS: binding never reads or edits projects, new group carries only conversation mode, legacy retry preserved, one-time private chat copy, optional scoped tasks, separate project editor")
+    // The independent directory must stay usable before a WebSocket is available.
+    await page.evaluate(() => (window as CreationWindow).prepareDirectory())
+    await page.getByRole("button", { name: "刷新", exact: true }).click()
+    await page.getByText("尚未连接招乎", { exact: true }).waitFor()
+    await newGroup.check()
+    const people = page.getByRole("combobox", { name: "搜索群成员" })
+    const options = page.getByRole("option")
+    await people.fill("陈")
+    await page.waitForTimeout(360)
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.queries.length), 0)
+    await people.fill("慢查询")
+    await page.waitForFunction(() => !!(window as CreationWindow).fixture.finishDirectory)
+    await people.fill("陈晓")
+    await options.filter({hasText:"数据分析组"}).waitFor()
+    await page.evaluate(() => (window as CreationWindow).fixture.finishDirectory())
+    assert.equal(await options.count(), 2)
+    await people.press("ArrowDown")
+    await people.press("Enter")
+    await page.getByRole("button", {name:"移除 陈晓 81000002"}).waitFor()
+    assert(await createGroup.isDisabled())
+    await page.evaluate(() => Object.assign((window as CreationWindow).fixture, { connected: true, available: true }))
+    await page.getByRole("button", { name: "刷新", exact: true }).click()
+    await page.getByText("招乎服务已连接", { exact: true }).waitFor()
+    await name.fill("客户经营分析报表优化")
+    await screenshot("directory-search.png", '[role="dialog"]')
+    await people.fill("81000001")
+    await options.filter({hasText:"林夏"}).click()
+    await page.getByRole("button", {name:"只看已选 · 2"}).click()
+    assert.equal(await options.count(), 2)
+    await page.getByRole("button", {name:"查看全部 · 2"}).click()
+    await people.fill("测试")
+    await page.getByText(/通讯录仅显示前/).waitFor()
+    await page.setViewportSize({width:360,height:660})
+    await page.evaluate(() => (window as CreationWindow).setFixtureTheme("codex-dark"))
+    await options.first().scrollIntoViewIfNeeded()
+    assert(await page.locator(".directory-picker").evaluate(el => el.scrollWidth <= el.clientWidth))
+    assert(await createGroup.isVisible())
+    await screenshot("directory-narrow.png", '[role="dialog"]')
+    await page.evaluate(() => (window as CreationWindow).setFixtureTheme("cmbdevclaw-white"))
+    await page.setViewportSize({width:1100,height:950})
+    await people.fill("故障")
+    await page.getByText(/通讯录查询超时/).waitFor()
+    await page.locator(".directory-picker").getByRole("button", { name: "重试" }).click()
+    await options.filter({hasText:"林夏"}).waitFor()
+    await people.fill("旧版")
+    await page.getByText(/当前网关未提供通讯录/).waitFor()
+    assert(await createGroup.isEnabled())
+    await people.fill("")
+    await existing.check()
+    await newGroup.check()
+    await page.getByRole("button", {name:"只看已选 · 2"}).waitFor()
+    await screenshot("directory-confirm.png", '[role="dialog"]')
+    await createGroup.click()
+    await page.getByText("群聊已创建，Bot 已接入", {exact:true}).waitFor()
+    const createdWithUsers = await page.evaluate(() => (window as CreationWindow).fixture.newGroups.at(-1)!)
+    assert.deepEqual(createdWithUsers.members, [{openId:"a",name:"陈晓"},{openId:"c",name:"林夏"}])
+    assert.equal(createdWithUsers.directoryScope, "im-" + "a".repeat(64))
+
+    await page.evaluate(() => (window as CreationWindow).showPicker(true))
+    const generic = page.getByRole("combobox", {name:"搜索成员"})
+    await generic.waitFor()
+    assert.equal(await options.count(), 20)
+    assert.equal(await options.filter({hasText:/候选成员1开发/}).count(), 0)
+    await page.getByRole("button", { name:"下一页成员" }).click()
+    await options.last().click()
+    await generic.fill("陈晓")
+    await options.first().click()
+    assert(await options.last().isDisabled())
+    await page.getByRole("button", { name:"只看已选 · 3" }).click()
+    assert.equal(await options.count(), 3)
+    await page.evaluate(() => (window as CreationWindow).showPicker(false))
+    await options.nth(2).click()
+    assert.equal(await page.getByRole("option", { selected:true }).count(), 1)
+    assert(await options.nth(2).getAttribute("aria-selected") === "true")
+    console.log("PASS: offline directory, same-name users, identity exclusion, retry, stale results, selected members, single and multiple choice")
     assert.deepEqual(errors, [])
     console.log(
       "PASS: IM dialog capability fallback, stable replacement retry, selected group replacement, environment isolation, reply status and navigation"
