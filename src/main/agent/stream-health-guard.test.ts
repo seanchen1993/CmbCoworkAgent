@@ -238,6 +238,72 @@ describe("stream checks", () => {
     }
   )
 
+  it("rechecks uncertain repetition after 1024 characters even after several normal SQL windows", async () => {
+    const { guard, confirm } = fixture()
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(verdict("valid_repetitive_content"))
+      .mockResolvedValueOnce(verdict("valid_repetitive_content"))
+      .mockResolvedValueOnce(verdict("degraded_repetition", 0.7746))
+      .mockResolvedValueOnce(verdict("degraded_repetition", 0.8995))
+    vi.stubGlobal("fetch", send)
+    for (const length of [4000, 1024, 2048]) {
+      await guard.observe({ text: sql.slice(0, length) }, yes)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    await guard.observe({ text: sql.slice(0, 768) }, yes)
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(confirm).not.toHaveBeenCalled()
+    await guard.observe({ text: sql.slice(0, 256) }, yes)
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition", "model"))
+  })
+
+  it("rechecks uncertain garbling every two windows and restarts normal backoff", async () => {
+    const { guard, confirm } = fixture()
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(verdict("garbled_output", 0.822))
+      .mockResolvedValueOnce(verdict("garbled_output", 0.839))
+      .mockImplementation(async () => verdict("valid_repetitive_content"))
+    vi.stubGlobal("fetch", send)
+    const sample = broken(16)
+    for (let i = 1; i <= 11; i++) {
+      await guard.observe({ text: sample }, yes)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(send).toHaveBeenCalledTimes([1, 3, 5, 11].filter((n) => n <= i).length)
+    }
+    expect(confirm).not.toHaveBeenCalled()
+  })
+
+  it("immediately reviews severe corruption after a mild window, only once per escalation", async () => {
+    const { guard, confirm } = fixture()
+    const send = vi.fn<typeof fetch>(async () => verdict("valid_repetitive_content"))
+    vi.stubGlobal("fetch", send)
+    for (const count of [8, 31, 32, 187]) {
+      await guard.observe({ text: broken(count) }, yes)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    expect(send).toHaveBeenCalledTimes(2)
+    const body = JSON.parse(String(send.mock.calls[1][1]?.body))
+    expect(body.input[0].content[0].data.tail).toBe(broken(8) + broken(31) + broken(32))
+    expect(body.questions[0].instructions).toContain("编码示例")
+    expect(confirm).not.toHaveBeenCalled()
+  })
+
+  it("does not let a mild approval suppress local fallback on severe corruption", async () => {
+    const { guard, confirm } = fixture()
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(verdict("valid_repetitive_content"))
+      .mockResolvedValueOnce(new Response("", { status: 429 }))
+    vi.stubGlobal("fetch", send)
+    await guard.observe({ text: broken(8) }, yes)
+    await new Promise((resolve) => setImmediate(resolve))
+    await guard.observe({ text: broken(187) }, yes)
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("garbled", "local_rule"))
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
   it("prioritizes service failure over busy slots after an approval", async () => {
     const { guard, decision } = fixture()
     const busy = Promise.withResolvers<void>()
