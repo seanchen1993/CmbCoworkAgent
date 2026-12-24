@@ -513,13 +513,32 @@ async function main() {
       f.tasks = tasks
       f.bump()
     }, taskSnapshot)
-    await page.getByRole("button", { name: "停止群内执行", exact: true }).waitFor()
+    const groupForm = page.locator("form.bot-im-compose")
+    const stopGroup = groupForm.getByRole("button", { name: "停止群内执行", exact: true })
+    const sendGroup = groupForm.locator('button[type="submit"]')
+    await stopGroup.waitFor()
+    assert.equal(await stopGroup.getAttribute("type"), "button")
+    assert.equal(await page.locator(".bot-im-execution-bar").count(), 0)
+    assert(await groupForm.getByRole("status").filter({ hasText: "正在处理" })
+      .evaluate(el => el.clientWidth <= 1 && el.clientHeight <= 1))
+    assert.equal(await sendGroup.count(), 0)
+    await compose.fill("   ")
+    await compose.press("Enter")
+    assert.equal(await sendGroup.count(), 0)
+    assert.equal(await page.evaluate(() => (window as any).fixture.cancelled.length), 0)
+    await compose.fill("保留这条补充")
+    assert(await sendGroup.isEnabled())
     await page.screenshot({
       animations: "disabled",
       path: join(artifacts, "bot-im-execution-controls.png")
     })
-    await page.getByRole("button", { name: "停止群内执行", exact: true }).click()
+    await stopGroup.click()
     await page.waitForFunction(() => (window as any).fixture.cancelled.length === 2)
+    assert.equal(await compose.inputValue(), "保留这条补充")
+    assert.equal(await page.evaluate(() => (window as any).fixture.groupPosts.length), 2)
+    await compose.fill("")
+    await sendGroup.waitFor()
+    assert(await sendGroup.isDisabled())
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.cancelled), [
       "im-task-a",
       "im-task-queued"
@@ -1015,6 +1034,14 @@ async function main() {
     await page.getByRole("button", { name: "招乎群聊：体验优化小组", exact: true }).click()
     await page.getByText("接入已解除，历史消息仍可查看", { exact: true }).waitFor()
     assert.equal(await page.locator(".bot-delivered-file").count(), 0)
+    // A read-only transcript has no input. Keep the stop action in its existing notice.
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      f.backgroundThreads = ["im-b"]
+      f.bump()
+    })
+    await page.locator(".bot-im-composer-note").getByRole("button", { name: "停止群内执行" }).waitFor()
+    assert.equal(await groupForm.count(), 0)
 
     // Real sidebar controls: pin order, unread priority, retained selection and history.
     await page.evaluate(() => {

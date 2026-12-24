@@ -4320,7 +4320,7 @@ it("does not dispatch a persisted peer of a cancelled root after host restart", 
   await vi.waitFor(() => expect(db.getTask(child.id).state).toBe("cancelled"))
   expect(execute).toHaveBeenCalledTimes(1)
 })
-it("stops outstanding peers of a completed dispatch and blocks late replies without changing finished unrelated history", async () => {
+it.each([undefined, "background"] as const)("stops outstanding peers of a completed dispatch and blocks late replies without changing finished unrelated history (scope=%s)", async scope => {
   const db = store()
   let childId = "",
     bid = ""
@@ -4360,8 +4360,10 @@ it("stops outstanding peers of a completed dispatch and blocks late replies with
     expect(db.getTask(root.id).state).toBe("completed")
     expect(db.getTask(childId).state).toBe("running")
   })
-  host.stopConversation(a.id)
+  expect(host.snapshot().collaborationThreads).toContain(a.threadId)
+  host.stopConversation(a.id, undefined, undefined, scope)
   await vi.waitFor(() => expect(db.getTask(childId).state).toBe("cancelled"))
+  expect(host.snapshot().collaborationThreads).not.toContain(a.threadId)
   db.flushReplies()
   expect(db.getTask(root.id).state).toBe("cancelled")
   expect(db.getTask(previous.id).state).toBe("completed")

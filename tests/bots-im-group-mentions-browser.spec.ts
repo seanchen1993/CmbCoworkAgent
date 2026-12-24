@@ -11,7 +11,7 @@ import { Scanner } from "@tailwindcss/oxide"
 async function main() {
   const renderer = resolve("src/renderer/src")
   const stylesheet = await compile(await readFile(join(renderer, "index.css"), "utf8"), { base: renderer, onDependency() {} })
-  const files = ["bots/ImGroupComposer", "bots/ImGroupMemberPicker", "ui/popover", "ui/dropdown-menu"]
+  const files = ["bots/ImGroupComposer", "bots/GroupComposerActions", "bots/ImGroupMemberPicker", "ui/popover", "ui/dropdown-menu"]
   const styles = stylesheet.build(new Scanner({}).scanFiles(await Promise.all(files.map(async name => ({
     content: await readFile(join(renderer, "components", name + ".tsx"), "utf8"), extension: "tsx"
   }))))) + await readFile(join(renderer, "components/bots/bots.css"), "utf8") +
@@ -20,6 +20,7 @@ async function main() {
     stdin: { resolveDir: renderer, loader: "tsx", contents: `
       import { createRoot } from "react-dom/client"
       import { ImGroupComposer } from "./components/bots/ImGroupComposer"
+      import { useImGroupExecution } from "./components/bots/use-im-group-execution"
       const root = createRoot(document.getElementById("root"))
       const people = Array.from({length: 43}, (_, i) => ({
         memberRef: (i+1).toString(16).padStart(64, '0'),
@@ -27,7 +28,7 @@ async function main() {
         role: i === 2 ? "owner" : i === 3 ? "admin" : "member",
         nickname: ["开发一组", "测试组"][i]
       }))
-      const state = window.fixture = {searches:[], sent:[], unavailable:false}
+      const state = window.fixture = {searches:[], sent:[], unavailable:false, stops:[]}
       const client = {hostId: "host", im: {
         searchGroupMembers: async (id, keyword, offset) => {
           state.searches.push({id, keyword, offset})
@@ -35,15 +36,26 @@ async function main() {
           const list = people.filter(m => m.name.includes(keyword) || m.nickname?.includes(keyword))
           return {members: list.slice(offset, offset + 20), hasMore: list.length > offset + 20}
         },
+        stopConversation: async (...args) => {
+          state.stops.push(args)
+          await new Promise(resolve => { state.finishStop = resolve })
+        },
         sendConversation: async (...args) => state.sent.push(args),
-        attachFiles: async () => [], setPublicationMode: async () => {}
+        attachFiles: async () => [{ filename:"评审材料.txt", botInputId:"material", content:"示例" }],
+        setPublicationMode: async () => {}
       }}
-      state.render = (id="room", intent="sync", version=1) => root.render(<ImGroupComposer
-        client={client} key={JSON.stringify([id, intent, version])}
-        conversation={{id, botId:"bot", bindingVersion:version, connected:true, state:"active",
-          title:"产品协作群", publicationMode:intent === "sync" ? "sync_conversation" : "manual"}}
-        intent={intent}
-      />)
+      function Group({id, intent, version}) {
+        const conversation = {id, botId:"bot", bindingVersion:version, connected:true, state:"active",
+          contextMode:"connect_current", threadId:"main", title:"产品协作群",
+          publicationMode:intent === "sync" ? "sync_conversation" : "manual"}
+        const task = { botId:"bot", state:"running", threadId:"main",
+          origin:{kind:"user", appGroupBindingId:id} }
+        const { execution } = useImGroupExecution(client, conversation, [task], true, false, () => {})
+        return <ImGroupComposer client={client} conversation={conversation} intent={intent} execution={execution} />
+      }
+      state.render = (id="room", intent="sync", version=1) => root.render(
+        <Group key={JSON.stringify([id, intent, version])} id={id} intent={intent} version={version} />
+      )
       state.render()
     ` },
     bundle: true, write: false, jsx: "automatic", alias: { "@": renderer },
@@ -69,8 +81,33 @@ async function main() {
       const search = page.getByRole("combobox")
       const options = page.getByRole("option")
       const done = page.getByRole("button", {name:"完成"})
+      const form = page.locator("form.bot-im-compose")
+      const stop = form.getByRole("button", {name:"停止群内执行"})
+      const send = form.locator('button[type="submit"]')
+      await stop.waitFor()
+      const status = form.getByRole("status").filter({ hasText: "正在处理" })
+      assert(await status.evaluate(el => el.clientWidth <= 1 && el.clientHeight <= 1),
+        "screen-reader status should not take space beside the stop button")
+      assert.equal(await send.count(), 0)
+      await page.getByRole("button", {name:"添加文件"}).click()
+      await send.waitFor()
+      assert(await send.isEnabled())
+      await stop.click()
+      const stopping = form.getByRole("button", {name:"正在停止…"})
+      await stopping.waitFor()
+      assert(await stopping.isDisabled())
+      assert.deepEqual(await page.evaluate(() => (window as any).fixture.stops), [["bot", "room"]])
+      assert.equal(await page.evaluate(() => (window as any).fixture.sent.length), 0)
+      await page.evaluate(() => (window as any).fixture.finishStop())
+      await stop.waitFor()
+      await page.getByRole("button", {name:"移除 评审材料.txt"}).click()
+      assert.equal(await send.count(), 0)
       await text.fill("请核对上线清单 ")
       assert.equal(await page.evaluate(() => (window as any).fixture.searches.length),0)
+      assert(await send.isEnabled())
+      assert(await stop.isVisible())
+      assert(await form.evaluate(el => el.scrollWidth <= el.clientWidth))
+      if (shots) await form.screenshot({ path: join(shots, "running-sync-"+width+".png"), animations:"disabled" })
       await text.press("@")
       await options.first().waitFor()
       await search.press("ArrowDown")
@@ -105,10 +142,20 @@ async function main() {
       await page.keyboard.press("Escape")
       await page.evaluate(() => (window as any).fixture.render("other", "app"))
       await page.getByText("在 App 讨论").waitFor()
+      await stop.waitFor()
+      assert.equal(await send.count(), 0)
+      if (shots) await form.screenshot({ path: join(shots, "running-empty-"+width+".png"), animations:"disabled" })
+      await text.fill("再加一条补充要求")
+      assert(await send.isEnabled())
+      if (shots) await form.screenshot({ path: join(shots, "running-app-"+width+".png"), animations:"disabled" })
       assert.equal(await trigger.count(),0)
       assert.equal(await page.getByRole("group", {name:"提醒对象"}).count(),0)
       await page.getByRole("button", {name:"发群方式"}).click()
       await page.getByRole("menuitem", {name:/仅这条发到群/}).click()
+      await page.getByText("仅本条发群", {exact: true}).waitFor()
+      assert(await stop.isVisible())
+      assert(await send.isEnabled())
+      if (shots) await form.screenshot({ path: join(shots, "running-once-"+width+".png"), animations:"disabled" })
       await page.evaluate(() => (window as any).fixture.unavailable = true)
       await trigger.click()
       await page.getByText(/当前网关未启用/).waitFor()

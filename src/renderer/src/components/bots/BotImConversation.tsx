@@ -13,7 +13,6 @@ import {
   ChevronDown,
   MessageCircle,
   Loader2,
-  Square,
   MoreHorizontal,
   PanelRight,
   RefreshCw,
@@ -35,6 +34,8 @@ import type { BotImConversation as Conversation } from "../../../../shared/bots/
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { ImGroupComposer } from "./ImGroupComposer"
+import { GroupStopButton } from "./GroupComposerActions"
+import { useImGroupExecution } from "./use-im-group-execution"
 import type { ImComposerTarget } from "./use-im-group-reply"
 import { refreshBotImHistory } from "@/lib/bot-im-history"
 import { BotAvatar } from "./BotAvatar"
@@ -138,37 +139,16 @@ export function BotImConversation({
     (state) =>
       !state.historyLoading && !state.dehydrated && state.historyConversationPresence !== "unknown"
   )
-  const [stopping, setStopping] = useState(false)
   const [controlError, setControlError] = useState<string | null>(null)
-  const groupTasks = tasks.filter(
-    (task) =>
-      ((task.mockSource?.transport === "im" && task.mockSource.bindingId === conversation.id) ||
-        (appView && task.origin.kind === "user" && task.origin.appGroupBindingId === conversation.id)) &&
-      task.botId === bot.id &&
-      !task.workId &&
-      !("rootWorkId" in task.origin && task.origin.rootWorkId)
-  )
-  const activeTasks = groupTasks.filter((task) =>
-    ["queued", "running", "waiting_user"].includes(task.state)
-  )
   const backgroundBusy = Boolean(
     collaborationPending ||
     (conversation.threadId && backgroundThreads.includes(conversation.threadId))
   )
+  const { groupTasks, activeTasks, execution, stop } = useImGroupExecution(
+    client, conversation, tasks, appView, backgroundBusy, setControlError
+  )
   const pendingGroupTask = !executionThreadId && conversation.state === "active"
     ? activeTasks.find(task => task.state === "waiting_user" && task.threadId === conversation.threadId) : undefined
-  const stop = async () => {
-    if (stopping) return
-    setStopping(true)
-    setControlError(null)
-    try {
-      await client.im!.stopConversation(bot.id, conversation.id)
-    } catch (cause) {
-      if (mounted.current) setControlError(botErrorMessage(cause))
-    } finally {
-      if (mounted.current) setStopping(false)
-    }
-  }
   const [entries, setEntries] = useState<BotMockFeedEntry[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -567,24 +547,9 @@ export function BotImConversation({
           查看新消息
         </button>
       )}
-      {(activeTasks.length > 0 || backgroundBusy) && (
-        <div className="bot-im-execution-bar" role="status">
-          <span>
-            {backgroundBusy || activeTasks.some((task) => task.state === "running")
-              ? "正在处理"
-              : activeTasks.some((task) => task.state === "waiting_user")
-                ? "等待你处理"
-                : "等待执行"}
-          </span>
-          <button disabled={stopping} onClick={() => void stop()}>
-            <Square size={13} />
-            {stopping ? "正在停止…" : "停止群内执行"}
-          </button>
-        </div>
-      )}
       {imComposer ? <ImGroupComposer
         key={JSON.stringify([client.hostId, conversation.id, conversation.bindingVersion, appView && conversation.publicationMode])}
-        client={client} botName={bot.name} {...imComposer}
+        client={client} botName={bot.name} execution={execution} {...imComposer}
       /> : (
       <footer className="bot-im-composer-note">
         <UsersRound size={17} strokeWidth={1.5} />
@@ -594,6 +559,7 @@ export function BotImConversation({
             : conversation.contextMode === "reuse_bot_thread" ? "请在本群招乎连接中解除旧连接，再重新接入。"
             : bot.archived || bot.deleting ? "此 Bot 已停用，历史消息仍可查看" : "请在招乎群内 @机器人继续交流"}
         </span>
+        {execution && <GroupStopButton execution={execution} />}
       </footer>)}
     </>
   )

@@ -2548,17 +2548,6 @@ button.bot-json-caret:focus-visible {
 .bot-group-progress-copy button:hover {
   text-decoration: underline;
 }
-.bot-group-progress > button {
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-}
-.bot-group-progress > button:hover {
-  background: var(--bot-hover);
-}
 .bot-group-composer {
   margin: 16px auto 22px;
   border-radius: 26px;
@@ -2594,14 +2583,30 @@ button.bot-json-caret:focus-visible {
   opacity: 1;
   background: var(--bot-hover);
 }
-.bot-group-send {
+.bot-group-composer-actions {
   display: flex;
-  justify-content: center;
   align-items: center;
-  border-radius: 50%;
-  width: 34px;
-  height: 34px;
+  gap: 6px;
+}
+.bot-group-stop,
+.bot-group-send {
+  display: grid;
+  place-items: center;
   flex-shrink: 0;
+  border-radius: 50%;
+  width: 32px;
+  height: 32px;
+}
+.bot-group-stop {
+  color: var(--destructive-foreground);
+  background: var(--destructive);
+  transition: background-color 150ms;
+}
+.bot-group-stop:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--destructive) 90%, transparent);
+}
+.bot-group-stop:disabled { opacity: .6; }
+.bot-group-send {
   background: var(--bot-text);
   color: var(--bot-canvas);
 }
@@ -2621,7 +2626,7 @@ button.bot-json-caret:focus-visible {
 .bot-group-composer-fields > .bot-group-input {
   grid-area: input;
 }
-.bot-group-composer-fields > .bot-group-send {
+.bot-group-composer-fields > .bot-group-composer-actions {
   grid-area: send;
 }
 .bot-group-composer-fields[data-expanded="true"] {

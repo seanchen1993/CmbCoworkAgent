@@ -7989,8 +7989,12 @@ export class BotStore {
     tasks: string[]; commandIds: string[]; workflows: BotWorkflowReference[]
   } {
     return this.transaction(() => {
+      // The owner's authenticated IM chat shares the desktop main conversation.
+      // Group bindings, independent work and simulated channels keep their own stop controls.
       const isMainTask = (task: BotTask) => !botTaskWorkFamily(task) &&
-        task.origin.kind !== "work_result" && !task.mockSource && !botTaskGroupId(task)
+        task.origin.kind !== "work_result" && !botTaskGroupId(task) && !task.origin.appGroupBindingId &&
+        (!task.mockSource || (task.mockSource.transport === "im" && task.mockSource.personal === true &&
+          task.mockSource.audienceKey === "desktop"))
       const peers = this.stopPeerBranches(this.stoppablePeerOwners().filter(row =>
         row.bot_id === botId && row.thread_id === threadId && isMainTask(this.getTask(String(row.id)))))
       const commands = this.rows(

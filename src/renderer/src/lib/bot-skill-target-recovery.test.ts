@@ -149,11 +149,11 @@ function fixture(mentions?: BotMessageMention[], attachments = [pickerAttachment
     current: { current: { botId: bot.id, selectedId: null, audience: "desktop" } }
   }
   const render = (task?: BotWorkItem, tasks: BotTask[] = [], backgroundBusy = false, withDirectory = true,
-    projectConversation?: Parameters<typeof BotConversation>[0]["projectConversation"]) => {
+    projectConversation?: Parameters<typeof BotConversation>[0]["projectConversation"], collaborationPending = false) => {
     hooks.cursor = 0
     hooks.effects = []
     return BotConversation({
-      bot, bots: [bot], tasks, schedules: [], backgroundBusy, projectConversation,
+      bot, bots: [bot], tasks, schedules: [], backgroundBusy, projectConversation, collaborationPending,
       client: task ? botWorkClient(client, task) : client,
       workDirectory: withDirectory ? workDirectory : undefined,
       ...(task ? { work: task } : {}),
@@ -262,6 +262,29 @@ it("stops only the running reply from a managed task, preserving the queued foll
   expect(chat.props.managedTurn!.composerHeader).toBeFalsy()
   await chat.props.managedTurn!.cancel()
   expect(f.cancel).toHaveBeenCalledExactlyOnceWith(running.id)
+  expect(f.stopConversation).not.toHaveBeenCalled()
+})
+
+it.each(["main", "work"])("offers a scoped stop in the %s composer while a peer is still working", async target => {
+  const f = fixture()
+  const work = target === "work" ? f.work : undefined
+  const view = f.render(work, [], false, true, undefined, true)
+  const turn = find<Parameters<typeof ChatContainer>[0]>(view, ChatContainer)!.props.managedTurn!
+  expect(turn.busy).toBe(true)
+  expect(turn.stopLabel).toBe("停止协作")
+  await turn.cancel()
+  expect(f.stopConversation).toHaveBeenCalledExactlyOnceWith("bot", undefined, work?.id, "background")
+  expect(f.cancel).not.toHaveBeenCalled()
+})
+
+it("keeps foreground cancellation scoped to the reply while peers are also working", async () => {
+  const f = fixture()
+  const task = { id: "turn", state: "running", threadId: "main", origin: { kind: "user" } } as BotTask
+  const view = f.render(undefined, [task], false, true, undefined, true)
+  const turn = find<Parameters<typeof ChatContainer>[0]>(view, ChatContainer)!.props.managedTurn!
+  expect(turn.stopLabel).toBeUndefined()
+  await turn.cancel()
+  expect(f.cancel).toHaveBeenCalledExactlyOnceWith("turn")
   expect(f.stopConversation).not.toHaveBeenCalled()
 })
 

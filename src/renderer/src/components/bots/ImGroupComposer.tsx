@@ -1,8 +1,9 @@
+import { GroupComposerActions, type GroupExecution } from "./GroupComposerActions"
 import { ImGroupMemberPicker } from "./ImGroupMemberPicker"
 import type { BotImGroupMember } from "../../../../shared/bots/im-mentions"
 import { WorkReferenceChip } from "./BotWorkReference"
 import { useEffect, useRef, useState } from "react"
-import { ArrowUp, Check, ChevronDown, FileText, Loader2, Plus, Reply, Send, UsersRound, X } from "lucide-react"
+import { Check, ChevronDown, FileText, Plus, Reply, Send, UsersRound, X } from "lucide-react"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupComposerIntent, BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../../shared/file-attachment"
@@ -19,7 +20,15 @@ const modeHints: Record<BotGroupPublicationMode, string> = {
   manual: "自己选哪些进展发到群"
 }
 
-export function ImGroupComposer({ client, conversation, intent = "group", botName = "Bot" }: { client: BotClient; conversation: BotImConversation; intent?: BotGroupComposerIntent; botName?: string }) {
+export function ImGroupComposer({
+  client, conversation, intent = "group", botName = "Bot", execution
+}: {
+  client: BotClient
+  conversation: BotImConversation
+  intent?: BotGroupComposerIntent
+  botName?: string
+  execution?: GroupExecution
+}) {
   const key = imDraftKey(client.hostId, conversation.id, intent)
   const draft = useBotGroupDrafts(state => state.drafts[key] ?? EMPTY_GROUP_DRAFT)
   const [saving, setSaving] = useState(false)
@@ -62,7 +71,8 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
     : destination === "app" ? "在 App 讨论不会提醒群成员。请先选择“仅这条发到群”，或移除提醒对象。"
     : !search ? "当前版本不支持 @ 招乎群成员，请升级或移除提醒对象。"
     : !draft.text.trim() && draft.attachments.length ? "请填写要发给群成员的消息。" : ""
-  const canSend = !busy && !offline && !staleQuote && !memberError && (!!draft.text.trim() || !!draft.attachments.length)
+  const hasContent = !!draft.text.trim() || draft.attachments.length > 0
+  const canSend = !busy && !offline && !staleQuote && !memberError && hasContent
   const canPick = destination !== "app" && conversation.connected && !staleMembers && !busy && !!search
 
   function selectMembers(members: BotImGroupMember[]) {
@@ -115,7 +125,7 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
   }
   return (
     <form ref={form} className="bot-group-composer bot-im-compose" aria-label={label}
-      data-mention-toolbar={!!mode && !!search && destination !== "app" || undefined}
+      data-audience={!!mode || undefined}
       onSubmit={event => { event.preventDefault(); void send() }}>
       {reference && <WorkReferenceChip reference={reference} disabled={busy || !!retryIntent} onClear={() => {
         useBotGroupDrafts.getState().edit(key, { workReference: undefined })
@@ -206,9 +216,8 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
               {search && !directOnce && <small>可 @ 招乎群成员</small>}</span></DropdownMenuItem></>}
         </DropdownMenuContent>
       </DropdownMenu>}
-      <button className="bot-group-send" type="submit" aria-label={label} title={label} disabled={!canSend}>
-        {draft.sending ? <Loader2 size={17} className="animate-spin"/> : <ArrowUp size={18}/>}
-      </button>
+      <GroupComposerActions execution={execution} hasContent={hasContent} canSend={canSend}
+        sending={draft.sending} label={label} />
       {(memberError || draft.error || draft.storageError || error) && <p role="alert">{memberError || error || draft.error || draft.storageError}</p>}
       {destination === "sync" && !conversation.connected && <p role="status">连接恢复后，消息和附件会同步到群。</p>}
     </form>

@@ -1932,6 +1932,25 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(restored.inputProjections(f.bot.id, f.bot.threadId, [task.requestId])).toEqual(new Map([[task.requestId, body]]))
   })
 
+  it("stops personal IM commands from the main composer while leaving group commands running", async () => {
+    const f = fixture(undefined, undefined, () => false)
+    for (const kind of ["group", "dm"] as const) {
+      const binding = await f.binding(kind)
+      await f.service.receive(f.event(binding, `source-${kind}`))
+      const task = f.store.recentTasks().find(item => item.mockSource && item.state === "queued")!
+      expect(task.threadId === f.bot.threadId).toBe(kind === "dm")
+      f.store.transition(task.id, "running")
+      f.host.commandLifecycle(task.id).accepted({
+        id: `command-${kind}`, threadId: task.threadId, command: "node check.js", cwd: "/synthetic", startedAt: Date.now()
+      })
+      f.store.settle(task.id, "completed", null, "Started")
+    }
+    expect(f.host.snapshot().backgroundThreads).toContain(f.bot.threadId)
+    f.host.stopConversation(f.bot.id, undefined, undefined, "background")
+    expect(f.cancelBackgroundCommands).toHaveBeenCalledExactlyOnceWith(["command-dm"])
+    expect(f.cancelBackground).not.toHaveBeenCalled()
+  })
+
   it.each(["group", "personal", "work"] as const)("routes stopped background activity to the IM %s owner", async (scope) => {
     const f = fixture(undefined, undefined, () => false)
     const own = f.host.send({ botId: f.bot.id, requestId: "baseline", message: "Private baseline" })

@@ -2773,6 +2773,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
               userInitials={userInitials}
               tasks={snapshot?.tasks ?? []}
               backgroundThreads={snapshot?.backgroundThreads ?? []}
+              collaborationThreads={snapshot?.collaborationThreads}
               revision={snapshot?.revision ?? 0}
               client={client}
               onEdit={() => openGroupEditor(selectedGroup)}

@@ -371,31 +371,6 @@
 .bot-im-transcript[hidden] {
   display: none;
 }
-.bot-im-execution-bar {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-shrink: 0;
-  padding: 10px 24px;
-  border-top: 1px solid var(--border);
-  color: var(--muted-foreground);
-  font-size: 12px;
-}
-.bot-im-execution-bar > span {
-  flex: 1;
-}
-.bot-im-execution-bar button {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.bot-im-execution-bar button:hover:not(:disabled) {
-  color: var(--foreground);
-}
-.bot-im-execution-bar button:disabled {
-  opacity: 0.5;
-}
-
 .bot-im-compose {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto auto;
@@ -456,7 +431,7 @@
   background: var(--bot-user-bubble);
 }
 
-.bot-im-compose .bot-group-send { grid-column: 4; }
+.bot-im-compose .bot-group-composer-actions { grid-column: 4; }
 .bot-im-audience { display: inline-flex; align-items: center; gap: 4px; border-radius: 16px; padding: 5px 8px; color: var(--bot-muted); font-size: 12px; white-space: nowrap; }
 .bot-im-audience:is(:hover, [data-state="open"]) { background: var(--bot-hover); color: var(--bot-text); }
 .bot-im-audience-menu [role="menuitem"] { padding: 7px 10px; }
@@ -502,11 +477,11 @@
 .bot-im-mentions button > svg { flex-shrink: 0; color: var(--bot-muted); }
 .bot-im-mentions button:hover > svg { color: var(--bot-text); }
 
-/* Leave room for the message when both destination and member controls are present. */
-.bot-im-compose[data-mention-toolbar] { container: im-composer / inline-size; }
+/* Keep the input on its own line when the destination and both actions need room. */
+.bot-im-compose[data-audience] { container: im-composer / inline-size; }
 @container im-composer (width < 365px) {
   .bot-im-compose textarea { grid-column: 1 / -1; padding: 4px 8px 0; }
-  .bot-im-compose-actions, .bot-im-compose .bot-group-send { order: 1; }
+  .bot-im-compose-actions, .bot-im-compose .bot-group-composer-actions { order: 1; }
   .bot-im-compose .bot-im-audience { order: 1; grid-column: 3; }
   .bot-im-compose > p { order: 2; }
 }

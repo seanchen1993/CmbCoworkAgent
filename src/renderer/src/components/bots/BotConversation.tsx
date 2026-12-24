@@ -3,6 +3,7 @@ import { WorkReferenceChip } from "./BotWorkReference"
 import { BotShareWorkResult } from "./BotShareWorkResult"
 import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import "./bots.css"
+import "./bot-im-conversation.css"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CircleAlert, Loader2, X } from "lucide-react"
 import { toast } from "sonner"
@@ -42,6 +43,7 @@ import type { useBotWorks } from "./use-bot-works"
 const active = (task: BotTask) => task.state === "running" || task.state === "waiting_user"
 
 import { ImGroupComposer } from "./ImGroupComposer"
+import { useImGroupExecution } from "./use-im-group-execution"
 import type { ImComposerTarget } from "./use-im-group-reply"
 import { BotContextBanner } from "./BotContextBanner"
 
@@ -151,6 +153,10 @@ export function BotConversation({
   const [ready, setReady] = useState(false)
   useEffect(() => { onReadyChange?.(ready) }, [onReadyChange, ready])
   const [error, setError] = useState<string | null>(null)
+  const hasBackgroundActivity = backgroundBusy || collaborationPending
+  const { execution: groupExecution } = useImGroupExecution(
+    client, imComposer?.conversation, tasks, ordinaryGroup, hasBackgroundActivity, setError
+  )
   const [draftStorageError, setDraftStorageError] = useState<string | null>(null)
   const savedDraftError = useRef<string | null>(null)
   const [workSettingsError, setWorkSettingsError] = useState<string | null>(null)
@@ -530,7 +536,7 @@ export function BotConversation({
       await client.cancel(running.id)
       return
     }
-    if (!projectId && (!workId || userOwnsComposer) && backgroundBusy) {
+    if (!projectId && (!workId || userOwnsComposer) && hasBackgroundActivity) {
       try {
         await client.stopConversation(bot.id, undefined, workId, "background")
       } catch (cause) {
@@ -540,7 +546,7 @@ export function BotConversation({
     }
     if (workId) return cancelConversation()
     throw new Error("任务状态已变化，请根据当前状态重试")
-  }, [sender, client, bot.id, workId, userOwnsComposer, running, backgroundBusy, cancelConversation, projectId])
+  }, [sender, client, bot.id, workId, userOwnsComposer, running, hasBackgroundActivity, cancelConversation, projectId])
   const readAttachmentImages = useCallback(async (inputId: string, query: import("../../../../shared/attachment-preview").PreviewPixels) =>
     await client.previewFigures?.({ kind: "draft", botId: bot.id, inputId, projectMainThreadId }, query) ?? [], [bot.id, client, projectMainThreadId])
   const preflightAttachments = useCallback<NonNullable<ManagedChatTurn["preflightAttachments"]>>(
@@ -550,6 +556,9 @@ export function BotConversation({
     }), [client, bot.id, workId, projectMainThreadId])
   const inspectWorkspaceMention = useCallback((fileId: string, maxChars: number, existingBytes: number) =>
     client.inspectWorkspaceMention!(bot.id, threadId, fileId, maxChars, undefined, existingBytes), [client, bot.id, threadId])
+  const backgroundStopLabel = !projectId && !running && hasBackgroundActivity
+    ? backgroundBusy ? "停止后台活动" : "停止协作"
+    : undefined
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       independentWork: Boolean(work),
@@ -630,8 +639,8 @@ export function BotConversation({
       } : {}),
       cancel,
       ...(work?.conversation?.state === "bound" ? {} : { configureModel: onConfigureModel }),
-      busy: Boolean(running) || (!projectId && backgroundBusy),
-      ...(!projectId && (!workId || userOwnsComposer) && !running && backgroundBusy ? { stopLabel: "停止后台活动" } : {}),
+      busy: Boolean(running) || (!projectId && hasBackgroundActivity),
+      stopLabel: backgroundStopLabel,
       busySubmitLabel: "发送消息",
       canReplyToQuestionsInComposer: Boolean(running && botTaskAcceptsUserInput(running)),
       placeholder: completedChat ? "追问或补充要求，任务仍为「已完成」"
@@ -667,7 +676,8 @@ export function BotConversation({
       readAttachmentImages,
       cancel,
       running,
-      backgroundBusy,
+      backgroundStopLabel,
+      hasBackgroundActivity,
       bot.id,
       bot.name,
       bot.color,
@@ -727,17 +737,8 @@ export function BotConversation({
           </button>
         </div>
       )}
-      {collaborationPending && !running && !backgroundBusy && (
-        <div className="bot-queue">
-          <span>协作任务仍在进行</span>
-          {!projectId && (
-            <button
-              onClick={() => void cancel().catch((cause) => toast.error(botErrorMessage(cause)))}
-            >
-              停止协作
-            </button>
-          )}
-        </div>
+      {projectId && collaborationPending && !groupExecution && !running && !backgroundBusy && (
+        <div className="bot-queue" role="status">协作任务仍在进行</div>
       )}
       <BotMessageReactionsProvider
         client={client}
@@ -778,7 +779,7 @@ export function BotConversation({
             managedTurn={directGroup ? { ...managedTurn, composerReadOnlyReason: "通过群消息输入框发送",
               composerHeader: imComposer
                 ? <ImGroupComposer key={JSON.stringify([imComposer.conversation.id, imComposer.conversation.bindingVersion, imComposer.intent])}
-                    client={client} botName={bot.name} {...imComposer} />
+                    client={client} botName={bot.name} execution={groupExecution} {...imComposer} />
                 : <p className="bot-context-note">群聊连接已断开，请在招乎接入中查看连接。</p> } : managedTurn}
             composerNotice={<>
               {!projectId && !work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在招乎接入中解除本群接入。</div>}
