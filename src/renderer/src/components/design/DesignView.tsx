@@ -7269,14 +7269,23 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         }
         primary={
           isVectorCanvas ? (
-            <button
-              className="design-chrome-control shrink-0"
-              aria-expanded={conversationOpen}
-              onClick={() => onConversationOpenChange(!conversationOpen)}
-            >
-              AI 对话
-              {ts.pendingApproval ? " · 待审批" : isGenerating || isAsking ? " · 运行中" : ""}
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                className="design-chrome-control shrink-0"
+                aria-expanded={conversationOpen}
+                onClick={() => onConversationOpenChange(!conversationOpen)}
+              >
+                AI 对话
+                {ts.pendingApproval ? " · 待审批" : isGenerating || isAsking ? " · 运行中" : ""}
+              </button>
+              {currentSessionId && (
+                <DesignCodegenEntry
+                  key={currentSessionId}
+                  sessionId={currentSessionId}
+                  disabled={readyCanvasSession !== currentSessionId}
+                />
+              )}
+            </div>
           ) : draft ? (
             <DesignDraftSettings
               draft={draft}
@@ -7289,25 +7298,18 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         }
       >
         {isVectorCanvas && currentSessionId && (
-          <>
-            <DesignCodegenEntry
-              key={currentSessionId}
-              sessionId={currentSessionId}
-              disabled={readyCanvasSession !== currentSessionId}
-            />
-            <CanvasInsertMenu
-              disabled={actionBusy}
-              canInsertImage={readyCanvasSession === currentSessionId}
-              canReplaceImage={
-                readyCanvasSession === currentSessionId && replaceableSession === currentSessionId
-              }
-              onImage={() => void pickCanvasImages("insert")}
-              onReplace={() => void pickCanvasImages("replace")}
-              onWeb={() => void openWebpageImport("insert")}
-              onPixso={() => openPixsoImport("insert")}
-              onHtml={() => void handleImportHtmlFile("insert")}
-            />
-          </>
+          <CanvasInsertMenu
+            disabled={actionBusy}
+            canInsertImage={readyCanvasSession === currentSessionId}
+            canReplaceImage={
+              readyCanvasSession === currentSessionId && replaceableSession === currentSessionId
+            }
+            onImage={() => void pickCanvasImages("insert")}
+            onReplace={() => void pickCanvasImages("replace")}
+            onWeb={() => void openWebpageImport("insert")}
+            onPixso={() => openPixsoImport("insert")}
+            onHtml={() => void handleImportHtmlFile("insert")}
+          />
         )}
         {!isVectorCanvas && ts.html.trim() && (
           <div className="design-chrome-group">

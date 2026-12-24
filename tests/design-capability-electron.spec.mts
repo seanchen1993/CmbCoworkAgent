@@ -380,8 +380,7 @@ try {
       )
       .then((thread) => thread.thread_id)
   const existingThread = await createThread("Existing coding thread", otherWorkspace)
-  const pullThread = await createThread("Pull coding thread", workspace)
-  const attachment = await browser.evaluate(async (workspace) => {
+  const { sessionWorkspace, ...attachment } = await browser.evaluate(async (workspace) => {
     const { canvas } = window.api.design
     const stage = await canvas.stagePixsoImport({
       mode: "new",
@@ -396,19 +395,22 @@ try {
     })
     if (created.status !== "created") throw new Error(JSON.stringify(created))
     const sessionId = created.session.id
+    const sessionWorkspace = created.session.workspacePath
+    if (!sessionWorkspace) throw new Error("Fixture design session workspace is missing")
     const status = await canvas.attach({
       sessionId,
       bounds: { x: 0, y: 0, width: 720, height: 510 },
       viewportSeq: 1
     })
     if (status.status !== "ready") throw new Error(JSON.stringify(status))
-    return { sessionId, attachmentId: status.attachmentId }
+    return { sessionId, attachmentId: status.attachmentId, sessionWorkspace }
   }, workspace)
+  const pullThread = await createThread("Pull coding thread", sessionWorkspace)
   const scope = await browser.evaluate((arg) => window.api.design.describeScope(arg), attachment)
   const board = scope.artboards.find((item) => item.name === "Shared artboard")
   const privateBoard = scope.artboards.find((item) => item.name === "Private artboard")
   assert.ok(board && privateBoard, JSON.stringify(scope))
-  const newThread = await createThread("New coding thread", workspace)
+  const newThread = await createThread("New coding thread", sessionWorkspace)
   const request: DesignAttachToThreadRequest = {
     ...attachment,
     threadId: newThread,
@@ -838,7 +840,7 @@ try {
 
   const marker = "DESIGN_FIXTURE_" + randomUUID().replaceAll("-", "")
   const newDialog = await openCanvasCodegen()
-  assert.equal(await newDialog.getByRole("combobox", { name: "目标代码目录", exact: true }).inputValue(), workspace)
+  assert.equal(await newDialog.getByRole("combobox", { name: "目标代码目录", exact: true }).inputValue(), sessionWorkspace)
   const skillPicker = newDialog.getByRole("combobox", { name: "技能（可选）" })
   const skillSearch = browser.getByRole("searchbox", { name: "搜索技能" })
   const skillList = browser.getByRole("listbox", { name: "技能" })
@@ -886,7 +888,7 @@ try {
           thread.metadata?.workspacePath === designWorkspace
       )?.thread_id
     },
-    { existing: existingThread, pull: pullThread, earlier: newThread, designWorkspace: workspace }
+    { existing: existingThread, pull: pullThread, earlier: newThread, designWorkspace: sessionWorkspace }
   )
   assert.ok(createdThread, "Dialog created a new thread in the canvas workspace")
   const [fromDialog] = await list(createdThread)
