@@ -1,7 +1,7 @@
 import { DraftWorkspacePicker } from "./DraftWorkspacePicker"
 import type { RequirementConversationIntent } from "@/lib/requirement-product-store"
 import type { RequirementDomainSelection } from "@/api/leanstar-requirements"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { NewRequirementDialog } from "./NewRequirementDialog"
 import type { UploadSource } from "./NewRequirementDialog"
@@ -51,6 +51,8 @@ import {
 import { useAppStore } from "@/lib/store"
 import {
   getRequirementSettings,
+  getRequirementRelations,
+  storeRequirementTopics,
   updateRequirementSettings,
   setRequirementNavigation,
   removeRequirementRelations,
@@ -78,6 +80,7 @@ import {
   type KanbanTroopNode,
   type RichComponent
 } from "@/api/leanstar-requirements"
+import { leafTroops } from "@/lib/requirement-organization-tree"
 import {
   buildRequirementDevelopmentPrompt,
   findRequirementDevelopmentThreads,
@@ -219,15 +222,6 @@ function fromRequirementSpaceItem(
   }
 }
 
-function leafTroops(roots: KanbanTroopNode[]): KanbanTroopNode[] {
-  const visit = (nodes: KanbanTroopNode[]): KanbanTroopNode[] =>
-    nodes.flatMap((node) => {
-      const children = node.subOrganizationWithSpaces ?? []
-      return children.length ? visit(children) : node.deptCode ? [node] : []
-    })
-  return roots.flatMap((root) => visit(root.subOrganizationWithSpaces ?? []))
-}
-
 const selectHasUserMessage = (state: ThreadState): boolean => state.messages.some((message) => message.role === "user")
 
 export function RequirementEntryView({
@@ -322,8 +316,8 @@ export function RequirementEntryView({
   const [currentUserOrgName, setCurrentUserOrgName] = useState("")
   const requirementSpaceLoadedRef = useRef(false)
   const spaceTreeAttemptRef = useRef(false)
-  const [spaceOrganizationTree, setSpaceOrganizationTree] = useState<KanbanTroopNode[]>([])
-  const spaceNamespaces = useMemo(() => leafTroops(spaceOrganizationTree), [spaceOrganizationTree])
+  const [{ roots: spaceOrganizationTree, leaves: spaceNamespaces }, setSpaceOrganization] =
+    useState<{ roots: KanbanTroopNode[]; leaves: KanbanTroopNode[] }>({ roots: [], leaves: [] })
   const [selectedSpaceOrgId, setSelectedSpaceOrgId] = useState("")
   const [spaceTreeLoading, setSpaceTreeLoading] = useState(false)
 
@@ -447,22 +441,29 @@ export function RequirementEntryView({
         console.error("加载系统列表失败", error)
       })
 
+    const knownTopicIds = new Set(Object.entries(getRequirementRelations().requirements)
+      .filter(([, relation]) => relation.topic !== undefined).map(([id]) => id))
     const [persistedRequirements] = await Promise.all([
-      window.api.requirements.list(),
+      window.api.requirements.list([...knownTopicIds]),
       systemsPromise
     ])
+    // 历史版本只在需求目录索引中记录专题：缺少本地映射时迁移一次。
+    if (Array.isArray(persistedRequirements)) {
+      const domainHistory = getRequirementSettings().domainHistory ?? []
+      storeRequirementTopics(persistedRequirements.filter((item) => item?.domainIndexManaged && !knownTopicIds.has(item.reqId)).map((item) => ({
+        reqId: item.reqId,
+        epicRequirementCode: item.epicRequirementCode,
+        epicRequirementTitle: item.epicRequirementTitle || domainHistory.find((entry) => entry.epicRequirementCode === item.epicRequirementCode &&
+          (entry.domain.id === item.systemId || entry.domain.type === "IT_GROUP" || entry.domain.type === "TROOP"))?.epicRequirementTitle
+      })), true)
+    }
     // 逐项容错：某条数据异常时跳过，避免整列加载失败
-    const domainHistory = getRequirementSettings().domainHistory ?? []
+    const relations = getRequirementRelations().requirements
     const validRequirements = Array.isArray(persistedRequirements)
       ? persistedRequirements.flatMap((item) => {
           try {
-            const savedDomain = domainHistory.find(
-              (entry) => entry.epicRequirementCode === item.epicRequirementCode &&
-                (entry.domain.id === item.systemId || entry.domain.type === "IT_GROUP" || entry.domain.type === "TROOP")
-            )
-            const systemName = item.epicRequirementCode
-              ? item.epicRequirementTitle || savedDomain?.epicRequirementTitle || item.epicRequirementCode
-              : getRequirementSystemName(item.systemId)
+            const topic = relations[item.reqId]?.topic
+            const systemName = topic?.epicRequirementTitle || topic?.epicRequirementCode || getRequirementSystemName(item.systemId)
             return [fromPersistedRequirement(item, systemName)]
           } catch (error) {
             console.error("解析需求项失败，已跳过", item?.reqId, error)
@@ -513,7 +514,7 @@ export function RequirementEntryView({
         if (cancelled) return
         const roots = tree.kanbanUserOrgList ?? []
         const accessible = leafTroops(roots)
-        setSpaceOrganizationTree(roots)
+        setSpaceOrganization({ roots, leaves: accessible })
         setSelectedSpaceOrgId((current) =>
           accessible.some((node) => node.deptCode === current)
             ? current
@@ -1304,6 +1305,7 @@ export function RequirementEntryView({
       if (!result.success || !result.requirement) {
         throw new Error(result.error || "更换需求系统失败")
       }
+      storeRequirementTopics([{ reqId: requirement.id, ...domainSelection }])
       await Promise.allSettled(
         getRequirementThreadIds(requirement).map((threadId) =>
           useAppStore.getState().patchThreadMetadata(threadId, {

@@ -467,12 +467,12 @@ export function NewRequirementDialog({
                     <Building2 className="size-4" />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium text-muted-foreground">{domainSelection?.domain.type === "IT_GROUP" ? "专题" : "系统"}</div>
+                    <div className="text-xs font-medium text-muted-foreground">{domainSelection && domainSelection.domain.type !== "DIGITAL_PRODUCT" ? "专题" : "系统"}</div>
                     <div
                       className="max-w-[320px] truncate text-sm font-semibold text-foreground"
-                      title={domainSelection?.domain.type === "IT_GROUP" ? domainSelection.epicRequirementTitle || domainSelection.epicRequirementCode : `${displayRequirementSystemName(system)} · ${system.id}`}
+                      title={domainSelection && domainSelection.domain.type !== "DIGITAL_PRODUCT" ? domainSelection.epicRequirementTitle || domainSelection.epicRequirementCode : `${displayRequirementSystemName(system)} · ${system.id}`}
                     >
-                      {domainSelection?.domain.type === "IT_GROUP" ? domainSelection.epicRequirementTitle || domainSelection.epicRequirementCode : `${displayRequirementSystemName(system)} · ${system.id}`}
+                      {domainSelection && domainSelection.domain.type !== "DIGITAL_PRODUCT" ? domainSelection.epicRequirementTitle || domainSelection.epicRequirementCode : `${displayRequirementSystemName(system)} · ${system.id}`}
                     </div>
                   </div>
                   <Button

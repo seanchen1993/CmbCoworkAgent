@@ -24,8 +24,9 @@ const { openDialog, openPath, mammothLoaded } = vi.hoisted(() => ({
   openPath: vi.fn(async () => "")
 }))
 
-const failingIndexWrite = vi.hoisted(() => ({ path: "" }))
+const failingIndexWrite = vi.hoisted(() => ({ path: "", domainWorkspace: "" }))
 const trackedProductEvent = vi.hoisted(() => vi.fn())
+const domainIndexReads = vi.hoisted(() => vi.fn())
 vi.mock("../services/event-reporter", async (importOriginal) => ({
   ...await importOriginal<typeof import("../services/event-reporter")>(),
   trackEvent: trackedProductEvent
@@ -34,7 +35,14 @@ vi.mock("fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("fs/promises")>()
   return {
     ...fs,
+    readFile: (...args: Parameters<typeof fs.readFile>) => {
+      if (String(args[0]).endsWith("/index.json")) domainIndexReads(String(args[0]))
+      return fs.readFile(...args)
+    },
     writeFile: (...args: Parameters<typeof fs.writeFile>) => {
+      if (failingIndexWrite.domainWorkspace && String(args[0]).startsWith(failingIndexWrite.domainWorkspace) && String(args[0]).endsWith("index.json")) {
+        return Promise.reject(Object.assign(new Error("domain index write denied"), { code: "EACCES" }))
+      }
       if (failingIndexWrite.path && String(args[0]).startsWith(failingIndexWrite.path + ".")) {
         return Promise.reject(new Error("index write failed"))
       }
@@ -116,6 +124,29 @@ describe("requirement domain index", () => {
     })
     await remove(null, created.requirement!.reqId)
   })
+  it.each(["write failure", "unmapped troop"])("creates the requirement even if the optional domain index cannot be saved: %s", async (scenario) => {
+    const workDir = join(tempHome, `optional-domain-index-${scenario}`)
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const remove = handlers.get("requirements:delete")!
+    const domain = scenario === "write failure"
+      ? { id: "login-org", type: "IT_GROUP", name: "当前机构" }
+      : { id: "troop-id", type: "TROOP", name: "2.0机构" }
+    if (scenario === "write failure") failingIndexWrite.domainWorkspace = workDir
+    try {
+      const created = (await create(null, {
+        systemId: "troop-id", domainSelection: { domain, epicRequirementCode: "IT-E27" },
+        title: "允许缺少专题索引", workDir, source: { type: "text", fileName: "" }
+      })) as { success: boolean; error?: string; requirement?: { reqId: string; requirementPath: string; systemId: string } }
+      expect(created.success, created.error).toBe(true)
+      expect(created.requirement?.systemId).toBe("troop-id")
+      expect(existsSync(join(created.requirement!.requirementPath, "index.json"))).toBe(false)
+      expect(existsSync(join(created.requirement!.requirementPath, "prd"))).toBe(true)
+      await remove(null, created.requirement!.reqId)
+    } finally {
+      failingIndexWrite.domainWorkspace = ""
+    }
+  })
   it("updates the workspace index when the system or topic changes", async () => {
     const workDir = join(tempHome, "domain-index-workspace")
     mkdirSync(workDir)
@@ -131,10 +162,21 @@ describe("requirement domain index", () => {
       source: { type: "text", fileName: "" }
     })) as { success: boolean; error?: string; requirement?: { reqId: string; requirementPath: string; epicRequirementCode?: string; epicRequirementTitle?: string } }
     expect(created.success, created.error).toBe(true)
-    expect(created.requirement?.epicRequirementCode).toBe("E2604-0058")
-    expect(created.requirement?.epicRequirementTitle).toBe("专题甲")
+    expect(created.requirement?.epicRequirementCode).toBeUndefined()
+    expect(created.requirement?.epicRequirementTitle).toBeUndefined()
     const indexPath = join(created.requirement!.requirementPath, "index.json")
     expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0058", epicRequirementTitle: "专题甲" })
+    const list = handlers.get("requirements:list")!
+    domainIndexReads.mockClear()
+    const legacy = await list(null, []) as Array<{ reqId: string; epicRequirementCode?: string; epicRequirementTitle?: string }>
+    expect(legacy.find(item => item.reqId === created.requirement!.reqId)).toMatchObject({ epicRequirementCode: "E2604-0058", epicRequirementTitle: "专题甲" })
+    expect(domainIndexReads).toHaveBeenCalledWith(indexPath)
+    domainIndexReads.mockClear()
+    const normal = await list(null, [created.requirement!.reqId]) as typeof legacy
+    expect(normal.find(item => item.reqId === created.requirement!.reqId)?.epicRequirementCode).toBeUndefined()
+    await list(null)
+    expect(domainIndexReads).not.toHaveBeenCalledWith(indexPath)
+
 
     const changedTopic = (await updateSystem(null, {
       reqId: created.requirement!.reqId,
@@ -143,6 +185,17 @@ describe("requirement domain index", () => {
     })) as { success: boolean; error?: string }
     expect(changedTopic.success, changedTopic.error).toBe(true)
     expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toEqual({ domain, epicRequirementCode: "E2604-0060" })
+
+    failingIndexWrite.domainWorkspace = workDir
+    try {
+      const changed = await updateSystem(null, { reqId: created.requirement!.reqId, systemId: "system-b", domainSelection: { domain: { id: "system-b", type: "DIGITAL_PRODUCT", name: "B" }, epicRequirementCode: "TOPIC-B" } }) as { success: boolean; requirement: { systemId: string; epicRequirementCode?: string } }
+      expect(changed.success).toBe(true)
+      expect(changed.requirement.systemId).toBe("system-b")
+      expect(changed.requirement.epicRequirementCode).toBeUndefined()
+      expect(JSON.parse(readFileSync(indexPath, "utf-8")).epicRequirementCode).toBe("E2604-0060")
+      const ordinary = await list(null, [created.requirement!.reqId]) as typeof legacy
+      expect(ordinary.find(item => item.reqId === created.requirement!.reqId)?.epicRequirementCode).toBeUndefined()
+    } finally { failingIndexWrite.domainWorkspace = "" }
 
     const changedSystem = (await updateSystem(null, {
       reqId: created.requirement!.reqId,
@@ -163,7 +216,7 @@ describe("requirement domain index", () => {
       systemId: domain.id,
       domainSelection: { domain }
     })) as { success: boolean; error?: string }
-    expect(conflictingSelection.success).toBe(false)
+    expect(conflictingSelection.success).toBe(true)
     expect(readFileSync(indexPath, "utf-8")).toBe('{"userData":true}\n')
     await remove(null, created.requirement!.reqId)
   })

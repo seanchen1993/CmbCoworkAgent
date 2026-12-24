@@ -214,7 +214,7 @@ export function storeActiveRequirementDesignEntry(
       designSessions[associationId] = persistedEntry
     } else delete designSessions[associationId]
     const requirements = { ...current.requirements }
-    if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId) {
+    if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId || existing.topic !== undefined) {
       requirements[requirementId] = { ...existing, designSessions }
     } else delete requirements[requirementId]
     return { ...current, requirements }
@@ -305,7 +305,7 @@ export function removeRequirementDesignAssociations(
       if (Object.keys(designSessions).length === Object.keys(existing.designSessions).length)
         continue
       changed = true
-      if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId) {
+      if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId || existing.topic !== undefined) {
         requirements[requirementId] = { ...existing, designSessions }
       } else delete requirements[requirementId]
     }

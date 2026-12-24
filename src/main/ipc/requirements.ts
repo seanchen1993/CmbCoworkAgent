@@ -1154,25 +1154,12 @@ async function toRuntimeRequirement(item: RequirementIndexItem): Promise<Require
   const workspaceMissing = await isRequirementWorkspaceMissing(item)
   const coreFileStatus = await getRequirementCoreFileStatus(item, workspaceMissing)
   const prdManifest = normalizePrdManifest(item.prdManifest)
-  let epicRequirementCode: string | undefined
-  let epicRequirementTitle: string | undefined
-  if (item.domainIndexManaged) {
-    try {
-      const domainIndex = JSON.parse(await fs.readFile(path.join(getRequirementRoot(item), "index.json"), "utf-8")) as { epicRequirementCode?: unknown; epicRequirementTitle?: unknown }
-      if (typeof domainIndex.epicRequirementCode === "string") epicRequirementCode = domainIndex.epicRequirementCode
-      if (typeof domainIndex.epicRequirementTitle === "string") epicRequirementTitle = domainIndex.epicRequirementTitle
-    } catch {
-      // A missing or invalid domain index must not hide the requirement from the list.
-    }
-  }
   const publicItem = { ...item }
   delete publicItem.designWork
   delete publicItem.supersededDesignGenerations
   delete publicItem.acceptedDesignPrd
   return {
     ...publicItem,
-    epicRequirementCode,
-    epicRequirementTitle,
     requirementPath: getRequirementRoot(item),
     workspaceMissing,
     coreFilesMissing: coreFileStatus.missing,
@@ -1185,31 +1172,29 @@ async function syncRequirementDomainIndex(
   item: RequirementIndexItem,
   selection?: RequirementDomainSelection
 ): Promise<void> {
-  const indexPath = path.join(getRequirementRoot(item), "index.json")
-  if (!selection) {
-    if (item.domainIndexManaged) await fs.rm(indexPath, { force: true })
-    item.domainIndexManaged = false
-    return
-  }
-  const { id, name, type } = selection.domain
-  if (!String(id ?? "").trim() || !String(name ?? "").trim() || !["DIGITAL_PRODUCT", "IT_GROUP"].includes(type) || (type === "DIGITAL_PRODUCT" && item.systemId !== String(id))) {
-    throw new Error("选择的系统信息无效")
-  }
-  const epicRequirementCode = selection.epicRequirementCode?.trim()
-  const epicRequirementTitle = selection.epicRequirementTitle?.trim()
   try {
+    const indexPath = path.join(getRequirementRoot(item), "index.json")
+    if (!selection) {
+      if (item.domainIndexManaged) await fs.rm(indexPath, { force: true })
+      item.domainIndexManaged = false
+      return
+    }
+    const { id, name, type } = selection.domain
+    if (!String(id ?? "").trim() || !String(name ?? "").trim() || !["DIGITAL_PRODUCT", "IT_GROUP"].includes(type) || (type === "DIGITAL_PRODUCT" && item.systemId !== String(id))) {
+      throw new Error("选择的系统信息无效")
+    }
+    const epicRequirementCode = selection.epicRequirementCode?.trim()
+    const epicRequirementTitle = selection.epicRequirementTitle?.trim()
     await fs.writeFile(indexPath, JSON.stringify({
       domain: type === "IT_GROUP" ? { id, type } : { id, type, name },
       ...(epicRequirementCode ? { epicRequirementCode } : {}),
       ...(epicRequirementTitle ? { epicRequirementTitle } : {})
     }, null, 2) + "\n", { encoding: "utf-8", flag: item.domainIndexManaged ? "w" : "wx" })
+    item.domainIndexManaged = true
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      throw new Error("需求目录已有 index.json，无法覆盖现有文件")
-    }
-    throw error
+    // 系统/专题索引为可选产物，写入、删除或校验失败均不阻塞需求创建和系统切换。
+    console.warn("[requirements] Failed to sync optional domain index", error)
   }
-  item.domainIndexManaged = true
 }
 
 async function createRequirement(
@@ -1852,8 +1837,20 @@ async function saveRequirementPrd(payload: SavePrdPayload): Promise<RequirementR
   return toRuntimeRequirement(next)
 }
 
-async function listRequirements(): Promise<RequirementRuntimeItem[]> {
-  return Promise.all((await readRequirementIndex()).map(toRuntimeRequirement))
+async function listRequirements(knownTopicIds?: string[]): Promise<RequirementRuntimeItem[]> {
+  // 仅在客户端请求迁移时读取尚未迁移的历史专题，常规列表及其他 IPC 不读需求目录索引。
+  const known = Array.isArray(knownTopicIds) ? new Set(knownTopicIds) : null
+  return Promise.all((await readRequirementIndex()).map(async (item) => {
+    const runtime = await toRuntimeRequirement(item)
+    if (known && item.domainIndexManaged && !known.has(item.reqId)) {
+      try {
+        const index = JSON.parse(await fs.readFile(path.join(getRequirementRoot(item), "index.json"), "utf-8"))
+        if (typeof index.epicRequirementCode === "string") runtime.epicRequirementCode = index.epicRequirementCode
+        if (typeof index.epicRequirementTitle === "string") runtime.epicRequirementTitle = index.epicRequirementTitle
+      } catch { /* 缺失的可选索引不影响需求。 */ }
+    }
+    return runtime
+  }))
 }
 
 type SyncRequirementManifestPayload = {
@@ -2760,7 +2757,7 @@ export function registerRequirementHandlers(
   designReader?: RequirementHandlerDesignReader
 ): void {
   registerRequirementSidebar(ipcMain, event => { requireTrustedRequirementWindow(event, getMainWindow) })
-  ipcMain.handle("requirements:list", async () => listRequirements())
+  ipcMain.handle("requirements:list", async (_event, knownTopicIds?: string[]) => listRequirements(knownTopicIds))
   ipcMain.handle("requirements:get-work-dir", async () => getLastRequirementWorkDir())
   ipcMain.handle(
     "requirements:import-html",

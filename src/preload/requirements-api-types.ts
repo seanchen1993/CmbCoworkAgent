@@ -20,13 +20,13 @@ type RequirementManifestResult = RequirementResult & {
 }
 
 export interface RequirementsApi {
-  list: () => Promise<RequirementRuntimeItem[]>
+  list: (knownTopicIds?: string[]) => Promise<RequirementRuntimeItem[]>
   sidebarSession: () => Promise<string>
   sidebarPage: (query: SidebarQuery, session: string) => Promise<ThreadSummaryPage>
   create: (payload: {
     creationEntry?: "draft" | "local"
     systemId: string
-    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string }
+    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string }
     title: string
     workDir: string
     allowedSkillNames?: string[]
@@ -86,7 +86,7 @@ export interface RequirementsApi {
     error?: string
   }>
   rename: (payload: { reqId: string; title: string; threadId?: string }) => Promise<RequirementResult & { threadUpdatedAt?: number }>
-  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string } }) => Promise<RequirementResult>
+  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string } }) => Promise<RequirementResult>
   saveDesignState: (payload: {
     reqId: string
     needDesign: "" | "0" | "1"

@@ -4,7 +4,7 @@ import type { RequirementRuntimeItem } from "../main/ipc/requirements"
 import type { RequirementsApi } from "./requirements-api-types"
 
 export const requirementsApi = {
-  list: (): Promise<RequirementRuntimeItem[]> => ipcRenderer.invoke("requirements:list"),
+  list: (knownTopicIds?: string[]): Promise<RequirementRuntimeItem[]> => ipcRenderer.invoke("requirements:list", knownTopicIds),
   sidebarSession: (() => ipcRenderer.invoke("requirements:sidebar-session")) satisfies RequirementsApi["sidebarSession"],
   sidebarPage: ((query, session) => ipcRenderer.invoke("requirements:sidebar-page", query, session)) satisfies RequirementsApi["sidebarPage"],
   create: ((payload) => ipcRenderer.invoke("requirements:create", payload)) satisfies RequirementsApi["create"],
@@ -67,7 +67,7 @@ export const requirementsApi = {
       threadUpdatedAt?: number
       error?: string
     }>,
-  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string } }) =>
+  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string } }) =>
     ipcRenderer.invoke("requirements:update-system", payload) as Promise<{
       success: boolean
       requirement?: RequirementRuntimeItem

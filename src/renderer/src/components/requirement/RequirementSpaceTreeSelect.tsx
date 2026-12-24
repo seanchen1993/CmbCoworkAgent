@@ -21,10 +21,11 @@ export function RequirementSpaceTreeSelect({
   const [open, setOpen] = useState(false)
   const selected = namespaces.find((node) => node.deptCode === selectedOrgId)
 
-  const renderNodes = (nodes: KanbanTroopNode[], depth: number): React.JSX.Element[] =>
+  const renderNodes = (nodes: KanbanTroopNode[], depth: number): (React.JSX.Element | null)[] =>
     nodes.map((node) => {
       const children = node.subOrganizationWithSpaces ?? []
       const isLeaf = children.length === 0
+      if (isLeaf && !node.deptCode) return null
       return isLeaf ? (
         <button
           key={node.deptCode}
@@ -93,7 +94,7 @@ export function RequirementSpaceTreeSelect({
       <PopoverContent align="start" className="w-[360px] p-2 shadow-lg">
         <div className="border-b border-border px-2 pb-2.5 pt-1">
           <div className="text-xs font-semibold text-foreground">选择组织</div>
-          <div className="mt-0.5 text-[11px] text-muted-foreground">仅可选择最末级的组</div>
+          <div className="mt-0.5 text-[11px] text-muted-foreground">仅可选择最末级组织（最多 7 层）</div>
         </div>
         <div
           id="requirement-space-tree"

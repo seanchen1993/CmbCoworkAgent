@@ -1,3 +1,4 @@
+import { storeRequirementTopics } from "@/lib/requirement-product-store"
 import { marketApi } from "@/api/market"
 import { invalidateMarketSkillCatalog, invalidateSkillCatalog, isSkillCatalogFresh, readMarketSkillCatalogCache, revalidateMarketSkillCatalog, revalidateSkillCatalog } from "@/lib/app-catalog-cache"
 import { useAppStore } from "@/lib/store"
@@ -188,6 +189,9 @@ export async function createRequirementWithSkills(
   const result = await window.api.requirements.create({ ...payload, allowedSkillNames })
   if (!result.success || !result.requirement) {
     throw new Error(result.error || "创建需求失败")
+  }
+  if (payload.domainSelection && !result.existingRequirementIds?.length) {
+    storeRequirementTopics([{ reqId: result.requirement.reqId, ...payload.domainSelection }], true)
   }
   return { ...result, requirement: result.requirement, installedSkills }
 }

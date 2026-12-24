@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { removeRequirementDesignAssociations, storeRequirementDesignEntries } from "./requirement-design-entry"
+import { storeRequirementDevelopmentAssociation, removeRequirementDevelopmentAssociation } from "./requirement-development"
 
 import {
   REQUIREMENT_RELATIONS_STORAGE_KEY,
@@ -7,6 +9,8 @@ import {
   commitRequirementRelations,
   linkRemoteFeatureToRequirement,
   removeRequirementRelations,
+  storeRequirementTopics,
+  getRequirementRelations,
   resetRequirementProductStoreForTests,
   updateRequirementSettings,
   useRequirementProductStore
@@ -130,6 +134,34 @@ describe("requirement product lazy hydration", () => {
     initializeRequirementProductState()
 
     expect(useRequirementProductStore.getState().settings.lastSelectedDomainSelection).toEqual(selection)
+  })
+
+  it("keeps each requirement topic in localStorage, including migration and explicit clearing", () => {
+    const storage = createStorage()
+    vi.stubGlobal("localStorage", storage)
+    initializeRequirementProductState()
+    const writes = vi.spyOn(storage, "setItem")
+    storeRequirementTopics([{ reqId: "req-1", epicRequirementCode: "topic-A", epicRequirementTitle: "专题A" }, { reqId: "req-2", epicRequirementCode: "topic-B", epicRequirementTitle: "专题B" }])
+    expect(writes).toHaveBeenCalledTimes(1)
+    linkRemoteFeatureToRequirement("req-1", "remote-feature")
+    storeRequirementTopics([{ reqId: "req-1", epicRequirementCode: "topic-C", epicRequirementTitle: "专题C" }])
+    storeRequirementTopics([{ reqId: "req-1", epicRequirementCode: "stale" }, { reqId: "req-3", epicRequirementCode: "legacy" }], true)
+    storeRequirementTopics([{ reqId: "req-2" }])
+    storeRequirementTopics([{ reqId: "req-2", epicRequirementCode: "stale" }], true)
+    resetRequirementProductStoreForTests()
+    initializeRequirementProductState()
+    const relations = getRequirementRelations().requirements
+    expect(relations["req-1"]).toMatchObject({ topic: { epicRequirementCode: "topic-C", epicRequirementTitle: "专题C" }, remoteFeatureId: "remote-feature" })
+    expect(relations["req-2"].topic).toBeNull()
+    expect(relations["req-3"].topic?.epicRequirementCode).toBe("legacy")
+    storeRequirementDesignEntries([{ requirementId: "req-3", htmlId: "design-1", requirementFilePath: "fixture", prompt: "fixture" }])
+    removeRequirementDesignAssociations(["design-1"])
+    expect(getRequirementRelations().requirements["req-3"].topic?.epicRequirementCode).toBe("legacy")
+    storeRequirementDevelopmentAssociation("dev-1", { requirementId: "req-3", requirementTitle: "fixture", requirementFilePath: "fixture", prototypeFilePaths: [], functionCount: 0, hasPrototype: false })
+    removeRequirementDevelopmentAssociation("req-3")
+    expect(getRequirementRelations().requirements["req-3"].topic?.epicRequirementCode).toBe("legacy")
+    removeRequirementRelations("req-1")
+    expect(getRequirementRelations().requirements["req-1"]).toBeUndefined()
   })
 
   it("persists a remote origin on a local requirement until that requirement is deleted", () => {

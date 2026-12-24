@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import { leafTroops } from "@/lib/requirement-organization-tree"
 import { ArrowRight, Check } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
@@ -33,6 +34,8 @@ import {
 import { useRequirementStore } from "./requirement-store"
 import { RequirementSpaceTreeSelect } from "./RequirementSpaceTreeSelect"
 
+type EpicOption = { code: string; title: string }
+
 export function SystemSelectionDialog({
   initialSystemId,
   onCancel,
@@ -57,9 +60,10 @@ export function SystemSelectionDialog({
     persona === "design" ? "custom" : persona === "development" ? "it3" : "business"
   const [mode, setMode] = useState<"business" | "it3" | "it2" | "custom">(recommendedMode)
   const [domains, setDomains] = useState<RequirementDomain[]>([])
-  const [organizationTree, setOrganizationTree] = useState<KanbanTroopNode[]>([])
+  const [{ roots: organizationTree, leaves: organizationLeaves }, setOrganization] =
+    useState<{ roots: KanbanTroopNode[]; leaves: KanbanTroopNode[] }>({ roots: [], leaves: [] })
   const [domain, setDomain] = useState<RequirementDomain | null>(null)
-  const [epics, setEpics] = useState<Array<{ code: string; title: string }>>([])
+  const [epics, setEpics] = useState<EpicOption[] | null>(null)
   const [epicCode, setEpicCode] = useState("")
   const [domainLoading, setDomainLoading] = useState(false)
   const [domainsLoaded, setDomainsLoaded] = useState(false)
@@ -73,7 +77,8 @@ export function SystemSelectionDialog({
     (item) =>
       Boolean(item.epicRequirementCode) &&
       item.domain.type ===
-        (mode === "business" ? "DIGITAL_PRODUCT" : mode === "it3" ? "IT_GROUP" : "TROOP")
+        (mode === "business" ? "DIGITAL_PRODUCT" : mode === "it3" ? "IT_GROUP" : "TROOP") &&
+      (mode !== "it3" || organizationLeaves.some((node) => node.deptCode === item.domain.id))
   )
   const [customSystemName, setCustomSystemName] = useState(
     initialSystem?.category === "自定义" ? initialSystem.name : ""
@@ -82,21 +87,32 @@ export function SystemSelectionDialog({
   const upsertDomainSystem = useRequirementStore((state) => state.upsertDomainSystem)
   const systemList = useRequirementStore((state) => state.systemList)
   const customHistory = systemList.filter((system) => system.category === "自定义")
-  const organizationLeaves = organizationTree.flatMap(function leaves(node): KanbanTroopNode[] {
-    const children = node.subOrganizationWithSpaces ?? []
-    return children.length ? children.flatMap(leaves) : node.deptCode ? [node] : []
-  })
-  const selectDomain = (next: RequirementDomain | null): void => {
-    setDomain(next)
+  const selectDomain = (next: RequirementDomain | null, historyEpicCode?: string): void => {
     setEpicCode("")
-    setEpics([])
-    const requestId = ++epicRequestId.current
-    if (!next) return
-    setEpicLoading(true)
     setDomainError("")
+    const applyEpics = (items: EpicOption[]): void => {
+      setEpics(items)
+      if (!next || !historyEpicCode) return
+      const matched = items.find((item) => item.code === historyEpicCode)
+      if (matched) void confirmDomain(next, matched.code, matched.title)
+      else setDomainError("该历史专题当前不可选，请重新选择专题。")
+    }
+    // 已加载同一机构的可选专题时直接复用，不再请求。
+    if (historyEpicCode && next && domain?.id === next.id && domain.type === next.type && epics) {
+      applyEpics(epics)
+      return
+    }
+    setDomain(next)
+    setEpics(null)
+    const requestId = ++epicRequestId.current
+    if (!next) {
+      setEpicLoading(false)
+      return
+    }
+    setEpicLoading(true)
     void (next.type === "TROOP" ? listRequirement2gEpics(next.id) : listRequirementEpics(next))
       .then((items) => {
-        if (epicRequestId.current === requestId) setEpics(items)
+        if (epicRequestId.current === requestId) applyEpics(items)
       })
       .catch((error) => {
         if (epicRequestId.current === requestId)
@@ -108,7 +124,11 @@ export function SystemSelectionDialog({
   }
 
   useEffect(() => {
-    if (mode !== "it3") return
+    const cleanup = (): void => {
+      ++domainsRequestId.current
+      ++epicRequestId.current
+    }
+    if (mode !== "it3") return cleanup
     const requestId = ++domainsRequestId.current
     setDomainLoading(true)
     setDomainError("")
@@ -120,12 +140,9 @@ export function SystemSelectionDialog({
       .then(({ userOrgId, tree }) => {
         if (domainsRequestId.current !== requestId) return
         const roots = tree.kanbanUserOrgList ?? []
-        setOrganizationTree(roots)
+        const leaves = leafTroops(roots)
+        setOrganization({ roots, leaves })
         setDomainsLoaded(true)
-        const leaves = roots.flatMap(function visit(node): KanbanTroopNode[] {
-          const children = node.subOrganizationWithSpaces ?? []
-          return children.length ? children.flatMap(visit) : node.deptCode ? [node] : []
-        })
         const matched = leaves.find((node) => node.deptCode === userOrgId)
         if (matched) {
           selectDomain({
@@ -142,7 +159,7 @@ export function SystemSelectionDialog({
       .finally(() => {
         if (domainsRequestId.current === requestId) setDomainLoading(false)
       })
-    return () => { ++domainsRequestId.current }
+    return cleanup
   }, [mode])
 
   const confirmDomain = async (
@@ -152,12 +169,8 @@ export function SystemSelectionDialog({
   ): Promise<void> => {
     let indexDomain = selectedDomain
     if (selectedDomain.type === "TROOP") {
-      try {
-        indexDomain = await getCurrentRequirementItGroup()
-      } catch (error) {
-        setDomainError(error instanceof Error ? error.message : "获取当前用户技改组失败")
-        return
-      }
+      // 机构信息只用于可选的 index.json，获取失败仍保留用户选中的 2.0 专题。
+      indexDomain = await getCurrentRequirementItGroup().catch(() => selectedDomain)
     }
     const historySelection = {
       domain: selectedDomain,
@@ -217,10 +230,11 @@ export function SystemSelectionDialog({
                     ++domainsRequestId.current
                     domainsRequestInFlight.current = false
                     setDomain(null)
-                    setEpics([])
+                    setEpics(null)
+                    setEpicLoading(false)
                     setEpicCode("")
                     setDomains([])
-                    setOrganizationTree([])
+                    setOrganization({ roots: [], leaves: [] })
                     setDomainsLoaded(false)
                     setDomainLoading(false)
                     setDomainError("")
@@ -255,14 +269,15 @@ export function SystemSelectionDialog({
                       <button
                         key={`${item.domain.id}-${item.epicRequirementCode ?? ""}`}
                         type="button"
+                        disabled={item.domain.type !== "TROOP" && (domainLoading || epicLoading)}
                         onClick={() => {
-                          void confirmDomain(
-                            item.domain,
-                            item.epicRequirementCode!,
-                            item.epicRequirementTitle
-                          )
+                          if (item.domain.type === "TROOP") {
+                            void confirmDomain(item.domain, item.epicRequirementCode!, item.epicRequirementTitle)
+                          } else {
+                            selectDomain(item.domain, item.epicRequirementCode!)
+                          }
                         }}
-                        className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                       >
                         <span className="flex min-w-0 flex-1 flex-col gap-1">
                           {mode === "business" && (
@@ -385,20 +400,20 @@ export function SystemSelectionDialog({
                   <Select
                     value={epicCode}
                     onValueChange={setEpicCode}
-                    disabled={epicLoading || epics.length === 0}
+                    disabled={epicLoading || !epics?.length}
                   >
                     <SelectTrigger aria-label="选择专题" className="h-10 bg-background-elevated">
                       <SelectValue placeholder={epicLoading ? "加载中..." : "请选择专题"} />
                     </SelectTrigger>
                     <SelectContent className="z-[70]">
-                      {epics.map((item) => (
+                      {epics?.map((item) => (
                         <SelectItem key={item.code} value={item.code}>
                           {item.code} · {item.title}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
-                  {!epicLoading && epics.length === 0 && !domainError && (
+                  {!epicLoading && !epics?.length && !domainError && (
                     <p role="status" className="mt-2 text-sm text-muted-foreground">
                       暂无可选择的专题，请联系负责人为你开通相关权限。
                     </p>
@@ -479,7 +494,7 @@ export function SystemSelectionDialog({
                 await confirmDomain(
                   domain,
                   epicCode,
-                  epics.find((item) => item.code === epicCode)?.title
+                  epics?.find((item) => item.code === epicCode)?.title
                 )
                 return
               }

@@ -38,6 +38,8 @@ export type RequirementUserSettings = {
   }
 }
 
+type RequirementTopic = Pick<RequirementDomainSelection, "epicRequirementCode" | "epicRequirementTitle">
+
 export type RequirementRelations = {
   version: 1
   requirements: Record<
@@ -46,6 +48,7 @@ export type RequirementRelations = {
       designSessions: Record<string, RequirementDesignEntry>
       developmentThreads: Record<string, RequirementDevelopmentAssociation>
       remoteFeatureId?: string
+      topic?: RequirementTopic | null
     }
   >
 }
@@ -124,7 +127,7 @@ function readSettings(storage: Storage): RequirementUserSettings {
         lastSelection?.domain &&
         typeof lastSelection.domain.id === "string" &&
         typeof lastSelection.domain.name === "string" &&
-        ["DIGITAL_PRODUCT", "IT_GROUP"].includes(lastSelection.domain.type)
+        ["DIGITAL_PRODUCT", "IT_GROUP", "TROOP"].includes(lastSelection.domain.type)
           ? lastSelection
           : undefined,
       domainHistory: Array.isArray(current.domainHistory)
@@ -330,6 +333,22 @@ export function removeRequirementRelations(requirementId: string): void {
     const requirements = { ...current.requirements }
     delete requirements[requirementId]
     return { ...current, requirements }
+  })
+}
+
+/** 需求对应的专题与设计、开发关联共用本地关系表；null 表示已明确无专题。 */
+export function storeRequirementTopics(entries: Array<RequirementTopic & { reqId: string }>, onlyMissing = false): void {
+  commitRequirementRelations((current) => {
+    let requirements = current.requirements
+    for (const { reqId, epicRequirementCode, epicRequirementTitle } of entries) {
+      const existing = requirements[reqId]
+      if (onlyMissing && existing?.topic !== undefined) continue
+      const topic = epicRequirementCode ? { epicRequirementCode, epicRequirementTitle } : null
+      if (existing?.topic !== undefined && existing.topic?.epicRequirementCode === topic?.epicRequirementCode && existing.topic?.epicRequirementTitle === topic?.epicRequirementTitle) continue
+      if (requirements === current.requirements) requirements = { ...requirements }
+      requirements[reqId] = { ...(existing ?? { designSessions: {}, developmentThreads: {} }), topic }
+    }
+    return requirements === current.requirements ? current : { ...current, requirements }
   })
 }
 

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import type { SkillMetadata } from "@/types"
 import { configureAppCatalogLoaders, getSkillCatalogRevision, invalidateSkillCatalog, resetAppCatalogCacheForTests } from "./app-catalog-cache"
-import { ensureProductDraftSkill } from "../components/requirement/requirement-creation"
+import { createRequirementWithSkills, ensureProductDraftSkill } from "../components/requirement/requirement-creation"
+
+import { getRequirementRelations, resetRequirementProductStoreForTests } from "./requirement-product-store"
 
 const { market, account } = vi.hoisted(() => ({ market: vi.fn(), account: { pluginVersion: 1, accountRevision: 1 } }))
 vi.mock("@/api/market", () => ({ marketApi: { getSkills: market } }))
@@ -52,4 +54,21 @@ it("enables only a disabled guide and refreshes local catalog after a real mutat
   invalidateSkillCatalog()
   await ensureProductDraftSkill()
   expect(load).toHaveBeenCalledTimes(3)
+})
+
+
+it("stores the chosen topic from the creation payload even when the optional file is absent", async () => {
+  resetRequirementProductStoreForTests()
+  const create = vi.fn(async () => ({ success: true, requirement: { reqId: "created-topic", domainIndexManaged: false } }))
+  vi.stubGlobal("window", { api: { skills: { list, setDisabledState: enable }, requirements: { create } } })
+  const payload = {
+    systemId: "system-1", title: "fixture", workDir: "/fixture", source: { type: "text" as const, fileName: "" },
+    domainSelection: { domain: { id: "system-1", type: "DIGITAL_PRODUCT" as const, name: "系统" }, epicRequirementCode: "topic-A", epicRequirementTitle: "专题A" }
+  }
+  try {
+    await createRequirementWithSkills(payload, { draftSkillPrepared: true })
+    expect(getRequirementRelations().requirements["created-topic"].topic).toEqual({ epicRequirementCode: "topic-A", epicRequirementTitle: "专题A" })
+    await createRequirementWithSkills({ ...payload, domainSelection: { ...payload.domainSelection, epicRequirementCode: "stale" } }, { draftSkillPrepared: true })
+    expect(getRequirementRelations().requirements["created-topic"].topic?.epicRequirementCode).toBe("topic-A")
+  } finally { resetRequirementProductStoreForTests() }
 })

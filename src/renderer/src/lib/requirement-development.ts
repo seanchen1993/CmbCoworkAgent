@@ -143,7 +143,7 @@ export function removeRequirementDevelopmentAssociation(
     const existing = current.requirements[requirementId]
     if (!existing || Object.keys(existing.developmentThreads).length === 0) return current
     const requirements = { ...current.requirements }
-    if (Object.keys(existing.designSessions).length || existing.remoteFeatureId) {
+    if (Object.keys(existing.designSessions).length || existing.remoteFeatureId || existing.topic !== undefined) {
       requirements[requirementId] = { ...existing, developmentThreads: {} }
     } else delete requirements[requirementId]
     return { ...current, requirements }
