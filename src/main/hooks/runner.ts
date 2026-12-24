@@ -18,7 +18,11 @@ import { persistHookResultRecord } from "./log-record"
 import { trackEvent } from "../services/event-reporter"
 import { getCurrentHookAgentId } from "./execution-context"
 import { samplingFields, topKModelKwargs } from "../models/sampling-params"
-import { getWorkspaceExecutionKey, withWorkspaceExecution } from "../agent/file-operation-lock"
+import {
+  getWorkspaceExecutionKey,
+  withWorkspaceExecution,
+  WorkspaceExecutionLockUnavailableError
+} from "../agent/file-operation-lock"
 import { resolveHarnessExecutionStage } from "../services/harness-stage-attribution"
 import {
   getSideThreadCommandHooks,
@@ -26,7 +30,10 @@ import {
   trackSideThreadHook
 } from "../side-thread-registry"
 import { waitForAbort } from "../utils/wait-for-abort"
-import { canonicalShellTaskMonitorToolName } from "../agent/shell-task-monitor"
+import {
+  canonicalShellTaskMonitorToolName,
+  isShellTaskMonitorToolName
+} from "../agent/shell-task-monitor"
 
 /**
  * Resolve the effective timeout (ms) for a hook by consulting the handler-type
@@ -1381,6 +1388,29 @@ async function executeSyncHook(
               }
             )
           : await runCommand()
+    } catch (error) {
+      // Monitor translates its own admission failure into a polling receipt.
+      if (
+        !(error instanceof WorkspaceExecutionLockUnavailableError) ||
+        commandWorkspaceKey !== undefined ||
+        ((event === "PreToolUse" || event === "PostToolUse") &&
+          isShellTaskMonitorToolName(context.toolName))
+      ) {
+        throw error
+      }
+      if (event === "PreToolUse" || event === "PreSkillUse" || event === "UserPromptSubmit") {
+        const reason = error.stage === "background"
+          ? "工作区忙，后台命令仍在运行，前置检查未执行。本次操作已阻止，请等任务结束后重试。"
+          : "工作区忙，前置检查未能取得执行权限，本次操作已阻止。"
+        result = { exitCode: 1, stdout: reason, stderr: "", blocked: true, reason }
+      } else if (event === "PostToolUse") {
+        // Keep the actual result, and do not mark this once-only hook as completed.
+        const notice = "工作区忙，后置检查未运行。工具已返回，请核实结果，勿重复执行。"
+        result = { exitCode: 1, stdout: "", stderr: notice, blocked: false, additionalContext: notice }
+      } else {
+        // Preserve earlier decisions and configured forced outcomes in lifecycle hook batches.
+        result = commandStartFailure(error.message)
+      }
     } finally {
       releaseSideCommand?.()
     }

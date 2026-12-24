@@ -114,11 +114,20 @@ function getLiveWindows(): BrowserWindow[] {
   )
 }
 
-function sendToThread(threadId: string, event: "request" | "cancel", payload: unknown): void {
+function sendToThread(threadId: string, event: "request" | "cancel", payload: unknown): boolean {
   const channel = `userInput:${event}:${threadId}`
-  for (const win of getLiveWindows()) {
-    win.webContents.send(channel, payload)
+  let delivered = false
+  for (const win of BrowserWindow.getAllWindows()) {
+    try {
+      if (win.isDestroyed() || win.webContents.isDestroyed()) continue
+      win.webContents.send(channel, payload)
+      delivered = true
+    } catch {
+      // A renderer can disappear between enumeration and send. Never strand a decision.
+      console.warn("[UserInput] Renderer unavailable during", event)
+    }
   }
+  return delivered
 }
 
 function cleanupPending(requestId: string): PendingUserInput | undefined {
@@ -283,7 +292,11 @@ export function requestUserInput(params: RequestUserInputParams): Promise<UserIn
       threadId,
       key: `user-input:${request.requestId}`
     })
-    sendToThread(threadId, "request", request)
+    if (!sendToThread(threadId, "request", request) && !allowDeferredRenderer) {
+      cleanupPending(request.requestId)
+      reject(new UserInputRequestRejectedError("no_renderer_window", "User input could not be delivered."))
+      return
+    }
     if (request.kind === "bot_conversation_action") return
     for (const listener of pendingUserInputListeners) {
       try {

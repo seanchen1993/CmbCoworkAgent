@@ -389,6 +389,7 @@ import { registerGitHandlers } from "./ipc/git"
 import { registerPluginHandlers } from "./ipc/plugins"
 import { registerPluginFileHandlers } from "./ipc/plugin-files"
 import { registerSandboxHandlers } from "./ipc/sandbox"
+import { approvalDecisionBroker } from "./agent/approval-decision-broker"
 import { registerOptimizerHandlers } from "./ipc/optimizer"
 import { registerHooksHandlers } from "./ipc/hooks"
 import { closeHookCatalogWorker } from "./hook-catalog/client"
@@ -1264,12 +1265,22 @@ if (browserNativeMessagingHostLaunch) {
     const configuredRenderer = isDev && process.env["ELECTRON_RENDERER_URL"]
       ? trustedMainRendererUrl
       : import.meta.env.VITE_RENDER_URL
+    const trustedTaskContents = () => {
+      try {
+        if (!mainWindow || mainWindow.isDestroyed()) return null
+        const contents = mainWindow.webContents
+        return !contents.isDestroyed() && !contents.isCrashed() &&
+          isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
+          isTaskCommitRendererUrl(contents.mainFrame?.url, bundledRendererUrl, configuredRenderer)
+          ? contents : null
+      } catch {
+        return null
+      }
+    }
+    approvalDecisionBroker.getDesktopRecipient = trustedTaskContents
     const trustedTaskRenderer = (event: IpcMainInvokeEvent): boolean => {
-      if (!mainWindow || mainWindow.isDestroyed()) return false
-      const contents = mainWindow.webContents
-      return event.sender === contents && event.senderFrame === contents.mainFrame &&
-        isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
-        isTaskCommitRendererUrl(event.senderFrame?.url, bundledRendererUrl, configuredRenderer)
+      const contents = trustedTaskContents()
+      return event.sender === contents && event.senderFrame === event.sender.mainFrame
     }
     const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
       trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
