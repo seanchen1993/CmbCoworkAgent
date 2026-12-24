@@ -457,9 +457,13 @@ describe("stream checks", () => {
     expect(send).toHaveBeenCalledTimes(2)
   })
 
-  it("limits automatic checks to four, falls back at 2500 ms and resets on a successful test", async () => {
+  it.each([
+    [10000, 5000],
+    [1500, 1500]
+  ])("applies a %i ms timeout as %i ms for automatic checks", async (timeoutMs, expectedMs) => {
     vi.useFakeTimers()
     const { decision, guard, confirm } = fixture()
+    decision.connection.timeoutMs = timeoutMs
     const send = vi.fn<typeof fetch>((_, init) => new Promise<Response>((_, reject) =>
       init?.signal?.addEventListener("abort", () => reject(new Error("cancelled")))))
     vi.stubGlobal("fetch", send)
@@ -467,7 +471,7 @@ describe("stream checks", () => {
     const ask = () => requestReview({ ...decision }, "input", [])
     const pending = [ask(), ask(), ask()]
     await expect(ask()).resolves.toMatchObject({ reason: "busy" })
-    await vi.advanceTimersByTimeAsync(2499)
+    await vi.advanceTimersByTimeAsync(expectedMs - 1)
     expect(confirm).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
     expect(console.info).toHaveBeenCalledWith(

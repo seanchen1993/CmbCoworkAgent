@@ -3,7 +3,7 @@ export const BUILTIN_DECISION_ID = `builtin:${BUILTIN_DECISION_MODEL}`
 export const DECISION_TIMEOUT_DEFAULT = 5000
 export const DECISION_TIMEOUT_MIN = 200
 export const DECISION_TIMEOUT_MAX = 10000
-export const DECISION_REVIEW_TIMEOUT_MAX = 2500
+export const DECISION_REVIEW_TIMEOUT_MAX = 5000
 
 export interface DecisionModel {
   id: string

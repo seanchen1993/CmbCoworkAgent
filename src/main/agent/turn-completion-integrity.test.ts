@@ -880,7 +880,7 @@ describe("semantic turn completion", () => {
         new Promise((_, reject) => signal?.addEventListener("abort", reject))
     )
     const pending = runGate(reply(promise))
-    await vi.advanceTimersByTimeAsync(2500)
+    await vi.advanceTimersByTimeAsync(5000)
     expect(await pending).toBeUndefined()
   })
 })
