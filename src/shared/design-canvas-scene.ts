@@ -1,12 +1,63 @@
-import type { SerializedCanvasScene } from "./design-canvas"
+import type { CanvasBinaryImages, SerializedCanvasScene } from "./design-canvas"
 
 export const CANVAS_SCENE_BYTES = 64 * 1024 * 1024
+export const CANVAS_MAX_ASSETS_BYTES = 256 * 1024 * 1024
 // Leave room for the revision header, image manifest, and subsequent edits.
 export const CANVAS_IMPORT_BYTES = CANVAS_SCENE_BYTES - 4 * 1024 * 1024
 export const CANVAS_SCENE_NODES = 50_000
 const maxSharedBytes = 128 * 1024 * 1024
 const maxTemplateBytes = 256 * 1024
 const encoder = new TextEncoder()
+const unsafeImageKeys = new Set(["__proto__", "constructor", "prototype"])
+
+export function cloneCanvasBinaryImages(
+  images: CanvasBinaryImages | undefined,
+  maxBytes = CANVAS_MAX_ASSETS_BYTES
+): CanvasBinaryImages {
+  if (images === undefined) return {} as CanvasBinaryImages
+  if (!images || typeof images !== "object" || Array.isArray(images))
+    throw new Error("Invalid canvas binary images")
+  const output = {} as CanvasBinaryImages
+  let total = 0
+  for (const [key, value] of Object.entries(images)) {
+    if (
+      !key ||
+      key.length > 256 ||
+      unsafeImageKeys.has(key) ||
+      [...key].some((character) => character.charCodeAt(0) < 0x20) ||
+      !(value instanceof Uint8Array)
+    )
+      throw new Error("Invalid canvas binary image")
+    total += value.byteLength
+    if (!Number.isSafeInteger(total) || total > maxBytes)
+      throw new Error("画布资源超过大小限制")
+    output[key] = Uint8Array.from(value)
+  }
+  return output
+}
+
+export function assertNoMixedCanvasImageTransports(
+  hasInlineImages: boolean,
+  images: CanvasBinaryImages | undefined
+) {
+  if (hasInlineImages && images && Object.keys(images).length)
+    throw new Error("Mixed scene image transports")
+}
+
+export async function canvasBinaryImageFingerprint(images: CanvasBinaryImages | undefined) {
+  const normalized = cloneCanvasBinaryImages(images)
+  const entries: Array<[string, number, string]> = []
+  for (const key of Object.keys(normalized).sort()) {
+    const bytes = normalized[key]
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes as unknown as BufferSource)
+    entries.push([
+      key,
+      bytes.byteLength,
+      [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")
+    ])
+  }
+  return JSON.stringify(entries)
+}
 
 type Layer = Record<string, unknown>
 type Entry = [string, Layer]

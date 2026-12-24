@@ -11,15 +11,31 @@ import {
   createRequirementDesignReader,
   requirementDesignPageKey
 } from "../services/design/requirement-source"
-import { writeDesignSourceBundle } from "../services/design/requirement-baseline"
-import { resolveDesignHandoffPrototypes } from "./requirement-design-review"
+import { designSourceDigest, writeDesignSourceBundle } from "../services/design/requirement-baseline"
+import { renderCanvasSnapshot, resolveDesignHandoffPrototypes } from "./requirement-design-review"
 import type { RequirementIndexItem } from "./requirements"
 
 const fixture = vi.hoisted(() => ({ root: "" }))
-vi.mock("electron", () => ({}))
+const render = vi.hoisted(() => ({ commands: [] as Array<Record<string, unknown>> }))
+vi.mock("electron", () => ({
+  BrowserWindow: class {
+    isDestroyed() { return false }
+    destroy() { return undefined }
+  }
+}))
 vi.mock("../db", () => ({}))
 vi.mock("../storage", () => ({ getOpenworkDir: () => fixture.root }))
-vi.mock("../services/design/canvas/editor-host", () => ({}))
+vi.mock("../services/design/canvas/editor-host", () => ({
+  DesignCanvasEditorHost: class {
+    async attach() { return undefined }
+    async command(command: Record<string, unknown>) {
+      render.commands.push(command)
+      return command.type === "capture_target_png" ? { bytes: new Uint8Array([1]) } : {}
+    }
+    async dispose() { return undefined }
+  },
+  getDesignCanvasEditorHost: vi.fn()
+}))
 
 it("resolves the bound live file, verifies accepted archive fallback, and omits a corrupt archive", async () => {
   fixture.root = await realpath(await mkdtemp(path.join(tmpdir(), "cmb-requirement-handoff-")))
@@ -146,5 +162,43 @@ it("resolves the bound live file, verifies accepted archive fallback, and omits 
     expect(await resolveDesignHandoffPrototypes(item, reader.read)).toEqual([])
   } finally {
     await rm(fixture.root, { recursive: true, force: true })
+  }
+})
+
+it("previews binary assets above 16 MiB and rejects the aggregate asset budget", async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "cmb-requirement-canvas-preview-")))
+  try {
+    const bytes = new Uint8Array(18 * 1024 * 1024).fill(9)
+    const sha256 = designSourceDigest(bytes).slice(7)
+    const assetPath = path.join(root, "assets", `${sha256}.bin`)
+    await mkdir(path.dirname(assetPath), { recursive: true })
+    await writeFile(assetPath, bytes)
+    const bundle = {
+      root,
+      entryPath: "scene.json",
+      files: ["scene.json", `assets/${sha256}.bin`]
+    }
+    const document = {
+      scene: { version: 1, revision: 0, pageId: "page", graph: { images: { $canvasType: "map", entries: [] } } },
+      assets: { image: { sha256, ext: "bin" as const, bytes: bytes.byteLength } }
+    }
+    render.commands.length = 0
+    await renderCanvasSnapshot(bundle, document as never)
+    const load = render.commands[0]
+    expect(load.type).toBe("load_scene_json")
+    expect(load.images).toBeDefined()
+    expect((load.images as Record<string, Uint8Array>).image).toBeInstanceOf(Uint8Array)
+    expect((load.images as Record<string, Uint8Array>).image.byteLength).toBe(18 * 1024 * 1024)
+
+    const tooLarge = {
+      ...document,
+      assets: {
+        first: { sha256, ext: "bin" as const, bytes: bytes.byteLength },
+        second: { sha256, ext: "bin" as const, bytes: 256 * 1024 * 1024 }
+      }
+    }
+    await expect(renderCanvasSnapshot(bundle, tooLarge as never)).rejects.toThrow("画布快照资源无法预览")
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })

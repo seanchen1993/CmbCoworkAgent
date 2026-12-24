@@ -9,11 +9,22 @@ import {
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
 import { normalizePixsoImageHash, PIXSO_LIMITS } from "../../../../shared/design-canvas-pixso-ipc"
 import { parseCanvasScene } from "./document-store"
+import { assertNoMixedCanvasImageTransports, cloneCanvasBinaryImages } from "../../../../shared/design-canvas-scene"
 import { installCanvasEditorProtocol } from "./editor-protocol"
 
 export interface CanvasDecoderOptions {
   resourcesDir?: string
   preloadPath?: string
+}
+
+function normalizeDecoderRequest(request: CanvasDecoderRequest): CanvasDecoderRequest {
+  if (request.kind === "fig") {
+    if (!(request.bytes instanceof Uint8Array)) throw new Error("Invalid .fig file bytes")
+    return { ...request, bytes: Uint8Array.from(request.bytes) }
+  }
+  return request.images
+    ? { ...request, images: cloneCanvasBinaryImages(request.images) }
+    : request
 }
 
 export async function decodeCanvasInView(
@@ -22,6 +33,7 @@ export async function decodeCanvasInView(
   options: CanvasDecoderOptions = {}
 ): Promise<CanvasDecodeResult> {
   signal.throwIfAborted()
+  const safeRequest = normalizeDecoderRequest(request)
   const epoch = randomUUID()
   const protocol = installCanvasEditorProtocol(
     options.resourcesDir,
@@ -50,7 +62,7 @@ export async function decodeCanvasInView(
   const ready = (event: IpcMainEvent, payload: { epoch: string }) => {
     if (sent || !accept(event, payload?.epoch)) return
     sent = true
-    contents.send(CANVAS_DECODER_CHANNELS.decode, request)
+    contents.send(CANVAS_DECODER_CHANNELS.decode, safeRequest)
   }
   const result = (
     event: IpcMainEvent,
@@ -74,36 +86,37 @@ export async function decodeCanvasInView(
     void contents.loadURL(url).catch(pending.reject)
     const decoded = await pending.promise
     const scene = parseCanvasScene(decoded.scene)
-    const images = scene.graph.images as { entries?: Array<[string, { entries: number[] }]> }
-    if (request.kind === "pixso") {
+    const inline = scene.graph.images as { $canvasType?: string; entries?: unknown }
+    const inlineEntries = inline?.$canvasType === "map" && Array.isArray(inline.entries) ? inline.entries : []
+    const decodedImages = cloneCanvasBinaryImages(decoded.images)
+    assertNoMixedCanvasImageTransports(inlineEntries.length > 0, decodedImages)
+    if (safeRequest.kind === "pixso") {
       const allowed = new Map(
-        Object.entries(request.images ?? {}).map(([key, bytes]) => [
+        Object.entries(safeRequest.images ?? {}).map(([key, bytes]) => [
           normalizePixsoImageHash(key),
-          bytes
+          Uint8Array.from(bytes)
         ])
       )
+      if (allowed.size !== Object.keys(safeRequest.images ?? {}).length)
+        throw new Error("Pixso 图片资源标识重复")
       const seen = new Set<string>()
-      for (const [key, { entries }] of images?.entries ?? []) {
+      for (const [key, bytes] of Object.entries(decodedImages)) {
         const hash = normalizePixsoImageHash(key)
         const expected = allowed.get(hash)
         if (
           !expected ||
           seen.has(hash) ||
-          !Array.isArray(entries) ||
-          entries.length !== expected.length ||
-          entries.some((byte, index) => byte !== expected[index])
+          bytes.length !== expected.length ||
+          bytes.some((byte, index) => byte !== expected[index])
         )
           throw new Error("Pixso 场景包含未预期的图片")
         seen.add(hash)
       }
     }
-    for (const [, { entries }] of images?.entries ?? [])
-      checkCanvasImagePixels(
-        Uint8Array.from(entries),
-        request.kind === "pixso" ? PIXSO_LIMITS.imagePixels : undefined
-      )
+    for (const bytes of Object.values(decodedImages))
+      checkCanvasImagePixels(bytes, safeRequest.kind === "pixso" ? PIXSO_LIMITS.imagePixels : undefined)
     if (protocol.attemptedExternalUrls.length) throw new Error("设计文件包含外部请求")
-    return decoded
+    return { ...decoded, scene: JSON.stringify(scene), images: decodedImages }
   } finally {
     ipcMain.removeListener(CANVAS_DECODER_CHANNELS.ready, ready)
     ipcMain.removeListener(CANVAS_DECODER_CHANNELS.result, result)

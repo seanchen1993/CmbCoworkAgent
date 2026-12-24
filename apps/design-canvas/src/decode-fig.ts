@@ -5,7 +5,7 @@ import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
 import type { CanvasDecodeResult } from "../../../src/shared/design-canvas"
 import { diagnoseFonts } from "./offline-fonts"
 import { firstImportPage } from "./import-viewport"
-import { exportSceneJson } from "./scene-json"
+import { exportSceneBundle } from "./scene-json"
 
 export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> {
   const graph = await parseFigFile(Uint8Array.from(bytes).buffer, { populate: "all" })
@@ -49,8 +49,10 @@ export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> 
       })
     }
   }
+  const bundle = exportSceneBundle(graph, page.id, 0)
   return {
-    scene: exportSceneJson(graph, page.id, 0),
+    scene: bundle.json,
+    images: bundle.images,
     preview,
     diagnostics,
     pages: pages.map(({ id, name, childIds }) => ({

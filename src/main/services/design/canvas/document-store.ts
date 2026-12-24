@@ -1,18 +1,30 @@
 import { createHash, randomUUID } from "node:crypto"
-import { CANVAS_SCENE_BYTES, mapCanvasSceneLayers } from "../../../../shared/design-canvas-scene"
+import {
+  CANVAS_MAX_ASSETS_BYTES,
+  CANVAS_SCENE_BYTES,
+  assertNoMixedCanvasImageTransports,
+  cloneCanvasBinaryImages,
+  mapCanvasSceneLayers
+} from "../../../../shared/design-canvas-scene"
 import { cp, lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { CodegenError, type CodegenScope, type Source } from "../../../../shared/design-codegen"
 import type {
   CanvasAssetRef,
+  CanvasBinaryImages,
   CanvasDiagnostic,
   CanvasDocument,
+  CanvasSceneBundle,
   SerializedCanvasScene
 } from "../../../../shared/design-canvas"
 
 const MAX_DOCUMENT = CANVAS_SCENE_BYTES
-const MAX_ASSETS = 256 * 1024 * 1024
+// The scene budget is structural JSON only. A revision file also contains a
+// small wrapper and an asset manifest, so keep a bounded metadata allowance
+// outside that dedicated scene budget.
+const MAX_REVISION = MAX_DOCUMENT + 2 * 1024 * 1024
+export const MAX_ASSETS = CANVAS_MAX_ASSETS_BYTES
 export const canvasHash = (value: string | Uint8Array) =>
   createHash("sha256").update(value).digest("hex")
 
@@ -37,6 +49,52 @@ export function parseCanvasScene(json: string): SerializedCanvasScene {
     throw new Error("画布文档格式无效")
   }
   return mapCanvasSceneLayers(scene, "validate")
+}
+
+type EncodedImage = { $canvasType?: string; entries?: unknown }
+type EncodedImageMap = { $canvasType?: string; entries?: unknown }
+
+function extractInlineImages(scene: SerializedCanvasScene): CanvasBinaryImages {
+  const field = scene.graph.images as EncodedImageMap | undefined
+  if (!field || field.$canvasType !== "map" || !Array.isArray(field.entries))
+    return Object.create(null) as CanvasBinaryImages
+  const output = Object.create(null) as CanvasBinaryImages
+  const seen = new Set<string>()
+  for (const entry of field.entries) {
+    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string")
+      throw new Error("画布图片编码无效")
+    const value = entry[1] as EncodedImage
+    if (value?.$canvasType !== "bytes" || !Array.isArray(value.entries) ||
+        value.entries.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255))
+      throw new Error("画布图片编码无效")
+    if (seen.has(entry[0])) throw new Error("画布图片编码无效")
+    seen.add(entry[0])
+    output[entry[0]] = Uint8Array.from(value.entries as number[])
+  }
+  return output
+}
+
+function normalizeSceneImages(
+  scene: SerializedCanvasScene,
+  images?: CanvasBinaryImages
+): CanvasSceneBundle {
+  const inline = extractInlineImages(scene)
+  assertNoMixedCanvasImageTransports(Object.keys(inline).length > 0, images)
+  const binary = cloneCanvasBinaryImages(
+    images && Object.keys(images).length ? images : inline,
+    MAX_ASSETS
+  )
+  return {
+    scene: { ...scene, graph: { ...scene.graph, images: { $canvasType: "map", entries: [] } } },
+    images: binary
+  }
+}
+
+export function normalizeCanvasSceneBundle(
+  scene: SerializedCanvasScene,
+  images?: CanvasBinaryImages
+): CanvasSceneBundle {
+  return normalizeSceneImages(scene, images)
 }
 
 async function ensureDirectory(path: string, create: boolean) {
@@ -157,25 +215,30 @@ export class CanvasDocumentStore {
     return join(directory, revision + ".json")
   }
 
-  async publish(workspace: string, id: string, revision: number, scene: SerializedCanvasScene) {
+  async publish(
+    workspace: string,
+    id: string,
+    revision: number,
+    scene: SerializedCanvasScene,
+    binaryImages?: CanvasBinaryImages
+  ) {
+    const normalized = normalizeSceneImages(scene, binaryImages)
+    scene = normalized.scene
+    const structuralScene: SerializedCanvasScene = {
+      ...scene,
+      revision,
+      graph: { ...scene.graph, images: { $canvasType: "map", entries: [] } }
+    }
+    if (Buffer.byteLength(JSON.stringify(structuralScene)) > MAX_DOCUMENT)
+      throw new Error("画布场景超过大小限制")
     const path = await this.revisionFile(workspace, id, revision, true)
     const directory = await this.assetsDirectory(workspace, id, true)
     const assets: Record<string, CanvasAssetRef> = Object.create(null)
-    const images = scene.graph.images as
-      | { entries?: Array<[string, { entries?: number[] }]> }
-      | undefined
     let total = 0
-    for (const [key, value] of images?.entries ?? []) {
-      const data = value?.entries
-      if (
-        typeof key !== "string" ||
-        !Array.isArray(data) ||
-        data.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255)
-      )
-        throw new Error("画布图片编码无效")
-      total += data.length
+    for (const [key, value] of Object.entries(normalized.images)) {
+      total += value.byteLength
       if (total > MAX_ASSETS) throw new Error("画布资源超过大小限制")
-      const bytes = Buffer.from(data)
+      const bytes = Buffer.from(value)
       const sha256 = canvasHash(bytes)
       const ext = imageExtension(bytes)
       const assetPath = join(directory, sha256 + "." + ext)
@@ -195,16 +258,10 @@ export class CanvasDocumentStore {
       sessionId: id,
       revision,
       assets,
-      scene: {
-        ...scene,
-        revision,
-        graph: images
-          ? { ...scene.graph, images: { $canvasType: "map", entries: [] } }
-          : scene.graph
-      }
+      scene: structuralScene
     }
     const json = JSON.stringify(document)
-    if (Buffer.byteLength(json) > MAX_DOCUMENT) throw new Error("画布快照超过大小限制")
+    if (Buffer.byteLength(json) > MAX_REVISION) throw new Error("画布快照超过大小限制")
     await writeCanvasFile(path, json)
     return { sha256: canvasHash(json), document }
   }
@@ -216,7 +273,7 @@ export class CanvasDocumentStore {
   private async readRevision(workspace: string, id: string, revision: number, sha256?: string) {
     const path = await this.revisionFile(workspace, id, revision)
     const stat = await lstat(path)
-    if (!stat.isFile() || stat.size > MAX_DOCUMENT) throw new Error("无效的画布快照")
+    if (!stat.isFile() || stat.size > MAX_REVISION) throw new Error("无效的画布快照")
     const data = await readFile(path)
     if (sha256 && canvasHash(data) !== sha256) throw new Error("画布修订校验失败")
     const document = JSON.parse(data.toString("utf8")) as CanvasDocument
@@ -289,13 +346,13 @@ export class CanvasDocumentStore {
     }
   }
 
-  async hydrate(workspace: string, doc: CanvasDocument): Promise<SerializedCanvasScene> {
+  async hydrate(workspace: string, doc: CanvasDocument): Promise<CanvasSceneBundle> {
     const entries = Object.entries(doc.assets)
-    if (!entries.length) return doc.scene
+    if (!entries.length) return normalizeSceneImages(doc.scene)
     const directory = join(await this.root(workspace, doc.sessionId), "assets")
     await ensureDirectory(directory, false)
     let total = 0
-    const images: Array<[string, { $canvasType: string; entries: number[] }]> = []
+    const images: CanvasBinaryImages = Object.create(null)
     for (const [key, ref] of entries) {
       if (
         !/^[a-f0-9]{64}$/.test(ref.sha256) ||
@@ -310,12 +367,9 @@ export class CanvasDocumentStore {
       if (!stat.isFile() || stat.size !== ref.bytes) throw new Error("画布资源无效")
       const bytes = await readFile(path)
       if (canvasHash(bytes) !== ref.sha256) throw new Error("画布资源校验失败")
-      images.push([key, { $canvasType: "bytes", entries: Array.from(bytes) }])
+      images[key] = Uint8Array.from(bytes)
     }
-    return {
-      ...doc.scene,
-      graph: { ...doc.scene.graph, images: { $canvasType: "map", entries: images } }
-    }
+    return normalizeSceneImages(doc.scene, images)
   }
 
   async project(workspace: string, id: string, revision: number, sha256: string) {

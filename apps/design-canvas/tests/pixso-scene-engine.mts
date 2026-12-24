@@ -1,12 +1,12 @@
 import "../src/engine-extensions/install.mjs"
-import type { SceneNode } from "@open-pencil/scene-graph"
+import { SceneGraph, type SceneNode } from "@open-pencil/scene-graph"
 import assert from "node:assert/strict"
 import { getWorldMatrix } from "@open-pencil/scene-graph/coordinate"
 import { pixsoCalendar, pixsoColumnTable, pixsoFixture, pixsoSortAndChevron } from "../../../tests/support/pixso-fixture"
 import { restorePixsoScene } from "../src/pixso-scene-engine"
-import { exportSceneJson, loadSceneJson } from "../src/scene-json"
+import { exportSceneBundle, exportSceneJson, loadSceneJson } from "../src/scene-json"
+import { CANVAS_MAX_ASSETS_BYTES, CANVAS_SCENE_BYTES } from "../../../src/shared/design-canvas-scene"
 import { mergeCanvasRoots } from "../../../src/main/services/design/canvas/dom-to-scene"
-import { PIXSO_LIMITS } from "../../../src/shared/design-canvas-pixso-ipc"
 import { domSceneEngine } from "../src/dom-scene-engine"
 import { describeLayer } from "../src/components/layer-presentation"
 import { internalCanvas } from "@open-pencil/scene-graph/shared-styles"
@@ -200,7 +200,8 @@ g.updateNode(instance.id, { componentPropertyAssignments: { "swap-prop": master.
 instance.instanceOverrides.self.set("componentPropertyAssignments/swap-prop", master.id)
 
 const richScene = JSON.parse(exportSceneJson(g, rich.page.id, 0))
-const target = domSceneEngine.create("Target").serialize()
+const targetBundle = domSceneEngine.create("Target").serialize()
+const target = targetBundle.scene
 const richMerge = mergeCanvasRoots(target, { scene: richScene, diagnostics: rich.diagnostics }, "rich", domSceneEngine)
 const mergedRich = loadSceneJson(JSON.stringify(richMerge.scene)).graph
 const newInstance = bySource(mergedRich, "instance")
@@ -350,11 +351,15 @@ const collidingResult = restorePixsoScene(JSON.stringify(imageNodes), "冲突图
 const collidingJson = JSON.parse(exportSceneJson(collidingResult.graph, collidingResult.page.id, 0))
 const mergedImages = mergeCanvasRoots(
   imageScene,
-  { scene: collidingJson, diagnostics: collidingResult.diagnostics },
+  { scene: collidingJson, images: Object.fromEntries(collidingResult.graph.images), diagnostics: collidingResult.diagnostics },
   "img-merge",
-  domSceneEngine
+  domSceneEngine,
+  undefined,
+  collidingJson.pageId,
+  undefined,
+  Object.fromEntries(restoredWithImages.graph.images)
 )
-const loadedMerged = loadSceneJson(JSON.stringify(mergedImages.scene))
+const loadedMerged = loadSceneJson(JSON.stringify(mergedImages.scene), new Map(Object.entries(mergedImages.images)))
 assert.equal(loadedMerged.graph.images.size, 2)
 assert.deepEqual(loadedMerged.graph.images.get(embeddedHash), pngA)
 assert.deepEqual(loadedMerged.graph.images.get(`${embeddedHash}_1`), pngB)
@@ -379,20 +384,33 @@ assert.throws(
   /Pixso 画布超过大小限制/
 )
 
+const oversizedStructuralGraph = new SceneGraph()
+const oversizedStructuralPage = oversizedStructuralGraph.addPage("x".repeat(CANVAS_SCENE_BYTES + 1024))
+assert.throws(
+  () =>
+    exportSceneJson(oversizedStructuralGraph, oversizedStructuralPage.id, 0, {
+      maxBytes: CANVAS_SCENE_BYTES,
+      errorMessage: "Pixso 画布超过 64 MiB"
+    }),
+  /Pixso 画布超过 64 MiB/
+)
+
 class OversizedImage extends Uint8Array {
   override [Symbol.iterator](): ArrayIterator<number> {
     throw new Error("Image bytes were materialized before checking the scene budget")
   }
 }
 restoredWithImages.graph.images.set(embeddedHash, new OversizedImage(9 * 1024 * 1024).fill(255))
-assert.throws(
-  () =>
-    exportSceneJson(restoredWithImages.graph, restoredWithImages.page.id, 0, {
-      ...budget,
-      maxBytes: PIXSO_LIMITS.scene
-    }),
-  /Pixso 画布超过大小限制/
-)
+assert.doesNotThrow(() => exportSceneJson(restoredWithImages.graph, restoredWithImages.page.id, 0, {
+  maxBytes: CANVAS_SCENE_BYTES,
+  errorMessage: "Pixso 画布超过 64 MiB"
+}))
+const overAssets = new Uint8Array(CANVAS_MAX_ASSETS_BYTES + 1)
+assert.throws(() => exportSceneBundle(
+  { ...restoredWithImages.graph, images: new Map([["oversized", overAssets]]) },
+  restoredWithImages.page.id,
+  0
+), /画布资源超过大小限制/)
 
 const imagePaint = { type: "IMAGE", imageHash: embeddedHash }
 const textWithImage = restorePixsoScene(

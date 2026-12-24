@@ -330,6 +330,13 @@ function scenePages(document: CanvasDocument): Array<{ id: string; name: string 
   return (field?.entries ?? []).filter(([, node]) => node.type === "CANVAS").map(([id, node]) => ({ id, name: node.name || id }))
 }
 
+function assertCanvasImageTransport(document: Pick<CanvasDocument, "scene" | "assets">) {
+  const images = document.scene.graph.images as { $canvasType?: string; entries?: unknown }
+  if (images?.$canvasType === "map" && Array.isArray(images.entries) && images.entries.length &&
+      Object.keys(document.assets).length)
+    throw new Error("Mixed scene image transports")
+}
+
 function originError(error: unknown): DesignRequirementSourceErrorCode {
   if (error instanceof RequirementDesignSourceError) return error.code
   if (error instanceof RequirementDiffLimit || (error instanceof Error && error.name === "TimeoutError")) return "OVER_BUDGET"
@@ -465,6 +472,7 @@ export function createRequirementDesignReader(deps: Dependencies) {
     } else {
       if (!state.canvas || !snapshot.workspacePath) throw new RequirementDesignSourceError("MISSING", "画布页面不存在")
       const canvas = await deps.readCanvas(selector.sessionId)
+      assertCanvasImageTransport(canvas.document)
       if (canvas.document.revision !== state.canvas.revision) throw new RequirementDesignSourceError("STALE_SNAPSHOT", "画布修订已更新")
       const page = scenePages(canvas.document).find(item => item.id === selector.pageId)
       if (!page) throw new RequirementDesignSourceError("MISSING", "画布页面不存在")
@@ -475,8 +483,23 @@ export function createRequirementDesignReader(deps: Dependencies) {
         if (ref?.kind === "canvas" && ref.id !== "revision-0") {
           const bundle = await readRequirementBaseline(path.join(await realpath(snapshot.workspacePath), ".cmb-design", snapshot.id), ref, signal)
             .catch(() => { throw new RequirementDesignSourceError("BASELINE_MISSING", "无法验证转换前的画布基线") })
-          const scene = JSON.parse((await readExact(bundle.root, bundle.entryPath, REQUIREMENT_DESIGN_LIMITS.inputBytes)).toString()) as SerializedCanvasScene
-          baseline = { scene: mapCanvasSceneLayers(scene, "restore"), pageId: scene.pageId }
+          const raw = JSON.parse((await readExact(bundle.root, bundle.entryPath, REQUIREMENT_DESIGN_LIMITS.inputBytes)).toString()) as
+            | SerializedCanvasScene
+            | { scene: SerializedCanvasScene; assets?: CanvasDocument["assets"] }
+          const document = "scene" in raw
+            ? { scene: raw.scene, assets: raw.assets ?? {} }
+            : { scene: raw, assets: {} }
+          assertCanvasImageTransport(document)
+          const verifiedAssets = new Set<string>()
+          for (const ref of Object.values(document.assets)) {
+            const file = `assets/${ref.sha256}.${ref.ext}`
+            if (verifiedAssets.has(file)) continue
+            verifiedAssets.add(file)
+            const bytes = await readExact(bundle.root, file, REQUIREMENT_DESIGN_LIMITS.inputBytes)
+            if (bytes.length !== ref.bytes || designSourceDigest(bytes).slice(7) !== ref.sha256)
+              throw new RequirementDesignSourceError("BASELINE_MISSING", "画布基线资源校验失败")
+          }
+          baseline = { scene: mapCanvasSceneLayers(document.scene, "restore"), assets: document.assets, pageId: document.scene.pageId }
         } else {
           const original = canvas.legacyBaseline
           if (!original) throw new RequirementDesignSourceError("BASELINE_MISSING", "缺少可验证的导入画布修订 0")

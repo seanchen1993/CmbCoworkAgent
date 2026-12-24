@@ -30,7 +30,7 @@ import {
   type CanvasState
 } from "../../../src/shared/design-canvas-poc"
 import { anchorPageGradient } from "./engine-extensions/page-gradient"
-import { exportSceneJson, loadSceneJson } from "./scene-json"
+import { exportSceneBundle, loadSceneJson } from "./scene-json"
 import { collectOfflineFontUses, diagnoseFonts, inspectOfflineFonts, loadOfflineFace } from "./offline-fonts"
 import { createFontNotice } from "./font-notice"
 import { createImportViewport, firstImportPage } from "./import-viewport"
@@ -586,7 +586,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   let textIds = new Set<string>()
   let unresolvedFonts = new Set<string>()
   const editing = () => editor.isInteractiveEditing() || !!editor.state.editingTextId
-  const scene = () => exportSceneJson(editor.graph, editor.state.currentPageId, revision)
+  const scene = () => exportSceneBundle(editor.graph, editor.state.currentPageId, revision)
 
   const isLayerLocked = (id: string) => Boolean(editor.graph.closest(id, (layer) => layer.locked))
   const isPageLayer = (id: string, pageId = editor.state.currentPageId) =>
@@ -756,7 +756,14 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     ui.saving = true
     const baseRevision = revision++
     try {
-      notify({ type: "commit", json: scene(), baseRevision, commandId: crypto.randomUUID() })
+      const snapshot = scene()
+      notify({
+        type: "commit",
+        json: snapshot.json,
+        images: snapshot.images,
+        baseRevision,
+        commandId: crypto.randomUUID()
+      })
     } catch (error) {
       revision = baseRevision
       editor.undoAction()
@@ -1000,7 +1007,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
         editor.redoAction()
         return state()
       case "export_scene_json":
-        return { json: scene() }
+        return scene()
       case "load_scene_json": {
         const initial = JSON.parse(command.json) as {
           graph?: { rootId?: string }
@@ -1010,7 +1017,12 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
           initial.graph && !initial.graph.rootId ? createDocumentGraph("design", "light") : null
         const loaded = fresh
           ? { graph: fresh, pageId: fresh.getPages()[0].id, revision: initial.revision }
-          : loadSceneJson(command.json)
+          : loadSceneJson(
+              command.json,
+              command.images && Object.keys(command.images).length
+                ? new Map(Object.entries(command.images))
+                : undefined
+            )
         if (command.durable) {
           ui.message = command.message ?? ""
           ui.canUndo = Boolean(command.canUndo)

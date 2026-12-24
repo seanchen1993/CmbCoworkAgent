@@ -8,7 +8,7 @@ vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: (sender: { owner?: unknown }) => sender.owner },
   app: { commandLine: { hasSwitch: () => true } }
 }))
-import { CANVAS_API, type CanvasEditorChange } from "../../shared/design-canvas"
+import { CANVAS_API, DESIGN_CANVAS_PROTOCOL, type CanvasEditorChange } from "../../shared/design-canvas"
 import { DesignCanvasController, normalizeCanvasBounds, registerDesignCanvasHandlers } from "./design-canvas"
 import { CanvasFigImporter } from "../services/design/canvas/fig-import"
 import { CanvasPixsoImporter } from "../services/design/canvas/pixso-import"
@@ -97,7 +97,7 @@ describe("canvas IPC", () => {
     const timer = setTimeout(() => {}, 60_000).unref()
     const stage = vi.spyOn(CanvasDomImporter.prototype, "stage").mockImplementation(async function (this: CanvasDomImporter) {
       const abort = new AbortController()
-      const ready = { compiled: { scene: {} as never, diagnostics: [], artboardId: "board" } }
+      const ready = { compiled: { scene: {} as never, images: {}, diagnostics: [], artboardId: "board" } }
       this["jobs"].set("split", { owner: 9, workspace: process.cwd(), title: "Page", source: "url", timer, abort, ready })
       const batch = async () => {
         expect(occupied.has("group")).toBe(true)
@@ -158,7 +158,7 @@ describe("canvas IPC", () => {
       .mockRejectedValueOnce(new Error("当前页面没有可放置画板的位置"))
     const commit = vi.spyOn(CanvasDomImporter.prototype, "commit").mockImplementation(
       async (_owner, _request, work) => work({
-        compiled: { scene: {} as never, diagnostics: [], artboardId: "artboard" },
+        compiled: { scene: {} as never, images: {}, diagnostics: [], artboardId: "artboard" },
         source: "url", workspace, title: "Page", batchIndex: 0, batchCount: 1
       }, new AbortController().signal)
     )
@@ -263,6 +263,108 @@ describe("canvas IPC", () => {
     await controller.detach(window as never, lease)
   })
 
+  it("passes exported binary images through applyBatch commits", async () => {
+    const head = { source: "blank", revision: 0, cursor: 0, tip: 0 }
+    const image = new Uint8Array([1, 2, 3])
+    const snapshot = { json: "{}", images: { large: image } }
+    const documents = {
+      current: () => ({ head }),
+      load: async () => ({ head, json: "{}", images: {} }),
+      isReadOnly: () => false,
+      flush: vi.fn(),
+      batchReceipt: vi.fn(),
+      commitCandidate: vi.fn().mockResolvedValue(1)
+    }
+    const host = {
+      attach: vi.fn().mockResolvedValue({ editorEpoch: "epoch" }),
+      command: vi.fn(async (command: { type: string }) => {
+        if (command.type === "load_scene_json") return { pageId: "", selection: [] }
+        if (command.type === "batch_edit") return { status: "committed", revision: 1, bindings: {} }
+        if (command.type === "export_scene_json") return snapshot
+        return {}
+      }),
+      detach: vi.fn(), setBounds: vi.fn(), setVisible: vi.fn(), webContents: undefined
+    }
+    const window = {
+      getContentBounds: () => ({ width: 100, height: 100 }),
+      getZoomFactor: () => 1,
+      webContents: { getZoomFactor: () => 1, isDestroyed: () => false, send: vi.fn() },
+      isDestroyed: () => false, once: vi.fn(), removeListener: vi.fn()
+    }
+    const controller = new DesignCanvasController(documents as never, host as never, undefined, true)
+    const attached = await controller.attach(window as never, "ds_batch_images", { x: 0, y: 0, width: 100, height: 100 }, 0)
+    if (attached.status !== "ready") throw new Error("Canvas did not attach")
+    await controller.applyBatch(
+      window as never,
+      { sessionId: "ds_batch_images", attachmentId: attached.attachmentId },
+      {
+        protocol: DESIGN_CANVAS_PROTOCOL,
+        commandId: "batch-images",
+        baseRevision: 0,
+        operations: [{ type: "create_shape", shape: "RECTANGLE", parentId: "page", binding: "shape", properties: {} }]
+      }
+    )
+    expect(documents.commitCandidate).toHaveBeenCalledWith(
+      "ds_batch_images",
+      "batch-images",
+      0,
+      { json: "{}", images: snapshot.images },
+      expect.any(Object)
+    )
+    await controller.detach(window as never, { sessionId: "ds_batch_images", attachmentId: attached.attachmentId })
+  })
+
+  it("changes insert fingerprints when imported image bytes change", async () => {
+    const head = { source: "blank", revision: 0, cursor: 0, tip: 0 }
+    const fingerprints: string[] = []
+    const documents = {
+      current: () => ({ head }),
+      load: async () => ({ head, json: "{}", images: {} }),
+      isReadOnly: () => false,
+      flush: vi.fn(),
+      assertEditable: vi.fn(),
+      insertArtboard: vi.fn(async (...args: unknown[]) => {
+        fingerprints.push(args[3] as string)
+        return { status: "inserted", revision: 1 }
+      })
+    }
+    const host = {
+      attach: vi.fn().mockResolvedValue({ editorEpoch: "epoch" }),
+      command: vi.fn(async (command: { type: string }) => {
+        if (command.type === "load_scene_json") return { pageId: "", selection: [] }
+        if (command.type === "flush_edit") return { editing: false, saving: false }
+        if (command.type === "lock_dom_insert") return { editing: false, saving: false }
+        return {}
+      }),
+      detach: vi.fn(), setBounds: vi.fn(), setVisible: vi.fn(), webContents: undefined
+    }
+    const window = {
+      getContentBounds: () => ({ width: 100, height: 100 }),
+      webContents: { getZoomFactor: () => 1, isDestroyed: () => false, send: vi.fn() },
+      isDestroyed: () => false, once: vi.fn(), removeListener: vi.fn()
+    }
+    const controller = new DesignCanvasController(documents as never, host as never, undefined, true)
+    const attached = await controller.attach(window as never, "ds_insert_fingerprint", { x: 0, y: 0, width: 100, height: 100 }, 0)
+    if (attached.status !== "ready") throw new Error("Canvas did not attach")
+    const request = {
+      mode: "insert" as const,
+      sessionId: "ds_insert_fingerprint",
+      attachmentId: attached.attachmentId,
+      jobId: "job",
+      commandId: "command",
+      baseRevision: 0
+    }
+    const scene = {} as never
+    await controller.insertImportedArtboards(window as never, request, {
+      scene, images: { image: new Uint8Array([1]) }, diagnostics: [], artboardId: "board"
+    }, new AbortController().signal)
+    await controller.insertImportedArtboards(window as never, { ...request, commandId: "command-2" }, {
+      scene, images: { image: new Uint8Array([2]) }, diagnostics: [], artboardId: "board"
+    }, new AbortController().signal)
+    expect(fingerprints[0]).not.toBe(fingerprints[1])
+    await controller.detach(window as never, { sessionId: "ds_insert_fingerprint", attachmentId: attached.attachmentId })
+  })
+
   it("allows authorized Canvas access with the Linux launch flag and checks IPC ownership", async () => {
     const documents = {
       current: vi.fn().mockReturnValue({ head: { source: "blank" } }),
@@ -360,7 +462,7 @@ describe("canvas IPC", () => {
     const signal = new AbortController().signal
     const domCommit = vi.spyOn(CanvasDomImporter.prototype, "commit").mockImplementation(
       async (_owner, _request, work) => work({
-        compiled: { scene: {} as never, diagnostics: [], artboardId: "artboard" },
+        compiled: { scene: {} as never, images: {}, diagnostics: [], artboardId: "artboard" },
         source: "url", workspace: "/local", title: "Page", preview: new Uint8Array(), batchIndex: 0, batchCount: 1
       }, signal)
     )

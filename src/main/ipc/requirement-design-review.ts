@@ -2,6 +2,7 @@ import { lstat, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
 import { BrowserWindow, type IpcMain } from "electron"
 import type { CanvasDocument } from "../../shared/design-canvas"
+import { CANVAS_MAX_ASSETS_BYTES } from "../../shared/design-canvas-scene"
 import {
   REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL,
   REQUIREMENT_DESIGN_HANDOFF_CHANNEL,
@@ -72,11 +73,15 @@ async function readAcceptedBundle(reqId: string, page: RequirementDesignPageReco
   return readDesignSourceBundle(folder, reference.sha256)
 }
 
-async function renderCanvasSnapshot(
+export async function renderCanvasSnapshot(
   bundle: Awaited<ReturnType<typeof readAcceptedBundle>>,
   document: CanvasDocument
 ): Promise<Uint8Array> {
-  const images: Array<[string, { $canvasType: "bytes"; entries: number[] }]> = []
+  const inline = document.scene.graph.images as { $canvasType?: string; entries?: unknown }
+  const inlineEntries = inline?.$canvasType === "map" && Array.isArray(inline.entries) ? inline.entries : []
+  if (inlineEntries.length && Object.keys(document.assets).length)
+    throw new Error("Mixed scene image transports")
+  const images: Record<string, Uint8Array> = Object.create(null)
   const files = new Set(bundle.files)
   let size = 0
   for (const [id, ref] of Object.entries(document.assets)) {
@@ -85,7 +90,7 @@ async function renderCanvasSnapshot(
       !files.has(name) ||
       !Number.isSafeInteger(ref.bytes) ||
       ref.bytes < 0 ||
-      (size += ref.bytes) > 16 * 1024 * 1024
+      (size += ref.bytes) > CANVAS_MAX_ASSETS_BYTES
     ) {
       throw new Error("画布快照资源无法预览")
     }
@@ -93,15 +98,17 @@ async function renderCanvasSnapshot(
     if (bytes.length !== ref.bytes || designSourceDigest(bytes) !== `sha256:${ref.sha256}`) {
       throw new Error("画布快照资源已改变")
     }
-    images.push([id, { $canvasType: "bytes", entries: Array.from(bytes) }])
+    images[id] = Uint8Array.from(bytes)
   }
-  const scene = {
-    ...document.scene,
-    graph: {
-      ...document.scene.graph,
-      images: { $canvasType: "map", entries: images }
-    }
-  }
+  const scene = Object.keys(images).length
+    ? {
+        ...document.scene,
+        graph: {
+          ...document.scene.graph,
+          images: { $canvasType: "map", entries: [] }
+        }
+      }
+    : document.scene
   const owner = new BrowserWindow({
     show: false,
     width: 1024,
@@ -113,7 +120,7 @@ async function renderCanvasSnapshot(
     await host.attach(owner)
     const signal = AbortSignal.timeout(20_000)
     await host.command(
-      { type: "load_scene_json", json: JSON.stringify(scene), durable: true },
+      { type: "load_scene_json", json: JSON.stringify(scene), ...(Object.keys(images).length ? { images } : {}), durable: true },
       { signal }
     )
     const result = await host.command(

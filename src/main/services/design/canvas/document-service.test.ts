@@ -201,6 +201,72 @@ describe("canvas durable revisions", () => {
     expect(store.get(imported.id)?.meta).toMatchObject({ title: "改名画板", titleOverride: "改名画板" })
   })
 
+  it("persists binary images through create, load, commit, history and insert", async () => {
+    const image = new Uint8Array(10 * 1024 * 1024).fill(7)
+    const scene = JSON.stringify({ ...EMPTY_CANVAS_SCENE, revision: 0 })
+    const imported = await service.create({
+      requestId: "binary-images",
+      workspace,
+      scene: { json: scene, images: { large: image } }
+    })
+    const assertLargeImage = (actual: Uint8Array | undefined) => {
+      expect(actual?.byteLength).toBe(image.byteLength)
+      expect(actual?.[0]).toBe(7)
+      expect(actual?.[actual!.length - 1]).toBe(7)
+    }
+    assertLargeImage((await service.load(imported.id)).images.large)
+    await service.commitCandidate(imported.id, "binary-edit", 0, {
+      json: candidate(1),
+      images: { large: image }
+    })
+    assertLargeImage((await service.load(imported.id)).images.large)
+    await service.history(imported.id, "undo", "binary-undo", 1)
+    assertLargeImage((await service.load(imported.id)).images.large)
+    await service.history(imported.id, "redo", "binary-redo", 2)
+    assertLargeImage((await service.load(imported.id)).images.large)
+    const merge = vi.fn(async bundle => ({
+      scene: { ...bundle.scene, revision: bundle.scene.revision + 1 },
+      images: { ...bundle.images, inserted: image },
+      diagnostics: []
+    }))
+    await service.insertArtboard(imported.id, "binary-insert", 3, "binary-fingerprint", new AbortController().signal, merge)
+    const loaded = await service.load(imported.id)
+    assertLargeImage(loaded.images.large)
+    assertLargeImage(loaded.images.inserted)
+    expect(merge).toHaveBeenCalledOnce()
+  }, 60_000)
+
+  it("deduplicates identical binary images in a comparison baseline", async () => {
+    const image = new Uint8Array([1, 2, 3, 4])
+    const scene = JSON.stringify({ ...EMPTY_CANVAS_SCENE, revision: 0 })
+    const created = await service.create({
+      requestId: "binary-baseline",
+      workspace,
+      source: "html",
+      scene: { json: scene, images: {} },
+      requirementImport: {
+        comparisonScene: { json: scene, images: { first: image, second: image } }
+      }
+    })
+    const baseline = created.state.requirementOrigin && "baseline" in created.state.requirementOrigin
+      ? created.state.requirementOrigin.baseline
+      : undefined
+    expect(baseline?.kind).toBe("canvas")
+    if (!baseline || baseline.kind !== "canvas") throw new Error("Missing canvas baseline")
+    const baselineRoot = join(
+      workspace,
+      ".cmb-design",
+      created.id,
+      "requirement-baselines",
+      baseline.id,
+      "files"
+    )
+    const manifest = JSON.parse(await readFile(join(baselineRoot, "../baseline.json"), "utf8")) as {
+      files: Array<{ path: string }>
+    }
+    expect(manifest.files.filter(file => file.path.startsWith("assets/") )).toHaveLength(1)
+  })
+
   it("atomically promotes a prompt session with its canonical workspace and one first run", async () => {
     const id = "ds_promote"
     manager.create({
@@ -356,7 +422,7 @@ describe("canvas durable revisions", () => {
   })
 
   it("keeps a stale artboard candidate retryable and commits a single history step", async () => {
-    const merge = vi.fn(async scene => ({ scene: { ...scene, pageId: "imported", revision: scene.revision + 1 }, diagnostics: [] }))
+    const merge = vi.fn(async bundle => ({ scene: { ...bundle.scene, pageId: "imported", revision: bundle.scene.revision + 1 }, images: bundle.images, diagnostics: [] }))
     const signal = new AbortController().signal
     await service.commitCandidate(id, "edit", 0, candidate(1))
     await expect(service.insertArtboard(id, "import", 0, "import-hash", signal, merge))

@@ -10,7 +10,7 @@ import { decodeFig } from "./decode-fig"
 import { firstImportPage } from "./import-viewport"
 import { diagnoseFonts } from "./offline-fonts"
 import { restorePixsoScene } from "./pixso-scene-engine"
-import { exportSceneJson } from "./scene-json"
+import { exportSceneBundle } from "./scene-json"
 import { anchorPageGradient } from "./engine-extensions/page-gradient"
 
 declare global {
@@ -30,9 +30,9 @@ async function decodePixso(input: PixsoDecoderInput): Promise<CanvasDecodeResult
   for (const canvas of graph.getPages()) {
     if (getPageBackgrounds(canvas).some(paint => isCanvasGradientType(paint.type))) anchorPageGradient(graph, canvas)
   }
-  const scene = exportSceneJson(graph, page.id, 0, {
+  const bundle = exportSceneBundle(graph, page.id, 0, {
     maxBytes: PIXSO_LIMITS.scene,
-    errorMessage: "Pixso 画布超过 32 MiB"
+    errorMessage: "Pixso 画布超过 64 MiB"
   })
   const pages = graph.getPages()
   const hasGradient = (canvas: typeof page) => getPageBackgrounds(canvas).some(paint => isCanvasGradientType(paint.type))
@@ -69,7 +69,8 @@ async function decodePixso(input: PixsoDecoderInput): Promise<CanvasDecodeResult
     })
   }
   return {
-    scene,
+    scene: bundle.json,
+    images: bundle.images,
     preview,
     diagnostics: diagnostics.slice(0, PIXSO_LIMITS.diagnostics),
     pages: pages.map(({ id, name }) => ({

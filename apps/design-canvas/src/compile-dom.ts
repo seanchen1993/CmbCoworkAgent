@@ -29,13 +29,31 @@ window.canvasDomCompiler.run(
   new URL(location.href).searchParams.get("epoch") ?? "",
   async (request) => {
     if (request.type === "merge")
-      return mergeDomArtboard(request.target, request.imported, request.commandId, domSceneEngine)
+      return mergeDomArtboard(
+        request.target,
+        request.imported,
+        request.commandId,
+        domSceneEngine,
+        request.targetImages
+      )
     if (request.type === "merge-roots")
-      return mergeCanvasRoots(request.target, request.imported, request.commandId, domSceneEngine, undefined, request.sourcePageId)
+      return mergeCanvasRoots(
+        request.target,
+        request.imported,
+        request.commandId,
+        domSceneEngine,
+        undefined,
+        request.sourcePageId,
+        undefined,
+        request.targetImages
+      )
     const inputs = request.boards?.map(board => board.snapshot) ?? [request.snapshot]
     for (const input of inputs) await rasterizeDomSvgFallbacks(input, request.assets)
     const compiled: CanvasDomCompilerResult = compileDomToScene(request.snapshot, request.assets, domSceneEngine, request.boards)
-    const { graph, pageId, diagnostics } = loadSceneJson(JSON.stringify(compiled.scene))
+    const { graph, pageId, diagnostics } = loadSceneJson(
+      JSON.stringify(compiled.scene),
+      new Map(Object.entries(compiled.images))
+    )
     compiled.diagnostics.push(...diagnostics)
     const scale = Math.min(
       1,

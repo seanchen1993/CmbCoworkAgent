@@ -1,6 +1,10 @@
 import { DESIGN_WORKSPACE_POLICY_VERSION, type DesignSessionWorkspaces } from "../session-workspace"
 import { randomUUID } from "node:crypto"
-import { mapCanvasSceneLayers } from "../../../../shared/design-canvas-scene"
+import {
+  canvasBinaryImageFingerprint,
+  cloneCanvasBinaryImages,
+  mapCanvasSceneLayers
+} from "../../../../shared/design-canvas-scene"
 import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
 import { canvasRequirementOrigin, classifyRequirementOrigin } from "../requirement-source"
 import {
@@ -17,9 +21,12 @@ import { lstat, readFile, realpath, stat } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import type {
   CanvasBatchResult,
+  CanvasBinaryImages,
   CanvasDiagnostic,
   CanvasImageInput,
   CanvasDomInsertResult,
+  CanvasSceneBundle,
+  CanvasSceneTransfer,
   CanvasSourceKind,
   SerializedCanvasScene
 } from "../../../../shared/design-canvas"
@@ -35,6 +42,7 @@ import {
   CanvasDocumentStore,
   canvasHash,
   checkCanvasId,
+  normalizeCanvasSceneBundle,
   parseCanvasScene
 } from "./document-store"
 
@@ -211,14 +219,14 @@ export class CanvasDocumentService {
       source?: CanvasSourceKind
       title?: string
       designSystem?: Pick<DesignSystemInfo, "id" | "name" | "category">
-      scene?: string
+      scene?: string | CanvasSceneTransfer
       diagnostics?: CanvasDiagnostic[]
       preview?: Uint8Array
       signal?: AbortSignal
       requirementImport?: {
         origin?: DesignRequirementOrigin
         conversion?: boolean
-        comparisonScene?: string
+        comparisonScene?: string | CanvasSceneTransfer
         packageKind?: "html" | "zip"
       }
     }
@@ -245,7 +253,11 @@ export class CanvasDocumentService {
         return session
       }
       if (options.groupId != null) this.sessions.requireGroup(options.groupId)
-      const scene = options.scene ? parseCanvasScene(options.scene) : EMPTY_CANVAS_SCENE
+      const transfer = typeof options.scene === "string"
+        ? { json: options.scene }
+        : options.scene
+      const scene = transfer ? parseCanvasScene(transfer.json) : EMPTY_CANVAS_SCENE
+      const images = cloneCanvasBinaryImages(transfer?.images)
       options.signal?.throwIfAborted()
       const workspace = this.workspaces?.allocate(id, parent) ?? target
       let snapshot: DesignSessionSnapshot
@@ -253,7 +265,7 @@ export class CanvasDocumentService {
       try {
         await this.files.reserve(workspace, id)
         reserved = true
-        const { sha256 } = await this.files.publish(workspace, id, 0, scene)
+        const { sha256 } = await this.files.publish(workspace, id, 0, scene, images)
         options.signal?.throwIfAborted()
         if (options.diagnostics)
           await this.files.writeDiagnostics(workspace, id, 0, options.diagnostics)
@@ -268,11 +280,33 @@ export class CanvasDocumentService {
           if (importSource?.comparisonScene) {
             const idForBaseline = randomUUID()
             const directory = await this.files.root(workspace, id)
+            const comparison = typeof importSource.comparisonScene === "string"
+              ? { json: importSource.comparisonScene, images: {} }
+              : importSource.comparisonScene
+            const baseline = normalizeCanvasSceneBundle(
+              parseCanvasScene(comparison.json),
+              comparison.images
+            )
+            const assets: Record<string, { sha256: string; ext: "bin"; bytes: number }> = Object.create(null)
+            const files: Array<{ path: string; data: string | Uint8Array }> = [
+              { path: "scene.json", data: JSON.stringify({ schemaVersion: 1, revision: 0, scene: baseline.scene, assets }) }
+            ]
+            const written = new Set<string>()
+            for (const [key, bytes] of Object.entries(baseline.images)) {
+              const sha256 = canvasHash(bytes)
+              assets[key] = { sha256, ext: "bin", bytes: bytes.byteLength }
+              const path = `assets/${sha256}.bin`
+              if (!written.has(path)) {
+                written.add(path)
+                files.push({ path, data: bytes })
+              }
+            }
+            files[0] = { path: "scene.json", data: JSON.stringify({ schemaVersion: 1, revision: 0, scene: baseline.scene, assets }) }
             const sealed = await writeDesignSourceBundle(
               join(directory, REQUIREMENT_BASELINES_DIR),
               idForBaseline,
               "scene.json",
-              [{ path: "scene.json", data: importSource.comparisonScene }],
+              files,
               options.signal
             )
             origin = {
@@ -381,7 +415,8 @@ export class CanvasDocumentService {
     return this.enqueue(id, async () => {
       const { workspace, head } = this.current(id)
       const doc = await this.files.read(workspace, id, head.revision, head.sha256)
-      return { head, json: JSON.stringify(await this.files.hydrate(workspace, doc)) }
+      const hydrated = await this.files.hydrate(workspace, doc)
+      return { head, json: JSON.stringify(hydrated.scene), images: hydrated.images }
     })
   }
 
@@ -524,7 +559,8 @@ export class CanvasDocumentService {
 
   batchReceipt(id: string, commandId: string, hash: string) {
     const receipt = this.sessions.canvasReceipt(id, commandId)
-    if (receipt && receipt.hash !== hash) throw new Error("画布命令 ID 已使用")
+    if (receipt && receipt.hash !== hash && !receipt.hash.startsWith(hash + ":"))
+      throw new Error("画布命令 ID 已使用")
     return receipt?.result
   }
 
@@ -532,7 +568,7 @@ export class CanvasDocumentService {
     id: string,
     commandId: string,
     baseRevision: number,
-    json: string,
+    transfer: string | CanvasSceneTransfer,
     batch?: {
       hash: string
       result: CanvasBatchResult
@@ -541,12 +577,17 @@ export class CanvasDocumentService {
       sectionId?: string
     }
   ) {
-    const scene = parseCanvasScene(json)
-    const hash = batch?.hash ?? canvasHash(JSON.stringify([baseRevision, json]))
+    const payload = typeof transfer === "string" ? { json: transfer } : transfer
+    const scene = parseCanvasScene(payload.json)
+    const images = cloneCanvasBinaryImages(payload.images)
     return this.enqueue(id, async () => {
       if (!batch?.runId) this.assertEditable(id)
       batch?.signal?.throwIfAborted()
       const { workspace, head } = this.current(id)
+      const binaryFingerprint = await canvasBinaryImageFingerprint(images)
+      const hash = batch
+        ? `${batch.hash}:${binaryFingerprint}`
+        : canvasHash(JSON.stringify([baseRevision, payload.json, binaryFingerprint]))
       const receipt = this.checkCommand(id, commandId, hash, baseRevision, head)
       if (receipt) return receipt.revision
       if (batch?.runId && batch.sectionId) {
@@ -558,7 +599,7 @@ export class CanvasDocumentService {
       }
       if (scene.revision !== baseRevision + 1) throw new Error("画布候选修订无效")
       const revision = head.revision + 1
-      const { sha256 } = await this.files.publish(workspace, id, revision, scene)
+      const { sha256 } = await this.files.publish(workspace, id, revision, scene, images)
       if (batch?.signal?.aborted) {
         await this.files.discardRevision(workspace, id, revision)
         batch.signal.throwIfAborted()
@@ -587,8 +628,8 @@ export class CanvasDocumentService {
     fingerprint: string,
     signal: AbortSignal,
     merge: (
-      scene: SerializedCanvasScene
-    ) => Promise<{ scene: SerializedCanvasScene; diagnostics: CanvasDiagnostic[] }>,
+      bundle: CanvasSceneBundle
+    ) => Promise<{ scene: SerializedCanvasScene; images: CanvasBinaryImages; diagnostics: CanvasDiagnostic[] }>,
     expectedWorkspacePath?: string
   ): Promise<CanvasDomInsertResult> {
     return this.enqueue(id, async () => {
@@ -607,10 +648,11 @@ export class CanvasDocumentService {
       const candidate = await merge(await this.files.hydrate(workspace, current))
       const revision = head.revision + 1
       const scene = parseCanvasScene(JSON.stringify(candidate.scene))
+      const images = cloneCanvasBinaryImages(candidate.images)
       if (scene.revision !== revision) throw new Error("画布候选修订无效")
       signal.throwIfAborted()
       try {
-        const { sha256 } = await this.files.publish(workspace, id, revision, scene)
+        const { sha256 } = await this.files.publish(workspace, id, revision, scene, images)
         await this.files.writeDiagnostics(workspace, id, revision, candidate.diagnostics)
         signal.throwIfAborted()
         this.manager.commitCanvas(id, {
@@ -657,12 +699,8 @@ export class CanvasDocumentService {
       if (!step || (undo ? head.cursor === 0 : head.cursor >= head.tip)) return head.revision
       const source = await this.files.read(workspace, id, undo ? step.before : step.after)
       const revision = head.revision + 1
-      const { sha256 } = await this.files.publish(
-        workspace,
-        id,
-        revision,
-        await this.files.hydrate(workspace, source)
-      )
+      const hydrated = await this.files.hydrate(workspace, source)
+      const { sha256 } = await this.files.publish(workspace, id, revision, hydrated.scene, hydrated.images)
       this.manager.commitCanvas(id, {
         ...head,
         baseRevision,

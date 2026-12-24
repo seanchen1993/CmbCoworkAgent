@@ -50,7 +50,7 @@ const compile = (node: DomSnapshotNode): CompiledDomScene =>
     domSceneEngine
   )
 const getLayout = (compiled: CompiledDomScene): SceneNode => {
-  const { graph } = loadSceneJson(JSON.stringify(compiled.scene))
+  const { graph } = loadSceneJson(JSON.stringify(compiled.scene), new Map(Object.entries(compiled.images)))
   return graph.getChildren(compiled.artboardId)[0]
 }
 assert.equal(getLayout(compile(row({}, [rect(0, 0), rect(28, 0)]))).layoutMode, "HORIZONTAL")
@@ -67,7 +67,7 @@ const fallback = compile(row({}, [rect(0, 0), rect(31, 0)]))
 assert.equal(getLayout(fallback).layoutMode, "NONE")
 assert.equal(fallback.diagnostics[0].code, "layout_fallback")
 const merged = mergeDomArtboard(fallback.scene, fallback, "merge", domSceneEngine)
-const { graph, pageId, revision } = loadSceneJson(JSON.stringify(merged.scene))
+const { graph, pageId, revision } = loadSceneJson(JSON.stringify(merged.scene), new Map(Object.entries(merged.images)))
 assert.equal(revision, 1)
 assert.equal(graph.getChildren(pageId).length, 2)
 assert.ok(graph.getNode(merged.artboardId)!.x >= 148 || graph.getNode(merged.artboardId)!.y >= 148)
@@ -108,9 +108,8 @@ const imageScene = (bytes: Uint8Array): CompiledDomScene =>
   )
 const first = imageScene(pixel)
 const second = imageScene(otherPixel)
-const joined = loadSceneJson(
-  JSON.stringify(mergeDomArtboard(first.scene, second, "images", domSceneEngine).scene)
-)
+const joinedBundle = mergeDomArtboard(first.scene, second, "images", domSceneEngine, first.images)
+const joined = loadSceneJson(JSON.stringify(joinedBundle.scene), new Map(Object.entries(joinedBundle.images)))
 assert.deepEqual([...joined.graph.images.keys()], ["shared-key", "shared-key_1"])
 assert.equal(
   [...joined.graph.getAllNodes()].find(
@@ -118,9 +117,8 @@ assert.equal(
   )?.fills[0]?.imageHash,
   "shared-key_1"
 )
-const identical = loadSceneJson(
-  JSON.stringify(mergeDomArtboard(first.scene, first, "same", domSceneEngine).scene)
-)
+const identicalBundle = mergeDomArtboard(first.scene, first, "same", domSceneEngine, first.images)
+const identical = loadSceneJson(JSON.stringify(identicalBundle.scene), new Map(Object.entries(identicalBundle.images)))
 assert.equal(identical.graph.images.size, 1)
 
 const rich = compile({ kind: "box", name: "p", tag: "p", bounds: box(4, 8, 80, 20), style: {}, children: [
@@ -233,8 +231,11 @@ const secondImage = designGraph.graph.getChildren(instances[1].id)[1]
 assert.equal(secondImage.fills[0].imageHash, "orange")
 assert.equal(instances[1].instanceOverrides.descendants.get(secondImage.id)?.get("fills"), true)
 
-async function renderDesign(compiled: CompiledDomScene) {
-  const { graph, pageId, diagnostics } = loadSceneJson(JSON.stringify(compiled.scene))
+async function renderDesign(compiled: CompiledDomScene): Promise<Buffer> {
+  const { graph, pageId, diagnostics } = loadSceneJson(
+    JSON.stringify(compiled.scene),
+    new Map(Object.entries(compiled.images))
+  )
   assert.deepEqual(diagnostics, [])
   const png = await headlessRenderNodes(graph, pageId, [compiled.artboardId], { format: "PNG", useAbsoluteBounds: true })
   assert.ok(png, "CanvasKit should render the imported artboard")

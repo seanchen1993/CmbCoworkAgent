@@ -268,6 +268,7 @@ export type CanvasCommand =
   | {
       type: "load_scene_json"
       json: string
+      images?: CanvasBinaryImages
       durable?: boolean
       documentId?: string
       canUndo?: boolean
@@ -294,7 +295,7 @@ export type CanvasCommandValue =
   | CanvasBatchResult
   | CanvasInspectionValue
   | { revision: number; bytes: Uint8Array }
-  | { json: string }
+  | { json: string; images: CanvasBinaryImages }
   | { bytes: Uint8Array }
   | { state: CanvasState; diagnostics: string[] }
   | { disposed: true }
@@ -346,6 +347,18 @@ export interface SerializedCanvasScene {
   revision: number
   pageId: string
   graph: Record<string, unknown>
+}
+
+export type CanvasBinaryImages = Record<string, Uint8Array>
+
+export interface CanvasSceneTransfer {
+  json: string
+  images?: CanvasBinaryImages
+}
+
+export interface CanvasSceneBundle {
+  scene: SerializedCanvasScene
+  images: CanvasBinaryImages
 }
 
 export interface CanvasAssetRef {
@@ -424,7 +437,13 @@ export interface CanvasBounds {
 
 export type CanvasEditorChange =
   | { type: "dirty" | "context-lost" }
-  | { type: "commit"; json: string; commandId: string; baseRevision: number }
+  | {
+      type: "commit"
+      json: string
+      images?: CanvasBinaryImages
+      commandId: string
+      baseRevision: number
+    }
   | { type: "history"; action: "undo" | "redo"; commandId: string; baseRevision: number }
   | { type: "viewport"; viewport: CanvasViewportState }
   | { type: "image-selection"; canReplace: boolean; selection: CanvasLayerSelection }
@@ -607,6 +626,7 @@ export { CANVAS_DECODER_CHANNELS } from "./design-canvas-decoder-ipc"
 
 export interface CanvasDecodeResult {
   scene: string
+  images?: CanvasBinaryImages
   pages: Array<{ id: string; name: string; frames: Array<{ id: string; name: string }> }>
   diagnostics: CanvasDiagnostic[]
   preview?: Uint8Array

@@ -1,8 +1,15 @@
 import { SceneGraph, type Fill, type SceneNode } from "@open-pencil/scene-graph"
-import { CANVAS_SCENE_BYTES, CANVAS_SCENE_NODES, restoreCanvasLayers, shareCanvasLayers } from "../../../src/shared/design-canvas-scene"
+import {
+  CANVAS_MAX_ASSETS_BYTES,
+  CANVAS_SCENE_BYTES,
+  CANVAS_SCENE_NODES,
+  cloneCanvasBinaryImages,
+  restoreCanvasLayers,
+  shareCanvasLayers
+} from "../../../src/shared/design-canvas-scene"
 
 import { canvasGradientStops, isCanvasGradientTransform, isCanvasGradientType } from "../../../src/shared/design-canvas-paint"
-import type { CanvasDiagnostic } from "../../../src/shared/design-canvas"
+import type { CanvasBinaryImages, CanvasDiagnostic } from "../../../src/shared/design-canvas"
 import { anchorPageGradient } from "./engine-extensions/page-gradient"
 
 function repairGradients(node: SceneNode, diagnostics: CanvasDiagnostic[]) {
@@ -43,8 +50,9 @@ function repairGradients(node: SceneNode, diagnostics: CanvasDiagnostic[]) {
   }
 }
 
-const exceedsLimit = (json: string) => json.length > CANVAS_SCENE_BYTES ||
-  (json.length > CANVAS_SCENE_BYTES / 3 && new TextEncoder().encode(json).length > CANVAS_SCENE_BYTES)
+const exceedsLimit = (json: string, limit = CANVAS_SCENE_BYTES) =>
+  json.length > limit ||
+  (json.length > limit / 3 && new TextEncoder().encode(json).byteLength > limit)
 
 function encode(_key: string, value: unknown, includeBytes = true): unknown {
   if (value instanceof Map) return { $canvasType: "map", entries: [...value] }
@@ -96,7 +104,6 @@ export function exportSceneJson(
   const {
     rootId,
     nodes,
-    images,
     variables,
     variableCollections,
     documentKind,
@@ -112,7 +119,9 @@ export function exportSceneJson(
     graph: {
       rootId,
       nodes,
-      images,
+      // Images travel as structured-clone Uint8Array values. Keeping this map
+      // empty prevents decimal byte arrays from entering the structural JSON.
+      images: new Map(),
       variables,
       variableCollections,
       documentKind,
@@ -122,29 +131,27 @@ export function exportSceneJson(
       figSchemaDeflated
     } satisfies GraphFields
   }
+  let structural: string | undefined
   if (budget) {
-    let byteEntriesSize = 0
-    const base = JSON.stringify(scene, (key, value: unknown) => {
-      if (value instanceof Uint8Array && value.length > 0) {
-        // The base includes the brackets. Count the commas and decimal digits separately.
-        byteEntriesSize += value.length - 1
-        for (let index = 0; index < value.length; index++) {
-          const byte = value[index]
-          byteEntriesSize += byte >= 100 ? 3 : byte >= 10 ? 2 : 1
-        }
-        if (byteEntriesSize > budget.maxBytes) throw new Error(budget.errorMessage)
-      }
-      return encode(key, value, false)
-    })
-    if (new TextEncoder().encode(base).length + byteEntriesSize > budget.maxBytes)
-      throw new Error(budget.errorMessage)
+    structural = JSON.stringify(scene, encode)
+    if (exceedsLimit(structural, budget.maxBytes)) throw new Error(budget.errorMessage)
   }
   const web = !budget && [...nodes.keys()].some(id => id.startsWith("dom_"))
-  const json = JSON.stringify(scene, (key, value: unknown) => web && value === nodes
+  const json = structural ?? JSON.stringify(scene, (key, value: unknown) => web && value === nodes
     ? { $canvasType: "map", entries: shareCanvasLayers([...nodes] as unknown as [string, Record<string, unknown>][], encode) }
     : encode(key, value))
   if (exceedsLimit(json)) throw new Error("画布文档超过 64 MiB 大小限制")
   return json
+}
+
+export function exportSceneBundle(
+  graph: SceneGraph,
+  pageId: string,
+  revision: number,
+  budget?: { maxBytes: number; errorMessage: string }
+): { json: string; images: CanvasBinaryImages } {
+  const images = cloneCanvasBinaryImages(Object.fromEntries(graph.images), CANVAS_MAX_ASSETS_BYTES)
+  return { json: exportSceneJson(graph, pageId, revision, budget), images }
 }
 
 export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, Uint8Array>): {
@@ -220,8 +227,10 @@ export function loadSceneJson(json: string, binaryImages?: ReadonlyMap<string, U
 
   graph.rootId = source.rootId
   graph.nodes = source.nodes
-  if (binaryImages && source.images.size) throw new Error("Mixed scene image transports")
-  graph.images = binaryImages ? new Map(binaryImages) : source.images
+  if (binaryImages?.size && source.images.size) throw new Error("Mixed scene image transports")
+  graph.images = binaryImages?.size
+    ? new Map(Object.entries(cloneCanvasBinaryImages(Object.fromEntries(binaryImages))))
+    : source.images
   graph.variables = source.variables
   graph.variableCollections = source.variableCollections
   graph.enabledLibraries = source.enabledLibraries

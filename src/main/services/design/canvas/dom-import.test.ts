@@ -345,7 +345,7 @@ describe("staged DOM import lifecycle", () => {
     const create = vi.fn().mockResolvedValue({ status: "created" })
     await importer.commit(1, { jobId: "convert_delta", commandId: "convert_delta", mode: "new" }, create)
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
-      comparisonScene: expect.any(String), requirementOrigin: expect.objectContaining({ generationScope: "delta",
+      comparisonScene: expect.objectContaining({ json: expect.any(String), images: expect.anything() }), requirementOrigin: expect.objectContaining({ generationScope: "delta",
         parent: expect.objectContaining({ baselineId: baseline.ref.id }) })
     }), expect.any(AbortSignal))
   })

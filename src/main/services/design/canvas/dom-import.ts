@@ -33,6 +33,7 @@ import type {
   CanvasDomImportStage,
   CanvasDomImportCommit
 } from "../../../../shared/design-canvas"
+import type { CanvasSceneTransfer } from "../../../../shared/design-canvas"
 import { DESIGN_CONVERSION_HTML_MAX_BYTES } from "../../../../shared/design-canvas"
 import { getBuiltinBrowserSession } from "../../../browser/core/browser-profile-session"
 import { abortableCapture, captureDesignPage } from "../page-capture"
@@ -83,7 +84,7 @@ interface Job {
   }
   conversion?: boolean
   requirementOrigin?: DesignRequirementOrigin
-  comparisonScene?: string
+  comparisonScene?: CanvasSceneTransfer
   abort: AbortController
   timer: ReturnType<typeof setTimeout>
   pending?: Promise<CanvasDomImportStage>
@@ -410,7 +411,7 @@ export class CanvasDomImporter {
           true,
           signal
         )
-        job.comparisonScene = JSON.stringify(compiled.scene)
+        job.comparisonScene = { json: JSON.stringify(compiled.scene), images: compiled.images ?? {} }
       } catch {
         signal.throwIfAborted()
         diagnostics.push({
@@ -778,8 +779,11 @@ export class CanvasDomImporter {
         return { batches: [async () => ({ compiled, preview })], signal }
       if (!job.directory) job.directory = await mkdtemp(join(await this.scratchRoot(), "job-"))
       const file = join(job.directory, "part-" + batches.length)
-      await writeFile(file, serialize({ compiled, preview }), { mode: 0o600, flag: "wx", signal })
-      batches.push(async () => deserialize(await readFile(file, { signal })) as Ready)
+      await writeFile(file, serialize({ compiled: { ...compiled, images: compiled.images ?? {} }, preview }), { mode: 0o600, flag: "wx", signal })
+      batches.push(async () => {
+        const ready = deserialize(await readFile(file, { signal })) as Ready
+        return { ...ready, compiled: { ...ready.compiled, images: ready.compiled.images ?? {} } }
+      })
     }
     return { batches, signal }
   }

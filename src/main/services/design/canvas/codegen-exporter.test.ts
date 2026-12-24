@@ -73,8 +73,26 @@ it("restores binary images that would exceed the JSON scene cap", () => {
   const image = new Uint8Array(9 * 1024 * 1024).fill(255)
   const loaded = loadSceneJson(text, new Map([["large", image]]))
   expect(text.length).toBeLessThan(100000)
-  expect(loaded.graph.images.get("large")).toBe(image)
+  expect(loaded.graph.images.get("large")).toEqual(image)
   expect(image.length * 4).toBeGreaterThan(32 * 1024 * 1024)
+})
+
+it("keeps legacy inline images and rejects mixed or non-Uint8Array transport", () => {
+  const graph = new SceneGraph()
+  const page = graph.addPage("Legacy images")
+  const scene = JSON.parse(exportSceneJson(graph, page.id, 0))
+  scene.graph.images = {
+    $canvasType: "map",
+    entries: [["legacy", { $canvasType: "bytes", entries: [1, 2, 3] }]]
+  }
+  const json = JSON.stringify(scene)
+  expect([...loadSceneJson(json).graph.images.get("legacy")!]).toEqual([1, 2, 3])
+  expect(() => loadSceneJson(json, new Map([["external", new Uint8Array([4])]]))).toThrow(
+    "Mixed scene image transports"
+  )
+  expect(() => loadSceneJson(exportSceneJson(graph, page.id, 0), new Map([
+    ["invalid", new Uint16Array([1]) as unknown as Uint8Array]
+  ]))).toThrow("Invalid canvas binary image")
 })
 
 it("extracts and deduplicates image URLs in TSX, CSS, Vue, and HTML", async () => {

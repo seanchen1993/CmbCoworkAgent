@@ -271,7 +271,7 @@ export class CanvasFigImporter {
         workspace: job.workspace,
         workspaceParentPath: job.workspace,
         source: "fig",
-        scene: job.decoded.scene,
+        scene: { json: job.decoded.scene, images: job.decoded.images },
         title,
         preview: job.decoded.preview,
         diagnostics: job.decoded.diagnostics,

@@ -46,6 +46,7 @@ import {
   canvasHash,
   parseCanvasScene
 } from "../services/design/canvas/document-store"
+import { canvasBinaryImageFingerprint } from "../../shared/design-canvas-scene"
 import type { CanvasDocumentService } from "../services/design/canvas/document-service"
 import {
   getDesignCanvasEditorHost,
@@ -180,12 +181,13 @@ export class DesignCanvasController {
     options: { message?: string; fitImport?: CanvasImportFocus } = {}
   ) {
     const preserveView = lease.ready
-    const { head, json } = await this.documents.load(lease.sessionId)
+    const { head, json, images } = await this.documents.load(lease.sessionId)
     const { message, fitImport } = options
     const initialImport = head.source !== "blank" && head.revision === 0
     const loaded = await this.host.command({
       type: "load_scene_json",
       json,
+      images,
       durable: true,
       documentId: `${lease.sessionId}/${lease.attachmentId}`,
       canUndo: head.cursor > 0,
@@ -665,7 +667,7 @@ export class DesignCanvasController {
                 lease.sessionId,
                 change.commandId,
                 change.baseRevision,
-                change.json
+                { json: change.json, images: change.images }
               )
             : await this.documents.history(
                 lease.sessionId,
@@ -710,7 +712,7 @@ export class DesignCanvasController {
   async insertImportedArtboards(
     window: BrowserWindow,
     request: Extract<CanvasDomImportCommit, { mode: "insert" }>,
-    compiled: Pick<CompiledDomScene, "scene" | "diagnostics"> &
+    compiled: Pick<CompiledDomScene, "scene" | "images" | "diagnostics"> &
       Partial<Pick<CompiledDomScene, "artboardId">> & { sourcePageId?: string },
     signal: AbortSignal,
     compilerOptions?: Parameters<typeof runDomCompiler>[2]
@@ -737,6 +739,7 @@ export class DesignCanvasController {
             compiled.artboardId ? "dom-insert" : "pixso-insert",
             request.jobId,
             compiled.scene,
+            await canvasBinaryImageFingerprint(compiled.images),
             ...(compiled.sourcePageId === undefined ? [] : [compiled.sourcePageId])
           ])
         )
@@ -750,20 +753,22 @@ export class DesignCanvasController {
           combined,
           async (current) => {
             const target =
-              current.graph.rootId && locked.pageId
-                ? { ...current, pageId: locked.pageId }
+              current.scene.graph.rootId && locked.pageId
+                ? { ...current, scene: { ...current.scene, pageId: locked.pageId } }
                 : current
             const merged = await runDomCompiler(
               compiled.artboardId
                 ? {
                     type: "merge",
-                    target,
+                    target: target.scene,
+                    targetImages: current.images,
                     imported: { ...compiled, artboardId: compiled.artboardId },
                     commandId: request.commandId
                   }
                 : {
                     type: "merge-roots",
-                    target,
+                    target: target.scene,
+                    targetImages: current.images,
                     imported: compiled,
                     commandId: request.commandId,
                     sourcePageId: compiled.sourcePageId
@@ -1031,7 +1036,7 @@ export class DesignCanvasController {
           lease.sessionId,
           batch.commandId,
           batch.baseRevision,
-          snapshot.json,
+          { json: snapshot.json, images: snapshot.images },
           { hash, result, sectionId: batch.sectionId, ...options }
         )
         durable = result
@@ -1347,6 +1352,7 @@ export function registerDesignCanvasHandlers(options: {
               { ...request, expectedWorkspacePath: workspace },
               {
                 scene: parseCanvasScene(decoded.scene),
+                images: decoded.images ?? {},
                 diagnostics: decoded.diagnostics,
                 sourcePageId
               },
@@ -1365,7 +1371,7 @@ export function registerDesignCanvasHandlers(options: {
             workspaceParentPath: workspace,
             title,
             source: "pixso_zip",
-            scene: decoded.scene,
+            scene: { json: decoded.scene, images: decoded.images },
             groupId: request.groupId,
             initialSettings: request.initialSettings,
             diagnostics: decoded.diagnostics,
@@ -1583,7 +1589,7 @@ export function registerDesignCanvasHandlers(options: {
             requestId: "dom_" + canvasHash(request.jobId + ":" + request.commandId + suffix),
             source: data.source,
             title: data.title,
-            scene: JSON.stringify(data.compiled.scene),
+            scene: { json: JSON.stringify(data.compiled.scene), images: data.compiled.images },
             groupId,
             groupPosition: request.mode === "new" ? request.groupPosition : undefined,
             initialSettings: request.mode === "new" ? request.initialSettings : undefined,

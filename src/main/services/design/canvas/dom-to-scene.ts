@@ -1,9 +1,18 @@
 import { prototypePlugin, type DomBoard } from "../../../../shared/design-canvas-split"
-import { CANVAS_IMPORT_BYTES, CANVAS_SCENE_NODES, mapCanvasSceneLayers } from "../../../../shared/design-canvas-scene"
+import {
+  CANVAS_IMPORT_BYTES,
+  CANVAS_MAX_ASSETS_BYTES,
+  CANVAS_SCENE_NODES,
+  assertNoMixedCanvasImageTransports,
+  cloneCanvasBinaryImages,
+  mapCanvasSceneLayers
+} from "../../../../shared/design-canvas-scene"
 import { cssColor, parseCssGradient, splitCss } from "../../../../shared/design-css-gradient"
 import type {
   CanvasBounds,
+  CanvasBinaryImages,
   CanvasDiagnostic,
+  CanvasSceneBundle,
   SerializedCanvasScene
 } from "../../../../shared/design-canvas"
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
@@ -32,7 +41,7 @@ export const DOM_SCENE_LIMITS = {
   depth: DOM_SNAPSHOT_LIMITS.depth,
   sceneNodes: CANVAS_SCENE_NODES,
   document: CANVAS_IMPORT_BYTES,
-  assets: 256 * MiB,
+  assets: CANVAS_MAX_ASSETS_BYTES,
   captureAssets: 6 * MiB,
   asset: 4 * MiB,
   svg: 128_000,
@@ -85,17 +94,18 @@ export interface DomSceneBuilder {
   readTokenFields?(id: string, origins: Record<string, string>): DomTokenReading[]
   installTokens?(tokens: DomDesignToken[]): { variables: number; variableBindings: number }
   componentize?(name: string, ids: string[]): number
-  serialize(): SerializedCanvasScene
+  serialize(): CanvasSceneBundle
 }
 export interface DomSceneEngine {
   parseColor?(value: string): Color | undefined
   create(title: string): DomSceneBuilder
-  validate(scene: SerializedCanvasScene): void
-  occupied(scene: SerializedCanvasScene): CanvasBounds[]
+  validate(bundle: CanvasSceneBundle): void
+  occupied(bundle: CanvasSceneBundle): CanvasBounds[]
 }
 
 export interface CompiledDomScene {
   scene: SerializedCanvasScene
+  images: CanvasBinaryImages
   artboardId: string
   artboardIds?: string[]
   insertedRootIds?: string[]
@@ -541,18 +551,18 @@ function compileScene(snapshot: CanvasDomSnapshot, assets: Readonly<Record<strin
       summary.frames -= installed
     }
   }
-  let scene: SerializedCanvasScene
+  let bundle: CanvasSceneBundle
   try {
-    scene = graph.serialize()
-    checkSceneBudget(scene)
+    bundle = graph.serialize()
+    checkSceneBudget(bundle.scene, bundle.images)
   } catch (error) {
     if (!(summary.components || summary.variables)) throw error
     const fallback = compileScene(snapshot, assets, engine, false, boards)
     diagnostic(fallback.diagnostics, "dom_enrichment_budget", "组件或变量超出文档预算，已保留可编辑图层和样式", fallback.artboardId)
     return fallback
   }
-  engine.validate(scene)
-  return { scene, artboardId, ...(boards ? { artboardIds } : {}), diagnostics, summary }
+  engine.validate(bundle)
+  return { ...bundle, artboardId, ...(boards ? { artboardIds } : {}), diagnostics, summary }
 }
 
 type EncodedMap<T> = { $canvasType: "map"; entries: [string, T][] }
@@ -566,13 +576,29 @@ function entries<T>(field: unknown): [string, T][] {
   if (map?.$canvasType !== "map" || !Array.isArray(map.entries)) throw new Error("画布场景映射无效")
   return map.entries
 }
-function checkSceneBudget(scene: SerializedCanvasScene) {
+function inlineImages(scene: SerializedCanvasScene): CanvasBinaryImages {
+  const output = Object.create(null) as CanvasBinaryImages
+  const field = scene.graph.images as EncodedMap<EncodedBytes> | undefined
+  if (field?.$canvasType !== "map" || !Array.isArray(field.entries)) return output
+  for (const [key, value] of field.entries) {
+    if (!value || value.$canvasType !== "bytes" || !Array.isArray(value.entries))
+      throw new Error("画布图片编码无效")
+    output[key] = Uint8Array.from(value.entries)
+  }
+  return output
+}
+
+function structuralScene(scene: SerializedCanvasScene): SerializedCanvasScene {
+  return { ...scene, graph: { ...scene.graph, images: encodedMap([]) } }
+}
+
+function checkSceneBudget(scene: SerializedCanvasScene, images: CanvasBinaryImages) {
   if (entries(scene.graph.nodes).length > DOM_SCENE_LIMITS.sceneNodes)
     throw new Error("画布节点数量超出限制")
-  const assets = entries<EncodedBytes>(scene.graph.images)
+  const totalAssets = Object.values(images).reduce((sum, value) => sum + value.byteLength, 0)
   if (
-    assets.reduce((sum, [, asset]) => sum + asset.entries.length, 0) > DOM_SCENE_LIMITS.assets ||
-    new TextEncoder().encode(JSON.stringify(scene)).length > DOM_SCENE_LIMITS.document
+    totalAssets > DOM_SCENE_LIMITS.assets ||
+    new TextEncoder().encode(JSON.stringify(structuralScene(scene))).byteLength > DOM_SCENE_LIMITS.document
   )
     throw new Error("画布文档或资源超出限制")
 }
@@ -581,26 +607,44 @@ export function mergeDomArtboard(
   target: SerializedCanvasScene,
   compiled: CompiledDomScene,
   commandId: string,
-  engine: DomSceneEngine
+  engine: DomSceneEngine,
+  targetImages: CanvasBinaryImages = {}
 ): CompiledDomScene {
-  const merged = mergeCanvasRoots(target, compiled, commandId, engine, compiled.artboardId, compiled.scene.pageId, compiled.artboardIds)
+  const merged = mergeCanvasRoots(target, compiled, commandId, engine, compiled.artboardId, compiled.scene.pageId, compiled.artboardIds, targetImages)
   return compiled.summary ? { ...merged, summary: compiled.summary } : merged
 }
 
 export function mergeCanvasRoots(
   target: SerializedCanvasScene,
-  imported: Pick<CompiledDomScene, "scene" | "diagnostics">,
+  imported: Pick<CompiledDomScene, "scene" | "images" | "diagnostics">,
   commandId: string,
   engine: DomSceneEngine,
   domArtboardId?: string,
   sourcePageId = imported.scene.pageId,
-  domRoots?: string[]
+  domRoots?: string[],
+  targetImages: CanvasBinaryImages = {}
 ): CompiledDomScene {
-  const base = target.graph.rootId ? mapCanvasSceneLayers(target, "restore") : engine.create("Page 1").serialize()
-  engine.validate(target.graph.rootId ? target : base)
+  const targetInlineImages = inlineImages(target)
+  assertNoMixedCanvasImageTransports(Object.keys(targetInlineImages).length > 0, targetImages)
+  const baseBundle = target.graph.rootId
+    ? {
+        scene: structuralScene(mapCanvasSceneLayers(target, "restore")),
+        images: cloneCanvasBinaryImages(
+          Object.keys(targetImages).length ? targetImages : targetInlineImages
+        )
+      }
+    : engine.create("Page 1").serialize()
+  const base = baseBundle.scene
+  engine.validate(baseBundle)
   const nodes = new Map(entries<Layer>(base.graph.nodes))
   const page = nodes.get(base.pageId)
-  const incoming = new Map(entries<Layer>(mapCanvasSceneLayers(imported.scene, "restore").graph.nodes))
+  const importedScene = structuralScene(mapCanvasSceneLayers(imported.scene, "restore"))
+  const importedInlineImages = inlineImages(imported.scene)
+  assertNoMixedCanvasImageTransports(Object.keys(importedInlineImages).length > 0, imported.images)
+  const importedImages = cloneCanvasBinaryImages(
+    Object.keys(imported.images ?? {}).length ? imported.images : importedInlineImages
+  )
+  const incoming = new Map(entries<Layer>(importedScene.graph.nodes))
   const sourcePage = incoming.get(sourcePageId)
   const artboard = domArtboardId ? incoming.get(domArtboardId) : undefined
   const rootIds = domArtboardId ? domRoots ?? [domArtboardId] : sourcePage?.childIds
@@ -610,7 +654,9 @@ export function mergeCanvasRoots(
     throw new Error("画布页面或导入画板无效")
 
   // Keep relative offsets across the whole set when inserting into an existing canvas.
-  const occupied = artboard ? rootIds.map(id => incoming.get(id)!) : engine.occupied({ ...imported.scene, pageId: sourcePageId })
+  const occupied = artboard
+    ? rootIds.map(id => incoming.get(id)!)
+    : engine.occupied({ scene: { ...importedScene, pageId: sourcePageId }, images: importedImages })
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
   for (const box of occupied) {
     left = Math.min(left, box.x)
@@ -619,12 +665,12 @@ export function mergeCanvasRoots(
     bottom = Math.max(bottom, box.y + box.height)
   }
   if (![left, top, right, bottom].every(Number.isFinite)) throw new Error("导入画板范围无效")
-  const at = locateCanvasSpace(engine.occupied(target.graph.rootId ? target : base), right - left, bottom - top)
+  const at = locateCanvasSpace(engine.occupied(baseBundle), right - left, bottom - top)
   if (!at) throw new Error("当前页面没有可放置画板的位置")
   const keepRoots = new Set(rootIds)
-  const images = new Map(entries<EncodedBytes>(base.graph.images))
+  const images = new Map(Object.entries(baseBundle.images))
   const hashes = new Map<string, string>()
-  for (const [key, data] of entries<EncodedBytes>(imported.scene.graph.images)) {
+  for (const [key, data] of Object.entries(importedImages)) {
     let id = key
     for (let suffix = 1; ; suffix++) {
       const stored = images.get(id)
@@ -632,10 +678,7 @@ export function mergeCanvasRoots(
         images.set(id, data)
         break
       }
-      if (
-        stored.entries.length === data.entries.length &&
-        stored.entries.every((byte, index) => byte === data.entries[index])
-      )
+      if (stored.byteLength === data.byteLength && stored.every((byte, index) => byte === data[index]))
         break
       id = key + "_" + suffix
     }
@@ -942,17 +985,19 @@ export function mergeCanvasRoots(
     version: 1,
     revision: target.revision + 1,
     pageId: base.pageId,
-    graph: { ...base.graph, nodes: encodedMap([...nodes]), images: encodedMap([...images]),
+    graph: { ...base.graph, nodes: encodedMap([...nodes]), images: encodedMap([]),
       ...(variables.collections.size ? {
         variables: encodedMap([...entries(base.graph.variables), ...variables.variables]),
         variableCollections: encodedMap([...entries(base.graph.variableCollections), ...variables.collections])
       } : {}) }
   }
   const packed = mapCanvasSceneLayers(scene, "share")
-  checkSceneBudget(packed)
-  engine.validate(packed)
+  const outputImages = Object.fromEntries(images)
+  checkSceneBudget(packed, outputImages)
+  engine.validate({ scene: packed, images: outputImages })
   return {
     scene: packed,
+    images: outputImages,
     artboardId: inserted[0],
     insertedRootIds: inserted,
     diagnostics
