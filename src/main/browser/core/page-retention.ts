@@ -1,3 +1,5 @@
+/** URL and editing checks serve Bot page release and Browser Panel parking.
+ * Keep restoration rules conservative for both independent page owners. */
 import type { WebContents } from "electron"
 
 const signInPath = /(?:^|\/)(?:login|log-in|signin|sign-in|oauth2?|sso|2fa|captcha)(?:[/?#]|$)/i

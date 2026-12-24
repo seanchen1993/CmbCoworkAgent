@@ -1,3 +1,5 @@
+/** Screenshot helpers are used by Bot and Browser Panel. Capture only the
+ * supplied WebContents; check both callers when changing this module. */
 import type { WebContents } from "electron"
 import { withPageDebugger } from "../cdp/electron-page-scope"
 

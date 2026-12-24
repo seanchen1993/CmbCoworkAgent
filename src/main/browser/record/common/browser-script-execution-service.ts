@@ -3,7 +3,7 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { createRequire } from "node:module"
-import { getCurrentBrowserCdpPort } from "../../cdp/browser-cdp"
+import { getCurrentBrowserCdpPort, workbenchCdpUrl } from "../../cdp/browser-cdp"
 import { BrowserScriptExecutionCancelledError, connectInAppBrowser } from "./browser-connection-service"
 import { applyScriptRecordingVariableValues, extractScriptRecordingDeviceViewport, normalizeScriptForPlaywrightTest } from "../../../../shared/browser-script-recording"
 import { adaptRecordedScriptForPlayback } from "./recording-compatibility-adapter"
@@ -13,7 +13,7 @@ const require = createRequire(import.meta.url)
 const MAX_PLAYBACK_ERROR_CHARS = 16_000
 const listeners = new Set<(state: BrowserScriptExecutionState) => void>()
 let state: BrowserScriptExecutionState = { status: "idle" }
-type ActiveExecution = { cancelled: boolean; child?: ChildProcess }
+type ActiveExecution = { cancelled: boolean; child?: ChildProcess; sessionId?: string }
 let active: ActiveExecution | null = null
 function emit(next: BrowserScriptExecutionState): void {
   state = { ...next }
@@ -38,8 +38,11 @@ function stopChild(child?: ChildProcess): void {
     process.kill(-child.pid, "SIGTERM")
   } catch { child.kill("SIGTERM") }
 }
-export async function cancelRecordingScriptExecutionInBuiltinBrowser(): Promise<boolean> {
-  if (!active || active.cancelled) return false
+export async function cancelRecordingScriptExecutionInBuiltinBrowser(
+  sessionId?: string
+): Promise<boolean> {
+  if (!active || active.cancelled || (sessionId !== undefined && active.sessionId !== sessionId))
+    return false
   active.cancelled = true
   const child = active.child
   stopChild(child)
@@ -84,12 +87,13 @@ function failureFromReport(report: unknown, testSource: string): string | undefi
   }
   return report && typeof report === "object" ? visit(report as ReportNode) : undefined
 }
-async function runTestRunner(directory: string, cdpPort: number, targetId: string, workspacePath: string | null | undefined, execution: ActiveExecution, testSource: string): Promise<void> {
+async function runTestRunner(directory: string, cdpPort: number, sessionId: string | undefined, targetId: string, workspacePath: string | null | undefined, execution: ActiveExecution, testSource: string): Promise<void> {
   const cli = path.join(path.dirname(require.resolve("playwright/package.json")), "cli.js")
   const child = spawn(process.execPath, [cli, "test", "--config", path.join(directory, "playwright.config.cjs")], {
     cwd: workspacePath?.trim() || directory,
     detached: process.platform !== "win32",
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CMB_PLAYBACK_CDP_PORT: String(cdpPort), CMB_PLAYBACK_TARGET_ID: targetId },
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1",
+        CMB_PLAYBACK_CDP_URL: workbenchCdpUrl(cdpPort, sessionId), CMB_PLAYBACK_TARGET_ID: targetId },
     stdio: ["ignore", "pipe", "pipe"]
   })
   execution.child = child
@@ -112,17 +116,20 @@ export async function executeRecordingScriptInBuiltinBrowser(input: BrowserScrip
   const script = input.script?.trim()
   if (!script) throw new Error("当前没有可执行的脚本内容")
   if (active) throw new Error("当前已有回放正在执行")
-  const execution: ActiveExecution = { cancelled: false }
+  const execution: ActiveExecution = { cancelled: false, sessionId: input.sessionId }
   active = execution
   const startedAt = new Date().toISOString()
   const base: BrowserScriptExecutionState = {
-    status: "running", fileName: input.fileName?.trim() || input.label?.trim() || "当前脚本",
+    status: "running",
+    sessionId: input.sessionId,
+    fileName: input.fileName?.trim() || input.label?.trim() || "当前脚本",
     label: input.label?.trim() || input.fileName?.trim() || "当前脚本", threadId: input.threadId ?? null, startedAt
   }
   emit(base)
   let directory: string | undefined
   try {
     const { context, page } = await connectInAppBrowser({
+      sessionId: input.sessionId,
       threadId: input.threadId, workspacePath: input.workspacePath,
       deviceViewport: extractScriptRecordingDeviceViewport(script), isCancelled: () => execution.cancelled
     })
@@ -139,7 +146,7 @@ export async function executeRecordingScriptInBuiltinBrowser(input: BrowserScrip
     await fs.writeFile(fixturePath, `const { test: base, expect } = require(${JSON.stringify(require.resolve("playwright/test"))});
 const { chromium } = require(${JSON.stringify(require.resolve("playwright"))});
 const test = base.extend({ page: async ({}, use) => {
-  const browser = await chromium.connectOverCDP('http://127.0.0.1:' + process.env.CMB_PLAYBACK_CDP_PORT);
+  const browser = await chromium.connectOverCDP(process.env.CMB_PLAYBACK_CDP_URL);
   try {
     let target;
     for (const context of browser.contexts()) for (const page of context.pages()) {
@@ -160,7 +167,7 @@ module.exports = { test, expect };
     await fs.writeFile(path.join(directory, "recorded.spec.ts"), testSource)
     await fs.writeFile(path.join(directory, "playwright.config.cjs"), `module.exports = { testDir: __dirname, testMatch: 'recorded.spec.ts', outputDir: ${JSON.stringify(path.join(directory, "test-results"))}, workers: 1, reporter: [['json', { outputFile: ${JSON.stringify(path.join(directory, "report.json"))} }]], use: { trace: 'off', screenshot: 'off', video: 'off' } };\n`)
     if (execution.cancelled) throw new BrowserScriptExecutionCancelledError()
-    await runTestRunner(directory, cdpPort, targetId, input.workspacePath, execution, testSource)
+    await runTestRunner(directory, cdpPort, input.sessionId, targetId, input.workspacePath, execution, testSource)
     emit({ ...base, status: "completed", endedAt: new Date().toISOString(), progressPercent: 100 })
   } catch (error) {
     if (execution.cancelled || isBrowserScriptExecutionCancelledError(error)) {

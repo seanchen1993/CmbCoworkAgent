@@ -14,7 +14,8 @@ vi.mock("../../src/main/browser/record/common/browser-connection-service", async
   connectInAppBrowser: mocks.connectInAppBrowser
 }))
 vi.mock("../../src/main/browser/cdp/browser-cdp", () => ({
-  getCurrentBrowserCdpPort: mocks.getCurrentBrowserCdpPort
+  getCurrentBrowserCdpPort: mocks.getCurrentBrowserCdpPort,
+  workbenchCdpUrl: (port: number) => `http://127.0.0.1:${port}`
 }))
 
 import {

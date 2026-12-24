@@ -12,7 +12,8 @@ export function systemBrowserPressure(): BrowserPressure {
   return "normal"
 }
 
-/** Shared by native pages only. No page identities, profiles or contents cross scopes. */
+/** Shared capacity for Bot and Browser Panel native pages. Each service owns its
+ * pages and reclaim callbacks; changes here must preserve both lifecycles. */
 export class BrowserResources {
   private count = 0
   private timer?: ReturnType<typeof setInterval>

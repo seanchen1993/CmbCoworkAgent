@@ -235,6 +235,12 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   private closed = false
   private readonly schemaCache = new SchemaCache()
 
+  async releaseBrowserSession(sessionId: string): Promise<void> {
+    await Promise.all(
+      [...(this.cache?.browserClients.values() ?? [])].map((client) => client.releaseSession(sessionId))
+    )
+  }
+
   async listTools(): Promise<McpCapabilityTool[]> {
     await this.ensureInitialized()
     return [...(this.cache?.tools ?? [])]
@@ -257,7 +263,8 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   async invoke(
     idOrAlias: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { sessionId?: string }
   ): Promise<McpInvocationResult> {
     signal?.throwIfAborted()
     await waitForAbort(this.ensureInitialized(), signal)
@@ -269,8 +276,9 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       throw new Error(`MCP tool not found: ${idOrAlias}`)
     }
 
-    const browser = cache.browserClients.get(tool.providerKey)
-    if (browser) return browser.use(() => this.dispatch(cache, tool, args, signal))
+    const rootBrowser = cache.browserClients.get(tool.providerKey)
+    const browser = rootBrowser && options?.sessionId ? rootBrowser.forSession(options.sessionId) : rootBrowser
+    if (browser) return browser.use(() => this.dispatch(cache, tool, args, signal, browser))
     return this.dispatch(cache, tool, args, signal)
   }
 
@@ -278,9 +286,10 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     cache: CapabilityCache,
     tool: McpCapabilityTool,
     args: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    browserClient?: DeferredPlaywrightClient
   ): Promise<McpInvocationResult> {
-    const client = cache.browserClients.get(tool.providerKey) ?? cache.client
+    const client = browserClient ?? cache.browserClients.get(tool.providerKey) ?? cache.client
     if (!client) {
       throw new Error("MCP runtime is not initialized")
     }
@@ -520,4 +529,8 @@ export async function closeGlobalMcpCapabilityService(): Promise<void> {
   const previous = globalCapabilityService
   globalCapabilityService = null
   await previous?.close()
+}
+
+export async function releaseGlobalBrowserMcpSession(sessionId: string): Promise<void> {
+  await globalCapabilityService?.releaseBrowserSession(sessionId)
 }

@@ -128,7 +128,11 @@ function renderRecordedCode(recording: ActiveRecorder): void {
 }
 
 export function startScriptRecording(options: ScriptRecordingStartOptions = {}): BrowserRecordingSession {
-  if (activeSession) return view(activeSession)
+  if (activeSession) {
+    if ((activeSession.sessionId ?? "app-browser") !== (options.sessionId ?? "app-browser"))
+      throw new Error("其他浏览器会话正在录制，请先结束该录制")
+    return view(activeSession)
+  }
   const seedScript = options.seedScript?.trim() ?? ""
   const parsed = seedScript
     ? parseScriptRecordingScript(seedScript, "script")
@@ -140,6 +144,7 @@ export function startScriptRecording(options: ScriptRecordingStartOptions = {}):
     : []
   activeSession = {
     id: `script-recording-${Date.now()}-${sessionNumber}`,
+    sessionId: options.sessionId,
     source: "script",
     status: "recording",
     threadId: options.threadId?.trim(),
@@ -173,6 +178,7 @@ export async function startUpstreamScriptRecording(): Promise<void> {
   const session = activeSession
   if (!session?.id || recorder) return
   const { browser, context, page } = await connectInAppBrowser({
+    sessionId: session.sessionId,
     threadId: session.threadId,
     deviceViewport: session.deviceViewport,
     isCancelled: () => activeSession !== session
@@ -297,13 +303,21 @@ export function onScriptRecordingChange(listener: (session: BrowserRecordingSess
   return () => listeners.delete(listener)
 }
 
-export function markNextScriptNavigationExplicit(url?: string): void {
-  if (activeSession?.status !== "recording") return
+export function markNextScriptNavigationExplicit(url?: string, sessionId?: string): void {
+  if (activeSession?.status !== "recording" ||
+    (activeSession.sessionId ?? "app-browser") !== (sessionId ?? "app-browser")
+  )
+    return
   pendingNavigation = { url: url?.trim(), expiresAt: Date.now() + 10_000 }
 }
 
-export function recordScriptNavigation(url: string, source: BrowserNavigationSource = "explicit"): void {
-  if (activeSession?.status !== "recording") return
+export function recordScriptNavigation(url: string, source: BrowserNavigationSource = "explicit",
+  sessionId?: string
+): void {
+  if (activeSession?.status !== "recording" ||
+    (activeSession.sessionId ?? "app-browser") !== (sessionId ?? "app-browser")
+  )
+    return
   const nextUrl = url.trim()
   if (!nextUrl || nextUrl === "about:blank") return
   if (source === "implicit") {

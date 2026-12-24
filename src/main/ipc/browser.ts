@@ -2,6 +2,7 @@ import { disableWorkbenchCdp } from "../browser/cdp/browser-cdp"
 import { listenWorkbenchBrowser } from "../browser/cdp/workbench-server"
 import { app, type BrowserWindow, type IpcMain } from "electron"
 import {
+  BROWSER_SESSION_ID,
   BROWSER_SCRIPT_EXECUTION_STATE_CHANNEL,
   BROWSER_SCRIPT_RECORDING_STATE_CHANNEL,
   BUILTIN_BROWSER_LOG_PREFIX,
@@ -28,6 +29,7 @@ import {
 } from "../browser/cdp/browser-playwright-mcp-connector"
 import { BrowserService } from "../browser/core/browser-service"
 import { setGlobalBrowserService } from "../browser/core/browser-service-registry"
+import { releaseGlobalBrowserMcpSession } from "../mcp/capability-service"
 import { registerBrowserProfileImportHandlers } from "./browser-profile-import"
 import {
   cancelRecordingScriptExecutionInBuiltinBrowser,
@@ -67,6 +69,16 @@ async function stopBrowserAutomation(): Promise<void> {
   } finally {
     await disposeSharedBrowserScriptExecutionConnection()
   }
+}
+
+async function stopBrowserAutomationForSession(sessionId: string): Promise<void> {
+  await cancelRecordingScriptExecutionInBuiltinBrowser(sessionId)
+  const recording = getScriptRecording()
+  if (
+    (recording.status === "recording" || recording.status === "paused") &&
+    (recording.sessionId ?? BROWSER_SESSION_ID) === sessionId
+  )
+    await stopScriptRecording()
 }
 
 export type GetMainWindow = () => BrowserWindow | null
@@ -115,43 +127,65 @@ function registerBrowserRendererLifecycleIpc({
 function registerBrowserControlIpc({ browserService, ipcMain }: BrowserIpcContext): void {
   ipcMain.handle("browser:attach", async (_event, options?: BrowserAttachOptions) => {
     await rendererUnloadCleanup
-    return browserService.attach(options)
+    const sessionId = options?.sessionId ?? BROWSER_SESSION_ID
+    return browserService.withSessionOperation(sessionId, async () =>
+      browserService.forSession(sessionId).attach(options)
+    )
   })
 
-  ipcMain.handle("browser:detach", async () => {
+  ipcMain.handle("browser:detach", async (_event, sessionId?: string) => {
     await rendererUnloadCleanup
-    await stopBrowserAutomation()
-    return browserService.detach()
+    const id = sessionId ?? BROWSER_SESSION_ID
+    return browserService.withSessionOperation(id, async () => {
+      await stopBrowserAutomationForSession(id)
+      const state = browserService.forSession(id).detach()
+      if (browserService.getSessionList().length === 0)
+        await disposeSharedBrowserScriptExecutionConnection()
+      return state
+    })
   })
 
-  ipcMain.handle("browser:setBounds", (_event, bounds: BrowserBounds, visible?: boolean) => {
-    return browserService.setBounds(bounds, visible)
+  ipcMain.handle("browser:setBounds", (_event, bounds: BrowserBounds, visible?: boolean, sessionId?: string) => {
+    return browserService.forSession(sessionId).setBounds(bounds, visible)
   })
 
   ipcMain.handle("browser:setViewport", (_event, update: BrowserViewportUpdate) => {
-    return browserService.setViewport(update)
+    return browserService.forSession(update.sessionId).setViewport(update)
   })
 
-  ipcMain.handle("browser:setZoomFactor", (_event, zoomFactor: number) => {
-    return browserService.setZoomFactor(zoomFactor)
+  ipcMain.handle("browser:setZoomFactor", (_event, zoomFactor: number, sessionId?: string) => {
+    return browserService.forSession(sessionId).setZoomFactor(zoomFactor)
   })
 
   ipcMain.handle(
     "browser:navigate",
     async (_event, url: string, options?: BrowserNavigateOptions) => {
-      return browserService.navigate(url, options)
+      const sessionId = options?.sessionId ?? BROWSER_SESSION_ID
+      return browserService.withSessionOperation(sessionId, () =>
+        browserService.forSession(sessionId).navigate(url, options)
+      )
     }
   )
 
-  ipcMain.handle("browser:goBack", () => browserService.goBack())
-  ipcMain.handle("browser:goForward", () => browserService.goForward())
-  ipcMain.handle("browser:reload", () => browserService.reload())
-  ipcMain.handle("browser:stop", () => browserService.stop())
-  ipcMain.handle("browser:consoleExpanded", (_event, viewportId, expanded) =>
-    browserService.setConsoleExpanded(viewportId, expanded === true)
+  ipcMain.handle("browser:goBack", (_event, sessionId?: string) => browserService.forSession(sessionId).goBack())
+  ipcMain.handle("browser:goForward", (_event, sessionId?: string) => browserService.forSession(sessionId).goForward())
+  ipcMain.handle("browser:reload", (_event, sessionId?: string) => browserService.forSession(sessionId).reload())
+  ipcMain.handle("browser:stop", (_event, sessionId?: string) => browserService.forSession(sessionId).stop())
+  ipcMain.handle("browser:consoleExpanded", (_event, viewportId, expanded, sessionId?: string) =>
+    browserService.forSession(sessionId).setConsoleExpanded(viewportId, expanded === true)
   )
-  ipcMain.handle("browser:clearConsole", () => browserService.clearConsole())
-  ipcMain.handle("browser:getState", () => browserService.getState())
+  ipcMain.handle("browser:clearConsole", (_event, sessionId?: string) => browserService.forSession(sessionId).clearConsole())
+  ipcMain.handle("browser:getState", (_event, sessionId?: string) => browserService.forSession(sessionId).getState())
+  ipcMain.handle("browser:listSessions", () => browserService.getSessionList())
+  ipcMain.handle("browser:closeSession", async (_event, sessionId: string) => {
+    await browserService.withSessionOperation(sessionId, async () => {
+      await stopBrowserAutomationForSession(sessionId)
+      browserService.closeSession(sessionId)
+      await releaseGlobalBrowserMcpSession(sessionId)
+      if (browserService.getSessionList().length === 0)
+        await disposeSharedBrowserScriptExecutionConnection()
+    })
+  })
   ipcMain.handle("browser:getDownloads", () => browserService.getDownloads())
   ipcMain.handle("browser:markDownloadsRead", () => browserService.markDownloadsRead())
   ipcMain.handle("browser:restoreDownloads", (_event, snapshot: BrowserDownloadsChangedPayload) =>
@@ -296,7 +330,8 @@ function registerBrowserCdpIpc({ ipcMain, disableAutomation }: BrowserIpcContext
 
 function registerBrowserCaptureIpc({ browserService, ipcMain }: BrowserIpcContext): void {
   ipcMain.handle("browser:captureScreenshot", (_event, options) =>
-    browserService.captureScreenshot({ fullPage: options?.fullPage === true, saveToDownloads: true })
+    browserService.forSession(options?.sessionId)
+      .captureScreenshot({ fullPage: options?.fullPage === true, saveToDownloads: true })
   )
 }
 

@@ -23,7 +23,7 @@ export async function listenWorkbenchBrowser(
   server.on("upgrade", (request, socket, head) => {
     if (
       request.headers.host !== endpoint.host ||
-      request.url !== endpoint.pathname ||
+      (!request.url?.startsWith(`${endpoint.pathname}/`) && request.url !== endpoint.pathname) ||
       request.headers.origin ||
       request.headers["sec-fetch-site"]
     ) {
@@ -31,7 +31,16 @@ export async function listenWorkbenchBrowser(
       return
     }
     sockets.handleUpgrade(request, socket, head, (ws) => {
-      const connection = service.getAutomationScope().connect()
+      const sessionId =
+        request.url === endpoint.pathname
+          ? undefined
+          : request.url!.slice(endpoint.pathname.length + 1)
+      if (sessionId && !/^[a-zA-Z0-9_-]{1,128}$/u.test(sessionId)) {
+        ws.close(1008)
+        return
+      }
+      const connection = (sessionId ? service.forSession(sessionId) : service)
+        .getAutomationScope().connect()
       connection.onmessage = (message) => {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message))
       }

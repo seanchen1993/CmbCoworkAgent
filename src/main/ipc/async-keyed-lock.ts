@@ -1,3 +1,5 @@
+/** Shared by Bot scope operations and Browser Panel session operations.
+ * Keep ordering and queue limits compatible with both independent callers. */
 export interface AsyncKeyedLockOptions {
   /** Queued callers per key, excluding the operation currently holding the key. */
   maxWaitersPerKey?: number

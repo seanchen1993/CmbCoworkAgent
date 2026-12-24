@@ -93,3 +93,27 @@ it("attaches the workbench first, excludes other scopes and releases only the cl
   worker.close()
   expect(profile.listenerCount("will-download")).toBe(0)
 })
+
+it("keeps same-URL pages in separate Panel CDP scopes", async () => {
+  const profile = new EventEmitter() as unknown as Session
+  const first = tab("thread-a-target")
+  const second = tab("thread-b-target")
+  const create = async (): Promise<WebContents> => { throw new Error("unused") }
+  const scopeA = new ElectronPageScope(() => profile, create, false, undefined, () => first.contents)
+  const scopeB = new ElectronPageScope(() => profile, create, false, undefined, () => second.contents)
+  scopeA.add(first.contents)
+  scopeB.add(second.contents)
+  const connectionA = scopeA.connect()
+  const connectionB = scopeB.connect()
+  const a = commands(connectionA)
+  const b = commands(connectionB)
+  await Promise.all([a.send("Target.setAutoAttach", { autoAttach: true }), b.send("Target.setAutoAttach", { autoAttach: true })])
+  expect((await a.send("Target.getTargets")).result.targetInfos.map((info: { targetId: string }) => info.targetId))
+    .toEqual(["thread-a-target"])
+  expect((await b.send("Target.getTargets")).result.targetInfos.map((info: { targetId: string }) => info.targetId))
+    .toEqual(["thread-b-target"])
+  expect((await a.send("Target.attachToTarget", { targetId: "thread-b-target" })).error)
+    .toBeDefined()
+  connectionA.close()
+  connectionB.close()
+})

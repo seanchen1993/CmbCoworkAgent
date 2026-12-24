@@ -1411,7 +1411,7 @@ interface ScopedMcpCapabilityService extends McpCapabilityService {
     idOrAlias: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
-    options?: { requireBrowserTarget: true }
+    options?: { requireBrowserTarget?: true; sessionId?: string }
   ): Promise<McpInvocationResult>
 }
 
@@ -1728,9 +1728,9 @@ export function createScopedMcpCapabilityService(
           ? AbortSignal.any([scopeSignal, callerSignal])
           : scopeSignal ?? callerSignal
       const invokeTool = (targetId: string, input: Record<string, unknown>) => {
-        if (!signal) return service.invoke(targetId, input)
+        if (!signal) return service.invoke(targetId, input, undefined, { sessionId: baseContext.threadId })
         signal.throwIfAborted()
-        return waitForAbort(service.invoke(targetId, input, signal), signal)
+        return waitForAbort(service.invoke(targetId, input, signal, { sessionId: baseContext.threadId }), signal)
       }
       const snapshot = await getScopedToolSnapshot(signal)
       signal?.throwIfAborted()

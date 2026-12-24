@@ -17,6 +17,7 @@ import {
   getBrowserScriptExecutionState
 } from "../../browser/record/common/browser-script-execution-service"
 import { extractScriptRecordingVariables } from "../../../shared/browser-script-recording"
+import { BROWSER_SESSION_ID } from "../../../shared/browser-types"
 
 type BrowserScriptLibraryEntry = Awaited<ReturnType<typeof listBrowserScriptLibraryEntries>>[number]
 
@@ -171,6 +172,7 @@ export async function createInAppBrowserTools(
         }
         const execution = executeRecordingScriptInBuiltinBrowser({
           script,
+          sessionId: context.threadId ?? BROWSER_SESSION_ID,
           fileName: resolvedFileName,
           label: entry.displayName,
           variableValues,
@@ -178,7 +180,9 @@ export async function createInAppBrowserTools(
           threadId: context.threadId
         })
         const cancel = () => {
-          void cancelRecordingScriptExecutionInBuiltinBrowser()
+          void cancelRecordingScriptExecutionInBuiltinBrowser(
+            context.threadId ?? BROWSER_SESSION_ID
+          )
         }
         context.abortSignal?.addEventListener("abort", cancel, { once: true })
         try {
@@ -214,6 +218,7 @@ export async function createInAppBrowserTools(
         context.abortSignal?.throwIfAborted()
         const service = getGlobalBrowserService()
         if (!service) throw new Error("内置浏览器服务不可用")
+        const targetService = service.forSession?.(context.threadId) ?? service
         await preparePlaywrightInAppBrowser({
           workspacePath: context.workspacePath,
           threadId: context.threadId,
@@ -223,7 +228,7 @@ export async function createInAppBrowserTools(
         context.abortSignal?.throwIfAborted()
         return JSON.stringify(
           await waitForAbort(
-            service.extractIframeInformation({
+            targetService.extractIframeInformation({
               maxTextCharsPerFrame,
               textOffset,
               linkOffset,
@@ -268,6 +273,7 @@ export async function createInAppBrowserTools(
         context.abortSignal?.throwIfAborted()
         const service = getGlobalBrowserService()
         if (!service) throw new Error("内置浏览器服务不可用")
+        const targetService = service.forSession?.(context.threadId) ?? service
         await preparePlaywrightInAppBrowser({
           workspacePath: context.workspacePath,
           threadId: context.threadId,
@@ -276,7 +282,8 @@ export async function createInAppBrowserTools(
         })
         context.abortSignal?.throwIfAborted()
         return JSON.stringify(
-          await waitForAbort(service.readWpsDocumentText(context.abortSignal), context.abortSignal)
+          await waitForAbort(
+            targetService.readWpsDocumentText(context.abortSignal), context.abortSignal)
         )
       },
       {

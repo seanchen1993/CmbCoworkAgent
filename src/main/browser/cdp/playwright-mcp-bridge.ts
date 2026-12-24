@@ -11,6 +11,8 @@ import {
 } from "../../../shared/browser-types"
 
 interface PlaywrightBrowserTargetService {
+  forSession?(sessionId?: string): PlaywrightBrowserTargetService
+  getSessionList?(): BrowserState[]
   getState(): BrowserState
   prepareTarget(options?: BrowserAttachOptions): Promise<BrowserState>
   requestPanel(
@@ -70,6 +72,8 @@ export async function preparePlaywrightInAppBrowser(options: {
   const service = options.service === undefined ? getGlobalBrowserService() : options.service
   if (!service) throw new Error("In-app browser service is unavailable")
 
+  const targetService = service.forSession?.(options.threadId) ?? service
+
   const cdpPort = getCurrentBrowserCdpPort()
   if (cdpPort === null) {
     throw new Error("Browser CDP endpoint is not configured")
@@ -79,14 +83,14 @@ export async function preparePlaywrightInAppBrowser(options: {
   // Closing uses the current target and leaves its workspace and panel owner intact.
   if (options.toolName !== "browser_close") {
     targetOptions.workspacePath = options.workspacePath
-    service.requestPanel(options.threadId)
+    targetService.requestPanel(options.threadId)
   }
 
   let timeout: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined
   try {
     await Promise.race([
-      service.prepareTarget(targetOptions),
+      targetService.prepareTarget(targetOptions),
       new Promise<never>((_, reject) => {
         timeout = setTimeout(() => {
           reject(new Error("内置浏览器未及时就绪，请稍后重试。"))
@@ -118,10 +122,11 @@ export function requestPlaywrightInAppBrowserPanelAfterInvoke(options: {
     options.browserService === undefined ? getGlobalBrowserService() : options.browserService
   if (!browserService) return
 
-  const state = browserService.getState()
+  const targetService = browserService.forSession?.(options.threadId) ?? browserService
+  const state = targetService.getState()
   if (!state.created) return
 
-  browserService.requestPanel(options.threadId)
+  targetService.requestPanel(options.threadId)
 }
 
 export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
@@ -162,8 +167,9 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
     }
     const service =
       options.browserService === undefined ? getGlobalBrowserService() : options.browserService
-    if (!service?.getState().created) throw new Error("内置浏览器尚未就绪")
-    service.requestPanel(options.threadId, undefined, false, { width, height })
+    const targetService = service?.forSession?.(options.threadId) ?? service
+    if (!targetService?.getState().created) throw new Error("内置浏览器尚未就绪")
+    targetService.requestPanel(options.threadId, undefined, false, { width, height })
     signal?.throwIfAborted()
     const text = `已将内置浏览器视口设置为 ${width} × ${height}。`
     return {
@@ -191,7 +197,8 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
     if (!result.isError && !result.fallbackCapabilityId) {
       const service =
         options.browserService === undefined ? getGlobalBrowserService() : options.browserService
-      service?.requestPanelClose?.(options.threadId)
+      const targetService = service?.forSession?.(options.threadId) ?? service
+      targetService?.requestPanelClose?.(options.threadId)
     }
   } else {
     requestPlaywrightInAppBrowserPanelAfterInvoke({

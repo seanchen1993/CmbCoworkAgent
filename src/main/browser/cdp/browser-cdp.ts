@@ -5,8 +5,8 @@ import { BUILTIN_BROWSER_LOG_PREFIX } from "../../../shared/browser-types"
 
 const workbenchPath = randomUUID()
 
-export function workbenchCdpUrl(port: number): string {
-  return `ws://127.0.0.1:${port}/${workbenchPath}`
+export function workbenchCdpUrl(port: number, sessionId?: string): string {
+  return `ws://127.0.0.1:${port}/${workbenchPath}${sessionId ? `/${encodeURIComponent(sessionId)}` : ""}`
 }
 const BROWSER_CDP_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[CDP]`
 export const BROWSER_CDP_PORT_MIN = 49_152

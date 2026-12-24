@@ -38,28 +38,33 @@ export function createBrowserApi() {
   return {
     attach: (options?: BrowserAttachOptions) =>
       ipcRenderer.invoke("browser:attach", options) as Promise<BrowserState>,
-    detach: () => ipcRenderer.invoke("browser:detach") as Promise<BrowserState>,
-    setBounds: (bounds: BrowserBounds, visible?: boolean) =>
-      ipcRenderer.invoke("browser:setBounds", bounds, visible) as Promise<BrowserState>,
+    detach: (sessionId?: string) => ipcRenderer.invoke("browser:detach", sessionId) as Promise<BrowserState>,
+    setBounds: (bounds: BrowserBounds, visible?: boolean, sessionId?: string) =>
+      ipcRenderer.invoke("browser:setBounds", bounds, visible, sessionId) as Promise<BrowserState>,
     setViewport: (update: BrowserViewportUpdate) =>
       ipcRenderer.invoke("browser:setViewport", update) as Promise<BrowserState>,
-    setZoomFactor: (zoomFactor: number) =>
-      ipcRenderer.invoke("browser:setZoomFactor", zoomFactor) as Promise<BrowserState>,
+    setZoomFactor: (zoomFactor: number, sessionId?: string) =>
+      ipcRenderer.invoke("browser:setZoomFactor", zoomFactor, sessionId) as Promise<BrowserState>,
     navigate: (url: string, options?: BrowserNavigateOptions) =>
       ipcRenderer.invoke("browser:navigate", url, options) as Promise<BrowserState>,
-    goBack: () => ipcRenderer.invoke("browser:goBack") as Promise<BrowserState>,
-    goForward: () => ipcRenderer.invoke("browser:goForward") as Promise<BrowserState>,
-    reload: () => ipcRenderer.invoke("browser:reload") as Promise<BrowserState>,
-    stop: () => ipcRenderer.invoke("browser:stop") as Promise<BrowserState>,
-    setConsoleExpanded: (viewportId: string, expanded: boolean) =>
-      ipcRenderer.invoke("browser:consoleExpanded", viewportId, expanded) as Promise<BrowserState>,
+    goBack: (sessionId?: string) => ipcRenderer.invoke("browser:goBack", sessionId) as Promise<BrowserState>,
+    goForward: (sessionId?: string) => ipcRenderer.invoke("browser:goForward", sessionId) as Promise<BrowserState>,
+    reload: (sessionId?: string) => ipcRenderer.invoke("browser:reload", sessionId) as Promise<BrowserState>,
+    stop: (sessionId?: string) => ipcRenderer.invoke("browser:stop", sessionId) as Promise<BrowserState>,
+    setConsoleExpanded: (viewportId: string, expanded: boolean, sessionId?: string) =>
+      ipcRenderer.invoke("browser:consoleExpanded", viewportId, expanded,
+        sessionId
+      ) as Promise<BrowserState>,
     onConsoleBatch: (callback: (batch: BrowserConsoleBatch) => void) => {
       const handler = (_: unknown, batch: BrowserConsoleBatch): void => callback(batch)
       ipcRenderer.on("browser:consoleBatch", handler)
       return () => { ipcRenderer.removeListener("browser:consoleBatch", handler) }
     },
-    clearConsole: () => ipcRenderer.invoke("browser:clearConsole") as Promise<BrowserState>,
-    getState: () => ipcRenderer.invoke("browser:getState") as Promise<BrowserState>,
+    clearConsole: (sessionId?: string) => ipcRenderer.invoke("browser:clearConsole", sessionId) as Promise<BrowserState>,
+    getState: (sessionId?: string) => ipcRenderer.invoke("browser:getState", sessionId) as Promise<BrowserState>,
+    listSessions: () => ipcRenderer.invoke("browser:listSessions") as Promise<BrowserState[]>,
+    closeSession: (sessionId: string) =>
+      ipcRenderer.invoke("browser:closeSession", sessionId) as Promise<void>,
     getDownloads: () =>
       ipcRenderer.invoke("browser:getDownloads") as Promise<BrowserDownloadsChangedPayload>,
     markDownloadsRead: () =>
@@ -130,8 +135,8 @@ export function createBrowserApi() {
         options
       ) as Promise<BrowserProfileImportResult>,
     disposeAllForRendererUnload: () => ipcRenderer.send("browser:disposeAllForRendererUnload"),
-    onState: (callback: (state: BrowserState) => void) => {
-      const channel = `browser:state:${BROWSER_SESSION_ID}`
+    onState: (callback: (state: BrowserState) => void, sessionId = BROWSER_SESSION_ID) => {
+      const channel = `browser:state:${sessionId}`
       const handler = (_: unknown, state: BrowserState): void => callback(state)
       ipcRenderer.on(channel, handler)
       return () => {

@@ -319,11 +319,18 @@ describe("Playwright MCP in-app browser bridge", () => {
     expect(requestPanel).toHaveBeenCalledWith("thread-1")
   })
 
-  it("reuses the shared BrowserView across thread IDs", async () => {
-    const getState = vi.fn().mockReturnValue(browserState(true))
-    const prepareTarget = vi.fn().mockResolvedValue(browserState(true))
-    const requestPanel = vi.fn()
-    const service = { getState, prepareTarget, requestPanel }
+  it("prepares each thread's own Browser Panel session", async () => {
+    const first = {
+      getState: vi.fn().mockReturnValue(browserState(true)),
+      prepareTarget: vi.fn().mockResolvedValue(browserState(true)),
+      requestPanel: vi.fn()
+    }
+    const second = { getState: vi.fn().mockReturnValue(browserState(true)), prepareTarget: vi.fn().mockResolvedValue(browserState(true)), requestPanel: vi.fn()
+    }
+    const service = {
+      ...first,
+      forSession: vi.fn((id?: string) => (id === "thread-a" ? first : second))
+    }
 
     await preparePlaywrightInAppBrowser({
       workspacePath: "/workspace-a",
@@ -336,16 +343,39 @@ describe("Playwright MCP in-app browser bridge", () => {
       service
     })
 
-    expect(prepareTarget).toHaveBeenNthCalledWith(1, {
+    expect(service.forSession).toHaveBeenCalledWith("thread-a")
+    expect(service.forSession).toHaveBeenCalledWith("thread-b")
+    expect(first.prepareTarget).toHaveBeenCalledWith({
       workspacePath: "/workspace-a",
       visible: false
     })
-    expect(prepareTarget).toHaveBeenNthCalledWith(2, {
+    expect(second.prepareTarget).toHaveBeenCalledWith({
       workspacePath: "/workspace-b",
       visible: false
     })
-    expect(requestPanel).toHaveBeenNthCalledWith(1, "thread-a")
-    expect(requestPanel).toHaveBeenNthCalledWith(2, "thread-b")
+    expect(first.requestPanel).toHaveBeenCalledWith("thread-a")
+    expect(second.requestPanel).toHaveBeenCalledWith("thread-b")
+  })
+
+  it("prepares the requested target when two Panel sessions are live", async () => {
+    const service = {
+      getState: vi.fn().mockReturnValue(browserState(true)),
+      getSessionList: () => [
+        { ...browserState(true), sessionId: "thread-a" },
+        { ...browserState(false), sessionId: "thread-b" }
+      ],
+      prepareTarget: vi.fn(),
+      requestPanel: vi.fn()
+    }
+    await expect(
+      preparePlaywrightInAppBrowser({
+        toolName: "browser_navigate",
+        workspacePath: "/workspace",
+        threadId: "thread-a",
+        service
+      })
+    ).resolves.toBeUndefined()
+    expect(service.prepareTarget).toHaveBeenCalledWith({ workspacePath: "/workspace", visible: false })
   })
 
   it("requests the Browser panel after a successful in-app browser tool invocation", () => {
@@ -440,6 +470,29 @@ describe("Playwright MCP in-app browser bridge", () => {
     expect(prepareTarget).not.toHaveBeenCalled()
     expect(invoke).toHaveBeenCalledTimes(1)
     expect(requestPanel).toHaveBeenCalledWith("thread-1")
+  })
+
+  it("allows a task-scoped managed action with two live Panel sessions", async () => {
+    const invoke = vi.fn().mockResolvedValue(mcpResult("ok"))
+    const first = browserState(true)
+    const second = { ...browserState(false), sessionId: "thread-2" }
+
+    await expect(
+      invokeMcpToolWithPlaywrightInAppBrowserSupport({
+        tool: inAppBrowserTool,
+        workspacePath: "/workspace",
+        threadId: "thread-1",
+        invoke,
+        browserService: {
+          getSessionList: () => [first, second],
+          getState: () => first,
+          prepareTarget: vi.fn(),
+          requestPanel: vi.fn()
+        },
+        prepareBeforeInvoke: false
+      })
+    ).resolves.toEqual(mcpResult("ok"))
+    expect(invoke).toHaveBeenCalledOnce()
   })
 
   it("invokes a managed browser action once and preserves its explicit tab selection", async () => {

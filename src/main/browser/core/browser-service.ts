@@ -29,6 +29,7 @@ import {
   markNextScriptNavigationExplicit,
   recordScriptNavigation
 } from "../record/script-record/script-recording-service"
+import { getBrowserScriptExecutionState } from "../record/common/browser-script-execution-service"
 import type {
   BrowserAttachOptions,
   BrowserBounds,
@@ -56,6 +57,8 @@ import { getBuiltinBrowserSession } from "./browser-profile-session"
 import { captureFullPagePng } from "./capture-web-page"
 import { readWpsDocumentText } from "./wps-document"
 import { browserResources } from "./browser-resources"
+import { AsyncKeyedLock } from "../../ipc/async-keyed-lock"
+import { releaseGlobalBrowserMcpSession } from "../../mcp/capability-service"
 import { canParkWorkbenchPage, restorableBrowserUrl } from "./page-retention"
 
 const MAX_BROWSER_CONSOLE_ENTRIES = 200
@@ -70,6 +73,7 @@ const MAX_EXTRACTED_IFRAME_LINKS = 100
 // this handshake long enough for the renderer's stabilized viewport syncs.
 const VIEWPORT_SYNC_TIMEOUT_MS = 10_000
 const configuredDownloadSessions = new WeakSet<Session>()
+const configuredGuardSessions = new WeakMap<Session, { root: BrowserService }>()
 
 /**
  * Device preview scale is a renderer layout detail, not part of the recorded
@@ -115,13 +119,13 @@ export function resolveAvailableBrowserDownloadPath(
 
 function configureAutomaticBrowserDownloads(
   browserSession: Session,
-  onDownloadChanged: (record: BrowserDownloadRecord, completed: boolean) => void
+  onDownloadChanged: (record: BrowserDownloadRecord, completed: boolean, sourceId?: number) => void
 ): void {
   if (configuredDownloadSessions.has(browserSession)) return
   configuredDownloadSessions.add(browserSession)
   const activePaths = new Set<string>()
 
-  browserSession.on("will-download", (event, item) => {
+  browserSession.on("will-download", (event, item, source) => {
     if (event.defaultPrevented) return
     const savePath = resolveAvailableBrowserDownloadPath(
       app.getPath("downloads"),
@@ -137,12 +141,12 @@ function configureAutomaticBrowserDownloads(
       status: "progressing",
       startedAt: new Date().toISOString()
     }
-    onDownloadChanged(record, false)
+    onDownloadChanged(record, false, source?.id)
     item.once("done", (_doneEvent, state) => {
       activePaths.delete(savePath)
       record.status = state
       record.endedAt = new Date().toISOString()
-      onDownloadChanged(record, state === "completed")
+      onDownloadChanged(record, state === "completed", source?.id)
       if (state === "completed") {
         console.log(`${BROWSER_SERVICE_LOG_PREFIX} Download saved to ${savePath}.`)
       } else {
@@ -519,12 +523,120 @@ export class BrowserService {
   private activity = 0
   private consoleEpoch = 0
   private consoleExpanded = false
+  private readonly sessions = new Map<string, BrowserService>()
+  private readonly deletedSessions = new Set<string>()
+  private nextSessionGeneration = 0
+  private readonly sessionGeneration: number
+  private readonly sessionOperations = new AsyncKeyedLock({
+    maxWaitersPerKey: 16,
+    label: "Browser Panel session"
+  })
+  private visibleSessionId: string | null = null
+  private readonly root: BrowserService
 
   constructor(
     private readonly getMainWindow: () => BrowserWindow | null,
     private readonly replaying: () => boolean = () => false,
-    private readonly idleMs = 15 * 60_000
-  ) {}
+    private readonly idleMs = 15 * 60_000,
+    private readonly browserSessionId = BROWSER_SESSION_ID,
+    root?: BrowserService
+  ) {
+    this.root = root ?? this
+    this.sessionGeneration = root ? ++root.nextSessionGeneration : 0
+    if (!root) this.sessions.set(BROWSER_SESSION_ID, this)
+  }
+
+  forSession(sessionId = BROWSER_SESSION_ID): BrowserService {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/u.test(sessionId)) throw new Error("Invalid Browser session ID")
+    const root = this.root
+    if (root.deletedSessions.has(sessionId)) throw new Error("Browser session belongs to a deleted task")
+    let service = root.sessions.get(sessionId)
+    if (!service) {
+      service = new BrowserService(root.getMainWindow, root.replaying, root.idleMs, sessionId, root)
+      root.sessions.set(sessionId, service)
+    }
+    return service
+  }
+
+  getExistingSession(sessionId: string): BrowserService | undefined {
+    return this.root.sessions.get(sessionId)
+  }
+
+  withSessionOperation<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+    return this.root.sessionOperations.withKey(sessionId, async () => {
+      if (this.root.deletedSessions.has(sessionId)) throw new Error("Browser session belongs to a deleted task")
+      return operation()
+    }).finally(() => {
+      this.root.sessions.get(sessionId)?.cleanupEmptySession()
+    })
+  }
+
+  async closeDeletedSession(sessionId: string, stopAutomation: () => Promise<void>): Promise<void> {
+    const root = this.root
+    root.deletedSessions.add(sessionId)
+    await root.sessionOperations.withKey(sessionId, async () => {
+      try {
+        await stopAutomation()
+      } finally {
+        try {
+          root.closeSession(sessionId, true)
+        } finally {
+          await releaseGlobalBrowserMcpSession(sessionId)
+        }
+      }
+    })
+  }
+
+  private cleanupEmptySession(): void {
+    const root = this.root
+    if (this === root || this.activeSession || this.activity ||
+        root.sessionOperations.has(this.browserSessionId) ||
+        root.sessions.get(this.browserSessionId) !== this) return
+    if (this.parked && !this.automationScope) return
+    for (const client of this.automationScope?.clients ?? []) client.close()
+    this.automationScope = undefined
+    if (!this.parked) {
+      root.sessions.delete(this.browserSessionId)
+      if (root.visibleSessionId === this.browserSessionId) root.visibleSessionId = null
+    }
+    void releaseGlobalBrowserMcpSession(this.browserSessionId).catch((error) => {
+      console.warn("[Browser] Could not release the empty session's MCP client", error)
+    })
+  }
+
+  getSessionList(): BrowserState[] {
+    for (const service of this.root.sessions.values()) service.cleanupEmptySession()
+    return [...this.root.sessions.values()]
+      .filter((service) => service.activeSession || service.parked)
+      .map((service) => service.getState())
+  }
+
+  closeSession(sessionId: string, force = false): void {
+    const root = this.root
+    const service = root.sessions.get(sessionId)
+    if (!service) return
+    if (!force && service.activeDownloads.size > 0)
+      throw new Error("浏览器会话仍有下载正在进行，请完成后再关闭")
+    service.detach()
+    if (service !== root) {
+      for (const client of service.automationScope?.clients ?? []) client.close()
+    }
+    if (service !== root) root.sessions.delete(sessionId)
+    if (root.visibleSessionId === sessionId) root.visibleSessionId = null
+  }
+
+  private selectVisibleSession(): void {
+    const root = this.root
+    if (root.visibleSessionId === this.browserSessionId) return
+    const previous = root.visibleSessionId ? root.sessions.get(root.visibleSessionId) : undefined
+    const old = previous?.getActiveSession()
+    if (old) {
+      old.view.setVisible(false)
+      previous?.scheduleIdle(old)
+      previous?.emitState()
+    }
+    root.visibleSessionId = this.browserSessionId
+  }
 
   beginAutomation(): () => void {
     this.activity++
@@ -535,20 +647,43 @@ export class BrowserService {
       finished = true
       this.activity--
       if (!this.activity && this.activeSession) this.scheduleIdle(this.activeSession)
+      if (!this.activity) this.cleanupEmptySession()
     }
   }
 
   private busy(): boolean {
-    const status = getScriptRecording().status
+    const recording = getScriptRecording()
+    const status =
+      recording.sessionId === this.browserSessionId ||
+      (!recording.sessionId && this.browserSessionId === BROWSER_SESSION_ID)
+        ? recording.status
+        : "idle"
+    const execution = getBrowserScriptExecutionState()
+    const replayingThisSession =
+      execution.status === "running" &&
+      (execution.sessionId ?? BROWSER_SESSION_ID) === this.browserSessionId
+    const downloadsBusy =
+      this === this.root
+        ? this.downloadRecords.some(
+            (record) =>
+              record.status === "progressing" &&
+              (record.sessionId ?? BROWSER_SESSION_ID) === BROWSER_SESSION_ID
+          )
+        : this.activeDownloads.size > 0
     return !!(this.activity || this.automationWindows.size || this.pendingDeviceViewport ||
-      this.replaying() || status === "recording" || status === "paused" ||
-      this.activeDownloads.size)
+      replayingThisSession || status === "recording" || status === "paused" ||
+      downloadsBusy
+    )
   }
 
   canReleaseAutomation(): boolean {
     const current = this.getWebContents()
     return !this.busy() && (!current || (!current.isLoading() && current.getURL() === "about:blank" &&
       !current.navigationHistory.canGoBack() && !current.navigationHistory.canGoForward()))
+  }
+
+  canRetireIdleConnection(): boolean {
+    return !this.busy()
   }
 
   private cancelIdle(session: BrowserSession): void {
@@ -632,6 +767,7 @@ export class BrowserService {
   }
 
   getDownloads(): BrowserDownloadsChangedPayload {
+    if (this !== this.root) return this.root.getDownloads()
     return {
       records: this.downloadRecords.map((record) => ({ ...record })),
       hasUnreadCompleted: this.hasUnreadCompletedDownload
@@ -639,11 +775,13 @@ export class BrowserService {
   }
 
   markDownloadsRead(): BrowserDownloadsChangedPayload {
+    if (this !== this.root) return this.root.markDownloadsRead()
     this.hasUnreadCompletedDownload = false
     return this.getDownloads()
   }
 
   restoreDownloads(snapshot: BrowserDownloadsChangedPayload): BrowserDownloadsChangedPayload {
+    if (this !== this.root) return this.root.restoreDownloads(snapshot)
     const downloadsDirectory = resolve(this.getDownloadDirectory())
     const restored = Array.isArray(snapshot.records)
       ? snapshot.records.flatMap((candidate) => {
@@ -695,6 +833,15 @@ export class BrowserService {
   }
 
   private updateDownload(record: BrowserDownloadRecord, completed: boolean): void {
+    if (this !== this.root) {
+      this.root.updateDownload(record, completed)
+      return
+    }
+    const owner = record.sessionId && this.sessions.get(record.sessionId)
+    if (owner && owner !== this) {
+      if (record.status === "progressing") owner.activeDownloads.add(record.id)
+      else owner.activeDownloads.delete(record.id)
+    }
     if (record.status === "progressing") this.activeDownloads.add(record.id)
     else this.activeDownloads.delete(record.id)
     const index = this.downloadRecords.findIndex((candidate) => candidate.id === record.id)
@@ -729,6 +876,8 @@ export class BrowserService {
       const window = this.getMainWindow()
       if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
       window.webContents.send("browser:consoleBatch", {
+        sessionId: session.id,
+        sessionGeneration: this.sessionGeneration,
         epoch: session.consoleEpoch,
         count,
         expanded: this.consoleExpanded,
@@ -779,7 +928,7 @@ export class BrowserService {
   }
 
   attach(options: BrowserAttachOptions = {}): BrowserState {
-    const sessionId = BROWSER_SESSION_ID
+    const sessionId = this.browserSessionId
     const window = this.getUsableWindow()
 
     const existingSession = this.getActiveSession()
@@ -789,7 +938,9 @@ export class BrowserService {
     }
     if (!existingSession && options.deferBlank && !options.initialUrl &&
         !this.pendingDeviceViewport && options.visible === false) {
-      const state = { ...this.getState(), created: true }
+      const state = { ...this.getState(), created: true,
+        workspacePath: options.workspacePath ?? parked?.options.workspacePath ?? null
+      }
       const sameOwner = parked?.options.viewportId === options.viewportId
       this.parked = {
         history: parked?.history,
@@ -800,10 +951,12 @@ export class BrowserService {
         options: { workspacePath: options.workspacePath, viewportId: options.viewportId },
         state
       }
+      if (options.viewportId || options.visible !== false) this.selectVisibleSession()
       return state
     }
     const session = this.ensureActiveSession(sessionId, options.workspacePath === undefined
       ? parked?.options.workspacePath : options.workspacePath)
+    if (options.viewportId || options.visible !== false) this.selectVisibleSession()
     this.cancelIdle(session)
     if (parked) {
       session.viewportId = parked.options.viewportId ?? null
@@ -921,7 +1074,7 @@ export class BrowserService {
   }
 
   detach(): BrowserState {
-    const sessionId = BROWSER_SESSION_ID
+    const sessionId = this.browserSessionId
     // detach is the explicit "back to home" transition. A replay can be
     // cancelled before the renderer acknowledges its requested device viewport;
     // do not let that stale request reopen the device toolbar after home is
@@ -941,7 +1094,7 @@ export class BrowserService {
   }
 
   setBounds(bounds: BrowserBounds, visible = true, emitState = true): BrowserState {
-    const sessionId = BROWSER_SESSION_ID
+    const sessionId = this.browserSessionId
     if (this.parked) {
       this.parked.bounds = bounds
       if (!visible || !this.parked.history) return this.getState()
@@ -954,6 +1107,7 @@ export class BrowserService {
       )
       return this.getState()
     }
+    if (visible) this.selectVisibleSession()
 
     const nextBounds = normalizeBounds(bounds)
     const nextVisible = visible && nextBounds.width > 0 && nextBounds.height > 0
@@ -991,7 +1145,7 @@ export class BrowserService {
       this.parked.state.zoomFactor = normalizeZoomFactor(zoomFactor)
       return this.getState()
     }
-    const sessionId = BROWSER_SESSION_ID
+    const sessionId = this.browserSessionId
     const session = this.getActiveSession()
     if (!session) {
       console.warn(
@@ -1105,7 +1259,7 @@ export class BrowserService {
     options: BrowserNavigateOptions = {},
     recordNavigation = true
   ): Promise<BrowserState> {
-    const sessionId = BROWSER_SESSION_ID
+    const sessionId = this.browserSessionId
     const waking = !!this.parked
     if (this.parked) this.attach({ ...this.parked.options, visible: false })
     const session = this.getActiveSession()
@@ -1140,7 +1294,7 @@ export class BrowserService {
       // Record the user-issued navigation before awaiting Chromium. loadURL may
       // reject with ERR_ABORTED for redirects or a superseding navigation even
       // though this is still a real, replayable user action.
-      if (recordNavigation) recordScriptNavigation(url, "explicit")
+      if (recordNavigation) recordScriptNavigation(url, "explicit", this.browserSessionId)
       await session.view.webContents.loadURL(url)
     } catch (error) {
       // A following navigate call or an HTTP redirect can cancel the previous
@@ -1159,7 +1313,9 @@ export class BrowserService {
   goBack(): BrowserState {
     const history = this.getActiveSession()?.view.webContents.navigationHistory
     if (history?.canGoBack()) {
-      markNextScriptNavigationExplicit(history.getEntryAtIndex(history.getActiveIndex() - 1)?.url)
+      markNextScriptNavigationExplicit(history.getEntryAtIndex(history.getActiveIndex() - 1)?.url,
+        this.browserSessionId
+      )
       history.goBack()
     }
     return this.getState()
@@ -1168,7 +1324,9 @@ export class BrowserService {
   goForward(): BrowserState {
     const history = this.getActiveSession()?.view.webContents.navigationHistory
     if (history?.canGoForward()) {
-      markNextScriptNavigationExplicit(history.getEntryAtIndex(history.getActiveIndex() + 1)?.url)
+      markNextScriptNavigationExplicit(history.getEntryAtIndex(history.getActiveIndex() + 1)?.url,
+        this.browserSessionId
+      )
       history.goForward()
     }
     return this.getState()
@@ -1178,7 +1336,7 @@ export class BrowserService {
     const session = this.getActiveSession()
     if (session) {
       const webContents = session.view.webContents
-      markNextScriptNavigationExplicit(webContents.getURL())
+      markNextScriptNavigationExplicit(webContents.getURL(), this.browserSessionId)
       webContents.reload()
     }
     return this.getState()
@@ -1224,7 +1382,8 @@ export class BrowserService {
       const now = new Date().toISOString()
       this.updateDownload({
         id: `browser-screenshot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        fileName: basename(savePath),
+          sessionId: this.browserSessionId,
+          fileName: basename(savePath),
         savePath,
         status: "completed",
         startedAt: now,
@@ -1315,6 +1474,7 @@ export class BrowserService {
     }
     const window = this.getUsableWindow()
     window.webContents.send(BROWSER_PANEL_REQUEST_CHANNEL, {
+      sessionId: this.browserSessionId,
       threadId,
       panelWidth,
       deviceViewport,
@@ -1330,11 +1490,13 @@ export class BrowserService {
 
   getState(): BrowserState {
     if (this.parked) return { ...this.parked.state, pendingDeviceViewport: this.pendingDeviceViewport }
-    const sessionId = BROWSER_SESSION_ID
+    const sessionId = this.browserSessionId
     const session = this.getActiveSession()
     if (!session) {
       return {
         sessionId,
+        sessionGeneration: this.sessionGeneration,
+        workspacePath: null,
         url: "",
         title: "",
         isLoading: false,
@@ -1343,6 +1505,7 @@ export class BrowserService {
         zoomFactor: 1,
         visible: false,
         created: false,
+        busy: false,
         consoleEntries: [],
         pendingDeviceViewport: this.pendingDeviceViewport
       }
@@ -1352,6 +1515,8 @@ export class BrowserService {
     const isDestroyed = webContents.isDestroyed()
     return {
       sessionId,
+      sessionGeneration: this.sessionGeneration,
+      workspacePath: session.workspacePath,
       url: isDestroyed ? "" : webContents.getURL(),
       documentGeneration: session.documentGeneration,
       title: isDestroyed ? "" : webContents.getTitle(),
@@ -1361,6 +1526,7 @@ export class BrowserService {
       zoomFactor: session.userZoomFactor,
       visible: session.view.getVisible(),
       created: true,
+      busy: this.busy(),
       consoleEpoch: session.consoleEpoch,
       consoleCount: session.consoleEntries.length,
       consoleEntries: session.consoleEntries.slice(this.consoleExpanded ? 0 : -1),
@@ -1374,6 +1540,24 @@ export class BrowserService {
   }
 
   getAutomationScope(): ElectronPageScope {
+    if (this !== this.root) {
+      if (this.automationScope) return this.automationScope
+    const scope = new ElectronPageScope(
+        getBuiltinBrowserSession,
+        async (url) => {
+          await this.prepareTarget()
+          if (url !== "about:blank") await this.navigate(url)
+          return this.requireSession().view.webContents
+        },
+        false,
+        undefined,
+        () => this.getWebContents()
+      )
+      this.automationScope = scope
+      const current = this.getWebContents()
+      if (current) scope.add(current)
+      return scope
+    }
     if (this.automationScope) return this.automationScope
     const scope: ElectronPageScope = new ElectronPageScope(
       getBuiltinBrowserSession,
@@ -1432,7 +1616,10 @@ export class BrowserService {
         this.configureSessionGuards(profile)
         return profile
       },
-      () => this.getWebContents()
+      () =>
+        (this.visibleSessionId
+          ? this.sessions.get(this.visibleSessionId)?.getWebContents()
+          : null) ?? this.getWebContents()
     )
     this.automationScope = scope
     const current = this.getWebContents()
@@ -1454,6 +1641,19 @@ export class BrowserService {
   }
 
   disposeAll(): string | null {
+    if (this !== this.root) {
+      for (const client of this.automationScope?.clients ?? []) client.close()
+    }
+    if (this === this.root) {
+      for (const service of this.sessions.values()) {
+        if (service !== this) service.disposeAll()
+      }
+      this.sessions.clear()
+      this.sessions.set(BROWSER_SESSION_ID, this)
+      this.visibleSessionId = null
+      for (const client of this.automationScope?.clients ?? []) client.close()
+      for (const window of this.automationWindows) if (!window.isDestroyed()) window.destroy()
+    }
     this.parked = undefined
     const disposedSessionId = this.disposeActiveSession()
     if (disposedSessionId) this.emitState(disposedSessionId)
@@ -1464,6 +1664,7 @@ export class BrowserService {
     sessionId: string,
     workspacePath: string | null | undefined
   ): BrowserSession {
+    if (this.root.deletedSessions.has(sessionId)) throw new Error("Browser session belongs to a deleted task")
     const existing = this.getActiveSession()
     if (existing) {
       if (workspacePath !== undefined) existing.workspacePath = workspacePath
@@ -1471,6 +1672,7 @@ export class BrowserService {
     }
 
     const parked = this.parked
+    browserResources.checkCapacity()
     const view = new WebContentsView({
       webPreferences: {
         session: getBuiltinBrowserSession(),
@@ -1484,9 +1686,14 @@ export class BrowserService {
     view.webContents.once("destroyed", browserResources.trackPage())
     view.setBackgroundColor("#ffffff")
     view.setVisible(false)
-    configureAutomaticBrowserDownloads(view.webContents.session, (record, completed) =>
-      this.updateDownload(record, completed)
-    )
+    configureAutomaticBrowserDownloads(view.webContents.session, (record, completed, sourceId) => {
+      if (!record.sessionId) {
+        const owner =
+          sourceId === undefined ? undefined : this.root.findSessionByWebContentsId(sourceId)
+        record.sessionId = owner?.id
+      }
+      this.root.updateDownload(record, completed)
+    })
 
     const session: BrowserSession = {
       id: sessionId,
@@ -1498,7 +1705,7 @@ export class BrowserService {
       nextConsoleEntryId: 1,
       consoleEpoch: ++this.consoleEpoch,
       lastSentConsoleId: 0,
-      documentGeneration: ++this.documentGeneration,
+      documentGeneration: ++this.root.documentGeneration,
       viewportRevision: 0,
       viewportId: null,
       userZoomFactor: 1,
@@ -1508,8 +1715,9 @@ export class BrowserService {
 
     this.parked = undefined
     this.activeSession = session
-    this.automationScope?.add(view.webContents)
-    this.configureSessionGuards(view.webContents.session)
+    if (this === this.root) this.root.automationScope?.add(view.webContents)
+    if (this !== this.root) this.automationScope?.add(view.webContents)
+    this.root.configureSessionGuards(view.webContents.session)
     this.bindWebContentsEvents(session)
     if (parked?.history) {
       session.restoring = true
@@ -1554,6 +1762,7 @@ export class BrowserService {
         }
         this.activeSession = null
         this.emitState(session.id)
+        this.cleanupEmptySession()
       }
     })
     const emit = (): void => this.emitState(session.id)
@@ -1566,7 +1775,7 @@ export class BrowserService {
 
     webContents.on("did-start-navigation", (event) => {
       if (!event.isMainFrame) return
-      session.documentGeneration = ++this.documentGeneration
+      session.documentGeneration = ++this.root.documentGeneration
       if (!event.isSameDocument) session.documentHttpStatus = undefined
       emit()
     })
@@ -1607,12 +1816,12 @@ export class BrowserService {
       if (permissionError) {
         session.error = permissionError
       }
-      recordScriptNavigation(url, "implicit")
+      recordScriptNavigation(url, "implicit", this.browserSessionId)
       emit()
     })
     webContents.on("did-navigate-in-page", (_event, _url, isMainFrame) => {
       if (isMainFrame) {
-        recordScriptNavigation(webContents.getURL(), "implicit")
+        recordScriptNavigation(webContents.getURL(), "implicit", this.browserSessionId)
         emit()
       }
     })
@@ -1655,18 +1864,31 @@ export class BrowserService {
   }
 
   private configureSessionGuards(electronSession: Session): void {
+    const existing = configuredGuardSessions.get(electronSession)
+    if (existing) {
+      existing.root = this.root
+      return
+    }
+    const guard = { root: this.root }
+    configuredGuardSessions.set(electronSession, guard)
     electronSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
       callback(false)
     })
     const documents: Electron.WebRequestFilter = { urls: ["http://*/*", "https://*/*"], types: ["mainFrame"] }
     // A POST followed by a GET redirect is still a submitted form.
-    electronSession.webRequest.onBeforeRedirect(documents, details => {
-      const session = this.activeSession
+    electronSession.webRequest.onBeforeRedirect(documents, (details) => {
+      const session =
+        details.webContentsId === undefined
+          ? undefined
+          : guard.root.findSessionByWebContentsId(details.webContentsId)
       if (session && session.view.webContents.id === details.webContentsId && details.method !== "GET")
         session.unsafeHistory = true
     })
-    electronSession.webRequest.onCompleted(documents, details => {
-      const session = this.activeSession
+    electronSession.webRequest.onCompleted(documents, (details) => {
+      const session =
+        details.webContentsId === undefined
+          ? undefined
+          : guard.root.findSessionByWebContentsId(details.webContentsId)
       if (!session || session.view.webContents.id !== details.webContentsId) return
       if (details.method !== "GET") session.unsafeHistory = true
       if (details.method === "GET" && details.statusCode >= 200 && details.statusCode < 300)
@@ -1675,18 +1897,35 @@ export class BrowserService {
     electronSession.webRequest.onBeforeRequest({ urls: ["file://*/*"] }, (details, callback) => {
       const permissionError = getUrlPermissionError(
         details.url,
-        this.activeSession?.workspacePath ?? null
+        (details.webContentsId === undefined
+          ? undefined
+          : guard.root.findSessionByWebContentsId(details.webContentsId)
+        )?.workspacePath ?? null
       )
       callback({ cancel: Boolean(permissionError) })
     })
   }
 
-  private emitState(sessionId = BROWSER_SESSION_ID): void {
+  private emitState(sessionId = this.browserSessionId): void {
+    if (this.root.sessions.get(this.browserSessionId) !== this) return
     const payload = this.getState()
     for (const window of BrowserWindow.getAllWindows()) {
       if (window.isDestroyed() || window.webContents.isDestroyed()) continue
       window.webContents.send(getChannel(sessionId), payload)
     }
+  }
+
+  private findSessionByWebContentsId(contentsId: number): BrowserSession | undefined {
+    for (const service of this.root.sessions.values()) {
+      const session = service.activeSession
+      if (
+        session &&
+        !session.view.webContents.isDestroyed() &&
+        session.view.webContents.id === contentsId
+      )
+        return session
+    }
+    return undefined
   }
 
   private getUsableWindow(): BrowserWindow {
@@ -1727,8 +1966,6 @@ export class BrowserService {
   }
 
   private disposeActiveSession(): string | null {
-    for (const client of this.automationScope?.clients ?? []) client.close()
-    for (const window of this.automationWindows) if (!window.isDestroyed()) window.destroy()
     const session = this.activeSession
     if (!session) return null
 

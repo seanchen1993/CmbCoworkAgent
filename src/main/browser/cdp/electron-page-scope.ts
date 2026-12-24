@@ -1,3 +1,5 @@
+/** CDP transport shared by Bot and Browser Panel, with separate page scopes.
+ * Target discovery or attachment changes must be checked against both callers. */
 import { randomUUID } from "node:crypto"
 import { copyFile } from "node:fs/promises"
 import { join } from "node:path"

@@ -5,20 +5,24 @@ import { resolveBundledPlaywrightMcpCliPath } from "../browser/cdp/browser-playw
 import type { McpConnectorConfig } from "../types"
 import {
   closeGlobalMcpCapabilityService,
-  getGlobalMcpCapabilityService
+  getGlobalMcpCapabilityService,
+  releaseGlobalBrowserMcpSession
 } from "./capability-service"
 import { createEagerMcpTool } from "./langchain-tool"
 
 const mocks = vi.hoisted(() => ({
   connectors: [] as McpConnectorConfig[],
   getClient: vi.fn(),
+  configs: [] as Array<Record<string, unknown>>,
   close: vi.fn(async () => {}),
   initialize: vi.fn<(keys: string[]) => Promise<void>>().mockResolvedValue(undefined)
 }))
 
 vi.mock("@langchain/mcp-adapters", () => ({
   MultiServerMCPClient: class {
-    constructor(private options: { mcpServers: Record<string, unknown> }) {}
+    constructor(private options: { mcpServers: Record<string, unknown> }) {
+      mocks.configs.push(options.mcpServers)
+    }
     initializeConnections() {
       return mocks.initialize(Object.keys(this.options.mcpServers))
     }
@@ -59,6 +63,39 @@ afterEach(async () => {
   mocks.connectors = []
   vi.clearAllMocks()
   mocks.getClient.mockReset()
+  mocks.configs.length = 0
+})
+
+it("uses a separate scoped MCP transport for each task", async () => {
+  const finishA = vi.fn()
+  const finishB = vi.fn()
+  const beginA = vi.fn(() => finishA)
+  const beginB = vi.fn(() => finishB)
+  setGlobalBrowserService({
+    forSession: (id: string) => ({ beginAutomation: id === "thread-a" ? beginA : beginB })
+  } as unknown as BrowserService)
+  mocks.connectors = [managed]
+  mocks.getClient.mockImplementation(server)
+  const service = getGlobalMcpCapabilityService()
+  await service.invoke(tabs, {}, undefined, { sessionId: "thread-a" })
+  await service.invoke(tabs, {}, undefined, { sessionId: "thread-b" })
+  await service.invoke(tabs, {}, undefined, { sessionId: "thread-a" })
+  const endpoints = mocks.configs.map((config) =>
+    (config.managed as { args: string[] }).args.find((arg) => arg.startsWith("--cdp-endpoint="))
+  )
+  expect(endpoints).toEqual([
+    "--cdp-endpoint=ws://127.0.0.1:1234/workbench/thread-a",
+    "--cdp-endpoint=ws://127.0.0.1:1234/workbench/thread-b"
+  ])
+  expect(beginA).toHaveBeenCalledTimes(2)
+  expect(beginB).toHaveBeenCalledOnce()
+  expect(finishA).toHaveBeenCalledTimes(2)
+  expect(finishB).toHaveBeenCalledOnce()
+
+  await releaseGlobalBrowserMcpSession("thread-a")
+  await service.invoke(tabs, {}, undefined, { sessionId: "thread-a" })
+  expect(mocks.configs).toHaveLength(3)
+  expect(mocks.close).toHaveBeenCalledOnce()
 })
 
 it("retires only the idle bundled transport and reconnects once without losing its catalog", async () => {
@@ -81,6 +118,25 @@ it("retires only the idle bundled transport and reconnects once without losing i
   await Promise.all([service.invoke(tabs, {}), service.invoke(tabs, {})])
   expect(mocks.getClient).toHaveBeenCalledTimes(2)
   expect(finish).toHaveBeenCalledTimes(3)
+})
+
+it("retires a task transport using that task's idle state", async () => {
+  vi.useFakeTimers()
+  const rootIdle = vi.fn(() => false)
+  const taskIdle = vi.fn(() => true)
+  setGlobalBrowserService({
+    forSession: () => ({ beginAutomation: () => vi.fn() }),
+    getExistingSession: () => ({ canRetireIdleConnection: taskIdle }),
+    canReleaseAutomation: rootIdle
+  } as unknown as BrowserService)
+  mocks.connectors = [managed]
+  mocks.getClient.mockImplementation(server)
+  const service = getGlobalMcpCapabilityService()
+  await service.invoke(tabs, {}, undefined, { sessionId: "thread-a" })
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(taskIdle).toHaveBeenCalledOnce()
+  expect(rootIdle).not.toHaveBeenCalled()
+  expect(mocks.close).toHaveBeenCalledOnce()
 })
 
 it("does not disconnect an in-flight call, even across multiple idle windows", async () => {

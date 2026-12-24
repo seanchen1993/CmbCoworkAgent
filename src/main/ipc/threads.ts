@@ -90,6 +90,7 @@ import {
   type ThreadSummaryRow
 } from "../db"
 import { isSqliteRecoveryFamilyAbsent } from "../db/sqlite-recovery-family"
+import { closeDeletedBrowserPanelSession } from "../browser/core/browser-session-lifecycle"
 import { listRegisteredSqliteQuarantineArtifacts } from "../utils/sqlite-durable-file"
 import {
   withCheckpointer,
@@ -4693,6 +4694,11 @@ export function registerThreadHandlers(
       } catch (error) {
         if (!deletedSideThreadIds?.length) throw error
         return { deletedSideThreadIds, deletionError: error instanceof Error ? error.message : String(error) }
+      }
+      try {
+        await closeDeletedBrowserPanelSession(threadId)
+      } catch (error) {
+        console.warn("[Threads] Could not close deleted Browser Panel session", error)
       }
       return deletedSideThreadIds?.length ? { deletedSideThreadIds } : undefined
     }

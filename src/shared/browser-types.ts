@@ -17,10 +17,12 @@ export interface BrowserDeviceSize {
 }
 
 export interface BrowserRecordingEnvironment {
+  sessionId?: BrowserSessionId
   deviceViewport?: BrowserDeviceSize
 }
 
 export interface BrowserViewportUpdate {
+  sessionId?: BrowserSessionId
   /** Identifies the mounted panel that owns this viewport update. */
   viewportId: string
   revision: number
@@ -41,6 +43,8 @@ export interface BrowserConsoleEntry {
 }
 
 export interface BrowserConsoleBatch {
+  sessionId?: BrowserSessionId
+  sessionGeneration?: number
   epoch: number
   count: number
   entries: BrowserConsoleEntry[]
@@ -49,6 +53,8 @@ export interface BrowserConsoleBatch {
 
 export interface BrowserState {
   sessionId: string
+  workspacePath?: string | null
+  sessionGeneration?: number
   documentGeneration?: number
   url: string
   title: string
@@ -58,6 +64,7 @@ export interface BrowserState {
   zoomFactor: number
   visible: boolean
   created: boolean
+  busy?: boolean
   consoleEntries: BrowserConsoleEntry[]
   consoleEpoch?: number
   consoleCount?: number
@@ -65,9 +72,10 @@ export interface BrowserState {
   error?: string
 }
 
-/** The app owns one BrowserView shared by every thread. */
+/** Legacy Browser Panel session used when callers omit a session ID. */
 export const BUILTIN_BROWSER_LOG_PREFIX = "[内置浏览器]"
 export const BROWSER_SESSION_ID = "app-browser"
+export type BrowserSessionId = string
 export const BROWSER_PANEL_REQUEST_CHANNEL = "browser:panel-request"
 export const BROWSER_PANEL_CLOSE_REQUEST_CHANNEL = "browser:panel-close-request"
 export const BROWSER_SCRIPT_EXECUTION_STATE_CHANNEL = "browser:script-execution-state"
@@ -122,6 +130,7 @@ interface BrowserRecordedActionBase {
 }
 
 export interface BrowserPanelRequest {
+  sessionId?: BrowserSessionId
   threadId?: string
   panelWidth?: number
   deviceViewport?: BrowserDeviceSize
@@ -133,6 +142,7 @@ export interface BrowserPanelCloseRequest {
 }
 
 export interface BrowserNavigateOptions {
+  sessionId?: BrowserSessionId
   workspacePath?: string | null
 }
 
@@ -146,6 +156,7 @@ export interface BrowserAttachOptions extends BrowserNavigateOptions {
 }
 
 export interface BrowserScreenshotOptions {
+  sessionId?: BrowserSessionId
   fullPage?: boolean
 }
 
@@ -161,6 +172,7 @@ export type BrowserDownloadStatus = "progressing" | "completed" | "cancelled" | 
 
 export interface BrowserDownloadRecord {
   id: string
+  sessionId?: BrowserSessionId
   fileName: string
   savePath: string
   status: BrowserDownloadStatus
@@ -211,6 +223,7 @@ export type BrowserRecordedAction =
 export type BrowserRecordingStatus = "idle" | "recording" | "paused" | "completed"
 
 export interface ScriptRecordingStartOptions {
+  sessionId?: BrowserSessionId
   /** The task that started the script recording session. */
   threadId?: string
   /** Seed the generated script with the current page when available. */
@@ -225,6 +238,7 @@ export interface ScriptRecordingStartOptions {
 
 export interface BrowserRecordingSession {
   id?: string
+  sessionId?: BrowserSessionId
   source: BrowserRecordingSource
   status: BrowserRecordingStatus
   threadId?: string
@@ -283,6 +297,7 @@ export type BrowserScriptExecutionStatus = "idle" | "running" | "completed" | "e
 
 export interface BrowserScriptExecutionState {
   status: BrowserScriptExecutionStatus
+  sessionId?: BrowserSessionId
   fileName?: string
   label?: string
   threadId?: string | null
@@ -306,6 +321,7 @@ export interface BrowserScriptLibrarySaveInput {
 
 export interface BrowserScriptExecutionInput {
   script: string
+  sessionId?: BrowserSessionId
   fileName?: string | null
   label?: string | null
   threadId?: string | null

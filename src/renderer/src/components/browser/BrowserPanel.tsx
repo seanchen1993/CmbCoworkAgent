@@ -156,6 +156,7 @@ function getLastConsoleEntryId(entries: BrowserConsoleEntry[]): string | undefin
 function browserStatesEqual(a: BrowserState, b: BrowserState): boolean {
   return (
     a.sessionId === b.sessionId &&
+    a.sessionGeneration === b.sessionGeneration &&
     a.url === b.url &&
     a.documentGeneration === b.documentGeneration &&
     a.title === b.title &&
@@ -165,6 +166,7 @@ function browserStatesEqual(a: BrowserState, b: BrowserState): boolean {
     a.zoomFactor === b.zoomFactor &&
     a.visible === b.visible &&
     a.created === b.created &&
+    a.busy === b.busy &&
     a.pendingDeviceViewport?.width === b.pendingDeviceViewport?.width &&
     a.pendingDeviceViewport?.height === b.pendingDeviceViewport?.height &&
     (a.error ?? "") === (b.error ?? "") &&
@@ -303,6 +305,10 @@ export function BrowserPanel({
   const lastDeviceMetricsRef = useRef("")
   const boundsSyncRevisionRef = useRef(0)
   const viewportIdRef = useRef(crypto.randomUUID())
+  const [selectedSessionId, setSelectedSessionId] = useState(threadId || BROWSER_SESSION_ID)
+  const sessionIdRef = useRef(selectedSessionId)
+  const documentGenerationRef = useRef(0)
+  const sessionGenerationRef = useRef(0)
   const isSessionCreatedRef = useRef(false)
   const isInitialBrowserPageRef = useRef(true)
   const isUrlFocusedRef = useRef(false)
@@ -328,6 +334,30 @@ export function BrowserPanel({
   const importFeedbackTimerRef = useRef<number | null>(null)
   const showBrowserWelcome = isInitialBrowserPage(state.url)
   const attachmentUrl = onInitialUrlHandled ? undefined : initialUrl
+
+  const currentWorkspacePath = workspacePath
+
+  const chooseSession = useCallback((nextId: string): void => {
+    if (nextId === sessionIdRef.current) return
+    sessionIdRef.current = nextId
+    viewportIdRef.current = crypto.randomUUID()
+    boundsSyncRevisionRef.current = 0
+    lastBoundsRef.current = null
+    lastBrowserViewVisibleRef.current = null
+    lastDeviceMetricsRef.current = ""
+    isSessionCreatedRef.current = false
+    documentGenerationRef.current = 0
+    sessionGenerationRef.current = 0
+    setState({ ...EMPTY_STATE, sessionId: nextId })
+    setUrlInput("")
+    setSelectedSessionId(nextId)
+  }, [])
+
+  useEffect(() => {
+    const nextId = threadId || BROWSER_SESSION_ID
+    chooseSession(nextId)
+  }, [chooseSession, threadId])
+
 
   const hasCoveringDialog = useCallback(() => hasOpenModalDialog() ||
     (compact && (hasOpenWorkflowInspectorPopup() ||
@@ -388,6 +418,14 @@ export function BrowserPanel({
   }, [])
 
   const applyBrowserState = useCallback((nextState: BrowserState) => {
+    if (nextState.sessionId !== sessionIdRef.current) return
+    if ((nextState.sessionGeneration ?? 0) < sessionGenerationRef.current) return
+    sessionGenerationRef.current = nextState.sessionGeneration ?? sessionGenerationRef.current
+    if (nextState.created && (nextState.documentGeneration ?? 0) < documentGenerationRef.current)
+      return
+    documentGenerationRef.current = nextState.created
+      ? (nextState.documentGeneration ?? documentGenerationRef.current)
+      : 0
     isSessionCreatedRef.current = nextState.created
     isInitialBrowserPageRef.current = isInitialBrowserPage(nextState.url)
     setState((current) => (browserStatesEqual(current, nextState) ? current : nextState))
@@ -403,6 +441,7 @@ export function BrowserPanel({
     const revision = ++boundsSyncRevisionRef.current
     void window.api.browser
       .setViewport({
+        sessionId: sessionIdRef.current,
         viewportId: viewportIdRef.current,
         revision,
         bounds: lastBoundsRef.current,
@@ -515,8 +554,11 @@ export function BrowserPanel({
 
   useEffect(() => {
     return window.api.browser.onConsoleBatch?.((batch) => {
-      setState(current => {
-        if (current.consoleEpoch !== batch.epoch) return current
+      setState((current) => {
+        if (
+          (batch.sessionId ?? BROWSER_SESSION_ID) !== sessionIdRef.current ||
+          (batch.sessionGeneration ?? 0) < sessionGenerationRef.current ||
+          current.consoleEpoch !== batch.epoch) return current
         const entries = batch.expanded
           ? [...new Map([...current.consoleEntries, ...batch.entries].map(entry => [entry.id, entry])).values()].slice(-batch.count)
           : batch.entries
@@ -528,8 +570,8 @@ export function BrowserPanel({
   useEffect(() => {
     if (!state.created || !window.api.browser.setConsoleExpanded) return
     let cancelled = false
-    void window.api.browser.setConsoleExpanded(viewportIdRef.current, consoleOpen).then(next => {
-      if (!cancelled) setState(current =>
+    void window.api.browser.setConsoleExpanded(viewportIdRef.current, consoleOpen, sessionIdRef.current).then((next) => {
+      if (!cancelled) setState((current) =>
         current.consoleEpoch === next.consoleEpoch
           ? { ...current, consoleEntries: next.consoleEntries, consoleCount: next.consoleCount }
           : current
@@ -540,16 +582,17 @@ export function BrowserPanel({
 
   useEffect(() => {
     const unsubscribe = window.api.browser.onState((nextState) => {
+      if (nextState.sessionId !== sessionIdRef.current) return
       applyBrowserState(nextState)
       applyPendingDeviceViewport(nextState.pendingDeviceViewport)
       if (!isUrlFocusedRef.current) {
         setUrlInput(getBrowserAddressValue(nextState.url))
       }
-    })
+    }, selectedSessionId)
     return () => {
       unsubscribe()
     }
-  }, [applyBrowserState, applyPendingDeviceViewport])
+  }, [applyBrowserState, applyPendingDeviceViewport, selectedSessionId])
 
   const syncBounds = useCallback(() => {
     if (!isSessionCreatedRef.current) {
@@ -590,7 +633,9 @@ export function BrowserPanel({
     lastDeviceMetricsRef.current = metricsKey
     const revision = ++boundsSyncRevisionRef.current
     void window.api.browser
-      .setViewport({ viewportId: viewportIdRef.current, revision, bounds, visible, metrics })
+      .setViewport({
+        sessionId: sessionIdRef.current,
+        viewportId: viewportIdRef.current, revision, bounds, visible, metrics })
       .then((nextState) => {
         if (revision !== boundsSyncRevisionRef.current) return
         applyBrowserState(nextState)
@@ -611,6 +656,7 @@ export function BrowserPanel({
       const revision = ++boundsSyncRevisionRef.current
       void window.api.browser
         .setViewport({
+          sessionId: sessionIdRef.current,
           viewportId: viewportIdRef.current,
           revision,
           bounds: { x: 0, y: 0, width: 0, height: 0 },
@@ -648,7 +694,9 @@ export function BrowserPanel({
     }
 
     window.api.browser
-      .attach({ workspacePath, visible: false, deferBlank: true, viewportId: viewportIdRef.current })
+      .attach({
+        sessionId: sessionIdRef.current,
+        workspacePath: currentWorkspacePath, visible: false, deferBlank: true, viewportId: viewportIdRef.current })
       .then((nextState) => {
         if (cancelled) return
         applyBrowserState(nextState)
@@ -704,8 +752,9 @@ export function BrowserPanel({
     reloadToken,
     reportBrowserError,
     runAutomaticCookieImport,
+    selectedSessionId,
     syncBounds,
-    workspacePath
+    currentWorkspacePath
   ])
 
   useEffect(() => {
@@ -784,20 +833,25 @@ export function BrowserPanel({
   }, [fullscreenControlled, onFullscreenChange])
 
   useEffect(() => {
+    if (selectedSessionId !== (threadId || BROWSER_SESSION_ID)) return
     const target = initialUrl?.trim()
     if (!initialUrl || !target) {
       if (onInitialUrlHandled) lastInitialNavigationRef.current = null
       return
     }
 
-    const key = `${target}:${reloadToken ?? 0}:${workspacePath ?? ""}`
+    const key = `${selectedSessionId}:${target}:${reloadToken ?? 0}:${currentWorkspacePath ?? ""}`
     if (lastInitialNavigationRef.current === key) return
     lastInitialNavigationRef.current = key
 
-    const navigation = window.api.browser.navigate(target, { workspacePath })
+    const targetSessionId = sessionIdRef.current
+    const navigation = window.api.browser.navigate(target, { workspacePath: currentWorkspacePath,
+      sessionId: targetSessionId
+    })
     onInitialUrlHandled?.(initialUrl)
     void navigation
       .then((nextState) => {
+        if (sessionIdRef.current !== targetSessionId) return
         applyBrowserState(nextState)
         if (nextState.error) {
           setUrlInput(target)
@@ -808,18 +862,28 @@ export function BrowserPanel({
         }
       })
       .catch((error) => {
+        if (sessionIdRef.current !== targetSessionId) return
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Initial URL open failed: ${formatError(error)}`)
         reportBrowserError(formatError(error) || "HTML 预览加载失败")
       })
-  }, [applyBrowserState, initialUrl, onInitialUrlHandled, reloadToken, reportBrowserError, workspacePath])
+  }, [applyBrowserState,
+    currentWorkspacePath,
+    initialUrl, onInitialUrlHandled, reloadToken, reportBrowserError,
+    selectedSessionId,
+    threadId
+  ])
 
   const navigate = useCallback(
     async (event?: React.FormEvent) => {
       event?.preventDefault()
       const target = urlInput.trim()
       if (!target) return
+      const targetSessionId = sessionIdRef.current
       try {
-        const nextState = await window.api.browser.navigate(target, { workspacePath })
+        const nextState = await window.api.browser.navigate(target, { workspacePath: currentWorkspacePath,
+          sessionId: targetSessionId
+        })
+        if (sessionIdRef.current !== targetSessionId) return
         applyBrowserState(nextState)
         if (nextState.error) {
           setUrlInput(target)
@@ -827,18 +891,19 @@ export function BrowserPanel({
         }
         setUrlInput(nextState.url || target)
       } catch (error) {
+        if (sessionIdRef.current !== targetSessionId) return
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Navigation failed: ${formatError(error)}`)
         reportBrowserError(formatError(error) || "页面加载失败")
       }
     },
-    [applyBrowserState, reportBrowserError, urlInput, workspacePath]
+    [applyBrowserState, currentWorkspacePath, reportBrowserError, urlInput]
   )
 
   const resetToHome = useCallback(async () => {
     setIsResettingHome(true)
     resetDevicePreview()
     try {
-      await window.api.browser.detach()
+      await window.api.browser.detach(sessionIdRef.current)
       // The new BrowserView starts with no bounds or device metrics. Invalidate
       // renderer-side deduplication from the disposed view so the same-looking
       // home/replay layout is still sent to the new session.
@@ -850,7 +915,8 @@ export function BrowserPanel({
       // is rejected as belonging to a different panel and the next replay waits
       // forever for device-preview synchronization.
       const nextState = await window.api.browser.attach({
-        workspacePath,
+        sessionId: sessionIdRef.current,
+        workspacePath: currentWorkspacePath,
         visible: false,
         deferBlank: true,
         viewportId: viewportIdRef.current
@@ -873,13 +939,15 @@ export function BrowserPanel({
     reportBrowserError,
     resetDevicePreview,
     syncBounds,
-    workspacePath
+    currentWorkspacePath
   ])
 
   const captureScreenshot = useCallback(async (fullPage = false) => {
     setIsCapturing(true)
     try {
-      const result = await window.api.browser.captureScreenshot({ fullPage })
+      const result = await window.api.browser.captureScreenshot({ fullPage,
+          sessionId: sessionIdRef.current
+        })
       if (!result.success) {
         reportBrowserError(result.error || "截图失败")
         return
@@ -919,7 +987,7 @@ export function BrowserPanel({
 
   const clearConsole = useCallback(() => {
     void window.api.browser
-      .clearConsole()
+      .clearConsole(sessionIdRef.current)
       .then(applyBrowserState)
       .catch((error) => {
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Clear console failed: ${formatError(error)}`)
@@ -957,7 +1025,7 @@ export function BrowserPanel({
         return
       }
 
-      applyBrowserState(await window.api.browser.getState())
+      applyBrowserState(await window.api.browser.getState(sessionIdRef.current))
       clearPanelError()
       automaticCookieImportTriggered = true
       markBrowserProfileImportFeedback(true)
@@ -1003,7 +1071,7 @@ export function BrowserPanel({
           MAX_BROWSER_ZOOM_FACTOR,
           Math.max(MIN_BROWSER_ZOOM_FACTOR, Math.round(zoomFactor * 100) / 100)
         )
-        applyBrowserState(await window.api.browser.setZoomFactor(normalizedZoomFactor))
+        applyBrowserState(await window.api.browser.setZoomFactor(normalizedZoomFactor, sessionIdRef.current))
       } catch (error) {
         console.error(`${BROWSER_PANEL_LOG_PREFIX} Zoom update failed: ${formatError(error)}`)
         reportBrowserError(formatError(error) || "页面缩放失败")
@@ -1055,7 +1123,7 @@ export function BrowserPanel({
               popoverContent="后退"
               aria-label="后退"
               disabled={!state.canGoBack}
-              onClick={() => void window.api.browser.goBack().then(applyBrowserState)}
+              onClick={() => void window.api.browser.goBack(sessionIdRef.current).then(applyBrowserState)}
             />
             <IconPopoverButton
               className={BROWSER_TOOLBAR_ICON_BUTTON_CLASSNAME}
@@ -1063,7 +1131,7 @@ export function BrowserPanel({
               popoverContent="前进"
               aria-label="前进"
               disabled={!state.canGoForward}
-              onClick={() => void window.api.browser.goForward().then(applyBrowserState)}
+              onClick={() => void window.api.browser.goForward(sessionIdRef.current).then(applyBrowserState)}
             />
             <IconPopoverButton
               className={BROWSER_TOOLBAR_ICON_BUTTON_CLASSNAME}
@@ -1078,7 +1146,7 @@ export function BrowserPanel({
               aria-label={state.isLoading ? "停止" : "刷新"}
               onClick={() =>
                 void (
-                  state.isLoading ? window.api.browser.stop() : window.api.browser.reload()
+                  state.isLoading ? window.api.browser.stop(sessionIdRef.current) : window.api.browser.reload(sessionIdRef.current)
                 ).then(applyBrowserState)
               }
             />
@@ -1232,11 +1300,13 @@ export function BrowserPanel({
         }
       >
         <BrowserScriptRecordingControls
+          key={selectedSessionId}
           browserCreated={state.created}
+          sessionId={selectedSessionId}
           currentUrl={state.url}
           getDeviceViewport={getRecordingViewport}
-          threadId={threadId}
-          workspacePath={workspacePath}
+          threadId={selectedSessionId === BROWSER_SESSION_ID ? threadId : selectedSessionId}
+          workspacePath={currentWorkspacePath}
         />
       </div>
 

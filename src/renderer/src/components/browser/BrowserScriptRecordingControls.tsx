@@ -36,6 +36,7 @@ import {
 
 interface BrowserScriptRecordingControlsProps {
   browserCreated: boolean
+  sessionId?: string
   currentUrl?: string | null
   getDeviceViewport?: () => BrowserDeviceSize | undefined
   threadId?: string | null
@@ -86,6 +87,7 @@ function waitForBrowserPanelRender(): Promise<void> {
 
 export function BrowserScriptRecordingControls({
   browserCreated,
+  sessionId,
   currentUrl,
   getDeviceViewport,
   threadId,
@@ -184,8 +186,11 @@ export function BrowserScriptRecordingControls({
   const refreshScriptRecording = useCallback(async () => {
     try {
       const nextSession = await window.api.browser.getScriptRecording()
+      const ownSession = (nextSession.sessionId ?? "app-browser") === (sessionId ?? "app-browser")
       setScriptRecording((current) =>
-        current.id === nextSession.id &&
+        !ownSession
+          ? EMPTY_SCRIPT_RECORDING
+          : current.id === nextSession.id &&
         current.status === nextSession.status &&
         current.script === nextSession.script &&
         current.actions.length === nextSession.actions.length
@@ -197,7 +202,7 @@ export function BrowserScriptRecordingControls({
         `[BrowserScriptRecordingControls] Failed to refresh script recording: ${formatError(error)}`
       )
     }
-  }, [])
+  }, [sessionId])
 
   const openPlaybackMode = useCallback((options: PendingScriptExecution["options"]) => {
     const label = options.label?.trim() || options.fileName?.trim() || DEFAULT_PLAYBACK_LABEL
@@ -226,6 +231,7 @@ export function BrowserScriptRecordingControls({
       .getScriptExecutionState()
       .then((state) => {
         if (cancelled) return
+        if ((state.sessionId ?? "app-browser") !== (sessionId ?? "app-browser")) return
         setPlaybackState(state)
         if (state.status === "running") {
           setPlaybackMode((current) => ({
@@ -242,6 +248,7 @@ export function BrowserScriptRecordingControls({
       })
 
     const unsubscribe = window.api.browser.onScriptExecutionState((state) => {
+      if ((state.sessionId ?? "app-browser") !== (sessionId ?? "app-browser")) return
       setPlaybackState(state)
       if (state.status !== "idle" && state.status !== "running") {
         setPlaybackHistory(saveBrowserPlaybackHistoryEntry(state))
@@ -260,11 +267,14 @@ export function BrowserScriptRecordingControls({
       cancelled = true
       unsubscribe()
     }
-  }, [])
+  }, [sessionId])
 
   useEffect(() => {
-    return window.api.browser.onScriptRecordingState(setScriptRecording)
-  }, [])
+    return window.api.browser.onScriptRecordingState((state) => {
+      if ((state.sessionId ?? "app-browser") === (sessionId ?? "app-browser"))
+        setScriptRecording(state)
+  })
+  }, [sessionId])
 
   useEffect(() => {
     const nextSelectionSyncKey = [
@@ -346,6 +356,7 @@ export function BrowserScriptRecordingControls({
     setIsBusy(true)
     try {
       const nextSession = await window.api.browser.startScriptRecording({
+        sessionId,
         currentUrl: currentUrl ?? undefined,
         deviceViewport: getDeviceViewport?.(),
         threadId: threadId ?? undefined
@@ -361,7 +372,7 @@ export function BrowserScriptRecordingControls({
     } finally {
       setIsBusy(false)
     }
-  }, [currentUrl, getDeviceViewport, threadId])
+  }, [currentUrl, getDeviceViewport, sessionId, threadId])
 
   const pauseScriptRecordingSession = useCallback(async () => {
     setIsBusy(true)
@@ -679,6 +690,7 @@ export function BrowserScriptRecordingControls({
         closeDialogsForBrowserExecution()
         await waitForBrowserPanelRender()
         await window.api.browser.executeRecordingScript({
+          sessionId,
           script,
           label: options.label,
           fileName: options.fileName ?? options.label,
@@ -697,7 +709,7 @@ export function BrowserScriptRecordingControls({
         setIsExecuteSubmitting(false)
       }
     },
-    [closeDialogsForBrowserExecution, playbackState.status, threadId, workspacePath]
+    [closeDialogsForBrowserExecution, playbackState.status, sessionId, threadId, workspacePath]
   )
 
   const requestScriptExecution = useCallback(
@@ -938,6 +950,7 @@ export function BrowserScriptRecordingControls({
       setIsBusy(true)
       try {
         const nextSession = await window.api.browser.startScriptRecording({
+          sessionId,
           threadId: threadId ?? undefined,
           deviceViewport: getDeviceViewport?.(),
           seedScript: script,
@@ -961,7 +974,7 @@ export function BrowserScriptRecordingControls({
         setLoadingLibraryAction(null)
       }
     },
-    [getDeviceViewport, scriptSessionIsActive, threadId]
+    [getDeviceViewport, scriptSessionIsActive, sessionId, threadId]
   )
 
   const markRecordingEdited = useCallback(() => {

@@ -5,6 +5,7 @@ type ServerClient = NonNullable<Awaited<ReturnType<MultiServerMCPClient["getClie
 
 /** A separate adapter keeps discovery of other servers from starting the browser CLI. */
 export class DeferredPlaywrightClient {
+  private readonly scoped = new Map<string, DeferredPlaywrightClient>()
   private session?: Promise<{ adapter: MultiServerMCPClient; client: ServerClient }>
   private closed = false
   private users = 0
@@ -13,18 +14,53 @@ export class DeferredPlaywrightClient {
 
   constructor(
     private readonly providerKey: string,
-    private readonly config: Connection
+    private readonly config: Connection,
+    private readonly browserSessionId?: string
   ) {}
+
+  forSession(sessionId: string): DeferredPlaywrightClient {
+    if (this.closed) throw new Error("Browser MCP connection has been closed")
+    if (!/^[a-zA-Z0-9_-]{1,128}$/u.test(sessionId)) throw new Error("Invalid Browser session ID")
+    let client = this.scoped.get(sessionId)
+    if (client) return client
+    if (this.config.transport !== "stdio") throw new Error("Browser connector requires stdio")
+    const args = this.config.args?.map((arg) => {
+      if (!arg.startsWith("--cdp-endpoint=")) return arg
+      const url = new URL(arg.slice("--cdp-endpoint=".length))
+      url.pathname += `/${encodeURIComponent(sessionId)}`
+      return `--cdp-endpoint=${url.toString()}`
+    })
+    client = new DeferredPlaywrightClient(this.providerKey, { ...this.config, args }, sessionId)
+    this.scoped.set(sessionId, client)
+    return client
+  }
+
+  async releaseSession(sessionId: string): Promise<void> {
+    const client = this.scoped.get(sessionId)
+    if (!client) return
+    this.scoped.delete(sessionId)
+    await client.close()
+  }
 
   /** Includes startup, retries and cancellations. Never retire the transport mid-call. */
   async use<T>(invoke: () => Promise<T>): Promise<T> {
     clearTimeout(this.timer)
     this.users++
-    const finish = getGlobalBrowserService()?.beginAutomation?.()
+    const browser = getGlobalBrowserService()
     try {
-      return await invoke()
+      const run = async (): Promise<T> => {
+        const finish = (this.browserSessionId ? browser?.forSession(this.browserSessionId) : browser)
+          ?.beginAutomation?.()
+        try {
+          return await invoke()
+        } finally {
+          finish?.()
+        }
+      }
+      return this.browserSessionId && browser?.withSessionOperation
+        ? await browser.withSessionOperation(this.browserSessionId, run)
+        : await run()
     } finally {
-      finish?.()
       this.users--
       this.armIdle()
     }
@@ -35,7 +71,12 @@ export class DeferredPlaywrightClient {
     this.timer = setTimeout(() => {
       if (this.users || this.closed || !this.session) return
       const service = getGlobalBrowserService()
-      if (service && !service.canReleaseAutomation()) {
+      const target = this.browserSessionId
+        ? service?.getExistingSession?.(this.browserSessionId)
+        : service
+      if (target && !(this.browserSessionId
+        ? target.canRetireIdleConnection()
+        : target.canReleaseAutomation())) {
         this.armIdle()
         return
       }
@@ -90,6 +131,8 @@ export class DeferredPlaywrightClient {
 
   async close(): Promise<void> {
     this.closed = true
+    await Promise.all([...this.scoped.values()].map((client) => client.close()))
+    this.scoped.clear()
     clearTimeout(this.timer)
     await this.retiring
     // The adapter registers the transport after the handshake. Wait for it
