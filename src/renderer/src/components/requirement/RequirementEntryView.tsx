@@ -251,9 +251,6 @@ export function RequirementEntryView({
   const [initThreadId, setInitThreadId] = useState<string | null>(null)
   const [initError, setInitError] = useState(false)
   const [initAttempt, setInitAttempt] = useState(0)
-  const [skillAttempt, setSkillAttempt] = useState(0)
-  const [skillError, setSkillError] = useState(false)
-  const [skillReadyThreadId, setSkillReadyThreadId] = useState<string | null>(null)
   const initThreadRef = useRef<{ id?: string; cancelled: boolean; attached: boolean; preparing: boolean } | null>(null)
   const [draftWorkDir, setDraftWorkDir] = useState<string | null>(null)
   const [draftWorkspacePreparing, setDraftWorkspacePreparing] = useState(false)
@@ -411,19 +408,15 @@ export function RequirementEntryView({
     const draft = initThreadRef.current
     if (screen !== "init" || navigation || !initThreadId || draft?.id !== initThreadId) return
     let cancelled = false
-    setSkillError(false)
     // Show the composer first; the market request must not block typing.
     void ensureProductDraftSkill().then(skill => {
       if (cancelled || draft.cancelled) return
       if (!threadContext.getThreadState(initThreadId).draftSkill) threadContext.getThreadActions(initThreadId).setDraftSkill(skill)
-      setSkillReadyThreadId(initThreadId)
-    }).catch(error => {
-      if (cancelled || draft.cancelled) return
-      setSkillError(true)
-      toast.error(error instanceof Error ? error.message : "初始化需求技能失败")
+    }).catch(() => {
+      // Skill installation is optional for a draft conversation.
     })
     return () => { cancelled = true }
-  }, [screen, navigation, initThreadId, threadContext, skillAttempt])
+  }, [screen, navigation, initThreadId, threadContext])
 
   useEffect(() => {
     onListVisibilityChange?.(screen === "history" || screen === "init" || screen === "conversation")
@@ -1341,13 +1334,12 @@ export function RequirementEntryView({
       {screen === "init" && (
         <div className="relative flex min-h-0 flex-1 flex-col">
           {!initThreadId && <NewRequirementChatWelcome />}
-          {skillError && <button type="button" className="mx-auto mt-4 text-sm underline" onClick={() => setSkillAttempt(value => value + 1)}>技能准备失败，点击重试</button>}
           {initError && <button type="button" className="mx-auto mt-4 text-sm underline" onClick={() => setInitAttempt(value => value + 1)}>初始化失败，点击重试</button>}
           {initThreadId && <ChatContainer threadId={initThreadId} draftCreation={{
             header: <NewRequirementChatWelcome centeredComposer />,
             footer: <RequirementQuickStartLinks onSelect={selectQuickStartSource} />,
             workspacePicker: <DraftWorkspacePicker threadId={initThreadId} parent={draftWorkDir} preparing={draftWorkspacePreparing} onParentSelected={(workDir) => setDraftWorkDir(workDir)} />,
-            submissionBlocked: draftWorkspacePreparing || !requirementsLoaded || skillReadyThreadId !== initThreadId,
+            submissionBlocked: draftWorkspacePreparing || !requirementsLoaded,
             resolveSubmitWorkspace: async () => {
               const draft = initThreadRef.current
               if (!draft || draft.id !== initThreadId || draft.cancelled) throw new Error("草稿会话已关闭")

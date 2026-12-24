@@ -22,8 +22,9 @@ function evaluate<T>(code: string, bindings: Record<string, unknown>): T {
 }
 function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>(done => { resolve = done })
-  return { promise, resolve }
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
 }
 const flush = async () => { await new Promise(resolve => setTimeout(resolve, 0)) }
 
@@ -47,12 +48,10 @@ function fixture() {
   const deleteThread = vi.fn(async () => undefined)
   const setDraftSkill = vi.fn()
   const setInitThreadId = vi.fn()
-  const setSkillReadyThreadId = vi.fn()
-  const setSkillError = vi.fn()
   const initThreadRef = { current: null as unknown }
   const bindings = {
     screen: "init", navigation: null, requirementsLoaded: true,
-    initThreadRef, setInitThreadId, setInitError: vi.fn(), setSkillReadyThreadId, setSkillError,
+    initThreadRef, setInitThreadId, setInitError: vi.fn(),
     ensureProductDraftSkill: () => skill.promise, createThread, deleteThread,
     threadContext: { getThreadActions: () => ({ setDraftSkill }), getThreadState: vi.fn(() => ({ draftSkill: null as { name: string } | null })) },
     toast: { error: vi.fn() }, useRequirementProductStore: { getState: () => ({ navigation: null as { target: string } | null }) }
@@ -72,11 +71,9 @@ describe("product draft initialization lifecycle", () => {
     await flush()
     expect(f.setInitThreadId).toHaveBeenLastCalledWith("draft")
     const cancelSkill = f.prepare("draft")
-    expect(f.bindings.setSkillReadyThreadId).not.toHaveBeenCalled()
     f.skill.resolve({ name: "prd-draft-guide" })
     await flush()
     expect(f.setDraftSkill).toHaveBeenCalledExactlyOnceWith({ name: "prd-draft-guide" })
-    expect(f.bindings.setSkillReadyThreadId).toHaveBeenLastCalledWith("draft")
     cancelSkill?.()
     cleanup()
     evaluate<() => void>(initEffect, { ...f.bindings, navigation: { target: "requirement" } })()
@@ -92,7 +89,6 @@ describe("product draft initialization lifecycle", () => {
     f.skill.resolve({ name: "prd-draft-guide" })
     await flush()
     expect(f.setDraftSkill).not.toHaveBeenCalled()
-    expect(f.bindings.setSkillReadyThreadId).toHaveBeenLastCalledWith("draft")
     cancelSkill?.()
     cleanup()
   })
@@ -117,7 +113,7 @@ describe("product draft initialization lifecycle", () => {
     expect(newDraft.setDraftSkill).not.toHaveBeenCalled()
     expect(newDraft.deleteThread).toHaveBeenCalledExactlyOnceWith("new")
   })
-  it("cleans up a rejected selection and preserves typed draft on skill failure for retry", async () => {
+  it("cleans up a rejected selection and allows draft creation when skill installation fails", async () => {
     const rejected = fixture()
     rejected.bindings.useRequirementProductStore.getState = () => ({ navigation: { target: "requirement" } })
     const cleanupRejected = rejected.start()
@@ -131,17 +127,13 @@ describe("product draft initialization lifecycle", () => {
     const cleanup = f.start()
     f.creation.resolve({ thread_id: "draft" })
     await flush()
-    f.setDraftSkill.mockImplementationOnce(() => { throw new Error("技能初始化失败") })
     f.prepare("draft")
-    f.skill.resolve({ name: "prd-draft-guide" })
+    f.skill.reject(new Error("技能安装失败"))
     await flush()
-    expect(f.bindings.setSkillError).toHaveBeenLastCalledWith(true)
-    expect(f.bindings.setSkillReadyThreadId).not.toHaveBeenCalled()
+    expect(f.setDraftSkill).not.toHaveBeenCalled()
+    expect(f.bindings.toast.error).not.toHaveBeenCalled()
     expect(f.deleteThread).not.toHaveBeenCalled()
-    const cancelSkill = f.prepare("draft")
-    await flush()
-    expect(f.bindings.setSkillReadyThreadId).toHaveBeenLastCalledWith("draft")
-    cancelSkill?.()
+    expect(source.getFullText()).toContain("submissionBlocked: draftWorkspacePreparing || !requirementsLoaded")
     cleanup()
   })
 
