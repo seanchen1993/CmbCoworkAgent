@@ -99,20 +99,19 @@ function directoryContext(): DirectoryContext {
     gateway, import.meta.env.MAIN_VITE_IM_DIRECTORY_HTTP_URL, import.meta.env.MAIN_VITE_IM_DIRECTORY_ST_HTTP_URL
   )
   if (!url) throw new Error("当前招乎环境未配置通讯录，可先建群再邀请成员。")
-  let user: ReturnType<typeof getUserInfo>
-  try { user = getUserInfo() } catch { throw new Error("登录信息异常，请重新登录。") }
-  const token = user?.ystIdToken?.trim()
-  if (!token) throw new Error("请先登录 App 再查询通讯录。")
-  return { url, token, scope: botImScopeId(url, gateway ?? "", user?.ystId || user?.sapId || token) }
+  const { token, account, error } = currentIdentity()
+  if (!token) throw new Error(error || "请先登录 App 再查询通讯录。")
+  return { url, token, scope: botImScopeId(url, gateway ?? "", account || token) }
 }
 
-function currentIdentity(): { token: string | null; error: string | null } {
+function currentIdentity(): { token: string | null; account?: string; error: string | null } {
   const simulator = localSimulator()
   if (simulator) return { token: simulator.token, error: null }
   try {
     const user = getUserInfo()
     return {
       token: user?.ystIdToken?.trim() || null,
+      account: user?.ystId || user?.sapId,
       error: null
     }
   } catch {
@@ -133,12 +132,15 @@ export class BuiltinRobotManager {
   }
   botChannelStatus(): Awaited<ReturnType<import("../../../shared/bots/im-channel").BotImClient["status"]>> {
     const reason = this.client?.groupCreationUnavailableReason?.()
+    const realm = botGatewayIdentity()
+    const { account, token } = currentIdentity()
     return {
       connected: this.client?.isAuthenticated() ?? false,
       available: this.client?.supportsBotChannel() ?? false,
       ...(this.client?.supportsGroupCreation?.() ? { groupCreation: true } : {}),
       ...(reason ? { groupCreationUnavailableReason: reason } : {}),
-      scope: botImScopeId(botGatewayIdentity(), this.gatewayStatus.principalId ?? ""),
+      scope: botImScopeId(realm, this.gatewayStatus.principalId ?? ""),
+      accountScope: botImScopeId(realm, token ? account || token : ""),
       simulatorUrl: localSimulator()?.page
     }
   }

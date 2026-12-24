@@ -7989,12 +7989,23 @@ export class BotStore {
     tasks: string[]; commandIds: string[]; workflows: BotWorkflowReference[]
   } {
     return this.transaction(() => {
-      // The owner's authenticated IM chat shares the desktop main conversation.
-      // Group bindings, independent work and simulated channels keep their own stop controls.
-      const isMainTask = (task: BotTask) => !botTaskWorkFamily(task) &&
-        task.origin.kind !== "work_result" && !botTaskGroupId(task) && !task.origin.appGroupBindingId &&
-        (!task.mockSource || (task.mockSource.transport === "im" && task.mockSource.personal === true &&
-          task.mockSource.audienceKey === "desktop"))
+      // A direct group moves to a history thread on revocation. Its App-only
+      // commands stay on the native main thread and must remain stoppable there.
+      const returnedBindings = new Map<string, boolean>()
+      const isMainTask = (task: BotTask) => {
+        if (botTaskWorkFamily(task) || task.origin.kind === "work_result" || botTaskGroupId(task)) return false
+        const binding = task.origin.appGroupBindingId
+        if (binding) {
+          if (task.mockSource || task.threadContext?.mode !== "connect_current") return false
+          if (!returnedBindings.has(binding)) returnedBindings.set(binding, this.rows(
+            "SELECT 1 FROM bot_im_bindings WHERE bot_id=? AND id=? AND kind='group' AND revoked=1",
+            [botId, binding]
+          ).length > 0)
+          return returnedBindings.get(binding)
+        }
+        return !task.mockSource || (task.mockSource.transport === "im" && task.mockSource.personal === true &&
+          task.mockSource.audienceKey === "desktop")
+      }
       const peers = this.stopPeerBranches(this.stoppablePeerOwners().filter(row =>
         row.bot_id === botId && row.thread_id === threadId && isMainTask(this.getTask(String(row.id)))))
       const commands = this.rows(

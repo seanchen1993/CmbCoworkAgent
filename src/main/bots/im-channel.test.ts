@@ -1058,6 +1058,33 @@ describe("Bot conversation foundation", () => {
       expect(f.errors).toEqual([])
     } finally { releaseDelivery() }
   })
+  it("returns background stop for App discussion to the main chat only after revoking its direct group", async () => {
+    const f = setup(false)
+    const id = f.bot.id
+    const group = await f.active(
+      await f.service.create(id, "group", "direct-grant", undefined, { mode: "connect_current" }), "协作群"
+    )
+    const bindingId = botImScopeId("realm", "owner", group.id)
+    const source = f.store.sendAppGroupConversation(id, bindingId, "local-turn", "在本地核对", "app")
+    expect(source.threadId).toBe(f.bot.threadId)
+    expect(source.origin.appGroupBindingId).toBe(bindingId)
+    expect(source.mockSource).toBeUndefined()
+    f.store.transition(source.id, "running")
+    f.host.commandLifecycle(source.id).accepted({
+      id: "local-command", threadId: source.threadId, command: "node check.js", cwd: "/synthetic", startedAt: Date.now()
+    })
+    f.store.settle(source.id, "completed", null, "Started")
+    f.host.stopConversation(id, undefined, undefined, "background")
+    expect(f.cancelBackgroundCommands).not.toHaveBeenCalled()
+    await f.service.revoke(id, group.id, group.version)
+    expect(f.host.getBot(id).threadContext?.groupScopeId).toBeUndefined()
+    expect(f.host.snapshot().backgroundThreads).toContain(source.threadId)
+    f.host.stopConversation(id, undefined, undefined, "background")
+    expect(f.cancelBackgroundCommands).toHaveBeenCalledExactlyOnceWith(["local-command"])
+    expect(f.cancelBackground).not.toHaveBeenCalled()
+    expect(f.errors).toEqual([])
+  })
+
   it("retains a reviewed connect_current result in the App after disconnect, with no route to a later group", async () => {
     const f = setup(false)
     const group = await f.active(
@@ -1950,6 +1977,40 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.cancelBackgroundCommands).toHaveBeenCalledExactlyOnceWith(["command-dm"])
     expect(f.cancelBackground).not.toHaveBeenCalled()
   })
+
+  it.each(["idle", "queued", "running"] as const)(
+    "checks the current IM work foreground before stopping a background command (%s)", async state => {
+      const f = fixture(undefined, undefined, () => false)
+      const binding = await f.binding()
+      await f.service.receive(f.event(binding, "work-owner"))
+      const root = f.store.recentTasks().find(task => task.mockSource)!
+      f.store.transition(root.id, "running")
+      const { work, task } = f.store.createWork(
+        { botId: f.bot.id, operationId: "work", title: "Work", goal: "Run" },
+        { taskId: root.id, callId: "create", key: "create" }
+      )
+      f.store.settle(root.id, "completed", null, "Work created")
+      expect(work.source?.transport).toBe("im")
+      f.store.transition(task.id, "running")
+      f.host.commandLifecycle(task.id).accepted({
+        id: "command", threadId: work.threadId, command: "node check.js", cwd: "/synthetic", startedAt: Date.now()
+      })
+      f.store.settle(task.id, "completed", null, "Started")
+      const stop = () => f.host.stopConversation(f.bot.id, undefined, work.id, "background")
+      if (state === "idle") {
+        stop()
+        expect(f.cancelBackground).toHaveBeenCalledExactlyOnceWith(work.threadId)
+      } else {
+        const next = f.host.send({
+          botId: f.bot.id, workId: work.id, requestId: "supplement", message: "补充验收标准"
+        })
+        if (state === "running") f.store.transition(next.id, "running")
+        expect(stop).toThrow("任务状态已变化")
+        expect(f.store.getTask(next.id).state).toBe(state)
+        expect(f.cancelBackground).not.toHaveBeenCalled()
+      }
+    }
+  )
 
   it.each(["group", "personal", "work"] as const)("routes stopped background activity to the IM %s owner", async (scope) => {
     const f = fixture(undefined, undefined, () => false)
@@ -5267,6 +5328,19 @@ it("stops the replaced IM route without stopping a different group", async () =>
   await eventually(() => f.store.getTask(oldTask.id).state === "cancelled")
   expect(f.store.getTask(groupTask.id).state).toBe("running")
   expect(f.store.imGateway.personalBinding(f.bot.id, Date.now())).toBeNull()
+})
+
+it("never replaces an unexpected DM route and returns a live receipt after an unbound retry", async () => {
+  const f = fixture()
+  const next = f.store.create({ name: "Next", instructions: "", color: "#123456", modelRef: null })
+  const pending = await f.service.create(f.bot.id, "dm", "fresh-dm", null)
+  f.remote.set(pending.id, { ...pending, instruction: undefined, state: "active", conversationKey: "same-owner" })
+  const retry = await f.service.create(f.bot.id, "dm", "fresh-dm", null)
+  expect(retry).toMatchObject({ id: pending.id, state: "active" })
+  await expect(f.service.create(next.id, "dm", "changed-dm", null)).rejects.toThrow("私聊已接入其他 Bot")
+  expect(f.remote.size).toBe(1)
+  expect(f.remote.get(pending.id)?.state).toBe("active")
+  expect(f.client.botBindingCommand.mock.calls.filter(([c]) => c.action === "revoke")).toHaveLength(0)
 })
 
 it("automatically replaces private bindings after a lost revoke reply and service restart", async () => {

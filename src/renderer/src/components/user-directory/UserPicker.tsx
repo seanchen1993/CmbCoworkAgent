@@ -39,12 +39,17 @@ const none: never[] = []
 function useDirectory(key: string, search: Props["search"]) {
   const [result, setResult] = useState<Result>()
   const [attempt, setAttempt] = useState(0)
+  // An IPC request already sent still occupies a gateway worker. While it completes,
+  // keep only the latest debounced lookup, independently for each picker instance.
+  const running = useRef(false)
+  const queued = useRef<(() => Promise<void>) | undefined>(undefined)
   // Re-entering the same keyword or retrying must not resurrect an older response.
   const lookup = useMemo(() => key && search ? { key, search, attempt } : undefined, [key, search, attempt])
   useEffect(() => {
     if (!lookup) return
     let current = true
-    const timer = setTimeout(async () => {
+    const run = async () => {
+      running.current = true
       try {
         const page = await lookup.search(lookup.key)
         if (current) setResult({ lookup, page })
@@ -53,9 +58,22 @@ function useDirectory(key: string, search: Props["search"]) {
         const message = err instanceof Error
           ? err.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, "") : ""
         setResult({ lookup, error: message || "通讯录查询失败，请重试。" })
+      } finally {
+        running.current = false
+        const next = queued.current
+        queued.current = undefined
+        void next?.()
       }
+    }
+    const timer = setTimeout(() => {
+      if (running.current) queued.current = run
+      else void run()
     }, 300)
-    return () => { current = false; clearTimeout(timer) }
+    return () => {
+      current = false
+      clearTimeout(timer)
+      queued.current = undefined
+    }
   }, [lookup])
   return {
     result: result?.lookup === lookup ? result : undefined,
@@ -149,7 +167,7 @@ export function UserPicker({
           {pending ? <Loader2 size={15} className="animate-spin" aria-label="正在查询通讯录" /> :
             <Search size={15} aria-hidden="true" />}
           <input ref={field} aria-label={"搜索" + label} type="search" autoComplete="off"
-            maxLength={DIRECTORY_KEY_LIMIT} disabled={disabled}
+            maxLength={DIRECTORY_KEY_LIMIT} disabled={disabled} data-composing={composing || undefined}
             placeholder={onlySelected ? "搜索已选人员" : "搜索姓名、员工号或一号通"}
             value={query} onChange={event => changeQuery(event.target.value)}
             role="combobox" aria-expanded={showList} aria-controls={id}

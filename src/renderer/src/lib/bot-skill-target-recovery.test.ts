@@ -270,10 +270,27 @@ it.each(["main", "work"])("offers a scoped stop in the %s composer while a peer 
   const work = target === "work" ? f.work : undefined
   const view = f.render(work, [], false, true, undefined, true)
   const turn = find<Parameters<typeof ChatContainer>[0]>(view, ChatContainer)!.props.managedTurn!
-  expect(turn.busy).toBe(true)
+  expect(turn.busy).toBe(false)
+  expect(turn.validateDraft?.({ ...f.original, text: "x".repeat(64_001) })).toBeTruthy()
   expect(turn.stopLabel).toBe("停止协作")
   await turn.cancel()
   expect(f.stopConversation).toHaveBeenCalledExactlyOnceWith("bot", undefined, work?.id, "background")
+  expect(f.cancel).not.toHaveBeenCalled()
+})
+
+it.each([false, true])("scopes IM work stop to the background with a newly queued input (command=%s)", async command => {
+  const f = fixture()
+  const work: BotWorkItem = { ...f.work, audienceKey: "im:group", source: {
+    transport: "im", bindingId: "group", grantVersion: 1, conversationId: "group", audienceKey: "im:group",
+    eventId: "event", messageId: "message", senderId: "owner"
+  } }
+  const pending = { id: "follow", botId: work.botId, workId: work.id, threadId: work.threadId,
+    state: "queued", origin: { kind: "user" }, message: "补充验收标准" } as BotTask
+  const view = f.render(work, [pending], command, true, undefined, !command)
+  const turn = find<Parameters<typeof ChatContainer>[0]>(view, ChatContainer)!.props.managedTurn!
+  expect(turn.stopLabel).toBe(command ? "停止后台活动" : "停止协作")
+  await turn.cancel()
+  expect(f.stopConversation).toHaveBeenCalledExactlyOnceWith(work.botId, undefined, work.id, "background")
   expect(f.cancel).not.toHaveBeenCalled()
 })
 
@@ -288,10 +305,10 @@ it("keeps foreground cancellation scoped to the reply while peers are also worki
   expect(f.stopConversation).not.toHaveBeenCalled()
 })
 
-it("keeps the work busy without offering to stop a reply when only background activity remains", () => {
+it("keeps the foreground idle and offers to stop only background activity", () => {
   const f = fixture()
   const chat = find<Parameters<typeof ChatContainer>[0]>(f.render(f.work, [], true), ChatContainer)!
-  expect(chat.props.managedTurn!.busy).toBe(true)
+  expect(chat.props.managedTurn!.busy).toBe(false)
   expect(chat.props.managedTurn!.composerHeader).toBeFalsy()
   expect(chat.props.managedTurn!.stopLabel).toBe("停止后台活动")
 })

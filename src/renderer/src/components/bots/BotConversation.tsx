@@ -536,7 +536,7 @@ export function BotConversation({
       await client.cancel(running.id)
       return
     }
-    if (!projectId && (!workId || userOwnsComposer) && hasBackgroundActivity) {
+    if (!projectId && hasBackgroundActivity) {
       try {
         await client.stopConversation(bot.id, undefined, workId, "background")
       } catch (cause) {
@@ -546,7 +546,7 @@ export function BotConversation({
     }
     if (workId) return cancelConversation()
     throw new Error("任务状态已变化，请根据当前状态重试")
-  }, [sender, client, bot.id, workId, userOwnsComposer, running, hasBackgroundActivity, cancelConversation, projectId])
+  }, [sender, client, bot.id, workId, running, hasBackgroundActivity, cancelConversation, projectId])
   const readAttachmentImages = useCallback(async (inputId: string, query: import("../../../../shared/attachment-preview").PreviewPixels) =>
     await client.previewFigures?.({ kind: "draft", botId: bot.id, inputId, projectMainThreadId }, query) ?? [], [bot.id, client, projectMainThreadId])
   const preflightAttachments = useCallback<NonNullable<ManagedChatTurn["preflightAttachments"]>>(
@@ -639,7 +639,7 @@ export function BotConversation({
       } : {}),
       cancel,
       ...(work?.conversation?.state === "bound" ? {} : { configureModel: onConfigureModel }),
-      busy: Boolean(running) || (!projectId && hasBackgroundActivity),
+      busy: Boolean(running),
       stopLabel: backgroundStopLabel,
       busySubmitLabel: "发送消息",
       canReplyToQuestionsInComposer: Boolean(running && botTaskAcceptsUserInput(running)),
@@ -677,7 +677,6 @@ export function BotConversation({
       cancel,
       running,
       backgroundStopLabel,
-      hasBackgroundActivity,
       bot.id,
       bot.name,
       bot.color,

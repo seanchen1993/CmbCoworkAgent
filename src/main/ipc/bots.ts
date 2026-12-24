@@ -532,8 +532,9 @@ export function registerBotHandlers(
     const host = desktopHost(event, hostId)
     host.getBot(botIdentifier(botId))
     if (kind !== "dm" && kind !== "group") throw new BotError("INVALID_INPUT", "IM 受众无效")
-    let target: import("../../shared/bots/im-channel").BotImReplacement | undefined
-    if (replace !== undefined) {
+    let target: import("../../shared/bots/im-channel").BotImReplacement | null | undefined
+    if (kind === "dm" && replace === null) target = null
+    else if (replace !== undefined) {
       if (
         !replace ||
         typeof replace !== "object" ||

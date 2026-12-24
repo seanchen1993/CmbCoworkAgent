@@ -570,7 +570,7 @@ export class BotImChannelService {
     botId: string,
     kind: "dm" | "group",
     operationId: string,
-    replace?: BotImReplacement,
+    replace?: BotImReplacement | null,
     selection?: BotGroupContextSelection,
     conversationId?: string
   ): Promise<BotImBinding> {
@@ -583,6 +583,16 @@ export class BotImChannelService {
       throw new BotError("CONFLICT", "本群的接入已变化，请核对招乎账号后重试。")
     if (selection?.mode === "space_connect" && (kind !== "group" || replace))
       throw new BotError("INVALID_INPUT", "项目群换绑必须指定当前项目的群接入。")
+    const requireUnbound = kind === "dm" && replace === null
+    if (requireUnbound) {
+      const existing = await this.replacementTargets("dm")
+      if (epoch !== this.epoch || principal !== this.identity())
+        throw new Error("连接已变化，请刷新绑定")
+      // A lost response can be followed by a successful pairing. Return the
+      // actual live receipt for this Bot without creating or revoking anything.
+      if (existing.length === 1 && existing[0].botId === botId) return existing[0]
+      if (existing.length) throw new Error("私聊已接入其他 Bot，请重新选择接入并确认当前绑定。")
+    }
     if (replace) {
       await this.checkReplacement(kind, replace)
       if (epoch !== this.epoch || principal !== this.identity())
@@ -630,7 +640,7 @@ export class BotImChannelService {
       throw new BotError("CONFLICT", "网关返回了其他 Bot 或入口的绑定。")
     if (kind === "group")
       host.threadContexts.attach(key, botImScopeId(this.realm, principal, value.id))
-    if (value.state !== "active" && (kind === "dm" || replace)) {
+    if (value.state !== "active" && ((kind === "dm" && !requireUnbound) || replace)) {
       // Generate the new proof first so a create failure leaves the old route intact.
       // Retrying uses the same create operation and the gateway's idempotent revoke.
       if (value.state !== "pending" || Date.parse(value.expiresAt) <= Date.now())
@@ -649,8 +659,8 @@ export class BotImChannelService {
         throw new Error("同一绑定指令的替换目标已确定，请重新生成指令。")
       replace = saved ?? replace
       if (kind === "dm") {
-        // All callers (including retries from older renderers) get the same
-        // replacement behaviour. Never rely on optional renderer metadata.
+        // Revalidate the exact target. Only legacy clients omit their expectation
+        // and allow the main process to discover an existing route automatically.
         const current = await this.replacementTargets("dm")
         if (
           current.length > 1 ||

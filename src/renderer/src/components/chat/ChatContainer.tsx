@@ -1119,6 +1119,7 @@ export interface ManagedChatTurn {
   maxPendingDrafts?: number
   submit: NonNullable<ReturnType<typeof useThreadStream>["stream"]>["submit"]
   cancel(): Promise<void>
+  /** A background stop control remains available without putting the composer in foreground loading state. */
   stopLabel?: string
   busy: boolean
   /** Detached work may be busy while the inbox can immediately handle another message. */
@@ -13353,7 +13354,7 @@ export function ChatContainer({
                         <div className={cn("ml-auto flex items-center justify-end gap-1.5", sideComposer ? "min-w-0 max-w-[65%]" : "shrink-0")}>
                           {sideComposer && <ModelSwitcher threadId={threadId} triggerRef={modelTrigger} />}
                           <BackgroundShellStopButton key={threadId} threadId={threadId} />
-                          {isLoading ? (
+                          {isLoading || managedTurn?.stopLabel ? (
                             <>
                               {((managedTurn &&
                                 (surface !== "bot" || input.trim() || totalPendingFileCount > 0)) ||

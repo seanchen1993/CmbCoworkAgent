@@ -293,6 +293,8 @@ export interface BotImClient {
     groupCreation?: boolean
     groupCreationUnavailableReason?: import("./im-create-group").GroupCreationUnavailableReason
     scope?: string
+    /** Desktop account + gateway independent of temporary WebSocket disconnections. */
+    accountScope?: string
     simulatorUrl?: string
   }>
   /** The local conversation identifies the original group and account, including for a reconnect receipt. */
@@ -303,7 +305,8 @@ export interface BotImClient {
     botId: string,
     kind: "dm" | "group",
     operationId: string,
-    replace?: BotImReplacement,
+    // DM: null explicitly requires no existing route. Undefined keeps older callers compatible.
+    replace?: BotImReplacement | null,
     selection?: BotGroupContextSelection,
     conversationId?: string
   ): Promise<BotImBinding>

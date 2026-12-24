@@ -5067,10 +5067,12 @@ export class LocalBotHost {
       const work = this.getWork(botId, workId)
       // The button was shown using an idle foreground snapshot. Never stop a
       // reply that was accepted before that click reached the Host.
-      if (!isLocalBotWork(work) || work.source || work.userControl?.stopping ||
+      if (!isLocalBotWork(work) || (work.source && work.source.transport !== "im") || work.userControl?.stopping ||
           [...this.active.values()].some(({ task }) => task.threadId === work.threadId) ||
           this.store.pendingWorkFamily(botId, workId, true).some(task =>
-            task.workId === workId && task.threadId === work.threadId && task.origin.kind === "user"))
+            task.workId === workId && task.threadId === work.threadId &&
+            (task.origin.kind === "user" || task.origin.kind === "mock" ||
+              (task.origin.kind === "work" && task.origin.dispatch === "follow_up" && !this.store.taskCheckpoint(task.id)))))
         throw new BotError("CONFLICT", "任务状态已变化，请根据当前状态重试")
     }
     this.stopConversationRuns(botId, groupId, workId, "conversation")

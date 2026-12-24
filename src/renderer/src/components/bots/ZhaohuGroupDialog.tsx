@@ -10,7 +10,7 @@ import { TaskAssigneePicker } from "../task-board/TaskAssigneePicker"
 import { BotGroupChatStart } from "./BotGroupChatStart"
 import { groupStartDraft, useGroupStartSelection } from "./use-group-start-selection"
 import { ZhaohuGroupMembers } from "./ZhaohuGroupMembers"
-import { useGroupInvitees } from "./use-group-invitees"
+import { handleDirectoryEscape, useGroupInvitees } from "./use-group-invitees"
 import {
   ZhaohuGroupName,
   ZhaohuGroupFooter,
@@ -20,7 +20,7 @@ import {
 import { useZhaohuGroupDraft } from "./use-zhaohu-group-draft"
 import "./bot-im-channel-dialog.css"
 
-type Ready = { bots: BotDefinition[]; scope: string }
+type Ready = { bots: BotDefinition[]; scope: string; accountScope?: string }
 
 export default function ZhaohuGroupDialog({
   client,
@@ -48,7 +48,11 @@ export default function ZhaohuGroupDialog({
       const status = await api.status().catch(() => undefined)
       const bots = (await client.snapshot()).bots.filter((bot) => !bot.archived && !bot.deleting)
       if (!bots.length) throw new Error("暂无可用的 Bot，请先新建或恢复一个 Bot。")
-      if (live) setReady({ bots, scope: status?.available ? status.scope ?? "" : "" })
+      if (live) setReady({
+        bots,
+        scope: status?.available ? status.scope ?? "" : "",
+        accountScope: status?.accountScope
+      })
     }
     void load().catch((error) => {
       if (live)
@@ -73,6 +77,7 @@ export default function ZhaohuGroupDialog({
     >
       <DialogContent
         data-bot-settings
+        onEscapeKeyDown={handleDirectoryEscape}
         className="bot-im-connect z-[70] [--bot-hover:var(--muted)]"
         overlayClassName="z-[70]"
         onOpenAutoFocus={(event) => {
@@ -233,6 +238,7 @@ export function ZhaohuGroupForm({
       <ZhaohuGroupFooter
         onCancel={onCancel}
         api={client.im}
+        expectedAccountScope={ready.accountScope}
         draft={creation}
         busy={busy}
         onBusy={onBusy}

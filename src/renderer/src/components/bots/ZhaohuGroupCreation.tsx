@@ -145,6 +145,7 @@ export function ZhaohuGroupFooter({
   api,
   draft,
   input,
+  expectedAccountScope,
   busy,
   disabled,
   compact,
@@ -155,6 +156,7 @@ export function ZhaohuGroupFooter({
   api?: BotImClient
   draft: ZhaohuGroupDraft
   input: Omit<CreateZhaohuGroupInput, "groupName" | "operationId" | "openingMessage">
+  expectedAccountScope?: string
   busy: boolean
   disabled: boolean
   compact?: boolean
@@ -180,8 +182,10 @@ export function ZhaohuGroupFooter({
         setIssue(status?.connected ? "当前连接未开启 Bot 接入，请联系管理员。" : "请先连接招乎，再点击「创建并接入」。")
         return
       }
-      if (input.expectedScope && input.expectedScope !== status.scope) {
-        setIssue("招乎账号已变化，请重新打开建群窗口。")
+      // A draft opened offline has no authenticated socket scope yet.
+      if ((expectedAccountScope !== undefined && expectedAccountScope !== status.accountScope) ||
+          (input.expectedScope && input.expectedScope !== status.scope)) {
+        setIssue("招乎账号或环境已变化，请重新打开建群窗口。")
         return
       }
       result = await api.createGroup({
