@@ -6,6 +6,23 @@ import { pathToFileURL } from "node:url"
 import { createRequire } from "node:module"
 import { build } from "esbuild"
 import { _electron } from "playwright"
+import type { CreateZhaohuGroupInput } from "../src/shared/bots/im-create-group"
+
+type CreationWindow = typeof window & {
+  fixture: {
+    newGroups: CreateZhaohuGroupInput[]
+    openedGroups: string[]
+    attempts: string[]
+    clipboard?: string
+    clipboardDenied?: boolean
+    mainOpened: number
+    close: number
+    createError?: string
+    pending?: boolean
+    scope: string
+  }
+  showDialog(): void
+}
 
 async function main() {
   const dir = await mkdtemp(join(tmpdir(), "bot-im-dialog-"))
@@ -24,7 +41,13 @@ import {BotGroupImportWorkPicker} from './src/renderer/src/components/bots/BotGr
 window.setFixtureTheme=applyThemePreference;applyThemePreference('cmbdevclaw-white');
 const state=window.fixture={connected:false,available:false,settingsOpened:0,attempts:[],selections:[],bindings:[],opened:[],historyReads:0,openedGroups:[],mainOpened:0,close:0,lost:true,targets:[],replacements:[],scope:'test-environment'};
 Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text=>{if(state.clipboardDenied)throw Error('denied');state.clipboard=text}}});
-const api={status:async()=>({connected:state.connected,available:state.available,scope:state.scope}),replacementTargets:async(kind)=>state.targets.filter(b=>b.kind===kind),
+const api={status:async()=>({connected:state.connected,available:state.available,scope:state.scope,groupCreation:state.groupCreation}),replacementTargets:async(kind)=>state.targets.filter(b=>b.kind===kind),
+createGroup:async input=>{
+  state.newGroups.push(input);
+  if(state.createError)throw Error(state.createError);
+  if(state.pending)return {status:'pending',message:'请在已创建的群中完成接入。'};
+  return {status:'connected',bindingId:'created-binding',conversationId:'created-conversation',botId:input.botId};
+},
 list:async()=>{await state.listReady;return {items:state.bindings,before:null}},
 create:async(botId,kind,operationId,replace,selection)=>{
   state.selections.push(selection);state.attempts.push(operationId);state.replacements.push(replace);
@@ -121,7 +144,7 @@ window.showDialog();`
         })
     }
     // Deliver a new gateway response and let the open dialog discover it by polling.
-    const groupResult = async (update: Record<string, unknown>, heading: string) => {
+    const bindingResult = async (update: Record<string, unknown>, heading: string) => {
       await page.evaluate(update => {
         const f = (window as any).fixture
         const previous = f.bindings[0]
@@ -130,7 +153,7 @@ window.showDialog();`
       await page.getByRole("dialog", { name: heading, exact: true }).waitFor()
     }
     await page.getByText("尚未连接招乎", { exact: true }).waitFor()
-    assert(await page.getByRole("button", { name: "生成绑定指令" }).isDisabled())
+    assert(await page.getByRole("button", { name: "复制接入指令" }).isDisabled())
     await screenshot("bot-im-connect-offline.png")
     await page.getByRole("radio", { name: "招乎群聊", exact: true }).check()
     await page.getByText("连接招乎后，即可复制指令。", { exact: true }).waitFor()
@@ -146,7 +169,7 @@ window.showDialog();`
     await page
       .getByText("当前网关尚未开启 Bot 接入，请升级并启用后重试。", { exact: true })
       .waitFor()
-    assert(await page.getByRole("button", { name: "生成绑定指令" }).isDisabled())
+    assert(await page.getByRole("button", { name: "复制接入指令" }).isDisabled())
     await page.evaluate(() => {
       ;(window as any).fixture.available = true
     })
@@ -157,6 +180,7 @@ window.showDialog();`
     const blank = page.getByRole("radio", { name: "从空白开始", exact: true })
     const bring = page.getByRole("radio", { name: "从私聊带入内容", exact: true })
     const copyGroup = page.getByRole("button", { name: "复制接入指令", exact: true })
+    const newGroup = page.getByRole("radio", { name: "创建新群", exact: true })
     const sharedChat = page.getByRole("checkbox", { name: "私聊记录", exact: true })
     const groupProject = page.getByRole("dialog").getByRole("combobox", { name: /项目/ })
     assert(await directChat.isChecked())
@@ -167,6 +191,7 @@ window.showDialog();`
     assert.equal(await groupProject.count(), 0)
     await groupChat.check()
     assert(await blank.isChecked())
+    assert.equal(await newGroup.count(), 0, "older gateways only support binding by instruction")
     const current = page.getByRole("radio", { name: "将群接到当前 Bot 对话", exact: true })
     await current.check()
     assert(await page.getByRole("button", { name: "确认并复制接入指令" }).isEnabled())
@@ -264,6 +289,10 @@ window.showDialog();`
     assert.equal(await advanced.count(), 0)
     await page.getByRole("button", { name: /^(复制绑定指令|已复制)$/ }).click()
     await page.getByRole("button", { name: "已复制", exact: true }).waitFor()
+    // The button returns to its copy icon while the receipt retains the result.
+    const copiedNotice = page.getByRole("status").filter({ hasText: /^已复制$/ })
+    await page.getByRole("button", { name: "复制绑定指令", exact: true }).waitFor()
+    assert(await copiedNotice.isVisible())
     await screenshot("bot-im-connect-pending.png")
     await page.evaluate(() => (window as any).setFixtureTheme("codex-dark"))
     await screenshot("bot-im-connect-pending-dark.png")
@@ -279,7 +308,8 @@ window.showDialog();`
     )
     await page.setViewportSize({ width: 1100, height: 950 })
     await page.evaluate(() => (window as any).setFixtureTheme("cmbdevclaw-white"))
-    await groupResult({ state: "active", conversationKey: "group", peerLabel: "工作组", copiedWorkspaceFileCount: 2 }, "群聊已接入")
+    await bindingResult({ state: "active", conversationKey: "group", peerLabel: "工作组", copiedWorkspaceFileCount: 2 }, "群聊已接入")
+    assert.equal(await copiedNotice.count(), 0)
     await page.getByText("2 个工作空间文件", { exact: true }).waitFor()
     assert.equal(await page.locator(".bot-im-connect-code, .bot-im-connect-help, .bot-im-connect-history, .bot-im-connect-status").count(), 0)
     assert.equal(await page.evaluate(() => (window as any).fixture.historyReads), 0)
@@ -335,8 +365,8 @@ window.showDialog();`
     await page.getByRole("button", { name: "打开主对话", exact: true }).click()
     assert.equal(await page.evaluate(() => (window as any).fixture.mainOpened), 1)
     assert.equal(await page.evaluate(() => (window as any).fixture.close), closedBeforeMain + 1)
-    // Private binding keeps the original generate-and-send path, with no
-    // replacement selector. Retry keeps the exact old target.
+    // Both channels copy once and follow the returned binding. DM replacement
+    // remains automatic, and a retry must keep the original operation.
     await page.evaluate(() => {
       const f = (window as any).fixture
       f.targets = [
@@ -359,14 +389,15 @@ window.showDialog();`
         }
       ]
       f.lost = true
+      f.clipboard = ""
     })
     await directChat.check()
-    await page.getByRole("button", { name: "生成绑定指令", exact: true }).waitFor()
+    await page.getByRole("button", { name: "复制接入指令", exact: true }).waitFor()
     await page
-      .getByText("用本人账号，将指令私发给 @CMBDevClaw Bot。", { exact: true })
+      .getByText("复制后，用本人账号将指令私发给 @CMBDevClaw Bot。", { exact: true })
       .waitFor()
     await page
-      .getByText("生成新指令会自动解除原私聊绑定；发送后连接此 Bot，历史消息与任务保留。", {
+      .getByText("点击复制会先解除原私聊绑定，历史消息和任务会保留。发送指令后连接此 Bot。", {
         exact: true
       })
       .waitFor()
@@ -379,9 +410,20 @@ window.showDialog();`
       )
     })
     await screenshot("bot-im-replace-dm.png")
-    await page.getByRole("button", { name: "生成绑定指令", exact: true }).click()
+    await page.getByRole("button", { name: "复制接入指令", exact: true }).click()
     await page.getByRole("alert").getByText("回包丢失，请重试").waitFor()
-    await page.getByRole("button", { name: "生成绑定指令", exact: true }).click()
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.clipboard), "")
+    await page.getByRole("button", { name: "重试复制接入指令", exact: true }).click()
+    const dmReceipt = page.getByRole("dialog", { name: "在招乎私聊发送接入指令", exact: true })
+    await dmReceipt.waitFor()
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.clipboard), "/绑定Bot abcdefghijklmnopqrstuvwx")
+    assert.equal(await dmReceipt.getByText("群内 Bot").count(), 0)
+    assert.equal(await dmReceipt.getByRole("button", { name: "打开主对话" }).count(), 0)
+    const copyAgain = dmReceipt.getByRole("button", { name: "复制绑定指令", exact: true })
+    await copyAgain.waitFor()
+    assert(await copiedNotice.isVisible())
+    assert(await dmReceipt.getByText("发送后将自动更新绑定状态").isVisible())
+    await screenshot("bot-im-dm-pending.png", '[role="dialog"]')
     await page
       .getByText("原私聊绑定已解除。发送下方指令后连接此 Bot，历史消息与任务保留。", {
         exact: true
@@ -396,6 +438,43 @@ window.showDialog();`
       undefined,
       undefined
     ])
+    const beforeDmOpen = await page.evaluate(() => {
+      const f = (window as CreationWindow).fixture
+      return { openedGroups: f.openedGroups.length, mainOpened: f.mainOpened, close: f.close }
+    })
+    await bindingResult({ state: "active", conversationKey: "dm" }, "私聊已接入")
+    assert.equal(await copiedNotice.count(), 0)
+    assert.equal(await page.locator(".bot-im-connect-code").count(), 0)
+    assert.equal(await openGroup.count(), 0)
+    await screenshot("bot-im-dm-active.png", '[role="dialog"]')
+    await page.getByRole("button", { name: "打开主对话", exact: true }).click()
+    assert.deepEqual(await page.evaluate(() => {
+      const f = (window as CreationWindow).fixture
+      return { openedGroups: f.openedGroups.length, mainOpened: f.mainOpened, close: f.close }
+    }), { ...beforeDmOpen, mainOpened: beforeDmOpen.mainOpened + 1, close: beforeDmOpen.close + 1 })
+    await page.getByRole("button", { name: "返回接入设置" }).click()
+    assert(await directChat.isChecked())
+
+    // A clipboard failure must not create a second pending binding.
+    await page.evaluate(() => { (window as CreationWindow).fixture.clipboardDenied = true })
+    await page.getByRole("button", { name: "复制接入指令", exact: true }).click()
+    await dmReceipt.getByText("未能复制，请选中上方指令手动复制。").waitFor()
+    assert.equal(await copiedNotice.count(), 0)
+    const countAfterDm = await page.evaluate(() => (window as CreationWindow).fixture.attempts.length)
+    await page.evaluate(() => { (window as CreationWindow).fixture.clipboardDenied = false })
+    await dmReceipt.getByRole("button", { name: "复制绑定指令", exact: true }).click()
+    await dmReceipt.getByRole("button", { name: "已复制", exact: true }).waitFor()
+    assert(await copiedNotice.isVisible())
+    await page.evaluate(() => { (window as CreationWindow).fixture.clipboardDenied = true })
+    await dmReceipt.getByRole("button", { name: /^(复制绑定指令|已复制)$/ }).click()
+    await dmReceipt.getByText("未能复制，请选中上方指令手动复制。").waitFor()
+    assert.equal(await copiedNotice.count(), 0)
+    await page.evaluate(() => { (window as CreationWindow).fixture.clipboardDenied = false })
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.attempts.length), countAfterDm)
+    await bindingResult({ state: "revoked", conversationKey: "dm" }, "私聊接入已撤销")
+    assert.equal(await page.getByRole("button", { name: "打开主对话" }).count(), 0)
+    await page.getByRole("button", { name: "返回接入设置" }).click()
+    console.log("PASS: DM auto-copy, stable retry, manual copy recovery, active/revoked confirmation and main chat navigation")
     await groupChat.check()
     await page.getByText("更换已接入群的 Bot", {exact: true}).click()
     await page.getByRole("combobox", { name: "换绑目标" }).waitFor()
@@ -513,7 +592,7 @@ window.showDialog();`
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.selections.at(-1)), {
       mode: "copy_private_history", workIds: ["choice-1","choice-2","choice-3"], useOriginalTaskWorkspaces: true, includeWorkspaceFiles: true
     })
-    await groupResult({ state: "expired" }, "接入指令已过期")
+    await bindingResult({ state: "expired" }, "接入指令已过期")
     assert.equal(await openGroup.count(), 0)
     assert.equal(await page.locator(".bot-im-connect-code").count(), 0)
     await screenshot("bot-im-receipt-expired.png", '[role="dialog"]')
@@ -533,7 +612,7 @@ window.showDialog();`
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.selections.at(-1)), {
       mode: "copy_private_history", workIds: ["private-work"]
     })
-    await groupResult({ state: "active", peerLabel: "产品协作群", copiedPrivateHistory: undefined }, "群聊已接入")
+    await bindingResult({ state: "active", peerLabel: "产品协作群", copiedPrivateHistory: undefined }, "群聊已接入")
     await page.getByText("私聊记录、1 项任务", { exact: true }).waitFor()
     await page.setViewportSize({ width: 1100, height: 950 })
     await page.evaluate(() => (window as any).setFixtureTheme("cmbdevclaw-white"))
@@ -541,7 +620,7 @@ window.showDialog();`
     await page.evaluate(() => (window as any).setFixtureTheme("codex-dark"))
     await page.setViewportSize({ width: 320, height: 480 })
     const longGroup = "研发协作群" + "ReleaseEngineering".repeat(6)
-    await groupResult({ peerLabel: longGroup }, "群聊已接入")
+    await bindingResult({ peerLabel: longGroup }, "群聊已接入")
     await page.getByText(longGroup, { exact: true }).waitFor()
     for (const selector of ['[role="dialog"]', ".bot-im-receipt-body", ".bot-im-receipt-summary dd"]) {
       assert(await page.locator(selector).evaluateAll(nodes => nodes.every(el => el.scrollWidth <= el.clientWidth)))
@@ -549,7 +628,7 @@ window.showDialog();`
     await screenshot("bot-im-receipt-compact-dark.png", '[role="dialog"]')
     await page.setViewportSize({ width: 1100, height: 950 })
     await page.evaluate(() => (window as any).setFixtureTheme("cmbdevclaw-white"))
-    await groupResult({ localError: "任务文件复制失败。", peerLabel: "产品协作群" }, "群聊接入未完成")
+    await bindingResult({ localError: "任务文件复制失败。", peerLabel: "产品协作群" }, "群聊接入未完成")
     await page.getByRole("alert").getByText(/任务文件复制失败/).waitFor()
     assert.equal(await openGroup.count(), 0)
     assert.equal(await page.getByText("已带入", { exact: true }).count(), 0)
@@ -572,7 +651,7 @@ window.showDialog();`
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.selections.at(-1)), {
       mode: "independent"
     })
-    await groupResult({ state: "revoked" }, "群聊接入已撤销")
+    await bindingResult({ state: "revoked" }, "群聊接入已撤销")
     assert.equal(await page.locator(".bot-im-connect-code").count(), 0)
     assert.equal(await openGroup.count(), 0)
     await page.evaluate(()=>(window as any).showShared())
@@ -642,6 +721,89 @@ window.showDialog();`
     await page.getByRole("checkbox", { name: "历史归档 · 对账核验" }).waitFor()
     assert.equal(await page.locator(".bot-im-copy-list input:checked").count(), 16)
     assert.ok(await page.getByRole("button", { name: "下一页任务" }).isDisabled())
+    await page.evaluate(() => {
+      const f = (window as CreationWindow).fixture
+      Object.assign(f, { groupCreation: true, newGroups: [], scope: "create-test", bindings: [], targets: [] })
+      ;(window as CreationWindow).showDialog()
+    })
+    await page.getByText("招乎服务已连接", { exact: true }).waitFor()
+    assert(await directChat.isChecked())
+    assert.equal(await newGroup.count(), 0)
+    await groupChat.check()
+    const existing = page.getByRole("radio", { name: "接入已有群", exact: true })
+    assert(await existing.isChecked())
+    await current.check()
+    await newGroup.check()
+    assert(await current.isChecked())
+    assert.equal(await page.getByRole("dialog").count(), 1)
+    assert.equal(await page.getByRole("button", { name: /复制接入指令/ }).count(), 0)
+    const name = page.getByPlaceholder("输入群聊名称")
+    assert.equal(await name.inputValue(), "小 R协作群")
+    const createGroup = page.getByRole("button", { name: "创建并接入" })
+    await name.fill("  ")
+    assert(await createGroup.isDisabled())
+    await name.fill("客户反馈回访")
+    const editOpening = page.getByRole("button", { name: "预览和编辑" })
+    await editOpening.click()
+    const opening = page.getByRole("textbox", { name: "群开场白", exact: true })
+    assert.match(await opening.inputValue(), /客户反馈回访/)
+    await opening.fill("")
+    assert(await createGroup.isDisabled())
+    await opening.fill("大家好，今天讨论客户反馈。")
+    await existing.check()
+    assert(await current.isChecked())
+    assert.equal(await name.count(), 0)
+    await newGroup.check()
+    assert.equal(await name.inputValue(), "客户反馈回访")
+    await editOpening.click()
+    assert.equal(await opening.inputValue(), "大家好，今天讨论客户反馈。")
+    await blank.check()
+    await createGroup.click()
+    await page.getByText("群聊已创建，Bot 已接入", { exact: true }).waitFor()
+    const sent = await page.evaluate(() => (window as CreationWindow).fixture.newGroups)
+    assert.equal(sent.length, 1)
+    assert.ok(sent[0].operationId)
+    assert.deepEqual(sent[0], {
+      botId: "bot", expectedScope: "create-test", groupName: "客户反馈回访", members: [],
+      selection: { mode: "independent" }, openingMessage: "大家好，今天讨论客户反馈。",
+      operationId: sent[0].operationId
+    })
+    await page.getByRole("button", { name: "打开群聊", exact: true }).click()
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.openedGroups.at(-1)), "created-binding")
+    await page.getByRole("button", { name: "返回接入设置" }).click()
+    assert(await existing.isChecked())
+    await newGroup.check()
+    await page.getByRole("checkbox", { name: "发送群开场白" }).uncheck()
+    await name.fill("未确认的群")
+    await page.evaluate(() => { (window as CreationWindow).fixture.createError = "建群请求超时" })
+    await createGroup.click()
+    await page.getByText("未能完成建群", { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => "openingMessage" in (window as CreationWindow).fixture.newGroups.at(-1)!), false)
+    await page.getByRole("button", { name: "返回修改" }).click()
+    assert(await newGroup.isChecked())
+    assert.equal(await name.inputValue(), "未确认的群")
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.newGroups.length), 2)
+    await page.evaluate(() => { (window as CreationWindow).fixture.scope = "another-account" })
+    await page.getByRole("button", { name: "刷新", exact: true }).click()
+    await copyGroup.waitFor()
+    assert(await existing.isChecked())
+    await newGroup.check()
+    assert.equal(await name.inputValue(), "小 R协作群")
+    assert(await page.getByRole("checkbox", { name: "发送群开场白" }).isChecked())
+    await page.evaluate(() => {
+      const f = (window as CreationWindow).fixture
+      delete f.createError
+      f.pending = true
+    })
+    await current.check()
+    await createGroup.click()
+    await page.getByText("群聊已创建，Bot 待接入", { exact: true }).waitFor()
+    assert.equal(await createGroup.count(), 0)
+    assert.equal(await page.getByRole("button", { name: "打开群聊" }).count(), 0)
+    await page.getByRole("button", { name: "返回接入设置" }).click()
+    assert(await existing.isChecked())
+    assert(await blank.isChecked())
+    console.log("PASS: create in the group tab, shared context, retained drafts, optional opening, receipt navigation and no automatic retry")
     console.log("PASS: task search, stale response, cross-page selection, missing work removal and 96 selected tasks in three pages")
     console.log("PASS: group receipts from pending to active, expiry, revocation or local import error; group navigation, lazy delivery log, compact and dark layout")
     console.log("PASS: opt-in defaults, one advanced control, lazy reads, history-only and workspace-only choices, delayed defaults cannot overwrite manual edits, legacy sharing and empty recent list")

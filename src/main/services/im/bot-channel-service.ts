@@ -303,6 +303,8 @@ export class BotImChannelService {
         if (target.watermark !== undefined)
           await host.withContextTransition(bot, target.threadId, commit, true)
         else commit()
+      } else if (binding.kind === "dm") {
+        host.activatePersonalIm(install)
       } else {
         install()
       }

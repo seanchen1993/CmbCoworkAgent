@@ -2268,6 +2268,11 @@ export class LocalBotHost {
   get telemetry() {
     return this.store.telemetry
   }
+  /** A new DM is installed online, so setImOnline cannot signal its first transition. */
+  activatePersonalIm(install: () => void): void {
+    this.requireRunning()
+    this.updateImState(install)
+  }
   /** Invalidate the group read model when authenticated binding metadata changes. */
   activateImGroup(...args: Parameters<BotStore["contexts"]["activate"]>): void {
     this.requireRunning()

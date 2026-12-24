@@ -4864,6 +4864,26 @@ describe("authenticated IM on the existing Bot host", () => {
     }
   )
 
+  it("notifies the desktop once when a personal binding becomes usable without a chat message", async () => {
+    const f = fixture()
+    const pending = await f.service.create(f.bot.id, "dm", "bind-personal")
+    const changed = vi.fn(() => f.host.snapshot().personalIm)
+    const unsubscribe = f.host.subscribe(changed)
+    try {
+      await f.service.list(f.bot.id)
+      expect(changed).not.toHaveBeenCalled()
+      f.remote.set(pending.id, { ...pending, state: "active", conversationKey: "personal", instruction: undefined })
+      await f.service.list(f.bot.id)
+      expect(changed).toHaveBeenCalledTimes(1)
+      expect(changed).toHaveReturnedWith([{ botId: f.bot.id, connected: true }])
+      await f.service.list(f.bot.id)
+      expect(changed).toHaveBeenCalledTimes(1)
+      expect(f.calls).toEqual([])
+    } finally {
+      unsubscribe()
+    }
+  })
+
   it("does not notify or repump unchanged active IM registrations", async () => {
     const available = vi.fn(() => false),
       f = fixture(undefined, undefined, available),

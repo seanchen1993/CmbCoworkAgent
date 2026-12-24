@@ -226,7 +226,7 @@ async function main() {
                     "./BotExecutionDetailsToggle",
                     "./BotImChannelDialog",
                     "./BotImGroupConnection",
-                    "./BotImGroupReceipt",
+                    "./BotImBindingReceipt",
                     "./BotGroupChatStart",
                     "./BotGroupImportWorkPicker",
                     "./BotTaskWorkspaceButton"
