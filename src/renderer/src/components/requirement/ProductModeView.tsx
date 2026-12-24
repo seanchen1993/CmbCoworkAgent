@@ -1,11 +1,12 @@
-import { lazy, Suspense, useCallback, useRef, useState } from "react"
+import { lazy, Suspense, useCallback, useLayoutEffect, useRef, useState } from "react"
 import { useAppStore } from "@/lib/store"
 import { Loader2 } from "lucide-react"
 import { ResizeHandle } from "@/components/ui/resizable"
 import { DesignTitlebarControls } from "@/components/design/DesignTitlebarControls"
 import { ProductModeNavigation } from "./ProductModeNavigation"
 import { useProductModeController } from "./useProductModeController"
-import type { RequirementRecord } from "./requirement-data"
+import { getRequirementConversationThreadIds, type RequirementRecord } from "./requirement-data"
+import { reportDraftConversationNames } from "./requirement-name-telemetry"
 
 const EMPTY_REQUIREMENTS: RequirementRecord[] = []
 const RequirementEntryView = lazy(() =>
@@ -17,14 +18,25 @@ const DesignModeEntryView = lazy(() =>
   }))
 )
 
-export function ProductModeView({ sidebarWidth, sidebarCollapsed, onSidebarResize }: {
+export function ProductModeView({ sidebarWidth, sidebarCollapsed, onSidebarResize, onDraftThreadChange }: {
   sidebarWidth: number
   sidebarCollapsed: boolean
   onSidebarResize: (delta: number) => void
+  onDraftThreadChange?: (threadId: string | null) => void
 }): React.JSX.Element {
   const accountRevision = useAppStore(state => state.accountRevision)
   const [snapshot, setSnapshot] = useState<{ accountRevision: number; items: RequirementRecord[]; loaded: boolean }>()
   const requirements = snapshot?.accountRevision === accountRevision ? snapshot.items : EMPTY_REQUIREMENTS
+  useLayoutEffect(() => {
+    const draftIds = new Map<string, string>()
+    for (const item of requirements) {
+      if (item.creationEntry === "draft") for (const id of getRequirementConversationThreadIds(item)) draftIds.set(id, item.id)
+    }
+    return useAppStore.subscribe((state, previous) => {
+      if (state.accountRevision === previous.accountRevision && state.threads !== previous.threads)
+        reportDraftConversationNames(previous.threads, state.threads, draftIds)
+    })
+  }, [requirements])
   const loadRef = useRef<{ accountRevision: number; promise: Promise<RequirementRecord[]> } | null>(null)
   const loadLocalRequirements = useCallback((load: () => Promise<RequirementRecord[]>) => {
     if (loadRef.current?.accountRevision === accountRevision) return loadRef.current.promise
@@ -52,6 +64,14 @@ export function ProductModeView({ sidebarWidth, sidebarCollapsed, onSidebarResiz
     setProductNavigationVisible,
     selectProductModeTab
   } = useProductModeController()
+
+  const draftThreadId = activeModeTab !== "design" && selectedRequirementThreadId &&
+    requirements.some(item => item.creationEntry === "draft" && item.threadIds.includes(selectedRequirementThreadId))
+    ? selectedRequirementThreadId : null
+  useLayoutEffect(() => {
+    onDraftThreadChange?.(draftThreadId)
+    return () => onDraftThreadChange?.(null)
+  }, [draftThreadId, onDraftThreadChange])
 
   const showProductNavigation = !sidebarCollapsed && (productNavigationVisible || activeModeTab === "space")
   return (

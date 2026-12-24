@@ -16,9 +16,9 @@ const DETAIL_PAGE_SIZE = 10
 const detailMetrics: ReadonlyArray<
   readonly [key: keyof ProductOperationCounts, label: string, explanation: string]
 > = [
-  ["created", "新建需求", "成功创建的本地需求数，按需求 ID 去重。包含历史未记录入口的需求。"],
+  ["created", "新建需求", "成功创建的本地需求数，按需求 ID 去重。"],
   ["draftCreated", "草稿创建", "从创建草稿需求入口新建的需求数，按需求 ID 去重。"],
-  ["prdCreated", "PRD 创建", "从本地 PRD 需求入口新建的需求数，按需求 ID 去重。"],
+  ["prdCreated", "PRD 创建", "除草稿创建外的本地新建需求数（含历史需求），按需求 ID 去重。"],
   ["prd", "形成 PRD", "首次形成规范 PRD 的需求数，按需求 ID 去重。"],
   ["prototypes", "绑定原型", "绑定到需求的原型数，按原型 ID 去重。"],
   ["published", "发布到需求空间 3.0", "首次发布到需求空间 3.0 的需求数，按需求 ID 去重。"],
@@ -40,14 +40,12 @@ const count = (value: number): string => value.toLocaleString("zh-CN")
 const percent = (value: number | null): string =>
   value == null ? "—" : `${(value * 100).toFixed(1)}%`
 
-type CreationEntry = ProductCreationEntry | "unknown"
-const entryLabels: Record<CreationEntry, string> = {
+const entryLabels: Record<ProductCreationEntry, string> = {
   draft: "草稿创建",
-  local: "PRD 创建",
-  unknown: "未记录"
+  local: "PRD 创建"
 }
-const rowEntry = (row: ProductRequirementDetail): CreationEntry =>
-  isLocalRequirement(row) ? (row.creationEntry ?? "unknown") : "unknown"
+const rowEntry = (row: ProductRequirementDetail): ProductCreationEntry =>
+  isLocalRequirement(row) && row.creationEntry === "draft" ? "draft" : "local"
 
 const splitCount = (value: number | undefined): string => (value == null ? "—" : count(value))
 
@@ -132,7 +130,6 @@ export function ProductModeOperationsPanel({
     )
   if (!data) return <div className="p-4 text-sm text-muted-foreground">暂无产品模式数据</div>
   const t = data.totals
-  const unclassified = t.created - t.draftCreated - t.prdCreated
   const users = data.usersByMetric[userMetric]
   const orgs = data.orgsByMetric[orgMetric]
   const currentUserPage = Math.min(userPage, Math.max(1, Math.ceil(users.length / PAGE_SIZE)))
@@ -155,7 +152,7 @@ export function ProductModeOperationsPanel({
             description="所选日期内成功创建的本地需求，按需求 ID 去重。"
             icon={FilePlus2}
             color="bg-blue-500"
-            breakdown={`草稿创建 ${splitCount(t.draftCreated)} · PRD 创建 ${splitCount(t.prdCreated)}${unclassified > 0 ? ` · 未记录 ${count(unclassified)}` : ""}`}
+            breakdown={`草稿创建 ${splitCount(t.draftCreated)} · PRD 创建 ${splitCount(t.prdCreated)}`}
           />
           <Stat
             label="形成规范 PRD 的需求个数"
@@ -411,7 +408,7 @@ function RequirementDetailsTable(
     | { kind: "space"; rows: ProductRequirementDetail[] }
 ): React.JSX.Element {
   const local = props.kind === "local"
-  const [entryFilter, setEntryFilter] = useState<CreationEntry | "all">("all")
+  const [entryFilter, setEntryFilter] = useState<ProductCreationEntry | "all">("all")
   const rows = useMemo(
     () =>
       local && entryFilter !== "all"
@@ -436,7 +433,7 @@ function RequirementDetailsTable(
       headerAction={
         local ? (
           <div className="flex flex-wrap gap-1" aria-label="筛选创建入口">
-            {(["all", "draft", "local", "unknown"] as const).map((entry) => (
+            {(["all", "draft", "local"] as const).map((entry) => (
               <button
                 key={entry}
                 type="button"
@@ -475,7 +472,7 @@ function RequirementDetailsTable(
             <>
               <td className="px-3 py-2 whitespace-nowrap">
                 <span
-                  className={`rounded px-2 py-0.5 text-[11px] ${rowEntry(row) === "draft" ? "bg-blue-500/10 text-blue-600 dark:text-blue-400" : rowEntry(row) === "local" ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" : "bg-muted text-muted-foreground"}`}
+                  className={`rounded px-2 py-0.5 text-[11px] ${rowEntry(row) === "draft" ? "bg-blue-500/10 text-blue-600 dark:text-blue-400" : "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"}`}
                 >
                   {entryLabels[rowEntry(row)]}
                 </span>

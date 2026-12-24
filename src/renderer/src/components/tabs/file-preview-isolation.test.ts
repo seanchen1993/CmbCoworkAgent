@@ -251,15 +251,15 @@ describe("persisted active file preview isolation", () => {
 
   it("keeps an explicit overlay file request until the drawer closes", () => {
     const handledRequest = resourcePanelOverlay.match(
-      /const clearHandledPreviewRequest = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[preview\.clear\]\)/
+      /const clearHandledPreviewRequest = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[clearPreview\]\)/
     )?.[1]
     const closeOverlay = resourcePanelOverlay.match(
-      /const close = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[detachBrowser, parentPreview\.clear, sidePreview\.clear\]\)/
+      /const close = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[detachBrowser, parentPreview\.clear, sidePreview\.clear[^\]]*\]\)/
     )?.[1]
 
     expect(handledRequest).toBeDefined()
     expect(handledRequest).not.toContain("setFilePreview(null)")
-    expect(handledRequest).toContain("preview.clear()")
+    expect(handledRequest).toContain("clearPreview()")
     expect(closeOverlay).toBeDefined()
     expect(closeOverlay).toContain("setFilePreview(null)")
     expect(closeOverlay).toContain("setFilePreviewThreadId(null)")
@@ -331,7 +331,7 @@ describe("persisted active file preview isolation", () => {
     expect(directModeSelection).toContain("close()")
     expect(directModeSelection).toContain("setRightModule(nextMode)")
     expect(resourcePanelOverlay).toContain("setOpen(false)")
-    expect(resourcePanelOverlay).toContain("parentPreview.clear()")
+    expect(resourcePanelOverlay).toContain("clearParentPreview()")
     expect(resourcePanelOverlay).toMatch(
       /const close = useCallback\(\(\) => \{[\s\S]*?setOpen\(false\)[\s\S]*?detachBrowser\(\)/
     )

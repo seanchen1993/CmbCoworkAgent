@@ -241,7 +241,7 @@ describe("product draft chat", () => {
     const rename = vi.fn(async () => ({ success: true, requirement: { id: "req", title: "新名称" }, threadUpdatedAt: 500 }))
     const addThreadSummary = vi.fn(), invalidateSidebarRow = vi.fn(), onRequirementUpdated = vi.fn(), setTitleEdit = vi.fn()
     const resident = { thread_id: "thread", title: "旧名称", updated_at: new Date(400), metadata: { requirementId: "req" } }
-    const bindings = { titleEdit: { threadId: "thread", value: " 新名称 " }, threadId: "thread", requirement: { id: "req", system: "sys" },
+    const bindings = { titleEdit: { threadId: "thread", value: " 新名称 " }, threadId: "thread", requirement: { id: "req", system: "sys", creationEntry: "draft" },
       titleSavingRef: { current: false }, setTitleSaving: vi.fn(), window: { api: { requirements: { rename } } },
       useAppStore: { getState: () => ({ threads: [resident], addThreadSummary }) }, invalidateSidebarRow, onRequirementUpdated,
       fromPersistedRequirement: (item: unknown) => item, setTitleEdit, currentThreadIdRef: { current: "thread" }, toast: { error: vi.fn() } }
@@ -276,8 +276,9 @@ describe("product draft chat", () => {
     await evaluate<() => Promise<void>>(refresh, { ...bindings, statusRefreshingRef: { current: true } })()
     expect(reload).toHaveBeenCalledOnce()
     const header = readFileSync(file, "utf8").split('{requirement.creationEntry === "draft" && <div className="ml-auto')[1].split("{threadId ?")[0]
-    expect(header.match(/variant="link"/g)).toHaveLength(5)
-    expect(header).toMatch(/variant="outline"[^>]+aria-expanded=\{draftArtifactsOpen\}/)
+    expect(header).toContain('variant={id === "artifacts" ? "outline" : "link"}')
+    expect(header).toContain('aria-expanded={expanded}')
+    expect(header).toContain("actions={compactHeader ? draftActions : undefined}")
     expect(header).not.toContain('aria-label="刷新状态"')
     expect(header).toContain("onRefresh={handleRefreshStatus}")
   })
@@ -310,16 +311,16 @@ describe("product draft chat", () => {
     const completion = readFileSync(file, "utf8")
     expect(completion).toContain('status === "generated" || status === "published"')
     const component = readFileSync(file, "utf8")
-    expect(component).toContain('{!conversationLoading && prdGenerationCompleted && <>')
-    expect(component).toContain('{requirementSpacePublished ? (')
+    expect(component).toContain('if (!conversationLoading && prdGenerationCompleted)')
+    expect(component).toContain('draftActions.push(requirementSpacePublished ? {')
     expect(component).toContain('requirementSpaceManifest?.prd.prDetailUrl?.trim()')
     expect(component).toContain('window.electron.openExternal(url)')
     expect(component).toContain('查看需求详情')
-    expect(component).toContain("onClick={handlePublishToRequirementSpace}")
-    expect(component).toContain("onClick={startRequirementDevelopment}")
-    expect(component).toContain("onClick={startDraftRequirementDesign}")
-    expect(component).toContain('{hasDevelopmentSession ? "继续开发" : "去开发"}')
-    expect(component).toContain('{hasDraftDesignSession ? "继续设计" : "去设计"}')
+    expect(component).toContain("onSelect: handlePublishToRequirementSpace")
+    expect(component).toContain("onSelect: startRequirementDevelopment")
+    expect(component).toContain("onSelect: startDraftRequirementDesign")
+    expect(component).toContain('label: hasDevelopmentSession ? "继续开发" : "去开发"')
+    expect(component).toContain('label: hasDraftDesignSession ? "继续设计" : "去设计"')
   })
 
   it("shows reset actions only for associated sessions that actually exist", async () => {
@@ -477,6 +478,75 @@ describe("product draft chat", () => {
     for (const mainView of ["dashboard", "market", "design-market", "scheduled", "kanban", "claudecode", "evolution"]) {
       expect(evaluate(mode, { mainView })).toBe("thread")
     }
+  })
+
+  it("uses the standard RightPanel route for a mounted draft and leaves other modes unchanged", () => {
+    const file = root + "panels/ResourcePanelOverlay.tsx"
+    const draft = expression(file, "standardDraftPanelMounted")
+    expect(evaluate(draft, { renderedMainView: "design", draftPanelThreadId: "draft", activeThreadId: "draft" })).toBe(true)
+    expect(evaluate(draft, { renderedMainView: "thread", draftPanelThreadId: "draft", activeThreadId: "draft" })).toBe(false)
+    expect(evaluate(draft, { renderedMainView: "design", draftPanelThreadId: "draft", activeThreadId: "other" })).toBe(false)
+    const standard = expression(file, "standardRightPanelMounted")
+    const base = { standardDraftPanelMounted: false, renderedMainView: "thread", isAgentFocusActive: false,
+      rightPanelCollapsed: false, renderedPanelThreadId: "ordinary" }
+    expect(evaluate(standard, base)).toBe(true)
+    expect(evaluate(standard, { ...base, rightPanelCollapsed: true })).toBe(false)
+    expect(evaluate(standard, { ...base, renderedMainView: "design" })).toBe(false)
+    expect(evaluate(standard, { ...base, standardDraftPanelMounted: true, renderedMainView: "design", rightPanelCollapsed: true })).toBe(true)
+    const source = readFileSync(file, "utf8")
+    expect(source).not.toContain("resourceDockOwner")
+    expect(source).not.toContain("draftPanelLayout")
+    expect(source).not.toContain("createPortal")
+    const conversation = readFileSync(root + "requirement/RequirementConversationView.tsx", "utf8")
+    expect(conversation).toContain("if (draftResourceVisible) closeDraftArtifacts()")
+    const app = readFileSync("src/renderer/src/App.tsx", "utf8")
+    expect(app).toContain("threadId={draftPanelThreadId} moduleMode={panelModule} hideTabs")
+    expect(app).toContain("onDraftThreadChange={setProductDraftThreadId}")
+    const panel = readFileSync(root + "panels/RightPanel.tsx", "utf8")
+    expect(panel).toContain('const workPanelVisible = moduleMode === "work" && !hideTabs')
+  })
+
+  it("keeps ordinary HTML optional and preserves the original restricted surface behavior", () => {
+    const conversation = readFileSync(root + "requirement/RequirementConversationView.tsx", "utf8")
+    expect(conversation).toContain("if (!draftArtifactsOpen && threadId) closeDraftResourcePanel(threadId)")
+    const overlay = readFileSync(root + "panels/ResourcePanelOverlay.tsx", "utf8")
+    expect(overlay).toContain("isAgentFocusActive || btwTabsVisible || route.showCustomizeView")
+    expect(overlay).not.toContain("sideBrowserRequest")
+    expect(overlay).toContain("if (overlayThreadId) invalidateOpenResourcePreviewIntent(overlayThreadId)")
+    const panel = readFileSync(root + "panels/RightPanel.tsx", "utf8")
+    expect(panel).toContain("if (isPreviewTree) return openPreviewFile(path)")
+    expect(panel).toContain("onInitialUrlHandled={onBrowserUrlHandled}")
+    expect(panel).not.toContain("reloadToken={browserNavigation?.id}")
+  })
+
+  it("moves all available draft actions into More when the header is too narrow, without repeated state updates", () => {
+    const file = root + "requirement/RequirementConversationView.tsx"
+    const width = evaluate<number>(expression(file, "requiredHeaderWidth"), {
+      draftActions: ["查看产物", "发布到需求空间 3.0", "去开发", "去设计"].map(label => ({ label }))
+    })
+    const code = readFileSync(file, "utf8")
+    const effect = code.match(/useLayoutEffect\(\(\) => \{\n    if \(!?showPrdPanel[\s\S]*?\n  \}, \[showPrdPanel, requiredHeaderWidth\]\)/)
+    // The actual width observer sets state only when crossing the threshold.
+    expect(effect).toBeDefined()
+    const body = code.match(/useLayoutEffect\(\(\) => \{\n    if \(showPrdPanel \|\| !headerRef.current\) return([\s\S]*?)\n  \}, \[showPrdPanel, requiredHeaderWidth\]\)/)
+    expect(body).toBeDefined()
+    const header = { clientWidth: width + 20 }
+    const setCompactHeader = vi.fn()
+    const disconnect = vi.fn()
+    let resize: () => void = () => undefined
+    const cleanup = evaluate<() => (() => void)>('() => { if (showPrdPanel || !headerRef.current) return' + body![1] + '}', {
+      showPrdPanel: false, headerRef: { current: header }, requiredHeaderWidth: width, setCompactHeader,
+      ResizeObserver: class { constructor(fn: () => void) { resize = fn } observe() {} disconnect() { disconnect() } }
+    })()
+    header.clientWidth = width - 10; resize()
+    header.clientWidth = width - 30; resize()
+    header.clientWidth = width + 10; resize()
+    expect(setCompactHeader.mock.calls).toEqual([[false], [true], [false]])
+    cleanup()
+    expect(disconnect).toHaveBeenCalledOnce()
+    expect(code).toContain("!compactHeader && draftActions.map")
+    expect(code).toContain("actions={compactHeader ? draftActions : undefined}")
+    expect(readFileSync(root + "requirement/DraftRequirementMoreActions.tsx", "utf8")).toContain("actions.map")
   })
 
   it("omits the PRD details panel for draft requirements only", () => {

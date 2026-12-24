@@ -4,12 +4,14 @@ import type {
   RequirementDesignPageRecord,
   RequirementDesignSourceStatusResult
 } from "../../../../shared/requirement-design-source"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { Bot, Check, Code2, Eye, FileText, FolderOpen, Palette, PanelRightOpen, Pencil, Upload, X } from "lucide-react"
 import { getDisplayThreadTitle } from "../../../../shared/thread-search-scope"
 import { toast } from "sonner"
 import { ChatContainer } from "@/components/chat/ChatContainer"
 import { FilesContent } from "@/components/panels/RightPanel"
+import { closeDraftResourcePanel } from "./useProductModeController"
+import { reportRequirementNameUpdate } from "./requirement-name-telemetry"
 import { NewRequirementChatWelcome } from "./NewRequirementChatWelcome"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -70,7 +72,7 @@ import {
 import {
   REQUIREMENT_WORKBENCH_SKILL_ID
 } from "./requirement-session-capabilities"
-import { DraftRequirementMoreActions } from "./DraftRequirementMoreActions"
+import { DraftRequirementMoreActions, type DraftRequirementAction } from "./DraftRequirementMoreActions"
 import { RequirementDetailsPanel } from "./RequirementDetailsPanel"
 import { getSelectedRequirementSystem } from "./requirement-store"
 import {
@@ -244,6 +246,10 @@ function RequirementConversationSession({
         store.addThreadSummary({ ...resident, title, updated_at: new Date(Math.max(+new Date(resident.updated_at), result.threadUpdatedAt)), metadata: { ...resident.metadata, requirementTitle: title } })
       }
       invalidateSidebarRow(threadId)
+      // Draft conversation title changes are observed by ProductModeView.
+      if (requirement.creationEntry !== "draft" && title !== requirement.title) {
+        reportRequirementNameUpdate(requirement.id, title, "local")
+      }
       onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
       setTitleEdit(current => current?.threadId === threadId ? null : current)
     } catch (error) {
@@ -303,6 +309,10 @@ function RequirementConversationSession({
   const hasArtifacts = workspaceFiles.some(file => !file.is_dir)
   const showDraftArtifacts = !showPrdPanel && draftArtifactsOpen
   const showRightPanel = showPrdPanel ? !rightPanelCollapsed : showDraftArtifacts
+  const closeDraftArtifacts = useCallback(() => setDraftArtifactsOpen(false), [])
+  const draftResourceVisible = useAppStore(state => !showPrdPanel && state.currentThreadId === threadId &&
+    (state.rightModule === "browser" || state.rightModule === "preview"))
+  useLayoutEffect(() => { if (draftResourceVisible) closeDraftArtifacts() }, [draftResourceVisible, closeDraftArtifacts])
   const [functionWorkspaceOpen, setFunctionWorkspaceOpen] = useState(false)
   const [statusRefreshing, setStatusRefreshing] = useState(false)
   const [designStatus, setDesignStatus] = useState<RequirementDesignSourceStatusResult | null>(null)
@@ -1327,9 +1337,53 @@ function RequirementConversationSession({
     threadId
   ])
 
+  const draftActions: DraftRequirementAction[] = []
+  if (!showPrdPanel) {
+    if (hasArtifacts) draftActions.push({
+      id: "artifacts", label: "查看产物", icon: FolderOpen, expanded: draftArtifactsOpen,
+      onSelect: () => {
+        if (!draftArtifactsOpen && threadId) closeDraftResourcePanel(threadId)
+        setDraftArtifactsOpen(!draftArtifactsOpen)
+      }
+    })
+    if (!conversationLoading && productStatus === "草稿") draftActions.push({
+      id: "generate", label: "生成规范 PRD", icon: FileText,
+      onSelect: () => void queuePrdGeneration().catch(error => toast.error(error instanceof Error ? error.message : "生成规范 PRD 失败"))
+    })
+    if (!conversationLoading && prdGenerationCompleted) {
+      draftActions.push(requirementSpacePublished ? {
+        id: "detail", label: "查看需求详情", icon: Eye, disabled: !requirementSpaceManifest?.prd.prDetailUrl?.trim(),
+        onSelect: () => {
+          const url = requirementSpaceManifest?.prd.prDetailUrl?.trim()
+          if (url) void window.electron.openExternal(url)
+        }
+      } : { id: "publish", label: "发布到需求空间 3.0", icon: Upload, onSelect: handlePublishToRequirementSpace },
+      { id: "develop", label: hasDevelopmentSession ? "继续开发" : "去开发", icon: Code2, onSelect: startRequirementDevelopment },
+      { id: "design", label: hasDraftDesignSession ? "继续设计" : "去设计", icon: Palette, onSelect: startDraftRequirementDesign })
+    }
+  }
+  const headerRef = useRef<HTMLDivElement>(null)
+  const [compactHeader, setCompactHeader] = useState(false)
+  const requiredHeaderWidth = 280 + draftActions.reduce((width, action) => width + action.label.length * 14 + 40, 0)
+  useLayoutEffect(() => {
+    if (showPrdPanel || !headerRef.current) return
+    const header = headerRef.current
+    let compact = header.clientWidth < requiredHeaderWidth
+    setCompactHeader(compact)
+    const observer = new ResizeObserver(() => {
+      const next = header.clientWidth < requiredHeaderWidth
+      if (next !== compact) {
+        compact = next
+        setCompactHeader(next)
+      }
+    })
+    observer.observe(header)
+    return () => observer.disconnect()
+  }, [showPrdPanel, requiredHeaderWidth])
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-grid-subtle">
-      <div className="min-h-0 flex-1 overflow-x-auto overflow-y-hidden bg-grid-subtle">
+      <div className="min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden bg-grid-subtle">
         <div
           className="grid h-full min-h-0"
           style={{
@@ -1343,8 +1397,8 @@ function RequirementConversationSession({
               functionWorkspaceOpen ? "hidden" : "flex"
             )}
           >
-            <div className="flex h-[37px] shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-background-elevated px-4">
-              <div className="flex min-w-0 items-center gap-2.5 text-sm font-semibold text-foreground">
+            <div ref={headerRef} className="flex h-[37px] shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-background-elevated px-4">
+              <div className={cn("flex min-w-0 items-center gap-2.5 text-sm font-semibold text-foreground", !showPrdPanel && "flex-1")}>
                 <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
                   <Bot className="size-3.5" />
                 </span>
@@ -1377,23 +1431,14 @@ function RequirementConversationSession({
                 <PanelRightOpen className="size-3.5" />
               </Button>}
               {requirement.creationEntry === "draft" && <div className="ml-auto flex shrink-0 items-center gap-4">
-                {hasArtifacts && <Button type="button" size="sm" variant="outline" className="h-7 gap-1 px-2 text-muted-foreground hover:text-foreground" aria-expanded={draftArtifactsOpen}
-                  onClick={() => setDraftArtifactsOpen(open => !open)}><FolderOpen className="size-3.5" />查看产物</Button>}
-                {!conversationLoading && productStatus === "草稿" && <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={() => void queuePrdGeneration().catch((error) => toast.error(error instanceof Error ? error.message : "生成规范 PRD 失败"))}><FileText className="size-3.5" />生成规范 PRD</Button>}
-                {!conversationLoading && prdGenerationCompleted && <>
-                  {requirementSpacePublished ? (
-                    <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0"
-                      disabled={!requirementSpaceManifest?.prd.prDetailUrl?.trim()}
-                      onClick={() => {
-                        const url = requirementSpaceManifest?.prd.prDetailUrl?.trim()
-                        if (url) void window.electron.openExternal(url)
-                      }}><Eye className="size-3.5" />查看需求详情</Button>
-                  ) : <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={handlePublishToRequirementSpace}><Upload className="size-3.5" />发布到需求空间 3.0</Button>}
-                  <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={startRequirementDevelopment}><Code2 className="size-3.5" />{hasDevelopmentSession ? "继续开发" : "去开发"}</Button>
-                  <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={startDraftRequirementDesign}><Palette className="size-3.5" />{hasDraftDesignSession ? "继续设计" : "去设计"}</Button>
-                </>}
+                {!compactHeader && draftActions.map(({ id, label, icon: Icon, onSelect, disabled, expanded }) =>
+                  <Button key={id} type="button" size="sm" variant={id === "artifacts" ? "outline" : "link"}
+                    className={id === "artifacts" ? "h-7 gap-1 px-2 text-muted-foreground hover:text-foreground" : "h-7 gap-1 px-0"}
+                    aria-expanded={expanded} disabled={disabled} onClick={onSelect}><Icon className="size-3.5" />{label}</Button>
+                )}
                 <DraftRequirementMoreActions requirement={requirement} manifest={requirementSpaceManifest}
                   refreshing={statusRefreshing || manifestLoading} canRefresh={Boolean(threadId)}
+                  actions={compactHeader ? draftActions : undefined}
                   onRefresh={handleRefreshStatus} onResetDevelopment={resetRequirementDevelopment} onResetDesign={clearPrototypeDesign} />
               </div>}
             </div>
@@ -1417,7 +1462,7 @@ function RequirementConversationSession({
           {showDraftArtifacts && <aside className="flex min-h-0 min-w-0 flex-col border-l border-border/60 bg-background">
             <div className="flex h-[37px] shrink-0 items-center justify-between border-b border-border/80 px-3">
               <span className="text-sm font-medium">产物文件</span>
-              <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="关闭产物面板" onClick={() => setDraftArtifactsOpen(false)}><X className="size-4" /></Button>
+              <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="关闭产物面板" onClick={closeDraftArtifacts}><X className="size-4" /></Button>
             </div>
             <div className="min-h-0 flex-1"><FilesContent threadId={threadId} visible onFileSelect={openWorkspaceFilePreview} defaultExpandAll /></div>
           </aside>}

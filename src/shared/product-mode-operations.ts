@@ -1,6 +1,7 @@
 /** Product-mode business facts. Counts are derived from these events, not emitted separately. */
 export const PRODUCT_EVENTS = {
   created: "product.requirement.created",
+  nameUpdated: "product.requirement.name_updated",
   deleted: "product.requirement.deleted",
   prd: "product.prd.generated",
   published: "product.requirement.published",
@@ -13,6 +14,11 @@ export const PRODUCT_EVENTS = {
 } as const
 
 export type ProductCreationEntry = "draft" | "local"
+
+export function normalizeProductRequirementName(value: unknown): string | null {
+  const name = typeof value === "string" ? value.trim() : ""
+  return name && name !== "新需求草稿" && !/^Thread \d+$/i.test(name) ? name : null
+}
 
 export interface ProductEventFact {
   eventName: string
@@ -120,8 +126,8 @@ type RequirementActivity = {
   name?: { value: string; at: number }
 }
 
-function creationEntryOf(row?: RequirementActivity): ProductCreationEntry | null {
-  return readCreationEntry(row?.snapshot?.event) ?? row?.creationEntry ?? null
+function creationEntryOf(row?: RequirementActivity): ProductCreationEntry {
+  return readCreationEntry(row?.snapshot?.event) ?? row?.creationEntry ?? "local"
 }
 
 function eventIdentity(fact?: TimedFact): Pick<ProductRequirementDetail, "time" | "user" | "org"> {
@@ -190,7 +196,7 @@ export function fillProductRequirementCreations(
         row: {
           ...row,
           ...eventIdentity(fact),
-          name,
+          name: row.name ?? name,
           creationEntry: readCreationEntry(fact.event) ?? row.creationEntry
         },
         at: fact.at
@@ -202,6 +208,26 @@ export function fillProductRequirementCreations(
   // Enrichment only looks before the filter's start; known rows remain ahead of filled rows.
   filled.sort((a, b) => b.at - a.at || compareUserIds(a.row.id, b.row.id))
   return [...known, ...filled.map(({ row }) => row), ...missing]
+}
+
+/** Name facts never establish a creation snapshot or increment any metric. */
+export function fillProductRequirementNames(
+  rows: LocalProductRequirementDetail[],
+  events: ProductEventFact[]
+): LocalProductRequirementDetail[] {
+  const latest = new Map<string, { name: string; at: number }>()
+  for (const event of events) {
+    if (event.eventName !== PRODUCT_EVENTS.nameUpdated || isSpaceProductRequirement(event)) continue
+    const id = event.properties?.requirementId?.trim()
+    const name = normalizeProductRequirementName(event.properties?.requirementName)
+    const at = Date.parse(event.eventTime)
+    if (!id || !name || !Number.isFinite(at)) continue
+    if (at >= (latest.get(id)?.at ?? -Infinity)) latest.set(id, { name, at })
+  }
+  return latest.size ? rows.map(row => {
+    const fact = latest.get(row.id)
+    return fact && fact.name !== row.name ? { ...row, name: fact.name } : row
+  }) : rows
 }
 
 export interface ProductOperationsData {
@@ -292,6 +318,7 @@ export function aggregateProductOperations(
     detail[metric] += 1
   }
   const localRequirements = new Map<string, RequirementActivity>()
+  const nameFacts: ProductEventFact[] = []
   const spaceRequirements = new Map<string, RequirementActivity>()
   const firstPrd = new Map<string, number>()
   const firstCreated = new Map<string, number>()
@@ -302,6 +329,10 @@ export function aggregateProductOperations(
     const id = event.properties?.requirementId?.trim()
     if (!id) continue
     const at = Date.parse(event.eventTime)
+    if (event.eventName === PRODUCT_EVENTS.nameUpdated) {
+      nameFacts.push(event)
+      continue
+    }
     if (event.eventName === PRODUCT_EVENTS.created && !firstCreated.has(id))
       firstCreated.set(id, at)
     if (event.eventName === PRODUCT_EVENTS.prd && !firstPrd.has(id)) firstPrd.set(id, at)
@@ -409,7 +440,7 @@ export function aggregateProductOperations(
       for (const id of ids) {
         const entry = creationEntryOf(localRequirements.get(id))
         if (entry === "draft") draftCreated++
-        else if (entry === "local") prdCreated++
+        else prdCreated++
       }
     return { draftCreated, prdCreated }
   }
@@ -463,12 +494,12 @@ export function aggregateProductOperations(
         prdCohort.length
       )
     },
-    localRequirementDetails: requirementRows(localRequirements, (row, activity) => ({
+    localRequirementDetails: fillProductRequirementNames(requirementRows(localRequirements, (row, activity) => ({
       ...row,
       prd: activity.prd,
       published: activity.published,
       creationEntry: creationEntryOf(activity)
-    })),
+    })), nameFacts),
     spaceRequirementDetails: requirementRows(spaceRequirements, (row) => row),
     users: rankedUsers.created,
     usersByMetric: rankedUsers,
