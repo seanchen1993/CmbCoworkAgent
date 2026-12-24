@@ -4,6 +4,19 @@
 
 模型列表将用户保存的默认模型放在首位。未设置默认模型时，优先使用可用的码豆模型PRO。固定路由收到明确的模型引用后，模型缺失或缺少密钥时会提示模型不可用。
 
+## 决策模型 `[内置]decision-model-flash`
+
+在「编辑模型配置 → 决策模型」中可以测试连接、调整请求超时、启用或停用内置模型。它默认停用，与自定义决策模型共用一个启用名额。切换后从下一轮任务生效。请求超时默认为 5000 毫秒，自动复核最长等待 2500 毫秒。「恢复默认」只重置请求超时，保存后生效。
+
+所有环境均使用同一套 UAT 决策服务，切换 `idleModelUseUat` 只影响对话模型。构建前按[环境变量加密说明](env-encryption-guide.md)在仓库 `.env` 中配置以下主进程变量，缺少地址或密钥时隐藏内置模型。
+
+```dotenv
+MAIN_VITE_DECISION_MODEL_UAT_BASE_URL=http://open-llm.uat.cmbchina.cn/llm/decision-model-flash/v1
+MAIN_VITE_DECISION_MODEL_UAT_API_KEY=<决策服务独立密钥>
+```
+
+主进程在地址后追加 `/decisions`，采用 Bearer 鉴权。配置随应用构建发布。启用模型后，在「设置 → 通用」中分别开启需要的功能，参见[决策模型调用权限](decision-hooks-m2.md)。
+
 ## 码豆模型PRO 与闲时模型 Ultra（生产 / UAT）
 
 在仓库 `.env` 中配置以下变量，沿用 `envcrypt` Git 过滤器加密保存的流程（见 [环境变量加密说明](env-encryption-guide.md)）：

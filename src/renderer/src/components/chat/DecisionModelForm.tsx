@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import {
+  BUILTIN_DECISION_ID,
   DECISION_REVIEW_TIMEOUT_MAX,
   DECISION_TIMEOUT_DEFAULT,
   DECISION_TIMEOUT_MAX,
@@ -57,6 +58,7 @@ export function DecisionModelForm({ close }: { close: () => void }): React.JSX.E
   }, [api])
 
   const saved = catalog.models.find((m) => m.id === draft.id)
+  const builtin = draft.id === BUILTIN_DECISION_ID
   const hasKey = saved?.hasApiKey && saved.baseUrl === draft.baseUrl.trim().replace(/\/+$/, "")
   const ready =
     !busy &&
@@ -127,7 +129,12 @@ export function DecisionModelForm({ close }: { close: () => void }): React.JSX.E
                 : "border-transparent hover:bg-muted")
             }
           >
-            <span className="flex-1 truncate">{item.name}</span>
+            {item.id === BUILTIN_DECISION_ID && (
+              <span className="shrink-0 rounded bg-muted px-1 text-muted-foreground">内置</span>
+            )}
+            <span className="flex-1 truncate" title={item.name}>
+              {item.name}
+            </span>
             {item.id === catalog.activeId && <span className="text-primary">已启用</span>}
           </button>
         ))}
@@ -151,6 +158,7 @@ export function DecisionModelForm({ close }: { close: () => void }): React.JSX.E
               <span>{label}</span>
               <Input
                 className="h-8 text-foreground"
+                disabled={builtin}
                 value={draft[key]}
                 placeholder={placeholder}
                 onChange={(e) => update({ [key]: e.target.value })}
@@ -181,6 +189,7 @@ export function DecisionModelForm({ close }: { close: () => void }): React.JSX.E
             <div className="relative">
               <Input
                 id="decision-key"
+                disabled={builtin}
                 type={showKey ? "text" : "password"}
                 className="h-8 pr-9 text-foreground"
                 autoComplete="off"
@@ -220,7 +229,16 @@ export function DecisionModelForm({ close }: { close: () => void }): React.JSX.E
           )}
         </fieldset>
         <div className="flex gap-2 pt-3">
-          {draft.id && (
+          {builtin ? (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy || draft.timeoutMs === DECISION_TIMEOUT_DEFAULT}
+              onClick={() => update({ timeoutMs: DECISION_TIMEOUT_DEFAULT })}
+            >
+              恢复默认
+            </Button>
+          ) : draft.id ? (
             <Button
               variant="destructive"
               size="sm"
@@ -229,7 +247,7 @@ export function DecisionModelForm({ close }: { close: () => void }): React.JSX.E
             >
               删除
             </Button>
-          )}
+          ) : null}
           <Button className="ml-auto" variant="outline" size="sm" onClick={close}>
             取消
           </Button>
