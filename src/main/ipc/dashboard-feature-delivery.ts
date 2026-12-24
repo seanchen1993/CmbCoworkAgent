@@ -3,6 +3,7 @@ import {
   FEATURE_DELIVERY_DATE_FIELDS,
   FEATURE_DELIVERY_DATE_LABELS,
   FEATURE_DELIVERY_PHASES,
+  FEATURE_DELIVERY_SAME_DAY_TEST_NOTE,
   FEATURE_DELIVERY_STATES,
   UNCLASSIFIED_FEATURE_TYPE,
   featureDeliveryPhaseDates,
@@ -214,6 +215,13 @@ function days(
   return value
 }
 
+function hasSameDayTest({
+  testDate,
+  testEndDate
+}: Pick<FeatureDeliveryRow, "testDate" | "testEndDate">): boolean {
+  return testEndDate !== "" && testDate.slice(0, 10) === testEndDate.slice(0, 10)
+}
+
 function deliveryRow(feature: Fact, project: Fact | undefined, asOf: string): FeatureDeliveryRow {
   const issues: string[] = []
   const receiveFeatureTime = normalizedDate(feature.receiveFeatureTime)
@@ -243,6 +251,12 @@ function deliveryRow(feature: Fact, project: Fact | undefined, asOf: string): Fe
     const endpoints = featureDeliveryPhaseDates(dates, phase, asOf)
     return endpoints ? days(endpoints.start.value, endpoints.end.value, phase, issues) : null
   }
+  const pendingDays = phaseDays("pendingDays")
+  const developmentDays = phaseDays("developmentDays")
+  const testingDays = phaseDays("testingDays")
+  if (testingDays !== null && hasSameDayTest(dates)) {
+    issues.push(`${FEATURE_DELIVERY_PHASES.testingDays}：${FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}`)
+  }
 
   return {
     featureCode: text(feature.featureCode),
@@ -256,9 +270,9 @@ function deliveryRow(feature: Fact, project: Fact | undefined, asOf: string): Fe
     pm: text(project?.pm),
     ...dates,
     syncedAt: normalizedDate(feature.syncedAt),
-    pendingDays: phaseDays("pendingDays"),
-    developmentDays: phaseDays("developmentDays"),
-    testingDays: phaseDays("testingDays"),
+    pendingDays,
+    developmentDays,
+    testingDays,
     releaseDays: phaseDays("releaseDays"),
     issues
   }
@@ -285,9 +299,8 @@ export function summarizeFeatureDelivery(rows: FeatureDeliveryRow[]): FeatureDel
     counts[row.state]++
     for (const phase of phases) {
       const value = row[phase]
-      if (value !== null) {
-        samples[phase].push({ value, completed: isFeatureDeliveryPhaseComplete(row.state, phase) })
-      }
+      if (value === null || (phase === "testingDays" && hasSameDayTest(row))) continue
+      samples[phase].push({ value, completed: isFeatureDeliveryPhaseComplete(row.state, phase) })
     }
   }
   const durations = {} as FeatureDeliverySummary["durations"]
@@ -571,7 +584,7 @@ export async function exportFeatureDelivery(
       ],
       [
         FEATURE_DELIVERY_PHASES.testingDays,
-        "从所选测试的发起时间到同一测试的结束时间。仍在测试时算到统计时间。"
+        `从所选测试的发起时间到同一测试的结束时间。仍在测试时算到统计时间。${FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}`
       ],
       [
         FEATURE_DELIVERY_PHASES.releaseDays,
@@ -583,7 +596,7 @@ export async function exportFeatureDelivery(
       ],
       [
         "均值和 P90",
-        "每项耗时使用该阶段的有效记录，包含 0 天和进行中的阶段。P90 按从小到大排序后向上取整定位，空样本留空。"
+        "每项耗时使用该阶段的有效记录，进行中算到统计时间。P90 按从小到大排序后向上取整定位，空样本留空。"
       ]
     ]
   })

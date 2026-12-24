@@ -5,6 +5,7 @@ import { MetricHint } from "./MetricHint"
 import {
   FEATURE_DELIVERY_COUNT_RULE,
   FEATURE_DELIVERY_PHASES,
+  FEATURE_DELIVERY_SAME_DAY_TEST_NOTE,
   FEATURE_DELIVERY_STATES,
   type FeatureDeliveryPhase,
   type FeatureDeliveryState,
@@ -212,6 +213,7 @@ export function FeatureDeliveryOverview({
                           </dl>
                           <p className="border-t border-border pt-2 text-muted-foreground">
                             耗时按工作日计算，仅统计有效记录。
+                            {phase === "testingDays" && FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}
                           </p>
                         </div>
                       </MetricHint>

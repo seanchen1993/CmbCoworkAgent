@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import {
+  FEATURE_DELIVERY_SAME_DAY_TEST_NOTE,
   featureDeliveryPhaseDates,
   type FeatureDeliveryFilters
 } from "../../shared/feature-delivery"
@@ -206,6 +207,7 @@ describe("feature delivery", () => {
       releaseDays: 1
     })
     expect(report.rows[0].testingDays).toBeCloseTo(4 / 24)
+    expect(report.rows[0].issues).toContain(`测试耗时：${FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}`)
     expect(report.rows.find((row) => row.prjCode === "P2")).toMatchObject({
       state: "测试中",
       receiveFeatureTime: "2026-11-30 16:00:00",
@@ -544,10 +546,13 @@ describe("feature delivery", () => {
       })
       expect(summary.durations.testingDays.p90).toBe(testing.testingDays)
       expect(summary.durations.releaseDays.p90).toBe(awaitingRelease.releaseDays)
-      expect(Object.values(summary.durations).map((stats) => stats.sampleCount)).toEqual([6, 4, 3, 2])
-      expect(Object.values(summary.completedDurations).map((stats) => stats.sampleCount)).toEqual([
-        4, 3, 2, 1
+      expect(Object.values(summary.durations).map((stats) => stats.sampleCount)).toEqual([
+        6, 4, 2, 2
       ])
+      expect(Object.values(summary.completedDurations).map((stats) => stats.sampleCount)).toEqual([
+        4, 3, 1, 1
+      ])
+      expect(summary.completedDurations.testingDays.mean).toBe(awaitingRelease.testingDays)
       expect(summary.completedDurations.testingDays.p90).toBe(awaitingRelease.testingDays)
       expect(summary.completedDurations.releaseDays.p90).toBe(rows[0].releaseDays)
 
@@ -557,10 +562,64 @@ describe("feature delivery", () => {
         "统计时间（北京时间）",
         "2026-12-08 16:00:00"
       ])
+      const total = sheets[0].rows.find((row) => row[0] === "合计")
+      expect(total?.[sheets[0].header.indexOf("平均测试耗时")]).toMatchObject({
+        value: expect.closeTo((4 + 6 / 24 + 2 + 7 / 24) / 2)
+      })
+      expect(total?.[sheets[0].header.indexOf("测试耗时 P90")]).toMatchObject({
+        value: 4 + 6 / 24
+      })
+      const detail = sheets[1]
+      const excluded = detail.rows.find((row) => row[detail.header.indexOf("项目编号")] === "P1")
+      expect(excluded?.[detail.header.indexOf("测试耗时")]).toMatchObject({ value: 4 / 24 })
+      expect(excluded?.[detail.header.indexOf("数据说明")]).toContain(
+        FEATURE_DELIVERY_SAME_DAY_TEST_NOTE
+      )
+      expect(sheets.at(-1)?.rows.find((row) => row[0] === "测试耗时")?.[1]).toContain(
+        FEATURE_DELIVERY_SAME_DAY_TEST_NOTE
+      )
       expect(sheets.at(-1)?.rows).toContainEqual([
         "统计时间",
         "进行中的耗时以本工作簿标注的统计时间为准，可能与页面统计时间不同。"
       ])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("uses Beijing dates for completed UAT and keeps ongoing and cross-day samples", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-07T16:00:00+08:00"))
+    try {
+      const projects = [
+        {
+          prjCode: "P1",
+          firstUatStartDate: "2026-12-06T23:00:00Z",
+          firstUatEndDate: "2026-12-07T02:00:00Z"
+        },
+        { prjCode: "P2", firstStStartDate: "2026-12-07 10:00:00" },
+        {
+          prjCode: "P3",
+          firstStStartDate: "2026-12-05 10:00:00",
+          firstStEndDate: "2026-12-06 14:00:00"
+        }
+      ].map((project) => ({ roomName: "甲室", createDate: "2026-12-01", ...project }))
+      const deps = {
+        ...mockDependencies(),
+        mockFacts: {
+          features: projects.map(({ prjCode }) => feature(prjCode, "甲室", "A1", prjCode)),
+          projects
+        }
+      }
+      const { rows, summary } = await fetchFeatureDelivery(filters, deps, 1, 20)
+      expect(rows.find((row) => row.prjCode === "P1")).toMatchObject({
+        testDate: "2026-12-07 07:00:00",
+        testEndDate: "2026-12-07 10:00:00",
+        testingDays: 3 / 24,
+        issues: [`测试耗时：${FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}`]
+      })
+      expect(summary.counts).toMatchObject({ 测试中: 1, 待上线: 2 })
+      expect(summary.durations.testingDays).toEqual({ mean: 0.125, p90: 0.25, sampleCount: 2 })
+      expect(summary.completedDurations.testingDays).toEqual({ mean: 0, p90: 0, sampleCount: 1 })
     } finally {
       clock.mockRestore()
     }

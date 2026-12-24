@@ -5,6 +5,8 @@ export const UNCLASSIFIED_FEATURE_TYPE = "未分类"
 export const FEATURE_DELIVERY_STATES = ["待立项", "开发中", "测试中", "待上线", "已交付"] as const
 export const FEATURE_DELIVERY_COUNT_RULE =
   "同一特性在各实施组分别统计。组内每个项目编号各计一次，无项目编号的记录另计一次。"
+export const FEATURE_DELIVERY_SAME_DAY_TEST_NOTE =
+  "按北京时间，测试同日发起并结束的记录不纳入耗时统计。"
 export type FeatureDeliveryState = (typeof FEATURE_DELIVERY_STATES)[number]
 
 export const FEATURE_DELIVERY_PHASES = {
