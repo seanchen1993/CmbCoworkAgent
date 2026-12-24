@@ -24,6 +24,7 @@ import type { UploaderProfile } from "./MarketUploaderProfile"
 import { renderUploaderProfile } from "./MarketUploaderProfile"
 import { MarketUpdateBadge, UpdateVersionTooltip } from "./MarketUpdateBadge"
 import { toast } from "sonner"
+import { getMarketRolloutTiming } from "../../../../../shared/market-rollout"
 
 type SkillUserUsage = {
   sapId: string
@@ -56,6 +57,28 @@ function formatMarketDateTime(value?: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString("zh-CN")
 }
 
+function getGrayDownloadCount(item: MarketItem): number | null {
+  const candidates = [
+    item.grayDownloadCount,
+    item.gray_download_count,
+    item.downloadCount,
+    item.download_count
+  ]
+  const value = candidates.find(
+    (candidate): candidate is number => typeof candidate === "number" && Number.isFinite(candidate)
+  )
+  return value === undefined ? null : Math.max(0, Math.floor(value))
+}
+
+function formatRolloutRemaining(remainingMs?: number): string {
+  if (remainingMs === undefined) return ""
+  const minutes = Math.max(0, Math.ceil(remainingMs / 60_000))
+  if (minutes < 60) return `${minutes} 分钟后转正式`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest ? `${hours} 小时 ${rest} 分钟后转正式` : `${hours} 小时后转正式`
+}
+
 interface MarketDetailViewProps {
   activeTab: MarketItemType
   selectedItem: MarketItem
@@ -77,6 +100,7 @@ interface MarketDetailViewProps {
   getMarketTypeLabel: (type: MarketItemType) => string
   formatMarketVersionLabel: (version?: string | null) => string
   isAutoOptimizedMarketItem: (item: MarketItem) => boolean
+  marketClock?: number
   onUpdateInstall: (item: MarketItem) => void
   onDownload: (item: MarketItem, downloadToLocal?: boolean) => void
   onUninstall: (item: MarketItem) => void
@@ -107,6 +131,7 @@ export function MarketDetailView(props: MarketDetailViewProps): React.JSX.Elemen
     getMarketTypeLabel,
     formatMarketVersionLabel,
     isAutoOptimizedMarketItem,
+    marketClock,
     onUpdateInstall,
     onDownload,
     onUninstall,
@@ -120,7 +145,8 @@ export function MarketDetailView(props: MarketDetailViewProps): React.JSX.Elemen
   useEffect(() => {
     let active = true
     if (activeTab === "skill" || activeTab === "plugin") {
-      void window.api.plugins.marketSourceAccess(activeTab, selectedItem.name, selectedItem.id)
+      void window.api.plugins
+        .marketSourceAccess(activeTab, selectedItem.name, selectedItem.id)
         .then((access) => {
           if (active) setSourceAccessKey(access ? sourceKey : null)
         })
@@ -128,13 +154,16 @@ export function MarketDetailView(props: MarketDetailViewProps): React.JSX.Elemen
           if (active) setSourceAccessKey(null)
         })
     }
-    return () => { active = false }
+    return () => {
+      active = false
+    }
   }, [activeTab, selectedItem.name, selectedItem.id, selectedItem.extra_json, sourceKey])
 
-  const subscribeUrl =
-    activeTab === "orgSkill" ? buildOrgSkillSubscribeUrl(selectedItem) : null
+  const subscribeUrl = activeTab === "orgSkill" ? buildOrgSkillSubscribeUrl(selectedItem) : null
   const createdAtLabel = formatMarketDateTime(selectedItem.created_at)
   const updatedAtLabel = formatMarketDateTime(getMarketUpdatedAt(selectedItem))
+  const rolloutTiming = getMarketRolloutTiming(selectedItem.extra_json, marketClock)
+  const grayDownloadCount = getGrayDownloadCount(selectedItem)
 
   const handleOpenSubscribe = () => {
     if (!subscribeUrl) {
@@ -241,6 +270,17 @@ export function MarketDetailView(props: MarketDetailViewProps): React.JSX.Elemen
                   <span className="inline-flex items-center gap-1 rounded-full border border-status-info/25 bg-status-info/10 px-2.5 py-1 text-status-info">
                     <Sparkles className="size-3" />
                     系统优化
+                  </span>
+                )}
+                {rolloutTiming.status === "gray" && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-status-warning/25 bg-status-warning/10 px-2.5 py-1 text-status-warning">
+                    灰度 · {formatRolloutRemaining(rolloutTiming.remainingMs)}
+                  </span>
+                )}
+                {grayDownloadCount !== null && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-status-info/25 bg-status-info/10 px-2.5 py-1 text-status-info">
+                    灰度期间下载量{" "}
+                    <span className="font-semibold tabular-nums">{grayDownloadCount}</span>
                   </span>
                 )}
                 {selectedUploaderFallback ? (
@@ -407,27 +447,27 @@ export function MarketDetailView(props: MarketDetailViewProps): React.JSX.Elemen
                     </Button>
                   )}
                 {activeTab !== "orgSkill" && canManageSelectedItem && (
-                    <>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-8 cursor-pointer gap-1.5 rounded-lg border-border bg-background-interactive text-xs text-muted-foreground hover:bg-secondary"
-                        onClick={() => onUpdate(selectedItem)}
-                      >
-                        <Edit className="size-3" />
-                        编辑
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-8 cursor-pointer gap-1.5 rounded-lg border-status-critical/30 text-xs text-status-critical hover:bg-status-critical/10"
-                        onClick={() => onDelete(selectedItem)}
-                      >
-                        <Trash2 className="size-3" />
-                        删除
-                      </Button>
-                    </>
-                  )}
+                  <>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-8 cursor-pointer gap-1.5 rounded-lg border-border bg-background-interactive text-xs text-muted-foreground hover:bg-secondary"
+                      onClick={() => onUpdate(selectedItem)}
+                    >
+                      <Edit className="size-3" />
+                      编辑
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-8 cursor-pointer gap-1.5 rounded-lg border-status-critical/30 text-xs text-status-critical hover:bg-status-critical/10"
+                      onClick={() => onDelete(selectedItem)}
+                    >
+                      <Trash2 className="size-3" />
+                      删除
+                    </Button>
+                  </>
+                )}
               </div>
             </div>
 

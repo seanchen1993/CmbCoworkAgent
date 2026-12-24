@@ -1,5 +1,6 @@
 import type { MarketItem } from "../api/market"
 import { buildUploaderIdCandidates, getUploaderIdCandidates } from "./skill-data-service"
+import { isMarketRolloutPublic, parseMarketRolloutMetadata } from "../../../shared/market-rollout"
 
 export interface MarketViewerIdentity {
   sapId?: string
@@ -17,16 +18,13 @@ type MarketExtraJson = {
   grayUserIds?: string[]
   grayOrgs?: string[]
   updated_at?: string
+  grayStartedAt?: string
+  grayAutoPromoteAfterMinutes?: number
+  grayStatus?: "active" | "promoted"
 }
 
 export function parseMarketExtraJson(extraJson?: string): MarketExtraJson {
-  if (!extraJson?.trim()) return {}
-  try {
-    const parsed = JSON.parse(extraJson) as MarketExtraJson
-    return parsed && typeof parsed === "object" ? parsed : {}
-  } catch {
-    return {}
-  }
+  return parseMarketRolloutMetadata(extraJson) as MarketExtraJson
 }
 
 function getGrayUserIdsFromExtraJson(extraJson?: string): string[] {
@@ -81,11 +79,13 @@ export function canCurrentUserViewMarketItem(
   item: Pick<MarketItem, "user_id" | "extra_json">,
   currentUserSapId: string | null | undefined,
   currentUserIdCandidates: Iterable<string>,
-  currentUserPathName?: string | null | undefined
+  currentUserPathName?: string | null | undefined,
+  now?: Date | number | string
 ): boolean {
   if (doesMarketUserIdMatchCurrentUser(item.user_id, currentUserIdCandidates, currentUserSapId)) {
     return true
   }
+  if (isMarketRolloutPublic(item.extra_json, now)) return true
   const grayUserIds = getGrayUserIdsFromExtraJson(item.extra_json)
   const grayOrgs = getGrayOrgsFromExtraJson(item.extra_json)
 

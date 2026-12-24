@@ -12,6 +12,7 @@ import { MOCK_MARKET_DATA } from "../components/customize/MarketPanel/MarketMock
 import { toast } from "sonner"
 import { getMockOrgSkillMarketResponse, orgSkillMarketApi } from "./org-skill-market"
 import { USE_MARKET_MOCK_ON_ERROR } from "./market-flags"
+import { buildMarketRolloutExtraJson, hasMarketGrayTargets } from "../../../shared/market-rollout"
 
 export type MarketItemType = "skill" | "orgSkill" | "mcp" | "plugin"
 
@@ -76,8 +77,7 @@ async function resolveMarketPluginDeveloper(
         if (response?.success && Array.isArray(response.data)) {
           const target = response.data.find(
             (user) =>
-              user.sapId?.trim() &&
-              candidates.some((candidate) => user.sapId.includes(candidate))
+              user.sapId?.trim() && candidates.some((candidate) => user.sapId.includes(candidate))
           )
           if (target) {
             developerName = normalizeUploaderProfileField(target.userName) || undefined
@@ -147,6 +147,12 @@ export interface MarketItem {
   managerName?: string
   managerDepartment?: string
   subscriptionCount?: number
+  // Gray rollout download metrics. Servers that do not expose these fields
+  // remain fully compatible and the UI simply omits the metric.
+  downloadCount?: number | null
+  grayDownloadCount?: number | null
+  download_count?: number | null
+  gray_download_count?: number | null
 }
 
 export interface MarketUpdateResponse {
@@ -362,7 +368,12 @@ function getSuccessfulResponseFailureMessage(body: unknown): string | null {
 
   const payload = body as Record<string, unknown>
   const status = typeof payload.status === "string" ? payload.status.trim().toLowerCase() : ""
-  if (payload.success === false || payload.ok === false || status === "error" || status === "fail") {
+  if (
+    payload.success === false ||
+    payload.ok === false ||
+    status === "error" ||
+    status === "fail"
+  ) {
     return getErrorMessageFromBody(body) || "市场接口返回失败"
   }
 
@@ -607,7 +618,11 @@ export const marketApi = {
     }
   },
 
-  async getPlugins(options?: { allowMockOnError?: boolean; silent?: boolean; signal?: AbortSignal }): Promise<MarketApiResponse> {
+  async getPlugins(options?: {
+    allowMockOnError?: boolean
+    silent?: boolean
+    signal?: AbortSignal
+  }): Promise<MarketApiResponse> {
     const cacheKey = "plugins"
     const allowMockOnError = options?.allowMockOnError ?? USE_MARKET_MOCK_ON_ERROR
 
@@ -715,23 +730,21 @@ export const marketApi = {
   ): Promise<DownloadResponse> {
     void _isFeatured
     if (downloadToLocal && ["skill", "orgSkill", "plugin"].includes(type)) {
-      const access = type === "skill" || type === "plugin"
-        ? await window.api.plugins.marketSourceAccess(type, name, item?.id).catch(() => undefined)
-        : undefined
+      const access =
+        type === "skill" || type === "plugin"
+          ? await window.api.plugins.marketSourceAccess(type, name, item?.id).catch(() => undefined)
+          : undefined
       if (!access) return { success: false, error: "受保护资源仅支持安装到平台使用" }
     }
     console.log(`Downloading ${type} item: ${name}`)
     const orgSkillFile =
       type === "orgSkill" && item ? await this.fetchOrgSkillInstallFile(item) : null
-    const regularFile = orgSkillFile
-      ? null
-      : await this.fetchInstallBytes(name, type, options)
+    const regularFile = orgSkillFile ? null : await this.fetchInstallBytes(name, type, options)
     const filename = orgSkillFile?.filename ?? regularFile?.filename ?? `${name}.zip`
     const getBuffer = async (): Promise<ArrayBuffer> =>
       regularFile?.buffer ?? (await orgSkillFile!.blob.arrayBuffer())
     const getBlob = (): Blob =>
-      orgSkillFile?.blob ??
-      new Blob([regularFile!.buffer], { type: regularFile!.contentType })
+      orgSkillFile?.blob ?? new Blob([regularFile!.buffer], { type: regularFile!.contentType })
 
     // If user wants to download to local file system
     if (downloadToLocal) {
@@ -910,7 +923,9 @@ export const marketApi = {
     userId?: string,
     extraJson?: string
   ): Promise<{ success: boolean; data?: MarketUploadResponse; error?: string }> {
-    console.log(`Uploading ${resourceType} file: ${file.name} category:${category} version:${version}`)
+    console.log(
+      `Uploading ${resourceType} file: ${file.name} category:${category} version:${version}`
+    )
 
     const formData = new FormData()
     formData.append("resource_type", resourceType)
@@ -1029,5 +1044,47 @@ export const marketApi = {
       success: true,
       data
     }
+  },
+
+  /**
+   * Clear an expired release's targeting metadata. Visibility also treats an
+   * expired timer as public, so this request is a best-effort persistence step
+   * for the market record and remains safe to retry.
+   */
+  async promoteRollout(
+    item: MarketItem,
+    resourceType: MarketItemType
+  ): Promise<{ success: boolean; error?: string }> {
+    if (!item.name?.trim()) return { success: false, error: "市场条目缺少名称" }
+    if (!hasMarketGrayTargets(item.extra_json)) return { success: true }
+    let extraJson: string
+    try {
+      const parsed = JSON.parse(
+        buildMarketRolloutExtraJson({
+          existingExtraJson: item.extra_json,
+          grayUserIds: [],
+          grayOrgs: []
+        })
+      ) as Record<string, unknown>
+      parsed.updated_at = new Date().toISOString()
+      extraJson = JSON.stringify(parsed)
+    } catch {
+      return { success: false, error: "灰度元数据格式错误，无法转正式" }
+    }
+
+    const result = await this.updateItem(
+      null,
+      resourceType,
+      item.name,
+      item.description || "",
+      item.category || "",
+      item.version || "",
+      item.guidance,
+      item.chinese_name,
+      item.user_id,
+      extraJson,
+      item.ip
+    )
+    return { success: result.success, ...(result.error ? { error: result.error } : {}) }
   }
 }

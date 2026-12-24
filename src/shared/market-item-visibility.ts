@@ -1,3 +1,5 @@
+import { isMarketRolloutPublic } from "./market-rollout"
+
 export interface UploaderProfileInfo {
   sapId: string
   userName: string
@@ -132,11 +134,13 @@ export function canCurrentUserViewMarketItem(
   item: { user_id?: string; extra_json?: string },
   currentUserSapId: string | null | undefined,
   currentUserIdCandidates: Iterable<string>,
-  currentUserPathName?: string | null | undefined
+  currentUserPathName?: string | null | undefined,
+  now?: Date | number | string
 ): boolean {
   if (doesMarketUserIdMatchCurrentUser(item.user_id, currentUserIdCandidates, currentUserSapId)) {
     return true
   }
+  if (isMarketRolloutPublic(item.extra_json, now)) return true
   const grayUserIds = getGrayUserIdsFromExtraJson(item.extra_json)
   const grayOrgs = getGrayOrgsFromExtraJson(item.extra_json)
 

@@ -35,6 +35,13 @@ import { Separator } from "@/components/ui/separator"
 import { cn } from "@/lib/utils"
 import { DEFAULT_SCENE_CATEGORY, SCENE_CATEGORY_OPTIONS } from "@/lib/skill-data-service"
 import { resolvePluginInstallVersion } from "../../../../../shared/plugin-version"
+import {
+  buildMarketRolloutExtraJson,
+  MARKET_ROLLOUT_MAX_MINUTES,
+  MARKET_ROLLOUT_MIN_MINUTES,
+  normalizeMarketRolloutMinutes,
+  parseMarketRolloutMetadata
+} from "../../../../../shared/market-rollout"
 import { toast } from "sonner"
 
 const DEFAULT_MARKET_VERSION = "v1.0.0"
@@ -209,17 +216,24 @@ function parsePluginSkillsFromExtraJson(extraJson?: string): string[] {
 }
 
 function parseGrayUserIdsFromExtraJson(extraJson?: string): string[] {
-  const parsed = parseMarketExtraJson(extraJson)
+  const parsed = parseMarketRolloutMetadata(extraJson)
   return Array.isArray(parsed.grayUserIds)
     ? sanitizeUserIds(parsed.grayUserIds.filter((item): item is string => typeof item === "string"))
     : []
 }
 
 function parseGrayOrgsFromExtraJson(extraJson?: string): string[] {
-  const parsed = parseMarketExtraJson(extraJson)
+  const parsed = parseMarketRolloutMetadata(extraJson)
   return Array.isArray(parsed.grayOrgs)
     ? sanitizeOrgs(parsed.grayOrgs.filter((item): item is string => typeof item === "string"))
     : []
+}
+
+function parseGrayAutoPromoteAfterMinutesFromExtraJson(extraJson?: string): string {
+  const minutes = normalizeMarketRolloutMinutes(
+    parseMarketRolloutMetadata(extraJson).grayAutoPromoteAfterMinutes
+  )
+  return minutes === undefined ? "" : String(minutes)
 }
 
 function buildMarketTimestamp(): string {
@@ -233,13 +247,30 @@ function buildExtraJson(options: {
   existingExtraJson?: string
   includeSkills?: boolean
   sourceAccessUserIds?: string[]
+  autoPromoteAfterMinutes?: string
+  rolloutStartedAt?: string
 }): string {
-  const { skills, userIds, orgs, existingExtraJson, includeSkills = false } = options
+  const {
+    skills,
+    userIds,
+    orgs,
+    existingExtraJson,
+    includeSkills = false,
+    autoPromoteAfterMinutes,
+    rolloutStartedAt
+  } = options
   const normalizedSkills = sanitizeSkillNames(skills)
   const normalizedUserIds = sanitizeUserIds(userIds)
   const normalizedOrgs = sanitizeOrgs(orgs)
+  const rolloutJson = buildMarketRolloutExtraJson({
+    existingExtraJson,
+    grayUserIds: normalizedUserIds,
+    grayOrgs: normalizedOrgs,
+    autoPromoteAfterMinutes,
+    startedAt: rolloutStartedAt
+  })
   const payload: MarketExtraJson = {
-    ...parseMarketExtraJson(existingExtraJson),
+    ...(JSON.parse(rolloutJson) as MarketExtraJson),
     updated_at: buildMarketTimestamp()
   }
 
@@ -399,6 +430,7 @@ export function UniversalUploadDialog({
   const [pluginSkills, setPluginSkills] = useState<string[]>([])
   const [grayUserIds, setGrayUserIds] = useState<string[]>([])
   const [grayOrgs, setGrayOrgs] = useState<string[]>([])
+  const [grayAutoPromoteAfterMinutes, setGrayAutoPromoteAfterMinutes] = useState("")
   const [sourceAccessUsers, setSourceAccessUsers] = useState("")
   const [nameFromFile, setNameFromFile] = useState(false) // name 是否来自文件解析（锁定）
   const [versionFromSkillFile, setVersionFromSkillFile] = useState(false)
@@ -422,6 +454,13 @@ export function UniversalUploadDialog({
   const existingItemGuidance = existingItem?.guidance || ""
   const existingItemChineseName = existingItem?.chinese_name || ""
   const existingItemExtraJson = existingItem?.extra_json
+  const existingRolloutMetadata = parseMarketRolloutMetadata(existingItemExtraJson)
+  const isLegacyGrayWithoutTimer =
+    hasExistingItem &&
+    Boolean(
+      existingRolloutMetadata.grayUserIds?.length || existingRolloutMetadata.grayOrgs?.length
+    ) &&
+    normalizeMarketRolloutMinutes(existingRolloutMetadata.grayAutoPromoteAfterMinutes) === undefined
 
   const resetVersionState = React.useCallback(() => {
     setVersion(defaultVersion)
@@ -444,7 +483,8 @@ export function UniversalUploadDialog({
     (
       skills: string[] = pluginSkills,
       userIds: string[] = grayUserIds,
-      orgs: string[] = grayOrgs
+      orgs: string[] = grayOrgs,
+      rolloutStartedAt?: string
     ): GeneratedMarketFileBuildContext => {
       const extraJson = buildExtraJson({
         skills: isPluginResource ? normalizePluginSkillsForForm(skills) : [],
@@ -452,8 +492,12 @@ export function UniversalUploadDialog({
         orgs: normalizeOrgsForForm(orgs),
         existingExtraJson: existingItem?.extra_json,
         includeSkills: isPluginResource,
-        sourceAccessUserIds: resourceType === "mcp"
-          ? undefined : sourceAccessUsers.split(/[,，;；\s]+/).filter(Boolean)
+        autoPromoteAfterMinutes: grayAutoPromoteAfterMinutes,
+        rolloutStartedAt,
+        sourceAccessUserIds:
+          resourceType === "mcp"
+            ? undefined
+            : sourceAccessUsers.split(/[,，;；\s]+/).filter(Boolean)
       })
 
       const uploadUserId = shouldPreserveExistingPublisherMetadata
@@ -479,11 +523,10 @@ export function UniversalUploadDialog({
       existingItem?.user_id,
       grayOrgs,
       grayUserIds,
+      grayAutoPromoteAfterMinutes,
       sourceAccessUsers,
       resourceType,
       guidance,
-      isAdminModeActive,
-      isUpdate,
       isPluginResource,
       name,
       pluginSkills,
@@ -561,6 +604,9 @@ export function UniversalUploadDialog({
       )
       setGrayUserIds(parseGrayUserIdsFromExtraJson(existingItemExtraJson))
       setGrayOrgs(parseGrayOrgsFromExtraJson(existingItemExtraJson))
+      setGrayAutoPromoteAfterMinutes(
+        parseGrayAutoPromoteAfterMinutesFromExtraJson(existingItemExtraJson)
+      )
       setSourceAccessUsers(parseSourceAccessUserIds(existingItemExtraJson).join("\n"))
       setNameFromFile(false)
       setVersionFromSkillFile(false)
@@ -579,6 +625,7 @@ export function UniversalUploadDialog({
     setPluginSkills([])
     setGrayUserIds([])
     setGrayOrgs([])
+    setGrayAutoPromoteAfterMinutes("")
     setSourceAccessUsers("")
     setNameFromFile(false)
     setVersionFromPluginFile(false)
@@ -792,6 +839,9 @@ export function UniversalUploadDialog({
 
     const normalizedGrayUserIds = normalizeUserIdsForForm(grayUserIds)
     const normalizedGrayOrgs = normalizeOrgsForForm(grayOrgs)
+    const normalizedGrayAutoPromoteAfterMinutes = normalizeMarketRolloutMinutes(
+      grayAutoPromoteAfterMinutes
+    )
     const normalizedPluginSkills = isPluginResource
       ? normalizePluginSkillsForForm(pluginSkills)
       : pluginSkills
@@ -818,6 +868,17 @@ export function UniversalUploadDialog({
       return
     }
 
+    if (
+      (normalizedGrayUserIds.length > 0 || normalizedGrayOrgs.length > 0) &&
+      normalizedGrayAutoPromoteAfterMinutes === undefined &&
+      !isLegacyGrayWithoutTimer
+    ) {
+      setError(
+        `请填写自动转正式时长，范围为 ${MARKET_ROLLOUT_MIN_MINUTES} 到 ${MARKET_ROLLOUT_MAX_MINUTES} 分钟`
+      )
+      return
+    }
+
     if (isPluginResource) {
       const pluginSkillsChanged =
         normalizedPluginSkills.length !== pluginSkills.length ||
@@ -835,7 +896,14 @@ export function UniversalUploadDialog({
     setUploading(true)
 
     try {
-      const uploadContext = buildUploadContext(normalizedPluginSkills, normalizedGrayUserIds, normalizedGrayOrgs)
+      const uploadContext = buildUploadContext(
+        normalizedPluginSkills,
+        normalizedGrayUserIds,
+        normalizedGrayOrgs,
+        normalizedGrayUserIds.length > 0 || normalizedGrayOrgs.length > 0
+          ? buildMarketTimestamp()
+          : undefined
+      )
       let uploadFile = file
       if (generatedFile) {
         const generated = await generatedFile.build(uploadContext)
@@ -847,7 +915,7 @@ export function UniversalUploadDialog({
       }
       const uploadIp = shouldPreserveExistingPublisherMetadata
         ? (existingItem?.ip ?? "")
-        : (localStorage.getItem("localIp") || "")
+        : localStorage.getItem("localIp") || ""
 
       const result = await onUpload(
         uploadFile,
@@ -876,6 +944,8 @@ export function UniversalUploadDialog({
         setUserId(undefined)
         setPluginSkills([])
         setGrayUserIds([])
+        setGrayOrgs([])
+        setGrayAutoPromoteAfterMinutes("")
       } else {
         setError(result.error || "Upload failed")
       }
@@ -921,6 +991,7 @@ export function UniversalUploadDialog({
         setPluginSkills([])
         setGrayUserIds([])
         setGrayOrgs([])
+        setGrayAutoPromoteAfterMinutes("")
         setSourceAccessUsers("")
         setError(null)
         setShowJsonTemplate(false)
@@ -966,6 +1037,12 @@ export function UniversalUploadDialog({
   const [showPluginMcpTemplate, setShowPluginMcpTemplate] = useState(false)
   const hasValidGrayUserIds = grayUserIds.every((item) => item.trim().length > 0)
   const hasValidGrayOrgs = grayOrgs.every((item) => item.trim().length > 0)
+  const hasGrayTargets =
+    grayUserIds.some((item) => item.trim()) || grayOrgs.some((item) => item.trim())
+  const hasValidGrayAutoPromoteAfterMinutes =
+    !hasGrayTargets ||
+    normalizeMarketRolloutMinutes(grayAutoPromoteAfterMinutes) !== undefined ||
+    isLegacyGrayWithoutTimer
   const hasValidPluginSkills =
     !isPluginResource || pluginSkills.every((skill) => skill.trim().length > 0)
   const canSubmit =
@@ -978,6 +1055,7 @@ export function UniversalUploadDialog({
     !!guidance.trim() &&
     hasValidGrayUserIds &&
     hasValidGrayOrgs &&
+    hasValidGrayAutoPromoteAfterMinutes &&
     hasValidPluginSkills
 
   const resourceTypeLabel = getResourceTypeLabel(resourceType)
@@ -1047,6 +1125,9 @@ export function UniversalUploadDialog({
     }
     if (grayOrgs.some((org) => !org.trim())) {
       return "请完整填写灰度组织，或删除空白项"
+    }
+    if (hasGrayTargets && !hasValidGrayAutoPromoteAfterMinutes) {
+      return `请填写自动转正式时长，范围为 ${MARKET_ROLLOUT_MIN_MINUTES} 到 ${MARKET_ROLLOUT_MAX_MINUTES} 分钟`
     }
     if (isPluginResource && pluginSkills.some((skill) => !skill.trim())) {
       return "请完整填写 Skills，或删除空白项"
@@ -1412,8 +1493,11 @@ export function UniversalUploadDialog({
                             <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-status-warning-foreground" />
                             <p className="leading-5">
                               当前没有从{" "}
-                              <code className="rounded bg-status-warning/15 px-1">md / SKILL.md</code>{" "}
-                              里找到 <code className="rounded bg-status-warning/15 px-1">version</code>
+                              <code className="rounded bg-status-warning/15 px-1">
+                                md / SKILL.md
+                              </code>{" "}
+                              里找到{" "}
+                              <code className="rounded bg-status-warning/15 px-1">version</code>
                               ，所以展示的是默认版本{" "}
                               <code className="rounded bg-status-warning/15 px-1">
                                 {DEFAULT_MARKET_VERSION}
@@ -1429,15 +1513,14 @@ export function UniversalUploadDialog({
                           <p className="leading-5">
                             {versionFromPluginFile ? (
                               <>
-                                已从{" "}
-                                <code className="rounded bg-muted px-1">plugin.json</code>{" "}
+                                已从 <code className="rounded bg-muted px-1">plugin.json</code>{" "}
                                 中解析出版本号，因此这里不允许手动修改。
                               </>
                             ) : (
                               <>
                                 Plugin 版本默认从{" "}
-                                <code className="rounded bg-muted px-1">plugin.json</code>{" "}
-                                的 <code className="rounded bg-muted px-1">version</code>{" "}
+                                <code className="rounded bg-muted px-1">plugin.json</code> 的{" "}
+                                <code className="rounded bg-muted px-1">version</code>{" "}
                                 字段读取；如果没有解析到版本号，这里会允许你手动填写。
                               </>
                             )}
@@ -1449,7 +1532,8 @@ export function UniversalUploadDialog({
                             <p className="leading-5">
                               当前没有从{" "}
                               <code className="rounded bg-status-warning/15 px-1">plugin.json</code>{" "}
-                              里找到 <code className="rounded bg-status-warning/15 px-1">version</code>
+                              里找到{" "}
+                              <code className="rounded bg-status-warning/15 px-1">version</code>
                               ，当前先按{" "}
                               <code className="rounded bg-status-warning/15 px-1">
                                 {DEFAULT_PLUGIN_VERSION}
@@ -1508,6 +1592,37 @@ export function UniversalUploadDialog({
             <FormSection title="高级配置" description="可选项，按需要填写。">
               <div className="space-y-5">
                 <div className="space-y-4">
+                  {resourceType !== "mcp" ? (
+                    <div className="space-y-3 rounded-lg border border-border bg-background-interactive/40 p-3">
+                      <div className="space-y-1">
+                        <h4 className="text-sm font-medium text-foreground">自动转正式</h4>
+                        <p className="text-xs leading-5 text-muted-foreground">
+                          填写灰度用户或组织后，灰度从提交成功时开始计时。到达时长后自动对所有用户开放。
+                          留空灰度目标时不会创建灰度任务。
+                        </p>
+                      </div>
+                      <FieldBlock
+                        label="灰度时长（分钟）"
+                        htmlFor="gray-auto-promote-after-minutes"
+                        required={hasGrayTargets}
+                        helper={`允许范围 ${MARKET_ROLLOUT_MIN_MINUTES} 到 ${MARKET_ROLLOUT_MAX_MINUTES} 分钟。暂停任务不会执行转正式，恢复时若已到时间会立即转正式。`}
+                      >
+                        <Input
+                          id="gray-auto-promote-after-minutes"
+                          type="number"
+                          min={MARKET_ROLLOUT_MIN_MINUTES}
+                          max={MARKET_ROLLOUT_MAX_MINUTES}
+                          step={1}
+                          placeholder="例如 1440"
+                          value={grayAutoPromoteAfterMinutes}
+                          onChange={(event) => setGrayAutoPromoteAfterMinutes(event.target.value)}
+                          disabled={uploading || !hasGrayTargets}
+                          className="h-10"
+                        />
+                      </FieldBlock>
+                    </div>
+                  ) : null}
+
                   <div className="flex items-center justify-between gap-3">
                     <div className="space-y-1">
                       <h4 className="text-sm font-medium text-foreground">灰度用户</h4>
@@ -1565,7 +1680,8 @@ export function UniversalUploadDialog({
                     <div className="space-y-1">
                       <h4 className="text-sm font-medium text-foreground">灰度组织</h4>
                       <p className="text-xs leading-5 text-muted-foreground">
-                        留空则所有用户可见。填入 研发中心，则所有组织路径包含 研发中心 的用户均可查看。
+                        留空则所有用户可见。填入 研发中心，则所有组织路径包含 研发中心
+                        的用户均可查看。
                       </p>
                     </div>
                     <Button

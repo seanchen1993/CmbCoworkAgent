@@ -21,7 +21,8 @@ import {
   BarChart3,
   Check,
   Calendar,
-  ChevronDown, ArrowLeft
+  ChevronDown,
+  ArrowLeft
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -104,6 +105,7 @@ import {
   getMarketViewerIdCandidates,
   parseMarketExtraJson
 } from "../../../lib/market-visibility"
+import { getMarketRolloutTiming, hasMarketGrayTargets } from "../../../../../shared/market-rollout"
 import {
   ORG_SKILL_MARKET_TYPE,
   OrgSkillMarketContent,
@@ -211,7 +213,10 @@ function readLocalUploadedSkillPathSetFromStorage(): Set<string> {
     }
     return paths
   } catch (error) {
-    console.warn("[MarketPanel] Failed to read local uploaded skill paths from localStorage:", error)
+    console.warn(
+      "[MarketPanel] Failed to read local uploaded skill paths from localStorage:",
+      error
+    )
     return new Set()
   }
 }
@@ -282,19 +287,24 @@ function resolveUploaderProfile(
   )
 }
 
-function getMarketUpdatedAt(item: Pick<MarketItem, "created_at" | "updated_at" | "extra_json">): string {
+function getMarketUpdatedAt(
+  item: Pick<MarketItem, "created_at" | "updated_at" | "extra_json">
+): string {
   return parseMarketExtraJson(item.extra_json).updated_at || item.updated_at || item.created_at
 }
 
-function matchesMarketSearchQuery(item: Pick<MarketItem, "name" | "chinese_name" | "description" | "user_id">, query: string): boolean {
+function matchesMarketSearchQuery(
+  item: Pick<MarketItem, "name" | "chinese_name" | "description" | "user_id">,
+  query: string
+): boolean {
   const normalizedQuery = query.trim().toLowerCase()
   if (!normalizedQuery) return true
 
   return Boolean(
     item.chinese_name?.toLowerCase().includes(normalizedQuery) ||
-      item.name.toLowerCase().includes(normalizedQuery) ||
-      item.description?.toLowerCase().includes(normalizedQuery) ||
-      item.user_id?.toLowerCase().includes(normalizedQuery)
+    item.name.toLowerCase().includes(normalizedQuery) ||
+    item.description?.toLowerCase().includes(normalizedQuery) ||
+    item.user_id?.toLowerCase().includes(normalizedQuery)
   )
 }
 
@@ -306,6 +316,28 @@ function formatMarketListDateTime(value?: string): string {
   const month = String(date.getMonth() + 1).padStart(2, "0")
   const day = String(date.getDate()).padStart(2, "0")
   return `${year}/${month}/${day}`
+}
+
+function formatMarketRolloutRemaining(remainingMs?: number): string {
+  if (remainingMs === undefined) return ""
+  const totalMinutes = Math.max(0, Math.ceil(remainingMs / 60_000))
+  if (totalMinutes < 60) return `${totalMinutes} 分钟后转正式`
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  return minutes > 0 ? `${hours} 小时 ${minutes} 分钟后转正式` : `${hours} 小时后转正式`
+}
+
+function getMarketDownloadCount(item: MarketItem): number | null {
+  const candidates = [
+    item.grayDownloadCount,
+    item.gray_download_count,
+    item.downloadCount,
+    item.download_count
+  ]
+  const value = candidates.find(
+    (candidate): candidate is number => typeof candidate === "number" && Number.isFinite(candidate)
+  )
+  return value === undefined ? null : Math.max(0, Math.floor(value))
 }
 
 function splitEnvIds(value: string | undefined): Set<string> {
@@ -424,6 +456,8 @@ interface MarketItemCardProps {
   showResolvedUploader?: boolean
   installDisabledReason?: string
   showProjectModeTag?: boolean
+  rolloutLabel?: string
+  grayDownloadCount?: number | null
 }
 
 export function MarketItemCard({
@@ -445,7 +479,9 @@ export function MarketItemCard({
   uploaderProfile = null,
   showResolvedUploader = false,
   installDisabledReason,
-  showProjectModeTag = false
+  showProjectModeTag = false,
+  rolloutLabel,
+  grayDownloadCount = null
 }: MarketItemCardProps) {
   const formatMetricValue = (value: number | null): string => {
     if (value === null) return "0"
@@ -539,6 +575,11 @@ export function MarketItemCard({
                 currentVersion={item.version}
               />
             )}
+            {rolloutLabel && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-status-warning/30 bg-status-warning/10 px-2 py-0.5 text-[11px] font-medium text-status-warning">
+                灰度 · {rolloutLabel}
+              </span>
+            )}
           </div>
           {item.description && (
             <p className="mt-2 line-clamp-2 flex-1 text-sm leading-relaxed text-muted-foreground">
@@ -569,6 +610,15 @@ export function MarketItemCard({
           </div>
         )}
       </div>
+
+      {grayDownloadCount !== null && (
+        <div className="mt-3 text-[11px] text-muted-foreground">
+          灰度期间下载量{" "}
+          <span className="font-semibold tabular-nums text-foreground">
+            {formatMetricValue(grayDownloadCount)}
+          </span>
+        </div>
+      )}
 
       {/* Featured auto-update notice */}
       {/*{isFeatured && isInstalled && (*/}
@@ -604,9 +654,7 @@ export function MarketItemCard({
               {showResolvedUploader ? (
                 renderUploaderProfile(uploaderProfile, item.user_id)
               ) : (
-                <span className="min-w-0 truncate">
-                  用户 {item.user_id}
-                </span>
+                <span className="min-w-0 truncate">用户 {item.user_id}</span>
               )}
             </div>
           ) : null}
@@ -834,6 +882,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     item: null
   })
   const [reloadToken, setReloadToken] = useState(0)
+  const [marketClock, setMarketClock] = useState(() => Date.now())
   const [detailMode, setDetailMode] = useState<DetailViewMode>("list")
   const [skillSortMode, setSkillSortMode] = useState<SkillSortMode>("calls_desc")
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null)
@@ -884,8 +933,10 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   const installedMcpsRef = useRef<string[]>([])
   const installedPluginsRef = useRef<PluginMetadata[]>([])
   const updateNoticeShownRef = useRef<Set<string>>(new Set())
+  const rolloutPromotionInFlightRef = useRef<Set<string>>(new Set())
   const uploaderProfilesRequestIdRef = useRef(0)
   const openItemDetailRef = useRef<(item: MarketItem) => Promise<void>>(async () => {})
+  const backToListRef = useRef<() => void>(() => {})
   const previousActiveTabRef = useRef<MarketItemType>(activeTab)
   const currentUserCandidateSet = useMemo(
     () => new Set(currentUserUploadCandidates),
@@ -894,6 +945,11 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   const isAdminModeActive = isCurrentUserMarketAdmin && adminModeEnabled
   const uploadedSkillDisabledReason = "这个技能已经存在于“我上传的技能”里，无需重复安装。"
   const uploadedSkillNameSetRef = useRef<Set<string>>(uploadedSkillNames)
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setMarketClock(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   const getItemKey = (item: MarketItem) => item.id || item.name
   const getMarketTypeLabel = (type: MarketItemType) =>
@@ -970,11 +1026,14 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     [resetMarketPageForTab]
   )
 
-  const getScrollAreaViewport = useCallback((root: HTMLDivElement | null): HTMLDivElement | null => {
-    if (!root) return null
-    if (root.matches("[data-radix-scroll-area-viewport]")) return root
-    return root.querySelector("[data-radix-scroll-area-viewport]") as HTMLDivElement | null
-  }, [])
+  const getScrollAreaViewport = useCallback(
+    (root: HTMLDivElement | null): HTMLDivElement | null => {
+      if (!root) return null
+      if (root.matches("[data-radix-scroll-area-viewport]")) return root
+      return root.querySelector("[data-radix-scroll-area-viewport]") as HTMLDivElement | null
+    },
+    []
+  )
 
   const captureListScrollPosition = useCallback(() => {
     savedListScrollRef.current = {
@@ -991,7 +1050,8 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
     const viewport = getScrollAreaViewport(listScrollAreaRef.current)
     if (viewport) viewport.scrollTop = savedPosition.viewportTop
-    if (listCardContainerRef.current) listCardContainerRef.current.scrollTop = savedPosition.cardListTop
+    if (listCardContainerRef.current)
+      listCardContainerRef.current.scrollTop = savedPosition.cardListTop
   }, [activeTab, getScrollAreaViewport])
 
   const resetDetailState = () => {
@@ -1056,34 +1116,42 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     }
   }, [])
 
-  const loadSkillRecentTraces = useCallback(async (skillName: string, viewMode = skillTraceViewMode) => {
-    if (!skillName?.trim()) {
-      setSelectedSkillTraces([])
-      return
-    }
-    if (typeof window.api?.dashboard?.marketSkillRecentTraces !== "function") {
-      setSelectedSkillTraces([])
-      setSkillTracesError("当前版本不支持 Skill Trace 查询")
-      return
-    }
-
-    setSkillTracesLoading(true)
-      setSkillTracesError(null)
-    try {
-      const range = getSkillStatsRange()
-      const response = await window.api.dashboard.marketSkillRecentTraces(skillName, range, 10, viewMode)
-      if (!response.success || !response.data) {
-        throw new Error(response.error || "获取 Skill Trace 失败")
+  const loadSkillRecentTraces = useCallback(
+    async (skillName: string, viewMode = skillTraceViewMode) => {
+      if (!skillName?.trim()) {
+        setSelectedSkillTraces([])
+        return
       }
-      setSelectedSkillTraces(response.data)
-    } catch (err) {
-      console.warn(`[MarketPanel] Failed to load skill traces for ${skillName}:`, err)
-      setSelectedSkillTraces([])
-      setSkillTracesError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSkillTracesLoading(false)
-    }
-  }, [skillTraceViewMode])
+      if (typeof window.api?.dashboard?.marketSkillRecentTraces !== "function") {
+        setSelectedSkillTraces([])
+        setSkillTracesError("当前版本不支持 Skill Trace 查询")
+        return
+      }
+
+      setSkillTracesLoading(true)
+      setSkillTracesError(null)
+      try {
+        const range = getSkillStatsRange()
+        const response = await window.api.dashboard.marketSkillRecentTraces(
+          skillName,
+          range,
+          10,
+          viewMode
+        )
+        if (!response.success || !response.data) {
+          throw new Error(response.error || "获取 Skill Trace 失败")
+        }
+        setSelectedSkillTraces(response.data)
+      } catch (err) {
+        console.warn(`[MarketPanel] Failed to load skill traces for ${skillName}:`, err)
+        setSelectedSkillTraces([])
+        setSkillTracesError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setSkillTracesLoading(false)
+      }
+    },
+    [skillTraceViewMode]
+  )
 
   const loadDashboardPermission = useCallback(async () => {
     try {
@@ -1275,13 +1343,14 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
   // Installation changes update badges without reloading remote lists or files.
   useEffect(() => {
+    const installationRequestState = installationRequests.current
     void loadInstalledSkills()
     const unsubscribe = subscribeSkillCatalogInvalidation(() => {
       void loadInstalledSkills()
     })
     return () => {
       unsubscribe()
-      installationRequests.current.skill += 1
+      installationRequestState.skill += 1
     }
   }, [loadInstalledSkills])
 
@@ -1297,10 +1366,11 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }, [loadInstalledPlugins, pluginVersion])
 
   useEffect(
-    () => onMarketPublished((type) => {
-      // A different tab loads on navigation; the current tab needs invalidation.
-      if (type === activeTab) setReloadToken((value) => value + 1)
-    }),
+    () =>
+      onMarketPublished((type) => {
+        // A different tab loads on navigation; the current tab needs invalidation.
+        if (type === activeTab) setReloadToken((value) => value + 1)
+      }),
     [activeTab]
   )
 
@@ -1443,7 +1513,9 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
         ...item,
         canDelete: canDeleteMarketItem(item, "plugin", currentUserCandidateSet, currentUserSapId),
         ...buildMarketInstalledFlags(
-          item, "plugin", Boolean(findInstalledPluginForMarketItem(installedPlugins, item))
+          item,
+          "plugin",
+          Boolean(findInstalledPluginForMarketItem(installedPlugins, item))
         )
       }))
     )
@@ -1608,12 +1680,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
         return {
           ...item,
-          canDelete: canDeleteMarketItem(
-            item,
-            type,
-            currentUserCandidateSet,
-            currentUserSapId
-          ),
+          canDelete: canDeleteMarketItem(item, type, currentUserCandidateSet, currentUserSapId),
           installDisabledReason:
             type === "skill" && uploadedSkillNameSetRef.current.has(normalizedSkillName)
               ? uploadedSkillDisabledReason
@@ -1751,6 +1818,44 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }
 
   const currentData = getCurrentData()
+
+  useEffect(() => {
+    const rolloutCandidates: Array<{ type: "plugin" | "skill"; items: MarketItem[] }> = [
+      { type: "plugin", items: pluginsData },
+      { type: "skill", items: skillsData }
+    ]
+
+    for (const candidate of rolloutCandidates) {
+      for (const item of candidate.items) {
+        if (!hasMarketGrayTargets(item.extra_json)) continue
+        if (!canManageMarketItem(item, isCurrentUserMarketAdmin)) continue
+        const timing = getMarketRolloutTiming(item.extra_json, marketClock)
+        if (timing.status !== "public") continue
+
+        const rolloutKey = `${candidate.type}:${item.id || item.name}:${item.version || ""}`
+        if (rolloutPromotionInFlightRef.current.has(rolloutKey)) continue
+        rolloutPromotionInFlightRef.current.add(rolloutKey)
+
+        void marketApi
+          .promoteRollout(item, candidate.type)
+          .then((result) => {
+            if (result.success) {
+              triggerReload()
+            } else {
+              console.warn(
+                `[MarketPanel] Failed to promote ${rolloutKey}: ${result.error || "unknown error"}`
+              )
+              rolloutPromotionInFlightRef.current.delete(rolloutKey)
+            }
+          })
+          .catch((error) => {
+            console.warn(`[MarketPanel] Failed to promote ${rolloutKey}:`, error)
+            rolloutPromotionInFlightRef.current.delete(rolloutKey)
+          })
+      }
+    }
+  }, [isCurrentUserMarketAdmin, marketClock, pluginsData, skillsData])
+
   useEffect(() => {
     if (loading) return
     const updatedItems = currentData.filter((item) => item.installed && item.updateAvailable)
@@ -1771,16 +1876,16 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     )
   }, [activeTab, currentData, loading])
 
-  const selectedItemSource =
-    selectedItemKey !== null
-      ? currentData.find((item) => getItemKey(item) === selectedItemKey) ||
-        (selectedItemSnapshot && getItemKey(selectedItemSnapshot) === selectedItemKey
-          ? selectedItemSnapshot
-          : null)
-      : null
-  // Organization details use a snapshot; installation flags must follow the live catalog.
-  const selectedItem =
-    selectedItemSource && activeTab === ORG_SKILL_MARKET_TYPE
+  const selectedItem = useMemo(() => {
+    const selectedItemSource =
+      selectedItemKey !== null
+        ? currentData.find((item) => getItemKey(item) === selectedItemKey) ||
+          (selectedItemSnapshot && getItemKey(selectedItemSnapshot) === selectedItemKey
+            ? selectedItemSnapshot
+            : null)
+        : null
+    // Organization details use a snapshot; installation flags must follow the live catalog.
+    return selectedItemSource && activeTab === ORG_SKILL_MARKET_TYPE
       ? {
           ...selectedItemSource,
           ...buildMarketInstalledFlags(
@@ -1795,6 +1900,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
           )
         }
       : selectedItemSource
+  }, [activeTab, currentData, installedSkills, selectedItemKey, selectedItemSnapshot])
   const selectedSkillMetrics =
     activeTab === "skill" && selectedItem
       ? getSkillMetricByName(skillUsageSummary, selectedItem.name)
@@ -1943,7 +2049,11 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   const isMineUploadedItem = useCallback(
     (item: MarketItem): boolean => {
       if (localStorageHelper.canDeleteItem(item.name, activeTab)) return true
-      return doesMarketUserIdMatchCurrentUser(item.user_id, currentUserCandidateSet, currentUserSapId)
+      return doesMarketUserIdMatchCurrentUser(
+        item.user_id,
+        currentUserCandidateSet,
+        currentUserSapId
+      )
     },
     [activeTab, currentUserCandidateSet, currentUserSapId]
   )
@@ -1967,7 +2077,13 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       currentData.filter((item) => {
         if (
           activeTab !== ORG_SKILL_MARKET_TYPE &&
-          !canCurrentUserViewMarketItem(item, currentUserSapId, currentUserCandidateSet, currentUserPathName)
+          !canCurrentUserViewMarketItem(
+            item,
+            currentUserSapId,
+            currentUserCandidateSet,
+            currentUserPathName,
+            marketClock
+          )
         ) {
           return false
         }
@@ -1997,6 +2113,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       currentUserCandidateSet,
       currentUserPathName,
       currentUserSapId,
+      marketClock,
       isMineUploadedItem,
       uploadFilterModes
     ]
@@ -2120,7 +2237,13 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     const targetItem = skillsData.find(
       (item) =>
         item.name === detailName &&
-        canCurrentUserViewMarketItem(item, currentUserSapId, currentUserCandidateSet, currentUserPathName)
+        canCurrentUserViewMarketItem(
+          item,
+          currentUserSapId,
+          currentUserCandidateSet,
+          currentUserPathName,
+          marketClock
+        )
     )
     if (!targetItem) {
       if (skillsData.length > 0) setMarketInitialSkillDetailName(null)
@@ -2134,6 +2257,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     currentUserCandidateSet,
     loading,
     marketInitialSkillDetailName,
+    marketClock,
     currentUserPathName,
     currentUserSapId,
     setMarketInitialSkillDetailName,
@@ -2148,6 +2272,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     setSelectedItemSnapshot(null)
     resetDetailState()
   }
+  backToListRef.current = backToList
 
   useLayoutEffect(() => {
     if (detailMode !== "list" || !shouldRestoreListScrollRef.current) return
@@ -2167,6 +2292,29 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       window.cancelAnimationFrame(secondFrame)
     }
   }, [detailMode, restoreListScrollPosition])
+
+  useEffect(() => {
+    if (detailMode !== "detail" || !selectedItem || activeTab === ORG_SKILL_MARKET_TYPE) return
+    if (
+      !canCurrentUserViewMarketItem(
+        selectedItem,
+        currentUserSapId,
+        currentUserCandidateSet,
+        currentUserPathName,
+        marketClock
+      )
+    ) {
+      backToListRef.current()
+    }
+  }, [
+    activeTab,
+    currentUserCandidateSet,
+    currentUserPathName,
+    currentUserSapId,
+    detailMode,
+    marketClock,
+    selectedItem
+  ])
 
   const handleDelete = (item: MarketItem) => {
     setDeleteDialog({ open: true, item })
@@ -2285,10 +2433,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
         return
       }
 
-      if (
-        !downloadToLocal &&
-        !(await confirmAndReplaceExistingLocalItem(item))
-      ) {
+      if (!downloadToLocal && !(await confirmAndReplaceExistingLocalItem(item))) {
         return
       }
 
@@ -2586,7 +2731,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   return (
     <div className="market-theme flex flex-1 flex-col overflow-hidden bg-background">
       {/* Header */}
-      {detailMode === "detail" && selectedItem  && (
+      {detailMode === "detail" && selectedItem && (
         <div className="border-b border-border bg-background-elevated px-5 py-4">
           <div className="flex items-center justify-between mb-3">
             <div className="w-full flex items-center gap-2.5">
@@ -2662,6 +2807,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
           getMarketTypeLabel={getMarketTypeLabel}
           formatMarketVersionLabel={formatMarketVersionLabel}
           isAutoOptimizedMarketItem={isAutoOptimizedMarketItem}
+          marketClock={marketClock}
           onUpdateInstall={handleUpdateInstall}
           onDownload={handleDownload}
           onUninstall={handleUninstall}
@@ -3002,44 +3148,58 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                             ref={listCardContainerRef}
                             className="grid max-h-[calc(100vh-330px)] grid-cols-1 gap-3 overflow-y-auto pr-1 2xl:grid-cols-2"
                           >
-                            {paginatedMarketData.map((item) => (
-                              <MarketItemCard
-                                key={getItemKey(item)}
-                                item={item}
-                                onOpenDetail={openItemDetail}
-                                onDelete={handleDelete}
-                                onUpdate={handleUpdate}
-                                onDownload={handleDownload}
-                                onUpdateInstall={handleUpdateInstall}
-                                onUninstall={handleUninstall}
-                                isDownloading={downloadingItems.has(item.id || item.name)}
-                                isInstalled={item.installed}
-                                isUpdating={updatingItems.has(item.id || item.name)}
-                                installedVersion={item.installedVersion}
-                                updateAvailable={item.updateAvailable}
-                                installDisabledReason={undefined}
-                                showProjectModeTag={activeTab === "plugin"}
-                                marketTypeLabel={getMarketTypeLabel(activeTab)}
-                                skillCallCount={
-                                  activeTab === "skill"
-                                    ? (getSkillMetricByName(skillUsageSummary, item.name)?.calls ??
-                                      0)
-                                    : null
-                                }
-                                skillUserCount={
-                                  activeTab === "skill"
-                                    ? (getSkillMetricByName(skillUsageSummary, item.name)?.users ??
-                                      0)
-                                    : null
-                                }
-                                uploaderProfile={
-                                  shouldResolveUploader && item.user_id
-                                    ? resolveUploaderProfile(uploaderProfiles, item.user_id)
-                                    : null
-                                }
-                                showResolvedUploader={shouldResolveUploader}
-                              />
-                            ))}
+                            {paginatedMarketData.map((item) =>
+                              (() => {
+                                const rolloutTiming = getMarketRolloutTiming(
+                                  item.extra_json,
+                                  marketClock
+                                )
+                                return (
+                                  <MarketItemCard
+                                    key={getItemKey(item)}
+                                    item={item}
+                                    onOpenDetail={openItemDetail}
+                                    onDelete={handleDelete}
+                                    onUpdate={handleUpdate}
+                                    onDownload={handleDownload}
+                                    onUpdateInstall={handleUpdateInstall}
+                                    onUninstall={handleUninstall}
+                                    isDownloading={downloadingItems.has(item.id || item.name)}
+                                    isInstalled={item.installed}
+                                    isUpdating={updatingItems.has(item.id || item.name)}
+                                    installedVersion={item.installedVersion}
+                                    updateAvailable={item.updateAvailable}
+                                    installDisabledReason={undefined}
+                                    showProjectModeTag={activeTab === "plugin"}
+                                    marketTypeLabel={getMarketTypeLabel(activeTab)}
+                                    skillCallCount={
+                                      activeTab === "skill"
+                                        ? (getSkillMetricByName(skillUsageSummary, item.name)
+                                            ?.calls ?? 0)
+                                        : null
+                                    }
+                                    skillUserCount={
+                                      activeTab === "skill"
+                                        ? (getSkillMetricByName(skillUsageSummary, item.name)
+                                            ?.users ?? 0)
+                                        : null
+                                    }
+                                    uploaderProfile={
+                                      shouldResolveUploader && item.user_id
+                                        ? resolveUploaderProfile(uploaderProfiles, item.user_id)
+                                        : null
+                                    }
+                                    showResolvedUploader={shouldResolveUploader}
+                                    rolloutLabel={
+                                      rolloutTiming.status === "gray"
+                                        ? formatMarketRolloutRemaining(rolloutTiming.remainingMs)
+                                        : undefined
+                                    }
+                                    grayDownloadCount={getMarketDownloadCount(item)}
+                                  />
+                                )
+                              })()
+                            )}
                           </div>
                         )}
                       </div>
@@ -3071,11 +3231,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
             >
               取消
             </Button>
-            <Button
-              variant="destructive"
-              className="rounded-lg border-0"
-              onClick={confirmDelete}
-            >
+            <Button variant="destructive" className="rounded-lg border-0" onClick={confirmDelete}>
               删除
             </Button>
           </DialogFooter>
