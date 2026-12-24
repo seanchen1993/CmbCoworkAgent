@@ -5833,6 +5833,137 @@ describe("Zhaohu member mentions", () => {
     expect(shared).toEqual({ type: "text", content: "手动分享" })
   })
 
+  it.each(["group", "private"])("keeps a public @ and its Markdown together from %s, without changing the final reply", async kind => {
+    const body = "## 发布清单\n\n| 模块 | 结果 |\n| --- | --- |\n| 登录 | 通过 |"
+    const here = kind === "group"
+    let destination = ""
+    const f = fixture(async (task, host, signal) => {
+      if (!here && task.mockSource) return { state: "completed", result: "群内收到" }
+      const send = createBotGroupMessageTool(task, () => host, signal, () => {}, here)
+      const args = { content: body, mentionMemberRefs: refs, ...(here ? {} :
+        { groupId: destination, groupSource: "zhaohu" as const, mentionText: "请核对 **发布项**" }) }
+      const call = { type: "tool_call" as const, name: send.name, id: "post", args }
+      await send.invoke(call)
+      await send.invoke(call)
+      return { state: "completed", result: "正常答复" }
+    })
+    enable(f.client)
+    f.client.supportsMarkdownReplies.mockReturnValue(true)
+    const group = await f.binding()
+    destination = scoped(group)
+    if (here) await f.service.receive(f.event(group, "native-at", "请通知群成员"))
+    else f.host.send({ botId: f.bot.id, requestId: "private-native", message: "请发送到群里" })
+    const wire = () => f.client.submitReply.mock.calls.map(([r]) => r)
+    await eventually(() => wire().length >= 3)
+    expect(wire().map(r => r.message)).toEqual([
+      { type: "text", content: here ? "发布清单" : "请核对 发布项", mentionMemberRefs: refs },
+      { type: "markdown", content: here ? body : "来自「IM Bot」的交办：\n" + body },
+      { type: "markdown", content: here ? "正常答复" : "群内收到" }
+    ])
+    expect(wire().every(r => r.conversationKey === group.conversationKey)).toBe(true)
+    expect(f.errors).toEqual([])
+  })
+
+  it("keeps the wire identity of a pre-upgrade queued mention", async () => {
+    const body = "## 原始标题\n\n**正文**"
+    const f = fixture(async (task, host) => {
+      host.publishGroupMessage(task.id, "existing", body, undefined, "zhaohu", refs)
+      f.db.run("UPDATE bot_im_outbox SET mention_refs_json=? WHERE delivery_kind GLOB 'mention:*'",
+        [JSON.stringify({ mentionMemberRefs: refs })])
+      host.publishGroupMessage(task.id, "existing", body, undefined, "zhaohu", refs)
+      return { state: "completed", result: "已入队" }
+    })
+    enable(f.client)
+    f.client.supportsMarkdownReplies.mockReturnValue(true)
+    await f.service.receive(f.event(await f.binding(), "legacy-mention", "通知"))
+    await eventually(() => f.client.submitReply.mock.calls.length >= 2)
+    const wire = f.client.submitReply.mock.calls.map(([r]) => r.message)
+    expect(wire).toEqual([{ type: "markdown", content: body, mentionMemberRefs: refs }, { type: "markdown", content: "已入队" }])
+    expect(f.errors).toEqual([])
+  })
+
+  it.each(["unknown", "blocked"])("withholds the card when the native @ is %s", async state => {
+    const body = "## 待确认\n\n**正文**"
+    const f = fixture(async (task, host) => {
+      host.publishGroupMessage(task.id, "notify", body, undefined, "zhaohu", refs, "请看 /tmp/private/report.pdf")
+      return { state: "completed", result: "正常回复" }
+    })
+    enable(f.client)
+    f.client.supportsMarkdownReplies.mockReturnValue(true)
+    if (state === "unknown") f.client.submitReply.mockResolvedValueOnce({ state: "platform_unknown" })
+    else f.client.submitReply.mockRejectedValueOnce(new ImGatewayCommandError("member left", {
+      reasonCode: "GROUP_MEMBER_NOT_FOUND", permanent: true
+    }))
+    const group = await f.binding()
+    await f.service.receive(f.event(group, "withhold", "通知"))
+    await eventually(() => f.client.submitReply.mock.calls.length >= 2)
+    const entry = f.service.history(f.bot.id, group.id).items.find(item => item.text === body)
+    expect(entry?.state).toBe(state)
+    expect(entry?.canRetryText).not.toBe(true)
+    expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
+      { type: "text", content: "请看 report.pdf", mentionMemberRefs: refs },
+      { type: "markdown", content: "正常回复" }
+    ])
+  })
+
+  it("requires a supported Zhaohu member selection and a bounded public lead", async () => {
+    const f = fixture(async (task, host, signal) => {
+      const tool = createBotGroupMessageTool(task, () => host, signal, () => {})
+      const args = { groupId: group, groupSource: "zhaohu" as const, content: "正文", mentionText: "导语" }
+      const reply = await tool.invoke({ type: "tool_call", id: "missing", name: tool.name, args })
+      expect(reply.status).toBe("error")
+      expect(() => host.publishGroupMessage(task.id, "bad", "正文", group, "app", refs, "导语")).toThrow("仅招乎群")
+      expect(() => host.publishGroupMessage(task.id, "bad", "正文", group, "zhaohu", refs, "a".repeat(241))).toThrow("提醒内容")
+      return { state: "completed", result: "没有发送" }
+    })
+    enable(f.client)
+    const group = scoped(await f.binding())
+    f.host.send({ botId: f.bot.id, requestId: "check-arguments", message: "确认范围" })
+    await eventually(() => f.calls.length === 1 && f.store.getTask(f.calls[0].id).state === "completed")
+    expect(f.client.submitReply).not.toHaveBeenCalled()
+    expect(f.errors).toEqual([])
+  })
+
+  it.each(["rejected", "reconnect"])("resumes only the remaining card after the reminder was accepted (%s)", async failure => {
+    const body = "## 待确认\n\n- 项目甲\n- 项目乙"
+    const f = fixture(async (task, host) => {
+      const publish = (lead: string) => host.publishGroupMessage(task.id, "one", body, undefined, "zhaohu", refs, lead)
+      publish("请确认")
+      expect(() => publish("提醒已变更")).toThrow("另一条")
+      return { state: "completed", result: "正常回复" }
+    })
+    enable(f.client)
+    f.client.supportsMarkdownReplies.mockReturnValue(true)
+    let first = true
+    f.client.submitReply.mockImplementation(async reply => {
+      if (first && reply.message.content === body) {
+        first = false
+        if (failure === "reconnect") throw new Error("disconnected")
+        throw new ImGatewayCommandError("rejected", { permanent: true, reasonCode: "PLATFORM_PERMANENT_FAILURE" })
+      }
+      return { state: "accepted" }
+    })
+    const group = await f.binding()
+    await f.service.receive(f.event(group, "retry-at", "通知"))
+    const record = () => f.service.history(f.bot.id, group.id).items.find(row => row.text === body)
+    await eventually(() => !first && record()?.state === (failure === "reconnect" ? "pending" : "failed"))
+    const id = record()!.id
+    if (failure === "reconnect") {
+      f.db.run("UPDATE bot_im_outbox SET state='sending',next_attempt_at=0 WHERE id=?", [id])
+      new BotStore(f.db).im.recover()
+    } else {
+      expect(record()?.canRetryText).toBe(true)
+      f.host.retryImGroupText(f.bot.id, scoped(group), id)
+    }
+    await eventually(() => record()?.state === "accepted")
+    const sent = f.client.submitReply.mock.calls.map(([r]) => r)
+    expect(sent.filter(r => r.message.mentionMemberRefs)).toHaveLength(1)
+    const cards = sent.filter(r => r.message.content === body)
+    expect(cards).toHaveLength(2)
+    expect(cards.every(r => r.message.type === "markdown" && !r.message.mentionMemberRefs)).toBe(true)
+    expect(cards[0].idempotencyKey === cards[1].idempotencyKey).toBe(failure === "reconnect")
+  })
+
   it.each(["group","private"])("searches and sends through scoped tools from %s without a second directed delivery", async kind => {
     let destination = "", other = ""
     const posted: unknown[] = []
@@ -5853,6 +5984,7 @@ describe("Zhaohu member mentions", () => {
       return { state: "completed", result: "已提交提醒" }
     })
     const dir = enable(f.client)
+    f.client.supportsMarkdownReplies.mockReturnValue(true)
     const group = await f.binding()
     destination = scoped(group)
     other = scoped(await f.binding())
@@ -5862,7 +5994,8 @@ describe("Zhaohu member mentions", () => {
     expect(dir.searchGroupMembers).toHaveBeenCalledExactlyOnceWith(group.id, group.version, "王宁", 0)
     const marked = f.client.submitReply.mock.calls.map(([r]) => r).filter(r => r.message.mentionMemberRefs)
     expect(marked).toHaveLength(1)
-    expect(marked[0]).toMatchObject({ conversationKey: group.conversationKey, message: { mentionMemberRefs: [refs[1]] } })
+    expect(marked[0]).toMatchObject({ conversationKey: group.conversationKey,
+      message: { type: "text", content: kind === "group" ? "请核对" : "来自「IM Bot」的交办：\n请核对", mentionMemberRefs: [refs[1]] } })
     expect(f.calls.filter(task => task.mockSource)).toHaveLength(1)
     expect(f.errors).toEqual([])
   })

@@ -1,4 +1,4 @@
-import { isMemberRef } from "../../shared/bots/im-mentions"
+import { isMemberRef, type BotGroupMention } from "../../shared/bots/im-mentions"
 import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import type { BotWorkResultPublication } from "./work-result-settlement"
 import { botImReplyText } from "../services/im/bot-reply-text"
@@ -31,7 +31,9 @@ import {
 // Old clients recorded a definite platform rejection as blocked. Other blocked and unknown
 // receipts can represent an expired grant or a message the group may already have received.
 const knownGroupTextFailure = `file_delivery_id IS NULL AND files_json IS NULL
-  AND (delivery_kind GLOB 'report:*' OR delivery_kind GLOB 'stage:*' OR delivery_kind='final')
+  AND (delivery_kind GLOB 'report:*' OR delivery_kind GLOB 'stage:*' OR delivery_kind='final'
+    OR ((delivery_kind GLOB 'mention:*' OR delivery_kind='handoff') AND text_retry_json IS NOT NULL
+      AND json_extract(mention_refs_json,'$.nativeAt')=1))
   AND state IN ('failed','blocked') AND reason_code='PLATFORM_PERMANENT_FAILURE'`
 const hasRetryableSegments = `(text_retry_json IS NOT NULL OR length(text)<=${IM_REPLY_MAX_SEGMENT_CHARACTERS})`
 const retryableGroupText = `${knownGroupTextFailure} AND ${hasRetryableSegments}`
@@ -812,7 +814,7 @@ export class BotMockChannelStore {
       return receipt
     })
   }
-  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "app_sync" | "handoff", mentionMemberRefs?: string[]): void {
+  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "app_sync" | "handoff", mention?: BotGroupMention): void {
     const source = kind === "app_sync" ? task.origin.groupReplySource : task.mockSource
     if (this.transport !== "im" || !source?.desktopMessageId)
       throw new BotError("CONFLICT", "群交办来源缺失")
@@ -832,7 +834,7 @@ export class BotMockChannelStore {
         "pending",
         this.now(),
         kind,
-        mentionMemberRefs ? JSON.stringify({ mentionMemberRefs,
+        mention ? JSON.stringify({ ...mention, ...(kind === "handoff" ? { nativeAt: true } : {}),
           ...(task.origin.kind === "user" && task.origin.mentionLabels ? { labels: task.origin.mentionLabels } : {})
         }) : null
       ]
@@ -1237,7 +1239,7 @@ export class BotMockChannelStore {
     return true
   }
   /** A directed notification in an already running group must not create another Bot turn. */
-  publishMention(task: BotTask, callId: string, text: string, refs: string[]) {
+  publishMention(task: BotTask, callId: string, text: string, mention: BotGroupMention) {
     return this.transaction(() => {
       const target = this.deliveryTarget(task, true)
       if (this.transport !== "im" || !target || target.state !== "pending" || task.state !== "running")
@@ -1246,11 +1248,11 @@ export class BotMockChannelStore {
         throw new BotError("INVALID_INPUT", "群消息或调用标识无效。")
       const key = createHash("sha256").update(JSON.stringify([task.id, callId])).digest("hex")
       const id = "im-mention-" + key
-      const recipients = JSON.stringify({ mentionMemberRefs: refs })
+      const recipients = JSON.stringify({ ...mention, nativeAt: true })
       const prior = this.rows("SELECT binding_id,grant_version,text,mention_refs_json,state FROM bot_im_outbox WHERE id=?", [id])[0]
       if (prior) {
         if (prior.binding_id !== target.bindingId || prior.grant_version !== target.version ||
-            prior.text !== text || prior.mention_refs_json !== recipients)
+            prior.text !== text || (prior.mention_refs_json !== recipients && prior.mention_refs_json !== JSON.stringify(mention)))
           throw new BotError("CONFLICT", "该调用已用于另一条群消息。")
       } else {
         this.enqueue(`INSERT INTO bot_im_outbox
@@ -1466,6 +1468,11 @@ ${help.instruction.slice(0, 500)}
     )
     this.changed()
   }
+  /** Keep wire boundaries stable across reconnects, including a lost @ acknowledgement. */
+  saveMentionPlan(id: string, plan: BotGroupTextRetry): void {
+    this.run("UPDATE bot_im_outbox SET text_retry_json=? WHERE id=? AND state='sending'", [JSON.stringify(plan), id])
+  }
+
   retryGroupText(botId: string, bindingId: string, grantVersion: number, receiptId: string): void {
     this.transaction(() => {
       const condition = `id=? AND bot_id=? AND binding_id=? AND grant_version=? AND ${retryableGroupText}
@@ -1584,7 +1591,7 @@ ${help.instruction.slice(0, 500)}
   }
   outbox(row: Record<string, unknown>): BotMockOutbox {
     const mentions = row.mention_refs_json ? JSON.parse(String(row.mention_refs_json)) as
-      Pick<BotMockOutbox, "mentionMemberRefs" | "mentionOriginEventId"> : undefined
+      Pick<BotMockOutbox, "mentionMemberRefs" | "mentionOriginEventId" | "nativeAt" | "mentionText"> : undefined
     return {
       id: String(row.id),
       botId: String(row.bot_id),
@@ -1595,6 +1602,7 @@ ${help.instruction.slice(0, 500)}
       ...((row.delivery_kind === "app_message" || row.delivery_kind === "app_sync") ? { fromApp: true as const } : {}),
       ...(row.receipt_version != null ? { receiptVersion: Number(row.receipt_version) } : {}),
       ...(mentions ? { mentionMemberRefs: mentions.mentionMemberRefs,
+        ...(mentions.nativeAt ? { nativeAt: true as const, mentionText: mentions.mentionText } : {}),
         ...(mentions.mentionOriginEventId ? { mentionOriginEventId: mentions.mentionOriginEventId } : {}) } : {}),
       ...(row.text_retry_json ? { textRetry: JSON.parse(String(row.text_retry_json)) as BotGroupTextRetry } : {}),
       ...(row.file_delivery_id
@@ -1666,7 +1674,8 @@ ${help.instruction.slice(0, 500)}
       `UPDATE bot_mock_outbox SET state=CASE WHEN reason_code='work_withdrawn' AND ?='pending'
         THEN 'blocked' ELSE ? END,reason_code=?,attempts=attempts+1,
       next_attempt_at=CASE WHEN ?='pending' THEN ?+MIN(300000,5000*(1 << MIN(attempts,6))) ELSE 0 END
-      ${rejectedText ? ",text_retry_json=?" : ""} WHERE id=? AND state='sending'`,
+      ${rejectedText ? ",text_retry_json=?" : this.transport === "im" && (state === "accepted" || state === "sent")
+        ? ",text_retry_json=CASE WHEN json_extract(mention_refs_json,'$.nativeAt')=1 THEN NULL ELSE text_retry_json END" : ""} WHERE id=? AND state='sending'`,
       [state, state, reason ?? null, state, this.now(), ...(rejectedText ? [JSON.stringify(rejectedText)] : []), id]
     )
     this.changed()

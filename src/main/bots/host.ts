@@ -1,4 +1,4 @@
-import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../shared/bots/im-mentions"
+import { IM_GROUP_MENTIONS_UNAVAILABLE, MAX_MENTION_TEXT, validMentionRefs, type BotGroupMention } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
 import { canReadBotFeatures } from "./mock-runtime-policy"
 import { observeHarnessFeatureCatalogReads, onHarnessFeatureCatalogChange, type CatalogFeature } from "../harness-board/feature-catalog-lifecycle"
@@ -3768,23 +3768,28 @@ export class LocalBotHost {
     return page
   }
 
-  publishGroupMessage(taskId: string, callId: string, text: string, targetGroupId?: string, source: "app" | "zhaohu" = "app", mentionMemberRefs?: string[]) {
+  publishGroupMessage(taskId: string, callId: string, text: string, targetGroupId?: string, source: "app" | "zhaohu" = "app", mentionMemberRefs?: string[], mentionText?: string) {
     this.requireRunning()
     const run = this.active.get(taskId)
     if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前群任务已结束")
+    if (mentionText !== undefined && (!mentionMemberRefs || typeof mentionText !== "string" ||
+        !mentionText.trim() || mentionText.length > MAX_MENTION_TEXT))
+      throw new BotError("INVALID_INPUT", "请核对 @ 成员和提醒内容。")
+    let mention: BotGroupMention | undefined
     if (mentionMemberRefs !== undefined) {
       if (source !== "zhaohu") throw new BotError("INVALID_INPUT", "仅招乎群支持 @ 招乎成员。")
       this.checkGroupMentions(mentionMemberRefs)
+      mention = { mentionMemberRefs, ...(mentionText ? { mentionText: mentionText.trim() } : {}) }
       const target = this.mentionDestination(taskId, targetGroupId)
       if (target.current) {
-        const receipt = this.store.im.publishMention(target.task, callId, text, mentionMemberRefs)
+        const receipt = this.store.im.publishMention(target.task, callId, text, mention)
         this.changed()
         return receipt
       }
     }
     if (source === "zhaohu") {
       if (!targetGroupId) throw new BotError("INVALID_INPUT", "请选择交办的招乎群")
-      const receipt = this.store.handoffImGroup(taskId,callId,targetGroupId,text,mentionMemberRefs)
+      const receipt = this.store.handoffImGroup(taskId, callId, targetGroupId, text, mention)
       this.changed()
       this.wake()
       return receipt

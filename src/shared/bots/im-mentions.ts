@@ -1,6 +1,13 @@
 /** Scoped to one active Zhaohu binding. A name is display text, never a destination. */
 export const BOT_GROUP_MENTIONS_EXTENSION = "bot-group-mentions-v1"
 export const MAX_GROUP_MENTIONS = 10
+export const MAX_MENTION_TEXT = 240
+
+/** Public text for an explicit Bot mention. Member references remain the only routing input. */
+export interface BotGroupMention {
+  mentionMemberRefs: string[]
+  mentionText?: string
+}
 export const IM_GROUP_MENTIONS_UNAVAILABLE = "当前网关未启用招乎群成员 @ 功能，请升级或联系管理员。"
 export interface BotImGroupMember {
   memberRef: string

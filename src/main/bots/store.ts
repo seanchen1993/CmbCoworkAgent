@@ -1,3 +1,4 @@
+import type { BotGroupMention } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
 import type { BotBoardFeatureCutoverNotice } from "../../shared/bots/work"
 import {
@@ -14910,7 +14911,7 @@ export class BotStore {
   }
 
   /** A private request forwards only its explicit brief into the target group's own thread. */
-  handoffImGroup(taskId: string, callId: string, groupId: string, text: string, mentionMemberRefs?: string[]) {
+  handoffImGroup(taskId: string, callId: string, groupId: string, text: string, mention?: BotGroupMention) {
     if (!callId || callId.length > 512 || !text.trim() || text.length > 30_000)
       throw new BotError("INVALID_INPUT", "群交办内容或调用标识无效")
     return this.transaction(() => {
@@ -14923,7 +14924,7 @@ export class BotStore {
         (!this.hasDirectUserRequest(taskId) && !this.profileContinuationRequest(taskId))
       )
         throw new BotError("CONFLICT", "请从私人主对话交办群消息")
-      return this.queueDesktopGroupMessage(this.getBot(parent.botId), taskId, callId, groupId, text, false, false, [], undefined, undefined, mentionMemberRefs)
+      return this.queueDesktopGroupMessage(this.getBot(parent.botId), taskId, callId, groupId, text, false, false, [], undefined, undefined, mention)
     })
   }
 
@@ -14968,7 +14969,7 @@ export class BotStore {
         return this.enqueue({ botId, requestId: botIdentifier(requestId), message: this.imMessageInput(botId, group, text, ids, quote).message,
           inputFileIds: ids, workReference, replyToId: quote?.reply.id },
           { kind: "user", appGroupBindingId: bindingId, appGroupGrantVersion: group.scope.grantVersion })
-      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids, workReference, quote, mentionMemberRefs, mentionLabels)
+      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels)
       return this.getTask(receipt.targetTaskId)
     })
   }
@@ -14979,16 +14980,16 @@ export class BotStore {
     return this.transaction(() => {
       this.requireImGroup(botId, bindingId)
       return this.queueDesktopGroupMessage(
-        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids, workReference, quote, mentionMemberRefs, mentionLabels
+        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels
       )
     })
   }
 
   /** Freeze one destination and persist both the public post and the group's turn atomically. */
-  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mentionMemberRefs?: string[], mentionLabels?: string[]) {
+  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mention?: BotGroupMention, mentionLabels?: string[]) {
     const fingerprint = createHash("sha256")
       .update(JSON.stringify([groupId, text, ...(ids.length ? [ids] : []),
-        ...(mentionMemberRefs ? [{ mentionMemberRefs }] : []),
+        ...(mention ? [mention] : []),
         ...(quote ? [quote.threadId, quote.bindingVersion, quote.reply.id, quote.reply.ordinal, quote.reply.role, quote.reply.text] : []),
         ...(workReference ? [workReference.workId, workReference.threadId, workReference.parentThreadId, workReference.group?.version] : [])]))
       .digest("hex")
@@ -15063,7 +15064,7 @@ export class BotStore {
       JSON.stringify(receipt),
       id
     ])
-    this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : direct ? "app_message" : "handoff", mentionMemberRefs)
+    this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : direct ? "app_message" : "handoff", mention)
     if (input?.files.length) this.im.publishFiles(task, "desktop-input", input.files.map(({file}) => ({
       filePath: file.filePath, attachmentPath: file.filePath, name: file.filename, size: file.size
     })))

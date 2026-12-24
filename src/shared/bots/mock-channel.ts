@@ -79,6 +79,9 @@ export interface BotMockEventReceipt {
 }
 export interface BotMockOutbox {
   mentionMemberRefs?: string[]
+  /** Only new, explicit Bot posts opt in. Previously queued payloads keep their wire identity. */
+  nativeAt?: true
+  mentionText?: string
   mentionOriginEventId?: string
   fromApp?: true
   id: string
@@ -102,6 +105,8 @@ export interface BotMockOutbox {
 }
 export interface BotGroupTextRetry {
   firstSegmentAccepted?: true
+  /** A native @ followed by a separately segmented body, or one text delivery. */
+  mentionLayout?: "lead" | "text"
   attempt: number
   segments: string[]
 }

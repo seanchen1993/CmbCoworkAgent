@@ -1,4 +1,4 @@
-import { MAX_GROUP_MENTIONS } from "../../shared/bots/im-mentions"
+import { MAX_GROUP_MENTIONS, MAX_MENTION_TEXT } from "../../shared/bots/im-mentions"
 import { botInteractionRoutes } from "../services/im/bot-interaction-route"
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { tool } from "langchain"
@@ -51,6 +51,9 @@ export function createBotGroupMessageTool(
   const supportsMentions = botInteractionRoutes.members?.supported() === true
   const recipients = z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(MAX_GROUP_MENTIONS)
     .describe("Exact memberRef values from bot_search_group_members in this Zhaohu group. Ask before sending when the identity is ambiguous.")
+  const mentionText = z.string().trim().min(1).max(MAX_MENTION_TEXT)
+    .describe("Optional public plain-text introduction for mentionMemberRefs, sent with the native @ before content.")
+    .optional()
   const currentGroupId = botTaskGroupId(task)
   const contentSchema = z.string().trim().min(1).max(60_000)
   return tool(
@@ -77,12 +80,14 @@ export function createBotGroupMessageTool(
           })
         const targetGroupId = "groupId" in input && typeof input.groupId === "string" ? input.groupId : undefined
         const refs = "mentionMemberRefs" in input ? input.mentionMemberRefs as string[] | undefined : undefined
+        const lead = "mentionText" in input && typeof input.mentionText === "string" ? input.mentionText : undefined
+        if (lead && !refs) throw new Error("请先选择要 @ 的群成员。")
         const inZhaohu = currentZhaohuGroup || ("groupSource" in input && input.groupSource === "zhaohu")
         if (refs && !inZhaohu) throw new Error("请选择招乎群聊后再 @ 群成员。")
         if (currentZhaohuGroup && !refs) throw new Error("请先选择要 @ 的群成员。")
         const receipt = !currentGroupId && inZhaohu
           ? refs
-            ? getHost().publishGroupMessage(task.id, config.toolCall?.id ?? "", content, targetGroupId, "zhaohu", refs)
+            ? getHost().publishGroupMessage(task.id, config.toolCall?.id ?? "", content, targetGroupId, "zhaohu", refs, lead)
             : getHost().publishGroupMessage(task.id, config.toolCall?.id ?? "", content, targetGroupId, "zhaohu")
           : currentGroupId
           ? getHost().publishGroupMessage(task.id, config.toolCall?.id ?? "", content)
@@ -119,11 +124,11 @@ export function createBotGroupMessageTool(
         : "Send the user-authorized brief to a group. Use the exact groupId and groupSource (app or zhaohu) from selected references or bot_list_groups; clarify same-name destinations. Only content is forwarded, never the private history. App groups receive this Bot's public message; @ a member's exact name for a public handoff, without also privately delegating it. Zhaohu groups use their bound service Bot and existing group context, with results and questions staying in that group. Its receipt means queued, not delivered or finished. Report the receipt privately. This tool sends text, not files." +
           (supportsMentions ? " To @ people in a Zhaohu group, search its members first and supply mentionMemberRefs. Plain text names do not notify anyone." : " This connection cannot @ Zhaohu members. Do not simulate a requested mention with text."),
       schema: currentZhaohuGroup
-        ? z.object({ content: contentSchema, mentionMemberRefs: recipients }).strict()
+        ? z.object({ content: contentSchema, mentionMemberRefs: recipients, mentionText }).strict()
         : currentGroupId
         ? z.object({ content: contentSchema }).strict()
         : z.object({ content: contentSchema, groupId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), groupSource: z.enum(["app", "zhaohu"]).optional(),
-            ...(supportsMentions ? { mentionMemberRefs: recipients.optional() } : {}) }).strict()
+            ...(supportsMentions ? { mentionMemberRefs: recipients.optional(), mentionText } : {}) }).strict()
     }
   )
 }

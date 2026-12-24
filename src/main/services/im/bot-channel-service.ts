@@ -4,6 +4,7 @@ import { BotError, type BotDefinition } from "../../../shared/bots/contracts"
 import type { BotGroupContextSelection } from "../../../shared/bots/im-channel"
 import { deliverBotImFile } from "./bot-file-delivery"
 import { botImReplyText } from "./bot-reply-text"
+import { buildBotGroupMention, planBotGroupMention } from "./bot-group-mention"
 import { botInteractionRoutes } from "./bot-interaction-route"
 import { submitFormattedImReply } from "./submit-formatted-reply"
 import { conversationSwitchedToText } from "./withheld-text-notices"
@@ -1189,6 +1190,7 @@ export class BotImChannelService {
     let release: (() => void) | undefined
     let groupText = false, segmentIndex = 0
     let messages: ReturnType<typeof buildImProactiveReplies> = []
+    let mentionPlan: ReturnType<typeof planBotGroupMention> | undefined
     try {
       console.info("[Bot IM] reply delivery started", {
         deliveryId: reply.id,
@@ -1219,18 +1221,29 @@ export class BotImChannelService {
       // An explicit desktop post is the user’s own text, including any paths they chose to send.
       const text = reply.fromApp ? reply.text : botImReplyText(reply.text, reply.files, workspace ? [workspace] : [])
       groupText = registered.binding.kind === "group" && !reply.files?.length && !reply.fromApp
-      messages = reply.textRetry
-        ? buildImProactiveSegments(`${reply.id}:retry:${reply.textRetry.attempt}`, registered.binding.conversationKey, reply.textRetry.segments, "markdown")
-        : text.trim()
-        ? buildImProactiveReplies({
-            // A retained pre-upgrade reply may already have an unredacted text receipt.
-            // Version only changed text; keep attachment IDs stable so files are never resent.
-            deliveryId: text === reply.text ? reply.id : `${reply.id}:public-text-v1`,
-            conversationKey: registered.binding.conversationKey,
-            text,
-            format: reply.fromApp ? "text" : "markdown"
-          })
-        : []
+      const conversationKey = registered.binding.conversationKey
+      const canUseMarkdown = () => !reply.fromApp && this.client.supportsMarkdownReplies?.() === true &&
+        !this.usesTextReplies(conversationKey)
+      if (reply.nativeAt && groupText && reply.mentionMemberRefs && !reply.mentionOriginEventId) {
+        const lead = reply.mentionText && botImReplyText(reply.mentionText, [], workspace ? [workspace] : [])
+        mentionPlan = reply.textRetry ?? planBotGroupMention(text, lead, canUseMarkdown())
+        // Freeze before touching the wire: a reconnect can change the negotiated format.
+        if (!reply.textRetry) host.imChannel.saveMentionPlan(reply.id, mentionPlan)
+        messages = buildBotGroupMention(reply.id, conversationKey, mentionPlan)
+      } else {
+        messages = reply.textRetry
+          ? buildImProactiveSegments(`${reply.id}:retry:${reply.textRetry.attempt}`, conversationKey, reply.textRetry.segments, "markdown")
+          : text.trim()
+          ? buildImProactiveReplies({
+              // A retained pre-upgrade reply may already have an unredacted text receipt.
+              // Version only changed text; keep attachment IDs stable so files are never resent.
+              deliveryId: text === reply.text ? reply.id : `${reply.id}:public-text-v1`,
+              conversationKey,
+              text,
+              format: reply.fromApp ? "text" : "markdown"
+            })
+          : []
+      }
       // A retry can start after an accepted first segment. Never move its mention to a later segment.
       const implicit = reply.mentionOriginEventId
       const mentions = reply.textRetry?.firstSegmentAccepted || (implicit && !this.client.supportsGroupMentions?.())
@@ -1244,9 +1257,7 @@ export class BotImChannelService {
         const message = messages[segmentIndex]
         if (this.stopped || epoch !== this.epoch) throw new Error("IM 连接已变化")
         if (!host.mayDeliverImReply(reply.id)) return
-        const markdown =
-          !reply.fromApp && this.client.supportsMarkdownReplies?.() === true &&
-          !this.usesTextReplies(registered.binding.conversationKey)
+        const markdown = message.message.type === "markdown" && canUseMarkdown()
         const result = await submitFormattedImReply(this.client, {
           ...message,
           message: { ...message.message, type: markdown ? "markdown" : "text",
@@ -1256,6 +1267,12 @@ export class BotImChannelService {
         if (result.state === "platform_unknown") {
           host.settleImDelivery(reply.id, "unknown")
           return
+        }
+        if (segmentIndex === 0 && mentionPlan?.mentionLayout === "lead" && !mentionPlan.firstSegmentAccepted) {
+          // The gateway owns the native notification now. Resume only the body, even after restart.
+          host.imChannel.saveMentionPlan(reply.id, {
+            ...mentionPlan, firstSegmentAccepted: true, segments: mentionPlan.segments.slice(1)
+          })
         }
       }
       for (const [index, file] of (reply.files ?? []).entries()) {
@@ -1330,6 +1347,7 @@ export class BotImChannelService {
         groupText && error instanceof ImGatewayCommandError && error.permanent && !error.resultUnknown &&
           error.reasonCode === "PLATFORM_PERMANENT_FAILURE" && segmentIndex < messages.length
           ? { attempt: reply.textRetry?.attempt ?? 0, segments: messages.slice(segmentIndex).map(message => message.message.content),
+              ...(mentionPlan && { mentionLayout: mentionPlan.mentionLayout }),
               ...(reply.mentionMemberRefs && (segmentIndex > 0 || reply.textRetry?.firstSegmentAccepted)
                 ? { firstSegmentAccepted: true as const } : {}) }
           : undefined
