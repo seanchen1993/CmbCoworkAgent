@@ -8,7 +8,6 @@ import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { endPriorDocumentAccess, initializeQaHistory } from "./history"
 import { DesktopQuestions, desktopTurnDocuments, restoreSentSource } from "./controller"
 import { DeferredPreview } from "../deferred-preview"
-import { issueCitationSource } from "./citations"
 
 const h = vi.hoisted(() => ({ account: "one", metadata: "{}", capability: "text" }))
 vi.mock("../models/document-tools", () => ({ documentToolsFor: () => h.capability }))
@@ -223,8 +222,8 @@ describe("ordinary chat attachments", () => {
   })
   describe("on-demand delivery", () => {
     const key = randomUUID()
-    const send = (route = "r") => desktopTurnDocuments({
-      ...turn, messageId: "m",
+    const send = (route = "r", messageId = "m") => desktopTurnDocuments({
+      ...turn, messageId,
       delivery: {
         modelId: "mock", mode: "text", capability: "vision", version: 1, omittedImages: 0,
         routeFingerprint: "r"
@@ -246,6 +245,93 @@ describe("ordinary chat attachments", () => {
       qa.publish(ticket, { ...file, embeddedImageCount: undefined, deferredDocument: true }, vi.fn())
       qa.accept([ticket])
       qa.bind(new Map([[file.draftTextToken!, key]]))
+    })
+
+    it.each([false, true])("reserves trailing slots across restart and rechecks deletion (image=%s)", async image => {
+      const first = await send()
+      confirm()
+      const [old] = await call("list", { scope }) as { id: string }[]
+      db.run("INSERT INTO chat_image_messages VALUES('t', ?)", [
+        JSON.stringify({ submissionId: "second", deliveryStatus: "pending" })
+      ])
+      const next = { ...ticket, token: randomUUID() }
+      qa.retain(7, scope, adapter, next.token, file.filename, Buffer.from("world"))
+      qa.publish(next, { ...file, embeddedImageCount: undefined, deferredDocument: true }, vi.fn())
+      qa.accept([next])
+      qa.bind(new Map([[file.draftTextToken!, key]]))
+      const uploaded = await qa.documents({
+        ...turn, messageId: "second",
+        delivery: { modelId: "mock", mode: "text", capability: "vision", version: 1,
+          omittedImages: 0, routeFingerprint: "r" },
+        files: [{ ...file, onDemand: true, inlineKey: key, deferredRoute: "r",
+          selection: { ...file.selection!, inline: true } },
+          { ...file, attachmentId: "trailing", content: "direct",
+            image: image ? { id: "one", filename: "a.png", width: 2, height: 2 } : undefined }],
+        parts: [{ type: "attachment", attachmentId: "123" },
+          { type: "attachment", attachmentId: "trailing" }]
+      })
+      expect(uploaded?.files).toMatchObject([
+        { name: "a.txt", batch: 0, position: 1 }, { name: "a.txt", batch: 1, position: 3 }
+      ])
+      expect(uploaded?.files[1].reference).toBe(first?.files[0].reference)
+      expect(new Set(uploaded?.files.map(f => f.reference)).size).toBe(2)
+      db.run("UPDATE chat_image_messages SET images_json=json_set(images_json,'$.deliveryStatus','confirmed')")
+      qa.dispose()
+      qa = new DesktopQuestions(ipc, () => window, () => adapter)
+      const resumed = await qa.documents(turn)
+      expect(resumed?.files).toEqual(uploaded?.files)
+      expect(await qa.documents({ ...turn, modelId: "another" })).toBeUndefined()
+      const change = (status: string) => db.run(
+        "UPDATE chat_image_messages SET images_json=json_set(images_json,'$.deliveryStatus',?) WHERE rowid=1", [status])
+      change("failed")
+      expect(resumed?.assertCurrent).toThrow()
+      expect((await qa.documents(turn))?.files).toHaveLength(1)
+      change("confirmed")
+      const live = await qa.documents(turn)
+      expect(live?.files).toHaveLength(2)
+      await call("remove", { scope }, old.id)
+      expect(live?.assertCurrent).toThrow()
+      expect((await qa.documents(turn))?.files).toHaveLength(1)
+    })
+
+    it("opens 64 batches by metadata alone and excludes expired or mismatched grants", async () => {
+      await send()
+      confirm()
+      db.run("CREATE UNIQUE INDEX by_submission ON chat_image_messages(thread_id, json_extract(images_json,'$.submissionId'))")
+      for (let n = 1; n < 64; n++) {
+        const messageId = "upload" + n
+        db.run("INSERT INTO chat_image_messages VALUES('t', ?)", [
+          JSON.stringify({ submissionId: messageId, deliveryStatus: "pending" })
+        ])
+        const next = { ...ticket, token: randomUUID() }
+        qa.retain(7, scope, adapter, next.token, file.filename, Buffer.from("hello"))
+        qa.publish(next, { ...file, embeddedImageCount: undefined, deferredDocument: true }, vi.fn())
+        qa.accept([next])
+        qa.bind(new Map([[file.draftTextToken!, key]]))
+        await send("r", messageId)
+        db.run("UPDATE chat_image_messages SET images_json=json_set(images_json,'$.deliveryStatus','confirmed') WHERE rowid=?", [n + 1])
+      }
+      const read = vi.spyOn(db, "exec")
+      const times: number[] = []
+      for (let n = 0; n < 20; n++) {
+        const start = performance.now()
+        const docs = await qa.documents(turn)
+        docs?.assertCurrent()
+        times.push(performance.now() - start)
+        expect(docs?.files).toHaveLength(64)
+        expect(new Set(docs?.files.map(f => f.position)).size).toBe(64)
+      }
+      expect(read.mock.calls.some(([sql]) => sql.includes("attachment_qa_chunks"))).toBe(false)
+      read.mockRestore()
+      if (process.env.CMB_READER_STRESS) {
+        times.sort((a, b) => a - b)
+        console.log("SESSION_DIRECTORY_MS", { batches: 64, p50: times[9], p95: times[18] })
+      }
+      db.run("UPDATE attachment_qa SET expires=0 WHERE rowid=1")
+      db.run("UPDATE attachment_qa SET seal=json_set(seal,'$.route','other') WHERE rowid=2")
+      db.run("UPDATE attachment_qa SET seal=json_set(seal,'$.version','obsolete') WHERE rowid=3")
+      db.run("UPDATE attachment_qa SET info=json_remove(info,'$.messageId') WHERE rowid=4")
+      expect((await qa.documents(turn))?.files).toHaveLength(60)
     })
 
     it("previews only a live pending original without granting follow-up access", async () => {
@@ -290,7 +376,7 @@ describe("ordinary chat attachments", () => {
     it("restores a confirmed source at its real position after restart, independent of model access", async () => {
       const first = await send()
       expect(first?.vision).toBe(false)
-      expect(first?.files).toEqual([{ size: 5, name: "a.txt", imageCount: 0, unscanned: true, position: 2 }])
+      expect(first?.files).toMatchObject([{ size: 5, name: "a.txt", imageCount: 0, unscanned: true, position: 2 }])
       expect(await qa.documents(turn)).toBeUndefined()
       await expect(preview()).rejects.toThrow()
       confirm()
@@ -426,9 +512,9 @@ describe("ordinary chat attachments", () => {
     await expect(submit(key)).rejects.toThrow()
     expect(await call("list", { scope })).toEqual([])
   })
-  it("exposes only archive and citation operations, authorizes a signed matching import, and stores no second transcript", async () => {
+  it("exposes only archive operations, authorizes a signed matching import, and stores no second transcript", async () => {
     expect([...handlers.keys()].sort()).toEqual(
-      ["citation", "list", "read", "release", "remove"].map((k) => "file-jobs:qa-" + k)
+      ["list", "read", "release", "remove"].map((k) => "file-jobs:qa-" + k)
     )
     expect(allocate()).toBeUndefined()
     qa.accept([ticket])
@@ -462,13 +548,10 @@ describe("ordinary chat attachments", () => {
     )
     const restored = await qa.documents(turn)
     expect(restored?.vision).toBe(true)
-    const cite = issueCitationSource(restored!)!
-    cite.include(1, 1, 1)
     const [info] = (await call("list", { scope })) as { id: string }[]
     expect(await call("read", { scope }, info.id)).toMatchObject({ inline: true, turns: [] })
     await call("remove", { scope }, info.id)
     expect(() => restored?.assertCurrent()).toThrow()
-    await expect(call("citation", "t", cite.prefix + "1-1")).rejects.toThrow()
     expect(await qa.documents(turn)).toBeUndefined()
   })
   it("restores original figure positions for a follow-up after restart", async () => {

@@ -132,7 +132,7 @@ async function addBatch({ page, editor, chat, requests, db }, files) {
   await cards(chat).nth(9).waitFor({ timeout: 15000 })
   await editor.fill("最后一行 D6_TAIL")
   await editor.press("Enter")
-  await page.getByText(/overflow-9\.txt.*超出每批 8 份.*拆批/).first().waitFor({ timeout: 10000 })
+  await page.getByText(/overflow-9\.txt.*超出每批 8 份自动读取文档的上限。请分批发送或更换模型。/).first().waitFor({ timeout: 10000 })
   assert.equal(requests.length, before)
   assert.equal(db.prepare("SELECT count(*) AS n FROM attachment_qa").get().n, 0)
   assert.equal(await editor.inputValue(), "最后一行 D6_TAIL")

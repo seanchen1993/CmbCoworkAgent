@@ -12,6 +12,7 @@ import {
   type ChatImageRequestContext
 } from "./chat-image-middleware"
 import { bindInlineDocuments } from "./inline-documents"
+import { loadAttachmentSkills } from "./attachment-skills"
 import { chapterReceipt } from "./document-chapters"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
 import { observeAttachmentAck } from "../models/attachment-ack"
@@ -79,6 +80,7 @@ import {
   deleteThreadCheckpoint,
   getEnabledSkillsSources,
   getEnabledSkillMiddlewareSources,
+  getSkillsDir,
   getUserInfo,
   getSkillEvolutionThreshold as getStoredSkillEvolutionThreshold,
   getSkillEvolutionTurnThreshold as getStoredSkillEvolutionTurnThreshold,
@@ -5654,6 +5656,8 @@ export interface CreateAgentRuntimeOptions {
   skillHookKeys?: Set<string>
   /** Run-scoped tracker for skills used this turn. */
   skillUseTracker?: SkillUseTracker
+  /** Attribute runtime skill reads which do not emit a streamed tool call. */
+  onSkillActivated?: (skill: { name: string; path: string }) => void
   /** Callback invoked after successful write/edit/upload filesystem operations. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
   /** Optional domain check on effective write_file/edit_file content before any write. */
@@ -8218,7 +8222,24 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     checkFinalDelivery: options.checkFinalDelivery,
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
-    inlineDocumentMiddleware: inline?.middleware(mainModelInputBudget, reviewChapter),
+    inlineDocumentMiddleware: inline?.middleware(
+      mainModelInputBudget,
+      reviewChapter,
+      mainSkillSources && options.inlineDocuments && sessionAllowedSkillNames?.length !== 0
+        ? await loadAttachmentSkills(
+            options.inlineDocuments.fullReview
+              ? options.inlineDocuments.files
+              : options.attachmentDelivery
+                ? options.inlineDocuments.files.filter((file) => !file.batch)
+                : [],
+            backend,
+            getSkillsDir(),
+            mainSkillSources,
+            allowedSkillRootDirs,
+            options.onSkillActivated
+          )
+        : undefined
+    ),
     chatImageMessageScope: options.chatImageMessageScope,
     chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
       botHistory: options.botHistory,

@@ -45,8 +45,11 @@ async function searchProjection(
 }
 
 export async function smallText(
-  file: FileAttachment, source: ProjectionSource, question?: string, budget = MAX_ATTACHMENT_TOTAL_CHARS
+  file: FileAttachment, source: ProjectionSource, question?: string,
+  budget = MAX_ATTACHMENT_TOTAL_CHARS, tools = false
 ) {
+  // Preserve physical rows and column operations even on small delimited tables.
+  if (tools && /\.(?:csv|tsv)$/i.test(file.filename)) return
   if (source.bytes.length > 16 * 1024 || /\.(?:rtf|doc[xm]?|xls[xmb]?|ppt|pp[ts][xm]|pdf|html?)$/i.test(file.filename)) return
   const bytes = Buffer.from(source.bytes.buffer, source.bytes.byteOffset, source.bytes.length)
   const content = readChatDocument(bytes, extname(file.filename).toLowerCase(), false, bytes.length)

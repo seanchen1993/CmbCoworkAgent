@@ -8059,6 +8059,11 @@ export function registerAgentHandlers(
           syncTurnSkillAttribution({ threadId, tracer, detector: skillUsageDetector })
         }
 
+        const onSkillActivated = (skill: { name: string; path: string }) => {
+          if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
+          observeExplicitSkillActivation(skillUsageDetector, skill)
+          syncUsedSkillsContext()
+        }
         syncUsedSkillsContext()
 
         const sendHookNotice = (notice: string): void => {
@@ -8765,11 +8770,7 @@ export function registerAgentHandlers(
               harnessAgentContext,
               onHookResult,
               onHookSkippedFactory,
-              onExplicitSkillActivated: (skill) => {
-                if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-                observeExplicitSkillActivation(skillUsageDetector, skill)
-                syncUsedSkillsContext()
-              },
+              onExplicitSkillActivated: onSkillActivated,
               onSystemMessage: (notice) => {
                 sendHookNotice(notice)
               }
@@ -8874,10 +8875,7 @@ export function registerAgentHandlers(
             signal: abortController.signal,
             onHookResult,
             onHookSkippedFactory,
-            onExplicitSkillActivated: (skill) => {
-              observeExplicitSkillActivation(skillUsageDetector, skill)
-              syncUsedSkillsContext()
-            }
+            onExplicitSkillActivated: onSkillActivated
           })
           runExecutionContext.onSteeringReady?.(
             runExecutionContext.source === "bot"
@@ -9307,7 +9305,9 @@ export function registerAgentHandlers(
             persistPlainAttachmentInput(threadId, userMessageId, visibleTranscriptUserMessage, effectiveMessage)
           }
           const desktopInputs = request.attachmentInputs ?? request.attachmentPresentationV2
-          if (allowDesktopImages && (desktopInputs?.files.length || request.chatImages?.length ||
+          const continueDocuments = imageAdmission && request.attachmentInputs?.files.some(file => file.onDemand) &&
+            !hasNarrowedAttachmentSelection(request.attachmentInputs.files)
+          if (allowDesktopImages && !continueDocuments && (desktopInputs?.files.length || request.chatImages?.length ||
               (!orderedInput && message.includes('<attachment filename="') && message.includes("</attachment>")))) {
             const { endPriorDocumentAccess } = await import("../desktop-reader/history")
             const { getDb } = await import("../db")
@@ -9814,7 +9814,7 @@ export function registerAgentHandlers(
             ? frozenAttachment?.textPlan?.selections?.filter(item => item.deferredProjection?.onDemand) ?? []
             : desktopInputs?.files.filter(file => file.onDemand) ?? []
           if (requiredDocuments.length && (!inlineDocuments ||
-              inlineDocuments.files.filter(file => file.unscanned).length !== requiredDocuments.length))
+              inlineDocuments.files.filter(file => !file.batch && file.unscanned).length !== requiredDocuments.length))
             throw new Error("无法核对这批文档的读取权限，请重新添加后再试。")
           const textPlan = frozenAttachment?.textPlan
           const clipped = desktopInputs?.files.filter(file => file.truncated && !file.fileInfoOnly &&
@@ -9960,6 +9960,7 @@ export function registerAgentHandlers(
               hookScope,
               skillHookKeys,
               skillUseTracker,
+              onSkillActivated,
               onAgentsPromptLoadStatus,
               onFileMutation: (filePath, kind) => {
                 autoCommit.onFileMutation?.(filePath)

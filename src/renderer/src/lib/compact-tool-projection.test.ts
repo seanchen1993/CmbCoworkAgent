@@ -63,6 +63,21 @@ function allGroups(projection: CompactToolProjection) {
 }
 
 describe("compact tool display", () => {
+  it("groups repeated attachment reads without swallowing approvals or executable commands", () => {
+    const calls = Array.from({ length: 7 }, (_, i) =>
+      assistant("a" + i, [call("read_attachment_text", undefined, "read" + i)]))
+    const messages = [user("u"), ...calls, assistant("image", [call("view_attachment_image")])]
+    const [group] = allGroups(createCompactToolProjector()(input(messages))!)
+    expect(group.items).toHaveLength(8)
+    expect(group.statistics).toBe("已查阅 附件 8 次")
+    const split = createCompactToolProjector()(input([...messages, assistant("cmd", [call("execute")])], {
+      pendingApprovalToolCallKeys: new Set([group.items[2].key])
+    }))!
+    expect(allGroups(split)).toHaveLength(2)
+    expect(allGroups(split).at(-1)?.statistics).toContain("已执行 1 命令")
+    expect(split.rows.get(3)?.afterBody).toContainEqual({ kind: "original", slot: 0 })
+  })
+
   it("keeps unassigned stages and groups repeated stage names only once", () => {
     const phases = ["Earlier", "Unstarted", "Earlier", "Later", "Unstarted", "Runtime-only"]
     const agents = [

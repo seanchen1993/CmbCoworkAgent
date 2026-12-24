@@ -90,11 +90,14 @@ const ordinaryImageFile = ordinaryFile.extend({
   previewImageBytes: z.array(z.number().int().nonnegative().nullable()).max(1).optional(),
   mimeType: z.literal("image/webp")
 })
+// The main process seals this opaque digest with the card. It cannot replace a live ticket.
+const previewOrigin = z.string().regex(/^[a-f0-9]{64}$/).optional()
 // A cold draft may restore the card, never its in-memory preview ticket or snapshot.
 const deferredEntry = z.enum(["ordinary", "project", "feature"])
 const deferredFile = ordinaryFile.extend({
   attachmentId: z.string().uuid(),
   deferredDocument: z.literal(true),
+  previewOrigin,
   draftTextToken: z.string().uuid(),
   sourceSeal: z.string().regex(/^[a-f0-9]{64}$/),
   mimeType: z.string().max(256),
@@ -106,7 +109,7 @@ const deferredFile = ordinaryFile.extend({
   selection.entry === selectionEntry && !selection.inline)
 const ordinaryImageDraft = schema.safeExtend({
   attachments: z.array(z.union([ordinaryImageFile, deferredFile, botDraftContentSchema.shape.attachments.element
-    .safeExtend({ sourceSeal: z.string().max(256).optional(), draftTextToken: z.string().uuid().optional(),
+    .safeExtend({ previewOrigin, sourceSeal: z.string().max(256).optional(), draftTextToken: z.string().uuid().optional(),
       embeddedImages: z.array(draftImageRef).max(MAX_CHAT_IMAGE_REFERENCES).optional() })]))
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })
@@ -401,6 +404,7 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
         delete excerpt.draftTextToken
         delete excerpt.fairText
         delete excerpt.sourceSeal
+        delete excerpt.previewOrigin
         delete excerpt.selectionEntry
         delete excerpt.selection
         delete excerpt.selectionLocation

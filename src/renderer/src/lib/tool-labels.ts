@@ -96,7 +96,16 @@ function formatMappedLabel(
 }
 
 export function getChineseLabel(toolName: string, options?: ToolLabelOptions): string | null {
-  void options
+  if (toolName === "view_attachment_image") return "查看附件图片"
+  if (toolName === "read_attachment_text") {
+    switch (options?.args?.op) {
+      case "structure": return "查看附件结构"
+      case "table": return "读取表格"
+      case "search": return "检索附件"
+      case "tail": return "读取附件末尾"
+      default: return "读取附件"
+    }
+  }
   return TOOL_LABELS[toolName] ?? null
 }
 

@@ -82,17 +82,40 @@ function reviewName(file: { name: string; unscanned?: boolean }) {
 // "之前的文件" can be a workspace file. Consult only the presence of a
 // document turn, never a preview body, before claiming the original is lost.
 export function activeReview(
-  question: string, attached: boolean, files?: readonly { name: string; position?: number; unscanned?: boolean }[],
+  question: string, attached: boolean, directory?: readonly { name: string; position?: number; unscanned?: boolean; batch?: number }[],
   history?: () => boolean
 ) {
-  const target = reviewTarget(question)
-  const previous = previousDocument.test(question)
+  // Recognize an explicit whole-file request only for a single current
+  // attachment of that format. Don't sweep prior uploads or mixed batches.
+  const files = directory?.filter(file => !file.batch)
+  let scopeQuestion = question
+  let target = reviewTarget(question)
+  if (!target && attached && files?.length === 1 && files[0].unscanned) {
+    const ext = /\.([a-z0-9]+)$/i.exec(reviewName(files[0]))?.[1].toLowerCase()
+    const format = ext === "pdf" ? "pdf" : /^pp[ts][xm]$/.test(ext ?? "") ? "pptx?"
+      : /^doc[xm]$/.test(ext ?? "") ? "word" : /^xls[xmb]$/.test(ext ?? "") ? "excel" : undefined
+    if (format && question.length <= 512) {
+      const noun = new RegExp("^(.*?)(这份|整份|这个)?\\s*(?:" + format + ")(?:文件|文档)?(?=\\s*(?:的?全文|[，,。！？!?；;]|$))", "i")
+      const normalized = question.trim().replace(noun, (_, command: string, scope: string) =>
+        command.trimEnd() + (scope === "整份" ? scope : "这份") + "附件")
+      if (normalized !== question.trim()) {
+        // Scope recognition and prior-batch rejection must see the SAME noun.
+        scopeQuestion = normalized
+        target = reviewTarget(scopeQuestion)
+      }
+    }
+  }
+  const previous = previousDocument.test(question) ||
+    previousDocument.test(scopeQuestion.replace(/\s+/g, ""))
   const fact = requiresOriginal(question)
+  // An earlier ordinal belongs to its original upload. Let the reader resolve
+  // it against the session directory instead of sweeping the newest batch.
+  if (previous && directory?.some(file => file.batch)) return
   if (attached && previous && (target || fact))
     throw new Error("本轮添加了新文件，不能用当前编号查阅上次的附件。请单独重新添加要查阅的原件。")
   if (fact && !attached && files?.length && !target) {
     const ordinal = /附件\s*#?([0-9]+)/.exec(question)
-    if (ordinal && !files.some(file => file.position === Number(ordinal[1]))) throw new Error(unavailableText)
+    if (ordinal && !directory?.some(file => file.position === Number(ordinal[1]))) throw new Error(unavailableText)
   }
   if (!attached && !files?.length && history && (target || fact)) {
     if (!/附件|上传|所传|\b(?:attachments?|attached|previous upload)\b/i.test(question) && !history())
@@ -102,7 +125,7 @@ export function activeReview(
   if (!target) return
   if (attached) return target
   if (target.kind === "current") return
-  if (target.kind === "name") return files?.some(file => reviewName(file) === target.name) ? target : undefined
+  if (target.kind === "name") return directory?.some(file => reviewName(file) === target.name) ? target : undefined
   // A numbered file or report can be a workspace item. An ordinal by itself
   // does not associate an otherwise unrelated request with chat history.
   if (/附件|刚才|刚上传|刚发|之前|上次|上一轮|先前|\battachments?\b/i.test(question))
@@ -131,9 +154,11 @@ export function reviewFiles<T extends { name: string; position: number }>(
  * complete document is already in the verified user message. It participates
  * in name disambiguation but must not get an original-file tool or a new grant.
  * Historical turns cannot claim the direct text is still present. */
-export function reviewCurrentBatch<T extends { name: string; position: number }>(
-  tools: readonly T[], target: Target, incomplete: boolean, current?: readonly FileAttachment[]
+export function reviewCurrentBatch<T extends { name: string; position: number; batch?: number }>(
+  directoryFiles: readonly T[], target: Target, incomplete: boolean, current?: readonly FileAttachment[]
 ): readonly T[] {
+  const tools = target.kind === "name" || target.kind === "number"
+    ? directoryFiles : directoryFiles.filter(file => !file.batch)
   if (!current?.some(file => file.deferredDelivery || file.botDocumentVersion === 2))
     return reviewFiles(tools, target, incomplete)
   const directory = new Map(tools.map(file => [file.position, file]))
@@ -157,6 +182,12 @@ export function reviewCurrentBatch<T extends { name: string; position: number }>
   })
 }
 
+export class NoPageText extends Error {
+  constructor(readonly count: number, readonly indexed: number) {
+    super("已索引页面没有可提取的正文。")
+  }
+}
+
 export type ReviewPage = {
   position: number
   first: number
@@ -164,6 +195,7 @@ export type ReviewPage = {
   total: number
   text: string
   continuation: boolean
+  coverage?: { pageCount: number; indexedPageCount: number; pagesWithText: number }
 }
 
 // This is a separate, user-requested sweep. Never treat search hits, cursor

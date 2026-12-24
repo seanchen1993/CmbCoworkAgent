@@ -29,7 +29,7 @@ import { buildAttachmentMessageParts } from "../../shared/attachment-message-par
 import { enabledSelectionEntry } from "../draft-excerpts"
 import { documentToolsFor } from "../models/document-tools"
 import { assertActiveBotDraft } from "./draft-session"
-import { deferredBotInput, deferredPlan, DeferredBotPlans, hasDeferredDirectory, invalidPlan, matchesReader } from "./deferred-plans"
+import { deferredBotInput, deferredPlan, DeferredBotPlans, hasDeferredDirectory, invalidPlan, matchesReader, deferredReaderKey } from "./deferred-plans"
 import { assertBotParts, botReaderOwner, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, fitBotProjections, frozenBotInputs, groupAttachmentQuestion, privateAttachmentQuestion, selectedBotFiles, textBotFileBlock } from "./attachment-delivery"
 import { botTaskParts, botV2InputIds, compileBotParts } from "./input-images"
 import type { BotAttachmentDelivery, BotAttachmentPreflight } from "../../shared/bots/contracts"
@@ -4432,25 +4432,26 @@ export class BotStore {
       throw invalidPlan()
   }
 
-  private latestDocumentTurn(run: BotTask, preview: boolean) {
+  private latestDocumentTurn(run: BotTask) {
     return this.rows(`SELECT *,json_extract(origin_json,'$.attachmentDisplayAdmitted') AS admitted
       FROM bot_tasks WHERE bot_id=? AND thread_id=? AND work_id IS ? AND mock_source_json IS NULL
-        AND (?=1 OR rowid <= (SELECT rowid FROM bot_tasks WHERE id=?)) AND json_extract(origin_json,'$.kind')=?
+        AND rowid <= (SELECT rowid FROM bot_tasks WHERE id=?) AND json_extract(origin_json,'$.kind')=?
         AND (json_type(origin_json,'$.attachmentDelivery')='object'
           OR json_array_length(origin_json,'$.inputFileIds')>0 OR json_extract(origin_json,'$.groupInputFiles')=1)
-      ORDER BY rowid DESC LIMIT 1`, [run.botId, run.threadId, run.workId ?? null, preview ? 1 : 0, run.id, run.origin.kind])[0]
+      ORDER BY rowid DESC LIMIT 1`, [run.botId, run.threadId, run.workId ?? null, run.id, run.origin.kind])[0]
   }
 
   hasDocumentHistory(taskId: string) {
-    return !!this.latestDocumentTurn(this.getTask(taskId), false)
+    return !!this.latestDocumentTurn(this.getTask(taskId))
   }
 
-  /** Only the newest attachment turn in this exact desktop audience may supply a follow-up.
-   * Check admission after lookup so a denied or manual submission also fences older documents. */
-  inlineDocumentSource(taskId: string, preview = false) {
+  // The newest submission still gates the turn: a rejected or restricted send must
+  // never silently fall back to earlier files. Only confirmed session grants survive
+  // a later upload. Older clients' one-batch grants do not gain this permission.
+  inlineDocumentSources(taskId: string) {
     const run = this.getTask(taskId)
     const kind = run.origin.kind
-    if (run.mockSource || (run.state !== "running" && !(preview && run.state === "completed")) || run.injectedInto ||
+    if (run.mockSource || run.state !== "running" || run.injectedInto ||
         (kind !== "user" && kind !== "group") || selectedMainBotSkill(run)) return
     const bot = this.getBot(run.botId)
     if (bot.hostId !== "local" || bot.deleting || bot.archived) return
@@ -4461,11 +4462,38 @@ export class BotStore {
           (work.conversation && work.conversation.state !== "bound")) return
     } else if (kind === "user" && run.threadId !== bot.threadId) return
 
-    const row = this.latestDocumentTurn(run, preview)
-    if (row?.admitted !== 1 || (preview && row.id !== taskId)) return
-    const source = this.task(row), origin = source.origin
+    const row = this.latestDocumentTurn(run)
+    if (row?.admitted !== 1) return
+    const latest = this.documentSource(run, bot, this.task(row))
+    if (!latest) return
+    const batches = [latest]
+    if (!latest.documents.some(({ file }) => file.attachment?.onDemand)) return batches
+
+    const history = this.rows(`SELECT * FROM bot_tasks
+      WHERE bot_id=? AND thread_id=? AND work_id IS ? AND mock_source_json IS NULL
+        AND rowid < (SELECT rowid FROM bot_tasks WHERE id=?) AND state='completed'
+        AND json_extract(origin_json,'$.kind')=? AND json_type(origin_json,'$.sessionDocument')='true'
+        AND json_extract(origin_json,'$.attachmentDisplayAdmitted')=1
+        AND json_extract(origin_json,'$.attachmentDelivery.modelId')=?
+        AND json_extract(origin_json,'$.attachmentDelivery.routeFingerprint')=?
+      ORDER BY rowid DESC LIMIT 63`, [run.botId, run.threadId, run.workId ?? null, latest.id, kind,
+      latest.modelId, latest.routeFingerprint])
+    for (const prior of history) {
+      try {
+        const batch = this.documentSource(run, bot, this.task(prior))
+        if (batch && batch.vision === latest.vision &&
+            batch.documents.every(({ file }) => file.attachment?.onDemand)) batches.push(batch)
+      } catch {
+        // A removed group grant or missing snapshot cannot invalidate other batches.
+      }
+    }
+    return batches
+  }
+
+  private documentSource(run: BotTask, bot: BotDefinition, source: BotTask) {
+    const origin = source.origin
     if ((origin.kind !== "user" && origin.kind !== "group") || selectedMainBotSkill(source) ||
-        (preview && !origin.attachmentDeliveryConfirmed) || source.injectedInto || (source.id !== run.id &&
+        source.injectedInto || (source.id !== run.id &&
           (source.state !== "completed" || !origin.attachmentDeliveryConfirmed))) return
     if (origin.kind === "user" && (origin.imageAdmission === "withdrawn" || origin.attachmentTargetTaskId)) return
     if (origin.kind === "group" && (origin.attachmentAccessRevoked || run.origin.kind !== "group" ||
@@ -4499,13 +4527,16 @@ export class BotStore {
       const file = projected.find(item => item.id === id)
       if (!file?.attachment || !matchesReader(file, owner) || file.workId !== run.workId ||
           file.attachment.fileInfoOnly || file.attachment.filePath) return []
-      return [{ file, position: index + 1, legacyWord: file.attachment.botInlineReader === owner(id) }]
+      return [{ file, position: index + 1, legacyWord: file.attachment.botInlineReader === owner(id),
+        wordPictures: /\.doc[xm]$/i.test(file.file.filename) &&
+          file.attachment.botInlineReader === owner(deferredReaderKey(id, file.file.filename)) }]
     })
     if (!documents.length || documents.length > 8 ||
         documents.length !== selections.filter(item => item.selection.inline).length) return
-    const current = source.id === run.id && deferred && !preview
+    const current = source.id === run.id && deferred
       ? positions.flatMap(id => projected.find(item => item.id === id)?.attachment ?? []) : []
-    return { id: source.id, threadId: run.threadId, modelId: scope.modelId, groupReply: kind === "group",
+    return { id: source.id, threadId: run.threadId, modelId: scope.modelId,
+      currentSlots: positions.length,
       botCurrentBatch: current.length === positions.length ? current : undefined,
       // Positions also include detached excerpt-* cards absent from the input-file table.
       incompleteBatch: positions.length > documents.length + files.filter(isBotImageInput).length,
@@ -4675,6 +4706,7 @@ export class BotStore {
       if (task.origin.kind !== "user" && task.origin.kind !== "group" || !task.origin.attachmentDelivery)
         throw new BotError("CONFLICT", "此任务没有冻结的附件投递")
       const rejected = httpStatus != null && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408
+      const session = JSON.stringify(!delegated && hasDeferredDirectory(task.origin.attachmentDelivery))
       if (task.origin.kind === "group") {
         const row = this.rows("SELECT started,status,revoked FROM bot_group_attachment_attempts WHERE task_id=?", [task.id])[0]
         if (!row) throw new BotError("CONFLICT", "找不到此附件投递")
@@ -4686,14 +4718,16 @@ export class BotStore {
           this.db.run("UPDATE bot_group_attachment_attempts SET status=? WHERE task_id=? AND started=1",
             [event === "confirmed" ? "succeeded" : rejected ? "failed" : "unknown", task.id])
           if (event === "confirmed" && this.db.getRowsModified()) this.db.run(
-            "UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentDeliveryConfirmed',json('true')) WHERE id=?", [task.id])
+            `UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentDeliveryConfirmed',json('true'),
+              '$.sessionDocument',json(?)) WHERE id=?`, [session, task.id])
         }
       } else {
         if (task.origin.attachmentDeliveryConfirmed) return
         if (event === "attempt" && task.origin.attachmentTransport)
           throw new BotError("CONFLICT", "原投递结果待核对，停止重复发送")
         if (event === "confirmed") this.db.run(`UPDATE bot_tasks SET origin_json=json_set(origin_json,
-          '$.attachmentDeliveryConfirmed',json('true'),'$.imageAdmission','accepted') WHERE id=?`, [task.id])
+          '$.attachmentDeliveryConfirmed',json('true'),'$.imageAdmission','accepted',
+          '$.sessionDocument',json(?)) WHERE id=?`, [session, task.id])
         else this.db.run(`UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentTransport',?) WHERE id=?`,
           [event === "attempt" ? "started" : rejected ? "rejected" : "unknown", task.id])
         if (delegated && event === "confirmed")

@@ -253,6 +253,8 @@ export interface SkillHookContextProvider {
 export type LocalSandboxHookResolver = (event: HookEvent, context: HookContext) => HookConfig[]
 
 export interface LocalSandboxReadFileOptions {
+  /** Pin runtime-initiated reads to the registered skill and its requested document. */
+  expectedSkillName?: string
   maxFormattedContentChars?: number
   // Internal lookahead used to build accurate pagination/truncation hints,
   // especially for long-line continuation chunks and output-line budget edges.
@@ -4409,6 +4411,14 @@ export class LocalSandbox
         const resolvedForSkill = this._resolvePath(effectiveFilePath)
         skillMatch =
           this._skillLifecycleRegistry?.resolveRead(effectiveFilePath, resolvedForSkill) ?? null
+        if (
+          options.expectedSkillName &&
+          (skillMatch?.name !== options.expectedSkillName ||
+            !isSameMarkdownDocumentPath(skillMatch.path, filePath) ||
+            !isSameMarkdownDocumentPath(resolvedForSkill, filePath))
+        ) {
+          return "Error: Requested skill is unavailable."
+        }
         const skillHookKey = skillMatch ? this.getSkillHookKey(skillMatch) : ""
         if (skillMatch && !this._skillHooksFired.has(skillHookKey)) {
           fireSkillHooks = true
@@ -4456,6 +4466,7 @@ export class LocalSandbox
       } catch (hookError) {
         abortSignal?.throwIfAborted()
         if (isHookHaltError(hookError) || isFailureFuseHaltError(hookError)) throw hookError
+        if (options.expectedSkillName) throw hookError
         console.warn("[Hooks] PreSkillUse error:", hookError)
       }
 

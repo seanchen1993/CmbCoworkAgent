@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto"
 import AdmZip from "adm-zip"
+import { parseSourceProjection, ProjectionBudget } from "./attachment-reader/index-source"
 import sharp from "sharp"
 import { describe, expect, it } from "vitest"
 import { visualPptx } from "../../tests/support/document-attachment-fixtures.mjs"
@@ -24,7 +26,66 @@ function edit(zip: AdmZip, path: string, change: (text: string) => string) {
 const parse = (zip: AdmZip, preview: true | DocumentPreviewPage = true, limit = 96000) =>
   parseFileBytes("slides.PPTX", bytes(zip), limit, preview, false, undefined, { chatFile: true })
 
+async function indexedSlides(zip: AdmZip, name = "slides.pptx") {
+  const original = new Uint8Array(bytes(zip))
+  const locations: string[] = []
+  const result = await parseSourceProjection(
+    name,
+    original,
+    createHash("sha256").update(original).digest("hex"),
+    {
+      check: () => undefined,
+      risk: kind => expect(kind).toBe("pptx"),
+      desktopCoverage: () => undefined,
+      budget: new ProjectionBudget(),
+      deferred: {
+        chargeEntry: () => undefined,
+        describeFigure: item => { locations.push(item.location) }
+      }
+    }
+  )
+  return { ...result, locations }
+}
+
 describe("PPTX chat attachments", () => {
+  it("binds text and pictures to physical slide order across hidden and blank slides", async () => {
+    const zip = deck(6)
+    edit(zip, main, xml => xml.replace("s1", "swap").replace("s5", "s1").replace("swap", "s5"))
+    for (const n of [2, 6]) {
+      edit(zip, "ppt/slides/slide" + n + ".xml", xml => xml.replace("<p:sld ", '<p:sld show="0" '))
+    }
+    edit(zip, "ppt/slides/slide3.xml", xml => xml.replace(
+      "<p:spTree>", '<p:spTree><p:nvGrpSpPr><p:cNvPr hidden="1"/></p:nvGrpSpPr>'
+    ))
+    edit(zip, "ppt/slides/slide4.xml", xml => xml.replace(/<p:spTree>.*<\/p:spTree>/, "<p:spTree/>"))
+    const result = await indexedSlides(zip, "slides.PPSX")
+    expect(result.pageCount).toBe(6)
+    expect(result.pageStarts).toEqual([1, 2, 2, 2, 2, 3])
+    expect(result.locations).toEqual(["第 1 张幻灯片", "第 5 张幻灯片"])
+    expect(result.passages.map(item => item.text)).toEqual(["D3_SLIDE_5", "D3_SLIDE_1"])
+    expect(result.passages[1].location).toContain("第 5 张幻灯片")
+    expect(result.completeTail).toBe(false)
+    expect(JSON.stringify(result)).not.toMatch(/D3_SLIDE_[236]|D3_HIDDEN/)
+  })
+
+  it("separates a page with no text from a page with no image", async () => {
+    const zip = deck(2)
+    edit(zip, slide, xml => xml.replace("D3_SLIDE_1", ""))
+    edit(zip, "ppt/slides/slide2.xml", xml => xml.replace(/<p:pic>.*<\/p:pic>/, ""))
+    const result = await indexedSlides(zip)
+    expect(result.pageStarts).toEqual([1, 1])
+    expect(result.locations).toEqual(["第 1 张幻灯片"])
+    expect(result.passages).toMatchObject([{ text: "D3_SLIDE_2" }])
+  })
+
+  it("records the declared total separately from indexed slides at the page cap", async () => {
+    const result = await indexedSlides(deck(501))
+    expect(result.pageCount).toBe(501)
+    expect(result.pageStarts).toHaveLength(500)
+    expect(result.passages.at(-1)?.text).toBe("D3_SLIDE_500")
+    expect(result.completeTail).toBe(false)
+  }, 15000)
+
   it("places images after the delivery cutoff without exposing internal tokens or splitting Unicode", async () => {
     for (const length of [98000, 1048574, 1048576 + 2048 - 18]) {
       const zip = deck()

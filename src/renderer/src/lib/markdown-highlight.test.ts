@@ -5,7 +5,8 @@ import { VFile } from "vfile"
 import { describe, expect, it, vi } from "vitest"
 import {
   collectMarkdownHighlightGrammars,
-  createMarkdownHighlighter
+  createMarkdownHighlighter,
+  rehypeChatHighlight
 } from "./markdown-highlight"
 
 function codeTree(blocks: ReadonlyArray<readonly [string, string]>): Root {
@@ -30,6 +31,17 @@ function codeTree(blocks: ReadonlyArray<readonly [string, string]>): Root {
 }
 
 describe("Markdown syntax highlighting", () => {
+  it("preserves interrupted long JSON verbatim and still highlights adjacent short code", () => {
+    const partial = '{"files":[' + '{"id":"example"},'.repeat(2000)
+    const tree = codeTree([["json", partial], ["js", "const value = 42"]])
+    rehypeChatHighlight()(tree, new VFile())
+    const blocks = tree.children as Element[]
+    const code = blocks.map(block => block.children[0] as Element)
+    expect(code[0].properties.className).toContain("language-json")
+    expect(code[0].children).toEqual([{ type: "text", value: partial }])
+    expect(code[1].properties.className).toContain("hljs")
+  })
+
   it("matches default markup for the common grammars, aliases, and embedded languages", () => {
     const grammars = collectMarkdownHighlightGrammars()
     const blocks: Array<[string, string]> = Object.entries(grammars).flatMap(

@@ -18,6 +18,16 @@ export function wordEmfBudget(usage = new Int32Array(new SharedArrayBuffer(4))) 
 
 type Rect = [number, number, number, number]
 
+export type EmfRun = {
+  area: Rect
+  x: number
+  y: number
+  height: number
+  color: number
+  text: string
+  advances: number[]
+}
+
 /** Only plain DrawingML crops. The same media part can be placed with different crops. */
 export function wordPictureCrop(blip: Element): Rect | undefined {
   const fill = blip.parentNode as Element | null
@@ -67,7 +77,9 @@ const contains = (a: Rect, b: Rect) => b[0] >= a[0] && b[1] >= a[1] && b[2] < a[
 /** Read only complete horizontal Unicode runs in a cropped text-only region.
  * Never replay GDI, load fonts, interpret comments or extract the whole page.
  * Unsupported mapping, painting or clipping falls back to a local placeholder. */
-export function croppedEmfText(bytes: Buffer, crop: Rect): string | undefined {
+export function croppedEmfText(
+  bytes: Buffer, crop: Rect, draw?: (run: EmfRun) => void
+): string | undefined {
   const int = (at: number) => bytes.readInt32LE(at)
   const rect = (at: number): Rect => [int(at), int(at + 4), int(at + 8), int(at + 12)]
   if (
@@ -92,7 +104,8 @@ export function croppedEmfText(bytes: Buffer, crop: Rect): string | undefined {
   let clip: Rect = [0, 0, width, height]
   let transparent = false
   let aligned = false
-  const stack: { clip: Rect; transparent: boolean; aligned: boolean }[] = []
+  let color = 0
+  const stack: { clip: Rect; transparent: boolean; aligned: boolean; color: number }[] = []
   let baseline: number | undefined
   let lineBottom = -1,
     previousBottom = -1,
@@ -125,11 +138,11 @@ export function croppedEmfText(bytes: Buffer, crop: Rect): string | undefined {
         break
       case 33:
         if (size !== 8) return
-        stack.push({ clip, transparent, aligned })
+        stack.push({ clip, transparent, aligned, color })
         break
       case 34:
         if (size < 12 || int(p + 8) !== -1 || !stack.length) return
-        ;({ clip, transparent, aligned } = stack.pop()!)
+        ;({ clip, transparent, aligned, color } = stack.pop()!)
         break
       case 30: {
         if (size < 24) return
@@ -196,6 +209,10 @@ export function croppedEmfText(bytes: Buffer, crop: Rect): string | undefined {
         if (end !== r + 1) return
         const run = bytes.toString("utf16le", p + offset, p + offset + 2 * n)
         if (/[\p{Cc}\p{Cs}]/u.test(run)) return
+        if (draw) {
+          const advances = Array.from({ length: n }, (_, i) => int(p + dx + 4 * i))
+          draw({ area, x: l, y, height: b - t + 1, color, text: run, advances })
+        }
         right = r
         lineBottom = Math.max(lineBottom, b)
         if (baseline !== undefined && y !== baseline) text += "\n"
@@ -215,8 +232,11 @@ export function croppedEmfText(bytes: Buffer, crop: Rect): string | undefined {
       case 70: // Only validate the comment envelope. Never interpret its payload.
         if (size < 12 || bytes.readUInt32LE(p + 8) > size - 12) return
         break
-      case 21:
       case 24:
+        if (size !== 12) return
+        color = int(p + 8)
+        break
+      case 21:
       case 25:
       case 37:
       case 40:

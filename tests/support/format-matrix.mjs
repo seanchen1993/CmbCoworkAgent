@@ -8,18 +8,12 @@
  */
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { createServer } from "node:http"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
-import { createRequire } from "node:module"
-import { tmpdir } from "node:os"
+import { mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { basename, join, resolve } from "node:path"
-import { _electron } from "playwright"
 import sharp from "sharp"
-import { newProject } from "./deferred-attachment-e2e.mjs"
 import { croppedWord } from "./document-attachment-fixtures.mjs"
-import { setupChatFiles } from "./large-attachment-e2e.mjs"
+import { pickFile, reply, withFormatSession } from "./format-session.mjs"
 
-const root = resolve(import.meta.dirname, "../..")
 const [directory, mode, pattern = ""] = process.argv.slice(2)
 const route = mode.replace(/^direct-/, "")
 assert.ok(["ordinary", "project", "feature", "private", "group", "direct"].includes(route))
@@ -42,170 +36,7 @@ const folder = await mkdtemp(join(directory, mode + "-"))
 console.log("Results", folder)
 const room = route === "group"
 const direct = mode === "direct" || mode.startsWith("direct-")
-const profile = await mkdtemp(join(tmpdir(), "matrix-"))
-const models = room ? ["image-history", "qa-text"] : ["image-history"]
-const env = Object.fromEntries(
-  Object.entries(process.env).filter(([k]) =>
-    /^(path|systemroot|windir|comspec|pathext|os|processor_architecture|number_of_processors|programfiles.*)$/i.test(
-      k
-    )
-  )
-)
-let app, page, chat, editor, current
-const server = createServer(async (request, response) => {
-  try {
-    const chunks = []
-    for await (const chunk of request) chunks.push(chunk)
-    await respond(JSON.parse(Buffer.concat(chunks)), response)
-  } catch (error) {
-    console.error(error)
-    response.writeHead(400).end()
-    process.exitCode = 1
-  }
-})
-async function start() {
-  for (const key of [
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "CMB_COWORK_AGENT_HOME",
-    "TEMP"
-  ]) {
-    env[key] = join(profile, key)
-    await mkdir(env[key])
-  }
-  env.CMB_ATTACHMENT_ON_DEMAND = "1"
-  env.HOME = env.USERPROFILE
-  env.TMP = env.TEMP
-  env.CMB_E2E_ELECTRON_BIN = createRequire(import.meta.url)("electron")
-  env.CMB_E2E_DISABLE_GPU = "1"
-  env.HTTPS_PROXY = env.HTTP_PROXY = "http://127.0.0.1:9"
-  env.NO_PROXY = "localhost,127.0.0.1"
-  const adapter = { id: "image-e2e", name: "Image fixture", version: "1.0.0", type: "plugin" }
-  const plugin = join(profile, "adapter")
-  await mkdir(join(plugin, "board_core"), { recursive: true })
-  await writeFile(
-    join(plugin, "board_core/board_config.json"),
-    JSON.stringify({
-      apiVersion: 1,
-      inspectCommands: { [process.platform]: { system_prompt_inject: "Test." } }
-    })
-  )
-  const config = (name, value) =>
-    writeFile(join(env.CMB_COWORK_AGENT_HOME, name), JSON.stringify(value))
-  await config("plugins.json", [
-    { ...adapter, path: plugin, enabled: true, skillCount: 0, mcpServerCount: 0 }
-  ])
-  const projects = ["image-regression", "feature-image-regression"].map((projectId) => ({
-    projectId,
-    name: projectId,
-    projectCode: projectId,
-    projectDir: projectId,
-    workspacePath: profile,
-    lifecycle: { status: "active", createAt: new Date().toISOString() },
-    "harness-adapter": adapter
-  }))
-  for (const project of projects) await mkdir(join(profile, project.projectDir))
-  await config("harness-board-projects.json", { version: 1, projects })
-  await config("harness-board-features.v2.json", {
-    version: 2,
-    bindings: [
-      {
-        projectId: "feature-image-regression",
-        featureId: "image-feature",
-        selectedDeployUnitMappings: [],
-        sessionContextInjectionSource: "cmbdevclaw",
-        sessionWorkspace: { source: "directory", path: profile }
-      }
-    ]
-  })
-  await new Promise((done) => server.listen(0, "127.0.0.1", done))
-  app = await _electron.launch({
-    executablePath:
-      process.platform === "win32"
-        ? join(root, "tests/support/electron-launcher.cmd")
-        : env.CMB_E2E_ELECTRON_BIN,
-    args: [
-      resolve(root, process.env.CMB_E2E_OUT, "main/index.js"),
-      "--disable-gpu",
-      "--proxy-server=http://127.0.0.1:9",
-      "--user-data-dir=" + join(profile, "electron")
-    ],
-    cwd: root,
-    env,
-    timeout: 60000
-  })
-  page = await app.firstWindow()
-  await page.setViewportSize({ width: 1280, height: 780 })
-  await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
-  await page.evaluate(
-    async ({ baseUrl, direct, models }) => {
-      const api = window.api
-      for (const id of models) {
-        const visual = id === "image-history"
-        await api.models.setCustomConfig({
-          id,
-          name: id,
-          baseUrl,
-          model: id,
-          apiKey: "fixture",
-          documentTools: direct ? "none" : visual ? "image" : "text",
-          maxTokens: 64000,
-          maxOutputTokens: 2048,
-          inputModalities: visual ? ["text", "image"] : ["text"],
-          ...(visual ? { imageInputLimits: { estimatedTokensPerImage: 128 } } : {})
-        })
-      }
-      await api.models.setDefault("custom:image-history")
-      await api.routing.setMode("pinned")
-    },
-    { baseUrl: "http://127.0.0.1:" + server.address().port + "/v1", direct, models }
-  )
-  if (room || route === "private") {
-    const first = await page.evaluate(async (models) => {
-      const bots = []
-      for (const model of models) {
-        bots.push(
-          await window.api.bots.create({
-            name: "Probe " + model,
-            modelRef: "custom:" + model,
-            instructions: "Review file",
-            color: "#336699",
-            memoryMode: "disabled"
-          })
-        )
-      }
-      if (bots.length > 1)
-        await window.api.bots.saveGroup({ name: "Probe Room", memberIds: bots.map((b) => b.id) })
-      return bots[0].threadId
-    }, models)
-    await page.reload({ waitUntil: "domcontentloaded" })
-    await page.getByText("Bots", { exact: true }).first().click()
-    await page
-      .getByRole("button", { name: room ? "Probe Room" : "Probe image-history", exact: true })
-      .filter({ visible: true })
-      .first()
-      .click()
-    chat = page.locator(
-      room
-        ? ".bot-group-composer"
-        : '[data-chat-surface="bot"][data-chat-thread-id="' + first + '"]'
-    )
-    editor = chat.getByRole("textbox")
-    await editor.waitFor()
-    if (!room) await chat.getByText("Fixture ready", { exact: true }).first().waitFor()
-  } else {
-    const ctx =
-      route === "ordinary" || direct
-        ? await setupChatFiles({ app, page, workspacePath: profile }, "Matrix")
-        : await newProject(page, profile, route === "feature")
-    chat = ctx.chat
-    editor = ctx.editor
-  }
-}
+let app, page, chat, editor, models, current
 
 // Keep only exact synthetic check values and record numbers, never arbitrary prompt text.
 function checks(raw, keys) {
@@ -235,6 +66,20 @@ async function respond(body, response) {
     const image = available("view_attachment_image")
     const request = body.messages.slice(at).filter((m) => ["user", "tool"].includes(m.role))
     const raw = JSON.stringify(request)
+    if (process.env.VERIFY_ATTACHMENT_SKILLS === "1") {
+      const skills = [
+        [/\.(?:xlsx|xlsb|xlsm|xls|csv|tsv)$/i, "Excel 和 CSV"],
+        [/\.(?:docx|docm|doc|rtf)$/i, "Word"],
+        [/\.pdf$/i, "PDF"],
+        [/\.pp[ts][xm]?$/i, "PPT"]
+      ]
+      for (const [pattern, label] of skills) {
+        const count = raw.split("# " + label + " 附件核对").length - 1
+        assert.equal(count, text && pattern.test(turn.name) && !direct &&
+          (!turn.follow || request.some(m => m.role === "tool")) ? 1 : 0,
+          [route, turn.name, body.model, label, "guide count", count].join(" "))
+      }
+    }
     const snippets = checks(raw, turn.keys)
     const urls = request.flatMap((m) =>
       Array.isArray(m.content)
@@ -284,46 +129,15 @@ async function respond(body, response) {
   } else if (turn && JSON.stringify(latest)?.includes(turn.tag) && !room) {
     content = turn.reply
   }
-  const base = { id: randomUUID(), model: body.model, created: 1 }
-  const message = calls.length
-    ? {
-        role: "assistant",
-        tool_calls: calls.map(({ name, args }, index) => ({
-          ...(body.stream ? { index } : {}),
-          id: randomUUID(),
-          type: "function",
-          function: { name, arguments: JSON.stringify({ position: 1, ...args }) }
-        }))
-      }
-    : { role: "assistant", content }
-  const finish = calls.length ? "tool_calls" : "stop"
-  if (body.stream) {
-    response.writeHead(200, { "Content-Type": "text/event-stream" })
-    for (const [delta, finish_reason] of [
-      [message, null],
-      [{}, finish]
-    ]) {
-      response.write(
-        "data: " +
-          JSON.stringify({
-            ...base,
-            object: "chat.completion.chunk",
-            choices: [{ index: 0, delta, finish_reason }]
-          }) +
-          "\n\n"
-      )
-    }
-    response.end("data: [DONE]\n\n")
-  } else {
-    response.writeHead(200, { "Content-Type": "application/json" })
-    response.end(
-      JSON.stringify({
-        ...base,
-        object: "chat.completion",
-        choices: [{ index: 0, message, finish_reason: finish }]
-      })
-    )
-  }
+  reply(
+    body,
+    response,
+    content,
+    calls.map(({ name, args }) => ({
+      name,
+      args: { position: 1, ...args }
+    }))
+  )
 }
 
 async function checkSentSheet(turn, stage) {
@@ -429,19 +243,14 @@ async function submit(name, info, follow, figure) {
 
 async function run(name, row) {
   assert.equal(basename(name), name)
-  if (name === emfCase) await writeFile(join(folder, name), croppedWord(Object.values(fixtures[name])))
-  await app.evaluate(
-    ({ dialog }, path) => {
-      const original = dialog.showOpenDialog
-      dialog.showOpenDialog = async () => {
-        dialog.showOpenDialog = original
-        return { canceled: false, filePaths: [path] }
-      }
-    },
+  if (name === emfCase)
+    await writeFile(join(folder, name), croppedWord(Object.values(fixtures[name])))
+  const start = await pickFile(
+    app,
+    chat,
+    room,
     name === emfCase ? join(folder, name) : resolve(directory, "files", name)
   )
-  const start = Date.now()
-  await chat.getByRole("button", { name: room ? "添加群附件" : "添加文件", exact: true }).click()
   const card = chat.locator("[data-draft-attachment]").first()
   if (name === ".env") {
     for (let i = 0; i < 60 && !(await card.count()); i++) {
@@ -464,7 +273,10 @@ async function run(name, row) {
     const panel = page.locator("[data-attachment-preview]")
     await panel.waitFor()
     if (name === emfCase) {
-      await panel.getByText(fixtures[name].tail, { exact: false }).last().waitFor({ timeout: 15000 })
+      await panel
+        .getByText(fixtures[name].tail, { exact: false })
+        .last()
+        .waitFor({ timeout: 15000 })
       assert.doesNotMatch(await panel.innerText(), /MATRIX_HIDDEN_VALUE|PRIVATE/)
     }
     for (let i = 0; i < 30; i++) {
@@ -509,7 +321,7 @@ async function run(name, row) {
         const http = turn[id].http
         assert.equal(http.length, 2)
         assert.deepEqual(http[0].snippets, [])
-        assert.ok(http.every(request => !request.leak && !request.colors.length))
+        assert.ok(http.every((request) => !request.leak && !request.colors.length))
         const keys = fixtures[name]
         for (const key of turn === row.first ? [keys.head, keys.mid] : [keys.tail])
           assert.ok(http[1].snippets.includes(key), "Missing Word text from a cropped drawing")
@@ -521,14 +333,14 @@ async function run(name, row) {
 }
 
 const results = {}
-try {
-  await start()
-  page.setDefaultTimeout(10000)
+await withFormatSession({ route, direct, respond, onError: console.error }, async (session) => {
+  ;({ app, page, chat, editor, models } = session)
   for (const name of files) {
     const row = (results[name] = {})
     try {
       await run(name, row)
     } catch (e) {
+      current?.hold?.resolve()
       row.error = String(e).slice(0, 400)
       await page.screenshot({ path: join(folder, name + ".png") }).catch(() => {})
       process.exitCode = 1
@@ -537,12 +349,4 @@ try {
     await writeFile(join(folder, "results.json"), JSON.stringify(results, null, 2))
     if (row.error) break
   }
-} finally {
-  current?.hold?.resolve()
-  server.close()
-  try {
-    await app?.close()
-  } finally {
-    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
-  }
-}
+})

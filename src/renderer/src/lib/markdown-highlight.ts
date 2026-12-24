@@ -1,3 +1,4 @@
+import type { Element, Root } from "hast"
 import { common, type LanguageFn } from "lowlight"
 import rehypeHighlight from "rehype-highlight"
 
@@ -96,6 +97,22 @@ export function createMarkdownHighlighter(
   })
 }
 
+// Stopping a long fenced reply turns highlighting back on. Avoid synchronously
+// building thousands of token spans, keeping the original code and copy button.
+function boundCodeHighlighting(parent: Root | Element): void {
+  for (const node of parent.children) {
+    if (node.type !== "element") continue
+    if (parent.type === "element" && parent.tagName === "pre" && node.tagName === "code") {
+      const names = node.properties.className
+      if (Array.isArray(names) && node.children.some(child =>
+        child.type === "text" && child.value.length > 8192
+      )) node.properties.className = [...names, "no-highlight"]
+    } else {
+      boundCodeHighlighting(node)
+    }
+  }
+}
+
 let transformer: HighlightTransformer | undefined
 
 export function rehypeChatHighlight(): HighlightTransformer {
@@ -103,5 +120,9 @@ export function rehypeChatHighlight(): HighlightTransformer {
     typeof __CHAT_HIGHLIGHT_GRAMMARS__ === "undefined"
       ? undefined
       : __CHAT_HIGHLIGHT_GRAMMARS__
-  return (transformer ??= createMarkdownHighlighter(grammars))
+  const highlight = transformer ??= createMarkdownHighlighter(grammars)
+  return (tree, file) => {
+    boundCodeHighlighting(tree)
+    return highlight(tree, file)
+  }
 }

@@ -118,6 +118,7 @@ export async function prepareOfficeDocument(
     chargeEntry?: (size: number, media: boolean) => void
     linkedImagePlaceholders?: boolean
     wordLayer?: WordTextLayer
+    drawEmf?: { index: number; visit(run: import("./word-emf-text").EmfRun): void }
   }
 ) {
   const { word, page, check, deferred, chargeEntry, linkedImagePlaceholders } = options
@@ -199,7 +200,8 @@ export async function prepareOfficeDocument(
   const crops = new Map<number, ReturnType<typeof wordPictureCrop>>()
   const drawings = wordDrawingParts(body, rels, wordParts, linkedImagePlaceholders,
     reserve ? (index, path, blip) => {
-      if (index < MAX_CHAT_IMAGE_REFERENCES && /\.emf$/i.test(path))
+      if ((!options.drawEmf || options.drawEmf.index === index) &&
+          index < MAX_CHAT_IMAGE_REFERENCES && /\.emf$/i.test(path))
         crops.set(index, wordPictureCrop(blip))
     } : undefined)
   // Index by occurrence, not filename: one EMF can supply several different crops.
@@ -209,7 +211,7 @@ export async function prepareOfficeDocument(
     const entry = archive.getEntry(drawings[index])
     if (!entry || !reserve?.(entry.header.size)) continue
     try {
-      const text = croppedEmfText(checkedOfficeData(entry, bytes), crop)
+      const text = croppedEmfText(checkedOfficeData(entry, bytes), crop, options.drawEmf?.visit)
       if (text) drawingText.set(index, text)
     } catch {
       // Corrupt vector data cannot supply text. Retain the original drawing gap.

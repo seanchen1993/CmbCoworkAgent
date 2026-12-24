@@ -18,6 +18,7 @@ import {
 import {
   buildStreamingMarkdownRenderPlan,
   getStreamingMarkdownDelayMs,
+  jsonPreviewTail,
   MAX_STREAMING_MARKDOWN_RENDER_CHARS
 } from "../../lib/streaming-markdown-schedule"
 import { getCompactReading, peekCompactReading } from "@/lib/chat-thread-projection-cache"
@@ -363,6 +364,8 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
       )
     }
 
+    const tailCode = jsonPreviewTail(text, plan.head, plan.tail)
+    const tailStart = text.length - plan.tail.length
     return (
       <>
         <MarkdownFragment
@@ -391,13 +394,22 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
           )}
         </div>
         <ChatSearchContext location={searchLocation} />
-        <MarkdownFragment
-          text={plan.tail}
-          start={text.length - plan.tail.length}
-          highlightCode={shouldHighlightCode(plan.tail, isStreaming)}
-          threadId={threadId}
-          botTranscript={botTranscript}
-        />
+        {tailCode === undefined ? (
+          <MarkdownFragment
+            text={plan.tail}
+            start={tailStart}
+            highlightCode={shouldHighlightCode(plan.tail, isStreaming)}
+            threadId={threadId}
+            botTranscript={botTranscript}
+          />
+        ) : (
+          <div data-chat-search-text data-chat-search-source-start={tailStart}
+            data-chat-search-source-end={text.length}>
+            <MarkdownCodeBlock code={tailCode} language="json" className="language-json">
+              {tailCode}
+            </MarkdownCodeBlock>
+          </div>
+        )}
       </>
     )
   }, [text, isStreaming, isExpanded, threadId, searchLocation, botTranscript, expansionMessageId, searchBlockIndex])

@@ -16,8 +16,7 @@ import type { AttachmentDeliveryScope } from "../../shared/attachment-delivery"
 import { captureMessageImageHistory, captureOrdinaryImageDraft } from "../workspace-chat-image"
 import { DESKTOP_PROJECTION_VERSION } from "./indexer"
 import { wordTextVersion } from "./index-projection"
-import { createInlineDocuments, type InlineDocuments } from "./inline"
-import { readCitation } from "./citations"
+import { createSessionDocuments, type SessionBatch, type InlineDocuments } from "./inline"
 import { documentToolsFor } from "../models/document-tools"
 import { getDb } from "../db"
 import { fileJobReceiptScope } from "../db/file-job-receipts"
@@ -142,12 +141,6 @@ type Turn = {
   parts?: AttachmentPartV2[]
 }
 
-function reopenDesktop(threadId: string, modelId: string, routeFingerprint: string, owner: number, expected: string) {
-  return async (check: () => void) => desktop.current?.documents({
-    owner, threadId, modelId, routeFingerprint, check
-  }, expected)
-}
-
 export async function desktopTurnDocuments(turn: Turn) {
   if (turn.files?.some(file => file.onDemand)) {
     const documents = await desktop.current?.documents(turn)
@@ -246,8 +239,6 @@ export class DesktopQuestions {
         }
       })
     }
-    handle("citation", (event, thread, href) =>
-      readCitation(id.parse(thread), id.parse(href), () => assertChatAttachmentWindow(event, this.getWindow)))
     handle("list", (event, t) => this.context(event, t).history.list())
     handle("read", (event, t, key) => this.context(event, t).history.read(z.uuid().parse(key)))
     handle("remove", (event, t, key) => {
@@ -658,13 +649,12 @@ export class DesktopQuestions {
     }
   }
 
-  async documents(turn: Turn, expected?: string): Promise<InlineDocuments | undefined> {
+  async documents(turn: Turn): Promise<InlineDocuments | undefined> {
     const { threadId, modelId, routeFingerprint, files, delivery, messageId, check } = turn
     if (!modelId || !routeFingerprint || process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1")
       return
     const db = getDb()
-    // Only the most recent submission can grant continued reading. A restricted
-    // replacement, rejected request or removed snapshot cannot revive older files.
+    // Anchor this run to its latest receipt. Older versions need independent grants.
     const latest = () =>
       db.exec(
         `SELECT json_extract(images_json,'$.submissionId'),
@@ -761,6 +751,7 @@ export class DesktopQuestions {
         return
       const images = delivery.capability === "vision" && !delivery.omittedImages &&
         (!onDemand || documentToolsFor(modelId) === "image")
+      if (onDemand) entries[0].batchSize = ordered.length
       const incompleteBatch = ordered.some(file => !file.image && !file.selection?.inline)
       const details = {
         incompleteBatch,
@@ -791,7 +782,7 @@ export class DesktopQuestions {
       for (const record of records) this.rollback(record.ticket!.token)
     }
     const item = history.inline(submission)
-    if (!item || item.model !== modelId || (expected && expected !== item.id)) return
+    if (!item || item.model !== modelId) return
     onDemand = item.entries.some(entry => entry.unscanned)
     if (onDemand) pendingUntil = item.created + PENDING_DOCUMENT_LIFETIME
     if (item.entries.some((entry, index) => entry.unscanned &&
@@ -804,32 +795,56 @@ export class DesktopQuestions {
       history.verify(item.id, seal)
     }
     assertCurrent()
-    return createInlineDocuments({
+    const previous = () => history.previous(submission, modelId, routeFingerprint)
+    // Older receipts did not reserve direct or image positions after the last tool file.
+    const rows = onDemand && item.entries[0]?.batchSize ? previous() : []
+    const verify = () => {
+      assertCurrent()
+      if (!rows.length) return
+      const now = previous()
+      if (rows.length !== now.length || rows.some(([info, seal], index) =>
+        info !== now[index][0] || seal !== now[index][1])) throw new Error(denied)
+    }
+    const batch = (item: NonNullable<ReturnType<QaHistory["inline"]>>, submission: string): SessionBatch => ({
+      submission,
+      currentSlots: item.entries[0]?.batchSize,
       threadId,
       modelId,
       routeFingerprint,
       source: "desktop",
-      reopen: expected ? undefined : reopenDesktop(threadId, modelId, routeFingerprint, turn.owner, item.id),
       vision: item.images,
       incompleteBatch: item.incompleteBatch,
-      assertCurrent,
+      assertCurrent: verify,
       files: item.entries.map((e, i) => ({
         position: e.position,
         imageCount: e.imageCount,
         ...(e.wordDrawingOrder ? { wordDrawingOrder: e.wordDrawingOrder } : {}),
         ...(e.unscanned ? { unscanned: true as const, size: e.size } : {}),
         name: item.files[i],
-        legacyWord: !!e.unscanned && e.wordText !== wordTextVersion(item.files[i]),
+        legacyWord: !!e.unscanned && e.wordText !== "word-text-2" &&
+          e.wordText !== wordTextVersion(item.files[i]),
+        wordPictures: e.wordText === "word-images-3",
         load: async (signal) => {
           const [source] = await history.restore(item.id, () => {
             signal.throwIfAborted()
             assertCurrent()
           }, i)
+          verify()
           if (e.unscanned && (e.name !== source.name || e.size !== source.bytes.length ||
               e.sha256 !== checksum(source.bytes))) throw new Error(denied)
           return source.bytes
         }
       }))
     })
+    const batches = [batch(item, submission)]
+    for (const [info, savedSeal] of rows) {
+      const prior = JSON.parse(String(info)) as typeof item & { messageId: string }
+      if (!prior.entries.every((entry, i) => entry.unscanned && entry.project === project &&
+          entry.name === prior.files[i]) || (prior.images && documentToolsFor(modelId) !== "image")) continue
+      const expected = desktopHistorySeal(routeFingerprint, prior.messageId, prior.entries,
+        prior.images, prior.incompleteBatch)
+      if (savedSeal === JSON.stringify(expected)) batches.push(batch(prior, prior.messageId))
+    }
+    return createSessionDocuments(batches)
   }
 }

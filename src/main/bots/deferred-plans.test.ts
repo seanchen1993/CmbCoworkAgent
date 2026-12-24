@@ -127,12 +127,12 @@ function fixture(entry: "bot-private" | "bot-new" | "bot-group" = "bot-private")
       selections: request.selections
     }
   }
-  async function send(request: BotAttachmentPreflight) {
+  async function send(request: BotAttachmentPreflight, requestId = "private") {
     const attachmentSubmission = await prepare(request)
     const message = parseSendBotMessage({
       botId: text.id,
       inputFileIds: [...request.inputIds].reverse(),
-      requestId: "private",
+      requestId,
       message: request.userText || "📎 附件",
       attachmentSubmission
     })
@@ -170,6 +170,84 @@ const long = "sensitive".padEnd(16385, "A")
 
 describe("per-recipient Bot deferred plans", () => {
   it.each(["bot-private", "bot-new"] as const)(
+    "keeps confirmed %s document versions in the session and rechecks admission",
+    async (entry) => {
+      const f = fixture(entry)
+      const first = f.add(long, "same.docx")
+      const second = f.add(long + "revision", "same.docx")
+      const { task } = await f.send(f.input([first]))
+      const complete = (id: string) => {
+        f.store.attachmentTransportEvent(id, "attempt")
+        f.store.attachmentTransportEvent(id, "confirmed")
+        f.store.transition(id, "completed")
+      }
+      complete(task.id)
+      const { task: next } = await f.send(f.input([second]), "second")
+      const ids = (id: string) =>
+        f.store.inlineDocumentSources(id)?.flatMap(source => source.documents.map(d => d.file.id))
+      const read = vi.spyOn(imageImport, "readVerifiedBotInput")
+      expect(ids(next.id)).toEqual([second, first])
+      complete(next.id)
+      const follow = f.store.enqueue({ botId: f.text.id, message: "compare", requestId: "follow" })
+      f.store.transition(follow.id, "running")
+      expect(ids(follow.id)).toEqual([second, first])
+      expect(read).not.toHaveBeenCalled()
+      const update = (path: string, value: unknown) => f.db.run(
+        "UPDATE bot_tasks SET origin_json=json_set(origin_json,?,json(?)) WHERE id=?",
+        [path, JSON.stringify(value), task.id]
+      )
+      update("$.attachmentDelivery.routeFingerprint", "b".repeat(64))
+      expect(ids(follow.id)).toEqual([second])
+      update("$.attachmentDelivery.routeFingerprint", "a".repeat(64))
+      update("$.attachmentDeliveryConfirmed", false)
+      expect(ids(follow.id)).toEqual([second])
+      update("$.attachmentDeliveryConfirmed", true)
+      expect(ids(follow.id)).toEqual([second, first])
+      f.db.run("UPDATE bot_tasks SET origin_json=json_remove(origin_json,'$.sessionDocument') WHERE id=?",
+        [task.id])
+      expect(ids(follow.id)).toEqual([second])
+      update("$.sessionDocument", true)
+      f.db.run("DELETE FROM bot_input_files WHERE id=?", [first])
+      expect(ids(follow.id)).toEqual([second])
+      f.db.run("UPDATE bot_tasks SET origin_json=json_remove(origin_json,'$.attachmentDisplayAdmitted') WHERE id=?",
+        [next.id])
+      expect(ids(follow.id)).toBeUndefined()
+    }
+  )
+
+  it("only shares earlier group batches with their original confirmed recipient", async () => {
+    const f = fixture("bot-group")
+    async function submit(requestId: string, filename: string, targetBotIds: string[]) {
+      const request = f.input([f.add(long, filename)])
+      request.targetBotIds = targetBotIds
+      const attachmentSubmission = await f.prepare(request)
+      f.store.sendGroup({
+        groupId: f.group.id, requestId, targetBotIds, inputImageIds: request.inputIds,
+        text: request.userText, attachmentSubmission
+      })
+      return targetBotIds.map(bot => {
+        const task = f.store.pendingConversationTasks(bot, f.group.id)[0]
+        const files = f.store.groupImagesForTask(task)
+        const compiled = compileBotParts(task, attachmentSubmission.parts, files)
+        f.store.transition(task.id, "running")
+        f.store.recordGroupInputAccess(task, compiled.message, true)
+        return task.id
+      })
+    }
+    const [prior] = await submit("first", "a.docx", [f.text.id])
+    f.store.attachmentTransportEvent(prior, "attempt")
+    f.store.attachmentTransportEvent(prior, "confirmed")
+    f.store.transition(prior, "completed")
+    const [current, peer] = await submit("second", "b.xlsx", [f.text.id, f.image.id])
+    const batches = (id: string) => f.store.inlineDocumentSources(id)?.map(batch => batch.id)
+    expect(batches(current)).toEqual([current, prior])
+    expect(batches(peer)).toEqual([peer])
+    f.db.run("UPDATE bot_group_attachment_attempts SET revoked=1 WHERE task_id=?", [prior])
+    expect(batches(current)).toEqual([current])
+    expect(batches(peer)).toEqual([peer])
+  })
+
+  it.each(["bot-private", "bot-new"] as const)(
     "admits %s once, in visual order, with no directory bytes",
     async (entry) => {
       const f = fixture(entry)
@@ -186,7 +264,7 @@ describe("per-recipient Bot deferred plans", () => {
       expect(compiled.message).toContain("按需读取")
       expect(compiled.message).not.toContain("sensitive")
       expect(JSON.stringify(desktopSendReceipt(task))).not.toContain("short")
-      expect(f.store.inlineDocumentSource(task.id)).toMatchObject({
+      expect(f.store.inlineDocumentSources(task.id)?.[0]).toMatchObject({
         vision: false,
         documents: [{ position: 2, file: { id: doc } }],
         botCurrentBatch: [{ botInputId: tiny }, { botInputId: doc }]
@@ -206,13 +284,13 @@ describe("per-recipient Bot deferred plans", () => {
       f.store.transition(task.id, "completed")
       const next = f.store.enqueue({ botId: f.text.id, message: "tail", requestId: "next" })
       f.store.transition(next.id, "running")
-      expect(f.store.inlineDocumentSource(next.id)?.id).toBe(task.id)
-      expect(f.store.inlineDocumentSource(next.id)?.botCurrentBatch).toBeUndefined()
+      expect(f.store.inlineDocumentSources(next.id)?.[0]?.id).toBe(task.id)
+      expect(f.store.inlineDocumentSources(next.id)?.[0]?.botCurrentBatch).toBeUndefined()
       f.profile.mockReturnValue({ sapId: "other" })
-      expect(f.store.inlineDocumentSource(next.id)).toBeUndefined()
+      expect(f.store.inlineDocumentSources(next.id)).toBeUndefined()
       f.profile.mockReturnValue(null)
       process.env.CMB_ATTACHMENT_ON_DEMAND = "0"
-      expect(f.store.inlineDocumentSource(next.id)).toBeUndefined()
+      expect(f.store.inlineDocumentSources(next.id)).toBeUndefined()
       expect(
         f.store.desktopMessageImageInputs(f.text.id, "private", undefined, "document")
       ).toHaveLength(2)
@@ -407,7 +485,7 @@ describe("per-recipient Bot deferred plans", () => {
     expect(prepare).toHaveBeenCalledOnce()
     expect(compiled.message).toContain("allowed")
     expect(compiled.message).not.toContain("sensitive")
-    expect(f.store.inlineDocumentSource(task.id)).toBeUndefined()
+    expect(f.store.inlineDocumentSources(task.id)).toBeUndefined()
     expect(() => f.store.workTransferRequest(task.id, [id])).toThrow()
     expect(
       f.store.desktopMessageImageInputs(f.text.id, "private", undefined, "document")[0].attachment
@@ -513,7 +591,7 @@ describe("per-recipient Bot deferred plans", () => {
       { attachment: { embeddedImageSources: [2], documentFigureNumbers: [4] } }
     ])
     expect(() => f.store.workTransferRequest(task.id, [id])).toThrow()
-    expect(f.store.inlineDocumentSource(task.id)).toBeUndefined()
+    expect(f.store.inlineDocumentSources(task.id)).toBeUndefined()
     writeFileSync(files[0].file.filePath, "wrong")
     await expect(verifyInputFiles(files, new AbortController().signal)).rejects.toThrow()
     await expect(restricted.readRestrictedImages(sent)).rejects.toThrow()
@@ -741,7 +819,7 @@ describe("per-recipient Bot deferred plans", () => {
       expect(compiled.message.includes("sensitive")).toBe(bot === f.direct)
       f.store.transition(task.id, "running")
       f.store.recordGroupInputAccess(task, compiled.message, true)
-      expect(f.store.inlineDocumentSource(task.id)?.vision).toBe(
+      expect(f.store.inlineDocumentSources(task.id)?.[0]?.vision).toBe(
         bot === f.direct ? undefined : bot === f.image
       )
       expect(() =>

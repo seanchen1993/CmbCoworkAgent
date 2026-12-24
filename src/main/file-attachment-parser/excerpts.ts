@@ -4,6 +4,7 @@ import { DraftSearchBuilder } from "../draft-search"
 
 // The boundary samples remain available independently of the bounded search index.
 export const MAX_PASSAGE_CHARS = 6 * 1024
+export const noLastPageText = "最后一页没有可核对的文字，请查看页面预览。"
 export const longTailNotice = "末段过长，无法完整保留，请改选较短的范围。"
 
 type WordNode = { type: string; children?: WordNode[]; value?: string }
@@ -12,6 +13,7 @@ type WordNode = { type: string; children?: WordNode[]; value?: string }
 export interface PassageObserver {
   readonly desktopIndex?: boolean
   visibleSheet?(): void
+  startPage?(number: number): void
   append(value: string): void
   end(location: string, authored: boolean): void
 }
@@ -100,6 +102,7 @@ export class PassageCollector {
 
   page(number: number, label: string) {
     this.endLine()
+    this.observer?.startPage?.(number)
     this.line = this.start = 1
     this.pageHasText = false
     this.pageLabel = "第 " + number + " " + label + (label === "页" ? "文字层，" : "，")
@@ -186,7 +189,7 @@ export class PassageCollector {
     if (this.quoted) unavailable = "表格记录的引号未闭合，无法核对末行。"
     else this.endLine()
     if (!unavailable && this.pageLabel && !this.pageHasText)
-      unavailable = "最后一页没有可核对的文字，请查看页面预览。"
+      unavailable = noLastPageText
     const reason = unavailable || this.reason || (!this.tail ? "没有可定位的正文。" : undefined)
     const search = !this.quoted && this.search?.finish(!!unavailable)
     return {

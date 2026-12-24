@@ -1,6 +1,6 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { HumanMessage } from "@langchain/core/messages"
 import { FakeListChatModel } from "@langchain/core/utils/testing"
@@ -53,14 +53,11 @@ it("filters registered file reads, catalog downloads, aliases, and exact explici
   expect(await backend.read(review)).toContain("review content")
   expect(await backend.read(deploy)).toContain("skill is disabled")
   const alias = join(root, "alias")
-  symlinkSync(join(source, "deploy"), alias)
+  symlinkSync(join(source, "deploy"), alias, process.platform === "win32" ? "junction" : "dir")
   expect(await backend.read(join(alias, "SKILL.md"))).toContain("skill is disabled")
-  expect((await backend.lsInfo(source)).map((entry) => entry.path.replace(/\/$/, ""))).toContain(
-    join(source, "review")
-  )
-  expect(
-    (await backend.lsInfo(source)).map((entry) => entry.path.replace(/\/$/, ""))
-  ).not.toContain(join(source, "deploy"))
+  const entries = (await backend.lsInfo(source)).map(entry => resolve(entry.path))
+  expect(entries).toContain(join(source, "review"))
+  expect(entries).not.toContain(join(source, "deploy"))
   expect((await backend.downloadFiles([review, deploy])).map((file) => file.error)).toEqual([
     null,
     "permission_denied"

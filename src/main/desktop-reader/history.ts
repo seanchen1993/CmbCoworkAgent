@@ -10,11 +10,13 @@ import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 
 type Db = NativeSqliteAdapter
 export type QaEntry = {
+  /** Sealed on the first entry, including any trailing direct files and standalone images. */
+  batchSize?: number
   position: number
   imageCount: number
   wordDrawingOrder?: FileAttachment["wordDrawingOrder"]
   unscanned?: true
-  wordText?: "word-text-2"
+  wordText?: "word-text-2" | "word-images-3"
   size?: number
   name?: string
   sha256?: string
@@ -162,6 +164,23 @@ export class QaHistory {
     )
       .filter(([, bot]) => this.visible(bot))
       .flatMap(([value]) => this.summary(value) ?? [])
+  }
+
+  // Receipt and grant must both remain live. Never recover access from
+  // previewSubmission, which survives explicit revocation for local preview.
+  previous(submission: string, model: string, route: string) {
+    return this.db.exec(
+      `SELECT a.info, a.seal FROM attachment_qa a
+      JOIN chat_image_messages c ON c.thread_id=a.thread
+        AND json_extract(c.images_json,'$.submissionId')=json_extract(a.info,'$.messageId')
+      WHERE a.thread=? AND a.domain=? AND a.published=1 AND a.expires>?
+        AND a.bot IS NULL AND a.group_id IS NULL AND a.work IS NULL AND a.target IS NULL
+        AND json_extract(a.info,'$.inline')=1 AND json_extract(a.info,'$.messageId')<>?
+        AND json_extract(a.info,'$.model')=? AND json_extract(a.seal,'$.route')=?
+        AND json_extract(c.images_json,'$.deliveryStatus')='confirmed'
+      ORDER BY c.rowid DESC`,
+      [this.owner.thread, this.owner.domain, this.now(), submission, model, route]
+    )[0]?.values ?? []
   }
 
   inline(messageId: string, preview = false) {

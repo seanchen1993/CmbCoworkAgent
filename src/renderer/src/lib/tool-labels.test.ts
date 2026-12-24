@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest"
 import { getToolLabel, IN_APP_BROWSER_TOOL_LABELS } from "./tool-labels"
 
+it("labels attachment actions without exposing model arguments", () => {
+  for (const [op, label] of [["structure", "查看附件结构"], ["table", "读取表格"],
+    ["search", "检索附件"], ["tail", "读取附件末尾"], ["range", "读取附件"]]) {
+    expect(getToolLabel("read_attachment_text", { args: { op, query: "private" }, showToolName: false }))
+      .toBe(label)
+  }
+  expect(getToolLabel("view_attachment_image", { showToolName: false })).toBe("查看附件图片")
+})
+
 describe("in-app browser tool labels", () => {
   it("maps every Playwright MCP browser tool to a Chinese label", () => {
     expect(Object.keys(IN_APP_BROWSER_TOOL_LABELS)).toHaveLength(38)

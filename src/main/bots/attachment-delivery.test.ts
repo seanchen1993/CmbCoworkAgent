@@ -93,10 +93,10 @@ describe("frozen Bot attachment delivery", () => {
       store.beginInputPreparation(task.id)
       if (mixed) expect(() => store.recordPreparedInput(task.id, userText)).toThrow("冻结的附件摘要")
       else store.recordPreparedInput(task.id, userText)
-      expect(store.inlineDocumentSource(task.id)).toBeUndefined()
+      expect(store.inlineDocumentSources(task.id)).toBeUndefined()
       const compiled = compileBotParts(task, parts, store.inputFiles(a.id, [inputId]))
       store.recordPreparedInput(task.id, compiled.message)
-      expect(store.inlineDocumentSource(task.id)).toMatchObject({
+      expect(store.inlineDocumentSources(task.id)?.[0]).toMatchObject({
         vision: false, incompleteBatch: mixed, documents: [{ position: 1, file: { attachment: { embeddedImageCount: 20 } } }]
       })
       expect(() => store.workInputFiles(task.id, [inputId])).toThrow()
@@ -105,10 +105,10 @@ describe("frozen Bot attachment delivery", () => {
       store.transition(task.id, "completed")
       const other = store.enqueue({ botId: workId ? a.id : b.id, requestId: "other", message: "tail" })
       store.transition(other.id, "running")
-      expect(store.inlineDocumentSource(other.id)).toBeUndefined()
+      expect(store.inlineDocumentSources(other.id)).toBeUndefined()
       const next = store.enqueue({ botId: a.id, workId, requestId: "next", message: "tail" })
       store.transition(next.id, "running")
-      const active = store.inlineDocumentSource(next.id)!
+      const active = store.inlineDocumentSources(next.id)![0]
       expect(active.id).toBe(task.id)
       expect(active.incompleteBatch).toBe(mixed)
       if (mixed) {
@@ -117,17 +117,17 @@ describe("frozen Bot attachment delivery", () => {
         expect(reviewFiles(directory, reviewTarget("核对附件1全文")!, active.incompleteBatch)).toEqual(directory)
       }
       profile.mockReturnValue({ sapId: "different" })
-      expect(store.inlineDocumentSource(next.id)).toBeUndefined()
+      expect(store.inlineDocumentSources(next.id)).toBeUndefined()
       profile.mockReturnValue(null)
       vi.stubEnv("CMB_ATTACHMENT_D41_DISABLED", "1")
-      expect(store.inlineDocumentSource(next.id)).toBeUndefined()
+      expect(store.inlineDocumentSources(next.id)).toBeUndefined()
       vi.stubEnv("CMB_ATTACHMENT_D41_DISABLED", "0")
       vi.stubEnv("CMB_ATTACHMENT_V2_DISABLED", entry)
-      expect(store.inlineDocumentSource(next.id)).toBeUndefined()
+      expect(store.inlineDocumentSources(next.id)).toBeUndefined()
       vi.unstubAllEnvs()
       if (workId) {
         changeControl("return")
-        expect(store.inlineDocumentSource(next.id)).toBeUndefined()
+        expect(store.inlineDocumentSources(next.id)).toBeUndefined()
       }
     } finally {
       vi.unstubAllEnvs()

@@ -26,6 +26,7 @@ import {
 
 /* eslint-disable react-refresh/only-export-components */
 import { useElectronStream } from "./use-electron-stream"
+import { subscribeStreamView } from "./stream-view-subscription"
 import { isCompactToolDisplayEnabled } from "./compact-tool-preference"
 import type { CompactTurnOutcome } from "./compact-tool-projection"
 import { ElectronIPCTransport, type StreamFallbackIndexBaselines } from "./electron-transport"
@@ -9152,12 +9153,13 @@ export function useThreadContext(): ThreadContextValue {
 export function useThreadStream(threadId: string): StreamData {
   const context = useThreadContext()
 
-  const subscribe = useCallback(
-    (callback: () => void) => context.subscribeToStream(threadId, callback),
-    [context, threadId]
-  )
-
   const getSnapshot = useCallback(() => context.getStreamData(threadId), [context, threadId])
+  const subscribe = useCallback(
+    (callback: () => void) => subscribeStreamView(
+      notify => context.subscribeToStream(threadId, notify), getSnapshot, callback
+    ),
+    [context, getSnapshot, threadId]
+  )
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }

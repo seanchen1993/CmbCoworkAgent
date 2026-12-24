@@ -1501,7 +1501,7 @@ it.each(["bot-private", "bot-group", "bot-new"] as const)(
       }
       for (const filename of ["a.txt", "b.docx", "c.pptx", "d.pdf", "e.xlsx", "noext"]) {
         const card = await add(filename, "PRIVATE")
-        const readerId = filename === "b.docx" ? inputId + "\0word-text-2" : inputId
+        const readerId = filename === "b.docx" ? inputId + "\0word-images-3" : inputId
         expect(card).toMatchObject({ filename, size: 7, content: "", filePath: "", botDocumentVersion: 2,
           deferredDocument: true, botInlineReader: botReaderOwner()!(readerId), selectionEntry: entry,
           selection: { entry, text: "auto", figures: [] }, botInputId: inputId })

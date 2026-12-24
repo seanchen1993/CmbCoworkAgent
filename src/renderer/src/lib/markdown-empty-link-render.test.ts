@@ -185,6 +185,25 @@ describe("StreamingMarkdown 空链接渲染", () => {
     expect(html).toContain(`<span>${WINDOWS_CASE_FILE}</span>`)
   })
 
+  it.each(["default", "bot"] as const)("keeps citation placeholders out of %s links", value => {
+    const message = {
+      threadId: "thread",
+      children: "结论[原文](cite)。[旧出处](#doc-00000000000000000000-1-1) [其他](CITE) [网址](https://example.org/cite) `[原文](cite)`"
+    }
+    const html = renderToStaticMarkup(
+      createElement(ChatPresentationContext.Provider, { value },
+        createElement(StreamingMarkdown, message)
+      )
+    )
+    expect(html).toContain("结论。")
+    expect(html).toContain("旧出处")
+    expect(html).not.toMatch(/data-document-citation|href="#doc-/)
+    expect(html).not.toMatch(/href="cite"/i)
+    expect(html).toContain("其他")
+    expect(html).toContain('href="https://example.org/cite"')
+    expect(html).toContain("[原文](cite)")
+  })
+
   it("does not navigate Bot relative file links into the Electron application directory", () => {
     const html = renderToStaticMarkup(
       createElement(

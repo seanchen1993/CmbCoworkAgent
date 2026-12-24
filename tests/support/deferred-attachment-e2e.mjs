@@ -78,6 +78,9 @@ async function measurePicker(context, kind, chat, editor, bytes, parses) {
   const plus = chat.getByRole("button", { name: kind === "group" ? "添加群附件" : "添加文件", exact: true })
   const preview = chat.getByRole("button", { name: "预览文档 " + name, exact: true })
   for (let run = 0; run < 5; run++) {
+    // Separate independent single-click samples. Chromium may otherwise
+    // select the entire preceding word when successive clicks land together.
+    if (run > 0) await page.waitForTimeout(600)
     const before = await parses()
     await app.evaluate(({ dialog }, path) => {
       const original = dialog.showOpenDialog
@@ -447,7 +450,7 @@ async function verifyDelivery(context, word) {
     await direct.chat.getByRole("button", { name: "移除附件 long.txt" }).waitFor()
     await direct.editor.fill("D6_BLOCK")
     await direct.editor.press("Enter")
-    await page.getByText(/超出当前可用额度|无法完整发送正文/).first().waitFor({ timeout: 10000 })
+    await page.getByText(/超出当前可用额度|无法完整发送正文|正文较长，请在问题中指定关键词或页码/).first().waitFor({ timeout: 10000 })
     assert.equal(requests.length, beforeLong)
     assert.equal(await direct.editor.inputValue(), "D6_BLOCK")
     console.log("R2 text tools, no tools, Word preview and partial refusal passed")

@@ -151,7 +151,11 @@ export class AttachmentReadRound {
     this.assertActive()
     if (!Number.isSafeInteger(policy.remainingTokens) || policy.remainingTokens <= 0)
       throw new Error(exhausted)
-    this.remaining = Math.min(policy.remainingTokens, perRound)
+    // The desktop adapter creates one round per page with a host-issued window.
+    // Its single image may cost more than a protected session's whole round.
+    this.remaining = policy.pages
+      ? policy.remainingTokens
+      : Math.min(policy.remainingTokens, perRound)
     this.limits = resolveImageInputLimits(policy.limits)
     if (!documents.length || documents.length > 256) throw new Error(denied)
     for (const document of documents) {

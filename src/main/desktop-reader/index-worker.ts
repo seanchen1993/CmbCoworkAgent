@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto"
 import { parentPort } from "node:worker_threads"
+import { renderPdfPage } from "../pdf-attachment"
 import { wordEmfBudget } from "../word-emf-text"
+import { renderWordEmf } from "./word-emf-image"
 import {
   parseDesktopFigure,
   parseSourceProjection,
@@ -43,15 +45,15 @@ async function index({ name, bytes, usage, target, word }: IndexRequest) {
         port.postMessage({ error: "changed" } satisfies IndexResponse)
         return
       }
-      const webp = await parseDesktopFigure(
-        name,
-        bytes,
-        target.index,
-        target.count,
-        chargeEntry,
-        check
-      )
+      if (target.pdfPage && (!/\.pdf$/i.test(name) || target.index < 0 || target.index >= target.count))
+        throw new Error("invalid")
+      const webp = target.pdfPage
+        ? await renderPdfPage(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), target.index + 1, check)
+        : target.emf
+          ? await renderWordEmf(bytes, target.index, target.emf, chargeEntry, check)
+          : await parseDesktopFigure(name, bytes, target.index, target.count, chargeEntry, check)
       check()
+      if (target.pdfPage && webp.length > 2 * 1024 * 1024) throw new Error("尺寸超限")
       const pixels = Uint8Array.from(webp)
       port.postMessage({ pixels } satisfies IndexResponse, [pixels.buffer])
       return
@@ -94,7 +96,9 @@ async function index({ name, bytes, usage, target, word }: IndexRequest) {
         )
       }
     })
-    parsed.missing.push(...risks)
+    for (const risk of risks) {
+      if (!parsed.missing.some(note => note.includes(risk.replace(/。$/, "")))) parsed.missing.push(risk)
+    }
     // Sharp buffers may be marked untransferable. Move only exact-sized owned buffers.
     const transfers = parsed.figures.map((figure) => {
       const webp = Uint8Array.from(figure.webp)

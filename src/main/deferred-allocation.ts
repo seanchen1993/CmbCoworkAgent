@@ -85,7 +85,7 @@ export async function allocateDeferred(
     if (file.selection!.text === "auto") {
       if (file.selection!.figures.length) throw failure(file, "的自动选区无效")
       const small = await smallText(file, source, !tools && !narrowed ? question : undefined,
-        plan.chars - required)
+        plan.chars - required, tools)
       if (small || tools) {
         if (small && !tools) required += small.content.length
         auto.add(token)

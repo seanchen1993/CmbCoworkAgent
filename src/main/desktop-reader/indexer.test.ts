@@ -23,7 +23,6 @@ import { AttachmentReadRound, READ_TEXT } from "../attachment-reader/round"
 import { projectionDigest, type IndexResponse } from "./index-projection"
 import { localDocumentSearch } from "../local-document-search"
 import { createInlineDocuments } from "./inline"
-import { issueCitationSource, readCitation } from "./citations"
 import { reviewInContext } from "../agent/document-chapters"
 import { activeReview, requiresOriginal, reviewFiles, reviewTarget, reviewPageUnits } from "./review-pages"
 import { indexDesktopDocuments, type DeferredIndex } from "./indexer"
@@ -358,7 +357,7 @@ describe("in-chat reading", () => {
     const a = setup(),
       b = setup()
     const args = { position: 1, op: "directory" as const }
-    const page = JSON.parse((await a.read(args, signal)).text)
+    const page = JSON.parse((await a.read(args, signal, 4096)).text)
     expect(page.cursor).toBeTruthy()
     const next = { ...args, cursor: page.cursor }
     await expect(a.read({ ...next, position: 2 }, signal)).rejects.toThrow()
@@ -463,6 +462,26 @@ it.each([
   ["这份文档的结尾是什么？", false]
 ] as const)("recognizes explicit full review requests in authored questions only (%s)", (text, expected) => {
   expect(Boolean(reviewTarget(text))).toBe(expected)
+})
+
+it("recognizes a whole-format command only for the single matching current file", () => {
+  for (const [name, format] of [["a.pdf", "PDF"], ["b.docx", "Word"], ["c.pptx", "PPT"], ["d.xlsx", "Excel"]]) {
+    const file = { name, unscanned: true }
+    const request = "请完整阅读这份 " + format
+    expect(activeReview(request, true, [file])).toEqual({ kind: "document" })
+    expect(activeReview("请通读刚才上传的 " + format, true, [file])).toEqual({ kind: "document" })
+    for (const prefix of [
+      "请通读上次上传的 ", "请通读之前的", "请通读上一轮的 ", "请完整阅读先前的这份 ",
+      "请通读上次 上传的 ", "请通读上次的这份 "
+    ]) {
+      expect(() => activeReview(prefix + format, true, [file])).toThrow("不能用当前编号")
+    }
+    expect(activeReview(request, false, [file])).toBeUndefined()
+    expect(activeReview(request, true, [file, file])).toBeUndefined()
+    expect(activeReview(request + "，只看开头", true, [file])).toBeUndefined()
+    expect(activeReview("不要" + request, true, [file])).toBeUndefined()
+  }
+  expect(activeReview("通读 PDF", true, [{ name: "b.docx", unscanned: true }])).toBeUndefined()
 })
 
 it("preserves workspace requests and recognizes explicit missing-attachment follow-ups", () => {
@@ -570,19 +589,15 @@ it("reaches an unbroken 200k-character tail and reassembles every split without 
   expect(pages.at(-1)?.last).toBe(456)
   const hit = JSON.parse((await docs.read({ position: 1, op: "search", query: "A123" }, signal)).text).records[0]
   expect(hit).toMatchObject({ from: 1, number: 2 })
-  docs.reopen = async () => documentFixture("long.txt", Buffer.from(content))
-  const source = issueCitationSource(docs)!
-  source.include(1, hit.from, hit.number, true)
-  const actual = await readCitation(docs.threadId, source.prefix + "1-2", vi.fn())
-  expect(actual.text).toContain("A123")
-  expect(actual.location).toContain("至")
+  expect(hit.text).toContain("A123")
 })
 
-it("charges replayed range results even without rebuilding the index", async () => {
+it("allows replay within the current context even after the old cumulative limit", async () => {
   const docs = documentFixture("log.txt", Buffer.from("a".repeat(440 * 7)))
   const request = { position: 1, op: "range" as const, range: [1, 7] as [number, number] }
   for (let i = 0; i < 4; i++) await docs.read(request, signal)
-  await expect(docs.read(request, signal)).rejects.toThrow("上限")
+  expect(JSON.parse((await docs.read(request, signal)).text).records).toHaveLength(7)
+  await expect(docs.read(request, signal, 300)).rejects.toThrow("当前上下文")
   expect(launch).toHaveBeenCalledTimes(1)
 })
 
@@ -765,25 +780,6 @@ it.each([
   expect(requiresOriginal(question)).toBe(expected)
 })
 
-it("scopes links to delivered passages, reopens the signed source, and rejects expired originals", async () => {
-  const file = documentFixture("origin.txt", Buffer.from("START\nMIDDLE\nEND"))
-  let removed = false
-  file.reopen = vi.fn(async () => removed ? undefined : file)
-  const issued = issueCitationSource(file)!
-  const link = issued.prefix + "1-2"
-  const read = (href: string, thread = file.threadId) => readCitation(thread, href, vi.fn())
-  await expect(read(link)).rejects.toThrow()
-  issued.include(1, 2, 2)
-  await expect(read(link, "other")).rejects.toThrow()
-  await expect(read(issued.prefix + "2-2")).rejects.toThrow()
-  await expect(read(issued.prefix + "1-1")).rejects.toThrow()
-  await expect(read(link + "/../")).rejects.toThrow()
-  expect(file.reopen).not.toHaveBeenCalled()
-  expect(await read(link)).toMatchObject({ text: "MIDDLE", name: "origin.txt", number: 2 })
-  removed = true
-  await expect(read(link)).rejects.toThrow()
-})
-
 it.each([8000, 16000])("reflows 20k Chinese characters for a %i token input window", async inputBudget => {
   const text = "甲".repeat(20000)
   const docs = documentFixture("small-window.txt", Buffer.from(text))
@@ -813,7 +809,7 @@ function unscanned(name: string, bytes: Buffer, vision = true) {
   })
   const image = (figureId: number, stop = signal) => docs.read({ position: 1, op: "image", figureId }, stop)
   const structure = async (query?: string, cursor?: string) =>
-    JSON.parse((await docs.read({ position: 1, op: "structure", query, cursor }, signal)).text)
+    JSON.parse((await docs.read({ position: 1, op: "structure", query, cursor }, signal, 4096)).text)
   return { docs, load, check, image, structure }
 }
 
@@ -994,6 +990,11 @@ describe("deferred desktop reads", () => {
     expect(report.records.map((r: { textRange: number[] }) => r.textRange)).toEqual(
       [[1, 1], [2, 3], [4, 4]])
     expect(report.records[0].caption).toBeUndefined()
+    expect(report.warnings).toBeUndefined()
+    expect(report.wordImages).toMatchObject({
+      distinctCaptionNumberCount: 0, formatCounts: { EMF: 3 },
+      textOnly: { count: 3, figureIds: [1, 2, 3] }, unavailable: { count: 0 }
+    })
     expect((await structure("图 90")).matchCount).toBe(0)
     const range = await docs.read({ position: 1, op: "range", range: [1, 4] }, signal)
     expect(range.text).toMatch(/Row 1.*图 90 首段.*Row 2.*Row 3.*最后一段/)
@@ -1012,6 +1013,42 @@ describe("deferred desktop reads", () => {
     expect(JSON.parse((await search("MATRIX_HIDDEN_VALUE")).text).records).toEqual([])
     await expect(next.image(2)).rejects.toThrow()
   })
+
+  it.each(["desktop", "bot"] as const)("renders only verified Word EMF crops for %s", async source => {
+    const bytes = croppedWord(["CODE52", "TEST<>&"], false, true)
+    const load = vi.fn(async () => bytes)
+    const checked = vi.fn()
+    const open = (vision: boolean, wordPictures: boolean) => createInlineDocuments({
+      threadId: "test", modelId: "local", routeFingerprint: "route", source,
+      vision, assertCurrent: checked,
+      files: [{ position: 1, name: "book.docx", imageCount: 0, unscanned: true, wordPictures, load }]
+    })
+    const image = { op: "image" as const, position: 1, figureId: 1 }
+    const list = { op: "structure" as const, position: 1 }
+    const docs = open(true, true)
+    const current = async () => JSON.parse((await docs.read(list, signal)).text)
+    expect((await current()).wordImages.unchecked.figureIds).toEqual([1, 2])
+    const result = await docs.read(image, signal)
+    expect(result.text).toContain("裁剪区")
+    const pixels = sharp(Buffer.from(result.image!.split(",")[1], "base64"))
+    expect(await pixels.metadata()).toMatchObject({ width: 640, height: 160 })
+    const colors = (await pixels.stats()).channels
+    expect(colors[2].mean).toBeGreaterThan(colors[0].mean)
+    expect((await current()).wordImages.decoded.figureIds).toEqual([1])
+    expect((await docs.read({ ...image, figureId: 2 }, signal)).image).toBeTruthy()
+    // The warm path checks the replacement at image decode time.
+    load.mockResolvedValueOnce(croppedWord(["CHANGED"], false, true))
+    await expect(docs.read(image, signal)).rejects.toThrow("已变更")
+    const old = open(true, false)
+    expect(JSON.parse((await old.read(list, signal)).text).wordImages.textOnly.count).toBe(2)
+    expect((await old.read(image, signal)).image).toBeUndefined()
+    await expect(open(false, true).read(image, signal)).rejects.toThrow()
+    // After eviction the index already rejects a mismatch with the cached text grant.
+    load.mockResolvedValueOnce(croppedWord(["CHANGED"], false, true))
+    await expect(docs.read(image, signal)).rejects.toThrow("无法核实附件")
+    checked.mockImplementation(() => { throw new Error("revoked") })
+    await expect(docs.read(image, signal)).rejects.toThrow()
+  }, 20000)
 
   it("reuses only verified text for an evicted grant and checks the original again", async () => {
     const file = { name: "one.docx", bytes: croppedWord(["KEY_REOPEN"]) }
@@ -1087,12 +1124,42 @@ describe("deferred desktop reads", () => {
     const last = await image(4)
     const pixel = await sharp(Buffer.from(last.image!.split(",")[1], "base64")).raw().toBuffer()
     expect(pixel[2]).toBeGreaterThan(pixel[0])
-    expect((await structure()).records.map((r: { status: string }) => r.status))
+    const current = await structure()
+    expect(current.records.map((r: { status: string }) => r.status))
       .toEqual(["unchecked", "unavailable", "unavailable", "decoded"])
+    expect(current.wordImages).toMatchObject({
+      formatCounts: { PNG: 3, EMF: 1 },
+      unchecked: { count: 1, figureIds: [1] }, decoded: { count: 1, figureIds: [4] },
+      textOnly: { count: 0 }, unavailable: { count: 2, figureIds: [2, 3] }
+    })
     expect(load).toHaveBeenCalledTimes(3)
     await expect(image(5)).rejects.toThrow()
     expect(createHash("sha256").update(bytes).digest("hex")).toBe(original)
   }, 15000)
+
+  it("normalizes a large static Word PNG only on a requested read and keeps direct limits", async () => {
+    const large = await sharp({
+      create: { width: 3504, height: 4941, channels: 3, background: "blue" }
+    }).png().toBuffer()
+    const bytes = visualDocx([large, await png("red")])
+    const direct = await parseFileBytes("large.docx", Uint8Array.from(bytes).buffer)
+    expect(direct.wordDrawingOrder).toEqual(["尺寸超限", null])
+    const { image, structure } = unscanned("large.docx", bytes)
+    expect((await structure()).wordImages.unchecked.figureIds).toEqual([1, 2])
+    const result = await image(1)
+    const webp = Buffer.from(result.image!.split(",")[1], "base64")
+    expect(webp.length).toBeLessThanOrEqual(2 * 1024 * 1024)
+    expect(await sharp(webp).metadata()).toMatchObject({ format: "webp", height: 2048 })
+    expect((await structure()).wordImages.decoded.figureIds).toEqual([1])
+  }, 20000)
+
+  it("retains the first row and cursor when the Word summary cannot fit", async () => {
+    const { docs } = unscanned("large.docx", visualDocx(Array(90).fill(await png("red"))))
+    const result = JSON.parse((await docs.read({ op: "structure", position: 1 }, signal, 512)).text)
+    expect(result.wordImages).toBeUndefined()
+    expect(result.records[0].figureId).toBe(1)
+    expect(result.cursor).toBeTruthy()
+  })
 
   it("resolves exact caption numbers, counts duplicate resources and paginates by grant", async () => {
     const red = await png("red")
@@ -1111,10 +1178,15 @@ describe("deferred desktop reads", () => {
       records: [{ figureId: 4, caption: "图 3 蓝色" }] })
     expect(await structure("图 4")).toMatchObject({ matchCount: 0 })
     expect(await structure("图 4-1")).toMatchObject({ matchCount: 2, ambiguous: true })
+    expect((await structure("图 4-1")).wordImages).toBeUndefined()
     const first = await structure()
+    expect(first.wordImages).toMatchObject({
+      distinctCaptionNumberCount: 3, formatCounts: { PNG: 40 }, unchecked: { count: 40 }
+    })
     expect(first.cursor).toBeTruthy()
     await expect(unscanned("a.docx", bytes).structure(undefined, first.cursor)).rejects.toThrow()
     const second = await structure(undefined, first.cursor)
+    expect(second.wordImages).toEqual(first.wordImages)
     expect(second.records[0].figureId).toBe(first.records.length + 1)
     await expect(structure(undefined, first.cursor)).rejects.toThrow()
   }, 15000)
@@ -1233,6 +1305,56 @@ it.each([false, true])("maps caption 3 past a vector to object 4 with 14 caption
   expect(createHash("sha256").update(bytes).digest("hex")).toBe(hash)
 }, 30000)
 
+it("distinguishes 14 Word captions from 23 drawings and verifies the requested crop", async () => {
+  const zip = new AdmZip(await captionedWord(false))
+  const template = new AdmZip(croppedWord(["EMF"], false, true))
+  const part = "word/document.xml"
+  const crop = template.readAsText(part).match(/<a:srcRect[^]*?<\/a:stretch>/u)![0]
+  const emf = template.readFile("word/media/p0.emf")!
+  const xml = zip.readAsText(part)
+    .replace(/图 (\d+) 文件内题注/gu, (_, n) =>
+      "图 " + (n === "5" ? "4-1" : Number(n) > 5 ? Number(n) - 1 : n) + " 文件内题注")
+    .replace(/<a:blip r:embed="pic(\d+)"\/>/gu, (match, n) => {
+      const media = "word/media/p" + n + ".emf"
+      if (!zip.getEntry(media)) return match
+      zip.updateFile(media, emf)
+      return match + crop
+    })
+  zip.updateFile(part, Buffer.from(xml))
+  const bytes = zip.toBuffer()
+  const docs = createInlineDocuments({
+    threadId: "test", modelId: "local", routeFingerprint: "route", source: "desktop",
+    vision: true, assertCurrent: vi.fn(),
+    files: [{ position: 1, name: "book.docx", imageCount: 0, unscanned: true,
+      wordPictures: true, load: async () => bytes }]
+  })
+  const list = { op: "structure" as const, position: 1 }
+  const first = JSON.parse((await docs.read(list, signal, 1400)).text)
+  expect(first).toMatchObject({
+    originalImageCount: 23,
+    wordImages: {
+      distinctCaptionNumberCount: 14, formatCounts: { PNG: 14, EMF: 9 },
+      unchecked: { count: 23 }, unavailable: { count: 0 }
+    }
+  })
+  expect(first.cursor).toBeTruthy()
+  const next = JSON.parse((await docs.read({ ...list, cursor: first.cursor }, signal)).text)
+  expect(next.wordImages).toEqual(first.wordImages)
+  expect(next.records[0].figureId).toBe(first.records.length + 1)
+  const target = JSON.parse((await docs.read({ ...list, query: "图4-1" }, signal)).text)
+  expect(target).toMatchObject({
+    ambiguous: false, records: [{ figureId: 8, format: "PNG", caption: "图 4-1 文件内题注" }]
+  })
+  const result = await docs.read({ position: 1, op: "image", figureId: 3 }, signal)
+  const pixels = sharp(Buffer.from(result.image!.split(",")[1], "base64"))
+  expect(await pixels.metadata()).toMatchObject({ width: 640, height: 160 })
+  const after = JSON.parse((await docs.read(list, signal)).text)
+  expect(after.wordImages.decoded.figureIds).toEqual([3])
+  const text = await docs.read({ position: 1, op: "range", range: [1, 23] }, signal)
+  expect(text.text.match(/EMF/gu)).toHaveLength(9)
+  expect(text.text).not.toMatch(/MATRIX_HIDDEN_VALUE|PRIVATE/)
+}, 15000)
+
 it("finds bounded tool-less excerpts across fragments without silently sending a prefix", async () => {
   const source = { bytes: Buffer.from("a".repeat(438) + "CrossBoundary\n" +
     "b".repeat(5000) + "\n销售额 124\n" + "z".repeat(5000) + "\n结论确认"), signal, check: vi.fn() }
@@ -1303,7 +1425,7 @@ it("tells a model how many visible sheets exist and provides verified example ce
   expect(local).not.toContain("Private")
 })
 
-it("reports a page limit as partial and charges calls through the eighth read", async () => {
+it("reports a partial page count and preserves original gaps beyond eight reads", async () => {
   const { structure } = unscanned("slides.pptx", visualPptx(await png("red"), 257))
   expect(await structure()).toMatchObject({
     originalImageCount: null, indexedImageCount: 256, uniqueResourceCount: null
@@ -1311,7 +1433,7 @@ it("reports a page limit as partial and charges calls through the eighth read", 
   const { image, load } = unscanned("mixed.docx",
     mixedWordDrawings(await png("red"), await png("blue"), "small"))
   for (let i = 0; i < 8; i++) expect((await image(2)).text).toContain("EMF")
-  await expect(image(2)).rejects.toThrow("上限")
+  expect((await image(2)).text).toContain("EMF")
   expect(load).toHaveBeenCalledTimes(1)
 })
 
@@ -1330,7 +1452,7 @@ it("isolates cancellation while reading pixels from a cached text index", async 
   expect((await image(1)).image).toContain("data:image/webp")
 })
 
-it("counts unavailable figure receipts against the same budget as cached text", async () => {
+it("rechecks cached text against current space after reading unavailable figures", async () => {
   const setup = () => createInlineDocuments({
     threadId: "t", source: "desktop", modelId: "local", routeFingerprint: "route",
     vision: true, assertCurrent: vi.fn(),
@@ -1348,8 +1470,125 @@ it("counts unavailable figure receipts against the same budget as cached text", 
     if (gaps) {
       for (let i = 0; i < 4; i++)
         expect((await docs.read({ position: 2, op: "image", figureId: 1 }, signal)).text).toContain("EMF")
-      await expect(range()).rejects.toThrow("上限")
+      expect((await range()).text).toContain("xxxx")
+      const limited = await docs.read({ position: 1, op: "range", range: [1, 8] }, signal, 1200)
+      expect(JSON.parse(limited.text).cursor).toBeTruthy()
     } else expect((await range()).text).toContain("xxxx")
+  }
+})
+
+it("reads formatted XLSB values and cached errors in the native Node worker", async () => {
+  const sheet = XLSX.utils.aoa_to_sheet([[0, 0.32, 45000]])
+  sheet.A1 = { t: "e", v: 0x1d }
+  sheet.B1.z = "0%"
+  sheet.C1.z = "m/d/yy"
+  const book = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(book, sheet, "Data")
+  const bytes = XLSX.write(book, { type: "buffer", bookType: "xlsb" })
+  const docs = createInlineDocuments({
+    threadId: "test", source: "desktop", vision: false, modelId: "test", routeFingerprint: "test",
+    files: [{ position: 1, name: "data.xlsb", imageCount: 0, unscanned: true, load: async () => bytes }],
+    assertCurrent: vi.fn()
+  })
+  const result = await docs.read({ position: 1, op: "table", table: { columns: ["A", "B", "C"] } }, signal)
+  expect(JSON.parse(result.text).rows[0].values).toEqual({ A: "#NAME?", B: "32%", C: "3/15/23" })
+})
+
+it.each(["desktop", "bot"] as const)("reads later %s sheets by name or visible ordinal, preserving paging scope", async source => {
+  const book = XLSX.utils.book_new()
+  for (const [i, label] of ["总览", "不能读取", "分区二", "最后一张"].entries()) {
+    const rows = Array.from({ length: 144 }, (_, n) => [i * 1000 + n, label + n])
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), label)
+  }
+  XLSX.utils.book_set_sheet_visibility(book, 1, 1)
+  const bytes = XLSX.write(book, { type: "buffer", bookType: "xlsx" })
+  const docs = createInlineDocuments({
+    threadId: "test", source, vision: false, modelId: "test", routeFingerprint: "test",
+    files: [{ position: 1, name: "multi.xlsx", imageCount: 0, unscanned: true, load: async () => bytes }],
+    assertCurrent: vi.fn()
+  })
+  const op = { op: "table" as const, position: 1 }
+  const request = { ...op, table: { columns: ["A", "B"], sheetNumber: 2 } }
+  const structure = await docs.read({ op: "structure", position: 1 }, signal)
+  expect(JSON.parse(structure.text).visibleSheets).toEqual(["总览", "分区二", "最后一张"])
+  const first = JSON.parse((await docs.read(request, signal, 3000)).text)
+  expect(first.rows[0].values).toEqual({ A: "2000", B: "分区二0" })
+  expect(first.cursor).toBeTruthy()
+  const last = { columns: ["A"], sheet: "最后一张", summaryOnly: true }
+  await expect(docs.read({ ...op, table: last, cursor: first.cursor }, signal)).rejects.toThrow()
+  const next = { ...request, cursor: first.cursor }
+  await expect(docs.read(next, signal, 513)).rejects.toThrow()
+  const rest = JSON.parse((await docs.read(next, signal, 30000)).text)
+  expect(rest.rows[0].row).toBe(first.rows.length + 1)
+  expect(rest.rows.at(-1).values.B).toBe("分区二143")
+  await expect(docs.read(next, signal)).rejects.toThrow()
+  const result = await docs.read({ ...op, table: last }, signal)
+  expect(JSON.parse(result.text).summary.columns.A.max).toBe(3143)
+  const summaries = await Promise.all([1, 2, 3].map(async sheetNumber => {
+    const table = { columns: ["A"], sheetNumber, summaryOnly: true }
+    return JSON.parse((await docs.read({ ...op, table }, signal)).text).summary.columns.A.max
+  }))
+  expect(summaries).toEqual([143, 2143, 3143])
+  const batch = await docs.read({
+    ...op, table: { columns: ["A"], allSheets: true, summaryOnly: true }
+  }, signal)
+  expect(JSON.parse(batch.text).sheets.map(
+    (s: { summary: { columns: { A: { max: number } } } }) => s.summary.columns.A.max
+  )).toEqual(summaries)
+  expect(batch.text).not.toContain("不能读取")
+  for (const table of [
+    { columns: ["A"], sheet: "不能读取" }, { columns: ["A"], sheetNumber: 4 },
+    { ...last, sheetNumber: 1 }
+  ]) await expect(docs.read({ ...op, table }, signal)).rejects.toThrow()
+  const match = await docs.read({ op: "search", position: 1, query: "最后一张143" }, signal)
+  expect(match.text).toContain("最后一张143")
+})
+
+it("fills the current model window across pages, then resumes without gaps or duplicates", async () => {
+  const lines = Array.from({ length: 300 }, (_, i) => i + ":" + "汉字".repeat(62))
+  const docs = documentFixture("big.txt", Buffer.from(lines.join("\n")))
+  const range = [1, lines.length] as [number, number]
+  let cursor: string | undefined
+  const seen: string[] = []
+  let calls = 0
+  do {
+    const args = { position: 1, op: "range" as const, range, cursor }
+    if (calls === 1) {
+      expect(launch).toHaveBeenCalledTimes(1)
+      const stop = new AbortController()
+      const read = docs.read(args, stop.signal, 250000)
+      setImmediate(() => stop.abort())
+      await expect(read).rejects.toThrow()
+    }
+    const response = await docs.read(args, signal, 11500)
+    const data = JSON.parse(response.text)
+    if (calls === 0) expect(Buffer.byteLength(response.text)).toBeGreaterThan(4096)
+    expect(Buffer.byteLength(response.text)).toBeLessThan(11500)
+    for (const record of data.records) seen.push(record.text)
+    if (cursor) await expect(docs.read(args, signal, 11500)).rejects.toThrow()
+    cursor = data.cursor
+    expect(++calls).toBeLessThan(50)
+  } while (cursor)
+  expect(calls).toBeGreaterThan(8)
+  expect(seen).toEqual(lines)
+  const all = await docs.read({ position: 1, op: "range", range }, signal, 250000)
+  expect(JSON.parse(all.text).records).toHaveLength(lines.length)
+  expect(JSON.parse(all.text).cursor).toBeUndefined()
+  // Aborting invalidates the heavy cache. The retry rebuilds once and reuses it.
+  expect(launch).toHaveBeenCalledTimes(2)
+})
+
+it("merges same-passage search hits and paginated directory across internal pages", async () => {
+  const docs = documentFixture("many.txt", Buffer.from(("needle ".repeat(50) + "\n").repeat(6)))
+  for (const request of [{ op: "search", query: "needle" }, { op: "directory" }] as const) {
+    const result = await docs.read({ position: 1, ...request }, signal, 180000)
+    const data = JSON.parse(result.text)
+    expect(data.cursor).toBeUndefined()
+    expect(data.records).toHaveLength(request.op === "search" ? 300 : 6)
+    if (request.op === "search") {
+      const hits = data.records.map((r: { number: number; endInPiece: number }) => r.number + ":" + r.endInPiece)
+      expect(new Set(hits).size).toBe(300)
+    }
   }
 })
 
@@ -1410,6 +1649,94 @@ it("keeps an external HTML object before an embedded PNG without fetching the li
   expect(await structure()).toMatchObject({ originalImageCount: 2 })
   expect((await image(2)).image).toContain("webp")
 })
+
+it("preserves file slide numbers through skipped, blank and picture-only slides", async () => {
+  const deck = new AdmZip(visualPptx(await png("blue"), 4))
+  for (const i of [2, 3, 4]) {
+    const path = "ppt/slides/slide" + i + ".xml"
+    const xml = deck.readAsText(path)
+    deck.updateFile(path, Buffer.from(i === 2 ? xml.replace("<p:sld ", '<p:sld show="0" ') :
+      xml.replace(/<p:sp>.*?<\/p:sp>/, "").replace(/<p:pic>.*?<\/p:pic>/, i === 3 ? "" : "$&")))
+  }
+  const { docs } = unscanned("deck.pptx", deck.toBuffer())
+  const read = async (page: number) => JSON.parse((await docs.read({ position: 1, op: "page", page }, signal)).text)
+  expect(await read(1)).toMatchObject({ pageCount: 4, pagesWithText: 1, figureIds: [1] })
+  for (const page of [2, 3]) {
+    const result = await read(page)
+    expect(result.records).toEqual([])
+    expect(result.figureIds).toBeUndefined()
+  }
+  expect(await read(0)).toMatchObject({ page: 4, figureIds: [2], records: [] })
+  expect((await docs.review!(signal))[0].coverage).toEqual({ pageCount: 4, indexedPageCount: 4, pagesWithText: 1 })
+  expect(JSON.parse((await docs.read(endRequest, signal)).text)).toMatchObject({ page: 4, records: [] })
+  await expect(docs.read({ op: "image", position: 1, page: 1 }, signal)).rejects.toThrow()
+})
+
+it("keeps legacy slide indexes readable when a hidden slide interrupts the sequence", async () => {
+  const deck = new AdmZip(visualPptx(await png("blue"), 3))
+  const path = "ppt/slides/slide2.xml"
+  deck.updateFile(path, Buffer.from(deck.readAsText(path).replace("<p:sld ", '<p:sld show="0" ')))
+  const { documents } = await indexDesktopDocuments([{ name: "old.pptx", bytes: deck.toBuffer() }], signal)
+  const text = await Promise.all(documents[0].passages.map(p => p.read()))
+  expect(text.join("")).toContain("D3_SLIDE_3")
+  expect(text.join("")).not.toContain("D3_SLIDE_2")
+})
+
+it.each(["hidden", "blank", "scan"])("keeps extracted text when the last page is %s", async kind => {
+  const scan = kind === "scan"
+  const deck = new AdmZip(visualPptx(await png("blue"), 3))
+  const path = "ppt/slides/slide3.xml"
+  const xml = deck.readAsText(path)
+  deck.updateFile(path, Buffer.from(kind === "hidden" ? xml.replace("<p:sld ", '<p:sld show="0" ') :
+    xml.replace(/<p:sp>.*?<\/p:sp>/, "").replace(/<p:pic>.*?<\/p:pic>/, "")))
+  const pdf = Buffer.from(visualPdf(3).toString("latin1")
+    .replace(/BT [^\n]+D3_PAGE_3[^\n]+/, s => " ".repeat(s.length)), "latin1")
+  const { docs } = scan ? unscanned("scan.pdf", pdf) : unscanned("slides.pptx", deck.toBuffer())
+  const review = await docs.review!(signal)
+  expect(review[0].coverage).toEqual({ pageCount: 3, indexedPageCount: 3, pagesWithText: 2 })
+  const text = review.map(p => p.text).join("")
+  expect(text).toContain(scan ? "D3_PAGE_2" : "D3_SLIDE_2")
+  expect(text).not.toMatch(/D3_(SLIDE|PAGE)_3/)
+  const tail = JSON.parse((await docs.read(endRequest, signal)).text)
+  expect(tail).toMatchObject({ page: 3, records: [] })
+  expect(tail.figureIds).toBeUndefined()
+  expect(JSON.stringify(tail)).not.toMatch(/D3_(SLIDE|PAGE)_2/)
+}, 15000)
+
+it("does not promote partial PDF coverage to a full review", async () => {
+  const { docs } = unscanned("long.pdf", visualPdf(501))
+  await expect(docs.review!(signal)).rejects.toThrow("未能核对全部正文")
+  await expect(docs.read({ position: 1, op: "page", page: 0 }, signal)).rejects.toThrow()
+}, 30000)
+
+it("opens physical PDF pages independently of sparse candidate ordinals and empty text", async () => {
+  const masked = (text: string) => " ".repeat(text.length)
+  const mixed = Buffer.from(visualPdf(3).toString("latin1")
+    .replace("1 0 0 rg 20 20 100 100 re f", masked)
+    .replace(/BT [^\n]+D3_PAGE_2[^\n]+/, masked), "latin1")
+  const { docs, structure, image } = unscanned("pages.pdf", mixed)
+  const page = async (page: number) =>
+    JSON.parse((await docs.read({ op: "page", position: 1, page }, signal)).text)
+  const summary = await structure()
+  expect(summary).toMatchObject({ pageCount: 3, pagesWithText: 2, indexedRenderablePageCount: 2 })
+  expect((await docs.review!(signal))[0].coverage)
+    .toEqual({ pageCount: 3, indexedPageCount: 3, pagesWithText: 2 })
+  expect(summary.warnings.filter((note: string) => note.includes("不可见"))).toHaveLength(1)
+  expect((await page(1)).records).toMatchObject([{ text: "D3_PAGE_1" }])
+  expect(await page(2)).toMatchObject({ records: [], page: 2, end: true })
+  expect(await page(0)).toMatchObject({ records: [{ text: "D3_PAGE_3" }], page: 3 })
+  const view = await docs.read({ op: "image", position: 1, page: 1 }, signal)
+  expect(view.image).toContain("image/webp")
+  expect(JSON.parse(view.text)).toMatchObject({ page: 1, pageCount: 3 })
+  expect(JSON.parse(view.text)).not.toHaveProperty("figureId")
+  expect((await structure()).records[0].status).toBe("unchecked")
+  expect(JSON.parse((await image(1)).text).location).toContain("第 2 页")
+  for (const n of [-1, 0.5, 4]) await expect(page(n)).rejects.toThrow()
+  await expect(docs.read({ op: "image", position: 1, page: 1, figureId: 1 }, signal)).rejects.toThrow()
+  const text = unscanned("pages.pdf", mixed, false)
+  await expect(text.docs.read({ op: "image", position: 1, page: 0 }, signal)).rejects.toThrow()
+  expect(text.load).not.toHaveBeenCalled()
+}, 20000)
 
 it("does not infer a PDF image count and can render page 33", async () => {
   const { structure, image } = unscanned("pages.pdf", visualPdf(33, true))

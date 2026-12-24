@@ -1,4 +1,5 @@
 import type { WordTextLayer } from "./word-emf-text"
+import type { TableCollector } from "./desktop-reader/table"
 import * as path from "path"
 import { createHash, randomUUID } from "node:crypto"
 import { decodeDocumentText, detectEncoding, decodeTextFileAutoEncoding } from "./text-decoding"
@@ -57,12 +58,16 @@ type ParseOptions = LegacyDocumentOptions & {
   deferredPreview?: true
   // Internal to the desktop index worker, never accepted over renderer IPC.
   describeFigure?: FigureObserver
+  countPages?(count: number): void
+  table?: TableCollector
   wordLayer?: WordTextLayer
   chargeEntry?: (size: number, media: boolean) => void
 }
 
 /** Local hard ceiling. Each submission may ask for a smaller context-aware excerpt. */
 export const MAX_ATTACHMENT_TEXT_LENGTH = MAX_ATTACHMENT_TOTAL_CHARS
+// Only one verified Word drawing is inflated in the on-demand worker.
+export const WORD_SINGLE_PNG_PIXELS = 24_000_000
 const SUPPORTED_EXTENSIONS = new Set(attachmentExtensions)
 // Only legacy receipts with omitted candidates need an index rebuilt from their immutable original.
 const legacyPreviewIndices = new Map<string, number[]>()
@@ -248,9 +253,35 @@ async function parseAttachmentBuffer(
     }
     case ".xlsb": {
       const { parseBinaryWorkbook } = await import("./binary-workbook")
+      // Native Node ESM exposes SSF only on SheetJS's CommonJS default.
+      const XLSX = legacy?.table ? await import("xlsx").then(m => m.default ?? m) : undefined
       const cells = observer?.desktopIndex ? passages : undefined
       content = parseBinaryWorkbook(buffer, checkCancelled, legacy?.chargeEntry,
-        () => observer?.visibleSheet?.(), cells && ((value, location) => cells.row(value, location)))
+        (title, values, hidden, date1904) => {
+          observer?.visibleSheet?.()
+          const table = legacy?.table
+          if (!table || !XLSX) return
+          table.begin(title, [...hidden].map(c => c + 1))
+          for (const [address, cell] of values) {
+            let display: string | undefined
+            if (typeof cell === "string") display = cell
+            else if ("error" in cell) {
+              if ([0, 7, 15, 23, 29, 36, 42, 43].includes(cell.error))
+                display = XLSX.utils.format_cell({ t: "e", v: cell.error })
+            } else {
+              // Use only known built-in formats. Never evaluate workbook code.
+              const z = XLSX.SSF.get_table()[cell.format]
+              if (typeof z === "string") {
+                try {
+                  display = XLSX.SSF.format(z, Number(cell.raw), { date1904 })
+                } catch {
+                  // A display value we cannot verify invalidates this sheet's statistics.
+                }
+              }
+            }
+            table.cell(Math.floor(address / 16384) + 1, (address % 16384) + 1, display)
+          }
+        }, cells && ((value, location) => cells.row(value, location)))
       textSource.firstAuthorOffset = content.indexOf("\t") + 1
       if (!cells) passages?.write(content)
       break
@@ -271,10 +302,18 @@ async function parseAttachmentBuffer(
       try {
         if (ext === ".pdf") {
           const { parsePdf } = await import("./pdf-attachment")
-          await parsePdf(buffer, pages)
+          await parsePdf(buffer, pages, legacy?.countPages)
         } else {
           const { parsePptx } = await import("./pptx-attachment")
           if (buffer.length < 4 || buffer.readUInt32LE(0) !== 0x04034b50) throw new UnreadableDocument()
+          // Keep document positions continuous without indexing hidden slide content
+          // or adding a synthetic header to the visible preview.
+          const boundaries = {
+            countPages: legacy?.countPages,
+            skippedPage: legacy?.countPages
+              ? (index: number) => passages?.page(index, "张幻灯片")
+              : undefined
+          }
           if (deferred) {
             const slides = openOfficeArchive(buffer, true)
             const entries = slides.getEntries()
@@ -286,9 +325,9 @@ async function parseAttachmentBuffer(
             await parsePptx(slides, pages, entry => {
               legacy.chargeEntry?.(entry.header.size, entry.entryName.startsWith("ppt/media/"))
               return checkedOfficeData(entry, buffer)
-            })
+            }, boundaries)
           } else {
-            await parsePptx(assertBoundedOfficeArchive(buffer, true), pages)
+            await parsePptx(assertBoundedOfficeArchive(buffer, true), pages, undefined, boundaries)
           }
         }
       } catch (error) {
@@ -347,7 +386,8 @@ async function parseAttachmentBuffer(
       wordDrawingOrder = legacy?.legacyWordOrder || legacy?.legacyEmbeddedBytes ||
         legacy?.legacyImageLimit || page ? undefined : []
       content = await parseDocx(office!, images, textSource, noteClip, passages,
-        checkCancelled, wordDrawingOrder, page, selected, !!legacy?.legacyWordOrder)
+        checkCancelled, wordDrawingOrder, page, selected, !!legacy?.legacyWordOrder,
+        page && deferred && legacy?.chargeEntry ? WORD_SINGLE_PNG_PIXELS : undefined)
       break
     case ".xlsx":
     case ".xls":
@@ -364,7 +404,8 @@ async function parseAttachmentBuffer(
         const labels = ext === ".xlsx" && archive && visibility
           ? spreadsheetImageLabels(archive, images, visibility, office?.readMedia, office?.mediaSize) : undefined
         content = page ? "" : await parseExcel(office?.bytes ?? buffer, textSource, labels, checkCancelled,
-          legacy?.legacySheetLayout, noteClip, passages, notice => { sheetNotice = notice }, observer, visibility)
+          legacy?.legacySheetLayout, noteClip, passages, notice => { sheetNotice = notice }, observer,
+          visibility, legacy?.table)
         if (clipped) passages?.searchPartial()
         if (observer && clipped) throw new Error("工作表包含不可核实的范围，请缩小范围后重新选择。")
       }
@@ -421,7 +462,9 @@ async function parseAttachmentBuffer(
     ? "部分图片无法显示，原因见原文位置。"
     : `原文 ${wordDrawingOrder.length} 张图，${wordDrawingOrder.length - images.count} 张未读取，位置和原因见预览。`
   const visualNotice = [
-    ...(pages?.notices ?? []), sheetNotice, wordNotice, images.notice, hasUnmappedImages ? "正文已截断，部分图片没有对应的正文位置。" : undefined
+    ...(pages?.notices ?? []), sheetNotice,
+    // Structured reads report each affected object with its position and reason.
+    legacy?.describeFigure ? undefined : wordNotice, images.notice, hasUnmappedImages ? "正文已截断，部分图片没有对应的正文位置。" : undefined
   ].filter(Boolean).join(" ")
 
   if (onPreview && (truncated || clipped || passages)) {
@@ -475,7 +518,8 @@ async function parseDocx(
   order?: FileAttachment["wordDrawingOrder"],
   page?: DocumentPreviewPage,
   selected?: Map<number, number>,
-  legacy = false
+  legacy = false,
+  pngPixelLimit = 16_000_000
 ): Promise<string> {
   const { bytes: buffer, archive, drawings } = office
   const mammoth = await import("mammoth")
@@ -604,7 +648,7 @@ async function parseDocx(
         const data = office.read(entry)
         if ((order || (page && !legacy)) && mime === "image/png" && data.length >= 24 &&
             data.readUInt32BE(0) === 0x89504e47 &&
-            data.readUInt32BE(16) * data.readUInt32BE(20) > 16_000_000) {
+            data.readUInt32BE(16) * data.readUInt32BE(20) > pngPixelLimit) {
           if (page && images.deferredPreview) throw new Error("尺寸超限")
           return "尺寸超限"
         }
@@ -646,11 +690,15 @@ function firstCellValue(csv: string) {
   return -1
 }
 
+const modernExcelErrors = new Set([
+  "#SPILL!", "#CALC!", "#FIELD!", "#BLOCKED!", "#UNKNOWN!", "#CONNECT!", "#BUSY!"
+])
+
 async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment["textSource"]>,
   imageLabels?: ReadonlyMap<string, string[]>, checkCancelled?: () => void,
   legacySheetLayout = false, onClip?: () => void, passages?: PassageCollector,
   onNotice?: (notice: string) => void, observer?: PassageObserver,
-  proof?: ReturnType<typeof checkWorkbook>): Promise<string> {
+  proof?: ReturnType<typeof checkWorkbook>, table?: TableCollector): Promise<string> {
   const XLSX = await import("xlsx")
   // Disabling cellFormula preserves cached values and prevents manufacturing zero
   // for a missing calculation or falling back to the formula expression.
@@ -672,18 +720,46 @@ async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment
       for (const name of workbook.SheetNames) {
         observer.visibleSheet?.()
         const sheet = workbook.Sheets[name]
+        if (table) {
+          const expected = proof?.[ordinals.get(name)! - 1]
+          const hidden: number[] = []
+          sheet["!cols"]?.forEach((col, i) => { if (col?.hidden) hidden.push(i + 1) })
+          // A missing formula cache in one tab must not disable the others.
+          table.begin(name, hidden, !expected || visibility.missingResults.has(name))
+        }
         if (!sheet["!ref"]) continue
         const { s, e } = XLSX.utils.decode_range(sheet["!ref"])
         const rows = new Set<number>()
+        // SheetJS has no numeric code for newer cached errors. Preserve only
+        // recognized labels after prepareWorkbook removed hidden/merged cells.
+        // Keep these sparse additions out of the original CSV passage stream.
+        const errors = new Map<number, number[]>()
         for (const key in sheet) {
           if (!Object.hasOwn(sheet, key) || key.startsWith("!")) continue
           const { r, c } = XLSX.utils.decode_cell(key)
-          if (r >= s.r && r <= e.r && c >= s.c && c <= e.c && sheet[key].v != null)
-            rows.add(r)
+          const cell = sheet[key]
+          if (cell.t === "e" && (typeof cell.v !== "number" || cell.v === 0xff) &&
+              table?.sheets && !table.sheets.at(-1)?.incomplete) {
+            if (r < s.r || r > e.r || c < s.c || c > e.c ||
+                !modernExcelErrors.has(cell.w)) {
+              table.cell(r + 1, c + 1, undefined)
+            } else {
+              const columns = errors.get(r) ?? []
+              columns.push(c)
+              errors.set(r, columns)
+            }
+          }
+          if (cell.v == null) continue
+          if (r >= s.r && r <= e.r && c >= s.c && c <= e.c) rows.add(r)
+          else if (table) table.sheets = undefined
         }
         const oneRow = Object.create(sheet)
-        for (const r of [...rows].sort((a, b) => a - b)) {
+        const allRows = errors.size ? new Set([...rows, ...errors.keys()]) : rows
+        for (const r of [...allRows].sort((a, b) => a - b)) {
           checkCancelled?.()
+          for (const c of errors.get(r) ?? [])
+            table?.cell(r + 1, c + 1, sheet[XLSX.utils.encode_cell({ r, c })].w)
+          if (!rows.has(r)) continue
           if ((remaining -= e.c - s.c + 1) < 0) throw new Error("工作表索引过大，请拆分工作表")
           const from = XLSX.utils.encode_cell({ r, c: s.c })
           const to = XLSX.utils.encode_cell({ r, c: e.c })
@@ -692,6 +768,12 @@ async function parseExcel(buffer: Buffer, textSource: NonNullable<FileAttachment
           if (firstCellValue(record) < 0) continue
           observer.append(record)
           observer.end(name + " " + oneRow["!ref"], true)
+          // Capture the exact display values used by sheet_to_csv after
+          // visibility and merge filtering. Do not parse passage delimiters.
+          if (table?.sheets) for (let c = s.c; c <= e.c; c++) {
+            const cell = sheet[XLSX.utils.encode_cell({ r, c })]
+            table.cell(r + 1, c + 1, cell?.v != null ? XLSX.utils.format_cell(cell) : "")
+          }
         }
       }
       return ""

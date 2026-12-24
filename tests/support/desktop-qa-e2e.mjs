@@ -487,7 +487,7 @@ export async function verifyDesktopQa(context) {
   assert.match(JSON.stringify(drawingRequest.messages), /figureId\\?":2,\\?"reason\\?":\\?"EMF/)
   await text.chat.getByRole("button", { name: /预览文档 mixed\.docx/ }).click()
   await book.locator('[data-draft-figure][aria-label="第 4 张图片"]').waitFor({ state: "attached" })
-  assert.match(await book.innerText(), /EMF 矢量图未读取/)
+  assert.match(await book.innerText(), /暂不支持预览此 EMF 图片/)
   await book.getByRole("button", { name: "查找正文" }).press("Escape")
   await book.waitFor({ state: "hidden" })
 

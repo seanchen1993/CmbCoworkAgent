@@ -207,6 +207,8 @@ export function imageType(file: string) {
 export interface PresentationVisitor {
   check(): void
   verifyDrawings: boolean
+  countPages?(count: number): void
+  skippedPage?(index: number): void
   page(index: number): void
   text(value: string): void
   breakLine(): void
@@ -453,9 +455,11 @@ export async function visitPresentation(
   const links = parts.links(main).slide
   const seen = new Set<string>()
   let index = 0
-  for (const id of children(ids)) {
+  const order = children(ids)
+  if (order.some(id => !is(id, slides, "sldId"))) invalid()
+  out.countPages?.(order.length)
+  for (const id of order) {
     out.check()
-    if (!is(id, slides, "sldId")) invalid()
     if (++index > MAX_DOCUMENT_PAGES) {
       out.page(index)
       break
@@ -465,7 +469,17 @@ export async function visitPresentation(
     seen.add(path)
     const slide = parts.xml(path, "sld")
     const show = slide.getAttribute("show")
-    if (show && !/^(?:1|true)$/i.test(show.trim())) continue
+    if (slide.hasAttribute("show") && !/^(?:1|true)$/i.test((show ?? "").trim())) {
+      out.skippedPage?.(index)
+      continue
+    }
+    const body = child(slide, "cSld")
+    const tree = body && child(body, "spTree")
+    if (!tree) invalid()
+    if (hidden(tree)) {
+      out.skippedPage?.(index)
+      continue
+    }
     if (out.verifyDrawings) {
       // An unhandled branch or missing picture cannot shift all subsequent
       // ordinals, even if the caller requests only a single slide image.
@@ -477,10 +491,6 @@ export async function visitPresentation(
           throw new Error("无法核实幻灯片中的图片位置，请检查源文件。")
       }
     }
-    const body = child(slide, "cSld")
-    const tree = body && child(body, "spTree")
-    if (!tree) invalid()
-    if (hidden(tree)) continue
     out.page(index)
     await readSlide(tree, parts.links(path), parts, out)
   }

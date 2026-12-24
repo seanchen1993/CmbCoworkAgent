@@ -15,7 +15,6 @@ export function createFileJobsBridge(): FileJobsApi {
   }, true)
   return {
     attachmentQa: process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1" ? undefined : {
-      citation: (thread, href) => ipcRenderer.invoke("file-jobs:qa-citation", thread, href),
       list: target => ipcRenderer.invoke("file-jobs:qa-list", target),
       read: (target,id) => ipcRenderer.invoke("file-jobs:qa-read", target, id),
       remove: (target,id) => ipcRenderer.invoke("file-jobs:qa-remove", target, id),

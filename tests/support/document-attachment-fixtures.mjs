@@ -40,7 +40,7 @@ export function visualDocx(pngs, { imageOnly = false, missingRelationship = fals
 }
 
 // Static cropped text fixture. The hidden runs must never reach preview, tools or search.
-export function croppedWord(texts, corrupt = false) {
+export function croppedWord(texts, corrupt = false, render = false) {
   const record = (type, size, ...fields) => {
     const data = Buffer.alloc(size)
     ;[type, size, ...fields].forEach((v, i) => data.writeInt32LE(v, i * 4))
@@ -49,10 +49,11 @@ export function croppedWord(texts, corrupt = false) {
   const run = (y, text) => {
     const n = text.length
     const dx = Math.ceil((76 + 2 * n) / 4) * 4
-    const data = record(84, dx + 4 * n, 5, y - 2, 5 + n - 1, y + 1,
-      1, 0, 0, 5, y, n, 76, 4, 0, 0, 10000, 100, dx)
+    const step = render ? 60 : 1
+    const data = record(84, dx + 4 * n, 5, y - (render ? 64 : 2), 5 + n * step - 1, y + (render ? 15 : 1),
+      1, 0, 0, 5, y, n, 76, 4, 0, 0, 10000, render ? 400 : 100, dx)
     data.write(text, 76, "utf16le")
-    for (let i = 0; i < n; i++) data.writeInt32LE(1, dx + i * 4)
+    for (let i = 0; i < n; i++) data.writeInt32LE(step, dx + i * 4)
     return data
   }
   const zip = new AdmZip(visualDocx(texts.map(() => Buffer.from("dummy"))))
@@ -66,10 +67,16 @@ export function croppedWord(texts, corrupt = false) {
   texts.forEach((text, index) => {
     const header = record(1, 88, 0, 0, 9999, 99, 0, 0, 100000, 1000, 0x464d4520, 0, 0, 6)
     ;[10000, 100, 1000, 10].forEach((v, i) => header.writeInt32LE(v, 72 + i * 4))
-    const visible = run(50, text)
+    if (render) {
+      ;[639, 399, 0, 0, 6400, 4000].forEach((v, i) => header.writeInt32LE(v, 16 + i * 4))
+      ;[640, 400, 64, 40].forEach((v, i) => header.writeInt32LE(v, 72 + i * 4))
+      header.writeInt32LE(7, 52)
+    }
+    const visible = run(render ? 222 : 50, text)
     if (corrupt) visible.writeInt32LE(99999, 48)
     const emf = Buffer.concat([header, record(22, 12, 24), run(10, "MATRIX_HIDDEN_VALUE"),
-      visible, run(90, "PRIVATE"), record(14, 20, 0, 16, 20)])
+      ...(render ? [record(24, 12, 0xff0000)] : []),
+      visible, run(render ? 370 : 90, "PRIVATE"), record(14, 20, 0, 16, 20)])
     emf.writeInt32LE(emf.length, 48)
     zip.deleteFile("word/media/p" + index + ".png")
     zip.addFile("word/media/p" + index + ".emf", emf)
@@ -81,7 +88,7 @@ export function croppedWord(texts, corrupt = false) {
 // Exercise both entry and aggregate limits. Only one of the vector parts is referenced.
 export function mixedWordDrawings(first, last, mode = "single") {
   const giant = Buffer.from(first)
-  giant.writeUInt32BE(4200, 16)
+  giant.writeUInt32BE(6200, 16)
   giant.writeUInt32BE(4100, 20)
   const zip = new AdmZip(visualDocx([first, null, giant, last]))
   const types = "[Content_Types].xml"

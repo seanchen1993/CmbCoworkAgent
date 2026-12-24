@@ -1,7 +1,7 @@
 import type AdmZip from "adm-zip"
 import { presentationImageNotice } from "../shared/file-attachment"
 import { type PagedDocument, UnreadableDocument } from "./paged-document"
-import { imageType, visitPresentation } from "./presentation-parts"
+import { imageType, type PresentationVisitor, visitPresentation } from "./presentation-parts"
 
 function invalid(): never {
   throw new UnreadableDocument("PPTX 部件无效")
@@ -17,11 +17,13 @@ function matchingImageType(data: Buffer, mime: string) {
 export async function parsePptx(
   zip: AdmZip,
   out: PagedDocument,
-  verifiedRead?: Parameters<typeof visitPresentation>[2]
+  verifiedRead?: Parameters<typeof visitPresentation>[2],
+  boundaries?: Pick<PresentationVisitor, "countPages" | "skippedPage">
 ) {
   await visitPresentation(
     zip,
     {
+      ...boundaries,
       check: () => out.check(),
       verifyDrawings: out.images.deferredPreview,
       page: (index) => out.page(index, "张幻灯片"),

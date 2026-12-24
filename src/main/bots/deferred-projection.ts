@@ -55,7 +55,7 @@ export async function prepareBotProjection(
   check()
   const source = { bytes, signal, check }
   if (automatic) {
-    const tiny = await smallText(file, source, direct ? question : undefined, budget)
+    const tiny = await smallText(file, source, direct ? question : undefined, budget, !direct)
     if (tiny) return bindInput(input, tiny)
     if (!direct) return botDirectoryProjection(input, selection)
   }

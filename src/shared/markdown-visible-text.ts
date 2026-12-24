@@ -1,6 +1,7 @@
 import { decodeNamedCharacterReference } from "decode-named-character-reference"
 import { decodeNumericCharacterReference } from "micromark-util-decode-numeric-character-reference"
 import { parse, postprocess, preprocess } from "micromark"
+import type { Element } from "hast"
 import { gfm } from "micromark-extension-gfm"
 import remarkGfm from "remark-gfm"
 import remarkParse from "remark-parse"
@@ -37,6 +38,15 @@ export interface MarkdownSearchProjection {
   text: string
   truncated: boolean
   sourceSpans?: MarkdownSearchSpan[]
+}
+
+// Some historical replies echoed the literal [原文](cite) prompt example.
+// Match only that Markdown link, never a URL path, code sample or plain text.
+export function isCitationPlaceholder(node: Element): boolean {
+  if (node.tagName !== "a" || node.children.length !== 1 || node.properties.title) return false
+  const label = node.children[0]
+  return label.type === "text" && label.value.trim() === "原文" &&
+    /^cite$/i.test(String(node.properties.href))
 }
 
 function isSearchNavigation(properties: Record<string, unknown>): boolean {
@@ -245,7 +255,7 @@ export function projectMarkdownVisibleText(
         text.push("\n")
         visibleLength += 1
       }
-      if (isSearchNavigation(node.properties)) continue
+      if (isSearchNavigation(node.properties) || isCitationPlaceholder(node)) continue
       const mode = node.tagName === "pre" ? "blockCode" :
         node.tagName === "code" && entry.mode === "text" ? "inlineCode" : entry.mode
       for (let index = node.children.length - 1; index >= 0; index -= 1) {

@@ -1,5 +1,5 @@
 import { MarkdownFilePreviewLink } from "./MarkdownFilePreviewLink"
-import { DocumentCitation } from "./DocumentCitation"
+import { isCitationPlaceholder } from "../../../../shared/markdown-visible-text"
 import { isValidElement, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import type { Components } from "react-markdown"
 import { ArrowUpRight } from "lucide-react"
@@ -231,11 +231,10 @@ export function useMarkdownFilePreviewComponents({
           return <span>{children}</span>
         }
 
-        if (href.startsWith("#doc-")) {
-          return messageThreadId && /^#doc-[a-f0-9]{20}-[1-9]\d{0,2}-[1-9]\d{0,5}$/.test(href)
-            ? <DocumentCitation thread={messageThreadId} href={href}>{children}</DocumentCitation>
-            : <span>{children}</span>
-        }
+        if (node && isCitationPlaceholder(node)) return null
+
+        // Older answers may contain ephemeral document links.
+        if (href.startsWith("#doc-")) return <span>{children}</span>
         if (href.startsWith("#bot-history/") || href.startsWith("#bot-thread-history/") || href.startsWith("#bot-work/")) {
           return openHistorySource ? (
             <button
@@ -278,6 +277,8 @@ export function useMarkdownFilePreviewComponents({
               </span>
             )
           }
+          // A stray citation token must never resolve to the app's own /cite URL.
+          if (/^cite$/i.test(href)) return <span>{children}</span>
           return (
             <a href={href} {...props}>
               {children}

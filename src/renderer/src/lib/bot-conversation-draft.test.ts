@@ -137,10 +137,11 @@ describe("ordinary composer workspace changes", () => {
     return { inline, stop, errors }
   }
 
-  it("restores the signed D4 draft preview without rewriting its sealed identity", () => {
+  it.each(["ordinary", "project", "feature"] as const)("preserves the signed %s draft origin across reload", entry => {
     const session = fixture()
     const original = open(session, "/a")
     const candidate = { ...selected, sourceSeal: "e".repeat(64), draftTextToken: crypto.randomUUID(),
+      previewOrigin: "a".repeat(64), selectionEntry: entry,
       fairText: true as const, truncated: true, content: "short preview" }
     session.actions.setDraftInput("", undefined, [candidate], original.inline.edit("", 0, 0, [anchor]))
     original.stop()
@@ -156,7 +157,7 @@ describe("ordinary composer workspace changes", () => {
       const original = open(session, "/a")
       const candidate = {
         ...selected, sourceSeal: "e".repeat(64), draftTextToken: crypto.randomUUID(),
-        fairText: true as const, deferredDocument: true as const, filePath: "", content: "",
+        previewOrigin: "b".repeat(64), fairText: true as const, deferredDocument: true as const, filePath: "", content: "",
         textSource: { firstAuthorOffset: null }, selectionEntry: entry,
         selection: { entry, text: "auto" as const, figures: [] }
       }
@@ -400,7 +401,7 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   const images = [1, 2, 3, 4].map(index => ({ ...image, image: { ...image.image, id: `10000000-2000-4000-8000-00000000012${index}` } }))
   const report = { ...file, filename: "signed.docx", textSource: { firstAuthorOffset: 0 }, sourceSeal: "main-issued-proof",
     embeddedImageCount: 1, embeddedImages: [image.image] }
-  const scan = { ...report, filename: "scan.docx", content: "", truncated: true,
+  const scan = { ...report, filename: "scan.docx", content: "", truncated: true, previewOrigin: "c".repeat(64),
     fairText: true as const, selectionEntry: "ordinary" as const, draftImageOnly: true as const,
     selection: { entry: "ordinary" as const, text: "auto" as const, figures: [1] },
     draftTextToken: crypto.randomUUID(), attachmentId: crypto.randomUUID(),
@@ -606,7 +607,7 @@ describe("drafts that remain with an unlinked native thread", () => {
     const saveError = vi.fn()
     const close = bindDetachedBotThreadDraft(ordinary.context, ref.threadId, row, saveError, vi.fn())!
     const fixed = { ...file, attachmentId: crypto.randomUUID(), draftJobId: crypto.randomUUID(), draftJobAttempt: 1 }
-    const textFile = { ...fixed, draftTextToken: crypto.randomUUID(), fairText: true as const,
+    const textFile = { ...fixed, draftTextToken: crypto.randomUUID(), fairText: true as const, previewOrigin: "c".repeat(64),
       selectionEntry: "ordinary" as const, selection: { entry: "ordinary" as const, text: "auto" as const, figures: [] },
       sourceSeal: "a".repeat(64) }
     vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw Error("Quota") })

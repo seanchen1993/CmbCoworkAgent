@@ -153,6 +153,14 @@ describe("Bot delivery from a verified private input", () => {
     expect(input.blockHash).toBe(inputAttachmentHash(input.attachment))
   }, 20000)
 
+  it.each(["csv", "tsv"])("uses local table tools for small %s only when available", async ext => {
+    const body = "A,B\n1,2".replaceAll(",", ext === "csv" ? "," : "\t")
+    const { run } = draft("small." + ext, Buffer.from(body))
+    expect(await run()).toMatchObject({ onDemand: true, content: "" })
+    expect((await run(true)).content).toBe(body)
+    expect(launchParser).not.toHaveBeenCalled()
+  })
+
   it("keeps small complete text direct and checks receipt, selection, and cancellation before reading", async () => {
     const { run, input } = draft("small.txt", Buffer.from("hello"))
     expect((await run()).content).toBe("hello")

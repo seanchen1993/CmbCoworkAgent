@@ -839,6 +839,10 @@ describe("file job IPC with native selection and workspace adapters", () => {
           textSource: { firstAuthorOffset: null } })
         const file = initializeDraftSelection(receipt, local)
         const figures = imageOnly ? [1] : []
+        expect(file.previewOrigin).toMatch(/^[a-f0-9]{64}$/)
+        const changed = { ...file, previewOrigin: "0".repeat(64) }
+        await expect(call("allocate", local, [changed])).rejects.toThrow("版本或来源")
+        expect(await call("preview-original", undefined, local, changed)).toBeNull()
         expect(file.selection?.figures).toEqual(figures)
         const allocate = async (previewOnly = false) =>
           (await call("allocate", { ...local, previewOnly }, [file]) as FileAttachment[])[0]

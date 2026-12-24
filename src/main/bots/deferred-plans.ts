@@ -60,7 +60,8 @@ export function matchesReader(input: BotInputFile, owner: (id: string) => string
   const proof = input.attachment?.botInlineReader
   if (!proof) return false
   return proof === owner(input.id) || (input.attachment?.botDocumentVersion === 2 &&
-    proof === owner(deferredReaderKey(input.id, input.file.filename)))
+    (proof === owner(deferredReaderKey(input.id, input.file.filename)) ||
+      (!!wordTextVersion(input.file.filename) && proof === owner(input.id + "\0word-text-2"))))
 }
 
 export function checkDeferredOwner(input: BotInputFile, owner?: (id: string) => string) {

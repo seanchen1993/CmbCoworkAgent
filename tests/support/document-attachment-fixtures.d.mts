@@ -1,4 +1,4 @@
-export function croppedWord(texts: string[], corrupt?: boolean): Buffer
+export function croppedWord(texts: string[], corrupt?: boolean, render?: boolean): Buffer
 export function visualDocx(
   pngs: readonly (Buffer | null)[],
   options?: { imageOnly?: boolean, missingRelationship?: boolean }

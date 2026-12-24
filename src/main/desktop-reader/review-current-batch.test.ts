@@ -12,6 +12,17 @@ describe("mixed review with short direct text and long automatic documents", () 
   const long = { ...short, filename: "long.txt", onDemand: true as const, inlineKey: "key", content: "" }
   const select = (question: string, first: FileAttachment = short) =>
     reviewCurrentBatch(tools, activeReview(question, true, tools)!, true, [first, long])
+  it("keeps prior files addressable without silently expanding a current review", () => {
+    const previous = { position: 3, name: "earlier.docx", batch: 1, unscanned: true }
+    const files = [...tools, previous]
+    expect(activeReview("前面附件的内容和本次有什么区别", true, files)).toBeUndefined()
+    expect(activeReview("请核对上一轮附件 1 全文", true, files)).toBeUndefined()
+    expect(reviewCurrentBatch(files, { kind: "all" }, false, [short, long])).toEqual(tools)
+    expect(reviewCurrentBatch(files, { kind: "name", name: previous.name }, false)).toEqual([previous])
+    expect(() => reviewCurrentBatch([...files, { ...previous, position: 4 }],
+      { kind: "name", name: previous.name }, false)).toThrow("编号")
+  })
+
   it("includes direct Bot text only in the current batch, never as a tool", () => {
     const bot = { ...short, deferredDelivery: undefined, botDocumentVersion: 2 as const }
     const directory = { ...bot, filename: "long.txt", content: "", onDemand: true as const }

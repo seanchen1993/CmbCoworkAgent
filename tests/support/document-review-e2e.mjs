@@ -10,7 +10,6 @@ const tail = "请查阅刚才文件末尾，最终编号是什么？仅回复编
 const probe = (question, tag) => question === review ? review : question + " " + tag
 const live = process.argv.includes("--deepseek-reader")
 const seen = new Set()
-const safeCitation = "#doc-00000000000000000000-1-369"
 const chapters = new Map()
 const identifier = /(?:START|MID|END)_QA_([A-Z]\d{3})/g
 async function ask(prompt, label) {
@@ -40,7 +39,10 @@ async function chapter(body, response) {
   assert.equal(first, state.through + 1)
   assert.ok(text.length && source.includes(text))
   const values = [...text.matchAll(identifier)].map(match => match[1])
-  const note = live ? await ask("仅列出原文 START_QA_、MID_QA_、END_QA_ 标记后的一位大写字母和三位数字。没有请答无。\n" + text,
+  // Match the production chapter's structured material. Reconstruct it only
+  // from validated synthetic text, never forward an application prompt.
+  const note = live ? await ask("请逐段核对 JSON 中的原文，列出所有 START_QA_、MID_QA_、END_QA_ 标记后一位大写字母和三位数字组成的编号。没有请答无。\n" +
+    JSON.stringify({ question: review, material: { text } }),
     "CHAPTER " + body.model + " " + first + "-" + last) : values.join(" ") || "无"
   for (const value of values) assert.ok(note.includes(value))
   state.text += text
@@ -73,7 +75,7 @@ async function verifyWithModel(body, text, tag, follow, records) {
   const tool = body.tools.find(t => t.function?.name === "read_attachment_text")
   assert.ok(tool)
   const messages = [{ role: "user", content: follow ?
-    tail.replace("仅回复编号。", "请回复编号并在答案后用 [原文](cite) 引用工具证据，cite 替换为工具返回的 cite 值。") +
+    tail +
       "\n附件目录 position=1，文件名 review.txt，需查证原文，末尾可用 tail。" :
     review + "\n" + JSON.parse(material).map(n => n.text).join("\n") }]
   if (records.length) {
@@ -82,7 +84,7 @@ async function verifyWithModel(body, text, tag, follow, records) {
     assert.ok(source.endsWith(fragment) && fragment.length < 500)
     messages.push({ role: "assistant", content: null, tool_calls: [{ id: "call_read", type: "function",
       function: { name: tool.function.name, arguments: '{"position":1,"op":"tail"}' } }] },
-    { role: "tool", tool_call_id: "call_read", content: JSON.stringify({ text: fragment, cite: safeCitation }) })
+    { role: "tool", tool_call_id: "call_read", content: JSON.stringify({ text: fragment }) })
   }
   const before = performance.now()
   const response = await fetch("https://api.deepseek.com/chat/completions", {
@@ -136,12 +138,9 @@ export async function replyToReview(body, response) {
     const result = live && !done ? await verifyWithModel(body, text, tag, follow, records) :
       read ? { name: "read_attachment_text", arguments: '{"position":1,"op":"tail"}' } :
       follow ? "B924" : "K572 H838 B924"
-    const link = follow && records.length && !done ? JSON.parse(records.at(-1).content).records.at(-1).cite : undefined
-    if (follow && records.length && !done) assert.match(link, /^#doc-/)
     if (!done && !follow) chapters.delete(body.model)
-    if (link) console.log("Citation", tag, body.model, live && result.includes("](" + safeCitation + ")") ? "model" : "host")
-    const simulated = link && tag.includes("PROJECT") ? result + " [原文](cite:" + link + ")" : result
-    const answer = tag + "_" + body.model + " " + (link && live ? result.replaceAll(safeCitation, link) : simulated)
+    if (follow && records.length && !done) assert.doesNotMatch(records.at(-1).content, /#doc-|"cite"/)
+    const answer = tag + "_" + body.model + " " + result
     const call = read ? result : group && !done
       ? { name: "bot_send_message", arguments: JSON.stringify({ content: answer }) } : undefined
     const message = call ? { role: "assistant", tool_calls: [
@@ -203,23 +202,7 @@ export async function verifyLongReview(page, root, editor, surface) {
       assert.doesNotMatch(await root.innerText(), /仅发送部分正文|附件正文未完整发送|正文不完整/)
       console.log("Verified", marker)
     }
-    for (const model of models) {
-      const marker = tag + "_" + model
-      const reply = page.getByText(marker, { exact: false }).last()
-        .locator("xpath=ancestor-or-self::*[.//*[@data-document-citation]][1]")
-      const links = reply.locator("[data-document-citation]:visible")
-      const points = mode === "FULL" ? [/START_QA_K572/, /END_QA_B924/] : [/END_QA_B924/]
-      await links.first().waitFor({ timeout: 12000 })
-      assert.equal(await links.count(), points.length)
-      for (const [i, pattern] of points.entries()) {
-        await links.nth(i).click({ timeout: 12000 })
-        const panel = page.locator("[data-attachment-citation]")
-        await panel.getByText(pattern).first().waitFor({ timeout: 9000 })
-        assert.ok((await panel.innerText()).includes(filename))
-        console.log("Verified original", marker, i)
-        await panel.locator("blockquote").press("Escape")
-        await panel.waitFor({ state: "hidden", timeout: 5000 })
-      }
-    }
+    assert.equal(await page.locator('[data-document-citation], a[href^="#doc-"]').count(), 0)
+    assert.doesNotMatch(await root.innerText(), /查看原文|查看附件 \d+ 原文/)
   }
 }

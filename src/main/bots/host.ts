@@ -3,7 +3,7 @@ import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared
 import { getThreadCore } from "../db"
 import { assertBotParts, botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
 import { desktopSendReceipt } from "./attachment-projection"
-import { createInlineDocuments, type InlineDocuments } from "../desktop-reader/inline"
+import { createSessionDocuments, type InlineDocuments } from "../desktop-reader/inline"
 import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode, getStoredBotContextBudget } from "../storage"
@@ -956,54 +956,47 @@ export class LocalBotHost {
     return this.active.has(taskId) && this.store.hasDocumentHistory(taskId)
   }
 
-  inlineDocuments(taskId: string) {
-    return this.resolveDocuments(taskId)
-  }
-  private reopenSource(id: string) {
-    return async (check: () => void) => this.resolveDocuments(id, check)
-  }
-  private resolveDocuments(taskId: string, preview?: () => void): InlineDocuments | undefined {
+  inlineDocuments(taskId: string): InlineDocuments | undefined {
     const run = this.active.get(taskId)
-    if ((!preview && !run) || process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1") return
+    if (!run || process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1") return
     const resolve = () => {
       this.requireRunning()
-      if (preview) preview()
-      else if (!run || this.active.get(taskId) !== run || run.controller.signal.aborted) return
-      return this.store.inlineDocumentSource(taskId, !!preview)
+      if (this.active.get(taskId) !== run || run.controller.signal.aborted) return
+      return this.store.inlineDocumentSources(taskId)
     }
     try {
-      const source = resolve()
-      if (!source) return
-      const { threadId, modelId, routeFingerprint, vision, documents } = source
-      const files = documents.map(({ file, position, legacyWord }) => {
-        inputFileSnapshot(file)
-        return {
-          name: file.file.filename, position, imageCount: botInputImageCount(file),
-          ...(file.attachment?.onDemand ? { unscanned: true as const, size: file.file.size, legacyWord } : {}),
-          wordDrawingOrder: file.attachment?.wordDrawingOrder,
-          load: async (signal: AbortSignal) => {
-            const { readVerifiedBotInput } = await import("./image-import")
-            return new Uint8Array(await readVerifiedBotInput(file, signal))
+      const batches = resolve()
+      if (!batches) return
+      const assertCurrent = () => {
+        const now = resolve()
+        if (!now || now.length !== batches.length || batches.some((source, i) => {
+          const batch = now[i]
+          return batch.id !== source.id || batch.routeFingerprint !== source.routeFingerprint ||
+            batch.modelId !== source.modelId || batch.vision !== source.vision ||
+            batch.threadId !== source.threadId || batch.documents.length !== source.documents.length ||
+            batch.documents.some(({ file, position }, j) => {
+              const original = source.documents[j]
+              return position !== original.position || file.id !== original.file.id ||
+                file.blockHash !== original.file.blockHash || file.file.filePath !== original.file.file.filePath
+            })
+        })) throw new BotError("CONFLICT", "此任务的附件读取权限已失效")
+      }
+      return createSessionDocuments(batches.map(({ id, documents, ...scope }) => ({
+        ...scope, submission: id, source: "bot", assertCurrent,
+        files: documents.map(({ file, position, legacyWord, wordPictures }) => {
+          inputFileSnapshot(file)
+          return {
+            name: file.file.filename, position, imageCount: botInputImageCount(file),
+            ...(file.attachment?.onDemand
+              ? { unscanned: true as const, size: file.file.size, legacyWord, wordPictures } : {}),
+            wordDrawingOrder: file.attachment?.wordDrawingOrder,
+            load: async (signal: AbortSignal) => {
+              const { readVerifiedBotInput } = await import("./image-import")
+              return new Uint8Array(await readVerifiedBotInput(file, signal))
+            }
           }
-        }
-      })
-      return createInlineDocuments({
-        threadId, modelId, routeFingerprint, vision, files, source: "bot",
-        incompleteBatch: source.incompleteBatch, groupReply: source.groupReply,
-        botCurrentBatch: source.botCurrentBatch,
-        reopen: preview ? undefined : this.reopenSource(source.id),
-        assertCurrent() {
-          const now = resolve()
-          if (!now || now.id !== source.id || now.routeFingerprint !== routeFingerprint ||
-              now.modelId !== modelId || now.vision !== vision || now.threadId !== threadId ||
-              now.documents.length !== documents.length || now.documents.some(({ file, position }, i) => {
-                const original = documents[i].file
-                return position !== documents[i].position || file.id !== original.id ||
-                  file.blockHash !== original.blockHash || file.file.filePath !== original.file.filePath
-              }))
-            throw new BotError("CONFLICT", "此任务的附件读取权限已失效")
-        }
-      })
+        })
+      })))
     } catch {
       // A revoked or unavailable previous input cannot block a normal text turn.
       return

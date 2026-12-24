@@ -7,6 +7,7 @@ import {
 } from "../../shared/file-attachment"
 import type { FileAttachment } from "../../shared/file-attachment"
 import type { GrantedDocument } from "../attachment-reader/round"
+import type { TableSheet } from "./table"
 import { FILE_ATTACHMENT_PARSE_TIMEOUT_MS } from "../file-attachment-parser/protocol"
 import {
   DESKTOP_PROJECTION_VERSION,
@@ -84,6 +85,8 @@ export class UnavailableFigure extends Error {}
 
 export type DeferredIndex = {
   legacyWord?: boolean
+  wordPictures?: boolean
+  pictureUsage?: Int32Array<SharedArrayBuffer>
   word?: WordLayer
   usage: NonNullable<IndexRequest["usage"]>
   load(signal: AbortSignal): Promise<Uint8Array>
@@ -119,9 +122,12 @@ function deferredFigure(
   name: string,
   sha256: string,
   count: number,
-  row: FigureRecord
+  row: FigureRecord,
+  pdfPage?: true
 ) {
-  const index = row.candidate
+  // A vector uses its original occurrence, never the compressed PNG candidate list.
+  const vector = !!(grant.wordPictures && row.indexedText && row.format === "EMF" && row.textRange)
+  const index = vector ? row.figureId - 1 : row.candidate
   return {
     number: row.figureId,
     async readWebp(signal?: AbortSignal) {
@@ -134,7 +140,8 @@ function deferredFigure(
       validate([{ name, bytes }])
       const result = await withWorker(signal, (worker, parsing) => {
         grant.check()
-        return parse(worker, { name, bytes }, parsing, grant.usage, { sha256, index, count })
+        const emf = vector ? (grant.pictureUsage ??= new Int32Array(new SharedArrayBuffer(4))) : undefined
+        return parse(worker, { name, bytes }, parsing, grant.usage, { sha256, index, count, emf, pdfPage })
       })
       signal.throwIfAborted()
       grant.check()
@@ -156,8 +163,12 @@ export async function indexDesktopDocuments(
   const documents: (GrantedDocument & {
     textComplete: boolean
     structure?: FigureRecord[]
+    pageStarts?: number[]
+    pageCount?: number
+    pdfFigure?: (page: number) => GrantedDocument["figures"][number]
     structurePartial?: boolean
     visibleSheetCount?: number
+    tables?: TableSheet[]
     wordDrawingOrder?: FileAttachment["wordDrawingOrder"]
   })[] = []
   const missing: string[] = []
@@ -178,6 +189,12 @@ export async function indexDesktopDocuments(
         word.cached = { sha256: projection.sha256, texts: value.texts }
       }
       const { name, sha256, passages, figures, completeTail } = projection
+      // Do not change the immutable parser result or its commitment. Availability
+      // of a rendered crop depends on this recipient's signed grant.
+      const structure = deferred?.wordPictures && word
+        ? projection.structure?.map(row => row.indexedText && row.format === "EMF" && row.textRange
+          ? { ...row, unavailable: undefined } : row)
+        : projection.structure
       const ordinal = documents.length + 1
       for (const note of projection.missing) missing.push("附件 " + ordinal + "：" + note)
       digests.push(digest)
@@ -194,12 +211,19 @@ export async function indexDesktopDocuments(
           location,
           read: async () => text
         })),
-        structure: projection.structure,
+        structure,
+        pageStarts: projection.pageStarts,
+        pageCount: projection.pageCount,
+        pdfFigure: deferred && projection.pageStarts && /\.pdf$/i.test(name)
+          ? (page: number) => deferredFigure(deferred, name, sha256, projection.pageStarts!.length,
+            { figureId: page, candidate: page - 1, format: "PDF", location: "第 " + page + " 页" }, true)
+          : undefined,
         structurePartial: projection.structurePartial,
         visibleSheetCount: projection.visibleSheetCount,
+        tables: projection.tables,
         figures:
-          deferred && projection.structure
-            ? projection.structure.map((row) =>
+          deferred && structure
+            ? structure.map((row) =>
                 deferredFigure(deferred, name, sha256, projection.candidates!, row)
               )
             : figures.map(({ number, webp }) => ({

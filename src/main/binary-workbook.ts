@@ -130,12 +130,20 @@ function cellValue(type: number, value: Buffer, strings: string[]) {
   }
 }
 
+// The legacy passage stream uses raw numbers and a generic error marker.
+// Preserve it for historical commitments while retaining the exact cell type
+// for table operations. Never turn a literal "#ERROR" into an error code.
+type StoredCell = string | { raw: string; error: number } | { raw: string; format: number }
+type SheetObserver = (
+  title: string, values: ReadonlyMap<number, StoredCell>, hidden: Set<number>, date1904: boolean
+) => void
+
 function readBinaryWorkbook(
   buffer: Buffer,
   emit: (row: string[], title: string) => void,
   check?: () => void,
   charge?: (size: number, media: boolean) => void,
-  onSheet?: () => void
+  onSheet?: SheetObserver
 ) {
   const zip = assertBoundedOfficeArchive(buffer)
   const entries = zip.getEntries()
@@ -195,12 +203,14 @@ function readBinaryWorkbook(
   let chars = 4_000_000,
     cells = 250_000,
     columns = 1024 * 1024
+  let date1904 = false
   let bundles = 0
   for (const { type, data } of records(read("xl/workbook.bin"), check)) {
     if (type === 0x8f || type === 0x90) {
       if (bundles !== type - 0x8f) invalid()
       bundles++
     }
+    if (type === 0x99) date1904 = !!(data.readUInt32LE() & 1)
     if (type !== 0x9c) continue // BrtBundleSh
     const hidden = data.readUInt32LE()
     const id = wide(data, 8)
@@ -220,12 +230,11 @@ function readBinaryWorkbook(
       invalid()
     targets.add(path)
     if (hidden) continue
-    onSheet?.()
 
     const merges: Range[] = []
     const hiddenRows = new Set<number>(),
       hiddenCols = new Set<number>()
-    const values = new Map<number, string>()
+    const values = new Map<number, StoredCell>()
     let row = -1,
       col = -1,
       lastCol = -1,
@@ -287,9 +296,17 @@ function readBinaryWorkbook(
         // A user format may suppress a value. Never expose the underlying
         // value when a display format cannot be verified.
         if ((formats.length || style) && !(formats[style] < 164)) invalid()
-        const value = cellValue(short ? kind - 11 : kind, d.subarray(short ? 4 : 8), strings)
-        if ((chars -= value.length) < 0) invalid()
-        if (value.trim()) values.set(row * 16384 + col, value)
+        const tag = short ? kind - 11 : kind
+        const payload = d.subarray(short ? 4 : 8)
+        const raw = cellValue(tag, payload, strings)
+        if ((chars -= raw.length) < 0) invalid()
+        if (!raw.trim()) continue
+        const address = row * 16384 + col
+        if (onSheet && (tag === 3 || tag === 11))
+          values.set(address, { raw, error: payload.readUInt8() })
+        else if (onSheet && (tag === 2 || tag === 5 || tag === 9))
+          values.set(address, { raw, format: formats[style] ?? 0 })
+        else values.set(address, raw)
       }
     }
     if (stage !== 2) invalid()
@@ -299,13 +316,14 @@ function readBinaryWorkbook(
       (r, c) => !hiddenRows.has(r) && !hiddenCols.has(c),
       (r, c) => values.delete(r * 16384 + c)
     )
+    onSheet?.(title, values, hiddenCols, date1904)
     if (values.size) {
       hasValues = true
       emit(["## Sheet: " + title], title)
     }
     for (const [address, value] of values) {
       const location = "R" + (Math.floor(address / 16384) + 1) + "C" + ((address % 16384) + 1)
-      emit([location, value], title)
+      emit([location, typeof value === "string" ? value : value.raw], title)
     }
   }
   if (bundles !== 2 || !hasValues) invalid()
@@ -315,7 +333,7 @@ export function parseBinaryWorkbook(
   buffer: Buffer,
   check?: () => void,
   charge?: (size: number, media: boolean) => void,
-  onSheet?: () => void,
+  onSheet?: SheetObserver,
   onCell?: (value: string, location: string) => void
 ) {
   const lines: string[] = []
@@ -333,7 +351,7 @@ export function visitBinaryWorkbook(
   emit: (row: string[], title: string) => void,
   check?: () => void,
   charge?: (size: number, media: boolean) => void,
-  onSheet?: () => void
+  onSheet?: SheetObserver
 ) {
   check?.()
   try {

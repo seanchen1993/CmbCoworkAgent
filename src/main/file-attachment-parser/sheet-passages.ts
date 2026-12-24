@@ -71,8 +71,8 @@ export function prepareWorkbook(
   proof?: SheetVisibility[]
 ) {
   let hidden = false,
-    skippedMerge = false,
-    missingResult = false
+    skippedMerge = false
+  const missingResults = new Set<string>()
   const mergeBudget = { remaining: 1024 * 1024 }
   const visible: string[] = []
   const ordinals = new Map<string, number>()
@@ -146,7 +146,7 @@ export function prepareWorkbook(
     // when the formula has no persisted result.
     for (const key of uncached ?? []) {
       const { r, c } = utils.decode_cell(key)
-      if (visibleCell(r, c)) missingResult = true
+      if (visibleCell(r, c)) missingResults.add(name)
       delete sheet[key]
     }
     const capture = collector.begin(sheet, name, index + 1, utils, expected?.formulas ?? [])
@@ -180,10 +180,10 @@ export function prepareWorkbook(
   book.SheetNames = visible
   passages.workbook = collector.workbook
   const notice = [
-    missingResult && "部分公式没有保存计算结果，模型读不到这些数值。",
+    missingResults.size > 0 && "部分公式没有保存计算结果，模型读不到这些数值。",
     hidden && (skippedMerge ? "已跳过隐藏区域和跨越隐藏行列的合并单元格。" : "已跳过隐藏区域。")
   ]
     .filter(Boolean)
     .join("")
-  return { notice, hidden, ordinals }
+  return { notice, hidden, ordinals, missingResults }
 }
