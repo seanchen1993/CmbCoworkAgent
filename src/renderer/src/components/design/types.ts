@@ -93,7 +93,7 @@ export interface DesignCreationSelection {
     mode: "select" | "upload" | "none"
     namespaceId: string | null
     pathName: string | null
-    requirement: { code: string; title: string } | null
+    requirement: { code: string; title: string; summary?: string } | null
     implementationDetails: Array<{ title: string; code: string }>
     path: string | null
     attachment?: FileAttachment | null
@@ -442,7 +442,12 @@ export interface TabState {
   pendingApproval: DesignApprovalRequest | null
 }
 
+export type { DesignGroupMeta, DesignGroupSummary } from "../../../../shared/managed-design-session"
+
 export interface SessionMeta {
+  groupId?: string | null
+  groupPosition?: number
+  pinned?: boolean
   canvas?: CanvasSessionMeta
   generationState?: GenerationState | "waiting_approval"
   unread?: boolean

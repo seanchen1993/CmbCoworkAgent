@@ -11,7 +11,7 @@ import {
   type DesignImportStartRequest,
   type DesignUrlImportCommit,
 } from "../../shared/design-url-import"
-import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
+import { designCreationKey, type DesignSessionSnapshot } from "../../shared/managed-design-session"
 
 export function registerDesignUrlImportHandlers(
   getWorkspace: () => string,
@@ -19,6 +19,7 @@ export function registerDesignUrlImportHandlers(
     paths: { artifactPath: string; editingPath?: string; baseline?: DesignImportBaselineRef }) => DesignSessionSnapshot,
   isOwner?: (window: BrowserWindow) => boolean,
   workspaces?: {
+    withGroupCreation: <T>(groupId: string | null | undefined, work: () => Promise<T>) => Promise<T>
     start: (owner: number, requestId: string, request: Partial<DesignImportStartRequest>) =>
       { workspacePath: string; designSessionId?: string }
     verify: (owner: number, requestId: string, commit: DesignUrlImportCommit) => void
@@ -29,6 +30,11 @@ export function registerDesignUrlImportHandlers(
 ): (owner: number, id: string) => string | undefined {
   const service = new DesignUrlImportService()
   const owners = new Set<number>()
+  const receipts = new WeakMap<WebContents, Map<string, {
+    fingerprint: string
+    result: Promise<DesignSessionSnapshot>
+    completed: boolean
+  }>>()
   let recordingOwner: number | undefined
   const clearRecording = (owner: number) => {
     if (recordingOwner !== owner) return
@@ -42,18 +48,21 @@ export function registerDesignUrlImportHandlers(
     sender.once("destroyed", () => {
       service.cancelOwner(sender.id)
       workspaces?.releaseOwner(sender.id)
+      receipts.delete(sender)
       clearRecording(sender.id)
       owners.delete(sender.id)
     })
     sender.on("render-process-gone", () => {
       service.cancelOwner(sender.id)
       workspaces?.releaseOwner(sender.id)
+      receipts.delete(sender)
       clearRecording(sender.id)
     })
     sender.on("did-start-navigation", (_event, _url, _inPlace, main) => {
       if (main) {
         service.cancelOwner(sender.id)
-      workspaces?.releaseOwner(sender.id)
+        workspaces?.releaseOwner(sender.id)
+        receipts.delete(sender)
         clearRecording(sender.id)
       }
     })
@@ -67,6 +76,7 @@ export function registerDesignUrlImportHandlers(
       if (!owner || owner.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame ||
           (isOwner && !isOwner(owner))) throw new Error("导入请求来自无效窗口")
     }
+    if (receipts.get(event.sender)?.has(requestId)) throw new Error("网页导入请求 ID 已使用")
     const scope = workspaces?.start(event.sender.id, requestId, value)
     const request: DesignImportRequest = {
       ...value,
@@ -125,9 +135,41 @@ export function registerDesignUrlImportHandlers(
       return adopt(event.sender, commit, paths)
     })
     const id = commit.mode === "create" ? commit.seed.id : commit.sessionId
-    const snapshot = workspaces ? await withDesignSessionMutationLock(id, adoptCapture) : await adoptCapture()
-    workspaces?.release(event.sender.id, requestId, true)
-    return snapshot
+    const run = () => workspaces ? withDesignSessionMutationLock(id, adoptCapture) : adoptCapture()
+    if (commit.mode !== "create") {
+      const snapshot = await run()
+      workspaces?.release(event.sender.id, requestId, true)
+      return snapshot
+    }
+    const fingerprint = JSON.stringify([id, commit.seed.workspacePath, designCreationKey({
+      groupId: commit.groupId, initialSettings: commit.initialSettings,
+      designSystemId: commit.seed.state.selectedDesignSystemId ?? commit.seed.meta.designSystemId,
+      preferredModelId: commit.seed.state.selectedModelId
+    })])
+    const commands = receipts.get(event.sender) ?? new Map()
+    receipts.set(event.sender, commands)
+    const previous = commands.get(requestId)
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) throw new Error("网页导入请求已绑定其他创建参数")
+      return previous.result
+    }
+    if (commands.size >= 8) {
+      const completed = [...commands].find(([, receipt]) => receipt.completed)
+      if (!completed) throw new Error("请先完成其他网页导入")
+      commands.delete(completed[0])
+    }
+    const receipt = { fingerprint, completed: false,
+      result: workspaces ? workspaces.withGroupCreation(commit.groupId, run) : run() }
+    commands.set(requestId, receipt)
+    try {
+      const snapshot = await receipt.result
+      receipt.completed = true
+      workspaces?.release(event.sender.id, requestId, true)
+      return snapshot
+    } catch (error) {
+      commands.delete(requestId)
+      throw error
+    }
   })
   ipcMain.handle(
     "design:prepare-url-import-for-editing",

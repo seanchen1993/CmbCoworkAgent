@@ -66,7 +66,10 @@ describe("design view reconnect", () => {
     await h.client.initialize([])
     h.client.ingest(snapshot(1, "旧稿名"))
     await h.client.rename("ds_a", "新稿名", "旧稿名")
+    expect(h.api.open).toHaveBeenCalledWith("ds_a", { preserveWorkspace: true })
     expect(h.api.rename).toHaveBeenCalledWith({ id: "ds_a", title: "新稿名", expectedTitle: "旧稿名" })
+    expect(h.api.close).toHaveBeenCalledWith("ds_a")
+    expect(h.api.markRead).not.toHaveBeenCalled()
     expect(h.client.get("ds_a")?.meta.title).toBe("新稿名")
     expect(h.client.list()[0].title).toBe("新稿名")
     h.emit(snapshot(1, "旧稿名"))
@@ -132,6 +135,97 @@ describe("design view reconnect", () => {
     await expect(start).resolves.toBeUndefined()
     expect(h.api.start).not.toHaveBeenCalled()
     expect(h.api.patch).toHaveBeenCalledExactlyOnceWith("ds_a", { inputValue: "留在原会话" })
+  })
+
+  it("flushes navigation edits after a start event without waiting for its IPC reply", async () => {
+    const h = fixture()
+    await h.client.initialize([])
+    await h.client.open("ds_a")
+    const reply = Promise.withResolvers<DesignSessionSnapshot>()
+    const started = snapshot(3, "生成中")
+    started.activeRunId = "run"
+    started.state.messages = [{ id: "request", role: "user", content: "发送内容" }]
+    vi.mocked(h.api.start).mockImplementationOnce(() => {
+      h.emit(started)
+      return reply.promise
+    })
+    const submitted = h.client.patch("ds_a", { inputValue: "发送内容" })
+    const starting = h.client.start({
+      designSessionId: "ds_a",
+      requestId: "request",
+      kind: "agent",
+      prompt: "发送内容",
+      clearComposerOnStart: true
+    })
+    await submitted
+    await h.client.flushEdits("ds_a")
+    expect(h.client.get("ds_a")?.activeRunId).toBe("run")
+    expect(h.client.get("ds_a")?.state.inputValue).toBe("")
+    expect(h.api.patch).toHaveBeenCalledExactlyOnceWith("ds_a", { inputValue: "发送内容" })
+
+    const saving = Promise.withResolvers<DesignSessionChange>()
+    h.api.patchUi = vi.fn(() => saving.promise)
+    const draft = h.client.patch("ds_a", { inputValue: "下一条草稿" })
+    const saved = vi.fn()
+    const leaving = h.client.flushEdits("ds_a").then(saved)
+    const idle = vi.fn()
+    const fullFlush = h.client.flush("ds_a").then(idle)
+    await Promise.resolve()
+    expect(h.api.patchUi).toHaveBeenCalledExactlyOnceWith("ds_a", { inputValue: "下一条草稿" })
+    expect(saved).not.toHaveBeenCalled()
+    saving.resolve({ id: "ds_a", seq: 4, baseSeq: 3, meta: started.meta, uiPatch: { inputValue: "下一条草稿" } })
+    await Promise.all([leaving, draft])
+    expect(saved).toHaveBeenCalledOnce()
+    expect(idle).not.toHaveBeenCalled()
+    h.client.close("ds_a")
+    reply.resolve(started)
+    await Promise.all([starting, fullFlush])
+    expect(idle).toHaveBeenCalledOnce()
+    expect(h.client.get("ds_a")?.state.inputValue).toBe("下一条草稿")
+    expect(h.api.patchUi).toHaveBeenCalledOnce()
+  })
+
+  it("keeps a new draft saved before a delayed start clears the submitted input", async () => {
+    const h = fixture()
+    await h.client.initialize([])
+    await h.client.open("ds_a")
+    const reply = Promise.withResolvers<DesignSessionSnapshot>()
+    vi.mocked(h.api.start).mockReturnValueOnce(reply.promise)
+    h.api.patchUi = vi.fn(async (id, uiPatch) => {
+      const { seq, meta } = h.client.get(id)!
+      return { id, seq: seq + 1, baseSeq: seq, meta, uiPatch }
+    })
+    const starting = h.client.start({
+      designSessionId: "ds_a", requestId: "r", kind: "agent", prompt: "已提交", clearComposerOnStart: true
+    })
+    await Promise.resolve()
+    const draft = h.client.patch("ds_a", { inputValue: "新草稿" })
+    await h.client.flushEdits("ds_a")
+    await draft
+    expect(h.client.get("ds_a")?.state.inputValue).toBe("新草稿")
+    h.client.close("ds_a")
+    const started = snapshot(3, "生成中")
+    started.state.messages = [{ id: "r", role: "user", content: "已提交" }]
+    reply.resolve(started)
+    await starting
+    await h.client.flush("ds_a")
+    expect(h.client.get("ds_a")?.state.inputValue).toBe("新草稿")
+    expect(h.api.patchUi).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(["retry", "confirmBrief"] as const)("saves local UI while %s is pending", async (method) => {
+    const h = fixture()
+    const reply = Promise.withResolvers<DesignSessionSnapshot>()
+    h.api[method] = vi.fn(() => reply.promise)
+    const running = method === "retry"
+      ? h.client.retry("ds_a", "r")
+      : h.client.confirmBrief({ sessionId: "ds_a", requestId: "r", skip: true })
+    const scroll = h.client.patch("ds_a", { iframeScrollY: 42 })
+    await h.client.flushEdits("ds_a")
+    await scroll
+    expect(h.api.patch).toHaveBeenCalledExactlyOnceWith("ds_a", { iframeScrollY: 42 })
+    reply.resolve(snapshot(3, "生成中"))
+    await running
   })
 
   it("notifies once for an IPC reply matching an event and accepts same-seq full open replies", async () => {
@@ -398,4 +492,258 @@ it("serializes settings with the latest server revision before starting a run", 
   await Promise.all([first, second])
   expect(calls).toEqual([0, 1])
   expect(h.client.get("ds_a")?.settings).toEqual({ memoryEnabled: true, outputStyle: "learning" })
+})
+
+describe("design group directory", () => {
+  const group = {
+    id: "g", title: "分组", createdAt: 1, updatedAt: 2, sortOrder: 1, pinned: false,
+    defaultDesignSystemId: null, defaultWorkspaceParentPath: null, defaultModelId: null,
+    defaultRequirementContext: null, defaultOutputMode: "html" as const,
+    childCount: 0, runningCount: 0, approvalCount: 0, unreadCount: 0, lastActivityAt: 2
+  }
+  type Directory = Awaited<ReturnType<NonNullable<DesignSessionApi["listGroups"]>>>
+  function grouped() {
+    const h = fixture()
+    let groups!: (event: Directory) => void
+    h.api.onGroupsChanged = vi.fn(callback => { groups = callback; return () => {} })
+    h.api.listGroups = vi.fn(async () => ({ revision: 1, groups: [group] }))
+    return { ...h, groups: (event: Directory) => groups(event) }
+  }
+
+  it("subscribes to both streams before either fetch, then migrates without reviving deleted records", async () => {
+    const h = grouped()
+    const deferred = Promise.withResolvers<Directory>()
+    vi.mocked(h.api.listGroups!).mockReturnValue(deferred.promise)
+    const seed = snapshot(1, "legacy")
+    vi.mocked(h.api.migrate).mockResolvedValue([seed.meta])
+    const init = h.client.initialize([seed])
+    for (const subscribe of [h.api.onGroupsChanged, h.api.onChange]) {
+      expect(subscribe).toHaveBeenCalledBefore(vi.mocked(h.api.list))
+      expect(subscribe).toHaveBeenCalledBefore(vi.mocked(h.api.listGroups!))
+    }
+    const live = { revision: 3, groups: [{ ...group, title: "改名" }] }
+    const listener = vi.fn()
+    h.client.onGroupsChanged(listener)
+    h.groups(live)
+    h.groups(live)
+    h.change({ id: seed.id, seq: 2, meta: seed.meta, deleted: true })
+    deferred.resolve({ revision: 1, groups: [group] })
+    await init
+    expect(listener).toHaveBeenCalledOnce()
+    expect(h.api.migrate).toHaveBeenCalledWith([seed])
+    expect(h.client.listGroups()[0].title).toBe("改名")
+    expect(h.client.list()).toEqual([])
+  })
+
+  it("keeps live rows when migration returns an earlier directory after hydration", async () => {
+    const h = grouped()
+    const old = snapshot(1, "旧记录")
+    const legacy = snapshot(1, "迁移记录", "ds_b")
+    vi.mocked(h.api.list).mockImplementation(async () => {
+      h.emit(snapshot(5, "实时更新"))
+      return [old.meta]
+    })
+    vi.mocked(h.api.migrate).mockResolvedValue([old.meta, legacy.meta])
+    await h.client.initialize([legacy])
+    expect(h.client.list().map(item => item.title)).toEqual(["实时更新", "迁移记录"])
+  })
+
+  it("retries a failed subscription even if a just-created snapshot is cached", async () => {
+    const h = grouped()
+    await h.client.initialize([])
+    const seed = snapshot(1, "新设计")
+    h.client.ingest(seed)
+    vi.mocked(h.api.open).mockRejectedValueOnce(new Error("读取失败"))
+    await expect(h.client.open(seed.id)).rejects.toThrow("读取失败")
+    await h.client.open(seed.id)
+    expect(h.api.open).toHaveBeenCalledTimes(2)
+  })
+
+  it("merges matching metadata without touching state, and derives live counts from the index", async () => {
+    const h = grouped()
+    await h.client.initialize([])
+    const original = await h.client.open("ds_a")
+    const change: DesignSessionChange = { id: original.id, seq: 2, baseSeq: 1, metadataOnly: true,
+      meta: { ...original.meta, groupId: "g", generationState: "waiting_approval", pinned: true, unread: true } }
+    const listener = vi.fn()
+    h.client.subscribe(listener)
+    h.change(change)
+    h.change(change)
+    expect(listener).toHaveBeenCalledOnce()
+    expect(h.client.get(original.id)?.state).toBe(original.state)
+    expect(h.client.listGroups()[0]).toMatchObject({ childCount: 1, approvalCount: 1, unreadCount: 1, runningCount: 0 })
+    h.change({ ...change, seq: 3, baseSeq: 2, lastSeenSeq: 2,
+      meta: { ...change.meta, unread: false, generationState: "generating" } })
+    expect(h.client.get(original.id)).toMatchObject({ seq: 3, lastSeenSeq: 2, meta: { pinned: true } })
+    expect(h.client.listGroups()[0]).toMatchObject({ runningCount: 1, unreadCount: 0, approvalCount: 0 })
+    expect(h.api.open).toHaveBeenCalledOnce()
+  })
+
+  it("updates the index on a metadata gap and refetches only the active snapshot", async () => {
+    const h = grouped()
+    await h.client.initialize([])
+    const original = await h.client.open("ds_a")
+    const latest = snapshot(6, "完整状态")
+    latest.meta.groupId = "g"
+    const next = Promise.withResolvers<DesignSessionSnapshot>()
+    vi.mocked(h.api.open).mockReturnValueOnce(next.promise)
+    h.change({ id: original.id, seq: 6, baseSeq: 5, metadataOnly: true, meta: latest.meta })
+    expect(h.client.get(original.id)?.seq).toBe(1)
+    expect(h.client.list()[0].groupId).toBe("g")
+    h.change({ id: "ds_b", seq: 7, baseSeq: 6, metadataOnly: true, meta: { ...latest.meta, id: "ds_b" } })
+    expect(h.api.open).toHaveBeenCalledTimes(2)
+    next.resolve(latest)
+    await next.promise
+    expect(h.client.get(original.id)?.state).toBe(latest.state)
+  })
+
+  it("ignores late membership and rename replies, including a group deleted in another window", async () => {
+    const h = grouped()
+    await h.client.initialize([])
+    const original = await h.client.open("ds_a")
+    const move = Promise.withResolvers<typeof original.meta>()
+    const rename = Promise.withResolvers<typeof group>()
+    h.api.setSessionGroup = vi.fn(() => move.promise)
+    h.api.renameGroup = vi.fn(() => rename.promise)
+    const moved = h.client.setSessionGroup({ id: original.id, groupId: "g" })
+    const renamed = h.client.renameGroup({ id: "g", title: "旧名称" })
+    await Promise.resolve()
+    expect(h.client.isPending("ds_a")).toBe(true)
+    expect(h.client.isPending("g")).toBe(true)
+    h.groups({ revision: 2, groups: [] })
+    h.emit(snapshot(5, "较新状态"))
+    move.resolve({ ...original.meta, groupId: "g" })
+    rename.resolve(group)
+    await Promise.all([moved, renamed])
+    expect(h.client.isPending("ds_a")).toBe(false)
+    expect(h.client.isPending("g")).toBe(false)
+    expect(h.client.listGroups()).toEqual([])
+    expect(h.client.list()[0].title).toBe("较新状态")
+    expect(h.client.get("ds_a")?.meta.groupId).toBeFalsy()
+    h.api.setSessionPinned = vi.fn(async () => { throw new Error("忙") })
+    await expect(h.client.setSessionPinned({ id: "ds_a", pinned: true })).rejects.toThrow("忙")
+    expect(h.client.isPending("ds_a")).toBe(false)
+  })
+
+  it("forwards cascade progress and preserves failed children and the group for retry", async () => {
+    const h = grouped()
+    let progress!: Parameters<NonNullable<DesignSessionApi["onGroupDeleteProgress"]>>[0]
+    h.api.onGroupDeleteProgress = callback => { progress = callback; return () => {} }
+    const listener = vi.fn()
+    const unsubscribe = h.client.onGroupDeleteProgress(listener)
+    await h.client.initialize([])
+    for (const id of ["ds_a", "ds_b"]) {
+      const s = snapshot(1, id, id)
+      s.meta.groupId = "g"
+      h.emit(s)
+    }
+    h.api.removeGroup = vi.fn(async () => {
+      progress({ requestId: "r", groupId: "g", sessionId: "ds_a", completed: 1, total: 2 })
+      return { deletedIds: ["ds_a"], remainingIds: ["ds_b"], failures: [{ id: "ds_b", reason: "忙" }], groupDeleted: false }
+    })
+    const result = await h.client.removeGroup({ id: "g", requestId: "r", mode: "delete-children" })
+    unsubscribe()
+    expect(listener).toHaveBeenCalledOnce()
+    h.emit(snapshot(9, "迟到", "ds_a"))
+    expect(result.failures[0].id).toBe("ds_b")
+    expect(h.client.list().map(item => item.id)).toEqual(["ds_b"])
+    expect(h.client.listGroups()[0].childCount).toBe(1)
+    expect(h.client.isPending("g")).toBe(false)
+  })
+})
+
+describe("window-local design drafts", () => {
+  it("snapshots group defaults without binding a requirement workspace and creates once on Send", async () => {
+    const { createDesignDraft, ensureDraftSession, hasDraftContent } = await import("../components/design/use-design-draft")
+    const { designRequirementSummary } = await import("../../../shared/design-requirement-context")
+    const h = fixture()
+    const group = {
+      id: "group-1", title: "账号", createdAt: 1, updatedAt: 1, sortOrder: 1, pinned: false,
+      defaultDesignSystemId: null, defaultWorkspaceParentPath: "/parent",
+      defaultModelId: "builtin:m", defaultOutputMode: "vector" as const,
+      defaultRequirementContext: { requirementId: "R-1", title: "登录", summary: "使用验证码" }
+    }
+    const draft = createDesignDraft(group)
+    group.defaultWorkspaceParentPath = "/changed"
+    draft.state.inputValue = "绘制登录页"
+    draft.settings = { memoryEnabled: true, outputStyle: "learning" }
+    expect(hasDraftContent(draft)).toBe(true)
+    expect(draft.candidateId).toBeUndefined()
+    expect(h.api.create).not.toHaveBeenCalled()
+    const summary = designRequirementSummary(draft.state.creationSelection)
+    expect(summary).toContain("使用验证码")
+    expect(summary).not.toContain("命名空间")
+    const first = ensureDraftSession(draft, null, h.client)
+    expect(ensureDraftSession(draft, null, h.client)).toBe(first)
+    await first
+    expect(h.api.create).toHaveBeenCalledOnce()
+    const seed = vi.mocked(h.api.create).mock.calls[0][0]
+    expect(seed).toMatchObject({
+      id: draft.candidateId, groupId: group.id, workspaceParentPath: "/parent",
+      initialSettings: draft.settings, meta: { kind: "prompt" },
+      state: { selectedModelId: "builtin:m", outputMode: "vector", inputValue: "绘制登录页" }
+    })
+    expect(seed.requirementWorkspace).toBeUndefined()
+    expect(h.api.start).not.toHaveBeenCalled()
+  })
+
+  it("reuses the candidate after an ambiguous create failure and keeps the unsent prompt", async () => {
+    const { createDesignDraft, ensureDraftSession } = await import("../components/design/use-design-draft")
+    const h = fixture()
+    const draft = createDesignDraft()
+    draft.state.inputValue = "保留内容"
+    vi.mocked(h.api.create).mockRejectedValueOnce(new Error("连接中断"))
+    await expect(ensureDraftSession(draft, null, h.client)).rejects.toThrow("连接中断")
+    expect(draft.state.inputValue).toBe("保留内容")
+    await ensureDraftSession(draft, null, h.client)
+    const requests = vi.mocked(h.api.create).mock.calls
+    expect(requests).toHaveLength(2)
+    expect(requests[0][0].id).toBe(requests[1][0].id)
+  })
+})
+
+describe("design workspace navigation", () => {
+  it("waits for a committing creation, allows leaving a pending blank canvas and keeps the latest destination", async () => {
+    vi.doMock("@/lib/store", () => ({ useAppStore: vi.fn() }))
+    const controller = await import("../components/design/use-design-workspace-controller")
+    vi.doUnmock("@/lib/store")
+    const { guardDesignNavigation, beginDesignCreation, registerDesignGuard, useDesignWorkspaceController } = controller
+    const go = vi.fn()
+    const release = beginDesignCreation()!
+    expect(beginDesignCreation()).toBeUndefined()
+    const first = guardDesignNavigation(() => go("first"))
+    const second = guardDesignNavigation(() => go("second"))
+    expect(go).not.toHaveBeenCalled()
+    release()
+    expect(await first).toBe(false)
+    expect(await second).toBe(true)
+    expect(go).toHaveBeenCalledExactlyOnceWith("second")
+    const draw = beginDesignCreation(false)!
+    const drawEpoch = useDesignWorkspaceController.getState().epoch
+    expect(await guardDesignNavigation(() => go("elsewhere"))).toBe(true)
+    expect(useDesignWorkspaceController.getState().epoch).toBeGreaterThan(drawEpoch)
+    draw()
+    const unregister = registerDesignGuard(async () => { throw new Error("未保存") })
+    expect(await guardDesignNavigation(() => go("blocked"))).toBe(false)
+    expect(go).not.toHaveBeenCalledWith("blocked")
+    expect(useDesignWorkspaceController.getState().error).toBe("未保存")
+    unregister()
+  })
+
+  it("preserves a window-local draft and clamps sidebar preferences while focusing search", async () => {
+    const { useDesignWorkspaceController: workspace, guardDesignNavigation } = await import("../components/design/use-design-workspace-controller")
+    const { target, setWidth, setCollapsed, focusDesignSearch } = workspace.getState()
+    expect(target.kind).toBe("draft")
+    if (target.kind !== "draft") throw new Error("expected draft")
+    target.draft.state.inputValue = "未发送"
+    setWidth(100)
+    expect(workspace.getState().designSidebarWidth).toBe(220)
+    setWidth(500)
+    setCollapsed(true)
+    focusDesignSearch()
+    expect(workspace.getState()).toMatchObject({ designSidebarWidth: 420, designSidebarCollapsed: false, searchFocus: 1 })
+    await guardDesignNavigation(() => {})
+    expect(workspace.getState().target).toBe(target)
+    expect(target.draft.state.inputValue).toBe("未发送")
+  })
 })

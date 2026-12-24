@@ -222,7 +222,12 @@ describe("background design conversations", () => {
       sourceInfo: { kind: "import_html" as const, label: "Hello" }, userMessage: "import", assistantMessage: "done"
     }
     project.mockImplementationOnce(() => { throw new Error("disk busy") })
-    const created = h.manager.commitImportedDesign("ds_a", { ...imported, titleOverride: "项目压缩包" })
+    const group = h.manager.createGroup({ title: "导入" })
+    const created = h.manager.commitImportedDesign("ds_a", { ...imported, titleOverride: "项目压缩包",
+      groupId: group.id, initialSettings: { memoryEnabled: true } })
+    expect(h.changes[0].snapshot).toMatchObject({
+      meta: { groupId: group.id }, settings: { memoryEnabled: true, outputStyle: "default" }
+    })
     expect(created.meta).toMatchObject({ title: "项目压缩包", titleOverride: "项目压缩包", sourceLabel: "Hello" })
     expect(h.manager.patch("ds_a", { messages: [{ role: "user", content: "继续编辑" }] }).meta.title).toBe("项目压缩包")
     expect(h.store.pendingProjections()).toEqual([{ id: "ds_a", revision: 1 }])
@@ -1279,7 +1284,7 @@ describe("background design conversations", () => {
     expect(write).toHaveBeenCalledOnce()
     expect(write.mock.calls[0][0]).toMatch(/^UPDATE design_sessions SET last_seen_seq/)
     expect(h.store.get("ds_a")).toMatchObject({
-      seq: before.seq, lastSeenSeq: before.seq, meta: { unread: false }, state: persistedBefore.state
+      seq: before.seq + 1, lastSeenSeq: before.seq, meta: { unread: false }, state: persistedBefore.state
     })
     expect(h.db.exec("SELECT payload FROM design_messages ORDER BY ordinal")).toEqual(history)
     h.manager.markRead("ds_a", before.seq - 1)
@@ -1934,14 +1939,120 @@ it("keeps design approvals ordered and ignores a late resolution for a different
   const h = harness()
   h.create()
   await h.start()
+  const group = h.manager.createGroup({ title: "审批" })
+  h.manager.setSessionGroup("ds_a", group.id)
   const runId = h.manager.get("ds_a").activeRunId!
   h.manager.approvalForRun("ds_a", runId, { _orchestratorRequestId: "commit", operation: "git_commit" })
   h.manager.approvalForRun("ds_a", runId, { _orchestratorRequestId: "push", operation: "git_push" })
   expect(h.manager.get("ds_a").state.pendingApproval?._orchestratorRequestId).toBe("commit")
+  expect(h.manager.listGroups().groups[0]).toMatchObject({ childCount: 1, approvalCount: 1, runningCount: 0, unreadCount: 1 })
   h.manager.approvalRemoved("unrelated-request")
   expect(h.manager.get("ds_a").state.pendingApproval?._orchestratorRequestId).toBe("commit")
   h.manager.approvalRemoved("commit")
   expect(h.manager.get("ds_a").state.pendingApproval?._orchestratorRequestId).toBe("push")
   h.manager.approvalRemoved("push")
   expect(h.manager.get("ds_a").state.pendingApproval).toBeNull()
+  expect(h.manager.listGroups().groups[0]).toMatchObject({ approvalCount: 0, runningCount: 1 })
+})
+
+describe("grouped design run state", () => {
+  it("applies every affected row to both caches before publishing metadata, including cold sessions", () => {
+    const publishGroups = vi.fn()
+    const h = harness({ publishGroups })
+    const group = h.manager.createGroup({ title: "一组" })
+    expect(publishGroups).toHaveBeenCalledWith({ revision: 1, groups: [expect.objectContaining({ childCount: 0 })] })
+    h.create("ds_a")
+    h.create("ds_b")
+    for (const id of ["ds_a", "ds_b"]) h.manager.setSessionGroup(id, group.id, null)
+    const previous = h.manager.get("ds_a")
+    const before = h.changes.length
+    const publish = h.deps.publish
+    h.deps.publish = change => {
+      for (const id of ["ds_a", "ds_b"]) {
+        expect(h.manager.getSummary(id).meta).toEqual(h.store.get(id)?.meta)
+        expect(h.manager.get(id)).toMatchObject({ seq: h.store.get(id)?.seq, meta: h.store.get(id)?.meta })
+      }
+      publish(change)
+    }
+    h.manager.reorderSession("ds_b", "ds_a")
+    expect(h.changes.slice(before)).toHaveLength(2)
+    expect(h.changes.at(-1)).toMatchObject({ id: "ds_a", baseSeq: previous.seq, seq: previous.seq + 1,
+      metadataOnly: true, meta: { groupId: group.id, groupPosition: 2 } })
+    expect(h.changes.at(-1)?.snapshot).toBeUndefined()
+    expect(h.manager.get("ds_a").state).toEqual(previous.state)
+    h.manager.dissolveGroup(group.id)
+    expect(h.manager.listGroups()).toEqual({ revision: 2, groups: [] })
+    expect(publishGroups).toHaveBeenLastCalledWith({ revision: 2, groups: [] })
+    const cold = new DesignRunManager(h.store, { ...h.deps, publish })
+    const reads = vi.spyOn(h.store, "get")
+    cold.setSessionPinned("ds_a", true)
+    expect(reads).not.toHaveBeenCalled()
+    expect(cold.get("ds_a").meta.pinned).toBe(true)
+  })
+
+  it("keeps a buffered run alive across promotion, pin, reorder, movement and dissolution", async () => {
+    const h = harness()
+    h.create()
+    h.create("ds_b")
+    const emit = await h.start()
+    emit({ type: "token", token: "草稿。" })
+    const request = { requestId: "upgrade", id: "ds_a", title: "产品" }
+    const group = h.manager.promoteSessionToGroup(request)
+    expect(h.manager.promoteSessionToGroup(request).id).toBe(group.id)
+    h.manager.setSessionGroup("ds_b", group.id)
+    h.manager.setSessionPinned("ds_b", true)
+    h.manager.setSessionPinned("ds_a", true)
+    h.manager.reorderSession("ds_a", "ds_b")
+    const before = h.manager.get("ds_a")
+    expect(h.manager.listGroups().groups[0]).toMatchObject({ childCount: 2, runningCount: 1 })
+    await vi.advanceTimersByTimeAsync(100)
+    const placement = { groupId: group.id, groupPosition: 1, pinned: true }
+    expect(h.changes.at(-1)).toMatchObject({ id: "ds_a", seq: before.seq + 1, meta: placement,
+      snapshot: { activeRunId: before.activeRunId, meta: placement } })
+    expect(h.store.get("ds_a")?.state.messages.at(-1)?.executionEvents?.[0].content).toContain("草稿")
+    expect(h.manager.listGroups().groups[0].unreadCount).toBe(1)
+    const read = h.manager.get("ds_a").seq
+    h.manager.markRead("ds_a", read)
+    expect(h.changes.at(-1)).toMatchObject({ metadataOnly: true, baseSeq: read, seq: read + 1,
+      lastSeenSeq: read, meta: { unread: false, ...placement } })
+    expect(h.manager.listGroups().groups[0].unreadCount).toBe(0)
+    emit({ type: "token", token: "继续" })
+    h.manager.setSessionGroup("ds_a", null, group.id)
+    h.manager.setSessionGroup("ds_a", group.id, null)
+    h.manager.dissolveGroup(group.id)
+    emit({ type: "done", html: "<html><body>完成</body></html>" })
+    expect(h.store.get("ds_a")).toMatchObject({ activeRunId: null, lastSeenSeq: read,
+      meta: { groupId: null, groupPosition: 0, pinned: true }, state: { generationState: "done" } })
+    expect(h.manager.get("ds_a").meta).toEqual(h.store.get("ds_a")?.meta)
+    h.finishes.get("request-a")!()
+  })
+
+  it("overlays SQLite membership and the current sequence on an old full snapshot", () => {
+    const h = harness()
+    const stale = h.create()
+    const group = h.manager.createGroup({ title: "new" })
+    h.manager.setSessionGroup(stale.id, group.id)
+    h.manager.setSessionPinned(stale.id, true)
+    const current = h.manager.get(stale.id)
+    const result = h.manager["commit"](stale, [{ type: "edited" }])
+    expect(result).toMatchObject({ seq: current.seq + 1, meta: { groupId: group.id, pinned: true, groupPosition: 1 } })
+    expect(h.manager.getSummary(stale.id).meta).toEqual(result.meta)
+    expect(h.changes.at(-1)?.snapshot?.meta).toEqual(result.meta)
+    expect(h.store.get(stale.id)?.meta).toEqual(result.meta)
+  })
+
+  it("validates initial settings and replays the original creation options after moving", () => {
+    const h = harness()
+    const group = h.manager.createGroup({ title: "Start" })
+    const seed = { id: "ds_first", meta: { id: "ds_first", title: "new", createdAt: 1, updatedAt: 1, pinned: true },
+      groupId: group.id, initialSettings: { outputStyle: "learning" as const }, workspacePath: null, state: createDesignState() }
+    expect(() => h.manager.create({ ...seed, initialSettings: { memoryEnabled: 1 as never } })).toThrow("设置")
+    expect(h.manager.create(seed)).toMatchObject({ meta: { groupId: group.id, pinned: false },
+      settings: { outputStyle: "learning", memoryEnabled: false } })
+    h.manager.setSessionGroup(seed.id, null)
+    expect(h.manager.create(seed).meta.groupId).toBeNull()
+    expect(() => h.manager.create({ ...seed, groupId: null })).toThrow("参数不同")
+    expect(() => h.manager.create({ ...seed, initialSettings: {} })).toThrow("参数不同")
+    expect(h.store.get(seed.id)?.settings?.outputStyle).toBe("learning")
+  })
 })

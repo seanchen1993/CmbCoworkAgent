@@ -1,20 +1,36 @@
-import { defaultSplitOptions, type CanvasBoardSelection } from "../../../../shared/design-canvas-split"
+import {
+  defaultSplitOptions,
+  type CanvasBoardSelection
+} from "../../../../shared/design-canvas-split"
 import { DesignSplitPreview, type SplitPage } from "./DesignSplitPreview"
 import { REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL } from "../../../../shared/requirement-design-review"
-import { DesignToRequirementDialog, type RequirementDesignSelection } from "./DesignToRequirementDialog"
+import {
+  DesignToRequirementDialog,
+  type RequirementDesignSelection
+} from "./DesignToRequirementDialog"
 import { DesignSystemConstraintsDialog } from "./DesignSystemConstraintsDialog"
 import { AgentGitCommitDialog } from "../chat/AgentGitCommitDialog"
 import { useDesignApprovalPresentation } from "./use-design-approval-presentation"
 import { DesignConversationSettings } from "./DesignConversationSettings"
 import { useYoloMode } from "../chat/use-yolo-mode"
-import { PIXSO_LIMITS, type CanvasPixsoImportStage } from "../../../../shared/design-canvas-pixso-ipc"
+import {
+  PIXSO_LIMITS,
+  type CanvasPixsoImportStage
+} from "../../../../shared/design-canvas-pixso-ipc"
 import { DesignCanvasHost } from "./DesignCanvasHost"
 import { DesignCodegenEntry } from "./codegen/DesignCodegenEntry"
 import { blockDesignCanvas } from "@/lib/design-canvas-visibility"
-import { validateDesignTitle } from "../../../../shared/design-title"
+import { defaultImportTitle, validateDesignTitle } from "../../../../shared/design-title"
 import { canvasComposerPrompt } from "../../../../shared/canvas-composer"
-import { DESIGN_CONVERSION_HTML_MAX_BYTES, type CanvasImportStageSummary, type CanvasAttachment } from "../../../../shared/design-canvas"
-import { DESIGN_PAGE_ASSET_MAX_FILES, type DesignPageAssetRef } from "../../../../shared/design-assets"
+import {
+  DESIGN_CONVERSION_HTML_MAX_BYTES,
+  type CanvasImportStageSummary,
+  type CanvasAttachment
+} from "../../../../shared/design-canvas"
+import {
+  DESIGN_PAGE_ASSET_MAX_FILES,
+  type DesignPageAssetRef
+} from "../../../../shared/design-assets"
 import { DesignPageAssetChips } from "./DesignPageAssetChips"
 import { designPageAssetRequest } from "./session-client"
 import {
@@ -25,10 +41,15 @@ import {
 } from "@/lib/design-preview-preparation"
 import { ensureEditMode } from "../../../../shared/design-legacy-edit-mode"
 import type { DesignImportResult } from "../../../../shared/design-url-import"
-import { describeCanvasImport, formatBrowserPageConfirmationError, type BrowserImportTarget, type CanvasImportFeedback } from "@/lib/browser-page-confirmation"
+import {
+  describeCanvasImport,
+  formatBrowserPageConfirmationError,
+  type BrowserImportTarget,
+  type CanvasImportFeedback
+} from "@/lib/browser-page-confirmation"
 import { snapshotDesignConversionPreview } from "../../../../shared/design-conversion-preview"
 import { isSingleDesignVariant } from "../../../../shared/design-variation-policy"
-import { withDesignSessionOrder } from "../../../../shared/design-session-order"
+import { defaultSession, loadSessionById, makeTabState } from "./design-session-bootstrap"
 import React, { useState, useRef, useCallback, useEffect, useLayoutEffect } from "react"
 import { v4 as uuid } from "uuid"
 import { ChevronDown, Folder, LayoutTemplate, Move, Redo2, Undo2, X } from "lucide-react"
@@ -37,17 +58,50 @@ import { buildDesignVariationDocument } from "@/lib/design-variation-document"
 import { getDesignPreviewViewportStyle } from "@/lib/design-preview-viewport"
 import { designElementAtPoint, designRectInPage, previewDocuments } from "@/lib/design-frame-dom"
 import {
-  CAPTURE_FRAME_PREVIEW_ATTRIBUTE, frameNodeId, splitFrameNodeId
+  CAPTURE_FRAME_PREVIEW_ATTRIBUTE,
+  frameNodeId,
+  splitFrameNodeId
 } from "../../../../shared/design-captured-frame"
 import { useAppStore } from "@/lib/store"
 import {
-  loadActiveRequirementDesignEntry, repairLocalRequirementDesignRoots, updateRequirementDesignWorkspace
+  loadActiveRequirementDesignEntry,
+  repairLocalRequirementDesignRoots,
+  updateRequirementDesignWorkspace
 } from "@/lib/requirement-design-entry"
-import { useRequirementProductStore } from "@/lib/requirement-product-store"
+import { DesignDraftWorkspace, DesignDraftSettings } from "./DesignDraftWorkspace"
+import { DesignGroupOverview, GroupTitle } from "./DesignGroupOverview"
+import { CanvasInsertMenu, DesignImportMenu, DesignWorkspaceHeader } from "./DesignWorkspaceHeader"
+import type { DesignDirectory } from "./DesignSidebarItem"
+import { canUseCanvasAttachments } from "./can-use-canvas-attachments"
+import {
+  beginDesignCreation,
+  confirmLeavingDesignImport,
+  finishDesignDraft,
+  guardDesignNavigation,
+  newDesignDraft,
+  reassignDraft,
+  registerDesignGuard,
+  reportDesignError,
+  resumeDraft,
+  showDesignSession,
+  useDesignWorkspaceController,
+  type DesignEntryIntent,
+  type DesignTarget
+} from "./use-design-workspace-controller"
 // 需求详情进入设计模式的适配逻辑集中在独立 Hook，避免侵入设计器主体流程。
-import { useRequirementDesignEntry, type RequirementWorkspacePrompt } from "./use-requirement-design-entry"
+import {
+  useRequirementDesignEntry,
+  type RequirementWorkspacePrompt
+} from "./use-requirement-design-entry"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from "@/components/ui/dialog"
 import { usePersistentRequirementDesignEntry } from "./use-persistent-requirement-design-entry"
 import { CodeModal } from "./CodeModal"
 import { CustomModelDialog } from "../chat/CustomModelDialog"
@@ -73,17 +127,28 @@ import {
   type ResolvedDrawNote,
   type ResolvedDrawStroke
 } from "./DesignDraw"
-import { DesignGallery, type DesignGalleryPosition } from "./DesignGallery"
 import { DesignAttachmentMenu } from "./DesignAttachmentMenu"
-import { CanvasFigImportModal, CanvasPixsoImportModal, ExportDesignModal, ImportPackageEntryModal, type CanvasImportChoice, type LocalImportTarget } from "./DesignModals"
-import { DesignCreationPage } from "./DesignCreationPage"
 import {
-  insertImportedDom, useDesignBrowserImport, type CanvasDomInsertAttempt, type DesignBrowserImportOrigin,
+  CanvasFigImportModal,
+  CanvasPixsoImportModal,
+  ExportDesignModal,
+  ImportPackageEntryModal,
+  type CanvasImportChoice,
+  type LocalImportTarget
+} from "./DesignModals"
+import {
+  insertImportedDom,
+  useDesignBrowserImport,
+  type CanvasDomInsertAttempt,
+  type DesignBrowserImportOrigin,
   type DesignBrowserImportStrategies
 } from "./use-design-browser-import"
-import { DesignSystemLibraryDialog, type DesignSystemLibraryMode } from "./DesignSystemLibraryDialog"
+import {
+  DesignSystemLibraryDialog,
+  type DesignSystemLibraryMode
+} from "./DesignSystemLibraryDialog"
 import { DesignMarketOverlay } from "./market/DesignMarketOverlay"
-import { DesignWorkspaceLayout } from "./DesignWorkspaceLayout"
+import { DesignDraftPreservedBanner, DesignWorkspaceLayout } from "./DesignWorkspaceLayout"
 import { DesignTemplateDialog } from "./DesignTemplateDialog"
 import { designSystemKey, isTemplateVisible } from "../../../../shared/design-template"
 import type { DesignPageTemplate } from "./use-design-template-selection"
@@ -101,7 +166,15 @@ import {
   findDesignCatalogModel,
   normalizeDesignModelId
 } from "../../../../shared/design-model-selection"
-import { isChatImagePath, skippedDocumentImagesNotice } from "../../../../shared/file-attachment"
+import {
+  DESIGN_LAST_MODEL_KEY,
+  DESIGN_MAX_ATTACHMENTS_DISPLAY,
+  emptySelection,
+  getLastModelId,
+  hasDraftContent,
+  selectDesignAttachments,
+  useDesignDraft
+} from "./use-design-draft"
 import {
   designVectorConstraint,
   firstDesignRunKind,
@@ -115,6 +188,7 @@ import {
 import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import type {
   DesignAssetPreviewTicket,
+  DesignPackageBatchDestination,
   DesignPackageStageResult
 } from "../../../../shared/design-package"
 import {
@@ -135,7 +209,6 @@ import { stripDesignHostRuntime } from "../../../../shared/design-node-ids"
 import { shouldUseDesignPatch, type DesignPatchTarget } from "../../../../shared/design-patch"
 import type {
   AnswerValue,
-  ChatTab,
   CommentItem,
   DesignContextSyncResult,
   DesignCreationSelection,
@@ -153,17 +226,14 @@ import type {
   AnchoredDrawPoint,
   ElementStyles,
   FileAttachment,
-  FloatingPanelPosition,
-  Message,
   MessageAttachment,
   ModelOption,
-  RightPanelTab,
   SessionMeta,
   SkillInfo,
   TabState,
   VariationItem
 } from "./types"
-import { SINGLE_DESIGN_TAB_ID, SINGLE_DESIGN_TAB_LABEL } from "./types"
+import { SINGLE_DESIGN_TAB_ID } from "./types"
 
 function getPathName(filePath: string | null): string {
   if (!filePath) return ""
@@ -226,47 +296,6 @@ function getTemplateModeLabel(mode: string | undefined): string {
   return mode || "技能"
 }
 
-function getDesignSystemGroupLabel(label: string | null | undefined): string {
-  switch (label) {
-    case "Core":
-      return "核心"
-    case "AI & LLM Platforms":
-      return "AI 与大模型平台"
-    case "Backend, Database & DevOps":
-      return "后端、数据库与 DevOps"
-    case "Design & Creative Tools":
-      return "设计与创作工具"
-    case "Developer Tools & IDEs":
-      return "开发工具与 IDE"
-    case "E-commerce & Retail":
-      return "电商与零售"
-    case "Fintech & Crypto":
-      return "金融科技与加密"
-    case "Media & Consumer Tech":
-      return "媒体与消费科技"
-    case "Productivity & SaaS":
-      return "效率工具与 SaaS"
-    case "Automotive":
-      return "汽车"
-    default:
-      return label?.trim() || "其他"
-  }
-}
-
-const DESIGN_SYSTEM_DISPLAY_ORDER = new Map<string, number>([
-  ["wplus", 0],
-  ["wealth", 1]
-])
-
-function compareDesignSystemsForDisplay(a: DesignSystemInfo, b: DesignSystemInfo): number {
-  const aPinned = DESIGN_SYSTEM_DISPLAY_ORDER.get(a.id)
-  const bPinned = DESIGN_SYSTEM_DISPLAY_ORDER.get(b.id)
-  if (aPinned !== undefined || bPinned !== undefined) {
-    return (aPinned ?? Number.MAX_SAFE_INTEGER) - (bPinned ?? Number.MAX_SAFE_INTEGER)
-  }
-  return a.name.localeCompare(b.name, "zh-CN")
-}
-
 function getSessionKindLabel(
   kind: DesignSessionKind | DesignSourceInfo["kind"] | undefined
 ): string {
@@ -279,57 +308,6 @@ function getSessionKindLabel(
       return "原型导入"
     default:
       return "新设计"
-  }
-}
-
-function makeTabState(): TabState {
-  return {
-    messages: [],
-    html: "",
-    sourceInfo: null,
-    generationState: "idle",
-    questions: [],
-    answers: {},
-    originalPrompt: "",
-    rightTab: "design",
-    variations: [],
-    activeVariationId: null,
-    tweaksOn: false,
-    activeMode: null,
-    zoom: 100,
-    inputValue: "",
-    comments: [],
-    annotationHistory: [],
-    draftComment: null,
-    activeCommentId: null,
-    drawStrokes: [],
-    drawElementHints: [],
-    drawNotes: [],
-    draftDrawNote: null,
-    drawToolMode: "draw",
-    iframeScrollX: 0,
-    iframeScrollY: 0,
-    iframeContentWidth: 0,
-    iframeContentHeight: 0,
-    editModeAvailable: false,
-    selectedElement: null,
-    attachedImage: null,
-    selectedModelId: getLastModelId(), // default to last-used model
-    reloadKey: 0,
-    selectedSkill: null,
-    selectedDesignSystemId: null,
-    codeContext: null,
-    designLink: null,
-    attachedFiles: null,
-    retryPrompt: null,
-    retryIsIteration: false,
-    retryCleanMsg: null,
-    retrySkill: null,
-    artifactPath: null,
-    artifactMetadata: null,
-    variationPanelPosition: null,
-    apiHistory: [],
-    pendingApproval: null
   }
 }
 
@@ -364,16 +342,23 @@ function designComposerPrompt(state: TabState, input = state.inputValue): string
     if (prompt) return prompt
   } else {
     if (state.attachedPageAssets?.length) return "请将所附页面图片放到合适位置。"
-    if (state.attachedFiles?.some((file) => file.sourceUrl)) return "请参考链接页面，生成可编辑设计。"
+    if (state.attachedFiles?.some((file) => file.sourceUrl))
+      return "请参考链接页面，生成可编辑设计。"
     if (state.attachedImage) return "请参考截图，生成改进版设计。"
   }
   if (!needsDesignBrief(state)) return ""
   const { template, requirement } = state.creationSelection ?? {}
-  if (state.attachedFiles?.length || state.codeContext?.some((file) => file.content.trim()) ||
-    (requirement?.mode === "select" && requirement.requirement))
+  if (
+    state.attachedFiles?.length ||
+    state.codeContext?.some((file) => file.content.trim()) ||
+    (requirement?.mode === "select" && requirement.requirement)
+  )
     return "请根据所附参考资料创建设计。"
   const skill = normalizeDesignSkillReference(state.selectedSkill)
-  if (skill?.source === "template" || (template?.mode !== "none" && (template?.html?.trim() || template?.package)))
+  if (
+    skill?.source === "template" ||
+    (template?.mode !== "none" && (template?.html?.trim() || template?.package))
+  )
     return "请根据所选模板创建设计。"
   if (skill) return "请使用所选技能创建设计。"
   return state.selectedDesignSystemId?.trim() ? "请根据所选设计系统创建设计。" : ""
@@ -394,15 +379,20 @@ function canChangeDesignSystem(state: TabState | undefined): boolean {
 type LocalPackageImport = {
   requestId: string
   stageId?: string
-  source: "gallery" | "session" | "insert"
+  source: "draft" | "session" | "insert"
   sessionId: string | null
   epoch: number
   startWorkspace: string | null
   workspace?: string
   designSystemId: string | null
   committing?: boolean
-  canvasJob?: { id: string; entryPath: string; feedback?: CanvasImportFeedback; stopProgress?: () => void } &
-    CanvasDomInsertAttempt
+  batch?: { entryPaths: string[]; destination: DesignPackageBatchDestination }
+  canvasJob?: {
+    id: string
+    entryPath: string
+    feedback?: CanvasImportFeedback
+    stopProgress?: () => void
+  } & CanvasDomInsertAttempt
 }
 
 type HtmlCanvasConversion = {
@@ -476,7 +466,10 @@ function hydrateTabStateHtml(state: TabState, html: string): TabState {
       state.activeVariationId && variations.some((v) => v.id === state.activeVariationId)
         ? state.activeVariationId
         : (variations[0]?.id ?? null),
-    reloadKey: state.assetBackedPreview || state.appliedPatch?.mode === "live" ? state.reloadKey : state.reloadKey + 1
+    reloadKey:
+      state.assetBackedPreview || state.appliedPatch?.mode === "live"
+        ? state.reloadKey
+        : state.reloadKey + 1
   }
 }
 
@@ -533,15 +526,29 @@ async function saveDesignArtifactForTab(
   const api = window.api.design
   const artifactMetadata = metadata as Record<string, unknown>
   const client = getDesignSessionClient()
-  const sessionId = artifactId.endsWith("_design-main") ? artifactId.slice(0, -"_design-main".length) : undefined
+  const sessionId = artifactId.endsWith("_design-main")
+    ? artifactId.slice(0, -"_design-main".length)
+    : undefined
   const snapshot = sessionId ? client.get(sessionId) : undefined
-  const workspaceGuard = snapshot && { sessionId: snapshot.id, expectedWorkspaceRevision: snapshot.workspaceRevision ?? 0 }
+  const workspaceGuard = snapshot && {
+    sessionId: snapshot.id,
+    expectedWorkspaceRevision: snapshot.workspaceRevision ?? 0
+  }
   const existing = existingArtifactPath
-    ? await api.saveArtifactFile(existingArtifactPath, html, workspacePath, artifactMetadata, workspaceGuard).catch(() => null)
+    ? await api
+        .saveArtifactFile(
+          existingArtifactPath,
+          html,
+          workspacePath,
+          artifactMetadata,
+          workspaceGuard
+        )
+        .catch(() => null)
     : null
-  const result = existing?.success && existing.filePath
-    ? existing
-    : await api.saveArtifact(artifactId, html, workspacePath, artifactMetadata, workspaceGuard)
+  const result =
+    existing?.success && existing.filePath
+      ? existing
+      : await api.saveArtifact(artifactId, html, workspacePath, artifactMetadata, workspaceGuard)
   if (!result.success || !result.filePath) throw new Error(result.error || "保存设计文件失败")
   if (!(await api.storeHtml(artifactId, html)).ok) throw new Error("保存设计 HTML 失败")
   if (sessionId) {
@@ -754,7 +761,9 @@ function buildElementSelector(element: Element): string {
     part += className
     const parent: Element | null = current.parentElement
     if (parent) {
-      const siblings = Array.from(parent.children).filter((child) => child.tagName === current?.tagName)
+      const siblings = Array.from(parent.children).filter(
+        (child) => child.tagName === current?.tagName
+      )
       if (siblings.length > 1) part += `:nth-of-type(${siblings.indexOf(current) + 1})`
     }
     parts.unshift(part)
@@ -770,12 +779,15 @@ function getPointAnchor(doc: Document | null, point: DrawPoint): DesignElementAn
   if (!element) return undefined
   const rect = designRectInPage(doc, element.ownerDocument, element.getBoundingClientRect())
   if (!rect || rect.width <= 0 || rect.height <= 0) return undefined
-  const frameId = element.ownerDocument.defaultView?.frameElement?.getAttribute(CAPTURE_FRAME_PREVIEW_ATTRIBUTE)
+  const frameId = element.ownerDocument.defaultView?.frameElement?.getAttribute(
+    CAPTURE_FRAME_PREVIEW_ATTRIBUTE
+  )
   const nodeId = element.getAttribute("data-design-node")
   if (frameId && !nodeId) return undefined
   return {
     nodeId: nodeId ? (frameId ? frameNodeId(frameId, nodeId) : nodeId) : undefined,
-    sectionId: element.closest("[data-design-section]")?.getAttribute("data-design-section") || undefined,
+    sectionId:
+      element.closest("[data-design-section]")?.getAttribute("data-design-section") || undefined,
     artifactRevision: Number(doc.documentElement.dataset.designArtifactRevision ?? 0),
     selector: buildElementSelector(element),
     tagName: element.tagName.toLowerCase(),
@@ -804,7 +816,8 @@ function getDominantPointAnchor(
 
   const counts = new Map<string, { anchor: DesignElementAnchor; count: number }>()
   for (const anchor of anchors) {
-    const key = anchor.nodeId || anchor.selector || anchor.label || `${anchor.tagName}:${anchor.text ?? ""}`
+    const key =
+      anchor.nodeId || anchor.selector || anchor.label || `${anchor.tagName}:${anchor.text ?? ""}`
     const current = counts.get(key)
     counts.set(key, { anchor, count: (current?.count ?? 0) + 1 })
   }
@@ -817,14 +830,20 @@ function resolveAnchorElement(
   anchor: DesignElementAnchor | undefined
 ): Element | null {
   if (!doc?.documentElement || !anchor?.selector) return null
-  if (anchor.artifactRevision !== undefined && anchor.artifactRevision !== Number(doc.documentElement.dataset.designArtifactRevision ?? 0)) return null
+  if (
+    anchor.artifactRevision !== undefined &&
+    anchor.artifactRevision !== Number(doc.documentElement.dataset.designArtifactRevision ?? 0)
+  )
+    return null
   const scoped = splitFrameNodeId(anchor.nodeId)
   if (scoped) {
     const child = previewDocuments(doc).find((entry) => entry.frameId === scoped.frameId)?.doc
     return child?.querySelector(`[data-design-node="${CSS.escape(scoped.nodeId)}"]`) ?? null
   }
   if (anchor.nodeId) {
-    const stable = [...doc.querySelectorAll("[data-design-node]")].find((element) => element.getAttribute("data-design-node") === anchor.nodeId)
+    const stable = [...doc.querySelectorAll("[data-design-node]")].find(
+      (element) => element.getAttribute("data-design-node") === anchor.nodeId
+    )
     if (stable) return stable
   }
   try {
@@ -916,190 +935,8 @@ function getAnchoredElementSummary(anchor: DesignElementAnchor | undefined): str
     .join("；")
 }
 
-// File attachment limits — mirrors ChatContainer
-const DESIGN_MAX_ATTACHMENTS_DISPLAY = 3
-const DESIGN_MAX_TOTAL_ATTACHMENT_CHARS = 24_000
-
-// Last-used model persistence
-const DESIGN_LAST_MODEL_KEY = "design_last_model_id"
-function getLastModelId(): string | null {
-  try {
-    return normalizeDesignModelId(localStorage.getItem(DESIGN_LAST_MODEL_KEY))
-  } catch {
-    return null
-  }
-}
-
-// ─────────────────────────────────────────────────────────
-// Session persistence — localStorage
-// ─────────────────────────────────────────────────────────
-const DESIGN_STORAGE_KEY = "design_session_v2"
-
-type PersistedTabState = {
-  messages: Message[]
-  html: string
-  sourceInfo?: DesignSourceInfo | null
-  variations: Array<{ id: string; label: string; html: string }>
-  activeVariationId: string | null
-  selectedModelId: string | null
-  tweaksOn: boolean
-  zoom: number
-  comments: CommentItem[]
-  drawStrokes?: DrawStroke[]
-  annotationHistory?: TabState["annotationHistory"]
-  drawElementHints?: DrawElementHint[]
-  drawNotes?: DrawNote[]
-  drawToolMode?: DrawToolMode
-  codeContext: Array<{ filename: string; content: string }> | null
-  designLink: string | null
-  selectedDesignSystemId?: string | null
-  rightTab: RightPanelTab
-  apiHistory?: Array<{ role: "user" | "assistant"; content: string }>
-  artifactPath?: string | null
-  artifactMetadata?: DesignArtifactMetadata | null
-  variationPanelPosition?: FloatingPanelPosition | null
-}
-
-interface PersistedSession {
-  chatTabs: ChatTab[]
-  activeTabId: string
-  tabStates: Record<string, PersistedTabState>
-}
-
-function sanitizePersistedMessages(messages: Message[]): Message[] {
-  return messages
-    .filter((message) => {
-      return !(
-        message.role === "assistant" &&
-        message.isStreaming &&
-        !message.content.trim() &&
-        !message.reasoning?.trim() &&
-        !message.executionEvents?.length
-      )
-    })
-    .map((message) => {
-      if (message.role !== "assistant") return message
-      return {
-        ...message,
-        isStreaming: false,
-        modelRetry: null
-      }
-    })
-}
-
-function deserializeTs(p: PersistedTabState): TabState {
-  return {
-    ...makeTabState(),
-    ...p,
-    selectedModelId: normalizeDesignModelId(p.selectedModelId),
-    messages: sanitizePersistedMessages(p.messages ?? []),
-    sourceInfo: p.sourceInfo ?? null,
-    drawStrokes: p.drawStrokes ?? [],
-    drawElementHints: p.drawElementHints ?? [],
-    drawNotes: p.drawNotes ?? [],
-    drawToolMode: p.drawToolMode ?? "draw",
-    selectedDesignSystemId: p.selectedDesignSystemId ?? null,
-    apiHistory: p.apiHistory ?? [],
-    artifactPath: p.artifactPath ?? null,
-    artifactMetadata: p.artifactMetadata ?? null,
-    variationPanelPosition: p.variationPanelPosition ?? null,
-    generationState: "idle", // always reset — never restore mid-stream
-    activeMode: null,
-    inputValue: "",
-    reloadKey: 1 // non-zero so iframe loads on restore
-  }
-}
-
-function defaultSession() {
-  return {
-    chatTabs: [{ id: SINGLE_DESIGN_TAB_ID, label: SINGLE_DESIGN_TAB_LABEL }] as ChatTab[],
-    activeTabId: SINGLE_DESIGN_TAB_ID,
-    tabStates: { [SINGLE_DESIGN_TAB_ID]: makeTabState() } as Record<string, TabState>
-  }
-}
-
-function normalizeSingleTabSession(
-  session: ReturnType<typeof defaultSession>
-): ReturnType<typeof defaultSession> {
-  const preferredId =
-    (session.activeTabId && session.tabStates[session.activeTabId] && session.activeTabId) ||
-    session.chatTabs[0]?.id ||
-    Object.keys(session.tabStates)[0] ||
-    SINGLE_DESIGN_TAB_ID
-  const preferredState = session.tabStates[preferredId] ?? makeTabState()
-  return {
-    chatTabs: [{ id: SINGLE_DESIGN_TAB_ID, label: SINGLE_DESIGN_TAB_LABEL }],
-    activeTabId: SINGLE_DESIGN_TAB_ID,
-    tabStates: { [SINGLE_DESIGN_TAB_ID]: preferredState }
-  }
-}
-
 async function prepareHtmlForSrcDoc(html: string, htmlPath?: string | null): Promise<string> {
   return prepareDesignPreview(html, htmlPath ?? "")
-}
-
-// ── Per-session storage ───────────────────────────────────
-const SESSION_INDEX_KEY = "design_index_v1"
-const SESSION_LAST_KEY = "design_last_session"
-const sessionDataKey = (id: string) => `design_session_v2_${id}`
-
-function parsePersistedSession(raw: string): ReturnType<typeof defaultSession> {
-  const data: PersistedSession = JSON.parse(raw)
-  if (!Array.isArray(data.chatTabs) || !data.chatTabs.length || !data.activeTabId)
-    return defaultSession()
-  const restoredStates: Record<string, TabState> = {}
-  for (const [id, st] of Object.entries(data.tabStates ?? {})) {
-    restoredStates[id] = deserializeTs(st)
-  }
-  data.chatTabs.forEach((t) => {
-    if (!restoredStates[t.id]) restoredStates[t.id] = makeTabState()
-  })
-  return normalizeSingleTabSession({
-    chatTabs: data.chatTabs,
-    activeTabId: data.activeTabId,
-    tabStates: restoredStates
-  })
-}
-
-function loadSessionById(id: string): ReturnType<typeof defaultSession> {
-  try {
-    const managed = getDesignSessionClient().get(id)
-    if (managed)
-      return {
-        ...defaultSession(),
-        tabStates: { [SINGLE_DESIGN_TAB_ID]: structuredClone(managed.state) }
-      }
-    const raw = localStorage.getItem(sessionDataKey(id))
-    if (!raw) return defaultSession()
-    return parsePersistedSession(raw)
-  } catch {
-    return defaultSession()
-  }
-}
-
-function loadIndex(): SessionMeta[] {
-  try {
-    const raw = localStorage.getItem(SESSION_INDEX_KEY)
-    if (raw) return (JSON.parse(raw) as SessionMeta[]).map((meta) => withDesignSessionOrder(meta))
-
-    // ── One-time migration from old single-session format ──
-    const oldRaw = localStorage.getItem(DESIGN_STORAGE_KEY)
-    if (!oldRaw) return []
-    const data: PersistedSession = JSON.parse(oldRaw)
-    if (!data.chatTabs?.length) return []
-    const firstTabId = data.chatTabs[0]?.id ?? ""
-    const firstState = (data.tabStates ?? {})[firstTabId] as PersistedTabState | undefined
-    const firstMsg = firstState?.messages?.find((m) => m.role === "user")
-    const title = ((firstMsg?.content as string) ?? "").slice(0, 24) || "无标题设计"
-    const id = `ds_${uuid().slice(0, 8)}`
-    localStorage.setItem(sessionDataKey(id), oldRaw)
-    localStorage.setItem(SESSION_LAST_KEY, id)
-    const meta: SessionMeta = { id, title, createdAt: Date.now(), updatedAt: Date.now() }
-    localStorage.setItem(SESSION_INDEX_KEY, JSON.stringify([meta]))
-    return [meta]
-  } catch {
-    return []
-  }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -1284,39 +1121,38 @@ function injectIntoIframe(iframe: HTMLIFrameElement | null, script: string) {
 // ─────────────────────────────────────────────────────────
 
 export function DesignView({
-  initialScreen = "restore",
-  onListVisibilityChange
+  target,
+  directory,
+  showToast,
+  entryIntent,
+  conversationOpen,
+  onConversationOpenChange
 }: {
-  initialScreen?: "gallery" | "restore"
-  onListVisibilityChange?: (visible: boolean) => void
+  target: DesignTarget
+  directory: DesignDirectory
+  showToast: (message: string) => void
+  entryIntent: DesignEntryIntent
+  conversationOpen: boolean
+  onConversationOpenChange: (open: boolean) => void
 }): React.JSX.Element {
-  // ── Session / gallery state ───────────────────────────────
-  const [initialMarketCreate] = useState(() =>
-    useAppStore.getState().consumeDesignMarketPendingCreate()
+  const sessionIndex = directory.sessions
+  const currentSessionId = target.kind === "session" ? target.id : null
+  const draft = target.kind === "draft" ? target.draft : undefined
+  const groupId =
+    target.kind === "group"
+      ? target.id
+      : target.kind === "session"
+        ? target.groupId
+        : target.draft.groupId
+  const group = directory.groups.find((item) => item.id === groupId)
+  const isDraft = !!draft
+  const { update: updateDraft, ensureDraftSession } = useDesignDraft(draft)
+  const creating = useDesignWorkspaceController((state) => state.creating)
+  const [tabStates, setTabStates] = useState<Record<string, TabState>>(() =>
+    currentSessionId
+      ? loadSessionById(currentSessionId).tabStates
+      : { [SINGLE_DESIGN_TAB_ID]: draft?.state ?? makeTabState() }
   )
-  const designMarketCreateNonce = useAppStore((state) => state.designMarketCreateNonce)
-  const pendingProductNavigation = useRequirementProductStore.getState().navigation
-  const requirementDesignPending =
-    pendingProductNavigation?.target === "design" &&
-    (pendingProductNavigation.entries.length > 0 || Boolean(pendingProductNavigation.requirementWorkspace))
-  const [sessionIndex, setSessionIndex] = useState<SessionMeta[]>(() => loadIndex())
-  const [galleryPosition, setGalleryPosition] = useState<DesignGalleryPosition>()
-  const [currentSessionId, setSessionId] = useState<string | null>(
-    () =>
-      initialMarketCreate || initialScreen === "gallery" || requirementDesignPending
-        ? null
-        : localStorage.getItem(SESSION_LAST_KEY) ?? null
-  )
-
-  const [_init] = useState<ReturnType<typeof loadSessionById>>(() => {
-    if (initialMarketCreate || initialScreen === "gallery" || requirementDesignPending)
-      return defaultSession()
-    const sid = localStorage.getItem(SESSION_LAST_KEY)
-    return sid ? loadSessionById(sid) : defaultSession()
-  })
-
-  const [tabStates, setTabStates] = useState<Record<string, TabState>>(_init.tabStates)
-  const [sessionReady, setSessionReady] = useState(false)
   const [replaceableSession, setReplaceableSession] = useState<string | null>(null)
   const [readyCanvasSession, setReadyCanvasSession] = useState<string | null>(null)
   const [confirmingBrief, setConfirmingBrief] = useState<string | null>(null)
@@ -1330,6 +1166,7 @@ export function DesignView({
   } | null>(null)
   const [canvasBusy, setCanvasBusy] = useState(false)
   const canvasCreation = useRef<string | null>(null)
+  const groupCanvasRequest = useRef<{ key: string; id: string } | undefined>(undefined)
   const [defaultModelId, setDefaultModelId] = useState("")
   const [pixsoStage, setPixsoStage] = useState<CanvasPixsoImportStage | null>(null)
   const [pixsoProgress, setPixsoProgress] = useState<string | null>(null)
@@ -1337,7 +1174,7 @@ export function DesignView({
   const [pixsoCommitting, setPixsoCommitting] = useState(false)
   type PixsoImportOperation = {
     id: string
-    source: "gallery" | "session" | "insert"
+    source: "draft" | "session" | "insert"
     epoch: number
     startingWorkspace: string | null
     workspace?: string
@@ -1359,6 +1196,7 @@ export function DesignView({
     committing: boolean
   } | null>(null)
   const [sessionOpening, setSessionOpening] = useState(Boolean(currentSessionId))
+  const [openAttempt, setOpenAttempt] = useState(0)
   const [sessionLoadError, setSessionLoadError] = useState<string | null>(null)
   const [deniedPreviewPath, setDeniedPreviewPath] = useState<string | null>(null)
   const [reauthorizingPreview, setReauthorizingPreview] = useState(false)
@@ -1382,16 +1220,14 @@ export function DesignView({
     initialSystemId?: string | null
   }>({ open: false })
   const [catalogRevision, setCatalogRevision] = useState(0)
-  const [createDesignSystemId, setCreateDesignSystemId] = useState<string | null>(
-    () => initialMarketCreate?.systemLocalId ?? null
-  )
   const [activeSkillIndex, setActiveSkillIndex] = useState(0)
   const [workspacePath, setWorkspacePath] = useState<string | null>(null)
   const [workspaceNeedsMigration, setWorkspaceNeedsMigration] = useState(false)
-  const [workspaceParentPath, setWorkspaceParentPath] = useState<string>()
-  const [creatingPrompt, setCreatingPrompt] = useState(false)
+  const workspaceParentPath =
+    draft?.workspaceParentPath ??
+    (target.kind === "group" ? (group?.defaultWorkspaceParentPath ?? undefined) : undefined)
   // 记录当前需求入口，供需求模式顶部栏展示并手动回写 Manifest。
-  const [requirementEntry, setRequirementEntry, removeRequirementEntry] =
+  const [requirementEntry, setRequirementEntry] =
     usePersistentRequirementDesignEntry(currentSessionId)
   const [workspaceLoading, setWorkspaceLoading] = useState(false)
   const yolo = useYoloMode(Boolean(currentSessionId))
@@ -1401,37 +1237,28 @@ export function DesignView({
     yolo.setYoloEnableConfirmOpen(false)
     setConstraintsSessionId(null)
   }, [currentSessionId, yolo.setYoloEnableConfirmOpen])
-  // Open the creation workspace when there is no editor session to restore.
-  const [creationPageOpen, setCreationPageOpen] = useState(
-    () =>
-      Boolean(initialMarketCreate) ||
-      (initialScreen !== "gallery" &&
-        !requirementDesignPending &&
-        !localStorage.getItem(SESSION_LAST_KEY))
-  )
-  useEffect(() => {
-    onListVisibilityChange?.(
-      sessionReady && !sessionOpening && !creationPageOpen && currentSessionId === null
-    )
-  }, [creationPageOpen, currentSessionId, onListVisibilityChange, sessionOpening, sessionReady])
   const [codeModalOpen, setCodeModalOpen] = useState(false)
   const [templatePickerSessionId, setTemplatePickerSessionId] = useState<string | null>(null)
-  const [importingSource, setImportingSource] = useState<null | "url" | "html">(
+  const [importingSource, setImportingSource] = useState<null | "url" | "html">(null)
+  const [pendingPackageImport, setPendingPackageImport] = useState<DesignPackageStageResult | null>(
     null
   )
-  const [pendingPackageImport, setPendingPackageImport] = useState<DesignPackageStageResult | null>(null)
   const [localImportProgress, setLocalImportProgress] = useState("")
   const [localImportError, setLocalImportError] = useState("")
+  const [batchRetryCount, setBatchRetryCount] = useState(0)
   const [committingPackageImport, setCommittingPackageImport] = useState(false)
-  const [splitPreview, setSplitPreview] = useState<{ page: SplitPage; busy?: boolean; error?: string } | null>(null)
+  const [splitPreview, setSplitPreview] = useState<{
+    page: SplitPage
+    busy?: boolean
+    error?: string
+  } | null>(null)
   const [conversionProgress, setConversionProgress] = useState("")
   const [assetPreview, setAssetPreview] = useState<DesignAssetPreviewTicket | null>(null)
   const [draftAssetPreview, setDraftAssetPreview] = useState<DesignAssetPreviewTicket | null>(null)
   const [assetTicketNonce, setAssetTicketNonce] = useState(0)
   const [draftTicketNonce, setDraftTicketNonce] = useState(0)
-  const [resolvedAnnotations, setResolvedAnnotations] = useState<DesignCanvasResolvedAnnotations | null>(
-    null
-  )
+  const [resolvedAnnotations, setResolvedAnnotations] =
+    useState<DesignCanvasResolvedAnnotations | null>(null)
   const resolvedAnnotationsRef = useRef<DesignCanvasResolvedAnnotations | null>(null)
   resolvedAnnotationsRef.current = resolvedAnnotations
   const [exportChoice, setExportChoice] = useState<{
@@ -1445,18 +1272,6 @@ export function DesignView({
   const [annotationHistorySession, setAnnotationHistorySession] = useState<string | null>(null)
   const loadModels = useAppStore((state) => state.loadModels)
   const loadProviders = useAppStore((state) => state.loadProviders)
-  // Toast notifications
-  const [toast, setToast] = useState<{ msg: string; id: number } | null>(null)
-  const toastTimeoutsRef = useRef<Array<ReturnType<typeof setTimeout>>>([])
-  const showToast = useCallback((msg: string) => {
-    const id = Date.now()
-    setToast({ msg, id })
-    const timeout = setTimeout(() => {
-      setToast((t) => (t?.id === id ? null : t))
-      toastTimeoutsRef.current = toastTimeoutsRef.current.filter((item) => item !== timeout)
-    }, 3000)
-    toastTimeoutsRef.current.push(timeout)
-  }, [])
   // Canvas refs
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const [previewLoad, setPreviewLoad] = useState(0)
@@ -1469,7 +1284,11 @@ export function DesignView({
   const canvasRpcRef = useRef(
     new Map<
       string,
-      { resolve: (payload: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+      {
+        resolve: (payload: unknown) => void
+        reject: (err: Error) => void
+        timer: ReturnType<typeof setTimeout>
+      }
     >()
   )
   const activeTabId = SINGLE_DESIGN_TAB_ID
@@ -1478,26 +1297,37 @@ export function DesignView({
   const currentSessionIdRef = useRef<string | null>(currentSessionId)
   const sessionEpochRef = useRef(0)
   const browserImport = useDesignBrowserImport({
-    epoch: sessionEpochRef, sessionId: currentSessionId, workspacePath, creationPageOpen, showToast
+    epoch: sessionEpochRef,
+    sessionId: currentSessionId,
+    workspacePath,
+    isDraft,
+    showToast
   })
   const cancelBrowserImport = browserImport.cancel
   const localImportRef = useRef<LocalPackageImport | null>(null)
   const conversionRef = useRef<HtmlCanvasConversion | null>(null)
-  const cancelLocalImport = useCallback(() => {
+  const cancelLocalImport = useCallback((released = false) => {
     const operation = localImportRef.current
     if (!operation) return
     localImportRef.current = null
-    void window.api.design.cancelImportPackage(operation.stageId ?? operation.requestId).catch(() => undefined)
+    if (!released)
+      void window.api.design
+        .cancelImportPackage(operation.stageId ?? operation.requestId)
+        .catch(() => undefined)
     if (operation.canvasJob) {
       operation.canvasJob.stopProgress?.()
       operation.canvasJob.stopProgress = undefined
-      void window.api.design.canvas.cancelDomImport({ jobId: operation.canvasJob.id }).catch(() => undefined)
+      if (!released)
+        void window.api.design.canvas
+          .cancelDomImport({ jobId: operation.canvasJob.id })
+          .catch(() => undefined)
     }
     setPendingPackageImport(null)
+    setBatchRetryCount(0)
     setCommittingPackageImport(false)
     setImportingSource(null)
   }, [])
-  const cancelConversion = useCallback(() => {
+  const cancelConversion = useCallback((released = false) => {
     const operation = conversionRef.current
     if (!operation) return
     conversionRef.current = null
@@ -1505,14 +1335,16 @@ export function DesignView({
     setSplitPreview(null)
     operation.stopProgress?.()
     operation.stopProgress = undefined
-    void window.api.design.canvas.cancelDomImport({ jobId: operation.id }).catch(() => undefined)
+    if (!released)
+      void window.api.design.canvas.cancelDomImport({ jobId: operation.id }).catch(() => undefined)
     setConversionProgress("")
   }, [])
   const cancelPixsoImport = useCallback((cancelJob = true) => {
     const operation = pixsoImportRef.current
     if (!operation) return
     pixsoImportRef.current = null
-    if (cancelJob) void window.api.design.canvas.cancelJob({ jobId: operation.id }).catch(() => undefined)
+    if (cancelJob)
+      void window.api.design.canvas.cancelJob({ jobId: operation.id }).catch(() => undefined)
     setPixsoStage(null)
     setPixsoProgress(null)
     setPixsoError("")
@@ -1522,7 +1354,8 @@ export function DesignView({
     const operation = figJobRef.current
     if (!operation) return
     figJobRef.current = null
-    if (cancelJob) void window.api.design.canvas.cancelJob({ jobId: operation.id }).catch(() => undefined)
+    if (cancelJob)
+      void window.api.design.canvas.cancelJob({ jobId: operation.id }).catch(() => undefined)
     setFigJob(null)
     setFigStage(null)
     setFigCommitting(false)
@@ -1530,26 +1363,55 @@ export function DesignView({
   }, [])
   useLayoutEffect(() => {
     const local = localImportRef.current
-    if (local && (local.epoch !== sessionEpochRef.current ||
-      (local.workspace && workspacePath !== local.startWorkspace && workspacePath !== local.workspace) ||
-      creationPageOpen !== (local.source === "gallery"))) cancelLocalImport()
+    if (
+      local &&
+      (local.epoch !== sessionEpochRef.current ||
+        (local.workspace &&
+          workspacePath !== local.startWorkspace &&
+          workspacePath !== local.workspace) ||
+        isDraft !== (local.source === "draft"))
+    )
+      cancelLocalImport()
     const pixso = pixsoImportRef.current
-    if (pixso && (pixso.epoch !== sessionEpochRef.current ||
-      (pixso.workspace && workspacePath !== pixso.startingWorkspace && workspacePath !== pixso.workspace) ||
-      creationPageOpen !== (pixso.source === "gallery"))) cancelPixsoImport()
+    if (
+      pixso &&
+      (pixso.epoch !== sessionEpochRef.current ||
+        (pixso.workspace &&
+          workspacePath !== pixso.startingWorkspace &&
+          workspacePath !== pixso.workspace) ||
+        isDraft !== (pixso.source === "draft"))
+    )
+      cancelPixsoImport()
     const fig = figJobRef.current
-    if (fig && (fig.epoch !== sessionEpochRef.current || fig.workspace !== workspacePath || !creationPageOpen))
+    if (
+      fig &&
+      (fig.epoch !== sessionEpochRef.current || fig.workspace !== workspacePath || !isDraft)
+    )
       clearFigImport()
     const conversion = conversionRef.current
-    if (conversion && (conversion.epoch !== sessionEpochRef.current || conversion.workspace !== workspacePath))
+    if (
+      conversion &&
+      (conversion.epoch !== sessionEpochRef.current || conversion.workspace !== workspacePath)
+    )
       cancelConversion()
-  }, [workspacePath, currentSessionId, creationPageOpen, cancelLocalImport, cancelConversion, cancelPixsoImport, clearFigImport])
-  useLayoutEffect(() => () => {
-    cancelLocalImport()
-    cancelConversion()
-    cancelPixsoImport()
-    clearFigImport()
-  }, [cancelLocalImport, cancelConversion, cancelPixsoImport, clearFigImport])
+  }, [
+    workspacePath,
+    currentSessionId,
+    isDraft,
+    cancelLocalImport,
+    cancelConversion,
+    cancelPixsoImport,
+    clearFigImport
+  ])
+  useLayoutEffect(
+    () => () => {
+      cancelLocalImport()
+      cancelConversion()
+      cancelPixsoImport()
+      clearFigImport()
+    },
+    [cancelLocalImport, cancelConversion, cancelPixsoImport, clearFigImport]
+  )
   const cancelImports = useCallback(() => {
     cancelBrowserImport()
     cancelLocalImport()
@@ -1569,56 +1431,93 @@ export function DesignView({
     inputRevision: number
     accepted?: boolean
   } | null>(null)
-  const setCurrentSessionId = useCallback((id: string | null) => {
+  const setCurrentSessionId = useCallback((id: string) => {
     if (currentSessionIdRef.current === id) return
     currentSessionIdRef.current = id
-    sessionEpochRef.current++
-    attachmentOpIdRef.current++
-    attachmentLoadingRef.current = false
-    pendingSendRef.current = null
-    unsavedInputRevisionRef.current = null
-    setAttachmentLoading(false)
-    setWorkspacePath(null)
-    setWorkspaceNeedsMigration(false)
-    setSessionId(id)
+    showDesignSession(id, "import")
   }, [])
-  useLayoutEffect(() => () => {
-    sessionEpochRef.current++
-    attachmentOpIdRef.current++
-    attachmentLoadingRef.current = false
-    pendingSendRef.current = null
-    unsavedInputRevisionRef.current = null
-  }, [])
+  useLayoutEffect(
+    () => () => {
+      sessionEpochRef.current++
+      attachmentOpIdRef.current++
+      attachmentLoadingRef.current = false
+      pendingSendRef.current = null
+      unsavedInputRevisionRef.current = null
+    },
+    []
+  )
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const messageListRef = useRef<HTMLDivElement>(null)
   const skillOptionRefs = useRef<Array<HTMLDivElement | null>>([])
   const pendingArtifactSaveRef = useRef<PendingArtifactSave | null>(null)
   const artifactSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const artifactSaves = useRef(new Map<string, { save: PendingArtifactSave; promise: Promise<void> }>())
-  const [requirementSelection, setRequirementSelection] = useState<RequirementDesignSelection | null>(null)
+  const artifactSaves = useRef(
+    new Map<string, { save: PendingArtifactSave; promise: Promise<void> }>()
+  )
+  const [requirementSelection, setRequirementSelection] =
+    useState<RequirementDesignSelection | null>(null)
   const requirementOpening = useRef(false)
   const [openingRequirement, setOpeningRequirement] = useState(false)
 
-
   const ts = tabStates[activeTabId] ?? makeTabState()
-  const [savedVersionSelection, setSavedVersionSelection] = useState<{ sessionId: string | null; runId?: string; show: boolean } | null>(null)
-  const showSavedVersion = savedVersionSelection?.sessionId === currentSessionId && savedVersionSelection?.runId === ts.draftPreview?.runId && savedVersionSelection?.show
+  const createDesignSystemId =
+    target.kind === "group"
+      ? (group?.defaultDesignSystemId ?? null)
+      : (ts.selectedDesignSystemId ?? null)
+  const creationOptions = {
+    groupId: groupId ?? undefined,
+    designSystemId: createDesignSystemId ?? undefined,
+    preferredModelId:
+      (target.kind === "group" ? group?.defaultModelId : ts.selectedModelId) ??
+      getLastModelId() ??
+      undefined,
+    initialSettings:
+      draft?.settings ??
+      (currentSessionId ? getDesignSessionClient().get(currentSessionId)?.settings : undefined)
+  }
+  const [savedVersionSelection, setSavedVersionSelection] = useState<{
+    sessionId: string | null
+    runId?: string
+    show: boolean
+  } | null>(null)
+  const showSavedVersion =
+    savedVersionSelection?.sessionId === currentSessionId &&
+    savedVersionSelection?.runId === ts.draftPreview?.runId &&
+    savedVersionSelection?.show
   const visibleDraft = showSavedVersion ? null : ts.draftPreview
   const visibleHtml = visibleDraft?.html ?? ts.html
   const hasPreviewContent = Boolean(visibleHtml.trim())
   const isVectorCanvas = Boolean(ts.canvas)
-  const showCanvasPanel = isVectorCanvas || hasPreviewContent || Boolean(currentSessionId && getDesignSessionClient().get(currentSessionId)?.state.html.trim()) || ts.generationState === "generating"
+  const showCanvasPanel =
+    isVectorCanvas ||
+    hasPreviewContent ||
+    Boolean(
+      currentSessionId && getDesignSessionClient().get(currentSessionId)?.state.html.trim()
+    ) ||
+    ts.generationState === "generating"
   const questionsInConversation =
     ts.generationState === "asking" || ts.generationState === "questions_ready"
-  const isWelcome = !isVectorCanvas && !hasPreviewContent && !questionsInConversation && ts.messages.length === 0 &&
+  const isWelcome =
+    !isVectorCanvas &&
+    !hasPreviewContent &&
+    !questionsInConversation &&
+    ts.messages.length === 0 &&
     !["asking", "generating", "questions_ready"].includes(ts.generationState)
-  const tweakEditor = useDesignTweaks(currentSessionId, visibleDraft ? visibleDraft.tweaks : ts.tweaks, visibleDraft?.runId)
+  const tweakEditor = useDesignTweaks(
+    currentSessionId,
+    visibleDraft ? visibleDraft.tweaks : ts.tweaks,
+    visibleDraft?.runId
+  )
   const activeAssetPreview = visibleDraft ? draftAssetPreview : assetPreview
   const activeAssetPreviewRef = useRef<DesignAssetPreviewTicket | null>(activeAssetPreview)
   activeAssetPreviewRef.current = activeAssetPreview
 
   const queryCanvasRpc = useCallback(
-    async <T,>(type: string, payload: Record<string, unknown>, timeoutMs = 1500): Promise<T | null> => {
+    async <T,>(
+      type: string,
+      payload: Record<string, unknown>,
+      timeoutMs = 1500
+    ): Promise<T | null> => {
       const bridge = activeAssetPreviewRef.current
       const win = iframeRef.current?.contentWindow
       if (!bridge || !win) return null
@@ -1647,7 +1546,7 @@ export function DesignView({
   const hasDraftPreview = Boolean(visibleDraft)
   const hasArtifactHtml = Boolean(ts.html.trim())
   useEffect(() => {
-    if (!currentSessionId || !sessionReady || !ticketBacked || hasDraftPreview || !hasArtifactHtml) {
+    if (!currentSessionId || !ticketBacked || hasDraftPreview || !hasArtifactHtml) {
       setAssetPreview(null)
       return
     }
@@ -1655,7 +1554,12 @@ export function DesignView({
     let acquiredToken: string | null = null
     setAssetPreview(null)
     void window.api.design
-      .acquirePreviewUrl(currentSessionId, "canvas", undefined, ts.activeVariationId === "a" || ts.activeVariationId === "b" ? ts.activeVariationId : null)
+      .acquirePreviewUrl(
+        currentSessionId,
+        "canvas",
+        undefined,
+        ts.activeVariationId === "a" || ts.activeVariationId === "b" ? ts.activeVariationId : null
+      )
       .then((result) => {
         if (cancelled) {
           if (result.ticket?.token) {
@@ -1682,7 +1586,6 @@ export function DesignView({
     }
   }, [
     currentSessionId,
-    sessionReady,
     packageVersion,
     ticketBacked,
     ts.reloadKey,
@@ -1696,7 +1599,7 @@ export function DesignView({
 
   const draftRunId = visibleDraft?.runId ?? null
   useEffect(() => {
-    if (!currentSessionId || !sessionReady || !ticketBacked || !draftRunId) {
+    if (!currentSessionId || !ticketBacked || !draftRunId) {
       setDraftAssetPreview(null)
       return
     }
@@ -1725,7 +1628,7 @@ export function DesignView({
       }
       setDraftAssetPreview(null)
     }
-  }, [currentSessionId, sessionReady, packageVersion, draftRunId, workspacePath, draftTicketNonce])
+  }, [currentSessionId, packageVersion, draftRunId, workspacePath, draftTicketNonce])
 
   useEffect(() => {
     setResolvedAnnotations(null)
@@ -1759,26 +1662,20 @@ export function DesignView({
   }, [canvasContainer])
   const selectedDesignSystem =
     designSystems.find((system) => system.id === ts.selectedDesignSystemId) ?? null
-  const orderedDesignSystems = designSystems
-    .filter(
-      (system) =>
-        (!system.removedFromPicker && system.isLatest !== false) ||
-        system.id === createDesignSystemId
-    )
-    .sort(compareDesignSystemsForDisplay)
-  const designSystemGroups = groupByLabel(orderedDesignSystems, (system) =>
-    getDesignSystemGroupLabel(system.category || system.source)
-  )
-
   const setTweaksOn = (val: boolean | ((v: boolean) => boolean)) =>
     updateTs(activeTabId, (prev) => ({
       tweaksOn: typeof val === "function" ? val(prev.tweaksOn) : val
     }))
   const setActiveMode = (val: TabState["activeMode"]) => {
-    void directEditor.flush().then(() => updateTs(activeTabId, (prev) => ({
-      activeMode: visibleDraft || prev.generationState === "generating" ? null : val,
-      draftDrawNote: val === "draw" ? prev.draftDrawNote : null
-    }))).catch((error) => showToast(`编辑尚未保存：${String(error)}`))
+    void directEditor
+      .flush()
+      .then(() =>
+        updateTs(activeTabId, (prev) => ({
+          activeMode: visibleDraft || prev.generationState === "generating" ? null : val,
+          draftDrawNote: val === "draw" ? prev.draftDrawNote : null
+        }))
+      )
+      .catch((error) => showToast(`编辑尚未保存：${String(error)}`))
   }
   const setZoom = (val: number | ((v: number) => number)) =>
     updateTs(activeTabId, (prev) => ({ zoom: typeof val === "function" ? val(prev.zoom) : val }))
@@ -1788,19 +1685,42 @@ export function DesignView({
   useEffect(() => () => disposePreparedDesignPreviews(), [])
 
   const updateTs = useCallback(
-    (tabId: string, patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>), meta?: Partial<SessionMeta>, render = true) => {
+    (
+      tabId: string,
+      patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>),
+      meta?: Partial<SessionMeta>,
+      render = true
+    ) => {
       const current = tabStatesRef.current[tabId] ?? makeTabState()
       const updates = typeof patch === "function" ? patch(current) : patch
-      if ((["inputValue", "attachedImage", "attachedPageAssets", "attachedCanvasImages", "attachedFiles", "codeContext", "selectedSkill", "selectedModelId"] as const)
-        .some((key) => key in updates && updates[key] !== current[key])) composerRevisionRef.current++
+      if (
+        (
+          [
+            "inputValue",
+            "attachedImage",
+            "attachedPageAssets",
+            "attachedCanvasImages",
+            "attachedFiles",
+            "codeContext",
+            "selectedSkill",
+            "selectedModelId"
+          ] as const
+        ).some((key) => key in updates && updates[key] !== current[key])
+      )
+        composerRevisionRef.current++
       if (updates.inputValue !== undefined && updates.inputValue !== current.inputValue)
         unsavedInputRevisionRef.current = ++inputRevisionRef.current
       const next = { ...tabStatesRef.current, [tabId]: { ...current, ...updates } }
       tabStatesRef.current = next
+      if (draft) {
+        draft.state = next[tabId]
+        draft.dirty = true
+      }
       if (render) setTabStates(next)
       const id = currentSessionIdRef.current
       if (id) {
-        const inputRevision = updates.inputValue === undefined ? null : unsavedInputRevisionRef.current
+        const inputRevision =
+          updates.inputValue === undefined ? null : unsavedInputRevisionRef.current
         void getDesignSessionClient()
           .patch(id, updates, meta)
           .then(() => {
@@ -1808,23 +1728,29 @@ export function DesignView({
               unsavedInputRevisionRef.current = null
           })
           .catch((error) => {
-            const message = (error instanceof Error ? error.message : String(error))
-              .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, "")
+            const message = (error instanceof Error ? error.message : String(error)).replace(
+              /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,
+              ""
+            )
             showToast(`保存设计失败：${message}`)
           })
       }
     },
-    [showToast]
+    [showToast, draft]
   )
 
-  const setInputValue = useCallback((value: string) => {
-    const previous = tabStatesRef.current[activeTabId]?.inputValue ?? ""
-    // The native textarea keeps its caret/undo state. Only input-dependent UI
-    // (send availability and slash search) needs a full workspace render.
-    const render = Boolean(previous.trim()) !== Boolean(value.trim()) ||
-      previous.match(/^\/(\S*)$/)?.[1] !== value.match(/^\/(\S*)$/)?.[1]
-    updateTs(activeTabId, { inputValue: value }, undefined, render)
-  }, [activeTabId, updateTs])
+  const setInputValue = useCallback(
+    (value: string) => {
+      const previous = tabStatesRef.current[activeTabId]?.inputValue ?? ""
+      // The native textarea keeps its caret/undo state. Only input-dependent UI
+      // (send availability and slash search) needs a full workspace render.
+      const render =
+        Boolean(previous.trim()) !== Boolean(value.trim()) ||
+        previous.match(/^\/(\S*)$/)?.[1] !== value.match(/^\/(\S*)$/)?.[1]
+      updateTs(activeTabId, { inputValue: value }, undefined, render)
+    },
+    [activeTabId, updateTs]
+  )
 
   useLayoutEffect(() => {
     const input = composerRef.current
@@ -1834,19 +1760,26 @@ export function DesignView({
     if (input && input.value !== value) input.value = value
   })
 
-  const commitArtifactSave = useCallback((save: PendingArtifactSave, apply = updateTs) => {
-    const saves = artifactSaves.current
-    const previous = saves.get(save.artifactId)
-    const promise = (previous?.promise.catch(() => undefined) ?? Promise.resolve())
-      .then(() => flushPendingArtifactSave(save, apply))
-    saves.set(save.artifactId, { save, promise })
-    void promise.then(() => {
-      if (saves.get(save.artifactId)?.promise === promise) saves.delete(save.artifactId)
-    }, () => {
-      // Keep failed saves available for a barrier retry.
-    })
-    return promise
-  }, [updateTs])
+  const commitArtifactSave = useCallback(
+    (save: PendingArtifactSave, apply = updateTs) => {
+      const saves = artifactSaves.current
+      const previous = saves.get(save.artifactId)
+      const promise = (previous?.promise.catch(() => undefined) ?? Promise.resolve()).then(() =>
+        flushPendingArtifactSave(save, apply)
+      )
+      saves.set(save.artifactId, { save, promise })
+      void promise.then(
+        () => {
+          if (saves.get(save.artifactId)?.promise === promise) saves.delete(save.artifactId)
+        },
+        () => {
+          // Keep failed saves available for a barrier retry.
+        }
+      )
+      return promise
+    },
+    [updateTs]
+  )
 
   const scheduleArtifactSave = useCallback(
     (pendingSave: PendingArtifactSave) => {
@@ -1857,7 +1790,7 @@ export function DesignView({
         const save = pendingArtifactSaveRef.current
         pendingArtifactSaveRef.current = null
         artifactSaveTimerRef.current = null
-        if (save) void commitArtifactSave(save).catch(error => showToast(String(error)))
+        if (save) void commitArtifactSave(save).catch((error) => showToast(String(error)))
       }, 350)
     },
     [commitArtifactSave, requirementEntry, showToast]
@@ -1877,31 +1810,42 @@ export function DesignView({
     } catch (error) {
       if (currentSessionIdRef.current === pending.id) {
         const next = localUiPending.current as typeof pending | null
-        localUiPending.current = { id: pending.id, patch: { ...pending.patch, ...(next?.id === pending.id && next.patch) } }
+        localUiPending.current = {
+          id: pending.id,
+          patch: { ...pending.patch, ...(next?.id === pending.id && next.patch) }
+        }
       }
       throw error
     }
   }, [])
   const flushLocalUiInBackground = useCallback(() => {
-    void flushLocalUi().catch(error => showToast(String(error)))
+    void flushLocalUi().catch((error) => showToast(String(error)))
   }, [flushLocalUi, showToast])
-  const updateLocalUi = useCallback((patch: Partial<TabState>, persist = false) => {
-    const tabId = activeTabIdRef.current
-    const previous = tabStatesRef.current[tabId]
-    if (!previous || Object.entries(patch).every(([key, value]) => previous[key as keyof TabState] === value)) return
-    tabStatesRef.current = { ...tabStatesRef.current, [tabId]: { ...previous, ...patch } }
-    if (localUiFrame.current === null) localUiFrame.current = requestAnimationFrame(() => {
-      localUiFrame.current = null
-      setTabStates(tabStatesRef.current)
-    })
-    const id = currentSessionIdRef.current
-    if (persist && id) {
-      if (localUiPending.current?.id !== id) flushLocalUiInBackground()
-      localUiPending.current = { id, patch: { ...localUiPending.current?.patch, ...patch } }
-      if (localUiTimer.current) clearTimeout(localUiTimer.current)
-      localUiTimer.current = setTimeout(flushLocalUiInBackground, 500)
-    }
-  }, [flushLocalUiInBackground])
+  const updateLocalUi = useCallback(
+    (patch: Partial<TabState>, persist = false) => {
+      const tabId = activeTabIdRef.current
+      const previous = tabStatesRef.current[tabId]
+      if (
+        !previous ||
+        Object.entries(patch).every(([key, value]) => previous[key as keyof TabState] === value)
+      )
+        return
+      tabStatesRef.current = { ...tabStatesRef.current, [tabId]: { ...previous, ...patch } }
+      if (localUiFrame.current === null)
+        localUiFrame.current = requestAnimationFrame(() => {
+          localUiFrame.current = null
+          setTabStates(tabStatesRef.current)
+        })
+      const id = currentSessionIdRef.current
+      if (persist && id) {
+        if (localUiPending.current?.id !== id) flushLocalUiInBackground()
+        localUiPending.current = { id, patch: { ...localUiPending.current?.patch, ...patch } }
+        if (localUiTimer.current) clearTimeout(localUiTimer.current)
+        localUiTimer.current = setTimeout(flushLocalUiInBackground, 500)
+      }
+    },
+    [flushLocalUiInBackground]
+  )
   useEffect(() => {
     const flush = flushLocalUiInBackground
     window.addEventListener("pagehide", flush)
@@ -1924,7 +1868,10 @@ export function DesignView({
     iframe: iframeRef,
     crossOriginBridge:
       !visibleDraft && activeAssetPreview
-        ? { origin: activeAssetPreview.origin, previewInstanceId: activeAssetPreview.previewInstanceId }
+        ? {
+            origin: activeAssetPreview.origin,
+            previewInstanceId: activeAssetPreview.previewInstanceId
+          }
         : null,
     onSelect: (selectedElement) => updateLocalUi({ selectedElement }),
     onError: showToast
@@ -1932,8 +1879,6 @@ export function DesignView({
 
   useEffect(() => {
     return () => {
-      for (const timeout of toastTimeoutsRef.current) clearTimeout(timeout)
-      toastTimeoutsRef.current = []
       if (artifactSaveTimerRef.current) clearTimeout(artifactSaveTimerRef.current)
       artifactSaveTimerRef.current = null
       const save = pendingArtifactSaveRef.current
@@ -1958,10 +1903,13 @@ export function DesignView({
         (activeAssetPreviewRef.current
           ? iframeInnerScrollRef.current.y
           : (iframeRef.current?.contentWindow?.scrollY ?? 0))
-      updateLocalUi({
-        iframeScrollX: wrapperX + innerX,
-        iframeScrollY: wrapperY + innerY
-      }, true)
+      updateLocalUi(
+        {
+          iframeScrollX: wrapperX + innerX,
+          iframeScrollY: wrapperY + innerY
+        },
+        true
+      )
     },
     [updateLocalUi]
   )
@@ -2041,14 +1989,18 @@ export function DesignView({
     try {
       const systems = await window.api.design.listSystems()
       setDesignSystems(systems)
-      setCreateDesignSystemId((prev) =>
-        systems.some((system) => system.id === prev && !system.removedFromPicker) ? prev : null
-      )
+      const selected = draft?.state.selectedDesignSystemId
+      if (
+        selected &&
+        !systems.some((system) => system.id === selected && !system.removedFromPicker)
+      ) {
+        showToast("所选设计系统已失效，请重新选择")
+        updateTs(activeTabId, { selectedDesignSystemId: null })
+      }
     } catch {
       setDesignSystems([])
-      setCreateDesignSystemId(null)
     }
-  }, [])
+  }, [draft, showToast, updateTs, activeTabId])
 
   const refreshMarketAssets = useCallback(() => {
     void loadDesignSystems()
@@ -2056,20 +2008,9 @@ export function DesignView({
     setCatalogRevision((prev) => prev + 1)
   }, [loadAvailableSkills, loadDesignSystems])
 
-  useEffect(() => {
-    if (designMarketCreateNonce === 0) return
-    const pending = useAppStore.getState().consumeDesignMarketPendingCreate()
-    if (!pending) return
-    setCurrentSessionId(null)
-    setWorkspaceParentPath(undefined)
-    setCreationPageOpen(true)
-    setCreateDesignSystemId(pending.systemLocalId ?? null)
-    refreshMarketAssets()
-  }, [designMarketCreateNonce, refreshMarketAssets, setCurrentSessionId])
-
   const loadDesignModels = useCallback(async (): Promise<ModelOption[]> => {
     const catalog = await window.api.models.getCatalog?.()
-    const models = catalog?.models ?? await window.api.models.list()
+    const models = catalog?.models ?? (await window.api.models.list())
     setDefaultModelId(catalog?.defaultModelId ?? "")
     const options = models.map((model) => ({
       id: model.id,
@@ -2094,14 +2035,30 @@ export function DesignView({
   useEffect(() => {
     if (!currentSessionId || sessionOpening || !ts.canvas || ts.selectedModelId !== null) return
     const options = availableModels.filter((model) => model.available === true)
-    const candidate = findDesignCatalogModel(options, getLastModelId()) ??
-      findDesignCatalogModel(options, defaultModelId) ?? options[0]
+    const candidate =
+      findDesignCatalogModel(options, getLastModelId()) ??
+      findDesignCatalogModel(options, defaultModelId) ??
+      options[0]
     if (!candidate) return
     const id = currentSessionId
-    void getDesignSessionClient().seedCanvasModel(id, candidate.id, () =>
-      currentSessionIdRef.current === id && tabStatesRef.current[activeTabId]?.selectedModelId === null
-    ).catch(console.error)
-  }, [activeTabId, availableModels, currentSessionId, defaultModelId, sessionOpening, ts.canvas, ts.selectedModelId])
+    void getDesignSessionClient()
+      .seedCanvasModel(
+        id,
+        candidate.id,
+        () =>
+          currentSessionIdRef.current === id &&
+          tabStatesRef.current[activeTabId]?.selectedModelId === null
+      )
+      .catch(console.error)
+  }, [
+    activeTabId,
+    availableModels,
+    currentSessionId,
+    defaultModelId,
+    sessionOpening,
+    ts.canvas,
+    ts.selectedModelId
+  ])
 
   // ── Fetch available skills on mount ───────────────────────
   useEffect(() => {
@@ -2112,37 +2069,43 @@ export function DesignView({
     void loadDesignSystems()
   }, [loadDesignSystems])
 
-  const flushBeforeNavigation = useCallback(async () => {
-    try {
-      if (tabStatesRef.current[activeTabId]?.canvas) {
-        await getDesignSessionClient().flushCanvas()
+  const flushBeforeNavigation = useCallback(
+    async (scope: "edits" | "all" = "all") => {
+      try {
+        if (tabStatesRef.current[activeTabId]?.canvas) {
+          await getDesignSessionClient().flushCanvas()
+          return true
+        }
+        await directEditor.flush(scope)
+        await tweakEditor.flush()
         return true
+      } catch (error) {
+        showToast(`编辑尚未保存：${String(error)}`)
+        return false
       }
-      await directEditor.flush()
-      await tweakEditor.flush()
-      return true
-    } catch (error) {
-      showToast(`编辑尚未保存：${String(error)}`)
-      return false
-    }
-  }, [activeTabId, directEditor.flush, tweakEditor.flush, showToast])
+    },
+    [activeTabId, directEditor.flush, tweakEditor.flush, showToast]
+  )
 
   const handleSelectWorkspace = useCallback(async () => {
     setWorkspaceLoading(true)
     try {
       const id = currentSessionIdRef.current
       const epoch = sessionEpochRef.current
-      const isCurrent = () => sessionEpochRef.current === epoch && currentSessionIdRef.current === id
+      const isCurrent = () =>
+        sessionEpochRef.current === epoch && currentSessionIdRef.current === id
       if (!(await flushBeforeNavigation()) || !isCurrent()) return
       const client = getDesignSessionClient()
       const snapshot = id ? client.get(id) : undefined
-      const selectedPath = (await window.api.file.selectDirectory({
-        title: id ? "选择设计目录的存放位置" : "选择新设计的存放位置"
-      })).filePaths[0]
+      const selectedPath = (
+        await window.api.file.selectDirectory({
+          title: id ? "选择设计目录的存放位置" : "选择新设计的存放位置"
+        })
+      ).filePaths[0]
       if (!selectedPath || !isCurrent()) return
       if (!id) {
         cancelImports()
-        setWorkspaceParentPath(selectedPath)
+        updateDraft({ workspaceParentPath: selectedPath })
         return
       }
       if (!snapshot) throw new Error("设计会话尚未就绪")
@@ -2150,9 +2113,17 @@ export function DesignView({
       const updated = await client.setWorkspace(id, selectedPath, snapshot.workspaceRevision ?? 0)
       if (updated.workspacePath) {
         const canvasFile = (root: string | null) => root && `${root}/.cmb-design/${id}/canvas.json`
-        const before = snapshot.state.canvas ? canvasFile(snapshot.workspacePath) : snapshot.state.artifactPath
-        const after = updated.state.canvas ? canvasFile(updated.workspacePath) : updated.state.artifactPath
-        await updateRequirementDesignWorkspace(id, updated.workspacePath, before && after ? { before, after } : undefined)
+        const before = snapshot.state.canvas
+          ? canvasFile(snapshot.workspacePath)
+          : snapshot.state.artifactPath
+        const after = updated.state.canvas
+          ? canvasFile(updated.workspacePath)
+          : updated.state.artifactPath
+        await updateRequirementDesignWorkspace(
+          id,
+          updated.workspacePath,
+          before && after ? { before, after } : undefined
+        )
       }
       if (!isCurrent()) return
       setWorkspacePath(updated.workspacePath)
@@ -2162,7 +2133,7 @@ export function DesignView({
     } finally {
       setWorkspaceLoading(false)
     }
-  }, [cancelImports, showToast, flushBeforeNavigation])
+  }, [cancelImports, showToast, flushBeforeNavigation, updateDraft])
 
   // ── Keep refs in sync ────────────────────────────────────
   useEffect(() => {
@@ -2177,42 +2148,7 @@ export function DesignView({
     return () => window.cancelAnimationFrame(frameId)
   }, [ts.messages, ts.generationState])
   useEffect(() => {
-    let disposed = false
-    const client = getDesignSessionClient()
-    const unsubscribe = client.subscribe(() => setSessionIndex(client.list()))
-    void (async () => {
-      const legacy = loadIndex().filter(
-        (meta) => !localStorage.getItem(`design_migrated_v1_${meta.id}`)
-      )
-      const seeds = legacy.map((meta) => ({
-        id: meta.id,
-        meta,
-        state: loadSessionById(meta.id).tabStates[SINGLE_DESIGN_TAB_ID],
-        workspacePath: null
-      }))
-      await client.initialize(seeds)
-      for (const seed of seeds) {
-        try {
-          localStorage.setItem(`design_migrated_v1_${seed.id}`, "1")
-        } catch {
-          /* DB migration is authoritative. */
-        }
-      }
-      if (!disposed) {
-        setSessionIndex(client.list())
-        setSessionReady(true)
-      }
-    })().catch((error) => {
-      if (!disposed) setSessionLoadError(error instanceof Error ? error.message : String(error))
-    })
-    return () => {
-      disposed = true
-      unsubscribe()
-    }
-  }, [])
-
-  useEffect(() => {
-    if (!sessionReady || !currentSessionId) return
+    if (!currentSessionId) return
     const id = currentSessionId
     setSessionOpening(true)
     setSessionLoadError(null)
@@ -2231,19 +2167,27 @@ export function DesignView({
       const previous = tabStatesRef.current[SINGLE_DESIGN_TAB_ID] ?? makeTabState()
       let state = { ...makeTabState(), ...snapshot.state }
       const htmlChanged = sourceHtml !== snapshot.state.html
-      const isPackageSnapshot = Boolean(snapshot.state.artifactPackage || snapshot.state.assetBackedPreview)
+      const isPackageSnapshot = Boolean(
+        snapshot.state.artifactPackage || snapshot.state.assetBackedPreview
+      )
       if (!isPackageSnapshot && htmlChanged && state.html) {
         // Prepare dependencies before mounting the final document: business scripts run once.
         state.html = initial ? "" : previous.html
         state.variations = initial ? [] : previous.variations
         state.reloadKey = previous.reloadKey
-        if (!initial && previous.draftPreview && !snapshot.state.draftPreview) state.draftPreview = previous.draftPreview
+        if (!initial && previous.draftPreview && !snapshot.state.draftPreview)
+          state.draftPreview = previous.draftPreview
       } else if (!isPackageSnapshot && !initial) {
         state.html = previous.html
         state.variations = previous.variations
         state.reloadKey = previous.reloadKey
       }
-      if (isPackageSnapshot && !snapshot.state.artifactPackage && !initial && preparedSourceHtml === snapshot.state.html) {
+      if (
+        isPackageSnapshot &&
+        !snapshot.state.artifactPackage &&
+        !initial &&
+        preparedSourceHtml === snapshot.state.html
+      ) {
         state.variations = previous.variations
         state.activeVariationId = snapshot.state.activeVariationId ?? previous.activeVariationId
       }
@@ -2260,13 +2204,22 @@ export function DesignView({
         }
       }
       const submission = pendingSendRef.current
-      const accepted = submission?.sessionId === id && !submission.accepted &&
-        snapshot.state.messages.some((message) => message.role === "user" && message.id === submission.requestId)
+      const accepted =
+        submission?.sessionId === id &&
+        !submission.accepted &&
+        snapshot.state.messages.some(
+          (message) => message.role === "user" && message.id === submission.requestId
+        )
       if (accepted) {
         submission.accepted = true
-        if (inputRevisionRef.current !== submission.inputRevision) state.inputValue = previous.inputValue
-      } else if (unsavedInputRevisionRef.current !== null || previous.inputValue ||
-        (!initial && !["error", "cancelled", "interrupted"].includes(state.generationState))) {
+        if (inputRevisionRef.current !== submission.inputRevision)
+          state.inputValue = previous.inputValue
+        else unsavedInputRevisionRef.current = null
+      } else if (
+        unsavedInputRevisionRef.current !== null ||
+        previous.inputValue ||
+        (!initial && !["error", "cancelled", "interrupted"].includes(state.generationState))
+      ) {
         state.inputValue = previous.inputValue
       }
       if (!initial) {
@@ -2280,14 +2233,17 @@ export function DesignView({
       }
       sourceHtml = snapshot.state.html
       setWorkspacePath(snapshot.workspacePath)
-      setWorkspaceNeedsMigration(Boolean(snapshot.workspacePath && !snapshot.workspacePolicyVersion))
+      setWorkspaceNeedsMigration(
+        Boolean(snapshot.workspacePath && !snapshot.workspacePolicyVersion)
+      )
       initial = false
       tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: state }
       setTabStates(tabStatesRef.current)
       client.markRead(id, snapshot.seq)
       if (!isPackageSnapshot && htmlChanged && snapshot.state.html) {
         const raw = snapshot.state.html
-        const reuseCaptureResources = snapshot.state.sourceInfo?.kind === "import_url" &&
+        const reuseCaptureResources =
+          snapshot.state.sourceInfo?.kind === "import_url" &&
           snapshot.state.appliedPatch?.mode === "live"
         void prepareDesignPreview(raw, state.artifactPath ?? "", reuseCaptureResources, {
           onAccessDenied: (deniedPath) => {
@@ -2305,7 +2261,14 @@ export function DesignView({
               return
             const latest = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
             const committed = client.get(id)!.state
-            const hydrated = hydrateTabStateHtml({ ...latest, artifactRevision: committed.artifactRevision, appliedPatch: committed.appliedPatch }, html)
+            const hydrated = hydrateTabStateHtml(
+              {
+                ...latest,
+                artifactRevision: committed.artifactRevision,
+                appliedPatch: committed.appliedPatch
+              },
+              html
+            )
             preparedSourceHtml = raw
             hydrated.draftPreview = client.get(id)?.state.draftPreview ?? null
             hydrated.tweaks = client.get(id)?.state.tweaks
@@ -2316,7 +2279,11 @@ export function DesignView({
           })
           .catch((error) => {
             console.warn("[Design] Preview hydration failed", error)
-            if (!disposed && currentSessionIdRef.current === id && client.get(id)?.state.html === raw)
+            if (
+              !disposed &&
+              currentSessionIdRef.current === id &&
+              client.get(id)?.state.html === raw
+            )
               setSessionLoadError(error instanceof Error ? error.message : String(error))
           })
       }
@@ -2340,7 +2307,7 @@ export function DesignView({
       unsubscribe()
       client.close(id)
     }
-  }, [currentSessionId, sessionReady, showToast])
+  }, [currentSessionId, openAttempt, showToast])
 
   const flushArtifactEdits = useCallback(() => {
     if (artifactSaveTimerRef.current) clearTimeout(artifactSaveTimerRef.current)
@@ -2350,6 +2317,74 @@ export function DesignView({
     return save ? commitArtifactSave(save) : Promise.resolve()
   }, [commitArtifactSave])
 
+  const saveWorkspace = useCallback(
+    async (scope: "edits" | "all" = "all") => {
+      if (!(await flushBeforeNavigation(scope))) return false
+      await flushArtifactEdits()
+      const id = currentSessionIdRef.current
+      if (id) {
+        await flushLocalUi(id)
+        for (const { save, promise } of [...artifactSaves.current.values()]) {
+          try {
+            await promise
+          } catch {
+            await commitArtifactSave(save)
+          }
+        }
+        const client = getDesignSessionClient()
+        await (scope === "edits" ? client.flushEdits(id) : client.flush(id))
+        // A debounced input patch may already have rejected before navigation.
+        const revision = unsavedInputRevisionRef.current
+        if (revision !== null) {
+          await Promise.all([
+            client.patch(id, { inputValue: tabStatesRef.current[activeTabId].inputValue }),
+            client.flushEdits(id)
+          ])
+          if (unsavedInputRevisionRef.current === revision) unsavedInputRevisionRef.current = null
+        }
+      }
+      return true
+    },
+    [activeTabId, flushBeforeNavigation, flushArtifactEdits, flushLocalUi, commitArtifactSave]
+  )
+
+  useLayoutEffect(() =>
+    registerDesignGuard(async () => {
+      if (attachmentLoadingRef.current) {
+        showToast("正在读取附件，请稍候")
+        return false
+      }
+      if (!(await saveWorkspace("edits"))) return false
+      const local = localImportRef.current
+      const pixso = pixsoImportRef.current
+      const fig = figJobRef.current
+      const conversion = conversionRef.current
+      if (local || pixso || fig || conversion || browserImport.active()) {
+        if (!(await confirmLeavingDesignImport())) return false
+        const canvas = window.api.design.canvas
+        await browserImport.cancelAndWait()
+        if (local) {
+          if (local.canvasJob) await canvas.cancelDomImport({ jobId: local.canvasJob.id })
+          await window.api.design.cancelImportPackage(local.stageId ?? local.requestId)
+          cancelLocalImport(true)
+        }
+        if (pixso) {
+          await canvas.cancelJob({ jobId: pixso.id })
+          cancelPixsoImport(false)
+        }
+        if (fig) {
+          await canvas.cancelJob({ jobId: fig.id })
+          clearFigImport(false)
+        }
+        if (conversion) {
+          await canvas.cancelDomImport({ jobId: conversion.id })
+          cancelConversion(true)
+        }
+      }
+      return true
+    })
+  )
+
   const createSession = useCallback(
     async (
       metaPatch?: Partial<SessionMeta>,
@@ -2357,6 +2392,7 @@ export function DesignView({
         designSystemId?: string | null
         creationSelection?: DesignCreationSelection
         /** 从需求入口创建设计时预填需求描述。 */
+        groupId?: string | null
         initialInputValue?: string
         initialAttachedFiles?: FileAttachment[]
         outputMode?: DesignOutputMode
@@ -2366,7 +2402,6 @@ export function DesignView({
         activate?: boolean
       }
     ): Promise<DesignSessionSnapshot> => {
-      const epoch = sessionEpochRef.current
       await flushArtifactEdits()
       const id = `ds_${crypto.randomUUID().replaceAll("-", "")}`
       const session = defaultSession()
@@ -2400,30 +2435,30 @@ export function DesignView({
         designSystemCategory: selectedForSession?.category ?? null
       }
       const snapshot = await getDesignSessionClient().create({
-        id, meta, state: session.tabStates[SINGLE_DESIGN_TAB_ID],
+        id,
+        meta,
+        groupId: options?.groupId,
+        state: session.tabStates[SINGLE_DESIGN_TAB_ID],
         ...(options?.requirementWorkspace
           ? { requirementWorkspace: options.requirementWorkspace }
           : { workspaceParentPath: options?.workspaceParentPath })
       })
-      if (options?.activate !== false && sessionEpochRef.current === epoch) {
-        tabStatesRef.current = session.tabStates
-        setTabStates(session.tabStates)
-        setSessionOpening(true)
-        setCurrentSessionId(id)
-        setCreationPageOpen(false)
-        localStorage.setItem(SESSION_LAST_KEY, id)
-      }
       return snapshot
     },
-    [designSystems, flushArtifactEdits, setCurrentSessionId]
+    [designSystems, flushArtifactEdits]
   )
 
   const syncContextFilesToWorkspace = useCallback(
-    async (options: {
-      codeContext: Array<{ filename: string; content: string }> | null
-      attachedFiles: FileAttachment[] | null
-    }, originSessionId: string, isCurrent: () => boolean): Promise<DesignContextSyncResult> => {
-      if (!isCurrent() || (!options.attachedFiles?.length && !options.codeContext?.length)) return {}
+    async (
+      options: {
+        codeContext: Array<{ filename: string; content: string }> | null
+        attachedFiles: FileAttachment[] | null
+      },
+      originSessionId: string,
+      isCurrent: () => boolean
+    ): Promise<DesignContextSyncResult> => {
+      if (!isCurrent() || (!options.attachedFiles?.length && !options.codeContext?.length))
+        return {}
       const client = getDesignSessionClient()
       const snapshot = client.get(originSessionId)
       const workspacePath = snapshot?.workspacePath
@@ -2487,6 +2522,7 @@ export function DesignView({
       commit?: (seed: DesignSessionSeed) => Promise<DesignSessionSnapshot>
       createNew?: boolean
       preserveComposerDraft?: boolean
+      preferredModelId?: string
       workspacePath?: string
       warnings?: string[]
       sourceInfo: DesignSourceInfo
@@ -2558,8 +2594,11 @@ export function DesignView({
           { role: "user" as const, content: options.userMessage },
           {
             role: "assistant" as const,
-            content: "✓ 页面已还原，可直接用 Tweaks 编辑，后续追问会基于当前 HTML 继续迭代。" +
-              (options.warnings?.length ? `\n\n抓取提示：\n${options.warnings.map((message) => `- ${message}`).join("\n")}` : "")
+            content:
+              "✓ 页面已还原，可直接用 Tweaks 编辑，后续追问会基于当前 HTML 继续迭代。" +
+              (options.warnings?.length
+                ? `\n\n抓取提示：\n${options.warnings.map((message) => `- ${message}`).join("\n")}`
+                : "")
           }
         ],
         html: importedHtml,
@@ -2619,10 +2658,11 @@ export function DesignView({
       }
       let committed
       if (options.createNew) {
+        const { selectedModelId = options.preferredModelId ?? null } = importedState
         const seed = {
           id: options.sessionId,
           meta: { ...importedMeta, id: options.sessionId, createdAt: Date.now() },
-          state: { ...makeTabState(), ...importedState },
+          state: { ...makeTabState(), ...importedState, selectedModelId },
           workspacePath: importWorkspace
         }
         committed = options.commit
@@ -2630,10 +2670,13 @@ export function DesignView({
           : await getDesignSessionClient().create(seed)
         if (currentSessionIdRef.current === sessionAtStart) {
           if (options.assertCurrent) {
-            try { options.assertCurrent() } catch { return }
+            try {
+              options.assertCurrent()
+            } catch {
+              return
+            }
           }
           setCurrentSessionId(options.sessionId)
-          localStorage.setItem(SESSION_LAST_KEY, options.sessionId)
         }
       } else {
         committed = await getDesignSessionClient().patch(
@@ -2649,57 +2692,73 @@ export function DesignView({
         }
         setTabStates(tabStatesRef.current)
       }
-      setSessionIndex(getDesignSessionClient().list())
     },
     [designSystems, workspacePath, setCurrentSessionId]
   )
 
-  const applyServerImportedSnapshot = useCallback((snapshot: DesignSessionSnapshot) => {
-    const client = getDesignSessionClient()
-    client.ingest(snapshot)
-    setCurrentSessionId(snapshot.id)
-    try {
-      localStorage.setItem(SESSION_LAST_KEY, snapshot.id)
-    } catch {
-      /* ignore */
-    }
-    const nextState = (snapshot.state.artifactPackage || snapshot.state.assetBackedPreview)
-      ? hydrateTabStateHtml({ ...makeTabState(), ...snapshot.state }, snapshot.state.html)
-      : { ...makeTabState(), ...snapshot.state }
-    tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: nextState }
-    setTabStates(tabStatesRef.current)
-    setSessionIndex(client.list())
-    setCreationPageOpen(false)
-  }, [setCurrentSessionId])
+  const applyServerImportedSnapshot = useCallback(
+    (snapshot: DesignSessionSnapshot) => {
+      const client = getDesignSessionClient()
+      client.ingest(snapshot)
+      setCurrentSessionId(snapshot.id)
+      const nextState =
+        snapshot.state.artifactPackage || snapshot.state.assetBackedPreview
+          ? hydrateTabStateHtml({ ...makeTabState(), ...snapshot.state }, snapshot.state.html)
+          : { ...makeTabState(), ...snapshot.state }
+      tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: nextState }
+      setTabStates(tabStatesRef.current)
+    },
+    [setCurrentSessionId]
+  )
 
-  const handleImportHtmlFile = async (source: "gallery" | "session" | "insert") => {
-    if (localImportRef.current || conversionRef.current || pixsoImportRef.current ||
-      figJobRef.current || canvasCreation.current || browserImport.busy || importingSource) return
+  const handleImportHtmlFile = async (source: "draft" | "session" | "insert") => {
+    if (
+      localImportRef.current ||
+      conversionRef.current ||
+      pixsoImportRef.current ||
+      figJobRef.current ||
+      canvasCreation.current ||
+      browserImport.busy ||
+      importingSource
+    )
+      return
     const client = getDesignSessionClient()
     const sessionId = currentSessionIdRef.current
     const operation: LocalPackageImport = {
-      requestId: crypto.randomUUID(), source, sessionId, epoch: sessionEpochRef.current,
+      requestId: crypto.randomUUID(),
+      source,
+      sessionId,
+      epoch: sessionEpochRef.current,
       startWorkspace: workspacePath,
-      designSystemId: source === "gallery" ? createDesignSystemId :
-        tabStatesRef.current[SINGLE_DESIGN_TAB_ID]?.selectedDesignSystemId ?? null
+      designSystemId:
+        source === "draft"
+          ? createDesignSystemId
+          : (tabStatesRef.current[SINGLE_DESIGN_TAB_ID]?.selectedDesignSystemId ?? null)
     }
     localImportRef.current = operation
     setImportingSource("html")
     setLocalImportError("")
+    setBatchRetryCount(0)
     try {
-      const snapshot = source !== "gallery" && sessionId ? client.get(sessionId) : undefined
-      if (source !== "gallery" && !snapshot?.workspacePath) throw new Error("请先选择设计工作目录")
+      const snapshot = source !== "draft" && sessionId ? client.get(sessionId) : undefined
+      if (source !== "draft" && !snapshot?.workspacePath) throw new Error("请先选择设计工作目录")
       const stage = await window.api.design.stageImportPackage({
-        requestId: operation.requestId, workspacePath: snapshot?.workspacePath ?? undefined,
-        workspaceParentPath: source === "gallery" ? workspaceParentPath : undefined,
-        sessionId: snapshot?.id, expectedWorkspaceRevision: snapshot?.workspaceRevision
+        requestId: operation.requestId,
+        workspacePath: snapshot?.workspacePath ?? undefined,
+        workspaceParentPath: source === "draft" ? workspaceParentPath : undefined,
+        sessionId: snapshot?.id,
+        expectedWorkspaceRevision: snapshot?.workspaceRevision
       })
       operation.workspace = stage.workspacePath ?? snapshot?.workspacePath ?? undefined
       if (localImportRef.current !== operation || sessionEpochRef.current !== operation.epoch) {
-        if (stage.stageId) void window.api.design.cancelImportPackage(stage.stageId).catch(() => undefined)
+        if (stage.stageId)
+          void window.api.design.cancelImportPackage(stage.stageId).catch(() => undefined)
         return
       }
-      if (stage.canceled) { cancelLocalImport(); return }
+      if (stage.canceled) {
+        cancelLocalImport()
+        return
+      }
       if (!stage.success || !stage.stageId || !stage.pages?.length)
         throw new Error(stage.error || "解析导入文件失败")
       operation.stageId = stage.stageId
@@ -2713,42 +2772,71 @@ export function DesignView({
   }
 
   const handleImportUrl: DesignBrowserImportStrategies["importHtml"] = async ({
-    document, workspace, origin, purpose, allowRestrictedPage, isCurrent, onProgress, setCancel
+    document,
+    workspace,
+    origin,
+    purpose,
+    allowRestrictedPage,
+    isCurrent,
+    onProgress,
+    setCancel
   }) => {
     const api = window.api.design
     const client = getDesignSessionClient()
     const requestId = crypto.randomUUID()
     const expectedSession = origin.kind === "html" ? origin.sessionId : null
-    const sourceRequirementEntry = expectedSession ? loadActiveRequirementDesignEntry(expectedSession) : null
+    const sourceRequirementEntry = expectedSession
+      ? loadActiveRequirementDesignEntry(expectedSession)
+      : null
     const assertCurrent = () => {
       if (!isCurrent()) throw new Error("页面抓取已取消或会话已切换")
     }
     let retained = false
+    let finishCommit: (() => void) | undefined
     const adopt = async (commit: Parameters<typeof api.commitUrlImport>[1]) => {
       assertCurrent()
-      const snapshot = await api.commitUrlImport(requestId, commit)
+      finishCommit = beginDesignCreation()
+      if (!finishCommit) throw new Error("请等待当前创建完成")
+      if (!(await saveWorkspace())) throw new Error("编辑尚未保存")
+      assertCurrent()
+      // The seed already contains the chosen baseline and the latest composer selections.
+      const snapshot = await api.commitUrlImport(
+        requestId,
+        commit.mode === "create"
+          ? { ...commit, groupId: origin.groupId, initialSettings: origin.initialSettings }
+          : commit
+      )
       retained = true
       return snapshot
     }
     const unsubscribe = api.onUrlImportProgress((progress) => {
       if (progress.requestId === requestId) onProgress(progress.message)
     })
-    setCancel(() => {
+    setCancel(async () => {
       unsubscribe()
-      void api.cancelUrlImport(requestId).catch(() => undefined)
+      await api.cancelUrlImport(requestId)
     })
     let captured: DesignImportResult | undefined
     try {
       captured = await api.importFromUrl({
-        requestId, source: "current-browser",
-        workspaceParentPath: origin.kind === "creation" ? workspace ?? undefined : undefined,
-        sessionId: purpose === "reference" ? expectedSession ?? undefined : undefined,
-        expectedWorkspaceRevision: expectedSession ? client.get(expectedSession)?.workspaceRevision : undefined,
-        documentGeneration: document.generation, allowRestrictedPage, includeInteractionRecording: purpose === "edit"
+        requestId,
+        source: "current-browser",
+        workspaceParentPath: origin.kind === "creation" ? (workspace ?? undefined) : undefined,
+        sessionId: purpose === "reference" ? (expectedSession ?? undefined) : undefined,
+        expectedWorkspaceRevision: expectedSession
+          ? client.get(expectedSession)?.workspaceRevision
+          : undefined,
+        documentGeneration: document.generation,
+        allowRestrictedPage,
+        includeInteractionRecording: purpose === "edit"
       })
       assertCurrent()
       if (!captured.success || !captured.html || !captured.artifactPath)
-        return { success: false, error: captured.error, restricted: captured.status === "needs_user_action" }
+        return {
+          success: false,
+          error: captured.error,
+          restricted: captured.status === "needs_user_action"
+        }
       const sourceUrl = captured.finalUrl || document.url
       const label = captured.title || new URL(sourceUrl).hostname
       const warnings = captured.warnings.map((item) => item.message)
@@ -2764,14 +2852,14 @@ export function DesignView({
           sessionId,
           createNew: true,
           preserveComposerDraft: origin.kind === "html",
+          preferredModelId: origin.preferredModelId,
           html: captured.html,
           artifactPath: prepared.artifactPath,
           workspacePath: captureWorkspace,
           sourceInfo: { kind: "import_url", label, detail: sourceUrl },
           userMessage: `基于网页编辑：${label}`,
           warnings,
-          // Keep the captured page's appearance as the editing baseline.
-          designSystemId: null,
+          designSystemId: null, // Keep the captured page's appearance as the editing baseline.
           assertCurrent,
           commit: (seed) => adopt({ mode: "create", seed })
         })
@@ -2787,7 +2875,6 @@ export function DesignView({
             bindingReady: true
           })
         }
-        setCreationPageOpen(false)
         showToast("网页已还原为 HTML。如需编辑独立图层，请选择工具栏中的「转为矢量画布」。")
         requestAnimationFrame(() => composerRef.current?.focus())
         return { success: true }
@@ -2809,19 +2896,29 @@ export function DesignView({
       }
       if (!expectedSession) {
         const id = captured.designSessionId ?? `ds_${uuid().slice(0, 8)}`
-        const system = designSystems.find(item => item.id === origin.designSystemId)
+        const system = designSystems.find((item) => item.id === origin.designSystemId)
         const snapshot = await adopt({
           mode: "create",
           seed: {
-            id, workspacePath: captureWorkspace,
+            id,
+            workspacePath: captureWorkspace,
             meta: {
-              id, title: label, kind: "import_url", sourceLabel: label,
-              createdAt: Date.now(), updatedAt: Date.now(),
-              designSystemId: system?.id ?? null,
+              id,
+              title: label,
+              kind: "import_url",
+              sourceLabel: label,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              designSystemId: origin.designSystemId,
               designSystemName: system?.name ?? null,
               designSystemCategory: system?.category ?? null
             },
-            state: { ...makeTabState(), selectedDesignSystemId: system?.id ?? null, attachedFiles: [attachment] }
+            state: {
+              ...makeTabState(),
+              selectedDesignSystemId: origin.designSystemId,
+              selectedModelId: origin.preferredModelId ?? null,
+              attachedFiles: [attachment]
+            }
           }
         })
         client.ingest(snapshot)
@@ -2833,78 +2930,110 @@ export function DesignView({
         client.ingest(snapshot)
         if (!isCurrent()) return { success: true }
       }
-      showToast(warnings.length
-        ? `页面参考已添加：${warnings.slice(0, 2).join("；")}`
-        : "页面已添加为参考，可补充需求后发送")
+      showToast(
+        warnings.length
+          ? `页面参考已添加：${warnings.slice(0, 2).join("；")}`
+          : "页面已添加为参考，可补充需求后发送"
+      )
       requestAnimationFrame(() => composerRef.current?.focus())
       return { success: true }
     } catch (error) {
-      return { success: false, error: formatBrowserPageConfirmationError(error, "导入链接页面失败") }
+      return {
+        success: false,
+        error: formatBrowserPageConfirmationError(error, "导入链接页面失败")
+      }
     } finally {
       unsubscribe()
       if (captured && !retained) await api.finishUrlImport(requestId, false).catch(() => undefined)
+      finishCommit?.()
     }
   }
 
-  // Navigation detaches the view; only the explicit Stop action cancels a run.
-  const openSession = useCallback(
-    async (id: string, isCurrent: () => boolean = () => true) => {
-      const previous = currentSessionIdRef.current
-      if (!isCurrent()) return false
-      // 重选当前会话不会触发加载 Effect，因此直接复用已打开状态，避免恢复页卡死。
-      if (currentSessionIdRef.current === id) {
-        setCreationPageOpen(false)
-        localStorage.setItem(SESSION_LAST_KEY, id)
-        return true
-      }
-      cancelImports()
-      if (!(await flushBeforeNavigation()) || currentSessionIdRef.current !== previous || !isCurrent()) return false
-      setCreationPageOpen(false)
-      void flushArtifactEdits().catch(error => showToast(String(error)))
-      setSessionOpening(true)
-      const session = loadSessionById(id)
-      tabStatesRef.current = session.tabStates
-      setTabStates(session.tabStates)
-      setCurrentSessionId(id)
-      localStorage.setItem(SESSION_LAST_KEY, id)
-      return true
-    },
-    [cancelImports, flushArtifactEdits, flushBeforeNavigation, setCurrentSessionId]
-  )
+  const openSession = useCallback(async (id: string, isCurrent: () => boolean = () => true) => {
+    if (!isCurrent()) return false
+    if (currentSessionIdRef.current === id) return true
+    return guardDesignNavigation(() => showDesignSession(id), isCurrent)
+  }, [])
 
   const createOfflineCanvas = async () => {
-    if (canvasCreation.current || figJobRef.current || pixsoImportRef.current || localImportRef.current) return
-    const requestId = crypto.randomUUID()
+    if (
+      attachmentLoadingRef.current ||
+      pendingSendRef.current ||
+      browserImport.active() ||
+      canvasCreation.current ||
+      figJobRef.current ||
+      pixsoImportRef.current ||
+      localImportRef.current
+    )
+      return
+    if (groupId && !group) {
+      showToast("原分组已删除，请重新选择归属")
+      return
+    }
+    const release = beginDesignCreation(false)
+    if (!release) return
+    const key = JSON.stringify([workspaceParentPath, creationOptions])
+    const last = draft?.canvasRequest ?? groupCanvasRequest.current
+    const requestId = last?.key === key ? last.id : crypto.randomUUID()
+    if (draft) draft.canvasRequest = { key, id: requestId }
+    else groupCanvasRequest.current = { key, id: requestId }
     const epoch = sessionEpochRef.current
+    const navigation = useDesignWorkspaceController.getState().epoch
     canvasCreation.current = requestId
-    const isCurrent = () => canvasCreation.current === requestId && sessionEpochRef.current === epoch
+    const isCurrent = () =>
+      canvasCreation.current === requestId &&
+      sessionEpochRef.current === epoch &&
+      useDesignWorkspaceController.getState().epoch === navigation
     setCanvasBusy(true)
+    let created = false
     try {
-      const snapshot = await window.api.design.canvas.create({ workspaceParentPath,
-        requestId, designSystemId: createDesignSystemId ?? undefined, preferredModelId: getLastModelId() ?? undefined })
+      if (!(await saveWorkspace()) || !isCurrent()) return
+      const snapshot = await window.api.design.canvas.create({
+        ...creationOptions,
+        workspaceParentPath,
+        requestId
+      })
+      created = true
       getDesignSessionClient().ingest(snapshot)
-      if (isCurrent()) await openSession(snapshot.id, isCurrent)
-    } catch (error) { if (isCurrent()) showToast(String(error)) }
-    finally {
-      if (canvasCreation.current === requestId) {
-        canvasCreation.current = null
-        setCanvasBusy(false)
-      }
+      if (draft) draft.canvasRequest = undefined
+      groupCanvasRequest.current = undefined
+      if (isCurrent())
+        showDesignSession(snapshot.id, "draw", draft && hasDraftContent(draft) ? draft : undefined)
+    } catch (error) {
+      if (isCurrent()) showToast(created ? "画布已创建，可从左侧设计列表打开" : String(error))
+    } finally {
+      release()
+      canvasCreation.current = null
+      setCanvasBusy(false)
     }
   }
 
   const stageOfflineFig = async () => {
-    if (figJobRef.current || localImportRef.current || conversionRef.current || pixsoImportRef.current ||
-      canvasCreation.current || browserImport.busy || importingSource) return
-    const operation = { id: crypto.randomUUID(), epoch: sessionEpochRef.current,
-      workspace: workspacePath, committing: false }
+    if (
+      figJobRef.current ||
+      localImportRef.current ||
+      conversionRef.current ||
+      pixsoImportRef.current ||
+      canvasCreation.current ||
+      browserImport.busy ||
+      importingSource
+    )
+      return
+    const operation = {
+      id: crypto.randomUUID(),
+      epoch: sessionEpochRef.current,
+      workspace: workspacePath,
+      committing: false
+    }
     figJobRef.current = operation
-    const isCurrent = () => figJobRef.current === operation && sessionEpochRef.current === operation.epoch
+    const isCurrent = () =>
+      figJobRef.current === operation && sessionEpochRef.current === operation.epoch
     setFigJob(operation.id)
     const release = blockDesignCanvas()
     try {
       const stage = await window.api.design.canvas.stageImport({
-        workspaceParentPath, requestId: operation.id
+        workspaceParentPath,
+        requestId: operation.id
       })
       if (!isCurrent()) return
       if (stage) setFigStage(stage)
@@ -2922,13 +3051,19 @@ export function DesignView({
   const confirmOfflineFig = async (title: string) => {
     const operation = figJobRef.current
     if (!operation || operation.committing || figStage?.jobId !== operation.id) return
-    const isCurrent = () => figJobRef.current === operation && sessionEpochRef.current === operation.epoch
+    const isCurrent = () =>
+      figJobRef.current === operation && sessionEpochRef.current === operation.epoch
+    const release = beginDesignCreation()
+    if (!release) return
     operation.committing = true
     setFigCommitting(true)
     setFigError("")
     try {
       const snapshot = await window.api.design.canvas.commitImport({
-        jobId: operation.id, commandId: operation.id, title, preferredModelId: getLastModelId() ?? undefined
+        jobId: operation.id,
+        commandId: operation.id,
+        title,
+        ...creationOptions
       })
       if (!isCurrent()) {
         getDesignSessionClient().ingest(snapshot)
@@ -2939,6 +3074,7 @@ export function DesignView({
     } catch (error) {
       if (isCurrent()) setFigError(formatBrowserPageConfirmationError(error, "保存 .fig 画布失败"))
     } finally {
+      release()
       if (isCurrent()) {
         operation.committing = false
         setFigCommitting(false)
@@ -2948,21 +3084,37 @@ export function DesignView({
 
   // 消费需求详情页传入的数据：首次创建会话，后续打开已有会话。
   useEffect(() => {
-    if (!currentSessionId || !requirementEntry?.workspacePath ||
-        requirementEntry.source === "space" || requirementEntry.source === "remote") return
-    void window.api.requirements?.list?.().then(repairLocalRequirementDesignRoots).catch(console.error)
+    if (
+      !currentSessionId ||
+      !requirementEntry?.workspacePath ||
+      requirementEntry.source === "space" ||
+      requirementEntry.source === "remote"
+    )
+      return
+    void window.api.requirements
+      ?.list?.()
+      .then(repairLocalRequirementDesignRoots)
+      .catch(console.error)
   }, [currentSessionId, requirementEntry?.source, requirementEntry?.workspacePath])
 
   type WorkspaceDecision = "move" | "keep" | "cancel"
   const [workspacePrompt, setWorkspacePrompt] = useState<RequirementWorkspacePrompt | null>(null)
   const resolveWorkspacePrompt = useRef<((choice: WorkspaceDecision) => void) | null>(null)
-  useEffect(() => () => { resolveWorkspacePrompt.current?.("cancel") }, [])
-  const decideRequirementWorkspace = useCallback((prompt: RequirementWorkspacePrompt) =>
-    new Promise<WorkspaceDecision>((resolve) => {
+  useEffect(
+    () => () => {
       resolveWorkspacePrompt.current?.("cancel")
-      resolveWorkspacePrompt.current = resolve
-      setWorkspacePrompt(prompt)
-    }), [])
+    },
+    []
+  )
+  const decideRequirementWorkspace = useCallback(
+    (prompt: RequirementWorkspacePrompt) =>
+      new Promise<WorkspaceDecision>((resolve) => {
+        resolveWorkspacePrompt.current?.("cancel")
+        resolveWorkspacePrompt.current = resolve
+        setWorkspacePrompt(prompt)
+      }),
+    []
+  )
   const finishWorkspacePrompt = (choice: WorkspaceDecision) => {
     const resolve = resolveWorkspacePrompt.current
     resolveWorkspacePrompt.current = null
@@ -2974,21 +3126,37 @@ export function DesignView({
     }
   }
   const requirementWorkspaceDialog = workspacePrompt && (
-    <Dialog open onOpenChange={(open) => { if (!open) finishWorkspacePrompt("cancel") }}>
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) finishWorkspacePrompt("cancel")
+      }}
+    >
       <DialogContent>
         <DialogHeader>
           <DialogTitle>切换到需求工作目录</DialogTitle>
           <DialogDescription>
-            「{workspacePrompt.title}」已有设计内容。迁移会将该设计的产物和上下文移动到需求工作目录。
+            「{workspacePrompt.title}
+            」已有设计内容。迁移会将该设计的产物和上下文移动到需求工作目录。
           </DialogDescription>
         </DialogHeader>
         <dl className="space-y-2 break-all text-sm">
-          <div><dt className="font-medium">当前目录</dt><dd>{workspacePrompt.current ?? "未配置"}</dd></div>
-          <div><dt className="font-medium">需求工作目录</dt><dd>{workspacePrompt.destination}</dd></div>
+          <div>
+            <dt className="font-medium">当前目录</dt>
+            <dd>{workspacePrompt.current ?? "未配置"}</dd>
+          </div>
+          <div>
+            <dt className="font-medium">需求工作目录</dt>
+            <dd>{workspacePrompt.destination}</dd>
+          </div>
         </dl>
         <DialogFooter>
-          <Button variant="ghost" onClick={() => finishWorkspacePrompt("cancel")}>取消</Button>
-          <Button variant="outline" onClick={() => finishWorkspacePrompt("keep")}>保留原目录</Button>
+          <Button variant="ghost" onClick={() => finishWorkspacePrompt("cancel")}>
+            取消
+          </Button>
+          <Button variant="outline" onClick={() => finishWorkspacePrompt("keep")}>
+            保留原目录
+          </Button>
           <Button onClick={() => finishWorkspacePrompt("move")}>迁移到需求工作目录</Button>
         </DialogFooter>
       </DialogContent>
@@ -2996,7 +3164,7 @@ export function DesignView({
   )
 
   useRequirementDesignEntry({
-    sessionReady,
+    sessionReady: !sessionOpening,
     createSession,
     openSession,
     onEntryChange: setRequirementEntry,
@@ -3007,48 +3175,27 @@ export function DesignView({
   const requirementCanvasPageId = requirementEntry?.canvasPageId
   const requirementCanvasSessionId = requirementEntry?.htmlId
   useEffect(() => {
-    if (!requirementCanvasPageId || readyCanvasSession !== requirementCanvasSessionId || !readyCanvasSession) return
+    if (
+      !requirementCanvasPageId ||
+      readyCanvasSession !== requirementCanvasSessionId ||
+      !readyCanvasSession
+    )
+      return
     const attachment = getDesignSessionClient().getCanvasAttachment(readyCanvasSession)
     if (!attachment) return
     let cancelled = false
-    void window.electron.ipcRenderer.invoke(REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL, {
-      ...attachment, pageId: requirementCanvasPageId
-    }).catch((error: unknown) => {
-      if (!cancelled) showToast(error instanceof Error ? error.message : String(error))
-    })
-    return () => { cancelled = true }
+    void window.electron.ipcRenderer
+      .invoke(REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL, {
+        ...attachment,
+        pageId: requirementCanvasPageId
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) showToast(error instanceof Error ? error.message : String(error))
+      })
+    return () => {
+      cancelled = true
+    }
   }, [readyCanvasSession, requirementCanvasPageId, requirementCanvasSessionId, showToast])
-
-  const backToGallery = useCallback(async () => {
-    const id = currentSessionIdRef.current
-    cancelImports()
-    if (!(await flushBeforeNavigation()) || currentSessionIdRef.current !== id) return
-    void flushArtifactEdits().catch(error => showToast(String(error)))
-    setCurrentSessionId(null)
-    setSessionOpening(false)
-    localStorage.removeItem(SESSION_LAST_KEY)
-    setSessionIndex(getDesignSessionClient().list())
-  }, [cancelImports, flushArtifactEdits, flushBeforeNavigation, setCurrentSessionId])
-
-  const deleteSession = useCallback(
-    async (id: string) => {
-      await getDesignSessionClient().remove(id)
-      if (currentSessionIdRef.current === id) {
-        cancelImports()
-        setCurrentSessionId(null)
-        setSessionOpening(false)
-      }
-      try {
-        await removeRequirementEntry(id)
-        if (localStorage.getItem(SESSION_LAST_KEY) === id) localStorage.removeItem(SESSION_LAST_KEY)
-        localStorage.removeItem(sessionDataKey(id))
-        localStorage.setItem(`design_migrated_v1_${id}`, "1")
-      } catch (error) {
-        showToast(`设计已删除，清理本地记录失败：${String(error)}`)
-      }
-    },
-    [cancelImports, removeRequirementEntry, setCurrentSessionId, showToast]
-  )
 
   // ── Inject / remove mode scripts when activeMode changes ─
   useEffect(() => {
@@ -3081,7 +3228,8 @@ export function DesignView({
       injectIntoIframe(iframeRef.current, EDIT_SELECT_CLEANUP)
     } else if (activeMode === "edit") {
       injectIntoIframe(iframeRef.current, COMMENT_CLEANUP)
-      if (!window.api.design.sessions.inspectEditable) injectIntoIframe(iframeRef.current, EDIT_SELECT_INJECT)
+      if (!window.api.design.sessions.inspectEditable)
+        injectIntoIframe(iframeRef.current, EDIT_SELECT_INJECT)
     } else if (activeMode === "move") {
       injectIntoIframe(iframeRef.current, COMMENT_CLEANUP)
       injectIntoIframe(iframeRef.current, EDIT_SELECT_CLEANUP)
@@ -3101,7 +3249,15 @@ export function DesignView({
       injectIntoIframe(iframeRef.current, EDIT_SELECT_CLEANUP)
       sendToIframe(iframeRef.current, { type: "__deactivate_edit_mode" })
     }
-  }, [activeMode, activeTabId, activeAssetPreview, isVectorCanvas, visibleDraft, previewLoad, updateTs])
+  }, [
+    activeMode,
+    activeTabId,
+    activeAssetPreview,
+    isVectorCanvas,
+    visibleDraft,
+    previewLoad,
+    updateTs
+  ])
 
   useEffect(() => {
     if (visibleDraft || !activeAssetPreview || !iframeRef.current?.contentWindow) return
@@ -3170,50 +3326,62 @@ export function DesignView({
         refreshFrameAnnotations((n) => n + 1)
       })
     }
-    const cleanup = previewDocuments(root).slice(1).map(({ doc }) => {
-      const win = doc.defaultView
-      win?.addEventListener("scroll", onScroll, true)
-      const style = doc.createElement("style")
-      style.textContent = DESIGN_COMMENT_HOVER_STYLE
-      let hover: Element | null = null
-      const clearHover = () => {
-        hover?.classList.remove("__cm_h")
-        hover = null
-      }
-      const over = (event: MouseEvent) => {
-        clearHover()
-        const target = event.target as Element | null
-        if (!target?.hasAttribute?.("data-design-node")) return
-        hover = target
-        hover.classList.add("__cm_h")
-      }
-      const click = (event: MouseEvent) => {
-        event.preventDefault()
-        event.stopImmediatePropagation()
-        const point = designRectInPage(root, doc, { x: event.clientX, y: event.clientY, width: 0, height: 0 })
-        const anchor = point && getPointAnchor(root, point)
-        if (!point || !anchor || !splitFrameNodeId(anchor.nodeId)) return
-        updateTs(activeTabId, {
-          draftComment: { pageX: point.x, pageY: point.y, elementDesc: anchor.label || "元素", anchor },
-          activeCommentId: null
-        })
-      }
-      if (activeMode === "comment") {
-        style.setAttribute("data-design-host-runtime", "comments")
-        doc.head.appendChild(style)
-        doc.addEventListener("mouseover", over, true)
-        doc.addEventListener("mouseout", clearHover, true)
-        doc.addEventListener("click", click, true)
-      }
-      return () => {
-        win?.removeEventListener("scroll", onScroll, true)
-        doc.removeEventListener("mouseover", over, true)
-        doc.removeEventListener("mouseout", clearHover, true)
-        doc.removeEventListener("click", click, true)
-        clearHover()
-        style.remove()
-      }
-    })
+    const cleanup = previewDocuments(root)
+      .slice(1)
+      .map(({ doc }) => {
+        const win = doc.defaultView
+        win?.addEventListener("scroll", onScroll, true)
+        const style = doc.createElement("style")
+        style.textContent = DESIGN_COMMENT_HOVER_STYLE
+        let hover: Element | null = null
+        const clearHover = () => {
+          hover?.classList.remove("__cm_h")
+          hover = null
+        }
+        const over = (event: MouseEvent) => {
+          clearHover()
+          const target = event.target as Element | null
+          if (!target?.hasAttribute?.("data-design-node")) return
+          hover = target
+          hover.classList.add("__cm_h")
+        }
+        const click = (event: MouseEvent) => {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          const point = designRectInPage(root, doc, {
+            x: event.clientX,
+            y: event.clientY,
+            width: 0,
+            height: 0
+          })
+          const anchor = point && getPointAnchor(root, point)
+          if (!point || !anchor || !splitFrameNodeId(anchor.nodeId)) return
+          updateTs(activeTabId, {
+            draftComment: {
+              pageX: point.x,
+              pageY: point.y,
+              elementDesc: anchor.label || "元素",
+              anchor
+            },
+            activeCommentId: null
+          })
+        }
+        if (activeMode === "comment") {
+          style.setAttribute("data-design-host-runtime", "comments")
+          doc.head.appendChild(style)
+          doc.addEventListener("mouseover", over, true)
+          doc.addEventListener("mouseout", clearHover, true)
+          doc.addEventListener("click", click, true)
+        }
+        return () => {
+          win?.removeEventListener("scroll", onScroll, true)
+          doc.removeEventListener("mouseover", over, true)
+          doc.removeEventListener("mouseout", clearHover, true)
+          doc.removeEventListener("click", click, true)
+          clearHover()
+          style.remove()
+        }
+      })
     return () => {
       cancelAnimationFrame(raf)
       cleanup.forEach((dispose) => dispose())
@@ -3294,7 +3462,12 @@ export function DesignView({
 
       // ── Comment click ──────────────────────────────────────
       if (msg.type === "__comment_click") {
-        const { pageX, pageY, elementDesc, anchor: bridgeAnchor } = msg as {
+        const {
+          pageX,
+          pageY,
+          elementDesc,
+          anchor: bridgeAnchor
+        } = msg as {
           pageX: number
           pageY: number
           elementDesc: string
@@ -3383,8 +3556,11 @@ export function DesignView({
         const tabId = activeTabIdRef.current
         const state = tabStatesRef.current[tabId]
         if (!state) return
-        const source = getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state ?? state
-        const sourceVariations = source.variations.length ? source.variations : parseVariations(source.html)
+        const source =
+          getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state ?? state
+        const sourceVariations = source.variations.length
+          ? source.variations
+          : parseVariations(source.html)
         const targetHtml = state.activeVariationId
           ? (sourceVariations.find((v) => v.id === state.activeVariationId)?.html ?? source.html)
           : source.html
@@ -3428,24 +3604,33 @@ export function DesignView({
     if (!sessionId) return undefined
     const client = getDesignSessionClient()
     const workspaceRevision = client.get(sessionId)?.workspaceRevision
-    return { sessionId, workspaceRevision,
-      isCurrent: () => sessionEpochRef.current === epoch && currentSessionIdRef.current === sessionId &&
-        client.get(sessionId)?.workspaceRevision === workspaceRevision }
+    return {
+      sessionId,
+      workspaceRevision,
+      isCurrent: () =>
+        sessionEpochRef.current === epoch &&
+        currentSessionIdRef.current === sessionId &&
+        client.get(sessionId)?.workspaceRevision === workspaceRevision
+    }
   }, [])
 
-  const flushRunEditors = useCallback(async (isCurrent: () => boolean): Promise<boolean> => {
-    let editing = "编辑"
-    try {
-      await directEditor.flush()
-      if (!isCurrent()) return false
-      editing = "微调"
-      await tweakEditor.flush()
-      return isCurrent()
-    } catch (error) {
-      if (isCurrent()) showToast(`${editing}尚未保存：${error instanceof Error ? error.message : String(error)}`)
-      return false
-    }
-  }, [directEditor.flush, tweakEditor.flush, showToast])
+  const flushRunEditors = useCallback(
+    async (isCurrent: () => boolean): Promise<boolean> => {
+      let editing = "编辑"
+      try {
+        await directEditor.flush()
+        if (!isCurrent()) return false
+        editing = "微调"
+        await tweakEditor.flush()
+        return isCurrent()
+      } catch (error) {
+        if (isCurrent())
+          showToast(`${editing}尚未保存：${error instanceof Error ? error.message : String(error)}`)
+        return false
+      }
+    },
+    [directEditor.flush, tweakEditor.flush, showToast]
+  )
 
   const saveRequirementDesign = async (origin: DesignRunOrigin) => {
     const assertCurrent = () => {
@@ -3503,10 +3688,13 @@ export function DesignView({
       const client = getDesignSessionClient()
       const snapshot = client.get(origin.sessionId)
       const attachment = client.getCanvasAttachment(origin.sessionId)
-      const pageId = attachment && window.electron?.ipcRenderer
-        ? await window.electron.ipcRenderer.invoke(REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL, attachment)
-          .then(result => (result as { pageId: string }).pageId).catch(() => undefined)
-        : undefined
+      const pageId =
+        attachment && window.electron?.ipcRenderer
+          ? await window.electron.ipcRenderer
+              .invoke(REQUIREMENT_DESIGN_CANVAS_PAGE_CHANNEL, attachment)
+              .then((result) => (result as { pageId: string }).pageId)
+              .catch(() => undefined)
+          : undefined
       if (!origin.isCurrent()) return
       const variation = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]?.activeVariationId
       const variationId = variation === "a" || variation === "b" ? variation : null
@@ -3515,9 +3703,13 @@ export function DesignView({
         title: snapshot?.meta.title ?? "设计稿",
         workspacePath: snapshot?.workspacePath ?? null,
         selector: snapshot?.state.canvas
-          ? pageId ? { kind: "canvas", sessionId: origin.sessionId, pageId } : undefined
+          ? pageId
+            ? { kind: "canvas", sessionId: origin.sessionId, pageId }
+            : undefined
           : { kind: "html", sessionId: origin.sessionId, variationId },
-        allCanvasPages: snapshot?.state.canvas?.source === "pixso_zip" || snapshot?.state.canvas?.source === "fig",
+        allCanvasPages:
+          snapshot?.state.canvas?.source === "pixso_zip" ||
+          snapshot?.state.canvas?.source === "fig",
         flush: () => saveRequirementDesign(origin)
       })
     } catch (error) {
@@ -3529,7 +3721,10 @@ export function DesignView({
   }
 
   const startManagedRun = useCallback(
-    async (request: Omit<DesignRunRequest, "requestId" | "designSessionId">, origin: DesignRunOrigin) => {
+    async (
+      request: Omit<DesignRunRequest, "requestId" | "designSessionId">,
+      origin: DesignRunOrigin
+    ) => {
       if (!origin.isCurrent()) return
       if (attachmentLoadingRef.current) {
         showToast("正在读取附件，请稍候再发送")
@@ -3539,36 +3734,50 @@ export function DesignView({
       if (!origin.isCurrent()) return
       try {
         const requestId = origin.composerRequest?.requestId ?? uuid()
-        await getDesignSessionClient().start({
-          ...request,
-          requestId,
-          designSessionId: origin.sessionId,
-          expectedWorkspaceRevision: origin.workspaceRevision,
-          ...(origin.composerRequest && {
-            submittedUserMessage: { ...origin.composerRequest.submittedUserMessage, id: requestId },
-            clearComposerOnStart: true
-          })
-        }, () => origin.isCurrent() && !attachmentLoadingRef.current)
+        await getDesignSessionClient().start(
+          {
+            ...request,
+            requestId,
+            designSessionId: origin.sessionId,
+            expectedWorkspaceRevision: origin.workspaceRevision,
+            ...(origin.composerRequest && {
+              submittedUserMessage: {
+                ...origin.composerRequest.submittedUserMessage,
+                id: requestId
+              },
+              clearComposerOnStart: true
+            })
+          },
+          () => origin.isCurrent() && !attachmentLoadingRef.current
+        )
       } catch (error) {
-        const message = (error instanceof Error ? error.message : String(error))
-          .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, "")
-        if (origin.isCurrent()) showToast(`启动设计失败：${message}`)
+        const message = (error instanceof Error ? error.message : String(error)).replace(
+          /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,
+          ""
+        )
+        if (origin.isCurrent()) {
+          if (currentSessionIdRef.current) showToast(`启动设计失败：${message}`)
+          else reportDesignError(`启动设计失败：${message}`)
+        }
       }
     },
     [flushRunEditors, showToast]
   )
 
-  const validatePageAssetSubmission = useCallback((state: TabState, assets: readonly DesignPageAssetRef[]) => {
-    if (assets.length && (!state.html || !state.artifactPath)) {
-      showToast("先生成或导入页面，再添加页面图片")
-      return false
-    }
-    if (new Set(assets.map(({ assetId }) => assetId)).size > DESIGN_PAGE_ASSET_MAX_FILES) {
-      showToast("一次最多发送 8 张页面图片")
-      return false
-    }
-    return true
-  }, [showToast])
+  const validatePageAssetSubmission = useCallback(
+    (state: TabState, assets: readonly DesignPageAssetRef[]) => {
+      if (assets.length && (!state.html || !state.artifactPath)) {
+        showToast("先生成或导入页面，再添加页面图片")
+        return false
+      }
+      if (new Set(assets.map(({ assetId }) => assetId)).size > DESIGN_PAGE_ASSET_MAX_FILES) {
+        showToast("一次最多发送 8 张页面图片")
+        return false
+      }
+      return true
+    },
+    [showToast]
+  )
 
   const startGeneration = useCallback(
     async (
@@ -3590,18 +3799,27 @@ export function DesignView({
       const state = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
       const hasFrameTarget = patchTargets?.some((target) => splitFrameNodeId(target.nodeId))
       if (!validatePageAssetSubmission(state, pageAssets)) return
-      const local = isIteration && !image && !state.draftPreview && (pageAssets.length > 0 ||
-        (!skill && !state.creationSelection?.template.package && (hasFrameTarget || shouldUseDesignPatch(prompt, !!patchTargets?.length))))
+      const local =
+        isIteration &&
+        !image &&
+        !state.draftPreview &&
+        (pageAssets.length > 0 ||
+          (!skill &&
+            !state.creationSelection?.template.package &&
+            (hasFrameTarget || shouldUseDesignPatch(prompt, !!patchTargets?.length))))
       const bridge = activeAssetPreviewRef.current
       let patch: DesignRunRequest["patch"]
       if (local) {
         const targets = patchTargets ?? []
         let observations: DesignCanvasObservationItem[] = []
         if (bridge) {
-          const nodeIds = targets.map((target) => target.nodeId).filter((id): id is string => Boolean(id))
+          const nodeIds = targets
+            .map((target) => target.nodeId)
+            .filter((id): id is string => Boolean(id))
           if (nodeIds.length) {
             const reply = await queryCanvasRpc<{ observations?: DesignCanvasObservationItem[] }>(
-              "__design_query_observations", { nodeIds }
+              "__design_query_observations",
+              { nodeIds }
             )
             if (!origin.isCurrent()) return
             observations = reply?.observations ?? []
@@ -3610,16 +3828,44 @@ export function DesignView({
           observations = targets.flatMap((target) => {
             const scoped = splitFrameNodeId(target.nodeId)
             const root = iframeRef.current?.contentDocument ?? null
-            const doc = scoped ? previewDocuments(root).find((entry) => entry.frameId === scoped.frameId)?.doc : root
-            const element = doc && [...doc.querySelectorAll<HTMLElement>("[data-design-node]")]
-              .find((candidate) => candidate.dataset.designNode === (scoped?.nodeId ?? target.nodeId))
+            const doc = scoped
+              ? previewDocuments(root).find((entry) => entry.frameId === scoped.frameId)?.doc
+              : root
+            const element =
+              doc &&
+              [...doc.querySelectorAll<HTMLElement>("[data-design-node]")].find(
+                (candidate) => candidate.dataset.designNode === (scoped?.nodeId ?? target.nodeId)
+              )
             if (!element) return []
-            return [element, element.parentElement].filter((node): node is HTMLElement => !!node?.dataset.designNode).map((node) => {
-              const style = getComputedStyle(node), box = node.getBoundingClientRect()
-              return { nodeId: scoped ? frameNodeId(scoped.frameId, node.dataset.designNode!) : node.dataset.designNode!,
-                box: { width: box.width, height: box.height },
-                computed: Object.fromEntries(["display", "position", "width", "height", "gap", "padding", "margin", "grid-template-columns", "flex-direction", "font-size", "line-height", "color", "background-color"].map((key) => [key, style.getPropertyValue(key)])) }
-            })
+            return [element, element.parentElement]
+              .filter((node): node is HTMLElement => !!node?.dataset.designNode)
+              .map((node) => {
+                const style = getComputedStyle(node),
+                  box = node.getBoundingClientRect()
+                return {
+                  nodeId: scoped
+                    ? frameNodeId(scoped.frameId, node.dataset.designNode!)
+                    : node.dataset.designNode!,
+                  box: { width: box.width, height: box.height },
+                  computed: Object.fromEntries(
+                    [
+                      "display",
+                      "position",
+                      "width",
+                      "height",
+                      "gap",
+                      "padding",
+                      "margin",
+                      "grid-template-columns",
+                      "flex-direction",
+                      "font-size",
+                      "line-height",
+                      "color",
+                      "background-color"
+                    ].map((key) => [key, style.getPropertyValue(key)])
+                  )
+                }
+              })
           })
         }
         patch = {
@@ -3627,190 +3873,201 @@ export function DesignView({
           variationId: state.activeVariationId,
           artifactRevision: state.artifactRevision ?? 0,
           observations,
-          viewport: bridge ? viewportSizeRef.current : {
-            width: iframeRef.current?.contentWindow?.innerWidth ?? 1440,
-            height: iframeRef.current?.contentWindow?.innerHeight ?? 1000
-          }
+          viewport: bridge
+            ? viewportSizeRef.current
+            : {
+                width: iframeRef.current?.contentWindow?.innerWidth ?? 1440,
+                height: iframeRef.current?.contentWindow?.innerHeight ?? 1000
+              }
         }
       }
-      return startManagedRun({
-        kind: local ? "patch" : "agent",
-        prompt,
-        isIteration,
-        modelId,
-        cleanUserMsg,
-        patch,
-        imageData: image?.base64,
-        mimeType: image?.mimeType,
-        ...designPageAssetRequest(pageAssets),
-        skill,
-        sourceArtifactPath,
-        freshAgentThread,
-        rollback: rollbackSnapshot
-      }, origin)
+      return startManagedRun(
+        {
+          kind: local ? "patch" : "agent",
+          prompt,
+          isIteration,
+          modelId,
+          cleanUserMsg,
+          patch,
+          imageData: image?.base64,
+          mimeType: image?.mimeType,
+          ...designPageAssetRequest(pageAssets),
+          skill,
+          sourceArtifactPath,
+          freshAgentThread,
+          rollback: rollbackSnapshot
+        },
+        origin
+      )
     },
     [startManagedRun, queryCanvasRpc, captureRunOrigin, validatePageAssetSubmission]
   )
 
-  const importPageAssets = useCallback(async (destination?: { commentId?: string; draft?: NonNullable<TabState["draftComment"]> }) => {
-    const sessionId = currentSessionIdRef.current
-    if (!sessionId || attachmentLoadingRef.current || pendingSendRef.current) return
-    const opId = ++attachmentOpIdRef.current
-    const isCurrent = () => opId === attachmentOpIdRef.current && currentSessionIdRef.current === sessionId
-    attachmentLoadingRef.current = true
-    setAttachmentLoading(true)
-    try {
-      if (!(await flushRunEditors(isCurrent))) return
-      const state = getDesignSessionClient().get(sessionId)?.state
-      if (!state?.html || !state.artifactPath) throw new Error("先生成或导入页面，再添加页面图片")
-      const result = await window.api.design.importPageAssets({ sessionId, expectedArtifactRevision: state.artifactRevision ?? 0, multiple: true })
-      if (result.canceled || !isCurrent()) return
-      if (!result.success || !result.assets) throw new Error(result.error || "页面图片上传失败")
-      const imported = result.assets
-      const merge = (assets: DesignPageAssetRef[] = []) => [...assets,
-        ...imported.filter(({ assetId }) => !assets.some((item) => item.assetId === assetId))].slice(0, DESIGN_PAGE_ASSET_MAX_FILES)
-      updateTs(activeTabId, (prev) => {
-        if (destination?.draft) {
-          const draft = prev.draftComment
-          if (!draft || draft.pageX !== destination.draft.pageX || draft.pageY !== destination.draft.pageY) return {}
-          return { draftComment: { ...draft, pageAssets: merge(draft.pageAssets) } }
-        }
-        if (destination?.commentId) return { comments: prev.comments.map((item) => item.id === destination.commentId
-          ? { ...item, pageAssets: merge(item.pageAssets) } : item) }
-        return { attachedPageAssets: merge(prev.attachedPageAssets) }
-      })
-    } catch (error) {
-      if (isCurrent()) showToast(error instanceof Error ? error.message : String(error))
-    } finally {
-      if (isCurrent()) { attachmentLoadingRef.current = false; setAttachmentLoading(false) }
-    }
-  }, [activeTabId, flushRunEditors, showToast, updateTs])
-
-  const pickCanvasImages = useCallback(async (intent: "attach" | "insert" | "replace") => {
-    const id = currentSessionIdRef.current
-    if (!id || attachmentLoadingRef.current || pendingSendRef.current) return
-    const client = getDesignSessionClient()
-    const attachment = client.getCanvasAttachment(id)
-    if (!attachment) { showToast("请等待画布加载完成"); return }
-    const opId = ++attachmentOpIdRef.current
-    const isCurrent = () => currentSessionIdRef.current === id && attachmentOpIdRef.current === opId
-    attachmentLoadingRef.current = true
-    setAttachmentLoading(true)
-    const release = blockDesignCanvas()
-    try {
-      const api = window.api.design.canvas
-      const result = await api.pickImageAssets({ ...attachment, intent })
-      if (!isCurrent() || result.status === "cancelled") return
-      if (result.placement) {
-        const placed = await api.placeImage({
-          ...attachment, ...result.placement, assetId: result.assets[0].assetId, commandId: crypto.randomUUID()
+  const importPageAssets = useCallback(
+    async (destination?: { commentId?: string; draft?: NonNullable<TabState["draftComment"]> }) => {
+      const sessionId = currentSessionIdRef.current
+      if (!sessionId || attachmentLoadingRef.current || pendingSendRef.current) return
+      const opId = ++attachmentOpIdRef.current
+      const isCurrent = () =>
+        opId === attachmentOpIdRef.current && currentSessionIdRef.current === sessionId
+      attachmentLoadingRef.current = true
+      setAttachmentLoading(true)
+      try {
+        if (!(await flushRunEditors(isCurrent))) return
+        const state = getDesignSessionClient().get(sessionId)?.state
+        if (!state?.html || !state.artifactPath) throw new Error("先生成或导入页面，再添加页面图片")
+        const result = await window.api.design.importPageAssets({
+          sessionId,
+          expectedArtifactRevision: state.artifactRevision ?? 0,
+          multiple: true
         })
-        if (placed.status !== "committed") throw new Error(placed.status === "rejected" ? placed.message : "画布已变更或正在生成，请重试")
+        if (result.canceled || !isCurrent()) return
+        if (!result.success || !result.assets) throw new Error(result.error || "页面图片上传失败")
+        const imported = result.assets
+        const merge = (assets: DesignPageAssetRef[] = []) =>
+          [
+            ...assets,
+            ...imported.filter(({ assetId }) => !assets.some((item) => item.assetId === assetId))
+          ].slice(0, DESIGN_PAGE_ASSET_MAX_FILES)
+        updateTs(activeTabId, (prev) => {
+          if (destination?.draft) {
+            const draft = prev.draftComment
+            if (
+              !draft ||
+              draft.pageX !== destination.draft.pageX ||
+              draft.pageY !== destination.draft.pageY
+            )
+              return {}
+            return { draftComment: { ...draft, pageAssets: merge(draft.pageAssets) } }
+          }
+          if (destination?.commentId)
+            return {
+              comments: prev.comments.map((item) =>
+                item.id === destination.commentId
+                  ? { ...item, pageAssets: merge(item.pageAssets) }
+                  : item
+              )
+            }
+          return { attachedPageAssets: merge(prev.attachedPageAssets) }
+        })
+      } catch (error) {
+        if (isCurrent()) showToast(error instanceof Error ? error.message : String(error))
+      } finally {
+        if (isCurrent()) {
+          attachmentLoadingRef.current = false
+          setAttachmentLoading(false)
+        }
+      }
+    },
+    [activeTabId, flushRunEditors, showToast, updateTs]
+  )
+
+  const pickCanvasImages = useCallback(
+    async (intent: "attach" | "insert" | "replace") => {
+      const id = currentSessionIdRef.current
+      if (!id || attachmentLoadingRef.current || pendingSendRef.current) return
+      const client = getDesignSessionClient()
+      const attachment = client.getCanvasAttachment(id)
+      if (!attachment) {
+        showToast("请等待画布加载完成")
         return
       }
-      updateTs(activeTabId, (previous) => {
-        const images = previous.attachedCanvasImages ?? []
-        const merged = [...images, ...result.assets.filter((asset) => !images.some((item) => item.assetId === asset.assetId))]
-        if (merged.length > DESIGN_PAGE_ASSET_MAX_FILES) showToast("一次最多附加 8 张画布图片")
-        return { attachedCanvasImages: merged.slice(0, DESIGN_PAGE_ASSET_MAX_FILES) }
-      })
-    } catch (error) {
-      if (isCurrent()) showToast(error instanceof Error ? error.message : String(error))
-    } finally {
-      release()
-      if (isCurrent()) { attachmentLoadingRef.current = false; setAttachmentLoading(false) }
-    }
-  }, [activeTabId, showToast, updateTs])
-
-  const handleDocAttach = useCallback(async (referenceImage = false) => {
-    const sessionId = currentSessionIdRef.current
-    if (!sessionId || attachmentLoadingRef.current || pendingSendRef.current) return
-    const opId = ++attachmentOpIdRef.current
-    const isCurrent = () => attachmentOpIdRef.current === opId && currentSessionIdRef.current === sessionId
-    attachmentLoadingRef.current = true
-    setAttachmentLoading(true)
-    const release = tabStatesRef.current[activeTabId]?.canvas ? blockDesignCanvas() : undefined
-    try {
-      const result = await window.api.file.select(referenceImage ? "image" : "document")
-      if (!isCurrent() || result.canceled) return
-      const addedFiles: FileAttachment[] = []
-      let attachedImage: NonNullable<TabState["attachedImage"]> | undefined
-      let selectedImage = false
-      const notices = new Set<string>()
-      if (result.error) notices.add(result.error)
-
-      for (const file of result.files) {
-        try {
-          if (isChatImagePath(file.filePath)) {
-            if (!referenceImage) {
-              notices.add("请在上传菜单中选择页面图片或参考截图")
-              continue
-            }
-            if (selectedImage) {
-              notices.add("每次只能附加一张参考图，已跳过其余图片")
-              continue
-            }
-            selectedImage = true
-            const res = await window.api.file.parseSelectedImage({ filePath: file.filePath, grant: file.grant })
-            if (!isCurrent()) return
-            if (res.success && res.image) {
-              const { base64, mimeType, previewUrl } = res.image
-              attachedImage = { base64, mimeType, previewUrl }
-              notices.add(`已附加：${res.image.filename}`)
-            } else {
-              notices.add(res.error ?? "图片解析失败")
-            }
-            continue
-          }
-
-          if (referenceImage) { notices.add("请选择图片文件作为参考截图"); continue }
-          const currentFiles = [...(tabStatesRef.current[activeTabId]?.attachedFiles ?? []), ...addedFiles]
-          const remaining = DESIGN_MAX_TOTAL_ATTACHMENT_CHARS -
-            currentFiles.reduce((total, attachment) => total + attachment.content.length, 0)
-          if (currentFiles.length >= DESIGN_MAX_ATTACHMENTS_DISPLAY) {
-            notices.add(`最多只能添加 ${DESIGN_MAX_ATTACHMENTS_DISPLAY} 个文档附件`)
-            continue
-          }
-          if (remaining <= 0) {
-            notices.add(`附件总内容已达上限（${DESIGN_MAX_TOTAL_ATTACHMENT_CHARS.toLocaleString()} 字符）`)
-            continue
-          }
-          const res = await window.api.file.parseSelectedDocument({ filePath: file.filePath, grant: file.grant, maxLength: remaining })
-          if (!isCurrent()) return
-          if (res.success && res.attachment) {
-            if (!res.attachment.content.trim()) {
-              notices.add(`"${res.attachment.filename}" 内容为空`)
-            } else {
-              addedFiles.push(res.attachment)
-              notices.add(`已附加：${res.attachment.filename}`)
-              const notice = skippedDocumentImagesNotice(res.attachment)
-              if (notice) notices.add(notice)
-            }
-          } else {
-            notices.add(res.error ?? "文件解析失败")
-          }
-        } catch (error) {
-          if (!isCurrent()) return
-          notices.add(`解析失败：${error instanceof Error ? error.message : file.filePath}`)
+      const opId = ++attachmentOpIdRef.current
+      const isCurrent = () =>
+        currentSessionIdRef.current === id && attachmentOpIdRef.current === opId
+      attachmentLoadingRef.current = true
+      setAttachmentLoading(true)
+      const release = blockDesignCanvas()
+      try {
+        const api = window.api.design.canvas
+        const result = await api.pickImageAssets({ ...attachment, intent })
+        if (!isCurrent() || result.status === "cancelled") return
+        if (result.placement) {
+          const placed = await api.placeImage({
+            ...attachment,
+            ...result.placement,
+            assetId: result.assets[0].assetId,
+            commandId: crypto.randomUUID()
+          })
+          if (placed.status !== "committed")
+            throw new Error(
+              placed.status === "rejected" ? placed.message : "画布已变更或正在生成，请重试"
+            )
+          return
+        }
+        updateTs(activeTabId, (previous) => {
+          const images = previous.attachedCanvasImages ?? []
+          const merged = [
+            ...images,
+            ...result.assets.filter(
+              (asset) => !images.some((item) => item.assetId === asset.assetId)
+            )
+          ]
+          if (merged.length > DESIGN_PAGE_ASSET_MAX_FILES) showToast("一次最多附加 8 张画布图片")
+          return { attachedCanvasImages: merged.slice(0, DESIGN_PAGE_ASSET_MAX_FILES) }
+        })
+      } catch (error) {
+        if (isCurrent()) showToast(error instanceof Error ? error.message : String(error))
+      } finally {
+        release()
+        if (isCurrent()) {
+          attachmentLoadingRef.current = false
+          setAttachmentLoading(false)
         }
       }
-      if (attachedImage || addedFiles.length) {
-        updateTs(activeTabId, (prev) => ({
-          ...(attachedImage && { attachedImage }),
-          ...(addedFiles.length && { attachedFiles: [...(prev.attachedFiles ?? []), ...addedFiles] })
-        }))
+    },
+    [activeTabId, showToast, updateTs]
+  )
+
+  const handleDocAttach = useCallback(
+    async (referenceImage = false, requirement = false) => {
+      const sessionId = currentSessionIdRef.current
+      if (attachmentLoadingRef.current || pendingSendRef.current) return
+      const opId = ++attachmentOpIdRef.current
+      const isCurrent = () =>
+        attachmentOpIdRef.current === opId && currentSessionIdRef.current === sessionId
+      attachmentLoadingRef.current = true
+      setAttachmentLoading(true)
+      const release = tabStatesRef.current[activeTabId]?.canvas ? blockDesignCanvas() : undefined
+      try {
+        await selectDesignAttachments(
+          referenceImage,
+          () => tabStatesRef.current[activeTabId]?.attachedFiles ?? null,
+          isCurrent,
+          (patch) =>
+            updateTs(activeTabId, (previous) => {
+              const changes = patch(previous)
+              const attachment = changes.attachedFiles?.at(-1)
+              if (!requirement || !attachment) return changes
+              updateDraft({ selection: null })
+              const selection = previous.creationSelection ?? emptySelection()
+              return {
+                ...changes,
+                creationSelection: {
+                  ...selection,
+                  requirement: {
+                    ...emptySelection().requirement,
+                    mode: "upload",
+                    path: attachment.filePath,
+                    attachment
+                  }
+                }
+              }
+            }),
+          showToast
+        )
+      } catch (error) {
+        if (isCurrent()) showToast(error instanceof Error ? error.message : "选择文件失败")
+      } finally {
+        release?.()
+        if (isCurrent()) {
+          attachmentLoadingRef.current = false
+          setAttachmentLoading(false)
+        }
       }
-      if (notices.size) showToast([...notices].join("；"))
-    } catch (error) {
-      if (isCurrent()) showToast(error instanceof Error ? error.message : "选择文件失败")
-    } finally {
-      release?.()
-      if (isCurrent()) {
-        attachmentLoadingRef.current = false
-        setAttachmentLoading(false)
-      }
-    }
-  }, [activeTabId, updateTs, showToast])
+    },
+    [activeTabId, updateDraft, updateTs, showToast]
+  )
 
   const handleRetry = useCallback(async () => {
     const origin = captureRunOrigin()
@@ -3851,7 +4108,9 @@ export function DesignView({
             typeof c.pageX === "number" && typeof c.pageY === "number"
               ? `；坐标 x:${Math.round(c.pageX)}, y:${Math.round(c.pageY)}`
               : ""
-          const images = c.pageAssets?.map(({ filename, relativeSrc }) => `${filename} (${relativeSrc})`).join("、")
+          const images = c.pageAssets
+            ?.map(({ filename, relativeSrc }) => `${filename} (${relativeSrc})`)
+            .join("、")
           return `[${i + 1}] 元素 (${c.elementDesc}${anchorText ? `；${anchorText}` : ""}${coordText}): ${c.text}${images ? `\n此标记的页面图片：${images}` : ""}`
         })
         .join("\n")
@@ -3889,7 +4148,10 @@ ${commentLines}${variantNote}`
         state
       )
       const cleanMsg = `📝 ${text.trim().slice(0, 60)}`
-      const rollbackSnapshot = makeIterationRollbackSnapshot(state, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
+      const rollbackSnapshot = makeIterationRollbackSnapshot(
+        state,
+        getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state
+      )
       if (rollbackSnapshot && draft) {
         rollbackSnapshot.comments = [
           ...rollbackSnapshot.comments,
@@ -3925,10 +4187,18 @@ ${commentLines}${variantNote}`
         false,
         rollbackSnapshot,
         [{ ...draft?.anchor, instruction: text }],
-        undefined, pageAssets
+        undefined,
+        pageAssets
       )
     },
-    [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt, validatePageAssetSubmission]
+    [
+      activeTabId,
+      tabStates,
+      updateTs,
+      startGeneration,
+      buildCommentPrompt,
+      validatePageAssetSubmission
+    ]
   )
 
   // ── Send a saved comment pin → model ─────────────────────
@@ -3958,11 +4228,15 @@ ${commentLines}${variantNote}`
         state
       )
       const cleanMsg = `📝 ${text.trim().slice(0, 60)}`
-      const rollbackSnapshot = makeIterationRollbackSnapshot(state, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
-
-      if (rollbackSnapshot) rollbackSnapshot.comments = rollbackSnapshot.comments.map((item) =>
-        item.id === commentId ? { ...item, text } : item
+      const rollbackSnapshot = makeIterationRollbackSnapshot(
+        state,
+        getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state
       )
+
+      if (rollbackSnapshot)
+        rollbackSnapshot.comments = rollbackSnapshot.comments.map((item) =>
+          item.id === commentId ? { ...item, text } : item
+        )
 
       updateTs(tabId, (prev) => ({
         comments: prev.comments.filter((c) => c.id !== commentId),
@@ -3982,10 +4256,18 @@ ${commentLines}${variantNote}`
         false,
         rollbackSnapshot,
         [{ ...comment.anchor, instruction: text }],
-        undefined, pageAssets
+        undefined,
+        pageAssets
       )
     },
-    [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt, validatePageAssetSubmission]
+    [
+      activeTabId,
+      tabStates,
+      updateTs,
+      startGeneration,
+      buildCommentPrompt,
+      validatePageAssetSubmission
+    ]
   )
 
   // ── Edit a saved comment's text ───────────────────────────
@@ -4001,15 +4283,30 @@ ${commentLines}${variantNote}`
   // ── Edit select: apply a style property to the selected element live ─
   const handleEditStyleChange = useCallback(
     (property: string | Record<string, string>, value?: unknown) => {
-      const camelCase = (key: string) => key.replace(/^-webkit-/, "webkit-").replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())
-      const styles = typeof property === "string" ? { [property]: value }
-        : Object.fromEntries(Object.entries(property).map(([key, text]) => [camelCase(key), text]))
+      const camelCase = (key: string) =>
+        key
+          .replace(/^-webkit-/, "webkit-")
+          .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())
+      const styles =
+        typeof property === "string"
+          ? { [property]: value }
+          : Object.fromEntries(
+              Object.entries(property).map(([key, text]) => [camelCase(key), text])
+            )
       if (window.api.design.sessions.edit) directEditor.changeStyle(property, value)
-      else for (const [key, next] of Object.entries(styles))
-        sendToIframe(iframeRef.current, { type: "__edit_style", property: key, value: next })
-      updateTs(activeTabId, (prev) => prev.selectedElement ? {
-        selectedElement: { ...prev.selectedElement, styles: { ...prev.selectedElement.styles, ...styles } as ElementStyles }
-      } : {})
+      else
+        for (const [key, next] of Object.entries(styles))
+          sendToIframe(iframeRef.current, { type: "__edit_style", property: key, value: next })
+      updateTs(activeTabId, (prev) =>
+        prev.selectedElement
+          ? {
+              selectedElement: {
+                ...prev.selectedElement,
+                styles: { ...prev.selectedElement.styles, ...styles } as ElementStyles
+              }
+            }
+          : {}
+      )
     },
     [activeTabId, updateTs, directEditor.changeStyle]
   )
@@ -4035,7 +4332,10 @@ ${commentLines}${variantNote}`
       state
     )
     const cleanMsg = `📝 发送 ${pending.length} 条批注`
-    const rollbackSnapshot = makeIterationRollbackSnapshot(state, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
+    const rollbackSnapshot = makeIterationRollbackSnapshot(
+      state,
+      getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state
+    )
 
     updateTs(tabId, (prev) => ({
       comments: [],
@@ -4055,9 +4355,18 @@ ${commentLines}${variantNote}`
       state.artifactPath,
       false,
       rollbackSnapshot,
-      pending.map((comment) => ({ ...comment.anchor, instruction: comment.text })), undefined, pageAssets
+      pending.map((comment) => ({ ...comment.anchor, instruction: comment.text })),
+      undefined,
+      pageAssets
     )
-  }, [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt, validatePageAssetSubmission])
+  }, [
+    activeTabId,
+    tabStates,
+    updateTs,
+    startGeneration,
+    buildCommentPrompt,
+    validatePageAssetSubmission
+  ])
 
   const collectDrawElementLabels = useCallback((points: DrawPoint[]): string[] => {
     const doc = iframeRef.current?.contentDocument
@@ -4121,10 +4430,11 @@ ${commentLines}${variantNote}`
               return {}
             }
             const nextAnchor = reply.anchor ?? prev.draftDrawNote.anchor
-            const nextElements =
-              nextAnchor?.label
-                ? [nextAnchor.label]
-                : (reply.elements?.length ? reply.elements : prev.draftDrawNote.elements)
+            const nextElements = nextAnchor?.label
+              ? [nextAnchor.label]
+              : reply.elements?.length
+                ? reply.elements
+                : prev.draftDrawNote.elements
             const strokeId =
               prev.draftDrawNote.strokeId ??
               pickStrokeIdForNotePoint(
@@ -4483,7 +4793,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const cleanMsg = userInstruction
       ? `✏️ ${userInstruction.slice(0, 60)}`
       : `✏️ 发送 ${annotationCount} 条绘制标记`
-    const rollbackSnapshot = makeIterationRollbackSnapshot(state, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
+    const rollbackSnapshot = makeIterationRollbackSnapshot(
+      state,
+      getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state
+    )
 
     if (activeAssetPreviewRef.current) {
       const resolvedSnapshot = resolvedAnnotationsRef.current
@@ -4562,25 +4875,57 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       state.artifactPath,
       false,
       rollbackSnapshot,
-      [...state.drawStrokes.flatMap((stroke) => {
-        const doc = iframeRef.current?.contentDocument ?? null
-        const points = resolveAnchoredStrokePoints(doc, stroke)
-        const step = Math.max(1, Math.floor(points.length / 12))
-        const anchors = points.filter((_p, i) => i % step === 0).slice(0, 12).map((p) => getPointAnchor(doc, p)).filter((a): a is DesignElementAnchor => !!a)
-        const unique = new Map(anchors.map((a) => [a.nodeId || a.selector, a]))
-        if (!unique.size && stroke.anchor) unique.set(stroke.anchor.nodeId || stroke.anchor.selector, stroke.anchor)
-        const instruction = state.drawNotes.filter((note) => note.strokeId === stroke.id).map((note) => note.text).join("；") || userInstruction
-        return [...unique.values()].map((anchor) => ({ ...anchor, instruction }))
-      }),
-        ...state.drawNotes.filter((note) => !note.strokeId).map((note) => ({ ...note.anchor, instruction: note.text }))]
+      [
+        ...state.drawStrokes.flatMap((stroke) => {
+          const doc = iframeRef.current?.contentDocument ?? null
+          const points = resolveAnchoredStrokePoints(doc, stroke)
+          const step = Math.max(1, Math.floor(points.length / 12))
+          const anchors = points
+            .filter((_p, i) => i % step === 0)
+            .slice(0, 12)
+            .map((p) => getPointAnchor(doc, p))
+            .filter((a): a is DesignElementAnchor => !!a)
+          const unique = new Map(anchors.map((a) => [a.nodeId || a.selector, a]))
+          if (!unique.size && stroke.anchor)
+            unique.set(stroke.anchor.nodeId || stroke.anchor.selector, stroke.anchor)
+          const instruction =
+            state.drawNotes
+              .filter((note) => note.strokeId === stroke.id)
+              .map((note) => note.text)
+              .join("；") || userInstruction
+          return [...unique.values()].map((anchor) => ({ ...anchor, instruction }))
+        }),
+        ...state.drawNotes
+          .filter((note) => !note.strokeId)
+          .map((note) => ({ ...note.anchor, instruction: note.text }))
+      ]
     )
   }, [activeTabId, updateTs, startGeneration, buildDrawPrompt, queryCanvasRpc])
 
   // ── Send message ──────────────────────────────────────────
 
   const handleSend = useCallback(async () => {
-    const origin = captureRunOrigin()
-    if (!origin || pendingSendRef.current) return
+    const localDraft = target.kind === "draft" ? target.draft : undefined
+    const epoch = sessionEpochRef.current
+    const origin: DesignRunOrigin | undefined =
+      captureRunOrigin() ??
+      (localDraft
+        ? {
+            sessionId: localDraft.draftId,
+            isCurrent: () => sessionEpochRef.current === epoch
+          }
+        : undefined)
+    if (
+      !origin ||
+      pendingSendRef.current ||
+      canvasCreation.current ||
+      conversionRef.current ||
+      browserImport.active() ||
+      figJobRef.current ||
+      pixsoImportRef.current ||
+      localImportRef.current
+    )
+      return
     if (attachmentLoadingRef.current) {
       showToast("正在读取附件，请稍候再发送")
       return
@@ -4594,8 +4939,14 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     )
       return
     const composerRevision = composerRevisionRef.current
-    const submission = { sessionId: origin.sessionId, requestId: uuid(), inputRevision: inputRevisionRef.current }
-    const isCurrent = () => origin.isCurrent() && pendingSendRef.current === submission &&
+    const submission = {
+      sessionId: origin.sessionId,
+      requestId: uuid(),
+      inputRevision: inputRevisionRef.current
+    }
+    const isCurrent = () =>
+      origin.isCurrent() &&
+      pendingSendRef.current === submission &&
       composerRevisionRef.current === composerRevision
     const prompt = designComposerPrompt(draft)
     if (!prompt) return
@@ -4605,15 +4956,24 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         showToast("请先选择已配置的模型")
         return
       }
-      if (draft.attachedImage && !findDesignCatalogModel(availableModels, modelId)?.inputModalities?.includes("image")) {
+      if (
+        draft.attachedImage &&
+        !findDesignCatalogModel(availableModels, modelId)?.inputModalities?.includes("image")
+      ) {
         showToast(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
         return
       }
       const attachments = [
-        ...(draft.attachedFiles ?? []).map((file): MessageAttachment => ({ filename: file.filename, kind: "doc" })),
-        ...(draft.attachedCanvasImages ?? []).map((image): MessageAttachment => ({
-          filename: image.filename, kind: "doc", meta: `${image.width} × ${image.height}`
-        }))
+        ...(draft.attachedFiles ?? []).map(
+          (file): MessageAttachment => ({ filename: file.filename, kind: "doc" })
+        ),
+        ...(draft.attachedCanvasImages ?? []).map(
+          (image): MessageAttachment => ({
+            filename: image.filename,
+            kind: "doc",
+            meta: `${image.width} × ${image.height}`
+          })
+        )
       ]
       pendingSendRef.current = submission
       try {
@@ -4622,19 +4982,28 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         const firstTurn = needsDesignBrief(draft)
         await startManagedRun(
           {
-            kind: firstTurn
-              ? firstDesignRunKind("vector", prompt)
-              : "canvas",
+            kind: firstTurn ? firstDesignRunKind("vector", prompt) : "canvas",
             prompt,
             modelId,
-            canvasPlanningProfile: draft.canvasPlanningProfile ?? (requirementEntry ? "requirement-prototype" : undefined),
+            canvasPlanningProfile:
+              draft.canvasPlanningProfile ??
+              (requirementEntry ? "requirement-prototype" : undefined),
             firstTurn
           },
           {
-          ...origin,
-          isCurrent,
-          composerRequest: { requestId: submission.requestId, submittedUserMessage: { role: "user", content: prompt, attachments, imageUrl: draft.attachedImage?.previewUrl } }
-        })
+            ...origin,
+            isCurrent,
+            composerRequest: {
+              requestId: submission.requestId,
+              submittedUserMessage: {
+                role: "user",
+                content: prompt,
+                attachments,
+                imageUrl: draft.attachedImage?.previewUrl
+              }
+            }
+          }
+        )
       } catch (error) {
         if (origin.isCurrent()) showToast(error instanceof Error ? error.message : String(error))
       } finally {
@@ -4644,8 +5013,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     }
     const attachedImage = draft?.attachedImage ?? null
     const attachedPageAssets = draft?.attachedPageAssets ?? []
-    const pinnedComments = attachedPageAssets.length ? draft?.comments ?? [] : []
-    const pageAssets = [...attachedPageAssets, ...pinnedComments.flatMap((comment) => comment.pageAssets ?? [])]
+    const pinnedComments = attachedPageAssets.length ? (draft?.comments ?? []) : []
+    const pageAssets = [
+      ...attachedPageAssets,
+      ...pinnedComments.flatMap((comment) => comment.pageAssets ?? [])
+    ]
     const selectedModelId = normalizeDesignModelId(draft?.selectedModelId) ?? undefined
     const selectedSkill = normalizeDesignSkillReference(draft.selectedSkill)
     const codeContext = draft?.codeContext ?? null
@@ -4664,29 +5036,78 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       return
     }
 
-    const workspaceRequirementReason = getWorkspaceRequirementReason({ selectedSkill, codeContext, prompt })
-    if (!workspacePath && workspaceRequirementReason) {
+    const workspaceRequirementReason = getWorkspaceRequirementReason({
+      selectedSkill,
+      codeContext,
+      prompt
+    })
+    if (!localDraft && !workspacePath && workspaceRequirementReason) {
       showToast(`${workspaceRequirementReason}，请先选择工作目录。`)
       return
     }
 
+    if (localDraft?.mode === "existing") {
+      showToast("增量设计请先导入已有页面，或在设计设置中切换到纯新增")
+      return
+    }
+    if (
+      localDraft &&
+      draft.outputMode === "vector" &&
+      attachedFiles?.length &&
+      !canUseCanvasAttachments(attachedFiles)
+    ) {
+      showToast("附件不符合画布要求，请移除不支持的附件或切换到 HTML")
+      return
+    }
+    if (localDraft && draft.outputMode === "vector" && designVectorConstraint(draft)) {
+      showToast(designVectorConstraint(draft)!)
+      return
+    }
+    if (localDraft?.groupId && !directory.groups.some((item) => item.id === localDraft.groupId)) {
+      showToast("原分组已删除，请重新选择归属")
+      return
+    }
+    if (localDraft && draft.selectedDesignSystemId && !selectedDesignSystem) {
+      showToast("请等待设计系统加载完成或重新选择")
+      return
+    }
+    const release = localDraft ? beginDesignCreation() : undefined
+    if (localDraft && !release) return
+    let created: DesignSessionSnapshot | undefined
     pendingSendRef.current = submission
     try {
       if (!(await flushRunEditors(isCurrent))) return
-      const syncedContext = await syncContextFilesToWorkspace({ codeContext, attachedFiles }, origin.sessionId, isCurrent)
+      if (localDraft) {
+        created = await ensureDraftSession(selectedDesignSystem)
+        if (!isCurrent()) return
+        // Main requires the renderer subscription for context sync and the first run.
+        const opened = await getDesignSessionClient().open(created.id)
+        if (!isCurrent()) return
+        origin.sessionId = submission.sessionId = opened.id
+        origin.workspaceRevision = opened.workspaceRevision
+      }
+      const syncedContext = await syncContextFilesToWorkspace(
+        { codeContext, attachedFiles },
+        origin.sessionId,
+        isCurrent
+      )
       if (!isCurrent()) return
 
       const messageAttachments: MessageAttachment[] = [
-        ...(codeContext ?? []).map((file): MessageAttachment => ({
-          filename: file.filename,
-          kind: "code",
-          meta: `${file.content.split("\n").length.toLocaleString()} 行`
-        })),
-        ...(attachedFiles ?? []).map((file): MessageAttachment => ({
-          filename: file.filename,
-          kind: file.sourceUrl ? "link" : "doc",
-          meta: file.sourceUrl ? "页面参考" : `${file.content.length.toLocaleString()} 字符`
-        }))
+        ...(codeContext ?? []).map(
+          (file): MessageAttachment => ({
+            filename: file.filename,
+            kind: "code",
+            meta: `${file.content.split("\n").length.toLocaleString()} 行`
+          })
+        ),
+        ...(attachedFiles ?? []).map(
+          (file): MessageAttachment => ({
+            filename: file.filename,
+            kind: file.sourceUrl ? "link" : "doc",
+            meta: file.sourceUrl ? "页面参考" : `${file.content.length.toLocaleString()} 字符`
+          })
+        )
       ]
       const stateBeforeSend = tabStatesRef.current[activeTabId]
       const hasExistingDesign = hasExistingDesignArtifact(stateBeforeSend)
@@ -4706,7 +5127,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         `始终使用中文回答。`
       const skillContext = templateForBrief
         ? `\n\n[所选页面模板] ${selectedSkill.name}`
-        : useSkillContext ? `\n\n---\n${designOutputConstraint}` : ""
+        : useSkillContext
+          ? `\n\n---\n${designOutputConstraint}`
+          : ""
       const inlineCodeSuffix =
         codeContext && codeContext.length > 0
           ? "\n\n---\n[Code context — " +
@@ -4715,7 +5138,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             codeContext
               .map((f) => {
                 const ext = f.filename.split(".").pop() ?? ""
-                return "```" + ext + "\n// " + f.filename + "\n" + f.content.slice(0, 2000) + "\n```"
+                return (
+                  "```" + ext + "\n// " + f.filename + "\n" + f.content.slice(0, 2000) + "\n```"
+                )
               })
               .join("\n\n")
           : ""
@@ -4723,14 +5148,18 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         const lines: string[] = []
         for (const file of attachedFiles ?? []) {
           if (file.sourceUrl) {
-            lines.push(`参考页面：${file.sourceUrl}\n原始页面快照（含相邻资源）：${file.filePath}\n请结合用户需求使用此页面作为参考，页面资源相对于原始快照所在目录解析。`)
+            lines.push(
+              `参考页面：${file.sourceUrl}\n原始页面快照（含相邻资源）：${file.filePath}\n请结合用户需求使用此页面作为参考，页面资源相对于原始快照所在目录解析。`
+            )
           }
         }
         if (syncedContext.attachmentsDir) {
           lines.push(`[Workspace attachment directory]\n${syncedContext.attachmentsDir}`)
           if (syncedContext.attachmentFiles && syncedContext.attachmentFiles.length > 0) {
             lines.push(
-              ...syncedContext.attachmentFiles.map((file) => `- ${file.filename}: ${file.targetPath}`)
+              ...syncedContext.attachmentFiles.map(
+                (file) => `- ${file.filename}: ${file.targetPath}`
+              )
             )
           }
         }
@@ -4810,7 +5239,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         }
       }
       const rollbackSnapshot = hasExistingDesign
-        ? makeIterationRollbackSnapshot(stateBeforeSend, getDesignSessionClient().get(origin.sessionId)?.state)
+        ? makeIterationRollbackSnapshot(
+            stateBeforeSend,
+            getDesignSessionClient().get(origin.sessionId)?.state
+          )
         : undefined
 
       if (firstTurn) {
@@ -4825,7 +5257,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             prompt: prompt + contextSuffix,
             cleanUserMsg: prompt,
             modelId: selectedModelId,
-            canvasPlanningProfile: stateBeforeSend?.canvasPlanningProfile ?? (requirementEntry ? "requirement-prototype" : undefined),
+            canvasPlanningProfile:
+              stateBeforeSend?.canvasPlanningProfile ??
+              (requirementEntry ? "requirement-prototype" : undefined),
             skill: selectedSkill,
             imageData: attachedImage?.base64,
             mimeType: attachedImage?.mimeType
@@ -4835,19 +5269,32 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       } else if (attachedImage) {
         if (selectedSkill || hasExistingDesign) {
           await startGeneration(
-            prompt + contextSuffix, activeTabId, hasExistingDesign, selectedModelId, prompt,
-            attachedImage, selectedSkill, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot,
-            pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })), runOrigin, pageAssets
+            prompt + contextSuffix,
+            activeTabId,
+            hasExistingDesign,
+            selectedModelId,
+            prompt,
+            attachedImage,
+            selectedSkill,
+            stateBeforeSend?.artifactPath ?? null,
+            false,
+            rollbackSnapshot,
+            pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })),
+            runOrigin,
+            pageAssets
           )
         } else {
-          await startManagedRun({
-            kind: "image",
-            prompt: prompt + contextSuffix,
-            modelId: selectedModelId,
-            imageData: attachedImage.base64,
-            mimeType: attachedImage.mimeType,
-            cleanUserMsg: prompt
-          }, runOrigin)
+          await startManagedRun(
+            {
+              kind: "image",
+              prompt: prompt + contextSuffix,
+              modelId: selectedModelId,
+              imageData: attachedImage.base64,
+              mimeType: attachedImage.mimeType,
+              cleanUserMsg: prompt
+            },
+            runOrigin
+          )
         }
       } else if (!hasExistingDesign) {
         await startGeneration(
@@ -4866,22 +5313,63 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         )
       } else {
         const activeVarId = stateBeforeSend?.activeVariationId
-        const variantNote = activeVarId ? `\n[Iterating on Variation ${activeVarId.toUpperCase()} specifically.]` : ""
-        const pinPrompt = pinnedComments.length && stateBeforeSend ? `\n\n${buildCommentPrompt(pinnedComments, stateBeforeSend).prompt}` : ""
+        const variantNote = activeVarId
+          ? `\n[Iterating on Variation ${activeVarId.toUpperCase()} specifically.]`
+          : ""
+        const pinPrompt =
+          pinnedComments.length && stateBeforeSend
+            ? `\n\n${buildCommentPrompt(pinnedComments, stateBeforeSend).prompt}`
+            : ""
         const iterationPrompt = `User follow-up instruction: ${prompt}${variantNote}${pinPrompt}\n\n始终使用中文回答。`
         await startGeneration(
-          iterationPrompt + contextSuffix, activeTabId, true, selectedModelId, prompt, undefined,
-          selectedSkill, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot,
-          pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })), runOrigin, pageAssets
+          iterationPrompt + contextSuffix,
+          activeTabId,
+          true,
+          selectedModelId,
+          prompt,
+          undefined,
+          selectedSkill,
+          stateBeforeSend?.artifactPath ?? null,
+          false,
+          rollbackSnapshot,
+          pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })),
+          runOrigin,
+          pageAssets
         )
       }
     } catch (error) {
-      if (isCurrent()) showToast(error instanceof Error ? error.message : "同步上下文文件到工作目录失败")
+      if (created) reportDesignError(error)
+      else if (isCurrent())
+        showToast(error instanceof Error ? error.message : "同步上下文文件到工作目录失败")
     } finally {
       if (pendingSendRef.current === submission) pendingSendRef.current = null
+      release?.()
+      if (created && localDraft && origin.isCurrent()) {
+        try {
+          showDesignSession(created.id, "ai")
+          finishDesignDraft(localDraft)
+        } catch (error) {
+          reportDesignError(error)
+        }
+      }
     }
-  }, [activeTabId, availableModels, captureRunOrigin, flushRunEditors, startGeneration, startManagedRun,
-    workspacePath, showToast, syncContextFilesToWorkspace, buildCommentPrompt])
+  }, [
+    target,
+    directory.groups,
+    ensureDraftSession,
+    selectedDesignSystem,
+    browserImport,
+    activeTabId,
+    availableModels,
+    captureRunOrigin,
+    flushRunEditors,
+    startGeneration,
+    startManagedRun,
+    workspacePath,
+    showToast,
+    syncContextFilesToWorkspace,
+    buildCommentPrompt
+  ])
 
   // ── Continue (submit answers) ─────────────────────────────
 
@@ -4895,7 +5383,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       )
         return
       const state = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
-    if (!state) return
+      if (!state) return
       const briefId = state.brief?.id
       const revision = state.brief?.revision
       const previous = briefConfirmation.current
@@ -4924,7 +5412,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           expectedBriefId: briefId,
           expectedBriefRevision: revision,
           expectedCanvasRevision: state.brief?.canvasRevision
-      })
+        })
       } catch (error) {
         if (origin.isCurrent()) showToast(error instanceof Error ? error.message : String(error))
       } finally {
@@ -4961,11 +5449,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const filteredSkills = isSlashMode
     ? allSkills.filter(
         (s) =>
-          (s.source !== "template" || isTemplateVisible(s, designSystemKey(selectedDesignSystem))) && (
-          !slashQuery ||
-          s.name.toLowerCase().includes(slashQuery) ||
-          (s.scenario ?? "").toLowerCase().includes(slashQuery) ||
-          (s.mode ?? "").toLowerCase().includes(slashQuery))
+          (s.source !== "template" ||
+            isTemplateVisible(s, designSystemKey(selectedDesignSystem))) &&
+          (!slashQuery ||
+            s.name.toLowerCase().includes(slashQuery) ||
+            (s.scenario ?? "").toLowerCase().includes(slashQuery) ||
+            (s.mode ?? "").toLowerCase().includes(slashQuery))
       )
     : []
   const filteredSkillGroups = groupByLabel(filteredSkills, (skill) =>
@@ -5069,6 +5558,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   )
 
   const changeOutputMode = (mode: DesignOutputMode) => {
+    if (draft) return updateTs(activeTabId, { outputMode: mode })
     if (!currentSessionId) return
     void getDesignSessionClient()
       .setOutputMode(currentSessionId, mode)
@@ -5082,13 +5572,18 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       : ""
   const isAsking = ts.generationState === "asking"
   const isConfirmingBrief = confirmingBrief === currentSessionId && currentSessionId !== null
-  const isBlocked = isGenerating || questionsInConversation || isConfirmingBrief
+  const isBlocked =
+    isGenerating || questionsInConversation || isConfirmingBrief || (isDraft && creating)
   const firstTurn = needsDesignBrief(ts)
   const unsuccessfulBrief =
     ts.brief?.status === "pending" &&
     ["error", "cancelled", "interrupted"].includes(ts.generationState)
   const vectorConstraint = designVectorConstraint(ts)
-  const canSend = Boolean(designComposerPrompt(ts, inputValue))
+  const canSend =
+    Boolean(designComposerPrompt(ts, inputValue)) &&
+    !attachmentLoading &&
+    !creating &&
+    draft?.mode !== "existing"
   const showPageTemplate =
     !isVectorCanvas &&
     ts.outputMode !== "vector" &&
@@ -5097,40 +5592,59 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const pageTemplate = ts.creationSelection?.template
   const hasPageTemplate =
     pageTemplate?.mode !== "none" && Boolean(pageTemplate?.html || pageTemplate?.package)
-  const templateDisabled =
-    isBlocked || Boolean(importingSource) || workspaceLoading || sessionOpening ||
-    browserImport.busy || Boolean(conversionProgress)
-  const designSystemEditable = (isVectorCanvas || canChangeDesignSystem(ts)) && !templateDisabled
-  const openSessionDesignSystem = () => setSystemLibrary({
-    mode: designSystemEditable ? "select" : "inspect",
-    id: ts.selectedDesignSystemId,
-    sessionId: currentSessionId ?? undefined
-  })
+  const actionBusy =
+    isBlocked ||
+    creating ||
+    !!figJob ||
+    pixsoProgress !== null ||
+    attachmentLoading ||
+    Boolean(importingSource) ||
+    workspaceLoading ||
+    sessionOpening ||
+    browserImport.busy ||
+    Boolean(conversionProgress)
+  const designSystemEditable = (isVectorCanvas || canChangeDesignSystem(ts)) && !actionBusy
+  const openSessionDesignSystem = () =>
+    setSystemLibrary({
+      mode: designSystemEditable ? "select" : "inspect",
+      id: ts.selectedDesignSystemId,
+      sessionId: currentSessionId ?? undefined
+    })
+  const composerId = currentSessionId ?? draft?.draftId ?? null
   const templatePickerOpen = Boolean(
-    currentSessionId && templatePickerSessionId === currentSessionId &&
-    showPageTemplate && !templateDisabled
+    composerId && templatePickerSessionId === composerId && showPageTemplate && !actionBusy
   )
 
   useEffect(() => {
-    if (!showPageTemplate || templateDisabled || templatePickerSessionId !== currentSessionId) {
+    if (!showPageTemplate || actionBusy || templatePickerSessionId !== composerId) {
       setTemplatePickerSessionId(null)
     }
-  }, [showPageTemplate, templateDisabled, templatePickerSessionId, currentSessionId])
+  }, [showPageTemplate, actionBusy, templatePickerSessionId, composerId])
 
-  const applyPageTemplate = (template: DesignPageTemplate, expectedSessionId: string | null): void => {
+  const applyPageTemplate = (
+    template: DesignPageTemplate,
+    expectedSessionId: string | null
+  ): void => {
     const state = tabStatesRef.current[activeTabId]
     if (
-      !expectedSessionId || currentSessionIdRef.current !== expectedSessionId ||
-      templateDisabled || !canChangePageTemplate(state)
-    ) return
+      !expectedSessionId ||
+      composerId !== expectedSessionId ||
+      actionBusy ||
+      !canChangePageTemplate(state)
+    )
+      return
     updateTs(activeTabId, (previous) => ({
       creationSelection: {
         ...(previous.creationSelection ?? {
           method: "prompt",
           workspacePath,
           requirement: {
-            mode: "none", namespaceId: null, pathName: null, requirement: null,
-            implementationDetails: [], path: null
+            mode: "none",
+            namespaceId: null,
+            pathName: null,
+            requirement: null,
+            implementationDetails: [],
+            path: null
           },
           designSystemId: previous.selectedDesignSystemId ?? null
         }),
@@ -5195,11 +5709,26 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 
   const handleExportDesign = useCallback(
     async (state: TabState) => {
-      try { await directEditor.flush() } catch (error) { showToast(`编辑尚未保存：${String(error)}`); return }
-      try { await tweakEditor.flush() } catch (error) { showToast(`微调尚未保存：${error instanceof Error ? error.message : String(error)}`); return }
+      try {
+        await directEditor.flush()
+      } catch (error) {
+        showToast(`编辑尚未保存：${String(error)}`)
+        return
+      }
+      try {
+        await tweakEditor.flush()
+      } catch (error) {
+        showToast(`微调尚未保存：${error instanceof Error ? error.message : String(error)}`)
+        return
+      }
       const id = currentSessionIdRef.current
       const saved = id ? getDesignSessionClient().get(id)?.state : undefined
-      const html = getCurrentDesignHtml({ ...state, html: saved?.html ?? state.html, variations: saved?.html ? parseVariations(saved.html) : state.variations, tweaks: saved?.tweaks ?? state.tweaks })
+      const html = getCurrentDesignHtml({
+        ...state,
+        html: saved?.html ?? state.html,
+        variations: saved?.html ? parseVariations(saved.html) : state.variations,
+        tweaks: saved?.tweaks ?? state.tweaks
+      })
       if (!html.trim()) return
       const defaultName =
         state.artifactMetadata?.title?.trim() || state.sourceInfo?.label?.trim() || "design"
@@ -5243,12 +5772,19 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 
   // ── Render ─────────────────────────────────────────────────
 
-  // Show gallery when no session is active
-  if (!sessionReady || sessionOpening)
+  if (sessionLoadError || sessionOpening)
     return (
       <div style={{ padding: 32, color: "var(--muted-foreground)" }}>
         {sessionLoadError ? `设计记录加载失败：${sessionLoadError}` : "正在恢复设计记录…"}
-        {sessionLoadError && sessionReady && <button onClick={backToGallery}>返回我的设计</button>}
+        {sessionLoadError && entryIntent === "draw" && <p>画布已创建，可从左侧设计列表打开</p>}
+        {sessionLoadError && (
+          <div className="mt-3 flex gap-4">
+            <button className="text-primary" onClick={() => setOpenAttempt((value) => value + 1)}>
+              重试打开
+            </button>
+            <button onClick={() => void newDesignDraft()}>新建设计</button>
+          </div>
+        )}
       </div>
     )
 
@@ -5268,39 +5804,49 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       }}
       onSelect={(system) => {
         if (systemLibrary.mode !== "select") return
-        if (system) setDesignSystems(previous => previous.some(item => item.id === system.id) ? previous : [...previous, system])
-        if (!systemLibrary.sessionId) {
-          setCreateDesignSystemId(system?.id ?? null)
-          return
-        }
+        if (system)
+          setDesignSystems((previous) =>
+            previous.some((item) => item.id === system.id) ? previous : [...previous, system]
+          )
         const state = tabStatesRef.current[activeTabId]
         const systemId = system?.id ?? null
         if (
-          currentSessionIdRef.current !== systemLibrary.sessionId ||
-          (!state.canvas && !canChangeDesignSystem(state)) || templateDisabled ||
+          currentSessionIdRef.current !== (systemLibrary.sessionId ?? null) ||
+          (!state.canvas && !canChangeDesignSystem(state)) ||
+          actionBusy ||
           state.selectedDesignSystemId === systemId
-        ) return
-        if (state.canvas) {
-          void getDesignSessionClient().patch(systemLibrary.sessionId, { selectedDesignSystemId: systemId })
+        )
+          return
+        if (state.canvas && systemLibrary.sessionId) {
+          void getDesignSessionClient()
+            .patch(systemLibrary.sessionId, { selectedDesignSystemId: systemId })
             .catch((error) => {
-              const message = (error instanceof Error ? error.message : String(error))
-                .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, "")
+              const message = (error instanceof Error ? error.message : String(error)).replace(
+                /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,
+                ""
+              )
               showToast(message)
             })
           return
         }
-        updateTs(activeTabId, {
-          selectedDesignSystemId: systemId,
-          creationSelection: state.creationSelection ? {
-            ...state.creationSelection,
+        updateTs(
+          activeTabId,
+          {
+            selectedDesignSystemId: systemId,
+            creationSelection: state.creationSelection
+              ? {
+                  ...state.creationSelection,
+                  designSystemId: systemId,
+                  template: { mode: "none", name: null, html: null, path: null }
+                }
+              : null
+          },
+          {
             designSystemId: systemId,
-            template: { mode: "none", name: null, html: null, path: null }
-          } : null
-        }, {
-          designSystemId: systemId,
-          designSystemName: system?.name ?? null,
-          designSystemCategory: system?.category ?? null
-        })
+            designSystemName: system?.name ?? null,
+            designSystemCategory: system?.category ?? null
+          }
+        )
       }}
       onClose={() => setSystemLibrary(null)}
     />
@@ -5311,11 +5857,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       open={marketOverlay.open}
       initialSystemId={marketOverlay.initialSystemId}
       selectedLocalSystemId={
-        creationPageOpen
-          ? createDesignSystemId
-          : currentSessionId
-            ? ts.selectedDesignSystemId
-            : null
+        isDraft ? createDesignSystemId : currentSessionId ? ts.selectedDesignSystemId : null
       }
       onClose={() => {
         setMarketOverlay({ open: false })
@@ -5325,30 +5867,51 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     />
   )
 
-  const openDomImportedSession = async (snapshot: DesignSessionSnapshot, isCurrent: () => boolean) => {
+  const openDomImportedSession = async (
+    snapshot: DesignSessionSnapshot,
+    isCurrent: () => boolean
+  ) => {
     getDesignSessionClient().ingest(snapshot)
     try {
-      if (!(await openSession(snapshot.id, isCurrent)) && isCurrent())
-        showToast("画布已创建，可从设计历史打开。")
+      if (!isCurrent()) return
+      if ((await saveWorkspace()) && isCurrent()) showDesignSession(snapshot.id, "import")
+      else if (isCurrent()) showToast("画布已创建，可从左侧设计列表打开")
     } catch (error) {
-      if (isCurrent()) showToast(formatBrowserPageConfirmationError(error, "画布已创建，请从设计历史打开。"))
+      if (isCurrent())
+        showToast(formatBrowserPageConfirmationError(error, "画布已创建，可从左侧设计列表打开"))
     }
   }
 
-  const openPixsoImport = (source: "gallery" | "session" | "insert") => {
-    if (localImportRef.current || conversionRef.current || pixsoImportRef.current ||
-      canvasCreation.current || figJobRef.current || figStage || browserImport.busy || importingSource) return
+  const openPixsoImport = (source: "draft" | "session" | "insert") => {
+    if (
+      localImportRef.current ||
+      conversionRef.current ||
+      pixsoImportRef.current ||
+      canvasCreation.current ||
+      figJobRef.current ||
+      figStage ||
+      browserImport.busy ||
+      importingSource
+    )
+      return
     const client = getDesignSessionClient()
     const sessionId = currentSessionIdRef.current
-    const attachment = source === "insert" && sessionId ? client.getCanvasAttachment(sessionId) : undefined
+    const attachment =
+      source === "insert" && sessionId ? client.getCanvasAttachment(sessionId) : undefined
     if (source === "insert" && !attachment) {
       showToast("当前画布视图不可用")
       return
     }
     pixsoImportRef.current = {
-      id: crypto.randomUUID(), source, attachment: attachment ?? undefined,
-      epoch: sessionEpochRef.current, startingWorkspace: workspacePath, reading: false, committing: false,
-      designSystemId: source === "gallery" ? createDesignSystemId : ts.selectedDesignSystemId ?? null
+      id: crypto.randomUUID(),
+      source,
+      attachment: attachment ?? undefined,
+      epoch: sessionEpochRef.current,
+      startingWorkspace: workspacePath,
+      reading: false,
+      committing: false,
+      designSystemId:
+        source === "draft" ? createDesignSystemId : (ts.selectedDesignSystemId ?? null)
     }
     setPixsoProgress("")
   }
@@ -5375,23 +5938,33 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const api = window.api.design.canvas
     const sessionId = currentSessionIdRef.current
     const { source, attachment } = operation
-    const isCurrent = () => pixsoImportRef.current === operation && sessionEpochRef.current === operation.epoch
+    const isCurrent = () =>
+      pixsoImportRef.current === operation && sessionEpochRef.current === operation.epoch
     operation.reading = true
     setPixsoError("")
     setPixsoProgress("正在读取 Pixso 设计文件…")
-    const off = api.onJobProgress(event => {
-      if (event.jobId === operation.id && isCurrent() && event.phase === "decoding") setPixsoProgress("正在读取 Pixso 图层…")
+    const off = api.onJobProgress((event) => {
+      if (event.jobId === operation.id && isCurrent() && event.phase === "decoding")
+        setPixsoProgress("正在读取 Pixso 图层…")
     })
     try {
-      const workspace = source !== "gallery" && sessionId ? client.get(sessionId)?.workspacePath : undefined
-      if (source !== "gallery" && !workspace) throw new Error("请先选择设计工作目录")
+      const workspace =
+        source !== "draft" && sessionId ? client.get(sessionId)?.workspacePath : undefined
+      if (source !== "draft" && !workspace) throw new Error("请先选择设计工作目录")
       if (!isCurrent()) return
       operation.workspace = workspace ?? undefined
       const input = { name: file.name, bytes: await file.arrayBuffer() }
       if (!isCurrent()) return
-      const stage = await api.stagePixsoImport(attachment
-        ? { ...attachment, requestId: operation.id, mode: "insert", file: input }
-        : { requestId: operation.id, mode: "new", workspaceParentPath: source === "gallery" ? workspaceParentPath : undefined, file: input })
+      const stage = await api.stagePixsoImport(
+        attachment
+          ? { ...attachment, requestId: operation.id, mode: "insert", file: input }
+          : {
+              requestId: operation.id,
+              mode: "new",
+              workspaceParentPath: source === "draft" ? workspaceParentPath : undefined,
+              file: input
+            }
+      )
       if (!isCurrent()) return
       setPixsoStage(stage)
     } catch (error) {
@@ -5408,7 +5981,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const confirmPixsoImport = async ({ title, sourcePageId }: CanvasImportChoice) => {
     const operation = pixsoImportRef.current
     if (!operation || operation.committing || pixsoStage?.jobId !== operation.id) return
-    const isCurrent = () => pixsoImportRef.current === operation && sessionEpochRef.current === operation.epoch
+    const isCurrent = () =>
+      pixsoImportRef.current === operation && sessionEpochRef.current === operation.epoch
+    const release = beginDesignCreation()
+    if (!release) return
     operation.committing = true
     setPixsoCommitting(true)
     setPixsoError("")
@@ -5420,31 +5996,54 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         await client.flushCanvas()
         if (!isCurrent()) return
         const latest = client.getCanvasAttachment(attachment.sessionId)
-        if (latest?.attachmentId !== attachment.attachmentId) throw new Error("画布视图已切换，请重新导入")
+        if (latest?.attachmentId !== attachment.attachmentId)
+          throw new Error("画布视图已切换，请重新导入")
       }
-      const result = await api.commitPixsoImport(attachment ? {
-        ...attachment, jobId: id, commandId: id, mode: "insert", sourcePageId,
-        baseRevision: operation.revision ?? client.get(attachment.sessionId)?.state.canvas?.revision ?? 0
-      } : {
-        jobId: id, commandId: id, mode: "new", designSystemId: operation.designSystemId, title,
-        preferredModelId: getLastModelId() ?? undefined
-      })
+      const result = await api.commitPixsoImport(
+        attachment
+          ? {
+              ...attachment,
+              jobId: id,
+              commandId: id,
+              mode: "insert",
+              sourcePageId,
+              baseRevision:
+                operation.revision ?? client.get(attachment.sessionId)?.state.canvas?.revision ?? 0
+            }
+          : {
+              jobId: id,
+              commandId: id,
+              mode: "new",
+              ...creationOptions,
+              designSystemId: operation.designSystemId,
+              title
+            }
+      )
       if (!isCurrent()) {
         if (result.status === "created") client.ingest(result.session)
         return
       }
       if (result.status === "busy" || result.status === "conflict") {
         operation.revision = result.revision
-        setPixsoError(result.status === "busy" ? "请先结束画布编辑，再插入 Pixso 设计。" : "画布已更新，请再次确认插入。")
+        setPixsoError(
+          result.status === "busy"
+            ? "请先结束画布编辑，再插入 Pixso 设计。"
+            : "画布已更新，请再次确认插入。"
+        )
         return
       }
       cancelPixsoImport(false)
       showToast(result.status === "created" ? "已导入 Pixso 设计" : "已插入 Pixso 设计")
       if (result.status === "created")
-        await openDomImportedSession(result.session, () => sessionEpochRef.current === operation.epoch)
+        await openDomImportedSession(
+          result.session,
+          () => sessionEpochRef.current === operation.epoch
+        )
     } catch (error) {
-      if (isCurrent()) setPixsoError(formatBrowserPageConfirmationError(error, "保存 Pixso 画布失败"))
+      if (isCurrent())
+        setPixsoError(formatBrowserPageConfirmationError(error, "保存 Pixso 画布失败"))
     } finally {
+      release()
       if (isCurrent()) {
         operation.committing = false
         setPixsoCommitting(false)
@@ -5453,33 +6052,79 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   }
 
   const pixsoImportModal = (
-    <CanvasPixsoImportModal stage={pixsoStage} progress={pixsoProgress} error={pixsoError}
-      inserting={pixsoImportRef.current?.source === "insert"} committing={pixsoCommitting}
-      onFiles={files => void handlePixsoFiles(files)} onCancel={() => cancelPixsoImport()}
-      onCommit={choice => void confirmPixsoImport(choice)} />
+    <CanvasPixsoImportModal
+      stage={pixsoStage}
+      progress={pixsoProgress}
+      error={pixsoError}
+      inserting={pixsoImportRef.current?.source === "insert"}
+      committing={pixsoCommitting}
+      onFiles={(files) => void handlePixsoFiles(files)}
+      onCancel={() => cancelPixsoImport()}
+      onCommit={(choice) => void confirmPixsoImport(choice)}
+    />
   )
 
   const openWebpageImport = (initialTarget?: BrowserImportTarget) => {
-    if (localImportRef.current || conversionRef.current || pixsoImportRef.current || figJobRef.current || canvasCreation.current || importingSource) return
+    if (
+      localImportRef.current ||
+      conversionRef.current ||
+      pixsoImportRef.current ||
+      figJobRef.current ||
+      canvasCreation.current ||
+      importingSource
+    )
+      return
     const sessionId = currentSessionIdRef.current
-    const origin: DesignBrowserImportOrigin = creationPageOpen || !sessionId
-      ? { kind: "creation", designSystemId: createDesignSystemId, preferredModelId: getLastModelId() ?? undefined }
-      : isVectorCanvas ? { kind: "canvas", sessionId }
-        : { kind: "html", sessionId, designSystemId: ts.selectedDesignSystemId, preferredModelId: getLastModelId() ?? undefined }
-    return browserImport.open(origin, {
-      resolveWorkspace: async () => origin.kind === "creation"
-        ? workspaceParentPath ?? null
-        : getDesignSessionClient().get(origin.sessionId)?.workspacePath ?? null,
-      importHtml: handleImportUrl,
-      onCreated: openDomImportedSession
-    }, initialTarget)
+    const origin: DesignBrowserImportOrigin =
+      isDraft || !sessionId
+        ? {
+            kind: "creation",
+            ...creationOptions,
+            designSystemId: createDesignSystemId,
+            workspaceParentPath
+          }
+        : isVectorCanvas
+          ? { kind: "canvas", sessionId }
+          : {
+              kind: "html",
+              sessionId,
+              ...creationOptions,
+              designSystemId: ts.selectedDesignSystemId
+            }
+    return browserImport.open(
+      origin,
+      {
+        resolveWorkspace: async () =>
+          origin.kind === "creation"
+            ? (workspaceParentPath ?? null)
+            : (getDesignSessionClient().get(origin.sessionId)?.workspacePath ?? null),
+        importHtml: handleImportUrl,
+        onCreated: openDomImportedSession
+      },
+      initialTarget ?? (ts.outputMode === "vector" ? "canvas" : undefined)
+    )
   }
 
-  const confirmLocalImport = async ({ target, entryPath, title }: { target: LocalImportTarget; entryPath: string; title?: string }) => {
+  const confirmLocalImport = async ({
+    target,
+    entryPath,
+    title,
+    entryPaths,
+    destination
+  }: {
+    target: LocalImportTarget
+    entryPath: string
+    title?: string
+    entryPaths?: string[]
+    destination?: DesignPackageBatchDestination
+  }) => {
     const operation = localImportRef.current
     if (!operation?.stageId || !operation.workspace || operation.committing) return
     const { stageId, source, workspace, sessionId, designSystemId, epoch } = operation
-    const isCurrent = () => localImportRef.current === operation && sessionEpochRef.current === epoch
+    const isCurrent = () =>
+      localImportRef.current === operation && sessionEpochRef.current === epoch
+    const release = beginDesignCreation()
+    if (!release) return
     operation.committing = true
     setCommittingPackageImport(true)
     setLocalImportError("")
@@ -5487,19 +6132,93 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const client = getDesignSessionClient()
     const api = window.api.design.canvas
     try {
+      if (entryPaths?.length && destination && target !== "insert") {
+        if (source === "session" && !(await flushRunEditors(isCurrent))) return
+        const stopProgress = window.api.design.onImportPackageProgress((progress) => {
+          if (progress.stageId !== stageId || !isCurrent()) return
+          setLocalImportProgress(
+            `正在导入 ${Math.min(progress.completed + 1, progress.total)} / ${progress.total} 个设计 · ${progress.entryPath}`
+          )
+        })
+        try {
+          const result = await window.api.design.commitImportPackageBatch({
+            stageId,
+            commandId: stageId,
+            target: target === "canvas" ? "canvas" : "html",
+            entryPaths,
+            destination,
+            designSystemId,
+            preferredModelId: creationOptions.preferredModelId,
+            initialSettings: creationOptions.initialSettings
+          })
+          if (!isCurrent()) return
+          if (!result.created.length) throw new Error(result.failures[0]?.reason || "批量导入失败")
+          await client.refreshDirectory()
+          useDesignWorkspaceController.setState((state) => ({
+            expandedGroups: new Set(
+              result.groupId ? [...state.expandedGroups, result.groupId] : state.expandedGroups
+            ),
+            searchQuery: ""
+          }))
+          if (result.failures.length) {
+            setBatchRetryCount(result.failures.length)
+            setLocalImportError(
+              `已导入 ${result.created.length} 个设计。失败页面：${result.failures.map((item) => `${item.entryPath}（${item.reason}）`).join("、")}`
+            )
+            showToast(
+              result.groupCreated
+                ? `已创建分组「${result.groupTitle ?? "导入分组"}」，导入 ${result.created.length} 个设计，${result.failures.length} 个页面失败`
+                : `已向「${result.groupTitle ?? "现有分组"}」导入 ${result.created.length} 个设计，${result.failures.length} 个页面失败`
+            )
+            return
+          }
+          setBatchRetryCount(0)
+          const primary = result.primarySessionId ?? result.created[0]?.sessionId
+          cancelLocalImport()
+          if (primary) showDesignSession(primary, "import")
+          const suffix = result.failures.length ? `，${result.failures.length} 个页面失败` : ""
+          showToast(
+            result.groupCreated
+              ? `已创建分组「${result.groupTitle ?? "导入分组"}」，并导入 ${result.created.length} 个设计${suffix}`
+              : `已向「${result.groupTitle ?? "现有分组"}」导入 ${result.created.length} 个设计${suffix}`
+          )
+          return
+        } finally {
+          stopProgress()
+        }
+      }
       if (target === "html") {
         if (source === "session" && !(await flushRunEditors(isCurrent))) return
         if (!isCurrent()) return
         const committed = await window.api.design.commitImportPackage({
-          stageId, commandId: stageId, entryPath, sessionId: source === "session" ? sessionId : null,
-          createNew: source === "gallery", workspacePath: workspace, designSystemId,
-          preserveComposerDraft: source === "session", title
+          stageId,
+          commandId: stageId,
+          entryPath,
+          sessionId: source === "session" ? sessionId : null,
+          ...(source === "draft"
+            ? { createNew: true as const, ...creationOptions }
+            : { createNew: false as const }),
+          workspacePath: workspace,
+          designSystemId,
+          preserveComposerDraft: source === "session",
+          title
         })
-        if (!committed.success || !committed.snapshot) throw new Error(committed.error || "导入设计项目包失败")
+        if (!committed.success || !committed.snapshot)
+          throw new Error(committed.error || "导入设计项目包失败")
         client.ingest(committed.snapshot)
         if (!isCurrent()) return
         cancelLocalImport()
         applyServerImportedSnapshot(committed.snapshot)
+        // The package endpoint creates its own seed. Carry the model preference into that session.
+        if (
+          source === "draft" &&
+          creationOptions.preferredModelId &&
+          !committed.snapshot.state.selectedModelId
+        ) {
+          void client
+            .patch(committed.snapshot.id, { selectedModelId: creationOptions.preferredModelId })
+            .catch(reportDesignError)
+        }
         const warning = committed.missingAssets?.[0] ?? committed.outOfScopeAssets?.[0]
         showToast(warning ? `已导入页面，部分资源不可用：${warning}` : "已导入设计页面")
         return
@@ -5517,9 +6236,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         })
         job.stopProgress = unsubscribe
         try {
-          const stage = await api.stageDomImport({ requestId: job.id, workspacePath: workspace,
-            workspaceParentPath: source === "gallery" ? workspaceParentPath : undefined,
-            source: { type: "staged-package", stageId, entryPath } })
+          const stage = await api.stageDomImport({
+            requestId: job.id,
+            workspacePath: workspace,
+            workspaceParentPath: source === "draft" ? workspaceParentPath : undefined,
+            source: { type: "staged-package", stageId, entryPath }
+          })
           if (!isCurrent()) return
           if (stage.status !== "ready") throw new Error("未能准备离线页面，请重试")
           const { summary, previewKind, diagnostics } = stage
@@ -5530,9 +6252,17 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         }
       }
       setLocalImportProgress("正在保存画布…")
-      const committed = target === "insert" && sessionId
-        ? await insertImportedDom(job.id, sessionId, workspace, isCurrent, job)
-        : await api.commitDomImport({ mode: "new", jobId: job.id, commandId: job.id, designSystemId, title, preferredModelId: getLastModelId() ?? undefined })
+      const committed =
+        target === "insert" && sessionId
+          ? await insertImportedDom(job.id, sessionId, workspace, isCurrent, job)
+          : await api.commitDomImport({
+              mode: "new",
+              jobId: job.id,
+              commandId: job.id,
+              ...creationOptions,
+              designSystemId,
+              title
+            })
       if (committed.status === "created") client.ingest(committed.session)
       if (!isCurrent()) return
       if (committed.status === "busy") throw new Error("请先完成画布中的编辑，再重试插入。")
@@ -5540,8 +6270,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       operation.canvasJob = undefined
       cancelLocalImport()
       const details = describeCanvasImport(job.feedback)
-      showToast((committed.status === "created" ? "已创建画布" : "已插入画板") +
-        (details ? ` · ${details}` : ""))
+      showToast(
+        (committed.status === "created" ? "已创建画布" : "已插入画板") +
+          (details ? ` · ${details}` : "")
+      )
       if (committed.status === "created")
         await openDomImportedSession(committed.session, () => sessionEpochRef.current === epoch)
     } catch (error) {
@@ -5554,6 +6286,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         void api.cancelDomImport({ jobId: job.id }).catch(() => undefined)
       }
     } finally {
+      release()
       if (isCurrent()) {
         operation.committing = false
         setCommittingPackageImport(false)
@@ -5563,22 +6296,49 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 
   const importPackageModal = (
     <ImportPackageEntryModal
-      open={Boolean(pendingPackageImport)} stage={pendingPackageImport}
-      insert={localImportRef.current?.source === "insert"} newDraft={localImportRef.current?.source === "gallery"} confirming={committingPackageImport}
-      progress={localImportProgress} error={localImportError}
-      onConfirm={choice => void confirmLocalImport(choice)} onClose={cancelLocalImport}
+      open={Boolean(pendingPackageImport)}
+      stage={pendingPackageImport}
+      initialTarget={ts.outputMode === "vector" ? "canvas" : "html"}
+      insert={localImportRef.current?.source === "insert"}
+      newDraft={localImportRef.current?.source === "draft"}
+      confirming={committingPackageImport}
+      progress={localImportProgress}
+      error={localImportError}
+      currentGroupId={groupId}
+      groups={directory.groups.map((group) => ({ id: group.id, title: group.title }))}
+      defaultGroupTitle={
+        pendingPackageImport?.label
+          ? defaultImportTitle(pendingPackageImport.label, "导入分组")
+          : undefined
+      }
+      existingSession={localImportRef.current?.source === "session"}
+      batchRetryCount={batchRetryCount}
+      onConfirm={(choice) => void confirmLocalImport(choice)}
+      onClose={cancelLocalImport}
     />
   )
 
   const convertHtmlSession = async (split = false) => {
     const sessionId = currentSessionIdRef.current
-    if (!sessionId || isVectorCanvas || visibleDraft || isBlocked || importingSource || browserImport.busy ||
-      localImportRef.current || conversionRef.current) return
+    if (
+      !sessionId ||
+      isVectorCanvas ||
+      visibleDraft ||
+      isBlocked ||
+      importingSource ||
+      browserImport.busy ||
+      localImportRef.current ||
+      conversionRef.current
+    )
+      return
     const operation: HtmlCanvasConversion = {
-      id: crypto.randomUUID(), epoch: sessionEpochRef.current, workspace: workspacePath
+      id: crypto.randomUUID(),
+      epoch: sessionEpochRef.current,
+      workspace: workspacePath
     }
     conversionRef.current = operation
-    const isCurrent = () => conversionRef.current === operation && operation.epoch === sessionEpochRef.current
+    const isCurrent = () =>
+      conversionRef.current === operation && operation.epoch === sessionEpochRef.current
     setConversionProgress("正在保存编辑…")
     const api = window.api.design.canvas
     const client = getDesignSessionClient()
@@ -5600,21 +6360,33 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       const bridge = activeAssetPreviewRef.current
       let renderedPreview: ReturnType<typeof snapshotDesignConversionPreview> = null
       if (bridge?.variationId === variationId) {
-        const response = await queryCanvasRpc<{ snapshot: ReturnType<typeof snapshotDesignConversionPreview> }>(
-          "__design_query_conversion_preview", { artifactRevision }
-        )
+        const response = await queryCanvasRpc<{
+          snapshot: ReturnType<typeof snapshotDesignConversionPreview>
+        }>("__design_query_conversion_preview", { artifactRevision })
         if (activeAssetPreviewRef.current === bridge) renderedPreview = response?.snapshot ?? null
       } else if (!bridge) {
         const doc = iframeRef.current?.contentDocument
-        if (doc && Number(doc.documentElement?.dataset.designArtifactRevision ?? artifactRevision) === artifactRevision)
+        if (
+          doc &&
+          Number(doc.documentElement?.dataset.designArtifactRevision ?? artifactRevision) ===
+            artifactRevision
+        )
           renderedPreview = snapshotDesignConversionPreview(doc, DESIGN_CONVERSION_HTML_MAX_BYTES)
       }
       if (!isCurrent()) return
-      const stage = await api.stageDomImport({ requestId: operation.id, split: split ? defaultSplitOptions : undefined, source: {
-        type: "html-session", sessionId, expectedArtifactRevision: artifactRevision, variationId,
-        expectedWorkspaceRevision: snapshot.workspaceRevision,
-        expectedTweakRevision: snapshot.state.tweaks?.revision ?? 0, renderedPreview: renderedPreview ?? undefined
-      } })
+      const stage = await api.stageDomImport({
+        requestId: operation.id,
+        split: split ? defaultSplitOptions : undefined,
+        source: {
+          type: "html-session",
+          sessionId,
+          expectedArtifactRevision: artifactRevision,
+          variationId,
+          expectedWorkspaceRevision: snapshot.workspaceRevision,
+          expectedTweakRevision: snapshot.state.tweaks?.revision ?? 0,
+          renderedPreview: renderedPreview ?? undefined
+        }
+      })
       if (!isCurrent()) return
       if (stage.status !== "ready") throw new Error("未能准备离线画布，请重试")
       let selections: CanvasBoardSelection[] | undefined
@@ -5624,7 +6396,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         if (split) {
           if (!stage.boards?.length) throw new Error("未获取到拆稿画板，请重新采集")
           setConversionProgress("选择画板…")
-          const selected = await new Promise<CanvasBoardSelection[] | null>(resolve => {
+          const selected = await new Promise<CanvasBoardSelection[] | null>((resolve) => {
             operation.choose = resolve
             setSplitPreview({ page: stage, error: splitError })
           })
@@ -5634,13 +6406,22 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           setSplitPreview({ page: stage, busy: true })
         }
         setConversionProgress("正在保存画布…")
+        const release = beginDesignCreation()
+        if (!release) throw new Error("请等待当前创建完成")
         try {
-          result = await api.commitDomImport({ jobId: operation.id, commandId: operation.id, mode: "new",
-            selections, preferredModelId: getLastModelId() ?? undefined })
+          result = await api.commitDomImport({
+            jobId: operation.id,
+            commandId: operation.id,
+            mode: "new",
+            selections,
+            ...creationOptions
+          })
           break
         } catch (error) {
           splitError = formatBrowserPageConfirmationError(error, "保存拆稿失败，请重试")
           if (!split || !isCurrent() || splitError.includes("已过期")) throw error
+        } finally {
+          release()
         }
       }
       if (result.status !== "created") throw new Error("未能创建矢量画布，请重试")
@@ -5650,11 +6431,19 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       conversionRef.current = null
       setSplitPreview(null)
       setConversionProgress("")
-      const details = selections ? "已拆分为 " + selections[0].ids.length + " 个画板" : describeCanvasImport(stage)
+      const details = selections
+        ? "已拆分为 " + selections[0].ids.length + " 个画板"
+        : describeCanvasImport(stage)
       const parts = result.additionalSessions?.length
-      showToast("已转换为矢量画布" + (details ? ` · ${details}` : "") +
-        (parts ? "，共 " + (parts + 1) + " 份画布，可从设计历史打开" : ""))
-      await openDomImportedSession(result.session, () => sessionEpochRef.current === operation.epoch)
+      showToast(
+        "已转换为矢量画布" +
+          (details ? ` · ${details}` : "") +
+          (parts ? "，共 " + (parts + 1) + " 份画布，可从左侧设计列表打开" : "")
+      )
+      await openDomImportedSession(
+        result.session,
+        () => sessionEpochRef.current === operation.epoch
+      )
     } catch (error) {
       if (isCurrent()) showToast(formatBrowserPageConfirmationError(error, "转换为矢量画布失败"))
     } finally {
@@ -5664,99 +6453,637 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     }
   }
 
-  if (creationPageOpen) {
+  const headerActions = {
+    onLibrary: () => setSystemLibrary({ mode: "manage" }),
+    onMarket: () => setMarketOverlay({ open: true, initialSystemId: null })
+  }
+  if (target.kind === "group") {
+    if (!group) return <div>分组已删除</div>
     return (
       <>
-        <DesignCreationPage
-          hasHistory={sessionIndex.length > 0}
-          onBack={() => { canvasCreation.current = null; setCanvasBusy(false); cancelImports(); setCreationPageOpen(false) }}
-          workspaceParentPath={workspaceParentPath ?? null}
-          workspaceLoading={workspaceLoading}
-          creating={creatingPrompt}
-          onSelectWorkspace={() => void handleSelectWorkspace()}
-          designSystemGroups={designSystemGroups}
-          selectedDesignSystemId={createDesignSystemId}
-          onDesignSystemChange={setCreateDesignSystemId}
-          onOpenSystemLibrary={(mode) => setSystemLibrary({ mode, id: createDesignSystemId })}
-          onBrowseMarket={(systemId) =>
-            setMarketOverlay({ open: true, initialSystemId: systemId ?? null })
-          }
-          catalogRevision={catalogRevision}
-          importingSource={
-            pixsoProgress !== null ? "prototype_zip" : browserImport.busy ? "url" : importingSource
-          }
-          onEnterDesign={(selection) => {
-            if (creatingPrompt) return
-            setCreatingPrompt(true)
-            void createSession(undefined, {
-              designSystemId: selection.designSystemId,
-              creationSelection: selection,
-              workspaceParentPath
-            }).catch((error) => showToast(`创建设计失败：${String(error)}`)).finally(() => setCreatingPrompt(false))
-          }}
-          onImportUrl={() => void openWebpageImport()}
-          onImportHtml={() => void handleImportHtmlFile("gallery")}
-          onImportPrototypeZip={() => openPixsoImport("gallery")}
-          onCreateCanvas={() => void createOfflineCanvas()}
-          onImportFig={() => void stageOfflineFig()}
-          canvasBusy={canvasBusy || Boolean(figJob)}
-        />
-        <CanvasFigImportModal stage={figStage} pendingJob={figJob} busy={figCommitting} error={figError}
-          onCancel={() => clearFigImport()} onCommit={title => void confirmOfflineFig(title)} />
-        {requirementWorkspaceDialog}
         {systemLibraryDialog}
         {marketOverlayDialog}
-        {importPackageModal}
-        {pixsoImportModal}
-        {toast && (
-          <div
-            role="status"
-            className="fixed bottom-20 left-1/2 z-50 max-w-[90vw] -translate-x-1/2 rounded-lg bg-foreground px-4 py-2 text-sm text-background shadow-lg"
+        {requirementWorkspaceDialog}
+        <DesignWorkspaceHeader
+          {...headerActions}
+          title={<GroupTitle group={group} />}
+          primary={
+            <button
+              className="design-chrome-control"
+              aria-label="在分组中新建设计"
+              onClick={() => void newDesignDraft(group)}
+            >
+              新建设计
+            </button>
+          }
+        >
+          <button
+            className="design-chrome-control"
+            onClick={() => directory.act({ kind: "defaults", group })}
           >
-            {toast.msg}
-          </div>
-        )}
+            分组设置
+          </button>
+        </DesignWorkspaceHeader>
+        <DesignGroupOverview
+          group={group}
+          directory={directory}
+          systems={designSystems}
+          onCanvas={() => void createOfflineCanvas()}
+          busy={creating || canvasBusy}
+        />
       </>
     )
   }
-
-  if (currentSessionId === null) {
-    return (
-      <>
-        <DesignGallery
-          sessionIndex={sessionIndex}
-          initialPosition={galleryPosition}
-          onSavePosition={setGalleryPosition}
-          onOpen={openSession}
-          onNew={() => {
-            setWorkspaceParentPath(undefined)
-            setCreateDesignSystemId(null)
-            setCreationPageOpen(true)
-          }}
-          onManageSystems={() => setSystemLibrary({ mode: "manage" })}
-          onBrowseMarket={() => setMarketOverlay({ open: true, initialSystemId: null })}
-          onDelete={deleteSession}
-          onBatchDeleted={(count) => showToast(`已删除 ${count} 个设计`)}
+  const imports = {
+    disabled: actionBusy,
+    web: () => void openWebpageImport(),
+    html: () => void handleImportHtmlFile(isDraft ? "draft" : "session"),
+    fig: () => void stageOfflineFig(),
+    pixso: () => openPixsoImport(isDraft ? "draft" : "session"),
+    canvas: () => void createOfflineCanvas()
+  }
+  const preserved =
+    entryIntent === "draw" && target.kind === "session" ? target.preserved : undefined
+  const displayPath = workspacePath ?? workspaceParentPath
+  const composer = (
+    <div className="design-composer-area">
+      {draft?.mode === "existing" && (
+        <div className="mb-3 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+          增量设计请先导入已有页面
+          <DesignImportMenu {...imports} />
+          <button className="text-primary" onClick={() => updateDraft({ mode: "new" })}>
+            切换到纯新增
+          </button>
+        </div>
+      )}
+      {(isGenerating || isAsking) && ts.liveOutput && (
+        <DesignLiveOutput
+          output={ts.liveOutput}
+          questionCount={isAsking ? ts.questions.length : undefined}
         />
-        {requirementWorkspaceDialog}
-        {systemLibraryDialog}
-        {marketOverlayDialog}
-        {importPackageModal}
-        {pixsoImportModal}
-        {toast && (
+      )}
+      {/* Skill picker popup — shown when input is "/" + optional filter text */}
+      {isSlashMode && filteredSkills.length > 0 && (
+        <div
+          style={{
+            position: "absolute",
+            bottom: "calc(100% + 4px)",
+            left: 12,
+            right: 12,
+            background: "var(--background-elevated)",
+            border: "1px solid var(--border)",
+            borderRadius: 10,
+            boxShadow: "0 4px 16px rgba(0,0,0,0.10)",
+            maxHeight: 220,
+            overflowY: "auto",
+            zIndex: 200
+          }}
+        >
           <div
-            role="status"
-            className="pointer-events-none fixed bottom-28 left-1/2 z-[99999] max-w-[90vw] -translate-x-1/2 whitespace-nowrap rounded-full bg-foreground px-4 py-2 text-[13px] font-medium text-background shadow-lg"
+            style={{
+              padding: "6px 8px 4px",
+              fontSize: 11,
+              color: "var(--muted-foreground)",
+              fontWeight: 500,
+              borderBottom: "1px solid var(--border)"
+            }}
           >
-            {toast.msg}
+            ▣ 场景模板 / 技能 — ↑↓ 选择，↵ 确认，Esc 取消
+          </div>
+          {filteredSkillGroups.map((group) => (
+            <div key={group.label}>
+              <div
+                style={{
+                  padding: "7px 12px 4px",
+                  fontSize: 10,
+                  fontWeight: 800,
+                  color: "var(--muted-foreground)",
+                  textTransform: "uppercase",
+                  letterSpacing: 0,
+                  background: "var(--background-secondary)",
+                  borderBottom: "1px solid var(--border)"
+                }}
+              >
+                {group.label}
+              </div>
+              {group.items.map((skill) => {
+                const i = filteredSkills.indexOf(skill)
+                const isActive = i === activeSkillIndex
+                return (
+                  <div
+                    key={`${skill.source ?? "skill"}:${skill.path}`}
+                    ref={(node) => {
+                      skillOptionRefs.current[i] = node
+                    }}
+                    onClick={() => handleSkillSelect(skill)}
+                    onMouseEnter={() => setActiveSkillIndex(i)}
+                    style={{
+                      padding: "8px 12px",
+                      cursor: "pointer",
+                      background: isActive ? "var(--background-interactive)" : "transparent",
+                      borderBottom:
+                        i < filteredSkills.length - 1 ? "1px solid var(--border)" : "none",
+                      transition: "background 0.1s"
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span style={{ fontSize: 14 }}>
+                        {skill.source === "template" ? "▣" : "⚡"}
+                      </span>
+                      <span style={{ fontSize: 13, fontWeight: 600, color: "var(--foreground)" }}>
+                        {skill.name}
+                      </span>
+                      {skill.source === "template" && (
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            color: "var(--foreground)",
+                            background: "var(--background)",
+                            border:
+                              "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))",
+                            borderRadius: 999,
+                            padding: "1px 6px"
+                          }}
+                        >
+                          {getTemplateModeLabel(skill.mode)}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11,
+                        color: "var(--muted-foreground)",
+                        marginTop: 2,
+                        marginLeft: 20,
+                        lineHeight: 1.4
+                      }}
+                    >
+                      {skill.description.slice(0, 80)}
+                      {skill.description.length > 80 ? "…" : ""}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ))}
+        </div>
+      )}
+      {isSlashMode && filteredSkills.length === 0 && slashQuery && (
+        <div
+          style={{
+            position: "absolute",
+            bottom: "calc(100% + 4px)",
+            left: 12,
+            right: 12,
+            background: "var(--background-elevated)",
+            border: "1px solid var(--border)",
+            borderRadius: 10,
+            boxShadow: "0 4px 16px rgba(0,0,0,0.10)",
+            padding: "10px 14px",
+            fontSize: 12,
+            color: "var(--muted-foreground)",
+            zIndex: 200
+          }}
+        >
+          无匹配技能 — 输入 / 不加文字可查看全部
+        </div>
+      )}
+      <div className="design-composer-box">
+        {/* Screenshot preview strip */}
+        {isVectorCanvas && (
+          <DesignPageAssetChips
+            assets={ts.attachedCanvasImages ?? []}
+            notes
+            disabled={isBlocked}
+            onChange={(attachedCanvasImages) => updateTs(activeTabId, { attachedCanvasImages })}
+          />
+        )}
+        <DesignPageAssetChips
+          assets={ts.attachedPageAssets ?? []}
+          onChange={(attachedPageAssets) => updateTs(activeTabId, { attachedPageAssets })}
+        />
+        {ts.attachedImage && (
+          <div style={{ padding: "8px 12px 0", display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ position: "relative", display: "inline-block" }}>
+              <img
+                src={ts.attachedImage.previewUrl}
+                style={{
+                  height: 60,
+                  maxWidth: 120,
+                  borderRadius: 8,
+                  objectFit: "cover",
+                  border: "1px solid var(--border)",
+                  display: "block"
+                }}
+                alt="截图预览"
+              />
+              <button
+                onClick={() => updateTs(activeTabId, { attachedImage: null })}
+                style={{
+                  position: "absolute",
+                  top: -6,
+                  right: -6,
+                  width: 18,
+                  height: 18,
+                  borderRadius: "50%",
+                  background: "var(--foreground)",
+                  border: "none",
+                  color: "var(--background)",
+                  fontSize: 11,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  lineHeight: 1,
+                  fontFamily: "inherit"
+                }}
+              >
+                ×
+              </button>
+            </div>
+            <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>截图已附加</span>
           </div>
         )}
-      </>
-    )
-  }
+        {/* Context pills row — skill / code / attached files */}
+        {draft && ts.creationSelection?.requirement.requirement && (
+          <ContextPill
+            icon="▤"
+            statusColor="var(--primary)"
+            badge="需求"
+            label={ts.creationSelection.requirement.requirement.title}
+            onRemove={() => {
+              updateDraft({ selection: null })
+              updateTs(activeTabId, {
+                creationSelection: {
+                  ...ts.creationSelection!,
+                  requirement: emptySelection().requirement
+                }
+              })
+            }}
+          />
+        )}
+        {(selectedDesignSystem ||
+          (showPageTemplate && hasPageTemplate) ||
+          ts.selectedSkill ||
+          ts.codeContext ||
+          (ts.attachedFiles && ts.attachedFiles.length > 0)) && (
+          <div style={{ padding: "8px 12px 0", display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {showPageTemplate && hasPageTemplate && (
+              <div
+                role="group"
+                aria-label="页面模板"
+                className="inline-flex max-w-full items-center rounded-md border border-primary/25 bg-primary/5 text-xs text-foreground"
+              >
+                <button
+                  type="button"
+                  aria-label={`更换页面模板：${pageTemplate?.name || "已关联模板"}`}
+                  disabled={actionBusy}
+                  onClick={() => setTemplatePickerSessionId(composerId)}
+                  className="flex min-w-0 items-center gap-1.5 rounded-l-md px-2 py-1.5 hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                >
+                  <LayoutTemplate size={13} className="shrink-0 text-primary" />
+                  <span className="shrink-0 text-muted-foreground">页面模板 ·</span>
+                  <span className="max-w-40 truncate">{pageTemplate?.name || "已关联模板"}</span>
+                  <ChevronDown size={12} className="shrink-0" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="移除页面模板"
+                  title="移除页面模板"
+                  disabled={actionBusy}
+                  onClick={() =>
+                    applyPageTemplate(
+                      { mode: "none", name: null, html: null, path: null },
+                      composerId
+                    )
+                  }
+                  className="shrink-0 rounded-r-md p-1.5 text-muted-foreground hover:bg-primary/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+            {selectedDesignSystem && (
+              <ContextPill
+                icon="▦"
+                label={selectedDesignSystem.name}
+                badge="DESIGN.md"
+                onRemove={
+                  draft
+                    ? () =>
+                        updateTs(activeTabId, {
+                          selectedDesignSystemId: null,
+                          creationSelection: ts.creationSelection
+                            ? {
+                                ...ts.creationSelection,
+                                designSystemId: null,
+                                template: emptySelection().template
+                              }
+                            : null
+                        })
+                    : undefined
+                }
+                statusColor="var(--status-nominal)"
+                onClick={openSessionDesignSystem}
+              />
+            )}
+            {ts.selectedSkill && (
+              <ContextPill
+                icon={ts.selectedSkill.source === "template" ? "▣" : "⚡"}
+                label={ts.selectedSkill.name}
+                badge={
+                  ts.selectedSkill.source === "template"
+                    ? "模板"
+                    : ts.selectedSkill.content
+                      ? "已加载"
+                      : undefined
+                }
+                statusColor="var(--status-info)"
+                onRemove={() => updateTs(activeTabId, { selectedSkill: null })}
+              />
+            )}
+            {ts.codeContext && ts.codeContext.length > 0 && (
+              <ContextPill
+                icon="🗂️"
+                label={
+                  ts.codeContext.length === 1
+                    ? ts.codeContext[0].filename || "代码"
+                    : `${ts.codeContext.length} 个文件`
+                }
+                badge={
+                  ts.codeContext.length === 1
+                    ? `${ts.codeContext[0].content.split("\n").length} 行`
+                    : undefined
+                }
+                statusColor="var(--status-nominal)"
+                onRemove={() => updateTs(activeTabId, { codeContext: null })}
+                onClick={() => setCodeModalOpen(true)}
+              />
+            )}
+            {ts.attachedFiles &&
+              ts.attachedFiles.map((f, idx) => (
+                <ContextPill
+                  key={isVectorCanvas ? `${f.filePath}:${idx}` : f.filePath}
+                  icon={f.sourceUrl ? "🌐" : "📄"}
+                  title={f.sourceUrl}
+                  label={
+                    (f.filename.length > 28
+                      ? f.filename.slice(0, 25) +
+                        "…" +
+                        f.filename.slice(f.filename.lastIndexOf("."))
+                      : f.filename) + (f.truncated ? " ⚠️" : "")
+                  }
+                  badge={f.sourceUrl ? "页面参考" : `${f.content.length.toLocaleString()} 字符`}
+                  statusColor="var(--status-info)"
+                  onRemove={() =>
+                    updateTs(activeTabId, (prev) => {
+                      // An explicit [] prevents a pending brief from restoring removed files on send.
+                      const attachedFiles = (prev.attachedFiles ?? []).filter((_, i) => i !== idx)
+                      const selection = prev.creationSelection
+                      if (
+                        !prev.canvas &&
+                        selection?.requirement.mode === "upload" &&
+                        f.filePath &&
+                        selection.requirement.attachment?.filePath === f.filePath
+                      ) {
+                        return {
+                          attachedFiles,
+                          creationSelection: {
+                            ...selection,
+                            requirement: {
+                              ...selection.requirement,
+                              mode: "none",
+                              path: null,
+                              attachment: null
+                            }
+                          }
+                        }
+                      }
+                      return { attachedFiles }
+                    })
+                  }
+                />
+              ))}
+            {ts.attachedFiles && ts.attachedFiles.length > 0 && (
+              <span style={{ fontSize: 11, color: "var(--muted-foreground)", alignSelf: "center" }}>
+                {ts.attachedFiles.length}/{DESIGN_MAX_ATTACHMENTS_DISPLAY} 个文件
+              </span>
+            )}
+          </div>
+        )}
+        {ts.pendingApproval &&
+          (approvalPresentation.working || approvalPresentation.shouldAutoApprove ? (
+            <p role="status" className="px-3 text-xs text-muted-foreground">
+              正在处理审批…
+            </p>
+          ) : ts.pendingApproval.operation === "git_commit" ? (
+            approvalPresentation.activeReview?.committed ? (
+              <button
+                type="button"
+                className="px-3 text-xs"
+                onClick={() =>
+                  void approvalPresentation.decide(
+                    "approve",
+                    approvalPresentation.activeReview?.reviewId
+                  )
+                }
+              >
+                确认提交结果
+              </button>
+            ) : (
+              !approvalPresentation.activeReview && (
+                <div className="flex gap-2 px-3 text-xs">
+                  <button type="button" onClick={() => void approvalPresentation.startReview()}>
+                    查看 Git 提交
+                  </button>
+                  <button type="button" onClick={() => void approvalPresentation.decide("reject")}>
+                    拒绝本次提交
+                  </button>
+                </div>
+              )
+            )
+          ) : (
+            <DesignApprovalBar
+              approval={ts.pendingApproval}
+              onDecision={(decision) => void approvalPresentation.decide(decision)}
+            />
+          ))}
+        <textarea
+          ref={composerRef}
+          defaultValue={inputValue}
+          spellCheck={false}
+          onChange={(e) => setInputValue(e.target.value)}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            firstTurn && !ts.attachedImage
+              ? ts.outputMode === "vector"
+                ? "描述你想让 AI 绘制的页面或界面…"
+                : "描述你想创建的页面…"
+              : isVectorCanvas
+                ? "描述需要调整的地方，或选中图层后描述局部修改…"
+                : ts.attachedImage
+                  ? "补充说明，如「还原这个页面」或「修改颜色为蓝色」…（可选）"
+                  : ts.draftPreview?.html.trim()
+                    ? "补充修改要求，或点击继续生成…"
+                    : hasPreviewContent || ts.retryPrompt
+                      ? "描述需要调整的地方… (输入 / 选择技能)"
+                      : "描述你想创建的页面，或输入 / 选择技能…"
+          }
+          rows={isWelcome ? 3 : 2}
+          style={{
+            ...S.textarea,
+            minHeight: isWelcome ? 96 : 48,
+            fontSize: isWelcome ? 16 : 14,
+            color: "var(--foreground)"
+          }}
+          disabled={isBlocked}
+        />
+        <div style={S.inputToolbar}>
+          <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+            <DesignAttachmentMenu
+              mode={ts.outputMode}
+              onImportFig={isDraft ? imports.fig : undefined}
+              onCanvasImages={isVectorCanvas ? () => void pickCanvasImages("attach") : undefined}
+              attachmentLoading={attachmentLoading || creating || (isVectorCanvas && isBlocked)}
+              importDisabled={actionBusy}
+              showContextActions={!isVectorCanvas}
+              onAssociateTemplate={
+                showPageTemplate && !hasPageTemplate
+                  ? () => setTemplatePickerSessionId(composerId)
+                  : undefined
+              }
+              templateDisabled={actionBusy || !showPageTemplate}
+              onUploadFile={() => void handleDocAttach()}
+              pageAssetsDisabled={!ts.artifactPath || !ts.html}
+              onPageAssets={() => void importPageAssets()}
+              onReferenceImage={() => void handleDocAttach(true)}
+              onImportPrototypeZip={imports.pixso}
+              onImportUrl={imports.web}
+              onImportHtml={imports.html}
+              onAttachCode={() => setCodeModalOpen(true)}
+            />
+            <ModelSelector
+              models={availableModels}
+              selectedId={ts.selectedModelId}
+              onChange={(id) => {
+                const modelId = normalizeDesignModelId(id)
+                updateTs(activeTabId, { selectedModelId: modelId })
+                try {
+                  if (modelId) localStorage.setItem(DESIGN_LAST_MODEL_KEY, modelId)
+                } catch {
+                  // Ignore storage errors; the selection still applies to this session.
+                }
+              }}
+              onEdit={(id) => {
+                modelDialogSession.current = currentSessionIdRef.current
+                setModelDialogSelectedId(id ?? ts.selectedModelId ?? undefined)
+                setModelDialogOpen(true)
+              }}
+              onAdd={() => {
+                modelDialogSession.current = currentSessionIdRef.current
+                setModelDialogSelectedId(undefined)
+                setModelDialogOpen(true)
+              }}
+            />
+            {currentSessionId && (
+              <DesignConversationSettings
+                key={currentSessionId}
+                sessionId={currentSessionId}
+                disabled={isGenerating || isAsking}
+                yolo={yolo}
+                trigger={settingsTrigger}
+                onOpenConstraints={() => setConstraintsSessionId(currentSessionId)}
+              />
+            )}
+          </div>
+          {isGenerating || isAsking ? (
+            <button onClick={handleCancel} style={S.cancelBtn}>
+              {isAsking ? "停止提问" : "■ 停止"}
+            </button>
+          ) : ["error", "interrupted", "cancelled"].includes(ts.generationState) &&
+            ts.retryPrompt ? (
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                onClick={handleRetry}
+                style={{
+                  ...S.cancelBtn,
+                  background: "var(--background)",
+                  color: "var(--foreground)",
+                  border: "1px solid var(--status-warning)"
+                }}
+              >
+                {unsuccessfulBrief
+                  ? "重试提问"
+                  : ts.draftPreview?.html.trim()
+                    ? "继续生成"
+                    : "🔄 重试"}
+              </button>
+              {unsuccessfulBrief && (
+                <>
+                  <button
+                    type="button"
+                    style={S.cancelBtn}
+                    onClick={() => {
+                      setInputValue(ts.brief?.userPrompt ?? "")
+                      requestAnimationFrame(() => composerRef.current?.focus())
+                    }}
+                  >
+                    修改描述
+                  </button>
+                  <button
+                    type="button"
+                    style={S.cancelBtn}
+                    disabled={isConfirmingBrief}
+                    onClick={() => void handleContinue(true)}
+                  >
+                    跳过并生成
+                  </button>
+                </>
+              )}
+              <button
+                onClick={handleSend}
+                disabled={!canSend}
+                style={{
+                  ...S.sendBtn,
+                  ...(!canSend && { background: "var(--muted)", color: "var(--muted-foreground)" }),
+                  cursor: canSend ? "pointer" : "default"
+                }}
+              >
+                ▶ 发送
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={handleSend}
+              disabled={!canSend || isBlocked}
+              style={{
+                ...S.sendBtn,
+                ...((!canSend || isBlocked) && {
+                  background: "var(--muted)",
+                  color: "var(--muted-foreground)"
+                }),
+                cursor: canSend && !isBlocked ? "pointer" : "default"
+              }}
+            >
+              ▶ 发送
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  )
 
   return (
-    <div style={S.root}>
+    <div style={{ ...S.root, minHeight: 0 }}>
+      <CanvasFigImportModal
+        stage={figStage}
+        pendingJob={figJob}
+        busy={figCommitting}
+        error={figError}
+        onCancel={() => clearFigImport()}
+        onCommit={(title) => void confirmOfflineFig(title)}
+      />
       {requirementWorkspaceDialog}
       {systemLibraryDialog}
       {marketOverlayDialog}
@@ -5788,9 +7115,17 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       )}
       {importPackageModal}
       {pixsoImportModal}
-      {splitPreview && <DesignSplitPreview pages={[splitPreview.page]} open busy={Boolean(splitPreview.busy)}
-        error={splitPreview.error} onBack={cancelConversion} onCancel={cancelConversion}
-        onCommit={value => conversionRef.current?.choose?.(value)} />}
+      {splitPreview && (
+        <DesignSplitPreview
+          pages={[splitPreview.page]}
+          open
+          busy={Boolean(splitPreview.busy)}
+          error={splitPreview.error}
+          onBack={cancelConversion}
+          onCancel={cancelConversion}
+          onCommit={(value) => conversionRef.current?.choose?.(value)}
+        />
+      )}
       <ExportDesignModal
         key={
           exportChoice
@@ -5840,106 +7175,79 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         }}
       />
 
-      {/* Toast notification */}
-      {toast && (
-        <div
-          role="status"
-          className={
-            isVectorCanvas
-              ? "pointer-events-none fixed bottom-24 left-4 z-[99999] max-w-[388px] whitespace-normal break-words rounded-xl bg-foreground px-4 py-2 text-[13px] font-medium text-background shadow-lg"
-              : "pointer-events-none fixed bottom-28 left-1/2 z-[99999] max-w-[90vw] -translate-x-1/2 whitespace-nowrap rounded-full bg-foreground px-4 py-2 text-[13px] font-medium text-background shadow-lg"
-          }
-        >
-          {toast.msg}
-        </div>
-      )}
-
       {requirementSelection && (
-        <DesignToRequirementDialog selection={requirementSelection} sessions={sessionIndex}
-          onClose={() => setRequirementSelection(null)} />
+        <DesignToRequirementDialog
+          selection={requirementSelection}
+          sessions={sessionIndex}
+          onClose={() => setRequirementSelection(null)}
+        />
       )}
 
-      <header className="design-chrome-titlebar">
-        <div className="design-chrome-title">
-          <button type="button" className="design-chrome-control" onClick={backToGallery} title="返回历史记录">
-            ← 我的设计
-          </button>
-          <div style={S.logo}>✦</div>
-          <DesignSessionTitle key={currentSessionId} id={currentSessionId}
-            title={sessionIndex.find(session => session.id === currentSessionId)?.title ?? "设计稿"}
-            disabled={sessionOpening || Boolean(sessionLoadError)} />
-          {ts.sourceInfo && (
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                padding: "3px 8px",
-                borderRadius: 999,
-                fontSize: 11,
-                fontWeight: 700,
-                color: "var(--foreground)",
-                background: "var(--background)",
-                border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))"
-              }}
-            >
-              {getSessionKindLabel(ts.sourceInfo.kind)}
-            </span>
-          )}
-        </div>
-        <div className="design-chrome-actions">
-          {isVectorCanvas && currentSessionId && (
+      <DesignWorkspaceHeader
+        session={Boolean(currentSessionId)}
+        parent={group}
+        title={
+          currentSessionId ? (
             <>
-              <DesignCodegenEntry key={currentSessionId} sessionId={currentSessionId}
-                disabled={readyCanvasSession !== currentSessionId} />
-              <div role="group" aria-label="画布图片" className="design-chrome-group">
-                <button type="button" className="design-chrome-control"
-                  disabled={templateDisabled || attachmentLoading || readyCanvasSession !== currentSessionId}
-                  onClick={() => void pickCanvasImages("insert")}>插入本地图片</button>
-                <button type="button" className="design-chrome-control"
-                  disabled={templateDisabled || attachmentLoading || readyCanvasSession !== currentSessionId || replaceableSession !== currentSessionId}
-                  onClick={() => void pickCanvasImages("replace")}>替换图片填充</button>
-              </div>
-              <div role="group" aria-label="插入画板" className="design-chrome-group">
-                <button type="button" className="design-chrome-control" disabled={templateDisabled}
-                  onClick={() => void openWebpageImport("insert")}>插入网页画板</button>
-                <button type="button" className="design-chrome-control"
-                  disabled={templateDisabled || pixsoProgress !== null || readyCanvasSession !== currentSessionId}
-                  onClick={() => openPixsoImport("insert")}>插入 Pixso 设计</button>
-                <button type="button" className="design-chrome-control" disabled={templateDisabled}
-                  onClick={() => void handleImportHtmlFile("insert")}>插入 HTML / ZIP 画板</button>
-              </div>
+              <DesignSessionTitle
+                key={currentSessionId}
+                id={currentSessionId}
+                title={
+                  sessionIndex.find((session) => session.id === currentSessionId)?.title ?? "设计稿"
+                }
+                disabled={sessionOpening || Boolean(sessionLoadError)}
+              />
+              {ts.sourceInfo && (
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    padding: "3px 8px",
+                    borderRadius: 999,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    color: "var(--foreground)",
+                    background: "var(--background)",
+                    border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))"
+                  }}
+                >
+                  {getSessionKindLabel(ts.sourceInfo.kind)}
+                </span>
+              )}
             </>
-          )}
-          {!isVectorCanvas && ts.html.trim() && (
-            <div className="design-chrome-group">
-              <button type="button" className="design-chrome-control design-chrome-primary"
-                disabled={templateDisabled || Boolean(visibleDraft)}
-                aria-busy={Boolean(conversionProgress)}
-                onClick={() => void convertHtmlSession()}>
-                <span aria-live="polite">{conversionProgress || "转为矢量画布"}</span>
-              </button>
-              <button type="button" className="design-chrome-control"
-                title="将当前 HTML 的页面、区块和交互状态拆成独立画板"
-                disabled={templateDisabled || Boolean(visibleDraft)}
-                onClick={() => void convertHtmlSession(true)}>智能拆稿</button>
-            </div>
-          )}
-          <div className="design-chrome-group">
+          ) : (
+            <span className="truncate">新建设计</span>
+          )
+        }
+        {...headerActions}
+        context={
+          <>
             {(selectedDesignSystem || designSystemEditable) && (
               <button
                 type="button"
                 className="design-chrome-control design-chrome-picker"
                 aria-haspopup="dialog"
                 aria-expanded={Boolean(systemLibrary?.sessionId === currentSessionId)}
-                aria-label={designSystemEditable
-                  ? `更换设计风格：${selectedDesignSystem?.name || "未选择"}`
-                  : `查看设计系统：${selectedDesignSystem?.name}`}
+                aria-label={
+                  designSystemEditable
+                    ? `更换设计风格：${selectedDesignSystem?.name || "未选择"}`
+                    : `查看设计系统：${selectedDesignSystem?.name}`
+                }
                 onClick={openSessionDesignSystem}
-                title={designSystemEditable ? (isVectorCanvas ? "选择画布设计系统" : "更换设计风格后将清除已选页面模板") : `设计系统: ${selectedDesignSystem?.path}`}
+                title={
+                  designSystemEditable
+                    ? isVectorCanvas
+                      ? "选择画布设计系统"
+                      : "更换设计风格后将清除已选页面模板"
+                    : `设计系统: ${selectedDesignSystem?.path}`
+                }
               >
                 <LayoutTemplate size={14} aria-hidden="true" />
                 <span className="design-chrome-picker-label">
-                  {selectedDesignSystem?.name || "选择设计风格"}{selectedDesignSystem?.ownership === "user" ? ` · v${selectedDesignSystem.version || 1}` : ""}
+                  {selectedDesignSystem?.name || "选择设计风格"}
+                  {selectedDesignSystem?.ownership === "user"
+                    ? ` · v${selectedDesignSystem.version || 1}`
+                    : ""}
                 </span>
                 {designSystemEditable && <ChevronDown size={12} aria-hidden="true" />}
               </button>
@@ -5948,36 +7256,159 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               type="button"
               className="design-chrome-control design-chrome-picker"
               onClick={handleSelectWorkspace}
-              disabled={workspaceLoading || isGenerating}
+              disabled={
+                workspaceLoading ||
+                isGenerating ||
+                creating ||
+                !!figJob ||
+                !!importingSource ||
+                browserImport.busy ||
+                pixsoProgress !== null
+              }
               aria-busy={workspaceLoading}
-              data-attention={!workspacePath || workspaceNeedsMigration}
-              title={workspacePath ? `工作目录：${workspacePath}（点击切换）` : "选择工作目录（用于保存设计产物）"}
+              data-attention={!displayPath || workspaceNeedsMigration}
+              title={
+                displayPath
+                  ? `工作目录：${displayPath}（点击切换）`
+                  : "选择工作目录（用于保存设计产物）"
+              }
             >
               <Folder size={14} aria-hidden="true" />
               <span className="design-chrome-picker-label">
-                {workspaceLoading ? "选择中..." : workspaceNeedsMigration ? "迁移工作目录" : workspacePath ? getPathName(workspacePath) : "选择工作目录"}
+                {workspaceLoading
+                  ? "选择中..."
+                  : workspaceNeedsMigration
+                    ? "迁移工作目录"
+                    : displayPath
+                      ? getPathName(displayPath)
+                      : "选择工作目录"}
               </span>
             </button>
-            {!isVectorCanvas && (
-              <button type="button" className="design-chrome-control"
-                onClick={() => void handleExportDesign(ts)}
-                disabled={!ts.html.trim()} title={ts.html.trim() ? "导出设计" : "生成设计后即可导出"}>
-                Share
-              </button>
-            )}
-            {(isVectorCanvas || ts.html.trim()) && (
-              <button type="button" className="design-chrome-control"
-                disabled={openingRequirement || templateDisabled || Boolean(visibleDraft) ||
-                  (isVectorCanvas && readyCanvasSession !== currentSessionId)}
-                onClick={() => void openDesignToRequirement()}>
-                {openingRequirement ? "正在保存…" : "生成需求"}
-              </button>
-            )}
+          </>
+        }
+        primary={
+          isVectorCanvas ? (
+            <button
+              className="design-chrome-control shrink-0"
+              aria-expanded={conversationOpen}
+              onClick={() => onConversationOpenChange(!conversationOpen)}
+            >
+              AI 对话
+              {ts.pendingApproval ? " · 待审批" : isGenerating || isAsking ? " · 运行中" : ""}
+            </button>
+          ) : draft ? (
+            <>
+              <DesignImportMenu {...imports} />
+              <DesignDraftSettings
+                draft={draft}
+                update={updateDraft}
+                patch={(patch) => updateTs(activeTabId, patch)}
+                disabled={actionBusy}
+                upload={() => void handleDocAttach(false, true)}
+                imports={<DesignImportMenu {...imports} />}
+              />
+            </>
+          ) : null
+        }
+      >
+        {isVectorCanvas && currentSessionId && (
+          <>
+            <DesignCodegenEntry
+              key={currentSessionId}
+              sessionId={currentSessionId}
+              disabled={readyCanvasSession !== currentSessionId}
+            />
+            <CanvasInsertMenu
+              disabled={actionBusy}
+              canInsertImage={readyCanvasSession === currentSessionId}
+              canReplaceImage={
+                readyCanvasSession === currentSessionId && replaceableSession === currentSessionId
+              }
+              onImage={() => void pickCanvasImages("insert")}
+              onReplace={() => void pickCanvasImages("replace")}
+              onWeb={() => void openWebpageImport("insert")}
+              onPixso={() => openPixsoImport("insert")}
+              onHtml={() => void handleImportHtmlFile("insert")}
+            />
+          </>
+        )}
+        {!isVectorCanvas && ts.html.trim() && (
+          <div className="design-chrome-group">
+            <button
+              type="button"
+              className="design-chrome-control design-chrome-primary"
+              disabled={actionBusy || Boolean(visibleDraft)}
+              aria-busy={Boolean(conversionProgress)}
+              onClick={() => void convertHtmlSession()}
+            >
+              <span aria-live="polite">{conversionProgress || "转为矢量画布"}</span>
+            </button>
+            <button
+              type="button"
+              className="design-chrome-control"
+              title="将当前 HTML 的页面、区块和交互状态拆成独立画板"
+              disabled={actionBusy || Boolean(visibleDraft)}
+              onClick={() => void convertHtmlSession(true)}
+            >
+              智能拆稿
+            </button>
           </div>
+        )}
+        <div className="design-chrome-group">
+          {currentSessionId && !isVectorCanvas && (
+            <button
+              type="button"
+              className="design-chrome-control"
+              onClick={() => void handleExportDesign(ts)}
+              disabled={!ts.html.trim()}
+              title={ts.html.trim() ? "导出设计" : "生成设计后即可导出"}
+            >
+              Share
+            </button>
+          )}
+          {(isVectorCanvas || ts.html.trim()) && (
+            <button
+              type="button"
+              className="design-chrome-control"
+              disabled={
+                openingRequirement ||
+                actionBusy ||
+                Boolean(visibleDraft) ||
+                (isVectorCanvas && readyCanvasSession !== currentSessionId)
+              }
+              onClick={() => void openDesignToRequirement()}
+            >
+              {openingRequirement ? "正在保存…" : "生成需求"}
+            </button>
+          )}
         </div>
-      </header>
+      </DesignWorkspaceHeader>
+      {draft && groupId && !group && (
+        <div className="flex shrink-0 items-center gap-3 border-b p-2 text-xs">
+          原分组已删除，请重新选择归属
+          <select
+            aria-label="重新选择分组"
+            className="bg-background"
+            value=""
+            onChange={(e) => reassignDraft(draft, e.target.value || null)}
+          >
+            <option disabled value="">
+              选择分组
+            </option>
+            {directory.groups.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.title}
+              </option>
+            ))}
+          </select>
+          <button className="text-primary" onClick={() => reassignDraft(draft, null)}>
+            移至未分组
+          </button>
+        </div>
+      )}
+      {preserved && <DesignDraftPreservedBanner onReturn={() => void resumeDraft(preserved)} />}
 
-      {requirementEntry ? (
+      {requirementEntry && currentSessionId ? (
         <RequirementDesignContextBar
           entry={requirementEntry}
           html={requirementHtml}
@@ -5991,16 +7422,17 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             await saveRequirementDesign(origin)
           }}
           disabledReason={
-            requirementEntry.sourcePageOnly ? "可在需求的功能详情中关联此页面" :
-            !requirementEntry.bindingReady || requirementEntry.htmlId !== currentSessionId
-              ? "需求关联正在初始化，请稍候"
-              : isGenerating
-                ? "设计正在生成中，完成后才能同步到需求"
-                : !isVectorCanvas && !requirementHtml.trim()
-                  ? requirementEntry.source === "remote"
-                    ? "当前设计会话尚未生成可保存的原型 HTML"
-                    : "当前设计会话尚未生成可同步的原型 HTML，暂时无法同步到关联需求"
-                  : undefined
+            requirementEntry.sourcePageOnly
+              ? "可在需求的功能详情中关联此页面"
+              : !requirementEntry.bindingReady || requirementEntry.htmlId !== currentSessionId
+                ? "需求关联正在初始化，请稍候"
+                : isGenerating
+                  ? "设计正在生成中，完成后才能同步到需求"
+                  : !isVectorCanvas && !requirementHtml.trim()
+                    ? requirementEntry.source === "remote"
+                      ? "当前设计会话尚未生成可保存的原型 HTML"
+                      : "当前设计会话尚未生成可同步的原型 HTML，暂时无法同步到关联需求"
+                    : undefined
           }
           onEntryChange={setRequirementEntry}
           onOpenSession={openSession}
@@ -6009,1416 +7441,1213 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         />
       ) : null}
 
-      <DesignWorkspaceLayout showPreview={showCanvasPanel} canvasMode={isVectorCanvas}>
+      <DesignWorkspaceLayout
+        showPreview={showCanvasPanel}
+        canvasMode={isVectorCanvas}
+        canvasOnly={isVectorCanvas && !conversationOpen}
+      >
         {/* ── Left Chat Panel ── */}
-        <div className="design-conversation" data-welcome={isWelcome}>
-          {!isVectorCanvas && firstTurn && (
-            <div className="px-4 py-2">
-              <DesignOutputSelector
-                mode={ts.outputMode ?? "html"}
-                onChange={changeOutputMode}
-                vectorConstraint={vectorConstraint}
-                disabled={isConfirmingBrief || sessionOpening}
+        {draft ? (
+          <DesignDraftWorkspace
+            state={ts}
+            onMode={changeOutputMode}
+            disabled={actionBusy}
+            actions={
+              <DesignStartActions
+                mode={ts.outputMode}
+                onCreateCanvas={imports.canvas}
+                canvasBusy={canvasBusy}
+                onImportFig={imports.fig}
+                onImportPixso={imports.pixso}
+                disabled={actionBusy}
+                onSelectTemplate={() => setTemplatePickerSessionId(composerId)}
+                templateSelected={hasPageTemplate}
+                templateDisabled={actionBusy || !showPageTemplate}
+                onAttachCode={() => setCodeModalOpen(true)}
+                onImportUrl={imports.web}
+                onImportHtml={imports.html}
               />
-            </div>
-          )}
-          {/* Chat Body */}
-          <div className="design-conversation-body" style={{ ...S.chatBody, flex: isWelcome ? "0 0 auto" : 1 }}>
-            {questionsInConversation ? (
-              <QuestionsPanel
-                questions={ts.questions}
-                answers={ts.answers}
-                isLoading={isAsking}
-                onAnswer={setAnswer}
-                submitting={isConfirmingBrief}
-                onContinue={() => void handleContinue()}
-                onSkip={() => void handleContinue(true)}
-              />
-            ) : isWelcome ? (
-              <EmptyState />
-            ) : (
-              <div ref={messageListRef} className="design-conversation-messages" style={S.messageList}>
-                {ts.messages.map((msg, i) => (
-                  <MessageBubble key={msg.id ?? i} message={msg} hasLiveOutput={Boolean(msg.isStreaming && ts.liveOutput)} />
-                ))}
-                {isAsking && (
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      padding: "8px 0",
-                      color: "var(--muted-foreground)",
-                      fontSize: 13
-                    }}
-                  >
-                    <PulsingDot />
-                    <span>正在生成问题…</span>
-                  </div>
-                )}
+            }
+          >
+            {composer}
+          </DesignDraftWorkspace>
+        ) : (
+          <div className="design-conversation" data-welcome={isWelcome}>
+            {!isVectorCanvas && firstTurn && (
+              <div className="px-4 py-2">
+                <DesignOutputSelector
+                  mode={ts.outputMode ?? "html"}
+                  onChange={changeOutputMode}
+                  vectorConstraint={vectorConstraint}
+                  disabled={isConfirmingBrief || sessionOpening}
+                />
               </div>
             )}
-          </div>
-
-          {/* Bottom Input */}
-          <div className="design-composer-area">
-            {(isGenerating || isAsking) && ts.liveOutput && <DesignLiveOutput output={ts.liveOutput} questionCount={isAsking ? ts.questions.length : undefined} />}
-            {/* Skill picker popup — shown when input is "/" + optional filter text */}
-            {isSlashMode && filteredSkills.length > 0 && (
-              <div
-                style={{
-                  position: "absolute",
-                  bottom: "calc(100% + 4px)",
-                  left: 12,
-                  right: 12,
-                  background: "var(--background-elevated)",
-                  border: "1px solid var(--border)",
-                  borderRadius: 10,
-                  boxShadow: "0 4px 16px rgba(0,0,0,0.10)",
-                  maxHeight: 220,
-                  overflowY: "auto",
-                  zIndex: 200
-                }}
-              >
+            {/* Chat Body */}
+            <div
+              className="design-conversation-body"
+              style={{ ...S.chatBody, flex: isWelcome ? "0 0 auto" : 1 }}
+            >
+              {questionsInConversation ? (
+                <QuestionsPanel
+                  questions={ts.questions}
+                  answers={ts.answers}
+                  isLoading={isAsking}
+                  onAnswer={setAnswer}
+                  submitting={isConfirmingBrief}
+                  onContinue={() => void handleContinue()}
+                  onSkip={() => void handleContinue(true)}
+                />
+              ) : isWelcome ? (
+                <EmptyState mode={ts.outputMode} />
+              ) : (
                 <div
-                  style={{
-                    padding: "6px 8px 4px",
-                    fontSize: 11,
-                    color: "var(--muted-foreground)",
-                    fontWeight: 500,
-                    borderBottom: "1px solid var(--border)"
-                  }}
+                  ref={messageListRef}
+                  className="design-conversation-messages"
+                  style={S.messageList}
                 >
-                  ▣ 场景模板 / 技能 — ↑↓ 选择，↵ 确认，Esc 取消
-                </div>
-                {filteredSkillGroups.map((group) => (
-                  <div key={group.label}>
+                  {ts.messages.map((msg, i) => (
+                    <MessageBubble
+                      key={msg.id ?? i}
+                      message={msg}
+                      hasLiveOutput={Boolean(msg.isStreaming && ts.liveOutput)}
+                    />
+                  ))}
+                  {isAsking && (
                     <div
                       style={{
-                        padding: "7px 12px 4px",
-                        fontSize: 10,
-                        fontWeight: 800,
-                        color: "var(--muted-foreground)",
-                        textTransform: "uppercase",
-                        letterSpacing: 0,
-                        background: "var(--background-secondary)",
-                        borderBottom: "1px solid var(--border)"
-                      }}
-                    >
-                      {group.label}
-                    </div>
-                    {group.items.map((skill) => {
-                      const i = filteredSkills.indexOf(skill)
-                      const isActive = i === activeSkillIndex
-                      return (
-                        <div
-                          key={`${skill.source ?? "skill"}:${skill.path}`}
-                          ref={(node) => {
-                            skillOptionRefs.current[i] = node
-                          }}
-                          onClick={() => handleSkillSelect(skill)}
-                          onMouseEnter={() => setActiveSkillIndex(i)}
-                          style={{
-                            padding: "8px 12px",
-                            cursor: "pointer",
-                            background: isActive ? "var(--background-interactive)" : "transparent",
-                            borderBottom:
-                              i < filteredSkills.length - 1 ? "1px solid var(--border)" : "none",
-                            transition: "background 0.1s"
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span style={{ fontSize: 14 }}>
-                              {skill.source === "template" ? "▣" : "⚡"}
-                            </span>
-                            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--foreground)" }}>
-                              {skill.name}
-                            </span>
-                            {skill.source === "template" && (
-                              <span
-                                style={{
-                                  fontSize: 10,
-                                  fontWeight: 700,
-                                  color: "var(--foreground)",
-                                  background: "var(--background)",
-                                  border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))",
-                                  borderRadius: 999,
-                                  padding: "1px 6px"
-                                }}
-                              >
-                                {getTemplateModeLabel(skill.mode)}
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 11,
-                              color: "var(--muted-foreground)",
-                              marginTop: 2,
-                              marginLeft: 20,
-                              lineHeight: 1.4
-                            }}
-                          >
-                            {skill.description.slice(0, 80)}
-                            {skill.description.length > 80 ? "…" : ""}
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                ))}
-              </div>
-            )}
-            {isSlashMode && filteredSkills.length === 0 && slashQuery && (
-              <div
-                style={{
-                  position: "absolute",
-                  bottom: "calc(100% + 4px)",
-                  left: 12,
-                  right: 12,
-                  background: "var(--background-elevated)",
-                  border: "1px solid var(--border)",
-                  borderRadius: 10,
-                  boxShadow: "0 4px 16px rgba(0,0,0,0.10)",
-                  padding: "10px 14px",
-                  fontSize: 12,
-                  color: "var(--muted-foreground)",
-                  zIndex: 200
-                }}
-              >
-                无匹配技能 — 输入 / 不加文字可查看全部
-              </div>
-            )}
-            <div className="design-composer-box">
-              {/* Screenshot preview strip */}
-              {isVectorCanvas && <DesignPageAssetChips assets={ts.attachedCanvasImages ?? []} notes disabled={isBlocked}
-                onChange={(attachedCanvasImages) => updateTs(activeTabId, { attachedCanvasImages })} />}
-              <DesignPageAssetChips assets={ts.attachedPageAssets ?? []} onChange={(attachedPageAssets) => updateTs(activeTabId, { attachedPageAssets })} />
-              {ts.attachedImage && (
-                <div
-                  style={{ padding: "8px 12px 0", display: "flex", alignItems: "center", gap: 8 }}
-                >
-                  <div style={{ position: "relative", display: "inline-block" }}>
-                    <img
-                      src={ts.attachedImage.previewUrl}
-                      style={{
-                        height: 60,
-                        maxWidth: 120,
-                        borderRadius: 8,
-                        objectFit: "cover",
-                        border: "1px solid var(--border)",
-                        display: "block"
-                      }}
-                      alt="截图预览"
-                    />
-                    <button
-                      onClick={() => updateTs(activeTabId, { attachedImage: null })}
-                      style={{
-                        position: "absolute",
-                        top: -6,
-                        right: -6,
-                        width: 18,
-                        height: 18,
-                        borderRadius: "50%",
-                        background: "var(--foreground)",
-                        border: "none",
-                        color: "var(--background)",
-                        fontSize: 11,
-                        cursor: "pointer",
                         display: "flex",
                         alignItems: "center",
-                        justifyContent: "center",
-                        lineHeight: 1,
-                        fontFamily: "inherit"
+                        gap: 8,
+                        padding: "8px 0",
+                        color: "var(--muted-foreground)",
+                        fontSize: 13
                       }}
                     >
-                      ×
-                    </button>
-                  </div>
-                  <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>截图已附加</span>
-                </div>
-              )}
-              {/* Context pills row — skill / code / attached files */}
-              {(selectedDesignSystem ||
-                (showPageTemplate && hasPageTemplate) ||
-                ts.selectedSkill ||
-                ts.codeContext ||
-                (ts.attachedFiles && ts.attachedFiles.length > 0)) && (
-                <div style={{ padding: "8px 12px 0", display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  {showPageTemplate && hasPageTemplate && (
-                    <div
-                      role="group"
-                      aria-label="页面模板"
-                      className="inline-flex max-w-full items-center rounded-md border border-primary/25 bg-primary/5 text-xs text-foreground"
-                    >
-                      <button
-                        type="button"
-                        aria-label={`更换页面模板：${pageTemplate?.name || "已关联模板"}`}
-                        disabled={templateDisabled}
-                        onClick={() => setTemplatePickerSessionId(currentSessionId)}
-                        className="flex min-w-0 items-center gap-1.5 rounded-l-md px-2 py-1.5 hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                      >
-                        <LayoutTemplate size={13} className="shrink-0 text-primary" />
-                        <span className="shrink-0 text-muted-foreground">页面模板 ·</span>
-                        <span className="max-w-40 truncate">{pageTemplate?.name || "已关联模板"}</span>
-                        <ChevronDown size={12} className="shrink-0" />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="移除页面模板"
-                        title="移除页面模板"
-                        disabled={templateDisabled}
-                        onClick={() => applyPageTemplate(
-                          { mode: "none", name: null, html: null, path: null }, currentSessionId
-                        )}
-                        className="shrink-0 rounded-r-md p-1.5 text-muted-foreground hover:bg-primary/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                      >
-                        <X size={12} />
-                      </button>
+                      <PulsingDot />
+                      <span>正在生成问题…</span>
                     </div>
                   )}
-                  {selectedDesignSystem && (
-                    <ContextPill
-                      icon="▦"
-                      label={selectedDesignSystem.name}
-                      badge="DESIGN.md"
-                      statusColor="var(--status-nominal)"
-                      onClick={openSessionDesignSystem}
-                    />
-                  )}
-                  {ts.selectedSkill && (
-                    <ContextPill
-                      icon={ts.selectedSkill.source === "template" ? "▣" : "⚡"}
-                      label={ts.selectedSkill.name}
-                      badge={
-                        ts.selectedSkill.source === "template"
-                          ? "模板"
-                          : ts.selectedSkill.content
-                            ? "已加载"
-                            : undefined
-                      }
-                      statusColor="var(--status-info)"
-                      onRemove={() => updateTs(activeTabId, { selectedSkill: null })}
-                    />
-                  )}
-                  {ts.codeContext && ts.codeContext.length > 0 && (
-                    <ContextPill
-                      icon="🗂️"
-                      label={
-                        ts.codeContext.length === 1
-                          ? ts.codeContext[0].filename || "代码"
-                          : `${ts.codeContext.length} 个文件`
-                      }
-                      badge={
-                        ts.codeContext.length === 1
-                          ? `${ts.codeContext[0].content.split("\n").length} 行`
-                          : undefined
-                      }
-                      statusColor="var(--status-nominal)"
-                      onRemove={() => updateTs(activeTabId, { codeContext: null })}
-                      onClick={() => setCodeModalOpen(true)}
-                    />
-                  )}
-                  {ts.attachedFiles &&
-                    ts.attachedFiles.map((f, idx) => (
-                      <ContextPill
-                        key={isVectorCanvas ? `${f.filePath}:${idx}` : f.filePath}
-                        icon={f.sourceUrl ? "🌐" : "📄"}
-                        title={f.sourceUrl}
-                        label={
-                          (f.filename.length > 28
-                            ? f.filename.slice(0, 25) +
-                              "…" +
-                              f.filename.slice(f.filename.lastIndexOf("."))
-                            : f.filename) + (f.truncated ? " ⚠️" : "")
-                        }
-                        badge={f.sourceUrl ? "页面参考" : `${f.content.length.toLocaleString()} 字符`}
-                        statusColor="var(--status-info)"
-                        onRemove={() =>
-                          updateTs(activeTabId, (prev) => {
-                            // An explicit [] prevents a pending brief from restoring removed files on send.
-                            const attachedFiles = (prev.attachedFiles ?? []).filter((_, i) => i !== idx)
-                            const selection = prev.creationSelection
-                            if (!prev.canvas && selection?.requirement.mode === "upload" &&
-                              f.filePath && selection.requirement.attachment?.filePath === f.filePath) {
-                              return {
-                                attachedFiles,
-                                creationSelection: {
-                                  ...selection,
-                                  requirement: { ...selection.requirement, mode: "none", path: null, attachment: null }
-                                }
-                              }
-                            }
-                            return { attachedFiles }
-                          })
-                        }
-                      />
-                    ))}
-                  {ts.attachedFiles && ts.attachedFiles.length > 0 && (
-                    <span style={{ fontSize: 11, color: "var(--muted-foreground)", alignSelf: "center" }}>
-                      {ts.attachedFiles.length}/{DESIGN_MAX_ATTACHMENTS_DISPLAY} 个文件
-                    </span>
-                  )}
                 </div>
               )}
-              {ts.pendingApproval && (approvalPresentation.working || approvalPresentation.shouldAutoApprove
-                ? <p role="status" className="px-3 text-xs text-muted-foreground">正在处理审批…</p>
-                : ts.pendingApproval.operation === "git_commit"
-                  ? approvalPresentation.activeReview?.committed
-                    ? <button type="button" className="px-3 text-xs"
-                      onClick={() => void approvalPresentation.decide("approve", approvalPresentation.activeReview?.reviewId)}>
-                      确认提交结果
-                    </button>
-                    : !approvalPresentation.activeReview && <div className="flex gap-2 px-3 text-xs">
-                    <button type="button" onClick={() => void approvalPresentation.startReview()}>查看 Git 提交</button>
-                    <button type="button" onClick={() => void approvalPresentation.decide("reject")}>拒绝本次提交</button>
-                  </div>
-                  : <DesignApprovalBar approval={ts.pendingApproval}
-                    onDecision={(decision) => void approvalPresentation.decide(decision)} />)}
-              <textarea
-                ref={composerRef}
-                defaultValue={inputValue}
-                spellCheck={false}
-                onChange={(e) => setInputValue(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder={
-                  firstTurn && !ts.attachedImage
-                    ? "描述你想创建的页面…"
-                    : isVectorCanvas
-                      ? "描述需要调整的地方，或选中图层后描述局部修改…"
-                      : ts.attachedImage
-                    ? "补充说明，如「还原这个页面」或「修改颜色为蓝色」…（可选）"
-                    : ts.draftPreview?.html.trim()
-                      ? "补充修改要求，或点击继续生成…"
-                      : hasPreviewContent || ts.retryPrompt
-                        ? "描述需要调整的地方… (输入 / 选择技能)"
-                        : "描述你想创建的页面，或输入 / 选择技能…"
-                }
-                rows={isWelcome ? 3 : 2}
-                style={{ ...S.textarea, minHeight: isWelcome ? 96 : 48,
-                  fontSize: isWelcome ? 16 : 14, color: "var(--foreground)" }}
-                disabled={isBlocked}
-              />
-              <div style={S.inputToolbar}>
-                <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
-                  <DesignAttachmentMenu
-                    onCanvasImages={isVectorCanvas ? () => void pickCanvasImages("attach") : undefined}
-                    attachmentLoading={attachmentLoading || (isVectorCanvas && isBlocked)}
-                    importDisabled={Boolean(importingSource) || pixsoProgress !== null || isBlocked}
-                    showContextActions={ts.messages.length > 0}
-                    onAssociateTemplate={
-                      showPageTemplate && !hasPageTemplate && !isWelcome
-                        ? () => setTemplatePickerSessionId(currentSessionId) : undefined
-                    }
-                    templateDisabled={templateDisabled}
-                    onUploadFile={() => void handleDocAttach()}
-                    pageAssetsDisabled={!ts.artifactPath || !ts.html}
-                    onPageAssets={() => void importPageAssets()}
-                    onReferenceImage={() => void handleDocAttach(true)}
-                    onImportPrototypeZip={() => openPixsoImport("session")}
-                    onImportUrl={() => void openWebpageImport()}
-                    onImportHtml={() => void handleImportHtmlFile("session")}
-                    onAttachCode={() =>
-                      ts.outputMode === "vector"
-                        ? showToast("请切换到 HTML 后关联代码")
-                        : setCodeModalOpen(true)
-                    }
-                  />
-                  <ModelSelector
-                    models={availableModels}
-                    selectedId={ts.selectedModelId}
-                    onChange={(id) => {
-                      const modelId = normalizeDesignModelId(id)
-                      updateTs(activeTabId, { selectedModelId: modelId })
-                      try {
-                        if (modelId) localStorage.setItem(DESIGN_LAST_MODEL_KEY, modelId)
-                      } catch {
-                        // Ignore storage errors; the selection still applies to this session.
-                      }
-                    }}
-                    onEdit={(id) => {
-                      modelDialogSession.current = currentSessionIdRef.current
-                      setModelDialogSelectedId(id ?? ts.selectedModelId ?? undefined)
-                      setModelDialogOpen(true)
-                    }}
-                    onAdd={() => {
-                      modelDialogSession.current = currentSessionIdRef.current
-                      setModelDialogSelectedId(undefined)
-                      setModelDialogOpen(true)
-                    }}
-                  />
-                  {currentSessionId && <DesignConversationSettings key={currentSessionId}
-                    sessionId={currentSessionId} disabled={isGenerating || isAsking} yolo={yolo}
-                    trigger={settingsTrigger} onOpenConstraints={() => setConstraintsSessionId(currentSessionId)} />}
-                </div>
-                {isGenerating || isAsking ? (
-                  <button onClick={handleCancel} style={S.cancelBtn}>
-                    {isAsking ? "停止提问" : "■ 停止"}
-                  </button>
-                ) : (["error", "interrupted", "cancelled"].includes(ts.generationState)) &&
-                  ts.retryPrompt ? (
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <button
-                      onClick={handleRetry}
-                      style={{
-                        ...S.cancelBtn,
-                        background: "var(--background)",
-                        color: "var(--foreground)",
-                        border: "1px solid var(--status-warning)"
-                      }}
-                    >
-                      {unsuccessfulBrief
-                        ? "重试提问"
-                        : ts.draftPreview?.html.trim()
-                          ? "继续生成"
-                          : "🔄 重试"}
-                    </button>
-                    {unsuccessfulBrief && (
-                      <>
-                        <button
-                          type="button"
-                          style={S.cancelBtn}
-                          onClick={() => {
-                            setInputValue(ts.brief?.userPrompt ?? "")
-                            requestAnimationFrame(() => composerRef.current?.focus())
-                          }}
-                        >
-                          修改描述
-                        </button>
-                        <button
-                          type="button"
-                          style={S.cancelBtn}
-                          disabled={isConfirmingBrief}
-                          onClick={() => void handleContinue(true)}
-                        >
-                          跳过并生成
-                        </button>
-                      </>
-                    )}
-                    <button
-                      onClick={handleSend}
-                      disabled={!canSend}
-                      style={{
-                        ...S.sendBtn,
-                        ...(!canSend && { background: "var(--muted)", color: "var(--muted-foreground)" }),
-                        cursor: canSend ? "pointer" : "default"
-                      }}
-                    >
-                      ▶ 发送
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    onClick={handleSend}
-                    disabled={!canSend || isBlocked}
-                    style={{
-                      ...S.sendBtn,
-                      ...((!canSend || isBlocked) && { background: "var(--muted)", color: "var(--muted-foreground)" }),
-                      cursor:
-                        canSend && !isBlocked
-                          ? "pointer"
-                          : "default"
-                    }}
-                  >
-                    ▶ 发送
-                  </button>
-                )}
-              </div>
             </div>
+
+            {/* Bottom Input */}
+            {composer}
           </div>
-          {isWelcome && (
-            <DesignStartActions
-              onSelectTemplate={() =>
-                ts.outputMode === "vector"
-                  ? showToast("请切换到 HTML 后选择模板")
-                  : setTemplatePickerSessionId(currentSessionId)
-              }
-              templateSelected={hasPageTemplate}
-              templateDisabled={templateDisabled}
-              onAttachCode={() =>
-                ts.outputMode === "vector"
-                  ? showToast("请切换到 HTML 后关联代码")
-                  : setCodeModalOpen(true)
-              }
-              onImportUrl={() => void openWebpageImport()}
-              onImportHtml={() => void handleImportHtmlFile("session")}
-            />
-          )}
-        </div>
+        )}
 
         {/* ── Right Canvas Panel ── */}
         {isVectorCanvas && currentSessionId ? (
-          <DesignCanvasHost key={currentSessionId} sessionId={currentSessionId}
-            previewRevision={ts.canvas?.previewRevision} revision={ts.canvas?.revision} running={isGenerating} active={!sessionOpening}
-            onImageSelection={setReplaceableSession} onReadyChange={setReadyCanvasSession} />
-        ) : <div style={S.rightPanel}>
-          {/* Canvas Tab Bar */}
-          <div style={{ ...S.canvasBar, overflowX: "auto" }}>
-            <button
-              style={S.navBtn}
-              title="重新加载预览"
-              onClick={() => {
-                if (ticketBacked) {
-                  void directEditor.flush().then(() => {
-                    if (currentSessionIdRef.current !== currentSessionId) return
-                    if (visibleDraft) setDraftTicketNonce((n) => n + 1)
-                    else setAssetTicketNonce((n) => n + 1)
-                  }).catch((error) => showToast(`编辑尚未保存：${String(error)}`))
-                  return
-                }
-                // Force the iframe back to the design HTML even if it navigated away.
-                // Strategy: directly set srcdoc on the DOM element, then bump reloadKey
-                // so React also remounts it cleanly on next render.
-                const iframe = iframeRef.current
-                const state = tabStates[activeTabId]
-                if (iframe && state) {
-                  const displayHtml = state.activeVariationId
-                    ? (state.variations.find((v) => v.id === state.activeVariationId)?.html ??
-                      state.html)
-                    : state.html
-                  if (displayHtml) {
-                    iframe.srcdoc = displayHtml
+          <DesignCanvasHost
+            key={currentSessionId}
+            sessionId={currentSessionId}
+            previewRevision={ts.canvas?.previewRevision}
+            revision={ts.canvas?.revision}
+            running={isGenerating}
+            active={!sessionOpening}
+            onImageSelection={setReplaceableSession}
+            onReadyChange={setReadyCanvasSession}
+          />
+        ) : (
+          <div style={S.rightPanel}>
+            {/* Canvas Tab Bar */}
+            <div style={{ ...S.canvasBar, overflowX: "auto" }}>
+              <button
+                style={S.navBtn}
+                title="重新加载预览"
+                onClick={() => {
+                  if (ticketBacked) {
+                    void directEditor
+                      .flush()
+                      .then(() => {
+                        if (currentSessionIdRef.current !== currentSessionId) return
+                        if (visibleDraft) setDraftTicketNonce((n) => n + 1)
+                        else setAssetTicketNonce((n) => n + 1)
+                      })
+                      .catch((error) => showToast(`编辑尚未保存：${String(error)}`))
+                    return
                   }
-                }
-                updateTs(activeTabId, (prev) => ({ reloadKey: prev.reloadKey + 1 }))
-              }}
-            >
-              ↻
-            </button>
+                  // Force the iframe back to the design HTML even if it navigated away.
+                  // Strategy: directly set srcdoc on the DOM element, then bump reloadKey
+                  // so React also remounts it cleanly on next render.
+                  const iframe = iframeRef.current
+                  const state = tabStates[activeTabId]
+                  if (iframe && state) {
+                    const displayHtml = state.activeVariationId
+                      ? (state.variations.find((v) => v.id === state.activeVariationId)?.html ??
+                        state.html)
+                      : state.html
+                    if (displayHtml) {
+                      iframe.srcdoc = displayHtml
+                    }
+                  }
+                  updateTs(activeTabId, (prev) => ({ reloadKey: prev.reloadKey + 1 }))
+                }}
+              >
+                ↻
+              </button>
 
-            {/* Right panel tabs */}
-            <div style={{ display: "flex", gap: 0, marginLeft: 8 }}>
-              <RightTabBtn
-                label={
-                  ts.activeVariationId && ts.variations.length > 0
-                    ? (ts.variations.find((v) => v.id === ts.activeVariationId)?.label ?? "设计")
-                    : "设计"
-                }
+              {/* Right panel tabs */}
+              <div style={{ display: "flex", gap: 0, marginLeft: 8 }}>
+                <RightTabBtn
+                  label={
+                    ts.activeVariationId && ts.variations.length > 0
+                      ? (ts.variations.find((v) => v.id === ts.activeVariationId)?.label ?? "设计")
+                      : "设计"
+                  }
                   active
-                onClick={() => updateTs(activeTabId, { rightTab: "design" })}
-              />
-            </div>
-
-            <div style={{ flex: 1 }} />
-
-            {/* Top-bar tools — tweaks toggle + mode buttons + zoom + export */}
-            {visibleHtml && ts.rightTab === "design" && (
-              <div style={S.tweaksBar}>
-                <TweaksBtn
-                  label="预览"
-                  icon={<span aria-hidden="true">▷</span>}
-                  active={activeMode === null}
-                  onClick={() => setActiveMode(null)}
+                  onClick={() => updateTs(activeTabId, { rightTab: "design" })}
                 />
-                {!visibleDraft && !isGenerating && <TweaksBtn label="编辑" icon={<EditIcon active={activeMode === "edit"} />}
-                  active={activeMode === "edit"} onClick={() => setActiveMode(activeMode === "edit" ? null : "edit")} />}
-                {!visibleDraft && !isGenerating && window.api.design.sessions.inspectEditable && <TweaksBtn label="移动" icon={<Move size={13} />}
-                  active={activeMode === "move"} onClick={() => setActiveMode(activeMode === "move" ? null : "move")} />}
-                {(activeMode === "edit" || activeMode === "move") && <span style={{ fontSize: 11, color: "var(--muted-foreground)", whiteSpace: "nowrap" }}>
-                  {directEditor.status || (activeMode === "move" ? "拖到区块之间排序 · Esc 取消" : "单击选中 · 双击改文字 · Delete 删除")}
-                </span>}
-                <div style={S.tweaksDivider} />
-                {/* Tweaks toggle */}
-                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                  <span
-                    style={{
-                      fontSize: 13,
-                      fontWeight: 500,
-                      color: tweaksOn ? "var(--foreground)" : "var(--muted-foreground)"
-                    }}
-                  >
-                    微调
-                  </span>
-                  <button
-                    onClick={() => {
-                      setTweaksOn((v) => !v)
-                      setActiveMode(null)
-                    }}
-                    style={{ ...S.toggleTrack, background: tweaksOn ? "var(--foreground)" : "var(--border-emphasis)" }}
-                    title={tweaksOn ? "关闭微调" : "开启微调"}
-                  >
+              </div>
+
+              <div style={{ flex: 1 }} />
+
+              {/* Top-bar tools — tweaks toggle + mode buttons + zoom + export */}
+              {visibleHtml && ts.rightTab === "design" && (
+                <div style={S.tweaksBar}>
+                  <TweaksBtn
+                    label="预览"
+                    icon={<span aria-hidden="true">▷</span>}
+                    active={activeMode === null}
+                    onClick={() => setActiveMode(null)}
+                  />
+                  {!visibleDraft && !isGenerating && (
+                    <TweaksBtn
+                      label="编辑"
+                      icon={<EditIcon active={activeMode === "edit"} />}
+                      active={activeMode === "edit"}
+                      onClick={() => setActiveMode(activeMode === "edit" ? null : "edit")}
+                    />
+                  )}
+                  {!visibleDraft && !isGenerating && window.api.design.sessions.inspectEditable && (
+                    <TweaksBtn
+                      label="移动"
+                      icon={<Move size={13} />}
+                      active={activeMode === "move"}
+                      onClick={() => setActiveMode(activeMode === "move" ? null : "move")}
+                    />
+                  )}
+                  {(activeMode === "edit" || activeMode === "move") && (
                     <span
                       style={{
-                        ...S.toggleThumb,
-                        background: tweaksOn ? "var(--background)" : "var(--muted-foreground)",
-                        transform: tweaksOn ? "translateX(14px)" : "translateX(0)"
+                        fontSize: 11,
+                        color: "var(--muted-foreground)",
+                        whiteSpace: "nowrap"
                       }}
-                    />
-                  </button>
-                </div>
-
-                {tweaksOn && !visibleDraft && !isGenerating && (
-                  <>
-                    <div style={S.tweaksDivider} />
-                    <TweaksBtn
-                      label="注释"
-                      icon={<CommentIcon active={activeMode === "comment"} />}
-                      active={activeMode === "comment"}
-                      onClick={() => setActiveMode(activeMode === "comment" ? null : "comment")}
-                    />
-                    <TweaksBtn
-                      label="绘制"
-                      icon={<DrawIcon active={activeMode === "draw"} />}
-                      active={activeMode === "draw"}
-                      onClick={() => setActiveMode(activeMode === "draw" ? null : "draw")}
-                    />
-                  </>
-                )}
-
-                <div style={S.tweaksDivider} />
-                {(ts.canUndoPatch || ts.canRedoPatch) && <>
-                  <div role="group" aria-label="修改历史" style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+                    >
+                      {directEditor.status ||
+                        (activeMode === "move"
+                          ? "拖到区块之间排序 · Esc 取消"
+                          : "单击选中 · 双击改文字 · Delete 删除")}
+                    </span>
+                  )}
+                  <div style={S.tweaksDivider} />
+                  {/* Tweaks toggle */}
+                  <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                    <span
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 500,
+                        color: tweaksOn ? "var(--foreground)" : "var(--muted-foreground)"
+                      }}
+                    >
+                      微调
+                    </span>
                     <button
-                      type="button"
-                      style={S.historyBtn}
-                      className="bg-transparent transition-colors enabled:hover:bg-background-interactive disabled:cursor-default disabled:opacity-30"
-                      disabled={!ts.canUndoPatch || isGenerating}
-                      title="撤销局部修改"
-                      aria-label="撤销"
                       onClick={() => {
-                        const id = currentSessionIdRef.current
-                        if (id) void directEditor.flush().then(() => getDesignSessionClient().patchHistory(id, "undo")).catch((error) => showToast(String(error)))
+                        setTweaksOn((v) => !v)
+                        setActiveMode(null)
                       }}
-                    ><Undo2 size={16} strokeWidth={1.8} aria-hidden="true" /></button>
-                    <button
-                      type="button"
-                      style={S.historyBtn}
-                      className="bg-transparent transition-colors enabled:hover:bg-background-interactive disabled:cursor-default disabled:opacity-30"
-                      disabled={!ts.canRedoPatch || isGenerating}
-                      title="重做局部修改"
-                      aria-label="重做"
-                      onClick={() => {
-                        const id = currentSessionIdRef.current
-                        if (id) void directEditor.flush().then(() => getDesignSessionClient().patchHistory(id, "redo")).catch((error) => showToast(String(error)))
+                      style={{
+                        ...S.toggleTrack,
+                        background: tweaksOn ? "var(--foreground)" : "var(--border-emphasis)"
                       }}
-                    ><Redo2 size={16} strokeWidth={1.8} aria-hidden="true" /></button>
+                      title={tweaksOn ? "关闭微调" : "开启微调"}
+                    >
+                      <span
+                        style={{
+                          ...S.toggleThumb,
+                          background: tweaksOn ? "var(--background)" : "var(--muted-foreground)",
+                          transform: tweaksOn ? "translateX(14px)" : "translateX(0)"
+                        }}
+                      />
+                    </button>
+                  </div>
+
+                  {tweaksOn && !visibleDraft && !isGenerating && (
+                    <>
+                      <div style={S.tweaksDivider} />
+                      <TweaksBtn
+                        label="注释"
+                        icon={<CommentIcon active={activeMode === "comment"} />}
+                        active={activeMode === "comment"}
+                        onClick={() => setActiveMode(activeMode === "comment" ? null : "comment")}
+                      />
+                      <TweaksBtn
+                        label="绘制"
+                        icon={<DrawIcon active={activeMode === "draw"} />}
+                        active={activeMode === "draw"}
+                        onClick={() => setActiveMode(activeMode === "draw" ? null : "draw")}
+                      />
+                    </>
+                  )}
+
+                  <div style={S.tweaksDivider} />
+                  {(ts.canUndoPatch || ts.canRedoPatch) && (
+                    <>
+                      <div
+                        role="group"
+                        aria-label="修改历史"
+                        style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}
+                      >
+                        <button
+                          type="button"
+                          style={S.historyBtn}
+                          className="bg-transparent transition-colors enabled:hover:bg-background-interactive disabled:cursor-default disabled:opacity-30"
+                          disabled={!ts.canUndoPatch || isGenerating}
+                          title="撤销局部修改"
+                          aria-label="撤销"
+                          onClick={() => {
+                            const id = currentSessionIdRef.current
+                            if (id)
+                              void directEditor
+                                .flush()
+                                .then(() => getDesignSessionClient().patchHistory(id, "undo"))
+                                .catch((error) => showToast(String(error)))
+                          }}
+                        >
+                          <Undo2 size={16} strokeWidth={1.8} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          style={S.historyBtn}
+                          className="bg-transparent transition-colors enabled:hover:bg-background-interactive disabled:cursor-default disabled:opacity-30"
+                          disabled={!ts.canRedoPatch || isGenerating}
+                          title="重做局部修改"
+                          aria-label="重做"
+                          onClick={() => {
+                            const id = currentSessionIdRef.current
+                            if (id)
+                              void directEditor
+                                .flush()
+                                .then(() => getDesignSessionClient().patchHistory(id, "redo"))
+                                .catch((error) => showToast(String(error)))
+                          }}
+                        >
+                          <Redo2 size={16} strokeWidth={1.8} aria-hidden="true" />
+                        </button>
+                      </div>
+                      <div style={S.tweaksDivider} />
+                    </>
+                  )}
+                  <TweaksBtn
+                    label={`注释历史${ts.annotationHistory?.length ? ` (${ts.annotationHistory.length})` : ""}`}
+                    icon={<CommentIcon active={false} />}
+                    active={annotationHistorySession === currentSessionId}
+                    onClick={() => setAnnotationHistorySession(currentSessionId)}
+                  />
+                  <div style={S.tweaksDivider} />
+                  {/* Zoom */}
+                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <button onClick={() => setZoom((z) => Math.max(25, z - 25))} style={S.zoomBtn}>
+                      −
+                    </button>
+                    <span
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 500,
+                        color: "var(--foreground)",
+                        minWidth: 36,
+                        textAlign: "center"
+                      }}
+                    >
+                      {zoom}%
+                    </span>
+                    <button onClick={() => setZoom((z) => Math.min(200, z + 25))} style={S.zoomBtn}>
+                      +
+                    </button>
                   </div>
                   <div style={S.tweaksDivider} />
-                </>}
-                <TweaksBtn label={`注释历史${ts.annotationHistory?.length ? ` (${ts.annotationHistory.length})` : ""}`}
-                  icon={<CommentIcon active={false} />}
-                  active={annotationHistorySession === currentSessionId}
-                  onClick={() => setAnnotationHistorySession(currentSessionId)} />
-                <div style={S.tweaksDivider} />
-                {/* Zoom */}
-                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                  <button onClick={() => setZoom((z) => Math.max(25, z - 25))} style={S.zoomBtn}>
-                    −
-                  </button>
-                  <span
-                    style={{
-                      fontSize: 12,
-                      fontWeight: 500,
-                      color: "var(--foreground)",
-                      minWidth: 36,
-                      textAlign: "center"
+                  <button
+                    style={S.canvasActionBtn}
+                    onClick={() => {
+                      void handleExportDesign(ts)
                     }}
                   >
-                    {zoom}%
-                  </span>
-                  <button onClick={() => setZoom((z) => Math.min(200, z + 25))} style={S.zoomBtn}>
-                    +
+                    ⬇ 导出
                   </button>
                 </div>
-                <div style={S.tweaksDivider} />
-                <button
-                  style={S.canvasActionBtn}
-                  onClick={() => {
-                    void handleExportDesign(ts)
-                  }}
-                >
-                  ⬇ 导出
-                </button>
+              )}
+            </div>
+
+            {!!ts.draftPreview && (
+              <div
+                role="status"
+                data-testid="design-progress"
+                style={{
+                  padding: "8px 16px",
+                  fontSize: 12,
+                  color: "var(--muted-foreground)",
+                  background: "var(--background-secondary)",
+                  borderBottom: "1px solid var(--border)",
+                  display: "flex",
+                  gap: 12,
+                  alignItems: "center"
+                }}
+              >
+                <span>
+                  {ts.draftPreview.status === "incomplete"
+                    ? "草稿未完成"
+                    : ts.draftPreview.phase === "validating"
+                      ? "正在检查页面"
+                      : "正在生成页面"}
+                  {ts.draftPreview.totalSections > 0
+                    ? ` · ${ts.draftPreview.completedSections.length}/${ts.draftPreview.totalSections} 区块`
+                    : ""}
+                </span>
+                {!!ts.html && (
+                  <button
+                    type="button"
+                    style={{
+                      padding: "3px 10px",
+                      borderRadius: 6,
+                      border: "1px solid var(--border-emphasis)",
+                      background: "var(--background-elevated)",
+                      color: "var(--foreground)",
+                      fontSize: 12,
+                      fontWeight: 500,
+                      cursor: "pointer",
+                      fontFamily: "inherit"
+                    }}
+                    onClick={() =>
+                      setSavedVersionSelection({
+                        sessionId: currentSessionId,
+                        runId: ts.draftPreview?.runId,
+                        show: !showSavedVersion
+                      })
+                    }
+                  >
+                    {showSavedVersion ? "查看生成草稿" : "查看已定稿版本"}
+                  </button>
+                )}
               </div>
             )}
-          </div>
-
-          {!!ts.draftPreview && <div role="status" data-testid="design-progress" style={{ padding: "8px 16px", fontSize: 12, color: "var(--muted-foreground)", background: "var(--background-secondary)", borderBottom: "1px solid var(--border)", display: "flex", gap: 12, alignItems: "center" }}>
-            <span>{ts.draftPreview.status === "incomplete" ? "草稿未完成" : ts.draftPreview.phase === "validating" ? "正在检查页面" : "正在生成页面"}{ts.draftPreview.totalSections > 0 ? ` · ${ts.draftPreview.completedSections.length}/${ts.draftPreview.totalSections} 区块` : ""}</span>
-            {!!ts.html && <button type="button" style={{ padding: "3px 10px", borderRadius: 6, border: "1px solid var(--border-emphasis)", background: "var(--background-elevated)", color: "var(--foreground)", fontSize: 12, fontWeight: 500, cursor: "pointer", fontFamily: "inherit" }} onClick={() => setSavedVersionSelection({ sessionId: currentSessionId, runId: ts.draftPreview?.runId, show: !showSavedVersion })}>{showSavedVersion ? "查看生成草稿" : "查看已定稿版本"}</button>}
-          </div>}
-          {!!ts.patchStatus && <div role="status" data-testid="design-patch-status" style={{ padding: "8px 16px", fontSize: 12, background: "var(--background)", color: "var(--foreground)", borderInlineStart: "3px solid var(--status-warning)" }}>{ts.patchStatus.message}</div>}
-          {annotationHistorySession && annotationHistorySession === currentSessionId && (
-            <DesignAnnotationHistory entries={ts.annotationHistory ?? []} onClose={() => setAnnotationHistorySession(null)} />
-          )}
-          {/* Canvas Content */}
-          <div style={S.canvas}>
-                {isGenerating && !hasPreviewContent ? (
-                  <DesignGenerationWaiting
-                    key={`${currentSessionId}:${ts.generationMetrics?.startedAt ?? ""}`}
-                    metrics={ts.generationMetrics}
-                    pendingApproval={!!ts.pendingApproval}
-                    onCancel={handleCancel}
-                  />
-                ) : visibleHtml ? (
-                  (() => {
-                    // Resolve which HTML to show: active variation or full HTML
-                    const displayHtml = visibleDraft ? visibleDraft.html : ts.activeVariationId
+            {!!ts.patchStatus && (
+              <div
+                role="status"
+                data-testid="design-patch-status"
+                style={{
+                  padding: "8px 16px",
+                  fontSize: 12,
+                  background: "var(--background)",
+                  color: "var(--foreground)",
+                  borderInlineStart: "3px solid var(--status-warning)"
+                }}
+              >
+                {ts.patchStatus.message}
+              </div>
+            )}
+            {annotationHistorySession && annotationHistorySession === currentSessionId && (
+              <DesignAnnotationHistory
+                entries={ts.annotationHistory ?? []}
+                onClose={() => setAnnotationHistorySession(null)}
+              />
+            )}
+            {/* Canvas Content */}
+            <div style={S.canvas}>
+              {isGenerating && !hasPreviewContent ? (
+                <DesignGenerationWaiting
+                  key={`${currentSessionId}:${ts.generationMetrics?.startedAt ?? ""}`}
+                  metrics={ts.generationMetrics}
+                  pendingApproval={!!ts.pendingApproval}
+                  onCancel={handleCancel}
+                />
+              ) : visibleHtml ? (
+                (() => {
+                  // Resolve which HTML to show: active variation or full HTML
+                  const displayHtml = visibleDraft
+                    ? visibleDraft.html
+                    : ts.activeVariationId
                       ? (ts.variations.find((v) => v.id === ts.activeVariationId)?.html ?? ts.html)
                       : ts.html
-                    const activeVar = ts.variations.find((v) => v.id === ts.activeVariationId)
-                    const varColor =
-                      ts.activeVariationId === "a"
-                        ? "#3b82f6"
-                        : ts.activeVariationId === "b"
-                          ? "#8b5cf6"
-                          : ts.activeVariationId === "c"
-                            ? "#f59e0b"
-                            : undefined
-                    const iframeDoc = activeAssetPreview
-                      ? null
-                      : (iframeRef.current?.contentDocument ?? null)
-                    const viewport = getDesignPreviewViewportStyle(zoom)
-                    // Region numbers must match buildDrawPrompt's "[区域 N]" labels, so this uses
-                    // the same filter and ordering the prompt does.
-                    const regionNumberByStroke = new Map<string, number>()
-                    ts.drawStrokes
-                      .filter((stroke) => stroke.points.length > 0)
-                      .forEach((stroke, index) => regionNumberByStroke.set(stroke.id, index + 1))
-                    const resolvedDrawStrokes: ResolvedDrawStroke[] = ts.drawStrokes.map(
-                      (stroke) => {
-                        if (activeAssetPreview) {
-                          const entry = resolvedAnnotations?.strokes.find((s) => s.id === stroke.id)
-                          return {
-                            ...stroke,
-                            resolvedPoints: entry?.points ?? stroke.points,
-                            orphaned: Boolean(stroke.anchor && (entry ? entry.orphaned : false)),
-                            regionIndex: regionNumberByStroke.get(stroke.id)
-                          }
-                        }
-                        const resolvedPoints = resolveAnchoredStrokePoints(iframeDoc, stroke)
-                        return {
-                          ...stroke,
-                          resolvedPoints,
-                          orphaned: Boolean(stroke.anchor && resolvedPoints === stroke.points),
-                          regionIndex: regionNumberByStroke.get(stroke.id)
-                        }
+                  const activeVar = ts.variations.find((v) => v.id === ts.activeVariationId)
+                  const varColor =
+                    ts.activeVariationId === "a"
+                      ? "#3b82f6"
+                      : ts.activeVariationId === "b"
+                        ? "#8b5cf6"
+                        : ts.activeVariationId === "c"
+                          ? "#f59e0b"
+                          : undefined
+                  const iframeDoc = activeAssetPreview
+                    ? null
+                    : (iframeRef.current?.contentDocument ?? null)
+                  const viewport = getDesignPreviewViewportStyle(zoom)
+                  // Region numbers must match buildDrawPrompt's "[区域 N]" labels, so this uses
+                  // the same filter and ordering the prompt does.
+                  const regionNumberByStroke = new Map<string, number>()
+                  ts.drawStrokes
+                    .filter((stroke) => stroke.points.length > 0)
+                    .forEach((stroke, index) => regionNumberByStroke.set(stroke.id, index + 1))
+                  const resolvedDrawStrokes: ResolvedDrawStroke[] = ts.drawStrokes.map((stroke) => {
+                    if (activeAssetPreview) {
+                      const entry = resolvedAnnotations?.strokes.find((s) => s.id === stroke.id)
+                      return {
+                        ...stroke,
+                        resolvedPoints: entry?.points ?? stroke.points,
+                        orphaned: Boolean(stroke.anchor && (entry ? entry.orphaned : false)),
+                        regionIndex: regionNumberByStroke.get(stroke.id)
                       }
-                    )
-                    const resolvedDrawNotes: ResolvedDrawNote[] = ts.drawNotes.map((note) => {
-                      if (activeAssetPreview) {
-                        const entry = resolvedAnnotations?.notes.find((n) => n.id === note.id)
-                        return {
-                          ...note,
-                          resolvedPoint: entry?.point ?? undefined,
-                          orphaned: Boolean(note.anchor && (entry ? entry.orphaned : false)),
-                          regionIndex: note.strokeId
-                            ? regionNumberByStroke.get(note.strokeId)
-                            : undefined
-                        }
-                      }
-                      const resolvedPoint =
-                        resolveAnchorPagePoint(iframeDoc, note.anchor) ?? undefined
+                    }
+                    const resolvedPoints = resolveAnchoredStrokePoints(iframeDoc, stroke)
+                    return {
+                      ...stroke,
+                      resolvedPoints,
+                      orphaned: Boolean(stroke.anchor && resolvedPoints === stroke.points),
+                      regionIndex: regionNumberByStroke.get(stroke.id)
+                    }
+                  })
+                  const resolvedDrawNotes: ResolvedDrawNote[] = ts.drawNotes.map((note) => {
+                    if (activeAssetPreview) {
+                      const entry = resolvedAnnotations?.notes.find((n) => n.id === note.id)
                       return {
                         ...note,
-                        resolvedPoint,
-                        orphaned: Boolean(note.anchor && !resolvedPoint),
+                        resolvedPoint: entry?.point ?? undefined,
+                        orphaned: Boolean(note.anchor && (entry ? entry.orphaned : false)),
                         regionIndex: note.strokeId
                           ? regionNumberByStroke.get(note.strokeId)
                           : undefined
                       }
-                    })
-                    const draftDrawEntry = activeAssetPreview
-                      ? resolvedAnnotations?.draftDrawNote
-                      : undefined
-                    const draftDrawPoint = activeAssetPreview
-                      ? (draftDrawEntry?.point ?? null)
-                      : resolveAnchorPagePoint(iframeDoc, ts.draftDrawNote?.anchor)
-                    const resolvedDraftDrawNote: ResolvedDraftDrawNote | null = ts.draftDrawNote
-                      ? {
-                          ...ts.draftDrawNote,
-                          resolvedPoint: draftDrawPoint ?? undefined,
-                          orphaned: Boolean(
-                            ts.draftDrawNote.anchor &&
-                              (activeAssetPreview ? Boolean(draftDrawEntry?.orphaned) : !draftDrawPoint)
-                          ),
-                          regionIndex: ts.draftDrawNote.strokeId
-                            ? regionNumberByStroke.get(ts.draftDrawNote.strokeId)
-                            : undefined
-                        }
-                      : null
+                    }
+                    const resolvedPoint =
+                      resolveAnchorPagePoint(iframeDoc, note.anchor) ?? undefined
+                    return {
+                      ...note,
+                      resolvedPoint,
+                      orphaned: Boolean(note.anchor && !resolvedPoint),
+                      regionIndex: note.strokeId
+                        ? regionNumberByStroke.get(note.strokeId)
+                        : undefined
+                    }
+                  })
+                  const draftDrawEntry = activeAssetPreview
+                    ? resolvedAnnotations?.draftDrawNote
+                    : undefined
+                  const draftDrawPoint = activeAssetPreview
+                    ? (draftDrawEntry?.point ?? null)
+                    : resolveAnchorPagePoint(iframeDoc, ts.draftDrawNote?.anchor)
+                  const resolvedDraftDrawNote: ResolvedDraftDrawNote | null = ts.draftDrawNote
+                    ? {
+                        ...ts.draftDrawNote,
+                        resolvedPoint: draftDrawPoint ?? undefined,
+                        orphaned: Boolean(
+                          ts.draftDrawNote.anchor &&
+                          (activeAssetPreview ? Boolean(draftDrawEntry?.orphaned) : !draftDrawPoint)
+                        ),
+                        regionIndex: ts.draftDrawNote.strokeId
+                          ? regionNumberByStroke.get(ts.draftDrawNote.strokeId)
+                          : undefined
+                      }
+                    : null
 
-                    return (
+                  return (
+                    <div
+                      style={{
+                        position: "absolute",
+                        inset: 0,
+                        display: "flex",
+                        flexDirection: "row"
+                      }}
+                    >
                       <div
-                        style={{
-                          position: "absolute",
-                          inset: 0,
-                          display: "flex",
-                          flexDirection: "row"
+                        ref={setCanvasContainer}
+                        data-testid="design-preview-viewport"
+                        style={{ position: "relative", flex: 1, minWidth: 0, height: "100%" }}
+                        onClick={() => {
+                          if (ts.activeCommentId) updateTs(activeTabId, { activeCommentId: null })
                         }}
                       >
-                        <div
-                          ref={setCanvasContainer}
-                          data-testid="design-preview-viewport"
-                          style={{ position: "relative", flex: 1, minWidth: 0, height: "100%" }}
-                          onClick={() => {
-                            if (ts.activeCommentId) updateTs(activeTabId, { activeCommentId: null })
-                          }}
-                        >
-                          {/* Reauthorization banner for pre-upgrade external workspace files */}
-                          {deniedPreviewPath && (
-                            <div
-                              style={{
-                                position: "relative",
-                                zIndex: 12,
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 10,
-                                padding: "8px 16px",
-                                background: "color-mix(in srgb, var(--status-warning) 16%, var(--background-elevated))",
-                                borderBottom: "1px solid color-mix(in srgb, var(--status-warning) 40%, var(--border))",
-                                color: "var(--foreground)",
-                                fontSize: 12
-                              }}
-                            >
-                              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                需要重新授权外部工作区读取权限以加载设计资源：{getPathName(deniedPreviewPath)}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={reauthorizingPreview}
-                                onClick={() => {
-                                  const target = deniedPreviewPath
-                                  if (!target) return
-                                  const clickedSessionId = currentSessionIdRef.current
-                                  const clickedArtifactPath = ts.artifactPath ?? ""
-                                  setReauthorizingPreview(true)
-                                  void window.api.file
-                                    .reauthorizePath({
-                                      targetPath: target,
-                                      kind: "directory",
-                                      defaultPath: workspacePath || undefined
-                                    })
-                                    .then(async (result) => {
-                                      if (result.canceled) return
-                                      if (!result.success) {
-                                        showToast(result.error || "重新授权工作区读取失败")
-                                        return
-                                      }
-                                      const client = getDesignSessionClient()
-                                      const initialCommitted = clickedSessionId
-                                        ? client.get(clickedSessionId)?.state
-                                        : undefined
-                                      const initialArtifactPath =
-                                        initialCommitted?.artifactPath ?? clickedArtifactPath
-                                      invalidatePreparedDesignPreview(initialArtifactPath || undefined)
-                                      if (currentSessionIdRef.current !== clickedSessionId) {
-                                        showToast("工作区读取授权已恢复")
-                                        return
-                                      }
-                                      setDeniedPreviewPath(null)
-                                      setPreviewReauthNonce((n) => n + 1)
-                                      if (clickedSessionId && initialCommitted) {
-                                        const raw = initialCommitted.html
-                                        if (raw && !(initialCommitted.artifactPackage || initialCommitted.assetBackedPreview)) {
-                                          const reuseCapture =
-                                            initialCommitted.sourceInfo?.kind === "import_url" &&
-                                            initialCommitted.appliedPatch?.mode === "live"
-                                          const hydratedHtml = await prepareDesignPreview(
-                                            raw,
-                                            initialCommitted.artifactPath ?? "",
-                                            reuseCapture,
-                                            {
-                                              onAccessDenied: (p) => {
-                                                if (currentSessionIdRef.current === clickedSessionId) {
-                                                  setDeniedPreviewPath((prev) => prev ?? p)
-                                                }
-                                              }
-                                            }
-                                          )
-                                          const latestCommitted = client.get(clickedSessionId)?.state
-                                          if (
-                                            currentSessionIdRef.current === clickedSessionId &&
-                                            latestCommitted &&
-                                            !(latestCommitted.artifactPackage || latestCommitted.assetBackedPreview) &&
-                                            latestCommitted.html === raw &&
-                                            (latestCommitted.artifactPath ?? "") ===
-                                              (initialCommitted.artifactPath ?? "")
-                                          ) {
-                                            const latestTab = tabStatesRef.current[SINGLE_DESIGN_TAB_ID] ?? makeTabState()
-                                            const nextTab = hydrateTabStateHtml(
-                                              {
-                                                ...latestTab,
-                                                artifactRevision: latestCommitted.artifactRevision,
-                                                appliedPatch: latestCommitted.appliedPatch
-                                              },
-                                              hydratedHtml
-                                            )
-                                            nextTab.draftPreview = latestCommitted.draftPreview ?? null
-                                            nextTab.tweaks = latestCommitted.tweaks
-                                            if (latestCommitted.variations?.length) {
-                                              nextTab.variations = latestCommitted.variations
-                                            }
-                                            tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: nextTab }
-                                            setTabStates(tabStatesRef.current)
-                                          }
-                                        }
-                                      }
-                                      showToast("工作区读取授权已恢复")
-                                    })
-                                    .catch((err) => {
-                                      showToast(err instanceof Error ? err.message : "重新授权工作区读取失败")
-                                    })
-                                    .finally(() => setReauthorizingPreview(false))
-                                }}
-                                style={{
-                                  padding: "3px 10px",
-                                  fontSize: 12,
-                                  fontWeight: 600,
-                                  background: "var(--background-elevated)",
-                                  border: "1px solid color-mix(in srgb, var(--status-warning) 45%, var(--border))",
-                                  borderRadius: 6,
-                                  color: "var(--foreground)",
-                                  cursor: reauthorizingPreview ? "default" : "pointer",
-                                  flexShrink: 0
-                                }}
-                              >
-                                {reauthorizingPreview ? "授权中…" : "重新授权工作区读取"}
-                              </button>
-                            </div>
-                          )}
-                          {/* Iteration in-progress banner */}
-                          {isGenerating && (
-                            <div
-                              style={{
-                                position: "absolute",
-                                top: 0,
-                                left: 0,
-                                right: 0,
-                                zIndex: 10,
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 8,
-                                padding: "8px 16px",
-                                background: "color-mix(in srgb, var(--background-elevated) 92%, transparent)",
-                                borderBottom: "1px solid var(--border)",
-                                backdropFilter: "blur(6px)",
-                                color: "var(--foreground)",
-                                fontSize: 13,
-                                fontWeight: 500
-                              }}
-                            >
-                              <PulsingDot />
-                              <span>正在更新设计…下方显示上一版</span>
-                              <button
-                                onClick={handleCancel}
-                                style={{
-                                  marginLeft: "auto",
-                                  padding: "3px 12px",
-                                  fontSize: 12,
-                                  fontWeight: 600,
-                                  background: "var(--background-secondary)",
-                                  border: "1px solid var(--border-emphasis)",
-                                  borderRadius: 6,
-                                  color: "var(--foreground)",
-                                  cursor: "pointer"
-                                }}
-                              >
-                                停止
-                              </button>
-                            </div>
-                          )}
-                          {/* Active variation label badge */}
-                          {activeVar && !isGenerating && (
-                            <div
-                              style={{
-                                position: "absolute",
-                                top: 12,
-                                right: 16,
-                                zIndex: 5,
-                                padding: "4px 12px",
-                                borderRadius: 999,
-                                fontSize: 12,
-                                fontWeight: 600,
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                                background: "var(--foreground)",
-                                color: "var(--background)",
-                                boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
-                                pointerEvents: "none"
-                              }}
-                            >
-                              {varColor && <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: "50%", background: varColor }} />}
-                              {activeVar.label}
-                            </div>
-                          )}
-                          {/* Scroll wrapper — overflow lives here so the iframe's height: 100% resolves
-                        against the canvas container (which has explicit height: "100%") rather than
-                        an overflow:auto ancestor (which breaks CSS % height resolution in Chromium). */}
+                        {/* Reauthorization banner for pre-upgrade external workspace files */}
+                        {deniedPreviewPath && (
                           <div
-                            ref={previewScrollRef}
-                            style={{ position: "absolute", inset: 0, overflow: "auto" }}
-                            onScroll={() => updatePreviewScrollState()}
+                            style={{
+                              position: "relative",
+                              zIndex: 12,
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 10,
+                              padding: "8px 16px",
+                              background:
+                                "color-mix(in srgb, var(--status-warning) 16%, var(--background-elevated))",
+                              borderBottom:
+                                "1px solid color-mix(in srgb, var(--status-warning) 40%, var(--border))",
+                              color: "var(--foreground)",
+                              fontSize: 12
+                            }}
                           >
-                            <div
+                            <span
                               style={{
-                                position: "relative",
-                                width: "100%",
-                                height: "100%",
-                                minWidth: "100%",
-                                minHeight: "100%"
-                              }}
-                            >
-                              {(!ticketBacked || activeAssetPreview) && (
-                                <DesignPreviewFrame
-                                  frameRef={iframeRef}
-                                  scopeId={`${currentSessionId}:${ts.activeVariationId ?? "all"}:${ts.reloadKey}`}
-                                  html={displayHtml}
-                                  draft={visibleDraft}
-                                  tweaks={tweakEditor.state}
-                                  appliedPatch={ts.appliedPatch}
-                                  artifactRevision={ts.artifactRevision ?? 0}
-                                  assetPreview={activeAssetPreview}
-                                  reauthNonce={previewReauthNonce}
-                                  onAccessDenied={(deniedPath) => {
-                                    if (currentSessionIdRef.current === currentSessionId) {
-                                      setDeniedPreviewPath((prev) => prev ?? deniedPath)
-                                    }
-                                  }}
-                                  onAssetResync={() =>
-                                    visibleDraft
-                                      ? setDraftTicketNonce((n) => n + 1)
-                                      : setAssetTicketNonce((n) => n + 1)
-                                  }
-                                  initialScroll={{ x: ts.iframeScrollX, y: ts.iframeScrollY }}
-                                  onVisible={(runId, revision, visibleHtml) => {
-                                    if (!visibleDraft && visibleHtml && !activeAssetPreviewRef.current) {
-                                      commitPreparedDesignPreview(visibleHtml)
-                                    }
-                                    const id = currentSessionIdRef.current
-                                    if (id) getDesignSessionClient().previewVisible(id, runId, revision)
-                                  }}
-                                  style={{
-                                    display: "block",
-                                    position: "absolute",
-                                    left: 0,
-                                    top: 0,
-                                    border: "none",
-                                    transformOrigin: "top left",
-                                    transform: `scale(${zoom / 100})`,
-                                    width: viewport.width,
-                                    height: viewport.height,
-                                    // Comment + Edit modes need pointer events (scripts handle clicks via postMessage)
-                                    pointerEvents:
-                                      activeMode === null ||
-                                      activeMode === "comment" ||
-                                      activeMode === "edit" ||
-                                      activeMode === "move"
-                                        ? "auto"
-                                        : "none"
-                                  }}
-                                  onLoad={(isDraft, loadedHtml) => {
-                                    setPreviewLoad((n) => n + 1)
-                                    if (!isDraft && loadedHtml && !activeAssetPreviewRef.current) {
-                                      commitPreparedDesignPreview(loadedHtml)
-                                    }
-                                    directEditor.onLoad()
-                                    if (activeAssetPreviewRef.current) {
-                                      if (!isDraft) {
-                                        updateLocalUi({ selectedElement: null })
-                                      }
-                                      return
-                                    }
-                                    // Block link/form navigation so clicks inside the preview
-                                    // never navigate the iframe away from the design
-                                    injectIntoIframe(
-                                      iframeRef.current,
-                                      DESIGN_PREVIEW_NAVIGATION_SCRIPT
-                                    )
-                                    // Always inject scroll tracker so pins stay anchored to content
-                                    injectIntoIframe(iframeRef.current, SCROLL_INJECT)
-                                    if (isDraft) return
-                                    // Reset scroll state — new iframe always starts at (0, 0)
-                                    updateLocalUi({
-                                      iframeScrollX: 0,
-                                      iframeScrollY: 0,
-                                      iframeContentWidth: 0,
-                                      iframeContentHeight: 0,
-                                      selectedElement: null
-                                    })
-                                    if (previewScrollRef.current) {
-                                      previewScrollRef.current.scrollLeft = 0
-                                      previewScrollRef.current.scrollTop = 0
-                                    }
-                                    // Re-inject mode scripts after iframe reloads (variation switch, etc.)
-                                    if (activeMode === "comment")
-                                      injectIntoIframe(iframeRef.current, COMMENT_INJECT)
-                                    if (activeMode === "edit" && !window.api.design.sessions.inspectEditable)
-                                      injectIntoIframe(iframeRef.current, EDIT_SELECT_INJECT)
-                                  }}
-                                />
-                              )}
-                            </div>
-                          </div>
-                          {(activeMode === "draw" ||
-                            ts.drawStrokes.length > 0 ||
-                            ts.drawNotes.length > 0) && (
-                            <DrawLayer
-                              key={activeMode === "draw" ? "draw-active" : "draw-idle"}
-                              active={activeMode === "draw"}
-                              mode={ts.drawToolMode}
-                              strokes={resolvedDrawStrokes}
-                              notes={resolvedDrawNotes}
-                              draftNote={resolvedDraftDrawNote}
-                              zoom={zoom}
-                              scrollX={ts.iframeScrollX}
-                              scrollY={ts.iframeScrollY}
-                              onStrokeComplete={handleDrawStrokeComplete}
-                              onNoteDraft={handleDrawNoteDraft}
-                              onNoteSubmit={handleDrawNoteSubmit}
-                              onNoteCancel={handleDrawNoteCancel}
-                              onWheelScroll={handleDrawWheel}
-                            />
-                          )}
-
-                          {activeMode === "draw" && (
-                            <DrawActionBar
-                              mode={ts.drawToolMode}
-                              count={ts.drawStrokes.length + ts.drawNotes.length}
-                              onModeChange={handleDrawToolModeChange}
-                              onClose={() => setActiveMode(null)}
-                              onUndo={handleUndoDrawStroke}
-                              onClear={handleClearDrawStrokes}
-                              onSend={handleSendDrawStrokes}
-                            />
-                          )}
-                          {/* ── Comment layer ── */}
-                          {/* No click overlay needed — iframe script handles clicks via postMessage */}
-
-                          {/* Existing comment pins — always visible while comment mode or there are comments */}
-                          {(activeMode === "comment" || ts.comments.length > 0) &&
-                            (() => {
-                              const zf = zoom / 100
-                              const cw = previewSize.width
-                              const ch = previewSize.height
-                              return ts.comments.map((c, i) => {
-                                const anchoredPoint = activeAssetPreview
-                                  ? (resolvedAnnotations?.comments.find((item) => item.id === c.id)
-                                      ?.point ?? null)
-                                  : resolveAnchorPagePoint(iframeDoc, c.anchor)
-                                const pageX = anchoredPoint?.x ?? c.pageX
-                                const pageY = anchoredPoint?.y ?? c.pageY
-                                // Convert document-absolute coords to current canvas-relative % via scroll offset
-                                const pinLeft = (((pageX - ts.iframeScrollX) * zf) / cw) * 100
-                                const pinTop = (((pageY - ts.iframeScrollY) * zf) / ch) * 100
-                                // Hide pins that have scrolled out of the visible canvas area
-                                const inView =
-                                  pinLeft > -6 && pinLeft < 106 && pinTop > -6 && pinTop < 106
-                                if (!inView) return null
-                                return (
-                                  <CommentPin
-                                    key={c.id}
-                                    comment={c}
-                                    index={i + 1}
-                                    pinLeft={pinLeft}
-                                    pinTop={pinTop}
-                                    viewportWidth={cw}
-                                    viewportHeight={ch}
-                                    isActive={ts.activeCommentId === c.id}
-                                    onToggle={() =>
-                                      updateTs(activeTabId, {
-                                        activeCommentId: ts.activeCommentId === c.id ? null : c.id,
-                                        draftComment: null
-                                      })
-                                    }
-                                    onSend={(text) => handleSendComment(c.id, text)}
-                                    onImportPageAssets={ts.artifactPath && !isGenerating && !attachmentLoading ? () => void importPageAssets({ commentId: c.id }) : undefined}
-                                    onChangePageAssets={(pageAssets) => updateTs(activeTabId, (prev) => ({ comments: prev.comments.map((item) => item.id === c.id ? { ...item, pageAssets } : item) }))}
-                                    onEdit={(newText) => handleEditComment(c.id, newText)}
-                                  />
-                                )
-                              })
-                            })()}
-
-                          {/* Draft comment input — shown after clicking canvas */}
-                          {ts.draftComment &&
-                            (() => {
-                              const zf = zoom / 100
-                              const cw = previewSize.width
-                              const ch = previewSize.height
-                              const anchoredPoint = activeAssetPreview
-                                ? (resolvedAnnotations?.draftComment?.point ?? null)
-                                : resolveAnchorPagePoint(iframeDoc, ts.draftComment.anchor)
-                              const pageX = anchoredPoint?.x ?? ts.draftComment.pageX
-                              const pageY = anchoredPoint?.y ?? ts.draftComment.pageY
-                              const draftLeft = Math.min(
-                                95,
-                                Math.max(2, (((pageX - ts.iframeScrollX) * zf) / cw) * 100)
-                              )
-                              const draftTop = Math.min(
-                                95,
-                                Math.max(2, (((pageY - ts.iframeScrollY) * zf) / ch) * 100)
-                              )
-                              return (
-                                <CommentDraftInput
-                                  x={draftLeft}
-                                  y={draftTop}
-                                  viewportWidth={cw}
-                                  viewportHeight={ch}
-                                  elementDesc={ts.draftComment.elementDesc}
-                                  pageAssets={ts.draftComment.pageAssets}
-                                  onImportPageAssets={ts.artifactPath && !isGenerating && !attachmentLoading ? () => void importPageAssets({ draft: ts.draftComment! }) : undefined}
-                                  onChangePageAssets={(pageAssets) => updateTs(activeTabId, (prev) => prev.draftComment ? { draftComment: { ...prev.draftComment, pageAssets } } : {})}
-                                  onSubmit={(text) => {
-                                    if (!text.trim()) {
-                                      updateTs(activeTabId, { draftComment: null })
-                                      return
-                                    }
-                                    const newComment: CommentItem = {
-                                      id: uuid(),
-                                      pageX: ts.draftComment!.pageX,
-                                      pageY: ts.draftComment!.pageY,
-                                      text: text.trim(),
-                                      elementDesc: ts.draftComment!.elementDesc,
-                                      anchor: ts.draftComment!.anchor,
-                                      pageAssets: ts.draftComment!.pageAssets,
-                                      createdAt: Date.now()
-                                    }
-                                    updateTs(activeTabId, (prev) => ({
-                                      comments: [...prev.comments, newComment],
-                                      draftComment: null,
-                                      activeCommentId: newComment.id
-                                    }))
-                                  }}
-                                  onSend={(text) => {
-                                    if (!text.trim()) return
-                                    const draft = ts.draftComment!
-                                    handleSendDraftComment(text, draft.elementDesc)
-                                  }}
-                                  onCancel={() => updateTs(activeTabId, { draftComment: null })}
-                                />
-                              )
-                            })()}
-
-                          {/* Comment bottom bar: hint when empty, Apply bar when there are comments */}
-                          {activeMode === "comment" && !ts.draftComment && (
-                            <div
-                              style={{
-                                position: "absolute",
-                                bottom: 20,
-                                left: "50%",
-                                transform: "translateX(-50%)",
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 10,
-                                padding: ts.comments.length > 0 ? "8px 8px 8px 16px" : "6px 16px",
-                                borderRadius: 999,
-                                background: "var(--background-elevated)",
-                                border: "1px solid var(--border)",
-                                backdropFilter: "blur(8px)",
-                                boxShadow: "0 4px 16px rgba(0,0,0,0.2)",
+                                flex: 1,
+                                minWidth: 0,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
                                 whiteSpace: "nowrap"
                               }}
                             >
+                              需要重新授权外部工作区读取权限以加载设计资源：
+                              {getPathName(deniedPreviewPath)}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={reauthorizingPreview}
+                              onClick={() => {
+                                const target = deniedPreviewPath
+                                if (!target) return
+                                const clickedSessionId = currentSessionIdRef.current
+                                const clickedArtifactPath = ts.artifactPath ?? ""
+                                setReauthorizingPreview(true)
+                                void window.api.file
+                                  .reauthorizePath({
+                                    targetPath: target,
+                                    kind: "directory",
+                                    defaultPath: workspacePath || undefined
+                                  })
+                                  .then(async (result) => {
+                                    if (result.canceled) return
+                                    if (!result.success) {
+                                      showToast(result.error || "重新授权工作区读取失败")
+                                      return
+                                    }
+                                    const client = getDesignSessionClient()
+                                    const initialCommitted = clickedSessionId
+                                      ? client.get(clickedSessionId)?.state
+                                      : undefined
+                                    const initialArtifactPath =
+                                      initialCommitted?.artifactPath ?? clickedArtifactPath
+                                    invalidatePreparedDesignPreview(
+                                      initialArtifactPath || undefined
+                                    )
+                                    if (currentSessionIdRef.current !== clickedSessionId) {
+                                      showToast("工作区读取授权已恢复")
+                                      return
+                                    }
+                                    setDeniedPreviewPath(null)
+                                    setPreviewReauthNonce((n) => n + 1)
+                                    if (clickedSessionId && initialCommitted) {
+                                      const raw = initialCommitted.html
+                                      if (
+                                        raw &&
+                                        !(
+                                          initialCommitted.artifactPackage ||
+                                          initialCommitted.assetBackedPreview
+                                        )
+                                      ) {
+                                        const reuseCapture =
+                                          initialCommitted.sourceInfo?.kind === "import_url" &&
+                                          initialCommitted.appliedPatch?.mode === "live"
+                                        const hydratedHtml = await prepareDesignPreview(
+                                          raw,
+                                          initialCommitted.artifactPath ?? "",
+                                          reuseCapture,
+                                          {
+                                            onAccessDenied: (p) => {
+                                              if (
+                                                currentSessionIdRef.current === clickedSessionId
+                                              ) {
+                                                setDeniedPreviewPath((prev) => prev ?? p)
+                                              }
+                                            }
+                                          }
+                                        )
+                                        const latestCommitted = client.get(clickedSessionId)?.state
+                                        if (
+                                          currentSessionIdRef.current === clickedSessionId &&
+                                          latestCommitted &&
+                                          !(
+                                            latestCommitted.artifactPackage ||
+                                            latestCommitted.assetBackedPreview
+                                          ) &&
+                                          latestCommitted.html === raw &&
+                                          (latestCommitted.artifactPath ?? "") ===
+                                            (initialCommitted.artifactPath ?? "")
+                                        ) {
+                                          const latestTab =
+                                            tabStatesRef.current[SINGLE_DESIGN_TAB_ID] ??
+                                            makeTabState()
+                                          const nextTab = hydrateTabStateHtml(
+                                            {
+                                              ...latestTab,
+                                              artifactRevision: latestCommitted.artifactRevision,
+                                              appliedPatch: latestCommitted.appliedPatch
+                                            },
+                                            hydratedHtml
+                                          )
+                                          nextTab.draftPreview =
+                                            latestCommitted.draftPreview ?? null
+                                          nextTab.tweaks = latestCommitted.tweaks
+                                          if (latestCommitted.variations?.length) {
+                                            nextTab.variations = latestCommitted.variations
+                                          }
+                                          tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: nextTab }
+                                          setTabStates(tabStatesRef.current)
+                                        }
+                                      }
+                                    }
+                                    showToast("工作区读取授权已恢复")
+                                  })
+                                  .catch((err) => {
+                                    showToast(
+                                      err instanceof Error ? err.message : "重新授权工作区读取失败"
+                                    )
+                                  })
+                                  .finally(() => setReauthorizingPreview(false))
+                              }}
+                              style={{
+                                padding: "3px 10px",
+                                fontSize: 12,
+                                fontWeight: 600,
+                                background: "var(--background-elevated)",
+                                border:
+                                  "1px solid color-mix(in srgb, var(--status-warning) 45%, var(--border))",
+                                borderRadius: 6,
+                                color: "var(--foreground)",
+                                cursor: reauthorizingPreview ? "default" : "pointer",
+                                flexShrink: 0
+                              }}
+                            >
+                              {reauthorizingPreview ? "授权中…" : "重新授权工作区读取"}
+                            </button>
+                          </div>
+                        )}
+                        {/* Iteration in-progress banner */}
+                        {isGenerating && (
+                          <div
+                            style={{
+                              position: "absolute",
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              zIndex: 10,
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 8,
+                              padding: "8px 16px",
+                              background:
+                                "color-mix(in srgb, var(--background-elevated) 92%, transparent)",
+                              borderBottom: "1px solid var(--border)",
+                              backdropFilter: "blur(6px)",
+                              color: "var(--foreground)",
+                              fontSize: 13,
+                              fontWeight: 500
+                            }}
+                          >
+                            <PulsingDot />
+                            <span>正在更新设计…下方显示上一版</span>
+                            <button
+                              onClick={handleCancel}
+                              style={{
+                                marginLeft: "auto",
+                                padding: "3px 12px",
+                                fontSize: 12,
+                                fontWeight: 600,
+                                background: "var(--background-secondary)",
+                                border: "1px solid var(--border-emphasis)",
+                                borderRadius: 6,
+                                color: "var(--foreground)",
+                                cursor: "pointer"
+                              }}
+                            >
+                              停止
+                            </button>
+                          </div>
+                        )}
+                        {/* Active variation label badge */}
+                        {activeVar && !isGenerating && (
+                          <div
+                            style={{
+                              position: "absolute",
+                              top: 12,
+                              right: 16,
+                              zIndex: 5,
+                              padding: "4px 12px",
+                              borderRadius: 999,
+                              fontSize: 12,
+                              fontWeight: 600,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              background: "var(--foreground)",
+                              color: "var(--background)",
+                              boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
+                              pointerEvents: "none"
+                            }}
+                          >
+                            {varColor && (
                               <span
+                                aria-hidden="true"
                                 style={{
+                                  width: 7,
+                                  height: 7,
+                                  borderRadius: "50%",
+                                  background: varColor
+                                }}
+                              />
+                            )}
+                            {activeVar.label}
+                          </div>
+                        )}
+                        {/* Scroll wrapper — overflow lives here so the iframe's height: 100% resolves
+                        against the canvas container (which has explicit height: "100%") rather than
+                        an overflow:auto ancestor (which breaks CSS % height resolution in Chromium). */}
+                        <div
+                          ref={previewScrollRef}
+                          style={{ position: "absolute", inset: 0, overflow: "auto" }}
+                          onScroll={() => updatePreviewScrollState()}
+                        >
+                          <div
+                            style={{
+                              position: "relative",
+                              width: "100%",
+                              height: "100%",
+                              minWidth: "100%",
+                              minHeight: "100%"
+                            }}
+                          >
+                            {(!ticketBacked || activeAssetPreview) && (
+                              <DesignPreviewFrame
+                                frameRef={iframeRef}
+                                scopeId={`${currentSessionId}:${ts.activeVariationId ?? "all"}:${ts.reloadKey}`}
+                                html={displayHtml}
+                                draft={visibleDraft}
+                                tweaks={tweakEditor.state}
+                                appliedPatch={ts.appliedPatch}
+                                artifactRevision={ts.artifactRevision ?? 0}
+                                assetPreview={activeAssetPreview}
+                                reauthNonce={previewReauthNonce}
+                                onAccessDenied={(deniedPath) => {
+                                  if (currentSessionIdRef.current === currentSessionId) {
+                                    setDeniedPreviewPath((prev) => prev ?? deniedPath)
+                                  }
+                                }}
+                                onAssetResync={() =>
+                                  visibleDraft
+                                    ? setDraftTicketNonce((n) => n + 1)
+                                    : setAssetTicketNonce((n) => n + 1)
+                                }
+                                initialScroll={{ x: ts.iframeScrollX, y: ts.iframeScrollY }}
+                                onVisible={(runId, revision, visibleHtml) => {
+                                  if (
+                                    !visibleDraft &&
+                                    visibleHtml &&
+                                    !activeAssetPreviewRef.current
+                                  ) {
+                                    commitPreparedDesignPreview(visibleHtml)
+                                  }
+                                  const id = currentSessionIdRef.current
+                                  if (id)
+                                    getDesignSessionClient().previewVisible(id, runId, revision)
+                                }}
+                                style={{
+                                  display: "block",
+                                  position: "absolute",
+                                  left: 0,
+                                  top: 0,
+                                  border: "none",
+                                  transformOrigin: "top left",
+                                  transform: `scale(${zoom / 100})`,
+                                  width: viewport.width,
+                                  height: viewport.height,
+                                  // Comment + Edit modes need pointer events (scripts handle clicks via postMessage)
+                                  pointerEvents:
+                                    activeMode === null ||
+                                    activeMode === "comment" ||
+                                    activeMode === "edit" ||
+                                    activeMode === "move"
+                                      ? "auto"
+                                      : "none"
+                                }}
+                                onLoad={(isDraft, loadedHtml) => {
+                                  setPreviewLoad((n) => n + 1)
+                                  if (!isDraft && loadedHtml && !activeAssetPreviewRef.current) {
+                                    commitPreparedDesignPreview(loadedHtml)
+                                  }
+                                  directEditor.onLoad()
+                                  if (activeAssetPreviewRef.current) {
+                                    if (!isDraft) {
+                                      updateLocalUi({ selectedElement: null })
+                                    }
+                                    return
+                                  }
+                                  // Block link/form navigation so clicks inside the preview
+                                  // never navigate the iframe away from the design
+                                  injectIntoIframe(
+                                    iframeRef.current,
+                                    DESIGN_PREVIEW_NAVIGATION_SCRIPT
+                                  )
+                                  // Always inject scroll tracker so pins stay anchored to content
+                                  injectIntoIframe(iframeRef.current, SCROLL_INJECT)
+                                  if (isDraft) return
+                                  // Reset scroll state — new iframe always starts at (0, 0)
+                                  updateLocalUi({
+                                    iframeScrollX: 0,
+                                    iframeScrollY: 0,
+                                    iframeContentWidth: 0,
+                                    iframeContentHeight: 0,
+                                    selectedElement: null
+                                  })
+                                  if (previewScrollRef.current) {
+                                    previewScrollRef.current.scrollLeft = 0
+                                    previewScrollRef.current.scrollTop = 0
+                                  }
+                                  // Re-inject mode scripts after iframe reloads (variation switch, etc.)
+                                  if (activeMode === "comment")
+                                    injectIntoIframe(iframeRef.current, COMMENT_INJECT)
+                                  if (
+                                    activeMode === "edit" &&
+                                    !window.api.design.sessions.inspectEditable
+                                  )
+                                    injectIntoIframe(iframeRef.current, EDIT_SELECT_INJECT)
+                                }}
+                              />
+                            )}
+                          </div>
+                        </div>
+                        {(activeMode === "draw" ||
+                          ts.drawStrokes.length > 0 ||
+                          ts.drawNotes.length > 0) && (
+                          <DrawLayer
+                            key={activeMode === "draw" ? "draw-active" : "draw-idle"}
+                            active={activeMode === "draw"}
+                            mode={ts.drawToolMode}
+                            strokes={resolvedDrawStrokes}
+                            notes={resolvedDrawNotes}
+                            draftNote={resolvedDraftDrawNote}
+                            zoom={zoom}
+                            scrollX={ts.iframeScrollX}
+                            scrollY={ts.iframeScrollY}
+                            onStrokeComplete={handleDrawStrokeComplete}
+                            onNoteDraft={handleDrawNoteDraft}
+                            onNoteSubmit={handleDrawNoteSubmit}
+                            onNoteCancel={handleDrawNoteCancel}
+                            onWheelScroll={handleDrawWheel}
+                          />
+                        )}
+
+                        {activeMode === "draw" && (
+                          <DrawActionBar
+                            mode={ts.drawToolMode}
+                            count={ts.drawStrokes.length + ts.drawNotes.length}
+                            onModeChange={handleDrawToolModeChange}
+                            onClose={() => setActiveMode(null)}
+                            onUndo={handleUndoDrawStroke}
+                            onClear={handleClearDrawStrokes}
+                            onSend={handleSendDrawStrokes}
+                          />
+                        )}
+                        {/* ── Comment layer ── */}
+                        {/* No click overlay needed — iframe script handles clicks via postMessage */}
+
+                        {/* Existing comment pins — always visible while comment mode or there are comments */}
+                        {(activeMode === "comment" || ts.comments.length > 0) &&
+                          (() => {
+                            const zf = zoom / 100
+                            const cw = previewSize.width
+                            const ch = previewSize.height
+                            return ts.comments.map((c, i) => {
+                              const anchoredPoint = activeAssetPreview
+                                ? (resolvedAnnotations?.comments.find((item) => item.id === c.id)
+                                    ?.point ?? null)
+                                : resolveAnchorPagePoint(iframeDoc, c.anchor)
+                              const pageX = anchoredPoint?.x ?? c.pageX
+                              const pageY = anchoredPoint?.y ?? c.pageY
+                              // Convert document-absolute coords to current canvas-relative % via scroll offset
+                              const pinLeft = (((pageX - ts.iframeScrollX) * zf) / cw) * 100
+                              const pinTop = (((pageY - ts.iframeScrollY) * zf) / ch) * 100
+                              // Hide pins that have scrolled out of the visible canvas area
+                              const inView =
+                                pinLeft > -6 && pinLeft < 106 && pinTop > -6 && pinTop < 106
+                              if (!inView) return null
+                              return (
+                                <CommentPin
+                                  key={c.id}
+                                  comment={c}
+                                  index={i + 1}
+                                  pinLeft={pinLeft}
+                                  pinTop={pinTop}
+                                  viewportWidth={cw}
+                                  viewportHeight={ch}
+                                  isActive={ts.activeCommentId === c.id}
+                                  onToggle={() =>
+                                    updateTs(activeTabId, {
+                                      activeCommentId: ts.activeCommentId === c.id ? null : c.id,
+                                      draftComment: null
+                                    })
+                                  }
+                                  onSend={(text) => handleSendComment(c.id, text)}
+                                  onImportPageAssets={
+                                    ts.artifactPath && !isGenerating && !attachmentLoading
+                                      ? () => void importPageAssets({ commentId: c.id })
+                                      : undefined
+                                  }
+                                  onChangePageAssets={(pageAssets) =>
+                                    updateTs(activeTabId, (prev) => ({
+                                      comments: prev.comments.map((item) =>
+                                        item.id === c.id ? { ...item, pageAssets } : item
+                                      )
+                                    }))
+                                  }
+                                  onEdit={(newText) => handleEditComment(c.id, newText)}
+                                />
+                              )
+                            })
+                          })()}
+
+                        {/* Draft comment input — shown after clicking canvas */}
+                        {ts.draftComment &&
+                          (() => {
+                            const zf = zoom / 100
+                            const cw = previewSize.width
+                            const ch = previewSize.height
+                            const anchoredPoint = activeAssetPreview
+                              ? (resolvedAnnotations?.draftComment?.point ?? null)
+                              : resolveAnchorPagePoint(iframeDoc, ts.draftComment.anchor)
+                            const pageX = anchoredPoint?.x ?? ts.draftComment.pageX
+                            const pageY = anchoredPoint?.y ?? ts.draftComment.pageY
+                            const draftLeft = Math.min(
+                              95,
+                              Math.max(2, (((pageX - ts.iframeScrollX) * zf) / cw) * 100)
+                            )
+                            const draftTop = Math.min(
+                              95,
+                              Math.max(2, (((pageY - ts.iframeScrollY) * zf) / ch) * 100)
+                            )
+                            return (
+                              <CommentDraftInput
+                                x={draftLeft}
+                                y={draftTop}
+                                viewportWidth={cw}
+                                viewportHeight={ch}
+                                elementDesc={ts.draftComment.elementDesc}
+                                pageAssets={ts.draftComment.pageAssets}
+                                onImportPageAssets={
+                                  ts.artifactPath && !isGenerating && !attachmentLoading
+                                    ? () => void importPageAssets({ draft: ts.draftComment! })
+                                    : undefined
+                                }
+                                onChangePageAssets={(pageAssets) =>
+                                  updateTs(activeTabId, (prev) =>
+                                    prev.draftComment
+                                      ? { draftComment: { ...prev.draftComment, pageAssets } }
+                                      : {}
+                                  )
+                                }
+                                onSubmit={(text) => {
+                                  if (!text.trim()) {
+                                    updateTs(activeTabId, { draftComment: null })
+                                    return
+                                  }
+                                  const newComment: CommentItem = {
+                                    id: uuid(),
+                                    pageX: ts.draftComment!.pageX,
+                                    pageY: ts.draftComment!.pageY,
+                                    text: text.trim(),
+                                    elementDesc: ts.draftComment!.elementDesc,
+                                    anchor: ts.draftComment!.anchor,
+                                    pageAssets: ts.draftComment!.pageAssets,
+                                    createdAt: Date.now()
+                                  }
+                                  updateTs(activeTabId, (prev) => ({
+                                    comments: [...prev.comments, newComment],
+                                    draftComment: null,
+                                    activeCommentId: newComment.id
+                                  }))
+                                }}
+                                onSend={(text) => {
+                                  if (!text.trim()) return
+                                  const draft = ts.draftComment!
+                                  handleSendDraftComment(text, draft.elementDesc)
+                                }}
+                                onCancel={() => updateTs(activeTabId, { draftComment: null })}
+                              />
+                            )
+                          })()}
+
+                        {/* Comment bottom bar: hint when empty, Apply bar when there are comments */}
+                        {activeMode === "comment" && !ts.draftComment && (
+                          <div
+                            style={{
+                              position: "absolute",
+                              bottom: 20,
+                              left: "50%",
+                              transform: "translateX(-50%)",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 10,
+                              padding: ts.comments.length > 0 ? "8px 8px 8px 16px" : "6px 16px",
+                              borderRadius: 999,
+                              background: "var(--background-elevated)",
+                              border: "1px solid var(--border)",
+                              backdropFilter: "blur(8px)",
+                              boxShadow: "0 4px 16px rgba(0,0,0,0.2)",
+                              whiteSpace: "nowrap"
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: 12,
+                                fontWeight: 500,
+                                color: "var(--foreground)"
+                              }}
+                            >
+                              {ts.comments.length === 0
+                                ? "点击元素添加批注"
+                                : ts.comments.length === 1
+                                  ? "1 条批注已保存"
+                                  : `${ts.comments.length} 条批注已保存`}
+                            </span>
+                            {ts.comments.length > 1 && (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  handleApplyComments()
+                                }}
+                                style={{
+                                  padding: "5px 14px",
+                                  borderRadius: 999,
+                                  background: "var(--foreground)",
+                                  border: "none",
                                   fontSize: 12,
-                                  fontWeight: 500,
-                                  color: "var(--foreground)"
+                                  fontWeight: 700,
+                                  color: "var(--background)",
+                                  cursor: "pointer",
+                                  fontFamily: "inherit"
                                 }}
                               >
-                                {ts.comments.length === 0
-                                  ? "点击元素添加批注"
-                                  : ts.comments.length === 1
-                                    ? "1 条批注已保存"
-                                    : `${ts.comments.length} 条批注已保存`}
-                              </span>
-                              {ts.comments.length > 1 && (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    handleApplyComments()
-                                  }}
-                                  style={{
-                                    padding: "5px 14px",
-                                    borderRadius: 999,
-                                    background: "var(--foreground)",
-                                    border: "none",
-                                    fontSize: 12,
-                                    fontWeight: 700,
-                                    color: "var(--background)",
-                                    cursor: "pointer",
-                                    fontFamily: "inherit"
-                                  }}
-                                >
-                                  发送全部 →
-                                </button>
-                              )}
-                            </div>
-                          )}
-
-                          {/* Floating Tweaks Panel — bottom-right variation switcher */}
-                          {ts.variations.length > 0 && !isGenerating && (
-                            <TweaksFloatingPanel
-                              variations={ts.variations}
-                              activeId={ts.activeVariationId}
-                              position={ts.variationPanelPosition}
-                              onPositionChange={(position) =>
-                                updateTs(activeTabId, { variationPanelPosition: position })
-                              }
-                              onSelect={(id) =>
-                                updateTs(activeTabId, { activeVariationId: id, rightTab: "design" })
-                              }
-                            />
-                          )}
-                        </div>
-
-                        {tweaksOn && tweakEditor.state && activeMode !== "edit" && activeMode !== "move" && (
-                          <TweaksParameterPanel state={tweakEditor.state}
-                            disabled={visibleDraft?.phase === "validating" || ts.patchStatus?.phase === "validating" || (isGenerating && !visibleDraft && !ts.patchStatus)}
-                            availableKeys={visibleDraft ? readyTweakKeys(visibleDraft.html, tweakEditor.state.declaration) : undefined}
-                            error={tweakEditor.error} unsaved={tweakEditor.unsaved}
-                            onChange={tweakEditor.change}
-                            onCommit={() => { void tweakEditor.flush().catch(() => undefined) }}
-                            onCommand={(operation, key) => { void tweakEditor.command(operation, key).catch(() => undefined) }} />
+                                发送全部 →
+                              </button>
+                            )}
+                          </div>
                         )}
-                        {/* ── Right Properties Panel (Edit mode) ── */}
-                        {activeMode === "edit" && (
-                          <ElementPropsPanel
-                            key={ts.selectedElement?.edId ?? "none"}
-                            selectedElement={ts.selectedElement}
-                            onTextEdit={directEditor.editSelected}
-                            onDelete={directEditor.deleteSelected}
-                            onInsertImage={directEditor.canInsertImage && ts.artifactPath ? (placement) => void directEditor.editImage("insert_image", placement) : undefined}
-                            onReplaceImage={directEditor.canReplaceImage && ts.artifactPath ? () => void directEditor.editImage("replace_image") : undefined}
-                            onStyleChange={handleEditStyleChange}
+
+                        {/* Floating Tweaks Panel — bottom-right variation switcher */}
+                        {ts.variations.length > 0 && !isGenerating && (
+                          <TweaksFloatingPanel
+                            variations={ts.variations}
+                            activeId={ts.activeVariationId}
+                            position={ts.variationPanelPosition}
+                            onPositionChange={(position) =>
+                              updateTs(activeTabId, { variationPanelPosition: position })
+                            }
+                            onSelect={(id) =>
+                              updateTs(activeTabId, { activeVariationId: id, rightTab: "design" })
+                            }
                           />
                         )}
                       </div>
-                    )
-                  })()
-                ) : (
-                  <div style={S.canvasEmpty}>
-                    <p style={S.canvasEmptyText}>生成的设计将在此展示</p>
-                  </div>
-                )}
+
+                      {tweaksOn &&
+                        tweakEditor.state &&
+                        activeMode !== "edit" &&
+                        activeMode !== "move" && (
+                          <TweaksParameterPanel
+                            state={tweakEditor.state}
+                            disabled={
+                              visibleDraft?.phase === "validating" ||
+                              ts.patchStatus?.phase === "validating" ||
+                              (isGenerating && !visibleDraft && !ts.patchStatus)
+                            }
+                            availableKeys={
+                              visibleDraft
+                                ? readyTweakKeys(visibleDraft.html, tweakEditor.state.declaration)
+                                : undefined
+                            }
+                            error={tweakEditor.error}
+                            unsaved={tweakEditor.unsaved}
+                            onChange={tweakEditor.change}
+                            onCommit={() => {
+                              void tweakEditor.flush().catch(() => undefined)
+                            }}
+                            onCommand={(operation, key) => {
+                              void tweakEditor.command(operation, key).catch(() => undefined)
+                            }}
+                          />
+                        )}
+                      {/* ── Right Properties Panel (Edit mode) ── */}
+                      {activeMode === "edit" && (
+                        <ElementPropsPanel
+                          key={ts.selectedElement?.edId ?? "none"}
+                          selectedElement={ts.selectedElement}
+                          onTextEdit={directEditor.editSelected}
+                          onDelete={directEditor.deleteSelected}
+                          onInsertImage={
+                            directEditor.canInsertImage && ts.artifactPath
+                              ? (placement) =>
+                                  void directEditor.editImage("insert_image", placement)
+                              : undefined
+                          }
+                          onReplaceImage={
+                            directEditor.canReplaceImage && ts.artifactPath
+                              ? () => void directEditor.editImage("replace_image")
+                              : undefined
+                          }
+                          onStyleChange={handleEditStyleChange}
+                        />
+                      )}
+                    </div>
+                  )
+                })()
+              ) : (
+                <div style={S.canvasEmpty}>
+                  <p style={S.canvasEmptyText}>生成的设计将在此展示</p>
+                </div>
+              )}
+            </div>
           </div>
-        </div>}
+        )}
       </DesignWorkspaceLayout>
-      {constraintsSessionId && constraintsSessionId === currentSessionId &&
-        <DesignSystemConstraintsDialog key={constraintsSessionId} sessionId={constraintsSessionId}
-          trigger={settingsTrigger} onClose={() => setConstraintsSessionId(null)} />}
-      {currentSessionId && approvalPresentation.activeReview && !approvalPresentation.activeReview.committed && (() => {
-        const review = approvalPresentation.activeReview
-        return <AgentGitCommitDialog key={review.reviewId} open threadId={currentSessionId}
-          designReviewId={review.reviewId} workspacePath={review.workspacePath}
-          commitBindingVersion={review.bindingVersion} suggestedMessage={review.message}
-          suggestedFilePaths={review.files} suggestedFileBasePath={review.worktreePath}
-          suggestedGitRepositories={review.repositories} suggestedGitWorktreePath={review.worktreePath}
-          suggestedFileSelectionSource="pathspec" onNoEligibleFiles={showToast}
-          onCancel={approvalPresentation.dismissReview}
-          onCommitted={({ success }) => {
-            if (!success) return
-            if (review.requestId) {
-              approvalPresentation.markCommitPublished()
-              void approvalPresentation.decide("approve", review.reviewId)
-            } else {
-              approvalPresentation.dismissReview()
-              showToast("设计产物已提交")
-            }
-          }} />
-      })()}
+      {constraintsSessionId && constraintsSessionId === currentSessionId && (
+        <DesignSystemConstraintsDialog
+          key={constraintsSessionId}
+          sessionId={constraintsSessionId}
+          trigger={settingsTrigger}
+          onClose={() => setConstraintsSessionId(null)}
+        />
+      )}
+      {currentSessionId &&
+        approvalPresentation.activeReview &&
+        !approvalPresentation.activeReview.committed &&
+        (() => {
+          const review = approvalPresentation.activeReview
+          return (
+            <AgentGitCommitDialog
+              key={review.reviewId}
+              open
+              threadId={currentSessionId}
+              designReviewId={review.reviewId}
+              workspacePath={review.workspacePath}
+              commitBindingVersion={review.bindingVersion}
+              suggestedMessage={review.message}
+              suggestedFilePaths={review.files}
+              suggestedFileBasePath={review.worktreePath}
+              suggestedGitRepositories={review.repositories}
+              suggestedGitWorktreePath={review.worktreePath}
+              suggestedFileSelectionSource="pathspec"
+              onNoEligibleFiles={showToast}
+              onCancel={approvalPresentation.dismissReview}
+              onCommitted={({ success }) => {
+                if (!success) return
+                if (review.requestId) {
+                  approvalPresentation.markCommitPublished()
+                  void approvalPresentation.decide("approve", review.reviewId)
+                } else {
+                  approvalPresentation.dismissReview()
+                  showToast("设计产物已提交")
+                }
+              }}
+            />
+          )
+        })()}
     </div>
   )
 }
@@ -7427,7 +8656,15 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 // Utility
 // ─────────────────────────────────────────────────────────
 
-function DesignSessionTitle({ id, title, disabled }: { id: string; title: string; disabled: boolean }) {
+function DesignSessionTitle({
+  id,
+  title,
+  disabled
+}: {
+  id: string
+  title: string
+  disabled: boolean
+}) {
   const [draft, setDraft] = useState<{ value: string; expectedTitle: string } | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
@@ -7445,13 +8682,23 @@ function DesignSessionTitle({ id, title, disabled }: { id: string; title: string
     }
   }, [draft])
 
-  if (!draft) return (
-    <button ref={renameButton} type="button" title="点击改名" aria-label={`重命名设计稿：${title}`}
-      className="design-chrome-control max-w-64" disabled={disabled}
-      onClick={() => { setError(""); setDraft({ value: title, expectedTitle: title }) }}>
-      <span className="truncate">{title}</span>
-    </button>
-  )
+  if (!draft)
+    return (
+      <button
+        ref={renameButton}
+        type="button"
+        title="点击改名"
+        aria-label={`重命名设计稿：${title}`}
+        className="design-chrome-control max-w-64"
+        disabled={disabled}
+        onClick={() => {
+          setError("")
+          setDraft({ value: title, expectedTitle: title })
+        }}
+      >
+        <span className="truncate">{title}</span>
+      </button>
+    )
 
   const close = () => {
     returnFocus.current = true
@@ -7459,8 +8706,10 @@ function DesignSessionTitle({ id, title, disabled }: { id: string; title: string
   }
 
   return (
-    <form className="flex min-w-0 flex-wrap items-center gap-1" aria-busy={saving}
-      onSubmit={async event => {
+    <form
+      className="flex min-w-0 items-center gap-1"
+      aria-busy={saving}
+      onSubmit={async (event) => {
         event.preventDefault()
         if (saving || disabled) return
         setSaving(true)
@@ -7474,18 +8723,37 @@ function DesignSessionTitle({ id, title, disabled }: { id: string; title: string
         } finally {
           setSaving(false)
         }
-      }}>
-      <input aria-label="设计稿名称" value={draft.value} disabled={saving}
+      }}
+    >
+      <input
+        aria-label="设计稿名称"
+        value={draft.value}
+        disabled={saving}
         className="max-w-56 min-w-0 rounded border bg-background px-2 py-1 text-sm"
         ref={focusName}
-        onChange={event => { setError(""); setDraft({ ...draft, value: event.target.value }) }}
-        onKeyDown={event => {
+        onChange={(event) => {
+          setError("")
+          setDraft({ ...draft, value: event.target.value })
+        }}
+        onKeyDown={(event) => {
           if (event.nativeEvent.isComposing) return
-          if (event.key === "Escape" && !saving) { event.stopPropagation(); close() }
-        }} />
-      <button type="submit" className="design-chrome-control" disabled={saving || disabled}>保存</button>
-      <button type="button" className="design-chrome-control" disabled={saving} onClick={close}>取消</button>
-      {error && <span role="alert" className="text-sm text-destructive">{error}</span>}
+          if (event.key === "Escape" && !saving) {
+            event.stopPropagation()
+            close()
+          }
+        }}
+      />
+      <button type="submit" className="design-chrome-control" disabled={saving || disabled}>
+        保存
+      </button>
+      <button type="button" className="design-chrome-control" disabled={saving} onClick={close}>
+        取消
+      </button>
+      {error && (
+        <span role="alert" className="text-sm text-destructive">
+          {error}
+        </span>
+      )}
     </form>
   )
 }

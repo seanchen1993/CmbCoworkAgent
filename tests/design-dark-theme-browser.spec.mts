@@ -1,8 +1,6 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import { compile } from "@tailwindcss/node"
-import { Scanner } from "@tailwindcss/oxide"
+import { designBrowserStyles } from "./support/design-browser-styles"
 import { build } from "esbuild"
 import { chromium } from "playwright"
 import { buildDesignCanvasRuntimeScript } from "../src/main/services/design/canvas-runtime-script"
@@ -13,13 +11,7 @@ import {
 import { designDirectEditRuntime } from "../src/renderer/src/lib/design-direct-edit-runtime"
 
 const renderer = resolve("src/renderer/src")
-const compiler = await compile(readFileSync(resolve(renderer, "index.css"), "utf8"), {
-  base: renderer,
-  onDependency: () => {}
-})
-const css = compiler.build(
-  new Scanner({ sources: [{ base: renderer, pattern: "**/*.{ts,tsx}", negated: false }] }).scan()
-)
+const css = await designBrowserStyles()
 const bundle = await build({
   stdin: {
     resolveDir: process.cwd(),
@@ -33,6 +25,13 @@ const bundle = await build({
       import { BatchPrototypeDesignDialog } from "@/components/requirement/BatchPrototypeDesignDialog"
       import { applyThemePreference } from "@/lib/theme-preference"
 
+      import { installWorkspaceApi } from "./tests/support/design-workspace-api"
+      import { DesignModeEntryView } from "@/components/design/DesignModeEntryView"
+      const { records } = installWorkspaceApi()
+      for (const [index, generationState] of ["waiting_approval", "generating", "done"].entries()) {
+        const id = "ds_theme_" + index
+        records.set(id, { meta: { id, title: "主题 " + index, generationState, unread: true, createdAt: 1, updatedAt: Date.now() } })
+      }
       window.applyFixtureTheme = applyThemePreference
       window.openedRequirementDocuments = []
       window.electron = {
@@ -46,12 +45,15 @@ const bundle = await build({
         }
       }]
       function Fixture() {
+        const [workspace, setWorkspace] = useState(false)
         const [batchOpen, setBatchOpen] = useState(false)
         const [codeOpen, setCodeOpen] = useState(false)
         const [importOpen, setImportOpen] = useState(false)
         const [validDocument, setValidDocument] = useState(true)
+        if (workspace) return <div className="flex h-screen"><DesignModeEntryView /></div>
         return (
           <>
+            <button onClick={() => setWorkspace(true)}>打开测试工作区</button>
             <button onClick={() => setBatchOpen(true)}>打开批量设计</button>
             <button onClick={() => setCodeOpen(true)}>打开关联代码</button>
             <button onClick={() => setImportOpen(true)}>打开画板导入</button>
@@ -108,7 +110,11 @@ const bundle = await build({
   platform: "browser",
   jsx: "automatic",
   alias: { "@": renderer },
-  define: { "process.env.NODE_ENV": '"test"' }
+  define: {
+    "process.env.NODE_ENV": '"test"',
+    "import.meta.env": "{}",
+    "import.meta.url": "location.href"
+  }
 })
 
 function contrast(first: string, second: string): number {
@@ -154,7 +160,7 @@ try {
     page.evaluate(
       (id) =>
         (
-          window as Window & {
+          window as unknown as Window & {
             applyFixtureTheme: (id: string) => void
           }
         ).applyFixtureTheme(id),
@@ -235,7 +241,7 @@ try {
     await page.evaluate(
       () =>
         (
-          window as Window & {
+          window as unknown as Window & {
             confirmedFiles: string[]
           }
         ).confirmedFiles
@@ -278,12 +284,78 @@ try {
   }
   assert.deepEqual(
     await page.evaluate(
-      () => (window as Window & { openedRequirementDocuments: string[] }).openedRequirementDocuments
+      () =>
+        (window as unknown as Window & { openedRequirementDocuments: string[] })
+          .openedRequirementDocuments
     ),
     [expectedUrl, expectedUrl, expectedUrl]
   )
   await page.getByRole("button", { name: "使用无效需求文档" }).click()
   await remoteLink.waitFor({ state: "detached" })
+
+  await page.getByRole("button", { name: "打开测试工作区" }).click()
+  const side = page.getByRole("complementary", { name: "设计侧栏" })
+  const draft = page.getByTestId("design-draft")
+  await draft.waitFor()
+  // Resolve translucent theme colors against their actual ancestor backgrounds.
+  const sidebarColors = async (element: Element) => {
+    const canvas = document.createElement("canvas")
+    canvas.width = canvas.height = 1
+    const ctx = canvas.getContext("2d")!
+    const paint = (color: string) => {
+      ctx.fillStyle = color
+      ctx.fillRect(0, 0, 1, 1)
+      return "rgb(" + [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).join(", ") + ")"
+    }
+    const parents: Element[] = []
+    for (let el: Element | null = element; el; el = el.parentElement) parents.unshift(el)
+    await Promise.all(parents.flatMap((el) => el.getAnimations().map((a) => a.finished)))
+    let background = ""
+    for (const el of parents) background = paint(getComputedStyle(el).backgroundColor)
+    return [paint(getComputedStyle(element).color), background] as const
+  }
+  for (const theme of ["codex-dark", "nord-dark", "ayu-dark"]) {
+    await setTheme(theme)
+    const search = side.getByRole("searchbox", { name: "搜索设计" })
+    await search.focus()
+    assert.equal(await search.evaluate((el) => el.matches(":focus")), true)
+    await search.hover()
+    const running = side.getByText("运行中", { exact: true })
+    const row = side.locator('[data-design-session-id="ds_theme_1"]')
+    for (const label of [
+      running,
+      side.getByText("待审批", { exact: true }),
+      side.getByText("刚刚", { exact: true }),
+      side.getByRole("button", { name: "新建设计", exact: true }),
+      side.getByRole("button", { name: "新建分组" }),
+      side.getByRole("button", { name: "批量选择" })
+    ]) {
+      const colors = await label.evaluate(sidebarColors)
+      assert.ok(contrast(...colors) >= 4.5, theme + " " + colors.join("/"))
+    }
+    await row.hover()
+    await running.waitFor({ state: "hidden" })
+    await row.getByRole("button", { name: /更多操作$/ }).waitFor()
+    assert.ok(contrast(...(await row.getByText("主题 1").evaluate(sidebarColors))) >= 4.5, theme)
+    await search.hover()
+    await running.waitFor()
+    await row.locator("[data-design-row]").focus()
+    await row.getByRole("button", { name: "置顶", exact: true }).waitFor()
+    await search.focus()
+    assert.equal(await side.getByLabel("未读").count(), 3)
+    await side.getByText("待审批", { exact: true }).waitFor()
+    assert.equal(await draft.getByRole("button", { name: /发送/ }).isDisabled(), true)
+    const blank = draft.getByRole("button", { name: "新建空白画布" })
+    await blank.hover()
+    assert.equal(await blank.isEnabled(), true)
+    for (const surface of [side, page.locator("header"), draft]) {
+      const colors = await surface.evaluate((el) => {
+        const style = getComputedStyle(el)
+        return [style.color, style.backgroundColor] as const
+      })
+      assert.ok(contrast(...colors) >= 4.5, theme + " " + colors.join("/"))
+    }
+  }
 
   const editorPage = await browser.newPage()
   editorPage.setDefaultTimeout(5000)

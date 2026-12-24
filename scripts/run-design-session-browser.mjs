@@ -11,6 +11,7 @@ try {
   const entries = requested.length
     ? requested
     : [
+        "tests/design-draft-workspace-browser.spec.mts",
         "tests/design-attachment-menu-browser.spec.mts",
         "tests/design-dark-theme-browser.spec.mts",
         "tests/design-reasoning-browser.spec.ts",

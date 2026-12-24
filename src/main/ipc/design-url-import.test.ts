@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
+  fromWebContents: vi.fn(),
+  adopt: vi.fn(),
   prepareForEditing: vi.fn(),
   cancelOwner: vi.fn(),
   contents: {
@@ -17,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   }
 }))
 vi.mock("electron", () => ({
+  BrowserWindow: { fromWebContents: mocks.fromWebContents },
   ipcMain: {
     handle: (channel: string, handler: (...args: unknown[]) => unknown) =>
       mocks.handlers.set(channel, handler)
@@ -27,6 +30,7 @@ vi.mock("../browser/core/browser-service-registry", () => ({
 }))
 vi.mock("../services/design/url-import-service", () => ({
   DesignUrlImportService: class {
+    adopt = mocks.adopt
     prepareForEditing = mocks.prepareForEditing
     cancelOwner = mocks.cancelOwner
   }
@@ -43,6 +47,47 @@ describe("design browser opening", () => {
     mocks.contents.getURL.mockReturnValue("https://example.com/page")
     mocks.contents.executeJavaScript.mockResolvedValue({ recording: true, count: 0 })
     mocks.contents.mainFrame.framesInSubtree = []
+  })
+
+  it("keeps URL adoption owner-bound, validates a group before consumption and deduplicates only identical creation targets", async () => {
+    const sender = { id: 11, mainFrame: {}, isDestroyed: () => false }
+    const event = { sender, senderFrame: sender.mainFrame }
+    mocks.fromWebContents.mockReturnValue({ webContents: sender, isDestroyed: () => false })
+    const snapshot = { id: "ds_url", meta: { groupId: "group" } }
+    const adopt = vi.fn().mockReturnValue(snapshot)
+    mocks.adopt.mockImplementation((_owner, _id, commit) => commit({ artifactPath: "/w/file.html" }))
+    const verify = vi.fn()
+    const release = vi.fn()
+    const occupied = new Set<string>()
+    registerDesignUrlImportHandlers(() => "/w", adopt, undefined, {
+      start: vi.fn(), verify, verifyEditing: vi.fn(), release, releaseOwner: vi.fn(),
+      async withGroupCreation(id, work) {
+        if (id !== "group") throw new Error("分组不存在")
+        occupied.add(id)
+        try { return await work() } finally { occupied.delete(id) }
+      }
+    })
+    verify.mockImplementation(() => expect(occupied.has("group")).toBe(true))
+    const commit = mocks.handlers.get("design:commit-url-import")!
+    const seed = { id: "ds_url", workspacePath: "/w", meta: { kind: "import_url" }, state: { selectedDesignSystemId: "system" } }
+    const request = { mode: "create", groupId: "group", initialSettings: { memoryEnabled: true }, seed }
+    await expect(commit({ ...event, senderFrame: {} }, "url", request)).rejects.toThrow("无效窗口")
+    await expect(commit(event, "url", { ...request, groupId: "gone" })).rejects.toThrow("不存在")
+    expect(mocks.adopt).not.toHaveBeenCalled()
+    expect(release).not.toHaveBeenCalled()
+    const first = commit(event, "url", request)
+    const duplicate = commit(event, "url", request)
+    expect(await Promise.all([first, duplicate])).toEqual([snapshot, snapshot])
+    expect(occupied.size).toBe(0)
+    expect(adopt).toHaveBeenCalledExactlyOnceWith(sender, request, { artifactPath: "/w/file.html" })
+    expect(verify).toHaveBeenCalledExactlyOnceWith(11, "url", request)
+    expect(release).toHaveBeenCalledExactlyOnceWith(11, "url", true)
+    expect(await commit(event, "url", request)).toEqual(snapshot)
+    for (const patch of [{ groupId: null }, { initialSettings: {} }, { seed: { ...seed, workspacePath: "/other" } },
+      { seed: { ...seed, id: "ds_other" } }, { seed: { ...seed, state: { selectedDesignSystemId: null } } }]) {
+      await expect(commit(event, "url", { ...request, ...patch })).rejects.toThrow("创建参数")
+    }
+    expect(mocks.adopt).toHaveBeenCalledOnce()
   })
 
   it("starts recording in the current browser and clears it when the owning renderer closes", async () => {

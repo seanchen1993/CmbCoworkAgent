@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto"
 import { mapCanvasSceneLayers } from "../../../../shared/design-canvas-scene"
 import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
 import { canvasRequirementOrigin, classifyRequirementOrigin } from "../requirement-source"
-import { REQUIREMENT_BASELINES_DIR, readRequirementBaseline, writeDesignSourceBundle } from "../requirement-baseline"
+import {
+  REQUIREMENT_BASELINES_DIR,
+  readRequirementBaseline,
+  writeDesignSourceBundle
+} from "../requirement-baseline"
 import { isSameGitWorkspacePath } from "../../../../shared/workspace-path"
 import { CodegenError, type CodegenScope } from "../../../../shared/design-codegen"
 import type { DesignArtboardItem } from "../../../../shared/design-capability"
@@ -21,11 +25,18 @@ import type {
 } from "../../../../shared/design-canvas"
 import {
   createDesignState,
+  type DesignCreationOptions,
   type DesignSessionSnapshot
 } from "../../../../shared/managed-design-session"
 import type { DesignRunManager } from "../run-manager"
 import type { CanvasCommit, CanvasHead, DesignSessionStore } from "../session-store"
-import { CODEGEN_ARTBOARDS, CanvasDocumentStore, canvasHash, checkCanvasId, parseCanvasScene } from "./document-store"
+import {
+  CODEGEN_ARTBOARDS,
+  CanvasDocumentStore,
+  canvasHash,
+  checkCanvasId,
+  parseCanvasScene
+} from "./document-store"
 
 export const EMPTY_CANVAS_SCENE: SerializedCanvasScene = {
   version: 1,
@@ -42,7 +53,10 @@ async function resolveCanvasWorkspace(workspace: string): Promise<string> {
   return resolved
 }
 
-type CanvasSessionRegistry = Pick<DesignRunManager, "get" | "getSummary" | "create" | "commitCanvas" | "remove">
+type CanvasSessionRegistry = Pick<
+  DesignRunManager,
+  "get" | "getSummary" | "assertCreationMatches" | "create" | "commitCanvas" | "remove"
+>
 
 export class CanvasDocumentService {
   private readonly images: CanvasImageAssets
@@ -57,15 +71,24 @@ export class CanvasDocumentService {
     private readonly busy: (id: string) => boolean = () => false,
     private readonly defaultModel: (preferred?: string) => string | null = () => null,
     private readonly workspaces?: DesignSessionWorkspaces
-  ) { this.images = new CanvasImageAssets(files) }
+  ) {
+    this.images = new CanvasImageAssets(files)
+  }
 
   private requiresWorkspaceMigration(id: string) {
-    return Boolean(this.workspaces &&
-      this.manager.getSummary(id).workspacePolicyVersion !== DESIGN_WORKSPACE_POLICY_VERSION)
+    return Boolean(
+      this.workspaces &&
+      this.manager.getSummary(id).workspacePolicyVersion !== DESIGN_WORKSPACE_POLICY_VERSION
+    )
   }
 
   isReadOnly(id: string) {
-    return this.requiresWorkspaceMigration(id) || this.starting.has(id) || this.deleting.has(id) || this.busy(id)
+    return (
+      this.requiresWorkspaceMigration(id) ||
+      this.starting.has(id) ||
+      this.deleting.has(id) ||
+      this.busy(id)
+    )
   }
 
   assertEditable(id: string, allowWorkspaceMigration = false) {
@@ -126,9 +149,16 @@ export class CanvasDocumentService {
     return { workspace: session.workspacePath, head }
   }
 
-  installImages(id: string, images: Awaited<ReturnType<typeof inspectCanvasImage>>[], check: () => void) {
+  installImages(
+    id: string,
+    images: Awaited<ReturnType<typeof inspectCanvasImage>>[],
+    check: () => void
+  ) {
     return this.enqueue(id, () => {
-      const assertCurrent = () => { this.assertEditable(id); check() }
+      const assertCurrent = () => {
+        this.assertEditable(id)
+        check()
+      }
       assertCurrent()
       return this.images.install(this.current(id).workspace, id, images, assertCurrent)
     })
@@ -142,10 +172,11 @@ export class CanvasDocumentService {
     return this.images.bytes(this.current(id).workspace, id, assetId)
   }
 
-  async replay() {
+  async replay(sessionId?: string) {
     await Promise.all(
       this.sessions
         .canvasOutbox()
+        .filter((task) => sessionId === undefined || task.id === sessionId)
         .map(({ id }) => id)
         .filter((id, index, list) => list.indexOf(id) === index)
         .map((id) => this.enqueue(id, () => this.project(id)))
@@ -170,25 +201,28 @@ export class CanvasDocumentService {
     }
   }
 
-  create(options: {
-    requestId: string
-    workspace: string
-    workspaceParentPath?: string
-    preferredModelId?: string
-    source?: CanvasSourceKind
-    title?: string
-    designSystem?: Pick<DesignSystemInfo, "id" | "name" | "category">
-    scene?: string
-    diagnostics?: CanvasDiagnostic[]
-    preview?: Uint8Array
-    signal?: AbortSignal
-    requirementImport?: {
-      origin?: DesignRequirementOrigin
-      conversion?: boolean
-      comparisonScene?: string
-      packageKind?: "html" | "zip"
+  create(
+    options: DesignCreationOptions & {
+      requestId: string
+      workspace: string
+      workspaceParentPath?: string
+      groupPosition?: number
+      preferredModelId?: string
+      source?: CanvasSourceKind
+      title?: string
+      designSystem?: Pick<DesignSystemInfo, "id" | "name" | "category">
+      scene?: string
+      diagnostics?: CanvasDiagnostic[]
+      preview?: Uint8Array
+      signal?: AbortSignal
+      requirementImport?: {
+        origin?: DesignRequirementOrigin
+        conversion?: boolean
+        comparisonScene?: string
+        packageKind?: "html" | "zip"
+      }
     }
-  }) {
+  ) {
     if (typeof options.requestId !== "string" || !/^[\w-]{1,128}$/.test(options.requestId))
       throw new Error("无效的创建请求")
     const id = "ds_canvas_" + canvasHash(options.requestId).slice(0, 32)
@@ -202,8 +236,15 @@ export class CanvasDocumentService {
         const session = this.manager.get(id)
         if (session.workspacePath !== target || existing.source !== (options.source ?? "blank"))
           throw new Error("创建请求 ID 已使用")
+        this.manager.assertCreationMatches(id, {
+          groupId: options.groupId,
+          initialSettings: options.initialSettings,
+          designSystemId: options.designSystem?.id,
+          preferredModelId: options.preferredModelId
+        })
         return session
       }
+      if (options.groupId != null) this.sessions.requireGroup(options.groupId)
       const scene = options.scene ? parseCanvasScene(options.scene) : EMPTY_CANVAS_SCENE
       options.signal?.throwIfAborted()
       const workspace = this.workspaces?.allocate(id, parent) ?? target
@@ -220,16 +261,29 @@ export class CanvasDocumentService {
         options.signal?.throwIfAborted()
         const source = options.source ?? "blank"
         const importSource = options.requirementImport
-        let origin = importSource?.conversion ? importSource.origin : canvasRequirementOrigin(source, importSource?.packageKind)
+        let origin = importSource?.conversion
+          ? importSource.origin
+          : canvasRequirementOrigin(source, importSource?.packageKind)
         if (origin?.generationScope === "delta") {
           if (importSource?.comparisonScene) {
             const idForBaseline = randomUUID()
             const directory = await this.files.root(workspace, id)
-            const sealed = await writeDesignSourceBundle(join(directory, REQUIREMENT_BASELINES_DIR),
-              idForBaseline, "scene.json", [{ path: "scene.json", data: importSource.comparisonScene }], options.signal)
-            origin = { ...origin, baseline: { id: idForBaseline, kind: "canvas", revision: 0, sha256: sealed.sha256 } }
+            const sealed = await writeDesignSourceBundle(
+              join(directory, REQUIREMENT_BASELINES_DIR),
+              idForBaseline,
+              "scene.json",
+              [{ path: "scene.json", data: importSource.comparisonScene }],
+              options.signal
+            )
+            origin = {
+              ...origin,
+              baseline: { id: idForBaseline, kind: "canvas", revision: 0, sha256: sealed.sha256 }
+            }
           } else if (!importSource?.conversion) {
-            origin = { ...origin, baseline: { id: "revision-0", kind: "canvas", revision: 0, sha256 } }
+            origin = {
+              ...origin,
+              baseline: { id: "revision-0", kind: "canvas", revision: 0, sha256 }
+            }
           }
         }
         if (origin) origin = { ...origin, importedAt: new Date().toISOString(), messageBoundary: 0 }
@@ -239,6 +293,10 @@ export class CanvasDocumentService {
           {
             id,
             workspacePath: workspace,
+            groupId: options.groupId,
+            groupPosition: options.groupPosition,
+            initialSettings: options.initialSettings,
+            preferredModelId: options.preferredModelId,
             workspacePolicyVersion: this.workspaces ? DESIGN_WORKSPACE_POLICY_VERSION : undefined,
             meta: {
               id,
@@ -252,7 +310,12 @@ export class CanvasDocumentService {
               designSystemName: options.designSystem?.name,
               designSystemCategory: options.designSystem?.category
             },
-            state: { ...createDesignState(), canvas, selectedModelId: this.defaultModel(options.preferredModelId), selectedDesignSystemId: options.designSystem?.id ?? null }
+            state: {
+              ...createDesignState(),
+              canvas,
+              selectedModelId: this.defaultModel(options.preferredModelId),
+              selectedDesignSystemId: options.designSystem?.id ?? null
+            }
           },
           false,
           {
@@ -331,32 +394,55 @@ export class CanvasDocumentService {
       await this.project(id)
       const file = join(await this.files.root(workspace, id), "canvas.json")
       const projected = await lstat(file)
-      if (!projected.isFile() || projected.size !== Buffer.byteLength(JSON.stringify(document)) ||
-          canvasHash(await readFile(file)) !== head.sha256)
+      if (
+        !projected.isFile() ||
+        projected.size !== Buffer.byteLength(JSON.stringify(document)) ||
+        canvasHash(await readFile(file)) !== head.sha256
+      )
         throw new Error("画布产物尚未同步到已提交修订")
 
       const origin = classifyRequirementOrigin(this.manager.get(id))
       const ref = origin?.generationScope === "delta" ? origin.baseline : undefined
       let legacyBaseline
-      if ((ref?.kind === "canvas" && ref.id === "revision-0") ||
-          (!ref && !this.manager.get(id).state.requirementOrigin && head.source === "url")) {
+      if (
+        (ref?.kind === "canvas" && ref.id === "revision-0") ||
+        (!ref && !this.manager.get(id).state.requirementOrigin && head.source === "url")
+      ) {
         try {
-          legacyBaseline = await this.files.read(workspace, id, 0, ref?.sha256 ?? (head.revision === 0 ? head.sha256 : undefined))
+          legacyBaseline = await this.files.read(
+            workspace,
+            id,
+            0,
+            ref?.sha256 ?? (head.revision === 0 ? head.sha256 : undefined)
+          )
           await this.files.verifyRequirementAssets(workspace, legacyBaseline)
         } catch {
           legacyBaseline = undefined
         }
       }
-      const preview = head.previewRevision === head.revision
-        ? await this.files.readPreview(workspace, id, head.revision).catch(() => null) : null
+      const preview =
+        head.previewRevision === head.revision
+          ? await this.files.readPreview(workspace, id, head.revision).catch(() => null)
+          : null
       document.scene = mapCanvasSceneLayers(document.scene, "restore")
-      if (legacyBaseline) legacyBaseline.scene = mapCanvasSceneLayers(legacyBaseline.scene, "restore")
-      return { document, file,
-        assetRoot: await this.files.assetsDirectory(workspace, id), legacyBaseline, preview: preview ?? undefined }
+      if (legacyBaseline)
+        legacyBaseline.scene = mapCanvasSceneLayers(legacyBaseline.scene, "restore")
+      return {
+        document,
+        file,
+        assetRoot: await this.files.assetsDirectory(workspace, id),
+        legacyBaseline,
+        preview: preview ?? undefined
+      }
     })
   }
 
-  describeCommittedArtboards(id: string, expectedWorkspace: string, pageId?: string, signal?: AbortSignal) {
+  describeCommittedArtboards(
+    id: string,
+    expectedWorkspace: string,
+    pageId?: string,
+    signal?: AbortSignal
+  ) {
     return this.enqueue(id, async () => {
       signal?.throwIfAborted()
       const { head, workspace } = this.current(id)
@@ -386,19 +472,35 @@ export class CanvasDocumentService {
   }
 
   pinCodegenSnapshot(
-    id: string, expected: { workspace: string; revision: number; pageId: string; sha256?: string },
-    scope: CodegenScope, directory: string, signal: AbortSignal
+    id: string,
+    expected: { workspace: string; revision: number; pageId: string; sha256?: string },
+    scope: CodegenScope,
+    directory: string,
+    signal: AbortSignal
   ) {
     return this.enqueue(id, async () => {
       signal.throwIfAborted()
       const { head, workspace } = this.current(id)
-      if (this.deleting.has(id) || workspace !== expected.workspace || head.revision !== expected.revision ||
-          (expected.sha256 !== undefined && head.sha256 !== expected.sha256)) {
+      if (
+        this.deleting.has(id) ||
+        workspace !== expected.workspace ||
+        head.revision !== expected.revision ||
+        (expected.sha256 !== undefined && head.sha256 !== expected.sha256)
+      ) {
         throw new CodegenError("UNAVAILABLE", "Canvas revision or workspace changed", true)
       }
-      return this.files.pinCodegen(workspace, {
-        sessionId: id, pageId: expected.pageId, revision: head.revision, snapshotSha256: head.sha256
-      }, scope, directory, signal)
+      return this.files.pinCodegen(
+        workspace,
+        {
+          sessionId: id,
+          pageId: expected.pageId,
+          revision: head.revision,
+          snapshotSha256: head.sha256
+        },
+        scope,
+        directory,
+        signal
+      )
     })
   }
 
@@ -431,7 +533,13 @@ export class CanvasDocumentService {
     commandId: string,
     baseRevision: number,
     json: string,
-    batch?: { hash: string; result: CanvasBatchResult; runId?: string; signal?: AbortSignal; sectionId?: string }
+    batch?: {
+      hash: string
+      result: CanvasBatchResult
+      runId?: string
+      signal?: AbortSignal
+      sectionId?: string
+    }
   ) {
     const scene = parseCanvasScene(json)
     const hash = batch?.hash ?? canvasHash(JSON.stringify([baseRevision, json]))
@@ -472,8 +580,15 @@ export class CanvasDocumentService {
     })
   }
 
-  insertArtboard(id: string, commandId: string, baseRevision: number, fingerprint: string, signal: AbortSignal,
-    merge: (scene: SerializedCanvasScene) => Promise<{ scene: SerializedCanvasScene; diagnostics: CanvasDiagnostic[] }>,
+  insertArtboard(
+    id: string,
+    commandId: string,
+    baseRevision: number,
+    fingerprint: string,
+    signal: AbortSignal,
+    merge: (
+      scene: SerializedCanvasScene
+    ) => Promise<{ scene: SerializedCanvasScene; diagnostics: CanvasDiagnostic[] }>,
     expectedWorkspacePath?: string
   ): Promise<CanvasDomInsertResult> {
     return this.enqueue(id, async () => {
@@ -499,19 +614,27 @@ export class CanvasDocumentService {
         await this.files.writeDiagnostics(workspace, id, revision, candidate.diagnostics)
         signal.throwIfAborted()
         this.manager.commitCanvas(id, {
-          ...head, baseRevision, revision, sha256, cursor: head.cursor + 1, tip: head.cursor + 1,
-          step: { before: baseRevision, after: revision }, receipt: { commandId, hash: fingerprint }
+          ...head,
+          baseRevision,
+          revision,
+          sha256,
+          cursor: head.cursor + 1,
+          tip: head.cursor + 1,
+          step: { before: baseRevision, after: revision },
+          receipt: { commandId, hash: fingerprint }
         })
       } catch (error) {
         const latest = this.sessions.canvasHead(id)
         if (!latest || latest.revision < revision) {
           await Promise.allSettled([
-            this.files.discardRevision(workspace, id, revision), this.files.discardDiagnostics(workspace, id, revision)
+            this.files.discardRevision(workspace, id, revision),
+            this.files.discardDiagnostics(workspace, id, revision)
           ])
         }
         if (latest && latest.revision !== baseRevision) {
           const committed = this.sessions.canvasReceipt(id, commandId)
-          if (committed?.hash === fingerprint) return { status: "inserted", revision: committed.revision }
+          if (committed?.hash === fingerprint)
+            return { status: "inserted", revision: committed.revision }
           return { status: "conflict", revision: latest.revision }
         }
         throw error
@@ -576,7 +699,8 @@ export class CanvasDocumentService {
       this.assertEditable(id, true)
       const { workspace, head } = this.current(id)
       const destination = await realpath(target)
-      if (destination === workspace || isSameGitWorkspacePath(destination, workspace)) return this.manager.get(id)
+      if (destination === workspace || isSameGitWorkspacePath(destination, workspace))
+        return this.manager.get(id)
       this.workspaces?.assertArtifactDirectories(destination, id, true)
       await this.project(id)
       await this.files.copy(workspace, destination, id)
@@ -597,7 +721,8 @@ export class CanvasDocumentService {
         const commit: CanvasCommit = {
           ...head,
           baseRevision: head.revision,
-          oldWorkspace: workspace, retainOldWorkspace
+          oldWorkspace: workspace,
+          retainOldWorkspace
         }
         this.assertEditable(id, true)
         snapshot = this.manager.commitCanvas(id, commit, destination, workspacePolicyVersion)

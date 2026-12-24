@@ -10,6 +10,7 @@ import {
   type RequirementDesignEntry
 } from "@/lib/requirement-design-entry"
 import type { DesignRequirementWorkspace, DesignSessionSnapshot } from "../../../../shared/managed-design-session"
+import { guardDesignNavigation } from "./use-design-workspace-controller"
 import { getDesignSessionClient } from "./session-client"
 import { canUseCanvasAttachments } from "./can-use-canvas-attachments"
 import type { FileAttachment, SessionMeta } from "./types"
@@ -26,6 +27,7 @@ export type ActiveRequirementDesignEntry = RequirementDesignEntry & {
 type CreateRequirementSession = (
   meta?: Partial<SessionMeta>,
   options?: {
+    groupId?: string | null
     designSystemId?: string | null
     initialInputValue?: string
     initialAttachedFiles?: FileAttachment[]
@@ -165,7 +167,6 @@ export function useRequirementDesignEntry({
     const entries = navigation.entries
     const version = ++navigationVersion.current
     const isCurrent = () => version === navigationVersion.current
-    setRequirementNavigation(null)
     const client = getDesignSessionClient()
 
     async function prepareExisting(snapshot: DesignSessionSnapshot, requirementWorkspace: DesignRequirementWorkspace) {
@@ -196,6 +197,9 @@ export function useRequirementDesignEntry({
     void (async () => {
       const readyEntries: ActiveRequirementDesignEntry[] = []
       try {
+        const pending = () => isCurrent() && useRequirementProductStore.getState().navigation === navigation
+        if (!await guardDesignNavigation(() => setRequirementNavigation(null), pending)) return
+        if (!isCurrent()) return
         if (!entries.length) {
           const { sessionId, requirementWorkspace } = navigation
           if (!sessionId) return
@@ -245,6 +249,7 @@ export function useRequirementDesignEntry({
             const snapshot = await createSession(
               { title: entry.functionName?.trim() || "需求原型" },
               {
+                groupId: navigation.groupId ?? null,
                 designSystemId: entry.designSystemId ?? null,
                 initialInputValue: entry.prompt,
                 initialAttachedFiles: requirementAttachments,
@@ -296,8 +301,8 @@ export function useRequirementDesignEntry({
           return
         }
         await storeRequirementDesignEntries(readyEntries.slice(1).filter((entry) => !entry.preserveDesignWorkspace))
-        if (!(await openSession(activeEntry.htmlId, isCurrent))) return
         await onEntryChange(activeEntry)
+        if (isCurrent()) await openSession(activeEntry.htmlId, isCurrent)
       } catch (error) {
         await storeRequirementDesignEntries(readyEntries.filter((entry) => !entry.preserveDesignWorkspace)).catch(console.error)
         if (isCurrent()) {

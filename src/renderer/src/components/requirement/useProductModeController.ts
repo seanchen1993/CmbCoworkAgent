@@ -5,76 +5,65 @@ import {
   setRequirementNavigation,
   useRequirementProductStore
 } from "@/lib/requirement-product-store"
+import { guardDesignNavigation } from "../design/use-design-workspace-controller"
 
 type ProductModeTab = "design" | "requirements"
 
 type ProductModeState = {
   activeModeTab: ProductModeTab
   productEntryKey: number
-  openDesignGallery: boolean
   productNavigationVisible: boolean
   setProductNavigationVisible: (visible: boolean) => void
   selectProductModeTab: (tab: ProductModeTab) => void
 }
 
-export const useProductModeController = create<ProductModeState>((set) => ({
+export const useProductModeController = create<ProductModeState>((set, get) => ({
   activeModeTab: "requirements",
   productEntryKey: 0,
-  openDesignGallery: false,
   productNavigationVisible: true,
   setProductNavigationVisible: (visible) => set({ productNavigationVisible: visible }),
-  selectProductModeTab: (tab) => {
-    if (tab === "requirements") setRequirementNavigation(null)
-    set((state) => ({
-      activeModeTab: tab,
-      productNavigationVisible: true,
-      openDesignGallery: tab === "design" ? true : state.openDesignGallery,
-      productEntryKey: tab === "requirements" ? state.productEntryKey + 1 : state.productEntryKey
-    }))
+  selectProductModeTab: tab => {
+    if (get().activeModeTab === tab) return
+    if (tab === "requirements") return openProductRequirementHistory()
+    activateDesignTab()
   }
 }))
 
-export function openProductRequirementHistory(): void {
-  const wasHydrated = useRequirementProductStore.getState().hydrated
-  initializeRequirementProductState()
-  if (wasHydrated) setRequirementNavigation(null)
-  useProductModeController.setState((state) => ({
-    activeModeTab: "requirements",
-    productNavigationVisible: true,
-    productEntryKey: state.productEntryKey + 1
-  }))
+export function activateDesignTab() {
+  useProductModeController.setState({ productNavigationVisible: true, activeModeTab: "design" })
   useAppStore.getState().setMainView("design")
 }
 
-const unsubscribeApp = useAppStore.subscribe((state, previous) => {
-  if (state.designMarketCreateNonce === previous.designMarketCreateNonce) return
-  useProductModeController.setState({
-    productNavigationVisible: false,
-    openDesignGallery: false,
-    activeModeTab: "design"
-  })
-})
-
-const unsubscribeNavigation = useRequirementProductStore.subscribe((state, previous) => {
-  if (state.navigation === previous.navigation) return
-  if (state.navigation?.target === "design") {
-    useProductModeController.setState({
-      productNavigationVisible: false,
-      openDesignGallery: false,
-      activeModeTab: "design"
-    })
-    useAppStore.getState().setMainView("design")
-  } else if (state.navigation?.target === "requirement" || state.navigation?.target === "remote") {
-    useProductModeController.setState((current) => ({
-      productNavigationVisible: false,
+export function openProductRequirementHistory(): void {
+  void guardDesignNavigation(() => {
+    const wasHydrated = useRequirementProductStore.getState().hydrated
+    initializeRequirementProductState()
+    if (wasHydrated) setRequirementNavigation(null)
+    useProductModeController.setState(state => ({
       activeModeTab: "requirements",
-      productEntryKey: current.productEntryKey + 1
+      productNavigationVisible: true,
+      productEntryKey: state.productEntryKey + 1
     }))
     useAppStore.getState().setMainView("design")
+  })
+}
+
+const unsubscribeNavigation = useRequirementProductStore.subscribe((state, previous) => {
+  const navigation = state.navigation
+  if (navigation === previous.navigation) return
+  if (navigation?.target === "design") {
+    // The entry hook guards the current editor before consuming this intent.
+    activateDesignTab()
+  } else if (navigation?.target === "requirement" || navigation?.target === "remote") {
+    const current = () => useRequirementProductStore.getState().navigation === navigation
+    void guardDesignNavigation(() => {
+      useProductModeController.setState(state => ({
+        productNavigationVisible: false, activeModeTab: "requirements",
+        productEntryKey: state.productEntryKey + 1
+      }))
+      useAppStore.getState().setMainView("design")
+    }, current).then(accepted => { if (!accepted && current()) setRequirementNavigation(null) })
   }
 })
 
-import.meta.hot?.dispose(() => {
-  unsubscribeApp()
-  unsubscribeNavigation()
-})
+import.meta.hot?.dispose(unsubscribeNavigation)

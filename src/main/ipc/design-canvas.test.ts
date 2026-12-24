@@ -10,11 +10,132 @@ vi.mock("electron", () => ({
 }))
 import { CANVAS_API, type CanvasEditorChange } from "../../shared/design-canvas"
 import { DesignCanvasController, normalizeCanvasBounds, registerDesignCanvasHandlers } from "./design-canvas"
+import { CanvasFigImporter } from "../services/design/canvas/fig-import"
+import { CanvasPixsoImporter } from "../services/design/canvas/pixso-import"
 import { CanvasDomImporter } from "../services/design/canvas/dom-import"
 import { createCanvasThemeSnapshot } from "../../renderer/src/lib/design-canvas-theme"
 import { getThemeDefinition } from "../../renderer/src/lib/theme-registry"
 
 describe("canvas IPC", () => {
+  function creationFixture() {
+    const sender = { id: 9, mainFrame: {}, isDestroyed: () => false, on: vi.fn(), once: vi.fn(), send: vi.fn(),
+      owner: { webContents: undefined as unknown, isDestroyed: () => false } }
+    sender.owner.webContents = sender
+    const system = { id: "system", name: "Library", description: "Theme", path: "/system" }
+    const occupied = new Set<string>()
+    const create = vi.fn().mockImplementation(async ({ groupId, requestId }) => {
+      expect(occupied.has(groupId)).toBe(true)
+      return { id: requestId, meta: { groupId } }
+    })
+    const controller = registerDesignCanvasHandlers({
+      documents: { create } as never, host: {} as never, workspace: () => process.cwd(), canOpen: () => true,
+      resolveDesignSystem: id => id === system.id ? system : undefined,
+      readSessionGroup: () => "other",
+      async withGroupCreation(id, work) {
+        if (id !== "group" && id !== "other") throw new Error("分组不存在")
+        occupied.add(id)
+        try { return await work() } finally { occupied.delete(id) }
+      }
+    })
+    const invoke = (channel: string, input: unknown) => handlers.get(channel)!({ sender, senderFrame: sender.mainFrame }, input)
+    const options = { groupId: "group", initialSettings: { memoryEnabled: true }, preferredModelId: "model", designSystemId: "system" }
+    return { create, invoke, controller, options, system, occupied }
+  }
+
+  it("validates the group and resolves blank canvas defaults without requiring a model", async () => {
+    const { create, invoke, options, system } = creationFixture()
+    const request = { ...options, requestId: "blank", workspaceParentPath: process.cwd() }
+    await expect(invoke(CANVAS_API.create, { ...request, groupId: "gone" })).rejects.toThrow("不存在")
+    await expect(invoke(CANVAS_API.create, { ...request, designSystemId: "gone" })).rejects.toThrow("设计系统不可用")
+    expect(create).not.toHaveBeenCalled()
+    await invoke(CANVAS_API.create, request)
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      groupId: "group", initialSettings: options.initialSettings, preferredModelId: "model",
+      workspaceParentPath: request.workspaceParentPath, designSystem: system
+    }))
+    await invoke(CANVAS_API.create, { ...request, requestId: "offline", preferredModelId: undefined })
+    expect(create.mock.lastCall?.[0].preferredModelId).toBeUndefined()
+  })
+
+  it.each(["fig", "pixso"])("binds the %s job to the group, settings, system and model at commit", async kind => {
+    const { create, invoke, options, system } = creationFixture()
+    const workspace = process.cwd()
+    const decoded = { scene: "{}", pages: [], diagnostics: [] }
+    const job = { owner: 9, defaultTitle: "Import", abort: new AbortController(), expiry: setTimeout(() => {}, 60_000).unref() }
+    // Only the decoder is bypassed. Keep the actual job ownership, commit and receipt checks.
+    const fig = vi.spyOn(CanvasFigImporter.prototype, "stageFigImport").mockImplementation(async function (this: CanvasFigImporter) {
+      this["jobs"].set("job", { ...job, workspace, decoded })
+      return null
+    })
+    const pixso = vi.spyOn(CanvasPixsoImporter.prototype, "stage").mockImplementation(async function (this: CanvasPixsoImporter) {
+      this["jobs"].set("job", { ...job, target: { mode: "new" }, data: { workspace, decoded },
+        pages: [{ id: "page", hasRoots: true }] })
+      return null
+    })
+    try {
+      await invoke(kind === "fig" ? CANVAS_API.stageImport : CANVAS_API.stagePixsoImport, { requestId: "job", mode: "new" })
+      const channel = kind === "fig" ? CANVAS_API.commitImport : CANVAS_API.commitPixsoImport
+      const commit = (extra = {}) => invoke(channel, { ...options, mode: "new", jobId: "job", commandId: "confirm", ...extra })
+      await expect(commit({ groupId: "missing" })).rejects.toThrow("不存在")
+      const result = await commit()
+      expect(await commit()).toEqual(result)
+      for (const patch of [{ groupId: "other" }, { initialSettings: {} }, { preferredModelId: "new" }, { designSystemId: null }])
+        await expect(commit(patch)).rejects.toThrow("已绑定")
+      expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        groupId: options.groupId, initialSettings: options.initialSettings, preferredModelId: "model",
+        designSystem: system, workspaceParentPath: workspace
+      }))
+    } finally {
+      clearTimeout(job.expiry)
+      fig.mockRestore()
+      pixso.mockRestore()
+    }
+  })
+
+  it("holds one group through all DOM split batches and resumes only unfinished batches with the same target", async () => {
+    const { create, invoke, controller, options, system, occupied } = creationFixture()
+    const timer = setTimeout(() => {}, 60_000).unref()
+    const stage = vi.spyOn(CanvasDomImporter.prototype, "stage").mockImplementation(async function (this: CanvasDomImporter) {
+      const abort = new AbortController()
+      const ready = { compiled: { scene: {} as never, diagnostics: [], artboardId: "board" } }
+      this["jobs"].set("split", { owner: 9, workspace: process.cwd(), title: "Page", source: "url", timer, abort, ready })
+      const batch = async () => {
+        expect(occupied.has("group")).toBe(true)
+        return ready
+      }
+      this["selectedBoards"] = async () => ({ signal: abort.signal, batches: [batch, batch] })
+      return { status: "cancelled" as const }
+    })
+    try {
+      await invoke(CANVAS_API.stageDomImport, { requestId: "split", targetSessionId: "ds_source", source: { type: "url" } })
+      const submit = (patch = {}) => invoke(CANVAS_API.commitDomImport, {
+        ...options, jobId: "split", commandId: "commit", mode: "new", selections: [{ jobId: "split", ids: ["a", "b"] }], ...patch
+      })
+      await expect(submit({ groupId: "gone" })).rejects.toThrow("不存在")
+      create.mockResolvedValueOnce({ id: "first", meta: { groupId: "group" } })
+        .mockRejectedValueOnce(new Error("disk busy"))
+      await expect(submit()).rejects.toThrow("已保存 1 份")
+      expect(occupied.size).toBe(0)
+      await expect(submit({ groupId: "other" })).rejects.toThrow("保持原选择")
+      await expect(submit({ initialSettings: {} })).rejects.toThrow("保持原选择")
+      const result = await submit()
+      expect(result).toMatchObject({ status: "created", session: { id: "first", meta: { groupId: "group" } },
+        additionalSessions: [{ meta: { groupId: "group" } }] })
+      expect(await submit()).toEqual(result)
+      await expect(submit({ groupId: "other" })).rejects.toThrow("参数不同")
+      expect(create).toHaveBeenCalledTimes(3)
+      expect(create.mock.calls[1][0].requestId).toBe(create.mock.calls[2][0].requestId)
+      for (const [input] of create.mock.calls) {
+        expect(input).toMatchObject({ groupId: options.groupId, preferredModelId: "model",
+          initialSettings: options.initialSettings, designSystem: system })
+      }
+    } finally {
+      clearTimeout(timer)
+      stage.mockRestore()
+      await controller.shutdownDomImports()
+    }
+  })
+
   it("creates another canvas only for split inserts that run out of space", async () => {
     const create = vi.fn().mockResolvedValue({ id: "ds_new" })
     const workspace = process.cwd()
@@ -22,6 +143,8 @@ describe("canvas IPC", () => {
       documents: { create } as never,
       host: {} as never,
       workspace: () => workspace,
+      readSessionGroup: () => "source-group",
+      withGroupCreation: (_id, work) => work(),
       canOpen: (owner, id) => owner === 9 && id === "ds_allowed"
     })
     const sender = {
@@ -49,7 +172,7 @@ describe("canvas IPC", () => {
       await expect(submit(false)).rejects.toThrow("画布节点数量超出限制")
       expect(create).not.toHaveBeenCalled()
       await expect(submit(true)).resolves.toEqual({ status: "created", session: { id: "ds_new" } })
-      expect(create).toHaveBeenCalledOnce()
+      expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ groupId: "source-group" }))
     } finally {
       commit.mockRestore()
       insert.mockRestore()
@@ -159,6 +282,8 @@ describe("canvas IPC", () => {
       documents: documents as never,
       host: host as never,
       workspace: () => "/local",
+      readSessionGroup: () => null,
+      withGroupCreation: (_id, work) => work(),
       resolveDesignSystem: (id) => id === "fixture-system"
         ? { id, name: "Fixture", description: "", category: "Test", path: "/systems/fixture" }
         : undefined,

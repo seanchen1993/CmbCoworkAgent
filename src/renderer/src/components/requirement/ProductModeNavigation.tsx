@@ -65,7 +65,7 @@ export function ProductModeNavigation({
   }
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-2 px-5 pt-3 lg:px-7">
+    <div className={cn("flex shrink-0 items-center gap-2 px-5 lg:px-7", activeTab === "design" ? "h-11 border-b" : "flex-wrap pt-3")}>
       <div className="flex h-8 items-stretch gap-5 border-b border-border/70">
         {[
           { value: "requirements" as const, label: "需求特性" },

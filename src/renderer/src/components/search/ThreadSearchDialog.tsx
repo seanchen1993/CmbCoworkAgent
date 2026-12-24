@@ -88,7 +88,7 @@ function compareResults(a: ThreadSearchResult, b: ThreadSearchResult) {
   return Number(b.matchedBy === "title") - Number(a.matchedBy === "title") || b.frozenUpdatedAt - a.frozenUpdatedAt || (a.threadId === b.threadId ? 0 : a.threadId < b.threadId ? 1 : -1)
 }
 
-export function ThreadSearchDialog({ activateChat }: { activateChat: () => void }) {
+export function ThreadSearchDialog({ activateChat, focusDesignSearch }: { activateChat: () => void; focusDesignSearch?: () => void }) {
   const { open, openingVersion, failure, origin } = useThreadSearch()
   const currentThreadId = useAppStore((state) => state.currentThreadId)
   const thread = useAppStore((state) =>
@@ -150,7 +150,7 @@ export function ThreadSearchDialog({ activateChat }: { activateChat: () => void 
   }, [open, openingVersion])
 
   useEffect(() => {
-    if (!threadSearchEnabled) return
+    if (!threadSearchEnabled && !focusDesignSearch) return
     const shortcut = (event: KeyboardEvent) => {
       if (
         (event.ctrlKey || event.metaKey) &&
@@ -162,12 +162,13 @@ export function ThreadSearchDialog({ activateChat }: { activateChat: () => void 
         event.preventDefault()
         event.stopImmediatePropagation()
         if (!useThreadSearch.getState().open && hasOpenModalDialog()) return
-        openForCurrentView()
+        if (focusDesignSearch) focusDesignSearch()
+        else openForCurrentView()
       }
     }
     window.addEventListener("keydown", shortcut, true)
     return () => window.removeEventListener("keydown", shortcut, true)
-  }, [])
+  }, [focusDesignSearch])
 
   useEffect(() => {
     if (!open || !query.trim()) return

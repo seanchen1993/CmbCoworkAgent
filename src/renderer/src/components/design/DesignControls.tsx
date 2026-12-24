@@ -8,7 +8,7 @@ import {
   Globe,
   Key,
   LayoutTemplate,
-  PenLine,
+  PenLine, PenTool, Figma, Archive,
   Plus
 } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -47,26 +47,28 @@ export function DesignOutputSelector({
   )
 }
 
-export function EmptyState() {
+export function EmptyState({ mode = "html" }: { mode?: DesignOutputMode }) {
   return (
     <div className="design-welcome-header">
       <span className="design-welcome-icon" aria-hidden="true">
         <PenLine size={22} />
       </span>
       <h2>想设计什么？</h2>
-      <p>描述你的想法，或导入一个现有页面，我们从这里开始。</p>
+      <p>{mode === "vector" ? "描述需求让 AI 生成矢量图，或直接开始绘制。" : "描述你的想法，或直接打开画布绘制。"}</p>
     </div>
   )
 }
 
 export function DesignStartActions({
-  onSelectTemplate,
-  templateSelected,
-  templateDisabled,
-  onAttachCode,
-  onImportUrl,
-  onImportHtml
+  mode = "html", onCreateCanvas, canvasBusy, onImportFig, onImportPixso, disabled,
+  onSelectTemplate, templateSelected, templateDisabled, onAttachCode, onImportUrl, onImportHtml
 }: {
+  mode?: DesignOutputMode
+  onCreateCanvas: () => void
+  canvasBusy?: boolean
+  onImportFig: () => void
+  onImportPixso: () => void
+  disabled?: boolean
   onSelectTemplate: () => void
   templateSelected: boolean
   templateDisabled: boolean
@@ -74,17 +76,23 @@ export function DesignStartActions({
   onImportUrl: () => void
   onImportHtml: () => void
 }) {
+  const vector = mode === "vector"
+  const busy = disabled || canvasBusy
   return (
     <div role="group" aria-label="设计开始方式" className="design-start-actions">
-      <ContextCard
-        icon={<LayoutTemplate size={14} />}
-        label={templateSelected ? "更换模板" : "选择模板"}
-        onClick={onSelectTemplate}
-        disabled={templateDisabled}
-      />
-      <ContextCard icon={<Globe size={14} />} label="从网页导入" onClick={onImportUrl} />
-      <ContextCard icon={<FileCode2 size={14} />} label="导入 HTML / ZIP" onClick={onImportHtml} />
-      <ContextCard icon={<FolderCode size={14} />} label="关联代码" onClick={onAttachCode} />
+      <button type="button" className="design-start-action" disabled={busy} onClick={onCreateCanvas}
+        style={{ color: "var(--primary)", borderColor: "var(--primary)", background: "color-mix(in srgb, var(--primary) 8%, transparent)" }}
+        title="直接打开矢量画板绘制，无需提示词">
+        <PenTool size={14} />{canvasBusy ? "正在打开画布…" : "新建空白画布"}
+      </button>
+      {vector ? <>
+        <ContextCard icon={<Figma size={14} />} label="导入 .fig" onClick={onImportFig} disabled={busy} />
+        <ContextCard icon={<Archive size={14} />} label="导入 Pixso" onClick={onImportPixso} disabled={busy} />
+      </> : <ContextCard icon={<LayoutTemplate size={14} />} label={templateSelected ? "更换模板" : "选择模板"}
+        onClick={onSelectTemplate} disabled={busy || templateDisabled} />}
+      <ContextCard icon={<Globe size={14} />} label={vector ? "从网页导入画板" : "从网页导入"} onClick={onImportUrl} disabled={busy} />
+      <ContextCard icon={<FileCode2 size={14} />} label={vector ? "HTML / ZIP 转画板" : "导入 HTML / ZIP"} onClick={onImportHtml} disabled={busy} />
+      {!vector && <ContextCard icon={<FolderCode size={14} />} label="关联代码" onClick={onAttachCode} disabled={busy} />}
     </div>
   )
 }

@@ -16,7 +16,6 @@ export function ProductModeView(): React.JSX.Element {
   const {
     activeModeTab,
     productEntryKey,
-    openDesignGallery,
     productNavigationVisible,
     setProductNavigationVisible,
     selectProductModeTab
@@ -25,7 +24,7 @@ export function ProductModeView(): React.JSX.Element {
   return (
     <div className="relative flex flex-1 overflow-hidden bg-grid-subtle">
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        {productNavigationVisible && (
+        {(activeModeTab === "design" || productNavigationVisible) && (
           <ProductModeNavigation activeTab={activeModeTab} onTabChange={selectProductModeTab} />
         )}
         <Suspense
@@ -42,10 +41,7 @@ export function ProductModeView(): React.JSX.Element {
               onListVisibilityChange={setProductNavigationVisible}
             />
           ) : (
-            <DesignModeEntryView
-              initialScreen={openDesignGallery ? "gallery" : "restore"}
-              onListVisibilityChange={setProductNavigationVisible}
-            />
+            <DesignModeEntryView />
           )}
         </Suspense>
       </main>

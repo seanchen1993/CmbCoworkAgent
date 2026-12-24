@@ -6,6 +6,8 @@ import path from "node:path"
 import { createServer, type Server } from "node:http"
 import { once } from "node:events"
 import { build } from "esbuild"
+import { buildDesignPreload, designElectronEnv } from "./support/design-electron"
+import { createDesignState, type DesignSessionSnapshot } from "../src/shared/managed-design-session"
 import { _electron as electron, type ElectronApplication } from "playwright"
 import type {
   DesignImportProgress,
@@ -15,6 +17,11 @@ import type {
 
 type CaptureTestGlobal = typeof globalThis & {
   captureTest: {
+    service: import("../src/main/services/design/url-import-service").DesignUrlImportService
+    shortBudget: import("../src/main/services/design/url-import-service").DesignUrlImportService
+    record: typeof import("../src/main/services/design/interaction-recording").controlDesignFrameInteractionRecording
+    profile: import("electron").Session
+    defaultSession: import("electron").Session
     current: import("electron").BrowserWindow
     validate: (file: string, signal: AbortSignal) => Promise<void>
     progress: Array<DesignImportProgress & { time: number }>
@@ -33,7 +40,7 @@ let blockedProbeRequests = 0
 const cacheRequests = new Map<string, number>()
 let recoverCached404 = false
 let application: ElectronApplication | undefined
-const listen = async (server: Server) => {
+const listen = async (server: Server): Promise<string> => {
   server.listen(0, "127.0.0.1")
   await once(server, "listening")
   return `http://127.0.0.1:${(server.address() as { port: number }).port}`
@@ -256,14 +263,22 @@ const website = createServer((request, response) => {
     </script></body></html>`)
 })
 try {
-  assetsOrigin = await listen(assets)
-  origin = await listen(website)
+  const preload = path.join(bundleDirectory, "preload.cjs")
+  const shell = path.join(bundleDirectory, "workspace.html")
+  await buildDesignPreload(preload)
+  await fs.writeFile(shell, "<!doctype html><title>URL workspace</title>")
   const main = path.join(bundleDirectory, "main.cjs")
   await build({
     stdin: {
       resolveDir: root,
       contents: `
-    import { app, BrowserWindow, session } from 'electron';
+    import { app, BrowserWindow, session, ipcMain } from 'electron';
+    import { DatabaseSync } from 'node:sqlite';
+    import { readFileSync } from 'node:fs';
+    import { NativeSqliteAdapter } from './src/main/db/native-sqlite-adapter';
+    import { DesignSessionStore } from './src/main/services/design/session-store';
+    import { DesignRunManager } from './src/main/services/design/run-manager';
+    import { registerDesignUrlImportHandlers } from './src/main/ipc/design-url-import';
     import { DesignUrlImportService, validateCapturedArtifact } from './src/main/services/design/url-import-service';
     import { captureDesignPage } from './src/main/services/design/page-capture';
     import { localizeCaptureAssets } from './src/main/services/design/capture-assets';
@@ -271,7 +286,24 @@ try {
     import { getBuiltinBrowserSession } from './src/main/browser/core/browser-profile-session';
     import { setGlobalBrowserService } from './src/main/browser/core/browser-service-registry';
     app.setPath('userData', process.env.DESIGN_URL_TEST_PROFILE);
-    app.whenReady().then(() => {
+    app.whenReady().then(async () => {
+      const workspace = ${JSON.stringify(temporary)};
+      const store = new DesignSessionStore(new NativeSqliteAdapter(new DatabaseSync(":memory:")));
+      const manager = new DesignRunManager(store, { execute: async () => {}, abort() {}, finalize: x => x, publish() {} });
+      const owner = new BrowserWindow({ show: false, webPreferences: {
+        preload: ${JSON.stringify(preload)}, contextIsolation: true, sandbox: true
+      }});
+      ipcMain.handle("design:sessions-list", () => manager.list());
+      ipcMain.handle("design:group-create", (_, input) => manager.createGroup(input));
+      registerDesignUrlImportHandlers(() => workspace, (_, commit, capture) => {
+        if (commit.mode !== "create" || !capture.editingPath || !capture.baseline ||
+          commit.seed.state.artifactPath !== capture.editingPath) throw new Error("缺少网页原始导入基线");
+        return manager.create({ ...commit.seed, groupId: commit.groupId, initialSettings: commit.initialSettings,
+          state: { ...commit.seed.state, html: readFileSync(capture.editingPath, "utf8") }
+        }, false, undefined, { kind: "webpage", generationScope: "delta", baseline: capture.baseline,
+          importedAt: new Date().toISOString(), messageBoundary: 0 });
+      }, win => win === owner);
+      await owner.loadFile(${JSON.stringify(shell)});
       const current = new BrowserWindow({show:false,webPreferences:{session:getBuiltinBrowserSession(),backgroundThrottling:false,contextIsolation:true,nodeIntegration:false,sandbox:true}});
       current.loadURL('about:blank');
       setGlobalBrowserService({getWebContents:()=>current.webContents});
@@ -282,7 +314,7 @@ try {
         validate: validateCapturedArtifact,
         fetch: (url, init) => profile.fetch(url, init)
       });
-      globalThis.captureTest={service:new DesignUrlImportService(),shortBudget,validate:validateCapturedArtifact,record:controlDesignFrameInteractionRecording,current,profile,defaultSession:session.defaultSession,progress:[]};
+      globalThis.captureTest={owner,service:new DesignUrlImportService(),shortBudget,validate:validateCapturedArtifact,record:controlDesignFrameInteractionRecording,current,profile,defaultSession:session.defaultSession,progress:[]};
     });
   `
     },
@@ -301,8 +333,9 @@ try {
           "node_modules/electron/dist",
           process.platform === "win32" ? "electron.exe" : "electron"
         )
-  const environment = { ...process.env, DESIGN_URL_TEST_PROFILE: path.join(temporary, "profile") }
-  delete environment.ELECTRON_RUN_AS_NODE
+  assetsOrigin = await listen(assets)
+  origin = await listen(website)
+  const environment = { ...designElectronEnv(), DESIGN_URL_TEST_PROFILE: path.join(temporary, "profile") }
   console.log("Starting Electron capture integration")
   application = await electron.launch({
     executablePath,
@@ -311,17 +344,17 @@ try {
     timeout: 20_000
   })
   await application.evaluate(async () => {
-    while (!(globalThis as any).captureTest) await new Promise((resolve) => setTimeout(resolve, 10))
+    while (!(globalThis as CaptureTestGlobal).captureTest) await new Promise((resolve) => setTimeout(resolve, 10))
   })
   const run = async (
     name: string,
     extra: Partial<DesignImportRequest> = {},
     service: "service" | "shortBudget" = "service"
-  ) =>
+  ): Promise<DesignImportResult> =>
     application!.evaluate(
       async (_electron, { request, service }) => {
-        const test = (globalThis as any).captureTest
-        return test[service].run(11, request, (event: object) =>
+        const test = (globalThis as CaptureTestGlobal).captureTest
+        return test[service].run(11, request, (event: DesignImportProgress) =>
           test.progress.push({ ...event, time: Date.now() })
         )
       },
@@ -329,25 +362,94 @@ try {
         service,
         request: {
           requestId: name,
-          source: "url",
+          source: "url" as const,
           url: `${origin}/private?secret=not-in-manifest`,
           workspacePath: temporary,
           ...extra
         }
       }
     ) as Promise<DesignImportResult>
-  const finish = (requestId: string, keep = true, service: "service" | "shortBudget" = "service") =>
+  const finish = (requestId: string, keep = true, service: "service" | "shortBudget" = "service"): Promise<boolean> =>
     application!.evaluate(
       async (_electron, data) =>
-        (globalThis as any).captureTest[data.service].finish(11, data.requestId, data.keep),
+        (globalThis as CaptureTestGlobal).captureTest[data.service].finish(11, data.requestId, data.keep),
       { requestId, keep, service }
     )
 
-  const cacheAsset = (name: string) => `${origin}/capture-cache/${name}.svg`
-  const requestsFor = (name: string) => cacheRequests.get(`/capture-cache/${name}.svg`) ?? 0
-  const cacheStatus = (url: string, cache: RequestCache) =>
+  const owner = application.windows().find((page) => page.url().endsWith("/workspace.html"))
+  assert.ok(owner)
+  const groupId = await owner.evaluate(
+    async () => (await window.api.design.sessions.createGroup!({ title: "网页设计" })).id
+  )
+  const id = "ds_cafefeed"
+  const capture = (requestId: string): Promise<DesignImportResult> =>
+    owner.evaluate(
+      ({ requestId, url }) => window.api.design.importFromUrl({ requestId, source: "url", url }),
+      { requestId, url: origin + "/live" }
+    )
+  const countSessions = (): Promise<number> =>
+    owner.evaluate(async () => (await window.api.design.sessions.list()).length)
+  const discarded = await capture("discarded-draft")
+  assert.equal(discarded.success, true, JSON.stringify(discarded))
+  assert.equal(await countSessions(), 0)
+  await owner.evaluate(() => window.api.design.cancelUrlImport("discarded-draft"))
+  assert.equal(await countSessions(), 0)
+  await assert.rejects(fs.access(discarded.artifactPath!))
+  const staged = await capture("grouped-draft")
+  assert.equal(staged.success, true, JSON.stringify(staged))
+  const prepared = await owner.evaluate(
+    (id) => window.api.design.prepareUrlImportForEditing("grouped-draft", id),
+    id
+  )
+  assert.ok(prepared.success && prepared.artifactPath, JSON.stringify(prepared))
+  assert.equal(await countSessions(), 0)
+  const commit = (target: string | null): Promise<DesignSessionSnapshot> =>
+    owner.evaluate(
+      ({ target, seed }) =>
+        window.api.design.commitUrlImport("grouped-draft", {
+          mode: "create",
+          seed,
+          groupId: target,
+          initialSettings: { memoryEnabled: true, outputStyle: "concise" }
+        }),
+      {
+        target,
+        seed: {
+          id,
+          workspacePath: temporary,
+          meta: {
+            id,
+            title: "网页设计稿",
+            kind: "import_url" as const,
+            createdAt: 1,
+            updatedAt: 1,
+            designSystemId: "brand"
+          },
+          state: {
+            ...createDesignState(),
+            selectedModelId: "builtin:test",
+            selectedDesignSystemId: "brand",
+            artifactPath: prepared.artifactPath!
+          }
+        }
+      }
+    )
+  const imported = await commit(groupId)
+  assert.equal(imported.meta.groupId, groupId)
+  assert.equal(imported.state.selectedModelId, "builtin:test")
+  assert.equal(imported.state.selectedDesignSystemId, "brand")
+  assert.equal(imported.settings?.outputStyle, "concise")
+  assert.match(imported.state.html, /LIVE_CONTENT/)
+  assert.equal((await commit(groupId)).id, id)
+  await assert.rejects(commit(null), /已绑定其他创建参数/)
+  assert.equal(await countSessions(), 1)
+  console.log("PASS cancellation without ghost sessions, grouped URL adoption and replay isolation")
+
+  const cacheAsset = (name: string): string => `${origin}/capture-cache/${name}.svg`
+  const requestsFor = (name: string): number => cacheRequests.get(`/capture-cache/${name}.svg`) ?? 0
+  const cacheStatus = (url: string, cache: RequestCache): Promise<number> =>
     application!.evaluate(async (_electron, { url, cache }) => {
-      const test = (globalThis as any).captureTest
+      const test = (globalThis as CaptureTestGlobal).captureTest
       const response = await test.profile.fetch(url, { cache, credentials: "include" })
       await response.arrayBuffer()
       return response.status
@@ -533,7 +635,7 @@ try {
   assert.ok(login.screenshotDataUrl)
   console.log("PASS login page requires user action")
   await application.evaluate(async (_electron, url) => {
-    const test = (globalThis as any).captureTest
+    const test = (globalThis as CaptureTestGlobal).captureTest
     await test.defaultSession.cookies.set({ url, name: "auth", value: "wrong-profile" })
     await test.current.webContents.loadURL(url + "/login")
   }, origin)
@@ -557,7 +659,7 @@ try {
   )
 
   const before = await application.evaluate(() =>
-    (globalThis as any).captureTest.current.webContents.getURL()
+    (globalThis as CaptureTestGlobal).captureTest.current.webContents.getURL()
   )
   assert.equal(
     before,
@@ -565,7 +667,7 @@ try {
     "background capture must preserve the user's current page"
   )
   await application.evaluate(async (_electron, url) => {
-    await (globalThis as any).captureTest.current.webContents.loadURL(url)
+    await (globalThis as CaptureTestGlobal).captureTest.current.webContents.loadURL(url)
   }, origin + "/session")
   const current = await run("current-page", { source: "current-browser" })
   assert.equal(current.success, true, JSON.stringify(current))
@@ -615,11 +717,12 @@ try {
   console.log("PASS live current-page capture uses the shorter settling window")
 
   await application.evaluate(async (_electron, url) => {
-    const test = (globalThis as any).captureTest
+    const test = (globalThis as CaptureTestGlobal).captureTest
     await test.current.loadURL(url)
     await test.record(test.current.webContents, "start")
   }, origin + "/interactive")
-  const interactivePage = await application.firstWindow()
+  const interactivePage = application.windows().find(page => page.url() === origin + "/interactive")
+  assert.ok(interactivePage)
   await interactivePage.click("#toggle")
   await interactivePage.waitForTimeout(400)
   for (const selector of ["#frame-combo", "#frame-combo", "#frame-open", "#frame-close"]) {
@@ -629,7 +732,7 @@ try {
   await interactivePage.click("#toggle")
   await interactivePage.waitForTimeout(400)
   const recordingStatus = await application.evaluate(async () => {
-    const test = (globalThis as any).captureTest
+    const test = (globalThis as CaptureTestGlobal).captureTest
     return test.record(test.current.webContents, "status")
   })
   assert.equal(recordingStatus.count, 6)
@@ -683,17 +786,17 @@ try {
   const pending = run("cancel-test", { url: origin + "/slow" })
   await new Promise((resolve) => setTimeout(resolve, 250))
   const wrongOwner = await application.evaluate(() =>
-    (globalThis as any).captureTest.service.cancel(22, "cancel-test")
+    (globalThis as CaptureTestGlobal).captureTest.service.cancel(22, "cancel-test")
   )
   assert.equal(wrongOwner, false)
   await application.evaluate(() =>
-    (globalThis as any).captureTest.service.cancel(11, "cancel-test")
+    (globalThis as CaptureTestGlobal).captureTest.service.cancel(11, "cancel-test")
   )
   assert.equal((await pending).status, "cancelled")
   const navigation = run("navigation-test", { source: "current-browser" })
   await new Promise((resolve) => setTimeout(resolve, 150))
   await application.evaluate(
-    async (_electron, url) => (globalThis as any).captureTest.current.webContents.loadURL(url),
+    async (_electron, url) => (globalThis as CaptureTestGlobal).captureTest.current.webContents.loadURL(url),
     origin + "/login"
   )
   assert.equal((await navigation).status, "failed")

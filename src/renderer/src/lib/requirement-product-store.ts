@@ -65,7 +65,7 @@ export type RequirementConversationIntent = {
 }
 
 export type RequirementNavigation =
-  | { target: "design"; entries: RequirementDesignEntry[]; sessionId?: string; requirementWorkspace?: DesignRequirementWorkspace }
+  | { target: "design"; entries: RequirementDesignEntry[]; groupId?: string | null; sessionId?: string; requirementWorkspace?: DesignRequirementWorkspace }
   | ({ target: "requirement"; requirementId: string; threadId?: string } & RequirementConversationIntent)
   | { target: "remote" }
   | { target: "development"; intent: RequirementDevelopmentOnboardingIntent }

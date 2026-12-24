@@ -43,7 +43,9 @@ import { WorkerStreamPanel } from "@/components/chat/WorkerStreamPanel"
 import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { WorkflowAgentStreamPanel } from "@/components/chat/WorkflowAgentStreamPanel"
 import { ProductModeView } from "@/components/requirement/ProductModeView"
-import { openProductRequirementHistory } from "@/components/requirement/useProductModeController"
+import { DesignTitlebarControls } from "@/components/design/DesignTitlebarControls"
+import { guardDesignNavigation, useDesignWorkspaceController, useDesignMarketIntent } from "@/components/design/use-design-workspace-controller"
+import { activateDesignTab, openProductRequirementHistory, useProductModeController } from "@/components/requirement/useProductModeController"
 const BotsWorkspace = lazy(() => import("@/components/bots/BotsWorkspace").then(m => ({ default: m.BotsWorkspace })))
 const KanbanView = lazy(() =>
   import("@/components/kanban").then((m) => ({ default: m.KanbanView }))
@@ -429,6 +431,14 @@ function App(): React.JSX.Element {
   const renderedRoute = useDeferredValue(selectedRenderRoute)
   const renderRoutePending = renderedRoute !== selectedRenderRoute
   const renderedMainView = renderedRoute.mainView
+  useDesignMarketIntent(activateDesignTab)
+  const activeModeTab = useProductModeController(state => state.activeModeTab)
+  const designActive = renderedMainView === "design" && activeModeTab === "design"
+  const focusDesignSearch = useDesignWorkspaceController(state => state.focusDesignSearch)
+  const leaveDesign = (navigate: () => void) => {
+    if (designActive) void guardDesignNavigation(navigate)
+    else navigate()
+  }
   const renderedThreadId = renderedRoute.threadId
   const renderedHarnessSessionThreadId = renderedRoute.harnessSessionThreadId
   const listenForRenderedThreadPreview = mainView === "thread" && currentThreadId === renderedThreadId
@@ -1090,7 +1100,7 @@ function App(): React.JSX.Element {
   return (
     <ThreadProvider>
       <BotConversationTransitions />
-      <ThreadSearchDialog activateChat={() => {
+      <ThreadSearchDialog focusDesignSearch={designActive ? focusDesignSearch : undefined} activateChat={() => {
         if (restoreThreadPreview && previewFullscreen && rightPanelCollapsed) {
           closeResourcePanelOverlay("preview")
           setPreviewFullscreen(false)
@@ -1122,7 +1132,8 @@ function App(): React.JSX.Element {
             className="flex flex-1 h-9 min-w-0 items-center"
             style={{ marginLeft: "var(--titlebar-inset-left, 0px)" }}
           >
-            {renderedMainView !== "bots" && !showCustomizeView && !isAgentFocusActive && (
+            {designActive && !showCustomizeView && <DesignTitlebarControls className={panelToggleBaseClass} />}
+            {renderedMainView !== "design" && renderedMainView !== "bots" && !showCustomizeView && !isAgentFocusActive && (
               <div className="flex items-center gap-1">
                 <button
                   type="button"
@@ -1160,7 +1171,7 @@ function App(): React.JSX.Element {
                 type="button"
                 role="tab"
                 aria-selected={mainView === "thread"}
-                onClick={openConversationMode}
+                onClick={() => leaveDesign(openConversationMode)}
                 className={`${panelToggleBaseClass} ${
                   mainView === "thread" ? moduleActiveClass : moduleInactiveClass
                 }`}
@@ -1173,7 +1184,7 @@ function App(): React.JSX.Element {
                 role="tab"
                 aria-selected={mainView === "harness"}
                 aria-disabled={!projectModeEnabled}
-                onClick={selectDesignProjectMode}
+                onClick={() => leaveDesign(selectDesignProjectMode)}
                 title={projectModeEnabled ? "切换到项目模式" : "项目模式暂未开放"}
                 className={`${panelToggleBaseClass} ${
                   projectModeEnabled

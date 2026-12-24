@@ -12,6 +12,7 @@ import type { LocalMarketAssetsState } from "../../../../../shared/design-market
 import { formatMarketVersion } from "../../../../../shared/design-market-semver"
 
 export function DesignMarketDownloaded({
+  onOpenNewDesign,
   downloaded,
   downloadingKey,
   onUpdateSystem,
@@ -25,6 +26,7 @@ export function DesignMarketDownloaded({
   onCopyTemplateLocal,
   onPreviewTemplate
 }: {
+  onOpenNewDesign?: (id: string) => void
   downloaded: LocalMarketAssetsState
   downloadingKey: string | null
   onUpdateSystem: (systemId: string) => void
@@ -77,6 +79,11 @@ export function DesignMarketDownloaded({
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {onOpenNewDesign && !sys.removedFromPicker && (
+                    <Button type="button" size="sm" onClick={() => onOpenNewDesign(sys.localId)}>
+                      用此系统新建设计
+                    </Button>
+                  )}
                   {sys.updateAvailable && !sys.removedFromPicker && (
                     <Button
                       type="button"

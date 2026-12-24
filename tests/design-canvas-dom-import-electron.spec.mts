@@ -1,3 +1,4 @@
+import { designElectronEnv } from "./support/design-electron"
 import assert from "node:assert/strict"
 import { defaultSplitOptions, type CanvasBoardChoice } from "../src/shared/design-canvas-split"
 import { appendFileSync } from "node:fs"
@@ -32,6 +33,7 @@ import type { BrowserWindow } from "electron"
 
 declare global {
   var domFixture: {
+    groupId: string
     controller: DesignCanvasController
     host: DesignCanvasEditorHost
     window: BrowserWindow
@@ -296,7 +298,8 @@ try {
         const sqlite = new NativeSqliteAdapter(new DatabaseSync(${JSON.stringify(join(directory, "canvas.sqlite"))}));
         const store = new DesignSessionStore(sqlite);
         const manager = new DesignRunManager(store, {execute:async()=>{},abort:()=>{},finalize:x=>x,publish:()=>{}});
-        const documents = new CanvasDocumentService(store, manager);
+        const documents = new CanvasDocumentService(store, manager, undefined, undefined, preferred => preferred ?? null);
+        const groupId = (store.listGroups()[0] ?? manager.createGroup({ title: "导入工作台" })).id;
         const host = new DesignCanvasEditorHost({
           resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas.js"))}
         });
@@ -306,6 +309,12 @@ try {
         dialog.showOpenDialog = async () => ({canceled:false,filePaths:[selected]});
         const packages = new DesignPackageService();
         const controller = registerDesignCanvasHandlers({
+          withGroupCreation: async (id, work) => {
+            if (id != null && !store.getGroup(id)) throw new Error("分组不存在");
+            return work();
+          },
+          readSessionGroup: id => manager.get(id).meta.groupId ?? null,
+
           copyStagedEntry: packages.copyStagedEntry.bind(packages),
           readHtmlSession: source => {
             const snapshot = manager.get(source.sessionId);
@@ -319,7 +328,7 @@ try {
             ? {id,name:"Fixture system",description:"",category:"Test",path:"/fixture"} : undefined
         });
         const browser = new BrowserService(() => window);
-        globalThis.domFixture = {
+        globalThis.domFixture = { groupId,
           controller, host, window, documents, replayStarts,
           select: path => { selected = path },
           generation: () => browser.getState().documentGeneration,
@@ -378,8 +387,7 @@ try {
   await writeZipFromDirectoryStreaming(site, zip)
 
   async function boot(): Promise<Page> {
-    const env = { ...process.env }
-    delete env.ELECTRON_RUN_AS_NODE
+    const env = designElectronEnv()
     const noSandbox = env.CMB_DESIGN_CANVAS_TEST_NO_SANDBOX === "1"
     app = await _electron.launch({
       executablePath: require("electron") as string,
@@ -395,6 +403,8 @@ try {
     return page
   }
   let page = await boot()
+  assert.ok(app)
+  const groupId = await app.evaluate(() => globalThis.domFixture.groupId)
   const call = <T,>(channel: string, request: unknown): Promise<T> =>
     pageInvoke<T>(page, channel, request)
   const stage = (requestId: string, source: CanvasDomSource): Promise<CanvasDomImportStage> =>
@@ -434,11 +444,17 @@ try {
   assert(sharedMenu && splitBoards.some(board => board.signature === sharedMenu.signature))
   const splitSelected = splitBoards.filter(board => board.kind !== "module")
   const splitResult = await withoutHttp("multi-page board selection", () => call<CommitResult>(CANVAS_API.commitDomImport, {
-    mode: "new", jobId: "split", commandId: "split", selections: [
+    mode: "new", jobId: "split", commandId: "split", groupId, designSystemId: "fixture-system",
+    initialSettings: { memoryEnabled: true, outputStyle: "concise" }, selections: [
       { jobId: "split", ids: splitSelected.map(board => board.id) }, { jobId: "second", ids: [second[0].id] }
     ]
   }))
   assert(splitResult.status === "created")
+  for (const session of [splitResult.session, ...(splitResult.additionalSessions ?? [])]) {
+    assert.equal(session.meta.groupId, groupId)
+    assert.equal(session.state.selectedDesignSystemId, "fixture-system")
+    assert.equal(session.settings?.outputStyle, "concise")
+  }
   const splitJson = await readFile(join(directory, ".cmb-design", splitResult.session.id, "revisions/0.json"), "utf8")
   const splitScene = JSON.parse(splitJson).scene
   const splitNodes = new Map<string, LayerRef>(splitScene.graph.nodes.entries)
@@ -501,13 +517,23 @@ try {
   assert(tall.status === "ready" && tall.boards?.length === 8)
   assert(tall.boards.every(b => b.preview?.length && b.initiallySelected !== false))
   assert(tall.diagnostics.some(d => d.code === "split_preview_limit"))
-  const tallRequest = { mode: "new", jobId: "tall", commandId: "tall",
-    selections: [{ jobId: "tall", ids: tall.boards.map(b => b.id) }] }
+  const tallRequest = {
+    mode: "new",
+    jobId: "tall",
+    commandId: "tall",
+    groupId,
+    preferredModelId: "builtin:test",
+    initialSettings: { outputStyle: "concise" },
+    selections: [{ jobId: "tall", ids: tall.boards.map((b) => b.id) }]
+  }
   const tallResult = await call<CommitResult>(CANVAS_API.commitDomImport, tallRequest)
   assert(tallResult.status === "created" && tallResult.additionalSessions?.length === 1)
   assert.deepEqual(await call<CommitResult>(CANVAS_API.commitDomImport, tallRequest), tallResult)
   const savedNames: string[] = []
   for (const [i, part] of [tallResult.session, ...tallResult.additionalSessions].entries()) {
+    assert.equal(part.meta.groupId, groupId)
+    assert.equal(part.settings?.outputStyle, "concise")
+    assert.equal(part.state.selectedModelId, "builtin:test")
     assert.equal(part.meta.title, "长页面（" + (i + 1) + "/2）")
     const json = await readFile(join(directory, ".cmb-design", part.id, "revisions/0.json"), "utf8")
     assert.match(json, /"\$canvasBase"/)
@@ -660,7 +686,7 @@ try {
     local.diagnostics.some((item: { code: string }) => item.code === "missing_external_asset")
   )
   assert.doesNotMatch(JSON.stringify(local.diagnostics), /query-secret|private=/)
-  assert.deepEqual(assetHits, [])
+  assert.equal(assetHits.length, 0)
 
   const created = await withoutHttp("ZIP commit", () =>
     call<CommitResult>(CANVAS_API.commitDomImport, {
@@ -733,7 +759,7 @@ try {
     const sample = await app!.evaluate(async (_electron, inserted) => {
       const { host } = globalThis.domFixture
       const state = await host.command({ type: "get_state" })
-      if (!("nodes" in state)) throw new Error("Missing imported scene")
+      if (!("canUndo" in state) || !("nodes" in state) || !state.nodes) throw new Error("Missing imported scene")
       const frame = state.nodes.find(
         (node) =>
           node.parentId === state.pageId &&
@@ -783,7 +809,7 @@ try {
       attachment,
       protocol: DESIGN_CANVAS_PROTOCOL,
       pageId: JSON.parse(raw).scene.pageId
-    }
+    } as const
   )
   assert.equal(initialEdit.status, "committed", JSON.stringify(initialEdit))
   assert.equal(initialEdit.revision, 1)
@@ -810,7 +836,7 @@ try {
     const state = await app!.evaluate(() =>
       globalThis.domFixture.host.command({ type: "get_state" })
     )
-    if (!("nodes" in state)) throw new Error("Missing editor layers")
+    if (!("canUndo" in state) || !("nodes" in state) || !state.nodes) throw new Error("Missing editor layers")
     return state.nodes
   }
   const textCount = async (): Promise<number> =>
@@ -839,7 +865,7 @@ try {
   assert.equal(await textCount(), 2)
   const redoneInstances = await instanceCount()
   assert.ok(redoneInstances >= 4)
-  assert.deepEqual(assetHits, [])
+  assert.equal(assetHits.length, 0)
 
   const imagesBefore = siteHits.filter((path) => path === "/image.png").length
   await stageWeb("url", { type: "url", url: origin(siteServer) + "/ok-redirect" })

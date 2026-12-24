@@ -1,3 +1,4 @@
+import { designCreationKey } from "../../../../shared/managed-design-session"
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
 import { lstat, mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -187,7 +188,8 @@ export class CanvasFigImporter {
   private readonly jobs = new Map<string, ImportJob>()
   constructor(
     private readonly documents: CanvasDocumentService,
-    private readonly decoderOptions?: Parameters<typeof decodeFigInView>[2]
+    private readonly decoderOptions?: Parameters<typeof decodeFigInView>[2],
+    private readonly resolveDesignSystem?: (id: string) => import("../../../../shared/design-system").DesignSystemInfo | undefined
   ) {}
 
   async stageFigImport(
@@ -253,16 +255,19 @@ export class CanvasFigImporter {
     if (!job.defaultTitle) throw new Error("导入任务尚未解码")
     const title = request.title === undefined ? job.defaultTitle : validateDesignTitle(request.title)
     const model = typeof preferredModelId === "string" ? preferredModelId : undefined
-    const fingerprint = JSON.stringify([commandId, title, model])
+    const fingerprint = JSON.stringify([commandId, title, designCreationKey(request)])
     if (job.fingerprint && job.fingerprint !== fingerprint)
       throw new Error("导入命令已绑定，设计稿名称或导入参数不同")
     if (job.committing) return job.committing
     if (!job.decoded) throw new Error("导入任务尚未解码")
+    const designSystem = request.designSystemId ? this.resolveDesignSystem?.(request.designSystemId) : undefined
+    if (request.designSystemId && !designSystem) throw new Error("设计系统不可用")
     job.fingerprint = fingerprint
     job.committing = this.documents
       .create({
         requestId: "fig_" + canvasHash(jobId + ":" + commandId),
         preferredModelId: model,
+        designSystem, groupId: request.groupId, initialSettings: request.initialSettings,
         workspace: job.workspace,
         workspaceParentPath: job.workspace,
         source: "fig",

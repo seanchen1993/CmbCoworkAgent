@@ -1,14 +1,39 @@
-import type { CanvasBoardChoice, CanvasBoardSelection, CanvasSplitOptions } from "./design-canvas-split"
+import type { DesignSessionSettings } from "./managed-design-session"
+import type {
+  CanvasBoardChoice,
+  CanvasBoardSelection,
+  CanvasSplitOptions
+} from "./design-canvas-split"
 import type { CanvasPaintInput, CanvasPaintUpdate, CanvasStrokeInput } from "./design-canvas-paint"
 export {
-  CANVAS_BLEND_MODES, CANVAS_GRADIENT_TYPES, CANVAS_MAX_GRADIENT_STOPS, CANVAS_PAINT_TARGETS,
-  canvasGradientStops, isCanvasGradientTransform, isCanvasGradientType, isCanvasPaintInput, parseCanvasPaint,
-  type CanvasGradientStop, type CanvasGradientTransform, type CanvasGradientType, type CanvasPaintInput,
-  type CanvasPaintUpdate, type CanvasRgba, type CanvasStrokeInput
+  CANVAS_BLEND_MODES,
+  CANVAS_GRADIENT_TYPES,
+  CANVAS_MAX_GRADIENT_STOPS,
+  CANVAS_PAINT_TARGETS,
+  canvasGradientStops,
+  isCanvasGradientTransform,
+  isCanvasGradientType,
+  isCanvasPaintInput,
+  parseCanvasPaint,
+  type CanvasGradientStop,
+  type CanvasGradientTransform,
+  type CanvasGradientType,
+  type CanvasPaintInput,
+  type CanvasPaintUpdate,
+  type CanvasRgba,
+  type CanvasStrokeInput
 } from "./design-canvas-paint"
-import type { CanvasPixsoImportCommit, CanvasPixsoImportRequest, CanvasPixsoImportStage } from "./design-canvas-pixso-ipc"
+import type {
+  CanvasPixsoImportCommit,
+  CanvasPixsoImportRequest,
+  CanvasPixsoImportStage
+} from "./design-canvas-pixso-ipc"
 import type { DesignPageAssetMimeType, DesignPageAssetRole } from "./design-assets"
-import type { CanvasEditorThemeUpdate, CanvasThemeSnapshot, CanvasThemeUpdate } from "./design-canvas-theme"
+import type {
+  CanvasEditorThemeUpdate,
+  CanvasThemeSnapshot,
+  CanvasThemeUpdate
+} from "./design-canvas-theme"
 import type { CanvasDomImportSummary, CanvasDomPreviewKind } from "./design-canvas-dom-snapshot"
 import type { CanvasLayoutPlan, CanvasViewPlan } from "./design-canvas-plan"
 export const DESIGN_CANVAS_CAPTURE_SCHEME = "design-canvas-capture"
@@ -26,26 +51,45 @@ export interface CanvasDocumentRef {
   documentRef: string
 }
 
-export const CANVAS_LAYOUT_MODES = ["NONE", "HORIZONTAL", "VERTICAL", "WRAP", "VERTICAL_WRAP", "GRID"] as const
+export const CANVAS_LAYOUT_MODES = [
+  "NONE",
+  "HORIZONTAL",
+  "VERTICAL",
+  "WRAP",
+  "VERTICAL_WRAP",
+  "GRID"
+] as const
 export const CANVAS_GRID_TRACK_SIZINGS = ["FIXED", "FR", "AUTO"] as const
 export const CANVAS_MAX_GRID_TRACKS = 128
-const canvasLayoutContainers = new Set(["FRAME", "GROUP", "SECTION", "COMPONENT", "COMPONENT_SET", "INSTANCE"])
+const canvasLayoutContainers = new Set([
+  "FRAME",
+  "GROUP",
+  "SECTION",
+  "COMPONENT",
+  "COMPONENT_SET",
+  "INSTANCE"
+])
 
 export function isCanvasLayoutContainer(type: string): boolean {
   return canvasLayoutContainers.has(type)
 }
 
 export interface CanvasGridTrack {
-  sizing: typeof CANVAS_GRID_TRACK_SIZINGS[number]
+  sizing: (typeof CANVAS_GRID_TRACK_SIZINGS)[number]
   value: number
 }
 
 export function isCanvasGridTrack(value: unknown): value is CanvasGridTrack {
   if (!value || typeof value !== "object") return false
   const track = value as Partial<CanvasGridTrack>
-  return CANVAS_GRID_TRACK_SIZINGS.some((sizing) => sizing === track.sizing) &&
-    typeof track.value === "number" && Number.isFinite(track.value) &&
-    track.value >= 0 && track.value <= 16_384 && (track.sizing !== "FR" || track.value > 0)
+  return (
+    CANVAS_GRID_TRACK_SIZINGS.some((sizing) => sizing === track.sizing) &&
+    typeof track.value === "number" &&
+    Number.isFinite(track.value) &&
+    track.value >= 0 &&
+    track.value <= 16_384 &&
+    (track.sizing !== "FR" || track.value > 0)
+  )
 }
 
 export interface CanvasProperties {
@@ -55,7 +99,7 @@ export interface CanvasProperties {
   width?: number
   height?: number
   cornerRadius?: number
-  layoutMode?: typeof CANVAS_LAYOUT_MODES[number]
+  layoutMode?: (typeof CANVAS_LAYOUT_MODES)[number]
   itemSpacing?: number
   gridTemplateRows?: CanvasGridTrack[]
   gridTemplateColumns?: CanvasGridTrack[]
@@ -141,17 +185,27 @@ export type CanvasBatchResult =
   | { status: "rejected"; revision: number; message: string }
 
 export function isCanvasBatchSizeAllowed(batch: CanvasBatchRequest): boolean {
-  if (batch.sectionId !== undefined && (typeof batch.sectionId !== "string" || !/^[\w-]{1,64}$/.test(batch.sectionId)))
+  if (
+    batch.sectionId !== undefined &&
+    (typeof batch.sectionId !== "string" || !/^[\w-]{1,64}$/.test(batch.sectionId))
+  )
     return false
-  if (!Array.isArray(batch.operations) || !batch.operations.length ||
-      batch.operations.length > (batch.sectionId ? CANVAS_SECTION_BATCH_LIMIT : CANVAS_BATCH_LIMIT)) return false
+  if (
+    !Array.isArray(batch.operations) ||
+    !batch.operations.length ||
+    batch.operations.length > (batch.sectionId ? CANVAS_SECTION_BATCH_LIMIT : CANVAS_BATCH_LIMIT)
+  )
+    return false
   let assetBytes = 0
   const json = JSON.stringify(batch.operations, (_key, value: unknown) => {
     if (!(value instanceof Uint8Array)) return value
     assetBytes += value.byteLength
     return undefined
   })
-  return assetBytes <= 8 * CANVAS_BATCH_MAX_BYTES && new TextEncoder().encode(json).byteLength <= CANVAS_BATCH_MAX_BYTES
+  return (
+    assetBytes <= 8 * CANVAS_BATCH_MAX_BYTES &&
+    new TextEncoder().encode(json).byteLength <= CANVAS_BATCH_MAX_BYTES
+  )
 }
 
 export interface CanvasNodeSummary {
@@ -325,11 +379,25 @@ export interface CanvasImportPageSummary {
 
 export type CanvasImportStageSummary = CanvasImportPageSummary
 
-export interface CanvasFigImportCommit {
+export interface DesignCanvasCreationOptions {
+  groupId?: string
+  groupPosition?: number
+  initialSettings?: Partial<DesignSessionSettings>
+  designSystemId?: string | null
+  preferredModelId?: string
+}
+
+export interface DesignCanvasCreateRequest extends DesignCanvasCreationOptions {
+  requestId: string
+  designSystemId?: string
+  workspaceParentPath?: string
+  workspacePath?: string
+}
+
+export interface CanvasFigImportCommit extends DesignCanvasCreationOptions {
   jobId: string
   commandId: string
   title?: string
-  preferredModelId?: string
 }
 
 export type CanvasAvailabilityStatus =
@@ -366,7 +434,10 @@ export type CanvasFontResult =
       status: "catalog"
       platform: string
       complete: boolean
-      fonts: Array<{ family: string; faces: Array<{ style: string; weight: number; italic: boolean }> }>
+      fonts: Array<{
+        family: string
+        faces: Array<{ style: string; weight: number; italic: boolean }>
+      }>
     }
   | {
       status: "face"
@@ -402,10 +473,15 @@ export type CanvasDomSource =
       type: "html-session"
       sessionId: string
       expectedArtifactRevision: number
-    expectedWorkspaceRevision?: number
+      expectedWorkspaceRevision?: number
       expectedTweakRevision?: number
       variationId: import("./design-package").DesignPreviewVariationId
-      renderedPreview?: { html: string; width: number; height: number; hasLiveControlState?: boolean }
+      renderedPreview?: {
+        html: string
+        width: number
+        height: number
+        hasLiveControlState?: boolean
+      }
     }
 export interface CanvasDomImportRequest {
   requestId: string
@@ -418,18 +494,39 @@ export interface CanvasDomImportRequest {
 }
 export type CanvasDomImportStage =
   | { status: "choose-entry"; jobId: string; entries: string[]; defaultEntry: string }
-  | { status: "ready"; boards?: CanvasBoardChoice[]; jobId: string; title: string; width: number; height: number; diagnostics: CanvasDiagnostic[]; preview: Uint8Array; summary?: CanvasDomImportSummary; previewKind?: CanvasDomPreviewKind }
+  | {
+      status: "ready"
+      boards?: CanvasBoardChoice[]
+      jobId: string
+      title: string
+      width: number
+      height: number
+      diagnostics: CanvasDiagnostic[]
+      preview: Uint8Array
+      summary?: CanvasDomImportSummary
+      previewKind?: CanvasDomPreviewKind
+    }
   | { status: "needs_user_action"; error: string }
   | { status: "cancelled" }
-export type CanvasDomImportCommit = { jobId: string; commandId: string; selections?: CanvasBoardSelection[] } & (
-  | { mode: "new"; designSystemId?: string | null; preferredModelId?: string; title?: string }
+export type CanvasDomImportCommit = {
+  jobId: string
+  commandId: string
+  selections?: CanvasBoardSelection[]
+} & (
+  | ({ mode: "new"; title?: string } & DesignCanvasCreationOptions)
   | ({ mode: "insert"; baseRevision: number; expectedWorkspacePath?: string } & CanvasAttachment)
 )
 export type CanvasDomInsertResult = { status: "inserted" | "conflict" | "busy"; revision: number }
-export type CanvasDomCommitResult<Session> = ({ status: "created"; session: Session } | CanvasDomInsertResult) & {
+export type CanvasDomCommitResult<Session> = (
+  | { status: "created"; session: Session }
+  | CanvasDomInsertResult
+) & {
   additionalSessions?: Session[]
 }
-export interface CanvasDomImportProgress { jobId: string; message: string }
+export interface CanvasDomImportProgress {
+  jobId: string
+  message: string
+}
 
 export interface CanvasImageRef {
   assetId: string
@@ -444,8 +541,9 @@ export interface CanvasImageRef {
 
 export type CanvasImageInput = Pick<CanvasImageRef, "assetId" | "role" | "note">
 
-export type CanvasImagePlacementTarget = { kind: "insert" } |
-  { kind: "replace"; nodeId: string; fillIndex: number }
+export type CanvasImagePlacementTarget =
+  | { kind: "insert" }
+  | { kind: "replace"; nodeId: string; fillIndex: number }
 export interface CanvasImagePlacement extends CanvasAttachment {
   commandId: string
   baseRevision: number
@@ -454,16 +552,20 @@ export interface CanvasImagePlacement extends CanvasAttachment {
   target: CanvasImagePlacementTarget
 }
 
-export type CanvasImagePickerResult = { status: "cancelled" } | {
-  status: "ready"
-  assets: CanvasImageRef[]
-  placement?: Pick<CanvasImagePlacement, "baseRevision" | "pageId" | "target">
-}
+export type CanvasImagePickerResult =
+  | { status: "cancelled" }
+  | {
+      status: "ready"
+      assets: CanvasImageRef[]
+      placement?: Pick<CanvasImagePlacement, "baseRevision" | "pageId" | "target">
+    }
 
 export interface DesignCanvasApi<Session> {
-  pickImageAssets(request: CanvasAttachment & { intent: "attach" | "insert" | "replace" }): Promise<CanvasImagePickerResult>
+  pickImageAssets(
+    request: CanvasAttachment & { intent: "attach" | "insert" | "replace" }
+  ): Promise<CanvasImagePickerResult>
   placeImage(request: CanvasImagePlacement): Promise<CanvasBatchResult>
-  create(request: { workspacePath?: string; workspaceParentPath?: string; requestId: string; designSystemId?: string; preferredModelId?: string }): Promise<Session>
+  create(request: DesignCanvasCreateRequest): Promise<Session>
   attach(request: {
     sessionId: string
     bounds: CanvasBounds

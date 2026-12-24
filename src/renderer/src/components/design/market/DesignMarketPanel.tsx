@@ -628,7 +628,7 @@ export function DesignMarketPanel({
                 {banner.message}
               </span>
               <div className="flex items-center gap-2">
-                {mode === "overlay" && onClose ? (
+                {mode === "overlay" && onClose && !onOpenNewDesign ? (
                   <Button type="button" size="sm" onClick={onClose}>
                     返回新建设计
                   </Button>
@@ -638,7 +638,7 @@ export function DesignMarketPanel({
                     size="sm"
                     onClick={() => onOpenNewDesign(banner.downloadedSystemLocalId)}
                   >
-                    新建设计
+                    {banner.downloadedSystemLocalId ? "用此系统新建设计" : "新建设计"}
                   </Button>
                 ) : null}
                 <Button type="button" size="sm" variant="ghost" onClick={() => setBanner(null)}>
@@ -743,6 +743,7 @@ export function DesignMarketPanel({
 
           {route.view === "downloaded" && (
             <DesignMarketDownloaded
+              onOpenNewDesign={onOpenNewDesign}
               downloaded={downloaded}
               downloadingKey={downloadingKey}
               onUpdateSystem={(systemId) => void executeDownloadSystem(systemId)}

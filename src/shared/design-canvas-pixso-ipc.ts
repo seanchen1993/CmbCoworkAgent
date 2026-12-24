@@ -1,4 +1,4 @@
-import type { CanvasAttachment, CanvasImportPageSummary } from "./design-canvas"
+import type { DesignCanvasCreationOptions, CanvasAttachment, CanvasImportPageSummary } from "./design-canvas"
 
 const MiB = 1024 * 1024
 export const PIXSO_LIMITS = {
@@ -38,7 +38,7 @@ export type CanvasPixsoImportRequest = { requestId: string; file?: CanvasPixsoIm
 )
 
 export type CanvasPixsoImportCommit = { jobId: string; commandId: string } & (
-  | { mode: "new"; designSystemId?: string | null; preferredModelId?: string; title?: string }
+  | ({ mode: "new"; title?: string } & DesignCanvasCreationOptions)
   | ({ mode: "insert"; baseRevision: number; sourcePageId?: string } & CanvasAttachment)
 )
 

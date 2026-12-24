@@ -1,4 +1,4 @@
-import { type AgentOutputStyle } from "./agent-output-style"
+import { isAgentOutputStyle, type AgentOutputStyle } from "./agent-output-style"
 import type { CanvasContextDocument, CanvasImageInput, CanvasRunProgress, CanvasRunTarget, CanvasScenario } from "./design-canvas"
 import type { CanvasLayoutPlan, CanvasPlanningProfile, CanvasViewPlan } from "./design-canvas-plan"
 import type { DesignPageAssetRole } from "./design-assets"
@@ -198,6 +198,110 @@ export const DEFAULT_DESIGN_SESSION_SETTINGS: Readonly<DesignSessionSettings> = 
   outputStyle: "default"
 }
 
+export interface DesignCreationOptions {
+  groupId?: string | null
+  initialSettings?: Partial<DesignSessionSettings>
+}
+
+export function validateDesignSettingsPatch(settings: Partial<DesignSessionSettings>): void {
+  if (!settings || typeof settings !== "object" || Array.isArray(settings) ||
+    Object.entries(settings).some(([key, value]) => key === "memoryEnabled"
+      ? typeof value !== "boolean" : key !== "outputStyle" || !isAgentOutputStyle(value))) {
+    throw new Error("无效的设计会话设置")
+  }
+}
+
+export function initialDesignSettings(settings?: Partial<DesignSessionSettings>): DesignSessionSettings {
+  if (settings !== undefined) validateDesignSettingsPatch(settings)
+  return { ...DEFAULT_DESIGN_SESSION_SETTINGS, ...settings }
+}
+
+/** Stable across object key order, omitted defaults and later changes to a live session. */
+export function designCreationKey(options: DesignCreationOptions & {
+  designSystemId?: string | null
+  preferredModelId?: string | null
+}): string {
+  const { memoryEnabled, outputStyle } = initialDesignSettings(options.initialSettings)
+  return JSON.stringify([options.groupId ?? null, memoryEnabled, outputStyle,
+    options.designSystemId ?? null, options.preferredModelId ?? null])
+}
+
+export interface DesignGroupDefaults {
+  defaultDesignSystemId: string | null
+  defaultWorkspaceParentPath: string | null
+  defaultRequirementContext: { requirementId: string; title: string; summary?: string } | null
+  defaultModelId: string | null
+  defaultOutputMode: DesignOutputMode
+}
+
+export interface DesignGroupMeta extends DesignGroupDefaults {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  sortOrder: number
+  pinned: boolean
+}
+
+export interface DesignGroupSummary extends DesignGroupMeta {
+  childCount: number
+  runningCount: number
+  approvalCount: number
+  unreadCount: number
+  lastActivityAt: number
+}
+
+export interface DesignGroupsChanged {
+  revision: number
+  groups: DesignGroupSummary[]
+}
+export interface DesignGroupCreateRequest { title: string; defaults?: Partial<DesignGroupDefaults> }
+export interface DesignGroupRenameRequest { id: string; title: string; expectedTitle?: string }
+export interface DesignGroupDefaultsRequest { id: string; defaults: Partial<DesignGroupDefaults> }
+export interface DesignPinRequest { id: string; pinned: boolean }
+/** A null reference appends to the current pinned or unpinned section. */
+export interface DesignReorderRequest { id: string; beforeId: string | null }
+export interface DesignGroupPromoteRequest extends DesignGroupCreateRequest { id: string; requestId: string }
+export interface DesignSessionGroupRequest { id: string; groupId: string | null; expectedGroupId?: string | null }
+export interface DesignGroupDeleteRequest {
+  id: string
+  requestId: string
+  mode: "dissolve" | "delete-children"
+  /** Restrict a retry to confirmed IDs that are still members. */
+  retryIds?: string[]
+}
+export interface DesignGroupDeleteResult {
+  deletedIds: string[]
+  failures: Array<{ id: string; reason: string }>
+  remainingIds: string[]
+  groupDeleted: boolean
+  busy?: boolean
+}
+export interface DesignGroupDeleteProgress {
+  requestId: string
+  groupId: string
+  sessionId: string
+  completed: number
+  total: number
+  error?: string
+}
+
+export interface DesignGroupApi {
+  listGroups(): Promise<DesignGroupsChanged>
+  createGroup(request: DesignGroupCreateRequest): Promise<DesignGroupMeta>
+  renameGroup(request: DesignGroupRenameRequest): Promise<DesignGroupMeta>
+  setGroupDefaults(request: DesignGroupDefaultsRequest): Promise<DesignGroupMeta>
+  setGroupPinned(request: DesignPinRequest): Promise<DesignGroupMeta>
+  reorderGroup(request: DesignReorderRequest): Promise<DesignGroupMeta>
+  promoteSessionToGroup(request: DesignGroupPromoteRequest): Promise<DesignGroupMeta>
+  setSessionGroup(request: DesignSessionGroupRequest): Promise<SessionMeta>
+  reorderSession(request: DesignReorderRequest): Promise<SessionMeta>
+  setSessionPinned(request: DesignPinRequest): Promise<SessionMeta>
+  removeGroup(request: DesignGroupDeleteRequest): Promise<DesignGroupDeleteResult>
+  onGroupsChanged(listener: (change: DesignGroupsChanged) => void): () => void
+  onGroupDeleteProgress(listener: (progress: DesignGroupDeleteProgress) => void): () => void
+}
+
 export interface DesignSessionSettingsPatch {
   id: string
   expectedRevision: number
@@ -225,6 +329,9 @@ export interface DesignSessionChange {
   deleted?: boolean
   uiPatch?: DesignUiPatch
   baseSeq?: number
+  /** Merge meta (and lastSeenSeq if present) only onto a snapshot matching baseSeq. */
+  metadataOnly?: boolean
+  lastSeenSeq?: number
   draftHtmlOmitted?: boolean
 }
 export interface DesignSessionSeed {
@@ -240,7 +347,7 @@ export type DesignRequirementWorkspace =
   | { source: "remote"; linkedRequirementIds: string[] }
   | { source: "last-work-dir" }
 
-export type DesignSessionCreateRequest = Omit<DesignSessionSeed, "workspacePath" | "workspacePolicyVersion"> & (
+export type DesignSessionCreateRequest = DesignCreationOptions & Omit<DesignSessionSeed, "workspacePath" | "workspacePolicyVersion"> & (
   | { workspaceParentPath?: string; requirementWorkspace?: never }
   | { requirementWorkspace: DesignRequirementWorkspace; workspaceParentPath?: never }
 )
@@ -288,7 +395,8 @@ export interface DesignApprovalCommand {
   receiptId?: string
 }
 
-export interface DesignSessionApi {
+/** Older session-only clients can omit group support. The desktop bridge requires both APIs. */
+export interface DesignSessionApi extends Partial<DesignGroupApi> {
   openCommitReview?: (request: {
     id: string; source: "artifact" | "approval"; requestId?: string; expectedArtifactRevision?: number
   }) => Promise<DesignCommitReview>

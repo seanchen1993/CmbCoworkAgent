@@ -7,6 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import AdmZip from "adm-zip"
+import { designBrowserStyles } from "./support/design-browser-styles"
 import { buildSync } from "esbuild"
 import { chromium } from "playwright"
 import type {
@@ -167,18 +168,10 @@ const bundle = buildSync({
   target: "es2022",
   jsx: "automatic",
   tsconfig: "tsconfig.web.json",
-  define: { "process.env.NODE_ENV": '"development"', "import.meta.env": "{}" }
+  define: { "process.env.NODE_ENV": '"development"', "import.meta.url": "location.href", "import.meta.env": "{}" }
 }).outputFiles[0].contents
 
-const cssRoot = path.resolve("out/renderer/assets")
-const css = fs.existsSync(cssRoot)
-  ? fs
-      .readdirSync(cssRoot)
-      .filter((name) => name.endsWith(".css"))
-      .map((name) => fs.readFileSync(path.join(cssRoot, name), "utf8"))
-      .join("\n")
-  : ""
-
+const css = await designBrowserStyles()
 const uiServer = http.createServer((request, response) => {
   if (request.url === "/app.js") {
     response.setHeader("content-type", "text/javascript")
@@ -215,20 +208,20 @@ try {
   })
   await page.exposeFunction("dmGetActor", () => currentActor)
   await page.exposeFunction("dmListCatalog", (query: unknown) =>
-    transport.listCatalog((query as any) || {}, currentActor)
+    transport.listCatalog((query as Parameters<typeof transport.listCatalog>[0]) || {}, currentActor)
   )
   await page.exposeFunction("dmGetSystemDetail", async (id: string) => {
     try {
       return { success: true, data: await transport.getSystemDetail(id, currentActor) }
-    } catch (e: any) {
-      return { success: false, error: e.message }
+    } catch (e) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) }
     }
   })
   await page.exposeFunction("dmGetTemplateDetail", async (id: string) => {
     try {
       return { success: true, data: await transport.getTemplateDetail(id, currentActor) }
-    } catch (e: any) {
-      return { success: false, error: e.message }
+    } catch (e) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) }
     }
   })
   await page.exposeFunction("dmListDownloaded", async () => {
@@ -303,8 +296,8 @@ try {
         success: true,
         data: await localStore.planDownload(transport, currentActor, kind, assetId, versionId, selectedLocalSystemId)
       }
-    } catch (e: any) {
-      return { success: false, error: e.message }
+    } catch (e) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) }
     }
   })
   await page.exposeFunction("dmDownloadSystem", (systemId: string, versionId?: string) =>
@@ -319,8 +312,8 @@ try {
         success: true,
         data: await transport.setTemplateVisibilityBySystemOwner(templateId, visibility, reason, currentActor)
       }
-    } catch (e: any) {
-      return { success: false, error: e.message }
+    } catch (e) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) }
     }
   })
   await page.exposeFunction("dmCountAffected", (localSystemId: string) =>
@@ -351,7 +344,7 @@ try {
 
   await page.addInitScript("window.__name = (target) => target")
   await page.addInitScript(() => {
-    const w = window as any
+    const w = window as unknown as { api: unknown } & Record<`dm${string}`, (...args: unknown[]) => Promise<unknown>>
     w.api = {
       file: {
         select: async () => ({
@@ -387,11 +380,11 @@ try {
         listDownloaded: () => w.dmListDownloaded(),
         deleteSystem: (id: string) => w.dmDeleteSystem(id),
         deleteTemplate: (id: string) => w.dmDeleteTemplate(id),
-        planDownload: (k: any, a: any, v: any, s: any) => w.dmPlanDownload(k, a, v, s),
+        planDownload: (k: "system" | "template", a: string, v?: string, s?: string | null) => w.dmPlanDownload(k, a, v, s),
         downloadSystem: (s: string, v?: string) => w.dmDownloadSystem(s, v),
         downloadTemplate: (t: string, v?: string, s?: string | null) => w.dmDownloadTemplate(t, v, s),
         cancelDownload: async () => false,
-        setTemplateVisibilityBySystemOwner: (t: string, v: any, r?: string) => w.dmSetTemplateVisibility(t, v, r),
+        setTemplateVisibilityBySystemOwner: (t: string, v: "visible" | "hidden_by_system_owner", r?: string) => w.dmSetTemplateVisibility(t, v, r),
         countAffectedTemplatesForSystemRemoval: (id: string) => w.dmCountAffected(id),
         removeSystemFromPicker: (id: string) => w.dmRemoveSystem(id),
         restoreSystemToPicker: (id: string) => w.dmRestoreSystem(id),
@@ -485,38 +478,37 @@ try {
   await page.getByText(/已由系统作者隐藏/).waitFor()
   await page.getByTestId(`market-template-card-${filterPub.template.templateId}`).getByRole("button", { name: "恢复展示" }).click()
 
-  // Scenario 3: Creation page with uploaded requirement attachment + Market Overlay download + form preservation
+  // Scenario 3: Draft with uploaded requirement attachment + Market Overlay download + form preservation
   await page.getByRole("button", { name: "进入新建设计", exact: true }).click()
-  await page.getByRole("button", { name: "高级设置" }).click()
+  const draft = page.getByTestId("design-draft")
+  const draftFile = draft.getByText("需求规格.md", { exact: true })
+  const openMarket = (): Promise<void> => page.locator("header").getByRole("button", { name: "设计市场", exact: true }).click()
+  await page.getByRole("button", { name: "设计设置" }).click()
   await page.getByRole("button", { name: "上传需求文件", exact: true }).click()
-  await page.getByRole("button", { name: "选择文件", exact: true }).click()
-  await page.getByText("需求规格.md", { exact: true }).waitFor()
-
-  await page.getByRole("button", { name: "浏览设计市场", exact: true }).click()
+  await draftFile.waitFor()
+  await page.keyboard.press("Escape")
+  await openMarket()
   await page.getByRole("dialog", { name: "设计市场浮层" }).waitFor()
   await page.getByTestId(`market-system-card-${sysId}`).getByRole("button", { name: "详情", exact: true }).click()
   await page.getByTestId(`market-template-card-${filterPub.template.templateId}`).getByRole("button", { name: "下载模板" }).click()
   await page.getByText(/已下载模板「筛选表格」/).waitFor()
   await page.getByRole("button", { name: "返回新建设计", exact: true }).first().click()
 
-  // Attachment and upload tab intact after closing overlay
-  await page.getByText("需求规格.md", { exact: true }).waitFor()
-  await page.getByRole("button", { name: "上传模板", exact: true }).click()
-  await page.getByRole("button", { name: "选择 HTML / ZIP", exact: true }).waitFor()
-  await page.getByRole("button", { name: "选择模板", exact: true }).click()
-
-  // Note: because market seeded v2.0.0 as latest on server while planDownload picked v1.2.0 (latest compatible!),
-  // let's select the downloaded v1.2.0 system and verify 筛选表格 appears under 专属模板 with 来自设计市场 badge
+  await draftFile.waitFor()
   const v120Local = localStore.listAllSystemInfos().find((s) => s.marketVersion === "1.2.0")!
-  await page
-    .getByLabel("测试直接切换系统版本")
-    .locator(`option[value="${v120Local.id}"]`)
-    .waitFor({ state: "attached" })
-  await page.getByLabel("测试直接切换系统版本").selectOption(v120Local.id)
-  await page.getByText("来自设计市场", { exact: true }).waitFor()
-  await page.getByRole("button", { name: "选择筛选表格模板预览", exact: true }).click()
-  // Multi-entry selector appears for multi-page market template
-  await page.getByLabel("市场模板入口页").selectOption("detail.html")
+  const systemPicker = page.getByRole("button", { name: /^更换设计风格：/ })
+  await systemPicker.click()
+  await page.locator("#design-system-tab-market").click()
+  await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
+  await draft.getByRole("button", { name: "选择模板", exact: true }).click()
+  const templates = page.getByRole("dialog", { name: "关联页面模板" })
+  await templates.getByRole("button", { name: "选择模板", exact: true }).click()
+  await templates.getByText("来自设计市场", { exact: true }).waitFor()
+  await templates.getByRole("button", { name: "选择筛选表格模板预览", exact: true }).click()
+  await templates.getByLabel("市场模板入口页").selectOption("detail.html")
+  await templates.getByRole("button", { name: "关联此模板" }).click()
+  await draft.getByRole("button", { name: "更换页面模板：筛选表格" }).waitFor()
+  await draftFile.waitFor()
 
   // Scenario 4: Download v2.0.0 and switch within the same system -> template greyed out & cleared
   await localStore.downloadSystemVersion({
@@ -525,19 +517,19 @@ try {
     systemId: sysId,
     versionId: sysV200Id
   })
-  await page.getByRole("button", { name: "刷新本地资产", exact: true }).click()
+  await openMarket()
+  await page.getByRole("button", { name: "返回新建设计", exact: true }).first().click()
   const v200Local = localStore.listAllSystemInfos().find((s) => s.marketVersion === "2.0.0")!
-  await page
-    .getByLabel("测试直接切换系统版本")
-    .locator(`option[value="${v200Local.id}"]`)
-    .waitFor({ state: "attached" })
-  await page.getByLabel("测试直接切换系统版本").selectOption(v200Local.id)
-  await page.getByText(/最低适配 v1\.2\.0/).first().waitFor()
-  await page
-    .getByLabel("选择模板")
-    .getByRole("button", { name: "更换设计系统", exact: true })
-    .waitFor()
-
+  await systemPicker.click()
+  await page.getByLabel("切换已下载版本").selectOption(v200Local.id)
+  await page.getByText(/设计市场 · v2.0.0 · 只读/).waitFor()
+  await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
+  await draft.getByRole("button", { name: "选择模板", exact: true }).click()
+  await templates.getByRole("button", { name: "选择模板", exact: true }).click()
+  await templates.getByText(/最低适配 v1\.2\.0/).first().waitFor()
+  assert.equal(await templates.getByRole("button", { name: /筛选表格.*来自设计市场/ }).isDisabled(), true)
+  await templates.getByRole("button", { name: "取消", exact: true }).click()
+  await page.getByRole("button", { name: "刷新本地资产", exact: true }).click()
   // Switch back to v1.2.0 and pick template inside editor's DesignTemplateDialog
   await page.getByLabel("测试直接切换系统版本").selectOption(v120Local.id)
   await page.getByRole("button", { name: "进入编辑器模板弹窗", exact: true }).click()
@@ -571,16 +563,29 @@ try {
   await page.getByText(/已下载模板「筛选表格」/).waitFor()
   await page.getByText(/需补齐设计系统/).waitFor({ state: "detached" })
 
-  // Selecting repaired v1.2.0 in creation view -> uninstalling it in overlay clears stale selection
-  await page.getByRole("button", { name: "进入新建设计", exact: true }).click()
-  await page.getByRole("button", { name: "高级设置" }).click()
+  // Launch from a group overview. The real market nonce must select a standalone draft exactly once.
   const repairedV120 = localStore.listAllSystemInfos().find((s) => s.marketVersion === "1.2.0")!
-  const pickerSelect = page.getByLabel("测试直接切换系统版本")
-  await pickerSelect.locator(`option[value="${repairedV120.id}"]`).waitFor({ state: "attached" })
-  await pickerSelect.selectOption(repairedV120.id)
-  assert.equal(await pickerSelect.inputValue(), repairedV120.id)
-
-  await page.getByRole("button", { name: "浏览设计市场", exact: true }).click()
+  await page.getByRole("button", { name: "进入新建设计", exact: true }).click()
+  await page.getByRole("button", { name: "新建分组", exact: true }).click()
+  await page.getByLabel("名称", { exact: true }).fill("市场入口分组")
+  await page.getByRole("button", { name: "保存", exact: true }).click()
+  await page.getByRole("heading", { name: "市场入口分组" }).waitFor()
+  await openMarket()
+  const overlay = page.getByRole("dialog", { name: "设计市场浮层" })
+  await overlay.getByRole("button", { name: /^已下载/ }).click()
+  page.once("dialog", dialog => {
+    assert.match(dialog.message(), /替换草稿/)
+    void dialog.accept()
+  })
+  await overlay.getByRole("button", { name: "用此系统新建设计", exact: true }).click()
+  await draft.waitFor()
+  await page.getByRole("button", { name: "更换设计风格：企业工作台" }).waitFor()
+  await page.waitForFunction(() => Reflect.get(window, "pendingMarketCreate")() === null)
+  const marketDraft = await page.evaluate(() => Reflect.get(window, "workspaceTarget")().draft)
+  assert.equal(marketDraft.groupId, null)
+  assert.equal(marketDraft.state.selectedDesignSystemId, repairedV120.id)
+  assert.equal(await page.evaluate(() => Reflect.get(window, "workspaceCalls").prompts), 0)
+  await openMarket()
   const overlayDialog = page.getByRole("dialog", { name: "设计市场浮层" })
   await overlayDialog.waitFor()
   await overlayDialog
@@ -596,7 +601,8 @@ try {
   await page.getByRole("button", { name: "确认卸载", exact: true }).click()
   await overlayV120Row.waitFor({ state: "detached" })
   await page.getByRole("button", { name: "返回新建设计", exact: true }).first().click()
-  assert.equal(await pickerSelect.inputValue(), "")
+  await page.getByRole("button", { name: "更换设计风格：未选择" }).waitFor()
+  assert.equal(await page.evaluate(() => Reflect.get(window, "workspaceTarget")().draft.draftId), marketDraft.draftId)
 
   // Scenario 6: App-market 3-state UI (下载 -> 卸载 -> 可更新至 + 更新 + 卸载) on Home, Detail & Downloaded
   const updDraft100 = service.createSystemDraft(

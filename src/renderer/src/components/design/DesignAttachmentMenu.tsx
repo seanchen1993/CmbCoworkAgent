@@ -11,6 +11,8 @@ import {
 } from "@/components/ui/dropdown-menu"
 
 interface DesignAttachmentMenuProps {
+  mode?: "html" | "vector"
+  onImportFig?: () => void
   attachmentLoading: boolean
   onCanvasImages?: () => void
   importDisabled: boolean
@@ -45,6 +47,7 @@ const buttonStyle: CSSProperties = {
 }
 
 export function DesignAttachmentMenu({
+  mode = "html", onImportFig,
   attachmentLoading,
   onCanvasImages,
   importDisabled,
@@ -119,7 +122,7 @@ export function DesignAttachmentMenu({
             >
               画布图片（供 AI 插入）
             </DropdownMenuItem>
-          ) : (
+          ) : mode === "html" && (
             <>
               <DropdownMenuItem
                 disabled={pageAssetsDisabled || attachmentLoading}
@@ -143,7 +146,7 @@ export function DesignAttachmentMenu({
           {!onCanvasImages && (
             <>
               <DropdownMenuSeparator />
-              {onAssociateTemplate && (
+              {mode === "html" && onAssociateTemplate && (
                 <>
                   <DropdownMenuItem disabled={templateDisabled} onSelect={onAssociateTemplate}>
                     <span aria-hidden="true">▣</span>关联页面模板
@@ -151,6 +154,9 @@ export function DesignAttachmentMenu({
                   <DropdownMenuSeparator />
                 </>
               )}
+              {onImportFig && <DropdownMenuItem disabled={importDisabled} onSelect={selectAfterClose(onImportFig)}>
+                导入 Figma .fig
+              </DropdownMenuItem>}
               <DropdownMenuItem
                 disabled={importDisabled}
                 onSelect={selectAfterClose(onImportPrototypeZip)}
@@ -172,9 +178,9 @@ export function DesignAttachmentMenu({
                   >
                     <span aria-hidden="true">📄</span>导入 HTML / ZIP
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={onAttachCode}>
+                  {mode === "html" && <DropdownMenuItem onSelect={onAttachCode}>
                     <span aria-hidden="true">🗂️</span>关联代码
-                  </DropdownMenuItem>
+                  </DropdownMenuItem>}
                 </>
               )}
             </>

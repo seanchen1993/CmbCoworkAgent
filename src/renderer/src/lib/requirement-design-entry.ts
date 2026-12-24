@@ -107,13 +107,13 @@ export function buildSpaceRequirementDesignPrompt(requirementName: string): stri
   return [`请根据已附加的需求文档，为「${target}」生成高保真交互原型。`].join("\n")
 }
 
-export function openRequirementDesign(entry: RequirementDesignEntry): void {
-  setRequirementNavigation({ target: "design", entries: [entry] })
+export function openRequirementDesign(entry: RequirementDesignEntry, groupId?: string | null): void {
+  setRequirementNavigation({ target: "design", entries: [entry], groupId })
 }
 
-export function openRequirementDesignBatch(entries: RequirementDesignEntry[]): void {
+export function openRequirementDesignBatch(entries: RequirementDesignEntry[], groupId?: string | null): void {
   if (entries.length === 0) return
-  setRequirementNavigation({ target: "design", entries })
+  setRequirementNavigation({ target: "design", entries, groupId })
 }
 
 export function returnToRequirementConversation(requirementId: string): void {

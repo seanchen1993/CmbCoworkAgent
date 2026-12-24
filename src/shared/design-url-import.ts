@@ -1,4 +1,4 @@
-import type { DesignSessionSeed, DesignSessionSnapshot } from "./managed-design-session"
+import type { DesignCreationOptions, DesignSessionSeed, DesignSessionSnapshot } from "./managed-design-session"
 
 export const DESIGN_IMPORT_PROGRESS_CHANNEL = "design:import-url-progress"
 
@@ -65,7 +65,7 @@ export interface DesignInteractionRecordingStatus {
 }
 
 export type DesignUrlImportCommit =
-  | { mode: "create"; seed: DesignSessionSeed }
+  | ({ mode: "create"; seed: DesignSessionSeed } & DesignCreationOptions)
   | { mode: "attach"; sessionId: string; attachment: NonNullable<DesignSessionSnapshot["state"]["attachedFiles"]>[number] }
 
 export interface DesignUrlImportApi {

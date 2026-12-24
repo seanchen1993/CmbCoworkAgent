@@ -1,26 +1,25 @@
-import React, { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { createRoot } from "react-dom/client"
 import type { DesignSystemInfo } from "../../src/shared/design-system"
-import type { DesignCreationSelection } from "../../src/renderer/src/components/design/types"
-import { DesignCreationPage } from "../../src/renderer/src/components/design/DesignCreationPage"
-import {
-  DesignSystemLibraryDialog,
-  type DesignSystemLibraryMode
-} from "../../src/renderer/src/components/design/DesignSystemLibraryDialog"
+import { installWorkspaceApi } from "./design-workspace-api"
+import { DesignModeEntryView } from "../../src/renderer/src/components/design/DesignModeEntryView"
+import { useDesignMarketIntent } from "../../src/renderer/src/components/design/use-design-workspace-controller"
+import { useAppStore } from "../../src/renderer/src/lib/store"
 import { DesignTemplateDialog } from "../../src/renderer/src/components/design/DesignTemplateDialog"
 import { DesignMarketOverlay } from "../../src/renderer/src/components/design/market/DesignMarketOverlay"
 import { DesignMarketPanel } from "../../src/renderer/src/components/design/market/DesignMarketPanel"
 import type { DesignPageTemplate } from "../../src/renderer/src/components/design/use-design-template-selection"
 
-function Fixture() {
+installWorkspaceApi()
+Object.assign(window, {
+  pendingMarketCreate: () => useAppStore.getState().designMarketPendingCreate
+})
+export function Fixture() {
   const [actorId, setActorId] = useState("linan")
   const [surface, setSurface] = useState<"market" | "create" | "editor">("create")
   const [systems, setSystems] = useState<DesignSystemInfo[]>([])
   const [selectedSystemId, setSelectedSystemId] = useState<string | null>(null)
-  const [systemLibrary, setSystemLibrary] = useState<{
-    mode: DesignSystemLibraryMode
-    id?: string | null
-  } | null>(null)
+  useDesignMarketIntent(useCallback(() => setSurface("create"), []))
   const [marketOverlay, setMarketOverlay] = useState<{
     open: boolean
     initialSystemId?: string | null
@@ -28,7 +27,6 @@ function Fixture() {
   const [catalogRevision, setCatalogRevision] = useState(0)
   const [editorDialogOpen, setEditorDialogOpen] = useState(false)
   const [editorTemplate, setEditorTemplate] = useState<DesignPageTemplate | null>(null)
-  const [createdSelection, setCreatedSelection] = useState<DesignCreationSelection | null>(null)
 
   const refresh = useCallback(async () => {
     const list = await window.api.design.listSystems()
@@ -44,14 +42,11 @@ function Fixture() {
   }, [refresh])
 
   const switchActor = async (next: string) => {
-    await (window as any).fixtureSetActor(next)
+    await Reflect.get(window, "fixtureSetActor")(next)
     setActorId(next)
     await refresh()
   }
 
-  const orderedSystems = systems.filter(
-    (s) => (!s.removedFromPicker && s.isLatest !== false) || s.id === selectedSystemId
-  )
   const selectedSystem = systems.find((s) => s.id === selectedSystemId) ?? null
 
   return (
@@ -100,39 +95,14 @@ function Fixture() {
             key={actorId}
             mode="standalone"
             onAssetsChanged={() => void refresh()}
-            onOpenNewDesign={(sysLocalId) => {
-              if (sysLocalId) setSelectedSystemId(sysLocalId)
-              setSurface("create")
-              void refresh()
-            }}
+            onOpenNewDesign={useAppStore.getState().openNewDesignFromMarket}
           />
         </div>
       )}
 
       {surface === "create" && (
-        <div className="h-[880px]">
-          <DesignCreationPage
-            onBack={() => {}}
-            workspacePath="/workspace/demo"
-            workspaceLoading={false}
-            onSelectWorkspace={() => {}}
-            designSystemGroups={[{ label: "全部", items: orderedSystems }]}
-            selectedDesignSystemId={selectedSystemId}
-            onDesignSystemChange={setSelectedSystemId}
-            onOpenSystemLibrary={(mode) => setSystemLibrary({ mode, id: selectedSystemId })}
-            onBrowseMarket={(systemId) =>
-              setMarketOverlay({ open: true, initialSystemId: systemId ?? null })
-            }
-            catalogRevision={catalogRevision}
-            importingSource={null}
-            onEnterDesign={(selection) => {
-              setCreatedSelection(selection)
-              setEditorTemplate(selection.template)
-            }}
-            onImportUrl={() => {}}
-            onImportHtml={() => {}}
-            onImportPrototypeZip={() => {}}
-          />
+        <div className="flex h-[880px]">
+          <DesignModeEntryView />
         </div>
       )}
 
@@ -141,9 +111,7 @@ function Fixture() {
           <button type="button" onClick={() => setEditorDialogOpen(true)}>
             打开关联页面模板
           </button>
-          <output data-testid="editor-template">
-            {JSON.stringify(editorTemplate)}
-          </output>
+          <output data-testid="editor-template">{JSON.stringify(editorTemplate)}</output>
           {editorDialogOpen && (
             <DesignTemplateDialog
               initial={editorTemplate}
@@ -165,21 +133,6 @@ function Fixture() {
         </div>
       )}
 
-      {systemLibrary && (
-        <DesignSystemLibraryDialog
-          systems={systems}
-          mode={systemLibrary.mode}
-          initialId={systemLibrary.id}
-          onChanged={refresh}
-          onBrowseMarket={() => {
-            setSystemLibrary(null)
-            setMarketOverlay({ open: true, initialSystemId: null })
-          }}
-          onSelect={(sys) => setSelectedSystemId(sys?.id ?? null)}
-          onClose={() => setSystemLibrary(null)}
-        />
-      )}
-
       <DesignMarketOverlay
         open={marketOverlay.open}
         initialSystemId={marketOverlay.initialSystemId}
@@ -190,8 +143,6 @@ function Fixture() {
         }}
         onAssetsChanged={() => void refresh()}
       />
-
-      <output data-testid="created-selection">{JSON.stringify(createdSelection)}</output>
     </div>
   )
 }

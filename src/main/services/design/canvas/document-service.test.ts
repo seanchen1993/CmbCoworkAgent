@@ -42,6 +42,44 @@ describe("canvas durable revisions", () => {
     id = (await service.create({ requestId: "unit", workspace })).id
   })
 
+  it("creates a grouped blank revision once and checks immutable replay options after a move and restart", async () => {
+    const group = manager.createGroup({ title: "Canvas" })
+    const options = { workspace, requestId: "grouped", groupId: group.id, preferredModelId: "custom:one",
+      designSystem: { id: "one", name: "One" }, initialSettings: { memoryEnabled: true } }
+    const session = await service.create(options)
+    expect(session).toMatchObject({ meta: { groupId: group.id, designSystemId: "one" },
+      settings: { memoryEnabled: true, outputStyle: "default" },
+      state: { messages: [], inputValue: "", attachedFiles: null, canvas: { revision: 0 } } })
+    expect(store.canvasHead(session.id)?.revision).toBe(0)
+    manager.setSessionGroup(session.id, null, group.id)
+    db.close()
+    connect()
+    expect(await service.create(options)).toMatchObject({ id: session.id, meta: { groupId: null } })
+    for (const patch of [{ groupId: null }, { preferredModelId: "custom:two" }, { initialSettings: {} },
+      { designSystem: { id: "two", name: "Two" } }]) {
+      await expect(service.create({ ...options, ...patch })).rejects.toThrow("已使用")
+    }
+    expect(manager.list()).toHaveLength(2)
+  })
+
+  it("refuses a missing group and rolls back files and the canvas head when the group disappears before insert", async () => {
+    const group = manager.createGroup({ title: "临时" })
+    const options = { workspace, requestId: "missing-group", groupId: group.id }
+    const sessionId = "ds_canvas_" + canvasHash(options.requestId).slice(0, 32)
+    const publish = service.files.publish.bind(service.files)
+    vi.spyOn(service.files, "publish").mockImplementationOnce(async (...args) => {
+      const result = await publish(...args)
+      manager.dissolveGroup(group.id)
+      return result
+    })
+    await expect(service.create(options)).rejects.toThrow("不存在")
+    await expect(service.create(options)).rejects.toThrow("不存在")
+    expect(service.files.publish).toHaveBeenCalledOnce()
+    expect(store.canvasHead(sessionId)).toBeNull()
+    expect(store.get(sessionId)).toBeNull()
+    await expect(access(join(workspace, ".cmb-design", sessionId))).rejects.toThrow()
+  })
+
   it("persists independent working directories for each new canvas and replays the same request", async () => {
     const workspaces = new DesignSessionWorkspaces(join(workspace, "design-workspaces"))
     const managed = new CanvasDocumentService(store, manager, undefined, undefined, undefined, workspaces)
@@ -77,9 +115,14 @@ describe("canvas durable revisions", () => {
     }
     const sibling = seed("ds_shared_sibling")
     const active = seed("ds_shared_active")
+    const group = manager.createGroup({ title: "AI" })
+    manager.setSessionGroup(active.id, group.id)
+    manager.setSessionPinned(active.id, true)
     await promote(sibling.id)
     await expect(managed.promote(active.id, shared, () => { throw new Error("write failed") })).rejects.toThrow("write failed")
     await promote(active.id)
+    expect(store.get(active.id)?.meta).toMatchObject({ kind: "canvas", groupId: group.id, groupPosition: 1, pinned: true })
+    expect(manager.get(active.id).meta).toEqual(store.get(active.id)?.meta)
     const projected = (root: string, id: string) => join(root, ".cmb-design", id, "canvas.json")
     expect(store.get(active.id)?.workspacePath).toBe(shared)
     await access(projected(shared, active.id))

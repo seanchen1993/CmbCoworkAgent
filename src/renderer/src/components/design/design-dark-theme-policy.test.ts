@@ -104,6 +104,14 @@ function channels(value: string): number[] {
   return [1, 3, 5].map((offset) => Number.parseInt(value.slice(offset, offset + 2), 16) / 255)
 }
 
+// Sidebar hover and accent tokens can be translucent hex or CSS rgb() colors.
+function composite(value: string, base: number[], opacity = 1): number[] {
+  const rgb = value.match(/^rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)\)$/)
+  const ink = rgb ? rgb.slice(1, 4).map((v) => Number(v) / 255) : channels(value.slice(0, 7))
+  const alpha = rgb ? Number(rgb[4]) : value.length === 9 ? parseInt(value.slice(7), 16) / 255 : 1
+  return ink.map((channel, i) => base[i] + (channel - base[i]) * alpha * opacity)
+}
+
 function luminance([red, green, blue]: number[]): number {
   const linear = (value: number) =>
     value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
@@ -223,6 +231,35 @@ describe("design mode dark-theme visibility policy", () => {
       /textarea\{[^}]*background:Canvas;color:CanvasText;caret-color:CanvasText/
     )
     expect(runtime).not.toContain("color:${cs.color}")
+  })
+
+  it.each(
+    THEME_DEFINITIONS.filter(({ id }) => ["codex-dark", "nord-dark", "ayu-dark"].includes(id))
+  )("keeps design sidebar labels, metadata and counts legible in $id", ({ palette }) => {
+    const base = channels(palette.sidebar)
+    const hover = composite(palette.sidebarHover, base)
+    const selected = composite(palette.sidebarAccent, base)
+    for (const surface of [base, hover, selected]) {
+      const ink = channels(
+        surface === selected ? palette.sidebarAccentForeground : palette.sidebarForeground
+      )
+      const secondary = composite(palette.sidebarForeground, surface, 0.8)
+      expect(contrast(ink, surface), "title and status").toBeGreaterThanOrEqual(4.5)
+      expect(contrast(secondary, surface), "time, requirement and icons").toBeGreaterThanOrEqual(
+        4.5
+      )
+      expect(contrast(ink, composite(palette.muted, surface)), "count").toBeGreaterThanOrEqual(4.5)
+    }
+    const search = channels(palette.background)
+    expect(
+      contrast(composite(palette.mutedForeground, search), search),
+      "placeholder"
+    ).toBeGreaterThanOrEqual(4.5)
+    const menu = channels(palette.popover)
+    expect(
+      contrast(channels(palette.popoverForeground), composite(palette.destructive, menu, 0.1)),
+      "focused delete action"
+    ).toBeGreaterThanOrEqual(4.5)
   })
 
   it.each(THEME_DEFINITIONS)("keeps Design Mode control pairs legible in $id", ({ palette }) => {

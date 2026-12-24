@@ -1,11 +1,17 @@
 import type { DesignImportBaselineRef } from "../../../shared/requirement-design-source"
 import { readRequirementBaseline } from "./requirement-baseline"
-import { defaultImportTitle } from "../../../shared/design-title"
+import { parse } from "parse5"
+import { defaultDesignTitle, defaultImportTitle } from "../../../shared/design-title"
 import fs from "node:fs"
 import fsp from "node:fs/promises"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
-import type { DesignArtifactPackageRef } from "../../../shared/design-package"
+import {
+  packageBatchLimits,
+  packagePageTitles,
+  type DesignPackageBatchInfo,
+  type DesignArtifactPackageRef
+} from "../../../shared/design-package"
 import { openStableFileHandle, readStableFileHandleBounded } from "../stable-file-handle"
 import { rankTemplateEntryPages } from "./template-packages"
 import {
@@ -14,10 +20,7 @@ import {
   extractZipStreaming,
   normalizePackageRelativePath
 } from "./streaming-zip"
-import {
-  auditPackageDependencies,
-  copySingleHtmlWithDependencies
-} from "./package-dependencies"
+import { auditPackageDependencies, copySingleHtmlWithDependencies } from "./package-dependencies"
 export const DESIGN_ARTIFACTS_DIR = ".cmb-design"
 const STAGING_TTL_MS = 10 * 60_000
 const STALE_STAGING_MS = 60 * 60_000
@@ -235,17 +238,30 @@ async function moveDirectorySafe(sourceDir: string, targetDir: string): Promise<
   }
 }
 
-export async function prepareDesignPackageFiles(sourcePath: string, filesDir: string, signal?: AbortSignal) {
+export async function prepareDesignPackageFiles(
+  sourcePath: string,
+  filesDir: string,
+  signal?: AbortSignal
+) {
   signal?.throwIfAborted()
   const isZip = /\.zip$/i.test(sourcePath)
   if (!isZip && !/\.html?$/i.test(sourcePath)) throw new Error("请选择 .html、.htm 或 .zip 文件")
   const prepared = isZip
-    ? { ...await extractZipStreaming(sourcePath, filesDir, undefined, signal), missingAssets: [], outOfScopeAssets: [] }
+    ? {
+        ...(await extractZipStreaming(sourcePath, filesDir, undefined, signal)),
+        missingAssets: [],
+        outOfScopeAssets: []
+      }
     : copySingleHtmlWithDependencies(sourcePath, filesDir)
   signal?.throwIfAborted()
   const pages = rankTemplateEntryPages(prepared.files)
   if (!pages.length) throw new Error("压缩包或文件中未找到 HTML 入口页面")
-  return { ...prepared, sourceKind: isZip ? "zip" as const : "html" as const, pages, defaultEntryPath: isZip ? pages[0] : path.basename(sourcePath) }
+  return {
+    ...prepared,
+    sourceKind: isZip ? ("zip" as const) : ("html" as const),
+    pages,
+    defaultEntryPath: isZip ? pages[0] : path.basename(sourcePath)
+  }
 }
 
 export function assertDesignPackagePath(root: string, target: string, allowMissing = false): void {
@@ -256,8 +272,7 @@ export function assertDesignPackagePath(root: string, target: string, allowMissi
   for (const part of ["", ...relative.split(path.sep).filter(Boolean)]) {
     if (part) current = path.join(current, part)
     try {
-      if (fs.lstatSync(current).isSymbolicLink())
-        throw new Error("设计文件路径不可包含符号链接")
+      if (fs.lstatSync(current).isSymbolicLink()) throw new Error("设计文件路径不可包含符号链接")
     } catch (error) {
       if (allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") return
       throw error
@@ -266,7 +281,11 @@ export function assertDesignPackagePath(root: string, target: string, allowMissi
 }
 
 export async function copyDesignPackageFiles(
-  root: string, files: Iterable<string>, directory: string, signal: AbortSignal
+  root: string,
+  files: Iterable<string>,
+  directory: string,
+  signal: AbortSignal,
+  byteBudget = DEFAULT_PACKAGE_SIZE_LIMITS.maxTotalBytes
 ): Promise<string[]> {
   const limits = DEFAULT_PACKAGE_SIZE_LIMITS
   const copied: string[] = []
@@ -279,14 +298,19 @@ export async function copyDesignPackageFiles(
     if (copied.length >= limits.maxFiles) throw new Error("设计页面资源超出数量限制")
     const opened = await openStableFileHandle(root, source, { rejectLeafSymlink: true })
     try {
-      const limit = Math.min(limits.maxTotalBytes - totalBytes,
-        /\.html?$/i.test(name) ? limits.maxHtmlBytes : limits.maxFileBytes)
+      const limit = Math.min(
+        byteBudget - totalBytes,
+        limits.maxTotalBytes - totalBytes,
+        /\.html?$/i.test(name) ? limits.maxHtmlBytes : limits.maxFileBytes
+      )
       if (opened.size > limit) throw new Error("设计页面资源超出大小限制")
       const bytes = await readStableFileHandleBounded(opened, limit)
       signal.throwIfAborted()
       const destination = path.join(directory, name)
+      assertDesignPackagePath(directory, destination, true)
       await fsp.mkdir(path.dirname(destination), { recursive: true })
-      await fsp.writeFile(destination, bytes, { flag: "wx", signal })
+      assertDesignPackagePath(directory, destination, true)
+      await fsp.writeFile(destination, bytes, { flag: "wx", signal, mode: 0o600 })
       copied.push(name)
       totalBytes += bytes.length
     } finally {
@@ -296,7 +320,56 @@ export async function copyDesignPackageFiles(
   return copied
 }
 
+async function previewPageTitles(root: string, pages: string[], signal?: AbortSignal) {
+  const titles: Record<string, string> = {}
+  for (const page of pages.slice(0, 50)) {
+    signal?.throwIfAborted()
+    const file = await openStableFileHandle(root, path.join(root, page), {
+      rejectLeafSymlink: true
+    })
+    try {
+      const bytes = Buffer.alloc(Math.min(file.size, 8192))
+      const { bytesRead } = await file.handle.read(bytes, 0, bytes.length, 0)
+      await file.assertPathIdentity()
+      const doc = parse(bytes.toString("utf8", 0, bytesRead), { sourceCodeLocationInfo: true })
+      const html = doc.childNodes.find((node) => node.nodeName === "html")
+      const head =
+        html && "childNodes" in html && html.childNodes.find((node) => node.nodeName === "head")
+      const title =
+        head && "childNodes" in head && head.childNodes.find((node) => node.nodeName === "title")
+      if (!title || !("tagName" in title) || !title.sourceCodeLocation?.endTag) continue
+      const text = title.childNodes.map((node) => ("value" in node ? node.value : "")).join("")
+      const normalized = defaultDesignTitle(text.replace(/\s+/g, " "), "")
+      if (normalized && !normalized.includes("\uFFFD")) titles[page] = normalized
+    } finally {
+      await file.close()
+    }
+  }
+  return titles
+}
+
+export interface BatchStage {
+  stageId: string
+  workspaceRoot: string
+  pages: string[]
+  pageTitles: Record<string, string>
+  defaultEntryPath: string
+  info: DesignPackageBatchInfo
+  signal: AbortSignal
+  claim: () => void
+  copy: (
+    entryPath: string,
+    directory: string,
+    signal: AbortSignal
+  ) => Promise<Awaited<ReturnType<typeof prepareDesignPackageFiles>> & { title: string }>
+}
+
 interface StagedPackageImport {
+  batchInfo?: DesignPackageBatchInfo
+  batch?: AbortController
+  batchOnly?: boolean
+  singleCanvas?: boolean
+  onDiscard?: () => void
   stageId: string
   ownerId: number
   sourceKind: "html" | "zip"
@@ -306,6 +379,7 @@ interface StagedPackageImport {
   filesDir: string
   workspaceRoot: string
   pages: string[]
+  pageTitles: Record<string, string>
   defaultEntryPath: string
   files: string[]
   totalBytes: number
@@ -352,10 +426,15 @@ export class DesignPackageService {
   lockSession(id: string, operation: "import" | "migration"): () => void {
     this.assertSessionAvailable(id)
     this.sessionFileOperations.set(id, operation)
-    return () => { this.sessionFileOperations.delete(id) }
+    return () => {
+      this.sessionFileOperations.delete(id)
+    }
   }
 
-  private ensureArtifactsRoot(workspacePath: string): { workspaceRoot: string; artifactsRoot: string } {
+  private ensureArtifactsRoot(workspacePath: string): {
+    workspaceRoot: string
+    artifactsRoot: string
+  } {
     const workspaceRoot = path.resolve(workspacePath)
     if (!fs.existsSync(workspaceRoot) || !fs.statSync(workspaceRoot).isDirectory()) {
       throw new Error(`工作目录不可用：${workspaceRoot}`)
@@ -378,7 +457,14 @@ export class DesignPackageService {
       const now = Date.now()
       for (const entry of fs.readdirSync(artifactsRoot, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue
-        if (!entry.name.startsWith(".import-staging-") && !entry.name.startsWith(".migrate-")) continue
+        if (
+          [...this.staged.values()].some(
+            (stage) => stage.stageDir === path.join(artifactsRoot, entry.name)
+          )
+        )
+          continue
+        if (!entry.name.startsWith(".import-staging-") && !entry.name.startsWith(".migrate-"))
+          continue
         const full = path.join(artifactsRoot, entry.name)
         const stat = fs.statSync(full)
         if (now - stat.mtimeMs > STALE_STAGING_MS) {
@@ -394,8 +480,10 @@ export class DesignPackageService {
     ownerId: number,
     sourcePath: string,
     workspacePath: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onDiscard?: () => void
   ): Promise<{
+    batchInfo?: DesignPackageBatchInfo
     stageId: string
     sourceKind: "html" | "zip"
     label: string
@@ -443,6 +531,23 @@ export class DesignPackageService {
       )
       const label = path.basename(resolvedSource) || "HTML 页面"
 
+      const previewTitles =
+        isZip && pages.length > 1 ? await previewPageTitles(filesDir, pages, signal) : {}
+      const normalizedTitles = packagePageTitles(pages, previewTitles)
+      const batchInfo =
+        isZip && pages.length > 1
+          ? {
+              totalBytes,
+              fileCount: files.length,
+              ...packageBatchLimits(totalBytes, files.length),
+              // Keep the preview bounded, while retaining the complete normalized map
+              // internally for the selected pages committed by the batch coordinator.
+              pageTitles: Object.fromEntries(
+                pages.slice(0, 50).map((page) => [page, normalizedTitles[page]])
+              )
+            }
+          : undefined
+      signal?.throwIfAborted()
       const timer = setTimeout(() => {
         void this.cancelStage(ownerId, stageId)
       }, STAGING_TTL_MS)
@@ -450,6 +555,8 @@ export class DesignPackageService {
 
       this.staged.set(stageId, {
         stageId,
+        batchInfo,
+        onDiscard,
         ownerId,
         sourceKind: isZip ? "zip" : "html",
         label,
@@ -458,6 +565,7 @@ export class DesignPackageService {
         filesDir,
         workspaceRoot,
         pages,
+        pageTitles: normalizedTitles,
         defaultEntryPath,
         files,
         totalBytes,
@@ -468,6 +576,7 @@ export class DesignPackageService {
       })
 
       return {
+        ...(batchInfo && { batchInfo }),
         stageId,
         sourceKind: isZip ? "zip" : "html",
         label,
@@ -490,25 +599,154 @@ export class DesignPackageService {
     const item = this.staged.get(stageId)
     if (!item || item.ownerId !== ownerId) return false
     clearTimeout(item.timer)
+    item.batch?.abort()
     this.staged.delete(stageId)
     await item.copying?.catch(() => undefined)
     await removeDirectoryWithRetry(item.stageDir).catch(() => undefined)
+    item.onDiscard?.()
     return true
   }
 
+  async withBatchStage<T>(
+    ownerId: number,
+    stageId: string,
+    work: (lease: BatchStage) => Promise<T>
+  ): Promise<T> {
+    const stage = this.staged.get(stageId)
+    if (!stage || stage.ownerId !== ownerId)
+      throw new Error("导入任务已过期或不存在，请重新选择文件")
+    if (!stage.batchInfo || stage.sourceKind !== "zip") throw new Error("请选择多页面 ZIP 文件")
+    if (stage.copying || stage.singleCanvas) throw new Error("导入文件已被其他操作占用")
+    clearTimeout(stage.timer)
+    const abort = (stage.batch = new AbortController())
+    const lease: BatchStage = {
+      stageId,
+      workspaceRoot: stage.workspaceRoot,
+      pages: stage.pages,
+      pageTitles: stage.pageTitles,
+      defaultEntryPath: stage.defaultEntryPath,
+      info: stage.batchInfo,
+      signal: abort.signal,
+      claim: () => {
+        stage.batchOnly = true
+      },
+      copy: async (entryPath, directory, signal) => {
+        if (stage.batch !== abort || !stage.pages.includes(entryPath))
+          throw new Error("无效的离线页面入口")
+        const combined = AbortSignal.any([signal, abort.signal])
+        combined.throwIfAborted()
+        const root = fs.realpathSync(stage.workspaceRoot)
+        const filesDir = path.join(root, path.relative(stage.workspaceRoot, stage.filesDir))
+        assertDesignPackagePath(root, filesDir)
+        const files = await copyDesignPackageFiles(
+          filesDir,
+          stage.files,
+          directory,
+          combined,
+          stage.totalBytes
+        )
+        combined.throwIfAborted()
+        return {
+          files,
+          pages: stage.pages,
+          totalBytes: stage.totalBytes,
+          sourceKind: "zip",
+          title: stage.label,
+          defaultEntryPath: stage.defaultEntryPath,
+          missingAssets: [],
+          outOfScopeAssets: []
+        }
+      }
+    }
+    // Publish the exclusive promise before allowing any async filesystem work.
+    const pending: Promise<T> = (stage.copying = Promise.resolve().then(() => work(lease))) as Promise<T>
+    try {
+      return await pending
+    } finally {
+      stage.copying = undefined
+      stage.batch = undefined
+      if (this.staged.get(stageId) === stage)
+        stage.timer = setTimeout(
+          () => void this.cancelStage(ownerId, stageId),
+          STAGING_TTL_MS
+        ).unref()
+    }
+  }
+
+  async installStagedEntry(
+    stage: BatchStage,
+    input: {
+      entryPath: string
+      sessionId: string
+      workspacePath: string
+    }
+  ): Promise<StagedCommitResult> {
+    stage.signal.throwIfAborted()
+    const { entryPath, sessionId, workspacePath } = input
+    if (!stage.pages.includes(entryPath) || !/^ds_[\w-]+$/.test(sessionId))
+      throw new Error("无效的导入入口或设计 ID")
+    const { artifactsRoot } = this.ensureArtifactsRoot(workspacePath)
+    const artifact = path.join(artifactsRoot, makeSafeDesignPackageId(sessionId + "_design-main"))
+    await fsp.mkdir(artifact, { mode: 0o700 })
+    const version = "pkg_" + randomUUID().replaceAll("-", "").slice(0, 16)
+    const packageRoot = path.join(artifact, "packages", version, "files")
+    const rollback = async () => {
+      assertDesignPackagePath(artifactsRoot, artifact, true)
+      await removeDirectoryWithRetry(artifact)
+    }
+    try {
+      await fsp.mkdir(packageRoot, { recursive: true, mode: 0o700 })
+      assertDesignPackagePath(artifactsRoot, packageRoot)
+      const { files } = await stage.copy(entryPath, packageRoot, stage.signal)
+      const entryFilePath = path.join(packageRoot, entryPath)
+      const handle = await openStableFileHandle(packageRoot, entryFilePath, {
+        rejectLeafSymlink: true
+      })
+      let html: string
+      try {
+        html = (await readStableFileHandleBounded(handle, MAX_PACKAGE_HTML_BYTES)).toString("utf8")
+      } finally {
+        await handle.close()
+      }
+      stage.signal.throwIfAborted()
+      if (!html.trim()) throw new Error("入口 HTML 内容为空")
+      const audit = auditPackageDependencies(packageRoot, entryPath, files)
+      return {
+        packageRef: { version, entryPath, sourceKind: "zip", assetCount: files.length - 1 },
+        packageRoot,
+        entryFilePath,
+        html,
+        ...audit,
+        rollback
+      }
+    } catch (error) {
+      await rollback()
+      throw error
+    }
+  }
+
   async copyStagedEntry(
-    ownerId: number, stageId: string, entry: string, workspace: string,
-    directory: string, signal: AbortSignal
+    ownerId: number,
+    stageId: string,
+    entry: string,
+    workspace: string,
+    directory: string,
+    signal: AbortSignal,
+    batchSignal?: AbortSignal
   ): Promise<Awaited<ReturnType<typeof prepareDesignPackageFiles>> & { title: string }> {
-    const stage = this.requireStage(ownerId, stageId, workspace)
+    const stage = this.requireStage(ownerId, stageId, workspace, batchSignal)
     if (!stage.pages.includes(entry)) throw new Error("无效的离线页面入口")
-    const root = path.join(fs.realpathSync(stage.workspaceRoot), path.relative(stage.workspaceRoot, stage.filesDir))
+    const root = path.join(
+      fs.realpathSync(stage.workspaceRoot),
+      path.relative(stage.workspaceRoot, stage.filesDir)
+    )
     assertDesignPackagePath(fs.realpathSync(stage.workspaceRoot), root)
     const copying = copyDesignPackageFiles(root, stage.files, directory, signal)
     stage.copying = copying
     try {
       const files = await copying
       if (this.staged.get(stageId) !== stage) throw new Error("导入任务已取消")
+      stage.singleCanvas = true
       return { ...stage, files, title: stage.label }
     } finally {
       stage.copying = undefined
@@ -519,11 +757,19 @@ export class DesignPackageService {
     return defaultImportTitle(this.requireStage(ownerId, stageId, workspace).label, "HTML 页面")
   }
 
-  private requireStage(ownerId: number, stageId: string, workspace: string): StagedPackageImport {
+  private requireStage(
+    ownerId: number,
+    stageId: string,
+    workspace: string,
+    batchSignal?: AbortSignal
+  ): StagedPackageImport {
     const stage = this.staged.get(stageId)
-    if (!stage || stage.ownerId !== ownerId) throw new Error("导入任务已过期或不存在，请重新选择文件")
+    if (!stage || stage.ownerId !== ownerId)
+      throw new Error("导入任务已过期或不存在，请重新选择文件")
     if (!sameDirectory(stage.workspaceRoot, workspace)) throw new Error("导入任务工作目录已切换")
-    if (stage.copying) throw new Error("正在读取导入文件，请稍后重试")
+    const batchLease = batchSignal !== undefined && stage.batch?.signal === batchSignal
+    if (stage.batchOnly && !batchLease) throw new Error("该文件已用于批量导入，请重新选择文件")
+    if (stage.copying && !batchLease) throw new Error("正在读取导入文件，请稍后重试")
     return stage
   }
 
@@ -552,8 +798,10 @@ export class DesignPackageService {
     const entryInStage = path.join(stage.filesDir, normalizedEntry)
     const canonicalWorkspace = fs.realpathSync(stage.workspaceRoot)
     for (const file of stage.files) {
-      assertDesignPackagePath(canonicalWorkspace, path.join(canonicalWorkspace,
-        path.relative(stage.workspaceRoot, stage.filesDir), file))
+      assertDesignPackagePath(
+        canonicalWorkspace,
+        path.join(canonicalWorkspace, path.relative(stage.workspaceRoot, stage.filesDir), file)
+      )
     }
     const entryStat = fs.lstatSync(entryInStage)
     if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
@@ -574,8 +822,11 @@ export class DesignPackageService {
     const versionDir = path.join(artifactDir, "packages", version)
     const installedFilesDir = path.join(versionDir, "files")
     const entryFilePath = path.join(installedFilesDir, normalizedEntry)
-    assertDesignPackagePath(fs.realpathSync(artifactsRoot),
-      path.join(fs.realpathSync(artifactsRoot), path.relative(artifactsRoot, versionDir)), true)
+    assertDesignPackagePath(
+      fs.realpathSync(artifactsRoot),
+      path.join(fs.realpathSync(artifactsRoot), path.relative(artifactsRoot, versionDir)),
+      true
+    )
     const audit = auditPackageDependencies(stage.filesDir, normalizedEntry, stage.files)
 
     clearTimeout(stage.timer)
@@ -588,7 +839,10 @@ export class DesignPackageService {
     }
 
     const missingAssets = Array.from(
-      new Set([...(normalizedEntry === stage.defaultEntryPath ? stage.missingAssets : []), ...audit.missingAssets])
+      new Set([
+        ...(normalizedEntry === stage.defaultEntryPath ? stage.missingAssets : []),
+        ...audit.missingAssets
+      ])
     )
     const outOfScopeAssets = Array.from(
       new Set([
@@ -678,7 +932,10 @@ export class DesignPackageService {
     }
     try {
       // A junction, symlink or different casing can name the same physical workspace.
-      if (fs.existsSync(input.oldWorkspacePath) && sameDirectory(input.oldWorkspacePath, input.newWorkspacePath)) {
+      if (
+        fs.existsSync(input.oldWorkspacePath) &&
+        sameDirectory(input.oldWorkspacePath, input.newWorkspacePath)
+      ) {
         let newArtifactPath = input.artifactPath ?? null
         if (input.artifactPackage) {
           newArtifactPath = resolveDesignArtifactLayout({
@@ -692,7 +949,10 @@ export class DesignPackageService {
           let ancestor = path.dirname(path.resolve(input.artifactPath))
           while (ancestor !== path.dirname(ancestor)) {
             if (fs.existsSync(ancestor) && sameDirectory(ancestor, input.oldWorkspacePath)) {
-              newArtifactPath = path.resolve(input.newWorkspacePath, path.relative(ancestor, input.artifactPath))
+              newArtifactPath = path.resolve(
+                input.newWorkspacePath,
+                path.relative(ancestor, input.artifactPath)
+              )
               break
             }
             ancestor = path.dirname(ancestor)
@@ -716,10 +976,10 @@ export class DesignPackageService {
         recursive: true,
         filter: input.requireVacantDestination
           ? async (source: string) => {
-            const stat = await fsp.lstat(source)
-            if (stat.isDirectory() || stat.isFile()) return true
-            throw new Error("设计产物包含不支持的链接或文件")
-          }
+              const stat = await fsp.lstat(source)
+              if (stat.isDirectory() || stat.isFile()) return true
+              throw new Error("设计产物包含不支持的链接或文件")
+            }
           : undefined
       }
       assertVacant(newMainDir)
@@ -738,7 +998,8 @@ export class DesignPackageService {
         )
         rollbacks.push(() => removeDirectoryWithRetry(tempMainDir))
         await fsp.cp(oldMainDir, tempMainDir, copyOptions)
-        if (input.requirementBaseline) await readRequirementBaseline(tempMainDir, input.requirementBaseline)
+        if (input.requirementBaseline)
+          await readRequirementBaseline(tempMainDir, input.requirementBaseline)
 
         assertVacant(newMainDir)
         if (fs.existsSync(newMainDir)) {
@@ -816,7 +1077,8 @@ export class DesignPackageService {
 
       return {
         newArtifactPath,
-        commitCleanup: (retainSource) => finish(retainSource ? cleanups : [...cleanups, ...oldCleanups]),
+        commitCleanup: (retainSource) =>
+          finish(retainSource ? cleanups : [...cleanups, ...oldCleanups]),
         rollback: () => finish(rollbacks.reverse())
       }
     } catch (error) {

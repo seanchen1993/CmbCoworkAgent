@@ -9,7 +9,12 @@ import { DESIGN_PUSH_GRANTS_SCHEMA } from "../services/design/capabilities/push-
 import type { DesignCapabilityService } from "../services/design/capabilities/service"
 import { AIMessage, HumanMessage, SystemMessage, type BaseMessage } from "@langchain/core/messages"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { DesignRunDependencies } from "../services/design/run-manager"
+import { CANVAS_API } from "../../shared/design-canvas"
+import { CanvasDocumentService } from "../services/design/canvas/document-service"
+import { DesignCanvasController } from "./design-canvas"
+import { designAssetRegistry } from "../services/design/asset-protocol"
+import type { DesignGroupDeleteResult, DesignGroupMeta } from "../../shared/managed-design-session"
+import type { DesignRunDependencies, DesignRunManager } from "../services/design/run-manager"
 import type {
   DesignRunEvent,
   DesignRunRequest,
@@ -33,11 +38,14 @@ const referenceImageData = "UklGRhIAAABXRUJQVlA4TAUAAAAvAAAAAAA="
 const modelConfig = { id: "test", name: "自定义测试模型", model: "test", apiKey: "test", baseUrl: "http://mock.invalid/v1", maxOutputTokens: 4096 }
 const mocks = vi.hoisted(() => ({
   root: "",
+  realStore: null as typeof import("../services/design/session-store").DesignSessionStore | null,
+  realManager: null as typeof DesignRunManager | null,
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   runtime: vi.fn(),
   patch: vi.fn(),
   validate: vi.fn(),
   fromWebContents: vi.fn(),
+  getAllWindows: vi.fn(),
   showOpenDialog: vi.fn(),
   commitImportedDesign: vi.fn(),
   rename: vi.fn(),
@@ -56,7 +64,7 @@ vi.mock("electron", () => ({
       mocks.handlers.set(name, handler)
   },
   app: { on: vi.fn(), getPath: () => mocks.root, getAppPath: () => mocks.root },
-  BrowserWindow: { fromWebContents: mocks.fromWebContents, getAllWindows: () => [] },
+  BrowserWindow: { fromWebContents: mocks.fromWebContents, getAllWindows: mocks.getAllWindows },
   dialog: { showOpenDialog: mocks.showOpenDialog }
 }))
 vi.mock("electron-store", () => ({
@@ -102,7 +110,7 @@ vi.mock("../agent/approval-decision-broker", () => ({
   approvalDecisionBroker: { subscribePending: vi.fn(), subscribeRemoved: vi.fn() }
 }))
 vi.mock("../services/design/session-store", () => ({
-  DesignSessionStore: class {
+  get DesignSessionStore() { return mocks.realStore ?? class {
     canvasOutbox() { return [] }
     listHtmlCleanup() { return [] }
     listWorkspaceRelocations() { return [] }
@@ -119,10 +127,10 @@ vi.mock("../services/design/session-store", () => ({
     hasGeneration() {
       return false
     }
-  }
+  } }
 }))
 vi.mock("../services/design/run-manager", () => ({
-  DesignRunManager: class {
+  get DesignRunManager() { return mocks.realManager ?? class {
     constructor(_store: unknown, deps: DesignRunDependencies) {
       mocks.deps = deps
     }
@@ -137,7 +145,7 @@ vi.mock("../services/design/run-manager", () => ({
     create = mocks.create
     setWorkspace = mocks.setWorkspace
     checkBriefConfirmation = () => mocks.snapshot
-  }
+  } }
 }))
 vi.mock("../chat-image-decoder", () => ({
   decodeInlineChatImage: async (_name: string, input: ArrayBuffer) => ({
@@ -176,6 +184,7 @@ beforeEach(() => {
   temporary.push(mocks.root)
   mocks.handlers.clear()
   mocks.fromWebContents.mockReset().mockReturnValue(null)
+  mocks.getAllWindows.mockReset().mockReturnValue([])
   mocks.showOpenDialog.mockReset()
   mocks.workspaceSetting = null
   mocks.snapshot = null
@@ -217,10 +226,179 @@ afterEach(async () => {
 
 describe("local design import workspace", () => {
   function openWindow() {
-    const sender = { id: 1, isDestroyed: () => false, mainFrame: {}, on: vi.fn(), once: vi.fn() }
+    const sender = { id: 1, isDestroyed: () => false, mainFrame: {}, on: vi.fn(), once: vi.fn(), send: vi.fn() }
     mocks.fromWebContents.mockReturnValue({ webContents: sender, isDestroyed: () => false })
     return { sender, senderFrame: sender.mainFrame }
   }
+
+  // Most generation fixtures stub persistence. Exercise group IPC with the real SQLite/manager pair.
+  async function groupedWindow() {
+    const { DesignSessionStore } = await vi.importActual<typeof import("../services/design/session-store")>("../services/design/session-store")
+    const { DesignRunManager } = await vi.importActual<typeof import("../services/design/run-manager")>("../services/design/run-manager")
+    const running = Promise.withResolvers<void>()
+    const stopped = Promise.withResolvers<void>()
+    let manager!: DesignRunManager
+    await capabilities.close()
+    mocks.realStore = DesignSessionStore
+    mocks.realManager = class extends DesignRunManager {
+      constructor(...[store, deps]: ConstructorParameters<typeof DesignRunManager>) {
+        super(store, { ...deps, execute: () => running.promise, abort: () => stopped.resolve() })
+        manager = this
+      }
+    }
+    try {
+      capabilities = registerDesignHandlers().capabilities
+    } finally {
+      mocks.realStore = null
+      mocks.realManager = null
+    }
+    const event = openWindow()
+    const invoke = (channel: string, input?: unknown) => mocks.handlers.get(channel)!(event, input)
+    const group = invoke("design:group-create", { title: "目标组" }) as DesignGroupMeta
+    const create = (id: string, groupId: string | null = group.id) => invoke("design:session-create", {
+      id, groupId, meta: { id, title: id, createdAt: 1, updatedAt: 1 }, state: createDesignState(),
+      initialSettings: { memoryEnabled: true }
+    }) as Promise<DesignSessionSnapshot>
+    const remove = (retryIds?: string[]) => invoke("design:group-delete", {
+      mode: "delete-children", requestId: "cascade", id: group.id, retryIds
+    }) as Promise<DesignGroupDeleteResult>
+    return { manager, group, invoke, event, create, remove, running, stopped }
+  }
+
+  it("checks ownership, group defaults and original creation options, and filters reserved patch fields", async () => {
+    const { group, create, manager, event, invoke } = await groupedWindow()
+    mocks.getAllWindows.mockReturnValue([{ webContents: event.sender, isDestroyed: () => false }])
+    const invalid = { ...event, senderFrame: {} }
+    expect(() => mocks.handlers.get("design:groups-list")!(invalid)).toThrow("无效窗口")
+    await expect(mocks.handlers.get("design:group-delete")!(invalid, { id: group.id })).rejects.toThrow("无效窗口")
+    await expect(mocks.handlers.get("design:session-delete")!(invalid, "ds_x")).rejects.toThrow("无效窗口")
+    expect(() => invoke("design:group-defaults-set", {
+      id: group.id, defaults: { defaultWorkspaceParentPath: "relative" }
+    })).toThrow("工作目录")
+    expect(invoke("design:group-defaults-set", {
+      id: group.id, defaults: { defaultWorkspaceParentPath: mocks.root, defaultOutputMode: "vector" }
+    })).toMatchObject({ defaultWorkspaceParentPath: mocks.root, defaultOutputMode: "vector" })
+    expect(event.sender.send).toHaveBeenCalledWith("design:groups-changed", {
+      revision: 2, groups: [expect.objectContaining({ id: group.id, defaultOutputMode: "vector" })]
+    })
+    await expect(create("ds_new", "missing")).rejects.toThrow("不存在")
+    expect(manager.list()).toEqual([])
+    const snapshot = await create("ds_new")
+    expect(snapshot).toMatchObject({ settings: { memoryEnabled: true }, meta: { groupId: group.id } })
+    await invoke("design:session-patch", { id: snapshot.id, patch: { inputValue: "draft" },
+      meta: { groupId: null, groupPosition: 7, pinned: true } })
+    expect(manager.get(snapshot.id).meta).toMatchObject({ groupId: group.id, groupPosition: 0, pinned: false })
+    await invoke("design:session-group-set", { id: snapshot.id, groupId: null, expectedGroupId: group.id })
+    expect((await create(snapshot.id)).meta.groupId).toBeNull()
+    await expect(create(snapshot.id, null)).rejects.toThrow("参数不同")
+    expect(invoke("design:groups-list")).toMatchObject({ groups: [{ childCount: 0 }] })
+  })
+
+  it("shares deletion with a running HTML child, locks membership and retries only remaining failed canvas children", async () => {
+    const { group, create, manager, event, invoke, remove, running, stopped } = await groupedWindow()
+    const html = await create("ds_a")
+    const other = await create("ds_outside", null)
+    const canvas = await invoke(CANVAS_API.create, { groupId: group.id, requestId: "child" }) as DesignSessionSnapshot
+    const removeSpy = vi.spyOn(manager, "remove")
+    const wait = vi.spyOn(manager, "waitForRun")
+    const revoke = vi.spyOn(designAssetRegistry, "revokeSession")
+    const capabilitiesRevoke = vi.spyOn(capabilities, "revokeSession")
+    const close = vi.spyOn(DesignCanvasController.prototype, "closeSession")
+      .mockRejectedValueOnce(new Error("另一个窗口正在编辑"))
+    let cascade: Promise<DesignGroupDeleteResult> | undefined
+    try {
+      manager.start({ designSessionId: html.id, requestId: "active", kind: "agent", prompt: "生成" })
+      await Promise.resolve()
+      cascade = remove()
+      const single = invoke("design:session-delete", html.id)
+      await stopped.promise
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledWith(html.id))
+      expect(removeSpy).not.toHaveBeenCalled()
+      await expect(create("ds_blocked")).rejects.toThrow("正在删除")
+      await expect(invoke(CANVAS_API.create, { groupId: group.id, requestId: "blocked" })).rejects.toThrow("正在删除")
+      await expect(invoke("design:session-group-set", { id: other.id, groupId: group.id })).rejects.toThrow("正在删除")
+      await expect(invoke("design:session-group-set", { id: canvas.id, groupId: null })).rejects.toThrow("正在删除")
+      await expect(invoke("design:group-promote", { id: canvas.id, requestId: "x", title: "升级" })).rejects.toThrow("正在删除")
+      expect(await invoke("design:group-delete", { id: group.id, requestId: "other", mode: "dissolve" })).toMatchObject({ busy: true })
+      running.resolve()
+      await single
+      expect(await cascade).toEqual({ deletedIds: [html.id], failures: [{ id: canvas.id, reason: "另一个窗口正在编辑" }],
+        remainingIds: [canvas.id], groupDeleted: false })
+      expect(removeSpy).toHaveBeenCalledExactlyOnceWith(html.id, undefined, html.workspacePath)
+      expect(revoke).toHaveBeenCalledWith(html.id)
+      expect(event.sender.send).toHaveBeenCalledWith("design:group-delete-progress", expect.objectContaining({
+        requestId: "cascade", sessionId: canvas.id, completed: 2, total: 2, error: "另一个窗口正在编辑"
+      }))
+      await invoke("design:session-group-set", { id: other.id, groupId: group.id })
+      const retry = await remove([html.id, canvas.id])
+      expect(retry).toEqual({ deletedIds: [canvas.id], failures: [], remainingIds: [other.id], groupDeleted: false })
+      expect(removeSpy).toHaveBeenCalledTimes(2)
+      expect(capabilitiesRevoke).toHaveBeenCalledWith(canvas.id, "canvas-deleted", true)
+      expect(close).toHaveBeenCalledTimes(2)
+      expect(database.exec("SELECT id FROM design_session_tombstones ORDER BY id")[0].values).toEqual([[html.id], [canvas.id]])
+      expect(await remove()).toEqual({ groupDeleted: true, failures: [], deletedIds: [other.id], remainingIds: [] })
+      expect(manager.listGroups().groups).toEqual([])
+      expect(database.exec("SELECT * FROM design_canvas_head")[0].values).toEqual([])
+      expect(database.exec("SELECT * FROM design_html_cleanup_outbox")[0].values).toEqual([])
+      await invoke("design:session-delete", html.id)
+      expect(removeSpy).toHaveBeenCalledTimes(3)
+    } finally {
+      running.resolve()
+      await cascade
+      close.mockRestore()
+      revoke.mockRestore()
+    }
+  })
+
+  it("replays resource cleanup after a durable canvas deletion without removing the session twice", async () => {
+    const { invoke, group, manager, remove } = await groupedWindow()
+    const canvas = await invoke(CANVAS_API.create, { groupId: group.id, requestId: "revoke" }) as DesignSessionSnapshot
+    const removeSpy = vi.spyOn(manager, "remove")
+    const revoke = vi.spyOn(capabilities, "revokeSession").mockImplementationOnce(() => {
+      throw new Error("temporary cleanup failure")
+    })
+    expect(await remove()).toEqual({ deletedIds: [canvas.id], failures: [], remainingIds: [], groupDeleted: true })
+    expect(removeSpy).toHaveBeenCalledOnce()
+    expect(revoke).toHaveBeenCalledTimes(2)
+    expect(database.exec("SELECT id FROM design_session_tombstones")[0].values).toEqual([[canvas.id]])
+  })
+
+  it("keeps cascade deletion retryable throughout a direct creation and releases the guard on failure", async () => {
+    const { invoke, group, remove } = await groupedWindow()
+    const pending = Promise.withResolvers<DesignSessionSnapshot>()
+    const create = vi.spyOn(CanvasDocumentService.prototype, "create").mockReturnValueOnce(pending.promise)
+    try {
+      const commit = invoke(CANVAS_API.create, { groupId: group.id, requestId: "slow" })
+      expect(await remove()).toMatchObject({ busy: true, groupDeleted: false })
+      pending.reject(new Error("write failed"))
+      await expect(commit).rejects.toThrow("write failed")
+      expect(await remove()).toMatchObject({ groupDeleted: true })
+      await expect(invoke(CANVAS_API.create, { groupId: group.id, requestId: "gone" })).rejects.toThrow("不存在")
+      expect(create).toHaveBeenCalledOnce()
+    } finally { create.mockRestore() }
+  })
+
+  it("checks package creation options before consuming a staged file and never reassigns a replay", async () => {
+    const { invoke, group, manager } = await groupedWindow()
+    const file = path.join(mocks.root, "input.html")
+    fs.writeFileSync(file, "<h1>Grouped package</h1>")
+    mocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [file] })
+    const stage = await invoke("design:stage-import-package", { requestId: "pkg" }) as DesignPackageStageResult
+    const params = { createNew: true, stageId: stage.stageId, entryPath: stage.defaultEntryPath,
+      groupId: group.id, initialSettings: { outputStyle: "concise" } }
+    const commit = (patch = {}) => invoke("design:commit-import-package", { ...params, ...patch })
+    expect(await commit({ groupId: "gone" })).toMatchObject({ success: false, error: expect.stringContaining("不存在") })
+    expect(manager.list()).toHaveLength(0)
+    const result = await commit() as { snapshot: DesignSessionSnapshot }
+    expect(result).toMatchObject({ success: true, snapshot: {
+      meta: { groupId: group.id }, settings: { outputStyle: "concise", memoryEnabled: false }
+    } })
+    manager.setSessionGroup(result.snapshot.id, null)
+    expect(await commit()).toEqual(result)
+    expect(await commit({ groupId: null })).toMatchObject({ success: false, error: expect.stringContaining("参数不同") })
+    expect(await commit({ initialSettings: {} })).toMatchObject({ success: false, error: expect.stringContaining("参数不同") })
+    expect(manager.list()).toMatchObject([{ groupId: null }])
+  })
 
   function setSnapshot(workspacePath: string | null) {
     const id = "ds_local_import"

@@ -8,7 +8,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { prepareEditableSource } from "../src/main/services/design/direct-edit"
 import { chromium } from "playwright"
-import { verifyDesignGallery } from "./support/design-gallery-checks"
+import { designBrowserStyles } from "./support/design-browser-styles"
+import { verifyDesignSidebar } from "./support/design-gallery-checks"
 import { NativeSqliteAdapter } from "../src/main/db/native-sqlite-adapter"
 import { DesignSessionStore } from "../src/main/services/design/session-store"
 import { DesignRunManager } from "../src/main/services/design/run-manager"
@@ -30,6 +31,7 @@ import {
   type DesignRunEvent,
   type DesignRunRequest,
   type DesignSessionChange,
+  type DesignGroupApi, type DesignGroupsChanged, type DesignSessionCreateRequest,
   type DesignSessionSnapshot
 } from "../src/shared/managed-design-session"
 import type { CanvasDomImportCommit, CanvasDomSource } from "../src/shared/design-canvas"
@@ -94,7 +96,7 @@ const bundle = await build({
     contents: `
     import React, { useEffect, useState } from 'react';
     import { createRoot } from 'react-dom/client';
-    import { DesignView } from './src/renderer/src/components/design/DesignView';
+    import { DesignModeEntryView } from './src/renderer/src/components/design/DesignModeEntryView';
     import { BrowserPageConfirmationBar } from './src/renderer/src/components/browser/BrowserPageConfirmationBar';
     import { useBrowserViewLifecycle } from './src/renderer/src/components/browser/useBrowserViewLifecycle';
     import { onOpenResourcePanelOverlay, onCloseResourcePanelOverlay } from './src/renderer/src/lib/resource-panel-overlay-events';
@@ -131,7 +133,7 @@ const bundle = await build({
           </form>
           <BrowserPageConfirmationBar loading={false} url={url} documentGeneration={documentGeneration}/>
         </>}
-        <div style={{height:'900px'}}>{show ? <DesignView/> : <div>其他模式</div>}</div></>;
+        <div style={{display:'flex',minWidth:0,height:'900px'}}>{show ? <DesignModeEntryView/> : <div>其他模式</div>}</div></>;
     }
     createRoot(document.getElementById('root')).render(<Fixture/>);
   `,
@@ -207,7 +209,7 @@ const bundle = await build({
 const reactRuntime = await build({ stdin: { contents: `import * as React from 'react'; import {createRoot} from 'react-dom/client'; window.React=React; window.ReactDOM={createRoot};`, resolveDir: process.cwd() }, bundle: true, write: false, platform: "browser", format: "iife" })
 const vueRuntime = process.env.DESIGN_VUE_RUNTIME ? readFileSync(process.env.DESIGN_VUE_RUNTIME, "utf8") : null
 const uiStyles = process.env.DESIGN_UI_STYLES
-const designChrome = readFileSync(resolve("src/renderer/src/components/design/design-chrome.css"), "utf8")
+const designChrome = await designBrowserStyles()
 const previewWorker = await build({ entryPoints: ["src/renderer/src/lib/design-preview-worker.ts"], bundle: true, write: false, format: "esm", platform: "browser" })
 const server = createServer((_request, response) => {
   if (_request.url === "/design-chrome.css") {
@@ -259,6 +261,8 @@ const browserValidatedEdits: string[] = []
 let rejectComposerFlush = false
 let interceptStart: ((request: DesignRunRequest) => Promise<DesignSessionSnapshot>) | undefined
 let briefConfirmationGate: Promise<void> | undefined
+let publishGroups: (event: DesignGroupsChanged) => void = () => {}
+const promptSeeds = new Map<string, DesignSessionCreateRequest>()
 const manager = new DesignRunManager(new DesignSessionStore(db), {
   validateDirectEdit: async (candidate) => { browserValidatedEdits.push(...candidate.targetIds) },
   execute: (_request, _id, emit) => {
@@ -274,6 +278,7 @@ const manager = new DesignRunManager(new DesignSessionStore(db), {
     const file = snapshot.state.artifactPath
     if (file?.startsWith(captureWorkspace)) writeFileSync(file, snapshot.state.html)
   },
+  publishGroups: (event) => publishGroups(event),
   publish: (change) =>
     deliver(subscriptions.has(change.id) ? change : { ...change, snapshot: undefined })
 })
@@ -306,8 +311,50 @@ try {
       default: return null
     }
   }
+  publishGroups = event => { void page.evaluate(value => Reflect.get(window, "deliverGroups")(value), event).catch(() => {}) }
+  let failCascadeOnce = true
+  const directoryApi: Omit<DesignGroupApi, "onGroupsChanged" | "onGroupDeleteProgress"> = {
+    listGroups: async () => manager.listGroups(),
+    createGroup: async request => manager.createGroup(request),
+    renameGroup: async request => manager.renameGroup(request.id, request.title, request.expectedTitle),
+    setGroupDefaults: async request => manager.setGroupDefaults(request.id, request.defaults),
+    setGroupPinned: async request => manager.setGroupPinned(request.id, request.pinned),
+    reorderGroup: async request => manager.reorderGroup(request.id, request.beforeId),
+    promoteSessionToGroup: async request => manager.promoteSessionToGroup(request),
+    setSessionGroup: async request => manager.setSessionGroup(request.id, request.groupId, request.expectedGroupId),
+    setSessionPinned: async request => manager.setSessionPinned(request.id, request.pinned),
+    reorderSession: async request => manager.reorderSession(request.id, request.beforeId),
+    removeGroup: async ({ id, requestId, mode, retryIds }) => {
+      const members = () => manager.list().filter(s => s.groupId === id).map(s => s.id)
+      const deletedIds: string[] = []
+      const failures: { id: string; reason: string }[] = []
+      if (mode === "dissolve") manager.dissolveGroup(id)
+      else {
+        const ids = members().filter(item => !retryIds || retryIds.includes(item))
+        if (retryIds) assert.deepEqual(retryIds, ["ds_gallery_2"])
+        for (const [index, sessionId] of ids.entries()) {
+          if (sessionId === "ds_gallery_2" && failCascadeOnce) {
+            failCascadeOnce = false
+            failures.push({ id: sessionId, reason: "模拟清理失败" })
+          } else {
+            manager.remove(sessionId)
+            deletedIds.push(sessionId)
+          }
+          await page.evaluate(event => Reflect.get(window, "deliverProgress")(event),
+            { requestId, groupId: id, sessionId, completed: index + 1, total: ids.length })
+          if (!index && ids.length > 1) await page.getByRole("dialog").getByText("删除中 1/2").waitFor()
+        }
+        if (!members().length) manager.deleteEmptyGroup(id)
+      }
+      return { deletedIds, failures, remainingIds: members(), groupDeleted: !members().length }
+    }
+  }
   await page.exposeFunction("designRpc", async (method: string, ...args: unknown[]) => {
     const id = String(args[0])
+    if (Object.hasOwn(directoryApi, method)) {
+      const action = directoryApi[method as keyof typeof directoryApi]
+      return action(args[0] as never)
+    }
     if (method === "list") return manager.list()
     if (method === "migrate") return manager.migrate(args[0] as never)
     if (method === "open") {
@@ -393,6 +440,7 @@ try {
     if (method === "create") {
       const seed = args[0] as import("../src/shared/managed-design-session").DesignSessionCreateRequest
       if ("workspacePath" in seed) return manager.create(seed as import("../src/shared/managed-design-session").DesignSessionSeed)
+      promptSeeds.set(seed.id, structuredClone(seed))
       return manager.create({ ...seed, workspacePath: requirementDirectory(seed.requirementWorkspace) ??
           `${seed.workspaceParentPath ?? "/workspace/design-workspaces"}/${seed.id}`,
         workspacePolicyVersion: 1 })
@@ -408,14 +456,14 @@ try {
       const id = `ds_canvas_${request.jobId}`
       const canvas = { source, revision: 0 }
       return manager.create({
-        id, workspacePath: `${args[2] || "/workspace/design-workspaces"}/${id}`,
+        id, groupId: request.groupId, initialSettings: request.initialSettings, workspacePath: `${args[2] || "/workspace/design-workspaces"}/${id}`,
         meta: { id, kind: "canvas", title: request.title ?? original?.meta.title ?? "网页导入画布回归", titleOverride: request.title, createdAt: Date.now(), updatedAt: Date.now(),
           canvas, designSystemId: designSystemId ?? undefined },
         state: { ...createDesignState(), canvas, selectedDesignSystemId: designSystemId }
       }, false, { source, revision: 0, baseRevision: null, sha256: "fixture", cursor: 0, tip: 0, previewRevision: null })
     }
     if (method === "commitLocalHtml") {
-      const input = args[0] as { stageId: string; entryPath: string; workspacePath: string; designSystemId?: string; title?: string }
+      const input = args[0] as Pick<DesignSessionCreateRequest, "groupId" | "initialSettings"> & { stageId: string; entryPath: string; workspacePath: string; designSystemId?: string; title?: string }
       const id = `ds_${input.stageId}`
       const html = input.entryPath === "index.html"
         ? "<style>h1{color:rgb(12,34,56)}</style><h1>HTML 导入页面</h1>"
@@ -429,7 +477,7 @@ try {
           document.body.append(pageNode);
         </script>`
       const snapshot = manager.create({
-        id, workspacePath: input.workspacePath,
+        id, groupId: input.groupId, initialSettings: input.initialSettings, workspacePath: input.workspacePath,
         meta: { id, title: input.title ?? input.entryPath, titleOverride: input.title, kind: "import_html", createdAt: 1, updatedAt: 1 },
         state: { ...createDesignState(), html, generationState: "done", tweaksOn: true,
           selectedDesignSystemId: input.designSystemId ?? null }
@@ -500,8 +548,16 @@ try {
         method,
         ...args
       )
-    const sessions = Object.fromEntries(
+    const groupListeners = new Set<(event: unknown) => void>()
+    const progress = new Set<(event: unknown) => void>()
+    Object.assign(window, {
+      deliverGroups: (event: unknown) => groupListeners.forEach(listener => listener(event)),
+      deliverProgress: (event: unknown) => progress.forEach(listener => listener(event))
+    })
+    const sessions: Record<string, unknown> = Object.fromEntries(
       [
+        "listGroups", "createGroup", "setGroupDefaults", "renameGroup", "setGroupPinned", "reorderGroup",
+        "promoteSessionToGroup", "setSessionGroup", "setSessionPinned", "reorderSession", "removeGroup",
         "list",
         "inspectEditable",
         "edit",
@@ -527,11 +583,20 @@ try {
         "useRequirementWorkspace"
       ].map((method) => [method, (...args: unknown[]) => rpc(method, ...args)])
     )
+    sessions.onGroupsChanged = (fn: (event: unknown) => void) => {
+      groupListeners.add(fn)
+      return () => groupListeners.delete(fn)
+    }
+    sessions.onGroupDeleteProgress = (fn: (event: unknown) => void) => {
+      progress.add(fn)
+      return () => progress.delete(fn)
+    }
     sessions.onChange = (callback: (event: unknown) => void) => {
       listeners.add(callback)
       return () => listeners.delete(callback)
     }
     ;(window as unknown as { api: unknown }).api = {
+      memory: { getEnabled: async () => true, getProjectModeEnabled: async () => true, onChanged: () => () => {} },
       browser: {
         onPanelRequest: () => () => {},
         setBounds: async (_bounds: unknown, visible: boolean) => { if (!visible) importFixture.hiddenCount++ },
@@ -668,9 +733,9 @@ try {
           importFixture.finished.push({ requestId, keep })
           return importFixture.mode !== "finish-fail"
         },
-        commitUrlImport: async (requestId: string, input: { mode: string; seed?: unknown; sessionId: string; attachment?: unknown }) => {
+        commitUrlImport: async (requestId: string, input: { mode: string; seed?: object; groupId?: string; initialSettings?: unknown; sessionId: string; attachment?: unknown }) => {
           if (importFixture.mode === "finish-fail") throw new Error("页面还原任务已过期")
-          const snapshot = input.mode === "create" ? await rpc("create", input.seed)
+          const snapshot = input.mode === "create" ? await rpc("create", { ...input.seed, groupId: input.groupId, initialSettings: input.initialSettings })
             : await rpc("patch", input.sessionId, {
                 attachedFiles: [
                   ...((await rpc("open", input.sessionId) as DesignSessionSnapshot).state.attachedFiles ?? []),
@@ -806,14 +871,96 @@ try {
       }
     }
   }, captureWorkspace)
+  await page.addInitScript("window.__name = (target) => target")
   await page.goto(`http://127.0.0.1:${address.port}`)
+  const sidebar = page.getByRole("complementary", { name: "设计侧栏" })
+  const draft = page.getByTestId("design-draft")
+  const row = (id: string) => sidebar.locator(`[data-design-session-id="${id}"] [data-design-row]`)
+  page.on("dialog", dialog => {
+    if (dialog.type() !== "confirm" || !dialog.message().includes("确认替换草稿")) {
+      errors.push("Unexpected native dialog: " + dialog.message())
+      void dialog.dismiss()
+    } else void dialog.accept()
+  })
+  const openRow = async (id: string) => {
+    await row(id).click()
+    await row(id).and(page.locator('[aria-current="true"]')).waitFor()
+    await page.locator("header").getByRole("button", { name: /^重命名设计稿：/ }).waitFor()
+  }
+  const reloadSession = async () => {
+    const id = await page.evaluate(() => localStorage.getItem("design_last_session"))
+    assert.ok(id)
+    await page.reload()
+    await draft.or(row(id).and(page.locator('[aria-current="true"]'))).waitFor()
+    if (await draft.isVisible()) await openRow(id)
+  }
+  const startDraft = async () => {
+    const previous = (await draft.isVisible()) ? await draft.elementHandle() : null
+    await sidebar.getByRole("button", { name: "新建设计", exact: true }).click()
+    if (previous) await previous.waitForElementState("hidden")
+    await draft.waitFor()
+  }
+  const uploadDraftRequirement = async () => {
+    await page.getByRole("button", { name: "设计设置", exact: true }).click()
+    await page.getByRole("button", { name: "上传需求文件", exact: true }).click()
+    await draft.getByText("requirement.md", { exact: true }).waitFor()
+    await page.keyboard.press("Escape")
+  }
+  const composerMenu = async (name: string) => {
+    await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
+    await page.getByRole("menuitem", { name, exact: true }).click()
+  }
+  const canvasMenu = async (name: string) => {
+    await page.locator("header").getByRole("button", { name: "导入", exact: true }).click()
+    await page.getByRole("menuitem", { name, exact: true }).click()
+  }
+  const verifyWelcome = async () => {
+    await draft.waitFor()
+    const count = manager.list().length
+    assert.equal(count, 1, "only the pre-existing idle design is stored")
+    const actions = draft.getByRole("group", { name: "设计开始方式" })
+    const labels = () => actions.getByRole("button").allTextContents()
+    const html = ["新建空白画布", "选择模板", "从网页导入", "导入 HTML / ZIP", "关联代码"]
+    assert.deepEqual(await labels(), html)
+    const area = draft.locator("textarea")
+    const center = (await page.getByTestId("design-workspace").boundingBox())!
+    const box = (await area.boundingBox())!
+    assert.ok(Math.abs(box.x + box.width / 2 - center.x - center.width / 2) < 20)
+    await area.fill("保持欢迎页输入")
+    await draft.getByRole("button", { name: "上传文件", exact: true }).click()
+    const file = draft.getByText("requirement.md", { exact: true })
+    await file.waitFor()
+    for (const trigger of ["导入", "更多上传选项"]) {
+      await page.getByRole("button", { name: trigger, exact: true }).click()
+      for (const name of [/Figma \.fig/, /Pixso/]) {
+        assert.equal(await page.getByRole("menuitem", { name }).isEnabled(), true)
+      }
+      await page.keyboard.press("Escape")
+      await page.getByRole("menu").waitFor({ state: "detached" })
+    }
+    await draft.getByRole("button", { name: "矢量图", exact: true }).click()
+    assert.deepEqual(await labels(), ["新建空白画布", "导入 .fig", "导入 Pixso", "从网页导入画板", "HTML / ZIP 转画板"])
+    await actions.getByRole("button", { name: "导入 .fig", exact: true }).click()
+    await page.waitForFunction(() => !!window.canvasImport.figRequest)
+    await actions.getByRole("button", { name: "导入 Pixso", exact: true }).click()
+    await page.getByRole("dialog", { name: "导入 Pixso 到新画布" }).waitFor()
+    await page.keyboard.press("Escape")
+    await page.getByRole("dialog").waitFor({ state: "detached" })
+    await file.waitFor()
+    await draft.getByRole("button", { name: "HTML", exact: true }).click()
+    assert.deepEqual(await labels(), html)
+    assert.equal(await area.inputValue(), "保持欢迎页输入")
+    await file.waitFor()
+    assert.equal(manager.list().length, count)
+    assert.equal(requests.length, 0)
+  }
   const verifyScreenshotComposer = async () => {
     const sessionId = "ds_browser"
     const input = page.locator("textarea").first()
     const send = page.getByRole("button", { name: "▶ 发送", exact: true })
     const upload = page.getByRole("button", { name: "上传文件", exact: true })
     const screenshot = page.getByAltText("截图预览", { exact: true })
-    const goBack = page.getByTitle("返回历史记录")
+    await openRow(sessionId)
     const selectBatch = (paths: string[]) => page.evaluate((files) => {
       window.designAttachmentBatch = files.map((filePath) => ({ filePath, grant: "test-grant" }))
     }, paths)
@@ -826,17 +973,14 @@ try {
     await selectScreenshot(["/workspace/delayed.png"])
     await page.waitForFunction(() => typeof window.releaseDesignImage === "function")
     await input.fill("解析中不能发送")
-    await send.click()
-    await page.getByText("正在读取附件，请稍候再发送", { exact: true }).waitFor()
+    assert.equal(await send.isDisabled(), true)
+    await sidebar.getByRole("button", { name: "新建设计", exact: true }).click()
+    await page.getByText("正在读取附件，请稍候", { exact: true }).waitFor()
     assert.equal(requests.length, 0)
-    await goBack.click()
-    await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
-    await page.evaluate(() => window.releaseDesignImage!())
-    await page.locator(`[data-design-session-id="${sessionId}"]`).click()
-    await input.waitFor()
     assert.equal(await input.inputValue(), "解析中不能发送")
-    assert.equal(await screenshot.count(), 0)
-    assert.equal(manager.get(sessionId).state.attachedImage, null)
+    await page.evaluate(() => window.releaseDesignImage!())
+    await screenshot.waitFor()
+    assert.equal(manager.get(sessionId).state.attachedImage?.mimeType, "image/webp")
 
     await selectBatch(["/workspace/requirement.md", "/workspace/mixed.png"])
     await upload.click()
@@ -886,9 +1030,8 @@ try {
     })
     await send.click()
     await page.waitForFunction(() => typeof window.releaseDesignSync === "function")
-    await goBack.click()
-    await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
-    await page.locator(`[data-design-session-id="${sessionId}"]`).click()
+    await startDraft()
+    await openRow(sessionId)
     await input.waitFor()
     await page.evaluate(async () => {
       delete window.pauseDesignSync
@@ -930,7 +1073,7 @@ try {
         sourceInfo: { kind: "import_url", label: "嵌套页面" }, selectedModelId: "builtin:test" }
     })
     await page.evaluate((value) => localStorage.setItem("design_last_session", value), id)
-    await page.reload()
+    await reloadSession()
     const nested = page.frameLocator("iframe").frameLocator("#frame-one").frameLocator("#frame-two")
     await nested.locator('[data-design-editor-mode="edit"]').waitFor({ state: "attached" })
     const rootFrame = page.locator('iframe[title="Design Preview"]')
@@ -999,7 +1142,7 @@ try {
     const translate = await nested.locator("#free").evaluate((el) => getComputedStyle(el).translate)
     assert.notEqual(translate, "none")
     await saved.dispose()
-    await page.reload()
+    await reloadSession()
     await nested.locator("#second + #first").filter({ hasText: "子页面直接修改" }).waitFor()
     assert.equal(await nested.locator("#free").evaluate((el) => getComputedStyle(el).translate), translate)
 
@@ -1070,16 +1213,11 @@ try {
     const send = chat.getByRole("button", { name: "▶ 发送", exact: true })
 
     const newDesign = async (uploadRequirement = false) => {
-      await page.getByTitle("返回历史记录").click()
-      await page.getByRole("button", { name: "新建设计" }).first().click()
-      if (uploadRequirement) {
-        await page.getByRole("button", { name: "高级设置" }).click()
-        await page.getByRole("button", { name: "上传需求文件", exact: true }).click()
-        await page.getByRole("button", { name: "选择文件", exact: true }).click()
-      }
-      await page.getByRole("button", { name: "进入设计" }).click()
+      const count = manager.list().length
+      await startDraft()
+      if (uploadRequirement) await uploadDraftRequirement()
       await input.waitFor()
-      return (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+      assert.equal(manager.list().length, count)
     }
     const selectSkill = async () => {
       await input.fill("/草稿技能")
@@ -1106,7 +1244,7 @@ try {
     }
 
     for (const source of ["document", "system", "template", "template with document"]) {
-      const sessionId = await newDesign(source.includes("document"))
+      await newDesign(source.includes("document"))
       if (source === "system") {
         await page.getByRole("button", { name: "更换设计风格：未选择", exact: true }).click()
         const dialog = page.getByRole("dialog", { name: "选择设计系统", exact: true })
@@ -1121,6 +1259,7 @@ try {
       await send.click()
       await skip.waitFor()
       const request = requests.at(-1)!
+      const sessionId = request.designSessionId
       assert.equal(request.kind, "questions", source)
       if (source === "system") assert.equal(manager.get(sessionId).state.selectedDesignSystemId, "wealth")
       if (source.includes("document")) assert.match(request.prompt, /需求附件内容/)
@@ -1137,7 +1276,7 @@ try {
       await stopGeneration()
     }
 
-    const id = await newDesign(true)
+    await newDesign(true)
     const remove = chat.locator(".design-composer-box").getByRole("button", { name: "×", exact: true })
     await chat.getByText("requirement.md", { exact: true }).waitFor()
     await remove.click()
@@ -1156,6 +1295,7 @@ try {
     assert.equal(await skip.evaluate((button) => getComputedStyle(button).cursor), "pointer")
     assert.equal(await confirm.isDisabled(), true)
 
+    const id = requests.at(-1)!.designSessionId
     const questionEmit = emitters.at(-1)!
     const questionFinish = completions.at(-1)!
     assert.equal(requests.at(-1)?.kind, "questions")
@@ -1240,7 +1380,7 @@ try {
       { ...canvas, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null }
     )
     await page.evaluate((id) => localStorage.setItem("design_last_session", id), id)
-    await page.reload()
+    await reloadSession()
     const chat = page.getByRole("region", { name: "设计对话" })
     const host = page.getByTestId("design-canvas-host")
     await host.waitFor()
@@ -1283,7 +1423,7 @@ try {
       state: { ...createDesignState(), selectedModelId: "builtin:test", canvas: imported }, workspacePath: "/workspace"
     }, false, { ...imported, baseRevision: null, sha256: "import", cursor: 0, tip: 0, previewRevision: null })
     await page.evaluate((id) => localStorage.setItem("design_last_session", id), importedId)
-    await page.reload()
+    await reloadSession()
     await host.waitFor()
     await input.fill("修复画板上的标题截断")
     const submitted: DesignRunRequest[] = []
@@ -1313,7 +1453,7 @@ try {
       state: { ...createDesignState(), selectedModelId: "builtin:test", canvas }, workspacePath: "/workspace"
     }, false, { ...canvas, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null })
     await page.evaluate((id) => localStorage.setItem("design_last_session", id), id)
-    await page.reload()
+    await reloadSession()
     const chat = page.getByRole("region", { name: "设计对话" })
     await page.getByTestId("design-canvas-host").waitFor()
     const input = chat.locator(".design-composer-box textarea")
@@ -1368,12 +1508,8 @@ try {
     })
     const input = page.locator(".design-composer-box textarea")
     const send = page.getByRole("button", { name: /^(AI 起稿|▶ 发送)$/ })
-    const back = page.getByTitle("返回历史记录")
     const open = async (id: string) => {
-      const card = page.locator(`[data-design-session-id="${id}"]`)
-      await back.or(card).waitFor()
-      if (await back.isVisible()) await back.click()
-      await card.click()
+      await openRow(id)
       await input.waitFor()
     }
     const waitForInput = (value: string) => page.waitForFunction(
@@ -1465,19 +1601,14 @@ try {
   const verifyCanvasDomImport = async () => {
     await page.evaluate(() => localStorage.setItem("design_last_session", "ds_browser"))
     await page.reload()
-    const startNew = async () => {
-      await page.getByTitle("返回历史记录").click()
-      await page.getByRole("button", { name: "新建设计" }).first().click()
-    }
+    const startNew = startDraft
     const chooseSystem = async () => {
-      await page.getByRole("radio", { name: "增量设计" }).check()
-      await page.getByRole("button", { name: "高级设置" }).click()
-      await page.getByRole("button", { name: /^(选择|更换)设计系统$/ }).click()
+      await page.getByRole("button", { name: /^更换设计风格：/ }).click()
       await page.getByRole("dialog", { name: "选择设计系统" }).getByRole("button", { name: /财富管理/ }).click()
       await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
     }
     const createButton = page.getByRole("button", { name: /从网页导入/ })
-    const insertButton = page.getByRole("button", { name: "插入网页画板", exact: true })
+    const insertWeb = () => canvasMenu("插入网页画板")
     const bar = page.getByRole("region", { name: "选择当前网页的用途" })
     const insertBar = page.getByRole("region", { name: "在内置浏览器中确认网页" })
     const confirmCreate = page.getByRole("button", { name: "确认页面并创建画布", exact: true })
@@ -1530,7 +1661,7 @@ try {
     assert.equal(manager.get(createdId).state.selectedDesignSystemId, "wealth")
     assert.equal((await snapshot()).stages.at(-1)?.source.type, "current-browser")
     await setMode("success")
-    await insertButton.click()
+    await insertWeb()
     assert.equal(await insertBar.getByRole("group", { name: "导入目标" }).count(), 0)
     assert.equal(await insertBar.getByRole("button", { name: "录制交互" }).count(), 0)
     await insertBar.getByRole("checkbox", { name: "智能拆稿" }).check()
@@ -1553,7 +1684,7 @@ try {
     await preview.getByRole("button", { name: "导入选中的 2 个画板" }).click()
     await insertBar.waitFor({ state: "detached" })
     assert.deepEqual((await snapshot()).commits.at(-1)?.selections?.map(item => item.ids), [["page"], ["page"]])
-    await insertButton.click()
+    await insertWeb()
     await outcomes(["conflict", "lost"])
     await confirmInsert.click()
     await page.getByRole("alert").filter({ hasText: /^提交响应中断$/ }).waitFor()
@@ -1566,11 +1697,12 @@ try {
     assert.ok(attempts.every(request => request.mode === "insert" && request.sessionId === createdId &&
       request.jobId === attempts[0].jobId && request.commandId === attempts[0].commandId))
 
-    await insertButton.click()
+    await insertWeb()
     await setMode("waiting")
     await confirmInsert.click()
     await page.getByText("正在抓取测试网页").waitFor()
-    await startNew()
+    await sidebar.getByRole("button", { name: "新建设计", exact: true }).click()
+    await page.getByRole("button", { name: "取消导入并离开", exact: true }).click()
     await confirmInsert.waitFor({ state: "detached" })
     const beforeLate = await snapshot()
     assert.equal(beforeLate.cancelled.at(-1), beforeLate.stages.at(-1)?.requestId)
@@ -1601,27 +1733,23 @@ try {
     assert.notEqual(manager.get(convertedId).workspacePath, original.workspacePath)
     assert.equal(manager.get(htmlId).state.html, original.state.html)
     assert.equal(await page.getByRole("button", { name: "Share", exact: true }).count(), 0)
-    const header = page.locator(".design-chrome-titlebar")
-    const toolbarActions = header.getByRole("button", { name: /^(插入本地图片|替换图片填充|插入网页画板|插入 Pixso 设计|插入 HTML \/ ZIP 画板)$/ })
-    // The conversion button can leave the pointer over a newly mounted toolbar action.
-    await page.mouse.move(0, 0)
+    const header = page.locator("header")
+    const viewport = page.viewportSize()!
     for (const theme of ["codex-light", "codex-dark", "catppuccin-light", "ayu-dark"]) {
       await page.evaluate((id) => Reflect.get(window, "applyDesignTheme")(id), theme)
-      const styles = await toolbarActions.evaluateAll((buttons) => buttons.map((button) => {
-        const style = getComputedStyle(button)
-        return [style.height, style.borderRadius, style.backgroundColor, style.color]
-      }))
-      assert.equal(styles.length, 5)
-      assert.ok(styles.every((style) => style[0] === "32px" && style[1] === "8px"))
-      assert.equal(new Set(styles.map((style) => style.slice(2).join("/"))).size, 1)
+      await header.getByRole("button", { name: "导入", exact: true }).click()
+      const actions = page.getByRole("menuitem")
+      await actions.first().waitFor()
+      assert.deepEqual(await actions.allTextContents(), ["插入本地图片", "替换图片填充", "插入网页画板", "插入 Pixso 设计", "插入 HTML / ZIP 画板"])
+      assert.ok(await actions.evaluateAll(rows => rows.every(row => row.getBoundingClientRect().height > 0)))
+      await page.keyboard.press("Escape")
+      await page.getByRole("menu").waitFor({ state: "detached" })
     }
-    const viewport = page.viewportSize()!
-    await page.setViewportSize({ width: 560, height: viewport.height })
-    assert.ok(await header.evaluate((bar) => {
-      const buttons = [...bar.querySelectorAll("button")]
-      return new Set(buttons.map((button) => button.offsetTop)).size > 1 &&
-        buttons.every((button) => button.getBoundingClientRect().right <= bar.getBoundingClientRect().right)
-    }))
+    await page.setViewportSize({ width: 780, height: viewport.height })
+    await header.getByRole("button", { name: "更多", exact: true }).click()
+    await page.getByRole("button", { name: "设计系统库", exact: true }).waitFor()
+    assert.ok(await header.evaluate(bar => bar.scrollWidth <= bar.clientWidth))
+    await page.keyboard.press("Escape")
     await page.setViewportSize(viewport)
     const convertedSource = (await snapshot()).stages.at(-1)?.source
     assert.equal(convertedSource?.type, "html-session")
@@ -1631,7 +1759,7 @@ try {
     assert.match(convertedSource?.renderedPreview?.html ?? "", /data-design-node="author-script-id"/)
     assert.doesNotMatch(convertedSource?.renderedPreview?.html ?? "", /HOST EDITOR|data-design-host-runtime|data-design-preview-node/)
 
-    await page.getByRole("button", { name: "插入 HTML / ZIP 画板", exact: true }).click()
+    await canvasMenu("插入 HTML / ZIP 画板")
     const insertLocal = page.getByRole("dialog", { name: "插入 HTML / ZIP 画板" })
     assert.equal(await insertLocal.getByRole("radio", { name: "转为矢量画布" }).count(), 0)
     await insertLocal.getByRole("button", { name: "插入画板", exact: true }).click()
@@ -1770,6 +1898,8 @@ try {
     await verifyCapturedFrames()
   } else {
   if (process.env.DESIGN_PARALLEL_ORDER_ONLY !== "1") {
+  await verifyWelcome()
+  await openRow("ds_browser")
   const input = page.locator("textarea").first()
   await input.waitFor()
   const builtinSelector = page.getByRole("button", { name: "内置测试模型", exact: true })
@@ -1781,7 +1911,7 @@ try {
   await page.getByRole("button", { name: "Test", exact: true }).click()
   await builtinSelector.click()
   assert.equal(await page.evaluate(() => localStorage.getItem("design_last_model_id")), "builtin:test")
-  await page.reload()
+  await reloadSession()
   await builtinSelector.waitFor()
   assert.equal(await page.getByRole("button", { name: "模型不可用", exact: true }).count(), 0)
   await builtinSelector.click()
@@ -1796,7 +1926,8 @@ try {
   assert.equal(await divider.count(), 0)
   const composerBox = await input.boundingBox()
   assert.ok(composerBox && composerBox.width >= 700, "the initial composer fills a wide centered conversation")
-  assert.ok(Math.abs(composerBox.x + composerBox.width / 2 - 720) < 20, "the composer is centered")
+  const right = (await workspace.boundingBox())!
+  assert.ok(Math.abs(composerBox.x + composerBox.width / 2 - right.x - right.width / 2) < 20)
   if (process.env.DESIGN_WORKSPACE_SCREENSHOTS) {
     await page.screenshot({ path: `${process.env.DESIGN_WORKSPACE_SCREENSHOTS}-welcome.png`, animations: "disabled" })
     await page.setViewportSize({ width: 700, height: 900 })
@@ -1806,20 +1937,13 @@ try {
     await page.evaluate(() => window.applyDesignTestTheme(false))
     await page.setViewportSize({ width: 1440, height: 1000 })
   }
-  const startActions = page.getByRole("group", { name: "设计开始方式", exact: true })
-  assert.equal(await startActions.getByRole("button").count(), 4, "the template picker sits beside the three context actions")
-  for (const label of ["选择模板", "从网页导入", "导入 HTML / ZIP", "关联代码"]) {
-    assert.equal(await startActions.getByRole("button", { name: label, exact: false }).count(), 1)
-  }
   assert.equal(await page.getByRole("button", { name: "上传截图", exact: true }).count(), 0,
     "screenshot upload has no duplicate standalone button")
   await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
   const attachmentMenu = page.getByRole("menu")
-  assert.equal(await attachmentMenu.getByRole("menuitem").count(), 3)
   await attachmentMenu.getByRole("menuitem", { name: "页面图片（插入 / 替换）", exact: true }).waitFor()
   await attachmentMenu.getByRole("menuitem", { name: "参考截图（视觉参考）", exact: true }).waitFor()
-  assert.equal(await attachmentMenu.getByRole("menuitem", { name: "关联页面模板", exact: true }).count(), 0,
-    "the welcome template shortcut has no duplicate entry in More")
+  await attachmentMenu.getByRole("menuitem", { name: "关联页面模板", exact: true }).waitFor()
   await attachmentMenu.getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true }).waitFor()
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "上传截图", exact: true }).count(), 0)
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "通过链接关联设计图", exact: true }).count(), 0)
@@ -1832,7 +1956,7 @@ try {
   console.log("PASS compact context actions and unified attachment menu without URL-only references")
 
   const openTemplatePicker = async () => {
-    await startActions.getByRole("button", { name: "选择模板", exact: true }).click()
+    await composerMenu("关联页面模板")
     await page.getByRole("dialog", { name: "关联页面模板", exact: true }).waitFor()
   }
   const templateDialog = page.getByRole("dialog", { name: "关联页面模板", exact: true })
@@ -1856,11 +1980,10 @@ try {
   await templateDialog.getByRole("button", { name: "选择模板 1模板预览", exact: true }).click()
   await templateDialog.getByRole("button", { name: "关联此模板", exact: true }).click()
   await page.getByRole("button", { name: "更换页面模板：模板 1", exact: true }).waitFor()
-  await startActions.getByRole("button", { name: "更换模板", exact: true }).waitFor()
   if (process.env.DESIGN_TEMPLATE_UI_SCREENSHOTS) {
     await page.screenshot({ path: `${process.env.DESIGN_TEMPLATE_UI_SCREENSHOTS}-composer.png`, animations: "disabled" })
   }
-  await page.reload()
+  await reloadSession()
   await page.getByRole("button", { name: "更换页面模板：模板 1", exact: true }).click()
   assert.equal(await templateDialog.getByRole("button", { pressed: true }).filter({ hasText: "模板 1" }).count(), 1)
   await templateDialog.getByRole("button", { name: "选择模板 2模板预览", exact: true }).click()
@@ -2117,12 +2240,12 @@ try {
   assert.equal(manager.get("ds_browser").state.draftPreview!.tweaks!.overrides.primary, "#00aa00")
   emitters[0]({ type: "token", token: "离开前的消息。" })
   await page.getByText("离开前的消息。", { exact: true }).waitFor()
-  await page.getByTitle("返回历史记录").click()
-  await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
+  await startDraft()
+  await sidebar.locator('[data-design-session-id="ds_browser"]').getByText("运行中").waitFor()
   emitters[0]({ type: "token", token: "离开期间新增的消息。" })
   await new Promise<void>((done) => setTimeout(done, 150))
   assert.equal(aborted, 0)
-  await page.getByTitle("直接生成一个测试页面", { exact: true }).click()
+  await openRow("ds_browser")
   await page.getByText("离开前的消息。离开期间新增的消息。", { exact: true }).waitFor()
   assert.equal(await page.getByRole("button", { name: "■ 停止", exact: true }).count(), 1)
   await page.locator("#toggle-mode").click()
@@ -2321,7 +2444,7 @@ try {
   const styleIssues = await page.locator("iframe").evaluate((frame, probeSource) => {
     const win = (frame as HTMLIFrameElement).contentWindow!
     const heading = win.document.querySelector<HTMLElement>("h1")!
-    const probe = win.eval(`(${probeSource})`)
+    const probe = Reflect.get(win, "eval")(`(${probeSource})`)
     const check = { targetId: heading.dataset.designNode, property: "color", value: "#aa0000" }
     const initial = probe([check])
     const style = win.document.createElement("style")
@@ -2408,31 +2531,28 @@ try {
     3,
     "a lost local ACK recovers from the committed snapshot without invoking the model"
   )
-  // The creation screen must use the same durable sessions and import pipeline as the editor.
-  await page.getByTitle("返回历史记录").click()
   const originalCount = manager.list().length
-  await page.getByRole("button", { name: "新建设计" }).first().click()
-  await page.getByRole("heading", { name: "新建设计", exact: true }).waitFor().catch(async (error) => {
-    console.log("CREATION BODY", (await page.locator("body").innerText()).slice(-1800)); throw error
-  })
-  assert.equal(await page.getByText("选择新建设计方式").count(), 0, "new designs use a full page")
-  await page.getByRole("button", { name: "高级设置" }).click()
-  await page.getByText("暂不使用设计系统", { exact: true }).waitFor()
-  await page.getByRole("button", { name: "选择设计系统", exact: true }).click()
+  await startDraft()
+  await page.getByRole("button", { name: "更换设计风格：未选择", exact: true }).click()
   await page.getByRole("dialog", { name: "选择设计系统", exact: true }).getByRole("button", { name: /财富管理/ }).click()
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
-  await page.getByRole("button", { name: "选择目录", exact: true }).click()
-  await page.getByText("/workspace/selected", { exact: true }).waitFor()
+  await page.getByRole("button", { name: "选择工作目录", exact: true }).click()
+  await page.getByTitle(/工作目录：.*selected/).waitFor()
   await page.getByRole("button", { name: "选择模板", exact: true }).click()
   await page.getByRole("group", { name: "模板归属", exact: true }).getByRole("button", { name: "公共模板", exact: true }).click()
   await page.getByRole("button", { name: "下一页模板" }).click()
   await page.getByRole("button", { name: "选择模板 5模板预览", exact: true }).click()
-  await page.getByRole("button", { name: "上一页模板" }).click()
+  await templateDialog.getByRole("button", { name: "关联此模板" }).click()
+  await page.getByRole("button", { name: "更换页面模板：模板 5" }).waitFor()
   const format = page.getByRole("group", { name: "输出格式" })
   assert.equal(await format.getByRole("button", { name: "矢量图" }).isDisabled(), true)
+  assert.equal(await page.getByRole("button", { name: "新建空白画布", exact: true }).isEnabled(), true)
+  await page.getByRole("button", { name: "设计设置" }).click()
   await page.getByRole("radio", { name: "增量设计" }).check()
-  assert.equal(await format.count(), 0)
-  await page.getByRole("button", { name: /Figma 设计稿/ }).click()
+  await page.keyboard.press("Escape")
+  await page.locator("header").getByRole("button", { name: "导入", exact: true }).click()
+  await page.getByRole("menuitem", { name: "导入 Figma .fig" }).click()
+  await page.waitForFunction(() => !!window.canvasImport.figRequest)
   const figRequest = await page.evaluate(() => window.canvasImport.figRequest)
   assert.deepEqual(Object.keys(figRequest!).sort(), ["requestId", "workspaceParentPath"])
   assert.equal(figRequest?.workspaceParentPath, "/workspace/selected")
@@ -2440,30 +2560,42 @@ try {
   await page.getByRole("dialog", { name: "确认导入 HTML / ZIP" })
     .getByRole("button", { name: "取消", exact: true }).click()
   assert.equal(manager.list().length, originalCount, "cancelled imports do not create sessions")
-  assert.equal(await page.getByRole("button", { name: "进入设计", exact: true }).count(), 0)
   await page.getByRole("button", { name: "从网页导入", exact: false }).click()
   await page.getByRole("textbox", { name: "浏览器地址栏" }).waitFor()
   await page.getByRole("region", { name: "选择当前网页的用途" }).getByRole("button", { name: "取消", exact: true }).click()
+  await page.getByRole("button", { name: "设计设置" }).click()
   await page.getByRole("radio", { name: "纯新增" }).check()
-  assert.equal(
-    await page.getByText("模板：模板 5", { exact: false }).count(),
-    1,
-    "cancelled imports retain selections"
-  )
+  await page.getByRole("button", { name: /当前会话记忆/ }).click()
+  await page.getByRole("button", { name: /开启当前会话/ }).click()
+  await page.getByRole("button", { name: /当前会话表达风格/ }).click()
+  await page.getByRole("button", { name: /^精简/ }).click()
   await page.getByRole("button", { name: "上传需求文件", exact: true }).click()
-  await page.getByRole("button", { name: "选择文件", exact: true }).click().catch(async error => {
-    console.log("REQUIREMENT FILE BODY", (await page.locator("body").innerText()).slice(-2500))
-    throw error
+  await page.getByTestId("design-draft").getByText("requirement.md", { exact: true }).waitFor()
+  await page.keyboard.press("Escape")
+  assert.equal(manager.list().length, originalCount, "draft configuration never persists a session")
+  await input.fill("直接生成工作台")
+  await page.getByRole("button", { name: "▶ 发送", exact: true }).evaluate(button => {
+    const send = button as HTMLButtonElement
+    send.click()
+    send.click()
   })
-  const settings = page.getByRole("button", { name: "高级设置" })
-  await settings.click()
-  assert.match(await settings.innerText(), /财富管理.*模板：模板 5.*需求：.*目录：selected/)
-  await page.getByRole("button", { name: "进入设计", exact: false }).click()
-  await page.locator("textarea").first().waitFor()
-  const createdId = await page.evaluate(() => localStorage.getItem("design_last_session"))
-  assert.ok(createdId)
+  await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
+  const sentId = requests.at(-1)!.designSessionId
   assert.equal(manager.list().length, originalCount + 1)
-  assert.equal(manager.get(createdId).workspacePath, `/workspace/selected/${createdId}`)
+  assert.equal(requests.filter(r => r.designSessionId === sentId).length, 1)
+  assert.equal(manager.get(sentId).workspacePath, `/workspace/selected/${sentId}`)
+  assert.deepEqual(manager.get(sentId).settings, { memoryEnabled: true, outputStyle: "concise" })
+  assert.match(requests.at(-1)!.prompt, /需求附件内容/)
+  assert.match(requests.at(-1)!.prompt, /模板内容 5/)
+  manager.stop(sentId)
+  completions.at(-1)!()
+
+  // Reopen the exact pre-submit state as an idle legacy design to exercise editor-only changes.
+  const createdId = "ds_idle_style"
+  const initial = promptSeeds.get(sentId)!
+  manager.create({ ...initial, id: createdId, meta: { ...initial.meta, id: createdId },
+    workspacePath: `/workspace/selected/${createdId}` })
+  await openRow(createdId)
   assert.equal(manager.get(createdId).state.selectedDesignSystemId, "wealth")
   assert.equal(manager.get(createdId).state.creationSelection?.template.name, "模板 5")
   assert.equal(manager.get(createdId).state.attachedFiles?.[0].content, "需求附件内容")
@@ -2479,7 +2611,7 @@ try {
   await systemDialog.getByRole("button", { name: /Neutral Modern/ }).click()
   await systemDialog.getByRole("button", { name: "用于本次设计", exact: true }).click()
   await page.getByRole("button", { name: "更换设计风格：Neutral Modern", exact: true }).waitFor()
-  await page.reload()
+  await reloadSession()
   await page.getByRole("button", { name: "更换设计风格：Neutral Modern", exact: true }).waitFor()
   const restyled = manager.get(createdId)
   assert.equal(restyled.state.selectedDesignSystemId, "neutral-modern")
@@ -2497,7 +2629,7 @@ try {
   await systemDialog.getByRole("button", { name: /财富管理/ }).click()
   await systemDialog.getByRole("button", { name: "用于本次设计", exact: true }).click()
   await page.getByRole("button", { name: "更换设计风格：财富管理", exact: true }).waitFor()
-  await page.getByRole("button", { name: "选择模板", exact: true }).click()
+  await composerMenu("关联页面模板")
   await templateDialog.getByRole("button", { name: "选择模板", exact: true }).click()
   await templateDialog.getByRole("group", { name: "模板归属", exact: true }).getByRole("button", { name: "公共模板", exact: true }).click()
   await templateDialog.getByRole("button", { name: "下一页模板", exact: true }).press("Enter")
@@ -2510,7 +2642,7 @@ try {
   await templateDialog.getByRole("button", { name: "选择模板 3模板预览", exact: true }).click()
   await templateDialog.getByRole("button", { name: "关联此模板", exact: true }).click()
   await page.getByRole("button", { name: "更换页面模板：模板 3", exact: true }).waitFor()
-  await page.reload()
+  await reloadSession()
   await page.getByRole("button", { name: "更换页面模板：模板 3", exact: true }).waitFor()
   const reassociated = manager.get(createdId)
   assert.equal(reassociated.workspacePath, `/workspace/selected/${createdId}`)
@@ -2556,9 +2688,10 @@ try {
   console.log("PASS editor template changes preserve workspace/requirements/design system and invalidate stale retries")
 
   // Opening the browser only presents confirmation. Capture requires the primary action.
-  await page.getByTitle("返回历史记录").click()
-  await page.getByRole("button", { name: "新建设计" }).first().click()
-  await page.getByRole("radio", { name: "增量设计" }).check()
+  await startDraft()
+  await page.getByRole("button", { name: "更换设计风格：未选择", exact: true }).click()
+  await systemDialog.getByRole("button", { name: /财富管理/ }).click()
+  await systemDialog.getByRole("button", { name: "用于本次设计", exact: true }).click()
   const beforeCancelledImport = manager.list().length
   const openReference = async () => {
     await page.getByRole("button", { name: /从网页导入/ }).click()
@@ -2591,9 +2724,11 @@ try {
   const runsBeforeCapture = requests.length
   await page.getByRole("button", { name: "仍然导入当前页面", exact: true }).click()
   await page.getByText("页面参考", { exact: true }).waitFor()
+  await page.getByRole("status").filter({ hasText: "页面已添加为参考，可补充需求后发送" }).waitFor()
   await page.evaluate(() => { window.importFixture.mode = "success" })
   const referenceId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   const referenceState = manager.get(referenceId).state
+  assert.equal(referenceState.selectedDesignSystemId, "wealth", "reference creation keeps the draft style")
   assert.equal(referenceState.messages.length, 0, "capture does not send or fabricate a conversation turn")
   assert.equal(referenceState.html, "", "capture stays out of the design canvas")
   assert.equal(referenceState.generationState, "idle")
@@ -2604,21 +2739,21 @@ try {
   assert.equal(await page.getByRole("button", { name: /更换设计风格/ }).count(), 1,
     "capturing a reference does not lock the design style")
   assert.equal(await page.locator('iframe[title="Design Preview"]').count(), 0)
-  assert.equal(await page.evaluate(() => window.importFixture.requests.at(-1).source), "current-browser")
+  assert.equal(await page.evaluate(() => window.importFixture.requests.at(-1)!.source), "current-browser")
   assert.equal(await page.evaluate(() => window.importFixture.requests.every(request => request.source === "current-browser")), true)
   assert.equal(await page.getByRole("button", { name: "添加为页面参考", exact: true }).count(), 0,
     "successful capture closes the browser confirmation surface")
   console.log("PASS URL import progress, cancellation and login/current-page recovery")
 
   await page.locator("textarea").first().fill("直接生成，参考此页面制作我的产品介绍")
-  await page.getByRole("button", { name: "从网页导入", exact: false }).click()
+  await composerMenu("从网页导入")
   await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
   await confirmReference.click()
   await page.waitForFunction(() => document.querySelectorAll(".design-composer-box")[0]?.textContent?.includes("2/3 个文件"))
   assert.equal(await page.locator("textarea").first().inputValue(), "直接生成，参考此页面制作我的产品介绍",
     "adding another reference preserves typed requirements")
   assert.equal(manager.get(referenceId).state.messages.length, 0)
-  await page.reload()
+  await reloadSession()
   await page.getByText("页面参考", { exact: true }).first().waitFor()
   assert.equal(manager.get(referenceId).state.attachedFiles?.length, 2, "references survive reopening")
   await page.locator(".design-composer-box").getByText("页面参考", { exact: true }).last()
@@ -2707,12 +2842,14 @@ try {
     "editing a webpage carries the latest unsent text, including whitespace, into the new session")
   assert.equal(await page.locator("textarea").first().inputValue(), latestWebpageDraft)
   assert.equal(editingPage.state.attachedFiles, null, "the editing baseline is not a reference attachment")
+  assert.equal(manager.get(referenceId).state.selectedDesignSystemId, "wealth", "the source keeps its style")
+  assert.equal(editingPage.meta.designSystemId, null, "the captured page has no system in the directory")
   assert.equal(editingPage.state.selectedDesignSystemId, null, "a new design system does not restyle the captured page")
   assert.equal(editingPage.state.artifactPath, `/workspace/.cmb-design/${editingPageId}_design-main/index.html`)
   assert.equal(requests.length, runsBeforeEditingPage, "opening a webpage for editing never calls a model")
   assert.equal(manager.get(referenceId).state.html, designBeforeEditingPage.state.html)
   assert.deepEqual(manager.get(referenceId).state.messages, designBeforeEditingPage.state.messages)
-  await page.reload()
+  await reloadSession()
   await page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "链接页面", exact: true }).waitFor()
   assert.equal(await page.locator("textarea").first().inputValue(), latestWebpageDraft,
     "the unsent draft survives reopening the imported webpage")
@@ -2743,24 +2880,20 @@ try {
   console.log("PASS webpage editing opens the captured HTML without a model, preserves the previous design, survives reload and iterates on its baseline")
 
   // Preserve the complete pending composer, not just its text, when adopting another webpage.
-  const openComposerAction = async (name: string) => {
-    await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
-    await page.getByRole("menuitem", { name, exact: true }).click()
-  }
   const composer = page.locator(".design-composer-box")
   await page.getByRole("button", { name: "上传文件", exact: true }).click()
   await composer.getByText("requirement.md", { exact: true }).waitFor()
-  await openComposerAction("从网页导入")
+  await composerMenu("从网页导入")
   await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
   await confirmReference.click()
   await composer.getByText("页面参考", { exact: true }).waitFor()
-  await openComposerAction("关联代码")
+  await composerMenu("关联代码")
   await page.getByRole("button", { name: "＋ 粘贴代码", exact: true }).click()
   await page.getByPlaceholder("在这里粘贴或编辑代码...").fill("export const draftColor = 'blue'")
   await page.getByRole("button", { name: "确认关联 (1 个文件)", exact: true }).click()
   const attachDraftScreenshot = async () => {
     await page.evaluate(() => { window.designAttachmentBatch = [{ filePath: "/workspace/draft.png", grant: "image-grant" }] })
-    await openComposerAction("参考截图（视觉参考）")
+    await composerMenu("参考截图（视觉参考）")
     await composer.getByAltText("截图预览", { exact: true }).waitFor()
     await page.evaluate(() => { delete window.designAttachmentBatch })
   }
@@ -2768,8 +2901,6 @@ try {
   await page.locator("textarea").first().fill("/草稿技能")
   await page.getByText("草稿技能", { exact: true }).click()
   await composer.getByText("已加载", { exact: true }).waitFor()
-  await composer.getByRole("button", { name: /^(Test|选择模型)$/ }).click()
-  await page.getByRole("button", { name: "草稿模型（支持图片）", exact: true }).click()
   const longDraftText = "长文本输入验证，保留最新草稿和光标位置。\n".repeat(2000)
   await page.locator("textarea").first().fill(longDraftText)
   const inputCheck = await page.evaluate(() => {
@@ -2792,6 +2923,10 @@ try {
     "IME confirmation does not clear the long draft")
   const completeDraftText = "  结合文档、网页参考、代码和截图修改当前页面\n保留我的完整草稿。  "
   await page.locator("textarea").first().fill(completeDraftText)
+  await composerMenu("从网页导入")
+  // Change models after opening the import so the captured origin is deliberately stale.
+  await composer.getByRole("button", { name: /^(Test|选择模型)$/ }).click()
+  await page.getByRole("button", { name: "草稿模型（支持图片）", exact: true }).click()
   const draftDeadline = Date.now() + 5000
   while (manager.get(editingPageId).state.inputValue !== completeDraftText ||
     manager.get(editingPageId).state.selectedModelId !== "custom:draft") {
@@ -2800,10 +2935,9 @@ try {
   }
   const completeDraft = structuredClone(manager.get(editingPageId).state)
   const runsBeforeDraftImport = requests.length
-  await openComposerAction("从网页导入")
   await page.getByRole("button", { name: "确认页面并编辑", exact: true }).click()
   await page.waitForFunction(sourceId => localStorage.getItem("design_last_session") !== sourceId, editingPageId)
-  await page.getByText(/网页已还原为 HTML.*转为矢量画布/).waitFor()
+  await page.getByRole("status").filter({ hasText: /网页已还原为 HTML.*转为矢量画布/ }).waitFor()
   const completeDraftId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   assert.notEqual(completeDraftId, editingPageId)
   const draftKeys = ["inputValue", "attachedFiles", "attachedImage", "codeContext", "selectedSkill", "selectedModelId"] as const
@@ -2812,7 +2946,7 @@ try {
   assert.equal(manager.get(completeDraftId).state.attachedFiles?.length, 2,
     "the pending document and webpage reference are retained without adding the editing baseline as an attachment")
   assert.equal(requests.length, runsBeforeDraftImport, "adoption does not send the pending composer")
-  await page.reload()
+  await reloadSession()
   await page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "链接页面", exact: true }).waitFor()
   assert.equal(await page.locator("textarea").first().inputValue(), completeDraftText)
   await composer.getByText("requirement.md", { exact: true }).waitFor()
@@ -2931,7 +3065,7 @@ try {
     assert.deepEqual(manager.get(sourceId).state.messages, originalDesign.state.messages)
     assert.equal(requests.length, runsBeforeRequirementImport)
     assert.equal(await page.locator("textarea").first().inputValue(), requirement.prompt)
-    await page.reload()
+    await reloadSession()
     await page.getByText(requirement.requirementName!, { exact: true }).waitFor()
     await page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "链接页面", exact: true }).waitFor()
     assert.equal(await page.getByRole("button", { name: "同步到需求", exact: true }).isEnabled(), true)
@@ -2941,10 +3075,10 @@ try {
     const syncs = await readRequirementSyncs()
     assert.equal(syncs.length, syncsBefore + (requirement.source === "space" ? 0 : 1))
     if (requirement.source !== "space") {
-      assert.equal(syncs.at(-1).reqId, requirement.requirementId)
-      assert.equal(syncs.at(-1).htmlId, importedId)
-      assert.equal(syncs.at(-1).htmlFile, manager.get(importedId).state.artifactPath)
-      assert.equal(syncs.at(-1).workspacePath, requirement.workspacePath)
+      assert.equal(syncs.at(-1)!.reqId, requirement.requirementId)
+      assert.equal(syncs.at(-1)!.htmlId, importedId)
+      assert.equal(syncs.at(-1)!.htmlFile, manager.get(importedId).state.artifactPath)
+      assert.equal(syncs.at(-1)!.workspacePath, requirement.workspacePath)
       await page.getByRole("button", { name: "同步到需求", exact: true }).click()
       await page.waitForFunction(count => window.importFixture.requirementSyncs.length > count, syncs.length)
       assert.equal((await readRequirementSyncs()).at(-1)?.workspacePath, requirement.workspacePath)
@@ -2958,20 +3092,17 @@ try {
     console.log(`PASS ${requirement.source} requirement context survives webpage adoption, reload and synchronization`)
   }
   await page.evaluate(id => localStorage.setItem("design_last_session", id), completeDraftId)
-  await page.reload()
+  await reloadSession()
   await page.locator("textarea").first().waitFor()
   assert.equal(await page.getByRole("button", { name: "返回需求", exact: true }).count(), 0,
     "requirement associations never leak into unrelated designs")
   console.log("PASS local and space requirements survive webpage adoption/reload, keep the original design, sync the new artifact and return to the correct requirement")
 
   if (process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
-  await page.getByTitle("返回历史记录").click()
-  await page.getByRole("button", { name: "新建设计" }).first().click()
-  await page.getByRole("button", { name: "高级设置" }).click()
-  await page.getByRole("button", { name: "选择设计系统", exact: true }).click()
+  await startDraft()
+  await page.getByRole("button", { name: "更换设计风格：未选择", exact: true }).click()
   await page.getByRole("dialog", { name: "选择设计系统", exact: true }).getByRole("button", { name: /财富管理/ }).click()
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
-  await page.getByRole("radio", { name: "增量设计" }).check()
   await page.getByRole("button", { name: /导入 HTML/ }).click()
   const htmlImport = page.getByRole("dialog", { name: "确认导入 HTML / ZIP" })
   assert.equal(await htmlImport.getByRole("textbox", { name: "设计稿名称" }).inputValue(), "fixture")
@@ -2998,15 +3129,18 @@ try {
   await sessionPixso.locator('input[type="file"]').setInputFiles(fixturePixsoFile)
   await sessionPixso.getByRole("button", { name: "创建画布" }).click()
   await page.getByTestId("design-canvas-host").waitFor()
+  const pixsoToast = page.getByRole("status").filter({ hasText: "已导入 Pixso 设计" })
+  await pixsoToast.waitFor()
+  assert.equal(await pixsoToast.evaluate((el) => el.classList.contains("left-4")), true,
+    "the import toast moves to the side of the destination canvas")
   const pixsoFromHtmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   assert.notEqual(pixsoFromHtmlId, originalHtmlId)
   assert.equal(manager.get(pixsoFromHtmlId).state.canvas?.source, "pixso_zip")
   assert.equal(manager.get(pixsoFromHtmlId).state.selectedDesignSystemId, "wealth")
   assert.equal(manager.get(originalHtmlId).state.html, originalHtml.state.html)
-  await page.getByTitle("返回历史记录").click()
-  await page.getByRole("button", { name: "新建设计" }).first().click()
-  await page.getByRole("radio", { name: "增量设计" }).check()
-  await page.getByRole("button", { name: "原型压缩包", exact: false }).click()
+  await startDraft()
+  await page.locator("header").getByRole("button", { name: "导入", exact: true }).click()
+  await page.getByRole("menuitem", { name: "导入 Pixso", exact: true }).click()
   const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
   const dropZone = pixso.getByRole("button", { name: "拖拽文件到此处，或点击选择" })
   const dropPixsoFile = async (name: string) => {
@@ -3031,27 +3165,21 @@ try {
   assert.equal(manager.get(pixsoId).state.selectedDesignSystemId, null, "a new import must not inherit the previous design system")
   assert.equal(manager.get(pixsoId).meta.kind, "canvas")
   assert.equal(manager.get(pixsoId).meta.title, "Pixso 导入稿")
-  await page.getByRole("button", { name: "插入 Pixso 设计", exact: true }).click()
+  await canvasMenu("插入 Pixso 设计")
   const insertPixso = page.getByRole("dialog", { name: "插入 Pixso 设计" })
   await insertPixso.locator('input[type="file"]').setInputFiles(fixturePixsoFile)
   assert.equal(await insertPixso.getByRole("button", { name: "确认插入" }).isEnabled(), false)
   await insertPixso.getByRole("radio", { name: "明细" }).check()
   await insertPixso.getByRole("button", { name: "确认插入" }).click()
   await insertPixso.waitFor({ state: "hidden" })
-  await page.getByTitle("返回历史记录").click()
-  await page.getByRole("button", { name: "新建设计" }).first().click()
-  await page.getByRole("radio", { name: "增量设计" }).check()
-  await page.getByRole("button", { name: /从设计历史继续/ }).click()
-  await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
+  await startDraft()
   await page.reload()
-  await page.getByRole("heading", { name: "新建设计", exact: true }).waitFor().catch(async (error) => {
-    console.log("RELOAD BODY", (await page.locator("body").innerText()).slice(-1800));
-    console.log("LAST", await page.evaluate(() => localStorage.getItem("design_last_session"))); throw error
-  })
-  await page.getByRole("button", { name: "高级设置" }).click()
+  await page.getByTestId("design-draft").waitFor()
+  await page.getByRole("button", { name: "选择模板", exact: true }).click()
   await page.getByRole("button", { name: "上传模板", exact: true }).click()
   await page.getByRole("button", { name: "选择 HTML / ZIP", exact: true }).click()
-  await page.getByRole("button", { name: "选择已有需求", exact: true }).click()
+  await templateDialog.getByRole("button", { name: "关联此模板", exact: true }).click()
+  await page.getByRole("button", { name: "设计设置", exact: true }).click()
   await page.getByRole("combobox").filter({ hasText: "请选择命名空间" }).click()
   await page
     .getByRole("option", { name: /Mock 开发组 A/ })
@@ -3059,28 +3187,25 @@ try {
     .click()
   await page.getByRole("combobox").filter({ hasText: "请选择需求特性" }).click()
   await page.getByRole("option", { name: /Mock 需求 A-1/ }).click()
-  await page.getByRole("button", { name: "进入设计", exact: false }).click()
-  await page.locator("textarea").first().waitFor()
-  const uploadId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+  await page.keyboard.press("Escape")
+  await input.fill("直接生成需求页面")
+  await page.getByRole("button", { name: "▶ 发送", exact: true }).click()
+  await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
+  const uploadId = requests.at(-1)!.designSessionId
   const uploadSelection = manager.get(uploadId).state.creationSelection!
   assert.equal(uploadSelection.designSystemId, null, "loading the catalog must not select a design system")
   assert.equal(uploadSelection.template.mode, "upload")
   assert.match(uploadSelection.template.html!, /HTML 导入页面/)
   assert.equal(uploadSelection.requirement.namespaceId, "ns-wplus")
   assert.equal(uploadSelection.requirement.requirement?.code, "P2603-2406")
-  await page.getByTitle("返回历史记录").click()
-  await page.getByRole("button", { name: "新建设计" }).first().click()
-  await page.getByRole("button", { name: "高级设置" }).click()
-  await page.getByRole("button", { name: "不选模板", exact: true }).click()
-  await page.getByRole("button", { name: "不绑定需求", exact: true }).click()
-  await page.getByRole("button", { name: "进入设计", exact: false }).click()
-  await page.locator("textarea").first().waitFor()
-  const blankId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
-  assert.equal(manager.get(blankId).state.selectedDesignSystemId, null)
-  assert.equal(manager.get(blankId).meta.designSystemId, null)
-  assert.equal(manager.get(blankId).state.creationSelection?.template.html, null)
-  assert.equal(manager.get(blankId).state.creationSelection?.requirement.requirement, null)
-  assert.equal(manager.get(blankId).state.attachedFiles, null)
+  manager.stop(uploadId)
+  completions.at(-1)!()
+  const beforeBlank = manager.list().length
+  await startDraft()
+  await page.getByRole("button", { name: "更换设计风格：未选择", exact: true }).waitFor()
+  assert.equal(await input.inputValue(), "")
+  assert.equal(await page.getByTestId("design-draft").getByText("requirement.md").count(), 0)
+  assert.equal(manager.list().length, beforeBlank)
 
   // User gestures run through the real DesignView, IPC-style client and durable manager.
   const directRunsBefore = requests.length
@@ -3088,7 +3213,7 @@ try {
     manager.create({ id, meta: { id, title: id, createdAt: 1, updatedAt: 1 }, workspacePath: "/workspace",
       state: { ...createDesignState(), html, artifactPath: "/workspace/design.html", activeMode: "edit", generationState: "done" } })
     await page.evaluate((value) => localStorage.setItem("design_last_session", value), id)
-    await page.reload()
+    await reloadSession()
     await page.frameLocator("iframe").locator('[data-design-host-runtime="editor"]').waitFor({ state: "attached" })
   }
   const editText = async (selector: string, text: string) => {
@@ -3222,7 +3347,7 @@ try {
   })
   await page.locator("#toggle-mode").click()
   await directFrame.locator("h1").filter({ hasText: "离开页面仍保存" }).waitFor()
-  await page.reload()
+  await reloadSession()
   await directFrame.locator("h1").filter({ hasText: "离开页面仍保存" }).waitFor()
   assert.equal(await directFrame.locator("#remove-card").count(), 0)
   const savedDirect = manager.get("ds_useredit").state.html
@@ -3249,7 +3374,7 @@ try {
   await page.frameLocator("iframe").locator("section").click()
   await page.frameLocator("iframe").getByRole("button", { name: "删除", exact: true }).click()
   await page.frameLocator("iframe").locator("section").waitFor({ state: "detached" })
-  await page.reload()
+  await reloadSession()
   await page.frameLocator("iframe").locator("h1").filter({ hasText: "React新文案" }).waitFor()
   assert.equal(await page.frameLocator("iframe").locator("section").count(), 0)
 
@@ -3268,7 +3393,7 @@ try {
   await page.frameLocator("iframe").getByRole("button", { name: "刷新记录 1" }).waitFor()
   assert.equal(await page.frameLocator("iframe").locator("article").count(), 1)
   assert.equal(await page.frameLocator("iframe").locator('[data-design-bind="b-title"]').textContent(), "乙记录")
-  await page.reload()
+  await reloadSession()
   await page.frameLocator("iframe").locator('[data-design-bind="b-title"]').waitFor()
   assert.equal(await page.frameLocator("iframe").locator("article").count(), 1)
 
@@ -3283,7 +3408,7 @@ try {
     await page.frameLocator("iframe").locator("section").click()
     await page.frameLocator("iframe").getByRole("button", { name: "删除", exact: true }).click()
     await page.frameLocator("iframe").locator("section").waitFor({ state: "detached" })
-    await page.reload()
+    await reloadSession()
     await page.frameLocator("iframe").locator("h1").filter({ hasText: "Vue新文案" }).waitFor()
     assert.equal(await page.frameLocator("iframe").locator("section").count(), 0)
     console.log("PASS: real Vue source editing survives reactive updates and reopen")
@@ -3313,7 +3438,7 @@ try {
   await page.getByRole("img", { name: "历史绘制标记" }).waitFor()
   if (process.env.DESIGN_ANNOTATION_SCREENSHOT) await page.screenshot({ path: process.env.DESIGN_ANNOTATION_SCREENSHOT })
   await page.getByRole("button", { name: "关闭注释历史", exact: true }).click()
-  await page.reload()
+  await reloadSession()
   await page.getByRole("button", { name: "注释历史 (1)", exact: true }).click()
   await page.getByText("改成蓝色标题", { exact: true }).waitFor()
   await page.keyboard.press("Escape")
@@ -3331,7 +3456,7 @@ try {
     workspacePath: "/workspace"
   })
   await page.evaluate(() => localStorage.setItem("design_last_session", "ds_resume_draft"))
-  await page.reload()
+  await reloadSession()
   await page.locator("textarea").first().fill("直接生成一个接续测试页面")
   await page.getByRole("button", { name: "▶ 发送", exact: true }).click()
   await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
@@ -3366,7 +3491,7 @@ try {
   await page.getByRole("button", { name: "■ 停止", exact: true }).click()
   await page.getByRole("button", { name: "继续生成", exact: true }).waitFor()
   supplementFinish()
-  await page.reload()
+  await reloadSession()
   await page.frameLocator("iframe").getByRole("heading", { name: "已经完成的欢迎区", exact: true }).waitFor()
   await page.getByRole("button", { name: "继续生成", exact: true }).click()
   await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
@@ -3387,7 +3512,7 @@ try {
   emitters.at(-1)!({ type: "error", error: "模型中途请求失败" })
   await page.getByRole("button", { name: "继续生成", exact: true }).waitFor()
   secondResumeFinish()
-  await page.reload()
+  await reloadSession()
   await page.frameLocator("iframe").getByText("统计区已经写到一半", { exact: true }).waitFor()
   await page.getByRole("button", { name: "继续生成", exact: true }).click()
   await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
@@ -3430,9 +3555,8 @@ try {
   }
   }
   if (process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
-  // Parallel generation must update the cards without moving them under the pointer.
-  await page.getByTitle("返回历史记录").click()
-  await page.getByRole("heading", { name: "我的设计", exact: true }).waitFor()
+  // Background output and terminal events must leave sidebar ordering stable.
+  await startDraft()
   for (const id of ["ds_order_a", "ds_order_b"]) {
     manager.create({ id, meta: { id, title: id, createdAt: 1, updatedAt: 1 },
       state: { ...createDesignState(), selectedModelId: "custom:test", selectedDesignSystemId: "neutral-modern" },
@@ -3465,28 +3589,73 @@ try {
   emitters[aRequestIndex]({ type: "done", html: parallelHtml(true).replace("并行设计内容", "排序设计 A 已完成") })
   completions[aRequestIndex]()
   assert.equal(manager.get("ds_order_a").state.generationState, "done")
-  await page.locator('[data-design-session-id="ds_order_a"]').getByText(/^已完成/).waitFor()
+  await sidebar.locator('[data-design-session-id="ds_order_a"]').getByText("运行中").waitFor({ state: "detached" })
   await waitForOrder(["ds_order_b", "ds_order_a"])
-  await page.locator('[data-design-session-id="ds_order_a"]').click()
+  await openRow("ds_order_a")
   await page.locator("textarea").first().fill("新增月份筛选交互，保留现有页面")
   await page.getByRole("button", { name: "▶ 发送", exact: true }).click()
   await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
   const aSupplementFinish = completions.at(-1)!
-  await page.getByTitle("返回历史记录").click()
+  await startDraft()
   await waitForOrder(["ds_order_a", "ds_order_b"])
   const bRequestIndex = requests.findIndex(request => request.requestId === "ds_order_b:first")
   emitters[bRequestIndex]({ type: "error", error: "排序测试结束" })
   completions[bRequestIndex]()
-  await page.locator('[data-design-session-id="ds_order_b"]').getByText(/^生成失败/).waitFor()
+  await sidebar.locator('[data-design-session-id="ds_order_b"]').getByText("运行中").waitFor({ state: "detached" })
   await waitForOrder(["ds_order_a", "ds_order_b"])
   manager.stop("ds_order_a")
   aSupplementFinish()
-  await page.locator('[data-design-session-id="ds_order_a"]').getByText(/^已停止/).waitFor()
+  await sidebar.locator('[data-design-session-id="ds_order_a"]').getByText("运行中").waitFor({ state: "detached" })
   await page.reload()
-  await page.getByRole("button", { name: "返回设计历史", exact: true }).click()
+  await page.getByTestId("design-draft").waitFor()
   await waitForOrder(["ds_order_a", "ds_order_b"])
-  console.log("PASS: parallel output and terminal events keep gallery order stable; explicit follow-ups move once and survive reload")
-  await verifyDesignGallery(page, manager)
+  console.log("PASS: parallel output and terminal events keep sidebar order stable; explicit follow-ups move once and survive reload")
+  await verifyDesignSidebar(page, manager)
+  const group = manager.createGroup({
+    title: "运营工作台",
+    defaults: {
+      defaultDesignSystemId: "wealth",
+      defaultWorkspaceParentPath: "/workspace/selected",
+      defaultModelId: "builtin:test",
+      defaultOutputMode: "html"
+    }
+  })
+  const groupRow = sidebar.locator(`[data-design-group-id="${group.id}"]`)
+  await groupRow.getByTitle(group.title, { exact: true }).click()
+  await page.getByTestId("design-workspace").getByRole("button", { name: "在分组中新建设计" }).click()
+  await page.getByRole("button", { name: "更换设计风格：财富管理" }).waitFor()
+  await draft.locator("textarea").fill("直接生成分组工作台")
+  const members = () => manager.list().filter((item) => item.groupId === group.id)
+  assert.equal(members().length, 0)
+  await draft.getByRole("button", { name: "▶ 发送", exact: true }).click()
+  await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
+  await groupRow.getByText("1 运行中", { exact: true }).waitFor()
+  assert.equal(members().length, 1)
+  const grouped = manager.get(members()[0].id)
+  assert.equal(grouped.workspacePath, `/workspace/selected/${grouped.id}`)
+  assert.equal(grouped.state.selectedModelId, "builtin:test")
+  assert.equal(grouped.state.selectedDesignSystemId, "wealth")
+  assert.equal(grouped.state.outputMode, "html")
+  assert.equal(requests.at(-1)!.designSessionId, grouped.id)
+  manager.stop(grouped.id)
+  completions.at(-1)!()
+  await groupRow.getByText("1 运行中", { exact: true }).waitFor({ state: "detached" })
+  await groupRow.getByTitle(group.title, { exact: true }).hover()
+  await groupRow.getByRole("button", { name: "在分组中新建设计", exact: true }).click()
+  await draft.getByRole("button", { name: "导入 HTML / ZIP", exact: true }).click()
+  const packageDialog = page.getByRole("dialog", { name: "确认导入 HTML / ZIP" })
+  assert.equal(await packageDialog.getByRole("radio", { name: "导入为 HTML" }).isChecked(), true)
+  assert.equal(members().length, 1, "staging a grouped package must not insert a session")
+  await packageDialog.getByRole("textbox", { name: "设计稿名称" }).fill("分组导入稿")
+  await packageDialog.getByRole("button", { name: "确认导入", exact: true }).click()
+  await groupRow.getByTitle("分组导入稿", { exact: true }).waitFor()
+  await page.locator("header").getByRole("button", { name: group.title, exact: true }).waitFor()
+  assert.equal(members().length, 2)
+  const importedMember = manager.get(members().find((item) => item.id !== grouped.id)!.id)
+  assert.equal(importedMember.meta.kind, "import_html")
+  assert.equal(importedMember.state.selectedDesignSystemId, "wealth")
+  assert.equal(importedMember.workspacePath, `/workspace/selected/${importedMember.id}`)
+  await startDraft()
   }
   if (process.env.DESIGN_PARALLEL_ORDER_ONLY !== "1" && process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
     await verifyManagedComposer()

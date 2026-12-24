@@ -36,14 +36,95 @@ describe("DesignPackageService & lifecycle", () => {
     await expect(copy(1, elsewhere)).rejects.toThrow("工作目录")
     await expect(copy(1, workspace, "../test.htm")).rejects.toThrow("入口")
     const copying = copy(1, workspace)
-    await expect(packages.commitStage(1, {
-      stageId, entryPath: "test.htm", sessionId: "ds_target", workspacePath: workspace
-    })).rejects.toThrow("正在读取")
+    await expect(
+      packages.commitStage(1, {
+        stageId,
+        entryPath: "test.htm",
+        sessionId: "ds_target",
+        workspacePath: workspace
+      })
+    ).rejects.toThrow("正在读取")
     expect((await copying).files).toEqual(expect.arrayContaining(["test.htm", "style.css"]))
     expect(fs.readFileSync(path.join(scratch, "style.css"), "utf8")).toBe("h1 { color: red }")
-    await expect(packages.commitStage(1, {
-      stageId, entryPath: "test.htm", sessionId: "ds_target", workspacePath: workspace
-    })).resolves.toMatchObject({ html: expect.stringContaining("Selected page") })
+    await expect(
+      packages.commitStage(1, {
+        stageId,
+        entryPath: "test.htm",
+        sessionId: "ds_target",
+        workspacePath: workspace
+      })
+    ).resolves.toMatchObject({ html: expect.stringContaining("Selected page") })
+  })
+
+  it("installs each batch page as an independent package copy", async () => {
+    const root = makeTempDir()
+    const source = path.join(root, "site.zip")
+    const zip = new AdmZip()
+    zip.addFile("one.html", Buffer.from('<link rel="stylesheet" href="style.css"><h1>One</h1>'))
+    zip.addFile("two.html", Buffer.from('<link rel="stylesheet" href="style.css"><h1>Two</h1>'))
+    zip.addFile("style.css", Buffer.from("h1{color:red}"))
+    zip.writeZip(source)
+    const packages = new DesignPackageService()
+    const staged = await packages.stageImport(7, source, root)
+    const first = await packages.withBatchStage(7, staged.stageId, async (stage) =>
+      packages.installStagedEntry(stage, {
+        entryPath: "one.html",
+        sessionId: "ds_one",
+        workspacePath: root
+      })
+    )
+    const second = await packages.withBatchStage(7, staged.stageId, async (stage) =>
+      packages.installStagedEntry(stage, {
+        entryPath: "two.html",
+        sessionId: "ds_two",
+        workspacePath: root
+      })
+    )
+    const firstCss = path.join(first.packageRoot, "style.css")
+    const secondCss = path.join(second.packageRoot, "style.css")
+    expect(fs.readFileSync(firstCss, "utf8")).toBe(fs.readFileSync(secondCss, "utf8"))
+    expect(fs.realpathSync(firstCss)).not.toBe(fs.realpathSync(secondCss))
+    expect(fs.lstatSync(firstCss).nlink).toBe(1)
+    expect(fs.lstatSync(secondCss).nlink).toBe(1)
+    await first.rollback()
+    expect(fs.existsSync(secondCss)).toBe(true)
+  })
+
+  it("allows only the active batch lease to copy a staged Canvas page", async () => {
+    const root = makeTempDir()
+    const source = path.join(root, "site.zip")
+    const zip = new AdmZip()
+    zip.addFile("one.html", Buffer.from("<h1>One</h1>"))
+    zip.addFile("two.html", Buffer.from("<h1>Two</h1>"))
+    zip.addFile("style.css", Buffer.from("h1{color:red}"))
+    zip.writeZip(source)
+    const scratch = makeTempDir()
+    const packages = new DesignPackageService()
+    const staged = await packages.stageImport(8, source, root)
+    await packages.withBatchStage(8, staged.stageId, async (stage) => {
+      stage.claim()
+      const copied = await packages.copyStagedEntry(
+        8,
+        staged.stageId,
+        "one.html",
+        root,
+        scratch,
+        stage.signal,
+        stage.signal
+      )
+      expect(copied.files).toEqual(expect.arrayContaining(["one.html", "style.css"]))
+    })
+    await expect(
+      packages.copyStagedEntry(
+        8,
+        staged.stageId,
+        "one.html",
+        root,
+        makeTempDir(),
+        new AbortController().signal
+      )
+    ).rejects.toThrow("已用于批量导入")
+    await packages.cancelStage(8, staged.stageId)
   })
 
   it("stages single HTML with transitive local deps and reports missing/out-of-scope assets", async () => {
@@ -89,7 +170,9 @@ describe("DesignPackageService & lifecycle", () => {
     expect(staged.sourceKind).toBe("html")
     expect(staged.defaultEntryPath).toBe("index.html")
     expect(staged.missingAssets).toContain("images/missing.png")
-    expect(staged.outOfScopeAssets).toEqual(expect.arrayContaining(["../outside.png", "/root-style.css"]))
+    expect(staged.outOfScopeAssets).toEqual(
+      expect.arrayContaining(["../outside.png", "/root-style.css"])
+    )
 
     const committed = await svc.commitStage(1, {
       stageId: staged.stageId!,
@@ -154,7 +237,8 @@ describe("DesignPackageService & lifecycle", () => {
       isPackageInUse: (dir) =>
         (inUseRoot !== null && path.resolve(dir).startsWith(inUseRoot)) ||
         (exportLockedRoot !== null && path.resolve(dir).startsWith(exportLockedRoot)),
-      isExportInUse: (dir) => exportLockedRoot !== null && path.resolve(dir).startsWith(path.resolve(exportLockedRoot))
+      isExportInUse: (dir) =>
+        exportLockedRoot !== null && path.resolve(dir).startsWith(path.resolve(exportLockedRoot))
     })
 
     const stage1 = await svc.stageImport(1, zip1, workspace)
@@ -169,10 +253,17 @@ describe("DesignPackageService & lifecycle", () => {
     // Remove original archive and verify package survives on disk.
     fs.rmSync(zip1, { force: true })
     expect(fs.existsSync(commit1.entryFilePath)).toBe(true)
-    const metaFile = path.join(path.dirname(path.dirname(path.dirname(commit1.packageRoot))), "artifact.json")
+    const metaFile = path.join(
+      path.dirname(path.dirname(path.dirname(commit1.packageRoot))),
+      "artifact.json"
+    )
     fs.writeFileSync(
       metaFile,
-      JSON.stringify({ artifactPackage: commit1.packageRef, htmlPath: commit1.entryFilePath }, null, 2)
+      JSON.stringify(
+        { artifactPackage: commit1.packageRef, htmlPath: commit1.entryFilePath },
+        null,
+        2
+      )
     )
 
     const resolvedLayout = resolveDesignArtifactLayout({
@@ -193,7 +284,9 @@ describe("DesignPackageService & lifecycle", () => {
       workspacePath: workspace
     })
     expect(Buffer.byteLength(commit8.html, "utf8")).toBe(Buffer.byteLength(commit1.html, "utf8"))
-    expect(fs.statSync(path.join(commit8.packageRoot, "images/hero.webp")).size).toBe(8 * 1024 * 1024)
+    expect(fs.statSync(path.join(commit8.packageRoot, "images/hero.webp")).size).toBe(
+      8 * 1024 * 1024
+    )
 
     svc.retirePackageRoot(commit1.packageRoot)
     expect(fs.existsSync(commit1.packageRoot)).toBe(true)
@@ -210,7 +303,11 @@ describe("DesignPackageService & lifecycle", () => {
     // Write v2 metadata & test workspace migration.
     fs.writeFileSync(
       metaFile,
-      JSON.stringify({ artifactPackage: commit8.packageRef, htmlPath: commit8.entryFilePath }, null, 2)
+      JSON.stringify(
+        { artifactPackage: commit8.packageRef, htmlPath: commit8.entryFilePath },
+        null,
+        2
+      )
     )
     exportLockedRoot = path.dirname(path.dirname(path.dirname(commit8.packageRoot)))
     await expect(
@@ -239,7 +336,10 @@ describe("DesignPackageService & lifecycle", () => {
     expect(migrated.newArtifactPath).toBeTruthy()
     expect(fs.existsSync(migrated.newArtifactPath!)).toBe(true)
     const migratedMeta = JSON.parse(
-      fs.readFileSync(path.join(workspaceNext, ".cmb-design/ds_pkg1_design-main/artifact.json"), "utf8")
+      fs.readFileSync(
+        path.join(workspaceNext, ".cmb-design/ds_pkg1_design-main/artifact.json"),
+        "utf8"
+      )
     )
     expect(migratedMeta.htmlPath).toBe(migrated.newArtifactPath)
   })
@@ -261,10 +361,16 @@ describe("DesignPackageService & lifecycle", () => {
     write(child, sibling, "child design")
     write(child, "prd/overview.md", "# PRD")
     const service = new DesignPackageService()
-    for (const [from, to] of [[parent, child], [child, parent]]) {
+    for (const [from, to] of [
+      [parent, child],
+      [child, parent]
+    ]) {
       const move = await service.migrateSessionArtifacts({
-        sessionId: "ds_move", oldWorkspacePath: from, newWorkspacePath: to,
-        artifactPath: path.join(from, html), requireVacantDestination: true
+        sessionId: "ds_move",
+        oldWorkspacePath: from,
+        newWorkspacePath: to,
+        artifactPath: path.join(from, html),
+        requireVacantDestination: true
       })
       await move.commitCleanup()
       expect(move.newArtifactPath).toBe(path.join(to, html))
@@ -278,29 +384,45 @@ describe("DesignPackageService & lifecycle", () => {
     }
   })
 
-  it.each([false, true])("rebases mixed workspace aliases without removing files (package: %s)", async (packaged) => {
-    const workspace = makeTempDir()
-    const alias = path.join(makeTempDir(), "workspace-alias")
-    fs.symlinkSync(workspace, alias, "junction")
-    const oldAlias = path.join(makeTempDir(), "old-alias")
-    fs.symlinkSync(workspace, oldAlias, "junction")
-    const artifactPackage = packaged
-      ? { version: "pkg_alias", entryPath: "pages/index.html", sourceKind: "zip" as const, assetCount: 0 }
-      : null
-    const relative = path.join(".cmb-design", "ds_alias_design-main", artifactPackage
-      ? path.join("packages", artifactPackage.version, "files", artifactPackage.entryPath)
-      : "index.html")
-    const source = path.join(workspace, relative)
-    fs.mkdirSync(path.dirname(source), { recursive: true })
-    fs.writeFileSync(source, "<h1>Alias</h1>")
-    const service = new DesignPackageService()
-    const migration = await service.migrateSessionArtifacts({
-      sessionId: "ds_alias", oldWorkspacePath: oldAlias, newWorkspacePath: alias, artifactPath: source, artifactPackage
-    })
-    expect(migration.newArtifactPath).toBe(path.join(alias, relative))
-    await migration.commitCleanup()
-    expect(fs.readFileSync(source, "utf8")).toBe("<h1>Alias</h1>")
-  })
+  it.each([false, true])(
+    "rebases mixed workspace aliases without removing files (package: %s)",
+    async (packaged) => {
+      const workspace = makeTempDir()
+      const alias = path.join(makeTempDir(), "workspace-alias")
+      fs.symlinkSync(workspace, alias, "junction")
+      const oldAlias = path.join(makeTempDir(), "old-alias")
+      fs.symlinkSync(workspace, oldAlias, "junction")
+      const artifactPackage = packaged
+        ? {
+            version: "pkg_alias",
+            entryPath: "pages/index.html",
+            sourceKind: "zip" as const,
+            assetCount: 0
+          }
+        : null
+      const relative = path.join(
+        ".cmb-design",
+        "ds_alias_design-main",
+        artifactPackage
+          ? path.join("packages", artifactPackage.version, "files", artifactPackage.entryPath)
+          : "index.html"
+      )
+      const source = path.join(workspace, relative)
+      fs.mkdirSync(path.dirname(source), { recursive: true })
+      fs.writeFileSync(source, "<h1>Alias</h1>")
+      const service = new DesignPackageService()
+      const migration = await service.migrateSessionArtifacts({
+        sessionId: "ds_alias",
+        oldWorkspacePath: oldAlias,
+        newWorkspacePath: alias,
+        artifactPath: source,
+        artifactPackage
+      })
+      expect(migration.newArtifactPath).toBe(path.join(alias, relative))
+      await migration.commitCleanup()
+      expect(fs.readFileSync(source, "utf8")).toBe("<h1>Alias</h1>")
+    }
+  )
 
   it("resolves a historical Pixso screenshot package from its saved metadata", () => {
     const workspace = makeTempDir()
@@ -310,33 +432,66 @@ describe("DesignPackageService & lifecycle", () => {
     const html = '<img src="./screens/screen-001.png" alt="历史截图">'
     fs.writeFileSync(path.join(packageRoot, "index.html"), html)
     fs.writeFileSync(path.join(packageRoot, "screens", "screen-001.png"), "saved image")
-    const artifactPackage = { version: "pkg_pixso", entryPath: "index.html", assetCount: 1, sourceKind: "prototype_zip" }
+    const artifactPackage = {
+      version: "pkg_pixso",
+      entryPath: "index.html",
+      assetCount: 1,
+      sourceKind: "prototype_zip"
+    }
     fs.writeFileSync(path.join(artifact, "artifact.json"), JSON.stringify({ artifactPackage }))
-    const resolved = resolveDesignArtifactLayout({ sessionId: "ds_pixso", workspacePath: workspace, fallbackRootDir: workspace })
+    const resolved = resolveDesignArtifactLayout({
+      sessionId: "ds_pixso",
+      workspacePath: workspace,
+      fallbackRootDir: workspace
+    })
     expect(resolved.packageRef).toEqual(artifactPackage)
     expect(fs.readFileSync(resolved.entryFilePath, "utf8")).toBe(html)
-    expect(fs.readFileSync(path.join(resolved.packageRoot, "screens/screen-001.png"), "utf8")).toBe("saved image")
+    expect(fs.readFileSync(path.join(resolved.packageRoot, "screens/screen-001.png"), "utf8")).toBe(
+      "saved image"
+    )
   })
 })
 
 it("archives only the flat entry dependency closure for both ZIP writers", async () => {
   const { collectDesignEntryDependencies } = await import("./package-dependencies")
-  const { createDesignArtifactZip, writeDesignArtifactZipToFile } = await import("./artifact-package")
+  const { createDesignArtifactZip, writeDesignArtifactZipToFile } =
+    await import("./artifact-package")
   const root = makeTempDir()
   const entry = path.join(root, "index.html")
-  for (const name of [".host/page-assets/flat.json", "versions/copy.html", "drafts/draft.html", "artifact.json",
-    "assets/user/unbound.png", "assets/user/bound.png", "css/site.css", "index.html"]) {
+  for (const name of [
+    ".host/page-assets/flat.json",
+    "versions/copy.html",
+    "drafts/draft.html",
+    "artifact.json",
+    "assets/user/unbound.png",
+    "assets/user/bound.png",
+    "css/site.css",
+    "index.html"
+  ]) {
     fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true })
-    fs.writeFileSync(path.join(root, name), name === "css/site.css" ? 'body{background:url(../assets/user/bound.png)}' : name)
+    fs.writeFileSync(
+      path.join(root, name),
+      name === "css/site.css" ? "body{background:url(../assets/user/bound.png)}" : name
+    )
   }
-  const html = '<link rel="stylesheet" href="css/site.css"><script src=".host/page-assets/flat.json"></script><img src="./versions/copy.html"><img src="./drafts/draft.html"><img src="./artifact.json">'
+  const html =
+    '<link rel="stylesheet" href="css/site.css"><script src=".host/page-assets/flat.json"></script><img src="./versions/copy.html"><img src="./drafts/draft.html"><img src="./artifact.json">'
   const allowed = collectDesignEntryDependencies(root, "index.html", html)
   const expected = ["assets/user/bound.png", "css/site.css", "index.html"]
   expect([...allowed].sort()).toEqual(expected)
   const output = path.join(makeTempDir(), "design.zip")
   await writeDesignArtifactZipToFile(root, entry, output, html, allowed)
-  for (const zip of [new AdmZip(createDesignArtifactZip(root, entry, html, allowed)), new AdmZip(output)]) {
-    expect(zip.getEntries().filter((item) => !item.isDirectory).map((item) => item.entryName).sort()).toEqual(expected)
+  for (const zip of [
+    new AdmZip(createDesignArtifactZip(root, entry, html, allowed)),
+    new AdmZip(output)
+  ]) {
+    expect(
+      zip
+        .getEntries()
+        .filter((item) => !item.isDirectory)
+        .map((item) => item.entryName)
+        .sort()
+    ).toEqual(expected)
     expect(zip.readAsText("index.html")).toBe(html)
   }
 })

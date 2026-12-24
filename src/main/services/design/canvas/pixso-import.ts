@@ -18,7 +18,7 @@ import {
   type CanvasPixsoImportStage,
   type PixsoDecoderInput
 } from "../../../../shared/design-canvas-pixso-ipc"
-import type { DesignSessionSnapshot } from "../../../../shared/managed-design-session"
+import { designCreationKey, type DesignSessionSnapshot } from "../../../../shared/managed-design-session"
 import {
   readZipEntryBounded,
   shouldSkipPackageRelativePath,
@@ -352,7 +352,7 @@ export class CanvasPixsoImporter {
     }
     const fingerprint = JSON.stringify(
       request.mode === "new"
-        ? [request.commandId, title, request.designSystemId, request.preferredModelId]
+        ? [request.commandId, title, designCreationKey(request)]
         : [request.commandId, sourcePageId]
     )
     if (job.fingerprint && job.fingerprint !== fingerprint)

@@ -1,3 +1,4 @@
+import { buildDesignPreload, designElectronEnv } from "./support/design-electron"
 import sharp from "sharp"
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
@@ -39,6 +40,7 @@ type CanvasSample = "left" | "right" | "ruler" | "center"
 
 declare global {
   var canvasFixture: {
+    groupId: string
     host: DesignCanvasEditorHost
     window: BrowserWindow
     controller: DesignCanvasController
@@ -85,7 +87,7 @@ try {
       body { margin: 0; font: 14px sans-serif; }
       .workspace { display: grid; height: 100vh; grid-template-columns: 320px minmax(0, 1fr); }
       .sidebar { padding: 8px; }
-      .canvas-pane { display: flex; min-width: 0; min-height: 0; }
+      .canvas-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
       @media (max-width: 720px) {
         .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: 56px minmax(0, 1fr); }
       }
@@ -103,6 +105,7 @@ try {
       import { createRoot } from "react-dom/client"
       import { ModelSelector } from "./src/renderer/src/components/design/DesignControls"
       import { CustomModelDialog } from "./src/renderer/src/components/chat/CustomModelDialog"
+      import { DesignDraftPreservedBanner, DesignWorkspaceLayout } from "./src/renderer/src/components/design/DesignWorkspaceLayout"
       import { DesignCanvasHost } from "./src/renderer/src/components/design/DesignCanvasHost"
       import { CANVAS_API } from "./src/shared/design-canvas"
       const invoke = window.canvasFixtureInvoke
@@ -149,6 +152,7 @@ try {
         { id: "builtin:alternate", name: "备用模型", model: "alternate", available: true }
       ]
       function Fixture() {
+        const [chat, setChat] = useState(false)
         const [dialog, setDialog] = useState(false)
         const [model, setModel] = useState("builtin:test")
         return <div className="workspace">
@@ -157,7 +161,12 @@ try {
               selectedId={model} onChange={setModel} onAdd={() => setDialog(true)} onEdit={() => setDialog(true)} />
           </div>
           <div className="canvas-pane">
-            <DesignCanvasHost active sessionId={new URL(location.href).searchParams.get("session")} revision={0} />
+            <header><button aria-expanded={chat} onClick={() => setChat(!chat)}>AI 对话</button></header>
+            <DesignDraftPreservedBanner onReturn={() => root.unmount()} />
+            <DesignWorkspaceLayout showPreview canvasMode canvasOnly={!chat}>
+              <textarea aria-label="对话输入" />
+              <DesignCanvasHost active sessionId={new URL(location.href).searchParams.get("session")} revision={0} />
+            </DesignWorkspaceLayout>
           </div>
           <CustomModelDialog open={dialog} onOpenChange={setDialog} showRoutingTier={false} />
         </div>
@@ -175,7 +184,7 @@ try {
     });
   }`
   await writeFile(preload, testBridge)
-  await writeFile(productionPreload, (await readFile(join(out, "preload/index.js"), "utf8")) + "\n" + testBridge)
+  await buildDesignPreload(productionPreload, testBridge)
   await build({
     platform: "node",
     target: "node22",
@@ -203,17 +212,24 @@ try {
         const store = new DesignSessionStore(new NativeSqliteAdapter(new DatabaseSync(${JSON.stringify(join(directory, "canvas.sqlite"))})));
         const manager = new DesignRunManager(store, { execute: async () => {}, abort: () => {}, finalize: (x) => x, publish: () => {} });
         const documents = new CanvasDocumentService(store, manager);
+        const groupId = (store.listGroups()[0] ?? manager.createGroup({ title: "导入工作台" })).id;
         const host = new DesignCanvasEditorHost({
           resourcesDir: ${JSON.stringify(out)}, preloadPath: ${JSON.stringify(join(out, "preload/design-canvas.js"))}
         });
         const window = new BrowserWindow({ width:1100,height:730,show:false,webPreferences:{
           sandbox:true,preload:${JSON.stringify(productionPreload)} } });
         dialog.showOpenDialog = async () => ({ canceled:false,filePaths:[${JSON.stringify(input)}] });
-        const controller = registerDesignCanvasHandlers({ documents, host,
+        const controller = registerDesignCanvasHandlers({
+          withGroupCreation: async (id, work) => {
+            if (id != null && !store.getGroup(id)) throw new Error("分组不存在");
+            return work();
+          },
+          readSessionGroup: id => manager.get(id).meta.groupId ?? null,
+          documents, host,
           decoderOptions: { resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))} },
           workspace: () => ${JSON.stringify(workspace)},
           canOpen: (sender) => sender === window.webContents.id || sender === globalThis.canvasFixture.overlaySenderId });
-        globalThis.canvasFixture = { window, host, controller, readFigPaints: async (bytes) => {
+        globalThis.canvasFixture = { groupId, window, host, controller, readFigPaints: async (bytes) => {
           const decoded = await decodeFigInView(Buffer.from(bytes), new AbortController().signal, {
             resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))}
           });
@@ -229,8 +245,7 @@ try {
     }
   })
   async function boot(): Promise<void> {
-    const env = { ...process.env }
-    delete env.ELECTRON_RUN_AS_NODE
+    const env = designElectronEnv()
     const noSandbox = env.CMB_DESIGN_CANVAS_TEST_NO_SANDBOX === "1"
     app = await _electron.launch({
       executablePath: require("electron") as string,
@@ -785,15 +800,18 @@ try {
     { requestId: "fig-staging", workspacePath: workspace }
   )
   assert.ok(staged.pages.length)
-  const imported = await invoke<{ id: string; meta: { canvas: { source: string } } }>(
+  const groupId = await app!.evaluate(() => globalThis.canvasFixture.groupId)
+  const imported = await invoke<{ id: string; meta: { title: string; groupId: string; canvas: { source: string } } }>(
     CANVAS_API.commitImport,
     {
       jobId: staged.jobId,
       commandId: "import",
+      groupId,
       title: "完整 Figma 稿"
     }
   )
   assert.equal(imported.meta.canvas.source, "fig")
+  assert.equal(imported.meta.groupId, groupId)
   assert.equal(imported.meta.title, "完整 Figma 稿")
   assert.deepEqual(
     await app!.evaluate(() => globalThis.canvasFixture.host.attemptedExternalUrls),
@@ -843,7 +861,16 @@ try {
     attachmentId: importedView.attachmentId
   })
 
-  const blank = await invoke<{ id: string }>(CANVAS_API.create, { requestId: "overlay-and-images" })
+  const drawRequest = { requestId: "manual-drawing", groupId, initialSettings: { outputStyle: "concise" } }
+  const drawing = await invoke<import("../src/shared/managed-design-session").DesignSessionSnapshot>(
+    CANVAS_API.create, drawRequest
+  )
+  assert.equal(drawing.meta.groupId, groupId)
+  assert.equal(drawing.state.canvas?.revision, 0)
+  assert.equal(drawing.settings?.outputStyle, "concise")
+  assert.equal((await invoke<{ id: string }>(CANVAS_API.create, drawRequest)).id, drawing.id)
+  await assert.rejects(invoke(CANVAS_API.create, { requestId: drawRequest.requestId }))
+  await assert.rejects(invoke(CANVAS_API.create, { requestId: "orphan", groupId: "missing" }), /分组不存在/)
   const [overlayPage, overlayWindowId] = await Promise.all([
     app!.waitForEvent("window", { timeout: 15_000 }),
     app!.evaluate(async ({ BrowserWindow }, [preloadPath, bootstrap]) => {
@@ -868,7 +895,7 @@ try {
   overlayPage.on("console", reportConsoleError)
   const verifyOverlay = async (): Promise<void> => {
     const url = pathToFileURL(overlayHtml)
-    url.searchParams.set("session", blank.id)
+    url.searchParams.set("session", drawing.id)
     await overlayPage.goto(url.href)
     await overlayPage.waitForFunction(() => Boolean(window.canvasOverlay?.attachment))
     const overlayAttachment = await overlayPage.evaluate(() => window.canvasOverlay.attachment)
@@ -905,6 +932,68 @@ try {
       }, expected)
     }
     await waitVisibility(true)
+    const layout = overlayPage.getByTestId("design-workspace")
+    const chat = overlayPage.getByRole("button", { name: "AI 对话" })
+    assert.equal(await layout.getAttribute("data-layout"), "canvas")
+    assert.equal(await layout.getByRole("separator").count(), 0)
+    const banner = overlayPage.getByRole("status").filter({ hasText: "已打开空白画布" })
+    const bannerBounds = await banner.boundingBox()
+    const hostBounds = await overlayPage.getByTestId("design-canvas-host").boundingBox()
+    assert.ok(bannerBounds && hostBounds && bannerBounds.y + bannerBounds.height <= hostBounds.y)
+    const nativeBounds = await app!.evaluate(({ BrowserWindow, WebContentsView }, id) => {
+      const contents = globalThis.canvasFixture.host.webContents
+      return BrowserWindow.fromId(id)!
+        .contentView.children.find(
+          (view) => view instanceof WebContentsView && view.webContents === contents
+        )
+        ?.getBounds()
+    }, overlayWindowId)
+    assert.ok(nativeBounds && nativeBounds.y >= Math.round(bannerBounds.y + bannerBounds.height))
+    assert.equal(nativeBounds.y, Math.round(hostBounds.y))
+    assert.equal((await state()).revision, 0)
+    await app!.evaluate(async () => {
+      const contents = globalThis.canvasFixture.host.webContents!
+      const { x, y } = await contents.executeJavaScript(`(() => {
+        document.querySelector('[data-tool="RECTANGLE"]').click()
+        const rect = document.querySelector(".design-canvas").getBoundingClientRect()
+        return { x: Math.round(rect.left + rect.width / 3), y: Math.round(rect.top + rect.height / 3) }
+      })()`)
+      contents.focus()
+      contents.sendInputEvent({ type: "mouseMove", x, y })
+      contents.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 })
+      for (let offset = 10; offset <= 80; offset += 10) {
+        contents.sendInputEvent({
+          type: "mouseMove",
+          x: x + offset,
+          y: y + offset / 2,
+          button: "left",
+          modifiers: ["leftbuttondown"]
+        })
+      }
+      contents.sendInputEvent({
+        type: "mouseUp",
+        x: x + 80,
+        y: y + 40,
+        button: "left",
+        clickCount: 1
+      })
+    })
+    const drawn = await waitForRevision(1)
+    assert.ok(
+      drawn.canUndo && drawn.nodes.some((node) => node.type === "RECTANGLE" && node.width > 1)
+    )
+    for (const mode of ["split", "canvas"]) {
+      await chat.click()
+      await overlayPage.locator(`[data-layout="${mode}"]`).waitFor()
+      await overlayPage.evaluate(
+        () =>
+          new Promise<void>((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done()))
+          )
+      )
+      await waitVisibility(true)
+      assert.equal((await state()).revision, 1)
+    }
     const hideRequests = await overlayPage.evaluate(() => window.canvasOverlay.hideRequests)
     await model.click()
     await popover.waitFor()
@@ -959,6 +1048,18 @@ try {
     overlayPage.off("console", reportConsoleError)
     await app!.evaluate(({ BrowserWindow }, id) => BrowserWindow.fromId(id)?.destroy(), overlayWindowId)
   }
+
+  const blank = await invoke<{ id: string }>(CANVAS_API.create, { requestId: "image-fixture" })
+  const another = await invoke<CanvasAvailabilityStatus>(CANVAS_API.attach, { ...attaching, sessionId: blank.id })
+  assert.equal(another.status, "ready")
+  assert.equal((await state()).revision, 0)
+  const reopened = await invoke<CanvasAvailabilityStatus>(CANVAS_API.attach, { ...attaching, sessionId: drawing.id })
+  assert.equal(reopened.status, "ready")
+  assert.ok((await waitForRevision(1)).nodes.some(node => node.type === "RECTANGLE"))
+  await invoke(CANVAS_API.history, { sessionId: drawing.id, attachmentId: reopened.attachmentId,
+    action: "undo", commandId: "undo-manual-draw", baseRevision: 1 })
+  assert.ok(!(await waitForRevision(2)).nodes.some(node => node.type === "RECTANGLE"))
+  console.log("PASS grouped manual drawing, native view stability, switch, reopen and undo")
 
   const editable = await invoke<{ attachmentId: string }>(CANVAS_API.attach, { ...attaching, sessionId: blank.id })
   const imageLease = { sessionId: blank.id, attachmentId: editable.attachmentId }
@@ -1056,7 +1157,7 @@ try {
         parentId: afterGradient.pageId,
         properties: { fontFamily: family, text: "测试 Font", name: family }
       }]
-    }] as const
+    }] satisfies [CanvasAttachment, CanvasBatchRequest]
   )
   const fontNotice = (): Promise<unknown> => layerTree('document.querySelector(".editor-font-notice")?.textContent ?? ""')
   async function waitForFontNotice(family: string): Promise<string> {

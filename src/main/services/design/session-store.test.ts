@@ -14,7 +14,7 @@ function seed(): DesignSessionSnapshot {
   return {
     id: "ds_disk",
     seq: 1,
-    meta: { id: "ds_disk", title: "持久化", createdAt: 1, updatedAt: 1, lastSubmittedAt: 1 },
+    meta: { groupId: null, groupPosition: 0, pinned: false, id: "ds_disk", title: "持久化", createdAt: 1, updatedAt: 1, lastSubmittedAt: 1 },
     state: {
       ...createDesignState(),
       messages: [
@@ -212,16 +212,138 @@ it("migrates settings from an existing design table and reopens the upgraded sto
       active_run_id TEXT, last_seen_seq INTEGER
     )`)
     const legacy = seed()
+    delete legacy.meta.groupId
+    delete legacy.meta.groupPosition
+    delete legacy.meta.pinned
     db.run("INSERT INTO design_sessions VALUES (?, ?, ?, ?, ?, NULL, 0)",
       [legacy.id, legacy.seq, JSON.stringify(legacy.meta), JSON.stringify(legacy.state), legacy.workspacePath])
     const store = new DesignSessionStore(db)
     const snapshot = store.get(legacy.id)!
+    expect(snapshot.meta).toMatchObject({ groupId: null, groupPosition: 0, pinned: false })
     expect(snapshot.settings).toEqual({ memoryEnabled: false, outputStyle: "default" })
     snapshot.settings = { memoryEnabled: true, outputStyle: "learning" }
     snapshot.settingsRevision = 1
     store.save(snapshot, [])
     expect(new DesignSessionStore(db).get(legacy.id)?.settings).toEqual(snapshot.settings)
+    expect(db.exec("SELECT count(*) FROM db_schema_migrations WHERE migration_id='design-session-groups-v1'")[0].values).toEqual([[1]])
+    expect(db.exec("SELECT name FROM sqlite_master WHERE name IN ('design_sessions_group_order','design_groups_order')")[0].values).toHaveLength(2)
   } finally {
     db.close()
   }
+})
+
+describe("design groups", () => {
+  it("persists empty groups, defaults, checked renames and separate pinned order", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new DesignSessionStore(db)
+      const a = store.createGroup({ title: "  A " })
+      const b = store.createGroup({ title: "B" })
+      expect(a).toMatchObject({ title: "A", pinned: false, defaultOutputMode: "html" })
+      expect(store.renameGroup(a.id, "renamed", "A").title).toBe("renamed")
+      expect(() => store.renameGroup(a.id, "old", "A")).toThrow("已变更")
+      store.setGroupDefaults(a.id, { defaultWorkspaceParentPath: "/work", defaultOutputMode: "vector",
+        defaultRequirementContext: { requirementId: "r1", title: "工作台" } })
+      store.setGroupDefaults(a.id, { defaultModelId: "m1", defaultDesignSystemId: "system" })
+      store.reorderGroup(b.id, a.id)
+      expect(store.listGroups().map(group => group.id)).toEqual([b.id, a.id])
+      store.setGroupPinned(a.id, true)
+      expect(() => store.reorderGroup(b.id, a.id)).toThrow("置顶区")
+      const reopened = new DesignSessionStore(db)
+      expect(reopened.listGroups()[0]).toMatchObject({
+        id: a.id, pinned: true, title: "renamed", defaultModelId: "m1", defaultDesignSystemId: "system",
+        defaultWorkspaceParentPath: "/work", defaultOutputMode: "vector",
+        defaultRequirementContext: { requirementId: "r1", title: "工作台" }
+      })
+      reopened.deleteEmptyGroup(b.id)
+      expect(reopened.getGroup(b.id)).toBeNull()
+    } finally { db.close() }
+  })
+
+  it("never stores placement in JSON or lets stale full and UI saves roll it back", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new DesignSessionStore(db)
+      const stale = seed()
+      const group = store.createGroup({ title: "Group" })
+      store.save(stale, [])
+      store.setSessionGroup(stale.id, group.id, null)
+      store.setSessionPinned(stale.id, true)
+      const placement = { groupId: group.id, groupPosition: 1, pinned: true }
+      const check = () => {
+        expect(store.get(stale.id)).toMatchObject({ seq: 3, meta: placement })
+        expect(store.listSummaries()[0].meta).toMatchObject(placement)
+        const [json, id, position, pinned] = db.exec("SELECT meta, group_id, group_position, pinned FROM design_sessions")[0].values[0]
+        expect([id, position, pinned]).toEqual([group.id, 1, 1])
+        for (const field of Object.keys(placement)) expect(JSON.parse(String(json))).not.toHaveProperty(field)
+      }
+      store.save(stale, [])
+      check()
+      store.saveUi(stale.id, stale.seq, { zoom: 80 }, { ...stale.meta, groupId: "forged", groupPosition: 50 })
+      check()
+      expect(store.get(stale.id)?.state.zoom).toBe(80)
+      expect(() => store.setSessionGroup(stale.id, null, null)).toThrow("已变更")
+      expect(() => store.setSessionGroup(stale.id, "missing")).toThrow("不存在")
+      expect(() => store.deleteEmptyGroup(group.id)).toThrow("分组中仍有设计")
+      store.setSessionGroup(stale.id, null, group.id)
+      expect(store.getGroup(group.id)).toBeTruthy()
+      store.deleteEmptyGroup(group.id)
+    } finally { db.close() }
+  })
+
+  it("reorders a complete section, rejects cross-list moves, and dissolves atomically", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new DesignSessionStore(db)
+      const group = store.createGroup({ title: "Group" })
+      const add = (id: string, groupId: string | null, lastSubmittedAt: number) => {
+        const snapshot = seed()
+        snapshot.id = snapshot.meta.id = id
+        Object.assign(snapshot.meta, { groupId, lastSubmittedAt })
+        store.save(snapshot, [])
+      }
+      expect(() => add("ds_missing", "missing", 1)).toThrow("不存在")
+      expect(store.get("ds_missing")).toBeNull()
+      add("ds_a", group.id, 10)
+      add("ds_b", group.id, 30)
+      add("ds_c", group.id, 20)
+      add("ds_d", null, 50)
+      const order = () => store.listSummaries().filter(item => item.meta.groupId === group.id).map(item => item.id)
+      expect(order()).toEqual(["ds_b", "ds_c", "ds_a"])
+      expect(() => store.reorderSession("ds_a", "ds_d")).toThrow("置顶区")
+      expect(store.reorderSession("ds_a", "ds_c")).toHaveLength(3)
+      expect(order()).toEqual(["ds_b", "ds_a", "ds_c"])
+      expect(store.reorderSession("ds_a", "ds_c")).toEqual([])
+      store.setSessionGroup("ds_d", group.id, null)
+      expect(order()).toEqual(["ds_b", "ds_a", "ds_c", "ds_d"])
+      store.setSessionPinned("ds_d", true)
+      store.setSessionPinned("ds_b", true)
+      expect(order()).toEqual(["ds_d", "ds_b", "ds_a", "ds_c"])
+      expect(() => store.reorderSession("ds_b", "ds_c")).toThrow("置顶区")
+      const before = store.get("ds_b")!
+      expect(store.dissolveGroup(group.id)).toHaveLength(4)
+      expect(store.getGroup(group.id)).toBeNull()
+      expect(store.get("ds_b")).toEqual({ ...before, seq: before.seq + 1,
+        meta: { ...before.meta, groupId: null, groupPosition: 0 } })
+    } finally { db.close() }
+  })
+
+  it("promotes once across reopen and rolls back a failed promotion", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new DesignSessionStore(db)
+      store.save(seed(), [])
+      const request = { id: "ds_disk", requestId: "upgrade", title: "升级" }
+      db.run("CREATE TRIGGER fail_move BEFORE UPDATE OF group_id ON design_sessions BEGIN SELECT RAISE(ABORT, 'move failed'); END")
+      expect(() => store.promoteSessionToGroup(request)).toThrow("move failed")
+      expect(store.listGroups()).toEqual([])
+      db.run("DROP TRIGGER fail_move")
+      const { group } = store.promoteSessionToGroup(request)
+      expect(store.get(request.id)).toMatchObject({ seq: 2, meta: { groupId: group.id, groupPosition: 1 } })
+      expect(new DesignSessionStore(db).promoteSessionToGroup(request)).toEqual({ group, changes: [] })
+      expect(() => store.promoteSessionToGroup({ ...request, title: "不同" })).toThrow("已使用")
+      expect(() => store.promoteSessionToGroup({ ...request, requestId: "again" })).toThrow("只有未分组的设计可以设为分组")
+      expect(store.listGroups()).toHaveLength(1)
+    } finally { db.close() }
+  })
 })

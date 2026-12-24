@@ -1,6 +1,7 @@
+import { buildDesignPreload, designElectronEnv } from "./support/design-electron"
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import AdmZip from "adm-zip"
@@ -37,6 +38,7 @@ interface PixsoDecodeReport {
 
 declare global {
   var pixsoHarness: {
+    groupId: string
     window: BrowserWindow
     controller: DesignCanvasController
     host: DesignCanvasEditorHost
@@ -130,7 +132,7 @@ try {
   imageArchive.addFile(`导出/images/${embeddedHash}.png`, embeddedPng)
   imageArchive.writeZip(imageZipPath)
   await writeFile(html, "<!doctype html><title>Pixso canvas test</title>")
-  await writeFile(preload, await readFile(join(out, "preload/index.js")))
+  await buildDesignPreload(preload)
   await build({
     platform: "node",
     target: "node22",
@@ -160,6 +162,7 @@ try {
         const store = new DesignSessionStore(new NativeSqliteAdapter(new DatabaseSync(${JSON.stringify(join(workspace, "design.sqlite"))})));
         const manager = new DesignRunManager(store, {execute:async()=>{},abort:()=>{},finalize:x=>x,publish:()=>{}});
         const documents = new CanvasDocumentService(store, manager);
+        const groupId = (store.listGroups()[0] ?? manager.createGroup({ title: "导入工作台" })).id;
         const host = new DesignCanvasEditorHost({resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas.js"))}});
         const window = new BrowserWindow({width:1100,height:730,show:false,webPreferences:{sandbox:true,preload:${JSON.stringify(preload)}}});
         let filePath;
@@ -168,7 +171,13 @@ try {
           return filePath ? {canceled:false,filePaths:[filePath]} : {canceled:true,filePaths:[]};
         };
         const decoderOptions = {resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))}};
-        const controller = registerDesignCanvasHandlers({documents,host,decoderOptions,
+        const controller = registerDesignCanvasHandlers({
+          withGroupCreation: async (id, work) => {
+            if (id != null && !store.getGroup(id)) throw new Error("分组不存在");
+            return work();
+          },
+          readSessionGroup: id => manager.get(id).meta.groupId ?? null,
+          documents,host,decoderOptions,
           workspace:() => ${JSON.stringify(workspace)},canOpen:(id)=>id === window.webContents.id});
         async function decode(file, includePreview) {
           const start = performance.now();
@@ -213,15 +222,14 @@ try {
             app.off("web-contents-created", observeDecoder);
           }
         }
-        globalThis.pixsoHarness = {window,controller,host,select:file=>{filePath=file},decode};
+        globalThis.pixsoHarness = { groupId,window,controller,host,select:file=>{filePath=file},decode};
         await window.loadFile(${JSON.stringify(html)});
       }).catch(error=>{console.error(error);app.exit(1)});
     `
     }
   })
   async function boot(): Promise<void> {
-    const env = { ...process.env }
-    delete env.ELECTRON_RUN_AS_NODE
+    const env = designElectronEnv()
     const noSandbox = env.CMB_DESIGN_CANVAS_TEST_NO_SANDBOX === "1"
     app = await _electron.launch({
       executablePath: require("electron") as string,
@@ -344,13 +352,23 @@ try {
     )
   }
 
-  const command = { mode: "new", jobId: stage.jobId, commandId: "create" }
+  const groupId = await app!.evaluate(() => globalThis.pixsoHarness.groupId)
+  const command = {
+    mode: "new",
+    jobId: stage.jobId,
+    commandId: "create",
+    groupId,
+    initialSettings: { memoryEnabled: true, outputStyle: "concise" }
+  }
   const created = await invoke<CanvasDomCommitResult<DesignSessionSnapshot>>(
     "commitPixsoImport",
     command
   )
   assert.equal(created.status, "created")
   assert.deepEqual(await invoke("commitPixsoImport", command), created)
+  assert.equal(created.session.meta.groupId, groupId)
+  assert.equal(created.session.settings?.outputStyle, "concise")
+  await assert.rejects(invoke("commitPixsoImport", { ...command, groupId: undefined }))
   const id = created.session.id
   assert.equal(created.session.state.canvas?.source, "pixso_zip")
   let lease = await attach(id)

@@ -141,3 +141,18 @@ export function DesignConversationSettings({
     </>
   )
 }
+
+/** Only the settings that can be seeded on creation are available before Send. */
+export function DraftConversationSettings({ settings, onChange }: {
+  settings: typeof DEFAULT_DESIGN_SESSION_SETTINGS
+  onChange: (next: typeof DEFAULT_DESIGN_SESSION_SETTINGS) => void
+}) {
+  const openSettings = useAppStore(state => state.setShowCustomizeView)
+  return <>
+    <MemorySessionSwitcher session={{ enabled: settings.memoryEnabled,
+      update: async memoryEnabled => onChange({ ...settings, memoryEnabled }) }}
+      onOpenSettings={() => openSettings(true, "memory")} />
+    <OutputStyleSwitcher disabled={false} session={{ style: settings.outputStyle,
+      update: async outputStyle => onChange({ ...settings, outputStyle }) }} />
+  </>
+}

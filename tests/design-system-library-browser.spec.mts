@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import http from "node:http"
 import { fileURLToPath } from "node:url"
+import { designBrowserStyles } from "./support/design-browser-styles"
 import { buildSync } from "esbuild"
 import { chromium } from "playwright"
 import { DesignSystemLibrary } from "../src/main/services/design/system-library"
@@ -11,6 +12,17 @@ import {
   extractDesignStyleSnapshot,
   buildDesignSystemMarkdown
 } from "../src/main/services/design/system-style-snapshot"
+
+type LibraryFixture = {
+  api: unknown
+  systemList(): Promise<unknown>
+  systemRead(id: string): Promise<unknown>
+  systemSave(draft: unknown): Promise<unknown>
+  exportedMarkdown: string
+  lastExtractionRequest: { mode: string; source: string }
+  finishExtraction(): void
+  extractionFailure: { success: boolean; needsUserAction: boolean; error: string } | null
+}
 
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "design-system-ui-"))
 const library = new DesignSystemLibrary(path.join(temporary, "library"))
@@ -33,16 +45,13 @@ const bundle = buildSync({
   target: "es2022",
   jsx: "automatic",
   tsconfig: "tsconfig.web.json",
-  define: { "process.env.NODE_ENV": '"development"', "import.meta.env": "{}" }
+  define: {
+    "process.env.NODE_ENV": '"development"',
+    "import.meta.url": "location.href",
+    "import.meta.env": "{}"
+  }
 }).outputFiles[0].contents
-const cssRoot = path.resolve("out/renderer/assets")
-const css = fs.existsSync(cssRoot)
-  ? fs
-      .readdirSync(cssRoot)
-      .filter((name) => name.endsWith(".css"))
-      .map((name) => fs.readFileSync(path.join(cssRoot, name), "utf8"))
-      .join("\n")
-  : ""
+const css = await designBrowserStyles()
 const server = http.createServer((request, response) => {
   if (request.url === "/app.js") {
     response.setHeader("content-type", "text/javascript")
@@ -83,7 +92,7 @@ try {
   // tsx preserves function names through a helper; serialized callbacks need it in the page.
   await page.addInitScript("window.__name = (target) => target")
   await page.addInitScript(() => {
-    const host = window as any
+    const host = window as unknown as LibraryFixture
     host.api = {
       requirements: { getToken: async () => ({ success: false, error: "测试环境未连接需求服务" }) },
       design: {
@@ -104,7 +113,7 @@ try {
         cancelSystemExtraction: async () => true,
         openImportBrowser: async () => ({ success: true }),
         controlImportInteractions: async () => ({ recording: false, count: 0 }),
-        extractSystem: (request: unknown) =>
+        extractSystem: (request: LibraryFixture["lastExtractionRequest"]) =>
           new Promise((resolve) => {
             host.lastExtractionRequest = request
             host.finishExtraction = () =>
@@ -120,21 +129,20 @@ try {
   })
   const address = server.address() as import("node:net").AddressInfo
   await page.goto(`http://127.0.0.1:${address.port}`)
-  await page.getByRole("button", { name: "高级设置" }).click()
-  await page.getByRole("button", { name: "选择设计系统", exact: true }).click()
+  const picker = page.getByRole("button", { name: /^更换设计风格：/ })
+  const selected = (): Promise<string | null> =>
+    page.evaluate(() => Reflect.get(window, "workspaceTarget")().draft.state.selectedDesignSystemId)
+  await page.getByTestId("design-draft").waitFor()
+  await picker.click()
   await page.getByRole("button", { name: "复制到我的并编辑", exact: true }).click()
   await page.getByRole("textbox", { name: "名称", exact: true }).fill("我的品牌规范")
   await page.getByRole("button", { name: "保存到我的", exact: true }).click()
   await page.getByRole("button", { name: "用于本次设计", exact: true }).waitFor()
-  assert.equal(
-    await page.getByTestId("selected-system").textContent(),
-    "none",
-    "Save alone must not apply a system"
-  )
+  assert.equal(await selected(), null, "Save alone must not apply a system")
   const first = library.list().find((item) => item.isLatest)!
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
-  assert.equal(await page.getByTestId("selected-system").textContent(), first.id)
-  await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
+  assert.equal(await selected(), first.id)
+  await picker.click()
   await page.getByRole("button", { name: "上传新版本", exact: true }).click()
   await page
     .getByRole("textbox", { name: "design.md 内容", exact: true })
@@ -146,17 +154,20 @@ try {
     "Replacing Markdown must retain the system identity and name"
   )
   await page.getByRole("button", { name: "下载 design.md", exact: true }).click()
-  assert.match(await page.evaluate(() => (window as any).exportedMarkdown), /更新稿/)
+  assert.match(
+    await page.evaluate(() => (window as unknown as LibraryFixture).exportedMarkdown),
+    /更新稿/
+  )
   await page.getByRole("button", { name: "保存新版本", exact: true }).click()
   await page.getByText("我的 · v2", { exact: true }).first().waitFor()
   assert.equal(library.read(first.id).content, builtinContent)
-  assert.equal(await page.getByTestId("selected-system").textContent(), first.id)
+  assert.equal(await selected(), first.id)
   await page.getByRole("button", { name: "关闭", exact: true }).first().click()
   await page.getByRole("button", { name: "查看本次规范", exact: true }).click()
   await page.getByRole("dialog").getByText("我的 · v1", { exact: true }).waitFor()
   assert.equal(await page.getByRole("button", { name: "编辑", exact: true }).count(), 0)
   await page.getByRole("button", { name: "关闭", exact: true }).first().click()
-  await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
+  await picker.click()
   await page.getByRole("button", { name: "上传 design.md", exact: true }).click()
   await page.locator('input[type="file"]').setInputFiles({
     name: "design.md",
@@ -165,23 +176,26 @@ try {
   })
   await page.getByRole("button", { name: "重新上传修改稿", exact: true }).click()
   await page.getByRole("button", { name: "保存并用于本次设计", exact: true }).click()
-  await page.getByRole("button", { name: "更换设计系统", exact: true }).waitFor()
+  await picker.waitFor()
   assert.equal(library.list().filter((item) => item.isLatest).length, 2)
-  await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
+  await picker.click()
   await page.getByRole("button", { name: "从网页提取", exact: true }).click()
   assert.equal(await page.getByRole("radio", { name: "AI 生成设计规范" }).isChecked(), true)
   await page.getByRole("textbox", { name: "页面链接", exact: true }).fill("https://example.com")
   await page.getByRole("button", { name: "生成 design.md", exact: true }).click()
   await page.getByRole("button", { name: "取消提取", exact: true }).click()
-  await page.evaluate(() => (window as any).finishExtraction())
+  await page.evaluate(() => (window as unknown as LibraryFixture).finishExtraction())
   assert.equal(
     await page.getByRole("textbox", { name: "名称", exact: true }).count(),
     0,
     "Late extraction cannot reopen the editor"
   )
   await page.getByRole("button", { name: "生成 design.md", exact: true }).click()
-  assert.equal(await page.evaluate(() => (window as any).lastExtractionRequest.mode), "ai")
-  await page.evaluate(() => (window as any).finishExtraction())
+  assert.equal(
+    await page.evaluate(() => (window as unknown as LibraryFixture).lastExtractionRequest.mode),
+    "ai"
+  )
+  await page.evaluate(() => (window as unknown as LibraryFixture).finishExtraction())
   await page.getByRole("textbox", { name: "名称", exact: true }).waitFor()
   await page.getByText("design.md 已生成，可直接下载或保存后用于设计。").waitFor()
   const screenshotDirectory = process.env.DESIGN_SYSTEM_QA_DIR || temporary
@@ -197,7 +211,8 @@ try {
     "Dialog should fit narrow widths"
   )
   await page.getByRole("button", { name: "取消", exact: true }).click()
-  await page.getByRole("button", { name: "返回设计历史", exact: true }).click()
+  await page.setViewportSize({ width: 940, height: 844 })
+  await page.locator("header").getByRole("button", { name: "更多", exact: true }).click()
   await page.getByRole("button", { name: "设计系统库", exact: true }).click()
   await page.getByRole("tab", { name: /我的/ }).click()
   assert.equal(await page.getByRole("button", { name: "用于本次设计", exact: true }).count(), 0)
@@ -208,23 +223,27 @@ try {
   assert.equal(await page.getByRole("button", { name: "录制交互", exact: true }).count(), 0)
   await page.getByRole("button", { name: "确认页面并提取规范", exact: true }).click()
   assert.equal(
-    await page.evaluate(() => (window as any).lastExtractionRequest.source),
+    await page.evaluate(() => (window as unknown as LibraryFixture).lastExtractionRequest.source),
     "current-browser"
   )
-  assert.equal(await page.evaluate(() => (window as any).lastExtractionRequest.mode), "styles")
+  assert.equal(
+    await page.evaluate(() => (window as unknown as LibraryFixture).lastExtractionRequest.mode),
+    "styles"
+  )
   await page.evaluate(() => {
-    const host = window as any
+    const host = window as unknown as LibraryFixture
     host.extractionFailure = { success: false, needsUserAction: true, error: "请完成登录" }
     host.finishExtraction()
   })
   await page.getByRole("alert").filter({ hasText: "请完成登录" }).waitFor()
   await page.evaluate(() => {
-    ;(window as any).extractionFailure = null
+    ;(window as unknown as LibraryFixture).extractionFailure = null
   })
   await page.getByRole("button", { name: "确认页面并提取规范", exact: true }).click()
-  await page.evaluate(() => (window as any).finishExtraction())
+  await page.evaluate(() => (window as unknown as LibraryFixture).finishExtraction())
   await page.getByRole("textbox", { name: "名称", exact: true }).waitFor()
   assert.equal(await page.getByTestId("browser-confirmation").count(), 0)
+  assert.equal(await page.evaluate(() => Reflect.get(window, "workspaceCalls").prompts), 0)
   assert.deepEqual(errors, [])
 
   // Run the actual computed-style extractor against a real rendered page.

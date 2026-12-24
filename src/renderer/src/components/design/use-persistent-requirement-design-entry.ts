@@ -7,6 +7,9 @@ import {
 import { useRequirementRelations } from "@/lib/requirement-product-store"
 import type { ActiveRequirementDesignEntry } from "./use-requirement-design-entry"
 
+// Workspace targets remount the editor. Reverse bindings are intentionally window-local.
+const reverseEntries = new Map<string, ActiveRequirementDesignEntry>()
+
 export function usePersistentRequirementDesignEntry(
   sessionId: string | null
 ): readonly [
@@ -19,7 +22,10 @@ export function usePersistentRequirementDesignEntry(
   const [transientEntry, setTransientEntry] = useState<{
     sessionId: string | null
     entry: ActiveRequirementDesignEntry
-  } | null>(null)
+  } | null>(() => {
+    const entry = sessionId && reverseEntries.get(sessionId)
+    return entry ? { sessionId, entry } : null
+  })
   const persistedEntry = useMemo(() => {
     void relations
     const restored = loadActiveRequirementDesignEntry(sessionId)
@@ -40,7 +46,10 @@ export function usePersistentRequirementDesignEntry(
         const stillBound = current.sourcePageOnly
           ? saved?.source.design?.pages.some((page) => page.pageKey === current.designPageKey)
           : saved?.prdManifest.functions.some((entry) => entry.prototypeDesignPageKey === current.designPageKey)
-        if (!stillBound) setTransientEntry((value) => value === transientEntry ? null : value)
+        if (!stillBound) {
+          if (sessionId) reverseEntries.delete(sessionId)
+          setTransientEntry((value) => value === transientEntry ? null : value)
+        }
       }).catch(console.error)
     })
     return () => {
@@ -58,11 +67,14 @@ export function usePersistentRequirementDesignEntry(
       }
       const targetSessionId = nextEntry.htmlId || sessionId
       if (!nextEntry.htmlId || nextEntry.preserveDesignWorkspace || !nextEntry.bindingReady) {
+        if (targetSessionId && nextEntry.preserveDesignWorkspace && nextEntry.bindingReady)
+          reverseEntries.set(targetSessionId, nextEntry)
         setTransientEntry({ sessionId: targetSessionId, entry: nextEntry })
         return
       }
       // Reverse bindings live in the requirement manifest and may share a design session.
       if (nextEntry.htmlId && !nextEntry.preserveDesignWorkspace) {
+        reverseEntries.delete(nextEntry.htmlId)
         await storeActiveRequirementDesignEntry(nextEntry, nextEntry.htmlId)
         setTransientEntry(null)
       }
@@ -77,4 +89,16 @@ export function usePersistentRequirementDesignEntry(
   }, [])
 
   return [entry, setEntry, removeEntry] as const
+}
+
+/** Retry local cleanup independently once main has tombstoned a session. */
+export async function cleanupDeletedDesigns(ids: string[]) {
+  if (!ids.length) return
+  await removeRequirementDesignAssociations(ids)
+  for (const id of ids) {
+    reverseEntries.delete(id)
+    if (localStorage.getItem("design_last_session") === id) localStorage.removeItem("design_last_session")
+    localStorage.removeItem("design_session_v2_" + id)
+    localStorage.setItem("design_migrated_v1_" + id, "1")
+  }
 }

@@ -21,6 +21,7 @@ const bundle = await build({
 
       window.uploadEvents = [];
       function Fixture() {
+        const [mode, setMode] = useState("html");
         const [disabled, setDisabled] = useState(false);
         const record = (kind) => window.uploadEvents.push({
           kind,
@@ -29,7 +30,9 @@ const bundle = await build({
         });
         return <>
           <DesignAttachmentMenu attachmentLoading={false} importDisabled={disabled}
-            showContextActions={true}
+            mode={mode} showContextActions={true}
+            onImportFig={() => record("fig")}
+            onAssociateTemplate={() => record("template")}
             pageAssetsDisabled={false}
             onPageAssets={() => record("page-image")}
             onReferenceImage={() => record("reference-image")}
@@ -38,6 +41,7 @@ const bundle = await build({
             onImportHtml={() => record("html")}
             onImportUrl={() => record("url")}
             onAttachCode={() => record("code")} />
+          <button onClick={() => setMode(mode === "html" ? "vector" : "html")}>切换格式</button>
           <input id="native-focus" aria-label="文件窗口焦点" />
           <button onClick={() => setDisabled(!disabled)}>切换禁用</button>
         </>;
@@ -103,9 +107,13 @@ try {
   assert.deepEqual(await events(), [])
 
   const upload = page.getByRole("button", { name: "上传文件", exact: true })
-  assert.match(await upload.getAttribute("title") ?? "", /附加文档.*最多选 3 个文件/)
+  assert.match((await upload.getAttribute("title")) ?? "", /附加文档.*最多选 3 个文件/)
   await upload.click()
-  assert.deepEqual((await events()).at(-1), { kind: "file", menuMounted: false, userActivation: true })
+  assert.deepEqual((await events()).at(-1), {
+    kind: "file",
+    menuMounted: false,
+    userActivation: true
+  })
 
   // Keyboard selection must open the ZIP picker after closing, without stealing its focus back.
   await trigger.focus()
@@ -114,6 +122,10 @@ try {
   await page.waitForFunction(() => document.activeElement?.textContent?.includes("页面图片"))
   await page.keyboard.press("ArrowDown")
   await page.waitForFunction(() => document.activeElement?.textContent?.includes("参考截图"))
+  await page.keyboard.press("ArrowDown")
+  await page.waitForFunction(() => document.activeElement?.textContent?.includes("关联页面模板"))
+  await page.keyboard.press("ArrowDown")
+  await page.waitForFunction(() => document.activeElement?.textContent?.includes("导入 Figma .fig"))
   await page.keyboard.press("ArrowDown")
   await page.waitForFunction(() =>
     document.activeElement?.textContent?.includes("导入 Pixso 到新画布")
@@ -140,6 +152,7 @@ try {
   for (const [label, kind] of [
     ["页面图片（插入 / 替换）", "page-image"],
     ["参考截图（视觉参考）", "reference-image"],
+    ["导入 Figma .fig", "fig"],
     ["导入 HTML / ZIP", "html"],
     ["从网页导入", "url"]
   ]) {
@@ -154,6 +167,25 @@ try {
     )
     assert.equal((await events()).at(-1)?.menuMounted, false)
   }
+  await trigger.click()
+  await menu.getByRole("menuitem", { name: "关联代码" }).waitFor()
+  await page.keyboard.press("Escape")
+  await menu.waitFor({ state: "detached" })
+  await page.getByRole("button", { name: "切换格式" }).click()
+  await upload.click()
+  assert.equal((await events()).at(-1)?.kind, "file")
+  await trigger.click()
+  await menu.getByRole("menuitem", { name: "导入 Figma .fig" }).waitFor()
+  await menu.getByRole("menuitem", { name: "导入 Pixso 到新画布" }).waitFor()
+  assert.equal(
+    await menu.getByRole("menuitem", { name: /关联代码|关联页面模板|页面图片/ }).count(),
+    0
+  )
+  await menu.getByRole("menuitem", { name: /参考截图/ }).click()
+  await menu.waitFor({ state: "detached" })
+  await page.waitForFunction(
+    () => Reflect.get(window, "uploadEvents").at(-1).kind === "reference-image"
+  )
   await page.getByRole("button", { name: "切换禁用", exact: true }).click()
   await trigger.click()
   assert.equal(
