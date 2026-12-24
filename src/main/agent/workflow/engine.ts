@@ -9,7 +9,8 @@ import {
 } from "../../services/stable-file-handle"
 import { runWorkflowScriptInSandbox } from "./sandbox"
 import { withFileOperation } from "../file-operation-lock"
-import { AsyncSemaphore } from "../async-lock"
+import { waitForAbort } from "../../utils/wait-for-abort"
+import { AsyncSemaphore, logSlowGrant } from "../async-lock"
 import { validateWorkflowScript, MAX_WORKFLOW_SCRIPT_BYTES } from "./script"
 import { sha256Hex, type WorkflowRunStore } from "./run-store"
 import { resolveExistingWorkspacePath, resolveWorkspaceWritePath } from "./paths"
@@ -109,7 +110,7 @@ export interface WorkflowEngineResult {
 
 interface SharedRuntime {
   limiter: <T>(fn: () => Promise<T>, signal: AbortSignal) => Promise<T>
-  pendingAgentRuns: Set<Promise<unknown>>
+  pendingOperations: Set<Promise<unknown>>
   /** Total agent() invocations including failed/parked ones (drain/loop backstop). */
   invocations: number
   /** True once the invocation ceiling parked a call — the run did NOT do its work. */
@@ -150,9 +151,18 @@ export async function runWorkflowEngine(
   // doesn't hold a global slot while it queues.
   const perRunLimiter = new AsyncSemaphore(options.maxConcurrency ?? getWorkflowMaxConcurrency())
   const shared: SharedRuntime = {
-    limiter: <T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> =>
-      perRunLimiter.run(() => getGlobalConcurrencyLimiter().run(fn, signal), signal),
-    pendingAgentRuns: new Set(),
+    limiter: <T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> => {
+      const queued = performance.now()
+      return perRunLimiter.run(() => {
+        logSlowGrant("workflow-run", queued)
+        const globalQueued = performance.now()
+        return getGlobalConcurrencyLimiter().run(() => {
+          logSlowGrant("workflow-global", globalQueued)
+          return fn()
+        }, signal)
+      }, signal)
+    },
+    pendingOperations: new Set(),
     invocations: 0,
     invocationCapHit: false,
     scriptReturned: false,
@@ -211,6 +221,8 @@ export async function runWorkflowEngine(
     warning?: string,
     hadUnawaitedThenable = false
   ): Promise<WorkflowEngineResult> => {
+    // Close the script before yielding to persistence. Timers cannot enqueue late writes.
+    lifetime.abort()
     // A completed run whose return value carries an unawaited Promise would
     // serialize to {} silently — flag it so the empty result isn't mistaken for a
     // real one (the script almost certainly forgot an `await`). Detection happens
@@ -340,21 +352,20 @@ export async function runWorkflowEngine(
   }, maxRuntimeMs)
   runtimeDeadlineTimer.unref?.()
 
-  const drainPendingAgents = async (): Promise<void> => {
-    // A script may fire agent() calls without awaiting them; finalize must not
-    // race their events.
+  const drainPendingOperations = async (): Promise<void> => {
+    // A script may launch agents and writes without awaiting them.
     // Loop with a FRESH snapshot each round, and only conclude after one full
     // macrotask of quiescence — a settling agent's .then chain registers its
     // follow-up agent() marker in a microtask that can otherwise slip past a
     // plain size check. Once the run is aborted, new agent() calls park (their
     // markers release), so a fire-and-forget spawn chain converges here too.
     for (;;) {
-      if (shared.pendingAgentRuns.size > 0) {
-        await Promise.allSettled(Array.from(shared.pendingAgentRuns))
+      if (shared.pendingOperations.size > 0) {
+        await Promise.allSettled(Array.from(shared.pendingOperations))
         continue
       }
       await new Promise<void>((resolveTick) => setImmediate(resolveTick))
-      if (shared.pendingAgentRuns.size === 0) return
+      if (shared.pendingOperations.size === 0) return
     }
   }
 
@@ -396,7 +407,7 @@ export async function runWorkflowEngine(
     // The script body has returned; any agent() still settling during the drain is
     // fire-and-forget, so a fatal from it should fail the run (see shared.fatalError).
     shared.scriptReturned = true
-    await drainPendingAgents()
+    await drainPendingOperations()
     // A late abort during the drain (caller cancel or inactivity) must not be
     // mislabeled "completed" — the run was cut short even though the script
     // returned a value.
@@ -435,7 +446,7 @@ export async function runWorkflowEngine(
     )
   } catch (error) {
     lifetime.abort()
-    await drainPendingAgents()
+    await drainPendingOperations()
     if (timedOut) {
       return await finalize("aborted", undefined, timeoutMessage())
     }
@@ -605,7 +616,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     const marker = new Promise<void>((resolve) => {
       release = resolve
     })
-    shared.pendingAgentRuns.add(marker)
+    shared.pendingOperations.add(marker)
     shared.invocations += 1
     try {
       // Yield one macrotask before doing anything. Without this, a script loop
@@ -648,7 +659,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     } finally {
       // Runs before the returned promise is adopted, so even the parked path
       // releases its marker and can never deadlock the drain.
-      shared.pendingAgentRuns.delete(marker)
+      shared.pendingOperations.delete(marker)
       release()
     }
   }
@@ -1113,7 +1124,8 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
       resolved,
       "read",
       async () => {
-        const stat = await fsp.stat(resolved)
+        const stat = await waitForAbort(fsp.stat(resolved), signal)
+        throwIfAborted()
         // Must be a REGULAR file: reading a FIFO/socket/device parks until a writer
         // appears, tying up a libuv thread-pool slot indefinitely (and a sync read of
         // one would freeze the main process). Reject anything non-regular up front.
@@ -1125,7 +1137,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
             `readFile "${filePath}" is too large (${stat.size} bytes > ${FILE_READ_MAX_BYTES} limit)`
           )
         }
-        return await fsp.readFile(resolved, "utf-8")
+        return await fsp.readFile(resolved, { encoding: "utf-8", signal })
       },
       signal
     )
@@ -1213,11 +1225,13 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
         throw new WorkflowFatalError(`writeFile "${filePath}" changed while waiting for access`)
       }
       await fsp.mkdir(dirname(resolved), { recursive: true })
+      throwIfAborted()
       // If the target already exists it must be a REGULAR file: writing to an
       // existing FIFO/socket/device would block (the write parks for a reader),
       // tying up a libuv thread-pool slot indefinitely. ENOENT (not yet created)
       // is the normal case and is fine — we're about to create it.
-      const existing = await fsp.stat(resolved).catch(() => null)
+      const existing = await waitForAbort(fsp.stat(resolved).catch(() => null), signal)
+      throwIfAborted()
       if (existing && !existing.isFile()) {
         throw new WorkflowFatalError(
           `writeFile "${filePath}" target exists and is not a regular file`
@@ -1305,7 +1319,16 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     setTimeout: scriptSetTimeout,
     clearTimeout: scriptClearTimeout,
     readFile: suppressUnhandled(readFile),
-    writeFile: suppressUnhandled(writeFile),
+    writeFile: (path: unknown, content: unknown) => {
+      if (signal.aborted) return parkForever()
+      // Let queued work and pure stat stop on abort. Once mkdir/writeFile starts,
+      // retain the file lock and drain the actual mutation before publishing status.
+      const pending = writeFile(path, content)
+      shared.pendingOperations.add(pending)
+      const remove = () => shared.pendingOperations.delete(pending)
+      void pending.then(remove, remove)
+      return pending
+    },
     glob: suppressUnhandled(glob),
     exists: suppressUnhandled(exists),
     args: toJsonSafe(context.args)

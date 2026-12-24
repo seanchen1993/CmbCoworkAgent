@@ -2580,6 +2580,7 @@ export function wrapRuntimeToolErrors(tools: RuntimeTool[], abortSignal?: AbortS
         } catch (error) {
           abortSignal?.throwIfAborted()
           if (
+            error instanceof ToolQueueBusy ||
             isWorkflowStructuredOutputFatalError(error) ||
             (method === "invoke" && (isHookHaltError(error) || isFailureFuseHaltError(error)))
           )

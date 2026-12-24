@@ -443,7 +443,8 @@ it("does not take history fingerprints for an allowed edit outside the workspace
   try {
     expect((await tools.edit(target, "before", "after")).error).toBeUndefined()
     expect(await readFile(target, "utf8")).toBe("after\n")
-    expect(statOptions).toEqual([undefined])
+    // Read version and pre-truncate verification only. No extra history sampling.
+    expect(statOptions).toEqual([{ bigint: true }, { bigint: true }])
     expect(waitForTurnCaptures("main", [turn])).toBeUndefined()
   } finally {
     open.mockRestore()
@@ -781,7 +782,8 @@ it("strips oversized snapshots and keeps later edits in the same turn blocked", 
       expect((await tools.edit("shrunk.txt", oversized, "small")).error).toBeUndefined()
       expect(descriptorStats).toHaveBeenCalledTimes(1)
       expect((await tools.edit("grown.txt", "small", oversized)).error).toBeUndefined()
-      expect(grownWriteStat).not.toHaveBeenCalled()
+      // Even without a history snapshot, truncate requires one version check.
+      expect(grownWriteStat).toHaveBeenCalledOnce()
     } finally {
       openShrunk.mockRestore()
     }

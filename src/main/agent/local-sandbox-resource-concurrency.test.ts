@@ -1,7 +1,7 @@
 import { Readable } from "node:stream"
 import fs from "node:fs/promises"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
-import { existsSync } from "node:fs"
+import { constants, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -41,7 +41,7 @@ async function fixture() {
   })
   return { root, file, first, second, secondSignal }
 }
-function holdEdit(sandbox: LocalSandbox, truncate = false) {
+function holdEdit(sandbox: LocalSandbox) {
   const target = sandbox as unknown as {
     writeFileEncoded: (
       file: string,
@@ -54,7 +54,6 @@ function holdEdit(sandbox: LocalSandbox, truncate = false) {
   const release = deferred()
   releases.push(release.resolve)
   vi.spyOn(target, "writeFileEncoded").mockImplementationOnce(async (...args) => {
-    if (truncate) await writeFile(args[0], "")
     entered.resolve()
     await release.promise
     return original(...args)
@@ -69,6 +68,70 @@ afterEach(async () => {
 })
 
 describe("failed file inspection", () => {
+  it.each(["stat", "open", "sample"])("stops ordinary reads cancelled during %s", async stage => {
+    const { root, file } = await fixture()
+    if (stage === "sample") await fs.truncate(file, 11 * 1024 * 1024)
+    const controller = new AbortController()
+    const sandbox = new LocalSandbox({ rootDir: root, abortSignal: controller.signal })
+    const stat = fs.lstat.bind(fs)
+    const open = fs.open.bind(fs)
+    const stream = vi.fn()
+    let samples = 0
+    const abort = () => controller.abort(new Error("cancel read"))
+    vi.spyOn(fs, "lstat").mockImplementation(async (...args) => {
+      const entry = await stat(...args)
+      if (stage === "stat" && args[0] === file) abort()
+      return entry
+    })
+    const opened = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const fd = await open(...args)
+      if (args[0] === file) {
+        const create = fd.createReadStream.bind(fd)
+        vi.spyOn(fd, "createReadStream").mockImplementation(options => {
+          stream()
+          return create(options)
+        })
+        if (stage === "open") abort()
+        if (stage === "sample") {
+          vi.spyOn(fd, "read").mockImplementation(async () => {
+            samples++
+            abort()
+            return { bytesRead: 0, buffer: Buffer.alloc(0) }
+          })
+        }
+      }
+      return fd
+    })
+    const format = vi.spyOn(sandbox as unknown as {
+      formatReadRange: () => Promise<unknown>
+    }, "formatReadRange")
+    const result = await sandbox.read(file).catch(error => String(error))
+    expect(result).toContain("cancel read")
+    await format.mock.results[0].value.catch(() => {})
+    expect(opened.mock.calls.filter(([target]) => target === file)).toHaveLength(stage === "stat" ? 0 : 1)
+    expect(samples).toBe(stage === "sample" ? 1 : 0)
+    expect(stream).not.toHaveBeenCalled()
+  })
+
+  it.each(["edit", "write"])("limits %s memory checks to actual workspace targets", async action => {
+    const { root, first } = await fixture()
+    const name = action === "edit" ? "a.txt" : "new.txt"
+    const target = join(root, name)
+    const check = memoryPaths.includesMemoryStoragePath
+    const candidates = vi.spyOn(memoryPaths, "includesMemoryStoragePath")
+      .mockImplementation(async paths => {
+        const entries = [...paths]
+        if (entries.includes(name)) throw new Error("unrelated cwd EACCES")
+        expect(entries).toContain(target)
+        return check(entries)
+      })
+    const call = () => action === "edit" ? first.edit(name, "zero", "ok") : first.write(name, "ok")
+    candidates.mockRejectedValueOnce(new Error("target EACCES"))
+    expect((await call().catch(error => ({ error: String(error) }))).error).toContain("target EACCES")
+    expect((await call()).error).toBeUndefined()
+    expect(await readFile(target, "utf8")).toBe("ok")
+  })
+
   it("propagates disk errors from the source and closes the handle", async () => {
     const { first, file } = await fixture()
     const target = first as unknown as {
@@ -624,6 +687,53 @@ main().catch(() => process.exit(1))`
     }
   )
 
+  it.each(["plain", "restricted", "degraded", "snapshot"] as const)(
+    "preserves a same-size external edit during final policy checks (%s)",
+    async mode => {
+      const { root, file } = await fixture()
+      const cancel = vi.fn()
+      const complete = vi.fn(async () => {})
+      const sandbox = new LocalSandbox({
+        rootDir: root,
+        windowsSandbox: "none",
+        validateFileRead: mode === "restricted" ? () => undefined : undefined,
+        turnFileObserver: mode === "plain" || mode === "restricted" ? undefined : {
+          begin: async () => ({ canSnapshot: mode === "snapshot", cancel, complete })
+        }
+      })
+      const check = memoryPaths.includesMemoryStoragePath
+      vi.spyOn(memoryPaths, "includesMemoryStoragePath")
+        .mockImplementationOnce(check)
+        .mockImplementationOnce(async candidates => {
+          await writeFile(file, "user")
+          const later = new Date(Date.now() + 2000)
+          await fs.utimes(file, later, later)
+          return check(candidates)
+        })
+      expect((await sandbox.edit(file, "zero", "agent")).error).toContain("modified externally")
+      expect(await readFile(file, "utf8")).toBe("user")
+      expect(complete).not.toHaveBeenCalled()
+      if (mode === "degraded" || mode === "snapshot") expect(cancel).toHaveBeenCalledOnce()
+      expect((await sandbox.edit(file, "user", "fresh")).error).toBeUndefined()
+    }
+  )
+
+  it("does not truncate when the write handle cannot confirm the version", async () => {
+    const { file, first } = await fixture()
+    const open = fs.open.bind(fs)
+    const spy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const fd = await open(...args)
+      if (args[0] === file && typeof args[1] === "number" && (args[1] & constants.O_WRONLY)) {
+        vi.spyOn(fd, "stat").mockRejectedValueOnce(new Error("version unavailable"))
+      }
+      return fd
+    })
+    expect((await first.edit(file, "zero", "one")).error).toContain("version unavailable")
+    expect(await readFile(file, "utf8")).toBe("zero")
+    spy.mockRestore()
+    expect((await first.edit(file, "zero", "one")).error).toBeUndefined()
+  })
+
   it("rejects a redirected parent during the final asynchronous edit check", async () => {
     const { root, first } = await fixture()
     const folder = join(root, "target")
@@ -738,6 +848,117 @@ main().catch(() => process.exit(1))`
     expect(await readFile(file, "utf8")).toBe("one")
   })
 
+  function runFileScript(root: string, script: string, signal: AbortSignal) {
+    const parsed = validateWorkflowScript(script)
+    const now = new Date().toISOString()
+    const store = createWorkflowRunStore({
+      workspacePath: root,
+      threadId: "file-test",
+      initial: {
+        version: 1,
+        runId: generateWorkflowRunId(),
+        threadId: "file-test",
+        workflowName: "files",
+        script,
+        scriptSha256: sha256Hex(script),
+        status: "running",
+        phases: [],
+        currentPhase: null,
+        agents: [],
+        worktrees: [],
+        logs: [],
+        journal: [],
+        stats: {
+          agentsTotal: 0,
+          agentsCached: 0,
+          agentsFailed: 0,
+          outputTokens: 0,
+          durationMs: 0
+        },
+        startedAt: now,
+        updatedAt: now
+      }
+    })
+    const workflow = runWorkflowEngine({
+      parsed,
+      runStore: store,
+      workspacePath: root,
+      agentProfiles: [],
+      signal,
+      emit: () => {},
+      subagentRunner: async () => {
+        throw new Error("No model call expected")
+      }
+    })
+    return { workflow, store }
+  }
+
+  it.each(["read", "write"] as const)("does not start workflow %s after a late stat", async access => {
+    const { root, file } = await fixture()
+    const entered = deferred()
+    const release = deferred()
+    releases.push(release.resolve)
+    const controller = new AbortController()
+    const stat = fs.stat.bind(fs)
+    vi.spyOn(fs, "stat").mockImplementation(async (...args) => {
+      const result = await stat(...args)
+      if (args[0] === file && !args[1]) {
+        entered.resolve()
+        await release.promise
+      }
+      return result
+    })
+    const io = vi.spyOn(fs, access === "write" ? "writeFile" : "readFile")
+    const body = access === "write" ? 'await writeFile("a.txt", "late")' : 'await readFile("a.txt")'
+    const { workflow } = runFileScript(root,
+      'export const meta = { name: "files", description: "test" }\n' + body, controller.signal)
+    await entered.promise
+    controller.abort()
+    expect((await workflow).status).toBe("aborted")
+    release.resolve()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(io.mock.calls.some(([target]) => target === file)).toBe(false)
+    expect(await readFile(file, "utf8")).toBe("zero")
+  })
+
+  it.each(["mkdir", "write", "unawaited"] as const)(
+    "settles workflow file mutations before publishing a terminal state (%s)",
+    async stage => {
+      const { root, file } = await fixture()
+      const controller = new AbortController()
+      const entered = deferred()
+      const release = deferred()
+      releases.push(release.resolve)
+      const write = fs.writeFile.bind(fs)
+      const mkdir = fs.mkdir.bind(fs)
+      const pause = async () => {
+        entered.resolve()
+        await release.promise
+      }
+      vi.spyOn(fs, "mkdir").mockImplementation(async (...args) => {
+        if (stage === "mkdir" && args[0] === root) await pause()
+        return mkdir(...args)
+      })
+      vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+        if (stage !== "mkdir" && args[0] === file) await pause()
+        return write(...args)
+      })
+      const prefix = stage === "unawaited" ? "" : "await "
+      const { workflow, store } = runFileScript(root,
+        'export const meta = { name: "files", description: "test" }\n' +
+          prefix + 'writeFile("a.txt", "script")', controller.signal)
+      const publishing = vi.spyOn(store, "persistFullResult")
+      await entered.promise
+      if (stage !== "unawaited") controller.abort()
+      await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)))
+      const during = publishing.mock.calls.length
+      release.resolve()
+      expect((await workflow).status).toBe(stage === "unawaited" ? "completed" : "aborted")
+      expect(during).toBe(0)
+      expect(await readFile(file, "utf8")).toBe(stage === "mkdir" ? "zero" : "script")
+    }
+  )
+
   it.each(["read", "write"] as const)(
     "coordinates workflow %s with an active sandbox edit",
     async (access) => {
@@ -747,36 +968,6 @@ main().catch(() => process.exit(1))`
       await hold.entered.promise
       const script = `export const meta = { name: "files", description: "test" }
 ${access === "read" ? 'return await readFile("a.txt")' : 'await writeFile("a.txt", "script"); return "script"'}`
-      const parsed = validateWorkflowScript(script)
-      const now = new Date().toISOString()
-      const store = createWorkflowRunStore({
-        workspacePath: root,
-        threadId: "file-test",
-        initial: {
-          version: 1,
-          runId: generateWorkflowRunId(),
-          threadId: "file-test",
-          workflowName: "files",
-          script,
-          scriptSha256: sha256Hex(script),
-          status: "running",
-          phases: [],
-          currentPhase: null,
-          agents: [],
-          worktrees: [],
-          logs: [],
-          journal: [],
-          stats: {
-            agentsTotal: 0,
-            agentsCached: 0,
-            agentsFailed: 0,
-            outputTokens: 0,
-            durationMs: 0
-          },
-          startedAt: now,
-          updatedAt: now
-        }
-      })
       const controller = new AbortController()
       const queued = deferred()
       let operationStarted = false
@@ -797,17 +988,7 @@ ${access === "read" ? 'return await readFile("a.txt")' : 'await writeFile("a.txt
         queued.resolve()
         return result
       })
-      const workflow = runWorkflowEngine({
-        parsed,
-        runStore: store,
-        workspacePath: root,
-        agentProfiles: [],
-        signal: controller.signal,
-        emit: () => {},
-        subagentRunner: async () => {
-          throw new Error("No model call expected")
-        }
-      })
+      const { workflow } = runFileScript(root, script, controller.signal)
       await queued.promise
       expect(operationStarted).toBe(false)
       hold.release.resolve()
@@ -820,7 +1001,23 @@ ${access === "read" ? 'return await readFile("a.txt")' : 'await writeFile("a.txt
 
   it.each(["shell", "grep"] as const)("keeps %s out of a truncated file write", async (kind) => {
     const { file, first, second } = await fixture()
-    const hold = holdEdit(first, true)
+    // Pause the editor's actual mutation. An external truncate before it opens
+    // the write handle must now be treated as an edit conflict.
+    const hold = { entered: deferred(), release: deferred() }
+    releases.push(hold.release.resolve)
+    const open = fs.open.bind(fs)
+    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const fd = await open(...args)
+      if (args[0] === file) {
+        const truncate = fd.truncate.bind(fd)
+        vi.spyOn(fd, "truncate").mockImplementationOnce(async size => {
+          await truncate(size)
+          hold.entered.resolve()
+          await hold.release.promise
+        })
+      }
+      return fd
+    })
     const edit = first.edit(file, "zero", "one")
     await hold.entered.promise
     expect(await readFile(file, "utf8")).toBe("")

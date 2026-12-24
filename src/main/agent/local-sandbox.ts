@@ -731,6 +731,24 @@ interface WindowsSandboxExecutionPlan {
 
 type ExecutionConcurrencyMode = "shared" | "exclusive"
 
+type EditVersion = StableWritableFileHandle["identity"]
+
+function assertEditVersion(version: EditVersion | undefined, current: BigIntStats): void {
+  if (
+    !version ||
+    !current.isFile() ||
+    current.dev !== version.device ||
+    current.ino !== version.inode ||
+    current.size !== version.size ||
+    current.mtimeNs !== version.modifiedNs ||
+    current.ctimeNs !== version.changedNs
+  ) {
+    throw new Error(
+      "File has been modified externally since last read. Please read the file again before editing."
+    )
+  }
+}
+
 // Only use for pure inspection. Late results cannot publish a write, receipt or read timestamp.
 async function boundedInspection<T>(
   owner: AbortSignal | undefined,
@@ -3954,7 +3972,11 @@ export class LocalSandbox
     return normalized.startsWith("utf16") || normalized.startsWith("utf32")
   }
 
-  private async readEncodingSample(resolvedPath: string, fileSize: number): Promise<Buffer> {
+  private async readEncodingSample(
+    resolvedPath: string,
+    fileSize: number,
+    signal: AbortSignal
+  ): Promise<Buffer> {
     const sampleSize = Math.min(LocalSandbox.READ_ENCODING_SAMPLE_BYTES, fileSize)
     if (sampleSize <= 0) return Buffer.alloc(0)
 
@@ -3971,10 +3993,12 @@ export class LocalSandbox
     const openFlags = LocalSandbox.SUPPORTS_NOFOLLOW
       ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
       : fsConstants.O_RDONLY
+    signal.throwIfAborted()
     const fd = await fs.open(resolvedPath, openFlags)
     const samples: Buffer[] = []
     try {
       for (const offset of offsets) {
+        signal.throwIfAborted()
         const sampleBuffer = Buffer.alloc(sampleSize)
         const { bytesRead } = await fd.read(sampleBuffer, 0, sampleSize, offset)
         if (bytesRead > 0) samples.push(sampleBuffer.subarray(0, bytesRead))
@@ -4010,6 +4034,7 @@ export class LocalSandbox
     const openFlags = LocalSandbox.SUPPORTS_NOFOLLOW
       ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
       : fsConstants.O_RDONLY
+    signal.throwIfAborted()
     const fd = await fs.open(resolvedPath, openFlags)
     try {
       signal.throwIfAborted()
@@ -4283,6 +4308,7 @@ export class LocalSandbox
     const openFlags = LocalSandbox.SUPPORTS_NOFOLLOW
       ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
       : fsConstants.O_RDONLY
+    signal.throwIfAborted()
     const fd = await fs.open(resolvedPath, openFlags)
     try {
       signal.throwIfAborted()
@@ -4338,6 +4364,7 @@ export class LocalSandbox
   ): Promise<ReadRangeFormatResult> {
     const resolvedPath = this._resolvePath(filePath)
     const stat = await fs.lstat(resolvedPath)
+    signal.throwIfAborted()
     if (stat.isSymbolicLink()) throw new Error(`Symlinks are not allowed: ${filePath}`)
     if (!stat.isFile()) throw new Error(`File '${filePath}' not found`)
 
@@ -4352,14 +4379,16 @@ export class LocalSandbox
         filePath,
         this._validateFileRead ? this._maxFileSizeBytes : protectedContent
           ? Math.ceil((this._maxFileSizeBytes * 4) / 3) + 64
-          : LocalSandbox.READ_FAST_PATH_MAX_SIZE
+          : LocalSandbox.READ_FAST_PATH_MAX_SIZE,
+        signal
       )
       const encoding = this.detectEncoding(buffer, path.extname(fastPathResolved).toLowerCase())
       const content = iconv.decode(buffer, encoding)
       return this.formatReadRangeFromContent(content, offset, limit, fastPathResolved, options)
     }
 
-    const sample = await this.readEncodingSample(resolvedPath, stat.size)
+    const sample = await this.readEncodingSample(resolvedPath, stat.size, signal)
+    signal.throwIfAborted()
     const encoding = this.detectEncoding(sample, ext)
     const result = await this.formatReadRangeFromStream(
       resolvedPath,
@@ -4664,16 +4693,12 @@ export class LocalSandbox
     }
   }
 
-  /**
-   * Read a file as a raw Buffer with symlink protection.
-   * Shared helper for read(), edit(), and other encoding-aware operations.
-   */
   private async readFileBuffer(
     filePath: string,
-    maxBytes?: number
+    maxBytes?: number,
+    signal?: AbortSignal
   ): Promise<{ buffer: Buffer; resolvedPath: string }> {
-    const resolvedPath: string = this._resolvePath(filePath)
-    return await this.readResolvedFileBuffer(resolvedPath, filePath, maxBytes)
+    return this.readResolvedFileBuffer(this._resolvePath(filePath), filePath, maxBytes, undefined, signal)
   }
 
   private async validateCanonicalFileRead(resolvedPath: string): Promise<string | undefined> {
@@ -4685,9 +4710,9 @@ export class LocalSandbox
     resolvedPath: string,
     displayPath: string,
     maxBytes?: number,
-    capture = false,
+    edit?: { history: boolean },
     signal?: AbortSignal
-  ): Promise<{ buffer: Buffer; resolvedPath: string; identity?: FileIdentity }> {
+  ): Promise<{ buffer: Buffer; resolvedPath: string; identity?: FileIdentity; version?: EditVersion }> {
     if (this._validateFileRead) {
       const canonical = await fs.realpath(resolvedPath)
       signal?.throwIfAborted()
@@ -4704,7 +4729,7 @@ export class LocalSandbox
           maxBytes ?? this._maxFileSizeBytes,
           signal
         )
-        return { buffer, resolvedPath: opened.filePath }
+        return { buffer, resolvedPath: opened.filePath, version: opened.identity }
       } finally {
         await opened.close()
       }
@@ -4731,13 +4756,13 @@ export class LocalSandbox
     let closeAfterEvidence = false
     try {
       signal?.throwIfAborted()
-      const initial = capture ? await fd.stat({ bigint: true }) : undefined
+      const initial = edit ? await fd.stat({ bigint: true }) : undefined
       assertReadableRegularFile(initial ?? await fd.stat())
       signal?.throwIfAborted()
       const raw = await LocalSandbox.readFileHandleBuffer(fd, displayPath, maxBytes, signal)
       const buffer = decodeMarketContent(raw)
       let identity: FileIdentity | undefined
-      if (initial && buffer === raw && buffer.length <= MAX_IMAGE_BYTES) {
+      if (edit?.history && initial && buffer === raw && buffer.length <= MAX_IMAGE_BYTES) {
         const final = await this.sampleTurnFileHandle(fd, () => { closeAfterEvidence = true })
         const stamp = evidenceIdentity(initial)
         const observed = final && evidenceIdentity(final)
@@ -4746,7 +4771,14 @@ export class LocalSandbox
           identity = stamp
         }
       }
-      return { buffer, resolvedPath, identity }
+      const version = initial && {
+        device: initial.dev,
+        inode: initial.ino,
+        size: initial.size,
+        modifiedNs: initial.mtimeNs,
+        changedNs: initial.ctimeNs
+      }
+      return { buffer, resolvedPath, identity, version }
     } finally {
       await LocalSandbox.closeEvidenceHandle(fd, closeAfterEvidence)
     }
@@ -4855,20 +4887,13 @@ export class LocalSandbox
   private async writeFileEncoded(
     resolvedPath: string,
     encoded: Buffer,
-    capture?: TurnFileWrite,
-    original?: { buffer: Buffer; identity?: FileIdentity; encoding: string }
+    capture: TurnFileWrite | undefined,
+    original: { buffer: Buffer; identity?: FileIdentity; version?: EditVersion; encoding: string }
   ): Promise<FileWriteEvidence> {
-    if (!capture && !LocalSandbox.SUPPORTS_NOFOLLOW) {
-      await fs.writeFile(resolvedPath, encoded)
-      return {}
-    }
     const noFollow = LocalSandbox.SUPPORTS_NOFOLLOW ? fsConstants.O_NOFOLLOW : 0
     let fd: Awaited<ReturnType<typeof fs.open>>
     try {
-      fd = await fs.open(
-        resolvedPath,
-        fsConstants.O_WRONLY | noFollow | (capture ? 0 : fsConstants.O_TRUNC)
-      )
+      fd = await fs.open(resolvedPath, fsConstants.O_WRONLY | noFollow)
     } catch (error) {
       await capture?.cancel()
       throw error
@@ -4877,33 +4902,25 @@ export class LocalSandbox
     let closeAfterEvidence = false
     let closed = false
     try {
-      let before: Buffer | undefined
-      if (capture) {
-        if (capture.canSnapshot !== false && original?.identity) {
-          const current = await this.sampleTurnFileHandle(fd, () => { closeAfterEvidence = true })
-          if (current) {
-            if (
-              !current.isFile() || current.nlink !== 1n ||
-              evidenceIdentity(current).some((value, index) => value !== original.identity?.[index])
-            ) {
-              throw new Error(
-                "File has been modified externally since last read. Please read the file again before editing."
-              )
-            }
-            before = original.buffer
-          }
-        }
-        if (this.isAborted) throw new Error("文件编辑已取消。")
-        mayHaveWritten = true
-        try {
-          await fd.truncate(0)
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code
-          // A rejected permission check cannot truncate the file. Other I/O
-          // failures can leave the outcome uncertain.
-          if (code === "EACCES" || code === "EPERM" || code === "EROFS") mayHaveWritten = false
-          throw error
-        }
+      // Optional history can degrade. Every edit must still verify its own read version.
+      const sample = capture && capture.canSnapshot !== false && original.identity
+        ? await this.sampleTurnFileHandle(fd, () => { closeAfterEvidence = true })
+        : undefined
+      if (this.isAborted) throw new Error("文件编辑已取消。")
+      const current = sample ?? await withHistoryDeadline(() => fd.stat({ bigint: true }))
+      assertEditVersion(original.version, current)
+      if (sample && sample.nlink !== 1n) throw new Error("File link count changed since last read.")
+      const before = sample ? original.buffer : undefined
+      if (this.isAborted) throw new Error("文件编辑已取消。")
+      mayHaveWritten = true
+      try {
+        await fd.truncate(0)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        // A rejected permission check cannot truncate the file. Other I/O
+        // failures can leave the outcome uncertain.
+        if (code === "EACCES" || code === "EPERM" || code === "EROFS") mayHaveWritten = false
+        throw error
       }
       await fd.writeFile(encoded)
       if (!capture) return {}
@@ -4916,8 +4933,9 @@ export class LocalSandbox
           throw new Error("关闭文件超时，内容可能已写入，请先重新读取文件再决定是否重试。", { cause: error })
         })
       } else await fd.close()
-      return { evidence: capture.complete(before, encoded, original?.encoding) }
+      return { evidence: capture.complete(before, encoded, original.encoding) }
     } catch (error) {
+      if (error instanceof TurnFileVerificationTimeoutError) closeAfterEvidence = true
       if (mayHaveWritten) await capture?.complete(undefined, undefined)
       else await capture?.cancel()
       throw error
@@ -5054,6 +5072,8 @@ export class LocalSandbox
   ): Promise<void> {
     const encoded = iconv.encode(content, encoding)
     await capability.assertPathIdentity()
+    assertEditVersion(capability.identity, await capability.handle.stat({ bigint: true }))
+    if (this.isAborted) throw new Error("文件编辑已取消。")
     await capability.handle.truncate(0)
     let offset = 0
     while (offset < encoded.length) {
@@ -5088,7 +5108,10 @@ export class LocalSandbox
       // Check the locked destination, then re-resolve the caller's path after the async checks.
       const cache = new Map([[resolved, physicalPath]])
       if (this.isBlockedBySandbox(filePath, cache)) return true
-      if (await includesMemoryStoragePath(this.memoryWriteCandidates(filePath, cache))) return true
+      // Only absolute names identify a target here. A raw relative input would probe app cwd.
+      const candidates = new Set([resolved, physicalPath])
+      if (path.isAbsolute(filePath)) candidates.add(filePath)
+      if (await includesMemoryStoragePath(candidates)) return true
       signal.throwIfAborted()
       if (await this.isWorktreeFileWriteBlocked(filePath, physicalPath)) return true
       if (await this.isWriteBlocked(filePath, { physicalPath, signal })) return true
@@ -5746,7 +5769,9 @@ export class LocalSandbox
           }
           const snapshot = managedCapability
             ? { buffer: await LocalSandbox.readFileHandleBuffer(managedCapability.handle, effectiveFilePath) }
-            : await this.readResolvedFileBuffer(resolvedPath, effectiveFilePath, undefined, !!observer)
+            : await this.readResolvedFileBuffer(resolvedPath, effectiveFilePath, undefined, {
+                history: !!observer
+              })
           const { buffer } = snapshot
           const ext = path.extname(managedCapability?.filePath ?? resolvedPath).toLowerCase()
           const encoding = this.detectEncoding(buffer, ext)
@@ -5813,7 +5838,7 @@ export class LocalSandbox
                 return { error: "文件编辑已取消。" }
               }
               const pending = await this.writeFileEncoded(
-                resolvedPath, encoded, capture, capture ? { ...snapshot, encoding } : undefined
+                resolvedPath, encoded, capture, { ...snapshot, encoding }
               )
               evidence = pending.evidence
               await this.recordReadTime(resolvedPath)
@@ -6121,7 +6146,7 @@ export class LocalSandbox
             fp,
             fp,
             maxBytes,
-            false,
+            undefined,
             scanSignal
           )
           scanSignal.throwIfAborted()

@@ -1,6 +1,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
-import { AsyncRWLock } from "./async-lock"
+import { AsyncRWLock, logSlowGrant } from "./async-lock"
 import { waitForAbort } from "../utils/wait-for-abort"
 
 type Access = "read" | "write"
@@ -23,7 +23,8 @@ export class WorkspaceExecutionLockUnavailableError extends Error {
 
 /** One budget up to the first side effect. Never race an operation or revoke a held lock. */
 export class WorkspaceAdmission {
-  private readonly deadline = performance.now() + WORKSPACE_ADMISSION_MS
+  private stageStarted = performance.now()
+  private readonly deadline = this.stageStarted + WORKSPACE_ADMISSION_MS
   private readonly controller = new AbortController()
   readonly signal: AbortSignal
   private readonly timer: ReturnType<typeof setTimeout>
@@ -47,11 +48,13 @@ export class WorkspaceAdmission {
     this.signal.throwIfAborted()
     if (performance.now() >= this.deadline)
       throw new WorkspaceExecutionLockUnavailableError(this.stage)
+    logSlowGrant(this.stage, this.stageStarted)
+    this.stageStarted = performance.now()
   }
 
   async lookup<T>(read: () => Promise<T>): Promise<T> {
-    this.stage = "identity"
     this.check()
+    this.stage = "identity"
     const result = await waitForAbort(read(), this.signal)
     this.check()
     return result
@@ -286,6 +289,26 @@ async function withLock<T>(
   }
 }
 
+// A non-blocking monitor can use an idle lock, but must not get stuck resolving
+// the workspace. Positive polling budgets include this asynchronous lookup.
+async function monitorWorkspaceKey(workspace: string, deadline: number, owner?: AbortSignal) {
+  const now = performance.now()
+  const expires = deadline > now ? deadline : now + 1_000
+  const controller = new AbortController()
+  const signal = owner ? AbortSignal.any([controller.signal, owner]) : controller.signal
+  const timer = setTimeout(
+    () => controller.abort(new WorkspaceExecutionLockUnavailableError("identity")),
+    Math.ceil(expires - now)
+  )
+  try {
+    const key = await waitForAbort(getWorkspaceExecutionKey(workspace), signal)
+    if (performance.now() >= expires) throw new WorkspaceExecutionLockUnavailableError("identity")
+    return key
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function withWorkspaceAccess<T>(
   workspace: string,
   access: WorkspaceAccess,
@@ -305,7 +328,11 @@ async function withWorkspaceAccess<T>(
   }
 ): Promise<T> {
   signal?.throwIfAborted()
-  const key = admission ? await admission.lookup(() => readKey(workspace)) : await readKey(workspace)
+  const key = admission
+    ? await admission.lookup(() => readKey(workspace))
+    : deadline !== undefined
+      ? await monitorWorkspaceKey(workspace, deadline, signal)
+      : await readKey(workspace)
   const queueSignal = admission ? admission.enterWorkspace() : signal
   let entry = workspaceLocks.get(key)
   if (!entry) {
@@ -326,12 +353,12 @@ export async function withWorkspaceExecution<T>(
   access: Access | "search",
   operation: () => Promise<T>,
   signal?: AbortSignal,
-  /** Monotonic deadline for queued admission. A free lock can still be acquired. */
+  /** Monitor deadline. Zero remaining queue time still allows an idle lock. */
   deadline?: number | WorkspaceAdmission,
   onAcquired?: (workspaceKey: string) => void,
   handoff?: AbortSignal
 ): Promise<T> {
-  // Monitor snapshots have their own queue-only deadline, including zero when idle.
+  // Monitor snapshots retain their own deadline, including zero when idle.
   const admission =
     typeof deadline === "number" ? undefined : (deadline ?? new WorkspaceAdmission(signal))
   try {

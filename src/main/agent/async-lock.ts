@@ -1,5 +1,11 @@
 type Waiter = { grant: () => void }
 
+/** Static admission labels only. Never log resource keys or tool arguments. */
+export function logSlowGrant(stage: string, started: number): void {
+  const waitedMs = Math.round(performance.now() - started)
+  if (waitedMs >= 5_000) console.warn("[Admission] slow grant", { stage, waitedMs })
+}
+
 /** Queue a permit request without retaining cancelled callers or abort listeners. */
 function enqueueWaiter(
   queue: Waiter[],

@@ -14,6 +14,25 @@ afterEach(() => {
 })
 
 describe("tool admission lifecycle", () => {
+  it("reports a slow grant without counting time inside the tool", async () => {
+    vi.useFakeTimers()
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {})
+    const lock = new AsyncRWLock()
+    const release = await lock.take("write")
+    try {
+      const task = runAdmittedTool(lock, "read", async () => {
+        await vi.advanceTimersByTimeAsync(12_000)
+      })
+      await vi.advanceTimersByTimeAsync(5_100)
+      release()
+      await task
+      expect(log.mock.calls).toEqual([["[Admission] slow grant", { stage: "tool", waitedMs: 5100 }]])
+    } finally {
+      release()
+      log.mockRestore()
+    }
+  })
+
   const approval: ApprovalRequest = {
     id: "shell",
     operation: "execute",

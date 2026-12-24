@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import type { ApprovalRequest } from "../types"
-import type { AsyncRWLock } from "./async-lock"
+import { logSlowGrant, type AsyncRWLock } from "./async-lock"
 
 export const TOOL_QUEUE_WAIT_MS = 90_000
 export const userInputTools = new WeakSet<object>()
@@ -34,6 +34,7 @@ function admission(stage: ToolQueueBusy["stage"], owner?: AbortSignal) {
     check() {
       if (performance.now() - started >= TOOL_QUEUE_WAIT_MS) expire()
       signal.throwIfAborted()
+      logSlowGrant(stage, started)
     }
   }
 }

@@ -48,6 +48,24 @@ afterEach(async () => {
 })
 
 describe("shared file resources", () => {
+  it("reports only the slow identity lookup, without the target or the operation duration", async () => {
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    const admission = new WorkspaceAdmission()
+    try {
+      await admission.lookup(async () => {
+        await vi.advanceTimersByTimeAsync(6_000)
+        return "private file"
+      })
+      admission.dispose()
+      await vi.advanceTimersByTimeAsync(20_000)
+      admission.dispose()
+      expect(warn.mock.calls).toEqual([["[Admission] slow grant", { stage: "identity", waitedMs: 6000 }]])
+    } finally {
+      admission.dispose()
+    }
+  })
+
   it("hands off an exclusive command without trapping reads behind a queued writer", async () => {
     const root = await fixture()
     const file = join(root, "file")
@@ -480,6 +498,36 @@ describe("shared file resources", () => {
     })
     release.resolve()
     await Promise.all([command, file])
+  })
+
+  it.each(["abort", "timeout", "poll"])("bounds monitor identity lookup on %s", async mode => {
+    const root = await fixture()
+    const controller = new AbortController()
+    const stalled = deferred()
+    const operation = vi.fn(async () => undefined)
+    const original = fsPromises.realpath
+    vi.spyOn(fsPromises, "realpath").mockImplementationOnce(async value => {
+      await stalled.promise
+      return original(value)
+    })
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+    try {
+      const deadline = performance.now() + (mode === "poll" ? 0 : 50)
+      const pending = withWorkspaceExecution(root, "write", operation, controller.signal, deadline)
+        .catch(error => error)
+      if (mode === "abort") controller.abort(new Error("cancel monitor"))
+      else await vi.advanceTimersByTimeAsync(mode === "poll" ? 1_000 : 50)
+      const result = await Promise.race([
+        pending,
+        new Promise(resolve => setImmediate(() => resolve("still waiting")))
+      ])
+      if (mode === "abort") expect(result).toBe(controller.signal.reason)
+      else expect(result).toMatchObject({ stage: "identity" })
+    } finally {
+      stalled.resolve()
+    }
+    await withWorkspaceExecution(root, "write", async () => {}, undefined, 0)
+    expect(operation).not.toHaveBeenCalled()
   })
 
   it("limits queued workspace admission and never runs expired work after release", async () => {
