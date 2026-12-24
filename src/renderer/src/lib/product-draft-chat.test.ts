@@ -275,8 +275,8 @@ describe("product draft chat", () => {
     await evaluate<() => Promise<void>>(refresh, { ...bindings, manifestLoading: true })()
     await evaluate<() => Promise<void>>(refresh, { ...bindings, statusRefreshingRef: { current: true } })()
     expect(reload).toHaveBeenCalledOnce()
-    const header = readFileSync(file, "utf8").split('aria-live="polite">{productStatus}')[1].split("{threadId ?")[0]
-    expect(header.match(/variant="link"/g)).toHaveLength(4)
+    const header = readFileSync(file, "utf8").split('{requirement.creationEntry === "draft" && <div className="ml-auto')[1].split("{threadId ?")[0]
+    expect(header.match(/variant="link"/g)).toHaveLength(5)
     expect(header).toMatch(/variant="outline"[^>]+aria-expanded=\{draftArtifactsOpen\}/)
     expect(header).not.toContain('aria-label="刷新状态"')
     expect(header).toContain("onRefresh={handleRefreshStatus}")
@@ -305,16 +305,21 @@ describe("product draft chat", () => {
     expect(resolveRequirementWorkbenchSlashSkill).toHaveBeenCalledOnce()
   })
 
-  it("keeps development and design available after publication, hiding only the publish action", () => {
+  it("replaces the publish action with the requirement detail link after publication", () => {
     const file = root + "requirement/RequirementConversationView.tsx"
     const completion = readFileSync(file, "utf8")
     expect(completion).toContain('status === "generated" || status === "published"')
     const component = readFileSync(file, "utf8")
     expect(component).toContain('{!conversationLoading && prdGenerationCompleted && <>')
-    expect(component).toContain('{!requirementSpacePublished && <Button')
+    expect(component).toContain('{requirementSpacePublished ? (')
+    expect(component).toContain('requirementSpaceManifest?.prd.prDetailUrl?.trim()')
+    expect(component).toContain('window.electron.openExternal(url)')
+    expect(component).toContain('查看需求详情')
     expect(component).toContain("onClick={handlePublishToRequirementSpace}")
     expect(component).toContain("onClick={startRequirementDevelopment}")
     expect(component).toContain("onClick={startDraftRequirementDesign}")
+    expect(component).toContain('{hasDevelopmentSession ? "继续开发" : "去开发"}')
+    expect(component).toContain('{hasDraftDesignSession ? "继续设计" : "去设计"}')
   })
 
   it("shows reset actions only for associated sessions that actually exist", async () => {
@@ -338,7 +343,7 @@ describe("product draft chat", () => {
     expect(get.mock.calls).toEqual([["dev-1"], ["dev-1"]])
     const header = readFileSync(root + "requirement/RequirementConversationView.tsx", "utf8")
     expect(header).not.toContain('title="刷新状态" aria-label="刷新状态"')
-    expect(header).toContain('requirement.creationEntry === "draft" && <span')
+    expect(header).not.toContain('aria-live="polite">{productStatus}')
     expect(header).toContain("onRefresh={handleRefreshStatus} onResetDevelopment={resetRequirementDevelopment} onResetDesign={clearPrototypeDesign}")
     expect(readFileSync(file, "utf8")).toContain('aria-label="更多操作"')
   })

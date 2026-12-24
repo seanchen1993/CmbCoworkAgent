@@ -5,7 +5,7 @@ import type {
   RequirementDesignSourceStatusResult
 } from "../../../../shared/requirement-design-source"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Bot, Check, Code2, FileText, FolderOpen, Palette, PanelRightOpen, Pencil, Upload, X } from "lucide-react"
+import { Bot, Check, Code2, Eye, FileText, FolderOpen, Palette, PanelRightOpen, Pencil, Upload, X } from "lucide-react"
 import { getDisplayThreadTitle } from "../../../../shared/thread-search-scope"
 import { toast } from "sonner"
 import { ChatContainer } from "@/components/chat/ChatContainer"
@@ -209,6 +209,12 @@ function RequirementConversationSession({
       : (requirement.threadIds[0] ?? null)
   const isUnrestrictedDraftChat = useAppStore((state) =>
     state.threads.some((thread) => thread.thread_id === threadId && thread.metadata?.requirementSkillPolicy === "all")
+  )
+  const hasDevelopmentSession = useAppStore((state) =>
+    resolveRequirementDevelopmentThreadId(
+      requirement,
+      findRequirementDevelopmentThreads(requirement.id, state.threads)
+    ) !== null
   )
   const assignedSystem = getAssignedRequirementSystem(requirement)
   const threadHeaderTitle = useAppStore(state => {
@@ -468,7 +474,7 @@ function RequirementConversationSession({
     manifestBelongsToCurrentThread && isRequirementSpacePublished(requirementSpaceManifest)
   const hasDraftMarkdown = workspaceFiles.some((file) => !file.is_dir && /\.md$/i.test(file.path))
   const hasManifest = workspaceFiles.some((file) => !file.is_dir && /(?:^|\/)prd-manifest\.json$/i.test(file.path))
-  const productStatus = requirementSpacePublished ? "已发布" : prdGenerationCompleted ? "已规范" : conversationLoading ? "整理中" : hasDraftMarkdown && !hasManifest ? "草稿" : "草稿中"
+  const productStatus = prdGenerationCompleted ? "已规范" : conversationLoading ? "整理中" : hasDraftMarkdown && !hasManifest ? "草稿" : "草稿中"
   const queuePrdGeneration = async (): Promise<void> => {
     if (!threadId || !threadActions || prdGenerationPendingRef.current || conversationLoading) return
     const isQueued = () => getThreadState(threadId).queuedMessages.some(
@@ -700,6 +706,11 @@ function RequirementConversationSession({
       htmlFile: existing?.htmlFile
     })
   }
+  const draftWorkspacePath = threadWorkspacePath ?? requirement.requirementPath
+  const hasDraftDesignSession = listAllRequirementDesignEntries(requirement.id).some(
+    entry => entry.noSyncToRequirement && !entry.requirementFilePath &&
+      entry.workspacePath === draftWorkspacePath && entry.previewThreadId === (threadId ?? undefined)
+  )
   const startBatchPrototypeDesign = useCallback(
     async (
       functionInfos: RequirementPrdManifest["functions"],
@@ -1355,7 +1366,6 @@ function RequirementConversationSession({
                   {threadId && <IconPopoverButton icon={<Pencil className="size-3.5" />} aria-label="编辑需求名称" popoverContent="编辑需求名称"
                     className="size-6 shrink-0 rounded-sm p-0" disabled={titleSaving} onClick={() => setTitleEdit({ threadId, value: showPrdPanel ? requirement.title : threadHeaderTitle })} />}
                 </>}
-                {requirement.creationEntry === "draft" && <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10px]" aria-live="polite">{productStatus}</span>}
               </div>
               {showPrdPanel && rightPanelCollapsed && <Button type="button" size="icon-sm" variant="ghost" title="展开右侧面板" aria-label="展开右侧面板" onClick={() => setRightPanelCollapsed(false)}>
                 <PanelRightOpen className="size-3.5" />
@@ -1365,9 +1375,16 @@ function RequirementConversationSession({
                   onClick={() => setDraftArtifactsOpen(open => !open)}><FolderOpen className="size-3.5" />查看产物</Button>}
                 {!conversationLoading && productStatus === "草稿" && <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={() => void queuePrdGeneration().catch((error) => toast.error(error instanceof Error ? error.message : "生成规范 PRD 失败"))}><FileText className="size-3.5" />生成规范 PRD</Button>}
                 {!conversationLoading && prdGenerationCompleted && <>
-                  {!requirementSpacePublished && <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={handlePublishToRequirementSpace}><Upload className="size-3.5" />发布到需求空间 3.0</Button>}
-                  <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={startRequirementDevelopment}><Code2 className="size-3.5" />去开发</Button>
-                  <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={startDraftRequirementDesign}><Palette className="size-3.5" />去设计</Button>
+                  {requirementSpacePublished ? (
+                    <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0"
+                      disabled={!requirementSpaceManifest?.prd.prDetailUrl?.trim()}
+                      onClick={() => {
+                        const url = requirementSpaceManifest?.prd.prDetailUrl?.trim()
+                        if (url) void window.electron.openExternal(url)
+                      }}><Eye className="size-3.5" />查看需求详情</Button>
+                  ) : <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={handlePublishToRequirementSpace}><Upload className="size-3.5" />发布到需求空间 3.0</Button>}
+                  <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={startRequirementDevelopment}><Code2 className="size-3.5" />{hasDevelopmentSession ? "继续开发" : "去开发"}</Button>
+                  <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" onClick={startDraftRequirementDesign}><Palette className="size-3.5" />{hasDraftDesignSession ? "继续设计" : "去设计"}</Button>
                 </>}
                 <DraftRequirementMoreActions requirement={requirement} manifest={requirementSpaceManifest}
                   refreshing={statusRefreshing || manifestLoading} canRefresh={Boolean(threadId)}
