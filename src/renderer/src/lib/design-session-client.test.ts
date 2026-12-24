@@ -731,19 +731,42 @@ describe("design workspace navigation", () => {
   })
 
   it("preserves a window-local draft and clamps sidebar preferences while focusing search", async () => {
-    const { useDesignWorkspaceController: workspace, guardDesignNavigation } = await import("../components/design/use-design-workspace-controller")
-    const { target, setWidth, setCollapsed, focusDesignSearch } = workspace.getState()
-    expect(target.kind).toBe("draft")
-    if (target.kind !== "draft") throw new Error("expected draft")
-    target.draft.state.inputValue = "未发送"
-    setWidth(100)
-    expect(workspace.getState().designSidebarWidth).toBe(220)
-    setWidth(500)
-    setCollapsed(true)
-    focusDesignSearch()
-    expect(workspace.getState()).toMatchObject({ designSidebarWidth: 420, designSidebarCollapsed: false, searchFocus: 1 })
-    await guardDesignNavigation(() => {})
-    expect(workspace.getState().target).toBe(target)
-    expect(target.draft.state.inputValue).toBe("未发送")
+    const storage = new Map<string, string>()
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key)
+    })
+    try {
+      const { useDesignWorkspaceController: workspace, guardDesignNavigation } = await import(
+        "../components/design/use-design-workspace-controller"
+      )
+      const { target, setWidth, setCollapsed, focusDesignSearch } = workspace.getState()
+      expect(target.kind).toBe("draft")
+      if (target.kind !== "draft") throw new Error("expected draft")
+      target.draft.state.inputValue = "未发送"
+      setWidth(100)
+      expect(workspace.getState().designSidebarWidth).toBe(220)
+      setWidth(500)
+      setCollapsed(true)
+      expect(localStorage.getItem("design_sidebar_collapsed_v1")).toBe("true")
+      expect(workspace.getState().designSidebarCollapsed).toBe(true)
+      focusDesignSearch()
+      expect(workspace.getState()).toMatchObject({
+        designSidebarWidth: 420,
+        designSidebarCollapsed: false,
+        searchFocus: 1
+      })
+      expect(localStorage.getItem("design_sidebar_collapsed_v1")).toBe("false")
+      setCollapsed(true)
+      expect(workspace.getState().designSidebarCollapsed).toBe(true)
+      expect(target.draft.state.inputValue).toBe("未发送")
+      setCollapsed(false)
+      await guardDesignNavigation(() => {})
+      expect(workspace.getState().target).toBe(target)
+      expect(target.draft.state.inputValue).toBe("未发送")
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

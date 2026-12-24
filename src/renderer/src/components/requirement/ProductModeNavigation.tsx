@@ -2,6 +2,7 @@ import { cn } from "@/lib/utils"
 import { ArrowUpRight, BookOpen, Check, ChevronDown, Search, Sparkles } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { DesignTitlebarControls } from "@/components/design/DesignTitlebarControls"
 import { useRequirementStore } from "./requirement-store"
 import {
   REQUIREMENT_PERSONA_SELECT_EVENT,
@@ -65,7 +66,7 @@ export function ProductModeNavigation({
   }
 
   return (
-    <div className={cn("flex shrink-0 items-center gap-2 px-5 lg:px-7", activeTab === "design" ? "h-11 border-b" : "flex-wrap pt-3")}>
+    <div data-testid="product-mode-navigation" className={cn("flex shrink-0 items-center gap-2 px-5 lg:px-7", activeTab === "design" ? "h-11 border-b" : "flex-wrap pt-3")}>
       <div className="flex h-8 items-stretch gap-5 border-b border-border/70">
         {[
           { value: "requirements" as const, label: "需求特性" },
@@ -87,6 +88,7 @@ export function ProductModeNavigation({
           </button>
         ))}
       </div>
+      {activeTab === "design" && <DesignTitlebarControls className="ml-3" />}
       {activeTab === "requirements" && showSystemSelect && (
         <Popover
           open={systemSelectOpen}

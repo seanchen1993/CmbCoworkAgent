@@ -85,10 +85,9 @@ export function DesignStartActions({
         title="直接打开矢量画板绘制，无需提示词">
         <PenTool size={14} />{canvasBusy ? "正在打开画布…" : "新建空白画布"}
       </button>
-      {vector ? <>
-        <ContextCard icon={<Figma size={14} />} label="导入 .fig" onClick={onImportFig} disabled={busy} />
-        <ContextCard icon={<Archive size={14} />} label="导入 Pixso" onClick={onImportPixso} disabled={busy} />
-      </> : <ContextCard icon={<LayoutTemplate size={14} />} label={templateSelected ? "更换模板" : "选择模板"}
+      <ContextCard icon={<Figma size={14} />} label="导入 .fig" onClick={onImportFig} disabled={busy} />
+      <ContextCard icon={<Archive size={14} />} label="导入 Pixso" onClick={onImportPixso} disabled={busy} />
+      {!vector && <ContextCard icon={<LayoutTemplate size={14} />} label={templateSelected ? "更换模板" : "选择模板"}
         onClick={onSelectTemplate} disabled={busy || templateDisabled} />}
       <ContextCard icon={<Globe size={14} />} label={vector ? "从网页导入画板" : "从网页导入"} onClick={onImportUrl} disabled={busy} />
       <ContextCard icon={<FileCode2 size={14} />} label={vector ? "HTML / ZIP 转画板" : "导入 HTML / ZIP"} onClick={onImportHtml} disabled={busy} />

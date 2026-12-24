@@ -35,7 +35,6 @@ export interface DesignDraftState {
   state: TabState
   settings: DesignSessionSettings
   workspaceParentPath?: string
-  mode: "new" | "existing"
   selection: NamespaceTreeSelection | null
   dirty: boolean
   candidateId?: string
@@ -84,7 +83,6 @@ export function createDesignDraft(
     state,
     workspaceParentPath: group?.defaultWorkspaceParentPath ?? undefined,
     settings: { ...DEFAULT_DESIGN_SESSION_SETTINGS },
-    mode: "new",
     selection: null,
     dirty: !!systemId
   }

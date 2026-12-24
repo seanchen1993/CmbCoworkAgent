@@ -482,7 +482,16 @@ try {
   await page.getByRole("button", { name: "进入新建设计", exact: true }).click()
   const draft = page.getByTestId("design-draft")
   const draftFile = draft.getByText("需求规格.md", { exact: true })
-  const openMarket = (): Promise<void> => page.locator("header").getByRole("button", { name: "设计市场", exact: true }).click()
+  const openMarket = async (): Promise<void> => {
+    const header = page.locator("header").first()
+    const systemEntry = header.getByRole("button", { name: /^(选择设计系统：|设计系统库$)/ }).first()
+    assert.equal(await header.getByRole("button", { name: "设计市场", exact: true }).count(), 0)
+    await systemEntry.click()
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "浏览设计市场", exact: true })
+      .click()
+  }
   await page.getByRole("button", { name: "设计设置" }).click()
   await page.getByRole("button", { name: "上传需求文件", exact: true }).click()
   await draftFile.waitFor()
@@ -496,7 +505,7 @@ try {
 
   await draftFile.waitFor()
   const v120Local = localStore.listAllSystemInfos().find((s) => s.marketVersion === "1.2.0")!
-  const systemPicker = page.getByRole("button", { name: /^更换设计风格：/ })
+  const systemPicker = page.getByRole("button", { name: /^选择设计系统：/ })
   await systemPicker.click()
   await page.locator("#design-system-tab-market").click()
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
@@ -579,7 +588,7 @@ try {
   })
   await overlay.getByRole("button", { name: "用此系统新建设计", exact: true }).click()
   await draft.waitFor()
-  await page.getByRole("button", { name: "更换设计风格：企业工作台" }).waitFor()
+  await page.getByRole("button", { name: "选择设计系统：企业工作台" }).waitFor()
   await page.waitForFunction(() => Reflect.get(window, "pendingMarketCreate")() === null)
   const marketDraft = await page.evaluate(() => Reflect.get(window, "workspaceTarget")().draft)
   assert.equal(marketDraft.groupId, null)
@@ -601,7 +610,7 @@ try {
   await page.getByRole("button", { name: "确认卸载", exact: true }).click()
   await overlayV120Row.waitFor({ state: "detached" })
   await page.getByRole("button", { name: "返回新建设计", exact: true }).first().click()
-  await page.getByRole("button", { name: "更换设计风格：未选择" }).waitFor()
+  await page.getByRole("button", { name: "选择设计系统：未选择" }).waitFor()
   assert.equal(await page.evaluate(() => Reflect.get(window, "workspaceTarget")().draft.draftId), marketDraft.draftId)
 
   // Scenario 6: App-market 3-state UI (下载 -> 卸载 -> 可更新至 + 更新 + 卸载) on Home, Detail & Downloaded

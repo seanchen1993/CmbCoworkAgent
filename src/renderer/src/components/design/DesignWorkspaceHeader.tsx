@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { Children, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { ChevronDown } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import {
@@ -9,39 +9,6 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { openDesignGroup } from "./use-design-workspace-controller"
 import type { DesignGroupMeta } from "./types"
-
-export function DesignImportMenu({
-  disabled,
-  web,
-  html,
-  fig,
-  pixso,
-  canvas
-}: {
-  disabled: boolean
-  web: () => void
-  html: () => void
-  fig: () => void
-  pixso: () => void
-  canvas: () => void
-}) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <button type="button" className="design-chrome-control" disabled={disabled}>
-          导入 <ChevronDown size={14} />
-        </button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
-        <DropdownMenuItem onSelect={web}>从网页导入</DropdownMenuItem>
-        <DropdownMenuItem onSelect={html}>导入 HTML / ZIP</DropdownMenuItem>
-        <DropdownMenuItem onSelect={fig}>导入 Figma .fig</DropdownMenuItem>
-        <DropdownMenuItem onSelect={pixso}>导入 Pixso</DropdownMenuItem>
-        <DropdownMenuItem onSelect={canvas}>新建空白画布</DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
-}
 
 export function CanvasInsertMenu({
   disabled,
@@ -93,52 +60,42 @@ export function DesignWorkspaceHeader({
   context,
   children,
   onLibrary,
-  onMarket,
   session
 }: {
   session?: boolean
-  title: ReactNode
+  title?: ReactNode
   parent?: DesignGroupMeta
   primary?: ReactNode
   context?: ReactNode
   children?: ReactNode
-  onLibrary: () => void
-  onMarket: () => void
+  onLibrary?: () => void
 }) {
   const bar = useRef<HTMLElement>(null)
   const [width, setWidth] = useState(0)
-  const compact = width < (session ? 1050 : context ? 820 : 600)
-  const hideContext = width < 700
+  const hideContext = width > 0 && width < 700
+  const hasChildren = Children.toArray(children).length > 0
+  const hasOverflow = hasChildren || Boolean(onLibrary) || Boolean(hideContext && context)
+  const compact = hasOverflow && width > 0 && width < (session ? 1050 : context ? 820 : 600)
   const [open, setOpen] = useState(false)
   useLayoutEffect(() => {
+    const el = bar.current!
+    setWidth(el.getBoundingClientRect().width)
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
-    observer.observe(bar.current!)
+    observer.observe(el)
     return () => observer.disconnect()
   }, [])
-  const library = (
-    <>
-      <button
-        type="button"
-        className="design-chrome-control"
-        onClick={() => {
-          setOpen(false)
-          onLibrary()
-        }}
-      >
-        设计系统库
-      </button>
-      <button
-        type="button"
-        className="design-chrome-control"
-        onClick={() => {
-          setOpen(false)
-          onMarket()
-        }}
-      >
-        设计市场
-      </button>
-    </>
-  )
+  const library = onLibrary ? (
+    <button
+      type="button"
+      className="design-chrome-control"
+      onClick={() => {
+        setOpen(false)
+        onLibrary()
+      }}
+    >
+      设计系统库
+    </button>
+  ) : null
   return (
     <header
       ref={bar}
@@ -153,7 +110,7 @@ export function DesignWorkspaceHeader({
             >
               {parent.title}
             </button>
-            <span>/</span>
+            {title && <span>/</span>}
           </>
         )}
         {title}
@@ -173,18 +130,21 @@ export function DesignWorkspaceHeader({
             align="end"
             data-cmb-canvas-popover
             className="flex max-h-[70vh] w-72 flex-wrap gap-2 overflow-auto"
+            onClick={(event) => {
+              if ((event.target as HTMLElement).closest("button")) setOpen(false)
+            }}
           >
-            {hideContext && context}
-            {children}
+            {hideContext && context && <div className="contents">{context}</div>}
+            {hasChildren && children}
             {library}
           </PopoverContent>
         </Popover>
-      ) : (
+      ) : hasChildren || library ? (
         <div className="flex shrink-0 items-center gap-1 whitespace-nowrap">
-          {children}
+          {hasChildren && children}
           {library}
         </div>
-      )}
+      ) : null}
     </header>
   )
 }

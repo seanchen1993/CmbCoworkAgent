@@ -119,6 +119,7 @@ export function DesignSidebar({
   )
   return (
     <aside
+      id="design-sidebar"
       aria-label="设计侧栏"
       style={{ width: designSidebarWidth }}
       className={`min-h-0 shrink-0 flex-col border-r border-border bg-sidebar text-sidebar-foreground ${designSidebarCollapsed ? "hidden" : "flex"}`}

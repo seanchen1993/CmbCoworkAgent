@@ -13,7 +13,6 @@ const bundle = await build({
     contents: `
       import { createRoot } from "react-dom/client"
       import { installWorkspaceApi } from "./tests/support/design-workspace-api"
-      import { DesignTitlebarControls } from "@/components/design/DesignTitlebarControls"
       import { useDesignWorkspaceController } from "@/components/design/use-design-workspace-controller"
       import { ThreadSearchDialog } from "@/components/search/ThreadSearchDialog"
       import { ProductModeView } from "@/components/requirement/ProductModeView"
@@ -26,7 +25,7 @@ const bundle = await build({
         const active = useProductModeController(s => s.activeModeTab === "design")
         const focus = useDesignWorkspaceController(s => s.focusDesignSearch)
         return <div className="flex h-screen flex-col">
-          <div className="flex h-9">{active && <DesignTitlebarControls className="h-9" />}</div>
+          <div className="flex h-9" />
           <ThreadSearchDialog activateChat={() => {}} focusDesignSearch={active ? focus : undefined} />
           <ProductModeView />
         </div>
@@ -93,6 +92,7 @@ try {
   const input = draft.locator("textarea")
   const workspace = page.getByTestId("design-workspace")
   const side = page.getByRole("complementary", { name: "设计侧栏" })
+  const resize = page.getByRole("separator", { name: "调整设计侧栏宽度" })
   const search = side.getByRole("searchbox")
   const host = page.getByTestId("design-canvas-host")
   const actions = draft.getByRole("group", { name: "设计开始方式" })
@@ -105,11 +105,40 @@ try {
       () => document.activeElement?.getAttribute("aria-label") === "搜索设计"
     )
   }
+  const navigation = page.getByTestId("product-mode-navigation")
+  const requirementsTab = button("需求特性")
+  const designTab = button("原型设计")
+  const collapse = button("折叠设计侧栏")
+  await navigation.waitFor()
+  await collapse.waitFor()
+  const tabBox = await designTab.boundingBox()
+  const toggleBox = await collapse.boundingBox()
+  assert.ok(tabBox && toggleBox)
+  assert.ok(toggleBox.x > tabBox.x + tabBox.width)
+  assert.ok(toggleBox.x < (page.viewportSize()?.width ?? 0) / 2)
+  assert.equal(await collapse.getAttribute("aria-controls"), "design-sidebar")
+  assert.equal(await collapse.getAttribute("aria-expanded"), "true")
+  const requirementsTabX = (await requirementsTab.boundingBox())?.x
+  await collapse.click()
+  await side.waitFor({ state: "hidden" })
+  await button("展开设计侧栏").waitFor()
+  assert.equal(
+    await page.evaluate(() => document.activeElement?.getAttribute("aria-label")),
+    "展开设计侧栏"
+  )
+  await button("展开设计侧栏").click()
   await draft.waitFor()
+  const draftHeader = page.locator("header").first()
+  assert.equal(await draftHeader.getByRole("button", { name: "导入", exact: true }).count(), 0)
+  assert.equal(await draftHeader.getByRole("button", { name: "设计市场", exact: true }).count(), 0)
+  assert.equal(await draftHeader.getByRole("button", { name: "设计系统库", exact: true }).count(), 0)
+  await page.getByRole("button", { name: "设计设置", exact: true }).click()
+  assert.equal(await page.getByRole("radio").count(), 0)
+  assert.equal(await page.getByText("设计方式", { exact: true }).count(), 0)
+  await page.keyboard.press("Escape")
   assert.equal((await side.boundingBox())?.width, 280)
-  const resize = page.getByRole("separator", { name: "调整设计侧栏宽度" })
   const toolbar = side.getByRole("group", { name: "设计操作" })
-  const checkWidths = async () => {
+  const checkWidths = async (): Promise<void> => {
     for (const [key, width] of [
       ["End", 420],
       ["Home", 220],
@@ -143,6 +172,7 @@ try {
   for (const shortcut of ["Control+Shift+f", "Meta+Shift+f", ""]) {
     await button("折叠设计侧栏").click()
     await side.waitFor({ state: "hidden" })
+    await resize.waitFor({ state: "hidden" })
     if (shortcut) await page.keyboard.press(shortcut)
     else await button("搜索设计").click()
     await ensureFocus()
@@ -158,12 +188,14 @@ try {
   await button("矢量图").click()
   assert.equal(await input.inputValue(), "保留我的草稿")
   await file.waitFor()
-  await button("需求特性").click()
+  await requirementsTab.click()
   await page.getByText("需求列表夹具").waitFor()
+  assert.equal((await requirementsTab.boundingBox())?.x, requirementsTabX)
   assert.equal(await button("搜索设计").count(), 0)
   assert.equal(await button("折叠设计侧栏").count(), 0)
-  await button("原型设计").click()
+  await designTab.click()
   await file.waitFor()
+  assert.equal((await requirementsTab.boundingBox())?.x, requirementsTabX)
   assert.equal((await side.boundingBox())?.width, 300)
   assert.deepEqual(
     await page.evaluate(() => [
@@ -259,6 +291,12 @@ try {
   const parent = await createGroup("产品工作台")
   const groupId = await parent.getAttribute("data-design-group-id")
   await button("折叠设计侧栏").click()
+  await side.waitFor({ state: "hidden" })
+  await resize.waitFor({ state: "hidden" })
+  await button("展开设计侧栏").click()
+  await side.waitFor()
+  await workspace.getByRole("heading", { name: "产品工作台" }).waitFor()
+  await button("折叠设计侧栏").click()
   await button("搜索设计").click()
   await ensureFocus()
   await workspace.getByRole("heading", { name: "产品工作台" }).waitFor()
@@ -274,7 +312,7 @@ try {
   await workspace.getByRole("button", { name: "在分组中新建设计" }).click()
   await draft.waitFor()
   assert.equal(await button("矢量图").getAttribute("aria-pressed"), "true")
-  await button("更换设计风格：品牌规范").waitFor()
+  await button("选择设计系统：品牌规范").waitFor()
   await page.evaluate(() => {
     Reflect.get(window, "workspaceCalls").pause = true
   })
@@ -303,7 +341,10 @@ try {
     assert.equal(request.preferredModelId, "builtin:test")
   }
   assert.ok(grouped[0].initialSettings)
-  await page.locator("header").getByRole("button", { name: "产品工作台" }).click()
+  const groupedHeader = page.locator("header").first()
+  await groupedHeader.getByRole("button", { name: "产品工作台", exact: true }).waitFor()
+  assert.doesNotMatch(await groupedHeader.locator(":scope > div").first().innerText(), /\/\s*$/)
+  await groupedHeader.getByRole("button", { name: "产品工作台", exact: true }).click()
   await workspace.getByText(/2 项 ·/).waitFor()
   await checkWidths()
   const child = parent.locator("[data-design-session-id]").first()

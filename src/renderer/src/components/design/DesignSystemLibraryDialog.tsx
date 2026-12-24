@@ -54,7 +54,8 @@ export function DesignSystemLibraryDialog({
   onChanged,
   onSelect,
   onClose,
-  onBrowseMarket
+  onBrowseMarket,
+  onManage
 }: {
   systems: DesignSystemInfo[]
   mode: DesignSystemLibraryMode
@@ -64,6 +65,7 @@ export function DesignSystemLibraryDialog({
   onSelect: (system: DesignSystemInfo | null) => void
   onClose: () => void
   onBrowseMarket?: () => void
+  onManage?: () => void
 }) {
   const initial = systems.find((item) => item.id === initialId)
   const [group, setGroup] = useState<"builtin" | "market" | "user">(
@@ -1004,6 +1006,20 @@ export function DesignSystemLibraryDialog({
         </div>
 
         <DialogFooter className="shrink-0 flex-wrap gap-2 border-t border-border px-6 py-4">
+          {panel === "library" && mode === "inspect" && (
+            <>
+              {onManage && (
+                <Button variant="outline" onClick={onManage}>
+                  管理设计系统
+                </Button>
+              )}
+              {onBrowseMarket && (
+                <Button variant="outline" onClick={onBrowseMarket}>
+                  浏览设计市场
+                </Button>
+              )}
+            </>
+          )}
           {panel === "library" && mode === "select" && (
             <Button
               variant="ghost"

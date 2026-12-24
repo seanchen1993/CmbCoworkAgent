@@ -43,7 +43,6 @@ import { WorkerStreamPanel } from "@/components/chat/WorkerStreamPanel"
 import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { WorkflowAgentStreamPanel } from "@/components/chat/WorkflowAgentStreamPanel"
 import { ProductModeView } from "@/components/requirement/ProductModeView"
-import { DesignTitlebarControls } from "@/components/design/DesignTitlebarControls"
 import { guardDesignNavigation, useDesignWorkspaceController, useDesignMarketIntent } from "@/components/design/use-design-workspace-controller"
 import { activateDesignTab, openProductRequirementHistory, useProductModeController } from "@/components/requirement/useProductModeController"
 const BotsWorkspace = lazy(() => import("@/components/bots/BotsWorkspace").then(m => ({ default: m.BotsWorkspace })))
@@ -1132,7 +1131,6 @@ function App(): React.JSX.Element {
             className="flex flex-1 h-9 min-w-0 items-center"
             style={{ marginLeft: "var(--titlebar-inset-left, 0px)" }}
           >
-            {designActive && !showCustomizeView && <DesignTitlebarControls className={panelToggleBaseClass} />}
             {renderedMainView !== "design" && renderedMainView !== "bots" && !showCustomizeView && !isAgentFocusActive && (
               <div className="flex items-center gap-1">
                 <button

@@ -18,11 +18,15 @@ export function Fixture() {
   )
   const [systems, setSystems] = useState<DesignSystemInfo[]>([])
   const [selected, setSelected] = useState<string | null>(null)
+  const [dialogMode, setDialogMode] = useState<"inspect" | "manage">("inspect")
+  const [marketRequested, setMarketRequested] = useState(false)
   const inspect = async () => {
     const current = target()
     if (current.kind !== "draft") throw new Error("Expected a draft")
     setSystems(await window.api.design.listSystems())
     setSelected(current.draft.state.selectedDesignSystemId)
+    setDialogMode("inspect")
+    setMarketRequested(false)
   }
   return (
     <>
@@ -41,14 +45,19 @@ export function Fixture() {
         <DesignModeEntryView />
       </div>
       {selected && (
-        <DesignSystemLibraryDialog
-          systems={systems}
-          mode="inspect"
-          initialId={selected}
-          onChanged={async () => {}}
-          onSelect={() => {}}
-          onClose={() => setSelected(null)}
-        />
+        <>
+          <DesignSystemLibraryDialog
+            systems={systems}
+            mode={dialogMode}
+            initialId={selected}
+            onChanged={async () => {}}
+            onSelect={() => {}}
+            onBrowseMarket={() => setMarketRequested(true)}
+            onManage={() => setDialogMode("manage")}
+            onClose={() => setSelected(null)}
+          />
+          {marketRequested && <output data-testid="market-requested">浏览设计市场</output>}
+        </>
       )}
     </>
   )

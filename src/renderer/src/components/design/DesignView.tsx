@@ -20,7 +20,7 @@ import {
 import { DesignCanvasHost } from "./DesignCanvasHost"
 import { DesignCodegenEntry } from "./codegen/DesignCodegenEntry"
 import { blockDesignCanvas } from "@/lib/design-canvas-visibility"
-import { defaultImportTitle, validateDesignTitle } from "../../../../shared/design-title"
+import { defaultImportTitle } from "../../../../shared/design-title"
 import { canvasComposerPrompt } from "../../../../shared/canvas-composer"
 import {
   DESIGN_CONVERSION_HTML_MAX_BYTES,
@@ -70,7 +70,7 @@ import {
 } from "@/lib/requirement-design-entry"
 import { DesignDraftWorkspace, DesignDraftSettings } from "./DesignDraftWorkspace"
 import { DesignGroupOverview, GroupTitle } from "./DesignGroupOverview"
-import { CanvasInsertMenu, DesignImportMenu, DesignWorkspaceHeader } from "./DesignWorkspaceHeader"
+import { CanvasInsertMenu, DesignWorkspaceHeader } from "./DesignWorkspaceHeader"
 import type { DesignDirectory } from "./DesignSidebarItem"
 import { canUseCanvasAttachments } from "./can-use-canvas-attachments"
 import {
@@ -5046,10 +5046,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       return
     }
 
-    if (localDraft?.mode === "existing") {
-      showToast("增量设计请先导入已有页面，或在设计设置中切换到纯新增")
-      return
-    }
     if (
       localDraft &&
       draft.outputMode === "vector" &&
@@ -5579,11 +5575,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     ts.brief?.status === "pending" &&
     ["error", "cancelled", "interrupted"].includes(ts.generationState)
   const vectorConstraint = designVectorConstraint(ts)
-  const canSend =
-    Boolean(designComposerPrompt(ts, inputValue)) &&
-    !attachmentLoading &&
-    !creating &&
-    draft?.mode !== "existing"
+  const canSend = Boolean(designComposerPrompt(ts, inputValue)) && !attachmentLoading && !creating
   const showPageTemplate =
     !isVectorCanvas &&
     ts.outputMode !== "vector" &&
@@ -5603,13 +5595,15 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     sessionOpening ||
     browserImport.busy ||
     Boolean(conversionProgress)
-  const designSystemEditable = (isVectorCanvas || canChangeDesignSystem(ts)) && !actionBusy
-  const openSessionDesignSystem = () =>
+  const canEditDesignSystem = isVectorCanvas || canChangeDesignSystem(ts)
+  const openSessionDesignSystem = () => {
+    if (canEditDesignSystem && actionBusy) return
     setSystemLibrary({
-      mode: designSystemEditable ? "select" : "inspect",
+      mode: canEditDesignSystem ? "select" : selectedDesignSystem ? "inspect" : "manage",
       id: ts.selectedDesignSystemId,
       sessionId: currentSessionId ?? undefined
     })
+  }
   const composerId = currentSessionId ?? draft?.draftId ?? null
   const templatePickerOpen = Boolean(
     composerId && templatePickerSessionId === composerId && showPageTemplate && !actionBusy
@@ -5801,6 +5795,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       onBrowseMarket={() => {
         setSystemLibrary(null)
         setMarketOverlay({ open: true, initialSystemId: null })
+      }}
+      onManage={() => {
+        setSystemLibrary({ mode: "manage", id: systemLibrary.id })
       }}
       onSelect={(system) => {
         if (systemLibrary.mode !== "select") return
@@ -6454,8 +6451,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   }
 
   const headerActions = {
-    onLibrary: () => setSystemLibrary({ mode: "manage" }),
-    onMarket: () => setMarketOverlay({ open: true, initialSystemId: null })
+    onLibrary: () => setSystemLibrary({ mode: "manage" })
   }
   if (target.kind === "group") {
     if (!group) return <div>分组已删除</div>
@@ -6495,7 +6491,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     )
   }
   const imports = {
-    disabled: actionBusy,
     web: () => void openWebpageImport(),
     html: () => void handleImportHtmlFile(isDraft ? "draft" : "session"),
     fig: () => void stageOfflineFig(),
@@ -6507,15 +6502,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const displayPath = workspacePath ?? workspaceParentPath
   const composer = (
     <div className="design-composer-area">
-      {draft?.mode === "existing" && (
-        <div className="mb-3 flex items-center justify-center gap-2 text-xs text-muted-foreground">
-          增量设计请先导入已有页面
-          <DesignImportMenu {...imports} />
-          <button className="text-primary" onClick={() => updateDraft({ mode: "new" })}>
-            切换到纯新增
-          </button>
-        </div>
-      )}
       {(isGenerating || isAsking) && ts.liveOutput && (
         <DesignLiveOutput
           output={ts.liveOutput}
@@ -7074,6 +7060,28 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     </div>
   )
 
+  const sessionSourceBadge = currentSessionId && ts.sourceInfo ? (
+    <span
+      className="shrink-0"
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        padding: "3px 8px",
+        borderRadius: 999,
+        fontSize: 11,
+        fontWeight: 700,
+        color: "var(--foreground)",
+        background: "var(--background)",
+        border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))"
+      }}
+    >
+      {getSessionKindLabel(ts.sourceInfo.kind)}
+    </span>
+  ) : undefined
+  const hasHeaderActionGroup = Boolean(
+    (currentSessionId && !isVectorCanvas) || isVectorCanvas || ts.html.trim()
+  )
+
   return (
     <div style={{ ...S.root, minHeight: 0 }}>
       <CanvasFigImportModal
@@ -7186,70 +7194,43 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       <DesignWorkspaceHeader
         session={Boolean(currentSessionId)}
         parent={group}
-        title={
-          currentSessionId ? (
-            <>
-              <DesignSessionTitle
-                key={currentSessionId}
-                id={currentSessionId}
-                title={
-                  sessionIndex.find((session) => session.id === currentSessionId)?.title ?? "设计稿"
-                }
-                disabled={sessionOpening || Boolean(sessionLoadError)}
-              />
-              {ts.sourceInfo && (
-                <span
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    padding: "3px 8px",
-                    borderRadius: 999,
-                    fontSize: 11,
-                    fontWeight: 700,
-                    color: "var(--foreground)",
-                    background: "var(--background)",
-                    border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))"
-                  }}
-                >
-                  {getSessionKindLabel(ts.sourceInfo.kind)}
-                </span>
-              )}
-            </>
-          ) : (
-            <span className="truncate">新建设计</span>
-          )
-        }
-        {...headerActions}
+        title={currentSessionId ? sessionSourceBadge : <span className="truncate">新建设计</span>}
         context={
           <>
-            {(selectedDesignSystem || designSystemEditable) && (
+            {(isDraft || currentSessionId) && (
               <button
                 type="button"
                 className="design-chrome-control design-chrome-picker"
                 aria-haspopup="dialog"
                 aria-expanded={Boolean(systemLibrary?.sessionId === currentSessionId)}
                 aria-label={
-                  designSystemEditable
-                    ? `更换设计风格：${selectedDesignSystem?.name || "未选择"}`
-                    : `查看设计系统：${selectedDesignSystem?.name}`
+                  canEditDesignSystem
+                    ? `选择设计系统：${selectedDesignSystem?.name || "未选择"}`
+                    : selectedDesignSystem
+                      ? `查看设计系统：${selectedDesignSystem.name}`
+                      : "设计系统库"
                 }
                 onClick={openSessionDesignSystem}
+                disabled={canEditDesignSystem && actionBusy}
                 title={
-                  designSystemEditable
+                  canEditDesignSystem
                     ? isVectorCanvas
                       ? "选择画布设计系统"
-                      : "更换设计风格后将清除已选页面模板"
-                    : `设计系统: ${selectedDesignSystem?.path}`
+                      : "更换设计系统后将清除已选页面模板"
+                    : selectedDesignSystem
+                      ? `设计系统: ${selectedDesignSystem.path}`
+                      : "管理设计系统"
                 }
               >
                 <LayoutTemplate size={14} aria-hidden="true" />
                 <span className="design-chrome-picker-label">
-                  {selectedDesignSystem?.name || "选择设计风格"}
+                  {selectedDesignSystem?.name ||
+                    (canEditDesignSystem ? "选择设计系统" : "设计系统库")}
                   {selectedDesignSystem?.ownership === "user"
                     ? ` · v${selectedDesignSystem.version || 1}`
                     : ""}
                 </span>
-                {designSystemEditable && <ChevronDown size={12} aria-hidden="true" />}
+                {canEditDesignSystem && <ChevronDown size={12} aria-hidden="true" />}
               </button>
             )}
             <button
@@ -7297,17 +7278,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               {ts.pendingApproval ? " · 待审批" : isGenerating || isAsking ? " · 运行中" : ""}
             </button>
           ) : draft ? (
-            <>
-              <DesignImportMenu {...imports} />
-              <DesignDraftSettings
-                draft={draft}
-                update={updateDraft}
-                patch={(patch) => updateTs(activeTabId, patch)}
-                disabled={actionBusy}
-                upload={() => void handleDocAttach(false, true)}
-                imports={<DesignImportMenu {...imports} />}
-              />
-            </>
+            <DesignDraftSettings
+              draft={draft}
+              update={updateDraft}
+              patch={(patch) => updateTs(activeTabId, patch)}
+              disabled={actionBusy}
+              upload={() => void handleDocAttach(false, true)}
+            />
           ) : null
         }
       >
@@ -7354,34 +7331,36 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             </button>
           </div>
         )}
-        <div className="design-chrome-group">
-          {currentSessionId && !isVectorCanvas && (
-            <button
-              type="button"
-              className="design-chrome-control"
-              onClick={() => void handleExportDesign(ts)}
-              disabled={!ts.html.trim()}
-              title={ts.html.trim() ? "导出设计" : "生成设计后即可导出"}
-            >
-              Share
-            </button>
-          )}
-          {(isVectorCanvas || ts.html.trim()) && (
-            <button
-              type="button"
-              className="design-chrome-control"
-              disabled={
-                openingRequirement ||
-                actionBusy ||
-                Boolean(visibleDraft) ||
-                (isVectorCanvas && readyCanvasSession !== currentSessionId)
-              }
-              onClick={() => void openDesignToRequirement()}
-            >
-              {openingRequirement ? "正在保存…" : "生成需求"}
-            </button>
-          )}
-        </div>
+        {hasHeaderActionGroup && (
+          <div className="design-chrome-group">
+            {currentSessionId && !isVectorCanvas && (
+              <button
+                type="button"
+                className="design-chrome-control"
+                onClick={() => void handleExportDesign(ts)}
+                disabled={!ts.html.trim()}
+                title={ts.html.trim() ? "导出设计" : "生成设计后即可导出"}
+              >
+                Share
+              </button>
+            )}
+            {(isVectorCanvas || ts.html.trim()) && (
+              <button
+                type="button"
+                className="design-chrome-control"
+                disabled={
+                  openingRequirement ||
+                  actionBusy ||
+                  Boolean(visibleDraft) ||
+                  (isVectorCanvas && readyCanvasSession !== currentSessionId)
+                }
+                onClick={() => void openDesignToRequirement()}
+              >
+                {openingRequirement ? "正在保存…" : "生成需求"}
+              </button>
+            )}
+          </div>
+        )}
       </DesignWorkspaceHeader>
       {draft && groupId && !group && (
         <div className="flex shrink-0 items-center gap-3 border-b p-2 text-xs">
@@ -8655,108 +8634,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 // ─────────────────────────────────────────────────────────
 // Utility
 // ─────────────────────────────────────────────────────────
-
-function DesignSessionTitle({
-  id,
-  title,
-  disabled
-}: {
-  id: string
-  title: string
-  disabled: boolean
-}) {
-  const [draft, setDraft] = useState<{ value: string; expectedTitle: string } | null>(null)
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState("")
-  const renameButton = useRef<HTMLButtonElement>(null)
-  const returnFocus = useRef(false)
-  const focusName = useCallback((input: HTMLInputElement | null) => {
-    input?.focus()
-    input?.select()
-  }, [])
-
-  useEffect(() => {
-    if (!draft && returnFocus.current) {
-      returnFocus.current = false
-      renameButton.current?.focus()
-    }
-  }, [draft])
-
-  if (!draft)
-    return (
-      <button
-        ref={renameButton}
-        type="button"
-        title="点击改名"
-        aria-label={`重命名设计稿：${title}`}
-        className="design-chrome-control max-w-64"
-        disabled={disabled}
-        onClick={() => {
-          setError("")
-          setDraft({ value: title, expectedTitle: title })
-        }}
-      >
-        <span className="truncate">{title}</span>
-      </button>
-    )
-
-  const close = () => {
-    returnFocus.current = true
-    setDraft(null)
-  }
-
-  return (
-    <form
-      className="flex min-w-0 items-center gap-1"
-      aria-busy={saving}
-      onSubmit={async (event) => {
-        event.preventDefault()
-        if (saving || disabled) return
-        setSaving(true)
-        setError("")
-        try {
-          const name = validateDesignTitle(draft.value)
-          await getDesignSessionClient().rename(id, name, draft.expectedTitle)
-          close()
-        } catch (failure) {
-          setError(formatBrowserPageConfirmationError(failure, "改名失败"))
-        } finally {
-          setSaving(false)
-        }
-      }}
-    >
-      <input
-        aria-label="设计稿名称"
-        value={draft.value}
-        disabled={saving}
-        className="max-w-56 min-w-0 rounded border bg-background px-2 py-1 text-sm"
-        ref={focusName}
-        onChange={(event) => {
-          setError("")
-          setDraft({ ...draft, value: event.target.value })
-        }}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return
-          if (event.key === "Escape" && !saving) {
-            event.stopPropagation()
-            close()
-          }
-        }}
-      />
-      <button type="submit" className="design-chrome-control" disabled={saving || disabled}>
-        保存
-      </button>
-      <button type="button" className="design-chrome-control" disabled={saving} onClick={close}>
-        取消
-      </button>
-      {error && (
-        <span role="alert" className="text-sm text-destructive">
-          {error}
-        </span>
-      )}
-    </form>
-  )
-}
 
 function downloadHtml(html: string, metadata?: DesignArtifactMetadata | null, fileName = "design") {
   const metadataScript = metadata
