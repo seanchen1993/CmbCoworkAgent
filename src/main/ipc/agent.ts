@@ -78,6 +78,7 @@ import {
 import { referencedDesignSnapshotIdsSchema } from "../../shared/design-capability"
 import { resolveAgentStreamRequestChannel } from "../../shared/agent-stream-channel"
 import { getAgentGraphRecursionLimit } from "../../shared/agent-runtime-limits"
+import { reviewMode } from "../decision/config"
 // The renderer composer emits this richer variant (description, when_to_use,
 // allowed_tools); skill-lifecycle/marker has a name+path-only twin under the
 // same tag. Match the composer so a remote turn persists what a desktop turn
@@ -9736,7 +9737,7 @@ export function registerAgentHandlers(
               if (channels) {
                 checks.log = new StreamHealthLog(
                   { threadId, runId: runToken },
-                  checks.decision?.features.mode ?? "off"
+                  reviewMode(checks.decision, "streamReview")
                 )
                 turnState.repetition = new RepetitionTurn(channels, checks)
               }

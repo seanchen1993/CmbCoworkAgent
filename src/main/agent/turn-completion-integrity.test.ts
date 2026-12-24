@@ -821,6 +821,18 @@ describe("semantic turn completion", () => {
     expect(send).toHaveBeenCalledOnce()
   })
 
+  it("checks for an early stop independently of output review", async () => {
+    const send = review()
+    const turn = mockDecisionTurn()
+    turn.features.turnCompletion = false
+    expect(await runGate(reply(promise))).toBeUndefined()
+    expect(send).not.toHaveBeenCalled()
+    turn.features.streamReview = false
+    turn.features.turnCompletion = true
+    expect(jumpedToModel(await runGate(reply(promise)))).toBe(true)
+    expect(send).toHaveBeenCalledOnce()
+  })
+
   it("skips disabled checks and observes without intervening in shadow mode", async () => {
     const send = review()
     mockDecisionTurn("off")

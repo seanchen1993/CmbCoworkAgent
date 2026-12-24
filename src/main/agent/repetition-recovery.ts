@@ -40,7 +40,7 @@ export function captureStreamChecks(decision?: DecisionTurn): StreamChecks {
   return {
     repetition: getRepetitionGuard(),
     garbled: getGarbledGuard(),
-    decision: decision?.features.mode === "off" ? undefined : decision
+    decision: decision?.features.streamReview ? decision : undefined
   }
 }
 

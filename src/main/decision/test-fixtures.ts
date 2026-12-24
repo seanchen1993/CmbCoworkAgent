@@ -5,7 +5,13 @@ import type { AnomalyMode } from "../../shared/agent-runtime-limits"
 
 export function mockDecisionTurn(mode: AnomalyMode = "active"): DecisionTurn {
   const turn = {
-    features: { mode, tool: true, hooks: true },
+    features: {
+      streamReview: mode !== "off",
+      turnCompletion: mode !== "off",
+      tool: true,
+      hooks: true
+    },
+    shadow: mode === "shadow",
     connection: {
       baseUrl: "https://test.invalid/v1",
       apiKey: "private",

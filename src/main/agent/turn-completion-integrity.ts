@@ -49,7 +49,7 @@ import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { createMiddleware } from "langchain"
-import { getDecisionTurn } from "../decision/config"
+import { getDecisionTurn, reviewExpired } from "../decision/config"
 import { runDecisionPolicy } from "../decision/policy"
 import {
   isVisibleTranscriptMessage,
@@ -623,7 +623,7 @@ async function shouldResumePromise(
   signal?: AbortSignal
 ): Promise<boolean> {
   const config = getDecisionTurn()
-  if (!config || config.features.mode === "off" || config.reviewSignal?.aborted) return false
+  if (!config?.features.turnCompletion || reviewExpired(config, "turnCompletion")) return false
   const reply = splitBotInlineReasoning(extractVisibleText(final.content)).body.trim().slice(-1800)
   if (!reply) return false
   let request = ""
@@ -690,12 +690,12 @@ async function shouldResumePromise(
     },
     signal
   )
-  if (config.features.mode === "shadow") {
+  if (config.shadow) {
     void review.catch(() => {})
     return false
   }
   const event = await review
-  return event.enforced && !signal?.aborted && !config.reviewSignal?.aborted
+  return event.enforced && !signal?.aborted && !reviewExpired(config, "turnCompletion")
 }
 
 interface GateGraphState {

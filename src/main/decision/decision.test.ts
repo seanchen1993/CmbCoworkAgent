@@ -121,6 +121,38 @@ describe("Decisions API", () => {
     expect(turn.failure).toBe("timeout")
   })
 
+  it.each(["streamReview", "turnCompletion"] as const)(
+    "cancels only the in-flight %s request",
+    async (feature) => {
+      const turn = mockDecisionTurn()
+      const stop = new AbortController()
+      turn.featureSignals = { [feature]: stop.signal }
+      const pending = Promise.withResolvers<void>()
+      const send = vi.fn<typeof fetch>(async () => {
+        await pending.promise
+        return success()
+      })
+      vi.stubGlobal("fetch", send)
+      const review = (policyId: string) =>
+        runDecisionPolicy(turn, { policyId, chars: 1 }, {}, questions, () => ({
+          verdict: "test",
+          confidence: 1,
+          action: "abort",
+          reason: "test"
+        }))
+      const stream = review("stream_health")
+      const completion = review("turn_completion")
+      stop.abort()
+      pending.resolve()
+      const results = await Promise.all([stream, completion])
+      const index = feature === "streamReview" ? 0 : 1
+      expect(send.mock.calls[index][1]?.signal?.aborted).toBe(true)
+      expect(send.mock.calls[1 - index][1]?.signal?.aborted).toBe(false)
+      expect(results[index]).toMatchObject({ reason: "expired", enforced: false })
+      expect(results[1 - index]).toMatchObject({ source: "model", enforced: true })
+    }
+  )
+
   it("never logs user input or credentials and only enforces active policies", async () => {
     const log = vi.spyOn(console, "info").mockImplementation(() => undefined)
     const send = vi.fn(async () => success())

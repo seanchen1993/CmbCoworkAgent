@@ -18,12 +18,14 @@ export const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_MAX = 10
 
 export type AnomalyMode = "off" | "shadow" | "active"
 export interface DecisionFeatures {
-  mode: AnomalyMode
+  streamReview: boolean
+  turnCompletion: boolean
   tool: boolean
   hooks: boolean
 }
 export const DECISION_FEATURES_DEFAULT: DecisionFeatures = {
-  mode: "off",
+  streamReview: false,
+  turnCompletion: false,
   tool: false,
   hooks: false
 }
@@ -49,6 +51,14 @@ function detectorSwitch(initial: boolean) {
 
 export const { get: getRepetitionGuard, configure: configureRepetitionGuard } = detectorSwitch(true)
 export const { get: getGarbledGuard, configure: configureGarbledGuard } = detectorSwitch(false)
+
+// Disabling one automatic check must leave the other check's in-flight request alone.
+const streamReview = detectorSwitch(false)
+const turnCompletion = detectorSwitch(false)
+
+export function getReviewFeatureSignals() {
+  return { streamReview: streamReview.get(), turnCompletion: turnCompletion.get() }
+}
 
 let automaticReview = new AbortController()
 
@@ -97,9 +107,10 @@ export function getAgentToolStrategy(): AgentToolStrategy {
 
 export function isDecisionFeatures(value: unknown): value is DecisionFeatures {
   if (!value || typeof value !== "object") return false
-  const { mode, tool, hooks } = value as Partial<DecisionFeatures>
+  const { streamReview, turnCompletion, tool, hooks } = value as Partial<DecisionFeatures>
   return (
-    (mode === "active" || mode === "shadow" || mode === "off") &&
+    typeof streamReview === "boolean" &&
+    typeof turnCompletion === "boolean" &&
     typeof tool === "boolean" &&
     typeof hooks === "boolean"
   )
@@ -111,7 +122,8 @@ export function normalizeDecisionFeatures(value: unknown): DecisionFeatures {
 
 export function configureDecisionFeatures(value: unknown): DecisionFeatures {
   const features = normalizeDecisionFeatures(value)
-  if (features.mode !== configuredDecisionFeatures.mode) invalidateAutomaticReviews()
+  streamReview.configure(features.streamReview)
+  turnCompletion.configure(features.turnCompletion)
   configuredDecisionFeatures = features
   return configuredDecisionFeatures
 }

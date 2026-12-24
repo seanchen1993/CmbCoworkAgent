@@ -6,6 +6,7 @@ import {
   configureAgentToolStrategy,
   configureDecisionFeatures,
   getDecisionFeatures,
+  getReviewFeatureSignals,
   isDecisionFeatures,
   normalizeDecisionFeatures,
   getAgentGraphRecursionLimit,
@@ -25,6 +26,7 @@ const sourceBetween = (source: string, start: string, end: string): string => {
 }
 
 describe("agent runtime settings integration", () => {
+  const defaults = { streamReview: false, turnCompletion: false, tool: false, hooks: false }
   const mainProcess = readRepositoryFile("src/main/index.ts")
   const storage = readRepositoryFile("src/main/storage.ts")
   const preload = readRepositoryFile("src/preload/index.ts")
@@ -81,7 +83,7 @@ describe("agent runtime settings integration", () => {
       expect(getAgentToolStrategy()).toBe("standard")
       expect(handler!({ sender: { id: 7 } }, "shell-first")).toEqual({
         toolStrategy: "shell-first",
-        decisionFeatures: { mode: "off", tool: false, hooks: false },
+        decisionFeatures: defaults,
         recursionLimit: 4_000,
         workflowWorktreeTimeoutMinutes: 3,
         workflowWorktreeRemoveTimeoutMinutes: 1
@@ -150,12 +152,19 @@ describe("agent runtime settings integration", () => {
       ...Object.values(dependencies)
     )
     try {
-      expect(read()).toEqual({ mode: "off", tool: false, hooks: false })
+      expect(read()).toEqual(defaults)
       expect(() => handler!({ sender: { id: 8 } }, "off")).toThrow("main window")
       expect(() => handler!({ sender: { id: 7 } }, "bogus")).toThrow("Invalid")
       expect(stored.size).toBe(0)
-      for (const mode of ["shadow", "off", "active"]) {
-        const value = { mode, tool: true, hooks: false }
+      stored.set("decisionFeatures", { mode: "active", tool: true, hooks: true })
+      expect(read()).toEqual(defaults)
+      for (let flags = 0; flags < 16; flags++) {
+        const value = {
+          streamReview: !!(flags & 1),
+          turnCompletion: !!(flags & 2),
+          tool: !!(flags & 4),
+          hooks: !!(flags & 8)
+        }
         expect(handler!({ sender: { id: 7 } }, value).decisionFeatures).toEqual(value)
         expect(read()).toEqual(value)
         expect(getDecisionFeatures()).toEqual(value)
@@ -167,11 +176,36 @@ describe("agent runtime settings integration", () => {
     for (const bridge of [preload, preloadTypes])
       expect(bridge).toContain("setDecisionFeatures: (value: DecisionFeatures)")
     expect(generalPanel).toContain("await window.electron.setDecisionFeatures(value)")
-    const modeRow = sourceBetween(generalPanel, "{toolStrategySaving &&", ">决策模型异常检测</div>")
-    expect(modeRow).toContain("border-b border-border/60")
-    for (const label of ["决策模型异常检测", "自动干预", "仅观察记录", "关闭"])
-      expect(generalPanel).toContain(label)
+    const detection = sourceBetween(generalPanel, ">异常检测与自动恢复</h2>", ">决策模型调用</h2>")
+    expect(detection).toContain("使用决策模型复核")
+    expect(detection).toContain("任务提前停止检测")
+    expect(generalPanel).not.toContain("仅观察记录")
+    const access = sourceBetween(generalPanel, ">决策模型调用</h2>", "<ModelRetryPanel")
+    expect(access).toContain("允许智能体调用决策模型")
+    expect(access).toContain("允许钩子调用决策模型")
   })
+
+  it.each(["streamReview", "turnCompletion"] as const)(
+    "stops only %s without reviving existing requests on re-enable",
+    (feature) => {
+      const enabled = { ...defaults, streamReview: true, turnCompletion: true }
+      const other = feature === "streamReview" ? "turnCompletion" : "streamReview"
+      try {
+        configureDecisionFeatures(enabled)
+        const signals = getReviewFeatureSignals()
+        configureDecisionFeatures({ ...enabled, tool: true, hooks: true })
+        expect(signals[feature]?.aborted).toBe(false)
+        configureDecisionFeatures({ ...enabled, [feature]: false })
+        expect(signals[feature]?.aborted).toBe(true)
+        expect(signals[other]?.aborted).toBe(false)
+        configureDecisionFeatures(enabled)
+        expect(getReviewFeatureSignals()[feature]?.aborted).toBe(false)
+        expect(signals[feature]?.aborted).toBe(true)
+      } finally {
+        configureDecisionFeatures(undefined)
+      }
+    }
+  )
 
   it("validates unknown renderer input before persisting or applying it", () => {
     expect(mainProcess).toContain("(event, value: unknown): AgentRuntimeSettings")

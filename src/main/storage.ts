@@ -54,6 +54,7 @@ import {
   isAgentGraphRecursionLimit,
   isAgentToolStrategy,
   getAutomaticReviewSignal,
+  getReviewFeatureSignals,
   invalidateAutomaticReviews,
   isDecisionFeatures,
   normalizeAgentToolStrategy,
@@ -2052,6 +2053,8 @@ export function getActiveDecisionTurn(): DecisionTurn | undefined {
     return {
       features: getStoredDecisionFeatures(),
       connection: { ...selected, apiKey },
+      shadow: process.env.CMB_DECISION_SHADOW === "1",
+      featureSignals: getReviewFeatureSignals(),
       reviewSignal: getAutomaticReviewSignal()
     }
   } catch {

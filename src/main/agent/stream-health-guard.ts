@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { reviewUnavailable } from "../decision/client"
-import type { DecisionTurn } from "../decision/config"
+import { reviewExpired, reviewMode, type DecisionTurn } from "../decision/config"
 import { runDecisionPolicy } from "../decision/policy"
 import { GarbledDetector, GARBLED_WINDOW } from "./garbled-detector"
 import type { StreamHealthLog } from "./stream-health-log"
@@ -84,7 +84,7 @@ export class StreamHealthGuard {
       this.rules.push({ kind: "garbled", signal: garbled, detector: new GarbledDetector(channels) })
     if (repetition && !repetition.aborted) {
       const cooldownRemaining = (lane: RepetitionLane) => {
-        if (decision?.reviewSignal?.aborted) return
+        if (reviewExpired(decision, "streamReview")) return
         return this.cooldown.get("repetition:" + lane)?.remaining
       }
       this.rules.push({
@@ -96,7 +96,7 @@ export class StreamHealthGuard {
             isCompressible(window, signal, (ratio) => {
               this.compressionRatio = ratio
             }),
-          decision?.features.mode === "active" ? cooldownRemaining : undefined
+          reviewMode(decision, "streamReview") === "active" ? cooldownRemaining : undefined
         )
       })
     }
@@ -104,7 +104,7 @@ export class StreamHealthGuard {
 
   close(): void {
     // Shadow logging can outlive the draft. Stop and configuration signals still apply.
-    if (this.checks.decision?.features.mode !== "shadow") this.pending?.controller.abort()
+    if (!this.checks.decision?.shadow) this.pending?.controller.abort()
     this.pending = undefined
   }
 
@@ -150,7 +150,7 @@ export class StreamHealthGuard {
         : { compressionRatio: this.compressionRatio }),
       localWouldAbort: hit.local
     })
-    if (!turn || turn.features.mode === "off") return local
+    if (!turn?.features.streamReview) return local
     const fallback = (reason: string, abort: boolean) => {
       log?.record("fallback", {
         ...fields,
@@ -159,11 +159,11 @@ export class StreamHealthGuard {
         action: abort ? "abort" : "allow"
       })
     }
-    if (turn.reviewSignal?.aborted) {
+    if (reviewExpired(turn, "streamReview")) {
       fallback("expired", hit.local)
       return local
     }
-    const shadow = turn.features.mode === "shadow"
+    const shadow = turn.shadow
     const key = kind + ":" + hit.lane
     // A cancelled detector must not occupy the other detector's review slot.
     if (this.pending?.signal.aborted) this.pending = undefined
@@ -191,7 +191,11 @@ export class StreamHealthGuard {
         if (this.pending !== pending) return
         this.pending = undefined
         if (combined.aborted) return
-        if (event.source !== "model" || event.reason === "refusal" || turn.reviewSignal?.aborted) {
+        if (
+          event.source !== "model" ||
+          event.reason === "refusal" ||
+          reviewExpired(turn, "streamReview")
+        ) {
           if (!shadow) {
             fallback(event.reason, pending.local)
             if (pending.local) this.confirm(kind, "local_rule")

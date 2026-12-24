@@ -10,7 +10,7 @@ import {
 } from "../agent/agent-run-service"
 import { runWithHookAgentId } from "../hooks/execution-context"
 import { withSubagentSessionCapture } from "../services/subagent-session-capture"
-import { getDecisionTurn } from "./config"
+import { getDecisionTurn, reviewMode } from "./config"
 import { DECISION_TIMEOUT_DEFAULT } from "../../shared/decision-model"
 
 let root: string
@@ -50,13 +50,23 @@ it("stores separate credentials and enables at most one model without changing c
   const enable = { ...draft, apiKey: "", active: true, id }
   store.saveDecisionModel(enable)
   const turn = store.getActiveDecisionTurn()!
-  expect(turn.features).toEqual({ mode: "off", tool: false, hooks: false })
+  expect(turn.features).toEqual({
+    streamReview: false,
+    turnCompletion: false,
+    tool: false,
+    hooks: false
+  })
   expect(turn.connection).toMatchObject({ model: "flash", apiKey: draft.apiKey, timeoutMs: 5000 })
   expect(() =>
     store.resolveDecisionConnection({ ...enable, baseUrl: "https://other.invalid" })
   ).toThrow()
   expect(() => store.saveDecisionModel({ ...enable, timeoutMs: 10001 })).toThrow()
-  store.setStoredDecisionFeatures({ mode: "shadow", tool: false, hooks: true })
+  store.setStoredDecisionFeatures({
+    streamReview: true,
+    turnCompletion: false,
+    tool: false,
+    hooks: true
+  })
   const second = store.saveDecisionModel({ ...draft, name: "Pro", model: "pro", active: true })
   expect(second.models).toHaveLength(2)
   expect(second.activeId).not.toBe(id)
@@ -64,7 +74,7 @@ it("stores separate credentials and enables at most one model without changing c
   expect(turn.reviewSignal?.aborted).toBe(true)
   expect(store.getActiveDecisionTurn()?.reviewSignal?.aborted).toBe(false)
   expect(turn.connection.model).toBe("flash")
-  expect(turn.features.mode).toBe("off")
+  expect(turn.features.streamReview).toBe(false)
   expect(store.removeDecisionModel(second.activeId!).activeId).toBeNull()
   expect(store.getActiveDecisionTurn()).toBeUndefined()
   store.saveDecisionModel(enable)
@@ -75,11 +85,25 @@ it("stores separate credentials and enables at most one model without changing c
   expect(readFileSync(store.getEnvFilePath(), "utf8")).not.toContain(draft.apiKey)
 })
 
+it("only shadows enabled automatic checks when debugging", async () => {
+  const store = await import("../storage")
+  store.saveDecisionModel({ ...draft, active: true })
+  const features = { streamReview: true, turnCompletion: false, tool: true, hooks: false }
+  store.setStoredDecisionFeatures(features)
+  vi.stubEnv("CMB_DECISION_SHADOW", "1")
+  const turn = store.getActiveDecisionTurn()!
+  expect(reviewMode(turn, "streamReview")).toBe("shadow")
+  expect(reviewMode(turn, "turnCompletion")).toBe("off")
+  expect(turn.features).toEqual(features)
+  vi.stubEnv("CMB_DECISION_SHADOW", "")
+  expect(reviewMode(store.getActiveDecisionTurn(), "streamReview")).toBe("active")
+})
+
 it("isolates desktop turns from workers, nested tools, bots and simultaneous runs", async () => {
   const delivery = { window: {} as BrowserWindow, isAvailable: () => true, send: vi.fn() }
   registerAgentRunImplementation(async (request, _, context) => {
     const turn = {
-      features: { mode: "active" as const, tool: true, hooks: true },
+      features: { streamReview: true, turnCompletion: true, tool: true, hooks: true },
       connection: draft
     }
     setCurrentDecisionTurn(turn)

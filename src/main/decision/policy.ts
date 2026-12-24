@@ -1,6 +1,7 @@
 import { decideForTurn, requestReview, type Answer } from "./client"
 import type { Questions } from "./questions"
-import type { DecisionTurn } from "./config"
+import type { AnomalyMode } from "../../shared/agent-runtime-limits"
+import { reviewMode, type DecisionTurn } from "./config"
 
 interface Verdict {
   verdict: string
@@ -12,7 +13,7 @@ interface Verdict {
 export interface DecisionObservation extends Verdict {
   timestamp: number
   policyId: string
-  mode: DecisionTurn["features"]["mode"] | "explicit"
+  mode: AnomalyMode | "explicit"
   source: "local_rule" | "model" | "fallback" | "skipped"
   enforced: boolean
   latencyMs: number
@@ -35,7 +36,7 @@ export function observeDecisions(listener: (event: DecisionObservation) => void)
 interface Context {
   policyId: string
   trace?: DecisionTurn["trace"]
-  mode: DecisionTurn["features"]["mode"] | "explicit"
+  mode: AnomalyMode | "explicit"
   chars: number
   questionCount?: number
   streamId?: string
@@ -86,10 +87,13 @@ export async function runDecisionPolicy(
   decide: (answers: Answer[]) => Verdict | undefined,
   signal?: AbortSignal
 ): Promise<DecisionObservation> {
-  const mode = turn.features.mode
+  const feature = input.policyId === "turn_completion" ? "turnCompletion" : "streamReview"
+  const mode = reviewMode(turn, feature)
   const context = { trace: turn.trace, ...input, mode }
   const allow = { verdict: "unknown", confidence: null, action: "allow" as const }
   if (mode === "off") return recordDecision(context, "skipped", { ...allow, reason: "off" })
+  const stop = turn.featureSignals?.[feature]
+  if (stop) signal = signal ? AbortSignal.any([signal, stop]) : stop
   const request = input.policyId === "stream_health" || input.policyId === "turn_completion"
     ? requestReview
     : decideForTurn

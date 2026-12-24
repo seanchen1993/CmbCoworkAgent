@@ -1,14 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
   AlertCircle,
+  ArrowUpRight,
+  Bot,
+  Cpu,
   Gauge,
   ListCollapse,
   Loader2,
   PanelTopClose,
   PanelTopOpen,
+  PlayCircle,
+  ScanSearch,
   Settings2,
   TimerReset,
-  Trash2
+  Trash2,
+  Webhook,
+  type LucideIcon
 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -30,7 +37,6 @@ import {
   AGENT_TOOL_STRATEGY_DEFAULT,
   DECISION_FEATURES_DEFAULT,
   isAgentToolStrategy,
-  isDecisionFeatures,
   type AgentToolStrategy,
   type DecisionFeatures,
   isAgentGraphRecursionLimit,
@@ -43,11 +49,48 @@ import {
   WORKFLOW_WORKTREE_TIMEOUT_MINUTES_MAX,
   WORKFLOW_WORKTREE_TIMEOUT_MINUTES_MIN
 } from "../../../../shared/agent-runtime-limits"
+import type { DecisionCatalog } from "../../../../shared/decision-model"
 import { setCompactToolDisplay, useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { useAppStore } from "@/lib/store"
 import { CustomModelDialog } from "../chat/CustomModelDialog"
 import { ModelRetryPanel } from "./ModelRetryPanel"
 import { SettingRowIcon } from "./SettingRowIcon"
+
+function RuntimeSwitch({
+  icon,
+  label,
+  description,
+  checked,
+  disabled,
+  onCheckedChange
+}: {
+  icon: LucideIcon
+  label: string
+  description?: string
+  checked: boolean
+  disabled: boolean
+  onCheckedChange: (checked: boolean) => void
+}): React.JSX.Element {
+  return (
+    <label className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5 last:border-b-0">
+      <div className="flex min-w-0 items-center gap-3">
+        <SettingRowIcon icon={icon} />
+        <div>
+          <div className="text-sm font-medium text-foreground">{label}</div>
+          {description && (
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">{description}</p>
+          )}
+        </div>
+      </div>
+      <Switch
+        aria-label={label}
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onCheckedChange}
+      />
+    </label>
+  )
+}
 
 export function GeneralPanel({
   targetSection
@@ -65,7 +108,7 @@ export function GeneralPanel({
   const [recursionLimit, setRecursionLimit] = useState<number | null>(null)
   const [toolStrategy, setToolStrategy] = useState<AgentToolStrategy>(AGENT_TOOL_STRATEGY_DEFAULT)
   const [decisionDialogOpen, setDecisionDialogOpen] = useState(false)
-  const [hasDecisionModel, setHasDecisionModel] = useState(false)
+  const [decisionModel, setDecisionModel] = useState<DecisionCatalog["models"][number] | null>()
   const [decisionFeatures, setDecisionFeatures] =
     useState<DecisionFeatures>(DECISION_FEATURES_DEFAULT)
   const [toolStrategySaving, setToolStrategySaving] = useState(false)
@@ -186,43 +229,37 @@ export function GeneralPanel({
     void window.api.models.decisions
       .list()
       .then(({ activeId, models }) => {
-        if (!cancelled) setHasDecisionModel(models.some((m) => m.id === activeId && m.hasApiKey))
+        if (!cancelled) setDecisionModel(models.find((m) => m.id === activeId) ?? null)
       })
       .catch(() => {
-        if (!cancelled) setHasDecisionModel(false)
+        if (cancelled) return
+        setDecisionModel(null)
+        toast.error("无法读取决策模型配置")
       })
     return () => {
       cancelled = true
     }
   }, [decisionDialogOpen])
 
-  const decisionsDisabled =
-    !hasDecisionModel || runtimeSettingsLoading || decisionFeaturesSaving || recursionLimit === null
-  const handleDecisionFeaturesChange = useCallback(
-    async (value: unknown): Promise<void> => {
-      if (
-        !isDecisionFeatures(value) ||
-        value === decisionFeatures ||
-        runtimeSettingsLoading ||
-        decisionFeaturesSaving
-      )
-        return
-      setDecisionFeaturesSaving(true)
-      setRuntimeSettingsError(null)
-      try {
-        const settings = await window.electron.setDecisionFeatures(value)
-        // Keep the last saved selection until persistence succeeds.
-        setDecisionFeatures(settings.decisionFeatures)
-        toast.success("决策模型设置已保存")
-      } catch (saveError) {
-        console.error("[GeneralPanel] Failed to save decision features:", saveError)
-        setRuntimeSettingsError("决策模型设置保存失败，原设置未改变，请重试。")
-      } finally {
-        setDecisionFeaturesSaving(false)
-      }
-    },
-    [decisionFeatures, runtimeSettingsLoading, decisionFeaturesSaving]
-  )
+  const hasDecisionModel = !!decisionModel?.hasApiKey
+  const localDetection = guardEnabled || garbledEnabled
+  const runtimeDisabled = runtimeSettingsLoading || recursionLimit === null
+  const decisionsDisabled = !hasDecisionModel || runtimeDisabled || decisionFeaturesSaving
+
+  async function handleDecisionFeaturesChange(key: keyof DecisionFeatures, checked: boolean) {
+    if (decisionsDisabled || decisionFeatures[key] === checked) return
+    setDecisionFeaturesSaving(true)
+    try {
+      const value = { ...decisionFeatures, [key]: checked }
+      const settings = await window.electron.setDecisionFeatures(value)
+      setDecisionFeatures(settings.decisionFeatures)
+    } catch (saveError) {
+      console.error("[GeneralPanel] Failed to save decision features:", saveError)
+      toast.error("决策模型设置保存失败，原设置未改变")
+    } finally {
+      setDecisionFeaturesSaving(false)
+    }
+  }
 
   const handleToolStrategyChange = useCallback(
     async (value: string): Promise<void> => {
@@ -508,59 +545,9 @@ export function GeneralPanel({
           </div>
         </section>
 
-        <section
-          id="git-change-notice-settings"
-          className="overflow-hidden rounded-xl border border-border/70 bg-muted/20"
-        >
+        <section className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
           <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
             <h2 className="text-sm font-semibold text-foreground">任务运行</h2>
-          </div>
-          <div className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5">
-            <div className="flex min-w-0 items-start gap-3">
-              <SettingRowIcon icon={TimerReset} />
-              <div>
-                <div className="text-sm font-medium text-foreground">死循环检测与自动恢复</div>
-                <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                  自动检测模型持续重复输出或重复调用工具的情况，并尝试重新生成。生成大量相同内容时可能误判，可关闭后重试。
-                </p>
-              </div>
-            </div>
-            <Switch
-              aria-label="死循环检测与自动恢复"
-              checked={guardEnabled}
-              disabled={guardSaving || runtimeSettingsLoading || recursionLimit === null}
-              onCheckedChange={async (enabled) => {
-                setGuardSaving(true)
-                try {
-                  setGuardEnabled(await window.electron.setRepetitionGuardEnabled(enabled))
-                } catch {
-                  toast.error("死循环检测设置保存失败，请重试")
-                } finally {
-                  setGuardSaving(false)
-                }
-              }}
-            />
-          </div>
-          <div className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5">
-            <div className="flex min-w-0 items-center gap-3">
-              <SettingRowIcon icon={AlertCircle} />
-              <div className="text-sm font-medium text-foreground">乱码检测与自动恢复</div>
-            </div>
-            <Switch
-              aria-label="乱码检测与自动恢复"
-              checked={garbledEnabled}
-              disabled={guardSaving || runtimeSettingsLoading || recursionLimit === null}
-              onCheckedChange={async (enabled) => {
-                setGuardSaving(true)
-                try {
-                  setGarbledEnabled(await window.electron.setGarbledGuardEnabled(enabled))
-                } catch {
-                  toast.error("乱码检测设置保存失败，请重试")
-                } finally {
-                  setGuardSaving(false)
-                }
-              }}
-            />
           </div>
           <div className="flex flex-col gap-4 border-b border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
@@ -617,80 +604,6 @@ export function GeneralPanel({
               {toolStrategySaving && <Loader2 className="size-4 shrink-0 animate-spin" />}
             </div>
           </div>
-          <div className="flex flex-col gap-4 border-b border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex min-w-0 items-center gap-3 sm:pr-8">
-              <SettingRowIcon icon={AlertCircle} />
-              <div>
-                <div className="text-sm font-medium text-foreground">决策模型异常检测</div>
-                {!hasDecisionModel && (
-                  <div className="text-xs text-muted-foreground">
-                    尚未启用决策模型
-                    <Button
-                      variant="link"
-                      size="sm"
-                      className="h-6 px-2"
-                      onClick={() => setDecisionDialogOpen(true)}
-                    >
-                      配置模型
-                    </Button>
-                  </div>
-                )}
-              </div>
-            </div>
-            <div className="flex w-full shrink-0 items-center gap-2 sm:w-[250px]">
-              <Select
-                value={decisionFeatures.mode}
-                disabled={decisionsDisabled}
-                onValueChange={(mode) =>
-                  void handleDecisionFeaturesChange({ ...decisionFeatures, mode })
-                }
-              >
-                <SelectTrigger aria-label="决策模型异常检测" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent className="w-[320px] max-w-[calc(100vw-2rem)]" align="end">
-                  {[
-                    ["active", "自动干预", "复核可疑输出，并检查任务是否提前停止。"],
-                    ["shadow", "仅观察记录", "记录复核结果，仍按本地规则恢复。"],
-                    ["off", "关闭", "仅使用本地检测规则。"]
-                  ].map(([value, label, detail]) => (
-                    <SelectItem
-                      key={value}
-                      value={value}
-                      itemText={label}
-                      className="flex-col items-start gap-1 py-2.5"
-                    >
-                      <span className="text-xs leading-5 text-muted-foreground">{detail}</span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {decisionFeaturesSaving && <Loader2 className="size-4 shrink-0 animate-spin" />}
-            </div>
-          </div>
-          {(
-            [
-              ["tool", "启用决策模型工具"],
-              ["hooks", "允许钩子调用决策模型"]
-            ] as const
-          ).map(([key, label]) => (
-            <label
-              key={key}
-              className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5 text-sm font-medium"
-            >
-              <span className="pl-11">{label}</span>
-              <Switch
-                checked={decisionFeatures[key]}
-                disabled={decisionsDisabled}
-                onCheckedChange={(checked) =>
-                  void handleDecisionFeaturesChange({ ...decisionFeatures, [key]: checked })
-                }
-              />
-            </label>
-          ))}
-          {decisionDialogOpen && (
-            <CustomModelDialog open initialDecisionTab onOpenChange={setDecisionDialogOpen} />
-          )}
           <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
               <SettingRowIcon icon={Gauge} />
@@ -746,9 +659,119 @@ export function GeneralPanel({
           )}
         </section>
 
-        <ModelRetryPanel />
+        <section className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
+          <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
+            <h2 className="text-sm font-semibold text-foreground">异常检测与自动恢复</h2>
+          </div>
+          <RuntimeSwitch
+            icon={TimerReset}
+            label="死循环检测"
+            description="检测持续重复的输出和工具调用，尝试重新生成。"
+            checked={guardEnabled}
+            disabled={guardSaving || runtimeDisabled}
+            onCheckedChange={async (enabled) => {
+              setGuardSaving(true)
+              try {
+                setGuardEnabled(await window.electron.setRepetitionGuardEnabled(enabled))
+              } catch {
+                toast.error("死循环检测设置保存失败，请重试")
+              } finally {
+                setGuardSaving(false)
+              }
+            }}
+          />
+          <RuntimeSwitch
+            icon={AlertCircle}
+            label="乱码检测"
+            checked={garbledEnabled}
+            disabled={guardSaving || runtimeDisabled}
+            onCheckedChange={async (enabled) => {
+              setGuardSaving(true)
+              try {
+                setGarbledEnabled(await window.electron.setGarbledGuardEnabled(enabled))
+              } catch {
+                toast.error("乱码检测设置保存失败，请重试")
+              } finally {
+                setGuardSaving(false)
+              }
+            }}
+          />
+          <RuntimeSwitch
+            icon={ScanSearch}
+            label="使用决策模型复核"
+            description={
+              localDetection
+                ? "复核本地检测发现的可疑输出，减少误判。"
+                : "请先开启死循环检测或乱码检测。"
+            }
+            checked={hasDecisionModel && localDetection && decisionFeatures.streamReview}
+            disabled={decisionsDisabled || guardSaving || !localDetection}
+            onCheckedChange={(checked) => handleDecisionFeaturesChange("streamReview", checked)}
+          />
+          <RuntimeSwitch
+            icon={PlayCircle}
+            label="任务提前停止检测"
+            description="由决策模型识别已承诺但未执行的操作，尝试继续任务。"
+            checked={hasDecisionModel && decisionFeatures.turnCompletion}
+            disabled={decisionsDisabled}
+            onCheckedChange={(checked) => handleDecisionFeaturesChange("turnCompletion", checked)}
+          />
+        </section>
 
         <section className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
+          <div className="flex items-center justify-between gap-3 border-b border-border/60 bg-muted/35 px-5 py-3">
+            <h2 className="text-sm font-semibold text-foreground">决策模型调用</h2>
+            <Button
+              variant="link"
+              size="sm"
+              className="h-7 gap-1 px-0"
+              onClick={() => setDecisionDialogOpen(true)}
+            >
+              {decisionModel ? "管理模型" : "配置模型"}
+              <ArrowUpRight className="size-3.5" />
+            </Button>
+          </div>
+          <div className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5 text-sm">
+            <div className="flex shrink-0 items-center gap-3 font-medium">
+              <SettingRowIcon icon={Cpu} />
+              当前模型
+            </div>
+            <span className="truncate text-muted-foreground" title={decisionModel?.model}>
+              {decisionModel === undefined
+                ? "正在加载…"
+                : !decisionModel
+                  ? "尚未启用决策模型"
+                  : decisionModel.hasApiKey
+                    ? decisionModel.name
+                    : "缺少 API 密钥"}
+            </span>
+          </div>
+          <RuntimeSwitch
+            icon={Bot}
+            label="允许智能体调用决策模型"
+            checked={hasDecisionModel && decisionFeatures.tool}
+            disabled={decisionsDisabled}
+            onCheckedChange={(checked) => handleDecisionFeaturesChange("tool", checked)}
+          />
+          <RuntimeSwitch
+            icon={Webhook}
+            label="允许钩子调用决策模型"
+            checked={hasDecisionModel && decisionFeatures.hooks}
+            disabled={decisionsDisabled}
+            onCheckedChange={(checked) => handleDecisionFeaturesChange("hooks", checked)}
+          />
+        </section>
+
+        {decisionDialogOpen && (
+          <CustomModelDialog open initialDecisionTab onOpenChange={setDecisionDialogOpen} />
+        )}
+
+        <ModelRetryPanel />
+
+        <section
+          id="git-change-notice-settings"
+          className="overflow-hidden rounded-xl border border-border/70 bg-muted/20"
+        >
           <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
             <h2 className="text-sm font-semibold text-foreground">Git</h2>
           </div>

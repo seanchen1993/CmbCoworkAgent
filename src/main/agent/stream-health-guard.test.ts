@@ -94,6 +94,21 @@ describe("stream checks", () => {
     }
   })
 
+  it("reviews both detectors independently of turn completion and preserves local checks", async () => {
+    const send = vi.fn(async () => verdict("valid_repetitive_content"))
+    vi.stubGlobal("fetch", send)
+    for (const text of [sql, broken(32)]) {
+      const { decision, guard } = fixture()
+      decision.features.turnCompletion = false
+      expect(await guard.observe({ text }, yes)).toBeUndefined()
+      await new Promise((resolve) => setImmediate(resolve))
+      const local = fixture()
+      local.decision.features.streamReview = false
+      expect(await local.guard.observe({ text }, yes)).toBe(text === sql ? "repetition" : "garbled")
+    }
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
   it.each([
     ["active", 0.85, true], ["active", 0.84, false], ["shadow", 1, false]
   ] as const)("respects %s and confidence %s", async (mode, confidence, enforced) => {
