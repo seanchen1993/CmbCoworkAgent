@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks"
+import { randomUUID } from "node:crypto"
 import type { OpenAIClient } from "@langchain/openai"
 import type { RepetitionFrame } from "./repetition-detector"
 import { StreamHealthGuard, type DetectorKind, type StreamChecks } from "./stream-health-guard"
@@ -43,6 +44,8 @@ export class ModelRepetitionStream {
     inspect: (chunk: Uint8Array) => void
   ) => boolean
   reason: DetectorKind = "repetition"
+  readonly streamId = randomUUID()
+  actionSource: "local_rule" | "model" = "local_rule"
   private detector?: StreamHealthGuard
   private toolId?: string
   private controller?: AbortController
@@ -55,7 +58,13 @@ export class ModelRepetitionStream {
   constructor(readonly options: StreamOptions) {
     const { channels, signal } = options
     if (channels) {
-      this.detector = new StreamHealthGuard(options.checks, channels, signal, this.confirm)
+      this.detector = new StreamHealthGuard(
+        options.checks,
+        channels,
+        signal,
+        this.confirm,
+        this.streamId
+      )
     }
   }
 
@@ -169,9 +178,10 @@ export class ModelRepetitionStream {
 
   // A verdict can arrive while the SDK is waiting for its next chunk.
   // Freeze the network cursor once, then drain only the already buffered events.
-  private confirm = (reason: DetectorKind): void => {
+  private confirm = (reason: DetectorKind, source: "model" | "local_rule" = "local_rule"): void => {
     if (!this.active() || this.drainThrough !== undefined || this.options.checks[reason]?.aborted) return
     this.reason = reason
+    this.actionSource = source
     this.drainThrough = this.networkEvents
     this.tryDiscard()
   }

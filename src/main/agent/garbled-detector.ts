@@ -1,6 +1,6 @@
 import type { RepetitionFrame, RepetitionLane, StreamDetector, StreamHit } from "./repetition-detector"
 
-const STEP = 192
+export const GARBLED_WINDOW = 192
 const CONTEXT = 2048
 
 export class GarbledDetector implements StreamDetector {
@@ -15,18 +15,20 @@ export class GarbledDetector implements StreamDetector {
       if (!delta || !this.enabled.has(lane)) continue
       const state = (this.lanes[lane] ??= { text: "", pending: 0 })
       for (let offset = 0; offset < delta.length;) {
-        const size = Math.min(STEP - state.pending, delta.length - offset)
+        const size = Math.min(GARBLED_WINDOW - state.pending, delta.length - offset)
         state.text = (state.text + delta.slice(offset, offset + size)).slice(-CONTEXT)
         state.pending += size
         offset += size
-        if (state.pending < STEP) continue
+        if (state.pending < GARBLED_WINDOW) continue
         state.pending = 0
         let broken = 0
-        for (const char of state.text.slice(-STEP)) {
+        for (const char of state.text.slice(-GARBLED_WINDOW)) {
           const code = char.charCodeAt(0)
           if (char === "\uFFFD" || (code < 32 && !"\n\r\t".includes(char)) || code === 127) broken++
         }
-        if (broken >= 8 && !hit?.local) hit = { lane, tail: state.text, local: broken >= 32 }
+        if (broken >= 8 && !hit?.local) {
+          hit = { lane, tail: state.text, local: broken >= 32, brokenChars: broken }
+        }
       }
     }
     return hit

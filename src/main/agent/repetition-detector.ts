@@ -10,7 +10,11 @@ const TRIM = 4 * WINDOW
 export type RepetitionLane = "text" | "reasoning" | "tool_input"
 export type WindowCheck = (window: string) => Promise<boolean>
 
-export function isCompressible(window: string, signal?: AbortSignal): Promise<boolean> {
+export function isCompressible(
+  window: string,
+  signal?: AbortSignal,
+  onHit?: (ratio: number) => void
+): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const input = Buffer.from(window, "utf8")
     const cancel = (): void => resolve(false)
@@ -18,7 +22,11 @@ export function isCompressible(window: string, signal?: AbortSignal): Promise<bo
     deflate(input, { level: 6 }, (error, compressed) => {
       signal?.removeEventListener("abort", cancel)
       if (error) reject(error)
-      else resolve(compressed.byteLength < input.byteLength * 0.08)
+      else {
+        const hit = compressed.byteLength < input.byteLength * 0.08
+        if (hit) onHit?.(compressed.byteLength / input.byteLength)
+        resolve(hit)
+      }
     })
     signal?.addEventListener("abort", cancel, { once: true })
   })
@@ -38,6 +46,7 @@ export interface StreamHit {
   lane: RepetitionLane
   tail: string
   local: boolean
+  brokenChars?: number
 }
 
 export interface StreamDetector {

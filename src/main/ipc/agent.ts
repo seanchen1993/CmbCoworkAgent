@@ -425,6 +425,7 @@ import {
   repetitionFailure
 } from "../agent/repetition-recovery"
 import type { Draft } from "../agent/model-repetition-stream"
+import { StreamHealthLog } from "../agent/stream-health-log"
 import { formatSkillUseBlock, parseSkillUseBlock } from "../agent/skill-lifecycle/marker"
 import type { SkillLifecycleMatch } from "../agent/skill-lifecycle/registry"
 import { createSkillUseTracker, type SkillUseTracker } from "../agent/skill-lifecycle/tracker"
@@ -2035,6 +2036,7 @@ function resetTurnStateForNewInvoke(
   state.skillHookKeys = new Set<string>()
   state.stopContextCollector = new StopHookContextCollector(initialUserMessage)
   state.turnId = turnId
+  state.repetition?.checks.log?.finish()
   state.repetition?.results?.clearHistory()
   delete state.repetition
   delete state.fileChangeTurnId
@@ -2161,6 +2163,7 @@ function ensureTurnId(turnState: TurnState, threadId: string, label: string): st
 
 function disposeTurnState(threadId: string): void {
   const state = turnStates.get(threadId)
+  state?.repetition?.checks.log?.finish()
   if (state?.turnId) clearActionStationarityTurn(threadId, state.turnId)
   turnStates.delete(threadId)
   clearAdoptionContext(threadId)
@@ -2184,7 +2187,8 @@ export function disposeDeletedAgentThreadRuntime(threadId: string): void {
 }
 
 export function disposeAllAgentThreadStates(): void {
-  for (const threadId of turnStates.keys()) {
+  for (const [threadId, state] of turnStates) {
+    state.repetition?.checks.log?.finish()
     clearAdoptionContext(threadId)
   }
   turnStates.clear()
@@ -2193,6 +2197,7 @@ export function disposeAllAgentThreadStates(): void {
 }
 
 function disposeTurnRuntimeState(threadId: string, state: TurnState): void {
+  state.repetition?.checks.log?.finish()
   if (state.turnId) clearActionStationarityTurn(threadId, state.turnId)
   state.skillUseTracker = createSkillUseTracker()
   state.skillHookKeys = new Set<string>()
@@ -7640,6 +7645,7 @@ export function registerAgentHandlers(
             resetTurnStateForNewInvoke(threadId, nextTurnState, stopContextUserMessage, userMessageId)
             nextTurnState.userMessageId = userMessageId
             const nextRunToken = startTurnStateRun(nextTurnState, nextInvokeRunToken)
+            if (decisionTurn) decisionTurn.trace = { threadId, runId: nextRunToken }
             const nextAbortController = new AbortController()
             activeRuns.set(threadId, nextAbortController)
             streamChannelByRunController.set(nextAbortController, channel)
@@ -9727,7 +9733,13 @@ export function registerAgentHandlers(
               const channels = repetitionChannels(undefined, checks)
               if (effectiveAgentMode !== "normal" || runGoalId) channels?.delete("results")
               if (shouldDisableNormalModeSubagents(effectiveAgentMode, metadata)) channels?.delete("multi")
-              if (channels) turnState.repetition = new RepetitionTurn(channels, checks)
+              if (channels) {
+                checks.log = new StreamHealthLog(
+                  { threadId, runId: runToken },
+                  checks.decision?.features.mode ?? "off"
+                )
+                turnState.repetition = new RepetitionTurn(channels, checks)
+              }
             }
           }
           repetitionRun = desktopRepetitionRun(

@@ -34,6 +34,7 @@ export function observeDecisions(listener: (event: DecisionObservation) => void)
 // Never log state, credentials, provider errors, tool arguments or assistant text.
 interface Context {
   policyId: string
+  trace?: DecisionTurn["trace"]
   mode: DecisionTurn["features"]["mode"] | "explicit"
   chars: number
   questionCount?: number
@@ -61,7 +62,12 @@ export function recordDecision(
   })
   if (recent.length === 200) recent.shift()
   recent.push(event)
-  console.info("[Decision]", event)
+  console.info("[Decision]", {
+    ...event,
+    ...context.trace,
+    ...(streamId && { streamId, lane, detector }),
+    ...(context.mode !== "explicit" && { event: "review_result" })
+  })
   for (const listener of listeners) {
     try {
       listener(event)
@@ -81,7 +87,7 @@ export async function runDecisionPolicy(
   signal?: AbortSignal
 ): Promise<DecisionObservation> {
   const mode = turn.features.mode
-  const context = { ...input, mode }
+  const context = { trace: turn.trace, ...input, mode }
   const allow = { verdict: "unknown", confidence: null, action: "allow" as const }
   if (mode === "off") return recordDecision(context, "skipped", { ...allow, reason: "off" })
   const request = input.policyId === "stream_health" || input.policyId === "turn_completion"

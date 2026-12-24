@@ -11,6 +11,7 @@ export type DecisionConnection = Pick<DecisionModel, "baseUrl" | "model" | "time
 export interface DecisionTurn {
   features: DecisionFeatures
   connection: DecisionConnection
+  trace?: { threadId: string; runId: string }
   reviewSignal?: AbortSignal
   failure?: string
 }

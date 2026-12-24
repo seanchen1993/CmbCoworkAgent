@@ -216,8 +216,11 @@ export class RepetitionRun {
   discard({
     draft,
     usage,
-    reason = "repetition"
-  }: Pick<ModelRepetitionStream, "draft" | "usage"> & { reason?: DetectorKind }): void {
+    reason = "repetition",
+    streamId,
+    actionSource
+  }: Pick<ModelRepetitionStream, "draft" | "usage"> &
+    Partial<Pick<ModelRepetitionStream, "reason" | "streamId" | "actionSource">>): void {
     draft.discarded = true
     if (usage && this.hooks.active()) this.hooks.onUsage?.(usage)
     if (draft.child?.projected) {
@@ -234,6 +237,7 @@ export class RepetitionRun {
         throw new RepetitionRecoveryError("草稿清理失败，未重新执行本步。", cause)
       }
     }
+    if (streamId) this.turn.checks.log?.record("discard", { streamId, detector: reason, actionSource })
   }
 }
 
@@ -453,7 +457,8 @@ export function createRepetitionMiddleware(
       let nextRequest = request
       for (;;) {
         const retry = turn.retrying
-        const live = turn.enabled && run.streaming && turn.canRetry
+        // The last attempt must still discard a confirmed bad draft before stopping.
+        const live = turn.enabled && run.streaming
         const batch = turn.loopEnabled && run.channels.has("batch")
         const files = turn.loopEnabled && run.channels.has("tool_input") && fileTools.length > 0
         const truncation = turn.loopEnabled && run.channels.has("truncation")
@@ -550,6 +555,13 @@ export function createRepetitionMiddleware(
             ) {
               run.streamFinishReasons.set(reply, attempt.finishReason)
             }
+            if (retry) {
+              turn.checks.log?.record("recovered", {
+                streamId: attempt.streamId,
+                stepRetries: turn.step,
+                turnRetries: turn.total
+              })
+            }
             turn.retrying = false
             if (attempt.draft.child) attempt.draft.child.accepted = true
             return acceptReply(run, reply)
@@ -571,13 +583,29 @@ export function createRepetitionMiddleware(
             }
           }
         }
+        const retryDetails = () => ({
+          streamId: attempt.streamId,
+          detector: attempt.reason,
+          actionSource: attempt.actionSource,
+          stepRetries: turn.step,
+          maxStepRetries: MAX_STEP_RESENDS,
+          turnRetries: turn.total,
+          maxTurnRetries: MAX_REPETITION_RESENDS
+        })
         if (!turn.canRetry || !turn.enabled || !hooks.active() || hooks.pendingInput()) {
+          if (!turn.canRetry) {
+            turn.checks.log?.record("retry_exhausted", {
+              ...retryDetails(),
+              reason: turn.total >= MAX_REPETITION_RESENDS ? "turn_limit" : "step_limit"
+            })
+          }
           const problem = attempt.reason === "garbled" ? "模型输出乱码" : "模型重复生成"
           throw new RepetitionRecoveryError(problem + "，已保留之前的成果，本步未完成。")
         }
         turn.step++
         turn.total++
         turn.retrying = true
+        turn.checks.log?.record("retry", retryDetails())
         if (!run.owner && turn.total >= 3) hooks.onRetry?.(turn.total, attempt.reason)
       }
     }

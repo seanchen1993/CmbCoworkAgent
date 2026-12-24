@@ -68,6 +68,44 @@ function serialized(type: string, id: string, content = "history") {
   return { id: ["langchain_core", "messages", type], kwargs: { id, content } }
 }
 
+it("keeps usage events from chunks and snapshots without logging token metadata", () => {
+  const log = vi.spyOn(console, "log").mockImplementation(() => undefined)
+  try {
+    const convert = createTransport()
+    const message = serialized("AIMessageChunk", "usage")
+    const usage = { input_tokens: 10, output_tokens: 3, total_tokens: 13 }
+    const chunk = (usage_metadata: object) =>
+      convert({
+        type: "stream",
+        mode: "messages",
+        data: [
+          { ...message, kwargs: { ...message.kwargs, usage_metadata } },
+          { langgraph_node: "agent" }
+        ]
+      })
+    const tokenEvent = expect.objectContaining({
+      event: "custom",
+      data: expect.objectContaining({
+        type: "token_usage",
+        usage: expect.objectContaining({ totalTokens: 13 })
+      })
+    })
+    expect(chunk({})).not.toContainEqual(tokenEvent)
+    expect(chunk(usage)).toContainEqual(tokenEvent)
+    const final = serialized("AIMessage", "usage")
+    const snapshot = convert({
+      type: "stream",
+      mode: "values",
+      data: { messages: [{ ...final, kwargs: { ...final.kwargs, usage_metadata: usage } }] }
+    })
+    expect(snapshot).toContainEqual(tokenEvent)
+    const printed = log.mock.calls.some(([text]) => String(text).includes("Found usage_metadata"))
+    expect(printed).toBe(false)
+  } finally {
+    log.mockRestore()
+  }
+})
+
 function reasoning(id?: string, occurrence?: number): Extract<IPCEvent, { type: "stream" }> {
   return {
     type: "stream",

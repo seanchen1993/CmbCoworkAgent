@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto"
 import { reviewUnavailable } from "../decision/client"
 import type { DecisionTurn } from "../decision/config"
 import { runDecisionPolicy } from "../decision/policy"
-import { GarbledDetector } from "./garbled-detector"
+import { GarbledDetector, GARBLED_WINDOW } from "./garbled-detector"
+import type { StreamHealthLog } from "./stream-health-log"
 import {
   isCompressible,
   RepetitionDetector,
@@ -17,6 +18,7 @@ export interface StreamChecks {
   repetition?: AbortSignal
   garbled?: AbortSignal
   decision?: DecisionTurn
+  log?: StreamHealthLog
 }
 
 interface Rule {
@@ -63,7 +65,7 @@ function review(turn: DecisionTurn, streamId: string, detector: DetectorKind, hi
 // for local compression. A remote verdict must go back through the same drain.
 export class StreamHealthGuard {
   private readonly rules: Rule[] = []
-  private streamId?: string
+  private compressionRatio?: number
   private pending?: { controller: AbortController; key: string; local: boolean; signal: AbortSignal }
   private readonly cooldown = new Map<
     string,
@@ -74,7 +76,8 @@ export class StreamHealthGuard {
     private readonly checks: StreamChecks,
     channels: ReadonlySet<string>,
     private readonly signal: AbortSignal,
-    private readonly confirm: (kind: DetectorKind) => void
+    private readonly confirm: (kind: DetectorKind, source: "model" | "local_rule") => void,
+    readonly streamId: string = randomUUID()
   ) {
     const { garbled, repetition, decision } = checks
     if (garbled && !garbled.aborted)
@@ -89,7 +92,10 @@ export class StreamHealthGuard {
         signal: repetition,
         detector: new RepetitionDetector(
           channels,
-          (window) => isCompressible(window, signal),
+          (window) =>
+            isCompressible(window, signal, (ratio) => {
+              this.compressionRatio = ratio
+            }),
           decision?.features.mode === "active" ? cooldownRemaining : undefined
         )
       })
@@ -134,8 +140,29 @@ export class StreamHealthGuard {
   private evaluate({ kind, signal }: Rule, hit: StreamHit): DetectorKind | undefined {
     if (signal.aborted) return
     const local = hit.local ? kind : undefined
-    const turn = this.checks.decision
-    if (!turn || turn.features.mode === "off" || turn.reviewSignal?.aborted) return local
+    const { decision: turn, log } = this.checks
+    const fields = { streamId: this.streamId, detector: kind, lane: hit.lane }
+    log?.record("local_hit", {
+      ...fields,
+      windowChars: kind === "garbled" ? GARBLED_WINDOW : hit.tail.length,
+      ...(kind === "garbled"
+        ? { brokenChars: hit.brokenChars }
+        : { compressionRatio: this.compressionRatio }),
+      localWouldAbort: hit.local
+    })
+    if (!turn || turn.features.mode === "off") return local
+    const fallback = (reason: string, abort: boolean) => {
+      log?.record("fallback", {
+        ...fields,
+        reason,
+        actionSource: "local_rule",
+        action: abort ? "abort" : "allow"
+      })
+    }
+    if (turn.reviewSignal?.aborted) {
+      fallback("expired", hit.local)
+      return local
+    }
     const shadow = turn.features.mode === "shadow"
     const key = kind + ":" + hit.lane
     // A cancelled detector must not occupy the other detector's review slot.
@@ -149,29 +176,40 @@ export class StreamHealthGuard {
     // A different hit can be checked again at its next checkpoint.
     if (this.pending) return shadow ? local : undefined
     const unavailable = reviewUnavailable(turn)
-    if (unavailable === "busy" && !shadow && previous?.approved) return
-    if (unavailable) return local
+    if (unavailable) {
+      const keepApproval = unavailable === "busy" && !shadow && previous?.approved
+      fallback(unavailable, !keepApproval && hit.local)
+      return keepApproval ? undefined : local
+    }
     const controller = new AbortController()
     const combined = AbortSignal.any([this.signal, signal, controller.signal])
     const pending = { controller, key, local: hit.local, signal: combined }
     this.pending = pending
-    this.streamId ??= randomUUID()
+    log?.record("review_started", { ...fields, windowChars: hit.tail.length })
     void review(turn, this.streamId, kind, hit, combined).then(event => {
-      if (this.pending !== pending) return
-      this.pending = undefined
-      if (combined.aborted) return
-      if (event.source !== "model" || event.reason === "refusal" || turn.reviewSignal?.aborted) {
-        if (!shadow && pending.local) this.confirm(kind)
-        return
+      try {
+        if (this.pending !== pending) return
+        this.pending = undefined
+        if (combined.aborted) return
+        if (event.source !== "model" || event.reason === "refusal" || turn.reviewSignal?.aborted) {
+          if (!shadow) {
+            fallback(event.reason, pending.local)
+            if (pending.local) this.confirm(kind, "local_rule")
+          }
+          return
+        }
+        if (event.enforced) {
+          this.confirm(kind, "model")
+          return
+        }
+        const interval = Math.min(4000, (previous?.interval ?? 512) * 2)
+        const approved =
+          event.verdict === "valid_repetitive_content" &&
+          (event.confidence ?? 0) >= REVIEW_CONFIDENCE
+        this.cooldown.set(key, { lane: hit.lane, interval, remaining: interval, approved })
+      } finally {
+        log?.reviewed(event)
       }
-      if (event.enforced) {
-        this.confirm(kind)
-        return
-      }
-      const interval = Math.min(4000, (previous?.interval ?? 512) * 2)
-      const approved =
-        event.verdict === "valid_repetitive_content" && (event.confidence ?? 0) >= REVIEW_CONFIDENCE
-      this.cooldown.set(key, { lane: hit.lane, interval, remaining: interval, approved })
     })
     return shadow ? local : undefined
   }

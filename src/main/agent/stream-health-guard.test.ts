@@ -4,6 +4,7 @@ import { recentDecisions } from "../decision/policy"
 import { decideForTurn, requestReview, resetReviewCooldown } from "../decision/client"
 import { GarbledDetector } from "./garbled-detector"
 import { StreamHealthGuard } from "./stream-health-guard"
+import { StreamHealthLog } from "./stream-health-log"
 import { ModelRepetitionStream } from "./model-repetition-stream"
 import { configureGarbledGuard, configureRepetitionGuard } from "../../shared/agent-runtime-limits"
 import { captureStreamChecks, repetitionChannels, RepetitionTurn } from "./repetition-recovery"
@@ -31,7 +32,9 @@ function fixture(mode: "active" | "shadow" | "off" = "active") {
   const garbled = new AbortController()
   const config = new AbortController()
   decision.reviewSignal = config.signal
-  const checks = { repetition: repetition.signal, garbled: garbled.signal, decision }
+  const log = new StreamHealthLog({ threadId: "thread", runId: "run" }, mode)
+  decision.trace = log.ids
+  const checks = { repetition: repetition.signal, garbled: garbled.signal, decision, log }
   const confirm = vi.fn()
   const guard = new StreamHealthGuard(checks, channels, parent.signal, confirm)
   return { guard, confirm, checks, decision, parent, repetition, garbled, config }
@@ -125,7 +128,7 @@ describe("stream checks", () => {
       expect(confirm).not.toHaveBeenCalled()
       if (!shadow) {
         await guard.observe({ text: "a".repeat(256) }, yes)
-        await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition"))
+        await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition", "model"))
         expect(send).toHaveBeenCalledTimes(2)
       }
     }
@@ -178,7 +181,7 @@ describe("stream checks", () => {
       if (i === 2) send.mockImplementationOnce(async () => verdict("degraded_repetition"))
       await guard.observe({ text: "a".repeat(256) }, yes)
     }
-    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition"))
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition", "model"))
     expect(send).toHaveBeenCalledTimes(4)
     expect(JSON.stringify(recentDecisions())).not.toContain("INSERT INTO")
   })
@@ -215,7 +218,7 @@ describe("stream checks", () => {
       if (!expected) {
         send.mockResolvedValueOnce(verdict("degraded_repetition"))
         await guard.observe({ text: sql.slice(0, 256) }, yes)
-        await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition"))
+        await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition", "model"))
       }
     }
   )
@@ -301,8 +304,42 @@ describe("stream checks", () => {
     guard.observe({ text: broken(32) }, yes)
     garbled.abort()
     await guard.observe({ reasoning: sql }, yes)
-    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition"))
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("repetition", "model"))
     expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  it("keeps late shadow results in their own turn and never logs normal chunks", async () => {
+    const { guard, checks } = fixture("shadow")
+    const { promise, resolve } = Promise.withResolvers<Response>()
+    vi.stubGlobal("fetch", () => promise)
+    const info = vi.mocked(console.info)
+    guard.observe({ text: "x".repeat(192) }, yes)
+    expect(info).not.toHaveBeenCalled()
+    guard.observe({ text: broken(32) }, yes)
+    guard.close()
+    checks.log.finish()
+    const other = new StreamHealthLog({ threadId: "other", runId: "next" }, "off")
+    other.finish()
+    expect(info.mock.calls.map(([, e]) => e.event)).toEqual(["local_hit", "review_started"])
+    resolve(verdict("garbled_output"))
+    await new Promise((done) => setImmediate(done))
+    checks.log.finish()
+    const events = info.mock.calls.map(([, e]) => e)
+    expect(events.map((e) => e.event)).toEqual([
+      "local_hit",
+      "review_started",
+      "review_result",
+      "turn_summary"
+    ])
+    expect(events[0]).toMatchObject({ brokenChars: 32, localWouldAbort: true, windowChars: 192 })
+    expect(events[2]).toMatchObject({ enforced: false, action: "abort" })
+    expect(events[3]).toMatchObject({
+      ...checks.log.ids,
+      garbledHits: 1,
+      discards: 0,
+      modelAborts: 1
+    })
+    expect(JSON.stringify(events)).not.toMatch(/�|private/)
   })
 
   it("falls back to each local threshold across turns without disabling explicit calls", async () => {
@@ -317,6 +354,16 @@ describe("stream checks", () => {
     expect(next.observe({ text: broken(8) }, yes)).toBeUndefined()
     expect(next.observe({ text: broken(32) }, yes)).toBe("garbled")
     expect(await next.observe({ reasoning: sql }, yes)).toBe("repetition")
+    const events = vi.mocked(console.info).mock.calls.map(([, e]) => e)
+    const fallbacks = events.filter((e) => e.event === "fallback")
+    expect(fallbacks.map((e) => [e.reason, e.action])).toEqual([
+      ["http_429", "allow"],
+      ["cooldown", "allow"],
+      ["cooldown", "abort"],
+      ["cooldown", "abort"]
+    ])
+    const hits = events.filter((e) => e.event === "local_hit")
+    expect(hits.map((e) => e.hitCount)).toEqual([1, 2, 3, 4])
     expect(send).toHaveBeenCalledOnce()
     send.mockImplementationOnce(async () => Response.json({ model: "flash", answers: [] }))
     await expect(decideForTurn(decision, "test", [])).resolves.toMatchObject({ ok: true })
@@ -336,8 +383,17 @@ describe("stream checks", () => {
     await vi.advanceTimersByTimeAsync(2499)
     expect(confirm).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
+    expect(console.info).toHaveBeenCalledWith(
+      "[Decision]",
+      expect.objectContaining({
+        event: "fallback",
+        reason: "timeout",
+        action: "abort",
+        actionSource: "local_rule"
+      })
+    )
     await Promise.all(pending)
-    expect(confirm).toHaveBeenCalledWith("garbled")
+    expect(confirm).toHaveBeenCalledWith("garbled", "local_rule")
     await expect(ask()).resolves.toMatchObject({ reason: "cooldown" })
     expect(send).toHaveBeenCalledTimes(4)
     resetReviewCooldown(decision.connection)
