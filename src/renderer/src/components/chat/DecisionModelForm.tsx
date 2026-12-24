@@ -129,9 +129,6 @@ export function DecisionModelForm({ close }: { close: () => void }): React.JSX.E
                 : "border-transparent hover:bg-muted")
             }
           >
-            {item.id === BUILTIN_DECISION_ID && (
-              <span className="shrink-0 rounded bg-muted px-1 text-muted-foreground">内置</span>
-            )}
             <span className="flex-1 truncate" title={item.name}>
               {item.name}
             </span>
