@@ -49,3 +49,12 @@ it.each([
 ])("rejects malformed or unauthorized creation fields %#", (overrides) => {
   expect(() => parseCreateZhaohuGroup({ ...valid, ...overrides })).toThrow()
 })
+
+it("accepts only bounded, normalized local business roles on invitees", () => {
+  const withRoles = (businessRoles: unknown) => ({ ...valid, members: [{ ...valid.members[0], businessRoles }] })
+  expect(parseCreateZhaohuGroup(withRoles([" 产品 ", "产品", "联合验收"])).members[0].businessRoles)
+    .toEqual(["产品", "联合验收"])
+  for (const bad of [[""], ["a".repeat(21)], ["开发\n产品"], ["<测试>"], Array(9).fill("a"), "产品", [null]])
+    expect(() => parseCreateZhaohuGroup(withRoles(bad))).toThrow("业务角色")
+  expect(() => parseCreateZhaohuGroup({ ...valid, members: [{ ...valid.members[0], role: "owner" }] })).toThrow()
+})

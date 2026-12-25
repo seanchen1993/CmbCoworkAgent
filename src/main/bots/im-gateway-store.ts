@@ -344,6 +344,23 @@ export class BotImGatewayStore {
     return this.groupMembers(id, version, [ref]).get(ref)
   }
 
+  /** Keep labels for invited identities until the first authenticated directory
+   * lookup. -1 means awaiting verification, 0 means a lookup already ruled it out.
+   * Neither state can supply recipients, names or permissions to a conversation. */
+  seedInvitedRoles(id: string, version: number,
+    members: { memberRef: string; name: string; roles: string[] }[]): void {
+    if (!members.length) return
+    if (!this.hasMemberDirectory(id, version))
+      throw new BotError("CONFLICT", "群连接已变化，请在群设置中核对角色。")
+    this.db.run(`INSERT INTO bot_im_group_members
+      (binding_id,grant_version,member_ref,name,platform_role,roles,last_seen_at)
+      SELECT ?,?,json_extract(value,'$.memberRef'),json_extract(value,'$.name'),'member',
+        json_extract(value,'$.roles'),-1 FROM json_each(?) WHERE 1
+      ON CONFLICT(binding_id,grant_version,member_ref) DO UPDATE SET roles=excluded.roles
+      WHERE roles='[]'`, [id, version, JSON.stringify(members)])
+    if (this.db.getRowsModified()) this.memberChanged(id)
+  }
+
   /** Save only verified directory results. A refresh can never change locally assigned roles.
    * Limit the expendable cache across all groups. Tagged rows survive cache eviction. */
   cacheGroupMembers(id: string, version: number, members: BotImGroupMember[]): void {
@@ -376,19 +393,19 @@ export class BotImGatewayStore {
    * Seeing the exact member again via authenticated search reactivates the labels. */
   expireGroupMember(id: string, version: number, ref: string, since: number): void {
     this.db.run(`UPDATE bot_im_group_members SET last_seen_at=0 WHERE binding_id=? AND grant_version=?
-      AND member_ref=? AND last_seen_at>0 AND last_seen_at<?`, [id, version, ref, since])
+      AND member_ref=? AND last_seen_at!=0 AND last_seen_at<?`, [id, version, ref, since])
     if (this.db.getRowsModified()) this.memberChanged(id)
   }
 
   groupBusinessRoles(id: string, version: number): string[] {
     return this.rows(`SELECT DISTINCT role.value AS role FROM bot_im_group_members m JOIN json_each(m.roles) role
-      WHERE binding_id=? AND grant_version=? AND m.roles!='[]' AND m.last_seen_at>0 ORDER BY role.value`,
+      WHERE binding_id=? AND grant_version=? AND m.roles!='[]' AND m.last_seen_at!=0 ORDER BY role.value`,
       [id, version]).map(row => String(row.role))
   }
 
   groupRolePage(id: string, version: number, role: string, keyword: string, offset: number) {
     return this.rows(`SELECT m.member_ref,m.name,m.last_seen_at FROM bot_im_group_members m
-      WHERE binding_id=? AND grant_version=? AND roles!='[]' AND last_seen_at>0 AND EXISTS (SELECT 1 FROM json_each(m.roles) WHERE value=?)
+      WHERE binding_id=? AND grant_version=? AND roles!='[]' AND last_seen_at!=0 AND EXISTS (SELECT 1 FROM json_each(m.roles) WHERE value=?)
         AND (instr(lower(name),lower(?))>0 OR instr(lower(nickname),lower(?))>0)
       ORDER BY member_ref LIMIT 21 OFFSET ?`, [id, version, role, keyword, keyword, offset])
       .map(row => ({ memberRef: String(row.member_ref), name: String(row.name), lastSeen: Number(row.last_seen_at) }))

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { createBotGroupMessageTool, createBotSetReplyMentionsTool, createGroupMemberSearchTool } from "./group-delivery"
 import { ImDeliveryOrder, nextImDeliveryOrder } from "../services/im/delivery-order"
 import { ImEventStore } from "../services/im/event-store"
@@ -366,6 +367,61 @@ describe("Bot conversation foundation", () => {
       businessContext: { title: "仅作群背景的标题", description: "仅供 Bot 参考" }
     }
   }
+
+  it.each(["independent", "copy_private_history", "connect_current"] as const)(
+    "anchors invitee roles to the exact verified member of the created group (%s)", async mode => {
+      const f = setup()
+      f.client.supportsGroupCreation.mockReturnValue(true)
+      const ref = (binding: string, id: string) => createHash("sha256").update(binding + ":" + id).digest("hex")
+      const identities = ["P1", "P2"]
+      const search = vi.fn(async (binding: string) => ({
+        members: identities.map((id, i) => ({ memberRef: ref(binding, id), name: i ? "新姓名" : "同名", role: "member" as const })),
+        hasMore: false
+      }))
+      Object.assign(f.client, { supportsGroupMentions: () => true, searchGroupMembers: search })
+      const input = { ...newGroup(f.bot.id), selection: mode === "copy_private_history" ? { mode, workIds: [] } : { mode },
+        members: [{ openId: "P1", name: "同名" }, { openId: "P2", name: "同名", businessRoles: ["产品", "联合验收"] }] }
+      const result = await f.service.createGroup(input)
+      expect(result.status).toBe("connected")
+      const id = result.conversationId!, wire = result.bindingId!
+      expect(f.client.botBindingCommand.mock.calls[1][0]).toMatchObject({
+        action: "create_group", members: identities.map(openId => ({ openId, name: "同名" }))
+      })
+      expect(JSON.stringify(f.client.botBindingCommand.mock.calls)).not.toContain("联合验收")
+      expect(JSON.stringify(f.client.submitReply.mock.calls)).not.toContain("联合验收")
+      expect(search).not.toHaveBeenCalled()
+      const memberRef = ref(wire, "P2")
+      expect(f.store.imGateway.groupMember(id, 1, memberRef)).toBeUndefined()
+      const message = f.event(f.remote.get(wire)!, "invitee-first", "你好")
+      message.route.senderId = memberRef
+      await f.service.receive(message)
+      await eventually(() => f.calls.length > 0)
+      expect(f.host.groupTurnContext(f.calls[0])).toContain('"businessRoles":["产品","联合验收"]')
+      const page = await f.service.searchGroupMembers(id, "", 0, "产品")
+      expect(page.members).toEqual([{ memberRef, name: "新姓名", role: "member", businessRoles: ["产品","联合验收"] }])
+      expect(f.store.imGateway.groupMember(id, 1, ref(wire, "P1"))?.businessRoles).toBeUndefined()
+      await f.service.setMemberRoles(id, 1, memberRef, ["开发"])
+      await f.service.list(f.bot.id)
+      expect(f.store.imGateway.groupMember(id, 1, memberRef)?.businessRoles).toEqual(["开发"])
+    }
+  )
+
+  it("does not trust unconfirmed invitees or fail an already-created group on local role errors", async () => {
+    const f = setup()
+    f.client.supportsGroupCreation.mockReturnValue(true)
+    Object.assign(f.client, { supportsGroupMentions: () => true, searchGroupMembers: async () => ({
+      members: [{ memberRef: "a".repeat(64), name: "同名", role: "member" }], hasMore: false
+    }) })
+    const input = { ...newGroup(f.bot.id), members: [{ openId: "P2", name: "同名", businessRoles: ["测试"] }] }
+    const group = await f.service.createGroup(input)
+    await expect(f.service.searchGroupMembers(group.conversationId!, "", 0, "测试")).rejects.toThrow("成员已变化")
+    expect((await f.service.searchGroupMembers(group.conversationId!, "", 0, "测试")).members).toEqual([])
+    vi.spyOn(f.store.imGateway, "seedInvitedRoles").mockImplementationOnce(() => { throw new Error("local") })
+    const other = await f.service.createGroup({ ...input, operationId: "another-group" })
+    expect(other).toMatchObject({ status: "connected", message: expect.stringContaining("角色未保存") })
+    expect(f.remote.size).toBe(2)
+    expect(f.client.submitReply).toHaveBeenCalledTimes(2)
+  })
 
   it.each(["independent", "copy_private_history", "connect_current"] as const)(
     "creates a real group and sends exactly one opening without a model call (%s)", async mode => {

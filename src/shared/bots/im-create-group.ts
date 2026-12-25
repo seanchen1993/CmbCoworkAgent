@@ -65,7 +65,8 @@ export interface CreateZhaohuGroupInput {
   operationId: string
   botId: string
   groupName: string
-  members: ZhaohuGroupMember[]
+  /** Local role labels are never sent to the group creation API. */
+  members: (ZhaohuGroupMember & { businessRoles?: string[] })[]
   selection: BotGroupContextSelection
   businessContext?: BotGroupBusinessContext
   openingMessage?: string

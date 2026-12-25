@@ -164,6 +164,9 @@ it("creates a mock group without a pairing code, keeps it selectable after resta
   expect(active).toMatchObject({ id: pending.id, state: "active", kind: "group", peerLabel: create.groupName })
   await expect(client.botBindingCommand(create)).rejects.toThrow()
   const room = active.conversationKey!
+  expect(client.supportsGroupMentions()).toBe(true)
+  const member = { name: "同事", role: "member", memberRef: createHash("sha256").update(active.id + ":test-member").digest("hex") }
+  expect(await client.searchGroupMembers(active.id, active.version, "同事", 0)).toEqual({ members: [member], hasMore: false })
   const list = async (url: string) => (await fetch(url + "rooms")).json()
   expect(await list(mock.url)).toContainEqual([room, create.groupName])
   expect(JSON.stringify(await list(mock.url))).not.toContain("test-member")
@@ -192,6 +195,7 @@ it("creates a mock group without a pairing code, keeps it selectable after resta
   await cleanup.pop()!()
   const next = await connect()
   expect(await list(next.mock.url)).toContainEqual([room, create.groupName])
+  expect((await next.client.searchGroupMembers(active.id, active.version, "同事", 0)).members).toEqual([member])
   expect((await (await next.platform(room)).json()).messages).toEqual(expected)
   await next.client.botBindingCommand({ action: "revoke", bindingId: active.id, expectedVersion: active.version })
   expect((await next.platform(room, "已解绑")).ok).toBe(false)
