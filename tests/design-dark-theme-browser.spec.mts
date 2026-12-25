@@ -11,6 +11,7 @@ import {
 import { designDirectEditRuntime } from "../src/renderer/src/lib/design-direct-edit-runtime"
 
 const renderer = resolve("src/renderer/src")
+const DESIGN_GUIDE_URL = "https://doc.cmbchina.com/f/v?id=z0b68F"
 const css = await designBrowserStyles()
 const bundle = await build({
   stdin: {
@@ -112,7 +113,7 @@ const bundle = await build({
   alias: { "@": renderer },
   define: {
     "process.env.NODE_ENV": '"test"',
-    "import.meta.env": "{}",
+    "import.meta.env": JSON.stringify({ VITE_DESIGN_GUIDE_URL: DESIGN_GUIDE_URL }),
     "import.meta.url": "location.href"
   }
 })
@@ -328,7 +329,8 @@ try {
       side.getByText("刚刚", { exact: true }),
       side.getByRole("button", { name: "新建设计", exact: true }),
       side.getByRole("button", { name: "新建分组" }),
-      side.getByRole("button", { name: "批量选择" })
+      side.getByRole("button", { name: "批量选择" }),
+      side.getByRole("button", { name: "设计模式操作手册", exact: true })
     ]) {
       const colors = await label.evaluate(sidebarColors)
       assert.ok(contrast(...colors) >= 4.5, theme + " " + colors.join("/"))

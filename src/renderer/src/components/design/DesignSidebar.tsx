@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react"
 import {
+  ArrowUpRight,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Folder,
@@ -38,6 +40,7 @@ import type { DesignGroupSummary, SessionMeta } from "./types"
 
 // Keep the directory position when ProductModeView unmounts the design tab.
 let directoryScrollTop = 0
+const DESIGN_GUIDE_URL = import.meta.env.VITE_DESIGN_GUIDE_URL?.trim()
 
 export function DesignSidebar({
   directory,
@@ -322,6 +325,21 @@ export function DesignSidebar({
           <p className="p-2 text-xs text-muted-foreground">暂时无法读取需求关联</p>
         )}
       </div>
+      {DESIGN_GUIDE_URL && (
+        <div className="shrink-0 border-t border-border px-2 py-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-9 w-full justify-start gap-2 rounded-md border border-primary/20 bg-primary/10 text-xs font-semibold text-primary hover:bg-primary/15 hover:text-primary"
+            onClick={() => void window.electron.openExternal(DESIGN_GUIDE_URL)}
+          >
+            <BookOpen className="size-4 shrink-0" />
+            <span className="min-w-0 flex-1 truncate text-left">设计模式操作手册</span>
+            <ArrowUpRight className="size-3.5 shrink-0" />
+          </Button>
+        </div>
+      )}
     </aside>
   )
 }

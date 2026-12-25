@@ -5,6 +5,7 @@ import type { WorkspaceCalls } from "./support/design-workspace-api"
 import { chromium, type Locator } from "playwright"
 import { designBrowserStyles } from "./support/design-browser-styles"
 
+const DESIGN_GUIDE_URL = "https://doc.cmbchina.com/f/v?id=z0b68F"
 const css = await designBrowserStyles()
 const bundle = await build({
   stdin: {
@@ -18,6 +19,11 @@ const bundle = await build({
       import { ProductModeView } from "@/components/requirement/ProductModeView"
       import { activateDesignTab, useProductModeController } from "@/components/requirement/useProductModeController"
       installWorkspaceApi()
+      window.designGuideUrls = []
+      window.electron = {
+        ...window.electron,
+        openExternal: async (url) => window.designGuideUrls.push(url)
+      }
       window.api.design.listSystems = async () => [{ id: "brand", name: "品牌规范", path: "/brand" }]
       window.api.models.list = async () => [{ id: "builtin:test", name: "测试模型", model: "test", available: true }]
       activateDesignTab()
@@ -43,7 +49,7 @@ const bundle = await build({
   define: {
     "process.env.NODE_ENV": '"test"',
     "import.meta.hot": "undefined",
-    "import.meta.env": "{}",
+    "import.meta.env": JSON.stringify({ VITE_DESIGN_GUIDE_URL: DESIGN_GUIDE_URL }),
     "import.meta.url": "location.href"
   },
   plugins: [
@@ -121,6 +127,7 @@ try {
   const requirementsTabX = (await requirementsTab.boundingBox())?.x
   await collapse.click()
   await side.waitFor({ state: "hidden" })
+  assert.equal(await button("设计模式操作手册").isVisible(), false)
   await button("展开设计侧栏").waitFor()
   assert.equal(
     await page.evaluate(() => document.activeElement?.getAttribute("aria-label")),
@@ -128,6 +135,16 @@ try {
   )
   await button("展开设计侧栏").click()
   await draft.waitFor()
+  const guide = button("设计模式操作手册")
+  await guide.waitFor()
+  await guide.click()
+  assert.deepEqual(await page.evaluate(() => Reflect.get(window, "designGuideUrls")), [DESIGN_GUIDE_URL])
+  await guide.focus()
+  await page.keyboard.press("Shift+Tab")
+  await page.keyboard.press("Tab")
+  assert.equal(await guide.evaluate((element) => element === document.activeElement), true)
+  await page.keyboard.press("Enter")
+  assert.deepEqual(await page.evaluate(() => Reflect.get(window, "designGuideUrls")), [DESIGN_GUIDE_URL, DESIGN_GUIDE_URL])
   const draftHeader = page.locator("header").first()
   assert.equal(await draftHeader.getByRole("button", { name: "导入", exact: true }).count(), 0)
   assert.equal(await draftHeader.getByRole("button", { name: "设计市场", exact: true }).count(), 0)
