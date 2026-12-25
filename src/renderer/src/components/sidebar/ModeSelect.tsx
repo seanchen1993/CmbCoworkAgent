@@ -34,15 +34,15 @@ export function ModeSelect(): React.JSX.Element {
       >
         <SelectTrigger
           aria-label="工作模式"
-          className="h-9 min-w-0 flex-1 border-0 bg-transparent text-sm font-semibold shadow-none"
+          className="h-9 min-w-0 flex-1 border-0 bg-transparent text-base font-semibold shadow-none focus:ring-0 focus-visible:ring-0"
         >
           <SelectValue />
         </SelectTrigger>
-        <SelectContent viewportClassName="!h-auto">
-          <SelectItem value="thread">对话模式</SelectItem>
-          <SelectItem value="harness">项目模式</SelectItem>
-          <SelectItem value="product">产品模式</SelectItem>
-          <SelectItem value="design">设计模式</SelectItem>
+        <SelectContent className="text-base" viewportClassName="!h-auto">
+          <SelectItem value="thread" className="text-base">对话模式</SelectItem>
+          <SelectItem value="harness" className="text-base">项目模式</SelectItem>
+          <SelectItem value="product" className="text-base">产品模式</SelectItem>
+          <SelectItem value="design" className="text-base">设计模式</SelectItem>
         </SelectContent>
       </Select>
     </div>

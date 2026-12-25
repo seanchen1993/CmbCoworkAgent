@@ -1,3 +1,4 @@
+import { consumeStandardBrowserNavigation, useStandardBrowserNavigation } from "@/lib/resource-panel-overlay-events"
 import { ExpandedFileTreeList } from "./ExpandedFileTreeList"
 import { DocumentPreviewSlot } from "./DocumentPreviewSlot"
 import { ProjectPluginDevelopmentGuide } from "@/components/customize/ProjectPluginDevelopmentGuide"
@@ -27,6 +28,7 @@ import {
   Circle,
   Clock,
   XCircle,
+  X,
   GripHorizontal,
   Folder,
   FolderOpen,
@@ -92,6 +94,8 @@ import { Badge } from "@/components/ui/badge"
 import { RequirementDevelopmentBar } from "@/components/chat/RequirementDevelopmentBar"
 import {
   beginOpenResourcePreviewIntent,
+  createOpenResourcePreviewDetail,
+  openWorkspaceHtmlInBrowser,
   emitOpenResourcePreview,
   isCurrentOpenResourcePreviewIntent,
   type OpenResourcePreviewDetail,
@@ -109,6 +113,7 @@ import { marketApi, type MarketItem } from "@/api/market"
 import type { Todo, SkillMetadata, PluginMetadata, LspConfig, LspStatus } from "@/types"
 import { SubagentCard } from "@/components/panels/SubagentPanel"
 import { LspPanel } from "@/components/customize/LspPanel"
+import { Button } from "@/components/ui/button"
 import { IconPopoverButton } from "@/components/ui/icon-popover-button"
 import {
   ensureDisabledSkillsChangedInvalidationSource,
@@ -384,6 +389,8 @@ interface RightPanelProps {
   observeCompletedResources?: boolean
   onRequestPreviewMode?: () => void
   onRequestWorkMode?: () => void
+  onClosePanel?: () => void
+  hideTabs?: boolean
   onPreviewFullscreenChange?: (isFullscreen: boolean) => void
   onBrowserFullscreenChange?: (isFullscreen: boolean) => void
 }
@@ -588,6 +595,8 @@ export function RightPanel({
   observeCompletedResources = true,
   onRequestPreviewMode,
   onRequestWorkMode,
+  onClosePanel,
+  hideTabs = false,
   onPreviewFullscreenChange,
   onBrowserFullscreenChange
 }: RightPanelProps): React.JSX.Element {
@@ -614,6 +623,11 @@ export function RightPanel({
     })
   )
   const currentThreadId = threadId ?? storeCurrentThreadId
+  const browserNavigation = useStandardBrowserNavigation(state =>
+    moduleMode === "browser" && state.pending?.threadId === currentThreadId ? state.pending : null)
+  const onBrowserUrlHandled = useCallback(() => {
+    if (browserNavigation) consumeStandardBrowserNavigation(browserNavigation.id)
+  }, [browserNavigation])
   const { request: localPreviewRequest, clear: clearLocalPreviewRequest } =
     useResourcePreviewRequest(currentThreadId, listenForResourcePreview && moduleMode !== "btw")
   const activeResourcePreviewRequest = resourcePreviewRequest ?? localPreviewRequest
@@ -641,7 +655,7 @@ export function RightPanel({
   const coordinatorWorkers =
     useThreadStateSelector(currentThreadId, (state) => state.coordinatorWorkers) ?? []
   const workspacePath = useThreadStateSelector(currentThreadId, (state) => state.workspacePath)
-  const workPanelVisible = moduleMode === "work"
+  const workPanelVisible = moduleMode === "work" && !hideTabs
   const workPanelKey = useMemo(() => JSON.stringify([currentThreadId, workspacePath]), [currentThreadId, workspacePath])
   const [retainedWorkPanelKey, setRetainedWorkPanelKey] = useState<string | null>(null)
   // Cover the work panel only while the same thread and workspace remain selected.
@@ -1488,15 +1502,14 @@ export function RightPanel({
   }, [currentHookCatalogKey, currentHookWorkerRevision, workspacePath])
 
   useEffect(() => {
-    if (!hooksOpen) return undefined
-    if (moduleMode !== "work") return undefined
+    if (!hooksOpen || !workPanelVisible) return undefined
     const timer = window.setTimeout(() => void loadHooks(), RIGHT_PANEL_HOOK_REFRESH_DEBOUNCE_MS)
     return () => {
       window.clearTimeout(timer)
       hooksCatalogRequestIdRef.current += 1
       void window.api.hooks.catalog.cancel(RIGHT_PANEL_HOOK_SCOPE).catch(() => undefined)
     }
-  }, [hooksOpen, loadHooks, moduleMode])
+  }, [hooksOpen, loadHooks, workPanelVisible])
 
   useEffect(() => {
     const advanceRevision = (): void => {
@@ -2286,6 +2299,13 @@ export function RightPanel({
           onApplyPreview={applyStreamPreview}
         />
       )}
+      {onClosePanel && <div className="flex h-[37px] shrink-0 items-center justify-between border-b border-border/80 bg-background px-3">
+        <span className="text-sm font-medium">{moduleMode === "browser" ? "内置浏览器" : "文件预览"}</span>
+        <Button type="button" variant="ghost" size="icon" className="size-7"
+          aria-label={moduleMode === "browser" ? "关闭浏览器面板" : "关闭文件预览面板"} onClick={onClosePanel}>
+          <X className="size-4" />
+        </Button>
+      </div>}
       {currentThreadId && <RequirementDevelopmentBar threadId={currentThreadId} />}
       {moduleMode === "browser" && (
         <div className="flex h-full min-h-0 flex-col bg-background">
@@ -2293,7 +2313,8 @@ export function RightPanel({
             <BrowserPanel
               threadId={currentThreadId ?? null}
               workspacePath={workspacePath ?? null}
-              initialUrl={browserInitialUrl}
+              initialUrl={browserNavigation?.url ?? browserInitialUrl}
+              onInitialUrlHandled={onBrowserUrlHandled}
               onFullscreenChange={onBrowserFullscreenChange}
             />
           </Suspense>
@@ -4354,6 +4375,14 @@ export const FileTree = memo(function FileTree({
     if (relative) selectPreviewFile.current?.(relative)
   }, [])
   const workspacePath = useThreadStateSelector(threadId, (state) => state.workspacePath) ?? ""
+  const isPreviewTree = Boolean(preview)
+  const openTreeFile = useCallback((path: string, name: string) => {
+    if (isPreviewTree) return openPreviewFile(path)
+    const fallback = () => openWorkspaceTab?.(path, name)
+    if (!threadId || !openWorkspaceHtmlInBrowser(createOpenResourcePreviewDetail({
+      threadId, filePath: path, workspacePathKind: "relative"
+    }), fallback, workspacePath)) fallback()
+  }, [threadId, isPreviewTree, openPreviewFile, openWorkspaceTab, workspacePath])
   const projectedTree = getWorkspaceFileTreeProjection(files)?.tree
   const [displayedTree, setDisplayedTree] = useState<{
     threadId: string | null
@@ -4422,7 +4451,7 @@ export const FileTree = memo(function FileTree({
         renderRow={(node, depth) => <FileTreeNode key={node.path} node={node}
           revision={node.is_dir && !isFileTreePathExpanded(expanded, node.path, defaultExpandAll) ? node.children.length > 0 : node.revision}
           depth={depth} expanded={expanded} flat defaultExpandAll onToggle={toggleExpand}
-          openFile={preview ? openPreviewFile : openWorkspaceTab} selectedPath={selectedPath} onFileSelect={onFileSelect}
+          openFile={openTreeFile} selectedPath={selectedPath} onFileSelect={onFileSelect}
           workspacePath={workspacePath} renderPreviewFileIcon={preview && (preview.renderFileIcon ?? defaultPreviewFileIcon)}
           activePath={node.path === activeTreePath ? activePath : undefined} activeTreePath={node.path === activeTreePath ? activeTreePath : undefined} statuses={statuses} />}
       /> : <FileTreeNodeList
@@ -4430,7 +4459,7 @@ export const FileTree = memo(function FileTree({
         depth={0}
         expanded={expanded}
         onToggle={toggleExpand}
-        openFile={preview ? openPreviewFile : openWorkspaceTab}
+        openFile={openTreeFile}
         selectedPath={selectedPath}
         onFileSelect={onFileSelect}
         workspacePath={workspacePath}

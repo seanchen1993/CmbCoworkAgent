@@ -34,6 +34,7 @@ import { SettingsOverlay } from "@/components/customize/SettingsOverlay"
 import { CmbDevClawLogo } from "@/components/branding/CmbDevClawLogo"
 import { TabbedPanel } from "@/components/tabs"
 import { RightPanel } from "@/components/panels/RightPanel"
+import { invalidateOpenResourcePreviewIntent } from "@/lib/resource-preview-events"
 import { getWorkflowBrowserPanelFlex, useRightPanelLayout } from "@/components/panels/useRightPanelLayout"
 import { useRightPanelModule } from "@/components/panels/useRightPanelModule"
 import { useCompactToolDisplay } from "@/lib/compact-tool-preference"
@@ -43,7 +44,7 @@ import { WorkflowAgentStreamPanel } from "@/components/chat/WorkflowAgentStreamP
 import { ProductModeView } from "@/components/requirement/ProductModeView"
 import { DesignModeEntryView } from "@/components/design/DesignModeEntryView"
 import { useDesignWorkspaceController, useDesignMarketIntent } from "@/components/design/use-design-workspace-controller"
-import { activateDesignMode } from "@/components/requirement/useProductModeController"
+import { activateDesignMode, closeDraftResourcePanel } from "@/components/requirement/useProductModeController"
 import { hasOpenModalDialog } from "@/lib/modal-dialog"
 const BotsWorkspace = lazy(() => import("@/components/bots/BotsWorkspace").then(m => ({ default: m.BotsWorkspace })))
 const KanbanView = lazy(() =>
@@ -426,6 +427,7 @@ function App(): React.JSX.Element {
   const renderedMainView = renderedRoute.mainView
   useDesignMarketIntent(activateDesignMode)
   const designActive = renderedMainView === "design"
+  const [productDraftThreadId, setProductDraftThreadId] = useState<string | null>(null)
   const focusDesignSearch = useDesignWorkspaceController(state => state.focusDesignSearch)
   useEffect(() => {
     if (!designActive) return
@@ -450,6 +452,8 @@ function App(): React.JSX.Element {
   const activeRightPanelThreadId = mainView === "harness" ? harnessSessionThreadId : currentThreadId
   const renderedRightPanelThreadId =
     renderedMainView === "harness" ? renderedHarnessSessionThreadId : renderedThreadId
+  const draftPanelThreadId = renderedMainView === "product" && productDraftThreadId === renderedRightPanelThreadId
+    ? productDraftThreadId : null
   const restoreThreadPreview = useCompactToolDisplay()
   useEffect(() => {
     void window.api.turnFiles?.setCompactEditCapture?.(restoreThreadPreview).catch(error => {
@@ -495,9 +499,17 @@ function App(): React.JSX.Element {
     threadPreviewSidebarWidth: restoreThreadPreview && renderedMainView === "thread"
       ? threadSidebarWidth + LEFT_RESIZE_HANDLE_WIDTH : undefined,
     // A docked preview uses the same fullscreen layout in both tool displays.
-    previewFullscreenScope: restoreThreadPreview || !rightPanelCollapsed
+    previewFullscreenScope: draftPanelThreadId ? JSON.stringify([draftPanelThreadId, panelModule]) : restoreThreadPreview || !rightPanelCollapsed
       ? JSON.stringify([renderedMainView, renderedRightPanelThreadId, rightPanelCollapsed]) : undefined
   })
+
+  const draftPanelVisible = Boolean(draftPanelThreadId && (panelModule === "browser" || panelModule === "preview"))
+  const listenForDraftPreview = mainView === "product" && currentThreadId === draftPanelThreadId
+  const closeDraftPanel = useCallback(() => {
+    if (draftPanelThreadId) closeDraftResourcePanel(draftPanelThreadId)
+    setPreviewFullscreen(false)
+    setBrowserFullscreen(false)
+  }, [draftPanelThreadId, setPreviewFullscreen, setBrowserFullscreen])
 
   const isThreadWorkerFocusActive =
     renderedMainView === "thread" &&
@@ -783,8 +795,9 @@ function App(): React.JSX.Element {
   }, [renderedThreadId, selectPreviewModule])
 
   const selectWorkModule = useCallback(() => {
+    if (activeRightPanelThreadId) invalidateOpenResourcePreviewIntent(activeRightPanelThreadId)
     setRightModule("work")
-  }, [setRightModule])
+  }, [activeRightPanelThreadId, setRightModule])
 
   const selectBrowserModule = useCallback(() => {
     openResourcePanelOverlay("browser")
@@ -844,6 +857,7 @@ function App(): React.JSX.Element {
 
   const closeStandardBrowser = useCallback(() => {
     if (useAppStore.getState().rightModule !== "browser") return
+    if (activeRightPanelThreadId) invalidateOpenResourcePreviewIntent(activeRightPanelThreadId)
     const side = useBtwChat.getState()
     const selectedSideTab = activeRightPanelThreadId ? side.selected[activeRightPanelThreadId] : undefined
     setRightModule(mainView === "thread" && selectedSideTab ? "btw" : "work")
@@ -1322,6 +1336,7 @@ function App(): React.JSX.Element {
         */}
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <div
+            ref={draftPanelThreadId ? rightPanelSplitRef : undefined}
             className={`relative flex min-h-0 flex-1 overflow-hidden${showCustomizeView ? " opacity-0 pointer-events-none" : ""}`}
             inert={showCustomizeView ? true : undefined}
             aria-hidden={showCustomizeView || undefined}
@@ -1485,7 +1500,27 @@ function App(): React.JSX.Element {
               </div>
             ) : null}
 
-            {renderedMainView === "product" && <ProductModeView sidebarWidth={leftWidth} sidebarCollapsed={sidebarCollapsed} onSidebarResize={handleLeftResize} />}
+            {renderedMainView === "product" && <>
+              <section ref={draftPanelThreadId ? rightPanelMainRef : undefined}
+                className="relative flex min-w-0 flex-1 overflow-hidden"
+                style={draftPanelVisible ? (previewFullscreen ? { display: "none" } : fullscreenMainStyle) : undefined}>
+                <ProductModeView sidebarWidth={leftWidth} sidebarCollapsed={sidebarCollapsed}
+                  onSidebarResize={handleLeftResize} onDraftThreadChange={setProductDraftThreadId} />
+              </section>
+              {draftPanelThreadId && <>
+                {draftPanelVisible && showRightResizeHandle && <ResizeHandle onDragStart={handleRightResizeStart}
+                  onDrag={handleRightResize} onDragEnd={handleRightResizeEnd} />}
+                <div ref={rightPanelContainerRef} style={fullscreenRightPanelStyle}
+                  className={draftPanelVisible ? fullscreenRightPanelClassName : "hidden"}>
+                  <RightPanel threadId={draftPanelThreadId} moduleMode={panelModule} hideTabs
+                    listenForResourcePreview={listenForDraftPreview}
+                    observeCompletedResources={false}
+                    onRequestPreviewMode={selectPreviewModule} onRequestWorkMode={closeDraftPanel}
+                    onClosePanel={closeDraftPanel} onPreviewFullscreenChange={setPreviewFullscreen}
+                    onBrowserFullscreenChange={setBrowserFullscreen} />
+                </div>
+              </>}
+            </>}
 
             {renderedMainView === "design" && <DesignModeEntryView sidebarWidth={leftWidth} sidebarCollapsed={sidebarCollapsed} onSidebarResize={handleLeftResize} onSidebarWidthChange={handleLeftWidthChange} />}
 
@@ -1684,6 +1719,7 @@ function App(): React.JSX.Element {
                 restoreThreadPreview={restoreThreadPreview}
                 renderedMainView={renderedMainView}
                 renderedPanelThreadId={renderedRightPanelThreadId}
+                draftPanelThreadId={draftPanelThreadId}
                 btwTabsVisible={showBtwTabs}
                 btwPaneVisible={showBtwTabs && !mainTabVisible}
                 sideChatSplit={sideChatSplit}

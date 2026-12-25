@@ -3,6 +3,7 @@ import { fetchUserGenerationSplit } from "./user-generation-split"
 import {
   aggregateProductOperations,
   fillProductRequirementCreations,
+  fillProductRequirementNames,
   PRODUCT_EVENTS,
   type ProductEventFact
 } from "../../shared/product-mode-operations"
@@ -16918,6 +16919,8 @@ async function fetchProductModeOperations(range: TimeRange, opts?: OrgFilterOpti
   const scope = [{ term: { eventCategory: "product" } }, ...(orgFilter ? [orgFilter] : [])]
   const events = await fetchProductModeEvents([
     ...scope,
+    // Name events are retrieved once below, independently of the date range.
+    { bool: { must_not: [{ term: { eventName: PRODUCT_EVENTS.nameUpdated } }] } },
     { range: { eventTime: { gte: range.from, lte: range.to } } }
   ])
 
@@ -16939,6 +16942,19 @@ async function fetchProductModeOperations(range: TimeRange, opts?: OrgFilterOpti
     data.localRequirementDetails,
     priorCreations
   )
+  // Reuse the existing scoped read query. Changing the date range changes the
+  // included requirements, not the display name of those requirements.
+  for (let offset = 0; offset < data.localRequirementDetails.length; offset += historyBatchSize) {
+    const rows = data.localRequirementDetails.slice(offset, offset + historyBatchSize)
+    const nameFacts = await fetchProductModeEvents([
+      ...scope,
+      { term: { eventName: PRODUCT_EVENTS.nameUpdated } },
+      { terms: { "properties.requirementId": rows.map(row => row.id) } },
+      { exists: { field: "properties.requirementName" } }
+    ])
+    const enriched = fillProductRequirementNames(rows, nameFacts)
+    data.localRequirementDetails.splice(offset, enriched.length, ...enriched)
+  }
   return data
 }
 

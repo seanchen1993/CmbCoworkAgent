@@ -1,8 +1,13 @@
 import { Fragment, useMemo, useState } from "react"
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowDownUp,
+  ArrowUp,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CornerDownRight,
   EllipsisVertical,
   FilePlus2,
   Loader2,
@@ -11,7 +16,6 @@ import {
   Trash2
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import {
   Dialog,
   DialogContent,
@@ -39,8 +43,10 @@ import {
   getRequirementPrototypeStatus,
   isRequirementGenerated,
   isRequirementPublished,
+  sortRequirementsByTime,
+  DEFAULT_REQUIREMENT_TIME_SORT,
   type RequirementRecord,
-  type RequirementUser
+  type RequirementTimeSort
 } from "./requirement-data"
 import type { RequirementSourceFilter } from "./requirement-history-filter"
 import { RequirementStatusTags } from "./RequirementStatusTags"
@@ -59,41 +65,9 @@ import { useRequirementProductStore } from "@/lib/requirement-product-store"
 const PAGE_SIZE_OPTIONS = [15, 30, 50, 100, 200] as const
 export type { RequirementSourceFilter } from "./requirement-history-filter"
 
-function initials(value: string): string {
-  return (value.trim().slice(0, 1) || "需").toUpperCase()
-}
-
-const AVATAR_TONE_CLASSES = [
-  "bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300",
-  "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300",
-  "bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300",
-  "bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300",
-  "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300",
-  "bg-cyan-100 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-300",
-  "bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300",
-  "bg-fuchsia-100 text-fuchsia-700 dark:bg-fuchsia-500/20 dark:text-fuchsia-300",
-  "bg-lime-100 text-lime-700 dark:bg-lime-500/20 dark:text-lime-300",
-  "bg-teal-100 text-teal-700 dark:bg-teal-500/20 dark:text-teal-300",
-  "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300",
-  "bg-purple-100 text-purple-700 dark:bg-purple-500/20 dark:text-purple-300",
-  "bg-pink-100 text-pink-700 dark:bg-pink-500/20 dark:text-pink-300",
-  "bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300",
-  "bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300",
-  "bg-yellow-100 text-yellow-700 dark:bg-yellow-500/20 dark:text-yellow-300"
-] as const
-
-function avatarToneClass(value: string): string {
-  const label = initials(value)
-  let hash = 0
-  for (const character of label) hash = (hash * 31 + (character.codePointAt(0) ?? 0)) >>> 0
-  return AVATAR_TONE_CLASSES[hash % AVATAR_TONE_CLASSES.length]
-}
-
-function sourceTagClass(origin: RequirementRecord["origin"]): string {
-  if (origin === "space") {
-    return "bg-primary/10 text-primary"
-  }
-  return "bg-status-info/10 text-status-info"
+function formatTableDate(value?: string): string {
+  const date = value?.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T]|$)/)
+  return date ? `${date[1]}-${date[2].padStart(2, "0")}-${date[3].padStart(2, "0")}` : value || "—"
 }
 
 function SourceTag({
@@ -139,7 +113,6 @@ function SourceTag({
 export function RequirementHistoryList({
   requirements,
   visibleItems,
-  currentUser,
   query,
   sourceFilter,
   loading,
@@ -152,6 +125,8 @@ export function RequirementHistoryList({
   activeRequirementId,
   initialLocalPage,
   onLocalPageChange,
+  localSort: sort = DEFAULT_REQUIREMENT_TIME_SORT,
+  onLocalSortChange,
   onActivate,
   mineOnly,
   systemId,
@@ -163,7 +138,6 @@ export function RequirementHistoryList({
 }: {
   requirements: RequirementRecord[]
   visibleItems: RequirementRecord[]
-  currentUser: RequirementUser | null
   query: string
   sourceFilter: RequirementSourceFilter
   loading: boolean
@@ -176,6 +150,8 @@ export function RequirementHistoryList({
   activeRequirementId?: string | null
   initialLocalPage?: number
   onLocalPageChange?: (page: number) => void
+  localSort?: RequirementTimeSort
+  onLocalSortChange?: (sort: RequirementTimeSort) => void
   onActivate: (requirement: RequirementRecord, page: number) => void
   mineOnly: boolean
   systemId: string | null
@@ -222,6 +198,7 @@ export function RequirementHistoryList({
   }, [threads])
   const filterKey = `${systemId ?? "all"}\u0000${sourceFilter}\u0000${mineOnly}\u0000${query}\u0000${statusFilterKey}`
   const [pageState, setPageState] = useState({ filterKey, page: initialLocalPage ?? 1 })
+  const [expanded, setExpanded] = useState({ scope: "", ids: new Set<string>() })
   const [toDelete, setToDelete] = useState<RequirementRecord | null>(null)
   const [toOpen, setToOpen] = useState<RequirementRecord | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
@@ -243,9 +220,30 @@ export function RequirementHistoryList({
       )
     )
   ).sort((a, b) => a - b)
+  const isSpace = sourceFilter === "space"
+  const sortedItems = useMemo(
+    () =>
+      isSpace || (sort.field === "updatedAt" && sort.direction === "desc")
+        ? visibleItems
+        : sortRequirementsByTime(visibleItems, sort.field, sort.direction),
+    [isSpace, visibleItems, sort]
+  )
   const pageItems = usesServerPagination
     ? visibleItems
-    : visibleItems.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+    : sortedItems.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+  const expansionScope = `${filterKey}\u0000${currentPage}\u0000${pageSize}`
+  const toggleFunctions = (id: string): void => {
+    setExpanded((previous) => {
+      const ids = new Set(
+        previous.scope === expansionScope
+          ? pageItems.filter((item) => previous.ids.has(item.id)).map((item) => item.id)
+          : []
+      )
+      if (ids.has(id)) ids.delete(id)
+      else ids.add(id)
+      return { scope: expansionScope, ids }
+    })
+  }
   const localListIsEmpty =
     sourceFilter === "local" &&
     !query.trim() &&
@@ -276,6 +274,35 @@ export function RequirementHistoryList({
     setPageState({ filterKey, page: nextPage })
     onLocalPageChange?.(nextPage)
   }
+  const renderDateHeader = (field: typeof sort.field, label: string): React.JSX.Element => {
+    const active = sort.field === field
+    const Icon = active ? (sort.direction === "asc" ? ArrowUp : ArrowDown) : ArrowDownUp
+    return (
+      <th
+        scope="col"
+        className="w-28"
+        aria-sort={active ? (sort.direction === "asc" ? "ascending" : "descending") : "none"}
+      >
+        <button
+          type="button"
+          className="inline-flex items-center gap-1 hover:text-primary"
+          onClick={() => {
+            onLocalSortChange?.({
+              field,
+              direction: active && sort.direction === "desc" ? "asc" : "desc"
+            })
+            changeLocalPage(1)
+          }}
+        >
+          {label}
+          <Icon
+            className={cn("size-3 shrink-0", active ? "text-primary" : "text-muted-foreground")}
+            aria-hidden
+          />
+        </button>
+      </th>
+    )
+  }
   const changePageSize = (value: string): void => {
     const size = Number(value)
     if (!Number.isFinite(size) || size === pageSize) return
@@ -287,7 +314,7 @@ export function RequirementHistoryList({
   return (
     <>
       <section className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
-        <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+        <div className="min-h-0 flex-1 overflow-auto">
           {loading ? (
             <RequirementListLoading label="正在加载需求空间3.0列表" />
           ) : errorMessage ? (
@@ -304,199 +331,353 @@ export function RequirementHistoryList({
               </p>
             </div>
           ) : pageItems.length ? (
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-3">
-              {pageItems.map((item) => {
-                const owner = item.owner ?? (item.origin === "local" ? currentUser : null)
-                const hasLoadingSession =
-                  loadingRequirementIds.has(item.id) ||
-                  item.threadIds.some((threadId) => loadingThreadIds.has(threadId)) ||
-                  item.developmentThreadIds.some((threadId) => loadingThreadIds.has(threadId))
-                const spaceDesign =
-                  item.origin === "space" ? findRequirementDesignEntry(item.id) : null
-                const developmentStatus =
-                  item.developmentThreadIds.length > 0 ||
-                  developingRequirementIds.has(item.id) ||
-                  Boolean(findRequirementDevelopmentAssociation(item.id))
-                    ? "in-progress"
-                    : "not-started"
-                const standardized = item.origin === "space" || isRequirementGenerated(item)
-                const { hasPrototype, hasPrototypeDesignSession } = item.origin === "space"
-                  ? {
-                      hasPrototype: Boolean(spaceDesign?.htmlFile?.trim()),
-                      hasPrototypeDesignSession: Boolean(spaceDesign?.htmlId?.trim())
-                    }
-                  : getRequirementPrototypeStatus(item, requirementRelations[item.id]?.designSessions)
-                const published = item.origin === "space" || isRequirementPublished(item)
-                const description =
-                  item.prdManifest.prd.description ||
-                  item.initialDescription ||
-                  item.sourceName ||
-                  "暂无需求描述"
-                return (
-                  <article
-                    key={item.id}
-                    role="button"
-                    tabIndex={0}
-                    className={cn(
-                      "group relative flex min-h-[152px] cursor-pointer flex-col rounded-xl border border-border bg-background-elevated p-3 ring-primary/20 transition-[border-color,box-shadow] duration-200 hover:border-primary/70 hover:ring-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      item.id === activeRequirementId && "border-primary ring-1 ring-primary/30"
+            <div className="max-h-full overflow-auto rounded-lg border border-border bg-background-elevated">
+              <table
+                aria-label={isSpace ? "需求空间3.0" : "本地PRD需求"}
+                className={cn(
+                  "w-full table-fixed border-separate border-spacing-0 text-left text-xs",
+                  isSpace ? "min-w-[1148px]" : "min-w-[1124px]"
+                )}
+              >
+                <thead className="sticky top-0 z-20 bg-muted text-xs text-foreground [&_th]:border-b [&_th]:border-border [&_th]:px-3 [&_th]:py-2.5 [&_th]:font-medium">
+                  <tr>
+                    {!isSpace && (
+                      <th scope="col" className="w-32">
+                        系统
+                      </th>
                     )}
-                    onClick={(event) => {
-                      if ((event.target as HTMLElement).closest("button, a, input")) return
-                      onActivate(item, currentPage)
-                      item.workspaceMissing ? setToOpen(item) : onOpen(item)
-                    }}
-                    onKeyDown={(event) => {
-                      if (
-                        event.target !== event.currentTarget ||
-                        (event.key !== "Enter" && event.key !== " ")
-                      )
-                        return
-                      event.preventDefault()
-                      onActivate(item, currentPage)
-                      item.workspaceMissing ? setToOpen(item) : onOpen(item)
-                    }}
-                  >
-                    <div className="flex min-w-0 items-start gap-2 pr-8">
-                      <span
-                        className="mt-0.5 inline-flex max-w-[180px] shrink-0 items-center gap-1.5 rounded-md bg-muted/70 px-2 py-0.5 text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-border/60"
-                        title={item.system}
-                      >
-                        <span
-                          aria-hidden
+                    <th scope="col">需求名称</th>
+                    {!isSpace && (
+                      <th scope="col" className="w-48">
+                        需求描述
+                      </th>
+                    )}
+                    {isSpace && (
+                      <>
+                        <th scope="col" className="w-16">
+                          类型
+                        </th>
+                        <th scope="col" className="w-16">
+                          优先级
+                        </th>
+                        <th scope="col" className="w-44">
+                          负责人
+                        </th>
+                      </>
+                    )}
+                    {!isSpace && renderDateHeader("createdAt", "创建时间")}
+                    {isSpace ? (
+                      <th scope="col" className="w-28">
+                        创建时间
+                      </th>
+                    ) : (
+                      renderDateHeader("updatedAt", "更新时间")
+                    )}
+                    {isSpace && (
+                      <th scope="col" className="w-28">
+                        需求状态
+                      </th>
+                    )}
+                    {!isSpace && (
+                      <th scope="col" className="w-24">
+                        规范状态
+                      </th>
+                    )}
+                    <th
+                      scope="col"
+                      className={cn("w-24", isSpace && "sticky right-24 z-10 border-l bg-muted")}
+                    >
+                      原型状态
+                    </th>
+                    {!isSpace && (
+                      <th scope="col" className="w-24">
+                        发布状态
+                      </th>
+                    )}
+                    <th
+                      scope="col"
+                      className={cn("w-24", isSpace && "sticky right-0 z-10 bg-muted")}
+                    >
+                      开发状态
+                    </th>
+                    {!isSpace && (
+                      <th scope="col" className="sticky right-0 w-16 border-l bg-muted text-center">
+                        操作
+                      </th>
+                    )}
+                  </tr>
+                </thead>
+                <tbody className="[&_td]:border-b [&_td]:border-border [&_td]:px-3 [&_td]:py-2.5 [&_tr:last-child_td]:border-b-0">
+                  {pageItems.map((item) => {
+                    const owner = item.owner
+                    const systemName = isSpace ? item.digitalProductName?.trim() : item.system
+                    const hasLoadingSession =
+                      loadingRequirementIds.has(item.id) ||
+                      item.threadIds.some((threadId) => loadingThreadIds.has(threadId)) ||
+                      item.developmentThreadIds.some((threadId) => loadingThreadIds.has(threadId))
+                    const spaceDesign =
+                      item.origin === "space" ? findRequirementDesignEntry(item.id) : null
+                    const developmentStatus =
+                      item.developmentThreadIds.length > 0 ||
+                      developingRequirementIds.has(item.id) ||
+                      Boolean(findRequirementDevelopmentAssociation(item.id))
+                        ? "in-progress"
+                        : "not-started"
+                    const standardized = item.origin === "space" || isRequirementGenerated(item)
+                    const { hasPrototype, hasPrototypeDesignSession } =
+                      item.origin === "space"
+                        ? {
+                            hasPrototype: Boolean(spaceDesign?.htmlFile?.trim()),
+                            hasPrototypeDesignSession: Boolean(spaceDesign?.htmlId?.trim())
+                          }
+                        : getRequirementPrototypeStatus(
+                            item,
+                            requirementRelations[item.id]?.designSessions
+                          )
+                    const published = item.origin === "space" || isRequirementPublished(item)
+                    const description =
+                      item.prdManifest.prd.description ||
+                      item.initialDescription ||
+                      item.sourceName ||
+                      "暂无需求描述"
+                    const functionTitles = isSpace ? item.functionTitles : undefined
+                    const functionsExpanded =
+                      expanded.scope === expansionScope && expanded.ids.has(item.id)
+                    return (
+                      <Fragment key={item.id}>
+                        <tr
                           className={cn(
-                            "size-1.5 shrink-0 rounded-full",
-                            systemTagToneClass(item.systemId)
+                            "cursor-pointer bg-background-elevated transition-colors hover:bg-muted/50 focus-within:bg-muted/50",
+                            item.id === activeRequirementId && "bg-primary/10"
                           )}
-                        />
-                        <span className="min-w-0 truncate">{item.system}</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onActivate(item, currentPage)
-                          item.workspaceMissing ? setToOpen(item) : onOpen(item)
-                        }}
-                        className="min-w-0 flex-1 truncate whitespace-nowrap text-left text-sm font-semibold text-foreground outline-none hover:text-primary focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        {item.title}
-                      </button>
-                      {item.origin !== "space" && isRequirementPublished(item) ? (
-                        <SourceTag
-                          label="需求空间3.0"
-                          hint="此本地需求已发布到需求空间3.0。"
-                          className={sourceTagClass("space")}
-                        />
-                      ) : null}
-                      {item.origin === "local" && requirementRelations[item.id]?.remoteFeatureId ? (
-                        <SourceTag
-                          label="远端"
-                          hint="此本地需求由远端特性发起，关联需求价值回检平台中的原始特性。"
-                          className="bg-cyan-500/10 text-cyan-700 dark:text-cyan-300"
-                        />
-                      ) : null}
-                    </div>
-                    {item.origin !== "space" ? (
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <button
-                            type="button"
-                            className="absolute right-3 top-3 flex size-7 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-background-interactive hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                            aria-label={`${item.title} 更多操作`}
-                          >
-                            <EllipsisVertical className="size-4" />
-                          </button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent
-                          align="end"
-                          onClick={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            if ((event.target as HTMLElement).closest("button, a, input")) return
+                            onActivate(item, currentPage)
+                            item.workspaceMissing ? setToOpen(item) : onOpen(item)
+                          }}
                         >
-                          <DropdownMenuItem
-                            disabled={item.readOnly}
-                            onSelect={() => onChangeSystem(item)}
-                          >
-                            <Pencil />
-                            更换系统
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            variant="destructive"
-                            disabled={item.readOnly}
-                            onSelect={() => setToDelete(item)}
-                          >
-                            <Trash2 />
-                            删除
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    ) : null}
-                    <div className="mt-3 space-y-2 text-xs text-muted-foreground">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="shrink-0">负责人：</span>
-                        <Avatar className="size-4 shrink-0">
-                          <AvatarFallback
-                            className={cn(
-                              "text-[9px] font-semibold",
-                              avatarToneClass(owner?.name ?? "需求")
+                          {!isSpace && (
+                            <td>
+                              <span
+                                className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
+                                title={systemName}
+                              >
+                                <span
+                                  aria-hidden
+                                  className={cn(
+                                    "size-1.5 shrink-0 rounded-full",
+                                    systemTagToneClass(item.systemId)
+                                  )}
+                                />
+                                <span className="truncate">{systemName}</span>
+                              </span>
+                            </td>
+                          )}
+                          <td>
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {isSpace &&
+                                (functionTitles?.length ? (
+                                  <button
+                                    type="button"
+                                    aria-label={`${functionsExpanded ? "收起" : "展开"} ${item.title} 的功能`}
+                                    aria-expanded={functionsExpanded}
+                                    onClick={() => toggleFunctions(item.id)}
+                                    className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                                  >
+                                    {functionsExpanded ? (
+                                      <ChevronDown className="size-3.5" />
+                                    ) : (
+                                      <ChevronRight className="size-3.5" />
+                                    )}
+                                  </button>
+                                ) : (
+                                  <span className="size-4 shrink-0" aria-hidden />
+                                ))}
+                              <button
+                                type="button"
+                                title={item.title}
+                                onClick={() => {
+                                  onActivate(item, currentPage)
+                                  item.workspaceMissing ? setToOpen(item) : onOpen(item)
+                                }}
+                                className="min-w-0 truncate text-left text-xs font-medium text-foreground outline-none hover:text-primary focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
+                              >
+                                {item.title}
+                              </button>
+                              {isSpace && systemName && (
+                                <span
+                                  className="max-w-36 shrink-0 truncate rounded border border-sky-500/20 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300"
+                                  title={systemName}
+                                >
+                                  {systemName}
+                                </span>
+                              )}
+                              {isSpace && !!item.functionCount && (
+                                <span className="shrink-0 rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[10px] text-foreground">
+                                  功能:{item.functionCount}
+                                </span>
+                              )}
+                              {!isSpace && published && (
+                                <SourceTag
+                                  label="需求空间3.0"
+                                  hint="此本地需求已发布到需求空间3.0。"
+                                  className="bg-primary/10 text-primary"
+                                />
+                              )}
+                              {item.workspaceMissing && (
+                                <AlertTriangle
+                                  className="size-4 shrink-0 text-status-warning"
+                                  aria-label="工作目录已删除"
+                                />
+                              )}
+                              {hasLoadingSession && (
+                                <span
+                                  className="shrink-0 text-status-info"
+                                  role="status"
+                                  aria-label="需求会话正在运行"
+                                  title="需求会话正在运行"
+                                >
+                                  <Loader2 className="size-4 animate-spin" aria-hidden />
+                                </span>
+                              )}
+                            </div>
+                            {!isSpace && requirementRelations[item.id]?.remoteFeatureId && (
+                              <div className="mt-1 flex flex-wrap gap-1.5">
+                                <SourceTag
+                                  label="远端"
+                                  hint="此本地需求由远端特性发起，关联需求价值回检平台中的原始特性。"
+                                  className="bg-cyan-500/10 text-cyan-700 dark:text-cyan-300"
+                                />
+                              </div>
                             )}
+                          </td>
+                          {!isSpace && (
+                            <td
+                              className="truncate text-xs text-muted-foreground"
+                              title={description}
+                            >
+                              {description}
+                            </td>
+                          )}
+                          {isSpace && (
+                            <td className="text-xs text-muted-foreground">
+                              {item.requirementType === "TECH"
+                                ? "技改"
+                                : item.requirementType === "BUSINESS"
+                                  ? "业务"
+                                  : "其他"}
+                            </td>
+                          )}
+                          {isSpace && (
+                            <td
+                              className="truncate text-xs text-muted-foreground"
+                              title={item.priority}
+                            >
+                              {item.priority || "—"}
+                            </td>
+                          )}
+                          {isSpace && (
+                            <td>
+                              <div
+                                className="truncate text-xs text-muted-foreground"
+                                title={owner ? `${owner.name}/${owner.id}` : "用户信息暂无"}
+                              >
+                                <span className="truncate">
+                                  {owner ? `${owner.name}/${owner.id}` : "用户信息暂无"}
+                                </span>
+                              </div>
+                            </td>
+                          )}
+                          {!isSpace && (
+                            <td
+                              className="whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+                              title={item.createdAt}
+                            >
+                              {formatTableDate(item.createdAt)}
+                            </td>
+                          )}
+                          <td
+                            className="whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+                            title={item.updatedAt}
                           >
-                            {initials(owner?.name ?? "需求")}
-                          </AvatarFallback>
-                        </Avatar>
-                        <span className="min-w-0 truncate">
-                          {owner ? `${owner.name}/${owner.id}` : "用户信息暂无"}
-                        </span>
-                        {item.workspaceMissing ? (
-                          <AlertTriangle
-                            className="size-4 shrink-0 text-status-warning"
-                            aria-label="工作目录已删除"
+                            {formatTableDate(item.updatedAt || "暂无")}
+                          </td>
+                          {isSpace && (
+                            <td>
+                              {item.status ? (
+                                <RequirementSpaceStatusTag status={item.status} plain />
+                              ) : (
+                                "—"
+                              )}
+                            </td>
+                          )}
+                          <RequirementStatusTags
+                            asTableCells
+                            hideStandardizedAndPublished={isSpace}
+                            designPageTitles={item.designSource?.pages.map((page) => page.title)}
+                            standardized={standardized}
+                            hasPrototype={hasPrototype}
+                            hasPrototypeDesignSession={hasPrototypeDesignSession}
+                            published={published}
+                            developmentStatus={developmentStatus}
                           />
-                        ) : null}
-                      </div>
-                      <div className="truncate tabular-nums">
-                        {item.origin === "space" ? "创建时间" : "更新时间"}：
-                        {item.updatedAt || "暂无"}
-                      </div>
-                      <div className="flex min-w-0 items-center gap-2" title={description}>
-                        <span className="min-w-0 truncate">需求描述：{description}</span>
-                        {item.origin === "space" ? (
-                          <span className="shrink-0 whitespace-nowrap">
-                            功能 {item.functionCount ?? 0}
-                          </span>
-                        ) : null}
-                      </div>
-                    </div>
-                    <div className="mt-auto flex items-end justify-between gap-2 pt-3">
-                      <RequirementStatusTags
-                        hideStandardizedAndPublished={item.origin === "space"}
-                        designPageTitles={item.designSource?.pages.map(page => page.title)}
-                        standardized={standardized}
-                        hasPrototype={hasPrototype}
-                        hasPrototypeDesignSession={hasPrototypeDesignSession}
-                        published={published}
-                        developmentStatus={developmentStatus}
-                      />
-                      <div className="ml-auto flex shrink-0 items-center gap-2">
-                        {item.origin === "space" && item.status ? (
-                          <RequirementSpaceStatusTag status={item.status} />
-                        ) : null}
-                        {hasLoadingSession ? (
-                          <span
-                            className="inline-flex items-center text-primary"
-                            role="status"
-                            aria-label="需求会话正在运行"
-                            title="需求会话正在运行"
-                          >
-                            <Loader2
-                              className="size-4 animate-spin text-status-info drop-shadow-[0_0_4px_currentColor]"
-                              aria-hidden
-                            />
-                          </span>
-                        ) : null}
-                      </div>
-                    </div>
-                  </article>
-                )
-              })}
+                          {!isSpace && (
+                            <td className="sticky right-0 z-10 border-l bg-background-elevated text-center">
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <button
+                                    type="button"
+                                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-background-interactive hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                                    aria-label={`${item.title} 更多操作`}
+                                  >
+                                    <EllipsisVertical className="size-4" />
+                                  </button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent
+                                  align="end"
+                                  onClick={(event) => event.stopPropagation()}
+                                >
+                                  <DropdownMenuItem
+                                    disabled={item.readOnly}
+                                    onSelect={() => onChangeSystem(item)}
+                                  >
+                                    <Pencil />
+                                    更换系统
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    variant="destructive"
+                                    disabled={item.readOnly}
+                                    onSelect={() => setToDelete(item)}
+                                  >
+                                    <Trash2 />
+                                    删除
+                                  </DropdownMenuItem>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            </td>
+                          )}
+                        </tr>
+                        {functionsExpanded &&
+                          functionTitles?.map((title, index) => (
+                            <tr key={index} className="bg-muted/20">
+                              <td colSpan={8}>
+                                <div className="flex min-w-0 items-center gap-2 pl-6 text-xs text-muted-foreground">
+                                  <CornerDownRight
+                                    className="size-3.5 shrink-0 text-status-warning"
+                                    aria-hidden
+                                  />
+                                  <span className="truncate" title={title}>
+                                    {title}
+                                  </span>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                      </Fragment>
+                    )
+                  })}
+                </tbody>
+              </table>
             </div>
           ) : localListIsEmpty ? (
             <div className="flex h-full min-h-[360px] flex-col items-center justify-center px-6 text-center">
@@ -528,11 +709,11 @@ export function RequirementHistoryList({
 
         <div
           className={cn(
-            "shrink-0 flex-wrap items-center justify-end gap-2 pt-5 text-xs text-muted-foreground",
+            "shrink-0 flex-wrap items-center justify-end gap-2 pt-4 text-xs text-muted-foreground",
             localListIsEmpty || errorMessage ? "hidden" : "flex"
           )}
         >
-          <span className="mr-2">共 {serverTotal ?? visibleItems.length} 条</span>
+          <span className="mr-auto">共 {serverTotal ?? visibleItems.length} 条</span>
           <button
             type="button"
             disabled={currentPage <= 1}
@@ -541,7 +722,7 @@ export function RequirementHistoryList({
                 ? onServerPageChange(currentPage - 2)
                 : changeLocalPage(currentPage - 1)
             }
-            className="flex size-8 items-center justify-center rounded-lg border border-border bg-background-elevated disabled:opacity-40"
+            className="flex size-8 items-center justify-center rounded-md border border-border bg-background-elevated hover:bg-muted disabled:opacity-40"
             aria-label="上一页"
           >
             <ChevronLeft className="size-4" />
@@ -560,7 +741,7 @@ export function RequirementHistoryList({
                   usesServerPagination ? onServerPageChange(number - 1) : changeLocalPage(number)
                 }
                 className={cn(
-                  "size-8 rounded-lg border text-xs font-semibold",
+                  "size-8 rounded-md border text-xs font-medium hover:bg-muted",
                   number === currentPage
                     ? "border-primary/30 bg-primary/10 text-primary"
                     : "border-border bg-background-elevated text-muted-foreground"
@@ -578,13 +759,16 @@ export function RequirementHistoryList({
                 ? onServerPageChange(currentPage)
                 : changeLocalPage(currentPage + 1)
             }
-            className="flex size-8 items-center justify-center rounded-lg border border-border bg-background-elevated disabled:opacity-40"
+            className="flex size-8 items-center justify-center rounded-md border border-border bg-background-elevated hover:bg-muted disabled:opacity-40"
             aria-label="下一页"
           >
             <ChevronRight className="size-4" />
           </button>
           <Select value={String(pageSize)} onValueChange={changePageSize}>
-            <SelectTrigger className="ml-1 h-8 w-[104px] rounded-lg text-xs" aria-label="每页条数">
+            <SelectTrigger
+              className="ml-1 h-8 w-[104px] rounded-md border-border bg-background-elevated text-xs text-muted-foreground shadow-none hover:bg-muted"
+              aria-label="每页条数"
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

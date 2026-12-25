@@ -191,12 +191,11 @@ function MarkdownFilePreviewLink({
           // Let the overlay coordinator choose between the standard right panel
           // and the resource drawer. Updating the collapsed state directly here
           // can unmount the only request listener before it consumes this event.
-          openResourcePanelOverlay("preview")
           emitOpenResourcePreview({
             threadId,
             filePath: previewPath,
             workspacePathKind: "absolute"
-          })
+          }, undefined, () => openResourcePanelOverlay("preview"))
         } catch (error) {
           console.error("[MarkdownFilePreviewLink] Failed to open file preview:", error)
         }

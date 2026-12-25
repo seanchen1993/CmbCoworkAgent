@@ -39,7 +39,13 @@ function statusTone(status: string): string {
   return "border-border bg-muted text-muted-foreground"
 }
 
-export function RequirementSpaceStatusTag({ status }: { status: string }): React.JSX.Element {
+export function RequirementSpaceStatusTag({
+  status,
+  plain = false
+}: {
+  status: string
+  plain?: boolean
+}): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const clearCloseTimer = (): void => {
@@ -87,7 +93,8 @@ export function RequirementSpaceStatusTag({ status }: { status: string }): React
           aria-label={`需求空间状态：${status}，悬停查看全部状态`}
           className={cn(
             "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            statusTone(status)
+            statusTone(status),
+            plain && "border-0 bg-transparent px-0"
           )}
         >
           <span className="size-1.5 rounded-full bg-current" aria-hidden />

@@ -186,7 +186,7 @@ export function ProductModeNavigation({
       }}
       onDelete={() => actions.setThreadToDelete(thread)} onExport={() => void actions.handleExportThread(thread)}
       onStartEditing={() => {
-        if (existing) actions.startEditing(id, thread.title || "")
+        if (existing && admitSidebarThread(existing)) actions.startEditing(id, thread.title || "")
         else void window.api.threads.get(id).then(fresh => {
           if (fresh && admitSidebarThread(fresh)) actions.startEditing(id, fresh.title || "")
           else toast.error("会话不存在，请刷新后重试")

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest"
 import {
   aggregateProductOperations,
   fillProductRequirementCreations,
+  fillProductRequirementNames,
+  PRODUCT_EVENTS,
   type ProductEventFact
 } from "./product-mode-operations"
 
@@ -22,6 +24,40 @@ const at = (
 const range = { from: "2026-12-01T00:00:00+08:00", to: "2026-12-31T23:59:59+08:00" }
 
 describe("aggregateProductOperations", () => {
+  it("uses the latest explicit name without altering the first creation time, identity, counts or row scope", () => {
+    const facts = [
+      at(PRODUCT_EVENTS.created, "draft-name", "2026-12-02", { creationEntry: "draft", requirementName: "新需求草稿" }),
+      at(PRODUCT_EVENTS.prd, "draft-name", "2026-12-04", { creationEntry: "draft", requirementName: "规范文档标题" }),
+      { ...at(PRODUCT_EVENTS.nameUpdated, "draft-name", "2026-12-03", { creationEntry: "draft", requirementName: "首次标题" }), sapId: "editor", upperOrgLv1: "其他室" },
+      { ...at(PRODUCT_EVENTS.nameUpdated, "draft-name", "2026-12-05", { creationEntry: "draft", requirementName: "最新名称" }), sapId: "editor", upperOrgLv1: "其他室" },
+      at(PRODUCT_EVENTS.nameUpdated, "only-name", "2026-12-06", { requirementName: "无创建事实" }),
+      at(PRODUCT_EVENTS.nameUpdated, "draft-name", "2026-12-06", { requirementName: "新需求草稿" })
+    ]
+    const result = aggregateProductOperations(facts, range)
+    expect(result.totals).toMatchObject({ created: 1, draftCreated: 1, prdCreated: 0, prd: 1 })
+    expect(result.localRequirementDetails).toHaveLength(1)
+    expect(result.localRequirementDetails[0]).toMatchObject({
+      id: "draft-name", name: "最新名称", time: facts[0].eventTime, user: "甲", org: "第一室"
+    })
+    expect(result.orgDetails.map(row => row.name)).toEqual(["第一室"])
+    const updated = fillProductRequirementNames(result.localRequirementDetails, [
+      at(PRODUCT_EVENTS.nameUpdated, "draft-name", "2027-01-01", { requirementName: "范围外更新的名称" }),
+      at(PRODUCT_EVENTS.nameUpdated, "only-name", "2027-01-02", { requirementName: "不应新增记录" })
+    ])
+    expect(updated).toEqual([{ ...result.localRequirementDetails[0], name: "范围外更新的名称" }])
+  })
+
+  it("leaves creation names unchanged without explicit name updates", () => {
+    const result = aggregateProductOperations([
+      at(PRODUCT_EVENTS.created, "draft", "2026-12-01", { creationEntry: "draft", requirementName: "新需求草稿" }),
+      at(PRODUCT_EVENTS.prd, "draft", "2026-12-03", { creationEntry: "draft", requirementName: "草稿 PRD 标题" }),
+      at(PRODUCT_EVENTS.created, "prd", "2026-12-01", { creationEntry: "local", requirementName: "已有真实名称" }),
+      at(PRODUCT_EVENTS.prd, "prd", "2026-12-03", { creationEntry: "local", requirementName: "文档标题" }),
+    ], range)
+    expect(result.localRequirementDetails.find(row => row.id === "draft")?.name).toBe("新需求草稿")
+    expect(result.localRequirementDetails.find(row => row.id === "prd")?.name).toBe("已有真实名称")
+  })
+
   it("deduplicates facts and calculates conversion on the same creation cohort", () => {
     const result = aggregateProductOperations(
       [
@@ -68,6 +104,7 @@ describe("aggregateProductOperations", () => {
         event("product.requirement.created", "draft", "2026-12-03", "local"),
         { ...event("product.requirement.created", "local", "2026-12-02", "local"), sapId: "u2" },
         event("product.requirement.created", "legacy", "2026-12-03"),
+        event("product.requirement.created", "unknown", "2026-12-03", "unknown"),
         { ...event("product.requirement.created", "no-sap", "2026-12-04", "draft"), sapId: "" },
         event("product.prd.generated", "draft", "2026-12-05", "draft"),
         event("product.requirement.published", "draft", "2026-12-06", "draft"),
@@ -81,18 +118,18 @@ describe("aggregateProductOperations", () => {
       range
     )
     expect(result.totals).toMatchObject({
-      created: 4,
+      created: 5,
       draftCreated: 2,
-      prdCreated: 1,
+      prdCreated: 3,
       prd: 2,
       published: 1,
       localDesign: 1,
       localDevelopment: 1,
       spaceDesign: 1
     })
-    expect(result.orgDetails[0]).toMatchObject({ created: 4, draftCreated: 2, prdCreated: 1 })
+    expect(result.orgDetails[0]).toMatchObject({ created: 5, draftCreated: 2, prdCreated: 3 })
     expect(result.userDetails).toMatchObject([
-      { id: "u1", created: 2, draftCreated: 1, prdCreated: 0 },
+      { id: "u1", created: 3, draftCreated: 1, prdCreated: 2 },
       { id: "u2", created: 1, draftCreated: 0, prdCreated: 1 }
     ])
     const rows = Object.fromEntries(result.localRequirementDetails.map((row) => [row.id, row]))
@@ -104,7 +141,8 @@ describe("aggregateProductOperations", () => {
       developed: true
     })
     expect(rows.local.creationEntry).toBe("local")
-    expect(rows.legacy.creationEntry).toBeNull()
+    expect(rows.legacy.creationEntry).toBe("local")
+    expect(rows.unknown.creationEntry).toBe("local")
     expect(rows.older.creationEntry).toBe("draft")
     expect(result.spaceRequirementDetails[0]).not.toHaveProperty("creationEntry")
   })
@@ -130,7 +168,7 @@ describe("aggregateProductOperations", () => {
     ])
     expect(result.totals).toMatchObject({ created: 0, draftCreated: 0, prdCreated: 0 })
     expect(filled).toMatchObject([
-      { id: "historical-unknown", creationEntry: null },
+      { id: "historical-unknown", creationEntry: "local" },
       { id: "historical-draft", creationEntry: "draft", name: "历史草稿", designed: true }
     ])
   })
@@ -209,7 +247,7 @@ describe("aggregateProductOperations", () => {
         name: "甲",
         created: 1,
         draftCreated: 0,
-        prdCreated: 0,
+        prdCreated: 1,
         prd: 1,
         published: 1,
         prototypes: 2,
@@ -223,7 +261,7 @@ describe("aggregateProductOperations", () => {
         name: "甲",
         created: 1,
         draftCreated: 0,
-        prdCreated: 0,
+        prdCreated: 1,
         prd: 0,
         published: 0,
         prototypes: 0,

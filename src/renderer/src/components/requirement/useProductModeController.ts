@@ -1,5 +1,6 @@
 import { create } from "zustand"
 import { useAppStore } from "@/lib/store"
+import { invalidateOpenResourcePreviewIntent } from "@/lib/resource-preview-events"
 import {
   initializeRequirementProductState,
   setRequirementNavigation,
@@ -41,6 +42,14 @@ export const useProductModeController = create<ProductModeState>(() => ({
     return Promise.resolve(true)
   }
 }))
+
+export function closeDraftResourcePanel(threadId: string): void {
+  const state = useAppStore.getState()
+  if (state.mainView !== "product" || state.currentThreadId !== threadId) return
+  invalidateOpenResourcePreviewIntent(threadId)
+  if (state.rightModule === "browser") void window.api.browser.detach().catch(console.warn)
+  state.setRightModule("work")
+}
 
 export function activateDesignMode(): void {
   useProductModeController.setState({

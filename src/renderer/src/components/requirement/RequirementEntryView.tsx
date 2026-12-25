@@ -38,6 +38,8 @@ import {
   getRequirementThreadIds,
   getRequirementConversationThreadIds,
   sortRequirementsByUpdatedAt,
+  DEFAULT_REQUIREMENT_TIME_SORT,
+  type RequirementTimeSort,
   type RequirementRecord
 } from "./requirement-data"
 import { ensureRequirementSessionCapabilities } from "./requirement-session-capabilities"
@@ -108,6 +110,7 @@ function readRequirementListSelection(): {
   localId: string | null
   spaceId: string | null
   localPage: number
+  localSort: RequirementTimeSort
   spacePage: number
 } {
   try {
@@ -118,10 +121,14 @@ function readRequirementListSelection(): {
       localId: typeof value?.localId === "string" ? value.localId : null,
       spaceId: typeof value?.spaceId === "string" ? value.spaceId : null,
       localPage: Number.isInteger(value?.localPage) && value.localPage > 0 ? value.localPage : 1,
+      localSort: {
+        field: value?.localSort?.field === "createdAt" ? "createdAt" : "updatedAt",
+        direction: value?.localSort?.direction === "asc" ? "asc" : "desc"
+      },
       spacePage: Number.isInteger(value?.spacePage) && value.spacePage >= 0 ? value.spacePage : 0
     }
   } catch {
-    return { localId: null, spaceId: null, localPage: 1, spacePage: 0 }
+    return { localId: null, spaceId: null, localPage: 1, localSort: DEFAULT_REQUIREMENT_TIME_SORT, spacePage: 0 }
   }
 }
 
@@ -168,6 +175,7 @@ function fromRequirementSpaceItem(
     : typeof item.owner === "string"
       ? { id: item.owner, name: item.owner }
       : item.owner
+  const functions = item.functionRequirements ?? item.functionList ?? []
   const sourceTime = item.createTime || ""
   // Leanstar returns local wall-clock time without an offset. Keep that wall-clock value instead
   // of letting Date reinterpret it using an environment-dependent timezone.
@@ -219,7 +227,12 @@ function fromRequirementSpaceItem(
         ? { id: owner.id || owner.name || item.code, name: owner.name || owner.id || "需求负责人" }
         : undefined,
     readOnly: true,
-    functionCount: item.functionRequirements?.length ?? item.functionList?.length ?? 0
+    epicCode: item.epicCode,
+    digitalProductName: item.digitalProduct?.name,
+    requirementType: item.type,
+    priority: item.priority,
+    functionCount: functions.length,
+    functionTitles: functions.map((item) => item.title)
   }
 }
 
@@ -647,18 +660,10 @@ export function RequirementEntryView({
       return
     }
     setNewRequirementSource(source)
-    const { selectedSystemId, systemList } = useRequirementStore.getState()
-    const selectedSystem = systemList.find((system) => system.id === selectedSystemId)
-    const settings = getRequirementSettings()
-    const lastSelection = settings.lastSelectedDomainSelection
-    const domainSelection = selectedSystemId === settings.selectedSystemId
-      ? lastSelection
-      : undefined
-    const needsSystemSelection = !selectedSystem
-    setDraftSystemId(selectedSystem?.id ?? null)
-    setDraftDomainSelection(domainSelection)
-    setSystemDialogOpen(needsSystemSelection)
-    setRequirementDialogOpen(!needsSystemSelection)
+    setDraftSystemId(null)
+    setDraftDomainSelection(undefined)
+    setSystemDialogOpen(false)
+    setRequirementDialogOpen(true)
   }, [openCreateOnMount, screen])
 
   useEffect(() => {
@@ -1447,6 +1452,8 @@ export function RequirementEntryView({
           activeLocalRequirementId={requirementListSelection.localId}
           activeSpaceRequirementId={requirementListSelection.spaceId}
           initialLocalPage={requirementListSelection.localPage}
+          localSort={requirementListSelection.localSort}
+          onLocalSortChange={(localSort) => setRequirementListSelection((current) => ({ ...current, localSort, localPage: 1 }))}
           onActivateRequirement={(requirement, page) =>
             setRequirementListSelection((current) =>
               requirement.origin === "space"
@@ -1573,13 +1580,9 @@ export function RequirementEntryView({
             setSystemDialogOpen(false)
             setRequirementDialogOpen(true)
           }}
-          title={requirementDialogOpen ? "切换系统" : "新增需求 · 选择系统"}
-          description={
-            requirementDialogOpen
-              ? "切换后，本次需求将关联新的系统；已填写的内容会保留。"
-              : "选择系统和专题、发布单元，或手动输入系统名称。"
-          }
-          confirmLabel={requirementDialogOpen ? "确认切换" : "确认并创建需求"}
+          title={draftSystem ? "切换系统" : "选择系统（选填）"}
+          description="选择系统和专题、发布单元，或手动输入系统名称。已填写的需求内容会保留。"
+          confirmLabel={draftSystem ? "确认切换" : "确认选择"}
         />
       )}
 
@@ -1598,13 +1601,17 @@ export function RequirementEntryView({
         />
       ) : null}
 
-      {requirementDialogOpen && draftSystem && (
+      {requirementDialogOpen && (
         <NewRequirementDialog
           open
           system={draftSystem}
           domainSelection={draftDomainSelection}
           initialSource={newRequirementSource}
           onChangeSystem={() => setSystemDialogOpen(true)}
+          onClearSystem={() => {
+            setDraftSystemId(null)
+            setDraftDomainSelection(undefined)
+          }}
           onOpenChange={setRequirementDialogOpen}
           onStartConversation={async (requirement, options) => {
             const ensured = await ensureRequirementThread(requirement)

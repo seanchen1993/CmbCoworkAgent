@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import type { SkillMetadata } from "@/types"
 import { configureAppCatalogLoaders, getSkillCatalogRevision, invalidateSkillCatalog, resetAppCatalogCacheForTests } from "./app-catalog-cache"
-import { createRequirementWithSkills, ensureProductDraftSkill } from "../components/requirement/requirement-creation"
+import { createRequirementWithSkills, ensureProductDraftSkill, readRequirementSkillCatalog } from "../components/requirement/requirement-creation"
 
 import { getRequirementRelations, resetRequirementProductStoreForTests } from "./requirement-product-store"
 
@@ -41,6 +41,17 @@ it("reuses one shared local and market snapshot across concurrent and later draf
   expect(list).not.toHaveBeenCalled()
   expect(enable).not.toHaveBeenCalled()
   expect(getSkillCatalogRevision(account.pluginVersion)).toBe(revision)
+})
+
+it("shares the advanced configuration catalog with normal PRD creation", async () => {
+  const create = vi.fn(async () => ({ success: true, requirement: { reqId: "created-prd" } }))
+  vi.stubGlobal("window", { api: { skills: { list, setDisabledState: enable }, requirements: { create } } })
+  const catalog = await readRequirementSkillCatalog()
+  expect(catalog.localSkills).toEqual(skills)
+  await createRequirementWithSkills({ systemId: "system-1", title: "fixture", workDir: "/fixture", source: { type: "text", fileName: "" } })
+  expect(load).toHaveBeenCalledOnce()
+  expect(list).not.toHaveBeenCalled()
+  expect(create).toHaveBeenCalledOnce()
 })
 
 it("enables only a disabled guide and refreshes local catalog after a real mutation", async () => {

@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { Ellipsis, RefreshCw, RotateCcw, Palette } from "lucide-react"
+import { Ellipsis, RefreshCw, RotateCcw, Palette, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { findRequirementDevelopmentThreads, findRequirementDevelopmentAssociation, removeRequirementDevelopmentAssociation } from "@/lib/requirement-development"
@@ -28,7 +28,16 @@ const getResetAvailability = async (requirement: RequirementRecord, manifest: Re
   return { design, development }
 }
 
-export function DraftRequirementMoreActions({ requirement, manifest, refreshing, canRefresh, onRefresh, onResetDevelopment, onResetDesign }: {
+export type DraftRequirementAction = {
+  id: string
+  label: string
+  icon: LucideIcon
+  onSelect: () => void
+  disabled?: boolean
+  expanded?: boolean
+}
+
+export function DraftRequirementMoreActions({ requirement, manifest, refreshing, canRefresh, onRefresh, onResetDevelopment, onResetDesign, actions = [] }: {
   requirement: RequirementRecord
   manifest: RequirementPrdManifest | null
   refreshing: boolean
@@ -36,6 +45,7 @@ export function DraftRequirementMoreActions({ requirement, manifest, refreshing,
   onRefresh: () => void | Promise<void>
   onResetDevelopment: () => void | Promise<void>
   onResetDesign: () => void | Promise<void>
+  actions?: DraftRequirementAction[]
 }): React.JSX.Element {
   const [available, setAvailable] = useState({ design: false, development: false })
   const request = useRef(0)
@@ -57,6 +67,10 @@ export function DraftRequirementMoreActions({ requirement, manifest, refreshing,
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
+        {actions.map(({ id, label, icon: Icon, onSelect, disabled }) =>
+          <DropdownMenuItem key={id} disabled={disabled} onSelect={onSelect}><Icon />{label}</DropdownMenuItem>
+        )}
+        {actions.length > 0 && <DropdownMenuSeparator />}
         <DropdownMenuItem disabled={!canRefresh || refreshing} onSelect={() => void onRefresh()}>
           <RefreshCw className={cn(refreshing && "animate-spin")} />刷新状态
         </DropdownMenuItem>

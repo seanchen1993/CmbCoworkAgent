@@ -3329,7 +3329,10 @@ export async function buildGitPanelState(
       maxBufferBytes: statusMaxBufferBytes,
       excludeDirs: excludeUntrackedDirs
     }),
-    collectSkippedUntrackedGitPanelDirs(worktreePath, excludeUntrackedDirs ?? [], { silent })
+    collectSkippedUntrackedGitPanelDirs(worktreePath, excludeUntrackedDirs ?? [], { silent }).catch((error) => {
+      if (!silent) console.warn("[GitPanel] skipped directory scan failed:", error)
+      return []
+    })
   ])
   const changedFileEntries = await collectChangedFileEntriesFromStatus(
     worktreePath,
