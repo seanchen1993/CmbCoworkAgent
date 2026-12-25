@@ -1,5 +1,5 @@
 import { programSchema as schema, programDescription } from "./direct"
-import { TurnSnapshots } from "./trust"
+import { runtimeCache, TurnSnapshots } from "./trust"
 import { checkFileInputBytes, FileInputLimitError } from "../../shared/file-program-limits"
 import { randomUUID } from "node:crypto"
 import { inputFormat, materialFormat } from "./files"
@@ -172,7 +172,7 @@ export function fileProgramMiddleware(binding: Binding) {
               report: (json) => {
                 report = json
               },
-              snapshots: (turn.snapshots ??= new TurnSnapshots()),
+              snapshots: (turn.snapshots ??= new TurnSnapshots(runtimeCache)),
               budget: (turn.budget ??= { count: 0, bytes: 0 })
             },
             source: turn.source,

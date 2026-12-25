@@ -60,30 +60,54 @@ async function inventory(root: string, files: Catalog, base: boolean) {
   return names
 }
 
+// No batch barriers: a large DLL should not stall the remaining workers.
+async function parallelFiles(
+  names: string[],
+  visit: (name: string, buffer: Buffer) => Promise<void>
+) {
+  let next = 0
+  const workers = buffersForBatch().map(async (buffer) => {
+    try {
+      while (next < names.length) await visit(names[next++], buffer)
+    } catch (error) {
+      next = names.length
+      throw error
+    }
+  })
+  const results = await Promise.allSettled(workers)
+  check(results.every((item) => item.status === "fulfilled"))
+}
+
+async function fingerprint(path: string) {
+  const stat = await lstat(path, { bigint: true })
+  check(stat.isFile() && stat.nlink === 1n)
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.mode, stat.ctimeNs].join("/")
+}
+
 // The direct runner never executes installed files. Validate the source
-// inventory, then hash the actual private copy before every launch.
+// inventory, then authenticate the actual private copy before first use.
 export async function verify(
   root: string,
   files: Catalog,
   base = false,
-  mode: "full" | "snapshot" = "full"
+  mode: "full" | "snapshot" = "full",
+  stamps?: Map<string, string>
 ) {
   const names = await inventory(root, files, base)
   if (mode === "snapshot") return
-  // Bound open handles and drain each batch before deleting a failed stage.
-  const buffers = buffersForBatch()
-  for (let start = 0; start < names.length; start += buffers.length) {
-    const results = await Promise.allSettled(
-      names.slice(start, start + buffers.length).map(async (name, i) => {
-        const hash = createHash("sha256")
-        await chunks(join(root, name), buffers[i], (chunk) => {
-          hash.update(chunk)
-        })
-        check(hash.digest("hex") === files[name])
-      })
-    )
-    check(results.every((result) => result.status === "fulfilled"))
-  }
+  await parallelFiles(names, async (name, buffer) => {
+    const path = join(root, name)
+    if (stamps) {
+      const stamp = await fingerprint(path)
+      if (stamps.get(path) === stamp) return
+      stamps.set(path, stamp)
+    }
+    const hash = createHash("sha256")
+    await chunks(path, buffer, (chunk) => {
+      hash.update(chunk)
+    })
+    check(hash.digest("hex") === files[name])
+  })
 }
 
 // Only use fresh files (never links) and recheck the resulting tree. A change to
@@ -92,42 +116,35 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
   signal.throwIfAborted()
   const catalog = catalogs.get(runtime)
   check(catalog)
-  const dir =
+  const windows =
     process.platform === "win32"
-      ? await (await import("./windows")).createWindowsSnapshotDirectory()
-      : await mkdtemp(join(await realpath(tmpdir()), "cmb-runtime-"))
+      ? await (await import("./windows")).createWindowsSnapshotDirectory(!!runtime.extra)
+      : undefined
+  const dir = windows?.dir ?? (await mkdtemp(join(await realpath(tmpdir()), "cmb-runtime-")))
   const directories = new Set<string>()
   async function copy(root: string, target: string, files: Catalog) {
-    const names = Object.keys(files)
-    const buffers = buffersForBatch()
-    for (let i = 0; i < names.length; i += buffers.length) {
+    await parallelFiles(Object.keys(files), async (name, buffer) => {
       signal.throwIfAborted()
-      const batch = await Promise.allSettled(
-        names.slice(i, i + buffers.length).map(async (name, index) => {
-          const from = join(root, name)
-          const to = join(target, name)
-          check((await lstat(from)).isFile())
-          if (!directories.has(dirname(to))) {
-            await mkdir(dirname(to), { recursive: true, mode: 0o700 })
-            for (let path = dirname(to); path !== dir; path = dirname(path)) directories.add(path)
-          }
-          const out = await open(to, "wx", 0o600)
-          try {
-            await chunks(from, buffers[index], (bytes) => {
-              signal.throwIfAborted()
-              return out.writeFile(bytes)
-            })
-          } finally {
-            await out.close()
-          }
-          await chmod(to, from === runtime.python ? 0o500 : 0o400)
+      const from = join(root, name)
+      const to = join(target, name)
+      check((await lstat(from)).isFile())
+      if (!directories.has(dirname(to))) {
+        await mkdir(dirname(to), { recursive: true, mode: 0o700 })
+        for (let path = dirname(to); path !== dir; path = dirname(path)) directories.add(path)
+      }
+      const out = await open(to, "wx", 0o600)
+      try {
+        await chunks(from, buffer, (bytes) => {
+          signal.throwIfAborted()
+          return out.writeFile(bytes)
         })
-      )
-      signal.throwIfAborted()
-      check(batch.every((item) => item.status === "fulfilled"))
-    }
-    await verify(target, files)
+      } finally {
+        await out.close()
+      }
+      await chmod(to, from === runtime.python ? 0o500 : 0o400)
+    })
   }
+  const stamps = new Map<string, string>()
   async function dispose() {
     if (process.platform !== "win32") for (const path of directories) await chmod(path, 0o700)
     await rm(dir, { recursive: true, force: true, maxRetries: 3 })
@@ -147,19 +164,53 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
       root,
       extra,
       python: join(root, relative(runtime.root, runtime.python)),
+      readSid: windows?.readSid,
       generation: runtime.generation
     })
-    return { sealed, dispose }
+    const authenticate = async () => {
+      await verify(root, catalog.files, false, "full", stamps)
+      if (extra && catalog.extra) await verify(extra, catalog.extra, false, "full", stamps)
+    }
+    await authenticate()
+    return { sealed, dispose, authenticate, source: runtime.root }
   } catch (error) {
     await dispose()
     throw error
   }
 }
 
-// Bound to one physical turn. Only the read-only interpreter tree is shared.
+type Snapshot = Awaited<ReturnType<typeof prepareSnapshot>>
+
+// One idle B and one idle B+C per application. A checkout is exclusive:
+// one job must not evict a tree still in use by another.
+export class RuntimeCache {
+  private idle = new Map<boolean, Snapshot>()
+  private closed = false
+  take(runtime: Runtime) {
+    const key = !!runtime.extra
+    const snapshot = this.idle.get(key)
+    this.idle.delete(key)
+    return snapshot
+  }
+  async release(snapshot: Snapshot) {
+    const key = !!snapshot.sealed.extra
+    if (this.closed || this.idle.has(key)) await snapshot.dispose()
+    else this.idle.set(key, snapshot)
+  }
+  async dispose() {
+    this.closed = true
+    const snapshots = [...this.idle.values()]
+    this.idle.clear()
+    await Promise.all(snapshots.map((s) => s.dispose()))
+  }
+}
+export const runtimeCache = new RuntimeCache()
+
+// Only the read-only interpreter tree is shared.
 // Files, writable scratch, Python processes and sandbox identities are per launch.
 export class TurnSnapshots {
-  private cached?: Awaited<ReturnType<typeof prepareSnapshot>>
+  constructor(private readonly cache?: RuntimeCache) {}
+  private cached?: Snapshot
   private closed = false
   private busy = false
   async run<T>(runtime: Runtime, signal: AbortSignal, action: (sealed: Runtime) => Promise<T>) {
@@ -168,14 +219,16 @@ export class TurnSnapshots {
     check(catalog && !this.closed && !this.busy)
     this.busy = true
     try {
-      if (this.cached?.sealed.generation !== runtime.generation) {
+      if (this.cached && !!this.cached.sealed.extra !== !!runtime.extra) await this.release()
+      this.cached ??= this.cache?.take(runtime)
+      if (
+        this.cached?.sealed.generation !== runtime.generation ||
+        this.cached.source !== runtime.root
+      ) {
         await this.drop()
         this.cached = await prepareSnapshot(runtime, signal)
       } else {
-        const { root, extra } = this.cached.sealed
-        await verify(root, catalog.files)
-        check(!!extra === !!catalog.extra)
-        if (extra && catalog.extra) await verify(extra, catalog.extra)
+        await this.cached.authenticate()
       }
       signal.throwIfAborted()
       check(!this.closed)
@@ -193,9 +246,15 @@ export class TurnSnapshots {
     this.cached = undefined
     await old?.dispose()
   }
+  private async release() {
+    const old = this.cached
+    this.cached = undefined
+    if (old && this.cache) await this.cache.release(old)
+    else await old?.dispose()
+  }
   async dispose() {
     this.closed = true
-    if (!this.busy) await this.drop()
+    if (!this.busy) await this.release()
   }
 }
 

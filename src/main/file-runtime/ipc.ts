@@ -1,4 +1,4 @@
-import { TurnSnapshots } from "./trust"
+import { runtimeCache, TurnSnapshots } from "./trust"
 import { runDirect, type DirectRun } from "./direct"
 import { FileInputLimitError } from "../../shared/file-program-limits"
 import { app, BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
@@ -37,6 +37,8 @@ export function fileAccount() {
   const user = getUserInfo()
   return JSON.stringify([user?.sapId, user?.ystId, user?.ystIdToken])
 }
+const verifiedProbes = new Map<boolean, string>()
+
 export function registerFileRuntime(ipc: IpcMain, trusted: (e: IpcMainInvokeEvent) => boolean) {
   if (runtimeAvailable()) void initDeliveries().catch(() => {})
   let active: { id: string; controller: AbortController } | undefined
@@ -131,7 +133,7 @@ export async function executeTask(
     .once("destroyed", abort)
     .once("did-start-navigation", abort)
     .once("render-process-gone", abort)
-  const standalone = turn ? undefined : new TurnSnapshots()
+  const standalone = turn ? undefined : new TurnSnapshots(runtimeCache)
   let saved = 0
   let stage = "验证任务授权"
   try {
@@ -288,7 +290,7 @@ export async function executeTask(
     }
     const run: typeof runFileProgram = (runtime, program, abort) =>
       runFileProgram(runtime, program, abort, standalone)
-    const { discover, current, enable } = createRuntimeDiscovery(root, signal, run)
+    const { discover, current, enable } = createRuntimeDiscovery(root, signal, run, verifiedProbes)
     await discover()
     check()
     stage = "加载文件技能"

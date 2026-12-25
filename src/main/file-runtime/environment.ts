@@ -135,14 +135,14 @@ export async function resolveRuntime(
   root: string,
   enable = false,
   failed?: string,
-  mode: "full" | "snapshot" = "full"
+  mode: "full" | "snapshot" | "inventory" = "full"
 ): Promise<Runtime> {
-  const { c, files, ...base } = await readBase(root, mode)
-  if (c && (enable || mode === "full") && failed !== base.generation) {
+  const { c, files, ...base } = await readBase(root, mode === "full" ? "full" : "snapshot")
+  if (c && (enable || mode !== "snapshot") && failed !== base.generation) {
     try {
       validatePack(c, base.modules)
       const extra = join(root, "extra")
-      await verify(extra, c.files, false, mode)
+      await verify(extra, c.files, false, mode === "full" ? "full" : "snapshot")
       if (enable)
         return bindRuntime(
           {
@@ -163,18 +163,40 @@ export async function resolveRuntime(
   return bindRuntime({ ...base, available: {} }, files)
 }
 
-// Cache only session metadata. The signed generation is checked at every model
-// boundary. Execution always uses a turn-private snapshot, verified against
+// Only successful ABI probes may be shared across manual file tasks. The signed generation is checked at every model
+// boundary. Execution always uses an exclusively leased snapshot, verified against
 // the catalog before starting Python, including after a cache hit.
-export function createRuntimeDiscovery(root: string, signal: AbortSignal, run = runFileProgram) {
+export function createRuntimeDiscovery(
+  root: string,
+  signal: AbortSignal,
+  run = runFileProgram,
+  probes?: Map<boolean, string>
+) {
   let checked: string | undefined
   let active: Runtime | undefined
   let enabled: string | undefined
   let failed: string | undefined
+  async function resolve(extra: boolean) {
+    const prior = probes?.get(extra)
+    const warm = prior && prior === join(root, await signedGeneration(root, extra))
+    return resolveRuntime(root, extra, failed, warm ? "inventory" : "full")
+  }
+  async function ensureProbe(runtime: Runtime) {
+    const key = join(root, runtime.generation)
+    if (probes?.get(!!runtime.extra) !== key) {
+      await probeRuntime(runtime, signal, run)
+      signal.throwIfAborted()
+      if (probes) {
+        check((await signedGeneration(root, !!runtime.extra)) === runtime.generation)
+        signal.throwIfAborted()
+        probes.set(!!runtime.extra, key)
+      }
+    }
+  }
   async function discover(): Promise<Runtime> {
     signal.throwIfAborted()
     active = undefined
-    const runtime = await resolveRuntime(root, !!enabled, failed)
+    const runtime = await resolve(!!enabled)
     signal.throwIfAborted()
     if (runtime.extra && (!enabled || runtime.generation !== digest(enabled + ":extra"))) {
       enabled = undefined
@@ -182,7 +204,7 @@ export function createRuntimeDiscovery(root: string, signal: AbortSignal, run = 
     }
     if (!runtime.extra) enabled = undefined
     if (runtime.generation !== checked) {
-      await probeRuntime(runtime, signal, run)
+      await ensureProbe(runtime)
       signal.throwIfAborted()
       checked = runtime.generation
     }
@@ -202,13 +224,15 @@ export function createRuntimeDiscovery(root: string, signal: AbortSignal, run = 
     signal.throwIfAborted()
     active = undefined
     check(generation !== failed)
-    const runtime = await resolveRuntime(root, true)
+    const runtime = await resolve(true)
     check(runtime.extra && runtime.generation === digest(generation + ":extra"))
     signal.throwIfAborted()
     try {
-      await probeRuntime(runtime, signal, run)
+      await ensureProbe(runtime)
       signal.throwIfAborted()
-      check((await resolveRuntime(root, true)).generation === runtime.generation)
+      check(
+        (await resolveRuntime(root, true, undefined, "snapshot")).generation === runtime.generation
+      )
       signal.throwIfAborted()
       active = runtime
       enabled = generation

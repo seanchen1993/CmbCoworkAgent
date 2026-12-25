@@ -32,7 +32,13 @@ export const outputFormats = [
   "docx",
   "pptx"
 ] as const
-export type Runtime = { generation: string; root: string; python: string; extra?: string }
+export type Runtime = {
+  generation: string
+  root: string
+  python: string
+  extra?: string
+  readSid?: string
+}
 export type Program = {
   source: string
   inputs: { as: string; bytes: Uint8Array; format: string }[]
@@ -288,7 +294,7 @@ export async function runFileProgram(
       return result
     } catch (error) {
       // A script error does not invalidate the runtime. The next launch
-      // still authenticates the whole sealed tree before running any code.
+      // checks the sealed inventory and authenticates changed files.
       if (error instanceof ScriptFailure) return error
       throw error
     }

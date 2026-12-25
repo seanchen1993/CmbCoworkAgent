@@ -82,8 +82,12 @@ class WindowsLauncher {
         string dir = args[0], python = args[1], root = args[2], extra = args[3], mode = args[4];
 
         var sid = new SecurityIdentifier(package);
-        Grant(root, sid, true, false);
-        if (extra != "-") Grant(extra, sid, true, false);
+        string reader = Environment.GetEnvironmentVariable("CMB_RUNTIME_SID");
+        bool sealedTree = !String.IsNullOrEmpty(reader);
+        if (!sealedTree) {
+            Grant(root, sid, true, false);
+            if (extra != "-") Grant(extra, sid, true, false);
+        }
         Grant(Path.Combine(dir, "launcher.py"), sid, false, false);
         Grant(Path.Combine(dir, "job"), sid, false, false);
         for (int i = 5; i < args.Length; i++)
@@ -114,16 +118,26 @@ class WindowsLauncher {
         var list = BufferOf(length.ToInt32());
         Require(InitializeProcThreadAttributeList(list, 4, 0, ref length));
         // Windows DLL initialization under LPAC requires registryRead.
-        // No other capabilities are passed to the child.
+        // The optional second capability is unique to the read-only interpreter tree.
         IntPtr groups, caps; int ng, nc;
         Require(DeriveCapabilitySidsFromName("registryRead",out groups,out ng,out caps,out nc) && nc > 0);
-        var attr = BufferOf(16);
+        var attr = BufferOf(sealedTree ? 32 : 16);
         Marshal.WriteIntPtr(attr,Marshal.ReadIntPtr(caps));
         Marshal.WriteInt32(attr,8,4);
+        if (sealedTree) {
+            var tree = new SecurityIdentifier(reader);
+            Require(tree.Value.StartsWith("S-1-15-3-1024-", StringComparison.Ordinal));
+            byte[] bytes = new byte[tree.BinaryLength];
+            tree.GetBinaryForm(bytes, 0);
+            var data = BufferOf(bytes.Length);
+            Marshal.Copy(bytes,0,data,bytes.Length);
+            Marshal.WriteIntPtr(attr,16,data);
+            Marshal.WriteInt32(attr,24,4);
+        }
         var sec = BufferOf(24);
         Marshal.WriteIntPtr(sec,package);
         Marshal.WriteIntPtr(sec,8,attr);
-        Marshal.WriteInt32(sec,16,1);
+        Marshal.WriteInt32(sec,16,sealedTree ? 2 : 1);
         Require(UpdateProcThreadAttribute(list,0,(IntPtr)0x20009,sec,(IntPtr)24,IntPtr.Zero,IntPtr.Zero)); // SECURITY_CAPABILITIES
         Attribute(list, 0x2000f, 1, 4); // opt out of ALL APPLICATION PACKAGES
         Attribute(list, 0x2000d, job.ToInt64(), 8); // JOB_LIST

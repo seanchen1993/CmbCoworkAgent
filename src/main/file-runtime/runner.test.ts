@@ -10,6 +10,7 @@ import {
   runFileProgram
 } from "./runner"
 import { createRuntimeDiscovery, resolveRuntime } from "./environment"
+import { RuntimeCache, TurnSnapshots } from "./trust"
 import { resolve } from "node:path"
 
 if (process.env.CMB_TEST_FILE_SANDBOX === "1")
@@ -144,6 +145,44 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
     expect(large).toContain("输出已截断")
     expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThanOrEqual(12000)
   }, 240000)
+  it.skipIf(process.platform !== "win32")(
+    "reuses the read-only interpreter without changing its ACL on each Windows launch",
+    async () => {
+      const cache = new RuntimeCache()
+      const first = new TurnSnapshots(cache)
+      const next = new TurnSnapshots(cache)
+      const source = [
+        "import sys, pathlib",
+        "base = pathlib.Path(sys.executable).parent",
+        "try: (base / 'unexpected.txt').write_text('x')",
+        "except PermissionError: pass",
+        "else: raise AssertionError('writable runtime')",
+        "report(inputs['left'].read_text())"
+      ].join("\n")
+      try {
+        const python = await first.run(runtime, signal, async (copy) => copy.python)
+        const stamp = async () => (await fsp.stat(python, { bigint: true })).ctimeNs
+        const before = await stamp()
+        for (const turn of [first, next]) {
+          expect(await turn.run(runtime, signal, async (copy) => copy.python)).toBe(python)
+          const result = await runFileProgram(
+            runtime,
+            { ...request, source, outputs: [] },
+            signal,
+            turn
+          )
+          expect(result.report).toBe("hello")
+          expect(await stamp()).toBe(before)
+          await turn.dispose()
+        }
+      } finally {
+        await first.dispose()
+        await next.dispose()
+        await cache.dispose()
+      }
+    },
+    180000
+  )
   it("exposes only selected inputs, denies network and process creation, reopens CSV", async () => {
     const source = [
       "from filekit import inputs, output, report",

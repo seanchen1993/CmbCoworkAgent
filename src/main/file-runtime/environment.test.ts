@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createRuntimeDiscovery, resolveRuntime, moduleGuide } from "./environment"
 
-import { TurnSnapshots, withRuntimeSnapshot } from "./trust"
+import { RuntimeCache, TurnSnapshots, withRuntimeSnapshot } from "./trust"
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
 const probe = vi.hoisted(() => vi.fn())
 vi.mock("./runner", async (load) => ({
@@ -238,4 +238,114 @@ it("lists only modules from a valid signed catalog without probing Python", asyn
   expect(probe).not.toHaveBeenCalled()
   await writeFile(join(root, "manifest.sig"), "bad")
   await expect(moduleGuide(root)).rejects.toThrow()
+})
+
+it("leases separate B and B+C trees across turns, evicts stale generations and drains on shutdown", async () => {
+  const cache = new RuntimeCache()
+  const signal = new AbortController().signal
+  async function run(extra: boolean) {
+    const turn = new TurnSnapshots(cache)
+    try {
+      return await turn.run(await resolveRuntime(root, extra), signal, async (s) => s.root)
+    } finally {
+      await turn.dispose()
+    }
+  }
+  try {
+    const base = await run(false)
+    const enhanced = await run(true)
+    expect(base).not.toBe(enhanced)
+    expect(await run(false)).toBe(base)
+    expect(await run(true)).toBe(enhanced)
+    await save({ ...fixture(), id: "next" })
+    const next = await run(false)
+    expect(next).not.toBe(base)
+    await expect(readdir(base)).rejects.toMatchObject({ code: "ENOENT" })
+    await cache.dispose()
+    for (const path of [next, enhanced])
+      await expect(readdir(path)).rejects.toMatchObject({ code: "ENOENT" })
+  } finally {
+    await cache.dispose()
+  }
+}, 30000)
+
+it("rejects modified idle snapshots including equal-size, timestamp-restored content and recovers", async () => {
+  const cache = new RuntimeCache()
+  const signal = new AbortController().signal
+  const runtime = await resolveRuntime(root, true)
+  const first = new TurnSnapshots(cache),
+    next = new TurnSnapshots(cache)
+  try {
+    const copy = await first.run(runtime, signal, async (s) => s)
+    const { chmod, stat, utimes } = await import("node:fs/promises")
+    const file = join(copy.extra!, name)
+    await chmod(file, 0o600)
+    await utimes(file, 1700000000, 1700000000)
+    await chmod(file, 0o400)
+    await first.run(runtime, signal, async () => {})
+    await first.dispose()
+    const old = await stat(file, { bigint: true })
+    await chmod(file, 0o600)
+    await writeFile(file, "other")
+    await utimes(file, 1700000000, 1700000000)
+    expect((await stat(file, { bigint: true })).mtimeNs).toBe(old.mtimeNs)
+    await chmod(file, 0o400)
+    const action = vi.fn()
+    await expect(next.run(runtime, signal, action)).rejects.toThrow()
+    expect(action).not.toHaveBeenCalled()
+    await next.run(runtime, signal, action)
+    expect(action).toHaveBeenCalledOnce()
+  } finally {
+    await first.dispose()
+    await next.dispose()
+    await cache.dispose()
+  }
+}, 30000)
+
+it("does not share active trees and discards failed leases", async () => {
+  const cache = new RuntimeCache()
+  const runtime = await resolveRuntime(root)
+  const signal = new AbortController().signal
+  const first = new TurnSnapshots(cache),
+    concurrent = new TurnSnapshots(cache)
+  try {
+    const original = await first.run(runtime, signal, async (s) => s.root)
+    const other = await concurrent.run(runtime, signal, async (s) => s.root)
+    expect(original).not.toBe(other)
+    await expect(
+      first.run(runtime, signal, async () => {
+        throw Error("failed job")
+      })
+    ).rejects.toThrow("failed job")
+    await expect(readdir(original)).rejects.toMatchObject({ code: "ENOENT" })
+    await cache.dispose()
+    await concurrent.dispose()
+    await expect(readdir(other)).rejects.toMatchObject({ code: "ENOENT" })
+  } finally {
+    await first.dispose()
+    await concurrent.dispose()
+    await cache.dispose()
+  }
+}, 30000)
+
+it("shares successful manual probes only for the same signed generation and pack", async () => {
+  const probes = new Map<boolean, string>()
+  const open = () => createRuntimeDiscovery(root, new AbortController().signal, undefined, probes)
+  for (let i = 0; i < 2; i++) {
+    const session = open()
+    const base = await session.discover()
+    expect(base.available).toEqual({ numpy: "2" })
+    await session.enable(base.generation)
+    expect((await session.current()).extra).toBeTruthy()
+  }
+  expect(probe).toHaveBeenCalledTimes(2)
+  await writeFile(join(root, "manifest.sig"), "invalid")
+  await expect(open().discover()).rejects.toThrow()
+  await save({ ...fixture(), id: "next" })
+  probe.mockRejectedValueOnce(Error("ABI"))
+  await expect(open().discover()).rejects.toThrow()
+  await open().discover()
+  expect(probe).toHaveBeenCalledTimes(4)
+  await writeFile(join(root, "shadow.py"), "")
+  await expect(open().discover()).rejects.toThrow()
 })

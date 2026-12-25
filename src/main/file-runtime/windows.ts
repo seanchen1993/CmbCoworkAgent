@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto"
 import { execFile, spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import {
@@ -47,7 +48,7 @@ export async function protectWindowsDirectory(dir: string) {
   await privateAcl(dir, true)
 }
 
-async function privateAcl(dir: string, initialize: boolean) {
+async function privateAcl(dir: string, initialize: boolean, readSid = "", extra = false) {
   requireValid(windowsSandboxAvailable() && /^[A-Za-z]:\\/.test(dir), "runtime_unavailable")
   await exec(
     powershell,
@@ -74,6 +75,16 @@ async function privateAcl(dir: string, initialize: boolean) {
     if (!$actual.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
         $rules[0].AccessControlType -ne "Allow" -or $rules[0].FileSystemRights -ne "FullControl" -or
         $rules[0].InheritanceFlags -ne "ContainerInherit,ObjectInherit" -or $rules[0].PropagationFlags -ne "None") { exit 1 }
+    if ($env:CMB_RUNTIME_SID) {
+      $reader = [Security.Principal.SecurityIdentifier]::new($env:CMB_RUNTIME_SID)
+      foreach ($pack in $env:CMB_PACKS.ToCharArray()) {
+        $child = [IO.Directory]::CreateDirectory([IO.Path]::Combine($path,[string]$pack))
+        if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
+        $access = $child.GetAccessControl()
+        $access.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($reader,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))
+        $child.SetAccessControl($access)
+      }
+    }
   `
     ],
     {
@@ -83,6 +94,8 @@ async function privateAcl(dir: string, initialize: boolean) {
       env: {
         SystemRoot: system,
         CMB_PRIVATE_DIRECTORY: dir,
+        CMB_RUNTIME_SID: readSid,
+        CMB_PACKS: extra ? "BC" : "B",
         CMB_INITIALIZE: initialize ? "1" : "0"
       }
     }
@@ -105,7 +118,7 @@ const launch: Launcher = async (runtime, dir, inputs, outputs, check, signal) =>
     const child = spawn(join(dir, "sandbox.exe"), args, {
       cwd: dir,
       windowsHide: true,
-      env: { SystemRoot: system },
+      env: { SystemRoot: system, CMB_RUNTIME_SID: runtime.readSid ?? "" },
       stdio: ["pipe", "ignore", "ignore"]
     })
     // EOF also covers an Electron crash. Give the supervisor time to terminate
@@ -228,20 +241,26 @@ export async function reclaimWindowsJobs(parent: string) {
   }
 }
 
-async function createPrivateDirectory(kind: "snapshot" | "job") {
+async function createPrivateDirectory(kind: "snapshot" | "job", readSid = "", extra = false) {
   const parent = await realpath(tmpdir())
   await reclaimWindowsJobs(parent)
   const dir = await mkdtemp(join(parent, prefix + kind + "-" + process.pid + "-"))
   try {
-    await protectWindowsDirectory(dir)
+    await privateAcl(dir, true, readSid, extra)
     await writeFile(join(dir, ".owner"), basename(dir), { flag: "wx" })
     return dir
   } catch (error) {
+    if (readSid) for (const pack of ["B", "C"]) await rmdir(join(dir, pack)).catch(() => {})
     await rmdir(dir).catch(() => {})
     throw error
   }
 }
 
-export async function createWindowsSnapshotDirectory(): Promise<string> {
-  return createPrivateDirectory("snapshot")
+// A random capability SID scopes read/execute to this tree. Grant it before
+// files are created so launching a new LPAC never rewrites their ACLs.
+export async function createWindowsSnapshotDirectory(extra: boolean) {
+  const bytes = randomBytes(32)
+  const readSid =
+    "S-1-15-3-1024-" + Array.from({ length: 8 }, (_, i) => bytes.readUInt32LE(i * 4)).join("-")
+  return { dir: await createPrivateDirectory("snapshot", readSid, extra), readSid }
 }

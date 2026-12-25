@@ -78,6 +78,7 @@ import {
 } from "./app-tray"
 import { setAppAttentionHandler } from "./app-attention-events"
 import { APP_ATTENTION_CHANNEL, isRendererAppAttentionPayload } from "../shared/app-attention"
+import { runtimeCache } from "./file-runtime/trust"
 import { registerFileRuntime } from "./file-runtime/ipc"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL } from "../shared/startup-view"
 import {
@@ -1920,6 +1921,9 @@ if (browserNativeMessagingHostLaunch) {
     stopBuiltinModelAvailabilityRefresh()
     stopUpdateChecker()
     const cleanup = Promise.all([
+      runtimeCache
+        .dispose()
+        .catch((err) => console.warn("[Main] runtime cache cleanup failed", err)),
       shutdownAdoptionTrackerAfterWrites().catch((err) =>
         console.warn("[Main] shutdownAdoptionTracker error:", err)
       ),
