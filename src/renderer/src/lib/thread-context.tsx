@@ -2457,7 +2457,6 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         })
         .catch((error) => {
           reportWindowFault("workspace-refresh", error)
-          console.error("[ThreadContext] Failed to refresh changed workspace files:", error)
         })
     })
 
