@@ -1,4 +1,4 @@
-import { isMemberRef, type BotGroupMention } from "../../shared/bots/im-mentions"
+import { isMemberRef, MAX_GROUP_MENTIONS, type BotGroupMention } from "../../shared/bots/im-mentions"
 import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import type { BotWorkResultPublication } from "./work-result-settlement"
 import { botImReplyText } from "../services/im/bot-reply-text"
@@ -37,6 +37,43 @@ const knownGroupTextFailure = `file_delivery_id IS NULL AND files_json IS NULL
   AND state IN ('failed','blocked') AND reason_code='PLATFORM_PERMANENT_FAILURE'`
 const hasRetryableSegments = `(text_retry_json IS NOT NULL OR length(text)<=${IM_REPLY_MAX_SEGMENT_CHARACTERS})`
 const retryableGroupText = `${knownGroupTextFailure} AND ${hasRetryableSegments}`
+
+// Project only acknowledgement progress into history. The frozen text and member
+// references stay in the outbox, including when a delivery cannot be retried.
+const mentionProgress = `CASE WHEN state IN ('blocked','failed','unknown') AND text_retry_json IS NOT NULL
+  AND json_extract(mention_refs_json,'$.nativeAt')=1 THEN json_object(
+    'mentionOffset',json_extract(text_retry_json,'$.mentionOffset'),
+    'firstSegmentAccepted',json_extract(text_retry_json,'$.firstSegmentAccepted'),
+    'mentionLayout',json_extract(text_retry_json,'$.mentionLayout'),
+    'recipients',json_array_length(mention_refs_json,'$.mentionMemberRefs')) END`
+
+function mentionDeliveryError(row: Record<string, unknown>): string | undefined {
+  if (row.state !== "blocked" && row.state !== "failed" && row.state !== "unknown") return
+  const reason = row.reason_code === "GROUP_MEMBER_NOT_FOUND" ? "成员已变化"
+    : row.reason_code === "BOT_GROUP_MENTIONS_DISABLED" ? "网关未启用 @"
+    : row.reason_code === "BOT_GROUP_ROUTE_INVALID" ? "群连接已变化" : undefined
+  if (row.mention_progress) {
+    const { mentionOffset, firstSegmentAccepted, mentionLayout, recipients } = JSON.parse(String(row.mention_progress)) as {
+      mentionOffset: number | null; firstSegmentAccepted: 1 | null; mentionLayout: BotGroupTextRetry["mentionLayout"]; recipients: number
+    }
+    // The last batch accompanies the first segment. A separate Markdown lead
+    // must be accepted before any part of the body can have been submitted.
+    const batches = mentionOffset ?? 0
+    const accepted = firstSegmentAccepted ? "网关已接收提醒。" : batches > 0 ? "网关已接收部分提醒。" : ""
+    if (row.state === "unknown") {
+      const outcome = firstSegmentAccepted ? "正文发送状态未知"
+        : mentionLayout === "lead" || recipients > (batches + 1) * MAX_GROUP_MENTIONS
+          ? "本批提醒状态未知，正文未发送" : "本批提醒及正文发送状态未知"
+      return `${accepted}${outcome}，请先在招乎群核对，避免重复提醒。`
+    }
+    if (accepted) {
+      const body = firstSegmentAccepted ? "正文未全部发送" : "正文未发送"
+      return `${accepted}${reason ? reason + "，" : ""}${body}。请先在招乎群核对，避免重复提醒。`
+    }
+  }
+  if (!reason || row.state === "unknown") return
+  return row.reason_code === "GROUP_MEMBER_NOT_FOUND" ? "成员已变化，未发送，请重新选择。" : `${reason}，消息未发送。`
+}
 
 // Queue ownership and mention selection are independent. A first delivery may
 // still be waiting for its lane after its recipients have been withdrawn.
@@ -1339,6 +1376,29 @@ export class BotMockChannelStore {
     return !workId || this.owner.imGateway.publicationMode(bindingId) !== "manual"
   }
 
+  /** The answer continues this input, including a choice made before a repair.
+   * Move it once, in the transaction which enqueues the replacement execution. */
+  resumeReplyMentions(paused: BotTask, resumed: BotTask): void {
+    const target = resumed.origin.groupReplySource
+    if (this.transport !== "im" || target?.transport !== "im" || target.personal ||
+        !paused.workId || paused.workId !== resumed.workId || paused.botId !== resumed.botId ||
+        paused.threadId !== resumed.threadId || resumed.origin.kind !== "work" ||
+        !resumed.origin.resumedUserInput || resumed.origin.sourceTaskId !== paused.id) return
+    const choices = this.rows(`SELECT t.id,t.im_reply_mentions_json AS choice
+      FROM json_each(?) e CROSS JOIN bot_tasks t ON t.id=e.value
+      WHERE t.work_id=? AND t.bot_id=? AND t.thread_id=? AND t.im_reply_mentions_json IS NOT NULL
+        AND json_extract(t.im_reply_mentions_json,'$.bindingId')=?
+        AND json_extract(t.im_reply_mentions_json,'$.grantVersion')=?
+        AND json_extract(t.im_reply_mentions_json,'$.conversationId')=? ORDER BY e.key`,
+      [JSON.stringify(this.owner.activeReplyExecutions(paused)), paused.workId, paused.botId, paused.threadId,
+        target.bindingId, target.grantVersion, target.conversationId])
+    const last = choices.at(-1)
+    if (!last) return
+    this.run(`UPDATE bot_tasks SET im_reply_mentions_json=? WHERE id=? AND state='queued' AND im_reply_mentions_json IS NULL`,
+      [last.choice, resumed.id])
+    if (this.db.getRowsModified()) this.resetReplyMentions(paused, choices.map(row => String(row.id)))
+  }
+
   /** A successfully admitted new input supersedes the entire previous choice. */
   resetReplyMentions(task: BotTask, ids = this.owner.activeReplyExecutions(task)): void {
     this.run(`UPDATE bot_tasks SET im_reply_mentions_json=NULL WHERE id IN (SELECT value FROM json_each(?))
@@ -1648,6 +1708,14 @@ ${help.instruction.slice(0, 500)}
   /** Keep wire boundaries stable across reconnects, including a lost @ acknowledgement. */
   saveMentionPlan(id: string, plan: BotGroupTextRetry): void {
     this.run("UPDATE bot_im_outbox SET text_retry_json=?,queue_reserved=0 WHERE id=? AND state='sending'", [JSON.stringify(plan), id])
+  }
+
+  /** Only a separate @ lead is followed by body segment zero. Remove that lead
+   * as in older plans, but keep every body segment for the original wire keys. */
+  acceptMentionSegment(id: string, nextSegment: number): void {
+    const plan = nextSegment === 0 ? "json_remove(text_retry_json,'$.segments[0]')" : "text_retry_json"
+    this.run(`UPDATE bot_im_outbox SET text_retry_json=json_set(${plan},
+      '$.firstSegmentAccepted',json('true'),'$.segmentOffset',?) WHERE id=? AND state='sending'`, [nextSegment, id])
   }
 
   retryGroupText(botId: string, bindingId: string, grantVersion: number, receiptId: string): void {
@@ -1970,10 +2038,11 @@ ${help.instruction.slice(0, 500)}
       }
     const rows = this.rows(
       `SELECT * FROM (
-        SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested,0 AS can_retry_text,NULL AS grant_version,NULL AS mention_labels
+        SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested,0 AS can_retry_text,NULL AS grant_version,NULL AS mention_labels,NULL AS mention_progress
           FROM bot_mock_events e LEFT JOIN bot_tasks t ON t.id=e.task_id WHERE e.binding_id=? AND (e.created_at<? OR (e.created_at=? AND 'event-'||e.event_id<?)) ORDER BY e.created_at DESC,e.event_id DESC LIMIT 41)
         UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind IN ('app_message','app_sync') THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested,(${textRetryStatus}),grant_version,
-          ${this.transport === "im" ? "json_extract(mention_refs_json,'$.labels')" : "NULL"}
+          ${this.transport === "im" ? "json_extract(mention_refs_json,'$.labels')" : "NULL"},
+          ${this.transport === "im" && binding.kind === "group" ? mentionProgress : "NULL"}
           FROM bot_mock_outbox WHERE binding_id=? AND COALESCE(reason_code,'') NOT IN ('app_sync_disabled','optional_withdrawn','actionable_question','action_resolved') AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
       ) ORDER BY created_at DESC,id DESC LIMIT 41`,
       [bindingId, time, time, key, bindingId, time, time, key]
@@ -1981,14 +2050,13 @@ ${help.instruction.slice(0, 500)}
     const items: BotMockFeedEntry[] = rows.slice(0, 40).map((row) => {
       const priorGrant = this.transport === "im" && row.grant_version != null && (binding.revoked || row.grant_version !== binding.grantVersion)
       const textFailure = !priorGrant && !!row.can_retry_text
+      const mentionError = mentionDeliveryError(row)
       const state = priorGrant && row.state === "failed" ? "blocked" : textFailure ? "failed" : row.state as BotMockFeedEntry["state"]
       return {
         id: String(row.id),
         kind: row.kind === "app" ? "user" : row.kind as "user" | "bot",
         ...(row.kind === "app" ? { fromApp: true as const } : {}),
-        ...(row.reason_code === "GROUP_MEMBER_NOT_FOUND" ? { mentionError: "成员已变化，未发送，请重新选择。" }
-          : row.reason_code === "BOT_GROUP_MENTIONS_DISABLED" ? { mentionError: "网关未启用 @，消息未发送。" }
-          : row.reason_code === "BOT_GROUP_ROUTE_INVALID" ? { mentionError: "群连接已变化，消息未发送。" } : {}),
+        ...(mentionError ? { mentionError } : {}),
         ...(row.mention_labels ? { mentionLabels: JSON.parse(String(row.mention_labels)) as string[] } : {}),
         ...(row.files_json
           ? {

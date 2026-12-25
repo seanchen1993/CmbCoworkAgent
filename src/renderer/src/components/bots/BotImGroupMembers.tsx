@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { ChevronRight, Loader2, Search, X } from "lucide-react"
 import { List, type RowComponentProps } from "react-window"
 import type { BotClient } from "../../../../shared/bots/contracts"
@@ -17,7 +17,7 @@ interface Props {
 interface RowProps extends Props {
   members: BotImGroupMember[]
   roles: string[]
-  saved(memberRef: string, roles: string[]): void
+  saved(memberRef: string, roles: string[], availableRoles?: string[]): void
 }
 
 function MemberRow({ ariaAttributes, style, index, members, roles, saved, ...props }: RowComponentProps<RowProps>) {
@@ -47,7 +47,7 @@ function MemberRow({ ariaAttributes, style, index, members, roles, saved, ...pro
   return <div {...ariaAttributes} style={style}>
     {editable
       ? <ImMemberRoleEditor {...props} key={memberRef} memberRef={memberRef} name={name}
-          businessRoles={businessRoles} availableRoles={roles} onSaved={next => saved(memberRef, next)}>
+          businessRoles={businessRoles} availableRoles={roles} onSaved={(next, available) => saved(memberRef, next, available)}>
           <button type="button" title={title} aria-label={title + "，编辑角色"}
             className={row + " hover:bg-foreground/[0.04] focus-visible:outline-offset-[-2px] data-[state=open]:bg-foreground/[0.04]"}>
             {content}
@@ -61,6 +61,10 @@ export function BotImGroupMembers(props: Props) {
   const [query, setQuery] = useState("")
   const [role, setRole] = useState("")
   const [roles, setRoles] = useState<string[]>([])
+  const updateRoles = useCallback((available: string[]) => {
+    setRoles(available)
+    setRole(selected => available.includes(selected) ? selected : "")
+  }, [])
   const keyword = query.trim()
   return <div className="flex h-[clamp(235px,calc(100dvh-226px),460px)] flex-col gap-2">
     <div className="flex shrink-0 items-center gap-2 rounded-lg border border-foreground/10 px-3 text-muted-foreground focus-within:border-foreground/40">
@@ -74,7 +78,7 @@ export function BotImGroupMembers(props: Props) {
       {query && <button type="button" aria-label="清空搜索" onClick={() => setQuery("")}><X size={14} /></button>}
     </div>
     <ImMemberRoleFilter roles={roles} value={role} onChange={setRole} />
-    <Directory key={JSON.stringify([keyword, role])} {...props} keyword={keyword} role={role} roles={roles} onRoles={setRoles} />
+    <Directory key={JSON.stringify([keyword, role])} {...props} keyword={keyword} role={role} roles={roles} onRoles={updateRoles} />
     <p className="shrink-0 border-t pt-3 text-xs text-muted-foreground">
       {props.client.im?.setMemberRoles ? "业务角色仅在本机的当前群聊生效。" : "更新 App 后可在本群标记业务角色。"}
     </p>
@@ -89,12 +93,12 @@ function Directory({ client, bindingId, bindingVersion, keyword, role, roles, on
 }) {
   const search = client.im!.searchGroupMembers!
   const [members, setMembers] = useState<BotImGroupMember[]>([])
-  const [offset, setOffset] = useState(0)
+  const [request, setRequest] = useState({ offset: 0 })
   const [next, setNext] = useState<number>()
-  const [attempt, setAttempt] = useState(0)
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(true)
   useEffect(() => {
+    const { offset } = request
     let active = true
     const timer = setTimeout(async () => {
       try {
@@ -110,29 +114,39 @@ function Directory({ client, bindingId, bindingVersion, keyword, role, roles, on
       }
     }, keyword && !offset ? 220 : 0)
     return () => { active = false; clearTimeout(timer) }
-  }, [bindingId, search, keyword, role, onRoles, offset, attempt])
+  }, [bindingId, search, keyword, role, onRoles, request])
 
-  const saved = (ref: string, values: string[]) => {
-    onRoles([...new Set([...roles, ...values])])
+  const load = (offset: number) => {
+    setError("")
+    setLoading(true)
+    setRequest({ offset })
+  }
+  const saved = (ref: string, values: string[], available?: string[]) => {
+    if (available) onRoles(available)
+    const removed = !!role && !values.includes(role)
     setMembers(rows => rows.flatMap(member => member.memberRef !== ref ? [member]
-      : role && !values.includes(role) ? [] : [{ ...member, businessRoles: values }]))
-    if (role && !values.includes(role)) setNext(n => n && n - 1)
+      : removed ? [] : [{ ...member, businessRoles: values }]))
+    // A pending page predates the edit. Replace it at the corrected offset.
+    // Older hosts need a page refresh to supply the binding-wide filters.
+    if (loading || error) load(Math.max(0, request.offset - (removed ? 1 : 0)))
+    else if (!available) load(request.offset)
+    else if (removed && next !== undefined) {
+      if (members.length === 1) load(0)
+      else setNext(next - 1)
+    }
   }
   return <>
     {members.length > 0 && <List className="min-h-0 flex-1 overscroll-contain" aria-label="招乎群成员"
       rowCount={members.length} rowHeight={56} rowComponent={MemberRow}
       rowProps={{ members, roles, client, bindingId, bindingVersion, saved }}
       onRowsRendered={({ stopIndex }) => {
-        if (next && !error && !loading && stopIndex >= members.length - 3) {
-          setLoading(true)
-          setOffset(next)
-        }
+        if (next && !error && !loading && stopIndex >= members.length - 3) load(next)
       }} />}
     {(error || loading || !members.length) && <div role="status" className={
       "flex items-center justify-center gap-2 py-1 text-xs text-muted-foreground " + (members.length ? "" : "flex-1")
     }>
       {error ? <>{error}<button type="button" className="shrink-0 underline"
-        onClick={() => { setLoading(true); setError(""); setAttempt(a => a + 1) }}>重试</button></>
+        onClick={() => load(request.offset)}>重试</button></>
         : loading ? <Loader2 size={16} className="animate-spin" aria-label="正在查询群成员" />
           : keyword || role ? "没有匹配的群成员" : "暂未获取到群成员"}
     </div>}

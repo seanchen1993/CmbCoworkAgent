@@ -8,9 +8,22 @@ import { chromium } from "playwright"
 import { compile } from "@tailwindcss/node"
 import { Scanner } from "@tailwindcss/oxide"
 
+type FixtureWindow = Window & {
+  fixture: {
+    searches: { offset: number; role?: string }[]
+    sent: unknown[][]
+    stops: unknown[][]
+    unavailable: boolean
+    legacy: boolean
+    finishStop(): void
+    render(id: string, intent: string, version?: number): void
+    settings(): void
+  }
+}
+
 async function main() {
   const renderer = resolve("src/renderer/src")
-  const stylesheet = await compile(await readFile(join(renderer, "index.css"), "utf8"), { base: renderer, onDependency() {} })
+  const stylesheet = await compile(await readFile(join(renderer, "index.css"), "utf8"), { base: renderer, onDependency: () => undefined })
   const files = ["bots/ImGroupComposer", "bots/GroupComposerActions", "bots/ImGroupMemberPicker",
     "bots/BotImChannelDialog", "bots/BotImGroupMembers", "bots/ImMemberAvatar", "bots/ImMemberRoleFilter",
     "bots/ImMemberRoleEditor", "ui/dialog", "ui/tabs", "ui/popover", "ui/dropdown-menu"]
@@ -29,17 +42,19 @@ async function main() {
         memberRef: (i+1).toString(16).padStart(64, '0'),
         name: ["李明", "李明", "林夏", "周晓芸", "测试超长名称".repeat(10), "吴晓", "郑佩珊"][i] || "协作成员 " + (i + 1),
         role: i === 2 ? "owner" : i === 3 ? "admin" : "member",
-        businessRoles: [["开发"], ["测试"], ["产品", "项目经理"], ["设计"]][i] || [],
+        businessRoles: [["开发"], ["测试"], ["产品", "项目经理"], ["设计"]][i] ||
+          (i === 42 ? ["联合验收", "终审"] : i >= 8 ? ["联合验收"] : []),
         nickname: ["开发一组", "测试组"][i]
       }))
-      const state = window.fixture = {searches:[], sent:[], unavailable:false, stops:[]}
+      const availableRoles = () => [...new Set(people.flatMap(m => m.businessRoles))]
+      const state = window.fixture = {searches:[], sent:[], unavailable:false, stops:[], legacy:false}
       const client = {hostId: "host", im: {
         status: async () => ({available:true, connected:true, scope:"test", accountScope:"test"}),
         conversationBinding: async () => ({id:"raw", state:"active", version:1}),
         setMemberRoles: async (id, version, ref, roles) => {
           if (id !== "room" || version !== 1) throw Error("群连接已变化")
           people.find(p => p.memberRef === ref).businessRoles = roles
-          return roles
+          return state.legacy ? roles : {businessRoles: roles, availableRoles: availableRoles()}
         },
         searchGroupMembers: async (id, keyword, offset, role) => {
           state.searches.push({id, keyword, offset, role})
@@ -47,7 +62,7 @@ async function main() {
           const list = people.filter(m => (!role || m.businessRoles.includes(role)) &&
             (m.name.includes(keyword) || m.nickname?.includes(keyword)))
           return {members: list.slice(offset, offset + 20), hasMore: list.length > offset + 20,
-            availableRoles: [...new Set(people.flatMap(m => m.businessRoles))]}
+            availableRoles: availableRoles()}
         },
         stopConversation: async (...args) => {
           state.stops.push(args)
@@ -117,14 +132,14 @@ async function main() {
       const stopping = form.getByRole("button", {name:"正在停止…"})
       await stopping.waitFor()
       assert(await stopping.isDisabled())
-      assert.deepEqual(await page.evaluate(() => (window as any).fixture.stops), [["bot", "room"]])
-      assert.equal(await page.evaluate(() => (window as any).fixture.sent.length), 0)
-      await page.evaluate(() => (window as any).fixture.finishStop())
+      assert.deepEqual(await page.evaluate(() => (window as FixtureWindow).fixture.stops), [["bot", "room"]])
+      assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.sent.length), 0)
+      await page.evaluate(() => (window as FixtureWindow).fixture.finishStop())
       await stop.waitFor()
       await page.getByRole("button", {name:"移除 评审材料.txt"}).click()
       assert.equal(await send.count(), 0)
       await text.fill("请核对上线清单 ")
-      assert.equal(await page.evaluate(() => (window as any).fixture.searches.length),0)
+      assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.searches.length),0)
       assert(await send.isEnabled())
       assert(await stop.isVisible())
       assert(await form.evaluate(el => el.scrollWidth <= el.clientWidth))
@@ -155,9 +170,9 @@ async function main() {
       if (shots) await page.screenshot({ path: join(shots, "chosen-"+width+".png"), animations:"disabled" })
       await page.getByRole("button", {name:"取消提醒 协作成员 43"}).click()
       await text.press("Enter")
-      await page.waitForFunction(() => (window as any).fixture.sent.length === 1)
-      assert.deepEqual(await page.evaluate(() => (window as any).fixture.sent[0][8]), ["1".padStart(64, "0")])
-      assert.deepEqual(await page.evaluate(() => (window as any).fixture.sent[0][9]), ["李明"])
+      await page.waitForFunction(() => (window as FixtureWindow).fixture.sent.length === 1)
+      assert.deepEqual(await page.evaluate(() => (window as FixtureWindow).fixture.sent[0][8]), ["1".padStart(64, "0")])
+      assert.deepEqual(await page.evaluate(() => (window as FixtureWindow).fixture.sent[0][9]), ["李明"])
       assert.equal(await page.getByRole("group", {name:"提醒对象"}).count(), 0)
       await trigger.click()
       await options.first().waitFor()
@@ -165,7 +180,7 @@ async function main() {
       assert.equal(await options.nth(10).isDisabled(),true)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
       await page.keyboard.press("Escape")
-      await page.evaluate(() => (window as any).fixture.render("other", "app"))
+      await page.evaluate(() => (window as FixtureWindow).fixture.render("other", "app"))
       await page.getByText("在 App 讨论").waitFor()
       await stop.waitFor()
       assert.equal(await send.count(), 0)
@@ -181,22 +196,22 @@ async function main() {
       assert(await stop.isVisible())
       assert(await send.isEnabled())
       if (shots) await form.screenshot({ path: join(shots, "running-once-"+width+".png"), animations:"disabled" })
-      await page.evaluate(() => (window as any).fixture.unavailable = true)
+      await page.evaluate(() => (window as FixtureWindow).fixture.unavailable = true)
       await trigger.click()
       await page.getByText(/当前网关未启用/).waitFor()
       await page.keyboard.press("Escape")
-      await page.evaluate(() => (window as any).fixture.render("room", "sync", 2))
+      await page.evaluate(() => (window as FixtureWindow).fixture.render("room", "sync", 2))
       await page.getByText(/群连接已变化/).waitFor()
       await page.getByRole("button", { name: "取消提醒 李明 · 开发一组" }).click()
       await page.getByText(/群连接已变化/).waitFor()
       await text.fill("换群后重新选择")
       assert.equal(await page.locator('button[type="submit"]').isDisabled(),true)
       if (width === 850) await page.setViewportSize({ width, height: 800 })
-      await page.evaluate(() => (window as any).fixture.settings())
+      await page.evaluate(() => (window as FixtureWindow).fixture.settings())
       const dialog = page.getByRole("dialog", {name:"招乎群设置 客户经营报表优化"})
       await dialog.getByRole("heading", {name:"招乎群设置 客户经营报表优化", exact:true}).waitFor()
       await dialog.getByText("已连接招乎").waitFor()
-      assert.equal(await page.evaluate(() => (window as any).fixture.searches.length), 0)
+      assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.searches.length), 0)
       if (shots) await page.screenshot({ path: join(shots, "settings-"+width+".png"), animations:"disabled" })
       await dialog.getByRole("tab", {name:"群成员"}).click()
       const row = dialog.getByRole("button", {name:/^李明 · 测试组/})
@@ -215,8 +230,26 @@ async function main() {
       await dialog.getByRole("button", {name:"需求评审", exact:true}).click()
       await row.waitFor()
       assert.equal(await dialog.getByRole("button", {name:/编辑角色/}).count(),1)
-      await dialog.getByRole("button", {name:"全部", exact:true}).click()
       const memberSearch = dialog.getByRole("textbox", {name:"搜索姓名或群昵称"})
+      const filters = dialog.getByRole("group", {name:"按业务角色筛选"})
+      const filter = (name: string) => filters.getByRole("button", {name, exact:true})
+      const removeRole = async (name: string, role: string) => {
+        const popup = page.getByRole("dialog", {name:name+"的业务角色"})
+        await popup.getByRole("button", {name:role, exact:true, pressed:true}).click()
+        await popup.getByRole("button", {name:"保存"}).click()
+        await popup.waitFor({state:"hidden"})
+      }
+      await memberSearch.fill("李明")
+      await row.click()
+      await page.evaluate(legacy => { (window as FixtureWindow).fixture.legacy = legacy }, width === 360)
+      await removeRole("李明", "需求评审")
+      await page.evaluate(() => { (window as FixtureWindow).fixture.legacy = false })
+      await filters.getByRole("button", {name:"全部", pressed:true}).waitFor()
+      await row.waitFor()
+      assert.equal(await filter("需求评审").count(),0)
+      assert.equal(await memberSearch.inputValue(),"李明")
+      assert.equal(await dialog.getByRole("button", {name:/编辑角色/}).count(),2)
+      assert(await filter("终审").isVisible(), "another page still owns this role")
       await memberSearch.fill("不存在的名字")
       await dialog.getByText("没有匹配的群成员").waitFor()
       await memberSearch.press("Escape")
@@ -224,9 +257,26 @@ async function main() {
       const list = dialog.getByRole("list", {name:"招乎群成员"})
       for (const index of [21, 41]) {
         await list.evaluate(list => { list.scrollTop = list.scrollHeight })
-        await page.waitForFunction(offset => (window as any).fixture.searches.some((s:any) => s.offset === offset), index-1)
+        await page.waitForFunction(offset => (window as FixtureWindow).fixture.searches.some(s => s.offset === offset), index-1)
         await dialog.getByRole("button", {name:new RegExp("协作成员 " + index)}).waitFor()
       }
+      const scroll = await list.evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop })
+      const searches = await page.evaluate(() => (window as FixtureWindow).fixture.searches.length)
+      await dialog.getByRole("button", {name:/^协作成员 43 ·/}).click()
+      await removeRole("协作成员 43", "终审")
+      await filter("终审").waitFor({state:"detached"})
+      assert(await filter("联合验收").isVisible())
+      assert(await list.evaluate((el, previous) => el.scrollTop > 0 && Math.abs(el.scrollTop - previous) <= 56, scroll))
+      assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.searches.length), searches)
+      await filter("联合验收").click()
+      const member9 = dialog.getByRole("button", {name:/^协作成员 9 ·/})
+      await member9.click()
+      await removeRole("协作成员 9", "联合验收")
+      await member9.waitFor({state:"detached"})
+      assert.equal(await filter("联合验收").getAttribute("aria-pressed"),"true")
+      await list.evaluate(el => { el.scrollTop = el.scrollHeight })
+      await page.waitForFunction(() => (window as FixtureWindow).fixture.searches.some(s => s.role === "联合验收" && s.offset === 19))
+      await dialog.getByRole("button", {name:/^协作成员 29 ·/}).waitFor()
       await dialog.getByRole("tab", {name:"连接设置"}).click()
       await dialog.getByRole("button", {name:"解除本群接入"}).waitFor()
       await page.evaluate(() => document.documentElement.classList.add("dark"))

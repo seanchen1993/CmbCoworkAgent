@@ -251,7 +251,9 @@ export interface BotQuestionGroupShare {
 export interface BotImClient {
   createGroup?(input: import("./im-create-group").CreateZhaohuGroupInput): Promise<import("./im-create-group").CreateZhaohuGroupResult>
   searchGroupMembers?(bindingId: string, keyword: string, offset?: number, businessRole?: string): Promise<import("./im-mentions").BotImGroupMemberPage>
-  setMemberRoles?(bindingId: string, bindingVersion: number, memberRef: string, roles: string[]): Promise<string[]>
+  /** Older hosts return just this member's roles. Newer hosts include filters across the whole binding. */
+  setMemberRoles?(bindingId: string, bindingVersion: number, memberRef: string, roles: string[]):
+    Promise<{ businessRoles: string[]; availableRoles: string[] } | string[]>
   groupSpeakers?(bindingId: string, bindingVersion: number, ids: string[]): Promise<Record<string, import("./im-mentions").BotImSpeaker>>
   questionGroupShare?(taskId: string, requestId: string, send: boolean): Promise<BotQuestionGroupShare | null>
   fileStatuses?(

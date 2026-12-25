@@ -164,6 +164,60 @@ describe("Bot asynchronous assignment guidance", () => {
     executionTaskId: "execution",
     executionState: "completed"
   }
+  const appGroup = { appGroupBindingId: "group-ref", appGroupGrantVersion: 1 }
+  const groupTask: BotTask = {
+    ...task, workId: "w", threadContext: { threadId: "t", revision: 1, groupScopeId: "group-ref",
+      mode: "connect_current", groupLabel: "Group label from history" },
+    origin: { kind: "user", ...appGroup }
+  }
+  const board = { boardStatus: "in_progress", taskOriginKind: "chat" } as const
+
+  it("keeps group delivery facts out of the stable conversation and task prompts", () => {
+    const appMain = { ...groupTask, workId: undefined }
+    const conversation = buildBotPrompt(bot, appMain, "/workspace")
+    expect(conversation).toBe(buildBotPrompt(bot, imTurn, "/workspace"))
+    const routed = { ...appGroup, groupReplySource: { ...imSource, bindingId: appGroup.appGroupBindingId } }
+    expect(conversation).toBe(buildBotPrompt(bot, { ...appMain, origin: { ...report, ...routed } }, "/workspace"))
+    const tasks: BotTask[] = [
+      groupTask,
+      { ...groupTask, origin: { kind: "user", ...routed } },
+      { ...groupTask, origin: { kind: "work", sourceTaskId: "main", dispatch: "create", ...appGroup } },
+      { ...groupTask, origin: { kind: "work", sourceTaskId: "main", dispatch: "follow_up", ...routed } },
+      { ...groupTask, origin: { kind: "work", sourceTaskId: "review", dispatch: "repair", ...routed } }
+    ]
+    const system = buildBotPrompt(bot, groupTask, "/workspace", [], undefined, undefined, board)
+    for (const current of tasks) {
+      expect(buildBotPrompt(bot, current, "/workspace", [], undefined, undefined, board)).toBe(system)
+      expect(buildBotWorkTurnContext(current, board, "report")).not.toContain("in your private conversation")
+      expect(buildBotPrompt(bot, current, "/workspace")).not.toContain("in your private conversation")
+    }
+    const imWork = buildBotPrompt(bot, { ...imTurn, workId: "w",
+      origin: { kind: "work", sourceTaskId: "main", dispatch: "create" } }, "/workspace", [], undefined, undefined, board)
+    for (const prompt of [conversation, system, imWork]) {
+      expect(prompt).toContain("authenticated IM conversation belongs to a Zhaohu group")
+      expect(prompt).toContain("replyAudience")
+      expect(prompt).not.toMatch(/private Bot workspace and conversation|bot_send_message|bot_thread_link/)
+      expect(prompt).not.toMatch(/Group label from history|group-ref|group-audience|"replyAudience":/)
+    }
+    expect(system).toContain("bot_work_update")
+    expect(system).toContain("Stage requested files with bot_deliver_files")
+  })
+
+  it("does not infer Zhaohu routing from a shared workspace or an ineligible source", () => {
+    const others: BotTask[] = [
+      { ...groupTask, origin: { kind: "user" } },
+      { ...groupTask, spaceId: "project" },
+      { ...groupTask, threadContext: { ...groupTask.threadContext!, mode: "reuse_bot_thread" } },
+      { ...groupTask, mockSource: { ...imSource, personal: true } },
+      { ...groupTask, origin: { kind: "schedule", scheduleId: "routine", ...appGroup } }
+    ]
+    for (const current of others) expect(buildBotPrompt(bot, current, "/workspace")).not.toContain("Zhaohu group")
+    expect(buildBotWorkTurnContext(others[0], board, "report")).toContain("in your private conversation")
+    const room = buildBotPrompt(bot, { ...task, origin: { kind: "group", groupId: "g", messageId: "m" } }, "/workspace")
+    expect(room).toContain("bot_send_message")
+    expect(room).not.toContain("Zhaohu group")
+  })
+
   it.each([task, imTurn])("keeps the same main prefix for communication and returned results", (source) => {
     const returned = { ...source, origin: report }
     expect(buildBotPrompt(bot, returned, "/workspace")).toBe(buildBotPrompt(bot, source, "/workspace"))

@@ -51,6 +51,20 @@ function fixture(size = 23) {
 }
 
 describe("local Zhaohu group roles", () => {
+  it("returns the saved member's roles and current group filters across pages without another lookup", async () => {
+    const { service, id, members, search } = fixture()
+    await service.searchGroupMembers(id, "")
+    await service.searchGroupMembers(id, "", 20)
+    const save = (index: number, roles: string[]) => service.setMemberRoles(id, 1, members[index].memberRef, roles)
+    await save(22, ["需求评审"])
+    expect(await save(0, [" 开发 ", "开发", "需求评审"])).toEqual({
+      businessRoles: ["开发", "需求评审"], availableRoles: ["开发", "需求评审"]
+    })
+    expect(await save(0, [])).toEqual({ businessRoles: [], availableRoles: ["需求评审"] })
+    expect(await save(22, [])).toEqual({ businessRoles: [], availableRoles: [] })
+    expect(search).toHaveBeenCalledTimes(2)
+  })
+
   it("preserves gateway roles, paginates local matches and only invalidates snapshots for visible changes", async () => {
     const { service, id, members, gateway, search, stale } = fixture()
     await service.searchGroupMembers(id, "")

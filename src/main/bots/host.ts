@@ -1,3 +1,4 @@
+import { GROUP_MEMBER_FRESHNESS_MS } from "./im-gateway-store"
 import { privateAppGroupTargets } from "../../shared/bots/message-mentions"
 import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
@@ -325,6 +326,14 @@ export function featureBoardStatus(status: CatalogFeature["featureStatus"]): "to
   }
 }
 
+// Keep the filter that selected each person until the model commits the recipients.
+type ReplyCandidate = { businessRole?: string; legacyLabels?: string[] }
+
+function memberLabels(member?: { name: string; nickname?: string }): string[] {
+  if (!member) return []
+  return member.nickname ? [member.name, member.nickname] : [member.name]
+}
+
 /** No Electron or renderer dependency. The host owns the queue even with no open workspace. */
 export class LocalBotHost {
   readonly featureStages = new Map<string, Pick<BotWorkFeatureSnapshot,
@@ -353,7 +362,7 @@ export class LocalBotHost {
       acceptedSubmissions?: Map<string, BotWorkAcceptance>
       groupUpdateReviews?: Map<string, Promise<void>>
       lastGroupUpdate?: string
-      replyContext?: { source: BotTask["mockSource"]; candidates: Map<string, string[]> }
+      replyContext?: { source: BotTask["mockSource"]; candidates: Map<string, ReplyCandidate> }
       reportedDeadlineForWait?: boolean
       boardFiles?: BotBoardAttachment[]
       boardDelivered?: true
@@ -3735,8 +3744,8 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "只能在已授权的当前招乎群中选择成员。")
     // Keep the original delivery grant. The instruction and its directory proofs
     // can change independently when a new user input joins the physical run.
-    const reply = run.replyContext ??= { source: this.store.replyInstructionSource(task), candidates: new Map<string, string[]>() }
-    return { task, id: proof.bindingId, reply }
+    const reply = run.replyContext ??= { source: this.store.replyInstructionSource(task), candidates: new Map<string, ReplyCandidate>() }
+    return { task, id: proof.bindingId, version: proof.grantVersion, reply }
   }
 
   async searchGroupMembers(taskId: string, groupId: string | undefined, keyword: string, offset: number, businessRole?: string) {
@@ -3746,8 +3755,16 @@ export class LocalBotHost {
     const page = await members.search(id, keyword, offset, businessRole)
     const target = this.mentionDestination(taskId, id)
     if (target.reply !== reply) throw new BotError("CONFLICT", "本轮指令已变化，请重新查询群成员。")
-    for (const { memberRef, name, nickname } of page.members)
-      reply.candidates.set(memberRef, nickname ? [name, nickname] : [name])
+    const legacy = target.task.threadContext?.mode === "reuse_bot_thread"
+    // Browsing the roster must preserve the last targeted lookup. Only an
+    // explicit name or role filter can replace the reason a candidate matched.
+    const browsing = !businessRole && !keyword.trim()
+    for (const member of page.members) {
+      if (browsing && reply.candidates.has(member.memberRef)) continue
+      reply.candidates.set(member.memberRef, legacy
+        ? { legacyLabels: memberLabels(member) }
+        : { businessRole: businessRole?.trim() })
+    }
     const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
     return !sender ? page : { ...page, members: page.members.map(member =>
       member.memberRef === sender ? { ...member, isSender: true } : member) }
@@ -3756,27 +3773,44 @@ export class LocalBotHost {
   /** Selection only. The completed reply or its reviewed work result owns delivery. */
   setReplyMentions(taskId: string, refs?: string[], includeSender = false): number {
     const clearing = Array.isArray(refs) && refs.length === 0 && includeSender === false
-    const { task, reply } = this.mentionDestination(taskId, undefined, clearing ? "clear" : "select")
+    const { task, id, version, reply } = this.mentionDestination(taskId, undefined, clearing ? "clear" : "select")
     const { candidates } = reply
     let selected: string[] = []
+    const labels: string[] = []
     try {
       if (typeof includeSender !== "boolean" ||
           (refs === undefined ? !includeSender : !Array.isArray(refs) || (refs.length > 0 && !validMentionRefs(refs))))
         throw new BotError("INVALID_INPUT", "请选择有效且不重复的招乎群成员。")
-      if (refs?.some(ref => !candidates.has(ref)))
-        throw new BotError("INVALID_INPUT", "请先使用 bot_search_group_members 在本群核实提醒对象。")
+      // Recheck the whole selection synchronously, before replacing any part of it.
+      // Explicit names stay independent of changes to unrelated business roles.
+      const current = this.store.imGateway.groupMembers(id, version, refs ?? [], Date.now() - GROUP_MEMBER_FRESHNESS_MS)
+      for (const ref of refs ?? []) {
+        const proof = candidates.get(ref)
+        const member = current.get(ref)
+        if (!proof || (!proof.legacyLabels && !member) ||
+            (proof.businessRole && !member?.businessRoles?.includes(proof.businessRole)))
+          throw new BotError("INVALID_INPUT", "请先使用 bot_search_group_members 在本群重新核实提醒对象。")
+        labels.push(...(proof.legacyLabels ?? memberLabels(member)))
+      }
       const recipients = new Set(refs)
       if (includeSender) {
         const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
         if (!sender) throw new BotError("CONFLICT", "本轮没有可核实的招乎发信人。")
-        recipients.add(sender)
+        // The authenticated event supplies the recipient. The local name, if
+        // known, is for rendering only and must never be used for addressing.
+        if (!recipients.has(sender)) {
+          const label = candidates.get(sender)?.legacyLabels ??
+            memberLabels(this.store.imGateway.groupMember(id, version, sender))
+          labels.push(...label)
+          recipients.add(sender)
+        }
       }
       const verified = [...recipients]
       if (verified.length) this.checkGroupMentions(verified)
       selected = verified
     } finally {
       // One authoritative replacement. A rejected input leaves no prior or partial selection.
-      this.store.im.setReplyMentions(task, selected, selected.flatMap(ref => candidates.get(ref) ?? []))
+      this.store.im.setReplyMentions(task, selected, selected.length ? [...new Set(labels)] : [])
     }
     return selected.length
   }

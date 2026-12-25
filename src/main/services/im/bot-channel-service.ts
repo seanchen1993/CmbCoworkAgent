@@ -13,7 +13,7 @@ import { botInteractionRoutes } from "./bot-interaction-route"
 import { submitFormattedImReply } from "./submit-formatted-reply"
 import { conversationSwitchedToText } from "./withheld-text-notices"
 import type { LocalBotHost } from "../../bots/host"
-import { botImScopeId, type StoredBotImBinding, type StoredBotImEvent } from "../../bots/im-gateway-store"
+import { botImScopeId, GROUP_MEMBER_FRESHNESS_MS, type StoredBotImBinding, type StoredBotImEvent } from "../../bots/im-gateway-store"
 import type {
   BotImBinding,
   BotImBindingPage,
@@ -51,8 +51,6 @@ export type BotImGatewayClient = Pick<
       | "botFileCommand"
     >
   >
-
-const MEMBER_FRESHNESS = 3 * 60_000
 
 function roleLabel(value: string): string {
   if (typeof value !== "string" || !value.trim() || value.trim().length > MAX_BUSINESS_ROLE_LENGTH ||
@@ -139,7 +137,7 @@ export class BotImChannelService {
 
   private readonly memberWarmup = new GroupMemberWarmup(async (id, version, refs, offset) => {
     this.requireMemberGroup(id, version)
-    const recent = this.getHost().imGateway.groupMembers(id, version, [...refs], Date.now() - MEMBER_FRESHNESS)
+    const recent = this.getHost().imGateway.groupMembers(id, version, [...refs], Date.now() - GROUP_MEMBER_FRESHNESS_MS)
     for (const ref of recent.keys()) refs.delete(ref)
     if (!refs.size) return
     const page = await this.fetchMemberPage(id, version, "", offset)
@@ -191,7 +189,7 @@ export class BotImChannelService {
 
   /** Names narrow a remote lookup only. Even identical names cannot substitute for a stored ref. */
   private async verifyMembers(id: string, version: number, members: { memberRef: string; name: string }[]): Promise<void> {
-    const since = Date.now() - MEMBER_FRESHNESS
+    const since = Date.now() - GROUP_MEMBER_FRESHNESS_MS
     const host = this.getHost()
     const current = host.imGateway.groupMembers(id, version, members.map(m => m.memberRef), since)
     const lookups = new Map<string, Set<string>>()
@@ -243,7 +241,7 @@ export class BotImChannelService {
       const selected = directory.groupRolePage(id, version, role, keyword.trim(), offset)
       hasMore = selected.length > 20
       const page = selected.slice(0, 20)
-      const stale = page.filter(member => member.lastSeen < Date.now() - MEMBER_FRESHNESS)
+      const stale = page.filter(member => member.lastSeen < Date.now() - GROUP_MEMBER_FRESHNESS_MS)
       if (stale.length) {
         await this.verifyMembers(id, version, stale)
         this.requireMemberGroup(id, version)
@@ -259,7 +257,7 @@ export class BotImChannelService {
     return { members: refs.map(ref => resolved.get(ref)!), hasMore, ...(availableRoles.length ? { availableRoles } : {}) }
   }
 
-  async setMemberRoles(id: string, version: number, ref: string, roles: string[]): Promise<string[]> {
+  async setMemberRoles(id: string, version: number, ref: string, roles: string[]) {
     this.requireMemberGroup(id, version)
     if (!this.client.supportsGroupMentions?.() || !this.client.searchGroupMembers)
       throw new Error(IM_GROUP_MENTIONS_UNAVAILABLE)
@@ -272,7 +270,7 @@ export class BotImChannelService {
     await this.verifyMembers(id, version, [member])
     this.requireMemberGroup(id, version)
     host.updateImDirectory(() => host.imGateway.setGroupMemberRoles(id, version, ref, normalized))
-    return normalized
+    return { businessRoles: normalized, availableRoles: host.imGateway.groupBusinessRoles(id, version) }
   }
 
   headDeliveryOrder(conversationKey: string): number | null {
@@ -1373,7 +1371,10 @@ export class BotImChannelService {
       }
       if (groupText && reply.nativeAt && reply.textRetry && !reply.mentionOriginEventId) {
         mentionPlan = reply.textRetry
+        // Build the whole frozen sequence before skipping accepted segments.
+        // Index, count and idempotency key must survive a lost acknowledgement.
         messages = buildBotGroupMention(reply.id, conversationKey, mentionPlan)
+        segmentIndex = mentionPlan.segmentOffset ?? 0
       } else {
         messages = reply.textRetry
           ? buildImProactiveSegments(`${reply.id}:retry:${reply.textRetry.attempt}`, conversationKey, reply.textRetry.segments, "markdown")
@@ -1432,12 +1433,8 @@ export class BotImChannelService {
       }
       for (; segmentIndex < messages.length; segmentIndex++) {
         if (!await submit(messages[segmentIndex], segmentIndex === 0 ? batches.at(-1) : undefined)) return
-        if (segmentIndex === 0 && mentionPlan?.mentionLayout === "lead" && !mentionPlan.firstSegmentAccepted) {
-          // The gateway owns the native notification now. Resume only the body, even after restart.
-          host.imChannel.saveMentionPlan(reply.id, {
-            ...mentionPlan, firstSegmentAccepted: true, segments: mentionPlan.segments.slice(1)
-          })
-        }
+        if (mentionPlan && segmentIndex + 1 < messages.length)
+          host.imChannel.acceptMentionSegment(reply.id, messages[segmentIndex + 1].segment.index)
       }
       for (const [index, file] of (reply.files ?? []).entries()) {
         if (!this.client.supportsBotFiles?.() || !this.client.botFileCommand)
@@ -1502,25 +1499,20 @@ export class BotImChannelService {
           for (const message of notice) await this.client.submitReply(message).catch(() => {})
         }
       }
-      host.settleImDelivery(
-        reply.id,
-        error instanceof ImGatewayCommandError && error.resultUnknown
-          ? "unknown"
-          : error instanceof ImGatewayCommandError && error.permanent
-            ? reply.fileDeliveryId || error.reasonCode === "PLATFORM_PERMANENT_FAILURE"
-              ? "failed"
-              : "blocked"
-            : "pending",
-        error instanceof ImGatewayCommandError ? error.reasonCode : undefined,
-        groupText && error instanceof ImGatewayCommandError && error.permanent && !error.resultUnknown &&
-          error.reasonCode === "PLATFORM_PERMANENT_FAILURE" && segmentIndex < messages.length
-          ? { attempt: reply.textRetry?.attempt ?? 0, segments: messages.slice(segmentIndex).map(message => message.message.content),
-              ...(mentionPlan && { mentionLayout: mentionPlan.mentionLayout }),
-              ...(mentionPlan?.mentionOffset && { mentionOffset: mentionPlan.mentionOffset }),
-              ...(reply.mentionMemberRefs && (segmentIndex > 0 || reply.textRetry?.firstSegmentAccepted)
-                ? { firstSegmentAccepted: true as const } : {}) }
-          : undefined
-      )
+      const failure = error instanceof ImGatewayCommandError ? error : undefined
+      const state = failure?.resultUnknown ? "unknown"
+        : !failure?.permanent ? "pending"
+        : reply.fileDeliveryId || failure.reasonCode === "PLATFORM_PERMANENT_FAILURE" ? "failed" : "blocked"
+      // Only a definite rejection permits a new attempt. Its suffix gets new
+      // keys starting at index zero, independent of the reconnect offset.
+      const rejectedText = state === "failed" && groupText && segmentIndex < messages.length ? {
+        attempt: reply.textRetry?.attempt ?? 0,
+        segments: messages.slice(segmentIndex).map(message => message.message.content),
+        ...(mentionPlan && { mentionLayout: mentionPlan.mentionLayout, mentionOffset: mentionPlan.mentionOffset }),
+        ...(reply.mentionMemberRefs && (segmentIndex > 0 || reply.textRetry?.firstSegmentAccepted)
+          ? { firstSegmentAccepted: true as const } : {})
+      } : undefined
+      host.settleImDelivery(reply.id, state, failure?.reasonCode, rejectedText)
       this.reportError(error)
     } finally {
       release?.()

@@ -96,7 +96,7 @@ export interface BotMockOutbox {
   progress?: number
   reasonCode?: string
   retryRequested?: boolean
-  /** Only the segments not yet accepted by the gateway, frozen at a definite rejection. */
+  /** Frozen wire plan and gateway progress. Only a definite rejection allows a manual retry. */
   textRetry?: BotGroupTextRetry
   receiptVersion?: number
   files?: import("./file-delivery").BotDeliveredFile[]
@@ -106,8 +106,10 @@ export interface BotMockOutbox {
   createdAt: number
 }
 export interface BotGroupTextRetry {
-  /** Recipients already accepted before the primary reply in a combined report. */
+  /** Number of reminder batches accepted before the primary reply in a combined report. */
   mentionOffset?: number
+  /** Index in this attempt's frozen body. A new manual retry starts its own sequence. */
+  segmentOffset?: number
   firstSegmentAccepted?: true
   /** A native @ followed by a separately segmented body, or one text delivery. */
   mentionLayout?: "lead" | "text"

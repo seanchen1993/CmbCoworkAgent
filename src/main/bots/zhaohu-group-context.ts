@@ -46,19 +46,25 @@ export function readGroupSpeakers(rows: Rows, gateway: BotImGatewayStore, botId:
   const snapshots = new Map<string, string[]>()
   // Anchor lookups to the visible IDs. SQLite can otherwise prefer an owner
   // index or a scan of all archived receipts even for a single visible message.
+  // Task receipts expire independently. Older App posts still have their
+  // handoff and archived member inputs can use the original ingress event.
   const records = rows(`WITH wanted(id) AS (SELECT DISTINCT CAST(value AS TEXT) FROM json_each(?)),
     inputs(id,origin,source) AS MATERIALIZED (
       SELECT w.id,t.origin_json,t.mock_source_json FROM wanted w CROSS JOIN bot_tasks t ON t.request_id=w.id
         WHERE t.bot_id=? AND t.space_id IS NULL
       UNION ALL
-      SELECT w.id,a.origin_json,r.mock_source_json FROM wanted w CROSS JOIN bot_exchange_archive a ON a.request_id=w.id
-        CROSS JOIN bot_task_receipts r ON r.request_id=a.request_id WHERE a.bot_id=? AND r.bot_id=a.bot_id
+      SELECT w.id,a.origin_json,COALESCE(r.mock_source_json,h.source_json)
+        FROM wanted w CROSS JOIN bot_exchange_archive a ON a.request_id=w.id
+        LEFT JOIN bot_task_receipts r ON r.request_id=a.request_id AND r.bot_id=a.bot_id
+        LEFT JOIN bot_im_handoffs h ON w.id GLOB 'im-handoff-*' AND h.id=substr(w.id,12) AND h.target_task_id=a.id
+        WHERE a.bot_id=?
     ),
     receipts(id,event_id) AS (
       SELECT w.id,substr(w.id,7) FROM wanted w WHERE w.id GLOB 'event-im-*'
       UNION ALL
-      SELECT id,json_extract(source,'$.eventId') FROM inputs WHERE json_extract(origin,'$.kind')='mock'
-        AND json_extract(source,'$.bindingId')=? AND json_extract(source,'$.grantVersion')=?
+      SELECT id,json_extract(COALESCE(source,origin),'$.eventId') FROM inputs WHERE json_extract(origin,'$.kind')='mock'
+        AND json_extract(COALESCE(source,origin),'$.bindingId')=?
+        AND (source IS NULL OR json_extract(source,'$.grantVersion')=?)
     )
     SELECT message.id,json_extract(e.payload_json,'$.route.senderId') AS ref,e.message_roles
       FROM receipts message CROSS JOIN bot_im_ingress e ON e.id=message.event_id AND e.binding_id=?

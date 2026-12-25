@@ -69,6 +69,15 @@ const eventually = async (condition: () => boolean) => {
     await new Promise((r) => setTimeout(r, 10))
   }
 }
+function ageTaskHistory(db: NativeSqliteAdapter, bot: Pick<BotTask, "botId" | "threadId">) {
+  const now = Date.now(), expired = now - 31 * 86_400_000
+  db.run("UPDATE bot_tasks SET updated_at=?,created_at=?", [expired, expired])
+  db.run(`WITH RECURSIVE tail(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM tail WHERE i<100)
+    INSERT INTO bot_tasks (id,bot_id,request_id,message,state,created_at,updated_at,thread_id,origin_json)
+    SELECT 'task-'||i,?,'request-'||i,'tail','completed',?,?,?,'{"kind":"user"}' FROM tail`,
+    [bot.botId, now, now, bot.threadId])
+}
+
 function fixture(
   execute?: (
     task: BotTask,
@@ -5771,7 +5780,7 @@ describe("Zhaohu member mentions", () => {
   const members = refs.map(memberRef => ({ memberRef, name: "王宁", role: "member" as const }))
   const scoped = (binding: BotImBinding) => botImScopeId("realm", "owner", binding.id)
   const enable = (client: BotImGatewayClient) => Object.assign(client, {
-    supportsGroupMentions: () => true, searchGroupMembers: vi.fn(async () => ({ members, hasMore: false }))
+    supportsGroupMentions: (): boolean => true, searchGroupMembers: vi.fn(async () => ({ members, hasMore: false }))
   })
 
   it("projects only the current authenticated group author without rewriting earlier input", async () => {
@@ -5790,8 +5799,10 @@ describe("Zhaohu member mentions", () => {
     const authorQuery = statements.mock.calls.find(([sql]) => sql.includes("WITH wanted(id) AS"))!
     statements.mockRestore()
     const plan = f.db.exec("EXPLAIN QUERY PLAN " + authorQuery[0], authorQuery[1])[0].values.map(row => row[3]).join("\n")
-    expect(plan).not.toMatch(/\bSCAN (?:t|a|r|e)\b/)
+    expect(plan).not.toMatch(/\bSCAN (?:t|a|r|e|h)\b/)
     expect(plan).toMatch(/SEARCH t .*request_id=/)
+    expect(plan).toMatch(/SEARCH a .*request_id=/)
+    expect(plan).toMatch(/SEARCH h .*id=/)
     expect(cold.speakers[keys[0]].name).toMatch(/^群成员 · /)
     expect(cold.speakers[keys[0]]).toEqual(cold.speakers[keys[1]])
     expect(cold.missing).toEqual([refs[0]])
@@ -5837,6 +5848,55 @@ describe("Zhaohu member mentions", () => {
     const direct = f.store.recentTasks().find(t => t.message === "私聊")!
     expect(f.host.groupTurnContext(direct)).toBe("")
     expect(buildBotPrompt(f.bot, direct, "/unused")).toContain("private conversation")
+  })
+
+  it("keeps group speakers after both execution and request receipts expire", async () => {
+    const f = fixture(async (task, host) => {
+      host.beginInputPreparation(task.id, task.id)
+      host.recordPreparedInput(task.id, task.id, task.message)
+      return { state: "completed", result: "收到" }
+    })
+    enable(f.client)
+    const group = await f.binding(), other = await f.binding(), id = scoped(group)
+    await f.service.searchGroupMembers(id, "")
+    await f.service.setMemberRoles(id, group.version, refs[0], ["产品"])
+    const input = f.event(group, "archived", "请核对账单")
+    input.route.senderId = refs[0]
+    await f.service.receive(input)
+    await eventually(() => f.db.exec("SELECT state,needs_ack FROM bot_im_ingress")[0].values[0]?.join() === "completed,0")
+    const member = f.calls[0]
+    await f.service.setMemberRoles(id, group.version, refs[0], ["开发"])
+    f.host.sendImConversation(f.bot.id, id, "app-only", "应用内讨论", "app")
+    await eventually(() => f.calls.length === 2 && f.store.getTask(f.calls[1].id).state === "completed")
+    f.host.sendImConversation(f.bot.id, id, "app-group", "发给群成员", "group")
+    await eventually(() => f.calls.length === 3 && f.store.getTask(f.calls[2].id).state === "completed")
+    await eventually(() => !f.db.exec("SELECT 1 FROM bot_im_outbox WHERE state IN ('pending','sending')")[0].values.length)
+    const eventKey = "event-" + member.mockSource!.eventId
+    const ids = [...f.calls.map(task => task.requestId), eventKey]
+    const read = (bindingId = id) => f.host.groupSpeakers(f.bot.id, bindingId, group.version, ids).speakers
+    const before = read()
+    expect(before[member.requestId]).toMatchObject({ memberRef: refs[0], businessRoles: ["开发"], messageRoles: ["产品"] })
+    expect(before[eventKey]).toEqual(before[member.requestId])
+    expect(before["app-only"]).toEqual({ kind: "app", name: "我 · App" })
+    expect(before[f.calls[2].requestId]).toEqual(before["app-only"])
+
+    ageTaskHistory(f.db, member)
+    expect(f.store.pruneTaskHistory()).toBe(3)
+    expect(read()).toEqual(before)
+    const archived = f.db.exec("SELECT message,error,origin_json FROM bot_exchange_archive WHERE request_id='app-only'")[0].values
+    expect(archived).toEqual([[null, null, JSON.stringify({ kind: "user", appGroupBindingId: id, appGroupGrantVersion: group.version })]])
+    f.db.run("UPDATE bot_task_receipts SET finished_at=?", [Date.now() - 91 * 86_400_000])
+    f.store.pruneTaskHistory()
+    expect(f.db.exec("SELECT request_id FROM bot_task_receipts")[0].values).toEqual([])
+    expect(read()).toEqual(before)
+    // An older App post may have only its original handoff. Require that
+    // handoff to own the archived task before displaying the App identity.
+    const post = f.calls[2]
+    f.db.run(`UPDATE bot_exchange_archive SET origin_json='{"kind":"user"}' WHERE id=?`, [post.id])
+    expect(read()).toEqual(before)
+    expect(read(scoped(other))).toEqual({})
+    f.db.run("UPDATE bot_im_handoffs SET target_task_id='other-task' WHERE target_task_id=?", [post.id])
+    expect(read()[post.requestId]).toBeUndefined()
   })
 
   it("keeps App discussion separate from the group reply audience on one thread", async () => {
@@ -5887,6 +5947,91 @@ describe("Zhaohu member mentions", () => {
       { type: "text", content: "请核对清单", mentionMemberRefs: [refs[1]] }
     ])
     expect(directory.searchGroupMembers).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(["moved", "expired", "removed", "same role", "name only", "browse", "name after role"])(
+    "checks the directory proof when selecting same-turn candidates (%s)", async mode => {
+      const valid = mode === "same role" || mode === "name only" || mode === "name after role"
+      const f = fixture(async (task, host) => {
+        const byRole = mode !== "name only"
+        const page = await host.searchGroupMembers(task.id, undefined, byRole ? "" : "王宁", 0, byRole ? "测试" : undefined)
+        expect(page.members.some(member => member.memberRef === refs[1])).toBe(true)
+        if (mode === "browse" || mode === "name after role")
+          await host.searchGroupMembers(task.id, undefined, mode === "browse" ? "" : "王宁", 0)
+        host.setReplyMentions(task.id, undefined, true)
+        if (mode === "removed" || mode === "expired") {
+          f.db.run("UPDATE bot_im_group_members SET last_seen_at=1")
+          if (mode === "removed") {
+            directory.searchGroupMembers.mockResolvedValueOnce({ members: [members[0]], hasMore: false })
+            await expect(host.searchGroupMembers(task.id, undefined, "", 0, "测试")).rejects.toThrow("成员已变化")
+          }
+        } else {
+          await f.service.setMemberRoles(id, group.version, refs[1], mode === "same role" ? ["开发", "测试"] : ["开发"])
+          await f.service.setMemberRoles(id, group.version, refs[0], ["测试"])
+        }
+        const select = () => host.setReplyMentions(task.id, [refs[1]])
+        if (valid) expect(select()).toBe(1)
+        else {
+          expect(select).toThrow("核实")
+          expect(host.imChannel.hasReplySelection(task.id)).toBe(false)
+        }
+        return { state: "completed", result: "请确认" }
+      })
+      const directory = enable(f.client)
+      const group = await f.binding(), id = scoped(group)
+      await f.service.searchGroupMembers(id, "")
+      await f.service.setMemberRoles(id, group.version, refs[1], ["测试"])
+      const request = f.event(group, "fresh-choice", "请确认")
+      request.route.senderId = refs[0]
+      await f.service.receive(request)
+      await eventually(() => f.client.submitReply.mock.calls.length > 0)
+      expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
+        { type: "text", content: "请确认", ...(valid ? { mentionMemberRefs: [refs[1]] } : {}) }
+      ])
+      expect(f.errors).toEqual([])
+    }
+  )
+
+  it("keeps assigned roles on verified inbound messages while the display name is being rechecked", async () => {
+    const f = fixture(undefined, undefined, () => false)
+    const directory = enable(f.client)
+    const group = await f.binding(), id = scoped(group)
+    await f.service.searchGroupMembers(id, "")
+    await f.service.setMemberRoles(id, group.version, refs[1], ["测试"])
+    f.db.run("UPDATE bot_im_group_members SET last_seen_at=1")
+    directory.searchGroupMembers.mockResolvedValueOnce({ members: [members[0]], hasMore: false })
+    await expect(f.service.searchGroupMembers(id, "", 0, "测试")).rejects.toThrow("成员已变化")
+    const request = f.event(group, "renamed", "请核对清单")
+    request.route.senderId = refs[1]
+    await f.service.receive(request)
+    const task = f.store.recentTasks()[0]
+    expect(f.host.groupTurnContext(task)).toContain('"businessRoles":["测试"]')
+    expect(f.host.groupTurnContext(task)).not.toContain("王宁")
+    expect((await f.service.searchGroupMembers(id, "", 0, "测试")).members).toEqual([])
+    directory.searchGroupMembers.mockResolvedValueOnce({ members: [{ ...members[1], name: "王新" }], hasMore: false })
+    await f.service.searchGroupMembers(id, "王新")
+    await f.service.setMemberRoles(id, group.version, refs[1], ["开发"])
+    expect(f.host.groupSpeakers(f.bot.id, id, group.version, [task.requestId]).speakers[task.requestId])
+      .toMatchObject({ name: "王新", businessRoles: ["开发"], messageRoles: ["测试"] })
+  })
+
+  it.each(["王宁", "群昵称"])("uses known sender label %s for presentation without another search", async label => {
+    const f = fixture(async (task, host) => {
+      expect(host.setReplyMentions(task.id, undefined, true)).toBe(1)
+      return { state: "completed", result: "@" + label + " 请转告 @王宁" }
+    })
+    const directory = enable(f.client)
+    const group = await f.binding()
+    f.store.imGateway.cacheGroupMembers(scoped(group), group.version, [{ ...members[1], nickname: "群昵称" }])
+    const request = f.event(group, "sender-label", "提醒我")
+    request.route.senderId = refs[1]
+    await f.service.receive(request)
+    await eventually(() => f.client.submitReply.mock.calls.length > 0)
+    expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
+      { type: "text", content: "请转告 @王宁", mentionMemberRefs: [refs[1]] }
+    ])
+    expect(directory.searchGroupMembers).not.toHaveBeenCalled()
+    expect(f.errors).toEqual([])
   })
 
   it("persists the exact selection once, does not mention on later segments, and rejects unsupported sends", async () => {
@@ -6534,11 +6679,13 @@ describe("Zhaohu member mentions", () => {
     }
   )
 
-  it.each(["first", "second", "both", "overlap", "clear", "none", "batch", "batch retry", "bindingId", "grantVersion", "conversationId"])(
+  it.each(["first", "second", "both", "overlap", "clear", "none", "batch", "batch retry", "batch blocked",
+    "batch unknown", "batch lead unknown", "bindingId", "grantVersion", "conversationId"])(
     "combines only the verified recipients of the tasks in the joint report (%s)", async mode => {
       const ready = Promise.withResolvers<void>()
       const children: string[] = []
       const batch = mode.startsWith("batch")
+      const report = mode === "batch lead unknown" ? "## 核对结果\n\n- 甲\n- 乙" : "两项都已核对"
       const stale = ["bindingId", "grantVersion", "conversationId"].includes(mode)
       const people = Array.from({ length: 12 }, (_, i) => i.toString(16).padStart(64, "0"))
       const f = fixture(async (task, host, signal) => {
@@ -6577,7 +6724,7 @@ describe("Zhaohu member mentions", () => {
           const candidates = host.workResultReview(task.id)!.completionCandidates
           expect(candidates).toHaveLength(2)
           for (const item of candidates) host.acceptWorkResult(task.id, item.workId, item.expectedVersion)
-          host.commitWorkResultReview(task.id, null, [], [], undefined, { messageId: "combined", finalText: "两项都已核对" })
+          host.commitWorkResultReview(task.id, null, [], [], undefined, { messageId: "combined", finalText: report })
         } else if (origin.kind === "work_result" && origin.review?.phase === "publish") {
           expect(host.acknowledgeWorkResultPublication(task.id)).toBe(true)
         }
@@ -6587,21 +6734,42 @@ describe("Zhaohu member mentions", () => {
       if (batch) directory.searchGroupMembers.mockResolvedValue({ members: people.map(memberRef => ({
         memberRef, name: "王宁", role: "member" as const
       })), hasMore: false })
-      if (mode === "batch retry") f.client.submitReply.mockResolvedValueOnce({ state: "accepted" })
-        .mockResolvedValueOnce({ state: "accepted" })
-        .mockRejectedValueOnce(new ImGatewayCommandError("rejected", { permanent: true, reasonCode: "PLATFORM_PERMANENT_FAILURE" }))
+      if (batch && mode !== "batch") {
+        f.client.supportsMarkdownReplies.mockReturnValue(mode === "batch lead unknown")
+        f.client.submitReply.mockResolvedValueOnce({ state: "accepted" }).mockResolvedValueOnce({ state: "accepted" })
+        if (mode.endsWith("unknown")) f.client.submitReply.mockResolvedValueOnce({ state: "platform_unknown" })
+        else f.client.submitReply.mockRejectedValueOnce(new ImGatewayCommandError("rejected", {
+          permanent: true, reasonCode: mode === "batch retry" ? "PLATFORM_PERMANENT_FAILURE" : "GROUP_MEMBER_NOT_FOUND"
+        }))
+      }
       const group = await f.binding(), author = "c".repeat(64)
       const request = f.event(group, "combined", "核对两份报告，一起汇报")
       request.route.senderId = author
       try {
         await f.service.receive(request)
         if (batch) {
-          const entry = () => f.service.history(f.bot.id, group.id).items.find(row => row.text === "两项都已核对")
-          if (mode === "batch retry") {
-            await eventually(() => entry()?.state === "failed")
+          const entry = () => f.service.history(f.bot.id, group.id).items.find(row => row.text === report)
+          if (mode !== "batch") {
+            const state = mode === "batch retry" ? "failed" : mode === "batch blocked" ? "blocked" : "unknown"
+            await eventually(() => entry()?.state === state)
+            const failure = entry()!
+            expect(failure.mentionError).toContain("网关已接收部分提醒")
+            expect(failure.mentionError).toContain(mode === "batch unknown" ? "正文发送状态未知" : "正文未发送")
+            if (mode === "batch blocked") expect(failure.mentionError).toContain("成员已变化")
+            if (mode === "batch lead unknown") expect(failure.mentionError).toContain("提醒状态未知")
+            if (mode !== "batch retry") {
+              expect(failure.mentionError).toContain("核对")
+              expect(failure.canRetryText).not.toBe(true)
+              expect(() => f.host.retryImGroupText(f.bot.id, scoped(group), failure.id)).toThrow()
+              expect(f.client.submitReply.mock.calls.slice(1).map(([r]) => r.message.mentionMemberRefs))
+                .toEqual([people.slice(0, 10), people.slice(10)])
+              return
+            }
+            expect(failure.canRetryText).toBe(true)
             f.host.retryImGroupText(f.bot.id, scoped(group), entry()!.id)
           }
           await eventually(() => entry()?.state === "accepted")
+          expect(entry()?.mentionError).toBeUndefined()
           const sent = f.client.submitReply.mock.calls.map(([r]) => r.message)
           expect(sent[1].mentionMemberRefs).toEqual(people.slice(0, 10))
           expect(sent.slice(2)).toEqual(Array(mode === "batch retry" ? 2 : 1).fill({
@@ -6852,7 +7020,80 @@ describe("Zhaohu member mentions", () => {
     expect(f.errors).toEqual([])
   })
 
-  it.each(["rejected", "reconnect"])("resumes only the remaining card after the reminder was accepted (%s)", async failure => {
+  it.each(["blocked", "unknown", "failed"])("retains the accepted @ on a later text segment failure (%s)", async state => {
+    const body = "核对结果".repeat(800)
+    const f = fixture(async (task, host) => {
+      await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+      host.setReplyMentions(task.id, refs)
+      return { state: "completed", result: body }
+    })
+    enable(f.client)
+    f.client.submitReply.mockResolvedValueOnce({ state: "accepted" })
+    if (state === "unknown") f.client.submitReply.mockResolvedValueOnce({ state: "platform_unknown" })
+    else f.client.submitReply.mockRejectedValueOnce(new ImGatewayCommandError("rejected", {
+      permanent: true, reasonCode: state === "blocked" ? "BOT_GROUP_ROUTE_INVALID" : "PLATFORM_PERMANENT_FAILURE"
+    }))
+    const group = await f.binding()
+    await f.service.receive(f.event(group, "long-mention", "通知"))
+    const entry = () => f.service.history(f.bot.id, group.id).items.find(row => row.text === body)
+    await eventually(() => entry()?.state === state)
+    expect(entry()?.mentionError).toContain("网关已接收提醒")
+    expect(entry()?.mentionError).toContain(state === "unknown" ? "正文发送状态未知" : "正文未全部发送")
+    if (state === "failed") {
+      f.host.retryImGroupText(f.bot.id, scoped(group), entry()!.id)
+      await eventually(() => entry()?.state === "accepted")
+    } else expect(entry()?.canRetryText).not.toBe(true)
+    const messages = f.client.submitReply.mock.calls.map(([r]) => r.message)
+    expect(messages).toHaveLength(state === "failed" ? 3 : 2)
+    expect(messages[0].mentionMemberRefs).toEqual(refs)
+    expect(messages.slice(1).every(message => !message.mentionMemberRefs)).toBe(true)
+    if (state === "failed") expect(messages[2]).toEqual(messages[1])
+  })
+
+  it.each(["text", "markdown", "retry"])("resumes an interrupted body without renegotiating its accepted @ (%s)", async mode => {
+    const markdown = mode === "markdown"
+    const body = (markdown ? "## 核对结果\n\n" : "") + "核对结果".repeat(mode === "retry" ? 1600 : 800)
+    const f = fixture(async (task, host) => {
+      await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+      host.setReplyMentions(task.id, refs)
+      return { state: "completed", result: body }
+    })
+    const gateway = enable(f.client)
+    f.client.supportsMarkdownReplies.mockReturnValue(markdown)
+    if (markdown) f.client.submitReply.mockResolvedValueOnce({ state: "accepted" }) // separate @ lead
+    f.client.submitReply.mockResolvedValueOnce({ state: "accepted" }).mockRejectedValueOnce(new Error("offline"))
+    if (mode === "retry") f.client.submitReply
+      .mockRejectedValueOnce(new ImGatewayCommandError("rejected", { permanent: true, reasonCode: "PLATFORM_PERMANENT_FAILURE" }))
+      .mockResolvedValueOnce({ state: "accepted" }).mockRejectedValueOnce(new Error("offline"))
+    const group = await f.binding()
+    await f.service.receive(f.event(group, "interrupted-body", "通知"))
+    const entry = () => f.service.history(f.bot.id, group.id).items.find(row => row.text === body)
+    const calls = () => f.client.submitReply.mock.calls.map(([reply]) => reply)
+    const resume = async (submitted: number) => {
+      await eventually(() => calls().length === submitted && entry()?.state === "pending")
+      gateway.supportsGroupMentions = () => false
+      f.db.run("UPDATE bot_im_outbox SET next_attempt_at=0 WHERE id=?", [entry()!.id])
+      await eventually(() => ["accepted", "blocked", "failed"].includes(entry()!.state))
+    }
+    const interrupted = markdown ? 2 : 1
+    await resume(interrupted + 1)
+    expect(entry()?.state).toBe(mode === "retry" ? "failed" : "accepted")
+    expect(calls()[interrupted].segment).toEqual({ index: 1, count: mode === "retry" ? 3 : 2 })
+    expect(calls()[interrupted + 1]).toEqual(calls()[interrupted])
+    if (mode === "retry") {
+      f.host.retryImGroupText(f.bot.id, scoped(group), entry()!.id)
+      await resume(5)
+      expect(calls()[3].message).toEqual(calls()[1].message)
+      expect(calls()[3].idempotencyKey).not.toBe(calls()[1].idempotencyKey)
+      expect(calls()[3].segment).toEqual({ index: 0, count: 2 })
+      expect(calls()[5]).toEqual(calls()[4])
+    }
+    expect(entry()?.state).toBe("accepted")
+    expect(calls()).toHaveLength(mode === "retry" ? 6 : markdown ? 4 : 3)
+    expect(calls().filter(reply => reply.message.mentionMemberRefs)).toHaveLength(1)
+  })
+
+  it.each(["rejected", "reconnect", "unknown"])("resumes only the remaining card after the reminder was accepted (%s)", async failure => {
     const body = "## 待确认\n\n- 项目甲\n- 项目乙"
     const f = fixture(async (task, host) => {
       await host.searchGroupMembers(task.id, undefined, "王宁", 0)
@@ -6866,6 +7107,7 @@ describe("Zhaohu member mentions", () => {
       if (first && reply.message.content === body) {
         first = false
         if (failure === "reconnect") throw new Error("disconnected")
+        if (failure === "unknown") throw new ImGatewayCommandError("unknown", { resultUnknown: true })
         throw new ImGatewayCommandError("rejected", { permanent: true, reasonCode: "PLATFORM_PERMANENT_FAILURE" })
       }
       return { state: "accepted" }
@@ -6873,12 +7115,22 @@ describe("Zhaohu member mentions", () => {
     const group = await f.binding()
     await f.service.receive(f.event(group, "retry-at", "通知"))
     const record = () => f.service.history(f.bot.id, group.id).items.find(row => row.text === body)
+    if (failure === "unknown") {
+      await eventually(() => record()?.state === "unknown")
+      expect(record()?.mentionError).toContain("网关已接收提醒")
+      expect(record()?.mentionError).toContain("正文发送状态未知")
+      expect(record()?.canRetryText).not.toBe(true)
+      expect(f.client.submitReply).toHaveBeenCalledTimes(2)
+      return
+    }
     await eventually(() => !first && record()?.state === (failure === "reconnect" ? "pending" : "failed"))
     const id = record()!.id
     if (failure === "reconnect") {
+      expect(record()?.mentionError).toBeUndefined()
       f.db.run("UPDATE bot_im_outbox SET state='sending',next_attempt_at=0 WHERE id=?", [id])
       new BotStore(f.db).im.recover()
     } else {
+      expect(record()?.mentionError).toContain("网关已接收提醒")
       expect(record()?.canRetryText).toBe(true)
       f.host.retryImGroupText(f.bot.id, scoped(group), id)
     }
@@ -7393,7 +7645,10 @@ describe("desktop messages to a Zhaohu group", () => {
     ])
   })
 
-  it.each(["text", "card", "partial", "app", "rebound"] as const)("restores the original group question and resumes exactly once (%s)", async kind => {
+  it.each([
+    "text", "card", "partial", "app", "rebound", "clear", "manual", "replace", "clear on resume", "repair", "stale",
+    "confirm app", "confirm repair", "confirm only", "review only", "unarmed", "declined", "stale review"
+  ] as const)("restores the original group question and resumes exactly once (%s)", async kind => {
     const dir = await mkdtemp(join(tmpdir(), "bot-group-question-"))
     const path = join(dir, "restart.sqlite")
     const option = { label: "五月", description: "核对五月账单" }
@@ -7407,12 +7662,35 @@ describe("desktop messages to a Zhaohu group", () => {
     const newRemote = () => new ImRemoteUserInputService({ getSettings: () => ({ enabled: true }) as never,
       getThread: () => null, conversations: { getReplyMode: () => "card" } as never, cards: cards as never })
     const live = newRemote()
+    const [author, chosen, replacement] = ["a", "b", "c"].map(id => id.repeat(64))
+    const repair = kind === "repair" || kind === "confirm repair"
+    const delivery: import("../../shared/bots/work").BotResultDelivery | undefined =
+      kind === "review only" ? { review: "independent" } :
+      kind === "confirm only" ? { confirmBeforeSending: true } :
+      ["confirm app", "confirm repair", "unarmed", "declined", "stale review"].includes(kind)
+        ? { confirmBeforeSending: true, review: "independent" } : undefined
     const f = fixture(async (task, host, signal, waiting) => {
+      if (task.origin.kind === "work_result" && task.origin.review?.phase === "review") {
+        expect(host.commitWorkResultReview(task.id, {
+          kind: "repair", gap: "缺少月份", instruction: "核实月份", evidenceIds: []
+        }, []).state).toBe("repair")
+        return { state: "completed" }
+      }
       if (!task.workId) {
         f.store.recordPreparedInput(task.id, task.message)
         workId = f.store.createWork({ botId: f.bot.id, operationId: "audit", title: "核账", goal: task.message },
-          { taskId: task.id, key: "work", callId: "work" }).work.id
+          { taskId: task.id, key: "work", callId: "work", delivery }).work.id
         return { state: "completed", result: "已开始" }
+      }
+      host.recordPreparedInput(task.id, task.id, task.message)
+      if (task.origin.kind === "work" && task.origin.dispatch === "create") {
+        if (repair || kind === "app" || (delivery && kind !== "unarmed"))
+          expect(host.armWorkResultReview(task.id, "audit", true)).toBe(true)
+        if (kind !== "partial") {
+          await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+          host.setReplyMentions(task.id, kind === "clear" ? [] : [chosen])
+        }
+        if (repair) return { state: "completed", result: "账单初稿" }
       }
       taskId = task.id
       claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: taskId })
@@ -7430,12 +7708,15 @@ describe("desktop messages to a Zhaohu group", () => {
       subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges, bindWorkUserInputResponse
     })
     const useCard = kind === "card" || kind === "partial"
-    Object.assign(f.client, { supportsBotCards: () => useCard })
+    Object.assign(f.client, { supportsBotCards: () => useCard, supportsGroupMentions: () => true,
+      searchGroupMembers: async () => ({ members: [{ memberRef: chosen, name: "王宁", role: "member" }], hasMore: false }) })
     const group = await f.binding(), other = await f.binding()
     room = group.conversationKey!
     bindingId = botImScopeId("realm", "owner", group.id)
     const otherBinding = botImScopeId("realm", "owner", other.id)
-    await f.service.receive(f.event(group, "audit", "请核账"))
+    const request = f.event(group, "audit", "请核账")
+    request.route.senderId = author
+    await f.service.receive(request)
     let restored: LocalBotHost | undefined, db: NativeSqliteAdapter | undefined
     let reconnect: BotImChannelService | undefined, after: ImRemoteUserInputService | undefined
     try {
@@ -7446,6 +7727,12 @@ describe("desktop messages to a Zhaohu group", () => {
       const next = f.store.getPendingWorkUserInput(workId)!.imProgress!
       expect(next.code).not.toBe(first.imProgress!.code)
       expect(next.answers.month).toMatchObject({ optionIndex: 0 })
+      if (repair) f.db.run(`UPDATE bot_work_items SET work_review_json=json_remove(work_review_json,'$.replyInput')
+        WHERE id=?`, [workId])
+      if (kind === "stale review") f.db.run(`UPDATE bot_work_items SET work_review_json=json_set(work_review_json,
+        '$.requestTaskId','other-input','$.executionTaskId','other-execution') WHERE id=?`, [workId])
+      if (kind === "stale") f.db.run(`UPDATE bot_tasks SET im_reply_mentions_json=json_set(im_reply_mentions_json,
+        '$.grantVersion',0) WHERE id=?`, [taskId])
       f.db.run("VACUUM INTO ?", [path])
       live.dispose()
       f.service.stop()
@@ -7456,8 +7743,11 @@ describe("desktop messages to a Zhaohu group", () => {
       let allowResume = false, available = () => {}
       const executed: BotTask[] = []
       restored = new LocalBotHost(store, { onAvailable: listener => { available = listener; return () => {} },
-        acquire: (_bot, task) => allowResume ? { release() {}, execute: async () => {
+        acquire: (_bot, task) => allowResume && task.origin.kind === "work" ? { release() {}, execute: async () => {
           executed.push(task)
+          restored!.recordPreparedInput(task.id, task.id, task.message)
+          if (kind === "replace" || kind === "clear on resume")
+            store.im.setReplyMentions(store.getTask(task.id), kind === "replace" ? [replacement] : [])
           return { state: "completed", result: "已按答复核对" }
         } } : null })
       reconnect = new BotImChannelService(f.client, "realm", () => restored!)
@@ -7483,6 +7773,16 @@ describe("desktop messages to a Zhaohu group", () => {
         expect(resume()).toEqual([])
         return
       }
+      if (kind === "text") {
+        // The pending question still owns its interrupted execution after the
+        // ordinary task cutoff, even when all IM receipts have settled.
+        db.run("UPDATE bot_im_ingress SET needs_ack=0")
+        db.run("UPDATE bot_im_outbox SET state='sent' WHERE state='pending'")
+        ageTaskHistory(db, store.getTask(taskId))
+        store.pruneTaskHistory()
+        expect(store.getTask(taskId).state).toBe("interrupted")
+      }
+      if (kind === "manual") restored.setGroupPublicationMode(f.bot.id, bindingId, "manual")
       if (useCard) {
         const replies = vi.fn(async () => [])
         const closeForgotten = vi.fn()
@@ -7499,7 +7799,7 @@ describe("desktop messages to a Zhaohu group", () => {
         expect(closeForgotten).toHaveBeenCalledOnce()
         if (kind === "partial") expect(JSON.stringify(closeForgotten.mock.calls)).toContain("已回答 1 项，跳过 1 项")
         await router.handle(receipt)
-      } else if (kind === "app") restored.answerWorkQuestion(f.bot.id, taskId, response, bindingId)
+      } else if (kind === "app" || kind === "confirm app") restored.answerWorkQuestion(f.bot.id, taskId, response, bindingId)
       else expect(await text()).toContain("任务将继续执行")
       expect(resume()).toHaveLength(1)
       expect(resume()[0]).toMatchObject({ workId, threadId: first.request.threadId, origin: {
@@ -7508,10 +7808,64 @@ describe("desktop messages to a Zhaohu group", () => {
       expect(() => restored!.answerWorkQuestion(f.bot.id, taskId, response, bindingId)).toThrow()
       expect(resume()).toHaveLength(1)
       const resumed = resume()[0]
+      if (kind === "manual") restored.setGroupPublicationMode(f.bot.id, bindingId, "key_updates")
+      const reviewed = Boolean(delivery && kind !== "unarmed" && kind !== "stale review")
+      expect(store.workResultReviewActiveForExecution(resumed.id)).toBe(reviewed)
       allowResume = true
       available()
       await eventually(() => store.getTask(resumed.id).state === "completed")
       expect(executed.filter(task => task.id === resumed.id)).toHaveLength(1)
+      const replies = () => db!.exec(`SELECT mention_refs_json,text FROM bot_im_outbox
+        WHERE work_id=? AND (delivery_kind='final' OR delivery_kind GLOB 'report:*')`, [workId])[0].values
+      if (delivery) {
+        expect(replies()).toEqual([])
+        expect(resumed.origin).toMatchObject({ delivery })
+        if (!reviewed) return
+        const original = f.calls.find(t => t.origin.kind === "work" && t.origin.dispatch === "create")!
+        const nextPhase = (phase: "review" | "confirm" | "publish") => {
+          store.flushReplies()
+          const pending = store.recentTasks().find(t => t.state === "queued" && t.origin.kind === "work_result" &&
+            t.origin.workId === workId && t.origin.review?.phase === phase)!
+          return store.transition(pending.id, "running")
+        }
+        const report = nextPhase("review")
+        expect(store.getWorkResultReview(report.id)).toMatchObject({
+          requestTaskId: original.id, executionTaskId: resumed.id, incarnation: "audit", delivery,
+          requests: expect.arrayContaining([expect.objectContaining({ id: original.id, text: original.message })]),
+          outcome: { text: "已按答复核对" }
+        })
+        store.commitWorkResultReview(report.id, null, [], [], undefined, { messageId: "checked", finalText: "正式核对结果" })
+        store.settle(report.id, "completed", null)
+        if (delivery.confirmBeforeSending) {
+          const confirmation = nextPhase("confirm")
+          expect(store.pendingResultConfirmation(confirmation.id)).toMatchObject({ summary: "正式核对结果" })
+          expect(replies()).toEqual([])
+          store.resolveResultConfirmation(confirmation.id, kind !== "declined")
+          store.settle(confirmation.id, "completed", null)
+          if (kind === "declined") {
+            store.flushReplies()
+            expect(replies()).toEqual([])
+            expect(store.recentTasks().some(t => t.origin.kind === "work_result" && t.origin.review?.phase === "publish")).toBe(false)
+            return
+          }
+        }
+        const publish = nextPhase("publish")
+        expect(store.acknowledgeWorkResultPublication(publish.id)).toBe(true)
+        expect(store.acknowledgeWorkResultPublication(publish.id)).toBe(false)
+        store.settle(publish.id, "completed", null)
+        expect(replies()[0][1]).toContain("正式核对结果")
+        expect(replies()[0][1]).not.toContain("已按答复核对")
+      }
+      const final = replies()
+      expect(final).toHaveLength(1)
+      const mention = final[0][0] ? JSON.parse(String(final[0][0])) : null
+      if (kind === "clear" || kind === "manual" || kind === "clear on resume") expect(mention).toBeNull()
+      else if (kind === "partial" || kind === "stale")
+        expect(mention).toMatchObject({ mentionMemberRefs: [author], mentionOriginEventId: "audit" })
+      else expect(mention).toMatchObject({ mentionMemberRefs: [kind === "replace" ? replacement : chosen],
+        replyLabels: kind === "replace" ? [] : ["王宁"], nativeAt: true })
+      expect(db.exec("SELECT id FROM bot_tasks WHERE im_reply_mentions_json IS NOT NULL")[0].values)
+        .toEqual(kind === "stale" ? [[taskId]] : [])
     } finally {
       live.dispose(); after?.dispose(); reconnect?.stop()
       await restored?.stop(); db?.close()

@@ -14,7 +14,7 @@ interface Props {
   name: string
   businessRoles?: string[]
   availableRoles?: string[]
-  onSaved?(roles: string[]): void
+  onSaved?(roles: string[], availableRoles?: string[]): void
   children: ReactElement
 }
 
@@ -48,9 +48,10 @@ function RoleOptions({
     const next = value && !roles.includes(value) ? [...roles, value] : roles
     setBusy(true)
     try {
-      const saved = await client.im.setMemberRoles(bindingId, bindingVersion, memberRef, next)
+      const result = await client.im.setMemberRoles(bindingId, bindingVersion, memberRef, next)
+      const saved = Array.isArray(result) ? result : result.businessRoles
       notifyImMemberRoles(bindingId, bindingVersion, memberRef, saved)
-      onSaved?.(saved)
+      onSaved?.(saved, Array.isArray(result) ? undefined : result.availableRoles)
       close()
     } catch (cause) {
       setError(botErrorMessage(cause, "角色未保存，请重试。"))

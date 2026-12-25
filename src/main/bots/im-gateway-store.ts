@@ -30,6 +30,9 @@ export interface StoredBotImBinding {
 export const botImScopeId = (...parts: string[]): string =>
   `im-${createHash("sha256").update(JSON.stringify(parts)).digest("hex")}`
 
+/** Search results and reply selections use the same directory freshness window. */
+export const GROUP_MEMBER_FRESHNESS_MS = 3 * 60_000
+
 /** Routing receipts and scoped local directory. Bot content and tasks belong to BotStore. */
 export class BotImGatewayStore {
   private readonly memberRevisions = new Map<string, number>()
@@ -456,12 +459,13 @@ export class BotImGatewayStore {
     const old = this.rows("SELECT * FROM bot_im_ingress WHERE id=?", [id])[0]
     if (old && old.fingerprint !== fingerprint)
       throw new BotError("CONFLICT", "IM 事件标识对应不同内容")
-    // Keep the roles at receipt time through queueing, redelivery and automatic repairs.
-    // Do not modify the signed-off payload or include local labels in its fingerprint.
+    // The authenticated sender proves identity even while a name lookup is stale.
+    // Snapshot local roles by grant and ref, without reviving an expired directory entry
+    // or changing the signed payload, including on redelivery.
     this.db.run(
       `INSERT OR IGNORE INTO bot_im_ingress(id,binding_id,payload_json,fingerprint,state,lease_id,expires_at,task_id,message_roles)
        VALUES(?,?,?,?,'received',?,0,NULL,(SELECT roles FROM bot_im_group_members
-         WHERE binding_id=? AND grant_version=? AND member_ref=? AND last_seen_at>0 AND roles!='[]'))`,
+         WHERE binding_id=? AND grant_version=? AND member_ref=? AND roles!='[]'))`,
       [id, bindingId, JSON.stringify(payload), fingerprint, payload.event.lease.id,
         bindingId, payload.route.version, payload.route.senderId]
     )

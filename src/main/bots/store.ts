@@ -2543,7 +2543,7 @@ export class BotStore {
           work.blockedInfo?.requestId === input.requestId) ||
           (work.boardStatus === "in_progress" && work.boardEpoch === input.expectedBoardEpoch + 1)))
       throw new BotError("CONFLICT", "任务状态已变化，该问题已失效。")
-    let groupReply: Pick<BotTaskOrigin, "appGroupBindingId" | "groupReplySource"> | undefined
+    let groupReply: { paused: BotTask; origin: Pick<BotTaskOrigin, "appGroupBindingId" | "groupReplySource"> } | undefined
     const binding = input.bindingId && !work.spaceId ? this.imGateway.binding(input.bindingId)?.binding : undefined
     if (input.bindingId && !work.spaceId && (binding?.kind === "group" || work.threadContext?.groupScopeId)) {
       const row = this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=? AND thread_id=?",
@@ -2559,7 +2559,7 @@ export class BotStore {
         this.noteWorkActivity(work.id, "原群连接已变化，请在 App 的原任务中继续处理。", true, undefined)
         return
       }
-      groupReply = { appGroupBindingId: context.groupScopeId, groupReplySource: proof }
+      groupReply = { paused: original, origin: { appGroupBindingId: context.groupScopeId, groupReplySource: proof } }
     }
     if (work.boardStatus === "blocked")
       this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress", {
@@ -2569,11 +2569,41 @@ export class BotStore {
     const groupRequest = this.rows(`SELECT 1 FROM bot_tasks WHERE id=? AND json_extract(origin_json,'$.projectGroupRequest')=1
       UNION ALL SELECT 1 FROM bot_exchange_archive WHERE id=? AND json_extract(origin_json,'$.projectGroupRequest')=1 LIMIT 1`,
       [input.taskId, input.taskId]).length > 0
-    this.enqueue({ botId: work.botId, workId: work.id, requestId, message: "用户已回答重启前的任务提问。" },
-      { kind: "work", sourceTaskId: input.taskId, ...groupReply,
+    const held = groupReply && this.groupQuestionDelivery(work.id, groupReply.paused)
+    const resumed = this.enqueue({ botId: work.botId, workId: work.id, requestId, message: "用户已回答重启前的任务提问。" },
+      { kind: "work", sourceTaskId: input.taskId, ...groupReply?.origin,
+        ...(held ? { delivery: held.delivery } : {}),
         ...(groupRequest ? { projectGroupRequest: true } : {}),
         resumedUserInput: { requestId: input.requestId, payload: input.request, response: saved } })
+    if (groupReply) this.im.resumeReplyMentions(groupReply.paused, resumed)
+    if (held?.review) {
+      // The answer continues the existing instruction. Keep its author, evidence
+      // boundaries and repair budget. Only the physical execution changes.
+      const review = held.review
+      this.db.run("UPDATE bot_tasks SET work_review_request_id=? WHERE id=?", [review.requestTaskId, resumed.id])
+      this.saveWorkResultReview(work.id, {
+        ...review, delivery: held.delivery,
+        ...(review.repairTaskId ? { repairTaskId: resumed.id } : { executionTaskId: resumed.id }),
+        ...(review.inputExecutionTaskId === input.taskId ? { inputExecutionTaskId: resumed.id } : {}),
+        executionIds: [...new Set([...review.executionIds, input.taskId, resumed.id])]
+      })
+    }
     this.finishWorkUserInputResume(input.requestId)
+  }
+
+  /** A restart cannot turn a held dispatch into a direct group reply. Preserve
+   * its restriction even if the worker never entered a parent review. */
+  private groupQuestionDelivery(workId: string, paused: BotTask) {
+    const review = this.workResultReview(workId)
+    const owned = review && this.currentWorkReviewScope(paused, review) ? review : undefined
+    const origin = paused.origin
+    const assigned = origin.kind === "work" || origin.kind === "schedule" ? origin.delivery :
+      origin.kind === "user" && origin.groupReplySource ? review?.delivery : undefined
+    const delivery = mergeWorkDelivery(assigned, owned?.delivery)
+    if (!delivery.confirmBeforeSending && !delivery.review) return
+    const active = owned?.phase === "executing" && (owned.repairTaskId ?? owned.executionTaskId) === paused.id &&
+      owned.redirectedExecutionTaskId !== paused.id
+    return { delivery, review: active ? owned : undefined }
   }
 
   private finishWorkUserInputResume(requestId: string): void {
@@ -8766,6 +8796,8 @@ export class BotStore {
           )
           AND t.id NOT IN (SELECT json_extract(payload,'$.sourceTaskId') FROM bot_schedules
             WHERE json_extract(payload,'$.sourceTaskId') IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=t.work_id AND i.task_id=t.id
+            AND i.binding_id IS NOT NULL AND i.state IN ('pending','answered_pending_resume'))
           AND NOT EXISTS (SELECT 1 FROM bot_im_continuations c WHERE c.source_task_id=t.id)
           AND NOT EXISTS (SELECT 1 FROM bot_im_ingress ie WHERE ie.id=json_extract(t.mock_source_json,'$.eventId') AND (ie.state IN ('received','active') OR ie.needs_ack=1))
           AND NOT EXISTS (SELECT 1 FROM bot_im_outbox io WHERE io.source_task_id=t.id AND io.state IN ('pending','sending'))
@@ -8831,7 +8863,8 @@ export class BotStore {
       for (const row of expired) {
         const task = this.task(row)
         const inputProjection = this.inputProjection(row)
-        if (
+        const speaker = task.origin.kind === "user" || task.origin.kind === "mock" ? zhaohuGroupScope(task) : undefined
+        const retainExchange =
           inputProjection !== undefined ||
           task.origin.kind === "bot" ||
           task.origin.kind === "schedule" ||
@@ -8842,7 +8875,12 @@ export class BotStore {
               (task.origin.notificationKind === "workflow" && task.origin.rootTaskId && task.origin.sourceTaskId))) ||
           botTaskGroupId(task) ||
           (task.origin.kind === "user" && (task.origin.workReference || task.origin.replyTo || task.origin.explicitSkill || task.origin.mentions?.length || task.origin.inputFileIds?.length))
-        ) {
+        if (retainExchange || speaker) {
+          // The native transcript keeps the body. An App-only speaker needs just the
+          // admitted group and version. A member's origin already holds its event ID.
+          const origin = !retainExchange && speaker && task.origin.kind === "user"
+            ? JSON.stringify({ kind: "user", appGroupBindingId: speaker.bindingId, appGroupGrantVersion: speaker.version })
+            : row.origin_json
           const original = storedMessages.get(task.threadId)?.get(task.requestId)
           const prefix =
             task.origin.kind === "bot"
@@ -8856,10 +8894,10 @@ export class BotStore {
               row.request_id,
               task.origin.kind !== "bot" || original === prefix + task.message ? null : row.message,
               row.state,
-              row.error,
+              retainExchange ? row.error : null,
               row.created_at,
               row.updated_at,
-              row.origin_json,
+              origin,
               row.thread_id,
               row.work_id,
               task.mockSource?.audienceKey ?? "desktop",
