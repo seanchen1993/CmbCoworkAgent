@@ -6279,6 +6279,7 @@ function FeatureDetailPage({
   onBackToProject,
   onEditDeployUnits,
   knowledgeBases,
+  knowledgeBaseLoadFailed,
   onArtifactsArchived,
   onRefresh,
   managedScheduleRefreshRevision,
@@ -6302,6 +6303,7 @@ function FeatureDetailPage({
   onBackToProject: () => void
   onEditDeployUnits: () => void
   knowledgeBases: KnowledgeBaseListResult | null
+  knowledgeBaseLoadFailed: boolean
   onArtifactsArchived: (knowledgeBaseId: string) => void
   onRefresh: () => void | Promise<void>
   managedScheduleRefreshRevision: number
@@ -7154,7 +7156,8 @@ function FeatureDetailPage({
                   key={detailKey}
                   projectId={detail.project.projectId}
                   slug={detail.run.slug}
-                  knowledgeBases={knowledgeBases?.knowledgeBases ?? []}
+                  knowledgeBases={knowledgeBases}
+                  knowledgeBaseLoadFailed={knowledgeBaseLoadFailed}
                   formatError={cleanIpcError}
                   onArchived={onArtifactsArchived}
                   disabled={loading || projectInteractionDisabled}
@@ -8415,6 +8418,7 @@ export function HarnessBoardView({
   const {
     result: knowledgeBaseResult,
     loading: knowledgeBaseLoading,
+    loadFailed: knowledgeBaseLoadFailed,
     load: loadKnowledgeBases
   } = useKnowledgeBases(
     projectModeTab === "constraint-sync" ||
@@ -11951,6 +11955,7 @@ export function HarnessBoardView({
           onBackToProject={handleBackToProject}
           onEditDeployUnits={openFeatureDeployUnitEditDialog}
           knowledgeBases={knowledgeBaseResult}
+          knowledgeBaseLoadFailed={knowledgeBaseLoadFailed}
           onArtifactsArchived={(knowledgeBaseId) => {
             setArchivedKnowledgeBaseId(knowledgeBaseId)
             handleOpenSystemConstraints()

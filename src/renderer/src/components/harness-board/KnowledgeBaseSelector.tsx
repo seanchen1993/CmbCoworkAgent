@@ -1,6 +1,10 @@
+import { isSelectableKnowledgeBase } from "./knowledge-dialog-utils"
 import { useRef, useState } from "react"
 import { Check, ChevronDown } from "lucide-react"
-import type { KnowledgeBaseListItem, KnowledgeBaseType } from "../../../../shared/knowledge-base-types"
+import type {
+  KnowledgeBaseListItem,
+  KnowledgeBaseType
+} from "../../../../shared/knowledge-base-types"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
@@ -34,17 +38,13 @@ export function KnowledgeBaseSelector({
   const [open, setOpen] = useState(false)
   const optionsRef = useRef<HTMLDivElement>(null)
   const label = onOpenSystemConstraints ? "系统约束" : "归档目标知识库"
-  const selectable = items.filter(
-    (item) =>
-      item.visibility === "visible" &&
-      item.knowledgeType === knowledgeType &&
-      item.workspaces.some((entry) => entry.role === "read" && entry.localValid)
-  )
+  const selectable = items.filter((item) => isSelectableKnowledgeBase(item, knowledgeType))
+  const archiveEmpty = knowledgeType === 1 && selectable.length === 0
   const selected = selectedIds.flatMap((id) => selectable.filter((item) => item.idKey === id))
   const selectedLabel =
     selected.length > 0
       ? selected.map(formatKnowledgeBaseLabel).join("、")
-      : selectedIds.length > 0
+      : !archiveEmpty && selectedIds.length > 0
         ? `已选择 ${selectedIds.length} 个知识库`
         : ""
 
@@ -73,12 +73,12 @@ export function KnowledgeBaseSelector({
           </div>
         </div>
       )}
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open && !archiveEmpty} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <Button
             type="button"
             variant="outline"
-            disabled={disabled}
+            disabled={disabled || archiveEmpty}
             aria-label={selectedLabel ? `选择${label}，当前：${selectedLabel}` : `选择${label}`}
             className="h-9 w-full min-w-0 justify-between gap-2 bg-background px-3 font-normal text-foreground"
           >
@@ -153,24 +153,20 @@ export function KnowledgeBaseSelector({
               </button>
             ))}
           </div>
-          {selectable.length === 0 && (
+          {selectable.length === 0 && onOpenSystemConstraints && (
             <div role="status" className="px-3 py-6 text-center">
-              {onOpenSystemConstraints ? (
-                <Button
-                  type="button"
-                  variant="link"
-                  className="h-auto whitespace-normal p-0 text-sm"
-                  disabled={disabled}
-                  onClick={() => {
-                    setOpen(false)
-                    onOpenSystemConstraints()
-                  }}
-                >
-                  暂无可用系统约束，请联系你所在组织的管理员。
-                </Button>
-              ) : (
-                <span className="text-sm text-muted-foreground">暂无可用的产物归档知识库</span>
-              )}
+              <Button
+                type="button"
+                variant="link"
+                className="h-auto whitespace-normal p-0 text-sm"
+                disabled={disabled}
+                onClick={() => {
+                  setOpen(false)
+                  onOpenSystemConstraints()
+                }}
+              >
+                暂无可用系统约束，请联系你所在组织的管理员。
+              </Button>
             </div>
           )}
           <div className="border-t p-1">
