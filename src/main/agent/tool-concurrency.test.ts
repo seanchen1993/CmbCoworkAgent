@@ -10,6 +10,7 @@ import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
+import * as admission from "./tool-admission"
 import { DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
 import { LocalBotHost, type BotRunPort } from "../bots/host"
 import { BotStore } from "../bots/store"
@@ -44,7 +45,7 @@ const declarations = new Set([
   "isRecord",
   "executeCommandFromToolArgs",
   "classifyToolConcurrency",
-  "shouldFastRejectActiveWorkflow",
+  "duplicateWorkflowError",
   "AsyncRWLock",
   "AsyncSemaphore",
   "toolConcurrencyLocks",
@@ -90,6 +91,7 @@ function createGate(
   options: {
     queueId?: string
     workflowThreadId?: string
+    pendingWorkflowLaunchError?: (threadId: string) => string | undefined
     activeWorkflowThreadIds?: readonly string[]
     classifyCommandConcurrency?: () => "exclusive" | "parallel_safe"
   } = {}
@@ -99,9 +101,11 @@ function createGate(
     console,
     exports: {},
     AsyncRWLock, AsyncSemaphore,
+    ...admission,
     DESIGN_CAPABILITY_TOOL_NAMES,
     createMiddleware: (config: Middleware) => config,
     ToolMessage,
+    pendingWorkflowLaunchError: options.pendingWorkflowLaunchError ?? (() => undefined),
     workflowRunManager: {
       isActive: (threadId: string) => options.activeWorkflowThreadIds?.includes(threadId) ?? false,
       activeRunId: () => "wf_existing_run"
@@ -269,6 +273,21 @@ describe("shared Bot workspaces", () => {
 })
 
 describe("active workflow rejection", () => {
+  it("blocks hooks when another workflow reaches approval while this launch is queued", async () => {
+    const pendingWorkflowLaunchError = vi.fn<() => string | undefined>(() => undefined)
+    const gate = createGate(false, false, { pendingWorkflowLaunchError })
+    const held = Promise.withResolvers<void>()
+    const writer = gate.withFileLock(() => held.promise)
+    const hooks = vi.fn(async () => "should not run")
+    const queued = gate.wrapToolCall(request("workflow", "queued"), hooks)
+    expect(pendingWorkflowLaunchError).toHaveBeenCalledOnce()
+    pendingWorkflowLaunchError.mockReturnValue("already pending")
+    held.resolve()
+    await writer
+    expect(await queued).toMatchObject({ status: "error", tool_call_id: "queued" })
+    expect(hooks).not.toHaveBeenCalled()
+  })
+
   it.each([
     { queueId: "bot-private", workflowThreadId: "private-thread" },
     { queueId: "bot-group-room", workflowThreadId: "group-member-thread" },
@@ -676,6 +695,20 @@ describe("shared-workspace user input", () => {
       }
     }
   )
+  it("allows the browser help alias with only the inherited Bot browser capability", async () => {
+    const gate = createGate(false, true)
+    const done = deferred()
+    const help = gate.wrapToolCall(request("bot_request_browser_help"), () => done.promise)
+    const handler = vi.fn(async () => "ok")
+    const peer = gate.wrapToolCall(request("grep"), handler)
+    try {
+      await turn()
+      expect(handler).toHaveBeenCalledOnce()
+    } finally {
+      done.resolve()
+      await Promise.all([help, peer])
+    }
+  })
   it.each([
     "observe",
     "navigate",
@@ -692,6 +725,8 @@ describe("shared-workspace user input", () => {
     "fill_form",
     "wait",
     "evaluate",
+    "read_page",
+    "read_wps_document",
     "back"
   ])(
     "allows peer file tools during a trusted Bot browser %s wait while serializing file writers",
@@ -732,7 +767,7 @@ describe("shared-workspace user input", () => {
     }
   )
 
-  it.each(["hover", "drag", "select", "fill_form", "wait", "evaluate", "back"])(
+  it.each(["hover", "drag", "select", "fill_form", "wait", "evaluate", "read_page", "read_wps_document", "back"])(
     "keeps browser %s behind the file gate without the trusted browser opt-in",
     async (action) => {
       for (const userInputWithoutToolLock of [false, true]) {

@@ -85,7 +85,7 @@ test("subagents share resource admission after task orchestration bypasses the g
 
   assert.match(
     runtimeSource,
-    /const subagentToolConcurrencyMiddleware =\s*createGradedToolConcurrencyMiddleware\(\s*toolConcurrencyQueueId\s*\)/,
+    /const subagentToolConcurrencyMiddleware =\s*createGradedToolConcurrencyMiddleware\(\s*toolConcurrencyQueueId,\s*shellMonitors,\s*\{[^}]*botBrowserToolsOwnFileLock/,
     "parent and children must coordinate unknown writes in the same resource queue"
   )
   assert.match(

@@ -117,9 +117,9 @@ export function personalEfficiencyExportSheets(
       "缺陷数",
       "缺陷密度",
       "非功能问题数",
-      "特性最早审批",
+      "最早收到特性时间",
       "开发完成",
-      "特性审批完成到开发完成耗时"
+      "收到特性到开发完成耗时"
     ],
     rows: selected.flatMap(({ person }) =>
       person.projects.map((project) => [
@@ -136,7 +136,7 @@ export function personalEfficiencyExportSheets(
         project.bugNum ?? "",
         project.defectDensityPer100Fp ?? "",
         project.kenanIssueCount ?? "",
-        project.approvedDate ?? "",
+        project.receiveFeatureTime ?? "",
         project.firstStStartDate || project.firstUatStartDate || "",
         project.approvalDevelopmentDays ?? ""
       ])

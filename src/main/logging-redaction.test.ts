@@ -23,6 +23,46 @@ afterEach(() => {
 })
 
 describe("logging redaction integration", () => {
+  it("omits source metadata only for window diagnostics, including mirrored events", async () => {
+    const root = mkdtempSync(join(tmpdir(), "logging-window-health-"))
+    tempRoots.push(root)
+    const rendererLog = join(root, "renderer.log")
+    vi.stubEnv("CMB_LOG_LEVEL", "INFO")
+    vi.doMock("electron", () => ({ app: { isPackaged: true } }))
+    vi.doMock("./storage", () => ({
+      getLogsDir: () => root,
+      getMainLogPath: () => join(root, "main.log"),
+      getRendererLogPath: () => rendererLog,
+      resolveHookLogDir: () => root
+    }))
+    const { flushLogs, writeRendererLog } = await import("./logging")
+    const messages = [
+      "[WindowHealth] react TypeError 12:45",
+      "[WindowHealth] workspace listener failed",
+      "[WindowHealth] slow workspace refresh patch 1120",
+      "[main] [WindowHealth] heartbeat missing",
+      "[main] [WorkspaceWatcher] batch",
+      "[main] [WorkspaceWatcher] delivery failed",
+      "[main] [Main] Close prompt delivery failed open"
+    ]
+    for (const message of messages) {
+      writeRendererLog("ERROR", message, {
+        sourceId: "file:///C:/Users/private-user/app.js",
+        line: 33
+      })
+      writeRendererLog("ERROR", message, {
+        sourceId: "https://private-host/app.js?hint=private-value",
+        line: 42
+      })
+    }
+    writeRendererLog("INFO", "ordinary", { sourceId: "bundle.js", line: 17 })
+    await flushLogs()
+    const persisted = readFileSync(rendererLog, "utf8")
+    expect(persisted).not.toContain("private-")
+    for (const message of messages) expect(persisted).toContain(message)
+    expect(persisted).toContain("ordinary (bundle.js:17)")
+  })
+
   it("keeps forwarded errors at ERROR so packaged renderer logging cannot sample them out", async () => {
     const root = mkdtempSync(join(tmpdir(), "logging-console-level-"))
     tempRoots.push(root)

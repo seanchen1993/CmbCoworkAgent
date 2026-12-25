@@ -151,6 +151,7 @@ export async function runPostSkillUseHooksForActivatedSkills({
   projectCode,
   projectDir,
   getStopContext,
+  abortSignal,
   hookScope,
   skillUseTracker,
   onHookResult,
@@ -174,6 +175,7 @@ export async function runPostSkillUseHooksForActivatedSkills({
   projectCode?: string
   projectDir?: string
   getStopContext: () => StopHookContext
+  abortSignal?: AbortSignal
   hookScope: HookScopeController
   skillUseTracker?: SkillUseTracker
   onHookResult?: HookResultCallback
@@ -186,7 +188,10 @@ export async function runPostSkillUseHooksForActivatedSkills({
 
   const results: HookResult[] = []
   for (const skill of pending) {
+    const stopContext = getStopContext()
     const context: HookContext = {
+      abortSignal,
+      changedFiles: stopContext.changedFiles,
       toolName: skill.triggerToolName,
       toolArgs: {
         trigger: skill.trigger,
@@ -215,7 +220,7 @@ export async function runPostSkillUseHooksForActivatedSkills({
       pluginName: skill.pluginName,
       pluginRoot: skill.pluginRoot,
       skillTriggerToolName: skill.triggerToolName,
-      stopContext: getStopContext()
+      stopContext
     }
 
     try {
@@ -323,6 +328,7 @@ export async function runCompletionHooksWithRevision({
           projectCode,
           projectDir,
           getStopContext,
+          abortSignal,
           hookScope,
           skillUseTracker,
           onHookResult,
@@ -369,6 +375,7 @@ export async function runCompletionHooksWithRevision({
       continue
     }
 
+    const stopContext = getStopContext()
     onStopHooksFired?.()
     const stopResult = await (runStopHooks
       ? runStopHooks()
@@ -392,7 +399,9 @@ export async function runCompletionHooksWithRevision({
               projectDir,
               sessionId: threadId,
               turnId,
-              stopContext: getStopContext()
+              stopContext,
+              changedFiles: stopContext.changedFiles,
+              abortSignal
             },
             hookScope,
             onHookSkippedFactory?.("Stop")
@@ -414,7 +423,9 @@ export async function runCompletionHooksWithRevision({
             projectDir,
             sessionId: threadId,
             turnId,
-            stopContext: getStopContext()
+            stopContext,
+            changedFiles: stopContext.changedFiles,
+            abortSignal
           },
           onHookResult
         ).catch((e) => {

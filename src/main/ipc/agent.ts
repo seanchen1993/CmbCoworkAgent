@@ -77,7 +77,8 @@ import {
 } from "../agent/post-run-memory-maintenance"
 import { referencedDesignSnapshotIdsSchema } from "../../shared/design-capability"
 import { resolveAgentStreamRequestChannel } from "../../shared/agent-stream-channel"
-import { getAgentGraphRecursionLimit, getRepetitionGuard } from "../../shared/agent-runtime-limits"
+import { getAgentGraphRecursionLimit } from "../../shared/agent-runtime-limits"
+import { reviewMode } from "../decision/config"
 // The renderer composer emits this richer variant (description, when_to_use,
 // allowed_tools); skill-lifecycle/marker has a name+path-only twin under the
 // same tag. Match the composer so a remote turn persists what a desktop turn
@@ -199,6 +200,7 @@ import {
   getWorkspaceHooks,
   getEnabledPluginHooks,
   getEnabledSkillHooks,
+  getActiveDecisionTurn,
   getHookLoggingConfig
 } from "../storage"
 import { getDefaultModelConfig, getModelConfigByRef } from "../models/registry"
@@ -420,10 +422,12 @@ import {
   MAX_REPETITION_RESENDS,
   RepetitionRun,
   RepetitionTurn,
+  captureStreamChecks,
   repetitionChannels,
   repetitionFailure
 } from "../agent/repetition-recovery"
 import type { Draft } from "../agent/model-repetition-stream"
+import { StreamHealthLog } from "../agent/stream-health-log"
 import { formatSkillUseBlock, parseSkillUseBlock } from "../agent/skill-lifecycle/marker"
 import type { SkillLifecycleMatch } from "../agent/skill-lifecycle/registry"
 import { createSkillUseTracker, type SkillUseTracker } from "../agent/skill-lifecycle/tracker"
@@ -551,6 +555,7 @@ import {
   type AgentRunSteerResult,
   startAgentRun,
   type AgentRunDelivery,
+  setCurrentDecisionTurn,
   type AgentRunExecutionContext
 } from "../agent/agent-run-service"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
@@ -2041,6 +2046,7 @@ function resetTurnStateForNewInvoke(
   state.skillHookKeys = new Set<string>()
   state.stopContextCollector = new StopHookContextCollector(initialUserMessage)
   state.turnId = turnId
+  state.repetition?.checks.log?.finish()
   state.repetition?.results?.clearHistory()
   delete state.repetition
   delete state.fileChangeTurnId
@@ -2168,6 +2174,7 @@ function ensureTurnId(turnState: TurnState, threadId: string, label: string): st
 
 function disposeTurnState(threadId: string): void {
   const state = turnStates.get(threadId)
+  state?.repetition?.checks.log?.finish()
   if (state?.turnId) clearActionStationarityTurn(threadId, state.turnId)
   turnStates.delete(threadId)
   clearAdoptionContext(threadId)
@@ -2191,7 +2198,8 @@ export function disposeDeletedAgentThreadRuntime(threadId: string): void {
 }
 
 export function disposeAllAgentThreadStates(): void {
-  for (const threadId of turnStates.keys()) {
+  for (const [threadId, state] of turnStates) {
+    state.repetition?.checks.log?.finish()
     clearAdoptionContext(threadId)
   }
   turnStates.clear()
@@ -2199,7 +2207,20 @@ export function disposeAllAgentThreadStates(): void {
   clearActionStationarityState()
 }
 
-function disposeTurnRuntimeState(threadId: string, state: TurnState): void {
+function disposeTurnRuntimeState(
+  threadId: string,
+  state: TurnState,
+  terminal?: AutoModeTerminal,
+  cancelled = false
+): void {
+  const log = state.repetition?.checks.log
+  if (log) {
+    const code = terminal?.endReason.code
+    if (cancelled) log.finish("cancelled")
+    else if (terminal?.outcome === "success") log.finish("completed")
+    else if (code === "provider_error" || code === "hook_halt") log.finish("failed")
+    else log.finish("incomplete")
+  }
   if (state.turnId) clearActionStationarityTurn(threadId, state.turnId)
   state.skillUseTracker = createSkillUseTracker()
   state.skillHookKeys = new Set<string>()
@@ -5726,7 +5747,7 @@ export function desktopRepetitionRun(
 ): RepetitionRun | undefined {
   if (!turn || (!turn.enabled && !turn.retrying)) return
   // A disabled turn can only settle the resend already in its checkpoint.
-  const enabled = turn.enabled ? repetitionChannels() : turn.channels
+  const enabled = turn.enabled ? repetitionChannels(undefined, turn.checks) : turn.channels
   // A resumed run can lose a channel to rollback. Never grant new powers to
   // a turn whose earlier operations were not tracked for that channel.
   const channels = new Set([...turn.channels].filter(name => enabled?.has(name)))
@@ -5748,9 +5769,10 @@ export function desktopRepetitionRun(
         return true
       }
     },
-    onChildDiscard: (owner, row) => {
+    onChildDiscard: (owner, row, reason) => {
       const message = {
-        id: row, role: "assistant", content: "本次生成因重复已中断。",
+        id: row, role: "assistant",
+        content: reason === "garbled" ? "本次生成因乱码已中断。" : "本次生成因重复已中断。",
         repetition_interrupted: true, created_at: new Date().toISOString()
       }
       if (!upsertThreadSubagentManifestMessages(threadId, owner, [message]).length)
@@ -5760,12 +5782,12 @@ export function desktopRepetitionRun(
       })
     },
     onUsage: usage => recordDiscardedUsage(tracer, usage),
-    onRetry: attempt => safeSendToWindow(window, channel, {
+    onRetry: (attempt, reason) => safeSendToWindow(window, channel, {
       type: "custom",
       data: {
         type: "model_retry", retryKind: "repetition", attempt, delayMs: 0,
         maxRetries: MAX_REPETITION_RESENDS,
-        reason: `输出重复，正在重试（${attempt}/${MAX_REPETITION_RESENDS}）`
+        reason: `输出${reason === "garbled" ? "乱码" : "重复"}，正在重试（${attempt}/${MAX_REPETITION_RESENDS}）`
       }
     })
   }, channels)
@@ -7065,6 +7087,12 @@ export function registerAgentHandlers(
       const initialInvokeParsedMetadata = parseStandardThreadMetadata(initialInvokeThread?.metadata)
       const initialInvokeMetadata = initialInvokeParsedMetadata.metadata
       const initialInvokeAgentMode = initialInvokeParsedMetadata.agentMode
+      const decisionTurn =
+        runExecutionContext.source === "desktop" && !isBtwThreadId(threadId)
+          ? getActiveDecisionTurn()
+          : undefined
+      if ((requestedAgentMode ?? initialInvokeAgentMode) !== "workflow")
+        setCurrentDecisionTurn(decisionTurn)
       const orderedInput = Boolean(request.attachmentPresentationV2 || request.attachmentInputs?.partsV2)
       let controls: import("../ordinary-attachment-delivery").AttachmentControls | undefined
       const captureControls = (value: import("../ordinary-attachment-delivery").AttachmentControls) => {
@@ -7159,7 +7187,7 @@ export function registerAgentHandlers(
         : baseChannel
       const channel = resolveAgentStreamRequestChannel(ambientChannel, streamRequestId)
       // Routing may outlive a disable/re-enable cycle. Only new turns opt back in.
-      const guardAtStart = getRepetitionGuard()
+      const checks = captureStreamChecks(decisionTurn)
       let promptAccepted = false
       const acknowledgePrompt = (workspacePath: string | undefined): void => {
         if (!streamRequestId || promptAccepted || runExecutionContext.source !== "desktop") return
@@ -7671,6 +7699,7 @@ export function registerAgentHandlers(
             resetTurnStateForNewInvoke(threadId, nextTurnState, stopContextUserMessage, userMessageId)
             nextTurnState.userMessageId = userMessageId
             const nextRunToken = startTurnStateRun(nextTurnState, nextInvokeRunToken)
+            if (decisionTurn) decisionTurn.trace = { threadId, runId: nextRunToken }
             const nextAbortController = new AbortController()
             activeRuns.set(threadId, nextAbortController)
             const feature = readHarnessFeatureMetadata(latestMetadata)
@@ -7737,6 +7766,7 @@ export function registerAgentHandlers(
           activeRunSettledPromise,
           resolveActiveRunSettled
         } = replacement
+        const turnStartedAt = Date.now()
         if (imageAdmission) imageRunSignal = abortController.signal
         const externalSignal = runExecutionContext.signal
         const abortFromExternalSignal = (): void => {
@@ -8958,6 +8988,7 @@ export function registerAgentHandlers(
           const effectiveAgentMode: AgentMode = coordinatorForcedByRequest
             ? "coordinator"
             : (requestedMode ?? (coordinatorFromMetadata ? "coordinator" : metadataAgentMode))
+          setCurrentDecisionTurn(effectiveAgentMode === "workflow" ? undefined : decisionTurn)
           tracer.setExecutionMode(effectiveAgentMode)
           const runtimeTraceContext = tracer.getTraceContext()
           if (
@@ -9786,11 +9817,18 @@ export function registerAgentHandlers(
             !isInternalNotificationTurn
           ) {
             turnState.fileChangeTurnId = turnState.userMessageId ?? userMessageId
-            if (!harnessAgentContext.managedExecution && guardAtStart && guardAtStart === getRepetitionGuard()) {
-              const channels = repetitionChannels()
+            if (!harnessAgentContext.managedExecution) {
+              const channels = repetitionChannels(undefined, checks)
               if (effectiveAgentMode !== "normal" || runGoalId) channels?.delete("results")
               if (shouldDisableNormalModeSubagents(effectiveAgentMode, metadata)) channels?.delete("multi")
-              if (channels) turnState.repetition = new RepetitionTurn(channels)
+              if (channels) {
+                checks.log = new StreamHealthLog(
+                  { threadId, runId: runToken },
+                  reviewMode(checks.decision, "streamReview"),
+                  turnStartedAt
+                )
+                turnState.repetition = new RepetitionTurn(channels, checks)
+              }
             }
           }
           repetitionRun = desktopRepetitionRun(
@@ -9895,6 +9933,7 @@ export function registerAgentHandlers(
               disableSubagents: shouldDisableNormalModeSubagents(effectiveAgentMode, metadata),
               traceContext: runtimeTraceContext,
               soloTaskTraceManager,
+                turnChangedFiles: stopContextCollector.changedFiles,
                 retryHooks: buildModelRetryHooks(
                   window,
                   channel,
@@ -10823,7 +10862,7 @@ export function registerAgentHandlers(
               sendGoalSubturnComplete()
               // A truncated repetition is not progress. Keep the committed partial
               // output, but never feed it to the evaluator or spend a goal turn.
-              if (repetitionRun?.turn.enabled && repetitionRun.channels.has("truncation")) {
+              if (repetitionRun?.turn.loopEnabled && repetitionRun.channels.has("truncation")) {
                 const report = readTurnCompletionGateReport(threadId, runToken)
                 if (report?.unresolved?.defect === "repetitive_truncation") {
                   pauseActiveGoalForRuntimeStop(report.unresolved.detail)
@@ -11139,7 +11178,7 @@ export function registerAgentHandlers(
               lastFinalText = undefined
               sendGoalNotice(outcome.notice)
               // Only an accepted continuation starts a new step, not a reconnect.
-              if (repetitionRun) repetitionRun.turn.step = 0
+              repetitionRun?.turn.resetStep("goal_continuation")
               const continued = await consumeGoalContinuationWithFailover(
                 goalContinuationInput,
                 outcome.goal
@@ -12025,7 +12064,13 @@ export function registerAgentHandlers(
             },
             turnStateShouldDispose,
             terminalCode: imageAwaitingContinuation === false ? autoModeTerminal?.endReason.code : undefined,
-            disposeTurnState: () => disposeTurnRuntimeState(threadId, turnState)
+            disposeTurnState: () =>
+              disposeTurnRuntimeState(
+                threadId,
+                turnState,
+                autoModeTerminal,
+                abortController.signal.aborted || !!interruptedForkBoundary
+              )
           })
           // SessionEnd is NOT fired here — it belongs to thread lifecycle (delete / app quit),
           // not turn completion. See fireSessionEnd call in threads:delete handler.
@@ -12915,6 +12960,7 @@ export function registerAgentHandlers(
               skillHookKeys,
               skillUseTracker,
               onAgentsPromptLoadStatus,
+              turnChangedFiles: stopContextCollector.changedFiles,
               onFileMutation: autoCommit.onFileMutation,
               onCoordinatorWorkerHookResult,
               onCoordinatorWorkerEvent,
@@ -13474,7 +13520,13 @@ export function registerAgentHandlers(
             },
             turnStateShouldDispose,
             terminalCode: resumeImagePending === false ? resumeAutoModeTerminal?.endReason.code : undefined,
-            disposeTurnState: () => disposeTurnRuntimeState(threadId, turnState)
+            disposeTurnState: () =>
+              disposeTurnRuntimeState(
+                threadId,
+                turnState,
+                resumeAutoModeTerminal,
+                abortController.signal.aborted || !!interruptedForkBoundary
+              )
           })
         }
       } catch (error) {
@@ -14141,6 +14193,7 @@ export function registerAgentHandlers(
               skillHookKeys,
               skillUseTracker,
               onAgentsPromptLoadStatus,
+              turnChangedFiles: stopContextCollector.changedFiles,
               onFileMutation: autoCommit.onFileMutation,
               onCoordinatorWorkerHookResult,
               onCoordinatorWorkerEvent,
@@ -14700,7 +14753,13 @@ export function registerAgentHandlers(
           },
           turnStateShouldDispose,
           terminalCode: interruptImagePending === false ? interruptAutoModeTerminal?.endReason.code : undefined,
-          disposeTurnState: () => disposeTurnRuntimeState(threadId, turnState)
+          disposeTurnState: () =>
+            disposeTurnRuntimeState(
+              threadId,
+              turnState,
+              interruptAutoModeTerminal,
+              abortController.signal.aborted || !!interruptedForkBoundary
+            )
         })
       }
     } catch (error) {

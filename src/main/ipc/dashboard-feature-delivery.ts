@@ -3,7 +3,9 @@ import {
   FEATURE_DELIVERY_DATE_FIELDS,
   FEATURE_DELIVERY_DATE_LABELS,
   FEATURE_DELIVERY_PHASES,
+  FEATURE_DELIVERY_SAME_DAY_TEST_NOTE,
   FEATURE_DELIVERY_STATES,
+  UNCLASSIFIED_FEATURE_TYPE,
   featureDeliveryPhaseDates,
   isFeatureDeliveryPhaseComplete,
   type FeatureDeliveryDurationStats,
@@ -35,7 +37,7 @@ const FEATURE_FIELDS = [
   ...FEATURE_IMPL_SORT_FIELDS,
   "featureName",
   "type",
-  "approvedDate",
+  "receiveFeatureTime",
   "syncedAt",
   "featureExecuteRoom",
   "featureDevGroupName"
@@ -66,14 +68,26 @@ function text(value: unknown): string {
 }
 
 function featureType(row: Fact): string {
-  return text(row.type) || "未分类"
+  return text(row.type) || UNCLASSIFIED_FEATURE_TYPE
 }
 
 function selectDetailRows(
   rows: FeatureDeliveryRow[],
-  { detailState, detailSort }: FeatureDeliveryFilters
+  { detailState, detailKeyword, detailSort }: FeatureDeliveryFilters
 ) {
-  const matched = detailState ? rows.filter((row) => row.state === detailState) : rows
+  const keyword = text(detailKeyword).toLowerCase()
+  const matched =
+    detailState || keyword
+      ? rows.filter((row) => {
+          if (detailState && row.state !== detailState) return false
+          return (
+            !keyword ||
+            [row.prjCode, row.prjName, row.featureCode, row.featureName].some((value) =>
+              value.toLowerCase().includes(keyword)
+            )
+          )
+        })
+      : rows
   if (!detailSort) return matched
   const { phase, order } = detailSort
   return [...matched].sort((a, b) => {
@@ -114,7 +128,7 @@ function featureScope(filters: FeatureDeliveryFilters, deps: Dependencies) {
     period,
     clauses: [
       { term: { featureExecuteTeam: PROJECT_METRIC_TEAM } },
-      { range: { approvedDate: period } },
+      { range: { receiveFeatureTime: period } },
       ...terms("featureExecuteRoom", rooms),
       ...(groups ? [groups] : [])
     ]
@@ -128,12 +142,12 @@ function featureFacts(
 ) {
   if (deps.mockFacts) {
     return deps.mockFacts.features.filter((row) => {
-      const approved = text(row.approvedDate)
+      const received = text(row.receiveFeatureTime)
       const roomName = text(row.featureExecuteRoom)
       const groupName = text(row.featureDevGroupName)
       return (
-        approved >= period.gte &&
-        approved < period.lt &&
+        received >= period.gte &&
+        received < period.lt &&
         (rooms === null || rooms.includes(roomName)) &&
         matchesProjectMetricGroups({ roomName, groupName }, filters.selectedGroups)
       )
@@ -201,9 +215,16 @@ function days(
   return value
 }
 
+function hasSameDayTest({
+  testDate,
+  testEndDate
+}: Pick<FeatureDeliveryRow, "testDate" | "testEndDate">): boolean {
+  return testEndDate !== "" && testDate.slice(0, 10) === testEndDate.slice(0, 10)
+}
+
 function deliveryRow(feature: Fact, project: Fact | undefined, asOf: string): FeatureDeliveryRow {
   const issues: string[] = []
-  const approvedDate = normalizedDate(feature.approvedDate)
+  const receiveFeatureTime = normalizedDate(feature.receiveFeatureTime)
   const createDate = normalizedDate(project?.createDate, true)
   const onlineDate = normalizedDate(project?.firstOnlineDate, true)
   const stStartDate = normalizedDate(project?.firstStStartDate)
@@ -218,10 +239,23 @@ function deliveryRow(feature: Fact, project: Fact | undefined, asOf: string): Fe
     else if (testDate) state = "测试中"
     else state = "开发中"
   }
-  const dates = { state, approvedDate, createDate, testDate, testEndDate, onlineDate } as const
+  const dates = {
+    state,
+    receiveFeatureTime,
+    createDate,
+    testDate,
+    testEndDate,
+    onlineDate
+  } as const
   const phaseDays = (phase: FeatureDeliveryPhase): number | null => {
     const endpoints = featureDeliveryPhaseDates(dates, phase, asOf)
     return endpoints ? days(endpoints.start.value, endpoints.end.value, phase, issues) : null
+  }
+  const pendingDays = phaseDays("pendingDays")
+  const developmentDays = phaseDays("developmentDays")
+  const testingDays = phaseDays("testingDays")
+  if (testingDays !== null && hasSameDayTest(dates)) {
+    issues.push(`${FEATURE_DELIVERY_PHASES.testingDays}：${FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}`)
   }
 
   return {
@@ -236,9 +270,9 @@ function deliveryRow(feature: Fact, project: Fact | undefined, asOf: string): Fe
     pm: text(project?.pm),
     ...dates,
     syncedAt: normalizedDate(feature.syncedAt),
-    pendingDays: phaseDays("pendingDays"),
-    developmentDays: phaseDays("developmentDays"),
-    testingDays: phaseDays("testingDays"),
+    pendingDays,
+    developmentDays,
+    testingDays,
     releaseDays: phaseDays("releaseDays"),
     issues
   }
@@ -265,9 +299,8 @@ export function summarizeFeatureDelivery(rows: FeatureDeliveryRow[]): FeatureDel
     counts[row.state]++
     for (const phase of phases) {
       const value = row[phase]
-      if (value !== null) {
-        samples[phase].push({ value, completed: isFeatureDeliveryPhaseComplete(row.state, phase) })
-      }
+      if (value === null || (phase === "testingDays" && hasSameDayTest(row))) continue
+      samples[phase].push({ value, completed: isFeatureDeliveryPhaseComplete(row.state, phase) })
     }
   }
   const durations = {} as FeatureDeliverySummary["durations"]
@@ -320,10 +353,15 @@ async function readRelatedProjects(
 }
 
 async function readReport(filters: FeatureDeliveryFilters, deps: Dependencies) {
-  if (filters.featureType !== undefined && !text(filters.featureType))
+  if (
+    filters.featureTypes !== undefined &&
+    (!Array.isArray(filters.featureTypes) || filters.featureTypes.some((type) => !text(type)))
+  )
     throw new Error("特性类型筛选无效")
   if (filters.detailState !== undefined && !FEATURE_DELIVERY_STATES.includes(filters.detailState))
     throw new Error("特性进展筛选无效")
+  if (filters.detailKeyword !== undefined && typeof filters.detailKeyword !== "string")
+    throw new Error("特性明细搜索无效")
   const sort = filters.detailSort
   if (
     sort !== undefined &&
@@ -335,8 +373,9 @@ async function readReport(filters: FeatureDeliveryFilters, deps: Dependencies) {
   const featureTypes = [...new Set(candidates.map(featureType))].sort((a, b) =>
     a.localeCompare(b, "zh-CN")
   )
-  const features = filters.featureType
-    ? candidates.filter((row) => featureType(row) === filters.featureType)
+  const selectedTypes = new Set(filters.featureTypes)
+  const features = selectedTypes.size
+    ? candidates.filter((row) => selectedTypes.has(featureType(row)))
     : candidates
   const codes = [...new Set(features.map((row) => text(row.prjCode)).filter(Boolean))].sort()
   const projects = new Map<string, Fact>()
@@ -400,6 +439,7 @@ export async function exportFeatureDelivery(
   deps: Dependencies
 ): Promise<DashboardExcelSheet[]> {
   const { rows, selectedRooms, roomScope, asOf } = await readReport(filters, deps)
+  const detailKeyword = text(filters.detailKeyword)
   const hasRoomFilter = Boolean(filters.upperOrgLv1?.length)
   const selectedGroups = (filters.selectedGroups ?? []).filter(
     (group) => roomScope === null || roomScope.includes(group.roomName.trim())
@@ -426,7 +466,7 @@ export async function exportFeatureDelivery(
     const summaryRows = [
       ["统计范围", label],
       [
-        "审批通过日期范围",
+        "收到特性日期范围",
         `${period.gte.slice(0, 10)} 至 ${formatProjectDate(projectDateMillis(period.lt)! - 1).slice(0, 10)}`
       ],
       ["特性数据最近同步时间", latestSync || "—"],
@@ -444,7 +484,11 @@ export async function exportFeatureDelivery(
       )
       summaryRows.push(["实施组筛选", [...labels].join("、") || "无符合条件的实施组"])
     }
-    if (filters.featureType) summaryRows.push(["特性类型", filters.featureType])
+    if (filters.featureTypes?.length)
+      summaryRows.push(["特性类型", filters.featureTypes.join("、")])
+    const detailSummaryRows = [...summaryRows]
+    if (filters.detailState) detailSummaryRows.push(["特性进展", filters.detailState])
+    if (detailKeyword) detailSummaryRows.push(["搜索关键词", detailKeyword])
     sheets.push(
       {
         name: sheetName(label, "概况"),
@@ -475,9 +519,7 @@ export async function exportFeatureDelivery(
       },
       {
         name: sheetName(label, "明细"),
-        summaryRows: filters.detailState
-          ? [...summaryRows, ["特性进展", filters.detailState]]
-          : summaryRows,
+        summaryRows: detailSummaryRows,
         header: [
           "特性编号",
           "特性名称",
@@ -524,8 +566,8 @@ export async function exportFeatureDelivery(
     name: "口径说明",
     header: ["项目", "统计口径"],
     rows: [
-      ["日期和计数", `按特性审批通过日期筛选，含起止两天。${FEATURE_DELIVERY_COUNT_RULE}`],
-      ["筛选范围", "特性类型筛选同时作用于概况和明细。特性进展筛选用于明细。"],
+      ["日期和计数", `按收到特性的日期筛选，含起止两天。${FEATURE_DELIVERY_COUNT_RULE}`],
+      ["筛选范围", "特性类型筛选同时作用于概况和明细。特性进展筛选和关键词搜索用于明细。"],
       ["统计时间", "进行中的耗时以本工作簿标注的统计时间为准，可能与页面统计时间不同。"],
       [
         "测试时间取值",
@@ -535,14 +577,14 @@ export async function exportFeatureDelivery(
         "状态",
         "无项目编号或未查到项目为待立项。有首次上线日期为已交付。尚未上线时，已记录所选测试的结束时间为待上线，已发起所选测试且没有结束时间为测试中，其余为开发中。"
       ],
-      [FEATURE_DELIVERY_PHASES.pendingDays, "从审批通过到项目立项。仍待立项时算到统计时间。"],
+      [FEATURE_DELIVERY_PHASES.pendingDays, "从实施组收到特性到项目立项。仍待立项时算到统计时间。"],
       [
         FEATURE_DELIVERY_PHASES.developmentDays,
         "从项目立项到所选测试的发起时间。仍在开发时算到统计时间。"
       ],
       [
         FEATURE_DELIVERY_PHASES.testingDays,
-        "从所选测试的发起时间到同一测试的结束时间。仍在测试时算到统计时间。"
+        `从所选测试的发起时间到同一测试的结束时间。仍在测试时算到统计时间。${FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}`
       ],
       [
         FEATURE_DELIVERY_PHASES.releaseDays,
@@ -554,7 +596,7 @@ export async function exportFeatureDelivery(
       ],
       [
         "均值和 P90",
-        "每项耗时使用该阶段的有效记录，包含 0 天和进行中的阶段。P90 按从小到大排序后向上取整定位，空样本留空。"
+        "每项耗时使用该阶段的有效记录，进行中算到统计时间。P90 按从小到大排序后向上取整定位，空样本留空。"
       ]
     ]
   })

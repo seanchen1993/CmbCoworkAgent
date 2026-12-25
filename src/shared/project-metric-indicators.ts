@@ -53,28 +53,28 @@ export const PROJECT_METRIC_INDICATORS: ProjectMetricIndicator[] = [
   },
   {
     key: "avgApprovalDevelopmentDays",
-    label: "特性审批完成到开发完成耗时",
+    label: "收到特性到开发完成耗时",
     unit: "工作日",
     sample: "approvalDevelopment",
     percentile: {
-      label: "特性审批完成到开发完成耗时",
+      label: "收到特性到开发完成耗时",
       read: (p) => p.approvalDevelopmentDays,
-      hint: "每个项目关联特性中最早审批完成日期到开发完成日期（首次 ST 发起日期；无 ST 取首次 UAT 发起日期）的工作日，取所选分位数。"
+      hint: "从每个项目最早收到关联特性到开发完成日期（首次 ST 发起日期；无 ST 取首次 UAT 发起日期）的工作日，取所选分位数。"
     },
     formula:
-      "在项目维度，取关联特性中最早审批完成的日期到开发完成日期。开发完成日期定义：首次 ST 发起日期；没有 ST、但有 UAT 流程时，取首次 UAT 发起日期。"
+      "按项目计算，从最早收到关联特性到开发完成日期。开发完成日期定义：首次 ST 发起日期；没有 ST、但有 UAT 流程时，取首次 UAT 发起日期。"
   },
   {
     key: "avgApprovalCreationDays",
-    label: "特性审批完成到立项完成耗时",
+    label: "收到特性到立项完成耗时",
     unit: "工作日",
     sample: "approvalCreation",
     percentile: {
-      label: "特性审批完成到立项完成耗时",
+      label: "收到特性到立项完成耗时",
       read: (p) => p.approvalCreationDays,
-      hint: "每个项目关联特性中最早审批完成日期到立项完成日期的工作日，取所选分位数。"
+      hint: "从每个项目最早收到关联特性到立项完成日期的工作日，取所选分位数。"
     },
-    formula: "在项目维度，取关联特性中最早审批完成的日期到立项完成日期。"
+    formula: "按项目计算，从最早收到关联特性到立项完成日期。"
   },
   {
     key: "avgBugCount",
@@ -150,15 +150,15 @@ export const PROJECT_METRIC_INDICATORS: ProjectMetricIndicator[] = [
   },
   {
     key: "avgDeliveryDays",
-    label: "平均特性上线耗时",
+    label: "收到特性到首次上线的平均耗时",
     unit: "工作日",
     sample: "delivery",
     percentile: {
-      label: "特性上线耗时",
+      label: "收到特性到首次上线耗时",
       read: (p) => p.deliveryDays,
-      hint: "每个有效项目最早关联特性审批至首次上线日期的工作日，取所选分位数。"
+      hint: "每个有效项目从最早收到关联特性到首次上线的工作日，取所选分位数。"
     },
-    formula: "项目最早关联特性审批至项目首次上线的平均工作日，按项目统计。"
+    formula: "按项目统计，从最早收到关联特性到项目首次上线的平均工作日。"
   },
   {
     key: "avgInputTokens",

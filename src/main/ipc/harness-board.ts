@@ -5,10 +5,12 @@ import {
   dialog,
   shell,
   type IpcMain,
+  type IpcMainEvent,
   type IpcMainInvokeEvent,
   type WebContents
 } from "electron"
 import { createHash } from "node:crypto"
+import { gitParentHwnd } from "./git-parent-window"
 import path from "node:path"
 import {
   archiveHarnessArtifacts,
@@ -134,7 +136,8 @@ import type {
 } from "../../shared/harness-board-types"
 import type {
   KnowledgeBaseListResult,
-  KnowledgeBaseSyncResult
+  KnowledgeBaseSyncResult,
+  KnowledgeGitLogin
 } from "../../shared/knowledge-base-types"
 import {
   EXTERNAL_FILE_READ_GRANT_TTL_MS,
@@ -211,7 +214,10 @@ import type {
   HarnessFeatureCreateResult
 } from "../../shared/harness-board-types"
 
-export function registerHarnessBoardHandlers(ipcMain: IpcMain): void {
+export function registerHarnessBoardHandlers(
+  ipcMain: IpcMain,
+  trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false
+): void {
   console.log("[HarnessBoard] Registering harness board handlers...")
 
   const enterpriseCleanupSenders = new WeakSet<WebContents>()
@@ -382,8 +388,43 @@ export function registerHarnessBoardHandlers(ipcMain: IpcMain): void {
 
   ipcMain.handle(
     "harnessBoard:syncKnowledgeBase",
-    (_event, idKey: string): Promise<KnowledgeBaseSyncResult> => {
-      return syncKnowledgeBase(idKey)
+    async (event, idKey: string, login?: KnowledgeGitLogin): Promise<KnowledgeBaseSyncResult> => {
+      if (login === undefined) return syncKnowledgeBase(idKey)
+      if (
+        !trustedTaskRenderer(event) ||
+        !login ||
+        typeof login.operationId !== "string" ||
+        !login.operationId ||
+        !["system", "terminal", "terminal-basic"].includes(login.mode)
+      ) {
+        throw new Error("请在知识库页面发起 Git 登录")
+      }
+      const controller = new AbortController()
+      const cancel = (): void => controller.abort()
+      const sender = event.sender
+      const channel = "harnessBoard:cancelKnowledgeLogin"
+      const cancelLogin = (request: IpcMainEvent, operationId: string): void => {
+        if (request.senderFrame === sender.mainFrame && operationId === login.operationId) cancel()
+      }
+      const senderIpc = sender.ipc
+      senderIpc.on(channel, cancelLogin)
+      sender.once("destroyed", cancel)
+      sender.once("render-process-gone", cancel)
+      sender.once("did-navigate", cancel)
+      try {
+        return await syncKnowledgeBase(idKey, {
+          mode: login.mode,
+          repoUrl: login.repoUrl,
+          parentHwnd: login.mode === "system" ? gitParentHwnd(event) : undefined,
+          webContentsId: sender.id,
+          signal: controller.signal
+        })
+      } finally {
+        senderIpc.removeListener(channel, cancelLogin)
+        sender.removeListener("destroyed", cancel)
+        sender.removeListener("render-process-gone", cancel)
+        sender.removeListener("did-navigate", cancel)
+      }
     }
   )
 

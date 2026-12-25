@@ -232,7 +232,10 @@ import {
   type ManagedRunViewStatus
 } from "../../../../shared/harness-board-types"
 import { getHarnessFeatureNameError } from "../../../../shared/harness-feature-name"
-import type { KnowledgeBaseListResult } from "../../../../shared/knowledge-base-types"
+import type {
+  KnowledgeBaseListResult,
+  KnowledgeGitLogin
+} from "../../../../shared/knowledge-base-types"
 import {
   filterProjectDialogInstalledAdapters,
   findInstalledPluginForAdapter,
@@ -6287,6 +6290,7 @@ function FeatureDetailPage({
   onOpenBoardTask,
   onEditDeployUnits,
   knowledgeBases,
+  knowledgeBaseLoadFailed,
   onArtifactsArchived,
   onRefresh,
   managedScheduleRefreshRevision,
@@ -6311,6 +6315,7 @@ function FeatureDetailPage({
   onOpenBoardTask(projectId: string, workId: string): void
   onEditDeployUnits: () => void
   knowledgeBases: KnowledgeBaseListResult | null
+  knowledgeBaseLoadFailed: boolean
   onArtifactsArchived: (knowledgeBaseId: string) => void
   onRefresh: () => void | Promise<void>
   managedScheduleRefreshRevision: number
@@ -7163,7 +7168,8 @@ function FeatureDetailPage({
                   key={detailKey}
                   projectId={detail.project.projectId}
                   slug={detail.run.slug}
-                  knowledgeBases={knowledgeBases?.knowledgeBases ?? []}
+                  knowledgeBases={knowledgeBases}
+                  knowledgeBaseLoadFailed={knowledgeBaseLoadFailed}
                   formatError={cleanIpcError}
                   onArchived={onArtifactsArchived}
                   disabled={loading || projectInteractionDisabled}
@@ -8434,6 +8440,7 @@ export function HarnessBoardView({
   const {
     result: knowledgeBaseResult,
     loading: knowledgeBaseLoading,
+    loadFailed: knowledgeBaseLoadFailed,
     load: loadKnowledgeBases
   } = useKnowledgeBases(
     projectModeTab === "constraint-sync" ||
@@ -8972,12 +8979,32 @@ export function HarnessBoardView({
   )
 
   const handleSyncKnowledgeBase = useCallback(
-    async (idKey: string): Promise<void> => {
+    async (idKey: string, login?: KnowledgeGitLogin): Promise<void> => {
       if (syncingKnowledgeBaseIds.has(idKey)) return
       setSyncingKnowledgeBaseIds((current) => new Set(current).add(idKey))
+      const progress = login?.operationId
       try {
-        const result = await window.api.harnessBoard.syncKnowledgeBase(idKey)
-        if (result.status === "failed") toast.error(result.message)
+        if (login) {
+          toast.loading("正在登录并更新知识库", {
+            id: progress,
+            dismissible: false,
+            description: login.mode === "system" ? "请在系统凭据窗口完成登录" : "请在终端完成登录",
+            action: {
+              label: "取消更新",
+              onClick: () => window.api.harnessBoard.cancelKnowledgeLogin(login.operationId)
+            }
+          })
+        }
+        const result = await window.api.harnessBoard.syncKnowledgeBase(idKey, login)
+        if (result.status === "cancelled") toast.info(result.message)
+        else if (!login && result.workspaces.every((workspace) => workspace.authIssue)) return
+        else if (result.status === "failed") toast.error(result.message)
+        else if (result.credentialsNotSaved)
+          toast.warning(
+            result.status === "partial"
+              ? `${result.message}。凭据未保存。`
+              : "本次更新成功，凭据未保存"
+          )
         else if (result.status === "paused" || result.status === "partial")
           toast.warning(result.message)
         else toast.success(result.message)
@@ -8985,6 +9012,7 @@ export function HarnessBoardView({
         toast.error(cleanIpcError(error))
         return
       } finally {
+        if (progress) toast.dismiss(progress)
         setSyncingKnowledgeBaseIds((current) => {
           const next = new Set(current)
           next.delete(idKey)
@@ -11982,6 +12010,7 @@ export function HarnessBoardView({
           onOpenBoardTask={openFeatureBoardTask}
           onEditDeployUnits={openFeatureDeployUnitEditDialog}
           knowledgeBases={knowledgeBaseResult}
+          knowledgeBaseLoadFailed={knowledgeBaseLoadFailed}
           onArtifactsArchived={(knowledgeBaseId) => {
             setArchivedKnowledgeBaseId(knowledgeBaseId)
             handleOpenSystemConstraints()

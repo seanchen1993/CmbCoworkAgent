@@ -1,4 +1,5 @@
 import type { BotTraceAttribution } from "../../shared/bots/telemetry"
+import type { DecisionTurn } from "../decision/config"
 import type { BotSkillDispatch } from "./bot-skill-dispatch"
 import type { BrowserWindow } from "electron"
 import { AsyncLocalStorage } from "node:async_hooks"
@@ -72,7 +73,18 @@ const runDeliveryStorage = new AsyncLocalStorage<{
   source: StandardTurnSource
   channel: string
   delivery: AgentRunDelivery
+  decision?: DecisionTurn
 }>()
+
+export function setCurrentDecisionTurn(decision?: DecisionTurn): void {
+  const run = runDeliveryStorage.getStore()
+  if (run?.source === "desktop") run.decision = decision
+}
+
+export function currentDecisionTurn(threadId?: string): DecisionTurn | undefined {
+  const run = runDeliveryStorage.getStore()
+  return !threadId || threadId === run?.threadId ? run?.decision : undefined
+}
 
 export function canDisplayTaskCommitReview(): boolean {
   const current = runDeliveryStorage.getStore()

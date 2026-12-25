@@ -10,7 +10,11 @@ const TRIM = 4 * WINDOW
 export type RepetitionLane = "text" | "reasoning" | "tool_input"
 export type WindowCheck = (window: string) => Promise<boolean>
 
-export function isCompressible(window: string, signal?: AbortSignal): Promise<boolean> {
+export function isCompressible(
+  window: string,
+  signal?: AbortSignal,
+  onHit?: (ratio: number) => void
+): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const input = Buffer.from(window, "utf8")
     const cancel = (): void => resolve(false)
@@ -18,7 +22,11 @@ export function isCompressible(window: string, signal?: AbortSignal): Promise<bo
     deflate(input, { level: 6 }, (error, compressed) => {
       signal?.removeEventListener("abort", cancel)
       if (error) reject(error)
-      else resolve(compressed.byteLength < input.byteLength * 0.08)
+      else {
+        const hit = compressed.byteLength < input.byteLength * 0.08
+        if (hit) onHit?.(compressed.byteLength / input.byteLength)
+        resolve(hit)
+      }
     })
     signal?.addEventListener("abort", cancel, { once: true })
   })
@@ -34,35 +42,32 @@ export interface RepetitionFrame {
   }>
 }
 
-/** One SDK response. A second tool ends live checks, not the separate
- * post-aggregation check. No promise or zlib work below the next checkpoint. */
-export class RepetitionDetector {
-  private lanes: Partial<Record<RepetitionLane, { text: string; next: number }>> = {}
-  private toolId?: string
-  private detected = false
-  stopped = false
+export interface StreamHit {
+  lane: RepetitionLane
+  tail: string
+  local: boolean
+  brokenChars?: number
+  observedChars: number
+}
+
+export interface StreamDetector {
+  observe(frame: RepetitionFrame, active: () => boolean): StreamHit | Promise<StreamHit | undefined> | undefined
+}
+
+/** One SDK response. No promise or zlib work below the next checkpoint. */
+export class RepetitionDetector implements StreamDetector {
+  private lanes: Partial<Record<RepetitionLane, { text: string; next: number; trimmed: number }>> =
+    {}
 
   constructor(
     private readonly enabled: ReadonlySet<string>,
-    private readonly check: WindowCheck = isCompressible
+    private readonly check: WindowCheck = isCompressible,
+    private readonly cooldownRemaining?: (lane: RepetitionLane) => number | undefined
   ) {}
 
-  observeTools(calls: RepetitionFrame["tool_calls"]): void {
-    if (!calls?.length) return
-    const { index, id } = calls[0]
-    if (calls.length > 1 || index !== 0 || (id && this.toolId && id !== this.toolId))
-      this.stopped = true
-    this.toolId ??= id
-  }
-
-  observe(
-    frame: RepetitionFrame,
-    active: () => boolean
-  ): Promise<RepetitionLane | undefined> | undefined {
-    if (this.stopped || !active()) return
+  observe(frame: RepetitionFrame, active: () => boolean): Promise<StreamHit | undefined> | undefined {
+    if (!active()) return
     const calls = frame.tool_calls
-    this.observeTools(calls)
-    if (this.stopped || this.detected) return
     const reasoning = this.append("reasoning", frame.reasoning)
     const text = this.append("text", frame.text)
     const args = this.append("tool_input", calls?.[0]?.function?.arguments)
@@ -72,24 +77,39 @@ export class RepetitionDetector {
 
   private append(kind: RepetitionLane, delta?: string): boolean {
     if (!delta || !this.enabled.has(kind)) return false
-    const lane = (this.lanes[kind] ??= { text: "", next: WINDOW })
+    const lane = (this.lanes[kind] ??= { text: "", next: WINDOW, trimmed: 0 })
     lane.text += delta
     if (lane.text.length > TRIM) {
+      lane.trimmed += lane.text.length - KEEP
       lane.next = Math.max(WINDOW, lane.next - (lane.text.length - KEEP))
       lane.text = Buffer.from(lane.text.slice(-KEEP), "utf16le").toString("utf16le")
+    }
+    if (lane.text.length < lane.next) return false
+    // The remaining count is measured at the end of this delta. A large
+    // delta can span both skipped checkpoints and the first eligible one.
+    const remaining = this.cooldownRemaining?.(kind)
+    if (remaining !== undefined) {
+      const resumeAt = lane.text.length + remaining
+      while (lane.next <= lane.text.length && lane.next < resumeAt) lane.next += STRIDE
     }
     return lane.text.length >= lane.next
   }
 
-  private async scan(active: () => boolean): Promise<RepetitionLane | undefined> {
+  private async scan(active: () => boolean): Promise<StreamHit | undefined> {
     for (const kind of ["reasoning", "text", "tool_input"] as const) {
       const lane = this.lanes[kind]
       while (lane && lane.text.length >= lane.next && active()) {
         const end = lane.next
         lane.next += STRIDE
-        if (await this.check(lane.text.slice(end - WINDOW, end))) {
-          this.detected = true
-          return active() ? kind : undefined
+        const tail = lane.text.slice(end - WINDOW, end)
+        if (await this.check(tail)) {
+          // An allowed window must not cause the rest of this same large delta
+          // to be submitted again on the next small increment.
+          if (lane.next <= lane.text.length)
+            lane.next += (Math.floor((lane.text.length - lane.next) / STRIDE) + 1) * STRIDE
+          return active()
+            ? { lane: kind, tail, local: true, observedChars: lane.trimmed + end }
+            : undefined
         }
       }
     }

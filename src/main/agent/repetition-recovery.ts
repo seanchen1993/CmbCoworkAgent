@@ -2,8 +2,10 @@ import { isDeepStrictEqual } from "node:util"
 import { randomUUID } from "node:crypto"
 import { AIMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { createMiddleware } from "langchain"
+import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
+import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import { stableJson } from "../../shared/subagent-invocation-identity"
-import { getRepetitionGuard } from "../../shared/agent-runtime-limits"
+import { getGarbledGuard, getRepetitionGuard } from "../../shared/agent-runtime-limits"
 import {
   areAgentLoopGuardsEnabled,
   RepeatedToolResults,
@@ -13,6 +15,8 @@ import {
   recoverEmittedMalformedToolCalls,
   rejectRecoveredMalformedToolCall
 } from "./malformed-tool-call-recovery"
+import type { DecisionTurn } from "../decision/config"
+import type { DetectorKind, StreamChecks } from "./stream-health-guard"
 import { repeatsIncompleteFile } from "./repetition-detector"
 import { ModelRepetitionStream, repetitionStream, type Draft } from "./model-repetition-stream"
 
@@ -34,17 +38,31 @@ const CHANNELS = [
 
 /** Ordinary desktop turns need no setup. Keep both the global emergency
  * switch and the ability to isolate individual checks in the main process. */
+export function captureStreamChecks(decision?: DecisionTurn): StreamChecks {
+  return {
+    repetition: getRepetitionGuard(),
+    garbled: getGarbledGuard(),
+    decision: decision?.features.streamReview ? decision : undefined
+  }
+}
+
 export function repetitionChannels(
-  value = process.env.CMB_AGENT_REPETITION_GUARD
+  value = process.env.CMB_AGENT_REPETITION_GUARD,
+  checks = captureStreamChecks()
 ): Set<string> | undefined {
-  if (!getRepetitionGuard() || !areAgentLoopGuardsEnabled()) return
-  if (!value?.trim()) return new Set(CHANNELS)
+  if (!areAgentLoopGuardsEnabled()) return
+  const loop = checks.repetition && !checks.repetition.aborted
+  if (!loop && (!checks.garbled || checks.garbled.aborted)) return
+  const available = loop
+    ? CHANNELS
+    : CHANNELS.filter((c) => !["batch", "truncation", "results"].includes(c))
+  if (!value?.trim()) return new Set(available)
   const selected = value
     .toLowerCase()
     .split(",")
     .map((c) => c.trim())
-  if (selected.includes("1")) return new Set(CHANNELS)
-  const channels = new Set(CHANNELS.filter((c) => selected.includes(c)))
+  if (selected.includes("1")) return new Set(available)
+  const channels = new Set(available.filter((c) => selected.includes(c)))
   return channels.size ? channels : undefined
 }
 
@@ -53,19 +71,44 @@ export class RepetitionTurn {
   total = 0
   repeatedBatches = 0
   retrying = false
-  private readonly guard = getRepetitionGuard()
   readonly results?: RepeatedToolResults
 
-  constructor(readonly channels: ReadonlySet<string>) {
-    if (channels.has("results")) this.results = new RepeatedToolResults()
+  constructor(
+    readonly channels: ReadonlySet<string>,
+    readonly checks = captureStreamChecks()
+  ) {
+    if (this.loopEnabled && channels.has("results")) this.results = new RepeatedToolResults()
+  }
+
+  resetStep(
+    reason: "tool_calls" | "user_input" | "goal_continuation",
+    reply?: AIMessage,
+    streamId?: string
+  ): void {
+    if (!this.step) return
+    const previousStepRetries = this.step
+    this.step = 0
+    this.checks.log?.record("step_reset", {
+      streamId,
+      reason,
+      previousStepRetries,
+      stepRetries: this.step,
+      turnRetries: this.total,
+      toolCallCount: reply?.tool_calls?.length ?? 0,
+      invalidToolCallCount: reply?.invalid_tool_calls?.length ?? 0
+    })
   }
 
   get canRetry(): boolean {
     return this.step < MAX_STEP_RESENDS && this.total < MAX_REPETITION_RESENDS
   }
 
+  get loopEnabled(): boolean {
+    return !!this.checks.repetition && !this.checks.repetition.aborted
+  }
+
   get enabled(): boolean {
-    return !!this.guard && this.guard === getRepetitionGuard()
+    return this.loopEnabled || (!!this.checks.garbled && !this.checks.garbled.aborted)
   }
 }
 
@@ -90,11 +133,11 @@ interface RepetitionHooks {
   signal: AbortSignal
   active: () => boolean
   pendingInput: () => boolean
-  onRetry?: (attempt: number) => void
+  onRetry?: (attempt: number, reason: DetectorKind) => void
   /** Workflow consumes committed values only. No draft ever reaches a viewer. */
   valuesOnly?: boolean
   hasPriorChild?: (owner: string, since: number) => boolean
-  onChildDiscard?: (owner: string, row: string) => void
+  onChildDiscard?: (owner: string, row: string, reason: DetectorKind) => void
   onTaskPreview?: (chunk: unknown, metadata?: { langgraph_checkpoint_ns?: string; checkpoint_ns?: string }) => void
   onUsage?: (usage: NonNullable<ModelRepetitionStream["usage"]>) => void
 }
@@ -131,7 +174,7 @@ export class RepetitionRun {
   // fresh budget and draft, even for identical roles.
   child(owner: string, signal?: AbortSignal): RepetitionRun {
     return new RepetitionRun(
-      new RepetitionTurn(this.channels),
+      new RepetitionTurn(this.channels, this.turn.checks),
       { ...this.hooks, signal: signal ?? this.hooks.signal },
       this.channels,
       this.chunks,
@@ -191,23 +234,31 @@ export class RepetitionRun {
     )
   }
 
-  discard({ draft, usage }: Pick<ModelRepetitionStream, "draft" | "usage">): void {
+  discard({
+    draft,
+    usage,
+    reason = "repetition",
+    streamId,
+    actionSource
+  }: Pick<ModelRepetitionStream, "draft" | "usage"> &
+    Partial<Pick<ModelRepetitionStream, "reason" | "streamId" | "actionSource">>): void {
     draft.discarded = true
     if (usage && this.hooks.active()) this.hooks.onUsage?.(usage)
     if (draft.child?.projected) {
       try {
-        this.hooks.onChildDiscard!(draft.child.owner, draft.child.row)
+        this.hooks.onChildDiscard!(draft.child.owner, draft.child.row, reason)
       } catch (cause) {
-        throw new RepetitionRecoveryError("子任务复读草稿清理失败，本步未完成。", cause)
+        throw new RepetitionRecoveryError("子任务草稿清理失败，本步未完成。", cause)
       }
     } else if (this.projected === draft) {
       this.projected = undefined
       try {
         this.rollback!()
       } catch (cause) {
-        throw new RepetitionRecoveryError("复读草稿清理失败，未重新执行本步。", cause)
+        throw new RepetitionRecoveryError("草稿清理失败，未重新执行本步。", cause)
       }
     }
+    if (streamId) this.turn.checks.log?.record("discard", { streamId, detector: reason, actionSource })
   }
 }
 
@@ -357,11 +408,11 @@ async function isRepeatedFileCutoff(
   return repeatsIncompleteFile(chunk.args, signal)
 }
 
-function acceptReply(run: RepetitionRun, reply: AIMessage): AIMessage {
+function acceptReply(run: RepetitionRun, reply: AIMessage, streamId?: string): AIMessage {
   // A tool batch ends this step even if validation or a hook rejects every
   // call before it reaches the tool observer. Only real receipts can match.
   if ((reply.tool_calls?.length || reply.invalid_tool_calls?.length) && run.turn.enabled) {
-    run.turn.step = 0
+    run.turn.resetStep("tool_calls", reply, streamId)
     run.results?.record(undefined)
   }
   return reply
@@ -378,7 +429,7 @@ export function createRepetitionMiddleware(
     wrapToolCall: async (request, handler) => {
       const run = current()
       const result = await handler(request)
-      if (run?.turn.enabled && !run.hooks.signal.aborted && run.hooks.active()) {
+      if (run?.turn.loopEnabled && !run.hooks.signal.aborted && run.hooks.active()) {
         const { name, id } = request.toolCall
         // ToolNode also returns a ToolMessage for an unregistered tool.
         run.results?.record(
@@ -400,7 +451,7 @@ export function createRepetitionMiddleware(
       }
       const { turn, hooks } = run
       if (run.owner) run.commitValues(request.state)
-      const reminder = turn.enabled && run.results?.consume(request.messages)
+      const reminder = turn.loopEnabled && run.results?.consume(request.messages)
       if (reminder)
         request = {
           ...request,
@@ -419,8 +470,6 @@ export function createRepetitionMiddleware(
         }
         return found
       }
-      const batch = run.channels.has("batch")
-      const files = run.channels.has("tool_input") && fileTools.length > 0
       const registeredFile = (name: string) =>
         uniquelyRegistered(
           name,
@@ -429,13 +478,20 @@ export function createRepetitionMiddleware(
       let nextRequest = request
       for (;;) {
         const retry = turn.retrying
-        const live = turn.enabled && run.streaming && turn.canRetry
-        if (!live && !batch && !files && !retry && !run.channels.has("truncation"))
+        // The last attempt must still discard a confirmed bad draft before stopping.
+        const live = turn.enabled && run.streaming
+        const batch = turn.loopEnabled && run.channels.has("batch")
+        const files = turn.loopEnabled && run.channels.has("tool_input") && fileTools.length > 0
+        const truncation = turn.loopEnabled && run.channels.has("truncation")
+        // A later completed reply can renew the step budget when the user steers.
+        const trackStop = turn.enabled && turn.step > 0 && turn.total < MAX_REPETITION_RESENDS
+        if (!live && !batch && !files && !retry && !truncation && !trackStop)
           return acceptReply(run, await handler(request))
         const attempt: ModelRepetitionStream = new ModelRepetitionStream({
           signal: hooks.signal,
           active: () => turn.enabled && hooks.active(),
           channels: live ? run.channels : undefined,
+          checks: turn.checks,
           batch: batch || files,
           chunks: hooks.valuesOnly ? undefined : run.chunks,
           retry,
@@ -452,6 +508,7 @@ export function createRepetitionMiddleware(
             row: `subagent-assistant-${run.owner}-${randomUUID()}`
           }
         }
+        const startedAt = retry ? Date.now() : 0
         let reply: AIMessage | undefined
         try {
           reply = await repetitionStream.run(attempt, () => handler(nextRequest))
@@ -473,20 +530,20 @@ export function createRepetitionMiddleware(
           // The text and reasoning before a failed file call still belong to
           // this draft. Leave ambiguous input with the original tool guard.
           const fileCutoff =
-            turn.enabled &&
+            turn.loopEnabled &&
             files &&
             attempt.finishReason === "length" &&
             (await isRepeatedFileCutoff(reply, registeredFile, hooks.signal).catch(() => false))
           const complete = attempt.finishReason === "tool_calls" || attempt.finishReason === "stop"
           const candidate =
-            turn.enabled && batch && (reply.tool_calls?.length ?? 0) >= MIN_DUPLICATES
+            turn.loopEnabled && batch && (reply.tool_calls?.length ?? 0) >= MIN_DUPLICATES
           const checked = retry || fileCutoff || candidate ? auditedReply(reply) : undefined
           const repeated =
             candidate && checked?.tool_calls === reply.tool_calls && repeatedBatch(reply, complete)
           if (repeated) turn.repeatedBatches++
           const rejectedFile = fileCutoff && !!checked && checked.tool_calls !== reply.tool_calls
           const rejected =
-            turn.enabled &&
+            turn.loopEnabled &&
             run.ownsProjection(attempt.draft) &&
             (repeated === "pure" || (rejectedFile && !hooks.pendingInput()))
           hooks.signal.throwIfAborted()
@@ -516,13 +573,34 @@ export function createRepetitionMiddleware(
             // An injected guide needs proof of completion even when cutoff recovery is off.
             if (
               attempt.finishReason &&
-              (run.channels.has("truncation") || (turn.step > 0 && attempt.finishReason === "stop"))
+              ((turn.loopEnabled && truncation) || (trackStop && attempt.finishReason === "stop"))
             ) {
               run.streamFinishReasons.set(reply, attempt.finishReason)
             }
+            if (retry && turn.checks.log) {
+              const { body, reasoning } = splitBotInlineReasoning(reply.text ?? "")
+              const finish = attempt.finishReason ?? reply.response_metadata?.finish_reason
+              turn.checks.log.record("retry_accepted", {
+                streamId: attempt.streamId,
+                elapsedMs: Date.now() - startedAt,
+                finishReason:
+                  typeof finish === "string" &&
+                  ["stop", "length", "tool_calls", "content_filter", "function_call"].includes(
+                    finish
+                  )
+                    ? finish
+                    : "unknown",
+                textChars: body.length,
+                reasoningChars: reasoning.length + extractVisibleReasoning(reply).length,
+                toolCallCount: reply.tool_calls?.length ?? 0,
+                invalidToolCallCount: reply.invalid_tool_calls?.length ?? 0,
+                stepRetries: turn.step,
+                turnRetries: turn.total
+              })
+            }
             turn.retrying = false
             if (attempt.draft.child) attempt.draft.child.accepted = true
-            return acceptReply(run, reply)
+            return acceptReply(run, reply, attempt.streamId)
           }
           run.discard(attempt)
           // Keep the tool guard's correction for this resend only. Never submit
@@ -541,13 +619,30 @@ export function createRepetitionMiddleware(
             }
           }
         }
+        const retryDetails = () => ({
+          streamId: attempt.streamId,
+          detector: attempt.reason,
+          actionSource: attempt.actionSource,
+          stepRetries: turn.step,
+          maxStepRetries: MAX_STEP_RESENDS,
+          turnRetries: turn.total,
+          maxTurnRetries: MAX_REPETITION_RESENDS
+        })
         if (!turn.canRetry || !turn.enabled || !hooks.active() || hooks.pendingInput()) {
-          throw new RepetitionRecoveryError("模型重复生成，已保留之前的成果，本步未完成。")
+          if (!turn.canRetry) {
+            turn.checks.log?.record("retry_exhausted", {
+              ...retryDetails(),
+              reason: turn.total >= MAX_REPETITION_RESENDS ? "turn_limit" : "step_limit"
+            })
+          }
+          const problem = attempt.reason === "garbled" ? "模型输出乱码" : "模型重复生成"
+          throw new RepetitionRecoveryError(problem + "，已保留之前的成果，本步未完成。")
         }
         turn.step++
         turn.total++
         turn.retrying = true
-        if (!run.owner && turn.total >= 3) hooks.onRetry?.(turn.total)
+        turn.checks.log?.record("retry", retryDetails())
+        if (!run.owner && turn.total >= 3) hooks.onRetry?.(turn.total, attempt.reason)
       }
     }
   })

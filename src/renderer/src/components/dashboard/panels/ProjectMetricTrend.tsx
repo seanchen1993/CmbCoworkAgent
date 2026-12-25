@@ -85,7 +85,7 @@ const METRICS: Array<{
   },
   {
     key: "avgDeliveryDays",
-    label: "平均特性上线耗时",
+    label: "收到特性到首次上线的平均耗时",
     unit: "工作日",
     sample: "delivery",
     color: "#f59e0b"

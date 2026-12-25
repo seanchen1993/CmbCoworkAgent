@@ -155,7 +155,11 @@ function parseWorkspaces(value: unknown): KnowledgeWorkspaceState[] {
     return {
       role,
       status: item.status as KnowledgeWorkspaceState["status"],
-      lastError: item.lastError
+      lastError: item.lastError,
+      ...(item.status === "failed" &&
+      (item.authIssue === "required" || item.authIssue === "rejected")
+        ? { authIssue: item.authIssue }
+        : {})
     }
   })
 }

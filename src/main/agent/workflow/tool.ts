@@ -161,6 +161,28 @@ export function formatActiveWorkflowError(runId: string | undefined): string {
   return `A dynamic workflow (${runId}) is already running in this thread. Wait for its task-notification, or the user can cancel it from the workflow panel.`
 }
 
+// Approval yields the general tool permit. Reserve only this thread's workflow
+// launch before reading a resume journal or scheduling sidecar cleanup.
+const launchingThreads = new Set<string>()
+
+export function pendingWorkflowLaunchError(threadId: string): string | undefined {
+  if (launchingThreads.has(threadId)) {
+    return "A workflow launch is already pending in this thread. Wait for it to finish."
+  }
+  return undefined
+}
+
+async function reserveWorkflowLaunch(threadId: string, launch: () => Promise<string>): Promise<string> {
+  const pending = pendingWorkflowLaunchError(threadId)
+  if (pending) throw new Error(pending)
+  launchingThreads.add(threadId)
+  try {
+    return await launch()
+  } finally {
+    launchingThreads.delete(threadId)
+  }
+}
+
 export function createWorkflowTool(options: CreateWorkflowToolOptions): DynamicStructuredTool {
   const { threadId, workspacePath } = options
   const subagentDeps: WorkflowSubagentDeps = {
@@ -170,7 +192,7 @@ export function createWorkflowTool(options: CreateWorkflowToolOptions): DynamicS
   }
 
   return tool(
-    async (input: z.infer<typeof workflowToolSchema>) => {
+    (input: z.infer<typeof workflowToolSchema>) => reserveWorkflowLaunch(threadId, async () => {
       options.abortSignal?.throwIfAborted()
       if (workflowRunManager.isActive(threadId)) {
         throw new Error(formatActiveWorkflowError(workflowRunManager.activeRunId(threadId)))
@@ -334,7 +356,7 @@ export function createWorkflowTool(options: CreateWorkflowToolOptions): DynamicS
         null,
         2
       )
-    },
+    }),
     {
       name: "workflow",
       description: buildWorkflowToolDescription(

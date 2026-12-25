@@ -1,4 +1,5 @@
 export type ProjectMetricDevelopmentMode = "devclaw" | "non_devclaw"
+export type ProjectMetricComparisonMode = "all" | ProjectMetricDevelopmentMode
 
 export const PROJECT_METRIC_DEVELOPMENT_LABELS = {
   non_devclaw: "非智能化项目",
@@ -64,6 +65,7 @@ export interface ProjectMetricFilters {
   upperOrgLv1?: string[]
   selectedGroups?: ProjectMetricGroup[]
   phaseStatuses?: string[]
+  featureTypes?: string[]
   functionPointMin?: number | null
   functionPointMax?: number | null
   tokenConsumptionMin?: number | null
@@ -145,8 +147,10 @@ export interface ProjectMetricCalculation {
   multiplier: number
 }
 
-export interface ProjectMetricSummaryGroup {
-  developmentMode: ProjectMetricDevelopmentMode
+export interface ProjectMetricSummaryGroup<
+  Mode extends ProjectMetricComparisonMode = ProjectMetricDevelopmentMode
+> {
+  developmentMode: Mode
   projectCount: number
   calculations: Record<ProjectMetricValueKey, ProjectMetricCalculation>
   percentiles?: Partial<Record<ProjectMetricValueKey, ProjectMetricDistribution>>
@@ -177,8 +181,13 @@ export interface ProjectMetricSummaryGroup {
 export interface ProjectMetricSummaryData {
   groups: ProjectMetricSummaryGroup[]
   pluginOptions: string[]
+  featureTypeOptions?: string[]
   truncated: boolean
   warnings: string[]
+}
+
+export interface ProjectMetricComparisonData extends ProjectMetricSummaryData {
+  allProjects: ProjectMetricSummaryGroup<"all">
 }
 
 export type ProjectMetricTrendFilters = Omit<ProjectMetricFilters, "range">
@@ -196,6 +205,7 @@ export interface ProjectMetricProjectItem {
   teamName: string
   devWorkHours: number | null
   featureCodes: string[]
+  featureTypes?: string[]
   features: Array<{ featureCode: string; featureName: string | null }>
   syncBatchNo: string | null
   syncedAt: string | null
@@ -218,7 +228,7 @@ export interface ProjectMetricProjectItem {
   firstStEndDate: string | null
   firstUatStartDate: string | null
   firstOnlineDate: string | null
-  approvedDate: string | null
+  receiveFeatureTime: string | null
   testLeadDays: number | null
   uatLeadDays: number | null
   deliveryDays: number | null
@@ -325,10 +335,9 @@ export interface ProjectMetricFeatureEvidence {
   classificationComplete: boolean
   featureCode: string
   featureName: string | null
-  approvedDate: string | null
   syncedAt: string | null
   syncBatchNo: string | null
-  projectCodes: string[]
+  projects: Array<{ prjCode: string; receiveFeatureTime: string | null }>
 }
 
 export interface ProjectMetricCodeEvidence {

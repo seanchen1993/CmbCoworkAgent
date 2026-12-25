@@ -16,6 +16,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { BotBrowserService } from "./browser"
+import type { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import { OwnedPageAutomation } from "../browser/automation/owned-page"
 import type { BotBrowserEngine, BotBrowserToolbarAction } from "./browser-engine"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
@@ -585,6 +586,24 @@ describe("Bot browser ownership and control", () => {
       finish.resolve()
       vi.useRealTimers()
     }
+  })
+
+  it("cancels an action waiting for page creation without launching it later", async () => {
+    const { lock } = service as unknown as { lock: AsyncKeyedLock }
+    const hold = Promise.withResolvers<void>()
+    const holder = lock.withKey("pages", () => hold.promise)
+    const controller = new AbortController()
+    const action = service.act("a", { action: "observe" }, controller.signal)
+    try {
+      await vi.waitFor(() => expect(lock.waitingCount).toBe(1))
+      controller.abort()
+      await expect(action).rejects.toBe(controller.signal.reason)
+      expect(lock.waitingCount).toBe(0)
+    } finally {
+      hold.resolve()
+      await holder
+    }
+    expect(launch).not.toHaveBeenCalled()
   })
 
   it("reads WPS only in its owned page, and respects human control before reading", async () => {

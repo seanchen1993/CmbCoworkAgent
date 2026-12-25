@@ -377,9 +377,10 @@ export class ImRemoteApprovalService {
       warn: dependencies.warn ?? ((message, error) => console.warn(`[IM] ${message}`, error ?? ""))
     }
     this.unsubscribePending = this.dependencies.broker.subscribePending((registration) => {
-      void this.handlePending(registration).catch((error) => {
+      const delivery = this.handlePending(registration).catch((error) => {
         this.dependencies.warn("Failed to publish remote approval request.", error)
       })
+      registration.trackRemoteDelivery?.(delivery.then(result => result === true))
     })
     this.unsubscribeRemoved = this.dependencies.broker.subscribeRemoved((requestId) => {
       this.removeRequestCodes(requestId)
@@ -587,19 +588,17 @@ export class ImRemoteApprovalService {
     return !!(settings.enabled && settings.remoteApprovalEnabled && this.resolveRoute(threadId))
   }
 
-  private async handlePending(registration: Readonly<ApprovalBrokerRegistration>): Promise<void> {
+  private async handlePending(registration: Readonly<ApprovalBrokerRegistration>): Promise<boolean | void> {
     const settings = this.dependencies.getSettings()
     const group = botInteractionRoutes.queuedGroup(registration.threadId)
     if (!settings.enabled || !settings.remoteApprovalEnabled || (group && !botInteractionRoutes.available(group))) {
-      group?.sendAppApprovalNotice?.(registration.request.id)
-      return
+      return group?.sendAppApprovalNotice?.(registration.request.id)
     }
     const route = this.resolveRoute(registration.threadId, registration.runtimeThreadId)
     if (!route) return
     const presentation = presentationFor(registration.request, route.workspacePath)
     if (!presentation.approvable && route.sendAppApprovalNotice) {
-      route.sendAppApprovalNotice(registration.request.id)
-      return
+      return route.sendAppApprovalNotice(registration.request.id)
     }
     let code: RemoteApprovalCode | null = null
     if (presentation.approvable) {
@@ -700,7 +699,7 @@ export class ImRemoteApprovalService {
       if (this.switchedToText(route.conversationKey)) {
         await this.resendPendingAsText(route.conversationKey)
       }
-      return
+      return true
     }
     if (route.kind === "group" && code) {
       this.codes.delete(code.code)
@@ -724,6 +723,8 @@ export class ImRemoteApprovalService {
         return
       }
       this.drainReplies()
+      // A desktop-only notice also promises to keep the approval available.
+      return true
     } catch (error) {
       if (code) this.codes.delete(code.code)
       throw error
@@ -825,11 +826,11 @@ export class ImRemoteApprovalService {
     registration: Readonly<ApprovalBrokerRegistration>,
     route: RemoteApprovalRoute,
     reason: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (route.sendAppApprovalNotice) {
-      if (this.dependencies.broker.get(registration.request.id) && route.isCurrent?.() !== false)
-        route.sendAppApprovalNotice(registration.request.id)
-      return
+      if (!this.dependencies.broker.get(registration.request.id) || route.isCurrent?.() === false)
+        return false
+      return route.sendAppApprovalNotice(registration.request.id)
     }
     const queued = await this.dependencies.events.enqueueProactiveReplies(
       buildImProactiveReplies({
@@ -844,9 +845,10 @@ export class ImRemoteApprovalService {
           this.dependencies.events.markOutboxFailed(row.outboxId, "APPROVAL_ALREADY_RESOLVED")
         )
       )
-      return
+      return false
     }
     this.drainReplies()
+    return true
   }
 
   private resolveRoute(threadId: string, runtimeThreadId = threadId): RemoteApprovalRoute | null {

@@ -3,10 +3,11 @@ import { tmpdir } from "os"
 import { join } from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { LocalSandbox, agentFileWriteContext } from "./local-sandbox"
+import { WORKSPACE_ADMISSION_MS, WorkspaceAdmission, withWorkspaceExecution } from "./file-operation-lock"
 
 const temporaryRoots: string[] = []
 
-async function createFixture() {
+async function createFixture(abortSignal?: AbortSignal) {
   const root = await mkdtemp(join(tmpdir(), "cmb-internal-artifact-"))
   temporaryRoots.push(root)
   const workspace = join(root, "workspace")
@@ -16,6 +17,7 @@ async function createFixture() {
   const mutations = vi.fn()
   const sandbox = new LocalSandbox({
     rootDir: workspace,
+    abortSignal,
     largeToolResultsDir: largeResultsDir,
     internalArtifactRoots: [historyDir, largeResultsDir],
     onFileMutation: mutations
@@ -43,6 +45,30 @@ describe("internal artifact storage", () => {
     await writeFile(path, "replacement")
     await discard()
     expect(await readFile(path, "utf8")).toBe("replacement")
+  })
+
+  it("reports busy without losing the caller's result or writing later", async () => {
+    const signal = new AbortController().signal
+    const { sandbox, historyDir, largeResultsDir } = await createFixture(signal)
+    const history = join(historyDir, "history.md")
+    await withWorkspaceExecution(sandbox.getWorkingDir(), "write", async () => {
+      const queued = vi.spyOn(WorkspaceAdmission.prototype, "enterWorkspace")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] })
+      try {
+        const results = Promise.all([
+          sandbox.write("/large_tool_results/call-1", "payload"),
+          sandbox.appendInternalArtifact(history, "history")
+        ])
+        await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(2))
+        await vi.advanceTimersByTimeAsync(WORKSPACE_ADMISSION_MS)
+        for (const result of await results) expect(result.error).toContain("Workspace busy")
+      } finally {
+        queued.mockRestore()
+        vi.useRealTimers()
+      }
+    })
+    expect(await sandbox.internalArtifactExists(history)).toBe(false)
+    expect(await sandbox.internalArtifactExists(join(largeResultsDir, "call-1"))).toBe(false)
   })
 
   it("writes compaction history without user approval, hooks, or mutation tracking", async () => {

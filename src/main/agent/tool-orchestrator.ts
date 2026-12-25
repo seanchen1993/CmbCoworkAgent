@@ -14,6 +14,7 @@ import { randomUUID } from "crypto"
 import { lstat, realpath } from "fs/promises"
 import path from "path"
 import { ApprovalStore } from "./approval-store"
+import { ToolQueueBusy } from "./tool-admission"
 import {
   assessCommandSafety,
   containsIndirectGitPush,
@@ -893,7 +894,10 @@ export class ToolOrchestrator {
       allowed_decisions: ["approve", "reject"],
       allowed_approval_types: ["approve", "reject"]
     }
-    const approval = await this.requestShellApproval(request, execution?.signal)
+    const approval = await this.requestShellApproval(request, execution?.signal).catch(error => {
+      if (!(error instanceof ToolQueueBusy)) throw error
+      return { type: "reject" as const }
+    })
     const decision = this.mapDecisionToReview(approval.type)
     if (decision === "denied" || decision === "abort" || execution?.signal.aborted) {
       // Surface the original sandbox failure to the agent so it can adjust its plan.

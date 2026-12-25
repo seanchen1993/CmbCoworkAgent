@@ -198,6 +198,44 @@ describe("shared workspace watcher", () => {
     }
   })
 
+  it("batches a compiler burst and isolates a failed window without retrying as a rescan", async () => {
+    const watcher = await import("./services/workspace-watcher")
+    const info = vi.spyOn(console, "info").mockImplementation(() => {})
+    const debug = vi.spyOn(console, "debug").mockImplementation(() => {})
+    try {
+      await watcher.startWatching("t", path.resolve("compiler-burst"))
+      const healthy = vi.fn()
+      watcherMocks.windowSends.push(healthy)
+      watcherMocks.send.mockImplementationOnce(() => {
+        throw new Error("window closed")
+      })
+      for (let i = 0; i < 115; i++) {
+        watcherMocks.watchers[0].callback("rename", "target/classes/" + i + ".class")
+      }
+      await vi.advanceTimersByTimeAsync(499)
+      expect(healthy).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(healthy).toHaveBeenCalledTimes(1)
+      expect(healthy.mock.calls[0][1].update.upserts).toHaveLength(115)
+      expect(info).toHaveBeenCalledWith(
+        "[WorkspaceWatcher] batch",
+        expect.objectContaining({ events: 115, changes: 115, kind: "patch" })
+      )
+      expect(debug).not.toHaveBeenCalled()
+      for (let i = 0; i < 5000; i++) {
+        watcherMocks.watchers[0].callback("change", "target/" + i)
+      }
+      await vi.advanceTimersByTimeAsync(500)
+      expect(healthy).toHaveBeenCalledTimes(2)
+      expect(healthy.mock.calls[1][1].update.kind).toBe("rescan")
+      expect(watcherMocks.send).toHaveBeenCalledTimes(2)
+    } finally {
+      watcher.stopAllWatching()
+      info.mockRestore()
+      debug.mockRestore()
+    }
+  })
+
   it("uses one physical watcher and sends one batched change per window", async () => {
     const watcher = await import("./services/workspace-watcher")
     const workspacePath = path.resolve("shared-workspace")

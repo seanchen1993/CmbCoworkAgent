@@ -24,7 +24,7 @@ describe("request-local repetition checkpoints", () => {
         const detector = new RepetitionDetector(all, check)
         expect(detector.observe({ [kind]: sample.slice(0, -1) }, yes)).toBeUndefined()
         expect(check).not.toHaveBeenCalled()
-        expect(await detector.observe({ [kind]: sample.slice(-1) }, yes)).toBe(kind)
+        expect(await detector.observe({ [kind]: sample.slice(-1) }, yes)).toMatchObject({ lane: kind, local: true, tail: sample })
         expect(check).toHaveBeenCalledOnce()
       }
     }
@@ -35,7 +35,7 @@ describe("request-local repetition checkpoints", () => {
     async (field) => {
       const detector = new RepetitionDetector(all)
       const raw = JSON.stringify({ [field]: loop })
-      expect(await detector.observe(args(raw.slice(0, 4000)), yes)).toBe("tool_input")
+      expect(await detector.observe(args(raw.slice(0, 4000)), yes)).toMatchObject({ lane: "tool_input", local: true })
     }
   )
 
@@ -59,29 +59,11 @@ describe("request-local repetition checkpoints", () => {
     )
   })
 
-  it("stops all compression at a second tool including a mixed delta", () => {
-    for (const frame of [
-      args(loop, 1),
-      args(loop, 0, "B"),
-      { tool_calls: [...args(loop).tool_calls, ...args(loop, 1).tool_calls] }
-    ]) {
-      const check = vi.fn(isCompressible)
-      const detector = new RepetitionDetector(all, check)
-      detector.observe(args("x"), yes)
-      detector.observe(frame, yes)
-      detector.observe({ text: loop }, yes)
-      expect(check).not.toHaveBeenCalled()
-      expect(detector.stopped).toBe(true)
-    }
-  })
-
-  it("stops compressing after a hit while draining buffered events", async () => {
-    const check = vi.fn(isCompressible)
-    const detector = new RepetitionDetector(all, check)
-    for (let i = 0; i < 512; i++) await detector.observe({ text: "x".repeat(256) }, yes)
-    expect(check).toHaveBeenCalledOnce()
-    detector.observe(args("x", 1), yes)
-    expect(detector.stopped).toBe(true)
+  it("reports the original checkpoint after trimming and ignores trailing data in the delta", async () => {
+    const detector = new RepetitionDetector(all, async () => true)
+    await detector.observe({ text: "a".repeat(16000) }, yes)
+    const hit = await detector.observe({ text: "b".repeat(500) }, yes)
+    expect(hit?.observedChars).toBe(4000 + 47 * 256)
   })
 
   it("honors cancellation and keeps normal data", async () => {

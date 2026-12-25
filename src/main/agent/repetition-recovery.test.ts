@@ -13,6 +13,7 @@ import { createAgent, todoListMiddleware, tool as defineTool } from "langchain"
 import { z } from "zod"
 import * as db from "../db"
 import * as storage from "../storage"
+import { mockDecisionTurn, choiceAnswer } from "../decision/test-fixtures"
 import {
   clearCurrentRunMessageQueue,
   peekCurrentRunMessageQueue,
@@ -32,6 +33,7 @@ import { withModelStreamCancellation } from "./model-stream-cancellation"
 import { configureRepetitionGuard } from "../../shared/agent-runtime-limits"
 import { areAgentLoopGuardsEnabled, RepeatedToolResults } from "./action-stationarity"
 import { RepetitionDetector } from "./repetition-detector"
+import { StreamHealthLog } from "./stream-health-log"
 import { LocalSandbox } from "./local-sandbox"
 import { compactIdleThread } from "./manual-compaction"
 import { SqlJsSaver } from "../checkpointer/sqljs-saver"
@@ -46,7 +48,7 @@ import * as lsp from "../lsp"
 import { createMemoryGetTool, createMemorySearchTool } from "../memory/tools"
 import * as savedTools from "../code-exec/saved-tool-store"
 import * as examples from "../mcp/tool-example-store"
-import { createDeepAgent, getModelInstance } from "./runtime"
+import { createDeepAgent, getModelInstance, withToolFileWriteLock } from "./runtime"
 import { runWorkflowSubagent, type WorkflowSubagentRuntime } from "./workflow/subagent"
 import {
   clearTurnCompletionGateState,
@@ -407,6 +409,38 @@ describe("Multi recovery through the actual task tool", () => {
     expect(messages.filter(ToolMessage.isInstance)).toHaveLength(5)
   })
 
+  it("uses the parent's review settings but retracts only the garbled child draft", async () => {
+    const { backend } = await fileFixture()
+    const turn = new RepetitionTurn(repetitionChannels()!, {
+      garbled: new AbortController().signal,
+      decision: mockDecisionTurn()
+    })
+    const send = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+      return Response.json({
+        model: "flash",
+        answers: [choiceAnswer("health", "garbled_output", 0.98, [
+          "degraded_repetition", "garbled_output", "valid_repetitive_content"
+        ])]
+      })
+    })
+    const onChildDiscard = vi.fn()
+    const responses = [
+      dispatch(["reader"]),
+      event({ content: "�".repeat(8).padEnd(192, "x") }),
+      unique(done, 2),
+      unique(done, 3)
+    ]
+    const { reset, messages } = await replay([], {
+      turn, backend, onChildDiscard, multi: () => responses.shift()!
+    })
+    expect(send).toHaveBeenCalledOnce()
+    expect(turn.total).toBe(0)
+    expect(reset).not.toHaveBeenCalled()
+    expect(onChildDiscard).toHaveBeenCalledExactlyOnceWith("reader", expect.any(String), "garbled")
+    expect(messages.at(-1)?.content).toBe("done")
+  })
+
   it("leaves a thrown child stream failure to the actual error receipt", async () => {
     const { backend } = await fileFixture()
     const started = vi.fn(), returned = vi.fn()
@@ -509,7 +543,7 @@ describe("Multi recovery through the actual task tool", () => {
     expect(summaries[2]).toEqual(summaries[1])
     expect(messages.filter(ToolMessage.isInstance).map(m => m.content).sort())
       .toEqual(["b verdict", "review-a verdict", "review-c verdict"])
-    expect(onChildDiscard).toHaveBeenCalledExactlyOnceWith(id, expect.any(String))
+    expect(onChildDiscard).toHaveBeenCalledExactlyOnceWith(id, expect.any(String), "repetition")
     expect(turn.total).toBe(1)
     expect(reset).toHaveBeenCalledOnce()
   })
@@ -656,7 +690,7 @@ describe("Multi recovery through the actual task tool", () => {
       }
     })
     expect(send).toHaveBeenCalledOnce()
-    expect(onChildDiscard).toHaveBeenCalledExactlyOnceWith("reader", expect.any(String))
+    expect(onChildDiscard).toHaveBeenCalledExactlyOnceWith("reader", expect.any(String), "repetition")
     expect(turn.total).toBe(1)
     expect(reset).toHaveBeenCalledOnce()
   })
@@ -676,6 +710,29 @@ describe("recovery after user input", () => {
   const tools = [createRequestUserInputTool({ threadId: "replay" })]
   const db = { type: "option" as const, questionId: "db", optionIndex: 0, ...options[0] }
   const submitted = { requestId: "submitted-id", answers: { db } }
+
+  it("allows a peer through the same queue during a real user question", async () => {
+    const pending = Promise.withResolvers<void>()
+    const answer = Promise.withResolvers<typeof submitted>()
+    vi.spyOn(userInput, "requestUserInput").mockImplementation(async () => {
+      pending.resolve()
+      return answer.promise
+    })
+    const { backend } = await fileFixture()
+    const run = replay([ask(1), unique(done, 2)], { backend, tools })
+    await Promise.race([
+      pending.promise,
+      run.then(() => {
+        throw new Error("Missing question")
+      })
+    ])
+    try {
+      await withToolFileWriteLock("default", async () => {}, AbortSignal.timeout(1500))
+    } finally {
+      answer.resolve(submitted)
+      await run
+    }
+  })
 
   it.each(adapters.map((Adapter) => ({ Adapter, name: Adapter.name })))(
     "retains one submitted answer through both resends with $name",
@@ -1094,7 +1151,7 @@ describe("Workflow repetition recovery", () => {
     signal: AbortSignal.timeout(12_000)
   })
 
-  it("reissues only the request, exposing committed snapshots and charging discarded output once", async () => {
+  it.each([false, true])("reissues only the request and charges discarded output once (review=%s)", async review => {
     const { backend } = await fileFixture()
     let run: RepetitionRun | undefined
     const requests: string[] = []
@@ -1102,7 +1159,18 @@ describe("Workflow repetition recovery", () => {
     const cleanupThread = vi.fn(async () => {})
     const snapshots: string[] = []
     const usage = 'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":6,"total_tokens":16}}\n\n'
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+    const decision = review ? mockDecisionTurn() : undefined
+    const reviews = vi.fn()
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/decisions")) {
+        reviews()
+        return Response.json({
+          model: "flash",
+          answers: [choiceAnswer("health", "degraded_repetition", 0.97, [
+            "degraded_repetition", "garbled_output", "valid_repetitive_content"
+          ])]
+        })
+      }
       requests.push(String(init?.body))
       const body = requests.length === 1
         ? new ReadableStream({ start(c) { c.enqueue(encoder.encode(usage + textLoop)) } })
@@ -1111,6 +1179,7 @@ describe("Workflow repetition recovery", () => {
     })
     const result = await runWorkflowSubagent({
       parentThreadId: "parent", repetitionChannels: () => repetitionChannels("1"), cleanupThread,
+      streamChecks: { repetition: new AbortController().signal, decision },
       isResumableStreamFailure: () => false,
       createRuntime: async ({ threadId, repetitionRun }) => {
         run = repetitionRun
@@ -1126,6 +1195,7 @@ describe("Workflow repetition recovery", () => {
     expect(requests).toHaveLength(2)
     expect(JSON.parse(requests[1])).toEqual(JSON.parse(requests[0]))
     expect(new Set(cleanupThread.mock.calls.flat()).size).toBe(1)
+    expect(reviews).toHaveBeenCalledTimes(review ? 1 : 0)
     expect(onDiscardedTokens).toHaveBeenCalledExactlyOnceWith(6)
     expect(run!.chunks.set).not.toHaveBeenCalled()
     expect(snapshots.join("")).not.toContain("Go. Emit.")
@@ -1788,14 +1858,29 @@ describe("desktop Chat Completions and the real model middleware", () => {
   it("resets only the step budget on execution, never repeats completed work", async () => {
     const reader = vi.fn(() => "first")
     const response = unique(done, 3)
-    const { turn, requests, retry } = await replay(
+    const turn = desktopTurn()
+    turn.checks.log = new StreamHealthLog({ threadId: "replay", runId: "steps" }, "off")
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined)
+    const { requests, retry } = await replay(
       [textLoop, textLoop, read("A", 1), textLoop, response],
-      { reader }
+      { reader, turn }
     )
+    const resets = info.mock.calls.filter(
+      ([tag, e]) => tag === "[Decision]" && e.event === "step_reset"
+    )
+    expect(resets).toHaveLength(1)
+    expect(resets[0][1]).toMatchObject({
+      reason: "tool_calls",
+      previousStepRetries: 2,
+      stepRetries: 0,
+      turnRetries: 2,
+      toolCallCount: 1,
+      invalidToolCallCount: 0
+    })
     expect(reader).toHaveBeenCalledOnce()
     expect(turn.step).toBe(1)
     expect(turn.total).toBe(3)
-    expect(retry).toHaveBeenCalledWith(3)
+    expect(retry).toHaveBeenCalledWith(3, "repetition")
     expect(requests[3]).toEqual(requests[4])
   })
 
@@ -1833,9 +1918,43 @@ describe("desktop Chat Completions and the real model middleware", () => {
       expect(requests[4]).toEqual(requests[3])
       expect(messages.map(m => m.content)).toEqual(["do work", "done", "next question", "done"])
       expect(turn).toMatchObject({ step: 1, total: 3 })
-      expect(retry).toHaveBeenCalledExactlyOnceWith(3)
+      expect(retry).toHaveBeenCalledExactlyOnceWith(3, "repetition")
     }
   )
+
+  it("renews an exhausted garbled-only step after a later completed reply and guide", async () => {
+    const { backend } = await fileFixture()
+    const { queue, onInjected } = prepareGuide()
+    const checks = { garbled: new AbortController().signal }
+    const turn = new RepetitionTurn(repetitionChannels("1", checks)!, checks)
+    turn.step = turn.total = 2
+    const { requests } = await replay([done, unique(done, 2)], {
+      backend,
+      turn,
+      gate: true,
+      connected(source, n) {
+        if (n === 1) queue()
+        source.close()
+      }
+    })
+    expect(onInjected).toHaveBeenCalledOnce()
+    expect(requests).toHaveLength(2)
+    expect(turn).toMatchObject({ step: 0, total: 2 })
+    expect(turn.canRetry).toBe(true)
+  })
+
+  it("keeps the garbled guard after disabling loops with no turn retries left", async () => {
+    const loop = new AbortController()
+    const checks = { repetition: loop.signal, garbled: new AbortController().signal }
+    const turn = new RepetitionTurn(repetitionChannels("1", checks)!, checks)
+    turn.step = 2
+    turn.total = MAX_REPETITION_RESENDS
+    loop.abort()
+    const scan = vi.spyOn(RepetitionDetector.prototype, "observe")
+    const garbage = event({ content: "�".repeat(192) })
+    await expect(replay([garbage], { turn })).rejects.toThrow("模型输出乱码")
+    expect(scan).not.toHaveBeenCalled()
+  })
 
   it.each([
     ["beforeModel", ""],
@@ -2155,8 +2274,7 @@ describe("desktop Chat Completions and the real model middleware", () => {
     name: string,
     content: string,
     firstName: string | undefined,
-    width = 64,
-    early = true
+    width = 64
   ) {
     const { root, backend, mutations, approve } = await fileFixture()
     const file_path = join(root, "records.txt")
@@ -2176,44 +2294,40 @@ describe("desktop Chat Completions and the real model middleware", () => {
       })
     }
     const close = { ...(firstName !== name && { name }), arguments: '"}' }
-    const responses = early ? [parts, parts, parts] : [parts]
-    const { turn, requests, cancel, reset } = await replay([...responses, unique(done, 2)], {
-      backend,
-      connected: (source, n) => {
-        if (n > responses.length) return source.close()
-        // Both retries use the same request. The last attempt may finish.
-        if (early && n <= 2) return
-        setTimeout(() => {
-          if (!source.desiredSize) return
-          source.enqueue(
-            encoder.encode(
-              event({ tool_calls: [{ index: 0, function: close }] }) + end("tool_calls")
-            )
-          )
-          source.close()
-        }, 150)
-      }
-    })
-    expect(turn.total).toBe(early ? 2 : 0)
-    if (early) {
-      expect(cancel).toHaveBeenCalledTimes(2)
-      expect(reset).toHaveBeenCalledTimes(2)
-      expect(requests[2]).toEqual(requests[0])
-      expect(requests[1]).toEqual(requests[0])
-    }
+    // A complete response already buffered with its finish event is safe to deliver.
+    const complete =
+      parts + event({ tool_calls: [{ index: 0, function: close }] }) + end("tool_calls")
+    const frames = [parts, parts, complete, unique(done, 2)]
+    const { turn, requests, cancel, reset } = await replay(frames, { backend })
+    expect(turn.total).toBe(2)
+    expect(cancel).toHaveBeenCalledTimes(2)
+    expect(reset).toHaveBeenCalledTimes(2)
+    expect(requests[2]).toEqual(requests[0])
+    expect(requests[1]).toEqual(requests[0])
     expect(approve).toHaveBeenCalledOnce()
     expect(mutations).toHaveBeenCalledOnce()
     expect(await readFile(file_path, "utf8")).toBe(content)
   }
 
   it.each([
-    ["write_file", "更新 checkpoint。\n", true],
-    ["write_file", "更新 checkpoint。\n\n", true],
-    ["write_file", "Go. Emit. Now. ", true],
-    ["edit_file", "更新 checkpoint。\n\n", true],
-    ["edit_file", "Go. Emit. Now. ", true]
-  ] as const)("delivers literal %s data %j once across a delayed close", async (name, unit, early) => {
-    await expectFileDelivery(name, unit.repeat(500).slice(0, 6000), name, 64, early)
+    ["write_file", "更新 checkpoint。\n"],
+    ["write_file", "更新 checkpoint。\n\n"],
+    ["write_file", "Go. Emit. Now. "],
+    ["edit_file", "更新 checkpoint。\n\n"],
+    ["edit_file", "Go. Emit. Now. "]
+  ] as const)("delivers complete literal %s data %j once", async (name, unit) => {
+    await expectFileDelivery(name, unit.repeat(500).slice(0, 6000), name)
+  })
+
+  it("never executes a still-repeating file call on the last attempt", async () => {
+    const { root, backend, approve, mutations } = await fileFixture()
+    const file_path = join(root, "records.txt")
+    const raw = JSON.stringify({ file_path, content: repeated.repeat(2) }).slice(0, -2)
+    const open = event({ tool_calls: [tool(0, raw, "write_file")] })
+    await expect(replay([open, open, open], { backend })).rejects.toThrow("模型重复生成")
+    expect(approve).not.toHaveBeenCalled()
+    expect(mutations).not.toHaveBeenCalled()
+    await expect(readFile(file_path)).rejects.toMatchObject({ code: "ENOENT" })
   })
 
   it.each([
@@ -2228,8 +2342,7 @@ describe("desktop Chat Completions and the real model middleware", () => {
         name,
         "Go. Emit. Now. ".repeat(1100).slice(0, length),
         firstName,
-        256,
-        true
+        256
       )
     }
   )
@@ -2620,19 +2733,56 @@ describe("desktop Chat Completions and the real model middleware", () => {
     expect(await readFile(file_path, "utf8")).toBe("saved")
   })
 
-  it("does not schedule the eleventh turn resend or scan with an exhausted budget", async () => {
+  it.each([
+    ["step", 0, 3],
+    ["turn", MAX_REPETITION_RESENDS - 1, 2]
+  ] as const)("discards the final loop at the %s limit", async (_, prior, attempts) => {
     const turn = desktopTurn()
-    turn.total = 9
-    const scan = vi.spyOn(RepetitionDetector.prototype, "observe")
-    const { requests, retry } = await replay([textLoop, textLoop + end()], { turn })
+    turn.total = prior
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined)
+    const ids = { threadId: "replay", runId: "exhaustion" }
+    turn.checks.log = new StreamHealthLog(ids, "off")
+    const reset = vi.fn()
+    const connected = vi.fn()
+    await expect(
+      replay(Array(attempts).fill(textLoop), { turn, onReset: reset, connected })
+    ).rejects.toThrow("模型重复生成，已保留之前的成果，本步未完成")
+    expect(connected).toHaveBeenCalledTimes(attempts)
+    expect(reset).toHaveBeenCalledTimes(attempts)
+    expect(turn.total).toBe(prior + attempts - 1)
+    expect(turn.canRetry).toBe(false)
+    turn.checks.log.finish()
+    const events = info.mock.calls.filter(([tag]) => tag === "[Decision]").map(([, data]) => data)
+    const hits = events.filter((e) => e.event === "local_hit")
+    expect(hits).toHaveLength(attempts)
+    expect(hits[0].compressionRatio).toBeLessThan(0.08)
+    expect(new Set(hits.map((e) => e.streamId)).size).toBe(attempts)
+    expect(events.at(-2)).toMatchObject({
+      ...ids,
+      event: "retry_exhausted",
+      reason: prior ? "turn_limit" : "step_limit",
+      streamId: hits.at(-1).streamId,
+      actionSource: "local_rule"
+    })
+    expect(events.at(-1)).toMatchObject({
+      ...ids,
+      event: "turn_summary",
+      outcome: "retry_exhausted",
+      repetitionHits: attempts,
+      discards: attempts,
+      retries: attempts - 1,
+      recoveries: 0,
+      retryExhausted: true
+    })
+  })
+
+  it("accepts a healthy final response at the turn limit", async () => {
+    const turn = desktopTurn()
+    turn.total = MAX_REPETITION_RESENDS - 1
+    const { requests, retry, messages } = await replay([textLoop, done], { turn })
     expect(requests).toHaveLength(2)
-    expect(turn.total).toBe(10)
-    expect(retry).toHaveBeenCalledExactlyOnceWith(10)
-    expect(scan).toHaveBeenCalledTimes(3)
-    scan.mockClear()
-    const resumed = await replay([done], { turn })
-    expect(resumed.requests).toHaveLength(1)
-    expect(scan).not.toHaveBeenCalled()
+    expect(messages.at(-1)?.content).toBe("done")
+    expect(retry).toHaveBeenCalledExactlyOnceWith(MAX_REPETITION_RESENDS, "repetition")
   })
 
   it("keeps confirmed failures out of tool execution even after the resend limit", async () => {
@@ -2919,6 +3069,135 @@ describe("desktop Chat Completions and the real model middleware", () => {
     expect(repetitionChannels()).toBeUndefined()
     expect(repetitionChannels("1")).toBeUndefined()
     expect(repetitionChannels("text,reasoning,tool_input")).toBeUndefined()
+  })
+})
+
+describe("stream reviews through the model middleware", () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  const garbage = event({ content: "�".repeat(192) })
+  const active = () => new AbortController().signal
+  const reviewTurn = () => new RepetitionTurn(repetitionChannels()!, {
+    repetition: active(), garbled: active(), decision: mockDecisionTurn()
+  })
+
+  it("reviews all three repeated SQL streams and stops without a fourth request", async () => {
+    const turn = reviewTurn()
+    const choices = ["degraded_repetition", "garbled_output", "valid_repetitive_content"]
+    const send = vi.fn(async () =>
+      Response.json({
+        model: "flash",
+        answers: [choiceAnswer("health", "degraded_repetition", 0.96, choices)]
+      })
+    )
+    vi.stubGlobal("fetch", send)
+    const sql = event({ content: "INSERT INTO demo VALUES (1, 'ACTIVE');\n".repeat(120) })
+    const reset = vi.fn()
+    await expect(replay([sql, sql, sql], { turn, onReset: reset })).rejects.toThrow("模型重复生成")
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(reset).toHaveBeenCalledTimes(3)
+    expect(turn.total).toBe(2)
+  })
+
+  it("recovers a stalled stream after review without waiting for a new event", async () => {
+    const send = vi.fn(async () => {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return Response.json({
+        model: "flash",
+        answers: [choiceAnswer("health", "degraded_repetition", 0.96, [
+          "degraded_repetition", "garbled_output", "valid_repetitive_content"
+        ])]
+      })
+    })
+    vi.stubGlobal("fetch", send)
+    const turn = reviewTurn()
+    const ids = { threadId: "replay", runId: "model-review" }
+    turn.checks.log = new StreamHealthLog(ids, "active")
+    turn.checks.decision!.trace = ids
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined)
+    const result = await replay([textLoop, done], { turn })
+    turn.checks.log.finish("completed")
+    const events = info.mock.calls.filter(([tag]) => tag === "[Decision]").map(([, data]) => data)
+    // Both local hits are logged even while the same review is pending.
+    expect(events.map((e) => e.event)).toEqual([
+      "local_hit",
+      "review_started",
+      "local_hit",
+      "review_result",
+      "discard",
+      "retry",
+      "retry_accepted",
+      "turn_summary"
+    ])
+    for (const e of events.slice(0, 6)) {
+      expect(e).toMatchObject({ ...ids, streamId: events[0].streamId })
+    }
+    expect(events[4].actionSource).toBe("model")
+    expect(events[0].observedChars).toBe(4000)
+    expect(events[6].streamId).not.toBe(events[0].streamId)
+    expect(events[6]).toMatchObject({
+      finishReason: "stop",
+      elapsedMs: expect.any(Number),
+      textChars: 4,
+      reasoningChars: 0,
+      toolCallCount: 0,
+      invalidToolCallCount: 0
+    })
+    expect(events.at(-1)).toMatchObject({
+      ...ids,
+      outcome: "completed",
+      durationMs: expect.any(Number),
+      repetitionHits: 2,
+      modelReviews: 1,
+      modelAborts: 1,
+      retries: 1,
+      recoveries: 1,
+      discards: 1
+    })
+    expect(JSON.stringify(events)).not.toContain(repeated)
+    expect(send).toHaveBeenCalledOnce()
+    expect(result.cancel).toHaveBeenCalledOnce()
+    expect(result.reset).toHaveBeenCalledOnce()
+    expect(result.requests[1]).toEqual(result.requests[0])
+    expect(result.messages.at(-1)?.content).toBe("done")
+  })
+
+  it("keeps delivering chunks and cancels a review on a normal finish", async () => {
+    let source!: ReadableStreamDefaultController<Uint8Array>
+    const send = vi.fn<typeof fetch>((_, init) => new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("cancelled")))
+      source.enqueue(encoder.encode(event({ content: "kept" }) + end()))
+      source.close()
+    }))
+    vi.stubGlobal("fetch", send)
+    const result = await replay([textSignal], { turn: reviewTurn(), connected: c => { source = c } })
+    expect(send.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    expect(result.reset).not.toHaveBeenCalled()
+    expect(result.messages.at(-1)?.content).toBe("draft" + repeated + "kept")
+  })
+
+  it("keeps an unfinished tool out of the graph and shares the two resends across detectors", async () => {
+    const turn = new RepetitionTurn(repetitionChannels()!, { repetition: active(), garbled: active() })
+    const draft = event({ tool_calls: [tool(0, "{", "read_file")] }) + garbage
+    const result = await replay([draft, textLoop, done], { turn })
+    expect(result.requests).toHaveLength(3)
+    expect(result.messages.at(-1)?.content).toBe("done")
+    expect(JSON.stringify(result.messages)).not.toContain("read_file")
+    expect(turn.total).toBe(2)
+    expect(turn.canRetry).toBe(false)
+  })
+
+  it("only checks for garbled output when loop protection is disabled", async () => {
+    const checks = { garbled: active() }
+    const turn = new RepetitionTurn(repetitionChannels("1", checks)!, checks)
+    const scan = vi.spyOn(RepetitionDetector.prototype, "observe")
+    const calls = Array.from({ length: 5 }, (_, i) => tool(i, '{"file":"A"}', "read_file"))
+    const batch = event({ tool_calls: calls }) + end("tool_calls")
+    const result = await replay([garbage, batch, unique(done, 2)], { turn })
+    expect(result.requests).toHaveLength(3)
+    expect(result.messages.filter(ToolMessage.isInstance)).toHaveLength(5)
+    expect(scan).not.toHaveBeenCalled()
+    expect(turn.total).toBe(1)
   })
 })
 

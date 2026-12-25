@@ -1,3 +1,4 @@
+import type { DecisionModelApi } from "../shared/decision-model"
 import type {
   DesignRequirementPageRequest, DesignRequirementPageResult,
   DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
@@ -123,7 +124,11 @@ import {
   NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL,
   type NewThreadModelPriority
 } from "../shared/new-thread-model-priority"
-import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
+import type {
+  AgentRuntimeSettings,
+  AgentToolStrategy,
+  DecisionFeatures
+} from "../shared/agent-runtime-limits"
 import {
   MODEL_RETRY_SETTINGS_GET_CHANNEL,
   MODEL_RETRY_SETTINGS_SET_CHANNEL,
@@ -201,10 +206,8 @@ import {
   classifyAgentStreamDelivery,
   resolveAgentStreamRequestChannel
 } from "../shared/agent-stream-channel"
-import {
-  normalizeWorkspaceFilesChangedPayload,
-  type WorkspaceFilesChangedPayload
-} from "../shared/workspace-files-changed"
+import type { WorkspaceFilesChangedPayload } from "../shared/workspace-files-changed"
+import { deliverWorkspaceChange } from "./workspace-change"
 import type {
   WorkspaceFileScanOpenResult,
   WorkspaceFileScanPageResult
@@ -304,6 +307,7 @@ import type {
 import type {
   KnowledgeBaseListResult,
   KnowledgeBaseSyncResult,
+  KnowledgeGitLogin,
   KnowledgeDepositionWorkspace
 } from "../shared/knowledge-base-types"
 import {
@@ -410,6 +414,7 @@ const GIT_CHANGE_NOTICE_GET_CHANNEL = "app:get-git-change-notice-enabled"
 const GIT_CHANGE_NOTICE_SET_CHANNEL = "app:set-git-change-notice-enabled"
 const AGENT_RUNTIME_SETTINGS_GET_CHANNEL = "app:get-agent-runtime-settings"
 const AGENT_TOOL_STRATEGY_SET_CHANNEL = "app:set-agent-tool-strategy"
+const DECISION_FEATURES_SET_CHANNEL = "app:set-decision-features"
 const AGENT_RUNTIME_RECURSION_LIMIT_SET_CHANNEL = "app:set-agent-runtime-recursion-limit"
 const WORKFLOW_WORKTREE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-timeout"
 const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-remove-timeout"
@@ -493,10 +498,14 @@ const electronAPI = {
     ipcRenderer.invoke(MODEL_RETRY_SETTINGS_GET_CHANNEL),
   setModelRetrySettings: (value: ModelRetrySettings): Promise<ModelRetrySettings> =>
     ipcRenderer.invoke(MODEL_RETRY_SETTINGS_SET_CHANNEL, value),
+  setGarbledGuardEnabled: (value: boolean): Promise<boolean> =>
+    ipcRenderer.invoke("app:set-garbled-guard-enabled", value),
   setRepetitionGuardEnabled: (value: boolean): Promise<boolean> =>
     ipcRenderer.invoke("app:set-repetition-guard-enabled", value),
   setAgentToolStrategy: (value: AgentToolStrategy): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(AGENT_TOOL_STRATEGY_SET_CHANNEL, value) as Promise<AgentRuntimeSettings>,
+  setDecisionFeatures: (value: DecisionFeatures): Promise<AgentRuntimeSettings> =>
+    ipcRenderer.invoke(DECISION_FEATURES_SET_CHANNEL, value) as Promise<AgentRuntimeSettings>,
   setAgentRuntimeRecursionLimit: (value: number): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(
       AGENT_RUNTIME_RECURSION_LIMIT_SET_CHANNEL,
@@ -1473,6 +1482,12 @@ const api = {
     close: (id: string): Promise<void> => ipcRenderer.invoke("btw:close", id)
   },
   models: {
+    decisions: {
+      list: () => ipcRenderer.invoke("models:decision:list"),
+      save: (draft) => ipcRenderer.invoke("models:decision:save", draft),
+      remove: (id) => ipcRenderer.invoke("models:decision:remove", id),
+      test: (draft) => ipcRenderer.invoke("models:decision:test", draft)
+    } satisfies DecisionModelApi,
     getCatalog: (): Promise<{
       models: ModelConfig[]
       providers: Provider[]
@@ -2344,8 +2359,7 @@ const api = {
     // Listen for file changes in the workspace
     onFilesChanged: (callback: (data: WorkspaceFilesChangedPayload) => void): (() => void) => {
       const handler = (_: unknown, data: unknown): void => {
-        const payload = normalizeWorkspaceFilesChangedPayload(data)
-        if (payload) callback(payload)
+        void deliverWorkspaceChange(data, callback)
       }
       ipcRenderer.on("workspace:files-changed", handler)
       // Return cleanup function
@@ -4817,11 +4831,17 @@ const api = {
       targetId?: string
     ): Promise<KnowledgeDepositionWorkspace> =>
       ipcRenderer.invoke("harnessBoard:prepareKnowledgeDeposition", projectId, targetId),
-    syncKnowledgeBase: (idKey: string): Promise<KnowledgeBaseSyncResult> =>
+    syncKnowledgeBase: (
+      idKey: string,
+      login?: KnowledgeGitLogin
+    ): Promise<KnowledgeBaseSyncResult> =>
       ipcRenderer.invoke(
         "harnessBoard:syncKnowledgeBase",
-        idKey
+        idKey,
+        login
       ) as Promise<KnowledgeBaseSyncResult>,
+    cancelKnowledgeLogin: (operationId: string): void =>
+      ipcRenderer.send("harnessBoard:cancelKnowledgeLogin", operationId),
     getKnowledgePreview: (idKey: string): Promise<HarnessKnowledgePreviewResult> =>
       ipcRenderer.invoke(
         "harnessBoard:getKnowledgePreview",

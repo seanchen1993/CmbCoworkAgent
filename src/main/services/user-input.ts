@@ -136,16 +136,20 @@ function getLiveWindows(): BrowserWindow[] {
   )
 }
 
-function sendToThread(threadId: string, event: "request" | "cancel", payload: unknown): void {
+function sendToThread(threadId: string, event: "request" | "cancel", payload: unknown): boolean {
   const channel = `userInput:${event}:${threadId}`
-  for (const win of getLiveWindows()) {
+  let delivered = false
+  for (const win of BrowserWindow.getAllWindows()) {
     try {
+      if (win.isDestroyed() || win.webContents.isDestroyed()) continue
       win.webContents.send(channel, payload)
-    } catch (error) {
-      // A closing window must not strand the original request or other views.
-      console.warn("[UserInput] Could not notify a renderer:", error)
+      delivered = true
+    } catch {
+      // A renderer can disappear between enumeration and send. Never strand a decision.
+      console.warn("[UserInput] Renderer unavailable during", event)
     }
   }
+  return delivered
 }
 
 function cleanupPending(requestId: string): PendingUserInput | undefined {
@@ -314,7 +318,11 @@ export function requestUserInput(params: RequestUserInputParams): Promise<UserIn
       threadId,
       key: `user-input:${request.requestId}`
     })
-    sendToThread(threadId, "request", request)
+    if (!sendToThread(threadId, "request", request) && !allowDeferredRenderer) {
+      cleanupPending(request.requestId)
+      reject(new UserInputRequestRejectedError("no_renderer_window", "User input could not be delivered."))
+      return
+    }
     notifyDesktopUserInputChanged(threadId)
     if (request.kind === "bot_conversation_action") return
     for (const listener of pendingUserInputListeners) {

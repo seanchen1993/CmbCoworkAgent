@@ -181,12 +181,12 @@ export class BotBrowserService {
     }
     return generation
   }
-  private withScopeLock<T>(botId: string, operation: () => Promise<T>): Promise<T> {
+  private withScopeLock<T>(botId: string, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     // Include scopes whose first page is still being created in deletion barriers.
     this.scopeGeneration(botId)
     this.cancelIdleRelease()
     this.activeOperations++
-    return this.lock.withKey(`scope:${botId}`, operation).finally(() => {
+    return this.lock.withKey(`scope:${botId}`, operation, signal).finally(() => {
       this.activeOperations--
       this.scheduleIdleRelease()
     })
@@ -663,10 +663,16 @@ export class BotBrowserService {
     throw new BotError("CONFLICT", message)
   }
 
-  private async page(botId: string, pageId?: string, newTab = false, loadSavedUrl = true): Promise<OwnedPage> {
+  private async page(
+    botId: string,
+    pageId?: string,
+    newTab = false,
+    loadSavedUrl = true,
+    signal?: AbortSignal
+  ): Promise<OwnedPage> {
     // Creation stays serialized: native page events use the single `creating` promise
     // to distinguish a Bot-created target from a manually opened human tab.
-    const entry = await this.lock.withKey("pages", () => this.resolvePage(botId, pageId, newTab, loadSavedUrl))
+    const entry = await this.lock.withKey("pages", () => this.resolvePage(botId, pageId, newTab, loadSavedUrl), signal)
     // Never hold the global creation lock while waiting for a restored site's network.
     if (entry.restoring) {
       try { await entry.restoring } finally { entry.restoring = undefined }
@@ -919,7 +925,7 @@ export class BotBrowserService {
         this.check(signal, this.scopeGeneration(botId), botId)
         if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
         const pages = helpTargetClosed
-          ? await this.lock.withKey("browser", () => this.pageList(botId))
+          ? await this.lock.withKey("browser", () => this.pageList(botId), signal)
           : []
         this.check(signal, this.scopeGeneration(botId), botId)
         return JSON.stringify({
@@ -992,7 +998,7 @@ export class BotBrowserService {
           note: "This task has no open pages. Other tasks have separate tabs. Use navigate to open a page."
         })
       }
-      const entry = await this.page(botId, targetId, action.newTab, action.action !== "navigate"),
+      const entry = await this.page(botId, targetId, action.newTab, action.action !== "navigate", signal),
         page = entry.page
       this.check(signal, generation, botId)
       if (action.action !== "observe" && action.action !== "read_page")
@@ -1330,7 +1336,7 @@ export class BotBrowserService {
             .catch(() => {})
         else signal.removeEventListener("abort", abort)
       }
-    })
+    }, signal)
   }
 
   private inAudience(audience: string, owner: string): boolean {

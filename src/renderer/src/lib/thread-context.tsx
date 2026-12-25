@@ -1,4 +1,5 @@
 import { botWorkReferenceSchema, type BotWorkReference } from "../../../shared/bots/work-reference"
+import { reportSlowUpdate, reportWindowFault } from "./window-health"
 import { invalidateSidebarRow } from "./chat-sidebar-events"
 import type { DesignComposerHandoff, DesignComposerHandoffs } from "./design-attachment-handoff"
 import { queuedDraftPreparationLock, submitInFlightLockStore, subscribeSubmitInFlightRelease } from "./submit-in-flight-lock"
@@ -2463,9 +2464,14 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         const workspacePath = threadStatesRef.current[threadId]?.workspacePath
         return workspacePath ? [{ threadId, workspacePath }] : []
       })
-      void refreshWorkspaceFilesFromChangeBatch(event, candidates).catch((error) => {
-        console.error("[ThreadContext] Failed to refresh changed workspace files:", error)
-      })
+      const started = performance.now()
+      void refreshWorkspaceFilesFromChangeBatch(event, candidates)
+        .then(() => {
+          if (event.changeType === "file") reportSlowUpdate(started, event.update?.kind)
+        })
+        .catch((error) => {
+          reportWindowFault("workspace-refresh", error)
+        })
     })
 
     return () => {

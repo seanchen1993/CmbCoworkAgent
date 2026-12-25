@@ -4285,13 +4285,6 @@ export class ElectronIPCTransport implements UseStreamTransport {
           // `response_metadata.token_usage`, or `response_metadata.usage`.
           const usageMetadata = getUsageMetadata(kwargs)
           if (usageMetadata) {
-            console.log("[ElectronTransport] Found usage_metadata:", {
-              input_tokens: usageMetadata.input_tokens,
-              output_tokens: usageMetadata.output_tokens,
-              total_tokens: usageMetadata.total_tokens,
-              has_cache_details: !!usageMetadata.input_token_details
-            })
-
             const tokenUsageEvent = createTokenUsageEvent(usageMetadata)
             if (tokenUsageEvent) events.push(tokenUsageEvent)
           }
@@ -4749,12 +4742,6 @@ export class ElectronIPCTransport implements UseStreamTransport {
           // included in values snapshots, not on streaming message chunks.
           const usageMetadata = getUsageMetadata(kwargs)
           if (usageMetadata) {
-            console.log("[ElectronTransport] Found usage_metadata in values:", {
-              input_tokens: usageMetadata.input_tokens,
-              output_tokens: usageMetadata.output_tokens,
-              total_tokens: usageMetadata.total_tokens,
-              has_cache_details: !!usageMetadata.input_token_details
-            })
             const tokenUsageEvent = createTokenUsageEvent(usageMetadata)
             if (tokenUsageEvent) events.push(tokenUsageEvent)
           }

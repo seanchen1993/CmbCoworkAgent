@@ -84,6 +84,7 @@ import {
   readWorkspaceFileScanPage
 } from "../workspace-file-scan/manager"
 import { currentGitReadSignal, throwIfGitReadCancelled } from "../services/git-read-context"
+import { gitParentHwnd as gitPushParentHwnd } from "./git-parent-window"
 import { redactPossiblyTruncatedSensitiveText } from "../log-redaction"
 import {
   type PreparedGitPublication,
@@ -2397,16 +2398,6 @@ function isGitPushRequest(value: unknown): value is GitPushRequest {
   return [operationId, retryId].every((id) =>
     id === undefined || (typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id))
   ) && (mode === undefined || mode === "system" || mode === "terminal" || mode === "terminal-basic")
-}
-
-function gitPushParentHwnd(event: IpcMainInvokeEvent): string | undefined {
-  if (process.platform !== "win32") return undefined
-  const parent = BrowserWindow.fromWebContents(event.sender)
-  if (!parent || parent.isDestroyed()) return undefined
-  const handle = parent.getNativeWindowHandle()
-  if (handle.length === 8) return handle.readBigUInt64LE().toString()
-  if (handle.length === 4) return handle.readUInt32LE().toString()
-  return undefined
 }
 
 function isGitRebaseConflictError(error: unknown): boolean {
@@ -4752,6 +4743,10 @@ import {
   getGoalSettings,
   setCustomModelConfig,
   setGoalSettings,
+  getDecisionCatalog,
+  resolveDecisionConnection,
+  saveDecisionModel,
+  removeDecisionModel,
   upsertCustomModelConfig,
   deleteCustomModelConfig,
   upsertUserInfoConfig,
@@ -4776,6 +4771,8 @@ import {
   refreshKnowledgeBasesInBackground,
   resolveKnowledgeGitWorkspace
 } from "../services/knowledge-base-manager"
+import type { DecisionModelDraft } from "../../shared/decision-model"
+import { requestDecision, resetReviewCooldown } from "../decision/client"
 import type { BuiltinModelOverride, CustomModelConfig, ThinkingEffort } from "../storage"
 import {
   getBuiltinModelPublicConfigs,
@@ -4986,6 +4983,37 @@ export function registerModelHandlers(
     }
     const all = getCustomModelPublicConfigs()
     return all[0] || null
+  })
+
+  function assertDecisionEditor(event: IpcMainInvokeEvent): void {
+    if (!trustedTaskRenderer(event)) throw new Error("仅支持在桌面主窗口管理决策模型")
+  }
+
+  ipcMain.handle("models:decision:list", (event) => {
+    assertDecisionEditor(event)
+    return getDecisionCatalog()
+  })
+  ipcMain.handle("models:decision:save", (event, draft: DecisionModelDraft) => {
+    assertDecisionEditor(event)
+    return saveDecisionModel(draft)
+  })
+  ipcMain.handle("models:decision:remove", (event, id: string) => {
+    assertDecisionEditor(event)
+    return removeDecisionModel(id)
+  })
+  ipcMain.handle("models:decision:test", async (event, draft: DecisionModelDraft) => {
+    assertDecisionEditor(event)
+    const connection = resolveDecisionConnection(draft)
+    const result = await requestDecision(connection, "今天是星期一。", [
+      { name: "test", type: "predicate", instructions: "输入是否提到了星期一？" }
+    ])
+    const success = result.ok && result.answers[0].type === "predicate"
+    if (success) resetReviewCooldown(connection)
+    return {
+      success,
+      error: result.ok ? undefined : result.reason,
+      latencyMs: result.latencyMs
+    }
   })
 
   ipcMain.handle("models:getBuiltinConfigs", () => {

@@ -97,6 +97,7 @@ export interface WorkflowSubagentRuntime {
 }
 
 export interface WorkflowSubagentDeps {
+  streamChecks?: RepetitionTurn["checks"]
   repetitionChannels?: () => ReadonlySet<string> | undefined
   /** Creates a one-shot agent runtime for a subagent thread. */
   createRuntime: (options: {
@@ -230,7 +231,7 @@ async function runWorkflowSubagentAttempts(
   // A fresh checkpoint after a disconnect still belongs to the same agent.
   const channels = deps.repetitionChannels?.()
   const turn = channels?.has("workflow")
-    ? new RepetitionTurn(new Set([...channels].filter((c) => c !== "results")))
+    ? new RepetitionTurn(new Set([...channels].filter((c) => c !== "results")), deps.streamChecks)
     : undefined
   let lastError: unknown
 
@@ -417,7 +418,7 @@ async function runOnce(
   }
   const checkSnapshot = (snapshot: unknown): void => {
     throwIfStructuredOutputInterrupt(snapshot)
-    if (!repetitionRun?.turn.enabled || !repetitionRun.channels.has("truncation") || structured.value !== undefined) return
+    if (!repetitionRun?.turn.loopEnabled || !repetitionRun.channels.has("truncation") || structured.value !== undefined) return
     const last = snapshotMessages(snapshot).at(-1)
     if (!AIMessage.isInstance(last) || last.tool_calls?.length) return
     const streamFinishReason = repetitionRun.streamFinishReasons.get(last)
