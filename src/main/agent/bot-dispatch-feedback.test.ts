@@ -252,6 +252,22 @@ describe("Bot dispatch feedback", () => {
       expect(visible).toHaveLength(1)
     }
   )
+  it("keeps an accepted dispatch but lets the host finish an outstanding public reply", async () => {
+    const model = new Model([dispatch(), new AIMessage("请核对这份数据")])
+    const create = vi.fn(async () => receipt())
+    const agent = createAgent({
+      model,
+      tools: [tool(create, { name: "bot_work_create", description: "dispatch",
+        schema: z.object({ finishTurn: z.boolean() }) })],
+      middleware: [createBotDispatchFeedbackMiddleware(feedback => feedback ? "continue" : undefined)]
+    })
+    const output = await agent.invoke({ messages: [user()] })
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(model.calls).toBe(2)
+    expect(output.messages.at(-1)?.content).toBe("请核对这份数据")
+    expect(output.messages.some(message => message.id?.startsWith("bot-dispatch-"))).toBe(false)
+  })
+
   it("delivers a steer injected during dispatch instead of ending on the previous receipt", async () => {
     const thread = "feedback-steer",
       run = "feedback-steer-run"

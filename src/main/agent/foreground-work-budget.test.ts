@@ -72,12 +72,14 @@ describe("main Bot foreground allowance", () => {
     expect(budget.beforeTool("bot_list_groups", {})).toBeUndefined()
     clock += 31
     expect(budget.beforeTool("bot_send_message", {})).toBeUndefined()
+    expect(budget.beforeTool("bot_set_reply_mentions", {})).toBeUndefined()
     // Group coordination must neither spend an operation nor start the execution timer.
     expect(budget.beforeTool("read_file", {})).toBeUndefined()
     expect(budget.beforeTool("edit_file", {})).toBeDefined()
     // Coordination stays available after execution needs to be handed off.
     expect(budget.beforeTool("bot_list_groups", {})).toBeUndefined()
     expect(budget.beforeTool("bot_send_message", {})).toBeUndefined()
+    expect(budget.beforeTool("bot_set_reply_mentions", {})).toBeUndefined()
     expect(budget.checkFinal()).toBeDefined()
   })
 

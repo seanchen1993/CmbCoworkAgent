@@ -72,7 +72,21 @@ function introduction(preview?: string): string {
 }
 
 /** Plan only explicit Bot mentions. Both strings have already passed the IM privacy filter. */
-export function planBotGroupMention(text: string, mentionText: string | undefined, markdown: boolean): BotGroupTextRetry {
+export function planBotGroupMention(
+  text: string, mentionText: string | undefined, markdown: boolean, replyLabels?: readonly string[]
+): BotGroupTextRetry {
+  // The platform renders selected people. Only remove exact, standalone address tokens at
+  // the start of a reply. Keep quoted text, inline references and user-authored posts intact.
+  if (replyLabels?.length && text.startsWith("@")) {
+    const labels = replyLabels.filter(Boolean).sort((a, b) => b.length - a.length)
+    let body = text
+    while (body.startsWith("@")) {
+      const match = labels.find(name => body.startsWith("@" + name) && /\s/.test(body.charAt(name.length + 1)))
+      if (!match) break
+      body = body.slice(match.length + 1).trimStart()
+    }
+    if (body) text = body
+  }
   const { plain, preview } = inspectMarkdown(text.trim())
   const lead = mentionText
     ? (inspectMarkdown(mentionText).plain ?? mentionText).trim()

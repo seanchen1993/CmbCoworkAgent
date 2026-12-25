@@ -28,9 +28,8 @@ import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/
 import type { DesignHttpObservation } from "../services/design/context-meter"
 import { projectCanvasHistory } from "../services/design/canvas/history-projection"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
-import { createBotDispatchFeedbackMiddleware } from "./bot-dispatch-feedback"
+import { createBotDispatchFeedbackMiddleware, type BotDispatchFeedbackHandler } from "./bot-dispatch-feedback"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
-import type { BotDispatchFeedback } from "../../shared/bots/turn-feedback"
 import { getSideThreadContext, getSideThreadLifetimeSignal } from "../ipc/btw-chat"
 import { createSideConversationMiddleware } from "./side-conversation-context"
 import { BOT_COMMUNICATION_PROMPT } from "./bot-communication-prompt"
@@ -974,6 +973,7 @@ function createGradedToolConcurrencyMiddleware(
         (request.tool && shellMonitors?.has(request.tool)) ||
         (userInputWithoutToolLock &&
           (toolCall?.name === "bot_send_message" ||
+            toolCall?.name === "bot_set_reply_mentions" ||
             (toolCall?.name !== undefined && BOT_WORK_COORDINATION_TOOLS.has(toolCall.name)) ||
             toolCall?.name === "request_user_input" ||
             toolCall?.name === "bot_request_browser_help" ||
@@ -2805,7 +2805,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     checkFinalDelivery?: TurnFinalDeliveryCheck
     chatImageMessageScope?: ChatImageMessageScope
     chatImageBudget?: ChatImageBudgetOptions
-    onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
+    onBotDispatchFeedback?: BotDispatchFeedbackHandler
     openingReplyReminder?: boolean
     botResultReport?: boolean
   botResultReview?: boolean
@@ -5465,7 +5465,7 @@ export interface CreateAgentRuntimeOptions {
   desktopHistory?: ChatImageBudgetOptions["desktopHistory"]
   attachmentDeliveryPreviouslyConfirmed?: boolean
   onAttachmentDeliveryRejected?: (status: number) => void
-  onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
+  onBotDispatchFeedback?: BotDispatchFeedbackHandler
   openingReplyReminder?: boolean
   /** Ordinary-path todo completion gate. Defaults to enabled. */
   turnCompletionTodoGateEnabled?: boolean

@@ -83,6 +83,7 @@ const fixture = vi.hoisted(() => ({
   threadsChanged: vi.fn(),
   broadcast: vi.fn(),
   imOpening: vi.fn(),
+  pendingReply: vi.fn(() => false),
   browserHelpNotice: vi.fn(),
   steer: vi.fn(),
   activeLease: vi.fn<() => LocalThreadRunLease | undefined>(),
@@ -427,7 +428,7 @@ function port(
         imGateway: { publicationMode: () => "key_updates", ...imGateway },
         threadContexts: { groupBackground: fixture.groupBackground },
         projectConfigForThread,
-        imChannel: { openingReply: fixture.imOpening },
+        imChannel: { openingReply: fixture.imOpening, hasReplySelection: fixture.pendingReply },
         projectKnowledgeIds,
         spaceImTargets,
         browserHelpNotice: fixture.browserHelpNotice,
@@ -637,6 +638,35 @@ describe("Bot Runtime integration", () => {
         state: "completed", result: "我来整理，结果发回这里。", dispatchAcknowledged: true
       })
     } finally { lease.release() }
+  })
+
+  it.each([true, false])("keeps the IM turn open only for a pending addressed reply (opening=%s)", async hadOpening => {
+    const source = { transport: "im" as const, bindingId: "room", grantVersion: 1,
+      conversationId: "chat", audienceKey: "im-group", eventId: "inbound", messageId: "message", senderId: "sender" }
+    const incoming: BotTask = { ...task, mockSource: source,
+      origin: { kind: "mock", bindingId: source.bindingId, eventId: source.eventId } }
+    const disconnect = botInteractionRoutes.setGroupMembers({ supported: () => true, search: vi.fn() })
+    fixture.thread.mockReturnValue(undefined)
+    fixture.pendingReply.mockReturnValueOnce(true)
+    fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      const receipt = { requestMessageId: "request", acknowledgement: "任务已交办", hadOpening }
+      expect(context.onBotDispatchFeedback!(receipt)).toBe("continue")
+      expect(fixture.pendingReply).toHaveBeenCalledWith(incoming.id)
+      expect(context.shouldRaiseCompletionAttention!()).toBe(true)
+      context.onFinalAssistant?.({ messageId: "reply", finalText: "请核对这份数据" })
+      context.onRunTerminated?.({ outcome: "success", code: "done" })
+      return { completion: Promise.resolve() }
+    })
+    const lease = port(undefined, { source, threadId: incoming.threadId, threadInitialized: false, label: "Group" })
+      .acquire(bot, incoming)!
+    try {
+      const outcome = await lease.execute(new AbortController().signal, vi.fn())
+      expect(outcome).toMatchObject({ state: "completed", result: "请核对这份数据" })
+      expect(outcome).not.toHaveProperty("dispatchAcknowledged")
+    } finally {
+      lease.release()
+      disconnect()
+    }
   })
 
   it("projects group business background only onto the active request, keeping the original checkpoint and prefix clean", async () => {

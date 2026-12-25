@@ -6,6 +6,7 @@ import { hasFailedCommandResult } from "../../../shared/command-result"
 export function botExecutionIssueLabel(tool: Pick<ToolCall, "name" | "args">): string | undefined {
   switch (tool.name) {
     case "bot_deliver_files": return "附件交付未确认"
+    case "bot_set_reply_mentions": return "未能设置本轮回复的提醒对象"
     case "bot_send_message": return "消息发送未确认，请核对目标会话"
     case "bot_work_create":
     case "bot_work_send":

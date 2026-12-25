@@ -39,6 +39,7 @@ const COORDINATION = new Set([
   "bot_send_message",
   "bot_list_groups",
   "bot_search_group_members",
+  "bot_set_reply_mentions",
   "bot_group_chat_history",
   "bot_memory_search",
   "bot_memory_list",

@@ -33,6 +33,17 @@ describe("Bot group mention formatting", () => {
     expect(buildBotGroupMention("msg", "group", retry)).toEqual(messages.slice(1))
   })
 
+  it("keeps native recipient labels out of the body without changing quotes, other names or private handoffs", () => {
+    const render = (text: string) => planBotGroupMention(text, undefined, true, ["王", "王宁", "王宁 二", "小张"]).segments
+    expect(render("@王宁 二 @小张 评审时间有变")).toEqual(["评审时间有变"])
+    expect(render("@王宁 请转告 @王宁")).toEqual(["请转告 @王宁"])
+    expect(render("@王宁三 请确认")).toEqual(["@王宁三 请确认"])
+    expect(render("“@王宁 你好”")).toEqual(["“@王宁 你好”"])
+    expect(render("@王宁")).toEqual(["@王宁"])
+    expect(render("@王宁 请确认\n\n" + table)).toEqual(["请确认", "请确认\n\n" + table])
+    expect(planBotGroupMention("@王宁 请确认", undefined, true).segments).toEqual(["@王宁 请确认"])
+  })
+
   it("honors an explicit public lead and avoids duplicating identical text", () => {
     expect(planBotGroupMention(table, "**请核对**", true).segments).toEqual(["请核对", table])
     expect(planBotGroupMention("请核对", "请核对", true).segments).toEqual(["请核对"])

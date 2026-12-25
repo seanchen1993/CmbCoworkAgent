@@ -1226,7 +1226,7 @@ export class BotImChannelService {
         !this.usesTextReplies(conversationKey)
       if (reply.nativeAt && groupText && reply.mentionMemberRefs && !reply.mentionOriginEventId) {
         const lead = reply.mentionText && botImReplyText(reply.mentionText, [], workspace ? [workspace] : [])
-        mentionPlan = reply.textRetry ?? planBotGroupMention(text, lead, canUseMarkdown())
+        mentionPlan = reply.textRetry ?? planBotGroupMention(text, lead, canUseMarkdown(), reply.replyLabels)
         // Freeze before touching the wire: a reconnect can change the negotiated format.
         if (!reply.textRetry) host.imChannel.saveMentionPlan(reply.id, mentionPlan)
         messages = buildBotGroupMention(reply.id, conversationKey, mentionPlan)

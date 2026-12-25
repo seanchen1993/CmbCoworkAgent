@@ -1,4 +1,4 @@
-import { createBotGroupMessageTool, createGroupMemberSearchTool } from "./group-delivery"
+import { createBotGroupMessageTool, createBotSetReplyMentionsTool, createGroupMemberSearchTool } from "./group-delivery"
 import { ImDeliveryOrder, nextImDeliveryOrder } from "../services/im/delivery-order"
 import { ImEventStore } from "../services/im/event-store"
 import { ensureImServiceSchema } from "../services/im/schema"
@@ -35,6 +35,7 @@ import { BOT_ROUTINE_SILENT } from "../../shared/bots/routine-silence"
 import { buildBotPrompt } from "./prompt"
 import { parseBotMockSource } from "./mock-channel-validation"
 import { canSteerBotTask } from "./continuation"
+import { HOOK_AGENT_OWNER_METADATA_KEY } from "../hooks/execution-context"
 import { BOT_EVENTS } from "../../shared/bots/telemetry"
 import { botTraceForTask } from "./trace-attribution"
 import { createBotWorkTools } from "./work-tools"
@@ -92,6 +93,7 @@ function fixture(
   })
   const calls: BotTask[] = [],
     errors: unknown[] = []
+  const steering: Pick<BotRunLease, "steer" | "hasPendingWorkCommit"> = {}
   const cancelBackground = vi.fn(async (_threadId: string) => {})
   const cancelBackgroundCommands = vi.fn(async (_ids: readonly string[]) => {})
   const cancelWorkflowInstances = vi.fn(async (runs: readonly import("../agent/workflow/run-manager").WorkflowRunReference[]) => {
@@ -112,6 +114,7 @@ function fixture(
       acquire: (_bot, task) =>
         available()
           ? {
+              ...steering,
               release: () => undefined,
               execute: async (signal, waiting) => {
                 calls.push(task)
@@ -243,6 +246,7 @@ function fixture(
     store,
     bot,
     host,
+    steering,
     calls,
     errors,
     service,
@@ -5836,12 +5840,22 @@ describe("Zhaohu member mentions", () => {
   it.each(["group", "private"])("keeps a public @ and its Markdown together from %s, without changing the final reply", async kind => {
     const body = "## 发布清单\n\n| 模块 | 结果 |\n| --- | --- |\n| 登录 | 通过 |"
     const here = kind === "group"
+    let receipt: unknown, queuedDuringSelection: unknown
     let destination = ""
     const f = fixture(async (task, host, signal) => {
       if (!here && task.mockSource) return { state: "completed", result: "群内收到" }
-      const send = createBotGroupMessageTool(task, () => host, signal, () => {}, here)
-      const args = { content: body, mentionMemberRefs: refs, ...(here ? {} :
-        { groupId: destination, groupSource: "zhaohu" as const, mentionText: "请核对 **发布项**" }) }
+      if (here) {
+        await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+        const tool = createBotSetReplyMentionsTool(task, () => host, signal)
+        expect(tool.name).toBe("bot_set_reply_mentions")
+        const result = await tool.invoke({ mentionMemberRefs: refs })
+        receipt = JSON.parse(String(result))
+        queuedDuringSelection = f.db.exec("SELECT id FROM bot_im_outbox")[0].values
+        return { state: "completed", result: body }
+      }
+      const send = createBotGroupMessageTool(task, () => host, signal, () => {})
+      const args = { content: body, mentionMemberRefs: refs,
+        groupId: destination, groupSource: "zhaohu" as const, mentionText: "请核对 **发布项**" }
       const call = { type: "tool_call" as const, name: send.name, id: "post", args }
       await send.invoke(call)
       await send.invoke(call)
@@ -5854,23 +5868,281 @@ describe("Zhaohu member mentions", () => {
     if (here) await f.service.receive(f.event(group, "native-at", "请通知群成员"))
     else f.host.send({ botId: f.bot.id, requestId: "private-native", message: "请发送到群里" })
     const wire = () => f.client.submitReply.mock.calls.map(([r]) => r)
-    await eventually(() => wire().length >= 3)
+    await eventually(() => wire().length >= (here ? 2 : 3))
     expect(wire().map(r => r.message)).toEqual([
       { type: "text", content: here ? "发布清单" : "请核对 发布项", mentionMemberRefs: refs },
       { type: "markdown", content: here ? body : "来自「IM Bot」的交办：\n" + body },
-      { type: "markdown", content: here ? "正常答复" : "群内收到" }
+      ...(!here ? [{ type: "markdown", content: "群内收到" }] : [])
     ])
     expect(wire().every(r => r.conversationKey === group.conversationKey)).toBe(true)
+    if (here) {
+      expect(receipt).toMatchObject({ kind: "bot-reply-mentions", state: "configured", count: 2 })
+      expect(queuedDuringSelection).toEqual([])
+      expect(f.db.exec("SELECT delivery_kind FROM bot_im_outbox")[0].values).toEqual([["final"]])
+    }
     expect(f.errors).toEqual([])
+  })
+
+  it("addresses the actual inbound author without a directory search, then forgets the selection", async () => {
+    const f = fixture(async (task, host, signal) => {
+      if (task.message === "提醒") {
+        expect(task.mockSource!.senderId).not.toBe(refs[1])
+        const tool = createBotSetReplyMentionsTool(task, () => host, signal)
+        expect(JSON.parse(String(await tool.invoke({ includeSender: true })))).toMatchObject({ state: "configured", count: 1 })
+        expect(f.client.submitReply).not.toHaveBeenCalled()
+      }
+      return { state: "completed", result: "收到" }
+    })
+    const dir = enable(f.client)
+    const group = await f.binding()
+    const first = f.event(group, "direct", "提醒")
+    first.route.senderId = refs[1]
+    await f.service.receive(first)
+    await eventually(() => f.client.submitReply.mock.calls.length === 1)
+    await f.service.receive(f.event(group, "plain", "普通问题"))
+    await eventually(() => f.client.submitReply.mock.calls.length === 2)
+    expect(dir.searchGroupMembers).not.toHaveBeenCalled()
+    expect(f.client.submitReply.mock.calls.map(([m]) => m.message)).toEqual([
+      { type: "text", content: "收到", mentionMemberRefs: [refs[1]] },
+      { type: "text", content: "收到" }
+    ])
+    expect(f.errors).toEqual([])
+  })
+
+  it.each(["replace", "clear", "failed"])("applies only a successful turn's last selection (%s)", async mode => {
+    const f = fixture(async (task, host) => {
+      expect(() => host.setReplyMentions(task.id, [refs[0]])).toThrow("核实")
+      expect(() => host.setReplyMentions(task.id, undefined, true)).toThrow("发信人")
+      await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+      expect(() => host.setReplyMentions(task.id, [refs[0], refs[0]])).toThrow("重复")
+      expect(() => host.publishGroupMessage(task.id, "legacy", "不应即时发群", undefined, "zhaohu", refs)).toThrow("本轮回复")
+      host.setReplyMentions(task.id, refs)
+      if (mode === "failed") return { state: "failed", error: "模型出错" }
+      host.setReplyMentions(task.id, mode === "clear" ? [] : [refs[1]])
+      return { state: "completed", result: "已确认" }
+    })
+    enable(f.client)
+    await f.service.receive(f.event(await f.binding(), "selection", "核实"))
+    await eventually(() => f.client.submitReply.mock.calls.length === 1)
+    const sent = f.client.submitReply.mock.calls[0][0]
+    expect(sent.deliveryId).toMatch(/^mock-reply-/)
+    expect(sent.message.mentionMemberRefs).toEqual(mode === "replace" ? [refs[1]] : undefined)
+    expect(f.store.getTask(f.calls[0].id).state).toBe(mode === "failed" ? "failed" : "completed")
+    if (mode === "failed") expect(sent.message.content).toContain("模型出错")
+    else expect(sent.message.content).toBe("已确认")
+  })
+
+  it.each(["unverified", "malformed", "no-sender", "unauthorized", "corrected"])(
+    "never reuses stale recipients after a replacement (%s)", async mode => {
+      const f = fixture(async (task, host, signal) => {
+        await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+        const select = createBotSetReplyMentionsTool(task, () => host, signal)
+        await select.invoke({ mentionMemberRefs: [refs[0]] })
+        const args = mode === "no-sender" ? { includeSender: true }
+          : { mentionMemberRefs: [mode === "unverified" ? "c".repeat(64) : "invalid"] }
+        const rejected = await select.invoke({ type: "tool_call", id: "change", name: select.name, args },
+          mode === "unauthorized" ? { metadata: { [HOOK_AGENT_OWNER_METADATA_KEY]: "child" } } : {})
+        expect(rejected.status).toBe("error")
+        expect(host.imChannel.hasReplySelection(task.id)).toBe(mode === "unauthorized")
+        if (mode === "corrected") await select.invoke({ mentionMemberRefs: [refs[1]] })
+        return { state: "completed", result: "核对信息" }
+      })
+      enable(f.client)
+      await f.service.receive(f.event(await f.binding(), "replace-invalid", "请核对"))
+      await eventually(() => f.client.submitReply.mock.calls.length > 0)
+      expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([{
+        type: "text", content: "核对信息",
+        ...(mode === "unauthorized" ? { mentionMemberRefs: [refs[0]] } :
+          mode === "corrected" ? { mentionMemberRefs: [refs[1]] } : {})
+      }])
+      expect(f.errors).toEqual([])
+    }
+  )
+
+  it("binds sender and directory proofs to the latest injected instruction, not a queued steer", async () => {
+    const allowInjection = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    const directory = Promise.withResolvers<{ members: typeof members; hasMore: boolean }>()
+    let workId = "", runId = "", childId = "", ready = false
+    const f = fixture(async (task, host) => {
+      const source = { taskId: task.id, callId: "call", key: "call" }
+      if (task.workId) {
+        runId = task.id
+        const initial = await host.searchGroupMembers(runId, undefined, "王宁", 0)
+        expect(initial.members).toEqual([{ ...members[0], isSender: true }, members[1]])
+        host.setReplyMentions(runId, undefined, true)
+        dir.searchGroupMembers.mockReturnValueOnce(directory.promise)
+        const lookup = host.searchGroupMembers(runId, undefined, "王宁", 0)
+        host.onSteeringReady(runId)
+        ready = true
+        await finish.promise
+        directory.resolve({ members, hasMore: false })
+        await expect(lookup).rejects.toThrow("指令已变化")
+        expect(host.imChannel.hasReplySelection(runId)).toBe(false)
+        expect(() => host.setReplyMentions(runId, [refs[0]])).toThrow("核实")
+        const next = await host.searchGroupMembers(runId, undefined, "王宁", 0)
+        expect(next.members).toEqual([members[0], { ...members[1], isSender: true }])
+        host.setReplyMentions(runId, undefined, true)
+        return { state: "completed", result: "核对完毕" }
+      }
+      if (!workId) {
+        const created = await host.createWork({ botId: task.botId, operationId: "check", title: "核对", goal: "核对" }, source)
+        workId = created.work.id
+      } else childId = host.sendWork(source, workId, "核对完提醒我").id
+      return { state: "completed", result: "收到" }
+    })
+    f.steering.hasPendingWorkCommit = () => true
+    f.steering.steer = async (_, inject) => { await allowInjection.promise; return inject() }
+    const dir = enable(f.client)
+    const group = await f.binding()
+    const first = f.event(group, "from-a", "核对时提醒我")
+    first.route.senderId = refs[0]
+    const second = f.event(group, "from-b", "核对完提醒我")
+    second.route.senderId = refs[1]
+    try {
+      await f.service.receive(first)
+      await eventually(() => ready && !!workId)
+      await f.service.receive(second)
+      await eventually(() => !!childId)
+      expect(f.store.getTask(childId).state).toBe("queued")
+      expect(f.host.imChannel.hasReplySelection(runId)).toBe(true)
+      allowInjection.resolve()
+      await eventually(() => f.store.getTask(childId).injectedInto === runId)
+      finish.resolve()
+      await eventually(() => f.client.submitReply.mock.calls.some(([r]) => r.message.content === "核对完毕"))
+      expect(f.client.submitReply.mock.calls.map(([r]) => r.message).filter(m => m.mentionMemberRefs))
+        .toEqual([{ type: "text", content: "核对完毕", mentionMemberRefs: [refs[1]] }])
+      expect(f.store.getTask(childId).state).toBe("completed")
+      expect(f.errors).toEqual([])
+    } finally {
+      allowInjection.resolve()
+      finish.resolve()
+    }
+  })
+
+  it("combines the verified sender and selected people without ever addressing the same person twice", async () => {
+    const f = fixture(async (task, host) => {
+      const page = await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+      expect(page.members).toEqual([members[0], { ...members[1], isSender: true }])
+      expect(host.setReplyMentions(task.id, refs, true)).toBe(2)
+      return { state: "completed", result: "请核对，另一个问题的答案是 5。" }
+    })
+    enable(f.client)
+    const request = f.event(await f.binding(), "selection", "提醒大家")
+    request.route.senderId = refs[1]
+    await f.service.receive(request)
+    await eventually(() => f.client.submitReply.mock.calls.length === 1)
+    expect(f.client.submitReply.mock.calls[0][0].message).toEqual({
+      type: "text", content: "请核对，另一个问题的答案是 5。", mentionMemberRefs: refs
+    })
+  })
+
+  it.each(["pending", "sent", "same-recipients", "other-recipients", "plain", "different-body"])(
+    "coalesces a concurrent share only when its delivery covers the final reply (%s)", async mode => {
+      const f = fixture(undefined, undefined, () => false)
+      enable(f.client)
+      const group = await f.binding()
+      await f.service.receive(f.event(group, "shared", "请核对"))
+      const task = f.store.transition(f.store.recentTasks()[0].id, "running")
+      const source = task.mockSource!
+      const text = "已请相关人员核查。"
+      if (mode !== "plain") f.store.im.setReplyMentions(task, refs)
+      f.store.im.publishStage(task.botId, source, { threadId: task.threadId, messageId: "stage" }, {
+        taskId: task.id, summary: text, replyBinding: { id: source.bindingId, version: source.grantVersion }
+      })
+      if (mode === "same-recipients" || mode === "other-recipients") {
+        // Retained pre-upgrade posts can already have recipients in a different order.
+        const previous = mode === "same-recipients" ? [...refs].reverse() : [refs[1]]
+        f.db.run("UPDATE bot_im_outbox SET delivery_kind='mention:old',mention_refs_json=? WHERE source_task_id=?",
+          [JSON.stringify({ mentionMemberRefs: previous }), task.id])
+      }
+      if (mode === "sent" || mode.endsWith("-recipients")) {
+        const post = f.host.beginImDelivery("text")!
+        expect(post.text).toBe(text)
+        f.host.settleImDelivery(post.id, "accepted")
+      }
+      const different = mode === "different-body"
+      f.store.settle(task.id, "completed", null, different ? "新回复" : text)
+      const covered = mode === "same-recipients"
+      const count = covered ? 0 : different ? 2 : 1
+      if (count) await eventually(() => f.client.submitReply.mock.calls.length >= count)
+      const sent = f.client.submitReply.mock.calls.map(([r]) => r.message)
+      expect(sent).toEqual(covered ? [] : [
+        ...(different ? [{ type: "text", content: text }] : []),
+        { type: "text", content: different ? "新回复" : text, ...(mode === "plain" ? {} : { mentionMemberRefs: refs }) }
+      ])
+      expect(f.db.exec("SELECT im_reply_mentions_json FROM bot_tasks WHERE id=?", [task.id])[0].values).toEqual([[null]])
+      expect(f.db.exec("SELECT count(*) FROM bot_im_outbox WHERE source_task_id=?", [task.id])[0].values)
+        .toEqual([[different || mode === "sent" || mode === "other-recipients" ? 2 : 1]])
+      expect(f.errors).toEqual([])
+    }
+  )
+
+  it.each(["automatic", "clear", "invalid"])("keeps implicit work reminders separate from explicit choices (%s)", async mode => {
+    const f = fixture(async (task, host) => {
+      if (!task.workId) {
+        await host.createWork({ botId: task.botId, operationId: "check", title: "任务", goal: "任务" },
+          { taskId: task.id, callId: "call", key: "check" })
+        return { state: "completed", result: "收到" }
+      }
+      if (mode !== "automatic") {
+        host.setReplyMentions(task.id, undefined, true)
+        if (mode === "invalid") expect(() => host.setReplyMentions(task.id, [refs[1]])).toThrow("核实")
+        else host.setReplyMentions(task.id, [])
+      }
+      return { state: "completed", result: "任务结果" }
+    })
+    enable(f.client)
+    const request = f.event(await f.binding(), "work-request", "请核对")
+    request.route.senderId = refs[0]
+    await f.service.receive(request)
+    const answer = () => f.client.submitReply.mock.calls.find(([r]) => r.message.content === "任务结果")?.[0].message
+    await eventually(() => !!answer())
+    expect(answer()).toEqual({ type: "text", content: "任务结果",
+      ...(mode === "automatic" ? { mentionMemberRefs: [refs[0]], mentionOriginEventId: "work-request" } : {}) })
+    expect(f.errors).toEqual([])
+  })
+
+  it("freezes a reviewed result's selection across restarts and never copies it to a later share", async () => {
+    const f = fixture(undefined, undefined, () => false)
+    enable(f.client)
+    const group = await f.binding()
+    const e = f.event(group, "review-event", "请核对账单")
+    e.route.senderId = refs[0]
+    await f.service.receive(e)
+    const parent = f.store.recentTasks().find(t => t.mockSource?.eventId)!
+    f.store.transition(parent.id, "running")
+    const { work, task } = f.store.createWork(
+      { botId: f.bot.id, operationId: "account", title: "核账", goal: "核账" },
+      { taskId: parent.id, key: "account", callId: "account" }
+    )
+    const execution = f.store.transition(task.id, "running")
+    f.store.im.setReplyMentions(execution, [refs[1]], ["王宁"])
+    f.store.transition(task.id, "completed")
+    const packet = { id: "review-report", botId: f.bot.id, workId: work.id, workThreadId: task.threadId,
+      incarnation: "original", requestTaskId: parent.id, executionTaskId: task.id, sourceCreatedAt: 1,
+      kind: "reported" as const, summary: "报告", attachments: [] }
+    const im = new BotStore(f.db).im
+    const proof = parent.mockSource!
+    im.publishGroupPacket(packet, proof, "@王宁 核账完成", "request")
+    im.publishGroupPacket(packet, proof, "@王宁 核账完成", "request")
+    im.publishGroupPacket({ ...packet, id: "manual" }, proof, "手动分享")
+    await eventually(() => f.client.submitReply.mock.calls.length >= 2)
+    expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
+      { type: "text", content: "核账完成", mentionMemberRefs: [refs[1]] },
+      { type: "text", content: "手动分享" }
+    ])
   })
 
   it("keeps the wire identity of a pre-upgrade queued mention", async () => {
     const body = "## 原始标题\n\n**正文**"
-    const f = fixture(async (task, host) => {
-      host.publishGroupMessage(task.id, "existing", body, undefined, "zhaohu", refs)
-      f.db.run("UPDATE bot_im_outbox SET mention_refs_json=? WHERE delivery_kind GLOB 'mention:*'",
-        [JSON.stringify({ mentionMemberRefs: refs })])
-      host.publishGroupMessage(task.id, "existing", body, undefined, "zhaohu", refs)
+    const f = fixture(async task => {
+      const source = task.mockSource!
+      f.db.run(`INSERT INTO bot_im_outbox
+        (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,text,state,created_at,delivery_kind,mention_refs_json)
+        VALUES (?,?,?,?,?,?,?,?,'pending',?,'mention:legacy',?)`,
+        ["im-mention-legacy", task.botId, source.bindingId, source.grantVersion, source.conversationId,
+          source.messageId!, task.id, body, Date.now(), JSON.stringify({ mentionMemberRefs: refs })])
       return { state: "completed", result: "已入队" }
     })
     enable(f.client)
@@ -5883,10 +6155,11 @@ describe("Zhaohu member mentions", () => {
   })
 
   it.each(["unknown", "blocked"])("withholds the card when the native @ is %s", async state => {
-    const body = "## 待确认\n\n**正文**"
+    const body = "## 请看 /tmp/private/report.pdf\n\n**正文**"
     const f = fixture(async (task, host) => {
-      host.publishGroupMessage(task.id, "notify", body, undefined, "zhaohu", refs, "请看 /tmp/private/report.pdf")
-      return { state: "completed", result: "正常回复" }
+      await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+      host.setReplyMentions(task.id, refs)
+      return { state: "completed", result: body }
     })
     enable(f.client)
     f.client.supportsMarkdownReplies.mockReturnValue(true)
@@ -5896,13 +6169,13 @@ describe("Zhaohu member mentions", () => {
     }))
     const group = await f.binding()
     await f.service.receive(f.event(group, "withhold", "通知"))
-    await eventually(() => f.client.submitReply.mock.calls.length >= 2)
-    const entry = f.service.history(f.bot.id, group.id).items.find(item => item.text === body)
+    const record = () => f.service.history(f.bot.id, group.id).items.find(item => item.text === body)
+    await eventually(() => record()?.state === state)
+    const entry = record()
     expect(entry?.state).toBe(state)
     expect(entry?.canRetryText).not.toBe(true)
     expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
-      { type: "text", content: "请看 report.pdf", mentionMemberRefs: refs },
-      { type: "markdown", content: "正常回复" }
+      { type: "text", content: "请看 report.pdf", mentionMemberRefs: refs }
     ])
   })
 
@@ -5927,10 +6200,9 @@ describe("Zhaohu member mentions", () => {
   it.each(["rejected", "reconnect"])("resumes only the remaining card after the reminder was accepted (%s)", async failure => {
     const body = "## 待确认\n\n- 项目甲\n- 项目乙"
     const f = fixture(async (task, host) => {
-      const publish = (lead: string) => host.publishGroupMessage(task.id, "one", body, undefined, "zhaohu", refs, lead)
-      publish("请确认")
-      expect(() => publish("提醒已变更")).toThrow("另一条")
-      return { state: "completed", result: "正常回复" }
+      await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+      host.setReplyMentions(task.id, refs)
+      return { state: "completed", result: body }
     })
     enable(f.client)
     f.client.supportsMarkdownReplies.mockReturnValue(true)
@@ -5977,11 +6249,14 @@ describe("Zhaohu member mentions", () => {
         await expect(host.searchGroupMembers(task.id, other, "", 0)).rejects.toThrow("当前招乎群")
         expect(() => host.publishGroupMessage(task.id, "other", "消息", other, "zhaohu", refs)).toThrow("当前招乎群")
       }
-      const send = createBotGroupMessageTool(task, () => host, signal, () => {}, here)
-      const args = { content: "请核对", mentionMemberRefs: [refs[1]], ...(here ? {} : { groupId: destination, groupSource: "zhaohu" as const }) }
-      const call = { type: "tool_call" as const, id: "send", name: send.name, args }
-      for (let i = 0; i < 2; i++) posted.push((await send.invoke(call)).content)
-      return { state: "completed", result: "已提交提醒" }
+      const publish = here
+        ? () => createBotSetReplyMentionsTool(task, () => host, signal).invoke({ mentionMemberRefs: [refs[1]] })
+        : () => createBotGroupMessageTool(task, () => host, signal, () => {}).invoke({
+            type: "tool_call", id: "send", name: "bot_send_message",
+            args: { content: "请核对", mentionMemberRefs: [refs[1]], groupId: destination, groupSource: "zhaohu" }
+          })
+      for (let i = 0; i < 2; i++) posted.push(await publish())
+      return { state: "completed", result: here ? "请核对" : "已提交提醒" }
     })
     const dir = enable(f.client)
     f.client.supportsMarkdownReplies.mockReturnValue(true)

@@ -131,7 +131,7 @@ import type { BotDesktopOperationQuery } from "./desktop-operation"
 import { BotFeatureTurns } from "./feature-turns"
 import { workFeatureOwnerId, type FeatureScope } from "./feature-store"
 import type { WorkflowRunReference } from "../agent/workflow/run-manager"
-import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isImWorkReply, isRetryableNotificationTerminal, needsPendingCommitToSteer } from "./continuation"
+import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isImGroupReplyInput, isImWorkReply, isRetryableNotificationTerminal, needsPendingCommitToSteer } from "./continuation"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
 import type { BotSkillSelection } from "../../shared/bots/skill-selection"
 import type { BackgroundCommandLifecycle } from "../agent/background-command-lifecycle"
@@ -352,6 +352,7 @@ export class LocalBotHost {
       acceptedSubmissions?: Map<string, BotWorkAcceptance>
       groupUpdateReviews?: Map<string, Promise<void>>
       lastGroupUpdate?: string
+      replyContext?: { source: BotTask["mockSource"]; candidates: Map<string, string[]> }
       reportedDeadlineForWait?: boolean
       boardFiles?: BotBoardAttachment[]
       boardDelivered?: true
@@ -3751,21 +3752,59 @@ export class LocalBotHost {
           !["user", "mock", "work", "schedule"].includes(task.origin.kind) ||
           (task.workId && this.store.imGateway.publicationMode(proof.bindingId) === "manual"))
         throw new BotError("CONFLICT", "只能在已授权的当前招乎群中选择成员。")
-      return { task, id: proof.bindingId, current: true }
+      // Keep the original delivery grant. The instruction and its directory proofs
+      // can change independently when a new user input joins the physical run.
+      const reply = run.replyContext ??= { source: task.mockSource, candidates: new Map<string, string[]>() }
+      return { task, id: proof.bindingId, current: true, reply }
     }
     if (!groupId || !this.groupTargets(taskId).some(group =>
       group.source === "zhaohu" && group.available && group.id === groupId))
       throw new BotError("CONFLICT", "请选择已连接的招乎群。")
-    return { task, id: groupId, current: false }
+    return { task, id: groupId, current: false, reply: undefined }
   }
 
   async searchGroupMembers(taskId: string, groupId: string | undefined, keyword: string, offset: number) {
     const members = botInteractionRoutes.members
     if (!members?.supported()) throw new BotError("CONFLICT", IM_GROUP_MENTIONS_UNAVAILABLE)
-    const { id } = this.mentionDestination(taskId, groupId)
+    const { id, reply } = this.mentionDestination(taskId, groupId)
     const page = await members.search(id, keyword, offset)
-    this.mentionDestination(taskId, id)
-    return page
+    const target = this.mentionDestination(taskId, id)
+    if (target.reply !== reply) throw new BotError("CONFLICT", "本轮指令已变化，请重新查询群成员。")
+    if (!reply) return page
+    for (const { memberRef, name, nickname } of page.members)
+      reply.candidates.set(memberRef, nickname ? [name, nickname] : [name])
+    const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
+    return !sender ? page : { ...page, members: page.members.map(member =>
+      member.memberRef === sender ? { ...member, isSender: true } : member) }
+  }
+
+  /** Selection only. The completed reply or its reviewed work result owns delivery. */
+  setReplyMentions(taskId: string, refs?: string[], includeSender = false): number {
+    const { task, reply } = this.mentionDestination(taskId)
+    if (!reply || botTaskGroupId(task) || (task.threadContext?.mode === "reuse_bot_thread" && !task.workId))
+      throw new BotError("CONFLICT", "请在当前招乎群会话中设置提醒。")
+    const { candidates } = reply
+    let selected: string[] = []
+    try {
+      if (typeof includeSender !== "boolean" ||
+          (refs === undefined ? !includeSender : !Array.isArray(refs) || (refs.length > 0 && !validMentionRefs(refs))))
+        throw new BotError("INVALID_INPUT", "请选择有效且不重复的招乎群成员。")
+      if (refs?.some(ref => !candidates.has(ref)))
+        throw new BotError("INVALID_INPUT", "请先使用 bot_search_group_members 在本群核实提醒对象。")
+      const recipients = new Set(refs)
+      if (includeSender) {
+        const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
+        if (!sender) throw new BotError("CONFLICT", "本轮没有可核实的招乎发信人。")
+        recipients.add(sender)
+      }
+      const verified = [...recipients]
+      if (verified.length) this.checkGroupMentions(verified)
+      selected = verified
+    } finally {
+      // One authoritative replacement. A rejected input leaves no prior or partial selection.
+      this.store.im.setReplyMentions(task, selected, selected.flatMap(ref => candidates.get(ref) ?? []))
+    }
+    return selected.length
   }
 
   publishGroupMessage(taskId: string, callId: string, text: string, targetGroupId?: string, source: "app" | "zhaohu" = "app", mentionMemberRefs?: string[], mentionText?: string) {
@@ -3780,12 +3819,8 @@ export class LocalBotHost {
       if (source !== "zhaohu") throw new BotError("INVALID_INPUT", "仅招乎群支持 @ 招乎成员。")
       this.checkGroupMentions(mentionMemberRefs)
       mention = { mentionMemberRefs, ...(mentionText ? { mentionText: mentionText.trim() } : {}) }
-      const target = this.mentionDestination(taskId, targetGroupId)
-      if (target.current) {
-        const receipt = this.store.im.publishMention(target.task, callId, text, mention)
-        this.changed()
-        return receipt
-      }
+      if (this.mentionDestination(taskId, targetGroupId).current)
+        throw new BotError("CONFLICT", "当前群的提醒只能设置在本轮回复上。")
     }
     if (source === "zhaohu") {
       if (!targetGroupId) throw new BotError("INVALID_INPUT", "请选择交办的招乎群")
@@ -4801,6 +4836,7 @@ export class LocalBotHost {
         if (!stillAllowed()) return false
         if (this.store.getTask(task.id).state !== "queued") return false
         if (!this.store.injectIntoRun(task.id, run.task.id)) return false
+        if (isImGroupReplyInput(task)) run.replyContext = { source: task.mockSource, candidates: new Map() }
         if (run.task.workId && (task.origin.kind === "user" || task.origin.kind === "work")) {
           run.boardOutcome = run.updateNote = run.boardComment = undefined
         }

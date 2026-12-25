@@ -81,6 +81,8 @@ export interface BotMockOutbox {
   mentionMemberRefs?: string[]
   /** Only new, explicit Bot posts opt in. Previously queued payloads keep their wire identity. */
   nativeAt?: true
+  /** Display aliases matched to this reply's selected references, never used for routing. */
+  replyLabels?: string[]
   mentionText?: string
   mentionOriginEventId?: string
   fromApp?: true

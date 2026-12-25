@@ -162,7 +162,7 @@ import {
   type GroupDiscussion
 } from "./group-discussion"
 import { createBotAppearance } from "../../shared/bots/appearance"
-import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, type BotStoppedTaskContext } from "./continuation"
+import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isImGroupReplyInput, type BotStoppedTaskContext } from "./continuation"
 import { namesWorkForDeletion, type BotDesktopOperationBinding, type BotDesktopOperationQuery, type BotDesktopOperationTarget } from "./desktop-operation"
 import type { WorkBrowserTab } from "./browser-page-release"
 import { botContinuationTaskId } from "../../shared/bots/task-continuation"
@@ -817,6 +817,8 @@ export class BotStore {
       // conversation: a new request on an old thread uses the new tool.
       if (!columns.some(column => column.name === "work_update_version"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN work_update_version INTEGER")
+      if (!columns.some(column => column.name === "im_reply_mentions_json"))
+        db.run("ALTER TABLE bot_tasks ADD COLUMN im_reply_mentions_json TEXT")
       if (!columns.some(column => column.name === "pending_work_update_json"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN pending_work_update_json TEXT")
       if (!columns.some((column) => column.name === "continuation_files_json"))
@@ -10329,6 +10331,7 @@ export class BotStore {
         "UPDATE bot_tasks SET state='running', injected_into=?, updated_at=? WHERE id=?",
         [parentId, this.now(), id]
       )
+      if (isImGroupReplyInput(child)) this.im.resetReplyMentions(parentId)
       const prepared = this.preparedReviewInput(child.id, true)
       if (prepared !== undefined) this.supersedeUnpublishedWorkResults(this.getTask(child.id), prepared)
       if (source.workId && (child.origin.kind === "user" || child.origin.kind === "work"))

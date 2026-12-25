@@ -32,6 +32,13 @@ export function isWorkUserRevision(task: BotTask): boolean {
   )
 }
 
+/** Only accepted user input, never collaborator feedback, owns the next group reply. */
+export function isImGroupReplyInput(task: BotTask): boolean {
+  const route = task.mockSource ?? task.origin.groupReplySource
+  return route?.transport === "im" && !route.personal &&
+    (task.origin.kind === "user" || isWorkUserRevision(task))
+}
+
 /** Separate IM events and locally selected skills normally keep their own turn. */
 export function needsPendingCommitToSteer(source: BotTask, incoming: BotTask): boolean {
   return Boolean(

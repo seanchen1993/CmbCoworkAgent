@@ -179,18 +179,18 @@ export function botDispatchFeedback(
   }
 }
 
+/** A receipt ends the turn only when the host has no other reply to deliver. */
+export type BotDispatchFeedbackHandler = (feedback: BotDispatchFeedback | undefined) => void | "continue"
+
 /** After the steer queue, before the next model call. No synthetic hidden assistant turn. */
-export function createBotDispatchFeedbackMiddleware(
-  onFeedback: (feedback: BotDispatchFeedback | undefined) => void
-) {
+export function createBotDispatchFeedbackMiddleware(onFeedback: BotDispatchFeedbackHandler) {
   return createMiddleware({
     name: "botDispatchFeedback",
     beforeModel: {
       canJumpTo: ["end"],
       hook: (state) => {
         const feedback = botDispatchFeedback(state.messages)
-        onFeedback(feedback)
-        if (!feedback) return undefined
+        if (onFeedback(feedback) === "continue" || !feedback) return undefined
         return {
           ...(!feedback.hadOpening || feedback.followup
             ? {

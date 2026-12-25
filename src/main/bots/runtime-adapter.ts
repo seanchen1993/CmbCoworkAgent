@@ -120,7 +120,7 @@ import { isBotGroupPass } from "../../shared/bots/group-discussion"
 import { withCheckpointer, hasPendingApprovalForRuntimeThread } from "../agent/runtime"
 import { botContinuationMessageId, canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isWorkUserRevision, isImWorkReply, needsPendingCommitToSteer } from "./continuation"
 import { mergeBotDeliveryFiles, parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
-import { createBotGroupDeliveryCheck, createBotGroupMessageTool, createBotGroupListTool, createGroupMemberSearchTool, createGroupInputReader } from "./group-delivery"
+import { createBotGroupDeliveryCheck, createBotGroupMessageTool, createBotSetReplyMentionsTool, createBotGroupListTool, createGroupMemberSearchTool, createGroupInputReader } from "./group-delivery"
 import { createBotIntroductionDeliveryCheck } from "./introduction-delivery"
 import { verifyWorkConversationThread } from "./conversation-link-authority"
 import { localBotWorkspaces } from "./workspace"
@@ -1415,7 +1415,7 @@ export function createLocalBotRunPort(
             ["user", "mock", "work", "schedule"].includes(task.origin.kind) &&
             (!task.workId || host.imGateway.publicationMode(mentionSource.bindingId) !== "manual")
               ? [createGroupMemberSearchTool(task, getHost, signal, true),
-                 createBotGroupMessageTool(task, getHost, signal, () => {}, true)]
+                 createBotSetReplyMentionsTool(task, getHost, signal)]
               : []
           const sharedMainTools = sharedMain
             ? [
@@ -2476,8 +2476,13 @@ export function createLocalBotRunPort(
                 foregroundWorkBudget,
                 openingReplyReminder: isBotMainUserTurn(task) && !selectedMainBotSkill(task),
                 onBotDispatchFeedback: isBotMainUserTurn(task) ? (feedback) => {
+                  // A successful handoff does not satisfy an addressed reply. Only the
+                  // actual public answer can consume its recipients, never an opening.
+                  if (feedback && groupMentionTools.length && host.imChannel.hasReplySelection(task.id))
+                    return "continue"
                   dispatchAcknowledged = Boolean(feedback && !feedback.followup)
                   if (feedback) finalText = feedback.followup || feedback.acknowledgement
+                  return undefined
                 } : undefined,
                 checkFinalDelivery: groupId
                   ? createBotGroupDeliveryCheck(task, peerDeliveryPosted, peerResultOwner)
