@@ -2732,9 +2732,9 @@ describe("Bot control state", () => {
       expectedVersion: db.getWork(bot.id, work.id).version
     })
     let release!: () => void
-    const errors = vi.fn()
+    const errors = vi.fn(), attempted: string[] = []
     const host = new LocalBotHost(db, {
-      acquire: () => null, onAvailable: () => () => {},
+      acquire: (_bot, task) => { attempted.push(task.id); return null }, onAvailable: () => () => {},
       recover: async ([id], signal) => {
         if (id === child.threadId) await new Promise<void>(resolve => {
           release = resolve
@@ -2747,9 +2747,167 @@ describe("Bot control state", () => {
     expect(db.getTask(second.task.id).state).toBe("queued")
     expect(db.getWork(bot.id, first.work.id).userControl?.settling).toBe(true)
     expect(db.getTask(child.id).state).toBe("queued")
+    expect(attempted).not.toContain(child.id)
     release()
     await vi.waitFor(() => expect(db.getWork(bot.id, first.work.id).userControl?.settling).toBe(false))
     expect(db.getTask(child.id).state).toBe("cancelled")
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])("fences stopped peers across failed recovery and resource changes (persisted=%s)", async persisted => {
+    const db = store(), bot = db.create(input), peer = db.create({ ...input, name: "Peer" })
+    const assign = (key: string) => {
+      const { work, task } = db.createWork({ botId: bot.id, operationId: key, title: key, goal: "Review" })
+      db.transition(task.id, "running")
+      const child = db.delegate(task.id, peer.id, "Review", key)
+      db.settle(task.id, "completed", null)
+      return { work, child }
+    }
+    const { work, child } = assign("first"), other = assign("other").child
+    expect(other.threadId).toBe(child.threadId)
+    const stop = { botId: bot.id, workId: work.id, action: "stop_and_take" as const, operationId: "stop",
+      expectedVersion: db.getWork(bot.id, work.id).version }
+    if (persisted) db.changeWorkControl(stop)
+    let available = false, broken = true, wake!: () => void
+    const errors = vi.fn(), attempted: string[] = [], executed: string[] = []
+    const host = new LocalBotHost(db, {
+      onAvailable: listener => { wake = listener; return () => {} },
+      recover: async ([id]) => {
+        if (id === child.threadId && broken) throw new Error("worker recovery failed")
+      },
+      acquire: (_bot, task) => {
+        if (task.threadId !== child.threadId) return null
+        attempted.push(task.id)
+        if (!available) return null
+        return { release() {}, async execute() { executed.push(task.id); return { state: "completed" } } }
+      }
+    }, Infinity, errors)
+    hosts.push(host)
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1))
+    if (!persisted) {
+      expect(attempted).toContain(child.id)
+      attempted.length = 0
+      host.changeWorkControl(stop)
+      await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(2))
+    }
+    expect(db.nextQueued([bot.threadId])?.id).toBe(other.id)
+    expect(db.workDispatchToken(child.id)).toBeNull()
+    const pending = host.workControlPending(bot.id, work.id)
+    const returning = { ...stop, action: "return" as const, operationId: "return", expectedVersion: pending.version,
+      confirmedTaskIds: pending.items.map(item => item.taskId) }
+    expect(() => host.changeWorkControl(returning)).toThrow("正在停止")
+    available = true
+    wake()
+    await vi.waitFor(() => expect(db.getTask(other.id).state).toBe("completed"))
+    expect(attempted).not.toContain(child.id)
+    expect(executed).toEqual([other.id])
+    expect(db.getTask(child.id).state).toBe("queued")
+    expect(db.getWork(bot.id, work.id).userControl?.stopping).toBe(true)
+    const original = db.workControlStops()
+    const retry = persisted ? stop : { ...stop, operationId: "retry", expectedVersion: pending.version }
+    broken = false
+    expect(host.changeWorkControl(retry).version).toBe(pending.version)
+    expect(db.workControlStops()).toEqual(original)
+    await vi.waitFor(() => expect(db.getWork(bot.id, work.id).userControl?.settling).toBe(false))
+    expect(db.getTask(child.id).state).toBe("cancelled")
+    expect(executed).toEqual([other.id])
+    expect(errors).toHaveBeenCalledTimes(persisted ? 1 : 2)
+    const settled = host.changeWorkControl(retry)
+    expect(host.changeWorkControl({ ...returning, expectedVersion: settled.version }).userControl).toBeUndefined()
+    expect(() => host.changeWorkControl(retry)).toThrow("状态后来已变化")
+  })
+
+  it("revokes the live run immediately but waits for recovery to clean up workflows and late callbacks", async () => {
+    const db = store(), bot = db.create(input)
+    const { work, task } = db.createWork({ botId: bot.id, operationId: "live", title: "Live", goal: "Review" })
+    const workflow = { threadId: work.threadId, runId: "check", workspacePath: "/synthetic", startedAt: "2026-10-01T00:00:00Z" }
+    const errors = vi.fn(), cleanup = vi.fn(async () => {}), attempted: string[] = []
+    let release!: () => void, live!: AbortSignal
+    const host = new LocalBotHost(db, {
+      onAvailable: () => () => {}, cancelWorkflowInstances: cleanup,
+      recover: async ([id], signal) => {
+        if (id === work.threadId) await new Promise<void>(resolve => {
+          release = resolve
+          signal.addEventListener("abort", release, { once: true })
+        })
+      },
+      acquire: (_bot, queued) => {
+        attempted.push(queued.id)
+        if (queued.id !== task.id) return null
+        return { release() {}, async execute(signal) {
+          live = signal
+          await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+          return { state: "completed" }
+        } }
+      }
+    }, Infinity, errors)
+    hosts.push(host)
+    await vi.waitFor(() => expect(live).toBeDefined())
+    host.acceptWorkflow(task.id, workflow)
+    host.changeWorkControl({ botId: bot.id, workId: work.id, action: "stop_and_take", operationId: "stop-live",
+      expectedVersion: db.getWork(bot.id, work.id).version })
+    expect(live.aborted).toBe(true)
+    const notice = host.enqueueNotification(bot.id, work.threadId, "coordinator", "late", "Result")!
+    await vi.waitFor(() => expect(db.getTask(task.id).state).toBe("cancelled"))
+    expect(db.getTask(notice.id).state).toBe("queued")
+    expect(attempted).not.toContain(notice.id)
+    expect(cleanup).not.toHaveBeenCalled()
+    release()
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(1))
+    expect(db.getTask(notice.id).state).toBe("cancelled")
+    expect(db.getWork(bot.id, work.id).userControl?.stopping).toBe(true)
+    const frozen = db.workControlStops()
+    host.changeWorkControl({ botId: bot.id, workId: work.id, action: "stop_and_take", operationId: "retry-cleanup",
+      expectedVersion: db.getWork(bot.id, work.id).version })
+    expect(db.workControlStops()).toEqual(frozen)
+    const later = host.enqueueNotification(bot.id, work.threadId, "coordinator", "later", "Next result")!
+    await vi.waitFor(() => expect(db.getTask(later.id).state).toBe("cancelled"))
+    expect(attempted).not.toContain(later.id)
+    expect(cleanup).toHaveBeenCalledTimes(1)
+    host.retireWorkflow(workflow)
+    await vi.waitFor(() => expect(db.getWork(bot.id, work.id).userControl?.settling).toBe(false))
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])("withdraws a confirmation still in the outbox on stop and keeps the draft (restart=%s)", async restart => {
+    const db = store(), bot = db.create(input)
+    const parent = db.enqueue({ botId: bot.id, requestId: "request", message: "Prepare the requested report" })
+    db.transition(parent.id, "running")
+    db.recordPreparedInput(parent.id, parent.message)
+    const { task, work } = db.createWork({ botId: bot.id, operationId: "report", title: "Report", goal: "Deliver report" },
+      { taskId: parent.id, callId: "report", key: "report", delivery: { confirmBeforeSending: true } })
+    db.transition(parent.id, "completed")
+    db.transition(task.id, "running")
+    db.recordPreparedInput(task.id, task.message)
+    expect(db.armWorkResultReview(task.id, "incarnation", false, true)).toBe(true)
+    db.settle(task.id, "completed", null, "Initial draft")
+    db.flushReplies()
+    const review = db.recentTasks().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === "review")!
+    db.transition(review.id, "running")
+    const commit = () => db.commitWorkResultReview(review.id, null, [], [], undefined, { messageId: "draft", finalText: "Draft" })
+    const receipt = commit()
+    expect(receipt).toMatchObject({ state: "publish", publication: { summary: "Draft" } })
+    db.settle(review.id, "completed", null)
+    const confirmation = () => db.recentTasks().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === "confirm")
+    expect(confirmation()).toBeUndefined()
+    const stop = { botId: bot.id, workId: work.id, action: "stop_and_take" as const, operationId: "stop",
+      expectedVersion: db.getWork(bot.id, work.id).version }
+    if (restart) db.changeWorkControl(stop)
+    const errors = vi.fn(), acquire = vi.fn(() => null)
+    const host = new LocalBotHost(db, {
+      onAvailable: () => () => {}, acquire, ...(restart ? { recover: async () => {} } : {})
+    }, Infinity, errors)
+    hosts.push(host)
+    if (!restart) expect(host.changeWorkControl(stop).userControl?.stopping).toBe(true)
+    await vi.waitFor(() => expect(confirmation()?.state).toBe("cancelled"))
+    expect(db.getWork(bot.id, work.id).userControl?.settling).toBe(false)
+    expect(db.pendingWorkFamily(bot.id, work.id)).toEqual([])
+    expect(db.pendingResultConfirmation(confirmation()!.id)).toBeUndefined()
+    expect(() => db.resolveResultConfirmation(confirmation()!.id, true)).toThrow("已变化")
+    expect(commit()).toEqual(receipt)
+    db.flushReplies()
+    expect(db.recentTasks().some(t => t.origin.kind === "work_result" && t.origin.review?.phase === "publish")).toBe(false)
+    expect(acquire).not.toHaveBeenCalled()
     expect(errors).not.toHaveBeenCalled()
   })
 

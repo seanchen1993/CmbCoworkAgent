@@ -607,6 +607,77 @@ describe("Bot browser ownership and control", () => {
     }
   })
 
+  it("releases each rejected upload immediately but keeps a successful attachment after a failed observation", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const action = { action: "upload" as const, pageId, name: "Upload", fileId: "upload.txt" }
+    writeFileSync(join(directory, action.fileId), "original")
+    const page = context.entries[0]
+    page.fileInputs.mockRejectedValueOnce(new Error("observation failed"))
+    await expect(service.act("a", action, signal())).rejects.toThrow("observation failed")
+    const [attached] = page.setInputFiles.mock.calls[0]
+    page.setInputFiles.mockRejectedValue(new Error("not a file input"))
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await expect(service.act("a", action, signal())).rejects.toThrow("not a file input")
+      expect(existsSync(page.setInputFiles.mock.calls.at(-1)![0])).toBe(false)
+    }
+    expect(readFileSync(attached, "utf8")).toBe("original")
+    await page.close()
+    await vi.waitFor(() => expect(existsSync(attached)).toBe(false))
+  })
+
+  it.each(["resolve", "reject"] as const)("keeps an upload pending through a dialog until native %s", async outcome => {
+    service = new BotBrowserService(launch, () => directory)
+    await service.act("a", { action: "observe" }, signal())
+    const page = context.entries[0], finish = Promise.withResolvers<void>()
+    const dialog = { type: () => "confirm", message: () => "Continue?" }
+    page.setInputFiles.mockImplementationOnce(async () => {
+      page.emit("dialog", dialog)
+      await finish.promise
+    })
+    const file = join(directory, "upload.txt")
+    writeFileSync(file, "original")
+    const result = JSON.parse(await service.act("a", { action: "upload", name: "Upload", fileId: file }, signal()))
+    expect(result.dialog.message).toBe("Continue?")
+    expect(result.upload).toBeUndefined()
+    const snapshot = expectUploadSnapshot(page, file)
+    page.emit("dialogclosed", dialog)
+    if (outcome === "reject") finish.reject(new Error("not attached"))
+    else {
+      finish.resolve()
+      await new Promise<void>(done => setImmediate(done))
+      expect(readFileSync(snapshot, "utf8")).toBe("original")
+      await page.close()
+    }
+    await vi.waitFor(() => expect(existsSync(snapshot)).toBe(false))
+  })
+
+  it("waits for the real upload to settle after cancellation closes the page", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    await service.act("a", { action: "observe" }, signal())
+    const page = context.entries[0], started = deferred(), finish = deferred()
+    const controller = new AbortController()
+    const file = join(directory, "upload.txt")
+    writeFileSync(file, "original")
+    page.setInputFiles.mockImplementationOnce(async () => {
+      started.resolve()
+      await finish.promise
+    })
+    const action = service.act("a", { action: "upload", name: "Upload", fileId: file }, controller.signal)
+    await started.promise
+    const snapshot = expectUploadSnapshot(page, file)
+    try {
+      controller.abort(new Error("cancel upload"))
+      await expect(action).rejects.toThrow("cancel upload")
+      expect(page.closed).toBe(true)
+      await service.close()
+      expect(readFileSync(snapshot, "utf8")).toBe("original")
+    } finally {
+      finish.resolve()
+    }
+    await vi.waitFor(() => expect(existsSync(snapshot)).toBe(false))
+  })
+
   it("pins an implicit upload target through a same-URL reload while waiting to resolve the page", async () => {
     service = new BotBrowserService(launch, () => directory)
     const action = { action: "upload" as const, name: "Upload", fileId: "upload.txt" }
@@ -862,6 +933,41 @@ describe("Bot browser ownership and control", () => {
       expect(launch).toHaveBeenCalledTimes(2)
     } finally {
       stale.resolve(old)
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(["takeover", "idle"] as const)("keeps a singleton launch after the only waiter cancels until %s", async next => {
+    const engine = await launch() as BotBrowserEngine
+    const close = vi.spyOn(engine, "close")
+    const ready = deferred()
+    launch.mockClear().mockImplementationOnce(async () => { await ready.promise; return engine })
+      .mockRejectedValueOnce(new Error("native singleton still held"))
+    const controller = new AbortController()
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const first = service.act("a", { action: "observe" }, controller.signal)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(launch).toHaveBeenCalledOnce()
+      controller.abort(new Error("cancelled startup"))
+      await expect(first).rejects.toThrow("cancelled startup")
+      const taking = next === "takeover" ? service.takeOver("b") : undefined
+      ready.resolve()
+      await taking
+      await vi.advanceTimersByTimeAsync(29_999)
+      expect(close).not.toHaveBeenCalled()
+      expect(launch).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(1)
+      if (next === "takeover") {
+        expect((await service.preview("b")).control).toBe("human")
+        expect(context.entries).toHaveLength(1)
+        expect(close).not.toHaveBeenCalled()
+      } else {
+        expect(context.entries).toHaveLength(0)
+        expect(close).toHaveBeenCalledOnce()
+      }
+    } finally {
+      ready.resolve()
       vi.useRealTimers()
     }
   })
@@ -1764,6 +1870,76 @@ describe("Bot browser ownership and control", () => {
     await service.giveBack(scope, current.generation)
   })
 
+  it.each(["first close", "retry"] as const)("allows rejoin while a revoked page stalls on its %s", async phase => {
+    const scope = botGroupBrowserScope("room", "a")
+    await service.takeOver(scope)
+    const old = context.entries[0], finish = deferred()
+    const close = vi.spyOn(old, "close")
+    if (phase === "retry") close.mockRejectedValueOnce(new Error("initial failure"))
+    close.mockReturnValueOnce(finish.promise)
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const remove = () => service.removeGroupMember("room", "a")
+      if (phase === "retry") {
+        await expect(remove()).rejects.toThrow("initial failure")
+        await service.takeOver(scope)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(close).toHaveBeenCalledTimes(2)
+      }
+      const removing = Promise.allSettled([remove()])
+      await vi.advanceTimersByTimeAsync(0)
+      const taking = Promise.allSettled([service.takeOver(scope)])
+      await vi.advanceTimersByTimeAsync(0)
+      const current = await service.preview(scope)
+      expect(current.control).toBe("human")
+      expect(await taking).toMatchObject([{ status: "fulfilled" }])
+      expect(current.pages).toHaveLength(1)
+      expect(context.entries.at(-1)!.closed).toBe(false)
+      if (phase === "retry") expect(context.entries[1].closed).toBe(true)
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(await removing).toMatchObject([{ status: "rejected", reason: { message: expect.stringContaining("关闭超时") } }])
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(close).toHaveBeenCalledTimes(phase === "retry" ? 2 : 1)
+      close.mockRestore()
+      await old.close()
+      finish.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(await service.preview(scope)).toMatchObject({ control: "human", pageId: current.pageId, generation: current.generation })
+      await service.giveBack(scope, current.generation)
+    } finally {
+      finish.resolve()
+      close.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it("confirms deletion only after a stalled close is resolved by the engine for the exact revoked page", async () => {
+    const scope = "work-stalled--a"
+    await service.takeOver(scope)
+    const engine = await launch.mock.results[0].value as BotBrowserEngine
+    const old = context.entries[0], finish = deferred()
+    vi.spyOn(old, "close").mockReturnValueOnce(finish.promise)
+    engine.destroyRevokedPage = vi.fn(() => true)
+    const deleted = vi.fn()
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const removing = service.removeBot(scope).then(deleted)
+      await service.takeOver("peer")
+      await vi.advanceTimersByTimeAsync(4_999)
+      expect(deleted).not.toHaveBeenCalled()
+      expect(service.hasOpenPages(scope)).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(engine.destroyRevokedPage).toHaveBeenCalledExactlyOnceWith(old)
+      await removing
+      expect(service.hasOpenPages(scope)).toBe(false)
+      expect((await service.preview("peer")).control).toBe("human")
+      expect(context.entries[1].closed).toBe(false)
+    } finally {
+      finish.resolve()
+      vi.useRealTimers()
+    }
+  })
+
   it("cleans a cancelled in-flight creation before allowing a new member page and rejects its late popup", async () => {
     const engine = await launch()
     launch.mockResolvedValue(engine)
@@ -1924,18 +2100,112 @@ describe("Bot browser ownership and control", () => {
     expect((await service.preview("peer")).pageId).toBe(peer.pageId)
   })
 
-  it("retains a failed native close for cleanup retry without permanently retiring the member scope", async () => {
+  it("isolates a failed native close and supports immediate explicit cleanup retry", async () => {
     await service.takeOver("group-room--a")
     vi.spyOn(context.entries[0], "close").mockRejectedValueOnce(new Error("Synthetic close failure"))
     await expect(service.removeGroupMember("room", "a")).rejects.toThrow("Synthetic close failure")
     expect((await service.preview("group-room--a")).control).toBe("bot")
-    expect((await service.preview("group-room--a")).pages).toHaveLength(1)
+    expect((await service.preview("group-room--a")).pages).toHaveLength(0)
     await service.removeGroupMember("room", "a")
     expect(context.entries[0].closed).toBe(true)
     await service.takeOver("group-room--a")
     expect((await service.preview("group-room--a")).control).toBe("human")
     expect(context.entries[1].closed).toBe(false)
     await service.giveBack("group-room--a")
+  })
+
+  it("retries only the revoked page after rejoin, without exposing it to navigation, control or page limits", async () => {
+    const scope = botGroupBrowserScope("room", "a")
+    const { pageId } = JSON.parse(await service.act(scope, { action: "observe" }, signal()))
+    await service.act(scope, { action: "navigate", url: "https://example.test/other", newTab: true }, signal())
+    await service.takeOver(scope, pageId)
+    const [old, other] = context.entries
+    const close = vi.spyOn(old, "close").mockRejectedValueOnce(new Error("close failed"))
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      await expect(service.removeGroupMember("room", "a")).rejects.toThrow("close failed")
+      expect(other.closed).toBe(true)
+      expect(service.hasOpenPages(scope)).toBe(false)
+      expect(await service.preview(scope)).toMatchObject({ pages: [], pageId: null, control: "bot" })
+      const next = JSON.parse(await service.act(scope, { action: "observe" }, signal()))
+      expect(next.pageId).not.toBe(pageId)
+      const navigate = { action: "navigate" as const, url: "https://example.test/new" }
+      expect(JSON.parse(await service.act(scope, navigate, signal())).pageId).toBe(next.pageId)
+      expect(old.goto).not.toHaveBeenCalled()
+      await expect(service.act(scope, { action: "close", pageId }, signal())).rejects.toThrow("已关闭")
+      for (let index = 1; index < 6; index++)
+        await service.act(scope, { ...navigate, newTab: true }, signal())
+      await expect(service.act(scope, { ...navigate, newTab: true }, signal())).rejects.toThrow("上限")
+      await service.takeOver(scope)
+      const lease = await service.preview(scope)
+      expect(lease.pageId).toBe(next.pageId)
+      expect(lease.pages).toHaveLength(6)
+      await expect(service.operateAsHuman(scope, { action: "reload", pageId }, lease.generation)).rejects.toThrow("已关闭")
+      await expect(toolbar!(old, lease.generation, { action: "return" })).rejects.toThrow("控制权")
+      const popup = new TestPage(), cancel = vi.fn(async () => {}), dismiss = vi.fn(async () => {})
+      old.emit("popup", popup)
+      old.emit("download", { cancel })
+      old.emit("dialog", { type: () => "confirm", message: () => "Old", dismiss })
+      expect(popup.closed).toBe(true)
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(dismiss).toHaveBeenCalledOnce()
+      expect((await service.preview(scope)).dialogPending).toBe(false)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(close).toHaveBeenCalledTimes(2)
+      expect(old.closed).toBe(true)
+      expect(context.entries.slice(2).every(page => !page.closed)).toBe(true)
+      expect(await service.preview(scope)).toMatchObject({ pageId: next.pageId, control: "human", generation: lease.generation })
+      await service.giveBack(scope, lease.generation)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("counts revoked native pages toward the global limit until their exact close succeeds", async () => {
+    const scope = botGroupBrowserScope("room", "a")
+    await service.act(scope, { action: "observe" }, signal())
+    const close = vi.spyOn(context.entries[0], "close").mockRejectedValue(new Error("still open"))
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      await expect(service.removeGroupMember("room", "a")).rejects.toThrow("still open")
+      await Promise.all(Array.from({ length: 23 }, (_, i) => service.act(`other-${i}`, { action: "observe" }, signal())))
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(close.mock.calls.length).toBeGreaterThan(1)
+      await expect(service.act(scope, { action: "observe" }, signal())).rejects.toThrow("24")
+      close.mockRestore()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(context.entries[0].closed).toBe(true)
+      await service.act(scope, { action: "observe" }, signal())
+      expect(context.entries.filter(page => !page.closed)).toHaveLength(24)
+    } finally {
+      close.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it("cleans revoked uploads when quitting before a close retry even without a native close event", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    const scope = botGroupBrowserScope("room", "a")
+    await service.act(scope, { action: "observe" }, signal())
+    const file = join(directory, "upload.txt")
+    writeFileSync(file, "original")
+    await service.act(scope, { action: "upload", name: "Upload", fileId: file }, signal())
+    const old = context.entries[0]
+    const snapshot = expectUploadSnapshot(old, file)
+    const close = vi.spyOn(old, "close").mockRejectedValueOnce(new Error("close failed"))
+    const engine = await launch.mock.results[0].value as BotBrowserEngine
+    vi.spyOn(engine, "close").mockResolvedValue(undefined)
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      await expect(service.removeGroupMember("room", "a")).rejects.toThrow("close failed")
+      expect(existsSync(snapshot)).toBe(true)
+      await service.close()
+      expect(existsSync(snapshot)).toBe(false)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(close).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("publishes a downloaded file only after saving its complete contents", async () => {

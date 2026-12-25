@@ -95,6 +95,11 @@ interface OwnedPage {
   downloads: Array<{ file: string; state: "saving" | "saved" | "failed" }>
 }
 
+interface RevokedPage {
+  timer?: ReturnType<typeof setTimeout>
+  closing?: PromiseWithResolvers<void>
+}
+
 interface DeliveredPages {
   publicationId: string
   pages: OwnedPage[]
@@ -110,6 +115,7 @@ interface DeliveredPages {
 const MAX_OPEN_PAGES_PER_SCOPE = 6
 const MAX_OPEN_BOT_PAGES = 24
 const MAX_ACTION_WAITERS = 16
+const REVOKED_PAGE_CLOSE_TIMEOUT_MS = 5_000
 
 export type { BotBrowserFileLock } from "./browser-files"
 export interface BotBrowserHelp {
@@ -136,6 +142,8 @@ export class BotBrowserService {
   private readonly retiredBots = new Set<string>()
   private readonly retiredGroups = new Set<string>()
   private readonly pages = new Map<string, OwnedPage>()
+  // Revoked native pages count toward the global limit but cannot be selected.
+  private readonly revokedPages = new Map<OwnedPage, RevokedPage>()
   private lastPageOrder = 0
   private frameRevision = 0
   private tabCache?: { scope: string; tabs: WorkBrowserTab[] }
@@ -202,7 +210,13 @@ export class BotBrowserService {
   private readonly downloads = new Map<Download, { scope: string; controller: AbortController; done: Promise<void> }>()
   private readonly uploadCleanup = new Set<Promise<void>>()
 
-  private releaseUploads(entry: OwnedPage): void {
+  private releasePageResources(entry: OwnedPage): void {
+    const revoked = this.revokedPages.get(entry)
+    if (revoked) {
+      clearTimeout(revoked.timer)
+      this.revokedPages.delete(entry)
+      revoked.closing?.resolve()
+    }
     if (!entry.uploads) return
     for (const file of entry.uploads) {
       const cleanup = file.release()
@@ -383,6 +397,7 @@ export class BotBrowserService {
     this.context = undefined
     this.unconfirmed.clear()
     const release = Promise.resolve().then(() => engine.close()).finally(() => {
+      for (const entry of this.revokedPages.keys()) this.releasePageResources(entry)
       if (this.releasing === release) this.releasing = undefined
     })
     this.releasing = release
@@ -396,8 +411,9 @@ export class BotBrowserService {
     if (this.stopping) throw new BotError("STOPPING", "浏览器正在退出")
     if (this.context) return this.context
     if (this.starting && !this.starting.controller.signal.aborted) return waitForAbort(this.starting.context, signal)
-    // A shared launch expires even if new callers keep arriving. Cancelling
-    // one waiter must not stop an engine that is still needed by a peer.
+    // The native singleton outlives individual waiters. Even with no remaining
+    // waiters, keep a launch joinable until its deadline, then rely on idle
+    // release for an engine that started successfully without opening a page.
     const controller = new AbortController()
     const expiry = setTimeout(() => controller.abort(new BotError("CONFLICT", "浏览器启动超时")), BOT_PAGE_CREATION_TIMEOUT_MS)
     const pending = Promise.resolve().then(() => {
@@ -472,7 +488,7 @@ export class BotBrowserService {
         this.cancelIdleRelease()
         void this.releaseEngine().catch(() => {})
         for (const scope of this.delivered.keys()) this.forgetDelivery(scope)
-        for (const entry of this.pages.values()) this.releaseUploads(entry)
+        for (const entry of this.pages.values()) this.releasePageResources(entry)
         this.pages.clear()
         this.human = null
         this.cancelOpenings(() => true)
@@ -561,12 +577,12 @@ export class BotBrowserService {
           if (entry.pendingGet && entry.pendingGet === page.url()) entry.clicked = false
           entry.pendingGet = undefined
         }
-        if (entry.saved && !entry.restoring && frame === page.mainFrame() && page.url() !== entry.saved.url)
+        if (!entry.revoked && entry.saved && !entry.restoring && frame === page.mainFrame() && page.url() !== entry.saved.url)
           this.forgetTab(botId, entry.id)
       })
     }
     page.on("close", () => {
-      this.releaseUploads(entry)
+      this.releasePageResources(entry)
       if (this.pages.get(entry.id) !== entry) return
       if (entry.saved && !entry.retainOnClose && !this.stopping) {
         try { this.forgetTab(botId, entry.id) }
@@ -600,6 +616,10 @@ export class BotBrowserService {
       }
     })
     page.on("dialog", (dialog) => {
+      if (entry.revoked || this.pages.get(entry.id) !== entry) {
+        void dialog.dismiss().catch(() => {})
+        return
+      }
       // Only an alert has no decision. Keep the notice local to the originating tab.
       if (dialog.type() === "alert" && !this.human?.visiblePages.has(page)) {
         if (entry.alerts.length === 4) entry.alerts.shift()
@@ -630,7 +650,7 @@ export class BotBrowserService {
         entry.activeDownloads--
         this.downloads.delete(download)
         const delivery = this.delivered.get(botId)
-        if (delivery?.waitingForDownload) this.armDeliveredPages(botId, delivery, 0)
+        if (!entry.revoked && delivery?.waitingForDownload) this.armDeliveredPages(botId, delivery, 0)
         this.scheduleIdleRelease()
       })
       this.downloads.set(download, { scope: botId, controller, done: pending })
@@ -677,7 +697,8 @@ export class BotBrowserService {
     let message: string
     if (owned >= MAX_OPEN_PAGES_PER_SCOPE)
       message = `当前同时打开的网页已达上限（${MAX_OPEN_PAGES_PER_SCOPE} 个），请先关闭一个暂时不用的网页。`
-    else if (this.pages.size + this.opening.size >= MAX_OPEN_BOT_PAGES)
+    // A revoked tab still consumes a native slot, but never a new member's quota.
+    else if (this.pages.size + this.opening.size + this.revokedPages.size >= MAX_OPEN_BOT_PAGES)
       message = `所有 Bot 同时打开的网页已达上限（${MAX_OPEN_BOT_PAGES} 个），请先关闭一个暂时不用的网页。`
     else return
 
@@ -799,7 +820,6 @@ export class BotBrowserService {
     } finally {
       clearTimeout(timeout)
       this.opening.delete(controller)
-      if (!this.opening.size) this.starting?.controller.abort()
       this.scheduleIdleRelease()
     }
   }
@@ -1106,7 +1126,7 @@ export class BotBrowserService {
       throw error
     } finally {
       clearTimeout(timer)
-      if (upload && !upload.attached) await upload.release()
+      if (upload?.state === "prepared") await upload.release()
       this.activeOperations--
       this.scheduleIdleRelease()
     }
@@ -1244,15 +1264,26 @@ export class BotBrowserService {
           if ((await target.count()) !== 1)
             throw new BotError("CONFLICT", "文件选择控件不唯一，请重新观察")
           check()
-          await this.input(entry, () => {
+          await this.input(entry, async () => {
             check()
             verifyTarget(entry)
-            entry.uploads ??= new Set()
-            entry.uploads.add(file)
-            file.attached = true
-            return target.setInputFiles(file.path)
+            // A dialog or cancellation can return control before Chromium
+            // finishes. The actual input operation owns the path until then.
+            file.state = "attaching"
+            try {
+              await target.setInputFiles(file.path)
+              file.state = "attached"
+              upload = { filename: basename(file.path), state: "attached" }
+            } finally {
+              if (file.state !== "attached" || page.isClosed() ||
+                  (this.pages.get(entry.id) !== entry && !this.revokedPages.has(entry))) {
+                await file.release()
+              } else {
+                entry.uploads ??= new Set()
+                entry.uploads.add(file)
+              }
+            }
           })
-          upload = { filename: basename(file.path), state: "attached" }
         } else if (action.action === "navigate") {
           entry.automation.invalidate()
           await this.input(entry, () => page.goto(url!.href, { waitUntil: "domcontentloaded" }))
@@ -1503,7 +1534,10 @@ export class BotBrowserService {
   }
   /** Exact owner only. Unlink checks must not select a target, capture pixels, or open pages. */
   hasOpenPages(scope: string): boolean {
-    return this.firstOpenPage(scope) !== undefined
+    if (this.firstOpenPage(scope)) return true
+    // Permanent deletion must still see a native close pending cleanup.
+    return this.isRetired(scope) && [...this.revokedPages.keys()].some(entry =>
+      entry.botId === scope && !entry.page.isClosed())
   }
   private rememberViewed(entry: OwnedPage): void {
     for (const page of this.pages.values())
@@ -1866,14 +1900,50 @@ export class BotBrowserService {
     }
   }
 
+  private closeRevokedPage(entry: OwnedPage, delay = 1_000): Promise<void> {
+    const revoked = this.revokedPages.get(entry)
+    const engine = this.engine
+    if (!revoked || this.stopping || !engine) return Promise.resolve()
+    // Join even a timed-out close. Playwright can still be waiting for the
+    // close event, so only a real rejection permits a fresh native attempt.
+    if (revoked.closing) return revoked.closing.promise
+    clearTimeout(revoked.timer)
+    const closing = revoked.closing = Promise.withResolvers<void>()
+    revoked.timer = setTimeout(() => {
+      try {
+        if (entry.page.isClosed() || (engine === this.engine && engine.destroyRevokedPage?.(entry.page)))
+          this.releasePageResources(entry)
+        else closing.reject(new BotError("CONFLICT", "浏览器页面关闭超时，请稍后重试"))
+      } catch (error) {
+        closing.reject(error)
+      }
+    }, REVOKED_PAGE_CLOSE_TIMEOUT_MS)
+    revoked.timer.unref?.()
+    void Promise.resolve().then(() => {
+      if (!this.revokedPages.has(entry) || entry.page.isClosed()) return
+      void entry.dialog?.dismiss().catch(() => {})
+      return entry.page.close({ runBeforeUnload: false })
+    }).then(() => this.releasePageResources(entry), error => {
+      if (entry.page.isClosed()) return this.releasePageResources(entry)
+      clearTimeout(revoked.timer)
+      revoked.closing = undefined
+      closing.reject(error)
+      if (!this.revokedPages.has(entry) || this.stopping || engine !== this.engine) return
+      revoked.timer = setTimeout(() => {
+        void this.closeRevokedPage(entry, Math.min(delay * 2, 30_000)).catch(() => {})
+      }, delay)
+      revoked.timer.unref?.()
+    })
+    return closing.promise
+  }
+
   private async clearPages(belongs: (scope: string) => boolean): Promise<void> {
     for (const scope of this.delivered.keys()) if (belongs(scope)) this.forgetDelivery(scope)
     this.cancelOpenings(belongs)
     const cleanup: Promise<void>[] = []
     if (this.human && belongs(this.human.botId)) {
       this.human.revoked = true
-      // Hide the old lease before another window can be shown. The slower
-      // native closes below only hold the corresponding scope.
+      // Hide the old lease before another window can be shown.
       const engine = this.engine
       if (engine && this.human.visiblePages.size)
         cleanup.push(this.lock.withKey("browser", async () => {
@@ -1887,20 +1957,22 @@ export class BotBrowserService {
       ...[...this.pages.values()].map(entry => entry.botId)
     ].filter(belongs))
     for (const owner of owners) this.scopeGenerations.set(owner, ++this.generation)
-    for (const entry of this.pages.values()) if (belongs(entry.botId)) entry.revoked = true
+    for (const entry of this.pages.values()) {
+      if (!belongs(entry.botId)) continue
+      entry.revoked = true
+      entry.automation.invalidate()
+      this.pages.delete(entry.id)
+      this.revokedPages.set(entry, {})
+    }
     for (const download of this.downloads.values()) if (belongs(download.scope)) download.controller.abort()
-    // Enqueue every barrier before a rejoined member can issue new work.
-    // Human actions also own this scope, so closing never needs a global key.
-    for (const owner of owners) cleanup.push(this.withScopeLock(owner, async () => {
-      // Keep entries until close succeeds so a failed native close remains available for cleanup retry.
-      for (const entry of this.pages.values()) {
-        if (entry.botId !== owner) continue
-        entry.automation.invalidate()
-        await entry.dialog?.dismiss().catch(() => {})
-        await entry.page.close({ runBeforeUnload: false })
-        if (this.pages.get(entry.id) === entry) this.pages.delete(entry.id)
-      }
-    }, undefined, true))
+    // Drain earlier actions in order. The caller still gets the native close
+    // outcome, but a rejoined member never queues behind an old page's cleanup.
+    for (const owner of owners) {
+      const barrier = this.withScopeLock(owner, async () => {}, undefined, true)
+      cleanup.push(barrier)
+      for (const entry of this.revokedPages.keys())
+        if (entry.botId === owner) cleanup.push(barrier.then(() => this.closeRevokedPage(entry)))
+    }
     for (const result of await Promise.allSettled(cleanup)) if (result.status === "rejected") throw result.reason
   }
   async close(): Promise<void> {
@@ -1926,8 +1998,8 @@ export class BotBrowserService {
     for (const download of this.downloads.values()) download.controller.abort()
     await this.releaseEngine()
     await Promise.allSettled([...this.downloads.values()].map(download => download.done))
-    for (const entry of this.pages.values()) this.releaseUploads(entry)
-    await Promise.allSettled(this.uploadCleanup)
+    for (const entry of this.pages.values()) this.releasePageResources(entry)
     this.pages.clear()
+    await Promise.allSettled(this.uploadCleanup)
   }
 }

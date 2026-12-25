@@ -314,6 +314,84 @@ describe("M4 project Zhaohu channels", () => {
     expect(f.client.submitReply).not.toHaveBeenCalled()
   })
 
+  it.each(["answered", "revoked", "waiting", "failed-before-answer"] as const)(
+    "never lets a question (%s) block other work in the same group", async scenario => {
+      const f = fixture()
+      f.pauseWork()
+      await f.prepare()
+      const group = await f.bind("alpha", "群甲", "alpha")
+      const bindingId = f.scopeId(group.id)
+      const a = await f.host.startWork(op(await f.draft("alpha", "甲卡"), "start-alpha"))
+      const b = await f.host.startWork(op(await f.draft("alpha", "乙卡"), "start-beta"))
+      const requestId = "pending"
+      const task = f.store.pendingTasksForThread(a.threadId)[0]
+      f.store.transition(task.id, "running")
+      f.store.transition(task.id, "waiting_user")
+      expect(f.store.recordWorkUserInput({ requestId, workId: a.id, taskId: task.id,
+        expectedBoardEpoch: a.boardEpoch, bindingId,
+        payload: { requestId, threadId: a.threadId, questions: [{ id: "a", question: "选择", header: "test", options: [] }],
+          createdAt: "2026-12-02 10:00:00" }
+      })).toBe(true)
+      if (scenario === "failed-before-answer") f.store.finishWorkUserInputDelivery(requestId, bindingId, false)
+      if (scenario === "answered" || scenario === "failed-before-answer") {
+        expect(f.store.resolveLiveWorkUserInput({ requestId, answers: {} })).toBe(true)
+        f.transition(a, "in_review")
+      } else if (scenario === "revoked") f.transition(a, "done")
+      f.transition(b, "blocked")
+      const deliver = async () => {
+        for (let i = 0; i < 3; i++) await f.service.deliverWorkPushes()
+      }
+      await deliver()
+      expect(f.delivered().map(item => item.text)).toEqual([
+        ...(scenario === "waiting" ? [] : [expect.stringContaining(scenario === "revoked" ? "甲卡 · 已完成" : "甲卡 · 待验收")]),
+        expect.stringContaining("乙卡 · 已阻塞")
+      ])
+      // If the card failed only a still-live question can fall back to a text milestone.
+      f.store.finishWorkUserInputDelivery(requestId, bindingId, false)
+      f.store.finishWorkUserInputDelivery(requestId, bindingId, true)
+      await deliver()
+      expect(f.delivered().filter(item => item.text.includes("甲卡 · 已阻塞"))).toHaveLength(scenario === "waiting" ? 1 : 0)
+      expect(f.database.prepare("SELECT status FROM bot_work_im_pushes WHERE work_id=? AND milestone='blocked'").get(a.id)?.status)
+        .toBe(scenario === "waiting" ? "sent" : "revoked")
+    }
+  )
+
+  it("enqueues a question fallback when it becomes deliverable, behind already waiting replies and notices", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    const group = await f.bind("alpha", "群甲", "group")
+    const bindingId = f.scopeId(group.id)
+    const question = await f.host.startWork(op(await f.draft("alpha", "甲卡"), "a"))
+    const other = await f.host.startWork(op(await f.draft("alpha", "乙卡"), "b"))
+    const task = f.store.pendingTasksForThread(question.threadId)[0]
+    expect(f.store.recordWorkUserInput({
+      requestId: "question", taskId: task.id, workId: question.id, expectedBoardEpoch: question.boardEpoch, bindingId,
+      payload: { requestId: "question", threadId: question.threadId, questions: [], createdAt: "2026-12-02 10:00:00" }
+    })).toBe(true)
+    const order = new ImDeliveryOrder((source, key) => source === "notification" ? f.service.headDeliveryOrder(key, source) : null)
+    Object.assign(f.client, { deliveryOrder: order })
+    const release = await order.acquire("群甲", "bot", nextImDeliveryOrder())
+    const reply = order.acquire("群甲", "reply", nextImDeliveryOrder()).then(done => {
+      const sent = f.delivered().length
+      done()
+      return sent
+    })
+    f.transition(other, "blocked")
+    const notice = f.service.deliverWorkPushes()
+    const head = f.service.headDeliveryOrder("群甲", "notification")
+    f.store.finishWorkUserInputDelivery("question", bindingId, false)
+    const after = f.service.headDeliveryOrder("群甲", "notification")
+    release()
+    expect(after).toBe(head)
+    expect(await reply).toBe(0)
+    await notice
+    await f.service.deliverWorkPushes()
+    expect(f.delivered().map(item => item.text)).toEqual([
+      expect.stringContaining("乙卡 · 已阻塞"), expect.stringContaining("甲卡 · 已阻塞")
+    ])
+  })
+
   it("skips an offline backlog before limiting destination heads", async () => {
     const f = fixture()
     f.pauseWork()

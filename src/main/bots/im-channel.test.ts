@@ -315,6 +315,94 @@ describe("IM permit concurrency", () => {
     return { wait, resume }
   }
 
+  it("keeps an unrequested permit retryable across disconnect during group activation", async () => {
+    const gate = pause()
+    let activating = false
+    const f = fixture(undefined, undefined, () => false, undefined, undefined, 2, undefined, undefined, {
+      withContextTransition: async (_bot, _thread, commit) => {
+        if (activating) await gate.wait
+        return commit("native/1")
+      }
+    })
+    const pending = await f.service.create(f.bot.id, "group", "link-main", undefined, { mode: "connect_current" })
+    const group = { ...pending, state: "active" as const, conversationKey: "group-a", instruction: undefined }
+    f.remote.set(group.id, group)
+    // The gateway has confirmed the grant but the native thread is still being linked.
+    f.host.registerImBinding("realm", "owner", group)
+    const original = f.event(group)
+    activating = true
+    const first = f.service.receive(original)
+    await eventually(() => !!f.store.imGateway.event(botImScopeId("realm", "owner", "event")))
+    expect(f.client.sendAcknowledgement).not.toHaveBeenCalled()
+    expect(f.client.acquireBotPermit).not.toHaveBeenCalled()
+    f.service.disconnected()
+    gate.resume()
+    await first
+    await f.service.list(f.bot.id)
+    const replay = { ...original, event: { ...original.event, redelivered: true, lease: { ...original.event.lease, id: "new" } } }
+    f.client.acquireBotPermit.mockResolvedValue(grant("new"))
+    await f.service.receive(replay)
+    await f.service.receive(replay)
+    expect(f.client.acquireBotPermit).toHaveBeenCalledExactlyOnceWith({ eventId: "event", leaseId: "new" })
+    expect(f.client.sendAcknowledgement).toHaveBeenCalledWith({ type: "accepted", eventId: "event", leaseId: "new" })
+    expect(f.store.recentTasks()).toHaveLength(1)
+  })
+
+  it.each(["message", "control"])("does not lose a %s when a pre-permit ACK fails", async kind => {
+    const f = fixture(undefined, undefined, () => false), group = await f.binding()
+    interactionCommand.mockClear()
+    const delivery = f.event(group, "retry", kind === "control" ? "/回答 ABC 1" : "retry me")
+    f.client.sendAcknowledgement.mockRejectedValueOnce(new Error("socket closed"))
+    await expect(f.service.receive(delivery)).rejects.toThrow("socket closed")
+    f.service.disconnected()
+    await f.service.list(f.bot.id)
+    expect(f.client.acquireBotPermit).not.toHaveBeenCalled()
+    const replay = { ...delivery, event: { ...delivery.event, redelivered: true, lease: { ...delivery.event.lease, id: "new" } } }
+    f.client.acquireBotPermit.mockResolvedValue(grant("new"))
+    await f.service.receive(replay)
+    await f.service.receive(replay)
+    expect(f.client.acquireBotPermit).toHaveBeenCalledExactlyOnceWith({ eventId: "retry", leaseId: "new" })
+    expect(interactionCommand).toHaveBeenCalledTimes(kind === "control" ? 1 : 0)
+    expect(f.store.recentTasks()).toHaveLength(kind === "control" ? 0 : 1)
+  })
+
+  it.each(["reconnect", "revoke"] as const)("fences a late pre-permit ACK after %s", async action => {
+    const f = fixture(undefined, undefined, () => false), group = await f.binding(), gate = pause()
+    const original = f.event(group)
+    f.client.sendAcknowledgement.mockImplementationOnce(async () => gate.wait)
+    const first = f.service.receive(original)
+    await eventually(() => f.client.sendAcknowledgement.mock.calls.length === 1)
+    if (action === "reconnect") {
+      f.service.disconnected()
+      await f.service.list(f.bot.id)
+      f.client.acquireBotPermit.mockResolvedValueOnce(grant("new"))
+      await f.service.receive({ ...original, event: { ...original.event, redelivered: true,
+        lease: { ...original.event.lease, id: "new" } } })
+    } else {
+      await f.service.leaseRevoked("event")
+    }
+    gate.resume()
+    await first
+    if (action === "reconnect")
+      expect(f.client.acquireBotPermit).toHaveBeenCalledExactlyOnceWith({ eventId: "event", leaseId: "new" })
+    else expect(f.client.acquireBotPermit).not.toHaveBeenCalled()
+    expect(f.store.recentTasks()).toHaveLength(action === "reconnect" ? 1 : 0)
+  })
+
+  it("recovers only pre-permit receipts on startup, never an uncertain acquire", async () => {
+    const f = fixture(), group = await f.binding(), gate = pause()
+    const before = f.store.imGateway.receive("realm", "owner", f.event(group, "before"))
+    f.client.acquireBotPermit.mockImplementationOnce(async () => { await gate.wait; return grant() })
+    const run = f.service.receive(f.event(group, "during"))
+    await eventually(() => f.client.acquireBotPermit.mock.calls.length === 1)
+    const reopened = new BotStore(f.db)
+    gate.resume()
+    await run
+    expect(reopened.imGateway.event(before.id)?.state).toBe(before.state)
+    expect(reopened.imGateway.event(botImScopeId("realm", "owner", "during"))?.state).toBe("unknown")
+    expect(reopened.recentTasks()).toHaveLength(0)
+  })
+
   it.each(["revoke", "replace", "disconnect"] as const)("fences a late acquire after %s", async action => {
     const f = fixture(), group = await f.binding(), gate = pause()
     const input = f.event(group)

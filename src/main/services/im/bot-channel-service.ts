@@ -974,11 +974,11 @@ export class BotImChannelService {
     const id = botImScopeId(this.realm, principal, wire.eventId)
     const old = host.imGateway.event(id)
     // Reserve synchronously, before the first await. A replay of a busy receipt also needs a slot.
-    const needsPermit = !old || old.state === "received"
+    const needsPermit = !old || old.state === "staged"
     const lane = interactionReply ? this.controls : this.admitting
     const full = () => interactionReply ? lane.size >= MAX_CONTROL_REQUESTS
       : lane.size + host.imGateway.activeCount(this.realm, principal) >= MAX_ORDINARY_EVENTS
-    if (needsPermit && (lane.has(id) || full())) {
+    if (old?.state === "received" || (needsPermit && (lane.has(id) || full()))) {
       await this.client.sendAcknowledgement({ type: "busy", eventId: wire.eventId, leaseId: wire.lease.id })
       return
     }
@@ -1061,7 +1061,7 @@ export class BotImChannelService {
       this.cancel(receipt)
       return false
     }
-    if (!receipt.taskId && receipt.state === "received" && !interactionReply) {
+    if (receipt.state === "staged" && !interactionReply) {
       const main = host.getBot(payload.route.botId).threadContext
       if (main?.mode === "reuse_bot_thread" && (payload.route.kind === "dm" ||
           host.threadContexts.forBinding(payload.route.botId, receipt.bindingId)?.threadId === main.threadId)) {
@@ -1076,7 +1076,7 @@ export class BotImChannelService {
         leaseId: wire.lease.id
       })
       if (!this.currentSession(epoch, principal)) return
-      if (!["received", "active"].includes(receipt.state)) {
+      if (!["staged", "active"].includes(receipt.state)) {
         await this.ackTerminal(receipt)
         return
       }
@@ -1091,6 +1091,10 @@ export class BotImChannelService {
           })
         return
       }
+      // A slot, group activation or transport ACK cannot start a run. Only crossing
+      // this boundary makes a disconnect ambiguous. Never acquire on a stale lease.
+      if (!host.imGateway.settle(receipt, "received")) return
+      receipt = { ...receipt, state: "received" }
       const permit = await this.client.acquireBotPermit({
         eventId: wire.eventId,
         leaseId: wire.lease.id
@@ -1154,6 +1158,8 @@ export class BotImChannelService {
       })
     } catch (error) {
       if (epoch !== this.epoch) return
+      // The gateway can redeliver an unacknowledged message with a fresh lease.
+      if (receipt.state === "staged") throw error
       this.cancel(receipt)
       if (
         error instanceof Error &&

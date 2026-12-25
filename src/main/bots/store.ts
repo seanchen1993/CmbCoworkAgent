@@ -360,6 +360,12 @@ function workCallbackExists(where: string): string {
 const PENDING_WORK_COMMAND = "(c.state='accepted' OR (c.pending_notification IS NOT NULL AND c.suppressed=0))"
 const ACTIVE_WORKFLOW_FOR_WORK = "r.retired_at IS NULL AND (p.work_id=? OR json_extract(p.origin_json,'$.rootWorkId')=?)"
 const SEPARATE_WORK_COMMAND_RESULT = `c.notify_on_complete IS NOT 0 AND c.continuation_result_json IS NULL`
+// A stop takes effect when accepted, even while its runtime sources are still recovering.
+// A collaborator can share a thread with unrelated work, so use the task's work family.
+const WORK_CONTROL_STOPPING = `EXISTS (SELECT 1 FROM bot_work_items stopped INDEXED BY bot_work_control_settling
+  WHERE stopped.id=COALESCE(t.work_id,json_extract(t.origin_json,'$.rootWorkId'))
+    AND json_extract(stopped.control_json,'$.settling')=1 AND stopped.detached=0
+    AND json_type(stopped.control_json,'$.stopTaskIds')='array')`
 // Only a priority hint. The commit still verifies the scoped, inspected
 // receipt and the service start time before recording readiness.
 function potentialServiceCheck(alias: "c" | "retained"): string {
@@ -728,6 +734,17 @@ export class BotStore {
         im_delivery TEXT CHECK(im_delivery IN ('pending','sent','failed'))
       );
       CREATE INDEX IF NOT EXISTS idx_bot_work_user_inputs_work_state ON bot_work_user_inputs(work_id,state);
+      -- A question can be answered or revoked before its card acknowledgement.
+      -- Retire only its unsent fallbacks in the same transaction, including other subscribed channels.
+      CREATE TRIGGER IF NOT EXISTS bot_work_question_closed AFTER UPDATE OF state ON bot_work_user_inputs
+      WHEN OLD.state='pending' AND NEW.state!='pending' BEGIN
+        UPDATE bot_work_im_pushes SET status='revoked',updated_at=NEW.resolved_at
+          WHERE work_id=NEW.work_id AND status='pending' AND milestone='blocked'
+            AND board_epoch=NEW.expected_board_epoch
+            AND dedupe_key=(work_id||':'||channel_type||':'||binding_id||':blocked:'||board_epoch||':'||NEW.request_id);
+        UPDATE bot_work_user_inputs SET im_delivery=NULL
+          WHERE request_id=NEW.request_id AND im_delivery='pending';
+      END;
       CREATE TABLE IF NOT EXISTS bot_work_user_input_im_refs (
         key TEXT PRIMARY KEY, request_id TEXT NOT NULL
       );
@@ -1910,11 +1927,14 @@ export class BotStore {
         ${channelKey ? "AND b.channel_key=?" : ""}
         AND b.grant_version=json_extract(r.binding_json,'$.version')
         ${busy.length ? "AND json_extract(r.binding_json,'$.conversationKey') NOT IN (SELECT value FROM json_each(?))" : ""}
+        -- A fallback awaiting its own question card is not a deliverable queue head.
+        AND (p.milestone!='blocked' OR NOT EXISTS (
+          SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=p.work_id AND i.state='pending'
+            AND i.binding_id=p.binding_id AND i.im_delivery='pending'
+            AND p.dedupe_key=(p.work_id||':'||p.channel_type||':'||p.binding_id||':blocked:'||p.board_epoch||':'||i.request_id)
+        ))
     )
     SELECT p.*,h.stamp FROM heads h JOIN bot_work_im_pushes p ON p.rowid=h.seq WHERE h.position=1
-      AND NOT EXISTS (SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=p.work_id
-        AND i.binding_id=p.binding_id AND i.im_delivery='pending'
-        AND p.dedupe_key=(p.work_id||':'||p.channel_type||':'||p.binding_id||':blocked:'||p.board_epoch||':'||i.request_id))
       ORDER BY h.stamp,p.rowid LIMIT 30`, [
         realm, principal, ...(channelKey ? [channelKey] : []), ...(busy.length ? [JSON.stringify(busy)] : [])
       ]).map(row => ({
@@ -2509,13 +2529,17 @@ export class BotStore {
   finishWorkUserInputDelivery(requestId: string, bindingId: string, delivered: boolean): void {
     this.transaction(() => {
       const input = this.getWorkUserInputByRequestId(requestId)
-      if (input?.bindingId !== bindingId) return
+      if (input?.bindingId !== bindingId || input.state !== "pending") return
       this.db.run("UPDATE bot_work_user_inputs SET im_delivery=? WHERE request_id=? AND im_delivery='pending'",
         [delivered ? "sent" : "failed", requestId])
-      if (delivered) this.db.run(`UPDATE bot_work_im_pushes SET status='sent',updated_at=?
+      if (!this.db.getRowsModified()) return
+      // The fallback enters the shared FIFO only when it becomes deliverable.
+      // Reusing its reservation time could place it ahead of a reply already waiting on this channel.
+      this.db.run(`UPDATE bot_work_im_pushes SET status=?,queue_seq=COALESCE(?,queue_seq),updated_at=?
         WHERE work_id=? AND binding_id=? AND milestone='blocked' AND status='pending'
         AND dedupe_key=(work_id||':'||channel_type||':'||binding_id||':blocked:'||board_epoch||':'||?)`,
-        [this.now(), input.workId, bindingId, requestId])
+        [delivered ? "sent" : "pending", delivered ? null : nextImDeliveryOrder(),
+          this.now(), input.workId, bindingId, requestId])
     })
   }
 
@@ -4833,9 +4857,18 @@ export class BotStore {
         input.botId, input.workId, input.expectedVersion, input.action,
         ...(input.confirmedTaskIds?.length ? [[...input.confirmedTaskIds].sort()] : [])
       ])).digest("hex")
+      const controlOperation = () => this.rows(
+        "SELECT json_extract(control_json,'$.operationId') AS token FROM bot_work_items WHERE id=?", [work.id]
+      )[0]?.token as string | undefined
       const receipt = this.workCommand(`control:${input.operationId}`, fingerprint, () => {
         if (work.version !== input.expectedVersion)
           throw new BotError("CONFLICT", "任务已变化，请刷新后重试")
+        if (work.userControl?.stopping) {
+          if (input.action === "return")
+            throw new BotError("CONFLICT", "正在停止原任务，请等停止完成后再归还控制权。")
+          // A fresh retry joins the accepted stop. Keep its frozen sources and cleanup identity.
+          if (input.action === "stop_and_take") return { version: work.version, stopOperationId: controlOperation() }
+        }
         if (input.action === "return" && work.userControl) {
           if (!work.userControl.settling && this.isHeldWorkReviewRepair(work.id, this.workResultReview(work.id)) &&
               this.rows(`SELECT 1 FROM bot_tasks t WHERE work_id=? AND bot_id=? AND thread_id=?
@@ -4879,9 +4912,8 @@ export class BotStore {
       })
       const current = this.getWork(bot.id, work.id)
       // Replayed UI requests must not reclaim control after a later return/take.
-      const token = this.rows("SELECT json_extract(control_json,'$.operationId') AS token FROM bot_work_items WHERE id=?", [work.id])[0]?.token
       if (current.version !== receipt.version &&
-          !(input.action !== "return" && token === input.operationId))
+          !(input.action !== "return" && controlOperation() === (receipt.stopOperationId ?? input.operationId)))
         throw new BotError("CONFLICT", "原控制权请求已处理，状态后来已变化；请刷新")
       return current
     })
@@ -4915,17 +4947,26 @@ export class BotStore {
   }
 
   workControlStops(): Array<{ operationId: string; threadId: string; taskIds: string[]; sourceThreads: string[] }> {
-    return this.rows(`SELECT thread_id,control_json,
-      (SELECT json_group_array(DISTINCT t.thread_id) FROM json_each(w.control_json,'$.stopTaskIds') s
-        JOIN bot_tasks t ON t.id=s.value) AS source_threads
+    // Recovery and the outbox can add new family receipts, including approval requests.
+    // Match admission's family scope. Only the held inbox is exempt from cancellation.
+    return this.rows(`SELECT thread_id,json_extract(control_json,'$.operationId') AS operation_id,
+      json_extract(control_json,'$.heldTaskIds') AS held,
+      (SELECT json_group_array(json_array(id,thread_id)) FROM (
+        SELECT t.id,t.thread_id FROM json_each(w.control_json,'$.stopTaskIds') s JOIN bot_tasks t ON t.id=s.value
+        UNION ALL
+        SELECT t.id,t.thread_id FROM bot_tasks t
+          WHERE (t.work_id=w.id OR json_extract(t.origin_json,'$.rootWorkId')=+w.id)
+            AND t.state IN ('queued','running','waiting_user')
+      )) AS sources
       FROM bot_work_items w INDEXED BY bot_work_control_settling
       WHERE json_extract(control_json,'$.settling')=1 AND detached=0
-        AND json_type(control_json,'$.stopTaskIds')='array'`).flatMap(row => {
-      const control = JSON.parse(String(row.control_json)) as WorkControlRecord
-      return control.stopTaskIds ? [{
-        operationId: control.operationId, threadId: String(row.thread_id), taskIds: control.stopTaskIds,
-        sourceThreads: JSON.parse(String(row.source_threads)) as string[]
-      }] : []
+        AND json_type(control_json,'$.stopTaskIds')='array'`).map(row => {
+      const sources = new Map<string, string>(JSON.parse(String(row.sources)))
+      for (const id of JSON.parse(String(row.held)) as string[]) sources.delete(id)
+      return {
+        operationId: String(row.operation_id), threadId: String(row.thread_id),
+        taskIds: [...sources.keys()], sourceThreads: [...new Set(sources.values())]
+      }
     })
   }
 
@@ -4958,7 +4999,8 @@ export class BotStore {
   workDispatchToken(taskId: string): string | null {
     const row = this.rows(`SELECT w.control_json,w.board_status,json_extract(w.blocked_info_json,'$.kind') AS blocked_kind,
       json_extract(t.origin_json,'$.kind') AS kind FROM bot_tasks t
-      LEFT JOIN bot_work_items w ON w.id=t.work_id WHERE t.id=? AND t.state='queued'`, [taskId])[0]
+      LEFT JOIN bot_work_items w ON w.id=t.work_id WHERE t.id=? AND t.state='queued'
+        AND NOT ${WORK_CONTROL_STOPPING}`, [taskId])[0]
     if (!row) return null
     if (!["user", "work", "schedule"].includes(String(row.kind))) return "settlement"
     if (row.kind !== "schedule" && row.board_status === "blocked" && row.blocked_kind === "user_input") return null
@@ -4985,8 +5027,9 @@ export class BotStore {
             family.some(task => !control.heldTaskIds.includes(task.id) &&
               (task.state !== "queued" || task.id !== deferredRepairId)) ||
             this.rows(`SELECT 1 FROM bot_reply_outbox WHERE blocked=0 AND
-              (json_extract(origin_json,'$.rootWorkId')=? OR json_extract(origin_json,'$.returnWorkId')=?) LIMIT 1`,
-              [work.id, work.id]).length) continue
+              (json_extract(origin_json,'$.rootWorkId')=? OR json_extract(origin_json,'$.returnWorkId')=?
+                OR (json_extract(origin_json,'$.workId')=? AND json_extract(origin_json,'$.review.phase')='confirm')) LIMIT 1`,
+              [work.id, work.id, control.stopTaskIds ? work.id : null]).length) continue
         // A review can have started to verify a service that stopped during
         // the same read-only turn. Ordinary takeovers still withdraw a review.
         if (!control.stopTaskIds && review?.phase === "checking" && review.reviewTaskId &&
@@ -8829,7 +8872,7 @@ export class BotStore {
           AND NOT EXISTS (SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=t.work_id AND i.task_id=t.id
             AND i.binding_id IS NOT NULL AND i.state IN ('pending','answered_pending_resume'))
           AND NOT EXISTS (SELECT 1 FROM bot_im_continuations c WHERE c.source_task_id=t.id)
-          AND NOT EXISTS (SELECT 1 FROM bot_im_ingress ie WHERE ie.id=json_extract(t.mock_source_json,'$.eventId') AND (ie.state IN ('received','active') OR ie.needs_ack=1))
+          AND NOT EXISTS (SELECT 1 FROM bot_im_ingress ie WHERE ie.id=json_extract(t.mock_source_json,'$.eventId') AND (ie.state IN ('staged','received','active') OR ie.needs_ack=1))
           AND NOT EXISTS (SELECT 1 FROM bot_im_outbox io WHERE io.source_task_id=t.id AND io.state IN ('pending','sending'))
           AND NOT EXISTS (
             SELECT 1 FROM bot_tasks member
@@ -9028,6 +9071,7 @@ export class BotStore {
     const row = this.rows(
       `SELECT t.* FROM bot_tasks t INDEXED BY bot_tasks_admission JOIN bots b ON b.id=t.bot_id
       WHERE t.state='queued' AND b.archived=0 AND b.deleting=0 ${exclusion}
+      AND NOT ${WORK_CONTROL_STOPPING}
       AND json_extract(t.origin_json,'$.fixedReminder') IS NULL
       ${allowScheduleObservation ? "" : "AND json_extract(t.origin_json,'$.observation') IS NULL"}
       AND NOT EXISTS (SELECT 1 FROM bot_work_items control,json_each(control.control_json,'$.heldTaskIds') held

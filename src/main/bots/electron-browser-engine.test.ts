@@ -287,6 +287,20 @@ describe("in-process Bot browser", () => {
     expect(mocks.windows[1].closed).toBe(false)
     expect((await engine.capturePage(other)).toString()).toBe("jpeg")
   })
+  it("destroys only the exact previously identified hidden page on a revoked close timeout", async () => {
+    const old = await engine.createPage(), current = await engine.createPage()
+    await engine.show(old, 1)
+    expect(engine.destroyRevokedPage!(old)).toBe(false)
+    await engine.hide()
+    await engine.show(current, 2)
+    expect(engine.destroyRevokedPage!({ ...old } as Page)).toBe(false)
+    expect(mocks.windows[0].closed).toBe(false)
+    expect(engine.destroyRevokedPage!(old)).toBe(true)
+    expect(mocks.windows[0].closed).toBe(true)
+    expect(engine.destroyRevokedPage!(old)).toBe(false)
+    expect(mocks.windows[1].visible).toBe(true)
+    expect(mocks.windows[1].closed).toBe(false)
+  })
   it("validates the live toolbar frame, page and claim generation", async () => {
     const page = await engine.createPage(),
       w = mocks.windows[0],

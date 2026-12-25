@@ -26,7 +26,7 @@ export interface BrowserScreenshot {
 
 export interface BrowserUpload {
   path: string
-  attached: boolean
+  state: "prepared" | "attaching" | "attached"
   release(): Promise<void>
 }
 
@@ -69,7 +69,7 @@ export async function prepareBrowserUpload(
         // Streams a size-bounded, identity-checked file descriptor, including for large uploads.
         await copyBotFile(root, source, path, access.signal)
         access.check()
-        return { path, attached: false, release }
+        return { path, state: "prepared", release }
       } catch (error) {
         await release()
         throw error

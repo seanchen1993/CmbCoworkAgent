@@ -16,7 +16,9 @@ export interface StoredBotImEvent {
   bindingId: string
   payload: BotImEvent
   messageRoles?: string[]
-  state: "received" | "active" | "completed" | "failed" | "unknown"
+  // staged is retryable. received marks the durable boundary immediately before ACQUIRE.
+  // Older clients also used received while ACQUIRE was in flight, so recover it conservatively.
+  state: "staged" | "received" | "active" | "completed" | "failed" | "unknown"
   leaseId: string
   expiresAt: number
   taskId: string | null
@@ -481,7 +483,7 @@ export class BotImGatewayStore {
     // or changing the signed payload, including on redelivery.
     this.db.run(
       `INSERT OR IGNORE INTO bot_im_ingress(id,binding_id,payload_json,fingerprint,state,lease_id,expires_at,task_id,message_roles)
-       VALUES(?,?,?,?,'received',?,0,NULL,(SELECT roles FROM bot_im_group_members
+       VALUES(?,?,?,?,'staged',?,0,NULL,(SELECT roles FROM bot_im_group_members
          WHERE binding_id=? AND grant_version=? AND member_ref=? AND roles!='[]'))`,
       [id, bindingId, JSON.stringify(payload), fingerprint, payload.event.lease.id,
         bindingId, payload.route.version, payload.route.senderId]
@@ -525,7 +527,7 @@ export class BotImGatewayStore {
   }
 
   outstandingForBinding(bindingId: string): StoredBotImEvent[] {
-    return this.rows("SELECT * FROM bot_im_ingress WHERE binding_id=? AND state IN ('received','active')", [bindingId])
+    return this.rows("SELECT * FROM bot_im_ingress WHERE binding_id=? AND state IN ('staged','received','active')", [bindingId])
       .map(row => this.readEvent(row))
   }
 
@@ -535,7 +537,7 @@ export class BotImGatewayStore {
     return !!this.rows(`SELECT 1 FROM bot_im_ingress e JOIN bot_im_routes r ON r.id=e.binding_id
       LEFT JOIN bot_im_bindings b ON b.id=r.id
       WHERE e.id=? AND e.binding_id=? AND e.state=? AND e.lease_id=? AND r.bot_id=?
-        AND (e.state='received' OR e.expires_at>?)
+        AND (e.state IN ('staged','received') OR e.expires_at>?)
         AND json_extract(r.binding_json,'$.version')=?
         AND json_extract(r.binding_json,'$.kind')=?
         AND (json_extract(r.binding_json,'$.conversationKey')=? OR json_extract(r.binding_json,'$.state')='pending')
@@ -558,7 +560,7 @@ export class BotImGatewayStore {
     this.db.run(
       `UPDATE bot_im_ingress SET state=?,task_id=COALESCE(?,task_id),expires_at=COALESCE(?,expires_at),
         needs_ack=?,lease_id=COALESCE(?,lease_id)
-        WHERE id=? AND state IN ('received','active') ${snapshot ? "AND state=? AND lease_id=?" : ""}`,
+        WHERE id=? AND state IN ('staged','received','active') ${snapshot ? "AND state=? AND lease_id=?" : ""}`,
       [
         state, taskId ?? null, expiresAt ?? null,
         ["completed", "failed", "unknown"].includes(state) ? 1 : 0,

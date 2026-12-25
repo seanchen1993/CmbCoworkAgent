@@ -1,5 +1,5 @@
 import "./BotWorkControl.css"
-import { useRef, useState, type CSSProperties } from "react"
+import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
@@ -24,14 +24,23 @@ export function BotWorkControl({ bot, work, client, onOpenBot, beforeChange, onC
   const operationPending = useRef(false)
   const controlButton = useRef<HTMLButtonElement>(null)
   const [pending, setPending] = useState<BotWorkControlPending | null>(null)
+  const stopping = work.userControl?.stopping === true
+  useEffect(() => {
+    if (stopping) setPending(null)
+  }, [stopping])
   if (!work.userControl || !client.works?.control || work.source || !isLocalBotWork(work) || work.deletionPending || work.boardStatus === "cancelled") return null
-  const stopping = work.userControl.stopping === true
-  const release = async (confirmed?: BotWorkControlPending) => {
-    if (operationPending.current || !client.works?.control) return
+  const changeControl = async (confirmed?: BotWorkControlPending) => {
+    if (operationPending.current || !client.works?.control || (stopping && confirmed)) return
     operationPending.current = true
     setBusy(true)
     try {
       beforeChange()
+      if (stopping) {
+        const changed = await client.works.control({ botId: bot.id, workId: work.id,
+          expectedVersion: work.version, operationId: crypto.randomUUID(), action: "stop_and_take" })
+        if (!changed.userControl?.stopping) onControlChanged?.(changed)
+        return
+      }
       if (!confirmed && client.works.controlPending) {
         const current = await client.works.controlPending(bot.id, work.id)
         if (current.items.length) {
@@ -99,12 +108,12 @@ export function BotWorkControl({ bot, work, client, onOpenBot, beforeChange, onC
       </button> : <span className="bot-task-control-owner">{ownerContent}</span>}
       <div className="bot-task-control-actions">
         <button ref={controlButton} type="button" className="bot-task-control-action" disabled={busy || bot.archived || bot.deleting}
-          title={work.userControl.heldInputs ? `核对 ${work.userControl.heldInputs} 条待办后归还` : undefined}
-          onClick={() => void release()}>{busy ? "处理中…" : "归还控制权"}</button>
+          title={stopping ? "重新检查原任务的停止进度" : work.userControl.heldInputs ? `核对 ${work.userControl.heldInputs} 条待办后归还` : undefined}
+          onClick={() => void changeControl()}>{busy ? "处理中…" : stopping ? "重试停止" : "归还控制权"}</button>
       </div>
     </div>
   </div>
-    <Dialog open={Boolean(pending)} onOpenChange={open => { if (!open && !busy) setPending(null) }}>
+    <Dialog open={!stopping && Boolean(pending)} onOpenChange={open => { if (!open && !busy) setPending(null) }}>
       <DialogContent className="sm:max-w-lg" onCloseAutoFocus={event => {
         if (controlButton.current?.isConnected) {
           event.preventDefault()
@@ -128,7 +137,7 @@ export function BotWorkControl({ bot, work, client, onOpenBot, beforeChange, onC
         </div>
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={() => setPending(null)}>继续接管</Button>
-          <Button disabled={busy} onClick={() => pending && void release(pending)}>
+          <Button disabled={busy} onClick={() => pending && void changeControl(pending)}>
             {busy ? "处理中…" : pending?.items.length ? `归还并继续 ${pending.items.length} 条` : "归还控制权"}
           </Button>
         </DialogFooter>

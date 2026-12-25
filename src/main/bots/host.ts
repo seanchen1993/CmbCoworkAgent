@@ -3506,24 +3506,31 @@ export class LocalBotHost {
     this.wake()
     return receipt
   }
-  private readonly appliedWorkControlStops = new Set<string>()
+  private readonly appliedWorkControlStops = new Map<string, Set<string>>()
   private finishWorkControlHandoffs(requestedThread?: string): void {
     const recovering = new Set<string>()
     const stops = this.store.workControlStops()
     const pending = new Set(stops.map(stop => stop.operationId))
-    for (const id of this.appliedWorkControlStops)
+    for (const id of this.appliedWorkControlStops.keys())
       if (!pending.has(id)) this.appliedWorkControlStops.delete(id)
     for (const stop of stops) {
-      if (this.appliedWorkControlStops.has(stop.operationId)) continue
+      const applied = this.appliedWorkControlStops.get(stop.operationId) ?? new Set<string>()
+      const remaining = stop.taskIds.filter(id => !applied.has(id))
+      if (!remaining.length) continue
       // Cancelling a dispatcher can also cancel its peers' workflows and commands.
       // Wait for the exact stop sources, including completed owners, before applying it.
       if (this.recovery && !this.recovery.ready([stop.threadId, ...stop.sourceThreads],
         stop.threadId === requestedThread)) {
+        // Revoke live leases now. Recovered workflows and queued sources still need full cleanup.
+        for (const id of remaining) this.abortActiveRun(id)
         recovering.add(stop.threadId)
         continue
       }
-      for (const id of stop.taskIds) this.cancel(id, false)
-      this.appliedWorkControlStops.add(stop.operationId)
+      for (const id of remaining) {
+        this.cancel(id, false)
+        applied.add(id)
+      }
+      this.appliedWorkControlStops.set(stop.operationId, applied)
     }
     const activeThreads = new Set([
       ...recovering,
@@ -4757,17 +4764,6 @@ export class LocalBotHost {
     // turn for permissions and model routing. Never inject it into an active run.
     if (task.origin.kind === "work_result" || botFrozenScope(task) || (task.origin.kind === "group" && task.origin.groupInputFiles)) return
     if (task.origin.kind === "user" && task.origin.explicitSkill && !task.workId) return
-    const controlToken = task.workId ? this.store.workDispatchToken(task.id) : "bot"
-    if (controlToken === null) return
-    const stillAllowed = () => {
-      if (!task.workId) return true
-      if (this.store.workDispatchToken(task.id) !== controlToken) return false
-      // Each IM event has its own permit. A follow-up cannot borrow the first event's lease.
-      if (task.mockSource?.transport === "im") {
-        try { this.mockExecution(task) } catch { return false }
-      }
-      return true
-    }
     const peerFeedback = task.origin.kind === "bot" && Boolean(task.origin.feedbackForTaskId)
     if (
       task.state !== "queued" ||
@@ -4775,6 +4771,18 @@ export class LocalBotHost {
         !(task.origin.kind === "work" && botTaskAcceptsUserInput(task)) && !isImWorkReply(task))
     )
       return
+    const family = botTaskWorkFamily(task)
+    const controlToken = family ? this.store.workDispatchToken(task.id) : "bot"
+    if (controlToken === null) return
+    const stillAllowed = () => {
+      if (!family) return true
+      if (this.store.workDispatchToken(task.id) !== controlToken) return false
+      // Each IM event has its own permit. A follow-up cannot borrow the first event's lease.
+      if (task.mockSource?.transport === "im") {
+        try { this.mockExecution(task) } catch { return false }
+      }
+      return true
+    }
     const groupId = task.origin.kind === "group" ? task.origin.groupId : undefined
     // Forwarded context must not dismiss a background receipt's question or
     // preempt its model turn. It stays in the existing queue until lease release.
@@ -4982,6 +4990,21 @@ export class LocalBotHost {
     }
   }
 
+  private abortActiveRun(taskId: string): void {
+    const active = this.active.get(taskId)
+    if (!active || active.controller.signal.aborted) return
+    // Persist the notification's Stop decision before cleanup, without
+    // claiming its tools have already stopped. Restart must not retry it.
+    try {
+      this.store.stopRunCommands(active.task.threadId, [...active.launchedCommands])
+      if (active.task.origin.kind === "notification" && ["workflow", "coordinator"].includes(active.task.origin.notificationKind))
+        this.recordNotificationTerminal(active.task.id, { outcome: "error", code: "cancelled" })
+    } finally {
+      if (active.task.workId) this.store.recordWorkModelBoundary(active.task.id, undefined, [])
+      active.controller.abort()
+    }
+  }
+
   private cancelSingleTask(taskId: string, notifyQueuedCaller = true): void {
     if (this.commandCancellations.has(taskId)) return
     const task = this.store.getTask(taskId)
@@ -4990,18 +5013,8 @@ export class LocalBotHost {
     const active =
       this.active.get(taskId) ?? [...this.active.values()].find((run) => run.steered.has(taskId))
     this.cancelWorkflows(this.store.suppressTaskWorkflows(active?.task.id ?? taskId))
-    if (active) {
-      // Persist the notification's Stop decision before cleanup, without
-      // claiming its tools have already stopped. Restart must not retry it.
-      try {
-        this.store.stopRunCommands(task.threadId, [...active.launchedCommands])
-        if (active.task.origin.kind === "notification" && ["workflow", "coordinator"].includes(active.task.origin.notificationKind))
-          this.recordNotificationTerminal(active.task.id, { outcome: "error", code: "cancelled" })
-      } finally {
-        if (active.task.workId) this.store.recordWorkModelBoundary(active.task.id, undefined, [])
-        active.controller.abort()
-      }
-    } else if (task.state === "queued") {
+    if (active) this.abortActiveRun(active.task.id)
+    else if (task.state === "queued") {
       const commands = this.store.continuationCommandIds(task.id, true)
       if (commands.length && this.runtime.cancelCommands) {
         // Keep the source pending and excluded from dispatch until physical cleanup and its receipt settle.
@@ -5035,7 +5048,7 @@ export class LocalBotHost {
         this.commandCancellations.set(task.id, { threadId: task.threadId, done })
         return
       }
-      if ((task.origin.kind === "work_result" && task.origin.review?.phase === "review") ||
+      if ((task.origin.kind === "work_result" && (task.origin.review?.phase === "review" || task.origin.review?.phase === "confirm")) ||
           this.store.taskCheckpoint(taskId) || task.mockSource?.transport === "im" ||
           (notifyQueuedCaller && ((task.origin.kind === "bot" && (task.origin.expectsReply || task.origin.upstreamTaskId)) ||
           (task.origin.kind === "notification" && task.origin.notificationKind === "workflow"))))

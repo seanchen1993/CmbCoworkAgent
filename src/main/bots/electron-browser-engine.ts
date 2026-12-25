@@ -215,6 +215,18 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
       close,
       managesNewTabs: true,
       createPage: () => context.newPage(),
+      destroyRevokedPage(page) {
+        // CDP may itself be stalled. Use the exact previously established
+        // association, never a fresh lookup by URL, window order or title.
+        for (const [contents, target] of windows) {
+          if (pages.get(contents) !== page) continue
+          const { window, generation } = target
+          if (generation !== undefined || window.isDestroyed() || window.isVisible()) return false
+          window.destroy()
+          return window.isDestroyed()
+        }
+        return false
+      },
       async isContentPage(page) {
         return (
           !page.isClosed() &&

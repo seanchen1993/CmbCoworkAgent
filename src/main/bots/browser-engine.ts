@@ -16,6 +16,8 @@ export interface BotBrowserEngine {
   /** All opener-less tabs, including toolbar requests, go through createPage. */
   managesNewTabs?: boolean
   createPage(): Promise<Page>
+  /** Confirm destruction only for an already identified, hidden native target. */
+  destroyRevokedPage?(page: Page): boolean
   readWpsDocument(page: Page, options: WpsDocumentReadOptions): Promise<WpsDocumentText>
   documentRevision?(page: Page): Promise<string | null>
   /** Browser-owned metadata must remain readable while a page's JavaScript dialog is open. */
