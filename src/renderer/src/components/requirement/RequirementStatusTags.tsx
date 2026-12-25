@@ -56,7 +56,7 @@ function RequirementStatusTag({
             active
               ? "bg-primary/10 text-[#b87536] dark:text-[#f5c58d]"
               : "bg-muted text-muted-foreground/60",
-            plain && "bg-transparent px-0"
+            plain && "bg-transparent px-0 text-[13px]"
           )}
         >
           <Icon className="size-3" strokeWidth={1.8} />
@@ -174,7 +174,7 @@ export function RequirementStatusTags({
             className={cn(
               hideStandardizedAndPublished && "sticky z-10 bg-background-elevated",
               hideStandardizedAndPublished &&
-                (tag.icon === PanelsTopLeft ? "right-24 border-l" : "right-0")
+                (tag.icon === PanelsTopLeft ? "right-24" : "right-0")
             )}
           >
             <RequirementStatusTag {...tag} plain />

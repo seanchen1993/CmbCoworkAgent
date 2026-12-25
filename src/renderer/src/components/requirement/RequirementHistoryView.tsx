@@ -461,7 +461,7 @@ export function RequirementHistoryView({
                   }}
                   placeholder="输入关键词后按 Enter 搜索"
                   aria-label="输入关键词后按 Enter 搜索系统、需求或用户"
-                  className="h-9 rounded-lg border-0 bg-background-interactive pl-9 pr-12 text-xs shadow-none"
+                  className="h-9 rounded-lg border border-border bg-white pl-9 pr-12 text-xs shadow-none dark:bg-background-interactive"
                 />
                 {!(sourceFilter === "space" && mineOnly) && (
                   <span className="pointer-events-none absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-0.5 text-[11px] text-muted-foreground">
@@ -495,26 +495,6 @@ export function RequirementHistoryView({
                   label="本地需求状态筛选"
                 />
               )}
-              {sourceFilter === "local" && (
-                <div className="ml-auto flex items-center gap-2">
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        type="button"
-                        size="sm"
-                        onClick={onNew}
-                        className="h-9 rounded-lg px-3.5 text-xs"
-                      >
-                        已有草稿，去生成规范PRD需求
-                        <ArrowRight className="size-4" />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">
-                      导入需求材料，分析澄清并生成规范 PRD。
-                    </TooltipContent>
-                  </Tooltip>
-                </div>
-              )}
             </header>
             {sourceFilter === "space" && (
               <div className="mb-2 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -523,9 +503,29 @@ export function RequirementHistoryView({
               </div>
             )}
             {sourceFilter === "local" && (
-              <div className="mb-2 flex items-center gap-2 rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
-                <Info className="size-4 shrink-0" aria-hidden />
-                <span>此处仅展示从本页面创建的 PRD 需求，草稿需求（含已规范）请在左侧「需求会话 → 草稿创建」中查看。</span>
+              <div className="mb-2 flex items-center gap-3">
+                <div className="flex min-w-0 flex-1 items-center gap-2 rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
+                  <Info className="size-4 shrink-0" aria-hidden />
+                  <span>此处仅展示从本页面创建的 PRD 需求，草稿需求（含已规范）请在左侧「需求会话 → 草稿创建」中查看。</span>
+                </div>
+                <div className="ml-auto flex shrink-0 items-center gap-2">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={onNew}
+                        className="h-9 gap-2.5 rounded-full px-4 text-[13px] font-semibold shadow-sm"
+                      >
+                        已有草稿，去生成规范PRD需求
+                        <ArrowRight className="size-4 motion-safe:animate-[harness-phase-arrow_1.8s_ease-in-out_infinite]" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      导入需求材料，分析澄清并生成规范 PRD。
+                    </TooltipContent>
+                  </Tooltip>
+                </div>
               </div>
             )}
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">

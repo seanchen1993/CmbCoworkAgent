@@ -8,7 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CornerDownRight,
-  EllipsisVertical,
+  Ellipsis,
   FilePlus2,
   Loader2,
   MoreHorizontal,
@@ -91,7 +91,7 @@ function SourceTag({
           onFocus={() => setOpen(true)}
           onBlur={() => setOpen(false)}
           className={cn(
-            "mt-0.5 shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            "mt-0.5 shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring",
             className
           )}
         >
@@ -335,29 +335,24 @@ export function RequirementHistoryList({
               <table
                 aria-label={isSpace ? "需求空间3.0" : "本地PRD需求"}
                 className={cn(
-                  "w-full table-fixed border-separate border-spacing-0 text-left text-xs",
-                  isSpace ? "min-w-[1148px]" : "min-w-[1124px]"
+                  "w-full table-fixed border-separate border-spacing-0 text-left text-[13px]",
+                  isSpace ? "min-w-[1148px]" : "min-w-[1000px]"
                 )}
               >
-                <thead className="sticky top-0 z-20 bg-muted text-xs text-foreground [&_th]:border-b [&_th]:border-border [&_th]:px-3 [&_th]:py-2.5 [&_th]:font-medium">
+                <thead className="sticky top-0 z-20 bg-muted text-foreground [&_th]:border-b [&_th]:border-border [&_th]:px-3 [&_th]:py-2.5 [&_th]:font-medium">
                   <tr>
                     {!isSpace && (
-                      <th scope="col" className="w-32">
+                      <th scope="col" className="w-36">
                         系统
                       </th>
                     )}
                     <th scope="col">需求名称</th>
-                    {!isSpace && (
-                      <th scope="col" className="w-48">
-                        需求描述
-                      </th>
-                    )}
                     {isSpace && (
                       <>
                         <th scope="col" className="w-16">
                           类型
                         </th>
-                        <th scope="col" className="w-16">
+                        <th scope="col" className="w-20">
                           优先级
                         </th>
                         <th scope="col" className="w-44">
@@ -374,7 +369,7 @@ export function RequirementHistoryList({
                       renderDateHeader("updatedAt", "更新时间")
                     )}
                     {isSpace && (
-                      <th scope="col" className="w-28">
+                      <th scope="col" className="w-32 whitespace-nowrap">
                         需求状态
                       </th>
                     )}
@@ -385,7 +380,7 @@ export function RequirementHistoryList({
                     )}
                     <th
                       scope="col"
-                      className={cn("w-24", isSpace && "sticky right-24 z-10 border-l bg-muted")}
+                      className={cn("w-24", isSpace && "sticky right-24 z-10 bg-muted")}
                     >
                       原型状态
                     </th>
@@ -401,13 +396,13 @@ export function RequirementHistoryList({
                       开发状态
                     </th>
                     {!isSpace && (
-                      <th scope="col" className="sticky right-0 w-16 border-l bg-muted text-center">
+                      <th scope="col" className="sticky right-0 w-16 bg-muted text-center">
                         操作
                       </th>
                     )}
                   </tr>
                 </thead>
-                <tbody className="[&_td]:border-b [&_td]:border-border [&_td]:px-3 [&_td]:py-2.5 [&_tr:last-child_td]:border-b-0">
+                <tbody className="[&_td]:border-b [&_td]:border-border [&_td]:px-3 [&_td]:py-3 [&_tr:last-child_td]:border-b-0">
                   {pageItems.map((item) => {
                     const owner = item.owner
                     const systemName = isSpace ? item.digitalProductName?.trim() : item.system
@@ -435,11 +430,6 @@ export function RequirementHistoryList({
                             requirementRelations[item.id]?.designSessions
                           )
                     const published = item.origin === "space" || isRequirementPublished(item)
-                    const description =
-                      item.prdManifest.prd.description ||
-                      item.initialDescription ||
-                      item.sourceName ||
-                      "暂无需求描述"
                     const functionTitles = isSpace ? item.functionTitles : undefined
                     const functionsExpanded =
                       expanded.scope === expansionScope && expanded.ids.has(item.id)
@@ -447,8 +437,10 @@ export function RequirementHistoryList({
                       <Fragment key={item.id}>
                         <tr
                           className={cn(
-                            "cursor-pointer bg-background-elevated transition-colors hover:bg-muted/50 focus-within:bg-muted/50",
-                            item.id === activeRequirementId && "bg-primary/10"
+                            "cursor-pointer transition-colors [&>td.sticky]:bg-inherit",
+                            item.id === activeRequirementId
+                              ? "bg-[color-mix(in_srgb,var(--primary)_10%,var(--background-elevated))]"
+                              : "bg-background-elevated hover:bg-muted focus-within:bg-muted"
                           )}
                           onClick={(event) => {
                             if ((event.target as HTMLElement).closest("button, a, input")) return
@@ -459,7 +451,7 @@ export function RequirementHistoryList({
                           {!isSpace && (
                             <td>
                               <span
-                                className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
+                                className="flex min-w-0 items-center gap-1.5 text-foreground/75"
                                 title={systemName}
                               >
                                 <span
@@ -500,20 +492,20 @@ export function RequirementHistoryList({
                                   onActivate(item, currentPage)
                                   item.workspaceMissing ? setToOpen(item) : onOpen(item)
                                 }}
-                                className="min-w-0 truncate text-left text-xs font-medium text-foreground outline-none hover:text-primary focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
+                                className="min-w-0 truncate text-left font-medium text-foreground outline-none hover:text-primary focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
                               >
                                 {item.title}
                               </button>
                               {isSpace && systemName && (
                                 <span
-                                  className="max-w-36 shrink-0 truncate rounded border border-sky-500/20 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300"
+                                  className="max-w-36 shrink-0 truncate rounded border border-sky-500/10 bg-sky-500/5 px-1.5 py-0.5 text-[11px] text-slate-600 dark:text-slate-400"
                                   title={systemName}
                                 >
                                   {systemName}
                                 </span>
                               )}
                               {isSpace && !!item.functionCount && (
-                                <span className="shrink-0 rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[10px] text-foreground">
+                                <span className="shrink-0 rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[11px] text-foreground">
                                   功能:{item.functionCount}
                                 </span>
                               )}
@@ -541,26 +533,9 @@ export function RequirementHistoryList({
                                 </span>
                               )}
                             </div>
-                            {!isSpace && requirementRelations[item.id]?.remoteFeatureId && (
-                              <div className="mt-1 flex flex-wrap gap-1.5">
-                                <SourceTag
-                                  label="远端"
-                                  hint="此本地需求由远端特性发起，关联需求价值回检平台中的原始特性。"
-                                  className="bg-cyan-500/10 text-cyan-700 dark:text-cyan-300"
-                                />
-                              </div>
-                            )}
                           </td>
-                          {!isSpace && (
-                            <td
-                              className="truncate text-xs text-muted-foreground"
-                              title={description}
-                            >
-                              {description}
-                            </td>
-                          )}
                           {isSpace && (
-                            <td className="text-xs text-muted-foreground">
+                            <td className="text-foreground/75">
                               {item.requirementType === "TECH"
                                 ? "技改"
                                 : item.requirementType === "BUSINESS"
@@ -570,7 +545,7 @@ export function RequirementHistoryList({
                           )}
                           {isSpace && (
                             <td
-                              className="truncate text-xs text-muted-foreground"
+                              className="truncate text-foreground/75"
                               title={item.priority}
                             >
                               {item.priority || "—"}
@@ -579,7 +554,7 @@ export function RequirementHistoryList({
                           {isSpace && (
                             <td>
                               <div
-                                className="truncate text-xs text-muted-foreground"
+                                className="truncate text-foreground/75"
                                 title={owner ? `${owner.name}/${owner.id}` : "用户信息暂无"}
                               >
                                 <span className="truncate">
@@ -590,14 +565,14 @@ export function RequirementHistoryList({
                           )}
                           {!isSpace && (
                             <td
-                              className="whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+                              className="whitespace-nowrap tabular-nums text-foreground/75"
                               title={item.createdAt}
                             >
                               {formatTableDate(item.createdAt)}
                             </td>
                           )}
                           <td
-                            className="whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+                            className="whitespace-nowrap tabular-nums text-foreground/75"
                             title={item.updatedAt}
                           >
                             {formatTableDate(item.updatedAt || "暂无")}
@@ -622,7 +597,7 @@ export function RequirementHistoryList({
                             developmentStatus={developmentStatus}
                           />
                           {!isSpace && (
-                            <td className="sticky right-0 z-10 border-l bg-background-elevated text-center">
+                            <td className="sticky right-0 z-10 bg-background-elevated text-center">
                               <DropdownMenu>
                                 <DropdownMenuTrigger asChild>
                                   <button
@@ -630,7 +605,7 @@ export function RequirementHistoryList({
                                     className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-background-interactive hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                                     aria-label={`${item.title} 更多操作`}
                                   >
-                                    <EllipsisVertical className="size-4" />
+                                    <Ellipsis className="size-4" />
                                   </button>
                                 </DropdownMenuTrigger>
                                 <DropdownMenuContent
@@ -661,7 +636,7 @@ export function RequirementHistoryList({
                           functionTitles?.map((title, index) => (
                             <tr key={index} className="bg-muted/20">
                               <td colSpan={8}>
-                                <div className="flex min-w-0 items-center gap-2 pl-6 text-xs text-muted-foreground">
+                                <div className="flex min-w-0 items-center gap-2 pl-6 text-foreground/75">
                                   <CornerDownRight
                                     className="size-3.5 shrink-0 text-status-warning"
                                     aria-hidden
