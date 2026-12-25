@@ -372,6 +372,7 @@ export async function executePreparedRemoteStandardTurn(
   const coordinatorNotificationWrites = createCoordinatorNotificationWriteTracker()
   const agentMode = requestedAgentMode ?? getAgentModeFromMetadata(metadata)
   const channel = `scheduler:stream:${threadId}`
+  const turnChangedFiles = new Set<string>()
   const hookScope = createPersistentThreadHookScope(threadId)
   const skillUseTracker = createSkillUseTracker()
   const skillHookKeys = new Set<string>()
@@ -515,6 +516,7 @@ export async function executePreparedRemoteStandardTurn(
           metadata
         }),
         extraSystemPrompt: IM_UNTRUSTED_INPUT_CONTEXT,
+        turnChangedFiles,
         onFileMutation: (filePath) => recordAgentTouchedFile(threadId, workspacePath, filePath),
         onCoordinatorWorkerEvent: (event) => {
           if (event.stream) return
@@ -609,6 +611,7 @@ export async function executePreparedRemoteStandardTurn(
             userMessage: rawMessage,
             assistantResponse: streamConsumer.getFinalAssistantText(),
             toolCalls: streamConsumer.getToolNames(),
+            ...(turnChangedFiles.size > 0 ? { changedFiles: [...turnChangedFiles] } : {}),
             usedSkills: skillUseTracker.getUsedSkillNames()
           }),
           hookScope,

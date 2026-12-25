@@ -313,7 +313,7 @@ it("delivers the same child row id from the first projected chunk and drops late
   child.chunks.set(chunk, draft)
   expect(serialize("messages", frame)?.data).toMatchObject([{}, { cmb_subagent_draft_id: "row-b" }])
   child.discard({ draft })
-  expect(run.hooks.onChildDiscard).toHaveBeenCalledExactlyOnceWith("b", "row-b")
+  expect(run.hooks.onChildDiscard).toHaveBeenCalledExactlyOnceWith("b", "row-b", "repetition")
   expect(serialize("messages", frame)).toBeUndefined()
   expect(rollback).not.toHaveBeenCalled()
 })

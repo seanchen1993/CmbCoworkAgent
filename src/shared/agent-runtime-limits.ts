@@ -16,25 +16,66 @@ export const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_DEFAULT = 1
 export const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_MIN = 1
 export const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_MAX = 10
 
+export type AnomalyMode = "off" | "shadow" | "active"
+export interface DecisionFeatures {
+  streamReview: boolean
+  turnCompletion: boolean
+  tool: boolean
+  hooks: boolean
+}
+export const DECISION_FEATURES_DEFAULT: DecisionFeatures = {
+  streamReview: false,
+  turnCompletion: false,
+  tool: false,
+  hooks: false
+}
+
 export type AgentToolStrategy = "standard" | "shell-first" | "shell-first-relaxed"
 export const AGENT_TOOL_STRATEGY_DEFAULT: AgentToolStrategy = "standard"
 
-// Identity invalidates in-flight checks even across a rapid off/on toggle.
-let repetitionGuard: object | undefined = {}
-
-export function getRepetitionGuard(): object | undefined {
-  return repetitionGuard
+// Each run captures these signals once. Re-enabling never revives a cancelled check.
+function detectorSwitch(initial: boolean) {
+  let controller = initial ? new AbortController() : undefined
+  return {
+    get: () => controller?.signal,
+    configure(enabled: boolean): boolean {
+      if (enabled) controller ??= new AbortController()
+      else {
+        controller?.abort()
+        controller = undefined
+      }
+      return enabled
+    }
+  }
 }
 
-export function configureRepetitionGuard(enabled: boolean): boolean {
-  if (enabled) repetitionGuard ??= {}
-  else repetitionGuard = undefined
-  return enabled
+export const { get: getRepetitionGuard, configure: configureRepetitionGuard } = detectorSwitch(true)
+export const { get: getGarbledGuard, configure: configureGarbledGuard } = detectorSwitch(false)
+
+// Disabling one automatic check must leave the other check's in-flight request alone.
+const streamReview = detectorSwitch(false)
+const turnCompletion = detectorSwitch(false)
+
+export function getReviewFeatureSignals() {
+  return { streamReview: streamReview.get(), turnCompletion: turnCompletion.get() }
+}
+
+let automaticReview = new AbortController()
+
+export function getAutomaticReviewSignal(): AbortSignal {
+  return automaticReview.signal
+}
+
+export function invalidateAutomaticReviews(): void {
+  automaticReview.abort()
+  automaticReview = new AbortController()
 }
 
 export interface AgentRuntimeSettings {
   repetitionGuardEnabled?: boolean
+  garbledGuardEnabled?: boolean
   toolStrategy: AgentToolStrategy
+  decisionFeatures: DecisionFeatures
   recursionLimit: number
   workflowWorktreeTimeoutMinutes: number
   workflowWorktreeRemoveTimeoutMinutes: number
@@ -42,6 +83,7 @@ export interface AgentRuntimeSettings {
 
 let configuredAgentGraphRecursionLimit = AGENT_GRAPH_RECURSION_LIMIT_DEFAULT
 let configuredAgentToolStrategy: AgentToolStrategy = AGENT_TOOL_STRATEGY_DEFAULT
+let configuredDecisionFeatures: DecisionFeatures = DECISION_FEATURES_DEFAULT
 let configuredWorkflowWorktreeTimeoutMinutes = WORKFLOW_WORKTREE_TIMEOUT_MINUTES_DEFAULT
 let configuredWorkflowWorktreeRemoveTimeoutMinutes =
   WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_DEFAULT
@@ -61,6 +103,33 @@ export function configureAgentToolStrategy(value: unknown): AgentToolStrategy {
 
 export function getAgentToolStrategy(): AgentToolStrategy {
   return configuredAgentToolStrategy
+}
+
+export function isDecisionFeatures(value: unknown): value is DecisionFeatures {
+  if (!value || typeof value !== "object") return false
+  const { streamReview, turnCompletion, tool, hooks } = value as Partial<DecisionFeatures>
+  return (
+    typeof streamReview === "boolean" &&
+    typeof turnCompletion === "boolean" &&
+    typeof tool === "boolean" &&
+    typeof hooks === "boolean"
+  )
+}
+
+export function normalizeDecisionFeatures(value: unknown): DecisionFeatures {
+  return isDecisionFeatures(value) ? value : DECISION_FEATURES_DEFAULT
+}
+
+export function configureDecisionFeatures(value: unknown): DecisionFeatures {
+  const features = normalizeDecisionFeatures(value)
+  streamReview.configure(features.streamReview)
+  turnCompletion.configure(features.turnCompletion)
+  configuredDecisionFeatures = features
+  return configuredDecisionFeatures
+}
+
+export function getDecisionFeatures(): DecisionFeatures {
+  return configuredDecisionFeatures
 }
 
 export function isAgentGraphRecursionLimit(value: unknown): value is number {

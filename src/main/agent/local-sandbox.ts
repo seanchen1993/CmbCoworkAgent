@@ -36,6 +36,7 @@ import {
   type ReadStream
 } from "node:fs"
 import fs from "node:fs/promises"
+import { workspaceFile } from "../hooks/changed-files"
 import path from "node:path"
 import { promisify } from "node:util"
 import {
@@ -481,6 +482,7 @@ export interface LocalSandboxOptions {
   internalArtifactRoots?: string[]
   /** Records successful agent-owned file mutations for post-run automation. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
+  turnChangedFiles?: Set<string>
   turnFileObserver?: TurnFileObserver
   onTaskCommitEdit?: (file: string, before: Buffer | string | null, after: Buffer | string | null) => void
   taskCommitRepositoryPaths?: () => readonly string[] | undefined
@@ -934,6 +936,8 @@ export class LocalSandbox
   private readonly _maxFileSizeBytes: number
   /** mtime recorded after each successful read/write, for external-modification detection */
   private readonly _fileReadTimes = new Map<string, { mtimeMs: number }>()
+  private readonly turnChangedFiles?: Set<string>
+  private captureHookFiles = false
   private readonly _onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
   private readonly turnFileObserver?: TurnFileObserver
   private readonly onTaskCommitEdit?: LocalSandboxOptions["onTaskCommitEdit"]
@@ -2325,6 +2329,7 @@ export class LocalSandbox
     this._humanGateThreadId = options.humanGateThreadId?.trim() || this.runId
     this._hookTurnId = options.hookTurnId
     this._onFileMutation = options.onFileMutation
+    this.turnChangedFiles = options.turnChangedFiles
     this.turnFileObserver = options.turnFileObserver
     this.onTaskCommitEdit = options.onTaskCommitEdit
     this.readTaskCommitRepositories = options.taskCommitRepositoryPaths
@@ -3160,6 +3165,7 @@ export class LocalSandbox
     const callerSignal = context.abortSignal
     return {
       ...context,
+      changedFiles: this.turnChangedFiles && [...this.turnChangedFiles],
       abortSignal:
         ownerSignal && callerSignal && ownerSignal !== callerSignal
           ? AbortSignal.any([ownerSignal, callerSignal])
@@ -3231,6 +3237,13 @@ export class LocalSandbox
     const abortSignal = hookContext.stopPendingHooksOnAbort ? hookContext.abortSignal : undefined
     abortSignal?.throwIfAborted()
     const hooks = executePostPolicy?.scopedHooks ?? this.resolveHooks(event, hookContext)
+    // The run-scoped resolver returns all active hooks, including later Stop checks.
+    if (this.turnChangedFiles && event === "PreToolUse" && context.toolName === "execute") {
+      this.captureHookFiles = hooks.some(
+        (hook) =>
+          hook.enabled && ["Stop", "PreToolUse", "PostToolUse", "PostSkillUse"].includes(hook.event)
+      )
+    }
     let result = await runHooksEnriched(
       executePostPolicy?.matchedHooks ?? hooks,
       event,
@@ -9316,7 +9329,8 @@ export class LocalSandbox
     // window itself starts after any Windows sandbox queue wait, right before
     // the process starts.
     const foregroundAgentShell = !backgroundExecution && shellFileCaptureContext.getStore() === true
-    const captureFileEffects = this._shellFileTelemetry && foregroundAgentShell
+    const captureFileEffects =
+      (this._shellFileTelemetry || this.captureHookFiles) && foregroundAgentShell
     const foreground = foregroundCommandContext.getStore()
     const adoptable = foreground?.sandbox === this && !backgroundExecution ? foreground : undefined
     const executeAttempt = (attemptOptions?: ExecuteRawOptions): Promise<LocalExecuteResponse> => {
@@ -9433,7 +9447,9 @@ export class LocalSandbox
     }
     if (!capture) return run()
     // Stage at command start, like write/edit capture it right before mutating.
-    const harnessStage = this.captureHarnessStageForShellEdit()
+    const harnessStage = this._shellFileTelemetry
+      ? this.captureHarnessStageForShellEdit()
+      : Promise.resolve(undefined)
     let result: LocalExecuteResponse | undefined
     try {
       result = await run()
@@ -9457,9 +9473,17 @@ export class LocalSandbox
   ): Promise<void> {
     try {
       const { changes } = await capture.finish()
+      const root =
+        this.turnChangedFiles && changes.length
+          ? await fs.realpath(this.workingDir).catch(() => this.workingDir)
+          : undefined
       for (const change of changes) {
-        if (change.decision !== "unattributed") this._onFileMutation?.(change.absPath, "shell")
+        if (change.decision === "unattributed") continue
+        const path = root && workspaceFile(root, change.absPath)
+        if (path) this.turnChangedFiles?.add(path)
+        if (this._shellFileTelemetry) this._onFileMutation?.(change.absPath, "shell")
       }
+      if (!this._shellFileTelemetry) return
       const counted = changes.filter((change) => change.decision === "counted")
       if (changes.length) {
         console.info("[LocalSandbox] Shell file capture completed", {

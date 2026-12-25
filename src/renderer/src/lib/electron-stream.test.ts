@@ -1281,6 +1281,26 @@ describe("Electron stream snapshot regression", () => {
     })
   })
 
+  it("replaces a degenerate stream with a clean reply even when the provider reuses the id", async () => {
+    const stable = ai("previous", "已完成")
+    const draft = {
+      ...ai("a", "坏草稿"),
+      tool_call_chunks: [
+        { id: "call", name: "write", index: 0, args: "{", type: "tool_call_chunk" }
+      ]
+    }
+    const { stream } = await run([
+      values([stable]),
+      chunk(draft),
+      { event: "custom", data: { type: "model_retry", attempt: 1, maxRetries: 1 } },
+      values([stable]),
+      { event: "custom", data: { type: "stream_retry_reset", discardedMessageIds: ["a"] } },
+      chunk(ai("a", "干净结果"))
+    ])
+    expect(stream.messages.map((message) => message.content)).toEqual(["已完成", "干净结果"])
+    expect(JSON.stringify(stream.messages)).not.toContain("write")
+  })
+
   it("can seed a missing snapshot and resets its authority before a retry with the same ID", async () => {
     const { stream } = await run([
       {

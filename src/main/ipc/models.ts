@@ -4716,6 +4716,10 @@ import {
   getGoalSettings,
   setCustomModelConfig,
   setGoalSettings,
+  getDecisionCatalog,
+  resolveDecisionConnection,
+  saveDecisionModel,
+  removeDecisionModel,
   upsertCustomModelConfig,
   deleteCustomModelConfig,
   upsertUserInfoConfig,
@@ -4740,6 +4744,8 @@ import {
   refreshKnowledgeBasesInBackground,
   resolveKnowledgeGitWorkspace
 } from "../services/knowledge-base-manager"
+import type { DecisionModelDraft } from "../../shared/decision-model"
+import { requestDecision, resetReviewCooldown } from "../decision/client"
 import type { BuiltinModelOverride, CustomModelConfig, ThinkingEffort } from "../storage"
 import {
   getBuiltinModelPublicConfigs,
@@ -4945,6 +4951,37 @@ export function registerModelHandlers(
     }
     const all = getCustomModelPublicConfigs()
     return all[0] || null
+  })
+
+  function assertDecisionEditor(event: IpcMainInvokeEvent): void {
+    if (!trustedTaskRenderer(event)) throw new Error("仅支持在桌面主窗口管理决策模型")
+  }
+
+  ipcMain.handle("models:decision:list", (event) => {
+    assertDecisionEditor(event)
+    return getDecisionCatalog()
+  })
+  ipcMain.handle("models:decision:save", (event, draft: DecisionModelDraft) => {
+    assertDecisionEditor(event)
+    return saveDecisionModel(draft)
+  })
+  ipcMain.handle("models:decision:remove", (event, id: string) => {
+    assertDecisionEditor(event)
+    return removeDecisionModel(id)
+  })
+  ipcMain.handle("models:decision:test", async (event, draft: DecisionModelDraft) => {
+    assertDecisionEditor(event)
+    const connection = resolveDecisionConnection(draft)
+    const result = await requestDecision(connection, "今天是星期一。", [
+      { name: "test", type: "predicate", instructions: "输入是否提到了星期一？" }
+    ])
+    const success = result.ok && result.answers[0].type === "predicate"
+    if (success) resetReviewCooldown(connection)
+    return {
+      success,
+      error: result.ok ? undefined : result.reason,
+      latencyMs: result.latencyMs
+    }
   })
 
   ipcMain.handle("models:getBuiltinConfigs", () => {

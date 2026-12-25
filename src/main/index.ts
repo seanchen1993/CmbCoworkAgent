@@ -95,8 +95,11 @@ import {
 import {
   configureAgentGraphRecursionLimit,
   configureAgentToolStrategy,
+  configureDecisionFeatures,
   getAgentToolStrategy,
+  getDecisionFeatures,
   isAgentToolStrategy,
+  isDecisionFeatures,
   configureWorkflowWorktreeRemoveTimeoutMinutes,
   configureWorkflowWorktreeTimeoutMinutes,
   getAgentGraphRecursionLimit,
@@ -105,6 +108,8 @@ import {
   isAgentGraphRecursionLimit,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
+  configureGarbledGuard,
+  getGarbledGuard,
   configureRepetitionGuard,
   getRepetitionGuard,
   type AgentRuntimeSettings
@@ -121,6 +126,7 @@ const GIT_CHANGE_NOTICE_GET_CHANNEL = "app:get-git-change-notice-enabled"
 const GIT_CHANGE_NOTICE_SET_CHANNEL = "app:set-git-change-notice-enabled"
 const AGENT_RUNTIME_SETTINGS_GET_CHANNEL = "app:get-agent-runtime-settings"
 const AGENT_TOOL_STRATEGY_SET_CHANNEL = "app:set-agent-tool-strategy"
+const DECISION_FEATURES_SET_CHANNEL = "app:set-decision-features"
 const AGENT_RUNTIME_RECURSION_LIMIT_SET_CHANNEL = "app:set-agent-runtime-recursion-limit"
 const WORKFLOW_WORKTREE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-timeout"
 const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-remove-timeout"
@@ -495,9 +501,12 @@ import {
   getOpenworkDir,
   getStartupView,
   getStoredAgentGraphRecursionLimit,
+  getStoredGarbledGuard,
+  setStoredGarbledGuard,
   getStoredRepetitionGuard,
   setStoredRepetitionGuard,
   getStoredAgentToolStrategy,
+  getStoredDecisionFeatures,
   getStoredModelRetrySettings,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
   getStoredWorkflowWorktreeTimeoutMinutes,
@@ -507,6 +516,7 @@ import {
   setStartupView,
   setStoredAgentGraphRecursionLimit,
   setStoredAgentToolStrategy,
+  setStoredDecisionFeatures,
   setStoredModelRetrySettings,
   setStoredWorkflowWorktreeRemoveTimeoutMinutes,
   setStoredWorkflowWorktreeTimeoutMinutes,
@@ -1101,7 +1111,9 @@ if (browserNativeMessagingHostLaunch) {
     configureWorkspaceThreadReaders(() => mainWindow, hasActiveWorkspaceWatcher)
     configureAgentGraphRecursionLimit(getStoredAgentGraphRecursionLimit())
     configureAgentToolStrategy(getStoredAgentToolStrategy())
+    configureDecisionFeatures(getStoredDecisionFeatures())
     configureRepetitionGuard(getStoredRepetitionGuard())
+    configureGarbledGuard(getStoredGarbledGuard())
     configureWorkflowWorktreeTimeoutMinutes(getStoredWorkflowWorktreeTimeoutMinutes())
     configureWorkflowWorktreeRemoveTimeoutMinutes(getStoredWorkflowWorktreeRemoveTimeoutMinutes())
 
@@ -1434,6 +1446,12 @@ if (browserNativeMessagingHostLaunch) {
       return setStoredModelRetrySettings(value)
     })
 
+    ipcMain.handle("app:set-garbled-guard-enabled", (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id)
+        throw new Error("Agent runtime settings are only available to the main window")
+      return configureGarbledGuard(setStoredGarbledGuard(value))
+    })
+
     ipcMain.handle("app:set-repetition-guard-enabled", (event, value: unknown) => {
       if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id)
         throw new Error("Agent runtime settings are only available to the main window")
@@ -1450,8 +1468,10 @@ if (browserNativeMessagingHostLaunch) {
       }
       return {
         repetitionGuardEnabled: !!getRepetitionGuard(),
+        garbledGuardEnabled: !!getGarbledGuard(),
         recursionLimit: getAgentGraphRecursionLimit(),
         toolStrategy: getAgentToolStrategy(),
+        decisionFeatures: getDecisionFeatures(),
         workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
         workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
       }
@@ -1474,6 +1494,7 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: configureAgentGraphRecursionLimit(persisted),
           toolStrategy: getAgentToolStrategy(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
         }
@@ -1497,6 +1518,7 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: getAgentGraphRecursionLimit(),
           toolStrategy: getAgentToolStrategy(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: configureWorkflowWorktreeTimeoutMinutes(persisted),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
         }
@@ -1522,12 +1544,32 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: getAgentGraphRecursionLimit(),
           toolStrategy: getAgentToolStrategy(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes:
             configureWorkflowWorktreeRemoveTimeoutMinutes(persisted)
         }
       }
     )
+
+    ipcMain.handle(DECISION_FEATURES_SET_CHANNEL, (event, value: unknown): AgentRuntimeSettings => {
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        event.sender.id !== mainWindow.webContents.id
+      ) {
+        throw new Error("Agent runtime settings are only available to the main window")
+      }
+      if (!isDecisionFeatures(value)) throw new Error("Invalid decision features")
+      const persisted = setStoredDecisionFeatures(value)
+      return {
+        decisionFeatures: configureDecisionFeatures(persisted),
+        toolStrategy: getAgentToolStrategy(),
+        recursionLimit: getAgentGraphRecursionLimit(),
+        workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
+        workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
+      }
+    })
 
     ipcMain.handle(
       AGENT_TOOL_STRATEGY_SET_CHANNEL,
@@ -1543,6 +1585,7 @@ if (browserNativeMessagingHostLaunch) {
         const persisted = setStoredAgentToolStrategy(value)
         return {
           toolStrategy: configureAgentToolStrategy(persisted),
+          decisionFeatures: getDecisionFeatures(),
           recursionLimit: getAgentGraphRecursionLimit(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()

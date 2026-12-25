@@ -1157,7 +1157,7 @@ function parseWorkspaceHooks(source: HookCatalogSourceConfig, context: BuildCont
               : typeof parsed.command === "string"
                 ? "command"
                 : null
-      if (type && parsed.enabled !== false) {
+      if (type && (parsed.type === undefined || parsed.type === type) && parsed.enabled !== false) {
         const hook = nativeHook(
           { ...parsed, type },
           `ws:${base}`,

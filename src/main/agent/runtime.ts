@@ -263,6 +263,9 @@ import {
 import { getMemoryStore, closeMemoryStore } from "../memory/store"
 import { createMemorySearchTool, createMemoryGetTool } from "../memory/tools"
 import { resolveWorkspaceMemoryDirs } from "../memory/paths"
+import { workspaceFile } from "../hooks/changed-files"
+import { getDecisionTurn } from "../decision/config"
+import { createDecisionCheckTool } from "./tools/decision-check-tool"
 import { createSchedulerTool } from "./tools/scheduler-tool"
 import { createSkillEvolutionTool } from "./tools/skill-evolution-tool"
 import {
@@ -1516,6 +1519,7 @@ export function createScopedMcpCapabilityService(
   onHookResult: HookResultCallback | undefined,
   onFailureFuseNotice: FailureFuseNoticeCallback | undefined,
   baseContext: {
+    getChangedFiles?: () => string[]
     workspacePath: string
     threadId: string
     abortSignal?: AbortSignal
@@ -1771,6 +1775,7 @@ export function createScopedMcpCapabilityService(
       const hookContext: HookContext = {
         toolName: tool.toolId,
         toolArgs: args,
+        changedFiles: baseContext.getChangedFiles?.(),
         workspacePath: baseContext.workspacePath,
         sessionId: baseContext.threadId,
         agentId: baseContext.agentId,
@@ -1860,6 +1865,7 @@ export function createScopedMcpCapabilityService(
       signal?.throwIfAborted()
       const postContext: HookContext = {
         ...hookContext,
+        changedFiles: baseContext.getChangedFiles?.(),
         toolArgs: effectiveArgs,
         toolResult: result.text
       }
@@ -3296,7 +3302,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           status: "error"
         })
         const owner = observe && (observe === observeChild ? nestedRepetitionRun() : repetition)
-        if (owner?.turn.enabled && !owner.hooks.signal.aborted && owner.hooks.active()) {
+        if (owner?.turn.loopEnabled && !owner.hooks.signal.aborted && owner.hooks.active()) {
           const rejected = recovered.kind === "schema" || error instanceof ToolInputParsingException
           owner.results?.record(request.tool && !rejected ? receipt : undefined)
         }
@@ -3639,7 +3645,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       createTurnCompletionGateMiddleware({
         ownerRunToken: currentRunMessageQueueOwnerToken,
         get streamFinishReasons() {
-          return repetition?.turn.enabled ? repetition.streamFinishReasons : undefined
+          return repetition?.turn.loopEnabled ? repetition.streamFinishReasons : undefined
         },
         todoGateEnabled: mainTodosEnabled && turnCompletionTodoGateEnabled,
         onRecovery: onTurnCompletionRecovery,
@@ -3676,7 +3682,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
               const finish = readFinishSignal(reply) ?? repetition.streamFinishReasons.get(reply)
               if (finish !== "stop") return
               if (splitBotInlineReasoning(extractVisibleText(reply.content)).body.trim()) {
-                repetition.turn.step = 0
+                repetition.turn.resetStep("user_input")
               }
             }
           : undefined
@@ -5144,6 +5150,7 @@ async function runWorkerStopHooksWithRevision({
   workspacePath: string
   abortSignal: AbortSignal
   getStopContext: () => {
+    changedFiles?: string[]
     userMessage?: string
     assistantResponse?: string
     toolCalls?: string[]
@@ -5157,6 +5164,7 @@ async function runWorkerStopHooksWithRevision({
 }): Promise<boolean> {
   let revisionCount = 0
   while (!abortSignal.aborted) {
+    const stopContext = getStopContext()
     const stopResult = await runHooksEnriched(
       getEnabledHooks(workspacePath),
       "Stop",
@@ -5164,7 +5172,8 @@ async function runWorkerStopHooksWithRevision({
         workspacePath,
         sessionId,
         agentId,
-        stopContext: getStopContext(),
+        stopContext,
+        abortSignal,
         ...isolatedHookContext
       },
       onHookResult
@@ -5635,6 +5644,7 @@ export interface CreateAgentRuntimeOptions {
   skillUseTracker?: SkillUseTracker
   /** Callback invoked after successful write/edit/upload filesystem operations. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
+  turnChangedFiles?: Set<string>
   /** Optional domain check on effective write_file/edit_file content before any write. */
   validateFileRead?: (canonicalFilePath: string) => string | undefined
   validateFileWrite?: (filePath: string, content: string) => string | undefined
@@ -5750,7 +5760,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     hookScope: providedHookScope,
     skillHookKeys,
     skillUseTracker,
-    onFileMutation
+    turnChangedFiles = new Set<string>()
   } = options
   const sideConversationLifetime = getSideThreadLifetimeSignal(threadId)
   const sideConversationSignal = sideConversationLifetime && options.abortSignal
@@ -5787,6 +5797,13 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // Host-side derivations (hooks, thread data, memory, registry, adoption) keep
   // using workspacePath; the validated isolation boundary owns the file root.
   const fileRoot = options.worktreeIsolation?.workspaceRoot ?? workspacePath
+  const realFileRoot = await fs.realpath(fileRoot).catch(() => fileRoot)
+  const getChangedFiles = () => [...turnChangedFiles]
+  const onFileMutation = (filePath: string, kind: AgentFileMutationKind) => {
+    const relativePath = workspaceFile(fileRoot, filePath) ?? workspaceFile(realFileRoot, filePath)
+    if (relativePath) turnChangedFiles.add(relativePath)
+    options.onFileMutation?.(filePath, kind)
+  }
   if (options.worktreeIsolation) {
     console.log("[Runtime] Isolated file root:", fileRoot, "(host workspace:", workspacePath + ")")
   }
@@ -6097,6 +6114,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     projectCode,
     projectDir,
     onFileMutation,
+    turnChangedFiles,
     validateFileRead: options.validateFileRead,
     validateFileWrite: options.validateFileWrite,
     // Shell file telemetry follows Bash First exactly where the prompts apply
@@ -6612,6 +6630,7 @@ The workspace root is: ${fileRoot}`
     onHookResult,
     onFailureFuseNotice,
     {
+      getChangedFiles,
       workspacePath,
       threadId,
       abortSignal: sideConversationSignal,
@@ -6718,6 +6737,8 @@ The workspace root is: ${fileRoot}`
   }
 
   const extraTools: RuntimeTool[] = []
+  if (!isWorkflowMode && getDecisionTurn(threadId)?.features.tool)
+    extraTools.push(createDecisionCheckTool())
   if (options.enableRequestUserInput) {
     extraTools.push(
       createRequestUserInputTool({
@@ -6820,6 +6841,7 @@ The workspace root is: ${fileRoot}`
         agentProfiles: workflowAgentProfiles,
         subagentDeps: {
           traceContext,
+          streamChecks: options.repetitionRun?.turn.checks,
           repetitionChannels: options.repetitionRun && (() =>
             options.repetitionRun?.turn.enabled ? options.repetitionRun.channels : undefined),
           createRuntime: async (subagentOptions): Promise<WorkflowSubagentRuntime> => {
@@ -6997,6 +7019,7 @@ The workspace root is: ${fileRoot}`
     ...eagerMcpMetadata.map((tool) => tool.toolId)
   ])
   const toolHookMiddleware = createToolHookMiddleware({
+    getChangedFiles,
     workspacePath,
     threadId: options.threadId,
     abortSignal: sideConversationSignal,
@@ -7234,7 +7257,9 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
     // worker hooks AND execute child-process env match the main session (both
     // derive from these LocalSandbox/runtime options). SESSION_ID intentionally
     // stays the worker thread id and is not part of this bundle.
+    const workerChangedFiles = new Set<string>()
     const workerHarnessContext = {
+      turnChangedFiles: workerChangedFiles,
       agentId: workerInput.workerId,
       onFileMutation,
       systemId,
@@ -7259,7 +7284,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
     let discardedUsage: CoordinatorWorkerTokenUsage | undefined
     let reportedUsage: CoordinatorWorkerTokenUsage | undefined
     const workerRepetition = workerChannels?.has("team")
-      ? new RepetitionRun(new RepetitionTurn(workerChannels), {
+      ? new RepetitionRun(new RepetitionTurn(workerChannels, options.repetitionRun?.turn.checks), {
           signal: workerInput.abortSignal,
           active: () => !workerInput.abortSignal.aborted,
           pendingInput: () => false,
@@ -7706,6 +7731,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
         workspacePath,
         abortSignal: workerInput.abortSignal,
         getStopContext: () => ({
+          changedFiles: [...workerChangedFiles],
           userMessage: effectiveWorkerPrompt,
           assistantResponse: finalText.trim(),
           toolCalls: Array.from(workerToolNames),
@@ -8019,11 +8045,16 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
   )
 
   backend.setGitWorkflowCommitOnly(false)
-  const mainTools = isCoordinatorMode ? coordinatorWorkerToolsForMain : finalTools
-  // Task-tool subagents must not orchestrate workflows of their own.
-  const workerTools = finalTools.filter(
-    (runtimeTool) => (runtimeTool as { name?: string }).name !== "workflow"
-  )
+  const mainTools = isCoordinatorMode
+    ? [
+        ...coordinatorWorkerToolsForMain,
+        ...finalTools.filter((t) => (t as { name?: string }).name === "decision_check")
+      ]
+    : finalTools
+  const workerTools = finalTools.filter((runtimeTool) => {
+    const name = (runtimeTool as { name?: string }).name
+    return name !== "workflow" && name !== "decision_check"
+  })
   const coordinatorSubagents: ReturnType<typeof buildCoordinatorWorkerSubagents> = []
 
   console.log(

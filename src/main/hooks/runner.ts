@@ -4,6 +4,7 @@ import { prepareMarketCommand, resolveMarketRuntimePath } from "../services/mark
 import { spawn } from "node:child_process"
 import { ChatOpenAI } from "@langchain/openai"
 import { HumanMessage, SystemMessage } from "@langchain/core/messages"
+import { withHookBridge } from "./bridge"
 import { decodeHookOutput } from "./output-encoding"
 import type { HookConfig, HookEvent, HookResult, HookUserContextField } from "./types"
 import { getHookModelRef, getTimeoutBounds } from "./types"
@@ -94,6 +95,7 @@ const firedOnceHookKeys = new Map<string, SessionOnceKeys>()
 const _regexCache = new Map<string, RegExp | null>()
 
 export interface HookContext {
+  changedFiles?: string[]
   toolName?: string
   toolArgs?: Record<string, unknown>
   toolResult?: string
@@ -134,6 +136,7 @@ export interface HookContext {
   subagent?: { id?: string; name?: string; status?: string }
   /** Stop event context — gives hooks visibility into what the agent did this turn */
   stopContext?: {
+    changedFiles?: string[]
     userMessage?: string
     assistantResponse?: string
     toolCalls?: string[]
@@ -557,6 +560,7 @@ function buildHookStdinPayload(event: HookEvent, context: HookContext, hook: Hoo
   if (context.skillRoot) payload.skill_root = context.skillRoot
   if (context.skillTriggerToolName) payload.skill_trigger_tool_name = context.skillTriggerToolName
   if (context.subagent) payload.subagent = context.subagent
+  if (context.changedFiles?.length) payload.changed_files = context.changedFiles
   if (context.stopContext) payload.stop_context = context.stopContext
   return stringifyAsciiJson(payload)
 }
@@ -722,6 +726,8 @@ function executeCommandHook(
     // Write the Claude Code JSON payload to stdin so hooks can parse structured input.
     // Wrapped in try/catch — child may already be dead if spawn failed.
     try {
+      // A command may exit without reading stdin.
+      child.stdin?.on("error", () => {})
       child.stdin?.end(stdinPayload)
     } catch {
       /* ignore — error event will fire */
@@ -886,6 +892,7 @@ function buildPromptHookUserMessage(
   return JSON.stringify(
     {
       hook_event_name: event,
+      ...(context.changedFiles?.length ? { changed_files: context.changedFiles } : {}),
       policy,
       ...(userContext ? { user_context: userContext } : {}),
       ...(context.userPrompt ? { prompt: context.userPrompt } : {}),
@@ -1222,7 +1229,13 @@ async function executeHook(
   // real exit code before writing setup-state or starting SessionStart. Even
   // if a workspace/CC-imported config says async:true, run Setup synchronously.
   if (hookRunsAsynchronously(hook, event, context)) {
-    void executeSyncHook(hook, context, event)
+    // Session teardown can remove the thread as soon as we return. Wait for
+    // bridge setup and spawn, but never for the detached command to finish.
+    const launch =
+      event === "SessionEnd" && (hook.type ?? "command") === "command"
+        ? Promise.withResolvers<void>()
+        : undefined
+    void executeSyncHook(hook, context, event, launch?.resolve)
       .then((late) => {
         const finalLate: HookResult = {
           ...applyForcedOutcome(late, hook),
@@ -1249,6 +1262,8 @@ async function executeHook(
         }
         recordHookResult(event, hook, finalLate, context, onLateHookResult)
       })
+      .finally(() => launch?.resolve())
+    if (launch) await launch.promise
     return {
       exitCode: 0,
       stdout: "",
@@ -1277,7 +1292,8 @@ export function postToolUseHookAffectsResult(hook: HookConfig, context: HookCont
 async function executeSyncHook(
   hook: HookConfig,
   context: HookContext,
-  event: HookEvent
+  event: HookEvent,
+  onCommandLaunch?: () => void
 ): Promise<HookResult> {
   const startedAt = Date.now()
   const diagnostic = getHookLoggingConfig().diagnostic
@@ -1348,7 +1364,12 @@ async function executeSyncHook(
       if (commandWorkspaceKey && context.sessionId && event !== "SessionEnd") {
         releaseSideCommand = trackSideThreadHook(context.sessionId, commandWorkspaceKey)
       }
-      return executeCommandHook(hook, env, builtPayload, cwd)
+      return withHookBridge(event, context, env, getEffectiveTimeout(hook), signal, () => {
+        dispatchSignal?.throwIfAborted()
+        const result = executeCommandHook(hook, env, builtPayload, cwd)
+        onCommandLaunch?.()
+        return result
+      })
     }
     // Synchronous formatters and other command hooks may read/modify any file.
     // Coordinate their actual process lifetime with tool IO, without acquiring
@@ -1491,6 +1512,11 @@ function enrichContextFromHook(hook: HookConfig, context: HookContext): HookCont
   const scopedHook = hook as ScopedHook
   return {
     ...context,
+    changedFiles: context.changedFiles ?? context.stopContext?.changedFiles,
+    stopContext:
+      context.stopContext?.changedFiles?.length === 0
+        ? { ...context.stopContext, changedFiles: undefined }
+        : context.stopContext,
     pluginId: context.pluginId ?? scopedHook.pluginId,
     pluginName: context.pluginName ?? scopedHook.pluginName,
     pluginRoot: context.pluginRoot ?? scopedHook.pluginRoot,

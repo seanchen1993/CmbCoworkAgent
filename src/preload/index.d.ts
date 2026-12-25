@@ -1,3 +1,4 @@
+import type { DecisionModelApi } from "../shared/decision-model"
 import type {
   DesignRequirementPageRequest, DesignRequirementPageResult,
   DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
@@ -321,7 +322,11 @@ import type {
   WindowCloseBehavior
 } from "../shared/close-to-tray"
 import type { StartupView } from "../shared/startup-view"
-import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
+import type {
+  AgentRuntimeSettings,
+  AgentToolStrategy,
+  DecisionFeatures
+} from "../shared/agent-runtime-limits"
 import type { ModelRetrySettings } from "../shared/model-retry-settings"
 
 interface ElectronAPI {
@@ -347,8 +352,10 @@ interface ElectronAPI {
   getAgentRuntimeSettings: () => Promise<AgentRuntimeSettings>
   getModelRetrySettings: () => Promise<ModelRetrySettings>
   setModelRetrySettings: (value: ModelRetrySettings) => Promise<ModelRetrySettings>
+  setGarbledGuardEnabled: (value: boolean) => Promise<boolean>
   setRepetitionGuardEnabled: (value: boolean) => Promise<boolean>
   setAgentToolStrategy: (value: AgentToolStrategy) => Promise<AgentRuntimeSettings>
+  setDecisionFeatures: (value: DecisionFeatures) => Promise<AgentRuntimeSettings>
   setAgentRuntimeRecursionLimit: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeRemoveTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>
@@ -1440,6 +1447,7 @@ interface CustomAPI {
     close(id: string): Promise<void>
   }
   models: {
+    decisions: DecisionModelApi
     getCatalog: () => Promise<{
       models: ModelConfig[]
       providers: Provider[]
