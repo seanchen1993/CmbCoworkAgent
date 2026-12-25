@@ -54,6 +54,7 @@ import { randomUUID } from "crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { TurnTraceRecorder } from "./trace/turn-trace-recorder"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
+import { botToolSequence } from "./bot-tool-admission"
 import {
   runAdmittedTool,
   waitForToolApproval,
@@ -788,29 +789,6 @@ const SHARED_TOOL_NAMES = new Set([
 
 const MAX_PARALLEL_TASK_SUBAGENTS = 3
 
-const BOT_BROWSER_ACTIONS = new Set([
-  "observe",
-  "navigate",
-  "click",
-  "fill",
-  "press",
-  "scroll",
-  "screenshot",
-  "close",
-  "upload",
-  "dialog",
-  "request_help",
-  "read_page",
-  "read_wps_document",
-  "hover",
-  "drag",
-  "select",
-  "fill_form",
-  "wait",
-  "evaluate",
-  "back"
-])
-
 type RuntimePromptToolPolicy = {
   isProjectMode: boolean
   includeCurrentTime: boolean
@@ -896,16 +874,6 @@ function duplicateWorkflowError(threadId: string): string | undefined {
 const toolConcurrencyLocks = new Map<string, AsyncRWLock>()
 const taskConcurrencyLimiters = new Map<string, AsyncSemaphore>()
 
-// Host coordination must not wait for an executor that holds a workspace gate
-// (possibly awaiting human approval). Executors retain their own file/browser locks.
-const BOT_WORK_COORDINATION_TOOLS = new Set([
-  "bot_work_list", "bot_work_read", "bot_work_search", "bot_work_projects",
-  "bot_work_create", "bot_work_send", "bot_work_continue", "bot_work_complete",
-  "bot_thread_list", "bot_thread_read", "bot_group_chat_history", "bot_thread_rename", "bot_work_rename", "bot_work_stop",
-  "bot_thread_link", "bot_work_unlink", "bot_thread_delete", "bot_work_delete",
-  "bot_feature_list", "bot_feature_read", "bot_feature_update"
-])
-
 function getToolConcurrencyLock(queueId: string): AsyncRWLock {
   let lock = toolConcurrencyLocks.get(queueId)
   if (!lock) {
@@ -922,6 +890,16 @@ export function withToolFileWriteLock<T>(
   signal?: AbortSignal
 ): Promise<T> {
   return runAdmittedTool(getToolConcurrencyLock(queueId), "write", operation, signal)
+}
+
+/** The file backend owns canonical path/inode exclusion. Keep a shared runtime
+ * permit only for this file phase so opaque commands still exclude it. */
+export function withBotFileAccess<T>(
+  queueId: string,
+  operation: () => Promise<T>,
+  signal: AbortSignal
+): Promise<T> {
+  return runAdmittedTool(getToolConcurrencyLock(queueId), "read", operation, signal)
 }
 
 /**
@@ -965,6 +943,9 @@ function createGradedToolConcurrencyMiddleware(
 ) {
   const lock = getToolConcurrencyLock(queueId)
   const taskLimiter = getTaskConcurrencyLimiter(queueId)
+  // This map belongs to a single run, not to every Bot using the directory.
+  // Host transactions still fence conflicting writes from other runs.
+  const botEffects = userInputWithoutToolLock ? new Map<string, AsyncRWLock>() : undefined
   return createMiddleware({
     name: "gradedToolConcurrency",
     wrapToolCall: async (request, handler) => {
@@ -988,30 +969,25 @@ function createGradedToolConcurrencyMiddleware(
       }
       const rejected = duplicate()
       if (rejected) return rejected
-      if (
-        (request.tool && (shellMonitors?.has(request.tool) || userInputTools.has(request.tool))) ||
-        (userInputWithoutToolLock &&
-          (toolCall?.name === "bot_send_message" ||
-            toolCall?.name === "bot_set_reply_mentions" ||
-            (toolCall?.name !== undefined && BOT_WORK_COORDINATION_TOOLS.has(toolCall.name)) ||
-            toolCall?.name === "request_user_input" ||
-            (toolCall?.name === "bot_browser" &&
-              isRecord(toolCall.args) &&
-              toolCall.args.action === "request_help"))) ||
-        ((userInputWithoutToolLock || botBrowserToolsOwnFileLock) &&
-          toolCall?.name === "bot_request_browser_help") ||
-        (botBrowserToolsOwnFileLock &&
-          toolCall?.name === "bot_browser" &&
-          isRecord(toolCall.args) &&
-          typeof toolCall.args.action === "string" &&
-          BOT_BROWSER_ACTIONS.has(toolCall.args.action))
-      ) {
+      if (request.tool && (shellMonitors?.has(request.tool) || userInputTools.has(request.tool)))
         return handler(request)
-      }
+
+      const sequence = userInputWithoutToolLock || botBrowserToolsOwnFileLock
+        ? botToolSequence(request.tool, toolCall?.name, toolCall?.args, userInputWithoutToolLock, botBrowserToolsOwnFileLock)
+        : null
+      if (sequence === "") return handler(request)
       const tier = classifyToolConcurrency(toolCall)
       // A task can legitimately wait for long-running children. Only cancellation ends its wait.
       if (tier === "bypass") return taskLimiter.run(async () => handler(request), signal)
       try {
+        if (sequence && botEffects) {
+          let effect = botEffects.get(sequence)
+          if (!effect) {
+            effect = new AsyncRWLock()
+            botEffects.set(sequence, effect)
+          }
+          return await runAdmittedTool(effect, "write", async () => handler(request), signal)
+        }
         const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec"].includes(
           toolCall?.name ?? ""
         )

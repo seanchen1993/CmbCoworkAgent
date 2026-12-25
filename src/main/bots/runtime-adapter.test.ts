@@ -249,7 +249,7 @@ vi.mock("../agent/agent-run-service", () => ({
   steerAgentRun: fixture.steer
 }))
 vi.mock("../agent/runtime", () => ({
-  withToolFileWriteLock: fixture.fileLock,
+  withBotFileAccess: fixture.fileLock,
   withCheckpointer: (
     _thread: string,
     read: (saver: { getTuple: typeof fixture.checkpointTuple }) => unknown
@@ -4079,11 +4079,10 @@ describe("Bot Runtime integration", () => {
       expect(context.toolConcurrencyQueueId).toBe(`workspace:${workspacePath}`)
       expect(context.verifyResolvedThread!({ workspacePath, metadata: original })).toBeNull()
       const upload = vi.fn(async () => "uploaded")
-      const withUpload = fixture.browserTools.mock.calls.at(-1)![5] as (
-        operation: () => Promise<string>
-      ) => Promise<string>
-      await withUpload(upload)
-      expect(fixture.fileLock).toHaveBeenCalledWith(context.toolConcurrencyQueueId, upload, expect.any(AbortSignal))
+      const withUpload = fixture.browserTools.mock.calls.at(-1)![5] as import("./browser").BotBrowserFileLock
+      const transfer = new AbortController()
+      await withUpload(upload, transfer.signal)
+      expect(fixture.fileLock).toHaveBeenCalledWith(context.toolConcurrencyQueueId, upload, transfer.signal)
       expect(upload).toHaveBeenCalledTimes(1)
       expect(fixture.update).not.toHaveBeenCalled()
       fixture.thread.mockReturnValue({
@@ -6556,11 +6555,10 @@ describe("Bot Runtime integration", () => {
     expect(context.userInputWithoutToolLock).toBe(true)
     expect(context.botBrowserToolsOwnFileLock).toBe(true)
     const upload = vi.fn(async () => "attached")
-    const withFileLock = fixture.browserTools.mock.calls[0][5] as (
-      operation: typeof upload
-    ) => Promise<string>
-    expect(await withFileLock(upload)).toBe("attached")
-    expect(fixture.fileLock).toHaveBeenCalledWith('bot-group:["g","a"]', upload, expect.any(AbortSignal))
+    const withFileLock = fixture.browserTools.mock.calls[0][5] as import("./browser").BotBrowserFileLock
+    const transfer = new AbortController()
+    expect(await withFileLock(upload, transfer.signal)).toBe("attached")
+    expect(fixture.fileLock).toHaveBeenCalledWith('bot-group:["g","a"]', upload, transfer.signal)
     expect(upload).toHaveBeenCalledTimes(1)
     expect(fixture.announce).not.toHaveBeenCalled()
     expect(fixture.summary).not.toHaveBeenCalled()

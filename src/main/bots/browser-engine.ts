@@ -2,6 +2,8 @@ import type { BrowserContext, Page } from "playwright"
 
 import type { WpsDocumentReadOptions, WpsDocumentText } from "../browser/core/wps-document"
 
+export const BOT_SCREENSHOT_TIMEOUT_MS = 60_000
+
 export type BotBrowserToolbarAction = {
   action: "back" | "forward" | "reload" | "new" | "close" | "navigate" | "return"
   url?: string
@@ -17,7 +19,7 @@ export interface BotBrowserEngine {
   getTitle(page: Page): Promise<string>
   getPageState(page: Page): Promise<{ title: string; canGoBack: boolean; canGoForward: boolean }>
   /** Capture the owned page. Previews remain viewport JPEGs; task attachments are PNGs. */
-  capturePage(page: Page, format?: "preview" | "thumbnail" | "png" | "fullPagePng"): Promise<Buffer>
+  capturePage(page: Page, format?: "preview" | "thumbnail" | "png" | "fullPagePng", signal?: AbortSignal): Promise<Buffer>
   show(page: Page, generation?: number, instruction?: string): Promise<void>
   onWindowHidden(listener: (page: Page, generation: number) => void): () => void
   /** Exclude trusted browser chrome from task-owned content pages. */

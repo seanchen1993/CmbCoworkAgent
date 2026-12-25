@@ -1,6 +1,7 @@
 import { createMiddleware } from "langchain"
 import { ToolMessage } from "@langchain/core/messages"
 import { BOT_CONTINUATION_KIND } from "../../shared/bots/turn-feedback"
+import { isBotCoordinationTool } from "./bot-tool-admission"
 import { acceptedBotDispatch } from "./bot-dispatch-feedback"
 
 /** Per physical main-chat turn. Never inherited by a worker or persisted as a user preference. */
@@ -11,49 +12,6 @@ export interface ForegroundWorkBudget {
   yieldCommand(): void
 }
 
-const COORDINATION = new Set([
-  "request_user_input",
-  "bot_request_browser_help",
-  "write_todos",
-  "bot_work_create",
-  "bot_skill_dispatch",
-  "bot_work_send",
-  "bot_work_continue",
-  "bot_work_complete",
-  "bot_work_list",
-  "bot_work_read",
-  "bot_work_search",
-  "bot_work_projects",
-  "bot_thread_rename",
-  "bot_work_rename",
-  "bot_work_stop",
-  "bot_thread_list",
-  "bot_thread_read",
-  "bot_thread_link",
-  "bot_work_unlink",
-  "bot_thread_delete",
-  "bot_work_delete",
-  "bot_feature_list",
-  "bot_feature_read",
-  "bot_feature_update",
-  "bot_send_message",
-  "bot_list_groups",
-  "bot_search_group_members",
-  "bot_set_reply_mentions",
-  "bot_group_chat_history",
-  "bot_memory_search",
-  "bot_memory_list",
-  "bot_memory_get",
-  "bot_remember",
-  "bot_forget",
-  "bot_update_profile",
-  "bot_update_teammate",
-  "bot_create_teammate",
-  "bot_react_to_message",
-  "bot_schedule",
-  "bot_list_peers",
-  "bot_delegate"
-])
 const NOTICE =
   "Foreground execution budget reached. This tool has NOT run. Call bot_work_create or continue the existing task/Feature now. Pass its goal, constraints, workspace and any already verified findings and command receipts. Do not repeat completed actions or restart an accepted command. Call without accompanying text. The host acknowledges the accepted task and ends the turn."
 
@@ -71,7 +29,8 @@ export function createForegroundWorkBudget(options: {
   return {
     beforeTool(name, args) {
       if (
-        COORDINATION.has(name) ||
+        name === "request_user_input" || name === "write_todos" ||
+        isBotCoordinationTool(name) ||
         name.startsWith("bot_schedule_") ||
         (name === "bot_browser" && (args as { action?: string } | null)?.action === "request_help")
       )

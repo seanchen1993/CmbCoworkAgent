@@ -13,9 +13,10 @@ import {
   symlinkSync
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
+import { withFileOperation, withWorkspaceExecution } from "../agent/file-operation-lock"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { BotBrowserService } from "./browser"
+import { BotBrowserService, type BotBrowserFileLock } from "./browser"
 import type { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import { OwnedPageAutomation } from "../browser/automation/owned-page"
 import type { BotBrowserEngine, BotBrowserToolbarAction } from "./browser-engine"
@@ -102,6 +103,14 @@ let toolbar:
   | undefined
 let hidden: ((page: TestPage, generation: number) => void) | undefined
 const signal = () => new AbortController().signal
+function expectUploadSnapshot(page: TestPage, file: string) {
+  expect(page.setInputFiles).toHaveBeenCalledOnce()
+  const [snapshot] = page.setInputFiles.mock.calls[0]
+  expect(snapshot).not.toBe(realpathSync(file))
+  expect(basename(snapshot)).toBe(basename(file))
+  expect(readFileSync(snapshot)).toEqual(readFileSync(file))
+  return snapshot
+}
 function deferred() {
   let resolve!: () => void
   const promise = new Promise<void>((done) => {
@@ -487,6 +496,217 @@ describe("Bot browser ownership and control", () => {
     } finally { vi.useRealTimers() }
   })
 
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jqasAAAAASUVORK5CYII=", "base64")
+  it.each([false, true])("shares the screenshot's 60 s deadline across scope admission and capture (fullPage=%s)", async fullPage => {
+    service = new BotBrowserService(launch, () => directory)
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const engine = await launch.mock.results[0].value as BotBrowserEngine
+    const { lock } = service as unknown as { lock: AsyncKeyedLock }
+    const hold = deferred(), captureStarted = deferred(), finish = deferred()
+    const blocked = lock.withKey("scope:a", () => hold.promise)
+    const fileStage = vi.fn()
+    let captureSignal: AbortSignal | undefined
+    vi.mocked(engine.capturePage).mockImplementationOnce(async (_page, _format, child) => {
+      captureSignal = child
+      captureStarted.resolve()
+      await finish.promise
+      return png
+    })
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const shot = service.act("a", { action: "screenshot", pageId, fullPage }, signal(), undefined, operation => {
+        fileStage()
+        return operation()
+      })
+      const outcome = expect(shot).rejects.toThrow("截图超时（60 秒）")
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(engine.capturePage).not.toHaveBeenCalled()
+      hold.resolve()
+      await blocked
+      await captureStarted.promise
+      // No filesystem writer is held while a CDP request waits indefinitely.
+      expect(fileStage).not.toHaveBeenCalled()
+      await withWorkspaceExecution(directory, "write", async () => {})
+      await vi.advanceTimersByTimeAsync(28_999)
+      expect(captureSignal?.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      await outcome
+      expect(captureSignal?.aborted).toBe(true)
+      expect(context.entries[0].closed).toBe(true)
+      finish.resolve()
+      await new Promise<void>(done => setImmediate(done))
+      expect(fileStage).not.toHaveBeenCalled()
+      expect(readdirSync(directory)).toEqual([])
+      expect(JSON.parse(await service.act("a", { action: "observe" }, signal())).pageId).not.toBe(pageId)
+    } finally {
+      finish.resolve()
+      hold.resolve()
+      vi.useRealTimers()
+    }
+  })
+
+  it("releases the scope before waiting for filesystem admission, rechecks authority and never publishes a stale screenshot", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const engine = await launch.mock.results[0].value as BotBrowserEngine
+    vi.mocked(engine.capturePage).mockResolvedValueOnce(png)
+    const started = deferred()
+    let outcome!: Promise<unknown>
+    await withWorkspaceExecution(directory, "write", async () => {
+      const shot = service.act("a", { action: "screenshot", pageId }, signal(), undefined, operation => {
+        started.resolve()
+        return operation()
+      })
+      outcome = expect(shot).rejects.toThrow("控制权已改变")
+      await started.promise
+      expect(engine.capturePage).toHaveBeenCalledOnce()
+      await service.takeOver("a", pageId)
+      expect(readdirSync(directory)).toEqual([])
+    })
+    await outcome
+    await service.giveBack("a")
+    expect(readdirSync(directory)).toEqual([])
+  })
+
+  it("takes an upload snapshot under file admission, then releases both gates before the browser consumes it", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    const original = join(directory, "report.txt")
+    writeFileSync(original, "original")
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const page = context.entries[0]
+    const started = deferred(), release = deferred(), entered = deferred()
+    let holding = false
+    page.setInputFiles.mockImplementationOnce(async path => {
+      expect(holding).toBe(false)
+      entered.resolve()
+      await release.promise
+      expect(readFileSync(path, "utf8")).toBe("original")
+    })
+    let upload!: Promise<string>
+    try {
+      await withFileOperation(directory, original, "write", async () => {
+        upload = service.act("a", { action: "upload", fileId: original, name: "Upload", pageId }, signal(), undefined, async operation => {
+          holding = true
+          started.resolve()
+          try { return await operation() } finally { holding = false }
+        })
+        await started.promise
+        await service.act("a", { action: "observe", pageId }, signal())
+        expect(page.setInputFiles).not.toHaveBeenCalled()
+      })
+      await entered.promise
+      await withWorkspaceExecution(directory, "write", async () => writeFileSync(original, "updated"))
+      release.resolve()
+      await upload
+      const [snapshot] = page.setInputFiles.mock.calls[0]
+      expect(readFileSync(snapshot, "utf8")).toBe("original")
+      await page.close()
+      await vi.waitFor(() => expect(existsSync(snapshot)).toBe(false))
+    } finally {
+      release.resolve()
+    }
+  })
+
+  it("pins an implicit upload target through a same-URL reload while waiting to resolve the page", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    const action = { action: "upload" as const, name: "Upload", fileId: "upload.txt" }
+    writeFileSync(join(directory, action.fileId), "sensitive")
+    await expect(service.act("a", action, signal())).rejects.toThrow("请重新观察")
+    await service.act("a", { action: "observe" }, signal())
+    const page = context.entries[0]
+    const manager = service as unknown as { pages: Map<string, { restoring?: Promise<void> }> }
+    const current = [...manager.pages.values()][0]
+    // Simulate a restoring target. The lookup started in the original document.
+    const ready = deferred()
+    current.restoring = ready.promise
+    const upload = service.act("a", action, signal())
+    const rejected = expect(upload).rejects.toThrow("网页已变化")
+    try {
+      await vi.waitFor(() => expect((service as unknown as { lock: AsyncKeyedLock }).lock.has("scope:a")).toBe(true))
+      page.emit("framenavigated")
+    } finally {
+      ready.resolve()
+    }
+    await rejected
+    expect(page.setInputFiles).not.toHaveBeenCalled()
+  })
+
+  it("never attaches an authorized upload to a replacement document at the same URL", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const page = context.entries[0]
+    writeFileSync(join(directory, "upload.txt"), "sensitive")
+    page.getByLabel.mockImplementationOnce(() => ({
+      count: async () => { page.emit("framenavigated"); return 1 },
+      setInputFiles: page.setInputFiles
+    }))
+    await expect(service.act("a", { action: "upload", name: "Upload", fileId: "upload.txt", pageId },
+      signal())).rejects.toThrow("网页已变化")
+    expect(page.setInputFiles).not.toHaveBeenCalled()
+  })
+
+  it("rejects an oversized upload before preparing its browser input", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const path = join(directory, "huge.bin")
+    writeFileSync(path, "")
+    truncateSync(path, 100 * 1024 * 1024 + 1)
+    await expect(service.act("a", { action: "upload", name: "Upload", fileId: path, pageId }, signal())).rejects.toThrow("100 MiB")
+    expect(context.entries[0].getByLabel).not.toHaveBeenCalled()
+  })
+
+  it("releases download capacity and shutdown even when saveAs and delete never settle", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    await service.act("a", { action: "observe" }, signal())
+    const started = deferred(), finish = deferred()
+    const pending = {
+      suggestedFilename: () => "stalled.csv",
+      saveAs: async () => { started.resolve(); await finish.promise },
+      cancel: vi.fn(async () => {}),
+      delete: vi.fn(() => finish.promise)
+    }
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      context.entries[0].emit("download", pending)
+      await started.promise
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(pending.cancel).toHaveBeenCalledOnce()
+      await service.close()
+      expect(pending.delete).toHaveBeenCalledOnce()
+      expect(existsSync(join(directory, "downloads"))).toBe(false)
+    } finally { finish.resolve(); vi.useRealTimers() }
+  })
+
+  it("drops a download arriving after its project scope has been released", async () => {
+    service = new BotBrowserService(launch, () => directory)
+    await service.act("a", { action: "observe" }, signal())
+    const entered = deferred(), finish = deferred(), deleted = deferred()
+    const download = {
+      suggestedFilename: () => "late.csv",
+      saveAs: async (path: string) => {
+        entered.resolve()
+        await finish.promise
+        writeFileSync(path, "late")
+      },
+      cancel: vi.fn(async () => {}),
+      delete: async () => deleted.resolve()
+    }
+    context.entries[0].emit("download", download)
+    try {
+      await entered.promise
+      const release = service.releaseProject("a")
+      const late = { ...download, cancel: vi.fn(async () => {}) }
+      context.entries[0].emit("download", late)
+      expect(late.cancel).toHaveBeenCalledOnce()
+      await release
+      expect(download.cancel).toHaveBeenCalledOnce()
+    } finally {
+      finish.resolve()
+      await deleted.promise
+    }
+    expect(existsSync(join(directory, "downloads"))).toBe(false)
+  })
+
   it("exports only the explicitly owned viewport PNG and leaves no attachment after a failed capture", async () => {
     service = new BotBrowserService(launch, () => directory)
     await expect(service.act("a", { action: "screenshot" }, signal())).rejects.toThrow("pageId")
@@ -495,11 +715,10 @@ describe("Bot browser ownership and control", () => {
     const capture = vi.mocked((await launch.mock.results[0].value as BotBrowserEngine).capturePage)
     await expect(service.act("b", { action: "screenshot", pageId }, signal())).rejects.toThrow("不属于此 Bot")
     expect(capture).not.toHaveBeenCalled()
-    const fileLock = vi.fn((operation: () => Promise<string>) => operation())
+    const fileLock = vi.fn((operation: () => Promise<string>) => operation()) as BotBrowserFileLock
     const shot = () => service.act("a", { action: "screenshot", pageId }, signal(), undefined, fileLock)
     capture.mockResolvedValueOnce(Buffer.from("not a PNG"))
     await expect(shot()).rejects.toThrow("PNG")
-    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jqasAAAAASUVORK5CYII=", "base64")
     capture.mockImplementationOnce(async () => {
       context.entries[0].address = "https://example.test/changed"
       return png
@@ -508,8 +727,8 @@ describe("Bot browser ownership and control", () => {
     expect(readdirSync(directory)).toEqual([])
     capture.mockResolvedValueOnce(png)
     const receipt = JSON.parse(await shot())
-    expect(fileLock).toHaveBeenCalledTimes(3)
-    expect(capture).toHaveBeenLastCalledWith(context.entries[0], "png")
+    expect(fileLock).toHaveBeenCalledTimes(1)
+    expect(capture).toHaveBeenLastCalledWith(context.entries[0], "png", expect.any(AbortSignal))
     expect(receipt).toEqual({ pageId, file: expect.stringMatching(/^网页截图-[\da-f-]+\.png$/), mimeType: "image/png", size: png.length,
       deliveryInput: { files: [receipt.file] } })
     expect(readdirSync(directory)).toEqual([receipt.file])
@@ -585,6 +804,22 @@ describe("Bot browser ownership and control", () => {
     } finally {
       finish.resolve()
       vi.useRealTimers()
+    }
+  })
+
+  it("uses an existing owned page while another scope is stalled on page creation", async () => {
+    const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+    const { lock } = service as unknown as { lock: AsyncKeyedLock }
+    const hold = deferred()
+    const holder = lock.withKey("pages", () => hold.promise)
+    try {
+      for (const id of [pageId, undefined]) {
+        const result = await service.act("a", { action: "observe", pageId: id }, AbortSignal.timeout(1500))
+        expect(JSON.parse(result).pageId).toBe(pageId)
+      }
+    } finally {
+      hold.resolve()
+      await holder
     }
   })
 
@@ -1520,7 +1755,12 @@ describe("Bot browser ownership and control", () => {
 
   it("publishes a downloaded file only after saving its complete contents", async () => {
     service = new BotBrowserService(launch, () => directory)
-    await service.act("a", { action: "observe" }, signal())
+    const admitted = vi.fn()
+    const owner = new AbortController()
+    await service.act("a", { action: "observe" }, owner.signal, undefined, (operation, downloadSignal) => {
+      admitted(downloadSignal?.aborted)
+      return operation()
+    })
     const entered = deferred()
     const finish = deferred()
     const deleted = deferred()
@@ -1542,8 +1782,11 @@ describe("Bot browser ownership and control", () => {
         .downloads[0]
       expect(saving.state).toBe("saving")
       expect(existsSync(join(directory, saving.file))).toBe(false)
+      expect(admitted).not.toHaveBeenCalled()
+      owner.abort()
       finish.resolve()
       await deleted.promise
+      expect(admitted).toHaveBeenCalledExactlyOnceWith(false)
       const saved = JSON.parse(await service.act("a", { action: "observe" }, signal())).downloads[0]
       expect(saved).toEqual({ file: saving.file, state: "saved" })
       expect(readFileSync(join(directory, saved.file), "utf8")).toBe(
@@ -1560,7 +1803,7 @@ describe("Bot browser ownership and control", () => {
     }
   })
 
-  it.each(["save failure", "oversize"])(
+  it.each(["save failure", "oversize", "existing peer file"])(
     "cleans a %s without deleting another file at the intended destination",
     async (failure) => {
       service = new BotBrowserService(launch, () => directory)
@@ -1576,7 +1819,7 @@ describe("Bot browser ownership and control", () => {
           await finish.promise
           if (failure === "save failure") throw new Error("Synthetic save failure")
           // A sparse file exercises the limit without allocating a 100 MiB buffer.
-          truncateSync(path, 100 * 1024 * 1024 + 1)
+          if (failure === "oversize") truncateSync(path, 100 * 1024 * 1024 + 1)
         }),
         cancel: vi.fn(async () => {}),
         delete: vi.fn(async () => deleted.resolve())
@@ -1587,6 +1830,9 @@ describe("Bot browser ownership and control", () => {
         const saving = JSON.parse(await service.act("a", { action: "observe" }, signal()))
           .downloads[0]
         const otherFile = join(directory, saving.file)
+        // The in-flight download is still in private storage. Only the peer writes here.
+        expect(existsSync(join(directory, "downloads"))).toBe(false)
+        mkdirSync(join(directory, "downloads"))
         writeFileSync(otherFile, "existing peer result")
         finish.resolve()
         await deleted.promise
@@ -2711,7 +2957,7 @@ describe("Bot browser ownership and control", () => {
     ).rejects.toMatchObject({ name: "BotError", code: "INVALID_INPUT" })
     expect(context.entries.every((page) => page.setInputFiles.mock.calls.length === 0)).toBe(true)
     await service.act("group-g--a", { action: "upload", name: "Upload", fileId: shared }, signal())
-    expect(context.entries[0].setInputFiles).toHaveBeenCalledWith(realpathSync(shared))
+    expectUploadSnapshot(context.entries[0], shared)
     const groupAlias = join(directory, "old-group-g")
     symlinkSync(group, groupAlias, process.platform === "win32" ? "junction" : "dir")
     await service.act(
@@ -2719,7 +2965,7 @@ describe("Bot browser ownership and control", () => {
       { action: "upload", name: "Upload", fileId: join(groupAlias, "shared.txt") },
       signal()
     )
-    expect(context.entries[1].setInputFiles).toHaveBeenCalledExactlyOnceWith(realpathSync(shared))
+    expectUploadSnapshot(context.entries[1], shared)
     expect(context.entries[2].setInputFiles).not.toHaveBeenCalled()
     await service.removeBot("a")
     expect(context.entries[0].closed).toBe(true)
@@ -2778,7 +3024,7 @@ describe("Bot browser ownership and control", () => {
     expect(result.note).toContain("has not been submitted")
     expect(JSON.stringify(result)).not.toContain(realpathSync(directory))
     expect(context.entries[0].getByLabel).toHaveBeenCalledWith("合成附件", { exact: true })
-    expect(context.entries[0].setInputFiles).toHaveBeenCalledWith(realpathSync(file))
+    expectUploadSnapshot(context.entries[0], file)
     expect(context.entries[0].click).not.toHaveBeenCalled()
     context.entries[0].setInputFiles.mockRejectedValueOnce(
       new Error("Input no longer accepts files")
@@ -3255,7 +3501,7 @@ describe("Bot browser ownership and control", () => {
         entered.resolve()
         await finish.promise
         return operation()
-      })
+      }) as BotBrowserFileLock
       const upload = service.act(
         "a",
         { action: "upload", pageId, fileId: "upload.txt", name: "Upload" },
@@ -3293,7 +3539,7 @@ describe("Bot browser ownership and control", () => {
     writeFileSync(file, "synthetic")
     const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
     await service.takeOver("a", pageId)
-    const fileLock = vi.fn(async (operation: () => Promise<string>) => operation())
+    const fileLock = vi.fn(async (operation: () => Promise<string>) => operation()) as BotBrowserFileLock
     const action = { action: "upload" as const, pageId, fileId: "upload.txt", name: "Upload" }
     const waiting = vi.fn()
     const pending = service.act("a", action, signal(), waiting, fileLock)
@@ -3310,7 +3556,7 @@ describe("Bot browser ownership and control", () => {
     const uploaded = JSON.parse(await service.act("a", action, signal(), waiting, fileLock))
     expect(fileLock).toHaveBeenCalledTimes(1)
     expect(uploaded.upload).toEqual({ filename: "upload.txt", state: "attached" })
-    expect(context.entries[0].setInputFiles).toHaveBeenCalledExactlyOnceWith(realpathSync(file))
+    expectUploadSnapshot(context.entries[0], file)
   })
 
   it("reobserves this Bot's replacement page when a queued target expired before human return", async () => {
@@ -3406,7 +3652,7 @@ describe("Bot browser ownership and control", () => {
       const { pageId } = JSON.parse(await service.act("a", { action: "observe" }, signal()))
       await service.takeOver("a", pageId)
       const waiting = vi.fn()
-      const fileLock = vi.fn(async (operation: () => Promise<string>) => operation())
+      const fileLock = vi.fn(async (operation: () => Promise<string>) => operation()) as BotBrowserFileLock
       const pending = service.act(
         "a",
         {

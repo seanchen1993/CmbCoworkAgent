@@ -13,8 +13,23 @@ const nonempty = (value: unknown): value is string => typeof value === "string" 
 function readDispatchReceipt(name: string, result: unknown): Record<string, unknown> | undefined {
   const message = record(result) ? result : undefined
   if (message?.status === "error" || message?.is_error) return
+  const raw = typeof result === "string" ? result : message?.content
+  if (typeof raw !== "string") return
+  let content = raw
+  const metadata = ToolMessage.isInstance(result) ? result.metadata : undefined
+  const dispatch = metadata?.botDispatch
+  if (record(dispatch)) {
+    if (dispatch.name !== name || (message?.name && message.name !== name) ||
+        dispatch.callId !== message?.tool_call_id ||
+        !nonempty(dispatch.callId) || !nonempty(metadata?.hookFeedback)) return
+    // Only remove the exact suffix attached by PostToolUse for this call. Never
+    // treat a JSON prefix, a tool's own prose or the feedback itself as a receipt.
+    const suffix = `\n\n${metadata.hookFeedback}`
+    if (!content.endsWith(suffix)) return
+    content = content.slice(0, -suffix.length)
+  }
   try {
-    const value = JSON.parse(typeof result === "string" ? result : String(message?.content ?? ""))
+    const value = JSON.parse(content)
     if (value?.kind === "bot-work-receipt" && value.operation === name && record(value.receipt))
       return value.receipt
   } catch {
@@ -144,6 +159,8 @@ export function botDispatchFeedback(
   const results = new Map<string, ToolMessage>()
   while (callIndex >= 0 && ToolMessage.isInstance(messages[callIndex])) {
     const message = messages[callIndex] as ToolMessage
+    const dispatch = message.metadata?.botDispatch
+    if (record(dispatch) && dispatch.review === true) return
     if (results.has(message.tool_call_id)) return undefined
     results.set(message.tool_call_id, message)
     callIndex--

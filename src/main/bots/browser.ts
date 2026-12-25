@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { link, lstat, mkdir, realpath, rename, rm, open } from "node:fs/promises"
-import { basename, join } from "node:path"
+import { realpath } from "node:fs/promises"
+import { basename } from "node:path"
 import type { BrowserContext, Page, Locator, Dialog, Download } from "playwright"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import {
@@ -10,8 +10,18 @@ import {
   type BotBrowserPreviewMode,
   type BotBrowserState
 } from "../../shared/bots/contracts"
-import { resolveBotWorkspaceFile } from "./workspace-file"
-import type { BotBrowserEngine } from "./browser-engine"
+import type { BOT_BROWSER_ACTIONS } from "../agent/bot-tool-admission"
+import { waitForAbort } from "../utils/wait-for-abort"
+import { BOT_SCREENSHOT_TIMEOUT_MS, type BotBrowserEngine } from "./browser-engine"
+import {
+  prepareBrowserUpload,
+  publishBrowserScreenshot,
+  saveBrowserDownload,
+  type BrowserFileAccess,
+  type BrowserScreenshot,
+  type BrowserUpload,
+  type BotBrowserFileLock
+} from "./browser-files"
 import { browserResources } from "../browser/core/browser-resources"
 import { OwnedPageAutomation, PageChangedDuringObservation } from "../browser/automation/owned-page"
 import { closeReadOnlyBrowserPage, isReadOnlyBrowserPage, restorableBrowserUrl, type WorkBrowserTab, type WorkBrowserTabStorage } from "./browser-page-release"
@@ -26,27 +36,7 @@ export type BotBrowserRole =
   | "tab"
   | "menuitem"
 export interface BotBrowserAction {
-  action:
-    | "observe"
-    | "navigate"
-    | "click"
-    | "fill"
-    | "press"
-    | "scroll"
-    | "screenshot"
-    | "close"
-    | "upload"
-    | "dialog"
-    | "request_help"
-    | "hover"
-    | "drag"
-    | "select"
-    | "fill_form"
-    | "wait"
-    | "evaluate"
-    | "read_page"
-    | "read_wps_document"
-    | "back"
+  action: (typeof BOT_BROWSER_ACTIONS)[number]
   textOffset?: number
   maxTextChars?: number
   pageId?: string
@@ -98,6 +88,9 @@ interface OwnedPage {
   previewUntil?: number
   documentVersion: number
   frameRevision: number
+  revoked?: boolean
+  withFiles?: BotBrowserFileLock
+  uploads?: Set<BrowserUpload>
   activeDownloads: number
   downloads: Array<{ file: string; state: "saving" | "saved" | "failed" }>
 }
@@ -117,7 +110,7 @@ interface DeliveredPages {
 const MAX_OPEN_PAGES_PER_SCOPE = 6
 const MAX_OPEN_BOT_PAGES = 24
 
-export type BotBrowserFileLock = (operation: () => Promise<string>) => Promise<string>
+export type { BotBrowserFileLock } from "./browser-files"
 export interface BotBrowserHelp {
   generation: number
   instruction: string
@@ -196,7 +189,18 @@ export class BotBrowserService {
   private releasing?: Promise<void>
   private activeOperations = 0
   private readonly returned = new Set<() => void>()
-  private readonly downloads = new Map<Download, Promise<void>>()
+  private readonly downloads = new Map<Download, { scope: string; controller: AbortController; done: Promise<void> }>()
+  private readonly uploadCleanup = new Set<Promise<void>>()
+
+  private releaseUploads(entry: OwnedPage): void {
+    if (!entry.uploads) return
+    for (const file of entry.uploads) {
+      const cleanup = file.release()
+      this.uploadCleanup.add(cleanup)
+      void cleanup.finally(() => this.uploadCleanup.delete(cleanup))
+    }
+    entry.uploads.clear()
+  }
   constructor(
     private readonly startEngine: () => Promise<BotBrowserEngine>,
     private readonly workspace?: (botId: string) => string | Promise<string>,
@@ -450,6 +454,7 @@ export class BotBrowserService {
         this.cancelIdleRelease()
         void this.releaseEngine().catch(() => {})
         for (const scope of this.delivered.keys()) this.forgetDelivery(scope)
+        for (const entry of this.pages.values()) this.releaseUploads(entry)
         this.pages.clear()
         this.human = null
         this.generation++
@@ -467,7 +472,7 @@ export class BotBrowserService {
             if (this.context !== context) return
             if ([...this.pages.values()].some((item) => item.page === page)) return
             const owner = opener
-              ? [...this.pages.values()].find((item) => item.page === opener)?.botId
+              ? [...this.pages.values()].find((item) => item.page === opener && !item.revoked)?.botId
               : this.human?.botId
             if (owner && !page.isClosed()) this.register(owner, page)
             else if (opener) await page.close().catch(() => {})
@@ -485,7 +490,7 @@ export class BotBrowserService {
     }
   }
 
-  private register(botId: string, page: Page, saved?: WorkBrowserTab): OwnedPage {
+  private register(botId: string, page: Page, saved?: WorkBrowserTab, withFiles?: BotBrowserFileLock): OwnedPage {
     if (this.isRetired(botId)) {
       void page.close().catch(() => {})
       throw new BotError("NOT_FOUND", "Bot 已删除")
@@ -504,6 +509,7 @@ export class BotBrowserService {
       keepOpen: this.human?.botId === botId && this.human.visiblePages.size > 0,
       documentVersion: 0,
       frameRevision: ++this.frameRevision,
+      withFiles: withFiles ?? this.firstOpenPage(botId)?.withFiles,
       activeDownloads: 0,
       downloads: [],
       alerts: [],
@@ -514,11 +520,11 @@ export class BotBrowserService {
     const activity = () => { entry.frameRevision = ++this.frameRevision }
     page.on("load", activity)
     page.on("framenavigated", activity)
+    const changed = () => { entry.documentVersion++ }
+    page.on("framenavigated", changed)
+    page.on("frameattached", changed)
+    page.on("framedetached", changed)
     if (botId.startsWith("work-")) {
-      const changed = () => { entry.documentVersion++ }
-      page.on("framenavigated", changed)
-      page.on("frameattached", changed)
-      page.on("framedetached", changed)
       // A result reached by submitting a form cannot be reconstructed with a GET.
       page.on("request", request => {
         if (request.method() !== "GET" && request.isNavigationRequest()) entry.keepOpen = true
@@ -541,6 +547,7 @@ export class BotBrowserService {
       })
     }
     page.on("close", () => {
+      this.releaseUploads(entry)
       if (this.pages.get(entry.id) !== entry) return
       if (entry.saved && !entry.retainOnClose && !this.stopping) {
         try { this.forgetTab(botId, entry.id) }
@@ -560,7 +567,7 @@ export class BotBrowserService {
       this.scheduleIdleRelease()
     })
     page.on("popup", (popup) => {
-      if (this.pages.get(entry.id) !== entry || page.isClosed()) {
+      if (entry.revoked || this.pages.get(entry.id) !== entry || page.isClosed()) {
         void popup.close().catch(() => {})
         return
       }
@@ -594,24 +601,25 @@ export class BotBrowserService {
       if (entry.dialog === dialog) entry.dialog = undefined
     })
     page.on("download", (download) => {
-      if (this.stopping || !this.workspace || this.downloads.size >= 4) {
+      if (entry.revoked || this.pages.get(entry.id) !== entry || this.stopping || !this.workspace || this.downloads.size >= 4) {
         void download.cancel().catch(() => {})
         return
       }
       entry.activeDownloads++
-      const pending = this.saveDownload(entry, download).finally(() => {
+      const controller = new AbortController()
+      const pending = this.saveDownload(entry, download, controller).finally(() => {
         entry.activeDownloads--
         this.downloads.delete(download)
         const delivery = this.delivered.get(botId)
         if (delivery?.waitingForDownload) this.armDeliveredPages(botId, delivery, 0)
         this.scheduleIdleRelease()
       })
-      this.downloads.set(download, pending)
+      this.downloads.set(download, { scope: botId, controller, done: pending })
     })
     return entry
   }
 
-  private async saveDownload(entry: OwnedPage, download: Download): Promise<void> {
+  private async saveDownload(entry: OwnedPage, download: Download, controller: AbortController): Promise<void> {
     const filename = `${randomUUID().slice(0, 8)}-${
       download
         .suggestedFilename()
@@ -624,28 +632,23 @@ export class BotBrowserService {
     }
     entry.downloads.push(record)
     if (entry.downloads.length > 20) entry.downloads.shift()
-    let temporary: string | undefined
-    const timeout = setTimeout(() => {
-      void download.cancel().catch(() => {})
-    }, 120_000)
+    const { signal } = controller
+    const cancel = () => { void download.cancel().catch(() => {}) }
+    signal.addEventListener("abort", cancel, { once: true })
+    const timeout = setTimeout(() => controller.abort(), 120_000)
     try {
-      const workspace = await realpath(await this.workspace!(entry.botId)),
-        directory = join(workspace, "downloads")
-      await mkdir(directory, { recursive: true })
-      if ((await lstat(directory)).isSymbolicLink()) throw new Error("下载目录不能是链接")
-      const destination = join(directory, filename)
-      // Match file-copy.ts: publish the complete file with one same-directory rename.
-      temporary = join(directory, `.${randomUUID()}.part`)
-      await download.saveAs(temporary)
-      if ((await lstat(temporary)).size > 100 * 1024 * 1024) throw new Error("下载文件超过 100 MiB")
-      await rename(temporary, destination)
+      await saveBrowserDownload(download, filename, async () => {
+        if (this.stopping || this.isRetired(entry.botId) || entry.revoked)
+          throw new BotError("CONFLICT", "下载授权已变化")
+        return realpath(await this.workspace!(entry.botId))
+      }, signal, entry.withFiles)
       record.state = "saved"
     } catch {
       record.state = "failed"
     } finally {
+      await waitForAbort(download.delete(), signal).catch(() => {})
+      signal.removeEventListener("abort", cancel)
       clearTimeout(timeout)
-      if (temporary) await rm(temporary, { force: true }).catch(() => {})
-      await download.delete().catch(() => {})
     }
   }
 
@@ -668,19 +671,37 @@ export class BotBrowserService {
     pageId?: string,
     newTab = false,
     loadSavedUrl = true,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    withFiles?: BotBrowserFileLock
   ): Promise<OwnedPage> {
-    // Creation stays serialized: native page events use the single `creating` promise
-    // to distinguish a Bot-created target from a manually opened human tab.
-    const entry = await this.lock.withKey("pages", () => this.resolvePage(botId, pageId, newTab, loadSavedUrl), signal)
+    // Existing pages already have an owner. An unrelated, stalled createPage
+    // must not block them. Only creation needs the global native event fence.
+    signal?.throwIfAborted()
+    const current = pageId ? this.pages.get(pageId) : newTab ? undefined : this.firstOpenPage(botId)
+    const entry = current && current.botId === botId && !current.revoked &&
+      !current.page.isClosed() && !this.isRetired(botId)
+      ? current
+      : await this.lock.withKey("pages",
+          () => this.resolvePage(botId, pageId, newTab, loadSavedUrl, signal, withFiles), signal)
+    if (withFiles) entry.withFiles = withFiles
     // Never hold the global creation lock while waiting for a restored site's network.
     if (entry.restoring) {
       try { await entry.restoring } finally { entry.restoring = undefined }
     }
+    signal?.throwIfAborted()
+    if (entry.revoked || this.pages.get(entry.id) !== entry || entry.page.isClosed())
+      throw new BotError("CONFLICT", "页面已关闭，请重新观察")
     return entry
   }
 
-  private async resolvePage(botId: string, pageId: string | undefined, newTab: boolean, loadSavedUrl: boolean): Promise<OwnedPage> {
+  private async resolvePage(
+    botId: string,
+    pageId: string | undefined,
+    newTab: boolean,
+    loadSavedUrl: boolean,
+    signal?: AbortSignal,
+    withFiles?: BotBrowserFileLock
+  ): Promise<OwnedPage> {
     if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
     let saved: WorkBrowserTab | undefined
     if (pageId) {
@@ -701,8 +722,13 @@ export class BotBrowserService {
     if (saved && !restorableBrowserUrl(saved.url)) throw new BotError("INVALID_INPUT", "此网页地址无法重新打开")
     this.requirePageSlot(botId)
     await this.start()
+    signal?.throwIfAborted()
     const creating = this.engine!.createPage().then(page => {
-      const entry = this.register(botId, page, saved)
+      if (signal?.aborted) {
+        void page.close({ runBeforeUnload: false }).catch(() => {})
+        signal.throwIfAborted()
+      }
+      const entry = this.register(botId, page, saved, withFiles)
       if (saved && loadSavedUrl) {
         entry.restoring = page.goto(saved.url, { waitUntil: "domcontentloaded" }).then(() => {}).catch(async cause => {
           // Preserve the original link for a deliberate retry. Polling never retries navigation.
@@ -962,21 +988,84 @@ export class BotBrowserService {
     }
     const generation = this.scopeGeneration(botId)
     this.check(signal, generation, botId)
-    if ((action.action === "upload" || action.action === "screenshot") && withBrowserFileLock) {
-      // Acquire file access before the browser for both uploads and screenshot writes.
-      this.cancelIdleRelease()
-      this.activeOperations++
-      try {
-        return await withBrowserFileLock(() => {
-          this.check(signal, generation, botId)
-          return this.act(botId, action, signal, waiting, undefined, helpChanged, resolveRetainedUpload)
-        })
-      } finally {
-        this.activeOperations--
-        this.scheduleIdleRelease()
-      }
+    if (action.action !== "upload" && action.action !== "screenshot")
+      return this.withScopeLock(botId, async () => {
+        const result = await this.actOnPage(botId, action, generation, signal, withBrowserFileLock)
+        if (typeof result !== "string") throw new Error("Unexpected browser transfer")
+        return result
+      }, signal)
+    if (action.action === "upload" && (!this.workspace || !action.fileId || (!action.ref && !action.name)))
+      throw new BotError(
+        "INVALID_INPUT",
+        "上传需要 fileId（当前工作目录内的文件路径，保留子目录）和附件控件的 ref 或精确标签 name。直接调用 upload，无需先点击文件选择按钮。"
+      )
+
+    // One deadline across browser and file admission. Do not time out a human
+    // handoff above or release a physical writer before its cleanup finishes.
+    const screenshot = action.action === "screenshot"
+    const timeout = new AbortController()
+    const timer = setTimeout(() => timeout.abort(new BotError("CONFLICT", screenshot
+      ? "浏览器截图超时（60 秒），请重新观察页面后再试。"
+      : "浏览器上传超时，请核实页面结果，勿重复提交。")), screenshot ? BOT_SCREENSHOT_TIMEOUT_MS : 120_000)
+    const transferSignal = AbortSignal.any([signal, timeout.signal])
+    const access: BrowserFileAccess = {
+      signal: transferSignal,
+      check: () => this.check(transferSignal, generation, botId),
+      workspace: async () => realpath(await this.workspace!(botId)),
+      withFiles: withBrowserFileLock ?? (fn => fn())
     }
-    return this.withScopeLock(botId, async () => {
+    this.cancelIdleRelease()
+    this.activeOperations++
+    let upload: BrowserUpload | undefined
+    try {
+      let verifyTarget: ((entry: OwnedPage | undefined) => void) | undefined
+      let target = action
+      if (!screenshot) {
+        const original = action.pageId ? this.pages.get(action.pageId) : this.firstOpenPage(botId)
+        if (!original || original.botId !== botId || original.revoked || original.page.isClosed())
+          throw new BotError("CONFLICT", "页面已关闭或不属于此 Bot，请重新观察")
+        const version = original.documentVersion
+        const url = original.page.url()
+        // Pin the document before preparing the file, including implicit targets.
+        // Waiting in the page queue can cross a reload even at the exact same URL.
+        verifyTarget = entry => {
+          if (entry !== original || entry.revoked || entry.page.isClosed() ||
+              entry.documentVersion !== version || entry.page.url() !== url)
+            throw new BotError("CONFLICT", "上传时网页已变化，请重新确认目标控件。")
+        }
+        target = { ...action, pageId: original.id }
+        upload = await prepareBrowserUpload(access, action.fileId!, resolveRetainedUpload)
+      }
+      const workspace = screenshot && this.workspace ? await waitForAbort(access.workspace(), transferSignal) : undefined
+      access.check()
+      const result = await this.withScopeLock(botId, () => {
+        verifyTarget?.(this.pages.get(target.pageId!))
+        return this.actOnPage(botId, target, generation, transferSignal, withBrowserFileLock,
+          upload && verifyTarget ? { file: upload, verifyTarget } : undefined)
+      }, transferSignal)
+      if (typeof result === "string") return result
+      return await publishBrowserScreenshot(access, workspace!, result)
+    } catch (error) {
+      transferSignal.throwIfAborted()
+      throw error
+    } finally {
+      clearTimeout(timer)
+      if (upload && !upload.attached) await upload.release()
+      this.activeOperations--
+      this.scheduleIdleRelease()
+    }
+  }
+
+  /** No workspace access while holding the browser scope. */
+  private async actOnPage(
+    botId: string,
+    action: BotBrowserAction,
+    generation: number,
+    signal: AbortSignal,
+    withFiles?: BotBrowserFileLock,
+    prepared?: { file: BrowserUpload; verifyTarget(entry: OwnedPage): void }
+  ): Promise<string | BrowserScreenshot> {
+    const run = async (): Promise<string | BrowserScreenshot> => {
       this.check(signal, generation, botId)
       const url = action.action === "navigate" ? new URL(action.url ?? "") : undefined
       if (url && (!["http:", "https:"].includes(url.protocol) || url.username || url.password))
@@ -998,9 +1087,10 @@ export class BotBrowserService {
           note: "This task has no open pages. Other tasks have separate tabs. Use navigate to open a page."
         })
       }
-      const entry = await this.page(botId, targetId, action.newTab, action.action !== "navigate", signal),
+      const entry = await this.page(botId, targetId, action.newTab, action.action !== "navigate", signal, withFiles),
         page = entry.page
       this.check(signal, generation, botId)
+      prepared?.verifyTarget(entry)
       if (action.action !== "observe" && action.action !== "read_page")
         entry.frameRevision = ++this.frameRevision
       if (!["observe", "wait", "scroll", "screenshot", "read_page"].includes(action.action))
@@ -1023,7 +1113,7 @@ export class BotBrowserService {
         const check = () => {
           this.check(signal, generation, botId)
           if (entry.dialog) throw new BotError("CONFLICT", "页面有待处理弹窗，请先处理弹窗")
-          if (page.isClosed() || this.pages.get(entry.id) !== entry)
+          if (entry.revoked || page.isClosed() || this.pages.get(entry.id) !== entry)
             throw new BotError("CONFLICT", "页面已关闭，请重新观察")
         }
         const reply = (body: object) => JSON.stringify(
@@ -1062,52 +1152,16 @@ export class BotBrowserService {
         }
         if (action.action === "screenshot") {
           if (!this.workspace) throw new BotError("CONFLICT", "当前任务的工作目录不可用")
-          const directory = await realpath(await this.workspace(botId))
           check()
+          const version = entry.documentVersion
           const url = page.url()
-          const image = await this.engine!.capturePage(page, action.fullPage ? "fullPagePng" : "png")
+          const image = await this.engine!.capturePage(page, action.fullPage ? "fullPagePng" : "png", signal)
           check()
-          if (page.url() !== url) throw new BotError("CONFLICT", "截图时网页已跳转，请重新观察后截图")
+          if (page.url() !== url || entry.documentVersion !== version)
+            throw new BotError("CONFLICT", "截图时网页已跳转，请重新观察后截图")
           if (image.length < 24 || image.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a")
             throw new BotError("CONFLICT", "未取得网页 PNG，请重新截图")
-          const now = new Date()
-          const stamp = [now.getMonth() + 1, now.getDate(), now.getHours(), now.getMinutes(), now.getSeconds()]
-            .map(value => String(value).padStart(2, "0")).join("")
-          const unique = randomUUID()
-          const basename = `网页截图-${stamp.slice(0, 4)}-${stamp.slice(4)}`
-          let file = basename + ".png"
-          const temporary = join(directory, `.${unique}.part`)
-          let destination = join(directory, file)
-          const handle = await open(temporary, "wx", 0o600)
-          let published = false
-          try {
-            try {
-              await handle.writeFile(image)
-            } finally {
-              await handle.close()
-            }
-            check()
-            // Atomically publish the readable name without replacing an existing screenshot.
-            try {
-              await link(temporary, destination)
-            } catch (error) {
-              if (!["EEXIST", "EPERM", "ENOTSUP", "ENOSYS", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
-              const collision = (error as NodeJS.ErrnoException).code === "EEXIST"
-              file = `${basename}-${collision ? unique.slice(0, 8) : unique}.png`
-              destination = join(directory, file)
-              if (collision) await link(temporary, destination)
-              else await rename(temporary, destination)
-            }
-            published = true
-            await rm(temporary, { force: true })
-            check()
-            return reply({ pageId: entry.id, file, mimeType: "image/png", size: image.length,
-              deliveryInput: { files: [file] } })
-          } catch (error) {
-            if (published) await rm(destination, { force: true }).catch(() => {})
-            await rm(temporary, { force: true }).catch(() => {})
-            throw error
-          }
+          return { pageId: entry.id, image, ...(entry.alerts.length ? { alerts: entry.alerts.splice(0) } : {}) }
         }
         if (action.action === "dialog") {
           const dialog = entry.dialog
@@ -1126,25 +1180,23 @@ export class BotBrowserService {
           }
           await this.waitForInput(entry)
         } else if (action.action === "upload") {
-          if (!this.workspace || !action.fileId || (!action.ref && !action.name))
-            throw new BotError(
-              "INVALID_INPUT",
-              "上传需要 fileId（当前工作目录内的文件路径，保留子目录）和附件控件的 ref 或精确标签 name。直接调用 upload，无需先点击文件选择按钮。"
-            )
-          const retained = await resolveRetainedUpload?.(action.fileId)
-          const file = retained ?? await resolveBotWorkspaceFile(await this.workspace(botId), action.fileId, {
-            allowAbsolute: true
-          })
-          if ((await lstat(file)).size > 100 * 1024 * 1024)
-            throw new BotError("INVALID_INPUT", "上传文件不能超过 100 MiB")
+          if (!prepared) throw new BotError("CONFLICT", "未取得上传文件")
+          const { file, verifyTarget } = prepared
           const target = action.ref
             ? entry.automation.locator(action.ref)
             : page.getByLabel(action.name!, { exact: true })
           if ((await target.count()) !== 1)
             throw new BotError("CONFLICT", "文件选择控件不唯一，请重新观察")
-          this.check(signal, generation, botId)
-          await this.input(entry, () => target.setInputFiles(file))
-          upload = { filename: basename(file), state: "attached" }
+          check()
+          await this.input(entry, () => {
+            check()
+            verifyTarget(entry)
+            entry.uploads ??= new Set()
+            entry.uploads.add(file)
+            file.attached = true
+            return target.setInputFiles(file.path)
+          })
+          upload = { filename: basename(file.path), state: "attached" }
         } else if (action.action === "navigate") {
           entry.automation.invalidate()
           await this.input(entry, () => page.goto(url!.href, { waitUntil: "domcontentloaded" }))
@@ -1336,7 +1388,10 @@ export class BotBrowserService {
             .catch(() => {})
         else signal.removeEventListener("abort", abort)
       }
-    }, signal)
+    }
+    return action.action === "screenshot" || action.action === "upload"
+      ? waitForAbort(run(), signal)
+      : run()
   }
 
   private inAudience(audience: string, owner: string): boolean {
@@ -1731,7 +1786,6 @@ export class BotBrowserService {
   /** Rebinding the original Bot can reuse its main thread, never its old pages or control lease. */
   releaseProject(scope: string): Promise<void> {
     if (this.human?.botId === scope) this.human.revoked = true
-    this.scopeGenerations.set(scope, ++this.generation)
     return this.clearPages(owner => owner === scope)
   }
   private async clearPages(belongs: (scope: string) => boolean): Promise<void> {
@@ -1744,6 +1798,9 @@ export class BotBrowserService {
       ...this.scopeGenerations.keys(),
       ...[...this.pages.values()].map(entry => entry.botId)
     ].filter(belongs))
+    for (const owner of owners) this.scopeGenerations.set(owner, ++this.generation)
+    for (const entry of this.pages.values()) if (belongs(entry.botId)) entry.revoked = true
+    for (const download of this.downloads.values()) if (belongs(download.scope)) download.controller.abort()
     for (const owner of owners) await this.withScopeLock(owner, () => this.lock.withKey("browser", async () => {
       // FIFO puts this cleanup after in-flight operations and before a rejoined member's new ones.
       // Keep entries until close succeeds so a failed native close remains available for cleanup retry.
@@ -1775,11 +1832,11 @@ export class BotBrowserService {
     this.human = null
     for (const wake of this.returned) wake()
     await this.starting?.catch(() => undefined)
-    await Promise.all(
-      [...this.downloads.keys()].map((download) => download.cancel().catch(() => {}))
-    )
+    for (const download of this.downloads.values()) download.controller.abort()
     await this.releaseEngine()
-    await Promise.allSettled(this.downloads.values())
+    await Promise.allSettled([...this.downloads.values()].map(download => download.done))
+    for (const entry of this.pages.values()) this.releaseUploads(entry)
+    await Promise.allSettled(this.uploadCleanup)
     this.pages.clear()
   }
 }

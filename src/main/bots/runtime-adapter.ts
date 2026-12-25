@@ -4,6 +4,7 @@ import { botPublicationLease, isBoardCommentTurn, needsBoardResponse } from "./w
 import { isAppGroupWorkRequest, isLocalBotWork, nativeBotWorkAudience, nativeBotWorkSource, matchesBotWorkAudience } from "../../shared/bots/work"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { botWorkInputPrompt, workRoutingMessage } from "./work-input"
+import { registerBotTools } from "../agent/bot-tool-admission"
 import { createForegroundWorkBudget } from "../agent/foreground-work-budget"
 import { usesBotMainThread, botImCardRoute } from "../../shared/bots/im-channel"
 import { botImBrowserScope } from "../../shared/bots/im-channel"
@@ -185,6 +186,15 @@ function canonicalWorkspace(path: string): string {
 function botWorkspaceFileQueue(workspace: string): string {
   const canonical = canonicalWorkspace(workspace)
   return `workspace:${process.platform === "win32" ? canonical.toLowerCase() : canonical}`
+}
+
+// A page can outlive its originating run. Keep only the queue ID here and
+// require each upload, screenshot or download to supply its own lifetime.
+function botBrowserFileAccess(queueId: string): import("./browser").BotBrowserFileLock {
+  return async (operation, signal) => {
+    const { withBotFileAccess } = await import("../agent/runtime")
+    return withBotFileAccess(queueId, operation, signal)
+  }
 }
 
 function botModelId(bot: BotDefinition): string | undefined {
@@ -1446,6 +1456,7 @@ export function createLocalBotRunPort(
           const toolConcurrencyQueueId = groupId
             ? `bot-group:${JSON.stringify([groupId, bot.id])}`
             : botWorkspaceFileQueue(workspacePath)
+          const browserFileAccess = botBrowserFileAccess(toolConcurrencyQueueId)
           const profileContinuationRequest =
             task.origin.kind === "notification" && task.origin.notificationKind === "command"
               ? getHost().profileContinuationRequest(task.id)
@@ -2493,7 +2504,7 @@ export function createLocalBotRunPort(
                   : foregroundWorkBudget || introductionDeliveryCheck
                     ? (messages) => foregroundWorkBudget?.checkFinal() ?? introductionDeliveryCheck?.(messages)
                     : checkSubmission,
-                additionalTools: sharedMainTools ?? [...resultTools, ...knowledgeTools, ...copiedHistoryTool, ...groupMentionTools, ...(mock
+                additionalTools: registerBotTools(sharedMainTools ?? [...resultTools, ...knowledgeTools, ...copiedHistoryTool, ...groupMentionTools, ...(mock
                     ? [
                         ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences, viewer?.requestPrevious),
                         ...scopedMemoryTools(),
@@ -2528,10 +2539,7 @@ export function createLocalBotRunPort(
                                         bot.id,
                                         task.threadId.startsWith("im-peer-") ? task.threadId : undefined
                                       ),
-                                async (upload) => {
-                                  const { withToolFileWriteLock } = await import("../agent/runtime")
-                                  return withToolFileWriteLock(toolConcurrencyQueueId, upload, signal)
-                                },
+                                browserFileAccess,
                                 browserHelpChanged,
                                 ...(ownWorkDelivery ? [retainedUpload] as const : [])
                               )
@@ -2588,10 +2596,7 @@ export function createLocalBotRunPort(
                             signal,
                             waiting,
                             botGroupBrowserScope(botTaskGroupId(task)!, bot.id),
-                            async (upload) => {
-                              const { withToolFileWriteLock } = await import("../agent/runtime")
-                              return withToolFileWriteLock(toolConcurrencyQueueId, upload, signal)
-                            },
+                            browserFileAccess,
                             browserHelpChanged
                           ),
                           ...(task.origin.kind === "discussion"
@@ -2637,16 +2642,13 @@ export function createLocalBotRunPort(
                               ? botImBrowserScope(scope.groupScopeId, bot.id, bot.id,
                                   task.threadId.startsWith("app-peer-") ? task.threadId : undefined)
                               : bot.id,
-                            async (upload) => {
-                              const { withToolFileWriteLock } = await import("../agent/runtime")
-                              return withToolFileWriteLock(toolConcurrencyQueueId, upload, signal)
-                            },
+                            browserFileAccess,
                             browserHelpChanged,
                             retainedUpload
                           ),
                           ...collaborationTools(),
                           ...(!task.workId ? createBotScheduleTools(bot, task, getHost, signal) : [])
-                        ])],
+                        ])]),
                 toolConcurrencyQueueId,
                 // Waiting for a human does not touch shared files; peers must keep working.
                 userInputWithoutToolLock: true,

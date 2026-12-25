@@ -3,6 +3,11 @@ import { BaseChatModel } from "@langchain/core/language_models/chat_models"
 import { createAgent, tool } from "langchain"
 import { z } from "zod"
 import { describe, it, expect, vi } from "vitest"
+import * as hookRunner from "../hooks/required-skill"
+import { createHookScope } from "../hooks/scope"
+import { registerBotTools } from "./bot-tool-admission"
+import { createToolHookMiddleware } from "./tool-hooks"
+import { createForegroundWorkBudget, createForegroundWorkBudgetMiddleware } from "./foreground-work-budget"
 import {
   acceptedBotDispatch,
   hasOutstandingBotRequest,
@@ -266,6 +271,52 @@ describe("Bot dispatch feedback", () => {
     expect(model.calls).toBe(2)
     expect(output.messages.at(-1)?.content).toBe("请核对这份数据")
     expect(output.messages.some(message => message.id?.startsWith("bot-dispatch-"))).toBe(false)
+  })
+
+  it.each([false, true])("keeps the accepted handoff after PostToolUse feedback (review=%s)", async review => {
+    const hook = vi.spyOn(hookRunner, "runHooksEnriched").mockImplementation(async (_hooks, event) =>
+      event !== "PostToolUse" ? null : {
+        exitCode: 1, stdout: "", stderr: "", blocked: false,
+        additionalContext: "工作区忙，后置检查未运行。",
+        ...(review ? { decision: "block" as const, reason: "核对操作回执" } : {})
+      })
+    try {
+      const budget = createForegroundWorkBudget({ maxOperations: 0, yieldCommand: vi.fn() })
+      budget.beforeTool("execute", {})
+      expect(budget.checkFinal()).toBeDefined()
+      const model = new Model([dispatch(), new AIMessage("已核对回执。")])
+      const create = vi.fn(async () => receipt())
+      const agent = createAgent({
+        model,
+        tools: registerBotTools([tool(create, { name: "bot_work_create", description: "dispatch",
+          schema: z.object({ finishTurn: z.boolean() }) })]),
+        middleware: [
+          createForegroundWorkBudgetMiddleware(budget),
+          createToolHookMiddleware({
+            threadId: "post-tool", workspacePath: ".", hookScope: createHookScope(),
+            resolveHooksForContext: () => []
+          }),
+          createBotDispatchFeedbackMiddleware(() => {})
+        ]
+      })
+      const output = await agent.invoke({ messages: [user()] })
+      const message = output.messages.find(ToolMessage.isInstance)!
+      expect(message.tool_call_id).toBe("call")
+      expect(message.content).toContain("工作区忙，后置检查未运行。")
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(budget.checkFinal()).toBeUndefined()
+      expect(model.calls).toBe(review ? 2 : 1)
+
+      const accepted = (m: ToolMessage) => acceptedBotDispatch("bot_work_create", {}, m)
+      expect(accepted(message)).toBe(true)
+      expect(accepted(new ToolMessage({ ...message, name: "bot_work_send" }))).toBe(false)
+      expect(accepted(new ToolMessage({ ...message, tool_call_id: "different" }))).toBe(false)
+      expect(accepted(new ToolMessage({ ...message, status: "error" }))).toBe(false)
+      expect(accepted(new ToolMessage({ ...message, content: message.content + "!" }))).toBe(false)
+      expect(accepted(new ToolMessage({ tool_call_id: "call", content: message.content }))).toBe(false)
+    } finally {
+      hook.mockRestore()
+    }
   })
 
   it("delivers a steer injected during dispatch instead of ending on the previous receipt", async () => {

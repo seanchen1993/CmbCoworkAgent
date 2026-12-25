@@ -1395,7 +1395,7 @@ it("exposes human browser help as a dedicated scope-bound tool with original err
     waiting = vi.fn()
   const act = vi.fn().mockResolvedValue("fresh page evidence")
   const helpChanged = vi.fn()
-  const fileLock = vi.fn(async (operation: () => Promise<string>) => operation())
+  const fileLock = vi.fn(async <T>(operation: () => Promise<T>) => operation()) as import("./browser").BotBrowserFileLock
   const help = createBotBrowserTools(
     { id: "private" } as BotDefinition,
     { act } as unknown as BotBrowserService,
