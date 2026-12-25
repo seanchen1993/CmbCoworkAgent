@@ -5,10 +5,15 @@ import { dirname, join, relative } from "node:path"
 
 type Catalog = Record<string, string>
 type Runtime = { generation: string; root: string; python: string; extra?: string }
-const catalogs = new WeakMap<Runtime, { files: Catalog; extra?: Catalog }>()
+const catalogs = new WeakMap<Runtime, { files: Catalog; extra?: Catalog; deferred: boolean }>()
 
-export function bindRuntime<T extends Runtime>(runtime: T, files: Catalog, extra?: Catalog): T {
-  catalogs.set(runtime, { files, extra })
+export function bindRuntime<T extends Runtime>(
+  runtime: T,
+  files: Catalog,
+  extra?: Catalog,
+  deferred = false
+): T {
+  catalogs.set(runtime, { files, extra, deferred })
   return Object.freeze(runtime)
 }
 
@@ -22,14 +27,19 @@ const buffersForBatch = () => Array.from({ length: 12 }, () => Buffer.allocUnsaf
 async function chunks(
   path: string,
   buffer: Buffer,
-  consume: (bytes: Buffer) => void | Promise<void>
+  consume: (bytes: Buffer) => void | Promise<void>,
+  size?: number
 ) {
   const fd = await open(path, "r")
   try {
-    while (true) {
-      const { bytesRead } = await fd.read(buffer)
+    let remaining = size ?? Infinity
+    while (remaining > 0) {
+      const { bytesRead } = await fd.read(buffer, 0, Math.min(remaining, buffer.length))
       if (!bytesRead) break
       await consume(buffer.subarray(0, bytesRead))
+      // During copy the measured size saves an EOF read for every small file.
+      // Verification independently hashes the actual destination through EOF.
+      remaining -= bytesRead
     }
   } finally {
     await fd.close()
@@ -40,13 +50,14 @@ async function chunks(
 async function inventory(root: string, files: Catalog, base: boolean) {
   check((await lstat(root)).isDirectory())
   const names: string[] = []
+  const pending = [""]
   async function walk(prefix: string) {
     const entries = await readdir(join(root, prefix), { withFileTypes: true })
     for (const entry of entries) {
       const name = prefix + entry.name
       if (base && name === "extra") continue
       if (entry.isDirectory()) {
-        await walk(name + "/")
+        pending.push(name + "/")
         continue
       }
       check(entry.isFile())
@@ -55,7 +66,10 @@ async function inventory(root: string, files: Catalog, base: boolean) {
       names.push(name)
     }
   }
-  await walk("")
+  while (pending.length) {
+    const batch = await Promise.allSettled(pending.splice(-12).map(walk))
+    check(batch.every((item) => item.status === "fulfilled"))
+  }
   check(names.length === Object.keys(files).length)
   return names
 }
@@ -116,6 +130,16 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
   signal.throwIfAborted()
   const catalog = catalogs.get(runtime)
   check(catalog)
+  // On a cache hit only the sealed tree enters the interpreter search path.
+  // Check the installed inventory whenever we actually need to copy from it.
+  if (catalog.deferred) {
+    await inventory(runtime.root, catalog.files, true)
+    if (runtime.extra) {
+      check(catalog.extra)
+      await inventory(runtime.extra, catalog.extra, false)
+    }
+    signal.throwIfAborted()
+  }
   const windows =
     process.platform === "win32"
       ? await (await import("./windows")).createWindowsSnapshotDirectory(!!runtime.extra)
@@ -127,17 +151,23 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
       signal.throwIfAborted()
       const from = join(root, name)
       const to = join(target, name)
-      check((await lstat(from)).isFile())
+      const source = await lstat(from)
+      check(source.isFile())
       if (!directories.has(dirname(to))) {
         await mkdir(dirname(to), { recursive: true, mode: 0o700 })
         for (let path = dirname(to); path !== dir; path = dirname(path)) directories.add(path)
       }
       const out = await open(to, "wx", 0o600)
       try {
-        await chunks(from, buffer, (bytes) => {
-          signal.throwIfAborted()
-          return out.writeFile(bytes)
-        })
+        await chunks(
+          from,
+          buffer,
+          (bytes) => {
+            signal.throwIfAborted()
+            return out.writeFile(bytes)
+          },
+          source.size
+        )
       } finally {
         await out.close()
       }
@@ -237,8 +267,14 @@ export class TurnSnapshots {
       await this.drop()
       throw error
     } finally {
-      this.busy = false
-      if (this.closed) await this.drop()
+      // Other turns may run while the model is thinking. Return the exclusive
+      // lease after each launch, not after the last model response.
+      try {
+        if (this.closed) await this.drop()
+        else if (this.cache) await this.release()
+      } finally {
+        this.busy = false
+      }
     }
   }
   private async drop() {

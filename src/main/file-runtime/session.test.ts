@@ -61,6 +61,7 @@ it("keeps the isolated protocol private, supports zero-input creation and iterat
     host.signal
   )
   const sent = JSON.stringify(host.complete.mock.calls)
+  expect(sent).toContain("同一脚本内一次导入依赖")
   for (const s of [
     "private input",
     "private text",

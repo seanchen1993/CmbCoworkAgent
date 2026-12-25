@@ -110,9 +110,9 @@ export async function moduleGuide(root: string) {
   }
 }
 
-async function readBase(root: string, mode: "full" | "snapshot") {
+async function readBase(root: string, mode: "full" | "snapshot" | "launch") {
   const { m, generation } = await catalog(root)
-  await verify(root, m.files, true, mode)
+  if (mode !== "launch") await verify(root, m.files, true, mode)
   return {
     generation,
     root,
@@ -135,14 +135,15 @@ export async function resolveRuntime(
   root: string,
   enable = false,
   failed?: string,
-  mode: "full" | "snapshot" | "inventory" = "full"
+  mode: "full" | "snapshot" | "inventory" | "launch" = "full"
 ): Promise<Runtime> {
-  const { c, files, ...base } = await readBase(root, mode === "full" ? "full" : "snapshot")
-  if (c && (enable || mode !== "snapshot") && failed !== base.generation) {
+  const deferred = mode === "launch"
+  const { c, files, ...base } = await readBase(root, mode === "inventory" ? "snapshot" : mode)
+  if (c && (enable || mode === "full" || mode === "inventory") && failed !== base.generation) {
     try {
       validatePack(c, base.modules)
       const extra = join(root, "extra")
-      await verify(extra, c.files, false, mode === "full" ? "full" : "snapshot")
+      if (!deferred) await verify(extra, c.files, false, mode === "full" ? "full" : "snapshot")
       if (enable)
         return bindRuntime(
           {
@@ -153,14 +154,15 @@ export async function resolveRuntime(
             available: {}
           },
           files,
-          c.files
+          c.files,
+          deferred
         )
       return bindRuntime({ ...base, available: c.modules }, files)
     } catch {
       // A damaged optional tree never enters B's execution snapshot.
     }
   }
-  return bindRuntime({ ...base, available: {} }, files)
+  return bindRuntime({ ...base, available: {} }, files, undefined, deferred)
 }
 
 // Only successful ABI probes may be shared across manual file tasks. The signed generation is checked at every model

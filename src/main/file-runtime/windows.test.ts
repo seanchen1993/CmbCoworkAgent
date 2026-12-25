@@ -112,7 +112,11 @@ it.skipIf(process.platform !== "win32")(
         if (i !== 4) await protectWindowsDirectory(dir)
         await writeFile(join(dir, ".owner"), i === 2 ? "wrong" : name)
         if (i === 0) await writeFile(join(dir, "report"), "null")
-        if (i === 1) await mkdir(join(dir, "B"))
+        if (i === 1) {
+          await mkdir(join(dir, "B"))
+          await mkdir(join(dir, "job-abc123"))
+          await writeFile(join(dir, "job-abc123", "report"), "null")
+        }
         if (i === 3) await writeFile(join(dir, "unrelated"), "keep")
       }
       await reclaimWindowsJobs(parent)

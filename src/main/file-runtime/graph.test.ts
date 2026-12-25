@@ -86,9 +86,11 @@ it("issues a single root grant bound to returned arguments, never exposes privat
     model: { ref: "m" } as never
   })
   const op = middleware.tools![0] as {
+    description: string
     name: string
     invoke: (v: unknown) => Promise<{ content: string }>
   }
+  expect(op.description).toContain("同一脚本内一次导入依赖")
   const args = {
     title: "count",
     positions: [1],

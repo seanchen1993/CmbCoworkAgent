@@ -173,12 +173,17 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
         "try: (base / 'unexpected.txt').write_text('x')",
         "except PermissionError: pass",
         "else: raise AssertionError('writable runtime')",
-        "report(inputs['left'].read_text())"
+        "job = inputs['left'].parent",
+        "try: (job.parent / '.owner').read_bytes()",
+        "except PermissionError: pass",
+        "else: raise AssertionError('private parent visible')",
+        "report([inputs['left'].read_text(), job.name])"
       ].join("\n")
       try {
         const python = await first.run(runtime, signal, async (copy) => copy.python)
         const stamp = async () => (await fsp.stat(python, { bigint: true })).ctimeNs
         const before = await stamp()
+        const jobs = new Set<string>()
         for (const turn of [first, next]) {
           expect(await turn.run(runtime, signal, async (copy) => copy.python)).toBe(python)
           const result = await runFileProgram(
@@ -187,10 +192,16 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
             signal,
             turn
           )
-          expect(result.report).toBe("hello")
+          expect(result.report).toEqual(["hello", expect.stringMatching(/^job-[a-zA-Z0-9]{6}$/)])
+          const name = (result.report as string[])[1]
+          jobs.add(name)
+          await expect(fsp.lstat(resolve(python, "../../", name))).rejects.toMatchObject({
+            code: "ENOENT"
+          })
           expect(await stamp()).toBe(before)
           await turn.dispose()
         }
+        expect(jobs.size).toBe(2)
       } finally {
         await first.dispose()
         await next.dispose()

@@ -151,6 +151,26 @@ const launch: Launcher = async (runtime, dir, inputs, outputs, check, signal) =>
   })
 }
 
+// Cache only our fixed supervisor in main-process memory. Never reuse a job file,
+// a sandbox identity, or a running interpreter. Failed builds remain retryable.
+let supervisorImage: Buffer | undefined
+async function stageSupervisor(dir: string) {
+  const exe = join(dir, "sandbox.exe")
+  if (supervisorImage) return writeFile(exe, supervisorImage, { flag: "wx" })
+  await writeFile(join(dir, "sandbox.cs"), supervisor, { flag: "wx" })
+  await exec(
+    compiler,
+    ["/noconfig", "/nologo", "/platform:x64", "/r:System.dll", "/out:sandbox.exe", "sandbox.cs"],
+    {
+      cwd: dir,
+      windowsHide: true,
+      timeout: 15000,
+      env: { SystemRoot: system, TEMP: dir, TMP: dir }
+    }
+  )
+  supervisorImage = await readFile(exe)
+}
+
 // runtime must be the private verified snapshot, never the installed trees.
 export async function runWindowsProgram(runtime: Runtime, request: Program, signal: AbortSignal) {
   const python = relative(runtime.root, runtime.python)
@@ -158,23 +178,20 @@ export async function runWindowsProgram(runtime: Runtime, request: Program, sign
     windowsSandboxAvailable() && python && !python.startsWith("..") && !isAbsolute(python),
     "runtime_unavailable"
   )
-  const dir = await createPrivateDirectory("job")
+  // The snapshot parent has an owner-only inheritable ACL. A fresh sibling
+  // of B/C inherits it without granting the runtime reader access to any job.
+  const parent = join(runtime.root, "..")
+  if (runtime.readSid) requireValid((await lstat(parent)).isDirectory(), "runtime_unavailable")
+  const dir = runtime.readSid
+    ? await mkdtemp(join(parent, "job-"))
+    : await createPrivateDirectory("job")
   try {
     requireValid(!signal.aborted, "cancelled")
     await mkdir(join(dir, "run"))
     await mkdir(join(dir, "check"))
     await writeFile(join(dir, "launcher.py"), launcher, { flag: "wx" })
-    await writeFile(join(dir, "sandbox.cs"), supervisor, { flag: "wx" })
-    await exec(
-      compiler,
-      ["/noconfig", "/nologo", "/platform:x64", "/r:System.dll", "/out:sandbox.exe", "sandbox.cs"],
-      {
-        cwd: dir,
-        windowsHide: true,
-        timeout: 15000,
-        env: { SystemRoot: system, TEMP: dir, TMP: dir }
-      }
-    )
+    await stageSupervisor(dir)
+    requireValid(!signal.aborted, "cancelled")
     return await runPreparedProgram(runtime, request, signal, dir, launch, (name) =>
       join(dir, name)
     )
@@ -217,7 +234,9 @@ export async function reclaimWindowsJobs(parent: string) {
         if (entry.name === ".owner") continue
         if (
           entry.isDirectory() &&
-          (match[1] === "snapshot" ? /^[BC]$/ : /^(run|check)$/).test(entry.name)
+          (match[1] === "snapshot" ? /^(?:[BC]|job-[a-zA-Z0-9]{6})$/ : /^(run|check)$/).test(
+            entry.name
+          )
         )
           continue
         if (

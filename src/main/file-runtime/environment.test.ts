@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createRuntimeDiscovery, resolveRuntime, moduleGuide } from "./environment"
 
 import { RuntimeCache, TurnSnapshots, withRuntimeSnapshot } from "./trust"
+import { runDirect } from "./direct"
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
 const probe = vi.hoisted(() => vi.fn())
 vi.mock("./runner", async (load) => ({
@@ -309,17 +310,21 @@ it("does not share active trees and discards failed leases", async () => {
   const first = new TurnSnapshots(cache),
     concurrent = new TurnSnapshots(cache)
   try {
-    const original = await first.run(runtime, signal, async (s) => s.root)
-    const other = await concurrent.run(runtime, signal, async (s) => s.root)
-    expect(original).not.toBe(other)
+    const getRoot = async (s: { root: string }) => s.root
+    const original = await first.run(runtime, signal, getRoot)
+    expect(await concurrent.run(runtime, signal, getRoot)).toBe(original)
+    let other = ""
     await expect(
-      first.run(runtime, signal, async () => {
+      first.run(runtime, signal, async (active) => {
+        expect(active.root).toBe(original)
+        other = await concurrent.run(runtime, signal, getRoot)
+        expect(original).not.toBe(other)
         throw Error("failed job")
       })
     ).rejects.toThrow("failed job")
     await expect(readdir(original)).rejects.toMatchObject({ code: "ENOENT" })
+    expect(await concurrent.run(runtime, signal, getRoot)).toBe(other)
     await cache.dispose()
-    await concurrent.dispose()
     await expect(readdir(other)).rejects.toMatchObject({ code: "ENOENT" })
   } finally {
     await first.dispose()
@@ -349,3 +354,90 @@ it("shares successful manual probes only for the same signed generation and pack
   await writeFile(join(root, "shadow.py"), "")
   await expect(open().discover()).rejects.toThrow()
 })
+
+it("walks the installed packs only on a miss, but rechecks the signed generation and sealed tree", async () => {
+  const cache = new RuntimeCache()
+  const turn = new TurnSnapshots(cache)
+  const launch = () => resolveRuntime(root, true, undefined, "launch")
+  const signal = new AbortController().signal
+  const run = async () => turn.run(await launch(), signal, async (s) => s)
+  try {
+    const first = await run()
+    await writeFile(join(root, "extra", "unexpected.py"), "shadow")
+    expect((await run()).root).toBe(first.root)
+    await expect(withRuntimeSnapshot(await launch(), signal, async () => {})).rejects.toThrow()
+    await writeFile(join(root, "manifest.sig"), "bad")
+    await expect(run()).rejects.toThrow()
+    await save(fixture())
+    await rm(join(root, "extra", "unexpected.py"))
+    const { chmod } = await import("node:fs/promises")
+    await chmod(first.extra!, 0o700)
+    await writeFile(join(first.extra!, "unexpected.py"), "shadow")
+    await expect(run()).rejects.toThrow()
+    const next = await run()
+    expect(next.root).not.toBe(first.root)
+    await save({ ...fixture(), id: "next" })
+    expect((await run()).root).not.toBe(next.root)
+  } finally {
+    await turn.dispose()
+    await cache.dispose()
+  }
+}, 60000)
+
+it("rejects a changed source before launching and retries with a clean copy", async () => {
+  const turn = new TurnSnapshots()
+  const signal = new AbortController().signal
+  const launch = () => resolveRuntime(root, false, undefined, "launch")
+  const action = vi.fn()
+  try {
+    await writeFile(join(root, "python"), "bad")
+    await expect(turn.run(await launch(), signal, action)).rejects.toThrow()
+    expect(action).not.toHaveBeenCalled()
+    await writeFile(join(root, "python"), "exe")
+    await turn.run(await launch(), signal, action)
+    expect(action).toHaveBeenCalledOnce()
+  } finally {
+    await turn.dispose()
+  }
+}, 30000)
+
+it.each(["missing", "modified"])(
+  "keeps B available without auto-running the enhanced program when C is %s on first use",
+  async (damage) => {
+    if (damage === "missing") await rm(join(root, "extra"), { recursive: true })
+    else await writeFile(join(root, "extra", name), "bad")
+    const snapshots = new TurnSnapshots()
+    const signal = new AbortController().signal
+    const launch = vi.fn()
+    probe.mockImplementationOnce((runtime, _request, abort, turn) =>
+      turn.run(runtime, abort, launch)
+    )
+    try {
+      const result = await runDirect(
+        root,
+        {
+          program: { title: "summary", positions: [], source: "import numpy", enhanced: true },
+          snapshots,
+          progress: vi.fn(),
+          report: vi.fn(),
+          budget: { count: 0, bytes: 0 }
+        },
+        [],
+        signal,
+        vi.fn(),
+        vi.fn()
+      )
+      expect(result).toContain("改用基础库")
+      expect(result).toContain("enhanced=false")
+      expect(probe).toHaveBeenCalledOnce()
+      expect(launch).not.toHaveBeenCalled()
+      const base = await resolveRuntime(root, false, undefined, "launch")
+      expect(base.extra).toBeUndefined()
+      await snapshots.run(base, signal, launch)
+      expect(launch).toHaveBeenCalledOnce()
+    } finally {
+      await snapshots.dispose()
+    }
+  },
+  30000
+)
