@@ -10,6 +10,7 @@ import types
 # Install before vendor imports and user code. Default EPERM blocks socket,
 # clone, exec, ptrace, mount, io_uring and changes to hard limits.
 def restrict():
+    import errno
     import resource
     if sys.platform != "darwin":
         resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
@@ -39,6 +40,11 @@ def restrict():
         nr = lib.seccomp_syscall_resolve_name(name.encode())
         if nr < 0 or lib.seccomp_rule_add(ctx, 0x7fff0000, nr, 0) != 0:
             raise RuntimeError()
+    # Keep ioctl blocked. ENOTTY lets CPython fall back to fcntl for
+    # close-on-exec when opening a file via a custom opener (e.g. tempfile).
+    ioctl = lib.seccomp_syscall_resolve_name(b"ioctl")
+    if ioctl < 0 or lib.seccomp_rule_add(ctx, 0x50000 | errno.ENOTTY, ioctl, 0) != 0:
+        raise RuntimeError()
     if lib.seccomp_load(ctx) != 0:
         raise RuntimeError()
 

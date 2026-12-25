@@ -59,20 +59,26 @@ async function privateAcl(dir: string, initialize: boolean, readSid = "", extra 
       `
     $ErrorActionPreference = 'Stop'
     $path = $env:CMB_PRIVATE_DIRECTORY
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    if ([IO.Directory]::GetAccessControl($path).GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
-        ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $sid = $identity.User
+    if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
+    $owner = [IO.Directory]::GetAccessControl($path).GetOwner([Security.Principal.SecurityIdentifier])
+    # Elevated runners may create directories owned by their token's Administrators group.
+    if ($owner -ne $sid -and !($env:CMB_INITIALIZE -eq "1" -and $owner -eq $identity.Owner -and
+        $owner.IsWellKnown([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid))) { exit 1 }
     $acl = [Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
     if ($env:CMB_INITIALIZE -eq "1") {
       if ([IO.Directory]::GetFileSystemEntries($path).Length) { exit 1 }
+      if ($owner -ne $sid) { $acl.SetOwner($sid) }
       [IO.Directory]::SetAccessControl($path,$acl)
       if ([IO.Directory]::GetFileSystemEntries($path).Length) { exit 1 }
     }
     $actual = [IO.Directory]::GetAccessControl($path)
     $rules = $actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
-    if (!$actual.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
+    if ($actual.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
+        !$actual.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
         $rules[0].AccessControlType -ne "Allow" -or $rules[0].FileSystemRights -ne "FullControl" -or
         $rules[0].InheritanceFlags -ne "ContainerInherit,ObjectInherit" -or $rules[0].PropagationFlags -ne "None") { exit 1 }
     if ($env:CMB_RUNTIME_SID) {

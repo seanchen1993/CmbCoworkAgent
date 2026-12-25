@@ -136,6 +136,40 @@ it("returns only approved script diagnostics, not exception text or untrusted cl
 })
 // Run on a native release builder with the trusted B stage.
 describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox", () => {
+  it.skipIf(process.platform !== "linux")(
+    "keeps ioctl blocked while named temporary files remain non-inheritable",
+    async () => {
+      const source = [
+        "import errno, fcntl, os, tempfile, termios",
+        "with tempfile.NamedTemporaryFile() as f:",
+        "    assert not os.get_inheritable(f.fileno())",
+        "    try: fcntl.ioctl(f.fileno(), termios.FIOCLEX)",
+        "    except OSError as error: assert error.errno == errno.ENOTTY",
+        "    else: raise AssertionError('ioctl allowed')",
+        "    print('ok')"
+      ].join("\n")
+      const result = await runFileProgram(runtime, { ...request, source, outputs: [] }, signal)
+      expect(result.report).toBe("ok\n")
+    },
+    120000
+  )
+  it.skipIf(process.platform !== "win32")(
+    "protects fresh private folders and refuses to reinitialize populated folders",
+    async () => {
+      const { protectWindowsDirectory } = await import("./windows")
+      const dir = await fsp.mkdtemp(resolve(tmpdir(), "cmb-acl-test-"))
+      try {
+        await protectWindowsDirectory(dir)
+        const file = resolve(dir, "existing")
+        await fsp.writeFile(file, "keep")
+        await expect(protectWindowsDirectory(dir)).rejects.toThrow()
+        expect(await fsp.readFile(file, "utf8")).toBe("keep")
+      } finally {
+        await fsp.rm(dir, { recursive: true, force: true })
+      }
+    },
+    30000
+  )
   it("supports native printing, explicit report precedence and bounded Unicode output", async () => {
     const execute = (source: string) =>
       runFileProgram(runtime, { ...request, source, outputs: [] }, signal)
