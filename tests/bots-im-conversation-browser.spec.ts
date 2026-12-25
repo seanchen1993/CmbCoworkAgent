@@ -250,7 +250,7 @@ async function main() {
                     setMainView:mainView=>set({mainView})
                   }));`
               else if (a.path === "@/lib/thread-context")
-                contents = `const state={messages:[],draftInput:'',draftAttachments:[],queuedMessages:[],pendingApprovals:[],coordinatorWorkers:[]};const context={initializeThread:()=>{},getThreadState:()=>state,getStreamData:()=>({isLoading:false,liveMessages:[]}),getThreadActions:id=>({setActiveTab:tab=>window.fixture.calls.push(['active-tab',id,tab]),setDraftInput:()=>{},setDraftAttachments:()=>{}}),subscribeToThreadState:()=>()=>{},subscribeToStream:()=>()=>{}};export const useThreadActions=()=>({});export const useThreadContext=()=>context;export const useThreadStateSummaries=()=>({});export const useThreadStateSelector=(id,selector)=>id?selector({...state,historyLoading:window.fixture.executionReady===false,historyConversationPresence:window.fixture.executionReady===false?"unknown":"nonempty"}):null;`
+                contents = `const state={messages:[],draftInput:'',draftAttachments:[],queuedMessages:[],pendingApprovals:[],coordinatorWorkers:[]};const context={initializeThread:()=>{},getThreadState:()=>({...state,messages:window.fixture.nativeMessages??state.messages}),getStreamData:()=>({isLoading:false,liveMessages:[]}),getThreadActions:id=>({setActiveTab:tab=>window.fixture.calls.push(['active-tab',id,tab]),setDraftInput:()=>{},setDraftAttachments:()=>{}}),subscribeToThreadState:()=>()=>{},subscribeToStream:()=>()=>{}};export const useThreadActions=()=>({});export const useThreadContext=()=>context;export const useThreadStateSummaries=()=>({});export const useThreadStateSelector=(id,selector)=>id?selector({...state,messages:window.fixture.nativeMessages??state.messages,historyLoading:window.fixture.executionReady===false,historyConversationPresence:window.fixture.executionReady===false?"unknown":"nonempty"}):null;`
               else if (a.path === "@/components/chat/ChatContainer")
                 contents = `export const ChatContainer=({threadId,readOnlyReason})=><div data-testid="native-execution" data-thread={threadId}>{readOnlyReason}</div>;`
               else if (a.path === "./BotConversationTools")
@@ -514,6 +514,120 @@ async function main() {
       f.tasks = tasks
       f.bump()
     }, taskSnapshot)
+    // New inbound turns wait outside the native execution thread. Do not duplicate
+    // the IM feed, App drafts, another binding, an older grant or a rendered turn.
+    const queue = page.getByRole("region", { name: "排队中的群消息" })
+    assert.equal(await queue.count(), 0)
+    await page.evaluate(() => {
+      const f = (window as any).fixture, group = f.groups[0]
+      const queued = f.tasks.find((task: any) => task.id === "im-task-queued")
+      const im = (window as any).api.bots.im
+      group.bindingVersion = 1
+      group.activity.version++
+      group.activity.unread = true
+      im.setPublicationMode = async () => {}
+      im.groupSpeakers = async (binding: string, version: number, ids: string[]) =>
+        binding === group.id && version === 1
+          ? Object.fromEntries(ids.map(id => [id, { kind: "member", name: "林晓", messageRoles: ["开发"] }]))
+          : {}
+      queued.message = "请确认本周上线计划"
+      queued.createdAt = Date.now()
+      const testInputs = [
+        { message: "补充验收条件" },
+        { threadId: "other-thread" },
+        { mockSource: { ...queued.mockSource, grantVersion: 2 } },
+        { mockSource: { ...queued.mockSource, bindingId: "group-b" } },
+        { origin: { kind: "user", appGroupBindingId: group.id } },
+        { origin: { kind: "work_result", workTitle: "后台结果" } },
+        { workId: "task-a" }
+      ]
+      f.tasks.push(...testInputs.map((input, index) => ({
+        ...queued, id: "extra-" + index, requestId: "input-" + index, message: "不应显示", ...input
+      })))
+      f.bump()
+    })
+    await queue.getByText("2 条群消息排队中").waitFor()
+    await queue.getByText("请确认本周上线计划").waitFor()
+    await queue.getByText("林晓").waitFor()
+    assert.equal(await queue.getByText("补充验收条件").count(), 0)
+    assert.equal(await unread("group-a").count(), 1)
+    await queue.getByRole("button", { name: "展开" }).press("Enter")
+    await queue.getByText("补充验收条件").waitFor()
+    await unread("group-a").waitFor({ state: "detached" })
+    await queue.getByRole("button", { name: "收起" }).click()
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      f.nativeMessages = [{ role: "user", id: "request-im-task-queued" }]
+      f.bump()
+    })
+    await queue.getByText("1 条群消息排队中").waitFor()
+    await queue.getByText("补充验收条件").waitFor()
+    assert.equal(await queue.getByText("请确认本周上线计划").count(), 0)
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      const task = f.tasks.find((item: any) => item.id === "extra-0")
+      f.tasks.push(...Array.from({ length: 13 }, (_, i) => ({
+        ...task, id: "extra-bulk-" + i, requestId: "bulk-" + i, message: "长消息".repeat(100)
+      })))
+      f.groups[0].activity.version++
+      f.groups[0].activity.unread = true
+      f.bump()
+    })
+    await queue.getByText("14 条群消息排队中").waitFor()
+    await queue.getByRole("button", { name: "展开" }).click()
+    const list = queue.locator(".bot-im-queue-list")
+    assert.equal(await list.locator("time").count(), 14)
+    assert(await list.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth === el.clientWidth))
+    // All rows have mounted but the newest is below the fold.
+    await list.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    assert.equal(await unread("group-a").count(), 1)
+    await list.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await unread("group-a").waitFor({ state: "detached" })
+    // A previously visible tail cannot acknowledge a new arrival, even when still within the first page.
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      const task = f.tasks.at(-1)
+      f.tasks.push({ ...task, id: "extra-next", requestId: "next-input" })
+      f.groups[0].activity.version++
+      f.groups[0].activity.unread = true
+      f.bump()
+    })
+    await queue.getByText("15 条群消息排队中").waitFor()
+    await unread("group-a").waitFor({ state: "visible" })
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      const task = f.tasks.at(-1)
+      f.tasks.push(...Array.from({ length: 6 }, (_, i) => ({
+        ...task, id: "extra-next-" + i, requestId: "next-input-" + i
+      })))
+      f.groups[0].activity.version++
+      f.groups[0].activity.unread = true
+      f.bump()
+    })
+    await queue.getByText("21 条群消息排队中").waitFor()
+    assert.equal(await list.locator("time").count(), 20)
+    await list.evaluate(el => { el.scrollTop = el.scrollHeight })
+    assert.equal(await unread("group-a").count(), 1)
+    await queue.getByRole("button", { name: "显示更多" }).click()
+    assert.equal(await list.locator("time").count(), 21)
+    await list.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await unread("group-a").waitFor({ state: "detached" })
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      f.tasks = f.tasks.filter((task: any) => !task.id.startsWith("extra-"))
+      f.bump()
+    })
+    await queue.waitFor({ state: "detached" })
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      delete f.nativeMessages
+      delete f.groups[0].bindingVersion
+      delete (window as any).api.bots.im.setPublicationMode
+      delete (window as any).api.bots.im.groupSpeakers
+      f.bump()
+    })
+    await page.getByLabel("产品协作群消息记录").waitFor()
+    console.log("PASS: native IM queue, author, read state, binding isolation and transcript deduplication")
     const groupForm = page.locator("form.bot-im-compose")
     const stopGroup = groupForm.getByRole("button", { name: "停止群内执行", exact: true })
     const sendGroup = groupForm.locator('button[type="submit"]')

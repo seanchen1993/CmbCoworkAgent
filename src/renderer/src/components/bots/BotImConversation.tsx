@@ -35,6 +35,7 @@ import type {
 import type { BotImConversation as Conversation } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { botErrorMessage } from "@/lib/bot-error-message"
+import { ImGroupQueue, useImGroupQueue } from "./ImGroupQueue"
 import { ImGroupComposer } from "./ImGroupComposer"
 import { GroupStopButton } from "./GroupComposerActions"
 import { useImGroupExecution } from "./use-im-group-execution"
@@ -149,6 +150,7 @@ export function BotImConversation({
   const { groupTasks, activeTasks, execution, stop } = useImGroupExecution(
     client, conversation, tasks, appView, backgroundBusy, setControlError
   )
+  const queue = useImGroupQueue(conversation, activeTasks, executionThreadId)
   const pendingGroupTask = !executionThreadId && conversation.state === "active"
     ? activeTasks.find(task => task.state === "waiting_user" && task.threadId === conversation.threadId) : undefined
   const [entries, setEntries] = useState<BotMockFeedEntry[]>([])
@@ -259,7 +261,7 @@ export function BotImConversation({
   useBotReadState(
     client,
     executionThreadId ? conversation.activity : presented,
-    executionThreadId ? executionReady === true : latestVisible
+    executionThreadId ? executionReady === true && queue.presented : latestVisible
   )
   useLayoutEffect(() => {
     const node = scroll.current
@@ -298,7 +300,7 @@ export function BotImConversation({
       if (mounted.current) setMoreBusy(false)
     }
   }
-  const speakers = useImSpeakers(client, executionThreadId ? undefined : conversation)
+  const speakers = useImSpeakers(client, executionThreadId && !queue.tasks.length ? undefined : conversation)
   const ordered = executionThreadId ? [] : [...entries].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
   return (
     <>
@@ -555,6 +557,7 @@ export function BotImConversation({
           查看新消息
         </button>
       )}
+      {queue.tasks.length > 0 && <ImGroupQueue queue={queue} speakers={speakers} />}
       {imComposer ? <ImGroupComposer
         key={JSON.stringify([client.hostId, conversation.id, conversation.bindingVersion, appView && conversation.publicationMode])}
         client={client} botName={bot.name} execution={execution} {...imComposer}
