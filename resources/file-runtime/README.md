@@ -6,6 +6,12 @@ macOS arm64 的依赖按 macOS 12 选择。为兼容该系统，pypdfium2 单独
 
 Linux x64 的 wheel 选择上限为 manylinux 2.28，DEB 声明需要 glibc 2.28 及以上、bubblewrap 0.6.2 及以上和 libseccomp2。运行时沿用附件按需读取开关 `CMB_ATTACHMENT_ON_DEMAND=1`。
 
+## 本地开发
+
+按项目要求安装 Node 依赖后直接运行 `npm run dev`。首次启动会下载并校验本机平台的 CPython 和 B、C 依赖，使用临时密钥签名，成功后发布到项目下的 `.dev-runtime/`。开发缓存独立于正式制品，无需本机 Python 或发布密钥。再次启动先验证签名和文件哈希，校验通过后复用。平台、锁文件或制备脚本变化时自动生成新缓存。若校验失败，按报错移走对应缓存目录再启动。
+
+开发时默认启用 `CMB_ATTACHMENT_ON_DEMAND`。若显式设为 0、禁用桌面附件或使用 Windows 只读模式，则文件编程仍不可用。开发和发布共用模型权限、沙箱和审批。使用支持文档工具的模型进行测试，C 在模型请求对应库时按需加载。Linux 还需要下文列出的系统隔离工具。
+
 ## 发布
 
 1. 仅在制备步骤注入 `CMB_FILE_RUNTIME_SIGNING_KEY`，值为多行 Ed25519 PKCS8 PEM。CI 和设置了 `CMB_REQUIRE_FILE_RUNTIME=1` 的构建需要该密钥。macOS 还要设置已安装的 `CMB_FILE_RUNTIME_MAC_IDENTITY`，内层 Mach-O 签名后才会生成最终摘要。开发镜像可用 `-` 做 ad-hoc 签名，禁止用于公证发行。

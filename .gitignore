@@ -65,3 +65,4 @@ playwright-main/
 docs/in-app-browser
 /resources/file-runtime/stage/
 /resources/file-runtime/runtime-public.pem
+/.dev-runtime/

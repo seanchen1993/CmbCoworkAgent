@@ -1,4 +1,5 @@
 import { it, expect, vi, afterEach } from "vitest"
+import { join } from "node:path"
 import { EventEmitter } from "node:events"
 import type { IpcMain } from "electron"
 import { registerFileRuntime } from "./ipc"
@@ -9,17 +10,27 @@ const f = vi.hoisted(() => ({
   send: vi.fn(),
   run: vi.fn(),
   mode: "none",
+  packaged: true,
+  path: vi.fn(),
   policy: {},
   model: { model: "x", ref: "ref", baseUrl: "https://example.invalid" }
 }))
 vi.mock("electron", () => ({
-  app: { isPackaged: true, getPath: () => "profile" },
+  app: {
+    get isPackaged() {
+      return f.packaged
+    },
+    getPath: () => "profile"
+  },
   BrowserWindow: { fromWebContents: (webContents: unknown) => ({ webContents }) },
   dialog: { showMessageBox: f.confirm, showOpenDialog: f.pick }
 }))
 vi.mock("node:fs", async (original) => ({
   ...(await original<typeof import("node:fs")>()),
-  existsSync: () => true
+  existsSync: (file: string) => {
+    f.path(file)
+    return true
+  }
 }))
 vi.mock("../storage", () => ({
   getWindowsSandboxMode: () => f.mode,
@@ -49,6 +60,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
   vi.resetAllMocks()
+  f.packaged = true
   f.mode = "none"
   f.model.baseUrl = "https://example.invalid"
 })
@@ -133,4 +145,20 @@ it("blocks Windows readonly both at entry and after approval", async () => {
   await h.invoke("generate")
   expect(f.confirm).toHaveBeenCalledOnce()
   expect(f.send).not.toHaveBeenCalled()
+})
+
+it("accepts only the compiled dev stage in an unpackaged app and ignores it in releases", () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  f.packaged = false
+  const h = setup()
+  expect(h.available()).toBe(false)
+  vi.stubGlobal("__CMB_DEV_RUNTIME_ROOT__", "dev-stage")
+  expect(h.available()).toBe(true)
+  expect(f.path).toHaveBeenLastCalledWith(join("dev-stage", "manifest.json"))
+  vi.stubEnv("CMB_DESKTOP_ATTACHMENT_QA_DISABLED", "1")
+  expect(h.available()).toBe(false)
+  vi.stubEnv("CMB_DESKTOP_ATTACHMENT_QA_DISABLED", "0")
+  f.packaged = true
+  expect(h.available()).toBe(true)
+  expect(f.path).toHaveBeenLastCalledWith(join("test", "file-runtime", "manifest.json"))
 })

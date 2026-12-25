@@ -63,14 +63,24 @@ function initDeliveries() {
     }))
 }
 
+declare const __CMB_DEV_RUNTIME_ROOT__: string
+
+function runtimeRoot() {
+  if (app?.isPackaged) return join(process.resourcesPath, "file-runtime")
+  return app?.isPackaged === false && typeof __CMB_DEV_RUNTIME_ROOT__ === "string"
+    ? __CMB_DEV_RUNTIME_ROOT__
+    : ""
+}
+
 export function runtimeAvailable() {
+  const root = runtimeRoot()
   return (
-    !!app?.isPackaged &&
+    !!root &&
     process.env.CMB_ATTACHMENT_ON_DEMAND === "1" &&
     process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED !== "1" &&
     (process.platform !== "win32" || getWindowsSandboxMode() !== "readonly") &&
     canRunFileProgram() &&
-    existsSync(join(process.resourcesPath, "file-runtime", "manifest.json"))
+    existsSync(join(root, "manifest.json"))
   )
 }
 export interface BoundTask {
@@ -89,7 +99,7 @@ export async function executeTask(
   track?: (value?: { id: string; controller: AbortController }) => void
 ) {
   if (!valid() || !runtimeAvailable()) return "文件环境不可用。"
-  const root = join(process.resourcesPath, "file-runtime")
+  const root = runtimeRoot()
   if (!enterFileTask()) return "文件环境正在使用。"
   const controller = new AbortController()
   const signal = AbortSignal.any([

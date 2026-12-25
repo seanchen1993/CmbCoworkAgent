@@ -5,6 +5,7 @@ import fs from "node:fs"
 import { join } from "node:path"
 import { test } from "node:test"
 import runtime from "./file-runtime.cjs"
+import dev from "./dev-file-runtime.cjs"
 import afterSign from "./after-sign.js"
 import { createPackage } from "@electron/asar"
 
@@ -185,4 +186,80 @@ test("DEB retains Electron dependencies and requires the Linux isolation tools",
     "libseccomp2"
   ])
     assert(pkg.build.deb.depends.includes(dep))
+})
+
+test("dev prepares both packs once, verifies reuse and keeps failed builds out of the cache", (t) => {
+  const { root, b, c } = fixture(t)
+  const inputs = join(root, "resources/file-runtime")
+  fs.mkdirSync(inputs, { recursive: true })
+  for (const name of ["lock.json", "b.txt", "c.txt", "darwin-arm64.txt"])
+    fs.copyFileSync(
+      new URL("../resources/file-runtime/" + name, import.meta.url),
+      join(inputs, name)
+    )
+  const previous = process.env
+  process.env = { ...previous }
+  t.after(() => {
+    process.env = previous
+  })
+  for (const key of [
+    "CI",
+    "CMB_REQUIRE_FILE_RUNTIME",
+    "CMB_FILE_RUNTIME_PUBLIC_KEY",
+    "CMB_FILE_RUNTIME_SIGNING_KEY",
+    "CMB_FILE_RUNTIME_MAC_IDENTITY"
+  ])
+    delete process.env[key]
+  t.mock.method(childProcess, "execFileSync", () => {})
+  const make = t.mock.fn((dir, platform) =>
+    runtime.bundle(dir, platform, (project, options) =>
+      runtime.prepare(project, b, "python", c, options)
+    )
+  )
+  const dir = dev.devDirectory(root)
+  assert.throws(
+    () =>
+      dev.ensureDevRuntime(root, () => {
+        throw Error("interrupted")
+      }),
+    /interrupted/
+  )
+  assert.deepEqual(fs.readdirSync(join(root, ".dev-runtime")), [])
+  const built = dev.ensureDevRuntime(root, make)
+  assert.deepEqual(dev.ensureDevRuntime(root, make), built)
+  assert.equal(make.mock.callCount(), 1)
+  assert.equal(fs.existsSync(join(inputs, "stage")), false)
+  const manifest = JSON.parse(fs.readFileSync(join(dir, "stage/manifest.json")))
+  assert.equal(manifest.development, true)
+  assert.ok(manifest.c.modules.pandas)
+  fs.writeFileSync(join(dir, "stage/extra/sample.py"), "changed")
+  assert.throws(() => dev.ensureDevRuntime(root, make), /校验失败/)
+  assert.equal(make.mock.callCount(), 1)
+  fs.appendFileSync(join(inputs, "c.txt"), "\n")
+  assert.notEqual(dev.devDirectory(root), dir)
+  dev.ensureDevRuntime(root, make)
+  assert.equal(make.mock.callCount(), 2)
+})
+
+test("dev defaults on, respects explicit opt-out and does not pass signing credentials", (t) => {
+  const previous = process.env
+  process.env = {
+    ...previous,
+    CMB_FILE_RUNTIME_SIGNING_KEY: "private",
+    CMB_FILE_RUNTIME_PUBLIC_KEY: "release.pem"
+  }
+  t.after(() => {
+    process.env = previous
+  })
+  delete process.env.CMB_ATTACHMENT_ON_DEMAND
+  const spawn = t.mock.method(childProcess, "execFileSync", () => {})
+  dev.startDevRuntime()
+  assert.equal(process.env.CMB_ATTACHMENT_ON_DEMAND, "1")
+  assert.equal(process.env.CMB_FILE_RUNTIME_SIGNING_KEY, undefined)
+  const { env } = spawn.mock.calls[0].arguments[2]
+  assert.equal(env.CMB_FILE_RUNTIME_SIGNING_KEY, undefined)
+  assert.equal(env.CMB_FILE_RUNTIME_PUBLIC_KEY, undefined)
+  process.env.CMB_ATTACHMENT_ON_DEMAND = "0"
+  dev.startDevRuntime()
+  assert.equal(process.env.CMB_ATTACHMENT_ON_DEMAND, "0")
 })

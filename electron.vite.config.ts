@@ -11,7 +11,6 @@ import { virtuosoResizeAnchor } from "./scripts/vite-virtuoso-resize-anchor"
 // import {app} from "electron"
 
 const pkg = JSON.parse(readFileSync("./package.json", "utf-8"))
-const runtimeManifest = resolve("resources/file-runtime/stage/manifest.json")
 const requireDependency = createRequire(import.meta.url)
 
 // Plugin to copy resources to output
@@ -103,18 +102,28 @@ function optionalMmjModule() {
 // Preserve their identifiers and expressions when reducing production bundle size.
 const compactOutput = { minifyWhitespace: true, minifyIdentifiers: false, minifySyntax: false }
 
+function fileRuntimeDefines(command: string) {
+  const devDir: string | undefined = command === "serve"
+    ? requireDependency("./scripts/dev-file-runtime.cjs").startDevRuntime()
+    : undefined
+  const stage = resolve(devDir ?? "resources/file-runtime", "stage")
+  const manifest = resolve(stage, "manifest.json")
+  const available = !!devDir || existsSync(manifest)
+  const key = devDir
+    ? readFileSync(resolve(devDir, "runtime-public.pem"), "utf8")
+    : available ? requireDependency("./scripts/file-runtime.cjs").publicKey() : ""
+  return {
+    __CMB_DEV_RUNTIME_ROOT__: JSON.stringify(devDir ? stage : ""),
+    __CMB_RUNTIME_PUBLIC_KEY__: JSON.stringify(key),
+    __CMB_RUNTIME_SHA256__: JSON.stringify(
+      available ? createHash("sha256").update(readFileSync(manifest)).digest("hex") : ""
+    )
+  }
+}
+
 export default defineConfig(({ command }) => ({
   main: {
-    define: {
-      __CMB_RUNTIME_PUBLIC_KEY__: JSON.stringify(
-        existsSync(runtimeManifest) ? requireDependency("./scripts/file-runtime.cjs").publicKey() : ""
-      ),
-      __CMB_RUNTIME_SHA256__: JSON.stringify(
-        existsSync(runtimeManifest)
-          ? createHash("sha256").update(readFileSync(runtimeManifest)).digest("hex")
-          : ""
-      )
-    },
+    define: fileRuntimeDefines(command),
     esbuild: command === "build" ? compactOutput : undefined,
     // Bundle all dependencies into the main process
     build: {
