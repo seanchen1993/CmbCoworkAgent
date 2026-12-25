@@ -323,13 +323,14 @@ function getMarketAdminYstIds(): Set<string> {
 
 const MARKET_ADMIN_YST_IDS = getMarketAdminYstIds()
 
-type UploadFilterMode = "mine" | "installed" | "featured" | "certified"
+type UploadFilterMode = "mine" | "installed" | "featured" | "certified" | "needsUpdate"
 
 const uploadFilterOptions: Array<{ value: UploadFilterMode; label: string }> = [
   { value: "mine", label: "我上传的" },
   { value: "installed", label: "我安装的" },
   { value: "featured", label: "精品" },
-  { value: "certified", label: "认证" }
+  { value: "certified", label: "认证" },
+  { value: "needsUpdate", label: "待更新" }
 ]
 
 const uploadFilterValues = new Set<UploadFilterMode>(
@@ -1949,9 +1950,11 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   )
 
   const toggleUploadFilterMode = useCallback((mode: UploadFilterMode) => {
-    setUploadFilterModes((prev) =>
-      prev.includes(mode) ? prev.filter((item) => item !== mode) : [...prev, mode]
-    )
+    setUploadFilterModes((prev) => {
+      if (mode === "needsUpdate") return prev.includes(mode) ? [] : [mode]
+      if (prev.includes(mode)) return prev.filter((item) => item !== mode)
+      return [...prev.filter((item) => item !== "needsUpdate"), mode]
+    })
   }, [])
 
   const uploadFilterLabel = useMemo(() => {
@@ -1980,6 +1983,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
             if (mode === "installed") return item.installed
             if (mode === "featured") return item.featured === "精品"
             if (mode === "certified") return item.tag?.trim() === "认证"
+            if (mode === "needsUpdate") return item.installed && item.updateAvailable
             return false
           })
         ) {
@@ -2030,6 +2034,8 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
             ? "未找到精品项目"
             : uploadFilterModes[0] === "certified"
               ? "未找到认证项目"
+              : uploadFilterModes[0] === "needsUpdate"
+                ? "暂无待更新项目"
               : "暂无可用项目"
 
   useEffect(() => {
