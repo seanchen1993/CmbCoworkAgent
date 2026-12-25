@@ -266,6 +266,7 @@ describe("per-recipient Bot deferred plans", () => {
       expect(JSON.stringify(desktopSendReceipt(task))).not.toContain("short")
       expect(f.store.inlineDocumentSources(task.id)?.[0]).toMatchObject({
         vision: false,
+        incompleteBatch: false, hasDirectText: true,
         documents: [{ position: 2, file: { id: doc } }],
         botCurrentBatch: [{ botInputId: tiny }, { botInputId: doc }]
       })

@@ -36,7 +36,7 @@ export type QaOwner = {
 }
 export type QaSeal = { route: string; projection: string; version: string }
 const chunk = 512 * 1024
-const limit = 512 * 1024 * 1024
+const limit = 2 * 1024 * 1024 * 1024
 const lifetime = 30 * 86400000
 export const PENDING_DOCUMENT_LIFETIME = 60 * 60 * 1000
 const denied = "附件问答已过期、损坏或不属于当前会话"
@@ -61,6 +61,17 @@ function expireHistory(db: Db, now: number) {
       AND json_extract(c.images_json,'$.submissionId')=json_extract(attachment_qa.info,'$.previewSubmission')
       AND json_extract(c.images_json,'$.deliveryStatus')='confirmed'
     )`, [now - PENDING_DOCUMENT_LIFETIME])
+}
+
+export function checkHistoryCapacity(db: Db, domain: string, size: number, now = Date.now()) {
+  expireHistory(db, now)
+  const [used, count, local] = db.exec(
+    "SELECT coalesce(sum(size),0),count(*),sum(domain=?) FROM attachment_qa", [domain]
+  )[0].values[0]
+  if (size + Number(used) > limit)
+    throw new Error("本机附件历史容量不足（上限 2 GiB），请清理不再需要的历史附件后重试。")
+  if (Number(count) >= 512 || Number(local) >= 64)
+    throw new Error((Number(local) >= 64 ? "本会话附件历史已达 64 批" : "本机附件历史已达 512 批") + "，请清理不再需要的历史附件后重试。")
 }
 
 export function initializeQaHistory(db: Db) {
@@ -281,13 +292,7 @@ export class QaHistory {
     const size = files.reduce((sum, f) => sum + f.bytes.length, 0)
     const { domain, thread, bot, group, work, recipient } = this.owner
     check()
-    expireHistory(this.db, created)
-    const [used, count, local] = this.db.exec(
-      "SELECT coalesce(sum(size),0),count(*),sum(domain=?) FROM attachment_qa",
-      [domain]
-    )[0].values[0]
-    if (size + Number(used) > limit || Number(count) >= 512 || Number(local) >= 64)
-      throw new Error("本机附件存储已满，请先清理已保存的附件")
+    checkHistoryCapacity(this.db, domain, size, created)
     this.db.run(
       `INSERT INTO attachment_qa
       (id,domain,thread,bot,target,group_id,work,expires,size,info,seal,manifest)

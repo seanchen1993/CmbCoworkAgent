@@ -38,6 +38,7 @@ type InlineSource = {
 type Input = {
   threadId: string
   source: "desktop" | "bot"
+  groupRecipient?: string
   modelId: string
   routeFingerprint: string
   vision: boolean
@@ -739,7 +740,7 @@ function openDirectory(input: Input): InlineDocuments {
       assertCurrent()
       const index=files.findIndex(f=>f.position===position)
       const file=files[index]
-      if(!file?.unscanned || file.size===undefined || input.incompleteBatch || source!=="desktop") throw Error(invalid)
+      if(!file?.unscanned || file.size===undefined || input.incompleteBatch) throw Error(invalid)
       checkFileInputBytes(file.size)
       const bytes=await loaders[index](signal)
       signal.throwIfAborted()
@@ -752,6 +753,7 @@ function openDirectory(input: Input): InlineDocuments {
     incompleteBatch: input.incompleteBatch,
     hasDirectText: input.hasDirectText,
     botCurrentBatch: input.botCurrentBatch,
+    groupRecipient: input.groupRecipient,
     assertCurrent
   }
 }

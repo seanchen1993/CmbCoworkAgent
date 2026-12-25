@@ -109,18 +109,11 @@ export async function verifyBotDemand(context, { small, big }, observeParses, me
     const first = JSON.stringify(request.messages)
     assert.match(first, /mixed\.docx/)
     assert.doesNotMatch(first, /Row [1-4]|data:image|word\/media|\.bot-deliveries|p0\.png/i)
-    assert.equal(has(request, "read_attachment_text"), true)
+    assert.equal(has(request, "read_attachment_text"), false)
     assert.equal(has(request, "view_attachment_image"), request.model === visual)
   }
-  function verifyStructure(calls) {
-    verifyDirectory(calls[0])
-    const results = JSON.stringify(calls[1].messages.filter(m => m.role === "tool"))
-    assert.match(results, /originalImageCount\\?":4/)
-    assert.match(results, /EMF/)
-    assert.doesNotMatch(results, /data:image/)
-  }
   async function sent(root) {
-    const documents = () => requests.filter(c => has(c, "read_attachment_text") || JSON.stringify(c.messages).includes("Row 1"))
+    const documents = () => requests.filter(c => /附件目录|Row 1/.test(JSON.stringify(c.messages)))
     if (stage.startsWith("D6_ROOM")) {
       // The Bots receive each other's public replies after the initial delivery.
       await page.waitForTimeout(2000)
@@ -169,7 +162,7 @@ export async function verifyBotDemand(context, { small, big }, observeParses, me
       await page.getByRole("option", { name: "Image history", exact: true }).click({ timeout: 6000 })
       await button(profile, "创建").click()
       await wait("ACCEPTED_D6_STRUCTURE")
-      verifyStructure(requests.slice(offset).filter(body => JSON.stringify(body.messages).includes("D6_STRUCTURE")))
+      verifyDirectory((requests.slice(offset).filter(body => JSON.stringify(body.messages).includes("D6_STRUCTURE")))[0])
       await sent(page.locator('[data-chat-surface="bot"]'))
       console.log("R3 new chat directory and sent image verified")
       return
@@ -215,7 +208,7 @@ export async function verifyBotDemand(context, { small, big }, observeParses, me
         return
       } else {
       await add(chat, box, [["mixed.docx", Array.from(small)]])
-      verifyStructure(await send(box, "D6_STRUCTURE"))
+      verifyDirectory((await send(box, "D6_STRUCTURE"))[0])
       await sent(chat)
       const fourth = await send(box, "D6_FOURTH")
       console.log("R3 private fourth", await verifySingleBlueRequest(fourth[1]))
@@ -250,7 +243,7 @@ export async function verifyBotDemand(context, { small, big }, observeParses, me
         const message = JSON.stringify(calls[0].messages)
         for (let i = 1; i <= 4; i++) assert.ok(message.includes("Row " + i))
         assert.doesNotMatch(message, /data:image|\.bot-deliveries/)
-      } else verifyStructure(calls)
+      } else verifyDirectory((calls)[0])
     }
     await sent(page.locator(".bot-group-message").filter({ hasText: "D6_ROOM" }).first())
     await open("Tool Room")
@@ -268,10 +261,11 @@ export async function verifyBotDemand(context, { small, big }, observeParses, me
     await add(group, group, [["tiny.txt", "NINTH_DIRECT"]])
     const batch = await send(input, "D6_ROOMBATCH", [visual, tools])
     for (const model of [visual, tools]) {
-      const [first, second] = batch.filter(c => c.model === model)
+      const [first] = batch.filter(c => c.model === model)
       assert.match(JSON.stringify(first.messages), /NINTH_DIRECT/)
       assert.doesNotMatch(JSON.stringify(first.messages), /MARKER_|doc9\.txt/)
-      assert.match(JSON.stringify(second.messages.filter(m => m.role === "tool")), /MARKER_8/)
+      assert.match(JSON.stringify(first.messages), /doc8\.txt/)
+      assert.ok(!has(first,"read_attachment_text"))
     }
     if (!process.argv.includes("--skip-long")) await verifyLongReview(page, group, input, "GROUP")
   } catch (error) {

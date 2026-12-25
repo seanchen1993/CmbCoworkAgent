@@ -114,7 +114,7 @@ describe("scoped desktop records", () => {
     expect(count("")).toBe(0)
     const first = await save()
     for (let i = 1; i < 64; i++) await save()
-    await expect(save()).rejects.toThrow("已满")
+    await expect(save()).rejects.toThrow("64 批")
     expect(store.list()).toHaveLength(64)
     expect(Buffer.from((await store.restore(first, check, 0))[0].bytes)).toEqual(files[0].bytes)
     store.remove(first)
@@ -128,7 +128,7 @@ describe("scoped desktop records", () => {
       INSERT INTO attachment_qa
       SELECT 'test'||n, 'other'||n, thread, bot, target, group_id, work, expires,
       size, info, seal, manifest, published FROM attachment_qa CROSS JOIN ids`)
-    await expect(save()).rejects.toThrow("已满")
+    await expect(save()).rejects.toThrow("512 批")
     const id = await pending
     expect(count("")).toBe(512)
     expect(store.list()).toMatchObject([{ id }])
@@ -183,7 +183,9 @@ describe("scoped desktop records", () => {
   it("enforces aggregate storage before writing bytes", async () => {
     await save()
     db.run("UPDATE attachment_qa SET size=536870912")
-    await expect(save()).rejects.toThrow("已满")
-    expect(count("_chunks")).toBe(2)
+    await save()
+    db.run("UPDATE attachment_qa SET size=1073741824")
+    await expect(save()).rejects.toThrow("2 GiB")
+    expect(count("_chunks")).toBe(4)
   })
 })

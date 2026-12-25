@@ -5956,7 +5956,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   }
   const fileTurn = options.fileTurn
   const fileProgram = fileTurn && fileTurn.modelId === customConfig.ref && fileTurn.threadId === threadId &&
-    !sideConversationLifetime && !isCoordinatorMode && !managedExecution && !options.agentId &&
+    !sideConversationLifetime && !isCoordinatorMode && (!managedExecution || (fileTurn.source === "bot" && !!inline)) && !options.agentId &&
     !options.selectedTurnId && !options.worktreeIsolation && !options.botSkillDispatch && !options.botResultReport &&
     !options.botResultReview && !options.canvasContext && !options.filesystemAccess &&
     !["load_workspace_dependencies","run_file_program"].some(name=>runtimeBlockedToolNames.has(name) ||
@@ -6001,25 +6001,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   } : validateMedia
   // A restricted turn cannot continue the gateway's cached full-document session.
   const modelSession = options.selectedTurnId || inline || fileProgram ? randomUUID() : threadId
-  // A chapter has its own isolated text-only request, but its receipt belongs
-  // to this submission. Only the primary response acknowledges the whole turn.
   const previouslyConfirmed = !options.attachmentDelivery || options.attachmentDeliveryPreviouslyConfirmed
   const receipt = chapterReceipt(options)
-  const reviewChapter = options.inlineDocuments?.source === "bot" && options.inlineDocuments.fullReview && inline
-    ? async (prompt: string, signal: AbortSignal) => {
-        const reader = getModelInstance({
-          ...customConfig, maxOutputTokens: Math.min(customConfig.maxOutputTokens ?? 1024, 1024)
-        }, undefined, 1, "attachment-review", randomUUID(), validateImageAccess, {
-          mode: "text", previouslyConfirmed, ...receipt.part
-        })
-        const result = await reader.invoke(prompt, {
-          signal, callbacks: [], tags: ["langsmith:hidden"]
-        })
-        if (result.response_metadata.finish_reason !== "stop" ||
-            result.tool_calls?.length || typeof result.content !== "string")
-          throw new Error("分段核对未正常完成")
-        return result.content
-      } : undefined
   const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, modelSession,
     validateImageAccess, options.attachmentDelivery || inline || fileProgram ? {
       mode: requestImageMode,
@@ -8180,10 +8163,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     ? await loadAttachmentSkills(
       options.inlineDocuments?.fullReview ? options.inlineDocuments.files :
         options.attachmentDelivery ? options.inlineDocuments?.files.filter(file=>!file.batch)??[] : [],
-      backend,getSkillsDir(),mainSkillSources,allowedSkillRootDirs,(skill) => {
-        options.onSkillActivated?.(skill)
-        options.inlineDocuments?.notice?.("已读取技能 " + skill.name + "/SKILL.md")
-      })
+      backend,getSkillsDir(),mainSkillSources,allowedSkillRootDirs,options.onSkillActivated)
     : undefined
   const agent = createDeepAgent({
     middleware: [
@@ -8309,7 +8289,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
           signal:options.abortSignal, model:customConfig, check:validateProgram, approve:requestApproval
         })
       : undefined,
-    inlineDocumentMiddleware: inline?.middleware(mainModelInputBudget,reviewChapter,attachmentGuides),
+    inlineDocumentMiddleware: inline?.middleware(mainModelInputBudget,attachmentGuides),
     chatImageMessageScope: options.chatImageMessageScope,
     chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
       botHistory: options.botHistory,

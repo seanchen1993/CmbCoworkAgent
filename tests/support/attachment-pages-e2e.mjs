@@ -16,36 +16,36 @@ try {
   await writeFile(file, visualPdf(17))
   for (const route of routes) {
     const room = route === "group"
-    const bot = room || route === "private"
     const errors = []
     const finished = new Set()
     async function respond(body, response) {
       const message = body.messages.findLast(
         (m) => m.role === "user" && JSON.stringify(m.content).includes(question)
       )
-      if (!message || !body.tools?.some(t => t.function.name === (bot ? "read_attachment_text" : "view_attachment_image")))
+      if (!message || !body.tools?.length)
         return reply(body, response, room ? "(pass)" : "Fixture ready")
-      if (!bot) assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
+      assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
       const raw = JSON.stringify(message)
       assert.match(raw, /# PDF 附件核对/)
       assert.doesNotMatch(raw, /D3_HIDDEN|D3_PAGE_|## 按页核对/)
       const tools = body.messages.slice(body.messages.indexOf(message) + 1).filter(m => m.role === "tool")
       const images = Array.isArray(message.content)
         ? message.content.filter(b => b.type === "image_url") : []
+      if (body.model === "qa-text") {
+        assert.ok(!body.tools.some(t => t.function.name === "view_attachment_image"))
+        assert.equal(images.length, 0)
+        finished.add(body.model)
+        return reply(body,response,"(pass)")
+      }
       if (!tools.length) {
         assert.equal(images.length, 0)
         return reply(body, response, null, [
-          bot ? { name: "read_attachment_text", args: { position: 1, op: "page", page: 0 } }
-            : { name: "view_attachment_image", args: { position: 1, page: 0 } }
-        ])
-      }
-      assert.match(tools[0].content, bot ? /D3_PAGE_17/ : /PDF 文件第 17 页/)
-      assert.doesNotMatch(tools[0].content, /D3_HIDDEN|#doc-|"cite"/)
-      if (bot && body.model !== "qa-text" && tools.length === 1)
-        return reply(body, response, null, [
           { name: "view_attachment_image", args: { position: 1, page: 0 } }
         ])
-      assert.equal(images.length, body.model === "qa-text" ? 0 : 1)
+      }
+      assert.match(tools[0].content, /PDF 文件第 17 页/)
+      assert.doesNotMatch(tools[0].content, /D3_HIDDEN|#doc-|"cite"/)
+      assert.equal(images.length, 1)
       if (images.length) {
         const bytes = Buffer.from(images[0].image_url.url.split(",")[1], "base64")
         const meta = await sharp(bytes).metadata()

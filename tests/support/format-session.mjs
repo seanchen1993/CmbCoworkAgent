@@ -184,7 +184,7 @@ export async function withFormatSession({ route, direct = false, respond, onErro
   try {
     await start()
     page.setDefaultTimeout(10000)
-    await run({ app, page, chat, editor, models })
+    await run({ app, page, chat, editor, models, home: env.CMB_COWORK_AGENT_HOME })
   } finally {
     server.close()
     try {
@@ -193,6 +193,19 @@ export async function withFormatSession({ route, direct = false, respond, onErro
       await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
     }
   }
+}
+
+// Only for isolated loopback responders that issue fixed fixture programs.
+export async function approveGroupPrograms(app) {
+  await app.evaluate(({dialog}) => {
+    const original = dialog.showMessageBox
+    dialog.showMessageBox = async (win, options) => {
+      if (!options?.message?.startsWith("群聊 Bot ")) return original(win, options)
+      if (!options.detail.includes("整件") || !options.detail.includes("127.0.0.1")) return { response: 0 }
+      globalThis.groupApprovals = (globalThis.groupApprovals || 0) + 1
+      return { response: 1 }
+    }
+  })
 }
 
 export async function pickFile(app, chat, room, path) {

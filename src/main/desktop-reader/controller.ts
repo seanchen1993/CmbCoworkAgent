@@ -25,7 +25,7 @@ import { desktopAttachmentEnabled as enabled, draftExcerpts, isDeferredDocumentE
 import { assertChatAttachmentWindow } from "../ipc/chat-attachment-window"
 import { getUserInfo } from "../storage"
 import { resolveSidebarSession } from "../services/sidebar-session"
-import { QaHistory, PENDING_DOCUMENT_LIFETIME, checksum, type QaEntry, type QaFile } from "./history"
+import { QaHistory, PENDING_DOCUMENT_LIFETIME, checkHistoryCapacity, checksum, type QaEntry, type QaFile } from "./history"
 export const ON_DEMAND_PROJECTION_VERSION = DESKTOP_PROJECTION_VERSION + "-on-demand-1"
 
 export function desktopHistorySeal(
@@ -644,6 +644,10 @@ export class DesktopQuestions {
       if (record.deferred && record.pending && record.draftToken && keys.has(record.draftToken))
         throw new Error("该文档已准备发送，请勿重复提交。")
     }
+    // Fail before consuming the draft. create() checks again for concurrent senders.
+    const selected = [...this.drafts.values()].filter(r => r.draftToken && keys.has(r.draftToken))
+    if (selected.length) checkHistoryCapacity(getDb(), checksum(JSON.stringify([selected[0].proof, undefined])),
+      selected.reduce((sum, r) => sum + r.bytes.length, 0))
     for (const record of this.drafts.values()) {
       const key = record.draftToken && keys.get(record.draftToken)
       if (key) record.pending = key

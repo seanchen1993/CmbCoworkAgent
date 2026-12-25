@@ -25,7 +25,7 @@ export type FileTurn = {
   budget?: { count: number; bytes: number }
   runs?: number
 }
-type Scope = { listed: Set<number>; projections: { position: number; text: string }[] }
+type Scope = { listed: Set<number> }
 type Binding = {
   inputBudget?: number
   preview?: (id: string, receipt: string, images: string[]) => void
@@ -48,8 +48,8 @@ const denied =
   "文件请求与本轮可用范围不匹配或已失效，请核对位置和当前选区。不要改用 shell 或其他工具重试。"
 
 // Never accept a path, user prompt or delivery address from graph state.
-// Original loaders are sealed by QaHistory. All other sources get only the
-// text that the current reader already projected for this model and member.
+// Only listed, host-verified originals can be loaded. Desktop history and
+// Bot snapshots each revalidate their own grant when the program runs.
 export function planMaterials(
   turn: FileTurn,
   docs: InlineDocuments | undefined,
@@ -72,24 +72,12 @@ export function planMaterials(
   const entries = positions.map((position) => {
     const file = docs.files.find((f) => f.position === position)
     if (!file || !scope?.listed.has(position)) throw Error("missing")
-    const original = turn.source === "desktop" && file.unscanned && !!docs.authorizedOriginal
-    const records = scope.projections.filter((p) => p.position === position).map((p) => p.text)
-    if (!original && !records.length) throw Error("projection")
-    const format = original ? inputFormat(file.name) : "json"
-    const projection = original ? undefined : JSON.stringify(records)
-    return {
-      file: { ...file },
-      format,
-      original,
-      projection,
-      size: original ? file.size : Buffer.byteLength(projection!)
-    }
+    if (!file.unscanned || !docs.authorizedOriginal) throw Error("missing")
+    return { file: { ...file }, format: inputFormat(file.name), size: file.size }
   })
   checkFileInputBytes(entries.reduce((sum, e) => sum + (e.size ?? 0), 0))
   return {
-    // Only original attachments can select guides. JSON projections and
-    // Python artifacts are transport data, regardless of their format.
-    originals: entries.filter((entry) => entry.original).map((entry) => entry.file),
+    originals: entries.map((entry) => entry.file),
     description: entries
       .map(
         (e, i) =>
@@ -97,7 +85,7 @@ export function planMaterials(
           (i + 1) +
           " 对应位置 " +
           e.file.position +
-          (e.original ? " 的整件（包括隐藏、裁剪外内容）" : " 的已读片段 JSON（不代表整件）")
+          " " + JSON.stringify(e.file.name) + " 的整件（包括隐藏、裁剪外内容）"
       )
       .join("\n"),
     async load(signal: AbortSignal) {
@@ -107,14 +95,12 @@ export function planMaterials(
         signal.throwIfAborted()
         turn.check()
         docs.assertCurrent()
-        const bytes = e.original
-          ? await docs.authorizedOriginal!(e.file.position, signal)
-          : Buffer.from(e.projection!)
+        const bytes = await docs.authorizedOriginal!(e.file.position, signal)
         checkFileInputBytes((total += bytes.length))
         docs.assertCurrent()
         turn.check()
         signal.throwIfAborted()
-        inputs.push({ format: e.original ? materialFormat(e.format, bytes) : e.format, bytes })
+        inputs.push({ format: materialFormat(e.format, bytes), bytes })
       }
       return inputs
     }
@@ -126,7 +112,7 @@ export function fileProgramMiddleware(binding: Binding) {
   const issued = new Map<string, { args: string; scope?: Scope }>()
   const seen = new Set<string>()
   const batched = new Set<string>()
-  // Project raw reports into the current model request only, just like read_attachment_text.
+  // Project raw reports into the current model request only.
   const reports = new Map<string, { receipt: string; json: string }>()
   let failures = 0
   const operation = tool(
@@ -156,7 +142,6 @@ export function fileProgramMiddleware(binding: Binding) {
           (!binding.preview ||
             !grant.scope ||
             !args.positions.length ||
-            turn.source !== "desktop" ||
             !docs?.authorizedOriginal ||
             !args.positions.every((p) =>
               docs.files.some((f) => f.position === p && f.unscanned && !f.textOnly)
@@ -204,6 +189,7 @@ export function fileProgramMiddleware(binding: Binding) {
               budget: (turn.budget ??= { count: 0, bytes: 0 })
             },
             source: turn.source,
+            groupRecipient: docs?.groupRecipient,
             signal,
             check,
             scope:
@@ -264,7 +250,7 @@ export function fileProgramMiddleware(binding: Binding) {
       description:
         programDescription +
         (binding.preview
-          ? '可看图的桌面原件可在 outputs 声明 {key,format:"png"}，写入 output(key) 即可直接查看。不必为分析另存。'
+          ? '可看图的原件可在 outputs 声明 {key,format:"png"}，写入 output(key) 即可直接查看。不必为分析另存。'
           : "本轮不能回传临时图片。") +
         (binding.moduleGuide ?? "")
     }
@@ -333,7 +319,7 @@ export function fileProgramMiddleware(binding: Binding) {
           programs.length === 1 &&
           calls.every(
             (c) =>
-              c === call || (turn.source === "bot" && c.name === "read_attachment_text") || c.name === "view_attachment_image"
+              c === call || c.name === "view_attachment_image"
           ) &&
           new Set(calls.map((c) => c.id)).size === calls.length &&
           call &&

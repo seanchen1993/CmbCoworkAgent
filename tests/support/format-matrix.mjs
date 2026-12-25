@@ -63,7 +63,7 @@ async function respond(body, response) {
     const result = turn.results[body.model]
     const available = (name) => !!body.tools?.some((t) => t.function.name === name)
     const text = available("read_attachment_text")
-    if (!room && route !== "private") assert.equal(text, false)
+    assert.equal(text, false)
     const image = available("view_attachment_image")
     const request = body.messages.slice(at).filter((m) => ["user", "tool"].includes(m.role))
     const raw = JSON.stringify(request)
@@ -110,18 +110,6 @@ async function respond(body, response) {
     if (result.http.length === 1) {
       if (turn.figure && image)
         calls = [{ name: "view_attachment_image", args: { figureId: turn.figure } }]
-      else if (
-        text &&
-        !turn.figure &&
-        !turn.info &&
-        snippets.length < 3 &&
-        !/^sample\./.test(turn.name)
-      ) {
-        calls = (turn.follow ? ["TAIL_"] : ["HEAD_", "MID_"]).map((query) => ({
-          name: "read_attachment_text",
-          args: { op: "search", query }
-        }))
-      }
     }
     if (!calls.length) {
       result.done = true
@@ -316,22 +304,12 @@ async function run(name, row) {
       assert.ok(!http[0].leak && !http[0].colors.length)
     }
   }
-  if (name === emfCase && !direct && !room && route !== "private") {
-    assert.equal(requests.length, 1)
-    assert.deepEqual(requests[0].snippets, [])
-    assert.ok(!requests[0].leak && !requests[0].colors.length)
-  }
-  if (name === emfCase && !direct && (room || route === "private")) {
+  if (name === emfCase && !direct) {
     for (const id of models) {
-      for (const turn of [row.first, row.follow]) {
-        const http = turn[id].http
-        assert.equal(http.length, 2)
-        assert.deepEqual(http[0].snippets, [])
-        assert.ok(http.every((request) => !request.leak && !request.colors.length))
-        const keys = fixtures[name]
-        for (const key of turn === row.first ? [keys.head, keys.mid] : [keys.tail])
-          assert.ok(http[1].snippets.includes(key), "Missing Word text from a cropped drawing")
-      }
+      const http = row.first[id].http
+      assert.equal(http.length, 1)
+      assert.deepEqual(http[0].snippets, [])
+      assert.ok(!http[0].leak && !http[0].colors.length)
     }
   }
   if (name === "many.pptx" && !direct) row.forty = await submit(name, info, true, 40)

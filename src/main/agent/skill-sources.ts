@@ -27,7 +27,7 @@ export function createRefreshingSkillsMiddleware(
         const entries = update.skillsMetadata.map(({ name, description, path }) =>
           JSON.stringify({ name, description, path }))
         directory = entries.length
-          ? "\n\n## Available skills\nFor a skill you discover here from the user's goal, call bot_work_create directly and put its name in the goal (bot_work_send for an existing task). Only pass a name to bot_skill_dispatch when the user supplied that name in their instruction or selected it with /. A catalogue match alone is not a user selection.\n" + entries.join("\n")
+          ? "\n\n## Available skills\nHandle ordinary attachment questions directly using the current attachment tools. For other tasks, for a skill you discover here from the user's goal, call bot_work_create directly and put its name in the goal (bot_work_send for an existing task). Only pass a name to bot_skill_dispatch when the user supplied that name in their instruction or selected it with /. A catalogue match alone is not a user selection.\n" + entries.join("\n")
           : ""
       }
       return update

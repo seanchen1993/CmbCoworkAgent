@@ -1,5 +1,5 @@
 // CMB_E2E_OUT points at an isolated build. --live sends only a synthetic
-// question, bounded synthetic evidence and static tool schema to DeepSeek.
+// question and two verified synthetic counts to DeepSeek.
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
@@ -9,7 +9,7 @@ import sharp from "sharp"
 import AdmZip from "adm-zip"
 import XLSX from "xlsx"
 import { visualDocx } from "./document-attachment-fixtures.mjs"
-import { pickFile, reply, withFormatSession, loopbackTls } from "./format-session.mjs"
+import { pickFile, reply, withFormatSession, loopbackTls, approveGroupPrograms } from "./format-session.mjs"
 
 const live = process.argv.includes("--live")
 const key = live && process.env.READER_KEY
@@ -17,18 +17,17 @@ delete process.env.READER_KEY
 assert.ok(process.env.CMB_E2E_OUT && (!live || key))
 const routes = ["ordinary", "project", "feature", "private", "group"]
 const selected = process.argv.slice(2).filter(v => v !== "--live")
-const name = "read_attachment_text"
 const word = "manual.docx"
 const sheet = "audit.xlsx"
 const question = "查阅两份附件，分别检索 Word 和 Excel 中的 CODE，读取其后的整数，相加。仅回答总和。"
-async function ask(messages, tool) {
+async function ask(messages) {
   const res = await fetch("https://api.deepseek.com/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
     signal: AbortSignal.timeout(60000),
     body: JSON.stringify({
       model: "deepseek-v4-flash", messages, thinking: { type: "disabled" },
-      temperature: 0, max_tokens: 512, ...(tool ? { tools: [tool] } : {})
+      temperature: 0, max_tokens: 512
     })
   })
   assert.ok(res.ok, "HTTP " + res.status)
@@ -36,8 +35,7 @@ async function ask(messages, tool) {
 }
 
 async function run(route, folder) {
-  const desktop = route !== "group" && route !== "private"
-  const tls = desktop ? await loopbackTls(folder) : undefined
+  const tls = await loopbackTls(folder)
   const room = route === "group"
   let turn, failure
   const onError = e => { failure ??= e }
@@ -45,10 +43,10 @@ async function run(route, folder) {
     const state = turn?.states.get(body.model)
     const at = body.messages.findLastIndex(m =>
       m.role === "user" && turn && JSON.stringify(m.content).includes(turn.tag))
-    const tool = body.tools?.find(t => t.function?.name === (desktop ? "run_file_program" : name))
+    const tool = body.tools?.find(t => t.function?.name === "run_file_program")
     if (!state || state.done || failure || at < 0 || !tool)
       return reply(body, response, room ? "(pass)" : "Fixture ready")
-    if (desktop) assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
+    assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
     const message = body.messages[at]
     const content = typeof message.content === "string" ? message.content :
       message.content.filter(p => p.type === "text").map(p => p.text).join("\n")
@@ -67,17 +65,16 @@ async function run(route, folder) {
       const visual = body.model === "image-history"
       if (!records.length) return send([visual ?
         { name: "view_attachment_image", args: { position: 2, figureId: 5 } } :
-        { name, args: { position: 2, op: "structure" } }])
+        { name:"run_file_program",args:{positions:[2],title:"统计图片",source:"import zipfile\nprint(sum(x.startswith('word/media/') for x in zipfile.ZipFile(inputs['r1']).namelist()))"} }])
       if (visual) {
         const url = message.content.find(block => block.type === "image_url").image_url.url
         const [r, g, b] = (await sharp(Buffer.from(url.split(",")[1], "base64")).stats()).channels
         assert.ok(b.mean > 220 && g.mean < 20 && r.mean < 20)
-      } else assert.match(JSON.stringify(records), /figureId.{1,5}5/)
+      } else assert.match(records[0].content, /本轮程序报告.*5/)
     }
     if (index === 3) {
       state.positions ??= new Set()
-      if (desktop) {
-        if (!records.length) {
+      if (!records.length) {
           state.positions = new Set([2, 1])
           return send([{ name:"run_file_program", args:{
             title:"读取两份已上传原件", positions:[2, 1],
@@ -86,39 +83,11 @@ with zipfile.ZipFile(inputs['r1']) as z:
     print(re.search(r'CODE [0-9]+', z.read('word/document.xml').decode()).group())
 print(openpyxl.load_workbook(inputs['r2'], read_only=True).active['A2'].value)`
           }}])
-        }
-      } else if (live) {
-        state.messages ??= [{ role: "user", content: question + "\n1 audit.xlsx\n2 manual.docx" }]
-        for (const record of records.slice(state.count ?? 0)) {
-          const code = /CODE\s+(317|528)/.exec(JSON.stringify(record.content))
-          console.log("verified evidence",code?.[0] ?? "none")
-          state.messages.push({ role: "tool", tool_call_id: record.tool_call_id,
-            content: code ? code[0] : "未找到。可以用 search 检索 CODE。" })
-        }
-        state.count = records.length
-        const answer = await ask(state.messages, tool)
-        if (answer.tool_calls?.length) {
-          assert.ok(records.length < 8)
-          state.messages.push({ role: "assistant", content: null, tool_calls: answer.tool_calls })
-          return send(answer.tool_calls.map(call => {
-            assert.equal(call.function.name, name)
-            const args = JSON.parse(call.function.arguments)
-            assert.ok([1, 2].includes(args.position))
-            console.log("call",args.op,args.position)
-            state.positions.add(args.position)
-            return { name, args, id: call.id }
-          }))
-        }
-        assert.ok(/^845[。.]?$/.test(answer.content.trim()), "wrong answer")
-      } else if (!records.length) {
-        return send([2, 1].map(position => {
-          state.positions.add(position)
-          return { name, args: { position, op: "search", query: "CODE" } }
-        }))
       }
       assert.equal(state.positions.size, 2)
       assert.match(JSON.stringify(records), /CODE 317/)
       assert.match(JSON.stringify(records), /CODE 528/)
+      if (live) assert.match((await ask([{role:"user",content:question+"\nCODE 317\nCODE 528"}])).content.trim(), /^845[。.]?$/)
     }
     state.done = true
     return room
@@ -126,7 +95,8 @@ print(openpyxl.load_workbook(inputs['r2'], read_only=True).active['A2'].value)`
       : reply(body, response, state.marker)
   }
   await withFormatSession({ route, respond, onError, tls }, async ({ app, chat, page, editor, models }) => {
-    if (desktop) await page.evaluate(async () => {
+    if (room) await approveGroupPrograms(app)
+    await page.evaluate(async () => {
       await window.api.sandbox.setMode("none")
       await window.api.sandbox.setYoloMode(true)
     })
@@ -147,8 +117,10 @@ print(openpyxl.load_workbook(inputs['r2'], read_only=True).active['A2'].value)`
       const confirm = page.getByRole("button", { name: "确认发送", exact: true }).first()
       while (![...states.values()].every(s => s.done)) {
         if (failure) throw failure
-        assert.ok(Date.now() - start < (live || desktop ? 150000 : 35000), "turn timeout " + index)
+        assert.ok(Date.now() - start < 150000, "turn timeout " + index)
         if (await confirm.isVisible()) await confirm.click()
+        const approve = page.getByRole("button",{name:"执行脚本",exact:true}).first()
+        if (await approve.isVisible()) await approve.click()
         await page.waitForTimeout(100)
       }
       for (const state of states.values()) await page.getByText(state.marker, { exact: false }).last().waitFor()
@@ -170,7 +142,7 @@ try {
   XLSX.writeFile(book, join(folder, sheet))
   for (const route of selected.length ? selected : live ? ["private", "group"] : routes) {
     assert.ok(routes.includes(route))
-    assert.ok(!live || route === "private" || route === "group", "--live tests the Bot text reader only")
+    assert.ok(!live || route === "private" || route === "group", "--live tests Bot answers only")
     await run(route, folder)
   }
 } finally {

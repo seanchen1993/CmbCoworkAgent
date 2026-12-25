@@ -4,7 +4,7 @@ import { continuesRecord, type GrantedDocument } from "../attachment-reader/roun
 
 // textOnly limits image delivery, not access to an otherwise authorized original.
 export function canProgramReview(docs: import("./inline").InlineDocuments) {
-  return docs.source === "desktop" && !!docs.authorizedOriginal && !docs.incompleteBatch &&
+  return !!docs.authorizedOriginal && !docs.incompleteBatch &&
     docs.files.length > 0 && docs.files.every(file => file.unscanned)
 }
 
@@ -13,8 +13,8 @@ export const unavailableText = "无法继续读取原件。如需核对全文，
 type Target = { kind: "current" | "document" | "all" } |
   { kind: "number"; position: number } | { kind: "name"; name: string }
 
-// Interpret the scope once. Only an affirmative whole-document command can
-// trigger an automatic sweep. Other questions keep the normal bounded tools.
+// Interpret the scope once. An explicit whole-document request narrows
+// the directory without triggering any speculative reads.
 export function reviewTarget(question: string): Target | undefined {
   if (question.length > 512) return
   const [lead, ...rest] = question.trim().split(/[，,。！？!?；;\n]/u).map(s => s.trim())

@@ -78,7 +78,7 @@ export async function verifyWordSelection(context, word, add, send, capture) {
   const raw = JSON.stringify(calls[0].messages)
   assert.match(raw, /mixed\.docx/)
   assert.doesNotMatch(raw, /data:image/)
-  assert.equal(calls[0].tools.some(t => t.function.name === "read_attachment_text"), !!context.bot)
+  assert.equal(calls[0].tools.some(t => t.function.name === "read_attachment_text"), false)
   assert.ok(calls[0].tools.some(t => t.function.name === "view_attachment_image"))
   if (process.argv.includes("--demand")) assert.doesNotMatch(raw, /Row [1-4]/)
   else assert.match(raw, /originalImageCount\\?":4/)
@@ -122,35 +122,17 @@ export function answerQuestion(body, response) {
   if (question === "D6_HOLD" && process.argv.includes("--stress")) return
   const room = question.startsWith("D6_ROOM")
   const peer = room && JSON.stringify(body.messages[latest]).includes("ACCEPTED_" + question)
-  const publish = room ? !peer && replies.length === (body.model === "plain" ? 0 : 1)
-    : question === "D6_GROUPBATCH" && replies.length === 2
+  const publish = (room || question === "D6_GROUPBATCH") && !peer && !replies.length
   const image = question === "D6_IMAGE" || question === "D6_FOURTH"
-  const name = publish
-    ? "bot_send_message"
-    : image
-      ? "view_attachment_image"
-      : "read_attachment_text"
-  const nine = ["D6_PRIVATEBATCH", "D6_GROUPBATCH"].includes(question)
-  const call =
-    (publish || replies.length === 0) &&
-    body.tools?.some((t) => t.function?.name === name) &&
-    (room || nine || image || ["D6_SEARCH", "D6_TAIL", "D6_STRUCTURE"].includes(question))
-  const args = publish
-    ? { content: "ACCEPTED_" + question + "_" + body.model }
-    : nine
-      ? { position: 8, op: "tail" }
-      : image
-        ? { position: 1, figureId: question === "D6_FOURTH" ? 4 : 1 }
-        : question === "D6_ROOMBATCH" ? { position: 8, op: "tail" }
-        : room || question === "D6_STRUCTURE" ? { position: 1, op: "structure" }
-        : question === "D6_SEARCH"
-          ? { position: 1, op: "search", query: "MATCH_VERY_LATE" }
-          : { position: 1, op: "tail" }
+  const name = publish ? "bot_send_message" : "view_attachment_image"
+  const call = (publish || image) && !replies.length && body.tools?.some(t => t.function?.name === name)
+  const args = publish ? { content: "ACCEPTED_" + question + "_" + body.model }
+    : { position: 1, figureId: question === "D6_FOURTH" ? 4 : 1 }
   const base = { id: crypto.randomUUID(), model: body.model, created: 1 }
   const message = call
     ? {
         role: "assistant",
-        tool_calls: (nine && !publish ? [args, { position: 9, op: "directory" }] : [args]).map(input => ({
+        tool_calls: [args].map(input => ({
           id: crypto.randomUUID(),
           type: "function",
           function: { name, arguments: JSON.stringify(input) }
@@ -653,22 +635,16 @@ export async function verifyDesktopQa(context) {
       const matching = () => requests.slice(n).filter(r => r.model === model &&
         JSON.stringify(r.messages.findLast(m => m.role === "user" &&
           !String(m.content).startsWith("<bot_reply_reminder>"))).includes(tag))
-      for (let i = 0; i < 150 && matching().length < 2; i++) await page.waitForTimeout(200)
+      for (let i = 0; i < 150 && matching().length < 1; i++) await page.waitForTimeout(200)
       const calls = matching()
-      assert.ok(calls.length >= 2, tag + " " + model + " turns=" + calls.length)
+      assert.ok(calls.length >= 1, tag + " " + model + " turns=" + calls.length)
       const first = JSON.stringify(calls[0].messages.at(-1))
       assert.ok(first.includes(tag + "_FILE_9"))
       const dir = first.slice(first.lastIndexOf("附件目录（"))
       for (const name of names.slice(0, 8)) assert.ok(dir.includes(name))
       assert.ok(!dir.includes(names[8]))
-      const follow = calls[1].messages
-      const results = follow.slice(follow.findLastIndex(m => m.role === "user" && JSON.stringify(m.content).includes(tag)) + 1)
-        .filter(m => m.role === "tool").map(m => JSON.stringify(m.content))
-      assert.equal(results.length, 2, JSON.stringify(results).slice(-400))
-      assert.ok(results.some(value => value.includes(tag + "_FILE_8")))
-      assert.ok(results.some(value => /超出当前授权范围|已失效/.test(value)))
-      assert.ok(!results.some(value => value.includes(tag + "_FILE_9")))
-      console.log(tag, model, "ninth direct, eight in directory, read 8, denied 9")
+      assert.doesNotMatch(JSON.stringify(calls[0].tools), /read_attachment_text/)
+      console.log(tag, model, "ninth direct, eight in directory")
     }
     for (const model of models) {
       const answer = "ACCEPTED_" + tag + (models.length > 1 ? "_" + model : "")

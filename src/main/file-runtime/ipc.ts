@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util"
 import { isSkillCatalogTopologyMutationBusy } from "../skill-plugin-catalog/topology-mutation-gate"
 import { existsSync } from "node:fs"
 import { fileSkills } from "./skills"
-import { enterFileTask, leaveFileTask } from "./lifecycle"
+import { acquireFileTask, leaveFileTask } from "./lifecycle"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
 import type { Material } from "./session"
@@ -183,6 +183,7 @@ export function runtimeAvailable() {
 export interface BoundTask {
   direct: DirectRun
   source: "desktop" | "bot"
+  groupRecipient?: string
   scope: string
   signal: AbortSignal
   check(headers?: Headers): void
@@ -199,7 +200,7 @@ export async function executeTask(
 ) {
   if (!valid() || !runtimeAvailable()) return "文件环境不可用。"
   const root = runtimeRoot()
-  if (!enterFileTask()) return "文件环境正在使用。"
+  let acquired = false
   const controller = new AbortController()
   const signal = AbortSignal.any([
     controller.signal,
@@ -227,11 +228,12 @@ export async function executeTask(
       (process.platform !== "win32" || getWindowsSandboxMode() === "none")
     const autoApproved = canAutoApprove()
     const confirm = async (message: string, detail: string) => {
-      if (turn) return turn.confirm(message, detail, signal)
+      // Group rooms have no per-member ChatContainer to render a thread approval.
+      if (turn && turn.groupRecipient === undefined) return turn.confirm(message, detail, signal)
       const choice = await dialog.showMessageBox(win, {
         type: "question",
-        message,
-        detail,
+        message: turn ? "群聊 Bot " + JSON.stringify(turn.groupRecipient) + " 申请处理附件" : message,
+        detail: turn ? message + "\n" + detail : detail,
         buttons: ["取消", "允许"],
         defaultId: 0,
         cancelId: 0,
@@ -317,6 +319,10 @@ export async function executeTask(
       ))
     )
       return "已取消。"
+    check()
+    turn?.direct.progress("等待文件环境")
+    acquired = await acquireFileTask(signal)
+    if (!acquired) return "文件环境正在更新，请稍后重试。"
     check()
     stage = "读取所选文件，请确认文件仍可访问且未被修改"
     turn?.direct.progress("读取授权输入")
@@ -438,6 +444,6 @@ export async function executeTask(
       .off("render-process-gone", abort)
     track?.(undefined)
     await standalone?.dispose().catch(() => console.warn("[FileProgram] cleanup failed"))
-    leaveFileTask()
+    if (acquired) leaveFileTask()
   }
 }

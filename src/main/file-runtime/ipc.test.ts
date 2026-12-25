@@ -181,19 +181,21 @@ it("accepts only the compiled dev stage in an unpackaged app and ignores it in r
 })
 
 it.each([
-  ["desktop", true, "none", true],
+  ["desktop", true, "none", true, false],
   ["desktop", false, "none", false],
   ["desktop", true, "unelevated", false],
   ["desktop", true, "elevated", false],
-  ["bot", true, "none", false]
+  ["bot", true, "none", false],
+  ["bot", true, "none", false, true]
 ] as const)(
   "checks execution approval for %s yolo=%s sandbox=%s",
-  async (source, yolo, mode, auto) => {
+  async (source, yolo, mode, auto, group = false) => {
     vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
     const { sender } = setup()
     Object.defineProperty(process, "platform", { value: "win32" })
     f.yolo = yolo
     f.mode = mode
+    if (group) f.confirm.mockResolvedValueOnce({ response: 0 })
     const confirm = vi.fn(async () => false)
     const inputs = vi.fn(async () => [])
     f.send.mockResolvedValue({
@@ -214,6 +216,7 @@ it.each([
           budget: { count: 0, bytes: 0 }
         },
         source,
+        groupRecipient: group ? "同事" : undefined,
         confirm,
         scope: "test",
         signal: new AbortController().signal,
@@ -221,11 +224,12 @@ it.each([
         check: vi.fn()
       }
     )
-    expect(confirm).toHaveBeenCalledTimes(auto ? 0 : 1)
+    expect(confirm).toHaveBeenCalledTimes(auto || group ? 0 : 1)
     expect(inputs).toHaveBeenCalledTimes(auto ? 1 : 0)
     expect(f.send).not.toHaveBeenCalled()
     expect(report).toHaveBeenCalledTimes(auto ? 1 : 0)
-    expect(f.confirm).not.toHaveBeenCalled()
+    expect(f.confirm).toHaveBeenCalledTimes(group ? 1 : 0)
+    if (group) expect(f.confirm.mock.calls[0][1]).toMatchObject({ message: expect.stringContaining("同事"), defaultId: 0 })
     expect(status).toContain(auto ? "已执行 Python" : "已取消")
   }
 )

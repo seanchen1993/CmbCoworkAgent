@@ -482,6 +482,16 @@ describe("ordinary chat attachments", () => {
     })
   })
 
+  it("checks capacity before binding so the same draft can be retried", async () => {
+    qa.accept([ticket])
+    db.run("INSERT INTO attachment_qa(id,domain,thread,expires,size,info,seal,manifest,published) VALUES(?,?,?,?,?,?,?,?,1)",
+      ["full", "other", "other", Date.now() + 60000, 2 ** 31, "{}", "{}", "[]"])
+    expect(allocate).toThrow("2 GiB")
+    db.run("DELETE FROM attachment_qa WHERE id='full'")
+    const key = allocate()!
+    expect(await submit(key)).toBeDefined()
+  })
+
   it("never reserves an original before the projected files pass validation", () => {
     qa.accept([ticket])
     expect(qa.allocate(7, scope, adapter, [file], [ticket])?.size).toBe(1)

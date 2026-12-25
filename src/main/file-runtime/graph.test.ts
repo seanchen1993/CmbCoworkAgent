@@ -8,13 +8,13 @@ import type { BoundTask } from "./ipc"
 const execute = vi.hoisted(() => vi.fn())
 vi.mock("./ipc", () => ({ executeTask: execute, runtimeAvailable: () => true }))
 const signal = new AbortController().signal
-function fixture() {
+function fixture(source: FileTurn["source"] = "desktop") {
   const check = vi.fn()
   const original = vi.fn(async () => Buffer.from("hello"))
   const turn: FileTurn = {
     threadId: "t",
     modelId: "m",
-    source: "desktop",
+    source,
     question: "compare",
     hasInputs: true,
     check,
@@ -25,7 +25,7 @@ function fixture() {
       submission,
       threadId: "t",
       modelId: "m",
-      source: "desktop" as const,
+      source,
       vision: false,
       routeFingerprint: "r",
       files: [
@@ -41,11 +41,11 @@ function fixture() {
       assertCurrent: check
     }))
   )!
-  const scope = { listed: new Set([1, 2]), projections: [{ position: 2, text: "selected" }] }
+  const scope = { listed: new Set([1, 2]) }
   return { turn, check, original, docs, scope }
 }
-it("binds prior versions to the listed positions, rejects an empty or hidden batch", async () => {
-  const { turn, docs, scope, original, check } = fixture()
+it.each(["bot", "desktop"] as const)("binds %s prior versions to the listed positions, rejects an empty or hidden batch", async source => {
+  const { turn, docs, scope, original, check } = fixture(source)
   for (const positions of [[], [3], [1, 1]])
     expect(() => planMaterials(turn, docs, scope, positions)).toThrow()
   expect(() => planMaterials(turn, undefined, undefined, [])).toThrow()
@@ -62,23 +62,11 @@ it("binds prior versions to the listed positions, rejects an empty or hidden bat
   await expect(inputs.load(signal)).rejects.toThrow()
   expect(original).toHaveBeenCalledTimes(2)
 })
-it("grants Bot and legacy material only as read projections, never the underlying file", async () => {
-  const { turn, docs, scope, original } = fixture()
-  for (const source of ["desktop", "bot"] as const) {
-    const bound = {
-      ...docs,
-      source,
-      files: docs.files.map((f) => ({
-        ...f,
-        unscanned: source === "bot" ? (true as const) : undefined
-      }))
-    }
-    expect(() => planMaterials({ ...turn, source }, bound, scope, [1])).toThrow()
-    const plan = planMaterials({ ...turn, source }, bound, scope, [2])
-    expect(plan.originals).toEqual([])
-    const [item] = await plan.load(signal)
-    expect(Buffer.from(item.bytes).toString()).toBe('["selected"]')
-  }
+it.each(["bot", "desktop"] as const)("rejects %s legacy selections or missing original grants", source => {
+  const { turn, docs, scope, original } = fixture(source)
+  for (const invalid of [{ ...docs, authorizedOriginal: undefined }, { ...docs, incompleteBatch: true },
+    { ...docs, files: docs.files.map(f => ({ ...f, unscanned: undefined })) }])
+    expect(() => planMaterials(turn, invalid, scope, [1])).toThrow()
   expect(original).not.toHaveBeenCalled()
 })
 it("issues a single root grant bound to returned arguments, never exposes private output", async () => {

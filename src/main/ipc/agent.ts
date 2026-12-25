@@ -9849,19 +9849,23 @@ export function registerAgentHandlers(
             } else if (expectedReader) sendHookNotice(unavailableText)
           }
           // Never infer "no inputs" from a failed or partial document binding.
-          if (process.env.CMB_ATTACHMENT_ON_DEMAND === "1" && !isManagedTransportWindow(window) &&
+          // Local Bot turns use a stream shim. Only a live host-bound document grant
+          // can target the real chat window for per-script approval.
+          const localBotFiles = runExecutionContext.source === "bot" && inlineDocuments?.source === "bot" &&
+            !!runExecutionContext.botDocumentQuestion && !!runExecutionContext.botInlineDocuments && !isActiveManagedRunSession(threadId)
+          if (process.env.CMB_ATTACHMENT_ON_DEMAND === "1" && (localBotFiles || !isManagedTransportWindow(window)) &&
               !selectedTurn && !managedExecution && !runGoalId && !isInternalNotificationTurn && !resumeCheckpointId &&
               !continueBotTaskCheckpointId && !request.legacyFrozenImageReplay &&
               // Standalone chat images stay outside the program's numbered input scope.
-              ((!approvedImages.length && !request.chatImages?.length) || inlineDocuments?.source === "desktop") &&
-              question.trim() && (inlineDocuments?.source === "desktop" || question.length <= 8000) && effectiveModelId &&
+              ((!approvedImages.length && !request.chatImages?.length) || !!inlineDocuments) &&
+              question.trim() && (!!inlineDocuments || question.length <= 8000) && effectiveModelId &&
               !inlineDocuments?.incompleteBatch && !clipped.some(file=>!file.inlineKey) &&
               (!inlineDocuments?.fullReview || (await import("../desktop-reader/review-pages")).canProgramReview(inlineDocuments)) &&
               ((allowDesktopImages && originalUserRequest && !!runExecutionContext.validateChatDocument) ||
-                (runExecutionContext.source==="bot" && !!inlineDocuments && !!runExecutionContext.botDocumentQuestion))) {
+                localBotFiles)) {
             const runtime = await import("../file-runtime/ipc")
             const owner=runtime.runtimeAvailable() ? getChatWindow() : undefined
-            if(owner && owner===window && !owner.isDestroyed() && (inlineDocuments || (!attached &&
+            if(owner && (localBotFiles || owner===window) && !owner.isDestroyed() && (inlineDocuments || (!attached &&
                 !request.attachmentInputs && !request.attachmentDelivery && !frozenAttachment && !expectedReader &&
                 !getDb().exec("SELECT 1 FROM thread_messages WHERE thread_id=? AND role='user' AND desktop_attachment_preview IS NOT NULL LIMIT 1",[threadId])[0]?.values.length))) {
               const frame=owner.webContents.mainFrame

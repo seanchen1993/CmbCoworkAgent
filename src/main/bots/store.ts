@@ -30,6 +30,7 @@ import { enabledSelectionEntry } from "../draft-excerpts"
 import { documentToolsFor } from "../models/document-tools"
 import { assertActiveBotDraft } from "./draft-session"
 import { deferredBotInput, deferredPlan, DeferredBotPlans, hasDeferredDirectory, invalidPlan, matchesReader, deferredReaderKey } from "./deferred-plans"
+import { completeDirectText } from "../desktop-reader/review-pages"
 import { assertBotParts, botReaderOwner, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, fitBotProjections, frozenBotInputs, groupAttachmentQuestion, privateAttachmentQuestion, selectedBotFiles, textBotFileBlock } from "./attachment-delivery"
 import { botTaskParts, botV2InputIds, compileBotParts } from "./input-images"
 import type { BotAttachmentDelivery, BotAttachmentPreflight } from "../../shared/bots/contracts"
@@ -4533,13 +4534,16 @@ export class BotStore {
     })
     if (!documents.length || documents.length > 8 ||
         documents.length !== selections.filter(item => item.selection.inline).length) return
+    const directCount = deferred ? projected.filter(({ attachment }) => attachment && completeDirectText(attachment)).length : 0
     const current = source.id === run.id && deferred
       ? positions.flatMap(id => projected.find(item => item.id === id)?.attachment ?? []) : []
     return { id: source.id, threadId: run.threadId, modelId: scope.modelId,
+      groupRecipient: origin.kind === "group" ? bot.name : undefined,
       currentSlots: positions.length,
       botCurrentBatch: current.length === positions.length ? current : undefined,
       // Positions also include detached excerpt-* cards absent from the input-file table.
-      incompleteBatch: positions.length > documents.length + files.filter(isBotImageInput).length,
+      hasDirectText: directCount > 0,
+      incompleteBatch: positions.length > documents.length + files.filter(isBotImageInput).length + directCount,
       routeFingerprint: scope.routeFingerprint,
       vision: scope.capability === "vision" && (!deferred || documentToolsFor(scope.modelId) === "image"),
       documents }
