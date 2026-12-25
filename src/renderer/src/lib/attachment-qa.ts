@@ -11,6 +11,17 @@ import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 // Only the live card has a proof. Never recover one from a persisted descriptor,
 // a matching ID, or the longer-lived preview ticket retained for editor undo.
 const proofs = new WeakMap<FileAttachment, FileJobTicket>()
+const submitting = new WeakSet<FileAttachment>()
+
+// A pending submission still owns its exact live cards. Never restore a proof
+// from a serialized descriptor or from a different card with the same ID.
+export function holdSubmittingImports(files: readonly FileAttachment[]) {
+  for (const file of files) if (proofs.has(file)) submitting.add(file)
+  return (live: readonly FileAttachment[]) => {
+    for (const file of files) submitting.delete(file)
+    releaseQaImports(files, live)
+  }
+}
 
 export function rememberQaImport(file: FileAttachment, ticket: FileJobTicket, scope: FileJobScope) {
   if (
@@ -32,7 +43,7 @@ export function releaseQaImports(
   const retained = new Set(files.map((file) => proofs.get(file)))
   for (const file of previous) {
     const ticket = proofs.get(file)
-    if (!ticket || files.includes(file)) continue
+    if (!ticket || files.includes(file) || submitting.has(file)) continue
     proofs.delete(file)
     if (!retained.has(ticket))
       void window.api.file.attachmentQa?.release(ticket).catch(() => undefined)

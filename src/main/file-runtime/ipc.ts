@@ -1,10 +1,18 @@
 import { app, BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
+import { isDeepStrictEqual } from "node:util"
+import { isSkillCatalogTopologyMutationBusy } from "../skill-plugin-catalog/topology-mutation-gate"
 import { existsSync } from "node:fs"
 import { fileSkills } from "./skills"
 import { enterFileTask, leaveFileTask } from "./lifecycle"
 import { join } from "node:path"
 import { z } from "zod"
-import { getUserInfo, getDisabledSkillRuntimePolicy, getWindowsSandboxMode } from "../storage"
+import {
+  getUserInfo,
+  getDisabledSkillRuntimePolicy,
+  getWindowsSandboxMode,
+  getYoloMode,
+  getEnabledHooks
+} from "../storage"
 
 import { getModelConfigByRef } from "../models/registry"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
@@ -84,6 +92,7 @@ export function runtimeAvailable() {
   )
 }
 export interface BoundTask {
+  source: "desktop" | "bot"
   scope: string
   signal: AbortSignal
   check(headers?: Headers): void
@@ -117,6 +126,13 @@ export async function executeTask(
   let saved = 0
   try {
     const owner = fileAccount()
+    // Only a local request can inherit desktop YOLO. A later preference
+    // change can revoke this grant, but never elevate a task already in flight.
+    const canAutoApprove = () =>
+      (!turn || turn.source === "desktop") &&
+      getYoloMode() === true &&
+      (process.platform !== "win32" || getWindowsSandboxMode() === "none")
+    const autoApproved = canAutoApprove()
     const confirm = async (message: string, detail: string) => {
       if (turn) return turn.confirm(message, detail, signal)
       const choice = await dialog.showMessageBox(win, {
@@ -140,6 +156,20 @@ export async function executeTask(
       return "请先填写任务，并选择允许文档工具的模型。"
     const fingerprint = attachmentRouteFingerprint(model)
     const policy = getDisabledSkillRuntimePolicy()
+    const hooks = getEnabledHooks()
+    // Index refreshes can replace a policy without changing any permission.
+    // Compare effective grants, not object identity or the catalog counter.
+    const policyChanged = () => {
+      if (isSkillCatalogTopologyMutationBusy()) return true
+      const latest = getDisabledSkillRuntimePolicy()
+      return (
+        !isDeepStrictEqual(getEnabledHooks(), hooks) ||
+        (latest !== policy &&
+          (latest.denyAllStandaloneSkills !== policy.denyAllStandaloneSkills ||
+            !isDeepStrictEqual(latest.disabledSkillIdSet, policy.disabledSkillIdSet) ||
+            !isDeepStrictEqual(latest.disabledSkillDirKeys, policy.disabledSkillDirKeys)))
+      )
+    }
     const check = (headers?: Headers) => {
       turn?.check(headers)
       signal.throwIfAborted()
@@ -147,10 +177,11 @@ export async function executeTask(
       if (
         !valid() ||
         !runtimeAvailable() ||
+        (autoApproved && !canAutoApprove()) ||
         !current ||
         current.ref !== request.model ||
         fileAccount() !== owner ||
-        getDisabledSkillRuntimePolicy() !== policy ||
+        policyChanged() ||
         documentToolsFor(request.model) === "none" ||
         attachmentRouteFingerprint(current) !== fingerprint ||
         (headers && attachmentRouteFingerprint(current, headers) !== fingerprint)
@@ -158,11 +189,11 @@ export async function executeTask(
         throw Error("changed")
     }
     const complete = privateCompletion(model, signal, check)
-    const { discover, enable } = createRuntimeDiscovery(root, signal)
-    await discover()
+    const { discover, current, enable } = createRuntimeDiscovery(root, signal)
     check()
     const select = request.op === "select"
     if (
+      !autoApproved &&
       !(await confirm(
         "允许模型编写并运行本次文件程序？",
         [
@@ -178,6 +209,8 @@ export async function executeTask(
       ))
     )
       return "已取消。"
+    check()
+    await discover()
     check()
     const picked =
       !turn && select
@@ -199,7 +232,7 @@ export async function executeTask(
         signal,
         check,
         complete,
-        resolve: discover,
+        resolve: current,
         run: runFileProgram,
         skills: async (formats) => {
           await skills?.load(

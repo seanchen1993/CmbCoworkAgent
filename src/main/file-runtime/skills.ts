@@ -1,5 +1,5 @@
 import { join, resolve } from "node:path"
-import { loadAttachmentSkills } from "../agent/attachment-skills"
+import { attachmentSkillNames, loadAttachmentSkills } from "../agent/attachment-skills"
 import { LocalSandbox } from "../agent/local-sandbox"
 import { SkillLifecycleRegistry } from "../agent/skill-lifecycle/registry"
 import { createSkillUseTracker } from "../agent/skill-lifecycle/tracker"
@@ -12,12 +12,7 @@ import {
 
 export async function fileSkills(policy: DisabledSkillRuntimePolicy, signal: AbortSignal) {
   const builtin = getSkillsDir()
-  const names = [
-    "attachment-documents",
-    "attachment-spreadsheets",
-    "attachment-presentations",
-    "attachment-pdf"
-  ]
+  const names = [...attachmentSkillNames]
   const roots = names.map((name) => join(builtin, name))
   const backend = new LocalSandbox({
     rootDir: builtin,

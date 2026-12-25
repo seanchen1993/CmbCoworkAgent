@@ -13,7 +13,7 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { readSelection } from "./files"
+import { inputFormat, readSelection } from "./files"
 import { deliverOnce, recoverDeliveries } from "./delivery"
 
 it("does not silently treat empty or failed selections as zero input", async () => {
@@ -88,3 +88,10 @@ it.each(["before", "after", "unknown"])(
     }
   }
 )
+
+it("preserves safe suffixes and passes unknown formats as opaque bytes", () => {
+  expect(inputFormat("work.XLSM")).toBe("xlsm")
+  for (const name of ["README", "sample.abc-def", "file.abcdefghijklmnopqrstuvwxyz"]) {
+    expect(inputFormat(name)).toBe("bin")
+  }
+})

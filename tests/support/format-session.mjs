@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { createServer } from "node:http"
+import {createServer as httpsServer} from "node:https"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -10,7 +11,7 @@ import { setupChatFiles } from "./large-attachment-e2e.mjs"
 
 const root = resolve(import.meta.dirname, "../..")
 
-export async function withFormatSession({ route, direct = false, respond, onError }, run) {
+export async function withFormatSession({ route, direct = false, respond, onError, tls }, run) {
   const room = route === "group"
   const profile = await mkdtemp(join(tmpdir(), "matrix-"))
   const models = room ? ["image-history", "qa-text"] : ["image-history"]
@@ -22,7 +23,8 @@ export async function withFormatSession({ route, direct = false, respond, onErro
     )
   )
   let app, page, chat, editor
-  const server = createServer(async (request, response) => {
+  const serve = tls ? handler => httpsServer({key:tls.key,cert:tls.cert}, handler) : createServer
+  const server = serve(async (request, response) => {
     try {
       const chunks = []
       for await (const chunk of request) chunks.push(chunk)
@@ -47,6 +49,7 @@ export async function withFormatSession({ route, direct = false, respond, onErro
       env[key] = join(profile, key)
       await mkdir(env[key])
     }
+    if(tls) env.NODE_EXTRA_CA_CERTS=tls.caPath
     env.CMB_ATTACHMENT_ON_DEMAND = "1"
     env.HOME = env.USERPROFILE
     env.TMP = env.TEMP
@@ -132,7 +135,7 @@ export async function withFormatSession({ route, direct = false, respond, onErro
         await api.models.setDefault("custom:image-history")
         await api.routing.setMode("pinned")
       },
-      { baseUrl: "http://127.0.0.1:" + server.address().port + "/v1", direct, models }
+      { baseUrl: (tls ? "https" : "http") + "://127.0.0.1:" + server.address().port + "/v1", direct, models }
     )
     if (room || route === "private") {
       const first = await page.evaluate(async (models) => {

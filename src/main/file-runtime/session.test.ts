@@ -33,7 +33,7 @@ function setup(...replies: unknown[]) {
     resolve: vi.fn(async () => runtime),
     signal: new AbortController().signal,
     check: vi.fn(),
-    skills: vi.fn(async () => ""),
+    skills: vi.fn<(formats: string[]) => Promise<string>>(async () => ""),
     enable: vi.fn(async () => {}),
     deliver: vi.fn(async () => true),
     complete: vi.fn(async () => replies.shift()),
@@ -152,4 +152,24 @@ it("drops the entire response when revoked mid-call or malformed", async () => {
     expect(host.run).not.toHaveBeenCalled()
     expect(host.deliver).not.toHaveBeenCalled()
   }
+})
+
+it("lets a model request non-Office skills and supplies new output guidance for verification", async () => {
+  const host = setup(
+    call("ask", { modules: [], skills: ["png", "jsonl", "zip"] }, "load_workspace_dependencies"),
+    call("write", { ...args, outputs: [{ key: "final", format: "txt" }] }),
+    done
+  )
+  host.skills.mockImplementation(async (formats: string[]) => formats.join(","))
+  host.run.mockResolvedValue({ report: 1, artifacts: [{ ...data, key: "final" }] })
+  await processFiles(host, "convert", [])
+  const withGuide = (text: string) =>
+    expect.objectContaining({
+      messages: expect.arrayContaining([
+        expect.objectContaining({ role: "system", content: expect.stringContaining(text) })
+      ])
+    })
+  expect(host.complete).toHaveBeenNthCalledWith(2, withGuide("png,jsonl,zip"))
+  expect(host.complete).toHaveBeenNthCalledWith(3, withGuide("\ntxt\n"))
+  expect(host.deliver).toHaveBeenCalledOnce()
 })

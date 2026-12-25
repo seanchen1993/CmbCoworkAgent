@@ -2,6 +2,7 @@ import { assertLiveDeferredImports, documentTickets, rememberQaImport } from "./
 import { cleanIpcError } from "./harness-ipc-error"
 import { attachmentV2WriteEnabled, fairTextEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { releaseDraftText } from "./draft-text"
+import { detachFileDraft } from "./submitting-file-draft"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import React from "react"
@@ -1308,12 +1309,12 @@ it.each(["reply", "side"])("keeps a narrowed ordinary draft until the %s referen
   expect(await bindSideSubmit(base).submit({ preventDefault: vi.fn() })).toBe("parent")
 })
 
-function bindSideReceipt(keepDesignDraft = false) {
+function bindSideReceipt(keepDesignDraft = false, ordinary = false) {
   const declarations = new Map<string, string>()
   let send = ""
   function visit(node: ts.Node): void {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) &&
-        ["clearSubmittedReply", "clearClaimedDraft", "sidePromptAccepted", "designPromptAccepted"].includes(node.name.text)) {
+        ["clearSubmittedReply", "clearClaimedDraft", "sidePromptAccepted", "designPromptAccepted", "pendingFileDraft"].includes(node.name.text)) {
       declarations.set(node.name.text, node.parent.parent.getText(source))
     }
     if (ts.isTryStatement(node) && node.tryBlock.statements.some(statement =>
@@ -1321,7 +1322,7 @@ function bindSideReceipt(keepDesignDraft = false) {
     ts.forEachChild(node, visit)
   }
   visit(source)
-  if (!send || declarations.size !== 4) throw new Error("Composer receipt handler was not found")
+  if (!send || declarations.size !== 5) throw new Error("Composer receipt handler was not found")
   const input = "发送的草稿"
   const submittedReference = { text: "已经发送的引用" }
   const references = [submittedReference]
@@ -1345,29 +1346,40 @@ function bindSideReceipt(keepDesignDraft = false) {
   const setError = vi.fn()
   const bindings = {
     input,
-    surface: "btw",
+    surface: ordinary ? "default" : "btw",
     inlineEnabled: false,
     compactEnabled: keepDesignDraft,
-    sideComposer: !keepDesignDraft,
-    deferredUserMessageId: "message-id",
+    sideComposer: !ordinary && !keepDesignDraft,
+    deferredUserMessageId: ordinary ? undefined : "message-id",
     keepDesignDraft,
     designReferences: ["design-id"],
     currentThreadIdRef: { current: "side-id" },
     clearRejectedDesignDraft: vi.fn(),
     setRejectedDesignDraft: vi.fn(),
     releaseDraftText,
-    keepComposerDraft: keepDesignDraft,
+    keepComposerDraft: ordinary || keepDesignDraft,
     defaultText: "",
     threadId: "side-id",
     submitsSideReferences: true,
     sideReferences: [submittedReference],
     clearBtwReferences,
     claimedReply: null,
-    threadContext: { getThreadState: () => draft },
+    threadContext: { getThreadState: () => draft, getThreadActions: () => ({
+      setDraftInput: (text: string, _cursor: unknown, files: typeof claimedAttachments) => {
+        draft.draftInput = text
+        draft.draftAttachments = files
+      },
+      setDraftMentionedWorkspaceFiles: (files: typeof claimedMentionedFiles) => { draft.draftMentionedWorkspaceFiles = files }
+    }) },
+    detachFileDraft,
+    releaseInlineFiles: vi.fn(),
+    releaseImageSource: vi.fn(),
+    unsubmittedOriginals: [],
+    liveComposerSource: () => input,
     trimmedInput: input,
     managedTurn: undefined,
     keepImageDraft: false,
-    imageSource: undefined,
+    imageSource: ordinary ? input : undefined,
     composedDraft: {},
     claimedAttachments,
     claimedMentionedFiles,
@@ -1697,6 +1709,29 @@ describe("Chat composer rendered decision guards", () => {
     const side = bindSideSubmit({ surface: "btw", isBtwSubmissionBlocked: () => true, input: "后续问题" })
     expect(await side.submit({ preventDefault: vi.fn() })).toBeUndefined()
     expect(side.openSideQuestion).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { accepted: true, edited: false }, { accepted: true, edited: true },
+    { accepted: false, edited: false }, { accepted: false, edited: true }
+  ])("detaches an ordinary file draft before admission and protects subsequent edits %o", async ({ accepted, edited }) => {
+    const live = bindSideReceipt(false, true)
+    const replacement = [{ path: "/project/next.pdf" }]
+    live.stream.submit.mockImplementation(async (_input, options) => {
+      expect(live.draft).toMatchObject({ draftInput: "", draftAttachments: [], draftMentionedWorkspaceFiles: [] })
+      expect(live.releaseInlineFiles).not.toHaveBeenCalled()
+      live.currentThreadIdRef.current = "other"
+      if (edited) {
+        live.draft.draftInput = "继续"
+        live.draft.draftAttachments = replacement
+      }
+      if (accepted) options.onPromptAccepted("/project")
+    })
+    await live.submit()
+    expect(live.draft.draftInput).toBe(edited ? "继续" : accepted ? "" : live.input)
+    expect(live.draft.draftAttachments).toEqual(edited ? replacement : accepted ? [] : live.claimedAttachments)
+    expect(live.draft.draftMentionedWorkspaceFiles).toEqual(edited || accepted ? [] : live.claimedMentionedFiles)
+    expect(live.releaseInlineFiles).toHaveBeenCalledTimes(edited || accepted ? 1 : 0)
   })
 
   it("consumes a side draft on its stream receipt without another lookup", async () => {

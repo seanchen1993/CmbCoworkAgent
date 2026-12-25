@@ -62,7 +62,7 @@ function validatePack(c: Pack, modules: Catalog) {
   }
 }
 
-async function readBase(root: string) {
+async function signedManifest(root: string) {
   const raw = await readFile(join(root, "manifest.json"))
   const generation = digest(raw)
   const pin = typeof __CMB_RUNTIME_SHA256__ === "string" ? __CMB_RUNTIME_SHA256__ : ""
@@ -70,6 +70,11 @@ async function readBase(root: string) {
   const key = createPublicKey(__CMB_RUNTIME_PUBLIC_KEY__)
   check(key.asymmetricKeyType === "ed25519")
   check(verifySignature(null, raw, key, await readFile(join(root, "manifest.sig"))))
+  return { raw, generation }
+}
+
+async function readBase(root: string) {
+  const { raw, generation } = await signedManifest(root)
   const m: Manifest = JSON.parse(raw.toString("utf8"))
   check(
     m.schema === 2 &&
@@ -131,13 +136,17 @@ export async function resolveRuntime(
   return bindRuntime({ ...base, available: {} }, files)
 }
 
-// Cache only fixed probe results, never an executable path or authorization.
+// Cache only session metadata. The signed generation is checked at every model
+// boundary. Execution always uses a fresh private snapshot, verified against
+// the catalog before starting Python, including after a cache hit.
 export function createRuntimeDiscovery(root: string, signal: AbortSignal) {
   let checked: string | undefined
+  let active: Runtime | undefined
   let enabled: string | undefined
   let failed: string | undefined
   async function discover(): Promise<Runtime> {
     signal.throwIfAborted()
+    active = undefined
     const runtime = await resolveRuntime(root, !!enabled, failed)
     signal.throwIfAborted()
     if (runtime.extra && (!enabled || runtime.generation !== digest(enabled + ":extra"))) {
@@ -150,10 +159,21 @@ export function createRuntimeDiscovery(root: string, signal: AbortSignal) {
       signal.throwIfAborted()
       checked = runtime.generation
     }
+    active = runtime
     return runtime
+  }
+  async function current(): Promise<Runtime> {
+    signal.throwIfAborted()
+    if (active) {
+      const { generation } = await signedManifest(root)
+      signal.throwIfAborted()
+      if (active && (enabled ?? active.generation) === generation) return active
+    }
+    return discover()
   }
   async function enable(generation: string) {
     signal.throwIfAborted()
+    active = undefined
     check(generation !== failed)
     const runtime = await resolveRuntime(root, true)
     check(runtime.extra && runtime.generation === digest(generation + ":extra"))
@@ -163,6 +183,7 @@ export function createRuntimeDiscovery(root: string, signal: AbortSignal) {
       signal.throwIfAborted()
       check((await resolveRuntime(root, true)).generation === runtime.generation)
       signal.throwIfAborted()
+      active = runtime
       enabled = generation
       checked = runtime.generation
     } catch (error) {
@@ -171,7 +192,7 @@ export function createRuntimeDiscovery(root: string, signal: AbortSignal) {
       throw error
     }
   }
-  return { discover, enable }
+  return { discover, current, enable }
 }
 
 async function probeRuntime(runtime: Runtime, signal: AbortSignal) {

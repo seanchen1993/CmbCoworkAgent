@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { extname } from "node:path"
+import { inputFormat } from "./files"
 import type { BrowserWindow } from "electron"
 import { AIMessage } from "@langchain/core/messages"
 import { createMiddleware, tool } from "langchain"
@@ -71,8 +71,7 @@ export function planMaterials(
     const original = turn.source === "desktop" && file.unscanned && !!docs.authorizedOriginal
     const records = scope.projections.filter((p) => p.position === position).map((p) => p.text)
     if (!original && !records.length) throw Error("projection")
-    const format = original ? extname(file.name).slice(1).toLowerCase() : "json"
-    if (!/^[a-z0-9]{1,12}$/.test(format)) throw Error("format")
+    const format = original ? inputFormat(file.name) : "json"
     return { position, format, original, records }
   })
   return {
@@ -131,7 +130,7 @@ export function fileProgramMiddleware(binding: Binding) {
       try {
         check()
         if (!args.start)
-          return "内置 Python 可用。需要计算或生成时传 start=true 和位置列表。自选库、程序和校验步骤在受限会话内进行。"
+          return "本机提供 Python 文件会话，可直接 start=true 申请授权。B 包含标准库、Office、Pillow 和 PDF 库，C 可按需加载 pandas、NumPy。具体可用模块以会话探测为准。"
         const inputs = planMaterials(turn, docs, grant.scope, args.positions)
         turn.started = true
         const owner = turn.owner.webContents.id
@@ -140,6 +139,7 @@ export function fileProgramMiddleware(binding: Binding) {
           { op: "generate", prompt: turn.question, model: model.ref, id: randomUUID() },
           () => !turn.owner.isDestroyed() && turn.owner.webContents.id === owner,
           {
+            source: turn.source,
             signal,
             check,
             scope: inputs.description,
@@ -178,7 +178,7 @@ export function fileProgramMiddleware(binding: Binding) {
       name,
       schema,
       description:
-        "文件编程入口。直接计算、生成、修订或校验时传 start=true，positions 是本轮目录中需要的位置数组（无附件生成传 []）。桌面整件另行审批，Bot 或旧选区先用 read_attachment_text 取得片段。仅查询能力可传 start=false。不要写入源码或正文，审批后同一模型在私有请求里编写 Python，结果只在本机展示。"
+        "文件处理方式由你按用户目标、证据和授权范围自主选择。阅读、提取、统计、转换、创建、编辑、复核均可直接进入 Python 会话，或使用可见的只读工具，或组合。桌面原件无需预读。单独调用本工具，start=true，positions 为本轮所需位置，无附件创建传 []。start=false 仅查询。Bot 和旧选区仅可用本轮已读片段。不可传源码或正文。获准后同一模型在私有会话自主编程，结果在本机展示。不要另行用 shell 搜索附件。"
     }
   )
   return createMiddleware({

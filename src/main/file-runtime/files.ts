@@ -3,14 +3,20 @@ import { open, lstat } from "node:fs/promises"
 import { extname } from "node:path"
 import type { Material } from "./session"
 
+// Sandbox names are generated. Unknown inputs remain opaque bytes.
+export function inputFormat(name: string) {
+  const suffix = extname(name).slice(1).toLowerCase()
+  return /^[a-z0-9]{1,12}$/.test(suffix) ? suffix : "bin"
+}
+
 export async function readSelection(paths: string[], check: () => void): Promise<Material[]> {
   if (!paths.length || paths.length > 32) throw Error("selection")
   const items: Material[] = []
   let remaining = 32 * 1024 * 1024
   for (const path of paths) {
     check()
-    const format = extname(path).slice(1).toLowerCase()
-    if (!/^[a-z0-9]{1,12}$/.test(format) || !(await lstat(path)).isFile()) throw Error("file")
+    const format = inputFormat(path)
+    if (!(await lstat(path)).isFile()) throw Error("file")
     const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const before = await fd.stat()

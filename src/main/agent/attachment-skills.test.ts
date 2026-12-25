@@ -56,7 +56,11 @@ it("does not bypass disabled skills, Bot allowlists or an unavailable document t
   const files = [file("a.pdf")]
   expect(await loadAttachmentSkills(files, backend, builtin, [], undefined)).toBe("")
   expect(await loadAttachmentSkills(files, backend, builtin, [builtin], [])).toBe("")
-  const old = [{ ...file("a.pdf"), unscanned: undefined }, file("a.docx.exe"), file("a.txt")]
+  const old = [
+    { ...file("a.pdf"), unscanned: undefined },
+    { ...file("a.docx.exe"), unscanned: undefined },
+    { ...file("a.txt"), unscanned: undefined }
+  ]
   expect(await loadAttachmentSkills(old, backend, builtin, [builtin])).toBe("")
   expect(backend.read).not.toHaveBeenCalled()
   backend.setAllowedSkillNames(["attachment-documents"])
@@ -113,6 +117,22 @@ it("uses one short format guide regardless of filenames or tasks", async () => {
   const files = [file("../../visual.xls"), file("sample.csv")]
   const guide = await loadAttachmentSkills(files, backend, builtin, [builtin])
   expect(backend.read).toHaveBeenCalledTimes(1)
-  expect(guide).toContain("否则检索正文")
+  expect(guide).toContain("按问题选择")
+  expect(guide).not.toContain("优先批量")
   expect(guide).not.toMatch(/掩码|mask|glob|execute|JSON|本技能已载入/)
+})
+
+it("selects data, picture and unknown file guides without treating suffixes as paths", async () => {
+  const { backend } = setup()
+  const text = await loadAttachmentSkills(
+    ["RAW.JSONL", "r.py", "a.SVG", "a.EMF", "docx.exe", "a.zip", "README"].map(file),
+    backend,
+    builtin,
+    [builtin]
+  )
+  expect(backend.read).toHaveBeenCalledTimes(3)
+  expect(text).toContain("文本、代码")
+  expect(text).toContain("图像与矢量")
+  expect(text).toContain("其他文件与容器")
+  expect(text).not.toContain("Word 附件")
 })

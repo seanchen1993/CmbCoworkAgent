@@ -149,3 +149,40 @@ it("isolates execution from changes after verification and removes private copie
   await expect(withRuntimeSnapshot({ ...runtime }, signal, run)).rejects.toThrow()
   expect(run).not.toHaveBeenCalled()
 })
+
+it("reuses only verified metadata, refreshes C, and rejects a changed manifest or revoked task", async () => {
+  const controller = new AbortController()
+  const { current, enable, discover } = createRuntimeDiscovery(root, controller.signal)
+  const base = await discover()
+  expect(await current()).toBe(base)
+  await enable(base.generation)
+  const extended = await current()
+  expect(extended.extra).toBeTruthy()
+  expect(await current()).toBe(extended)
+  expect(probe).toHaveBeenCalledTimes(2)
+  await writeFile(join(root, "manifest.sig"), "forged")
+  await expect(current()).rejects.toThrow()
+  await save({ ...fixture(), id: "next" })
+  const next = await current()
+  expect(next.extra).toBeUndefined()
+  expect(next.generation).not.toBe(base.generation)
+  controller.abort()
+  await expect(current()).rejects.toThrow()
+})
+
+it("checks each executable snapshot even when the signed manifest is unchanged", async () => {
+  const { discover, current } = discovery()
+  const large = Buffer.alloc(137576, 13)
+  large[132875] = 22
+  await writeFile(join(root, "python"), large)
+  await save({ ...fixture(), files: { python: hash(large) } })
+  const runtime = await discover()
+  const signal = new AbortController().signal
+  await withRuntimeSnapshot(runtime, signal, async (copy) => {
+    expect((await readFile(copy.python)).equals(large)).toBe(true)
+  })
+  await writeFile(join(root, "python"), "changed")
+  const run = vi.fn()
+  await expect(withRuntimeSnapshot(await current(), signal, run)).rejects.toThrow()
+  expect(run).not.toHaveBeenCalled()
+}, 30000)

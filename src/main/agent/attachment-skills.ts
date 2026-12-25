@@ -4,13 +4,24 @@ import type { InlineDocuments } from "../desktop-reader/inline"
 import { parseSkillFrontmatter } from "../skills/frontmatter"
 import type { LocalSandbox } from "./local-sandbox"
 
-// Only route built-in read workflows. Neither a filename nor a model supplies a path.
+// Resolve only fixed, permission-checked guides. Never construct a path from a format.
 const formats = [
   ["attachment-spreadsheets", /\.(?:xls[xmb]?|csv|tsv)$/i],
   ["attachment-documents", /\.(?:doc[xm]?|rtf)$/i],
   ["attachment-pdf", /\.pdf$/i],
-  ["attachment-presentations", /\.pp[ts][xm]?$/i]
+  ["attachment-presentations", /\.pp[ts][xm]?$/i],
+  ["attachment-images", /\.(?:png|jpe?g|webp|gif|bmp|tiff?|ico|svg|emf|wmf|heic|avif|psd)$/i],
+  [
+    "attachment-text",
+    /\.(?:txt|md|markdown|html?|xml|jsonl?|ndjson|ya?ml|log|ini|conf|properties|toml|css|sql|py|[cm]?[jt]sx?|vue|java|c|cpp|h|cs|go|rs|sh|ps1|php|rb|kt|swift|env)$/i
+  ]
 ] as const
+
+const fallback = "attachment-other"
+export const attachmentSkillNames = [...formats.map(([name]) => name), fallback]
+export function attachmentSkillFor(filename: string) {
+  return formats.find(([, pattern]) => pattern.test(filename))?.[0] ?? fallback
+}
 
 export interface AttachmentSkills {
   text: string
@@ -30,8 +41,11 @@ export async function loadAttachmentSkills(
     text: "",
     async load(files) {
       if (!sources.includes(builtin)) return
-      for (const [name, extension] of formats) {
-        if (!files.some((file) => file.unscanned && extension.test(file.name))) continue
+      const requested = new Set<string>(
+        files.filter((file) => file.unscanned).map((file) => attachmentSkillFor(file.name))
+      )
+      for (const name of attachmentSkillNames) {
+        if (!requested.has(name)) continue
         // Parallel tool calls for one format must share the same lifecycle and hooks.
         if (!pending.has(name)) pending.set(name, activate(name))
         await pending.get(name)

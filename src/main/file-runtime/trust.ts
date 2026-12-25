@@ -1,9 +1,7 @@
 import { createHash } from "node:crypto"
-import { createReadStream, createWriteStream } from "node:fs"
-import { chmod, lstat, mkdir, mkdtemp, realpath, readdir, rm } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, open, realpath, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
-import { pipeline } from "node:stream/promises"
 
 type Catalog = Record<string, string>
 type Runtime = { generation: string; root: string; python: string; extra?: string }
@@ -16,6 +14,26 @@ export function bindRuntime<T extends Runtime>(runtime: T, files: Catalog, extra
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error("Invalid file runtime")
+}
+
+// Reuse bounded buffers across the thousands of small files. Copy bytes only:
+// platform copy helpers can propagate ACLs or alternate streams from the source.
+const buffersForBatch = () => Array.from({ length: 12 }, () => Buffer.allocUnsafe(64 * 1024))
+async function chunks(
+  path: string,
+  buffer: Buffer,
+  consume: (bytes: Buffer) => void | Promise<void>
+) {
+  const fd = await open(path, "r")
+  try {
+    while (true) {
+      const { bytesRead } = await fd.read(buffer)
+      if (!bytesRead) break
+      await consume(buffer.subarray(0, bytesRead))
+    }
+  } finally {
+    await fd.close()
+  }
 }
 
 // Enumerate actual files too: an unlisted module or DLL must never enter the search path.
@@ -40,11 +58,14 @@ export async function verify(root: string, files: Catalog, base = false) {
   await walk("")
   check(names.length === Object.keys(files).length)
   // Bound open handles and drain each batch before deleting a failed stage.
-  for (let start = 0; start < names.length; start += 12) {
+  const buffers = buffersForBatch()
+  for (let start = 0; start < names.length; start += buffers.length) {
     const results = await Promise.allSettled(
-      names.slice(start, start + 12).map(async (name) => {
+      names.slice(start, start + buffers.length).map(async (name, i) => {
         const hash = createHash("sha256")
-        for await (const chunk of createReadStream(join(root, name))) hash.update(chunk)
+        await chunks(join(root, name), buffers[i], (chunk) => {
+          hash.update(chunk)
+        })
         check(hash.digest("hex") === files[name])
       })
     )
@@ -69,10 +90,11 @@ export async function withRuntimeSnapshot<T>(
   const directories = new Set<string>()
   async function copy(root: string, target: string, files: Catalog) {
     const names = Object.keys(files)
-    for (let i = 0; i < names.length; i += 12) {
+    const buffers = buffersForBatch()
+    for (let i = 0; i < names.length; i += buffers.length) {
       signal.throwIfAborted()
       const batch = await Promise.allSettled(
-        names.slice(i, i + 12).map(async (name) => {
+        names.slice(i, i + buffers.length).map(async (name, index) => {
           const from = join(root, name)
           const to = join(target, name)
           check((await lstat(from)).isFile())
@@ -80,11 +102,15 @@ export async function withRuntimeSnapshot<T>(
             await mkdir(dirname(to), { recursive: true, mode: 0o700 })
             for (let path = dirname(to); path !== dir; path = dirname(path)) directories.add(path)
           }
-          await pipeline(
-            createReadStream(from),
-            createWriteStream(to, { flags: "wx", mode: 0o600 }),
-            { signal }
-          )
+          const out = await open(to, "wx", 0o600)
+          try {
+            await chunks(from, buffers[index], (bytes) => {
+              signal.throwIfAborted()
+              return out.writeFile(bytes)
+            })
+          } finally {
+            await out.close()
+          }
           await chmod(to, from === runtime.python ? 0o500 : 0o400)
         })
       )

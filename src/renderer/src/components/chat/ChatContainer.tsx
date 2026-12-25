@@ -1,4 +1,5 @@
 import { releaseDraftDocuments, useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
+import { detachFileDraft } from "@/lib/submitting-file-draft"
 import { AttachmentArchive } from "./AttachmentQa"
 import { cleanIpcError } from "@/lib/harness-ipc-error"
 import { assertBotDocumentSubmission, assertLiveDeferredImports, documentTickets, useDocumentImports, withBotDocumentScope } from "@/lib/attachment-qa"
@@ -8774,6 +8775,20 @@ export function ChatContainer({
       if (shouldLockSubmit && !sideComposer && !keepDesignDraft) liveSubmitPreparingThreads.delete(threadId)
       let sidePromptAccepted = false
       let designPromptAccepted = false
+      const pendingFileDraft = (() => {
+        if (sideComposer || keepDesignDraft || managedTurn || defaultText || !keepComposerDraft ||
+            !claimedAttachments.length || imageSource === undefined || liveComposerSource() !== imageSource) return
+        const current = threadContext.getThreadState(threadId)
+        if (current.draftAttachments !== claimedAttachments ||
+            current.draftMentionedWorkspaceFiles !== claimedMentionedFiles) return
+        if (inlineEnabled) {
+          inline.clear()
+          releaseInlineFiles([...retainedInlineFiles.values()])
+          retainedInlineFiles.clear()
+        }
+        return detachFileDraft(() => threadContext.getThreadState(threadId),
+          threadContext.getThreadActions(threadId), releaseInlineFiles)
+      })()
       try {
         history?.preview()
         await stream.submit(
@@ -8799,7 +8814,10 @@ export function ChatContainer({
                 clearClaimedDraft()
                 liveSubmitPreparingThreads.delete(threadId)
               } else if (keepComposerDraft) {
-                clearClaimedDraft()
+                if (pendingFileDraft) {
+                  unsubmittedOriginals = []
+                  pendingFileDraft(true)
+                } else clearClaimedDraft()
                 releaseImageSource?.()
                 releaseImageSource = undefined
               }
@@ -8821,6 +8839,7 @@ export function ChatContainer({
           }
         )
       } finally {
+        pendingFileDraft?.(false)
         setActiveTurnStartTime(null)
         if (sideComposer && deferredUserMessageId && !sidePromptAccepted && !isBtwSubmissionBlocked(threadId)) {
           // Stop can drop the receipt after the user row was committed. Stream

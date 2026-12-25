@@ -1,8 +1,8 @@
 import { it, expect, vi, afterEach } from "vitest"
 import { join } from "node:path"
 import { EventEmitter } from "node:events"
-import type { IpcMain } from "electron"
-import { registerFileRuntime } from "./ipc"
+import type { BrowserWindow, IpcMain } from "electron"
+import { executeTask, registerFileRuntime } from "./ipc"
 import { randomUUID } from "node:crypto"
 const f = vi.hoisted(() => ({
   confirm: vi.fn(),
@@ -10,9 +10,12 @@ const f = vi.hoisted(() => ({
   send: vi.fn(),
   run: vi.fn(),
   mode: "none",
+  yolo: false,
+  save: vi.fn(),
   packaged: true,
   path: vi.fn(),
   policy: {},
+  hooks: [] as string[],
   model: { model: "x", ref: "ref", baseUrl: "https://example.invalid" }
 }))
 vi.mock("electron", () => ({
@@ -23,7 +26,7 @@ vi.mock("electron", () => ({
     getPath: () => "profile"
   },
   BrowserWindow: { fromWebContents: (webContents: unknown) => ({ webContents }) },
-  dialog: { showMessageBox: f.confirm, showOpenDialog: f.pick }
+  dialog: { showMessageBox: f.confirm, showOpenDialog: f.pick, showSaveDialog: f.save }
 }))
 vi.mock("node:fs", async (original) => ({
   ...(await original<typeof import("node:fs")>()),
@@ -33,7 +36,9 @@ vi.mock("node:fs", async (original) => ({
   }
 }))
 vi.mock("../storage", () => ({
+  getEnabledHooks: () => f.hooks,
   getWindowsSandboxMode: () => f.mode,
+  getYoloMode: () => f.yolo,
   getUserInfo: () => null,
   getDisabledSkillRuntimePolicy: () => f.policy,
   getSkillsDir: () => "builtin",
@@ -50,6 +55,7 @@ vi.mock("./runner", () => ({
 vi.mock("./environment", () => ({
   createRuntimeDiscovery: () => ({
     discover: async () => ({ modules: {}, generation: "v1", available: {} }),
+    current: async () => ({ modules: {}, generation: "v1", available: {} }),
     enable: vi.fn()
   })
 }))
@@ -60,7 +66,9 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
   vi.resetAllMocks()
+  f.hooks = []
   f.packaged = true
+  f.yolo = false
   f.mode = "none"
   f.model.baseUrl = "https://example.invalid"
 })
@@ -161,4 +169,126 @@ it("accepts only the compiled dev stage in an unpackaged app and ignores it in r
   f.packaged = true
   expect(h.available()).toBe(true)
   expect(f.path).toHaveBeenLastCalledWith(join("test", "file-runtime", "manifest.json"))
+})
+
+it.each([
+  ["desktop", true, "none", true],
+  ["desktop", false, "none", false],
+  ["desktop", true, "unelevated", false],
+  ["desktop", true, "elevated", false],
+  ["bot", true, "none", false]
+] as const)(
+  "checks execution approval for %s yolo=%s sandbox=%s",
+  async (source, yolo, mode, auto) => {
+    vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+    const { sender } = setup()
+    Object.defineProperty(process, "platform", { value: "win32" })
+    f.yolo = yolo
+    f.mode = mode
+    const confirm = vi.fn(async () => false)
+    const inputs = vi.fn(async () => [])
+    f.send.mockResolvedValue({
+      choices: [{ finish_reason: "stop", message: { content: "answer" } }]
+    })
+    const status = await executeTask(
+      { webContents: sender } as unknown as BrowserWindow,
+      { id: randomUUID(), model: "ref", op: "generate", prompt: "test" },
+      () => true,
+      {
+        source,
+        confirm,
+        scope: "test",
+        signal: new AbortController().signal,
+        inputs,
+        check: vi.fn()
+      }
+    )
+    expect(confirm).toHaveBeenCalledTimes(auto ? 0 : 1)
+    expect(inputs).toHaveBeenCalledTimes(auto ? 1 : 0)
+    expect(f.send).toHaveBeenCalledTimes(auto ? 1 : 0)
+    expect(status).toContain(auto ? "已在本机展示" : "已取消")
+  }
+)
+it("preserves the file picker and save choice under YOLO", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.yolo = true
+  f.pick.mockResolvedValue({ canceled: true })
+  expect(await h.invoke()).toContain("已取消")
+  expect(f.pick).toHaveBeenCalledOnce()
+  expect(f.send).not.toHaveBeenCalled()
+  const output = { key: "result", format: "txt" }
+  const args = { generation: "v1", inputs: [], outputs: [output], source: "pass" }
+  f.send
+    .mockResolvedValueOnce({
+      choices: [
+        {
+          finish_reason: "tool_calls",
+          message: {
+            tool_calls: [
+              {
+                type: "function",
+                id: "write",
+                function: { name: "run_file_program", arguments: JSON.stringify(args) }
+              }
+            ]
+          }
+        }
+      ]
+    })
+    .mockResolvedValueOnce({ choices: [{ finish_reason: "stop", message: { content: "done" } }] })
+  f.run.mockResolvedValue({ artifacts: [{ ...output, bytes: Buffer.from("test") }] })
+  f.save.mockResolvedValue({ canceled: true })
+  expect(await h.invoke("generate")).toContain("已保存 0 份")
+  expect(f.run).toHaveBeenCalledOnce()
+  expect(f.save).toHaveBeenCalledOnce()
+  expect(f.confirm).not.toHaveBeenCalled()
+})
+it("revokes an automatic execution grant if YOLO is disabled before returning code", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.yolo = true
+  f.send.mockImplementation(async () => {
+    f.yolo = false
+    return { choices: [{ finish_reason: "stop", message: { content: "private result" } }] }
+  })
+  expect(await h.invoke("generate")).toContain("处理未完成")
+  expect(f.send).toHaveBeenCalledOnce()
+  expect(f.confirm).not.toHaveBeenCalled()
+  expect(f.run).not.toHaveBeenCalled()
+})
+
+it.each([true, false])(
+  "accepts catalog refresh only with unchanged grants (revoked=%s)",
+  async (revoked) => {
+    vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+    const h = setup()
+    f.policy = {
+      catalogGlobalRevision: 21,
+      disabledSkillIdSet: new Set(["a"]),
+      disabledSkillDirKeys: new Set()
+    }
+    f.confirm.mockImplementation(() => {
+      f.policy = {
+        catalogGlobalRevision: 26,
+        disabledSkillIdSet: new Set(revoked ? ["a", "b"] : ["a"]),
+        disabledSkillDirKeys: new Set()
+      }
+      return { response: 1 }
+    })
+    f.send.mockResolvedValue({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] })
+    await h.invoke("generate")
+    expect(f.send).toHaveBeenCalledTimes(revoked ? 0 : 1)
+  }
+)
+
+it("stops when enabled hooks change without a new catalog revision", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.confirm.mockImplementation(() => {
+    f.hooks = ["added"]
+    return { response: 1 }
+  })
+  expect(await h.invoke("generate")).toContain("处理未完成")
+  expect(f.send).not.toHaveBeenCalled()
 })

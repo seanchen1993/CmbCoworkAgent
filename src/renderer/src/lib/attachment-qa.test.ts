@@ -16,6 +16,7 @@ import {
   withBotDocumentScope
 } from "./attachment-qa"
 import { getDraftDocumentTicket, rememberDraftDocument } from "./draft-document-tickets"
+import { detachFileDraft } from "./submitting-file-draft"
 
 const scope: FileJobScope = {
   kind: "thread",
@@ -133,6 +134,42 @@ describe("automatic document imports", () => {
     expect(documentBatchWarning(docs)).toContain("第 9 份「同名.txt」")
     expect(documentTickets(docs.slice(1)).at(-1)?.attachmentId).toBe(docs[8].attachmentId)
     expect(documentTickets(docs, docs.slice(1))).toEqual(documentTickets(docs.slice(1)))
+  })
+
+  it("retains only the live proof while awaiting admission, retries on rejection and releases on acceptance", () => {
+    const api = mockApi()
+    vi.stubGlobal("window", { api: { file: { attachmentQa: api, previewOriginal: vi.fn() } } })
+    const { file, ticket } = draft({ deferredDocument: true })
+    rememberDraftDocument(file, ticket)
+    rememberQaImport(file, ticket, scope)
+    const state: ReturnType<Parameters<typeof detachFileDraft>[0]> = {
+      draftInput: "Q", draftAttachments: [file], draftMentionedWorkspaceFiles: [],
+      workspacePath: null, draftBuiltinBrowser: false, draftSkill: null
+    }
+    const send = () => detachFileDraft(() => state, {
+      setDraftInput(text, _cursor, files) {
+        state.draftInput = text
+        state.draftAttachments = files ?? []
+      },
+      setDraftMentionedWorkspaceFiles(files) {
+        if (Array.isArray(files)) state.draftMentionedWorkspaceFiles = files
+      },
+      setDraftSkill: vi.fn(), setDraftBuiltinBrowser: vi.fn()
+    }, vi.fn())
+    const reject = send()
+    releaseQaImports([file], state.draftAttachments)
+    expect(() => assertLiveDeferredImports([{ ...file }])).toThrow()
+    reject(false)
+    expect(() => assertLiveDeferredImports(state.draftAttachments)).not.toThrow()
+    expect(documentTickets(state.draftAttachments)).toEqual([ticket])
+    expect(getDraftDocumentTicket(file)).toBe(ticket)
+    expect(api.release).not.toHaveBeenCalled()
+    const accept = send()
+    releaseQaImports([file], state.draftAttachments)
+    accept(true)
+    expect(documentTickets([file])).toEqual([])
+    expect(getDraftDocumentTicket(file)).toBeUndefined()
+    expect(api.release).toHaveBeenCalledExactlyOnceWith(ticket)
   })
 
   it("revokes the ticket on replacement despite preview undo", () => {
