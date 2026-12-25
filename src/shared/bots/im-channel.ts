@@ -117,6 +117,8 @@ export interface BotImBindingPage {
 
 /** Local read model only: no gateway credentials or private account identifiers. */
 export interface BotImConversation {
+  /** Invalidates visible author labels only when this group's directory changed. */
+  memberRevision?: number
   id: string
   botId: string
   bindingId: string
@@ -248,7 +250,9 @@ export interface BotQuestionGroupShare {
 
 export interface BotImClient {
   createGroup?(input: import("./im-create-group").CreateZhaohuGroupInput): Promise<import("./im-create-group").CreateZhaohuGroupResult>
-  searchGroupMembers?(bindingId: string, keyword: string, offset?: number): Promise<import("./im-mentions").BotImGroupMemberPage>
+  searchGroupMembers?(bindingId: string, keyword: string, offset?: number, businessRole?: string): Promise<import("./im-mentions").BotImGroupMemberPage>
+  setMemberRoles?(bindingId: string, bindingVersion: number, memberRef: string, roles: string[]): Promise<string[]>
+  groupSpeakers?(bindingId: string, bindingVersion: number, ids: string[]): Promise<Record<string, import("./im-mentions").BotImSpeaker>>
   questionGroupShare?(taskId: string, requestId: string, send: boolean): Promise<BotQuestionGroupShare | null>
   fileStatuses?(
     botId: string,

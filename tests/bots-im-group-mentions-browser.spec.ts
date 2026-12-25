@@ -11,7 +11,9 @@ import { Scanner } from "@tailwindcss/oxide"
 async function main() {
   const renderer = resolve("src/renderer/src")
   const stylesheet = await compile(await readFile(join(renderer, "index.css"), "utf8"), { base: renderer, onDependency() {} })
-  const files = ["bots/ImGroupComposer", "bots/GroupComposerActions", "bots/ImGroupMemberPicker", "ui/popover", "ui/dropdown-menu"]
+  const files = ["bots/ImGroupComposer", "bots/GroupComposerActions", "bots/ImGroupMemberPicker",
+    "bots/BotImChannelDialog", "bots/BotImGroupMembers", "bots/ImMemberAvatar", "bots/ImMemberRoleFilter",
+    "bots/ImMemberRoleEditor", "ui/dialog", "ui/tabs", "ui/popover", "ui/dropdown-menu"]
   const styles = stylesheet.build(new Scanner({}).scanFiles(await Promise.all(files.map(async name => ({
     content: await readFile(join(renderer, "components", name + ".tsx"), "utf8"), extension: "tsx"
   }))))) + await readFile(join(renderer, "components/bots/bots.css"), "utf8") +
@@ -20,21 +22,32 @@ async function main() {
     stdin: { resolveDir: renderer, loader: "tsx", contents: `
       import { createRoot } from "react-dom/client"
       import { ImGroupComposer } from "./components/bots/ImGroupComposer"
+      import { BotImChannelDialog } from "./components/bots/BotImChannelDialog"
       import { useImGroupExecution } from "./components/bots/use-im-group-execution"
       const root = createRoot(document.getElementById("root"))
       const people = Array.from({length: 43}, (_, i) => ({
         memberRef: (i+1).toString(16).padStart(64, '0'),
         name: ["李明", "李明", "林夏", "周晓芸", "测试超长名称".repeat(10), "吴晓", "郑佩珊"][i] || "协作成员 " + (i + 1),
         role: i === 2 ? "owner" : i === 3 ? "admin" : "member",
+        businessRoles: [["开发"], ["测试"], ["产品", "项目经理"], ["设计"]][i] || [],
         nickname: ["开发一组", "测试组"][i]
       }))
       const state = window.fixture = {searches:[], sent:[], unavailable:false, stops:[]}
       const client = {hostId: "host", im: {
-        searchGroupMembers: async (id, keyword, offset) => {
-          state.searches.push({id, keyword, offset})
+        status: async () => ({available:true, connected:true, scope:"test", accountScope:"test"}),
+        conversationBinding: async () => ({id:"raw", state:"active", version:1}),
+        setMemberRoles: async (id, version, ref, roles) => {
+          if (id !== "room" || version !== 1) throw Error("群连接已变化")
+          people.find(p => p.memberRef === ref).businessRoles = roles
+          return roles
+        },
+        searchGroupMembers: async (id, keyword, offset, role) => {
+          state.searches.push({id, keyword, offset, role})
           if (state.unavailable) throw Error("当前网关未启用招乎群成员 @ 功能，请升级或联系管理员。")
-          const list = people.filter(m => m.name.includes(keyword) || m.nickname?.includes(keyword))
-          return {members: list.slice(offset, offset + 20), hasMore: list.length > offset + 20}
+          const list = people.filter(m => (!role || m.businessRoles.includes(role)) &&
+            (m.name.includes(keyword) || m.nickname?.includes(keyword)))
+          return {members: list.slice(offset, offset + 20), hasMore: list.length > offset + 20,
+            availableRoles: [...new Set(people.flatMap(m => m.businessRoles))]}
         },
         stopConversation: async (...args) => {
           state.stops.push(args)
@@ -56,9 +69,17 @@ async function main() {
       state.render = (id="room", intent="sync", version=1) => root.render(
         <Group key={JSON.stringify([id, intent, version])} id={id} intent={intent} version={version} />
       )
+      state.settings = () => {
+        state.unavailable = false
+        state.searches = []
+        root.render(<BotImChannelDialog client={client} bot={{id:"bot",name:"协作助手"}}
+          group={{id:"room",bindingId:"raw",bindingVersion:1,state:"active",connected:true,
+            title:"客户经营报表优化",publicationMode:"key_updates",contextMode:"independent"}}
+          onClose={()=>root.render(null)} onOpenWork={()=>{}} />)
+      }
       state.render()
     ` },
-    bundle: true, write: false, jsx: "automatic", alias: { "@": renderer },
+    bundle: true, write: false, outfile: "fixture.js", jsx: "automatic", alias: { "@": renderer },
     define: { "process.env.NODE_ENV": '"production"' }
   })
   const browser = await chromium.launch({ headless: true, ...(!existsSync(chromium.executablePath()) && { channel: "chrome" }) })
@@ -74,7 +95,7 @@ async function main() {
       await page.route("https://fixture.test/", r => r.fulfill({contentType:"text/html",body:
         '<!doctype html><html lang="zh-CN"><body><main class="bot-work-question-dialog"><div style="display:flex;flex-direction:column;justify-content:flex-end;height:100vh" id="root"></div></main></body></html>'}))
       await page.goto("https://fixture.test/")
-      await page.addStyleTag({ content: styles })
+      await page.addStyleTag({ content: styles + bundle.outputFiles.find(f => f.path.endsWith(".css"))!.text })
       await page.addScriptTag({ content: bundle.outputFiles[0].text })
       const text = page.locator("textarea")
       const trigger = page.getByRole("button", {name:"提醒招乎群成员"})
@@ -117,6 +138,10 @@ async function main() {
       assert.equal(await options.nth(1).getAttribute("aria-selected"), "false")
       await page.mouse.move(0,0)
       if (shots) await page.screenshot({ path: join(shots, "picker-"+width+".png"), animations:"disabled" })
+      await page.getByRole("button", {name:"测试", exact:true}).click()
+      await options.filter({hasText:"测试组"}).waitFor()
+      assert.equal(await options.count(),1)
+      await page.getByRole("button", {name:"全部", exact:true}).click()
       await page.getByRole("button", {name:"下一页"}).click()
       await options.filter({hasText:"协作成员 21"}).click()
       await search.fill("成员 43")
@@ -166,10 +191,61 @@ async function main() {
       await page.getByText(/群连接已变化/).waitFor()
       await text.fill("换群后重新选择")
       assert.equal(await page.locator('button[type="submit"]').isDisabled(),true)
+      if (width === 850) await page.setViewportSize({ width, height: 800 })
+      await page.evaluate(() => (window as any).fixture.settings())
+      const dialog = page.getByRole("dialog", {name:"招乎群设置 客户经营报表优化"})
+      await dialog.getByRole("heading", {name:"招乎群设置 客户经营报表优化", exact:true}).waitFor()
+      await dialog.getByText("已连接招乎").waitFor()
+      assert.equal(await page.evaluate(() => (window as any).fixture.searches.length), 0)
+      if (shots) await page.screenshot({ path: join(shots, "settings-"+width+".png"), animations:"disabled" })
+      await dialog.getByRole("tab", {name:"群成员"}).click()
+      const row = dialog.getByRole("button", {name:/^李明 · 测试组/})
+      await row.waitFor()
+      assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth))
+      if (shots) await page.screenshot({ path: join(shots, "members-"+width+".png"), animations:"disabled" })
+      await row.click()
+      const editor = page.getByRole("dialog", {name:"李明的业务角色"})
+      await editor.getByRole("button", {name:"产品", exact:true}).click()
+      const custom = editor.getByRole("textbox", {name:"自定义角色"})
+      await custom.fill("需求评审")
+      await custom.press("Enter")
+      await editor.getByRole("button", {name:"需求评审", pressed:true}).waitFor()
+      if (shots) await page.screenshot({ path: join(shots, "roles-"+width+".png"), animations:"disabled" })
+      await editor.getByRole("button", {name:"保存"}).click()
+      await dialog.getByRole("button", {name:"需求评审", exact:true}).click()
+      await row.waitFor()
+      assert.equal(await dialog.getByRole("button", {name:/编辑角色/}).count(),1)
+      await dialog.getByRole("button", {name:"全部", exact:true}).click()
+      const memberSearch = dialog.getByRole("textbox", {name:"搜索姓名或群昵称"})
+      await memberSearch.fill("不存在的名字")
+      await dialog.getByText("没有匹配的群成员").waitFor()
+      await memberSearch.press("Escape")
+      await row.waitFor()
+      const list = dialog.getByRole("list", {name:"招乎群成员"})
+      for (const index of [21, 41]) {
+        await list.evaluate(list => { list.scrollTop = list.scrollHeight })
+        await page.waitForFunction(offset => (window as any).fixture.searches.some((s:any) => s.offset === offset), index-1)
+        await dialog.getByRole("button", {name:new RegExp("协作成员 " + index)}).waitFor()
+      }
+      await dialog.getByRole("tab", {name:"连接设置"}).click()
+      await dialog.getByRole("button", {name:"解除本群接入"}).waitFor()
+      await page.evaluate(() => document.documentElement.classList.add("dark"))
+      await dialog.getByRole("tab", {name:"群成员"}).click()
+      await row.waitFor()
+      await row.click()
+      await editor.getByRole("button", {name:"测试", pressed:true}).waitFor()
+      await editor.getByRole("button", {name:"测试", pressed:true}).click()
+      await editor.getByRole("button", {name:"取消"}).click()
+      await row.click()
+      await editor.getByRole("button", {name:"测试", pressed:true}).waitFor()
+      if (shots) await page.screenshot({ path: join(shots, "roles-dark-"+width+".png"), animations:"disabled" })
+      await page.keyboard.press("Escape")
+      await editor.waitFor({state:"hidden"})
+      await dialog.waitFor()
       assert.deepEqual(errors, [])
       await page.close()
     }
-    console.log("PASS: Zhaohu mentions, search, page selection, cap, keyboard, draft isolation, unavailability and stale bindings")
+    console.log("PASS: Zhaohu mentions, role settings, filters, virtual scrolling, keyboard, draft isolation and stale bindings")
   } finally { await browser.close() }
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })

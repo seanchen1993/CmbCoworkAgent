@@ -9,6 +9,9 @@ import type { BotWorkItem, BotWorkSummary } from "../../../../shared/bots/work"
 import type { useBotWorks } from "./use-bot-works"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { BotDetailCard } from "./BotDetailsPane"
+import { ImWorkRequester } from "./ImMessageSpeaker"
+import { useImSpeakers } from "./use-im-speakers"
+import type { BotImConversation } from "../../../../shared/bots/im-channel"
 
 export function BotWorkPanel({
   client,
@@ -21,6 +24,7 @@ export function BotWorkPanel({
   captureWorkNavigation,
   disabled,
   groupId,
+  speakerGroup,
   projectMainThreadId,
   readOnlyGroup = false,
   heading = "任务"
@@ -34,6 +38,7 @@ export function BotWorkPanel({
   onReference?: ReferenceWork
   captureWorkNavigation?(): () => boolean
   groupId?: string
+  speakerGroup?: BotImConversation
   projectMainThreadId?: string
   readOnlyGroup?: boolean
   heading?: string
@@ -118,6 +123,7 @@ export function BotWorkPanel({
       setSaving(false)
     }
   }
+  const speakers = useImSpeakers(client, speakerGroup?.botId === botId && speakerGroup.id === groupId ? speakerGroup : undefined)
   if (!client.works) return null
   const priority = new Set(controller.priority.map((item) => item.id))
   const needle = controller.query.trim().toLocaleLowerCase()
@@ -243,7 +249,12 @@ export function BotWorkPanel({
                 <BotWorkStatusIcon status={status} />
                 <span className="bot-work-row-copy">
                   <span className="bot-work-row-title" title={work.title}>{work.title}</span>
-                  <small id={`bot-work-status-${work.id}`}>{status.label}{work.activity?.unread && <span className="sr-only">，未读</span>}</small>
+                  <small id={`bot-work-status-${work.id}`}>
+                    {speakers && work.source?.eventId && work.source.bindingId === speakers.bindingId &&
+                      work.source.grantVersion === speakers.bindingVersion &&
+                      <ImWorkRequester scope={speakers} eventId={work.source.eventId} />}
+                    {status.label}{work.activity?.unread && <span className="sr-only">，未读</span>}
+                  </small>
                 </span>
                 {work.activity?.unread && <span className="bot-work-unread" aria-hidden="true" />}
                 {!onPreview && <ChevronRight size={14} className="bot-work-row-chevron" aria-hidden="true" />}

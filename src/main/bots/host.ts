@@ -658,6 +658,13 @@ export class LocalBotHost {
     this.requireRunning()
     return this.store.shareWorkResult(botId, workId, messageId, bindingId, attachmentIndexes, expectedVersion)
   }
+  groupSpeakers(botId: string, bindingId: string, version: number, ids: string[]) {
+    this.requireRunning()
+    return this.store.groupSpeakers(botId, bindingId, version, ids)
+  }
+  groupTurnContext(task: BotTask) {
+    return this.store.groupTurnContext(task)
+  }
   imMessageReply(botId: string, bindingId: string, messageId: string) {
     this.requireRunning()
     return this.store.imMessageReply(botId, bindingId, messageId)
@@ -2421,6 +2428,10 @@ export class LocalBotHost {
     return result
   }
   /** Notify existing desktop subscribers only when authenticated IM state actually changes. */
+  updateImDirectory<T>(update: () => T): T {
+    this.requireRunning()
+    return this.updateImState(update)
+  }
   private updateImState<T>(update: () => T, detail?: BotChangeDetail): T {
     const revision = this.store.revision()
     const result = update()
@@ -3728,11 +3739,11 @@ export class LocalBotHost {
     return { task, id: proof.bindingId, reply }
   }
 
-  async searchGroupMembers(taskId: string, groupId: string | undefined, keyword: string, offset: number) {
+  async searchGroupMembers(taskId: string, groupId: string | undefined, keyword: string, offset: number, businessRole?: string) {
     const members = botInteractionRoutes.members
     if (!members?.supported()) throw new BotError("CONFLICT", IM_GROUP_MENTIONS_UNAVAILABLE)
     const { id, reply } = this.mentionDestination(taskId, groupId)
-    const page = await members.search(id, keyword, offset)
+    const page = await members.search(id, keyword, offset, businessRole)
     const target = this.mentionDestination(taskId, id)
     if (target.reply !== reply) throw new BotError("CONFLICT", "本轮指令已变化，请重新查询群成员。")
     for (const { memberRef, name, nickname } of page.members)

@@ -9,13 +9,29 @@ export interface BotGroupMention {
   mentionText?: string
 }
 export const IM_GROUP_MENTIONS_UNAVAILABLE = "当前网关未启用招乎群成员 @ 功能，请升级或联系管理员。"
+export const DEFAULT_BUSINESS_ROLES = ["产品", "开发", "测试", "设计", "项目经理"] as const
+export const MAX_BUSINESS_ROLES = 8
+export const MAX_BUSINESS_ROLE_LENGTH = 20
+
+export interface BotImSpeaker {
+  kind: "member" | "app"
+  name: string
+  memberRef?: string
+  /** Snapshot for the message. The editor always uses the current businessRoles. */
+  messageRoles?: string[]
+  nickname?: string
+  businessRoles?: string[]
+}
 export interface BotImGroupMember {
+  /** Local labels only; never supplied by the gateway or used as permissions. */
+  businessRoles?: string[]
   memberRef: string
   name: string
   nickname?: string
   role: "owner" | "admin" | "member"
 }
 export interface BotImGroupMemberPage {
+  availableRoles?: string[]
   members: BotImGroupMember[]
   hasMore: boolean
 }

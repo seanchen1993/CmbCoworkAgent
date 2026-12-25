@@ -50,7 +50,7 @@ interface ThreadRoutes {
 }
 interface GroupMembers {
   supported: () => boolean
-  search: (bindingId: string, keyword: string, offset: number) => Promise<import("../../../shared/bots/im-mentions").BotImGroupMemberPage>
+  search: (bindingId: string, keyword: string, offset: number, businessRole?: string) => Promise<import("../../../shared/bots/im-mentions").BotImGroupMemberPage>
 }
 
 class BotInteractionRoutes {

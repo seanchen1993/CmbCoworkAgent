@@ -55,6 +55,11 @@ export const ChatMessagePresentationContext = createContext<
   ((message: Message) => ReactNode) | null
 >(null)
 
+/** Optional author above a human bubble. Never changes the underlying message or its actions. */
+export const ChatUserHeadingContext = createContext<
+  ((id: string, previousId?: string) => ReactNode) | null
+>(null)
+
 export const ChatUserImagePresentationContext = createContext<
   ((message: Message, names?: string[], infoPositions?: number[]) => { gallery: ReactNode; receipt: ReactNode } | null | undefined) | null
 >(null)

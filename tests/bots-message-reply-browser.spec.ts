@@ -17,6 +17,8 @@ declare global {
       loading: boolean
       runningTool: boolean
       renderMembers(width: number): void
+      renderSpeakers(active?: boolean, scenario?: "project" | "shared" | "connected"): void
+      savedRoles: string[][]
       renderQuote(imported: boolean, editReady?: boolean, mode?: "bot" | "default"): void
       renderHistoricalSkill(text: string, trusted: boolean): void
       edits: { content: string }[]
@@ -50,9 +52,11 @@ async function main() {
 import React from 'react';
 import {createRoot} from 'react-dom/client';
 import {ChatMessageVirtualList} from './src/renderer/src/components/chat/ChatMessageVirtualList';
-import {ChatPresentationContext,ChatReplyActionsContext} from './src/renderer/src/components/chat/chat-presentation-context';
+import {ChatPresentationContext,ChatReplyActionsContext,ChatUserHeadingContext} from './src/renderer/src/components/chat/chat-presentation-context';
 import {BotMessageReactionsContext} from './src/renderer/src/components/bots/bot-message-reactions-context';
 import {BotGroupMembers} from './src/renderer/src/components/bots/BotGroupMembers';
+import {ImMessageSpeaker} from './src/renderer/src/components/bots/ImMessageSpeaker';
+import {useImSpeakers} from './src/renderer/src/components/bots/use-im-speakers';
 import {formatBotMessageReply} from './src/shared/bots/message-reply';
 import {getWorkerToolUiKey} from './src/renderer/src/lib/worker-tool-result-key';
 const root=createRoot(document.getElementById('root'));
@@ -81,6 +85,38 @@ state.renderQuote=(imported,editReady=true,mode="bot")=>{
 state.renderHistoricalSkill=(text,trusted)=>{
   const shown=[{...messages[0],content:text,...(trusted?{botHistoryInputOrigin:{explicitSkill:{name:'Verified review',path:'/skills/review/SKILL.md'}}}:{})}];
   root.render(<ChatPresentationContext.Provider value="default"><ChatMessageVirtualList {...props} messages={shown} visibleMessageIndexes={[0]}/></ChatPresentationContext.Provider>);
+};
+state.savedRoles=[];
+const team = {
+  product:{kind:"member",name:"张三",memberRef:"a",businessRoles:["产品"],messageRoles:["产品"]},
+  engineer:{kind:"member",name:"李四",memberRef:"b",businessRoles:["开发","技术负责人"]},
+  visitor:{kind:"member",name:"群成员 · 362DA0"},
+  me:{kind:"app",name:"我 · App"}
+};
+const client={im:{
+  groupSpeakers: async(id,v,ids)=>Object.fromEntries(ids.map(key=>[key,team[key==="next"?"product":key]])),
+  setMemberRoles:async(id,v,member,roles)=>{state.savedRoles.push(roles);return roles}
+}};
+const sample=[
+  ["product","需求确认后，请整理一下开发进展。"],
+  ["next","把联调情况也列上。"],
+  ["engineer","接口已经开发完成，明天联调。"],
+  ["visitor","请补充风险点。"],
+  ["bot","我会一起核对开发进度和联调风险。"],
+  ["me","先把清单发给我看看。"]
+].map(([id,content],index)=>({id,role:id==="bot"?"assistant":"user",content,created_at:new Date(1700000000000+index*61000)}));
+function Speakers({active,scenario}){
+  const scope=useImSpeakers(client,{botId:"bot",id:"group",bindingVersion:1,connected:true,state:active?"active":"revoked",
+    spaceProjectId:scenario==="project"?"space":undefined,contextMode:scenario==="shared"?"reuse_bot_thread":"connect_current"});
+  return <ChatPresentationContext.Provider value="bot">
+    <ChatUserHeadingContext.Provider value={(id,previousId)=><ImMessageSpeaker scope={scope} id={id} previousId={previousId}/>}>
+      <ChatMessageVirtualList {...props} messages={sample} visibleMessageIndexes={sample.map((_,i)=>i)}/>
+    </ChatUserHeadingContext.Provider>
+  </ChatPresentationContext.Provider>
+}
+state.renderSpeakers=(active=true,scenario="connected")=>{
+  document.getElementById('root').dataset.chatSurface='bot';
+  root.render(<Speakers active={active} scenario={scenario}/>)
 };
 state.render();`
       },
@@ -139,6 +175,10 @@ state.render();`
       "src/renderer/src/components/chat/StreamingMarkdown.tsx",
       "src/renderer/src/components/bots/BotMessageActions.tsx",
       "src/renderer/src/components/bots/BotGroupMembers.tsx",
+      "src/renderer/src/components/bots/ImMessageSpeaker.tsx",
+      "src/renderer/src/components/bots/ImMemberAvatar.tsx",
+      "src/renderer/src/components/bots/ImMemberRoleEditor.tsx",
+      "src/renderer/src/components/ui/popover.tsx",
       "src/renderer/src/components/ui/select.tsx"
     ]
     const stylesheet = await compile(await readFile("src/renderer/src/index.css", "utf8"), {
@@ -156,7 +196,8 @@ state.render();`
           )
         )
       ) + bundle.outputFiles.filter(file => file.path.endsWith(".css")).map(file => file.text).join("\n") +
-      (await readFile("src/renderer/src/components/bots/bots.css", "utf8"))
+      (await readFile("src/renderer/src/components/bots/bots.css", "utf8")) +
+      (await readFile("src/renderer/src/components/bots/bot-im-conversation.css", "utf8"))
     await writeFile(
       join(dir, "index.html"),
       '<!doctype html><meta charset="utf-8"><style>' +
@@ -533,6 +574,47 @@ state.render();`
         assert(geometry.text.x >= geometry.icon.right && geometry.height < 56, "add member stays on one row")
       }
     }
+    await page.evaluate(() => {
+      document.documentElement.classList.remove("dark")
+      window.replyFixture.renderSpeakers()
+    })
+    const editor = page.getByRole("button", { name: /^编辑张三的角色/ })
+    await editor.waitFor({timeout: 5000})
+    assert.equal(await editor.count(), 1, "a consecutive speaker is identified once")
+    assert.equal(await page.locator(".bot-im-speaker[data-continuation]").count(), 1)
+    assert.equal(await page.getByText("群成员 · 362DA0", {exact:true}).count(), 1)
+    assert.equal(await page.getByText("我 · App", {exact:true}).count(), 1)
+    for (const width of [960, 320]) {
+      await page.setViewportSize({width,height:800})
+      const positions = await page.evaluate(() => {
+        const [start, next, app] = ["product", "next", "me"].map(id =>
+          document.querySelector('[data-chat-message-id="'+id+'"] [data-message-body]')!.getBoundingClientRect().left)
+        return {start, next, app, overflow:document.body.scrollWidth>innerWidth}
+      })
+      assert.equal(positions.start, positions.next)
+      assert(positions.start < positions.app && !positions.overflow)
+    }
+    await editor.focus()
+    await page.keyboard.press("Enter")
+    const roles = page.getByLabel("张三的业务角色")
+    await roles.getByRole("button", {name:"测试",exact:true}).click()
+    await roles.getByRole("button", {name:"保存",exact:true}).click()
+    await roles.waitFor({state:"detached", timeout:3000})
+    assert.equal(await editor.getByText("测试",{exact:true}).count(), 0, "a later edit cannot change the role on a prior message")
+    await editor.click()
+    assert.equal(await roles.getByRole("button",{name:"测试",exact:true}).getAttribute("aria-pressed"), "true")
+    await page.keyboard.press("Escape")
+    assert.deepEqual(await page.evaluate(()=>window.replyFixture.savedRoles), [["产品","测试"]])
+    for (const mode of ["project","shared","connected"] as const) {
+      await page.evaluate(scenario => window.replyFixture.renderSpeakers(scenario !== "connected",scenario), mode)
+      await editor.waitFor({state:"detached"})
+      assert.equal(await page.locator(".bot-im-speaker").count(), 0)
+      if (mode !== "connected") {
+        await page.evaluate(() => window.replyFixture.renderSpeakers())
+        await editor.waitFor({timeout:3000})
+      }
+    }
+    await page.getByText("把联调情况也列上。", {exact:true}).waitFor()
     assert.deepEqual(errors, [])
     console.log(
       "PASS: per-bubble Bot reply keeps exact ids while loading and a hidden tool runs without finish metadata; workbench streaming/actions unchanged; production CSS geometry and streaming DOM stability"

@@ -1,3 +1,4 @@
+import type { BotImGroupMember } from "../../shared/bots/im-mentions"
 import { usesBotMainThread } from "../../shared/bots/im-channel"
 import { createHash } from "node:crypto"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
@@ -14,6 +15,7 @@ export interface StoredBotImEvent {
   id: string
   bindingId: string
   payload: BotImEvent
+  messageRoles?: string[]
   state: "received" | "active" | "completed" | "failed" | "unknown"
   leaseId: string
   expiresAt: number
@@ -28,8 +30,10 @@ export interface StoredBotImBinding {
 export const botImScopeId = (...parts: string[]): string =>
   `im-${createHash("sha256").update(JSON.stringify(parts)).digest("hex")}`
 
-/** Routing receipts only. Bot content and tasks still belong to the existing BotStore. */
+/** Routing receipts and scoped local directory. Bot content and tasks belong to BotStore. */
 export class BotImGatewayStore {
+  private readonly memberRevisions = new Map<string, number>()
+
   constructor(
     private readonly db: NativeSqliteAdapter,
     private readonly changed: () => void = () => {}
@@ -37,6 +41,15 @@ export class BotImGatewayStore {
     db.run(`CREATE TABLE IF NOT EXISTS bot_im_routes (
       id TEXT PRIMARY KEY,realm TEXT NOT NULL,principal TEXT NOT NULL,bot_id TEXT NOT NULL,binding_json TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS bot_im_routes_owner ON bot_im_routes(realm,principal,bot_id);
+      CREATE TABLE IF NOT EXISTS bot_im_group_members (
+        binding_id TEXT NOT NULL,grant_version INTEGER NOT NULL,member_ref TEXT NOT NULL,
+        name TEXT NOT NULL,nickname TEXT,platform_role TEXT NOT NULL,
+        roles TEXT NOT NULL DEFAULT '[]',last_seen_at INTEGER NOT NULL,
+        PRIMARY KEY(binding_id,grant_version,member_ref));
+      CREATE INDEX IF NOT EXISTS bot_im_member_roles ON bot_im_group_members(binding_id,grant_version,member_ref)
+        WHERE roles!='[]';
+      CREATE INDEX IF NOT EXISTS bot_im_member_recent ON bot_im_group_members(last_seen_at)
+        WHERE roles='[]';
       CREATE TABLE IF NOT EXISTS bot_im_replacements (binding_id TEXT PRIMARY KEY,target_json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS bot_im_removed_bindings (binding_id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS bot_im_ingress (
@@ -54,6 +67,8 @@ export class BotImGatewayStore {
         WHERE json_extract(mock_source_json,'$.transport')='im';`)
     if (!this.rows("PRAGMA table_info(bot_im_ingress)").some((row) => row.name === "needs_ack"))
       db.run("ALTER TABLE bot_im_ingress ADD COLUMN needs_ack INTEGER NOT NULL DEFAULT 0")
+    if (!this.rows("PRAGMA table_info(bot_im_ingress)").some((row) => row.name === "message_roles"))
+      db.run("ALTER TABLE bot_im_ingress ADD COLUMN message_roles TEXT")
     // The host independently interrupts old tasks. A process restart is never a new execution grant.
     db.run(
       "UPDATE bot_im_ingress SET state='unknown',expires_at=0,needs_ack=1 WHERE state IN ('received','active')"
@@ -117,6 +132,10 @@ export class BotImGatewayStore {
       "INSERT INTO bot_im_routes(id,realm,principal,bot_id,binding_json) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET binding_json=excluded.binding_json",
       [id, realm, principal, binding.botId, JSON.stringify(binding)]
     )
+    if (old && (old.binding.version !== binding.version || old.binding.state !== binding.state)) {
+      this.db.run("DELETE FROM bot_im_group_members WHERE binding_id=?", [id])
+      this.memberRevisions.delete(id)
+    }
     if (
       binding.kind === "group" &&
       (old?.binding.peerLabel !== binding.peerLabel ||
@@ -237,6 +256,7 @@ export class BotImGatewayStore {
       id: String(row.id),
       botId: String(row.bot_id),
       bindingId: String(row.binding_id),
+      memberRevision: this.memberRevisions.get(String(row.id)),
       ...(row.mode === "independent" || usesBotMainThread(row.mode) ? { contextMode: row.mode, groupScopeId:String(row.scope_id) } : {}),
       ...(row.thread_id ? { threadId: String(row.thread_id) } : {}),
       ...(row.space_project_id ? { spaceProjectId: String(row.space_project_id) } : {}),
@@ -284,6 +304,103 @@ export class BotImGatewayStore {
         }
       : null
   }
+  /** Only an installed, online, non-project group can expose a local directory. */
+  hasMemberDirectory(id: string, version: number): boolean {
+    return !!this.rows(`SELECT 1 FROM bot_im_bindings b JOIN bots bot ON b.bot_id=bot.id
+      LEFT JOIN bot_group_context_intents i ON i.binding_id=b.id AND i.ready=1
+      LEFT JOIN bot_im_context_conversations c ON c.binding_id=b.id AND c.bot_id=b.bot_id
+      LEFT JOIN bot_thread_contexts ctx ON ctx.thread_id=c.thread_id
+      WHERE b.id=? AND b.grant_version=? AND b.kind='group' AND b.revoked=0 AND b.online=1
+        AND bot.archived=0 AND bot.deleting=0 AND json_extract(i.target,'$.spaceConnect') IS NULL
+        AND ctx.mode IS NOT 'reuse_bot_thread' AND json_extract(i.target,'$.mode') IS NOT 'reuse_bot_thread'`,
+      [id, version]).length
+  }
+
+  private memberChanged(id: string): void {
+    this.memberRevisions.set(id, (this.memberRevisions.get(id) ?? 0) + 1)
+    this.changed()
+  }
+
+  /** Resolve a page of member refs in one query, without scanning other groups or the transcript. */
+  groupMembers(id: string, version: number, refs: readonly string[], since = 0): Map<string, BotImGroupMember> {
+    if (!refs.length) return new Map()
+    const rows = this.rows(`SELECT * FROM bot_im_group_members WHERE binding_id=? AND grant_version=?
+      AND member_ref IN (SELECT value FROM json_each(?)) AND last_seen_at>0 AND last_seen_at>=?`,
+      [id, version, JSON.stringify(refs), since])
+    return new Map(rows.map(row => {
+      const roles = JSON.parse(String(row.roles)) as string[]
+      return [String(row.member_ref), {
+        memberRef: String(row.member_ref), name: String(row.name), role: row.platform_role as BotImGroupMember["role"],
+        ...(row.nickname ? { nickname: String(row.nickname) } : {}),
+        ...(roles.length ? { businessRoles: roles } : {})
+      }]
+    }))
+  }
+
+  groupMember(id: string, version: number, ref: string): BotImGroupMember | undefined {
+    return this.groupMembers(id, version, [ref]).get(ref)
+  }
+
+  /** Save only verified directory results. A refresh can never change locally assigned roles.
+   * Limit the expendable cache across all groups. Tagged rows survive cache eviction. */
+  cacheGroupMembers(id: string, version: number, members: BotImGroupMember[]): void {
+    if (!members.length) return
+    const now = Date.now()
+    this.db.withImmediateWriteTransaction(() => {
+      const prior = this.groupMembers(id, version, members.map(member => member.memberRef))
+      this.db.run(`INSERT INTO bot_im_group_members(binding_id,grant_version,member_ref,name,nickname,platform_role,last_seen_at)
+        SELECT ?,?,json_extract(value,'$.memberRef'),json_extract(value,'$.name'),json_extract(value,'$.nickname'),
+          json_extract(value,'$.role'),? FROM json_each(?) WHERE 1
+        ON CONFLICT(binding_id,grant_version,member_ref) DO UPDATE SET name=excluded.name,nickname=excluded.nickname,
+          platform_role=excluded.platform_role,last_seen_at=excluded.last_seen_at
+        WHERE name!=excluded.name OR nickname IS NOT excluded.nickname OR platform_role!=excluded.platform_role
+          OR last_seen_at<?`, [id, version, now, JSON.stringify(members), now - 60_000])
+      if (!this.db.getRowsModified()) return
+      this.trimMemberCache()
+      if (members.some(member => {
+        const before = prior.get(member.memberRef)
+        return !before || before.name !== member.name || before.nickname !== member.nickname || before.role !== member.role
+      })) this.memberChanged(id)
+    })
+  }
+
+  private trimMemberCache(): void {
+    this.db.run(`DELETE FROM bot_im_group_members WHERE rowid IN
+      (SELECT rowid FROM bot_im_group_members WHERE roles='[]' ORDER BY last_seen_at DESC,rowid DESC LIMIT -1 OFFSET 5000)`)
+  }
+
+  /** A failed identity check hides the stale member without discarding user labels.
+   * Seeing the exact member again via authenticated search reactivates the labels. */
+  expireGroupMember(id: string, version: number, ref: string, since: number): void {
+    this.db.run(`UPDATE bot_im_group_members SET last_seen_at=0 WHERE binding_id=? AND grant_version=?
+      AND member_ref=? AND last_seen_at>0 AND last_seen_at<?`, [id, version, ref, since])
+    if (this.db.getRowsModified()) this.memberChanged(id)
+  }
+
+  groupBusinessRoles(id: string, version: number): string[] {
+    return this.rows(`SELECT DISTINCT role.value AS role FROM bot_im_group_members m JOIN json_each(m.roles) role
+      WHERE binding_id=? AND grant_version=? AND m.roles!='[]' AND m.last_seen_at>0 ORDER BY role.value`,
+      [id, version]).map(row => String(row.role))
+  }
+
+  groupRolePage(id: string, version: number, role: string, keyword: string, offset: number) {
+    return this.rows(`SELECT m.member_ref,m.name,m.last_seen_at FROM bot_im_group_members m
+      WHERE binding_id=? AND grant_version=? AND roles!='[]' AND last_seen_at>0 AND EXISTS (SELECT 1 FROM json_each(m.roles) WHERE value=?)
+        AND (instr(lower(name),lower(?))>0 OR instr(lower(nickname),lower(?))>0)
+      ORDER BY member_ref LIMIT 21 OFFSET ?`, [id, version, role, keyword, keyword, offset])
+      .map(row => ({ memberRef: String(row.member_ref), name: String(row.name), lastSeen: Number(row.last_seen_at) }))
+  }
+
+  setGroupMemberRoles(id: string, version: number, ref: string, roles: string[]): void {
+    const member = this.groupMember(id, version, ref)
+    if (!member) throw new BotError("CONFLICT", "请重新查询并选择本群成员。")
+    if (JSON.stringify(member.businessRoles ?? []) === JSON.stringify(roles)) return
+    this.db.run(`UPDATE bot_im_group_members SET roles=? WHERE binding_id=? AND grant_version=? AND member_ref=?`,
+      [JSON.stringify(roles), id, version, ref])
+    if (!roles.length) this.trimMemberCache()
+    this.memberChanged(id)
+  }
+
   botIds(realm: string, principal: string): string[] {
     return this.rows(
       "SELECT DISTINCT bot_id FROM bot_im_routes WHERE realm=? AND principal=? ORDER BY bot_id",
@@ -339,9 +456,14 @@ export class BotImGatewayStore {
     const old = this.rows("SELECT * FROM bot_im_ingress WHERE id=?", [id])[0]
     if (old && old.fingerprint !== fingerprint)
       throw new BotError("CONFLICT", "IM 事件标识对应不同内容")
+    // Keep the roles at receipt time through queueing, redelivery and automatic repairs.
+    // Do not modify the signed-off payload or include local labels in its fingerprint.
     this.db.run(
-      "INSERT OR IGNORE INTO bot_im_ingress(id,binding_id,payload_json,fingerprint,state,lease_id,expires_at,task_id) VALUES(?,?,?,?,'received',?,0,NULL)",
-      [id, bindingId, JSON.stringify(payload), fingerprint, payload.event.lease.id]
+      `INSERT OR IGNORE INTO bot_im_ingress(id,binding_id,payload_json,fingerprint,state,lease_id,expires_at,task_id,message_roles)
+       VALUES(?,?,?,?,'received',?,0,NULL,(SELECT roles FROM bot_im_group_members
+         WHERE binding_id=? AND grant_version=? AND member_ref=? AND last_seen_at>0 AND roles!='[]'))`,
+      [id, bindingId, JSON.stringify(payload), fingerprint, payload.event.lease.id,
+        bindingId, payload.route.version, payload.route.senderId]
     )
     this.db.run("UPDATE bot_im_ingress SET lease_id=? WHERE id=?", [payload.event.lease.id, id])
     return this.event(id)!
@@ -353,6 +475,7 @@ export class BotImGatewayStore {
           id,
           bindingId: String(row.binding_id),
           payload: JSON.parse(String(row.payload_json)),
+          ...(row.message_roles ? { messageRoles: JSON.parse(String(row.message_roles)) as string[] } : {}),
           state: row.state as StoredBotImEvent["state"],
           leaseId: String(row.lease_id),
           expiresAt: Number(row.expires_at),
@@ -454,6 +577,9 @@ export class BotImGatewayStore {
       "DELETE FROM bot_im_removed_bindings WHERE binding_id IN (SELECT id FROM bot_im_routes WHERE bot_id=?)",
       [botId]
     )
+    for (const row of this.rows("SELECT id FROM bot_im_routes WHERE bot_id=?", [botId]))
+      this.memberRevisions.delete(String(row.id))
+    this.db.run("DELETE FROM bot_im_group_members WHERE binding_id IN (SELECT id FROM bot_im_routes WHERE bot_id=?)", [botId])
     this.db.run("DELETE FROM bot_im_routes WHERE bot_id=?", [botId])
   }
 }

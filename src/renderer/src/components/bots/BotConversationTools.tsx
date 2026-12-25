@@ -1,4 +1,6 @@
 import { ImMentionLabels } from "./ImMentionLabels"
+import { useImSpeakers } from "./use-im-speakers"
+import { ImMessageSpeaker } from "./ImMessageSpeaker"
 import { isBotContinuationReceipt } from "../../../../shared/bots/turn-feedback"
 import { botGroupReceipt } from "@/lib/bot-group-receipt"
 import { AttachmentReceipt, MessageImageGallery } from "@/components/chat/MessageImageGallery"
@@ -44,6 +46,7 @@ import {
   ChatMessageVisibilityContext,
   ChatMessagePresentationContext,
   ChatUserTextPresentationContext,
+  ChatUserHeadingContext,
   ChatUserImagePresentationContext,
   ChatToolPresentationContext
 } from "../chat/chat-presentation-context"
@@ -93,6 +96,7 @@ export function BotConversationTools({
   groupId,
   imConversationId,
   imComposer,
+  speakerGroup,
   publicationGroups,
   publicationWorkId,
   conversationThreadId,
@@ -121,6 +125,7 @@ export function BotConversationTools({
   publicationGroups?: readonly BotImConversation[]
   imConversationId?: string
   imComposer?: ImComposerTarget
+  speakerGroup?: BotImConversation
   projectMainThreadId?: string
   conversationThreadId?: string
   desktopWorkId?: string
@@ -158,6 +163,11 @@ export function BotConversationTools({
   const replyInComposer = useImGroupReply(client, botId, threadId, imComposer)
   const originBindingId = imConversationId ?? imComposer?.conversation.id
   const projectThread = originBindingId ? undefined : projectMainThreadId
+  const conversation = speakerGroup ?? imComposer?.conversation
+  const speakers = useImSpeakers(client, !groupId && !projectMainThreadId && conversation?.botId === botId
+    ? conversation : undefined)
+  const presentSpeaker = useMemo(() => speakers ? (id: string, previousId?: string) =>
+    <ImMessageSpeaker scope={speakers} id={id} previousId={previousId} /> : null, [speakers])
   const [stageShare, setStageShare] = useState<{ botId: string; source: BotGroupStageSource; details: BotStageShareDetails } | null>(null)
   const shareRevision = useRef(0)
   const canShare = Boolean(!groupId && !projectMainThreadId && client.im?.stageDetails && client.im.shareStage &&
@@ -879,7 +889,9 @@ export function BotConversationTools({
                         <ChatReplySourceContext.Provider value={replySource}>
                           <ChatUserTextPresentationContext.Provider value={presentUserText}>
                             <ChatUserImagePresentationContext.Provider value={presentUserImages}>
-                              {children}
+                              <ChatUserHeadingContext.Provider value={presentSpeaker}>
+                                {children}
+                              </ChatUserHeadingContext.Provider>
                             </ChatUserImagePresentationContext.Provider>
                           </ChatUserTextPresentationContext.Provider>
                         </ChatReplySourceContext.Provider>

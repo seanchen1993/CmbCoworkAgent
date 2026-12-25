@@ -1007,7 +1007,8 @@ export function createLocalBotRunPort(
           const boardContext = current && updateBoard
             ? buildBotWorkTurnContext(message, current, workUpdateAccess(task, current), undefined, [], details)
             : details
-          const boardSuffix = boardContext ? `\n\n<bot_runtime_context event="task_execution">\n${boardContext}\n</bot_runtime_context>` : ""
+          const supplementFacts = [boardContext, getHost().groupTurnContext?.(message)].filter(Boolean).join("\n")
+          const supplementSuffix = supplementFacts ? `\n\n<bot_runtime_context event="${message.workId ? "task_execution" : "user_request"}">\n${supplementFacts}\n</bot_runtime_context>` : ""
           const result = await steerAgentRun({
             threadId: task.threadId,
             owner: "bot",
@@ -1016,7 +1017,7 @@ export function createLocalBotRunPort(
               ? { onUserPromptPrepared: (body: string) => {
                   // The exact Host-owned prefix is context, not a user statement. A Hook
                   // replacement without that prefix is already the new submission body.
-                  if (boardSuffix && body.endsWith(boardSuffix)) body = body.slice(0, -boardSuffix.length)
+                  if (supplementSuffix && body.endsWith(supplementSuffix)) body = body.slice(0, -supplementSuffix.length)
                   const prefix = browserPrefix + mentionContext + "\n\n"
                   acceptedSupplement = mentionContext && body.startsWith(prefix)
                     ? browserPrefix + body.slice(prefix.length) : body
@@ -1033,8 +1034,8 @@ export function createLocalBotRunPort(
                   mentionContext +
                   "\n\n" +
                   literalMessage.slice(browserPrefix.length)
-                : literalMessage) + inputContext + boardSuffix,
-              ...(mentionContext || inputContext || boardSuffix ? { displayContent: literalMessage } : {}),
+                : literalMessage) + inputContext + supplementSuffix,
+              ...(mentionContext || inputContext || supplementSuffix ? { displayContent: literalMessage } : {}),
               ...(skill ? { trustedExplicitSkill: skill } : {}),
               allowTrustedTransportSkillMarker: false,
               ...(revision ? { onDiscarded: () => pendingCommitInputs.delete(message.id) } : {}),
@@ -2037,6 +2038,7 @@ export function createLocalBotRunPort(
           const promptMemories = isBotMemoryEnabled(bot) ? memory.forPrompt(bot.id, memoryContext) : []
           const workGoal = work ? getHost().workPromptGoal(bot.id, work.id) : undefined
           // Checkpoint resumption has no new user message. It keeps the original input and its context.
+          const groupFacts = !resumeCheckpointId ? host.groupTurnContext?.(task) : undefined
           const workTurn = updateBoard && !resumeCheckpointId
             ? buildBotWorkTurnContext(task, updateBoard, access, workGoal, promptMemories, boardContext) : undefined
           const scopedPeerThread = task.threadId.startsWith("app-peer-") || task.threadId.startsWith("im-peer-")
@@ -2468,11 +2470,11 @@ export function createLocalBotRunPort(
                 extraSystemPrompt: buildBotPrompt(bot, task, workspacePath, promptMemories, workGoal, workflowHandoff, updateBoard) +
                   (communication || workTurn ? "" : eventContext),
                 botTurnContext: workTurn ? {
-                  event: "task_execution", text: [workTurn, eventContext, projectKnowledgeContext].filter(Boolean).join("\n")
-                } : communication || projectKnowledgeContext || boardContext ? {
-                  event: task.workId && boardContext ? "task_execution" : resultContext ? "task_result_review" : reporting ? "task_result" : task.origin.kind === "introduction" ? "introduction" : "user_request",
+                  event: "task_execution", text: [workTurn, groupFacts, eventContext, projectKnowledgeContext].filter(Boolean).join("\n")
+                } : communication || projectKnowledgeContext || boardContext || groupFacts ? {
+                  event: task.workId && (boardContext || groupFacts) ? "task_execution" : resultContext ? "task_result_review" : reporting ? "task_result" : task.origin.kind === "introduction" ? "introduction" : "user_request",
                   ...(passiveWork !== undefined ? { passiveWork } : {}),
-                  text: [task.workId && boardContext ? workTurnClock() : "", communication ? eventContext : "", projectKnowledgeContext, boardContext].filter(Boolean).join("\n")
+                  text: [task.workId && (boardContext || groupFacts) ? workTurnClock() : "", groupFacts, communication ? eventContext : "", projectKnowledgeContext, boardContext].filter(Boolean).join("\n")
                 } : undefined,
                 botCommunication: communication,
                 foregroundWorkBudget,

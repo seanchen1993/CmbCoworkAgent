@@ -1,5 +1,9 @@
 import { groupCreationMessages, type CreateZhaohuGroupInput, type CreateZhaohuGroupResult } from "../../../shared/bots/im-create-group"
-import { IM_GROUP_MENTIONS_UNAVAILABLE, MAX_GROUP_MENTIONS, validMentionRefs } from "../../../shared/bots/im-mentions"
+import {
+  IM_GROUP_MENTIONS_UNAVAILABLE, MAX_GROUP_MENTIONS, MAX_BUSINESS_ROLE_LENGTH, MAX_BUSINESS_ROLES,
+  validMentionRefs, isMemberRef, type BotImGroupMemberPage
+} from "../../../shared/bots/im-mentions"
+import { GroupMemberWarmup } from "./group-member-warmup"
 import { BotError, type BotDefinition } from "../../../shared/bots/contracts"
 import type { BotGroupContextSelection } from "../../../shared/bots/im-channel"
 import { deliverBotImFile } from "./bot-file-delivery"
@@ -47,6 +51,15 @@ export type BotImGatewayClient = Pick<
       | "botFileCommand"
     >
   >
+
+const MEMBER_FRESHNESS = 3 * 60_000
+
+function roleLabel(value: string): string {
+  if (typeof value !== "string" || !value.trim() || value.trim().length > MAX_BUSINESS_ROLE_LENGTH ||
+      /[\p{Cc}\p{Cf}<>]/u.test(value))
+    throw new BotError("INVALID_INPUT", `请输入 1 至 ${MAX_BUSINESS_ROLE_LENGTH} 字的角色名称，不含换行或尖括号。`)
+  return value.trim()
+}
 
 /** Authenticated IM -> local Bot adapter. Renderer has no event injection API. */
 export class BotImChannelService {
@@ -101,7 +114,11 @@ export class BotImChannelService {
     )
     this.releaseMembers = botInteractionRoutes.setGroupMembers({
       supported: () => !this.stopped && this.client.supportsGroupMentions?.() === true,
-      search: (id, keyword, offset) => this.searchGroupMembers(id, keyword, offset)
+      search: async (id, keyword, offset, businessRole) => {
+        // The role picker needs the list of local tags. The model only needs this page.
+        const { members, hasMore } = await this.searchGroupMembers(id, keyword, offset, businessRole)
+        return { members, hasMore }
+      }
     })
     this.releaseWorkInputs = botInteractionRoutes.setWorkInputs({
       feedback: (key, principal, conversation) => this.getHost().workUserInputImFeedback(key, principal, conversation),
@@ -120,26 +137,142 @@ export class BotImChannelService {
   private readonly releaseWorkInputs: () => void
   private readonly releaseMembers: () => void
 
-  async searchGroupMembers(id: string, keyword: string, offset = 0) {
+  private readonly memberWarmup = new GroupMemberWarmup(async (id, version, refs, offset) => {
+    this.requireMemberGroup(id, version)
+    const recent = this.getHost().imGateway.groupMembers(id, version, [...refs], Date.now() - MEMBER_FRESHNESS)
+    for (const ref of recent.keys()) refs.delete(ref)
+    if (!refs.size) return
+    const page = await this.fetchMemberPage(id, version, "", offset)
+    for (const { memberRef } of page.members) refs.delete(memberRef)
+    return page.hasMore ? offset + page.members.length : 0
+  })
+
+  /** A cold directory is optional. Neither the inbound receipt nor the model awaits it. */
+  warmGroupMembers(id: string, version: number, refs: readonly string[]): void {
+    if (!this.stopped && this.client.supportsGroupMentions?.() && this.client.searchGroupMembers)
+      this.memberWarmup.schedule(id, version, refs.filter(isMemberRef))
+  }
+
+  private activeMemberGroup(id: string): BotImBinding {
+    const principal = this.identity()
+    const route = this.getHost().imGateway.binding(id)
+    if (route?.realm !== this.realm || route.principal !== principal || route.binding.kind !== "group" ||
+        route.binding.state !== "active" || !route.binding.conversationKey)
+      throw new Error("当前招乎群连接已变化，请重新选择群聊。")
+    const local = this.getHost().imChannel.get(route.binding.botId, id)
+    if (!local.online || local.revoked || local.grantVersion !== route.binding.version)
+      throw new Error("群绑定已变化，请重新选择成员。")
+    return route.binding
+  }
+
+  requireMemberGroup(id: string, version: number): BotImBinding {
+    const binding = this.activeMemberGroup(id)
+    if (binding.version !== version || binding.spaceProjectId || binding.contextMode === "reuse_bot_thread" ||
+        !this.getHost().imGateway.hasMemberDirectory(id, version))
+      throw new Error("群绑定已变化，请重新选择成员。")
+    return binding
+  }
+
+  private async fetchMemberPage(id: string, version: number, keyword: string, offset: number): Promise<BotImGroupMemberPage> {
+    if (!this.client.supportsGroupMentions?.() || !this.client.searchGroupMembers)
+      throw new Error(IM_GROUP_MENTIONS_UNAVAILABLE)
+    const epoch = this.epoch
+    const binding = this.activeMemberGroup(id)
+    if (binding.version !== version) throw new Error("群绑定已变化，请重新选择成员。")
+    // Preserve the original search behavior for project and legacy shared threads.
+    const page = await this.client.searchGroupMembers(binding.id, version, keyword, offset)
+    if (epoch !== this.epoch || this.activeMemberGroup(id).version !== version)
+      throw new Error("群绑定已变化，请重新选择成员。")
+    const host = this.getHost()
+    if (!binding.spaceProjectId && binding.contextMode !== "reuse_bot_thread" && host.imGateway.hasMemberDirectory(id, version))
+      host.updateImDirectory(() => host.imGateway.cacheGroupMembers(id, version, page.members))
+    return page
+  }
+
+  /** Names narrow a remote lookup only. Even identical names cannot substitute for a stored ref. */
+  private async verifyMembers(id: string, version: number, members: { memberRef: string; name: string }[]): Promise<void> {
+    const since = Date.now() - MEMBER_FRESHNESS
+    const host = this.getHost()
+    const current = host.imGateway.groupMembers(id, version, members.map(m => m.memberRef), since)
+    const lookups = new Map<string, Set<string>>()
+    for (const member of members) {
+      if (current.has(member.memberRef)) continue
+      const keyword = Array.from(member.name).slice(0, 40).join("")
+      const wanted = lookups.get(keyword) ?? new Set<string>()
+      wanted.add(member.memberRef)
+      lookups.set(keyword, wanted)
+    }
+    const refresh = async ([keyword, wanted]: [string, Set<string>]) => {
+      for (let offset = 0; ;) {
+        const page = await this.fetchMemberPage(id, version, keyword, offset)
+        this.requireMemberGroup(id, version)
+        for (const member of page.members) wanted.delete(member.memberRef)
+        if (!wanted.size) return
+        if (!page.hasMore || !page.members.length) break
+        offset += page.members.length
+      }
+      host.updateImDirectory(() => {
+        for (const ref of wanted) host.imGateway.expireGroupMember(id, version, ref, since)
+      })
+      throw new BotError("CONFLICT", "部分群成员已变化，请刷新成员列表后重新选择。")
+    }
+    // Query each distinct name once and keep refreshes bounded to the requested page.
+    const entries = [...lookups]
+    for (let i = 0; i < entries.length; i += 4)
+      await Promise.all(entries.slice(i, i + 4).map(refresh))
+  }
+
+  async searchGroupMembers(id: string, keyword: string, offset = 0, businessRole?: string): Promise<BotImGroupMemberPage> {
     if (!this.client.supportsGroupMentions?.() || !this.client.searchGroupMembers)
       throw new Error(IM_GROUP_MENTIONS_UNAVAILABLE)
     if (typeof keyword !== "string" || keyword.length > 80 || !Number.isSafeInteger(offset) || offset < 0 || offset > 2147483647)
       throw new Error("群成员查询条件无效。")
-    const principal = this.identity()
-    const epoch = this.epoch
-    const activeGroup = () => {
-      const route = this.getHost().imGateway.binding(id)
-      if (epoch !== this.epoch || principal !== this.identity() || route?.realm !== this.realm ||
-          route.principal !== principal || route.binding.kind !== "group" ||
-          route.binding.state !== "active" || !route.binding.conversationKey)
-        throw new Error("当前招乎群连接已变化，请重新选择群聊。")
-      return route.binding
+    const binding = this.activeMemberGroup(id)
+    const { version } = binding
+    const directory = this.getHost().imGateway
+    let refs: string[], hasMore: boolean
+    if (businessRole === undefined) {
+      const page = await this.fetchMemberPage(id, version, keyword.trim(), offset)
+      if (binding.spaceProjectId || binding.contextMode === "reuse_bot_thread" || !directory.hasMemberDirectory(id, version))
+        return page
+      refs = page.members.map(member => member.memberRef)
+      hasMore = page.hasMore
+    } else {
+      this.requireMemberGroup(id, version)
+      const role = roleLabel(businessRole)
+      const selected = directory.groupRolePage(id, version, role, keyword.trim(), offset)
+      hasMore = selected.length > 20
+      const page = selected.slice(0, 20)
+      const stale = page.filter(member => member.lastSeen < Date.now() - MEMBER_FRESHNESS)
+      if (stale.length) {
+        await this.verifyMembers(id, version, stale)
+        this.requireMemberGroup(id, version)
+        const current = directory.groupRolePage(id, version, role, keyword.trim(), offset)
+        if (current.length !== selected.length || current.some((member, i) => member.memberRef !== selected[i].memberRef))
+          throw new Error("群成员角色已变化，请重新查询。")
+      }
+      refs = page.map(member => member.memberRef)
     }
-    const { id: bindingId, version } = activeGroup()
-    const page = await this.client.searchGroupMembers(bindingId, version, keyword.trim(), offset)
-    const current = activeGroup()
-    if (current.id !== bindingId || current.version !== version) throw new Error("群绑定已变化，请重新选择成员。")
-    return page
+    const resolved = directory.groupMembers(id, version, refs)
+    if (resolved.size !== refs.length) throw new Error("群成员已变化，请重新查询。")
+    const availableRoles = directory.groupBusinessRoles(id, version)
+    return { members: refs.map(ref => resolved.get(ref)!), hasMore, ...(availableRoles.length ? { availableRoles } : {}) }
+  }
+
+  async setMemberRoles(id: string, version: number, ref: string, roles: string[]): Promise<string[]> {
+    this.requireMemberGroup(id, version)
+    if (!this.client.supportsGroupMentions?.() || !this.client.searchGroupMembers)
+      throw new Error(IM_GROUP_MENTIONS_UNAVAILABLE)
+    if (!isMemberRef(ref) || !Array.isArray(roles) || roles.length > MAX_BUSINESS_ROLES)
+      throw new BotError("INVALID_INPUT", `请选择本群成员并设置至多 ${MAX_BUSINESS_ROLES} 个角色。`)
+    const normalized = [...new Set(Array.from(roles, roleLabel))]
+    const host = this.getHost()
+    const member = host.imGateway.groupMember(id, version, ref)
+    if (!member) throw new BotError("CONFLICT", "请重新查询并选择本群成员。")
+    await this.verifyMembers(id, version, [member])
+    this.requireMemberGroup(id, version)
+    host.updateImDirectory(() => host.imGateway.setGroupMemberRoles(id, version, ref, normalized))
+    return normalized
   }
 
   headDeliveryOrder(conversationKey: string): number | null {
@@ -953,6 +1086,8 @@ export class BotImChannelService {
         })
         if (!accepted.taskId) throw new Error("已认证的 IM 事件没有创建执行记录")
         host.imGateway.settle(receipt.id, "active", accepted.taskId)
+        if (payload.route.kind === "group")
+          this.warmGroupMembers(receipt.bindingId, payload.route.version, [payload.route.senderId])
       }
       await this.client.sendAcknowledgement({
         type: "accepted",
@@ -1441,6 +1576,7 @@ export class BotImChannelService {
   }
   disconnected(): void {
     this.epoch++
+    this.memberWarmup.clear()
     this.nextSync = 0
     this.nextGroupSync = 0
     this.groupsToSync.clear()

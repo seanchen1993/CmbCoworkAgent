@@ -127,6 +127,10 @@ export function BotConversation({
     return receipt
   }, [client, projectId, threadId, projectSpaceId, bot.id, directGroup, work?.id])
   const source = work?.source
+  const speakerGroup = source?.transport === "im" && !source.personal && !work?.spaceId
+    ? imGroups.find(group => group.id === source.bindingId && group.bindingVersion === source.grantVersion &&
+      group.botId === bot.id && group.state === "active")
+    : undefined
   const schedulesReadOnly = Boolean((projectId && directGroup) || bot.archived || bot.deleting || (
     source?.transport === "im" && !source.personal &&
     !imGroups.some(group => group.id === source.bindingId && group.botId === bot.id && group.state === "active")
@@ -758,6 +762,7 @@ export function BotConversation({
           schedulesReadOnly={schedulesReadOnly}
           allowReplies={!directGroup || !!imComposer}
           imComposer={imComposer}
+          speakerGroup={speakerGroup}
           onOpenBot={onOpenBot}
           onOpenGroup={onOpenGroup}
           groups={mentionGroups}

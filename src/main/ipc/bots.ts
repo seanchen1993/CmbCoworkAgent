@@ -431,9 +431,24 @@ export function registerBotHandlers(
     if (!isBotThreadMessageId(messageId)) throw new BotError("INVALID_INPUT", "消息标识无效")
     return desktopHost(event, hostId).imMessageReply(botIdentifier(botId), botIdentifier(id), messageId)
   })
-  ipcMain.handle("bots:im:group-members", (event, hostId, bindingId, keyword, offset) => {
+  ipcMain.handle("bots:im:group-members", (event, hostId, bindingId, keyword, offset, businessRole) => {
     desktopHost(event, hostId)
-    return imChannel().searchGroupMembers(botIdentifier(bindingId), keyword, offset)
+    return imChannel().searchGroupMembers(botIdentifier(bindingId), keyword, offset, businessRole)
+  })
+  ipcMain.handle("bots:im:member-roles", (event, hostId, bindingId, version, memberRef, roles) => {
+    desktopHost(event, hostId)
+    return imChannel().setMemberRoles(botIdentifier(bindingId), version, memberRef, roles)
+  })
+  ipcMain.handle("bots:im:group-speakers", (event, hostId, bindingId, version, ids) => {
+    const host = desktopHost(event, hostId)
+    if (!Array.isArray(ids) || ids.length > 100 || !ids.every(isBotThreadMessageId))
+      throw new BotError("INVALID_INPUT", "群消息标识无效")
+    const id = botIdentifier(bindingId)
+    const channel = imChannel()
+    const group = channel.requireMemberGroup(id, version)
+    const { speakers, missing } = host.groupSpeakers(group.botId, id, version, ids)
+    if (missing.length) channel.warmGroupMembers(id, version, missing)
+    return speakers
   })
   ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent, inputFileIds, reference, quote, mentionMemberRefs, mentionLabels) => {
     const host = desktopHost(event, hostId)

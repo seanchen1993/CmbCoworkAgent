@@ -191,6 +191,7 @@ async function main() {
                 if (
                   [
                     "./BotImConversation",
+                    "./BotImGroupMembers",
                     "./BotConversationHeader",
                     "./BotConversationDetails",
                     "./BotImConversationRows",
@@ -868,8 +869,8 @@ async function main() {
     await page.evaluate(() => { (window as any).fixture.gatewayAvailable = false })
     const listsBefore = await page.evaluate(() => (window as any).fixture.bindingListReads)
     const groupConnection = page.getByRole("dialog")
-    await details.getByRole("button", { name: /本群招乎连接/ }).click()
-    await groupConnection.getByRole("heading", { name: "「体验优化小组」的招乎连接" }).waitFor()
+    await details.getByRole("button", { name: /招乎群设置/ }).click()
+    await groupConnection.getByRole("heading", { name: "招乎群设置 体验优化小组" }).waitFor()
     await groupConnection.getByText("暂时离线", { exact: true }).waitFor()
     await groupConnection.getByRole("button", { name: "去连接招乎" }).waitFor()
     assert.equal(await groupConnection.getByRole("radio").count(), 0)
@@ -885,7 +886,7 @@ async function main() {
     await page.keyboard.press("Escape")
     await page.getByRole("textbox", {name:"发到「体验优化小组」"}).fill("离线草稿")
     assert(await page.getByRole("button", { name: "发到「体验优化小组」", exact: true }).isDisabled())
-    await details.getByRole("button", { name: /本群招乎连接/ }).click()
+    await details.getByRole("button", { name: /招乎群设置/ }).click()
     await groupConnection.getByRole("button", { name: "解除本群接入" }).click()
     await groupConnection.getByRole("button", { name: "取消", exact: true }).click()
     await groupConnection.getByRole("button", { name: "解除本群接入" }).click()
@@ -918,8 +919,8 @@ async function main() {
       path: join(artifacts, "bot-im-group-dark.png")
     })
     await page.getByRole("button", { name: "招乎群聊：产品协作群", exact: true }).click()
-    await page.getByRole("button", { name: /管理群接入$/ }).click()
-    await groupConnection.getByRole("heading", { name: "「产品协作群」的招乎连接" }).waitFor()
+    await page.getByRole("button", { name: /打开招乎群设置$/ }).click()
+    await groupConnection.getByRole("heading", { name: "招乎群设置 产品协作群" }).waitFor()
     await groupConnection.getByText("已连接招乎", { exact: true }).waitFor()
     assert.equal(await groupConnection.getByText("本人私聊", { exact: true }).count(), 0)
     assert.equal(await groupConnection.getByText("已撤销测试群").count(), 0)

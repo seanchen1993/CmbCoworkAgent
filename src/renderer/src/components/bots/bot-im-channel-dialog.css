@@ -24,7 +24,7 @@
   padding: 26px 52px 12px 28px;
   flex-shrink: 0;
 }
-.bot-im-connect[data-cmb-modal-dialog][data-group-connection] { max-width: 430px; }
+.bot-im-connect[data-cmb-modal-dialog][data-group-connection] { max-width: 480px; }
 .bot-im-group-connection { display: grid; gap: 14px; justify-items: start; }
 .bot-group-publication-options { width: 100%; margin: 2px 0; padding: 0; border: 0; }
 .bot-group-publication-options legend { margin-bottom: 6px; font-weight: 600; }

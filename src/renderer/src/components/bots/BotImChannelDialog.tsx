@@ -11,6 +11,8 @@ import {
   Users
 } from "lucide-react"
 import "./bot-im-channel-dialog.css"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { BotImGroupMembers } from "./BotImGroupMembers"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
 import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding, type BotImConversation, type BotImReplacement } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
@@ -679,6 +681,23 @@ export function BotImChannelDialog({
     onClose()
   })
   const projectDialogLayer = spaceProject ? "z-[70]" : undefined
+  const showMembers = group && !spaceProject && !group.spaceProjectId && group.contextMode !== "reuse_bot_thread" &&
+    group.state === "active" && groupBinding?.state !== "revoked" && group.bindingVersion !== undefined &&
+    !bot.archived && !bot.deleting && !!api.searchGroupMembers
+  const connection = group && <>
+    {status?.simulatorUrl && <button type="button" className="bot-im-connect-link" onClick={() => openSimulator()}>
+      打开模拟招乎 <ArrowUpRight size={14} aria-hidden="true" />
+    </button>}
+    <BotImGroupConnection group={group} bot={bot} status={status}
+      saveMode={api.setPublicationMode && (mode => api.setPublicationMode!(bot.id, group.id, mode))}
+      binding={groupBinding} busy={busy} refreshing={refreshing} waitingReceipt={!!receiptId && !!groupBinding && !!status?.available}
+      onRefresh={refresh} onSettings={onOpenSettings && (() => { onClose(); onOpenSettings() })}
+      onDisconnect={binding => action(async () => {
+        const revoked = await api.revoke(bot.id, binding.id, binding.version, group.id)
+        if (live.current) setGroupBinding(revoked)
+      })}
+      onReconnect={() => create(group.bindingId)} />
+  </>
   return (
     <Dialog
       open
@@ -737,27 +756,35 @@ export function BotImChannelDialog({
                 ? spaceProject.replaceBindingId ? `换绑项目「${spaceProject.projectName}」的招乎群`
                   : `为项目「${spaceProject.projectName}」接入招乎群`
                 : `为「${bot.name}」接入本人招乎私聊`
-              : group ? `「${group.title}」的招乎连接` : `将「${bot.name}」接入招乎`}
+              : group ? <span className="flex items-baseline gap-2">
+                  <span className="shrink-0">招乎群设置</span>
+                  <span className="truncate text-[13px] font-normal text-muted-foreground" title={group.title}>{group.title}</span>
+                </span> : `将「${bot.name}」接入招乎`}
           </DialogTitle>
           <DialogDescription className="sr-only">
             {spaceProject
               ? spaceGroup ? "为当前项目生成招乎群绑定指令。" : "为当前 Bot 生成本人招乎私聊绑定指令。"
-              : group ? "查看和管理这个群与 Bot 的连接。" : "选择接入本人私聊、已有群聊或新建招乎群。"}
+              : group ? "管理 Bot 与本群的招乎连接及成员角色。" : "选择接入本人私聊、已有群聊或新建招乎群。"}
           </DialogDescription>
         </header>
         <div className="bot-im-connect-body">
-          {group && status?.simulatorUrl && <button type="button" className="bot-im-connect-link" onClick={() => openSimulator()}>
-            打开模拟招乎 <ArrowUpRight size={14} aria-hidden="true" />
-          </button>}
-          {group && <BotImGroupConnection group={group} bot={bot} status={status}
-            saveMode={api.setPublicationMode && (mode => api.setPublicationMode!(bot.id, group.id, mode))}
-            binding={groupBinding} busy={busy} refreshing={refreshing} waitingReceipt={!!receiptId && !!groupBinding && !!status?.available}
-            onRefresh={refresh} onSettings={onOpenSettings && (() => { onClose(); onOpenSettings() })}
-            onDisconnect={binding => action(async () => {
-              const revoked = await api.revoke(bot.id, binding.id, binding.version, group.id)
-              if (live.current) setGroupBinding(revoked)
-            })}
-            onReconnect={() => create(group.bindingId)} />}
+          {group && (showMembers
+            ? <Tabs defaultValue="connection" key={JSON.stringify([group.id, group.bindingVersion, status?.accountScope, status?.scope])}>
+                <TabsList aria-label="招乎群设置" className="mb-3 h-10 w-full bg-foreground/5">
+                  <TabsTrigger value="connection" className="h-full flex-1">连接设置</TabsTrigger>
+                  <TabsTrigger value="members" className="h-full flex-1">群成员</TabsTrigger>
+                </TabsList>
+                <TabsContent value="connection" className="mt-0">{connection}</TabsContent>
+                <TabsContent value="members" className="mt-0">
+                  {group.connected && groupBinding?.state === "active" && status?.available &&
+                    groupBinding.id === group.bindingId && groupBinding.version === group.bindingVersion
+                    ? <BotImGroupMembers client={client} bindingId={group.id} bindingVersion={groupBinding.version} />
+                    : <p role="status" className="py-8 text-center text-muted-foreground">
+                        {groupBinding === null ? "请切回接入本群的招乎账号。" : refreshing ? "正在检查连接…" : "请在连接设置中确认本群连接后重试。"}
+                      </p>}
+                </TabsContent>
+              </Tabs>
+            : connection)}
           {!group && <div className="bot-im-connect-status" data-online={Boolean(status?.available)} aria-live="polite">
             <span className="bot-im-connect-dot" data-online={Boolean(status?.available)} />
             <div className="bot-im-connect-status-copy">

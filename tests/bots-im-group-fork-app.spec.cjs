@@ -457,6 +457,11 @@ async function main() {
     await dialog.getByRole("button", { name: "打开 Bot 对话" }).click()
     await dialog.waitFor({ state: "hidden" })
     await privateRow.click()
+    const postOnce = async () => {
+      await page.getByRole("button", { name: "发群方式", exact: true }).click()
+      await page.getByRole("menuitem", { name: /仅这条发到群/ }).click()
+    }
+    await postOnce()
     const input = page.getByRole("textbox", { name: "发到「" + title + "」", exact: true })
     await input.fill(question)
     await input.press("Enter")
@@ -529,7 +534,7 @@ async function main() {
       {id: bot.id, workId: groupWork.id})).threadId, groupWork.threadId)
     assert(replies.slice(countInA).every(r => r.conversationKey === next.conversationKey))
     await sidebar.getByRole("button", { name: "招乎群聊：" + next.peerLabel, exact: true }).click()
-    await page.getByRole("button", { name: "管理群接入", exact: true }).click()
+    await page.getByRole("button", { name: /打开招乎群设置$/ }).click()
     await dialog.getByRole("button", { name: "解除本群接入", exact: true }).click()
     await dialog.getByRole("button", { name: "确认解除", exact: true }).click()
     await dialog.getByRole("button", { name: "将当前 Bot 对话接回本群", exact: true }).click()
@@ -540,6 +545,7 @@ async function main() {
     await dialog.getByRole("button", { name: "打开 Bot 对话" }).click()
     await dialog.waitFor({ state: "hidden" })
     const countAfterRestore = replies.length
+    await postOnce()
     const reconnectedInput = page.getByRole("textbox", { name: "发到「" + next.peerLabel + "」", exact: true })
     await reconnectedInput.fill(question)
     await reconnectedInput.press("Enter")
@@ -697,8 +703,8 @@ async function main() {
       id
     )
     assert.ok(row?.threadId)
-    await page.getByRole("button", { name: "管理群接入", exact: true }).click()
-    await dialog.getByRole("heading", { name: "「" + mode.group + "」的招乎连接", exact: true }).waitFor()
+    await page.getByRole("button", { name: /打开招乎群设置$/ }).click()
+    await dialog.getByRole("heading", { name: "招乎群设置 " + mode.group, exact: true }).waitFor()
     await dialog.getByText("已连接招乎", { exact: true }).waitFor()
     assert.equal(await dialog.getByRole("radio").count(), 0)
     if (!i) await dialog.screenshot({ path: join(run, "group-connection-online.png"), animations: "disabled" })
@@ -953,9 +959,9 @@ async function main() {
   }
   // Manage a group from inside its conversation and resume that exact thread after reconnect.
   const source = nativeGroups[1], originalGrant = bindings.get(source.bindingId)
-  const connection = page.getByRole("dialog", { name: "「" + source.title + "」的招乎连接" })
+  const connection = page.getByRole("dialog", { name: "招乎群设置 " + source.title })
   await sidebar.getByRole("button", { name: "招乎群聊：" + source.title, exact: true }).click()
-  await page.getByRole("button", { name: "管理群接入", exact: true }).click()
+  await page.getByRole("button", { name: /打开招乎群设置$/ }).click()
   await connection.getByRole("button", { name: "解除本群接入" }).click()
   await connection.getByRole("button", { name: "确认解除" }).click()
   await connection.getByRole("button", { name: "重新接入本群" }).click()
@@ -969,7 +975,7 @@ async function main() {
   // Some gateways expose the code only once. Reopen without issuing a second grant.
   delete replacement.instruction
   await page.keyboard.press("Escape")
-  await page.getByRole("button", { name: "管理群接入", exact: true }).click()
+  await page.getByRole("button", { name: /打开招乎群设置$/ }).click()
   await pending.getByText(code, { exact: true }).waitFor()
   assert.equal(bindings.size, 3)
   Object.assign(replacement, { state: "active", conversationKey: originalGrant.conversationKey, peerLabel: source.title })

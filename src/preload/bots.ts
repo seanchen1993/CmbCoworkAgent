@@ -109,8 +109,12 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:conversation:unlink", LOCAL_BOT_HOST_ID, botId, workId, version)
   },
   im: {
-    searchGroupMembers: (bindingId, keyword, offset) =>
-      ipcRenderer.invoke("bots:im:group-members", LOCAL_BOT_HOST_ID, bindingId, keyword, offset),
+    searchGroupMembers: (bindingId, keyword, offset, businessRole) =>
+      ipcRenderer.invoke("bots:im:group-members", LOCAL_BOT_HOST_ID, bindingId, keyword, offset, businessRole),
+    setMemberRoles: (bindingId, version, ref, roles) =>
+      ipcRenderer.invoke("bots:im:member-roles", LOCAL_BOT_HOST_ID, bindingId, version, ref, roles),
+    groupSpeakers: (bindingId, version, ids) =>
+      ipcRenderer.invoke("bots:im:group-speakers", LOCAL_BOT_HOST_ID, bindingId, version, ids),
     fileStatuses: (botId, threadId, callId) => ipcRenderer.invoke("bots:im:file-statuses", LOCAL_BOT_HOST_ID, botId, threadId, callId),
     retryFile: (botId, id, bindingId) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id, bindingId),
     retryGroupText: (botId, bindingId, id) => ipcRenderer.invoke("bots:im:group-text-retry", LOCAL_BOT_HOST_ID, botId, bindingId, id),

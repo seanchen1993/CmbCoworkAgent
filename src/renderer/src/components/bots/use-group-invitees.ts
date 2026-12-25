@@ -24,7 +24,7 @@ export function useGroupInvitees(candidates?: ZhaohuGroupCandidate[]) {
 /** Radix dismisses on document capture before the search input can clear itself. */
 export function handleDirectoryEscape(event: KeyboardEvent) {
   const input = event.target
-  if (input instanceof HTMLInputElement && input.matches(".directory-picker input") &&
+  if (input instanceof HTMLInputElement && input.matches(".directory-picker input, [data-member-search]") &&
       (input.value || event.isComposing || input.dataset.composing === "true"))
     event.preventDefault()
 }

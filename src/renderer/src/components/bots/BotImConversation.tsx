@@ -1,4 +1,6 @@
 import { ImMentionLabels } from "./ImMentionLabels"
+import { useImSpeakers } from "./use-im-speakers"
+import { ImMessageSpeaker } from "./ImMessageSpeaker"
 import { BotConversationTitle } from "./BotConversationHeader"
 import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
@@ -11,7 +13,7 @@ import {
   ArrowUpRight,
   Brain,
   ChevronDown,
-  MessageCircle,
+  Settings2,
   Loader2,
   MoreHorizontal,
   PanelRight,
@@ -296,7 +298,8 @@ export function BotImConversation({
       if (mounted.current) setMoreBusy(false)
     }
   }
-  const ordered = [...entries].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+  const speakers = useImSpeakers(client, executionThreadId ? undefined : conversation)
+  const ordered = executionThreadId ? [] : [...entries].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
   return (
     <>
       <header className="bot-chat-header bot-im-header">
@@ -322,8 +325,8 @@ export function BotImConversation({
         <div className="bot-im-header-tools">
           <button type="button" onClick={onManage} aria-haspopup="dialog"
             className="bot-icon-button"
-            title={headerMode ? `发群方式：${headerMode}` : "管理群接入"}
-            aria-label={headerMode ? `发群方式：${headerMode}，管理群接入` : "管理群接入"}>
+            title={headerMode ? `发群方式：${headerMode}` : "招乎群设置"}
+            aria-label={headerMode ? `发群方式：${headerMode}，打开招乎群设置` : "打开招乎群设置"}>
             {headerMode && <span className="bot-im-header-mode">{headerMode}<ChevronDown size={13} aria-hidden="true" /></span>}
             <MoreHorizontal size={17} aria-hidden="true" />
           </button>
@@ -357,6 +360,7 @@ export function BotImConversation({
             client={client}
             botId={bot.id}
             imConversationId={conversation.id}
+            speakerGroup={conversation}
             conversationThreadId={executionThreadId}
             imComposer={imComposer}
             bots={[bot]}
@@ -448,13 +452,17 @@ export function BotImConversation({
                 <div className="bot-im-message-avatar">
                   {entry.kind === "bot" ? (
                     <BotAvatar color={bot.color} shape={bot.shape} size={26} />
-                  ) : entry.fromApp ? <UserRound size={19} strokeWidth={1.6} /> : (
+                  ) : entry.fromApp ? <UserRound size={19} strokeWidth={1.6} /> : !speakers && (
                     <UsersRound size={19} strokeWidth={1.6} />
                   )}
                 </div>
                 <div className="bot-im-message-content">
                   <div className="bot-group-author">
-                    <span>{entry.fromApp ? "我 · App" : entry.kind === "bot" ? bot.name : "群成员"}</span>
+                    {entry.kind === "user" && !entry.fromApp && speakers
+                      ? <ImMessageSpeaker feed scope={speakers} id={entry.id}
+                          previousId={!newDate && ordered[i - 1].kind === "user" && !ordered[i - 1].fromApp &&
+                            entry.createdAt - ordered[i - 1].createdAt < 30 * 60_000 ? ordered[i - 1].id : undefined} />
+                      : <span>{entry.fromApp ? "我 · App" : entry.kind === "bot" ? bot.name : "群成员"}</span>}
                     <time dateTime={new Date(entry.createdAt).toISOString()}>
                       {new Date(entry.createdAt).toLocaleTimeString([], {
                         hour: "2-digit",
@@ -556,7 +564,7 @@ export function BotImConversation({
         <span>
           {conversation.state === "revoked"
             ? "接入已解除，历史消息仍可查看"
-            : conversation.contextMode === "reuse_bot_thread" ? "请在本群招乎连接中解除旧连接，再重新接入。"
+            : conversation.contextMode === "reuse_bot_thread" ? "请在招乎群设置中解除旧连接，再重新接入。"
             : bot.archived || bot.deleting ? "此 Bot 已停用，历史消息仍可查看" : "请在招乎群内 @机器人继续交流"}
         </span>
         {execution && <GroupStopButton execution={execution} />}
@@ -611,6 +619,8 @@ export function BotImConversationDetails({
   }
   const mainLabel = workOpen ? "返回群主对话" : bot.threadContext?.groupScopeId ? "前往 Bot 主对话" : "前往私人主对话"
   const publicationMode = configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
+  const managesMembers = conversation.state === "active" && conversation.contextMode !== "reuse_bot_thread" &&
+    !conversation.spaceProjectId && conversation.bindingVersion !== undefined && client.im?.searchGroupMembers && !bot.archived && !bot.deleting
   const connectionSummary = publicationMode
     ? `${conversation.connected ? "已连接招乎" : "离线"} · ${publicationModeLabels[publicationMode]}`
     : imConversationStatus(conversation)
@@ -645,8 +655,8 @@ export function BotImConversationDetails({
                   onClick={workOpen ? onBack : onMain} />
                 <BotDetailRow ref={memoryTriggerRef} icon={<Brain size={16} aria-hidden="true" />}
                   label="管理记忆" description="Bot 共享记忆与本群记忆" onClick={() => setView("memory")} />
-                <BotDetailRow label="本群招乎连接" icon={<MessageCircle size={16} aria-hidden="true" />}
-                  description={connectionSummary} aria-haspopup="dialog" onClick={onManage} />
+                <BotDetailRow label="招乎群设置" icon={<Settings2 size={16} aria-hidden="true" />}
+                  description={managesMembers ? connectionSummary + " · 群成员" : connectionSummary} aria-haspopup="dialog" onClick={onManage} />
               </BotDetailCard>
               {recentActivity}
               <BotWorkPanel
@@ -661,6 +671,7 @@ export function BotImConversationDetails({
                 onSelect={(id) => (id ? onWork(id) : onBack())}
                 onBack={onBack}
                 groupId={conversation.id}
+                speakerGroup={conversation}
                 readOnlyGroup={conversation.state !== "active"}
                 heading="群内任务"
                 backLabel="返回群聊"

@@ -57,6 +57,7 @@ import {
   restrictBotOriginal
 } from "./input-files"
 import { BotImGatewayStore } from "./im-gateway-store"
+import { groupTurnFacts, readGroupSpeakers, zhaohuGroupScope } from "./zhaohu-group-context"
 import { groupTaskExternalDirectory } from "./paths"
 import { readStageReply } from "./stage-publication"
 import { getThreadCore } from "../db"
@@ -1292,6 +1293,33 @@ export class BotStore {
       ).map(row => String(row.id))
       return { tasks, commandIds, workflows: this.suppressWorkflows(workflowSources) }
     })
+  }
+
+  groupSpeakers(botId: string, bindingId: string, version: number, ids: string[]) {
+    const binding = this.requireImGroup(botId, bindingId)
+    if (binding.version !== version || binding.state !== "active" || !this.imGateway.hasMemberDirectory(bindingId, version))
+      throw new BotError("CONFLICT", "群连接已变化，请重新打开群聊。")
+    return readGroupSpeakers(this.rows.bind(this), this.imGateway, botId, { bindingId, version }, ids)
+  }
+
+  /** Select the accepted author independently of the host's frozen delivery destination. */
+  groupTurnContext(task: BotTask): string {
+    if (!zhaohuGroupScope(task)) return ""
+    // A pending App post may have been withdrawn since admission. A sent post
+    // retains its original reply destination even after a publication mode change.
+    const replyToGroup = this.im.groupReplyAllowed(task)
+    const origin = task.origin
+    const workId = origin.kind === "work_result" ? origin.workId : task.workId
+    const work = workId && this.rows("SELECT source_json FROM bot_work_items WHERE id=? AND bot_id=? AND space_id IS NULL",
+      [workId, task.botId])[0]
+    const original = work && work.source_json ? JSON.parse(String(work.source_json)) as BotMockSource : undefined
+    if (origin.kind === "work_result") {
+      const row = this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND thread_id=? AND work_id=?",
+        [origin.executionTaskId, task.botId, origin.workThreadId, origin.workId])[0]
+      const execution = row && this.task(row)
+      return groupTurnFacts(task, this.imGateway, replyToGroup, execution && this.replyInstructionSource(execution), original)
+    }
+    return groupTurnFacts(task, this.imGateway, replyToGroup, this.replyInstructionSource(task), original)
   }
 
   private requireImGroup(botId: string, id: string) {
@@ -13334,7 +13362,7 @@ export class BotStore {
     const execution = binding ? this.getTask(origin.executionTaskId) : undefined
     let source = execution?.mockSource
     if (execution?.origin.appGroupBindingId) origin = { ...origin, appGroupBindingId: execution.origin.appGroupBindingId,
-      groupReplySource: execution.origin.groupReplySource }
+      appGroupGrantVersion: execution.origin.appGroupGrantVersion, groupReplySource: execution.origin.groupReplySource }
     if (binding) {
       const owner = this.getWork(String(row.target_bot_id), origin.workId)
       if (execution?.botId !== owner.botId || execution.workId !== owner.id || execution.threadId !== owner.threadId ||

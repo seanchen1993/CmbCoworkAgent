@@ -1,5 +1,5 @@
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { ChatPresentationContext } from "./chat-presentation-context"
+import { ChatPresentationContext, ChatUserHeadingContext } from "./chat-presentation-context"
 import { ContextCompactionMarker } from "./ContextCompactionCard"
 import { botMessageDate } from "@/lib/bot-message-date"
 import { botMessageHasEntranceBody } from "@/lib/bot-message-entrance"
@@ -336,6 +336,7 @@ function ChatMessageRowImpl({
   searchLocation
 }: ChatMessageRowProps): React.JSX.Element {
   const presentation = useContext(ChatPresentationContext)
+  const userHeading = useContext(ChatUserHeadingContext)
   const dateSeparator = presentation === "bot" ? botMessageDate(message, previousMessage) : null
   const navigatorRef = useMemo(
     () => setMessageRef(message.id, message.role),
@@ -493,6 +494,8 @@ function ChatMessageRowImpl({
           active={botMessageHasEntranceBody(message)}
           onEntered={onEntered}
         >
+          {message.role === "user" && userHeading?.(message.id,
+            !dateSeparator && previousMessage?.role === "user" ? previousMessage.id : undefined)}
           {bubble}
         </BotMessageEntrance>
       ) : (
@@ -581,6 +584,7 @@ function areChatMessageRowPropsEqual(
     (previous.message === next.message ||
       getAssistantStartTime(previous.message) === getAssistantStartTime(next.message)) &&
     (previous.previousMessage?.role ?? null) === (next.previousMessage?.role ?? null) &&
+    (next.message.role !== "user" || previous.previousMessage?.id === next.previousMessage?.id) &&
     previous.isLastMessage === next.isLastMessage &&
     previous.hasUserAfterHead === next.hasUserAfterHead &&
     previous.showAssistantMeta === next.showAssistantMeta &&

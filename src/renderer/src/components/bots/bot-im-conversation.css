@@ -485,3 +485,67 @@
   .bot-im-compose .bot-im-audience { order: 1; grid-column: 3; }
   .bot-im-compose > p { order: 2; }
 }
+
+/* Only host-attributed group members move to the incoming side. Keep the real
+   user bubble, virtual scroll anchor, quotes and message actions intact. */
+.bot-im-speaker {
+  min-width: 0;
+  max-width: 100%;
+  line-height: 18px;
+  color: var(--bot-muted);
+}
+.bot-im-speaker-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  text-align: left;
+  border-radius: 6px;
+}
+button.bot-im-speaker-label { cursor: pointer; }
+button.bot-im-speaker-label:is(:hover, [data-state="open"]) .bot-im-speaker-name {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+button.bot-im-speaker-label:focus-visible { outline: 2px solid var(--bot-muted); outline-offset: 2px; }
+.bot-im-speaker-name, .bot-im-speaker-role {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.bot-im-speaker-name { color: var(--bot-text); font-size: 12px; font-weight: 500; }
+.bot-im-speaker-role {
+  flex: 0 2 auto;
+  max-width: 9em;
+  color: color-mix(in srgb, var(--bot-text) 70%, var(--bot-canvas));
+  background: var(--bot-hover);
+  font-size: 11px;
+  line-height: 17px;
+  padding: 0 6px;
+  border-radius: 5px;
+}
+.bot-im-app-author {
+  display: block;
+  text-align: right;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--bot-muted);
+}
+[data-chat-surface="bot"] .bot-im-speaker + [data-message-bubble="user"] {
+  padding-left: 34px;
+  justify-content: flex-start;
+}
+[data-chat-surface="bot"] .bot-im-speaker + [data-message-bubble="user"] > div {
+  align-items: flex-start;
+  max-width: min(90%, 560px);
+}
+[data-chat-surface="bot"] .bot-im-speaker + [data-message-bubble="user"] [data-message-body] {
+  background: transparent;
+  border: 1px solid var(--bot-line);
+  color: var(--bot-text);
+}
+.bot-im-message .bot-im-speaker { margin-left: -40px; }
+.bot-im-message .bot-im-speaker-label { gap: 8px; }
+.bot-im-message .bot-group-author:has(.bot-im-speaker[data-continuation]) { display: none; }
+.bot-im-message:has(.bot-im-speaker[data-continuation]) { padding-top: 0; }
