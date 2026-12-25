@@ -5,7 +5,7 @@ import type {
   RequirementDesignSourceStatusResult
 } from "../../../../shared/requirement-design-source"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { Bot, Check, Code2, Eye, EyeOff, FileText, Palette, PanelRightOpen, Pencil, Upload, X } from "lucide-react"
+import { Bot, Check, Code2, Eye, EyeOff, FileText, FolderOpen, Palette, PanelRightOpen, Pencil, Upload, X } from "lucide-react"
 import { getDisplayThreadTitle } from "../../../../shared/thread-search-scope"
 import { toast } from "sonner"
 import { ChatContainer } from "@/components/chat/ChatContainer"
@@ -1461,7 +1461,19 @@ function RequirementConversationSession({
 
           {showDraftArtifacts && <aside className="flex min-h-0 min-w-0 flex-col border-l border-border/60 bg-white dark:bg-background">
             <div className="flex h-[37px] shrink-0 items-center justify-between border-b border-border/80 bg-white px-3 dark:bg-background">
-              <span className="text-sm font-medium">产物文件</span>
+              <div className="flex min-w-0 items-center gap-1">
+                <span className="text-sm font-medium">产物文件</span>
+                <Button type="button" size="icon" variant="ghost" className="size-7" title="打开当前文件夹" aria-label="打开当前文件夹"
+                  disabled={!workspacePath} onClick={() => {
+                    if (!workspacePath) return
+                    void window.electron.ipcRenderer.invoke("open-folder", workspacePath)
+                      .then((value: unknown) => {
+                        const result = value as { success?: boolean; error?: string }
+                        if (!result?.success) toast.error(result?.error || "打开当前文件夹失败")
+                      })
+                      .catch((error: unknown) => toast.error(error instanceof Error ? error.message : "打开当前文件夹失败"))
+                  }}><FolderOpen className="size-4" /></Button>
+              </div>
               <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="关闭产物面板" onClick={closeDraftArtifacts}><X className="size-4" /></Button>
             </div>
             <div className="min-h-0 flex-1"><FilesContent threadId={threadId} visible onFileSelect={openWorkspaceFilePreview} defaultExpandAll /></div>
